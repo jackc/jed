@@ -442,6 +442,27 @@ def rust_hook_rows
   end.join("\n")
 end
 
+# rust_reserved_functions is reserved_functions as rustfmt prints its rows: an argument list on one
+# line when it fits rustfmt's array width (60 columns), else one type per line.
+def rust_reserved_functions
+  reserved_functions.map do |name, args, result, kernel|
+    list = "[#{str_list(args)}]"
+    arg_lines = if args.empty?
+                  ["        args: &[],"]
+                elsif list.length <= 60
+                  ["        args: &#{list},"]
+                else
+                  ["        args: &[", *args.map { |a| "            \"#{a}\"," }, "        ],"]
+                end
+    ["    ReservedFunctionRow {",
+     "        name: \"#{name}\",",
+     *arg_lines,
+     "        result: \"#{result}\",",
+     "        kernel: \"#{kernel}\",",
+     "    },"].join("\n")
+  end.join("\n")
+end
+
 def rust_file
   rows = kernels.map do |k|
     lines = ["    EngineKernelRow {", "        name: \"#{k[:name]}\","]
@@ -591,6 +612,26 @@ def rust_file
     pub const RESOLVER_HOOK_ROWS: &[ResolverHookRow] = &[
     #{rust_hook_rows}
     ];
+
+    /// One of jed's scalar function registrations (builtin-registration.md §7 step 6c item 3): a
+    /// catalog.toml function row an engine kernel implements, as the public registration naming
+    /// that kernel spells it — its name, argument types (a family slot `family:integer`), result
+    /// (`promoted` its family) and kernel.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ReservedFunctionRow {
+        pub name: &'static str,
+        pub args: &'static [&'static str],
+        pub result: &'static str,
+        pub kernel: &'static str,
+    }
+
+    /// jed's scalar functions — every catalog.toml function row an engine kernel implements, in
+    /// catalog order — which the reserved tier registers once per process through the public
+    /// registration a host makes, each naming its row's kernel
+    /// (reserved_tier.rs, `ReservedTier::function_registrations`).
+    pub const RESERVED_FUNCTION_ROWS: &[ReservedFunctionRow] = &[
+    #{rust_reserved_functions}
+    ];
   RS
 end
 
@@ -637,6 +678,18 @@ def ts_hook_rows
                 end
     (["  {", "    name: \"#{h[:name]}\",", "    from: #{h[:from]},"] + functions +
       ["    rangeConstructors: #{h[:range_constructors]},", "  },"]).join("\n")
+  end.join("\n")
+end
+
+# ts_reserved_functions is reserved_functions as TypeScript rows, as biome prints them: one line
+# when it fits, else one field per line.
+def ts_reserved_functions
+  reserved_functions.map do |name, args, result, kernel|
+    one = "  { name: \"#{name}\", args: [#{str_list(args)}], result: \"#{result}\", kernel: \"#{kernel}\" },"
+    next one if one.length <= 100
+
+    ["  {", "    name: \"#{name}\",", "    args: [#{str_list(args)}],", "    result: \"#{result}\",",
+     "    kernel: \"#{kernel}\",", "  },"].join("\n")
   end.join("\n")
 end
 
@@ -772,6 +825,23 @@ def ts_file
     // Every resolver hook, in kernels.toml order.
     export const RESOLVER_HOOK_ROWS: readonly ResolverHookRow[] = [
     #{ts_hook_rows}
+    ];
+
+    // One of the reserved component's scalar function registrations (builtin-registration.md §7 step
+    // 6c item 3): a catalog.toml function row an engine kernel implements, as the public registration
+    // naming that kernel spells it — its name, argument types (a family slot family:F), result (a
+    // type, or promoted) and kernel.
+    export interface ReservedFunctionRow {
+      readonly name: string;
+      readonly args: readonly string[];
+      readonly result: string;
+      readonly kernel: string;
+    }
+
+    // The reserved component's scalar function registrations, in catalog order (registered once per
+    // process by reserved_functions.ts registerReservedFunctions).
+    export const RESERVED_FUNCTION_ROWS: readonly ReservedFunctionRow[] = [
+    #{ts_reserved_functions}
     ];
   TS
 end

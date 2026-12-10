@@ -28,8 +28,7 @@
 > (generated `RegisterFunction` calls naming the row kernels, shared reserved entries, a family slot
 > meeting a kernel contract, the every-row cross-check, and the switch of scalar function calls to
 > the host matcher with the catalog function path deleted, the scalar function kernels offered;
-> no format change) are built in Go
-> (2026-12-10; Rust and TypeScript following), the operator and aggregate registrations not
+> no format change) are built (2026-12-10), the operator and aggregate registrations not
 > built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
@@ -1359,7 +1358,7 @@ preloaded tier (item 4).
    (layout-classes §12 item 3); a callback is the registrant's code and the registrant's
    responsibility. Either registrant may name either kind.
 4. **Catalog rows register by an internal call** (step 6a, until 6c). *Retired for the function
-   rows an engine kernel implements (6c item 3, Go; Rust and TypeScript following):* they register
+   rows an engine kernel implements (6c item 3, all cores):* they register
    through `RegisterFunction` and their calls resolve through the host matcher; their catalog rows
    stay data that the resolver hooks, collation derivation and a host argument's slot conversion
    read. The operator, aggregate and window rows still register by the internal call. `registerBuiltins` registers
@@ -1793,7 +1792,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         reading core lacks leaves the entry listed and the aggregate absent from SQL. A call is the
         registration's: the built-in accumulator, its rows and its cost
         (`ddl/create_aggregate_kernel_jed.test`, capability `ddl.create_aggregate_kernel`).
-        *Function registrations built in Go (2026-12-10; Rust and TypeScript following).* Every
+        *Function registrations built (2026-12-10).* Every
         `kind = "function"` catalog row an engine kernel implements is a generated
         `NewEngineKernelFunction` registered through `RegisterFunction` under the reserved
         component (`registerReservedFunctions` in `kernels_gen`, 182 registrations): a kernel
@@ -1830,8 +1829,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         cost, as PostgreSQL's `abs(int4)` and `abs(int8)` are. arg-coercion.md §4's "admit neither"
         is a family slot's rule; a row registered per type (and `sum` and `avg` when the aggregate
         rows register) resolves as PostgreSQL's per-type overloads do. Pinned by the `layouts`
-        extension's `twin16` (`types/host_cast_grading_jed.test`). *Switch built in Go
-        (2026-12-10; Rust and TypeScript following).* A scalar function call resolves through
+        extension's `twin16` (`types/host_cast_grading_jed.test`). *Switch built
+        (2026-12-10).* A scalar function call resolves through
         `matchScalarCall` alone; `selectScalarOverload`, `lookupScalarOverload`,
         `selectUnknownOverload`, the built-in candidates of the coercion pass (`scoreBuiltin`, the
         built-in-first tie, `pickByUnknownPositions`) and `adoptScalarOverload` are deleted, as
@@ -1839,14 +1838,15 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         estimate moved. Planning the function-dense statement costs about 4% more (Go,
         `PlanBuiltinCalls` 258 → 267 µs median, 1292 → 1300 allocations), all of it the
         matcher's passes (2.7% of the profile); building an environment and creating a database
-        are unchanged. **Not built:** the operator rows' `RegisterOperator` calls (a reserved operator
+        are unchanged. TypeScript measures about 2–3% (its cross-check also found a TypeScript-only
+        bug: a preloaded host type such as `bytea` failed to meet a built-in slot in the coercion
+        pass), Rust within noise (−1%). **Not built:** the operator rows' `RegisterOperator` calls (a reserved operator
         binds a function by registry id, so the reserved tier's functions need ids the operator
         registry can name; the grammar's precedence and D8's closed comparisons kept); the
         aggregate rows' `RegisterAggregate` calls (`sum` and `avg` name per-type kernels and split
         as `abs` does); and offering the operator row kernels, which waits for the operator rows'
         public path. The window rows stay on their kernel path: no registration names a window
-        kernel. *Scalar function kernels offered in Go (2026-12-10; Rust and TypeScript
-        following).* The 150 kernels whose rows are all function rows are offered (`host = true`):
+        kernel. *Scalar function kernels offered (2026-12-10).* The 150 kernels whose rows are all function rows are offered (`host = true`):
         their rows now resolve through the public path the corpus exercises. The sequence kernels
         (`sequence_nextval`, `sequence_setval`, …: a call traces the sequence a view depends on, by
         the function's name) and `text_substring_regex` / `text_substring_similar` (a pattern

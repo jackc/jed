@@ -33,6 +33,8 @@ import type {
   RowKernel,
   WindowKernel,
 } from "./engine_kernel.ts";
+import type { HostFuncEntry } from "./extension.ts";
+import type { HostCallForm } from "./host_call_form.ts";
 
 // ReservedName is what the reserved tier registers under one name. scalar: a kind = "function" row;
 // variadic: one of them VARIADIC; arrayFunc / rangeFunc: one of them has an anyarray / anyelement or
@@ -104,6 +106,15 @@ export class ReservedTier {
   // both attached with rowKernels.
   aggregateKernels: Map<AggregateDesc, AggregateKernel[]> | null = null;
   handAggregates: Map<string, AggregateKernel[]> | null = null;
+  // fnEntries are the reserved component's scalar function registrations — every function row an
+  // engine kernel implements, registered through registerFunction's validation naming its kernel
+  // (reserved_functions.ts, builtin-registration.md §7 step 6c item 3) — in registration order, and
+  // fnEntriesNamed indexes them by name; fnForms holds their call forms by name and then argument
+  // count. Built once per process, on first use (scalarRegistrations), and shared by every
+  // environment, never copied.
+  fnEntries: HostFuncEntry[] | null = null;
+  fnEntriesNamed: Map<string, number[]> | null = null;
+  fnForms: Map<string, HostCallForm[][]> | null = null;
 
   // functions indexes the kind = "function" rows by name, bySymbol every row with a symbol by it,
   // byName every row by name, byKind every row by kind; each list in registration order.

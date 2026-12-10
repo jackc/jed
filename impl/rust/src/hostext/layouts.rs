@@ -7,7 +7,8 @@
 //! (the `bool` class), and `tag` and `scaled`, whose class follows their typmod (layout-classes.md
 //! §13.7 7i) — `wide16`, `wide32` and `wide64`, a widening chain joined by graded implicit kernel
 //! casts (builtin-registration.md §3.5 items 2–3, D9) — `isodate` and `rawbytes`, which name the
-//! engine type codecs `date_io` and `bytea_io` (builtin-registration.md §3.6 item 1) — with a few functions, casts and an operator, so the corpus can exercise every
+//! engine type codecs `date_io` and `bytea_io` (builtin-registration.md §3.6 item 1) — `twin16`,
+//! with implicit kernel casts to `i32` and `i64` at one cost — with a few functions, casts and an operator, so the corpus can exercise every
 //! class's bytes, keys and plans, a host type's unification with a built-in one, and typmods — three
 //! functions over the json types, so a preloaded type is a host function's parameter (host-types.md
 //! §2.2) — six functions with lane kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane
@@ -16,7 +17,7 @@
 //! collatable host result (builtin-registration.md §3.8, §3.3 item 8) — declared planner facts on
 //! `ord_value` and `flag_value` (builtin-registration.md §3.3 item 1) — and seven functions over the
 //! kernel context, non-strict registration and size-scaled cost (builtin-registration.md §3.2 items
-//! 1–2, §3.1 item 3; extensibility.md §4.2.4) — and twelve functions naming engine kernels instead
+//! 1–2, §3.1 item 3; extensibility.md §4.2.4) — and thirteen functions naming engine kernels instead
 //! of callbacks, four of them bound to operators (builtin-registration.md §3.2 item 5, D3;
 //! extensibility.md §4.2.5) — and generic signatures (§3.1 items 1–2, extensibility.md §4.2.6) and
 //! call notation: named parameters, defaults and VARIADIC (§3.1 item 4, extensibility.md §4.2.7) —
@@ -731,7 +732,8 @@ struct KernelFunction {
 
 /// The functions naming engine kernels (extensibility.md §4.2.5), registered in this order after
 /// the context functions: the integer kernels over ord64, ord16 and i64, three text kernels over
-/// text, and `ord_plus_restated`, int64_add restating the kernel's facts. `ord_plus`, `ord_minus`, `ord_quot` and
+/// text, `ord_plus_restated`, int64_add restating the kernel's facts, and `magnitude`, float_abs over
+/// the float family with a promoted result. `ord_plus`, `ord_minus`, `ord_quot` and
 /// `ord16_plus` also back the operators `ord64 + ord64`, `ord64 - ord64`, `ord64 / ord64` and
 /// `ord16 + ord16` ([`register`]).
 fn engine_kernel_functions() -> Vec<KernelFunction> {
@@ -759,6 +761,9 @@ fn engine_kernel_functions() -> Vec<KernelFunction> {
             restated: true,
             ..f("ord_plus_restated", &o64, "ord64", "int64_add")
         },
+        // A family slot and a promoted result over a row kernel offered once its rows registered
+        // through the public path (builtin-registration.md §7 step 6c item 3).
+        f("magnitude", &["family:float"], "promoted", "float_abs"),
     ]
 }
 
@@ -789,12 +794,12 @@ fn component_of(name: &str, args: &[&str]) -> String {
     format!("{COMPONENT_ID}/{name}({})", args.join(","))
 }
 
-/// Add the nineteen types (two naming engine type codecs), their functions, `json_size`,
+/// Add the twenty types (two naming engine type codecs), their functions, `json_size`,
 /// `jsonb_count`, `path_size`, `lower(icase)`, `mod(ord64, ord64)`, `twice(text)`, `widest` and `rung`, the
 /// `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag` casts, the implicit `label → text` cast, the
-/// wide chain's kernel casts, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`, `ord64 ## ord64` (ord_near),
+/// wide chain's and twin16's kernel casts, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`, `ord64 ## ord64` (ord_near),
 /// ord_heavy (declared cost 25), the six lane-kernel functions, the six aggregates, the seven
-/// context functions, the twelve engine-kernel functions, the seven engine-kernel aggregates
+/// context functions, the thirteen engine-kernel functions, the seven engine-kernel aggregates
 /// ([`engine_kernel_aggregates`]), the four operators, the thirteen
 /// generic-signature functions ([`signature_functions`]), the nine call-notation functions
 /// ([`notation_functions`]) and the five typed functions ([`typed_functions`]) to `b`, then the
@@ -1053,6 +1058,14 @@ fn register_all(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     // and no cast but the I/O casts to text.
     types.push(HostType::new_codec("isodate", COMPONENT_ID, "date_io"));
     types.push(HostType::new_codec("rawbytes", COMPONENT_ID, "bytea_io"));
+    // twin16 casts implicitly to two built-in integer types, i32 and i64, at one cost (below).
+    types.push(HostType::new_int(
+        "twin16",
+        COMPONENT_ID,
+        HostIntClass::Int16,
+        |text: &str| ord_input("twin16", text),
+        ord_output,
+    ));
     // widest and rung grade the wide16 → wide32 → wide64 chain's coercion costs (host-types.md
     // §6.2, builtin-registration.md D9): each names the overload it ran.
     for w in ["wide32", "wide64"] {
@@ -1219,6 +1232,10 @@ fn register_all(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             "int64_to_int16",
             CastContext::Assignment,
         ),
+        // twin16 reaches i32 and i64 at the default cost each: a call with one overload per integer
+        // type (abs) ties, as PostgreSQL's abs(int4) and abs(int8) would (host-types.md §11.1).
+        HostCast::engine_kernel("twin16", "i32", "int16_to_int32", CastContext::Implicit),
+        HostCast::engine_kernel("twin16", "i64", "int16_to_int64", CastContext::Implicit),
     ] {
         b = b.register_cast(c)?;
     }

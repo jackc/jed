@@ -1068,7 +1068,10 @@ fn host_type_category() {
         }
     }
 
-    // one casts implicitly to i64 only; two to i32 and i64, two members of abs's integer family.
+    // one casts implicitly to i64 only; two to i32 and i64. repeat's integer family slot admits
+    // neither of two's casts (42883); abs is registered per integer type, as PostgreSQL's abs(int2),
+    // abs(int4) and abs(int8) are, so two reaches abs(i32) and abs(i64) at one cost: 42725
+    // (arg-coercion.md §4).
     let mut b = Environment::builder();
     for name in ["one", "two", "other"] {
         b = b
@@ -1118,7 +1121,7 @@ fn host_type_category() {
         // repeat's resolution, and abs's argument-coercion pass beside the host abs(other).
         ("SELECT repeat('x', a), abs(a) FROM t", "xxx|3"),
         ("SELECT repeat('x', b) FROM t", "42883"),
-        ("SELECT abs(b) FROM t", "42883"),
+        ("SELECT abs(b) FROM t", "42725"),
     ] {
         let got = run(&db, sql);
         let got = match got.strip_prefix("ERROR ") {

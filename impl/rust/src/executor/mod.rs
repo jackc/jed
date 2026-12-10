@@ -141,6 +141,8 @@ mod host_resolve;
 pub(crate) use host_resolve::*;
 mod host_signature;
 pub(crate) use host_signature::*;
+mod reserved_functions;
+pub(crate) use reserved_functions::*;
 mod operator_facts;
 pub(crate) use operator_facts::*;
 mod host_typmod;

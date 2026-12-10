@@ -753,22 +753,22 @@ pub(crate) fn bind_regex_operator(
     }
 }
 
-/// Bind a catalog scalar function row's call to the engine kernel `rk` implementing it at the
-/// arguments' types `tys` (kernels.toml builtin, builtin-registration.md §7 step 6c item 1), as a
-/// registration naming the kernel would be: the same node, with no registration's binding. `result`
-/// is the row's result type at `tys`. Its own never-inlined frame, off the resolver's recursion.
+/// Bind a call of one of jed's own scalar function registrations, which names engine kernel `k`
+/// (builtin-registration.md §7 step 6c item 3), at the call's argument types `tys` and result type
+/// `result` (the registration's rule over `tys`): the node the kernel's catalog row has always
+/// built, with no registration's binding. Its own never-inlined frame, off the resolver's recursion.
 #[inline(never)]
-pub(crate) fn bind_row_kernel(
+pub(crate) fn bind_reserved_kernel(
     scope: &Scope,
-    rk: &RowKernel,
+    k: &'static EngineKernelRow,
     rargs: Vec<RExpr>,
     tys: &[ResolvedType],
     result: ScalarType,
     params: &mut ParamTypes,
 ) -> Result<RExpr> {
-    match rk.bind {
+    match kernel_binder(k.name).expect("every catalog kernel has a binder") {
         Binder::Regex(func) => regex_func_node(scope, func, None, rargs, params).map(|(n, _)| n),
-        b => Ok(bind(b, rk.kernel, rargs, Some(tys), result, None)),
+        b => Ok(bind(b, k, rargs, Some(tys), result, None)),
     }
 }
 
@@ -1151,6 +1151,41 @@ pub(crate) fn engine_kernel_call_node(
     )
 }
 
+/// Bind a call of generic host function `id` (family slots and a `promoted` or `same_as_input`
+/// result, builtin-registration.md §7 step 6c item 3), which names an engine kernel, to the
+/// built-in node running the kernel at the call's argument types and the result type its rule
+/// decided. Its own never-inlined frame, as [`engine_kernel_call_node`]'s.
+#[inline(never)]
+pub(crate) fn generic_engine_kernel_node(
+    registry: &ExtensionRegistry,
+    id: usize,
+    label: &str,
+    args: Vec<RExpr>,
+    call: GenericCall,
+) -> (RExpr, ResolvedType) {
+    let f = registry.function(id);
+    let k = f.ekernel.expect("a function naming an engine kernel");
+    let (host_result, carrier) = match &call.result {
+        ResolvedType::Host(h) if !h.preloaded() => (Some(h.clone()), h.carrier()),
+        t => (
+            None,
+            resolved_to_scalar(t).expect("an engine kernel's result is a scalar type"),
+        ),
+    };
+    let kreg = Box::new(KernelBinding {
+        func: id,
+        label: label.to_string(),
+        op: false,
+        host_result,
+        def: f.def.is_some(),
+    });
+    let binder = kernel_binder(k.name).expect("every catalog kernel has a binder");
+    (
+        bind(binder, k, args, Some(&call.ctys), carrier, Some(kreg)),
+        call.result,
+    )
+}
+
 impl KernelBinding {
     /// An integer kernel's result as the node's declared type: `n` bound to the host result type,
     /// whose own out-of-range error replaces the class carrier's (22003), as the type's class check
@@ -1243,8 +1278,8 @@ pub(crate) fn eval_kernel_arith(
 /// A scalar function kernel's call over its evaluated, non-NULL arguments: an integer-class host
 /// argument is read as its integer (the kernel computes over the class carrier), and `abs`
 /// (`int*_abs`) is computed here, range-checked at the class carrier `result` exactly as the
-/// built-in's, then bound to the declared result type. `None` for every other function, which the
-/// built-in arm then runs over the converted arguments.
+/// built-in's, then bound to the declared result type. `None` for every other function and a
+/// float's `abs`, which the built-in arm then runs over the converted arguments.
 #[inline(never)]
 pub(crate) fn eval_kernel_scalar(
     k: &KernelBinding,
@@ -1262,7 +1297,8 @@ pub(crate) fn eval_kernel_scalar(
     if !matches!(func, ScalarFunc::Abs) {
         return None;
     }
-    let n = kernel_int_arg(&vals[0]).expect("an integer kernel's operand");
+    // A float's abs (float_abs) is the built-in arm's.
+    let n = kernel_int_arg(&vals[0])?;
     Some(
         k.finish_int(
             n.checked_abs()

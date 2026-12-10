@@ -179,36 +179,38 @@ fn engine_kernels_enumeration() {
     assert_ne!(again[0].errors[0], "mutated");
 }
 
-// A catalog row's kernel that kernels.toml does not yet offer (host = false, builtin-registration.md
-// §7 step 6c item 1) is 0A000 wherever a registration could name it — a host function, a cast, a
-// CREATE FUNCTION definition — and engine_kernels does not list it; an unknown name stays 42883.
+// A catalog row's kernel that kernels.toml does not offer (host = false, builtin-registration.md §7
+// step 6c items 1 and 3: text_substring_regex needs a pattern compiled at resolve) is 0A000 wherever
+// a registration could name it — a host function, a cast, a CREATE FUNCTION definition — and
+// engine_kernels does not list it; an unknown name stays 42883.
 #[test]
 fn engine_kernel_not_offered() {
-    let k = crate::engine_kernel::engine_kernel_named("decimal_sqrt").expect("decimal_sqrt");
-    assert!(!k.host, "decimal_sqrt is offered");
+    let k = crate::engine_kernel::engine_kernel_named("text_substring_regex")
+        .expect("text_substring_regex");
+    assert!(!k.host, "text_substring_regex is offered");
     assert!(
         jed::engine_kernels()
             .iter()
-            .all(|i| i.name != "decimal_sqrt"),
+            .all(|i| i.name != "text_substring_regex"),
         "engine_kernels lists an unoffered kernel"
     );
     let e = register_err(HostFunction::engine_kernel(
-        "root",
-        vec!["decimal"],
-        "decimal",
-        "decimal_sqrt",
+        "pick",
+        vec!["text", "text"],
+        "text",
+        "text_substring_regex",
     ));
     assert_eq!(e.state.code(), "0A000", "{}", e.message);
     assert!(
         e.message
-            .contains("engine kernel decimal_sqrt is not offered to a registration"),
+            .contains("engine kernel text_substring_regex is not offered to a registration"),
         "message {:?}",
         e.message
     );
     let e = match kernel_types_builder().register_cast(HostCast::engine_kernel(
         "money",
         "i64",
-        "integer_to_hex",
+        "integer_eq",
         CastContext::Explicit,
     )) {
         Ok(_) => panic!("registered, want an error"),
@@ -218,7 +220,7 @@ fn engine_kernel_not_offered() {
     let mut s = db_ext(Environment::default(), &[]);
     let e = err_of(
         &mut s,
-        "CREATE FUNCTION root(decimal) RETURNS decimal LANGUAGE internal AS 'decimal_sqrt'",
+        "CREATE FUNCTION pick(text, text) RETURNS text LANGUAGE internal AS 'text_substring_regex'",
     );
     assert_eq!(e.state.code(), "0A000", "{}", e.message);
     let e = err_of(

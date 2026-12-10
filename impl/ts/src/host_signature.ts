@@ -307,8 +307,8 @@ export type GenericSignature = {
 // resolveGenericSignature reads a host function's declared argument and result type names
 // (newHostFunction): slots stays null when every slot is one concrete scalar or host type and the
 // result one fixed one, so such a function keeps the concrete path exactly. 42704 for an unknown
-// type, 42P13 for a result the slots cannot decide, and 22023 for a lane or engine kernel with a
-// generic signature.
+// type, 42P13 for a result the slots cannot decide, and 22023 for a lane kernel with a generic
+// signature or an engine kernel with a polymorphic or container one.
 export function resolveGenericSignature(
   types: readonly HostTypeEntry[],
   name: string,
@@ -344,14 +344,33 @@ export function resolveGenericSignature(
   const argTypes = slots.map((sl) => (concreteScalar(sl) ? sl.sig : NO_SIG));
   const result = rule.kind === "fixed" && concreteScalar(rule.fixed) ? rule.fixed.sig : NO_SIG;
   if (!generic) return { argTypes, result, slots: null, rule: null };
-  if (laneOrKernel !== null) {
-    const what = laneOrKernel === "engine" ? "an engine kernel" : "a lane kernel";
+  if (laneOrKernel === "lane") {
     throw engineError(
       "invalid_parameter_value",
-      `host function ${name}: ${what} takes concrete scalar argument and result types, not a family, polymorphic or container signature`,
+      `host function ${name}: a lane kernel takes concrete scalar argument and result types, not a family, polymorphic or container signature`,
+    );
+  }
+  if (laneOrKernel === "engine" && !engineKernelSignature(slots, rule)) {
+    // An engine kernel's contract slots name layout classes and built-in types, so a family slot
+    // meets one when every member does (builtin-registration.md §7 step 6c item 3); a polymorphic or
+    // container slot meets none a registration may name.
+    throw engineError(
+      "invalid_parameter_value",
+      `host function ${name}: an engine kernel takes concrete scalar or family argument types and a concrete scalar, promoted or same_as_input result, not a polymorphic or container signature`,
     );
   }
   return { argTypes, result, slots, rule };
+}
+
+// engineKernelSignature reports a generic signature an engine kernel may take: concrete scalar and
+// family slots, and a concrete scalar, promoted or same_as_input result.
+function engineKernelSignature(slots: readonly HostSlot[], rule: HostResultRule): boolean {
+  for (const sl of slots) if (!concreteScalar(sl) && sl.kind !== "family") return false;
+  return (
+    rule.kind === "promoted" ||
+    rule.kind === "sameAs" ||
+    (rule.kind === "fixed" && concreteScalar(rule.fixed))
+  );
 }
 
 // remapResolved returns t with every host type entry replaced through remap (freezeHosts' remap): a

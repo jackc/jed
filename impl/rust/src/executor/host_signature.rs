@@ -390,14 +390,15 @@ pub(crate) fn declared_name(d: &DeclaredType) -> String {
 /// The resolved signature of a host function (`register_function`): its argument types and result
 /// (the placeholder [`no_sig`] at a non-scalar position) and, for a generic function, its slots and
 /// result rule — `None` when every slot is one concrete scalar or host type and the result one fixed
-/// one, so such a function keeps the concrete path exactly. `fixed_kernel` names a lane or engine
-/// kernel, which takes concrete scalar types only (22023).
+/// one, so such a function keeps the concrete path exactly. `fixed_kernel` names a lane kernel, which
+/// takes concrete scalar types only, or an engine kernel, which takes concrete scalar or family slots
+/// and a concrete scalar, promoted or same_as_input result (22023 otherwise).
 pub(crate) fn resolve_host_signature(
     hosts: &HostTypeRegistry,
     func: &str,
     declared_args: &[DeclaredType],
     declared_result: &DeclaredType,
-    fixed_kernel: Option<&str>,
+    fixed_kernel: Option<FixedKernel>,
 ) -> Result<(Vec<SigType>, SigType, Option<Box<GenericSig>>)> {
     let mut slots = Vec::with_capacity(declared_args.len());
     let mut generic = false;
@@ -446,19 +447,66 @@ pub(crate) fn resolve_host_signature(
     if !generic {
         return Ok((arg_types, result, None));
     }
-    if let Some(what) = fixed_kernel {
-        return Err(EngineError::new(
-            SqlState::InvalidParameterValue,
-            format!(
-                "host function {func}: {what} takes concrete scalar argument and result types, not a family, polymorphic or container signature"
-            ),
-        ));
+    match fixed_kernel {
+        Some(FixedKernel::Lane) => {
+            return Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                format!(
+                    "host function {func}: a lane kernel takes concrete scalar argument and result types, not a family, polymorphic or container signature"
+                ),
+            ));
+        }
+        // An engine kernel's contract slots name layout classes and built-in types, so a family
+        // slot meets one when every member does (builtin-registration.md §7 step 6c item 3); a
+        // polymorphic or container slot meets none a registration may name.
+        Some(FixedKernel::Engine) if !engine_kernel_signature(&slots, &rule) => {
+            return Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                format!(
+                    "host function {func}: an engine kernel takes concrete scalar or family argument types and a concrete scalar, promoted or same_as_input result, not a polymorphic or container signature"
+                ),
+            ));
+        }
+        _ => {}
     }
     Ok((
         arg_types,
         result,
         Some(Box::new(GenericSig { slots, rule })),
     ))
+}
+
+/// The kernel kinds whose signatures are restricted ([`resolve_host_signature`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FixedKernel {
+    Lane,
+    Engine,
+}
+
+/// Whether a generic signature is one an engine kernel may take: concrete scalar and family slots,
+/// and a concrete scalar, promoted or same_as_input result.
+fn engine_kernel_signature(slots: &[GenSlot], rule: &GenResultRule) -> bool {
+    slots
+        .iter()
+        .all(|sl| sl.concrete_scalar() || sl.kind == GenSlotKind::Family)
+        && match rule {
+            GenResultRule::Promoted | GenResultRule::SameAs(_) => true,
+            GenResultRule::Fixed(sl) => sl.concrete_scalar(),
+            GenResultRule::Poly(_) => false,
+        }
+}
+
+/// The types slot `sl` admits at no conversion, for an engine kernel's contract check: its one type,
+/// or every member of its family.
+pub(crate) fn slot_sig_types(sl: &GenSlot) -> Vec<SigType> {
+    if sl.kind == GenSlotKind::Family {
+        return family_members(sl.family)
+            .0
+            .into_iter()
+            .map(SigType::Scalar)
+            .collect();
+    }
+    vec![sl.sig.clone()]
 }
 
 /// A host function's signature as slot names: its declared slots when generic, else one per
@@ -727,6 +775,28 @@ pub(crate) fn fresh_type(reg: &ExtensionRegistry, t: &ResolvedType) -> ResolvedT
 }
 
 impl GenericBinding {
+    /// A reserved registration's binding (its family slots) as the per-position conversions the
+    /// coercion pass adopts for it (builtin-registration.md §7 step 6c item 3): the type a typed
+    /// argument converts to where it is not its own, and the registered implicit cast converting a
+    /// host argument.
+    pub(crate) fn reserved_coercions(
+        self,
+        tys: &[ResolvedType],
+    ) -> (Vec<Option<ScalarType>>, Vec<Option<HostCastEntry>>) {
+        let targets = (0..tys.len())
+            .map(|i| {
+                if self.casts[i].is_some() || self.unknown[i] {
+                    return None;
+                }
+                match &self.target[i] {
+                    Some(t) if *t != tys[i] => resolved_to_scalar(t),
+                    _ => None,
+                }
+            })
+            .collect();
+        (targets, self.casts)
+    }
+
     /// Bind the type variable to `t`, or check `t` agrees with its binding.
     fn bind_elem(&mut self, t: &ResolvedType) -> bool {
         match &self.elem {
@@ -1271,6 +1341,11 @@ pub(crate) fn generic_host_call_node(
     call: GenericCall,
 ) -> (RExpr, ResolvedType) {
     let f = registry.function(id);
+    if f.ekernel.is_some() {
+        // A generic function naming an engine kernel (family slots, builtin-registration.md §7
+        // step 6c item 3) is the built-in node running the kernel at the call's types.
+        return generic_engine_kernel_node(registry, id, label, args, call);
+    }
     let result = call.result.clone();
     // The call's types as its kernel reads them (extensibility.md §4.2.8), described once here.
     let info = HostCallInfo {

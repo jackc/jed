@@ -179,10 +179,15 @@ pub(crate) fn volatility_name(v: Volatility) -> &'static str {
 /// (builtin-registration.md D2, D3, D12): an unknown kernel is `42883`; an arity, argument or result
 /// type the contract does not admit, a fact declared other than the kernel's (weaker or stronger),
 /// or a declared cost is `22023`; a kernel not offered to a registration is `0A000`. A fact left undeclared is the kernel's, so the registration's
-/// facts are always exactly the kernel's. Returns the kernel's row.
+/// facts are always exactly the kernel's. Returns the kernel's row. A generic function's family slots
+/// meet a contract slot when every member does, and its result rule (`promoted`, `same_as_input`)
+/// when the contract's result admits every type the rule can give (builtin-registration.md §7 step
+/// 6c item 3). While `seeding`, jed's own registrations (the reserved tier's) may name a kernel not
+/// offered to a host.
 pub(crate) fn resolve_engine_kernel(
     f: &mut HostFunction,
     kernel: &str,
+    seeding: bool,
 ) -> Result<&'static EngineKernelRow> {
     let Some(k) = engine_kernel_named(kernel) else {
         return Err(EngineError::new(
@@ -193,7 +198,7 @@ pub(crate) fn resolve_engine_kernel(
             ),
         ));
     };
-    if !k.host {
+    if !k.host && !seeding {
         return Err(not_offered(k, &format!("host function {}", f.name)));
     }
     let fail = |detail: String| {
@@ -218,22 +223,27 @@ pub(crate) fn resolve_engine_kernel(
             f.arg_types.len()
         )));
     }
-    for (i, t) in f.arg_types.iter().enumerate() {
-        if !admits(&k.args[i], t) {
-            return Err(fail(format!(
-                "does not accept {} as argument {} (it takes {})",
-                t.canonical_name(),
-                i + 1,
-                describe(&k.args[i])
-            )));
+    let (args, results) = contract_types(f);
+    for (i, types) in args.iter().enumerate() {
+        for t in types {
+            if !admits(&k.args[i], t) {
+                return Err(fail(format!(
+                    "does not accept {} as argument {} (it takes {})",
+                    t.canonical_name(),
+                    i + 1,
+                    describe(&k.args[i])
+                )));
+            }
         }
     }
-    if !admits(&k.result, &f.result) {
-        return Err(fail(format!(
-            "does not return {} (it returns {})",
-            f.result.canonical_name(),
-            describe(&k.result)
-        )));
+    for t in &results {
+        if !admits(&k.result, t) {
+            return Err(fail(format!(
+                "does not return {} (it returns {})",
+                t.canonical_name(),
+                describe(&k.result)
+            )));
+        }
     }
     if f.declared & (DECL_COST | DECL_SIZE_COST) != 0 {
         return Err(fail(
@@ -289,4 +299,28 @@ pub(crate) fn resolve_engine_kernel(
     f.cost = k.cost;
     f.per_byte = 0;
     Ok(k)
+}
+
+/// The types each argument of function `f` may have at no conversion and the result types it may
+/// return, which a kernel's contract must admit: a concrete function's own types; a generic one's
+/// slots (a family slot every member) and the result types its rule can give — its fixed type, an
+/// argument's types (`same_as_input`), or a promoted family slot's members.
+fn contract_types(f: &HostFunction) -> (Vec<Vec<SigType>>, Vec<SigType>) {
+    use crate::executor::{GenResultRule, GenSlotKind, slot_sig_types};
+    let Some(g) = &f.generic else {
+        let args = f.arg_types.iter().map(|t| vec![t.clone()]).collect();
+        return (args, vec![f.result.clone()]);
+    };
+    let args: Vec<Vec<SigType>> = g.slots.iter().map(slot_sig_types).collect();
+    let results = match &g.rule {
+        GenResultRule::SameAs(i) => args[*i].clone(),
+        GenResultRule::Promoted => g
+            .slots
+            .iter()
+            .position(|sl| sl.kind == GenSlotKind::Family)
+            .map_or_else(Vec::new, |i| args[i].clone()),
+        GenResultRule::Fixed(sl) => vec![sl.sig.clone()],
+        GenResultRule::Poly(_) => Vec::new(),
+    };
+    (args, results)
 }

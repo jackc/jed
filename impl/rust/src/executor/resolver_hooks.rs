@@ -189,9 +189,10 @@ fn no_named_no_star(name: &str, arg_names: Option<&[Option<String>]>, star: bool
 
 /// Run scalar hook `hook` over a call of `name` in an expression: its node and result type, or `None`
 /// to decline the call (an arity the hook does not take), which leaves it to the catalog's generic
-/// rows and the host functions. Inlined into the dispatch, so a hook call adds no frame to the
-/// recursive resolve path (cost.md §7.1).
-#[inline(always)]
+/// rows and the host functions. A frame of its own, never inlined: the dispatch is on the recursive
+/// path of every nested call, which should pay for one hook arm only when a hook runs (cost.md
+/// §7.1).
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_scalar_hook(
     hook: ResolverHook,

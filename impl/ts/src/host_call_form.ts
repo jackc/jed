@@ -188,8 +188,13 @@ export type HostCallForm = {
   // parameter's array (HostContext.variadic).
   variadicKw: boolean;
   // tier is the form's tier (D1, component_order.ts): its function's component's rank (a host
-  // operator's own component's), or FILE_TIER_RANK for a database's definition (funcdef.ts).
+  // operator's own component's), FILE_TIER_RANK for a database's definition (funcdef.ts), or
+  // RESERVED_TIER_RANK for a reserved function's.
   tier: number;
+  // entry is a reserved function's registration (reserved_functions.ts functionForms), whose id
+  // indexes the reserved tier's registrations rather than the host registry's; absent for a host
+  // function.
+  entry?: HostFuncEntry;
 };
 
 // formIdentity reports a form that passes the call's arguments to the parameters as written.

@@ -13,7 +13,7 @@
 // names dedicated resolvers own and a collatable host result (builtin-registration.md §3.8, §3.3
 // item 8) — declared planner facts on ord_value and flag_value (builtin-registration.md §3.3
 // item 1) — seven functions over the kernel context, non-strict registration and size-scaled
-// cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3; extensibility.md §4.2.4) — twelve
+// cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3; extensibility.md §4.2.4) — thirteen
 // functions naming engine kernels instead of callbacks, four of them bound to operators
 // (builtin-registration.md §3.2 item 5, D3; extensibility.md §4.2.5) — seven aggregates naming
 // engine aggregate kernels (builtin-registration.md §8 item 12 (a)) — thirteen functions with
@@ -805,7 +805,8 @@ function engineKernelAggregates(): KernelFn[] {
 
 // engineKernelFunctions name engine kernels (extensibility.md §4.2.5), registered in this order after
 // the context functions: the integer kernels over ord64, ord16 and i64, three text kernels over text,
-// and ord_plus_restated, int64_add restating the kernel's facts. ord_plus, ord_minus, ord_quot and ord16_plus also
+// ord_plus_restated, int64_add restating the kernel's facts, and magnitude, float_abs over a float
+// family slot with a promoted result. ord_plus, ord_minus, ord_quot and ord16_plus also
 // back the operators `ord64 + ord64`, `ord64 - ord64`, `ord64 / ord64` and `ord16 + ord16`
 // (registerLayouts).
 function engineKernelFunctions(): KernelFn[] {
@@ -823,6 +824,9 @@ function engineKernelFunctions(): KernelFn[] {
     { name: "glue", args: ["text", "text"], result: "text", kernel: "text_concat" },
     { name: "clip", args: ["text"], result: "text", kernel: "text_btrim" },
     { name: "ord_plus_restated", args: o64, result: "ord64", kernel: "int64_add", restated: true },
+    // A family slot and a promoted result over a row kernel offered once its rows registered
+    // through the public path (builtin-registration.md §7 step 6c item 3).
+    { name: "magnitude", args: ["family:float"], result: "promoted", kernel: "float_abs" },
   ];
 }
 
@@ -1145,13 +1149,14 @@ function componentOf(name: string, args: string[]): string {
   return `${LAYOUTS_COMPONENT_ID}/${name}(${args.join(",")})`;
 }
 
-// registerLayouts adds the nineteen types (two naming engine type codecs), their functions,
+// registerLayouts adds the twenty types (two naming engine type codecs), their functions,
 // json_size, jsonb_count, path_size,
 // lower(icase), mod(ord64, ord64), twice(text), widest and rung, the i64/ord64, i64/step64 and
-// boolean/flag casts, the implicit label → text cast, the wide chain's kernel casts, `ord64 + i64`,
+// boolean/flag casts, the implicit label → text cast, the wide chain's and twin16's kernel casts,
+// `ord64 + i64`,
 // `ord64 <-> ord64`, `ord64 ^ ord64`,
 // `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six lane-kernel functions, the six
-// aggregates, the seven context functions, the twelve engine-kernel functions, the seven
+// aggregates, the seven context functions, the thirteen engine-kernel functions, the seven
 // engine-kernel aggregates, the four operators, the thirteen generic-signature functions (signatureFunctions), the nine call-notation
 // functions (notationFunctions), the five typed functions (typedFunctions) and the eight named
 // kernels (kernels) to b, then the prefix operators, aggregate extras, set functions and set
@@ -1282,6 +1287,14 @@ function register(b: EnvironmentBuilder): void {
   // and no cast but the I/O casts to text.
   b.registerType({ name: "isodate", componentId: LAYOUTS_COMPONENT_ID, codec: "date_io" });
   b.registerType({ name: "rawbytes", componentId: LAYOUTS_COMPONENT_ID, codec: "bytea_io" });
+  // twin16 casts implicitly to two built-in integer types, i32 and i64, at one cost (below).
+  b.registerType({
+    name: "twin16",
+    componentId: LAYOUTS_COMPONENT_ID,
+    class: "int16",
+    input: ordInput,
+    output: ordOutput,
+  });
   for (const f of functions()) {
     b.registerFunction({
       name: f.name,
@@ -1344,6 +1357,14 @@ function register(b: EnvironmentBuilder): void {
     engineKernel: "int64_to_int16",
     context: "assignment",
   });
+  // twin16 reaches i32 and i64 at the default cost each: a call with one overload per integer type
+  // (abs) ties, as PostgreSQL's abs(int4) and abs(int8) would (host-types.md §11.1).
+  for (const [target, kernel] of [
+    ["i32", "int16_to_int32"],
+    ["i64", "int16_to_int64"],
+  ]) {
+    b.registerCast({ source: "twin16", target, engineKernel: kernel, context: "implicit" });
+  }
   for (const f of laneFunctions()) {
     b.registerFunction({
       name: f.name,

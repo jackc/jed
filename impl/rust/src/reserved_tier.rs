@@ -22,8 +22,9 @@
 //! is immutable once built.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
+use crate::executor::HostCallForm;
 use crate::executor::{
     AggregateKernel, ArithOp, CmpOp, FuncKind, KernelArgSlot, ResolvedType, ResolverHook,
     RowKernel, WindowKernel, family_matches, family_param_type, is_array_slot, is_element_slot,
@@ -31,7 +32,8 @@ use crate::executor::{
     register_resolver_hooks, resolved_to_scalar, resolved_type_of, scalar_result_type,
     window_kernel_plan,
 };
-use crate::kernels_gen::{ENGINE_KERNEL_ROWS, EngineKernelRow};
+use crate::extension::{ExtensionRegistry, HostFunction};
+use crate::kernels_gen::{ENGINE_KERNEL_ROWS, EngineKernelRow, RESERVED_FUNCTION_ROWS};
 use crate::operators::{AggregateDesc, OperatorDesc, SetReturningDesc, WindowDesc};
 use crate::types::ScalarType;
 
@@ -96,6 +98,14 @@ pub(crate) struct ReservedTier {
     /// >=`) by [`bin_op_slot`] and the two operand types, so resolving the commonest operators reads
     /// an array rather than hashing; `NO_KERNEL` where no row runs.
     bin_op_kernels: Option<Box<BinOpKernels>>,
+    /// The reserved component's scalar function registrations — every function row an engine
+    /// kernel implements, registered through `register_function` naming its kernel
+    /// (`RESERVED_FUNCTION_ROWS`, builtin-registration.md §7 step 6c item 3) — in registration
+    /// order, with their call forms by name and then argument count. Built once per process, on
+    /// first use ([`function_registrations`](Self::function_registrations)), and shared by every
+    /// environment, never copied.
+    fn_entries: OnceLock<Vec<Arc<HostFunction>>>,
+    fn_forms: OnceLock<HashMap<&'static str, Vec<Vec<HostCallForm<'static>>>>>,
 }
 
 /// The number of built-in scalar types, the dense operator index's type dimension.
@@ -885,6 +895,58 @@ impl ReservedTier {
     pub(crate) fn set_returning_rows(&self, name: &str) -> &[&'static SetReturningDesc] {
         self.set_returning_named
             .get(name)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    // --- the scalar function registrations ----------------------------------------------------
+
+    /// The reserved scalar function registrations, in registration order (an index is a reserved
+    /// form's `id`), registered on first use through the public registration a host makes, under
+    /// the reserved component: they are live for the rest of the process, so a process that never
+    /// resolves through them does not keep them (builtin-registration.md §7 step 6c item 3).
+    pub(crate) fn function_registrations(&'static self) -> &'static [Arc<HostFunction>] {
+        self.fn_entries.get_or_init(|| {
+            let mut r = ExtensionRegistry::seeding_reserved(self);
+            for row in RESERVED_FUNCTION_ROWS {
+                let f = HostFunction::engine_kernel(
+                    row.name,
+                    row.args.to_vec(),
+                    row.result,
+                    row.kernel,
+                );
+                if let Err(e) = r.register_function(f) {
+                    panic!("BUG: registering the reserved function {}: {e}", row.name);
+                }
+            }
+            r.functions
+        })
+    }
+
+    /// The call forms of the reserved scalar functions of `name` that take `nargs` arguments
+    /// positionally, in registration order, each of the reserved tier
+    /// ([`RESERVED_TIER`](crate::extension::RESERVED_TIER)): shared, built once with the
+    /// registrations.
+    pub(crate) fn function_forms(
+        &'static self,
+        name: &str,
+        nargs: usize,
+    ) -> &'static [HostCallForm<'static>] {
+        let forms = self.fn_forms.get_or_init(|| {
+            let mut m: HashMap<&'static str, Vec<Vec<HostCallForm<'static>>>> = HashMap::new();
+            for (id, f) in self.function_registrations().iter().enumerate() {
+                let f: &'static HostFunction = f;
+                let by_arity = m.entry(f.name.as_str()).or_default();
+                let n = f.arg_types.len();
+                if by_arity.len() <= n {
+                    by_arity.resize_with(n + 1, Vec::new);
+                }
+                by_arity[n].push(HostCallForm::reserved(id, f));
+            }
+            m
+        });
+        forms
+            .get(name)
+            .and_then(|by_arity| by_arity.get(nargs))
             .map_or(&[], Vec::as_slice)
     }
 

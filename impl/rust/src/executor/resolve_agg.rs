@@ -589,37 +589,6 @@ pub(crate) fn family_matches(slot: &str, t: &ResolvedType) -> bool {
     slot == "any" || arg_family(t) == Some(slot)
 }
 
-impl ReservedTier {
-    /// The matched scalar-function overload row for `name` over the resolved argument types: the
-    /// `kind="function"` catalog row whose `arg_families` agree by arity + per-slot family. `None`
-    /// ⇒ no overload (42883). `make_interval` resolves on its own named/defaulted path (§11).
-    pub(crate) fn lookup_scalar_overload(
-        &self,
-        name: &str,
-        arg_tys: &[ResolvedType],
-    ) -> Option<&'static OperatorDesc> {
-        self.function_rows(name).iter().copied().find(|o| {
-            o.arg_families.len() == arg_tys.len()
-                && std::iter::zip(o.arg_families, arg_tys).all(|(slot, t)| family_matches(slot, t))
-        })
-    }
-
-    /// Select the scalar-function overload for `name` over the resolved argument types, where an
-    /// argument of the untyped NULL type (a bare NULL, or a `$N` with no context) is unknown-typed
-    /// and adopts a slot's family (functions.md §9.1). `Ok(None)` when no built-in row matches (the
-    /// caller tries the host registry, then 42883); 42725 when the overloads cannot decide.
-    pub(crate) fn select_scalar_overload(
-        &self,
-        name: &str,
-        arg_tys: &[ResolvedType],
-    ) -> Result<Option<&'static OperatorDesc>> {
-        if !arg_tys.iter().any(|t| matches!(t, ResolvedType::Null)) {
-            return Ok(self.lookup_scalar_overload(name, arg_tys));
-        }
-        self.select_unknown_overload(name, arg_tys, None)
-    }
-}
-
 /// Whether a bare string literal can be read as a value of a slot's family: the families whose input
 /// the literal resolver converts (`resolve_node`'s `Literal::Text` arm), plus `text` itself and the
 /// unconstrained `any`. The numeric and boolean families are not among them.
@@ -638,73 +607,6 @@ pub(crate) fn literal_adapts(slot: &str) -> bool {
             | "jsonb"
             | "jsonpath"
     )
-}
-
-impl ReservedTier {
-    /// The unknown-argument rule of functions.md §9.1. An argument of the untyped NULL type is
-    /// unknown and matches any slot; so is a position marked in `literals` (a bare string literal),
-    /// which matches only the slots `literal_adapts` admits.
-    pub(crate) fn select_unknown_overload(
-        &self,
-        name: &str,
-        arg_tys: &[ResolvedType],
-        literals: Option<&[bool]>,
-    ) -> Result<Option<&'static OperatorDesc>> {
-        let literal = |i: usize| literals.is_some_and(|l| l[i]);
-        let unknown = |i: usize| matches!(arg_tys[i], ResolvedType::Null) || literal(i);
-        let candidates: Vec<&'static OperatorDesc> = self
-            .function_rows(name)
-            .iter()
-            .copied()
-            .filter(|o| {
-                o.arg_families.len() == arg_tys.len()
-                    && o.arg_families.iter().enumerate().all(|(i, slot)| {
-                        if literal(i) {
-                            literal_adapts(slot)
-                        } else {
-                            unknown(i) || family_matches(slot, &arg_tys[i])
-                        }
-                    })
-            })
-            .collect();
-        if candidates.len() <= 1 {
-            return Ok(candidates.first().copied());
-        }
-        let unknown: Vec<bool> = (0..arg_tys.len()).map(unknown).collect();
-        pick_by_unknown_positions(name, candidates, &unknown).map(Some)
-    }
-}
-
-/// Step 3 of the unknown-argument rule (functions.md §9.1), over two or more candidate rows: D9's
-/// one rule (builtin-registration.md), PostgreSQL's `func_select_candidate` unknown-position
-/// narrowing over each row's slot categories ([`family_category`]), the rule host candidates take
-/// too ([`pick_category_candidate`]). Exactly one must remain; anything else is 42725. The
-/// argument-coercion pass applies it to its tied built-in candidates too (arg-coercion.md §4).
-pub(crate) fn pick_by_unknown_positions(
-    name: &str,
-    candidates: Vec<&'static OperatorDesc>,
-    unknown: &[bool],
-) -> Result<&'static OperatorDesc> {
-    let pairs: Vec<Vec<(u8, bool)>> = candidates
-        .iter()
-        .map(|o| {
-            o.arg_families
-                .iter()
-                .enumerate()
-                .map(|(j, fam)| {
-                    if unknown[j] {
-                        family_category(fam)
-                    } else {
-                        (0, false)
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    match pick_category_candidate(&pairs, unknown) {
-        Some(i) => Ok(candidates[i]),
-        None => Err(ambiguous_func_overload(name)),
-    }
 }
 
 /// The concrete type an unknown-typed bind parameter adopts in a function slot of `family`
@@ -2399,19 +2301,19 @@ fn host_aggregate_bind(
     }
     if id.is_none()
         && let Some((chosen, _)) = match_coerced(
-            scope, name, args, &ids, &sig_of, &gen_of, false, false, rargs, tys, sub, params,
+            scope, name, args, &ids, &sig_of, &gen_of, None, false, rargs, tys, sub, params,
             tier_of,
         )?
     {
-        id = chosen.host;
+        id = Some(chosen.host);
         call = chosen.call;
     }
     if id.is_none()
         && let Some(literals) = bare_string_literals(args)
     {
         if let Some((lid, lcall)) = match_host_literal(
-            scope, name, args, &ids, &sig_of, &gen_of, rargs, tys, &literals, false, sub, params,
-            tier_of,
+            scope, name, args, &ids, &sig_of, &gen_of, None, rargs, tys, &literals, false, sub,
+            params, tier_of,
         )? {
             id = Some(lid);
             call = lcall;

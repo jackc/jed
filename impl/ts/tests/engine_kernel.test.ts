@@ -262,18 +262,21 @@ test("a registration must meet the kernel's contract (22023); an unknown kernel 
   );
 });
 
-// A catalog row's kernel that kernels.toml does not yet offer (host = false, builtin-registration.md
-// §7 step 6c item 1) is 0A000 wherever a registration could name it — a host function, a cast, a
-// CREATE FUNCTION definition — and engineKernels does not list it; an unknown name stays 42883.
+// A catalog row's kernel that kernels.toml does not offer (host = false, builtin-registration.md §7
+// step 6c items 1 and 3: text_substring_regex needs a pattern compiled at resolve) is 0A000 wherever
+// a registration could name it — a host function, a cast, a CREATE FUNCTION definition — and
+// engineKernels does not list it; an unknown name stays 42883.
 test("an unoffered kernel is 0A000 wherever a registration names it", () => {
-  const k = engineKernelNamed("decimal_sqrt");
-  assert.ok(k !== null && !k.host, "decimal_sqrt is a catalog kernel not offered");
-  assert.ok(!engineKernels().some((info) => info.name === "decimal_sqrt"));
+  const k = engineKernelNamed("text_substring_regex");
+  assert.ok(k !== null && !k.host, "text_substring_regex is a catalog kernel not offered");
+  assert.ok(!engineKernels().some((info) => info.name === "text_substring_regex"));
   const b = kernelTypesBuilder();
-  const err = errOf(() => b.registerFunction(kf("root", ["decimal"], "decimal", "decimal_sqrt")));
+  const err = errOf(() =>
+    b.registerFunction(kf("pick", ["text", "text"], "text", "text_substring_regex")),
+  );
   assert.equal(err.code(), "0A000");
   assert.ok(
-    err.message.includes("engine kernel decimal_sqrt is not offered to a registration"),
+    err.message.includes("engine kernel text_substring_regex is not offered to a registration"),
     err.message,
   );
   assert.equal(
@@ -281,7 +284,7 @@ test("an unoffered kernel is 0A000 wherever a registration names it", () => {
       b.registerCast({
         source: "money",
         target: "i64",
-        engineKernel: "integer_to_hex",
+        engineKernel: "integer_eq",
         context: "explicit",
       }),
     ).code(),
@@ -291,7 +294,7 @@ test("an unoffered kernel is 0A000 wherever a registration names it", () => {
   assert.equal(
     errOf(() =>
       s.execute(
-        "CREATE FUNCTION root(decimal) RETURNS decimal LANGUAGE internal AS 'decimal_sqrt'",
+        "CREATE FUNCTION pick(text, text) RETURNS text LANGUAGE internal AS 'text_substring_regex'",
       ),
     ).code(),
     "0A000",

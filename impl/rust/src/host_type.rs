@@ -2602,14 +2602,14 @@ pub(crate) struct HostOperatorEntry {
 }
 
 impl HostOperatorEntry {
-    /// The operator's tier (builtin-registration.md D1): the component that registered the
-    /// operator, not its function's, or [`FILE_TIER`](crate::extension::FILE_TIER) for a database's
-    /// operator definition.
+    /// The operator's tier (builtin-registration.md D1): the place of the component that registered
+    /// the operator, not its function's, plus one (after the reserved tier), or
+    /// [`FILE_TIER`](crate::extension::FILE_TIER) for a database's operator definition.
     pub(crate) fn tier(&self) -> usize {
         if self.def.is_some() {
             return crate::extension::FILE_TIER;
         }
-        self.component
+        self.component + 1
     }
 }
 

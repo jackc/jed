@@ -154,6 +154,7 @@ fn default_value(reg: &ExtensionRegistry, f: &HostFunction, p: usize) -> Value {
 /// One host function matched to a call's notation (PostgreSQL's expanded candidate): its slots in
 /// the call's argument order, how the call's arguments reach its parameters, and how many parameters
 /// take their defaults.
+#[derive(Clone)]
 pub(crate) struct HostCallForm<'a> {
     pub(crate) id: usize,
     /// The concrete slot of each call argument (the placeholder [`no_sig`] where the slot is
@@ -178,6 +179,28 @@ pub(crate) struct HostCallForm<'a> {
     /// [`FILE_TIER`](crate::extension::FILE_TIER) for a database's function definition
     /// (executor/funcdef.rs); for an operator's form, the operator's own component.
     pub(crate) tier: usize,
+    /// A reserved function's registration (`ReservedTier::function_forms`), whose `id` indexes the
+    /// reserved tier's registrations rather than the host registry's; `None` for a host function.
+    pub(crate) entry: Option<&'a HostFunction>,
+}
+
+impl HostCallForm<'static> {
+    /// The form of reserved function `f`, registration `id` of the reserved tier: its arguments as
+    /// declared, of the reserved tier (builtin-registration.md §7 step 6c item 3, D1).
+    pub(crate) fn reserved(id: usize, f: &'static HostFunction) -> HostCallForm<'static> {
+        HostCallForm {
+            id,
+            arg_types: Cow::Borrowed(f.arg_types.as_slice()),
+            generic: f.generic.as_deref().map(Cow::Borrowed),
+            params: None,
+            nvargs: 0,
+            ndargs: 0,
+            ambiguous: false,
+            keyword: false,
+            tier: crate::extension::RESERVED_TIER,
+            entry: Some(f),
+        }
+    }
 }
 
 impl<'a> HostCallForm<'a> {
@@ -258,6 +281,7 @@ pub(crate) fn operator_forms<'a>(
             ambiguous: false,
             keyword: false,
             tier: o.tier(),
+            entry: None,
         }
     })
     .collect()
@@ -351,6 +375,7 @@ fn call_form<'a>(
         ambiguous: false,
         keyword: variadic_kw,
         tier: 0,
+        entry: None,
     };
     // The form's slots in call order; `None` for an identity form (the declared slots).
     let eff: Option<Vec<GenSlot>> = if named {

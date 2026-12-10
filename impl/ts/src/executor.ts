@@ -570,6 +570,11 @@ import {
 } from "./host_call_form.ts";
 import { aggregateTiers, earliestTier, formTiers, type TierOf } from "./component_order.ts";
 import {
+  bindReservedCall,
+  functionForms as reservedFunctionForms,
+  reservedExactForm,
+} from "./reserved_functions.ts";
+import {
   HostSetStream,
   hostSetRowsSteps,
   openHostSetSteps,
@@ -614,10 +619,7 @@ import {
   type CatPair,
   castsHostToBuiltin,
   hostSlotArgs,
-  hostSlotCast,
   isHostRegistered,
-  familyCategory,
-  pickCategoryCandidate,
   pickHostUnknownCandidate,
   type SetopConvert,
   sigCategory,
@@ -1221,7 +1223,6 @@ import {
   kernelNotOffered,
   kregEqual,
   kregOf,
-  rowKernelAt,
   windowKernelAt,
 } from "./engine_kernel.ts";
 import type { PendingEvent } from "./notify.ts";
@@ -54274,7 +54275,7 @@ function resolveHostAggregateCall(
       ids,
       sigOf,
       genOf,
-      false,
+      null,
       false,
       e.args,
       rargs,
@@ -54297,6 +54298,7 @@ function resolveHostAggregateCall(
         ids,
         sigOf,
         genOf,
+        null,
         false,
         e.args,
         rargs,
@@ -55885,37 +55887,6 @@ export function familyMatches(slot: string, t: ResolvedType): boolean {
   return slot === "any" || argFamily(t) === slot;
 }
 
-// lookupScalarOverload returns the matched scalar-function overload row for name over the resolved
-// argument types: the kind === "function" catalog row whose argFamilies agree by arity + per-slot
-// family, read from reserved tier t. undefined ⇒ no overload (42883). make_interval resolves on
-// its own path (§11).
-export function lookupScalarOverload(
-  t: ReservedTier,
-  name: string,
-  tys: ResolvedType[],
-): OperatorDesc | undefined {
-  return t
-    .functionRows(name)
-    .find(
-      (o) =>
-        o.argFamilies.length === tys.length &&
-        o.argFamilies.every((slot, i) => familyMatches(slot, tys[i]!)),
-    );
-}
-
-// selectScalarOverload selects the scalar-function overload for name over the resolved argument
-// types, where an argument of the untyped NULL type (a bare NULL, or a $N with no context) is
-// unknown-typed and adopts a slot's family (functions.md §9.1). undefined when no built-in row
-// matches (the caller tries the host registry, then 42883); 42725 when the overloads cannot decide.
-export function selectScalarOverload(
-  t: ReservedTier,
-  name: string,
-  tys: ResolvedType[],
-): OperatorDesc | undefined {
-  if (!tys.some((ty) => ty.kind === "null")) return lookupScalarOverload(t, name, tys);
-  return selectUnknownOverload(t, name, tys, null);
-}
-
 // LITERAL_FAMILIES are the slot families a bare string literal can be read as: those whose input
 // the literal resolver converts (resolveNode's text-literal case), plus text itself and the
 // unconstrained any. The numeric and boolean families are not among them.
@@ -55936,53 +55907,6 @@ const LITERAL_FAMILIES = new Set([
 // literalAdapts reports a slot family a bare string literal can be read as (LITERAL_FAMILIES).
 export function literalAdapts(family: string): boolean {
   return LITERAL_FAMILIES.has(family);
-}
-
-// selectUnknownOverload is the unknown-argument rule of functions.md §9.1. An argument of the
-// untyped NULL type is unknown and matches any slot; so is a position marked in literals (a bare
-// string literal), which matches only the LITERAL_FAMILIES slots.
-export function selectUnknownOverload(
-  t: ReservedTier,
-  name: string,
-  tys: ResolvedType[],
-  literals: boolean[] | null,
-): OperatorDesc | undefined {
-  const literal = (i: number): boolean => literals !== null && literals[i]!;
-  const unknown = (i: number): boolean => tys[i]!.kind === "null" || literal(i);
-  const candidates = t.functionRows(name).filter(
-    (o) =>
-      o.argFamilies.length === tys.length &&
-      o.argFamilies.every((slot, i) =>
-        literal(i) ? LITERAL_FAMILIES.has(slot) : unknown(i) || familyMatches(slot, tys[i]!),
-      ),
-  );
-  if (candidates.length <= 1) return candidates[0];
-  return pickByUnknownPositions(
-    name,
-    candidates,
-    tys.map((_, i) => unknown(i)),
-  );
-}
-
-// NO_CAT_PAIR fills a known position of pickByUnknownPositions' rows, which the rule never reads.
-const NO_CAT_PAIR: CatPair = { cat: "", pref: false };
-
-// pickByUnknownPositions is step 3 of the unknown-argument rule (functions.md §9.1), over two or
-// more candidate rows: D9's one rule (builtin-registration.md), PostgreSQL's func_select_candidate
-// unknown-position narrowing over each row's slot categories (familyCategory), the rule host
-// candidates take too (pickCategoryCandidate). Exactly one must remain; anything else is 42725. The
-// argument-coercion pass applies it to its tied built-in candidates too (arg-coercion.md §4).
-export function pickByUnknownPositions(
-  name: string,
-  candidates: OperatorDesc[],
-  unknown: boolean[],
-): OperatorDesc {
-  const pairs = candidates.map((o) =>
-    o.argFamilies.map((fam, j) => (unknown[j] ? familyCategory(fam) : NO_CAT_PAIR)),
-  );
-  const k = pickCategoryCandidate(pairs, unknown);
-  if (k < 0) throw ambiguousFuncOverload(name);
-  return candidates[k]!;
 }
 
 // familyParamType is the concrete type an unknown-typed bind parameter adopts in a function slot of
@@ -57129,7 +57053,6 @@ export function resolveScalarFunc(
       scope.catalog.traceSequence(first.literal.text);
     }
   }
-  const name = e.name as ScalarFuncName;
   const rargs: RExpr[] = [];
   const tys: ResolvedType[] = [];
   for (const a of e.args) {
@@ -57137,95 +57060,49 @@ export function resolveScalarFunc(
     rargs.push(r.node);
     tys.push(r.type);
   }
-  // Pick the overload by argument families and its result type by the catalog `result` code
-  // (extensibility.md §5) — by the SPELLED name, so `power(numeric,numeric)` and `power(float,float)`
-  // both resolve (the decimal `power` row has no `pow` alias, matching Rust/Go).
-  let desc = selectScalarOverload(reservedOf(scope), name, tys);
-  let literals: boolean[] | null = null;
-  if (!desc) {
-    // Host-registered scalar function (extensibility.md §4.2): exact scalar signature, no implicit
-    // promotion. A built-in overload (above) always wins; a host function is reached only when no
-    // built-in matches. `id` indexes the frozen registry; the kernel is reached by id at eval. A
-    // function with defaults or a variadic parameter takes the call in the form its notation gives
-    // it (extensibility.md §4.2.7).
-    const forms = callForms(hostRegistryOf(scope), e.name, tys.length, null, false);
-    const exact = hostExactSigMatch(formSigs(forms), formIndexes(forms), tys);
-    if (exact !== null) {
-      return finishHostCall(scope, e.name, forms[exact]!, rargs, null, false, params, e.args);
-    }
-    // No signature matches as written: the cheapest implicit argument coercions select among the
-    // built-in and host overloads (arg-coercion.md §4) — sqrt(2) takes sqrt(decimal), sin(1)
-    // sin(float), a host f(i64) an i32 argument.
-    const coerced = resolveCoercedCall(scope, name, forms, e.args, rargs, tys, ag, params);
-    if (coerced !== null && "node" in coerced) return coerced;
-    if (coerced !== null) desc = coerced.desc;
-    if (!desc) {
-      // No overload takes the bare string literals as text, so retry with them unknown-typed, as
-      // PostgreSQL types them (functions.md §9.1): sha256('abc') reads 'abc' as bytea input. The
-      // built-in overloads are tried first, then the host-registered functions.
-      literals = bareStringLiterals(e.args);
-      if (literals) {
-        desc = selectUnknownOverload(reservedOf(scope), name, tys, literals);
-        if (!desc) {
-          const host = resolveHostLiteralCall(
-            scope,
-            name,
-            forms,
-            false,
-            e.args,
-            rargs,
-            tys,
-            literals,
-            ag,
-            params,
-          );
-          if (host !== null) return host;
-        }
-      }
-    }
-    if (!desc) throw noFuncOverload(name);
+  // The reserved registrations of the name (every catalog row an engine kernel implements,
+  // registered through registerFunction) and the host functions' forms, through the host signature
+  // matcher (builtin-registration.md §7 step 6c item 3).
+  return matchScalarCall(scope, e.name, e.args, rargs, tys, ag, params);
+}
+
+// matchScalarCall resolves a scalar function call of resolved arguments rargs, of types tys, through
+// the host signature matcher over the reserved registrations of its name and the host functions'
+// forms (builtin-registration.md §7 step 6c item 3; extensibility.md §4.2): a reserved registration
+// matching exactly — every argument its slot's type, a family slot's member — then a host signature
+// matching exactly; then the argument-coercion pass over every candidate, a tie going to the earliest
+// tier (D1 item 2), the reserved registrations first; then, with no candidate, the retry with the bare
+// string literals unknown-typed, the earliest tier with a candidate deciding (D1 item 3). No
+// candidate is 42883.
+function matchScalarCall(
+  scope: Scope,
+  name: string,
+  args: Expr[],
+  rargs: RExpr[],
+  tys: ResolvedType[],
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const reg = hostRegistryOf(scope);
+  const reserved = reservedFunctionForms(reservedTierOf(reg), name, tys.length);
+  const k = reservedExactForm(reserved, tys);
+  if (k >= 0) {
+    return bindReservedCall(scope, name, reserved[k]!.entry!, args, rargs, tys, null, ag, params);
   }
-  // An unknown-typed argument adopts its slot's family (functions.md §9.1): a bare $N, or a bare
-  // string literal marked in literals, is re-resolved with that family's type (recording a $N's
-  // type, input-converting a literal); a bare NULL stays a NULL node of that type.
-  for (let i = 0; i < tys.length; i++) {
-    const literal = literals !== null && literals[i]!;
-    if (tys[i]!.kind !== "null" && !literal) continue;
-    const st = familyParamType(desc.argFamilies[i]!);
-    if (st === null) continue;
-    if (literal || e.args[i]!.kind === "param") {
-      const r = resolve(scope, e.args[i]!, st, ag, params);
-      rargs[i] = r.node;
-      tys[i] = r.type;
-    } else {
-      tys[i] = resolvedTypeOf(st);
-    }
+  let forms = callForms(reg, name, tys.length, null, false);
+  const exact = hostExactSigMatch(formSigs(forms), formIndexes(forms), tys);
+  if (exact !== null) {
+    return finishHostCall(scope, name, forms[exact]!, rargs, null, false, params, args);
   }
-  // The row's arm is its engine kernel at these argument types (kernels.toml builtin,
-  // builtin-registration.md §7 step 6c item 1), bound as a registration naming it would be.
-  const rk = rowKernelAt(reservedOf(scope), desc, tys);
-  if (rk === null) {
-    throw new Error(`BUG: catalog function ${name} has no engine kernel at its argument types`);
+  if (reserved.length > 0) forms = [...reserved, ...forms];
+  const coerced = resolveCoercedCallWith(scope, name, forms, false, args, rargs, tys, ag, params);
+  if (coerced !== null) return coerced;
+  const literals = bareStringLiterals(args);
+  if (literals !== null) {
+    const r = resolveHostLiteralCall(scope, name, forms, false, args, rargs, tys, literals, ag, params);
+    if (r !== null) return r;
   }
-  const epoch =
-    name === "date_part" &&
-    rargs[0]?.kind === "constText" &&
-    rargs[0].value.toLowerCase() === "epoch";
-  params.nonimmutable ||= desc.volatility !== "immutable" && !epoch;
-  params.attemptUnsafe ||= desc.volatility === "volatile";
-  const result = scalarResultType(desc.result, tys);
-  const node = rk.bind({
-    k: rk.kernel,
-    args: rargs,
-    tys,
-    lhs: null,
-    rhs: null,
-    elem: null,
-    result,
-    scope,
-    params,
-  });
-  return { node, type: resolvedTypeOf(result) };
+  throw noFuncOverload(name);
 }
 
 // An argument's source for the argument-coercion pass (arg-coercion.md §4): a typed value (ty null
@@ -57248,9 +57125,9 @@ export function argSource(e: Expr, t: ResolvedType): ArgSource {
 }
 
 // argSourceSig is a typed source's host signature type; null for an unknown or container argument. A
-// literal is its default type.
+// literal is its default type. A preloaded type's signature is its built-in scalar (sigOfResolved).
 export function argSourceSig(src: ArgSource): HostSig | null {
-  if (src.kind === "typed") return src.host ?? src.ty;
+  if (src.kind === "typed") return src.host !== undefined ? (src.host.scalar ?? src.host) : src.ty;
   if (src.kind === "intLiteral") return "i64";
   if (src.kind === "decimalLiteral") return "decimal";
   return null;
@@ -57294,11 +57171,10 @@ export function decimalArgument(t: ResolvedType): boolean {
     cheapestCoercion({ kind: "typed", ty: resolvedToScalar(t) }, to => to === "decimal") !== null;
 }
 
-// One overload considered by the coercion pass: a built-in catalog row or a host function (by
-// registry id), its total score, and the type each coerced position converts to.
+// One overload considered by the coercion pass: a candidate (by form index or registry id), its total
+// score, and the type each coerced position converts to.
 interface CoercedCandidate {
-  builtin: OperatorDesc | null;
-  host: number | null;
+  host: number;
   score: number;
   targets: (ScalarType | null)[];
   // Per position, the registered implicit host cast that converts it (host-types.md §6.2), or null.
@@ -57307,49 +57183,11 @@ interface CoercedCandidate {
   gen?: GenericBinding;
 }
 
-// scoreBuiltin scores a built-in row against the call (arg-coercion.md §4): a family slot costs 0
-// for any member type, any, or an unknown-typed argument, else the cheapest row into one of its
-// member types. A host-registered argument fits a slot through the one registered implicit cast
-// into a member type, at the cast's coercion cost (host-types.md §5.2). null when some position is
-// not admitted.
-function scoreBuiltin(
-  registry: HostFunctions | null,
-  desc: OperatorDesc,
-  srcs: ArgSource[],
-  tys: ResolvedType[],
-): CoercedCandidate | null {
-  let score = 0;
-  const targets: (ScalarType | null)[] = [];
-  let casts: (HostCastEntry | null)[] | undefined;
-  for (let i = 0; i < desc.argFamilies.length; i++) {
-    const slot = desc.argFamilies[i]!;
-    const src = srcs[i]!;
-    if (src.kind === "unknown" || familyMatches(slot, tys[i]!)) {
-      targets.push(null);
-      continue;
-    }
-    if (src.kind === "typed" && src.host !== undefined && !src.host.preloaded()) {
-      const hc = hostSlotCast(registry, src.host, slot);
-      if (hc === null) return null;
-      if (casts === undefined) casts = srcs.map(() => null);
-      score += hc.cost;
-      casts[i] = hc;
-      targets.push(null);
-      continue;
-    }
-    const c = cheapestCoercion(srcs[i]!, (to) => argFamily(resolvedTypeOf(to)) === slot);
-    if (c === null) return null;
-    score += c.cost;
-    targets.push(c.to);
-  }
-  return { builtin: desc, host: null, score, targets, casts };
-}
-
 // scoreHost scores a host function against the call: a host slot names one type, which only that
 // type, or an unknown-typed argument (functions.md §9.1), matches at 0; a registered implicit cast
 // into it costs the cast's coercion cost (HostCastSpec.cost, builtin-registration.md D9).
 function scoreHost(
-  registry: HostFunctions,
+  registry: HostFunctions | null,
   id: number,
   argTypes: readonly HostSig[],
   srcs: ArgSource[],
@@ -57373,7 +57211,7 @@ function scoreHost(
     if (own === null && src.kind === "typed" && src.host === undefined && src.rt !== undefined) {
       // A catalog type's value reaches a slot only through a database's implicit catalog cast
       // (builtin-registration.md D12b).
-      const hc = registry.catalogCast(src.rt, sigResolved(slot), "implicit");
+      const hc = registry?.catalogCast(src.rt, sigResolved(slot), "implicit") ?? null;
       if (hc === null) return null;
       score += hc.cost;
       casts[i] = hc;
@@ -57381,7 +57219,7 @@ function scoreHost(
       continue;
     }
     if (sigIsHost(slot) || (src.kind === "typed" && src.host !== undefined)) {
-      const hc = own === null ? null : registry.implicitCast(own, slot);
+      const hc = own === null || registry === null ? null : registry.implicitCast(own, slot);
       if (hc === null) return null;
       score += hc.cost;
       casts[i] = hc;
@@ -57393,29 +57231,7 @@ function scoreHost(
     score += c.cost;
     targets.push(c.to);
   }
-  return { builtin: null, host: id, score, targets, casts };
-}
-
-// resolveCoercedCall is the argument-coercion pass (arg-coercion.md §4), reached when no built-in
-// row and no host signature matches the call as written. Every built-in row and host function of
-// the call's name and arity is scored by the summed cost of its coercions; the minimum wins. Among
-// tied candidates a built-in beats a host function, the §9.1 unknown-position rule picks among the
-// tied built-ins (or, with none, the host rule of host-types.md §6.2 among the tied host
-// functions), and anything still tied is 42725. null
-// when no candidate admits the call. A selected built-in row comes back as {desc}, with rargs and
-// tys updated in place for the caller's adoption; a selected host function comes back as its
-// resolved node.
-function resolveCoercedCall(
-  scope: Scope,
-  name: string,
-  forms: HostCallForm[],
-  args: Expr[],
-  rargs: RExpr[],
-  tys: ResolvedType[],
-  ag: AggCtx,
-  params: ParamTypes,
-): { desc: OperatorDesc } | { node: RExpr; type: ResolvedType } | null {
-  return resolveCoercedCallWith(scope, name, forms, true, false, args, rargs, tys, ag, params);
+  return { host: id, score, targets, casts };
 }
 
 // resolveCoercedHostCall is the argument-coercion pass over host forms alone (a host operator's,
@@ -57431,31 +57247,33 @@ export function resolveCoercedHostCall(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } | null {
-  const r = resolveCoercedCallWith(scope, name, forms, false, op, args, rargs, tys, ag, params);
-  return r !== null && "node" in r ? r : null;
+  return resolveCoercedCallWith(scope, name, forms, op, args, rargs, tys, ag, params);
 }
 
-// resolveCoercedCallWith scores every built-in row of the call's name and arity (when builtins) and
-// every host form (extensibility.md §4.2.7) as resolveCoercedCall describes.
+// resolveCoercedCallWith is the argument-coercion pass (arg-coercion.md §4), reached when no
+// signature matches the call as written: every form (extensibility.md §4.2.7) — a scalar call's
+// reserved registrations first — is scored by the summed cost of its coercions; the minimum wins. A
+// tie goes to the earliest tier (D1 item 2), the host rule of host-types.md §6.2 picks among the
+// tied candidates of one tier, and anything still tied is 42725. null when no candidate admits the
+// call.
 function resolveCoercedCallWith(
   scope: Scope,
   name: string,
   forms: HostCallForm[],
-  builtins: boolean,
   op: boolean,
   args: Expr[],
   rargs: RExpr[],
   tys: ResolvedType[],
   ag: AggCtx,
   params: ParamTypes,
-): { desc: OperatorDesc } | { node: RExpr; type: ResolvedType } | null {
+): { node: RExpr; type: ResolvedType } | null {
   const chosen = matchCoerced(
     scope,
     name,
     formIndexes(forms),
     formSigs(forms),
     formGens(forms),
-    builtins,
+    formEntries(forms),
     op,
     args,
     rargs,
@@ -57465,13 +57283,38 @@ function resolveCoercedCallWith(
     formTiers(forms),
   );
   if (chosen === null) return null;
-  if (chosen.builtin !== null) return { desc: chosen.builtin };
+  const e = forms[chosen.host]!.entry;
+  if (e !== undefined) return bindReservedCall(scope, name, e, args, rargs, tys, null, ag, params);
   return finishHostCall(scope, name, forms[chosen.host]!, rargs, chosen.call, op, params, args);
 }
 
 // HostGenericOf reads host candidate id's generic function (extensibility.md §4.2.6), or null for a
 // concrete one; a null HostGenericOf (the host aggregates) has none.
 type HostGenericOf = ((id: number) => HostFuncEntry | null) | null;
+
+// HostReservedOf reads candidate id's reserved registration (a reserved function's form,
+// reserved_functions.ts functionForms), or undefined for a host candidate; a null HostReservedOf has
+// none.
+type HostReservedOf = ((id: number) => HostFuncEntry | undefined) | null;
+
+// formEntries is HostReservedOf over forms, null when no form is a reserved function's.
+function formEntries(forms: readonly HostCallForm[]): HostReservedOf {
+  for (const f of forms) if (f.entry !== undefined) return (k) => forms[k]!.entry;
+  return null;
+}
+
+// reservedCoercions is a reserved registration's generic binding (its family slots) as the
+// per-position conversions the coercion pass adopts for it: the registered implicit cast converting a
+// host argument, or the type a typed argument converts to where it is not its own.
+function reservedCoercions(c: CoercedCandidate, tys: readonly ResolvedType[]): CoercedCandidate {
+  const b = c.gen!;
+  const targets = tys.map((t, i) => {
+    const to = b.target[i]!;
+    if (b.casts[i] !== null || b.unknown[i] || to === null || resolvedTypeEqual(to, t)) return null;
+    return resolvedToScalar(to);
+  });
+  return { host: c.host, score: c.score, targets, casts: b.casts };
+}
 
 // callArgs is the call's arguments as a generic binding reads them.
 function callArgs(args: Expr[], srcs: readonly ArgSource[], tys: readonly ResolvedType[]): CallArg[] {
@@ -57484,19 +57327,20 @@ function sigPairs(sigs: readonly HostSig[]): CatPair[] {
   return sigs.map(sigCategory);
 }
 
-// matchCoerced is the coercion pass of resolveCoercedCallWith over the built-in rows (when
-// builtins) and the host candidates hostIds, whose argument types sigOf reads (a host function's or
-// a host aggregate's — extensibility.md §4.2.3), and generic functions genOf reads, bound by
-// bindGeneric: the chosen candidate, with rargs and tys rewritten for its coercions (a re-resolved
-// literal, a cast node, an unknown argument adopting its host slot) and, for a generic one, its
-// per-call types. null when no candidate admits the call.
+// matchCoerced is the coercion pass of resolveCoercedCallWith over the candidates hostIds, whose
+// argument types sigOf reads (a host function's, a reserved function's or a host aggregate's —
+// extensibility.md §4.2.3), generic functions genOf reads, bound by bindGeneric, and reserved
+// registrations resOf reads: the chosen candidate, with rargs and tys rewritten for its coercions (a
+// re-resolved literal, a cast node, an unknown argument adopting its host slot — a reserved
+// registration's adopted as it binds) and, for a generic one, its per-call types. null when no
+// candidate admits the call.
 function matchCoerced(
   scope: Scope,
   name: string,
   hostIds: number[],
   sigOf: (id: number) => readonly HostSig[],
   genOf: HostGenericOf,
-  builtins: boolean,
+  resOf: HostReservedOf,
   op: boolean,
   args: Expr[],
   rargs: RExpr[],
@@ -57504,28 +57348,19 @@ function matchCoerced(
   ag: AggCtx,
   params: ParamTypes,
   tierOf: TierOf | null,
-):
-  | { builtin: OperatorDesc; host: null; call: null }
-  | { builtin: null; host: number; call: GenericCall | null }
-  | null {
+): { host: number; call: GenericCall | null } | null {
   const srcs = args.map((a, i) => argSource(a, tys[i]!));
   let cands: CoercedCandidate[] = [];
   const registry = hostRegistryOf(scope);
-  if (builtins) {
-    for (const o of reservedTierOf(registry).functionRows(name)) {
-      if (o.argFamilies.length !== args.length) continue;
-      const c = scoreBuiltin(registry, o, srcs, tys);
-      if (c !== null) cands.push(c);
-    }
-  }
   let cargs: CallArg[] | null = null;
-  if (registry !== null) {
+  // A reserved registration (resOf) is scored with no host registry too.
+  if (registry !== null || resOf !== null) {
     for (const id of hostIds) {
       const fn = genOf === null ? null : genOf(id);
       if (fn !== null) {
         cargs ??= callArgs(args, srcs, tys);
         const b = bindGeneric(registry, fn, cargs, false);
-        if (b !== null) cands.push({ builtin: null, host: id, score: b.score, targets: [], gen: b });
+        if (b !== null) cands.push({ host: id, score: b.score, targets: [], gen: b });
         continue;
       }
       const c = scoreHost(registry, id, sigOf(id), srcs);
@@ -57535,24 +57370,16 @@ function matchCoerced(
   if (cands.length === 0) return null;
   const min = Math.min(...cands.map((c) => c.score));
   cands = cands.filter((c) => c.score === min);
-  if (cands.some((c) => c.builtin !== null)) {
-    cands = cands.filter((c) => c.builtin !== null);
-  } else if (tierOf !== null) {
-    // A tie between components goes to the earliest: a later component, a database's definitions
-    // included, changes resolution only by a strictly cheaper match (D1 item 2, D12 item 4).
-    cands = earliestTier(cands, (c) => tierOf(c.host!));
+  if (tierOf !== null) {
+    // A tie between components goes to the earliest: the reserved registrations first, and a later
+    // component, a database's definitions included, changes resolution only by a strictly cheaper
+    // match (D1 item 2, D12 item 4).
+    cands = earliestTier(cands, (c) => tierOf(c.host));
   }
   const unknown = srcs.map((s) => s.kind === "unknown");
   let chosen: CoercedCandidate;
   if (cands.length === 1) {
     chosen = cands[0]!;
-  } else if (cands[0]!.builtin !== null) {
-    const pick = pickByUnknownPositions(
-      name,
-      cands.map((c) => c.builtin!),
-      unknown,
-    );
-    chosen = cands.find((c) => c.builtin === pick)!;
   } else {
     if (cands.some((c) => c.gen !== undefined)) {
       cands = mostExactCoerced(cands, sigOf, srcs, unknown);
@@ -57561,7 +57388,7 @@ function matchCoerced(
     // as PostgreSQL's candidate set holds them (host-types.md §6.2).
     const k = pickHostUnknownCandidate(
       cands.map((c) =>
-        c.gen !== undefined ? slotPairs(genOf!(c.host!)!.slots!) : sigPairs(sigOf(c.host!)),
+        c.gen !== undefined ? slotPairs(genOf!(c.host)!.slots!) : sigPairs(sigOf(c.host)),
       ),
       unknown,
       op && !unknown.includes(false) ? builtinOperatorSlots(reservedOf(scope), name) : [],
@@ -57569,12 +57396,17 @@ function matchCoerced(
     if (k < 0) throw ambiguousFuncOverload(name);
     chosen = cands[k]!;
   }
-  if (chosen.gen !== undefined) {
+  const reserved = resOf !== null && resOf(chosen.host) !== undefined;
+  if (chosen.gen !== undefined && reserved) {
+    // A reserved registration adopts its coercions as below, as jed's own functions always have: a
+    // family slot's target, or the registered implicit cast converting a host argument.
+    chosen = reservedCoercions(chosen, tys);
+  } else if (chosen.gen !== undefined) {
     // A generic function's binding converts its arguments and decides its result
     // (extensibility.md §4.2.6).
-    const id = chosen.host!;
+    const id = chosen.host;
     const call = adoptGeneric(scope, name, genOf!(id)!, chosen.gen, cargs!, args, rargs, tys, ag, params);
-    return { builtin: null, host: id, call };
+    return { host: id, call };
   }
   // Adopt the coerced types. A bare numeric constant is resolved again in its slot's type (an f64
   // or f32 float slot, a narrower host integer), as literal adaptation; an integer bound for a
@@ -57604,8 +57436,9 @@ function matchCoerced(
       tys[i] = resolvedTypeOf(to);
     }
   }
-  if (chosen.builtin !== null) return { builtin: chosen.builtin, host: null, call: null };
-  const id = chosen.host!;
+  const id = chosen.host;
+  // A reserved registration's unknown arguments are adopted as it binds (bindReservedCall).
+  if (reserved) return { host: id, call: null };
   // An unknown-typed argument adopts its slot's declared type (functions.md §9.1).
   const argTypes = sigOf(id);
   for (let i = 0; i < argTypes.length; i++) {
@@ -57614,7 +57447,7 @@ function matchCoerced(
     rargs[i] = r.node;
     tys[i] = r.type;
   }
-  return { builtin: null, host: id, call: null };
+  return { host: id, call: null };
 }
 
 // mostExactCoerced keeps, among the coercion pass's tied host candidates of which one is generic
@@ -57641,12 +57474,13 @@ function mostExactCoerced(
   return kept.filter((_, k) => counts[k] === best);
 }
 
-// resolveHostLiteralCall is the host half of the bare-string-literal retry (functions.md §9.1): the
-// host functions of the call's name and arity whose declared type matches every typed argument
-// exactly, an untyped NULL / $N matching any slot and a bare string literal any slot whose family it
-// can be read as. Among several, the host unknown-position rule (categories and preferred types,
-// host-types.md §6.2) picks one (42725 otherwise). The selected function's unknown arguments then
-// adopt their slots' types. null when no host function matches.
+// resolveHostLiteralCall is the bare-string-literal retry (functions.md §9.1) over forms: the
+// functions of the call's name and arity (a scalar call's reserved registrations among them, the
+// earliest tier) whose declared type matches every typed argument exactly, an untyped NULL / $N
+// matching any slot and a bare string literal any slot whose family it can be read as. Among
+// several, the host unknown-position rule (categories and preferred types, host-types.md §6.2) picks
+// one (42725 otherwise). The selected function's unknown arguments then adopt their slots' types (a
+// reserved registration's as it binds, bindReservedCall). null when no function matches.
 export function resolveHostLiteralCall(
   scope: Scope,
   name: string,
@@ -57666,6 +57500,7 @@ export function resolveHostLiteralCall(
     formIndexes(forms),
     formSigs(forms),
     formGens(forms),
+    formEntries(forms),
     op,
     args,
     rargs,
@@ -57676,6 +57511,8 @@ export function resolveHostLiteralCall(
     formTiers(forms),
   );
   if (m === null) return null;
+  const e = forms[m.id]!.entry;
+  if (e !== undefined) return bindReservedCall(scope, name, e, args, rargs, tys, literals, ag, params);
   return finishHostCall(scope, name, forms[m.id]!, rargs, m.call, op, params, args);
 }
 
@@ -57689,6 +57526,7 @@ function matchHostLiteral(
   cands: number[],
   sigOf: (id: number) => readonly HostSig[],
   genOf: HostGenericOf,
+  resOf: HostReservedOf,
   op: boolean,
   args: Expr[],
   rargs: RExpr[],
@@ -57715,6 +57553,7 @@ function matchHostLiteral(
         cands.filter((id) => tierOf(id) === t),
         sigOf,
         genOf,
+        resOf,
         op,
         args,
         rargs,
@@ -57788,6 +57627,8 @@ function matchHostLiteral(
   );
   if (k < 0) throw ambiguousFuncOverload(name);
   const id = ids[k]!;
+  // A reserved registration's unknown arguments are adopted as it binds (bindReservedCall).
+  if (resOf !== null && resOf(id) !== undefined) return { id, call: null };
   const g = gens.get(id);
   if (g !== undefined) {
     const call = adoptGeneric(scope, name, genOf!(id)!, g, cargs!, args, rargs, tys, ag, params);
@@ -57959,7 +57800,7 @@ export function jsonBuildClassify(
 
 // === Polymorphic array-function resolution (spec/design/array-functions.md §2) ======
 // The anyarray/anyelement pseudo-families are not real families (argFamily returns null for an
-// array), so the generic lookupScalarOverload cannot match an array function. These helpers add the
+// array), so the function registrations cannot match an array function. These helpers add the
 // unification: one type variable ELEM, bound from an anyarray slot's element type and an anyelement
 // slot's type by structural equality, read back into the reserved result codes anyarray (= ELEM[])
 // and anyelement (= ELEM).

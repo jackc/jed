@@ -100,7 +100,6 @@ import {
   type Type,
   isBpchar,
   isDecimal,
-  isInteger,
   isText,
   isTextLike,
   typeHostEntry,
@@ -236,6 +235,12 @@ export function genericHostCallNode(
   result: ResolvedType,
 ): { node: RExpr; type: ResolvedType } {
   const fn = reg.functionAt(id);
+  if (fn.ekernel !== null) {
+    // A generic function naming an engine kernel (family slots, builtin-registration.md §7 step 6c
+    // item 3) is the built-in node running the kernel at the call's types.
+    const sig = sigOfResolved(result) ?? NO_SIG;
+    return engineKernelNode(fn, id, label, args, argTypes, sig, false);
+  }
   return {
     node: {
       kind: "hostFunc",
@@ -268,20 +273,36 @@ function engineKernelCallNode(
   args: RExpr[],
   op: boolean,
 ): { node: RExpr; type: ResolvedType } {
+  return engineKernelNode(fn, id, label, args, fn.argTypes.map(sigResolved), fn.result, op);
+}
+
+// engineKernelNode is the built-in node running function fn's engine kernel over args, of types tys,
+// at result type result, bound as registration id (engineKernelCallNode; a generic function's call
+// passes the types its binding decided, genericHostCallNode).
+function engineKernelNode(
+  fn: HostFuncEntry,
+  id: number,
+  label: string,
+  args: RExpr[],
+  tys: readonly ResolvedType[],
+  result: HostSig,
+  op: boolean,
+): { node: RExpr; type: ResolvedType } {
   const k = fn.ekernel!;
+  // The kernel computes at its result type: a built-in one, or a host type's class carrier.
   let carrier: ScalarType | null = null;
   let hostResult: HostTypeEntry | null = null;
-  if (sigIsHost(fn.result)) {
-    hostResult = fn.result;
-    carrier = classCarrier(fn.result.cls);
-  } else if (isInteger(fn.result)) {
-    carrier = fn.result;
+  if (sigIsHost(result)) {
+    hostResult = result;
+    carrier = classCarrier(result.cls);
+  } else if (result !== NO_SIG) {
+    carrier = result;
   }
   // Only an unoffered kernel's binder may throw, and no registration names one.
   const node = ENGINE_KERNEL_BINDERS.get(k.name)!({
     k,
     args,
-    tys: null,
+    tys,
     lhs: null,
     rhs: null,
     elem: null,
@@ -298,7 +319,7 @@ function engineKernelCallNode(
     castKernel: fn.castKernel,
   };
   (node as { kreg?: KernelBinding }).kreg = kreg;
-  return { node, type: sigResolved(fn.result) };
+  return { node, type: sigResolved(result) };
 }
 
 // callEngineKernel runs function fn's engine kernel on one row of argument values: the per-value call

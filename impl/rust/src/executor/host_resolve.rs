@@ -387,7 +387,7 @@ fn resolve_host_operator_call(
     }
     let forms = operator_forms(registry, registry.hosts.operators_for(sym));
     if let Some(r) = resolve_coerced_call_with(
-        scope, sym, &args, &forms, false, true, &mut rargs, &tys, agg, params,
+        scope, sym, &args, &forms, true, &mut rargs, &tys, agg, params,
     )? {
         return Ok(Some(r));
     }
@@ -429,7 +429,7 @@ pub(crate) fn resolve_host_prefix_operator(
     } else {
         let forms = operator_forms(registry, registry.hosts.prefix_operators_for(sym));
         match resolve_coerced_call_with(
-            scope, sym, &args, &forms, false, true, &mut rargs, &tys, agg, params,
+            scope, sym, &args, &forms, true, &mut rargs, &tys, agg, params,
         )? {
             Some(r) => Some(r),
             None => match bare_string_literals(&args) {
@@ -880,7 +880,7 @@ pub(crate) fn resolve_host_function_call(
         return finish_host_call(scope, name, &forms[k], rargs, None, false, params).map(Some);
     }
     if let Some(r) = resolve_coerced_call_with(
-        scope, name, args, &forms, false, false, &mut rargs, &tys, agg, params,
+        scope, name, args, &forms, false, &mut rargs, &tys, agg, params,
     )? {
         return Ok(Some(r));
     }

@@ -1790,7 +1790,10 @@ test("host type category and a built-in function's slot", () => {
     });
   }
 
-  // one casts implicitly to i64 only; two to i32 and i64, two members of abs's integer family.
+  // one casts implicitly to i64 only; two to i32 and i64. repeat's integer family slot admits
+  // neither of two's casts (42883); abs is registered per integer type, as PostgreSQL's abs(int2),
+  // abs(int4) and abs(int8) are, so two reaches abs(i32) and abs(i64) at one cost: 42725
+  // (arg-coercion.md §4).
   const b = Environment.builder();
   for (const name of ["one", "two", "other"]) {
     b.registerType({ name, componentId: `test/${name}`, input, output });
@@ -1827,7 +1830,7 @@ test("host type category and a built-in function's slot", () => {
     );
     assert.equal(
       stateOf(() => [...db.query("SELECT abs(b) FROM t")]),
-      "42883",
+      "42725",
     );
   } finally {
     db.close();

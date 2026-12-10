@@ -851,13 +851,15 @@ export function coerceSigArg(t: HostSig, v: Value): Value {
 // or a name of another kind — a built-in or host aggregate's, a built-in window or set-returning
 // function's (42723 — signature-level otherwise: a host may overload a name across argument types, a
 // built-in function's name included, §4.2). A signature that shadows a built-in is accepted but never
-// reached (built-ins win).
+// reached (built-ins win). seeding marks jed's own registrations (reserved_functions.ts), which may
+// name a kernel not offered to a host.
 export function newHostFunction(
   existing: readonly HostFuncEntry[],
   types: readonly HostTypeEntry[],
   spec: HostFunctionSpec,
   aggregates: readonly KindedFunction[],
   reserved: ReservedTier,
+  seeding = false,
 ): HostFuncEntry {
   const name = spec.name; // exact — host-API names are verbatim (grammar.md §3)
   const cost = spec.cost ?? 1n;
@@ -903,7 +905,7 @@ export function newHostFunction(
   const { argTypes } = sig;
   let result = sig.result;
   const laneForms = laneKernel === null ? null : resolveLaneForms(name, argTypes, result);
-  const kfacts = namesKernel ? resolveEngineKernel(spec, argTypes, result) : null;
+  const kfacts = namesKernel ? resolveEngineKernel(spec, sig, seeding) : null;
   if (namesKernel && spec.prepare !== undefined) {
     throw engineError(
       "invalid_parameter_value",

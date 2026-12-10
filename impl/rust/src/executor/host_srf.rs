@@ -653,7 +653,7 @@ fn resolve_host_set_call(
         return finish_host_call(scope, name, &forms[k], rargs, None, false, params).map(Some);
     }
     if let Some(r) = resolve_coerced_call_with(
-        scope, name, args, &forms, false, false, &mut rargs, &tys, agg, params,
+        scope, name, args, &forms, false, &mut rargs, &tys, agg, params,
     )? {
         return Ok(Some(r));
     }

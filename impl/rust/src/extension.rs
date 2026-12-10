@@ -1718,10 +1718,14 @@ impl LaneScratch {
 }
 
 /// The tier of a database's definitions (builtin-registration.md D1, D12 item 4): after every
-/// host component, whose tiers are their places in the component order
+/// host component, whose tiers are their places in the component order plus one
 /// ([`HostTypeRegistry::component_order`](crate::host_type::HostTypeRegistry::component_order)).
-/// jed's reserved component precedes them all; its rows are matched apart (reserved_tier.rs).
+/// jed's reserved component precedes them all, at [`RESERVED_TIER`].
 pub(crate) const FILE_TIER: usize = usize::MAX;
+
+/// The tier of jed's reserved component (builtin-registration.md D1 item 1): before every host
+/// component, whose tiers count from 1 (their places in the component order, plus one).
+pub(crate) const RESERVED_TIER: usize = 0;
 
 /// The host scalar functions an [`Environment`](crate::Environment) carries (extensibility.md §7,
 /// environment.md §5): registered on an [`EnvironmentBuilder`](crate::EnvironmentBuilder) and frozen
@@ -1753,6 +1757,10 @@ pub(crate) struct ExtensionRegistry {
     /// The functions and the aggregates by name (registry_index.rs), kept current with the lists.
     function_names: crate::registry_index::NameIndex,
     aggregate_names: crate::registry_index::NameIndex,
+    /// Set only on the scratch registry the reserved tier registers jed's own scalar functions
+    /// through ([`ReservedTier::function_registrations`](crate::reserved_tier::ReservedTier)), which
+    /// may name a kernel not offered to a host (builtin-registration.md §7 step 6c item 3).
+    seeding: bool,
 }
 
 impl ExtensionRegistry {
@@ -1765,6 +1773,21 @@ impl ExtensionRegistry {
         let mut r = ExtensionRegistry::default();
         r.hosts.register_builtins();
         r.register_reserved_tier(crate::reserved_tier::builtin_tier());
+        r
+    }
+
+    /// The scratch registry the reserved tier `t` registers jed's own scalar functions through
+    /// (builtin-registration.md §7 step 6c item 3): seeding, so a registration may name a kernel not
+    /// offered to a host.
+    pub(crate) fn seeding_reserved(
+        t: &'static crate::reserved_tier::ReservedTier,
+    ) -> ExtensionRegistry {
+        let mut r = ExtensionRegistry {
+            seeding: true,
+            ..ExtensionRegistry::default()
+        };
+        r.hosts.register_builtins();
+        r.register_reserved_tier(t);
         r
     }
 
@@ -1818,8 +1841,8 @@ impl ExtensionRegistry {
         // concrete scalar types, or a generic signature (extensibility.md §4.2.6) with family,
         // polymorphic or container slots or a result rule.
         let fixed_kernel = match f.kernel {
-            Kernel::Lane(_) => Some("a lane kernel"),
-            Kernel::Engine(_) => Some("an engine kernel"),
+            Kernel::Lane(_) => Some(crate::executor::FixedKernel::Lane),
+            Kernel::Engine(_) => Some(crate::executor::FixedKernel::Engine),
             _ => None,
         };
         // A TABLE or record set function has no one result type: its arguments resolve against a
@@ -1841,7 +1864,9 @@ impl ExtensionRegistry {
         if let Kernel::Engine(kernel) = &f.kernel {
             let kernel = kernel.clone();
             f.ekernel = Some(crate::engine_kernel::resolve_engine_kernel(
-                &mut f, &kernel,
+                &mut f,
+                &kernel,
+                self.seeding,
             )?);
             if f.prepare.is_some() {
                 return Err(EngineError::new(
@@ -1902,13 +1927,13 @@ impl ExtensionRegistry {
         id >= self.file_base
     }
 
-    /// Host function `id`'s tier (builtin-registration.md D1): its component's place, or
-    /// [`FILE_TIER`] for a database's definition.
+    /// Host function `id`'s tier (builtin-registration.md D1): its component's place plus one (after
+    /// [`RESERVED_TIER`]), or [`FILE_TIER`] for a database's definition.
     pub(crate) fn function_tier(&self, id: usize) -> usize {
         if self.is_file_tier(id) {
             return FILE_TIER;
         }
-        self.functions[id].component
+        self.functions[id].component + 1
     }
 
     /// Host aggregate `id`'s tier, as [`function_tier`](Self::function_tier): a database's
@@ -1918,7 +1943,7 @@ impl ExtensionRegistry {
         if a.def.is_some() {
             return FILE_TIER;
         }
-        a.component
+        a.component + 1
     }
 
     /// Whether host aggregates `ids` are of more than one tier, which the matchers then partition.

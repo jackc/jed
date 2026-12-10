@@ -437,18 +437,22 @@ fn resolve_func_call_dispatch(
     // — those already errored 42809 above) and only resolves inside a grouped query.
     if lname == "grouping" {
         reject_named(&lname, arg_names)?;
-        return resolve_grouping(scope, args, star, agg, params);
+        return crate::stack::outline(|| resolve_grouping(scope, args, star, agg, params));
     }
     // Otherwise the registry (the catalog descriptor tables) decides whether the name is an
     // aggregate, a scalar function, or undefined — no hand-written name lists (extensibility.md §5).
+    // The aggregate arm in a frame of its own: the dispatch is on the recursive path of nested
+    // calls, which should not pay for the aggregate machinery (cost.md §7.1).
     if is_agg {
-        reject_named(&lname, arg_names)?;
-        let before = collected_agg_count(agg);
-        let out = resolve_aggregate(
-            scope, &lname, args, star, distinct, filter, agg_order, agg, params,
-        )?;
-        reject_outer_level_aggregate(agg, before)?;
-        return Ok(out);
+        return crate::stack::outline(|| {
+            reject_named(&lname, arg_names)?;
+            let before = collected_agg_count(agg);
+            let out = resolve_aggregate(
+                scope, &lname, args, star, distinct, filter, agg_order, agg, params,
+            )?;
+            reject_outer_level_aggregate(agg, before)?;
+            Ok(out)
+        });
     }
     if let Some(g) = generic {
         g.set(true);
@@ -1058,7 +1062,10 @@ pub(crate) fn f64_to_micros(secs: f64) -> Result<i64> {
 /// Resolve a scalar-function call (abs/round) into a per-row `ScalarFunc` node. Unlike an
 /// aggregate it is legal in any context, so its arguments resolve in the SAME `agg` context
 /// (a nested aggregate is still collected in a projection and 42803 in WHERE). The overload is
-/// picked by the argument families; no match is 42883. spec/design/functions.md §9.
+/// picked by the argument families; no match is 42883. spec/design/functions.md §9. Its own
+/// never-inlined frame: [`resolve_func_call_dispatch`] is on the recursive path of nested calls
+/// (cost.md §7.1).
+#[inline(never)]
 pub(crate) fn resolve_scalar_func(
     scope: &Scope,
     name: &str, // the exact (folded) name
@@ -1081,7 +1088,10 @@ pub(crate) fn resolve_scalar_func(
         scope.catalog.trace_sequence(text)?;
     }
     let (rargs, tys) = resolve_args_unhinted(scope, args, agg, params)?;
-    resolve_scalar_func_over(scope, name, args, rargs, tys, agg, params)
+    // The reserved registrations of the name (every catalog row an engine kernel implements,
+    // registered through `register_function`) and the host functions' forms, through the host
+    // signature matcher (builtin-registration.md §7 step 6c item 3).
+    match_scalar_call(scope, name, args, rargs, tys, agg, params)
 }
 
 /// Resolve each argument with no hint ([`resolve_arg`]), in a small frame: it is on the recursive
@@ -1101,76 +1111,6 @@ fn resolve_args_unhinted(
         tys.push(t);
     }
     Ok((rargs, tys))
-}
-
-/// [`resolve_scalar_func`] over its resolved arguments: the overload and the node.
-#[inline(never)]
-fn resolve_scalar_func_over(
-    scope: &Scope,
-    name: &str,
-    args: &[Expr],
-    mut rargs: Vec<RExpr>,
-    tys: Vec<ResolvedType>,
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
-    // Pick the overload by argument families, its result type by the catalog `result` code, and
-    // its kernel id by name (extensibility.md §5) — replacing the old hand-written (name,
-    // arg-types) result match + name→variant match. abs's "promoted" gives the operand's own type
-    // (its boundary range-checks for integers; its width for floats, the only `promoted` float fn);
-    // round's decimal/integer overloads return numeric, its float overloads f64; the remaining
-    // float functions return f64; the uuid extractors/generators return their catalog scalar id.
-    // A built-in overload wins over any host overload of the same signature (extensibility.md §4.2),
-    // so the built-in catalog is consulted first; a host function is reached only when no built-in
-    // matches (a host-only name, or a host overload over a signature the built-in name does not
-    // accept).
-    if let Some(desc) = reserved_of(scope).select_scalar_overload(name, &tys)? {
-        return adopt_scalar_overload(scope, name, args, desc, rargs, tys, None, agg, params);
-    }
-    // Host-registered scalar function (extensibility.md §4.2): exact signature, no implicit
-    // promotion. `id` indexes the frozen registry; the kernel is reached by id at eval. A function
-    // with defaults or a variadic parameter takes the call in the form its notation gives it
-    // (extensibility.md §4.2.7).
-    let registry = scope.catalog.host_registry();
-    let forms = call_forms(registry, name, tys.len(), None, false);
-    let sig_of = |k: usize| forms[k].arg_types.as_ref();
-    if let Some(k) = host_exact_sig_match(&sig_of, &form_indexes(&forms), &tys) {
-        return finish_host_call(scope, name, &forms[k], rargs, None, false, params);
-    }
-    // No signature matches as written: the cheapest implicit argument coercions select among the
-    // built-in and host overloads (arg-coercion.md §4) — sqrt(2) takes sqrt(decimal), sin(1)
-    // sin(float), a host f(i64) an i32 argument.
-    if let Some(r) = resolve_coerced_call_with(
-        scope, name, args, &forms, true, false, &mut rargs, &tys, agg, params,
-    )? {
-        return Ok(r);
-    }
-    // No overload takes the bare string literals as text, so retry with them unknown-typed, as
-    // PostgreSQL types them (functions.md §9.1): sha256('abc') reads 'abc' as bytea input. The
-    // built-in overloads are tried first, then the host-registered functions.
-    if let Some(literals) = bare_string_literals(args) {
-        if let Some(desc) =
-            reserved_of(scope).select_unknown_overload(name, &tys, Some(&literals))?
-        {
-            return adopt_scalar_overload(
-                scope,
-                name,
-                args,
-                desc,
-                rargs,
-                tys,
-                Some(&literals),
-                agg,
-                params,
-            );
-        }
-        if let Some(r) = resolve_host_literal_call(
-            scope, name, args, &forms, rargs, &tys, &literals, false, agg, params,
-        )? {
-            return Ok(r);
-        }
-    }
-    Err(no_func_overload(name))
 }
 
 /// The host half of the bare-string-literal retry (functions.md §9.1): the host functions of the
@@ -1196,6 +1136,8 @@ pub(crate) fn resolve_host_literal_call(
     let gen_of = |k: usize| forms[k].generic.as_deref();
     let tf = |k: usize| forms[k].tier;
     let tier_of: Option<&dyn Fn(usize) -> usize> = forms_tiered(forms).then_some(&tf);
+    let rf = |k: usize| forms[k].entry;
+    let res_of: Option<&ReservedOf> = forms_reserved(forms).then_some(&rf);
     let Some((k, call)) = match_host_literal(
         scope,
         name,
@@ -1203,6 +1145,7 @@ pub(crate) fn resolve_host_literal_call(
         &form_indexes(forms),
         &sig_of,
         &gen_of,
+        res_of,
         &mut rargs,
         tys,
         literals,
@@ -1214,7 +1157,30 @@ pub(crate) fn resolve_host_literal_call(
     else {
         return Ok(None);
     };
+    if let Some(e) = forms[k].entry {
+        return bind_reserved_call(
+            scope,
+            name,
+            args,
+            e,
+            rargs,
+            tys.to_vec(),
+            Some(literals),
+            agg,
+            params,
+        )
+        .map(Some);
+    }
     finish_host_call(scope, name, &forms[k], rargs, call, op, params).map(Some)
+}
+
+/// Reads candidate `id`'s reserved registration (a reserved function's form,
+/// `ReservedTier::function_forms`), `None` for a host candidate.
+pub(crate) type ReservedOf<'r> = dyn Fn(usize) -> Option<&'r crate::extension::HostFunction> + 'r;
+
+/// Whether any of `forms` is a reserved function's.
+pub(crate) fn forms_reserved(forms: &[HostCallForm]) -> bool {
+    forms.iter().any(|f| f.entry.is_some())
 }
 
 /// [`match_host_literal`] over candidates of more than one tier (builtin-registration.md D1 item 3,
@@ -1230,6 +1196,7 @@ fn match_host_literal_tiered<'r>(
     cands: &[usize],
     sig_of: &dyn Fn(usize) -> &'r [SigType],
     gen_of: &dyn Fn(usize) -> Option<&'r GenericSig>,
+    res_of: Option<&ReservedOf<'r>>,
     rargs: &mut [RExpr],
     tys: &[ResolvedType],
     literals: &[bool],
@@ -1248,7 +1215,8 @@ fn match_host_literal_tiered<'r>(
             .filter(|&id| tier_of(id) == t)
             .collect();
         let r = match_host_literal(
-            scope, name, args, &within, sig_of, gen_of, rargs, tys, literals, op, agg, params, None,
+            scope, name, args, &within, sig_of, gen_of, res_of, rargs, tys, literals, op, agg,
+            params, None,
         )?;
         if r.is_some() {
             return Ok(r);
@@ -1270,6 +1238,7 @@ pub(crate) fn match_host_literal<'r>(
     cands: &[usize],
     sig_of: &dyn Fn(usize) -> &'r [SigType],
     gen_of: &dyn Fn(usize) -> Option<&'r GenericSig>,
+    res_of: Option<&ReservedOf<'r>>,
     rargs: &mut [RExpr],
     tys: &[ResolvedType],
     literals: &[bool],
@@ -1280,7 +1249,8 @@ pub(crate) fn match_host_literal<'r>(
 ) -> Result<Option<(usize, Option<GenericCall>)>> {
     if let Some(tf) = tier_of {
         return match_host_literal_tiered(
-            scope, name, args, cands, sig_of, gen_of, rargs, tys, literals, op, agg, params, tf,
+            scope, name, args, cands, sig_of, gen_of, res_of, rargs, tys, literals, op, agg,
+            params, tf,
         );
     }
     let registry = scope.catalog.host_registry();
@@ -1341,6 +1311,11 @@ pub(crate) fn match_host_literal<'r>(
         return Err(ambiguous_func_overload(name));
     };
     let id = ids[k];
+    if res_of.is_some_and(|r| r(id).is_some()) {
+        // A reserved registration's unknown arguments are adopted as it binds
+        // (bind_reserved_call).
+        return Ok(Some((id, None)));
+    }
     if let Some(at) = gens.iter().position(|(g, _)| *g == id) {
         let (_, b) = gens.swap_remove(at);
         let sig = gen_of(id).expect("a generic candidate");
@@ -1536,11 +1511,11 @@ pub(crate) fn decimal_argument(t: &ResolvedType) -> bool {
         .is_some()
 }
 
-/// One overload considered by the coercion pass: a built-in catalog row or a host function (by
-/// registry id), its total score, and the type each coerced position converts to.
+/// One overload considered by the coercion pass: a candidate (a host call form, a reserved
+/// function's included, or a host aggregate) by id, its total score, and the type each coerced
+/// position converts to.
 pub(crate) struct CoercedCandidate {
-    pub(crate) builtin: Option<&'static OperatorDesc>,
-    pub(crate) host: Option<usize>,
+    pub(crate) host: usize,
     score: u32,
     targets: Vec<Option<ScalarType>>,
     /// Per position, the registered implicit host cast that converts it (host-types.md §6.2).
@@ -1549,53 +1524,6 @@ pub(crate) struct CoercedCandidate {
     /// per-call types once adopted.
     gen_bind: Option<Box<GenericBinding>>,
     pub(crate) call: Option<GenericCall>,
-}
-
-/// Score a built-in row against the call (arg-coercion.md §4): a family slot costs 0 for any member
-/// type, `any`, or an unknown-typed argument, else the cheapest row into one of its member types. A
-/// host-registered argument fits a slot through the one registered implicit cast into a member type,
-/// at the cast's coercion cost (host-types.md §5.2). `None` when some position is not admitted.
-fn score_builtin(
-    registry: &crate::extension::ExtensionRegistry,
-    desc: &'static OperatorDesc,
-    srcs: &[ArgSource],
-    tys: &[ResolvedType],
-) -> Option<CoercedCandidate> {
-    let mut score: u32 = 0;
-    let mut targets = Vec::with_capacity(srcs.len());
-    let mut casts = Vec::new();
-    for (i, slot) in desc.arg_families.iter().enumerate() {
-        if matches!(srcs[i], ArgSource::Unknown) || family_matches(slot, &tys[i]) {
-            targets.push(None);
-            continue;
-        }
-        if let (ArgSource::Host(sig), ResolvedType::Host(h)) = (&srcs[i], &tys[i])
-            && sig.is_host()
-        {
-            let hc = host_slot_cast(registry, h, slot)?;
-            if casts.is_empty() {
-                casts = vec![None; srcs.len()];
-            }
-            score = score.saturating_add(hc.cost);
-            casts[i] = Some(hc.clone());
-            targets.push(None);
-            continue;
-        }
-        let (cost, to) = cheapest_coercion(&srcs[i], |to| {
-            arg_family(&resolved_type_of(to)) == Some(*slot)
-        })?;
-        score += cost;
-        targets.push(Some(to));
-    }
-    Some(CoercedCandidate {
-        builtin: Some(desc),
-        host: None,
-        score,
-        targets,
-        casts,
-        gen_bind: None,
-        call: None,
-    })
 }
 
 impl ArgSource {
@@ -1664,8 +1592,7 @@ fn score_host(
         targets.push(Some(to));
     }
     Some(CoercedCandidate {
-        builtin: None,
-        host: Some(id),
+        host: id,
         score,
         targets,
         casts,
@@ -1674,21 +1601,19 @@ fn score_host(
     })
 }
 
-/// The argument-coercion pass (arg-coercion.md §4), reached when no built-in row and no host
-/// signature matches the call as written. Every built-in row of the call's name and arity (when
-/// `builtins`) and every host form (extensibility.md §4.2.7) is scored by the summed cost of its
-/// coercions; the minimum wins. Among tied candidates a built-in beats a host function, the §9.1
-/// unknown-position rule picks among the tied built-ins (or, with none, the host rule of
-/// host-types.md §6.2 among the tied host functions), and anything still tied is 42725. Over host
-/// candidates alone it is a host operator's pass (`op`, extensibility.md §4.2.2) or that of a call
-/// only host functions can take. `Ok(None)` when no candidate admits the call.
+/// The argument-coercion pass (arg-coercion.md §4), reached when no signature matches the call as
+/// written. Every form (extensibility.md §4.2.7) — a scalar call's reserved registrations of its
+/// name and arity among them (builtin-registration.md §7 step 6c item 3) — is scored by the summed
+/// cost of its coercions; the minimum wins. A tie between tiers goes to the earliest (D1 item 2, the
+/// reserved registrations first), the unknown-position rule of host-types.md §6.2 picks among the
+/// tied candidates, and anything still tied is 42725. A host operator's pass is `op`
+/// (extensibility.md §4.2.2). `Ok(None)` when no candidate admits the call.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_coerced_call_with(
     scope: &Scope,
     name: &str,
     args: &[Expr],
     forms: &[HostCallForm],
-    builtins: bool,
     op: bool,
     rargs: &mut Vec<RExpr>,
     tys: &[ResolvedType],
@@ -1699,6 +1624,8 @@ pub(crate) fn resolve_coerced_call_with(
     let gen_of = |k: usize| forms[k].generic.as_deref();
     let tf = |k: usize| forms[k].tier;
     let tier_of: Option<&dyn Fn(usize) -> usize> = forms_tiered(forms).then_some(&tf);
+    let rf = |k: usize| forms[k].entry;
+    let res_of: Option<&ReservedOf> = forms_reserved(forms).then_some(&rf);
     let Some((chosen, tys)) = match_coerced(
         scope,
         name,
@@ -1706,7 +1633,7 @@ pub(crate) fn resolve_coerced_call_with(
         &form_indexes(forms),
         &sig_of,
         &gen_of,
-        builtins,
+        res_of,
         op,
         rargs,
         tys,
@@ -1718,19 +1645,19 @@ pub(crate) fn resolve_coerced_call_with(
         return Ok(None);
     };
     let rargs = std::mem::take(rargs);
-    if let Some(desc) = chosen.builtin {
-        return adopt_scalar_overload(scope, name, args, desc, rargs, tys, None, agg, params)
-            .map(Some);
+    let k = chosen.host;
+    if let Some(e) = forms[k].entry {
+        return bind_reserved_call(scope, name, args, e, rargs, tys, None, agg, params).map(Some);
     }
-    let k = chosen.host.expect("a host candidate");
     finish_host_call(scope, name, &forms[k], rargs, chosen.call, op, params).map(Some)
 }
 
-/// The coercion pass of [`resolve_coerced_call_with`] over the built-in rows (when `builtins`) and
-/// the host candidates `host_ids`, whose argument types `sig_of` reads (a host call form's or a host
-/// aggregate's — extensibility.md §4.2.3, §4.2.7) and whose generic signatures `gen_of` reads (bound
-/// by [`bind_generic`], extensibility.md §4.2.6; none for the host aggregates): the chosen candidate
-/// and the argument types after its coercions, `rargs` rewritten for them (a re-resolved literal, a
+/// The coercion pass of [`resolve_coerced_call_with`] over the candidates `host_ids`, whose argument
+/// types `sig_of` reads (a host call form's or a host aggregate's — extensibility.md §4.2.3,
+/// §4.2.7), whose generic signatures `gen_of` reads (bound by [`bind_generic`], extensibility.md
+/// §4.2.6; none for the host aggregates) and whose reserved registrations `res_of` reads (a reserved
+/// candidate's coercions are adopted as jed's functions always have, its unknown arguments left to
+/// [`bind_reserved_call`]): the chosen candidate and the argument types after its coercions, `rargs` rewritten for them (a re-resolved literal, a
 /// cast node, an unknown argument adopting its host slot). `Ok(None)` when no candidate admits the
 /// call.
 #[allow(clippy::too_many_arguments)]
@@ -1741,7 +1668,7 @@ pub(crate) fn match_coerced<'r>(
     host_ids: &[usize],
     sig_of: &dyn Fn(usize) -> &'r [SigType],
     gen_of: &dyn Fn(usize) -> Option<&'r GenericSig>,
-    builtins: bool,
+    res_of: Option<&ReservedOf<'r>>,
     op: bool,
     rargs: &mut [RExpr],
     tys: &[ResolvedType],
@@ -1753,25 +1680,14 @@ pub(crate) fn match_coerced<'r>(
         .map(|(e, t)| arg_source(e, t))
         .collect();
     let registry = scope.catalog.host_registry();
-    let mut cands: Vec<CoercedCandidate> = if builtins {
-        registry
-            .reserved_tier()
-            .function_rows(name)
-            .iter()
-            .filter(|o| o.arg_families.len() == args.len())
-            .filter_map(|o| score_builtin(registry, o, &srcs, tys))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut cands: Vec<CoercedCandidate> = Vec::new();
     let mut cargs: Option<Vec<GenCallArg>> = None;
     for &id in host_ids {
         if let Some(g) = gen_of(id) {
             let cargs = cargs.get_or_insert_with(|| gen_call_args(args, tys));
             if let Some(b) = bind_generic(registry, g, cargs, false) {
                 cands.push(CoercedCandidate {
-                    builtin: None,
-                    host: Some(id),
+                    host: id,
                     score: b.score,
                     targets: Vec::new(),
                     casts: Vec::new(),
@@ -1789,15 +1705,13 @@ pub(crate) fn match_coerced<'r>(
         return Ok(None);
     };
     cands.retain(|c| c.score == min);
-    if cands.iter().any(|c| c.builtin.is_some()) {
-        cands.retain(|c| c.builtin.is_some());
-    } else if let Some(tf) = tier_of
+    if let Some(tf) = tier_of
         && cands.len() > 1
     {
         // A tie between components goes to the earliest: a later component, a database's
         // definitions included, changes resolution only by a strictly cheaper match (D1 item 2,
-        // D12 item 4).
-        let tier = |c: &CoercedCandidate| tf(c.host.expect("a host candidate"));
+        // D12 item 4); the reserved registrations precede every one.
+        let tier = |c: &CoercedCandidate| tf(c.host);
         let earliest = cands.iter().map(tier).min().expect("a candidate");
         cands.retain(|c| tier(c) == earliest);
     }
@@ -1807,14 +1721,6 @@ pub(crate) fn match_coerced<'r>(
         .collect();
     let chosen = if cands.len() == 1 {
         cands.pop().expect("one candidate")
-    } else if cands[0].builtin.is_some() {
-        let descs: Vec<&'static OperatorDesc> =
-            cands.iter().map(|c| c.builtin.expect("built-in")).collect();
-        let pick = pick_by_unknown_positions(name, descs, &unknown)?;
-        cands
-            .into_iter()
-            .find(|c| std::ptr::eq(c.builtin.expect("built-in"), pick))
-            .expect("the picked candidate")
     } else {
         if cands.iter().any(|c| c.gen_bind.is_some()) {
             cands = most_exact_coerced(cands, sig_of, &srcs, &unknown);
@@ -1822,7 +1728,7 @@ pub(crate) fn match_coerced<'r>(
         let pairs: Vec<Vec<(u8, bool)>> = cands
             .iter()
             .map(|c| {
-                let id = c.host.expect("a host candidate");
+                let id = c.host;
                 match gen_of(id) {
                     Some(g) if c.gen_bind.is_some() => slot_pairs(registry, &g.slots),
                     _ => sig_of(id)
@@ -1842,7 +1748,13 @@ pub(crate) fn match_coerced<'r>(
         };
         cands.swap_remove(k)
     };
-    if chosen.gen_bind.is_some() {
+    let reserved = res_of.is_some_and(|r| r(chosen.host).is_some());
+    let mut chosen = chosen;
+    if let Some(b) = chosen.gen_bind.take_if(|_| reserved) {
+        // A reserved registration adopts its coercions as below, as jed's own functions always
+        // have: a family slot's target, or the registered implicit cast converting a host argument.
+        (chosen.targets, chosen.casts) = b.reserved_coercions(tys);
+    } else if chosen.gen_bind.is_some() {
         // A generic function's binding converts its arguments and decides its result
         // (extensibility.md §4.2.6).
         return adopt_coerced_generic(
@@ -1881,10 +1793,12 @@ pub(crate) fn match_coerced<'r>(
             tys[i] = resolved_type_of(to);
         }
     }
-    if chosen.builtin.is_some() {
+    if reserved {
+        // A reserved registration's unknown arguments are adopted as it binds
+        // (bind_reserved_call).
         return Ok(Some((chosen, tys)));
     }
-    let id = chosen.host.expect("a host candidate");
+    let id = chosen.host;
     // An unknown-typed argument adopts its slot's declared type (functions.md §9.1).
     for (i, slot) in sig_of(id).iter().enumerate() {
         if unknown[i] {
@@ -1917,7 +1831,7 @@ fn adopt_coerced_generic<'r>(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(CoercedCandidate, Vec<ResolvedType>)> {
-    let id = chosen.host.expect("a host candidate");
+    let id = chosen.host;
     let sig = gen_of(id).expect("a generic candidate");
     let b = chosen.gen_bind.take().expect("a generic candidate");
     let cargs = cargs.expect("bound in the pass");
@@ -1938,7 +1852,7 @@ fn most_exact_coerced<'r>(
         .iter()
         .map(|c| match &c.gen_bind {
             Some(b) => b.exact,
-            None => sig_of(c.host.expect("a host candidate"))
+            None => sig_of(c.host)
                 .iter()
                 .enumerate()
                 .filter(|(i, slot)| !unknown[*i] && srcs[*i].sig().as_ref() == Some(*slot))
@@ -1957,54 +1871,6 @@ pub(crate) fn bare_string_literals(args: &[Expr]) -> Option<Vec<bool>> {
         .map(|a| matches!(a, Expr::Literal(Literal::Text(_), _)))
         .collect();
     marks.contains(&true).then_some(marks)
-}
-
-/// Build the call node for a selected built-in overload. An unknown-typed argument first adopts its
-/// slot's family (functions.md §9.1): a bare `$N`, or a bare string literal marked in `literals`, is
-/// re-resolved with that family's type (recording a `$N`'s type, input-converting a literal); a bare
-/// NULL stays a NULL node of that type.
-#[allow(clippy::too_many_arguments)]
-fn adopt_scalar_overload(
-    scope: &Scope,
-    name: &str,
-    args: &[Expr],
-    desc: &'static OperatorDesc,
-    mut rargs: Vec<RExpr>,
-    mut tys: Vec<ResolvedType>,
-    literals: Option<&[bool]>,
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
-    for (i, t) in tys.iter_mut().enumerate() {
-        let literal = literals.is_some_and(|l| l[i]);
-        if !matches!(t, ResolvedType::Null) && !literal {
-            continue;
-        }
-        let Some(st) = family_param_type(desc.arg_families[i]) else {
-            continue;
-        };
-        if literal || matches!(args[i], Expr::Param(_, _)) {
-            let (r, rt) = resolve(scope, &args[i], Some(st), agg, params)?;
-            rargs[i] = r;
-            *t = rt;
-        } else {
-            *t = resolved_type_of(st);
-        }
-    }
-    // The row's arm is its engine kernel at these argument types (kernels.toml builtin,
-    // builtin-registration.md §7 step 6c item 1), bound as a registration naming it would be.
-    let Some(rk) = reserved_of(scope).kernel_at(desc, &tys) else {
-        panic!("BUG: catalog function {name} has no engine kernel at its argument types")
-    };
-    // Catalog volatility is executable admission data. date_part's epoch overload
-    // is refined by its constant field, without erasing dependencies of either child.
-    let epoch = name == "date_part"
-        && matches!(rargs.first(), Some(RExpr::ConstText(f)) if f.eq_ignore_ascii_case("epoch"));
-    params.nonimmutable |= desc.volatility != "immutable" && !epoch;
-    params.attempt_unsafe |= desc.volatility == "volatile";
-    let result = scalar_result_type(desc.result, &tys);
-    let node = bind_row_kernel(scope, rk, rargs, &tys, result, params)?;
-    Ok((node, resolved_type_of(result)))
 }
 
 /// Whether a VARIADIC function's FIXED parameter (concat_ws's separator, format's format string)
@@ -6999,6 +6865,175 @@ fn is_unknown_literal(e: &Expr) -> bool {
     matches!(e, Expr::Literal(Literal::Text(_) | Literal::Null, _))
 }
 
+/// A function call's special forms — a hypothetical-set or ordered-set aggregate, a host
+/// ordered-set aggregate, WITHIN GROUP or OVER — resolved, or `None` for a plain call, in a frame of
+/// its own: [`resolve_node`]'s call arm is on the recursive path of nested calls (cost.md §7.1).
+#[inline(never)]
+fn resolve_special_call(
+    scope: &Scope,
+    e: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Option<Result<(RExpr, ResolvedType)>> {
+    let Expr::FuncCall {
+        name,
+        args,
+        arg_names,
+        star,
+        distinct,
+        filter,
+        variadic,
+        over,
+        over_name,
+        within_group,
+        agg_order,
+        ..
+    } = e
+    else {
+        return None;
+    };
+    // A hypothetical-set aggregate (rank/dense_rank/percent_rank/cume_dist — aggregates.md
+    // §19) is one of these window-function names used WITH a WITHIN GROUP clause; that clause
+    // routes it here instead of the window path. OVER + WITHIN GROUP together is 0A000.
+    if is_hypothetical_set_name(name)
+        && let Some(keys) = within_group.as_deref()
+    {
+        if over.is_some() {
+            return Some(Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!(
+                    "OVER is not supported for hypothetical-set aggregate {}",
+                    name
+                ),
+            )));
+        }
+        return Some(resolve_hypothetical_set_aggregate(
+            scope,
+            name,
+            args,
+            keys,
+            *distinct,
+            filter.as_deref(),
+            agg,
+            params,
+        ));
+    }
+    // An ordered-set aggregate (mode/percentile_cont/percentile_disc — aggregates.md §13)
+    // carries WITHIN GROUP and is resolved by its own path. OVER on one is 0A000 (PG itself
+    // does not support an ordered-set aggregate as a window function); WITHOUT a WITHIN GROUP
+    // it is 42883 (PG: "function mode() does not exist").
+    if is_ordered_set_aggregate_name(name) {
+        if over.is_some() {
+            return Some(Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!("OVER is not supported for ordered-set aggregate {}", name),
+            )));
+        }
+        let Some(keys) = within_group.as_deref() else {
+            return Some(Err(no_agg_overload(name)));
+        };
+        return Some(resolve_ordered_set_or_host(
+            scope,
+            name,
+            args,
+            keys,
+            *star,
+            *distinct,
+            filter.as_deref(),
+            agg,
+            params,
+        ));
+    }
+    // A host ordered-set aggregate's name, or WITHIN GROUP on a host aggregate's name
+    // (extensibility.md §4.2.11): PostgreSQL's ordered-set call rules, OVER and a missing
+    // WITHIN GROUP included.
+    if let Some(r) = route_host_ordered_set(
+        scope,
+        name,
+        args,
+        *star,
+        *distinct,
+        filter.as_deref(),
+        within_group.as_deref().map(Vec::as_slice),
+        over.is_some() || over_name.is_some(),
+        agg,
+        params,
+    ) {
+        return Some(r);
+    }
+    // WITHIN GROUP on a non-ordered-set function (an ordinary aggregate or a scalar function)
+    // is 42883 — PG models it as a missing overload (`sum(numeric, numeric) does not exist`).
+    if within_group.is_some() {
+        return Some(Err(no_agg_overload(name)));
+    }
+    // An `OVER name` the desugar pass did not reach (window.md §5.3) sits where a window
+    // function cannot run (WHERE, HAVING, GROUP BY, a JOIN ON, …) — 42P20, PostgreSQL's
+    // context check, which precedes its name lookup; in a window context it names no
+    // WINDOW-clause entry — 42704.
+    if let Some(wname) = over_name {
+        return Some(Err(match agg {
+            AggCtx::Window { .. } | AggCtx::GroupedWindow { .. } => EngineError::new(
+                SqlState::UndefinedObject,
+                format!("window \"{wname}\" does not exist"),
+            ),
+            _ => EngineError::new(
+                SqlState::WindowingError,
+                "window functions are not allowed here",
+            ),
+        }));
+    }
+    // A trailing OVER makes this a window-function call (spec/design/window.md §5.1).
+    if let Some(wd) = over {
+        // GROUPING is not a window function — `GROUPING(a) OVER ()` is a syntax error in
+        // PostgreSQL (42601); match it rather than treating GROUPING as an unknown window fn.
+        if name == "grouping" {
+            return Some(Err(EngineError::new(
+                SqlState::SyntaxError,
+                "OVER is not supported for GROUPING",
+            )));
+        }
+        // DISTINCT is not implemented for window functions (PG 0A000 — aggregates.md §5):
+        // a window aggregate folds over a frame, where per-frame de-duplication is undefined.
+        if *distinct {
+            return Some(Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                "DISTINCT is not implemented for window functions",
+            )));
+        }
+        // Nor is an in-aggregate ORDER BY (PG 0A000 — aggregates.md §22): the window frame,
+        // not an input sort, orders a window aggregate's fold.
+        if agg_order.is_some() {
+            return Some(Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                "aggregate ORDER BY is not implemented for window functions",
+            )));
+        }
+        // FILTER over a window function (aggregates.md §20). A window AGGREGATE folds only the
+        // frame rows for which the filter is TRUE; a pure (non-aggregate) window function with
+        // FILTER is PG's own 0A000 ("FILTER is not implemented for non-aggregate window
+        // functions"). The filter is threaded into the WindowSpec and applied in the window stage.
+        if filter.is_some() && !is_aggregate_call(name, host_registry(scope)) {
+            return Some(Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                "FILTER is not implemented for non-aggregate window functions",
+            )));
+        }
+        return Some(resolve_window_call(
+            scope,
+            name,
+            args,
+            arg_names.as_deref().map(Vec::as_slice),
+            *star,
+            *variadic,
+            wd,
+            filter.as_deref(),
+            agg,
+            params,
+        ));
+    }
+    None
+}
+
 fn resolve_node(
     scope: &Scope,
     e: &Expr,
@@ -7182,150 +7217,11 @@ fn resolve_node(
             distinct,
             filter,
             variadic,
-            over,
-            over_name,
-            within_group,
             agg_order,
             ..
         } => outline(|| {
-            // A hypothetical-set aggregate (rank/dense_rank/percent_rank/cume_dist — aggregates.md
-            // §19) is one of these window-function names used WITH a WITHIN GROUP clause; that clause
-            // routes it here instead of the window path. OVER + WITHIN GROUP together is 0A000.
-            if is_hypothetical_set_name(name)
-                && let Some(keys) = within_group.as_deref()
-            {
-                if over.is_some() {
-                    return Err(EngineError::new(
-                        SqlState::FeatureNotSupported,
-                        format!(
-                            "OVER is not supported for hypothetical-set aggregate {}",
-                            name
-                        ),
-                    ));
-                }
-                return resolve_hypothetical_set_aggregate(
-                    scope,
-                    name,
-                    args,
-                    keys,
-                    *distinct,
-                    filter.as_deref(),
-                    agg,
-                    params,
-                );
-            }
-            // An ordered-set aggregate (mode/percentile_cont/percentile_disc — aggregates.md §13)
-            // carries WITHIN GROUP and is resolved by its own path. OVER on one is 0A000 (PG itself
-            // does not support an ordered-set aggregate as a window function); WITHOUT a WITHIN GROUP
-            // it is 42883 (PG: "function mode() does not exist").
-            if is_ordered_set_aggregate_name(name) {
-                if over.is_some() {
-                    return Err(EngineError::new(
-                        SqlState::FeatureNotSupported,
-                        format!("OVER is not supported for ordered-set aggregate {}", name),
-                    ));
-                }
-                let Some(keys) = within_group.as_deref() else {
-                    return Err(no_agg_overload(name));
-                };
-                return resolve_ordered_set_or_host(
-                    scope,
-                    name,
-                    args,
-                    keys,
-                    *star,
-                    *distinct,
-                    filter.as_deref(),
-                    agg,
-                    params,
-                );
-            }
-            // A host ordered-set aggregate's name, or WITHIN GROUP on a host aggregate's name
-            // (extensibility.md §4.2.11): PostgreSQL's ordered-set call rules, OVER and a missing
-            // WITHIN GROUP included.
-            if let Some(r) = route_host_ordered_set(
-                scope,
-                name,
-                args,
-                *star,
-                *distinct,
-                filter.as_deref(),
-                within_group.as_deref().map(Vec::as_slice),
-                over.is_some() || over_name.is_some(),
-                agg,
-                params,
-            ) {
+            if let Some(r) = resolve_special_call(scope, e, agg, params) {
                 return r;
-            }
-            // WITHIN GROUP on a non-ordered-set function (an ordinary aggregate or a scalar function)
-            // is 42883 — PG models it as a missing overload (`sum(numeric, numeric) does not exist`).
-            if within_group.is_some() {
-                return Err(no_agg_overload(name));
-            }
-            // An `OVER name` the desugar pass did not reach (window.md §5.3) sits where a window
-            // function cannot run (WHERE, HAVING, GROUP BY, a JOIN ON, …) — 42P20, PostgreSQL's
-            // context check, which precedes its name lookup; in a window context it names no
-            // WINDOW-clause entry — 42704.
-            if let Some(wname) = over_name {
-                return Err(match agg {
-                    AggCtx::Window { .. } | AggCtx::GroupedWindow { .. } => EngineError::new(
-                        SqlState::UndefinedObject,
-                        format!("window \"{wname}\" does not exist"),
-                    ),
-                    _ => EngineError::new(
-                        SqlState::WindowingError,
-                        "window functions are not allowed here",
-                    ),
-                });
-            }
-            // A trailing OVER makes this a window-function call (spec/design/window.md §5.1).
-            if let Some(wd) = over {
-                // GROUPING is not a window function — `GROUPING(a) OVER ()` is a syntax error in
-                // PostgreSQL (42601); match it rather than treating GROUPING as an unknown window fn.
-                if name == "grouping" {
-                    return Err(EngineError::new(
-                        SqlState::SyntaxError,
-                        "OVER is not supported for GROUPING",
-                    ));
-                }
-                // DISTINCT is not implemented for window functions (PG 0A000 — aggregates.md §5):
-                // a window aggregate folds over a frame, where per-frame de-duplication is undefined.
-                if *distinct {
-                    return Err(EngineError::new(
-                        SqlState::FeatureNotSupported,
-                        "DISTINCT is not implemented for window functions",
-                    ));
-                }
-                // Nor is an in-aggregate ORDER BY (PG 0A000 — aggregates.md §22): the window frame,
-                // not an input sort, orders a window aggregate's fold.
-                if agg_order.is_some() {
-                    return Err(EngineError::new(
-                        SqlState::FeatureNotSupported,
-                        "aggregate ORDER BY is not implemented for window functions",
-                    ));
-                }
-                // FILTER over a window function (aggregates.md §20). A window AGGREGATE folds only the
-                // frame rows for which the filter is TRUE; a pure (non-aggregate) window function with
-                // FILTER is PG's own 0A000 ("FILTER is not implemented for non-aggregate window
-                // functions"). The filter is threaded into the WindowSpec and applied in the window stage.
-                if filter.is_some() && !is_aggregate_call(name, host_registry(scope)) {
-                    return Err(EngineError::new(
-                        SqlState::FeatureNotSupported,
-                        "FILTER is not implemented for non-aggregate window functions",
-                    ));
-                }
-                return resolve_window_call(
-                    scope,
-                    name,
-                    args,
-                    arg_names.as_deref().map(Vec::as_slice),
-                    *star,
-                    *variadic,
-                    wd,
-                    filter.as_deref(),
-                    agg,
-                    params,
-                );
             }
             // A window-only function (row_number/…) or a host window function used WITHOUT OVER is
             // 42809 (PG's wrong_object_type, not the windowing_error 42P20 it uses for a window in

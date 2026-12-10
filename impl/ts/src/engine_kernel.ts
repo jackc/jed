@@ -43,6 +43,12 @@ import {
   type EngineKernelRow,
   type EngineKernelSlot as KernelSlotRow,
 } from "./kernels_gen.ts";
+import {
+  familyMembers,
+  type GenericSignature,
+  type HostSlot,
+  signatureSlots,
+} from "./host_signature.ts";
 import { widenFloatTo } from "./kernels.ts";
 import type { LayoutClass } from "./layout_gen.ts";
 import type { AggregateDesc, OperatorDesc, WindowDesc } from "./operators.ts";
@@ -1379,12 +1385,15 @@ export interface EngineKernelFacts {
 // unknown kernel is 42883; one kernels.toml does not offer to a registration (host = false) is 0A000;
 // an arity, argument or result type the contract does not admit, a fact declared other than the
 // kernel's (weaker or stronger), or a declared cost is 22023. A fact left undeclared is the kernel's,
-// so the registration's facts are always exactly the kernel's. argTypes and result are the spec's
-// resolved types.
+// so the registration's facts are always exactly the kernel's. sig is the spec's resolved signature:
+// a generic one's family slots meet a contract slot when every member does, and its result rule when
+// the contract's result admits every type the rule can give (builtin-registration.md §7 step 6c item
+// 3). While seeding, jed's own registrations (registerReservedFunctions) may name a kernel not offered
+// to a host.
 export function resolveEngineKernel(
   spec: HostFunctionSpec,
-  argTypes: readonly HostSig[],
-  result: HostSig,
+  sig: GenericSignature,
+  seeding: boolean,
 ): EngineKernelFacts {
   const name = spec.name;
   const kname = spec.engineKernel!;
@@ -1395,25 +1404,29 @@ export function resolveEngineKernel(
       `host function ${name}: engine kernel ${JSON.stringify(kname)} does not exist`,
     );
   }
-  if (!k.host) throw kernelNotOffered(k, `host function ${name}`);
+  if (!k.host && !seeding) throw kernelNotOffered(k, `host function ${name}`);
   const fail = (msg: string): EngineError =>
     engineError("invalid_parameter_value", `host function ${name}: engine kernel ${k.name} ${msg}`);
   if (k.aggregate === true) {
     throw fail("is an aggregate kernel; an aggregate names it (registerAggregate's engineKernel)");
   }
-  if (argTypes.length !== k.args.length) {
-    throw fail(`takes ${k.args.length} arguments, not ${argTypes.length}`);
+  const slots = signatureSlots(sig);
+  if (slots.length !== k.args.length) {
+    throw fail(`takes ${k.args.length} arguments, not ${slots.length}`);
   }
-  for (let i = 0; i < argTypes.length; i++) {
-    const t = argTypes[i]!;
-    if (!slotAdmits(k.args[i]!, t)) {
-      throw fail(
-        `does not accept ${sigName(t)} as argument ${i + 1} (it takes ${describeSlot(k.args[i]!)})`,
-      );
+  for (let i = 0; i < slots.length; i++) {
+    for (const t of slotSigTypes(slots[i]!)) {
+      if (!slotAdmits(k.args[i]!, t)) {
+        throw fail(
+          `does not accept ${sigName(t)} as argument ${i + 1} (it takes ${describeSlot(k.args[i]!)})`,
+        );
+      }
     }
   }
-  if (!slotAdmits(k.result, result)) {
-    throw fail(`does not return ${sigName(result)} (it returns ${describeSlot(k.result)})`);
+  for (const t of resultSigTypes(sig, slots)) {
+    if (!slotAdmits(k.result, t)) {
+      throw fail(`does not return ${sigName(t)} (it returns ${describeSlot(k.result)})`);
+    }
   }
   if (spec.cost !== undefined || spec.sizeCost !== undefined) {
     throw fail("charges its own cost; a function naming it declares none");
@@ -1447,4 +1460,27 @@ export function resolveEngineKernel(
     strict: k.strict,
     keepsInputs: k.keepsInputs,
   };
+}
+
+// slotSigTypes is the types a concrete scalar or family slot admits: its one type, or every member of
+// its family.
+function slotSigTypes(sl: HostSlot): readonly HostSig[] {
+  return sl.kind === "family" ? familyMembers(sl.family) : [sl.sig];
+}
+
+// resultSigTypes is the result types a function naming an engine kernel may have over its slots: its
+// fixed type, an argument's types (same_as_input), or a promoted family slot's members.
+function resultSigTypes(sig: GenericSignature, slots: readonly HostSlot[]): readonly HostSig[] {
+  const rule = sig.rule;
+  if (rule === null) return [sig.result];
+  switch (rule.kind) {
+    case "sameAs":
+      return slotSigTypes(slots[rule.arg]!);
+    case "promoted":
+      for (const sl of slots) if (sl.kind === "family") return slotSigTypes(sl);
+      break;
+    case "fixed":
+      return [rule.fixed.sig];
+  }
+  return [sig.result];
 }
