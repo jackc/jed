@@ -205,6 +205,10 @@ export interface ScalarLayoutRow {
   category: string;
   // PostgreSQL's typispreferred.
   preferred: boolean;
+  // The catalog family the type's built-in rows name (scalars.toml family).
+  family: string;
+  // A role type (builtin-registration.md D6): registered first, bound by role.
+  role: boolean;
 }
 
 // Every built-in scalar, in scalars.toml order.
@@ -218,6 +222,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "N",
     preferred: false,
+    family: "integer",
+    role: true,
   },
   {
     id: "i32",
@@ -228,6 +234,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "N",
     preferred: false,
+    family: "integer",
+    role: true,
   },
   {
     id: "i64",
@@ -238,6 +246,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "N",
     preferred: false,
+    family: "integer",
+    role: true,
   },
   {
     id: "boolean",
@@ -248,6 +258,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "B",
     preferred: true,
+    family: "boolean",
+    role: true,
   },
   {
     id: "text",
@@ -258,6 +270,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "S",
     preferred: true,
+    family: "text",
+    role: true,
   },
   {
     id: "bpchar",
@@ -268,6 +282,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 1,
     category: "S",
     preferred: false,
+    family: "bpchar",
+    role: true,
   },
   {
     id: "decimal",
@@ -278,6 +294,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "N",
     preferred: false,
+    family: "decimal",
+    role: true,
   },
   {
     id: "bytea",
@@ -288,6 +306,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "U",
     preferred: false,
+    family: "bytea",
+    role: false,
   },
   {
     id: "uuid",
@@ -298,6 +318,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "U",
     preferred: false,
+    family: "uuid",
+    role: false,
   },
   {
     id: "timestamp",
@@ -308,6 +330,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "D",
     preferred: false,
+    family: "timestamp",
+    role: false,
   },
   {
     id: "timestamptz",
@@ -318,6 +342,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "D",
     preferred: false,
+    family: "timestamptz",
+    role: false,
   },
   {
     id: "interval",
@@ -328,6 +354,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "T",
     preferred: true,
+    family: "interval",
+    role: false,
   },
   {
     id: "f32",
@@ -338,6 +366,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "N",
     preferred: false,
+    family: "float",
+    role: true,
   },
   {
     id: "f64",
@@ -348,6 +378,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "N",
     preferred: false,
+    family: "float",
+    role: true,
   },
   {
     id: "date",
@@ -358,6 +390,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "D",
     preferred: false,
+    family: "date",
+    role: false,
   },
   {
     id: "time",
@@ -368,6 +402,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "D",
     preferred: false,
+    family: "time",
+    role: false,
   },
   {
     id: "json",
@@ -378,6 +414,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "U",
     preferred: false,
+    family: "json",
+    role: false,
   },
   {
     id: "jsonb",
@@ -388,6 +426,8 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "U",
     preferred: false,
+    family: "jsonb",
+    role: false,
   },
   {
     id: "jsonpath",
@@ -398,5 +438,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     key: 0,
     category: "U",
     preferred: false,
+    family: "jsonpath",
+    role: false,
   },
 ];

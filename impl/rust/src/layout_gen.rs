@@ -221,6 +221,10 @@ pub struct ScalarLayoutRow {
     pub category: u8,
     /// PostgreSQL's typispreferred.
     pub preferred: bool,
+    /// The catalog family the type's built-in rows name (scalars.toml family).
+    pub family: &'static str,
+    /// A role type (builtin-registration.md D6): registered first, bound by role.
+    pub role: bool,
 }
 
 /// Every built-in scalar, in scalars.toml order.
@@ -234,6 +238,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'N',
         preferred: false,
+        family: "integer",
+        role: true,
     },
     ScalarLayoutRow {
         id: "i32",
@@ -244,6 +250,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'N',
         preferred: false,
+        family: "integer",
+        role: true,
     },
     ScalarLayoutRow {
         id: "i64",
@@ -254,6 +262,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'N',
         preferred: false,
+        family: "integer",
+        role: true,
     },
     ScalarLayoutRow {
         id: "boolean",
@@ -264,6 +274,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'B',
         preferred: true,
+        family: "boolean",
+        role: true,
     },
     ScalarLayoutRow {
         id: "text",
@@ -274,6 +286,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'S',
         preferred: true,
+        family: "text",
+        role: true,
     },
     ScalarLayoutRow {
         id: "bpchar",
@@ -284,6 +298,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 1,
         category: b'S',
         preferred: false,
+        family: "bpchar",
+        role: true,
     },
     ScalarLayoutRow {
         id: "decimal",
@@ -294,6 +310,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'N',
         preferred: false,
+        family: "decimal",
+        role: true,
     },
     ScalarLayoutRow {
         id: "bytea",
@@ -304,6 +322,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'U',
         preferred: false,
+        family: "bytea",
+        role: false,
     },
     ScalarLayoutRow {
         id: "uuid",
@@ -314,6 +334,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'U',
         preferred: false,
+        family: "uuid",
+        role: false,
     },
     ScalarLayoutRow {
         id: "timestamp",
@@ -324,6 +346,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'D',
         preferred: false,
+        family: "timestamp",
+        role: false,
     },
     ScalarLayoutRow {
         id: "timestamptz",
@@ -334,6 +358,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'D',
         preferred: false,
+        family: "timestamptz",
+        role: false,
     },
     ScalarLayoutRow {
         id: "interval",
@@ -344,6 +370,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'T',
         preferred: true,
+        family: "interval",
+        role: false,
     },
     ScalarLayoutRow {
         id: "f32",
@@ -354,6 +382,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'N',
         preferred: false,
+        family: "float",
+        role: true,
     },
     ScalarLayoutRow {
         id: "f64",
@@ -364,6 +394,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'N',
         preferred: false,
+        family: "float",
+        role: true,
     },
     ScalarLayoutRow {
         id: "date",
@@ -374,6 +406,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'D',
         preferred: false,
+        family: "date",
+        role: false,
     },
     ScalarLayoutRow {
         id: "time",
@@ -384,6 +418,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'D',
         preferred: false,
+        family: "time",
+        role: false,
     },
     ScalarLayoutRow {
         id: "json",
@@ -394,6 +430,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'U',
         preferred: false,
+        family: "json",
+        role: false,
     },
     ScalarLayoutRow {
         id: "jsonb",
@@ -404,6 +442,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'U',
         preferred: false,
+        family: "jsonb",
+        role: false,
     },
     ScalarLayoutRow {
         id: "jsonpath",
@@ -414,5 +454,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         key: 0,
         category: b'U',
         preferred: false,
+        family: "jsonpath",
+        role: false,
     },
 ];
