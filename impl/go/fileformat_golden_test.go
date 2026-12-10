@@ -2356,8 +2356,9 @@ func goldenComparableRows(rows []storedRow) [][]any {
 }
 
 // goldenEnv is the environment every golden is built and read under: jed's pinned Unicode bundle (the
-// unicode-collated goldens) and tz bundle (the timezone-index golden).
-func goldenEnv() *Environment { return testEnv("unicode", "tz") }
+// unicode-collated goldens), tz bundle (the timezone-index golden) and the cents host type and
+// function (operator_table.jed's cast).
+func goldenEnv() *Environment { return testEnv("unicode", "tz", "cents") }
 
 // moodEntry is the `mood` enum-type entry body in enum_table.jed (format.md *Enum-type entry*):
 // label_count u32 = 4, then each label (u8 length + UTF-8) with its sort key (u8 length + bytes), in

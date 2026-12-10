@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +40,17 @@ func testEnv(bundles ...string) *Environment {
 			err = b.LoadUnicodeData(readSpecFixture("collation/fixtures/unicode.jucd"))
 		case "tz":
 			err = b.LoadTimeZoneData(readSpecFixture("tz/fixtures/tzdata.jtz"))
+		case "cents", "cents_type":
+			// The int64-class host type cents (decimal digits) and, for "cents", the host function
+			// cent_val(cents) → i64 backing operator_table.jed's cast.
+			err = b.RegisterType(NewHostIntType("cents", "jed.test/cents", HostInt64,
+				func(s string) (int64, error) { return strconv.ParseInt(s, 10, 64) },
+				func(v int64) string { return strconv.FormatInt(v, 10) }))
+			if err == nil && name == "cents" {
+				err = b.RegisterFunction(NewHostFunction("cent_val", []string{"cents"}, "i64", func(_ *HostContext, a []Value) (Value, error) {
+					return IntValue(a[0].num), nil
+				}).WithVolatility(VolatilityImmutable).WithComponentID("jed.test/cent_val"))
+			}
 		default:
 			panic("unknown test bundle " + name)
 		}

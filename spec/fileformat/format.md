@@ -2128,8 +2128,8 @@ spelling, `,`, and the target type's: `json,i64`. The body:
 | `function` | `u16` length ‖ UTF-8, non-empty: the function over exactly `(source)` returning `target` |
 | `context` | `u8`: `0` explicit, `1` assignment, `2` implicit; another value `XX001` |
 
-`CREATE CAST (json AS i64) WITH FUNCTION json_len(json) AS ASSIGNMENT` is the body `00 04 6A 73 6F 6E |
-00 03 69 36 34 | 00 08 6A 73 6F 6E 5F 6C 65 6E | 01`.
+`CREATE CAST (cents AS i64) WITH FUNCTION cent_val(cents) AS ASSIGNMENT` (cents a host type) is the
+body `00 05 63 65 6E 74 73 | 00 03 69 36 34 | 00 08 63 65 6E 74 5F 76 61 6C | 01`.
 
 For all three, a reader recomputes the key from the body and rejects a mismatch, an empty required
 field, trailing bytes, a body that ends early, or a type spelling that names no type of the file or

@@ -8,36 +8,13 @@ package jed
 import (
 	"bytes"
 	"reflect"
-	"sync"
 	"testing"
 )
 
-var (
-	operatorEnvOnce sync.Once
-	operatorEnv     *Environment
-)
-
-// operatorGoldenEnv is goldenEnv's bundles plus the host function json_len(json) → i64 (its text's
-// byte length) that backs operator_table.jed's cast.
-func operatorGoldenEnv() *Environment {
-	operatorEnvOnce.Do(func() {
-		b := NewEnvironmentBuilder()
-		if err := b.LoadUnicodeData(readSpecFixture("collation/fixtures/unicode.jucd")); err != nil {
-			panic(err)
-		}
-		if err := b.LoadTimeZoneData(readSpecFixture("tz/fixtures/tzdata.jtz")); err != nil {
-			panic(err)
-		}
-		f := NewHostFunction("json_len", []string{"json"}, "i64", func(_ *HostContext, a []Value) (Value, error) {
-			return IntValue(int64(len(a[0].String()))), nil
-		}).WithVolatility(VolatilityImmutable).WithComponentID("jed.test/json_len")
-		if err := b.RegisterFunction(f); err != nil {
-			panic(err)
-		}
-		operatorEnv = b.Build()
-	})
-	return operatorEnv
-}
+// operatorGoldenEnv is the environment operator_table.jed is built and read in: goldenEnv, whose
+// cents bundle registers the int64-class host type cents and the function cent_val(cents) → i64
+// backing the file's cast.
+func operatorGoldenEnv() *Environment { return goldenEnv() }
 
 // operatorTableDB exercises operator, aggregate and cast definitions (format v77–v78, v81, catalog
 // groups 12–14, spec/fileformat/format.md *Operator entry*, *Aggregate entry*, *Cast entry*): a binary
@@ -57,12 +34,7 @@ func operatorTableDB(t *testing.T) *Session {
 	run(t, db, "CREATE AGGREGATE s0(*) (SFUNC = neg8, STYPE = i64, INITCOND = '1')")
 	run(t, db, "CREATE AGGREGATE s3(i64) (SFUNC = add8, STYPE = i64, COMBINEFUNC = add8, MSFUNC = add8, MINVFUNC = sub8, MSTYPE = i64, MFINALFUNC = neg8, MINITCOND = '0')")
 	run(t, db, "CREATE AGGREGATE s4(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, INITCOND = '0', HYPOTHETICAL)")
-	// The cast entry between two built-in types that cast ownership now refuses (CREATE CAST is 42501,
-	// builtin-registration.md D1): written directly, so the fixture keeps its bytes. A loaded one is
-	// kept and never applied (bindCasts).
-	run(t, db, "BEGIN")
-	db.engine.working().putCast(&castDef{Source: "json", Target: "i64", Function: "json_len", Context: CastAssignment})
-	run(t, db, "COMMIT")
+	run(t, db, "CREATE CAST (cents AS i64) WITH FUNCTION cent_val(cents) AS ASSIGNMENT")
 	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, n i64)")
 	run(t, db, "INSERT INTO t VALUES (1, 2)")
 	return db
@@ -87,8 +59,8 @@ var (
 	// x(i64 ORDER BY i64) (… FINALFUNC = fin, FINALFUNC_EXTRA): flags 16|64 (ordered-set,
 	// finalfunc_extra), one direct argument.
 	xAggEntry = []byte("\x00\x01x\x00\x02\x00\x03i64\x00\x03i64\x00\x04add8\x00\x03i64\x00\x03fin\x50\x00\x01")
-	// json,i64: source, target, function json_len, context assignment.
-	jsonCastEntry = []byte("\x00\x04json\x00\x03i64\x00\x08json_len\x01")
+	// cents,i64: source, target, function cent_val, context assignment.
+	centsCastEntry = []byte("\x00\x05cents\x00\x03i64\x00\x08cent_val\x01")
 )
 
 func TestDefinitionEntryBodies(t *testing.T) {
@@ -116,11 +88,11 @@ func TestDefinitionEntryBodies(t *testing.T) {
 	if back, err := decodeAggEntry("x(i64,i64)", xAggEntry); err != nil || !reflect.DeepEqual(back, x) {
 		t.Fatalf("FINALFUNC_EXTRA aggregate entry decodes to %+v, %v", back, err)
 	}
-	if got := castEntryBody(&castDef{Source: "json", Target: "i64", Function: "json_len", Context: CastAssignment}); !bytes.Equal(got, jsonCastEntry) {
+	if got := castEntryBody(&castDef{Source: "cents", Target: "i64", Function: "cent_val", Context: CastAssignment}); !bytes.Equal(got, centsCastEntry) {
 		t.Fatalf("cast entry: % x", got)
 	}
 	image := fixture(t, "operator_table.jed")
-	for _, e := range [][]byte{hashOperEntry, s2AggEntry, s0AggEntry, s3AggEntry, s4AggEntry, jsonCastEntry} {
+	for _, e := range [][]byte{hashOperEntry, s2AggEntry, s0AggEntry, s3AggEntry, s4AggEntry, centsCastEntry} {
 		if !bytes.Contains(image, e) {
 			t.Fatalf("operator_table.jed holds no entry % x", e)
 		}
@@ -163,8 +135,8 @@ func TestDefinitionEntryCorruptionIsRejected(t *testing.T) {
 		{"a hypothetical aggregate that is not ordered-set", s4AggEntry, map[int]byte{33: 0x21, 39: 0, 40: 0}},
 		{"an ordered-set aggregate without an aggregated argument", s4AggEntry, map[int]byte{40: 2}},
 		{"an ordered-set aggregate's fields past the body", s4AggEntry, map[int]byte{33: 0x10}},
-		{"an unknown cast context", jsonCastEntry, map[int]byte{21: 3}},
-		{"a cast key that is not the definition's", jsonCastEntry, map[int]byte{8: 'u'}},
+		{"an unknown cast context", centsCastEntry, map[int]byte{22: 3}},
+		{"a cast key that is not the definition's", centsCastEntry, map[int]byte{9: 'u'}},
 	} {
 		_, err := loadEngine(patched(c.entry, c.patch), operatorGoldenEnv())
 		var ee *EngineError
@@ -176,7 +148,7 @@ func TestDefinitionEntryCorruptionIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unpatched operator_table.jed: %v", err)
 	}
-	if got := queryJoinedInternal(t, e, "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t), (SELECT s4(5) WITHIN GROUP (ORDER BY n) FROM t)"); got != "3|-3|2|-12|-1|2|-2|7" {
+	if got := queryJoinedInternal(t, e, "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), CAST('3'::cents AS i64), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t), (SELECT s4(5) WITHIN GROUP (ORDER BY n) FROM t)"); got != "3|-3|2|-12|3|-1|2|-2|7" {
 		t.Fatalf("golden uses: got %s", got)
 	}
 }
@@ -185,14 +157,14 @@ func TestDefinitionEntryCorruptionIsRejected(t *testing.T) {
 // catalog (jed_casts lists it) and SQL finds no such cast; the operators and aggregates over its
 // definitions still work.
 func TestDefinitionWithoutItsFunction(t *testing.T) {
-	e, err := loadEngine(fixture(t, "operator_table.jed"), goldenEnv())
+	e, err := loadEngine(fixture(t, "operator_table.jed"), testEnv("unicode", "tz", "cents_type"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := queryJoinedInternal(t, e, "SELECT 1 ### 2, (SELECT s2(n) FROM t), (SELECT count(*) FROM jed_casts)"); got != "3|-12|1" {
 		t.Fatalf("got %s", got)
 	}
-	if code := paramErrCode(t, e, "SELECT CAST('[1]'::json AS i64)"); code != "0A000" {
+	if code := paramErrCode(t, e, "SELECT CAST('3'::cents AS i64)"); code != "0A000" {
 		t.Fatalf("a cast whose function is missing: got %s, want 0A000", code)
 	}
 }

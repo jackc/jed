@@ -1425,8 +1425,9 @@ FUNCTION_TABLE = {
 # operator, an aggregate with neither final function nor initial condition, one with both, (v78) one
 # over * and one with a moving implementation, a moving initial condition and a combine function,
 # (v81) a hypothetical-set ordered-set aggregate, and an assignment cast. The cores build this, in an
-# environment whose host function json_len(json) → i64
-# backs the cast, via
+# environment registering the int64-class host type cents (decimal text) and the host function
+# cent_val(cents) → i64 that backs the cast (a cast between two built-in types is 42501, cast
+# ownership), via
 #   CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
 #   CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'
 #   CREATE FUNCTION sub8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_sub'
@@ -1439,7 +1440,7 @@ FUNCTION_TABLE = {
 #     MSTYPE = i64, MFINALFUNC = neg8, MINITCOND = '0')
 #   CREATE AGGREGATE s4(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, INITCOND = '0',
 #     HYPOTHETICAL)
-#   CREATE CAST (json AS i64) WITH FUNCTION json_len(json) AS ASSIGNMENT
+#   CREATE CAST (cents AS i64) WITH FUNCTION cent_val(cents) AS ASSIGNMENT
 #   CREATE TABLE t (id i32 PRIMARY KEY, n i64)
 #   INSERT (1, 2)
 OPERATOR_TABLE = {
@@ -1454,7 +1455,7 @@ OPERATOR_TABLE = {
               adef("s3", ["i64"], "add8", "i64", moving: ["add8", "sub8", "i64", "neg8"], minitcond: "0",
                     combinefunc: "add8"),
               adef("s4", %w[i64 i64], "add8", "i64", finalfunc: "add8", initcond: "0", direct: 1, hypothetical: true),
-              cdef("json", "i64", "json_len", context: 1)],
+              cdef("cents", "i64", "cent_val", context: 1)],
   tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("n", "i64")], rows: [[1, 2]] }]
 }.freeze
 
