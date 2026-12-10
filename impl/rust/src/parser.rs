@@ -4361,15 +4361,7 @@ impl Parser {
             false
         };
         match self.advance() {
-            Token::Int(m) => {
-                let signed = if negate { -(m as i128) } else { m as i128 };
-                i64::try_from(signed).map(Literal::Int).map_err(|_| {
-                    EngineError::new(
-                        SqlState::NumericValueOutOfRange,
-                        "value out of range: integer literal exceeds the maximum signed 64-bit value",
-                    )
-                })
-            }
+            Token::Int(m) => Ok(int_literal(m, negate)),
             Token::Decimal(digits, scale) => {
                 // A decimal literal carries the unscaled coefficient + scale; the leading
                 // unary minus (if any) folds into the sign. Cap checks are at resolve.
@@ -7352,8 +7344,7 @@ impl Parser {
         {
             let m = *m;
             self.bump();
-            let folded = -(m as i128); // m <= 2^63 ⇒ folded ∈ [-2^63, 0] ⊆ i64
-            return Ok(Expr::Literal(Literal::Int(folded as i64), minus));
+            return Ok(Expr::Literal(int_literal(m, true), minus));
         }
         // Fold unary-minus of a decimal literal into one negative decimal literal (like
         // the integer fold). Decimal negation never overflows. Same `::` suppression.
@@ -7371,6 +7362,13 @@ impl Parser {
         self.deepen()?;
         let operand = self.parse_unary()?;
         self.undeepen();
+        // A minus over a folded numeric literal folds again, as PostgreSQL's doNegate does through
+        // any depth of minus and parentheses (`- -5`, `-(-2147483648)` — types.md §6).
+        if let Expr::Literal(lit, _) = &operand
+            && let Some(neg) = negate_literal(lit)
+        {
+            return Ok(Expr::Literal(neg, minus));
+        }
         Ok(Expr::Unary {
             op: UnaryOp::Neg,
             operand: Box::new(operand),
@@ -8055,16 +8053,7 @@ impl Parser {
             Token::Int(m) => {
                 let m = *m;
                 self.bump();
-                if m <= i64::MAX as u64 {
-                    Ok(Expr::Literal(Literal::Int(m as i64), here))
-                } else {
-                    // The only m > i64::MAX the lexer admits is 2^63, which fits no
-                    // signed integer type unless negated (handled by the unary fold).
-                    Err(EngineError::new(
-                        SqlState::NumericValueOutOfRange,
-                        "value out of range: integer literal exceeds the maximum signed 64-bit value",
-                    ))
-                }
+                Ok(Expr::Literal(int_literal(m, false), here))
             }
             Token::Word(w) if w.eq_ignore_ascii_case("null") => {
                 self.bump();
@@ -9147,6 +9136,38 @@ fn is_ident(t: &Token) -> bool {
 fn is_reserved_word(t: &Token) -> bool {
     matches!(t, Token::Word(w)
         if crate::pg_keywords_gen::RESERVED_KEYWORDS.binary_search(&w.as_str()).is_ok())
+}
+
+/// The literal of a lexed integer magnitude (`<= 2^63`) and a sign: an integer, or PostgreSQL's
+/// numeric constant when it fits no `i64` (a bare `2^63`) — types.md §6.
+fn int_literal(magnitude: u64, negate: bool) -> Literal {
+    let signed = if negate {
+        -(magnitude as i128)
+    } else {
+        magnitude as i128
+    };
+    match i64::try_from(signed) {
+        Ok(v) => Literal::Int(v),
+        Err(_) => Literal::Decimal(Decimal::from_digits_scale(
+            negate,
+            &magnitude.to_string(),
+            0,
+        )),
+    }
+}
+
+/// The literal `-lit` for a numeric literal (PostgreSQL's doNegate, which folds a minus over a
+/// constant at any depth: `- -5`, `-(-2147483648)`): `-(i64::MIN)` is the numeric `2^63`. `None`
+/// for any other literal.
+fn negate_literal(lit: &Literal) -> Option<Literal> {
+    match lit {
+        Literal::Int(v) => Some(match v.checked_neg() {
+            Some(n) => Literal::Int(n),
+            None => Literal::Decimal(Decimal::from_digits_scale(false, "9223372036854775808", 0)),
+        }),
+        Literal::Decimal(d) => Some(Literal::Decimal(d.neg())),
+        _ => None,
+    }
 }
 
 fn syntax(msg: impl Into<String>) -> EngineError {

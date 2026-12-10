@@ -187,7 +187,6 @@ Recorded divergences from PostgreSQL (CLAUDE.md §1):
 
 | Divergence | Reason |
 |---|---|
-| A bare integer literal's column (`AS SELECT 1 AS a`) is `i64`; PostgreSQL's is `integer` | a projected integer literal is `i64` in jed ([types.md](types.md) §6) |
 | A filled `INTERSECT` / `EXCEPT` column whose operands' typmods differ has none; PostgreSQL's planner reports the left operand's (`numeric(10,2)` for `SELECT price … INTERSECT SELECT 1.5`) | jed uses the analysis-level common typmod, PostgreSQL's own answer under `WITH NO DATA` and for `UNION` |
 | A missing bound parameter is `42601` (*bind parameter count mismatch*); PostgreSQL's simple protocol says `42P02` | jed's parameter binding, the same for every query (api.md §5) |
 | A query that reads a relation the session may not read is `42501` before the name check, so even a skipped `IF NOT EXISTS` raises it; PostgreSQL checks privileges when the query runs, after the skip | jed authorizes a statement before running any of it ([session.md](session.md) §5.3) |

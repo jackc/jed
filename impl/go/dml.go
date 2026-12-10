@@ -1768,8 +1768,9 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 		var storeCasts []hostStoreCastAt
 		for i, col := range table.Columns {
 			if p := provided[i]; p >= 0 {
-				// A container column takes a source column of exactly its own type, or an untyped
-				// NULL — the container assignment rule UPDATE and an INSERT VALUES expression share
+				// A container column takes a source column of exactly its own type (a numeric array one
+				// whose elements assign), or an untyped NULL — the container assignment rule UPDATE and
+				// an INSERT VALUES expression share
 				// (array.md §6, ranges.md §1, composite.md §12). An anonymous record column (a
 				// projected ROW(…)) is a source column, not a constructor whose fields could coerce —
 				// PostgreSQL's "cannot cast type record to addr" (42846).
@@ -1804,7 +1805,9 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 						return outcome{}, positionError(recordCastError(col.Type.CanonicalName(), ""),
 							outputColumnLocation(*ins.Query, p))
 					}
-					if src.kind != rtNull && !resolvedTypeEqual(src, resolvedTypeOfCol(col.Type, db.readSnap())) {
+					colRT := resolvedTypeOfCol(col.Type, db.readSnap())
+					// A numeric array assigns element by element (containerAssignable).
+					if src.kind != rtNull && !resolvedTypeEqual(src, colRT) && !(col.Type.IsArray() && containerAssignable(src, colRT)) {
 						return outcome{}, assignmentError(fmt.Sprintf(
 							"column %s is of type %s but expression is of type %s",
 							col.Name, col.Type.CanonicalName(), rtName(src),
@@ -2107,6 +2110,9 @@ func (db *engine) resolveInsertRowExprs(values []insertValue, columns []catColum
 			target := col.Type.ScalarTy()
 			n, ty, err := resolve(s, *v.Expr, &target, &aggCtx{collecting: false}, ptypes)
 			if err != nil {
+				return nil, err
+			}
+			if n, ty, err = narrowAssignedConst(n, ty, target, *v.Expr); err != nil {
 				return nil, err
 			}
 			// A host value stores through a registered assignment or implicit cast (host-types.md

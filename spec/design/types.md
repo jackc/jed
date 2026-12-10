@@ -411,62 +411,70 @@ takes the cast target as its type (`$1 :: int` types `$1` as int — [api.md](ap
 
 ## 6. Integer-literal typing
 
-A bare integer literal (`1000`, `-32768`) is an **untyped integer constant** where a context
-supplies its type (an assignment, a cast), and **traps `22003`** if its value does not fit that
-context type. As an **operator operand** it has PostgreSQL's type instead: `i32` when the value
-fits, else `i64` — PostgreSQL's `int4`/`int8` — so `WHERE small = 100000` (where `small` is `i16`)
-is the ordinary `int2 = int4` comparison, false for every row, never an error
-([builtin-registration.md](builtin-registration.md) §8 item 14).
+A bare integer literal (`1000`, `-32768`) has **PostgreSQL's type in every context**: `i32` if
+its value fits, else `i64` if it fits, else `decimal` — PostgreSQL's `int4` / `int8` / `numeric`
+constant rule ([builtin-registration.md](builtin-registration.md) §8 item 17). `SELECT 1` is
+`i32`, `ARRAY[1, 2]` is `i32[]`, `VALUES (1)` is an `i32` column, `SELECT 5000000000` is `i64`,
+and `SELECT 9223372036854775808` is `decimal`. A context changes the literal's type only where
+PostgreSQL's implicit or assignment cast of the constant would:
 
-- **Lexing first.** A literal is an unsigned magnitude of digits (the sign is the
-  unary-minus operator); a magnitude beyond `2^63` is a *syntax* error (`42601`,
-  [../grammar/grammar.ebnf](../grammar/grammar.ebnf) §4), decided before any typing applies.
-  The value `2^63` is representable only as the operand of unary minus (folding to
-  `i64`'s minimum); a bare `2^63` fits no type and traps `22003` at resolve time.
-- **Assignment context** (`INSERT ... VALUES`, `UPDATE ... SET col = lit`): the context is
-  the target column's type. The literal adapts to it — accepted iff in range, else `22003`.
-- **Cast context** (`CAST(lit AS T)`): the context is `T`; range-checked, else `22003`.
-- **Operator context** (`col <op> lit`, `a + lit`, `lit + lit`, for the comparisons, `IS [NOT]
-  DISTINCT FROM` and `+ - * / %`): the literal is `i32` if it fits, else `i64`, and the operator
-  is the type pair's own (§4): `small = 100000` is `int2 = int4` (false, no trap), `id =
-  5000000000` is `int4 = int8`, `small + 1` is `i32` arithmetic, `1000 + 1` is `i32 + i32`, and
-  `2147483647 + 1` overflows `i32` (`22003`), all as in PostgreSQL. A *computed* result outside
-  the result type traps `22003` at run time (`small + small` over `i16`). Beside a float operand a
-  numeric literal (integer or decimal) is `f64` (float.md §4). A `NULL`, string literal or
-  parameter operand is PostgreSQL's unknown and assumes the other operand's type; a parameter
-  beside an integer literal takes the literal's type, beside a decimal literal `decimal`
-  ([api.md](api.md) §5). An arithmetic operator whose every operand is a bare string literal or
-  `NULL` (`NULL + NULL`, `-'1'`) is PostgreSQL's `42725` "operator is not unique"
-  ([error-fields.md](error-fields.md) §11.7). The unary-minus fold (`-lit`) is one negative
-  literal, typed like any literal. A **string literal** beside a `timestamp`/`timestamptz`
-  operand is resolved against the candidate operators as PostgreSQL resolves the unknown-typed
-  literal: under `-` it assumes the sibling's type (`ts - '2023-01-01'` is a timestamp
-  difference), and under `+` it is **`interval`** (`ts + '1 day'`, `'1 day' + ts`), the only `+`
-  over a timestamp taking an interval ([interval.md §5](interval.md)); a non-interval string is
-  then the interval parser's `22007`.
-- **No context** (a bare projected literal, `SELECT 1000`): defaults to **i64**, the
-  widest integer.
+- **Lexing first.** A literal is an unsigned magnitude of digits (the sign is the unary-minus
+  operator). A magnitude up to `2^63` lexes as an integer; a larger one is a numeric constant
+  (a `decimal` literal at scale 0, [grammar.md](grammar.md) §4), as PostgreSQL's lexer makes it.
+  The unary-minus fold makes `-2^63` `i64`'s minimum; a bare `2^63` is the `decimal`
+  `9223372036854775808`. The fold applies through any depth of minus and parentheses, as
+  PostgreSQL's `doNegate` does: `- -5` is the literal `5`, `-(-2147483648)` is the `i64`
+  `2147483648`, and `-(-9223372036854775808)` is the `decimal` `9223372036854775808`.
+- **A wider integer context** (an `i64` column compared or assigned, an `i64` parameter slot)
+  widens the literal to it — PostgreSQL's implicit `int4 → int8` cast of the constant, folded.
+  A **float context** makes an integer or decimal literal a float (float.md §4).
+- **A narrower integer context never narrows the literal** in an expression: `small = 100000`
+  (where `small` is `i16`) is the ordinary `int2 = int4` comparison, false for every row, never an
+  error. Only an **assignment** narrows it — `INSERT … VALUES`, `UPDATE … SET`, `MERGE`, an array
+  subscript (PostgreSQL coerces a subscript to `int4` by assignment), an `i16` function argument
+  slot the argument-coercion table admits ([arg-coercion.md](arg-coercion.md) §3) — and a value
+  that does not fit is `22003` when the statement is resolved, even if no row is stored, as
+  PostgreSQL folds the assignment cast of a constant at plan time.
+- **Cast context** (`CAST(lit AS T)`): the literal's own type casts to `T` (range-checked, else
+  `22003`). `5000000000::boolean` is the `i64 → boolean` pair, which is no cast (`42804`;
+  PostgreSQL's `42846`, the standing cast-code divergence of cast/bool_int.test).
+- **Operators** (the comparisons, `IS [NOT] DISTINCT FROM`, `+ - * / %`): the operator is the
+  type pair's own (§4): `id = 5000000000` is `int4 = int8`, `small + 1` is `i32` arithmetic,
+  `1000 + 1` is `i32 + i32`, and `2147483647 + 1` overflows `i32` (`22003`), all as in
+  PostgreSQL. A *computed* result outside the result type traps `22003` at run time (`small +
+  small` over `i16`). Beside a float operand a numeric literal (integer or decimal) is `f64`
+  (float.md §4). A `NULL`, string literal or parameter operand is PostgreSQL's unknown and
+  assumes the other operand's type; a parameter beside an integer literal takes the literal's
+  type, beside a decimal literal `decimal` ([api.md](api.md) §5). An arithmetic operator whose
+  every operand is a bare string literal or `NULL` (`NULL + NULL`, `-'1'`) is PostgreSQL's
+  `42725` "operator is not unique" ([error-fields.md](error-fields.md) §11.7). A **string
+  literal** beside a `timestamp`/`timestamptz` operand is resolved against the candidate
+  operators as PostgreSQL resolves the unknown-typed literal: under `-` it assumes the sibling's
+  type (`ts - '2023-01-01'` is a timestamp difference), and under `+` it is **`interval`** (`ts +
+  '1 day'`, `'1 day' + ts`), the only `+` over a timestamp taking an interval
+  ([interval.md §5](interval.md)); a non-interval string is then the interval parser's `22007`.
+- **Arrays** follow from the element: `ARRAY[1, 2]` is `i32[]`, and arrays compare only over
+  equal element types ([array.md](array.md) §5), so `i64col_array = ARRAY[1, 2]` is `42883` as
+  in PostgreSQL; an `i32[]` value *assigns* to an `i64[]` column element by element (§5's
+  assignment casts, per element).
+- **Common types** (`CASE`, `COALESCE`, `UNION`, `VALUES` rows) unify the literal's own type with
+  its siblings' as any value's (`COALESCE(1, 5000000000)` is `i64`).
 
-**Why this.** An assignment or cast context gives the literal exactly the type its use demands
-and surfaces an impossible literal as a `22003` the moment it is resolved — consistent with the
-strict cast matrix (§5: adaptation is a value-checked coercion, never a silent reinterpret) and
-trap-on-overflow (§3). Operators follow PostgreSQL (CLAUDE.md §1): a per-pair operator set with
-PostgreSQL's literal types gives PostgreSQL's results, result types and overflow points.
+**Why this.** It is PostgreSQL's rule (CLAUDE.md §1), so results, result types and overflow points
+match PostgreSQL's everywhere, and a host sees PostgreSQL's types for the same SQL (a column's
+reported type is `i32` where it was `i64`; every core still reads an integer value as its one
+64-bit integer kind, a TypeScript `bigint`). An assignment or cast surfaces an
+impossible literal as a `22003` the moment it is resolved — consistent with the strict cast matrix
+(§5: a value-checked coercion, never a silent reinterpret) and trap-on-overflow (§3).
 
-**Deliberate PostgreSQL divergence (the no-context default).** PostgreSQL does *not* treat a
-bare integer constant as untyped: it assigns the **smallest fitting** type at parse time —
-`int4` if it fits, else `int8`, else `numeric` — independent of context. jed's operators type it
-the same way; where there is no context at all, jed defaults to **`i64`**, *not* PG's
-smallest-fitting `int4`. The observable consequence: a context-free integer literal — including
-the elements of a bare `ARRAY[…]` constructor, which is a no-context position — is `i64`, so
-`ARRAY[1,2,3]` is `i64[]` where PG infers `int4[]` ([array-functions.md §2/§5 #8](array-functions.md)),
-and `SELECT 1` is `i64` where PG's is `int4`. This is the one place jed's literal typing diverges
-from PG by default (CLAUDE.md §1/§8), pending a decision on context-free literal typing.
+The rule was decided on 2026-12-10 (builtin-registration.md §8 item 17); before it, a literal
+with no context defaulted to `i64` and adapted to any integer context, a documented divergence that
+is now gone.
 
 **String literals adapt to a `bytea` context (the same principle).** A single-quoted literal
 is a `text` value by default (it has the one collation `C`; unlike an integer literal it has no
-width to choose among — §11). But once `bytea` exists (§13) a *string* literal, like an integer
-literal, has a context it can adapt to: in a **bytea** context — `INSERT`/`UPDATE` into a bytea
+width to choose among — §11). But once `bytea` exists (§13) a *string* literal has a context it
+can adapt to: in a **bytea** context — `INSERT`/`UPDATE` into a bytea
 column, or a comparison against a bytea column (`WHERE b = '\xab'`) — the string literal is
 read as a **bytea** value via the bytea hex input form (`\x` + an even count of hex digits),
 exactly as PostgreSQL applies bytea's input function to a string constant in a bytea context.
@@ -474,7 +482,7 @@ An
 ill-formed hex literal in a bytea context (no `\x` prefix, odd digit count, a non-hex
 character) is a **`22P02`** (`invalid_text_representation`) raised **deterministically at
 resolve time, before any row is scanned** — the precise analogue of the `22003` an out-of-range
-integer literal raises in a comparison context. A string literal in a *non-bytea* context is
+integer literal raises in an assignment context. A string literal in a *non-bytea* context is
 never decoded, so `'\xZZ'` compared with a `text` column is the ordinary 4-character text value
 `\xZZ`, never a `22P02`. The decode is a value-checked coercion at resolve time, never a silent
 reinterpretation — the same discipline as the integer rule above.

@@ -15,16 +15,16 @@ import (
 // the corpus checks only SQLSTATEs). Mirrors generic_operator_messages (Rust) and "generic operator
 // messages" (TS): the statements and wanted lines are the same in all three.
 var genericOperatorMessageCases = []struct{ sql, want string }{
-	{"SELECT 1 <-> 2", "ERROR 42883: operator does not exist: i64 <-> i64"},
+	{"SELECT 1 <-> 2", "ERROR 42883: operator does not exist: i32 <-> i32"},
 	{"SELECT 'a' <-> 'b'", `ERROR 22P02: invalid input syntax for type ord64: "a"`},
 	{"SELECT NULL <-> 1.5", "ERROR 42883: operator does not exist: unknown <-> decimal"},
-	{"SELECT '#1'::ord64 <-> 1", "ERROR 42883: operator does not exist: ord64 <-> i64"},
-	{"SELECT 2 ^ 3", "ERROR 42883: operator does not exist: i64 ^ i64"},
-	{"SELECT @ 1", "ERROR 42883: operator does not exist: @ i64"},
+	{"SELECT '#1'::ord64 <-> 1", "ERROR 42883: operator does not exist: ord64 <-> i32"},
+	{"SELECT 2 ^ 3", "ERROR 42883: operator does not exist: i32 ^ i32"},
+	{"SELECT @ 1", "ERROR 42883: operator does not exist: @ i32"},
 	{"SELECT <-> '#1'::ord64", "ERROR 42883: operator does not exist: <-> ord64"},
 	{"SELECT || 'x'", "ERROR 42883: operator does not exist: || text"},
 	{"SELECT ~ 'x'::text", "ERROR 42883: operator does not exist: ~ text"},
-	{"SELECT 1 */ 2", "ERROR 42883: operator does not exist: i64 */ i64"},
+	{"SELECT 1 */ 2", "ERROR 42883: operator does not exist: i32 */ i32"},
 	{"SELECT ^ 1", "ERROR 42601: expected an expression"},
 	{"SELECT 1 " + strings.Repeat("@", 64) + " 2", `ERROR 42601: operator too long at or near "` + strings.Repeat("@", 64) + `"`},
 }

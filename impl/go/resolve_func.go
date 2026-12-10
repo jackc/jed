@@ -1559,6 +1559,9 @@ func resolveSetOp(s *scope, op binaryOp, lhs, rhs exprNode, ag *aggCtx, params *
 		return nil, resolvedType{}, noSetOpOverload()
 	}
 	// The element hint comes from the FIRST operand that is an array (array-functions.md §5 #8).
+	// Both slots are strict anyarray, so an integer or decimal element takes no hint: an integer
+	// literal keeps its own type (types.md §6), and `i64[] @> ARRAY[1]` is i64[] @> i32[], 42883,
+	// as in PostgreSQL (array-functions.md §10.2).
 	var hint *scalarType
 	if lt.kind == rtArray {
 		if h, ok := elemScalarHint(*lt.elem); ok {
@@ -1568,6 +1571,9 @@ func resolveSetOp(s *scope, op binaryOp, lhs, rhs exprNode, ag *aggCtx, params *
 		if h, ok := elemScalarHint(*rt.elem); ok {
 			hint = &h
 		}
+	}
+	if hint != nil && (hint.IsInteger() || hint.IsDecimal()) {
+		hint = nil
 	}
 	// Pass 2: re-resolve the NON-NULL operands with the hint so a bare ARRAY[…] adapts. A bare NULL
 	// (pass-1 kind rtNull) is left untyped — it defers in the anyarray slot, result is boolean anyway.
@@ -3936,7 +3942,14 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 			default:
 				sig, ok := sigOfResolved(tys[i])
 				match = ok && sig.equal(slot)
-				n++
+				if match {
+					n++
+				} else if !slot.isHost() && isNumericLiteralArg(fc.Args[i]) {
+					// A numeric constant takes its literal coercions here too (an integer
+					// constant into a wider integer slot, arg-coercion.md §3), as PostgreSQL's
+					// int4 constant reaches an int8 operand.
+					_, _, match = cheapestCoercion(argSourceOf(fc.Args[i], tys[i]), func(to scalarType) bool { return to == slot.scalar })
+				}
 			}
 			if !match {
 				break
@@ -3978,6 +3991,18 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 	}
 	for i, slot := range sigOf(id) {
 		if !unknown[i] {
+			if sig, ok := sigOfResolved(tys[i]); !slot.isHost() && (!ok || !sig.equal(slot)) && isNumericLiteralArg(fc.Args[i]) {
+				// A numeric constant coerced into its slot is resolved again in the slot's type.
+				to := slot.scalar
+				r, t, err := resolve(s, *fc.Args[i], &to, ag, params)
+				if err == nil {
+					r, t, err = narrowAssignedConst(r, t, to, *fc.Args[i])
+				}
+				if err != nil {
+					return 0, nil, false, err
+				}
+				rargs[i], tys[i] = r, t
+			}
 			continue
 		}
 		// The literal becomes the input of its slot's type (22P02 on malformed input).
@@ -3986,6 +4011,11 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 		}
 	}
 	return id, nil, true, nil
+}
+
+// isNumericLiteralArg reports a bare integer or decimal constant argument.
+func isNumericLiteralArg(e *exprNode) bool {
+	return e.Kind == exprLiteral && e.Literal != nil && (e.Literal.Kind == literalInt || e.Literal.Kind == literalDecimal)
 }
 
 // genericOf is genOf(id), nil when genOf is nil.
@@ -4068,7 +4098,7 @@ func argSourceOf(e *exprNode, t resolvedType) argSource {
 }
 
 // sig is a typed source's host signature type; ok=false for an unknown or container argument. A
-// literal is its default type.
+// literal is its own type.
 func (a argSource) sig() (hostSigType, bool) {
 	if a.host != nil {
 		return hostSig(a.host), true
@@ -4077,12 +4107,13 @@ func (a argSource) sig() (hostSigType, bool) {
 	return scalarSig(own), ok
 }
 
-// ownType is the type a source has as written: a literal's default type (i64, decimal); ok=false
-// for an unknown-typed argument or a container.
+// ownType is the type a source has as written: an integer literal's own type (i32 when its value
+// fits, else i64 — types.md §6), a decimal literal's decimal; ok=false for an unknown-typed argument
+// or a container.
 func (a argSource) ownType() (scalarType, bool) {
 	switch a.kind {
 	case argIntLiteral:
-		return scalarInt64, true
+		return integerLiteralType(a.lit), true
 	case argDecimalLiteral:
 		return scalarDecimal, true
 	case argTyped:
@@ -4093,7 +4124,7 @@ func (a argSource) ownType() (scalarType, bool) {
 
 // cheapestCoercion is the cheapest coercion of src into a type accept admits, from the argCoercions
 // cost table (arg-coercion.md §3): the cost and target type, the first row in table order on a tie.
-// A literal also takes the rows of its default type (i64, decimal); an integer constant takes a
+// A literal also takes the rows of its own type (i32 or i64, decimal); an integer constant takes a
 // narrower integer type only when its value fits. Its own type is not considered here. ok=false when
 // no row admits it.
 func cheapestCoercion(src argSource, accept func(scalarType) bool) (int, scalarType, bool) {
@@ -4117,7 +4148,7 @@ func cheapestCoercion(src argSource, accept func(scalarType) bool) (int, scalarT
 		if !ok || !accept(to) {
 			continue
 		}
-		if src.kind == argIntLiteral && (to == scalarInt16 || to == scalarInt32) && !to.InRange(src.lit) {
+		if src.kind == argIntLiteral && to == scalarInt16 && !to.InRange(src.lit) {
 			continue
 		}
 		if !found || row.Cost < bestCost {
@@ -4191,6 +4222,10 @@ func scoreHost(reg *hostRegistry, id int, argTypes []hostSigType, srcs []argSour
 			continue
 		}
 		if !ok && srcs[i].kind == argTyped && srcs[i].host == nil {
+			// A built-in type with no scalar (json, jsonb, jsonpath) fills its own slot exactly.
+			if rs, rok := sigOfResolved(srcs[i].rt); rok && rs.equal(slot) {
+				continue
+			}
 			// A catalog type's value reaches a slot only through a database's implicit catalog cast
 			// (builtin-registration.md D12b).
 			hc := reg.catalogCast(srcs[i].rt, slot.resolved(), CastImplicit)
@@ -4357,6 +4392,11 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 		if literal && to != scalarDecimal {
 			r, t, err := resolve(s, *fc.Args[i], &to, ag, params)
 			if err != nil {
+				return coercedCandidate{}, nil, false, err
+			}
+			// A literal resolves at its own type or wider; a narrower integer slot (i16, which
+			// the literal row admits only when the value fits) narrows the constant here.
+			if r, t, err = narrowAssignedConst(r, t, to, *fc.Args[i]); err != nil {
 				return coercedCandidate{}, nil, false, err
 			}
 			rargs[i], ctys[i] = r, t

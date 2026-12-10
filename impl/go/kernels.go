@@ -1372,19 +1372,16 @@ func classifyComparable(lt, rt resolvedType) error {
 		return typeError("cannot compare a composite value with a value of a different type")
 	}
 	// Array comparison is element-wise (spec/design/array.md §5): two arrays are comparable iff
-	// they share the SAME element type, or their element types differ only in integer width (the
-	// one difference that leaves every element value untouched — what lets a bare ARRAY[1,2], an
-	// i64[], compare with an i32[] column). Any other pair (f32[] × f64[], i32[] × decimal[]) is
-	// 42804, even where the scalar pair is comparable — PostgreSQL has no cross-element-type array
-	// operator. The element pair is still classified, so a json[] stays 42883. A bare NULL is
-	// always comparable; an array vs any non-array is 42804.
+	// they share the SAME element type. Any other pair (i32[] × i64[], f32[] × f64[], i32[] ×
+	// decimal[]) is 42883, even where the scalar pair is comparable — PostgreSQL has no
+	// cross-element-type array operator. The element pair is still classified, so a json[] stays
+	// 42883. A bare NULL is always comparable; an array vs any non-array is 42804.
 	arrL, arrR := lt.kind == rtArray, rt.kind == rtArray
 	switch {
 	case arrL && rt.kind == rtNull, lt.kind == rtNull && arrR:
 		return nil
 	case arrL && arrR:
-		sameElem := resolvedTypeEqual(*lt.elem, *rt.elem) || (lt.elem.kind == rtInt && rt.elem.kind == rtInt)
-		if !sameElem {
+		if !resolvedTypeEqual(*lt.elem, *rt.elem) {
 			return typeError("cannot compare arrays of different element types")
 		}
 		return classifyComparable(*lt.elem, *rt.elem)
@@ -1944,9 +1941,12 @@ func resolveContainerAssignWith(s *scope, colTy dataType, colName string, e expr
 
 // containerAssignable reports whether a resolved RHS type is assignable to a range/array/composite
 // column type. Ranges require the SAME element scalar (i32range ⇍ i64range — no implicit
-// cross-element range conversion, matching the comparison rule, ranges.md §6); arrays require
-// structurally equal element types (array.md §5); a composite requires the same named composite
-// (composite.md §12). A NULL RHS is handled by the caller.
+// cross-element range conversion, matching the comparison rule, ranges.md §6); an array of a
+// built-in scalar element assigns when its element does (assignableTo — PostgreSQL's array
+// coercion, element by element: i32[] into i64[], i64[] into i32[] with 22003 per element, f64[]
+// into f32[]; array.md §5), and any other array requires structurally equal element types; a
+// composite requires the same named composite (composite.md §12). A NULL RHS is handled by the
+// caller.
 func containerAssignable(rhs, col resolvedType) bool {
 	if rhs.kind != col.kind {
 		return false
@@ -1956,11 +1956,28 @@ func containerAssignable(rhs, col resolvedType) bool {
 		re, rok := resolvedRangeElementScalar(rhs.elem)
 		ce, cok := resolvedRangeElementScalar(col.elem)
 		return rok && cok && re == ce
-	case rtArray, rtComposite, rtEnum, rtHost:
+	case rtArray:
+		if isNumericKind(rhs.elem.kind) && isNumericKind(col.elem.kind) {
+			return assignableTo(*rhs.elem, resolvedToScalarMust(*col.elem))
+		}
+		return resolvedTypeEqual(rhs, col)
+	case rtComposite, rtEnum, rtHost:
 		return resolvedTypeEqual(rhs, col)
 	default:
 		return false
 	}
+}
+
+// isNumericKind reports an integer, decimal or float resolved kind: the array elements whose arrays
+// assign element by element (containerAssignable).
+func isNumericKind(k rtKind) bool {
+	return k == rtInt || k == rtDecimal || k == rtFloat32 || k == rtFloat64
+}
+
+// resolvedToScalarMust is the scalar of a numeric resolved type (isNumericKind).
+func resolvedToScalarMust(t resolvedType) scalarType {
+	st, _ := resolvedToScalar(t)
+	return st
 }
 
 func coerceStringToRangeExpr(text string, desc rangeDesc, iz *inputZone) (*rExpr, resolvedType, error) {

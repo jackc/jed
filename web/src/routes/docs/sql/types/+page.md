@@ -416,8 +416,10 @@ rounding unit larger than any finite float produces zero:
 
 Integers are fixed-width (`i16`, `i32`, `i64`) and **trap on overflow** — there is no silent
 wraparound. Arithmetic over two integers of different widths runs at the wider one, and an integer
-literal in an expression is an `i32` (an `i64` if it does not fit), as in PostgreSQL: `small + 1`
-is an `i32`, and `small = 100000` is simply false. Adding two `i16` values stays `i16`, so adding
+literal is an `i32` (an `i64` if it does not fit, a `numeric` beyond that), as in PostgreSQL:
+`SELECT 1` is an `i32`, `ARRAY[1, 2]` an `i32[]`, `small + 1` an `i32`, and `small = 100000` is
+simply false. Storing a literal into a narrower column checks it then, so `INSERT` of `100000` into
+an `i16` column is error `22003`. Adding two `i16` values stays `i16`, so adding
 `1::i16` to the largest `i16` raises error `22003`:
 
 <LiveSql demo="overflowDemo" query={overflowDemo} rows={3} />
@@ -1149,9 +1151,7 @@ seconds:
 jed has no locale, so it behaves as PostgreSQL does under the `C` locale: the `TM` prefix gives
 the English month and day names (without padding), and `D`, `G`, `L` are `.`, `,`, and a space.
 A few things differ from PostgreSQL. A `date` is not implicitly cast, so write
-`to_char(d::timestamp, …)`. A bare integer literal is `i64` in jed, so `to_char(125, '9.9EEEE')`
-takes PostgreSQL's `bigint` rounding (`1.3e+02`); write `125::i32` for the `integer` one
-(`1.2e+02`). A time zone abbreviation in `to_timestamp`'s input (`'… EST'` under `TZ`) is not
+`to_char(d::timestamp, …)`. A time zone abbreviation in `to_timestamp`'s input (`'… EST'` under `TZ`) is not
 supported yet (`0A000`); give the offset instead.
 
 

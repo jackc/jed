@@ -752,13 +752,16 @@ pub(crate) fn resolve_set_op(
     ) {
         return Err(no_set_op_overload());
     }
-    // The element hint comes from the FIRST operand that is an array (array-functions.md §5 #8), so a
-    // bare `ARRAY[…]` constructor adapts to the column's element type (`xs @> ARRAY[20]`).
+    // The element hint comes from the FIRST operand that is an array (array-functions.md §5 #8).
+    // Both slots are strict anyarray, so an integer or decimal element takes no hint: an integer
+    // literal keeps its own type (types.md §6), and `i64[] @> ARRAY[1]` is i64[] @> i32[], 42883,
+    // as in PostgreSQL (array-functions.md §10.2).
     let hint = match (&lt, &rt) {
         (ResolvedType::Array(e), _) => elem_scalar_hint(e),
         (_, ResolvedType::Array(e)) => elem_scalar_hint(e),
         _ => None,
-    };
+    }
+    .filter(|h| !h.is_integer() && !h.is_decimal());
     // Pass 2: re-resolve the NON-NULL operands with the hint. A bare NULL (pass-1 type `Null`) is
     // left untyped — it defers in the anyarray slot and the boolean result is unaffected.
     let (rl, lt) = match hint {
@@ -2340,18 +2343,21 @@ pub(crate) fn resolve_operand_pair(
         let (rl, lt) = resolve_adapted(scope, lhs, &rt, agg, params)?;
         return Ok((rl, lt, rr, rt));
     }
-    // Two bare adaptable operands have no column context: an integer literal (and a bind
-    // parameter) defaults to i64; a string literal stays text (no bytea context — types.md §6).
-    let both_ctx = if lhs_lit {
-        Some(ScalarType::Int64)
+    // Two bare adaptable operands have no column context: each numeric literal keeps its own type
+    // (types.md §6), a bind parameter its literal sibling's (else i64); a string literal stays text
+    // (no bytea context).
+    let lhs_ctx = if lhs_lit {
+        Some(literal_pair_hint(lhs, rhs))
     } else {
         None
     };
-    let (rl, lt) = resolve(scope, lhs, both_ctx, agg, params)?;
+    let (rl, lt) = resolve(scope, lhs, lhs_ctx, agg, params)?;
     let (rr, rt) = if rhs_lit && !lhs_lit {
         resolve_adapted(scope, rhs, &lt, agg, params)?
+    } else if lhs_lit {
+        resolve(scope, rhs, Some(literal_pair_hint(rhs, lhs)), agg, params)?
     } else {
-        resolve(scope, rhs, both_ctx, agg, params)?
+        resolve(scope, rhs, None, agg, params)?
     };
     Ok((rl, lt, rr, rt))
 }
@@ -2795,16 +2801,12 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
             "cannot compare a range value with a value of a different type",
         )),
         // Array comparison is element-wise (spec/design/array.md §5): two arrays are comparable iff
-        // they share the SAME element type, or their element types differ only in integer width
-        // (the one difference that leaves every element value untouched — what lets a bare
-        // `ARRAY[1,2]`, an i64[], compare with an i32[] column). Any other pair (f32[] × f64[],
-        // i32[] × decimal[]) is 42804, even where the scalar pair is comparable — PostgreSQL has no
+        // they share the SAME element type. Any other pair (i32[] × i64[], f32[] × f64[], i32[] ×
+        // decimal[]) is 42883, even where the scalar pair is comparable — PostgreSQL has no
         // cross-element-type array operator. The element pair is still classified, so a json[]
         // stays 42883. A bare NULL is always comparable; an array vs any non-array is 42804.
         (Array(_), Null) | (Null, Array(_)) => Ok(()),
-        (Array(a), Array(b)) if a == b || matches!((&**a, &**b), (Int(_), Int(_))) => {
-            classify_comparable(a, b)
-        }
+        (Array(a), Array(b)) if a == b => classify_comparable(a, b),
         (Array(_), Array(_)) => Err(type_error(
             "cannot compare arrays of different element types",
         )),

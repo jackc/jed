@@ -2173,6 +2173,10 @@ func resolveSubscriptInt(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (
 	if err != nil {
 		return nil, err
 	}
+	// PostgreSQL coerces a subscript to int4 by assignment: an integer constant beyond it is 22003.
+	if node, ty, err = narrowAssignedConst(node, ty, idxCtx, e); err != nil {
+		return nil, err
+	}
 	if ty.kind != rtInt && ty.kind != rtNull {
 		return nil, typeError(fmt.Sprintf("array subscript must be an integer, not %s", rtName(ty)))
 	}
@@ -3364,9 +3368,10 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			}
 			return &rExpr{kind: reConstDecimal, cDec: d}, resolvedType{kind: rtDecimal}, nil
 		default: // LiteralInt
-			// An integer literal adapts to an integer context, OR to a FLOAT context (int→float
-			// at resolve — float.md §4). A non-integer/non-float context defaults to i64, and
-			// the surrounding check then reports the mismatch (42804) / widens it (int→decimal).
+			// An integer literal is PostgreSQL-typed (types.md §6): i32 when it fits, else i64. It
+			// takes a WIDER integer context (PostgreSQL's implicit int4 → int8 cast of a constant,
+			// folded), or a FLOAT context (int→float at resolve — float.md §4), never a narrower
+			// integer one: an assignment or cast narrows it at its own site (narrowAssignedConst).
 			if ctx != nil && ctx.IsFloat() {
 				if ctx.IsFloat32() {
 					return &rExpr{kind: reConstFloat32, cFloat: float64(intToFloat32(e.Literal.Int))},
@@ -3375,8 +3380,8 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				return &rExpr{kind: reConstFloat64, cFloat: intToFloat64(e.Literal.Int)},
 					resolvedType{kind: rtFloat64}, nil
 			}
-			ty := scalarInt64
-			if ctx != nil && ctx.IsInteger() {
+			ty := integerLiteralType(e.Literal.Int)
+			if ctx != nil && ctx.IsInteger() && ctx.Rank() > ty.Rank() {
 				ty = *ctx
 			}
 			if !ty.InRange(e.Literal.Int) {
@@ -6029,11 +6034,11 @@ func resolveOperandPair(s *scope, lhs, rhs exprNode, ag *aggCtx, params *paramTy
 	var err error
 	switch {
 	case lhsLit && rhsLit:
-		i64 := scalarInt64
-		if rl, lt, err = resolve(s, lhs, &i64, ag, params); err != nil {
+		// Each numeric literal keeps its own type (types.md §6), a parameter its literal sibling's.
+		if rl, lt, err = resolve(s, lhs, literalPairHint(lhs, rhs), ag, params); err != nil {
 			return nil, resolvedType{}, nil, resolvedType{}, err
 		}
-		rr, rt, err = resolve(s, rhs, &i64, ag, params)
+		rr, rt, err = resolve(s, rhs, literalPairHint(rhs, lhs), ag, params)
 	case lhsLit:
 		if rr, rt, err = resolve(s, rhs, nil, ag, params); err != nil {
 			return nil, resolvedType{}, nil, resolvedType{}, err

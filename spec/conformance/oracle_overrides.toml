@@ -503,20 +503,7 @@ reason = "jed extension: a 2-argument round() over f64 (catalog round/2, result 
 # parenthesized-join FROM — grammar.md §15 — have both landed, so jed now accepts them like
 # PostgreSQL; their former override entries were removed with the features.)
 
-# --- array_element_compare.test: two arrays compare only over the same element type, or element
-# types that differ only in integer width (array.md §5). Every other pair is PostgreSQL's 42883 (no
-# cross-element-type array operator); the typed integer-width pair is the one jed compares and
-# PostgreSQL rejects.
-[[override]]
-file = "types/array_element_compare.test"
-sql = "SELECT d = e FROM t"
-reason = "jed: arrays whose element types differ only in integer width compare by value (array.md §5) — the rule that lets a bare ARRAY[1,2], an i64[] because a bare integer literal defaults to i64 (types.md §6), compare with an i32[] column the way PostgreSQL's int4-typed literal does — so i32[] = i64[] is TRUE. PostgreSQL has no integer[] = bigint[] operator and raises 42883."
-
-[[override]]
-file = "types/array.test"
-sql = "INSERT INTO t (id, xs) SELECT 9, ARRAY[1]"
-reason = "jed: an INSERT ... SELECT source column must have exactly the container column's type (the container assignment rule UPDATE and an INSERT VALUES expression share — array.md §6), and a bare ARRAY[1] in a select list is i64[] (no target hint reaches a SELECT; types.md §6), so i64[] into i32[] is 42804. PostgreSQL assignment-casts the array and inserts the row. The strict type system (§4)."
-
+# --- types/array.test: an array PRIMARY KEY.
 [[override]]
 file = "types/array.test"
 sql = "CREATE TABLE k (xs i32[] PRIMARY KEY)"
@@ -648,17 +635,6 @@ reason = "jed: WITH ORDINALITY is deferred (array-functions.md §6) — the trai
 # are genuine jed-vs-PostgreSQL divergences rooted in jed's strict static type system (§4) or a
 # documented surface narrowing, registered now so `corpus:check` stays silent on them.
 # ============================================================================================
-
-# --- the i64-magnitude literal boundary (grammar.md §4, types.md §6); PG types them as numeric.
-[[override]]
-file = "expr/unary_minus.test"
-sql = "SELECT 9223372036854775808 FROM t WHERE id = 1"
-reason = "jed: a bare 2^63 fits no signed integer type and traps 22003 at resolve (types.md §6). PostgreSQL types it as numeric and returns it. A standing literal-grammar divergence."
-
-[[override]]
-file = "expr/unary_minus.test"
-sql = "SELECT 9223372036854775809 FROM t WHERE id = 1"
-reason = "jed: a magnitude beyond 2^63 cannot be represented and is a lex-time 42601 (grammar.md §4). PostgreSQL types it as numeric and returns it. A standing literal-grammar divergence."
 
 # --- cross-family bound / too-wide literal in BETWEEN (strict typing; types.md §6).
 [[override]]
@@ -1688,7 +1664,7 @@ reason = "jed: the anonymous record's field list is static (CLAUDE.md §4), so a
 [[override]]
 file = "types/record_unnest_coldef.test"
 sql = "SELECT * FROM unnest(ARRAY[ROW(1, 'a'::text)]) AS u(a i64, b text)"
-reason = "jed: integer widths are interchangeable between a record field and its declared column, because jed's unconstrained integer literal is i64 where PostgreSQL's is int4 — without this, the PostgreSQL-idiomatic `ROW(1, …)` would not fill an `i32` column. PostgreSQL requires a binary-coercible type and raises 42804 (int4 vs int8). A lenient divergence (composite.md §13)."
+reason = "jed: integer widths are interchangeable between a record field and its declared column (composite.md §13). The rule predates integer literals taking PostgreSQL's types (types.md §6), which removed its original reason; whether to tighten it to PostgreSQL's exact match is open (builtin-registration.md §8 item 17). PostgreSQL requires a binary-coercible type and raises 42804 (int4 vs int8). A lenient divergence."
 
 [[override]]
 file = "types/record_unnest_coldef.test"
@@ -1748,15 +1724,6 @@ reason = "jed follows PostgreSQL's fixed int4_to_char (REL_18_STABLE ec434db1f49
 file = "expr/to_char_number.test"
 sql = "SELECT to_char((-2147483648)::i32, '9V9')"
 reason = "jed follows PostgreSQL's fixed int4_to_char (REL_18_STABLE ec434db1f49, 18.7): -2147483648 * 10 overflows int4, 22003. The 18.6 oracle wraps it (formatting.md §6.3)."
-
-# --- to_char of a bare integer literal: jed types a context-free integer literal as i64
-# (types.md §6), PostgreSQL as int4, so the call takes int8_to_char rather than int4_to_char. The
-# two differ only in EEEE (int4 rounds the float8 half to even, int8 the numeric half away) and in
-# where V overflows.
-[[override]]
-file = "expr/to_char_number.test"
-sql = "SELECT '[' || to_char(125, '9.9EEEE') || ']'"
-reason = "jed: the bare literal 125 is i64 (types.md §6, the no-context default), so to_char takes PostgreSQL's int8 path, whose EEEE rounds through numeric half away from zero: 1.3e+02. PostgreSQL reads 125 as int4 and rounds through float8 half to even: 1.2e+02. Write 125::i32 for the int4 path (formatting.md §6.3)."
 
 # --- to_timestamp TZ with a zone ABBREVIATION: PostgreSQL resolves the letters against its
 # timezone_abbreviations table (and the session zone's own abbreviations); jed has no abbreviation
@@ -1991,30 +1958,6 @@ file = "expr/numeric_resolver_coercion.test"
 sql = "SELECT gcd(12::i16, 18::i32), lcm(4::i16, 6::i32), gcd(12::i16, NULL)"
 reason = "jed: gcd/lcm promote integer operands by width, and a bare NULL adopts the concrete sibling's width; the third result is NULL of type i16. PostgreSQL reports 42725 for gcd(smallint, unknown) instead of applying this dedicated integer-promotion rule. Verified by all three supported cores."
 
-# --- expr/array_containment_literal_side.test: a bare ARRAY[…] operand of @> / <@ / && adapts only
-# when it is the RIGHT operand (array-functions.md §10.2, a pin marked artifact). jed types ARRAY[1]
-# i64[] and takes the element hint from the left operand; PostgreSQL types it int4[] and adapts
-# nothing, so the two engines disagree in both directions.
-[[override]]
-file = "expr/array_containment_literal_side.test"
-sql = "SELECT ss @> ARRAY[1], ss <@ ARRAY[1,2,3], ss && ARRAY[2] FROM lit_side"
-reason = "jed: the right-hand bare ARRAY[…] adapts to the left i16[] column's element type (array-functions.md §10.2). PostgreSQL types the literal int4[] and has no smallint[] @> integer[] operator (42883)."
-
-[[override]]
-file = "expr/array_containment_literal_side.test"
-sql = "SELECT ARRAY[1] <@ xs FROM lit_side"
-reason = "jed: a left-hand bare ARRAY[1] is i64[] and supplies the element hint itself, so it meets the i32[] column as i64[] against i32[] (42883; array-functions.md §10.2, a pin marked artifact). PostgreSQL types the literal int4[], matching the int4[] column."
-
-[[override]]
-file = "expr/array_containment_literal_side.test"
-sql = "SELECT ARRAY[1,2,3] @> xs FROM lit_side"
-reason = "jed: a left-hand bare ARRAY[…] is i64[] and is not adapted to the right i32[] operand (42883; array-functions.md §10.2, a pin marked artifact). PostgreSQL types the literal int4[], matching the int4[] column."
-
-[[override]]
-file = "expr/array_containment_literal_side.test"
-sql = "SELECT ARRAY[2] && xs FROM lit_side"
-reason = "jed: a left-hand bare ARRAY[…] is i64[] and is not adapted to the right i32[] operand (42883; array-functions.md §10.2, a pin marked artifact). PostgreSQL types the literal int4[], matching the int4[] column."
-
 # --- expr/strict_call_evaluates_all_arguments.test: a strict call evaluates every argument before a
 # NULL one yields NULL (functions.md §3, a decision). PostgreSQL agrees when the NULL comes from a
 # row; when it is a constant, PG's planner folds the whole call to NULL (eval_const_expressions) and
@@ -2241,27 +2184,20 @@ reason = "jed: a bare string literal never becomes a boolean (types.md §5, stri
 [[override]]
 file = "types/common_type_literal.test"
 sql = "WITH RECURSIVE c(x, n) AS (SELECT 1, 1 UNION ALL SELECT '2', n + 1 FROM c WHERE n < 3) SELECT x, n FROM c"
-reason = "jed: a bare string literal never becomes a number (types.md §5, strictness). A recursive CTE unifies its terms as a UNION of them would (recursive-cte.md §2), so beside the i64 anchor column the recursive term's literal stays text and the UNION's 42804 stands. PostgreSQL resolves the unknown literal to integer and returns rows. The same standing divergence as SELECT 1 UNION SELECT '2'."
+reason = "jed: a bare string literal never becomes a number (types.md §5, strictness). A recursive CTE unifies its terms as a UNION of them would (recursive-cte.md §2), so beside the i32 anchor column the recursive term's literal stays text and the UNION's 42804 stands. PostgreSQL resolves the unknown literal to integer and returns rows. The same standing divergence as SELECT 1 UNION SELECT '2'."
 
 [[override]]
 file = "types/common_type_literal.test"
 sql = "WITH RECURSIVE c(x, n) AS (SELECT true, 1 UNION ALL SELECT 'f', n + 1 FROM c WHERE n < 3) SELECT x, n FROM c"
 reason = "jed: a bare string literal never becomes a boolean (types.md §5, strictness). A recursive CTE unifies its terms as a UNION of them would (recursive-cte.md §2), so beside the boolean anchor column the recursive term's literal stays text and the UNION's 42804 stands. PostgreSQL resolves the unknown literal to boolean and returns rows. The same standing divergence as COALESCE(true, 'false')."
 
-# --- a bare numeric literal in a recursive CTE's recursive term (cte/recursive_errors.test) ---------
-# A recursive CTE unifies its terms as a UNION of them would (recursive-cte.md §2), so a bare integer
-# literal of the recursive term is a no-context i64 (types.md §6, jed's one integer-literal
-# divergence) where PostgreSQL types it int4; the column must then equal the anchor's type.
-
-[[override]]
-file = "cte/recursive_errors.test"
-sql = "WITH RECURSIVE c(x, n) AS (SELECT 1::i32, 1 UNION ALL SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c"
-reason = "jed: a bare integer literal with no context is i64 (types.md §6), so a UNION of an i32 column and 2 is i64 and the recursive term widens the i32 anchor: 42804 (recursive-cte.md §2). PostgreSQL types the literal int4, which equals the anchor, and returns rows. A consequence of the documented no-context i64 default."
+# --- a bare integer literal beside a float anchor in a recursive CTE (cte/recursive_errors.test) ------
+# A recursive CTE unifies its terms as a UNION of them would (recursive-cte.md §2).
 
 [[override]]
 file = "cte/recursive_errors.test"
 sql = "WITH RECURSIVE c(x, n) AS (SELECT 1.5::f64, 1 UNION ALL SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c"
-reason = "jed: a bare integer literal with no context is i64 (types.md §6), and f64 and i64 have no common type (no implicit int→float promotion, float.md §6), so the UNION of the two terms is 42804, as SELECT 1.5::f64 UNION SELECT 2 is. PostgreSQL types the literal int4, unifies it to float8 and returns rows."
+reason = "jed: the bare integer literal is i32 (types.md §6), and f64 and i32 have no common type (no implicit int→float promotion, the float island of float.md §6), so the UNION of the two terms is 42804, as SELECT 1.5::f64 UNION SELECT 2 is. PostgreSQL unifies int4 to float8 and returns rows."
 
 
 # --- Operator, aggregate and cast definitions (builtin-registration.md D12 item 7, step D12b): jed's

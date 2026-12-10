@@ -31,13 +31,19 @@ SELECT fam_double(a), fam_double(b), fam_double(c) FROM n WHERE id = 1
 exact 4
 10
 
-# An integer constant is an i64 (types.md §6), which the family slot takes at no cost, where the i32
-# overload costs a literal adaptation (arg-coercion.md §3) — as a built-in family row takes it.
-# types: i64
-query I nosort
+# An integer constant is an i32 when it fits (types.md §6), so it selects the exact i32 overload, as
+# PostgreSQL's int4 constant would; one past i32's range is an i64, which the family slot takes.
+# types: text
+query T nosort
 SELECT fam_double(21)
 ----
-42
+exact 21
+
+# types: i64
+query I nosort
+SELECT fam_double(2147483648)
+----
+4294967296
 
 # types: i16
 query I nosort
@@ -87,7 +93,7 @@ x
 3
 true
 
-# types: i64[]
+# types: i32[]
 query T nosort
 SELECT same(ARRAY[1, 2])
 ----
@@ -102,7 +108,7 @@ SELECT same(NULL)
 
 # ---- anyarray → anyelement ---------------------------------------------------------------------------
 
-# types: i64, text, decimal
+# types: i32, text, decimal
 query ITD nosort
 SELECT first_elem(ARRAY[7, 8]), first_elem(ARRAY['p', 'q']), first_elem(ARRAY[1.5, 2])
 ----

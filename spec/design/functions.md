@@ -562,8 +562,9 @@ functions).
 `FROM` clause ([grammar.md](grammar.md) §35): `generate_series(start, stop)` and
 `generate_series(start, stop, step)` over the integer family. It resolves to a **synthetic
 one-column relation** — a `Table` built at plan time with a single column whose type is the
-**promoted integer type** of the arguments (`generate_series(i16, i32)` ⇒ `i32`;
-integer literals default to `i64`). The relation threads through the planner and the
+**promoted integer type** of the arguments (`generate_series(i16, i32)` ⇒ `i32`; an integer
+literal has its own type, so `generate_series(1, 3)` is `i32` as in PostgreSQL, types.md §6; a bare
+parameter is `i64`). The relation threads through the planner and the
 nested-loop join unchanged; the executor, instead of scanning a store, **generates** the
 rows in the materialization step. The synthetic table is the only new structure: a §8
 borrow-checker note for Rust — it is owned in a `Vec<Box<Table>>` local to the planner so a

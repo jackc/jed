@@ -1356,8 +1356,8 @@ leaves open:
    `INSERT … VALUES` slot or a column `DEFAULT` of a built-in column it adapts to the column as a
    literal (`42804` for an integer into a `boolean` column, whatever casts are registered), while in
    `UPDATE … SET`, `ON CONFLICT DO UPDATE`, `MERGE … UPDATE` and an `INSERT … SELECT` list it is an
-   expression (an integer literal is `i64`), so it stores through a registered `i64 → T` cast as a
-   typed `i64` value does. On reopen without the cast, an index expression containing it no longer resolves:
+   expression (an integer literal is `i32` if it fits, else `i64`, [types.md](types.md) §6), so it
+   stores through a registered cast from its type as a typed value of that type does. On reopen without the cast, an index expression containing it no longer resolves:
    a read that would use the index skips it, and a write that would maintain it is the cast's `42804`
    (the function at another version or component is `XX002`, as for a call). One gap is shared
    with every registered cast: an element-wise array cast's function is neither recorded nor

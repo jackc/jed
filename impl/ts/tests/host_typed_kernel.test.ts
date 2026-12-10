@@ -193,7 +193,7 @@ test('VARIADIC "any" kernel arguments', () => {
   );
   for (const [sql, want] of [
     ["SELECT va(1, 'x', 2.5, true, NULL::i16)", "i64,text,decimal,boolean,i16->text"],
-    ["SELECT va(1, 2)", "i64,i64->text"],
+    ["SELECT va(1, 2)", "i64,i32->text"],
     ["SELECT va(1, VARIADIC ARRAY[1.5])", "i64,decimal[]->text"],
     // A non-variadic "any" slot, before a concrete one.
     ["SELECT one(ARRAY[true], 3)", "boolean[],i64->text"],

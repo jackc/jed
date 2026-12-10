@@ -6,8 +6,8 @@
 //   - the FORBIDDEN width pairs — PG ties the boolean↔integer cast to int4 ONLY, so bool⇄i16 and
 //     bool⇄i64 are not casts. jed reports 42804 (datatype_mismatch — its standing convention for a
 //     forbidden cast pair) where PG reports 42846 (cannot_coerce).
-//   - the literal-beyond-i32 corner — CAST(5000000000 AS boolean) traps 22003 in jed (the literal
-//     adapts to the i32 the bool cast needs and overflows it) where PG says 42846.
+//   - the literal-beyond-i32 corner — CAST(5000000000 AS boolean) is 42804 in jed (the literal is
+//     an i64, types.md §6, and bool⇄i64 is no cast) where PG says 42846.
 //
 // Mirrors impl/rust/tests/cast_bool_int.rs.
 
@@ -51,14 +51,14 @@ test("non-i32 integer → bool is forbidden (42804)", () => {
   }
 });
 
-// An integer literal operand of a boolean target adapts to i32, so a magnitude beyond i32 range
-// traps 22003 (PG reports 42846 — it types the literal as int8 first). A documented divergence.
-test("integer literal beyond i32 range → bool overflows (22003)", () => {
+// An integer literal beyond i32's range is an i64 (types.md §6), which has no cast to boolean: the
+// bool⇄i64 pair's 42804, where PG reports 42846 for its int8 constant. A documented divergence.
+test("integer literal beyond i32 range → bool is the i64 pair (42804)", () => {
   const db = dbWith([]);
   for (const sql of ["SELECT CAST(5000000000 AS boolean)", "SELECT 5000000000::boolean"]) {
     assert.equal(
       errCode(() => db.execute(sql)),
-      "22003",
+      "42804",
       sql,
     );
   }

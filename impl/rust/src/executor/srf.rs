@@ -828,13 +828,10 @@ impl Engine {
         let mut result: Option<ScalarType> = None;
         let mut numeric = false;
         for a in args {
-            let (r, t) = resolve(
-                arg_scope,
-                a,
-                Some(ScalarType::Int64),
-                &mut AggCtx::Forbidden,
-                ptypes,
-            )?;
+            // An integer literal keeps its own type (types.md §6: generate_series(1, 3) is i32, as
+            // in PostgreSQL); a parameter takes i64.
+            let ctx = matches!(a, Expr::Param(..)).then_some(ScalarType::Int64);
+            let (r, t) = resolve(arg_scope, a, ctx, &mut AggCtx::Forbidden, ptypes)?;
             match t {
                 ResolvedType::Int(st) => {
                     result = Some(match result {

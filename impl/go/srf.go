@@ -447,7 +447,13 @@ func (db *engine) resolveGenerateSeries(args []*exprNode, alias *string, argScop
 	var result scalarType
 	haveResult, numeric := false, false
 	for _, a := range args {
-		r, t, err := resolve(argScope, *a, &int64Ctx, forbidden, ptypes)
+		// An integer literal keeps its own type (types.md §6: generate_series(1, 3) is i32, as in
+		// PostgreSQL); a parameter takes i64.
+		var ctx *scalarType
+		if a.Kind == exprParam {
+			ctx = &int64Ctx
+		}
+		r, t, err := resolve(argScope, *a, ctx, forbidden, ptypes)
 		if err != nil {
 			return nil, nil, err
 		}

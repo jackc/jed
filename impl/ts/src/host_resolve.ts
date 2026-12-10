@@ -1477,19 +1477,22 @@ export function reconcileHostComparison(
   const reg = hostRegistryOf(scope);
   if (toR !== null) {
     noteHostCall(params, reg!, toR.fn);
-    return { rl: hostCastNode(reg!, toR, p.rl), lt: p.rt, rr: p.rr, rt: p.rt };
+    return { rl: hostCastNode(reg!, toR, p.rl), lt: castTargetType(toR), rr: p.rr, rt: p.rt };
   }
   if (toL !== null) {
     noteHostCall(params, reg!, toL.fn);
-    return { rl: p.rl, lt: p.lt, rr: hostCastNode(reg!, toL, p.rr), rt: p.lt };
+    return { rl: p.rl, lt: p.lt, rr: hostCastNode(reg!, toL, p.rr), rt: castTargetType(toL) };
   }
   return p;
 }
 
 // hostComparisonCasts is the implicit cast reconciling a comparison of a left operand of type lt
 // with a right operand (or element) of type rt (host-types.md §5.2): toR casts the left operand to
-// rt when only that direction is implicit, toL casts the right to lt when only the reverse is. Both
-// null when the types are equal, involve no host type, or neither or both directions are implicit.
+// rt when only that direction is implicit, toL casts the right to lt when only the reverse is. With
+// neither, a host operand beside an integer converts through its one implicit cast into the integer
+// family, whose widths then compare (`amt_col = 5` through amt → i64, as PostgreSQL's int84eq): toR
+// or toL then targets that integer type. Both null when the types are equal, involve no host type,
+// or no rule applies.
 function hostComparisonCasts(
   scope: Scope,
   lt: ResolvedType,
@@ -1505,6 +1508,12 @@ function hostComparisonCasts(
   const l = reg.implicitCast(rs, ls);
   if (r !== null && l === null) return { toR: r, toL: null };
   if (l !== null && r === null) return { toR: null, toL: l };
+  if (r === null && l === null && lt.kind === "host" && rt.kind === "int") {
+    return { toR: hostFamiliesCast(reg, lt, ["integer"], true), toL: null };
+  }
+  if (r === null && l === null && rt.kind === "host" && lt.kind === "int") {
+    return { toR: null, toL: hostFamiliesCast(reg, rt, ["integer"], true) };
+  }
   return none;
 }
 
@@ -1522,11 +1531,12 @@ export function reconcileHostArrayComparison(
   const reg = hostRegistryOf(scope);
   if (toR !== null) {
     noteHostCall(params, reg!, toR.fn);
-    return { rl: hostCastNode(reg!, toR, p.rl), lt: elem, ra: p.ra, at: p.at };
+    return { rl: hostCastNode(reg!, toR, p.rl), lt: castTargetType(toR), ra: p.ra, at: p.at };
   }
   if (toL !== null) {
     noteHostCall(params, reg!, toL.fn);
-    // The cast's target is the left operand's type, a built-in one (label → text) or a host one.
+    // The cast's target is the left operand's type, a built-in one (label → text) or a host one,
+    // or the integer type a host element reaches beside an integer left operand.
     const node: RExpr = {
       kind: "arrayCast",
       toElem: sigColType(toL.target),
@@ -1535,7 +1545,7 @@ export function reconcileHostArrayComparison(
       hostElem: "call",
       hostFn: toL.fn,
     };
-    return { rl: p.rl, lt: p.lt, ra: node, at: { kind: "array", elem: p.lt } };
+    return { rl: p.rl, lt: p.lt, ra: node, at: { kind: "array", elem: castTargetType(toL) } };
   }
   return p;
 }
@@ -1554,11 +1564,12 @@ export function reconcileHostMembership(
   const { toR, toL } = hostComparisonCasts(scope, lt, elem);
   if (toR !== null) {
     noteHostCall(params, hostRegistryOf(scope)!, toR.fn);
-    return { rl: hostCastNode(hostRegistryOf(scope)!, toR, rl), lt: elem, elem, elemFn: -1 };
+    const node = hostCastNode(hostRegistryOf(scope)!, toR, rl);
+    return { rl: node, lt: castTargetType(toR), elem, elemFn: -1 };
   }
   if (toL !== null) {
     noteHostCall(params, hostRegistryOf(scope)!, toL.fn);
-    return { rl, lt, elem: lt, elemFn: toL.fn };
+    return { rl, lt, elem: castTargetType(toL), elemFn: toL.fn };
   }
   return { rl, lt, elem, elemFn: -1 };
 }

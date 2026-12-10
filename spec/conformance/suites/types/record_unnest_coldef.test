@@ -177,9 +177,9 @@ SELECT * FROM json_to_record('{"a": 5}') AS (a i32)
 statement error 42804
 SELECT * FROM unnest((SELECT array_agg(ROW(id, name)) FROM t WHERE id > 5)) AS u(id i32)
 
-# Integer widths are interchangeable: jed's unconstrained integer literal is i64 where PostgreSQL's
-# is int4, so a record field of either width fills any integer column. PostgreSQL requires the exact
-# type (42804).
+# Integer widths are interchangeable: a record field of any integer width fills any integer column
+# (composite.md §13; the rule predates PostgreSQL-typed literals, an open item). PostgreSQL requires
+# the exact type (42804).
 query IT nosort
 SELECT * FROM unnest(ARRAY[ROW(1, 'a'::text)]) AS u(a i64, b text)
 ----

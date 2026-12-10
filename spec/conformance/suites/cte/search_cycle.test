@@ -166,7 +166,7 @@ SELECT * FROM r
 # --- CYCLE -------------------------------------------------------------------------------------
 
 # Per-row keys add 976 (cost.md §3 "sort_key / hash_key"): 1395 before them.
-# cost: 2371
+# cost: 2480
 query IBT nosort
 WITH RECURSIVE g(node) AS (
   SELECT 1

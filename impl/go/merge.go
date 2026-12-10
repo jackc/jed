@@ -415,6 +415,9 @@ func (db *engine) planMerge(m *mergeStmt, table *catTable, mv *mergeView, bindin
 					if err != nil {
 						return nil, err
 					}
+					if node, ty, err = narrowAssignedConst(node, ty, target, v.Expr); err != nil {
+						return nil, err
+					}
 					// A host value stores through a registered assignment or implicit cast
 					// (host-types.md §5.2).
 					node, ty, _ = hostAssignToScalar(s, node, ty, target, ptypes)

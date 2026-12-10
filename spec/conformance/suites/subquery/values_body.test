@@ -128,7 +128,7 @@ SELECT max(column1) AS hi FROM (VALUES (3), (1), (2)) AS v
 
 # A JOIN of a base table against a VALUES relation on the renamed column.
 # names: id, n
-# cost: 14
+# cost: 46
 query II nosort
 SELECT t.id, t.n FROM t JOIN (VALUES (1), (3)) AS v (id) ON t.id = v.id ORDER BY t.id
 ----

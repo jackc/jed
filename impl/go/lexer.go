@@ -76,10 +76,11 @@ func stripUnderscores(text string) string {
 	return strings.ReplaceAll(text, "_", "")
 }
 
-// integerMagnitude is an integer literal's unsigned magnitude from its radix-base digits ('_'
-// separators allowed). It must be <= 2^63 so that -(2^63) = i64's minimum is reachable; anything
-// larger cannot be represented (42601). i64 cannot hold 2^63, so it is carried unsigned.
-func integerMagnitude(written, digits string, base int) (uint64, error) {
+// integerToken is an integer literal's token from its radix-base digits ('_' separators allowed).
+// A magnitude <= 2^63 is a tokInt carried unsigned (i64 cannot hold 2^63, reachable as -(2^63) =
+// i64's minimum). A larger one is PostgreSQL's numeric constant: a tokDecimal at scale 0 (types.md
+// §6, grammar.md §4); a radix value beyond the numeric cap is 22003.
+func integerToken(digits string, base int) (token, error) {
 	var n uint64
 	for k := 0; k < len(digits); k++ {
 		if digits[k] == '_' {
@@ -87,11 +88,19 @@ func integerMagnitude(written, digits string, base int) (uint64, error) {
 		}
 		d := uint64(radixDigitValue(digits[k], base))
 		if n > ((uint64(1)<<63)-d)/uint64(base) {
-			return 0, newError(SyntaxError, fmt.Sprintf("integer literal out of range: %s", written))
+			plain := stripUnderscores(digits)
+			if base == 10 {
+				return token{Kind: tokDecimal, Word: strings.TrimLeft(plain, "0")}, nil
+			}
+			dec, err := decimalFromRadixDigits(false, plain, base)
+			if err != nil {
+				return token{}, err
+			}
+			return token{Kind: tokDecimal, Word: magToDecimalStr(dec.limbs)}, nil
 		}
 		n = n*uint64(base) + d
 	}
-	return n, nil
+	return token{Kind: tokInt, Int: n}, nil
 }
 
 // scanNumber scans the numeric literal starting at sql[start] (a digit, or a '.' followed by a
@@ -130,11 +139,11 @@ func scanNumber(sql string, b []byte, start int) (token, int, error) {
 				if junkEnd > end {
 					return token{}, 0, junk(junkEnd)
 				}
-				n, err := integerMagnitude(sql[start:end], sql[start+2:end], base)
+				tok, err := integerToken(sql[start+2:end], base)
 				if err != nil {
 					return token{}, 0, err
 				}
-				return token{Kind: tokInt, Int: n}, end, nil
+				return tok, end, nil
 			}
 			failEnd := start + 2
 			if at(start+2) == '_' {
@@ -156,11 +165,11 @@ func scanNumber(sql string, b []byte, start int) (token, int, error) {
 	if at(intEnd) == '.' {
 		if at(intEnd+1) == '.' {
 			// scan.l numericfail: 1.. is the integer, and the .. is rescanned.
-			n, err := integerMagnitude(sql[start:intEnd], sql[start:intEnd], 10)
+			tok, err := integerToken(sql[start:intEnd], 10)
 			if err != nil {
 				return token{}, 0, err
 			}
-			return token{Kind: tokInt, Int: n}, intEnd, nil
+			return tok, intEnd, nil
 		}
 		fracStart := intEnd + 1
 		end = fracStart
@@ -204,11 +213,11 @@ func scanNumber(sql string, b []byte, start int) (token, int, error) {
 	}
 	intPart := stripUnderscores(sql[start:intEnd])
 	if !hasFrac && !hasExp {
-		n, err := integerMagnitude(sql[start:end], intPart, 10)
+		tok, err := integerToken(intPart, 10)
 		if err != nil {
 			return token{}, 0, err
 		}
-		return token{Kind: tokInt, Int: n}, end, nil
+		return tok, end, nil
 	}
 	digits, scale := decimalFromParts(intPart, stripUnderscores(frac), hasExp, exp)
 	return token{Kind: tokDecimal, Word: digits, Int: uint64(scale)}, end, nil

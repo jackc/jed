@@ -867,8 +867,13 @@ impl Engine {
                                             super::plan_query::output_column_location(&source, p).0,
                                         ));
                                 }
+                                // A numeric array assigns element by element
+                                // (container_assignable).
+                                let col_rt = resolved_type_of_col(&col.ty, self);
                                 if !matches!(src, ResolvedType::Null)
-                                    && *src != resolved_type_of_col(&col.ty, self)
+                                    && *src != col_rt
+                                    && !(matches!(col.ty, Type::Array(_))
+                                        && super::eval_ops::container_assignable(src, &col_rt))
                                 {
                                     return Err(assignment_error(format!(
                                         "column {} is of type {} but expression is of type {}",
@@ -1016,6 +1021,7 @@ impl Engine {
                 Type::Scalar(target) => {
                     let (node, ty) =
                         resolve(&scope, e, Some(*target), &mut AggCtx::Forbidden, ptypes)?;
+                    let (node, ty) = narrow_assigned_const(node, ty, *target, e)?;
                     // A host value stores through a registered assignment or implicit cast
                     // (host-types.md §5.2).
                     let (node, ty) =

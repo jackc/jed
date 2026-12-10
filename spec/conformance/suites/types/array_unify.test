@@ -265,7 +265,7 @@ SELECT COALESCE(NULL::i32[], NULL::decimal[], '{3.5}')
 
 # The non-recursive term fixes the column's type; a recursive term of a narrower element type
 # converts to it each iteration.
-# types: decimal[], i64
+# types: decimal[], i32
 query TI nosort
 WITH RECURSIVE r(x, n) AS (SELECT ARRAY[0.5::decimal], 1 UNION ALL SELECT ARRAY[n::i32], n + 1 FROM r WHERE n < 3) SELECT x, n FROM r
 ----

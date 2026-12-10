@@ -29,7 +29,7 @@ func unnestInts(t *testing.T, db dbHandle, sql string) []int64 {
 func TestUnnestNamesAndElementType(t *testing.T) {
 	t.Parallel()
 	db := mustSession(memDB(), SessionOptions{})
-	// An untyped ARRAY[…] literal is i64[] (jed's literal typing).
+	// An untyped ARRAY[…] of integer literals is i32[] (types.md §6).
 	out, err := queryOutcome(db, "SELECT * FROM unnest(ARRAY[10,20,30])", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -37,7 +37,7 @@ func TestUnnestNamesAndElementType(t *testing.T) {
 	if len(out.ColumnNames) != 1 || out.ColumnNames[0] != "unnest" {
 		t.Errorf("column names: %v", out.ColumnNames)
 	}
-	if len(out.ColumnTypes) != 1 || out.ColumnTypes[0] != "i64" {
+	if len(out.ColumnTypes) != 1 || out.ColumnTypes[0] != "i32" {
 		t.Errorf("column types: %v", out.ColumnTypes)
 	}
 	// A typed '{…}'::i32[] literal pins the element type.

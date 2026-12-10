@@ -208,9 +208,8 @@ integer/timestamp arithmetic.
   beyond the i32 day range, or landing on a reserved ±infinity sentinel, traps `22008`. **Width
   divergence:** jed's `date + integer` accepts an integer of **any** width (i16/i32/i64 — one
   family), where PostgreSQL ships only `date + int4`; so `date + bigint`, a `42883` in PG, is a
-  date in jed. This matches jed's bare integer literal being `i64` (a literal `date + 5` would
-  otherwise not resolve) — the same family-covers-all-widths posture as the rest of jed's integer
-  arithmetic.
+  date in jed — the same family-covers-all-widths posture as the rest of jed's integer arithmetic
+  (a literal `date + 5` is `date + i32`, PostgreSQL's own pair, types.md §6).
 - **`date − date → i32`** — the count of days between (PostgreSQL's `int4`). An ±infinity operand
   traps `22008` ("cannot subtract infinite dates"). Because jed's date range is **wider** than
   PostgreSQL's (§1), a difference can exceed `i32`; that traps `22008` where PostgreSQL's narrower

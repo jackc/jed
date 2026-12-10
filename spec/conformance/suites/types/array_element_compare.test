@@ -1,13 +1,11 @@
 # Array comparison across element types (spec/design/array.md §5). Two arrays are comparable iff they
-# share the SAME element type, or their element types differ only in integer width — the one
-# difference that leaves every element value untouched, which is what lets a bare `ARRAY[1,2]` (an
-# i64[]: a bare integer literal defaults to i64, types.md §6) compare with an i32[] column the way
-# PostgreSQL's int4-typed literal does. Every other pair has no operator (42883) at resolve time —
-# even where the scalar pair is comparable (`f32 = f64` widens, `i32 = decimal` promotes):
-# PostgreSQL has no cross-element-type array operator (`real[] = double precision[]` is its 42883),
-# so jed does not invent an element-wise widening. Rejection applies to every comparison form: = <>
-# < IS DISTINCT FROM. The typed integer-width pair PostgreSQL rejects and jed compares is ledgered
-# (oracle_overrides.toml).
+# share the SAME element type. Every other pair has no operator (42883) at resolve time — even where
+# the scalar pair is comparable (`i32 = i64` and `f32 = f64` widen, `i32 = decimal` promotes):
+# PostgreSQL has no cross-element-type array operator (`integer[] = bigint[]`, `real[] = double
+# precision[]` are its 42883), so jed does not invent an element-wise widening. A bare `ARRAY[1,2]`
+# is an i32[] (a bare integer literal is i32 when it fits, types.md §6), so it compares with an i32[]
+# column and not with an i64[] one, as in PostgreSQL. Rejection applies to every comparison form:
+# = <> < IS DISTINCT FROM.
 # Format: ../../../design/conformance.md.
 # requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.where_eq, query.comparison_order, query.is_distinct_from, expr.not_equal, expr.comparison_value, cast.operator, types.array, types.f32, types.f64, types.i32, types.i64, types.decimal
 
@@ -51,7 +49,7 @@ SELECT b = '{0.1,1.5}'::f64[] FROM t
 ----
 true
 
-# --- integer widths compare by value: a bare ARRAY[…] of integer literals against an i32[] column ---
+# --- a bare ARRAY[…] of integer literals is i32[]: it compares with an i32[] column ----------------
 query I nosort
 SELECT id FROM t WHERE d = ARRAY[1, 2]
 ----
@@ -62,8 +60,17 @@ SELECT d < ARRAY[1, 3] FROM t
 ----
 true
 
-# Two typed integer-width arrays also compare by value (PostgreSQL: no integer[] = bigint[] operator).
-query B nosort
+# --- i32[] × i64[]: no array operator across integer widths ---------------------------------------
+statement error 42883
 SELECT d = e FROM t
+
+statement error 42883
+SELECT id FROM t WHERE e = ARRAY[1, 2]
+
+statement error 42883
+SELECT id FROM t WHERE e IS DISTINCT FROM ARRAY[1, 2]
+
+query B nosort
+SELECT e = ARRAY[1, 2]::i64[] FROM t
 ----
 true

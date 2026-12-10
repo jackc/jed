@@ -4,7 +4,7 @@ import { cancellationCheckpoint } from "./cancel.ts";
 // parsed to bigint; a value outside the i64 range is a structured 42601 syntax error
 // (matching Go's strconv.ParseInt(.., 64) behaviour). Errors throw EngineError.
 
-import { decimalFromParts, EXP_LIMIT } from "./decimal.ts";
+import { Decimal, decimalFromParts, EXP_LIMIT } from "./decimal.ts";
 import { EngineError, engineError } from "./errors.ts";
 import { utf8Length } from "./memsize.ts";
 import type { Token } from "./token.ts";
@@ -75,10 +75,11 @@ function digitRunEnd(sql: string, p: number, base: number): number {
   }
 }
 
-// integerMagnitude is an integer literal's unsigned magnitude from its radix-base digits ("_"
-// separators allowed). It must be <= 2^63 so that -(2^63) = i64's minimum is reachable; anything
-// larger cannot be represented (42601).
-function integerMagnitude(written: string, digits: string, base: number): bigint {
+// integerToken is an integer literal's token from its radix-base digits ("_" separators allowed).
+// A magnitude <= 2^63 is an "int" token carried unsigned (-(2^63) = i64's minimum is reachable). A
+// larger one is PostgreSQL's numeric constant: a "decimal" token at scale 0 (types.md §6,
+// grammar.md §4); a radix value beyond the numeric cap is 22003.
+function integerToken(digits: string, base: number): Token {
   let v = 0n;
   const b = BigInt(base);
   for (const c of digits) {
@@ -86,10 +87,15 @@ function integerMagnitude(written: string, digits: string, base: number): bigint
     if (c === "_") continue;
     v = v * b + BigInt(radixDigitValue(c, base));
     if (v > MAX_MAGNITUDE) {
-      throw engineError("syntax_error", `integer literal out of range: ${written}`);
+      const plain = digits.replaceAll("_", "");
+      const decDigits =
+        base === 10
+          ? plain.replace(/^0+/, "")
+          : Decimal.fromRadixDigits(false, plain, base).render();
+      return { kind: "decimal", decDigits, decScale: 0 };
     }
   }
-  return v;
+  return { kind: "int", int: v };
 }
 
 // scanNumber scans the numeric literal starting at sql[start] (a digit, or a "." followed by a
@@ -122,8 +128,7 @@ function scanNumber(sql: string, start: number): [Token, number] {
       const junkEnd = start + 1 + numIdentLen(sql, start + 1);
       if (end > start + 2) {
         if (junkEnd > end) throw junk(junkEnd);
-        const v = integerMagnitude(sql.slice(start, end), sql.slice(start + 2, end), base);
-        return [{ kind: "int", int: v }, end];
+        return [integerToken(sql.slice(start + 2, end), base), end];
       }
       const failEnd = start + 2 + (sql[start + 2] === "_" ? 1 : 0);
       if (junkEnd > failEnd) throw junk(junkEnd);
@@ -140,8 +145,7 @@ function scanNumber(sql: string, start: number): [Token, number] {
   if (sql[intEnd] === ".") {
     if (sql[intEnd + 1] === ".") {
       // scan.l numericfail: 1.. is the integer, and the .. is rescanned.
-      const v = integerMagnitude(sql.slice(start, intEnd), sql.slice(start, intEnd), 10);
-      return [{ kind: "int", int: v }, intEnd];
+      return [integerToken(sql.slice(start, intEnd), 10), intEnd];
     }
     const fracStart = intEnd + 1;
     // A fraction is a decinteger: it starts with a digit (a `_` right after the `.` is junk).
@@ -175,8 +179,7 @@ function scanNumber(sql: string, start: number): [Token, number] {
   if (glued > 0) throw junk(end + glued);
   const intPart = sql.slice(start, intEnd).replaceAll("_", "");
   if (frac === null && exp === null) {
-    const v = integerMagnitude(sql.slice(start, end), intPart, 10);
-    return [{ kind: "int", int: v }, end];
+    return [integerToken(intPart, 10), end];
   }
   const [digits, scale] = decimalFromParts(intPart, (frac ?? "").replaceAll("_", ""), exp);
   return [{ kind: "decimal", decDigits: digits, decScale: scale }, end];

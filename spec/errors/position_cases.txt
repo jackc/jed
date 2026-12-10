@@ -201,12 +201,6 @@ run: SELECT 'é' + , 2
 code: 42601
 position: 14
 
-# jed: PostgreSQL reads 99999999999999999999 as a numeric literal; jed's integer literal is capped.
-case: integer literal out of range
-run: SELECT 99999999999999999999
-code: 42601
-position: 8
-
 # --- column references ----------------------------------------------------------------------------
 
 case: unknown bare column

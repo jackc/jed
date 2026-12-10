@@ -44,7 +44,7 @@ fn names_and_types_its_column_at_the_element_type() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
-    // An untyped ARRAY[…] literal is i64[] (jed's literal typing), so the column is i64.
+    // An untyped ARRAY[…] of integer literals is i32[] (types.md §6), so the column is i32.
     let out = db
         .query_outcome("SELECT * FROM unnest(ARRAY[10, 20, 30])", &[])
         .unwrap();
@@ -55,7 +55,7 @@ fn names_and_types_its_column_at_the_element_type() {
             ..
         } => {
             assert_eq!(column_names, &["unnest"]);
-            assert_eq!(column_types, &["i64"]);
+            assert_eq!(column_types, &["i32"]);
         }
         other => panic!("expected a query result, got {other:?}"),
     }

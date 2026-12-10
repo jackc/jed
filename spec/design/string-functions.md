@@ -95,8 +95,8 @@ A `start ≤ 0` or past the end **clips** rather than erroring, matching Postgre
 NULL argument propagates. The shared per-core kernel works on a code-point vector
 (`chars().collect()` / `[]rune` / `[...s]`) and computes the window with a saturating add so a
 huge `start + count` cannot overflow (TS bigint is already exact). PostgreSQL's `substr` accepts
-`bigint` positions; jed's `integer` family accepts any width (a bare integer literal is `i64`),
-so `substr('x', 1, 2)` resolves directly without an int4 cast.
+`bigint` positions; jed's `integer` family accepts any width, so `substr('x', 1, 2)` (two `i32`
+literals) and `substr('x', 1::i64)` both resolve directly.
 
 ### `overlay(text, new, start [, count]) → text`
 
@@ -303,10 +303,11 @@ cross-core.
 
 **Width note.** PostgreSQL has `to_hex(int4)` and `to_hex(int8)`; for a negative value they render
 the 32- and 64-bit patterns respectively (`to_hex(-1) = 'ffffffff'`, `to_hex(-1::bigint) =
-'ffffffffffffffff'`). jed renders at **`i64` width uniformly** (= PG's `to_hex(bigint)`). Because a
-bare integer literal in jed is `i64`, `to_hex(255)` matches PG for any positive value, and a negative
-test pins against `::bigint` so both sides use 64 bits; a negative *narrower* column value renders 64
-bits in jed vs PG's narrower width — a consequence of jed's i64-uniform integers, documented here.
+'ffffffffffffffff'`). jed renders at **`i64` width uniformly** (= PG's `to_hex(bigint)`), so
+`to_hex(255)` matches PG for any positive value, and a negative test pins against `::bigint` so both
+sides use 64 bits; a negative *narrower* value — a column, or a bare literal, which is `i32` as in
+PostgreSQL (types.md §6) — renders 64 bits in jed vs PG's 32 (`to_hex(-1)` is `ffffffffffffffff`
+in jed, `ffffffff` in PG), a consequence of jed's i64-uniform `to_hex`, documented here.
 NULL propagates.
 
 ### `encode(bytea, format) → text` and `decode(text, format) → bytea`

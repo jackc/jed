@@ -1428,11 +1428,17 @@ pub(crate) fn reconcile_host_comparison(
     match host_comparison_casts(scope, &lt, &rt) {
         (Some(to_r), _) => {
             note_host_call(params, registry, to_r.func);
-            (host_cast_node(registry, to_r, rl), rt.clone(), rr, rt)
+            (
+                host_cast_node(registry, to_r, rl),
+                to_r.target_type(registry),
+                rr,
+                rt,
+            )
         }
         (None, Some(to_l)) => {
             note_host_call(params, registry, to_l.func);
-            (rl, lt.clone(), host_cast_node(registry, to_l, rr), lt)
+            let t = to_l.target_type(registry);
+            (rl, lt, host_cast_node(registry, to_l, rr), t)
         }
         (None, None) => (rl, lt, rr, rt),
     }
@@ -1441,8 +1447,10 @@ pub(crate) fn reconcile_host_comparison(
 /// The implicit cast reconciling a comparison of a left operand of type `lt` with a right operand
 /// (or element) of type `rt` (host-types.md §5.2): the first casts the left operand to `rt` when
 /// only that direction is implicit, the second casts the right to `lt` when only the reverse is.
-/// Both `None` when the types are equal, involve no host type, or neither or both directions are
-/// implicit.
+/// With neither, a host operand beside an integer converts through its one implicit cast into the
+/// integer family, whose widths then compare (`amt_col = 5` through amt → i64, as PostgreSQL's
+/// int84eq): the first or second then targets that integer type. Both `None` when the types are
+/// equal, involve no host type, or no rule applies.
 pub(crate) fn host_comparison_casts<'a>(
     scope: &Scope<'a>,
     lt: &ResolvedType,
@@ -1464,6 +1472,16 @@ pub(crate) fn host_comparison_casts<'a>(
     ) {
         (Some(r), None) => (Some(r), None),
         (None, Some(l)) => (None, Some(l)),
+        (None, None)
+            if matches!(lt, ResolvedType::Host(_)) && matches!(rt, ResolvedType::Int(_)) =>
+        {
+            (host_families_cast(registry, lt, &["integer"], true), None)
+        }
+        (None, None)
+            if matches!(rt, ResolvedType::Host(_)) && matches!(lt, ResolvedType::Int(_)) =>
+        {
+            (None, host_families_cast(registry, rt, &["integer"], true))
+        }
         _ => (None, None),
     }
 }
@@ -1486,13 +1504,13 @@ pub(crate) fn reconcile_host_array_comparison(
     match host_comparison_casts(scope, &lt, elem) {
         (Some(to_r), _) => {
             note_host_call(params, registry, to_r.func);
-            let elem = (**elem).clone();
-            (host_cast_node(registry, to_r, rl), elem, ra, at)
+            let t = to_r.target_type(registry);
+            (host_cast_node(registry, to_r, rl), t, ra, at)
         }
         (None, Some(to_l)) => {
             note_host_call(params, registry, to_l.func);
             // The cast's target is the left operand's type, a built-in one (label → text) or a
-            // host one.
+            // host one, or the integer type a host element reaches beside an integer left operand.
             let node = RExpr::ArrayCast {
                 inner: Box::new(ra),
                 to_elem: Some(sig_col_type(registry, &to_l.target)),
@@ -1500,7 +1518,7 @@ pub(crate) fn reconcile_host_array_comparison(
                 host: Some(HostElemCast::Call(to_l.func)),
                 unify: false,
             };
-            let at = ResolvedType::Array(Box::new(lt.clone()));
+            let at = ResolvedType::Array(Box::new(to_l.target_type(registry)));
             (rl, lt, node, at)
         }
         (None, None) => (rl, lt, ra, at),
@@ -1522,12 +1540,14 @@ pub(crate) fn reconcile_host_membership(
     match host_comparison_casts(scope, &lt, &elem) {
         (Some(to_r), _) => {
             note_host_call(params, host_registry(scope), to_r.func);
+            let t = to_r.target_type(host_registry(scope));
             let node = host_cast_node(host_registry(scope), to_r, rl);
-            (node, elem.clone(), elem, None)
+            (node, t, elem, None)
         }
         (None, Some(to_l)) => {
             note_host_call(params, host_registry(scope), to_l.func);
-            (rl, lt.clone(), lt, Some(to_l.func))
+            let t = to_l.target_type(host_registry(scope));
+            (rl, lt, t, Some(to_l.func))
         }
         (None, None) => (rl, lt, elem, None),
     }

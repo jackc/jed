@@ -554,6 +554,7 @@ impl Engine {
                                     &mut AggCtx::Forbidden,
                                     ptypes,
                                 )?;
+                                let (node, ty) = narrow_assigned_const(node, ty, *target, e)?;
                                 // A host value stores through a registered assignment or
                                 // implicit cast (host-types.md §5.2).
                                 let (node, ty) = host_assign_to_scalar(

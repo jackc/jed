@@ -4,7 +4,7 @@
 # requires: query.constant_folding, query.select, query.select_no_from, query.column_alias, query.where_eq, query.limit, query.offset, query.logical_connectives, expr.arithmetic, expr.comparison_value, expr.parens, expr.precedence, cast.explicit, types.i16, types.i32, types.i64, types.boolean, types.text, null.three_valued, resource.cost_metering, error.overflow_trap, error.division_by_zero
 
 # names: ?column?, answer
-# types: i64, i32
+# types: i32, i32
 # cost: 1
 query II nosort
 SELECT 1, 6 * 7 AS answer

@@ -1035,18 +1035,21 @@ func reconcileHostComparison(s *scope, rl *rExpr, lt resolvedType, rr *rExpr, rt
 	switch {
 	case toR != nil:
 		noteHostCall(params, reg, toR.fn)
-		return hostCastNode(reg, toR, rl), rt, rr, rt
+		return hostCastNode(reg, toR, rl), toR.targetType(), rr, rt
 	case toL != nil:
 		noteHostCall(params, reg, toL.fn)
-		return rl, lt, hostCastNode(reg, toL, rr), lt
+		return rl, lt, hostCastNode(reg, toL, rr), toL.targetType()
 	}
 	return rl, lt, rr, rt
 }
 
 // hostComparisonCasts is the implicit cast reconciling a comparison of a left operand of type lt
 // with a right operand (or element) of type rt (host-types.md §5.2): toR casts the left operand to
-// rt when only that direction is implicit, toL casts the right to lt when only the reverse is. Both
-// nil when the types are equal, involve no host type, or neither or both directions are implicit.
+// rt when only that direction is implicit, toL casts the right to lt when only the reverse is. With
+// neither, a host operand beside an integer converts through its one implicit cast into the integer
+// family, whose widths then compare (`amt_col = 5` through amt → i64, as PostgreSQL's int84eq): toR
+// or toL then targets that integer type. Both nil when the types are equal, involve no host type, or
+// no rule applies.
 func hostComparisonCasts(s *scope, lt, rt resolvedType) (toR, toL *hostCastEntry) {
 	if lt.kind != rtHost && rt.kind != rtHost {
 		return nil, nil
@@ -1063,6 +1066,10 @@ func hostComparisonCasts(s *scope, lt, rt resolvedType) (toR, toL *hostCastEntry
 		return r, nil
 	case l != nil && r == nil:
 		return nil, l
+	case r == nil && l == nil && lt.kind == rtHost && rt.kind == rtInt:
+		return hostFamiliesCast(reg, lt, []string{"integer"}, true), nil
+	case r == nil && l == nil && rt.kind == rtHost && lt.kind == rtInt:
+		return nil, hostFamiliesCast(reg, rt, []string{"integer"}, true)
 	}
 	return nil, nil
 }
@@ -1079,13 +1086,14 @@ func reconcileHostArrayComparison(s *scope, rl *rExpr, lt resolvedType, ra *rExp
 	switch {
 	case toR != nil:
 		noteHostCall(params, reg, toR.fn)
-		return hostCastNode(reg, toR, rl), *at.elem, ra, at
+		return hostCastNode(reg, toR, rl), toR.targetType(), ra, at
 	case toL != nil:
 		noteHostCall(params, reg, toL.fn)
-		// The cast's target is the left operand's type, a built-in one (label → text) or a host one.
+		// The cast's target is the left operand's type, a built-in one (label → text) or a host
+		// one, or the integer type a host element reaches beside an integer left operand.
 		elem := toL.target.colType()
 		node := &rExpr{kind: reArrayCast, operand: ra, castElem: &elem, hostElemMode: hostElemCall, hostElemFn: toL.fn}
-		e := lt
+		e := toL.targetType()
 		return rl, lt, node, resolvedType{kind: rtArray, elem: &e}
 	}
 	return rl, lt, ra, at
@@ -1100,10 +1108,10 @@ func reconcileHostMembership(s *scope, rl *rExpr, lt, elem resolvedType, params 
 	switch {
 	case toR != nil:
 		noteHostCall(params, hostRegistryOf(s), toR.fn)
-		return hostCastNode(hostRegistryOf(s), toR, rl), elem, elem, -1
+		return hostCastNode(hostRegistryOf(s), toR, rl), toR.targetType(), elem, -1
 	case toL != nil:
 		noteHostCall(params, hostRegistryOf(s), toL.fn)
-		return rl, lt, lt, toL.fn
+		return rl, lt, toL.targetType(), toL.fn
 	}
 	return rl, lt, elem, -1
 }

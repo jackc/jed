@@ -94,12 +94,8 @@ from = "f32"
 to   = "f64"
 cost = 1
 
-# an integer constant narrower than its i64 default, admitted only when the value fits
-[[arg_coercion]]
-from = "integer_literal"
-to   = "i32"
-cost = 1
-
+# an integer constant into i16, admitted only when the value fits (PostgreSQL has no implicit
+# int4 -> int2; a jed adaptation)
 [[arg_coercion]]
 from = "integer_literal"
 to   = "i16"
@@ -143,7 +139,12 @@ to   = "f32"
 cost = 5
 ```
 
-That is the whole table.
+That is the whole table. A literal source also takes the value rows of its **own type**: an integer
+constant is `i32` if it fits, else `i64` ([types.md](types.md) §6), so `f(5)` reaches a host
+`f(i64)` through the `i32 → i64` row at cost 1, and `f(5000000000)` reaches it at 0. (Before
+integer literals took PostgreSQL's types, builtin-registration.md §8 item 17, the own type was a
+uniform `i64` and an `integer_literal → i32` row at cost 1 reached an `i32` slot; that row is gone,
+the `i32` slot now matching a fitting constant exactly.)
 
 **Cost bands.** The costs form three bands, and verify.rb checks the ordering between them:
 staying in the tower (1–2) is cheaper than leaving it for `decimal` (3), which is cheaper than
@@ -163,7 +164,7 @@ the band ordering holds. `scripts/gen_catalog.rb` emits the table into each core
 beside `OPERATORS` (`ARG_COERCIONS` / `argCoercions`).
 
 **Why two files.** A value row is an implicit cast's cost, so it lives on the cast (D9: one
-algorithm reads registered casts, jed's and a host's alike). Six rows are literal adaptations, which
+algorithm reads registered casts, jed's and a host's alike). Five rows are literal adaptations, which
 are not casts and so stay compare.toml rules of the role types.
 
 **Why `decimal` is cheaper than `float`.** This one ordering is the design's main value judgment.
@@ -205,8 +206,10 @@ Resolution of a generic-path call `f(a₁ … aₙ)` becomes:
 
 - An unknown argument adopts its slot's type, as in §9.1.
 - A numeric constant whose target is not `decimal` is resolved again in that type (`f64` in a
-  `float` slot; `i32` in a host `i32` slot). A literal is an untyped constant
-  ([types.md](types.md) §6), so this is literal adaptation, not a conversion.
+  `float` slot; `i64` in a host `i64` slot, the constant's implicit widening folded; `i16` in a host
+  `i16` slot when the value fits, else `22003`), as PostgreSQL folds the cast of a constant.
+  This applies to a host function's literal retry too (§9.1), so `jsonb_col + 1` reaches a host
+  `jsonb + i64` operator.
 - Everything else — a value, or an integer constant bound for a `decimal` slot — keeps its resolved
   expression and converts inside the call: an integer to a wider integer or to `decimal` at scale 0,
   an `f32` to `f64`, as the per-pair arithmetic and comparison operators widen a narrower operand. The built-in kernels with a

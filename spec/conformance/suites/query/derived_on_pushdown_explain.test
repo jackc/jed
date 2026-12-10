@@ -111,10 +111,10 @@ query ITTII nosort
 EXPLAIN (VERBOSE) SELECT g.g, b.id FROM generate_series(1, 5) AS g JOIN b ON g.g = b.k WHERE g.g > 1
 ----
 0
-Nested Loop
-inner; on=(#0 = #2); output=[#0, #1]
+Hash Join
+inner; keys=1; on=(#0 = #2); output=[#0, #1]
 1
-27
+54
 1
 SRF generate_series
 filter=(#0 > 1)

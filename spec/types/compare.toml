@@ -287,13 +287,13 @@ via = "none"
 #     IS the conversion of a value; builtin-registration.md D9 — a host's implicit cast carries its
 #     own cost the same way, default 10);
 #   - the LITERAL rows below: a numeric constant's adaptation to a type it is not (an integer
-#     constant narrower than its i64 default, a numeric constant into the float island). A literal
-#     is an untyped constant (../design/types.md §6), so these are not casts; they are engine rules
-#     of the role types (D6), and verify.rb checks that each targets one.
+#     constant into i16 when its value fits, a numeric constant into the float island). These are
+#     not casts; they are engine rules of the role types (D6), and verify.rb checks that each
+#     targets one.
 #
 # `from` is a literal source: "integer_literal" (a bare integer constant) or "decimal_literal" (a bare
 # decimal constant); a negative constant counts. A literal source also admits the value rows of its
-# default type (i64, decimal). A built-in slot names a family, which every member type matches at
+# own type (i32 when its value fits, else i64; decimal — ../design/types.md §6). A built-in slot names a family, which every member type matches at
 # cost 0; its cost for any other argument is the cheapest row into one of its member types. A host
 # slot names one type. Absent pairs never coerce. scripts/gen_catalog.rb emits the combined table
 # (value rows in casts.toml order, then these) into each core.
@@ -302,12 +302,8 @@ via = "none"
 # < leaving it (3: integer -> decimal, bpchar <-> text) < entering the float island (4-5). A float
 # may be reached only from a literal (the float island, ../design/float.md §6).
 
-# an integer constant narrower than its i64 default, admitted only when its value fits
-[[arg_coercion]]
-from = "integer_literal"
-to = "i32"
-cost = 1
-
+# an integer constant into i16, admitted only when its value fits (PostgreSQL has no implicit
+# int4 -> int2; a jed adaptation, builtin-registration.md §8 item 17)
 [[arg_coercion]]
 from = "integer_literal"
 to = "i16"

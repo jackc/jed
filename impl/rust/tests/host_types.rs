@@ -115,7 +115,7 @@ fn generic_operator_messages() {
     for (sql, want) in [
         (
             "SELECT 1 <-> 2",
-            "ERROR 42883: operator does not exist: i64 <-> i64",
+            "ERROR 42883: operator does not exist: i32 <-> i32",
         ),
         (
             "SELECT 'a' <-> 'b'",
@@ -127,13 +127,13 @@ fn generic_operator_messages() {
         ),
         (
             "SELECT '#1'::ord64 <-> 1",
-            "ERROR 42883: operator does not exist: ord64 <-> i64",
+            "ERROR 42883: operator does not exist: ord64 <-> i32",
         ),
         (
             "SELECT 2 ^ 3",
-            "ERROR 42883: operator does not exist: i64 ^ i64",
+            "ERROR 42883: operator does not exist: i32 ^ i32",
         ),
-        ("SELECT @ 1", "ERROR 42883: operator does not exist: @ i64"),
+        ("SELECT @ 1", "ERROR 42883: operator does not exist: @ i32"),
         (
             "SELECT <-> '#1'::ord64",
             "ERROR 42883: operator does not exist: <-> ord64",
@@ -148,7 +148,7 @@ fn generic_operator_messages() {
         ),
         (
             "SELECT 1 */ 2",
-            "ERROR 42883: operator does not exist: i64 */ i64",
+            "ERROR 42883: operator does not exist: i32 */ i32",
         ),
         ("SELECT ^ 1", "ERROR 42601: expected an expression"),
         (long.as_str(), long_want.as_str()),

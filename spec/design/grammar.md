@@ -210,14 +210,17 @@ These lexer facts are easy to get subtly wrong across cores, so the grammar pins
   *unsigned* magnitude of digits; `-5` is the unary-minus operator applied to `5`, and
   `- 5` with a space is now legal (it was a lex error when the sign was lexed into the
   literal). The parser folds unary-minus-of-a-literal into a single negative `Literal`
-  value, so the negative-literal typing and range checks (types.md §6) are unchanged.
-  - **Magnitude range.** A magnitude must be `<= 2^63` (`9223372036854775808`); a larger
-    one is a syntax error (`42601`), not a silent wrap. So that `i64`'s minimum is
-    reachable, the lexer carries the magnitude *unsigned* (Rust `u64`, Go `uint64`, TS
-    `bigint`) — `i64`/`i64` cannot hold `2^63`. The value `2^63` is in range **only** as
-    the operand of unary minus, where it folds to `-9223372036854775808` (`i64::MIN`); a
-    bare `2^63` fits no signed integer type and traps `22003` at resolve time (deterministic,
-    before any row is scanned).
+  value, through any depth of minus and parentheses as PostgreSQL's `doNegate` does (`- -5`
+  is the literal `5`, `-(-2147483648)` the `i64` `2147483648`), so a negative literal is typed
+  by its value (types.md §6).
+  - **Magnitude range.** An integer token's magnitude is `<= 2^63` (`9223372036854775808`);
+    a larger digit run lexes as a **decimal** token at scale 0, PostgreSQL's numeric constant
+    (`SELECT 99999999999999999999` is a `decimal`; a radix one is converted exactly, `22003`
+    past the decimal cap). So that `i64`'s minimum is reachable, the lexer carries the
+    magnitude *unsigned* (Rust `u64`, Go `uint64`, TS `bigint`) — `i64` cannot hold `2^63`.
+    The value `2^63` is an integer **only** as the operand of unary minus, where it folds to
+    `-9223372036854775808` (`i64::MIN`); a bare `2^63` is the `decimal`
+    `9223372036854775808`, as PostgreSQL's numeric constant is.
 - **Operators are lexed by PostgreSQL's rule** (`scan.l`'s `{operator}`, builtin-registration.md
   D11). The operator characters are `~ ! @ # ^ & | ` ? + - * / % < > =`. At an operator character
   that does not start a comment (`--`, `/*`, §33), the lexer takes the **longest run** of operator
@@ -264,7 +267,7 @@ These lexer facts are easy to get subtly wrong across cores, so the grammar pins
   (`0x1F` = `31`) — and every digit run (a decimal integer, a fraction, an exponent, a radix
   integer's digits) may carry single **`_` separators** between digits (`1_000`, `1_000.000_1`,
   `1e1_0`, `0xFF_FF`; one may follow a radix prefix, `0x_ff`). A radix literal is the same untyped
-  integer constant as the equal decimal literal, with the same `2^63` magnitude bound; it never
+  integer constant as the equal decimal literal, with the same `2^63` integer bound; it never
   takes a fraction or exponent (`0x1.5` is `0x1` then `.5`, a parse error; `0x1e` is `30`). The
   lexer scans a number the way PostgreSQL's `scan.l` does: the longest of the number patterns, and
   a number **glued to an identifier character** — a letter, `_`, or any non-ASCII character
@@ -277,9 +280,8 @@ These lexer facts are easy to get subtly wrong across cores, so the grammar pins
 - **A `.` makes a `number` a decimal literal** (§14), *or* is the `Dot` token of a qualified
   column reference (`t.col`, §15). The lexer scans one run of digits and, if a `.` follows (or
   leads, `.5`), continues into the fractional digits and emits a **decimal** token; with no `.`
-  it emits an **integer** token. So the `2^63` magnitude bound applies to the *integer* form
-  only — a decimal literal's size is bounded by `max_precision` / `max_scale` and checked at
-  resolve (`22003`), not by `42601`. A second `.` in one number is a `42601`. A `.` that is
+  it emits an **integer** token (a decimal one past `2^63`, above). A decimal literal's size is
+  bounded by `max_precision` / `max_scale` and checked at resolve (`22003`), not by `42601`. A second `.` in one number is a `42601`. A `.` that is
   **not** part of a number — i.e. with no digit immediately after it — is the standalone **`Dot`**
   token (`t.col`); the disambiguation is on the **following byte alone** (a digit after → numeric;
   else `Dot`), with **no preceding-token context**, so the rule is trivially byte-identical across
@@ -1969,8 +1971,8 @@ two forms and is the **first deliberately lazy** expression in the engine.
   f64` cast (as `GREATEST`, §52); any other arms must be **identical types** — and identical types
   always unify (`json`, `jsonpath`, ranges, arrays, composites, …). A pair with no common type —
   e.g. an integer `THEN` and a text `ELSE`, or `i32range` and `i64range` — is **`42804`** ("CASE
-  types … cannot be matched"). Bare integer-literal arms keep their natural width (defaulting to i64), so width
-  differences from PostgreSQL are unobservable (every integer renders under the `I` tag). A bare
+  types … cannot be matched"). Bare integer-literal arms have PostgreSQL's types (`i32` if they fit,
+  else `i64`, types.md §6), so the unified width is PostgreSQL's. A bare
   `$N` result arm adopts the unified scalar result type before parameters are bound (§5).
 - **Cost** ([cost.md](cost.md) §3): one `operator_eval` for the CASE node, plus the
   `operator_eval`s of the conditions tested up to the match and of the selected result only

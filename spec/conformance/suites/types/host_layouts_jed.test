@@ -359,9 +359,13 @@ SELECT id, xs::i64[] FROM arc WHERE xs::i64[] = '{3}'
 2
 {3}
 
-# A plain i64 into an ord64 column takes the assignment cast.
+# An i64 into an ord64 column takes the assignment cast. A bare 77 is i32 (types.md §6), which
+# ord64 has no cast from, as PostgreSQL finds no int4 → type cast when only int8 has one.
 statement ok
-INSERT INTO h (id) VALUES (77)
+INSERT INTO h (id) VALUES (77::i64)
+
+statement error 42804
+INSERT INTO h (id) VALUES (76)
 
 query T nosort
 SELECT id FROM h WHERE id = '#77'
@@ -369,9 +373,9 @@ SELECT id FROM h WHERE id = '#77'
 #77
 
 # A literal of another type in an INSERT VALUES slot is typed as in any expression: an integer
-# literal is i64, which ord64 takes by its assignment cast and ord16 has no cast from.
+# literal is i32, which ord16 has no cast from.
 statement error 42804
-INSERT INTO h (id, a) VALUES (78, 5)
+INSERT INTO h (id, a) VALUES (78::i64, 5)
 
 # ---- GiST, statistics and estimates -------------------------------------------------------------
 

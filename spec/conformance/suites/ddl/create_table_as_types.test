@@ -1,7 +1,7 @@
 # The column types CREATE TABLE … AS creates (spec/design/create-table-as.md §2), read back through
 # jed_columns: each column is the query output's type with the typmod the output keeps (PostgreSQL's
-# exprTypmod), nullable, keyless, with no default. One recorded divergence shows here: a bare integer
-# literal in a select list is i64 (types.md §6), where PostgreSQL makes an integer column. An array
+# exprTypmod), nullable, keyless, with no default. A bare integer literal makes an i32 column, as
+# PostgreSQL's int4 (types.md §6). An array
 # keeps its element typmod as in PostgreSQL (ARRAY[name] over a varchar(5) is varchar(5)[], array.md
 # §13). PostgreSQL's planner also reports the left input's typmod for a filled INTERSECT or
 # EXCEPT column where the operands disagree; jed uses the operands' common typmod, PostgreSQL's own
@@ -93,7 +93,7 @@ query IT nosort
 SELECT ordinal, type FROM jed_columns WHERE table_name = 'c2' ORDER BY ordinal
 ----
 1
-i64
+i32
 2
 decimal
 3

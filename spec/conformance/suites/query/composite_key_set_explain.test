@@ -153,20 +153,20 @@ PK bound: tenant = 1 and id = 7; touched=3
 1
 35
 
-# A promoted i32[] does not bound `id`: the plain prefix bound remains.
+# An i32[] bounds the i64 member too: each element widens to the key's type losslessly.
 query ITTII nosort
 EXPLAIN SELECT v FROM cp WHERE tenant = 1 AND id = ANY(ARRAY[2, 4]::i32[])
 ----
 0
 Filter
 conjuncts=2
-134
-2136
+2
+80
 1
 Scan cp
-PK bound: tenant = 1; touched=3
-400
-402
+PK interval set: tenant, id; intervals=1; arrays=1; touched=3
+2
+68
 
 # The tuple points come out in key order, so the sort is elided and LIMIT streams.
 query ITTII nosort

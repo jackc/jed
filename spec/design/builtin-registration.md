@@ -2111,7 +2111,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     `params/binding` (a parameter beside `1` is `i32`), `query/scalar_foundations` (`6 * 7` is
     `i32`), `types/float_literal_adaptation`, the `types/float_mixed_width` costs and access paths,
     and new `expr/arithmetic` records, all oracle-checked. The context-free literal default (`SELECT
-    1`, a bare `ARRAY[3]`) stays `i64` (types.md §6, array-functions.md §10.2).
+    1`, a bare `ARRAY[3]`) stayed `i64` until item 17.
 15. **The `numeric` pseudo-family of the two-argument statistics aggregates** (found building step
     6c item 3). `covar_pop`, `covar_samp`, `corr` and the `regr_*` aggregates (11 rows) take a
     `numeric` pseudo-family (the integer, decimal and float members), which is no signature family.
@@ -2138,8 +2138,52 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     SELECT`, `UPDATE`, `ON CONFLICT DO UPDATE`, `MERGE`, a `DEFAULT`, a generated column, a domain
     over `f32`, a composite field — rounds to the nearest binary32, `22003` beyond the range or
     on underflow, through the same store coercion as the integer narrowings (no cast node, no
-    charge). An `f64[]` into an `f32[]` column stays `42804`, as an `i64[]` into an `i32[]` column
-    does. The ledger entry for `UPDATE scalar_assignment SET r = d` is closed;
+    charge). An `f64[]` into an `f32[]` column stayed `42804` here, as an `i64[]` into an `i32[]`
+    column did; item 17 made numeric arrays assign element by element, so both now store (`22003`
+    per element out of range), as in PostgreSQL. The ledger entry for `UPDATE scalar_assignment SET r = d` is closed;
     `mutation/update_scalar_assignment.test` gains the moved and new records, oracle-checked. Not
     covered, and left as PostgreSQL divergences: `int → f32`/`f64` and `decimal → f32`/`f64`
     are implicit casts in PostgreSQL and stay explicit in jed (float.md §6).
+17. **Integer literals everywhere** (found after item 14). Item 14 typed an operator's integer
+    literal as PostgreSQL does, but a literal with no context (`SELECT 1`, `ARRAY[3]`, `VALUES (1)`,
+    a `CASE` arm, an untyped function argument) kept jed's `i64` default and adapted to any integer
+    context, so `ARRAY[3] @> ARRAY[1 + 2]` was `i64[] @> i32[]` (`42883`) and `SELECT 1` an `i64`.
+    Options:
+    - (a) **PostgreSQL's rule in every context**: a bare integer literal is `i32` if it fits, else
+      `i64`, else `decimal`; a context widens it as PostgreSQL's implicit cast of the constant
+      would, never narrows it outside an assignment. Host-visible: result column types change
+      (`SELECT 1` reports `i32`; values still read as each core's 64-bit integer).
+    - (b) **Keep the `i64` default** outside operators, and the recorded divergences.
+
+    *Decided 2026-12-10: (a).*
+    *Built 2026-12-10 (all cores).* The rule is types.md §6. In each core: the resolver types an
+    integer literal `i32`/`i64` by value, taking only a wider integer or a float context; a digit
+    run past `2^63` lexes as a `decimal` (grammar.md §4, no longer `42601`), a bare `2^63` is the
+    `decimal` `9223372036854775808`, and the unary-minus fold reaches through nested minus and
+    parentheses as PostgreSQL's `doNegate` does. Assignments narrow a constant when the statement is
+    resolved (`INSERT … VALUES`, `UPDATE`, `MERGE`, an array subscript, an `i16` argument slot),
+    `22003` if it does not fit. Arrays compare only over equal element types (`i32[] = i64[]` is
+    `42883`, array.md §5, closing the integer-width exception) and numeric arrays assign element by
+    element (`INSERT … SELECT ARRAY[1]` into an `i64[]` column stores). `@>`/`<@`/`&&` take no
+    integer or decimal element hint, so both operand orders agree with PostgreSQL
+    (array-functions.md §10.2). Argument coercion takes a literal's own type (arg-coercion.md §3;
+    compare.toml's `integer_literal → i32` row is gone), a host function's literal retry admits a
+    numeric constant's coercions, a `json`/`jsonb`/`jsonpath` argument fills its own host slot
+    exactly, and a host operand beside an integer converts through its one implicit cast into the
+    integer family (host-types.md §5.2). `generate_series(1, 3)` is `i32`. Planner effects: a
+    same-type literal join now meets rule 3's hash join (`subquery/values_body`, `cte/search_cycle`,
+    `query/derived_on_pushdown_explain` costs), and an `i64` key is bounded by an `i32[]` interval
+    set (`query/composite_key_set` cost 2803 → 81). Ledger entries closed: the unary-minus pair, the
+    to_char `125` int8-path block, the four `array_containment_literal_side` entries, the
+    `array_element_compare` typed-width entry, the `types/array` `INSERT … SELECT` entry, and the
+    recursive CTE `i32` anchor entry; the record column-definition leniency (composite.md §13) and
+    the `common_type_literal` recursive entry were reworded. Open, not covered by the decision:
+    (1) composite.md §13's interchangeable integer widths in a column-definition list, whose
+    original reason is gone; (2) `INSERT … SELECT 100000 WHERE false` into an `i16` column stores
+    nothing where PostgreSQL's planner raises `22003`, and a `DEFAULT 100000` on an `i16` column is
+    `22003` at `CREATE` where PostgreSQL raises it at insert; (3) `5000000000::boolean` is `42804`
+    where PostgreSQL says `42846` (the standing cast-code divergence); (4) an integer literal beside
+    an `f64` in a common-type site (`COALESCE`, `CASE`, `UNION`) stays `42804`, the float island;
+    (5) `to_hex` renders a negative `i32` at 64 bits (string-functions.md); (6) a range's element
+    slot admits any integer width (`i64range @> 2` is TRUE), where PostgreSQL's `anyelement` needs
+    the exact subtype and an `int4` constant is `42883`.

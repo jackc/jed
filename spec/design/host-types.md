@@ -638,9 +638,11 @@ too).
 | implicit | the above, and reconciling operands: a comparison between `S` and `T` (§3), and the argument matching of host functions and host operators (§6.2) |
 
 A non-string literal in an `INSERT … VALUES` slot of a host-type column that some registered
-assignment or implicit cast stores into is typed as in any expression (an integer literal is `i64`),
-so it stores through that cast exactly as the same value from `INSERT … SELECT` does, and is `42804`
-without one. Into a type no such cast reaches, the literal stays a literal and fails as a built-in
+assignment or implicit cast stores into is typed as in any expression (an integer literal is `i32`
+if it fits, else `i64`, [types.md](types.md) §6), so it stores through that cast exactly as the same
+value from `INSERT … SELECT` does, and is `42804` without one: casts do not chain, so `76` into a
+type with only an `i64 → T` cast is `42804`, as PostgreSQL finds no `int4 → T` pathway (`76::i64`
+stores). Into a type no such cast reaches, the literal stays a literal and fails as a built-in
 column's does (`42804` *cannot store an integer value in NAME column c*). A string literal is read by
 the type's input instead (§3), in an `INSERT … SELECT` list too, when the statement is analyzed, so a
 malformed one is `22P02` even over no rows, as for a built-in string-native column
@@ -670,7 +672,11 @@ truncates on an explicit cast), PostgreSQL's length-coercion step after a cast f
 holds in an assignment to a column declared with a modifier. Unifying a host type with another type
 (`CASE`, `COALESCE`, `VALUES`, …) is §5.3.
 A comparison between `S` and `T` applies the implicit cast `S → T` when one is registered and
-`T → S` is not, and the reverse when only `T → S` is; with neither or both, it is §3's `42804`.
+`T → S` is not, and the reverse when only `T → S` is. With neither, a host operand beside a built-in
+**integer** operand converts through its one implicit cast into the integer family (the same rule as
+a built-in function's slot, below), and the two integer widths then compare by §4's per-pair
+operator: `amt_col = 5`, with `amt → i64` implicit, is `i64 = i32`, as PostgreSQL resolves
+`int8`-castable `amt = 5` through `int84eq`. Otherwise it is §3's `42804`.
 
 **A built-in function's slot.** An argument of a host type `S` fits a slot of a built-in function
 when an implicit cast `S → B` is registered for a type `B` of the slot's family, at the cast's

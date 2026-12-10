@@ -1785,11 +1785,11 @@ SELECT '[' || to_char(125::i32, '9.9EEEE') || ']', '[' || to_char(125::i16, '9.9
 [ 1.3e+02]
 [ 1.23e+03]
 
-# a bare integer literal is i64 in jed (types.md §6), so it takes the int8 path
+# a bare integer literal that fits is i32 (types.md §6), so it takes the int4 path, as in PostgreSQL
 query T nosort
 SELECT '[' || to_char(125, '9.9EEEE') || ']'
 ----
-[ 1.3e+02]
+[ 1.2e+02]
 
 query TT nosort
 SELECT '[' || to_char(1234::i64, '9.99eeee') || ']', '[' || to_char(-1234::i64, '9.99eeee') || ']'

@@ -241,8 +241,7 @@ different collation. A type includes its length or precision, so `varchar(3)` ca
 `varchar(4)` or `text`, and `numeric(5,2)` cannot become `numeric(6,2)`. To rename a column, use
 `ALTER VIEW … RENAME COLUMN` (below). Two details differ from PostgreSQL:
 
-- A bare integer such as `0` is an `i64` in jed, so `0 AS n` cannot replace an `i32` column; write
-  `0::i32 AS n`. A `varchar` with no length is the same type as `text`, so one can replace the other.
+- A `varchar` with no length is the same type as `text`, so one can replace the other.
 - A replacement whose query would read the view itself, directly or through other views, is `42P17`.
   PostgreSQL accepts it and fails every later read.
 

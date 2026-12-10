@@ -101,13 +101,11 @@ widens the typmod away. A recursive term of the same typmod (`SELECT n FROM r`) 
 anchor with no typmod (`SELECT 1.5 UNION ALL SELECT price …`). The self-reference's columns carry the
 anchor's typmod.
 
-> jed's bare integer literal defaults to `i64` (a pre-existing documented divergence —
-> [types.md](types.md) §6), so `SELECT 1` seeds an `i64` column where PostgreSQL would use
-> `integer`. This affects only the render *width* of an all-literal recursion, never a value or a
-> row count; a recursion seeded from a typed base-table column takes that column's exact type. The
-> one observable consequence is a bare integer literal in the recursive term beside an `i32`, `i16`
-> or `f64` anchor column: the literal is `i64` there as in any `UNION` arm, so the column widens
-> (`42804`) where PostgreSQL's `int4` literal fits (ledgered; cast the literal, `2::i32`).
+> A bare integer literal has PostgreSQL's type ([types.md](types.md) §6), so `SELECT 1` seeds an
+> `i32` column as in PostgreSQL, and a bare integer literal in the recursive term beside an `i32`
+> anchor column fits it. Beside an `f64` anchor column the literal is `i32`, which has no common
+> type with `f64` (the float island, [float.md](float.md) §6), so the union is `42804` where
+> PostgreSQL's `int4` widens to `float8` (ledgered; write `2.0` or `2::f64`).
 
 ## 3. Visibility — self, not forward
 

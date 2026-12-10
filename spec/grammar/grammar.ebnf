@@ -1344,9 +1344,9 @@ offset_clause  ::= "OFFSET" count
 /* A non-negative integer literal or a bind parameter — NOT a general expression (the
  * same literal-only narrowing INSERT makes). A leading "-" is well-formed grammar but the
  * negative VALUE is rejected deterministically at parse time — 2201W for LIMIT, 2201X for
- * OFFSET — analogous to the bare-2^63 -> 22003 case for `integer` (the value -0
- * folds to 0 and is accepted). The magnitude bound (42601) and the i64-range trap
- * (22003, a positive magnitude of 2^63) still apply via the shared integer lexer. A
+ * OFFSET (the value -0 folds to 0 and is accepted). A digit run past 2^63 lexes as a
+ * decimal, not an `integer`, so it is 42601 here; a positive magnitude of exactly 2^63 is
+ * the i64-range trap (22003). A
  * `parameter` is typed i64 and read from its bound value when the statement is planned:
  * NULL is no limit / no offset, a negative value is 2201W / 2201X (../design/grammar.md §9). */
 count          ::= "-"? integer
@@ -1859,11 +1859,12 @@ number         ::= decimal | integer
 /* An integer is an UNSIGNED magnitude, written in decimal or with a 0x / 0o / 0b radix
  * prefix (either case; PostgreSQL 16+), with single "_" separators between digits (and after
  * a radix prefix): `1_000`, `0x_ff`, `0b1010_1010`. The separators carry no value. Its
- * magnitude must be <= 2^63 (9223372036854775808); a larger magnitude is a syntax error
- * (42601, cannot be represented). The single value 2^63 is in range only as the operand
- * of unary minus, where it folds to i64's minimum (-9223372036854775808); a bare 2^63
- * fits no signed integer type and traps 22003 at resolve time. A radix literal is the same
- * untyped integer constant as the equal decimal literal. */
+ * magnitude is <= 2^63 (9223372036854775808); a larger digit run is PostgreSQL's numeric
+ * constant, a `decimal` at scale 0 (../design/types.md §6; a radix one past the decimal cap
+ * is 22003). The single value 2^63 is an integer only as the operand of unary minus, where
+ * it folds to i64's minimum (-9223372036854775808); a bare 2^63 is the decimal
+ * 9223372036854775808. The literal is typed i32 if it fits, else i64 (types.md §6). A radix
+ * literal is the same integer constant as the equal decimal literal. */
 integer        ::= decinteger
                  | "0" ( "x" | "X" ) ( "_"? hexdigit )+
                  | "0" ( "o" | "O" ) ( "_"? octdigit )+

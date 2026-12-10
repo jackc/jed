@@ -1,7 +1,7 @@
 //! Hand-written lexer for the step-1 SQL surface (CLAUDE.md §5: parsers are
 //! per-language, not codegen'd). Produces a flat token vector.
 
-use crate::decimal::{EXP_LIMIT, decimal_from_parts};
+use crate::decimal::{Decimal, EXP_LIMIT, decimal_from_parts};
 use crate::error::{EngineError, Result, SqlState};
 use crate::token::Token;
 
@@ -47,21 +47,31 @@ fn strip_underscores(text: &str) -> String {
     text.chars().filter(|&c| c != '_').collect()
 }
 
-/// An integer literal's unsigned magnitude from its radix-`base` digits (`_` separators allowed).
-/// It must be `<= 2^63` so that `-(2^63)` = `i64::MIN` is reachable; anything larger cannot be
-/// represented (42601). `i64` cannot hold `2^63`, so it is carried unsigned for the parser.
-fn integer_magnitude(written: &str, digits: &str, base: u32) -> Result<u64> {
-    let out_of_range = || syntax(format!("integer literal out of range: {written}"));
+/// An integer literal's token from its radix-`base` digits (`_` separators allowed). A magnitude
+/// `<= 2^63` is a `Token::Int` carried unsigned (`i64` cannot hold `2^63`, reachable as `-(2^63)` =
+/// `i64::MIN`). A larger one is PostgreSQL's numeric constant: a `Token::Decimal` at scale 0
+/// (types.md §6, grammar.md §4); a radix value beyond the numeric cap is 22003.
+fn integer_token(digits: &str, base: u32) -> Result<Token> {
     let mut n: u64 = 0;
     for c in digits.chars().filter(|&c| c != '_') {
         let d = u64::from(c.to_digit(base).expect("a scanned digit"));
-        n = n
+        match n
             .checked_mul(u64::from(base))
             .and_then(|n| n.checked_add(d))
             .filter(|&n| n <= 1u64 << 63)
-            .ok_or_else(out_of_range)?;
+        {
+            Some(next) => n = next,
+            None => {
+                let plain = strip_underscores(digits);
+                if base == 10 {
+                    return Ok(Token::Decimal(plain.trim_start_matches('0').to_string(), 0));
+                }
+                let dec = Decimal::from_radix_digits(false, &plain, base)?;
+                return Ok(Token::Decimal(dec.render(), 0));
+            }
+        }
     }
-    Ok(n)
+    Ok(Token::Int(n))
 }
 
 /// Scan the numeric literal starting at `sql[start]` (a digit, or a `.` followed by a digit) with
@@ -96,8 +106,7 @@ fn scan_number(sql: &str, start: usize) -> Result<(Token, usize)> {
                 if junk_end > end {
                     return Err(junk(junk_end));
                 }
-                let n = integer_magnitude(&sql[start..end], &sql[start + 2..end], base)?;
-                return Ok((Token::Int(n), end));
+                return Ok((integer_token(&sql[start + 2..end], base)?, end));
             }
             let fail_end = start + 2 + usize::from(at(start + 2) == b'_');
             if junk_end > fail_end {
@@ -120,8 +129,7 @@ fn scan_number(sql: &str, start: usize) -> Result<(Token, usize)> {
     if at(int_end) == b'.' {
         if at(int_end + 1) == b'.' {
             // scan.l `numericfail`: `1..` is the integer, and the `..` is rescanned.
-            let n = integer_magnitude(&sql[start..int_end], &sql[start..int_end], 10)?;
-            return Ok((Token::Int(n), int_end));
+            return Ok((integer_token(&sql[start..int_end], 10)?, int_end));
         }
         let frac_start = int_end + 1;
         // A fraction is a decinteger: it starts with a digit (a `_` right after the `.` is junk).
@@ -161,8 +169,7 @@ fn scan_number(sql: &str, start: usize) -> Result<(Token, usize)> {
     }
     let int_part = strip_underscores(&sql[start..int_end]);
     if frac.is_none() && exp.is_none() {
-        let n = integer_magnitude(&sql[start..end], &int_part, 10)?;
-        return Ok((Token::Int(n), end));
+        return Ok((integer_token(&int_part, 10)?, end));
     }
     let frac = strip_underscores(frac.unwrap_or(""));
     let (digits, scale) = decimal_from_parts(&int_part, &frac, exp);

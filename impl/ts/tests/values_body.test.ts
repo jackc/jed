@@ -55,8 +55,8 @@ test("VALUES body — multi-column default names and rename list", () => {
 
 test("VALUES body — per-column type unification across rows", () => {
   const db = memDb().session();
-  // int + int -> int (all bare integer literals are i64 in jed).
-  assert.deepStrictEqual(types(db, "SELECT column1 FROM (VALUES (1), (2)) AS v"), ["i64"]);
+  // int + int -> int (a bare integer literal that fits is i32, types.md §6).
+  assert.deepStrictEqual(types(db, "SELECT column1 FROM (VALUES (1), (2)) AS v"), ["i32"]);
   // int + decimal -> decimal; the int value coerces.
   assert.deepStrictEqual(types(db, "SELECT column1 FROM (VALUES (1), (2.5)) AS v"), ["decimal"]);
   assert.deepStrictEqual(
@@ -64,7 +64,7 @@ test("VALUES body — per-column type unification across rows", () => {
     [["1"], ["2.5"]],
   );
   // anything + NULL keeps the other type.
-  assert.deepStrictEqual(types(db, "SELECT column1 FROM (VALUES (1), (NULL)) AS v"), ["i64"]);
+  assert.deepStrictEqual(types(db, "SELECT column1 FROM (VALUES (1), (NULL)) AS v"), ["i32"]);
   // an all-NULL column is text (unknown -> text).
   assert.deepStrictEqual(types(db, "SELECT column1 FROM (VALUES (NULL), (NULL)) AS v"), ["text"]);
 });

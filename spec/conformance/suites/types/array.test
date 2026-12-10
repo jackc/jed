@@ -114,12 +114,22 @@ INSERT INTO o VALUES (1, ARRAY[100000])
 statement error 22P02
 INSERT INTO t VALUES (4, '{1,2', NULL)
 
-# INSERT ... SELECT into an array column takes a source column of exactly the column's type (the
-# container assignment rule UPDATE shares, array.md §6). A bare ARRAY[1] in a select list is i64[]
-# (no target hint reaches a SELECT), so it is 42804 at the type-assignability gate, before any row
-# is produced; PostgreSQL assignment-casts it.
-statement error 42804
-INSERT INTO t (id, xs) SELECT 9, ARRAY[1]
+# INSERT ... SELECT into an array column follows the container assignment rule UPDATE shares
+# (array.md §6): a numeric array assigns element by element, as PostgreSQL's assignment cast does,
+# so an i64[] source fills an i32[] column when every element fits (22003 otherwise).
+statement ok
+INSERT INTO t (id, xs) SELECT 9, ARRAY[1::i64]
+
+query T nosort
+SELECT xs FROM t WHERE id = 9
+----
+{1}
+
+statement error 22003
+INSERT INTO t (id, xs) SELECT 10, ARRAY[5000000000]
+
+statement ok
+DELETE FROM t WHERE id = 9
 
 # Comparing arrays of different element types has no operator (42883).
 statement error 42883

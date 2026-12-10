@@ -1274,13 +1274,23 @@ pub(crate) fn match_host_literal<'r>(
             continue;
         }
         let arg_types = sig_of(id);
+        let is_exact =
+            |i: usize, slot: &SigType| sig_of_resolved(&tys[i]).is_some_and(|t| &t == slot);
         let matched = arg_types.iter().enumerate().all(|(i, slot)| {
             if literals[i] {
                 // A literal is read by a host type's input, or a scalar family's.
                 slot.is_host()
                     || arg_family(&resolved_type_of(slot.scalar())).is_some_and(literal_adapts)
+            } else if unknown[i] || is_exact(i, slot) {
+                true
             } else {
-                unknown[i] || sig_of_resolved(&tys[i]).is_some_and(|t| &t == slot)
+                // A numeric constant takes its literal coercions here too (an integer constant
+                // into a wider integer slot, arg-coercion.md §3), as PostgreSQL's int4 constant
+                // reaches an int8 operand.
+                !slot.is_host()
+                    && is_numeric_literal_arg(&args[i])
+                    && cheapest_coercion(&arg_source(&args[i], &tys[i]), |to| to == slot.scalar())
+                        .is_some()
             }
         });
         if matched {
@@ -1291,7 +1301,13 @@ pub(crate) fn match_host_literal<'r>(
                     .map(|t| sig_category(registry, t))
                     .collect(),
             );
-            exact.push((0..args.len()).filter(|&i| !unknown[i]).count());
+            exact.push(
+                arg_types
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, slot)| !unknown[i] && is_exact(i, slot))
+                    .count(),
+            );
         }
     }
     if ids.is_empty() {
@@ -1325,6 +1341,16 @@ pub(crate) fn match_host_literal<'r>(
     }
     for (i, slot) in sig_of(id).iter().enumerate() {
         if !unknown[i] {
+            if !slot.is_host()
+                && sig_of_resolved(&tys[i]).as_ref() != Some(slot)
+                && is_numeric_literal_arg(&args[i])
+            {
+                // A numeric constant coerced into its slot is resolved again in the slot's type.
+                let to = slot.scalar();
+                let (r, t) = resolve(scope, &args[i], Some(to), agg, params)?;
+                let (r, _) = super::eval_ops::narrow_assigned_const(r, t, to, &args[i])?;
+                rargs[i] = r;
+            }
             continue;
         }
         // The literal becomes the input of its slot's type (22P02 on malformed input).
@@ -1439,6 +1465,11 @@ pub(crate) fn family_category(fam: &str) -> (u8, bool) {
     family_param_type(fam).map_or((b'U', false), scalar_category)
 }
 
+/// Whether `e` is a bare integer or decimal constant argument.
+fn is_numeric_literal_arg(e: &Expr) -> bool {
+    matches!(e, Expr::Literal(Literal::Int(_) | Literal::Decimal(_), _))
+}
+
 /// Where one argument of a call comes from, for the argument-coercion pass (arg-coercion.md §4): a
 /// typed value (`None` for a container), a bare numeric constant — which may also take the literal
 /// rows of the cost table — or an unknown-typed bare `NULL` / `$N` (functions.md §9.1).
@@ -1464,7 +1495,7 @@ pub(crate) fn arg_source(e: &Expr, t: &ResolvedType) -> ArgSource {
 
 /// The cheapest coercion of `src` into a type `accept` admits, from the ARG_COERCIONS cost table
 /// (arg-coercion.md §3): the target type and its cost, the first row in table order on a tie.
-/// A literal also takes the rows of its default type (i64, decimal); an integer constant takes a
+/// A literal also takes the rows of its own type (i32 or i64, decimal); an integer constant takes a
 /// narrower integer type only when its value fits. Its own type is not considered here.
 pub(crate) fn cheapest_coercion(
     src: &ArgSource,
@@ -1472,7 +1503,7 @@ pub(crate) fn cheapest_coercion(
 ) -> Option<(u32, ScalarType)> {
     let (own, literal) = match src {
         ArgSource::Typed(Some(t)) => (*t, None),
-        ArgSource::IntLiteral(_) => (ScalarType::Int64, Some("integer_literal")),
+        ArgSource::IntLiteral(v) => (integer_literal_type(*v), Some("integer_literal")),
         ArgSource::DecimalLiteral => (ScalarType::Decimal, Some("decimal_literal")),
         ArgSource::Typed(None) | ArgSource::Host(_) | ArgSource::Unknown => return None,
     };
@@ -1488,7 +1519,7 @@ pub(crate) fn cheapest_coercion(
             continue;
         }
         if let ArgSource::IntLiteral(v) = src
-            && matches!(to, ScalarType::Int16 | ScalarType::Int32)
+            && to == ScalarType::Int16
             && !to.in_range(*v)
         {
             continue;
@@ -1528,12 +1559,12 @@ pub(crate) struct CoercedCandidate {
 
 impl ArgSource {
     /// A typed source's signature type; `None` for an unknown or container argument. A literal is
-    /// its default type.
+    /// its own type (an integer i32 when its value fits, else i64 — types.md §6).
     pub(crate) fn sig(&self) -> Option<SigType> {
         match self {
             ArgSource::Host(h) => Some(h.clone()),
             ArgSource::Typed(t) => t.map(SigType::Scalar),
-            ArgSource::IntLiteral(_) => Some(SigType::Scalar(ScalarType::Int64)),
+            ArgSource::IntLiteral(v) => Some(SigType::Scalar(integer_literal_type(*v))),
             ArgSource::DecimalLiteral => Some(SigType::Scalar(ScalarType::Decimal)),
             ArgSource::Unknown => None,
         }
@@ -1566,6 +1597,11 @@ fn score_host(
             continue;
         }
         if matches!(src, ArgSource::Typed(None)) {
+            // A built-in type with no scalar (json, jsonb, jsonpath) fills its own slot exactly.
+            if sig_of_resolved(&tys[i]).as_ref() == Some(slot) {
+                targets.push(None);
+                continue;
+            }
             // A catalog type's value reaches a slot only through a database's implicit catalog
             // cast (builtin-registration.md D12b).
             let hc = registry.hosts.catalog_cast(
@@ -1781,6 +1817,9 @@ pub(crate) fn match_coerced<'r>(
         );
         if literal && !to.is_decimal() {
             let (r, t) = resolve(scope, &args[i], Some(to), agg, params)?;
+            // A literal resolves at its own type or wider; a narrower integer slot (i16, which the
+            // literal row admits only when the value fits) narrows the constant here.
+            let (r, t) = super::eval_ops::narrow_assigned_const(r, t, to, &args[i])?;
             rargs[i] = r;
             tys[i] = t;
         } else if tys[i] == ResolvedType::Bpchar && to.is_text() {
@@ -5768,6 +5807,8 @@ pub(crate) fn resolve_subscript_int(
     params: &mut ParamTypes,
 ) -> Result<RExpr> {
     let (node, ty) = resolve(scope, e, Some(ScalarType::Int32), agg, params)?;
+    // PostgreSQL coerces a subscript to int4 by assignment: an integer constant beyond it is 22003.
+    let (node, ty) = narrow_assigned_const(node, ty, ScalarType::Int32, e)?;
     if !matches!(ty, ResolvedType::Int(_) | ResolvedType::Null) {
         return Err(type_error(format!(
             "array subscript must be an integer, not {}",
@@ -7271,17 +7312,18 @@ fn resolve_node(
         Expr::Literal(Literal::Null, _) => Ok((RExpr::ConstNull, ResolvedType::Null)),
         Expr::Literal(Literal::Bool(b), _) => Ok((RExpr::ConstBool(*b), ResolvedType::Bool)),
         Expr::Literal(Literal::Int(n), _) => outline(|| {
-            // An integer literal ADAPTS to a float context — decimal/int literal → float at the
-            // context width (nearest, round-ties-to-even — spec/design/float.md §4). This is
-            // literal adaptation, not an implicit cross-family cast (a *value* never silently
-            // becomes a float). Otherwise it adapts only to an integer context, defaulting to
-            // i64; a non-numeric context defers the family-mismatch check to the surroundings.
+            // An integer literal is PostgreSQL-typed (types.md §6): i32 when it fits, else i64. It
+            // takes a WIDER integer context (PostgreSQL's implicit int4 → int8 cast of a constant,
+            // folded), or ADAPTS to a float context — decimal/int literal → float at the context
+            // width (nearest, round-ties-to-even — spec/design/float.md §4), literal adaptation,
+            // not an implicit cross-family cast. It never takes a narrower integer context: an
+            // assignment narrows it at its own site (narrow_assigned_const).
             if let Some(t) = ctx.filter(|t| t.is_float()) {
                 return Ok((int_to_const_float(*n, t), ResolvedType::Float(t)));
             }
             let ty = match ctx {
-                Some(t) if t.is_integer() => t,
-                _ => ScalarType::Int64,
+                Some(t) if t.is_integer() && t.rank() > integer_literal_type(*n).rank() => t,
+                _ => integer_literal_type(*n),
             };
             if !ty.in_range(*n) {
                 return Err(overflow(ty));

@@ -45,10 +45,10 @@ statement error 42804
 WITH RECURSIVE c(n) AS (SELECT id FROM t UNION ALL SELECT (n + 1)::i64 FROM c WHERE n < 100) SELECT n FROM c
 
 # A bare numeric literal in the recursive term is typed as in a UNION arm (recursive-cte.md §2): an
-# integer literal there has no context, so it is i64 (types.md §6), and the column's type must still
-# equal the anchor's. An i64 or decimal anchor takes it; an i32, i16 or f64 anchor is 42804.
-# PostgreSQL types the literal int4 (smallest fitting), so it accepts an int4 or float8 anchor
-# (ledgered) and rejects int2 as jed does.
+# integer literal is i32 when its value fits (types.md §6, as PostgreSQL's int4), and the column's
+# type must still equal the anchor's. An i32, i64 or decimal anchor takes it; an i16 anchor is 42804,
+# as in PostgreSQL. An f64 anchor is 42804 too: jed has no implicit integer → float common type (the
+# float island, float.md §6), where PostgreSQL unifies int4 into float8 (ledgered).
 query II nosort
 WITH RECURSIVE c(x, n) AS (SELECT 1::i64, 1 UNION ALL SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
 ----
@@ -69,8 +69,15 @@ WITH RECURSIVE c(x, n) AS (SELECT 1.5::decimal, 1 UNION SELECT 2, n + 1 FROM c W
 2
 3
 
-statement error 42804
+query II nosort
 WITH RECURSIVE c(x, n) AS (SELECT 1::i32, 1 UNION ALL SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
+----
+1
+1
+2
+2
+2
+3
 
 statement error 42804
 WITH RECURSIVE c(x, n) AS (SELECT 1.5::f64, 1 UNION ALL SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c

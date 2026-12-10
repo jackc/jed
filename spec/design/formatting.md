@@ -43,9 +43,8 @@ date→timestamp cast in function resolution (the `date_trunc` rule, timezones.m
 `to_char(d, …)` is `42883` — write `d::timestamp`. A bare string first argument is ambiguous
 (`42725`), as in PostgreSQL. The integer overloads split by width like PostgreSQL's `int4` / `int8`
 functions: `i16` and `i32` take `int4_to_char`, `i64` takes `int8_to_char`. They differ only in EEEE
-(§6.3) and in where `V` overflows. Because a **bare integer literal is `i64`** in jed (types.md §6),
-`to_char(125, '9.9EEEE')` takes the int8 path (`1.3e+02`) where PostgreSQL reads `125` as `int4`
-(`1.2e+02`) — a consequence of the documented literal-typing divergence; write `125::i32`. An integer
+(§6.3) and in where `V` overflows. A bare integer literal has PostgreSQL's type (types.md §6), so
+`to_char(125, '9.9EEEE')` takes the int4 path (`1.2e+02`) as in PostgreSQL. An integer
 argument does not promote to `f64` (`to_timestamp(1700000000)` is `42883`, the jed strictness of
 numeric_transcendental.test); write `1700000000::f64`.
 
@@ -241,13 +240,12 @@ multiplies by `power(10, −n)` with PostgreSQL's `numeric_power` result scale, 
 ## 8. Divergences from PostgreSQL (all recorded in the oracle-override ledger)
 
 1. No `date` overload — `42883` (§1).
-2. A bare integer literal is `i64`, so it takes the int8 path (§1, §6.3).
-3. A zone abbreviation in `to_timestamp` input is `0A000` (§5.4).
-4. jed's timestamp / date ranges at the extremes (§5.7).
-5. int4 `V` overflow follows the fixed PostgreSQL code, not the 18.6 oracle (§6.3).
-6. Volatility: the zone-free overloads are immutable (§1).
-7. `TM` input matching folds ASCII only (§4).
-8. A fixed-offset session zone renders `TZ` empty, also for a zero offset spelled `+00:00`, which jed's
+2. A zone abbreviation in `to_timestamp` input is `0A000` (§5.4).
+3. jed's timestamp / date ranges at the extremes (§5.7).
+4. int4 `V` overflow follows the fixed PostgreSQL code, not the 18.6 oracle (§6.3).
+5. Volatility: the zone-free overloads are immutable (§1).
+6. `TM` input matching folds ASCII only (§4).
+7. A fixed-offset session zone renders `TZ` empty, also for a zero offset spelled `+00:00`, which jed's
    session zone cannot tell from `UTC` (renders `UTC`; PostgreSQL renders the `+00:00` spelling empty).
 
 ## 9. Cost and untrusted-query safety

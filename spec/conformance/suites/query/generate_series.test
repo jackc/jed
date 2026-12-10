@@ -15,7 +15,7 @@
 # --- the basic two-argument series: one i64 column named generate_series ---------------
 # 5 generated_row + 5 row_produced; the integer-literal args are leaves (no operator_eval).
 # names: generate_series
-# types: i64
+# types: i32
 # cost: 10
 query I rowsort
 SELECT * FROM generate_series(1, 5)

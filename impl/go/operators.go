@@ -10461,7 +10461,6 @@ var argCoercions = []argCoercionDesc{
 	{From: "f32", To: "f64", Cost: 1},
 	{From: "bpchar", To: "text", Cost: 3},
 	{From: "text", To: "bpchar", Cost: 3},
-	{From: "integer_literal", To: "i32", Cost: 1},
 	{From: "integer_literal", To: "i16", Cost: 2},
 	{From: "integer_literal", To: "f64", Cost: 4},
 	{From: "integer_literal", To: "f32", Cost: 5},

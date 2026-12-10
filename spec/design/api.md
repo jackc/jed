@@ -870,8 +870,8 @@ integer constraints bind at their widest width, while each occurrence retains it
 expression type. A parameter operand beside an integer literal takes the literal's PostgreSQL type
 (`$1 = 5` and `$1 + 1` type `$1` `i32`; `$1 < 5000000000` `i64`), beside a decimal literal
 `decimal` ([types.md](types.md) §6). Two parameters, or a parameter beside a string literal, with
-no anchoring type (`$1 = $2`) default the parameter to `i64`, matching the context-free
-integer-literal default (a documented local-consistency divergence from PG).
+no anchoring type (`$1 = $2`) default the parameter to `i64` (a documented divergence: PostgreSQL
+resolves `unknown = unknown` as `text = text`).
 
 **Container-typed parameters.** A parameter's type may be an array, a range, or a named composite
 type, not only a scalar. PostgreSQL's rule carries over: an untyped operand facing a container

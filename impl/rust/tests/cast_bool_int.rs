@@ -7,8 +7,8 @@
 //!     bool⇄i64 are not casts. jed reports `42804` (datatype_mismatch — its standing convention for
 //!     a forbidden cast pair) where PG reports `42846` (cannot_coerce); an oracle-clean corpus could
 //!     not assert the jed code.
-//!   * the literal-beyond-i32 corner — `CAST(5000000000 AS boolean)` traps `22003` in jed (the
-//!     literal adapts to the i32 the bool cast needs and overflows it) where PG says `42846`.
+//!   * the literal-beyond-i32 corner — `CAST(5000000000 AS boolean)` is `42804` in jed (the
+//!     literal is an i64, types.md §6, and bool⇄i64 is no cast) where PG says `42846`.
 
 use jed::value::Value;
 use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
@@ -61,18 +61,18 @@ fn non_i32_to_bool_is_forbidden() {
     );
 }
 
-/// An integer literal operand of a boolean target adapts to i32, so a magnitude beyond i32 range
-/// traps 22003 (PG reports 42846 — it types the literal as int8 first). A documented divergence.
+/// An integer literal beyond i32's range is an i64 (types.md §6), which has no cast to boolean: the
+/// bool⇄i64 pair's 42804, where PG reports 42846 for its int8 constant. A documented divergence.
 #[test]
-fn literal_beyond_i32_to_bool_overflows() {
+fn literal_beyond_i32_to_bool_is_i64() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(
         err_code(&mut db, "SELECT CAST(5000000000 AS boolean)"),
-        "22003"
+        "42804"
     );
-    assert_eq!(err_code(&mut db, "SELECT 5000000000::boolean"), "22003");
+    assert_eq!(err_code(&mut db, "SELECT 5000000000::boolean"), "42804");
 }
 
 /// The headline directions still work here (a quick per-core smoke check alongside the divergences;

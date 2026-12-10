@@ -29,7 +29,7 @@ INSERT INTO k VALUES (1, 7, 'ok', ROW(1, 'a'), '#5')
 query TTT nosort
 SELECT describe(1), describe(a), describe('x'::text) FROM k
 ----
-i64
+i32
 i16
 text
 
@@ -67,7 +67,7 @@ SELECT describe(NULL)
 
 # zero_of builds the zero of the type its call's result rule decided (PostgreSQL's
 # get_call_result_type); the result check holds it to that type.
-# types: i64, i16, f64, boolean, boolean
+# types: i32, i16, f64, boolean, boolean
 query IIRBB nosort
 SELECT zero_of(5), zero_of(a), zero_of(1.5::f64), zero_of(true), zero_of('x'::text) = '' FROM k
 ----
@@ -94,7 +94,7 @@ SELECT any_type(a), any_type(m), any_type(ARRAY[1]), any_type('x'), any_type(NUL
 ----
 i16
 mood
-i64[]
+i32[]
 text
 text
 
@@ -109,7 +109,7 @@ SELECT any_type($1)
 query T nosort
 SELECT join_any(', ', 1, a, 2.5, 'x', m, NULL) FROM k
 ----
-1::i64, 7::i16, 2.5::decimal, x::text, ok::mood, NULL::text
+1::i32, 7::i16, 2.5::decimal, x::text, ok::mood, NULL::text
 
 # One variadic argument; a NULL separator is NULL.
 # types: text, text
@@ -129,7 +129,7 @@ SELECT join_any(', ')
 query TBT nosort
 SELECT join_any('+', VARIADIC ARRAY[1, 2]), join_any('+', VARIADIC '{}'::text[]) = '', join_any('+', VARIADIC ARRAY[m]) FROM k
 ----
-1::i64+2::i64
+1::i32+2::i32
 true
 ok::mood
 
@@ -138,7 +138,7 @@ ok::mood
 query T nosort
 SELECT join_any('+', ARRAY[1, 2])
 ----
-{1,2}::i64[]
+{1,2}::i32[]
 
 # With the keyword the argument must be an array, a bare NULL included (PostgreSQL's 42804).
 statement error 42804

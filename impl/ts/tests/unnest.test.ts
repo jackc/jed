@@ -29,10 +29,10 @@ function qOut(db: Handle, sql: string) {
 
 test("unnest names its column at the bound element type", () => {
   const db = memDb().session();
-  // An untyped ARRAY[…] literal is i64[] (jed's literal typing).
+  // An untyped ARRAY[…] of integer literals is i32[] (types.md §6).
   const out = qOut(db, "SELECT * FROM unnest(ARRAY[10,20,30])");
   assert.deepStrictEqual(out.columnNames, ["unnest"]);
-  assert.deepStrictEqual(out.columnTypes, ["i64"]);
+  assert.deepStrictEqual(out.columnTypes, ["i32"]);
   // A typed '{…}'::i32[] literal pins the element type; a text[] argument → a text column.
   assert.deepStrictEqual(qOut(db, "SELECT * FROM unnest('{1,2,3}'::i32[])").columnTypes, ["i32"]);
   assert.deepStrictEqual(qOut(db, "SELECT * FROM unnest(ARRAY['a','b'])").columnTypes, ["text"]);

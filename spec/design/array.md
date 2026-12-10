@@ -216,21 +216,23 @@ needs self-delimiting + terminator framing.
 
 **Updating an array column** (`UPDATE t SET xs = …`) reuses this exact store coercion — the same
 `store_array` path INSERT uses — so the stored value round-trips identically (capability
-`dml.update_container`). The RHS adapts like INSERT's: a bare `ARRAY[…]` constructor adapts its
-literal elements to the column's element type (the resolver is given the element scalar as the hint,
-so a bare-int `ARRAY[1,2]` reaches a narrower `i32[]`/`i16[]` column; a comparison `col = ARRAY[1,2]`
-reaches the same answer through §5's integer-width rule instead), a bare `'{…}'` string literal via
-`array_in`, and a bare `NULL` to the typed NULL; any other
-expression must resolve to the **same** array type (a different element type, or a scalar RHS, is
-`42804`). A GIN index over the column is maintained over the new value (the same per-term entry
+`dml.update_container`). The RHS adapts like INSERT's: a bare `ARRAY[…]` constructor widens its
+literal elements to a wider or float element type (the resolver is given the element scalar as the
+hint), a bare `'{…}'` string literal is read via `array_in`, and a bare `NULL` becomes the typed NULL.
+Any other expression must resolve to the **same** array type, or to an array of a **numeric element
+that assigns** to the column's element (PostgreSQL's array assignment cast, element by element: an
+`i32[]` into an `i64[]` column, an `i64[]` into an `i32[]` or `i16[]` column with `22003` for an
+element out of range, an `f64[]` into an `f32[]` column — so `ARRAY[1,2]`, an `i32[]` by
+[types.md](types.md) §6, stores into an `i16[]` column). A different element family, or a scalar
+RHS, is `42804`. A GIN index over the column is maintained over the new value (the same per-term entry
 move as INSERT/DELETE). The `ON CONFLICT DO UPDATE` conflict-action path assigns the same way, and a
 `$N` parameter there takes the column's type and binds an array value ([api.md](api.md) §5,
 `suites/params/containers.test`).
 
-**`INSERT … SELECT` into an array column** follows the same same-type rule: a projection of exactly the
-column's array type, or an untyped `NULL`, is stored through `store_array`; any other type is `42804`
-— including a bare `ARRAY[1]`, which is `i64[]` in a select list (no target hint reaches a `SELECT`),
-into an `i32[]` column, where PostgreSQL assignment-casts ([grammar.md](grammar.md) §24).
+**`INSERT … SELECT` into an array column** follows the same rule: a projection of the column's array
+type, of a numeric array whose elements assign, or an untyped `NULL`, is stored through `store_array`
+(each element converted and range-checked); any other type is `42804` ([grammar.md](grammar.md) §24).
+`INSERT INTO t (i64s) SELECT ARRAY[1]` stores, as in PostgreSQL.
 
 ## 5. Comparison, ordering, and NULL — PG btree semantics, NOT composite 3VL
 
@@ -238,19 +240,17 @@ Array comparison is **recursive / structural**, so — like composite — it is 
 case in the value module's `eq3` / `lt3` / `gt3`, not a [../functions/catalog.toml](../functions/catalog.toml)
 operator row (the catalog cannot express "recurse over N elements"; CLAUDE.md §5 forbids
 codegenning it). [compare.toml](../types/compare.toml) stays scalar-only. Two array values are
-comparable iff they share the **same element type**, or their element types differ **only in integer
-width**; any other pair has no operator, `42883`, at resolve time, for every comparison form (`= <> < <= > >=`,
-`IS [NOT] DISTINCT FROM`, `IN`, `CASE`, `BETWEEN`). `i32[]` vs `text[]` is not comparable, exactly as
-`i32` vs `text` is not — and neither is `f32[]` vs `f64[]` nor `i32[]` vs `decimal[]`, **even though
-the scalar pairs compare** (`f32` widens to `f64`, `i32` promotes to `decimal`): PostgreSQL has no
-cross-element-type array operator (`real[] = double precision[]` is its `42883` — the code difference
-is ledgered), so jed does not invent an element-wise widening. The integer-width exception is the one
-difference that leaves every element value untouched (unification at a common-type site goes further,
-converting each element — [types.md](types.md) §4, [grammar.md](grammar.md) §25), and it is what lets a bare `ARRAY[1,2]` — an `i64[]`, because a bare
-integer literal defaults to `i64` ([types.md](types.md) §6) — compare with an `i32[]` column
-(`xs = ARRAY[1,2]`) the way PostgreSQL's `int4`-typed literal does. Its one visible divergence: two
-*typed* integer-width arrays (`'{1}'::i32[] = '{1}'::i64[]`) compare by value, where PostgreSQL has no
-`integer[] = bigint[]` operator (ledgered; `suites/types/array_element_compare.test`).
+comparable iff they share the **same element type**; any other pair has no operator, `42883`, at
+resolve time, for every comparison form (`= <> < <= > >=`, `IS [NOT] DISTINCT FROM`, `IN`, `CASE`,
+`BETWEEN`). `i32[]` vs `text[]` is not comparable, exactly as `i32` vs `text` is not — and neither is
+`i32[]` vs `i64[]`, `f32[]` vs `f64[]` nor `i32[]` vs `decimal[]`, **even though the scalar pairs
+compare** (`i32` widens to `i64`, `f32` to `f64`, `i32` promotes to `decimal`): PostgreSQL has no
+cross-element-type array operator (`integer[] = bigint[]` is its `42883`), so jed does not invent an
+element-wise widening (unification at a common-type site does convert each element —
+[types.md](types.md) §4, [grammar.md](grammar.md) §25). A bare `ARRAY[1,2]` is `i32[]`
+([types.md](types.md) §6), so it compares with an `i32[]` column (`xs = ARRAY[1,2]`) and, as in
+PostgreSQL, not with an `i64[]` one (`ys = ARRAY[1,2]::i64[]` does;
+`suites/types/array_element_compare.test`).
 
 **The load-bearing difference from composite: arrays do NOT use 3VL for NULL elements.** PostgreSQL
 array comparison (`array_eq` / `array_cmp`) is built on the element type's **btree** comparison, in

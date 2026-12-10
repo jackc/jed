@@ -47,7 +47,7 @@ class DatabaseTest < Minitest::Test
       res = db.query("SELECT 1 AS a, 'x' AS b")
       assert_instance_of Jed::Result, res
       assert_equal %w[a b], res.columns
-      assert_equal %w[i64 text], res.column_types
+      assert_equal %w[i32 text], res.column_types
       assert_kind_of Integer, res.cost
       assert_equal 1, res.size
     end

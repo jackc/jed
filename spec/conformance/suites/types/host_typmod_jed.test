@@ -87,7 +87,7 @@ INSERT INTO t VALUES (1, 'abc', '#17', '{ab,c}', ROW('xy', '#12'), 'de', '{fg,NU
 
 # step64 rounds toward zero, whatever the value came from (an i64 through the assignment cast too).
 statement ok
-INSERT INTO t (id, s) VALUES (2, 27), (3, -27), (4, '#-9')
+INSERT INTO t (id, s) VALUES (2, 27::i64), (3, -27::i64), (4, '#-9')
 
 query TTTTTTTT nosort
 SELECT id, b, s, bs, p, d, ds, u FROM t ORDER BY id
@@ -155,13 +155,13 @@ statement error 22001
 MERGE INTO t USING (VALUES (1)) AS v (k) ON t.id = v.k WHEN MATCHED THEN UPDATE SET b = 'wxyz'
 
 statement ok
-UPDATE t SET b = 'xyz', s = 99 WHERE id = 1
+UPDATE t SET b = 'xyz', s = 99::i64 WHERE id = 1
 
 statement ok
-INSERT INTO t (id, s) VALUES (2, 0) ON CONFLICT (id) DO UPDATE SET s = 58
+INSERT INTO t (id, s) VALUES (2, 0::i64) ON CONFLICT (id) DO UPDATE SET s = 58::i64
 
 statement ok
-MERGE INTO t USING (VALUES (3)) AS v (k) ON t.id = v.k WHEN MATCHED THEN UPDATE SET s = -58
+MERGE INTO t USING (VALUES (3)) AS v (k) ON t.id = v.k WHEN MATCHED THEN UPDATE SET s = -58::i64
 
 query TTT nosort
 SELECT id, b, s FROM t WHERE id IN (1, 2, 3) ORDER BY id
@@ -216,7 +216,7 @@ abcd
 abcdef
 
 query TTT nosort
-SELECT 123::step64(100), step64(-123)::step64(50), '{abc,d,NULL}'::bounded(2)[]
+SELECT 123::i64::step64(100), step64(-123)::step64(50), '{abc,d,NULL}'::bounded(2)[]
 ----
 #100
 #-100
@@ -239,7 +239,7 @@ ab
 # A cast that names the typmod a value already has is not applied again; a different typmod is, and
 # a constant folds.
 query ITT nosort
-EXPLAIN (VERBOSE, COSTS FALSE) SELECT b::bounded(3), b::bounded(2), bs::bounded(2)[], bs::bounded(1)[], s::step64(10), s::step64(3), 7::step64(5) FROM t WHERE id = 1
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT b::bounded(3), b::bounded(2), bs::bounded(2)[], bs::bounded(1)[], s::step64(10), s::step64(3), 7::i64::step64(5) FROM t WHERE id = 1
 ----
 0
 Filter

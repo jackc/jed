@@ -10463,7 +10463,6 @@ pub const ARG_COERCIONS: &[ArgCoercionDesc] = &[
     ArgCoercionDesc { from: "f32", to: "f64", cost: 1 },
     ArgCoercionDesc { from: "bpchar", to: "text", cost: 3 },
     ArgCoercionDesc { from: "text", to: "bpchar", cost: 3 },
-    ArgCoercionDesc { from: "integer_literal", to: "i32", cost: 1 },
     ArgCoercionDesc { from: "integer_literal", to: "i16", cost: 2 },
     ArgCoercionDesc { from: "integer_literal", to: "f64", cost: 4 },
     ArgCoercionDesc { from: "integer_literal", to: "f32", cost: 5 },

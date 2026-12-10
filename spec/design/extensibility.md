@@ -1193,7 +1193,7 @@ step.
   type, an `anyrange` its subtype, and every typed argument must agree. A disagreement, a non-array
   in `anyarray`, a non-range in `anyrange` or a non-enum in `anyenum` leaves **no candidate**
   (`42883` when nothing else matches). A bare numeric constant adapts to the type the others bound
-  (at its literal cost) or binds its own (`i64`, `decimal`).
+  (at its literal cost) or binds its own (`i32` if it fits, else `i64`; `decimal`).
 - The **anycompatible family** binds the arguments' common type (an `anycompatiblearray` argument
   by its element type): jed's common-type rule (grammar.md §25), PostgreSQL's `select_common_type`
   over implicit casts when a host type is among them ([host-types.md §5.3](host-types.md)). No common

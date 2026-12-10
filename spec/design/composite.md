@@ -519,8 +519,8 @@ cycle detection ([recursive-cte.md](recursive-cte.md) §9). Corpus: `suites/type
 - **Unification widens integer fields.** A `VALUES` / set-operation / `CASE` column, and a recursive
   CTE's column, unifies two anonymous records of the same arity whose fields differ at most in
   integer width — the array rule ([grammar.md](grammar.md) §25), a value no-op since every integer
-  is one `i64`. It matters because jed's unconstrained integer literal is `i64`: an anchor
-  `ROW(1)` meets a recursive term's `ROW(n + 1)` over an `i32` column. Any other field difference is
+  is one `i64`. It lets an anchor `ROW(1)` meet a recursive term's `ROW(n + 1)` over an `i64`
+  column. Any other field difference is
   `42804`. PostgreSQL accepts any mix of anonymous records (its `record` is dynamic) but then cannot
   compare rows whose field types differ; jed's is the narrower, statically comparable rule. A
   recursive term still may not *widen* an anchor's record (anchor `ROW(1::i32)`, recursive
@@ -550,10 +550,12 @@ cycle detection ([recursive-cte.md](recursive-cte.md) §9). Corpus: `suites/type
   - **Deliberate divergences** (ledgered). (1) jed checks the shape **at plan time**, against the
     record's static field list (CLAUDE.md §4); PostgreSQL checks the row it gets back, so an
     empty or all-NULL array never errors there. (2) **Integer widths are interchangeable** — also as
-    integer-array elements — because jed's unconstrained integer literal is `i64` where PostgreSQL's
-    is `int4`: without this, the PostgreSQL-idiomatic `ROW(1, …)` could not fill an `i32` column. A
-    value outside a narrower declared integer type is `22003` at execution; PostgreSQL rejects the
-    field type itself (`42804`). (3) A bare string literal inside `ROW(…)` is `text` in jed, so it
+    integer-array elements. The rule was made when jed's unconstrained integer literal was `i64`, so
+    that the PostgreSQL-idiomatic `ROW(1, …)` could fill an `i32` column; since integer literals
+    take PostgreSQL's types ([types.md](types.md) §6) that reason is gone, and whether to tighten
+    the match to PostgreSQL's is open ([builtin-registration.md](builtin-registration.md) §8 item
+    17). A value outside a narrower declared integer type is `22003` at execution; PostgreSQL
+    rejects the field type itself (`42804`). (3) A bare string literal inside `ROW(…)` is `text` in jed, so it
     fills a `text` column; PostgreSQL's is `unknown` and matches nothing.
 - **Deliberate divergence — jed keeps the field list.** PostgreSQL's `record` is *dynamic*: it keeps
   a derived record's fields only where the planner still sees the `ROW(…)` expression (a plain

@@ -28,6 +28,31 @@ func foldInt(magnitude uint64, negate bool) (int64, bool) {
 	return 0, false
 }
 
+// intLiteral is the literal of a lexed integer magnitude (<= 2^63) and a sign: an integer, or
+// PostgreSQL's numeric constant when it fits no i64 (a bare 2^63) — types.md §6.
+func intLiteral(magnitude uint64, negate bool) literal {
+	if v, ok := foldInt(magnitude, negate); ok {
+		return literal{Kind: literalInt, Int: v}
+	}
+	return literal{Kind: literalDecimal, Dec: decimalFromDigitsScale(negate, strconv.FormatUint(magnitude, 10), 0)}
+}
+
+// negateLiteral is the literal -lit for a numeric literal (PostgreSQL's doNegate, which folds a
+// minus over a constant at any depth: `- -5`, `-(-2147483648)`): -(i64's minimum) is the numeric
+// 2^63. ok=false for any other literal.
+func negateLiteral(lit *literal) (literal, bool) {
+	switch lit.Kind {
+	case literalInt:
+		if lit.Int == math.MinInt64 {
+			return literal{Kind: literalDecimal, Dec: decimalFromDigitsScale(false, "9223372036854775808", 0)}, true
+		}
+		return literal{Kind: literalInt, Int: -lit.Int}, true
+	case literalDecimal:
+		return literal{Kind: literalDecimal, Dec: lit.Dec.negate()}, true
+	}
+	return literal{}, false
+}
+
 // binaryExpr builds a binary-operator expression node; pos is the operator's character position
 // (spec/design/error-fields.md §10.2).
 func newBinaryExpr(op binaryOp, lhs, rhs exprNode, pos srcPos) exprNode {
@@ -4827,12 +4852,7 @@ func (p *parser) parseLiteral() (literal, error) {
 	t := p.advance()
 	switch {
 	case t.Kind == tokInt:
-		v, ok := foldInt(t.Int, negate)
-		if !ok {
-			return literal{}, newError(NumericValueOutOfRange,
-				"value out of range: integer literal exceeds the maximum signed 64-bit value")
-		}
-		return literal{Kind: literalInt, Int: v}, nil
+		return intLiteral(t.Int, negate), nil
 	case t.Kind == tokDecimal:
 		// A decimal literal carries the unscaled coefficient + scale; the leading unary minus
 		// (if any) folds into the sign. Cap checks are at resolve.
@@ -7969,12 +7989,8 @@ func (p *parser) parseUnary() (exprNode, error) {
 		// so `-N::T` is `-(N::T)` — the cast applies to the unsigned magnitude first
 		// (grammar.md §37). A one-token lookahead on the token AFTER the literal.
 		if p.peek().Kind == tokInt && p.peekKindAt(1) != tokDoubleColon {
-			v, ok := foldInt(p.advance().Int, true)
-			if !ok {
-				return exprNode{}, newError(NumericValueOutOfRange,
-					"value out of range: integer literal exceeds the maximum signed 64-bit value")
-			}
-			return exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalInt, Int: v}, Pos: minus}, nil
+			lit := intLiteral(p.advance().Int, true)
+			return exprNode{Kind: exprLiteral, Literal: &lit, Pos: minus}, nil
 		}
 		// Fold unary-minus of a decimal literal into one negative decimal literal (decimal
 		// negation never overflows). Same `::` suppression.
@@ -7994,6 +8010,13 @@ func (p *parser) parseUnary() (exprNode, error) {
 			return exprNode{}, err
 		}
 		p.undeepen()
+		// A minus over a folded numeric literal folds again, as PostgreSQL's doNegate does through
+		// any depth of minus and parentheses (`- -5`, `-(-2147483648)` — types.md §6).
+		if operand.Kind == exprLiteral {
+			if lit, ok := negateLiteral(operand.Literal); ok {
+				return exprNode{Kind: exprLiteral, Literal: &lit, Pos: minus}, nil
+			}
+		}
 		return exprNode{Kind: exprUnary, Unary: &unaryExpr{Op: opNeg, Operand: operand}, Pos: minus}, nil
 	}
 	if _, ok := prefixOperatorSymbol(p.peek()); ok {
@@ -8724,14 +8747,8 @@ func (p *parser) parsePrimary() (exprNode, error) {
 	case t.Kind == tokParam:
 		return exprNode{Kind: exprParam, Param: p.advance().Int, Pos: here}, nil
 	case t.Kind == tokInt:
-		v, ok := foldInt(p.advance().Int, false)
-		if !ok {
-			// The only magnitude > MaxInt64 the lexer admits is 2^63, which fits no
-			// signed integer type unless negated (handled by the unary-minus fold).
-			return exprNode{}, newError(NumericValueOutOfRange,
-				"value out of range: integer literal exceeds the maximum signed 64-bit value")
-		}
-		return exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalInt, Int: v}, Pos: here}, nil
+		lit := intLiteral(p.advance().Int, false)
+		return exprNode{Kind: exprLiteral, Literal: &lit, Pos: here}, nil
 	case t.Kind == tokDecimal:
 		p.advance()
 		return exprNode{Kind: exprLiteral, Literal: &literal{

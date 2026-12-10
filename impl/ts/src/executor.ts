@@ -1081,6 +1081,7 @@ import {
 } from "./eval_ops.ts";
 import {
   coerceStringLiteral,
+  containerAssignable,
   containerParamType,
   requireTextOrNull,
   recordCastError,
@@ -1088,6 +1089,8 @@ import {
   resolveContainerAssignTy,
   resolveContainerDefault,
   resolveContainerUpdate,
+  integerLiteralType,
+  narrowAssignedConst,
   resolveOperandPair,
   resolveParamNode,
   rtEquatable,
@@ -1293,12 +1296,10 @@ function resolveScalarAssign(
       () => coerceStringLiteral(text, colTy, null, null, null, scope.catalog.inputZone()).node,
     );
   }
-  const resolved = resolve(
-    scope,
-    e,
+  const resolved = narrowAssignedConst(
+    resolve(scope, e, colTy, { collecting: false, groupKeys: [], specs: [] }, ptypes),
     colTy,
-    { collecting: false, groupKeys: [], specs: [] },
-    ptypes,
+    e,
   );
   // A host value stores through a registered assignment or implicit cast (host-types.md §5.2).
   const { node, type } = hostAssignToScalar(scope, resolved.node, resolved.type, colTy, ptypes);
@@ -17655,7 +17656,11 @@ export class Engine {
       const col = columns[i]!;
       const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
       if (col.type.kind === "scalar") {
-        const r = resolve(scope, value.expr, col.type.scalar, forbidden, ptypes);
+        const r = narrowAssignedConst(
+          resolve(scope, value.expr, col.type.scalar, forbidden, ptypes),
+          col.type.scalar,
+          value.expr,
+        );
         // A host value stores through a registered assignment or implicit cast (host-types.md
         // §5.2).
         const { node, type } = hostAssignToScalar(scope, r.node, r.type, col.type.scalar, ptypes);
@@ -18395,7 +18400,13 @@ export class Engine {
               outputColumnLocation(ins.source.query, p),
             );
           }
-          if (src.kind !== "null" && !resolvedTypeEqual(src, resolvedTypeOfCol(col.type, this))) {
+          const colRT = resolvedTypeOfCol(col.type, this);
+          // A numeric array assigns element by element (containerAssignable).
+          if (
+            src.kind !== "null" &&
+            !resolvedTypeEqual(src, colRT) &&
+            !(col.type.kind === "array" && containerAssignable(src, colRT))
+          ) {
             throw assignmentError(
               `column ${col.name} is of type ${typeCanonicalName(col.type)} but expression is of type ${rtName(src)}`,
             );
@@ -22372,7 +22383,11 @@ export class Engine {
             }
             const col = table.columns[i]!;
             if (col.type.kind === "scalar") {
-              const r = resolve(scope, e, col.type.scalar, forbidden(), ptypes);
+              const r = narrowAssignedConst(
+                resolve(scope, e, col.type.scalar, forbidden(), ptypes),
+                col.type.scalar,
+                e,
+              );
               // A host value stores through a registered assignment or implicit cast
               // (host-types.md §5.2).
               const { node, type } = hostAssignToScalar(
@@ -29566,7 +29581,10 @@ export class Engine {
     let result: ScalarType | null = null;
     let numeric = false;
     for (const a of args) {
-      const { node, type } = resolve(argScope, a, "i64", forbidden, ptypes);
+      // An integer literal keeps its own type (types.md §6: generate_series(1, 3) is i32, as in
+      // PostgreSQL); a parameter takes i64.
+      const ctx: ScalarType | null = a.kind === "param" ? "i64" : null;
+      const { node, type } = resolve(argScope, a, ctx, forbidden, ptypes);
       if (type.kind === "int") {
         if (result === null || rank(type.ty) > rank(result)) result = type.ty;
       } else if (type.kind === "decimal") {
@@ -57169,17 +57187,18 @@ export function argSource(e: Expr, t: ResolvedType): ArgSource {
 }
 
 // argSourceSig is a typed source's host signature type; null for an unknown or container argument. A
-// literal is its default type. A preloaded type's signature is its built-in scalar (sigOfResolved).
+// literal is its own type (an integer i32 when its value fits, else i64 — types.md §6). A preloaded
+// type's signature is its built-in scalar (sigOfResolved).
 export function argSourceSig(src: ArgSource): HostSig | null {
   if (src.kind === "typed") return src.host !== undefined ? (src.host.scalar ?? src.host) : src.ty;
-  if (src.kind === "intLiteral") return "i64";
+  if (src.kind === "intLiteral") return integerLiteralType(src.value);
   if (src.kind === "decimalLiteral") return "decimal";
   return null;
 }
 
 // cheapestCoercion is the cheapest coercion of src into a type accept admits, from the
 // ARG_COERCIONS cost table (arg-coercion.md §3): the target type and its cost, the first row in
-// table order on a tie. A literal also takes the rows of its default type (i64, decimal); an
+// table order on a tie. A literal also takes the rows of its own type (i32 or i64, decimal); an
 // integer constant takes a narrower integer type only when its value fits. Its own type is not
 // considered here.
 export function cheapestCoercion(
@@ -57190,7 +57209,7 @@ export function cheapestCoercion(
   let literal: string | null = null;
   if (src.kind === "typed" && src.ty !== null) own = src.ty;
   else if (src.kind === "intLiteral") {
-    own = "i64";
+    own = integerLiteralType(src.value);
     literal = "integer_literal";
   } else if (src.kind === "decimalLiteral") {
     own = "decimal";
@@ -57201,8 +57220,7 @@ export function cheapestCoercion(
     if (row.from !== own && row.from !== literal) continue;
     const to = scalarTypeFromName(row.to);
     if (to === undefined || !accept(to)) continue;
-    if (src.kind === "intLiteral" && (to === "i16" || to === "i32") && !inRange(to, src.value))
-      continue;
+    if (src.kind === "intLiteral" && to === "i16" && !inRange(to, src.value)) continue;
     if (best === null || row.cost < best.cost) best = { cost: row.cost, to };
   }
   return best;
@@ -57253,6 +57271,12 @@ function scoreHost(
       continue;
     }
     if (own === null && src.kind === "typed" && src.host === undefined && src.rt !== undefined) {
+      // A built-in type with no scalar (json, jsonb, jsonpath) fills its own slot exactly.
+      const rs = sigOfResolved(src.rt);
+      if (rs !== null && sigEqual(rs, slot)) {
+        targets.push(null);
+        continue;
+      }
       // A catalog type's value reaches a slot only through a database's implicit catalog cast
       // (builtin-registration.md D12b).
       const hc = registry?.catalogCast(src.rt, sigResolved(slot), "implicit") ?? null;
@@ -57468,7 +57492,9 @@ function matchCoerced(
     const src = srcs[i]!;
     const literal = src.kind === "intLiteral" || src.kind === "decimalLiteral";
     if (literal && to !== "decimal") {
-      const r = resolve(scope, args[i]!, to, ag, params);
+      // A literal resolves at its own type or wider; a narrower integer slot (i16, which the literal
+      // row admits only when the value fits) narrows the constant here.
+      const r = narrowAssignedConst(resolve(scope, args[i]!, to, ag, params), to, args[i]!);
       rargs[i] = r.node;
       tys[i] = r.type;
     } else if (tys[i]!.kind === "bpchar" && isText(to)) {
@@ -57645,8 +57671,17 @@ function matchHostLiteral(
       }
       if (unknown[i]) return true;
       const sig = sigOfResolved(tys[i]!);
-      n++;
-      return sig !== null && sigEqual(sig, slot);
+      if (sig !== null && sigEqual(sig, slot)) {
+        n++;
+        return true;
+      }
+      // A numeric constant takes its literal coercions here too (an integer constant into a wider
+      // integer slot, arg-coercion.md §3), as PostgreSQL's int4 constant reaches an int8 operand.
+      return (
+        !sigIsHost(slot) &&
+        isNumericLiteralArg(args[i]!) &&
+        cheapestCoercion(argSource(args[i]!, tys[i]!), (to) => to === slot) !== null
+      );
     });
     if (match) {
       ids.push(id);
@@ -57680,13 +57715,29 @@ function matchHostLiteral(
   }
   const argTypes = sigOf(id);
   for (let i = 0; i < argTypes.length; i++) {
-    if (!unknown[i]) continue;
+    if (!unknown[i]) {
+      const slot = argTypes[i]!;
+      const sig = sigOfResolved(tys[i]!);
+      if (!sigIsHost(slot) && (sig === null || !sigEqual(sig, slot)) && isNumericLiteralArg(args[i]!)) {
+        // A numeric constant coerced into its slot is resolved again in the slot's type.
+        const to = slot as ScalarType;
+        const r = narrowAssignedConst(resolve(scope, args[i]!, to, ag, params), to, args[i]!);
+        rargs[i] = r.node;
+        tys[i] = r.type;
+      }
+      continue;
+    }
     // The literal becomes the input of its slot's type (22P02 on malformed input).
     const r = adoptHostSlot(scope, args[i]!, literals[i]!, argTypes[i]!, rargs[i]!, ag, params);
     rargs[i] = r.node;
     tys[i] = r.type;
   }
   return { id, call: null };
+}
+
+// isNumericLiteralArg reports a bare integer or decimal constant argument.
+function isNumericLiteralArg(e: Expr): boolean {
+  return e.kind === "literal" && (e.literal.kind === "int" || e.literal.kind === "decimal");
 }
 
 // bareStringLiterals marks the arguments that are bare string literals ('…', not a typed literal or

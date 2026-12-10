@@ -1058,6 +1058,20 @@ func coerceCase(v Value, toDecimal bool) Value {
 	return v
 }
 
+// narrowAssignedConst narrows an integer constant assigned to a narrower integer column when the
+// statement is resolved (types.md §6): PostgreSQL's assignment cast of a constant, folded when the
+// statement is planned, so a value that does not fit is 22003 even when no row is stored. Any other
+// value is unchanged; the store coerces it per row.
+func narrowAssignedConst(node *rExpr, ty resolvedType, target scalarType, e exprNode) (*rExpr, resolvedType, error) {
+	if node.kind != reConstInt || ty.kind != rtInt || !target.IsInteger() || target.Rank() >= ty.intTy.Rank() {
+		return node, ty, nil
+	}
+	if !target.InRange(node.cInt) {
+		return nil, resolvedType{}, positionError(overflowErr(target), exprLocation(e))
+	}
+	return node, resolvedType{kind: rtInt, intTy: target}, nil
+}
+
 // requireAssignable applies the authoritative scalar storage-assignment predicate. UPDATE and
 // ON CONFLICT DO UPDATE therefore use the same family gate as INSERT ... SELECT and expression
 // defaults; storeValue performs the value coercion after evaluation.
@@ -1083,6 +1097,9 @@ func resolveScalarAssign(s *scope, e exprNode, colTy scalarType, col string, par
 	}
 	src, ty, err := resolve(s, e, &colTy, &aggCtx{collecting: false}, params)
 	if err != nil {
+		return nil, err
+	}
+	if src, ty, err = narrowAssignedConst(src, ty, colTy, e); err != nil {
 		return nil, err
 	}
 	// A host value stores through a registered assignment or implicit cast (host-types.md §5.2).

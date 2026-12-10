@@ -10152,7 +10152,6 @@ export const ARG_COERCIONS: readonly ArgCoercionDesc[] = [
   { from: "f32", to: "f64", cost: 1 },
   { from: "bpchar", to: "text", cost: 3 },
   { from: "text", to: "bpchar", cost: 3 },
-  { from: "integer_literal", to: "i32", cost: 1 },
   { from: "integer_literal", to: "i16", cost: 2 },
   { from: "integer_literal", to: "f64", cost: 4 },
   { from: "integer_literal", to: "f32", cost: 5 },

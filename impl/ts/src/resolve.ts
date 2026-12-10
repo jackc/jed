@@ -167,6 +167,8 @@ import {
   floatFromDecimalLiteral,
   intervalScaleResult,
   isAdaptableOperand,
+  integerLiteralType,
+  narrowAssignedConst,
   parseBoolLiteral,
   promote,
   requireBool,
@@ -197,6 +199,7 @@ import {
   isDecimal,
   isFloat,
   isInteger,
+  rank,
   isInterval,
   isJson,
   isJsonPath,
@@ -1692,7 +1695,8 @@ function resolveSubscriptExpr(
     throw typeError(`cannot subscript a value of type ${rtName(base.type)}, which is not an array`);
   }
   const resolveBound = (b: Expr): RExpr => {
-    const r = resolve(scope, b, "i32", ag, params);
+    // PostgreSQL coerces a subscript to int4 by assignment: an integer constant beyond it is 22003.
+    const r = narrowAssignedConst(resolve(scope, b, "i32", ag, params), "i32", b);
     if (r.type.kind !== "int" && r.type.kind !== "null") {
       throw typeError(`array subscript must be an integer, not ${rtName(r.type)}`);
     }
@@ -2122,11 +2126,10 @@ function resolveLiteralExpr(
         type: { kind: "decimal" },
       };
     default: {
-      // An integer literal adapts to an integer context or — like a decimal literal — a FLOAT
-      // context (int → float at resolve; float.md §4). A non-numeric context (a text/decimal
-      // column or assignment target) does not apply — it defaults to i64, and the surrounding
-      // check then reports the family mismatch (42804) or widens it (int→decimal), never a wrong
-      // range check.
+      // An integer literal is PostgreSQL-typed (types.md §6): i32 when it fits, else i64. It takes
+      // a WIDER integer context (PostgreSQL's implicit int4 → int8 cast of a constant, folded), or
+      // a FLOAT context (int → float at resolve; float.md §4), never a narrower integer one: an
+      // assignment or cast narrows it at its own site (narrowAssignedConst).
       if (ctx !== null && isFloat(ctx)) {
         const n = ctx === "f32" ? float32FromText(e.literal.int.toString()) : Number(e.literal.int);
         return {
@@ -2134,7 +2137,8 @@ function resolveLiteralExpr(
           type: { kind: "float", ty: ctx },
         };
       }
-      const ty = ctx !== null && isInteger(ctx) ? ctx : "i64";
+      let ty = integerLiteralType(e.literal.int);
+      if (ctx !== null && isInteger(ctx) && rank(ctx) > rank(ty)) ty = ctx;
       if (!inRange(ty, e.literal.int)) throw overflow(ty);
       return {
         node: { kind: "constInt", value: e.literal.int },
@@ -5055,9 +5059,13 @@ export function resolveSetOp(
   if (op !== "contains" && op !== "containedBy" && op !== "overlaps") throw noSetOpOverload();
 
   // The element hint comes from the FIRST operand that is an array (array-functions.md §5 #8).
+  // Both slots are strict anyarray, so an integer or decimal element takes no hint: an integer
+  // literal keeps its own type (types.md §6), and `i64[] @> ARRAY[1]` is i64[] @> i32[], 42883, as
+  // in PostgreSQL (array-functions.md §10.2).
   let hint: ScalarType | null = null;
   if (lt0.kind === "array") hint = elemScalarHint(lt0.elem);
   else if (rt0.kind === "array") hint = elemScalarHint(rt0.elem);
+  if (hint !== null && (isInteger(hint) || hint === "decimal")) hint = null;
   // Pass 2: re-resolve the NON-NULL operands with the hint so a bare ARRAY[…] adapts. A bare NULL
   // (pass-1 kind "null") is left untyped — it defers in the anyarray slot, result is boolean anyway.
   const rl =

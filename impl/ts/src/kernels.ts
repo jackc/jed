@@ -44,6 +44,8 @@ export { decodeByteaLiteral };
 import {
   canonicalName,
   hostTypmodOf,
+  inRange,
+  isInteger,
   minOf,
   rank,
   typeCanonicalName,
@@ -309,8 +311,9 @@ export function resolveOperandPair(
   let l: { node: RExpr; type: ResolvedType };
   let r: { node: RExpr; type: ResolvedType };
   if (lhsLit && rhsLit) {
-    l = resolve(scope, lhs, "i64", ag, params);
-    r = resolve(scope, rhs, "i64", ag, params);
+    // Each numeric literal keeps its own type (types.md §6), a parameter its literal sibling's.
+    l = resolve(scope, lhs, literalPairHint(lhs, rhs), ag, params);
+    r = resolve(scope, rhs, literalPairHint(rhs, lhs), ag, params);
   } else if (lhsLit) {
     r = resolve(scope, rhs, null, ag, params);
     // A bare parameter facing a container takes the container's type (api.md §5).
@@ -431,9 +434,31 @@ function literalPairHint(e: Expr, other: Expr): ScalarType {
 }
 
 // integerLiteralType is the type PostgreSQL gives an integer literal of value v: int4 when it fits,
-// else int8 (a magnitude beyond i64 never lexes, grammar.md §4).
-function integerLiteralType(v: bigint): ScalarType {
+// else int8 (a larger magnitude lexes as a decimal constant, grammar.md §4).
+export function integerLiteralType(v: bigint): ScalarType {
   return v >= -2147483648n && v <= 2147483647n ? "i32" : "i64";
+}
+
+// narrowAssignedConst narrows an integer constant assigned to a narrower integer column when the
+// statement is resolved (types.md §6): PostgreSQL's assignment cast of a constant, folded when the
+// statement is planned, so a value that does not fit is 22003 even when no row is stored. Any other
+// value is unchanged; the store coerces it per row.
+export function narrowAssignedConst(
+  r: { node: RExpr; type: ResolvedType },
+  target: ScalarType,
+  e: Expr,
+): { node: RExpr; type: ResolvedType } {
+  const { node, type } = r;
+  if (
+    node.kind !== "constInt" ||
+    type.kind !== "int" ||
+    !isInteger(target) ||
+    rank(target) >= rank(type.ty)
+  ) {
+    return r;
+  }
+  if (!inRange(target, node.value)) throw positionedAt(overflow(target), exprLocation(e));
+  return { node, type: { kind: "int", ty: target } };
 }
 
 // resolveIntPair resolves the two operands of an *arithmetic* operator: both must be
@@ -520,18 +545,16 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
     throw typeError("cannot compare a composite value with a value of a different type");
   }
   // Array comparison is element-wise (spec/design/array.md §5): two arrays are comparable iff they
-  // share the SAME element type, or their element types differ only in integer width (the one
-  // difference that leaves every element value untouched — what lets a bare ARRAY[1,2], an i64[],
-  // compare with an i32[] column). Any other pair (f32[] × f64[], i32[] × decimal[]) is 42804, even
-  // where the scalar pair is comparable — PostgreSQL has no cross-element-type array operator. The
-  // element pair is still classified, so a json[] stays 42883. A bare NULL is always comparable; an
-  // array vs any non-array is 42804.
+  // share the SAME element type. Any other pair (i32[] × i64[], f32[] × f64[], i32[] × decimal[]) is
+  // 42883, even where the scalar pair is comparable — PostgreSQL has no cross-element-type array
+  // operator. The element pair is still classified, so a json[] stays 42883. A bare NULL is always
+  // comparable; an array vs any non-array is 42804.
   const arrL = lt.kind === "array";
   const arrR = rt.kind === "array";
   if (arrL && arrR) {
-    const sameElem =
-      resolvedTypeEqual(lt.elem, rt.elem) || (lt.elem.kind === "int" && rt.elem.kind === "int");
-    if (!sameElem) throw typeError("cannot compare arrays of different element types");
+    if (!resolvedTypeEqual(lt.elem, rt.elem)) {
+      throw typeError("cannot compare arrays of different element types");
+    }
     classifyComparable(lt.elem, rt.elem);
     return;
   }
@@ -982,13 +1005,13 @@ export function resolveContainerAssignTy(
   if (colType.kind === "composite" && type.kind === "composite" && type.name === null) {
     throw positionedAt(recordCastError(colType.name, ""), exprLocation(e));
   }
-  if (!resolvedTypeEqual(type, colRT)) {
+  if (!containerAssignable(type, colRT)) {
     // A registered assignment or implicit cast converts the value (host-types.md §5.2), as a
     // database's catalog cast does (builtin-registration.md D12b).
     const cast = hostAssignCast(scope, node, type, colRT);
     if (cast !== null) return cast;
   }
-  if (colRT.kind === "host" && !resolvedTypeEqual(type, colRT)) {
+  if (colRT.kind === "host" && !containerAssignable(type, colRT)) {
     if (kind === "update") {
       throw positionedAt(
         assignmentError(
@@ -1003,9 +1026,7 @@ export function resolveContainerAssignTy(
       );
     }
   }
-  // Ranges/arrays are assignable only over equal element types (resolvedTypeEqual compares the
-  // element recursively), matching the comparison rule (ranges.md §6 / array.md §5).
-  if (!resolvedTypeEqual(type, colRT)) {
+  if (!containerAssignable(type, colRT)) {
     throw positionedAt(
       assignmentError(
         `column ${colName} is of type ${typeCanonicalName(colType)} but expression is of type ${rtName(type)}`,
@@ -1014,6 +1035,34 @@ export function resolveContainerAssignTy(
     );
   }
   return node;
+}
+
+// containerAssignable reports whether a resolved RHS type is assignable to a range/array/composite
+// column type. Ranges require the SAME element type (i32range ⇍ i64range — no implicit
+// cross-element range conversion, matching the comparison rule, ranges.md §6; resolvedTypeEqual
+// compares the element recursively); an array of a numeric element assigns when its element does
+// (assignableTo — PostgreSQL's array coercion, element by element: i32[] into i64[], i64[] into
+// i32[] with 22003 per element, f64[] into f32[]; array.md §5), and any other array requires an
+// equal element type; a composite requires the same named composite (composite.md §12).
+export function containerAssignable(rhs: ResolvedType, col: ResolvedType): boolean {
+  if (resolvedTypeEqual(rhs, col)) return true;
+  if (
+    rhs.kind === "array" &&
+    col.kind === "array" &&
+    isNumericRT(rhs.elem) &&
+    isNumericRT(col.elem)
+  ) {
+    const c = col.elem;
+    const ce: ScalarType = c.kind === "int" || c.kind === "float" ? c.ty : "decimal";
+    return assignableTo(rhs.elem, ce);
+  }
+  return false;
+}
+
+// isNumericRT reports an integer, decimal or float resolved type: the array elements whose arrays
+// assign element by element (containerAssignable).
+function isNumericRT(t: ResolvedType): boolean {
+  return t.kind === "int" || t.kind === "decimal" || t.kind === "float";
 }
 
 export function coerceStringToRangeExpr(

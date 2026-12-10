@@ -106,19 +106,18 @@ A bare untyped `NULL` argument, once the overload is chosen, is **coerced to the
 polymorphic type** (its `NULL` value carries the bound element/array type forward), so
 `array_append(xs, NULL)` appends a typed-NULL element.
 
-**Literal adaptation (two-pass resolution).** jed types an undecorated integer literal as `i64`
-(CLAUDE.md §8 / types.md §6), where PostgreSQL types a small one as `int4`. So `array_append(xs,
-40)` over an `i32[]` column would, naively, see element `40` as `i64` and reject the overload.
-jed resolves this with its standard **literal adaptation**, applied in two passes: pass 1 resolves
-the arguments with no hint to discover the array's element type; if that element is a scalar, pass
-2 **re-resolves the polymorphic-slot arguments with it as the expected-type hint**, so a bare
-integer/decimal literal element (or the elements of an untyped `ARRAY[…]` constructor argument)
-adapts — with a range check — to the array's element type. `array_append(i32[], 40)` lands on
-`i32` (`array_append(i32[], 5000000000)` is `22003`), and `array_cat(i32[], ARRAY[7,8])`
-adapts the constructor to `i32[]`. The hint is the element type of the **first** `anyarray`
-argument; the concrete `integer` dimension slot of `array_length`/`lower`/`upper` keeps its pass-1
-resolution. (To make this honor a context hint, the `ARRAY[…]` constructor now threads its `ctx`
-down to its elements — previously every caller passed `None`, so 1-D inference is unchanged.)
+**Literal adaptation (two-pass resolution).** An undecorated integer literal has PostgreSQL's
+type, `i32` if it fits, else `i64`, else `decimal` ([types.md](types.md) §6). A literal element
+still adapts to a wider or float element type, in two passes: pass 1 resolves the arguments with
+no hint to discover the array's element type; if that element is a scalar, pass 2
+**re-resolves the polymorphic-slot arguments with it as the expected-type hint**, so a bare
+literal element (or the elements of an untyped `ARRAY[…]` constructor argument) widens to an
+`i64` or float element, as PostgreSQL's implicit cast of the constant would. A literal never
+narrows: `array_append(i64[], 40)` lands on `i64`, `array_append(i32[], 40)` on `i32`, and
+`array_append(i32[], 5000000000)` unifies `i32[]` with the `i64` literal to `i64[]` (the
+`anycompatible` widening, §2.1), as in PostgreSQL. The hint is the element type of the **first**
+`anyarray` argument; the concrete `integer` dimension slot of `array_length`/`lower`/`upper` keeps
+its pass-1 resolution. (The `ARRAY[…]` constructor threads its `ctx` down to its elements.)
 
 **Result-type plumbing.** `lookup_scalar_overload` now returns the matched descriptor **and the
 bound `elem`**; `scalar_result_type` gains the two reserved codes and consults `elem`. This is the
@@ -294,14 +293,12 @@ corpus lands, in [../conformance/oracle_overrides.toml](../conformance/oracle_ov
 7. **A bare untyped `NULL` or `$N` in a concrete slot takes the slot's family** —
    `array_length(xs, NULL)` is NULL and `array_length(xs, $1)` types `$1` `i64` (PostgreSQL: `int4`,
    the integer default differing as everywhere). No longer a divergence (functions.md §9.1).
-8. **Element unification adapts literals to the *first* `anyarray` argument** — the literal-adaptation
+8. **Element unification widens literals to the *first* `anyarray` argument** — the literal-adaptation
    hint (above) comes from the first array argument. The realistic shapes (`array_append(col, lit)`,
-   `array_cat(col, ARRAY[…])`, `array_cat(col, col)`, `array_cat(ARRAY[…], ARRAY[…])`) all resolve,
-   and since the builders widen (§2.1) so does an untyped `ARRAY[…]` *first* with a narrower typed
-   array second (`array_cat(ARRAY[1,2], i32[]_col)` → `i64[]`, where PG, typing the literals `int4`,
-   returns `int4[]` — the values agree). The literal adaptation itself still range-checks against
-   the first array: `array_append(i32[], 5000000000)` is `22003` where PG, typing the literal `int8`,
-   widens to `bigint[]`.
+   `array_cat(col, ARRAY[…])`, `array_cat(col, col)`, `array_cat(ARRAY[…], ARRAY[…])`) all resolve
+   with PostgreSQL's types: `array_cat(ARRAY[1,2], i32[]_col)` is `i32[]`, and
+   `array_append(i32[], 5000000000)` widens to `i64[]`. No longer a divergence (builtin-registration.md
+   §8 item 17).
 9. **`||` takes the array overloads only with a typed array operand** (AF2, §8). Text `||` has since
    landed ([string-functions.md](string-functions.md) §5): with no array operand, `'a' || 'b'` is
    `'ab'` and a bare NULL with an element (`NULL || 1`) is a NULL `text`, as in PG. `1 || 2` is
@@ -575,31 +572,22 @@ hand-written `resolve_containment` (the AF4 analogue of `resolve_concat`):
 
 1. resolve both operands with no hint;
 2. compute the element hint from the **first operand that is an array** and re-resolve the **non-NULL**
-   operands with it, so a bare `ARRAY[…]` constructor adapts to the column's element type
-   (`i32[]_col @> ARRAY[20]` lands on `i32`, exactly the §8.1 literal adaptation) — a bare untyped
-   `NULL` operand is left un-adapted (it `defer`s in the `anyarray` slot, and the result is boolean
-   regardless);
+   operands with it, so a bare `ARRAY[…]` constructor of float or text literals adapts to the
+   column's element type. Both slots are strict `anyarray` (PostgreSQL's), so an **integer or decimal
+   element takes no hint**: a bare `ARRAY[1]` is `i32[]` (types.md §6) whatever it faces, so
+   `i32[]_col @> ARRAY[20]` and `ARRAY[20] <@ i32[]_col` resolve, and `i64[]_col @> ARRAY[20]` is
+   `i64[] @> i32[]`, `42883`, as in PostgreSQL. A bare untyped `NULL` operand is left un-adapted (it
+   `defer`s in the `anyarray` slot, and the result is boolean regardless);
 3. the single `(anyarray, anyarray)` overload must unify the two element types: a **non-array** operand
    (`5 @> ARRAY[1]`) or an **element-type mismatch** (`i32[] @> text[]`) matches no overload and is
    **`42883`** — exactly PostgreSQL (*"operator does not exist: integer[] @> text[]"*).
 
-**Pin (artifact).** The adaptation is one-sided. The hint comes from the **left** operand whenever
-it is an array, and a bare `ARRAY[…]` is itself an array (of `i64` elements, for integer literals).
-So over an `i32[]` column `xs`, `xs @> ARRAY[1]`, `xs <@ ARRAY[1,2]` and `xs && ARRAY[1]` resolve
-(the literal becomes `i32[]`), while `ARRAY[1] <@ xs`, `ARRAY[1] @> xs` and `ARRAY[1] && xs` are
-**`42883`** (`i64[]` against `i32[]`). PostgreSQL types the literal `int4[]`, so it accepts all six
-over an `int4[]` column. Over a column whose element type is not `int4` (`int2[]`, `int8[]`) it
-rejects both orders with `42883`, where jed accepts the right-hand literal. Both differences come
-from the hint order, not from a choice. The less accidental rule would also adapt a bare left
-constructor when the right operand is a typed array, so that `ARRAY[1] <@ xs` resolves too.
-`expr/array_containment_literal_side.test` pins the current behavior.
-
-**Known consequence of the context-free default.** An operator types its integer literals as
-PostgreSQL does (`1 + 2` is `i32`, [builtin-registration.md](builtin-registration.md) §8 item 14),
-but a bare `ARRAY[3]` keeps the context-free `i64` default ([types.md](types.md) §6), and the hint
-reaches only literal elements, not an operator expression. So `ARRAY[3] @> ARRAY[1 + 2]` is
-`i64[] @> i32[]`, `42883`, where PostgreSQL (`int4[]` on both sides) returns TRUE; `ARRAY[3] @>
-ARRAY[1 + 2::i64]` resolves. This stands pending a decision on context-free literal typing.
+The two operand orders agree (`expr/array_containment_literal_side.test`, oracle-checked): over an
+`int4[]` column a bare integer constructor matches on either side, over `int2[]` or `int8[]` it
+matches on neither, and `ARRAY[3] @> ARRAY[1 + 2]` is `i32[] @> i32[]`, TRUE — all as in
+PostgreSQL. (Before integer literals took PostgreSQL's types, builtin-registration.md §8 item 17,
+the hint made the left operand decide and a bare constructor was `i64[]`; both divergences are
+gone.)
 
 The result is **`boolean`** independent of the bound `ELEM`, so — unlike the builders (§5 #6) — an
 all-untyped-`NULL` pair (`NULL @> NULL`) is **not** `42P18`: the result type is determinable, and the

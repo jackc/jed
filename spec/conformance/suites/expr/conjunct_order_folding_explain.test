@@ -9,7 +9,7 @@
 # requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.filter_conjunct_order, query.constant_folding, query.explain, expr.arithmetic, expr.coalesce, func.array_containment, types.array, types.i32, types.i64
 
 statement ok
-CREATE TABLE z (id i32 PRIMARY KEY, d i32, tags i64[])
+CREATE TABLE z (id i32 PRIMARY KEY, d i32, tags i32[])
 
 statement ok
 INSERT INTO z VALUES (1, 0, ARRAY[1]), (2, 5, ARRAY[2]), (3, 20, NULL), (4, NULL, ARRAY[1, 2])

@@ -304,15 +304,23 @@ function spliceLeadingGroup(
 // foldInt converts a lexed unsigned magnitude (<= 2^63) and a sign into a signed
 // i64-range bigint, throwing 22003 when the result does not fit (a bare 2^63, or the
 // not-negated 2^63). -(2^63) folds to i64's minimum (spec/design/grammar.md §4).
-function foldInt(magnitude: bigint, negate: boolean): bigint {
+// intLiteral is the literal of a lexed integer magnitude (<= 2^63) and a sign: an integer, or
+// PostgreSQL's numeric constant when it fits no i64 (a bare 2^63) — types.md §6.
+function intLiteral(magnitude: bigint, negate: boolean): Literal {
   const v = negate ? -magnitude : magnitude;
   if (v < I64_MIN || v > I64_MAX) {
-    throw engineError(
-      "numeric_value_out_of_range",
-      "value out of range: integer literal exceeds the maximum signed 64-bit value",
-    );
+    return { kind: "decimal", dec: Decimal.fromDigitsScale(negate, magnitude.toString(), 0) };
   }
-  return v;
+  return { kind: "int", int: v };
+}
+
+// negateLiteral is the literal -lit for a numeric literal (PostgreSQL's doNegate, which folds a
+// minus over a constant at any depth: `- -5`, `-(-2147483648)`): -(i64 min) is the numeric 2^63.
+// null for any other literal.
+function negateLiteral(lit: Literal): Literal | null {
+  if (lit.kind === "int") return intLiteral(lit.int < 0n ? -lit.int : lit.int, lit.int > 0n);
+  if (lit.kind === "decimal") return { kind: "decimal", dec: lit.dec.negate() };
+  return null;
 }
 
 // prefixOperatorSymbol: the spelling of an operator token usable as a prefix operator
@@ -4635,7 +4643,7 @@ class Parser {
       negate = true;
     }
     const t = this.advance();
-    if (t.kind === "int") return { kind: "int", int: foldInt(t.int!, negate) };
+    if (t.kind === "int") return intLiteral(t.int!, negate);
     if (t.kind === "decimal") {
       // A decimal literal carries the unscaled coefficient + scale; the leading unary minus
       // (if any) folds into the sign. Cap checks are at resolve.
@@ -6150,7 +6158,13 @@ class Parser {
     if (t.kind !== "int") {
       throw engineError("syntax_error", "expected an integer count");
     }
-    const v = foldInt(t.int!, negate);
+    const v = negate ? -t.int! : t.int!;
+    if (v > I64_MAX) {
+      throw engineError(
+        "numeric_value_out_of_range",
+        "value out of range: count exceeds the maximum signed 64-bit value",
+      );
+    }
     if (v < 0n) {
       throw isLimit
         ? engineError("invalid_row_count_in_limit_clause", "LIMIT must not be negative")
@@ -7104,8 +7118,7 @@ class Parser {
     // so `-N::T` is `-(N::T)` — the cast applies to the unsigned magnitude first
     // (grammar.md §37). A one-token lookahead on the token AFTER the literal.
     if (this.peek().kind === "int" && this.tokens[this.pos + 1]?.kind !== "doubleColon") {
-      const v = foldInt(this.advance().int!, true);
-      return { kind: "literal", literal: { kind: "int", int: v }, loc: minus };
+      return { kind: "literal", literal: intLiteral(this.advance().int!, true), loc: minus };
     }
     // Fold unary-minus of a decimal literal into one negative decimal literal (decimal
     // negation never overflows). Same `::` suppression.
@@ -7125,6 +7138,12 @@ class Parser {
     this.deepen();
     const operand = this.parseUnary();
     this.undeepen();
+    // A minus over a folded numeric literal folds again, as PostgreSQL's doNegate does through any
+    // depth of minus and parentheses (`- -5`, `-(-2147483648)` — types.md §6).
+    if (operand.kind === "literal") {
+      const neg = negateLiteral(operand.literal);
+      if (neg !== null) return { kind: "literal", literal: neg, loc: minus };
+    }
     return { kind: "unary", op: "neg", operand, loc: minus };
   }
 
@@ -7818,10 +7837,7 @@ class Parser {
       return { kind: "param", index: this.advance().paramIndex!, loc: primLoc };
     }
     if (t.kind === "int") {
-      // The only magnitude > i64 max the lexer admits is 2^63, which fits no signed
-      // integer type unless negated (handled by the unary-minus fold).
-      const v = foldInt(this.advance().int!, false);
-      return { kind: "literal", literal: { kind: "int", int: v }, loc: primLoc };
+      return { kind: "literal", literal: intLiteral(this.advance().int!, false), loc: primLoc };
     }
     if (t.kind === "decimal") {
       this.advance();

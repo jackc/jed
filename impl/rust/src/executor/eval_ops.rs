@@ -1392,6 +1392,28 @@ pub(crate) fn require_assignable(ty: &ResolvedType, col_ty: ScalarType, col: &st
     }
 }
 
+/// Narrow an integer constant assigned to a narrower integer column when the statement is resolved
+/// (types.md §6): PostgreSQL's assignment cast of a constant, folded when the statement is planned,
+/// so a value that does not fit is 22003 even when no row is stored. Any other value is unchanged;
+/// the store coerces it per row.
+pub(crate) fn narrow_assigned_const(
+    node: RExpr,
+    ty: ResolvedType,
+    target: ScalarType,
+    e: &Expr,
+) -> Result<(RExpr, ResolvedType)> {
+    if let (RExpr::ConstInt(v), ResolvedType::Int(t)) = (&node, &ty)
+        && target.is_integer()
+        && target.rank() < t.rank()
+    {
+        if !target.in_range(*v) {
+            return Err(overflow(target).with_position(e.location().0));
+        }
+        return Ok((node, ResolvedType::Int(target)));
+    }
+    Ok((node, ty))
+}
+
 /// Resolve a scalar column's UPDATE / ON CONFLICT DO UPDATE value against the column's type and
 /// apply the assignability gate. A bare string literal assigned to a float column adapts through
 /// float's input parse at resolve (float.md §4) — the same adaptation INSERT VALUES applies at
@@ -1410,6 +1432,7 @@ pub(crate) fn resolve_scalar_assign(
         return Ok(node);
     }
     let (source, ty) = resolve(scope, e, Some(target), &mut AggCtx::Forbidden, params)?;
+    let (source, ty) = narrow_assigned_const(source, ty, target, e)?;
     // A host value stores through a registered assignment or implicit cast (host-types.md §5.2).
     let (mut source, ty) = host_assign_to_scalar(scope, source, ty, target, Some(params));
     require_assignable(&ty, target, col).map_err(|err| err.with_position(e.location().0))?;
@@ -2106,7 +2129,7 @@ fn resolve_container_assign_with(
     {
         return Err(record_cast_error(&r.name, "").with_position(e.location().0));
     }
-    if ty != col_rt {
+    if !container_assignable(&ty, &col_rt) {
         // A registered assignment or implicit cast converts the value (host-types.md §5.2), as a
         // database's catalog cast does (builtin-registration.md D12b).
         match host_assign_cast(scope, node, &ty, &col_rt) {
@@ -2114,7 +2137,7 @@ fn resolve_container_assign_with(
             Err(n) => node = n,
         }
     }
-    if matches!(col_rt, ResolvedType::Host(_)) && ty != col_rt {
+    if matches!(col_rt, ResolvedType::Host(_)) && !container_assignable(&ty, &col_rt) {
         match kind {
             AssignKind::Update => {
                 return Err(assignment_error(format!(
@@ -2133,9 +2156,7 @@ fn resolve_container_assign_with(
             AssignKind::Insert => {}
         }
     }
-    // Ranges/arrays compare equal only over equal element types (ResolvedType's derived Eq compares
-    // the boxed element), matching the comparison rule (ranges.md §6 / array.md §5).
-    if ty != col_rt {
+    if !container_assignable(&ty, &col_rt) {
         return Err(assignment_error(format!(
             "column {} is of type {} but expression is of type {}",
             col_name,
@@ -2145,6 +2166,36 @@ fn resolve_container_assign_with(
         .with_position(e.location().0));
     }
     Ok(node)
+}
+
+/// Whether a resolved RHS type is assignable to a range/array/composite column type. Ranges require
+/// the SAME element type (i32range ⇍ i64range — no implicit cross-element range conversion,
+/// matching the comparison rule, ranges.md §6; ResolvedType's derived Eq compares the boxed
+/// element); an array of a numeric element assigns when its element does (`assignable_to` —
+/// PostgreSQL's array coercion, element by element: i32[] into i64[], i64[] into i32[] with 22003
+/// per element, f64[] into f32[]; array.md §5), and any other array requires an equal element
+/// type; a composite requires the same named composite (composite.md §12).
+pub(crate) fn container_assignable(rhs: &ResolvedType, col: &ResolvedType) -> bool {
+    if rhs == col {
+        return true;
+    }
+    match (rhs, col) {
+        (ResolvedType::Array(r), ResolvedType::Array(c))
+            if is_numeric_rt(r) && is_numeric_rt(c) =>
+        {
+            resolved_to_scalar(c).is_some_and(|ce| r.assignable_to(ce))
+        }
+        _ => false,
+    }
+}
+
+/// An integer, decimal or float resolved type: the array elements whose arrays assign element by
+/// element ([`container_assignable`]).
+fn is_numeric_rt(t: &ResolvedType) -> bool {
+    matches!(
+        t,
+        ResolvedType::Int(_) | ResolvedType::Decimal | ResolvedType::Float(_)
+    )
 }
 
 pub(crate) fn coerce_string_to_range_expr(

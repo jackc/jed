@@ -742,7 +742,6 @@ Recorded divergences from PostgreSQL (CLAUDE.md §1):
 | `CREATE OR REPLACE VIEW` whose appended column would capture or make ambiguous a dependent view's reference is `0A000` | text binds by name (§8) |
 | `CREATE OR REPLACE VIEW` of a view that would read itself, directly or through other views, is `42P17`; PG accepts it and fails every use with `42P17` | the catalog stays acyclic, so open can check it (§3) |
 | `CREATE OR REPLACE VIEW` accepts an unbounded `varchar` column in place of a `text` one (and the reverse); PG refuses (`42P16`) | jed's `varchar` is `text` with an optional length typmod ([types.md](types.md)), so the two are one type |
-| A bare integer literal cannot replace an `i32` view column (`0 AS d`); PG accepts it | a projected integer literal is `i64` in jed ([types.md](types.md) §6) |
 | `CREATE OR REPLACE VIEW` compares collation names: a column of the default collation replaced by the same collation named explicitly is accepted; PG refuses (`default` and `"C"` are different collation objects there) | jed has no separate default-collation object |
 | `ALTER VIEW t RENAME COLUMN …` on a table is `42809`; PG renames the table's column | `ALTER VIEW` names views only, as its `RENAME TO` already does in PG |
 | `ALTER VIEW … OWNER TO` / `SET SCHEMA` are `0A000` | jed has no owners or schemas |
