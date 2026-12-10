@@ -12,7 +12,7 @@ import (
 
 // Function- and operator-call overload resolution (spec/design/extensibility.md §5). This file holds
 // the resolver half of the function/operator catalog: overload lookup and argument-family matching
-// (argFamily/familyMatches/lookupScalarOverload/scalarFuncID), polymorphic array-function resolution
+// (argFamily/familyMatches/lookupScalarOverload), polymorphic array-function resolution
 // (matchPoly/polyResultType), and the per-family resolve* entry points — scalar, variadic, array,
 // range (ctor/op/setop), regex, JSON access/contains/has-key/concat/delete and the SQL/JSON functions,
 // concat, make_interval/make_timestamp, and set operators. The catalog data itself is generated
@@ -24,10 +24,11 @@ import (
 // re-encoding the name set in hand-written switches (the old known-name gate + result-type
 // match + name→variant match), it consults the registry's reserved tier of catalog rows (Operators
 // rows with Kind=="function", and Aggregates) through the lookups below, keyed by (name,
-// arg_families). The per-row KERNEL is still reached by id (scalarFunc / aggPlan) and
-// hand-written per core — §5 forbids codegenning the kernels. The only function-specific
-// hand-written data are scalarFuncID + aggregatePlan; TestRegistryCoversCatalog proves them
-// total over the catalog. Host-registered functions would extend these lookups.
+// arg_families). A scalar function row's KERNEL is the engine kernel kernels.toml names for it (its
+// builtin entries, bound by name in engine_kernel.go, builtin-registration.md §7 step 6c item 1); an
+// aggregate's is still reached by id (aggPlan, aggregatePlan). The kernels are hand-written per core
+// — §5 forbids codegenning them. TestRegistryCoversCatalog proves the bindings total over the
+// catalog.
 
 // argFamily is the family a resolved type satisfies, for matching a catalog arg_families slot.
 // "" for NULL: an untyped NULL matches no *concrete* family (so abs(NULL)/sum(NULL) find no
@@ -354,277 +355,6 @@ func familyParamType(family string) (scalarType, bool) {
 		return scalarJsonPath, true
 	}
 	return 0, false
-}
-
-// scalarFuncID is the kernel id for scalar function name over its argument types — the per-core
-// hand-written half of the registry (§5: the kernel is reached by id, never codegenned). abs and
-// round split by operand family (the Go core has distinct int/decimal vs float kernels); the rest
-// depend only on the name. Total over the catalog's function names (TestRegistryCoversCatalog).
-func scalarFuncID(name string, tys []resolvedType) scalarFunc {
-	floatArg := len(tys) >= 1 && isFloatKind(tys[0].kind)
-	switch name {
-	case "abs":
-		if floatArg {
-			return sfFloatAbs
-		}
-		return sfAbs
-	case "round":
-		if floatArg {
-			return sfFloatRound
-		}
-		return sfRound
-	case "ceil", "ceiling":
-		// `ceiling` is PG's alias of `ceil` — same kernel.
-		return sfCeil
-	case "floor":
-		return sfFloor
-	case "trunc":
-		return sfTrunc
-	case "sqrt":
-		return sfSqrt
-	case "exp":
-		return sfExp
-	case "ln":
-		return sfLn
-	case "log10":
-		return sfLog10
-	case "log":
-		// `log` is decimal-only (1-arg base-10 / 2-arg arbitrary-base); `log10` keeps its own id.
-		return sfLog
-	case "pow", "power":
-		// `power` is PG's name for `pow` (the documented name gap) — same kernel.
-		return sfPow
-	case "sin":
-		return sfSin
-	case "cos":
-		return sfCos
-	case "tan":
-		return sfTan
-	case "cbrt":
-		return sfCbrt
-	case "pi":
-		return sfPi
-	case "radians":
-		return sfRadians
-	case "degrees":
-		return sfDegrees
-	case "asin":
-		return sfAsin
-	case "acos":
-		return sfAcos
-	case "atan":
-		return sfAtan
-	case "atan2":
-		return sfAtan2
-	case "cot":
-		return sfCot
-	case "sinh":
-		return sfSinh
-	case "cosh":
-		return sfCosh
-	case "tanh":
-		return sfTanh
-	case "asinh":
-		return sfAsinh
-	case "acosh":
-		return sfAcosh
-	case "atanh":
-		return sfAtanh
-	case "sign":
-		return sfSign
-	case "factorial":
-		return sfFactorial
-	case "scale":
-		return sfScale
-	case "min_scale":
-		return sfMinScale
-	case "trim_scale":
-		return sfTrimScale
-	case "make_interval":
-		return sfMakeInterval
-	// make_timestamp / make_timestamptz / make_date resolve on their own named/un-defaulted path
-	// (§11), like make_interval; the name→kernel mapping is kept for the registry-coverage invariant.
-	case "make_timestamp":
-		return sfMakeTimestamp
-	case "make_timestamptz":
-		return sfMakeTimestamptz
-	case "make_date":
-		return sfMakeDate
-	case "make_time":
-		return sfMakeTime
-	case "localtime":
-		return sfLocalTime
-	case "localtimestamp":
-		return sfLocalTimestamp
-	case "current_date":
-		return sfCurrentDate
-	case "date_part":
-		return sfDatePart
-	// interval normalizers (interval.md §5.1).
-	case "justify_hours":
-		return sfJustifyHours
-	case "justify_days":
-		return sfJustifyDays
-	case "justify_interval":
-		return sfJustifyInterval
-	case "age":
-		return sfAge
-	// uuid extractors + generators (functions.md §12, entropy.md §3). The generators are volatile
-	// (drawn from the entropy seam at eval); the kernel id is still the name.
-	case "uuid_extract_version":
-		return sfUuidExtractVersion
-	case "uuid_extract_timestamp":
-		return sfUuidExtractTimestamp
-	case "uuidv4", "gen_random_uuid": // gen_random_uuid is PostgreSQL's older name (entropy.md §3)
-		return sfUuidv4
-	case "uuidv7":
-		return sfUuidv7
-	case "now":
-		return sfNow
-	case "clock_timestamp":
-		return sfClockTimestamp
-	// Sequence value functions (sequences.md §4). nextval/setval MUTATE (write path); all but
-	// lastval resolve their text argument to a catalog sequence at eval.
-	case "nextval":
-		return sfNextval
-	case "currval":
-		return sfCurrval
-	case "setval":
-		return sfSetval
-	case "lastval":
-		return sfLastval
-	// Session-variable read (spec/design/session.md §6.1): reads the session's variable map.
-	case "current_setting":
-		return sfCurrentSetting
-	// json/jsonb processing functions (B1, json-sql-functions.md §2).
-	case "jsonb_typeof":
-		return sfJsonbTypeof
-	case "json_typeof":
-		return sfJsonTypeof
-	case "jsonb_array_length":
-		return sfJsonbArrayLength
-	case "json_array_length":
-		return sfJsonArrayLength
-	case "jsonb_strip_nulls":
-		return sfJsonbStripNulls
-	case "json_strip_nulls":
-		return sfJsonStripNulls
-	case "jsonb_pretty":
-		return sfJsonbPretty
-	case "json_serialize":
-		return sfJsonSerialize
-	// string / text functions (string-functions.md). char_length/character_length are
-	// SQL-standard aliases of length (same code-point-count kernel).
-	case "length", "char_length", "character_length":
-		return sfLength
-	case "octet_length":
-		return sfOctetLength
-	case "bit_length":
-		return sfBitLength
-	case "substr", "substring":
-		return sfSubstr
-	case "left":
-		return sfLeft
-	case "right":
-		return sfRight
-	case "lpad":
-		return sfLpad
-	case "rpad":
-		return sfRpad
-	case "btrim":
-		return sfBtrim
-	case "ltrim":
-		return sfLtrim
-	case "rtrim":
-		return sfRtrim
-	case "replace":
-		return sfReplace
-	case "translate":
-		return sfTranslate
-	case "repeat":
-		return sfRepeat
-	case "reverse":
-		return sfReverse
-	case "strpos", "position":
-		return sfStrpos
-	case "split_part":
-		return sfSplitPart
-	case "starts_with":
-		return sfStartsWith
-	case "ascii":
-		return sfAscii
-	case "chr":
-		return sfChr
-	case "initcap":
-		return sfInitcap
-	case "to_hex":
-		return sfToHex
-	case "encode":
-		return sfEncode
-	case "decode":
-		return sfDecode
-	case "get_byte":
-		return sfGetByte
-	case "set_byte":
-		return sfSetByte
-	case "get_bit":
-		return sfGetBit
-	case "set_bit":
-		return sfSetBit
-	case "md5":
-		return sfMd5
-	case "to_char":
-		switch tys[0].kind {
-		case rtTimestamp:
-			return sfToCharTimestamp
-		case rtTimestamptz:
-			return sfToCharTimestamptz
-		case rtInterval:
-			return sfToCharInterval
-		case rtDecimal:
-			return sfToCharDecimal
-		case rtFloat32:
-			return sfToCharFloat4
-		case rtFloat64:
-			return sfToCharFloat8
-		}
-		// PostgreSQL has int4 and int8 overloads (a smallint widens to int4); they differ in EEEE.
-		if tys[0].intTy == scalarInt64 {
-			return sfToCharInt8
-		}
-		return sfToCharInt4
-	case "to_timestamp":
-		if len(tys) == 1 {
-			return sfToTimestampEpoch
-		}
-		return sfToTimestamp
-	case "to_date":
-		return sfToDate
-	case "to_number":
-		return sfToNumber
-	case "sha224":
-		return sfSha224
-	case "sha256":
-		return sfSha256
-	case "sha384":
-		return sfSha384
-	case "sha512":
-		return sfSha512
-	case "overlay":
-		return sfOverlay
-	case "quote_literal":
-		return sfQuoteLiteral
-	case "quote_ident":
-		return sfQuoteIdent
-	case "quote_nullable":
-		return sfQuoteNullable
-	case "like_escape":
-		return sfLikeEscape
-	case "similar_to_escape":
-		return sfSimilarToEscape
-	default:
-		panic("scalarFuncID: " + name + " is not a catalog function")
-	}
 }
 
 // scalarResultType is the result ScalarType of a scalar function from its catalog result code
@@ -4949,28 +4679,21 @@ func adoptScalarOverload(s *scope, fc *funcCallExpr, desc *operatorDesc, rargs [
 			tys[i] = resolvedTypeOf(st)
 		}
 	}
-	// The regex overload substring(text, text) (regex.md §8e) runs on the reRegexFunc node, which owns
-	// pattern precompilation and the regex cost units.
-	if name == "substring" && len(desc.ArgFamilies) == 2 && desc.ArgFamilies[1] == "text" {
-		return regexFuncNode(s, rxSubstring, -1, rargs, params)
-	}
-	// The SIMILAR overload substring(text, text, text) (regex.md §8f.3), on the same node.
-	if name == "substring" && len(desc.ArgFamilies) == 3 && desc.ArgFamilies[1] == "text" {
-		return regexFuncNode(s, rxSimilarSubstring, -1, rargs, params)
+	// The row's arm is its engine kernel at these argument types (kernels.toml builtin,
+	// builtin-registration.md §7 step 6c item 1), bound as a registration naming it would be.
+	rk := desc.kernelAt(tys)
+	if rk == nil {
+		panic("BUG: catalog function " + name + " has no engine kernel at its argument types")
 	}
 	epoch := name == "date_part" && len(rargs) > 0 && rargs[0].kind == reConstText && strings.EqualFold(rargs[0].cText, "epoch")
 	params.nonimmutable = params.nonimmutable || (desc.Volatility != "immutable" && !epoch)
 	params.attemptUnsafe = params.attemptUnsafe || desc.Volatility == "volatile"
-	fn := scalarFuncID(name, tys)
 	result := scalarResultType(desc.Result, tys)
-	// A float function that computes at f64 takes its f32 arguments through the implicit f32 → f64
-	// cast (float.md §2, cost.md "Mixed-width floats"); abs keeps its operand's width.
-	if fn != sfFloatAbs && result == scalarFloat64 {
-		for i := range rargs {
-			rargs[i] = widenFloatToF64(rargs[i], tys[i])
-		}
+	node, err := rk.bind(kernelCall{k: rk.kernel, args: rargs, tys: tys, result: result, s: s, params: params})
+	if err != nil {
+		return nil, resolvedType{}, err
 	}
-	return &rExpr{kind: reScalarFunc, sfunc: fn, sargs: rargs, result: result, immutableCall: desc.Volatility == "immutable", volatileCall: desc.Volatility == "volatile"}, resolvedTypeOf(result), nil
+	return node, resolvedTypeOf(result), nil
 }
 
 // fixedSlotMatches reports whether a VARIADIC function's FIXED parameter (concat_ws's separator,

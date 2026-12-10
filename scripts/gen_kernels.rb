@@ -86,6 +86,10 @@ def kernels
       byte_unit: k["result_byte_cost"] || "",
       byte_cost: k["result_byte_cost"] ? unit.(k["result_byte_cost"]) : 0,
       keeps_inputs: k.fetch("keeps_inputs", false),
+      host: k.fetch("host", true),
+      # The catalog rows the kernel implements: { name, args } (exact types) or { name, families }
+      # (a whole row by its argument families); exactly one of args / families is non-nil.
+      builtin: k.fetch("builtin").map { |b| { name: b.fetch("name"), args: b["args"], families: b["families"] } },
     }
   end
 end
@@ -151,6 +155,11 @@ end
 
 def go_volatility(v) = "Volatility#{pascal(v)}"
 
+def go_builtin(b)
+  list = b[:families] || b[:args]
+  "{name: \"#{b[:name]}\", types: []string{#{str_list(list)}}, families: #{!b[:families].nil?}}"
+end
+
 def go_codec_rows
   codecs.map do |c|
     "\t{name: \"#{c[:name]}\", builtin: \"#{c[:type]}\", class: layout#{pascal(c[:class])}, param: #{c[:param]}, " \
@@ -182,6 +191,8 @@ def go_file
       "\t\tresultByteUnit:    \"#{k[:byte_unit]}\",",
       "\t\tresultByteCost:    #{k[:byte_cost]},",
       "\t\tkeepsInputs:       #{k[:keeps_inputs]},",
+      "\t\thost:              #{k[:host]},",
+      "\t\tbuiltin:           []engineKernelBuiltin{#{k[:builtin].map { |b| go_builtin(b) }.join(', ')}},",
       "\t},",
     ].join("\n")
   end.join("\n")
@@ -218,6 +229,20 @@ def go_file
     	resultByteCost int64
     	// keepsInputs: as an aggregate's transition, the state retains the row's arguments.
     	keepsInputs bool
+    	// host: a registration may name the kernel (kernels.toml host); an unoffered kernel binds only
+    	// the catalog rows it implements.
+    	host bool
+    	// builtin is the catalog rows the kernel implements, in kernels.toml order.
+    	builtin []engineKernelBuiltin
+    }
+
+    // engineKernelBuiltin is one catalog row an engine kernel implements (kernels.toml builtin): the
+    // row named name at the argument types types, or, when families, the whole row whose argument
+    // families are types.
+    type engineKernelBuiltin struct {
+    	name     string
+    	types    []string
+    	families bool
     }
 
     // engineKernelRows is every engine kernel, in kernels.toml order.
@@ -272,6 +297,24 @@ def rust_slot(s, indent)
    "#{pad}}"].join("\n")
 end
 
+def rust_builtin_lit(b, indent)
+  pad = " " * indent
+  list = b[:families] || b[:args]
+  ["EngineKernelBuiltin {",
+   "#{pad}    name: \"#{b[:name]}\",",
+   "#{pad}    types: &[#{str_list(list)}],",
+   "#{pad}    families: #{!b[:families].nil?},",
+   "#{pad}}"].join("\n")
+end
+
+# rust_builtin is a kernel's builtin list as rustfmt prints it.
+def rust_builtin(list)
+  return "        builtin: &[]," if list.empty?
+  return "        builtin: &[#{rust_builtin_lit(list[0], 8)}]," if list.length == 1
+
+  (["        builtin: &["] + list.map { |b| "            #{rust_builtin_lit(b, 12)}," } + ["        ],"]).join("\n")
+end
+
 def rust_codec_rows
   codecs.map do |c|
     ["    EngineCodecRow {",
@@ -308,7 +351,9 @@ end
 def rust_file
   rows = kernels.map do |k|
     lines = ["    EngineKernelRow {", "        name: \"#{k[:name]}\","]
-    if k[:args].length == 1
+    if k[:args].empty?
+      lines << "        args: &[],"
+    elsif k[:args].length == 1
       # rustfmt hugs a lone struct literal in its slice.
       lines << "        args: &[#{rust_slot(k[:args][0], 8)}],"
     else
@@ -328,6 +373,8 @@ def rust_file
       "        result_byte_unit: \"#{k[:byte_unit]}\",",
       "        result_byte_cost: #{k[:byte_cost]},",
       "        keeps_inputs: #{k[:keeps_inputs]},",
+      "        host: #{k[:host]},",
+      rust_builtin(k[:builtin]),
       "    },",
     ]
     lines.join("\n")
@@ -367,6 +414,24 @@ def rust_file
         pub result_byte_cost: i64,
         /// As an aggregate's transition, the state retains the row's arguments.
         pub keeps_inputs: bool,
+        /// A registration may name the kernel (kernels.toml `host`); an unoffered kernel binds only
+        /// the catalog rows it implements.
+        #[allow(dead_code)] // read once the core binds the catalog rows by kernel (step 6c)
+        pub host: bool,
+        /// The catalog rows the kernel implements, in kernels.toml order.
+        #[allow(dead_code)] // read once the core binds the catalog rows by kernel (step 6c)
+        pub builtin: &'static [EngineKernelBuiltin],
+    }
+
+    /// One catalog row an engine kernel implements (kernels.toml `builtin`): the row named `name` at
+    /// the argument types `types`, or, when `families`, the whole row whose argument families are
+    /// `types`.
+    #[allow(dead_code)] // read once the core binds the catalog rows by kernel (step 6c)
+    #[derive(Clone, Copy, Debug)]
+    pub struct EngineKernelBuiltin {
+        pub name: &'static str,
+        pub types: &'static [&'static str],
+        pub families: bool,
     }
 
     /// Every engine kernel, in kernels.toml order.
@@ -418,6 +483,19 @@ def ts_slot(s)
   "{ classes: [#{str_list(s[:classes])}], builtins: [#{str_list(s[:builtins])}] }"
 end
 
+def ts_builtin_lit(b)
+  list = b[:families] || b[:args]
+  "{ name: \"#{b[:name]}\", types: [#{str_list(list)}], families: #{!b[:families].nil?} }"
+end
+
+# ts_builtin is a kernel's builtin list as biome prints it: one line for a single entry that fits.
+def ts_builtin(list)
+  one = "    builtin: [#{list.map { |b| ts_builtin_lit(b) }.join(', ')}],"
+  return one if list.length <= 1 && one.length <= 100
+
+  (["    builtin: ["] + list.map { |b| "      #{ts_builtin_lit(b)}," } + ["    ],"]).join("\n")
+end
+
 def ts_codec_rows
   codecs.map do |c|
     ["  {",
@@ -451,7 +529,7 @@ def ts_file
     lines = ["  {", "    name: \"#{k[:name]}\","]
     # One line for a single slot, as biome prints it (an array of several objects breaks).
     one = "    args: [#{k[:args].map { |a| ts_slot(a) }.join(', ')}],"
-    if k[:args].length == 1 && one.length <= 100
+    if k[:args].length <= 1 && one.length <= 100
       lines << one
     else
       lines << "    args: ["
@@ -470,6 +548,8 @@ def ts_file
       "    resultByteUnit: \"#{k[:byte_unit]}\",",
       "    resultByteCost: #{k[:byte_cost]},",
       "    keepsInputs: #{k[:keeps_inputs]},",
+      "    host: #{k[:host]},",
+      ts_builtin(k[:builtin]),
       "  },",
     ]
     lines.join("\n")
@@ -506,6 +586,19 @@ def ts_file
       readonly resultByteCost: number;
       // As an aggregate's transition, the state retains the row's arguments.
       readonly keepsInputs: boolean;
+      // A registration may name the kernel (kernels.toml host); an unoffered kernel binds only the
+      // catalog rows it implements.
+      readonly host: boolean;
+      // The catalog rows the kernel implements, in kernels.toml order.
+      readonly builtin: readonly EngineKernelBuiltin[];
+    }
+
+    // One catalog row an engine kernel implements (kernels.toml builtin): the row named name at the
+    // argument types types, or, when families, the whole row whose argument families are types.
+    export interface EngineKernelBuiltin {
+      readonly name: string;
+      readonly types: readonly string[];
+      readonly families: boolean;
     }
 
     // Every engine kernel, in kernels.toml order.

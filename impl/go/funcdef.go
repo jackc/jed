@@ -348,11 +348,11 @@ type funcKernel struct {
 	host   *kernelEntry
 }
 
-// lookupKernel finds kernel name: an unqualified name is jed's (kernels.toml), a qualified one a
-// host's (RegisterKernel).
+// lookupKernel finds kernel name: an unqualified name is jed's (kernels.toml, a kernel offered to a
+// registration), a qualified one a host's (RegisterKernel).
 func lookupKernel(reg *hostRegistry, name string) funcKernel {
 	if kernelComponent(name) == "" {
-		if k, ok := engineKernelNamed(name); ok {
+		if k, ok := engineKernelNamed(name); ok && k.host {
 			return funcKernel{engine: k}
 		}
 		return funcKernel{}

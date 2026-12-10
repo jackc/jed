@@ -1075,7 +1075,8 @@ check 26). Each kernel has a public name, a contract and facts:
 | `volatility`, `strict`, `traps`, `preserves_equality`, `errors` | the kernel's facts, a registration's defaults |
 | `keeps_inputs` | optional (default false): as an aggregate's transition, the state the kernel returns retains the row's arguments, so a `CREATE AGGREGATE` over it charges them to query memory ([builtin-registration.md](builtin-registration.md) §3.4 item 3); `text_concat` declares it |
 | `cost`, `result_byte_cost` | what one call charges (a schedule unit), and per byte of a result it builds |
-| `builtin` | the built-in signature(s) the kernel computes, for the cross-check |
+| `builtin` | the built-in signature(s) the kernel computes, for the cross-check: `{ name, args }` for one exact signature, or `{ name, families }` for a whole catalog row; a catalog row's engine arm is the kernel naming it (verify.rb check 28, [builtin-registration.md](builtin-registration.md) §7 step 6c item 1) |
+| `host` | optional (default true): whether a registration may name the kernel. `false` (a catalog row's kernel not yet offered, until its rows register through the public path) leaves it out of `EngineKernels()`, and a host function, cast or `CREATE FUNCTION … LANGUAGE internal` naming it is `0A000` (*… engine kernel decimal_sqrt is not offered to a registration*), as for a codec a type does not offer (host-types.md §2) |
 
 The first kernels are the integer arithmetic per width — `int16_*`, `int32_*`, `int64_*` for `add`,
 `sub`, `mul`, `div`, `mod`, `neg`, `abs` — and the text functions `text_lower`, `text_upper`,
@@ -1133,7 +1134,7 @@ resolves it by name), and an expression index matches only the same function's c
 are the built-in node's, since they are the kernel's. A generation
 expression calling one is `0A000`, as for any host function.
 
-**Enumeration.** `jed.EngineKernels() []EngineKernelInfo` lists every kernel in catalog order — its
+**Enumeration.** `jed.EngineKernels() []EngineKernelInfo` lists every offered kernel in catalog order — its
 name, argument and result slots (`EngineKernelSlot{Classes, Types}`), volatility, strictness, traps
 and the SQLSTATEs it may raise, preserves-equality, and its cost and result byte cost in units.
 

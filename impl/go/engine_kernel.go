@@ -63,18 +63,21 @@ type EngineKernelInfo struct {
 // contracts and facts are jed's public API: a name, once listed, is renamed or retired only as a
 // compatibility change. The result is a fresh copy.
 func EngineKernels() []EngineKernelInfo {
-	out := make([]EngineKernelInfo, len(engineKernelRows))
+	var out []EngineKernelInfo
 	for i := range engineKernelRows {
 		k := &engineKernelRows[i]
+		if !k.host {
+			continue
+		}
 		args := make([]EngineKernelSlot, len(k.args))
 		for j, s := range k.args {
 			args[j] = s.info()
 		}
-		out[i] = EngineKernelInfo{
+		out = append(out, EngineKernelInfo{
 			Name: k.name, Args: args, Result: k.result.info(), Volatility: k.volatility, Strict: k.strict,
 			Traps: k.traps, Errors: append([]string(nil), k.errors...), PreservesEquality: k.preservesEquality, KeepsInputs: k.keepsInputs,
 			Cost: k.cost, ResultByteCost: k.resultByteCost,
-		}
+		})
 	}
 	return out
 }
@@ -119,7 +122,14 @@ func (s engineKernelSlot) admits(t hostSigType) bool {
 	return false
 }
 
-// engineKernelNamed is the kernel catalog row named name.
+// notOffered is the 0A000 for a registration naming engine kernel k, which kernels.toml does not yet
+// offer to a registration (host = false: a catalog row's kernel, bound only by its rows until they
+// register through the public path, builtin-registration.md §7 step 6c item 1).
+func (k *engineKernelRow) notOffered(what string) error {
+	return newError(FeatureNotSupported, fmt.Sprintf("%s: engine kernel %s is not offered to a registration", what, k.name))
+}
+
+// engineKernelNamed is the kernel catalog row named name, offered to a registration or not.
 func engineKernelNamed(name string) (*engineKernelRow, bool) {
 	for i := range engineKernelRows {
 		if engineKernelRows[i].name == name {
@@ -129,40 +139,148 @@ func engineKernelNamed(name string) (*engineKernelRow, bool) {
 	return nil, false
 }
 
-// kernelBinder builds the built-in node that runs a kernel over the resolved arguments; carrier is
-// the integer scalar the result is computed and range-checked at (an integer kernel's class), and
-// is unused by a kernel whose result is a built-in type of its own.
-type kernelBinder func(args []*rExpr, carrier scalarType) *rExpr
+// kernelCall is the call a kernel binder builds its node for.
+type kernelCall struct {
+	// k is the kernel bound.
+	k *engineKernelRow
+	// args are the resolved arguments, tys their types (nil for a registration's call, whose
+	// arguments are already its slots' types).
+	args []*rExpr
+	tys  []resolvedType
+	// result is the call's result type: the integer scalar an integer kernel computes and
+	// range-checks at (its class's carrier), a catalog row's result type, or scalarNone for a
+	// registration whose result is a built-in type the kernel fixes itself.
+	result scalarType
+	// s and params are the statement's resolution context, for a kernel whose node is built at
+	// resolve (a regular expression compiled once); nil off a catalog row's call.
+	s      *scope
+	params *paramTypes
+}
+
+// kernelBinder builds the built-in node that runs a kernel over a call's resolved arguments. Only a
+// kernel no registration may name (kernels.toml host = false) may fail.
+type kernelBinder func(c kernelCall) (*rExpr, error)
+
+// sfKernel binds a kernel evaluated by a reScalarFunc arm: sf over the arguments, at result when
+// the kernel fixes its result type, else at the call's. A kernel computing at f64 takes an f32
+// argument through the implicit f32 → f64 cast (float.md §2, cost.md "Mixed-width floats"); abs
+// keeps its operand's width.
+func sfKernel(sf scalarFunc, result scalarType) kernelBinder {
+	return func(c kernelCall) (*rExpr, error) {
+		res := result
+		if res == scalarNone {
+			res = c.result
+		}
+		if sf != sfFloatAbs && res == scalarFloat64 && c.tys != nil {
+			for i := range c.args {
+				c.args[i] = widenFloatToF64(c.args[i], c.tys[i])
+			}
+		}
+		vol := c.k.volatility
+		return &rExpr{
+			kind: reScalarFunc, sfunc: sf, sargs: c.args, result: res,
+			immutableCall: vol == VolatilityImmutable, volatileCall: vol == VolatilityVolatile,
+		}, nil
+	}
+}
+
+// rowScalarKernels are the kernels of the catalog's scalar function rows each evaluated by one
+// reScalarFunc arm (kernels.toml's row kernels, builtin-registration.md §7 step 6c item 1 (a)), with
+// the arm each runs.
+var rowScalarKernels = map[string]scalarFunc{
+	// decimal
+	"decimal_abs": sfAbs, "decimal_round": sfRound, "decimal_round_to": sfRound, "decimal_ceil": sfCeil,
+	"decimal_floor": sfFloor, "decimal_trunc": sfTrunc, "decimal_trunc_to": sfTrunc, "decimal_sqrt": sfSqrt,
+	"decimal_exp": sfExp, "decimal_ln": sfLn, "decimal_log": sfLog, "decimal_log10": sfLog10,
+	"decimal_log_base": sfLog, "decimal_power": sfPow, "decimal_sign": sfSign, "decimal_scale": sfScale,
+	"decimal_min_scale": sfMinScale, "decimal_trim_scale": sfTrimScale, "integer_factorial": sfFactorial,
+	// float
+	"float_abs": sfFloatAbs, "float_ceil": sfCeil, "float_floor": sfFloor, "float_trunc": sfTrunc,
+	"float_round": sfFloatRound, "float_round_to": sfFloatRound, "float_sqrt": sfSqrt, "float_exp": sfExp,
+	"float_ln": sfLn, "float_log10": sfLog10, "float_sin": sfSin, "float_cos": sfCos, "float_tan": sfTan,
+	"float_cbrt": sfCbrt, "float_radians": sfRadians, "float_degrees": sfDegrees, "float_asin": sfAsin,
+	"float_acos": sfAcos, "float_atan": sfAtan, "float_cot": sfCot, "float_sinh": sfSinh, "float_cosh": sfCosh,
+	"float_tanh": sfTanh, "float_asinh": sfAsinh, "float_acosh": sfAcosh, "float_atanh": sfAtanh,
+	"float_sign": sfSign, "float_power": sfPow, "float_atan2": sfAtan2, "float_pi": sfPi,
+	// datetime
+	"interval_justify_hours": sfJustifyHours, "interval_justify_days": sfJustifyDays,
+	"interval_justify": sfJustifyInterval, "timestamp_age": sfAge, "timestamptz_age": sfAge,
+	"timestamp_age_today": sfAge, "timestamptz_age_today": sfAge, "date_current": sfCurrentDate,
+	"time_local": sfLocalTime, "timestamp_local": sfLocalTimestamp, "timestamptz_now": sfNow,
+	"timestamptz_clock": sfClockTimestamp, "date_part": sfDatePart, "timestamp_part": sfDatePart,
+	"timestamptz_part": sfDatePart, "interval_part": sfDatePart, "time_part": sfDatePart,
+	"timestamp_to_char": sfToCharTimestamp, "timestamptz_to_char": sfToCharTimestamptz,
+	"interval_to_char": sfToCharInterval, "int32_to_char": sfToCharInt4, "int64_to_char": sfToCharInt8,
+	"decimal_to_char": sfToCharDecimal, "float32_to_char": sfToCharFloat4, "float64_to_char": sfToCharFloat8,
+	"text_to_timestamp": sfToTimestamp, "text_to_date": sfToDate, "text_to_number": sfToNumber,
+	"float_to_timestamp": sfToTimestampEpoch,
+	// uuid
+	"uuid_extract_version": sfUuidExtractVersion, "uuid_extract_timestamp": sfUuidExtractTimestamp,
+	"uuid_v4": sfUuidv4, "uuid_v7": sfUuidv7, "uuid_v7_shifted": sfUuidv7,
+	// sequences and session
+	"sequence_nextval": sfNextval, "sequence_currval": sfCurrval, "sequence_setval": sfSetval,
+	"sequence_setval_called": sfSetval, "sequence_lastval": sfLastval,
+	"session_current_setting": sfCurrentSetting, "session_current_setting_missing_ok": sfCurrentSetting,
+	// text, bpchar and bytea
+	"bytea_length": sfLength, "bpchar_length": sfLength, "text_octet_length": sfOctetLength,
+	"bytea_octet_length": sfOctetLength, "bpchar_octet_length": sfOctetLength, "text_bit_length": sfBitLength,
+	"bytea_bit_length": sfBitLength, "text_substr_from": sfSubstr, "bytea_substr_from": sfSubstr,
+	"bytea_substr": sfSubstr, "text_overlay": sfOverlay, "text_overlay_for": sfOverlay,
+	"bytea_overlay": sfOverlay, "bytea_overlay_for": sfOverlay, "text_left": sfLeft, "text_right": sfRight,
+	"text_lpad": sfLpad, "text_lpad_fill": sfLpad, "text_rpad": sfRpad, "text_rpad_fill": sfRpad,
+	"text_btrim_chars": sfBtrim, "text_ltrim_chars": sfLtrim, "text_rtrim_chars": sfRtrim,
+	"bytea_btrim": sfBtrim, "bytea_ltrim": sfLtrim, "bytea_rtrim": sfRtrim, "text_replace": sfReplace,
+	"text_translate": sfTranslate, "text_repeat": sfRepeat, "text_reverse": sfReverse,
+	"text_strpos": sfStrpos, "bytea_position": sfStrpos, "text_split_part": sfSplitPart,
+	"text_starts_with": sfStartsWith, "text_ascii": sfAscii, "integer_chr": sfChr, "text_initcap": sfInitcap,
+	"integer_to_hex": sfToHex, "bytea_encode": sfEncode, "text_decode": sfDecode,
+	"bytea_get_byte": sfGetByte, "bytea_set_byte": sfSetByte, "bytea_get_bit": sfGetBit,
+	"bytea_set_bit": sfSetBit, "text_md5": sfMd5, "bytea_md5": sfMd5, "bytea_sha224": sfSha224,
+	"bytea_sha256": sfSha256, "bytea_sha384": sfSha384, "bytea_sha512": sfSha512,
+	"text_quote_literal": sfQuoteLiteral, "text_quote_ident": sfQuoteIdent,
+	"text_quote_nullable": sfQuoteNullable, "text_like_escape": sfLikeEscape,
+	"text_similar_escape": sfSimilarToEscape, "text_similar_escape_with": sfSimilarToEscape,
+	// json
+	"jsonb_typeof": sfJsonbTypeof, "json_typeof": sfJsonTypeof, "jsonb_array_length": sfJsonbArrayLength,
+	"json_array_length": sfJsonArrayLength, "jsonb_strip_nulls": sfJsonbStripNulls,
+	"json_strip_nulls": sfJsonStripNulls, "jsonb_pretty": sfJsonbPretty, "json_serialize": sfJsonSerialize,
+	"jsonb_serialize": sfJsonSerialize,
+}
 
 // engineKernelBinders binds every kernel of kernels.toml by name. A test checks the two agree.
 var engineKernelBinders = func() map[string]kernelBinder {
 	arith := func(op binaryOp) kernelBinder {
-		return func(a []*rExpr, carrier scalarType) *rExpr {
-			return &rExpr{kind: reArith, op: op, lhs: a[0], rhs: a[1], result: carrier}
-		}
-	}
-	scalar := func(sf scalarFunc, result scalarType) kernelBinder {
-		return func(a []*rExpr, carrier scalarType) *rExpr {
-			if result == scalarNone {
-				result = carrier
-			}
-			return &rExpr{kind: reScalarFunc, sfunc: sf, sargs: a, result: result, immutableCall: true}
+		return func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reArith, op: op, lhs: c.args[0], rhs: c.args[1], result: c.result}, nil
 		}
 	}
 	casing := func(upper bool) kernelBinder {
-		return func(a []*rExpr, _ scalarType) *rExpr {
-			return &rExpr{kind: reCasing, operand: a[0], casingUpper: upper}
+		return func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reCasing, operand: c.args[0], casingUpper: upper}, nil
+		}
+	}
+	// regex binds a regular-expression substring kernel to its reRegexFunc node, which owns the
+	// pattern's precompilation and the regex cost units (regex.md §8e, §8f.3).
+	regex := func(fn regexFunc) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			node, _, err := regexFuncNode(c.s, fn, -1, c.args, c.params)
+			return node, err
 		}
 	}
 	m := map[string]kernelBinder{
-		"text_lower":  casing(false),
-		"text_upper":  casing(true),
-		"text_length": scalar(sfLength, scalarInt32),
-		"text_concat": scalar(sfTextConcat, scalarText),
-		"text_btrim":  scalar(sfBtrim, scalarText),
-		"text_ltrim":  scalar(sfLtrim, scalarText),
-		"text_rtrim":  scalar(sfRtrim, scalarText),
-		"text_substr": scalar(sfSubstr, scalarText),
+		"text_lower":             casing(false),
+		"text_upper":             casing(true),
+		"text_length":            sfKernel(sfLength, scalarInt32),
+		"text_concat":            sfKernel(sfTextConcat, scalarText),
+		"text_btrim":             sfKernel(sfBtrim, scalarText),
+		"text_ltrim":             sfKernel(sfLtrim, scalarText),
+		"text_rtrim":             sfKernel(sfRtrim, scalarText),
+		"text_substr":            sfKernel(sfSubstr, scalarText),
+		"text_substring_regex":   regex(rxSubstring),
+		"text_substring_similar": regex(rxSimilarSubstring),
+	}
+	for name, sf := range rowScalarKernels {
+		m[name] = sfKernel(sf, scalarNone)
 	}
 	for _, class := range []string{"int16", "int32", "int64"} {
 		m[class+"_add"] = arith(opAdd)
@@ -170,16 +288,16 @@ var engineKernelBinders = func() map[string]kernelBinder {
 		m[class+"_mul"] = arith(opMul)
 		m[class+"_div"] = arith(opDiv)
 		m[class+"_mod"] = arith(opMod)
-		m[class+"_neg"] = func(a []*rExpr, carrier scalarType) *rExpr {
-			return &rExpr{kind: reNeg, operand: a[0], result: carrier}
+		m[class+"_neg"] = func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reNeg, operand: c.args[0], result: c.result}, nil
 		}
-		m[class+"_abs"] = scalar(sfAbs, scalarNone)
+		m[class+"_abs"] = sfKernel(sfAbs, scalarNone)
 		for _, to := range []string{"int16", "int32", "int64"} {
 			if to != class {
 				// An integer conversion: a cast node at the target class's carrier, whose kernel
 				// binding makes it a lane-value conversion (evalKernelIntConvert).
-				m[class+"_to_"+to] = func(a []*rExpr, carrier scalarType) *rExpr {
-					return &rExpr{kind: reCast, operand: a[0], result: carrier}
+				m[class+"_to_"+to] = func(c kernelCall) (*rExpr, error) {
+					return &rExpr{kind: reCast, operand: c.args[0], result: c.result}, nil
 				}
 			}
 		}
@@ -225,7 +343,11 @@ func engineKernelNode(fn *hostFuncEntry, id int, label string, rargs []*rExpr, o
 	} else if fn.result.scalar.IsInteger() {
 		carrier = fn.result.scalar
 	}
-	node := engineKernelBinders[fn.ekernel.name](rargs, carrier)
+	node, err := engineKernelBinders[fn.ekernel.name](kernelCall{k: fn.ekernel, args: rargs, result: carrier})
+	if err != nil {
+		// Only an unoffered kernel's binder may fail, and no registration names one.
+		panic("BUG: engine kernel " + fn.ekernel.name + " failed to bind: " + err.Error())
+	}
 	k := &kernelBinding{fn: id, label: label, op: op, def: fn.def != nil, castKernel: fn.castKernel}
 	if fn.result.isHost() {
 		k.hostResult = fn.result.host
@@ -324,6 +446,9 @@ func resolveEngineKernel(f *HostFunction, entry *hostFuncEntry) error {
 	k, ok := engineKernelNamed(f.engineKernel)
 	if !ok {
 		return newError(UndefinedFunction, fmt.Sprintf("host function %s: engine kernel %q does not exist", f.name, f.engineKernel))
+	}
+	if !k.host {
+		return k.notOffered("host function " + f.name)
 	}
 	fail := func(format string, args ...any) error {
 		return newError(InvalidParameterValue, fmt.Sprintf("host function %s: engine kernel %s ", f.name, k.name)+fmt.Sprintf(format, args...))

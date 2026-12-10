@@ -50,6 +50,9 @@ type operatorDesc struct {
 	Negator string
 	// Selectivity is the estimator class (estimator.md §4): "match" | "matching" | "opaque".
 	Selectivity string
+	// kernels are the engine kernels that implement the row (kernels.toml builtin), attached
+	// when the reserved tier is built (reserved_tier.go); nil for a row a resolver hook types.
+	kernels []rowKernel
 }
 
 // AggregateDesc is one aggregate function's metadata, mirroring an [[aggregate]] entry

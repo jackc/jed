@@ -54,11 +54,20 @@ schema_version = 1
 #                 facts are its kernel's (D12 sub-question c).
 # builtin         the built-in signatures (catalog.toml rows) this kernel implements, each
 #                 { name, args } with args the built-in argument types (scalar ids) at which the
-#                 row runs this kernel. verify.rb checks each: a catalog row of that name and
-#                 arity admits the types, its facts equal the kernel's (volatility, traps,
-#                 preserves_equality, strict ⇔ null = "propagates", errors, cost), and the
-#                 argument types and the row's result type meet the kernel's contract. This is what
-#                 lets registerBuiltins name the kernel (builtin-registration.md §7 step 6).
+#                 row runs this kernel, or { name, families } naming a whole row by its
+#                 arg_families, which runs this kernel at every tuple of its families' types.
+#                 verify.rb checks each: a catalog row of that name and arity admits the types
+#                 (has exactly those families), its facts equal the kernel's (volatility, traps,
+#                 preserves_equality, strict ⇔ null = "propagates", errors, cost), and each
+#                 argument type tuple and the row's result type meet the kernel's contract; and
+#                 that every catalog scalar function row no resolver hook types has each of its
+#                 type tuples implemented by exactly one kernel (check 28). Each core binds a row
+#                 by its kernel, and registerBuiltins names it (builtin-registration.md §7 step
+#                 6c).
+# host            OPTIONAL (default true): false withholds the kernel from a registration — it is
+#                 not listed (EngineKernels), and a host function, a cast or a CREATE FUNCTION
+#                 naming it is 0A000 — while its rows still bind it. A row kernel is offered once
+#                 its row registers through the public path (§7 step 6c item 1).
 # builtin_cast    OPTIONAL: the casts.toml casts this kernel implements, each { from, to } (scalar
 #                 ids). verify.rb checks each: the casts.toml row exists, its from meets the
 #                 kernel's one argument slot and its to the result slot, and its traps and
@@ -472,7 +481,8 @@ errors = []
 cost = "operator_eval"
 builtin = [{ name = "upper", args = ["text"] }]
 
-# text_length: length(text): the number of characters (code points).
+# text_length: length(text), char_length, character_length: the number of characters (code
+# points).
 [[kernel]]
 name = "text_length"
 args = [{ types = ["text"] }]
@@ -483,7 +493,11 @@ traps = false
 preserves_equality = true
 errors = []
 cost = "operator_eval"
-builtin = [{ name = "length", args = ["text"] }]
+builtin = [
+  { name = "length", families = ["text"] },
+  { name = "char_length", families = ["text"] },
+  { name = "character_length", families = ["text"] },
+]
 
 # text_concat: text || text: the characters appended; a growth kernel (cost.md §8.1).
 [[kernel]]
@@ -539,9 +553,9 @@ errors = []
 cost = "operator_eval"
 builtin = [{ name = "rtrim", args = ["text"] }]
 
-# text_substr: substr(text, start, count): the window of count characters from start (1-based; a
-# start before the first character clips the window); 22011 for a negative count. Its start and
-# count are read as integers of any width.
+# text_substr: substr(text, start, count), substring: the window of count characters from start
+# (1-based; a start before the first character clips the window); 22011 for a negative count. Its
+# start and count are read as integers of any width.
 [[kernel]]
 name = "text_substr"
 args = [{ types = ["text"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
@@ -552,7 +566,2290 @@ traps = true
 preserves_equality = false
 errors = ["22011"]
 cost = "operator_eval"
-builtin = [{ name = "substr", args = ["text", "i32", "i32"] }]
+builtin = [
+  { name = "substr", families = ["text", "integer", "integer"] },
+  { name = "substring", families = ["text", "integer", "integer"] },
+]
+
+
+# --- the scalar function rows (builtin-registration.md §7 step 6c item 1 (a)) ----------------
+# The engine arm of every catalog.toml scalar function row no resolver hook types, one kernel per
+# arm, each naming its rows (several when the rows are aliases of one arm, as ceil and ceiling are).
+# Each core binds a row by its kernel, so these replace the hand-written choice of a row's arm.
+# Their contracts name types (an integer slot its classes, the kernel reading only the lane value),
+# and their facts are their rows'. The float kernels except float_abs compute at f64, an f32
+# argument widening through the implicit f32 -> f64 cast (float.md §2). None is offered to a host
+# yet (host = false): a row kernel is offered once its row registers through the public path (§7
+# step 6c item 3).
+
+# decimal_abs: abs(decimal): the absolute value.
+[[kernel]]
+name = "decimal_abs"
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "abs", families = ["decimal"] }]
+
+# decimal_round: round(decimal): rounded to an integer, half away from zero.
+[[kernel]]
+name = "decimal_round"
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "round", families = ["decimal"] }]
+
+# decimal_round_to: round(decimal, places): rounded to places decimal digits (negative: left of the
+# point).
+[[kernel]]
+name = "decimal_round_to"
+args = [{ types = ["decimal"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "round", families = ["decimal", "integer"] }]
+
+# decimal_ceil: ceil(decimal), ceiling(decimal): the least integer not below the value.
+[[kernel]]
+name = "decimal_ceil"
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [
+  { name = "ceil", families = ["decimal"] },
+  { name = "ceiling", families = ["decimal"] },
+]
+
+# decimal_floor: floor(decimal): the greatest integer not above the value.
+[[kernel]]
+name = "decimal_floor"
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "floor", families = ["decimal"] }]
+
+# decimal_trunc: trunc(decimal): truncated toward zero.
+[[kernel]]
+name = "decimal_trunc"
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "trunc", families = ["decimal"] }]
+
+# decimal_trunc_to: trunc(decimal, places): truncated toward zero at places decimal digits.
+[[kernel]]
+name = "decimal_trunc_to"
+args = [{ types = ["decimal"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "trunc", families = ["decimal", "integer"] }]
+
+# decimal_sqrt: sqrt(decimal): the square root.
+[[kernel]]
+name = "decimal_sqrt"
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201F"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sqrt", families = ["decimal"] }]
+
+# decimal_exp: exp(decimal): e raised to the value.
+[[kernel]]
+name = "decimal_exp"
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "exp", families = ["decimal"] }]
+
+# decimal_ln: ln(decimal): the natural logarithm.
+[[kernel]]
+name = "decimal_ln"
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201E"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ln", families = ["decimal"] }]
+
+# decimal_log: log(decimal): the base-10 logarithm.
+[[kernel]]
+name = "decimal_log"
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201E"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "log", families = ["decimal"] }]
+
+# decimal_log10: log10(decimal): the base-10 logarithm, as decimal_log.
+[[kernel]]
+name = "decimal_log10"
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201E"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "log10", families = ["decimal"] }]
+
+# decimal_log_base: log(base, x): the logarithm of x to base.
+[[kernel]]
+name = "decimal_log_base"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201E"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "log", families = ["decimal", "decimal"] }]
+
+# decimal_power: power(decimal, decimal), pow: the first raised to the second.
+[[kernel]]
+name = "decimal_power"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "2201F"]
+cost = "operator_eval"
+host = false
+builtin = [
+  { name = "power", families = ["decimal", "decimal"] },
+  { name = "pow", families = ["decimal", "decimal"] },
+]
+
+# decimal_sign: sign(decimal): -1, 0 or +1.
+[[kernel]]
+name = "decimal_sign"
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sign", families = ["decimal"] }]
+
+# decimal_scale: scale(decimal): the number of decimal digits in the fractional part.
+[[kernel]]
+name = "decimal_scale"
+args = [{ types = ["decimal"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "scale", families = ["decimal"] }]
+
+# decimal_min_scale: min_scale(decimal): the least scale that represents the value exactly.
+[[kernel]]
+name = "decimal_min_scale"
+args = [{ types = ["decimal"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "min_scale", families = ["decimal"] }]
+
+# decimal_trim_scale: trim_scale(decimal): the value with its trailing fractional zeros removed.
+[[kernel]]
+name = "decimal_trim_scale"
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "trim_scale", families = ["decimal"] }]
+
+# integer_factorial: factorial(integer): the factorial, as decimal.
+[[kernel]]
+name = "integer_factorial"
+args = [{ classes = ["int16", "int32", "int64"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "factorial", families = ["integer"] }]
+
+# float_abs: abs(float): the absolute value, at the argument's own width.
+[[kernel]]
+name = "float_abs"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f32", "f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "abs", families = ["float"] }]
+
+# float_ceil: ceil(float), ceiling(float): the least integer not below the value.
+[[kernel]]
+name = "float_ceil"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [
+  { name = "ceil", families = ["float"] },
+  { name = "ceiling", families = ["float"] },
+]
+
+# float_floor: floor(float): the greatest integer not above the value.
+[[kernel]]
+name = "float_floor"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "floor", families = ["float"] }]
+
+# float_trunc: trunc(float): truncated toward zero.
+[[kernel]]
+name = "float_trunc"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "trunc", families = ["float"] }]
+
+# float_round: round(float): rounded to an integer.
+[[kernel]]
+name = "float_round"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "round", families = ["float"] }]
+
+# float_sqrt: sqrt(float): the square root.
+[[kernel]]
+name = "float_sqrt"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sqrt", families = ["float"] }]
+
+# float_exp: exp(float): e raised to the value.
+[[kernel]]
+name = "float_exp"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "exp", families = ["float"] }]
+
+# float_ln: ln(float): the natural logarithm.
+[[kernel]]
+name = "float_ln"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ln", families = ["float"] }]
+
+# float_log10: log10(float): the base-10 logarithm.
+[[kernel]]
+name = "float_log10"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "log10", families = ["float"] }]
+
+# float_sin: sin(float): the sine, in radians.
+[[kernel]]
+name = "float_sin"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sin", families = ["float"] }]
+
+# float_cos: cos(float): the cosine, in radians.
+[[kernel]]
+name = "float_cos"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "cos", families = ["float"] }]
+
+# float_tan: tan(float): the tangent, in radians.
+[[kernel]]
+name = "float_tan"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "tan", families = ["float"] }]
+
+# float_cbrt: cbrt(float): the cube root.
+[[kernel]]
+name = "float_cbrt"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "cbrt", families = ["float"] }]
+
+# float_radians: radians(float): degrees converted to radians.
+[[kernel]]
+name = "float_radians"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "radians", families = ["float"] }]
+
+# float_degrees: degrees(float): radians converted to degrees.
+[[kernel]]
+name = "float_degrees"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "degrees", families = ["float"] }]
+
+# float_asin: asin(float): the arcsine.
+[[kernel]]
+name = "float_asin"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "asin", families = ["float"] }]
+
+# float_acos: acos(float): the arccosine.
+[[kernel]]
+name = "float_acos"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "acos", families = ["float"] }]
+
+# float_atan: atan(float): the arctangent.
+[[kernel]]
+name = "float_atan"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "atan", families = ["float"] }]
+
+# float_cot: cot(float): the cotangent.
+[[kernel]]
+name = "float_cot"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "cot", families = ["float"] }]
+
+# float_sinh: sinh(float): the hyperbolic sine.
+[[kernel]]
+name = "float_sinh"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sinh", families = ["float"] }]
+
+# float_cosh: cosh(float): the hyperbolic cosine.
+[[kernel]]
+name = "float_cosh"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "cosh", families = ["float"] }]
+
+# float_tanh: tanh(float): the hyperbolic tangent.
+[[kernel]]
+name = "float_tanh"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "tanh", families = ["float"] }]
+
+# float_asinh: asinh(float): the inverse hyperbolic sine.
+[[kernel]]
+name = "float_asinh"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "asinh", families = ["float"] }]
+
+# float_acosh: acosh(float): the inverse hyperbolic cosine.
+[[kernel]]
+name = "float_acosh"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "acosh", families = ["float"] }]
+
+# float_atanh: atanh(float): the inverse hyperbolic tangent.
+[[kernel]]
+name = "float_atanh"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "atanh", families = ["float"] }]
+
+# float_sign: sign(float): -1, 0 or +1.
+[[kernel]]
+name = "float_sign"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sign", families = ["float"] }]
+
+# float_round_to: round(float, places): rounded to places decimal digits.
+[[kernel]]
+name = "float_round_to"
+args = [{ types = ["f32", "f64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "round", families = ["float", "integer"] }]
+
+# float_power: power(float, float), pow: the first raised to the second.
+[[kernel]]
+name = "float_power"
+args = [{ types = ["f32", "f64"] }, { types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [
+  { name = "power", families = ["float", "float"] },
+  { name = "pow", families = ["float", "float"] },
+]
+
+# float_atan2: atan2(y, x): the arctangent of y/x in the correct quadrant.
+[[kernel]]
+name = "float_atan2"
+args = [{ types = ["f32", "f64"] }, { types = ["f32", "f64"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "atan2", families = ["float", "float"] }]
+
+# float_pi: pi(): the constant pi.
+[[kernel]]
+name = "float_pi"
+args = []
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "pi", families = [] }]
+
+# interval_justify_hours: justify_hours(interval): each 24 hours carried into a day.
+[[kernel]]
+name = "interval_justify_hours"
+args = [{ types = ["interval"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "justify_hours", families = ["interval"] }]
+
+# interval_justify_days: justify_days(interval): each 30 days carried into a month.
+[[kernel]]
+name = "interval_justify_days"
+args = [{ types = ["interval"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "justify_days", families = ["interval"] }]
+
+# interval_justify: justify_interval(interval): hours into days and days into months, signs made
+# consistent.
+[[kernel]]
+name = "interval_justify"
+args = [{ types = ["interval"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "justify_interval", families = ["interval"] }]
+
+# timestamp_age: age(timestamp, timestamp): the symbolic difference in years, months and days.
+[[kernel]]
+name = "timestamp_age"
+args = [{ types = ["timestamp"] }, { types = ["timestamp"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "age", families = ["timestamp", "timestamp"] }]
+
+# timestamptz_age: age(timestamptz, timestamptz): the symbolic difference, the fields read in the
+# session zone.
+[[kernel]]
+name = "timestamptz_age"
+args = [{ types = ["timestamptz"] }, { types = ["timestamptz"] }]
+result = { types = ["interval"] }
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "age", families = ["timestamptz", "timestamptz"] }]
+
+# timestamp_age_today: age(timestamp): the symbolic difference from the transaction's midnight.
+[[kernel]]
+name = "timestamp_age_today"
+args = [{ types = ["timestamp"] }]
+result = { types = ["interval"] }
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "age", families = ["timestamp"] }]
+
+# timestamptz_age_today: age(timestamptz): the symbolic difference from the transaction's midnight
+# in the session zone.
+[[kernel]]
+name = "timestamptz_age_today"
+args = [{ types = ["timestamptz"] }]
+result = { types = ["interval"] }
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "age", families = ["timestamptz"] }]
+
+# date_current: current_date(): the transaction's date in the session zone.
+[[kernel]]
+name = "date_current"
+args = []
+result = { types = ["date"] }
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "current_date", families = [] }]
+
+# time_local: localtime(): the transaction's time of day in the session zone.
+[[kernel]]
+name = "time_local"
+args = []
+result = { types = ["time"] }
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "localtime", families = [] }]
+
+# timestamp_local: localtimestamp(): the transaction's timestamp in the session zone.
+[[kernel]]
+name = "timestamp_local"
+args = []
+result = { types = ["timestamp"] }
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "localtimestamp", families = [] }]
+
+# timestamptz_now: now(): the transaction's timestamp (the host-injected clock seam).
+[[kernel]]
+name = "timestamptz_now"
+args = []
+result = { types = ["timestamptz"] }
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "now", families = [] }]
+
+# timestamptz_clock: clock_timestamp(): the clock seam's current reading.
+[[kernel]]
+name = "timestamptz_clock"
+args = []
+result = { types = ["timestamptz"] }
+volatility = "volatile"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "clock_timestamp", families = [] }]
+
+# date_part: date_part(field, date): the field's value as f64.
+[[kernel]]
+name = "date_part"
+args = [{ types = ["text"] }, { types = ["date"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22008", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "date_part", families = ["text", "date"] }]
+
+# timestamp_part: date_part(field, timestamp): the field's value as f64.
+[[kernel]]
+name = "timestamp_part"
+args = [{ types = ["text"] }, { types = ["timestamp"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "date_part", families = ["text", "timestamp"] }]
+
+# timestamptz_part: date_part(field, timestamptz): the field's value in the session zone, as f64.
+[[kernel]]
+name = "timestamptz_part"
+args = [{ types = ["text"] }, { types = ["timestamptz"] }]
+result = { types = ["f64"] }
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "date_part", families = ["text", "timestamptz"] }]
+
+# interval_part: date_part(field, interval): the field's value as f64.
+[[kernel]]
+name = "interval_part"
+args = [{ types = ["text"] }, { types = ["interval"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "date_part", families = ["text", "interval"] }]
+
+# time_part: date_part(field, time): the field's value as f64.
+[[kernel]]
+name = "time_part"
+args = [{ types = ["text"] }, { types = ["time"] }]
+result = { types = ["f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "date_part", families = ["text", "time"] }]
+
+# timestamp_to_char: to_char(timestamp, template): the formatted text.
+[[kernel]]
+name = "timestamp_to_char"
+args = [{ types = ["timestamp"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22007", "22P02"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "to_char", families = ["timestamp", "text"] }]
+
+# timestamptz_to_char: to_char(timestamptz, template): the formatted text, in the session zone.
+[[kernel]]
+name = "timestamptz_to_char"
+args = [{ types = ["timestamptz"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22007", "22008", "22P02"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "to_char", families = ["timestamptz", "text"] }]
+
+# interval_to_char: to_char(interval, template): the formatted text.
+[[kernel]]
+name = "interval_to_char"
+args = [{ types = ["interval"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22007", "22P02"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "to_char", families = ["interval", "text"] }]
+
+# int32_to_char: to_char(i16 | i32, template): the formatted text (PostgreSQL's int4 form).
+[[kernel]]
+name = "int32_to_char"
+args = [{ classes = ["int16", "int32"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "22P02", "42601"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [
+  { name = "to_char", args = ["i16", "text"] },
+  { name = "to_char", args = ["i32", "text"] },
+]
+
+# int64_to_char: to_char(i64, template): the formatted text (PostgreSQL's int8 form).
+[[kernel]]
+name = "int64_to_char"
+args = [{ classes = ["int64"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "22P02", "42601"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "to_char", args = ["i64", "text"] }]
+
+# decimal_to_char: to_char(decimal, template): the formatted text.
+[[kernel]]
+name = "decimal_to_char"
+args = [{ types = ["decimal"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "22P02", "42601"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "to_char", families = ["decimal", "text"] }]
+
+# float32_to_char: to_char(f32, template): the formatted text, at f32's precision.
+[[kernel]]
+name = "float32_to_char"
+args = [{ types = ["f32"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22P02", "42601"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "to_char", args = ["f32", "text"] }]
+
+# float64_to_char: to_char(f64, template): the formatted text.
+[[kernel]]
+name = "float64_to_char"
+args = [{ types = ["f64"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22P02", "42601"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "to_char", args = ["f64", "text"] }]
+
+# text_to_timestamp: to_timestamp(text, template): the parsed timestamptz, an offset-less reading in
+# the session zone.
+[[kernel]]
+name = "text_to_timestamp"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["timestamptz"] }
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22007", "22008", "22009"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "to_timestamp", families = ["text", "text"] }]
+
+# text_to_date: to_date(text, template): the parsed date.
+[[kernel]]
+name = "text_to_date"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["date"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22007", "22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "to_date", families = ["text", "text"] }]
+
+# text_to_number: to_number(text, template): the parsed decimal.
+[[kernel]]
+name = "text_to_number"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22003", "22P02", "42601"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "to_number", families = ["text", "text"] }]
+
+# float_to_timestamp: to_timestamp(float): the timestamptz the Unix epoch seconds name.
+[[kernel]]
+name = "float_to_timestamp"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["timestamptz"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "to_timestamp", families = ["float"] }]
+
+# uuid_extract_version: uuid_extract_version(uuid): the version field, NULL for a non-RFC 9562
+# variant.
+[[kernel]]
+name = "uuid_extract_version"
+args = [{ types = ["uuid"] }]
+result = { types = ["i16"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "uuid_extract_version", families = ["uuid"] }]
+
+# uuid_extract_timestamp: uuid_extract_timestamp(uuid): a version 1 or 7 uuid's timestamp, else
+# NULL.
+[[kernel]]
+name = "uuid_extract_timestamp"
+args = [{ types = ["uuid"] }]
+result = { types = ["timestamptz"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "uuid_extract_timestamp", families = ["uuid"] }]
+
+# uuid_v4: uuidv4(), gen_random_uuid(): a random uuid from the entropy seam.
+[[kernel]]
+name = "uuid_v4"
+args = []
+result = { types = ["uuid"] }
+volatility = "volatile"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "uuidv4", families = [] }, { name = "gen_random_uuid", families = [] }]
+
+# uuid_v7: uuidv7(): a time-ordered uuid from the clock and entropy seams.
+[[kernel]]
+name = "uuid_v7"
+args = []
+result = { types = ["uuid"] }
+volatility = "volatile"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "uuidv7", families = [] }]
+
+# uuid_v7_shifted: uuidv7(shift): a time-ordered uuid for the clock shifted by an interval.
+[[kernel]]
+name = "uuid_v7_shifted"
+args = [{ types = ["interval"] }]
+result = { types = ["uuid"] }
+volatility = "volatile"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "uuidv7", families = ["interval"] }]
+
+# sequence_nextval: nextval(sequence): the sequence advanced (a write).
+[[kernel]]
+name = "sequence_nextval"
+args = [{ types = ["text"] }]
+result = { types = ["i64"] }
+volatility = "volatile"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2200H", "25006", "42P01"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "nextval", families = ["text"] }]
+
+# sequence_currval: currval(sequence): the session's last value of the sequence.
+[[kernel]]
+name = "sequence_currval"
+args = [{ types = ["text"] }]
+result = { types = ["i64"] }
+volatility = "volatile"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["42P01", "55000"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "currval", families = ["text"] }]
+
+# sequence_setval: setval(sequence, value): the sequence set, its next call advancing past value.
+[[kernel]]
+name = "sequence_setval"
+args = [{ types = ["text"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["i64"] }
+volatility = "volatile"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "25006", "42P01"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "setval", families = ["text", "integer"] }]
+
+# sequence_setval_called: setval(sequence, value, is_called): the sequence set, is_called as given.
+[[kernel]]
+name = "sequence_setval_called"
+args = [{ types = ["text"] }, { classes = ["int16", "int32", "int64"] }, { types = ["boolean"] }]
+result = { types = ["i64"] }
+volatility = "volatile"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "25006", "42P01"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "setval", families = ["text", "integer", "boolean"] }]
+
+# sequence_lastval: lastval(): the session's last value of any sequence.
+[[kernel]]
+name = "sequence_lastval"
+args = []
+result = { types = ["i64"] }
+volatility = "volatile"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["55000"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "lastval", families = [] }]
+
+# session_current_setting: current_setting(name): the session variable's value.
+[[kernel]]
+name = "session_current_setting"
+args = [{ types = ["text"] }]
+result = { types = ["text"] }
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["42704"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "current_setting", families = ["text"] }]
+
+# session_current_setting_missing_ok: current_setting(name, missing_ok): as session_current_setting,
+# NULL when unset and missing_ok.
+[[kernel]]
+name = "session_current_setting_missing_ok"
+args = [{ types = ["text"] }, { types = ["boolean"] }]
+result = { types = ["text"] }
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["42704"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "current_setting", families = ["text", "boolean"] }]
+
+# bytea_length: length(bytea): the number of bytes.
+[[kernel]]
+name = "bytea_length"
+args = [{ types = ["bytea"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "length", families = ["bytea"] }]
+
+# bpchar_length: length(bpchar), char_length, character_length: the characters without trailing
+# spaces.
+[[kernel]]
+name = "bpchar_length"
+args = [{ types = ["bpchar"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [
+  { name = "length", families = ["bpchar"] },
+  { name = "char_length", families = ["bpchar"] },
+  { name = "character_length", families = ["bpchar"] },
+]
+
+# text_octet_length: octet_length(text): the number of bytes.
+[[kernel]]
+name = "text_octet_length"
+args = [{ types = ["text"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "octet_length", families = ["text"] }]
+
+# bytea_octet_length: octet_length(bytea): the number of bytes.
+[[kernel]]
+name = "bytea_octet_length"
+args = [{ types = ["bytea"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "octet_length", families = ["bytea"] }]
+
+# bpchar_octet_length: octet_length(bpchar): the number of bytes, trailing spaces included.
+[[kernel]]
+name = "bpchar_octet_length"
+args = [{ types = ["bpchar"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "octet_length", families = ["bpchar"] }]
+
+# text_bit_length: bit_length(text): eight times the number of bytes.
+[[kernel]]
+name = "text_bit_length"
+args = [{ types = ["text"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "bit_length", families = ["text"] }]
+
+# bytea_bit_length: bit_length(bytea): eight times the number of bytes.
+[[kernel]]
+name = "bytea_bit_length"
+args = [{ types = ["bytea"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "bit_length", families = ["bytea"] }]
+
+# text_substr_from: substr(text, start), substring: the characters from start (1-based) to the end.
+[[kernel]]
+name = "text_substr_from"
+args = [{ types = ["text"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [
+  { name = "substr", families = ["text", "integer"] },
+  { name = "substring", families = ["text", "integer"] },
+]
+
+# bytea_substr_from: substr(bytea, start), substring: the bytes from start (1-based) to the end.
+[[kernel]]
+name = "bytea_substr_from"
+args = [{ types = ["bytea"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["bytea"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [
+  { name = "substr", families = ["bytea", "integer"] },
+  { name = "substring", families = ["bytea", "integer"] },
+]
+
+# bytea_substr: substr(bytea, start, count), substring: count bytes from start.
+[[kernel]]
+name = "bytea_substr"
+args = [{ types = ["bytea"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["bytea"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22011"]
+cost = "operator_eval"
+host = false
+builtin = [
+  { name = "substr", families = ["bytea", "integer", "integer"] },
+  { name = "substring", families = ["bytea", "integer", "integer"] },
+]
+
+# text_substring_regex: substring(text, pattern): the POSIX regular expression's first match (or its
+# first group).
+[[kernel]]
+name = "text_substring_regex"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "substring", families = ["text", "text"] }]
+
+# text_substring_similar: substring(text, pattern, escape): the SIMILAR TO pattern's #"-delimited
+# match.
+[[kernel]]
+name = "text_substring_similar"
+args = [{ types = ["text"] }, { types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2200C", "2201B", "22025"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "substring", families = ["text", "text", "text"] }]
+
+# text_overlay: overlay(text, new, start): new spliced over its own length of characters from start.
+[[kernel]]
+name = "text_overlay"
+args = [{ types = ["text"] }, { types = ["text"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "22011"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "overlay", families = ["text", "text", "integer"] }]
+
+# text_overlay_for: overlay(text, new, start, count): new spliced over count characters from start.
+[[kernel]]
+name = "text_overlay_for"
+args = [{ types = ["text"] }, { types = ["text"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "22011"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "overlay", families = ["text", "text", "integer", "integer"] }]
+
+# bytea_overlay: overlay(bytea, new, start): new spliced over its own length of bytes from start.
+[[kernel]]
+name = "bytea_overlay"
+args = [{ types = ["bytea"] }, { types = ["bytea"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["bytea"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "22011"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "overlay", families = ["bytea", "bytea", "integer"] }]
+
+# bytea_overlay_for: overlay(bytea, new, start, count): new spliced over count bytes from start.
+[[kernel]]
+name = "bytea_overlay_for"
+args = [{ types = ["bytea"] }, { types = ["bytea"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["bytea"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "22011"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "overlay", families = ["bytea", "bytea", "integer", "integer"] }]
+
+# text_left: left(text, n): the first n characters (all but the last -n for a negative n).
+[[kernel]]
+name = "text_left"
+args = [{ types = ["text"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "left", families = ["text", "integer"] }]
+
+# text_right: right(text, n): the last n characters (all but the first -n for a negative n).
+[[kernel]]
+name = "text_right"
+args = [{ types = ["text"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "right", families = ["text", "integer"] }]
+
+# text_lpad: lpad(text, length): padded on the left with spaces, or truncated, to length characters.
+[[kernel]]
+name = "text_lpad"
+args = [{ types = ["text"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["54000"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "lpad", families = ["text", "integer"] }]
+
+# text_lpad_fill: lpad(text, length, fill): padded on the left with fill, or truncated, to length
+# characters.
+[[kernel]]
+name = "text_lpad_fill"
+args = [{ types = ["text"] }, { classes = ["int16", "int32", "int64"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["54000"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "lpad", families = ["text", "integer", "text"] }]
+
+# text_rpad: rpad(text, length): padded on the right with spaces, or truncated, to length
+# characters.
+[[kernel]]
+name = "text_rpad"
+args = [{ types = ["text"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["54000"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "rpad", families = ["text", "integer"] }]
+
+# text_rpad_fill: rpad(text, length, fill): padded on the right with fill, or truncated, to length
+# characters.
+[[kernel]]
+name = "text_rpad_fill"
+args = [{ types = ["text"] }, { classes = ["int16", "int32", "int64"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["54000"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "rpad", families = ["text", "integer", "text"] }]
+
+# text_btrim_chars: btrim(text, chars): the text without leading and trailing characters in chars.
+[[kernel]]
+name = "text_btrim_chars"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "btrim", families = ["text", "text"] }]
+
+# text_ltrim_chars: ltrim(text, chars): the text without leading characters in chars.
+[[kernel]]
+name = "text_ltrim_chars"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ltrim", families = ["text", "text"] }]
+
+# text_rtrim_chars: rtrim(text, chars): the text without trailing characters in chars.
+[[kernel]]
+name = "text_rtrim_chars"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "rtrim", families = ["text", "text"] }]
+
+# bytea_btrim: btrim(bytea, bytes): the bytes without leading and trailing bytes in bytes.
+[[kernel]]
+name = "bytea_btrim"
+args = [{ types = ["bytea"] }, { types = ["bytea"] }]
+result = { types = ["bytea"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "btrim", families = ["bytea", "bytea"] }]
+
+# bytea_ltrim: ltrim(bytea, bytes): the bytes without leading bytes in bytes.
+[[kernel]]
+name = "bytea_ltrim"
+args = [{ types = ["bytea"] }, { types = ["bytea"] }]
+result = { types = ["bytea"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ltrim", families = ["bytea", "bytea"] }]
+
+# bytea_rtrim: rtrim(bytea, bytes): the bytes without trailing bytes in bytes.
+[[kernel]]
+name = "bytea_rtrim"
+args = [{ types = ["bytea"] }, { types = ["bytea"] }]
+result = { types = ["bytea"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "rtrim", families = ["bytea", "bytea"] }]
+
+# text_replace: replace(text, from, to): every occurrence of from replaced by to.
+[[kernel]]
+name = "text_replace"
+args = [{ types = ["text"] }, { types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "replace", families = ["text", "text", "text"] }]
+
+# text_translate: translate(text, from, to): each character of from replaced by its counterpart in
+# to, or removed.
+[[kernel]]
+name = "text_translate"
+args = [{ types = ["text"] }, { types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "translate", families = ["text", "text", "text"] }]
+
+# text_repeat: repeat(text, n): the text repeated n times.
+[[kernel]]
+name = "text_repeat"
+args = [{ types = ["text"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["54000"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "repeat", families = ["text", "integer"] }]
+
+# text_reverse: reverse(text): the characters in reverse order.
+[[kernel]]
+name = "text_reverse"
+args = [{ types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "reverse", families = ["text"] }]
+
+# text_strpos: strpos(text, sub), position: the 1-based character position of sub, 0 when absent.
+[[kernel]]
+name = "text_strpos"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [
+  { name = "strpos", families = ["text", "text"] },
+  { name = "position", families = ["text", "text"] },
+]
+
+# bytea_position: position(bytes, sub): the 1-based byte position of sub, 0 when absent.
+[[kernel]]
+name = "bytea_position"
+args = [{ types = ["bytea"] }, { types = ["bytea"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "position", families = ["bytea", "bytea"] }]
+
+# text_split_part: split_part(text, delimiter, n): the n-th field (from the end for a negative n).
+[[kernel]]
+name = "text_split_part"
+args = [{ types = ["text"] }, { types = ["text"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "split_part", families = ["text", "text", "integer"] }]
+
+# text_starts_with: starts_with(text, prefix): whether the text begins with prefix.
+[[kernel]]
+name = "text_starts_with"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "starts_with", families = ["text", "text"] }]
+
+# text_ascii: ascii(text): the first character's code point, 0 for the empty string.
+[[kernel]]
+name = "text_ascii"
+args = [{ types = ["text"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ascii", families = ["text"] }]
+
+# integer_chr: chr(code): the one-character text of a code point.
+[[kernel]]
+name = "integer_chr"
+args = [{ classes = ["int16", "int32", "int64"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023", "54000"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "chr", families = ["integer"] }]
+
+# text_initcap: initcap(text): each word's first letter upper case, the rest lower.
+[[kernel]]
+name = "text_initcap"
+args = [{ types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "initcap", families = ["text"] }]
+
+# integer_to_hex: to_hex(integer): the lowercase hexadecimal of the 64-bit two's-complement value.
+[[kernel]]
+name = "integer_to_hex"
+args = [{ classes = ["int16", "int32", "int64"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "to_hex", families = ["integer"] }]
+
+# bytea_encode: encode(bytea, format): the hex, base64 or escape text of the bytes.
+[[kernel]]
+name = "bytea_encode"
+args = [{ types = ["bytea"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "encode", families = ["bytea", "text"] }]
+
+# text_decode: decode(text, format): the bytes a hex, base64 or escape text spells.
+[[kernel]]
+name = "text_decode"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["bytea"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023", "22P02"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "decode", families = ["text", "text"] }]
+
+# bytea_get_byte: get_byte(bytea, n): the n-th byte (0-based), unsigned.
+[[kernel]]
+name = "bytea_get_byte"
+args = [{ types = ["bytea"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2202E"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "get_byte", families = ["bytea", "integer"] }]
+
+# bytea_set_byte: set_byte(bytea, n, v): the bytes with the n-th replaced by v's low 8 bits.
+[[kernel]]
+name = "bytea_set_byte"
+args = [{ types = ["bytea"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["bytea"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2202E"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "set_byte", families = ["bytea", "integer", "integer"] }]
+
+# bytea_get_bit: get_bit(bytea, n): the n-th bit (0-based).
+[[kernel]]
+name = "bytea_get_bit"
+args = [{ types = ["bytea"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2202E"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "get_bit", families = ["bytea", "integer"] }]
+
+# bytea_set_bit: set_bit(bytea, n, v): the bytes with the n-th bit set to v.
+[[kernel]]
+name = "bytea_set_bit"
+args = [{ types = ["bytea"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["bytea"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023", "2202E"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "set_bit", families = ["bytea", "integer", "integer"] }]
+
+# text_md5: md5(text): the MD5 digest of the text's bytes, as hexadecimal text.
+[[kernel]]
+name = "text_md5"
+args = [{ types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "md5", families = ["text"] }]
+
+# bytea_md5: md5(bytea): the MD5 digest of the bytes, as hexadecimal text.
+[[kernel]]
+name = "bytea_md5"
+args = [{ types = ["bytea"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "md5", families = ["bytea"] }]
+
+# bytea_sha224: sha224(bytea): the SHA-224 digest.
+[[kernel]]
+name = "bytea_sha224"
+args = [{ types = ["bytea"] }]
+result = { types = ["bytea"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sha224", families = ["bytea"] }]
+
+# bytea_sha256: sha256(bytea): the SHA-256 digest.
+[[kernel]]
+name = "bytea_sha256"
+args = [{ types = ["bytea"] }]
+result = { types = ["bytea"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sha256", families = ["bytea"] }]
+
+# bytea_sha384: sha384(bytea): the SHA-384 digest.
+[[kernel]]
+name = "bytea_sha384"
+args = [{ types = ["bytea"] }]
+result = { types = ["bytea"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sha384", families = ["bytea"] }]
+
+# bytea_sha512: sha512(bytea): the SHA-512 digest.
+[[kernel]]
+name = "bytea_sha512"
+args = [{ types = ["bytea"] }]
+result = { types = ["bytea"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sha512", families = ["bytea"] }]
+
+# text_quote_literal: quote_literal(text): the text as a SQL string literal.
+[[kernel]]
+name = "text_quote_literal"
+args = [{ types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "quote_literal", families = ["text"] }]
+
+# text_quote_ident: quote_ident(text): the text as a SQL identifier, quoted when it must be.
+[[kernel]]
+name = "text_quote_ident"
+args = [{ types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "quote_ident", families = ["text"] }]
+
+# text_quote_nullable: quote_nullable(text): quote_literal's literal, or the text NULL for a NULL
+# argument (not strict).
+[[kernel]]
+name = "text_quote_nullable"
+args = [{ types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "quote_nullable", families = ["text"] }]
+
+# text_like_escape: like_escape(pattern, escape): the LIKE pattern rewritten to the default escape.
+[[kernel]]
+name = "text_like_escape"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22025"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "like_escape", families = ["text", "text"] }]
+
+# text_similar_escape: similar_to_escape(pattern): the SIMILAR TO pattern translated to a POSIX
+# regular expression.
+[[kernel]]
+name = "text_similar_escape"
+args = [{ types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "similar_to_escape", families = ["text"] }]
+
+# text_similar_escape_with: similar_to_escape(pattern, escape): as text_similar_escape, with escape
+# as the escape character.
+[[kernel]]
+name = "text_similar_escape_with"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2200C", "22025"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "similar_to_escape", families = ["text", "text"] }]
+
+# jsonb_typeof: jsonb_typeof(jsonb): the top-level value's type name.
+[[kernel]]
+name = "jsonb_typeof"
+args = [{ types = ["jsonb"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_typeof", families = ["jsonb"] }]
+
+# json_typeof: json_typeof(json): the top-level value's type name.
+[[kernel]]
+name = "json_typeof"
+args = [{ types = ["json"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "json_typeof", families = ["json"] }]
+
+# jsonb_array_length: jsonb_array_length(jsonb): the number of elements.
+[[kernel]]
+name = "jsonb_array_length"
+args = [{ types = ["jsonb"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_array_length", families = ["jsonb"] }]
+
+# json_array_length: json_array_length(json): the number of elements.
+[[kernel]]
+name = "json_array_length"
+args = [{ types = ["json"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "json_array_length", families = ["json"] }]
+
+# jsonb_strip_nulls: jsonb_strip_nulls(jsonb): the value with every null-valued object field
+# removed.
+[[kernel]]
+name = "jsonb_strip_nulls"
+args = [{ types = ["jsonb"] }]
+result = { types = ["jsonb"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_strip_nulls", families = ["jsonb"] }]
+
+# json_strip_nulls: json_strip_nulls(json): the value with every null-valued object field removed.
+[[kernel]]
+name = "json_strip_nulls"
+args = [{ types = ["json"] }]
+result = { types = ["json"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "json_strip_nulls", families = ["json"] }]
+
+# jsonb_pretty: jsonb_pretty(jsonb): the indented text rendering.
+[[kernel]]
+name = "jsonb_pretty"
+args = [{ types = ["jsonb"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_pretty", families = ["jsonb"] }]
+
+# json_serialize: json_serialize(json): the value's verbatim text.
+[[kernel]]
+name = "json_serialize"
+args = [{ types = ["json"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "json_serialize", families = ["json"] }]
+
+# jsonb_serialize: json_serialize(jsonb): the value's canonical text.
+[[kernel]]
+name = "jsonb_serialize"
+args = [{ types = ["jsonb"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "json_serialize", families = ["jsonb"] }]
 
 # --- type codecs -----------------------------------------------------------------------------
 # A CODEC is the engine kernel that supplies a scalar type's text input and output — PostgreSQL's

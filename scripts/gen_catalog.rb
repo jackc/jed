@@ -646,6 +646,9 @@ def go_file(ops, aggs, srfs, wins)
     \tNegator string
     \t// Selectivity is the estimator class (estimator.md §4): "match" | "matching" | "opaque".
     \tSelectivity string
+    \t// kernels are the engine kernels that implement the row (kernels.toml builtin), attached
+    \t// when the reserved tier is built (reserved_tier.go); nil for a row a resolver hook types.
+    \tkernels []rowKernel
     }
 
     // AggregateDesc is one aggregate function's metadata, mirroring an [[aggregate]] entry

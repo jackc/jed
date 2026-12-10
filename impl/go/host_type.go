@@ -2158,6 +2158,9 @@ func (b *EnvironmentBuilder) kernelCastFunction(name string, src, dst hostSigTyp
 	if !ok {
 		return 0, newError(UndefinedFunction, fmt.Sprintf("engine kernel %q does not exist", name))
 	}
+	if !k.host {
+		return 0, k.notOffered(fmt.Sprintf("cast from type %s to type %s", src.CanonicalName(), dst.CanonicalName()))
+	}
 	fail := func(format string, args ...any) error {
 		return newError(InvalidParameterValue, fmt.Sprintf("cast from type %s to type %s: engine kernel %s ", src.CanonicalName(), dst.CanonicalName(), k.name)+fmt.Sprintf(format, args...))
 	}

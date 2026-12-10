@@ -1,6 +1,7 @@
 package jed
 
 import (
+	"slices"
 	"strings"
 	"sync"
 )
@@ -11,8 +12,10 @@ import (
 // (operators.go), which registerBuiltins runs. Resolution reads a statement's registry
 // (hostRegistry.reserved), never a package table; the tier answers the reserved component's part of
 // each question, the host components' and the database's definitions answering theirs after it
-// (D1). A row's kernel is still the engine arm its name and slots select (scalarFuncID, the
-// dedicated resolvers), so a registered row binds the node it bound before (§5 item 4).
+// (D1). A scalar function row no resolver hook types names its engine kernels (kernels.toml builtin,
+// §7 step 6c item 1), attached to the row here and bound by name (engine_kernel.go); the other rows'
+// arms are still chosen by their resolvers. Either way a registered row binds the node it bound
+// before, and it is still registered by an internal call (§5 item 4).
 //
 // Like a built-in type's entry (§3.6 item 2), the tier is built once per process and the same tier
 // is registered into every builder, so building an environment does not grow with the catalog. It
@@ -135,8 +138,76 @@ var builtinTier = sync.OnceValue(func() *reservedTier {
 	registerCatalogRows(t)
 	registerResolverHooks(t)
 	t.index()
+	t.attachRowKernels()
 	return t
 })
+
+// rowKernel is an engine kernel implementing a catalog row (kernels.toml builtin,
+// builtin-registration.md §7 step 6c item 1): at the argument types types, or at every type tuple
+// of the row when whole.
+type rowKernel struct {
+	kernel *engineKernelRow
+	bind   kernelBinder
+	types  []scalarType
+	whole  bool
+}
+
+// attachRowKernels attaches each kernel's builtin entries to the rows they name (operatorDesc.kernels),
+// once, while the process-wide tier is built: an entry by families to the row with exactly those
+// argument families, one by types to the row of its name and arity whose families admit them
+// (verify.rb check 22 holds that there is exactly one).
+func (t *reservedTier) attachRowKernels() {
+	for i := range engineKernelRows {
+		k := &engineKernelRows[i]
+		bind := engineKernelBinders[k.name]
+		for _, b := range k.builtin {
+			for _, o := range t.byName[b.name] {
+				if len(o.ArgFamilies) != len(b.types) {
+					continue
+				}
+				if b.families {
+					if slices.Equal(o.ArgFamilies, b.types) {
+						o.kernels = append(o.kernels, rowKernel{kernel: k, bind: bind, whole: true})
+					}
+					continue
+				}
+				types := make([]scalarType, len(b.types))
+				match := true
+				for j, name := range b.types {
+					st, ok := scalarTypeFromName(name)
+					if !ok {
+						panic("BUG: kernels.toml " + k.name + " names unknown type " + name)
+					}
+					types[j] = st
+					match = match && familyMatches(o.ArgFamilies[j], resolvedTypeOf(st))
+				}
+				if match {
+					o.kernels = append(o.kernels, rowKernel{kernel: k, bind: bind, types: types})
+				}
+			}
+		}
+	}
+}
+
+// kernelAt is the kernel implementing row o at argument types tys; nil when none does (a row a
+// resolver hook types).
+func (o *operatorDesc) kernelAt(tys []resolvedType) *rowKernel {
+	for i := range o.kernels {
+		rk := &o.kernels[i]
+		if rk.whole {
+			return rk
+		}
+		match := len(rk.types) == len(tys)
+		for j := 0; match && j < len(tys); j++ {
+			st, ok := resolvedToScalar(tys[j])
+			match = ok && st == rk.types[j]
+		}
+		if match {
+			return rk
+		}
+	}
+	return nil
+}
 
 // registerReservedTier registers the reserved component's function and operator tier (only while
 // registerBuiltins seeds the builder, and once).

@@ -966,7 +966,8 @@ Reopening either feature is a new decision, which would narrow the tripwire abov
 non-SQL languages. [builtin-registration.md](builtin-registration.md) D12 (decided 2026-12-09;
 step D12a built 2026-12-09) narrows it for one language:
 `CREATE FUNCTION … LANGUAGE internal AS '<kernel>'`, which binds one of jed's engine kernels
-(`int64_add`) or a kernel the host registered by name, is legal DDL under `allow_ddl` (and
+(`int64_add`; one kernels.toml does not offer, `host = false`, is `0A000`, extensibility.md
+§4.2.5) or a kernel the host registered by name, is legal DDL under `allow_ddl` (and
 `allow_host_kernels` for a host kernel; corpus `ddl/create_function_jed.test`), as are `CREATE
 OPERATOR`, `CREATE AGGREGATE` and `CREATE CAST … WITH FUNCTION` over such functions (step D12b,
 `allow_ddl` alone; corpus `ddl/create_operator_jed.test` and its siblings; builtin-registration.md

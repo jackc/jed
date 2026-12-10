@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -489,10 +490,10 @@ func TestCostScheduleMatchesSpec(t *testing.T) {
 }
 
 // TestRegistryCoversCatalog guards the function registry (extensibility.md §5): resolution is
-// data-driven over the generated catalog tables, but the scalar kernel id (scalarFuncID) and the
-// result-code / plan interpreters stay hand-written per core. A catalog row added without a
-// matching kernel id, or with a result code no interpreter handles, fails here — not silently at
-// some query's resolve.
+// data-driven over the generated catalog tables, but a scalar function row's engine kernel binding
+// and the result-code / plan interpreters stay hand-written per core. A catalog row added without a
+// kernel at every type tuple, or with a result code no interpreter handles, fails here — not
+// silently at some query's resolve.
 func TestRegistryCoversCatalog(t *testing.T) {
 	t.Parallel()
 	probe := func(fam string) resolvedType {
@@ -635,7 +636,27 @@ func TestRegistryCoversCatalog(t *testing.T) {
 		for j, fam := range o.ArgFamilies {
 			tys[j] = probe(fam)
 		}
-		_ = scalarFuncID(o.Name, tys) // panics if the name has no kernel id
+		// Every tuple of the row's member types binds an engine kernel (kernels.toml builtin), unless
+		// a resolver hook types the row's name.
+		tuples := [][]resolvedType{{}}
+		if builtinTier().scalarHook(o.Name) != hookNone {
+			tuples = nil
+		}
+		for _, fam := range o.ArgFamilies {
+			var next [][]resolvedType
+			for _, tu := range tuples {
+				for _, st := range familyMembers(fam) {
+					next = append(next, append(slices.Clone(tu), resolvedTypeOf(st)))
+				}
+			}
+			tuples = next
+		}
+		for _, tu := range tuples {
+			rk := o.kernelAt(tu)
+			if rk == nil || rk.bind == nil {
+				t.Fatalf("function %s %v has no engine kernel at %v", o.Name, o.ArgFamilies, tu)
+			}
+		}
 		// The result code is "promoted" or a literal scalar-type id.
 		if _, ok := scalarTypeFromName(o.Result); o.Result != "promoted" && !ok {
 			t.Fatalf("function %s has unhandled result code %s", o.Name, o.Result)

@@ -145,8 +145,11 @@ eval *logic* they dispatch to stays hand-written (§2).
   (`ENGINE_KERNEL_ROWS` / `engineKernelRows`): each kernel's name, contract slots (layout classes,
   plus the built-in types derived for each class from `scalars.toml`'s ranges, or the listed types)
   and facts, with the cost units resolved from the schedule. `spec/functions/verify.rb` cross-checks
-  each kernel against the built-in catalog row it names. Binding a kernel name to the node that runs
-  it stays hand-written per core, with a test that the two name sets agree. The same files carry the
+  each kernel against the built-in catalog row it names, and that every scalar function row no
+  resolver hook types is implemented by exactly one kernel per argument-type tuple (check 28); each
+  generated kernel row carries its `builtin` entries and its `host` offer, from which a core attaches
+  a catalog row's kernels. Binding a kernel name to the node that runs it stays hand-written per
+  core, with a test that the two name sets agree. The same files carry the
   **type codecs** (`[[codec]]`, `ENGINE_CODEC_ROWS` / `engineCodecRows`;
   [builtin-registration.md §3.6](builtin-registration.md) item 1): each codec's name, its type, that
   type's class and `bytes(n)` width (derived from `scalars.toml`), its typmod packing, session input

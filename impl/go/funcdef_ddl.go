@@ -100,6 +100,9 @@ func (db *engine) executeCreateFunction(cf *createFunction) (outcome, error) {
 	}
 	k := lookupKernel(base, cf.Kernel)
 	if k.engine == nil && k.host == nil {
+		if ek, ok := engineKernelNamed(cf.Kernel); ok && kernelComponent(cf.Kernel) == "" {
+			return outcome{}, ek.notOffered("function " + d.Name)
+		}
 		if kernelComponent(cf.Kernel) == "" {
 			return outcome{}, newError(UndefinedFunction, fmt.Sprintf("there is no built-in function named %q", cf.Kernel))
 		}

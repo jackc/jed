@@ -78,10 +78,11 @@
 #      unique and snake_case; each slot has exactly one non-empty `classes` (layout_classes.toml ids)
 #      or `types` (scalars.toml ids); the facts are well-formed (traps = false needs errors = [] and
 #      immutable; preserves_equality needs traps = false; errors in registry.toml; cost units in
-#      ../cost/schedule.toml). Each `builtin` signature names a catalog row of that name and arity
-#      whose arg_families admit its types, whose facts equal the kernel's (volatility, traps,
-#      preserves_equality, strict ⇔ null = "propagates", errors, cost), and whose argument types and
-#      result type meet the kernel's contract.
+#      ../cost/schedule.toml; host, when present, a boolean). Each `builtin` signature names a
+#      catalog row of that name and arity whose arg_families admit its types (or, in its `families`
+#      form, a row with exactly those families, at every tuple of their member types), whose facts
+#      equal the kernel's (volatility, traps, preserves_equality, strict ⇔ null = "propagates",
+#      errors, cost), and whose argument types and result type meet the kernel's contract.
 #  23. scalars.toml's `role` (builtin-registration.md D6): a boolean on every type; boolean, text
 #      and each literal source's default type (i64, decimal) are role types.
 #  24. compare.toml's [[promotion]] and [[comparable]] rows are derived (D8, D9): over every ordered
@@ -109,6 +110,9 @@
 #      name that is not an aggregate, a window function, a grammar form (grouping, merge_action) or
 #      reserved with no resolver (generate_subscripts, string_to_table) has a scalar or FROM hook,
 #      and every [[set_returning]] row a FROM hook.
+#  28. The row kernels (builtin-registration.md §7 step 6c item 1): every catalog.toml scalar function
+#      row no scalar resolver hook types (the range constructors included in the hooked names) has
+#      each tuple of its families' member types implemented by exactly one kernel's `builtin` entry.
 #
 # Exit 0 = catalog is internally coherent and cross-references resolve; nonzero =
 # the offending problem.
@@ -550,12 +554,15 @@ def main
   # (27) the resolver hooks
   hooks = check_resolver_hooks(catalog, operators, set_returning, kernels, codecs)
 
+  # (28) every scalar function row no hook types has its kernels
+  row_kernels = check_row_kernels(operators, scalars["type"] || [], kernels, hooks, ranges["range"] || [])
+
   # (23)–(25) the role types and D9's one algorithm against the tables it derives from
   check_roles(compare, scalars)
   pairs = check_derived_comparison(compare, scalars, casts)
   sets = check_unknown_rule(operators, scalars, coercions)
 
-  puts "OK: #{operators.length} operators, #{aggregates.length} aggregates, #{set_returning.length} set-returning, #{windows.length} window, #{coercions.length} argument coercions, #{kernels.length} engine kernels, #{codecs.length} type codecs, #{hooks.length} resolver hooks, #{pairs} type pairs and #{sets} unknown-argument candidate sets cross-checked — catalog coherent"
+  puts "OK: #{operators.length} operators, #{aggregates.length} aggregates, #{set_returning.length} set-returning, #{windows.length} window, #{coercions.length} argument coercions, #{kernels.length} engine kernels, #{codecs.length} type codecs, #{hooks.length} resolver hooks, #{row_kernels} function rows implemented by kernels, #{pairs} type pairs and #{sets} unknown-argument candidate sets cross-checked — catalog coherent"
 end
 
 # The literal sources of the [[arg_coercion]] table and the family each belongs to (its default
@@ -973,7 +980,7 @@ end
 
 # (22) the engine-kernel catalog (kernels.toml).
 KERNEL_FIELDS = %w[name args result volatility strict traps preserves_equality errors cost builtin].freeze
-KERNEL_OPTIONAL = %w[result_byte_cost keeps_inputs builtin_cast].freeze
+KERNEL_OPTIONAL = %w[result_byte_cost keeps_inputs builtin_cast host].freeze
 
 # The value range an integer layout class holds: a two's-complement integer of its body width.
 def class_range(cls)
@@ -1045,6 +1052,7 @@ def check_kernels(operators, scalars, error_codes)
     if k.key?("keeps_inputs") && ![true, false].include?(k["keeps_inputs"])
       fail!("kernel #{id}: keeps_inputs must be a boolean")
     end
+    fail!("kernel #{id}: host must be a boolean") if k.key?("host") && ![true, false].include?(k["host"])
     if k.key?("result_byte_cost") && !units.include?(k["result_byte_cost"])
       fail!("kernel #{id}: result_byte_cost #{k['result_byte_cost'].inspect} is not a schedule.toml unit")
     end
@@ -1070,31 +1078,65 @@ def check_kernel_cast(k, c, casts, scalar_by_id, class_by_id)
   fail!("kernel #{id}: builtin_cast #{pair}: preserves_equality differs from casts.toml") unless row.fetch("preserves_equality", false) == k["preserves_equality"]
 end
 
-# One `builtin` signature of kernel k against the catalog row it names.
-def check_kernel_builtin(k, b, operators, scalar_by_id, class_by_id)
+# The scalars.toml types of each family, in file order.
+def family_members(scalar_by_id)
+  scalar_by_id.values.group_by { |t| t["family"] }.transform_values { |ts| ts.map { |t| t["id"] } }
+end
+
+# The argument type tuples a `builtin` entry names: its args, or every tuple of its families'
+# member types.
+def builtin_tuples(b, scalar_by_id)
+  return [b["args"]] if b.key?("args")
+
+  members = family_members(scalar_by_id)
+  lists = b["families"].map { |f| members.fetch(f, []) }
+  lists.empty? ? [[]] : lists[0].product(*lists[1..])
+end
+
+# The catalog row a `builtin` entry names: by exact argument types ({ name, args }: the one row of
+# that name and arity whose families admit them) or as a whole row ({ name, families }).
+def builtin_row(k, b, operators, scalar_by_id)
   id = k["name"]
-  sig = "#{b['name']}(#{Array(b['args']).join(', ')})"
-  fail!("kernel #{id}: builtin #{b.inspect} needs exactly name and args") unless b.is_a?(Hash) && b.keys.sort == %w[args name]
-  args = b["args"]
-  fail!("kernel #{id}: builtin #{sig}: arity #{args.length} != the kernel's #{k['args'].length}") unless args.length == k["args"].length
-  args.each { |t| fail!("kernel #{id}: builtin #{sig}: unknown type #{t.inspect}") unless scalar_by_id.key?(t) }
+  ok = b.is_a?(Hash) && (b.keys.sort == %w[args name] || b.keys.sort == %w[families name])
+  fail!("kernel #{id}: builtin #{b.inspect} needs exactly name and args, or name and families") unless ok
+  list = b["args"] || b["families"]
+  sig = "#{b['name']}(#{Array(list).join(', ')})"
+  fail!("kernel #{id}: builtin #{sig}: arity #{list.length} != the kernel's #{k['args'].length}") unless list.length == k["args"].length
+  if b.key?("families")
+    members = family_members(scalar_by_id)
+    list.each { |f| fail!("kernel #{id}: builtin #{sig}: #{f.inspect} is no scalars.toml family") unless members.key?(f) }
+    rows = operators.select { |o| o["name"] == b["name"] && o["arg_families"] == list }
+    fail!("kernel #{id}: builtin #{sig}: no catalog row of that name has those families") if rows.empty?
+    return [rows.first, sig]
+  end
+  list.each { |t| fail!("kernel #{id}: builtin #{sig}: unknown type #{t.inspect}") unless scalar_by_id.key?(t) }
   rows = operators.select do |o|
-    o["name"] == b["name"] && o["arity"] == args.length &&
-      o["arg_families"].zip(args).all? { |fam, t| fam == "any" || fam == scalar_by_id[t]["family"] }
+    o["name"] == b["name"] && o["arity"] == list.length &&
+      o["arg_families"].zip(list).all? { |fam, t| fam == "any" || fam == scalar_by_id[t]["family"] }
   end
   fail!("kernel #{id}: builtin #{sig}: no catalog row of that name admits those types") if rows.empty?
   fail!("kernel #{id}: builtin #{sig}: more than one catalog row admits those types") if rows.length > 1
-  row = rows.first
-  result = row["result"]
-  if result == "promoted"
-    fail!("kernel #{id}: builtin #{sig}: a promoted result needs one argument type") unless args.uniq.length == 1
-    result = args.first
+  [rows.first, sig]
+end
+
+# One `builtin` signature of kernel k against the catalog row it names: at each of its argument type
+# tuples the types and the row's result meet the kernel's contract, and the row's facts are the
+# kernel's.
+def check_kernel_builtin(k, b, operators, scalar_by_id, class_by_id)
+  id = k["name"]
+  row, sig = builtin_row(k, b, operators, scalar_by_id)
+  builtin_tuples(b, scalar_by_id).each do |args|
+    result = row["result"]
+    if result == "promoted"
+      fail!("kernel #{id}: builtin #{sig}: a promoted result needs one argument type") unless args.uniq.length == 1
+      result = args.first
+    end
+    fail!("kernel #{id}: builtin #{sig}: result #{result.inspect} is not a scalar id") unless scalar_by_id.key?(result)
+    args.each_with_index do |t, i|
+      fail!("kernel #{id}: builtin #{sig}: argument #{i + 1} (#{t}) does not meet the kernel's contract") unless slot_admits?(k["args"][i], t, scalar_by_id, class_by_id)
+    end
+    fail!("kernel #{id}: builtin #{sig}: result #{result} does not meet the kernel's contract") unless slot_admits?(k["result"], result, scalar_by_id, class_by_id)
   end
-  fail!("kernel #{id}: builtin #{sig}: result #{result.inspect} is not a scalar id") unless scalar_by_id.key?(result)
-  args.each_with_index do |t, i|
-    fail!("kernel #{id}: builtin #{sig}: argument #{i + 1} (#{t}) does not meet the kernel's contract") unless slot_admits?(k["args"][i], t, scalar_by_id, class_by_id)
-  end
-  fail!("kernel #{id}: builtin #{sig}: result #{result} does not meet the kernel's contract") unless slot_admits?(k["result"], result, scalar_by_id, class_by_id)
   facts = {
     "volatility" => row["volatility"],
     "traps" => row.fetch("traps", true),
@@ -1108,6 +1150,37 @@ def check_kernel_builtin(k, b, operators, scalar_by_id, class_by_id)
   return if !row.key?("cost") && k["cost"] == "operator_eval"
 
   fail!("kernel #{id}: builtin #{sig}: the catalog row's cost #{row['cost'].inspect} differs from the kernel's #{k['cost']}")
+end
+
+# (28) the row kernels (builtin-registration.md §7 step 6c item 1 (a)): every catalog scalar
+# function row no resolver hook types has each of its argument type tuples implemented by exactly one
+# kernel's `builtin` entry. Returns the number of rows covered.
+def check_row_kernels(operators, scalars, kernels, hooks, ranges)
+  scalar_by_id = scalars.to_h { |t| [t["id"], t] }
+  hooked = hooks.select { |h| h["call"] == "scalar" }.flat_map { |h| h["functions"] }.to_set
+  if hooks.any? { |h| h.fetch("range_constructors", false) }
+    ranges.each { |r| hooked << r["id"]; Array(r["aliases"]).each { |a| hooked << a } }
+  end
+  covered = Hash.new { |h, key| h[key] = [] }
+  kernels.each do |k|
+    k["builtin"].each do |b|
+      row, = builtin_row(k, b, operators, scalar_by_id)
+      builtin_tuples(b, scalar_by_id).each { |args| covered[[row.object_id, args]] << k["name"] }
+    end
+  end
+  rows = operators.select { |o| o["kind"] == "function" && !hooked.include?(o["name"]) }
+  rows.each do |o|
+    sig = "#{o['name']}(#{o['arg_families'].join(', ')})"
+    o["arg_families"].each do |f|
+      fail!("catalog.toml: function #{sig}: family #{f} has no member types to implement") if family_members(scalar_by_id).fetch(f, []).empty?
+    end
+    builtin_tuples({ "families" => o["arg_families"] }, scalar_by_id).each do |args|
+      ks = covered[[o.object_id, args]]
+      fail!("catalog.toml: function #{sig} has no kernel at (#{args.join(', ')}) (kernels.toml builtin)") if ks.empty?
+      fail!("catalog.toml: function #{sig} has more than one kernel at (#{args.join(', ')}): #{ks.join(', ')}") if ks.length > 1
+    end
+  end
+  rows.length
 end
 
 main

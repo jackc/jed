@@ -1,6 +1,7 @@
 package jed
 
 import (
+	"context"
 	"slices"
 	"strconv"
 	"strings"
@@ -48,15 +49,22 @@ func TestEngineKernelBindersMatchCatalog(t *testing.T) {
 	}
 }
 
-// EngineKernels lists the generated catalog, row for row, as a fresh copy.
+// EngineKernels lists the generated catalog's offered kernels (host = true), row for row, as a fresh
+// copy.
 func TestEngineKernelsEnumeration(t *testing.T) {
 	t.Parallel()
 	list := EngineKernels()
-	if len(list) != len(engineKernelRows) {
-		t.Fatalf("%d kernels listed, catalog has %d", len(list), len(engineKernelRows))
+	var offered []*engineKernelRow
+	for i := range engineKernelRows {
+		if engineKernelRows[i].host {
+			offered = append(offered, &engineKernelRows[i])
+		}
+	}
+	if len(list) != len(offered) {
+		t.Fatalf("%d kernels listed, catalog offers %d", len(list), len(offered))
 	}
 	for i, info := range list {
-		k := &engineKernelRows[i]
+		k := offered[i]
 		if info.Name != k.name || len(info.Args) != len(k.args) || info.Volatility != k.volatility ||
 			info.Strict != k.strict || info.Traps != k.traps || info.PreservesEquality != k.preservesEquality || info.KeepsInputs != k.keepsInputs ||
 			info.Cost != k.cost || info.ResultByteCost != k.resultByteCost || !slices.Equal(info.Errors, k.errors) {
@@ -147,6 +155,38 @@ func TestEngineKernelContract(t *testing.T) {
 		}
 	}
 	wantCode(t, b.RegisterFunction(NewEngineKernelFunction("s_add", []string{"i64", "i64"}, "i64", "int16_add")), "22023")
+}
+
+// A catalog row's kernel that kernels.toml does not yet offer (host = false, builtin-registration.md
+// §7 step 6c item 1) is 0A000 wherever a registration could name it — a host function, a cast, a
+// CREATE FUNCTION definition — and EngineKernels does not list it; an unknown name stays 42883.
+func TestEngineKernelNotOffered(t *testing.T) {
+	t.Parallel()
+	k, ok := engineKernelNamed("decimal_sqrt")
+	if !ok || k.host {
+		t.Fatalf("decimal_sqrt: found %v, offered %v", ok, ok && k.host)
+	}
+	for _, info := range EngineKernels() {
+		if info.Name == "decimal_sqrt" {
+			t.Fatal("EngineKernels lists an unoffered kernel")
+		}
+	}
+	b := kernelTypesBuilder(t)
+	err := b.RegisterFunction(NewEngineKernelFunction("root", []string{"decimal"}, "decimal", "decimal_sqrt"))
+	wantCode(t, err, "0A000")
+	if !strings.Contains(err.Error(), "engine kernel decimal_sqrt is not offered to a registration") {
+		t.Fatalf("message %q", err.Error())
+	}
+	wantCode(t, b.RegisterCast(NewEngineKernelCast("money", "i64", "integer_to_hex", CastExplicit)), "0A000")
+	db, err := CreateMemory(MemoryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(context.Background(), "CREATE FUNCTION root(decimal) RETURNS decimal LANGUAGE internal AS 'decimal_sqrt'")
+	wantCode(t, err, "0A000")
+	_, err = db.Exec(context.Background(), "CREATE FUNCTION root(decimal) RETURNS decimal LANGUAGE internal AS 'decimal_root'")
+	wantCode(t, err, "42883")
 }
 
 // A registration takes the kernel's facts for every fact it does not declare.
