@@ -295,7 +295,7 @@ func (db *engine) resolveHostSRF(name string, args []*exprNode, argNames []*stri
 		if err != nil {
 			return nil, nil, err
 		}
-		table = srfTable(name, alias, colTy)
+		table = db.srfTable(name, alias, colTy)
 		// The column carries the call's input collation as an implicit one, as a built-in
 		// set-returning function's does (collation.md §1).
 		if t.collatable() {

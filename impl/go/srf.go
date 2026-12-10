@@ -34,17 +34,17 @@ func (db *engine) resolveSRF(name string, args []*exprNode, argNames []*string, 
 		argScope := &scope{rels: nil, parent: parent, catalog: db, allowSubquery: true, ctes: ctes, hints: scopeHints{lateralActive: true}}
 		return db.resolveHostSRF(name, args, argNames, alias, columnDefs, argScope, ptypes)
 	}
-	if reg.hasSetFunction(name) && !isSetReturningName(name) {
+	if reg.hasSetFunction(name) && !reg.reservedTier().isSetReturningName(name) {
 		return hostSet()
 	}
 	// A host window function is called only with OVER (PostgreSQL's 42809 in FROM too).
-	if reg.hasWindowFunction(name) && !isSetReturningName(name) {
+	if reg.hasWindowFunction(name) && !reg.reservedTier().isSetReturningName(name) {
 		return nil, nil, windowRequiresOver(name)
 	}
 	probe := &scope{rels: nil, parent: parent, catalog: db, allowSubquery: true, ctes: ctes, hints: scopeHints{lateralActive: true}}
 	var tbl *catTable
 	var sp *srfPlan
-	_, _, err := hostOperandStep(probe, name, args, setReturningFamilies(name),
+	_, _, err := hostOperandStep(probe, name, args, setReturningFamilies(reg.reservedTier(), name),
 		func(ops []exprNode) (*rExpr, resolvedType, error) {
 			a := args
 			if ops != nil {
@@ -158,7 +158,7 @@ func (db *engine) resolveSRFAsWritten(name string, args []*exprNode, argNames []
 		if lname == "jsonb_path_query_tz" {
 			ptypes.nonimmutable = true
 		}
-		return srfTable(lname, alias, scalarT(scalarJsonb)), &srfPlan{kind: srfJsonbPathQuery, args: rargs}, nil
+		return db.srfTable(lname, alias, scalarT(scalarJsonb)), &srfPlan{kind: srfJsonbPathQuery, args: rargs}, nil
 	}
 	return nil, nil, newError(UndefinedFunction, "function does not exist: "+name).hinted(hintFunctionNoMatch)
 }
@@ -183,7 +183,7 @@ func (db *engine) resolveJSONSrf(name string, kind srfKind, colTy dataType, json
 	if !ok {
 		return nil, nil, noFuncOverload(name)
 	}
-	return srfTable(name, alias, colTy), &srfPlan{kind: kind, args: []*rExpr{r}}, nil
+	return db.srfTable(name, alias, colTy), &srfPlan{kind: kind, args: []*rExpr{r}}, nil
 }
 
 // resolveJSONEach resolves a json/jsonb TWO-column SRF (B3 — jsonb_each / jsonb_each_text,
@@ -523,7 +523,7 @@ func (db *engine) resolveGenerateSeries(args []*exprNode, alias *string, argScop
 	} else if !haveResult {
 		result = scalarInt64
 	}
-	return srfTable("generate_series", alias, scalarT(result)), &srfPlan{kind: srfGenerateSeries, args: rargs}, nil
+	return db.srfTable("generate_series", alias, scalarT(result)), &srfPlan{kind: srfGenerateSeries, args: rargs}, nil
 }
 
 // resolveUnnest resolves unnest(anyarray) (spec/design/array-functions.md §9, §13): the single
@@ -575,7 +575,7 @@ func (db *engine) resolveUnnest(args []*exprNode, alias *string, columnDefs []ty
 		if err != nil {
 			return nil, nil, err
 		}
-		table := srfTable("unnest", alias, elemTy)
+		table := db.srfTable("unnest", alias, elemTy)
 		// The column carries the array's collation as an implicit one, like a derived-table column
 		// (spec/design/collation.md §1 "A text[] carries its elements' collation").
 		if t.collatable() {
@@ -753,7 +753,7 @@ func (db *engine) resolveRegexSRF(name string, args []*exprNode, alias *string, 
 	if name == "regexp_matches" {
 		kind, colTy = srfRegexpMatches, arrayT(scalarT(scalarText))
 	}
-	table := srfTable(name, alias, colTy)
+	table := db.srfTable(name, alias, colTy)
 	d, err := combineDerivPtrs(argScope, args)
 	if err != nil {
 		return nil, nil, err
@@ -767,10 +767,10 @@ func (db *engine) resolveRegexSRF(name string, args []*exprNode, alias *string, 
 // NAME is srfColumnName's, and its TYPE is colTy (the promoted integer for generate_series, the
 // bound element type for unnest). The relation is marked as a scalar function's, so its label also
 // works as a whole-row reference to its column (scope.resolveBare).
-func srfTable(funcName string, alias *string, colTy dataType) *catTable {
+func (db *engine) srfTable(funcName string, alias *string, colTy dataType) *catTable {
 	return &catTable{
 		Name:       funcName,
-		Columns:    []catColumn{{Name: srfColumnName(funcName, alias), Type: colTy}},
+		Columns:    []catColumn{{Name: srfColumnName(db.hostRegistry().reservedTier(), funcName, alias), Type: colTy}},
 		ScalarFunc: true,
 	}
 }
@@ -780,8 +780,8 @@ func srfTable(funcName string, alias *string, colTy dataType) *catTable {
 // function with a named OUT parameter (jsonb_array_elements → value) is named by it even under a
 // table alias; any other is named by the table alias when one is given, else by the function name.
 // A column-alias list renames the result afterwards (applySRFColumnAliases).
-func srfColumnName(funcName string, alias *string) string {
-	for _, d := range setReturning {
+func srfColumnName(t *reservedTier, funcName string, alias *string) string {
+	for _, d := range t.setReturningRows(funcName) {
 		if d.Name != funcName {
 			continue
 		}

@@ -16,12 +16,13 @@ import (
 // (matchPoly/polyResultType), and the per-family resolve* entry points — scalar, variadic, array,
 // range (ctor/op/setop), regex, JSON access/contains/has-key/concat/delete and the SQL/JSON functions,
 // concat, make_interval/make_timestamp, and set operators. The catalog data itself is generated
-// (operators.go); this is the hand-written resolution over it.
+// (operators.go) and registered as the registry's reserved tier (reserved_tier.go); this is the
+// hand-written resolution over it.
 
 // === Function registry (spec/design/extensibility.md §5) ============================
 // Resolution for the named scalar functions and the aggregates is DATA-DRIVEN: instead of
 // re-encoding the name set in hand-written switches (the old known-name gate + result-type
-// match + name→variant match), it consults the generated catalog descriptor tables (Operators
+// match + name→variant match), it consults the registry's reserved tier of catalog rows (Operators
 // rows with Kind=="function", and Aggregates) through the lookups below, keyed by (name,
 // arg_families). The per-row KERNEL is still reached by id (scalarFunc / aggPlan) and
 // hand-written per core — §5 forbids codegenning the kernels. The only function-specific
@@ -80,31 +81,8 @@ func familyMatches(slot string, t resolvedType) bool {
 	return slot == "any" || argFamily(t) == slot
 }
 
-// isScalarFuncName reports whether name (exact) is a registered scalar function (catalog
-// Kind=="function") — the data-driven replacement for the old hand-written known-name gate.
-func isScalarFuncName(name string) bool {
-	for i := range operators {
-		if operators[i].Kind == "function" && operators[i].Name == name {
-			return true
-		}
-	}
-	return false
-}
-
-// isVariadicFuncName reports whether name (exact) is a VARIADIC scalar function
-// (array-functions.md §12) — a Kind=="function" row with Variadic set (num_nulls/num_nonnulls).
-// Data-driven, so adding a variadic row to the catalog wires it here without touching this gate.
-func isVariadicFuncName(name string) bool {
-	for i := range operators {
-		if operators[i].Kind == "function" && operators[i].Variadic && operators[i].Name == name {
-			return true
-		}
-	}
-	return false
-}
-
 // variadicFuncID maps a VARIADIC function name to its kernel id (array-functions.md §12). Total
-// over the catalog's variadic-function names (isVariadicFuncName gates the call).
+// over the catalog's variadic-function names (reservedTier.isVariadicFunc gates the call).
 func variadicFuncID(name string) variadicFunc {
 	switch name {
 	case "num_nulls":
@@ -125,10 +103,9 @@ func variadicFuncID(name string) variadicFunc {
 // lookupScalarOverload returns the matched scalar-function overload row for name over the resolved
 // argument types: the Kind=="function" catalog row whose ArgFamilies agree by arity + per-slot
 // family. nil ⇒ no overload (42883). make_interval resolves on its own named/defaulted path (§11).
-func lookupScalarOverload(name string, tys []resolvedType) *operatorDesc {
-	for i := range operators {
-		o := &operators[i]
-		if o.Kind != "function" || o.Name != name || len(o.ArgFamilies) != len(tys) {
+func (t *reservedTier) lookupScalarOverload(name string, tys []resolvedType) *operatorDesc {
+	for _, o := range t.functionRows(name) {
+		if len(o.ArgFamilies) != len(tys) {
 			continue
 		}
 		match := true
@@ -149,17 +126,17 @@ func lookupScalarOverload(name string, tys []resolvedType) *operatorDesc {
 // types, where an argument of the untyped NULL type (a bare NULL, or a $N with no context) is
 // unknown-typed and adopts a slot's family (functions.md §9.1). nil, nil when no built-in row
 // matches (the caller tries the host registry, then 42883); 42725 when the overloads cannot decide.
-func selectScalarOverload(name string, tys []resolvedType) (*operatorDesc, error) {
+func (t *reservedTier) selectScalarOverload(name string, tys []resolvedType) (*operatorDesc, error) {
 	anyUnknown := false
-	for _, t := range tys {
-		if t.kind == rtNull {
+	for _, ty := range tys {
+		if ty.kind == rtNull {
 			anyUnknown = true
 		}
 	}
 	if !anyUnknown {
-		return lookupScalarOverload(name, tys), nil
+		return t.lookupScalarOverload(name, tys), nil
 	}
-	return selectUnknownOverload(name, tys, nil)
+	return t.selectUnknownOverload(name, tys, nil)
 }
 
 // literalAdapts reports whether a bare string literal can be read as a value of a slot's family:
@@ -176,12 +153,11 @@ func literalAdapts(slot string) bool {
 // selectUnknownOverload is the unknown-argument rule of functions.md §9.1. An argument of the
 // untyped NULL type is unknown and matches any slot; so is a position marked in literals (a bare
 // string literal), which matches only the slots literalAdapts admits.
-func selectUnknownOverload(name string, tys []resolvedType, literals []bool) (*operatorDesc, error) {
+func (t *reservedTier) selectUnknownOverload(name string, tys []resolvedType, literals []bool) (*operatorDesc, error) {
 	unknown := func(i int) bool { return tys[i].kind == rtNull || (literals != nil && literals[i]) }
 	var candidates []*operatorDesc
-	for i := range operators {
-		o := &operators[i]
-		if o.Kind != "function" || o.Name != name || len(o.ArgFamilies) != len(tys) {
+	for _, o := range t.functionRows(name) {
+		if len(o.ArgFamilies) != len(tys) {
 			continue
 		}
 		match := true
@@ -312,11 +288,10 @@ func pickCategoryCandidate(candidates [][]catPair, unknown []bool) int {
 
 // builtinOperatorSlots is the slot categories of the built-in binary operators spelled symbol, the
 // candidates PostgreSQL weighs beside a host operator's when every operand is unknown-typed.
-func builtinOperatorSlots(symbol string) [][]catPair {
+func (t *reservedTier) builtinOperatorSlots(symbol string) [][]catPair {
 	var out [][]catPair
-	for i := range operators {
-		o := &operators[i]
-		if o.Symbol != symbol || len(o.ArgFamilies) != 2 {
+	for _, o := range t.symbolRows(symbol) {
+		if len(o.ArgFamilies) != 2 {
 			continue
 		}
 		row := make([]catPair, 2)
@@ -689,22 +664,6 @@ func resolvedScalarType(t resolvedType) scalarType {
 // unification: one type variable ELEM, bound from an anyarray slot's element type and an anyelement
 // slot's type by structural equality, read back into the reserved result codes anyarray (= ELEM[])
 // and anyelement (= ELEM).
-
-// isArrayFuncName reports whether name (exact) is a polymorphic array function — a
-// Kind=="function" catalog row whose ArgFamilies mention anyarray/anyelement. Data-driven.
-func isArrayFuncName(name string) bool {
-	for i := range operators {
-		o := &operators[i]
-		if o.Kind == "function" && o.Name == name {
-			for _, f := range o.ArgFamilies {
-				if isArraySlot(f) || isElementSlot(f) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
 
 // arrayFuncID is the kernel id for array function name (each name is single-arity). Total over the
 // catalog's array-function names (TestRegistryCoversCatalog).
@@ -1100,7 +1059,7 @@ func resolveArrayTextFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramT
 	// The overload's catalog volatility: array_to_string is stable (a timestamptz element renders in
 	// the session zone, as in PostgreSQL), so it neither folds nor enters an index; string_to_array
 	// is immutable.
-	desc := scalarFuncDescArity(name, len(fc.Args))
+	desc := reservedOf(s).scalarFuncDescArity(name, len(fc.Args))
 	params.nonimmutable = params.nonimmutable || desc.Volatility != "immutable"
 	return &rExpr{kind: reArrayFunc, afunc: arrayFuncID(name), sargs: rargs, immutableCall: desc.Volatility == "immutable"}, result, nil
 }
@@ -1119,14 +1078,7 @@ func resolveArrayFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	name := fc.Name
 	// Each array-function name is single-overload; find its row by (name, arity). A wrong argument
 	// count matches no overload (42883), exactly as a missing scalar overload does.
-	var desc *operatorDesc
-	for i := range operators {
-		o := &operators[i]
-		if o.Kind == "function" && o.Name == name && o.Arity == len(fc.Args) {
-			desc = o
-			break
-		}
-	}
+	desc := reservedOf(s).functionRow(name, len(fc.Args))
 	if desc == nil {
 		return nil, resolvedType{}, noFuncOverload(name)
 	}
@@ -1376,25 +1328,8 @@ func regexFuncNode(s *scope, rfn regexFunc, flagsIdx int, rargs []*rExpr, params
 	return &rExpr{kind: reRegexFunc, rxFunc: rfn, sargs: rargs, rxProgram: prog}, result, nil
 }
 
-// isRangeFuncName reports whether name (exact) is a polymorphic range function — a
-// Kind=="function" catalog row whose ArgFamilies mention anyrange (range-functions.md §1).
-// Data-driven, so a new range-function row wires here without touching this gate.
-func isRangeFuncName(name string) bool {
-	for i := range operators {
-		o := &operators[i]
-		if o.Kind == "function" && o.Name == name {
-			for _, f := range o.ArgFamilies {
-				if f == "anyrange" {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
 // rangeFuncID is the kernel id for range accessor name (each is single-arity, so the name selects the
-// kernel). Total over the catalog's range-function names (isRangeFuncName gates the call).
+// kernel). Total over the catalog's range-function names (reservedTier.isRangeFunc gates the call).
 func rangeFuncID(name string) rangeFunc {
 	switch name {
 	case "lower":
@@ -1624,14 +1559,7 @@ func resolveRangeFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		return nil, resolvedType{}, newError(SyntaxError, "* is only valid as the argument of COUNT")
 	}
 	name := fc.Name
-	var desc *operatorDesc
-	for i := range operators {
-		o := &operators[i]
-		if o.Kind == "function" && o.Name == name && o.Arity == len(fc.Args) {
-			desc = o
-			break
-		}
-	}
+	desc := reservedOf(s).functionRow(name, len(fc.Args))
 	if desc == nil {
 		return nil, resolvedType{}, noFuncOverload(name)
 	}
@@ -1891,9 +1819,8 @@ func resolveConcat(s *scope, lhs, rhs exprNode, ag *aggCtx, params *paramTypes) 
 	tys := []resolvedType{lt, rt}
 	var desc *operatorDesc
 	var elem *resolvedType
-	for i := range operators {
-		o := &operators[i]
-		if o.Kind != "concat" || o.Result != "anycompatiblearray" {
+	for _, o := range reservedOf(s).kindRows("concat") {
+		if o.Result != "anycompatiblearray" {
 			continue
 		}
 		if e, matched := matchPoly(o.ArgFamilies, tys); matched {
@@ -3600,9 +3527,9 @@ func binaryOpSymbol(op binaryOp) string {
 
 // aggregateHasStar reports whether aggregate surface (exact) has a COUNT(*)-style star
 // overload — only COUNT does. The data-driven replacement for the special-cased star arm.
-func aggregateHasStar(surface string) bool {
-	for i := range aggregates {
-		if surfaceMatches(aggregates[i].Surface, surface) && aggregates[i].Arg == "star" {
+func (t *reservedTier) aggregateHasStar(surface string) bool {
+	for _, a := range t.aggregateRows(surface) {
+		if a.Arg == "star" {
 			return true
 		}
 	}
@@ -3612,10 +3539,9 @@ func aggregateHasStar(surface string) bool {
 // lookupAggregateOverload returns the matched aggregate overload row for surface (exact)
 // over a single operand of resolved type t: the Arg=="expr" catalog row whose lone ArgFamilies
 // slot matches. nil ⇒ no overload (42883, e.g. SUM(text)). MIN/MAX/COUNT take "any".
-func lookupAggregateOverload(surface string, t resolvedType) *aggregateDesc {
-	for i := range aggregates {
-		a := &aggregates[i]
-		if surfaceMatches(a.Surface, surface) && a.Arg == "expr" && len(a.ArgFamilies) == 1 && familyMatches(a.ArgFamilies[0], t) {
+func (rt *reservedTier) lookupAggregateOverload(surface string, t resolvedType) *aggregateDesc {
+	for _, a := range rt.aggregateRows(surface) {
+		if a.Arg == "expr" && len(a.ArgFamilies) == 1 && familyMatches(a.ArgFamilies[0], t) {
 			return a
 		}
 	}
@@ -3736,7 +3662,7 @@ func resolveFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 	// The VARIADIC keyword is valid only on a VARIADIC function (array-functions.md §12), built-in
 	// or host-registered (extensibility.md §4.2.7); on any other (non-variadic) name it is 42883 (no
 	// such overload). Caught before the per-kind dispatch.
-	if fc.Variadic && !isVariadicFuncName(name) && !hostRegistryOf(s).hasVariadic(name) {
+	if fc.Variadic && !reservedOf(s).isVariadicFunc(name) && !hostRegistryOf(s).hasVariadic(name) {
 		return nil, resolvedType{}, noFuncOverload(name)
 	}
 	// A host-registered argument reaches a built-in function's slot through a registered implicit
@@ -3746,7 +3672,7 @@ func resolveFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 		fc = hostSlotArgs(s, fc, ag, params)
 		// A resolver-routed function converts a host argument by a retry once its resolution as
 		// written declines (host-types.md §5.2 "A resolver-routed function's argument").
-		if isHandResolvedName(name) {
+		if reservedOf(s).isHandResolved(name) {
 			return resolveHandRoutedCall(s, orig, fc, ag, params)
 		}
 	}
@@ -3769,7 +3695,7 @@ func resolveFuncCallDispatch(s *scope, fc *funcCallExpr, isAgg bool, ag *aggCtx,
 	}
 	// The VARIADIC keyword on a name with no built-in variadic function reaches the host variadic
 	// functions alone (extensibility.md §4.2.7).
-	if fc.Variadic && !isVariadicFuncName(fc.Name) {
+	if fc.Variadic && !reservedOf(s).isVariadicFunc(fc.Name) {
 		return resolveHostOnlyCall(s, fc, ag, params)
 	}
 	m := markProbe(ag, params)
@@ -3785,7 +3711,7 @@ func resolveFuncCallDispatch(s *scope, fc *funcCallExpr, isAgg bool, ag *aggCtx,
 		return hr, ht, herr
 	}
 	rewindProbe(ag, params, m)
-	if !isHandResolvedName(fc.Name) {
+	if !reservedOf(s).isHandResolved(fc.Name) {
 		if conv := hostSlotConvert(s, fc, ag, params); conv != fc {
 			if cr, ct, cerr := resolveFuncCallBuiltinFirst(s, conv, false, ag, params); cerr == nil {
 				return cr, ct, nil
@@ -3831,7 +3757,7 @@ var errGenericFuncCall = errors.New("no dedicated resolver")
 // rejectNamed applies to them as well.
 func resolveGenericFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	name := fc.Name
-	if isScalarFuncName(name) || hostRegistryOf(s).hasFunction(name) {
+	if reservedOf(s).isScalarFunc(name) || hostRegistryOf(s).hasFunction(name) {
 		// A built-in scalar row has no parameter names (those that do have dedicated resolvers), so
 		// a call in named notation reaches the host functions of the name alone (extensibility.md
 		// §4.2.7).
@@ -3866,7 +3792,7 @@ func resolveFuncCallByName(s *scope, fc *funcCallExpr, isAgg bool, ag *aggCtx, p
 		}
 		return nil, resolvedType{}, newError(SyntaxError, "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command")
 	}
-	if isVariadicFuncName(name) {
+	if reservedOf(s).isVariadicFunc(name) {
 		if err := rejectNamed(name, fc.ArgNames); err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -4027,13 +3953,13 @@ func resolveFuncCallByName(s *scope, fc *funcCallExpr, isAgg bool, ag *aggCtx, p
 	// The polymorphic array functions (array-functions.md §2) are also Kind=="function", so they
 	// must be intercepted BEFORE the generic scalar path — their anyarray/anyelement slots need §2
 	// unification, which lookupScalarOverload's exact-family match cannot do.
-	if isArrayFuncName(name) {
+	if reservedOf(s).isArrayFunc(name) {
 		if err := rejectNamed(name, fc.ArgNames); err != nil {
 			return nil, resolvedType{}, err
 		}
 		return resolveArrayFunc(s, fc, ag, params)
 	}
-	if isRangeFuncName(name) {
+	if reservedOf(s).isRangeFunc(name) {
 		if err := rejectNamed(name, fc.ArgNames); err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -4255,26 +4181,14 @@ func rejectNamed(name string, argNames []*string) error {
 
 // scalarFuncDesc returns the lone scalar-function catalog row of this name (e.g. make_interval),
 // reading named/default/family metadata for named-notation resolution (functions.md §11) from the
-// generated catalog table (CLAUDE.md §5) rather than re-hardcoding it.
-func scalarFuncDesc(name string) *operatorDesc {
-	for i := range operators {
-		if operators[i].Kind == "function" && operators[i].Name == name {
-			return &operators[i]
-		}
-	}
-	return nil
-}
+// registry's reserved tier (CLAUDE.md §5) rather than re-hardcoding it.
+func (t *reservedTier) scalarFuncDesc(name string) *operatorDesc { return t.functionRow(name, -1) }
 
 // scalarFuncDescArity is scalarFuncDesc restricted to a given arity — for a named function
 // overloaded on arity (make_timestamptz: a 6-arg session-zone form + a 7-arg explicit-zone form),
 // so named-notation resolution reads the right slot list (functions.md §11).
-func scalarFuncDescArity(name string, arity int) *operatorDesc {
-	for i := range operators {
-		if operators[i].Kind == "function" && operators[i].Name == name && operators[i].Arity == arity {
-			return &operators[i]
-		}
-	}
-	return nil
+func (t *reservedTier) scalarFuncDescArity(name string, arity int) *operatorDesc {
+	return t.functionRow(name, arity)
 }
 
 // familyHint is the type context offered to an untyped literal in a function-argument slot of the
@@ -4389,7 +4303,7 @@ func resolveMakeInterval(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTy
 	if fc.Star {
 		return nil, resolvedType{}, newError(SyntaxError, "* is only valid as the argument of COUNT")
 	}
-	desc := scalarFuncDesc("make_interval")
+	desc := reservedOf(s).scalarFuncDesc("make_interval")
 	if desc == nil {
 		panic("make_interval is in the catalog")
 	}
@@ -4456,7 +4370,7 @@ func resolveMakeTimestamp(s *scope, name string, fc *funcCallExpr, ag *aggCtx, p
 			arity = 7
 		}
 	}
-	desc := scalarFuncDescArity(name, arity)
+	desc := reservedOf(s).scalarFuncDescArity(name, arity)
 	if desc == nil {
 		return nil, resolvedType{}, noFuncOverload(name)
 	}
@@ -4559,7 +4473,7 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 	// so the built-in catalog is consulted first; a host function is reached only when no built-in
 	// matches (a host-only name, or a host overload over a signature the built-in name does not
 	// accept).
-	desc, err := selectScalarOverload(name, tys)
+	desc, err := reservedOf(s).selectScalarOverload(name, tys)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
@@ -4584,7 +4498,7 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 	// PostgreSQL types them (functions.md §9.1): sha256('abc') reads 'abc' as bytea input. The
 	// built-in overloads are tried first, then the host-registered functions.
 	if literals := bareStringLiterals(fc.Args); literals != nil {
-		desc, err := selectUnknownOverload(name, tys, literals)
+		desc, err := reservedOf(s).selectUnknownOverload(name, tys, literals)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -4746,7 +4660,7 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 	// as PostgreSQL's candidate set holds them.
 	var extra [][]catPair
 	if op && !slices.Contains(unknown, false) {
-		extra = builtinOperatorSlots(name)
+		extra = reg.reservedTier().builtinOperatorSlots(name)
 	}
 	k := pickHostUnknownCandidate(pairs, unknown, extra)
 	if k < 0 {
@@ -5076,19 +4990,17 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 		srcs[i] = argSourceOf(a, tys[i])
 	}
 	var cands []coercedCandidate
-	for i := range operators {
-		if !builtins {
-			break
-		}
-		o := &operators[i]
-		if o.Kind != "function" || o.Name != name || len(o.ArgFamilies) != len(fc.Args) {
-			continue
-		}
-		if c, ok := scoreBuiltin(hostRegistryOf(s), o, srcs, tys); ok {
-			cands = append(cands, c)
+	reg := hostRegistryOf(s)
+	if builtins {
+		for _, o := range reg.reservedTier().functionRows(name) {
+			if len(o.ArgFamilies) != len(fc.Args) {
+				continue
+			}
+			if c, ok := scoreBuiltin(reg, o, srcs, tys); ok {
+				cands = append(cands, c)
+			}
 		}
 	}
-	reg := hostRegistryOf(s)
 	var cargs []callArg
 	for _, id := range hostIDs {
 		if fn := genericOf(genOf, id); fn != nil {
@@ -5177,7 +5089,7 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 		}
 		var extra [][]catPair
 		if op && !slices.Contains(unknown, false) {
-			extra = builtinOperatorSlots(name)
+			extra = reg.reservedTier().builtinOperatorSlots(name)
 		}
 		k := pickHostUnknownCandidate(pairs, unknown, extra)
 		if k < 0 {
@@ -5369,7 +5281,7 @@ func resolveVariadicFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTy
 		return nil, resolvedType{}, newError(SyntaxError, "* is only valid as the argument of COUNT")
 	}
 	name := fc.Name
-	desc := scalarFuncDesc(name)
+	desc := reservedOf(s).scalarFuncDesc(name)
 	k := desc.Arity                    // declared parameter count (the last is variadic)
 	varFamily := desc.ArgFamilies[k-1] // the variadic element family (last slot)
 	rargs := make([]*rExpr, 0, len(fc.Args))

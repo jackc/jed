@@ -97,10 +97,11 @@ func hostTrapClass(f *hostFuncEntry) trapClass {
 	return trapClassOf(f.preservesEquality)
 }
 
-// functionTraps maps each catalog function name to its (name-level) trap classification.
+// functionTraps maps each catalog function name to its (name-level) trap classification, read once
+// from the process-wide built-in registry (builtin-registration.md §2).
 var functionTraps = func() map[string]trapClass {
 	m := map[string]trapClass{}
-	for _, op := range operators {
+	for _, op := range builtinTier().operators {
 		if op.Kind != "function" {
 			continue
 		}

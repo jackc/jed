@@ -573,8 +573,10 @@ func builtinEntry(name string) *hostTypeEntry {
 // registerBuiltins registers jed's own scalar types through RegisterType, as a host registers its
 // own (builtin-registration.md §2, §3.6, D6): the role types first, then every other built-in type,
 // each group in scalars.toml order, under the reserved empty component, which only this routine may
-// register under (§3.6 item 3). NewEnvironmentBuilder calls it before the host's first call, so a
-// host type reusing a built-in's name is 42710 like any duplicate (D6).
+// register under (§3.6 item 3), and then the catalog's functions, operators and aggregates as the
+// reserved component's tier (§7 step 6a). NewEnvironmentBuilder calls it before the host's first
+// call, so a host type reusing a built-in's name is 42710 like any duplicate (D6), and the built-in
+// names' kinds are fixed before a host registers one (D10).
 func registerBuiltins(b *EnvironmentBuilder) {
 	b.seeding = true
 	defer func() { b.seeding = false }()
@@ -588,6 +590,9 @@ func registerBuiltins(b *EnvironmentBuilder) {
 			}
 		}
 	}
+	// Then jed's functions, operators and aggregates: the catalog rows, as the reserved
+	// component's tier (builtin-registration.md §7 step 6a), built once per process.
+	b.registerReservedTier(builtinTier())
 }
 
 // newEntry is the entry RegisterType registers for t (kind and width validated by it): t's own

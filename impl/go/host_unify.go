@@ -424,9 +424,9 @@ func hostSlotConvert(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 		return fc
 	}
 	var rows []*operatorDesc
-	for i := range operators {
-		o := &operators[i]
-		if o.Kind == "function" && o.Name == fc.Name && !o.Variadic && len(o.ArgFamilies) == len(fc.Args) {
+	builtins := reg.reservedTier()
+	for _, o := range builtins.functionRows(fc.Name) {
+		if !o.Variadic && len(o.ArgFamilies) == len(fc.Args) {
 			rows = append(rows, o)
 		}
 	}
@@ -440,7 +440,7 @@ func hostSlotConvert(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 		}
 		// A call of a built-in scalar function returns a built-in type: no probe (which would
 		// resolve nested calls once per level).
-		if a.Kind == exprFuncCall && a.FuncCall != nil && isScalarFuncName(a.FuncCall.Name) && !isAggregateName(a.FuncCall.Name) &&
+		if a.Kind == exprFuncCall && a.FuncCall != nil && builtins.isScalarFunc(a.FuncCall.Name) && !builtins.isAggregateName(a.FuncCall.Name) &&
 			!reg.takesCall(a.FuncCall.Name, len(a.FuncCall.Args)) {
 			continue
 		}

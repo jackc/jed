@@ -240,15 +240,15 @@ func TestOperatorsMatchSpec(t *testing.T) {
 	// The generated operator descriptor table (codegen middle path, CLAUDE.md §5) must
 	// match the canonical catalog field-for-field.
 	rows := readTomlTables(t, specPath(t, "functions/catalog.toml"), "operator")
-	if len(rows) != len(operators) {
-		t.Fatalf("operator count: spec %d, generated %d", len(rows), len(operators))
+	if len(rows) != len(builtinTier().operators) {
+		t.Fatalf("operator count: spec %d, generated %d", len(rows), len(builtinTier().operators))
 	}
 	// Operators are overloaded across operand families (one row per (name, arg_families)
 	// — e.g. `eq` for integer and for text), so match on the full signature, not the name.
 	find := func(name string, fams []string) (operatorDesc, bool) {
-		for _, d := range operators {
+		for _, d := range builtinTier().operators {
 			if d.Name == name && strings.Join(d.ArgFamilies, ",") == strings.Join(fams, ",") {
-				return d, true
+				return *d, true
 			}
 		}
 		return operatorDesc{}, false
@@ -310,13 +310,13 @@ func TestAggregatesMatchSpec(t *testing.T) {
 	// [[aggregate]] rows field-for-field (codegen middle path, CLAUDE.md §5). Aggregates are
 	// overloaded across operand families (one row per (name, arg_families)), like operators.
 	rows := readTomlTables(t, specPath(t, "functions/catalog.toml"), "aggregate")
-	if len(rows) != len(aggregates) {
-		t.Fatalf("aggregate count: spec %d, generated %d", len(rows), len(aggregates))
+	if len(rows) != len(builtinTier().aggregates) {
+		t.Fatalf("aggregate count: spec %d, generated %d", len(rows), len(builtinTier().aggregates))
 	}
 	find := func(name string, fams []string) (aggregateDesc, bool) {
-		for _, d := range aggregates {
+		for _, d := range builtinTier().aggregates {
 			if d.Name == name && strings.Join(d.ArgFamilies, ",") == strings.Join(fams, ",") {
-				return d, true
+				return *d, true
 			}
 		}
 		return aggregateDesc{}, false
@@ -354,14 +354,14 @@ func TestSetReturningMatchSpec(t *testing.T) {
 	// [[set_returning]] rows field-for-field (codegen middle path, CLAUDE.md §5). SRFs are
 	// overloaded across ARITY and argument family (one row per (name, arity, arg_families)) — functions.md §10.
 	rows := readTomlTables(t, specPath(t, "functions/catalog.toml"), "set_returning")
-	if len(rows) != len(setReturning) {
-		t.Fatalf("set_returning count: spec %d, generated %d", len(rows), len(setReturning))
+	if len(rows) != len(builtinTier().setReturning) {
+		t.Fatalf("set_returning count: spec %d, generated %d", len(rows), len(builtinTier().setReturning))
 	}
 	// Overloaded across arity and argument family (the integer and numeric generate_series).
 	find := func(name string, arity int64, fams []string) (setReturningDesc, bool) {
-		for _, d := range setReturning {
+		for _, d := range builtinTier().setReturning {
 			if d.Name == name && int64(d.Arity) == arity && strings.Join(d.ArgFamilies, ",") == strings.Join(fams, ",") {
-				return d, true
+				return *d, true
 			}
 		}
 		return setReturningDesc{}, false
@@ -531,8 +531,8 @@ func TestRegistryCoversCatalog(t *testing.T) {
 			return resolvedType{kind: rtInt, intTy: scalarInt32}
 		}
 	}
-	for i := range operators {
-		o := &operators[i]
+	for i := range builtinTier().operators {
+		o := builtinTier().operators[i]
 		if o.Kind != "function" {
 			continue
 		}
@@ -553,7 +553,7 @@ func TestRegistryCoversCatalog(t *testing.T) {
 			}
 			continue
 		}
-		if isArrayFuncName(o.Name) {
+		if builtinTier().isArrayFunc(o.Name) {
 			// A polymorphic array function (array-functions.md §2): its kernel id comes from
 			// arrayFuncID and its result is a reserved poly code or a scalar id.
 			_ = arrayFuncID(o.Name) // panics if the name has no kernel id
@@ -567,7 +567,7 @@ func TestRegistryCoversCatalog(t *testing.T) {
 			}
 			continue
 		}
-		if isVariadicFuncName(o.Name) {
+		if builtinTier().isVariadicFunc(o.Name) {
 			// A VARIADIC function (array-functions.md §12 / json-sql-functions.md §2): the json/jsonb
 			// builders route to jsonBuildClassify + an reJsonBuild node (json/jsonb result); the count
 			// functions (num_nulls/num_nonnulls) keep variadicFuncID + reVariadic (a concrete scalar id).
@@ -583,7 +583,7 @@ func TestRegistryCoversCatalog(t *testing.T) {
 			}
 			continue
 		}
-		if isRangeFuncName(o.Name) {
+		if builtinTier().isRangeFunc(o.Name) {
 			// range_merge is the SET range function (range-functions.md §4): result `anyrange`, and NO
 			// scalar accessor kernel (the resolver emits a reRangeSetOp node, evaluated by
 			// evalRangeSetOp), so it skips rangeFuncID and the accessor result check.
@@ -644,12 +644,12 @@ func TestRegistryCoversCatalog(t *testing.T) {
 		// path (§11); the rest match via the registry.
 		if o.Name != "make_interval" && o.Name != "make_timestamp" && o.Name != "make_timestamptz" &&
 			o.Name != "make_date" &&
-			lookupScalarOverload(o.Name, tys) == nil {
+			builtinTier().lookupScalarOverload(o.Name, tys) == nil {
 			t.Fatalf("function %s %v has no registry overload", o.Name, o.ArgFamilies)
 		}
 	}
-	for i := range aggregates {
-		a := &aggregates[i]
+	for i := range builtinTier().aggregates {
+		a := builtinTier().aggregates[i]
 		switch a.Result {
 		case "i64", "decimal", "sum_widen", "same_as_input", "json", "jsonb", "boolean", "array_of_input", "text", "bytea", "f64":
 		default:
@@ -657,20 +657,20 @@ func TestRegistryCoversCatalog(t *testing.T) {
 		}
 		surface := toLowerASCII(a.Surface)
 		if a.Arg == "star" {
-			if !aggregateHasStar(surface) {
+			if !builtinTier().aggregateHasStar(surface) {
 				t.Fatalf("aggregate %s star overload not found", a.Surface)
 			}
 			continue
 		}
 		pt := probe(a.ArgFamilies[0])
-		found := lookupAggregateOverload(surface, pt)
+		found := builtinTier().lookupAggregateOverload(surface, pt)
 		if len(a.ArgFamilies) > 1 {
 			// A multi-argument aggregate (aggregates.md §23) resolves through the overload selector.
 			tys := make([]resolvedType, len(a.ArgFamilies))
 			for j, fam := range a.ArgFamilies {
 				tys[j] = probe(fam)
 			}
-			found, _ = selectAggregateOverload(surface, tys, nil)
+			found, _ = builtinTier().selectAggregateOverload(surface, tys, nil)
 		}
 		if found == nil {
 			t.Fatalf("aggregate %s expr overload not found for its family", a.Surface)

@@ -126,7 +126,7 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	}
 	var argNodes []*rExpr
 	var host *hostAggEntry
-	if fc.Star && !aggregateHasStar(name) && len(hostRegistryOf(s).aggregateOverloads(name, 0)) > 0 {
+	if fc.Star && !reservedOf(s).aggregateHasStar(name) && len(hostRegistryOf(s).aggregateOverloads(name, 0)) > 0 {
 		// A host aggregate of no arguments, called as name(*) (count(*)'s form).
 		var err error
 		if operand, argNodes, result, host, err = resolveHostAggregate(s, fc, sub, params, nil, nil); err != nil {
@@ -135,11 +135,11 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		plan = planHostAgg
 	} else if fc.Star {
 		// Only COUNT has a star overload (aggregates.md §3); SUM(*) etc. is a syntax error.
-		if !aggregateHasStar(name) {
+		if !reservedOf(s).aggregateHasStar(name) {
 			return nil, resolvedType{}, newError(SyntaxError, "* is only valid as the argument of COUNT")
 		}
 		plan, operand, result = planCountStar, nil, resolvedType{kind: rtInt, intTy: scalarInt64}
-	} else if !isAggregateName(name) {
+	} else if !reservedOf(s).isAggregateName(name) {
 		// A host aggregate's name alone (extensibility.md §4.2.3). As for a built-in, an argument may
 		// not contain a window function (window.md §7).
 		for _, a := range fc.Args {
@@ -206,7 +206,7 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		desc := lookupAggregateOverload(name, t)
+		desc := reservedOf(s).lookupAggregateOverload(name, t)
 		var hostErr error
 		if desc == nil && hostRegistryOf(s).isAggregate(name) {
 			// No built-in overload: a host aggregate of the built-in name (sum over a host type).
@@ -1028,7 +1028,7 @@ func resolveWindowCall(s *scope, fc *funcCallExpr, filter *exprNode, ag *aggCtx,
 	if !hostRegistryOf(s).hasWindowFunction(fc.Name) {
 		return resolveWindowCallWith(s, fc, filter, ag, params, false)
 	}
-	if !isWindowOnlyName(fc.Name) {
+	if !reservedOf(s).isWindowOnlyName(fc.Name) {
 		return resolveWindowCallWith(s, fc, filter, ag, params, true)
 	}
 	mark := ag.mark()
@@ -1194,7 +1194,7 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 		// An aggregate used as a window function (S3): reuse the aggregate overload resolution to
 		// get the plan + result type; applyWindowStage folds it over the default frame (running
 		// with a window ORDER BY, whole-partition without — spec/design/window.md §6).
-		if fc.Star && !aggregateHasStar(name) && len(hostRegistryOf(s).aggregateOverloads(name, 0)) > 0 {
+		if fc.Star && !reservedOf(s).aggregateHasStar(name) && len(hostRegistryOf(s).aggregateOverloads(name, 0)) > 0 {
 			// A host aggregate of no arguments (name(*)).
 			_, _, rt, h, err := resolveHostAggregate(s, fc, sub, params, nil, nil)
 			if err != nil {
@@ -1203,12 +1203,12 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 			wagg, result, aggHost = planHostAgg, rt, h
 		} else if fc.Star {
 			// Only COUNT has a star overload; SUM(*) OVER () etc. is a syntax error.
-			if !aggregateHasStar(name) {
+			if !reservedOf(s).aggregateHasStar(name) {
 				return nil, resolvedType{}, newError(SyntaxError, "* is only valid as the argument of COUNT")
 			}
 			wagg = planCountStar
 			result = resolvedType{kind: rtInt, intTy: scalarInt64}
-		} else if !isAggregateName(name) {
+		} else if !reservedOf(s).isAggregateName(name) {
 			// A host aggregate's name alone (extensibility.md §4.2.3): recomputed from the frame's
 			// start whenever it moves, as min/max are, unless it has a moving implementation.
 			operand, _, rt, h, err := resolveHostAggregate(s, fc, sub, params, nil, nil)
@@ -1260,7 +1260,7 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
-			desc := lookupAggregateOverload(name, t)
+			desc := reservedOf(s).lookupAggregateOverload(name, t)
 			var hostErr error
 			if desc == nil && hostRegistryOf(s).isAggregate(name) {
 				// A host aggregate of the built-in name (extensibility.md §4.2.3).
@@ -1345,7 +1345,7 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 		// A known non-window function is PostgreSQL's 42809 (no hint); an unknown name is its
 		// function-lookup failure (error-fields.md §11.7).
 		err := newError(UndefinedFunction, name+" is not a window function")
-		if isScalarFuncName(name) || hostRegistryOf(s).hasFunction(name) {
+		if reservedOf(s).isScalarFunc(name) || hostRegistryOf(s).hasFunction(name) {
 			return nil, resolvedType{}, err.noHint()
 		}
 		return nil, resolvedType{}, err.hinted(hintFunctionNoMatch)
@@ -1810,7 +1810,7 @@ func resolveAggArgs(s *scope, fc *funcCallExpr, sub *aggCtx, params *paramTypes)
 	}
 	literals := bareStringLiterals(fc.Args)
 	asResolved, asResolvedTys := slices.Clone(args), slices.Clone(tys)
-	desc, err := selectAggregateOverload(name, tys, nil)
+	desc, err := reservedOf(s).selectAggregateOverload(name, tys, nil)
 	// No overload takes a bpchar argument as written: read each through the implicit bpchar → text
 	// cast (string_agg(bpchar, text) — bpchar.md §7) and try again.
 	if err == nil && desc == nil && slices.ContainsFunc(tys, func(t resolvedType) bool { return t.kind == rtBpchar }) {
@@ -1819,10 +1819,10 @@ func resolveAggArgs(s *scope, fc *funcCallExpr, sub *aggCtx, params *paramTypes)
 				args[i], tys[i] = bpcharToText(args[i]), resolvedType{kind: rtText}
 			}
 		}
-		desc, err = selectAggregateOverload(name, tys, nil)
+		desc, err = reservedOf(s).selectAggregateOverload(name, tys, nil)
 	}
 	if err == nil && desc == nil && literals != nil {
-		desc, err = selectAggregateOverload(name, tys, literals)
+		desc, err = reservedOf(s).selectAggregateOverload(name, tys, literals)
 	}
 	if err != nil {
 		return nil, nil, nil, err
@@ -1879,9 +1879,9 @@ func convertedAggArgs(s *scope, fc *funcCallExpr, args []*rExpr, tys []resolvedT
 		return nil, nil, nil, nil
 	}
 	literals := bareStringLiterals(fc.Args)
-	desc, err := selectAggregateOverload(fc.Name, ctys, nil)
+	desc, err := reservedOf(s).selectAggregateOverload(fc.Name, ctys, nil)
 	if err == nil && desc == nil && literals != nil {
-		desc, err = selectAggregateOverload(fc.Name, ctys, literals)
+		desc, err = reservedOf(s).selectAggregateOverload(fc.Name, ctys, literals)
 	}
 	if err != nil || desc == nil {
 		return nil, nil, nil, nil
@@ -1908,9 +1908,8 @@ func convertAggregateArgs(s *scope, name string, args []*rExpr, tys []resolvedTy
 			continue
 		}
 		var fams []string
-		for j := range aggregates {
-			a := &aggregates[j]
-			if surfaceMatches(a.Surface, name) && a.Arg == "expr" && len(a.ArgFamilies) == len(tys) {
+		for _, a := range reg.reservedTier().aggregateRows(name) {
+			if a.Arg == "expr" && len(a.ArgFamilies) == len(tys) {
 				if f := a.ArgFamilies[i]; !polymorphicFamily(f) && !slices.Contains(fams, f) {
 					fams = append(fams, f)
 				}
@@ -1941,7 +1940,7 @@ func convertedAggOverload(s *scope, name string, r *rExpr, t resolvedType, param
 	if !ok {
 		return nil, r, t
 	}
-	desc := lookupAggregateOverload(name, ctys[0])
+	desc := reservedOf(s).lookupAggregateOverload(name, ctys[0])
 	if desc == nil {
 		return nil, r, t
 	}
@@ -1959,11 +1958,10 @@ func isUndefinedFunction(err error) bool {
 // too, matching the slots literalAdapts admits. Several candidates are narrowed as for a scalar
 // function: at each unknown position text wins, else the family every candidate shares; any other
 // disagreement is 42725.
-func selectAggregateOverload(name string, tys []resolvedType, literals []bool) (*aggregateDesc, error) {
+func (t *reservedTier) selectAggregateOverload(name string, tys []resolvedType, literals []bool) (*aggregateDesc, error) {
 	var candidates []*aggregateDesc
-	for i := range aggregates {
-		a := &aggregates[i]
-		if !surfaceMatches(a.Surface, name) || a.Arg != "expr" || len(a.ArgFamilies) != len(tys) {
+	for _, a := range t.aggregateRows(name) {
+		if a.Arg != "expr" || len(a.ArgFamilies) != len(tys) {
 			continue
 		}
 		match := true

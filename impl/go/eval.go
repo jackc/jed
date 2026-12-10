@@ -5513,10 +5513,10 @@ func varlenCompareWork(a, b Value) int64 {
 // opCostOverrides maps an operator NAME to its per-operator cost base, for the Operators rows
 // whose catalog Cost is non-default (functions.md §8). Empty while every built-in uses the uniform
 // OperatorEval; authoring a Cost in catalog.toml populates it (a pure data change, no code). The
-// Cost == 0 sentinel means "use OperatorEval". Built once at package init from the generated table.
+// Cost == 0 sentinel means "use OperatorEval". Built once at package init from the process-wide built-in registry (builtin-registration.md §2).
 var opCostOverrides = func() map[string]int64 {
 	m := map[string]int64{}
-	for _, o := range operators {
+	for _, o := range builtinTier().operators {
 		if o.Cost != 0 {
 			m[o.Name] = o.Cost
 		}

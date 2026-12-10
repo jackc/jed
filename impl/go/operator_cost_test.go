@@ -12,7 +12,7 @@ import "testing"
 // is data-driven, so authoring a Cost in catalog.toml is honored with no evaluator change.
 func TestOperatorCostReflectsCatalog(t *testing.T) {
 	t.Parallel()
-	for _, o := range operators {
+	for _, o := range builtinTier().operators {
 		want := costs.OperatorEval
 		if o.Cost != 0 {
 			want = o.Cost
@@ -39,7 +39,7 @@ func TestWiredOperatorNamesExistInCatalog(t *testing.T) {
 	names = append(names, "neg", "not", "and", "or")
 	for _, name := range names {
 		found := false
-		for _, o := range operators {
+		for _, o := range builtinTier().operators {
 			if o.Name == name {
 				found = true
 				break

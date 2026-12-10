@@ -744,22 +744,22 @@ func (k funcKind) describe() string {
 	}
 }
 
-// builtinFuncKind is the kind of a built-in function name, from the shared data: catalog.toml's
-// [[window]], [[aggregate]] (and the hand-resolved json[b]_object_agg family and ordered-set
-// aggregates), [[set_returning]] and hand_resolved_set_returning names, and, for the scalar kind, its
-// function rows, the range constructors and hand_resolved_functions (extensibility.md §4.2.3).
-// funcKindNone when no built-in function has the name.
-func builtinFuncKind(name string) funcKind {
+// kind is the kind the reserved tier fixed for name (builtin-registration.md D10), from its
+// registrations: catalog.toml's [[window]], [[aggregate]] (and the hand-resolved json[b]_object_agg
+// family and ordered-set aggregates), [[set_returning]] and hand_resolved_set_returning names, and,
+// for the scalar kind, its function rows, the range constructors and hand_resolved_functions
+// (extensibility.md §4.2.3). funcKindNone when no built-in function has the name.
+func (t *reservedTier) kind(name string) funcKind {
 	switch {
-	case isWindowOnlyName(name):
+	case t.isWindowOnlyName(name):
 		return funcKindWindow
 	case isOrderedSetAggregateName(name):
 		return funcKindOrderedSet
-	case isAggregateName(name):
+	case t.isAggregateName(name):
 		return funcKindAggregate
-	case isSetReturningName(name):
+	case t.isSetReturningName(name):
 		return funcKindSetReturning
-	case isScalarFuncName(name) || isVariadicFuncName(name) || isRangeCtorName(name) || isHandResolvedName(name):
+	case t.isScalarFunc(name) || isRangeCtorName(name) || t.isHandResolved(name):
 		return funcKindScalar
 	}
 	return funcKindNone
@@ -768,7 +768,7 @@ func builtinFuncKind(name string) funcKind {
 // nameKind is the kind of name in the builder: a built-in name's, else the kind of the host
 // registration that took it first (a host function's or a host aggregate's).
 func (b *EnvironmentBuilder) nameKind(name string) (funcKind, bool) {
-	if k := builtinFuncKind(name); k != funcKindNone {
+	if k := b.reservedTier().kind(name); k != funcKindNone {
 		return k, true
 	}
 	for i := range b.aggregates {
@@ -1099,5 +1099,5 @@ func (r *hostRegistry) aggregate(id int) *hostAggEntry { return &r.aggregates[id
 // registry hosts: a built-in aggregate's name or a host aggregate's (extensibility.md §4.2.3). Every
 // syntactic aggregate check goes through it.
 func isAggregateCall(name string, hosts *hostRegistry) bool {
-	return isAggregateName(name) || hosts.isAggregate(name)
+	return hosts.reservedTier().isAggregateName(name) || hosts.isAggregate(name)
 }

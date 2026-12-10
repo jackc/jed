@@ -1166,6 +1166,10 @@ type hostRegistry struct {
 	// registration order; kernelsByName indexes it.
 	kernels       []*kernelEntry
 	kernelsByName map[string]*kernelEntry
+	// reserved is the reserved component's function and operator tier (reserved_tier.go): the
+	// catalog rows registerBuiltins registers, the first tier resolution consults (D1). Shared by
+	// every environment, never copied.
+	reserved *reservedTier
 	// fileBase is the id of the first function definition of a database's view of the registry
 	// (snapshot.hostRegistry): ids below it are the environment's preloaded functions, ids from it
 	// the file's definitions (funcdef.go). len(functions) on the environment's own registry.
@@ -1182,7 +1186,7 @@ type hostPlaceholders struct {
 // are copied, and every signature type in the functions, casts, operators and opclasses is remapped
 // to the copies, so later builder changes never reach a built Environment.
 func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
-	r := &hostRegistry{typesByName: make(map[string]*hostTypeEntry, len(b.types)), ph: &hostPlaceholders{}}
+	r := &hostRegistry{typesByName: make(map[string]*hostTypeEntry, len(b.types)), ph: &hostPlaceholders{}, reserved: b.reserved}
 	remap := make(map[*hostTypeEntry]*hostTypeEntry, len(b.types))
 	for _, e := range b.types {
 		if e.preloaded() {
@@ -1270,6 +1274,7 @@ func (b *EnvironmentBuilder) thawHosts(r *hostRegistry) {
 	types := append(append([]*hostTypeEntry(nil), r.builtins...), r.types...)
 	frozen := &EnvironmentBuilder{types: types, functions: r.functions[:r.fileBase], casts: r.casts, operators: r.operators, aggregates: r.aggregates, kernels: r.kernels}
 	copied := frozen.freezeHosts()
+	b.reserved = r.reserved
 	b.types = append(append([]*hostTypeEntry(nil), copied.builtins...), copied.types...)
 	b.functions, b.casts, b.operators = copied.functions, copied.casts, copied.operators
 	b.aggregates, b.kernels = copied.aggregates, copied.kernels

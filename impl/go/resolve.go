@@ -3175,7 +3175,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		}
 		// A window-only function (row_number/…) used WITHOUT OVER is 42809 (PG's wrong_object_type,
 		// not the windowing_error 42P20 it uses for a window in WHERE — window.md §7, oracle-verified).
-		if isWindowOnlyName(e.FuncCall.Name) || hostRegistryOf(s).hasWindowFunction(e.FuncCall.Name) {
+		if reservedOf(s).isWindowOnlyName(e.FuncCall.Name) || hostRegistryOf(s).hasWindowFunction(e.FuncCall.Name) {
 			return nil, resolvedType{}, windowRequiresOver(e.FuncCall.Name)
 		}
 		r, t, err := resolveFuncCall(s, e.FuncCall, ag, params)
@@ -4194,7 +4194,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				// A host operand converts through its implicit cast into unary minus's family
 				// (extensibility.md §4.2.2 step 3, host-types.md §5.2); the first error stands
 				// otherwise.
-				fams, known := operatorFamilies(func(o *operatorDesc) bool { return o.Kind == "arithmetic" && o.Arity == 1 && o.Symbol == "-" }, 0)
+				fams, known := operatorFamilies(reg.reservedTier().symbolRows("-"), func(o *operatorDesc) bool { return o.Kind == "arithmetic" && o.Arity == 1 }, 0)
 				if c := hostFamiliesCast(reg, ty, fams, known); c != nil {
 					if cn, ct, cerr := negNode(hostCastNode(reg, c, rop), c.target.resolved()); cerr == nil {
 						noteHostCall(params, reg, c.fn)
@@ -4365,7 +4365,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			name = "ilike"
 		}
 		return hostOperandStep(s, e.Like, []*exprNode{&e.Like.Lhs, &e.Like.Rhs},
-			rowFamilies(func(o *operatorDesc) bool { return o.Kind == "comparison" && o.Name == name }),
+			rowFamilies(reservedOf(s).namedRows(name), func(o *operatorDesc) bool { return o.Kind == "comparison" }),
 			func(ops []exprNode) (*rExpr, resolvedType, error) {
 				if ops == nil {
 					return resolveLike(s, e.Like, ag, params)
@@ -4382,7 +4382,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			sym = "~*"
 		}
 		return hostOperandStep(s, e.Regex, []*exprNode{&e.Regex.Lhs, &e.Regex.Rhs},
-			rowFamilies(func(o *operatorDesc) bool { return o.Kind == "comparison" && o.Symbol == sym }),
+			rowFamilies(reservedOf(s).symbolRows(sym), func(o *operatorDesc) bool { return o.Kind == "comparison" }),
 			func(ops []exprNode) (*rExpr, resolvedType, error) {
 				if ops == nil {
 					return resolveRegex(s, e.Regex, ag, params)
@@ -4759,10 +4759,10 @@ func deriveCollation(s *scope, e exprNode) (deriv, error) {
 		f := e.FuncCall
 		switch {
 		case !f.Star && f.Filter == nil && f.Over == nil && f.OverName == "" && f.WithinGroup == nil &&
-			(functionResultCollatable(f.Name) || hostRegistryOf(s).functionResultCollatable(f.Name, len(f.Args))):
+			(reservedOf(s).functionResultCollatable(f.Name) || hostRegistryOf(s).functionResultCollatable(f.Name, len(f.Args))):
 			return combineDerivPtrs(s, f.Args)
 		case !f.Star && f.WithinGroup == nil &&
-			(aggResultCollatable(f.Name) || hostRegistryOf(s).aggregateResultCollatable(f.Name, len(f.Args))):
+			(reservedOf(s).aggResultCollatable(f.Name) || hostRegistryOf(s).aggregateResultCollatable(f.Name, len(f.Args))):
 			// An input-typed aggregate / window function (min/max, lag/lead/first_value/…): its value
 			// arguments. FILTER, OVER and an in-aggregate ORDER BY contribute nothing.
 			return combineDerivPtrs(s, f.Args)
@@ -5129,14 +5129,14 @@ func orderKeyDeriv(s *scope, key *orderKey) (deriv, error) {
 // so it carries its value arguments' collation (spec/design/collation.md §1 "Aggregates and window
 // functions"): read from the shared catalog — an aggregate or window-only function whose result is
 // same_as_input. A non-text argument derives nothing, so sum/avg over numbers are unaffected.
-func aggResultCollatable(name string) bool {
-	for i := range aggregates {
-		if aggregates[i].Result == "same_as_input" && surfaceMatches(aggregates[i].Surface, name) {
+func (t *reservedTier) aggResultCollatable(name string) bool {
+	for _, a := range t.aggregateRows(name) {
+		if a.Result == "same_as_input" {
 			return true
 		}
 	}
-	for i := range windows {
-		if windows[i].Result == "same_as_input" && surfaceMatches(windows[i].Surface, name) {
+	for _, w := range t.windowRows(name) {
+		if w.Result == "same_as_input" {
 			return true
 		}
 	}
@@ -5213,12 +5213,9 @@ func rejectIndeterminateTarget(d deriv) error {
 // — any kind = "function" overload whose result is text, text[], or anyarray. A non-collatable
 // argument derives no collation, so an overload taking only non-text arguments (the range
 // lower/upper, array_append over i32[]) contributes nothing.
-func functionResultCollatable(name string) bool {
-	for i := range operators {
-		o := &operators[i]
-		if o.Kind == "function" && (o.Result == "text" || o.Result == "text[]" || o.Result == "anyarray" ||
-			o.Result == "anycompatiblearray") &&
-			o.Name == name {
+func (t *reservedTier) functionResultCollatable(name string) bool {
+	for _, o := range t.functionRows(name) {
+		if o.Result == "text" || o.Result == "text[]" || o.Result == "anyarray" || o.Result == "anycompatiblearray" {
 			return true
 		}
 	}

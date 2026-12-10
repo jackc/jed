@@ -64,9 +64,12 @@ type EnvironmentBuilder struct {
 	operators  []hostOperatorEntry
 	aggregates []hostAggEntry
 	kernels    []*kernelEntry
-	random     RandomSource
-	clock      ClockSource
-	keySeed    *uint64
+	// reserved is the reserved component's function and operator tier (reserved_tier.go), which
+	// registerBuiltins registers.
+	reserved *reservedTier
+	random   RandomSource
+	clock    ClockSource
+	keySeed  *uint64
 	// seeding is set while registerBuiltins registers jed's own types, the only registrations the
 	// reserved empty component admits (builtin-registration.md §3.6 item 3).
 	seeding bool

@@ -6,6 +6,9 @@ package jed
 // in the corpus (types/host_consistency_jed.test).
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -83,26 +86,26 @@ func TestHostFunctionNameKind(t *testing.T) {
 func TestBuiltinFuncKindsDisjoint(t *testing.T) {
 	t.Parallel()
 	names := map[string]bool{}
-	for i := range aggregates {
-		names[strings.ToLower(aggregates[i].Surface)] = true
+	for i := range builtinTier().aggregates {
+		names[strings.ToLower(builtinTier().aggregates[i].Surface)] = true
 	}
-	for i := range windows {
-		names[strings.ToLower(windows[i].Surface)] = true
+	for i := range builtinTier().windows {
+		names[strings.ToLower(builtinTier().windows[i].Surface)] = true
 	}
-	for i := range setReturning {
-		names[setReturning[i].Name] = true
+	for i := range builtinTier().setReturning {
+		names[builtinTier().setReturning[i].Name] = true
 	}
-	for i := range operators {
-		if operators[i].Kind == "function" {
-			names[operators[i].Name] = true
+	for i := range builtinTier().operators {
+		if builtinTier().operators[i].Kind == "function" {
+			names[builtinTier().operators[i].Name] = true
 		}
 	}
-	for _, n := range handResolvedFunctions {
+	for _, n := range builtinTier().handResolved {
 		names[n] = true
 	}
 	for n := range names {
 		kinds := 0
-		for _, is := range []bool{isWindowOnlyName(n), isAggregateName(n), isSetReturningName(n), isScalarFuncName(n)} {
+		for _, is := range []bool{builtinTier().isWindowOnlyName(n), builtinTier().isAggregateName(n), builtinTier().isSetReturningName(n), builtinTier().isScalarFunc(n)} {
 			if is {
 				kinds++
 			}
@@ -110,13 +113,13 @@ func TestBuiltinFuncKindsDisjoint(t *testing.T) {
 		if kinds > 1 {
 			t.Errorf("built-in name %s has %d kinds", n, kinds)
 		}
-		if builtinFuncKind(n) == funcKindNone {
+		if builtinTier().kind(n) == funcKindNone {
 			t.Errorf("built-in name %s has no kind", n)
 		}
 	}
-	for _, n := range handResolvedSetReturning {
-		if builtinFuncKind(n) != funcKindSetReturning {
-			t.Errorf("%s: kind %v, want set-returning", n, builtinFuncKind(n))
+	for _, n := range handResolvedSetNames() {
+		if builtinTier().kind(n) != funcKindSetReturning {
+			t.Errorf("%s: kind %v, want set-returning", n, builtinTier().kind(n))
 		}
 	}
 }
@@ -169,4 +172,43 @@ func TestHostCallPlanTimeConstantByVolatility(t *testing.T) {
 			t.Errorf("volatility %d over a column: constant, want not", c.v)
 		}
 	}
+}
+
+// TestCatalogRowsReadOnlyThroughRegistry: the generated catalog rows are registerCatalogRows's input
+// alone; every other reader asks a registry's reserved tier (builtin-registration.md §7 step 6a).
+func TestCatalogRowsReadOnlyThroughRegistry(t *testing.T) {
+	t.Parallel()
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if f == "operators.go" || strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"catalogOperatorRows", "catalogAggregateRows", "catalogSetReturningRows", "catalogWindowRows"} {
+			if bytes.Contains(src, []byte(name)) {
+				t.Errorf("%s reads %s; resolution reads the registry's reserved tier", f, name)
+			}
+		}
+	}
+	// Every environment registers the one process-wide tier.
+	if NewEnvironment().hosts.reservedTier() != builtinTier() {
+		t.Error("an environment's reserved tier is not the process-wide one")
+	}
+}
+
+// handResolvedSetNames is the reserved tier's hand-resolved names that return a set.
+func handResolvedSetNames() []string {
+	var out []string
+	for _, n := range builtinTier().handResolved {
+		if builtinTier().names[n].handSet {
+			out = append(out, n)
+		}
+	}
+	return out
 }

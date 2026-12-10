@@ -36,7 +36,7 @@ func (db *engine) executeCreateFunction(cf *createFunction) (outcome, error) {
 	case cf.Window:
 		want = funcKindWindow
 	}
-	if k := builtinFuncKind(cf.Name); k != funcKindNone && k != want {
+	if k := base.reservedTier().kind(cf.Name); k != funcKindNone && k != want {
 		return outcome{}, newError(DuplicateFunction, "function "+cf.Name+": a built-in "+k.describe()+" has this name")
 	}
 	if base.isAggregate(cf.Name) {
@@ -779,7 +779,7 @@ func (db *engine) executeAlterFunction(af *alterFunction) (outcome, error) {
 		return outcome{}, err
 	}
 	want := d.kind()
-	if k := builtinFuncKind(af.NewName); k != funcKindNone && k != want {
+	if k := db.session.env.hosts.reservedTier().kind(af.NewName); k != funcKindNone && k != want {
 		return outcome{}, newError(DuplicateFunction, "function "+af.NewName+": a built-in "+k.describe()+" has this name")
 	}
 	if db.readSnap().aggregateNamed(af.NewName) || db.session.env.hosts.isAggregate(af.NewName) {

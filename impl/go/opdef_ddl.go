@@ -268,7 +268,7 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 	if ca.OrderedSet {
 		kind = funcKindOrderedSet
 	}
-	if k := builtinFuncKind(ca.Name); k != funcKindNone && k != kind {
+	if k := db.hostRegistry().reservedTier().kind(ca.Name); k != funcKindNone && k != kind {
 		return newError(DuplicateFunction, "aggregate "+ca.Name+": a built-in "+k.describe()+" has this name")
 	}
 	reg := db.hostRegistry()
@@ -580,7 +580,7 @@ func (db *engine) executeDropAggregate(da *dropAggregate) error {
 				return newError(WrongObjectType, "function "+f.display()+" is not an aggregate")
 			}
 			dts, ok := snap.defTypesOf(types)
-			if isAggregateName(r.Name) {
+			if base.reservedTier().isAggregateName(r.Name) {
 				return newError(DependentObjectsStillExist, fmt.Sprintf("cannot drop function %s(%s) because it is required by the database system", r.Name, strings.Join(types, ", ")))
 			}
 			for i := range base.aggregates {

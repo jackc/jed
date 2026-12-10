@@ -11,8 +11,8 @@ import (
 
 // Aggregate accumulation and aggregate/window detection (spec/design/aggregates.md). This file holds
 // the accumulator state machine (acc + fold/unfold/finalize, including ordered-set/hypothetical-set
-// finalization and the percentile helpers), aggregate-name classification (isAggregateName and
-// friends), the tree walks that detect whether a projection/ORDER BY contains an aggregate or window
+// finalization and the percentile helpers), aggregate-name classification (ordered-set and
+// hypothetical-set names), the tree walks that detect whether a projection/ORDER BY contains an aggregate or window
 // call (exprHasAggregate/exprHasWindow/itemsHaveWindow), and window-clause resolution + desugaring
 // (resolveWindowClause/desugarItems/desugarNamedWindows). Function-call resolution is in
 // aggregate_resolve.go.
@@ -1732,24 +1732,6 @@ func windowsHaveAggregate(windows []namedWindow, hosts *hostRegistry) bool {
 	return false
 }
 
-// isAggregateName reports whether name (exact name) is a registered aggregate surface
-// (COUNT/SUM/MIN/MAX/AVG). Data-driven over the catalog (Aggregates); consulted by the grouping
-// + CHECK-structure walks.
-func isAggregateName(name string) bool {
-	lname := name
-	for i := range aggregates {
-		if surfaceMatches(aggregates[i].Surface, lname) {
-			return true
-		}
-	}
-	if _, ok := objectAggClassify(name); ok {
-		return true
-	}
-	// The ordered-set aggregates are aggregates for these purposes too (they fold a set of rows)
-	// but are not catalog rows (their result/arg mold is special, like GROUPING()).
-	return isOrderedSetAggregateName(name)
-}
-
 // isOrderedSetAggregateName reports whether name is an ordered-set aggregate surface (mode /
 // percentile_cont / percentile_disc — spec/design/aggregates.md §13). These take a WITHIN GROUP
 // (ORDER BY …) clause and are resolved by resolveOrderedSetAggregate, intercepted before the generic
@@ -1790,20 +1772,6 @@ func objectAggClassify(name string) (aggPlan, bool) {
 	default:
 		return 0, false
 	}
-}
-
-// isWindowOnlyName reports whether name is a registered WINDOW-only function surface
-// (row_number/…). Data-driven over the catalog (Windows). Such a function REQUIRES an OVER clause —
-// used without one it is 42809 (spec/design/window.md §7). The catalog aggregates double as window
-// functions but are not in Windows, so they are still valid without OVER.
-func isWindowOnlyName(name string) bool {
-	lname := name
-	for i := range windows {
-		if surfaceMatches(windows[i].Surface, lname) {
-			return true
-		}
-	}
-	return false
 }
 
 // subscriptSpecExprs returns the sub-expressions of one AST subscript spec (an index, or a slice's

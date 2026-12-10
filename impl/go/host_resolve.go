@@ -457,7 +457,7 @@ func resolveBuiltinBinaryStep(s *scope, b *binaryExpr, ag *aggCtx, params *param
 	}
 	sym := binaryOpSymbol(b.Op)
 	return hostOperandStep(s, b, []*exprNode{&b.Lhs, &b.Rhs},
-		rowFamilies(func(o *operatorDesc) bool { return o.Kind != "function" && o.Arity == 2 && o.Symbol == sym }),
+		rowFamilies(reservedOf(s).symbolRows(sym), func(o *operatorDesc) bool { return o.Kind != "function" && o.Arity == 2 }),
 		func(ops []exprNode) (*rExpr, resolvedType, error) {
 			if ops == nil {
 				return resolveBuiltinBinary(s, b, ag, params)
@@ -572,15 +572,10 @@ func retryWithHostOperands(s *scope, operands []*exprNode, families slotFamilies
 // convert into, or known=false for every built-in type.
 type slotFamilies func(pos int) (fams []string, known bool)
 
-// rowFamilies is the slot family read from the catalog rows rows selects (operatorFamilies).
-func rowFamilies(rows func(*operatorDesc) bool) slotFamilies {
-	return func(pos int) ([]string, bool) { return operatorFamilies(rows, pos) }
-}
-
-// isHandResolvedName reports a name catalog.toml lists in hand_resolved_functions.
-func isHandResolvedName(name string) bool {
-	_, ok := slices.BinarySearch(handResolvedFunctions, name)
-	return ok
+// rowFamilies is the slot family read from the catalog rows of rows that keep selects
+// (operatorFamilies).
+func rowFamilies(rows []*operatorDesc, keep func(*operatorDesc) bool) slotFamilies {
+	return func(pos int) ([]string, bool) { return operatorFamilies(rows, keep, pos) }
 }
 
 // resolveHandRoutedCall resolves a call of a resolver-routed built-in function (fc, after
@@ -653,11 +648,10 @@ func anyBuiltinFamily(int) ([]string, bool) { return nil, false }
 // setReturningFamilies is the slot family of a set-returning function's argument: the families of
 // its [[set_returning]] rows at the position (a polymorphic slot taking none), or every built-in
 // type when no row covers it.
-func setReturningFamilies(name string) slotFamilies {
+func setReturningFamilies(t *reservedTier, name string) slotFamilies {
 	return func(pos int) (fams []string, known bool) {
-		for i := range setReturning {
-			r := &setReturning[i]
-			if r.Name != name || pos >= len(r.ArgFamilies) {
+		for _, r := range t.setReturningRows(name) {
+			if pos >= len(r.ArgFamilies) {
 				continue
 			}
 			known = true
@@ -670,13 +664,12 @@ func setReturningFamilies(name string) slotFamilies {
 }
 
 // operatorFamilies is the family of an operator's operand at position pos (host-types.md §5.2): the
-// families of the slots at pos of the catalog rows rows selects, a polymorphic slot (anyelement,
-// anyarray, anyrange, …) taking no conversion. known=false when the catalog has no row for the
-// operator (the JSON operators): every built-in type is then its family.
-func operatorFamilies(rows func(*operatorDesc) bool, pos int) (fams []string, known bool) {
-	for i := range operators {
-		o := &operators[i]
-		if !rows(o) || pos >= len(o.ArgFamilies) {
+// families of the slots at pos of the catalog rows of rows that keep selects, a polymorphic slot
+// (anyelement, anyarray, anyrange, …) taking no conversion. known=false when the catalog has no row
+// for the operator (the JSON operators): every built-in type is then its family.
+func operatorFamilies(rows []*operatorDesc, keep func(*operatorDesc) bool, pos int) (fams []string, known bool) {
+	for _, o := range rows {
+		if !keep(o) || pos >= len(o.ArgFamilies) {
 			continue
 		}
 		known = true

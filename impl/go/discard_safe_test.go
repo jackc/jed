@@ -31,7 +31,7 @@ func TestDiscardSafeReadsCatalogVolatility(t *testing.T) {
 		"lastval":         "lastval()",
 	}
 	var volatile []string
-	for _, d := range operators {
+	for _, d := range builtinTier().operators {
 		if d.Volatility == "volatile" && !slices.Contains(volatile, d.Name) {
 			volatile = append(volatile, d.Name)
 		}

@@ -14,12 +14,15 @@ type operatorFact struct {
 	ok bool
 }
 
-// builtinCommutators / builtinNegators are indexed by binaryOp.
+// builtinCommutators / builtinNegators are indexed by binaryOp. They describe the built-in
+// operators' own evaluation arms, the reserved tier's in every environment, so they are read once
+// from the process-wide built-in registry (builtin-registration.md §2).
 var builtinCommutators, builtinNegators = builtinOperatorFacts()
 
 func builtinOperatorFacts() (commutators, negators [opGeneric]operatorFact) {
-	for i := range operators {
-		d := &operators[i]
+	t := builtinTier()
+	for i := range t.operators {
+		d := t.operators[i]
 		if d.Arity != 2 || d.Symbol == "" {
 			continue
 		}
@@ -107,12 +110,10 @@ func rangeOpOperator(r rangeOp) (binaryOp, bool) {
 
 // operatorSelectivityClass is a catalog operator's estimator selectivity class (estimator.md §4):
 // the selectivity field of its rows under name (verify.rb holds a name to one class); "opaque" when
-// the catalog has no such row.
+// the catalog has no such row. Read from the process-wide built-in registry, as the commutators are.
 func operatorSelectivityClass(name string) string {
-	for i := range operators {
-		if operators[i].Name == name {
-			return operators[i].Selectivity
-		}
+	for _, o := range builtinTier().namedRows(name) {
+		return o.Selectivity
 	}
 	return "opaque"
 }

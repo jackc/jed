@@ -38,7 +38,7 @@ func rejectGeneratedStructure(e exprNode, hosts *hostRegistry) error {
 		if isAggregateCall(fc.Name, hosts) {
 			return newError(GroupingError, "aggregate functions are not allowed in column generation expressions")
 		}
-		if isSetReturningName(fc.Name) {
+		if hosts.reservedTier().isSetReturningName(fc.Name) {
 			return newError(FeatureNotSupported, "set-returning functions are not allowed in column generation expressions")
 		}
 	}
@@ -170,19 +170,6 @@ func generatedExprChildren(e *exprNode) []*exprNode {
 		add(&e.Quantified.Lhs, &e.Quantified.Array)
 	}
 	return out
-}
-
-// isSetReturningName reports the set-returning built-ins a scalar call position can name
-// (functions.md §10): catalog.toml's [[set_returning]] names and hand_resolved_set_returning. In a
-// generation expression each is 0A000, PostgreSQL's rejection.
-func isSetReturningName(name string) bool {
-	for i := range setReturning {
-		if setReturning[i].Name == name {
-			return true
-		}
-	}
-	_, ok := slices.BinarySearch(handResolvedSetReturning, name)
-	return ok
 }
 
 // rexprCallsFuncDef reports whether a resolved expression calls a database's function definition
