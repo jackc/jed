@@ -15,7 +15,8 @@
 // item 1) — seven functions over the kernel context, non-strict registration and size-scaled
 // cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3; extensibility.md §4.2.4) — twelve
 // functions naming engine kernels instead of callbacks, four of them bound to operators
-// (builtin-registration.md §3.2 item 5, D3; extensibility.md §4.2.5) — thirteen functions with
+// (builtin-registration.md §3.2 item 5, D3; extensibility.md §4.2.5) — seven aggregates naming
+// engine aggregate kernels (builtin-registration.md §8 item 12 (a)) — thirteen functions with
 // family, polymorphic and container signatures (extensibility.md §4.2.6) — nine with call
 // notation: named parameters, defaults and VARIADIC (§3.1 item 4, extensibility.md §4.2.7) — and
 // five typed functions: typed kernels, a prepare hook and VARIADIC "any" (§3.2 items 3–4,
@@ -786,6 +787,22 @@ type KernelFn = {
   restated?: boolean;
 };
 
+// engineKernelAggregates are the aggregates naming engine aggregate kernels (builtin-registration.md
+// §8 item 12 (a); host-types.md §11.1), registered in this order after the engine-kernel functions:
+// the built-in sum, var_pop, count(*), count, min, array_agg and string_agg's kernels over ord64 and
+// the polymorphic pseudo-types.
+function engineKernelAggregates(): KernelFn[] {
+  return [
+    { name: "ksum", args: ["ord64"], result: "decimal", kernel: "int64_sum" },
+    { name: "kspread", args: ["ord64"], result: "decimal", kernel: "integer_var_pop" },
+    { name: "kcount", args: [], result: "i64", kernel: "star_count" },
+    { name: "kcount", args: ["any"], result: "i64", kernel: "any_count" },
+    { name: "kmin", args: ["anyelement"], result: "anyelement", kernel: "any_min" },
+    { name: "kgather", args: ["anyelement"], result: "anyarray", kernel: "any_array_agg" },
+    { name: "kglue", args: ["text", "text"], result: "text", kernel: "text_string_agg" },
+  ];
+}
+
 // engineKernelFunctions name engine kernels (extensibility.md §4.2.5), registered in this order after
 // the context functions: the integer kernels over ord64, ord16 and i64, three text kernels over text,
 // and ord_plus_restated, int64_add restating the kernel's facts. ord_plus, ord_minus, ord_quot and ord16_plus also
@@ -1134,8 +1151,8 @@ function componentOf(name: string, args: string[]): string {
 // boolean/flag casts, the implicit label → text cast, the wide chain's kernel casts, `ord64 + i64`,
 // `ord64 <-> ord64`, `ord64 ^ ord64`,
 // `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six lane-kernel functions, the six
-// aggregates, the seven context functions, the twelve engine-kernel functions with their four
-// operators, the thirteen generic-signature functions (signatureFunctions), the nine call-notation
+// aggregates, the seven context functions, the twelve engine-kernel functions, the seven
+// engine-kernel aggregates, the four operators, the thirteen generic-signature functions (signatureFunctions), the nine call-notation
 // functions (notationFunctions), the five typed functions (typedFunctions) and the eight named
 // kernels (kernels) to b, then the prefix operators, aggregate extras, set functions and set
 // kernels, and last the eleven window functions (windowFunctions) and three window kernels
@@ -1367,6 +1384,15 @@ function register(b: EnvironmentBuilder): void {
             preservesEquality: false,
           }
         : {}),
+    });
+  }
+  for (const a of engineKernelAggregates()) {
+    b.registerAggregate({
+      name: a.name,
+      args: a.args,
+      result: a.result,
+      engineKernel: a.kernel,
+      componentId: componentOf(a.name, a.args),
     });
   }
   b.registerOperator({

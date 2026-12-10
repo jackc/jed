@@ -376,8 +376,10 @@ it must match: declaring a different fact fails with `22023`, whether it is weak
 the kernel charges the built-in's (also `22023`). Bind an operator to the function as to any host
 function.
 
-An **aggregate** can name one of jed's aggregate kernels the same way (Go only so far:
-`NewEngineKernelAggregate("total", []string{"money"}, "decimal", "int64_sum")`). The aggregate then
+An **aggregate** can name one of jed's aggregate kernels the same way (Go
+`NewEngineKernelAggregate("total", []string{"money"}, "decimal", "int64_sum")`; Rust
+`HostAggregate::engine_kernel("total", vec!["money"], "decimal", "int64_sum")`; TypeScript
+`registerAggregate({ name: "total", args: ["money"], result: "decimal", engineKernel: "int64_sum" })`). The aggregate then
 runs the built-in's accumulator: `total(m)` sums `money` exactly as `sum(i64)` does, with the same
 cost, `DISTINCT`, `FILTER`, `ORDER BY` and window forms. The aggregate kernels are the built-in
 aggregates' (`star_count`, `any_count`, `int64_sum`, `integer_avg`, `float_var_pop`, `any_min`,

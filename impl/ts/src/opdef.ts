@@ -433,9 +433,9 @@ export function defFunctionWhere(
   const plain = sigs.every((s) => s !== null);
   const poly = anyPoly(ts);
   const fns = reg.entries();
-  for (let i = 0; i < fns.length; i++) {
+  for (const i of reg.functionsNamed(name)) {
     const f = fns[i]!;
-    if (f.name !== name || !keep(f)) continue;
+    if (!keep(f)) continue;
     if (f.def === null) {
       if (plain && !f.generic() && sameSig(f.argTypes, sigs as HostSig[])) return i;
       // A polymorphic signature names a preloaded generic function by its slots' spellings.

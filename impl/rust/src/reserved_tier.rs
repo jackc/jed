@@ -26,10 +26,10 @@ use std::sync::OnceLock;
 
 use crate::executor::{
     AggregateKernel, ArithOp, CmpOp, FuncKind, KernelArgSlot, ResolvedType, ResolverHook,
-    RowKernel, WindowKernel, aggregate_kernel_plan, family_matches, family_param_type,
-    is_array_slot, is_element_slot, is_ordered_set_aggregate_name, is_range_ctor_name,
-    kernel_binder, polymorphic_slot_kind, register_resolver_hooks, resolved_to_scalar,
-    resolved_type_of, scalar_result_type, window_kernel_plan,
+    RowKernel, WindowKernel, family_matches, family_param_type, is_array_slot, is_element_slot,
+    is_ordered_set_aggregate_name, is_range_ctor_name, kernel_binder, polymorphic_slot_kind,
+    register_resolver_hooks, resolved_to_scalar, resolved_type_of, scalar_result_type,
+    window_kernel_plan,
 };
 use crate::kernels_gen::{ENGINE_KERNEL_ROWS, EngineKernelRow};
 use crate::operators::{AggregateDesc, OperatorDesc, SetReturningDesc, WindowDesc};
@@ -389,35 +389,13 @@ impl ReservedTier {
     /// of every row has exactly one), and one by name alone to that hand-resolved aggregate, matched
     /// by the kernel's slots at the call.
     fn attach_aggregate_kernel(&mut self, k: &'static EngineKernelRow) {
-        let plan = aggregate_kernel_plan(k.name)
-            .unwrap_or_else(|| panic!("BUG: aggregate kernel {} has no accumulator plan", k.name));
-        let result = if k.result.polymorphic.is_empty() {
-            let code = k.result.builtins[0];
-            let (name, array) = match code.strip_suffix("[]") {
-                Some(elem) => (elem, true),
-                None => (code, false),
-            };
-            let st = ScalarType::from_name(name).unwrap_or_else(|| {
-                panic!(
-                    "BUG: aggregate kernel {} returns unknown type {code}",
-                    k.name
-                )
-            });
-            let t = resolved_type_of(st);
-            Some(if array {
-                ResolvedType::Array(Box::new(t))
-            } else {
-                t
-            })
-        } else {
-            None
-        };
+        let whole = AggregateKernel::new(k);
         let kernel =
             |types: Option<Box<[ScalarType]>>, slots: Box<[KernelArgSlot]>| AggregateKernel {
                 kernel: k,
                 types,
-                plan,
-                result: result.clone(),
+                plan: whole.plan,
+                result: whole.result.clone(),
                 slots,
             };
         for b in k.builtin {

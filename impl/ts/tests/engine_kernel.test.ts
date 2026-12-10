@@ -145,11 +145,13 @@ test("engineKernels lists the generated catalog's offered kernels, row for row, 
     assert.equal(info.cost, BigInt(k.cost));
     assert.equal(info.resultByteCost, BigInt(k.resultByteCost));
     assert.deepEqual(info.errors, [...k.errors]);
+    assert.equal(info.aggregate, k.aggregate === true);
     assert.equal(info.args.length, k.args.length);
     [...info.args, info.result].forEach((s, j) => {
       const want = j < k.args.length ? k.args[j]! : k.result;
       assert.deepEqual(s.classes, [...want.classes], `${k.name} slot ${j}`);
       assert.deepEqual(s.types, [...want.builtins], `${k.name} slot ${j}`);
+      assert.equal(s.polymorphic, want.polymorphic ?? "", `${k.name} slot ${j}`);
     });
   });
   const byName = new Map(list.map((info) => [info.name, info]));
@@ -167,6 +169,10 @@ test("engineKernels lists the generated catalog's offered kernels, row for row, 
   assert.deepEqual(upper.args[0]!.types, ["text"]);
   assert.equal(upper.traps, false);
   assert.equal(upper.preservesEquality, true);
+  const min = byName.get("any_min")!;
+  assert.ok(min.aggregate && !min.strict, "any_min");
+  assert.equal(min.args[0]!.polymorphic, "anyelement");
+  assert.equal(min.result.polymorphic, "anyelement");
   assert.equal(byName.get("text_concat")!.resultByteCost, COSTS.scalarByte);
   // The list is a copy.
   list[0]!.args[0]!.types[0] = "mutated";

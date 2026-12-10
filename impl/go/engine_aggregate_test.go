@@ -119,3 +119,50 @@ func TestEngineKernelAggregateRegistration(t *testing.T) {
 	_, err = db.Exec(context.Background(), "CREATE FUNCTION f(i32) RETURNS i64 LANGUAGE internal AS 'int32_sum'")
 	wantCode(t, err, "42883")
 }
+
+// TestEngineKernelAggregateBitsOverHostType: a bit aggregate over an integer-class host type
+// declared to return its carrier folds the host value as that carrier — in a one-row group too,
+// where the accumulator's first value is the input itself — so its result is the carrier's value,
+// usable as one (the Rust and TypeScript cores keep a host integer apart from its carrier).
+func TestEngineKernelAggregateBitsOverHostType(t *testing.T) {
+	t.Parallel()
+	b := kernelTypesBuilder(t)
+	for _, a := range []*HostAggregate{
+		NewEngineKernelAggregate("bits_or", []string{"small"}, "i16", "int16_bit_or"),
+		NewEngineKernelAggregate("bits_and", []string{"small"}, "i16", "int16_bit_and"),
+	} {
+		if err := b.RegisterAggregate(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, err := CreateMemory(MemoryOptions{Environment: b.Build()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	for _, sql := range []string{
+		"CREATE TABLE t (g i32, sm small, si i16)",
+		"INSERT INTO t VALUES (1, '$5', 5), (2, '$5', 5), (2, '$3', 3), (3, NULL, NULL)",
+	} {
+		if _, err := db.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range [][2]string{
+		{
+			"SELECT g, bits_or(sm), bits_and(sm), bits_or(sm) + 1::i16 FROM t GROUP BY g ORDER BY g",
+			"SELECT g, bit_or(si), bit_and(si), bit_or(si) + 1::i16 FROM t GROUP BY g ORDER BY g",
+		},
+		{
+			"SELECT g, bits_or(sm) OVER (PARTITION BY g) FROM t ORDER BY g",
+			"SELECT g, bit_or(si) OVER (PARTITION BY g) FROM t ORDER BY g",
+		},
+	} {
+		got := fmt.Sprint(queryRows(t, db, c[0]))
+		want := fmt.Sprint(queryRows(t, db, c[1]))
+		if got != want {
+			t.Errorf("%s\n got %s\nwant %s", c[0], got, want)
+		}
+	}
+}

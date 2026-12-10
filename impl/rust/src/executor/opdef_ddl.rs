@@ -608,7 +608,7 @@ impl Engine {
             ));
         }
         let reg = self.host_registry();
-        if (0..reg.function_count()).any(|i| reg.function(i).name == ca.name) {
+        if !reg.functions_named(&ca.name).is_empty() {
             return Err(EngineError::new(
                 SqlState::DuplicateFunction,
                 format!("aggregate {}: a function has this name", ca.name),
@@ -914,8 +914,9 @@ impl Engine {
         }
         let mut dup = snap.aggregate_def(&d.key()).is_some();
         let want = if poly { Vec::new() } else { def_rts(&args) };
-        for a in reg.aggregates.iter() {
-            if a.name != d.name || a.def.is_some() {
+        for &id in reg.aggregates_named(&d.name) {
+            let a = &reg.aggregates[id];
+            if a.def.is_some() {
                 continue;
             }
             if poly {
@@ -1003,8 +1004,9 @@ impl Engine {
                     }
                     if let Some(dts) = snap.def_types_of(&types) {
                         let want = def_rts(&dts);
-                        if base.aggregates.iter().any(|a| {
-                            a.name == r.name && a.gen_sig.is_none() && a.arg_resolved(base) == want
+                        if base.aggregates_named(&r.name).iter().any(|&id| {
+                            let a = &base.aggregates[id];
+                            a.gen_sig.is_none() && a.arg_resolved(base) == want
                         }) {
                             return Err(system());
                         }
@@ -1078,8 +1080,11 @@ impl Engine {
                 id
             }
             None => {
-                let ids: Vec<usize> = (0..reg.function_count())
-                    .filter(|&i| reg.function(i).name == cc.function && reg.function(i).scalar())
+                let ids: Vec<usize> = reg
+                    .functions_named(&cc.function)
+                    .iter()
+                    .copied()
+                    .filter(|&i| reg.function(i).scalar())
                     .collect();
                 match ids.len() {
                     0 => {

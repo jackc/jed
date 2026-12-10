@@ -970,6 +970,7 @@ export function newKernelCastFunction(name: string, src: HostSig, dst: HostSig):
       "invalid_parameter_value",
       `cast from type ${sigName(src)} to type ${sigName(dst)}: engine kernel ${k.name} ${msg}`,
     );
+  if (k.aggregate === true) throw fail("is an aggregate kernel");
   if (k.args.length !== 1) throw fail(`takes ${k.args.length} arguments, not 1`);
   if (!slotAdmits(k.args[0]!, src)) {
     throw fail(`does not accept ${sigName(src)} (it takes ${describeSlot(k.args[0]!)})`);
@@ -1051,6 +1052,14 @@ export class HostFunctions {
   // componentRank each one's place in it: the tiers of D1 (component_order.ts).
   readonly componentOrder: readonly string[];
   private readonly componentRank: Map<string, number>;
+  // The name indexes (builtin-registration.md §7 step 6c item 2): the functions and aggregates by
+  // name and the operators by symbol, each list the ids in registration order, so a call's
+  // resolution probes a map rather than scanning every registration. Built with the registry and
+  // again for a database's view (withDefinitions, withBoundDefinitions), after which neither list
+  // changes.
+  private readonly functionNames: ReadonlyMap<string, readonly number[]>;
+  private readonly aggregateNames: ReadonlyMap<string, readonly number[]>;
+  private readonly operatorNames: ReadonlyMap<string, readonly number[]>;
 
   constructor(
     functions: readonly HostFuncEntry[],
@@ -1076,6 +1085,25 @@ export class HostFunctions {
     this.operators = operators;
     this.aggregates = aggregates;
     this.aggFileBase = aggregates.length;
+    this.functionNames = indexByKey(functions, (f) => f.name);
+    this.aggregateNames = indexByKey(aggregates, (a) => a.name);
+    this.operatorNames = indexByKey(operators, (o) => o.symbol);
+  }
+
+  // functionsNamed is the ids of the functions of name (every kind), in registration order.
+  functionsNamed(name: string): readonly number[] {
+    return this.functionNames.get(name) ?? NO_IDS;
+  }
+
+  // aggregatesNamed is the ids of the aggregates of name, in registration order.
+  aggregatesNamed(name: string): readonly number[] {
+    return this.aggregateNames.get(name) ?? NO_IDS;
+  }
+
+  // operatorsSpelled is the indexes of the operators of symbol (prefix and infix), in registration
+  // order.
+  operatorsSpelled(symbol: string): readonly number[] {
+    return this.operatorNames.get(symbol) ?? NO_IDS;
   }
 
   // reservedTier is the registry's reserved tier (builtin-registration.md §7 step 6a); a registry
@@ -1088,16 +1116,20 @@ export class HostFunctions {
   // collatable result (collation.md §1 "Function results": its call carries its arguments'
   // collation).
   functionResultCollatable(name: string, arity: number): boolean {
-    return this.functions.some(
-      (f) => f.name === name && f.scalar() && f.takesArgCount(arity) && resultMayCollate(f),
-    );
+    for (const id of this.functionsNamed(name)) {
+      const f = this.functions[id]!;
+      if (f.scalar() && f.takesArgCount(arity) && resultMayCollate(f)) return true;
+    }
+    return false;
   }
 
   // aggregateResultCollatable is functionResultCollatable for the host aggregates.
   aggregateResultCollatable(name: string, arity: number): boolean {
-    return this.aggregates.some(
-      (a) => a.name === name && a.argTypes.length === arity && sigCollatable(a.result),
-    );
+    for (const id of this.aggregatesNamed(name)) {
+      const a = this.aggregates[id]!;
+      if (a.argTypes.length === arity && sigCollatable(a.result)) return true;
+    }
+    return false;
   }
 
   // operatorResultCollatable is functionResultCollatable for the host operators of a symbol.
@@ -1108,23 +1140,23 @@ export class HostFunctions {
   // isAggregate reports whether a host aggregate of this name is registered — the classification
   // gate beside the built-in aggregate names (isAggregateCall).
   isAggregate(name: string): boolean {
-    return this.aggregates.some((a) => a.name === name);
+    return this.aggregatesNamed(name).length > 0;
   }
 
   // isOrderedSetAggregate reports whether name is a host ordered-set aggregate's (one kind per name,
   // D10, so every overload of it is one).
   isOrderedSetAggregate(name: string): boolean {
-    const a = this.aggregates.find((g) => g.name === name);
-    return a?.orderedSet === true;
+    const ids = this.aggregatesNamed(name);
+    return ids.length > 0 && this.aggregates[ids[0]!]!.orderedSet;
   }
 
   // aggregateOverloads lists the ids of every host aggregate with this name and arity, in
   // registration order.
   aggregateOverloads(name: string, arity: number): number[] {
     const ids: number[] = [];
-    this.aggregates.forEach((a, id) => {
-      if (a.name === name && a.argTypes.length === arity) ids.push(id);
-    });
+    for (const id of this.aggregatesNamed(name)) {
+      if (this.aggregates[id]!.argTypes.length === arity) ids.push(id);
+    }
     return ids;
   }
 
@@ -1232,17 +1264,31 @@ export class HostFunctions {
   // operatorOf is the host operator symbol whose function is fn (within one symbol a function's exact
   // signature names one operator), or null.
   operatorOf(symbol: string, fn: number): HostOperatorEntry | null {
-    return this.operators.find((o) => o.symbol === symbol && o.fn === fn) ?? null;
+    for (const i of this.operatorsSpelled(symbol)) {
+      const o = this.operators[i]!;
+      if (o.fn === fn) return o;
+    }
+    return null;
   }
 
   // operatorsFor lists the binary host operators registered for symbol, in registration order.
   operatorsFor(symbol: string): HostOperatorEntry[] {
-    return this.operators.filter((o) => o.symbol === symbol && o.prefix !== true);
+    const out: HostOperatorEntry[] = [];
+    for (const i of this.operatorsSpelled(symbol)) {
+      const o = this.operators[i]!;
+      if (o.prefix !== true) out.push(o);
+    }
+    return out;
   }
 
   // prefixOperatorsFor lists the prefix operators of symbol (preloaded, then a database's), in order.
   prefixOperatorsFor(symbol: string): HostOperatorEntry[] {
-    return this.operators.filter((o) => o.symbol === symbol && o.prefix === true);
+    const out: HostOperatorEntry[] = [];
+    for (const i of this.operatorsSpelled(symbol)) {
+      const o = this.operators[i]!;
+      if (o.prefix === true) out.push(o);
+    }
+    return out;
   }
 
   // catalogCast is a database's catalog cast from `from` to `to` that applies in context ctx (an
@@ -1269,28 +1315,33 @@ export class HostFunctions {
 
   // Whether any registered host function has this (exact) name — the resolve-time routing gate.
   hasFunction(name: string): boolean {
-    return this.functions.some((f) => f.name === name && f.scalar());
+    for (const id of this.functionsNamed(name)) if (this.functions[id]!.scalar()) return true;
+    return false;
   }
 
   // hasSetFunction reports whether a registered set-returning host function has this name (a
   // FROM-clause row source, host_srf.ts).
   hasSetFunction(name: string): boolean {
-    return this.functions.some((f) => f.name === name && f.set !== null);
+    for (const id of this.functionsNamed(name)) if (this.functions[id]!.set !== null) return true;
+    return false;
   }
 
   // hasWindowFunction reports whether a registered host window function has this name (called only
   // with OVER, host_window.ts).
   hasWindowFunction(name: string): boolean {
-    return this.functions.some((f) => f.name === name && f.window !== null);
+    for (const id of this.functionsNamed(name))
+      if (this.functions[id]!.window !== null) return true;
+    return false;
   }
 
   // Resolve (name, arg types) to a host-function id (a stable index) by exact scalar signature.
   // null ⇒ no host overload (the caller falls through to 42883).
   resolveHost(name: string, argTypes: HostSig[]): number | null {
-    const i = this.functions.findIndex(
-      (f) => f.name === name && f.scalar() && sameSig(f.argTypes, argTypes),
-    );
-    return i < 0 ? null : i;
+    for (const id of this.functionsNamed(name)) {
+      const f = this.functions[id]!;
+      if (f.scalar() && sameSig(f.argTypes, argTypes)) return id;
+    }
+    return null;
   }
 
   // takesCall reports whether a registered function of this name may take a call of n arguments: its
@@ -1298,13 +1349,21 @@ export class HostFunctions {
   // (extensibility.md §4.2.7) — a host candidate of the argument-coercion pass
   // (spec/design/arg-coercion.md §4.2).
   takesCall(name: string, n: number): boolean {
-    return this.functions.some((f) => f.name === name && f.scalar() && f.takesArgCount(n));
+    for (const id of this.functionsNamed(name)) {
+      const f = this.functions[id]!;
+      if (f.scalar() && f.takesArgCount(n)) return true;
+    }
+    return false;
   }
 
   // hasVariadic reports a variadic scalar host function of name, which the VARIADIC keyword may
   // call.
   hasVariadic(name: string): boolean {
-    return this.functions.some((f) => f.name === name && f.scalar() && f.variadic);
+    for (const id of this.functionsNamed(name)) {
+      const f = this.functions[id]!;
+      if (f.scalar() && f.variadic) return true;
+    }
+    return false;
   }
 
   // kernel is the kernel registered under name, or null.
@@ -1348,10 +1407,13 @@ export class HostFunctions {
   // placeholder cache included.
   withDefinitions(defs: readonly HostFuncEntry[]): HostFunctions {
     const v = Object.create(this) as HostFunctions;
-    (v as unknown as { functions: readonly HostFuncEntry[] }).functions = [
-      ...this.functions.slice(0, this.fileBase),
-      ...defs,
-    ];
+    const functions = [...this.functions.slice(0, this.fileBase), ...defs];
+    const w = v as unknown as {
+      functions: readonly HostFuncEntry[];
+      functionNames: ReadonlyMap<string, readonly number[]>;
+    };
+    w.functions = functions;
+    w.functionNames = indexByKey(functions, (f) => f.name);
     return v;
   }
 
@@ -1370,9 +1432,13 @@ export class HostFunctions {
       casts: readonly HostCastEntry[];
       catalogCasts: readonly HostCastEntry[];
       castIndex: CastIndex;
+      operatorNames: ReadonlyMap<string, readonly number[]>;
+      aggregateNames: ReadonlyMap<string, readonly number[]>;
     };
     v.operators = parts.operators;
     v.aggregates = parts.aggregates;
+    v.operatorNames = indexByKey(parts.operators, (o) => o.symbol);
+    v.aggregateNames = indexByKey(parts.aggregates, (a) => a.name);
     if (parts.casts !== this.casts) {
       v.casts = parts.casts;
       v.castIndex = new CastIndex(parts.casts);
@@ -1387,6 +1453,26 @@ export class HostFunctions {
     if (!f) throw new Error(`host function id ${id} out of range`);
     return f;
   }
+}
+
+const NO_IDS: readonly number[] = [];
+const NO_NAMES: ReadonlyMap<string, readonly number[]> = new Map();
+
+// indexByKey groups the indexes of items by key, each group in index order (a registry's name
+// indexes, HostFunctions.functionsNamed).
+function indexByKey<T>(
+  items: readonly T[],
+  key: (item: T) => string,
+): ReadonlyMap<string, readonly number[]> {
+  if (items.length === 0) return NO_NAMES;
+  const out = new Map<string, number[]>();
+  for (let i = 0; i < items.length; i++) {
+    const k = key(items[i]!);
+    const g = out.get(k);
+    if (g === undefined) out.set(k, [i]);
+    else g.push(i);
+  }
+  return out;
 }
 
 // lookupCast is the cast registry's entry for the pair (source, target), or null: nil-safe, so without

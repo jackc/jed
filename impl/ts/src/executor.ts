@@ -14351,7 +14351,7 @@ export class Engine {
     if (k.engine === null && k.host === null) {
       if (kernelComponent(cf.kernel) === "") {
         const ek = engineKernelNamed(cf.kernel);
-        if (ek !== null) throw kernelNotOffered(ek, `function ${d.name}`);
+        if (ek !== null && !ek.host) throw kernelNotOffered(ek, `function ${d.name}`);
         throw engineError(
           "undefined_function",
           `there is no built-in function named ${JSON.stringify(cf.kernel)}`,
@@ -14457,8 +14457,9 @@ export class Engine {
   private checkDefinitionKind(d: FuncDef, want: FuncKind): void {
     const base = this.session.environment.hostFunctions();
     if (base !== null) {
-      for (const f of base.entries().slice(0, base.fileBase)) {
-        if (f.name === d.name && f.funcKind() !== want) {
+      for (const i of base.functionsNamed(d.name)) {
+        const f = base.functionAt(i);
+        if (i < base.fileBase && f.funcKind() !== want) {
           throw engineError(
             "duplicate_function",
             `function ${d.name}: a host ${describeFuncKind(f.funcKind())} has this name`,
@@ -15219,11 +15220,12 @@ export class Engine {
         `aggregate ${ca.name}: a built-in ${describeFuncKind(kind)} has this name`,
       );
     }
-    if (reg !== null && reg.entries().some((f) => f.name === ca.name)) {
+    if (reg !== null && reg.functionsNamed(ca.name).length > 0) {
       throw engineError("duplicate_function", `aggregate ${ca.name}: a function has this name`);
     }
-    for (const a of reg?.aggregates ?? []) {
-      if (a.name === ca.name && a.funcKind() !== want) {
+    for (const i of reg?.aggregatesNamed(ca.name) ?? []) {
+      const a = reg!.aggregates[i]!;
+      if (a.funcKind() !== want) {
         throw engineError(
           "duplicate_function",
           `aggregate ${ca.name}: an ${describeFuncKind(a.funcKind())} has this name`,
@@ -15495,8 +15497,9 @@ export class Engine {
       this.readInitCond(snap, state, ca.initCond);
     }
     let dup = snap.aggregates.has(aggKey(d));
-    for (const a of reg?.aggregates ?? []) {
-      if (a.name !== d.name || a.def !== null) continue;
+    for (const i of reg?.aggregatesNamed(d.name) ?? []) {
+      const a = reg!.aggregates[i]!;
+      if (a.def !== null) continue;
       if (poly) {
         if (a.gen !== null && a.gen.slots!.length === args.length) {
           const slots = a.gen.slots!;
@@ -15562,8 +15565,9 @@ export class Engine {
             `cannot drop function ${r.name}(${types.join(", ")}) because it is required by the database system`,
           );
         if (isAggregateName(reservedTierOf(base), r.name)) throw required();
-        for (const a of base?.aggregates ?? []) {
-          if (dts !== null && a.name === r.name && resolvedTypesEqual(a.argResolved(), defRTs(dts))) {
+        for (const i of base?.aggregatesNamed(r.name) ?? []) {
+          const a = base!.aggregates[i]!;
+          if (dts !== null && resolvedTypesEqual(a.argResolved(), defRTs(dts))) {
             throw required();
           }
         }
@@ -15618,9 +15622,9 @@ export class Engine {
       fn = id;
     } else {
       const ids: number[] = [];
-      (reg?.entries() ?? []).forEach((f, i) => {
-        if (f.name === cc.func && f.scalar()) ids.push(i);
-      });
+      for (const i of reg?.functionsNamed(cc.func) ?? []) {
+        if (reg!.functionAt(i).scalar()) ids.push(i);
+      }
       if (ids.length === 0) {
         throw engineError(
           "undefined_function",
@@ -51927,9 +51931,11 @@ function foldSmallValue(a: Acc, v: Value, m: Meter): boolean {
     u = v.dec.unscaledNumber();
     if (Number.isNaN(u)) return false;
     s = v.dec.scale;
-  } else if (v.kind === "int") {
-    if (v.int > MAX_SAFE_BIGINT || v.int < -MAX_SAFE_BIGINT) return false;
-    u = Number(v.int);
+  } else if (v.kind === "int" || v.kind === "host") {
+    // An integer class's host value folds as its carrier (extensibility.md §4.2.5).
+    const n = (v as { int: bigint }).int;
+    if (n > MAX_SAFE_BIGINT || n < -MAX_SAFE_BIGINT) return false;
+    u = Number(n);
     s = 0;
   } else {
     return false;
@@ -52008,8 +52014,10 @@ export function foldAcc(a: Acc, v: Value, m: Meter): void {
       if (v.kind !== "null") a.count += 1n;
       break;
     case "sumInt":
-      if (v.kind === "int") {
-        const s = a.sumInt + v.int;
+      // An integer class's host value (an aggregate naming the kernel over a host type,
+      // extensibility.md §4.2.5) folds as its carrier.
+      if (v.kind === "int" || v.kind === "host") {
+        const s = a.sumInt + (v as { int: bigint }).int;
         if (!inRange("i64", s)) throw overflow("i64");
         a.sumInt = s;
         a.seen = true;
@@ -52087,13 +52095,13 @@ export function foldAcc(a: Acc, v: Value, m: Meter): void {
     case "bitXor":
       // The running bitwise fold of the non-NULL inputs (aggregates.md §23); NULLs are skipped. The
       // result stays within the input width, so it never overflows.
-      if (v.kind === "int") {
-        if (a.cur === null) a.cur = v;
+      // An integer class's host value folds as its carrier (extensibility.md §4.2.5).
+      if (v.kind === "int" || v.kind === "host") {
+        if (a.cur === null) a.cur = v.kind === "host" ? hostCarrier(v) : v;
         else {
           const c = (a.cur as { int: bigint }).int;
-          a.cur = intValue(
-            a.plan === "bitAnd" ? c & v.int : a.plan === "bitOr" ? c | v.int : c ^ v.int,
-          );
+          const x = (v as { int: bigint }).int;
+          a.cur = intValue(a.plan === "bitAnd" ? c & x : a.plan === "bitOr" ? c | x : c ^ x);
         }
       }
       break;
@@ -53906,11 +53914,9 @@ export function resolveAggregate(
       null,
       null,
     );
-    plan = "hostAgg";
     operand = h.operand;
     argNodes = h.args;
-    result = h.type;
-    host = h.entry;
+    ({ plan, result, host, floatWidth, jsonFlags, jsonTypes } = hostAggregatePlan(h.entry, h.type));
   } else if (e.star) {
     // Only COUNT has a star overload (aggregates.md §5); SUM(*) is sum() with no argument, 42883.
     const star = starAggregate(reservedOf(scope), name);
@@ -53931,11 +53937,9 @@ export function resolveAggregate(
         );
     }
     const h = resolveHostAggregateCall(scope, e, sub, params, null, null);
-    plan = "hostAgg";
     operand = h.operand;
     argNodes = h.args;
-    result = h.type;
-    host = h.entry;
+    ({ plan, result, host, floatWidth, jsonFlags, jsonTypes } = hostAggregatePlan(h.entry, h.type));
   } else if (e.args.length >= 2) {
     // A multi-argument aggregate (string_agg — aggregates.md §23): its arguments travel as one Row
     // operand, which the fold splits back out.
@@ -53954,11 +53958,12 @@ export function resolveAggregate(
       }
     }
     if (h !== null) {
-      plan = "hostAgg";
       operand = h.operand;
       argNodes = h.args;
-      result = h.type;
-      host = h.entry;
+      ({ plan, result, host, floatWidth, jsonFlags, jsonTypes } = hostAggregatePlan(
+        h.entry,
+        h.type,
+      ));
     } else {
       [plan, result, floatWidth, jsonFlags] = bindAggregateKernel(
         aggregateKernelAt(reservedOf(scope), r.desc!, r.tys[0]!),
@@ -54001,11 +54006,12 @@ export function resolveAggregate(
       }
     }
     if (h !== null) {
-      plan = "hostAgg";
       operand = h.operand;
       argNodes = h.args;
-      result = h.type;
-      host = h.entry;
+      ({ plan, result, host, floatWidth, jsonFlags, jsonTypes } = hostAggregatePlan(
+        h.entry,
+        h.type,
+      ));
     } else {
       if (!desc) {
         // A host argument converted into the built-in overloads' family (host-types.md §5.2).
@@ -54063,6 +54069,50 @@ export function resolveAggregate(
     host,
   });
   return { node: { kind: "column", index: slot }, type: result };
+}
+
+// HostAggregatePlan is the accumulator of a call resolved to a host aggregate (hostAggregatePlan).
+type HostAggregatePlan = {
+  plan: AggPlan;
+  result: ResolvedType;
+  host: HostAggEntry | undefined;
+  floatWidth: ScalarType | undefined;
+  jsonFlags: JsonAggFlags | undefined;
+  jsonTypes: ResolvedType[] | undefined;
+};
+
+// hostAggregatePlan is the accumulator of a call resolved to host aggregate h (the call's own entry),
+// whose result type is result: an engine kernel's plan and the result it binds over the call's first
+// aggregated argument type, run as the built-in aggregate runs (no host entry; extensibility.md
+// §4.2.5), or a callback aggregate's fold ("hostAgg" over h). jsonTypes are the call's argument types
+// for an engine kernel's JSON plan. min and max over a type with no order are 42883, as the
+// built-in's are (layout-classes.md §13.3).
+function hostAggregatePlan(h: HostAggEntry, result: ResolvedType): HostAggregatePlan {
+  const ak = h.eagg;
+  if (ak === null) {
+    return {
+      plan: "hostAgg",
+      result,
+      host: h,
+      floatWidth: undefined,
+      jsonFlags: undefined,
+      jsonTypes: undefined,
+    };
+  }
+  const args = h.argResolved();
+  const t = args.length > 0 ? args[0]! : NO_ARG_TYPE;
+  const [plan, bound, floatWidth, jsonFlags] = bindAggregateKernel(ak, t);
+  if ((plan === "min" || plan === "max") && !rtEquatable(t)) throw noAggOverload(h.name);
+  return {
+    plan,
+    // A polymorphic result is the kernel's, over the call's type (array_agg stacks an array argument
+    // one dimension deeper).
+    result: ak.resultPoly !== undefined ? bound : result,
+    host: undefined,
+    floatWidth,
+    jsonFlags,
+    jsonTypes: plan === "jsonAgg" ? args : undefined,
+  };
 }
 
 // resolveHostAggregateCall resolves an aggregate call against the host aggregates of its name and
@@ -54214,8 +54264,9 @@ function resolveHostAggregateCall(
     h.moving = m;
   }
   if (e.distinct) for (const t of h.argResolved()) rejectJsonDistinct(t);
-  // The host code runs per row: a discarded lane attempt cannot take it back (cost.md §6.1).
-  params.attemptUnsafe = true;
+  // The host code runs per row: a discarded lane attempt cannot take it back (cost.md §6.1). An
+  // engine kernel's accumulator is the built-in's, which runs none.
+  if (h.ekernel === null) params.attemptUnsafe = true;
   const operand: RExpr | null =
     rargs.length === 0 ? null : rargs.length > 1 ? { kind: "row", fields: rargs } : rargs[0]!;
   return { operand, args: rargs, type: h.resultType(), entry: h };
@@ -55047,9 +55098,14 @@ function resolveWindowCallWith(
         null,
         null,
       );
-      aggPlan = "hostAgg";
-      result = h.type;
-      aggHost = h.entry;
+      ({
+        plan: aggPlan,
+        result,
+        host: aggHost,
+        floatWidth: aggFloatWidth,
+        jsonFlags: aggJsonFlags,
+        jsonTypes: aggJsonTypes,
+      } = hostAggregatePlan(h.entry, h.type));
     } else if (e.star) {
       // Only COUNT has a star overload (aggregates.md §5); SUM(*) OVER () is sum() with no
       // argument, 42883.
@@ -55070,9 +55126,14 @@ function resolveWindowCallWith(
         null,
         null,
       );
-      aggPlan = "hostAgg";
-      result = h.type;
-      aggHost = h.entry;
+      ({
+        plan: aggPlan,
+        result,
+        host: aggHost,
+        floatWidth: aggFloatWidth,
+        jsonFlags: aggJsonFlags,
+        jsonTypes: aggJsonTypes,
+      } = hostAggregatePlan(h.entry, h.type));
       if (h.operand !== null) wargs.push(h.operand);
     } else if (e.args.length >= 2) {
       // A multi-argument aggregate's arguments travel as one Row operand (aggregates.md §23).
@@ -55097,9 +55158,14 @@ function resolveWindowCallWith(
         }
       }
       if (h !== null) {
-        aggPlan = "hostAgg";
-        result = h.type;
-        aggHost = h.entry;
+        ({
+          plan: aggPlan,
+          result,
+          host: aggHost,
+          floatWidth: aggFloatWidth,
+          jsonFlags: aggJsonFlags,
+          jsonTypes: aggJsonTypes,
+        } = hostAggregatePlan(h.entry, h.type));
         wargs.push(h.operand!);
       } else {
         [aggPlan, result, aggFloatWidth, aggJsonFlags] = bindAggregateKernel(
@@ -55138,9 +55204,14 @@ function resolveWindowCallWith(
         }
       }
       if (h !== null) {
-        aggPlan = "hostAgg";
-        result = h.type;
-        aggHost = h.entry;
+        ({
+          plan: aggPlan,
+          result,
+          host: aggHost,
+          floatWidth: aggFloatWidth,
+          jsonFlags: aggJsonFlags,
+          jsonTypes: aggJsonTypes,
+        } = hostAggregatePlan(h.entry, h.type));
         wargs.push(h.operand!);
       } else {
         if (!desc) {
@@ -55165,9 +55236,11 @@ function resolveWindowCallWith(
           throw noAggOverload(lname);
         wargs.push(r.node); // the aggregate operand → args[0]
         if (aggPlan === "jsonAgg") aggJsonTypes = [r.type];
-        aggCollation = minmaxCollation(scope, aggPlan, e.args, result);
       }
     }
+    // A text MIN/MAX's comparison collation (a built-in's, or an engine kernel's a host aggregate
+    // names).
+    aggCollation = minmaxCollation(scope, aggPlan, e.args, result);
     plan = "agg";
     // Resolve the window definition + collect the spec here (it carries the extra aggPlan fields),
     // returning early so the shared collection below (which omits them) is not also run.

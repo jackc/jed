@@ -282,8 +282,9 @@ impl Engine {
     /// aside).
     fn check_definition_kind(&self, d: &FuncDef, want: FuncKind) -> Result<()> {
         let base = self.session.env.functions();
-        for f in &base.functions[..base.file_base] {
-            if f.name == d.name && f.func_kind() != want {
+        for &id in base.functions_named(&d.name) {
+            let f = base.function(id);
+            if id < base.file_base && f.func_kind() != want {
                 return Err(EngineError::new(
                     SqlState::DuplicateFunction,
                     format!(
@@ -422,6 +423,7 @@ impl Engine {
         if matches!(k, FuncKernel::Missing) {
             if kernel_component(&cf.kernel).is_empty()
                 && let Some(ek) = crate::engine_kernel::engine_kernel_named(&cf.kernel)
+                && !ek.host
             {
                 return Err(crate::engine_kernel::not_offered(
                     ek,

@@ -1037,7 +1037,44 @@ impl KernelArgSlot {
     }
 }
 
+/// The type a kernels.toml slot of kernel `kernel` names by `name`: a scalar id, or an array of one
+/// (`"f64[]"`).
+fn kernel_slot_type_named(kernel: &str, name: &str) -> ResolvedType {
+    let (elem, array) = match name.strip_suffix("[]") {
+        Some(elem) => (elem, true),
+        None => (name, false),
+    };
+    let st = ScalarType::from_name(elem)
+        .unwrap_or_else(|| panic!("BUG: kernels.toml {kernel} names unknown type {name}"));
+    let t = resolved_type_of(st);
+    if array {
+        ResolvedType::Array(Box::new(t))
+    } else {
+        t
+    }
+}
+
 impl AggregateKernel {
+    /// Aggregate kernel `k` as a call binds it, whole (no exact argument types, no slots): its
+    /// accumulator plan and its result, a fixed type or the polymorphic pseudo-type its call
+    /// decides.
+    pub(crate) fn new(k: &'static EngineKernelRow) -> AggregateKernel {
+        let plan = aggregate_kernel_plan(k.name)
+            .unwrap_or_else(|| panic!("BUG: aggregate kernel {} has no accumulator plan", k.name));
+        let result = k
+            .result
+            .polymorphic
+            .is_empty()
+            .then(|| kernel_slot_type_named(k.name, k.result.builtins[0]));
+        AggregateKernel {
+            kernel: k,
+            types: None,
+            plan,
+            result,
+            slots: Box::new([]),
+        }
+    }
+
     /// Whether a hand-resolved aggregate's kernel takes a call of argument types `args` (an
     /// ordered-set aggregate's direct arguments, then its aggregated ones): one per slot, or, for a
     /// VARIADIC "any" hypothetical-set kernel, as many direct arguments as aggregated, at least one

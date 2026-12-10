@@ -241,7 +241,7 @@ impl Acc {
                 }
             }
             Acc::SumInt { sum, seen } => {
-                if let Value::Int(v) = value {
+                if let Some(v) = int_or_carrier(&value) {
                     *sum = sum
                         .checked_add(v)
                         .ok_or_else(|| overflow(ScalarType::Int64))?;
@@ -344,7 +344,7 @@ impl Acc {
             }
             Acc::Bit { cur, op } => {
                 // NULLs are skipped (aggregates.md §23). The result stays within the input width.
-                if let Value::Int(v) = value {
+                if let Some(v) = int_or_carrier(&value) {
                     *cur = Some(match (*cur, *op) {
                         (None, _) => v,
                         (Some(c), BitOp::And) => c & v,
@@ -1077,6 +1077,18 @@ fn push_string_agg_bytes(out: &mut Vec<u8>, v: &Value) {
 /// PostgreSQL's float8_accum (and float4_accum, which widens to f64 first) — the Youngs-Cramer update
 /// of the one-argument float moments (aggregates.md §23). A finite input whose update overflows to
 /// ±Inf traps 22003; an infinite or NaN input makes Sxx NaN.
+/// An integer argument's value: a built-in integer's, or an integer-class host value's carrier (an
+/// aggregate naming an engine kernel folds a host type as its class, builtin-registration.md §8
+/// item 12 (a)); `None` for NULL.
+#[inline]
+fn int_or_carrier(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(n) => Some(*n),
+        Value::Host(h) => h.as_int(),
+        _ => None,
+    }
+}
+
 /// Meters one MIN/MAX fold comparison of a variable-length pair as GREATEST/LEAST meters theirs
 /// (spec/design/cost.md §3): a pair of text or bpchar values under a collation charges `collate`
 /// over both operands' code points, any other text, bpchar or bytea pair the size-scaled

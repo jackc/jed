@@ -539,9 +539,9 @@ impl Snapshot {
         let sigs: Vec<Option<SigType>> = ts.iter().map(DefType::sig).collect();
         let plain = sigs.iter().all(Option::is_some);
         let poly = any_poly(ts);
-        for i in 0..r.function_count() {
+        for &i in r.functions_named(name) {
             let f = r.function(i);
-            if f.name != name || !keep(f) {
+            if !keep(f) {
                 continue;
             }
             match &f.def {
@@ -940,7 +940,7 @@ impl Snapshot {
                 }
             }
         }
-        r.hosts.operators = ops;
+        r.hosts.set_operators(ops);
     }
 
     /// The registry entry of aggregate `d` over `r`'s functions; `None` when its types or
@@ -1217,7 +1217,7 @@ impl Snapshot {
                 aggs.push(Arc::new(e));
             }
         }
-        r.aggregates = aggs;
+        r.set_aggregates(aggs);
     }
 
     /// Append the database's casts: a cast between two signature types to the registered casts (a

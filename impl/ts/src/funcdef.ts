@@ -368,8 +368,10 @@ export type FuncKernel = { engine: EngineKernelRow | null; host: KernelEntry | n
 // registration), a qualified one a host's (registerKernel).
 export function lookupKernel(reg: HostFunctions | null, name: string): FuncKernel {
   if (kernelComponent(name) === "") {
+    // An aggregate kernel is no function's (PostgreSQL has no internal function of an aggregate's
+    // name): a definition naming one finds no function.
     const k = engineKernelNamed(name);
-    return { engine: k?.host ? k : null, host: null };
+    return { engine: k?.host && k.aggregate !== true ? k : null, host: null };
   }
   return { engine: null, host: reg?.kernel(name) ?? null };
 }

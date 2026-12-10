@@ -22,9 +22,9 @@
 > change; the set-returning rows are all hooked) is built (2026-12-10), and item 1 (c) for the
 > aggregate rows and the hand-resolved aggregates (one aggregate kernel per row or PostgreSQL
 > aggregate over the engine's state, §8 item 12 (a); no format change) is built (2026-12-10); item 2 (the host registry indexed by name and symbol, no format
-> change) is built in Go (2026-12-10; Rust and TypeScript following); item 3's engine aggregate
-> registrations (`NewEngineKernelAggregate`, the plain aggregate kernels offered, no format change)
-> are built in Go (2026-12-10; Rust and TypeScript following), the rest of item 3 not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> change) is built (2026-12-10); item 3's engine aggregate registrations (`NewEngineKernelAggregate`,
+> the plain aggregate kernels offered, no format change) are built (2026-12-10), the rest of item 3
+> being built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1714,7 +1714,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         tier's registrations become registry entries built once per process and shared by every
         environment, as the built-in types' entries are (§3.6 item 2), so registering about 500
         rows costs neither environment construction nor a per-call scan. No resolution change.
-        *Index built in Go (2026-12-10; Rust and TypeScript following).* A frozen registry indexes
+        *Index built (2026-12-10).* A frozen registry indexes
         its functions and aggregates by name and its operators by symbol (each list in registration
         order), built when the builder is frozen and again for a database's view with its
         definitions, whose operator, aggregate and cast bindings find their functions through it;
@@ -1736,8 +1736,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         is deleted (5a's verify.rb check 25 already proves the unknown-argument rules equal).
         Operators keep their grammar precedence (§5 item 2) and D8's closed comparisons: a
         comparison row is a registration a host cannot add to, not a host operator.
-        *Engine aggregate registrations built in Go (2026-12-10; Rust and TypeScript following);
-        the rest of item 3 not built.* §8 item 12 (a)'s registration is public:
+        *Engine aggregate registrations built (2026-12-10); the rest of item 3 being
+        built.* §8 item 12 (a)'s registration is public:
         `NewEngineKernelAggregate(name, args, result, kernel)` is a host aggregate whose
         implementation is an aggregate kernel. Its slots must meet the kernel's contract — a type a
         slot admits (an integer class's host type folds as its carrier), or exactly the pseudo-type

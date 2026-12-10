@@ -262,11 +262,11 @@ export function callForms(
   if (reg === null) return out;
   const named = names !== null && namedCall(names);
   const fns = reg.entries();
-  for (let id = 0; id < fns.length; id++) {
+  for (const id of reg.functionsNamed(name)) {
     const fn = fns[id]!;
     // The functions of the call's kind (D10): scalar for a value, set-returning for a FROM-clause
     // row source (host_srf.ts), window for a call with OVER (host_window.ts).
-    if (fn.name !== name || fn.funcKind() !== kind) continue;
+    if (fn.funcKind() !== kind) continue;
     const form = callForm(fn, id, nargs, names, named, variadicKw);
     if (form === null) continue;
     form.tier = reg.functionTier(id);
@@ -442,11 +442,10 @@ export function checkNamedCall(e: FuncCallArgs): void {
 // for a name no function of the call's name has as a parameter (functions.md §11), else no overload.
 export function namedCallNoMatch(reg: HostFunctions | null, e: FuncCallArgs): EngineError {
   const fns = reg === null ? [] : reg.entries();
+  const ids = reg === null ? [] : reg.functionsNamed(e.name);
   for (const n of e.argNames) {
     if (n === null) continue;
-    const found = fns.some(
-      (f) => f.name === e.name && (f.paramNames ?? []).some((pn) => pn !== "" && pn === n),
-    );
+    const found = ids.some((id) => (fns[id]!.paramNames ?? []).some((pn) => pn !== "" && pn === n));
     if (!found) {
       return engineError(
         "undefined_function",

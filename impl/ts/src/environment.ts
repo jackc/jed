@@ -506,7 +506,9 @@ export class EnvironmentBuilder {
   // argument type is not the state type, an initial state that is NULL or not of the state type, or an
   // empty component identity; 42723 when an aggregate with the same name and argument types is already
   // registered or a built-in or host function of another kind (a scalar, set-returning or window
-  // function, or an ordered-set aggregate) has the name.
+  // function, or an ordered-set aggregate) has the name. An aggregate naming an engine aggregate
+  // kernel (spec.engineKernel) is checked against the kernel's contract and facts instead
+  // (HostAggregateSpec.engineKernel lists its errors).
   registerAggregate(spec: HostAggregateSpec): this {
     const entry = newHostAggregate(
       this.contents.aggregates,

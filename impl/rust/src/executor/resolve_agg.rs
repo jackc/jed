@@ -2042,8 +2042,9 @@ pub(crate) fn resolve_aggregate(
         // A host aggregate of no arguments, called as name(*) (count(*)'s form).
         let (operand, result, call) =
             resolve_host_aggregate(scope, name, args, true, distinct, &mut sub, params)?;
-        host = Some(call);
-        (AggPlan::Host, operand, result, Vec::new())
+        let (plan, result, call, json_tys) = host_aggregate_plan(call, result)?;
+        host = call;
+        (plan, operand, result, json_tys)
     } else if star {
         // Only COUNT has a star overload (aggregates.md §5); `SUM(*)` is sum() with no argument,
         // 42883.
@@ -2062,8 +2063,9 @@ pub(crate) fn resolve_aggregate(
         }
         let (operand, result, call) =
             resolve_host_aggregate(scope, name, args, false, distinct, &mut sub, params)?;
-        host = Some(call);
-        (AggPlan::Host, operand, result, Vec::new())
+        let (plan, result, call, json_tys) = host_aggregate_plan(call, result)?;
+        host = call;
+        (plan, operand, result, json_tys)
     } else if args.len() >= 2 {
         // A multi-argument aggregate (string_agg — aggregates.md §23): its arguments travel as one
         // Row operand, which the fold splits back out.
@@ -2076,7 +2078,7 @@ pub(crate) fn resolve_aggregate(
                 scope, name, args, distinct, &mut sub, params, &mut rargs, &tys,
             ) {
                 Ok((operand, result, call)) => {
-                    host = Some(call);
+                    let (plan, result, host, json_tys) = host_aggregate_plan(call, result)?;
                     return collect_agg_spec(
                         scope,
                         args,
@@ -2086,7 +2088,7 @@ pub(crate) fn resolve_aggregate(
                         agg,
                         params,
                         AggSpec {
-                            plan: AggPlan::Host,
+                            plan,
                             operand,
                             distinct,
                             filter: None,
@@ -2094,7 +2096,7 @@ pub(crate) fn resolve_aggregate(
                             hypo: None,
                             order: None,
                             collation: None,
-                            json_tys: Vec::new(),
+                            json_tys,
                             host,
                             direct: Vec::new(),
                         },
@@ -2152,6 +2154,8 @@ pub(crate) fn resolve_aggregate(
                 std::slice::from_ref(&t),
             ) {
                 Ok((operand, result, call)) => {
+                    let (plan, result, host, json_tys) = host_aggregate_plan(call, result)?;
+                    let collation = minmax_collation(scope, plan, args, &result)?;
                     return collect_agg_spec(
                         scope,
                         args,
@@ -2161,16 +2165,16 @@ pub(crate) fn resolve_aggregate(
                         agg,
                         params,
                         AggSpec {
-                            plan: AggPlan::Host,
+                            plan,
                             operand,
                             distinct,
                             filter: None,
                             osa: None,
                             hypo: None,
                             order: None,
-                            collation: None,
-                            json_tys: Vec::new(),
-                            host: Some(call),
+                            collation,
+                            json_tys,
+                            host,
                             direct: Vec::new(),
                         },
                         result,
@@ -2458,10 +2462,50 @@ fn host_aggregate_bind(
             reject_json_distinct(t)?;
         }
     }
-    // The host code runs per row: a discarded lane attempt cannot take it back (cost.md §6.1).
-    params.attempt_unsafe = true;
+    // The host code runs per row: a discarded lane attempt cannot take it back (cost.md §6.1). An
+    // engine kernel's accumulator is the built-in's, which runs none.
+    if h.ekernel.is_none() {
+        params.attempt_unsafe = true;
+    }
     let result = hcall.result_rt.clone();
     Ok((std::mem::take(rargs), result, hcall))
+}
+
+/// The accumulator of a call resolved to host aggregate `call`, whose result type is `result`
+/// (builtin-registration.md §8 item 12 (a)): an engine aggregate kernel's plan and the result it
+/// binds over the call's first argument type, run as the built-in aggregate runs (no host call:
+/// `None`), or a callback aggregate's fold (`AggPlan::Host` over `call`). The JSON types are the
+/// call's argument types for an engine kernel's JSON plan. `min` and `max` over a type with no
+/// order are 42883, as the built-in's are (layout-classes.md §13.3). Its own never-inlined frame,
+/// off the resolver's recursion (spec/design/cost.md §7.1).
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn host_aggregate_plan(
+    call: std::sync::Arc<crate::host_aggregate::HostAggCall>,
+    result: ResolvedType,
+) -> Result<(
+    AggPlan,
+    ResolvedType,
+    Option<std::sync::Arc<crate::host_aggregate::HostAggCall>>,
+    Vec<ResolvedType>,
+)> {
+    let Some(eagg) = call.agg.eagg.as_deref() else {
+        return Ok((AggPlan::Host, result, Some(call), Vec::new()));
+    };
+    let t = call.arg_rts.first().cloned().unwrap_or(ResolvedType::Null);
+    let (plan, bound) = eagg.bind(&t);
+    if matches!(plan, AggPlan::Min | AggPlan::Max) && !t.equatable() {
+        return Err(no_agg_overload(&call.agg.name));
+    }
+    // A polymorphic result is the kernel's, over the call's type (array_agg stacks an array
+    // argument one dimension deeper).
+    let result = if eagg.result.is_none() { bound } else { result };
+    let json_tys = if matches!(plan, AggPlan::JsonAgg { .. }) {
+        call.arg_rts.clone()
+    } else {
+        Vec::new()
+    };
+    Ok((plan, result, None, json_tys))
 }
 
 /// A built-in ordered-set aggregate's call (`mode`, `percentile_*` with `WITHIN GROUP`), or, when no
@@ -3705,8 +3749,9 @@ fn resolve_window_spec(
             // A host aggregate of no arguments (name(*)).
             let (_, result, call) =
                 resolve_host_aggregate(scope, &lname, args, true, false, sub, params)?;
-            agg_host = Some(call);
-            (AggPlan::Host, result)
+            let (plan, result, call, json_tys) = host_aggregate_plan(call, result)?;
+            (agg_host, agg_json_tys) = (call, json_tys);
+            (plan, result)
         } else if star {
             // `SUM(*) OVER ()` is sum() with no argument, 42883.
             let Some(bound) = reserved_of(scope).star_aggregate_plan(&lname) else {
@@ -3719,8 +3764,9 @@ fn resolve_window_spec(
             let (operand, result, call) =
                 resolve_host_aggregate(scope, &lname, args, false, false, sub, params)?;
             wargs.extend(operand);
-            agg_host = Some(call);
-            (AggPlan::Host, result)
+            let (plan, result, call, json_tys) = host_aggregate_plan(call, result)?;
+            (agg_host, agg_json_tys) = (call, json_tys);
+            (plan, result)
         } else if args.len() >= 2 {
             // A multi-argument aggregate's arguments travel as one Row operand (aggregates.md §23).
             let (mut rargs, mut tys, mut desc) =
@@ -3748,8 +3794,9 @@ fn resolve_window_spec(
             match (host_found, desc) {
                 (Some((operand, result, call)), _) => {
                     wargs.extend(operand);
-                    agg_host = Some(call);
-                    (AggPlan::Host, result)
+                    let (plan, result, call, json_tys) = host_aggregate_plan(call, result)?;
+                    (agg_host, agg_json_tys) = (call, json_tys);
+                    (plan, result)
                 }
                 (None, desc) => {
                     let desc = desc.expect("a built-in overload when no host aggregate");
@@ -3798,8 +3845,9 @@ fn resolve_window_spec(
             }
             if let Some((operand, result, call)) = host_found {
                 wargs.extend(operand);
-                agg_host = Some(call);
-                (AggPlan::Host, result)
+                let (plan, result, call, json_tys) = host_aggregate_plan(call, result)?;
+                (agg_host, agg_json_tys) = (call, json_tys);
+                (plan, result)
             } else {
                 let Some(desc) = desc else {
                     return Err(host_err.unwrap_or_else(|| no_agg_overload(&lname)));

@@ -648,7 +648,9 @@ pub(crate) enum FuncKernel {
 pub(crate) fn lookup_kernel(reg: &ExtensionRegistry, name: &str) -> FuncKernel {
     if kernel_component(name).is_empty() {
         return match crate::engine_kernel::engine_kernel_named(name) {
-            Some(k) if k.host => FuncKernel::Engine(k),
+            // An aggregate kernel is no function's (PostgreSQL has no internal function of an
+            // aggregate's name): a definition naming one finds no function.
+            Some(k) if k.host && !k.aggregate => FuncKernel::Engine(k),
             _ => FuncKernel::Missing,
         };
     }

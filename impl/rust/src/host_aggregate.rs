@@ -58,11 +58,14 @@ pub type HostOrderedSetFinal =
     Box<dyn Fn(&mut HostContext<'_>, &Value, &[Value]) -> Result<Value> + Send + Sync>;
 
 /// The step a host registered; `PerCall` for a polymorphic database aggregate, whose step each call
-/// builds over its bound types ([`SqlAggBind`]).
+/// builds over its bound types ([`SqlAggBind`]); `Engine` for an aggregate naming an engine
+/// aggregate kernel ([`HostAggregate::engine_kernel`]), which a call folds with the engine's own
+/// accumulator, never with a step.
 enum Step {
     Row(HostAggregateStep),
     Lane(HostAggregateLaneStep),
     PerCall,
+    Engine,
 }
 
 /// A host aggregate's moving-aggregate implementation as declared (PostgreSQL's MSTYPE, MSFUNC,
@@ -179,6 +182,16 @@ pub struct HostAggregate {
     pub(crate) num_direct: usize,
     pub(crate) hypothetical: bool,
     os_final: Option<HostOrderedSetFinal>,
+    /// The engine aggregate kernel named ([`engine_kernel`](Self::engine_kernel)), `None` for a
+    /// callback aggregate; `declared` marks the facts a builder method declared
+    /// (crate::engine_kernel's `DECL_*` bits), which a kernel's registration must leave undeclared
+    /// or restate.
+    engine_kernel: Option<String>,
+    declared: u8,
+    /// The kernel's catalog row and the kernel as a call binds it (its accumulator plan and
+    /// result), filled at registration; `None` for a callback aggregate.
+    pub(crate) ekernel: Option<&'static crate::kernels_gen::EngineKernelRow>,
+    pub(crate) eagg: Option<Box<crate::executor::AggregateKernel>>,
 }
 
 impl HostAggregate {
@@ -264,7 +277,44 @@ impl HostAggregate {
             num_direct: 0,
             hypothetical: false,
             os_final: None,
+            engine_kernel: None,
+            declared: 0,
+            ekernel: None,
+            eagg: None,
         }
+    }
+
+    /// A host aggregate named `name` over arguments of `arg_types`, returning `result`, computed by
+    /// the engine aggregate kernel named `kernel` — one [`engine_kernels`](crate::engine_kernels)
+    /// lists with `aggregate` set — instead of a step and a final (builtin-registration.md §8 item
+    /// 12 (a); extensibility.md §4.2.5): `HostAggregate::engine_kernel("total", vec!["money"],
+    /// "decimal", "int64_sum")` sums an int64-class host type as `sum(i64)` does, at the same cost,
+    /// with the same errors. A call folds the engine's own accumulator, as a call of the built-in
+    /// aggregate does — grouped, with `DISTINCT`, `FILTER` and `ORDER BY`, and as a window aggregate
+    /// — and runs no host code. An aggregate over no argument types names a kernel over none
+    /// (`star_count`) and is called as `name(*)`.
+    ///
+    /// Argument and result types are named as [`new`](Self::new)'s, and must meet the kernel's
+    /// contract: a type its slot admits, or the polymorphic pseudo-type its slot names
+    /// (`anyelement`, `"any"`), whose result the kernel decides per call as the built-in's
+    /// (`array_agg`'s `anyarray`). The aggregate's strictness, volatility and retained inputs are
+    /// the kernel's; its cost is the kernel's alone. Registering it is `42883` for an unknown
+    /// kernel; `0A000` for a kernel not offered to a registration, or a host result type; and
+    /// `22023` for a kernel that is not an aggregate kernel, an argument count or type, or a result
+    /// type the contract does not admit, a declared fact other than the kernel's, a declared cost,
+    /// or a part of a step the kernel replaces (an initial state, a final function, a moving
+    /// implementation, an ordered-set declaration). The other rules are
+    /// [`register_aggregate`](crate::EnvironmentBuilder::register_aggregate)'s.
+    pub fn engine_kernel<A: Into<DeclaredType>>(
+        name: impl Into<String>,
+        arg_types: Vec<A>,
+        result: impl Into<DeclaredType>,
+        kernel: impl Into<String>,
+    ) -> Self {
+        let result = result.into();
+        let mut a = HostAggregate::with_step(name, arg_types, result.clone(), result, Step::Engine);
+        a.engine_kernel = Some(kernel.into());
+        a
     }
 
     /// An ordered-set aggregate named `name`, PostgreSQL's `CREATE AGGREGATE name (direct ORDER BY
@@ -448,6 +498,7 @@ impl HostAggregate {
     /// its forward and inverse functions' strictness to match).
     pub fn strict(mut self, strict: bool) -> Self {
         self.non_strict = !strict;
+        self.declared |= crate::engine_kernel::DECL_STRICT;
         self
     }
 
@@ -460,6 +511,7 @@ impl HostAggregate {
     /// implementation.
     pub fn volatility(mut self, v: Volatility) -> Self {
         self.volatility = v;
+        self.declared |= crate::engine_kernel::DECL_VOLATILITY;
         self
     }
 
@@ -470,6 +522,7 @@ impl HostAggregate {
     /// aggregate whose state stays small declares nothing.
     pub fn keeps_inputs(mut self) -> Self {
         self.keeps_inputs = true;
+        self.declared |= crate::engine_kernel::DECL_KEEPS_INPUTS;
         self
     }
 
@@ -546,6 +599,7 @@ impl HostAggregate {
     /// (default 1). A negative cost is `22023` at registration.
     pub fn cost(mut self, c: i64) -> Self {
         self.cost = c;
+        self.declared |= crate::engine_kernel::DECL_COST;
         self
     }
 
@@ -578,9 +632,9 @@ impl crate::extension::ExtensionRegistry {
         let dup = |msg: String| Err(EngineError::new(SqlState::DuplicateFunction, msg));
         self.check_name_kind("host aggregate", &a.name, a.kind())?;
         if self
-            .aggregates
+            .aggregates_named(&a.name)
             .iter()
-            .any(|g| g.name == a.name && same_agg_sig(g, &a))
+            .any(|&id| same_agg_sig(&self.aggregates[id], &a))
         {
             return dup(format!(
                 "host aggregate {} already registered with this signature",
@@ -588,7 +642,7 @@ impl crate::extension::ExtensionRegistry {
             ));
         }
         a.component = self.hosts.note_component();
-        self.aggregates.push(Arc::new(a));
+        self.push_aggregate(Arc::new(a));
         Ok(())
     }
 
@@ -606,6 +660,9 @@ impl crate::extension::ExtensionRegistry {
             return refuse("cost must be non-negative");
         }
         check_component_id("host aggregate", &a.name, a.component_id.as_deref())?;
+        if let Some(kernel) = a.engine_kernel.clone() {
+            return self.resolve_engine_aggregate(a, &kernel);
+        }
         self.check_ordered_set_shape(a)?;
         if let Some((gen_sig, gen_state)) = self.resolve_aggregate_signature(a)? {
             return self.resolve_generic_aggregate(a, gen_sig, gen_state);
@@ -744,6 +801,170 @@ impl crate::extension::ExtensionRegistry {
         a.arg_types = arg_types;
         a.state = state;
         a.result = result;
+        Ok(())
+    }
+
+    /// Check host aggregate `a`, which names the engine aggregate kernel `kernel`, against the
+    /// kernel's contract and facts, and give it the kernel's facts and its accumulator
+    /// ([`HostAggregate::engine_kernel`]; builtin-registration.md D2, D3, §8 item 12 (a)). Its
+    /// types resolve as a callback aggregate's (a polymorphic signature's result read back from the
+    /// call's binding), its state the result's.
+    fn resolve_engine_aggregate(&self, a: &mut HostAggregate, kernel: &str) -> Result<()> {
+        let name = a.name.clone();
+        let Some(k) = crate::engine_kernel::engine_kernel_named(kernel) else {
+            return Err(EngineError::new(
+                SqlState::UndefinedFunction,
+                format!("host aggregate {name}: engine kernel \"{kernel}\" does not exist"),
+            ));
+        };
+        if !k.host {
+            return Err(crate::engine_kernel::not_offered(
+                k,
+                &format!("host aggregate {name}"),
+            ));
+        }
+        let fail = |detail: String| {
+            EngineError::new(
+                SqlState::InvalidParameterValue,
+                format!("host aggregate {name}: engine kernel {} {detail}", k.name),
+            )
+        };
+        if !k.aggregate {
+            return Err(fail("is not an aggregate kernel".to_string()));
+        }
+        if a.initial.is_some()
+            || a.final_fn.is_some()
+            || a.moving_decl.is_some()
+            || a.os_final.is_some()
+            || a.ordered_set
+            || a.hypothetical
+        {
+            return Err(fail(
+                "is the whole aggregate; a registration naming it declares no step, initial state, final function or moving implementation"
+                    .to_string(),
+            ));
+        }
+        if a.declared & crate::engine_kernel::DECL_COST != 0 {
+            return Err(fail(
+                "charges its own cost; an aggregate naming it declares none".to_string(),
+            ));
+        }
+        let mismatch = |fact: &str, kernel: &str, declared: &str| {
+            fail(format!(
+                "has {fact} = {kernel}; the registration declares {fact} = {declared}"
+            ))
+        };
+        let kv = crate::engine_kernel::kernel_volatility(k);
+        if a.declared & crate::engine_kernel::DECL_VOLATILITY != 0 && a.volatility != kv {
+            return Err(mismatch(
+                "volatility",
+                crate::engine_kernel::volatility_name(kv),
+                crate::engine_kernel::volatility_name(a.volatility),
+            ));
+        }
+        if a.declared & crate::engine_kernel::DECL_STRICT != 0 && a.non_strict == k.strict {
+            return Err(mismatch(
+                "strict",
+                &k.strict.to_string(),
+                &(!a.non_strict).to_string(),
+            ));
+        }
+        if a.declared & crate::engine_kernel::DECL_KEEPS_INPUTS != 0
+            && a.keeps_inputs != k.keeps_inputs
+        {
+            return Err(mismatch(
+                "keeps_inputs",
+                &k.keeps_inputs.to_string(),
+                &a.keeps_inputs.to_string(),
+            ));
+        }
+        if a.declared_args.len() != k.args.len() {
+            return Err(fail(format!(
+                "takes {} arguments, not {}",
+                k.args.len(),
+                a.declared_args.len()
+            )));
+        }
+        // Each slot: a concrete type the kernel's slot admits, or the pseudo-type its slot names.
+        let meets = |sl: &GenSlot, ks: &crate::kernels_gen::EngineKernelSlot| {
+            if sl.polymorphic() || !ks.polymorphic.is_empty() {
+                return sl.polymorphic() && sl.name() == ks.polymorphic;
+            }
+            sl.concrete_scalar() && crate::engine_kernel::admits(ks, &sl.sig)
+        };
+        let unknown = |what: &str, d: &DeclaredType| {
+            EngineError::new(
+                SqlState::UndefinedObject,
+                format!(
+                    "host aggregate {name}: unknown {what} type {}",
+                    declared_name(d)
+                ),
+            )
+        };
+        for (i, d) in a.declared_args.iter().enumerate() {
+            let sl = crate::executor::parse_host_slot(&self.hosts, d)
+                .map_err(|_| unknown("argument", d))?;
+            if !meets(&sl, &k.args[i]) {
+                return Err(fail(format!(
+                    "does not accept {} as argument {} (it takes {})",
+                    sl.name(),
+                    i + 1,
+                    crate::engine_kernel::describe(&k.args[i])
+                )));
+            }
+        }
+        let rsl = crate::executor::parse_host_slot(&self.hosts, &a.declared_result)
+            .map_err(|_| unknown("result", &a.declared_result))?;
+        if rsl.concrete_scalar() && matches!(rsl.sig, SigType::Host(_)) {
+            // The engine's accumulator returns the class's carrier; binding it to a host type's own
+            // values is not built (a kernel whose result slot names a class: bit_and).
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!(
+                    "host aggregate {name}: engine kernel {} cannot return host type {}",
+                    k.name,
+                    rsl.name()
+                ),
+            ));
+        }
+        if !meets(&rsl, &k.result) {
+            return Err(fail(format!(
+                "does not return {} (it returns {})",
+                rsl.name(),
+                crate::engine_kernel::describe(&k.result)
+            )));
+        }
+        // The types: concrete ones, or a polymorphic signature (the result read back from the
+        // call's binding), as a callback aggregate's; the state rule is the result's, so a call's
+        // binding reads it back without a transition type of its own.
+        if let Some((gen_sig, gen_state)) = self.resolve_aggregate_signature(a)? {
+            a.arg_types = generic_arg_types(&gen_sig.slots);
+            a.state = crate::executor::no_sig();
+            a.result = crate::executor::no_sig();
+            a.gen_sig = Some(gen_sig);
+            a.gen_state = Some(gen_state);
+        } else {
+            let mut arg_types = Vec::with_capacity(a.declared_args.len());
+            for d in &a.declared_args {
+                arg_types.push(self.hosts.declared(d).map_err(|_| unknown("argument", d))?);
+            }
+            let result = self
+                .hosts
+                .declared(&a.declared_result)
+                .map_err(|_| unknown("result", &a.declared_result))?;
+            a.arg_types = arg_types;
+            a.state = result.clone();
+            a.result = result;
+        }
+        a.cost = k.cost;
+        a.volatility = kv;
+        a.non_strict = !k.strict;
+        a.step_strict = k.strict;
+        a.final_strict = k.strict;
+        a.inv_strict = k.strict;
+        a.keeps_inputs = k.keeps_inputs;
+        a.ekernel = Some(k);
+        a.eagg = Some(Box::new(crate::executor::AggregateKernel::new(k)));
         Ok(())
     }
 
@@ -964,8 +1185,8 @@ impl crate::extension::ExtensionRegistry {
         if let Some(k) = self.reserved_tier().kind(name) {
             return Some((k, true));
         }
-        if let Some(a) = self.aggregates.iter().find(|a| a.name == name) {
-            return Some((a.kind(), false));
+        if let Some(&id) = self.aggregates_named(name).first() {
+            return Some((self.aggregates[id].kind(), false));
         }
         self.function_kind(name).map(|k| (k, false))
     }
@@ -989,26 +1210,25 @@ impl crate::extension::ExtensionRegistry {
     /// Whether a host aggregate of this name is registered — the classification gate beside the
     /// built-in aggregate names ([`is_aggregate_call`](crate::executor::is_aggregate_call)). Free
     /// when none is registered.
+    #[inline]
     pub(crate) fn is_aggregate(&self, name: &str) -> bool {
-        self.aggregates.iter().any(|a| a.name == name)
+        !self.aggregates_named(name).is_empty()
     }
 
     /// Whether `name` is a host ordered-set aggregate's (one kind per name, D10, so every overload
     /// of it is one).
     pub(crate) fn is_ordered_set_aggregate(&self, name: &str) -> bool {
-        self.aggregates
-            .iter()
-            .find(|a| a.name == name)
-            .is_some_and(|a| a.ordered_set)
+        self.aggregates_named(name)
+            .first()
+            .is_some_and(|&id| self.aggregates[id].ordered_set)
     }
 
     /// The ids of every host aggregate with this name and arity, in registration order.
     pub(crate) fn aggregate_overloads(&self, name: &str, arity: usize) -> Vec<usize> {
-        self.aggregates
+        self.aggregates_named(name)
             .iter()
-            .enumerate()
-            .filter(|(_, a)| a.name == name && a.arg_types.len() == arity)
-            .map(|(id, _)| id)
+            .copied()
+            .filter(|&id| self.aggregates[id].arg_types.len() == arity)
             .collect()
     }
 
@@ -1428,6 +1648,7 @@ impl HostAggCall {
         match &a.step {
             Step::Row(step) => step(ctx, state, args),
             Step::PerCall => unreachable!("a per-call step is the call's own"),
+            Step::Engine => unreachable!("an engine kernel's call folds the engine's accumulator"),
             Step::Lane(step) => crate::extension::with_one_row_lanes(&a.lane_args, args, |lanes| {
                 step(ctx, state, lanes)
             })

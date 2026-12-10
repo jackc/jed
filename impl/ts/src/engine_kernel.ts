@@ -61,12 +61,18 @@ export type { EngineKernelRow } from "./kernels_gen.ts";
 export interface EngineKernelSlot {
   classes: string[];
   types: string[];
+  // polymorphic is the pseudo-type the slot names ("anyelement", "any"), "" for none: a
+  // registration's slot meets it by naming the same pseudo-type, and the call binds it (an aggregate
+  // kernel's, such as any_min's).
+  polymorphic: string;
 }
 
 // EngineKernelInfo describes one engine kernel, as engineKernels lists it: the name a host function
 // names it by (HostFunctionSpec.engineKernel), its contract and its facts, which a function naming it
 // takes as its defaults. `cost` is the units it charges to the statement's cost meter per call,
-// before its arguments; `resultByteCost` the units per byte of a result it builds (0n when none).
+// before its arguments (an aggregate kernel's per row it folds); `resultByteCost` the units per byte
+// of a result it builds (0n when none). `aggregate` reports an aggregate kernel: the whole aggregate,
+// named by a host aggregate (HostAggregateSpec.engineKernel) rather than by a function.
 export interface EngineKernelInfo {
   name: string;
   args: EngineKernelSlot[];
@@ -81,6 +87,7 @@ export interface EngineKernelInfo {
   keepsInputs: boolean;
   cost: bigint;
   resultByteCost: bigint;
+  aggregate: boolean;
 }
 
 // engineKernels returns every engine kernel a host function may name, in a fixed order: the kernels
@@ -100,17 +107,19 @@ export function engineKernels(): EngineKernelInfo[] {
     keepsInputs: k.keepsInputs,
     cost: BigInt(k.cost),
     resultByteCost: BigInt(k.resultByteCost),
+    aggregate: k.aggregate === true,
   }));
 }
 
 function slotInfo(s: KernelSlotRow): EngineKernelSlot {
-  return { classes: [...s.classes], types: [...s.builtins] };
+  return { classes: [...s.classes], types: [...s.builtins], polymorphic: s.polymorphic ?? "" };
 }
 
 // describeSlot is the slot's contract for a message: "a type of class int64", "text".
 export function describeSlot(s: KernelSlotRow): string {
   const parts = s.classes.map((c) => `a type of class ${c}`);
   if (s.classes.length === 0) parts.push(...s.builtins);
+  if (s.polymorphic !== undefined) parts.push(s.polymorphic);
   return parts.join(" or ");
 }
 
@@ -884,6 +893,17 @@ function newKernelArgSlot(kernel: string, s: KernelSlotRow): KernelArgSlot {
   return { poly: s.polymorphic, types, array };
 }
 
+// newAggregateKernel is aggregate kernel k as a call binds it: its accumulator plan and its result,
+// a fixed type or the polymorphic pseudo-type its call decides (types and slots null: the kernel of a
+// host aggregate naming it, extensibility.md §4.2.5).
+export function newAggregateKernel(k: EngineKernelRow): AggregateKernel {
+  const acc = AGGREGATE_KERNEL_PLANS.get(k.name);
+  if (acc === undefined) throw new Error(`BUG: aggregate kernel ${k.name} has no accumulator plan`);
+  const resultPoly = k.result.polymorphic;
+  const result = resultPoly === undefined ? kernelTypeOf(k.name, k.result.builtins[0]!) : null;
+  return { kernel: k, types: null, acc, result, resultPoly, slots: null };
+}
+
 // attachAggregateKernel attaches aggregate kernel k to the [[aggregate]] rows its builtin entries
 // name (into aggregates): an entry by families to the row of its name with exactly those argument
 // families, one by types to the row of its name whose families admit them (verify.rb check 28 holds
@@ -895,10 +915,7 @@ function attachAggregateKernel(
   aggregates: Map<AggregateDesc, AggregateKernel[]>,
   hand: Map<string, AggregateKernel[]>,
 ): void {
-  const acc = AGGREGATE_KERNEL_PLANS.get(k.name);
-  if (acc === undefined) throw new Error(`BUG: aggregate kernel ${k.name} has no accumulator plan`);
-  const resultPoly = k.result.polymorphic;
-  const result = resultPoly === undefined ? kernelTypeOf(k.name, k.result.builtins[0]!) : null;
+  const { acc, result, resultPoly } = newAggregateKernel(k);
   const push = <K>(m: Map<K, AggregateKernel[]>, key: K, ak: AggregateKernel): void => {
     const list = m.get(key);
     if (list === undefined) m.set(key, [ak]);
@@ -1381,6 +1398,9 @@ export function resolveEngineKernel(
   if (!k.host) throw kernelNotOffered(k, `host function ${name}`);
   const fail = (msg: string): EngineError =>
     engineError("invalid_parameter_value", `host function ${name}: engine kernel ${k.name} ${msg}`);
+  if (k.aggregate === true) {
+    throw fail("is an aggregate kernel; an aggregate names it (registerAggregate's engineKernel)");
+  }
   if (argTypes.length !== k.args.length) {
     throw fail(`takes ${k.args.length} arguments, not ${argTypes.length}`);
   }

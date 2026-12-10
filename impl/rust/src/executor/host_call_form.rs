@@ -318,9 +318,9 @@ pub(crate) fn call_forms_of<'a>(
 ) -> Vec<HostCallForm<'a>> {
     let named = named_call(names);
     let mut out: Vec<HostCallForm<'a>> = Vec::new();
-    for id in 0..reg.function_count() {
+    for &id in reg.functions_named(name) {
         let f = reg.function(id);
-        if f.name != name || f.func_kind() != kind {
+        if f.func_kind() != kind {
             continue;
         }
         if let Some(mut form) = call_form(f, id, nargs, names, named, variadic_kw) {
@@ -506,12 +506,11 @@ pub(crate) fn named_call_no_match(
     names: Option<&[Option<String>]>,
 ) -> EngineError {
     for n in names.unwrap_or(&[]).iter().flatten() {
-        let found = (0..reg.function_count()).any(|id| {
-            let f = reg.function(id);
-            f.name == name
-                && f.param_names
-                    .as_ref()
-                    .is_some_and(|ps| ps.iter().any(|pn| !pn.is_empty() && pn == n))
+        let found = reg.functions_named(name).iter().any(|&id| {
+            reg.function(id)
+                .param_names
+                .as_ref()
+                .is_some_and(|ps| ps.iter().any(|pn| !pn.is_empty() && pn == n))
         });
         if !found {
             return EngineError::new(

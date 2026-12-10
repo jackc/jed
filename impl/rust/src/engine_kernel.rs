@@ -20,6 +20,10 @@ pub struct EngineKernelSlot {
     pub classes: Vec<String>,
     /// The built-in types the slot admits, by canonical name (`"i64"`, `"text"`).
     pub types: Vec<String>,
+    /// The pseudo-type the slot names (`"anyelement"`, `"any"`), empty for none: a registration's
+    /// slot meets it by naming the same pseudo-type, and the call binds it (an aggregate kernel's,
+    /// such as `any_min`'s).
+    pub polymorphic: String,
 }
 
 /// One engine kernel, as [`engine_kernels`] lists it: the name a host function names it by
@@ -45,10 +49,15 @@ pub struct EngineKernelInfo {
     /// Whether, as an aggregate's transition function, the state the kernel returns retains the
     /// row's arguments (charged to query memory per added row).
     pub keeps_inputs: bool,
-    /// The units the kernel charges to the statement's cost meter per call, before its arguments.
+    /// The units the kernel charges to the statement's cost meter per call, before its arguments
+    /// (an aggregate kernel's per row it folds).
     pub cost: i64,
     /// The units per byte of a result the kernel builds (0 when none).
     pub result_byte_cost: i64,
+    /// Whether the kernel is an aggregate kernel: the whole aggregate, named by
+    /// [`HostAggregate::engine_kernel`](crate::HostAggregate::engine_kernel) rather than by a
+    /// function.
+    pub aggregate: bool,
 }
 
 /// Every engine kernel a host function may name, in a fixed order. The names, contracts and facts
@@ -71,6 +80,7 @@ pub fn engine_kernels() -> Vec<EngineKernelInfo> {
             keeps_inputs: k.keeps_inputs,
             cost: k.cost,
             result_byte_cost: k.result_byte_cost,
+            aggregate: k.aggregate,
         })
         .collect()
 }
@@ -83,6 +93,7 @@ fn slot_info(s: &SlotRow) -> EngineKernelSlot {
             .map(|c| crate::layout::class_info(*c).name.to_string())
             .collect(),
         types: s.builtins.iter().map(|t| t.to_string()).collect(),
+        polymorphic: s.polymorphic.to_string(),
     }
 }
 
@@ -104,6 +115,9 @@ pub(crate) fn describe(s: &SlotRow) -> String {
         .collect();
     if s.classes.is_empty() {
         parts.extend(s.builtins.iter().map(|b| b.to_string()));
+    }
+    if !s.polymorphic.is_empty() {
+        parts.push(s.polymorphic.to_string());
     }
     parts.join(" or ")
 }
@@ -152,7 +166,7 @@ pub(crate) const DECL_SIZE_COST: u8 = 1 << 5;
 pub(crate) const DECL_KEEPS_INPUTS: u8 = 1 << 6;
 
 /// A volatility as kernels.toml spells it, for a message.
-fn volatility_name(v: Volatility) -> &'static str {
+pub(crate) fn volatility_name(v: Volatility) -> &'static str {
     match v {
         Volatility::Immutable => "immutable",
         Volatility::Stable => "stable",
@@ -191,6 +205,12 @@ pub(crate) fn resolve_engine_kernel(
             ),
         )
     };
+    if k.aggregate {
+        return Err(fail(
+            "is an aggregate kernel; an aggregate names it (HostAggregate::engine_kernel)"
+                .to_string(),
+        ));
+    }
     if f.arg_types.len() != k.args.len() {
         return Err(fail(format!(
             "takes {} arguments, not {}",

@@ -62,6 +62,8 @@ import {
   slotPolymorphic,
 } from "./host_signature.ts";
 import type { HostCallInfo } from "./host_typeinfo.ts";
+import { resolveEngineAggregate } from "./engine_aggregate.ts";
+import type { AggregateKernel, EngineKernelRow } from "./engine_kernel.ts";
 import { rtName } from "./scope.ts";
 import type { StmtRng } from "./seam.ts";
 import { byteaValue, nullValue, type Value } from "./value.ts";
@@ -118,10 +120,15 @@ export type HostOrderedSetFinal = (ctx: HostContext, state: Value, direct: Value
 // A host aggregate may share a built-in aggregate's name (sum over a host type); when both have the
 // same argument types, the built-in is called. It may not share any other built-in function's name or
 // a host function's.
+//
+// Instead of a state and a step, an aggregate may name one of jed's aggregate kernels (engineKernel,
+// below): `{ name: "total", args: ["money"], result: "decimal", engineKernel: "int64_sum" }` sums an
+// int64-class host type as sum(i64) does.
 export interface HostAggregateSpec {
   name: string;
   args: string[];
-  state: string;
+  // The state type; required unless engineKernel is given (which declares none).
+  state?: string;
   result: string;
   step?: HostAggregateStep;
   laneStep?: HostAggregateLaneStep;
@@ -191,6 +198,21 @@ export interface HostAggregateSpec {
   // checked, not how the aggregate runs: the hypothetical row reaches the final function as its direct
   // arguments and is not inserted into the sorted rows the step sees.
   hypothetical?: boolean;
+  // The name of an ENGINE AGGREGATE KERNEL (extensibility.md §4.2.5; engineKernels lists it with
+  // `aggregate` set) that computes the aggregate instead of a step and a final: a call runs the
+  // engine's own accumulator, as the built-in aggregate the kernel implements does — the same result,
+  // errors, cost, DISTINCT, FILTER, ORDER BY and window forms. An aggregate over no argument types
+  // names a kernel over none (star_count) and is called as name(*). The argument and result types
+  // must meet the kernel's contract: a type its slot admits, or the polymorphic pseudo-type its slot
+  // names (anyelement, "any"), whose result the kernel decides per call (array_agg's anyarray). The
+  // aggregate's strictness, volatility and retained inputs are the kernel's (a declared one must
+  // restate it); its cost is the kernel's alone. Registration fails with 42883 for an unknown kernel;
+  // 0A000 for a kernel not offered to a registration, or a host result type; and 22023 for a kernel
+  // that is not an aggregate kernel, an argument count or type or a result type the contract does not
+  // admit, a declared fact that differs from the kernel's, a declared cost, or a step's part the
+  // kernel replaces (a step, a state type, an initial state, a final function, a moving or
+  // ordered-set part).
+  engineKernel?: string;
 }
 
 // HostAggState is the running state a fold reads and writes: the state (null for NULL), begun when
@@ -278,6 +300,11 @@ export class HostAggEntry {
   numDirect = 0;
   hypothetical = false;
   osFinal: HostOrderedSetFinal | null = null;
+  // ekernel is the engine aggregate kernel computing the aggregate (HostAggregateSpec.engineKernel),
+  // null for a callback one; eagg is it as a call binds it (its accumulator plan and result,
+  // executor.ts hostAggregatePlan).
+  ekernel: EngineKernelRow | null = null;
+  eagg: AggregateKernel | null = null;
 
   // funcKind is the aggregate's function kind (D10): an ordered-set aggregate's, or a plain
   // aggregate's.
@@ -383,6 +410,8 @@ export class HostAggEntry {
     this.numDirect = from.numDirect;
     this.hypothetical = from.hypothetical;
     this.osFinal = from.osFinal;
+    this.ekernel = from.ekernel;
+    this.eagg = from.eagg;
   }
 
   // remapped is this entry with its signature types (and a host-typed initial state) re-pointed
@@ -793,6 +822,7 @@ export function genericAggEntry(
 function resolveAggregateSignature(
   types: readonly HostTypeEntry[],
   spec: HostAggregateSpec,
+  stateName: string,
 ): { gen: HostFuncEntry; genState: HostFuncEntry } | null {
   const name = spec.name;
   const slots: HostSlot[] = [];
@@ -823,7 +853,7 @@ function resolveAggregateSignature(
       return false;
     }
   };
-  if (!generic && !container(spec.state) && !container(spec.result)) return null;
+  if (!generic && !container(stateName) && !container(spec.result)) return null;
   const rule = (tname: string, what: string): HostResultRule => {
     let r: HostResultRule;
     try {
@@ -851,7 +881,7 @@ function resolveAggregateSignature(
     return r;
   };
   const resRule = rule(spec.result, "result");
-  const stRule = rule(spec.state, "transition");
+  const stRule = rule(stateName, "transition");
   const argTypes = slots.map((sl) => (concreteScalar(sl) ? sl.sig : NO_SIG));
   return {
     gen: genericAggEntry(name, argTypes, slots, resRule),
@@ -979,6 +1009,13 @@ function resolveHostAggregate(
   const cost = spec.cost ?? 1n;
   if (cost < 0n) throw refuse("cost must be non-negative");
   checkComponentId("host aggregate", name, spec.componentId);
+  if (spec.engineKernel !== undefined) {
+    return resolveEngineAggregate(types, spec, (state) =>
+      resolveAggregateSignature(types, spec, state),
+    );
+  }
+  const stateName = spec.state;
+  if (stateName === undefined) throw refuse("a state type must be given");
   const volatility = spec.volatility ?? "immutable";
   if (volatility !== "immutable" && volatility !== "stable" && volatility !== "volatile") {
     throw refuse(`unknown volatility ${String(volatility)}`);
@@ -998,7 +1035,7 @@ function resolveHostAggregate(
     e.osFinal = osFinal;
     return e;
   };
-  const sig = resolveAggregateSignature(types, spec);
+  const sig = resolveAggregateSignature(types, spec, stateName);
   if (sig !== null) {
     // A polymorphic aggregate: what can be checked before a call binds its types (the initial state
     // and the state-is-result rules wait for the call, bindCall).
@@ -1057,11 +1094,11 @@ function resolveHostAggregate(
   }
   let state: HostSig;
   try {
-    state = sigType(types, spec.state);
+    state = sigType(types, stateName);
   } catch {
     throw engineError(
       "undefined_object",
-      `host aggregate ${name}: unknown state type ${spec.state}`,
+      `host aggregate ${name}: unknown state type ${stateName}`,
     );
   }
   let result: HostSig;

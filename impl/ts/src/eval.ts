@@ -4696,6 +4696,9 @@ export function floatToIntHalfAway(v: number): bigint {
 export function toDecimal(v: Value): Decimal {
   if (v.kind === "decimal") return v.dec;
   if (v.kind === "int") return Decimal.fromBigInt(v.int);
+  // An integer class's host value (an aggregate naming an integer kernel over a host type,
+  // extensibility.md §4.2.5) is its carrier.
+  if (v.kind === "host" && v.int !== undefined) return Decimal.fromBigInt(v.int);
   throw typeError("internal: non-numeric decimal operand");
 }
 

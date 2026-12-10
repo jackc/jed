@@ -1750,6 +1750,9 @@ pub(crate) struct ExtensionRegistry {
     /// (executor/funcdef.rs): ids below it are the environment's preloaded functions, ids from it
     /// the file's definitions. `functions.len()` on the environment's own registry.
     pub(crate) file_base: usize,
+    /// The functions and the aggregates by name (registry_index.rs), kept current with the lists.
+    function_names: crate::registry_index::NameIndex,
+    aggregate_names: crate::registry_index::NameIndex,
 }
 
 impl ExtensionRegistry {
@@ -1861,9 +1864,9 @@ impl ExtensionRegistry {
         self.check_name_kind("host function", &f.name, f.func_kind())?;
         let slots = crate::executor::signature_slot_names(&f);
         if self
-            .functions
+            .functions_named(&f.name)
             .iter()
-            .any(|g| g.name == f.name && crate::executor::signature_slot_names(g) == slots)
+            .any(|&id| crate::executor::signature_slot_names(&self.functions[id]) == slots)
         {
             return Err(EngineError::new(
                 SqlState::DuplicateFunction,
@@ -1888,6 +1891,7 @@ impl ExtensionRegistry {
         }
         f.component = self.hosts.note_component();
         self.result_entries.push(self.result_entry(&f.result));
+        self.function_names.add(&f.name, self.functions.len());
         self.functions.push(std::sync::Arc::new(f));
         self.file_base = self.functions.len();
         Ok(())
@@ -1938,7 +1942,40 @@ impl ExtensionRegistry {
             r.result_entries.push(f.def_result_entry.clone());
             r.functions.push(std::sync::Arc::new(f));
         }
+        r.function_names =
+            crate::registry_index::NameIndex::of(r.functions.iter().map(|f| f.name.as_str()));
         r
+    }
+
+    /// The ids of the functions of `name` (every kind), in registration order.
+    #[inline]
+    pub(crate) fn functions_named(&self, name: &str) -> &[usize] {
+        self.function_names.get(name)
+    }
+
+    /// The ids of the aggregates of `name`, in registration order.
+    #[inline]
+    pub(crate) fn aggregates_named(&self, name: &str) -> &[usize] {
+        self.aggregate_names.get(name)
+    }
+
+    /// Append host aggregate `a`, recording its name.
+    pub(crate) fn push_aggregate(
+        &mut self,
+        a: std::sync::Arc<crate::host_aggregate::HostAggregate>,
+    ) {
+        self.aggregate_names.add(&a.name, self.aggregates.len());
+        self.aggregates.push(a);
+    }
+
+    /// Replace the aggregates with `aggs` (a database's view, executor/opdef.rs), reindexing them.
+    pub(crate) fn set_aggregates(
+        &mut self,
+        aggs: Vec<std::sync::Arc<crate::host_aggregate::HostAggregate>>,
+    ) {
+        self.aggregate_names =
+            crate::registry_index::NameIndex::of(aggs.iter().map(|a| a.name.as_str()));
+        self.aggregates = aggs;
     }
 
     /// The registered function at `id` as its shared entry.
@@ -1998,63 +2035,67 @@ impl ExtensionRegistry {
 
     /// Whether any registered host function has this (exact) name — the resolve-time routing
     /// gate (a host-only name is still routed to scalar-function resolution).
+    #[inline]
     pub(crate) fn has_function(&self, name: &str) -> bool {
-        self.functions.iter().any(|f| f.name == name && f.scalar())
+        self.functions_named(name)
+            .iter()
+            .any(|&id| self.functions[id].scalar())
     }
 
     /// Whether a registered set-returning host function has this name (a FROM-clause row source,
     /// executor/host_srf.rs).
+    #[inline]
     pub(crate) fn has_set_function(&self, name: &str) -> bool {
-        self.functions
+        self.functions_named(name)
             .iter()
-            .any(|f| f.name == name && f.set.is_some())
+            .any(|&id| self.functions[id].set.is_some())
     }
 
     /// Whether a registered host window function has this name (called only with OVER,
     /// executor/host_window.rs).
+    #[inline]
     pub(crate) fn has_window_function(&self, name: &str) -> bool {
-        self.functions
+        self.functions_named(name)
             .iter()
-            .any(|f| f.name == name && f.window.is_some())
+            .any(|&id| self.functions[id].window.is_some())
     }
 
     /// The kind of the first registered function of this name (builtin-registration.md D10).
     pub(crate) fn function_kind(&self, name: &str) -> Option<crate::executor::FuncKind> {
-        self.functions
-            .iter()
-            .find(|f| f.name == name)
-            .map(|f| f.func_kind())
+        self.functions_named(name)
+            .first()
+            .map(|&id| self.functions[id].func_kind())
     }
 
     /// Resolve `(name, arg_types)` to a host-function **id** (a stable index into this frozen
     /// set) by exact scalar signature. `None` ⇒ no host overload (the caller falls through to
     /// `42883`).
     pub(crate) fn resolve(&self, name: &str, arg_tys: &[SigType]) -> Option<usize> {
-        self.functions
-            .iter()
-            .position(|f| f.name == name && f.scalar() && f.signature_matches(arg_tys))
+        self.functions_named(name).iter().copied().find(|&id| {
+            let f = &self.functions[id];
+            f.scalar() && f.signature_matches(arg_tys)
+        })
     }
 
     /// Whether a registered function of this name may take a call of `n` arguments: its parameter
     /// count, or fewer down to its defaults, or more into its variadic parameter (extensibility.md
     /// §4.2.7) — a host candidate of the argument-coercion pass (spec/design/arg-coercion.md §4.2).
+    #[inline]
     pub(crate) fn takes_call(&self, name: &str, n: usize) -> bool {
-        self.functions
-            .iter()
-            .any(|f| f.name == name && f.scalar() && f.takes_arg_count(n))
-    }
-
-    /// The number of registered functions (ids are `0..len`).
-    pub(crate) fn function_count(&self) -> usize {
-        self.functions.len()
+        self.functions_named(name).iter().any(|&id| {
+            let f = &self.functions[id];
+            f.scalar() && f.takes_arg_count(n)
+        })
     }
 
     /// Whether a variadic host function of this name exists, which the VARIADIC keyword may call
     /// (extensibility.md §4.2.7).
+    #[inline]
     pub(crate) fn has_variadic(&self, name: &str) -> bool {
-        self.functions
-            .iter()
-            .any(|f| f.name == name && f.scalar() && f.variadic)
+        self.functions_named(name).iter().any(|&id| {
+            let f = &self.functions[id];
+            f.scalar() && f.variadic
+        })
     }
 
     /// The registered function at `id` (an index returned by [`resolve`](Self::resolve); stable for
@@ -2066,19 +2107,18 @@ impl ExtensionRegistry {
     /// Whether a host function of this name and arity declares a collatable result (collation.md
     /// §1 "Function results": its call carries its arguments' collation).
     pub(crate) fn function_result_collatable(&self, name: &str, arity: usize) -> bool {
-        self.functions.iter().any(|f| {
-            f.name == name
-                && f.scalar()
-                && f.takes_arg_count(arity)
-                && crate::executor::result_may_collate(f)
+        self.functions_named(name).iter().any(|&id| {
+            let f = &self.functions[id];
+            f.scalar() && f.takes_arg_count(arity) && crate::executor::result_may_collate(f)
         })
     }
 
     /// [`function_result_collatable`](Self::function_result_collatable) for the host aggregates.
     pub(crate) fn aggregate_result_collatable(&self, name: &str, arity: usize) -> bool {
-        self.aggregates
-            .iter()
-            .any(|a| a.name == name && a.arg_types.len() == arity && a.result.collatable())
+        self.aggregates_named(name).iter().any(|&id| {
+            let a = &self.aggregates[id];
+            a.arg_types.len() == arity && a.result.collatable()
+        })
     }
 
     /// [`function_result_collatable`](Self::function_result_collatable) for the host operators of
@@ -2186,6 +2226,9 @@ fn kernel_cast_row(
             ),
         )
     };
+    if k.aggregate {
+        return Err(fail("is an aggregate kernel".to_string()));
+    }
     if k.args.len() != 1 {
         return Err(fail(format!("takes {} arguments, not 1", k.args.len())));
     }
@@ -2278,13 +2321,18 @@ impl ExtensionRegistry {
         let mut func = None;
         if kernel.is_none() {
             // A cast binds a concrete function only (extensibility.md §4.2.6).
-            let Some(id) = self.functions.iter().position(|f| {
-                f.name == c.function
-                    && f.scalar()
-                    && f.generic.is_none()
-                    && f.signature_matches(std::slice::from_ref(&src))
-                    && f.result == dst
-            }) else {
+            let Some(id) = self
+                .functions_named(&c.function)
+                .iter()
+                .copied()
+                .find(|&id| {
+                    let f = &self.functions[id];
+                    f.scalar()
+                        && f.generic.is_none()
+                        && f.signature_matches(std::slice::from_ref(&src))
+                        && f.result == dst
+                })
+            else {
                 return Err(EngineError::new(
                     SqlState::UndefinedFunction,
                     format!(
@@ -2378,6 +2426,7 @@ impl ExtensionRegistry {
         f.cost = k.cost;
         f.ekernel = Some(k);
         self.result_entries.push(self.result_entry(&f.result));
+        self.function_names.add(&f.name, self.functions.len());
         self.functions.push(std::sync::Arc::new(f));
         self.file_base = self.functions.len();
         self.functions.len() - 1
@@ -2411,9 +2460,15 @@ impl ExtensionRegistry {
         let l = self.hosts.sig_type(&o.left)?;
         let r = self.hosts.sig_type(&o.right)?;
         let sig = [l.clone(), r.clone()];
-        let Some(func) = self.functions.iter().position(|f| {
-            f.name == o.function && f.scalar() && f.generic.is_none() && f.signature_matches(&sig)
-        }) else {
+        let Some(func) = self
+            .functions_named(&o.function)
+            .iter()
+            .copied()
+            .find(|&id| {
+                let f = &self.functions[id];
+                f.scalar() && f.generic.is_none() && f.signature_matches(&sig)
+            })
+        else {
             return Err(EngineError::new(
                 SqlState::UndefinedFunction,
                 format!(
@@ -2504,8 +2559,7 @@ impl ExtensionRegistry {
         }
         let component = self.hosts.note_component();
         self.hosts
-            .operators
-            .push(crate::host_type::HostOperatorEntry {
+            .push_operator(crate::host_type::HostOperatorEntry {
                 symbol: symbol.to_string(),
                 left: l,
                 right: r,
@@ -2536,9 +2590,15 @@ impl ExtensionRegistry {
         }
         let r = self.hosts.sig_type(&o.right)?;
         let sig = [r.clone()];
-        let Some(func) = self.functions.iter().position(|f| {
-            f.name == o.function && f.scalar() && f.generic.is_none() && f.signature_matches(&sig)
-        }) else {
+        let Some(func) = self
+            .functions_named(&o.function)
+            .iter()
+            .copied()
+            .find(|&id| {
+                let f = &self.functions[id];
+                f.scalar() && f.generic.is_none() && f.signature_matches(&sig)
+            })
+        else {
             return Err(EngineError::new(
                 SqlState::UndefinedFunction,
                 format!(
@@ -2604,8 +2664,7 @@ impl ExtensionRegistry {
         }
         let component = self.hosts.note_component();
         self.hosts
-            .operators
-            .push(crate::host_type::HostOperatorEntry {
+            .push_operator(crate::host_type::HostOperatorEntry {
                 symbol: symbol.to_string(),
                 left: crate::executor::no_sig(),
                 right: r,

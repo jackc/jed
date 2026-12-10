@@ -132,6 +132,7 @@ fn engine_kernels_enumeration() {
             (k.cost, k.result_byte_cost)
         );
         assert_eq!(info.errors, k.errors, "{}", k.name);
+        assert_eq!(info.aggregate, k.aggregate, "{}", k.name);
         let slots = info.args.iter().chain(std::iter::once(&info.result));
         let want = k.args.iter().chain(std::iter::once(&k.result));
         for (j, (s, w)) in slots.zip(want).enumerate() {
@@ -142,6 +143,7 @@ fn engine_kernels_enumeration() {
                 .map(|c| crate::layout::class_info(*c).name)
                 .collect();
             assert_eq!(s.classes, classes, "{} slot {j}", k.name);
+            assert_eq!(s.polymorphic, w.polymorphic, "{} slot {j}", k.name);
         }
     }
     let by_name = |n: &str| list.iter().find(|i| i.name == n).unwrap().clone();
@@ -152,6 +154,15 @@ fn engine_kernels_enumeration() {
     assert_eq!(add.volatility, Volatility::Immutable);
     assert_eq!(add.errors, ["22003"]);
     assert_eq!(add.cost, crate::costs::COSTS.operator_eval);
+    let min = by_name("any_min");
+    assert!(min.aggregate && !min.strict);
+    assert_eq!(
+        (
+            min.args[0].polymorphic.as_str(),
+            min.result.polymorphic.as_str()
+        ),
+        ("anyelement", "anyelement")
+    );
     let upper = by_name("text_upper");
     assert!(upper.args[0].classes.is_empty());
     assert_eq!(upper.args[0].types, ["text"]);

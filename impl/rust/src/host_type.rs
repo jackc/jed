@@ -2889,6 +2889,8 @@ pub(crate) struct HostTypeRegistry {
     /// registry (crate::cast_registry).
     cast_index: std::collections::HashMap<(SigType, SigType), usize>,
     pub(crate) operators: Vec<HostOperatorEntry>,
+    /// The operators by symbol (registry_index.rs), kept current with `operators`.
+    operator_names: crate::registry_index::NameIndex,
     /// A database's casts whose source or target is no signature type (an enum, composite or table
     /// row type, an array or a range: CREATE CAST, builtin-registration.md D12b), matched by
     /// resolved type ([`catalog_cast`](Self::catalog_cast)). Only a database's registry view has
@@ -2897,6 +2899,26 @@ pub(crate) struct HostTypeRegistry {
 }
 
 impl HostTypeRegistry {
+    /// Append operator `o`, recording its symbol.
+    pub(crate) fn push_operator(&mut self, o: HostOperatorEntry) {
+        self.operator_names.add(&o.symbol, self.operators.len());
+        self.operators.push(o);
+    }
+
+    /// Replace the operators with `ops` (a database's view, executor/opdef.rs), reindexing them.
+    pub(crate) fn set_operators(&mut self, ops: Vec<HostOperatorEntry>) {
+        self.operator_names =
+            crate::registry_index::NameIndex::of(ops.iter().map(|o| o.symbol.as_str()));
+        self.operators = ops;
+    }
+
+    /// The indexes into `operators` of the operators of `symbol` (prefix and infix), in
+    /// registration order.
+    #[inline]
+    pub(crate) fn operators_spelled(&self, symbol: &str) -> &[usize] {
+        self.operator_names.get(symbol)
+    }
+
     /// The registered host type named `name`, if any.
     pub(crate) fn host_type(&self, name: &str) -> Option<&HostEntry> {
         self.types.iter().find(|e| e.name == name)
@@ -3272,9 +3294,10 @@ impl HostTypeRegistry {
         &'a self,
         symbol: &'a str,
     ) -> impl Iterator<Item = &'a HostOperatorEntry> + 'a {
-        self.operators
+        self.operators_spelled(symbol)
             .iter()
-            .filter(move |o| o.symbol == symbol && !o.prefix)
+            .map(|&i| &self.operators[i])
+            .filter(|o| !o.prefix)
     }
 
     /// The prefix operators of `symbol` (a database's, executor/opdef.rs), in order.
@@ -3282,9 +3305,10 @@ impl HostTypeRegistry {
         &'a self,
         symbol: &'a str,
     ) -> impl Iterator<Item = &'a HostOperatorEntry> + 'a {
-        self.operators
+        self.operators_spelled(symbol)
             .iter()
-            .filter(move |o| o.symbol == symbol && o.prefix)
+            .map(|&i| &self.operators[i])
+            .filter(|o| o.prefix)
     }
 
     /// A database's catalog cast from `from` to `to` that applies in context `ctx` (an assignment
@@ -3302,9 +3326,10 @@ impl HostTypeRegistry {
 
     /// The index of the prefix host operator `symbol` over `(right)` in `operators`.
     pub(crate) fn prefix_operator_index(&self, symbol: &str, right: &SigType) -> Option<usize> {
-        self.operators
-            .iter()
-            .position(|o| o.symbol == symbol && o.prefix && o.right == *right)
+        self.operators_spelled(symbol).iter().copied().find(|&i| {
+            let o = &self.operators[i];
+            o.prefix && o.right == *right
+        })
     }
 
     /// The index of the host operator `symbol` over `(left, right)` in `operators`.
@@ -3314,17 +3339,19 @@ impl HostTypeRegistry {
         left: &SigType,
         right: &SigType,
     ) -> Option<usize> {
-        self.operators
-            .iter()
-            .position(|o| o.symbol == symbol && !o.prefix && o.left == *left && o.right == *right)
+        self.operators_spelled(symbol).iter().copied().find(|&i| {
+            let o = &self.operators[i];
+            !o.prefix && o.left == *left && o.right == *right
+        })
     }
 
     /// The host operator `symbol` whose function is `func` (within one symbol a function's exact
     /// signature names one operator).
     pub(crate) fn operator_of(&self, symbol: &str, func: usize) -> Option<&HostOperatorEntry> {
-        self.operators
+        self.operators_spelled(symbol)
             .iter()
-            .find(|o| o.symbol == symbol && o.func == func)
+            .map(|&i| &self.operators[i])
+            .find(|o| o.func == func)
     }
 }
 

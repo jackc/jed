@@ -762,6 +762,29 @@ fn engine_kernel_functions() -> Vec<KernelFunction> {
     ]
 }
 
+/// The aggregates naming engine aggregate kernels (builtin-registration.md §8 item 12 (a);
+/// host-types.md §11.1), registered in this order after the engine-kernel functions: the built-in
+/// sum, var_pop, count(*), count, min, array_agg and string_agg's kernels over ord64 and the
+/// polymorphic pseudo-types.
+fn engine_kernel_aggregates() -> Vec<KernelFunction> {
+    let f = |name, args: &[&'static str], result, kernel| KernelFunction {
+        name,
+        args: args.to_vec(),
+        result,
+        kernel,
+        restated: false,
+    };
+    vec![
+        f("ksum", &["ord64"], "decimal", "int64_sum"),
+        f("kspread", &["ord64"], "decimal", "integer_var_pop"),
+        f("kcount", &[], "i64", "star_count"),
+        f("kcount", &["any"], "i64", "any_count"),
+        f("kmin", &["anyelement"], "anyelement", "any_min"),
+        f("kgather", &["anyelement"], "anyarray", "any_array_agg"),
+        f("kglue", &["text", "text"], "text", "text_string_agg"),
+    ]
+}
+
 fn component_of(name: &str, args: &[&str]) -> String {
     format!("{COMPONENT_ID}/{name}({})", args.join(","))
 }
@@ -771,7 +794,8 @@ fn component_of(name: &str, args: &[&str]) -> String {
 /// `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag` casts, the implicit `label → text` cast, the
 /// wide chain's kernel casts, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`, `ord64 ## ord64` (ord_near),
 /// ord_heavy (declared cost 25), the six lane-kernel functions, the six aggregates, the seven
-/// context functions, the twelve engine-kernel functions with their four operators, the thirteen
+/// context functions, the twelve engine-kernel functions, the seven engine-kernel aggregates
+/// ([`engine_kernel_aggregates`]), the four operators, the thirteen
 /// generic-signature functions ([`signature_functions`]), the nine call-notation functions
 /// ([`notation_functions`]) and the five typed functions ([`typed_functions`]) to `b`, then the
 /// kernels, prefix operators, aggregate extras, set functions ([`set_functions`]) and set kernels
@@ -1234,6 +1258,12 @@ fn register_all(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
                 .preserves_equality(false);
         }
         b = b.register_function(hf)?;
+    }
+    for a in engine_kernel_aggregates() {
+        let id = component_of(a.name, &a.args);
+        b = b.register_aggregate(
+            HostAggregate::engine_kernel(a.name, a.args, a.result, a.kernel).component_id(id),
+        )?;
     }
     for op in [
         HostOperator::new("+", "ord_plus", "ord64", "ord64").commutator("+"),

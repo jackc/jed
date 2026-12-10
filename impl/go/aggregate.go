@@ -684,10 +684,11 @@ func (a *acc) fold(v Value, m *costMeter) error {
 		}
 	case planBitAnd, planBitOr, planBitXor:
 		// The running bitwise fold of the non-NULL inputs (aggregates.md §23); NULLs are skipped. The
-		// result stays within the input width, so it never overflows.
+		// result stays within the input width, so it never overflows. The first input is kept as its
+		// integer, as every later fold keeps one: an integer-class host value folds as its carrier.
 		if !v.IsNull() {
 			if !a.hasCur {
-				a.cur, a.hasCur = v, true
+				a.cur, a.hasCur = IntValue(v.num), true
 			} else {
 				a.cur = IntValue(bitFold(a.plan, a.cur.num, v.num))
 			}

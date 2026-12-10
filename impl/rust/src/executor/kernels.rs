@@ -1142,6 +1142,12 @@ pub(crate) fn to_decimal(v: Value) -> Decimal {
     match v {
         Value::Decimal(d) => d,
         Value::Int(n) => Decimal::from_i64(n),
+        // An integer-class host value folds as its carrier (an aggregate naming an engine kernel,
+        // builtin-registration.md §8 item 12 (a)).
+        Value::Host(h) => match h.as_int() {
+            Some(n) => Decimal::from_i64(n),
+            None => unreachable!("only an integer-class host value folds as a number"),
+        },
         _ => unreachable!("resolver guarantees a numeric operand here"),
     }
 }
