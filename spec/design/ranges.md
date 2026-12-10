@@ -263,7 +263,7 @@ result always):
   **equal** (both canonicalize to `[1,5)`) — equality is on the canonical form, oracle-pinned
   (`int4range(1,5,'[]') = int4range(1,6,'[)')` is true).
 - A range is comparable only to a range over the **same element type**; `i32range × i64range`
-  and `i32range × i32` are `42804` (no implicit cross-type range comparison this slice).
+  and `i32range × i32` have no operator, `42883` (no implicit cross-type range comparison this slice).
 
 ## 7. NULL semantics
 

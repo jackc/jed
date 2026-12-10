@@ -539,8 +539,8 @@ A host value is the pair (type, body). In the host API:
   `IN` (a list or a subquery), `BETWEEN`, `NULLIF`, `op ANY`/`op ALL` (an array or a subquery),
   `ORDER BY`, `MIN`/`MAX`, `DISTINCT`, `GROUP BY`, the set operations, joins and hash joins. Both
   sides must be the same host type, unless an implicit cast reconciles them (§5.2) — in every one of
-  those comparison forms, not only the binary operators. Otherwise the comparison is `42804`
-  *cannot compare a NAME value with a non-NAME value*, jed's cross-family rule for the built-in
+  those comparison forms, not only the binary operators. Otherwise the comparison has no operator,
+  `42883` *operator does not exist: NAME = T*, jed's cross-family rule for the built-in
   types ([types.md](types.md) §4; PostgreSQL says `42883`). A comparison of two host values charges as
   a comparison of the built-in type of its class does (§10): a `varbytes` one as `bytea`, an
   `int64` one as `i64`, a `bytes(16)` one as `uuid`. PostgreSQL's built-in `inet` order agrees with the bytes because §11

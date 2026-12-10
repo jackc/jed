@@ -677,9 +677,8 @@ specialized to a scalar-vs-array pair). Then:
    resolves and yields NULL at exec.
 2. `x`'s type and the element type `E` must be **comparable** (jed's `classify_comparable`). An
    incomparable pair (`int = ANY(text[])`) is **`42883`** (`operator does not exist`, matching PG's
-   message + code) — the same posture AF4 takes for an element mismatch (§10.2), *not* the bare
-   `42804` jed's plain `int = text` raises, so the quantified form reports the operator-not-found the
-   way PG does.
+   message + code) — the same posture AF4 takes for an element mismatch (§10.2), and the code a
+   plain `int = text` raises.
 3. the result is always **`boolean`**.
 
 ### 11.4 Cost
@@ -730,8 +729,8 @@ bridge of §11 and the §26 subquery machinery** — the parser, after the quant
   an over-determined scalar). `x = ANY(SELECT …)` ≡ `x IN (SELECT …)`; the other operators
   generalize it, exactly as for the array operand.
 - **Resolution & comparability.** `x` and the subquery's column type must be **comparable**; an
-  incomparable pair is **`42883`** (`operator does not exist`), the §11.3 posture (not the bare
-  `42804`), so the subquery form reports the operator-not-found like PG. Result is always `boolean`.
+  incomparable pair is **`42883`** (`operator does not exist`), the §11.3 posture, as for a
+  plain comparison, like PG. Result is always `boolean`.
 - **Uncorrelated vs correlated** reuse §26's machinery exactly: an **uncorrelated** subquery is
   planned once and **folded** — its rows become a constant array and the node collapses to the array
   `RExpr::Quantified`, so a per-row context re-uses the §11.2 evaluator with zero re-execution; a

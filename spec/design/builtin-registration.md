@@ -923,7 +923,7 @@ grew out of §8 item 6, was decided later the same day, with its sub-questions s
   §5.2). compare.toml's `[[comparable]]` rows stop being an independent rule: the eleven same-family
   rows are the types' own comparisons, and the cross-family ones (integer widening, integer to
   `decimal`, `f32` to `f64`, `bpchar` and `text`) are exactly casts.toml's nine implicit casts, so
-  every pair without one stays `42804` (`int = float`, `timestamp = timestamptz`). Comparing
+  every pair without one has no operator, `42883` (`int = float`, `timestamp = timestamptz`; item 13). Comparing
   `bpchar` with `text` as `text` needs D9's preferred-type rule, since both directions are
   implicit; if D9 cannot reproduce it, that row is D9's recorded exception. A host type reaches
   the pattern operators through a cast to `text`; a case-insensitive `LIKE` for a `citext`-like
@@ -2060,6 +2060,14 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     *Decided 2026-12-10: (a).* The built-in operators resolve through the matcher, and an operator
     with no candidate for its operand types is `42883` as in PostgreSQL; the `42804` divergence and
     its ledger entries are retired.
+    *Built 2026-12-10 (all cores).* On today's hand-written operator paths, ahead of the matcher:
+    every arithmetic, comparison, pattern-match and prefix-minus mismatch, and the forms built on
+    comparison (`IN`, `BETWEEN`, `IS DISTINCT FROM`, `NULLIF`, a simple `CASE`, `IN` / row-valued
+    subqueries, `JOIN … USING`), is `42883` "operator does not exist: L op R" with PostgreSQL's
+    operator hint at the operator token (error-fields.md §10.2). 32 ledger entries closed; the 17
+    left are the pairs PostgreSQL accepts through an implicit cast or answers with another code
+    (`22P02`, `42725`), now recorded against jed's `42883`. A row comparison of unequal sizes stays
+    `42804` (PostgreSQL's `42601`).
 14. **The `promote` operator rows** (found building step 6c item 3). 32 operator rows take
     `arg_resolution = "promote"`: the operand pair is brought to its common type, and an integer
     literal takes its sibling's width (`i16col + 1` is `i16`, where PostgreSQL's is `int4`). No

@@ -189,7 +189,7 @@ offending token, as in PostgreSQL. It is set on syntax errors (`42601` and every
 parser raises, except the `54xxx` limits), on an unknown or ambiguous column reference (`42703`,
 `42702`, `42P01`), on an unknown `INSERT` column or `SET` target, on an unknown FROM table or
 `INSERT` / `UPDATE` / `DELETE` target (`42P01`), on an unknown function (`42883`, at its name), on an
-operator with no implementation for its operand types (`42883` / `42804`, at the operator), on a
+operator with no implementation for its operand types (`42883`, at the operator), on a
 non-boolean `WHERE` / `HAVING` / `ON` / `AND` / `OR` / `NOT` / `CASE WHEN` argument and a value of the
 wrong type for its column or for its `CASE` / `COALESCE` / `ARRAY` / `VALUES` / `UNION` siblings
 (`42804`, at that expression), on an unknown type name (`42704`), on a cast with no conversion (at

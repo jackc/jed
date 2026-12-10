@@ -223,16 +223,19 @@ See [../types/compare.toml](../types/compare.toml).
 higher-ranked type (`strategy = "max-rank"`) and are compared there. Widening is always
 lossless, so promotion never loses information or traps.
 
-**Comparability.** Only listed `(family, family)` pairs may be compared; everything else
-is a type error (`42804`). There are three rules: `integer × integer` (`via = "promote"` —
+**Comparability.** Only listed `(family, family)` pairs may be compared; for everything else no
+comparison operator exists, PostgreSQL's `42883` "operator does not exist"
+([error-fields.md](error-fields.md) §10.2). There are three rules: `integer × integer` (`via = "promote"` —
 widen to the common type, then compare), `text × text` (`via = "none"` — both are already text,
 compare by the `C` collation; §11), and `boolean × boolean` (`via = "none"` — compare by value,
 false `<` true; §9). The comparison operators (`= < > <= >=` and `IS [NOT] DISTINCT FROM`) are
 **overloaded** across these families (one catalog row per signature —
-[../functions/catalog.toml](../functions/catalog.toml)). A **mixed** pair is a `42804` type
-error: `text = int` is not comparable (no such `comparable` pair), exactly as `bool = int` is.
+[../functions/catalog.toml](../functions/catalog.toml)). A **mixed** pair has no operator
+(`42883`): `text = int` is not comparable (no such `comparable` pair), exactly as `bool = int` is.
 So `(a = b) = (c = d)` (two booleans) now compares fine, but `(a = b) = 1` (boolean vs integer)
-is a `42804`. This table is where the remaining cross-family rules (integer ↔ decimal, text ↔
+is a `42883`. Every operator type mismatch is this `42883`, arithmetic and pattern matching as
+well as comparison; a value of the wrong type for its column, a cast with no conversion and a set
+of expressions with no common type stay `42804`. This table is where the remaining cross-family rules (integer ↔ decimal, text ↔
 other) will be added deliberately, rather than falling out of implicit coercions.
 
 **Three-valued NULL logic** (CLAUDE.md §4). Any comparison with a NULL operand is
@@ -347,7 +350,7 @@ every environment.
   `timestamptz_out` is). Every other render is immutable and indexable. A `varchar(n)` target
   truncates the rendered text (§15); `$1::text` types the parameter as text. All pairs are
   **explicit only** — stricter than PostgreSQL, which assignment-casts any type to text — so
-  `INSERT INTO text_col VALUES (1)` and `text_col = 1` stay `42804`. A float renders as
+  `INSERT INTO text_col VALUES (1)` stays `42804` and `text_col = 1` has no operator (`42883`). A float renders as
   PostgreSQL's `float8out` / `float4out` text, the same in every core ([float.md](float.md) §9),
   so `f::text` is an indexable key. Rendering `bytea` and `jsonb` can expand the value, so
   those two casts are growth kernels charged for their output ([cost.md](cost.md) §8.1).
@@ -355,7 +358,7 @@ every environment.
   §8); a range source stays `0A000`.
 - **Strictness is preserved.** The string→number/bool coercion fires only when the type is
   **named** (a literal or CAST). A **bare** string in a numeric context does **not** silently
-  become a number: `WHERE int_col = '42'` is `42804` (§4), and a bare string adapts *only* to the
+  become a number: `WHERE int_col = '42'` is `42883` (§4: no `int = text` operator), and a bare string adapts *only* to the
   string-native types (bytea/uuid/date/time/timestamp/timestamptz/interval/json/jsonb/jsonpath, where the
   string is the only literal form) and to the array and range containers — never to
   int/decimal/boolean. Beside an array or range operand — a comparison, `IN`, `BETWEEN`, the
@@ -563,7 +566,7 @@ narrowing remains, relaxable and mirroring text:
   pairs are forbidden: jed reports `42804` (`cannot cast boolean to i16` / `cannot cast i64 to
   boolean`) where PG reports `42846` — a documented divergence, jed's standing convention for a
   forbidden cast pair. The cast is **explicit-only** (neither implicit nor assignment): `INSERT INTO
-  int_col VALUES (true)` and `int_col = true` stay `42804`. A string-literal `'t'::boolean` /
+  int_col VALUES (true)` stays `42804` and `int_col = true` has no operator (`42883`). A string-literal `'t'::boolean` /
   `BOOLEAN 'true'` is the separate string-literal coercion (§5), unaffected.
 
 **Rendering.** A boolean renders in the conformance corpus as the literal text `true` or
@@ -604,7 +607,7 @@ NULL = false`, `true OR NULL = true` — so `AND`/`OR` are `kleene`, not plain p
 - **`IS [NOT] DISTINCT FROM`** — ✅ authored (NULL-safe equality; functions.md §3), now
   overloaded over the integer, text, and boolean families (§4).
 - **`boolean × boolean` comparability** — ✅ landed (§4, §9): comparing two booleans
-  (`(a = b) = (c = d)`) is now allowed; a boolean vs a non-boolean is still `42804`.
+  (`(a = b) = (c = d)`) is now allowed; a boolean vs a non-boolean has no operator (`42883`).
 - **`assignment`-mode casts** — ✅ in use: the integer narrowings (§5) and `jsonb → json`.
 - **`text`** — ✅ landed as the first storable non-integer scalar, with one collation `C`
   (§11). Its deferred sub-features (`varchar(n)` length limits, text⇄other casts, string
@@ -782,7 +785,7 @@ functions and its casts.
 raw bytes, lexicographically, as **unsigned** bytes — exactly PostgreSQL's `bytea` comparison.
 A shorter byte string that is a prefix of a longer one sorts first (`\x61 < \x6161 < \x62`).
 `bytea` is its own comparison family: `bytea` vs `text` and `bytea` vs an integer are **not**
-comparable — each is a `42804` type error (compare.toml lists only `bytea × bytea`), exactly as
+comparable — no operator exists, `42883` (compare.toml lists only `bytea × bytea`), exactly as
 `text` is not comparable with an integer. The ordering operators (`= < > <= >=`) and the
 NULL-safe `IS [NOT] DISTINCT FROM` are another of the catalog's comparison operator overloads,
 alongside integer, text, boolean, and decimal (catalog.toml).
@@ -876,7 +879,7 @@ is its name, its type directory entry (code `8` through v73), its catalog functi
 **Comparison and ordering: unsigned byte order (`memcmp`) over the 16 bytes** — exactly
 PostgreSQL's `uuid` comparison. Because every value is the same width there is no prefix/length
 case. `uuid` is its own comparison family: `uuid` vs `text`, `bytea`, or an integer are **not**
-comparable — each is a `42804` type error (compare.toml lists only `uuid × uuid`); a uuid is not
+comparable — no operator exists, `42883` (compare.toml lists only `uuid × uuid`); a uuid is not
 a bytea even when the 16 bytes coincide. The ordering operators (`= < > <= >=`) and the NULL-safe
 `IS [NOT] DISTINCT FROM` are another of the catalog's comparison operator overloads, alongside
 integer, text, boolean, decimal, and bytea (catalog.toml).
@@ -940,8 +943,8 @@ narrowing the deferred note below originally recorded):
   rendering). **Explicit**, which is **stricter than PostgreSQL** (PG assignment-casts any type to
   `text` through its I/O coercion): jed admits only the explicit `CAST` / `::` spelling, never the
   silent assignment/implicit form — the same strict-matrix convention as `decimal → int` (§12) and
-  jed's `json`/`jsonb → text` casts. So `INSERT INTO text_col VALUES (uuid_expr)` and `text_col =
-  uuid_expr` stay `42804` (a documented divergence).
+  jed's `json`/`jsonb → text` casts. So `INSERT INTO text_col VALUES (uuid_expr)` stays `42804`
+  and `text_col = uuid_expr` has no operator, `42883` (a documented divergence).
 - **`uuid ⇄ bytea`** are the 16 raw bytes in both directions. This is a cast PostgreSQL **lacks**
   (`bytea::uuid` / `uuid::bytea` is `42846` `cannot_coerce` in PG) — a deliberate, documented
   divergence, justified because a uuid *is* exactly 16 bytes, so the conversion is natural and

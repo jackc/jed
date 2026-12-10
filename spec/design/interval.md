@@ -65,7 +65,7 @@ vs `1.50`): the bucket key is the canonical span (decimal's canonical value), th
 keeps its own fields. Reusing that machinery is what keeps the multiset byte-identical cross-core.
 
 NULL is the largest value (sorts last ascending), three-valued logic throughout — the existing
-machinery, unchanged. interval × any other family is a `42804` type error (no cross-family rule).
+machinery, unchanged. interval × any other family has no operator, `42883` (no cross-family rule).
 
 ## 3. Parsing — PostgreSQL's `interval_in`
 

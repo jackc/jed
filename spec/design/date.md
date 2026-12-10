@@ -62,7 +62,7 @@ a float artifact — [decimal.md](decimal.md) §2; a date infinity is a genuine,
 sentinel.)
 
 `date` is its **own family**: it does **not** compare or cast to `timestamp` /
-`timestamptz` / `int` this slice (§5) — `date × timestamp` is `42804`.
+`timestamptz` / `int` this slice (§5) — `date × timestamp` has no operator, `42883`.
 
 ## 2. Parsing — a text literal adapting in a date context
 
@@ -155,7 +155,7 @@ wide-year rows of the corpus are **bootstrapped from the live PG oracle** (CLAUD
 treated as a comparable value (always definite).
 
 There is **no** cross-family rule: `date × timestamp`, `date × timestamptz`, `date × int`, and
-`date × {text,…}` are all `42804`. **Documented divergence:** PostgreSQL implicitly casts
+`date × {text,…}` have no operator, `42883`. **Documented divergence:** PostgreSQL implicitly casts
 `date → timestamp` so `date < timestamp` is well-typed; jed keeps `date` a **strict island**
 this slice (the float-island and timestamp×timestamptz precedents), deferring the date↔timestamp
 coercion to the cast follow-on (§6).
@@ -224,15 +224,13 @@ integer/timestamp arithmetic.
   would. (The midnight-widening reuses the landed date→timestamp conversion — timezones.md §9.3.)
 
 A NULL operand propagates (the result is NULL). A bare untyped `NULL` partner is **not** adopted —
-`date ± NULL` is a `42804` (PostgreSQL also rejects the ambiguous form, as `42725`/`42883`); a
+`date ± NULL` has no operator, `42883` (PostgreSQL also rejects the ambiguous form, as `42725`); a
 typed NULL (`NULL::int`) keeps its family and resolves normally. Any other arithmetic combination
-involving a date — `date * 2`, `date / 2`, `integer − date`, `interval − date` — is a `42804`
-datatype mismatch (PostgreSQL reports `42883` "operator does not exist"; jed names it a type
-mismatch, the **same documented error-class divergence** the interval-arithmetic rule carries —
-interval.md §5, recorded in `oracle_overrides.toml`).
+involving a date — `date * 2`, `date / 2`, `integer − date`, `interval − date` — has no operator,
+`42883` "operator does not exist", as in PostgreSQL.
 
 `date + time` / `time + date → timestamp` (the date at midnight plus the time of day) landed with
-the `time` type ([time.md](time.md) §6); `date - time` stays `42804` where PostgreSQL resolves it
+the `time` type ([time.md](time.md) §6); `date - time` stays `42883` where PostgreSQL resolves it
 through `timestamp - interval` (ledgered).
 
 ### Still deferred
@@ -369,7 +367,7 @@ Scoped out (each its own future slice), matching the timestamp/interval preceden
 8. **Own family** — a distinct `Value` variant and on-disk type (code 16 through v73, its own
    type directory entry from v74); never collapse to the i32
    variant (results render via the value's own `render()`, which needs the type). `date ×
-   timestamp` is `42804`.
+   timestamp` has no operator (`42883`).
 9. **Clock specials split by layer** — `epoch` is `parse_date`'s (a constant, every input path);
    the clock-relative words are the resolver's / the explicit casts' (the STABLE node), never
    `parse_date`'s and never the assignment-coercion paths' (§6). The node computes

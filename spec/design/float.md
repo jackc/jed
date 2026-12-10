@@ -98,7 +98,7 @@ lossless** (every binary32 is an exact binary64), so it is also an **implicit ca
 float analogue of `i16 → i64`, and matching PG (`real` promotes to `double`). `f64 →
 f32` is lossy and **explicit**. Crossing *out of* the float family (int/decimal ↔ float)
 stays **explicit** either way (§6) — within-family widening is the *only* implicit float edge.
-The widening is scalar-only: an `f32[]` never compares with an `f64[]` (`42804`, array.md §5 —
+The widening is scalar-only: an `f32[]` never compares with an `f64[]` (`42883`, array.md §5 —
 PostgreSQL has no `real[] = double precision[]` operator either).
 
 **Where the cast sits — one rule for every core.** The values are PostgreSQL's (`float4` widens to

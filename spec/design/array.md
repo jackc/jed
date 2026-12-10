@@ -239,7 +239,7 @@ case in the value module's `eq3` / `lt3` / `gt3`, not a [../functions/catalog.to
 operator row (the catalog cannot express "recurse over N elements"; CLAUDE.md §5 forbids
 codegenning it). [compare.toml](../types/compare.toml) stays scalar-only. Two array values are
 comparable iff they share the **same element type**, or their element types differ **only in integer
-width**; any other pair is `42804` at resolve time, for every comparison form (`= <> < <= > >=`,
+width**; any other pair has no operator, `42883`, at resolve time, for every comparison form (`= <> < <= > >=`,
 `IS [NOT] DISTINCT FROM`, `IN`, `CASE`, `BETWEEN`). `i32[]` vs `text[]` is not comparable, exactly as
 `i32` vs `text` is not — and neither is `f32[]` vs `f64[]` nor `i32[]` vs `decimal[]`, **even though
 the scalar pairs compare** (`f32` widens to `f64`, `i32` promotes to `decimal`): PostgreSQL has no
@@ -393,8 +393,8 @@ bytea/uuid/composite; [conformance.md §1](conformance.md)) — **no new tag**.
     inverted `[l:u]` bound `2202E`, a bad element its own parse error — all *per row*);
   - **`array → text`** (`xs::text`) — `array_out` renders `{…}` per row (multidim nested braces, the
     `[l:u]=` bound prefix). **Explicit only** — stricter than PG's assignment-cast-to-text, the same
-    strict-matrix convention as the scalar → text casts (so `INSERT INTO text_col VALUES (arr)` and
-    `text_col = arr` stay `42804`; §10.11);
+    strict-matrix convention as the scalar → text casts (so `INSERT INTO text_col VALUES (arr)`
+    stays `42804` and `text_col = arr` has no operator, `42883`; §10.11);
   - **element-wise `array → other-element-array`** (`xs::i64[]`, `numeric[]::i32[]`) — each non-null
     element through the **scalar** cast to the target element (the shape — dims/lbounds — is
     preserved, a NULL element stays NULL), for the [casts.toml](../types/casts.toml)-admitted element

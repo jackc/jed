@@ -35,7 +35,7 @@ resolution matches PostgreSQL (`TimeADT` is the same `int64`). There are **no in
 comparison, keys or storage.
 
 `time` is **its own family**. It does not compare with `timestamp`, `date`, `interval` or text
-(`42804`): PostgreSQL's implicit `time → interval` cast, which would make `time < interval`
+(no operator, `42883`): PostgreSQL's implicit `time → interval` cast, which would make `time < interval`
 well-typed, is not adopted (§9).
 
 ## 2. Parsing — a text literal adapting in a time context
@@ -144,7 +144,7 @@ exactly the floor modulo, so the result lies in `0 ..= day − 1` and arithmetic
 `24:00:00` (`time '24:00' + interval '0'` is `00:00:00`, as in PostgreSQL). jed reduces `m` modulo a
 day first so `t + m` cannot overflow `i64`; for every interval PostgreSQL can represent without
 overflow the answer is identical. A NULL operand propagates. Any other combination — `time + time`,
-`time * 2`, `interval − time`, `timestamp ± time`, `date − time` — is `42804` (§9).
+`time * 2`, `interval − time`, `timestamp ± time`, `date − time` — has no operator, `42883` (§9).
 
 ## 7. Casts
 
@@ -206,8 +206,8 @@ PostgreSQL's catalog makes `time → interval` an **implicit** cast, so a `time`
 becomes an `interval` wherever no `time` overload exists: `time '10:00' * 2` is `20:00:00` (an
 interval), `interval '1 hour' − time '10:00'` is `-09:00:00`, `timestamp '…' + time '01:00'` adds an
 hour, `date_trunc('hour', time '…')` and `to_char(time '…', …)` take the interval overloads. jed has
-no implicit datetime casts ([timezones.md](timezones.md) §9.1), so each of these is `42804` (an
-operator) or `42883` (a function): write `t::interval`. Ledgered in `oracle_overrides.toml` where the
+no implicit datetime casts ([timezones.md](timezones.md) §9.1), so each of these is `42883` (no
+such operator or function): write `t::interval`. Ledgered in `oracle_overrides.toml` where the
 corpus shows one.
 
 ## 10. Containers and the rest of the surface
@@ -237,7 +237,7 @@ corpus shows one.
 3. **`24:00:00`** — accepted only with zero minutes, seconds and rounded fraction; renders as `24`;
    orders last; arithmetic never produces it, rounding may.
 4. **Typmod** — half up from midnight, no epoch shift, may land on `24:00:00`.
-5. **Strict island** — no implicit `time → interval`; `time × interval` is `42804`.
+5. **Strict island** — no implicit `time → interval`; `time × interval` has no operator, `42883`.
 6. **Distinct on-disk type** (its own directory entry; code 24 through v73) and `Value` variant; never collapse to `i64` or `timestamp` (the
    render needs the type).
 7. **Reader range check** — a stored value outside `0 ..= 86 400 000 000` is `XX001` in every core.

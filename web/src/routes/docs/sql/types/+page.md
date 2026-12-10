@@ -435,7 +435,7 @@ is trimmed, a leading sign is accepted, and a `boolean` follows PostgreSQL's spe
 <LiveSql demo="textNumCastDemo" query={textNumCastDemo} rows={1} />
 
 The type must be **named** — a bare string never silently becomes a number, so `int_col = '42'` stays
-a type error (`42804`). Integer and `numeric` input reads PostgreSQL 16+'s forms — `'0x1F'::int` is
+an error (`42883`: there is no `integer = text` operator). Integer and `numeric` input reads PostgreSQL 16+'s forms — `'0x1F'::int` is
 `31`, `'1_000'::int` is `1000` — but `numeric` rejects `NaN` (`22P02`), since it is always finite.
 
 One exception, as in PostgreSQL: a bare string **literal** stored into an `f32` / `f64` column — an
@@ -501,8 +501,8 @@ A `float` renders exactly as PostgreSQL renders it, in every engine: the shortes
 back to the same float, in exponent form when the number is very large or very small (`1e+21`,
 `1e-07`). So `f::text` is a stable value, and an index on it works.
 
-Unlike PostgreSQL, the cast is **explicit only**: `INSERT INTO t (name) VALUES (42)` and
-`name = 42` stay type errors (`42804`). A composite value casts to its row text (`(Main,90210)`);
+Unlike PostgreSQL, the cast is **explicit only**: `INSERT INTO t (name) VALUES (42)` stays a type
+error (`42804`) and `name = 42` has no operator (`42883`). A composite value casts to its row text (`(Main,90210)`);
 a range value does not cast to `text` yet.
 
 ## Concatenating text

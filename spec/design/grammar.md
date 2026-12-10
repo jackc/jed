@@ -1216,8 +1216,7 @@ exactly `COALESCE(a.k, b.k)` for those kinds, since the surviving side is the no
 `FULL JOIN USING`, whose merge is a genuine `COALESCE` of two possibly-NULL sides, is **not** a
 single column; it is a deferred **`0A000`** narrowing (the single-flat-index merge model carries
 one column, not a coalesce). Each `USING` column must exist in **both** sides (else `42703`), and a
-type-mismatched pair reaches jed's **strict comparison** (`42804`, a documented divergence from PG's
-`42883`). `USING` composes with multi-column lists, the outer kinds (INNER/LEFT/RIGHT), and a
+type-mismatched pair has no `=` operator (**`42883`**, as in PostgreSQL). `USING` composes with multi-column lists, the outer kinds (INNER/LEFT/RIGHT), and a
 **chain** (`a JOIN b USING(k) JOIN c USING(k)` keeps one `k`). Implementation: the planner
 synthesizes the `left.col = right.col` predicate and records each merge as `(name → surviving flat
 index)` on the scope, with both underlying copies marked **hidden** so `*` and bare resolution skip
@@ -1735,7 +1734,7 @@ FROM`. `NOT IN` is the negation. The whole form is the first of the Phase-2 pred
 - **Per-element typing** reuses the `=` operand contract (the promotion tower + literal
   adaptation): each element is paired with `x`, so a bare integer literal element adapts to
   `x`'s type and a value too wide for it traps **22003** at resolve (`int16col IN (100000)`),
-  and a cross-family element (`intcol IN (1, 'a')`) is **42804**. A decimal element compares by
+  and a cross-family element (`intcol IN (1, 'a')`) has no `=` operator, **42883**. A decimal element compares by
   exact value (`1.5 IN (1.50)` is TRUE), an int↔decimal mix promotes, text compares by the `C`
   collation.
 - **The list is non-empty.** `x IN ()` is a **42601** syntax error (the parser requires at
@@ -1785,7 +1784,7 @@ comparison-level (precedence 35) postfix slot as `IN` (§20). `NOT BETWEEN` is t
   `(x BETWEEN a AND b) AND c`. The bounds are therefore not full expressions — they stop at the
   comparison level — exactly PostgreSQL's `b_expr` restriction.
 - **Typing** reuses the `>=`/`<=` operand contract per bound: an integer-literal bound adapts to
-  `x`'s type (a too-wide one traps **22003**), a cross-family bound is **42804**, decimal/int
+  `x`'s type (a too-wide one traps **22003**), a cross-family bound has no operator, **42883**, decimal/int
   mixes promote, text compares by the `C` collation.
 - **Cost** ([cost.md](cost.md) §3): the desugared `And(Ge, Le)` is three interior nodes (1
   `and` + 2 `compare`), but the short-circuit `AND` skips the `<=` (and its `hi` bound) when
@@ -1807,7 +1806,7 @@ operator (one `[[operator]]` catalog row, `name = "like"`, text×text → boolea
 `null = "propagates"`) with a dedicated resolved node and a hand-written matcher.
 
 - **Text only.** Both operands must be `text` (a single-quoted string literal stays text); a
-  non-text operand (`5 LIKE '5'`) is **42804** — `compare.toml` lists only text×text for the
+  non-text operand (`5 LIKE '5'`) has no operator, **42883** — `compare.toml` lists only text×text for the
   pattern operator, exactly like the text comparisons. NULL on either side yields NULL
   (`null = "propagates"`): `NULL LIKE 'a'` and `'a' LIKE NULL` are both NULL, and a NULL
   operand short-circuits to NULL **before** the matcher runs (so a malformed pattern against a
@@ -1858,7 +1857,7 @@ operator (one `[[operator]]` catalog row, `name = "like"`, text×text → boolea
   with both operands **simple-lowercased** first — ASCII-only when no Unicode property bundle is
   loaded, full simple (1:1) Unicode mappings when one is ([collation.md §16](collation.md)). Simple
   1:1 folding (never the expanding `ß`→`SS` form) keeps `_`/length semantics intact. Same precedence,
-  NULL propagation, `ESCAPE` clause, `22025` trailing-escape, and non-text `42804` as `LIKE`.
+  NULL propagation, `ESCAPE` clause, `22025` trailing-escape, and non-text `42883` as `LIKE`.
 - **Code-point matching — a §8 determinism surface.** `_` matches one **Unicode code point**,
   not one byte and not one UTF-16 unit, so `'😀x' LIKE '_x'` is TRUE. Every core iterates the
   subject and pattern by code point (Rust `chars()`, Go `[]rune`, **TS `Array.from` / spread —
@@ -1950,7 +1949,7 @@ two forms and is the **first deliberately lazy** expression in the engine.
   `WHERE`). The **simple** form `CASE x WHEN v THEN r … [ELSE e] END` has an operand `x`; each
   branch matches when **`x = v`**. The simple form desugars each branch to the equality
   `x = v` at resolve, reusing the `=` operand pairing and comparability check (the value `v`
-  adapts to `x`'s type; an incomparable `v` is `42804`). At least one `WHEN` is required (a
+  adapts to `x`'s type; an incomparable `v` has no operator, `42883`). At least one `WHEN` is required (a
   `CASE … END` with none is a `42601` syntax error).
 - **Lazy first-match evaluation — a sanctioned short-circuit (like `AND`/`OR` and `COALESCE`,
   §51).** Conditions are evaluated in source
@@ -2421,8 +2420,7 @@ row op ANY | SOME | ALL ( query_expr )
   2)`), or any other operator (`IS DISTINCT FROM`) keeps the single-column rule (`42601` "subquery
   must return only one column"). A row constructor **always** compares field-wise, so `ROW(1, 2) =
   (SELECT ROW(1, 2))` is `42601` (too few columns) — PostgreSQL's rule.
-- **Errors.** An incomparable field pair is jed's composite gate `42804` for the comparison and `IN`
-  forms (PostgreSQL: `42883`, ledgered) and `42883` for `ANY` / `ALL` (the quantifier's posture, §41).
+- **Errors.** An incomparable field pair has no operator, `42883`, in every form, as in PostgreSQL.
 - **Evaluation and cost** are the single-column forms' (planned once; uncorrelated folds to a constant
   row / `IN` list / row-wise constant-array quantifier; correlated re-executes per outer row): packaging
   a body row is free, and the row constructor on the left charges its ordinary `operator_eval` each
@@ -3076,7 +3074,7 @@ text→`timestamp` / `timestamptz` (an offset-less `timestamptz` string read in 
 [timezones.md](timezones.md) §9.3), text→`interval` ([interval.md](interval.md) §6), and
 text→`bytea` (the `\x` hex input, `22P02`; immutable) — [types.md](types.md) §5 — and text→`uuid`
 (the uuid cast slice, [types.md](types.md) §14). A **bare** string still does **not**
-silently become a number/bool in a numeric context (`WHERE int_col = '42'` is `42804`, the strict
+silently become a number/bool in a numeric context (`WHERE int_col = '42'` is `42883`, the strict
 rule — [types.md](types.md) §4): the type must be *named* for the string→number coercion to
 happen. So strictness is preserved; only the *explicit* spelling is admitted.
 
@@ -4125,9 +4123,8 @@ SELECT NULLIF(trim(name), '') FROM u              -- an empty string becomes NUL
 - **Typing — the `=` operand pair.** The operands resolve exactly as the operands of `a = b`: an
   adaptable literal or bind parameter takes its type from its sibling (`NULLIF(d, '2024-01-01')`
   compares dates; `NULLIF($1, col)` types `$1` as `col`'s type), and the pair must pass `=`'s
-  comparability gate — a non-comparable `json`/`jsonpath` is `42883`, a cross-family pair is jed's
-  comparison `42804` (PostgreSQL reports `42883` for, e.g., `integer = text`; the error-class
-  divergence every jed comparison carries). A text pair derives the comparison collation as `=`
+  comparability gate — a non-comparable `json`/`jsonpath` or a cross-family pair has no `=`
+  operator, `42883`, as in PostgreSQL (`integer = text`). A text pair derives the comparison collation as `=`
   does, so conflicting explicit collations are `42P21` and an indeterminate implicit pair `42P22`;
   equality itself is byte equality under every deterministic collation
   ([collation.md](collation.md) §7).

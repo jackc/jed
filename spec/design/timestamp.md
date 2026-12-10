@@ -226,7 +226,7 @@ Because BC/AD and wide-year forms are easy to get subtly wrong, the corpus rows 
 (no NaN). NULL is the largest value (sorts last ascending), three-valued logic throughout — the
 existing machinery, unchanged. `infinity IS NULL` is false (infinity is a present, non-null
 value). There is **no** cross rule: `timestamp × timestamptz` and datetime × any other family
-are `42804`. `IS [NOT] DISTINCT FROM` is the same value comparison with NULL treated as a
+have no operator, `42883`. `IS [NOT] DISTINCT FROM` is the same value comparison with NULL treated as a
 comparable value (always definite).
 
 ## 6. Literals, casts, keys, cost

@@ -47,7 +47,7 @@ beside `LIKE`/`ILIKE` — [grammar.md](grammar.md) §22b):
   any *substring* of the subject — `'abc' ~ 'b'` is TRUE. Anchor with `^`/`$` for whole-string.
 - **NULL propagates.** A NULL operand yields NULL *before* the matcher runs (`null = "propagates"`,
   the LIKE rule) — never the pattern error.
-- **Type.** `text × text`; a non-text operand is **42804** (`compare.toml` lists only text×text).
+- **Type.** `text × text`; a non-text operand has no operator, **42883** (`compare.toml` lists only text×text).
 - **Invalid pattern → `2201B`** (`invalid_regular_expression`), raised when the pattern is
   compiled (§7). A *valid but too-large* compiled program is **`54001`** (`statement_too_complex`,
   §6) — the same structural-complexity gate as deep expression nesting.
@@ -520,7 +520,7 @@ compile (resolve for a constant pattern, eval for a per-row pattern).
 | `2200C` `invalid_use_of_escape_character` | a `SIMILAR` pattern with more than two `e"` separators (§8f) |
 | `54001` `statement_too_complex` | a well-formed pattern whose compiled program exceeds `MAX_REGEX_PROGRAM` (§6) |
 | `54P01` `cost_limit_exceeded` | accrued `regex_compile`/`regex_step` (plus the statement's other cost) reaches the handle's `max_cost` (§6) |
-| `42804` | a non-text operand to `~ ~* !~ !~*` |
+| `42883` | a non-text operand to `~ ~* !~ !~*` (operator does not exist) |
 | `22023` `invalid_parameter_value` | the `g` flag on a function that does not take it — all but `regexp_replace` / `regexp_matches` (§8c) — and the §8b numeric-argument checks |
 
 `2201B` borrows PostgreSQL's SQLSTATE for the same condition (the LIKE/`22025` precedent of reusing
@@ -808,7 +808,7 @@ PostgreSQL), and so is a class item the engine lacks (`[[:alpha:]]`, §2).
 parser desugars it as PostgreSQL does: to `s ~ similar_to_escape(p [, e])` (`!~` for `NOT`), on the
 `Regex` node with its *similar* flag set, so the pattern compiles in the dot-all mode. (A `~` written
 over an explicit `similar_to_escape(…)` call is an ordinary `~`, where `.` does not match a newline.)
-The operands are text, as for `~`: a non-text operand is `42804`. The pattern operand is evaluated
+The operands are text, as for `~`: a non-text operand is `42883`. The pattern operand is evaluated
 before the NULL check, so a NULL subject does not hide a bad escape (`22025`), as in PostgreSQL.
 
 When `p` and `e` are constant text, the resolver translates them and precompiles the result (§5);
@@ -913,7 +913,7 @@ backreferences `\1`, lookaround `(?=)`/`(?!)`/`(?<=)`/`(?<!)`, named groups.
   `func.regexp_instr`, `func.regexp_substr`, `func.regexp_like`; Slice 4 adds
   `func.regexp_matches`, `func.regexp_split_to_table`, `func.regexp_split_to_array`; §8e adds
   `func.substring_regex`; §8f adds `expr.similar_to` and `func.substring_similar`.
-- Corpus: `suites/expr/regex.test` (operators, NULL/42804/2201B, code-point/astral, `# cost:` pins),
+- Corpus: `suites/expr/regex.test` (operators, NULL/42883/2201B, code-point/astral, `# cost:` pins),
   `suites/resource/regex_program_limit.test` (`54001` boundary, jed-specific — not oracle-checked),
   `suites/expr/regexp_functions.test` (Slice 2), `suites/expr/regexp_oracle_functions.test` (Slice 3),
   `suites/query/regexp_srf.test` (Slice 4), `suites/expr/regex_case_insensitive_escapes.test` (the

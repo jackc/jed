@@ -596,9 +596,10 @@ Each rule is the one jed's built-in types already follow, most of them recorded 
 PostgreSQL in the corpus ledger:
 
 1. **A comparison with another type** (every comparison form host-types.md §3 lists, after any
-   implicit cast) is `42804` *cannot compare a NAME value with a non-NAME value*, jed's
-   cross-family comparison rule ([types.md](types.md) §4), at the place in the check order where
-   the island families (`bytea`, `uuid`) report theirs. It was PostgreSQL's `42883`.
+   implicit cast) has no operator, PostgreSQL's `42883` *operator does not exist*, jed's
+   cross-family comparison rule ([types.md](types.md) §4; [error-fields.md](error-fields.md)
+   §10.2), at the place in the check order where the island families (`bytea`, `uuid`) report
+   theirs.
 2. **Casts.** A cast to a host type from a type with neither an I/O cast nor a registered one is
    `42804` *cannot cast X to NAME*, and a cast from a host type to such a type is `0A000`
    *casting from NAME is not supported yet*, as for `bytea` and `uuid`. Both were `42846`.
@@ -936,7 +937,7 @@ same kind of change as 7b, and every rule of 7b applies with these particulars:
    host-types.md §5.2's implicit casts reconcile comparisons and function and operator arguments
    only, so a type with a cast to `boolean` is converted explicitly (`f::boolean`) or by a
    function. PostgreSQL's `coerce_to_boolean` would apply an assignment or implicit cast there; that
-   is a follow-on for every host type (host-types.md §12). Compared with `boolean` it is `42804`
+   is a follow-on for every host type (host-types.md §12). Compared with `boolean` it is `42883`
    unless a registered implicit cast reconciles them (§5.2), as an integer-class type is against
    `i64`; stored into a `boolean` column or referencing one it is `42804` unless an assignment cast
    stores it (§5.2), and a foreign key between them is `42804`.
@@ -1008,7 +1009,8 @@ change). The same kind of change as 7b; every rule of 7b applies, with these par
    (host-types.md §5.1, `text ⇄ H`), `||` with text, `concat`, `format`, `to_char`, the text
    rendering of every value, and every built-in that returns text name the `text` entry; no host
    type can stand in for it. A host type of category `S` (the test extension's `label`) is still
-   not `text`: comparing it with or storing it into a string type is `42804`, and it reaches text
+   not `text`: comparing it with a string type is `42883` (no operator), storing it into one
+   `42804`, and it reaches text
    only through a cast (its explicit I/O cast or a registered one) or as the non-text operand of
    `||`, which renders it by its output as for any non-array type.
 3. **What stays intrinsic.** Collation: a `text` comparison orders by the column's or the

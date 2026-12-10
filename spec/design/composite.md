@@ -193,7 +193,8 @@ value module's `eq3` / `lt3` / `gt3` — **not** a [../functions/catalog.toml](.
 operator row (the catalog cannot express "recurse over N heterogeneous fields"; CLAUDE.md §5
 forbids codegenning it; the existing `Decimal`/`Interval` value-canonical comparisons set the
 precedent). [compare.toml](../types/compare.toml) stays scalar-only. Two composite values are
-comparable iff they share the **same type id**; any other pair is `42804` at resolve time.
+comparable iff they share the **same type id**; any other pair has no operator, `42883`, at
+resolve time (a row comparison of unequal sizes is `42804`, PostgreSQL's `42601`).
 
 - **3VL equality (`=`, `<>`):** field-by-field. `=` is FALSE if **any** field compares FALSE;
   else UNKNOWN if **any** field is UNKNOWN; else TRUE. So `ROW(1,NULL) = ROW(1,2)` → UNKNOWN,

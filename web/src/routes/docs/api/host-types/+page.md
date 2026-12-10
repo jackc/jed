@@ -191,7 +191,7 @@ type, as in PostgreSQL: `addr <<= '10.0.0.0/8'` reads the literal as an `inet`. 
 input error is reported as the host raised it (`22P02` for `inet`).
 
 A host type follows the rules a built-in type follows. Comparing it with a value of another type
-is `42804`, as comparing a `uuid` with an integer is. A cast to it from a type with no registered
+is `42883` (no operator), as comparing a `uuid` with an integer is. A cast to it from a type with no registered
 or text cast is `42804`, and a cast from it to such a type is `0A000`. A type modifier on a
 type that registers none (`inet(3)`) is `0A000`; see [Type modifiers](#type-modifiers). A literal `DEFAULT` is converted when the table is created, so a bad one
 fails the `CREATE TABLE`. Storing a value of another type is `42804`, a parameter included.
