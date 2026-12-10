@@ -707,9 +707,11 @@ func resolveOrderedSetAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *
 	// The direct argument: mode takes none (mode(x) matches no overload, 42883); percentile_disc and
 	// percentile_cont one fraction, resolved before the kernel is chosen (matching Rust's order) so
 	// an arity or type error on it is raised first.
+	// call holds the kernel's argument types, (fraction,) key, on the stack.
 	var (
-		frac   *rExpr
-		direct []resolvedType
+		frac *rExpr
+		call [2]resolvedType
+		n    int
 	)
 	if name == "mode" {
 		if len(fc.Args) != 0 {
@@ -720,14 +722,15 @@ func resolveOrderedSetAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		frac, direct = f, []resolvedType{ft}
+		frac, call[0], n = f, ft, 1
 	}
 	// The name's aggregate kernel whose slots admit the fraction and the WITHIN GROUP key gives the
 	// accumulator plan and the result type (builtin-registration.md §7 step 6c item 1 (c)):
 	// percentile_disc returns the key's type, percentile_cont f64 over a numeric key (widened) and
 	// interval over an interval (PG interval_lerp), each an array of them over an ARRAY fraction
 	// (aggregates.md §18). A key no kernel takes (percentile_cont over text) matches no overload.
-	k := reservedOf(s).handAggregateKernel(name, append(direct, optype))
+	call[n] = optype
+	k := reservedOf(s).handAggregateKernel(name, call[:n+1])
 	if k == nil {
 		return nil, resolvedType{}, noAggOverload(name)
 	}
@@ -778,7 +781,14 @@ func resolveHypotheticalSetAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, par
 	sorts := make([]keySort, 0, len(fc.WithinGroup))
 	argNodes := make([]*rExpr, 0, len(fc.Args))
 	// The argument types the kernel is matched against: the hypothetical row's, then the keys'.
-	argTypes := make([]resolvedType, len(fc.Args)+len(fc.WithinGroup))
+	// (held on the stack for up to four keys).
+	var argBuf [8]resolvedType
+	argTypes := argBuf[:]
+	if n := len(fc.Args) + len(fc.WithinGroup); n > len(argBuf) {
+		argTypes = make([]resolvedType, n)
+	} else {
+		argTypes = argBuf[:n]
+	}
 	for i := range fc.WithinGroup {
 		key := fc.WithinGroup[i]
 		arg := fc.Args[i]
