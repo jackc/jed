@@ -49,7 +49,7 @@ pub struct EngineKernelRow {
     pub frame_sensitive: bool,
     /// An aggregate kernel (kernels.toml `aggregate`): the whole aggregate over a state the
     /// engine keeps; binding it gives the accumulator.
-    #[allow(dead_code)] // read once the core binds the aggregate rows by kernel (6c item 1 (c))
+    #[allow(dead_code)] // read once the core binds aggregate kernels (6c item 1 (c))
     pub aggregate: bool,
     /// An ordered-set aggregate kernel's direct-argument count (its first slots; -1 for any
     /// other kernel), a hypothetical-set one, and its direct and aggregated slots each repeated

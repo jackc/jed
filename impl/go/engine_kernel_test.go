@@ -588,8 +588,10 @@ func TestAggregateRowKernels(t *testing.T) {
 func TestHandAggregateKernels(t *testing.T) {
 	t.Parallel()
 	tier := builtinTier()
-	for _, name := range []string{"mode", "percentile_disc", "percentile_cont", "rank", "dense_rank", "percent_rank",
-		"cume_dist", "json_object_agg", "jsonb_object_agg", "json_object_agg_unique", "jsonb_object_agg_unique"} {
+	for _, name := range []string{
+		"mode", "percentile_disc", "percentile_cont", "rank", "dense_rank", "percent_rank",
+		"cume_dist", "json_object_agg", "jsonb_object_agg", "json_object_agg_unique", "jsonb_object_agg_unique",
+	} {
 		if len(tier.handAggregates[name]) == 0 {
 			t.Errorf("hand-resolved aggregate %s: no kernel", name)
 		}
