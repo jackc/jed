@@ -781,8 +781,8 @@ func componentOf(name string, args []string) string {
 // engine-kernel functions with their four operators, the thirteen generic-signature functions
 // (signatureFunctions), the nine call-notation functions (notationFunctions) and the five typed
 // functions (typedFunctions) to b, then the kernels, prefix operators, aggregate extras, set
-// functions and set kernels, and last the eleven window functions (windowFunctions) and three window
-// kernels (windowKernels).
+// functions and set kernels, the eleven window functions (windowFunctions) and three window kernels
+// (windowKernels), and last the ordered-set aggregates and their kernel (registerOrderedSet).
 func Register(b *jed.EnvironmentBuilder) error {
 	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled} {
 		if err := b.RegisterType(t); err != nil {
@@ -952,7 +952,7 @@ func Register(b *jed.EnvironmentBuilder) error {
 			return err
 		}
 	}
-	return nil
+	return registerOrderedSet(b)
 }
 
 // registerAggregateExtras registers the aggregate extras (builtin-registration.md §3.4 item 3),

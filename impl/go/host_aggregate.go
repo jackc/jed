@@ -3,6 +3,7 @@ package jed
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -36,6 +37,14 @@ type HostAggregateLaneStep func(ctx *HostContext, state Value, args []Lane) (Val
 // (a NULL state gives a NULL result without a call). ctx is the call's context, as for
 // [HostAggregateStep]. A returned error fails the statement.
 type HostAggregateFinal func(ctx *HostContext, state Value) (Value, error)
+
+// HostOrderedSetFinal computes an ordered-set aggregate's result from its final state and the call's
+// direct arguments (see [NewHostOrderedSetAggregate]), one value per declared direct argument,
+// converted to the declared types and evaluated once per group. ctx is the call's context, as for
+// [HostAggregateStep]. A strict aggregate's final is not called when the state or a direct argument
+// is NULL: the result is then NULL, as PostgreSQL calls no strict final function with a NULL
+// argument. A returned error fails the statement. state and direct are valid only during the call.
+type HostOrderedSetFinal func(ctx *HostContext, state Value, direct []Value) (Value, error)
 
 // HostAggregate describes an aggregate function written in Go that SQL can call, as PostgreSQL's
 // CREATE AGGREGATE with a strict transition function declares one. Create one with
@@ -73,6 +82,14 @@ type HostAggregate struct {
 	keepsInputs bool
 	// moving is the moving-aggregate implementation (WithMoving), nil for none.
 	moving *hostMovingAgg
+	// orderedSet marks an ordered-set aggregate (NewHostOrderedSetAggregate): argTypeNames' first
+	// numDirect entries are its direct arguments, the rest its aggregated (WITHIN GROUP) ones.
+	// hypothetical marks a hypothetical-set one (Hypothetical); osFinal is its final function
+	// (WithOrderedSetFinal).
+	orderedSet   bool
+	numDirect    int
+	hypothetical bool
+	osFinal      HostOrderedSetFinal
 }
 
 // hostMovingAgg is a host aggregate's moving-aggregate implementation (PostgreSQL's MSFUNC,
@@ -99,6 +116,39 @@ func NewHostAggregate(name string, argTypes []string, stateType, resultType stri
 func NewHostLaneAggregate(name string, argTypes []string, stateType, resultType string, step HostAggregateLaneStep) *HostAggregate {
 	return &HostAggregate{name: name, argTypeNames: argTypes, stateName: stateType, resultName: resultType, laneStep: step, cost: 1}
 }
+
+// NewHostOrderedSetAggregate returns an ordered-set aggregate named name, PostgreSQL's CREATE
+// AGGREGATE name (directArgs ORDER BY aggregatedArgs): SQL calls it as name(direct…) WITHIN GROUP
+// (ORDER BY aggregated…). Each group's rows are sorted by the WITHIN GROUP keys — each key's ASC or
+// DESC, NULLS FIRST or LAST and collation — and folded into the state with step in that order (ties
+// keep the input order), the step seeing the aggregated arguments only; the direct arguments are
+// evaluated once per group and passed to the final function ([HostAggregate.WithOrderedSetFinal]).
+// The sort buffers the group's rows as an in-aggregate ORDER BY does, charged to query memory and
+// spilled with the group on a file-backed database. aggregatedArgs must be non-empty; directArgs may
+// be empty. It has [NewHostAggregate]'s defaults; it takes no moving implementation (an ordered-set
+// aggregate is never a window function), no lane step and no [HostAggregate.WithFinal].
+func NewHostOrderedSetAggregate(name string, directArgs, aggregatedArgs []string, stateType, resultType string, step HostAggregateStep) *HostAggregate {
+	args := append(append([]string(nil), directArgs...), aggregatedArgs...)
+	return &HostAggregate{
+		name: name, argTypeNames: args, stateName: stateType, resultName: resultType, step: step, cost: 1,
+		orderedSet: true, numDirect: len(directArgs),
+	}
+}
+
+// WithOrderedSetFinal sets an ordered-set aggregate's final function, which turns the final state and
+// the call's direct arguments into the result, and returns a. Without one the result is the state,
+// and the state type must be the result type.
+func (a *HostAggregate) WithOrderedSetFinal(f HostOrderedSetFinal) *HostAggregate {
+	a.osFinal = f
+	return a
+}
+
+// Hypothetical declares an ordered-set aggregate hypothetical-set, PostgreSQL's HYPOTHETICAL, and
+// returns a: its last direct arguments, as many as it has aggregated ones, must be of the aggregated
+// arguments' types, one by one (the hypothetical row). As in PostgreSQL it changes how the
+// declaration is checked, not how the aggregate runs: the hypothetical row reaches the final function
+// as its direct arguments and is not inserted into the sorted rows the step sees.
+func (a *HostAggregate) Hypothetical() *HostAggregate { a.hypothetical = true; return a }
 
 // WithInitial sets the initial state, a non-NULL value of the state type, and returns a. Without
 // one, a group's first row that passes becomes its state, so the first argument must then be of the
@@ -240,6 +290,26 @@ type hostAggEntry struct {
 	// nil on the registered entry.
 	info *hostCallInfo
 	coll *hostInputColl
+	// orderedSet marks an ordered-set aggregate: argTypes (and argRTs, gen's slots) are its direct
+	// arguments, numDirect of them, then its aggregated ones; the step folds the aggregated ones in
+	// the WITHIN GROUP order and osFinal (nil: the result is the state) takes the state and the direct
+	// arguments. hypothetical marks a hypothetical-set aggregate (a declaration only).
+	orderedSet   bool
+	numDirect    int
+	hypothetical bool
+	osFinal      HostOrderedSetFinal
+}
+
+// aggregatedTypes is the aggregate's aggregated arguments' signature types: every argument's, or an
+// ordered-set aggregate's after its direct ones.
+func (h *hostAggEntry) aggregatedTypes() []hostSigType { return h.argTypes[h.numDirect:] }
+
+// kind is the aggregate's function kind (D10): an ordered-set aggregate's, or a plain aggregate's.
+func (h *hostAggEntry) kind() funcKind {
+	if h.orderedSet {
+		return funcKindOrderedSet
+	}
+	return funcKindAggregate
 }
 
 // stateType is the aggregate's state type.
@@ -291,7 +361,7 @@ func (b *EnvironmentBuilder) RegisterAggregate(a *HostAggregate) error {
 	if err != nil {
 		return err
 	}
-	if err := b.checkNameKind("host aggregate", entry.name, funcKindAggregate); err != nil {
+	if err := b.checkNameKind("host aggregate", entry.name, entry.kind()); err != nil {
 		return err
 	}
 	for i := range b.aggregates {
@@ -317,6 +387,9 @@ func (b *EnvironmentBuilder) resolveHostAggregate(a *HostAggregate) (hostAggEntr
 	}
 	if a.volatility < VolatilityImmutable || a.volatility > VolatilityVolatile {
 		return refuse(fmt.Sprintf("unknown volatility %d", int(a.volatility)))
+	}
+	if err := b.checkOrderedSetShape(a); err != nil {
+		return hostAggEntry{}, err
 	}
 	gen, genState, err := b.resolveAggregateSignature(a)
 	if err != nil {
@@ -355,12 +428,12 @@ func (b *EnvironmentBuilder) resolveHostAggregate(a *HostAggregate) (hostAggEntr
 			laneArgs[i] = form
 		}
 	}
-	if a.final == nil && !state.equal(result) {
+	if a.final == nil && a.osFinal == nil && !state.equal(result) {
 		return refuse("without a final function the state type must be the result type")
 	}
 	strict := !a.nonStrict
-	if strict && !a.hasInitial && (len(argTypes) == 0 || !argTypes[0].equal(state)) {
-		return refuse("without an initial state a strict aggregate's first argument type must be the state type")
+	if strict && !a.hasInitial && (len(argTypes) == a.numDirect || !argTypes[a.numDirect].equal(state)) {
+		return refuse("without an initial state a strict aggregate's first " + aggregatedWord(a) + "argument type must be the state type")
 	}
 	entry := hostAggEntry{
 		name:           a.name,
@@ -379,6 +452,10 @@ func (b *EnvironmentBuilder) resolveHostAggregate(a *HostAggregate) (hostAggEntr
 		finalStrict:    strict,
 		volatility:     a.volatility,
 		keepsInputs:    a.keepsInputs,
+		orderedSet:     a.orderedSet,
+		numDirect:      a.numDirect,
+		hypothetical:   a.hypothetical,
+		osFinal:        a.osFinal,
 	}
 	if a.hasInitial {
 		if a.initial.IsNull() {
@@ -453,9 +530,16 @@ func (b *EnvironmentBuilder) resolveAggregateSignature(a *HostAggregate) (gen, g
 		slots[i] = sl
 		generic = generic || !sl.concreteScalar()
 	}
-	_, spoly := polymorphicSlotKind(a.stateName)
-	_, rpoly := polymorphicSlotKind(a.resultName)
-	if !generic && !spoly && !rpoly {
+	// A polymorphic, array or range state or result binds per call too (a container is not a
+	// signature type).
+	container := func(name string) bool {
+		if _, ok := polymorphicSlotKind(name); ok {
+			return true
+		}
+		ct, err := b.containerType(name)
+		return err == nil && ct != nil
+	}
+	if !generic && !container(a.stateName) && !container(a.resultName) {
 		return nil, nil, nil
 	}
 	rule := func(name, what string) (hostResultRule, error) {
@@ -516,12 +600,12 @@ func (b *EnvironmentBuilder) resolveGenericAggregate(a *HostAggregate, gen, genS
 	if a.moving != nil {
 		return refuse("a polymorphic aggregate has no moving implementation")
 	}
-	if a.final == nil && aggRuleName(gen.rule) != aggRuleName(genState.rule) {
+	if a.final == nil && a.osFinal == nil && aggRuleName(gen.rule) != aggRuleName(genState.rule) {
 		return refuse("without a final function the state type must be the result type")
 	}
 	strict := !a.nonStrict
-	if strict && !a.hasInitial && (len(gen.slots) == 0 || gen.slots[0].name() != aggRuleName(genState.rule)) {
-		return refuse("without an initial state a strict aggregate's first argument type must be the state type")
+	if strict && !a.hasInitial && (len(gen.slots) == a.numDirect || gen.slots[a.numDirect].name() != aggRuleName(genState.rule)) {
+		return refuse("without an initial state a strict aggregate's first " + aggregatedWord(a) + "argument type must be the state type")
 	}
 	if a.hasInitial && a.initial.IsNull() {
 		return refuse("the initial state must not be NULL")
@@ -531,7 +615,60 @@ func (b *EnvironmentBuilder) resolveGenericAggregate(a *HostAggregate, gen, genS
 		initial: a.initial, hasInitial: a.hasInitial, orderDependent: a.orderDependent, cost: a.cost,
 		componentID: a.componentID, stepStrict: strict, finalStrict: strict, volatility: a.volatility,
 		keepsInputs: a.keepsInputs, gen: gen, genState: genState,
+		orderedSet: a.orderedSet, numDirect: a.numDirect, hypothetical: a.hypothetical, osFinal: a.osFinal,
 	}, nil
+}
+
+// aggregatedWord is "aggregated " for an ordered-set aggregate (whose step takes its aggregated
+// arguments), "" otherwise, for a registration message.
+func aggregatedWord(a *HostAggregate) string {
+	if a.orderedSet {
+		return "aggregated "
+	}
+	return ""
+}
+
+// checkOrderedSetShape checks what an ordered-set or hypothetical-set declaration adds
+// (extensibility.md §4.2.11): an ordered-set aggregate takes an aggregated argument, a row step, its
+// final through WithOrderedSetFinal and no moving implementation (22023); WithOrderedSetFinal needs an
+// ordered-set aggregate (22023); only an ordered-set aggregate is hypothetical, and a hypothetical
+// one's last direct arguments match its aggregated arguments type by type (PostgreSQL's 42P13s).
+func (b *EnvironmentBuilder) checkOrderedSetShape(a *HostAggregate) error {
+	refuse := func(msg string) error {
+		return newError(InvalidParameterValue, "host aggregate "+a.name+": "+msg)
+	}
+	if !a.orderedSet {
+		if a.hypothetical {
+			return newError(InvalidFunctionDefinition, "host aggregate "+a.name+": only ordered-set aggregates can be hypothetical")
+		}
+		if a.osFinal != nil {
+			return refuse("WithOrderedSetFinal needs an ordered-set aggregate")
+		}
+		return nil
+	}
+	nagg := len(a.argTypeNames) - a.numDirect
+	switch {
+	case nagg < 1:
+		return refuse("an ordered-set aggregate takes at least one aggregated argument")
+	case a.final != nil:
+		return refuse("an ordered-set aggregate's final function is set with WithOrderedSetFinal")
+	case a.moving != nil:
+		return refuse("an ordered-set aggregate has no moving implementation")
+	case a.laneStep != nil || a.step == nil:
+		return refuse("an ordered-set aggregate takes a row step")
+	}
+	if a.hypothetical {
+		match := a.numDirect >= nagg
+		for i := 0; match && i < nagg; i++ {
+			d, derr := b.parseHostSlot(a.argTypeNames[a.numDirect-nagg+i])
+			g, gerr := b.parseHostSlot(a.argTypeNames[a.numDirect+i])
+			match = derr != nil || gerr != nil || d.name() == g.name()
+		}
+		if !match {
+			return newError(InvalidFunctionDefinition, "host aggregate "+a.name+": a hypothetical-set aggregate must have direct arguments matching its aggregated arguments")
+		}
+	}
+	return nil
 }
 
 // bindCall is a generic aggregate's per-call entry, its argument, state and result types those the
@@ -540,7 +677,15 @@ func (b *EnvironmentBuilder) resolveGenericAggregate(a *HostAggregate, gen, genS
 func (h *hostAggEntry) bindCall(reg *hostRegistry, ctys []resolvedType, result resolvedType) (*hostAggEntry, error) {
 	args := make([]callArg, len(ctys))
 	for i, t := range ctys {
-		args[i] = callArg{ty: t}
+		// Typed, so a concrete slot beside the polymorphic ones (an ordered-set aggregate's direct
+		// argument, or every slot of an aggregate whose state is an array) takes its own type.
+		src := argSource{kind: argTyped, rt: t}
+		if t.kind == rtHost {
+			src.host = t.host
+		} else {
+			src.scalar, src.scalarOK = resolvedToScalar(t)
+		}
+		args[i] = callArg{ty: t, src: src}
 	}
 	b, ok := bindGeneric(reg, h.genState, args, false)
 	if !ok {
@@ -628,7 +773,7 @@ func (b *EnvironmentBuilder) nameKind(name string) (funcKind, bool) {
 	}
 	for i := range b.aggregates {
 		if b.aggregates[i].name == name {
-			return funcKindAggregate, false
+			return b.aggregates[i].kind(), false
 		}
 	}
 	for i := range b.functions {
@@ -697,10 +842,10 @@ func checkSigValue(v Value, t hostSigType, mismatch func() error) (Value, error)
 	return readHostJSONValue(v, nil)
 }
 
-// rowArgs splits one row's operand v into the aggregate's arguments: none for name(*), the value for
-// one argument, a Row's fields for several.
+// rowArgs splits one row's operand v into the aggregate's (aggregated) arguments: none for name(*),
+// the value for one argument, a Row's fields for several.
 func (h *hostAggEntry) rowArgs(v Value) []Value {
-	switch len(h.argTypes) {
+	switch len(h.argTypes) - h.numDirect {
 	case 0:
 		return nil
 	case 1:
@@ -725,7 +870,7 @@ func (h *hostAggEntry) fold(cur Value, started bool, v Value, m *costMeter, ctx 
 			}
 		}
 	}
-	args = coerceSigRow(h.argTypes, args)
+	args = coerceSigRow(h.aggregatedTypes(), args)
 	if !started {
 		return args[0], true, true, nil
 	}
@@ -809,7 +954,7 @@ func (h *hostAggEntry) unfold(cur Value, started bool, count int64, v Value, m *
 		fresh, fstarted := h.fresh()
 		return fresh, fstarted, 0, true, nil
 	}
-	args = coerceSigRow(h.argTypes, args)
+	args = coerceSigRow(h.aggregatedTypes(), args)
 	next, err := h.callCharged(false, h.inverse, cur, args, m, ctx)
 	if err != nil {
 		return cur, started, count, false, err
@@ -848,13 +993,29 @@ func (h *hostAggEntry) callStep(ctx *HostContext, state Value, args []Value) (Va
 
 // finalize is the aggregate's result from its final state: the state without a final function; NULL
 // for a NULL state under a strict final (no call); else final(state), called under a context on
-// meter m and checked against the result type.
-func (h *hostAggEntry) finalize(state Value, m *costMeter, ctx *HostContext) (Value, error) {
-	if h.final == nil || (state.IsNull() && h.finalStrict) {
-		return state, nil
+// meter m and checked against the result type. An ordered-set aggregate's final also takes the
+// call's direct arguments, and under a strict final a NULL one gives NULL without a call
+// (PostgreSQL's finalize_aggregate).
+func (h *hostAggEntry) finalize(state Value, direct []Value, m *costMeter, ctx *HostContext) (Value, error) {
+	var out Value
+	var err error
+	if h.orderedSet {
+		if h.osFinal == nil {
+			return state, nil
+		}
+		direct = coerceSigRow(h.argTypes[:h.numDirect], direct)
+		if h.finalStrict && (state.IsNull() || slices.ContainsFunc(direct, Value.IsNull)) {
+			return NullValue(), nil
+		}
+		ctx.bindAgg(h, m)
+		out, err = h.osFinal(ctx, state, direct)
+	} else {
+		if h.final == nil || (state.IsNull() && h.finalStrict) {
+			return state, nil
+		}
+		ctx.bindAgg(h, m)
+		out, err = h.final(ctx, state)
 	}
-	ctx.bindAgg(h, m)
-	out, err := h.final(ctx, state)
 	if err == nil {
 		err = ctx.unreported()
 	}
@@ -897,6 +1058,20 @@ func (r *hostRegistry) isAggregate(name string) bool {
 	for i := range r.aggregates {
 		if r.aggregates[i].name == name {
 			return true
+		}
+	}
+	return false
+}
+
+// isOrderedSetAggregate reports whether name is a host ordered-set aggregate's (one kind per name,
+// D10, so every overload of it is one). nil-safe.
+func (r *hostRegistry) isOrderedSetAggregate(name string) bool {
+	if r == nil {
+		return false
+	}
+	for i := range r.aggregates {
+		if r.aggregates[i].name == name {
+			return r.aggregates[i].orderedSet
 		}
 	}
 	return false

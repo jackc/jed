@@ -3166,6 +3166,7 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 			}
 			local[estimatorUnitOperatorEval] = satEstimateAdd(local[estimatorUnitOperatorEval], satEstimateMul(nodes, inputRows))
 			local[estimatorUnitOperatorEval] = satEstimateAdd(local[estimatorUnitOperatorEval], satEstimateMul(estimatorOperatorNodes(agg.osaFrac), rows))
+			local[estimatorUnitOperatorEval] = satEstimateAdd(local[estimatorUnitOperatorEval], satEstimateMul(sumExprNodes(agg.direct), rows))
 		}
 		local[estimatorUnitAggregateAccumulate] = satEstimateMul(inputRows, int64(len(sp.aggSpecs)))
 		if sp.having != nil {
@@ -3185,6 +3186,7 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 				db.addExpressionListSubqueries(&plan.root, agg.order.keys, inputRows, ctx)
 			}
 			db.addExpressionSubqueries(&plan.root, agg.osaFrac, groupRows, ctx)
+			db.addExpressionListSubqueries(&plan.root, agg.direct, groupRows, ctx)
 		}
 		db.addExpressionSubqueries(&plan.root, sp.having, groupRows, ctx)
 		plan.nodes[0] = plan.root

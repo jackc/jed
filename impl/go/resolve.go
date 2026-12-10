@@ -3117,7 +3117,18 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			if e.FuncCall.WithinGroup == nil {
 				return nil, resolvedType{}, noAggOverload(e.FuncCall.Name)
 			}
-			return resolveOrderedSetAggregate(s, e.FuncCall, ag, params)
+			r, t, err := resolveOrderedSetAggregate(s, e.FuncCall, ag, params)
+			if err != nil && isUndefinedFunction(err) && hostRegistryOf(s).isOrderedSetAggregate(e.FuncCall.Name) {
+				// No built-in overload: the host ordered-set aggregates of the built-in name.
+				return resolveHostOrderedSet(s, e.FuncCall, ag, params)
+			}
+			return r, t, err
+		}
+		// A host ordered-set aggregate's name, or WITHIN GROUP on a host aggregate's name
+		// (extensibility.md §4.2.11): PostgreSQL's ordered-set call rules, OVER and a missing WITHIN
+		// GROUP included.
+		if reg := hostRegistryOf(s); reg.isOrderedSetAggregate(e.FuncCall.Name) || (e.FuncCall.WithinGroup != nil && reg.isAggregate(e.FuncCall.Name)) {
+			return resolveHostOrderedSet(s, e.FuncCall, ag, params)
 		}
 		// WITHIN GROUP on a non-ordered-set function (an ordinary aggregate or a scalar function) is
 		// 42883 — PG models it as a missing overload (`sum(numeric, numeric) does not exist`).

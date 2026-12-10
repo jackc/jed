@@ -1714,6 +1714,9 @@ func computeRelMasks(plan *selectPlan) [][]bool {
 			// and folds as NULL — a memory-vs-disk divergence (count(*) FILTER, rank() WITHIN GROUP).
 			collectTouched(plan.aggSpecs[i].filter, 0, touched)
 			collectTouched(plan.aggSpecs[i].osaFrac, 0, touched)
+			for _, e := range plan.aggSpecs[i].direct {
+				collectTouched(e, 0, touched)
+			}
 			if plan.aggSpecs[i].hypo != nil {
 				for _, k := range plan.aggSpecs[i].hypo.keys {
 					collectTouched(k, 0, touched)

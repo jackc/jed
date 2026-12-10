@@ -1407,6 +1407,11 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 								return emitter{}, ferr
 							}
 						}
+						// A host ordered-set aggregate's direct arguments, evaluated per group
+						// against the synthetic row like a percentile fraction (unmetered).
+						if inner.direct, ferr = evalDirectArgs(spec.direct, srow, env, meter); ferr != nil {
+							return emitter{}, ferr
+						}
 						v, ferr = inner.finalize(meter)
 					} else {
 						v, ferr = a.finalizeMetered(meter)
@@ -1918,6 +1923,11 @@ func (db *engine) foldUncorrelatedInSelectAt(sp *selectPlan, bound []Value, ctes
 				return err
 			}
 		}
+		for _, e := range s.direct {
+			if err := db.foldUncorrelatedInRExpr(e, bound, ctes, cost); err != nil {
+				return err
+			}
+		}
 		if h := s.hypo; h != nil {
 			for _, e := range h.args {
 				if err := db.foldUncorrelatedInRExpr(e, bound, ctes, cost); err != nil {
@@ -2146,6 +2156,11 @@ func selectPlanReferencesOuter(sp *selectPlan, depth int) bool {
 		}
 		if s.osaFrac != nil && rexprReferencesOuter(s.osaFrac, depth) {
 			return true
+		}
+		for _, e := range s.direct {
+			if rexprReferencesOuter(e, depth) {
+				return true
+			}
 		}
 		if o := s.order; o != nil {
 			for _, k := range o.keys {
@@ -2714,6 +2729,9 @@ func collectTouchedPlan(plan *queryPlan, depth int, touched []bool) {
 			collectTouched(s.operand, depth, touched)
 			collectTouched(s.filter, depth, touched)
 			collectTouched(s.osaFrac, depth, touched)
+			for _, e := range s.direct {
+				collectTouched(e, depth, touched)
+			}
 			if o := s.order; o != nil {
 				for _, k := range o.keys {
 					collectTouched(k, depth, touched)
@@ -3230,6 +3248,9 @@ func markNestedReads(sp *selectPlan, key []bool) {
 		walk(s.operand)
 		walk(s.filter)
 		walk(s.osaFrac)
+		for _, e := range s.direct {
+			walk(e)
+		}
 		if o := s.order; o != nil {
 			for _, k := range o.keys {
 				walk(k)

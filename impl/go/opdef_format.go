@@ -16,14 +16,16 @@ const (
 // catGroupMax is the highest catalog group (format v77).
 const catGroupMax = catGroupCast
 
-// aggregate entry flags.
-// The aggregate entry's flag bits (format v78).
+// The aggregate entry's flag bits (format v78; v81 bits 4-6).
 const (
 	aggHasInitCond  = 1 << 0
 	aggHasMoving    = 1 << 1 // msfunc, minvfunc, mstype, mfinalfunc follow
 	aggHasMInitCond = 1 << 2 // minitcond follows (needs aggHasMoving)
 	aggHasCombine   = 1 << 3 // combinefunc follows
-	aggFlagsKnown   = aggHasInitCond | aggHasMoving | aggHasMInitCond | aggHasCombine
+	aggOrderedSet   = 1 << 4 // an ordered-set aggregate: u16 direct_count follows, last
+	aggHypothetical = 1 << 5 // HYPOTHETICAL (needs aggOrderedSet)
+	aggFinalExtra   = 1 << 6 // FINALFUNC_EXTRA
+	aggFlagsKnown   = aggHasInitCond | aggHasMoving | aggHasMInitCond | aggHasCombine | aggOrderedSet | aggHypothetical | aggFinalExtra
 )
 
 // operEntryBody is an operator entry's body: the symbol, the left operand type ("" for a prefix
@@ -41,10 +43,11 @@ func operEntryBody(d *operDef) []byte {
 
 // aggEntryBody is an aggregate entry's body: the name, the argument count (0 for name(*)) and types,
 // the transition function's name, the state type, the final function's name ("" for none), a flags
-// byte (bit0 has_initcond, bit1 has_moving, bit2 has_minitcond, bit3 has_combinefunc) and, in this
-// order, each part its bit announces: the initial condition's text (u32 length); the moving
-// transition, inverse transition, moving state type and moving final function ("" for none); the
-// moving initial condition's text (u32 length); the combine function's name.
+// byte (bit0 has_initcond, bit1 has_moving, bit2 has_minitcond, bit3 has_combinefunc, bit4
+// ordered_set, bit5 hypothetical, bit6 finalfunc_extra) and, in this order, each part its bit
+// announces: the initial condition's text (u32 length); the moving transition, inverse transition,
+// moving state type and moving final function ("" for none); the moving initial condition's text
+// (u32 length); the combine function's name; an ordered-set aggregate's direct argument count (u16).
 func aggEntryBody(d *aggDef) []byte {
 	out := appendString(nil, d.Name)
 	out = appendU16(out, uint16(len(d.Args)))
@@ -67,6 +70,15 @@ func aggEntryBody(d *aggDef) []byte {
 	if d.CombineFunc != "" {
 		flags |= aggHasCombine
 	}
+	if d.OrderedSet {
+		flags |= aggOrderedSet
+	}
+	if d.Hypothetical {
+		flags |= aggHypothetical
+	}
+	if d.FinalExtra {
+		flags |= aggFinalExtra
+	}
 	out = append(out, flags)
 	if d.InitCond != nil {
 		out = appendU32(out, uint32(len(*d.InitCond)))
@@ -83,6 +95,9 @@ func aggEntryBody(d *aggDef) []byte {
 	}
 	if d.CombineFunc != "" {
 		out = appendString(out, d.CombineFunc)
+	}
+	if d.OrderedSet {
+		out = appendU16(out, uint16(d.NumDirect))
 	}
 	return out
 }
@@ -145,7 +160,9 @@ func decodeOperEntry(key string, body []byte) (*operDef, error) {
 
 // decodeAggEntry decodes the aggregate entry keyed key (XX001 for a body that does not decode, no
 // arguments, an empty name, transition function or state type, unknown flag bits, or a key that is
-// not the definition's).
+// not the definition's; v81: an ordered-set aggregate without an aggregated argument or with a moving
+// implementation, or a hypothetical one that is not ordered-set or whose last direct arguments are
+// not its aggregated ones' types).
 func decodeAggEntry(key string, body []byte) (*aggDef, error) {
 	pos := 0
 	d := &aggDef{}
@@ -205,6 +222,30 @@ func decodeAggEntry(key string, body []byte) (*aggDef, error) {
 		}
 		if d.CombineFunc == "" {
 			return nil, newError(DataCorrupted, "an aggregate entry has an empty combine function")
+		}
+	}
+	d.Hypothetical, d.FinalExtra = flags&aggHypothetical != 0, flags&aggFinalExtra != 0
+	if flags&aggOrderedSet != 0 {
+		nd, err := readU16(body, &pos)
+		if err != nil {
+			return nil, err
+		}
+		d.OrderedSet, d.NumDirect = true, int(nd)
+		if d.NumDirect >= len(d.Args) {
+			return nil, newError(DataCorrupted, "an ordered-set aggregate entry has no aggregated argument")
+		}
+		if flags&aggHasMoving != 0 {
+			return nil, newError(DataCorrupted, "an ordered-set aggregate entry has a moving implementation")
+		}
+	}
+	if d.Hypothetical {
+		nagg := len(d.Args) - d.NumDirect
+		ok := d.OrderedSet && d.NumDirect >= nagg
+		for i := 0; ok && i < nagg; i++ {
+			ok = d.Args[d.NumDirect-nagg+i] == d.Args[d.NumDirect+i]
+		}
+		if !ok {
+			return nil, newError(DataCorrupted, "a hypothetical-set aggregate entry's direct arguments do not match its aggregated arguments")
 		}
 	}
 	if d.Name == "" || d.SFunc == "" || d.SType == "" {

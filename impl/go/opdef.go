@@ -104,16 +104,63 @@ type aggDef struct {
 	// CombineFunc names the combine function, taking (SType, SType) and returning SType, "" for
 	// none: recorded and checked, never called (jed combines no partial states).
 	CombineFunc string
+	// OrderedSet marks an ordered-set aggregate, name(direct ORDER BY aggregated): Args' first
+	// NumDirect entries are its direct arguments, the rest its aggregated ones; SFunc takes (SType,
+	// aggregated…) and FinalFunc (SType, direct…). Hypothetical marks a hypothetical-set one.
+	OrderedSet   bool
+	NumDirect    int
+	Hypothetical bool
+	// FinalExtra is FINALFUNC_EXTRA: FinalFunc also takes the aggregated arguments (every argument
+	// of a plain aggregate), passed as NULLs — (SType, Args…).
+	FinalExtra bool
 }
 
 func (d *aggDef) key() string { return funcDefKey(d.Name, d.Args) }
 
 func (d *aggDef) display() string { return d.Name + "(" + d.argList() + ")" }
 
-// argList spells the argument types, "*" for an aggregate of none.
+// kind is the aggregate's function kind (D10).
+func (d *aggDef) kind() funcKind {
+	if d.OrderedSet {
+		return funcKindOrderedSet
+	}
+	return funcKindAggregate
+}
+
+// finalArgs is what the final function takes: the state, then the direct arguments of an ordered-set
+// aggregate, or with FINALFUNC_EXTRA every argument.
+func (d *aggDef) finalArgs(state defType, args []defType) []defType {
+	out := []defType{state}
+	if d.FinalExtra {
+		return append(out, args...)
+	}
+	if d.OrderedSet {
+		return append(out, args[:d.NumDirect]...)
+	}
+	return out
+}
+
+// finalExtras is how many NULLs follow the state and the direct arguments in a call of the final
+// function (FINALFUNC_EXTRA's aggregated arguments).
+func (d *aggDef) finalExtras() int {
+	if !d.FinalExtra {
+		return 0
+	}
+	return len(d.Args) - d.NumDirect
+}
+
+// argList spells the argument types, "*" for an aggregate of none, and an ordered-set aggregate's as
+// PostgreSQL does: "direct ORDER BY aggregated", or "ORDER BY aggregated" without direct ones.
 func (d *aggDef) argList() string {
 	if len(d.Args) == 0 {
 		return "*"
+	}
+	if d.OrderedSet {
+		agg := "ORDER BY " + strings.Join(d.Args[d.NumDirect:], ", ")
+		if d.NumDirect == 0 {
+			return agg
+		}
+		return strings.Join(d.Args[:d.NumDirect], ", ") + " " + agg
 	}
 	return strings.Join(d.Args, ", ")
 }
@@ -126,6 +173,9 @@ func (d *aggDef) createStatement() string {
 	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 	if d.FinalFunc != "" {
 		b.WriteString(", FINALFUNC = " + d.FinalFunc)
+	}
+	if d.FinalExtra {
+		b.WriteString(", FINALFUNC_EXTRA")
 	}
 	if d.CombineFunc != "" {
 		b.WriteString(", COMBINEFUNC = " + d.CombineFunc)
@@ -141,6 +191,9 @@ func (d *aggDef) createStatement() string {
 		if d.MInitCond != nil {
 			b.WriteString(", MINITCOND = " + quote(*d.MInitCond))
 		}
+	}
+	if d.Hypothetical {
+		b.WriteString(", HYPOTHETICAL")
 	}
 	b.WriteString(")")
 	return b.String()
@@ -725,7 +778,7 @@ func (s *snapshot) bindAggImpl(r *hostRegistry, d *aggDef, args []defType, sfunc
 		return hostAggEntry{}, false
 	}
 	step := func(name string) (*hostFuncEntry, func(*HostContext, []Value) (Value, error), bool) {
-		f, ok := s.defFunction(r, name, append([]defType{state}, args...))
+		f, ok := s.defFunction(r, name, append([]defType{state}, args[d.NumDirect:]...))
 		if !ok {
 			return nil, nil, false
 		}
@@ -749,7 +802,7 @@ func (s *snapshot) bindAggImpl(r *hostRegistry, d *aggDef, args []defType, sfunc
 	e := hostAggEntry{
 		name: d.Name, state: sigOrNone(state), result: sigOrNone(state), cost: aggFunctionCost(sfn), def: d,
 		step: wrap(call), stepStrict: sfn.strict, finalStrict: true, volatility: sfn.volatility,
-		keepsInputs: sfn.keepsInputs,
+		keepsInputs: sfn.keepsInputs, orderedSet: d.OrderedSet, numDirect: d.NumDirect, hypothetical: d.Hypothetical,
 	}
 	if inv != "" {
 		ifn, icall, ok := step(inv)
@@ -768,7 +821,11 @@ func (s *snapshot) bindAggImpl(r *hostRegistry, d *aggDef, args []defType, sfunc
 	}
 	resultRT := state.rt()
 	if final != "" {
-		ff, ok := s.defFunction(r, final, []defType{state})
+		finalArgs := []defType{state}
+		if inv == "" {
+			finalArgs = d.finalArgs(state, args) // a moving final takes the state only
+		}
+		ff, ok := s.defFunction(r, final, finalArgs)
 		if !ok {
 			return hostAggEntry{}, false
 		}
@@ -783,7 +840,11 @@ func (s *snapshot) bindAggImpl(r *hostRegistry, d *aggDef, args []defType, sfunc
 			e.result = sig
 		}
 		resultRT = rt
-		e.final = func(ctx *HostContext, st Value) (Value, error) { return fcall(ctx, []Value{st}) }
+		extras := 0
+		if inv == "" {
+			extras = d.finalExtras()
+		}
+		e.final, e.osFinal = sqlFinal(d.OrderedSet, extras, fcall)
 		e.finalStrict = ffn.strict
 		e.volatility = max(e.volatility, ffn.volatility)
 	}
@@ -819,7 +880,7 @@ func (s *snapshot) bindGenericAggregate(r *hostRegistry, d *aggDef, args []defTy
 	if !ok {
 		return hostAggEntry{}, false
 	}
-	sf, ok := s.defFunction(r, d.SFunc, append([]defType{state}, args...))
+	sf, ok := s.defFunction(r, d.SFunc, append([]defType{state}, args[d.NumDirect:]...))
 	if !ok {
 		return hostAggEntry{}, false
 	}
@@ -829,7 +890,7 @@ func (s *snapshot) bindGenericAggregate(r *hostRegistry, d *aggDef, args []defTy
 	}
 	resRule, ff, finalStrict, vol := stRule, -1, true, sfn.volatility
 	if d.FinalFunc != "" {
-		if ff, ok = s.defFunction(r, d.FinalFunc, []defType{state}); !ok {
+		if ff, ok = s.defFunction(r, d.FinalFunc, d.finalArgs(state, args)); !ok {
 			return hostAggEntry{}, false
 		}
 		ffn := r.function(ff)
@@ -856,20 +917,28 @@ func (s *snapshot) bindGenericAggregate(r *hostRegistry, d *aggDef, args []defTy
 		name: d.Name, argTypes: argTypes, state: noSig, result: noSig, cost: aggFunctionCost(sfn), def: d,
 		stepStrict: sfn.strict, finalStrict: finalStrict, volatility: vol, keepsInputs: sfn.keepsInputs,
 		hasInitial: d.InitCond != nil, combine: d.CombineFunc,
+		orderedSet: d.OrderedSet, numDirect: d.NumDirect, hypothetical: d.Hypothetical,
 		gen:      &hostFuncEntry{name: d.Name, argTypes: argTypes, result: noSig, slots: slots, rule: resRule},
 		genState: &hostFuncEntry{name: d.Name, argTypes: argTypes, result: noSig, slots: slots, rule: stRule},
 	}
 	env := s.env
 	e.sqlBind = func(c *hostAggEntry, ctys []resolvedType, st, result resolvedType) error {
-		call := aggFunctionCall(env, r, sf, false, append([]resolvedType{st}, ctys...), st)
+		call := aggFunctionCall(env, r, sf, false, append([]resolvedType{st}, ctys[d.NumDirect:]...), st)
 		c.step = func(ctx *HostContext, state Value, a []Value) (Value, error) {
 			vals := make([]Value, 0, 1+len(a))
 			vals = append(vals, state)
 			return call(ctx, append(vals, a...))
 		}
 		if ff >= 0 {
-			fcall := aggFunctionCall(env, r, ff, true, []resolvedType{st}, result)
-			c.final = func(ctx *HostContext, state Value) (Value, error) { return fcall(ctx, []Value{state}) }
+			fargs := []resolvedType{st}
+			switch {
+			case d.FinalExtra:
+				fargs = append(fargs, ctys...)
+			case d.OrderedSet:
+				fargs = append(fargs, ctys[:d.NumDirect]...)
+			}
+			fcall := aggFunctionCall(env, r, ff, true, fargs, result)
+			c.final, c.osFinal = sqlFinal(d.OrderedSet, d.finalExtras(), fcall)
 		}
 		if d.InitCond != nil {
 			// PostgreSQL reads a polymorphic state's initial condition at run time, as the bound type.
@@ -882,6 +951,24 @@ func (s *snapshot) bindGenericAggregate(r *hostRegistry, d *aggDef, args []defTy
 		return nil
 	}
 	return e, true
+}
+
+// sqlFinal adapts a definition's final function call to an aggregate entry's final: final(state) for a
+// plain aggregate, or an ordered-set one's final(state, direct…); extras NULLs follow
+// (FINALFUNC_EXTRA's aggregated arguments, PostgreSQL passes them as NULLs).
+func sqlFinal(orderedSet bool, extras int, fcall func(*HostContext, []Value) (Value, error)) (func(*HostContext, Value) (Value, error), HostOrderedSetFinal) {
+	vals := func(st Value, direct []Value) []Value {
+		out := make([]Value, 0, 1+len(direct)+extras)
+		out = append(append(out, st), direct...)
+		for range extras {
+			out = append(out, NullValue())
+		}
+		return out
+	}
+	if orderedSet {
+		return nil, func(ctx *HostContext, st Value, direct []Value) (Value, error) { return fcall(ctx, vals(st, direct)) }
+	}
+	return func(ctx *HostContext, st Value) (Value, error) { return fcall(ctx, vals(st, nil)) }, nil
 }
 
 // parseResolvedText reads text as a value of type t (an initial condition read at a call): a scalar,

@@ -64,6 +64,13 @@ type createAggregate struct {
 	MSType                       *funcParamDecl
 	MInitCond                    *string
 	CombineFunc                  string
+	// OrderedSet is an ordered-set aggregate's argument list, name(direct ORDER BY aggregated): Args'
+	// first NumDirect entries are its direct arguments. Hypothetical is HYPOTHETICAL, FinalExtra
+	// FINALFUNC_EXTRA (the final function also takes the aggregated arguments, as NULLs).
+	OrderedSet   bool
+	NumDirect    int
+	Hypothetical bool
+	FinalExtra   bool
 }
 
 // dropAggregate is DROP AGGREGATE.
@@ -335,8 +342,97 @@ func (p *parser) parseDropOperator() (*dropOperator, error) {
 	return do, p.expectEnd()
 }
 
-// parseCreateAggregate parses CREATE AGGREGATE. OR REPLACE, the old syntax (BASETYPE), `*`, an
-// ordered-set argument list and VARIADIC are 0A000.
+// parseAggregateArgs parses an aggregate's argument list after its `(`, up to the `)` (not consumed):
+// [args] [ORDER BY args], PostgreSQL's aggr_args. It returns the arguments and, for an ordered-set
+// list, how many precede ORDER BY (-1 for a plain list). VARIADIC is 0A000.
+func (p *parser) parseAggregateArgs() ([]funcParamDecl, int, error) {
+	// ORDER BY at the list's own depth (a type's own parentheses do not count) splits it. Parse the
+	// direct part over the tokens before it, ended by a `)`, so a type is never read as a name
+	// followed by ORDER.
+	orderAt := -1
+	for i, depth := p.pos, 0; i+1 < len(p.tokens) && depth >= 0; i++ {
+		switch t := p.tokens[i]; {
+		case t.Kind == tokLParen:
+			depth++
+		case t.Kind == tokRParen:
+			depth--
+		case depth == 0 && t.Kind == tokWord && t.Word == "order" && p.tokens[i+1].Kind == tokWord && p.tokens[i+1].Word == "by":
+			orderAt = i
+		}
+		if orderAt >= 0 {
+			break
+		}
+	}
+	list := func() ([]funcParamDecl, error) {
+		var out []funcParamDecl
+		if p.peek().Kind == tokRParen {
+			return nil, nil
+		}
+		for {
+			d, err := p.parseFuncParam(false)
+			if err != nil {
+				return nil, err
+			}
+			if d.Variadic {
+				return nil, newError(FeatureNotSupported, "a VARIADIC aggregate is not supported")
+			}
+			out = append(out, d)
+			if p.peek().Kind != tokComma {
+				return out, nil
+			}
+			p.advance()
+		}
+	}
+	if orderAt < 0 {
+		args, err := list()
+		return args, -1, err
+	}
+	saved := p.tokens
+	p.tokens = append(saved[:orderAt:orderAt], token{Kind: tokRParen}, token{Kind: tokEof})
+	direct, err := list()
+	at := p.pos
+	p.tokens = saved
+	if err != nil {
+		return nil, 0, err
+	}
+	if at != orderAt {
+		return nil, 0, newError(SyntaxError, fmt.Sprintf("syntax error at or near %q", renderToken(saved[at])))
+	}
+	p.pos = orderAt + 2 // ORDER BY
+	aggregated, err := list()
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(aggregated) == 0 {
+		return nil, 0, newError(SyntaxError, fmt.Sprintf("syntax error at or near %q", renderToken(p.peek())))
+	}
+	return append(direct, aggregated...), len(direct), nil
+}
+
+// parseDefBool parses a Boolean attribute's optional value (PostgreSQL's defGetBoolean): none is
+// true; else true/false/on/off or 1/0.
+func (p *parser) parseDefBool(name string, has bool) (bool, error) {
+	if !has {
+		return true, nil
+	}
+	t := p.peek()
+	p.advance()
+	switch {
+	case t.Kind == tokInt && (t.Word == "1" || t.Word == "0"):
+		return t.Word == "1", nil
+	case isIdentKind(t.Kind) || t.Kind == tokStr:
+		switch toLowerASCII(t.Word) {
+		case "true", "on":
+			return true, nil
+		case "false", "off":
+			return false, nil
+		}
+	}
+	return false, newError(SyntaxError, name+" requires a Boolean value")
+}
+
+// parseCreateAggregate parses CREATE AGGREGATE. OR REPLACE, the old syntax (BASETYPE) and VARIADIC
+// are 0A000.
 func (p *parser) parseCreateAggregate() (*createAggregate, error) {
 	p.advance() // CREATE
 	if p.peekKeyword() == "or" {
@@ -358,34 +454,12 @@ func (p *parser) parseCreateAggregate() (*createAggregate, error) {
 	if p.peek().Kind == tokStar {
 		p.advance()
 		ca.Star = true
-	}
-	// An ordered-set aggregate's argument list has ORDER BY at its own depth (a type's own
-	// parentheses do not count); refuse it before parsing parameters, which would read ORDER as a name.
-	for i, depth := p.pos, 0; i < len(p.tokens) && depth >= 0; i++ {
-		switch t := p.tokens[i]; {
-		case t.Kind == tokLParen:
-			depth++
-		case t.Kind == tokRParen:
-			depth--
-		case depth == 0 && t.Kind == tokWord && t.Word == "order":
-			return nil, newError(FeatureNotSupported, "an ordered-set aggregate is not supported")
+	} else {
+		args, nd, err := p.parseAggregateArgs()
+		if err != nil {
+			return nil, err
 		}
-	}
-	if p.peek().Kind != tokRParen && !ca.Star {
-		for {
-			d, err := p.parseFuncParam(false)
-			if err != nil {
-				return nil, err
-			}
-			if d.Variadic {
-				return nil, newError(FeatureNotSupported, "a VARIADIC aggregate is not supported")
-			}
-			ca.Args = append(ca.Args, d)
-			if p.peek().Kind != tokComma {
-				break
-			}
-			p.advance()
-		}
+		ca.Args, ca.OrderedSet, ca.NumDirect = args, nd >= 0, max(nd, 0)
 	}
 	if err := p.expect(tokRParen); err != nil {
 		return nil, err
@@ -462,9 +536,19 @@ func (p *parser) parseCreateAggregate() (*createAggregate, error) {
 				return nil, err
 			}
 			ca.MSType = &d
+		case "hypothetical", "finalfunc_extra":
+			v, err := p.parseDefBool(name, has)
+			if err != nil {
+				return nil, err
+			}
+			if name == "hypothetical" {
+				ca.Hypothetical = v
+			} else {
+				ca.FinalExtra = v
+			}
 		case "serialfunc", "deserialfunc", "msspace",
 			"mfinalfunc_extra", "mfinalfunc_modify", "sortop", "parallel",
-			"hypothetical", "finalfunc_extra", "finalfunc_modify", "sspace", "basetype":
+			"finalfunc_modify", "sspace", "basetype":
 			return nil, newError(FeatureNotSupported, "CREATE AGGREGATE ... "+strings.ToUpper(name)+" is not supported")
 		default:
 			return nil, newError(SyntaxError, fmt.Sprintf("aggregate attribute %q not recognized", name))
@@ -534,8 +618,14 @@ func (p *parser) parseDropAggregate() (*dropAggregate, error) {
 			p.advance()
 			continue
 		}
-		args, err := p.parseFuncParams(false)
+		// name(args), name(direct ORDER BY aggregated) or name(ORDER BY args): the identity is every
+		// argument, in order (PostgreSQL).
+		p.advance() // (
+		args, _, err := p.parseAggregateArgs()
 		if err != nil {
+			return nil, err
+		}
+		if err := p.expect(tokRParen); err != nil {
 			return nil, err
 		}
 		da.Aggs = append(da.Aggs, funcRef{Name: name, HasArgs: true, Args: args})

@@ -554,6 +554,11 @@ func (db *engine) finalizeSpilledAcc(a *acc, spec aggSpec, srow storedRow, colle
 				return NullValue(), err
 			}
 		}
+		// A host ordered-set aggregate's direct arguments, evaluated per group against the synthetic
+		// row like a percentile fraction (unmetered), after the fold as in memory.
+		if inner.direct, err = evalDirectArgs(spec.direct, srow, env, m); err != nil {
+			return NullValue(), err
+		}
 		return db.finalizeSpilledAcc(inner, spec, srow, folded, 0, env, m)
 	}
 	if spec.hypo != nil {

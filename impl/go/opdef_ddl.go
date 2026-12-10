@@ -261,8 +261,14 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 	if err := checkReservedName("function", ca.Name); err != nil {
 		return err
 	}
-	// One kind per name (D10): a built-in or preloaded name of another kind, or a function.
-	if k := builtinFuncKind(ca.Name); k != funcKindNone && k != funcKindAggregate {
+	// One kind per name (D10): a built-in or preloaded name of another kind, a function, or an
+	// aggregate of the other kind (an ordered-set one beside a plain one, or the reverse — PostgreSQL
+	// lets both overload a name).
+	kind := funcKindAggregate
+	if ca.OrderedSet {
+		kind = funcKindOrderedSet
+	}
+	if k := builtinFuncKind(ca.Name); k != funcKindNone && k != kind {
 		return newError(DuplicateFunction, "aggregate "+ca.Name+": a built-in "+k.describe()+" has this name")
 	}
 	reg := db.hostRegistry()
@@ -270,6 +276,23 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 		if reg.functions[i].name == ca.Name {
 			return newError(DuplicateFunction, "aggregate "+ca.Name+": a function has this name")
 		}
+	}
+	for i := range reg.aggregates {
+		if a := &reg.aggregates[i]; a.name == ca.Name && a.kind() != kind {
+			return newError(DuplicateFunction, "aggregate "+ca.Name+": an "+a.kind().describe()+" has this name")
+		}
+	}
+	for _, a := range db.readSnap().aggregates {
+		if a.Name == ca.Name && a.OrderedSet != ca.OrderedSet {
+			return newError(DuplicateFunction, "aggregate "+ca.Name+": an "+a.kind().describe()+" has this name")
+		}
+	}
+	if ca.Hypothetical && !ca.OrderedSet {
+		return newError(InvalidFunctionDefinition, "only ordered-set aggregates can be hypothetical")
+	}
+	if ca.OrderedSet && (ca.MSType != nil || ca.MSFunc != "" || ca.MInvFunc != "" || ca.MFinalFunc != "" || ca.MInitCond != nil) {
+		// PostgreSQL records and never uses one (an ordered-set aggregate is never a window function).
+		return newError(FeatureNotSupported, "an ordered-set aggregate's moving-aggregate implementation is not supported")
 	}
 	if ca.SType == nil {
 		return newError(InvalidFunctionDefinition, "aggregate stype must be specified")
@@ -303,6 +326,7 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 	d := &aggDef{
 		Name: ca.Name, SFunc: ca.SFunc, FinalFunc: ca.FinalFunc, InitCond: ca.InitCond,
 		MSFunc: ca.MSFunc, MInvFunc: ca.MInvFunc, MFinalFunc: ca.MFinalFunc, MInitCond: ca.MInitCond, CombineFunc: ca.CombineFunc,
+		OrderedSet: ca.OrderedSet, NumDirect: ca.NumDirect, Hypothetical: ca.Hypothetical, FinalExtra: ca.FinalExtra,
 	}
 	args := make([]defType, len(ca.Args))
 	for i, a := range ca.Args {
@@ -312,6 +336,18 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 		}
 		d.Args = append(d.Args, t.sp)
 		args[i] = t
+	}
+	if ca.Hypothetical {
+		// The hypothetical row: the last direct arguments, one per aggregated argument, of its types
+		// (PostgreSQL's AggregateCreate).
+		nagg := len(args) - d.NumDirect
+		match := d.NumDirect >= nagg
+		for i := 0; match && i < nagg; i++ {
+			match = sameDefType(args[d.NumDirect-nagg+i], args[d.NumDirect+i])
+		}
+		if !match {
+			return newError(InvalidFunctionDefinition, "a hypothetical-set aggregate must have direct arguments matching its aggregated arguments")
+		}
 	}
 	state, err := snap.declaredAggType(*ca.SType)
 	if err != nil {
@@ -340,9 +376,10 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 	if poly && ca.MSType != nil {
 		return newError(FeatureNotSupported, "a polymorphic aggregate has no moving-aggregate implementation")
 	}
-	// transition looks a transition function up over (st, args…): it must return st and be usable.
+	// transition looks a transition function up over (st, args…) — an ordered-set aggregate's
+	// aggregated arguments only: it must return st and be usable.
 	transition := func(name string, st defType, what string) (*hostFuncEntry, error) {
-		stepArgs := append([]defType{st}, args...)
+		stepArgs := append([]defType{st}, args[d.NumDirect:]...)
 		f, ok := snap.defFunction(reg, name, stepArgs)
 		if !ok {
 			return nil, newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", name, defTypesDisplay(stepArgs)))
@@ -356,10 +393,12 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 		}
 		return fn, nil
 	}
-	// A strict transition without an initial state adopts the first argument as the state, so the
-	// state must be of its type (PostgreSQL's 42P13).
+	// A strict transition without an initial state adopts the first (aggregated) argument as the
+	// state, so the state must be of its type (PostgreSQL's 42P13). PostgreSQL checks the first
+	// argument of all, a direct one for an ordered-set aggregate; jed checks that one and the first
+	// aggregated one, which is the value adopted.
 	omitted := func(fn *hostFuncEntry, st defType, init *string) error {
-		if fn.strict && init == nil && (len(args) == 0 || !sameDefType(args[0], st)) {
+		if fn.strict && init == nil && (len(args) == d.NumDirect || !sameDefType(args[0], st) || !sameDefType(args[d.NumDirect], st)) {
 			return newError(InvalidFunctionDefinition, "must not omit initial value when transition function is strict and transition type is not compatible with input type")
 		}
 		return nil
@@ -374,12 +413,17 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 	// The plain implementation's result: the final function's, or the state.
 	result, resultSp := state.rt(), state.sp
 	if ca.FinalFunc != "" {
-		ff, ok := snap.defFunction(reg, ca.FinalFunc, []defType{state})
+		finalArgs := d.finalArgs(state, args)
+		ff, ok := snap.defFunction(reg, ca.FinalFunc, finalArgs)
 		if !ok {
-			return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", ca.FinalFunc, state.sp))
+			return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", ca.FinalFunc, defTypesDisplay(finalArgs)))
 		}
 		if why := aggFunctionUsable(reg.function(ff)); why != "" {
 			return newError(FeatureNotSupported, fmt.Sprintf("function %s cannot be an aggregate's final function: %s", ca.FinalFunc, why))
+		}
+		if ca.FinalExtra && reg.function(ff).strict {
+			// The extra arguments are NULLs, which a strict function would never see.
+			return newError(InvalidFunctionDefinition, "final function with extra arguments must not be declared STRICT")
 		}
 		result, resultSp = snap.functionResult(reg.function(ff))
 		if rt, ok := snap.aggTypeOf(snap.functionResultSpelling(reg.function(ff))); ok {

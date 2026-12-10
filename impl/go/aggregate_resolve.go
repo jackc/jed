@@ -307,6 +307,9 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 	genOf := func(id int) *hostFuncEntry { return reg.aggregate(id).gen }
 	var call *genericCall
 	id, ok := hostExactSigMatch(sigOf, ids, tys)
+	if ok && reg.aggregate(id).gen != nil {
+		ok = false // a generic entry (a container state or result) binds through the coercion pass
+	}
 	if !ok {
 		// A database aggregate over a database type, an array or a range matches its arguments'
 		// types exactly (builtin-registration.md D12b).
@@ -338,6 +341,13 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 	// The call's own entry: a generic aggregate's types as the call bound them, and the call's types
 	// and input collation for its context (HostContext.ArgType, Collation).
 	h := reg.aggregate(id)
+	// PostgreSQL's checks once the undivided argument list has chosen an aggregate (parse_func.c).
+	if h.orderedSet && fc.WithinGroup == nil {
+		return nil, nil, resolvedType{}, nil, newError(WrongObjectType, "WITHIN GROUP is required for ordered-set aggregate "+name)
+	}
+	if !h.orderedSet && fc.WithinGroup != nil {
+		return nil, nil, resolvedType{}, nil, newError(WrongObjectType, name+" is not an ordered-set aggregate, so it cannot have WITHIN GROUP")
+	}
 	if h.gen != nil {
 		if call == nil {
 			return nil, nil, resolvedType{}, nil, noAggOverload(name)
@@ -386,6 +396,109 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 		operand = &rExpr{kind: reRow, sargs: rargs}
 	}
 	return operand, rargs, h.resultType(), h, nil
+}
+
+// resolveHostOrderedSet resolves a call of a host ordered-set aggregate, or a WITHIN GROUP call of a
+// host aggregate's name (extensibility.md §4.2.11), by PostgreSQL's rules (parse_func.c): the call
+// resolves on its direct arguments followed by its WITHIN GROUP keys, as one argument list, against
+// the aggregates of the name; the chosen one decides the rest. An ordered-set aggregate called without
+// WITHIN GROUP is 42809, and a plain one called with it is 42809 (a list that matches nothing is
+// 42883 either way); a direct-argument count other than the declaration's is 42883; OVER is 0A000;
+// DISTINCT is 42601. The direct arguments resolve in the grouped context — evaluated once per group,
+// so a non-grouped column in one is 42803 and so is an aggregate — and the keys per input row; the
+// call folds as an in-aggregate ORDER BY does, its order keys and operand both the aggregated
+// arguments as the call converted them, sorted by each key's direction, NULL placement and collation.
+func resolveHostOrderedSet(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	name := fc.Name
+	sub := &aggCtx{collecting: false}
+	if fc.WithinGroup == nil {
+		// An ordered-set aggregate's name without WITHIN GROUP: 42809 when the arguments match one
+		// (resolveHostAggregate), else 42883.
+		if _, _, _, _, err := resolveHostAggregate(s, fc, sub, params, nil, nil); err != nil {
+			return nil, resolvedType{}, err
+		}
+		return nil, resolvedType{}, newError(WrongObjectType, "WITHIN GROUP is required for ordered-set aggregate "+name)
+	}
+	if fc.Distinct {
+		return nil, resolvedType{}, newError(SyntaxError, "cannot use DISTINCT with WITHIN GROUP")
+	}
+	nd := len(fc.Args)
+	if fc.Star {
+		nd = 0 // name(*) WITHIN GROUP (…): no direct argument, as PostgreSQL reads it
+	}
+	args := make([]*exprNode, 0, nd+len(fc.WithinGroup))
+	rargs := make([]*rExpr, 0, nd+len(fc.WithinGroup))
+	tys := make([]resolvedType, 0, nd+len(fc.WithinGroup))
+	reg := hostRegistryOf(s)
+	for _, a := range fc.Args[:nd] {
+		// A direct argument is evaluated once per group, before the fold: an aggregate or a window
+		// function inside one is 42803 (PostgreSQL), and it resolves in the grouped context.
+		if exprHasAggregate(*a, reg) {
+			return nil, resolvedType{}, newError(GroupingError, "aggregate function calls cannot be nested")
+		}
+		if exprHasWindow(*a) {
+			return nil, resolvedType{}, newError(GroupingError, "aggregate function calls cannot contain window function calls")
+		}
+		r, t, err := resolveArg(s, *a, nil, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		args, rargs, tys = append(args, a), append(rargs, r), append(tys, t)
+	}
+	sorts := make([]keySort, len(fc.WithinGroup))
+	for i := range fc.WithinGroup {
+		key := &fc.WithinGroup[i]
+		if key.Expr != nil && exprHasWindow(*key.Expr) {
+			return nil, resolvedType{}, newError(GroupingError, "aggregate function calls cannot contain window function calls")
+		}
+		knode, ktype, ks, err := resolveAggSortKey(s, key, params)
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		kexpr := aggSortKeyExpr(key)
+		args, rargs, tys, sorts[i] = append(args, &kexpr), append(rargs, knode), append(tys, ktype), ks
+	}
+	call := *fc
+	call.Args, call.Star = args, false
+	if fc.ArgNames != nil {
+		call.ArgNames = append(append([]*string(nil), fc.ArgNames[:nd]...), make([]*string, len(fc.WithinGroup))...)
+	}
+	_, argNodes, result, host, err := resolveHostAggregate(s, &call, sub, params, rargs, tys)
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	if host.numDirect != nd {
+		// PostgreSQL's check after resolving the undivided list: the division must be the declared one.
+		return nil, resolvedType{}, noAggOverload(name)
+	}
+	if fc.Over != nil || fc.OverName != "" {
+		return nil, resolvedType{}, newError(FeatureNotSupported, "OVER is not supported for ordered-set aggregate "+name)
+	}
+	if !ag.collecting {
+		return nil, resolvedType{}, newError(GroupingError, "aggregate functions are not allowed here")
+	}
+	aggregated := argNodes[nd:]
+	order := &aggOrder{keys: aggregated, sorts: sorts}
+	for i, t := range host.argResolved()[nd:] {
+		if !t.equatable() {
+			return nil, resolvedType{}, newError(UndefinedFunction, "could not identify an ordering operator for type "+rtName(t)).
+				hinted(hintNoOrderingOperator)
+		}
+		if !t.collatable() {
+			order.sorts[i].collation = nil
+		}
+	}
+	operand := aggregated[0]
+	if len(aggregated) > 1 {
+		operand = &rExpr{kind: reRow, sargs: aggregated}
+	}
+	filter, err := resolveAggFilter(s, fc.Filter, params)
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	slot := len(ag.groupKeys) + len(ag.specs)
+	ag.specs = append(ag.specs, aggSpec{plan: planHostAgg, operand: operand, filter: filter, order: order, host: host, direct: argNodes[:nd]})
+	return &rExpr{kind: reColumn, index: slot}, result, nil
 }
 
 // rejectJSONDistinct: DISTINCT de-duplicates an aggregate's argument by equality, and json has none
