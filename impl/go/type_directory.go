@@ -93,7 +93,8 @@ func preloadedFlags(row scalarLayoutRow) uint8 {
 // ---- typmod packings of the preloaded types (§13.8 item 5) --------------------------------------
 
 // The preloaded types that take a typmod pack it into the reference's i32 and back. Each entry carries
-// its own pair (hostTypeEntry.packTypmod, unpackTypmod); an entry without one takes no typmod.
+// its own pair (hostTypeEntry.packTypmod, unpackTypmod), from its type codec's typmod
+// (spec/functions/kernels.toml [[codec]], engine_codec.go); an entry without one takes no typmod.
 
 // packLengthTypmod is text's, varchar's and bpchar's: the length n.
 func packLengthTypmod(tm typmod) int32 {
@@ -182,17 +183,6 @@ func unpackIntervalTypmod(v int32) (typmod, bool) {
 		p = uint8(prec)
 	}
 	return typmod{Temporal: &temporalTypmod{Fields: uint8(fields), Precision: p}}, true
-}
-
-func init() {
-	for _, e := range []*hostTypeEntry{textHostType, bpcharHostType} {
-		e.packTypmod, e.unpackTypmod = packLengthTypmod, unpackLengthTypmod
-	}
-	decimalHostType.packTypmod, decimalHostType.unpackTypmod = packDecimalTypmod, unpackDecimalTypmod
-	for _, e := range []*hostTypeEntry{timestampHostType, timestamptzHostType, timeHostType} {
-		e.packTypmod, e.unpackTypmod = packPrecisionTypmod, unpackPrecisionTypmod
-	}
-	intervalHostType.packTypmod, intervalHostType.unpackTypmod = packIntervalTypmod, unpackIntervalTypmod
 }
 
 // typmodOf is the reference typmod of a preloaded type's use declared with tm: −1 for a type that

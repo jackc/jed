@@ -564,3 +564,40 @@ var engineKernelRows = [...]engineKernelRow{
 		keepsInputs:       false,
 	},
 }
+
+// engineCodecRow is one type codec (kernels.toml [[codec]]): its name, the built-in type it is
+// the codec of, that type's layout class and bytes(n) width, its typmod packing ("none",
+// "length", "decimal", "precision", "interval"), whether its input reads the session time zone,
+// and whether a host type may name it.
+type engineCodecRow struct {
+	name         string
+	builtin      string
+	class        layoutClass
+	param        uint8
+	typmod       string
+	sessionInput bool
+	host         bool
+}
+
+// engineCodecRows is every type codec, in kernels.toml order.
+var engineCodecRows = [...]engineCodecRow{
+	{name: "int16_io", builtin: "i16", class: layoutInt16, param: 0, typmod: "none", sessionInput: false, host: true},
+	{name: "int32_io", builtin: "i32", class: layoutInt32, param: 0, typmod: "none", sessionInput: false, host: true},
+	{name: "int64_io", builtin: "i64", class: layoutInt64, param: 0, typmod: "none", sessionInput: false, host: true},
+	{name: "bool_io", builtin: "boolean", class: layoutBool, param: 0, typmod: "none", sessionInput: false, host: true},
+	{name: "text_io", builtin: "text", class: layoutVarbytes, param: 0, typmod: "length", sessionInput: false, host: false},
+	{name: "bpchar_io", builtin: "bpchar", class: layoutVarbytes, param: 0, typmod: "length", sessionInput: false, host: false},
+	{name: "decimal_io", builtin: "decimal", class: layoutDecimal, param: 0, typmod: "decimal", sessionInput: false, host: false},
+	{name: "bytea_io", builtin: "bytea", class: layoutVarbytes, param: 0, typmod: "none", sessionInput: false, host: true},
+	{name: "uuid_io", builtin: "uuid", class: layoutBytes, param: 16, typmod: "none", sessionInput: false, host: true},
+	{name: "timestamp_io", builtin: "timestamp", class: layoutInt64, param: 0, typmod: "precision", sessionInput: false, host: false},
+	{name: "timestamptz_io", builtin: "timestamptz", class: layoutInt64, param: 0, typmod: "precision", sessionInput: true, host: false},
+	{name: "interval_io", builtin: "interval", class: layoutInterval, param: 0, typmod: "interval", sessionInput: false, host: false},
+	{name: "float32_io", builtin: "f32", class: layoutFloat32, param: 0, typmod: "none", sessionInput: false, host: false},
+	{name: "float64_io", builtin: "f64", class: layoutFloat64, param: 0, typmod: "none", sessionInput: false, host: false},
+	{name: "date_io", builtin: "date", class: layoutInt32, param: 0, typmod: "none", sessionInput: false, host: true},
+	{name: "time_io", builtin: "time", class: layoutInt64, param: 0, typmod: "precision", sessionInput: false, host: false},
+	{name: "json_io", builtin: "json", class: layoutVarbytes, param: 0, typmod: "none", sessionInput: false, host: false},
+	{name: "jsonb_io", builtin: "jsonb", class: layoutJsonb, param: 0, typmod: "none", sessionInput: false, host: false},
+	{name: "jsonpath_io", builtin: "jsonpath", class: layoutVarbytes, param: 0, typmod: "none", sessionInput: false, host: false},
+}

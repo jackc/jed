@@ -96,6 +96,21 @@ Optionally, a **GiST opclass** (§7).
 | The name is a built-in type name or alias (`int4`, `text`, `bool`, …), or `record` | `42710` |
 | A host type of that name is already registered | `42710` |
 | An empty `component_id` | `22023` |
+| A type codec that does not exist (below) | `42883` |
+| A type codec not offered to a host type (below) | `0A000` |
+
+**A named type codec instead of the two functions** (*built 2026-12-09, Go; Rust and TypeScript
+following*; [builtin-registration.md §3.6](builtin-registration.md) item 1). A host type may take
+its input and output from one of jed's **type codecs**, the named engine kernels
+(`spec/functions/kernels.toml` `[[codec]]`) every built-in scalar type registers with: Go
+`NewHostCodecType(name, componentID, codec)`, listed by `EngineCodecs()`. Its layout class is the
+codec's (`date_io`: `int32`) and its values that class's host form (§2.1), so it is stored, keyed and
+ordered as the class is, with the codec's input, output and error texts; it is not the built-in type
+whose codec it names (no function, operator or cast but the I/O casts of §5.1). The catalog offers a
+codec to a host (`host = true`) only when a host may claim its class, it has no type modifier and no
+session input, and its output is defined for every value of the class: `int16_io`, `int32_io`,
+`int64_io`, `bool_io`, `date_io`, `bytea_io` and `uuid_io`. The layouts extension's `isodate`
+(`date_io`) and `rawbytes` (`bytea_io`) exercise it (§11.1; corpus `types/host_codec_jed.test`).
 
 Types are registered before the functions, casts and operators that name them; a host function's
 argument or result type may then be the host type's name. A host type name is case-folded like any
@@ -173,7 +188,14 @@ The other classes need the custom equality, order and key of
 ### 2.2 Preloaded types
 
 Every environment starts with jed's **preloaded types**, entered by the engine through this
-section's path before any host registration ([layout-classes.md §13.2](layout-classes.md)). Today
+section's path before any host registration ([layout-classes.md §13.2](layout-classes.md)).
+*Registered through `RegisterType` (built 2026-12-09, Go; Rust and TypeScript following;
+[builtin-registration.md §3.6](builtin-registration.md) items 1–3):* `NewEnvironmentBuilder` calls
+`registerBuiltins`, which registers each built-in type as a `HostType` built from its scalars.toml
+row and naming its type codec (§2), the role types first (D6), under the reserved empty component
+only that routine may use; each built-in's entry is one process-wide object with a constant id,
+which every environment registers and none copies. Today
+there are nineteen, interned in this order: **`uuid`**, class `bytes(16)`, whose input and output are
 there are nineteen, entered in this order: **`uuid`**, class `bytes(16)`, whose input and output are
 `uuid_in` and `uuid_out` ([types.md §14](types.md)); **`bytea`**, class `varbytes`, whose input
 and output are `byteain` and `byteaout` ([types.md §13](types.md),
@@ -1135,6 +1157,8 @@ PostgreSQL counterpart; its corpus files are jed-only and cross-core-checked.
 |---|---|---|
 | `ord16`, `ord32`, `ord64` | `int16`, `int32`, `int64` | `#` then an optional `-` and one or more ASCII digits, read as an `i64` (`#-42`); output the same, without leading zeros |
 | `wide16`, `wide32`, `wide64` | `int16`, `int32`, `int64` | as the `ord` types |
+| `isodate` | `int32` | `date`'s, through the `date_io` type codec (§2) |
+| `rawbytes` | `varbytes` | `bytea`'s, through the `bytea_io` type codec (§2) |
 | `hex3`, `hex8`, `hex16` | `bytes(3)`, `bytes(8)`, `bytes(16)` | exactly `2n` hex digits, either case; output in lowercase |
 | `flag` | `bool` | exactly `yes` (true) or `no` (false); output the same |
 

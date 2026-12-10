@@ -103,6 +103,39 @@ type HostType struct {
 	// classRule is the type's class rule (WithClassRule, layout-classes.md §13.7 7i): the class a
 	// use with a typmod takes; nil when every use takes the registered class.
 	classRule HostClassRule
+	// codec is the named type codec (spec/functions/kernels.toml [[codec]]) the type's input and
+	// output come from — NewHostCodecType's, or a built-in type's (builtin-registration.md §3.6
+	// item 1); "" for a type with its own callbacks.
+	codec string
+	// builtin is the scalars.toml row of one of jed's own types, registered by registerBuiltins under
+	// the reserved component (builtin-registration.md §3.6, D5, D6); nil for a host type. Its family
+	// binding, its inline value form and its role are fields a host type does not set (§5).
+	builtin *scalarLayoutRow
+	// interned is a built-in type's one process-wide entry (§3.6 item 2): RegisterType registers it
+	// in every environment, so a built-in's id is constant and interning is process-wide.
+	interned *hostTypeEntry
+}
+
+// NewHostCodecType returns a host type whose text input and output are the named engine type codec
+// (spec/functions/kernels.toml [[codec]], builtin-registration.md §3.6 item 1): its layout class is
+// the codec's, and its values are of that class's host form — a body for bytes(n) and varbytes, an
+// integer for an integer class, a boolean for bool. [EngineCodecs] lists the codecs offered; naming
+// one that does not exist is SQLSTATE 42883 at registration, and one not offered to a host type
+// (its class not yet a host's, or it has a type modifier or reads the session) 0A000.
+func NewHostCodecType(name, componentID, codec string) *HostType {
+	t := &HostType{name: name, componentID: componentID, class: layoutVarbytes, codec: codec, category: 'U'}
+	if c := engineCodecNamed(codec); c != nil {
+		t.class, t.width = c.row.class, int(c.row.param)
+	}
+	switch {
+	case t.class == layoutBool:
+		t.nameEntry = nameOnlyBoolHostType(name)
+	case layoutClasses[t.class].integer:
+		t.nameEntry = nameOnlyHostType(name)
+	default:
+		t.valueID = nameOnlyHostType(name).internID()
+	}
+	return t
 }
 
 // HostClass is a layout class a class rule names (spec/design/host-types.md §2.1, §2.5): build
@@ -455,171 +488,149 @@ func (e *hostTypeEntry) comparable() bool { return e.kind != hostKindNotComparab
 // the API.
 func (e *hostTypeEntry) preloaded() bool { return e.isPreloaded }
 
-// uuidHostType is the preloaded `uuid` (layout-classes.md §13.2): class bytes(16) from its
-// scalars.toml row, uuid_in and uuid_out as its input and output. It is interned first, so its
-// values carry the constant id uuidHostID.
-var uuidHostType = newPreloadedType(scalarUuid, "uuid",
-	func(text string) ([]byte, error) {
-		b, reason := parseUUID(text)
-		if reason != "" {
-			return nil, newError(InvalidTextRepresentation, "invalid input syntax for type uuid: "+reason)
-		}
-		return b, nil
-	},
-	renderUUID)
-
-// byteaHostType is the preloaded `bytea` (layout-classes.md §13.7): class varbytes from its
-// scalars.toml row, byteain and byteaout (types.md §13) as its input and output. It is interned
-// second, so its values carry the constant id byteaHostID.
-var byteaHostType = newPreloadedType(scalarBytea, "bytea", decodeByteaLiteral,
-	func(body []byte) string { return renderByteaString(string(body)) })
-
-func init() {
-	uuidHostType.outputString = renderUUIDString
-	byteaHostType.outputString = renderByteaString
-}
-
-// The preloaded integers (layout-classes.md §13.7 7b): classes int16, int32 and int64 from their
-// scalars.toml rows, int2in/int4in/int8in (parseIntLiteral: types.md §5's 22P02 and 22003) and
-// int2out/int4out/int8out as their input and output. Interned third to fifth. Their values stay
-// inline (ValInt), so their entries are type-level only: the catalog binding, the registry's
-// names, persistence by stable code.
+// The built-in scalar types are registrations (builtin-registration.md §3.6 items 1–2, D6): each is
+// a HostType built from its scalars.toml row (builtinTypes) that names its type codec
+// (spec/functions/kernels.toml [[codec]]), and registerBuiltins registers every one through
+// RegisterType, the role types first. A built-in's entry is built once per process by the same
+// conversion RegisterType applies to a host type (HostType.newEntry) and interned in a fixed order
+// below, so every environment registers the same entry and its id is constant (§3.6 item 2): uuid
+// first (id 1), then bytea, the integers, the temporal types, boolean, the floats, the string types,
+// decimal, interval and the json types (host-types.md §2.2).
+//
+// uuid and bytea hold their values as host bodies (layout-classes.md §13.2, §13.7); every other
+// built-in keeps its inline value form (ValInt, ValDate, ValText, ValJSONB, …: 7b item 6, 7c item 4,
+// 7d item 4, 7f item 3, 7g item 5, 7h item 5, 7j item 6), its catalog binding carrying its own
+// scalar, which every scalar accessor reads (dataType.isScalar). The type-level input and output
+// are its codec's; the session-zone input and rendering of timestamptz, the typmods' application
+// and every cast stay the engine's (7c item 3, 7g item 3, 7h item 3).
 var (
-	i16HostType = newPreloadedIntType(scalarInt16)
-	i32HostType = newPreloadedIntType(scalarInt32)
-	i64HostType = newPreloadedIntType(scalarInt64)
+	uuidHostType        = builtinEntry("uuid")
+	byteaHostType       = builtinEntry("bytea")
+	i16HostType         = builtinEntry("i16")
+	i32HostType         = builtinEntry("i32")
+	i64HostType         = builtinEntry("i64")
+	dateHostType        = builtinEntry("date")
+	timeHostType        = builtinEntry("time")
+	timestampHostType   = builtinEntry("timestamp")
+	timestamptzHostType = builtinEntry("timestamptz")
+	boolHostType        = builtinEntry("boolean")
+	f32HostType         = builtinEntry("f32")
+	f64HostType         = builtinEntry("f64")
+	textHostType        = builtinEntry("text")
+	bpcharHostType      = builtinEntry("bpchar")
+	decimalHostType     = builtinEntry("decimal")
+	intervalHostType    = builtinEntry("interval")
+	jsonHostType        = builtinEntry("json")
+	jsonbHostType       = builtinEntry("jsonb")
+	jsonpathHostType    = builtinEntry("jsonpath")
 )
 
-// The preloaded temporal types (layout-classes.md §13.7 7c): date of class int32, time, timestamp
-// and timestamptz of class int64, from their scalars.toml rows. Their input and output are the
-// existing literal parsing and canonical rendering (date_in/date_out, time_in/time_out,
-// timestamp_in/timestamp_out, timestamptz_in/timestamptz_out: date.md §2–§3, time.md §2–§3,
-// timestamp.md §3–§4), with their 22007/22008 texts; timestamptz's, which read and render an
-// instant relative to a zone, are taken in UTC (renderTimestamptz's canonical +00). Interned sixth
-// to ninth. Like the integers' their values stay inline (ValDate, ValTime, ValTimestamp,
-// ValTimestamptz), so the entries are type-level only: no engine path calls this input or output.
-// The session-zone input and rendering, the clock-relative specials and every cast stay the
-// intrinsic ones (7c item 3).
-var (
-	dateHostType = newPreloadedInlineType(scalarDate, "date",
-		func(text string) (int64, error) {
-			d, err := parseDate(text)
-			return int64(d), err
-		},
-		func(v int64) string { return renderDate(int32(v)) })
-	timeHostType        = newPreloadedInlineType(scalarTime, "time", parseTime, renderTime)
-	timestampHostType   = newPreloadedInlineType(scalarTimestamp, "timestamp", parseTimestamp, renderTimestamp)
-	timestamptzHostType = newPreloadedInlineType(scalarTimestamptz, "timestamptz",
-		func(text string) (int64, error) { return parseTimestamptz(text, zoneRef{Fixed: true}) },
-		renderTimestamptz)
-)
+// builtinTypes is every built-in scalar type as a registration, in scalars.toml order
+// (builtin-registration.md §3.6 item 1). Each names its codec, the codec row naming the type.
+var builtinTypes = newBuiltinTypes()
 
-// boolHostType is the preloaded `boolean` (layout-classes.md §13.7 7d): class bool from its
-// scalars.toml row, boolin (parseBoolLiteral: PostgreSQL's literal forms, 22P02) and boolout (`t`
-// and `f`) as its input and output. Interned tenth. Like the integers' its values stay inline
-// (ValBool), so the entry is type-level only: no engine path calls this input or output, and
-// three-valued logic, the connectives and every cast stay intrinsic.
-var boolHostType = newPreloadedBoolType()
-
-// newPreloadedBoolType builds and interns the preloaded boolean (layout-classes.md §13.7 7d).
-func newPreloadedBoolType() *hostTypeEntry {
-	e := preloadedEntry(scalarBool, "boolean")
-	e.boolInput = parseBoolLiteral
-	e.boolOutput = func(v bool) string {
-		if v {
-			return "t"
+// newBuiltinTypes builds builtinTypes from the generated scalars.toml rows. It builds no value entry
+// (NewHostType's name-only entries would take interned ids ahead of the built-ins').
+func newBuiltinTypes() []*HostType {
+	out := make([]*HostType, 0, len(scalarLayouts))
+	for i := range scalarLayouts {
+		row := &scalarLayouts[i]
+		codec := ""
+		for _, c := range engineCodecRows {
+			if c.builtin == row.id {
+				codec = c.name
+			}
 		}
-		return "f"
+		out = append(out, &HostType{
+			name: row.id, componentID: "", class: row.class, width: int(row.param),
+			// A row whose equality and order are `none` (json, jsonpath) is a not-comparable type
+			// (layout-classes.md §13.3 item 4, §13.7 7j item 3). bpchar's custom comparison stays the
+			// engine's (7g item 3), so it keeps the class kind.
+			notComparable: row.equality == ruleNone && row.order == ruleNone,
+			category:      row.category, preferred: row.preferred, codec: codec, builtin: row,
+		})
 	}
-	e.inline = true
-	e.internID()
-	return e
+	return out
 }
 
-// f32HostType and f64HostType are the preloaded floats (layout-classes.md §13.7 7f): classes
-// float32 and float64 from their scalars.toml rows (category N, f64 preferred), float4in/float8in
-// (parseFloatLiteral: float.md §4's spellings, with its 22P02 and 22003 texts) and
-// float4out/float8out (renderFloatPG: the shortest round trip, float.md §9) as their input and
-// output. Interned eleventh and twelfth. Like the integers' their values stay inline (ValFloat32,
-// ValFloat64), so the entries are type-level only: no engine path calls this input or output, and
-// the arithmetic, casts, promotion, aggregates, functions and renderings stay intrinsic (7f item 2).
-var (
-	f32HostType = newPreloadedFloatType(scalarFloat32, 32)
-	f64HostType = newPreloadedFloatType(scalarFloat64, 64)
-)
-
-// newPreloadedFloatType builds and interns a preloaded float (layout-classes.md §13.7 7f).
-func newPreloadedFloatType(st scalarType, bits int) *hostTypeEntry {
-	e := preloadedEntry(st, "float")
-	e.floatInput = func(text string) (float64, error) { return parseFloatLiteral(text, st) }
-	e.floatOutput = func(v float64) string { return renderFloatPG(v, bits) }
-	e.inline = true
-	e.internID()
-	return e
-}
-
-// textHostType and bpcharHostType are the preloaded string types (layout-classes.md §13.7 7g): both
-// of class varbytes from their scalars.toml rows (category S, text preferred). Their input is
-// textin/bpcharin (decodeUTF8Text: valid UTF-8 without NUL, else 22021 naming the bad sequence) and
-// their output textout/bpcharout, the text itself. bpchar's padding is its length typmod's
-// (bpchar.md §3), which stays intrinsic like varchar(n)'s (7g item 3): the type-level input of an
-// unbounded bpchar keeps the text as written. Interned thirteenth and fourteenth. Their values stay
-// inline (ValText, ValBpchar), so the entries are type-level only, never held as bodies like
-// bytea's (the same class): no engine path calls this input or output, and collation, bpchar's
-// key, every string function, operator and cast stay intrinsic.
-var (
-	textHostType   = newPreloadedStringType(scalarText, "text")
-	bpcharHostType = newPreloadedStringType(scalarBpchar, "bpchar")
-)
-
-// newPreloadedStringType builds and interns a preloaded string type (layout-classes.md §13.7 7g).
-func newPreloadedStringType(st scalarType, family string) *hostTypeEntry {
-	e := preloadedEntry(st, family)
-	e.stringInput = decodeUTF8Text
-	e.stringOutput = func(v string) string { return v }
-	e.inline = true
-	e.internID()
-	return e
-}
-
-// decimalHostType and intervalHostType are the preloaded decimal and interval (layout-classes.md
-// §13.7 7h): classes decimal and interval from their scalars.toml rows (decimal category N, not
-// preferred; interval category T, preferred). decimal's input is numeric_in (parseDecimalLiteral
-// with the value caps of an unconstrained numeric: decimal.md §6's spellings and 22P02 texts) and
-// its output numeric_out (the value at its display scale); interval's are interval_in
-// (parseInterval: interval.md §3's PostgreSQL subset with its 22007 and 22008 texts) and
-// interval_out (renderInterval, IntervalStyle postgres). The type-level input takes no typmod: a
-// numeric(p,s) or an interval qualifier or precision stays the typmod's, intrinsic (7h item 3).
-// decimal's entry carries its typmod-to-width rule (7h item 2). Interned fifteenth and sixteenth.
-// Their values stay inline (ValDecimal, ValInterval), so the entries are type-level only: no engine
-// path calls this input or output, and the arithmetic, casts, promotion, aggregates, functions and
-// renderings stay intrinsic.
-var (
-	decimalHostType  = newPreloadedDecimalType()
-	intervalHostType = newPreloadedIntervalType()
-)
-
-// newPreloadedDecimalType builds and interns the preloaded decimal (layout-classes.md §13.7 7h).
-func newPreloadedDecimalType() *hostTypeEntry {
-	e := preloadedEntry(scalarDecimal, "decimal")
-	e.decimalInput = func(text string) (Decimal, error) {
-		d, err := parseDecimalLiteral(text)
-		if err != nil {
-			return Decimal{}, err
+// builtinEntry builds and interns the process-wide entry of the built-in type named name.
+func builtinEntry(name string) *hostTypeEntry {
+	for _, t := range builtinTypes {
+		if t.name == name {
+			kind := hostKindClass
+			if t.notComparable {
+				kind = hostKindNotComparable
+			}
+			e := t.newEntry(kind, t.width)
+			e.internID()
+			t.interned = e
+			return e
 		}
-		return d.checkCap()
 	}
-	e.decimalOutput = Decimal.String
-	e.widthOfTypmod = decimalWidthOfTypmod
-	e.inline = true
-	e.internID()
+	panic("BUG: no built-in type " + name)
+}
+
+// registerBuiltins registers jed's own scalar types through RegisterType, as a host registers its
+// own (builtin-registration.md §2, §3.6, D6): the role types first, then every other built-in type,
+// each group in scalars.toml order, under the reserved empty component, which only this routine may
+// register under (§3.6 item 3). NewEnvironmentBuilder calls it before the host's first call, so a
+// host type reusing a built-in's name is 42710 like any duplicate (D6).
+func registerBuiltins(b *EnvironmentBuilder) {
+	b.seeding = true
+	defer func() { b.seeding = false }()
+	for _, role := range []bool{true, false} {
+		for _, t := range builtinTypes {
+			if t.builtin.role != role {
+				continue
+			}
+			if err := b.RegisterType(t); err != nil {
+				panic("BUG: registering the built-in type " + t.name + ": " + err.Error())
+			}
+		}
+	}
+}
+
+// newEntry is the entry RegisterType registers for t (kind and width validated by it): t's own
+// callbacks, or its codec's input and output in its class's value form. A built-in's entry also
+// takes its codec's inline forms and typmod packing, its family binding, its inline flag and its
+// directory flags (builtin-registration.md §3.6 item 1).
+func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
+	e := &hostTypeEntry{
+		name: t.name, componentID: t.componentID, version: t.version,
+		input: t.input, output: t.output, intInput: t.intInput, intOutput: t.intOutput,
+		boolInput: t.boolInput, boolOutput: t.boolOutput,
+		classCode: layoutClasses[t.class].code, width: uint8(width), kind: kind, key: t.key,
+		category: t.category, preferred: t.preferred,
+		typmodIn: t.typmodIn, typmodOut: t.typmodOut, typmodApply: t.typmodApply, intTypmodApply: t.intTypmodApply,
+		classRule: t.classRule,
+	}
+	c := engineCodecNamed(t.codec)
+	if c == nil {
+		return e
+	}
+	e.input, e.output, e.outputString = c.input, c.output, c.outputString
+	e.intInput, e.intOutput, e.boolInput, e.boolOutput = c.intInput, c.intOutput, c.boolInput, c.boolOutput
+	row := t.builtin
+	if row == nil {
+		return e
+	}
+	e.floatInput, e.floatOutput = c.floatInput, c.floatOutput
+	e.stringInput, e.stringOutput = c.stringInput, c.stringOutput
+	e.jsonbInput, e.jsonbOutput = c.jsonbInput, c.jsonbOutput
+	e.decimalInput, e.decimalOutput = c.decimalInput, c.decimalOutput
+	e.intervalInput, e.intervalOutput = c.intervalInput, c.intervalOutput
+	e.widthOfTypmod, e.packTypmod, e.unpackTypmod = c.widthOfTypmod, c.packTypmod, c.unpackTypmod
+	e.isPreloaded, e.family = true, row.family
+	e.scalar, _ = scalarTypeFromName(row.id)
+	e.inline = row.id != "uuid" && row.id != "bytea"
+	e.dirFlags = preloadedFlags(*row)
 	return e
 }
 
 // decimalWidthOfTypmod is decimal's rule from typmod to stored width (layout-classes.md §13.7 7h
-// item 2; decimal.md §6a): a numeric(p,s) table column takes a 2-byte slot for p <= 4, 4 for
-// p <= 9, 8 for p <= 18 and 16 for p <= 38 (format.md "Fixed-width column slot"; v61 for 16); a
-// wider precision or an unconstrained numeric keeps the variable-width codec (0). The class is
+// item 2; decimal.md §6a), its codec's: a numeric(p,s) table column takes a 2-byte slot for p <= 4,
+// 4 for p <= 9, 8 for p <= 18 and 16 for p <= 38 (format.md "Fixed-width column slot"; v61 for 16);
+// a wider precision or an unconstrained numeric keeps the variable-width codec (0). The class is
 // decimal at every width (§14 item 10).
 func decimalWidthOfTypmod(tm typmod) uint8 {
 	if tm.Decimal == nil {
@@ -636,77 +647,6 @@ func decimalWidthOfTypmod(tm typmod) uint8 {
 		return 16
 	}
 	return 0
-}
-
-// newPreloadedIntervalType builds and interns the preloaded interval (layout-classes.md §13.7 7h).
-func newPreloadedIntervalType() *hostTypeEntry {
-	e := preloadedEntry(scalarInterval, "interval")
-	e.intervalInput = parseInterval
-	e.intervalOutput = renderInterval
-	e.inline = true
-	e.internID()
-	return e
-}
-
-// jsonHostType, jsonbHostType and jsonpathHostType are the preloaded json types (layout-classes.md
-// §13.7 7j), from their scalars.toml rows (category U, not preferred): json of class varbytes and
-// jsonpath of class varbytes, both not comparable (their rows' equality and order `none`, which
-// preloadedEntry reads), and jsonb of its own class jsonb. Their input and output are json_in /
-// json_out (validateJSON: the well-formedness check with its 22P02 texts, the text kept verbatim,
-// json.md §4, §6.2), jsonb_in / jsonb_out (jsonbIn: the canonicalized node tree with its 22P02 and
-// 22P05 texts; jsonbOut: the canonical rendering, json.md §2, §6.2) and jsonpath_in / jsonpath_out
-// (compile: the jsonpath compiler with its 42601, 22P02 and 0A000 texts, under the ASCII casing
-// table as the type-level input reads no environment; the canonical render, jsonpath.md §2, §2.3).
-// Every one is storable: a jsonpath value is stored as its canonical text, as json's (jsonpath.md
-// §1, format v75). Interned seventeenth to
-// nineteenth. Their values stay inline (ValJSON, ValJSONB, ValJSONPath), so the entries are
-// type-level only: no engine path calls this input or output, and the operators, functions, casts,
-// the jsonpath compiler and evaluator and the GIN jsonb_ops terms stay intrinsic (7j item 4).
-var (
-	jsonHostType     = newPreloadedJSONType()
-	jsonbHostType    = newPreloadedJsonbType()
-	jsonpathHostType = newPreloadedJsonpathType()
-)
-
-// newPreloadedJSONType builds and interns the preloaded json (layout-classes.md §13.7 7j).
-func newPreloadedJSONType() *hostTypeEntry {
-	e := preloadedEntry(scalarJson, "json")
-	e.stringInput = func(text string) (string, error) {
-		if err := validateJSON(text); err != nil {
-			return "", err
-		}
-		return text, nil
-	}
-	e.stringOutput = func(v string) string { return v }
-	e.inline = true
-	e.internID()
-	return e
-}
-
-// newPreloadedJsonbType builds and interns the preloaded jsonb (layout-classes.md §13.7 7j).
-func newPreloadedJsonbType() *hostTypeEntry {
-	e := preloadedEntry(scalarJsonb, "jsonb")
-	e.jsonbInput = jsonbIn
-	e.jsonbOutput = jsonbOut
-	e.inline = true
-	e.internID()
-	return e
-}
-
-// newPreloadedJsonpathType builds and interns the preloaded jsonpath (layout-classes.md §13.7 7j).
-func newPreloadedJsonpathType() *hostTypeEntry {
-	e := preloadedEntry(scalarJsonPath, "jsonpath")
-	e.stringInput = func(text string) (string, error) {
-		jp, err := compile(text, nil)
-		if err != nil {
-			return "", err
-		}
-		return jp.Render(), nil
-	}
-	e.stringOutput = func(v string) string { return v }
-	e.inline = true
-	e.internID()
-	return e
 }
 
 // preloadedOfScalar is the preloaded type the catalog family of scalar st names (uuidHostType for
@@ -833,57 +773,6 @@ var byteaHostRef = &hostTypeRef{Name: "bytea", ClassCode: byteaHostType.classCod
 
 // byteaRT is bytea's resolved type.
 var byteaRT = resolvedType{kind: rtHost, host: byteaHostType}
-
-// newPreloadedType builds and interns a preloaded type whose class is its built-in scalar's layout
-// row (scalars.toml).
-func newPreloadedType(st scalarType, family string, input HostTypeInput, output HostTypeOutput) *hostTypeEntry {
-	e := preloadedEntry(st, family)
-	e.input, e.output = input, output
-	e.internID()
-	return e
-}
-
-// newPreloadedIntType builds and interns a preloaded integer (layout-classes.md §13.7 7b): its
-// class from its scalars.toml row, parseIntLiteral and the decimal digits as its input and output,
-// its values inline.
-func newPreloadedIntType(st scalarType) *hostTypeEntry {
-	return newPreloadedInlineType(st, "integer",
-		func(text string) (int64, error) { return parseIntLiteral(text, st) },
-		func(v int64) string { return strconv.FormatInt(v, 10) })
-}
-
-// newPreloadedInlineType builds and interns a preloaded type of an integer class whose values stay
-// inline (an integer, a temporal type: layout-classes.md §13.7 7b, 7c): its class from its
-// scalars.toml row, input and output as its I/O.
-func newPreloadedInlineType(st scalarType, family string, input HostIntInput, output HostIntOutput) *hostTypeEntry {
-	e := preloadedEntry(st, family)
-	e.intInput, e.intOutput = input, output
-	e.inline = true
-	e.internID()
-	return e
-}
-
-// preloadedEntry is a preloaded type's entry (not yet interned) from its scalar's layout row.
-func preloadedEntry(st scalarType, family string) *hostTypeEntry {
-	var row scalarLayoutRow
-	for _, r := range scalarLayouts { // package initialization runs before layout.go's init
-		if r.id == st.CanonicalName() {
-			row = r
-		}
-	}
-	// A row whose equality and order are `none` (json, jsonpath) is a not-comparable type
-	// (layout-classes.md §13.3 item 4, §13.7 7j item 3). bpchar's custom comparison stays the
-	// engine's (7g item 3), so its entry keeps the class kind.
-	kind := hostKindClass
-	if row.equality == ruleNone && row.order == ruleNone {
-		kind = hostKindNotComparable
-	}
-	return &hostTypeEntry{
-		name: st.CanonicalName(), componentID: "jed",
-		classCode: layoutClasses[row.class].code, width: uint8(row.param), isPreloaded: true, family: family,
-		scalar: st, category: row.category, preferred: row.preferred, kind: kind, dirFlags: preloadedFlags(row),
-	}
-}
 
 // preloadedEntries is every preloaded type, in interning order (host-types.md §2.2).
 var preloadedEntries = []*hostTypeEntry{
@@ -1944,19 +1833,31 @@ func builtinTypeName(name string) bool {
 
 // RegisterType adds the host type t, usable from SQL by its name. It fails with SQLSTATE 42602
 // for a name that is not a lowercase identifier, 42710 for a built-in type name or a host type
-// already registered, and 22023 for an empty component identity, a missing input or output, or a
-// category outside printable ASCII.
+// already registered, 22023 for an empty component identity, a missing input or output, or a
+// category outside printable ASCII, and, for a type naming a type codec ([NewHostCodecType]), 42883
+// for an unknown codec and 0A000 for one not offered to a host type.
+//
+// jed's own types are registered through this path too, first, by the builder itself
+// (builtin-registration.md §3.6): only they register under the reserved empty component.
 func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 	if !isHostTypeName(t.name) {
 		return newError(InvalidName, fmt.Sprintf("invalid host type name %q", t.name))
 	}
-	if builtinTypeName(t.name) || isPolymorphicTypeName(t.name) || b.hostType(t.name) != nil {
+	reserved := t.builtin != nil && b.seeding
+	if (!reserved && builtinTypeName(t.name)) || isPolymorphicTypeName(t.name) || b.hostType(t.name) != nil {
 		return newError(DuplicateObject, fmt.Sprintf("type %q already exists", t.name))
 	}
-	if t.componentID == "" {
+	if t.componentID == "" && !reserved {
 		return newError(InvalidParameterValue, "host type "+t.name+": component identity must not be empty")
 	}
+	if t.codec != "" && !reserved {
+		if err := hostCodecError(t.name, t.codec); err != nil {
+			return err
+		}
+	}
 	switch {
+	case t.codec != "":
+		// The codec supplies the input and output (bound for every row: TestEngineCodecsBound).
 	case t.class == layoutBool:
 		if t.boolInput == nil || t.boolOutput == nil {
 			return newError(InvalidParameterValue, "host type "+t.name+": input and output are required")
@@ -2013,15 +1914,12 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 	case t.notComparable:
 		kind = hostKindNotComparable
 	}
-	b.types = append(b.types, &hostTypeEntry{
-		name: t.name, componentID: t.componentID, version: t.version,
-		input: t.input, output: t.output, intInput: t.intInput, intOutput: t.intOutput,
-		boolInput: t.boolInput, boolOutput: t.boolOutput,
-		classCode: layoutClasses[t.class].code, width: uint8(width), kind: kind, key: t.key,
-		category: t.category, preferred: t.preferred,
-		typmodIn: t.typmodIn, typmodOut: t.typmodOut, typmodApply: t.typmodApply, intTypmodApply: t.intTypmodApply,
-		classRule: t.classRule,
-	})
+	if reserved {
+		// A built-in's one process-wide entry, built by the same conversion (§3.6 item 2).
+		b.types = append(b.types, t.interned)
+		return nil
+	}
+	b.types = append(b.types, t.newEntry(kind, width))
 	return nil
 }
 
@@ -2034,6 +1932,11 @@ func (b *EnvironmentBuilder) RegisterGistOpclass(typeName string, op *HostGistOp
 	e := b.hostType(typeName)
 	if e == nil {
 		return newError(UndefinedObject, fmt.Sprintf("type %q does not exist", typeName))
+	}
+	if e.preloaded() {
+		// jed's own types are the reserved component's (builtin-registration.md D1's ownership, as
+		// a cast's): a host gives an opclass only to a type it registered.
+		return newError(InsufficientPrivilege, fmt.Sprintf("must be owner of type %s", typeName))
 	}
 	if e.gist != nil {
 		return newError(DuplicateObject, fmt.Sprintf("type %q already has a GiST operator class", typeName))
@@ -2219,7 +2122,7 @@ func (b *EnvironmentBuilder) RegisterCast(c *HostCast) error {
 // it may convert from or to (builtin-registration.md D1's ownership; a builder's registrations are
 // one component's until component tiers are built).
 func (b *EnvironmentBuilder) ownsSig(t hostSigType) bool {
-	return t.host != nil && b.hostType(t.host.name) == t.host
+	return t.host != nil && !t.host.preloaded() && b.hostType(t.host.name) == t.host
 }
 
 // kernelCastFunction appends the function entry backing a cast computed directly by engine kernel

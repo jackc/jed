@@ -1142,7 +1142,12 @@ type hostRegistry struct {
 	// types is every registered host type (host-types.md §2), by name in typesByName.
 	types       []*hostTypeEntry
 	typesByName map[string]*hostTypeEntry
-	casts       []hostCastEntry
+	// builtins are jed's own types, which registerBuiltins registers first (builtin-registration.md
+	// §3.6), in registration order: process-wide entries, shared by every environment and never
+	// copied. SQL still names them through the built-in names (scalarTypeFromName, preloadedNamed), so
+	// they are kept apart from the host types the name lookups above search.
+	builtins []*hostTypeEntry
+	casts    []hostCastEntry
 	// catalogCasts are a database's casts whose source or target is no signature type (an enum,
 	// composite or table row type, an array or a range: CREATE CAST, builtin-registration.md D12b),
 	// matched by resolved type (catalogCast). Only a database's registry view has them.
@@ -1180,6 +1185,11 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 	r := &hostRegistry{typesByName: make(map[string]*hostTypeEntry, len(b.types)), ph: &hostPlaceholders{}}
 	remap := make(map[*hostTypeEntry]*hostTypeEntry, len(b.types))
 	for _, e := range b.types {
+		if e.preloaded() {
+			// A built-in's entry is process-wide and immutable (builtin-registration.md §3.6 item 2).
+			r.builtins = append(r.builtins, e)
+			continue
+		}
 		c := e.clone()
 		remap[e] = c
 		r.types = append(r.types, c)
@@ -1257,9 +1267,11 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 // thawHosts fills a builder from a frozen registry (Environment.ToBuilder): the entries are copied
 // back the same way, so the builder never mutates the Environment's.
 func (b *EnvironmentBuilder) thawHosts(r *hostRegistry) {
-	frozen := &EnvironmentBuilder{types: r.types, functions: r.functions[:r.fileBase], casts: r.casts, operators: r.operators, aggregates: r.aggregates, kernels: r.kernels}
+	types := append(append([]*hostTypeEntry(nil), r.builtins...), r.types...)
+	frozen := &EnvironmentBuilder{types: types, functions: r.functions[:r.fileBase], casts: r.casts, operators: r.operators, aggregates: r.aggregates, kernels: r.kernels}
 	copied := frozen.freezeHosts()
-	b.types, b.functions, b.casts, b.operators = copied.types, copied.functions, copied.casts, copied.operators
+	b.types = append(append([]*hostTypeEntry(nil), copied.builtins...), copied.types...)
+	b.functions, b.casts, b.operators = copied.functions, copied.casts, copied.operators
 	b.aggregates, b.kernels = copied.aggregates, copied.kernels
 }
 

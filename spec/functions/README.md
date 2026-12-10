@@ -20,7 +20,10 @@ restating it.
 function may name as its kernel instead of a callback — the integer arithmetic per width and the
 text functions — each with its public name, contract (layout classes or built-in types) and facts.
 It is codegen'd per core (`kernels_gen.{rs,go,ts}`, `scripts/gen_kernels.rb`), and verify.rb checks
-each kernel against the built-in catalog row it computes. Its names are public API.
+each kernel against the built-in catalog row it computes. Its names are public API. Its
+`[[codec]]` table is the **type codecs** (builtin-registration.md §3.6 item 1): one per built-in
+scalar type, supplying the type's text input and output and typmod packing, named by the type's
+registration and, where the row offers it, by a host type's.
 
 ## Covered entries
 

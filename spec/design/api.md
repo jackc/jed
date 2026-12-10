@@ -1820,6 +1820,11 @@ registration's `class` field; an integer-class value is built and read as an int
 `hostIntValue` / `.int`). A bool-class type is Go `NewHostBoolType`, Rust `HostType::new_bool`,
 TS `class: "bool"`, and its value is built and read as a boolean (Go `BoolValue` / `HostBoolValue` /
 `HostBool`, Rust `bool_value` / `Value::host_bool` / `as_host_bool`, TS `hostBoolValue` / `.bool`).
+A type may take its input and output from a named engine type codec instead of callbacks
+([host-types.md §2](host-types.md), [builtin-registration.md §3.6](builtin-registration.md) item 1):
+Go `NewHostCodecType(name, componentID, codec)`, the class being the codec's, and `EngineCodecs()`
+listing the codecs offered (`date_io`, `bytea_io`, …; Rust and TypeScript following). jed's own
+types register through the same `RegisterType`, first, when a builder is created.
 A `varbytes` type may instead compare by a custom key or be not comparable
 ([host-types.md §2.3](host-types.md)): Go `.WithKey(key)` / `.NotComparable()`, Rust
 `.with_key(key)` / `.not_comparable()`, TS the registration's `key` and `comparable: false`. Any

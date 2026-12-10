@@ -553,3 +553,144 @@ preserves_equality = false
 errors = ["22011"]
 cost = "operator_eval"
 builtin = [{ name = "substr", args = ["text", "i32", "i32"] }]
+
+# --- type codecs -----------------------------------------------------------------------------
+# A CODEC is the engine kernel that supplies a scalar type's text input and output — PostgreSQL's
+# typinput / typoutput (int4in, date_out, …) — and, for a type that takes one, its type modifier's
+# packing (builtin-registration.md §3.6 item 1). Every built-in scalar type names its codec when
+# registerBuiltins registers it through RegisterType, as a host type would; a host type may name
+# one too (Go NewHostCodecType), taking the codec's input and output for its own values. Like a
+# [[kernel]], a codec's name and contract are public API.
+#
+# name           the public codec name, <type>_io. Unique among codecs and kernels.
+# type           the scalars.toml type the codec is the input and output of. The codec's layout
+#                class (and bytes(n) width) is that type's (codegen derives it; verify.rb checks
+#                each scalars.toml type has exactly one codec).
+# typmod         the type modifier the codec packs into a type reference's i32 and applies
+#                (format.md *Type reference*): "none", "length" (varchar(n), char(n)), "decimal"
+#                (numeric(p,s), which also sets a table column's slot width), "precision"
+#                (timestamp(p), time(p)) or "interval" (a field qualifier and precision).
+# session_input  OPTIONAL (default false): the input reads the session time zone when a value is
+#                read by a cast or a literal (timestamptz_in); the type-level input, which reads no
+#                environment, takes it in UTC.
+# host           true: a host type may name the codec. Only a codec whose class a host type may
+#                claim (layout_classes.toml host), with no typmod and no session input, and whose
+#                output is defined for every value of its class, is offered; the others stay the
+#                built-in type's own until a host may claim their class (layout-classes.md §14
+#                item 5) or declare their typmod (22023 / 0A000 at registration, Go
+#                RegisterType).
+
+[[codec]]
+name = "int16_io"
+type = "i16"
+typmod = "none"
+host = true
+
+[[codec]]
+name = "int32_io"
+type = "i32"
+typmod = "none"
+host = true
+
+[[codec]]
+name = "int64_io"
+type = "i64"
+typmod = "none"
+host = true
+
+[[codec]]
+name = "bool_io"
+type = "boolean"
+typmod = "none"
+host = true
+
+[[codec]]
+name = "text_io"
+type = "text"
+typmod = "length"
+host = false
+
+[[codec]]
+name = "bpchar_io"
+type = "bpchar"
+typmod = "length"
+host = false
+
+[[codec]]
+name = "decimal_io"
+type = "decimal"
+typmod = "decimal"
+host = false
+
+[[codec]]
+name = "bytea_io"
+type = "bytea"
+typmod = "none"
+host = true
+
+[[codec]]
+name = "uuid_io"
+type = "uuid"
+typmod = "none"
+host = true
+
+[[codec]]
+name = "timestamp_io"
+type = "timestamp"
+typmod = "precision"
+host = false
+
+[[codec]]
+name = "timestamptz_io"
+type = "timestamptz"
+typmod = "precision"
+session_input = true
+host = false
+
+[[codec]]
+name = "interval_io"
+type = "interval"
+typmod = "interval"
+host = false
+
+[[codec]]
+name = "float32_io"
+type = "f32"
+typmod = "none"
+host = false
+
+[[codec]]
+name = "float64_io"
+type = "f64"
+typmod = "none"
+host = false
+
+[[codec]]
+name = "date_io"
+type = "date"
+typmod = "none"
+host = true
+
+[[codec]]
+name = "time_io"
+type = "time"
+typmod = "precision"
+host = false
+
+[[codec]]
+name = "json_io"
+type = "json"
+typmod = "none"
+host = false
+
+[[codec]]
+name = "jsonb_io"
+type = "jsonb"
+typmod = "none"
+host = false
+
+[[codec]]
+name = "jsonpath_io"
+type = "jsonpath"
+typmod = "none"
+host = false

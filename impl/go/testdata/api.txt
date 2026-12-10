@@ -412,6 +412,7 @@ func DateValue(int32) Value
 func DecimalValue(Decimal) Value
 func DefaultArgon2Params() Argon2Params
 func Deserialize([]byte, DeserializeOptions) (*Database, error)
+func EngineCodecs() []string
 func EngineKernels() []EngineKernelInfo
 func Float32Value(float32) Value
 func Float64Value(float64) Value
@@ -445,6 +446,7 @@ func NewHostBatchFunction(string, []string, string, HostBatchKernel) *HostFuncti
 func NewHostBoolType(string, string, HostBoolInput, HostBoolOutput) *HostType
 func NewHostBytesType(string, string, int, HostTypeInput, HostTypeOutput) *HostType
 func NewHostCast(string, string, string, CastContext) *HostCast
+func NewHostCodecType(string, string, string) *HostType
 func NewHostFunction(string, []string, string, HostKernel) *HostFunction
 func NewHostIntType(string, string, HostIntClass, HostIntInput, HostIntOutput) *HostType
 func NewHostLaneAggregate(string, []string, string, string, HostAggregateLaneStep) *HostAggregate

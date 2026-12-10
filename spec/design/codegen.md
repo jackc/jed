@@ -138,7 +138,12 @@ eval *logic* they dispatch to stays hand-written (§2).
   plus the built-in types derived for each class from `scalars.toml`'s ranges, or the listed types)
   and facts, with the cost units resolved from the schedule. `spec/functions/verify.rb` cross-checks
   each kernel against the built-in catalog row it names. Binding a kernel name to the node that runs
-  it stays hand-written per core, with a test that the two name sets agree.
+  it stays hand-written per core, with a test that the two name sets agree. The same files carry the
+  **type codecs** (`[[codec]]`, `ENGINE_CODEC_ROWS` / `engineCodecRows`;
+  [builtin-registration.md §3.6](builtin-registration.md) item 1): each codec's name, its type, that
+  type's class and `bytes(n)` width (derived from `scalars.toml`), its typmod packing, session input
+  and host flag; verify.rb check 26 holds one codec per type, and binding a codec to its input and
+  output is hand-written per core.
 - **Scalar types — remaining.** Extend the generator to the scalar set, replacing its hand-mirror
   (§1 option 2). Harder than errors: `scalars.toml` is ragged (integer-only / decimal-only /
   text-only fields) and `ScalarType`'s variant identity is threaded through the codec/comparator,

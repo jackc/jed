@@ -94,6 +94,11 @@
 #      the family rule it replaced selected, over every tie set the built-in coercion pass can meet
 #      (each function name and arity, unknown-position set and assignment of typed sources), except
 #      the shapes listed in UNKNOWN_RULE_EXCEPTIONS (none).
+#  26. kernels.toml's type codecs (builtin-registration.md §3.6 item 1): every scalars.toml type has
+#      exactly one [[codec]] naming it; names are unique among codecs and kernels; typmod is one of
+#      none | length | decimal | precision | interval; host is a boolean and true only on a codec
+#      whose class a host may claim (layout_classes.toml host), with typmod "none" and no session
+#      input.
 #
 # Exit 0 = catalog is internally coherent and cross-references resolve; nonzero =
 # the offending problem.
@@ -529,12 +534,15 @@ def main
   # (22) the engine-kernel catalog and its cross-check against the built-in rows
   kernels = check_kernels(operators, scalars, error_codes)
 
+  # (26) the type codecs
+  codecs = check_codecs(scalars, kernels)
+
   # (23)–(25) the role types and D9's one algorithm against the tables it derives from
   check_roles(compare, scalars)
   pairs = check_derived_comparison(compare, scalars, casts)
   sets = check_unknown_rule(operators, scalars, coercions)
 
-  puts "OK: #{operators.length} operators, #{aggregates.length} aggregates, #{set_returning.length} set-returning, #{windows.length} window, #{coercions.length} argument coercions, #{kernels.length} engine kernels, #{pairs} type pairs and #{sets} unknown-argument candidate sets cross-checked — catalog coherent"
+  puts "OK: #{operators.length} operators, #{aggregates.length} aggregates, #{set_returning.length} set-returning, #{windows.length} window, #{coercions.length} argument coercions, #{kernels.length} engine kernels, #{codecs.length} type codecs, #{pairs} type pairs and #{sets} unknown-argument candidate sets cross-checked — catalog coherent"
 end
 
 # The literal sources of the [[arg_coercion]] table and the family each belongs to (its default
@@ -841,6 +849,42 @@ def check_unknown_rule(operators, scalars, coercions)
     end
   end
   seen.length
+end
+
+# (26) the type codecs (kernels.toml [[codec]], builtin-registration.md §3.6 item 1).
+CODEC_FIELDS = %w[name type typmod host].freeze
+CODEC_TYPMODS = %w[none length decimal precision interval].to_set
+
+def check_codecs(scalars, kernels)
+  codecs = TomlRB.load_file(File.join(FUNC_DIR, "kernels.toml"))["codec"] || []
+  classes = TomlRB.load_file(File.join(SPEC_DIR, "types", "layout_classes.toml"))["class"].to_h { |c| [c["id"], c] }
+  scalar_by_id = (scalars["type"] || []).to_h { |t| [t["id"], t] }
+  kernel_names = kernels.map { |k| k["name"] }.to_set
+  names = codecs.map { |c| c["name"] }
+  dup = names.tally.select { |_, n| n > 1 }.keys
+  fail!("kernels.toml: duplicate codec name #{dup.join(', ')}") unless dup.empty?
+  codecs.each do |c|
+    id = c["name"] || "(unnamed)"
+    CODEC_FIELDS.each { |f| fail!("codec #{id}: missing field `#{f}`") unless c.key?(f) }
+    extra = c.keys - CODEC_FIELDS - %w[session_input]
+    fail!("codec #{id}: unknown field(s) #{extra.join(', ')}") unless extra.empty?
+    fail!("codec #{id}: name is a kernel's too") if kernel_names.include?(id)
+    fail!("codec #{id}: name must be snake_case ending in _io") unless id.match?(/\A[a-z][a-z0-9_]*_io\z/)
+    t = scalar_by_id[c["type"]] or fail!("codec #{id}: unknown type #{c['type'].inspect}")
+    fail!("codec #{id}: unknown typmod #{c['typmod'].inspect}") unless CODEC_TYPMODS.include?(c["typmod"])
+    session = c.fetch("session_input", false)
+    fail!("codec #{id}: session_input must be a boolean") unless [true, false].include?(session)
+    fail!("codec #{id}: host must be a boolean") unless [true, false].include?(c["host"])
+    cls = classes[t["class"].sub(/\(\d+\)\z/, "")] or fail!("codec #{id}: type #{t['id']} has no known class")
+    if c["host"] && !(cls["host"] && c["typmod"] == "none" && !session)
+      fail!("codec #{id}: host = true needs a class a host may claim, typmod none and no session input")
+    end
+  end
+  missing = scalar_by_id.keys - codecs.map { |c| c["type"] }
+  fail!("kernels.toml: no codec for type(s) #{missing.join(', ')}") unless missing.empty?
+  twice = codecs.map { |c| c["type"] }.tally.select { |_, n| n > 1 }.keys
+  fail!("kernels.toml: more than one codec for #{twice.join(', ')}") unless twice.empty?
+  codecs
 end
 
 # (22) the engine-kernel catalog (kernels.toml).

@@ -76,6 +76,12 @@ var (
 	scaled = jed.NewHostIntType("scaled", ComponentID, jed.HostInt64, ordInput, ordOutput).
 		WithIntTypmod(scaledTypmodIn, parenTypmodOut, scaledApply).
 		WithClassRule(scaledClass)
+	// isodate and rawbytes name engine type codecs (builtin-registration.md §3.6 item 1): isodate is
+	// an int32 type whose input and output are date's (date_io), rawbytes a varbytes type whose input
+	// and output are bytea's (bytea_io). Neither is date or bytea: each has its own name, no
+	// function and no cast but the I/O casts to text.
+	isodate  = jed.NewHostCodecType("isodate", ComponentID, "date_io")
+	rawbytes = jed.NewHostCodecType("rawbytes", ComponentID, "bytea_io")
 )
 
 // tagInput keeps printable ASCII text (0x20–0x7E) as written, so a byte is a character.
@@ -771,7 +777,7 @@ func componentOf(name string, args []string) string {
 	return ComponentID + "/" + name + "(" + strings.Join(args, ",") + ")"
 }
 
-// Register adds the seventeen types, their functions, json_size, jsonb_count, path_size,
+// Register adds the nineteen types (two naming engine type codecs), their functions, json_size, jsonb_count, path_size,
 // lower(icase), mod(ord64, ord64), twice(text), widest and rung, the i64/ord64, i64/step64 and
 // boolean/flag casts, the implicit label → text cast, the wide chain's kernel casts, `ord64 + i64`,
 // `ord64 <-> ord64`,
@@ -783,7 +789,7 @@ func componentOf(name string, args []string) string {
 // functions and set kernels, the eleven window functions (windowFunctions) and three window kernels
 // (windowKernels), and last the ordered-set aggregates and their kernel (registerOrderedSet).
 func Register(b *jed.EnvironmentBuilder) error {
-	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, wide16, wide32, wide64} {
+	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, wide16, wide32, wide64, isodate, rawbytes} {
 		if err := b.RegisterType(t); err != nil {
 			return err
 		}

@@ -1,0 +1,92 @@
+# Host types naming engine type codecs (spec/design/builtin-registration.md §3.6 item 1;
+# host-types.md §2.1), through the `layouts` test extension (host-types.md §11.1): isodate is an
+# int32 type whose input and output are date's codec (date_io), rawbytes a varbytes type whose input
+# and output are bytea's (bytea_io). Each takes the codec's input, output and error texts; its values
+# are its class's host form, stored, keyed and ordered as the class's are (an int32 numerically, a
+# varbytes body bytewise). Neither is the built-in type whose codec it names: it has its own name and
+# no function, operator or cast but the I/O casts to and from text. jed-only (the extension has no
+# PostgreSQL counterpart); cross-core-checked.
+# requires: host.types, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.order_by, types.i32, types.text, types.date, types.bytea
+# load-extension: layouts
+
+query T nosort
+SELECT '2024-02-29'::isodate
+----
+2024-02-29
+
+query T nosort
+SELECT 'infinity'::isodate
+----
+infinity
+
+query T nosort
+SELECT '0044-03-15 BC'::isodate
+----
+0044-03-15 BC
+
+statement error 22008
+SELECT '2023-02-29'::isodate
+
+statement error 22007
+SELECT 'not a date'::isodate
+
+query T nosort
+SELECT '\x0aff'::rawbytes
+----
+\x0aff
+
+query T nosort
+SELECT 'abc'::rawbytes
+----
+\x616263
+
+statement error 22P02
+SELECT '\x0'::rawbytes
+
+# ---- stored, keyed and ordered as the class is ----------------------------------------------------
+
+statement ok
+CREATE TABLE d (k isodate PRIMARY KEY, b rawbytes)
+
+statement ok
+INSERT INTO d VALUES ('2024-03-01', 'b'), ('1999-12-31', '\x00'), ('-infinity', NULL), ('2024-02-29', 'ab')
+
+query TT nosort
+SELECT k, b FROM d ORDER BY k
+----
+-infinity
+NULL
+1999-12-31
+\x00
+2024-02-29
+\x6162
+2024-03-01
+\x62
+
+query T nosort
+SELECT k FROM d WHERE k = '2024-02-29'
+----
+2024-02-29
+
+query T nosort
+SELECT b FROM d WHERE b > '\x61' ORDER BY b
+----
+\x6162
+\x62
+
+query T nosort
+SELECT k::text FROM d WHERE k > '2000-01-01' ORDER BY k
+----
+2024-02-29
+2024-03-01
+
+# ---- not the built-in type whose codec it names ----------------------------------------------------
+
+statement error 42804
+SELECT '2024-01-01'::isodate = '2024-01-01'::date
+
+statement error 42804
+SELECT '2024-01-01'::isodate::date
+
+statement error 42883
+SELECT '\x01'::rawbytes || '\x02'::rawbytes

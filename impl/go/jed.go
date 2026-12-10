@@ -819,6 +819,8 @@ var supportedCapabilities = []string{
 	"host.kernel_context",
 	// Host functions naming engine kernels (builtin-registration.md §3.2 item 5, D3).
 	"host.engine_kernels",
+	// Host types naming engine type codecs (builtin-registration.md §3.6 item 1).
+	"host.type_codecs",
 	// Host functions with family, polymorphic and container signatures
 	// (builtin-registration.md §3.1 items 1–2, extensibility.md §4.2.6).
 	"host.generic_signatures",

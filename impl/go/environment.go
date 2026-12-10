@@ -67,19 +67,25 @@ type EnvironmentBuilder struct {
 	random     RandomSource
 	clock      ClockSource
 	keySeed    *uint64
+	// seeding is set while registerBuiltins registers jed's own types, the only registrations the
+	// reserved empty component admits (builtin-registration.md §3.6 item 3).
+	seeding bool
 }
 
-// NewEnvironmentBuilder returns an empty builder. An Environment built from it has only the
-// built-in data: the C collation and ASCII-only case mapping, the UTC and fixed-offset time
-// zones, no host functions, the operating system's random source ([OSRandomSource]) and the wall
-// clock ([WallClock]).
+// NewEnvironmentBuilder returns a builder holding only the built-in data. An Environment built
+// from it has the C collation and ASCII-only case mapping, the UTC and fixed-offset time zones,
+// jed's own types (registered first, through [EnvironmentBuilder.RegisterType], so a host type
+// cannot reuse a built-in's name), no host functions, the operating system's random source
+// ([OSRandomSource]) and the wall clock ([WallClock]).
 func NewEnvironmentBuilder() *EnvironmentBuilder {
-	return &EnvironmentBuilder{
+	b := &EnvironmentBuilder{
 		collations: map[string]*compiledCollation{},
 		zones:      map[string]*zone{},
 		random:     OSRandomSource(),
 		clock:      WallClock(),
 	}
+	registerBuiltins(b)
+	return b
 }
 
 // NewEnvironment returns an empty Environment, the same as NewEnvironmentBuilder().Build(). It is

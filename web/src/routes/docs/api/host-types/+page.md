@@ -101,8 +101,17 @@ its `bytea` casts, and the API still reads and binds it as a uuid, not as a host
 | `bool` type | `jed.NewHostBoolType(name, component, input, output)` | `HostType::new_bool(name, component, input, output)` | `{ …, class: "bool" }` |
 | build a `bool` value | `t.BoolValue(v)`, `jed.HostBoolValue(name, v)` | `t.handle().bool_value(v)`, `Value::host_bool(name, v)` | `hostBoolValue(name, v)` |
 | read a `bool` value | `v.HostBool()` | `v.as_host_bool()` | `v.bool` |
+| input and output from a type codec | `jed.NewHostCodecType(name, component, "date_io")`, `jed.EngineCodecs()` | following | following |
 
 <CodeTabs topic="host-type-classes" />
+
+**A type codec instead of input and output.** A type may take its text input and output from one of
+the named codecs jed's own types register with — `int16_io`, `int32_io`, `int64_io`, `bool_io`,
+`date_io`, `bytea_io` and `uuid_io` are offered to a host. Its class is the codec's (`date_io` is
+`int32`), and it reads and writes text exactly as that built-in type does, errors included, but it
+is still its own type: no function, operator or cast of `date` applies to it. An unknown codec is
+`42883` at registration; a codec not offered (a float, `numeric` or `interval` codec, or one with a
+type modifier) is `0A000`.
 
 **A `bool` type is not `boolean`.** It has `boolean`'s bytes, keys, indexes and costs, but `WHERE`,
 `HAVING`, `ON`, `CHECK`, `CASE WHEN`, `FILTER` and `AND`/`OR`/`NOT` take only a real `boolean`, and

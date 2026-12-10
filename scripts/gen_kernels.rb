@@ -90,6 +90,31 @@ def kernels
   end
 end
 
+# The type codecs (kernels.toml [[codec]], builtin-registration.md §3.6 item 1): each codec's name,
+# the built-in type it is the codec of, that type's layout class and bytes(n) width (from
+# scalars.toml, so no core restates them), its typmod packing, session input and host flag.
+CODEC_TYPMODS = %w[none length decimal precision interval].freeze
+
+def codecs
+  @codecs ||= TomlRB.load_file(KERNELS).fetch("codec", []).map do |c|
+    t = scalars.find { |s| s["id"] == c.fetch("type") } or
+      fail!("#{KERNELS}: codec #{c['name']}: unknown type #{c['type'].inspect}")
+    CODEC_TYPMODS.include?(c.fetch("typmod")) or
+      fail!("#{KERNELS}: codec #{c['name']}: unknown typmod #{c['typmod'].inspect}")
+    m = t.fetch("class").match(/\A([a-z][a-z0-9]*)(?:\((\d+)\))?\z/) or
+      fail!("#{SCALARS}: type #{t['id']}: bad class #{t['class'].inspect}")
+    {
+      name: c.fetch("name"),
+      type: t["id"],
+      class: m[1],
+      param: m[2].to_i,
+      typmod: c.fetch("typmod"),
+      session_input: c.fetch("session_input", false),
+      host: c.fetch("host"),
+    }
+  end
+end
+
 HEADER = <<~TXT
   Engine kernels (spec/functions/kernels.toml), CLAUDE.md §5's codegen middle path: each kernel's
   public name, contract (a slot's layout classes and the built-in types it admits) and declared
@@ -108,6 +133,13 @@ def go_slot(s)
 end
 
 def go_volatility(v) = "Volatility#{pascal(v)}"
+
+def go_codec_rows
+  codecs.map do |c|
+    "\t{name: \"#{c[:name]}\", builtin: \"#{c[:type]}\", class: layout#{pascal(c[:class])}, param: #{c[:param]}, " \
+      "typmod: \"#{c[:typmod]}\", sessionInput: #{c[:session_input]}, host: #{c[:host]}},"
+  end.join("\n")
+end
 
 def go_file
   rows = kernels.map do |k|
@@ -168,6 +200,25 @@ def go_file
     var engineKernelRows = [...]engineKernelRow{
     #{rows}
     }
+
+    // engineCodecRow is one type codec (kernels.toml [[codec]]): its name, the built-in type it is
+    // the codec of, that type's layout class and bytes(n) width, its typmod packing ("none",
+    // "length", "decimal", "precision", "interval"), whether its input reads the session time zone,
+    // and whether a host type may name it.
+    type engineCodecRow struct {
+    	name         string
+    	builtin      string
+    	class        layoutClass
+    	param        uint8
+    	typmod       string
+    	sessionInput bool
+    	host         bool
+    }
+
+    // engineCodecRows is every type codec, in kernels.toml order.
+    var engineCodecRows = [...]engineCodecRow{
+    #{go_codec_rows}
+    }
   GO
 end
 
@@ -179,6 +230,20 @@ def rust_slot(s, indent)
    "#{pad}    classes: &[#{classes}],",
    "#{pad}    builtins: &[#{str_list(s[:builtins])}],",
    "#{pad}}"].join("\n")
+end
+
+def rust_codec_rows
+  codecs.map do |c|
+    ["    EngineCodecRow {",
+     "        name: \"#{c[:name]}\",",
+     "        builtin: \"#{c[:type]}\",",
+     "        class: LayoutClass::#{pascal(c[:class])},",
+     "        param: #{c[:param]},",
+     "        typmod: \"#{c[:typmod]}\",",
+     "        session_input: #{c[:session_input]},",
+     "        host: #{c[:host]},",
+     "    },"].join("\n")
+  end.join("\n")
 end
 
 def rust_file
@@ -249,11 +314,47 @@ def rust_file
     pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
     #{rows}
     ];
+
+    /// One type codec (kernels.toml `[[codec]]`): its name, the built-in type it is the codec of,
+    /// that type's layout class and bytes(n) width, its typmod packing ("none", "length",
+    /// "decimal", "precision", "interval"), whether its input reads the session time zone, and
+    /// whether a host type may name it.
+    #[allow(dead_code)] // read once the core registers its types through RegisterType (step 5b)
+    #[derive(Clone, Copy, Debug)]
+    pub struct EngineCodecRow {
+        pub name: &'static str,
+        pub builtin: &'static str,
+        pub class: LayoutClass,
+        pub param: u8,
+        pub typmod: &'static str,
+        pub session_input: bool,
+        pub host: bool,
+    }
+
+    /// Every type codec, in kernels.toml order.
+    #[allow(dead_code)] // read once the core registers its types through RegisterType (step 5b)
+    pub const ENGINE_CODEC_ROWS: &[EngineCodecRow] = &[
+    #{rust_codec_rows}
+    ];
   RS
 end
 
 def ts_slot(s)
   "{ classes: [#{str_list(s[:classes])}], builtins: [#{str_list(s[:builtins])}] }"
+end
+
+def ts_codec_rows
+  codecs.map do |c|
+    ["  {",
+     "    name: \"#{c[:name]}\",",
+     "    builtin: \"#{c[:type]}\",",
+     "    class: \"#{c[:class]}\",",
+     "    param: #{c[:param]},",
+     "    typmod: \"#{c[:typmod]}\",",
+     "    sessionInput: #{c[:session_input]},",
+     "    host: #{c[:host]},",
+     "  },"].join("\n")
+  end.join("\n")
 end
 
 def ts_file
@@ -321,6 +422,24 @@ def ts_file
     // Every engine kernel, in kernels.toml order.
     export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     #{rows}
+    ];
+
+    // One type codec (kernels.toml [[codec]]): its name, the built-in type it is the codec of, that
+    // type's layout class and bytes(n) width, its typmod packing, whether its input reads the
+    // session time zone, and whether a host type may name it.
+    export interface EngineCodecRow {
+      readonly name: string;
+      readonly builtin: string;
+      readonly class: LayoutClass;
+      readonly param: number;
+      readonly typmod: "none" | "length" | "decimal" | "precision" | "interval";
+      readonly sessionInput: boolean;
+      readonly host: boolean;
+    }
+
+    // Every type codec, in kernels.toml order.
+    export const ENGINE_CODEC_ROWS: readonly EngineCodecRow[] = [
+    #{ts_codec_rows}
     ];
   TS
 end

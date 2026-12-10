@@ -615,3 +615,191 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     keepsInputs: false,
   },
 ];
+
+// One type codec (kernels.toml [[codec]]): its name, the built-in type it is the codec of, that
+// type's layout class and bytes(n) width, its typmod packing, whether its input reads the
+// session time zone, and whether a host type may name it.
+export interface EngineCodecRow {
+  readonly name: string;
+  readonly builtin: string;
+  readonly class: LayoutClass;
+  readonly param: number;
+  readonly typmod: "none" | "length" | "decimal" | "precision" | "interval";
+  readonly sessionInput: boolean;
+  readonly host: boolean;
+}
+
+// Every type codec, in kernels.toml order.
+export const ENGINE_CODEC_ROWS: readonly EngineCodecRow[] = [
+  {
+    name: "int16_io",
+    builtin: "i16",
+    class: "int16",
+    param: 0,
+    typmod: "none",
+    sessionInput: false,
+    host: true,
+  },
+  {
+    name: "int32_io",
+    builtin: "i32",
+    class: "int32",
+    param: 0,
+    typmod: "none",
+    sessionInput: false,
+    host: true,
+  },
+  {
+    name: "int64_io",
+    builtin: "i64",
+    class: "int64",
+    param: 0,
+    typmod: "none",
+    sessionInput: false,
+    host: true,
+  },
+  {
+    name: "bool_io",
+    builtin: "boolean",
+    class: "bool",
+    param: 0,
+    typmod: "none",
+    sessionInput: false,
+    host: true,
+  },
+  {
+    name: "text_io",
+    builtin: "text",
+    class: "varbytes",
+    param: 0,
+    typmod: "length",
+    sessionInput: false,
+    host: false,
+  },
+  {
+    name: "bpchar_io",
+    builtin: "bpchar",
+    class: "varbytes",
+    param: 0,
+    typmod: "length",
+    sessionInput: false,
+    host: false,
+  },
+  {
+    name: "decimal_io",
+    builtin: "decimal",
+    class: "decimal",
+    param: 0,
+    typmod: "decimal",
+    sessionInput: false,
+    host: false,
+  },
+  {
+    name: "bytea_io",
+    builtin: "bytea",
+    class: "varbytes",
+    param: 0,
+    typmod: "none",
+    sessionInput: false,
+    host: true,
+  },
+  {
+    name: "uuid_io",
+    builtin: "uuid",
+    class: "bytes",
+    param: 16,
+    typmod: "none",
+    sessionInput: false,
+    host: true,
+  },
+  {
+    name: "timestamp_io",
+    builtin: "timestamp",
+    class: "int64",
+    param: 0,
+    typmod: "precision",
+    sessionInput: false,
+    host: false,
+  },
+  {
+    name: "timestamptz_io",
+    builtin: "timestamptz",
+    class: "int64",
+    param: 0,
+    typmod: "precision",
+    sessionInput: true,
+    host: false,
+  },
+  {
+    name: "interval_io",
+    builtin: "interval",
+    class: "interval",
+    param: 0,
+    typmod: "interval",
+    sessionInput: false,
+    host: false,
+  },
+  {
+    name: "float32_io",
+    builtin: "f32",
+    class: "float32",
+    param: 0,
+    typmod: "none",
+    sessionInput: false,
+    host: false,
+  },
+  {
+    name: "float64_io",
+    builtin: "f64",
+    class: "float64",
+    param: 0,
+    typmod: "none",
+    sessionInput: false,
+    host: false,
+  },
+  {
+    name: "date_io",
+    builtin: "date",
+    class: "int32",
+    param: 0,
+    typmod: "none",
+    sessionInput: false,
+    host: true,
+  },
+  {
+    name: "time_io",
+    builtin: "time",
+    class: "int64",
+    param: 0,
+    typmod: "precision",
+    sessionInput: false,
+    host: false,
+  },
+  {
+    name: "json_io",
+    builtin: "json",
+    class: "varbytes",
+    param: 0,
+    typmod: "none",
+    sessionInput: false,
+    host: false,
+  },
+  {
+    name: "jsonb_io",
+    builtin: "jsonb",
+    class: "jsonb",
+    param: 0,
+    typmod: "none",
+    sessionInput: false,
+    host: false,
+  },
+  {
+    name: "jsonpath_io",
+    builtin: "jsonpath",
+    class: "varbytes",
+    param: 0,
+    typmod: "none",
+    sessionInput: false,
+    host: false,
+  },
+];

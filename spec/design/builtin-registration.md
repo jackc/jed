@@ -647,15 +647,42 @@ so.
    `HostType` cannot (intrinsic I/O for the float, decimal, interval and jsonb classes, the
    session-aware input of `timestamptz`, typmod packing, the family binding, `inline`) become
    registration fields, a named engine kernel supplying the codec, which a host type of the same
-   class may name too. L.
+   class may name too. L. *Built 2026-12-09 (step 5b, Go; Rust and TypeScript following):* the
+   **type codecs** are a second table of the kernel catalog, `kernels.toml` `[[codec]]` (codegen'd
+   into `kernels_gen`, verify.rb check 26): one per scalars.toml type (`int32_io`, `date_io`,
+   `timestamptz_io`, `jsonb_io`, …), each naming its type, its typmod packing (`none`, `length`,
+   `decimal` — which also gives a table column's slot width — `precision`, `interval`), its
+   session input (`timestamptz_io`: a cast or literal reads the session zone; the type-level input
+   takes UTC) and whether a host may name it. `registerBuiltins` builds each built-in as a
+   `HostType` from its scalars.toml row naming its codec and calls `RegisterType`, the role types
+   first (D6), then the rest, each group in file order; the entry `RegisterType` registers is built
+   by the one conversion it applies to a host type. A host type names a codec with Go
+   `NewHostCodecType(name, component, codec)` (its class is the codec's, its values that class's
+   host form; `EngineCodecs()` lists the offered ones): the catalog offers a codec (`host = true`)
+   only when a host may claim its class, it has no typmod and no session input, and its output is
+   defined for every value of the class — `int16_io`, `int32_io`, `int64_io`, `bool_io`, `date_io`,
+   `bytea_io`, `uuid_io`; an unknown codec is `42883`, one not offered `0A000`. The float, decimal,
+   interval and jsonb codecs therefore stay the built-ins' until §8 item 3 lets a host claim those
+   classes. **Choice:** the family binding and the inline value form are fields of a built-in's
+   registration (its scalars.toml row) that a host type does not set: a family's catalog rows run
+   the engine's arms over the family's own inline values, which a host type's class host form is
+   not, so they stay §5's bootstrap exceptions; GiST opclasses on a built-in are `42501` (D1's
+   ownership). Corpus `types/host_codec_jed.test` (capability `host.type_codecs`; the layouts
+   extension's `isodate` over `date_io` and `rawbytes` over `bytea_io`).
 2. **Process-wide identity.** Value constructors (`UUIDValue`, `ByteaValue`), decoders and memory
    sizing hard-code preloaded ids. `registerBuiltins` must return the same entry every time it runs,
-   so preloaded ids stay constant and interning stays process-wide. M.
+   so preloaded ids stay constant and interning stays process-wide. M. *Built 2026-12-09 (step 5b,
+   Go):* each built-in's entry is built and interned once per process, in the fixed order its
+   constant id names (`uuid` 1 … `jsonpath` 19); `RegisterType` registers that same entry in every
+   builder, `Build` and `ToBuilder` keep it uncopied (the frozen registry's `builtins`), and a host
+   type's entry is still copied per environment.
 3. **The reserved component.** Only `registerBuiltins` may register under the empty component, so a
    built-in's identity on disk stays what format.md already writes. The empty component is
    rejected for host functions now (`WithComponentID("")` is accepted today). S. *Built 2026-12-09
    (step 0)*: `WithComponentID("")` on a host function or aggregate is `22023` at registration, as
-   on a host type (operators and casts take their function's identity).
+   on a host type (operators and casts take their function's identity). *Built for types (step 5b,
+   Go):* the builder admits the empty component only while `registerBuiltins` runs; a built-in's
+   entry now carries it in memory too (it carried `jed` there, `""` on disk).
 4. **Collatable host types** (a `citext`): a `collatable` property of the `varbytes` class with its
    key image. Under D8 a case-insensitive `LIKE` for such a type comes from its collation, not an
    operator overload; whether jed's `LIKE` honors a collation's case rules is to be checked here.
@@ -1262,7 +1289,9 @@ preloaded tier (item 4).
 
 1. **The bootstrap core** (D6): the role types, listed in shared data and bound by role to fixed
    ids. They are registered through the public API, first, but no registration may rebind them.
-   The rest of today's `scalarType` enum is not part of it.
+   The rest of today's `scalarType` enum is not part of it. Two fields of a built-in type's
+   registration are its scalars.toml row's and no host type's (§3.6 item 1, step 5b): its family
+   binding and its inline value form.
 2. **Grammar forms** (§3.1 item 6) and the parameterized-type machinery of arrays, ranges and
    composites, as the maintainer's goal allows. The precedence of the operator symbols the grammar
    places is a grammar form too; any other symbol, built-in or host, takes the "any other operator"

@@ -1,0 +1,226 @@
+package jed
+
+import (
+	"fmt"
+	"strconv"
+)
+
+// Type codecs (spec/functions/kernels.toml [[codec]]; spec/design/builtin-registration.md §3.6
+// item 1): the named engine kernels that supply a scalar type's text input and output and, for a
+// type that takes one, its type modifier's packing. Every built-in scalar type names its codec when
+// registerBuiltins registers it through RegisterType; a host type may name one whose row says
+// `host` (NewHostCodecType). The rows (name, type, class, typmod, session input, host flag) are
+// generated (kernels_gen.go); the binding of a name to its code is this file, hand-written
+// (CLAUDE.md §5), and TestEngineCodecsBound checks that every row has a binder.
+
+// engineCodec is a codec's bound code: the input and output of every value form it serves.
+type engineCodec struct {
+	row *engineCodecRow
+	// The host forms — a body (varbytes, bytes(n)), an integer or a boolean: what a host type
+	// naming the codec takes, and what a body-held built-in (uuid, bytea) runs on.
+	input        HostTypeInput
+	output       HostTypeOutput
+	outputString func(body string) string
+	intInput     HostIntInput
+	intOutput    HostIntOutput
+	boolInput    HostBoolInput
+	boolOutput   HostBoolOutput
+	// The inline forms of the built-in types whose values are not host values (layout-classes.md
+	// §13.7): no host type takes them (the classes are not a host's to claim yet, or the codec has a
+	// typmod or a session input).
+	floatInput     func(text string) (float64, error)
+	floatOutput    func(v float64) string
+	stringInput    func(text string) (string, error)
+	stringOutput   func(v string) string
+	jsonbInput     func(text string) (JSONNode, error)
+	jsonbOutput    func(v *JSONNode) string
+	decimalInput   func(text string) (Decimal, error)
+	decimalOutput  func(v Decimal) string
+	intervalInput  func(text string) (Interval, error)
+	intervalOutput func(v Interval) string
+	// widthOfTypmod is the codec's rule from a typmod to a table column's slot width (decimal's,
+	// layout-classes.md §14 item 11); nil for every other codec.
+	widthOfTypmod func(tm typmod) uint8
+	// packTypmod and unpackTypmod are the codec's typmod packing into a type reference's i32 and
+	// back (format.md *Type reference*, the row's typmod); nil for a codec with none.
+	packTypmod   func(tm typmod) int32
+	unpackTypmod func(v int32) (typmod, bool)
+}
+
+// engineCodecs is every bound codec, indexed like engineCodecRows.
+var engineCodecs = bindEngineCodecs()
+
+// engineCodecNamed is the codec named name, or nil.
+func engineCodecNamed(name string) *engineCodec {
+	for _, c := range engineCodecs {
+		if c.row.name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+// EngineCodecs lists the names of the type codecs a host type may name ([NewHostCodecType]), in
+// catalog order (spec/functions/kernels.toml [[codec]] with host = true).
+func EngineCodecs() []string {
+	var out []string
+	for _, c := range engineCodecs {
+		if c.row.host {
+			out = append(out, c.row.name)
+		}
+	}
+	return out
+}
+
+// bindEngineCodecs binds every codec row to its code; a row with no binder is left with only its
+// row (TestEngineCodecsBound fails on it).
+func bindEngineCodecs() []*engineCodec {
+	out := make([]*engineCodec, len(engineCodecRows))
+	for i := range engineCodecRows {
+		c := &engineCodec{row: &engineCodecRows[i]}
+		bindEngineCodec(c)
+		switch c.row.typmod {
+		case "length":
+			c.packTypmod, c.unpackTypmod = packLengthTypmod, unpackLengthTypmod
+		case "decimal":
+			c.packTypmod, c.unpackTypmod = packDecimalTypmod, unpackDecimalTypmod
+			c.widthOfTypmod = decimalWidthOfTypmod
+		case "precision":
+			c.packTypmod, c.unpackTypmod = packPrecisionTypmod, unpackPrecisionTypmod
+		case "interval":
+			c.packTypmod, c.unpackTypmod = packIntervalTypmod, unpackIntervalTypmod
+		}
+		out[i] = c
+	}
+	return out
+}
+
+// bound reports a codec with code for its class's value form.
+func (c *engineCodec) bound() bool {
+	return c.input != nil || c.intInput != nil || c.boolInput != nil || c.floatInput != nil ||
+		c.stringInput != nil || c.jsonbInput != nil || c.decimalInput != nil || c.intervalInput != nil
+}
+
+// bindEngineCodec sets c's code from its name. The inputs and outputs are PostgreSQL's typinput and
+// typoutput as each type's design doc states them, with their error texts.
+func bindEngineCodec(c *engineCodec) {
+	switch c.row.name {
+	case "int16_io":
+		bindIntCodec(c, scalarInt16)
+	case "int32_io":
+		bindIntCodec(c, scalarInt32)
+	case "int64_io":
+		bindIntCodec(c, scalarInt64)
+	case "bool_io":
+		c.boolInput = parseBoolLiteral
+		c.boolOutput = func(v bool) string {
+			if v {
+				return "t"
+			}
+			return "f"
+		}
+	case "text_io", "bpchar_io":
+		// textin / bpcharin: valid UTF-8 without NUL (22021). bpchar's padding is its length
+		// typmod's, applied where a use declares one (bpchar.md §3).
+		c.stringInput = decodeUTF8Text
+		c.stringOutput = func(v string) string { return v }
+	case "decimal_io":
+		// numeric_in with the value caps of an unconstrained numeric (decimal.md §6); numeric_out.
+		c.decimalInput = func(text string) (Decimal, error) {
+			d, err := parseDecimalLiteral(text)
+			if err != nil {
+				return Decimal{}, err
+			}
+			return d.checkCap()
+		}
+		c.decimalOutput = Decimal.String
+	case "bytea_io":
+		// byteain / byteaout (types.md §13).
+		c.input = decodeByteaLiteral
+		c.output = func(body []byte) string { return renderByteaString(string(body)) }
+		c.outputString = renderByteaString
+	case "uuid_io":
+		c.input = func(text string) ([]byte, error) {
+			b, reason := parseUUID(text)
+			if reason != "" {
+				return nil, newError(InvalidTextRepresentation, "invalid input syntax for type uuid: "+reason)
+			}
+			return b, nil
+		}
+		c.output = renderUUID
+		c.outputString = renderUUIDString
+	case "timestamp_io":
+		c.intInput, c.intOutput = parseTimestamp, renderTimestamp
+	case "timestamptz_io":
+		// timestamptz_in / timestamptz_out at the type level read no environment, so they take the
+		// instant in UTC (renderTimestamptz's canonical +00); a cast or a literal reads the session
+		// zone (the row's session_input, timestamp.md §3).
+		c.intInput = func(text string) (int64, error) { return parseTimestamptz(text, zoneRef{Fixed: true}) }
+		c.intOutput = renderTimestamptz
+	case "interval_io":
+		c.intervalInput, c.intervalOutput = parseInterval, renderInterval
+	case "float32_io":
+		bindFloatCodec(c, scalarFloat32, 32)
+	case "float64_io":
+		bindFloatCodec(c, scalarFloat64, 64)
+	case "date_io":
+		c.intInput = func(text string) (int64, error) {
+			d, err := parseDate(text)
+			return int64(d), err
+		}
+		c.intOutput = func(v int64) string { return renderDate(int32(v)) }
+	case "time_io":
+		c.intInput, c.intOutput = parseTime, renderTime
+	case "json_io":
+		// json_in keeps the text verbatim once it is well formed (json.md §4).
+		c.stringInput = func(text string) (string, error) {
+			if err := validateJSON(text); err != nil {
+				return "", err
+			}
+			return text, nil
+		}
+		c.stringOutput = func(v string) string { return v }
+	case "jsonb_io":
+		c.jsonbInput, c.jsonbOutput = jsonbIn, jsonbOut
+	case "jsonpath_io":
+		// jsonpath_in compiles under the ASCII casing table (the type-level input reads no
+		// environment) and keeps the canonical render (jsonpath.md §2.3).
+		c.stringInput = func(text string) (string, error) {
+			jp, err := compile(text, nil)
+			if err != nil {
+				return "", err
+			}
+			return jp.Render(), nil
+		}
+		c.stringOutput = func(v string) string { return v }
+	}
+}
+
+// bindIntCodec binds an integer's int2in/int4in/int8in (parseIntLiteral: types.md §5's 22P02 and
+// 22003) and its decimal-digit output.
+func bindIntCodec(c *engineCodec, st scalarType) {
+	c.intInput = func(text string) (int64, error) { return parseIntLiteral(text, st) }
+	c.intOutput = func(v int64) string { return strconv.FormatInt(v, 10) }
+}
+
+// bindFloatCodec binds float4in/float8in (parseFloatLiteral: float.md §4) and float4out/float8out
+// (renderFloatPG: the shortest round trip, float.md §9). An f32's value is carried as the f64 of
+// its binary32 value.
+func bindFloatCodec(c *engineCodec, st scalarType, bits int) {
+	c.floatInput = func(text string) (float64, error) { return parseFloatLiteral(text, st) }
+	c.floatOutput = func(v float64) string { return renderFloatPG(v, bits) }
+}
+
+// hostCodecError is a host type's registration error for naming codec: 42883 for an unknown one,
+// 0A000 for one the catalog does not offer a host type (its class not yet a host's to claim, a
+// typmod or a session input: kernels.toml's host flag).
+func hostCodecError(typeName, codec string) error {
+	c := engineCodecNamed(codec)
+	if c == nil {
+		return newError(UndefinedFunction, fmt.Sprintf("host type %s: type codec %q does not exist", typeName, codec))
+	}
+	if !c.row.host {
+		return newError(FeatureNotSupported, fmt.Sprintf("host type %s: type codec %s is not offered to a host type", typeName, codec))
+	}
+	return nil
+}
