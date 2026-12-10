@@ -1740,11 +1740,12 @@ fn score_host(
     id: usize,
     arg_types: &[SigType],
     srcs: &[ArgSource],
+    tys: &[ResolvedType],
 ) -> Option<CoercedCandidate> {
     let mut score = 0;
     let mut targets = Vec::with_capacity(srcs.len());
     let mut casts = Vec::with_capacity(srcs.len());
-    for (src, slot) in srcs.iter().zip(arg_types) {
+    for (i, (src, slot)) in srcs.iter().zip(arg_types).enumerate() {
         casts.push(None);
         if matches!(src, ArgSource::Unknown) {
             targets.push(None);
@@ -1752,6 +1753,19 @@ fn score_host(
         }
         let own = src.sig();
         if own.as_ref() == Some(slot) {
+            targets.push(None);
+            continue;
+        }
+        if matches!(src, ArgSource::Typed(None)) {
+            // A catalog type's value reaches a slot only through a database's implicit catalog
+            // cast (builtin-registration.md D12b).
+            let hc = registry.hosts.catalog_cast(
+                &tys[i],
+                &sig_resolved(registry, slot),
+                crate::host_type::CastContext::Implicit,
+            )?;
+            score += HOST_CAST_COST;
+            *casts.last_mut().expect("pushed") = Some(hc.clone());
             targets.push(None);
             continue;
         }
@@ -1887,7 +1901,7 @@ pub(crate) fn match_coerced<'r>(
             }
             continue;
         }
-        if let Some(c) = score_host(registry, id, sig_of(id), &srcs) {
+        if let Some(c) = score_host(registry, id, sig_of(id), &srcs, tys) {
             cands.push(c);
         }
     }
@@ -1961,7 +1975,7 @@ pub(crate) fn match_coerced<'r>(
         if let Some(Some(hc)) = chosen.casts.get(i) {
             let arg = std::mem::replace(&mut rargs[i], RExpr::ConstNull);
             rargs[i] = host_cast_node(registry, hc, arg);
-            tys[i] = sig_resolved(registry, &hc.target);
+            tys[i] = hc.target_type(registry);
             note_host_call(params, registry, hc.func);
             continue;
         }
@@ -3996,6 +4010,9 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         if k.op && args.len() == 2 {
             return binary(args[0], &k.label, args[1]);
         }
+        if k.op && args.len() == 1 {
+            return format!("({} {})", k.label, render_rexpr(args[0]));
+        }
         let args: Vec<String> = args.into_iter().map(render_rexpr).collect();
         return format!("{}({})", k.label, args.join(", "));
     }
@@ -4297,6 +4314,13 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             op: Some(_),
             ..
         } if args.len() == 2 => binary(&args[0], name, &args[1]),
+        // A database's prefix operator (executor/opdef.rs) renders prefix, as unary minus does.
+        RExpr::HostFunc {
+            name,
+            args,
+            op: Some(_),
+            ..
+        } if args.len() == 1 => format!("({name} {})", render_rexpr(&args[0])),
         RExpr::HostFunc { name, args, .. } => explain_call(name, args),
         RExpr::ArrayFunc { func, args, .. } => explain_call(explain_array_func(func), args),
         RExpr::RangeFunc { func, args } => explain_call(explain_range_func(*func), args),
@@ -4716,6 +4740,12 @@ pub(crate) fn stmt_is_write(stmt: &Statement) -> bool {
             | Statement::CreateFunction(_)
             | Statement::DropFunction(_)
             | Statement::AlterFunction(_)
+            | Statement::CreateOperator(_)
+            | Statement::DropOperator(_)
+            | Statement::CreateAggregate(_)
+            | Statement::DropAggregate(_)
+            | Statement::CreateCast(_)
+            | Statement::DropCast(_)
             | Statement::CreateSequence(_)
             | Statement::AlterSequence(_)
             | Statement::DropSequence(_)
@@ -5031,6 +5061,12 @@ pub(crate) fn collect_stmt_privs(stmt: &Statement, req: &mut PrivReq) {
         | Statement::CreateFunction(_)
         | Statement::DropFunction(_)
         | Statement::AlterFunction(_)
+        | Statement::CreateOperator(_)
+        | Statement::DropOperator(_)
+        | Statement::CreateAggregate(_)
+        | Statement::DropAggregate(_)
+        | Statement::CreateCast(_)
+        | Statement::DropCast(_)
         | Statement::CreateSequence(_)
         | Statement::DropSequence(_)
         | Statement::AlterSequence(_)
@@ -5609,6 +5645,12 @@ pub(crate) fn stmt_kind(stmt: &Statement) -> &'static str {
         Statement::CreateFunction(_) => "CREATE FUNCTION",
         Statement::DropFunction(_) => "DROP FUNCTION",
         Statement::AlterFunction(_) => "ALTER FUNCTION",
+        Statement::CreateOperator(_) => "CREATE OPERATOR",
+        Statement::DropOperator(_) => "DROP OPERATOR",
+        Statement::CreateAggregate(_) => "CREATE AGGREGATE",
+        Statement::DropAggregate(_) => "DROP AGGREGATE",
+        Statement::CreateCast(_) => "CREATE CAST",
+        Statement::DropCast(_) => "DROP CAST",
         Statement::CreateSequence(_) => "CREATE SEQUENCE",
         Statement::AlterSequence(_) => "ALTER SEQUENCE",
         Statement::DropSequence(_) => "DROP SEQUENCE",
@@ -6480,7 +6522,7 @@ fn neg_host_node(
         0,
     );
     if let Some(c) = host_families_cast(registry, &ty, &fams, known) {
-        let target = sig_resolved(registry, &c.target);
+        let target = c.target_type(registry);
         if neg_result(&target).is_ok() {
             note_host_call(params, registry, c.func);
             return neg_node((host_cast_node(registry, c, rop), target));

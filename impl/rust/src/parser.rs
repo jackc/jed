@@ -29,6 +29,7 @@ use crate::stack::outline;
 use crate::token::Token;
 
 mod funcdef;
+mod opdef;
 
 /// Maximum expression / subquery / set-operation **nesting depth** a statement may reach
 /// (spec/design/cost.md §7; CLAUDE.md §13). The §13 native-stack-safety gate for untrusted
@@ -266,6 +267,41 @@ impl Parser {
             }
             Some("alter") if self.peek_keyword_at(1) == Some("function") => {
                 Ok(Statement::AlterFunction(self.parse_alter_function()?))
+            }
+            // CREATE / DROP OPERATOR, AGGREGATE and CAST (builtin-registration.md D12 item 7, step
+            // D12b): each object keyword is recognized positionally.
+            Some("create") if self.peek_keyword_at(1) == Some("operator") => {
+                Ok(Statement::CreateOperator(self.parse_create_operator()?))
+            }
+            Some("drop") if self.peek_keyword_at(1) == Some("operator") => {
+                Ok(Statement::DropOperator(self.parse_drop_operator()?))
+            }
+            Some("create") if self.at_create_aggregate() => {
+                Ok(Statement::CreateAggregate(self.parse_create_aggregate()?))
+            }
+            Some("drop") if self.peek_keyword_at(1) == Some("aggregate") => {
+                Ok(Statement::DropAggregate(self.parse_drop_aggregate()?))
+            }
+            Some("create") if self.peek_keyword_at(1) == Some("cast") => {
+                Ok(Statement::CreateCast(self.parse_create_cast()?))
+            }
+            Some("drop") if self.peek_keyword_at(1) == Some("cast") => {
+                Ok(Statement::DropCast(self.parse_drop_cast()?))
+            }
+            Some("alter")
+                if matches!(
+                    self.peek_keyword_at(1),
+                    Some("operator") | Some("aggregate")
+                ) =>
+            {
+                let what = self
+                    .peek_keyword_at(1)
+                    .unwrap_or_default()
+                    .to_ascii_uppercase();
+                Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    format!("ALTER {what} is not supported"),
+                ))
             }
             // CREATE / ALTER / DROP DOMAIN (domain.md §1) — DOMAIN is recognized positionally.
             Some("create") if self.peek_keyword_at(1).as_deref() == Some("domain") => {
@@ -9435,7 +9471,7 @@ fn is_table_ref_stop_keyword(kw: &str) -> bool {
 /// tokens — a generic operator, or a symbol jed ranks at the "any other operator" or pattern rung —
 /// and not the arithmetic, comparison or `=>` tokens, nor `^` (PostgreSQL's own `'^'` token, which
 /// has no prefix form). Unary `-` is parsed by its own rule.
-fn prefix_operator_symbol(t: &Token) -> Option<String> {
+pub(crate) fn prefix_operator_symbol(t: &Token) -> Option<String> {
     match t {
         Token::Op(s) if !is_caret(t) => Some(s.clone()),
         Token::Concat

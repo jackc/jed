@@ -580,6 +580,15 @@ impl Engine {
             SrfKind::JedFunctions => {
                 return snap.function_count().min(MAX_ESTIMATE as usize) as i64;
             }
+            SrfKind::JedOperators => {
+                return snap.operators_sorted().len().min(MAX_ESTIMATE as usize) as i64;
+            }
+            SrfKind::JedAggregates => {
+                return snap.aggregates_sorted().len().min(MAX_ESTIMATE as usize) as i64;
+            }
+            SrfKind::JedCasts => {
+                return snap.casts_sorted().len().min(MAX_ESTIMATE as usize) as i64;
+            }
             SrfKind::JedTypeFields => {
                 return snap
                     .composite_types_sorted()

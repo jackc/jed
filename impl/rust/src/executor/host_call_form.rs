@@ -569,7 +569,13 @@ fn build_host_call(
         // argument of its own type.
         let rargs = coerce_domain_arg_list(scope, f, rargs, params)?;
         return Ok(match call {
-            Some(c) => generic_host_call_node(reg, id, name, rargs, c),
+            Some(c) => {
+                let (mut r, t) = generic_host_call_node(reg, id, name, rargs, c);
+                if op && let RExpr::HostFunc { op: o, .. } = &mut r {
+                    *o = Some(host_operator_entry(reg, name, id));
+                }
+                (r, t)
+            }
             None => host_call_node(reg, id, name, rargs, op),
         });
     }

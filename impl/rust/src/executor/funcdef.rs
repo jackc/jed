@@ -235,6 +235,7 @@ impl Snapshot {
             domain: None,
             domain_array: false,
             table: None,
+            dt: None,
         };
         if let Some(k) = polymorphic_slot_kind(text) {
             out.pseudo = Some(k);
@@ -267,6 +268,7 @@ impl Snapshot {
             dt = Type::Array(Box::new(dt));
         }
         out.rt = resolved_type_of_snap(&dt, self);
+        out.dt = Some(dt);
         Ok(out)
     }
 
@@ -317,13 +319,14 @@ impl Snapshot {
     }
 
     /// The database's view of the host registry `base`: `base` itself when it has no definitions,
-    /// else `base`'s preloaded functions followed by its definitions in key order (ids from
-    /// `base.file_base`), built once per catalog generation.
+    /// else `base`'s preloaded functions followed by its function definitions in key order (ids
+    /// from `base.file_base`), then its operator, aggregate and cast definitions bound after the
+    /// preloaded ones ([`Snapshot::bind_definitions`]), built once per catalog generation.
     pub(crate) fn func_registry<'a>(
         &'a self,
         base: &'a Arc<ExtensionRegistry>,
     ) -> &'a ExtensionRegistry {
-        if self.functions.is_empty() {
+        if !self.has_definitions() {
             return base;
         }
         let key = Arc::as_ptr(base) as usize;
@@ -333,7 +336,11 @@ impl Snapshot {
                 .values()
                 .filter_map(|d| self.bind_func_def(base, d))
                 .collect();
-            (key, Arc::new(base.with_definitions(defs)))
+            let mut r = base.with_definitions(defs);
+            // The operators, aggregates and casts follow, bound to the functions above
+            // (opdef.rs).
+            self.bind_definitions(&mut r);
+            (key, Arc::new(r))
         });
         if *k == key { r } else { base }
     }
@@ -399,6 +406,8 @@ pub(crate) struct FuncBoundType {
     pub(crate) domain_array: bool,
     /// The table whose row type the type names (D12 item 1).
     pub(crate) table: Option<String>,
+    /// The declared type (a domain's base, an array's element type wrapped), for a concrete type.
+    pub(crate) dt: Option<Type>,
 }
 
 impl FuncBoundType {

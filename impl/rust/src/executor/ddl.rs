@@ -979,6 +979,15 @@ impl Engine {
                 reject_params_for_ddl(params)?;
                 self.execute_alter_function(af)
             }
+            Statement::CreateOperator(_)
+            | Statement::DropOperator(_)
+            | Statement::CreateAggregate(_)
+            | Statement::DropAggregate(_)
+            | Statement::CreateCast(_)
+            | Statement::DropCast(_) => {
+                reject_params_for_ddl(params)?;
+                self.execute_definition_stmt(stmt)
+            }
             Statement::CreateSequence(cs) => {
                 reject_params_for_ddl(params)?;
                 self.execute_create_sequence(cs)
@@ -2390,6 +2399,17 @@ impl Engine {
                         "renaming table {} is not supported while function {} names its row type",
                         at.name,
                         d.display()
+                    ),
+                ));
+            }
+            let set = snap.table_row_type_definitions(&at.name);
+            if !set.is_empty() {
+                return Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    format!(
+                        "renaming table {} is not supported while {} names its row type",
+                        at.name,
+                        set.first_desc()
                     ),
                 ));
             }

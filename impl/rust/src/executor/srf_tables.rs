@@ -22,6 +22,9 @@ pub(crate) fn catalog_rel_kind(name: &str) -> Option<SrfKind> {
         "jed_views" => Some(SrfKind::JedViews),
         "jed_matviews" => Some(SrfKind::JedMatviews),
         "jed_functions" => Some(SrfKind::JedFunctions),
+        "jed_operators" => Some(SrfKind::JedOperators),
+        "jed_aggregates" => Some(SrfKind::JedAggregates),
+        "jed_casts" => Some(SrfKind::JedCasts),
         _ => None,
     }
 }
@@ -255,6 +258,41 @@ pub(crate) fn catalog_rel_table(kind: SrfKind) -> Box<Table> {
                 col("arguments", ScalarType::Text, true),
                 col("result", ScalarType::Text, true),
                 col("kernel", ScalarType::Text, true),
+                col("definition", ScalarType::Text, true),
+            ],
+        ),
+        SrfKind::JedOperators => table(
+            "jed_operators",
+            vec![
+                col("name", ScalarType::Text, true),
+                col("left_type", ScalarType::Text, false),
+                col("right_type", ScalarType::Text, true),
+                col("function", ScalarType::Text, true),
+                col("commutator", ScalarType::Text, false),
+                col("negator", ScalarType::Text, false),
+                col("restrict", ScalarType::Text, true),
+                col("definition", ScalarType::Text, true),
+            ],
+        ),
+        SrfKind::JedAggregates => table(
+            "jed_aggregates",
+            vec![
+                col("name", ScalarType::Text, true),
+                col("arguments", ScalarType::Text, true),
+                col("transition_function", ScalarType::Text, true),
+                col("state_type", ScalarType::Text, true),
+                col("final_function", ScalarType::Text, false),
+                col("initial_condition", ScalarType::Text, false),
+                col("definition", ScalarType::Text, true),
+            ],
+        ),
+        SrfKind::JedCasts => table(
+            "jed_casts",
+            vec![
+                col("source", ScalarType::Text, true),
+                col("target", ScalarType::Text, true),
+                col("function", ScalarType::Text, true),
+                col("context", ScalarType::Text, true),
                 col("definition", ScalarType::Text, true),
             ],
         ),

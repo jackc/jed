@@ -112,6 +112,12 @@ import type {
   Overriding,
   ViewEdit,
   RowCount,
+  CreateOperator,
+  DropOperator,
+  CreateAggregate,
+  DropAggregate,
+  CreateCast,
+  DropCast,
 } from "./ast.ts";
 import {
   customParamValues,
@@ -517,6 +523,7 @@ import {
   missingGistErr,
   opclassIsDefault,
   unavailableHostColumn,
+  castTargetType,
   hostCastNode,
   gistHostMatch,
   hostExactSigMatch,
@@ -566,6 +573,8 @@ import {
   sameSig,
   sigEqual,
   sigIsHost,
+  CLOSED_OPERATORS,
+  type OperatorSelectivity,
 } from "./host_type.ts";
 import {
   declArrayElem,
@@ -616,8 +625,54 @@ import {
   rewriteColumnIdentifier,
   rewriteTableQualifier,
   textNamesIdentifier,
+  prefixOperatorSymbol,
 } from "./parser.ts";
-import { charCount, lex } from "./lexer.ts";
+import { charCount, isOperatorSymbol, lex, operatorToken } from "./lexer.ts";
+import {
+  type AggDef,
+  aggCreateStatement,
+  aggDisplay,
+  aggFunctionUsable,
+  aggKey,
+  builtinCastType,
+  builtinOperatorAcceptsDef,
+  type CastDef,
+  castCreateStatement,
+  castDefKey,
+  castDisplay,
+  castFunctionUsable,
+  castKey,
+  declaredDefType,
+  dedupeDefSet,
+  type DefSet,
+  type DefType,
+  defFunction,
+  definitionsNamingType,
+  definitionsUsing,
+  defRTs,
+  defSetDependencyLines,
+  defSetEmpty,
+  defSetFirstDesc,
+  defSetRemove,
+  defSetRestore,
+  defTypeOf,
+  defTypesDisplay,
+  defTypesOf,
+  defTypeSig,
+  emptyDefSet,
+  functionArgTypes,
+  functionResult,
+  operatorIndex,
+  operCreateStatement,
+  type OperDef,
+  operDefKey,
+  operDisplay,
+  operKey,
+  operPrefix,
+  parseDefText,
+  resolvedTypesEqual,
+  tableRowTypeDefinitions,
+} from "./opdef.ts";
 import type { Token } from "./token.ts";
 import { matviewNotSupported, notAMatview, qualifiesForConcurrentRefresh } from "./matviews.ts";
 import {
@@ -787,6 +842,7 @@ import {
   type AggregateDesc,
   OPERATORS,
   type OperatorDesc,
+  OVERLOADABLE_OPERATORS,
   SET_RETURNING,
   WINDOWS,
 } from "./operators.ts";
@@ -1760,7 +1816,55 @@ export function checkReservedName(kind: string, name: string): void {
 // FuncUse is an object that uses a function definition (funcUses): view names a view (dropped by
 // CASCADE); def a definition whose DEFAULT calls the function (dropped by CASCADE); neither for a
 // stored expression (0A000 under CASCADE).
-type FuncUse = { desc: string; view: string | null; def: FuncDef | null };
+// set is an operator, aggregate or cast whose function this is (opdef.ts), dropped by CASCADE.
+type FuncUse = { desc: string; view: string | null; def: FuncDef | null; set?: DefSet };
+
+// DefUse is a persisted use of a definition (useResolutions): a stored expression (desc only), a
+// view (dropped by CASCADE), or a function definition whose DEFAULT uses it (dropped by CASCADE).
+// print is how the use resolves: its resolved expressions, or its body's verbose plan, as EXPLAIN
+// renders them, or the error it fails with.
+type DefUse = { desc: string; view: string | null; def: FuncDef | null; print: string };
+
+// defFingerprint renders a resolution's outcome for useResolutions: the rendered expressions, or
+// the error's SQLSTATE.
+function defFingerprint(err: unknown, exprs: readonly (RExpr | null | undefined)[]): string {
+  if (err !== null) {
+    return err instanceof EngineError ? `!${err.state}` : "!?";
+  }
+  let out = "";
+  for (const e of exprs) {
+    if (e !== null && e !== undefined) out += renderRExpr(e);
+    out += "\u0000";
+  }
+  return out;
+}
+
+// effectiveLink is operator entry o's commutator (or negator) in a view, or the one its definition
+// declares when that names an operator not created yet (PostgreSQL's shell).
+function effectiveLink(linked: string, d: OperDef | undefined, commutator: boolean): string {
+  if (linked !== "" || d === undefined) return linked;
+  return commutator ? d.commutator : d.negator;
+}
+
+// selectivityNamed is the selectivity class RESTRICT names (null for none).
+function selectivityNamed(name: string): OperatorSelectivity | null {
+  const l = name.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  return l === "opaque" || l === "match" || l === "matching" ? l : null;
+}
+
+// overloadableSymbol reports a symbol a definition may bind: a generic operator, or a ranked symbol
+// whose built-in meaning an overload extends — never a closed comparison or pattern symbol (D8).
+function overloadableSymbol(symbol: string): boolean {
+  if (CLOSED_OPERATORS.includes(symbol)) return false;
+  return OVERLOADABLE_OPERATORS.includes(symbol) || operatorToken(symbol).kind === "op";
+}
+
+// aggregateNotFunction is DROP or ALTER FUNCTION naming an aggregate (PostgreSQL's 42809).
+function aggregateNotFunction(name: string): EngineError {
+  return engineError("wrong_object_type", `${JSON.stringify(name)} is an aggregate function`).hinted(
+    "Use DROP AGGREGATE to drop aggregate functions.",
+  );
+}
 
 // emptyPrivReq is an empty privilege requirement, for the walks that read the functions an
 // expression calls.
@@ -5487,6 +5591,14 @@ export class Engine {
       case "alterFunction":
         rejectParamsForDDL(params);
         return this.executeAlterFunction(stmt);
+      case "createOperator":
+      case "dropOperator":
+      case "createAggregate":
+      case "dropAggregate":
+      case "createCast":
+      case "dropCast":
+        rejectParamsForDDL(params);
+        return this.executeDefinitionStmt(stmt);
       case "createSequence":
         rejectParamsForDDL(params);
         return this.executeCreateSequence(stmt);
@@ -6152,6 +6264,9 @@ export class Engine {
     }
     if (srf.kind === "jed_types") return saturatingEstimateAdd(0n, BigInt(snap.types.size));
     if (srf.kind === "jed_functions") return saturatingEstimateAdd(0n, BigInt(snap.functions.size));
+    if (srf.kind === "jed_operators") return saturatingEstimateAdd(0n, BigInt(snap.operators.size));
+    if (srf.kind === "jed_aggregates") return saturatingEstimateAdd(0n, BigInt(snap.aggregates.size));
+    if (srf.kind === "jed_casts") return saturatingEstimateAdd(0n, BigInt(snap.casts.size));
     if (srf.kind === "jed_type_fields") {
       let fields = 0n;
       for (const ty of snap.types.values())
@@ -8659,7 +8774,7 @@ export class Engine {
             storeValue(lit, sty, decimal, varcharLen, temporal, false, def.name, this.inputZone()),
           );
         } else {
-          rejectDefaultStructure(def.default.expr, this.session.environment.hostFunctions());
+          rejectDefaultStructure(def.default.expr, this.hostRegistry());
           const ds = Scope.empty(this);
           const dr = resolve(
             ds,
@@ -8823,7 +8938,7 @@ export class Engine {
       // Structural rejections first (a single pre-walk — a documented micro-order
       // divergence from PG, which interleaves them with name/type resolution): subquery
       // 0A000, aggregate 42803, bind parameter 42P02 (constraints.md §4.1).
-      rejectCheckStructure(def.expr, this.session.environment.hostFunctions());
+      rejectCheckStructure(def.expr, this.hostRegistry());
       const scope = Scope.single(this, table);
       const { node, type } = resolve(
         scope,
@@ -9933,7 +10048,7 @@ export class Engine {
   private admitGeneratedExpr(table: Table, ci: number): void {
     const col = table.columns[ci]!;
     const ge = col.generated!;
-    rejectGeneratedStructure(ge.expr, this.session.environment.hostFunctions());
+    rejectGeneratedStructure(ge.expr, this.hostRegistry());
     const scope = Scope.single(this, rawGeneratedTable(table));
     const pt = new ParamTypes();
     pt.indexContext = true;
@@ -10402,6 +10517,13 @@ export class Engine {
         throw engineError(
           "feature_not_supported",
           `renaming table ${at.name} is not supported while function ${funcDisplay(defs[0]!)} names its row type`,
+        );
+      }
+      const set = tableRowTypeDefinitions(this.readSnap(), at.name);
+      if (!defSetEmpty(set)) {
+        throw engineError(
+          "feature_not_supported",
+          `renaming table ${at.name} is not supported while ${defSetFirstDesc(set)} names its row type`,
         );
       }
     }
@@ -11174,7 +11296,7 @@ export class Engine {
             }
             if (c.kind === "check") {
               const d = c.def;
-              rejectCheckStructure(d.expr, this.session.environment.hostFunctions());
+              rejectCheckStructure(d.expr, this.hostRegistry());
               const { node: rn, type: rt } = resolve(
                 Scope.single(this, table),
                 d.expr,
@@ -12493,7 +12615,7 @@ export class Engine {
   // PostgreSQL), a bare NULL field adapts — so a bad default fails at DDL time. Every application
   // re-evaluates it per row.
   private buildContainerDefault(ty: Type, colName: string, def: DefaultDef): DefaultExpr {
-    rejectDefaultStructure(def.expr, this.session.environment.hostFunctions());
+    rejectDefaultStructure(def.expr, this.hostRegistry());
     resolveContainerDefault(
       Scope.empty(this),
       ty,
@@ -12531,7 +12653,7 @@ export class Engine {
           storeValue(lit, sty, null, null, null, false, name, this.inputZone()),
         );
       }
-      rejectDefaultStructure(def.expr, this.session.environment.hostFunctions());
+      rejectDefaultStructure(def.expr, this.hostRegistry());
       const ds = Scope.empty(this);
       const dr = resolve(
         ds,
@@ -12602,7 +12724,7 @@ export class Engine {
         defaultExpr: null,
       };
     }
-    rejectDefaultStructure(def.expr, this.session.environment.hostFunctions());
+    rejectDefaultStructure(def.expr, this.hostRegistry());
     const ds = Scope.empty(this);
     const dr = resolve(
       ds,
@@ -14014,6 +14136,9 @@ export class Engine {
     if (base?.isAggregate(cf.name) ?? false) {
       throw engineError("duplicate_function", `function ${cf.name}: a host aggregate has this name`);
     }
+    if (this.readSnap().aggregateNamed(cf.name)) {
+      throw engineError("duplicate_function", `function ${cf.name}: an aggregate has this name`);
+    }
     const snap = this.readSnap();
     const d: FuncDef = { name: cf.name, params: [], result: "", kernel: "", version: 0 };
     for (const p of cf.params) {
@@ -14055,6 +14180,19 @@ export class Engine {
     checkRestatedFacts(cf, k);
     const reg = this.hostRegistry();
     const entry = funcEntryOf(base, d, args, result, k, null);
+    // OR REPLACE keeps what an aggregate or cast needs of its function (opdef.ts).
+    if (old !== undefined) {
+      const deps = definitionsUsing(snap, old);
+      let why = "";
+      if (deps.aggs.length > 0) why = aggFunctionUsable(entry);
+      if (why === "" && deps.casts.length > 0) why = castFunctionUsable(entry);
+      if (why !== "") {
+        throw engineError(
+          "feature_not_supported",
+          `cannot replace function ${funcDisplay(old)}: an aggregate or cast uses it, and ${why}`,
+        );
+      }
+    }
     d.params.forEach((p, i) => {
       if (p.default !== null) this.checkFuncDefault(reg, entry, i, args[i]!);
     });
@@ -14104,10 +14242,12 @@ export class Engine {
       );
       const d = snap.functions.get(funcDefKey(r.name, types));
       if (d !== undefined) return d;
+      if (snap.aggregates.has(funcDefKey(r.name, types))) throw aggregateNotFunction(r.name);
       throw engineError("undefined_function", `function ${r.name}(${types.join(", ")}) does not exist`);
     }
     const defs = functionsNamed(snap, r.name);
     if (defs.length === 0) {
+      if (snap.aggregateNamed(r.name)) throw aggregateNotFunction(r.name);
       throw engineError(
         "undefined_function",
         `could not find a function named ${JSON.stringify(r.name)}`,
@@ -14224,6 +14364,27 @@ export class Engine {
         });
       }
     }
+    // The operators, aggregates and casts this definition computes (by its exact signature).
+    const deps = definitionsUsing(this.readSnap(), d);
+    for (const o of deps.ops) {
+      out.push({
+        desc: `operator ${operDisplay(o)}`,
+        view: null,
+        def: null,
+        set: { ops: [o], aggs: [], casts: [] },
+      });
+    }
+    for (const a of deps.aggs) {
+      out.push({
+        desc: `function ${aggDisplay(a)}`,
+        view: null,
+        def: null,
+        set: { ops: [], aggs: [a], casts: [] },
+      });
+    }
+    for (const c of deps.casts) {
+      out.push({ desc: castDisplay(c), view: null, def: null, set: { ops: [], aggs: [], casts: [c] } });
+    }
     for (const o of this.readSnap().functionsSorted()) {
       if (o === d || dropping.includes(o)) continue;
       if (
@@ -14240,6 +14401,7 @@ export class Engine {
   // dropFunctions drops definitions, with their users under CASCADE.
   private dropFunctions(drop: FuncDef[], cascade: boolean): void {
     const views: string[] = [];
+    const defs = emptyDefSet();
     const seen = new Set<FuncDef>();
     for (let i = 0; i < drop.length; i++) {
       const d = drop[i]!;
@@ -14263,6 +14425,10 @@ export class Engine {
           views.push(u.view);
         } else if (u.def !== null) {
           drop.push(u.def);
+        } else if (u.set !== undefined && !defSetEmpty(u.set)) {
+          defs.ops.push(...u.set.ops);
+          defs.aggs.push(...u.set.aggs);
+          defs.casts.push(...u.set.casts);
         } else {
           throw engineError(
             "feature_not_supported",
@@ -14270,6 +14436,11 @@ export class Engine {
           );
         }
       }
+    }
+    if (!defSetEmpty(defs)) {
+      // The operators, aggregates and casts go first, with their own users (CASCADE).
+      dedupeDefSet(defs);
+      this.dropDefinitions(defs, true);
     }
     if (views.length > 0) {
       for (const v of this.viewDropClosureAny(views)) this.removeViewScoped(v);
@@ -14280,10 +14451,13 @@ export class Engine {
   // dropTypeFunctions handles the function definitions naming a type a DROP TYPE or DROP DOMAIN
   // drops: 2BP01 under RESTRICT, dropped with their users under CASCADE (D12 item 3).
   private dropTypeFunctions(typeName: string, cascade: boolean): void {
-    const defs = functionsNamingType(this.readSnap(), typeName);
-    if (defs.length === 0) return;
+    const snap = this.readSnap();
+    const defs = functionsNamingType(snap, typeName);
+    const set = definitionsNamingType(snap, typeName);
+    if (defs.length === 0 && defSetEmpty(set)) return;
     if (!cascade) {
       const lines = defs.map((d) => `function ${funcDisplay(d)} depends on type ${typeName}`);
+      lines.push(...defSetDependencyLines(set, typeName));
       throw engineError(
         "dependent_objects_still_exist",
         `cannot drop type ${typeName} because other objects depend on it`,
@@ -14291,6 +14465,10 @@ export class Engine {
         .withDetail(lines.join("\n"))
         .hinted(DROP_CASCADE);
     }
+    // The operators, aggregates and casts naming the type (D12b), then the functions with what
+    // uses them.
+    this.dropDefinitions(set, true);
+    if (defs.length === 0) return;
     this.dropFunctions(defs, true);
   }
 
@@ -14300,9 +14478,16 @@ export class Engine {
   private dropTableFunctions(tables: readonly string[], cascade: boolean): void {
     const defs: FuncDef[] = [];
     const lines: string[] = [];
+    const set = emptyDefSet();
     let first = "";
     const seen = new Set<string>();
     for (const name of tables) {
+      const ts = tableRowTypeDefinitions(this.readSnap(), name);
+      if (!defSetEmpty(ts) && first === "") first = name;
+      set.ops.push(...ts.ops);
+      set.aggs.push(...ts.aggs);
+      set.casts.push(...ts.casts);
+      lines.push(...defSetDependencyLines(ts, name));
       for (const d of tableRowTypeFunctions(this.readSnap(), name)) {
         const key = funcKey(d);
         if (seen.has(key)) continue;
@@ -14312,7 +14497,8 @@ export class Engine {
         lines.push(`function ${funcDisplay(d)} depends on type ${name}`);
       }
     }
-    if (defs.length === 0) return;
+    dedupeDefSet(set);
+    if (defs.length === 0 && defSetEmpty(set)) return;
     if (!cascade) {
       throw engineError(
         "dependent_objects_still_exist",
@@ -14321,6 +14507,8 @@ export class Engine {
         .withDetail(lines.join("\n"))
         .hinted(DROP_CASCADE);
     }
+    this.dropDefinitions(set, true);
+    if (defs.length === 0) return;
     this.dropFunctions(defs, true);
   }
 
@@ -14384,6 +14572,12 @@ export class Engine {
         `function ${af.newName}: a built-in ${describeFuncKind(kind)} has this name`,
       );
     }
+    if (
+      this.readSnap().aggregateNamed(af.newName) ||
+      (this.session.environment.hostFunctions()?.isAggregate(af.newName) ?? false)
+    ) {
+      throw engineError("duplicate_function", `function ${af.newName}: an aggregate has this name`);
+    }
     const nd: FuncDef = { ...d, name: af.newName };
     if (this.readSnap().functions.has(funcKey(nd))) {
       throw engineError("duplicate_function", `function ${funcDisplay(nd)} already exists`);
@@ -14423,6 +14617,795 @@ export class Engine {
       ]);
     }
     return out;
+  }
+
+  // jedDefinitionRows generates the rows of the jed_operators, jed_aggregates or jed_casts catalog
+  // relation (introspection.md §5.7–§5.9): one row per definition of the qualified database, in
+  // catalog key order, its definition column a statement that recreates it.
+  private jedDefinitionRows(srf: SrfPlan, meter: Meter): Row[] {
+    const snap = this.snapForScope(srf.introspectScope!);
+    if (snap === undefined) {
+      throw engineError("undefined_table", `database "${srf.introspectScope}" is not attached`);
+    }
+    const textOrNull = (s: string): Value => (s === "" ? nullValue() : textValue(s));
+    const rows: Row[] = [];
+    switch (srf.kind) {
+      case "jed_operators":
+        for (const d of snap.operatorsSorted()) {
+          rows.push([
+            textValue(d.name),
+            textOrNull(d.left),
+            textValue(d.right),
+            textValue(d.func),
+            textOrNull(d.commutator),
+            textOrNull(d.negator),
+            textValue(d.restrict),
+            textValue(operCreateStatement(d)),
+          ]);
+        }
+        break;
+      case "jed_aggregates":
+        for (const d of snap.aggregatesSorted()) {
+          rows.push([
+            textValue(d.name),
+            textValue(d.args.join(", ")),
+            textValue(d.sfunc),
+            textValue(d.stype),
+            textOrNull(d.finalFunc),
+            d.initCond === null ? nullValue() : textValue(d.initCond),
+            textValue(aggCreateStatement(d)),
+          ]);
+        }
+        break;
+      case "jed_casts":
+        for (const d of snap.castsSorted()) {
+          rows.push([
+            textValue(d.source),
+            textValue(d.target),
+            textValue(d.func),
+            textValue(d.context),
+            textValue(castCreateStatement(d)),
+          ]);
+        }
+        break;
+    }
+    for (let i = 0; i < rows.length; i++) {
+      meter.guard();
+      meter.charge(COSTS.generatedRow);
+    }
+    return rows;
+  }
+
+  // --- CREATE / DROP OPERATOR, AGGREGATE and CAST (builtin-registration.md D12 item 7, D12b) -------
+  // The checks follow PostgreSQL's DefineOperator, DefineAggregate and CreateCast where they have
+  // them, and registerOperator, registerAggregate and registerCast (the preloaded tier's) where jed
+  // is stricter. A definition needs allow_ddl only: the functions it names already passed the kernel
+  // gate at CREATE FUNCTION, or are the environment's own preloaded functions.
+
+  // executeDefinitionStmt runs an operator, aggregate or cast definition statement.
+  private executeDefinitionStmt(
+    stmt: CreateOperator | DropOperator | CreateAggregate | DropAggregate | CreateCast | DropCast,
+  ): Outcome {
+    switch (stmt.kind) {
+      case "createOperator":
+        this.executeCreateOperator(stmt);
+        break;
+      case "dropOperator":
+        this.executeDropOperator(stmt);
+        break;
+      case "createAggregate":
+        this.executeCreateAggregate(stmt);
+        break;
+      case "dropAggregate":
+        this.executeDropAggregate(stmt);
+        break;
+      case "createCast":
+        this.executeCreateCast(stmt);
+        break;
+      case "dropCast":
+        this.executeDropCast(stmt);
+        break;
+    }
+    return { kind: "statement", cost: 0n, rowsAffected: null };
+  }
+
+  private executeCreateOperator(co: CreateOperator): void {
+    const sym = co.name;
+    if (!isOperatorSymbol(sym)) throw engineError("syntax_error", `"${sym}" is not an operator`);
+    if (!overloadableSymbol(sym)) {
+      // Comparison and pattern operators are closed (D8).
+      throw engineError("feature_not_supported", `operator ${sym} cannot be overloaded`);
+    }
+    if (!co.hasFunction) {
+      throw engineError("invalid_function_definition", "operator function must be specified");
+    }
+    if (co.right === null) {
+      if (co.left !== null) {
+        throw engineError(
+          "invalid_function_definition",
+          "operator right argument type must be specified",
+        ).withDetail("Postfix operators are not supported.");
+      }
+      throw engineError("invalid_function_definition", "operator argument types must be specified");
+    }
+    const prefix = co.left === null;
+    if (prefix && prefixOperatorSymbol(operatorToken(sym)) === null) {
+      throw engineError(
+        "feature_not_supported",
+        `a prefix operator ${sym} is not supported: the grammar parses no prefix form of ${sym}`,
+      );
+    }
+    const snap = this.readSnap();
+    const d: OperDef = {
+      name: sym,
+      left: "",
+      right: "",
+      func: co.func,
+      commutator: co.commutator,
+      negator: co.negator,
+      restrict: "opaque",
+    };
+    let lt: DefType | null = null;
+    if (!prefix) {
+      lt = declaredDefType(snap, "an operator", co.left!);
+      d.left = lt.sp;
+    }
+    const rt = declaredDefType(snap, "an operator", co.right);
+    d.right = rt.sp;
+    const args = prefix ? [rt] : [lt!, rt];
+    const reg = this.hostRegistry();
+    const fn = defFunction(reg, co.func, args);
+    if (fn === null) {
+      throw engineError(
+        "undefined_function",
+        `function ${co.func}(${defTypesDisplay(args)}) does not exist`,
+      );
+    }
+    if (
+      snap.operators.has(operKey(d)) ||
+      operatorIndex(reg!.operators, sym, lt, rt, prefix) >= 0 ||
+      (!prefix && builtinOperatorAcceptsDef(sym, lt, rt))
+    ) {
+      throw engineError("duplicate_function", `operator ${sym} already exists`);
+    }
+    const boolean = functionResult(snap, reg!.functionAt(fn)).kind === "bool";
+    if (co.hasRestrict) {
+      const sel = selectivityNamed(co.restrict);
+      if (sel === null) {
+        throw engineError(
+          "invalid_parameter_value",
+          `operator ${sym}: unknown selectivity class ${JSON.stringify(co.restrict)} (RESTRICT takes match, matching or opaque)`,
+        );
+      }
+      if (prefix) {
+        throw engineError(
+          "invalid_function_definition",
+          "only binary operators can have restriction selectivity",
+        );
+      }
+      if (!boolean) {
+        throw engineError(
+          "invalid_function_definition",
+          "only boolean operators can have restriction selectivity",
+        );
+      }
+      d.restrict = sel;
+    }
+    if (d.negator !== "" && !boolean) {
+      throw engineError("invalid_function_definition", "only boolean operators can have negators");
+    }
+    if (d.commutator !== "" && prefix) {
+      throw engineError("invalid_function_definition", "only binary operators can have commutators");
+    }
+    if (d.negator === sym) {
+      throw engineError("invalid_function_definition", "operator cannot be its own negator");
+    }
+    // The partners: one that exists must not be linked to another operator (PostgreSQL's
+    // OperatorUpd), and a negator must return boolean.
+    const ops = reg!.operators;
+    if (d.commutator !== "" && !(d.commutator === sym && lt!.sp === rt.sp)) {
+      const j = operatorIndex(ops, d.commutator, rt, lt, false);
+      if (j >= 0) {
+        const c = effectiveLink(ops[j]!.commutator, ops[j]!.def, true);
+        if (c !== "" && c !== sym) {
+          throw engineError(
+            "invalid_function_definition",
+            `commutator operator ${d.commutator} is already the commutator of operator ${c}`,
+          );
+        }
+      }
+    }
+    if (d.negator !== "") {
+      const j = operatorIndex(ops, d.negator, lt, rt, prefix);
+      if (j >= 0) {
+        if (functionResult(snap, reg!.functionAt(ops[j]!.fn)).kind !== "bool") {
+          throw engineError("invalid_function_definition", "only boolean operators can have negators");
+        }
+        const n = effectiveLink(ops[j]!.negator, ops[j]!.def, false);
+        if (n !== "" && n !== sym) {
+          throw engineError(
+            "invalid_function_definition",
+            `negator operator ${d.negator} is already the negator of operator ${n}`,
+          );
+        }
+      }
+    }
+    // A database operator that declared this one as its partner before it existed (PostgreSQL's
+    // shell): the link fills in.
+    for (const o of snap.operatorsSorted()) {
+      if (
+        !prefix &&
+        !operPrefix(o) &&
+        o.commutator === sym &&
+        o.left === d.right &&
+        o.right === d.left &&
+        operKey(o) !== operKey(d)
+      ) {
+        if (d.commutator === "") {
+          d.commutator = o.name;
+        } else if (d.commutator !== o.name) {
+          throw engineError(
+            "invalid_function_definition",
+            `operator ${sym} is already the commutator of operator ${o.name}`,
+          );
+        }
+      }
+      if (o.negator === sym && o.left === d.left && o.right === d.right) {
+        if (d.negator === "") {
+          d.negator = o.name;
+        } else if (d.negator !== o.name) {
+          throw engineError(
+            "invalid_function_definition",
+            `operator ${sym} is already the negator of operator ${o.name}`,
+          );
+        }
+      }
+    }
+    const w = this.working();
+    w.putOperator(d);
+    // The later of a pair links both: a database partner records this operator as its own.
+    if (d.commutator !== "") {
+      const p = w.operators.get(operDefKey(d.commutator, d.right, d.left));
+      if (p !== undefined && p !== d && p.commutator === "") w.putOperator({ ...p, commutator: sym });
+    }
+    if (d.negator !== "") {
+      const p = w.operators.get(operDefKey(d.negator, d.left, d.right));
+      if (p !== undefined && p.negator === "") w.putOperator({ ...p, negator: sym });
+    }
+  }
+
+  private executeDropOperator(dop: DropOperator): void {
+    const snap = this.readSnap();
+    const base = this.session.environment.hostFunctions();
+    const set = emptyDefSet();
+    const missingType = (e: unknown): boolean =>
+      dop.ifExists && e instanceof EngineError && e.state === "undefined_object";
+    outer: for (const r of dop.ops) {
+      let left = "";
+      let right: string;
+      let lt: DefType | null = null;
+      if (r.left !== null) {
+        try {
+          left = funcTypeSpelling(snap, r.left.typeName, r.left.array);
+        } catch (e) {
+          if (missingType(e)) continue outer;
+          throw e;
+        }
+        lt = defTypeOf(snap, left);
+      }
+      try {
+        right = funcTypeSpelling(snap, r.right.typeName, r.right.array);
+      } catch (e) {
+        if (missingType(e)) continue outer;
+        throw e;
+      }
+      const rt = defTypeOf(snap, right);
+      const d = snap.operators.get(operDefKey(r.name, left, right));
+      if (d === undefined) {
+        const prefix = r.left === null;
+        if (
+          operatorIndex(base?.operators ?? [], r.name, lt, rt, prefix) >= 0 ||
+          (!prefix && overloadableSymbol(r.name) && builtinOperatorAcceptsDef(r.name, lt, rt))
+        ) {
+          throw engineError(
+            "dependent_objects_still_exist",
+            `cannot drop operator ${r.name} because it is required by the database system`,
+          );
+        }
+        if (dop.ifExists) continue;
+        if (prefix) {
+          throw engineError("undefined_function", `operator does not exist: ${r.name} ${right}`);
+        }
+        throw engineError(
+          "undefined_function",
+          `operator does not exist: ${left} ${r.name} ${right}`,
+        );
+      }
+      if (!set.ops.includes(d)) set.ops.push(d);
+    }
+    this.dropDefinitions(set, dop.cascade);
+  }
+
+  private executeCreateAggregate(ca: CreateAggregate): void {
+    checkReservedName("function", ca.name);
+    // One kind per name (D10): a built-in or preloaded name of another kind, or a function.
+    const kind = builtinFuncKind(ca.name);
+    if (kind !== "none" && kind !== "aggregate") {
+      throw engineError(
+        "duplicate_function",
+        `aggregate ${ca.name}: a built-in ${describeFuncKind(kind)} has this name`,
+      );
+    }
+    const reg = this.hostRegistry();
+    if (reg !== null && reg.entries().some((f) => f.name === ca.name)) {
+      throw engineError("duplicate_function", `aggregate ${ca.name}: a function has this name`);
+    }
+    if (ca.sType === null) {
+      throw engineError("invalid_function_definition", "aggregate stype must be specified");
+    }
+    if (ca.sfunc === "") {
+      throw engineError("invalid_function_definition", "aggregate sfunc must be specified");
+    }
+    if (ca.args.length === 0) {
+      throw engineError("feature_not_supported", "an aggregate without arguments is not supported");
+    }
+    const snap = this.readSnap();
+    const args = ca.args.map((a) => declaredDefType(snap, "an aggregate", a));
+    const d: AggDef = {
+      name: ca.name,
+      args: args.map((a) => a.sp),
+      sfunc: ca.sfunc,
+      stype: "",
+      finalFunc: ca.finalFunc,
+      initCond: ca.initCond,
+    };
+    const state = declaredDefType(snap, "an aggregate", ca.sType);
+    d.stype = state.sp;
+    const stepArgs = [state, ...args];
+    const sf = defFunction(reg, ca.sfunc, stepArgs);
+    if (sf === null) {
+      throw engineError(
+        "undefined_function",
+        `function ${ca.sfunc}(${defTypesDisplay(stepArgs)}) does not exist`,
+      );
+    }
+    const sfn = reg!.functionAt(sf);
+    if (!resolvedTypeEqual(functionResult(snap, sfn), state.b.rt)) {
+      throw engineError(
+        "datatype_mismatch",
+        `return type of transition function ${ca.sfunc} is not ${state.sp}`,
+      );
+    }
+    let why = aggFunctionUsable(sfn);
+    if (why !== "") {
+      throw engineError(
+        "feature_not_supported",
+        `function ${ca.sfunc} cannot be an aggregate's transition function: ${why}`,
+      );
+    }
+    if (ca.finalFunc !== "") {
+      const ff = defFunction(reg, ca.finalFunc, [state]);
+      if (ff === null) {
+        throw engineError(
+          "undefined_function",
+          `function ${ca.finalFunc}(${state.sp}) does not exist`,
+        );
+      }
+      why = aggFunctionUsable(reg!.functionAt(ff));
+      if (why !== "") {
+        throw engineError(
+          "feature_not_supported",
+          `function ${ca.finalFunc} cannot be an aggregate's final function: ${why}`,
+        );
+      }
+    }
+    if (ca.initCond !== null) {
+      const v = parseDefText(snap, state, ca.initCond);
+      if (state.b.domain !== "") {
+        // PostgreSQL reads the initial condition by the domain's input, its constraints included
+        // (23514).
+        const plan = this.domainPlan(
+          state.b.dt!,
+          { name: state.b.domain, element: state.b.domainArray },
+          new ParamTypes(),
+        );
+        if (plan !== null) {
+          this.applyDomainPlan(plan, v, this.maintenanceEnv(this.session.statementRng()), new Meter());
+        }
+      }
+    } else if (!resolvedTypeEqual(args[0]!.b.rt, state.b.rt)) {
+      throw engineError(
+        "invalid_function_definition",
+        "must not omit initial value when transition function is strict and transition type is not compatible with input type",
+      );
+    }
+    let dup = snap.aggregates.has(aggKey(d));
+    for (const a of reg?.aggregates ?? []) {
+      if (a.name === d.name && a.def === null && resolvedTypesEqual(a.argResolved(), defRTs(args))) {
+        dup = true;
+      }
+    }
+    if (dup) {
+      throw engineError(
+        "duplicate_function",
+        `function ${JSON.stringify(d.name)} already exists with same argument types`,
+      );
+    }
+    this.working().putAggregate(d);
+  }
+
+  private executeDropAggregate(da: DropAggregate): void {
+    const snap = this.readSnap();
+    const base = this.session.environment.hostFunctions();
+    const set = emptyDefSet();
+    outer: for (const r of da.aggs) {
+      const types: string[] = [];
+      for (const a of r.args) {
+        try {
+          types.push(funcTypeSpelling(snap, a.typeName, a.array));
+        } catch (e) {
+          if (da.ifExists && e instanceof EngineError && e.state === "undefined_object") {
+            continue outer;
+          }
+          throw positionedAt(e, a.typeLoc);
+        }
+      }
+      const key = funcDefKey(r.name, types);
+      const d = snap.aggregates.get(key);
+      if (d === undefined) {
+        const f = snap.functions.get(key);
+        if (f !== undefined) {
+          throw engineError("wrong_object_type", `function ${funcDisplay(f)} is not an aggregate`);
+        }
+        const dts = defTypesOf(snap, types);
+        const required = (): EngineError =>
+          engineError(
+            "dependent_objects_still_exist",
+            `cannot drop function ${r.name}(${types.join(", ")}) because it is required by the database system`,
+          );
+        if (isAggregateName(r.name)) throw required();
+        for (const a of base?.aggregates ?? []) {
+          if (dts !== null && a.name === r.name && resolvedTypesEqual(a.argResolved(), defRTs(dts))) {
+            throw required();
+          }
+        }
+        if (da.ifExists) continue;
+        throw engineError(
+          "undefined_function",
+          `aggregate ${r.name}(${types.join(", ")}) does not exist`,
+        );
+      }
+      if (!set.aggs.includes(d)) set.aggs.push(d);
+    }
+    this.dropDefinitions(set, da.cascade);
+  }
+
+  private executeCreateCast(cc: CreateCast): void {
+    const snap = this.readSnap();
+    const src = declaredDefType(snap, "a cast", cc.source);
+    const dst = declaredDefType(snap, "a cast", cc.target);
+    if (src.sp === dst.sp) {
+      throw engineError(
+        "invalid_object_definition",
+        "source data type and target data type are the same",
+      );
+    }
+    const reg = this.hostRegistry();
+    let fn: number;
+    if (cc.hasArgs) {
+      if (cc.funcArgs.length !== 1) {
+        throw engineError(
+          "feature_not_supported",
+          `a cast function taking ${cc.funcArgs.length} arguments is not supported: it takes the source value alone`,
+        );
+      }
+      const t = declaredDefType(snap, "a cast function", cc.funcArgs[0]!);
+      const id = defFunction(reg, cc.func, [t]);
+      if (id === null) {
+        throw engineError("undefined_function", `function ${cc.func}(${t.sp}) does not exist`);
+      }
+      fn = id;
+    } else {
+      const ids: number[] = [];
+      (reg?.entries() ?? []).forEach((f, i) => {
+        if (f.name === cc.func) ids.push(i);
+      });
+      if (ids.length === 0) {
+        throw engineError(
+          "undefined_function",
+          `could not find a function named ${JSON.stringify(cc.func)}`,
+        );
+      }
+      if (ids.length > 1) {
+        throw engineError(
+          "ambiguous_function",
+          `function name ${JSON.stringify(cc.func)} is not unique`,
+        ).hinted("Specify the argument list to select the function unambiguously.");
+      }
+      fn = ids[0]!;
+    }
+    const f = reg!.functionAt(fn);
+    if (f.argTypes.length !== 1 || (f.generic() && f.def === null)) {
+      throw engineError(
+        "feature_not_supported",
+        `function ${cc.func} cannot back a cast: it takes the source value alone, of a concrete type`,
+      );
+    }
+    const args = functionArgTypes(snap, f);
+    // PostgreSQL's rule: the argument matches the source or is binary-coercible from it (a domain
+    // is from its base), and the result matches the target or is binary-coercible to it.
+    if (!resolvedTypeEqual(args[0]!, src.b.rt)) {
+      throw engineError(
+        "invalid_object_definition",
+        "argument of cast function must match or be binary-coercible from source data type",
+      );
+    }
+    if (!resolvedTypeEqual(functionResult(snap, f), dst.b.rt)) {
+      throw engineError(
+        "invalid_object_definition",
+        "return data type of cast function must match or be binary-coercible to target data type",
+      );
+    }
+    const why = castFunctionUsable(f);
+    if (why !== "") {
+      throw engineError("feature_not_supported", `function ${cc.func} cannot back a cast: ${why}`);
+    }
+    const d: CastDef = { source: src.sp, target: dst.sp, func: cc.func, context: cc.context };
+    const ssig = defTypeSig(src);
+    const dsig = defTypeSig(dst);
+    let exists = snap.casts.has(castKey(d));
+    if (ssig !== null && dsig !== null) exists = exists || reg!.lookupCast(ssig, dsig) !== null;
+    if (exists) {
+      throw engineError(
+        "duplicate_object",
+        `cast from type ${src.sp} to type ${dst.sp} already exists`,
+      );
+    }
+    if (cc.context === "implicit" && builtinCastType(src) && builtinCastType(dst)) {
+      throw engineError(
+        "feature_not_supported",
+        "an implicit cast between two built-in types is not supported",
+      );
+    }
+    // A cast to or from a domain is created and ignored, as in PostgreSQL ("cast will be ignored
+    // because the source data type is a domain"): every cast applies to the domain's base.
+    this.working().putCast(d);
+  }
+
+  private executeDropCast(dc: DropCast): void {
+    const snap = this.readSnap();
+    let src: string;
+    let dst: string;
+    try {
+      src = funcTypeSpelling(snap, dc.source.typeName, dc.source.array);
+      dst = funcTypeSpelling(snap, dc.target.typeName, dc.target.array);
+    } catch (e) {
+      if (dc.ifExists && e instanceof EngineError && e.state === "undefined_object") return;
+      throw e;
+    }
+    const d = snap.casts.get(castDefKey(src, dst));
+    if (d === undefined) {
+      const st = defTypeOf(snap, src);
+      const tt = defTypeOf(snap, dst);
+      const s = st !== null ? defTypeSig(st) : null;
+      const t = tt !== null ? defTypeSig(tt) : null;
+      if (s !== null && t !== null) {
+        const base = this.session.environment.hostFunctions();
+        if (base !== null && base.lookupCast(s, t) !== null) {
+          throw engineError(
+            "dependent_objects_still_exist",
+            `cannot drop cast from ${src} to ${dst} because it is required by the database system`,
+          );
+        }
+      }
+      if (dc.ifExists) return;
+      throw engineError("undefined_object", `cast from type ${src} to type ${dst} does not exist`);
+    }
+    this.dropDefinitions({ ops: [], aggs: [], casts: [d] }, dc.cascade);
+  }
+
+  // planPrint renders a view body's verbose plan (fingerprint's form for a view).
+  private planPrint(body: QueryExpr): string {
+    let plan: QueryPlan;
+    const r = new ExplainRender();
+    r.verbose = true;
+    try {
+      plan = this.traceViewBody(body).plan;
+      this.renderQueryPlan(r, plan, 0);
+    } catch (e) {
+      return defFingerprint(e, []);
+    }
+    let out = "";
+    for (const row of r.rows) out += `${row.depth}\u0000${row.node}\u0000${row.detail}\u0000`;
+    return out;
+  }
+
+  // useResolutions re-resolves every persisted expression of the database — each table's CHECKs,
+  // column defaults, generation expressions and index keys and predicates, each domain's CHECKs, each
+  // view's body and each function definition's DEFAULTs — and renders how each resolves. An operator,
+  // aggregate or cast is named by no text a use could be matched by (an implicit cast is named by
+  // none at all), so its uses are found by resolution: a use that resolves otherwise without it —
+  // failing, or through another function or cast — depends on it (builtin-registration.md D12 item 7).
+  private useResolutions(): DefUse[] {
+    const out: DefUse[] = [];
+    const attempt = (f: () => (RExpr | null | undefined)[]): string => {
+      try {
+        return defFingerprint(null, f());
+      } catch (e) {
+        return defFingerprint(e, []);
+      }
+    };
+    for (const snap of [this.readSnap(), this.tempSnap()]) {
+      for (const t of snap.tablesSorted()) {
+        for (const ck of t.checks) {
+          if (ck.unparsed === true) continue;
+          out.push({
+            desc: `constraint ${ck.name} on table ${quoteIdentifier(t.name)}`,
+            view: null,
+            def: null,
+            print: attempt(() => [
+              resolve(Scope.single(this, t), ck.expr, null, NO_AGG_CTX(), new ParamTypes()).node,
+            ]),
+          });
+        }
+        t.columns.forEach((c, i) => {
+          if (!c.generated && c.defaultExpr === null) return;
+          const need = t.columns.map((_, j) => j === i);
+          const desc = c.generated
+            ? `column ${c.name} of table ${quoteIdentifier(t.name)}`
+            : `default value for column ${c.name} of table ${quoteIdentifier(t.name)}`;
+          out.push({
+            desc,
+            view: null,
+            def: null,
+            print: attempt(() => this.resolveDefaultExprsFor(t, need, new ParamTypes())),
+          });
+        });
+        for (const ix of t.indexes) {
+          if (
+            ix.keys.some((k) => k.kind === "expr" && k.unparsed === true) ||
+            ix.predicate?.unparsed === true
+          ) {
+            continue;
+          }
+          out.push({
+            desc: `index ${quoteIdentifier(ix.name)}`,
+            view: null,
+            def: null,
+            print: attempt(() => {
+              const ri = this.resolveIndex(t, ix);
+              return [ri.predicate, ...ri.keys.map((k) => (k.kind === "expr" ? k.expr : null))];
+            }),
+          });
+        }
+      }
+    }
+    for (const dm of this.readSnap().domainsSorted()) {
+      for (const ck of dm.checks) {
+        if (ck.unparsed === true) continue;
+        out.push({
+          desc: `constraint ${ck.name} on type ${dm.name}`,
+          view: null,
+          def: null,
+          print: attempt(() => [this.compileDomainCheck(dm, ck, new ParamTypes())]),
+        });
+      }
+    }
+    for (const v of this.sessionViews()) {
+      if (v.body === null) continue;
+      out.push({
+        desc: `${this.viewKindWord(v.name)} ${quoteIdentifier(v.name)}`,
+        view: v.name,
+        def: null,
+        print: this.planPrint(v.body),
+      });
+    }
+    for (const o of this.readSnap().functionsSorted()) {
+      if (!o.params.some((p) => p.default !== null)) continue;
+      const exprs: RExpr[] = [];
+      let err: unknown = null;
+      for (const p of o.params) {
+        if (p.default === null || err !== null) continue;
+        const [name, array] = cutArraySuffix(p.type);
+        const cast: Expr = {
+          kind: "cast",
+          inner: p.default.expr,
+          typeName: array ? `${name}[]` : name,
+          typeMod: null,
+        };
+        try {
+          exprs.push(
+            resolve(new Scope([], this, null, false), cast, null, NO_AGG_CTX(), new ParamTypes())
+              .node,
+          );
+        } catch (e) {
+          err = e;
+        }
+      }
+      out.push({
+        desc: `function ${funcDisplay(o)}`,
+        view: null,
+        def: o,
+        print: defFingerprint(err, exprs),
+      });
+    }
+    return out;
+  }
+
+  // dropDefinitions drops a set of operators, aggregates and casts. Their uses (the objects
+  // useResolutions resolves otherwise without them) make it 2BP01, or under CASCADE drop the views
+  // and function definitions among them; a stored expression is 0A000 under CASCADE (DROP
+  // FUNCTION's rule, D12a). A dropped operator's partners lose their link to it, as PostgreSQL's do.
+  private dropDefinitions(set: DefSet, cascade: boolean): void {
+    if (defSetEmpty(set)) return;
+    const before = new Map<string, string>();
+    for (const u of this.useResolutions()) before.set(u.desc, u.print);
+    const w = this.working();
+    defSetRemove(set, w);
+    const uses = this.useResolutions().filter((u) => {
+      const p = before.get(u.desc);
+      return p !== undefined && p !== u.print;
+    });
+    if (uses.length > 0) {
+      const views: string[] = [];
+      const defs: FuncDef[] = [];
+      for (const u of uses) {
+        if (!cascade) {
+          defSetRestore(set, w);
+          const first = defSetFirstDesc(set);
+          const lines = uses.map((x) => `${x.desc} depends on ${first}`).sort(compareTextC);
+          throw engineError(
+            "dependent_objects_still_exist",
+            `cannot drop ${first} because other objects depend on it`,
+          )
+            .withDetail(lines.join("\n"))
+            .hinted(DROP_CASCADE);
+        }
+        if (u.view !== null) {
+          views.push(u.view);
+        } else if (u.def !== null) {
+          defs.push(u.def);
+        } else {
+          defSetRestore(set, w);
+          throw engineError(
+            "feature_not_supported",
+            `DROP ... CASCADE of ${defSetFirstDesc(set)} is not supported while a stored expression uses it: ${u.desc}`,
+          );
+        }
+      }
+      if (defs.length > 0) {
+        try {
+          this.dropFunctions(defs, true);
+        } catch (e) {
+          defSetRestore(set, w);
+          throw e;
+        }
+      }
+      if (views.length > 0) {
+        for (const v of this.viewDropClosureAny(views)) this.removeViewScoped(v);
+      }
+    }
+    // A partner of a dropped operator loses its link (PostgreSQL's OperatorUpd on delete).
+    for (const gone of set.ops) {
+      for (const o of w.operatorsSorted()) {
+        const n: OperDef = { ...o };
+        let changed = false;
+        if (
+          o.commutator === gone.name &&
+          !operPrefix(o) &&
+          o.left === gone.right &&
+          o.right === gone.left
+        ) {
+          n.commutator = "";
+          changed = true;
+        }
+        if (o.negator === gone.name && o.left === gone.left && o.right === gone.right) {
+          n.negator = "";
+          changed = true;
+        }
+        if (changed) w.putOperator(n);
+      }
+    }
   }
 
   // --- CREATE / ALTER / DROP DOMAIN (spec/design/domain.md §1, §5, §6) ---------------------------
@@ -14488,7 +15471,7 @@ export class Engine {
   // the structural rejections a table check has, resolution in the `value` scope, a boolean result,
   // and no host function.
   private validateDomainCheck(d: DomainType, def: CheckDef): void {
-    rejectCheckStructure(def.expr, this.session.environment.hostFunctions());
+    rejectCheckStructure(def.expr, this.hostRegistry());
     const table = domainValueTable(d, this.readSnap().defaultCollation);
     const { node, type } = resolve(
       Scope.single(this, table),
@@ -16327,7 +17310,7 @@ export class Engine {
         }
       }
       hostLiteralSlots(
-        this.session.environment.hostFunctions(),
+        this.hostRegistry(),
         values,
         table.columns,
         provided,
@@ -16777,7 +17760,7 @@ export class Engine {
           // A host source of another type stores through a registered assignment (or implicit)
           // cast (host-types.md §5.2), applied per row below.
           const hc = hostStoreCast(
-            this.session.environment.hostFunctions(),
+            this.hostRegistry(),
             src,
             resolvedTypeOfCol(col.type, this),
           );
@@ -16825,7 +17808,7 @@ export class Engine {
         // A host source stores through a registered assignment (or implicit) cast (host-types.md
         // §5.2), applied per row below; the store then coerces it to the column's type modifier.
         const hc = hostStoreCast(
-          this.session.environment.hostFunctions(),
+          this.hostRegistry(),
           q.columnTypes[p]!,
           resolvedTypeOf(col.type.scalar),
         );
@@ -16902,7 +17885,7 @@ export class Engine {
         }
       }
       hostLiteralSlots(
-        this.session.environment.hostFunctions(),
+        this.hostRegistry(),
         values,
         table.columns,
         provided,
@@ -21879,7 +22862,7 @@ export class Engine {
               lname,
               bodyQuery,
               searchCycle,
-              this.session.environment.hostFunctions(),
+              this.hostRegistry(),
             )
           : { recursive: false as const, unionAll: false };
       if (shape.recursive) {
@@ -21937,7 +22920,7 @@ export class Engine {
           lname,
           shape.unionAll,
           added,
-          this.session.environment.hostFunctions(),
+          this.hostRegistry(),
           new Scope([], this, parent, true),
           ptypes,
         );
@@ -22420,7 +23403,7 @@ export class Engine {
         };
         const meter = this.session.newMeter();
         meter.accrued = totalCost.value;
-        const reg = this.session.environment.hostFunctions();
+        const reg = this.hostRegistry();
         applySetopConverts(reg, rt.convert, rr.rows, env, meter);
         totalCost.value = meter.accrued;
       }
@@ -23086,7 +24069,7 @@ export class Engine {
       return null;
     }
     const items = sel.items.kind === "list" ? sel.items.items : [];
-    const hosts = this.session.environment.hostFunctions();
+    const hosts = this.hostRegistry();
     const levelHas = (e: Expr) => exprHasAggregate(e, hosts) || exprHasWindow(e);
     if (items.some((it) => levelHas(it.expr))) return null;
     if (sel.orderBy.some((k) => k.expr !== null && levelHas(k.expr))) return null;
@@ -25105,7 +26088,7 @@ export class Engine {
     }
     let lhsConvert: (SetopConvert | null)[] | null = null;
     let rhsConvert: (SetopConvert | null)[] | null = null;
-    const hostReg = this.session.environment.hostFunctions();
+    const hostReg = this.hostRegistry();
     const columnTypes = lhs.columnTypes.map((l, i) => {
       const col = unifySetopArms(
         hostReg,
@@ -25227,7 +26210,7 @@ export class Engine {
     const meter = this.session.newMeter();
     meter.accrued = left.cost + right.cost;
     if (plan.lhsConvert !== null && plan.rhsConvert !== null) {
-      const reg = this.session.environment.hostFunctions();
+      const reg = this.hostRegistry();
       const env: EvalEnv = {
         params,
         outer,
@@ -26029,9 +27012,9 @@ export class Engine {
     // yet is still an aggregate query (the whole-table grand total).
     const isAgg =
       sel.groupBy.length > 0 ||
-      itemsHaveAggregate(sel.items, this.session.environment.hostFunctions()) ||
+      itemsHaveAggregate(sel.items, this.hostRegistry()) ||
       sel.having !== null ||
-      windowsHaveAggregate(sel.windows, this.session.environment.hostFunctions());
+      windowsHaveAggregate(sel.windows, this.hostRegistry());
     // A window query (a select-list OVER call) resolves its projection in a window-aware mode, where
     // bare columns read the input/grouped row and window calls collect into synthetic slots
     // (spec/design/window.md §5.1). A grouped query that ALSO windows is both collecting AND windowing
@@ -30584,6 +31567,11 @@ export class Engine {
         break;
       case "jed_functions":
         srfRows = this.jedFunctionsRows(srf, meter);
+        break;
+      case "jed_operators":
+      case "jed_aggregates":
+      case "jed_casts":
+        srfRows = this.jedDefinitionRows(srf, meter);
         break;
     }
     for (const row of srfRows) {
@@ -47414,7 +48402,12 @@ export type SrfKind =
   | "jed_matviews"
   // The jed_functions catalog relation (introspection.md §5.6) — one row per function definition of
   // the qualified database, in catalog key order.
-  | "jed_functions";
+  | "jed_functions"
+  // The jed_operators, jed_aggregates and jed_casts catalog relations (introspection.md §5.7–§5.9) —
+  // one row per definition of the qualified database, in catalog key order.
+  | "jed_operators"
+  | "jed_aggregates"
+  | "jed_casts";
 
 // SrfPlan is a resolved set-returning-function row source (spec/design/functions.md §10,
 // array-functions.md §9). kind selects the generator: generate_series(start, stop[, step]) (args =
@@ -47455,7 +48448,10 @@ export type CatalogRelKind =
   | "jed_type_fields"
   | "jed_views"
   | "jed_matviews"
-  | "jed_functions";
+  | "jed_functions"
+  | "jed_operators"
+  | "jed_aggregates"
+  | "jed_casts";
 
 export function catalogRelKind(name: string): CatalogRelKind | undefined {
   const lname = name;
@@ -47470,7 +48466,10 @@ export function catalogRelKind(name: string): CatalogRelKind | undefined {
     lname === "jed_type_fields" ||
     lname === "jed_views" ||
     lname === "jed_matviews" ||
-    lname === "jed_functions"
+    lname === "jed_functions" ||
+    lname === "jed_operators" ||
+    lname === "jed_aggregates" ||
+    lname === "jed_casts"
   ) {
     return lname;
   }
@@ -47640,6 +48639,35 @@ export function catalogRelTable(kind: CatalogRelKind): Table {
         col("arguments", "text", true),
         col("result", "text", true),
         col("kernel", "text", true),
+        col("definition", "text", true),
+      ]);
+    case "jed_operators":
+      return table("jed_operators", [
+        col("name", "text", true),
+        col("left_type", "text", false),
+        col("right_type", "text", true),
+        col("function", "text", true),
+        col("commutator", "text", false),
+        col("negator", "text", false),
+        col("restrict", "text", true),
+        col("definition", "text", true),
+      ]);
+    case "jed_aggregates":
+      return table("jed_aggregates", [
+        col("name", "text", true),
+        col("arguments", "text", true),
+        col("transition_function", "text", true),
+        col("state_type", "text", true),
+        col("final_function", "text", false),
+        col("initial_condition", "text", false),
+        col("definition", "text", true),
+      ]);
+    case "jed_casts":
+      return table("jed_casts", [
+        col("source", "text", true),
+        col("target", "text", true),
+        col("function", "text", true),
+        col("context", "text", true),
         col("definition", "text", true),
       ]);
     case "jed_matviews":
@@ -52150,6 +53178,17 @@ function resolveHostAggregateCall(
   const sigOf = (id: number): readonly HostSig[] => reg.aggregateAt(id).argTypes;
   let id = hostExactSigMatch(sigOf, ids, tys);
   if (id === null) {
+    // A database aggregate over a database type, an array or a range matches its arguments' types
+    // exactly (builtin-registration.md D12b).
+    for (const cand of ids) {
+      const a = reg.aggregateAt(cand);
+      if (a.argRTs !== null && resolvedTypesEqual(a.argRTs, tys)) {
+        id = cand;
+        break;
+      }
+    }
+  }
+  if (id === null) {
     const chosen = matchCoerced(
       scope,
       name,
@@ -52190,11 +53229,11 @@ function resolveHostAggregateCall(
   }
   if (id === null) throw noAggOverload(name);
   const h = reg.aggregateAt(id);
-  if (e.distinct) for (const t of h.argTypes) rejectJsonDistinct(sigResolved(t));
+  if (e.distinct) for (const t of h.argResolved()) rejectJsonDistinct(t);
   // The host code runs per row: a discarded lane attempt cannot take it back (cost.md §6.1).
   params.attemptUnsafe = true;
   const operand: RExpr = rargs.length > 1 ? { kind: "row", fields: rargs } : rargs[0]!;
-  return { operand, args: rargs, type: sigResolved(h.result), entry: h };
+  return { operand, args: rargs, type: h.resultType(), entry: h };
 }
 
 // rejectJsonDistinct: DISTINCT de-duplicates an aggregate's argument by equality, and json has none
@@ -53810,7 +54849,7 @@ function convertAggregateArgs(
     cnodes ??= nodes.slice();
     ctys ??= tys.slice();
     cnodes[i] = hostCastNode(reg, c, nodes[i]!);
-    ctys[i] = sigResolved(c.target);
+    ctys[i] = castTargetType(c);
   }
   if (cnodes === null || ctys === null) return null;
   // The cast's host code runs per row: a discarded lane attempt cannot take it back
@@ -54941,7 +55980,8 @@ export function resolveScalarFunc(
 // for a container), a bare numeric constant — which may also take the literal rows of the cost table
 // — or an unknown-typed bare NULL / $N (functions.md §9.1).
 export type ArgSource =
-  | { kind: "typed"; ty: ScalarType | null; host?: HostTypeEntry }
+  // rt is the value's type (absent for a source built for a scalar alone).
+  | { kind: "typed"; ty: ScalarType | null; host?: HostTypeEntry; rt?: ResolvedType }
   | { kind: "intLiteral"; value: bigint }
   | { kind: "decimalLiteral" }
   | { kind: "unknown" };
@@ -54951,8 +55991,8 @@ export function argSource(e: Expr, t: ResolvedType): ArgSource {
   if (e.kind === "literal" && e.literal.kind === "int")
     return { kind: "intLiteral", value: e.literal.int };
   if (e.kind === "literal" && e.literal.kind === "decimal") return { kind: "decimalLiteral" };
-  if (t.kind === "host") return { kind: "typed", ty: null, host: t.t };
-  return { kind: "typed", ty: resolvedToScalar(t) };
+  if (t.kind === "host") return { kind: "typed", ty: null, host: t.t, rt: t };
+  return { kind: "typed", ty: resolvedToScalar(t), rt: t };
 }
 
 // argSourceSig is a typed source's host signature type; null for an unknown or container argument. A
@@ -55079,6 +56119,16 @@ function scoreHost(
     }
     const own = argSourceSig(src);
     if (own !== null && sigEqual(own, slot)) {
+      targets.push(null);
+      continue;
+    }
+    if (own === null && src.kind === "typed" && src.host === undefined && src.rt !== undefined) {
+      // A catalog type's value reaches a slot only through a database's implicit catalog cast
+      // (builtin-registration.md D12b).
+      const hc = registry.catalogCast(src.rt, sigResolved(slot), "implicit");
+      if (hc === null) return null;
+      score += HOST_CAST_COST;
+      casts[i] = hc;
       targets.push(null);
       continue;
     }
@@ -55297,7 +56347,7 @@ function matchCoerced(
     const hc = chosen.casts?.[i] ?? null;
     if (hc !== null) {
       rargs[i] = hostCastNode(registry!, hc, rargs[i]!);
-      tys[i] = sigResolved(hc.target);
+      tys[i] = castTargetType(hc);
       noteHostCall(params, registry!, hc.fn);
       continue;
     }

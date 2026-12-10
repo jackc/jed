@@ -40,6 +40,9 @@ import {
 import { isSetReturningName } from "./generated.ts";
 import { isHandResolvedName } from "./host_resolve.ts";
 import { canonicalName, inRange } from "./types.ts";
+import type { ResolvedType } from "./executor.ts";
+import type { AggDef } from "./opdef.ts";
+import { sigResolved } from "./host_resolve.ts";
 import { byteaValue, type Value } from "./value.ts";
 
 // HostAggregateStep folds one row into a host aggregate's state and returns the new state. `ctx` is the
@@ -124,6 +127,25 @@ export class HostAggEntry {
   // The call context every step and final is bound on (host_context.ts): a step runs to completion
   // before the next, so one context per entry serves every call.
   private readonly ctx = new HostContext();
+  // def is the database's aggregate definition this entry binds (opdef.ts), null for a preloaded
+  // one: its defStep and defFinal call the functions the definition names, under the fold's meter.
+  def: AggDef | null = null;
+  defStep: ((m: Meter, state: Value, args: Value[]) => Value) | null = null;
+  defFinal: ((m: Meter | null, state: Value) => Value) | null = null;
+  // argRTs and resultRT are a database aggregate's argument and result types (a database type, an
+  // array or a range has no signature type: argTypes and result hold NO_SIG there); null otherwise.
+  argRTs: ResolvedType[] | null = null;
+  resultRT: ResolvedType | null = null;
+
+  // resultType is the aggregate's result type.
+  resultType(): ResolvedType {
+    return this.resultRT ?? sigResolved(this.result);
+  }
+
+  // argResolved is the aggregate's argument types.
+  argResolved(): ResolvedType[] {
+    return this.argRTs ?? this.argTypes.map(sigResolved);
+  }
 
   constructor(
     name: string,
@@ -163,7 +185,7 @@ export class HostAggEntry {
     if (initial !== null && initial.kind === "host" && sigIsHost(state)) {
       initial = retagHost(initial, state);
     }
-    return new HostAggEntry(
+    const e = new HostAggEntry(
       this.name,
       this.argTypes.map((t) => remapSig(t, remap)),
       state,
@@ -177,6 +199,12 @@ export class HostAggEntry {
       this.cost,
       this.componentId,
     );
+    e.def = this.def;
+    e.defStep = this.defStep;
+    e.defFinal = this.defFinal;
+    e.argRTs = this.argRTs;
+    e.resultRT = this.resultRT;
+    return e;
   }
 
   // fresh is a new group's state: the initial state (begun), or none.
@@ -211,6 +239,14 @@ export class HostAggEntry {
     if (st.cur === null) return;
     m.charge(this.cost);
     m.guard();
+    if (this.defStep !== null) {
+      // A database aggregate's step is its transition function's call, whose result is checked
+      // against the function's type, the state type.
+      const next = this.defStep(m, st.cur, args);
+      cancellationCheckpoint();
+      st.cur = next.kind === "null" ? null : next;
+      return;
+    }
     const ctx = this.ctx;
     ctx.bindAgg(this, m);
     const next = this.callStep(ctx, coerceSigArg(this.state, st.cur), args);
@@ -254,6 +290,8 @@ export class HostAggEntry {
   // against the result type, or the state.
   finalize(state: Value | null, m: Meter | null = null): Value {
     if (state === null) return { kind: "null" };
+    // A database aggregate's final is checked by the final function's call.
+    if (this.defFinal !== null) return this.defFinal(m, state);
     if (this.final === null) return state;
     const ctx = this.ctx;
     ctx.bindAgg(this, m);

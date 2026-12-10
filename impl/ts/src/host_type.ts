@@ -41,6 +41,7 @@ import {
 } from "./timestamp.ts";
 import type { Value } from "./value.ts";
 import type { ResolvedType } from "./executor.ts";
+import type { OperDef } from "./opdef.ts";
 import type { Decimal } from "./decimal.ts";
 import type { Interval } from "./interval.ts";
 import type { Typmod } from "./resolve.ts";
@@ -1517,6 +1518,11 @@ export type HostCastEntry = {
   target: HostSig;
   fn: number; // the host function id
   context: CastContext;
+  // srcRT and dstRT are a catalog cast's source and target (HostFunctions.catalogCasts, a database's
+  // CREATE CAST over a type no signature type names, builtin-registration.md D12b), whose signature
+  // types are NO_SIG; absent for a registered cast.
+  srcRT?: ResolvedType;
+  dstRT?: ResolvedType;
 };
 
 // HostOperatorEntry is a registered host operator (extensibility.md §4.2.2) with its declared
@@ -1531,6 +1537,11 @@ export type HostOperatorEntry = {
   commutator: string;
   negator: string;
   selectivity: OperatorSelectivity;
+  // prefix marks a prefix operator (left unset): a database's CREATE OPERATOR without LEFTARG
+  // (builtin-registration.md D12 item 7); the host API registers binary operators only.
+  prefix?: boolean;
+  // def is the database's operator definition this entry binds (opdef.ts), absent for a preloaded one.
+  def?: OperDef;
 };
 
 // ---- names -----------------------------------------------------------------------------------
@@ -1967,7 +1978,7 @@ export function hostKindOK(kind: number, classCode: number): boolean {
 // The comparison and pattern symbols no registration may bind (builtin-registration.md D8): their
 // meaning comes from a type's equality and order, or is the regex / LIKE match. `~~` and its
 // relatives are PostgreSQL's spellings of LIKE, which jed lexes as generic operators.
-const CLOSED_OPERATORS = [
+export const CLOSED_OPERATORS = [
   "=",
   "<>",
   "!=",
@@ -2015,7 +2026,7 @@ export function setBuiltinOperatorAcceptsHook(
 
 // builtinOperatorAccepts reports whether the built-in resolution of symbol accepts operands of types
 // left and right (extensibility.md §4.2.2: a registration it would always shadow is 42723).
-function builtinOperatorAccepts(symbol: string, left: HostSig, right: HostSig): boolean {
+export function builtinOperatorAccepts(symbol: string, left: HostSig, right: HostSig): boolean {
   if (sigIsHost(left) || sigIsHost(right)) {
     // The built-ins accept a host operand only in `||` beside text (host-types.md §3).
     if (symbol !== "||") return false;

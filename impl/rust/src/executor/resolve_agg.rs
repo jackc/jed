@@ -1856,7 +1856,7 @@ pub(crate) fn converted_agg_args(
     let mut ctys = tys.to_vec();
     for (i, c) in casts.iter().enumerate() {
         if let Some(c) = c {
-            ctys[i] = sig_resolved(registry, &c.target);
+            ctys[i] = c.target_type(registry);
         }
     }
     let literals = bare_string_literals(args);
@@ -1949,7 +1949,7 @@ pub(crate) fn converted_agg_overload(
     };
     let c = casts[0].expect("the one argument converts");
     let registry = host_registry(scope);
-    let ct = sig_resolved(registry, &c.target);
+    let ct = c.target_type(registry);
     match lookup_aggregate_overload(name, &ct) {
         Some(desc) => (Some(desc), host_cast_node(registry, c, r), ct),
         None => (None, r, t),
@@ -2577,6 +2577,16 @@ pub(crate) fn host_aggregate_over(
     // A host aggregate has no generic signature.
     let gen_of = |_: usize| None;
     let mut id = host_exact_sig_match(&sig_of, &ids, tys);
+    if id.is_none() {
+        // A database aggregate over a database type, an array or a range matches its arguments'
+        // types exactly (builtin-registration.md D12b).
+        id = ids.iter().copied().find(|&cand| {
+            reg.aggregate(cand)
+                .arg_rts
+                .as_ref()
+                .is_some_and(|a| a.as_slice() == &tys[..])
+        });
+    }
     if id.is_none()
         && let Some((chosen, _)) = match_coerced(
             scope, name, args, &ids, &sig_of, &gen_of, false, false, rargs, tys, sub, params, None,
@@ -2598,13 +2608,13 @@ pub(crate) fn host_aggregate_over(
     };
     let h = reg.aggregate(id);
     if distinct {
-        for t in &h.arg_types {
-            reject_json_distinct(&sig_resolved(reg, t))?;
+        for t in &h.arg_resolved(reg) {
+            reject_json_distinct(t)?;
         }
     }
     // The host code runs per row: a discarded lane attempt cannot take it back (cost.md §6.1).
     params.attempt_unsafe = true;
-    let result = sig_resolved(reg, &h.result);
+    let result = h.result_type(reg);
     let mut rargs = std::mem::take(rargs);
     let operand = if rargs.len() == 1 {
         rargs.pop().expect("one argument")

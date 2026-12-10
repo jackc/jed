@@ -215,6 +215,15 @@ impl<'a> HostContext<'a> {
         }
     }
 
+    /// The statement meter this context charges, when it owns one (an aggregate's step or final,
+    /// a one-row call).
+    pub(crate) fn meter_mut(&mut self) -> Option<&mut Meter> {
+        match &mut self.meter {
+            CtxMeter::Owned(m) => Some(&mut **m),
+            _ => None,
+        }
+    }
+
     /// Whether a speculative call used its context in a way that must happen at replay's point:
     /// the prefetch is then discarded.
     pub(crate) fn abandoned(&self) -> bool {

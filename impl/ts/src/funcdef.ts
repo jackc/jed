@@ -46,6 +46,7 @@ import {
   type KernelEntry,
   kernelComponent,
 } from "./kernel_registry.ts";
+import { bindDefinitions } from "./opdef.ts";
 import { rangeByName } from "./range.ts";
 import { resolve } from "./resolve.ts";
 import { ParamTypes, resolvedTypeOf, resolvedTypeOfCol, rtName, Scope } from "./scope.ts";
@@ -241,13 +242,14 @@ export function funcType(snap: Snapshot, text: string): FuncBoundType {
     throw engineError("undefined_object", `type ${base} does not exist`);
   }
   if (array) dt = arrayT(dt);
+  out.dt = dt;
   out.rt = resolvedTypeOfCol(dt, snap);
   return out;
 }
 
 // boundSlot is a bound type as a host signature slot: a pseudo-type's slot, one scalar or host
 // type, or a container or database type (exact, matched by resolvedTypeEqual).
-function boundSlot(t: FuncBoundType): HostSlot {
+export function boundSlot(t: FuncBoundType): HostSlot {
   if (t.pseudo) return { kind: t.poly!, sig: NO_SIG, ctype: null, family: "" };
   const sig = sigOfResolved(t.rt);
   if (sig !== null) return { kind: "exact", sig, ctype: null, family: "" };
@@ -508,12 +510,13 @@ export function bindFuncDef(
 }
 
 // funcRegistry is the database's view of the environment's host registry: the registry itself when
-// the database has no definitions, else its preloaded functions followed by the definitions in key
-// order (ids from fileBase), built once per catalog generation. With definitions and no registry of
+// the database has no definitions, else its preloaded functions followed by its function definitions
+// in key order (ids from fileBase), then its operator, aggregate and cast definitions bound after the
+// preloaded ones (opdef.ts bindDefinitions), built once per catalog generation. With definitions and no registry of
 // the environment's, the view is over the environment's empty one.
 export function funcRegistry(snap: Snapshot, env: Environment): HostFunctions | null {
   const base = env.hostFunctions();
-  if (snap.functions.size === 0) return base;
+  if (!snap.hasDefinitions()) return base;
   const c = snap.fnReg;
   if (c !== null && c.env === env && c.gen === snap.catGen) return c.reg;
   const b = base ?? env.definitionBase();
@@ -522,7 +525,11 @@ export function funcRegistry(snap: Snapshot, env: Environment): HostFunctions | 
     const e = bindFuncDef(snap, b, d);
     if (e !== null) defs.push(e);
   }
-  const reg = b.withDefinitions(defs);
+  let reg = b.withDefinitions(defs);
+  // The operators, aggregates and casts follow, bound to the functions above (opdef.ts).
+  if (snap.operators.size + snap.aggregates.size + snap.casts.size > 0) {
+    reg = bindDefinitions(snap, env, reg);
+  }
   snap.fnReg = { env, gen: snap.catGen, reg };
   return reg;
 }

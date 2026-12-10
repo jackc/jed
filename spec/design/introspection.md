@@ -7,7 +7,7 @@
 > **`jed_indexes` + `jed_constraints`** (slice I2 — §5.1), **`jed_statistics`** (P9 — §5.2),
 > **`jed_sequences` + `jed_types` + `jed_type_fields`** (slice I3 — §5.3), **`jed_views`** (§5.4),
 > **`jed_matviews`** (§5.5), **`jed_functions`** (§5.6), and **`jed_operators`**, **`jed_aggregates`**
-> and **`jed_casts`** (§5.7–§5.9; Go, Rust and TypeScript following).
+> and **`jed_casts`** (§5.7–§5.9).
 > [attached-databases.md](attached-databases.md) §3 owns the qualifier model the scoping rides;
 > [session.md](session.md) owns the privilege gating; [api.md](api.md) §7 owns the host handle —
 > which deliberately exposes **no** introspection convenience (the old `table_names()` was removed
@@ -609,7 +609,7 @@ are not rows: they are the environment's, not the database's. A type is its stor
 kernel's. A dump writes the `definition` of each row after the types it names. Corpus:
 `suites/ddl/create_function_jed.test`.
 
-## 5.7 `jed_operators` (operator definitions) — implemented (Go; Rust and TypeScript following)
+## 5.7 `jed_operators` (operator definitions) — implemented
 
 ```
 jed_operators(
@@ -624,7 +624,7 @@ jed_operators(
 )
 ```
 
-## 5.8 `jed_aggregates` (aggregate definitions) — implemented (Go; Rust and TypeScript following)
+## 5.8 `jed_aggregates` (aggregate definitions) — implemented
 
 ```
 jed_aggregates(
@@ -638,7 +638,7 @@ jed_aggregates(
 )
 ```
 
-## 5.9 `jed_casts` (cast definitions) — implemented (Go; Rust and TypeScript following)
+## 5.9 `jed_casts` (cast definitions) — implemented
 
 ```
 jed_casts(

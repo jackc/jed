@@ -61,6 +61,13 @@ pub(crate) const CAT_GROUP_DOMAIN: u8 = 9;
 pub(crate) const CAT_GROUP_TYPE_DIR: u8 = 10;
 /// The function entries (format v76, format.md *Function entry*; builtin-registration.md D12).
 pub(crate) const CAT_GROUP_FUNCTION: u8 = 11;
+/// The operator, aggregate and cast definitions (format v77): keyed `symbol(left,right)`,
+/// `name(arguments)` and `source,target`.
+pub(crate) const CAT_GROUP_OPERATOR: u8 = 12;
+pub(crate) const CAT_GROUP_AGGREGATE: u8 = 13;
+pub(crate) const CAT_GROUP_CAST: u8 = 14;
+/// The highest catalog group (format v77).
+pub(crate) const CAT_GROUP_MAX: u8 = CAT_GROUP_CAST;
 
 /// One catalog entry, or one edit of the tree: `body` `None` deletes the key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -399,6 +406,24 @@ impl Snapshot {
                 crate::format::func_entry_body(d),
             ));
         }
+        for d in self.operators_sorted() {
+            out.push(CatEntry::put(
+                cat_key(CAT_GROUP_OPERATOR, &d.key()),
+                crate::format::oper_entry_body(d),
+            ));
+        }
+        for d in self.aggregates_sorted() {
+            out.push(CatEntry::put(
+                cat_key(CAT_GROUP_AGGREGATE, &d.key()),
+                crate::format::agg_entry_body(d),
+            ));
+        }
+        for d in self.casts_sorted() {
+            out.push(CatEntry::put(
+                cat_key(CAT_GROUP_CAST, &d.key()),
+                crate::format::cast_entry_body(d),
+            ));
+        }
         out.extend_from_slice(dir_entries);
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
@@ -538,6 +563,52 @@ impl Snapshot {
                     for key in old.functions.keys() {
                         if !maps.functions.contains_key(key) {
                             let (k, want) = one(CAT_GROUP_FUNCTION, key, None);
+                            candidate(&k, want)?;
+                        }
+                    }
+                }
+                // Operator, aggregate and cast definitions (format v77).
+                if !Arc::ptr_eq(&old.operators, &maps.operators) {
+                    for (key, d) in maps.operators.iter() {
+                        if old.operators.get(key) != Some(d) {
+                            let body = crate::format::oper_entry_body(d);
+                            let (k, want) = one(CAT_GROUP_OPERATOR, key, Some(&body));
+                            candidate(&k, want)?;
+                        }
+                    }
+                    for key in old.operators.keys() {
+                        if !maps.operators.contains_key(key) {
+                            let (k, want) = one(CAT_GROUP_OPERATOR, key, None);
+                            candidate(&k, want)?;
+                        }
+                    }
+                }
+                if !Arc::ptr_eq(&old.aggregates, &maps.aggregates) {
+                    for (key, d) in maps.aggregates.iter() {
+                        if old.aggregates.get(key) != Some(d) {
+                            let body = crate::format::agg_entry_body(d);
+                            let (k, want) = one(CAT_GROUP_AGGREGATE, key, Some(&body));
+                            candidate(&k, want)?;
+                        }
+                    }
+                    for key in old.aggregates.keys() {
+                        if !maps.aggregates.contains_key(key) {
+                            let (k, want) = one(CAT_GROUP_AGGREGATE, key, None);
+                            candidate(&k, want)?;
+                        }
+                    }
+                }
+                if !Arc::ptr_eq(&old.casts, &maps.casts) {
+                    for (key, d) in maps.casts.iter() {
+                        if old.casts.get(key) != Some(d) {
+                            let body = crate::format::cast_entry_body(d);
+                            let (k, want) = one(CAT_GROUP_CAST, key, Some(&body));
+                            candidate(&k, want)?;
+                        }
+                    }
+                    for key in old.casts.keys() {
+                        if !maps.casts.contains_key(key) {
+                            let (k, want) = one(CAT_GROUP_CAST, key, None);
                             candidate(&k, want)?;
                         }
                     }
@@ -938,6 +1009,9 @@ pub(crate) struct CatLoaded {
     pub(crate) directory: Vec<CatEntry>,
     /// The function entries (group 11, v76) in key order, installed once every type is.
     pub(crate) functions: Vec<CatEntry>,
+    /// The operator, aggregate and cast entries (groups 12–14, v77) in key order, installed after
+    /// the functions.
+    pub(crate) definitions: Vec<CatEntry>,
 }
 
 /// Drop the catalog leaves under `n` from the pool: the load is the only reader of most of them
@@ -975,6 +1049,7 @@ pub(crate) fn load_catalog_tree(
         state: HashMap::new(),
         directory: Vec::new(),
         functions: Vec::new(),
+        definitions: Vec::new(),
     };
     // Each body is given back the fields its key carries, led by a kind byte (the entry stream the
     // loader's entry loop reads: 0 table, 1 type, 2 sequence, 3 collation, 4 statistics, 5 view,
@@ -1016,6 +1091,10 @@ pub(crate) fn load_catalog_tree(
             }
             CAT_GROUP_FUNCTION => {
                 out.functions.push(CatEntry::put(e.key, body));
+                continue;
+            }
+            CAT_GROUP_OPERATOR | CAT_GROUP_AGGREGATE | CAT_GROUP_CAST => {
+                out.definitions.push(CatEntry::put(e.key, body));
                 continue;
             }
             CAT_GROUP_TYPE => {
@@ -1081,14 +1160,14 @@ pub(crate) fn load_catalog_tree(
 }
 
 /// Split a catalog key (format.md *Catalog*, *Keys*) into its group, the name its `name_key` encodes
-/// (empty for the database entry) and its suffix. A group above 11, a malformed or unterminated
+/// (empty for the database entry) and its suffix. A group above 14, a malformed or unterminated
 /// `name_key`, a suffix of the wrong length for the group, or a name that is not valid UTF-8 is
 /// corruption.
 pub(crate) fn cat_split_key(key: &[u8]) -> Result<(u8, String, &[u8])> {
     let Some(&group) = key.first() else {
         return Err(corrupt("empty catalog key"));
     };
-    if group > CAT_GROUP_FUNCTION {
+    if group > CAT_GROUP_MAX {
         return Err(corrupt("unknown catalog entry group"));
     }
     if group == CAT_GROUP_DATABASE {

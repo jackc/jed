@@ -539,8 +539,9 @@ pub struct HostGistOpclass {
     pub consistent: Option<HostGistConsistent>,
 }
 
-/// Where a registered host cast applies (spec/design/host-types.md §5.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where a registered host cast applies (spec/design/host-types.md §5.2). Ordered by reach: an
+/// implicit cast also applies in an assignment, an assignment cast also explicitly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CastContext {
     /// Only `CAST(x AS T)` and `x::T`.
     Explicit,
@@ -2725,14 +2726,42 @@ pub(crate) fn builtin_type_name(name: &str) -> bool {
     )
 }
 
-/// A registered cast (host-types.md §5.2).
-#[derive(Clone, Debug)]
+/// A registered cast (host-types.md §5.2), or a database's catalog cast (D12b).
+#[derive(Clone)]
 pub(crate) struct HostCastEntry {
     pub(crate) source: SigType,
     pub(crate) target: SigType,
     /// The host function id.
     pub(crate) func: usize,
     pub(crate) context: CastContext,
+    /// A catalog cast's source and target ([`HostTypeRegistry::catalog_casts`]), whose signature
+    /// types are the placeholder; `None` for a registered cast.
+    pub(crate) src_rt: Option<crate::executor::ResolvedType>,
+    pub(crate) dst_rt: Option<crate::executor::ResolvedType>,
+}
+
+impl std::fmt::Debug for HostCastEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostCastEntry")
+            .field("source", &self.source)
+            .field("target", &self.target)
+            .field("func", &self.func)
+            .field("context", &self.context)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HostCastEntry {
+    /// The type the cast converts to (its signature target as `registry` resolves it).
+    pub(crate) fn target_type(
+        &self,
+        registry: &crate::extension::ExtensionRegistry,
+    ) -> crate::executor::ResolvedType {
+        match &self.dst_rt {
+            Some(t) => t.clone(),
+            None => crate::executor::sig_resolved(registry, &self.target),
+        }
+    }
 }
 
 /// A registered host operator (extensibility.md §4.2.2) with its declared planner facts
@@ -2748,6 +2777,13 @@ pub(crate) struct HostOperatorEntry {
     pub(crate) commutator: Option<String>,
     pub(crate) negator: Option<String>,
     pub(crate) selectivity: Selectivity,
+    /// A prefix operator (no left operand, `left` the placeholder): a database's CREATE OPERATOR
+    /// without LEFTARG (builtin-registration.md D12 item 7); the host API registers binary operators
+    /// only.
+    pub(crate) prefix: bool,
+    /// The database's operator definition this entry binds (executor/opdef.rs), `None` for a
+    /// preloaded one.
+    pub(crate) def: Option<Arc<crate::executor::OperDef>>,
 }
 
 /// An operator's estimator selectivity class (spec/design/estimator.md §4): the fraction of a
@@ -2887,6 +2923,11 @@ pub(crate) struct HostTypeRegistry {
     /// The targets of the registered casts between two built-in types.
     pub(crate) builtin_cast_targets: Vec<ScalarType>,
     pub(crate) operators: Vec<HostOperatorEntry>,
+    /// A database's casts whose source or target is no signature type (an enum, composite or table
+    /// row type, an array or a range: CREATE CAST, builtin-registration.md D12b), matched by
+    /// resolved type ([`catalog_cast`](Self::catalog_cast)). Only a database's registry view has
+    /// them.
+    pub(crate) catalog_casts: Vec<HostCastEntry>,
 }
 
 impl HostTypeRegistry {
@@ -3217,12 +3258,37 @@ impl HostTypeRegistry {
             .filter(|c| c.context == CastContext::Implicit)
     }
 
-    /// The host operators registered for `symbol`, in registration order.
+    /// The binary host operators registered for `symbol`, in registration order.
     pub(crate) fn operators_for<'a>(
         &'a self,
         symbol: &'a str,
     ) -> impl Iterator<Item = &'a HostOperatorEntry> + 'a {
-        self.operators.iter().filter(move |o| o.symbol == symbol)
+        self.operators
+            .iter()
+            .filter(move |o| o.symbol == symbol && !o.prefix)
+    }
+
+    /// The prefix operators of `symbol` (a database's, executor/opdef.rs), in order.
+    pub(crate) fn prefix_operators_for<'a>(
+        &'a self,
+        symbol: &'a str,
+    ) -> impl Iterator<Item = &'a HostOperatorEntry> + 'a {
+        self.operators
+            .iter()
+            .filter(move |o| o.symbol == symbol && o.prefix)
+    }
+
+    /// A database's catalog cast from `from` to `to` that applies in context `ctx` (an assignment
+    /// cast in an assignment, an implicit one anywhere), if any (builtin-registration.md D12b).
+    pub(crate) fn catalog_cast(
+        &self,
+        from: &crate::executor::ResolvedType,
+        to: &crate::executor::ResolvedType,
+        ctx: CastContext,
+    ) -> Option<&HostCastEntry> {
+        self.catalog_casts.iter().find(|c| {
+            c.context >= ctx && c.src_rt.as_ref() == Some(from) && c.dst_rt.as_ref() == Some(to)
+        })
     }
 
     /// The index of the host operator `symbol` over `(left, right)` in `operators`.
@@ -3234,7 +3300,7 @@ impl HostTypeRegistry {
     ) -> Option<usize> {
         self.operators
             .iter()
-            .position(|o| o.symbol == symbol && o.left == *left && o.right == *right)
+            .position(|o| o.symbol == symbol && !o.prefix && o.left == *left && o.right == *right)
     }
 
     /// The host operator `symbol` whose function is `func` (within one symbol a function's exact

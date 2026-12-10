@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::extension::{ExtensionRegistry, HostFunction};
+use crate::host_type::CastContext;
 use crate::host_type::{DeclaredType, HostCastEntry, HostIdent, HostTypeRegistry};
 
 /// What one declared argument slot of a generic host function admits.
@@ -644,12 +645,7 @@ fn slot_conversion(
             && s.is_host()
         {
             let hc = host_slot_cast(reg, h, sl.family)?;
-            return Some((
-                HOST_CAST_COST,
-                sig_resolved(reg, &hc.target),
-                Some(hc.clone()),
-                false,
-            ));
+            return Some((HOST_CAST_COST, hc.target_type(reg), Some(hc.clone()), false));
         }
         let (c, to) = cheapest_coercion(&a.src, |to| {
             arg_family(&resolved_type_of(to)) == Some(sl.family)
@@ -660,6 +656,9 @@ fn slot_conversion(
         let ct = fresh_type(reg, ct);
         if a.ty == ct {
             return Some((0, a.ty.clone(), None, true));
+        }
+        if let Some(hc) = reg.hosts.catalog_cast(&a.ty, &ct, CastContext::Implicit) {
+            return Some((HOST_CAST_COST, ct.clone(), Some(hc.clone()), false));
         }
         // An array whose elements widen implicitly fills an array slot (PostgreSQL's implicit
         // array coercion over the element's implicit cast), at the element conversion's cost.
@@ -674,6 +673,13 @@ fn slot_conversion(
     let own = a.src.sig();
     if own.as_ref() == Some(&sl.sig) {
         return Some((0, sig_resolved(reg, &sl.sig), None, true));
+    }
+    if own.is_none() && matches!(a.src, ArgSource::Typed(None)) {
+        // A catalog type's value reaches a slot only through a database's implicit catalog cast
+        // (builtin-registration.md D12b).
+        let to = sig_resolved(reg, &sl.sig);
+        let hc = reg.hosts.catalog_cast(&a.ty, &to, CastContext::Implicit)?;
+        return Some((HOST_CAST_COST, to, Some(hc.clone()), false));
     }
     if sl.sig.is_host() || matches!(a.src, ArgSource::Host(_)) {
         let hc = reg.hosts.implicit_cast(own.as_ref()?, &sl.sig)?;
@@ -1038,7 +1044,7 @@ pub(crate) fn adopt_generic(
         } else if let Some(hc) = &b.casts[i] {
             let arg = std::mem::replace(&mut rargs[i], RExpr::ConstNull);
             rargs[i] = host_cast_node(reg, hc, arg);
-            ctys[i] = sig_resolved(reg, &hc.target);
+            ctys[i] = hc.target_type(reg);
             note_host_call(params, reg, hc.func);
         } else if a.numeric_literal() && a.ty != target && target != ResolvedType::Decimal {
             // A bare numeric constant is re-resolved in its target type (literal adaptation).

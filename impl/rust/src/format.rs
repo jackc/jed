@@ -244,7 +244,15 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // u8 flags (bit0 variadic, bit1 named, bit2 has_default) ‖ [u16 name] ‖ u16 type ‖ [u16 default
 // text] ‖ u16 result ‖ u16 kernel ‖ u32 kernel_version; no other byte changes
 // (spec/fileformat/format.md v76; builtin-registration.md D12).
-pub(crate) const FORMAT_VERSION: u16 = 76;
+// v77: operator, aggregate and cast definitions — catalog group 12 holds one entry per CREATE
+// OPERATOR, keyed symbol(left,right) (left empty for a prefix operator), its body u16 symbol ‖ u16
+// left ‖ u16 right ‖ u16 function ‖ u16 commutator ‖ u16 negator ‖ u8 restrict (0 opaque, 1 match,
+// 2 matching); group 13 one per CREATE AGGREGATE, keyed name(arguments), its body u16 name ‖ u16
+// arg_count ‖ arg types ‖ u16 sfunc ‖ u16 stype ‖ u16 finalfunc ‖ u8 flags (bit0 has_initcond) ‖
+// [u32 initcond]; group 14 one per CREATE CAST, keyed source,target, its body u16 source ‖ u16
+// target ‖ u16 function ‖ u8 context (0 explicit, 1 assignment, 2 implicit); no other byte changes
+// (spec/fileformat/format.md v77; builtin-registration.md D12 item 7).
+pub(crate) const FORMAT_VERSION: u16 = 77;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -3926,6 +3934,8 @@ impl Engine {
         // Function definitions (v76), once every type a signature may name is in place and before
         // any stored expression that may call one is resolved.
         install_loaded_functions(&mut snap, &tree_cat.functions)?;
+        // Operator, aggregate and cast definitions (v77), after the functions they name.
+        install_loaded_definitions(&mut snap, &tree_cat.definitions)?;
         validate_loaded_references(&snap)?;
         // Every domain's erased base names an existing composite / enum (domain.md §7).
         for d in snap.domains_sorted() {
@@ -10849,6 +10859,244 @@ fn install_loaded_functions(snap: &mut Snapshot, entries: &[CatEntry]) -> Result
         }
         snap.put_function(d);
     }
+    Ok(())
+}
+
+/// An aggregate entry's flag: the initial condition follows (format.md *Aggregate entry*, v77).
+const AGG_HAS_INITCOND: u8 = 1 << 0;
+
+/// An operator entry's body (format.md *Operator entry*, v77): the symbol, the left operand type
+/// (empty for a prefix operator), the right operand type, the function's name, the commutator and
+/// negator symbols (empty for none) and the restriction selectivity class (u8: 0 opaque, 1 match, 2
+/// matching).
+pub(crate) fn oper_entry_body(d: &crate::executor::OperDef) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_string(&mut out, &d.name);
+    push_string(&mut out, &d.left);
+    push_string(&mut out, &d.right);
+    push_string(&mut out, &d.function);
+    push_string(&mut out, &d.commutator);
+    push_string(&mut out, &d.negator);
+    out.push(match d.restrict {
+        crate::host_type::Selectivity::Opaque => 0,
+        crate::host_type::Selectivity::Match => 1,
+        crate::host_type::Selectivity::Matching => 2,
+    });
+    out
+}
+
+/// An aggregate entry's body (format.md *Aggregate entry*, v77): the name, the argument count and
+/// types, the transition function's name, the state type, the final function's name (empty for
+/// none), a flags byte (bit0 has_initcond) and, when set, the initial condition's text (u32
+/// length).
+pub(crate) fn agg_entry_body(d: &crate::executor::AggDef) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_string(&mut out, &d.name);
+    out.extend_from_slice(&(d.args.len() as u16).to_be_bytes());
+    for a in &d.args {
+        push_string(&mut out, a);
+    }
+    push_string(&mut out, &d.sfunc);
+    push_string(&mut out, &d.stype);
+    push_string(&mut out, &d.finalfunc);
+    match &d.initcond {
+        None => out.push(0),
+        Some(ic) => {
+            out.push(AGG_HAS_INITCOND);
+            out.extend_from_slice(&(ic.len() as u32).to_be_bytes());
+            out.extend_from_slice(ic.as_bytes());
+        }
+    }
+    out
+}
+
+/// A cast entry's body (format.md *Cast entry*, v77): the source and target types, the function's
+/// name and the context (u8: 0 explicit, 1 assignment, 2 implicit).
+pub(crate) fn cast_entry_body(d: &crate::executor::CastDef) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_string(&mut out, &d.source);
+    push_string(&mut out, &d.target);
+    push_string(&mut out, &d.function);
+    out.push(match d.context {
+        crate::host_type::CastContext::Explicit => 0,
+        crate::host_type::CastContext::Assignment => 1,
+        crate::host_type::CastContext::Implicit => 2,
+    });
+    out
+}
+
+/// XX001 unless a definition entry's body was read to its end and its key is the definition's.
+fn def_entry_end(what: &str, body: &[u8], pos: usize, key: &str, want: &str) -> Result<()> {
+    if pos != body.len() {
+        return Err(corrupt(&format!(
+            "a {what} entry's body is not the length its fields give"
+        )));
+    }
+    if key != want {
+        return Err(corrupt(&format!(
+            "a {what} entry's key is not its definition's"
+        )));
+    }
+    Ok(())
+}
+
+/// Decode the operator entry keyed `key` (XX001 for a body that does not decode, an empty symbol,
+/// right type or function, a selectivity class past 2, or a key that is not the definition's).
+pub(crate) fn decode_oper_entry(key: &str, body: &[u8]) -> Result<crate::executor::OperDef> {
+    let mut pos = 0usize;
+    let mut f = Vec::with_capacity(6);
+    for _ in 0..6 {
+        f.push(read_string(body, &mut pos)?);
+    }
+    let restrict = read_u8(body, &mut pos)?;
+    let mut f = f.into_iter();
+    let mut next = || f.next().expect("six fields");
+    let d = crate::executor::OperDef {
+        name: next(),
+        left: next(),
+        right: next(),
+        function: next(),
+        commutator: next(),
+        negator: next(),
+        restrict: match restrict {
+            0 => crate::host_type::Selectivity::Opaque,
+            1 => crate::host_type::Selectivity::Match,
+            2 => crate::host_type::Selectivity::Matching,
+            _ => crate::host_type::Selectivity::Opaque,
+        },
+    };
+    if d.name.is_empty() || d.right.is_empty() || d.function.is_empty() {
+        return Err(corrupt(
+            "an operator entry has an empty symbol, operand type or function",
+        ));
+    }
+    if restrict > 2 {
+        return Err(corrupt("an operator entry's selectivity class is unknown"));
+    }
+    def_entry_end("operator", body, pos, key, &d.key())?;
+    Ok(d)
+}
+
+/// Decode the aggregate entry keyed `key` (XX001 for a body that does not decode, no arguments, an
+/// empty name, transition function or state type, unknown flag bits, or a key that is not the
+/// definition's).
+pub(crate) fn decode_agg_entry(key: &str, body: &[u8]) -> Result<crate::executor::AggDef> {
+    let mut pos = 0usize;
+    let name = read_string(body, &mut pos)?;
+    let n = read_u16(body, &mut pos)?;
+    let mut args = Vec::with_capacity(usize::from(n).min(64));
+    for _ in 0..n {
+        args.push(read_string(body, &mut pos)?);
+    }
+    let sfunc = read_string(body, &mut pos)?;
+    let stype = read_string(body, &mut pos)?;
+    let finalfunc = read_string(body, &mut pos)?;
+    let flags = read_u8(body, &mut pos)?;
+    if flags & !AGG_HAS_INITCOND != 0 {
+        return Err(corrupt("an aggregate entry has unknown flag bits"));
+    }
+    let initcond = if flags & AGG_HAS_INITCOND != 0 {
+        Some(read_long_string(
+            body,
+            &mut pos,
+            "aggregate initial condition",
+        )?)
+    } else {
+        None
+    };
+    let d = crate::executor::AggDef {
+        name,
+        args,
+        sfunc,
+        stype,
+        finalfunc,
+        initcond,
+    };
+    if d.name.is_empty() || d.args.is_empty() || d.sfunc.is_empty() || d.stype.is_empty() {
+        return Err(corrupt(
+            "an aggregate entry has an empty name, argument list, transition function or state type",
+        ));
+    }
+    def_entry_end("aggregate", body, pos, key, &d.key())?;
+    Ok(d)
+}
+
+/// Decode the cast entry keyed `key` (XX001 for a body that does not decode, an empty type or
+/// function, a context past 2, or a key that is not the definition's).
+pub(crate) fn decode_cast_entry(key: &str, body: &[u8]) -> Result<crate::executor::CastDef> {
+    let mut pos = 0usize;
+    let source = read_string(body, &mut pos)?;
+    let target = read_string(body, &mut pos)?;
+    let function = read_string(body, &mut pos)?;
+    let ctx = read_u8(body, &mut pos)?;
+    let d = crate::executor::CastDef {
+        source,
+        target,
+        function,
+        context: match ctx {
+            1 => crate::host_type::CastContext::Assignment,
+            2 => crate::host_type::CastContext::Implicit,
+            _ => crate::host_type::CastContext::Explicit,
+        },
+    };
+    if d.source.is_empty() || d.target.is_empty() || d.function.is_empty() {
+        return Err(corrupt("a cast entry has an empty type or function"));
+    }
+    if ctx > 2 {
+        return Err(corrupt("a cast entry's context is unknown"));
+    }
+    def_entry_end("cast", body, pos, key, &d.key())?;
+    Ok(d)
+}
+
+/// Add the operator, aggregate and cast definitions a load read, after the function definitions:
+/// each type a definition names must exist in the file or the environment (XX001 otherwise). The
+/// functions are not looked for — a definition whose function the environment lacks is left out
+/// of the database's registry view, as a function whose kernel is missing is unavailable
+/// (builtin-registration.md D12 item 7).
+fn install_loaded_definitions(snap: &mut Snapshot, entries: &[CatEntry]) -> Result<()> {
+    let known = |snap: &Snapshot, what: &str, types: &[&str]| -> Result<()> {
+        for t in types {
+            if t.is_empty() {
+                continue;
+            }
+            if snap.func_type(t).is_err() {
+                return Err(corrupt(&format!(
+                    "{what} names a type the file does not hold: {t}"
+                )));
+            }
+        }
+        Ok(())
+    };
+    for e in entries {
+        let (group, key, _) = catalog_tree::cat_split_key(&e.key)?;
+        let body = e.body.as_deref().unwrap_or(&[]);
+        match group {
+            catalog_tree::CAT_GROUP_OPERATOR => {
+                let d = decode_oper_entry(&key, body)?;
+                known(
+                    snap,
+                    &format!("operator {}", d.display()),
+                    &[&d.left, &d.right],
+                )?;
+                snap.install_operator(key, d);
+            }
+            catalog_tree::CAT_GROUP_AGGREGATE => {
+                let d = decode_agg_entry(&key, body)?;
+                let mut types: Vec<&str> = vec![&d.stype];
+                types.extend(d.args.iter().map(String::as_str));
+                known(snap, &format!("aggregate {}", d.display()), &types)?;
+                snap.install_aggregate(key, d);
+            }
+            catalog_tree::CAT_GROUP_CAST => {
+                let d = decode_cast_entry(&key, body)?;
+                known(snap, &d.display(), &[&d.source, &d.target])?;
+                snap.install_cast(key, d);
+            }
+            _ => {}
+        }
+    }
+    snap.bump_cat_gen();
     Ok(())
 }
 

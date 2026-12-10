@@ -19,6 +19,7 @@ import {
   bareStringLiterals,
   Engine,
   familyMatches,
+  resolvedTypeEqual,
   type AggCtx,
   type FuncCallArgs,
   type RExpr,
@@ -54,6 +55,8 @@ import { hostTypmodIn, hostTypmodNode } from "./host_typmod.ts";
 import { prepareHostCall } from "./host_prepare.ts";
 import { callInfoOf } from "./host_typeinfo.ts";
 import { genericResult, NO_SIG } from "./host_signature.ts";
+import { coerceDomainArgs, funcTypeSpelling } from "./funcdef.ts";
+import { defTypeOf } from "./opdef.ts";
 import {
   callForms,
   checkNamedCall,
@@ -298,9 +301,23 @@ export function noteHostCall(params: ParamTypes | null, reg: HostFunctions, id: 
 // hostCastNode wraps arg in the registered cast's function call, which is strict whatever the
 // function declares (HostFunctionSpec.strict).
 export function hostCastNode(reg: HostFunctions, c: HostCastEntry, arg: RExpr): RExpr {
+  if (c.dstRT !== undefined) {
+    // A database's catalog cast (builtin-registration.md D12b): its function's call over the
+    // cast's own types.
+    const fn = reg.functionAt(c.fn);
+    const n = genericHostCallNode(reg, c.fn, fn.name, [arg], fn.argTypes, [c.srcRT!], c.dstRT)
+      .node as RExpr & { kind: "hostFunc" };
+    n.strict = true;
+    return n;
+  }
   const node = hostCallNode(reg, c.fn, reg.functionAt(c.fn).name, [arg], false).node;
   (node as RExpr & { kind: "hostFunc" }).strict = true;
   return node;
+}
+
+// castTargetType is the type cast c converts to.
+export function castTargetType(c: HostCastEntry): ResolvedType {
+  return c.dstRT ?? sigResolved(c.target);
 }
 
 // completeHostCall finishes host call node r of a call or operator whose arguments are args as
@@ -442,6 +459,7 @@ function resolveHostOperatorCall(
   const exact = hostExactMatch(reg, ids, tys);
   if (exact !== null) {
     noteHostCall(params, reg, exact);
+    coerceDomainArgs(scope, reg.functionAt(exact), rargs, params);
     const r = hostCallNode(reg, exact, sym, rargs, true);
     completeHostCall(scope, params, r.node, args);
     return r;
@@ -463,6 +481,7 @@ function resolveHostOperatorCall(
       rargs[i] = r.node;
       tys[i] = r.type;
       noteHostCall(params, reg, id);
+      coerceDomainArgs(scope, reg.functionAt(id), rargs, params);
       const call = hostCallNode(reg, id, sym, rargs, true);
       completeHostCall(scope, params, call.node, args);
       return call;
@@ -471,6 +490,41 @@ function resolveHostOperatorCall(
   const forms = plainForms(reg, ids);
   const coerced = resolveCoercedHostCall(scope, sym, forms, true, args, rargs, tys, ag, params);
   if (coerced !== null) return coerced;
+  if (literals !== null) {
+    return resolveHostLiteralCall(scope, sym, forms, true, args, rargs, tys, literals, ag, params);
+  }
+  return null;
+}
+
+// resolveHostPrefixOperator resolves a prefix operator over a database's prefix operators of sym
+// (CREATE OPERATOR without LEFTARG, builtin-registration.md D12 item 7) as a one-argument call of
+// their functions: an exact match, then implicit coercion, then an unknown-typed operand's adoption
+// (PostgreSQL's oper_select_candidate over the prefix candidates). null when none applies.
+function resolveHostPrefixOperator(
+  scope: Scope,
+  sym: string,
+  operand: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } | null {
+  const reg = hostRegistryOf(scope)!;
+  const ids = reg.prefixOperatorsFor(sym).map((o) => o.fn);
+  const forms = plainForms(reg, ids);
+  const args = [operand];
+  const r0 = resolveArg(scope, operand, null, ag, params);
+  const rargs = [r0.node];
+  const tys = [r0.type];
+  const exact = hostExactMatch(reg, ids, tys);
+  if (exact !== null) {
+    noteHostCall(params, reg, exact);
+    coerceDomainArgs(scope, reg.functionAt(exact), rargs, params);
+    const r = hostCallNode(reg, exact, sym, rargs, true);
+    completeHostCall(scope, params, r.node, args);
+    return r;
+  }
+  const coerced = resolveCoercedHostCall(scope, sym, forms, true, args, rargs, tys, ag, params);
+  if (coerced !== null) return coerced;
+  const literals = bareStringLiterals(args);
   if (literals !== null) {
     return resolveHostLiteralCall(scope, sym, forms, true, args, rargs, tys, literals, ag, params);
   }
@@ -491,6 +545,13 @@ export function resolveGenericOperator(
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
   if (lhs === null) {
+    const preg = hostRegistryOf(scope);
+    if (preg !== null && preg.prefixOperatorsFor(symbol).length > 0) {
+      const m = markProbe(ag, params);
+      const r = resolveHostPrefixOperator(scope, symbol, rhs, ag, params);
+      if (r !== null) return r;
+      rewindProbe(ag, params, m);
+    }
     const t = resolve(scope, rhs, null, ag, params).type;
     throw engineError("undefined_function", `operator does not exist: ${symbol} ${rtName(t)}`);
   }
@@ -1215,6 +1276,9 @@ export function resolveHostCast(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } | null {
+  // A database's cast over a catalog type (CREATE CAST, builtin-registration.md D12b).
+  const catalog = resolveCatalogCast(scope, e, ag, params);
+  if (catalog !== null) return catalog;
   // A registered cast between two built-in types (layout-classes.md §13.9 item 5).
   const builtin = resolveBuiltinRegisteredCast(scope, e, ag, params);
   if (builtin !== null) return builtin;
@@ -1282,6 +1346,50 @@ export function resolveHostCast(
   return null;
 }
 
+// resolveCatalogCast resolves CAST(x AS T) by a database's catalog cast of the pair (a CREATE CAST
+// whose source or target is an enum, composite or table row type, an array or a range,
+// builtin-registration.md D12b): the cast function's call. As in PostgreSQL, a database cast of the
+// pair wins over jed's own (an I/O cast, an element-wise array cast). null leaves the cast to the
+// other resolutions: an untyped literal, NULL or parameter operand (read by the target's input, not
+// cast), a target with a modifier or a domain target, or no catalog cast of the pair, rewinding what
+// the probe collected.
+function resolveCatalogCast(
+  scope: Scope,
+  e: Expr & { kind: "cast" },
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } | null {
+  const reg = hostRegistryOf(scope);
+  if (reg === null || reg.catalogCasts.length === 0) return null;
+  if (isAdaptableOperand(e.inner) || e.inner.kind === "param" || e.typeMod !== null) return null;
+  const snap = scope.catalog.typeCatalogSnap();
+  let sp: string;
+  try {
+    sp = funcTypeSpelling(snap, e.typeName, false);
+  } catch {
+    return null;
+  }
+  const t = defTypeOf(snap, sp);
+  if (t === null || t.b.domain !== "") return null;
+  const target = t.b.rt;
+  if (!reg.catalogCasts.some((c) => resolvedTypeEqual(c.dstRT!, target))) return null;
+  const m = markProbe(ag, params);
+  let r: { node: RExpr; type: ResolvedType };
+  try {
+    r = resolve(scope, e.inner, null, ag, params);
+  } catch {
+    rewindProbe(ag, params, m);
+    return null;
+  }
+  const cc = reg.catalogCast(r.type, target, "explicit");
+  if (cc === null) {
+    rewindProbe(ag, params, m);
+    return null;
+  }
+  noteHostCall(params, reg, cc.fn);
+  return { node: hostCastNode(reg, cc, r.node), type: target };
+}
+
 // hostAssignCast converts node (of type from) to the assignment target `to` by a registered
 // assignment or implicit cast (host-types.md §5.2); null when none applies.
 export function hostAssignCast(
@@ -1291,6 +1399,8 @@ export function hostAssignCast(
   to: ResolvedType,
 ): RExpr | null {
   const reg = hostRegistryOf(scope);
+  const cc = reg?.catalogCast(from, to, "assignment") ?? null;
+  if (cc !== null) return hostCastNode(reg!, cc, node);
   const src = sigOfResolved(from);
   const dst = sigOfResolved(to);
   if (reg === null || src === null || dst === null) return null;
@@ -1319,9 +1429,12 @@ export function hostAssignToScalar(
     cast = hostAssignCast(scope, node, type, to);
   } else {
     // A built-in value stores through a registered cast between two built-in types
-    // (layout-classes.md §13.9 item 5), which exists only for a pair the built-in gate refuses.
+    // (layout-classes.md §13.9 item 5), which exists only for a pair the built-in gate refuses;
+    // a catalog type's value through a database's catalog cast (D12b).
     const reg = hostRegistryOf(scope);
-    const hc = registeredBuiltinCast(reg, type, to, "assignment");
+    const hc =
+      reg?.catalogCast(type, to, "assignment") ??
+      registeredBuiltinCast(reg, type, to, "assignment");
     cast = hc === null ? null : hostCastNode(reg!, hc, node);
   }
   if (cast === null) return { node, type };
@@ -1439,7 +1552,7 @@ export function convertMembershipValues(
   hostFn: number | undefined,
   vals: Value[],
 ): bigint {
-  const reg = exec.session.environment.hostFunctions();
+  const reg = exec.hostRegistry();
   if (hostFn === undefined || reg === null) return 0n;
   const hf = reg.functionAt(hostFn);
   const run = new HostValueRun(hf, exec);
@@ -1490,7 +1603,7 @@ export function applyHostStoreCasts(
   rows: Value[][],
   m: Meter,
 ): void {
-  const reg = exec.session.environment.hostFunctions();
+  const reg = exec.hostRegistry();
   if (reg === null) return;
   for (const c of casts) {
     const hf = reg.functionAt(c.cast.fn);
@@ -1598,7 +1711,7 @@ export function evalHostArrayCast(
   m: Meter,
 ): Value {
   if (e.hostElem === "call") {
-    const reg = exec.session.environment.hostFunctions();
+    const reg = exec.hostRegistry();
     return hostCallElements(exec, reg!.functionAt(e.hostFn!), v, m);
   }
   const out: Value[] = [];

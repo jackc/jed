@@ -51,7 +51,7 @@ impl Parser {
     }
 
     /// A type in a function signature: a type name with its modifier (dropped) and `[]`s.
-    fn parse_func_type(&mut self) -> Result<(String, bool)> {
+    pub(super) fn parse_func_type(&mut self) -> Result<(String, bool)> {
         let mut name = self.expect_type_name()?;
         self.parse_type_mod_for(&mut name)?;
         if name == "character varying" {
@@ -63,7 +63,7 @@ impl Parser {
 
     /// `[argmode] [argname] type [{DEFAULT | =} expr]`; `with_default` admits the default (CREATE
     /// FUNCTION). OUT and INOUT are 0A000.
-    fn parse_func_param(&mut self, with_default: bool) -> Result<FuncParamDecl> {
+    pub(super) fn parse_func_param(&mut self, with_default: bool) -> Result<FuncParamDecl> {
         let mut d = FuncParamDecl {
             name: String::new(),
             type_name: String::new(),
@@ -120,7 +120,7 @@ impl Parser {
     }
 
     /// A parenthesized parameter list.
-    fn parse_func_params(&mut self, with_default: bool) -> Result<Vec<FuncParamDecl>> {
+    pub(super) fn parse_func_params(&mut self, with_default: bool) -> Result<Vec<FuncParamDecl>> {
         self.expect(&Token::LParen)?;
         let mut out = Vec::new();
         if matches!(self.peek(), Token::RParen) {

@@ -503,7 +503,9 @@ function buildHostCall(
       coerceDomainArgs(scope, fn, rargs, params);
     }
     if (call !== null) {
-      return genericHostCallNode(reg, id, name, rargs, call.sigs, call.ctys, call.result);
+      const r = genericHostCallNode(reg, id, name, rargs, call.sigs, call.ctys, call.result);
+      if (op && r.node.kind === "hostFunc") r.node.operator = reg.operatorOf(name, id);
+      return r;
     }
     return hostCallNode(reg, id, name, rargs, op);
   }

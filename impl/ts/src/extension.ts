@@ -55,6 +55,7 @@ import {
 } from "./host_lane.ts";
 import {
   BYTEA_HOST,
+  type CastContext,
   type HostCastEntry,
   type HostOperatorEntry,
   type HostSig,
@@ -77,6 +78,7 @@ import type { KernelEntry } from "./kernel_registry.ts";
 import type { HostPrepare } from "./host_prepare.ts";
 import { describeType, type HostCallInfo } from "./host_typeinfo.ts";
 import { sigResolved } from "./host_resolve.ts";
+import { type ResolvedType, resolvedTypeEqual } from "./executor.ts";
 import {
   type HostResultRule,
   type HostSlot,
@@ -853,6 +855,10 @@ export class HostFunctions {
   readonly types: readonly HostTypeEntry[];
   private readonly typesByName: Map<string, HostTypeEntry>;
   readonly casts: readonly HostCastEntry[];
+  // catalogCasts are a database's casts whose source or target is no signature type (an enum,
+  // composite or table row type, an array or a range: CREATE CAST, builtin-registration.md D12b),
+  // matched by resolved type (catalogCast). Only a database's registry view has them.
+  readonly catalogCasts: readonly HostCastEntry[] = [];
   // The cast registry (layout-classes.md §13.9): casts.toml's preloaded entries and every registered
   // cast, by (source, target) name; built once with the environment.
   private readonly castIndex: CastIndex;
@@ -1046,9 +1052,31 @@ export class HostFunctions {
     return this.operators.find((o) => o.symbol === symbol && o.fn === fn) ?? null;
   }
 
-  // operatorsFor lists the host operators registered for symbol, in registration order.
+  // operatorsFor lists the binary host operators registered for symbol, in registration order.
   operatorsFor(symbol: string): HostOperatorEntry[] {
-    return this.operators.filter((o) => o.symbol === symbol);
+    return this.operators.filter((o) => o.symbol === symbol && o.prefix !== true);
+  }
+
+  // prefixOperatorsFor lists the prefix operators of symbol (a database's, opdef.ts), in order.
+  prefixOperatorsFor(symbol: string): HostOperatorEntry[] {
+    return this.operators.filter((o) => o.symbol === symbol && o.prefix === true);
+  }
+
+  // catalogCast is a database's catalog cast from `from` to `to` that applies in context ctx (an
+  // assignment cast in an assignment, an implicit one anywhere), or null (builtin-registration.md
+  // D12b).
+  catalogCast(from: ResolvedType, to: ResolvedType, ctx: CastContext): HostCastEntry | null {
+    const rank = { explicit: 0, assignment: 1, implicit: 2 };
+    for (const c of this.catalogCasts) {
+      if (
+        rank[c.context] >= rank[ctx] &&
+        resolvedTypeEqual(c.srcRT!, from) &&
+        resolvedTypeEqual(c.dstRT!, to)
+      ) {
+        return c;
+      }
+    }
+    return null;
   }
 
   // The registered entries in registration order (an id is an index into it).
@@ -1107,6 +1135,32 @@ export class HostFunctions {
       ...defs,
     ];
     return v;
+  }
+
+  // withBoundDefinitions is a database's view (withDefinitions) whose operators, aggregates and casts
+  // are its own: the preloaded ones followed by the database's (opdef.ts bindDefinitions). A view's
+  // casts re-index the cast registry over them.
+  withBoundDefinitions(parts: {
+    operators: readonly HostOperatorEntry[];
+    aggregates: readonly HostAggEntry[];
+    casts: readonly HostCastEntry[];
+    catalogCasts: readonly HostCastEntry[];
+  }): HostFunctions {
+    const v = this as unknown as {
+      operators: readonly HostOperatorEntry[];
+      aggregates: readonly HostAggEntry[];
+      casts: readonly HostCastEntry[];
+      catalogCasts: readonly HostCastEntry[];
+      castIndex: CastIndex;
+    };
+    v.operators = parts.operators;
+    v.aggregates = parts.aggregates;
+    if (parts.casts !== this.casts) {
+      v.casts = parts.casts;
+      v.castIndex = new CastIndex(parts.casts);
+    }
+    v.catalogCasts = parts.catalogCasts;
+    return this;
   }
 
   // The registered function at `id` (an index from resolveHost).

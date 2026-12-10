@@ -106,7 +106,7 @@ pub(crate) fn host_call_node(
 /// with none when the call was reached without its registry entry. Its own never-inlined frame: a
 /// host call node is built on the recursive path of an operator chain (spec/design/cost.md §7.1).
 #[inline(never)]
-fn host_operator_entry(
+pub(crate) fn host_operator_entry(
     registry: &ExtensionRegistry,
     label: &str,
     id: usize,
@@ -114,14 +114,21 @@ fn host_operator_entry(
     let entry = registry.hosts.operator_of(label, id).cloned();
     Box::new(entry.unwrap_or_else(|| {
         let f = registry.function(id);
+        let prefix = f.arg_types.len() == 1;
         crate::host_type::HostOperatorEntry {
             symbol: label.to_string(),
-            left: f.arg_types[0].clone(),
-            right: f.arg_types[1].clone(),
+            left: if prefix {
+                no_sig()
+            } else {
+                f.arg_types[0].clone()
+            },
+            right: f.arg_types[f.arg_types.len() - 1].clone(),
             func: id,
             commutator: None,
             negator: None,
             selectivity: crate::host_type::Selectivity::Opaque,
+            prefix,
+            def: None,
         }
     }))
 }
@@ -146,8 +153,27 @@ pub(crate) fn note_host_call(params: &mut ParamTypes, registry: &ExtensionRegist
 /// `arg` wrapped in the registered cast's function call, which is strict whatever the function
 /// declares (`HostFunction::strict`).
 pub(crate) fn host_cast_node(registry: &ExtensionRegistry, c: &HostCastEntry, arg: RExpr) -> RExpr {
-    let name = registry.function(c.func).name.clone();
-    let mut node = host_call_node(registry, c.func, &name, vec![arg], false).0;
+    let f = registry.function(c.func);
+    let name = f.name.clone();
+    let mut node = match (&c.src_rt, &c.dst_rt) {
+        // A database's catalog cast (CREATE CAST over a catalog type, builtin-registration.md
+        // D12b): its function's call over the pair's types.
+        (Some(src), Some(dst)) => {
+            generic_host_call_node(
+                registry,
+                c.func,
+                &name,
+                vec![arg],
+                GenericCall {
+                    args: f.arg_types.clone(),
+                    ctys: vec![src.clone()],
+                    result: dst.clone(),
+                },
+            )
+            .0
+        }
+        _ => host_call_node(registry, c.func, &name, vec![arg], false).0,
+    };
     if let RExpr::HostFunc { strict, .. } = &mut node {
         *strict = true;
     }
@@ -308,6 +334,7 @@ fn resolve_host_operator_call(
     }
     if let Some(id) = host_exact_match(registry, &ids, &tys) {
         note_host_call(params, registry, id);
+        let rargs = coerce_domain_arg_list(scope, registry.function(id), rargs, params)?;
         return Ok(Some(host_call_node(registry, id, sym, rargs, true)));
     }
     // PostgreSQL's operator rule: an unknown-typed operand (a bare string literal, NULL or $N) is
@@ -334,6 +361,7 @@ fn resolve_host_operator_call(
             let t = adopt_host_slot(scope, &args[i], lit, &known, &mut rargs[i], agg, params)?;
             tys[i] = t;
             note_host_call(params, registry, id);
+            let rargs = coerce_domain_arg_list(scope, registry.function(id), rargs, params)?;
             return Ok(Some(host_call_node(registry, id, sym, rargs, true)));
         }
     }
@@ -351,6 +379,53 @@ fn resolve_host_operator_call(
     Ok(None)
 }
 
+/// Resolve a prefix operator over a database's prefix operators of `sym` (CREATE OPERATOR without
+/// LEFTARG, builtin-registration.md D12 item 7) as a one-argument call of their functions: an exact
+/// match, then implicit coercion, then an unknown-typed operand's adoption (PostgreSQL's
+/// oper_select_candidate over the prefix candidates). `Ok(None)` when none applies.
+#[inline(never)]
+fn resolve_host_prefix_operator(
+    scope: &Scope,
+    sym: &str,
+    operand: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Option<(RExpr, ResolvedType)>> {
+    let registry = host_registry(scope);
+    let ids: Vec<usize> = registry
+        .hosts
+        .prefix_operators_for(sym)
+        .map(|o| o.func)
+        .collect();
+    let args = [operand.clone()];
+    let (r0, t0) = resolve_arg(scope, operand, None, agg, params)?;
+    let mut rargs = vec![r0];
+    let tys = vec![t0];
+    let found = if let Some(id) = host_exact_match(registry, &ids, &tys) {
+        note_host_call(params, registry, id);
+        let rargs = coerce_domain_arg_list(scope, registry.function(id), rargs, params)?;
+        Some(host_call_node(registry, id, sym, rargs, true))
+    } else {
+        let forms = plain_forms(registry, &ids);
+        match resolve_coerced_call_with(
+            scope, sym, &args, &forms, false, true, &mut rargs, &tys, agg, params,
+        )? {
+            Some(r) => Some(r),
+            None => match bare_string_literals(&args) {
+                Some(literals) => resolve_host_literal_call(
+                    scope, sym, &args, &forms, rargs, &tys, &literals, true, agg, params,
+                )?,
+                None => None,
+            },
+        }
+    };
+    let Some((mut r, t)) = found else {
+        return Ok(None);
+    };
+    complete_host_call(scope, params, &mut r, [operand].into_iter())?;
+    Ok(Some((r, t)))
+}
+
 /// Resolve a generic operator (spec/design/grammar.md §4): no built-in operator has its symbol, so
 /// an infix one is matched against the host operators registered for the symbol as extensibility.md
 /// §4.2.2 step 2 matches them, and is otherwise `42883`, as is every prefix one (no registration
@@ -366,6 +441,18 @@ pub(crate) fn resolve_generic_operator(
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
     let Some(lhs) = lhs else {
+        if host_registry(scope)
+            .hosts
+            .prefix_operators_for(symbol)
+            .next()
+            .is_some()
+        {
+            let m = mark_probe(agg, params);
+            if let Some(r) = resolve_host_prefix_operator(scope, symbol, rhs, agg, params)? {
+                return Ok(r);
+            }
+            rewind_probe(agg, params, &m);
+        }
         let (_, t) = resolve(scope, rhs, None, agg, params)?;
         return Err(EngineError::new(
             SqlState::UndefinedFunction,
@@ -897,7 +984,7 @@ pub(crate) fn host_families_cast<'r>(
             continue;
         }
         if known {
-            let target = sig_resolved(registry, &c.target);
+            let target = c.target_type(registry);
             if !fams.iter().any(|f| family_matches(f, &target)) {
                 continue;
             }
@@ -988,6 +1075,64 @@ pub(crate) fn builtin_operator_accepts(symbol: &str, left: &SigType, right: &Sig
     .is_ok()
 }
 
+/// Resolve CAST(x AS T) by a database's catalog cast of the pair (a CREATE CAST whose source or
+/// target is an enum, composite or table row type, an array or a range, builtin-registration.md
+/// D12b): the cast function's call. As in PostgreSQL, a database cast of the pair wins over jed's
+/// own (an I/O cast, an element-wise array cast). `Ok(None)` leaves the cast to the other
+/// resolutions: an untyped literal, NULL or parameter operand (read by the target's input, not
+/// cast), a target with a modifier or a domain target, or no catalog cast of the pair, rewinding
+/// what the probe collected.
+fn resolve_catalog_cast(
+    scope: &Scope,
+    inner: &Expr,
+    type_name: &str,
+    type_mod: &Option<TypeMod>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Option<(RExpr, ResolvedType)>> {
+    let registry = host_registry(scope);
+    if registry.hosts.catalog_casts.is_empty()
+        || is_adaptable_operand(inner)
+        || matches!(inner, Expr::Param(..))
+        || type_mod.is_some()
+    {
+        return Ok(None);
+    }
+    let snap = scope.catalog.read_snap();
+    let Ok(sp) = snap.func_type_spelling(type_name, false) else {
+        return Ok(None);
+    };
+    let Some(t) = snap.def_type_of(&sp) else {
+        return Ok(None);
+    };
+    if t.b.domain.is_some() {
+        return Ok(None);
+    }
+    let target = t.rt().clone();
+    if !registry
+        .hosts
+        .catalog_casts
+        .iter()
+        .any(|c| c.dst_rt.as_ref() == Some(&target))
+    {
+        return Ok(None);
+    }
+    let m = mark_probe(agg, params);
+    let Ok((rinner, ity)) = resolve(scope, inner, None, agg, params) else {
+        rewind_probe(agg, params, &m);
+        return Ok(None);
+    };
+    let Some(cc) = registry
+        .hosts
+        .catalog_cast(&ity, &target, CastContext::Explicit)
+    else {
+        rewind_probe(agg, params, &m);
+        return Ok(None);
+    };
+    note_host_call(params, registry, cc.func);
+    Ok(Some((host_cast_node(registry, cc, rinner), target)))
+}
+
 /// Resolve a CAST whose target or operand is a host type (host-types.md §5): `Ok(None)` leaves
 /// every other cast to the built-in resolution. A registered cast of the pair wins over the I/O
 /// casts.
@@ -999,6 +1144,10 @@ pub(crate) fn resolve_host_cast(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<Option<(RExpr, ResolvedType)>> {
+    // A database's cast over a catalog type (CREATE CAST, builtin-registration.md D12b).
+    if let Some(r) = resolve_catalog_cast(scope, inner, type_name, type_mod, agg, params)? {
+        return Ok(Some(r));
+    }
     // A registered cast between two built-in types (layout-classes.md §13.9 item 5).
     if let Some(r) =
         resolve_builtin_registered_cast(scope, inner, type_name, type_mod, agg, params)?
@@ -1261,6 +1410,12 @@ pub(crate) fn host_assign_cast(
     to: &ResolvedType,
 ) -> std::result::Result<RExpr, RExpr> {
     let registry = host_registry(scope);
+    if let Some(c) = registry
+        .hosts
+        .catalog_cast(from, to, CastContext::Assignment)
+    {
+        return Ok(host_cast_node(registry, c, node));
+    }
     let (Some(src), Some(dst)) = (sig_of_resolved(from), sig_of_resolved(to)) else {
         return Err(node);
     };
@@ -1293,8 +1448,13 @@ pub(crate) fn host_assign_to_scalar(
     } else {
         // A built-in value stores through a registered cast between two built-in types
         // (layout-classes.md §13.9 item 5), which exists only for a pair the built-in gate refuses.
+        // A catalog type's value stores through a database's catalog cast (D12b).
         let registry = host_registry(scope);
-        match registered_builtin_cast(registry, &ty, &to, CastContext::Assignment) {
+        let hc = registry
+            .hosts
+            .catalog_cast(&ty, &to, CastContext::Assignment)
+            .or_else(|| registered_builtin_cast(registry, &ty, &to, CastContext::Assignment));
+        match hc {
             Some(hc) => host_cast_node(registry, hc, node),
             None => return (node, ty),
         }
@@ -1441,7 +1601,7 @@ pub(crate) fn convert_membership_values(
     let Some(id) = elem_cast else {
         return Ok(0);
     };
-    let hf = exec.session.env.functions().function(id);
+    let hf = exec.host_registry().function(id);
     let mut run = HostValueRun::new(exec, id);
     // The summed cost is charged by the caller, so nothing here can abort mid-run: the run's meter
     // has no ceiling, and a kernel's own charges accrue into it.
@@ -1495,7 +1655,7 @@ pub(crate) fn apply_host_store_casts(
 ) -> Result<()> {
     for (pos, c) in casts {
         let pos = *pos;
-        let hf = exec.session.env.functions().function(c.func);
+        let hf = exec.host_registry().function(c.func);
         let mut run = HostValueRun::new(exec, c.func);
         for k in 0..rows.len() {
             if matches!(rows[k][pos], Value::Null) {
@@ -1686,7 +1846,7 @@ pub(crate) fn host_call_elements(
     a: ArrayVal,
     m: &mut Meter,
 ) -> Result<Value> {
-    let hf = exec.session.env.functions().function(id);
+    let hf = exec.host_registry().function(id);
     let mut run = HostValueRun::new(exec, id);
     // Each element is moved out as it is converted; the run reads only the elements after it.
     let mut src = a.elements;

@@ -8,6 +8,7 @@
 
 import { engineError } from "./errors.ts";
 import type { ResolvedType } from "./executor.ts";
+import type { Type } from "./types.ts";
 import { familyMatches, resolvedToScalar, resolvedTypeEqual } from "./executor.ts";
 import { scalarLayout } from "./layout.ts";
 import type { HostBatchKernel, HostKernel, Volatility } from "./extension.ts";
@@ -332,6 +333,9 @@ export type FuncBoundType = {
   domainArray: boolean;
   // table is the table whose row type the type names (D12 item 1), or "".
   table: string;
+  // dt is the concrete type's declaration (a domain's base), for reading a value of it from text
+  // (builtin-registration.md D12b); absent for a pseudo-type.
+  dt?: Type;
 };
 
 // describeContractSlot is the slot's contract for a message.

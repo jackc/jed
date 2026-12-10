@@ -93,8 +93,9 @@ pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
     }
     let names = db.table_names();
     let views = db.views_in_dependency_order();
-    // Function definitions (builtin-registration.md D12) follow the sequences, ahead of every table
-    // whose default, CHECK, index or generated column may call one, in catalog key order. A
+    // Function, operator, aggregate and cast definitions (builtin-registration.md D12) follow the
+    // sequences, ahead of every table whose default, CHECK, index or generated column may use one:
+    // the functions, then the operators, the aggregates and the casts, each in catalog key order. A
     // definition naming a table's row type instead follows the CREATE TABLE of the last such table.
     let mut pending: Vec<(String, Vec<String>)> = Vec::new();
     for (def, types) in db.function_definitions() {
@@ -927,6 +928,59 @@ mod tests {
              COMMIT;\n"
         );
         let mut replayed = replay(&first);
+        assert_eq!(dump_to_string(&mut replayed), first);
+    }
+
+    /// Operator, aggregate and cast definitions (builtin-registration.md D12b) follow the functions,
+    /// in that order, ahead of the tables that use them; the dump replays to itself.
+    #[test]
+    fn operator_aggregate_cast_definitions_round_trip() {
+        let env = jed::hostext::layouts::register(jed::Environment::builder())
+            .unwrap()
+            .build();
+        let opts = || jed::MemoryOptions {
+            environment: env.clone(),
+            ..jed::MemoryOptions::default()
+        };
+        let mut db = jed::Database::create_memory(opts())
+            .unwrap()
+            .session(jed::SessionOptions::default());
+        for sql in [
+            "CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'",
+            "CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'",
+            "CREATE FUNCTION hex_name(hex8) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe'",
+            "CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR = ###)",
+            "CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64)",
+            "CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10')",
+            "CREATE CAST (hex8 AS text) WITH FUNCTION hex_name(hex8)",
+            "CREATE TABLE t (id i64 PRIMARY KEY, n i64 DEFAULT 1 ### 2)",
+            "INSERT INTO t (id) VALUES (1)",
+        ] {
+            db.execute(sql, &[]).unwrap();
+        }
+        let first = dump_to_string(&mut db);
+        assert_eq!(
+            first,
+            "BEGIN;\n\
+             CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add';\n\
+             CREATE FUNCTION hex_name(hex8) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe';\n\
+             CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg';\n\
+             CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64);\n\
+             CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR = ###);\n\
+             CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10');\n\
+             CREATE CAST (hex8 AS text) WITH FUNCTION hex_name(hex8);\n\
+             CREATE TABLE t (\n  id i64,\n  n i64 DEFAULT 1 ### 2,\n  PRIMARY KEY (id)\n);\n\
+             INSERT INTO t VALUES (1, 3);\n\
+             COMMIT;\n"
+        );
+        let mut replayed = jed::Database::create_memory(opts())
+            .unwrap()
+            .session(jed::SessionOptions::default());
+        for stmt in crate::splitter::split(&first).unwrap() {
+            replayed
+                .execute(&stmt.sql, &[])
+                .unwrap_or_else(|e| panic!("{}: {e}", stmt.sql));
+        }
         assert_eq!(dump_to_string(&mut replayed), first);
     }
 

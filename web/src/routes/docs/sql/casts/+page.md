@@ -8,9 +8,6 @@
 `CREATE CAST` defines a conversion between two types through a [function](../functions/), as in
 PostgreSQL. The definition is stored in the database file.
 
-The Go core implements this today; the Rust and TypeScript cores (and so the examples you can run in
-this site) do not have it yet.
-
 ## CREATE CAST
 
 ```sql

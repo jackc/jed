@@ -233,7 +233,9 @@ untouched, `SELECT setval('s', last_value, is_called)`. Then every function defi
 ([builtin-registration.md](builtin-registration.md) D12a) in `jed_functions` order, as its
 round-tripping `CREATE FUNCTION`, ahead of the tables whose defaults, checks or generated columns
 may call it — except one whose signature names a table's row type, which follows that table's
-`CREATE TABLE`. (The dump writes no `CREATE TYPE` or `CREATE DOMAIN` yet, so a database whose
+`CREATE TABLE`. Operator, aggregate and cast definitions (D12b) follow the functions in that
+order, each kind in catalog key order, and one naming a table's row type is likewise held back
+until after that table, keeping the kind order. (The dump writes no `CREATE TYPE` or `CREATE DOMAIN` yet, so a database whose
 definitions name an enum, composite or domain does not replay.) Then, per table — in the
 catalog's standing order — a `CREATE TABLE` (columns with typmods, NOT NULL, DEFAULT;
 table-level `PRIMARY KEY` in key order; named `CHECK`s from their persisted text), one

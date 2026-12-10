@@ -2035,6 +2035,195 @@ fn function_entry_corruption_is_rejected() {
     );
 }
 
+/// `golden_env`'s bundles plus the host function `json_len(json) → i64` (its text's byte length)
+/// that backs `operator_table.jed`'s cast.
+fn operator_golden_env() -> jed::Environment {
+    static ENV: std::sync::OnceLock<jed::Environment> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/collation/fixtures/unicode.jucd");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let json_len = jed::HostFunction::new(
+            "json_len",
+            vec![ScalarType::Json],
+            ScalarType::Int64,
+            Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| {
+                Ok(Value::Int(args[0].render().len() as i64))
+            }),
+        )
+        .volatility(jed::Volatility::Immutable)
+        .component_id("jed.test/json_len");
+        jed::Environment::builder()
+            .load_unicode_data(&bytes)
+            .expect("load unicode.jucd")
+            .load_time_zone_data(include_bytes!("../../../spec/tz/fixtures/tzdata.jtz"))
+            .expect("load tzdata.jtz")
+            .register_function(json_len)
+            .expect("register json_len")
+            .build()
+    })
+    .clone()
+}
+
+/// Operator, aggregate and cast definitions (format v77, catalog groups 12–14,
+/// spec/fileformat/format.md *Operator entry*, *Aggregate entry*, *Cast entry*): a binary operator
+/// with a commutator, a prefix operator, an aggregate without and one with a final function and an
+/// initial condition, and an assignment cast over a host function.
+fn operator_table_db() -> Session {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: operator_golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    for sql in [
+        "CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'",
+        "CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'",
+        "CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR = ###)",
+        "CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64)",
+        "CREATE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64)",
+        "CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10')",
+        "CREATE CAST (json AS i64) WITH FUNCTION json_len(json) AS ASSIGNMENT",
+        "CREATE TABLE t (id i32 PRIMARY KEY, n i64)",
+        "INSERT INTO t VALUES (1, 2)",
+    ] {
+        run(&mut db, sql);
+    }
+    db
+}
+
+/// The entries' bodies in `operator_table.jed`. `###(i64,i64)`: symbol, left, right, function add8,
+/// commutator ###, no negator, restrict opaque.
+const HASH_OPER_ENTRY: &[u8] =
+    b"\x00\x03###\x00\x03i64\x00\x03i64\x00\x04add8\x00\x03###\x00\x00\x00";
+/// `s2(i64)`: name, one argument i64, sfunc add8, stype i64, finalfunc neg8, flags 1, initcond "10".
+const S2_AGG_ENTRY: &[u8] =
+    b"\x00\x02s2\x00\x01\x00\x03i64\x00\x04add8\x00\x03i64\x00\x04neg8\x01\x00\x00\x00\x0210";
+/// `json,i64`: source, target, function json_len, context assignment.
+const JSON_CAST_ENTRY: &[u8] = b"\x00\x04json\x00\x03i64\x00\x08json_len\x01";
+
+#[test]
+fn definition_entry_bodies() {
+    let oper = jed::executor::OperDef {
+        name: "###".into(),
+        left: "i64".into(),
+        right: "i64".into(),
+        function: "add8".into(),
+        commutator: "###".into(),
+        negator: String::new(),
+        restrict: jed::host_type::Selectivity::Opaque,
+    };
+    assert_eq!(jed::format::oper_entry_body(&oper), HASH_OPER_ENTRY);
+    let agg = jed::executor::AggDef {
+        name: "s2".into(),
+        args: vec!["i64".into()],
+        sfunc: "add8".into(),
+        stype: "i64".into(),
+        finalfunc: "neg8".into(),
+        initcond: Some("10".into()),
+    };
+    assert_eq!(jed::format::agg_entry_body(&agg), S2_AGG_ENTRY);
+    let cast = jed::executor::CastDef {
+        source: "json".into(),
+        target: "i64".into(),
+        function: "json_len".into(),
+        context: jed::host_type::CastContext::Assignment,
+    };
+    assert_eq!(jed::format::cast_entry_body(&cast), JSON_CAST_ENTRY);
+    let image = fixture("operator_table.jed");
+    for e in [HASH_OPER_ENTRY, S2_AGG_ENTRY, JSON_CAST_ENTRY] {
+        assert!(
+            image.windows(e.len()).any(|bytes| bytes == e),
+            "operator_table.jed holds no entry {e:?}"
+        );
+    }
+}
+
+/// A corrupt operator, aggregate or cast entry is `XX001` at load: an unknown selectivity class,
+/// flag bit or context, a body that ends early or runs past its fields, or a key that is not the
+/// definition's.
+#[test]
+fn definition_entry_corruption_is_rejected() {
+    let patched = |entry: &[u8], patch: &[(usize, u8)]| {
+        let mut image = fixture("operator_table.jed");
+        let at = image
+            .windows(entry.len())
+            .position(|bytes| bytes == entry)
+            .expect("locate the entry");
+        for &(offset, byte) in patch {
+            image[at + offset] = byte;
+        }
+        let page_start = at / GOLDEN_PAGE_SIZE as usize * GOLDEN_PAGE_SIZE as usize;
+        refresh_test_page_crc(&mut image, page_start);
+        image
+    };
+    for (what, entry, patch) in [
+        ("an unknown selectivity class", HASH_OPER_ENTRY, (28, 3)),
+        (
+            "an operator key that is not the definition's",
+            HASH_OPER_ENTRY,
+            (2, b'@'),
+        ),
+        ("an operator field past the body", HASH_OPER_ENTRY, (27, 9)),
+        ("an unknown aggregate flag bit", S2_AGG_ENTRY, (28, 3)),
+        ("an aggregate body past its fields", S2_AGG_ENTRY, (28, 0)),
+        (
+            "an aggregate key that is not the definition's",
+            S2_AGG_ENTRY,
+            (3, b'3'),
+        ),
+        ("an unknown cast context", JSON_CAST_ENTRY, (21, 3)),
+        (
+            "a cast key that is not the definition's",
+            JSON_CAST_ENTRY,
+            (8, b'u'),
+        ),
+    ] {
+        match Database::from_image(&patched(entry, &[patch]), operator_golden_env()) {
+            Ok(_) => panic!("{what}: must be rejected"),
+            Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
+        }
+    }
+    let mut db = Database::from_image(&patched(HASH_OPER_ENTRY, &[]), operator_golden_env())
+        .unwrap_or_else(|e| panic!("unpatched operator_table.jed: {}", e.message))
+        .session(SessionOptions::default());
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), CAST('[1]'::json AS i64)"
+        ),
+        vec![vec![
+            Value::Int(3),
+            Value::Int(-3),
+            Value::Int(2),
+            Value::Int(-12),
+            Value::Int(3)
+        ]]
+    );
+}
+
+/// A file opens in an environment without a definition's function: the definition stays in the
+/// catalog (jed_casts lists it) and SQL finds no such cast; the operators and aggregates over its
+/// definitions still work.
+#[test]
+fn definition_without_its_function() {
+    let mut db = Database::from_image(&fixture("operator_table.jed"), golden_env())
+        .unwrap_or_else(|e| panic!("load operator_table.jed: {}", e.message))
+        .session(SessionOptions::default());
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT 1 ### 2, (SELECT s2(n) FROM t), (SELECT count(*) FROM jed_casts)"
+        ),
+        vec![vec![Value::Int(3), Value::Int(-12), Value::Int(1)]]
+    );
+    match db.query_outcome("SELECT CAST('[1]'::json AS i64)", &[]) {
+        Ok(_) => panic!("a cast whose function is missing must fail"),
+        Err(error) => assert_eq!(error.code(), "0A000", "{}", error.message),
+    }
+}
+
 /// Domains (format v58, spec/design/domain.md §7): a domain PRIMARY KEY over a domain, a domain column
 /// with an expression DEFAULT, a varchar(5) domain with a "C" collation, an array of a domain, a
 /// domain over an array of a domain, and a composite with domain-typed fields.
@@ -2908,6 +3097,7 @@ fn write_matches_goldens() {
         ("enum_table.jed", enum_table_db),
         ("domain_table.jed", domain_table_db),
         ("function_table.jed", function_table_db),
+        ("operator_table.jed", operator_table_db),
         ("array_typmod_table.jed", array_typmod_table_db),
         ("bpchar_table.jed", bpchar_table_db),
         ("time_table.jed", time_table_db),
@@ -3037,6 +3227,7 @@ fn read_goldens_reproduces_rows() {
         ("fk_table.jed", fk_table_db, "c"),
         ("composite_type_table.jed", composite_type_table_db, "t"),
         ("function_table.jed", function_table_db, "t"),
+        ("operator_table.jed", operator_table_db, "t"),
         ("temporal_typmod_table.jed", temporal_typmod_table_db, "t"),
         ("temporal_typmod_table.jed", temporal_typmod_table_db, "u"),
         ("temporal_typmod_table.jed", temporal_typmod_table_db, "v"),

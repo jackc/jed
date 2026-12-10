@@ -3,9 +3,8 @@
 > **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b, 3a, 3b and 3c and §3.4 item 8 built (2026-12-09),
 > the rest not built; D12 (kernels in the environment, definitions in SQL) was decided 2026-12-09
 > and adds steps D12a and D12b after 3c; D12a (the kernel registry, `CREATE` / `DROP` / `ALTER
-> FUNCTION … LANGUAGE internal`, format v76) is built (2026-12-09); D12b (`CREATE` / `DROP
-> OPERATOR`, `AGGREGATE` and `CAST`, format v77) is built in the Go core (2026-12-09), Rust and
-> TypeScript following.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> FUNCTION … LANGUAGE internal`, format v76) and D12b (`CREATE` / `DROP OPERATOR`, `AGGREGATE` and
+> `CAST`, format v77) are built (2026-12-09).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -963,8 +962,7 @@ weakens the first and third.
      - **Not built here.** Temporary (`pg_temp`) definitions; `SET SCHEMA` (`0A000`); a
        definition's `SECURITY`, `SET`, `PARALLEL`, `ROWS`, `SUPPORT`, `WINDOW`, `SETOF`/`TABLE`
        results and `OUT` parameters (`0A000`).
-   - **D12b**: `CREATE OPERATOR`, `CREATE AGGREGATE` and `CREATE CAST`. *Built 2026-12-09 in the
-     Go core* (Rust and TypeScript following): corpus `ddl/create_operator_jed.test`,
+   - **D12b**: `CREATE OPERATOR`, `CREATE AGGREGATE` and `CREATE CAST`. *Built 2026-12-09*: corpus `ddl/create_operator_jed.test`,
      `ddl/create_operator_facts_jed.test`, `ddl/create_operator_tx_jed.test`,
      `ddl/create_aggregate_jed.test`, `ddl/create_aggregate_host_jed.test` and
      `ddl/create_cast_jed.test`, `ddl/create_definition_types_jed.test`; capabilities `ddl.create_operator`, `ddl.create_aggregate` and

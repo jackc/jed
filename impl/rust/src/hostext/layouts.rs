@@ -1206,6 +1206,8 @@ pub const KERNEL_PREFIX: &str = "jed.example/layouts.";
 ///   [`describe_type`] renders it, so one kernel serves every signature a definition gives it;
 /// - `int_sum(family:integer, family:integer) → i64`, immutable: the sum (22003 past i64);
 /// - `label_of(enum ('sad', 'ok', 'happy')) → text`, immutable, traps = false: `label:` and the label;
+/// - `later(enum ('sad', 'ok', 'happy'), the same) → the same enum`, immutable, traps = false: the
+///   later of its two labels, PostgreSQL's enum_larger;
 /// - `pair_text(composite (x i32, y text)) → text`, immutable, traps = false: the row's text;
 /// - `twice(domain over i32) → i64`, immutable, traps = false: twice the value;
 /// - `echo(text) → text`, stable, traps = false, cost 3: its argument;
@@ -1245,6 +1247,28 @@ fn kernels() -> Vec<Kernel> {
             vec![KernelSlot::enum_labels(["sad", "ok", "happy"])],
             t("text"),
             Box::new(|_ctx, args| Ok(Value::Text(format!("label:{}", args[0].render())))),
+        )
+        .volatility(Volatility::Immutable)
+        .traps(false),
+        Kernel::new(
+            name("later"),
+            vec![
+                KernelSlot::enum_labels(["sad", "ok", "happy"]),
+                KernelSlot::enum_labels(["sad", "ok", "happy"]),
+            ],
+            KernelSlot::enum_labels(["sad", "ok", "happy"]),
+            Box::new(|_ctx, args| {
+                let rank = |v: &Value| match v.render().as_str() {
+                    "sad" => 0,
+                    "ok" => 1,
+                    _ => 2,
+                };
+                if rank(&args[1]) > rank(&args[0]) {
+                    Ok(args[1].clone())
+                } else {
+                    Ok(args[0].clone())
+                }
+            }),
         )
         .volatility(Volatility::Immutable)
         .traps(false),

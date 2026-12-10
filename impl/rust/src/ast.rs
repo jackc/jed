@@ -27,6 +27,14 @@ pub enum Statement {
     CreateFunction(CreateFunction),
     DropFunction(DropFunction),
     AlterFunction(AlterFunction),
+    /// `CREATE OPERATOR` / `DROP OPERATOR`, `CREATE AGGREGATE` / `DROP AGGREGATE` and `CREATE CAST`
+    /// / `DROP CAST` (builtin-registration.md D12 item 7, step D12b; grammar.md §63).
+    CreateOperator(CreateOperator),
+    DropOperator(DropOperator),
+    CreateAggregate(CreateAggregate),
+    DropAggregate(DropAggregate),
+    CreateCast(CreateCast),
+    DropCast(DropCast),
     CreateSequence(CreateSequence),
     AlterSequence(AlterSequence),
     DropSequence(DropSequence),
@@ -635,6 +643,77 @@ pub struct DropFunction {
 pub struct AlterFunction {
     pub func: FuncRef,
     pub new_name: String,
+}
+
+/// `CREATE OPERATOR symbol ( … )` (builtin-registration.md D12 item 7; grammar.md §63).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CreateOperator {
+    pub name: String,
+    pub function: String,
+    pub has_function: bool,
+    /// The declared operand types (`None`: not given).
+    pub left: Option<FuncParamDecl>,
+    pub right: Option<FuncParamDecl>,
+    pub commutator: String,
+    pub negator: String,
+    pub restrict: String,
+    pub has_restrict: bool,
+}
+
+/// An operator named by its symbol and operand types (`left` `None` for `NONE`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct OperRef {
+    pub name: String,
+    pub left: Option<FuncParamDecl>,
+    pub right: FuncParamDecl,
+}
+
+/// `DROP OPERATOR [IF EXISTS] symbol ( {type | NONE} , type ) [, …] [CASCADE | RESTRICT]`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DropOperator {
+    pub if_exists: bool,
+    pub ops: Vec<OperRef>,
+    pub cascade: bool,
+}
+
+/// `CREATE AGGREGATE name ( type, … ) ( SFUNC = f, STYPE = type [, FINALFUNC = f] [, INITCOND =
+/// 'text'] )`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CreateAggregate {
+    pub name: String,
+    pub args: Vec<FuncParamDecl>,
+    pub sfunc: String,
+    pub stype: Option<FuncParamDecl>,
+    pub finalfunc: String,
+    pub initcond: Option<String>,
+}
+
+/// `DROP AGGREGATE [IF EXISTS] name ( type, … ) [, …] [CASCADE | RESTRICT]`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DropAggregate {
+    pub if_exists: bool,
+    pub aggs: Vec<FuncRef>,
+    pub cascade: bool,
+}
+
+/// `CREATE CAST ( source AS target ) WITH FUNCTION f [ ( type ) ] [AS ASSIGNMENT | AS IMPLICIT]`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CreateCast {
+    pub source: FuncParamDecl,
+    pub target: FuncParamDecl,
+    pub function: String,
+    /// The function's argument types when written.
+    pub func_args: Option<Vec<FuncParamDecl>>,
+    pub context: crate::host_type::CastContext,
+}
+
+/// `DROP CAST [IF EXISTS] ( source AS target ) [CASCADE | RESTRICT]`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DropCast {
+    pub if_exists: bool,
+    pub source: FuncParamDecl,
+    pub target: FuncParamDecl,
+    pub cascade: bool,
 }
 
 /// One `ALTER DOMAIN` action (spec/design/domain.md §5).

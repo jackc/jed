@@ -318,7 +318,10 @@ pub(crate) enum SrfKind {
     /// `json[b]_to_record` / `json[b]_to_recordset` (R1, json-table.md §2): map a JSON object's members
     /// to the C0 col-def-list columns by name, coercing each to its declared type. `set` = the
     /// recordset form (one row per array element); else one record row. `jsonb` selects the input type.
-    JsonRecord { jsonb: bool, set: bool },
+    JsonRecord {
+        jsonb: bool,
+        set: bool,
+    },
     /// `regexp_matches(string, pattern [, flags])` (regex.md §8c): one `text[]` row per match (at most
     /// one without the `g` flag). `args` is the single [`RExpr::RegexFunc`] call node.
     RegexpMatches,
@@ -369,6 +372,12 @@ pub(crate) enum SrfKind {
     /// The `jed_functions` catalog relation (introspection.md §5.6) — one row per function
     /// definition of the qualified database, in catalog key order.
     JedFunctions,
+    /// The `jed_operators`, `jed_aggregates` and `jed_casts` catalog relations (introspection.md
+    /// §5.7–§5.9) — one row per operator, aggregate or cast definition of the qualified database,
+    /// in catalog key order.
+    JedOperators,
+    JedAggregates,
+    JedCasts,
 }
 
 impl SrfKind {
@@ -388,6 +397,9 @@ impl SrfKind {
                 | SrfKind::JedViews
                 | SrfKind::JedMatviews
                 | SrfKind::JedFunctions
+                | SrfKind::JedOperators
+                | SrfKind::JedAggregates
+                | SrfKind::JedCasts
         )
     }
 }

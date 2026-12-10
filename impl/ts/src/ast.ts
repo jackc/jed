@@ -960,6 +960,75 @@ export type DropFunction = {
 // AlterFunction is `ALTER FUNCTION ref RENAME TO new_name`.
 export type AlterFunction = { kind: "alterFunction"; func: FuncRef; newName: string };
 
+// CreateOperator is `CREATE OPERATOR symbol ( {FUNCTION | PROCEDURE} = f [, LEFTARG = type] ,
+// RIGHTARG = type [, COMMUTATOR = symbol] [, NEGATOR = symbol] [, RESTRICT = class] )`
+// (builtin-registration.md D12 item 7, grammar.md §63). left and right are null when not given.
+export type CreateOperator = {
+  kind: "createOperator";
+  name: string;
+  func: string;
+  hasFunction: boolean;
+  left: FuncParamDecl | null;
+  right: FuncParamDecl | null;
+  commutator: string;
+  negator: string;
+  restrict: string;
+  hasRestrict: boolean;
+};
+
+// OperRef names an operator by its symbol and operand types (left null for NONE).
+export type OperRef = { name: string; left: FuncParamDecl | null; right: FuncParamDecl };
+
+// DropOperator is `DROP OPERATOR [IF EXISTS] symbol ( {type | NONE} , type ) [, …] [CASCADE |
+// RESTRICT]`.
+export type DropOperator = {
+  kind: "dropOperator";
+  ifExists: boolean;
+  ops: OperRef[];
+  cascade: boolean;
+};
+
+// CreateAggregate is `CREATE AGGREGATE name ( [argname] type [, …] ) ( SFUNC = f, STYPE = type [,
+// FINALFUNC = f] [, INITCOND = 'text'] )`. sType is null when not given; initCond null for none.
+export type CreateAggregate = {
+  kind: "createAggregate";
+  name: string;
+  args: FuncParamDecl[];
+  sfunc: string;
+  sType: FuncParamDecl | null;
+  finalFunc: string;
+  initCond: string | null;
+};
+
+// DropAggregate is `DROP AGGREGATE [IF EXISTS] name ( type [, …] ) [, …] [CASCADE | RESTRICT]`.
+export type DropAggregate = {
+  kind: "dropAggregate";
+  ifExists: boolean;
+  aggs: FuncRef[];
+  cascade: boolean;
+};
+
+// CreateCast is `CREATE CAST ( source AS target ) WITH FUNCTION f [ ( type ) ] [AS ASSIGNMENT | AS
+// IMPLICIT]`. funcArgs are the function's argument types when written (hasArgs).
+export type CreateCast = {
+  kind: "createCast";
+  source: FuncParamDecl;
+  target: FuncParamDecl;
+  func: string;
+  funcArgs: FuncParamDecl[];
+  hasArgs: boolean;
+  context: "explicit" | "assignment" | "implicit";
+};
+
+// DropCast is `DROP CAST [IF EXISTS] ( source AS target ) [CASCADE | RESTRICT]`.
+export type DropCast = {
+  kind: "dropCast";
+  ifExists: boolean;
+  source: FuncParamDecl;
+  target: FuncParamDecl;
+  cascade: boolean;
+};
+
 // DropType is a `DROP TYPE [IF EXISTS] <name> [RESTRICT]` statement — remove a composite type
 // (spec/design/composite.md §7). RESTRICT (the default and only behavior this slice) fails with
 // 2BP01 if a table column or another composite type still references it; CASCADE is 0A000. A
@@ -1854,6 +1923,12 @@ export type Statement =
   | CreateFunction
   | DropFunction
   | AlterFunction
+  | CreateOperator
+  | DropOperator
+  | CreateAggregate
+  | DropAggregate
+  | CreateCast
+  | DropCast
   | CreateSequence
   | AlterSequence
   | AlterTable

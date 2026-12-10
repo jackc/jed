@@ -28,6 +28,8 @@ struct FuncUse {
     /// A definition whose DEFAULT calls the function (dropped by CASCADE). Neither: a stored
     /// expression (0A000 under CASCADE).
     def: Option<Arc<FuncDef>>,
+    /// An operator, aggregate or cast whose function this is (opdef.rs), dropped by CASCADE.
+    set: DefSet,
 }
 
 /// Whether a stored expression calls a function named `name` (stored text this binary cannot parse
@@ -39,6 +41,15 @@ fn expr_calls_name(text: &str, expr: &Expr, unparsed: bool, name: &str) -> bool 
     let mut req = PrivReq::default();
     collect_expr_privs(expr, &mut req, &HashSet::new());
     req.functions.iter().any(|f| f == name)
+}
+
+/// DROP or ALTER FUNCTION naming an aggregate (PostgreSQL's 42809).
+fn aggregate_not_function(name: &str) -> EngineError {
+    EngineError::new(
+        SqlState::WrongObjectType,
+        format!("\"{name}\" is an aggregate function"),
+    )
+    .hinted("Use DROP AGGREGATE to drop aggregate functions.")
 }
 
 /// A volatility's SQL keyword.
@@ -199,6 +210,12 @@ impl Engine {
                 format!("function {}: a host aggregate has this name", cf.name),
             ));
         }
+        if self.read_snap().aggregate_named(&cf.name) {
+            return Err(EngineError::new(
+                SqlState::DuplicateFunction,
+                format!("function {}: an aggregate has this name", cf.name),
+            ));
+        }
         let snap = self.read_snap();
         let mut d = FuncDef {
             name: cf.name.clone(),
@@ -263,6 +280,26 @@ impl Engine {
         check_restated_facts(&cf, &k)?;
         let d = Arc::new(d);
         let entry = func_entry_of(&base, &d, &args, &result, &k, None)?;
+        // OR REPLACE keeps what an aggregate or cast needs of its function (opdef.rs).
+        if let Some(old) = snap.function_def(&d.key()) {
+            let deps = snap.definitions_using(old);
+            let mut why = None;
+            if !deps.aggs.is_empty() {
+                why = agg_function_usable(&entry);
+            }
+            if why.is_none() && !deps.casts.is_empty() {
+                why = cast_function_usable(&entry);
+            }
+            if let Some(why) = why {
+                return Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    format!(
+                        "cannot replace function {}: an aggregate or cast uses it, and {why}",
+                        old.display()
+                    ),
+                ));
+            }
+        }
         for (i, p) in d.params.iter().enumerate() {
             if p.default.is_some() {
                 self.check_func_default(&entry, i, &args[i])?;
@@ -336,6 +373,9 @@ impl Engine {
             if let Some(d) = snap.function_def(&func_def_key(&r.name, &types)) {
                 return Ok(Arc::clone(d));
             }
+            if snap.aggregate_def(&func_def_key(&r.name, &types)).is_some() {
+                return Err(aggregate_not_function(&r.name));
+            }
             return Err(EngineError::new(
                 SqlState::UndefinedFunction,
                 format!("function {}({}) does not exist", r.name, types.join(", ")),
@@ -343,6 +383,7 @@ impl Engine {
         }
         let defs = snap.functions_named(&r.name);
         match defs.len() {
+            0 if snap.aggregate_named(&r.name) => Err(aggregate_not_function(&r.name)),
             0 => Err(EngineError::new(
                 SqlState::UndefinedFunction,
                 format!("could not find a function named \"{}\"", r.name),
@@ -392,6 +433,7 @@ impl Engine {
             desc,
             view: None,
             def: None,
+            set: DefSet::default(),
         };
         for snap in [self.read_snap(), self.temp_read_snap()] {
             for t in snap.tables_sorted() {
@@ -477,8 +519,44 @@ impl Engine {
                     ),
                     view: Some(v.name.clone()),
                     def: None,
+                    set: DefSet::default(),
                 });
             }
+        }
+        // The operators, aggregates and casts this definition computes (by its exact signature).
+        let deps = self.read_snap().definitions_using(d);
+        for o in deps.ops {
+            out.push(FuncUse {
+                desc: format!("operator {}", o.display()),
+                view: None,
+                def: None,
+                set: DefSet {
+                    ops: vec![o],
+                    ..DefSet::default()
+                },
+            });
+        }
+        for a in deps.aggs {
+            out.push(FuncUse {
+                desc: format!("function {}", a.display()),
+                view: None,
+                def: None,
+                set: DefSet {
+                    aggs: vec![a],
+                    ..DefSet::default()
+                },
+            });
+        }
+        for c in deps.casts {
+            out.push(FuncUse {
+                desc: c.display(),
+                view: None,
+                def: None,
+                set: DefSet {
+                    casts: vec![c],
+                    ..DefSet::default()
+                },
+            });
         }
         let key = d.key();
         for o in self.read_snap().functions_sorted() {
@@ -495,6 +573,7 @@ impl Engine {
                     desc: format!("function {}", o.display()),
                     view: None,
                     def: Some(Arc::clone(o)),
+                    set: DefSet::default(),
                 });
             }
         }
@@ -508,6 +587,7 @@ impl Engine {
         cascade: bool,
     ) -> Result<()> {
         let mut views: Vec<String> = Vec::new();
+        let mut defs = DefSet::default();
         let mut seen: HashSet<String> = HashSet::new();
         let mut i = 0;
         while i < drop.len() {
@@ -541,6 +621,8 @@ impl Engine {
                     views.push(v);
                 } else if let Some(od) = u.def {
                     drop.push(od);
+                } else if !u.set.is_empty() {
+                    defs.extend(u.set);
                 } else {
                     return Err(EngineError::new(
                         SqlState::FeatureNotSupported,
@@ -551,6 +633,10 @@ impl Engine {
                     ));
                 }
             }
+        }
+        if !defs.is_empty() {
+            // The operators, aggregates and casts go first, with their own users (CASCADE).
+            self.drop_definitions(defs, true)?;
         }
         if !views.is_empty() {
             let closure = self.view_drop_closure_any(views);
@@ -576,20 +662,28 @@ impl Engine {
             .into_iter()
             .cloned()
             .collect();
-        if defs.is_empty() {
+        let set = self.read_snap().definitions_naming_type(type_name);
+        if defs.is_empty() && set.is_empty() {
             return Ok(());
         }
         if !cascade {
-            let lines: Vec<String> = defs
+            let mut lines: Vec<String> = defs
                 .iter()
                 .map(|d| format!("function {} depends on type {type_name}", d.display()))
                 .collect();
+            lines.extend(set.dependency_lines(type_name));
             return Err(EngineError::new(
                 SqlState::DependentObjectsStillExist,
                 format!("cannot drop type {type_name} because other objects depend on it"),
             )
             .with_detail(Some(lines.join("\n")))
             .hinted(error_hint::DROP_CASCADE));
+        }
+        // The operators, aggregates and casts naming the type (D12b), then the functions with what
+        // uses them.
+        self.drop_definitions(set, true)?;
+        if defs.is_empty() {
+            return Ok(());
         }
         self.drop_functions(defs, true)
     }
@@ -602,7 +696,14 @@ impl Engine {
         let mut lines: Vec<String> = Vec::new();
         let mut first = String::new();
         let mut seen: HashSet<String> = HashSet::new();
+        let mut set = DefSet::default();
         for name in tables {
+            let ts = self.read_snap().table_row_type_definitions(name);
+            if !ts.is_empty() && first.is_empty() {
+                first = name.clone();
+            }
+            lines.extend(ts.dependency_lines(name));
+            set.extend(ts);
             for d in self.read_snap().table_row_type_functions(name) {
                 if !seen.insert(d.key()) {
                     continue;
@@ -614,7 +715,7 @@ impl Engine {
                 defs.push(Arc::clone(d));
             }
         }
-        if defs.is_empty() {
+        if defs.is_empty() && set.is_empty() {
             return Ok(());
         }
         if !cascade {
@@ -624,6 +725,10 @@ impl Engine {
             )
             .with_detail(Some(lines.join("\n")))
             .hinted(error_hint::DROP_CASCADE));
+        }
+        self.drop_definitions(set, true)?;
+        if defs.is_empty() {
+            return Ok(());
         }
         self.drop_functions(defs, true)
     }
@@ -701,6 +806,14 @@ impl Engine {
         let d = self.resolve_func_ref(&af.func)?;
         check_reserved_name("function", &af.new_name)?;
         check_builtin_kind(&af.new_name)?;
+        if self.read_snap().aggregate_named(&af.new_name)
+            || self.session.env.functions().is_aggregate(&af.new_name)
+        {
+            return Err(EngineError::new(
+                SqlState::DuplicateFunction,
+                format!("function {}: an aggregate has this name", af.new_name),
+            ));
+        }
         let mut nd = (*d).clone();
         nd.name = af.new_name.clone();
         if self.read_snap().function_def(&nd.key()).is_some() {

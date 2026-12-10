@@ -1937,6 +1937,8 @@ impl ExtensionRegistry {
             target: dst,
             func,
             context,
+            src_rt: None,
+            dst_rt: None,
         });
         Ok(())
     }
@@ -2069,6 +2071,8 @@ impl ExtensionRegistry {
                 commutator: o.commutator.clone(),
                 negator: o.negator.clone(),
                 selectivity: o.selectivity,
+                prefix: false,
+                def: None,
             });
         Ok(())
     }
@@ -2122,7 +2126,7 @@ impl ExtensionRegistry {
 
 /// [`ExtensionRegistry::checked_result`] of function `hf` whose host result type's registered
 /// entry is `entry`.
-fn checked_result_of(
+pub(crate) fn checked_result_of(
     hf: &HostFunction,
     entry: Option<&crate::host_type::HostEntry>,
     out: Value,

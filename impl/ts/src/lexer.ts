@@ -316,6 +316,24 @@ const PLACED_OPERATORS: ReadonlyMap<string, Token["kind"]> = new Map<string, Tok
   ["!~*", "bangTildeStar"],
 ]);
 
+// PLACED_SPELLINGS maps each placed operator token kind to its spelling (the inverse of
+// PLACED_OPERATORS, `<>` for "ne", `=>` left out: it is no operator). Built on first use.
+let placedSpellings: Map<Token["kind"], string> | null = null;
+
+// operatorSpelling is the symbol an operator token spells (null for any other token): a generic
+// operator's own spelling, or a placed operator's (builtin-registration.md D12 item 7).
+export function operatorSpelling(t: Token): string | null {
+  if (t.kind === "op") return t.sym!;
+  if (placedSpellings === null) {
+    placedSpellings = new Map();
+    for (const [sym, k] of PLACED_OPERATORS) {
+      if (sym === "=>" || sym === "!=") continue;
+      placedSpellings.set(k, sym);
+    }
+  }
+  return placedSpellings.get(t.kind) ?? null;
+}
+
 // operatorToken: the token for an operator spelling — the token the grammar places for it, else a
 // generic operator ("op", its spelling in `sym`).
 export function operatorToken(sym: string): Token {

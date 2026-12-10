@@ -2600,6 +2600,12 @@ export function stmtIsWrite(stmt: Statement): boolean {
     stmt.kind === "createFunction" ||
     stmt.kind === "dropFunction" ||
     stmt.kind === "alterFunction" ||
+    stmt.kind === "createOperator" ||
+    stmt.kind === "dropOperator" ||
+    stmt.kind === "createAggregate" ||
+    stmt.kind === "dropAggregate" ||
+    stmt.kind === "createCast" ||
+    stmt.kind === "dropCast" ||
     stmt.kind === "createSequence" ||
     stmt.kind === "alterSequence" ||
     stmt.kind === "dropSequence" ||
@@ -2880,6 +2886,12 @@ export function collectStmtPrivs(stmt: Statement, req: PrivReq): void {
     case "createFunction":
     case "dropFunction":
     case "alterFunction":
+    case "createOperator":
+    case "dropOperator":
+    case "createAggregate":
+    case "dropAggregate":
+    case "createCast":
+    case "dropCast":
     case "createSequence":
     case "dropSequence":
     case "alterSequence":
@@ -3365,6 +3377,18 @@ export function stmtKind(stmt: Statement): string {
       return "DROP FUNCTION";
     case "alterFunction":
       return "ALTER FUNCTION";
+    case "createOperator":
+      return "CREATE OPERATOR";
+    case "dropOperator":
+      return "DROP OPERATOR";
+    case "createAggregate":
+      return "CREATE AGGREGATE";
+    case "dropAggregate":
+      return "DROP AGGREGATE";
+    case "createCast":
+      return "CREATE CAST";
+    case "dropCast":
+      return "DROP CAST";
     case "createSequence":
       return "CREATE SEQUENCE";
     case "alterSequence":
@@ -3706,6 +3730,7 @@ export function renderRExpr(e: RExpr): string {
     // does ("hostFunc" below): an operator infix with its symbol, a function by its name.
     const args = kernelArgs(e);
     if (kreg.op && args.length === 2) return binary(args[0]!, kreg.label, args[1]!);
+    if (kreg.op && args.length === 1) return `(${kreg.label} ${renderRExpr(args[0]!)})`;
     return explainCall(kreg.label, args);
   }
   switch (e.kind) {
@@ -3865,6 +3890,8 @@ export function renderRExpr(e: RExpr): string {
       // (extensibility.md §5.1). A host operator renders infix with its symbol, as a built-in
       // operator does (extensibility.md §4.2.2).
       if (e.op && e.args.length === 2) return binary(e.args[0]!, e.name, e.args[1]!);
+      // A database's prefix operator (opdef.ts) renders prefix, as unary minus does.
+      if (e.op && e.args.length === 1) return `(${e.name} ${renderRExpr(e.args[0]!)})`;
       return explainCall(e.name, e.args);
     case "arrayFunc":
       return explainCall(e.func, e.args);

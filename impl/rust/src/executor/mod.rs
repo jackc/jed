@@ -129,6 +129,10 @@ mod resolve_agg;
 pub(crate) use resolve_agg::*;
 mod funcdef;
 pub(crate) use funcdef::*;
+mod opdef;
+pub(crate) use opdef::*;
+mod opdef_ddl;
+pub(crate) use opdef_ddl::DefSet;
 mod funcdef_ddl;
 mod host_call_form;
 pub(crate) use host_call_form::*;
@@ -494,6 +498,11 @@ pub struct Snapshot {
     /// `name(identity)` in key order; serialized as catalog group 11 entries (format v76). A
     /// definition is never mutated in place.
     functions: std::sync::Arc<std::collections::BTreeMap<String, std::sync::Arc<FuncDef>>>,
+    /// The operator, aggregate and cast definitions (executor/opdef.rs, builtin-registration.md D12
+    /// item 7), keyed as their catalog entries (groups 12–14, format v77). Never mutated in place.
+    operators: std::sync::Arc<std::collections::BTreeMap<String, std::sync::Arc<OperDef>>>,
+    aggregates: std::sync::Arc<std::collections::BTreeMap<String, std::sync::Arc<AggDef>>>,
+    casts: std::sync::Arc<std::collections::BTreeMap<String, std::sync::Arc<CastDef>>>,
     /// The snapshot's view of the host registry with its definitions (`func_registry`), built
     /// once per catalog generation: shared by clones, replaced by every catalog change.
     fn_reg: FnRegCell,
@@ -557,6 +566,11 @@ pub(crate) struct CatalogMaps {
     pub(crate) views: std::sync::Arc<HashMap<String, ViewDef>>,
     pub(crate) functions:
         std::sync::Arc<std::collections::BTreeMap<String, std::sync::Arc<FuncDef>>>,
+    pub(crate) operators:
+        std::sync::Arc<std::collections::BTreeMap<String, std::sync::Arc<OperDef>>>,
+    pub(crate) aggregates:
+        std::sync::Arc<std::collections::BTreeMap<String, std::sync::Arc<AggDef>>>,
+    pub(crate) casts: std::sync::Arc<std::collections::BTreeMap<String, std::sync::Arc<CastDef>>>,
     pub(crate) collations: std::sync::Arc<HashMap<String, std::sync::Arc<Collation>>>,
     pub(crate) statistics:
         std::sync::Arc<HashMap<String, HashMap<usize, std::sync::Arc<ColumnStatistics>>>>,

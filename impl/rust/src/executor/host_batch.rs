@@ -495,7 +495,7 @@ impl<'r> HostValueRun<'r> {
     /// A run of host function `id` (a registered cast's), whose kernels' contexts read the session
     /// of `exec`.
     pub(crate) fn new(exec: &'r Engine, id: usize) -> Self {
-        let registry = exec.session.env.functions();
+        let registry = exec.host_registry();
         HostValueRun {
             exec,
             registry,

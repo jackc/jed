@@ -327,3 +327,127 @@ mod tests {
         assert_eq!(bound, catalog);
     }
 }
+
+/// Run function `f` (id `id`), which names an engine kernel, over evaluated values: a database
+/// aggregate's transition or final function (executor/opdef.rs), called per row outside a call
+/// node. It computes and charges exactly what the kernel's built-in node does over column
+/// references (no argument charges a thing): the node's own weight, then its arm over the values.
+/// `host_result` is the entry of its host result type, if any; `prop` the environment's casing
+/// table, which a casing kernel reads.
+pub(crate) fn engine_kernel_values(
+    f: &crate::extension::HostFunction,
+    id: usize,
+    host_result: Option<HostEntry>,
+    mut vals: Vec<Value>,
+    prop: Option<&crate::collation::PropertyTable>,
+    m: &mut Meter,
+) -> Result<Value> {
+    let k = f.ekernel.expect("a function naming an engine kernel");
+    let carrier = match (&host_result, &f.result) {
+        (Some(e), _) => e.carrier(),
+        (None, SigType::Scalar(s)) => *s,
+        (None, SigType::Host(_)) => unreachable!("a host result has its entry"),
+    };
+    let kb = KernelBinding {
+        func: id,
+        label: f.name.clone(),
+        op: false,
+        host_result,
+        def: f.def.is_some(),
+    };
+    let binder = ENGINE_KERNEL_BINDERS
+        .iter()
+        .find(|(name, _)| *name == k.name)
+        .map(|(_, b)| *b)
+        .expect("every catalog kernel has a binder");
+    let any_null = vals.iter().any(|v| matches!(v, Value::Null));
+    match binder {
+        Binder::Arith(op) => {
+            m.charge(operator_cost(op.op_name()));
+            if any_null {
+                return Ok(Value::Null);
+            }
+            eval_kernel_arith(&kb, op, &vals[0], &vals[1], carrier)
+        }
+        Binder::Neg => {
+            m.charge(operator_cost("neg"));
+            let v = std::mem::replace(&mut vals[0], Value::Null);
+            eval_kernel_neg(&kb, v, carrier)
+        }
+        Binder::Casing(upper) => {
+            m.charge(COSTS.operator_eval);
+            match &vals[0] {
+                Value::Null => Ok(Value::Null),
+                Value::Text(s) => Ok(Value::Text(crate::collation::fold_case(s, upper, prop))),
+                _ => unreachable!("a casing kernel takes text"),
+            }
+        }
+        Binder::Scalar(func, result) => {
+            m.charge(COSTS.operator_eval);
+            if any_null {
+                return Ok(Value::Null);
+            }
+            let result = result.unwrap_or(carrier);
+            if let Some(r) = eval_kernel_scalar(&kb, func, &mut vals, result) {
+                return r;
+            }
+            kernel_scalar_values(func, &vals, m)
+        }
+    }
+}
+
+/// A text kernel's built-in function over its non-NULL values (the arms `RExpr::ScalarFunc`
+/// evaluates for the kernels kernels.toml binds), its arguments never constant.
+fn kernel_scalar_values(func: ScalarFunc, vals: &[Value], m: &mut Meter) -> Result<Value> {
+    let trim = |left: bool, right: bool| -> Result<Value> {
+        if let (Value::Bytea(b), Some(Value::Bytea(set))) = (&vals[0], vals.get(1)) {
+            return Ok(Value::Bytea(trim_bytes(b, set, left, right)));
+        }
+        let s = match &vals[0] {
+            Value::Text(s) => s,
+            _ => unreachable!("a trim kernel takes text or bytea"),
+        };
+        let set = match vals.get(1) {
+            Some(Value::Text(c)) => c.as_str(),
+            Some(_) => unreachable!("a trim kernel's set is text"),
+            None => " ",
+        };
+        Ok(Value::Text(trim_chars(s, set, left, right)))
+    };
+    match func {
+        ScalarFunc::Length => match &vals[0] {
+            Value::Text(s) => Ok(Value::Int(s.chars().count() as i64)),
+            Value::Bpchar(s) => Ok(Value::Int(
+                crate::value::bpchar_trim(s).chars().count() as i64
+            )),
+            Value::Bytea(b) => Ok(Value::Int(b.len() as i64)),
+            _ => unreachable!("a length kernel takes text or bytea"),
+        },
+        ScalarFunc::Substr => {
+            let start = int_value(&vals[1]);
+            let count = vals.get(2).map(int_value);
+            match &vals[0] {
+                Value::Text(s) => Ok(Value::Text(substr_chars(s, start, count)?)),
+                Value::Bytea(b) => Ok(Value::Bytea(substr_bytes(b, start, count)?)),
+                _ => unreachable!("a substr kernel takes text or bytea"),
+            }
+        }
+        ScalarFunc::Btrim => trim(true, true),
+        ScalarFunc::Ltrim => trim(true, false),
+        ScalarFunc::Rtrim => trim(false, true),
+        ScalarFunc::TextConcat => {
+            let out = match (&vals[0], &vals[1]) {
+                (Value::Text(a), Value::Text(b)) => {
+                    let mut out = String::with_capacity(a.len() + b.len());
+                    out.push_str(a);
+                    out.push_str(b);
+                    Value::Text(out)
+                }
+                _ => unreachable!("a concatenation kernel takes (text, text)"),
+            };
+            charge_output(m, &out)?;
+            Ok(out)
+        }
+        _ => unreachable!("kernels.toml binds no other scalar function"),
+    }
+}

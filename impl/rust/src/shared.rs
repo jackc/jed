@@ -5769,23 +5769,43 @@ impl Session {
         self.engine.views_in_dependency_order()
     }
 
-    /// Every function definition of the main database this session sees, in catalog key order
-    /// (builtin-registration.md D12): its `CREATE FUNCTION` statement (`jed_functions.definition`)
-    /// and the type spellings its signature names — the parameters', then the result's. The
+    /// Every function, operator, aggregate and cast definition of the main database this session
+    /// sees (builtin-registration.md D12): the functions, then the operators, the aggregates and the
+    /// casts, each kind in catalog key order. Each is its recreating statement (the `definition`
+    /// column of `jed_functions`, `jed_operators`, `jed_aggregates` or `jed_casts`) and the type
+    /// spellings its signature names — a function's parameters then its result, an operator's
+    /// operands, an aggregate's arguments then its state, a cast's source then its target. The
     /// doc-hidden `tooling` seam the CLI dump uses to place a definition after the tables whose row
-    /// types it names (cli.md §3); SQL's `jed_functions` is the introspection surface.
+    /// types it names (cli.md §3); SQL's catalog relations are the introspection surface.
     #[doc(hidden)]
     pub fn function_definitions(&self) -> Vec<(String, Vec<String>)> {
-        self.engine
-            .read_snap()
-            .functions_sorted()
-            .into_iter()
-            .map(|d| {
-                let mut types: Vec<String> = d.params.iter().map(|p| p.ty.clone()).collect();
-                types.push(d.result.clone());
-                (d.create_statement(), types)
-            })
-            .collect()
+        let snap = self.engine.read_snap();
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for d in snap.functions_sorted() {
+            let mut types: Vec<String> = d.params.iter().map(|p| p.ty.clone()).collect();
+            types.push(d.result.clone());
+            out.push((d.create_statement(), types));
+        }
+        for d in snap.operators_sorted() {
+            let mut types = Vec::new();
+            if !d.left.is_empty() {
+                types.push(d.left.clone());
+            }
+            types.push(d.right.clone());
+            out.push((d.create_statement(), types));
+        }
+        for d in snap.aggregates_sorted() {
+            let mut types = d.args.clone();
+            types.push(d.stype.clone());
+            out.push((d.create_statement(), types));
+        }
+        for d in snap.casts_sorted() {
+            out.push((
+                d.create_statement(),
+                vec![d.source.clone(), d.target.clone()],
+            ));
+        }
+        out
     }
 
     /// White-box test helper (CLAUDE.md §10): all rows of table `name` in primary-key order as this

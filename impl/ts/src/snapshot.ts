@@ -35,6 +35,15 @@ import { versionSkew } from "./collation.ts";
 import type { Environment } from "./environment.ts";
 import type { HostFunctions } from "./extension.ts";
 import { type FuncDef, funcKey } from "./funcdef.ts";
+import {
+  type AggDef,
+  aggKey,
+  type CastDef,
+  castKey,
+  type OperDef,
+  operKey,
+  sortedDefs,
+} from "./opdef.ts";
 import { engineError } from "./errors.ts";
 import type { Entry, Row } from "./storage.ts";
 import { compareTextC } from "./value.ts";
@@ -97,6 +106,12 @@ export class Snapshot {
   // functions holds the function definitions (funcdef.ts, builtin-registration.md D12), keyed by
   // name(identity). A FuncDef is never mutated in place, so clone copies the map shallowly.
   functions: Map<string, FuncDef> = new Map();
+  // operators, aggregates and casts hold the operator, aggregate and cast definitions (opdef.ts,
+  // builtin-registration.md D12 item 7), keyed as their catalog entries are. Never mutated in place,
+  // so clone copies the maps shallowly.
+  operators: Map<string, OperDef> = new Map();
+  aggregates: Map<string, AggDef> = new Map();
+  casts: Map<string, CastDef> = new Map();
   // fnReg caches the snapshot's view of the host registry with its definitions (funcRegistry), for
   // one environment and catalog generation. Never cloned.
   fnReg: { env: Environment; gen: bigint; reg: HostFunctions } | null = null;
@@ -208,6 +223,9 @@ export class Snapshot {
     c.enums = new Map(this.enums);
     c.domains = new Map(this.domains);
     c.functions = new Map(this.functions);
+    c.operators = new Map(this.operators);
+    c.aggregates = new Map(this.aggregates);
+    c.casts = new Map(this.casts);
     c.catGen = this.catGen;
     c.dataGen = this.dataGen;
     c.seqGen = this.seqGen;
@@ -599,6 +617,63 @@ export class Snapshot {
   removeFunction(key: string): void {
     this.bumpCatGen();
     this.functions.delete(key);
+  }
+
+  // putOperator, putAggregate and putCast add or replace a definition; removeOperator,
+  // removeAggregate and removeCast remove one by key. Schema changes.
+  putOperator(d: OperDef): void {
+    this.bumpCatGen();
+    this.operators.set(operKey(d), d);
+  }
+
+  removeOperator(key: string): void {
+    this.bumpCatGen();
+    this.operators.delete(key);
+  }
+
+  putAggregate(d: AggDef): void {
+    this.bumpCatGen();
+    this.aggregates.set(aggKey(d), d);
+  }
+
+  removeAggregate(key: string): void {
+    this.bumpCatGen();
+    this.aggregates.delete(key);
+  }
+
+  putCast(d: CastDef): void {
+    this.bumpCatGen();
+    this.casts.set(castKey(d), d);
+  }
+
+  removeCast(key: string): void {
+    this.bumpCatGen();
+    this.casts.delete(key);
+  }
+
+  // operatorsSorted, aggregatesSorted and castsSorted are the definitions in ascending key byte
+  // order (CLAUDE.md §8).
+  operatorsSorted(): OperDef[] {
+    return sortedDefs(this.operators);
+  }
+
+  aggregatesSorted(): AggDef[] {
+    return sortedDefs(this.aggregates);
+  }
+
+  castsSorted(): CastDef[] {
+    return sortedDefs(this.casts);
+  }
+
+  // hasDefinitions reports any function, operator, aggregate or cast definition.
+  hasDefinitions(): boolean {
+    return this.functions.size + this.operators.size + this.aggregates.size + this.casts.size > 0;
+  }
+
+  // aggregateNamed reports a definition of an aggregate named name.
+  aggregateNamed(name: string): boolean {
+    for (const d of this.aggregates.values()) if (d.name === name) return true;
+    return false;
   }
 
   // functionsSorted is every function definition in ascending key byte order (CLAUDE.md §8).

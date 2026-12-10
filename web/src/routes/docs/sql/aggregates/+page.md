@@ -9,9 +9,6 @@
 **transition function** folds each row's arguments into a **state**, and an optional **final
 function** turns the last state into the result. The definition is stored in the database file.
 
-The Go core implements this today; the Rust and TypeScript cores (and so the examples you can run in
-this site) do not have it yet.
-
 ## CREATE AGGREGATE
 
 ```sql

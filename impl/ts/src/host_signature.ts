@@ -34,6 +34,7 @@ import {
   valueMatchesResult,
 } from "./extension.ts";
 import {
+  castTargetType,
   hostCastNode,
   hostRegistryOf,
   noteHostCall,
@@ -572,6 +573,8 @@ function slotConversion(
     if (resolvedTypeEqual(a.ty, ct)) return { cost: 0, target: a.ty, cast: null, exact: true };
     // An array whose elements widen implicitly fills an array slot (PostgreSQL's implicit array
     // coercion over the element's implicit cast), at the element conversion's cost.
+    const cc = reg?.catalogCast(a.ty, ct, "implicit") ?? null;
+    if (cc !== null) return { cost: HOST_CAST_COST, target: ct, cast: cc, exact: false };
     if (ct.kind === "array" && a.ty.kind === "array") {
       const st = resolvedToScalar(a.ty.elem);
       const to = resolvedToScalar(ct.elem);
@@ -585,6 +588,14 @@ function slotConversion(
   const own = ownSig(a);
   if (own !== null && sigEqual(own, sl.sig)) {
     return { cost: 0, target: sigResolved(sl.sig), cast: null, exact: true };
+  }
+  if (own === null && a.src.kind === "typed" && a.src.host === undefined) {
+    // A catalog type's value (no signature type) converts only by a database's catalog cast
+    // (builtin-registration.md D12b).
+    const to = sigResolved(sl.sig);
+    const cc = reg?.catalogCast(a.ty, to, "implicit") ?? null;
+    if (cc !== null) return { cost: HOST_CAST_COST, target: to, cast: cc, exact: false };
+    return null;
   }
   if (sigIsHost(sl.sig) || (own !== null && sigIsHost(own))) {
     if (own === null || reg === null) return null;
@@ -858,7 +869,7 @@ export function adoptGeneric(
       ctys[i] = r.type;
     } else if (hc !== null && hc !== undefined) {
       rargs[i] = hostCastNode(reg!, hc, rargs[i]!);
-      ctys[i] = sigResolved(hc.target);
+      ctys[i] = castTargetType(hc);
       noteHostCall(params, reg!, hc.fn);
     } else if (numericLiteral(a) && !resolvedTypeEqual(a.ty, target) && target.kind !== "decimal") {
       // A bare numeric constant is re-resolved in its target type (literal adaptation).

@@ -1113,6 +1113,9 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // CREATE / DROP / ALTER FUNCTION … LANGUAGE internal over named kernels (builtin-registration.md
     // D12, step D12a).
     "ddl.create_function",
+    "ddl.create_operator",
+    "ddl.create_aggregate",
+    "ddl.create_cast",
     "func.local_clock",
     "grammar.datetime_typmod_zone_literal",
     // interval ± interval → interval and unary minus (interval.md §5).

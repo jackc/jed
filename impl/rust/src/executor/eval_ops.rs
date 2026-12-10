@@ -2049,12 +2049,15 @@ fn resolve_container_assign_with(
     {
         return Err(record_cast_error(&r.name, "").with_position(e.location().0));
     }
-    if matches!(col_rt, ResolvedType::Host(_)) && ty != col_rt {
-        // A registered assignment or implicit cast converts the value (host-types.md §5.2).
+    if ty != col_rt {
+        // A registered assignment or implicit cast converts the value (host-types.md §5.2), as a
+        // database's catalog cast does (builtin-registration.md D12b).
         match host_assign_cast(scope, node, &ty, &col_rt) {
             Ok(n) => return Ok(n),
             Err(n) => node = n,
         }
+    }
+    if matches!(col_rt, ResolvedType::Host(_)) && ty != col_rt {
         match kind {
             AssignKind::Update => {
                 return Err(assignment_error(format!(

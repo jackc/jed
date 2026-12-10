@@ -890,10 +890,13 @@ export function resolveContainerAssignTy(
   if (colType.kind === "composite" && type.kind === "composite" && type.name === null) {
     throw positionedAt(recordCastError(colType.name, ""), exprLocation(e));
   }
-  if (colRT.kind === "host" && !resolvedTypeEqual(type, colRT)) {
-    // A registered assignment or implicit cast converts the value (host-types.md §5.2).
+  if (!resolvedTypeEqual(type, colRT)) {
+    // A registered assignment or implicit cast converts the value (host-types.md §5.2), as a
+    // database's catalog cast does (builtin-registration.md D12b).
     const cast = hostAssignCast(scope, node, type, colRT);
     if (cast !== null) return cast;
+  }
+  if (colRT.kind === "host" && !resolvedTypeEqual(type, colRT)) {
     if (kind === "update") {
       throw positionedAt(
         assignmentError(

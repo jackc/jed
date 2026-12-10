@@ -1146,6 +1146,9 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // CREATE / DROP / ALTER FUNCTION … LANGUAGE internal over named kernels (builtin-registration.md
   // D12, step D12a).
   "ddl.create_function",
+  "ddl.create_operator",
+  "ddl.create_aggregate",
+  "ddl.create_cast",
   // The `# attach: <name>` directive attaches a fresh empty read-write in-memory database to the
   // running handle before the records run, so the corpus can populate + join across attachments
   // (spec/design/attached-databases.md §6). In-memory attachments cannot survive the disk reopen, so

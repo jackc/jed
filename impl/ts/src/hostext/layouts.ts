@@ -1357,6 +1357,8 @@ export const LAYOUTS_KERNEL_PREFIX = LAYOUTS_COMPONENT_ID + ".";
 //     describeType renders it, so one kernel serves every signature a definition gives it;
 //   - int_sum(family:integer, family:integer) → i64, immutable: the sum (22003 past i64);
 //   - label_of(enum ('sad', 'ok', 'happy')) → text, immutable, traps = false: "label:" and the label;
+//   - later(enum ('sad', 'ok', 'happy'), the same) → the same enum, immutable, traps = false: the
+//     later of its two labels, PostgreSQL's enum_larger;
 //   - pair_text(composite (x i32, y text)) → text, immutable, traps = false: the row's text;
 //   - twice(domain over i32) → i64, immutable, traps = false: twice the value;
 //   - echo(text) → text, stable, traps = false, cost 3: its argument;
@@ -1396,6 +1398,17 @@ function kernels(): KernelSpec[] {
       args: [kernelEnum("sad", "ok", "happy")],
       result: t("text"),
       kernel: (_ctx, args) => textValue("label:" + render(args[0]!)),
+      volatility: "immutable",
+      traps: false,
+    },
+    {
+      name: name("later"),
+      args: [kernelEnum("sad", "ok", "happy"), kernelEnum("sad", "ok", "happy")],
+      result: kernelEnum("sad", "ok", "happy"),
+      kernel: (_ctx, args) => {
+        const rank: Record<string, number> = { sad: 0, ok: 1, happy: 2 };
+        return rank[render(args[1]!)]! > rank[render(args[0]!)]! ? args[1]! : args[0]!;
+      },
       volatility: "immutable",
       traps: false,
     },

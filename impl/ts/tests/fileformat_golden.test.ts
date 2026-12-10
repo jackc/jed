@@ -50,6 +50,20 @@ const GEO_HASH_ENV = GOLDEN_ENV.toBuilder()
   })
   .build();
 
+// OPERATOR_ENV adds the host function json_len(json) → i64 (its text's byte length) that backs
+// operator_table.jed's cast.
+const OPERATOR_ENV = GOLDEN_ENV.toBuilder()
+  .registerFunction({
+    name: "json_len",
+    argTypes: ["json"],
+    result: "i64",
+    kernel: (_ctx, args: Value[]) =>
+      intValue(BigInt(new TextEncoder().encode(render(args[0]!)).length)),
+    volatility: "immutable",
+    componentId: "jed.test/json_len",
+  })
+  .build();
+
 function run(db: Engine, sql: string): void {
   execute(db, sql);
 }
@@ -1282,6 +1296,27 @@ function functionTableDB(): Engine {
   return db;
 }
 
+// operatorTableDB exercises operator, aggregate and cast definitions (format v77, catalog groups
+// 12–14, spec/fileformat/format.md *Operator entry*, *Aggregate entry*, *Cast entry*): a binary
+// operator with a commutator, a prefix operator, an aggregate without and one with a final function
+// and an initial condition, and an assignment cast over a host function.
+function operatorTableDB(): Engine {
+  const db = goldenDb(OPERATOR_ENV);
+  run(db, "CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'");
+  run(db, "CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'");
+  run(db, "CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR = ###)");
+  run(db, "CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64)");
+  run(db, "CREATE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64)");
+  run(
+    db,
+    "CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10')",
+  );
+  run(db, "CREATE CAST (json AS i64) WITH FUNCTION json_len(json) AS ASSIGNMENT");
+  run(db, "CREATE TABLE t (id i32 PRIMARY KEY, n i64)");
+  run(db, "INSERT INTO t VALUES (1, 2)");
+  return db;
+}
+
 // bpcharTableDB: v60 bpchar (spec/design/bpchar.md §8): a char(4) PRIMARY KEY (the key strips the
 // padding, the row keeps it), a char(3) column, an unbounded bpchar, a char(2)[] and a composite with
 // a char(3) field. Must match spec/fileformat/verify.rb's BPCHAR_TABLE.
@@ -1669,6 +1704,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "enum_table.jed", build: enumTableDB },
     { name: "domain_table.jed", build: domainTableDB },
     { name: "function_table.jed", build: functionTableDB },
+    { name: "operator_table.jed", build: operatorTableDB },
     { name: "array_typmod_table.jed", build: arrayTypmodTableDB },
     { name: "bpchar_table.jed", build: bpcharTableDB },
     { name: "time_table.jed", build: timeTableDB },
@@ -1780,6 +1816,7 @@ test("read goldens reproduces rows", () => {
     { name: "identity_table.jed", build: identityTableDB, table: "t" },
     { name: "view_table.jed", build: viewTableDB, table: "t" },
     { name: "function_table.jed", build: functionTableDB, table: "t" },
+    { name: "operator_table.jed", build: operatorTableDB, table: "t" },
     { name: "time_table.jed", build: timeTableDB, table: "t" },
     { name: "time_table.jed", build: timeTableDB, table: "v" },
     { name: "matview_table.jed", build: matviewTableDB, table: "mv" },
@@ -2358,6 +2395,78 @@ test("function entry corruption is rejected", () => {
   const e = loadEngine(patchedFunctionImage([]), GOLDEN_ENV);
   const got = rows(e, "SELECT my_add(1, 2), dbl(2), shout()").map((r) => r.map(render).join("|"));
   assert.deepEqual(got, ["3|3|XY"]);
+});
+
+// The entries' bodies in operator_table.jed (format.md *Operator entry*, *Aggregate entry*, *Cast
+// entry*).
+// ###(i64,i64): symbol, left, right, function add8, commutator ###, no negator, restrict opaque.
+const HASH_OPER_ENTRY = Uint8Array.from(
+  ascii("\x00\x03###\x00\x03i64\x00\x03i64\x00\x04add8\x00\x03###\x00\x00\x00"),
+);
+// s2(i64): name, one argument i64, sfunc add8, stype i64, finalfunc neg8, flags 1, initcond "10".
+const S2_AGG_ENTRY = Uint8Array.from(
+  ascii("\x00\x02s2\x00\x01\x00\x03i64\x00\x04add8\x00\x03i64\x00\x04neg8\x01\x00\x00\x00\x0210"),
+);
+// json,i64: source, target, function json_len, context assignment.
+const JSON_CAST_ENTRY = Uint8Array.from(ascii("\x00\x04json\x00\x03i64\x00\x08json_len\x01"));
+
+test("definition entries are in operator_table.jed", () => {
+  const image = fixture("operator_table.jed");
+  for (const e of [HASH_OPER_ENTRY, S2_AGG_ENTRY, JSON_CAST_ENTRY]) findBytes(image, e);
+});
+
+// operator_table.jed with `patch` applied to entry's bytes, the page checksum refreshed.
+function patchedDefinitionImage(entry: Uint8Array, patch: [number, number][]): Uint8Array {
+  const image = fixture("operator_table.jed");
+  const at = findBytes(image, entry);
+  for (const [offset, byte] of patch) image[at + offset] = byte;
+  refreshPageCrc(image, at);
+  return image;
+}
+
+// A corrupt operator, aggregate or cast entry is XX001 at load: an unknown selectivity class, flag
+// bit or context, a body that ends early or runs past its fields, or a key that is not the
+// definition's.
+test("definition entry corruption is rejected", () => {
+  const cases: [string, Uint8Array, [number, number][]][] = [
+    ["an unknown selectivity class", HASH_OPER_ENTRY, [[28, 3]]],
+    ["an operator key that is not the definition's", HASH_OPER_ENTRY, [[2, 0x40]]],
+    ["an operator field past the body", HASH_OPER_ENTRY, [[27, 9]]],
+    ["an unknown aggregate flag bit", S2_AGG_ENTRY, [[28, 3]]],
+    ["an aggregate body past its fields", S2_AGG_ENTRY, [[28, 0]]],
+    ["an aggregate key that is not the definition's", S2_AGG_ENTRY, [[3, 0x33]]],
+    ["an unknown cast context", JSON_CAST_ENTRY, [[21, 3]]],
+    ["a cast key that is not the definition's", JSON_CAST_ENTRY, [[8, 0x75]]],
+  ];
+  for (const [what, entry, patch] of cases) {
+    assert.throws(
+      () => loadEngine(patchedDefinitionImage(entry, patch), OPERATOR_ENV),
+      (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
+      what,
+    );
+  }
+  const e = loadEngine(patchedDefinitionImage(HASH_OPER_ENTRY, []), OPERATOR_ENV);
+  const got = rows(
+    e,
+    "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), CAST('[1]'::json AS i64)",
+  ).map((r) => r.map(render).join("|"));
+  assert.deepEqual(got, ["3|-3|2|-12|3"]);
+});
+
+// A file opens in an environment without a definition's function: the definition stays in the
+// catalog (jed_casts lists it) and SQL finds no such cast; the operators and aggregates over its
+// definitions still work.
+test("definition without its function", () => {
+  const e = loadEngine(fixture("operator_table.jed"), GOLDEN_ENV);
+  const got = rows(
+    e,
+    "SELECT 1 ### 2, (SELECT s2(n) FROM t), (SELECT count(*) FROM jed_casts)",
+  ).map((r) => r.map(render).join("|"));
+  assert.deepEqual(got, ["3|-12|1"]);
+  assert.throws(
+    () => rows(e, "SELECT CAST('[1]'::json AS i64)"),
+    (err: unknown) => err instanceof Error && err.message.startsWith("0A000"),
+  );
 });
 
 // A stored enum value whose sort key names no label of its type is XX001 when it is read

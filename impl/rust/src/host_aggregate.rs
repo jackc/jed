@@ -84,6 +84,13 @@ pub struct HostAggregate {
     pub(crate) result: SigType,
     /// A lane step's argument lane forms, fixed at registration; empty otherwise.
     lane_args: Vec<LaneForm>,
+    /// The database's aggregate definition this entry binds (executor/opdef.rs), `None` for a
+    /// preloaded one: its step and final call the functions the definition names.
+    pub(crate) def: Option<Arc<crate::executor::AggDef>>,
+    /// A database aggregate's argument and result types (a database type, an array or a range has
+    /// no signature type: `arg_types` and `result` hold the placeholder there); `None` otherwise.
+    pub(crate) arg_rts: Option<Vec<crate::executor::ResolvedType>>,
+    pub(crate) result_rt: Option<crate::executor::ResolvedType>,
 }
 
 impl HostAggregate {
@@ -147,6 +154,69 @@ impl HostAggregate {
             state: SigType::Scalar(ScalarType::Text),
             result: SigType::Scalar(ScalarType::Text),
             lane_args: Vec::new(),
+            def: None,
+            arg_rts: None,
+            result_rt: None,
+        }
+    }
+
+    /// A database's aggregate definition bound to its functions (executor/opdef.rs): its step and
+    /// final call them, `cost` is charged per step, and the types are already resolved.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_definition(
+        def: Arc<crate::executor::AggDef>,
+        arg_types: Vec<SigType>,
+        arg_rts: Vec<crate::executor::ResolvedType>,
+        state: SigType,
+        result: SigType,
+        result_rt: crate::executor::ResolvedType,
+        cost: i64,
+        step: HostAggregateStep,
+        final_fn: Option<HostAggregateFinal>,
+        initial: Option<Value>,
+    ) -> Self {
+        let mut a = HostAggregate::with_step(
+            def.name.clone(),
+            Vec::<DeclaredType>::new(),
+            DeclaredType::Scalar(ScalarType::Text),
+            DeclaredType::Scalar(ScalarType::Text),
+            Step::Row(step),
+        );
+        a.final_fn = final_fn;
+        a.initial = initial;
+        a.cost = cost;
+        a.arg_types = arg_types;
+        a.state = state;
+        a.result = result;
+        a.def = Some(def);
+        a.arg_rts = Some(arg_rts);
+        a.result_rt = Some(result_rt);
+        a
+    }
+
+    /// The aggregate's result type.
+    pub(crate) fn result_type(
+        &self,
+        registry: &crate::extension::ExtensionRegistry,
+    ) -> crate::executor::ResolvedType {
+        match &self.result_rt {
+            Some(t) => t.clone(),
+            None => crate::executor::sig_resolved(registry, &self.result),
+        }
+    }
+
+    /// The aggregate's argument types.
+    pub(crate) fn arg_resolved(
+        &self,
+        registry: &crate::extension::ExtensionRegistry,
+    ) -> Vec<crate::executor::ResolvedType> {
+        match &self.arg_rts {
+            Some(t) => t.clone(),
+            None => self
+                .arg_types
+                .iter()
+                .map(|t| crate::executor::sig_resolved(registry, t))
+                .collect(),
         }
     }
 
@@ -455,6 +525,12 @@ impl HostAggCall {
             next
         };
         m.poll()?;
+        if a.def.is_some() {
+            // A database aggregate's step is its transition function's call, whose result is
+            // checked against the function's type, the state type.
+            *cur = next;
+            return Ok(());
+        }
         *cur = check_sig_value(next, &a.state, self.state_entry.as_ref(), || {
             EngineError::new(
                 SqlState::DataException,
@@ -508,6 +584,9 @@ impl HostAggCall {
         let out = f(&mut ctx, &state)?;
         if let Some(e) = ctx.unreported() {
             return Err(e);
+        }
+        if a.def.is_some() {
+            return Ok(out); // checked by the final function's call
         }
         check_sig_value(out, &a.result, self.result_entry.as_ref(), || {
             EngineError::new(

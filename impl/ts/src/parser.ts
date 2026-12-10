@@ -5,7 +5,13 @@
 
 import { cancellationCheckpoint } from "./cancel.ts";
 import type {
+  CreateAggregate,
+  CreateCast,
   CreateFunction,
+  CreateOperator,
+  DropAggregate,
+  DropCast,
+  DropOperator,
   DropFunction,
   FuncParamDecl,
   FuncRef,
@@ -86,7 +92,7 @@ import { Decimal } from "./decimal.ts";
 import type { OnCommitAction } from "./catalog.ts";
 import { EngineError, engineError } from "./errors.ts";
 import { intervalQualifierByName } from "./interval.ts";
-import { lex, lexWithPositions } from "./lexer.ts";
+import { lex, lexWithPositions, operatorSpelling } from "./lexer.ts";
 import { RESERVED_KEYWORDS } from "./pg_keywords_gen.ts";
 import type { Token, TokenKind } from "./token.ts";
 
@@ -95,6 +101,11 @@ const I64_MAX = 9223372036854775807n;
 
 // INTERVAL_FIELDS are the six interval field words a qualifier is built from (interval.md §6.1).
 const INTERVAL_FIELDS = ["year", "month", "day", "hour", "minute", "second"];
+
+// expectAttrValue reports 42601 for a definition attribute written without its value.
+function expectAttrValue(name: string, has: boolean): void {
+  if (!has) throw engineError("syntax_error", `${name} requires a parameter`);
+}
 
 // isIdentKind reports whether a token kind can be an identifier: a bare word (folded) or a quoted
 // identifier (exact) — spec/design/grammar.md §3.
@@ -308,7 +319,7 @@ function foldInt(magnitude: bigint, negate: boolean): bigint {
 // (grammar.md §4) — PostgreSQL's Op tokens: a generic operator, or a symbol jed ranks at the "any
 // other operator" or pattern rung; never the arithmetic, comparison or `=>` tokens (unary `-` has its
 // own rule), nor `^` (PostgreSQL's own '^' token, which has no prefix form). null for any other token.
-function prefixOperatorSymbol(t: Token): string | null {
+export function prefixOperatorSymbol(t: Token): string | null {
   switch (t.kind) {
     case "op":
       return isCaret(t) ? null : t.sym!;
@@ -621,6 +632,10 @@ class Parser {
         // CREATE [OR REPLACE] FUNCTION … LANGUAGE internal (builtin-registration.md D12): FUNCTION is
         // recognized positionally.
         if (this.atCreateFunction()) return this.parseCreateFunction();
+        // CREATE OPERATOR / AGGREGATE / CAST (builtin-registration.md D12 item 7): positional.
+        if (this.peekKeywordAt(1) === "operator") return this.parseCreateOperator();
+        if (this.atCreateAggregate()) return this.parseCreateAggregate();
+        if (this.peekKeywordAt(1) === "cast") return this.parseCreateCast();
         // CREATE / ALTER / DROP DOMAIN (domain.md §1) — DOMAIN is recognized positionally.
         if (this.peekKeywordAt(1) === "domain") return this.parseCreateDomain();
         // CREATE SEQUENCE — a 2-token lookahead keeps SEQUENCE non-reserved (sequences.md §1).
@@ -639,6 +654,9 @@ class Parser {
         if (this.peekKeywordAt(1) === "index") return this.parseDropIndex();
         if (this.peekKeywordAt(1) === "type") return this.parseDropType();
         if (this.peekKeywordAt(1) === "function") return this.parseDropFunction();
+        if (this.peekKeywordAt(1) === "operator") return this.parseDropOperator();
+        if (this.peekKeywordAt(1) === "aggregate") return this.parseDropAggregate();
+        if (this.peekKeywordAt(1) === "cast") return this.parseDropCast();
         if (this.peekKeywordAt(1) === "domain") return this.parseDropDomain();
         if (this.peekKeywordAt(1) === "sequence") return this.parseDropSequence();
         if (this.peekKeywordAt(1) === "view") return this.parseDropView();
@@ -663,6 +681,12 @@ class Parser {
         // ALTER TYPE … ADD VALUE (enum.md §1.1); every other ALTER TYPE form is 0A000.
         if (this.peekKeywordAt(1) === "type") return this.parseAlterType();
         if (this.peekKeywordAt(1) === "function") return this.parseAlterFunction();
+        if (this.peekKeywordAt(1) === "operator" || this.peekKeywordAt(1) === "aggregate") {
+          throw engineError(
+            "feature_not_supported",
+            `ALTER ${this.peekKeywordAt(1).toUpperCase()} is not supported`,
+          );
+        }
         if (this.peekKeywordAt(1) === "domain") return this.parseAlterDomain();
         throw engineError("syntax_error", "unexpected keyword 'alter'");
       case "insert":
@@ -2971,6 +2995,440 @@ class Parser {
       );
     }
     throw engineError("feature_not_supported", "ALTER FUNCTION supports only RENAME TO");
+  }
+
+  // ---- CREATE / DROP OPERATOR, AGGREGATE and CAST (builtin-registration.md D12 item 7, step D12b;
+  // grammar.md §63). PostgreSQL's attributes jed does not have are 0A000 (JOIN, HASHES and MERGES;
+  // COMBINEFUNC, MSFUNC, SORTOP, PARALLEL and the other aggregate options; WITHOUT FUNCTION and WITH
+  // INOUT), and an attribute PostgreSQL does not know either is 42601 (PostgreSQL warns and ignores
+  // it). A repeated attribute takes its last value, as in PostgreSQL. Mirrors impl/go/opdef_parse.go.
+
+  // syntaxErrorAtCursor is the 42601 of an unexpected token at the cursor.
+  private syntaxErrorAtCursor(): EngineError {
+    return engineError(
+      "syntax_error",
+      `syntax error at or near ${JSON.stringify(renderToken(this.peek()))}`,
+    );
+  }
+
+  // expectOperatorSymbol consumes an operator token and returns its symbol (42601 otherwise).
+  private expectOperatorSymbol(): string {
+    const sym = operatorSpelling(this.peek());
+    if (sym === null) throw this.syntaxErrorAtCursor();
+    this.advance();
+    return sym;
+  }
+
+  // parseDefTypeName parses a type in a definition's attribute or argument list: a type name with an
+  // optional modifier (dropped, as in a signature) and array brackets.
+  private parseDefTypeName(): FuncParamDecl {
+    const d: FuncParamDecl = {
+      name: "",
+      typeName: "",
+      array: false,
+      typeLoc: this.here(),
+      variadic: false,
+      default: null,
+    };
+    let { baseType } = this.parseTypeModFor(this.expectTypeName());
+    if (baseType === "character varying") baseType = "varchar";
+    d.typeName = baseType;
+    d.array = this.consumeArrayBrackets();
+    return d;
+  }
+
+  // defAttributeName consumes one attribute's `name [=]`: the lowercased name and whether a value
+  // follows (the cursor is then on the value).
+  private defAttributeName(): { name: string; has: boolean } {
+    const t = this.peek();
+    if (!isIdentKind(t.kind)) throw this.syntaxErrorAtCursor();
+    this.advance();
+    const name = identName(t)!.replace(/[A-Z]/g, (c) => c.toLowerCase());
+    if (this.peek().kind === "eq") {
+      this.advance();
+      return { name, has: true };
+    }
+    return { name, has: false };
+  }
+
+  // expectDefEnd reports 42601 for input after a definition statement's end.
+  private expectDefEnd(): void {
+    if (this.peek().kind !== "eof") throw this.syntaxErrorAtCursor();
+  }
+
+  // parseDefIfExists consumes an optional IF EXISTS.
+  private parseDefIfExists(): boolean {
+    if (this.peekKeyword() !== "if") return false;
+    this.advance();
+    this.expectKeyword("exists");
+    return true;
+  }
+
+  // parseDefDropBehavior consumes an optional CASCADE or RESTRICT, reporting CASCADE.
+  private parseDefDropBehavior(): boolean {
+    const kw = this.peekKeyword();
+    if (kw === "restrict") {
+      this.advance();
+    } else if (kw === "cascade") {
+      this.advance();
+      return true;
+    }
+    return false;
+  }
+
+  // atCreateAggregate reports CREATE [OR REPLACE] AGGREGATE at the cursor.
+  private atCreateAggregate(): boolean {
+    return (
+      this.peekKeywordAt(1) === "aggregate" ||
+      (this.peekKeywordAt(1) === "or" &&
+        this.peekKeywordAt(2) === "replace" &&
+        this.peekKeywordAt(3) === "aggregate")
+    );
+  }
+
+  // parseCreateOperator parses CREATE OPERATOR.
+  private parseCreateOperator(): Statement {
+    this.advance(); // CREATE
+    this.advance(); // OPERATOR
+    const kw = this.peekKeyword();
+    if (kw === "class" || kw === "family") {
+      throw engineError(
+        "feature_not_supported",
+        `CREATE OPERATOR ${kw.toUpperCase()} is not supported`,
+      );
+    }
+    const co: CreateOperator = {
+      kind: "createOperator",
+      name: this.expectOperatorSymbol(),
+      func: "",
+      hasFunction: false,
+      left: null,
+      right: null,
+      commutator: "",
+      negator: "",
+      restrict: "",
+      hasRestrict: false,
+    };
+    this.expect("lparen");
+    for (;;) {
+      const { name, has } = this.defAttributeName();
+      switch (name) {
+        case "function":
+        case "procedure":
+          expectAttrValue(name, has);
+          co.func = this.expectIdentifier();
+          co.hasFunction = true;
+          break;
+        case "leftarg":
+        case "rightarg": {
+          expectAttrValue(name, has);
+          const d = this.parseDefTypeName();
+          if (name === "leftarg") co.left = d;
+          else co.right = d;
+          break;
+        }
+        case "commutator":
+        case "negator": {
+          expectAttrValue(name, has);
+          const sym = this.expectOperatorSymbol();
+          if (name === "commutator") co.commutator = sym;
+          else co.negator = sym;
+          break;
+        }
+        case "restrict":
+          expectAttrValue(name, has);
+          co.restrict = this.expectIdentifier();
+          co.hasRestrict = true;
+          break;
+        case "join":
+        case "hashes":
+        case "merges":
+          // D12 item 2: they describe an equality operator's join strategies, and comparisons are
+          // closed (D8).
+          throw engineError(
+            "feature_not_supported",
+            `CREATE OPERATOR ... ${name.toUpperCase()} is not supported`,
+          );
+        default:
+          throw engineError(
+            "syntax_error",
+            `operator attribute ${JSON.stringify(name)} not recognized`,
+          );
+      }
+      if (this.peek().kind !== "comma") break;
+      this.advance();
+    }
+    this.expect("rparen");
+    this.expectDefEnd();
+    return co;
+  }
+
+  // parseDropOperator parses DROP OPERATOR.
+  private parseDropOperator(): Statement {
+    this.advance(); // DROP
+    this.advance(); // OPERATOR
+    const kw = this.peekKeyword();
+    if (kw === "class" || kw === "family") {
+      throw engineError(
+        "feature_not_supported",
+        `DROP OPERATOR ${kw.toUpperCase()} is not supported`,
+      );
+    }
+    const dop: DropOperator = { kind: "dropOperator", ifExists: false, ops: [], cascade: false };
+    dop.ifExists = this.parseDefIfExists();
+    for (;;) {
+      const name = this.expectOperatorSymbol();
+      this.expect("lparen");
+      let left: FuncParamDecl | null = null;
+      if (this.peekKeyword() === "none" && this.peekKindAt(1) === "comma") {
+        this.advance();
+      } else {
+        left = this.parseDefTypeName();
+      }
+      if (this.peek().kind !== "comma") {
+        throw engineError("syntax_error", "missing argument").hinted(
+          "Use NONE to denote the missing argument of a unary operator.",
+        );
+      }
+      this.advance();
+      const right = this.parseDefTypeName();
+      this.expect("rparen");
+      dop.ops.push({ name, left, right });
+      if (this.peek().kind !== "comma") break;
+      this.advance();
+    }
+    dop.cascade = this.parseDefDropBehavior();
+    this.expectDefEnd();
+    return dop;
+  }
+
+  // parseCreateAggregate parses CREATE AGGREGATE. OR REPLACE, the old syntax (BASETYPE), `*`, an
+  // ordered-set argument list and VARIADIC are 0A000.
+  private parseCreateAggregate(): Statement {
+    this.advance(); // CREATE
+    if (this.peekKeyword() === "or") {
+      throw engineError("feature_not_supported", "CREATE OR REPLACE AGGREGATE is not supported");
+    }
+    this.advance(); // AGGREGATE
+    const ca: CreateAggregate = {
+      kind: "createAggregate",
+      name: this.expectIdentifier(),
+      args: [],
+      sfunc: "",
+      sType: null,
+      finalFunc: "",
+      initCond: null,
+    };
+    this.expect("lparen");
+    // The old syntax lists attributes where the arguments go: CREATE AGGREGATE name (BASETYPE = …).
+    if (isIdentKind(this.peek().kind) && this.peekKindAt(1) === "eq") {
+      throw engineError(
+        "feature_not_supported",
+        "the old CREATE AGGREGATE syntax (BASETYPE) is not supported",
+      );
+    }
+    if (this.peek().kind === "star") {
+      throw engineError("feature_not_supported", "an aggregate over * is not supported");
+    }
+    // An ordered-set aggregate's argument list has ORDER BY at its own depth (a type's own
+    // parentheses do not count); refuse it before parsing parameters, which would read ORDER as a name.
+    for (let i = this.pos, depth = 0; i < this.tokens.length && depth >= 0; i++) {
+      const t = this.tokens[i]!;
+      if (t.kind === "lparen") depth++;
+      else if (t.kind === "rparen") depth--;
+      else if (depth === 0 && t.kind === "word" && t.word === "order") {
+        throw engineError("feature_not_supported", "an ordered-set aggregate is not supported");
+      }
+    }
+    if (this.peek().kind !== "rparen") {
+      for (;;) {
+        const d = this.parseFuncParam(false);
+        if (d.variadic) {
+          throw engineError("feature_not_supported", "a VARIADIC aggregate is not supported");
+        }
+        ca.args.push(d);
+        if (this.peek().kind !== "comma") break;
+        this.advance();
+      }
+    }
+    this.expect("rparen");
+    this.expect("lparen");
+    for (;;) {
+      const { name, has } = this.defAttributeName();
+      switch (name) {
+        case "sfunc":
+        case "sfunc1":
+          expectAttrValue(name, has);
+          ca.sfunc = this.expectIdentifier();
+          break;
+        case "stype":
+        case "stype1":
+          expectAttrValue(name, has);
+          ca.sType = this.parseDefTypeName();
+          break;
+        case "finalfunc":
+          expectAttrValue(name, has);
+          ca.finalFunc = this.expectIdentifier();
+          break;
+        case "initcond":
+        case "initcond1":
+          expectAttrValue(name, has);
+          ca.initCond = this.parseDefTextValue();
+          break;
+        case "combinefunc":
+        case "serialfunc":
+        case "deserialfunc":
+        case "msfunc":
+        case "minvfunc":
+        case "mstype":
+        case "msspace":
+        case "mfinalfunc":
+        case "mfinalfunc_extra":
+        case "mfinalfunc_modify":
+        case "minitcond":
+        case "sortop":
+        case "parallel":
+        case "hypothetical":
+        case "finalfunc_extra":
+        case "finalfunc_modify":
+        case "sspace":
+        case "basetype":
+          throw engineError(
+            "feature_not_supported",
+            `CREATE AGGREGATE ... ${name.toUpperCase()} is not supported`,
+          );
+        default:
+          throw engineError(
+            "syntax_error",
+            `aggregate attribute ${JSON.stringify(name)} not recognized`,
+          );
+      }
+      if (this.peek().kind !== "comma") break;
+      this.advance();
+    }
+    this.expect("rparen");
+    this.expectDefEnd();
+    return ca;
+  }
+
+  // parseDefTextValue parses an attribute's literal value as text (PostgreSQL's def_arg): a string, a
+  // signed number, or a word.
+  private parseDefTextValue(): string {
+    let sign = "";
+    if (this.peek().kind === "minus") {
+      this.advance();
+      sign = "-";
+    }
+    const t = this.peek();
+    if (t.kind === "str" && sign === "") {
+      this.advance();
+      return t.str!;
+    }
+    if (t.kind === "int" || t.kind === "decimal") {
+      this.advance();
+      return sign + renderToken(t);
+    }
+    if (isIdentKind(t.kind) && sign === "") {
+      this.advance();
+      return identName(t)!;
+    }
+    throw this.syntaxErrorAtCursor();
+  }
+
+  // parseDropAggregate parses DROP AGGREGATE: each aggregate names its argument types (42601 without).
+  private parseDropAggregate(): Statement {
+    this.advance(); // DROP
+    this.advance(); // AGGREGATE
+    const da: DropAggregate = { kind: "dropAggregate", ifExists: false, aggs: [], cascade: false };
+    da.ifExists = this.parseDefIfExists();
+    for (;;) {
+      const name = this.expectIdentifier();
+      if (this.peek().kind !== "lparen") throw this.syntaxErrorAtCursor();
+      if (this.peekKindAt(1) === "star") {
+        throw engineError("feature_not_supported", "an aggregate over * is not supported");
+      }
+      da.aggs.push({ name, hasArgs: true, args: this.parseFuncParams(false) });
+      if (this.peek().kind !== "comma") break;
+      this.advance();
+    }
+    da.cascade = this.parseDefDropBehavior();
+    this.expectDefEnd();
+    return da;
+  }
+
+  // parseCastPair parses `( source AS target )`.
+  private parseCastPair(): { source: FuncParamDecl; target: FuncParamDecl } {
+    this.expect("lparen");
+    const source = this.parseDefTypeName();
+    this.expectKeyword("as");
+    const target = this.parseDefTypeName();
+    this.expect("rparen");
+    return { source, target };
+  }
+
+  // parseCreateCast parses CREATE CAST.
+  private parseCreateCast(): Statement {
+    this.advance(); // CREATE
+    this.advance(); // CAST
+    const { source, target } = this.parseCastPair();
+    const cc: CreateCast = {
+      kind: "createCast",
+      source,
+      target,
+      func: "",
+      funcArgs: [],
+      hasArgs: false,
+      context: "explicit",
+    };
+    switch (this.peekKeyword()) {
+      case "without":
+        throw engineError(
+          "feature_not_supported",
+          "CREATE CAST ... WITHOUT FUNCTION is not supported",
+        );
+      case "with":
+        this.advance();
+        if (this.peekKeyword() === "inout") {
+          throw engineError("feature_not_supported", "CREATE CAST ... WITH INOUT is not supported");
+        }
+        this.expectKeyword("function");
+        break;
+      default:
+        throw this.syntaxErrorAtCursor();
+    }
+    cc.func = this.expectIdentifier();
+    if (this.peek().kind === "lparen") {
+      cc.hasArgs = true;
+      cc.funcArgs = this.parseFuncParams(false);
+    }
+    if (this.peekKeyword() === "as") {
+      this.advance();
+      switch (this.peekKeyword()) {
+        case "assignment":
+          cc.context = "assignment";
+          break;
+        case "implicit":
+          cc.context = "implicit";
+          break;
+        default:
+          throw this.syntaxErrorAtCursor();
+      }
+      this.advance();
+    }
+    this.expectDefEnd();
+    return cc;
+  }
+
+  // parseDropCast parses DROP CAST.
+  private parseDropCast(): Statement {
+    this.advance(); // DROP
+    this.advance(); // CAST
+    const ifExists = this.parseDefIfExists();
+    const { source, target } = this.parseCastPair();
+    const dc: DropCast = { kind: "dropCast", ifExists, source, target, cascade: false };
+    dc.cascade = this.parseDefDropBehavior();
+    this.expectDefEnd();
+    return dc;
   }
 
   // expectStringLiteral consumes a string literal token (an enum label), or a 42601 naming `what`.
