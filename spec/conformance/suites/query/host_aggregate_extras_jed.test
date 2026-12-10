@@ -1,0 +1,244 @@
+# Host aggregate extras (spec/design/builtin-registration.md §3.4 item 3, extensibility.md §4.2.3):
+# the layouts extension's non-strict, zero-argument (name(*)), polymorphic, collation-reading and
+# moving aggregates. A non-strict aggregate's step sees NULL arguments and a NULL state, and under
+# DISTINCT folds one NULL; name(*) is called as count(*) is; a polymorphic aggregate's state and
+# result types are read from the call's binding; a stable aggregate reads the call's input
+# collation; a window aggregate over a frame whose start can advance folds with the moving
+# implementation and removes leaving rows with its inverse, a NULL from the inverse refolding the
+# frame. jed-only (the extension has no PostgreSQL counterpart); the collect rows are PostgreSQL's
+# for CREATE AGGREGATE collect(anycompatible) (SFUNC = array_append, STYPE = anycompatiblearray),
+# checked by hand against the jed_oracle cluster (2026-12-09). Cross-core-checked.
+# requires: host.types, host.aggregates, host.aggregate_extras, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.group_by, query.aggregates, query.window, query.window_aggregate, query.window_frame, query.aggregate_filter, query.aggregate_order_by, query.subquery_scalar, expr.collate, func.uuid_generate, types.uuid, types.i32, types.i64, types.text, types.array, resource.cost_metering
+# load-extension: layouts
+# load-collation: unicode = collation/17.0.0/root.allkeys
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, g i32, x i64, s text)
+
+statement ok
+INSERT INTO t VALUES (1, 1, 1, 'a'), (2, 1, NULL, NULL), (3, 1, 3, 'b'), (4, 2, NULL, NULL), (5, 3, 4, 'c'), (6, 3, NULL, 'a')
+
+# ---- name(*) --------------------------------------------------------------------------------------------
+
+# types: i64, i64
+query II nosort
+SELECT count_rows(*), count(*) FROM t
+----
+6
+6
+
+# Over no rows the initial state; name() is PostgreSQL's 42809, and an argument 42883.
+# types: i64
+query I nosort
+SELECT count_rows(*) FROM t WHERE false
+----
+0
+
+statement error 42809
+SELECT count_rows() FROM t
+
+statement error 42883
+SELECT count_rows(x) FROM t
+
+# types: i32, i64
+query II nosort
+SELECT g, count_rows(*) FILTER (WHERE x IS NOT NULL) FROM t GROUP BY g ORDER BY g
+----
+1
+2
+2
+0
+3
+1
+
+# ---- non-strict ---------------------------------------------------------------------------------------
+
+# nn_count's step counts every row, NULL arguments included; collect folds them into its array.
+# types: i32, i64, i64[]
+query IIT nosort
+SELECT g, nn_count(x), collect(x) FROM t GROUP BY g ORDER BY g
+----
+1
+3
+{1,NULL,3}
+2
+1
+{NULL}
+3
+2
+{4,NULL}
+
+# DISTINCT folds one NULL into a non-strict aggregate; an in-aggregate ORDER BY orders the fold. Over
+# no rows the state never started: NULL.
+# types: i64[], i64[], text[]
+query TTT nosort
+SELECT collect(DISTINCT x ORDER BY x), collect(x ORDER BY x DESC NULLS LAST), (SELECT collect(s) FROM t WHERE false) FROM t
+----
+{1,3,4,NULL}
+{4,3,1,NULL,NULL,NULL}
+NULL
+
+# ---- polymorphic --------------------------------------------------------------------------------------
+
+# The result type is read from the binding: text[] over text, an i32 array over i32 (describe renders the type).
+# types: text[], text
+query TT nosort
+SELECT collect(s ORDER BY id), describe(collect(id::i32)) FROM t
+----
+{a,NULL,b,NULL,c,a}
+i32[]<i32>
+
+# An unknown literal adopts text, as PostgreSQL's anycompatible does.
+# types: text[]
+query T nosort
+SELECT collect('q') FROM t WHERE id <= 2
+----
+{q,q}
+
+# ---- the input collation --------------------------------------------------------------------------------
+
+# A stable aggregate reads the collation its text argument derives ("C" when it derives none); an
+# immutable one may not (38004).
+# types: text, text
+query TT nosort
+SELECT coll_of(s), coll_of(s COLLATE "unicode") FROM t
+----
+C
+unicode
+
+statement error 38004
+SELECT coll_of_imm(s) FROM t
+
+# ---- moving frames --------------------------------------------------------------------------------------
+
+# A frame whose start advances removes each leaving row with the inverse; the inverse cannot remove 3
+# (it returns NULL) and the frame is refolded. The results are a recompute's.
+# types: i32, i64, decimal
+query IIR nosort
+SELECT id, win_sum(id::i64) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW),
+       sum(id::i64) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+1
+1
+1
+2
+3
+3
+3
+6
+6
+4
+9
+9
+5
+12
+12
+6
+15
+15
+
+# A strict moving state restarts when its last counted row leaves (NULL arguments are skipped both
+# ways).
+# types: i32, i64, i64
+query III nosort
+SELECT id, win_sum(x) OVER w, count_rows(*) OVER w FROM t WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id
+----
+1
+1
+1
+2
+1
+2
+3
+3
+2
+4
+3
+2
+5
+4
+2
+6
+4
+2
+
+# A frame starting UNBOUNDED PRECEDING uses the plain implementation: null_moving's moving step,
+# which refuses a negative value, is not called.
+# types: i64
+query I nosort
+SELECT null_moving(id::i64 - 3) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+-2
+-3
+-3
+-2
+0
+3
+
+statement error 22004
+SELECT null_moving(id::i64 - 3) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t
+
+# A volatile call in the arguments keeps the plain implementation, as in PostgreSQL.
+# types: i64
+query I nosort
+SELECT null_moving(id::i64 - 3 + 0 * length(uuidv4()::text)) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+-2
+-3
+-1
+1
+3
+5
+
+# ---- cost and query memory -------------------------------------------------------------------------
+
+# The moving implementation's cost (cost.md §3 window_frame_step, extensibility.md §4.2.3): one
+# window_frame_step per row folded, removed or refolded, and the declared cost (1) per step and per
+# inverse call — the inverse that returned NULL for 3 included, then the refold of [4, 6]. The same
+# frames refolded from scratch (a FILTER takes the refold path, window.md §6) cost 4 more.
+# cost: 45
+query I nosort
+SELECT win_sum(id::i64) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+1
+3
+6
+9
+12
+15
+
+# cost: 49
+query I nosort
+SELECT win_sum(id::i64) FILTER (WHERE true) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+1
+3
+6
+9
+12
+15
+
+# KeepsInputs: each added row reserves its argument's value_bytes until the group is finalized
+# (memory.md §6.3), so collect's peak is array_agg's over the same rows (1232); win_sum, which keeps
+# nothing, peaks at 1024. The record at budget - 1 fails 54P05.
+# max_query_memory_bytes: 1232
+query T nosort
+SELECT collect(id) FROM t
+----
+{1,2,3,4,5,6}
+
+# max_query_memory_bytes: 1231
+statement error 54P05
+SELECT collect(id) FROM t
+
+# max_query_memory_bytes: 1232
+query T nosort
+SELECT array_agg(id) FROM t
+----
+{1,2,3,4,5,6}
+
+# max_query_memory_bytes: 1024
+query T nosort
+SELECT win_sum(id::i64) FROM t
+----
+21

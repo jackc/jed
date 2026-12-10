@@ -321,6 +321,12 @@ type aggOrder struct {
 // value instead of skipping it (aggregates.md §5): only the JSON array aggregates, whose non-strict
 // transition folds a NULL (even the _strict variants, which then drop it in the fold but still mark
 // the group non-empty — [], not NULL, as in PostgreSQL). Every other aggregate ignores NULLs.
+// distinctKeepsNull is the plan's rule, and a non-strict host aggregate's: its step sees a NULL
+// argument, so DISTINCT folds one NULL, as PostgreSQL's does.
+func (s *aggSpec) distinctKeepsNull() bool {
+	return s.plan.distinctKeepsNull() || (s.plan == planHostAgg && !s.host.stepStrict)
+}
+
 func (p aggPlan) distinctKeepsNull() bool {
 	switch p {
 	case planJsonbAgg, planJsonAgg, planJsonbAggStrict, planJsonAggStrict, planArrayAgg, planArrayAggArray:
@@ -417,14 +423,32 @@ type acc struct {
 	// each (host_context.go), so a step allocates nothing for it. A clone shares it, which is safe:
 	// a call holds it only while its step runs.
 	hostCtx *HostContext
+	// hostDB and hostRng are the session and statement a host aggregate's context reads its session
+	// inputs from (bindHostSession); nil where no host aggregate folds.
+	hostDB  *engine
+	hostRng *stmtRng
+	// hostCount is a moving host aggregate's number of rows added and not removed (PostgreSQL's
+	// transValueCount); hostAdded reports whether the last fold added its row.
+	hostCount int64
+	hostAdded bool
 }
 
 // hostContext is the host aggregate's call context, made on first use.
 func (a *acc) hostContext() *HostContext {
 	if a.hostCtx == nil {
-		a.hostCtx = &HostContext{}
+		a.hostCtx = &HostContext{db: a.hostDB, rng: a.hostRng}
 	}
 	return a.hostCtx
+}
+
+// bindHostSession binds a host aggregate's accumulator to the session and statement its context
+// reads (HostContext.level): a stable or volatile aggregate reads its session inputs only so. It
+// returns a.
+func (a *acc) bindHostSession(db *engine, rng *stmtRng) *acc {
+	if a.plan == planHostAgg {
+		a.hostDB, a.hostRng, a.hostCtx = db, rng, nil
+	}
+	return a
 }
 
 // objAggPair is one (key, value) pair accumulated by json[b]_object_agg: the key's text and the
@@ -507,6 +531,7 @@ func newAccWithContext(plan aggPlan, coll *compiledCollation, jsonTypes []resolv
 	if plan == planHostAgg {
 		a.host = host
 		a.cur, a.seen = host.fresh()
+		a.hostCount = 0
 	}
 	a.jsonTypes = jsonTypes
 	a.jsonZone = zone
@@ -762,11 +787,14 @@ func (a *acc) fold(v Value, m *costMeter) error {
 	case planHostAgg:
 		// PostgreSQL's strict transition (extensibility.md §4.2.3): skip a NULL argument, adopt the
 		// first value, keep a NULL state, else charge the declared cost and step.
-		cur, started, err := a.host.fold(a.cur, a.seen, v, m, a.hostContext())
+		cur, started, added, err := a.host.fold(a.cur, a.seen, v, m, a.hostContext())
 		if err != nil {
 			return err
 		}
-		a.cur, a.seen = cur, started
+		a.cur, a.seen, a.hostAdded = cur, started, added
+		if added {
+			a.hostCount++
+		}
 	}
 	return nil
 }
@@ -834,8 +862,23 @@ func (a *acc) retainedBytes(v Value) int64 {
 		if fields := *v.composite(); !fields[0].IsNull() {
 			return memKeyBytes(fields)
 		}
+	case planHostAgg:
+		return a.host.retainedBytes(v)
 	}
 	return 0
+}
+
+// retainedBytes is what one row's arguments retain in a host aggregate's state (memory.md §6.3): a
+// KeepsInputs aggregate's argument value_bytes, or its arguments' key_bytes when it has several;
+// nothing otherwise. Charged only for a row the fold added.
+func (h *hostAggEntry) retainedBytes(v Value) int64 {
+	if !h.keepsInputs || len(h.argTypes) == 0 {
+		return 0
+	}
+	if len(h.argTypes) == 1 {
+		return memValueBytes(v)
+	}
+	return memKeyBytes(*v.composite())
 }
 
 // foldCharged is fold, then a reservation of what the fold retained (memory.md §6.3), added to
@@ -847,6 +890,9 @@ func (a *acc) foldCharged(v Value, m *costMeter, charge *int64) error {
 	}
 	if err := a.fold(v, m); err != nil {
 		return err
+	}
+	if a.plan == planHostAgg && !a.hostAdded {
+		bytes = 0 // a skipped row is not retained
 	}
 	if bytes > 0 {
 		if err := m.reserveQuery(bytes); err != nil {
@@ -873,6 +919,25 @@ func (a *acc) unfold(v Value, _ *costMeter) {
 	default:
 		panic("only COUNT/COUNT(*) are un-folded by the sliding-window optimization")
 	}
+}
+
+// unfoldHost removes one row from a moving host aggregate's state with its inverse transition
+// (hostAggEntry.unfold), releasing what the row retained from *charge. ok=false when the inverse
+// returned NULL: the caller refolds the frame.
+func (a *acc) unfoldHost(v Value, m *costMeter, charge *int64) (bool, error) {
+	cur, started, count, ok, err := a.host.unfold(a.cur, a.seen, a.hostCount, v, m, a.hostContext())
+	if err != nil || !ok {
+		return false, err
+	}
+	removed := count < a.hostCount
+	a.cur, a.seen, a.hostCount = cur, started, count
+	if removed && m.queryMemoryActive() {
+		if bytes := a.host.retainedBytes(v); bytes > 0 {
+			m.releaseQuery(bytes)
+			*charge -= bytes
+		}
+	}
+	return true, nil
 }
 
 // finalize produces the aggregate's final value over the group. COUNT → its count (0 over

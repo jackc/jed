@@ -1137,7 +1137,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		newAccs := func() []*acc {
 			a := make([]*acc, len(plan.aggSpecs))
 			for i, spec := range plan.aggSpecs {
-				a[i] = newAccFromSpec(spec, db.session.timeZone)
+				a[i] = newAccFromSpec(spec, db.session.timeZone).bindHostSession(db, rng)
 			}
 			return a
 		}
@@ -1300,7 +1300,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 					// order-deterministic and cross-core identical. A NULL is skipped too, except by the
 					// JSON array aggregates, which fold it (aggregates.md §5).
 					if seen := groups[gi].seen[i]; seen != nil {
-						if v.IsNull() && !spec.plan.distinctKeepsNull() {
+						if v.IsNull() && !spec.distinctKeepsNull() {
 							continue
 						}
 						if err := chargeHashKey(meter, v); err != nil {
@@ -1388,7 +1388,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 					var ferr error
 					if a.ordered {
 						spec := plan.aggSpecs[si]
-						inner := newAccFromSpecUnordered(spec, db.session.timeZone)
+						inner := newAccFromSpecUnordered(spec, db.session.timeZone).bindHostSession(db, rng)
 						for _, v := range sortAggOrderRows(a.ordRows, spec.order) {
 							if err := meter.Step(); err != nil {
 								return emitter{}, err

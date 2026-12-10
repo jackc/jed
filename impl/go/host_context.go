@@ -88,20 +88,26 @@ func (c *HostContext) bindFunc(f *hostFuncEntry, db *engine, rng *stmtRng, m *co
 	*c = HostContext{meter: m, db: db, rng: rng, fn: f, coll: coll, info: info, speculative: speculative}
 }
 
-// bindAgg readies c for one step or final call of host aggregate h under meter m. An aggregate
-// declares no volatility, so it reads no session input.
+// bindAgg readies c for one step or final call of host aggregate h under meter m, keeping the
+// session and statement c was made for (acc.hostContext): the call's types and input collation are
+// h's, a per-call entry's.
 func (c *HostContext) bindAgg(h *hostAggEntry, m *costMeter) {
-	*c = HostContext{meter: m, agg: h}
+	*c = HostContext{meter: m, agg: h, db: c.db, rng: c.rng, coll: h.coll, info: h.info}
 }
 
-// level is the session inputs the registration may read: hostReadsNone (an immutable function,
-// and every aggregate, which declares no volatility), hostReadsStable (the time zone, the input
-// collation and the transaction clock) or hostReadsVolatile (the random source too).
+// level is the session inputs the registration may read: hostReadsNone (an immutable function or
+// aggregate), hostReadsStable (the time zone, the input collation and the transaction clock) or
+// hostReadsVolatile (the random source too).
 func (c *HostContext) level() uint8 {
-	if c.fn == nil {
-		return hostReadsNone
+	switch {
+	case c.fn != nil:
+		return readsFor(c.fn.volatility)
+	case c.agg != nil && c.db != nil:
+		// An aggregate's context reaches the session only where its accumulator was bound to one
+		// (acc.bindHostSession); there it reads what its volatility permits.
+		return readsFor(c.agg.volatility)
 	}
-	return readsFor(c.fn.volatility)
+	return hostReadsNone
 }
 
 // who names the registration in messages ("host function f").

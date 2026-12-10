@@ -924,7 +924,114 @@ func Register(b *jed.EnvironmentBuilder) error {
 			return err
 		}
 	}
-	return registerPrefix(b)
+	if err := registerPrefix(b); err != nil {
+		return err
+	}
+	return registerAggregateExtras(b)
+}
+
+// registerAggregateExtras registers the aggregate extras (builtin-registration.md §3.4 item 3),
+// after the prefix operators, in this order:
+//
+//   - the kernel nn_sum(i64, i64) → i64, immutable, non-strict: the sum with NULL as 0 (22003 past
+//     i64), a non-strict transition for CREATE AGGREGATE;
+//   - win_sum(i64) → i64, strict, no initial state: the sum; its moving implementation sums from the
+//     moving state i64 (no initial state) and removes a row by subtracting it, except that its inverse
+//     returns NULL for the value 3, forcing a refold;
+//   - count_rows(*) → i64, initial 0: the row count, with a moving implementation (i64, initial 0)
+//     whose inverse subtracts 1;
+//   - collect(anycompatible) → anycompatiblearray, non-strict, KeepsInputs, order-dependent: the
+//     arguments in fold order, NULLs included, NULL over no rows (PostgreSQL's array_append as a
+//     transition);
+//   - nn_count(i64) → i64, non-strict, initial 0: the row count, NULL arguments included;
+//   - coll_of(text) → text, stable: the state keeps the first argument; the final returns the call's
+//     input collation (HostContext.Collation);
+//   - coll_of_imm(text) → text, immutable: the same, whose final's read is 38004;
+//   - null_moving(i64) → i64: the sum, whose moving step (state i64, no initial state, inverse the
+//     difference) returns NULL for a negative value (22004).
+func registerAggregateExtras(b *jed.EnvironmentBuilder) error {
+	t := jed.KernelType
+	nnSum := jed.NewKernel(KernelPrefix+"nn_sum", []jed.KernelSlot{t("i64"), t("i64")}, t("i64"),
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			var a, c int64
+			if !args[0].IsNull() {
+				a = intArg(args[0])
+			}
+			if !args[1].IsNull() {
+				c = intArg(args[1])
+			}
+			s, err := ordSum(a, c)
+			if err != nil {
+				return jed.Value{}, &jed.EngineError{State: jed.NumericValueOutOfRange, Message: "bigint out of range"}
+			}
+			return jed.IntValue(s), nil
+		}).WithVolatility(jed.VolatilityImmutable).WithStrict(false)
+	if err := b.RegisterKernel(nnSum); err != nil {
+		return err
+	}
+	add := func(_ *jed.HostContext, state jed.Value, args []jed.Value) (jed.Value, error) {
+		s, err := ordSum(intArg(state), intArg(args[0]))
+		if err != nil {
+			return jed.Value{}, &jed.EngineError{State: jed.NumericValueOutOfRange, Message: "bigint out of range"}
+		}
+		return jed.IntValue(s), nil
+	}
+	sub := func(_ *jed.HostContext, state jed.Value, args []jed.Value) (jed.Value, error) {
+		if intArg(args[0]) == 3 {
+			return jed.NullValue(), nil // cannot remove 3: refold
+		}
+		return jed.IntValue(intArg(state) - intArg(args[0])), nil
+	}
+	plusOne := func(_ *jed.HostContext, state jed.Value, _ []jed.Value) (jed.Value, error) {
+		return jed.IntValue(intArg(state) + 1), nil
+	}
+	minusOne := func(_ *jed.HostContext, state jed.Value, _ []jed.Value) (jed.Value, error) {
+		return jed.IntValue(intArg(state) - 1), nil
+	}
+	keepFirst := func(_ *jed.HostContext, state jed.Value, _ []jed.Value) (jed.Value, error) { return state, nil }
+	collName := func(ctx *jed.HostContext, _ jed.Value) (jed.Value, error) {
+		c, err := ctx.Collation()
+		if err != nil {
+			return jed.Value{}, err
+		}
+		return jed.TextValue(c), nil
+	}
+	agg := func(name string, args []string, state, result string, step jed.HostAggregateStep) *jed.HostAggregate {
+		return jed.NewHostAggregate(name, args, state, result, step).WithComponentID(componentOf(name, args))
+	}
+	for _, a := range []*jed.HostAggregate{
+		agg("win_sum", []string{"i64"}, "i64", "i64", add).WithMoving("i64", add, sub),
+		agg("count_rows", nil, "i64", "i64", plusOne).WithInitial(jed.IntValue(0)).
+			WithMoving("i64", plusOne, minusOne).WithMovingInitial(jed.IntValue(0)),
+		agg("collect", []string{"anycompatible"}, "anycompatiblearray", "anycompatiblearray",
+			func(_ *jed.HostContext, state jed.Value, args []jed.Value) (jed.Value, error) {
+				var a jed.ArrayVal
+				if !state.IsNull() {
+					if err := state.Scan(&a); err != nil {
+						return jed.Value{}, err
+					}
+				}
+				return jed.ArrayValue(append(append([]jed.Value(nil), a.Elements...), args[0])), nil
+			}).WithStrict(false).KeepsInputs().OrderDependent(),
+		agg("nn_count", []string{"i64"}, "i64", "i64", plusOne).WithInitial(jed.IntValue(0)).WithStrict(false),
+		agg("coll_of", []string{"text"}, "text", "text", keepFirst).WithFinal(collName).WithVolatility(jed.VolatilityStable),
+		agg("coll_of_imm", []string{"text"}, "text", "text", keepFirst).WithFinal(collName),
+		agg("null_moving", []string{"i64"}, "i64", "i64", add).WithMoving("i64",
+			func(ctx *jed.HostContext, state jed.Value, args []jed.Value) (jed.Value, error) {
+				if intArg(args[0]) < 0 {
+					return jed.NullValue(), nil
+				}
+				return add(ctx, state, args)
+			},
+			func(_ *jed.HostContext, state jed.Value, args []jed.Value) (jed.Value, error) {
+				return jed.IntValue(intArg(state) - intArg(args[0])), nil
+			}),
+	} {
+		if err := b.RegisterAggregate(a); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // registerPrefix registers the prefix operators (builtin-registration.md §3.4 item 2), after the

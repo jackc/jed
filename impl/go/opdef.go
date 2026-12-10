@@ -96,22 +96,51 @@ type aggDef struct {
 	FinalFunc string
 	// InitCond is the initial state's text (nil: none, a NULL initial state).
 	InitCond *string
+	// MSFunc, MInvFunc and MSType are the moving-aggregate implementation's transition, inverse
+	// transition (each taking (MSType, Args…) and returning MSType) and state type, all "" for none;
+	// MFinalFunc its final function ("" for none) and MInitCond its initial state's text.
+	MSFunc, MInvFunc, MSType, MFinalFunc string
+	MInitCond                            *string
+	// CombineFunc names the combine function, taking (SType, SType) and returning SType, "" for
+	// none: recorded and checked, never called (jed combines no partial states).
+	CombineFunc string
 }
 
 func (d *aggDef) key() string { return funcDefKey(d.Name, d.Args) }
 
-func (d *aggDef) display() string { return d.Name + "(" + strings.Join(d.Args, ", ") + ")" }
+func (d *aggDef) display() string { return d.Name + "(" + d.argList() + ")" }
+
+// argList spells the argument types, "*" for an aggregate of none.
+func (d *aggDef) argList() string {
+	if len(d.Args) == 0 {
+		return "*"
+	}
+	return strings.Join(d.Args, ", ")
+}
 
 // createStatement is a CREATE AGGREGATE statement that recreates the definition (jed_aggregates'
 // definition column, introspection.md §5.8).
 func (d *aggDef) createStatement() string {
 	var b strings.Builder
-	b.WriteString("CREATE AGGREGATE " + d.Name + "(" + strings.Join(d.Args, ", ") + ") (SFUNC = " + d.SFunc + ", STYPE = " + d.SType)
+	b.WriteString("CREATE AGGREGATE " + d.Name + "(" + d.argList() + ") (SFUNC = " + d.SFunc + ", STYPE = " + d.SType)
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 	if d.FinalFunc != "" {
 		b.WriteString(", FINALFUNC = " + d.FinalFunc)
 	}
+	if d.CombineFunc != "" {
+		b.WriteString(", COMBINEFUNC = " + d.CombineFunc)
+	}
 	if d.InitCond != nil {
-		b.WriteString(", INITCOND = '" + strings.ReplaceAll(*d.InitCond, "'", "''") + "'")
+		b.WriteString(", INITCOND = " + quote(*d.InitCond))
+	}
+	if d.MSFunc != "" {
+		b.WriteString(", MSFUNC = " + d.MSFunc + ", MINVFUNC = " + d.MInvFunc + ", MSTYPE = " + d.MSType)
+		if d.MFinalFunc != "" {
+			b.WriteString(", MFINALFUNC = " + d.MFinalFunc)
+		}
+		if d.MInitCond != nil {
+			b.WriteString(", MINITCOND = " + quote(*d.MInitCond))
+		}
 	}
 	b.WriteString(")")
 	return b.String()
@@ -490,18 +519,13 @@ func (s *snapshot) bindOperators(r *hostRegistry) {
 	r.operators = ops
 }
 
-// aggFunctionUsable is why function fn cannot be an aggregate's transition or final function, or
-// "": the aggregate calls it per row outside a call node, so not with a prepare hook; strict
-// (PostgreSQL's strict transition, the only fold a host aggregate has) and immutable (an
-// aggregate's step reads no session input, extensibility.md §4.2.3).
+// aggFunctionUsable is why function fn cannot be one of an aggregate's functions (transition, final,
+// moving, inverse), or "": the aggregate calls it per row outside a call node, so not with a prepare
+// hook. Strictness and volatility are PostgreSQL's: a non-strict function sees NULLs, and a stable or
+// volatile one reads its session inputs as in a call (builtin-registration.md §3.4 item 3).
 func aggFunctionUsable(fn *hostFuncEntry) string {
-	switch {
-	case fn.prepare != nil:
+	if fn.prepare != nil {
 		return "it has a prepare hook"
-	case !fn.strict:
-		return "it is not STRICT"
-	case fn.volatility != VolatilityImmutable:
-		return "it is not IMMUTABLE"
 	}
 	return ""
 }
@@ -522,6 +546,10 @@ func aggFunctionCall(env *Environment, r *hostRegistry, id int, final bool, args
 		node, _ := engineKernelCallNode(r, id, fn.name, cols, false)
 		ev := &evalEnv{exec: &engine{session: sessionState{env: env}}}
 		return func(ctx *HostContext, vals []Value) (Value, error) {
+			if ctx.db != nil {
+				// The statement's session: a stable kernel reads its time zone and clock.
+				return node.eval(storedRow(vals), &evalEnv{exec: ctx.db, rng: ctx.rng}, ctx.meter)
+			}
 			return node.eval(storedRow(vals), ev, ctx.meter)
 		}
 	}
@@ -541,7 +569,7 @@ func aggFunctionCall(env *Environment, r *hostRegistry, id int, final bool, args
 			return Value{}, err
 		}
 		var sc hostCallScratch
-		sc.ctx.bindFunc(fn, nil, nil, m, nil, info, false)
+		sc.ctx.bindFunc(fn, ctx.db, ctx.rng, m, ctx.coll, info, false)
 		out, err := fn.callOneIn(&sc.ctx, &sc, vals, fn.argTypes)
 		if err != nil {
 			return Value{}, err
@@ -572,35 +600,76 @@ func (s *snapshot) bindAggregate(r *hostRegistry, d *aggDef) (hostAggEntry, bool
 	if !ok {
 		return hostAggEntry{}, false
 	}
-	state, ok := s.defTypeOf(d.SType)
+	e, ok := s.bindAggImpl(r, d, args, d.SFunc, "", d.SType, d.FinalFunc, d.InitCond)
 	if !ok {
 		return hostAggEntry{}, false
 	}
-	sf, ok := s.defFunction(r, d.SFunc, append([]defType{state}, args...))
+	if d.MSFunc != "" {
+		m, ok := s.bindAggImpl(r, d, args, d.MSFunc, d.MInvFunc, d.MSType, d.MFinalFunc, d.MInitCond)
+		if !ok || !resolvedTypeEqual(*m.resultRT, *e.resultRT) {
+			return hostAggEntry{}, false
+		}
+		e.moving = &m
+		if m.volatility > e.volatility {
+			e.volatility = m.volatility
+		}
+	}
+	e.combine = d.CombineFunc
+	return e, true
+}
+
+// bindAggImpl binds one implementation of aggregate d: the plain one (sfunc, stype, final, init) or,
+// with an inverse transition inv, the moving one. Its strictness is its functions' own, its
+// volatility the most volatile of theirs.
+func (s *snapshot) bindAggImpl(r *hostRegistry, d *aggDef, args []defType, sfunc, inv, stype, final string, init *string) (hostAggEntry, bool) {
+	state, ok := s.defTypeOf(stype)
 	if !ok {
 		return hostAggEntry{}, false
 	}
-	sfn := r.function(sf)
-	if rt, _ := s.functionResult(sfn); !resolvedTypeEqual(rt, state.rt()) || aggFunctionUsable(sfn) != "" {
+	step := func(name string) (*hostFuncEntry, func(*HostContext, []Value) (Value, error), bool) {
+		f, ok := s.defFunction(r, name, append([]defType{state}, args...))
+		if !ok {
+			return nil, nil, false
+		}
+		fn := r.function(f)
+		if rt, _ := s.functionResult(fn); !resolvedTypeEqual(rt, state.rt()) || aggFunctionUsable(fn) != "" {
+			return nil, nil, false
+		}
+		return fn, aggFunctionCall(s.env, r, f, false, s.functionArgTypes(fn), state.rt()), true
+	}
+	sfn, call, ok := step(sfunc)
+	if !ok {
 		return hostAggEntry{}, false
 	}
-	call := aggFunctionCall(s.env, r, sf, false, s.functionArgTypes(sfn), state.rt())
-	e := hostAggEntry{
-		name: d.Name, state: sigOrNone(state), result: sigOrNone(state), cost: aggFunctionCost(sfn), def: d,
-		step: func(ctx *HostContext, st Value, a []Value) (Value, error) {
+	wrap := func(call func(*HostContext, []Value) (Value, error)) HostAggregateStep {
+		return func(ctx *HostContext, st Value, a []Value) (Value, error) {
 			vals := make([]Value, 0, 1+len(a))
 			vals = append(vals, st)
 			return call(ctx, append(vals, a...))
-		},
+		}
 	}
+	e := hostAggEntry{
+		name: d.Name, state: sigOrNone(state), result: sigOrNone(state), cost: aggFunctionCost(sfn), def: d,
+		step: wrap(call), stepStrict: sfn.strict, finalStrict: true, volatility: sfn.volatility,
+	}
+	if inv != "" {
+		ifn, icall, ok := step(inv)
+		if !ok || ifn.strict != sfn.strict {
+			return hostAggEntry{}, false
+		}
+		e.inverse, e.invStrict, e.isMoving = wrap(icall), ifn.strict, true
+		e.volatility = max(e.volatility, ifn.volatility)
+	}
+	stateRT := state.rt()
+	e.stateRT = &stateRT
 	e.argTypes = make([]hostSigType, len(args))
 	e.argRTs = make([]resolvedType, len(args))
 	for i, a := range args {
 		e.argTypes[i], e.argRTs[i] = sigOrNone(a), a.rt()
 	}
 	resultRT := state.rt()
-	if d.FinalFunc != "" {
-		ff, ok := s.defFunction(r, d.FinalFunc, []defType{state})
+	if final != "" {
+		ff, ok := s.defFunction(r, final, []defType{state})
 		if !ok {
 			return hostAggEntry{}, false
 		}
@@ -616,10 +685,12 @@ func (s *snapshot) bindAggregate(r *hostRegistry, d *aggDef) (hostAggEntry, bool
 		}
 		resultRT = rt
 		e.final = func(ctx *HostContext, st Value) (Value, error) { return fcall(ctx, []Value{st}) }
+		e.finalStrict = ffn.strict
+		e.volatility = max(e.volatility, ffn.volatility)
 	}
 	e.resultRT = &resultRT
-	if d.InitCond != nil {
-		v, err := s.parseDefText(state, *d.InitCond)
+	if init != nil {
+		v, err := s.parseDefText(state, *init)
 		if err != nil {
 			return hostAggEntry{}, false
 		}
@@ -638,7 +709,7 @@ func (s *snapshot) bindAggregates(r *hostRegistry) {
 		}
 		masked := false
 		for i := range aggs {
-			if aggs[i].def == nil && aggs[i].name == e.name && sameSig(aggs[i].argTypes, e.argTypes) {
+			if aggs[i].def == nil && aggs[i].gen == nil && aggs[i].name == e.name && sameSig(aggs[i].argTypes, e.argTypes) {
 				masked = true
 			}
 		}

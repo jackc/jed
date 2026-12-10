@@ -50,12 +50,20 @@ type dropOperator struct {
 
 // createAggregate is CREATE AGGREGATE.
 type createAggregate struct {
-	Name      string
-	Args      []funcParamDecl
+	Name string
+	Args []funcParamDecl
+	// Star is name(*): no arguments, called as count(*) is.
+	Star      bool
 	SFunc     string
 	SType     *funcParamDecl
 	FinalFunc string
 	InitCond  *string
+	// The moving-aggregate implementation (MSFUNC, MINVFUNC, MSTYPE, MFINALFUNC, MINITCOND) and
+	// COMBINEFUNC.
+	MSFunc, MInvFunc, MFinalFunc string
+	MSType                       *funcParamDecl
+	MInitCond                    *string
+	CombineFunc                  string
 }
 
 // dropAggregate is DROP AGGREGATE.
@@ -348,7 +356,8 @@ func (p *parser) parseCreateAggregate() (*createAggregate, error) {
 		return nil, newError(FeatureNotSupported, "the old CREATE AGGREGATE syntax (BASETYPE) is not supported")
 	}
 	if p.peek().Kind == tokStar {
-		return nil, newError(FeatureNotSupported, "an aggregate over * is not supported")
+		p.advance()
+		ca.Star = true
 	}
 	// An ordered-set aggregate's argument list has ORDER BY at its own depth (a type's own
 	// parentheses do not count); refuse it before parsing parameters, which would read ORDER as a name.
@@ -362,7 +371,7 @@ func (p *parser) parseCreateAggregate() (*createAggregate, error) {
 			return nil, newError(FeatureNotSupported, "an ordered-set aggregate is not supported")
 		}
 	}
-	if p.peek().Kind != tokRParen {
+	if p.peek().Kind != tokRParen && !ca.Star {
 		for {
 			d, err := p.parseFuncParam(false)
 			if err != nil {
@@ -413,7 +422,7 @@ func (p *parser) parseCreateAggregate() (*createAggregate, error) {
 			if ca.FinalFunc, err = p.expectIdentifier(); err != nil {
 				return nil, err
 			}
-		case "initcond", "initcond1":
+		case "initcond", "initcond1", "minitcond":
 			if err := expectAttrValue(name, has); err != nil {
 				return nil, err
 			}
@@ -421,9 +430,40 @@ func (p *parser) parseCreateAggregate() (*createAggregate, error) {
 			if err != nil {
 				return nil, err
 			}
-			ca.InitCond = &s
-		case "combinefunc", "serialfunc", "deserialfunc", "msfunc", "minvfunc", "mstype", "msspace",
-			"mfinalfunc", "mfinalfunc_extra", "mfinalfunc_modify", "minitcond", "sortop", "parallel",
+			if name == "minitcond" {
+				ca.MInitCond = &s
+			} else {
+				ca.InitCond = &s
+			}
+		case "msfunc", "minvfunc", "mfinalfunc", "combinefunc":
+			if err := expectAttrValue(name, has); err != nil {
+				return nil, err
+			}
+			fn, err := p.expectIdentifier()
+			if err != nil {
+				return nil, err
+			}
+			switch name {
+			case "msfunc":
+				ca.MSFunc = fn
+			case "minvfunc":
+				ca.MInvFunc = fn
+			case "mfinalfunc":
+				ca.MFinalFunc = fn
+			default:
+				ca.CombineFunc = fn
+			}
+		case "mstype":
+			if err := expectAttrValue(name, has); err != nil {
+				return nil, err
+			}
+			d, err := p.parseDefTypeName()
+			if err != nil {
+				return nil, err
+			}
+			ca.MSType = &d
+		case "serialfunc", "deserialfunc", "msspace",
+			"mfinalfunc_extra", "mfinalfunc_modify", "sortop", "parallel",
 			"hypothetical", "finalfunc_extra", "finalfunc_modify", "sspace", "basetype":
 			return nil, newError(FeatureNotSupported, "CREATE AGGREGATE ... "+strings.ToUpper(name)+" is not supported")
 		default:
@@ -481,7 +521,18 @@ func (p *parser) parseDropAggregate() (*dropAggregate, error) {
 			return nil, newError(SyntaxError, fmt.Sprintf("syntax error at or near %q", renderToken(p.peek())))
 		}
 		if p.peekKindAt(1) == tokStar {
-			return nil, newError(FeatureNotSupported, "an aggregate over * is not supported")
+			// name(*): the aggregate of no arguments.
+			p.advance()
+			p.advance()
+			if err := p.expect(tokRParen); err != nil {
+				return nil, err
+			}
+			da.Aggs = append(da.Aggs, funcRef{Name: name, HasArgs: true})
+			if p.peek().Kind != tokComma {
+				break
+			}
+			p.advance()
+			continue
 		}
 		args, err := p.parseFuncParams(false)
 		if err != nil {

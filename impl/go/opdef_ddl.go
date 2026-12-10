@@ -277,11 +277,31 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 	if ca.SFunc == "" {
 		return newError(InvalidFunctionDefinition, "aggregate sfunc must be specified")
 	}
-	if len(ca.Args) == 0 {
-		return newError(FeatureNotSupported, "an aggregate without arguments is not supported")
+	// The moving-aggregate attributes come together, by PostgreSQL's DefineAggregate checks.
+	if ca.MSType != nil {
+		if ca.MSFunc == "" {
+			return newError(InvalidFunctionDefinition, "aggregate msfunc must be specified when mstype is specified")
+		}
+		if ca.MInvFunc == "" {
+			return newError(InvalidFunctionDefinition, "aggregate minvfunc must be specified when mstype is specified")
+		}
+	} else {
+		for _, a := range []struct {
+			attr string
+			set  bool
+		}{{"msfunc", ca.MSFunc != ""}, {"minvfunc", ca.MInvFunc != ""}, {"mfinalfunc", ca.MFinalFunc != ""}, {"minitcond", ca.MInitCond != nil}} {
+			if a.set {
+				return newError(InvalidFunctionDefinition, "aggregate "+a.attr+" must not be specified without mstype")
+			}
+		}
+	}
+	if len(ca.Args) == 0 && !ca.Star {
+		// PostgreSQL's grammar takes name() only as DROP's spelling; CREATE writes name(*).
+		return newError(SyntaxError, "syntax error at or near \")\"")
 	}
 	snap := db.readSnap()
-	d := &aggDef{Name: ca.Name, SFunc: ca.SFunc, FinalFunc: ca.FinalFunc, InitCond: ca.InitCond}
+	d := &aggDef{Name: ca.Name, SFunc: ca.SFunc, FinalFunc: ca.FinalFunc, InitCond: ca.InitCond,
+		MSFunc: ca.MSFunc, MInvFunc: ca.MInvFunc, MFinalFunc: ca.MFinalFunc, MInitCond: ca.MInitCond, CombineFunc: ca.CombineFunc}
 	args := make([]defType, len(ca.Args))
 	for i, a := range ca.Args {
 		t, err := snap.declaredDefType("an aggregate", a)
@@ -296,18 +316,39 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 		return err
 	}
 	d.SType = state.sp
-	stepArgs := append([]defType{state}, args...)
-	sf, ok := snap.defFunction(reg, ca.SFunc, stepArgs)
-	if !ok {
-		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", ca.SFunc, defTypesDisplay(stepArgs)))
+	// transition looks a transition function up over (st, args…): it must return st and be usable.
+	transition := func(name string, st defType, what string) (*hostFuncEntry, error) {
+		stepArgs := append([]defType{st}, args...)
+		f, ok := snap.defFunction(reg, name, stepArgs)
+		if !ok {
+			return nil, newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", name, defTypesDisplay(stepArgs)))
+		}
+		fn := reg.function(f)
+		if res, _ := snap.functionResult(fn); !resolvedTypeEqual(res, st.rt()) {
+			return nil, newError(DatatypeMismatch, fmt.Sprintf("return type of %s function %s is not %s", what, name, st.sp))
+		}
+		if why := aggFunctionUsable(fn); why != "" {
+			return nil, newError(FeatureNotSupported, fmt.Sprintf("function %s cannot be an aggregate's %s function: %s", name, what, why))
+		}
+		return fn, nil
 	}
-	sfn := reg.function(sf)
-	if res, _ := snap.functionResult(sfn); !resolvedTypeEqual(res, state.rt()) {
-		return newError(DatatypeMismatch, fmt.Sprintf("return type of transition function %s is not %s", ca.SFunc, state.sp))
+	// A strict transition without an initial state adopts the first argument as the state, so the
+	// state must be of its type (PostgreSQL's 42P13).
+	omitted := func(fn *hostFuncEntry, st defType, init *string) error {
+		if fn.strict && init == nil && (len(args) == 0 || !resolvedTypeEqual(args[0].rt(), st.rt())) {
+			return newError(InvalidFunctionDefinition, "must not omit initial value when transition function is strict and transition type is not compatible with input type")
+		}
+		return nil
 	}
-	if why := aggFunctionUsable(sfn); why != "" {
-		return newError(FeatureNotSupported, fmt.Sprintf("function %s cannot be an aggregate's transition function: %s", ca.SFunc, why))
+	sfn, err := transition(ca.SFunc, state, "transition")
+	if err != nil {
+		return err
 	}
+	if err := omitted(sfn, state, ca.InitCond); err != nil {
+		return err
+	}
+	// The plain implementation's result: the final function's, or the state.
+	result, resultSp := state.rt(), state.sp
 	if ca.FinalFunc != "" {
 		ff, ok := snap.defFunction(reg, ca.FinalFunc, []defType{state})
 		if !ok {
@@ -316,25 +357,62 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 		if why := aggFunctionUsable(reg.function(ff)); why != "" {
 			return newError(FeatureNotSupported, fmt.Sprintf("function %s cannot be an aggregate's final function: %s", ca.FinalFunc, why))
 		}
+		result, resultSp = snap.functionResult(reg.function(ff))
 	}
-	if ca.InitCond != nil {
-		v, err := snap.parseDefText(state, *ca.InitCond)
+	if ca.MSType != nil {
+		mstate, err := snap.declaredDefType("an aggregate", *ca.MSType)
 		if err != nil {
 			return err
 		}
-		if state.b.domain != "" {
-			// PostgreSQL reads the initial condition by the domain's input, its constraints
-			// included (23514).
-			plan, err := db.domainPlanFor(dataType{}, &domainUse{Name: state.b.domain, Element: state.b.domainArray}, &paramTypes{})
-			if err != nil {
-				return err
+		d.MSType = mstate.sp
+		mfn, err := transition(ca.MSFunc, mstate, "transition")
+		if err != nil {
+			return err
+		}
+		if err := omitted(mfn, mstate, ca.MInitCond); err != nil {
+			return err
+		}
+		ifn, err := transition(ca.MInvFunc, mstate, "inverse transition")
+		if err != nil {
+			return err
+		}
+		if mfn.strict != ifn.strict {
+			return newError(InvalidFunctionDefinition, "strictness of aggregate's forward and inverse transition functions must match")
+		}
+		mresult, mresultSp := mstate.rt(), mstate.sp
+		if ca.MFinalFunc != "" {
+			mf, ok := snap.defFunction(reg, ca.MFinalFunc, []defType{mstate})
+			if !ok {
+				return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", ca.MFinalFunc, mstate.sp))
 			}
-			if err := db.applyDomainPlan(plan, v, nil, newMeter()); err != nil {
+			if why := aggFunctionUsable(reg.function(mf)); why != "" {
+				return newError(FeatureNotSupported, fmt.Sprintf("function %s cannot be an aggregate's moving final function: %s", ca.MFinalFunc, why))
+			}
+			mresult, mresultSp = snap.functionResult(reg.function(mf))
+		}
+		if !resolvedTypeEqual(mresult, result) {
+			return newError(InvalidFunctionDefinition, fmt.Sprintf("moving-aggregate implementation returns type %s, but plain implementation returns type %s", mresultSp, resultSp))
+		}
+		if ca.MInitCond != nil {
+			if _, err := db.readInitCond(snap, mstate, *ca.MInitCond); err != nil {
 				return err
 			}
 		}
-	} else if !resolvedTypeEqual(args[0].rt(), state.rt()) {
-		return newError(InvalidFunctionDefinition, "must not omit initial value when transition function is strict and transition type is not compatible with input type")
+	}
+	if ca.CombineFunc != "" {
+		// Recorded, never called: jed combines no partial states (memory.md §6.6.1).
+		cf, ok := snap.defFunction(reg, ca.CombineFunc, []defType{state, state})
+		if !ok {
+			return newError(UndefinedFunction, fmt.Sprintf("function %s(%s, %s) does not exist", ca.CombineFunc, state.sp, state.sp))
+		}
+		if res, _ := snap.functionResult(reg.function(cf)); !resolvedTypeEqual(res, state.rt()) {
+			return newError(DatatypeMismatch, fmt.Sprintf("return type of combine function %s is not %s", ca.CombineFunc, state.sp))
+		}
+	}
+	if ca.InitCond != nil {
+		if _, err := db.readInitCond(snap, state, *ca.InitCond); err != nil {
+			return err
+		}
 	}
 	dup := snap.aggregates[d.key()] != nil
 	for i := range reg.aggregates {
@@ -348,6 +426,25 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 	}
 	db.working().putAggregate(d)
 	return nil
+}
+
+// readInitCond reads an aggregate's initial condition as state type t (22P02 for text it does not
+// read), by a domain's input, its constraints included (23514), as PostgreSQL reads it.
+func (db *engine) readInitCond(snap *snapshot, t defType, text string) (Value, error) {
+	v, err := snap.parseDefText(t, text)
+	if err != nil {
+		return Value{}, err
+	}
+	if t.b.domain != "" {
+		plan, err := db.domainPlanFor(dataType{}, &domainUse{Name: t.b.domain, Element: t.b.domainArray}, &paramTypes{})
+		if err != nil {
+			return Value{}, err
+		}
+		if err := db.applyDomainPlan(plan, v, nil, newMeter()); err != nil {
+			return Value{}, err
+		}
+	}
+	return v, nil
 }
 
 // ---- DROP AGGREGATE ---------------------------------------------------------------------------------
@@ -566,7 +663,7 @@ func (s *snapshot) definitionsNamingType(name string) defSet {
 		}
 	}
 	for _, d := range s.aggregatesSorted() {
-		if names(append([]string{d.SType}, d.Args...)...) {
+		if names(append([]string{d.SType}, d.Args...)...) || (d.MSType != "" && names(d.MSType)) {
 			set.aggs = append(set.aggs, d)
 		}
 	}
@@ -864,7 +961,10 @@ func (s *snapshot) definitionsUsing(f *funcDef) defSet {
 		}
 	}
 	for _, d := range s.aggregatesSorted() {
-		if names(d.SFunc, append([]string{d.SType}, d.Args...)) || (d.FinalFunc != "" && names(d.FinalFunc, []string{d.SType})) {
+		if names(d.SFunc, append([]string{d.SType}, d.Args...)) || (d.FinalFunc != "" && names(d.FinalFunc, []string{d.SType})) ||
+			(d.MSFunc != "" && (names(d.MSFunc, append([]string{d.MSType}, d.Args...)) || names(d.MInvFunc, append([]string{d.MSType}, d.Args...)) ||
+				(d.MFinalFunc != "" && names(d.MFinalFunc, []string{d.MSType})))) ||
+			(d.CombineFunc != "" && names(d.CombineFunc, []string{d.SType, d.SType})) {
 			out.aggs = append(out.aggs, d)
 		}
 	}

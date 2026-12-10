@@ -1720,7 +1720,7 @@ func (db *engine) jedDefinitionRows(sp *srfPlan, m *costMeter) ([]storedRow, err
 				init = TextValue(*d.InitCond)
 			}
 			rows = append(rows, storedRow{
-				TextValue(d.Name), TextValue(strings.Join(d.Args, ", ")), TextValue(d.SFunc),
+				TextValue(d.Name), TextValue(d.argList()), TextValue(d.SFunc),
 				TextValue(d.SType), textOrNull(d.FinalFunc), init, TextValue(d.createStatement()),
 			})
 		}

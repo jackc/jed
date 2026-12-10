@@ -126,7 +126,14 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	}
 	var argNodes []*rExpr
 	var host *hostAggEntry
-	if fc.Star {
+	if fc.Star && !aggregateHasStar(name) && len(hostRegistryOf(s).aggregateOverloads(name, 0)) > 0 {
+		// A host aggregate of no arguments, called as name(*) (count(*)'s form).
+		var err error
+		if operand, argNodes, result, host, err = resolveHostAggregate(s, fc, sub, params, nil, nil); err != nil {
+			return nil, resolvedType{}, err
+		}
+		plan = planHostAgg
+	} else if fc.Star {
 		// Only COUNT has a star overload (aggregates.md §3); SUM(*) etc. is a syntax error.
 		if !aggregateHasStar(name) {
 			return nil, resolvedType{}, newError(SyntaxError, "* is only valid as the argument of COUNT")
@@ -279,6 +286,11 @@ func collectAggSpec(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes, 
 // equatable argument types (42883, as for a built-in); no match is 42883.
 func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *paramTypes, rargs []*rExpr, tys []resolvedType) (*rExpr, []*rExpr, resolvedType, *hostAggEntry, error) {
 	name := fc.Name
+	reg := hostRegistryOf(s)
+	if !fc.Star && len(fc.Args) == 0 && len(reg.aggregateOverloads(name, 0)) > 0 {
+		// PostgreSQL's 42809: a parameterless aggregate is called name(*).
+		return nil, nil, resolvedType{}, nil, newError(WrongObjectType, name+"(*) must be used to call a parameterless aggregate function")
+	}
 	if rargs == nil {
 		rargs = make([]*rExpr, len(fc.Args))
 		tys = make([]resolvedType, len(fc.Args))
@@ -290,9 +302,10 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 			rargs[i], tys[i] = r, t
 		}
 	}
-	reg := hostRegistryOf(s)
 	ids := reg.aggregateOverloads(name, len(rargs))
 	sigOf := func(id int) []hostSigType { return reg.aggregate(id).argTypes }
+	genOf := func(id int) *hostFuncEntry { return reg.aggregate(id).gen }
+	var call *genericCall
 	id, ok := hostExactSigMatch(sigOf, ids, tys)
 	if !ok {
 		// A database aggregate over a database type, an array or a range matches its arguments'
@@ -305,16 +318,16 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 		}
 	}
 	if !ok {
-		chosen, _, matched, err := matchCoerced(s, fc, ids, sigOf, nil, false, false, rargs, tys, sub, params, nil)
+		chosen, _, matched, err := matchCoerced(s, fc, ids, sigOf, genOf, false, false, rargs, tys, sub, params, nil)
 		if err != nil {
 			return nil, nil, resolvedType{}, nil, err
 		}
-		id, ok = chosen.host, matched
+		id, ok, call = chosen.host, matched, chosen.call
 	}
 	if !ok {
 		if literals := bareStringLiterals(fc.Args); literals != nil {
 			var err error
-			if id, _, ok, err = matchHostLiteral(s, fc, ids, sigOf, nil, rargs, tys, literals, false, sub, params, nil); err != nil {
+			if id, call, ok, err = matchHostLiteral(s, fc, ids, sigOf, genOf, rargs, tys, literals, false, sub, params, nil); err != nil {
 				return nil, nil, resolvedType{}, nil, err
 			}
 		}
@@ -322,7 +335,40 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 	if !ok {
 		return nil, nil, resolvedType{}, nil, noAggOverload(name)
 	}
+	// The call's own entry: a generic aggregate's types as the call bound them, and the call's types
+	// and input collation for its context (HostContext.ArgType, Collation).
 	h := reg.aggregate(id)
+	if h.gen != nil {
+		if call == nil {
+			return nil, nil, resolvedType{}, nil, noAggOverload(name)
+		}
+		bound, err := h.bindCall(reg, call.ctys, call.result)
+		if err != nil {
+			return nil, nil, resolvedType{}, nil, err
+		}
+		h = bound
+	} else {
+		c := *h
+		h = &c
+	}
+	h.info = callInfoOf(h.argResolved(), h.resultType())
+	sigs := make([]hostSigType, len(h.argTypes))
+	for i, t := range h.argTypes {
+		sigs[i] = t
+		if t == noSig {
+			sigs[i], _ = sigOfResolved(h.argResolved()[i])
+		}
+	}
+	coll, err := hostInputCollation(s, sigs, fc.Args)
+	if err != nil {
+		return nil, nil, resolvedType{}, nil, err
+	}
+	h.coll = coll
+	if h.moving != nil {
+		m := *h.moving
+		m.info, m.coll = h.info, h.coll
+		h.moving = &m
+	}
 	if fc.Distinct {
 		for _, t := range h.argResolved() {
 			if err := rejectJSONDistinct(t); err != nil {
@@ -332,8 +378,11 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 	}
 	// The host code runs per row: a discarded lane attempt cannot take it back (cost.md §6.1).
 	params.attemptUnsafe = true
-	operand := rargs[0]
-	if len(rargs) > 1 {
+	var operand *rExpr
+	switch {
+	case len(rargs) == 1:
+		operand = rargs[0]
+	case len(rargs) > 1:
 		operand = &rExpr{kind: reRow, sargs: rargs}
 	}
 	return operand, rargs, h.resultType(), h, nil
@@ -981,7 +1030,14 @@ func resolveWindowCall(s *scope, fc *funcCallExpr, filter *exprNode, ag *aggCtx,
 		// An aggregate used as a window function (S3): reuse the aggregate overload resolution to
 		// get the plan + result type; applyWindowStage folds it over the default frame (running
 		// with a window ORDER BY, whole-partition without — spec/design/window.md §6).
-		if fc.Star {
+		if fc.Star && !aggregateHasStar(name) && len(hostRegistryOf(s).aggregateOverloads(name, 0)) > 0 {
+			// A host aggregate of no arguments (name(*)).
+			_, _, rt, h, err := resolveHostAggregate(s, fc, sub, params, nil, nil)
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			wagg, result, aggHost = planHostAgg, rt, h
+		} else if fc.Star {
 			// Only COUNT has a star overload; SUM(*) OVER () etc. is a syntax error.
 			if !aggregateHasStar(name) {
 				return nil, resolvedType{}, newError(SyntaxError, "* is only valid as the argument of COUNT")
@@ -990,13 +1046,15 @@ func resolveWindowCall(s *scope, fc *funcCallExpr, filter *exprNode, ag *aggCtx,
 			result = resolvedType{kind: rtInt, intTy: scalarInt64}
 		} else if !isAggregateName(name) {
 			// A host aggregate's name alone (extensibility.md §4.2.3): recomputed from the frame's
-			// start whenever it moves, as min/max are.
+			// start whenever it moves, as min/max are, unless it has a moving implementation.
 			operand, _, rt, h, err := resolveHostAggregate(s, fc, sub, params, nil, nil)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
 			wagg, result, aggHost = planHostAgg, rt, h
-			wargs = append(wargs, operand)
+			if operand != nil {
+				wargs = append(wargs, operand)
+			}
 		} else if len(fc.Args) >= 2 {
 			// A multi-argument aggregate's arguments travel as one Row operand (aggregates.md §23).
 			args, tys, desc, err := resolveAggArgs(s, fc, sub, params)
@@ -1164,9 +1222,53 @@ func resolveWindowCall(s *scope, fc *funcCallExpr, filter *exprNode, ag *aggCtx,
 		ag.specs = sub.specs
 		ag.groupingSpecs = sub.groupingSpecs
 	}
+	// A host aggregate's moving-aggregate implementation serves a frame whose start can advance, by
+	// PostgreSQL's rule (nodeWindowAgg.c): not one starting UNBOUNDED PRECEDING (the default frame
+	// included), nor one whose arguments or FILTER call a volatile function or hold a subquery.
+	if aggHost != nil && aggHost.moving != nil && frame != nil && frame.start.kind != boundUnboundedPreceding &&
+		movingSafe(rfilter) && !slices.ContainsFunc(wargs, func(e *rExpr) bool { return !movingSafe(e) }) {
+		aggHost = aggHost.moving
+	}
 	slot := ag.windowBase + len(ag.windowSpecs)
 	ag.windowSpecs = append(ag.windowSpecs, windowSpec{plan: plan, partition: partition, order: order, args: wargs, aggPlan: wagg, frame: frame, filter: rfilter, aggCollation: aggColl, aggJSONTypes: aggJSONTypes, aggHost: aggHost})
 	return &rExpr{kind: reColumn, index: slot}, result, nil
+}
+
+// movingSafe reports an expression that calls no volatile function (a built-in's catalog
+// volatility, a host function's declared one) and holds no subquery: a window aggregate over it may
+// use its moving-aggregate implementation (PostgreSQL's contain_volatile_functions and
+// contain_subplans test).
+func movingSafe(e *rExpr) bool {
+	if e == nil {
+		return true
+	}
+	switch {
+	case e.kind == reSubquery || e.kind == reInitPlan:
+		return false
+	case e.kind == reScalarFunc && e.volatileCall, e.kind == reHostFunc && e.hostVolatile:
+		return false
+	}
+	for _, c := range []*rExpr{e.operand, e.lhs, e.rhs, e.caseEls} {
+		if !movingSafe(c) {
+			return false
+		}
+	}
+	for _, arm := range e.caseArms {
+		if !movingSafe(arm.cond) || !movingSafe(arm.result) {
+			return false
+		}
+	}
+	for _, a := range e.sargs {
+		if !movingSafe(a) {
+			return false
+		}
+	}
+	for _, sb := range e.subs {
+		if !movingSafe(sb.index) || !movingSafe(sb.lower) || !movingSafe(sb.upper) {
+			return false
+		}
+	}
+	return true
 }
 
 // windowKeySlot maps a resolved window-key expression to the slot the window stage indexes

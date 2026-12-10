@@ -143,6 +143,14 @@ func noteHostInputCollation(s *scope, r *rExpr, args []*exprNode) error {
 	if len(args) != len(sigs) {
 		return nil
 	}
+	coll, err := hostInputCollation(s, sigs, args)
+	r.hostColl = coll
+	return err
+}
+
+// hostInputCollation is the input collation a host call's collatable arguments (of types sigs)
+// derive, nil when none is collatable (noteHostInputCollation; a host aggregate's call too).
+func hostInputCollation(s *scope, sigs []hostSigType, args []*exprNode) (*hostInputColl, error) {
 	collatable := false
 	d := deriv{}
 	for i := range args {
@@ -152,24 +160,22 @@ func noteHostInputCollation(s *scope, r *rExpr, args []*exprNode) error {
 		collatable = true
 		ad, err := deriveCollation(s, *args[i])
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if d, err = combineDeriv(d, ad); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if !collatable {
-		return nil
+		return nil, nil
 	}
 	switch d.kind {
 	case derivIndeterminate, derivConflicted:
-		r.hostColl = &hostInputColl{indeterminate: true}
+		return &hostInputColl{indeterminate: true}, nil
 	case derivImplicit, derivExplicit:
-		r.hostColl = &hostInputColl{name: d.name}
-	default:
-		r.hostColl = &hostInputColl{name: "C"}
+		return &hostInputColl{name: d.name}, nil
 	}
-	return nil
+	return &hostInputColl{name: "C"}, nil
 }
 
 // hostExactMatch is the first host candidate whose declared types equal the argument types exactly.

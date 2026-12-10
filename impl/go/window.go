@@ -813,7 +813,7 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 					if np > 0 {
 						groups = append(groups, span{s, np})
 					}
-					a := newAccWithContext(spec.aggPlan, spec.aggCollation, spec.aggJSONTypes, spec.aggHost, env.exec.session.timeZone)
+					a := newAccWithContext(spec.aggPlan, spec.aggCollation, spec.aggJSONTypes, spec.aggHost, env.exec.session.timeZone).bindHostSession(env.exec, env.rng)
 					// What the running accumulator retains (memory.md §6.3), returned at the end of
 					// the partition's pass.
 					var accCharge int64
@@ -901,7 +901,7 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 							if err != nil {
 								return err
 							}
-							a := newAccWithContext(spec.aggPlan, spec.aggCollation, spec.aggJSONTypes, spec.aggHost, env.exec.session.timeZone)
+							a := newAccWithContext(spec.aggPlan, spec.aggCollation, spec.aggJSONTypes, spec.aggHost, env.exec.session.timeZone).bindHostSession(env.exec, env.rng)
 							var accCharge int64
 							for k := lo; k < hi; k++ {
 								if ctx.isExcluded(pos, k, exclude) {
@@ -937,9 +937,29 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 					} else {
 						// SLIDING (monotone carry). removable aggregates un-fold the left edge; the rest
 						// rebuild when lo advances (an expanding frame never advances lo, so it only adds).
-						removable := spec.aggPlan == planCountStar || spec.aggPlan == planCount
-						a := newAccWithContext(spec.aggPlan, spec.aggCollation, spec.aggJSONTypes, spec.aggHost, env.exec.session.timeZone)
+						// A host aggregate's moving implementation removes a leaving row with its
+						// inverse transition (aggregate_resolve.go movingSafe picked it).
+						hostMoving := spec.aggPlan == planHostAgg && spec.aggHost.isMoving
+						removable := spec.aggPlan == planCountStar || spec.aggPlan == planCount || hostMoving
+						a := newAccWithContext(spec.aggPlan, spec.aggCollation, spec.aggJSONTypes, spec.aggHost, env.exec.session.timeZone).bindHostSession(env.exec, env.rng)
 						var accCharge int64
+						// rebuild refolds [lo, hi) into a fresh accumulator.
+						rebuild := func(lo, hi int) error {
+							a = newAccWithContext(spec.aggPlan, spec.aggCollation, spec.aggJSONTypes, spec.aggHost, env.exec.session.timeZone).bindHostSession(env.exec, env.rng)
+							meter.releaseQuery(accCharge)
+							accCharge = 0
+							for k := lo; k < hi; k++ {
+								meter.Charge(costs.WindowFrameStep)
+								v, err := evalAt(k)
+								if err != nil {
+									return err
+								}
+								if err := a.foldCharged(v, meter, &accCharge); err != nil {
+									return err
+								}
+							}
+							return nil
+						}
 						curLo, curHi := 0, 0
 						for pos := 0; pos < np; pos++ {
 							lo, hi, err := ctx.bounds(pos, spec.frame)
@@ -951,18 +971,8 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 								// The carry assumes monotone bounds (window.md §6); a frame that moved
 								// backwards on either edge is rebuilt rather than carried, so a stale
 								// accumulator can never leak into a result.
-								a = newAccWithContext(spec.aggPlan, spec.aggCollation, spec.aggJSONTypes, spec.aggHost, env.exec.session.timeZone)
-								meter.releaseQuery(accCharge)
-								accCharge = 0
-								for k := lo; k < hi; k++ {
-									meter.Charge(costs.WindowFrameStep)
-									v, err := evalAt(k)
-									if err != nil {
-										return err
-									}
-									if err := a.foldCharged(v, meter, &accCharge); err != nil {
-										return err
-									}
+								if err := rebuild(lo, hi); err != nil {
+									return err
 								}
 							} else {
 								// Un-fold rows leaving on the left (invertible only; empty when lo == curLo) …
@@ -970,18 +980,38 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 								if curHi < remHi {
 									remHi = curHi
 								}
+								restarted := false
 								for k := curLo; k < remHi; k++ {
 									meter.Charge(costs.WindowFrameStep)
 									v, err := evalAt(k)
 									if err != nil {
 										return err
 									}
-									a.unfold(v, meter)
+									if !hostMoving {
+										a.unfold(v, meter)
+										continue
+									}
+									ok, err := a.unfoldHost(v, meter, &accCharge)
+									if err != nil {
+										return err
+									}
+									if !ok {
+										// The inverse could not remove the row (it returned NULL):
+										// refold the frame, as PostgreSQL restarts the aggregate.
+										if err := rebuild(lo, hi); err != nil {
+											return err
+										}
+										restarted = true
+										break
+									}
 								}
 								// … and fold rows entering on the right.
 								addLo := curHi
 								if lo > addLo {
 									addLo = lo
+								}
+								if restarted {
+									addLo = hi
 								}
 								for k := addLo; k < hi; k++ {
 									meter.Charge(costs.WindowFrameStep)

@@ -797,6 +797,9 @@ var supportedCapabilities = []string{
 	"host.operator_facts",
 	// Host prefix operators (builtin-registration.md §3.4 item 2).
 	"host.prefix_operators",
+	// Host aggregate extras (builtin-registration.md §3.4 item 3).
+	"host.aggregate_extras",
+	"ddl.create_aggregate_extras",
 	"host.comparison_casts",
 	"host.typmods",
 	// Host lane kernels (extensibility.md §4.2.1 "Lane kernels").

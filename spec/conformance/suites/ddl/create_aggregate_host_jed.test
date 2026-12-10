@@ -5,7 +5,7 @@
 # function's declared cost, as a host aggregate's step charges its own (extensibility.md §4.2.3), and
 # a final function's call charges its declared cost once per group. Disk mode reopens before every
 # record. Cross-core-checked, not oracle-checked (the layouts types have no PostgreSQL counterpart).
-# requires: ddl.create_aggregate, ddl.create_operator, ddl.create_function, host.types, host.typed_kernels, host.aggregates, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.group_by, query.order_by, types.i32, types.i64, types.text, types.enum, resource.cost_metering
+# requires: ddl.create_aggregate, ddl.create_operator, ddl.create_function, host.types, host.typed_kernels, host.aggregates, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.group_by, query.order_by, query.values, query.subquery_scalar, query.aggregate_order_by, types.i32, types.i64, types.text, types.enum, resource.cost_metering
 # load-extension: layouts
 
 statement ok
@@ -131,8 +131,9 @@ CREATE AGGREGATE bad(i64) (SFUNC = ord_add, STYPE = ord64)
 statement error 22P02
 CREATE AGGREGATE bad(i64) (SFUNC = ord_add, STYPE = ord64, INITCOND = 'x')
 
-# A transition or final function is strict and immutable: an aggregate folds PostgreSQL's strict
-# transition and reads no session input (0A000).
+# A transition or final function may be non-strict or stable (ddl/create_aggregate_extras_jed.test):
+# described is a non-strict final (it names its argument's type), called on the NULL state of an empty
+# group where a strict final would give NULL; echoed is a stable one.
 statement ok
 CREATE FUNCTION described(text) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe'
 
@@ -142,11 +143,25 @@ CREATE FUNCTION echoed(text) RETURNS text LANGUAGE internal AS 'jed.example/layo
 statement ok
 CREATE FUNCTION glued(text, text) RETURNS text LANGUAGE internal AS 'text_concat'
 
-statement error 0A000
-CREATE AGGREGATE bad(text) (SFUNC = glued, STYPE = text, FINALFUNC = described)
+statement ok
+CREATE AGGREGATE glue_desc(text) (SFUNC = glued, STYPE = text, FINALFUNC = described)
 
-statement error 0A000
-CREATE AGGREGATE bad(text) (SFUNC = glued, STYPE = text, FINALFUNC = echoed)
+statement ok
+CREATE AGGREGATE glue_echo(text) (SFUNC = glued, STYPE = text, FINALFUNC = echoed)
+
+# types: text, text, text
+query TTT nosort
+SELECT glue_desc(v), (SELECT glue_desc(v) FROM (VALUES ('a')) w(v) WHERE false), glue_echo(v ORDER BY v) FROM (VALUES ('b'), ('a')) u(v)
+----
+text
+text
+ab
+
+statement ok
+DROP AGGREGATE glue_desc(text)
+
+statement ok
+DROP AGGREGATE glue_echo(text)
 
 # An enum argument takes a transition function over it (42883: glued takes text, text), as in
 # PostgreSQL; ddl/create_definition_types_jed.test covers aggregates over a database's types.

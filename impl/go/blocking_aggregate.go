@@ -350,7 +350,7 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 						}
 					}
 					if spec.distinct {
-						if v.IsNull() && !spec.plan.distinctKeepsNull() {
+						if v.IsNull() && !spec.distinctKeepsNull() {
 							continue
 						}
 						if err := chargeHashKey(m, v); err != nil {
@@ -387,7 +387,7 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 						}
 						continue
 					}
-					a := blockingAccFromRow(spec, *state[si+1].composite(), env.exec.session.timeZone)
+					a := blockingAccFromRow(spec, *state[si+1].composite(), env.exec.session.timeZone).bindHostSession(env.exec, env.rng)
 					if err := blockingFold(a, v, m, unique, []Value{state[0], IntValue(int64(si))}, collections, owner); err != nil {
 						return err
 					}
@@ -424,7 +424,7 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 						blockingAccInto(&scratch, spec, *state[si+1].composite(), env.exec.session.timeZone)
 						a = &scratch
 					} else {
-						a = blockingAccFromRow(spec, *state[si+1].composite(), env.exec.session.timeZone)
+						a = blockingAccFromRow(spec, *state[si+1].composite(), env.exec.session.timeZone).bindHostSession(env.exec, env.rng)
 					}
 					v, err := db.finalizeSpilledAcc(a, spec, out, collections, group*nspecs+uint64(si), env, m)
 					if err != nil {
@@ -532,7 +532,7 @@ func (db *engine) finalizeSpilledAcc(a *acc, spec aggSpec, srow storedRow, colle
 			return NullValue(), err
 		}
 		defer sorted.close()
-		inner := newAccFromSpecUnordered(spec, env.exec.session.timeZone)
+		inner := newAccFromSpecUnordered(spec, env.exec.session.timeZone).bindHostSession(env.exec, env.rng)
 		unique := newStateMap(db)
 		defer unique.close()
 		folded := newHashRows(db)

@@ -17,7 +17,14 @@ const (
 const catGroupMax = catGroupCast
 
 // aggregate entry flags.
-const aggHasInitCond = 1 << 0
+// The aggregate entry's flag bits (format v78).
+const (
+	aggHasInitCond  = 1 << 0
+	aggHasMoving    = 1 << 1 // msfunc, minvfunc, mstype, mfinalfunc follow
+	aggHasMInitCond = 1 << 2 // minitcond follows (needs aggHasMoving)
+	aggHasCombine   = 1 << 3 // combinefunc follows
+	aggFlagsKnown   = aggHasInitCond | aggHasMoving | aggHasMInitCond | aggHasCombine
+)
 
 // operEntryBody is an operator entry's body: the symbol, the left operand type ("" for a prefix
 // operator), the right operand type, the function's name, the commutator and negator symbols (""
@@ -32,9 +39,12 @@ func operEntryBody(d *operDef) []byte {
 	return append(out, byte(d.Restrict))
 }
 
-// aggEntryBody is an aggregate entry's body: the name, the argument count and types, the
-// transition function's name, the state type, the final function's name ("" for none), a flags byte
-// (bit0 has_initcond) and, when set, the initial condition's text (u32 length).
+// aggEntryBody is an aggregate entry's body: the name, the argument count (0 for name(*)) and types,
+// the transition function's name, the state type, the final function's name ("" for none), a flags
+// byte (bit0 has_initcond, bit1 has_moving, bit2 has_minitcond, bit3 has_combinefunc) and, in this
+// order, each part its bit announces: the initial condition's text (u32 length); the moving
+// transition, inverse transition, moving state type and moving final function ("" for none); the
+// moving initial condition's text (u32 length); the combine function's name.
 func aggEntryBody(d *aggDef) []byte {
 	out := appendString(nil, d.Name)
 	out = appendU16(out, uint16(len(d.Args)))
@@ -44,12 +54,37 @@ func aggEntryBody(d *aggDef) []byte {
 	out = appendString(out, d.SFunc)
 	out = appendString(out, d.SType)
 	out = appendString(out, d.FinalFunc)
-	if d.InitCond == nil {
-		return append(out, 0)
+	var flags byte
+	if d.InitCond != nil {
+		flags |= aggHasInitCond
 	}
-	out = append(out, aggHasInitCond)
-	out = appendU32(out, uint32(len(*d.InitCond)))
-	return append(out, *d.InitCond...)
+	if d.MSFunc != "" {
+		flags |= aggHasMoving
+	}
+	if d.MInitCond != nil {
+		flags |= aggHasMInitCond
+	}
+	if d.CombineFunc != "" {
+		flags |= aggHasCombine
+	}
+	out = append(out, flags)
+	if d.InitCond != nil {
+		out = appendU32(out, uint32(len(*d.InitCond)))
+		out = append(out, *d.InitCond...)
+	}
+	if d.MSFunc != "" {
+		for _, s := range []string{d.MSFunc, d.MInvFunc, d.MSType, d.MFinalFunc} {
+			out = appendString(out, s)
+		}
+	}
+	if d.MInitCond != nil {
+		out = appendU32(out, uint32(len(*d.MInitCond)))
+		out = append(out, *d.MInitCond...)
+	}
+	if d.CombineFunc != "" {
+		out = appendString(out, d.CombineFunc)
+	}
+	return out
 }
 
 // castEntryBody is a cast entry's body: the source and target types, the function's name and the
@@ -134,8 +169,11 @@ func decodeAggEntry(key string, body []byte) (*aggDef, error) {
 	if err != nil {
 		return nil, err
 	}
-	if flags&^byte(aggHasInitCond) != 0 {
+	if flags&^byte(aggFlagsKnown) != 0 {
 		return nil, newError(DataCorrupted, "an aggregate entry has unknown flag bits")
+	}
+	if flags&aggHasMInitCond != 0 && flags&aggHasMoving == 0 {
+		return nil, newError(DataCorrupted, "an aggregate entry has a moving initial condition without a moving implementation")
 	}
 	if flags&aggHasInitCond != 0 {
 		s, err := readLongString(body, &pos, "aggregate initial condition")
@@ -144,8 +182,33 @@ func decodeAggEntry(key string, body []byte) (*aggDef, error) {
 		}
 		d.InitCond = &s
 	}
-	if d.Name == "" || len(d.Args) == 0 || d.SFunc == "" || d.SType == "" {
-		return nil, newError(DataCorrupted, "an aggregate entry has an empty name, argument list, transition function or state type")
+	if flags&aggHasMoving != 0 {
+		m, err := readStrings(body, &pos, 4)
+		if err != nil {
+			return nil, err
+		}
+		d.MSFunc, d.MInvFunc, d.MSType, d.MFinalFunc = m[0], m[1], m[2], m[3]
+		if d.MSFunc == "" || d.MInvFunc == "" || d.MSType == "" {
+			return nil, newError(DataCorrupted, "an aggregate entry has an empty moving transition, inverse transition or moving state type")
+		}
+	}
+	if flags&aggHasMInitCond != 0 {
+		s, err := readLongString(body, &pos, "aggregate moving initial condition")
+		if err != nil {
+			return nil, err
+		}
+		d.MInitCond = &s
+	}
+	if flags&aggHasCombine != 0 {
+		if d.CombineFunc, err = readString(body, &pos); err != nil {
+			return nil, err
+		}
+		if d.CombineFunc == "" {
+			return nil, newError(DataCorrupted, "an aggregate entry has an empty combine function")
+		}
+	}
+	if d.Name == "" || d.SFunc == "" || d.SType == "" {
+		return nil, newError(DataCorrupted, "an aggregate entry has an empty name, transition function or state type")
 	}
 	return d, defEntryEnd("aggregate", body, pos, key, d.key())
 }

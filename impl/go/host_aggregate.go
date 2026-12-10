@@ -3,6 +3,7 @@ package jed
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // Host aggregates (spec/design/extensibility.md §4.2.3, layout-classes.md §7.5 / §13.6 step 6b): a
@@ -65,6 +66,24 @@ type HostAggregate struct {
 	orderDependent bool
 	cost           int64
 	componentID    *string
+	// nonStrict is WithStrict(false): the step sees NULL arguments and a NULL state, the final a
+	// NULL state.
+	nonStrict   bool
+	volatility  Volatility
+	keepsInputs bool
+	// moving is the moving-aggregate implementation (WithMoving), nil for none.
+	moving *hostMovingAgg
+}
+
+// hostMovingAgg is a host aggregate's moving-aggregate implementation (PostgreSQL's MSFUNC,
+// MINVFUNC, MSTYPE, MFINALFUNC and MINITCOND).
+type hostMovingAgg struct {
+	stateName  string
+	step       HostAggregateStep
+	inverse    HostAggregateStep
+	final      HostAggregateFinal
+	initial    Value
+	hasInitial bool
 }
 
 // NewHostAggregate returns a host aggregate named name that takes arguments of argTypes, keeps a
@@ -108,6 +127,69 @@ func (a *HostAggregate) WithCost(c int64) *HostAggregate { a.cost = c; return a 
 // registering it fails with SQLSTATE 22023.
 func (a *HostAggregate) WithComponentID(id string) *HostAggregate { a.componentID = &id; return a }
 
+// WithStrict declares whether the aggregate folds as PostgreSQL's strict transition function does
+// (the default, true) and returns a. A non-strict aggregate's step is called for every row, with
+// its NULL arguments and a NULL state; without an initial state the state starts NULL (no first
+// row is adopted), and a step returning NULL leaves a NULL state the next step receives. Its final
+// function is called for every group, a NULL state included; without one a NULL state is a NULL
+// result. Under DISTINCT a non-strict aggregate folds one NULL argument, as array_agg does. The
+// declaration covers the moving-aggregate implementation too (PostgreSQL requires its forward and
+// inverse functions' strictness to match).
+func (a *HostAggregate) WithStrict(strict bool) *HostAggregate { a.nonStrict = !strict; return a }
+
+// WithVolatility sets the session inputs the aggregate's step and final functions may read through
+// their [HostContext] (default VolatilityImmutable: none) and returns a. A stable aggregate reads
+// the input collation (the collation its text arguments derive), the session time zone and the
+// transaction clock; a volatile one also the random source. As in PostgreSQL, an aggregate is never
+// evaluated at plan time, so the volatility only gates what its functions read — except that an
+// aggregate whose arguments call a volatile function never uses its moving-aggregate
+// implementation.
+func (a *HostAggregate) WithVolatility(v Volatility) *HostAggregate { a.volatility = v; return a }
+
+// KeepsInputs declares that the aggregate's state retains its inputs (a collection, as array_agg
+// and string_agg keep theirs) and returns a. Each row stepped into a group then reserves its
+// arguments' size against the statement's query-memory limit, as array_agg's value does, until the
+// group is finalized or, in a moving window frame, the row leaves the frame (memory.md §6.3). An
+// aggregate whose state stays small declares nothing.
+func (a *HostAggregate) KeepsInputs() *HostAggregate { a.keepsInputs = true; return a }
+
+// WithMoving declares the aggregate's moving-aggregate implementation and returns a: PostgreSQL's
+// MSTYPE, MSFUNC and MINVFUNC. A window aggregate over a frame whose start is not UNBOUNDED
+// PRECEDING folds with step from the moving state, and as the frame's start advances, removes each
+// row leaving it with inverse, which must undo exactly what step did for that row: the result is the
+// one a recompute over the frame gives. step must not return NULL (SQLSTATE 22004); inverse returns
+// NULL to say it cannot remove that row, and the frame is then refolded with step. The last row of
+// a frame is never removed with inverse: the moving state restarts instead. Without
+// [HostAggregate.WithMovingFinal] the moving state is the result, so stateType must then be the
+// result type. Strictness is the aggregate's own (WithStrict).
+func (a *HostAggregate) WithMoving(stateType string, step, inverse HostAggregateStep) *HostAggregate {
+	if a.moving == nil {
+		a.moving = &hostMovingAgg{}
+	}
+	a.moving.stateName, a.moving.step, a.moving.inverse = stateType, step, inverse
+	return a
+}
+
+// WithMovingInitial sets the moving implementation's initial state (PostgreSQL's MINITCOND), a
+// non-NULL value of its state type, and returns a. It needs WithMoving.
+func (a *HostAggregate) WithMovingInitial(v Value) *HostAggregate {
+	if a.moving == nil {
+		a.moving = &hostMovingAgg{}
+	}
+	a.moving.initial, a.moving.hasInitial = v, true
+	return a
+}
+
+// WithMovingFinal sets the moving implementation's final function (PostgreSQL's MFINALFUNC), which
+// must return the aggregate's result type, and returns a. It needs WithMoving.
+func (a *HostAggregate) WithMovingFinal(f HostAggregateFinal) *HostAggregate {
+	if a.moving == nil {
+		a.moving = &hostMovingAgg{}
+	}
+	a.moving.final = f
+	return a
+}
+
 // hostAggEntry is a registered host aggregate with its types resolved.
 type hostAggEntry struct {
 	name     string
@@ -128,9 +210,41 @@ type hostAggEntry struct {
 	// one: its step and final call the functions the definition names.
 	def *aggDef
 	// argRTs and resultRT are a database aggregate's argument and result types (a database type, an
-	// array or a range has no signature type: argTypes and result hold noSig there); nil otherwise.
+	// array or a range has no signature type: argTypes and result hold noSig there), or a generic
+	// aggregate's as one call bound them; nil otherwise. stateRT is the state type in those cases.
 	argRTs   []resolvedType
 	resultRT *resolvedType
+	stateRT  *resolvedType
+	// stepStrict and finalStrict are PostgreSQL's strictness of the transition and final functions:
+	// a preloaded aggregate's WithStrict, a database aggregate's functions' own.
+	stepStrict, finalStrict bool
+	volatility              Volatility
+	keepsInputs             bool
+	// moving is the moving-aggregate implementation (same arguments and result; its own state,
+	// step, final and initial state), nil for none. On a moving entry, inverse is the inverse
+	// transition and invStrict its strictness; isMoving marks it (a NULL from its step is 22004).
+	moving    *hostAggEntry
+	inverse   HostAggregateStep
+	invStrict bool
+	isMoving  bool
+	// combine names a database aggregate's COMBINEFUNC: recorded and checked, never called (jed
+	// combines no partial states, memory.md §6.6.1).
+	combine string
+	// gen and genState are a generic aggregate's signature as a function's (slots and the result,
+	// or the state, as the rule), nil for a concrete one (resolveAggregateSignature).
+	gen, genState *hostFuncEntry
+	// info and coll are a call's types and input collation (a per-call copy, resolveHostAggregate);
+	// nil on the registered entry.
+	info *hostCallInfo
+	coll *hostInputColl
+}
+
+// stateType is the aggregate's state type.
+func (h *hostAggEntry) stateType() resolvedType {
+	if h.stateRT != nil {
+		return *h.stateRT
+	}
+	return h.state.resolved()
 }
 
 // resultType is the aggregate's result type.
@@ -154,14 +268,21 @@ func (h *hostAggEntry) argResolved() []resolvedType {
 }
 
 // RegisterAggregate adds the host aggregate a, callable from SQL by its name wherever a built-in
-// aggregate may be called. A name may be overloaded across argument types. It fails with SQLSTATE
-// 42704 for an unknown argument, state or result type name; 22023 for a negative cost, no argument
-// types, a lane step over a type with no lane form, no final function when the state type is not the
-// result type, no initial state when the first argument type is not the state type, an initial
-// state that is NULL or not of the state type, or an empty component identity (reserved for jed's
-// own registrations); and 42723 when an aggregate with the same name and argument types is already
-// registered or a built-in or host function of another kind (a scalar, set-returning or window
-// function, or an ordered-set aggregate) has the name.
+// aggregate may be called. A name may be overloaded across argument types; an aggregate of no
+// argument types is called as name(*), as count(*) is. Argument types may be polymorphic (anyelement,
+// anyarray, anycompatible, …) as a host function's are, and the state and result types then
+// polymorphic too, read back from the call's binding. It fails with SQLSTATE 42704 for an unknown
+// argument, state or result type name; 42P13 for a polymorphic state or result type no polymorphic
+// argument determines; 22023 for a negative cost, a lane step over no arguments, a polymorphic
+// argument or a type with no lane form, no final function when the state type is not the result
+// type, no initial state for a strict aggregate when the first argument type is not the state type
+// (or it has no arguments), an initial state that is NULL or not of the state type, an incomplete or
+// inconsistent moving implementation (no step or inverse, a moving initial state or final without
+// WithMoving, a moving result not of the result type, a lane step's or a polymorphic aggregate's
+// moving implementation), or an empty component identity (reserved for jed's own registrations);
+// and 42723 when an aggregate with the same name and argument types is already registered or a
+// built-in or host function of another kind (a scalar, set-returning or window function, or an
+// ordered-set aggregate) has the name.
 func (b *EnvironmentBuilder) RegisterAggregate(a *HostAggregate) error {
 	entry, err := b.resolveHostAggregate(a)
 	if err != nil {
@@ -171,7 +292,7 @@ func (b *EnvironmentBuilder) RegisterAggregate(a *HostAggregate) error {
 		return err
 	}
 	for i := range b.aggregates {
-		if b.aggregates[i].name == entry.name && sameSig(b.aggregates[i].argTypes, entry.argTypes) {
+		if b.aggregates[i].name == entry.name && sameAggSig(&b.aggregates[i], &entry) {
 			return newError(DuplicateFunction, "host aggregate "+a.name+" already registered with this signature")
 		}
 	}
@@ -191,8 +312,15 @@ func (b *EnvironmentBuilder) resolveHostAggregate(a *HostAggregate) (hostAggEntr
 	if err := checkComponentID("host aggregate", a.name, a.componentID); err != nil {
 		return hostAggEntry{}, err
 	}
-	if len(a.argTypeNames) == 0 {
-		return refuse("an aggregate takes at least one argument")
+	if a.volatility < VolatilityImmutable || a.volatility > VolatilityVolatile {
+		return refuse(fmt.Sprintf("unknown volatility %d", int(a.volatility)))
+	}
+	gen, genState, err := b.resolveAggregateSignature(a)
+	if err != nil {
+		return hostAggEntry{}, err
+	}
+	if gen != nil {
+		return b.resolveGenericAggregate(a, gen, genState)
 	}
 	argTypes := make([]hostSigType, len(a.argTypeNames))
 	for i, n := range a.argTypeNames {
@@ -212,6 +340,9 @@ func (b *EnvironmentBuilder) resolveHostAggregate(a *HostAggregate) (hostAggEntr
 	}
 	var laneArgs []laneForm
 	if a.laneStep != nil {
+		if len(argTypes) == 0 {
+			return refuse("a lane step takes at least one argument")
+		}
 		laneArgs = make([]laneForm, len(argTypes))
 		for i, t := range argTypes {
 			form, ok := laneFormOf(t)
@@ -224,8 +355,9 @@ func (b *EnvironmentBuilder) resolveHostAggregate(a *HostAggregate) (hostAggEntr
 	if a.final == nil && !state.equal(result) {
 		return refuse("without a final function the state type must be the result type")
 	}
-	if !a.hasInitial && !argTypes[0].equal(state) {
-		return refuse("without an initial state the first argument type must be the state type")
+	strict := !a.nonStrict
+	if strict && !a.hasInitial && (len(argTypes) == 0 || !argTypes[0].equal(state)) {
+		return refuse("without an initial state a strict aggregate's first argument type must be the state type")
 	}
 	entry := hostAggEntry{
 		name:           a.name,
@@ -240,6 +372,10 @@ func (b *EnvironmentBuilder) resolveHostAggregate(a *HostAggregate) (hostAggEntr
 		orderDependent: a.orderDependent,
 		cost:           a.cost,
 		componentID:    a.componentID,
+		stepStrict:     strict,
+		finalStrict:    strict,
+		volatility:     a.volatility,
+		keepsInputs:    a.keepsInputs,
 	}
 	if a.hasInitial {
 		if a.initial.IsNull() {
@@ -251,7 +387,176 @@ func (b *EnvironmentBuilder) resolveHostAggregate(a *HostAggregate) (hostAggEntr
 		}
 		entry.initial = v
 	}
+	if a.moving != nil {
+		mv := a.moving
+		if mv.step == nil || mv.inverse == nil {
+			return refuse("a moving implementation needs WithMoving's step and inverse")
+		}
+		mstate, err := b.sigType(mv.stateName)
+		if err != nil {
+			return hostAggEntry{}, newError(UndefinedObject, "host aggregate "+a.name+": unknown moving state type "+mv.stateName)
+		}
+		if mv.final == nil && !mstate.equal(result) {
+			return refuse("without a moving final function the moving state type must be the result type")
+		}
+		if strict && !mv.hasInitial && (len(argTypes) == 0 || !argTypes[0].equal(mstate)) {
+			return refuse("without a moving initial state a strict aggregate's first argument type must be the moving state type")
+		}
+		m := &hostAggEntry{
+			name: a.name, argTypes: argTypes, state: mstate, result: result, step: mv.step, final: mv.final,
+			hasInitial: mv.hasInitial, orderDependent: a.orderDependent, cost: a.cost, componentID: a.componentID,
+			stepStrict: strict, finalStrict: strict, volatility: a.volatility, keepsInputs: a.keepsInputs,
+			inverse: mv.inverse, invStrict: strict, isMoving: true,
+		}
+		if mv.hasInitial {
+			if mv.initial.IsNull() {
+				return refuse("the moving initial state must not be NULL")
+			}
+			v, err := checkSigValue(mv.initial, mstate, nil)
+			if err != nil {
+				return refuse("the moving initial state is not a value of type " + mstate.CanonicalName())
+			}
+			m.initial = v
+		}
+		entry.moving = m
+	}
 	return entry, nil
+}
+
+// sameAggSig reports two aggregates of one signature (the duplicate-registration check): their
+// slots when generic, else their argument types.
+func sameAggSig(a, b *hostAggEntry) bool {
+	if a.gen != nil || b.gen != nil {
+		return a.gen != nil && b.gen != nil && sameSlots(a.gen.slots, b.gen.slots)
+	}
+	return sameSig(a.argTypes, b.argTypes)
+}
+
+// resolveAggregateSignature reads a host aggregate's argument types as a host function's slots
+// (extensibility.md §4.2.6): gen and genState are nil when every argument, the state and the result
+// are concrete types, else the synthetic function entries whose result rules give the result and
+// the state type a call binds (42P13 when no polymorphic argument determines one).
+func (b *EnvironmentBuilder) resolveAggregateSignature(a *HostAggregate) (gen, genState *hostFuncEntry, err error) {
+	slots := make([]hostSlot, len(a.argTypeNames))
+	generic := false
+	for i, n := range a.argTypeNames {
+		sl, err := b.parseHostSlot(n)
+		if err != nil {
+			return nil, nil, newError(UndefinedObject, "host aggregate "+a.name+": unknown argument type "+n)
+		}
+		if sl.kind != slotExact && !sl.polymorphic() {
+			return nil, nil, newError(InvalidParameterValue, "host aggregate "+a.name+": a family or \"any\" argument type is not supported")
+		}
+		slots[i] = sl
+		generic = generic || !sl.concreteScalar()
+	}
+	_, spoly := polymorphicSlotKind(a.stateName)
+	_, rpoly := polymorphicSlotKind(a.resultName)
+	if !generic && !spoly && !rpoly {
+		return nil, nil, nil
+	}
+	rule := func(name, what string) (hostResultRule, error) {
+		r, err := b.parseHostResult(a.name, name, slots)
+		if err != nil {
+			if ee, ok := err.(*EngineError); ok && ee.State == InvalidFunctionDefinition {
+				return r, newError(InvalidFunctionDefinition, "host aggregate "+a.name+": cannot determine "+what+" data type")
+			}
+			if ee, ok := err.(*EngineError); ok && ee.State == UndefinedObject {
+				return r, newError(UndefinedObject, "host aggregate "+a.name+": unknown "+strings.TrimSuffix(what, "ition")+" type "+name)
+			}
+			return r, err
+		}
+		if r.kind == resultPromoted || r.kind == resultSameAs {
+			return r, newError(InvalidParameterValue, "host aggregate "+a.name+": a "+what+" type is a type or a polymorphic pseudo-type")
+		}
+		return r, nil
+	}
+	resRule, err := rule(a.resultName, "result")
+	if err != nil {
+		return nil, nil, err
+	}
+	stRule, err := rule(a.stateName, "transition")
+	if err != nil {
+		return nil, nil, err
+	}
+	argTypes := make([]hostSigType, len(slots))
+	for i, sl := range slots {
+		argTypes[i] = noSig
+		if sl.concreteScalar() {
+			argTypes[i] = sl.sig
+		}
+	}
+	gen = &hostFuncEntry{name: a.name, argTypes: argTypes, result: noSig, slots: slots, rule: resRule}
+	genState = &hostFuncEntry{name: a.name, argTypes: argTypes, result: noSig, slots: slots, rule: stRule}
+	return gen, genState, nil
+}
+
+// aggRuleName spells a generic aggregate's result or state rule (a type or a polymorphic
+// pseudo-type).
+func aggRuleName(r hostResultRule) string {
+	if r.kind == resultPoly {
+		return hostSlot{kind: r.poly}.name()
+	}
+	return r.fixed.name()
+}
+
+// resolveGenericAggregate is resolveHostAggregate's half for a polymorphic aggregate: what can be
+// checked before a call binds its types (the initial state and the state-is-result rules wait for
+// the call, bindCall).
+func (b *EnvironmentBuilder) resolveGenericAggregate(a *HostAggregate, gen, genState *hostFuncEntry) (hostAggEntry, error) {
+	refuse := func(msg string) (hostAggEntry, error) {
+		return hostAggEntry{}, newError(InvalidParameterValue, "host aggregate "+a.name+": "+msg)
+	}
+	if a.laneStep != nil {
+		return refuse("a lane step takes concrete argument types")
+	}
+	if a.moving != nil {
+		return refuse("a polymorphic aggregate has no moving implementation")
+	}
+	if a.final == nil && aggRuleName(gen.rule) != aggRuleName(genState.rule) {
+		return refuse("without a final function the state type must be the result type")
+	}
+	strict := !a.nonStrict
+	if strict && !a.hasInitial && (len(gen.slots) == 0 || gen.slots[0].name() != aggRuleName(genState.rule)) {
+		return refuse("without an initial state a strict aggregate's first argument type must be the state type")
+	}
+	if a.hasInitial && a.initial.IsNull() {
+		return refuse("the initial state must not be NULL")
+	}
+	return hostAggEntry{
+		name: a.name, argTypes: gen.argTypes, state: noSig, result: noSig, step: a.step, final: a.final,
+		initial: a.initial, hasInitial: a.hasInitial, orderDependent: a.orderDependent, cost: a.cost,
+		componentID: a.componentID, stepStrict: strict, finalStrict: strict, volatility: a.volatility,
+		keepsInputs: a.keepsInputs, gen: gen, genState: genState,
+	}, nil
+}
+
+// bindCall is a generic aggregate's per-call entry, its argument, state and result types those the
+// call bound (ctys, result): its initial state is checked against the bound state type (22023 when
+// it is not of it, as a registration's is).
+func (h *hostAggEntry) bindCall(reg *hostRegistry, ctys []resolvedType, result resolvedType) (*hostAggEntry, error) {
+	args := make([]callArg, len(ctys))
+	for i, t := range ctys {
+		args[i] = callArg{ty: t}
+	}
+	b, ok := bindGeneric(reg, h.genState, args, false)
+	if !ok {
+		return nil, newError(UndefinedFunction, "host aggregate "+h.name+": no transition type for these argument types")
+	}
+	state, err := genericResult(h.genState, b, ctys)
+	if err != nil {
+		return nil, err
+	}
+	c := *h
+	c.argRTs, c.resultRT, c.stateRT = ctys, &result, &state
+	if c.hasInitial {
+		v, _, ok, err := checkValueOf(c.initial, state)
+		if err != nil || !ok {
+			return nil, newError(InvalidParameterValue, "host aggregate "+h.name+": the initial state is not a value of type "+rtName(state))
+		}
+		c.initial = v
+	}
+	return &c, nil
 }
 
 // funcKind is the kind of a function name (builtin-registration.md D10): every registration under a
@@ -381,58 +686,127 @@ func checkSigValue(v Value, t hostSigType, mismatch func() error) (Value, error)
 	return readHostJSONValue(v, nil)
 }
 
-// fold folds one row's arguments (v: the argument, or a Row of them for several) into the running
-// state (cur, started), returning the new pair (extensibility.md §4.2.3 "Folding"): a row with a NULL
-// argument is skipped; without a state yet, the first argument becomes it, uncharged; a NULL state
-// stays NULL; otherwise the declared cost is charged and guarded, the step is called under ctx, and
-// its result is checked against the state type.
-func (h *hostAggEntry) fold(cur Value, started bool, v Value, m *costMeter, ctx *HostContext) (Value, bool, error) {
-	var one [1]Value
-	var args []Value
-	if len(h.argTypes) == 1 {
-		one[0] = v
-		args = one[:]
-	} else {
-		args = *v.composite()
+// rowArgs splits one row's operand v into the aggregate's arguments: none for name(*), the value for
+// one argument, a Row's fields for several.
+func (h *hostAggEntry) rowArgs(v Value) []Value {
+	switch len(h.argTypes) {
+	case 0:
+		return nil
+	case 1:
+		return []Value{v}
 	}
-	for _, a := range args {
-		if a.IsNull() {
-			return cur, started, nil
+	return *v.composite()
+}
+
+// fold folds one row's arguments (v: the argument, or a Row of them for several) into the running
+// state (cur, started), returning the new pair and whether the row was added (extensibility.md
+// §4.2.3 "Folding"). A strict aggregate skips a row with a NULL argument; without a state yet, the
+// first argument becomes it, uncharged; a NULL state stays NULL. Otherwise — and for every row of a
+// non-strict aggregate — the declared cost is charged and guarded, the step is called under ctx,
+// and its result is checked against the state type; a moving implementation's step may not return
+// NULL (22004).
+func (h *hostAggEntry) fold(cur Value, started bool, v Value, m *costMeter, ctx *HostContext) (Value, bool, bool, error) {
+	args := h.rowArgs(v)
+	if h.stepStrict {
+		for _, a := range args {
+			if a.IsNull() {
+				return cur, started, false, nil
+			}
 		}
 	}
 	args = coerceSigRow(h.argTypes, args)
 	if !started {
-		return args[0], true, nil
+		return args[0], true, true, nil
 	}
-	if cur.IsNull() {
-		return cur, started, nil
+	if h.stepStrict && cur.IsNull() {
+		return cur, started, false, nil
 	}
+	next, err := h.callCharged(h.step == nil, h.step, cur, args, m, ctx)
+	if err != nil {
+		return cur, started, false, err
+	}
+	if h.isMoving && next.IsNull() {
+		return cur, started, false, newError(NullValueNotAllowed, "moving-aggregate transition function must not return null")
+	}
+	return next, true, true, nil
+}
+
+// callCharged charges the declared cost, guards, calls fn (the lane step when lane) under ctx and
+// checks the returned state against the state type (a database aggregate's function call checks
+// its own result).
+func (h *hostAggEntry) callCharged(lane bool, fn HostAggregateStep, cur Value, args []Value, m *costMeter, ctx *HostContext) (Value, error) {
 	m.Charge(h.cost)
 	if err := m.Checkpoint(); err != nil {
-		return cur, started, err
+		return cur, err
 	}
 	ctx.bindAgg(h, m)
-	next, err := h.callStep(ctx, cur, args)
+	var next Value
+	var err error
+	if lane {
+		next, err = h.callStep(ctx, cur, args)
+	} else {
+		next, err = fn(ctx, cur, args)
+	}
 	if err == nil {
 		err = ctx.unreported()
 	}
 	if err != nil {
-		return cur, started, err
+		return cur, err
 	}
 	if err := m.Poll(); err != nil {
-		return cur, started, err
+		return cur, err
 	}
-	if h.def == nil {
-		// A database aggregate's step is its transition function's call, whose result is checked
-		// against the function's type, the state type.
-		next, err = checkSigValue(next, h.state, func() error {
-			return newError(DataException, "host aggregate "+h.name+" returned a state not of its declared state type "+h.state.CanonicalName())
-		})
+	return h.checkState(next)
+}
+
+// checkState checks a state a step returned against the state type: a database aggregate's step is
+// its transition function's call, which checked it already.
+func (h *hostAggEntry) checkState(next Value) (Value, error) {
+	if h.def != nil {
+		return next, nil
+	}
+	if h.stateRT != nil {
+		v, _, ok, err := checkValueOf(next, *h.stateRT)
 		if err != nil {
-			return cur, started, err
+			return Value{}, err
+		}
+		if !ok {
+			return Value{}, newError(DataException, "host aggregate "+h.name+" returned a state not of its state type "+rtName(*h.stateRT))
+		}
+		return v, nil
+	}
+	return checkSigValue(next, h.state, func() error {
+		return newError(DataException, "host aggregate "+h.name+" returned a state not of its declared state type "+h.state.CanonicalName())
+	})
+}
+
+// unfold removes one row leaving a moving window frame from the moving state (cur, started) of
+// count added rows, PostgreSQL's inverse transition (advance_windowaggregate_base): a strict
+// inverse skips a row with a NULL argument, as the step skipped it; the last added row is not
+// removed but the state restarts; otherwise the declared cost is charged and the inverse is called.
+// ok=false when the inverse returned NULL: the frame must be refolded.
+func (h *hostAggEntry) unfold(cur Value, started bool, count int64, v Value, m *costMeter, ctx *HostContext) (Value, bool, int64, bool, error) {
+	args := h.rowArgs(v)
+	if h.invStrict {
+		for _, a := range args {
+			if a.IsNull() {
+				return cur, started, count, true, nil
+			}
 		}
 	}
-	return next, true, nil
+	if count <= 1 {
+		fresh, fstarted := h.fresh()
+		return fresh, fstarted, 0, true, nil
+	}
+	args = coerceSigRow(h.argTypes, args)
+	next, err := h.callCharged(false, h.inverse, cur, args, m, ctx)
+	if err != nil {
+		return cur, started, count, false, err
+	}
+	if next.IsNull() {
+		return cur, started, count, false, nil
+	}
+	return next, started, count - 1, true, nil
 }
 
 // callStep runs the step over one row: the row step, or the lane step over one-row lanes. A lane
@@ -444,7 +818,7 @@ func (h *hostAggEntry) callStep(ctx *HostContext, state Value, args []Value) (Va
 	}
 	lanes := make([]Lane, len(args))
 	for j := range args {
-		var nulls []bool // never used: a step's arguments are never NULL
+		var nulls []bool // a non-strict step's NULL argument is marked in its lane's Nulls
 		lanes[j].fill(h.laneArgs[j], args[j:j+1], &nulls)
 	}
 	out, err := h.laneStep(ctx, state, lanes)
@@ -461,10 +835,11 @@ func (h *hostAggEntry) callStep(ctx *HostContext, state Value, args []Value) (Va
 	return out, nil
 }
 
-// finalize is the aggregate's result from its final state: NULL for a NULL state (no call), else
-// final(state), called under a context on meter m, checked against the result type, or the state.
+// finalize is the aggregate's result from its final state: the state without a final function; NULL
+// for a NULL state under a strict final (no call); else final(state), called under a context on
+// meter m and checked against the result type.
 func (h *hostAggEntry) finalize(state Value, m *costMeter, ctx *HostContext) (Value, error) {
-	if state.IsNull() || h.final == nil {
+	if h.final == nil || (state.IsNull() && h.finalStrict) {
 		return state, nil
 	}
 	ctx.bindAgg(h, m)
@@ -478,17 +853,28 @@ func (h *hostAggEntry) finalize(state Value, m *costMeter, ctx *HostContext) (Va
 	if h.def != nil {
 		return out, nil // checked by the final function's call
 	}
+	if h.resultRT != nil {
+		v, _, ok, err := checkValueOf(out, *h.resultRT)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return Value{}, newError(DataException, "host aggregate "+h.name+" returned a value not matching its result type "+rtName(*h.resultRT))
+		}
+		return v, nil
+	}
 	return checkSigValue(out, h.result, func() error {
 		return newError(DataException, "host aggregate "+h.name+" returned a value not matching its declared result type "+h.result.CanonicalName())
 	})
 }
 
-// fresh is a new group's state: the initial state (started), or none.
+// fresh is a new group's state: the initial state (started); a non-strict aggregate's NULL state
+// (started: its first row is stepped, not adopted); or none.
 func (h *hostAggEntry) fresh() (Value, bool) {
 	if h.hasInitial {
 		return h.initial, true
 	}
-	return NullValue(), false
+	return NullValue(), !h.stepStrict
 }
 
 // isAggregate reports whether a host aggregate of this name is registered — the classification gate
