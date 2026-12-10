@@ -33,7 +33,9 @@ import {
   queryPlanColumnTypmods,
   rangeBoundAssignable,
   resolveFuncCall,
+  resolveHostOrderedSet,
   resolveHypotheticalSetAggregate,
+  isUndefinedFunction,
   resolveOrderedSetAggregate,
   resolveWindowCall,
   resolvedRangeElementScalar,
@@ -1839,7 +1841,31 @@ function resolveFuncCallExpr(
     if (e.withinGroup === undefined || e.withinGroup === null) {
       throw noAggOverload(e.name);
     }
-    return resolveOrderedSetAggregate(scope, e, ag, params);
+    try {
+      return resolveOrderedSetAggregate(scope, e, ag, params);
+    } catch (err) {
+      if (
+        isUndefinedFunction(err) &&
+        hostRegistryOf(scope)?.isOrderedSetAggregate(e.name) === true
+      ) {
+        // No built-in overload: the host ordered-set aggregates of the built-in name.
+        return resolveHostOrderedSet(scope, e, ag, params);
+      }
+      throw err;
+    }
+  }
+  // A host ordered-set aggregate's name, or WITHIN GROUP on a host aggregate's name
+  // (extensibility.md §4.2.11): PostgreSQL's ordered-set call rules, OVER and a missing WITHIN
+  // GROUP included.
+  {
+    const reg = hostRegistryOf(scope);
+    if (
+      reg !== null &&
+      (reg.isOrderedSetAggregate(e.name) ||
+        (e.withinGroup !== undefined && e.withinGroup !== null && reg.isAggregate(e.name)))
+    ) {
+      return resolveHostOrderedSet(scope, e, ag, params);
+    }
   }
   // WITHIN GROUP on a non-ordered-set function (an ordinary aggregate or a scalar function) is
   // 42883 — PG models it as a missing overload (`sum(numeric, numeric) does not exist`).

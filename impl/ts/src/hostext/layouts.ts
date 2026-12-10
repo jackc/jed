@@ -259,6 +259,11 @@ function intArg(v: Value): bigint {
   return v.kind === "int" ? v.int : 0n;
 }
 
+// textArg reads a text argument.
+function textArg(v: Value): string {
+  return v.kind === "text" ? v.text : "";
+}
+
 // hostIntArg reads an integer-class host argument.
 function hostIntArg(v: Value): bigint {
   return v.kind === "host" && v.int !== undefined ? v.int : 0n;
@@ -1354,7 +1359,146 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const k of setKernels()) b.registerKernel(k);
   for (const f of windowFunctions()) b.registerFunction(f);
   for (const k of windowKernels()) b.registerKernel(k);
+  registerOrderedSet(b);
   return b;
+}
+
+// registerOrderedSet registers the ordered-set aggregates (builtin-registration.md §3.4 item 4;
+// extensibility.md §4.2.11), after windowKernels(), in this order, all immutable with their component
+// identities:
+//
+//   - sorted_first(ORDER BY anyelement) → anyelement, strict, no initial state: the first non-NULL
+//     value in the WITHIN GROUP order (its step keeps the state);
+//   - pct_disc(f64 ORDER BY i64) → i64, state i64[] (initial {}), strict, keepsInputs: the step
+//     appends each value; the final is percentile_disc over the collected values — NULL for none,
+//     22003 "percentile value p is not between 0 and 1" outside [0, 1], else the value at
+//     max(ceil(p·N), 1) − 1;
+//   - ordered_join(text ORDER BY text) → text, state text[] (initial {}), strict, keepsInputs: the
+//     values joined by the direct argument, NULL for none;
+//   - key_pairs(ORDER BY i64, text) → text, state text (initial the empty string), non-strict:
+//     "x:s" per row, joined by ",", a NULL written NULL;
+//   - hypo_rank(i64 ORDER BY i64) → i64, hypothetical, state i64[] (initial {}), strict, keepsInputs:
+//     1 + the number of collected values less than the direct argument (rank's hypothetical row
+//     under an ascending order);
+//
+// then the kernel sum_mark3(i64, i64, i64) → i64, immutable, non-strict: $1 + $2 + coalesce($3,
+// 1000) (NULL when $1 or $2 is NULL; 22003 past i64), a FINALFUNC_EXTRA final for CREATE AGGREGATE.
+function registerOrderedSet(b: EnvironmentBuilder): void {
+  const elements = (v: Value): Value[] => (v.kind === "array" ? v.elements : []);
+  const appendTo = (_ctx: HostContext, state: Value, args: Value[]): Value =>
+    arrayValue([...elements(state), args[0]!]);
+  const empty = arrayValue([]);
+  const specs: HostAggregateSpec[] = [
+    {
+      name: "sorted_first",
+      orderedSet: true,
+      args: ["anyelement"],
+      state: "anyelement",
+      result: "anyelement",
+      step: (_ctx, state) => state,
+    },
+    {
+      name: "pct_disc",
+      orderedSet: true,
+      directArgs: ["f64"],
+      args: ["i64"],
+      state: "i64[]",
+      result: "i64",
+      step: appendTo,
+      initial: empty,
+      keepsInputs: true,
+      orderedSetFinal: (_ctx, state, direct) => {
+        const d = direct[0]!;
+        const p = d.kind === "f64" ? d.value : 0;
+        if (p < 0 || p > 1 || Number.isNaN(p)) {
+          throw new EngineError(
+            "numeric_value_out_of_range",
+            `percentile value ${p} is not between 0 and 1`,
+          );
+        }
+        const vals = elements(state);
+        if (vals.length === 0) return nullValue();
+        const i = Math.max(Math.ceil(p * vals.length), 1) - 1;
+        return intValue(intArg(vals[i]!));
+      },
+    },
+    {
+      name: "ordered_join",
+      orderedSet: true,
+      directArgs: ["text"],
+      args: ["text"],
+      state: "text[]",
+      result: "text",
+      step: appendTo,
+      initial: empty,
+      keepsInputs: true,
+      orderedSetFinal: (_ctx, state, direct) => {
+        const vals = elements(state);
+        if (vals.length === 0) return nullValue();
+        const sep = textArg(direct[0]!);
+        return textValue(vals.map(textArg).join(sep));
+      },
+    },
+    {
+      name: "key_pairs",
+      orderedSet: true,
+      args: ["i64", "text"],
+      state: "text",
+      result: "text",
+      step: (_ctx, state, args) => {
+        let s = textArg(state);
+        const x = args[0]!.kind === "null" ? "NULL" : String(intArg(args[0]!));
+        const t = args[1]!.kind === "null" ? "NULL" : textArg(args[1]!);
+        if (s !== "") s += ",";
+        return textValue(s + x + ":" + t);
+      },
+      initial: textValue(""),
+      strict: false,
+    },
+    {
+      name: "hypo_rank",
+      orderedSet: true,
+      directArgs: ["i64"],
+      args: ["i64"],
+      state: "i64[]",
+      result: "i64",
+      step: appendTo,
+      initial: empty,
+      keepsInputs: true,
+      hypothetical: true,
+      orderedSetFinal: (_ctx, state, direct) => {
+        const h = intArg(direct[0]!);
+        let rank = 1n;
+        for (const v of elements(state)) if (intArg(v) < h) rank++;
+        return intValue(rank);
+      },
+    },
+  ];
+  for (const a of specs) {
+    b.registerAggregate({
+      ...a,
+      volatility: "immutable",
+      componentId: componentOf(a.name, [...(a.directArgs ?? []), ...a.args]),
+    });
+  }
+  const t = kernelType;
+  b.registerKernel({
+    name: LAYOUTS_KERNEL_PREFIX + "sum_mark3",
+    args: [t("i64"), t("i64"), t("i64")],
+    result: t("i64"),
+    kernel: (_ctx, args) => {
+      if (args[0]!.kind === "null" || args[1]!.kind === "null") return nullValue();
+      const c = args[2]!.kind === "null" ? 1000n : intArg(args[2]!);
+      const s = intArg(args[0]!) + intArg(args[1]!) + c;
+      const s1 = intArg(args[0]!) + intArg(args[1]!);
+      if (s1 < I64_MIN || s1 > I64_MAX || s < I64_MIN || s > I64_MAX) {
+        throw new EngineError("numeric_value_out_of_range", "bigint out of range");
+      }
+      return intValue(s);
+    },
+    volatility: "immutable",
+    strict: false,
+  });
 }
 
 // registerPrefix registers the prefix operators (builtin-registration.md §3.4 item 2), after the

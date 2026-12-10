@@ -105,6 +105,9 @@ const cases: Record<string, Example> = {
   "host-window-functions": {
     output: ["1 NULL 0", "2 10 4", "3 14 3", "4 NULL 0", "5 7 2", "host window functions verified"],
   },
+  "host-ordered-set-aggregates": {
+    output: ["a 20 30 1", "b 9 9 2", "host ordered-set aggregates verified"],
+  },
   "host-types": { output: ["host types verified"] },
   "host-type-classes": { output: ["host type classes verified"] },
   "host-type-keys": { output: ["host type keys verified"] },
@@ -426,7 +429,22 @@ try {
   await db.close();
 }
 `
-                                        : 'await import("./example.ts");\n';
+                                        : topic === "host-ordered-set-aggregates"
+                                          ? `import assert from "node:assert/strict";
+import { createMemoryDatabase } from "jed-ts";
+const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
+try {
+  await db.execute("CREATE TABLE scores (id i64 PRIMARY KEY, team text, points i64)");
+  await db.execute("INSERT INTO scores VALUES (1, 'a', 30), (2, 'a', 10), (3, 'a', 20), (4, 'b', 7), (5, 'b', 9)");
+  const rows = await db.all("SELECT team, nth_smallest(2) WITHIN GROUP (ORDER BY points) AS second, nth_smallest(1) WITHIN GROUP (ORDER BY points DESC) AS top, below(15) WITHIN GROUP (ORDER BY points) AS under FROM scores GROUP BY team ORDER BY team");
+  for (const r of rows) console.log(\`\${r.team} \${r.second} \${r.top} \${r.under}\`);
+  assert.deepEqual(rows.map((r) => r.under), [1n, 2n]);
+  console.log("host ordered-set aggregates verified");
+} finally {
+  await db.close();
+}
+`
+                                          : 'await import("./example.ts");\n';
       writeFileSync(join(directory, "run.mjs"), launcher);
       // A leaked execution worker keeps the child alive and fails the timeout.
       const { stdout } = await run(process.execPath, ["run.mjs"], {

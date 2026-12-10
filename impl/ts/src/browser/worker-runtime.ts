@@ -36,6 +36,7 @@ export type {
   HostAggregateLaneStep,
   HostAggregateSpec,
   HostAggregateStep,
+  HostOrderedSetFinal,
 } from "../host_aggregate.ts";
 export { hostBoolValue, hostIntValue, hostValue } from "../host_type.ts";
 export type {

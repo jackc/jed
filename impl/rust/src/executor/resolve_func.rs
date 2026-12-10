@@ -7436,16 +7436,34 @@ fn resolve_node(
                 let Some(keys) = within_group.as_deref() else {
                     return Err(no_agg_overload(name));
                 };
-                return resolve_ordered_set_aggregate(
+                return resolve_ordered_set_or_host(
                     scope,
                     name,
                     args,
                     keys,
+                    *star,
                     *distinct,
                     filter.as_deref(),
                     agg,
                     params,
                 );
+            }
+            // A host ordered-set aggregate's name, or WITHIN GROUP on a host aggregate's name
+            // (extensibility.md §4.2.11): PostgreSQL's ordered-set call rules, OVER and a missing
+            // WITHIN GROUP included.
+            if let Some(r) = route_host_ordered_set(
+                scope,
+                name,
+                args,
+                *star,
+                *distinct,
+                filter.as_deref(),
+                within_group.as_deref().map(Vec::as_slice),
+                over.is_some() || over_name.is_some(),
+                agg,
+                params,
+            ) {
+                return r;
             }
             // WITHIN GROUP on a non-ordered-set function (an ordinary aggregate or a scalar function)
             // is 42883 — PG models it as a missing overload (`sum(numeric, numeric) does not exist`).

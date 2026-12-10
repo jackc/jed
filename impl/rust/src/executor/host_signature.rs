@@ -253,7 +253,7 @@ pub(crate) fn parse_host_slot(hosts: &HostTypeRegistry, d: &DeclaredType) -> Res
 /// Read an array (`T[]`, any number of `[]` pairs naming one array type, as in PostgreSQL) of a
 /// built-in or host scalar or a built-in range, or a built-in range type; `None` for a name that is
 /// neither. An array of an unknown element type is 42704.
-fn container_type(hosts: &HostTypeRegistry, name: &str) -> Result<Option<ResolvedType>> {
+pub(crate) fn container_type(hosts: &HostTypeRegistry, name: &str) -> Result<Option<ResolvedType>> {
     let (mut base, array) = match name.strip_suffix("[]") {
         Some(b) => (b, true),
         None => (name, false),

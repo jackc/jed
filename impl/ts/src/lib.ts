@@ -1157,6 +1157,10 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // Host window functions and CREATE FUNCTION … WINDOW (builtin-registration.md §3.4 item 5,
   // extensibility.md §4.2.10).
   "host.window_functions",
+  // Host ordered-set and hypothetical-set aggregates and ordered-set CREATE AGGREGATE
+  // (builtin-registration.md §3.4 item 4, extensibility.md §4.2.11).
+  "host.ordered_set_aggregates",
+  "ddl.create_aggregate_ordered_set",
   // CREATE / DROP / ALTER FUNCTION … LANGUAGE internal over named kernels (builtin-registration.md
   // D12, step D12a).
   "ddl.create_function",
@@ -1316,12 +1320,14 @@ export type { HostWindow, HostWindowKernel, WindowSeek } from "./host_window.ts"
 export { HostLaneError } from "./host_lane.ts";
 export type { FixedLane, HostLaneKernel, Lane, LaneOut, VarLane } from "./host_lane.ts";
 // Host aggregates (extensibility.md §4.2.3): PostgreSQL's CREATE AGGREGATE with a strict transition
-// function, registered with EnvironmentBuilder.registerAggregate.
+// function, registered with EnvironmentBuilder.registerAggregate; an ordered-set aggregate's final
+// (extensibility.md §4.2.11).
 export type {
   HostAggregateFinal,
   HostAggregateLaneStep,
   HostAggregateSpec,
   HostAggregateStep,
+  HostOrderedSetFinal,
 } from "./host_aggregate.ts";
 // Host types (spec/design/host-types.md): a host-registered scalar type, its casts, operators and GiST
 // operator class (EnvironmentBuilder.registerType / registerCast / registerOperator /

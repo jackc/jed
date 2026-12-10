@@ -157,6 +157,7 @@ pub use engine_kernel::{EngineKernelInfo, EngineKernelSlot, engine_kernels};
 // Host aggregates (spec/design/extensibility.md §4.2.3).
 pub use host_aggregate::{
     HostAggregate, HostAggregateFinal, HostAggregateLaneStep, HostAggregateStep,
+    HostOrderedSetFinal,
 };
 // Host types, casts, operators and GiST opclasses (spec/design/host-types.md).
 pub use host_type::{
@@ -1126,6 +1127,10 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // Host window functions and CREATE FUNCTION … WINDOW (builtin-registration.md §3.4 item 5,
     // extensibility.md §4.2.10).
     "host.window_functions",
+    // Host ordered-set and hypothetical-set aggregates and ordered-set CREATE AGGREGATE
+    // (builtin-registration.md §3.4 item 4, extensibility.md §4.2.11).
+    "host.ordered_set_aggregates",
+    "ddl.create_aggregate_ordered_set",
     // CREATE / DROP / ALTER FUNCTION … LANGUAGE internal over named kernels (builtin-registration.md
     // D12, step D12a).
     "ddl.create_function",

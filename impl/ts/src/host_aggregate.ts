@@ -49,13 +49,14 @@ import {
 import { isSetReturningName } from "./generated.ts";
 import { isHandResolvedName } from "./host_resolve.ts";
 import { canonicalName, inRange } from "./types.ts";
-import type { Engine, ResolvedType } from "./executor.ts";
+import { type Engine, type ResolvedType, resolvedToScalar } from "./executor.ts";
 import type { AggDef } from "./opdef.ts";
 import { sigResolved } from "./host_resolve.ts";
 import {
   bindGeneric,
   checkValueOf,
   concreteScalar,
+  containerType,
   genericResult,
   type HostResultRule,
   type HostSlot,
@@ -98,6 +99,14 @@ export type HostAggregateLaneStep = (ctx: HostContext, state: Value, args: Lane[
 // is called on a NULL state too. `ctx` is the call's context, as for HostAggregateStep. A throw fails
 // the statement.
 export type HostAggregateFinal = (ctx: HostContext, state: Value) => Value;
+
+// HostOrderedSetFinal computes an ordered-set aggregate's result from its final state and the call's
+// direct arguments (HostAggregateSpec.directArgs), one value per declared direct argument, converted
+// to the declared types and evaluated once per group. `ctx` is the call's context, as for
+// HostAggregateStep. A strict aggregate's final is not called when the state or a direct argument is
+// NULL: the result is then NULL, as PostgreSQL calls no strict final function with a NULL argument. A
+// throw fails the statement. `state` and `direct` are valid only during the call.
+export type HostOrderedSetFinal = (ctx: HostContext, state: Value, direct: Value[]) => Value;
 
 // The spec a host passes to EnvironmentBuilder.registerAggregate (extensibility.md §4.2.3), as
 // PostgreSQL's CREATE AGGREGATE declares one. `args`, `state` and `result` name types as a host
@@ -167,6 +176,29 @@ export interface HostAggregateSpec {
   movingInverse?: HostAggregateStep;
   movingInitial?: Value;
   movingFinal?: HostAggregateFinal;
+  // orderedSet makes the aggregate an ordered-set aggregate, PostgreSQL's CREATE AGGREGATE name
+  // (directArgs ORDER BY args) (extensibility.md §4.2.11): SQL calls it as name(direct…) WITHIN GROUP
+  // (ORDER BY aggregated…), `args` its aggregated (WITHIN GROUP) arguments, non-empty, and
+  // `directArgs` (default none) its direct ones. Each group's rows are sorted by the WITHIN GROUP keys
+  // — each key's ASC or DESC, NULLS FIRST or LAST and collation — and folded into the state with
+  // `step` in that order (ties keep the input order), the step seeing the aggregated arguments only;
+  // the direct arguments are evaluated once per group and passed to `orderedSetFinal`. The sort
+  // buffers the group's rows as an in-aggregate ORDER BY does, charged to query memory and spilled
+  // with the group on a file-backed database. An ordered-set aggregate takes a row step (no
+  // laneStep), no `final` (its final is `orderedSetFinal`) and no moving implementation (it is never
+  // a window function).
+  orderedSet?: boolean;
+  directArgs?: string[];
+  // orderedSetFinal is an ordered-set aggregate's final function, which turns the final state and the
+  // call's direct arguments into the result. Without one the result is the state, and the state type
+  // must be the result type.
+  orderedSetFinal?: HostOrderedSetFinal;
+  // hypothetical declares an ordered-set aggregate hypothetical-set, PostgreSQL's HYPOTHETICAL: its
+  // last direct arguments, as many as it has aggregated ones, must be of the aggregated arguments'
+  // types, one by one (the hypothetical row). As in PostgreSQL it changes how the declaration is
+  // checked, not how the aggregate runs: the hypothetical row reaches the final function as its direct
+  // arguments and is not inserted into the sorted rows the step sees.
+  hypothetical?: boolean;
 }
 
 // HostAggState is the running state a fold reads and writes: the state (null for NULL), begun when
@@ -243,6 +275,26 @@ export class HostAggEntry {
   // null on the registered entry.
   info: HostCallInfo | null = null;
   coll: HostInputColl | null = null;
+  // orderedSet marks an ordered-set aggregate: argTypes (and argRTs, gen's slots) are its direct
+  // arguments, numDirect of them, then its aggregated ones; the step folds the aggregated ones in the
+  // WITHIN GROUP order and osFinal (null: the result is the state) takes the state and the direct
+  // arguments. hypothetical marks a hypothetical-set aggregate (a declaration only).
+  orderedSet = false;
+  numDirect = 0;
+  hypothetical = false;
+  osFinal: HostOrderedSetFinal | null = null;
+
+  // funcKind is the aggregate's function kind (D10): an ordered-set aggregate's, or a plain
+  // aggregate's.
+  funcKind(): FuncKind {
+    return this.orderedSet ? "orderedSet" : "aggregate";
+  }
+
+  // aggregatedTypes is the aggregate's aggregated arguments' signature types: every argument's, or an
+  // ordered-set aggregate's after its direct ones.
+  aggregatedTypes(): HostSig[] {
+    return this.numDirect === 0 ? this.argTypes : this.argTypes.slice(this.numDirect);
+  }
 
   // stateType is the aggregate's state type.
   stateType(): ResolvedType {
@@ -331,6 +383,10 @@ export class HostAggEntry {
     this.sqlBind = from.sqlBind;
     this.info = from.info;
     this.coll = from.coll;
+    this.orderedSet = from.orderedSet;
+    this.numDirect = from.numDirect;
+    this.hypothetical = from.hypothetical;
+    this.osFinal = from.osFinal;
   }
 
   // remapped is this entry with its signature types (and a host-typed initial state) re-pointed
@@ -376,8 +432,13 @@ export class HostAggEntry {
   // call bound (ctys, result): its initial state is checked against the bound state type (22023 when
   // it is not of it, as a registration's is).
   bindCall(reg: HostFunctions | null, ctys: ResolvedType[], result: ResolvedType): HostAggEntry {
+    // Typed, so a concrete slot beside the polymorphic ones (an ordered-set aggregate's direct
+    // argument, or every slot of an aggregate whose state is an array) takes its own type.
     const args = ctys.map((ty) => ({
-      src: { kind: "typed" as const, ty: null },
+      src:
+        ty.kind === "host"
+          ? { kind: "typed" as const, ty: null, host: ty.t, rt: ty }
+          : { kind: "typed" as const, ty: resolvedToScalar(ty), rt: ty },
       ty,
       literal: false,
     }));
@@ -420,10 +481,10 @@ export class HostAggEntry {
     st.hostCount = 0;
   }
 
-  // rowArgs splits one row's operand v into the aggregate's arguments: none for name(*), the value
-  // for one argument, a Row's fields for several.
+  // rowArgs splits one row's operand v into the aggregate's (aggregated) arguments: none for name(*),
+  // the value for one argument, a Row's fields for several.
   private rowArgs(v: Value): Value[] {
-    switch (this.argTypes.length) {
+    switch (this.argTypes.length - this.numDirect) {
       case 0:
         return [];
       case 1:
@@ -442,7 +503,8 @@ export class HostAggEntry {
   fold(st: HostAggState, v: Value, m: Meter): boolean {
     let args = this.rowArgs(v);
     if (this.stepStrict) for (const a of args) if (a.kind === "null") return false;
-    args = args.map((a, i) => coerceSigArg(this.argTypes[i]!, a));
+    const types = this.numDirect === 0 ? this.argTypes : this.aggregatedTypes();
+    args = args.map((a, i) => coerceSigArg(types[i]!, a));
     if (!st.seen) {
       // The first argument's type is the state type (registration): adopt it in the engine's form.
       const first = args[0]!;
@@ -489,7 +551,8 @@ export class HostAggEntry {
       this.fresh(st);
       return true;
     }
-    args = args.map((a, i) => coerceSigArg(this.argTypes[i]!, a));
+    const types = this.numDirect === 0 ? this.argTypes : this.aggregatedTypes();
+    args = args.map((a, i) => coerceSigArg(types[i]!, a));
     const next = this.callCharged(
       false,
       this.inverse,
@@ -582,28 +645,45 @@ export class HostAggEntry {
     valueBytes: (v: Value) => number,
     keyBytes: (vs: Value[]) => number,
   ): number {
-    if (!this.keepsInputs || this.argTypes.length === 0) return 0;
-    if (this.argTypes.length === 1) return valueBytes(v);
+    const n = this.argTypes.length - this.numDirect;
+    if (!this.keepsInputs || n === 0) return 0;
+    if (n === 1) return valueBytes(v);
     return keyBytes((v as { fields: Value[] }).fields);
   }
 
   // finalize is the aggregate's result from its final state (null for NULL): the state without a
   // final function; NULL for a NULL state under a strict final (no call); else final(state), called
   // under a context on meter m (null where no meter is in reach) in the session exec and statement
-  // rng, and checked against the result type.
+  // rng, and checked against the result type. An ordered-set aggregate's final also takes the call's
+  // direct arguments, and under a strict final a NULL one gives NULL without a call (PostgreSQL's
+  // finalize_aggregate).
   finalize(
     state: Value | null,
     m: Meter | null = null,
     exec: Engine | null = null,
     rng: StmtRng | null = null,
+    direct: Value[] | null = null,
   ): Value {
-    if (this.final === null) return state ?? nullValue();
-    if (state === null && this.finalStrict) return nullValue();
-    const ctx = this.ctx;
-    ctx.bindAgg(this, m, exec, rng);
-    const st = state ?? nullValue();
-    const out = this.final(ctx, this.def !== null ? st : coerceSigArg(this.state, st));
-    ctx.throwUnreported();
+    let out: Value;
+    if (this.orderedSet) {
+      if (this.osFinal === null) return state ?? nullValue();
+      const dvals = (direct ?? []).map((a, i) => coerceSigArg(this.argTypes[i]!, a));
+      if (this.finalStrict && (state === null || dvals.some((a) => a.kind === "null"))) {
+        return nullValue();
+      }
+      const ctx = this.ctx;
+      ctx.bindAgg(this, m, exec, rng);
+      const st = state ?? nullValue();
+      out = this.osFinal(ctx, this.def !== null ? st : coerceSigArg(this.state, st), dvals);
+    } else {
+      if (this.final === null) return state ?? nullValue();
+      if (state === null && this.finalStrict) return nullValue();
+      const ctx = this.ctx;
+      ctx.bindAgg(this, m, exec, rng);
+      const st = state ?? nullValue();
+      out = this.final(ctx, this.def !== null ? st : coerceSigArg(this.state, st));
+    }
+    this.ctx.throwUnreported();
     // A database aggregate's final is checked by the final function's call.
     if (this.def !== null) return out;
     if (this.resultRT !== null) {
@@ -721,7 +801,7 @@ function resolveAggregateSignature(
   const name = spec.name;
   const slots: HostSlot[] = [];
   let generic = false;
-  for (const n of spec.args) {
+  for (const n of allArgs(spec)) {
     let sl: HostSlot;
     try {
       sl = parseHostSlot(types, n);
@@ -737,9 +817,17 @@ function resolveAggregateSignature(
     slots.push(sl);
     generic ||= !concreteScalar(sl);
   }
-  const spoly = polymorphicSlotKind(spec.state) !== null;
-  const rpoly = polymorphicSlotKind(spec.result) !== null;
-  if (!generic && !spoly && !rpoly) return null;
+  // A polymorphic, array or range state or result binds per call too (a container is not a
+  // signature type).
+  const container = (n: string): boolean => {
+    if (polymorphicSlotKind(n) !== null) return true;
+    try {
+      return containerType(types, n) !== null;
+    } catch {
+      return false;
+    }
+  };
+  if (!generic && !container(spec.state) && !container(spec.result)) return null;
   const rule = (tname: string, what: string): HostResultRule => {
     let r: HostResultRule;
     try {
@@ -794,13 +882,7 @@ export function newHostAggregate(
   spec: HostAggregateSpec,
 ): HostAggEntry {
   const entry = resolveHostAggregate(types, spec);
-  checkNameKind(
-    "host aggregate",
-    spec.name,
-    "aggregate",
-    existing.map((a) => a.name),
-    functions,
-  );
+  checkNameKind("host aggregate", spec.name, entry.funcKind(), existing, functions);
   for (const a of existing) {
     if (a.name === entry.name && sameAggSig(a, entry)) {
       throw engineError(
@@ -810,6 +892,71 @@ export function newHostAggregate(
     }
   }
   return entry;
+}
+
+// allArgs is every declared argument of the spec: an ordered-set aggregate's direct ones, then its
+// aggregated ones.
+function allArgs(spec: HostAggregateSpec): string[] {
+  return spec.directArgs === undefined ? spec.args : [...spec.directArgs, ...spec.args];
+}
+
+// aggregatedWord is "aggregated " for an ordered-set aggregate (whose step takes its aggregated
+// arguments), "" otherwise, for a registration message.
+function aggregatedWord(spec: HostAggregateSpec): string {
+  return spec.orderedSet === true ? "aggregated " : "";
+}
+
+// checkOrderedSetShape checks what an ordered-set or hypothetical-set declaration adds
+// (extensibility.md §4.2.11): an ordered-set aggregate takes an aggregated argument, a row step, its
+// final through orderedSetFinal and no moving implementation (22023); orderedSetFinal and directArgs
+// need an ordered-set aggregate (22023); only an ordered-set aggregate is hypothetical, and a
+// hypothetical one's last direct arguments match its aggregated arguments type by type (PostgreSQL's
+// 42P13s).
+function checkOrderedSetShape(types: readonly HostTypeEntry[], spec: HostAggregateSpec): void {
+  const name = spec.name;
+  const refuse = (msg: string): EngineError =>
+    engineError("invalid_parameter_value", `host aggregate ${name}: ${msg}`);
+  if (spec.orderedSet !== true) {
+    if (spec.hypothetical === true) {
+      throw engineError(
+        "invalid_function_definition",
+        `host aggregate ${name}: only ordered-set aggregates can be hypothetical`,
+      );
+    }
+    if (spec.orderedSetFinal !== undefined) {
+      throw refuse("orderedSetFinal needs an ordered-set aggregate");
+    }
+    if (spec.directArgs !== undefined) throw refuse("directArgs needs an ordered-set aggregate");
+    return;
+  }
+  const direct = spec.directArgs ?? [];
+  const nagg = spec.args.length;
+  if (nagg < 1) throw refuse("an ordered-set aggregate takes at least one aggregated argument");
+  if (spec.final !== undefined) {
+    throw refuse("an ordered-set aggregate's final function is set with orderedSetFinal");
+  }
+  if (hasMoving(spec)) throw refuse("an ordered-set aggregate has no moving implementation");
+  if (spec.laneStep !== undefined || spec.step === undefined) {
+    throw refuse("an ordered-set aggregate takes a row step");
+  }
+  if (spec.hypothetical === true) {
+    let match = direct.length >= nagg;
+    for (let i = 0; match && i < nagg; i++) {
+      try {
+        const d = parseHostSlot(types, direct[direct.length - nagg + i]!);
+        const g = parseHostSlot(types, spec.args[i]!);
+        match = slotName(d) === slotName(g);
+      } catch {
+        match = true;
+      }
+    }
+    if (!match) {
+      throw engineError(
+        "invalid_function_definition",
+        `host aggregate ${name}: a hypothetical-set aggregate must have direct arguments matching its aggregated arguments`,
+      );
+    }
+  }
 }
 
 // hasMoving reports a spec declaring any part of a moving implementation.
@@ -839,11 +986,21 @@ function resolveHostAggregate(
   if (volatility !== "immutable" && volatility !== "stable" && volatility !== "volatile") {
     throw refuse(`unknown volatility ${String(volatility)}`);
   }
+  checkOrderedSetShape(types, spec);
   const step = spec.step ?? null;
   const laneStep = spec.laneStep ?? null;
   if ((step === null) === (laneStep === null))
     throw refuse("exactly one of step or laneStep must be given");
   const strict = spec.strict ?? true;
+  const numDirect = spec.orderedSet === true ? (spec.directArgs ?? []).length : 0;
+  const osFinal = spec.orderedSetFinal ?? null;
+  const ordered = (e: HostAggEntry): HostAggEntry => {
+    e.orderedSet = spec.orderedSet === true;
+    e.numDirect = numDirect;
+    e.hypothetical = spec.hypothetical === true;
+    e.osFinal = osFinal;
+    return e;
+  };
   const sig = resolveAggregateSignature(types, spec);
   if (sig !== null) {
     // A polymorphic aggregate: what can be checked before a call binds its types (the initial state
@@ -851,16 +1008,21 @@ function resolveHostAggregate(
     const { gen, genState } = sig;
     if (laneStep !== null) throw refuse("a lane step takes concrete argument types");
     if (hasMoving(spec)) throw refuse("a polymorphic aggregate has no moving implementation");
-    if (spec.final === undefined && aggRuleName(gen.rule!) !== aggRuleName(genState.rule!)) {
+    if (
+      spec.final === undefined &&
+      osFinal === null &&
+      aggRuleName(gen.rule!) !== aggRuleName(genState.rule!)
+    ) {
       throw refuse("without a final function the state type must be the result type");
     }
     if (
       strict &&
       spec.initial === undefined &&
-      (gen.slots!.length === 0 || slotName(gen.slots![0]!) !== aggRuleName(genState.rule!))
+      (gen.slots!.length === numDirect ||
+        slotName(gen.slots![numDirect]!) !== aggRuleName(genState.rule!))
     ) {
       throw refuse(
-        "without an initial state a strict aggregate's first argument type must be the state type",
+        `without an initial state a strict aggregate's first ${aggregatedWord(spec)}argument type must be the state type`,
       );
     }
     if (spec.initial !== undefined && spec.initial.kind === "null") {
@@ -886,10 +1048,10 @@ function resolveHostAggregate(
     e.keepsInputs = spec.keepsInputs ?? false;
     e.gen = gen;
     e.genState = genState;
-    return e;
+    return ordered(e);
   }
   const argTypes: HostSig[] = [];
-  for (const t of spec.args) {
+  for (const t of allArgs(spec)) {
     try {
       argTypes.push(sigType(types, t));
     } catch {
@@ -925,12 +1087,16 @@ function resolveHostAggregate(
     }
   }
   const final = spec.final ?? null;
-  if (final === null && !sigEqual(state, result))
+  if (final === null && osFinal === null && !sigEqual(state, result))
     throw refuse("without a final function the state type must be the result type");
   const hasInitial = spec.initial !== undefined;
-  if (strict && !hasInitial && (argTypes.length === 0 || !sigEqual(argTypes[0]!, state))) {
+  if (
+    strict &&
+    !hasInitial &&
+    (argTypes.length === numDirect || !sigEqual(argTypes[numDirect]!, state))
+  ) {
     throw refuse(
-      "without an initial state a strict aggregate's first argument type must be the state type",
+      `without an initial state a strict aggregate's first ${aggregatedWord(spec)}argument type must be the state type`,
     );
   }
   let initial: Value | null = null;
@@ -1017,7 +1183,7 @@ function resolveHostAggregate(
     m.isMoving = true;
     entry.moving = m;
   }
-  return entry;
+  return ordered(entry);
 }
 
 // FuncKind is the kind of a function name (builtin-registration.md D10): every registration under a
@@ -1065,12 +1231,13 @@ export function builtinFuncKind(name: string): FuncKind {
 // the host registration that took it first (a host aggregate's or a host function's).
 function nameKind(
   name: string,
-  hostAggregateNames: readonly string[],
+  hostAggregates: readonly KindedFunction[],
   hostFunctions: readonly KindedFunction[],
 ): { kind: FuncKind; builtin: boolean } {
   const k = builtinFuncKind(name);
   if (k !== "none") return { kind: k, builtin: true };
-  if (hostAggregateNames.includes(name)) return { kind: "aggregate", builtin: false };
+  const a = hostAggregates.find((g) => g.name === name);
+  if (a !== undefined) return { kind: a.funcKind(), builtin: false };
   const f = hostFunctions.find((g) => g.name === name);
   if (f !== undefined) return { kind: f.funcKind(), builtin: false };
   return { kind: "none", builtin: false };
@@ -1087,10 +1254,10 @@ export function checkNameKind(
   what: string,
   name: string,
   want: FuncKind,
-  hostAggregateNames: readonly string[],
+  hostAggregates: readonly KindedFunction[],
   hostFunctions: readonly KindedFunction[],
 ): void {
-  const { kind, builtin } = nameKind(name, hostAggregateNames, hostFunctions);
+  const { kind, builtin } = nameKind(name, hostAggregates, hostFunctions);
   if (kind === "none" || kind === want) return;
   const origin = builtin ? "a built-in " : "a host ";
   throw engineError(

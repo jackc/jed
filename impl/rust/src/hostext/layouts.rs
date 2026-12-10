@@ -773,8 +773,9 @@ fn component_of(name: &str, args: &[&str]) -> String {
 /// generic-signature functions ([`signature_functions`]), the nine call-notation functions
 /// ([`notation_functions`]) and the five typed functions ([`typed_functions`]) to `b`, then the
 /// kernels, prefix operators, aggregate extras, set functions ([`set_functions`]) and set kernels
-/// ([`set_kernels`]), and last the eleven window functions ([`window_functions`]) and three window
-/// kernels ([`window_kernels`]).
+/// ([`set_kernels`]), the eleven window functions ([`window_functions`]) and three window kernels
+/// ([`window_kernels`]), and last the ordered-set aggregates and their kernel
+/// ([`register_ordered_set`]).
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
         ("ord16", HostIntClass::Int16),
@@ -1212,7 +1213,182 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     for k in window_kernels() {
         b = b.register_kernel(k)?;
     }
-    Ok(b)
+    register_ordered_set(b)
+}
+
+/// Register the ordered-set aggregates (builtin-registration.md §3.4 item 4; extensibility.md
+/// §4.2.11), after [`window_kernels`], in this order, all immutable with their component
+/// identities:
+///
+/// - `sorted_first(ORDER BY anyelement) → anyelement`, strict, no initial state: the first non-NULL
+///   value in the WITHIN GROUP order (its step keeps the state);
+/// - `pct_disc(f64 ORDER BY i64) → i64`, state `i64[]` (initial `{}`), strict, keeps_inputs: the
+///   step appends each value; the final is percentile_disc over the collected values — NULL for
+///   none, 22003 "percentile value p is not between 0 and 1" outside [0, 1], else the value at
+///   max(ceil(p·N), 1) − 1;
+/// - `ordered_join(text ORDER BY text) → text`, state `text[]` (initial `{}`), strict,
+///   keeps_inputs: the values joined by the direct argument, NULL for none;
+/// - `key_pairs(ORDER BY i64, text) → text`, state `text` (initial the empty string), non-strict:
+///   "x:s" per row, joined by ",", a NULL written NULL;
+/// - `hypo_rank(i64 ORDER BY i64) → i64`, hypothetical, state `i64[]` (initial `{}`), strict,
+///   keeps_inputs: 1 + the number of collected values less than the direct argument (rank's
+///   hypothetical row under an ascending order);
+///
+/// then the kernel `sum_mark3(i64, i64, i64) → i64`, immutable, non-strict: $1 + $2 +
+/// coalesce($3, 1000) (NULL when $1 or $2 is NULL; 22003 past i64), a FINALFUNC_EXTRA final for
+/// CREATE AGGREGATE.
+fn register_ordered_set(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
+    let osa = |name: &str,
+               direct: Vec<&str>,
+               aggregated: Vec<&str>,
+               state: &str,
+               result: &str,
+               step: crate::HostAggregateStep| {
+        let all: Vec<&str> = direct.iter().chain(aggregated.iter()).copied().collect();
+        let id = component_of(name, &all);
+        HostAggregate::ordered_set(name, direct, aggregated, state, result, step)
+            .volatility(Volatility::Immutable)
+            .component_id(id)
+    };
+    let elements = |v: &Value| -> Vec<Value> {
+        match v {
+            Value::Array(a) => a.elements.clone(),
+            _ => Vec::new(),
+        }
+    };
+    let append_to = move || -> crate::HostAggregateStep {
+        Box::new(move |_ctx, state, args| {
+            let mut out = elements(state);
+            out.push(args[0].clone());
+            Ok(Value::Array(crate::ArrayVal::one_dim(out)))
+        })
+    };
+    let empty = || Value::Array(crate::ArrayVal::one_dim(Vec::new()));
+    let aggs = vec![
+        osa(
+            "sorted_first",
+            vec![],
+            vec!["anyelement"],
+            "anyelement",
+            "anyelement",
+            Box::new(|_ctx, state, _args| Ok(state.clone())),
+        ),
+        osa(
+            "pct_disc",
+            vec!["f64"],
+            vec!["i64"],
+            "i64[]",
+            "i64",
+            append_to(),
+        )
+        .initial(empty())
+        .keeps_inputs()
+        .ordered_set_final(Box::new(move |_ctx, state, direct| {
+            let p = match direct[0] {
+                Value::Float64(p) => p,
+                _ => 0.0,
+            };
+            if !(0.0..=1.0).contains(&p) {
+                return Err(EngineError::new(
+                    SqlState::NumericValueOutOfRange,
+                    format!("percentile value {p} is not between 0 and 1"),
+                ));
+            }
+            let vals = elements(state);
+            if vals.is_empty() {
+                return Ok(Value::Null);
+            }
+            let i = ((p * vals.len() as f64).ceil() as usize).max(1) - 1;
+            Ok(Value::Int(int_arg(&vals[i])))
+        })),
+        osa(
+            "ordered_join",
+            vec!["text"],
+            vec!["text"],
+            "text[]",
+            "text",
+            append_to(),
+        )
+        .initial(empty())
+        .keeps_inputs()
+        .ordered_set_final(Box::new(move |_ctx, state, direct| {
+            let vals = elements(state);
+            if vals.is_empty() {
+                return Ok(Value::Null);
+            }
+            let parts: Vec<&str> = vals.iter().map(text_of).collect();
+            Ok(Value::Text(parts.join(text_of(&direct[0]))))
+        })),
+        osa(
+            "key_pairs",
+            vec![],
+            vec!["i64", "text"],
+            "text",
+            "text",
+            Box::new(|_ctx, state, args| {
+                let mut s = text_of(state).to_string();
+                let x = match &args[0] {
+                    Value::Null => "NULL".to_string(),
+                    v => int_arg(v).to_string(),
+                };
+                let t = match &args[1] {
+                    Value::Null => "NULL",
+                    v => text_of(v),
+                };
+                if !s.is_empty() {
+                    s.push(',');
+                }
+                Ok(Value::Text(format!("{s}{x}:{t}")))
+            }),
+        )
+        .initial(Value::Text(String::new()))
+        .strict(false),
+        osa(
+            "hypo_rank",
+            vec!["i64"],
+            vec!["i64"],
+            "i64[]",
+            "i64",
+            append_to(),
+        )
+        .initial(empty())
+        .keeps_inputs()
+        .hypothetical()
+        .ordered_set_final(Box::new(move |_ctx, state, direct| {
+            let h = int_arg(&direct[0]);
+            let rank = 1 + elements(state).iter().filter(|v| int_arg(v) < h).count() as i64;
+            Ok(Value::Int(rank))
+        })),
+    ];
+    for a in aggs {
+        b = b.register_aggregate(a)?;
+    }
+    let t = KernelSlot::of_type;
+    b.register_kernel(
+        Kernel::new(
+            format!("{KERNEL_PREFIX}sum_mark3"),
+            vec![t("i64"), t("i64"), t("i64")],
+            t("i64"),
+            Box::new(|_ctx, args| {
+                if matches!(args[0], Value::Null) || matches!(args[1], Value::Null) {
+                    return Ok(Value::Null);
+                }
+                let c = match &args[2] {
+                    Value::Null => 1000,
+                    v => int_arg(v),
+                };
+                int_arg(&args[0])
+                    .checked_add(int_arg(&args[1]))
+                    .and_then(|s| s.checked_add(c))
+                    .map(Value::Int)
+                    .ok_or_else(|| {
+                        EngineError::new(SqlState::NumericValueOutOfRange, "bigint out of range")
+                    })
+            }),
+        )
+        .volatility(Volatility::Immutable)
+        .strict(false),
+    )
 }
 
 /// Register the prefix operators (builtin-registration.md §3.4 item 2), after the kernels, in this

@@ -199,7 +199,7 @@ export function parseHostSlot(types: readonly HostTypeEntry[], name: string): Ho
 // containerType reads an array (T[], any number of [] pairs naming one array type, as in PostgreSQL)
 // of a built-in or host scalar or a built-in range, or a built-in range type; null for a name that is
 // neither. An array of an unknown element type is 42704.
-function containerType(types: readonly HostTypeEntry[], name: string): ResolvedType | null {
+export function containerType(types: readonly HostTypeEntry[], name: string): ResolvedType | null {
   let base = name;
   let array = false;
   while (base.endsWith("[]")) {

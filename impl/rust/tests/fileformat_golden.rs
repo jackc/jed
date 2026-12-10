@@ -2089,6 +2089,7 @@ fn operator_table_db() -> Session {
         "CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10')",
         "CREATE AGGREGATE s0(*) (SFUNC = neg8, STYPE = i64, INITCOND = '1')",
         "CREATE AGGREGATE s3(i64) (SFUNC = add8, STYPE = i64, COMBINEFUNC = add8, MSFUNC = add8, MINVFUNC = sub8, MSTYPE = i64, MFINALFUNC = neg8, MINITCOND = '0')",
+        "CREATE AGGREGATE s4(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, INITCOND = '0', HYPOTHETICAL)",
         "CREATE CAST (json AS i64) WITH FUNCTION json_len(json) AS ASSIGNMENT",
         "CREATE TABLE t (id i32 PRIMARY KEY, n i64)",
         "INSERT INTO t VALUES (1, 2)",
@@ -2112,6 +2113,13 @@ const S0_AGG_ENTRY: &[u8] =
 /// add8, sub8, i64, neg8, minitcond "0", combinefunc add8.
 const S3_AGG_ENTRY: &[u8] = b"\x00\x02s3\x00\x01\x00\x03i64\x00\x04add8\x00\x03i64\x00\x00\x0e\
 \x00\x04add8\x00\x04sub8\x00\x03i64\x00\x04neg8\x00\x00\x00\x010\x00\x04add8";
+/// `s4(i64 ORDER BY i64)`: name, two arguments i64 i64, sfunc add8, stype i64, finalfunc add8,
+/// flags 1|16|32 (initcond, ordered-set, hypothetical), initcond "0", one direct argument.
+const S4_AGG_ENTRY: &[u8] = b"\x00\x02s4\x00\x02\x00\x03i64\x00\x03i64\x00\x04add8\x00\x03i64\x00\x04add8\x31\x00\x00\x00\x010\x00\x01";
+/// `x(i64 ORDER BY i64) (… FINALFUNC = fin, FINALFUNC_EXTRA)`: flags 16|64 (ordered-set,
+/// finalfunc_extra), one direct argument.
+const X_AGG_ENTRY: &[u8] =
+    b"\x00\x01x\x00\x02\x00\x03i64\x00\x03i64\x00\x04add8\x00\x03i64\x00\x03fin\x50\x00\x01";
 /// `json,i64`: source, target, function json_len, context assignment.
 const JSON_CAST_ENTRY: &[u8] = b"\x00\x04json\x00\x03i64\x00\x08json_len\x01";
 
@@ -2159,6 +2167,35 @@ fn definition_entry_bodies() {
         ..Default::default()
     };
     assert_eq!(jed::format::agg_entry_body(&moving), S3_AGG_ENTRY);
+    let hypo = jed::executor::AggDef {
+        name: "s4".into(),
+        args: vec!["i64".into(), "i64".into()],
+        sfunc: "add8".into(),
+        stype: "i64".into(),
+        finalfunc: "add8".into(),
+        initcond: Some("0".into()),
+        ordered_set: true,
+        num_direct: 1,
+        hypothetical: true,
+        ..Default::default()
+    };
+    assert_eq!(jed::format::agg_entry_body(&hypo), S4_AGG_ENTRY);
+    let extra = jed::executor::AggDef {
+        name: "x".into(),
+        args: vec!["i64".into(), "i64".into()],
+        sfunc: "add8".into(),
+        stype: "i64".into(),
+        finalfunc: "fin".into(),
+        ordered_set: true,
+        num_direct: 1,
+        final_extra: true,
+        ..Default::default()
+    };
+    assert_eq!(jed::format::agg_entry_body(&extra), X_AGG_ENTRY);
+    match jed::format::decode_agg_entry("x(i64,i64)", X_AGG_ENTRY) {
+        Ok(back) => assert_eq!(back, extra, "FINALFUNC_EXTRA aggregate entry decodes"),
+        Err(e) => panic!("FINALFUNC_EXTRA aggregate entry: {}", e.message),
+    }
     let cast = jed::executor::CastDef {
         source: "json".into(),
         target: "i64".into(),
@@ -2172,6 +2209,7 @@ fn definition_entry_bodies() {
         S2_AGG_ENTRY,
         S0_AGG_ENTRY,
         S3_AGG_ENTRY,
+        S4_AGG_ENTRY,
         JSON_CAST_ENTRY,
     ] {
         assert!(
@@ -2199,46 +2237,87 @@ fn definition_entry_corruption_is_rejected() {
         refresh_test_page_crc(&mut image, page_start);
         image
     };
-    for (what, entry, patch) in [
-        ("an unknown selectivity class", HASH_OPER_ENTRY, (28, 3)),
+    let cases: Vec<(&str, &[u8], Vec<(usize, u8)>)> = vec![
+        (
+            "an unknown selectivity class",
+            HASH_OPER_ENTRY,
+            vec![(28, 3)],
+        ),
         (
             "an operator key that is not the definition's",
             HASH_OPER_ENTRY,
-            (2, b'@'),
+            vec![(2, b'@')],
         ),
-        ("an operator field past the body", HASH_OPER_ENTRY, (27, 9)),
-        ("an unknown aggregate flag bit", S2_AGG_ENTRY, (28, 3)),
-        ("an aggregate body past its fields", S2_AGG_ENTRY, (28, 0)),
+        (
+            "an operator field past the body",
+            HASH_OPER_ENTRY,
+            vec![(27, 9)],
+        ),
+        ("an unknown aggregate flag bit", S2_AGG_ENTRY, vec![(28, 3)]),
+        (
+            "an aggregate body past its fields",
+            S2_AGG_ENTRY,
+            vec![(28, 0)],
+        ),
         (
             "an aggregate key that is not the definition's",
             S2_AGG_ENTRY,
-            (3, b'3'),
+            vec![(3, b'3')],
         ),
         (
             "an unknown aggregate flag bit (v78)",
             S3_AGG_ENTRY,
-            (24, 0x1e),
+            vec![(24, 0x1e)],
         ),
         (
             "a moving initial condition without a moving implementation",
             S3_AGG_ENTRY,
-            (24, 0x0c),
+            vec![(24, 0x0c)],
         ),
-        ("a moving field past the body", S3_AGG_ENTRY, (26, 0x40)),
-        ("a combine function past the body", S3_AGG_ENTRY, (54, 9)),
+        (
+            "a moving field past the body",
+            S3_AGG_ENTRY,
+            vec![(26, 0x40)],
+        ),
+        (
+            "a combine function past the body",
+            S3_AGG_ENTRY,
+            vec![(54, 9)],
+        ),
         (
             "a star aggregate's key given an argument",
             S0_AGG_ENTRY,
-            (5, 1),
+            vec![(5, 1)],
         ),
-        ("an unknown cast context", JSON_CAST_ENTRY, (21, 3)),
+        ("an unknown cast context", JSON_CAST_ENTRY, vec![(21, 3)]),
         (
             "a cast key that is not the definition's",
             JSON_CAST_ENTRY,
-            (8, b'u'),
+            vec![(8, b'u')],
         ),
-    ] {
-        match Database::from_image(&patched(entry, &[patch]), operator_golden_env()) {
+        (
+            "an unknown aggregate flag bit (v81)",
+            S4_AGG_ENTRY,
+            vec![(33, 0xb1)],
+        ),
+        (
+            "a hypothetical aggregate that is not ordered-set",
+            S4_AGG_ENTRY,
+            vec![(33, 0x21), (39, 0), (40, 0)],
+        ),
+        (
+            "an ordered-set aggregate without an aggregated argument",
+            S4_AGG_ENTRY,
+            vec![(40, 2)],
+        ),
+        (
+            "an ordered-set aggregate's fields past the body",
+            S4_AGG_ENTRY,
+            vec![(33, 0x10)],
+        ),
+    ];
+    for (what, entry, patch) in cases {
+        match Database::from_image(&patched(entry, &patch), operator_golden_env()) {
             Ok(_) => panic!("{what}: must be rejected"),
             Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
         }
@@ -2251,7 +2330,8 @@ fn definition_entry_corruption_is_rejected() {
             &mut db,
             "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), \
              CAST('[1]'::json AS i64), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), \
-             (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t)"
+             (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t), \
+             (SELECT s4(5) WITHIN GROUP (ORDER BY n) FROM t)"
         ),
         vec![vec![
             Value::Int(3),
@@ -2261,7 +2341,8 @@ fn definition_entry_corruption_is_rejected() {
             Value::Int(3),
             Value::Int(-1),
             Value::Int(2),
-            Value::Int(-2)
+            Value::Int(-2),
+            Value::Int(7)
         ]]
     );
 }

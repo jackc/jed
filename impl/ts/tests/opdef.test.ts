@@ -28,6 +28,8 @@ const HASH_OPER: OperDef = {
   negator: "",
   restrict: "opaque",
 };
+// PLAIN is a plain aggregate's ordered-set fields (format v81).
+const PLAIN = { orderedSet: false, numDirect: 0, hypothetical: false, finalExtra: false };
 const S2_AGG: AggDef = {
   name: "s2",
   args: ["i64"],
@@ -41,6 +43,7 @@ const S2_AGG: AggDef = {
   mfinalFunc: "",
   minitCond: null,
   combineFunc: "",
+  ...PLAIN,
 };
 const JSON_CAST: CastDef = {
   source: "json",
@@ -73,6 +76,7 @@ test("definition entry bodies", () => {
     initCond: "1",
     ...none,
     combineFunc: "",
+    ...PLAIN,
   };
   const s3: AggDef = {
     name: "s3",
@@ -87,6 +91,7 @@ test("definition entry bodies", () => {
     mfinalFunc: "neg8",
     minitCond: "0",
     combineFunc: "add8",
+    ...PLAIN,
   };
   const s0Bytes = bytes("\x00\x02s0\x00\x00\x00\x04neg8\x00\x03i64\x00\x00\x01\x00\x00\x00\x011");
   const s3Bytes = bytes(
@@ -97,4 +102,44 @@ test("definition entry bodies", () => {
   assert.deepEqual(aggEntryBody(s3), s3Bytes);
   assert.deepEqual(decodeAggEntry("s0()", s0Bytes), s0);
   assert.deepEqual(decodeAggEntry("s3(i64)", s3Bytes), s3);
+  // s4(i64 ORDER BY i64) … HYPOTHETICAL: flags 1|16|32 (initcond, ordered-set, hypothetical) and one
+  // direct argument; x(i64 ORDER BY i64) … FINALFUNC_EXTRA: flags 16|64 (format v81).
+  const s4: AggDef = {
+    name: "s4",
+    args: ["i64", "i64"],
+    sfunc: "add8",
+    stype: "i64",
+    finalFunc: "add8",
+    initCond: "0",
+    ...none,
+    combineFunc: "",
+    orderedSet: true,
+    numDirect: 1,
+    hypothetical: true,
+    finalExtra: false,
+  };
+  const x: AggDef = {
+    name: "x",
+    args: ["i64", "i64"],
+    sfunc: "add8",
+    stype: "i64",
+    finalFunc: "fin",
+    initCond: null,
+    ...none,
+    combineFunc: "",
+    orderedSet: true,
+    numDirect: 1,
+    hypothetical: false,
+    finalExtra: true,
+  };
+  const s4Bytes = bytes(
+    "\x00\x02s4\x00\x02\x00\x03i64\x00\x03i64\x00\x04add8\x00\x03i64\x00\x04add8\x31\x00\x00\x00\x010\x00\x01",
+  );
+  const xBytes = bytes(
+    "\x00\x01x\x00\x02\x00\x03i64\x00\x03i64\x00\x04add8\x00\x03i64\x00\x03fin\x50\x00\x01",
+  );
+  assert.deepEqual(aggEntryBody(s4), s4Bytes);
+  assert.deepEqual(aggEntryBody(x), xBytes);
+  assert.deepEqual(decodeAggEntry("s4(i64,i64)", s4Bytes), s4);
+  assert.deepEqual(decodeAggEntry("x(i64,i64)", xBytes), x);
 });

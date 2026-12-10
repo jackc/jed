@@ -1537,7 +1537,7 @@ frame undeclared) and `bad_window` — and window kernels `row_number`, `frame_s
 (`types/host_window_jed.test`, `types/create_function_window_jed.test`,
 `resource/query_memory_host_window_jed.test`).
 
-### 4.2.11 Ordered-set and hypothetical-set aggregates ([builtin-registration.md](builtin-registration.md) §3.4 item 4; step 4, built 2026-12-09 in the Go core, Rust and TypeScript following)
+### 4.2.11 Ordered-set and hypothetical-set aggregates ([builtin-registration.md](builtin-registration.md) §3.4 item 4; step 4, built 2026-12-09)
 
 A host aggregate may be an **ordered-set aggregate**, PostgreSQL's `CREATE AGGREGATE name (direct
 ORDER BY aggregated)`: `NewHostOrderedSetAggregate(name, directArgs, aggregatedArgs, state, result,

@@ -67,8 +67,8 @@ mod domain_ddl;
 pub(crate) use access_path::{GinQuery, gin_query_terms, index_store_bound_entries};
 mod aggregate;
 pub(crate) use aggregate::{
-    agg_order_tuple, jsonb_image_node, push_json_agg_elem, push_json_object_agg_pair,
-    sort_agg_order_rows,
+    agg_order_tuple, eval_direct_args, jsonb_image_node, push_json_agg_elem,
+    push_json_object_agg_pair, sort_agg_order_rows,
 };
 mod autoname;
 pub(crate) use autoname::*;

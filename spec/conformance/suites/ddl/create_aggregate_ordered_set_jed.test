@@ -251,6 +251,39 @@ plainx
 i64
 CREATE AGGREGATE plainx(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = nn_sum, FINALFUNC_EXTRA)
 
+# A function an aggregate uses cannot be dropped (2BP01), matched by the signature the aggregate
+# binds it with: an ordered-set step over (stype, aggregated…), an ordered-set final over (stype,
+# direct…), and a FINALFUNC_EXTRA final over (stype, every argument…).
+statement ok
+CREATE FUNCTION osa_step(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement ok
+CREATE FUNCTION osa_fin(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement ok
+CREATE AGGREGATE osa_dep(i64 ORDER BY i64) (SFUNC = osa_step, STYPE = i64, FINALFUNC = osa_fin, INITCOND = '0')
+
+statement error 2BP01
+DROP FUNCTION osa_step
+
+statement error 2BP01
+DROP FUNCTION osa_fin
+
+statement error 2BP01
+DROP FUNCTION sum_mark3
+
+statement error 2BP01
+DROP FUNCTION nn_sum
+
+statement ok
+DROP AGGREGATE osa_dep(i64 ORDER BY i64)
+
+statement ok
+DROP FUNCTION osa_step
+
+statement ok
+DROP FUNCTION osa_fin
+
 # DROP AGGREGATE names the signature with ORDER BY where it was declared, before the first argument,
 # or not at all (the identity is every argument).
 statement ok

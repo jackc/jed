@@ -5,9 +5,10 @@
 //! CREATE OPERATOR symbol ( {FUNCTION | PROCEDURE} = f [, LEFTARG = type] , RIGHTARG = type
 //!     [, COMMUTATOR = symbol] [, NEGATOR = symbol] [, RESTRICT = match | matching | opaque] )
 //! DROP OPERATOR [IF EXISTS] symbol ( {type | NONE} , type ) [, …] [CASCADE | RESTRICT]
-//! CREATE AGGREGATE name ( [argname] type [, …] ) ( SFUNC = f, STYPE = type
-//!     [, FINALFUNC = f] [, INITCOND = 'text'] )
-//! DROP AGGREGATE [IF EXISTS] name ( [argname] type [, …] ) [, …] [CASCADE | RESTRICT]
+//! CREATE AGGREGATE name ( [argname] type [, …] | [direct, …] ORDER BY aggregated, … ) ( SFUNC = f,
+//!     STYPE = type [, FINALFUNC = f] [, FINALFUNC_EXTRA] [, INITCOND = 'text'] [, HYPOTHETICAL] )
+//! DROP AGGREGATE [IF EXISTS] name ( [argname] type [, …] | [direct, …] ORDER BY aggregated, … ) [, …]
+//!     [CASCADE | RESTRICT]
 //! CREATE CAST ( source AS target ) WITH FUNCTION f [ ( type ) ] [AS ASSIGNMENT | AS IMPLICIT]
 //! DROP CAST [IF EXISTS] ( source AS target ) [CASCADE | RESTRICT]
 //! ```
@@ -263,8 +264,105 @@ impl Parser {
         Ok(d)
     }
 
-    /// `CREATE AGGREGATE`. OR REPLACE, the old syntax (BASETYPE), an ordered-set argument list and
-    /// VARIADIC are 0A000; `(*)` declares an aggregate over no arguments.
+    /// An aggregate's argument list after its `(`, up to the `)` (not consumed): `[args] [ORDER BY
+    /// args]`, PostgreSQL's aggr_args. It returns the arguments and, for an ordered-set list, how
+    /// many precede ORDER BY (`None` for a plain list). VARIADIC is 0A000.
+    fn parse_aggregate_args(&mut self) -> Result<(Vec<FuncParamDecl>, Option<usize>)> {
+        // ORDER BY at the list's own depth (a type's own parentheses do not count) splits it. Parse
+        // the direct part over the tokens before it, ended by a `)`, so a type is never read as a
+        // name followed by ORDER.
+        let mut order_at = None;
+        let mut depth = 0i32;
+        let mut i = self.pos;
+        while i + 1 < self.tokens.len() && depth >= 0 {
+            match &self.tokens[i] {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::Word(w)
+                    if depth == 0
+                        && w == "order"
+                        && matches!(&self.tokens[i + 1], Token::Word(b) if b == "by") =>
+                {
+                    order_at = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let Some(order_at) = order_at else {
+            return Ok((self.parse_aggregate_arg_list()?, None));
+        };
+        let mut direct_tokens = self.tokens[..order_at].to_vec();
+        direct_tokens.push(Token::RParen);
+        direct_tokens.push(Token::Eof);
+        let saved = std::mem::replace(&mut self.tokens, direct_tokens);
+        let direct = self.parse_aggregate_arg_list();
+        let at = self.pos;
+        self.tokens = saved;
+        let direct = direct?;
+        if at != order_at {
+            return Err(near(&self.tokens[at].clone()));
+        }
+        self.pos = order_at + 2; // ORDER BY
+        let aggregated = self.parse_aggregate_arg_list()?;
+        if aggregated.is_empty() {
+            return Err(near(&self.peek().clone()));
+        }
+        let nd = direct.len();
+        let mut args = direct;
+        args.extend(aggregated);
+        Ok((args, Some(nd)))
+    }
+
+    /// A comma-separated list of aggregate parameters, empty at a `)` (not consumed). VARIADIC is
+    /// 0A000.
+    fn parse_aggregate_arg_list(&mut self) -> Result<Vec<FuncParamDecl>> {
+        let mut out = Vec::new();
+        if matches!(self.peek(), Token::RParen) {
+            return Ok(out);
+        }
+        loop {
+            let d = self.parse_func_param(false)?;
+            if d.variadic {
+                return Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    "a VARIADIC aggregate is not supported",
+                ));
+            }
+            out.push(d);
+            if !matches!(self.peek(), Token::Comma) {
+                return Ok(out);
+            }
+            self.bump();
+        }
+    }
+
+    /// A Boolean attribute's optional value (PostgreSQL's defGetBoolean): none is true; else
+    /// true/false/on/off or 1/0.
+    fn parse_def_bool(&mut self, name: &str, has: bool) -> Result<bool> {
+        if !has {
+            return Ok(true);
+        }
+        let t = self.peek().clone();
+        self.bump();
+        match &t {
+            Token::Int(n) if *n <= 1 => return Ok(*n == 1),
+            Token::Word(w) | Token::QuotedIdent(w) | Token::Str(w) => {
+                match w.to_ascii_lowercase().as_str() {
+                    "true" | "on" => return Ok(true),
+                    "false" | "off" => return Ok(false),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Err(syntax(format!("{name} requires a Boolean value")))
+    }
+
+    /// `CREATE AGGREGATE`. OR REPLACE, the old syntax (BASETYPE) and VARIADIC are 0A000; `(*)`
+    /// declares an aggregate over no arguments, and `(direct ORDER BY aggregated)` an ordered-set
+    /// aggregate.
     pub(super) fn parse_create_aggregate(&mut self) -> Result<CreateAggregate> {
         let unsupported = |msg: String| EngineError::new(SqlState::FeatureNotSupported, msg);
         self.bump(); // CREATE
@@ -289,6 +387,10 @@ impl Parser {
             mfinalfunc: String::new(),
             minitcond: None,
             combinefunc: String::new(),
+            ordered_set: false,
+            num_direct: 0,
+            hypothetical: false,
+            final_extra: false,
         };
         self.expect(&Token::LParen)?;
         // The old syntax lists attributes where the arguments go: CREATE AGGREGATE name (BASETYPE =
@@ -301,39 +403,11 @@ impl Parser {
         if matches!(self.peek(), Token::Star) {
             self.bump();
             ca.star = true;
-        }
-        // An ordered-set aggregate's argument list has ORDER BY at its own depth (a type's own
-        // parentheses do not count); refuse it before parsing parameters, which would read ORDER
-        // as a name.
-        let mut depth = 0i32;
-        let mut i = self.pos;
-        while i < self.tokens.len() && depth >= 0 {
-            match &self.tokens[i] {
-                Token::LParen => depth += 1,
-                Token::RParen => depth -= 1,
-                Token::Word(w) if depth == 0 && w == "order" => {
-                    return Err(unsupported(
-                        "an ordered-set aggregate is not supported".to_string(),
-                    ));
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        if !matches!(self.peek(), Token::RParen) && !ca.star {
-            loop {
-                let d = self.parse_func_param(false)?;
-                if d.variadic {
-                    return Err(unsupported(
-                        "a VARIADIC aggregate is not supported".to_string(),
-                    ));
-                }
-                ca.args.push(d);
-                if !matches!(self.peek(), Token::Comma) {
-                    break;
-                }
-                self.bump();
-            }
+        } else {
+            let (args, nd) = self.parse_aggregate_args()?;
+            ca.args = args;
+            ca.ordered_set = nd.is_some();
+            ca.num_direct = nd.unwrap_or(0);
         }
         self.expect(&Token::RParen)?;
         self.expect(&Token::LParen)?;
@@ -375,9 +449,17 @@ impl Parser {
                     expect_attr_value(&name, has)?;
                     ca.mstype = Some(self.parse_def_type_name()?);
                 }
+                "hypothetical" | "finalfunc_extra" => {
+                    let v = self.parse_def_bool(&name, has)?;
+                    if name == "hypothetical" {
+                        ca.hypothetical = v;
+                    } else {
+                        ca.final_extra = v;
+                    }
+                }
                 "serialfunc" | "deserialfunc" | "msspace" | "mfinalfunc_extra"
-                | "mfinalfunc_modify" | "sortop" | "parallel" | "hypothetical"
-                | "finalfunc_extra" | "finalfunc_modify" | "sspace" | "basetype" => {
+                | "mfinalfunc_modify" | "sortop" | "parallel" | "finalfunc_modify" | "sspace"
+                | "basetype" => {
                     return Err(unsupported(format!(
                         "CREATE AGGREGATE ... {} is not supported",
                         name.to_ascii_uppercase()
@@ -453,7 +535,11 @@ impl Parser {
                 self.bump();
                 continue;
             }
-            let args = self.parse_func_params(false)?;
+            // name(args), name(direct ORDER BY aggregated) or name(ORDER BY args): the identity is
+            // every argument, in order (PostgreSQL).
+            self.bump(); // (
+            let (args, _) = self.parse_aggregate_args()?;
+            self.expect(&Token::RParen)?;
             d.aggs.push(FuncRef {
                 name,
                 args: Some(args),

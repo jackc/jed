@@ -510,6 +510,11 @@ pub(crate) struct AggSpec {
     /// A host aggregate's resolved call ([`AggPlan::Host`] — extensibility.md §4.2.3); `None` for
     /// every built-in aggregate.
     pub(crate) host: Option<std::sync::Arc<crate::host_aggregate::HostAggCall>>,
+    /// A host ordered-set aggregate's direct arguments (extensibility.md §4.2.11), resolved in the
+    /// grouped context as a percentile fraction is and evaluated once per group at finalize against
+    /// the synthetic row; empty otherwise. Its `WITHIN GROUP` keys are `order`'s keys and its
+    /// aggregated arguments the operand, so it folds as an in-aggregate `ORDER BY` does.
+    pub(crate) direct: Vec<RExpr>,
 }
 
 /// A single `WITHIN GROUP` ordering-key sort spec (aggregates.md §13/§19): direction, NULL
@@ -700,6 +705,9 @@ pub(crate) enum Acc {
         count: i64,
         /// Whether the last fold added its row.
         added: bool,
+        /// A host ordered-set aggregate's direct argument values for this group, evaluated just
+        /// before finalize (`AggSpec::direct`); its final function takes them.
+        direct: Vec<Value>,
     },
     /// An aggregate with an in-aggregate `ORDER BY` (aggregates.md §22): every passing input row's
     /// `[sort key…, argument]` tuple (collated text keys already replaced by their UCA sort key), in

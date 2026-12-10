@@ -190,12 +190,21 @@ impl Snapshot {
             }
         }
         for d in self.aggregates_sorted() {
+            // The signatures the aggregate binds its functions with: an ordered-set step takes only
+            // the aggregated arguments; the final takes the direct ones, or every one with
+            // FINALFUNC_EXTRA.
             let mut step = vec![d.stype.clone()];
-            step.extend(d.args.iter().cloned());
+            step.extend(d.args[d.num_direct..].iter().cloned());
+            let mut fin = vec![d.stype.clone()];
+            if d.final_extra {
+                fin.extend(d.args.iter().cloned());
+            } else if d.ordered_set {
+                fin.extend(d.args[..d.num_direct].iter().cloned());
+            }
             let mut mstep = vec![d.mstype.clone()];
             mstep.extend(d.args.iter().cloned());
             if names(&d.sfunc, &step)
-                || (!d.finalfunc.is_empty() && names(&d.finalfunc, std::slice::from_ref(&d.stype)))
+                || (!d.finalfunc.is_empty() && names(&d.finalfunc, &fin))
                 || (!d.msfunc.is_empty()
                     && (names(&d.msfunc, &mstep)
                         || names(&d.minvfunc, &mstep)
@@ -578,9 +587,16 @@ impl Engine {
 
     fn execute_create_aggregate(&mut self, ca: CreateAggregate) -> Result<()> {
         check_reserved_name("function", &ca.name)?;
-        // One kind per name (D10): a built-in or preloaded name of another kind, or a function.
+        // One kind per name (D10): a built-in or preloaded name of another kind, a function, or an
+        // aggregate of the other kind (an ordered-set one beside a plain one, or the reverse —
+        // PostgreSQL lets both overload a name).
+        let kind = if ca.ordered_set {
+            FuncKind::OrderedSet
+        } else {
+            FuncKind::Aggregate
+        };
         if let Some(k) = builtin_func_kind(&ca.name)
-            && k != FuncKind::Aggregate
+            && k != kind
         {
             return Err(EngineError::new(
                 SqlState::DuplicateFunction,
@@ -598,7 +614,45 @@ impl Engine {
                 format!("aggregate {}: a function has this name", ca.name),
             ));
         }
+        let other_kind = |k: FuncKind| {
+            EngineError::new(
+                SqlState::DuplicateFunction,
+                format!("aggregate {}: an {} has this name", ca.name, k.describe()),
+            )
+        };
+        if let Some(a) = reg
+            .aggregates
+            .iter()
+            .find(|a| a.name == ca.name && a.kind() != kind)
+        {
+            return Err(other_kind(a.kind()));
+        }
+        if let Some(a) = self
+            .read_snap()
+            .aggregates_sorted()
+            .into_iter()
+            .find(|a| a.name == ca.name && a.ordered_set != ca.ordered_set)
+        {
+            return Err(other_kind(a.kind()));
+        }
         let invalid = |msg: &str| EngineError::new(SqlState::InvalidFunctionDefinition, msg);
+        if ca.hypothetical && !ca.ordered_set {
+            return Err(invalid("only ordered-set aggregates can be hypothetical"));
+        }
+        if ca.ordered_set
+            && (ca.mstype.is_some()
+                || !ca.msfunc.is_empty()
+                || !ca.minvfunc.is_empty()
+                || !ca.mfinalfunc.is_empty()
+                || ca.minitcond.is_some())
+        {
+            // PostgreSQL records and never uses one (an ordered-set aggregate is never a window
+            // function).
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                "an ordered-set aggregate's moving-aggregate implementation is not supported",
+            ));
+        }
         let Some(stype) = &ca.stype else {
             return Err(invalid("aggregate stype must be specified"));
         };
@@ -652,12 +706,29 @@ impl Engine {
             mfinalfunc: ca.mfinalfunc.clone(),
             minitcond: ca.minitcond.clone(),
             combinefunc: ca.combinefunc.clone(),
+            ordered_set: ca.ordered_set,
+            num_direct: ca.num_direct,
+            hypothetical: ca.hypothetical,
+            final_extra: ca.final_extra,
         };
         let mut args = Vec::with_capacity(ca.args.len());
         for a in &ca.args {
             let t = snap.declared_agg_type(a)?;
             d.args.push(t.sp.clone());
             args.push(t);
+        }
+        let nd = d.num_direct;
+        if ca.hypothetical {
+            // The hypothetical row: the last direct arguments, one per aggregated argument, of its
+            // types (PostgreSQL's AggregateCreate).
+            let nagg = args.len() - nd;
+            let matches =
+                nd >= nagg && (0..nagg).all(|i| same_def_type(&args[nd - nagg + i], &args[nd + i]));
+            if !matches {
+                return Err(invalid(
+                    "a hypothetical-set aggregate must have direct arguments matching its aggregated arguments",
+                ));
+            }
         }
         let state = snap.declared_agg_type(stype)?;
         d.stype = state.sp.clone();
@@ -689,10 +760,11 @@ impl Engine {
                 "a polymorphic aggregate has no moving-aggregate implementation",
             ));
         }
-        // A transition function over (st, args…): it must return st and be usable.
+        // A transition function over (st, args…) — an ordered-set aggregate's aggregated arguments
+        // only: it must return st and be usable.
         let transition = |name: &str, st: &DefType, what: &str| -> Result<usize> {
             let mut step_args = vec![st.clone()];
-            step_args.extend(args.iter().cloned());
+            step_args.extend(args[nd..].iter().cloned());
             let Some(f) = snap.def_function(reg, name, &step_args) else {
                 return Err(EngineError::new(
                     SqlState::UndefinedFunction,
@@ -717,12 +789,16 @@ impl Engine {
             }
             Ok(f)
         };
-        // A strict transition without an initial state adopts the first argument as the state, so
-        // the state must be of its type (PostgreSQL's 42P13).
+        // A strict transition without an initial state adopts the first (aggregated) argument as
+        // the state, so the state must be of its type (PostgreSQL's 42P13). PostgreSQL checks the
+        // first argument of all, a direct one for an ordered-set aggregate; jed checks that one and
+        // the first aggregated one, which is the value adopted.
         let omitted = |f: usize, st: &DefType, init: &Option<String>| -> Result<()> {
             if reg.function(f).strict
                 && init.is_none()
-                && args.first().is_none_or(|a0| !same_def_type(a0, st))
+                && (args.len() == nd
+                    || !same_def_type(&args[0], st)
+                    || !same_def_type(&args[nd], st))
             {
                 return Err(invalid(
                     "must not omit initial value when transition function is strict and transition type is not compatible with input type",
@@ -735,11 +811,15 @@ impl Engine {
         // The plain implementation's result: the final function's, or the state.
         let (mut result, mut result_sp) = (state.rt().clone(), state.sp.clone());
         if !ca.finalfunc.is_empty() {
-            let Some(ff) = snap.def_function(reg, &ca.finalfunc, std::slice::from_ref(&state))
-            else {
+            let final_args = d.final_args(&state, &args);
+            let Some(ff) = snap.def_function(reg, &ca.finalfunc, &final_args) else {
                 return Err(EngineError::new(
                     SqlState::UndefinedFunction,
-                    format!("function {}({}) does not exist", ca.finalfunc, state.sp),
+                    format!(
+                        "function {}({}) does not exist",
+                        ca.finalfunc,
+                        def_types_display(&final_args)
+                    ),
                 ));
             };
             if let Some(why) = agg_function_usable(reg.function(ff)) {
@@ -749,6 +829,12 @@ impl Engine {
                         "function {} cannot be an aggregate's final function: {why}",
                         ca.finalfunc
                     ),
+                ));
+            }
+            if ca.final_extra && reg.function(ff).strict {
+                // The extra arguments are NULLs, which a strict function would never see.
+                return Err(invalid(
+                    "final function with extra arguments must not be declared STRICT",
                 ));
             }
             (result, result_sp) = snap.function_result_sp(reg, reg.function(ff));

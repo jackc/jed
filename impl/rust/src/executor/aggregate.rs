@@ -60,6 +60,14 @@ impl Acc {
         }
     }
 
+    /// Give a host ordered-set aggregate's accumulator its group's direct argument values, which
+    /// its final function takes (extensibility.md §4.2.11); any other accumulator has none.
+    pub(crate) fn set_host_direct(&mut self, values: Vec<Value>) {
+        if let Acc::Host { direct, .. } = self {
+            *direct = values;
+        }
+    }
+
     /// [`Acc::new`] with a text MIN/MAX's comparison collation (spec/design/collation.md §1), a
     /// JSON aggregate's operand type(s) + session zone ([`JsonAggConv`]), and a host aggregate's
     /// call (whose fresh state it takes — extensibility.md §4.2.3); every other plan ignores them.
@@ -81,6 +89,7 @@ impl Acc {
                 started,
                 count: 0,
                 added: false,
+                direct: Vec::new(),
             };
         }
         let mut acc = Acc::new(
@@ -499,6 +508,7 @@ impl Acc {
                 started,
                 count,
                 added,
+                ..
             } => {
                 *added = call.fold(cur, started, value, m, sess)?;
                 if *added {
@@ -649,7 +659,9 @@ impl Acc {
         sess: Option<AggSession<'_>>,
     ) -> Result<Value> {
         match self {
-            Acc::Host { call, cur, .. } => call.finalize(cur, Some(meter), sess),
+            Acc::Host {
+                call, cur, direct, ..
+            } => call.finalize(cur, direct, Some(meter), sess),
             Acc::OrderedSet {
                 kind,
                 desc,
@@ -683,7 +695,9 @@ impl Acc {
         sess: Option<AggSession<'_>>,
     ) -> Result<Value> {
         Ok(match self {
-            Acc::Host { call, cur, .. } => call.finalize(cur, meter, sess)?,
+            Acc::Host {
+                call, cur, direct, ..
+            } => call.finalize(cur, direct, meter, sess)?,
             Acc::CountStar(n) | Acc::Count(n) | Acc::RegrCount(n) => Value::Int(n),
             Acc::SumInt { sum, seen } => {
                 if seen {
@@ -870,6 +884,20 @@ pub(crate) fn agg_order_tuple(
     }
     tuple.push(value);
     Ok(tuple)
+}
+
+/// Evaluate a host ordered-set aggregate's direct arguments (`AggSpec::direct`) against a group's
+/// synthetic row, unmetered as a percentile fraction is (aggregates.md §17).
+pub(crate) fn eval_direct_args(
+    direct: &[RExpr],
+    srow: &[Value],
+    env: &EvalEnv,
+    m: &mut Meter,
+) -> Result<Vec<Value>> {
+    direct
+        .iter()
+        .map(|e| e.eval_unmetered(srow, env, m))
+        .collect()
 }
 
 /// Stable-sort an ordered aggregate's buffered `[key…, value]` tuples by its `ORDER BY` (each key's

@@ -655,6 +655,8 @@ import { charCount, isOperatorSymbol, lex, operatorToken } from "./lexer.ts";
 import {
   type AggDef,
   aggArgList,
+  aggFinalArgs,
+  aggKind,
   aggCreateStatement,
   aggDisplay,
   aggFunctionUsable,
@@ -6930,6 +6932,12 @@ export class Engine {
           local[UNIT_OPERATOR_EVAL]!,
           saturatingEstimateMultiply(estimatorOperatorNodes(agg.osaFrac ?? null), rows),
         );
+        if (agg.direct !== undefined) {
+          local[UNIT_OPERATOR_EVAL] = saturatingEstimateAdd(
+            local[UNIT_OPERATOR_EVAL]!,
+            saturatingEstimateMultiply(this.estimateSumExprNodes(agg.direct), rows),
+          );
+        }
       }
       local[UNIT_AGGREGATE_ACCUMULATE] = saturatingEstimateMultiply(
         inputRows,
@@ -6954,6 +6962,8 @@ export class Engine {
         if (agg.order != null)
           this.addExpressionListSubqueries(plan.root, agg.order.keys, inputRows, ctx);
         this.addExpressionSubqueries(plan.root, agg.osaFrac ?? null, groupRows, ctx);
+        if (agg.direct !== undefined)
+          this.addExpressionListSubqueries(plan.root, agg.direct, groupRows, ctx);
       }
       this.addExpressionSubqueries(plan.root, sp.having, groupRows, ctx);
       plan.nodes[0] = plan.root;
@@ -15150,9 +15160,12 @@ export class Engine {
 
   private executeCreateAggregate(ca: CreateAggregate): void {
     checkReservedName("function", ca.name);
-    // One kind per name (D10): a built-in or preloaded name of another kind, or a function.
+    // One kind per name (D10): a built-in or preloaded name of another kind, a function, or an
+    // aggregate of the other kind (an ordered-set one beside a plain one, or the reverse —
+    // PostgreSQL lets both overload a name).
+    const want: FuncKind = ca.orderedSet ? "orderedSet" : "aggregate";
     const kind = builtinFuncKind(ca.name);
-    if (kind !== "none" && kind !== "aggregate") {
+    if (kind !== "none" && kind !== want) {
       throw engineError(
         "duplicate_function",
         `aggregate ${ca.name}: a built-in ${describeFuncKind(kind)} has this name`,
@@ -15161,6 +15174,43 @@ export class Engine {
     const reg = this.hostRegistry();
     if (reg !== null && reg.entries().some((f) => f.name === ca.name)) {
       throw engineError("duplicate_function", `aggregate ${ca.name}: a function has this name`);
+    }
+    for (const a of reg?.aggregates ?? []) {
+      if (a.name === ca.name && a.funcKind() !== want) {
+        throw engineError(
+          "duplicate_function",
+          `aggregate ${ca.name}: an ${describeFuncKind(a.funcKind())} has this name`,
+        );
+      }
+    }
+    for (const a of this.readSnap().aggregates.values()) {
+      if (a.name === ca.name && a.orderedSet !== ca.orderedSet) {
+        throw engineError(
+          "duplicate_function",
+          `aggregate ${ca.name}: an ${describeFuncKind(aggKind(a))} has this name`,
+        );
+      }
+    }
+    if (ca.hypothetical && !ca.orderedSet) {
+      throw engineError(
+        "invalid_function_definition",
+        "only ordered-set aggregates can be hypothetical",
+      );
+    }
+    if (
+      ca.orderedSet &&
+      (ca.mstype !== null ||
+        ca.msfunc !== "" ||
+        ca.minvfunc !== "" ||
+        ca.mfinalFunc !== "" ||
+        ca.minitCond !== null)
+    ) {
+      // PostgreSQL records and never uses one (an ordered-set aggregate is never a window
+      // function).
+      throw engineError(
+        "feature_not_supported",
+        "an ordered-set aggregate's moving-aggregate implementation is not supported",
+      );
     }
     if (ca.sType === null) {
       throw engineError("invalid_function_definition", "aggregate stype must be specified");
@@ -15216,7 +15266,26 @@ export class Engine {
       mfinalFunc: ca.mfinalFunc,
       minitCond: ca.minitCond,
       combineFunc: ca.combineFunc,
+      orderedSet: ca.orderedSet,
+      numDirect: ca.numDirect,
+      hypothetical: ca.hypothetical,
+      finalExtra: ca.finalExtra,
     };
+    if (ca.hypothetical) {
+      // The hypothetical row: the last direct arguments, one per aggregated argument, of its types
+      // (PostgreSQL's AggregateCreate).
+      const nagg = args.length - d.numDirect;
+      let match = d.numDirect >= nagg;
+      for (let i = 0; match && i < nagg; i++) {
+        match = sameDefType(args[d.numDirect - nagg + i]!, args[d.numDirect + i]!);
+      }
+      if (!match) {
+        throw engineError(
+          "invalid_function_definition",
+          "a hypothetical-set aggregate must have direct arguments matching its aggregated arguments",
+        );
+      }
+    }
     const state = declaredAggType(snap, ca.sType);
     d.stype = state.sp;
     // A polymorphic state or result needs an argument that determines it (PostgreSQL's
@@ -15240,9 +15309,10 @@ export class Engine {
         "a polymorphic aggregate has no moving-aggregate implementation",
       );
     }
-    // transition looks a transition function up over (st, args…): it must return st and be usable.
+    // transition looks a transition function up over (st, args…) — an ordered-set aggregate's
+    // aggregated arguments only: it must return st and be usable.
     const transition = (name: string, st: DefType, what: string): HostFuncEntry => {
-      const stepArgs = [st, ...args];
+      const stepArgs = [st, ...args.slice(d.numDirect)];
       const f = defFunction(reg, name, stepArgs);
       if (f === null) {
         throw engineError(
@@ -15266,10 +15336,18 @@ export class Engine {
       }
       return fn;
     };
-    // A strict transition without an initial state adopts the first argument as the state, so the
-    // state must be of its type (PostgreSQL's 42P13).
+    // A strict transition without an initial state adopts the first (aggregated) argument as the
+    // state, so the state must be of its type (PostgreSQL's 42P13). PostgreSQL checks the first
+    // argument of all, a direct one for an ordered-set aggregate; jed checks that one and the first
+    // aggregated one, which is the value adopted.
     const omitted = (fn: HostFuncEntry, st: DefType, init: string | null): void => {
-      if (fn.strict && init === null && (args.length === 0 || !sameDefType(args[0]!, st))) {
+      if (
+        fn.strict &&
+        init === null &&
+        (args.length === d.numDirect ||
+          !sameDefType(args[0]!, st) ||
+          !sameDefType(args[d.numDirect]!, st))
+      ) {
         throw engineError(
           "invalid_function_definition",
           "must not omit initial value when transition function is strict and transition type is not compatible with input type",
@@ -15282,11 +15360,12 @@ export class Engine {
     let result = state.b.rt;
     let resultSp = state.sp;
     if (ca.finalFunc !== "") {
-      const ff = defFunction(reg, ca.finalFunc, [state]);
+      const finalArgs = aggFinalArgs(d, state, args);
+      const ff = defFunction(reg, ca.finalFunc, finalArgs);
       if (ff === null) {
         throw engineError(
           "undefined_function",
-          `function ${ca.finalFunc}(${state.sp}) does not exist`,
+          `function ${ca.finalFunc}(${defTypesDisplay(finalArgs)}) does not exist`,
         );
       }
       const ffn = reg!.functionAt(ff);
@@ -15295,6 +15374,13 @@ export class Engine {
         throw engineError(
           "feature_not_supported",
           `function ${ca.finalFunc} cannot be an aggregate's final function: ${why}`,
+        );
+      }
+      if (ca.finalExtra && ffn.strict) {
+        // The extra arguments are NULLs, which a strict function would never see.
+        throw engineError(
+          "invalid_function_definition",
+          "final function with extra arguments must not be declared STRICT",
         );
       }
       ({ rt: result, sp: resultSp } = functionResultNamed(snap, ffn));
@@ -35532,6 +35618,11 @@ export class Engine {
                 meter.guard();
                 g.charge += foldAccCharged(inner, v, meter);
               }
+              // A host ordered-set aggregate's direct arguments, evaluated per group against the
+              // synthetic row like a percentile fraction (unmetered).
+              if (spec.direct !== undefined) {
+                inner.direct = yield* evalDirectArgsSteps(spec.direct, srow, env, meter);
+              }
               srow.push(finalizeAcc(inner, meter));
               continue;
             }
@@ -35989,6 +36080,8 @@ export class Engine {
         s.order.keys = yield* this.foldUncorrelatedInRExprsSteps(s.order.keys, bound, ctes, cost);
       if (s.osaFrac != null)
         s.osaFrac = yield* this.foldUncorrelatedInRExprSteps(s.osaFrac, bound, ctes, cost);
+      if (s.direct !== undefined)
+        s.direct = yield* this.foldUncorrelatedInRExprsSteps(s.direct, bound, ctes, cost);
       if (s.hypo != null) {
         s.hypo.args = yield* this.foldUncorrelatedInRExprsSteps(s.hypo.args, bound, ctes, cost);
         s.hypo.keys = yield* this.foldUncorrelatedInRExprsSteps(s.hypo.keys, bound, ctes, cost);
@@ -45873,6 +45966,7 @@ export function queryPlanReferencesOuter(plan: QueryPlan, depth: number): boolea
     if (s.operand !== null && rexprReferencesOuter(s.operand, depth)) return true;
     if (s.filter != null && rexprReferencesOuter(s.filter, depth)) return true;
     if (s.osaFrac != null && rexprReferencesOuter(s.osaFrac, depth)) return true;
+    if (s.direct !== undefined && s.direct.some((e) => rexprReferencesOuter(e, depth))) return true;
     if (s.order != null && s.order.keys.some((k) => rexprReferencesOuter(k, depth))) return true;
     if (s.hypo != null) {
       for (const e of s.hypo.args) if (rexprReferencesOuter(e, depth)) return true;
@@ -46060,6 +46154,7 @@ function computeRelMasks(plan: SelectPlan): boolean[][] {
       // and folds as NULL — a memory-vs-disk divergence (count(*) FILTER, rank() WITHIN GROUP).
       if (s.filter !== undefined && s.filter !== null) collectTouched(s.filter, 0, touched);
       if (s.osaFrac !== undefined && s.osaFrac !== null) collectTouched(s.osaFrac, 0, touched);
+      if (s.direct !== undefined) for (const e of s.direct) collectTouched(e, 0, touched);
       if (s.hypo !== undefined && s.hypo !== null) {
         for (const k of s.hypo.keys) collectTouched(k, 0, touched);
         for (const a of s.hypo.args) collectTouched(a, 0, touched);
@@ -46184,6 +46279,7 @@ function markNestedReads(plan: SelectPlan, key: boolean[]): void {
     walk(s.operand);
     walk(s.filter);
     walk(s.osaFrac);
+    if (s.direct !== undefined) for (const e of s.direct) walk(e);
     if (s.order != null) for (const k of s.order.keys) walk(k);
     if (s.hypo != null) {
       for (const e of s.hypo.args) walk(e);
@@ -47006,6 +47102,7 @@ export function collectTouchedPlan(plan: QueryPlan, depth: number, touched: bool
       if (s.operand !== null) collectTouched(s.operand, depth, touched);
       if (s.filter != null) collectTouched(s.filter, depth, touched);
       if (s.osaFrac != null) collectTouched(s.osaFrac, depth, touched);
+      if (s.direct !== undefined) for (const e of s.direct) collectTouched(e, depth, touched);
       if (s.order != null) for (const k of s.order.keys) collectTouched(k, depth, touched);
       if (s.hypo != null) {
         for (const e of s.hypo.args) collectTouched(e, depth, touched);
@@ -50900,6 +50997,11 @@ export type AggSpec = {
   // A host aggregate's registered entry (plan "hostAgg" — extensibility.md §4.2.3), in the
   // environment's frozen registry; undefined for every built-in aggregate.
   host?: HostAggEntry;
+  // direct is a host ordered-set aggregate's direct arguments (extensibility.md §4.2.11), resolved
+  // in the grouped context as a percentile fraction is (osaFrac) and evaluated once per group at
+  // finalize against the synthetic row; undefined otherwise. Its WITHIN GROUP keys are order's keys
+  // and its aggregated arguments the operand, so it folds as an in-aggregate ORDER BY does.
+  direct?: RExpr[];
 };
 
 // AggOrder is an in-aggregate ORDER BY (aggregates.md §22): keys are the sort-key expressions
@@ -51205,6 +51307,9 @@ export type Acc = {
   // transValueCount); hostAdded reports whether the last fold added its row.
   hostCount?: number;
   hostAdded?: boolean;
+  // direct is a host ordered-set aggregate's direct argument values for this group, evaluated just
+  // before finalize (AggSpec.direct); its final function takes them.
+  direct?: Value[];
 };
 
 // bindHostSession binds a host aggregate's accumulator to the session and statement its context
@@ -52053,7 +52158,13 @@ export function finalizeAcc(a: Acc, meter: Meter | null = null): Value {
     case "hostAgg":
       // NULL for a NULL state (no row passed and no initial state, or a step returned NULL);
       // otherwise final(state), or the state (extensibility.md §4.2.3).
-      return a.host!.finalize(a.cur, meter, a.hostExec ?? null, a.hostRng ?? null);
+      return a.host!.finalize(
+        a.cur,
+        meter,
+        a.hostExec ?? null,
+        a.hostRng ?? null,
+        a.direct ?? null,
+      );
     case "covarPop":
     case "regrR2":
     case "regrIntercept":
@@ -52477,6 +52588,19 @@ function* hypoKeyTupleSteps(hp: HypoParams, row: Row, env: EvalEnv, meter: Meter
     tuple.push(kv);
   }
   return tuple;
+}
+
+// evalDirectArgsSteps evaluates a host ordered-set aggregate's direct arguments (AggSpec.direct)
+// against a group's synthetic row, unmetered as a percentile fraction is (aggregates.md §17).
+export function* evalDirectArgsSteps(
+  direct: RExpr[],
+  srow: Row,
+  env: EvalEnv,
+  meter: Meter,
+): Steps<Value[]> {
+  const out: Value[] = [];
+  for (const e of direct) out.push(yield* evalUnmeteredSteps(e, srow, env, meter));
+  return out;
 }
 
 // sortAggOrderRows stable-sorts an ordered aggregate's buffered [key…, value] tuples by its ORDER BY
@@ -53837,7 +53961,13 @@ export function resolveAggregate(
 // built-in); no match is 42883.
 function resolveHostAggregateCall(
   scope: Scope,
-  e: { name: string; args: Expr[]; distinct: boolean; star?: boolean },
+  e: {
+    name: string;
+    args: Expr[];
+    distinct: boolean;
+    star?: boolean;
+    withinGroup?: OrderKey[] | null;
+  },
   sub: AggCtx,
   params: ParamTypes,
   rargsIn: RExpr[] | null,
@@ -53878,6 +54008,8 @@ function resolveHostAggregateCall(
   const genOf = (id: number): HostFuncEntry | null => reg.aggregateAt(id).gen;
   let call: GenericCall | null = null;
   let id = hostExactSigMatch(sigOf, ids, tys);
+  // A generic entry (a container state or result) binds through the coercion pass.
+  if (id !== null && reg.aggregateAt(id).gen !== null) id = null;
   if (id === null) {
     // A database aggregate over a database type, an array or a range matches its arguments' types
     // exactly (builtin-registration.md D12b).
@@ -53938,6 +54070,20 @@ function resolveHostAggregateCall(
   // The call's own entry: a generic aggregate's types as the call bound them, and the call's types
   // and input collation for its context (HostContext.argType, collation).
   let h = reg.aggregateAt(id);
+  // PostgreSQL's checks once the undivided argument list has chosen an aggregate (parse_func.c).
+  const withinGroup = e.withinGroup !== undefined && e.withinGroup !== null;
+  if (h.orderedSet && !withinGroup) {
+    throw engineError(
+      "wrong_object_type",
+      `WITHIN GROUP is required for ordered-set aggregate ${name}`,
+    );
+  }
+  if (!h.orderedSet && withinGroup) {
+    throw engineError(
+      "wrong_object_type",
+      `${name} is not an ordered-set aggregate, so it cannot have WITHIN GROUP`,
+    );
+  }
   if (h.gen !== null) {
     if (call === null) throw noAggOverload(name);
     h = h.bindCall(reg, call.ctys, call.result);
@@ -53960,6 +54106,139 @@ function resolveHostAggregateCall(
   const operand: RExpr | null =
     rargs.length === 0 ? null : rargs.length > 1 ? { kind: "row", fields: rargs } : rargs[0]!;
   return { operand, args: rargs, type: h.resultType(), entry: h };
+}
+
+// resolveHostOrderedSet resolves a call of a host ordered-set aggregate, or a WITHIN GROUP call of
+// a host aggregate's name (extensibility.md §4.2.11), by PostgreSQL's rules (parse_func.c): the
+// call resolves on its direct arguments followed by its WITHIN GROUP keys, as one argument list,
+// against the aggregates of the name; the chosen one decides the rest. An ordered-set aggregate
+// called without WITHIN GROUP is 42809, and a plain one called with it is 42809 (a list that
+// matches nothing is 42883 either way); a direct-argument count other than the declaration's is
+// 42883; OVER is 0A000; DISTINCT is 42601. The direct arguments resolve in the grouped context —
+// evaluated once per group, so a non-grouped column in one is 42803 and so is an aggregate — and
+// the keys per input row; the call folds as an in-aggregate ORDER BY does, its order keys and
+// operand both the aggregated arguments as the call converted them, sorted by each key's
+// direction, NULL placement and collation.
+export function resolveHostOrderedSet(
+  scope: Scope,
+  fc: {
+    name: string;
+    args: Expr[];
+    distinct: boolean;
+    star?: boolean;
+    filter?: Expr | null;
+    withinGroup?: OrderKey[] | null;
+    over?: unknown;
+    overName?: string | null;
+  },
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const name = fc.name;
+  const sub: AggCtx = { collecting: false, groupKeys: [], specs: [] };
+  if (fc.withinGroup === undefined || fc.withinGroup === null) {
+    // An ordered-set aggregate's name without WITHIN GROUP: 42809 when the arguments match one
+    // (resolveHostAggregateCall), else 42883.
+    resolveHostAggregateCall(scope, fc, sub, params, null, null);
+    throw engineError(
+      "wrong_object_type",
+      `WITHIN GROUP is required for ordered-set aggregate ${name}`,
+    );
+  }
+  if (fc.distinct) throw engineError("syntax_error", "cannot use DISTINCT with WITHIN GROUP");
+  const nd = fc.star === true ? 0 : fc.args.length; // name(*) WITHIN GROUP (…): no direct argument
+  const args: Expr[] = [];
+  const rargs: RExpr[] = [];
+  const tys: ResolvedType[] = [];
+  const reg = hostRegistryOf(scope);
+  // A direct argument's ungrouped column (42803), reported once the call resolves.
+  let grouped: unknown = null;
+  for (const a of fc.args.slice(0, nd)) {
+    // A direct argument is evaluated once per group, before the fold: an aggregate or a window
+    // function inside one is 42803 (PostgreSQL), and it resolves in the grouped context.
+    if (exprHasAggregate(a, reg)) {
+      throw engineError("grouping_error", "aggregate function calls cannot be nested");
+    }
+    if (exprHasWindow(a)) {
+      throw engineError(
+        "grouping_error",
+        "aggregate function calls cannot contain window function calls",
+      );
+    }
+    let r: { node: RExpr; type: ResolvedType };
+    try {
+      r = resolveArg(scope, a, null, ag, params);
+    } catch (err) {
+      if (!(err instanceof EngineError) || err.state !== "grouping_error" || grouped !== null) {
+        throw err;
+      }
+      // An ungrouped column: PostgreSQL resolves the call first and reports this after (42883,
+      // 42809 and 0A000 take precedence), so type it per row for now.
+      grouped = err;
+      r = resolveArg(scope, a, null, sub, params);
+    }
+    args.push(a);
+    rargs.push(r.node);
+    tys.push(r.type);
+  }
+  const sorts: KeySort[] = [];
+  for (const key of fc.withinGroup) {
+    if (key.expr !== null && key.expr !== undefined && exprHasWindow(key.expr)) {
+      throw engineError(
+        "grouping_error",
+        "aggregate function calls cannot contain window function calls",
+      );
+    }
+    const k = resolveAggSortKey(scope, key, params);
+    args.push(aggSortKeyExpr(key));
+    rargs.push(k.node);
+    tys.push(k.type);
+    sorts.push(k.sort);
+  }
+  const call = { name, args, distinct: false, star: false, withinGroup: fc.withinGroup };
+  const h = resolveHostAggregateCall(scope, call, sub, params, rargs, tys);
+  const host = h.entry;
+  if (host.numDirect !== nd) {
+    // PostgreSQL's check after resolving the undivided list: the division must be the declared one.
+    throw noAggOverload(name);
+  }
+  if ((fc.over !== undefined && fc.over !== null) || (fc.overName ?? null) !== null) {
+    throw engineError(
+      "feature_not_supported",
+      `OVER is not supported for ordered-set aggregate ${name}`,
+    );
+  }
+  if (!ag.collecting) {
+    throw engineError("grouping_error", "aggregate functions are not allowed here");
+  }
+  if (grouped !== null) throw grouped;
+  const aggregated = h.args.slice(nd);
+  const order: AggOrder = { keys: aggregated, sorts };
+  const aggTypes = host.argResolved().slice(nd);
+  for (let i = 0; i < aggTypes.length; i++) {
+    const t = aggTypes[i]!;
+    if (!rtEquatable(t)) {
+      throw engineError(
+        "undefined_function",
+        "could not identify an ordering operator for type " + rtName(t),
+      ).hinted(NO_ORDERING_OPERATOR);
+    }
+    if (!rtCollatable(t)) sorts[i] = { ...sorts[i]!, collation: null };
+  }
+  const operand: RExpr =
+    aggregated.length > 1 ? { kind: "row", fields: aggregated } : aggregated[0]!;
+  const filter = resolveAggFilter(scope, fc.filter ?? null, params);
+  const slot = ag.groupKeys.length + ag.specs.length;
+  ag.specs.push({
+    plan: "hostAgg",
+    operand,
+    distinct: false,
+    filter,
+    order,
+    host,
+    direct: h.args.slice(0, nd),
+  });
+  return { node: { kind: "column", index: slot }, type: h.type };
 }
 
 // rejectJsonDistinct: DISTINCT de-duplicates an aggregate's argument by equality, and json has none
@@ -55710,7 +55989,7 @@ function convertedAggOverload(
 }
 
 // isUndefinedFunction reports a 42883: no overload of a name matches the arguments.
-function isUndefinedFunction(err: unknown): boolean {
+export function isUndefinedFunction(err: unknown): boolean {
   return err instanceof EngineError && err.state === "undefined_function";
 }
 
@@ -58944,6 +59223,11 @@ function* finalizeBlockingCollectionSteps(
         const value = row[row.length - 1]!;
         if (!foldBlockingCollection(inner, spec, value, "", folded, unique, meter))
           foldAcc(inner, value, meter);
+      }
+      // A host ordered-set aggregate's direct arguments, evaluated per group against the synthetic
+      // row like a percentile fraction (unmetered), after the fold as in memory.
+      if (spec.direct !== undefined) {
+        inner.direct = yield* evalDirectArgsSteps(spec.direct, synthetic, env, meter);
       }
       return yield* finalizeBlockingCollectionSteps(
         inner,

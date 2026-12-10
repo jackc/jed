@@ -264,7 +264,11 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // v80: window function definitions — the function entry's returns byte takes 3, RETURNS type
 // WINDOW (the result field non-empty); no other byte changes (spec/fileformat/format.md v80;
 // builtin-registration.md §3.4 item 5).
-pub(crate) const FORMAT_VERSION: u16 = 80;
+// v81: ordered-set aggregate definitions — an aggregate entry's (group 13) flags byte gains bit4
+// ordered_set (a u16 direct_count follows, after every other part), bit5 hypothetical (needs bit4)
+// and bit6 finalfunc_extra; no other byte changes (spec/fileformat/format.md v81;
+// builtin-registration.md §3.4 item 4).
+pub(crate) const FORMAT_VERSION: u16 = 81;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -10946,7 +10950,19 @@ const AGG_HAS_INITCOND: u8 = 1 << 0;
 const AGG_HAS_MOVING: u8 = 1 << 1;
 const AGG_HAS_MINITCOND: u8 = 1 << 2;
 const AGG_HAS_COMBINE: u8 = 1 << 3;
-const AGG_FLAGS_KNOWN: u8 = AGG_HAS_INITCOND | AGG_HAS_MOVING | AGG_HAS_MINITCOND | AGG_HAS_COMBINE;
+/// An ordered-set aggregate: a u16 direct_count follows, last (v81).
+const AGG_ORDERED_SET: u8 = 1 << 4;
+/// HYPOTHETICAL (needs `AGG_ORDERED_SET`, v81).
+const AGG_HYPOTHETICAL: u8 = 1 << 5;
+/// FINALFUNC_EXTRA (v81).
+const AGG_FINAL_EXTRA: u8 = 1 << 6;
+const AGG_FLAGS_KNOWN: u8 = AGG_HAS_INITCOND
+    | AGG_HAS_MOVING
+    | AGG_HAS_MINITCOND
+    | AGG_HAS_COMBINE
+    | AGG_ORDERED_SET
+    | AGG_HYPOTHETICAL
+    | AGG_FINAL_EXTRA;
 
 /// An operator entry's body (format.md *Operator entry*, v77): the symbol, the left operand type
 /// (empty for a prefix operator), the right operand type, the function's name, the commutator and
@@ -10968,13 +10984,14 @@ pub(crate) fn oper_entry_body(d: &crate::executor::OperDef) -> Vec<u8> {
     out
 }
 
-/// An aggregate entry's body (format.md *Aggregate entry*, v77–v78): the name, the argument count
-/// (0 for name(*)) and types, the transition function's name, the state type, the final function's
-/// name (empty for none), a flags byte (bit0 has_initcond, bit1 has_moving, bit2 has_minitcond, bit3
-/// has_combinefunc) and, in this order, each part its bit announces: the initial condition's text
-/// (u32 length); the moving transition, inverse transition, moving state type and moving final
-/// function (empty for none); the moving initial condition's text (u32 length); the combine
-/// function's name.
+/// An aggregate entry's body (format.md *Aggregate entry*, v77–v78, v81): the name, the argument
+/// count (0 for name(*)) and types, the transition function's name, the state type, the final
+/// function's name (empty for none), a flags byte (bit0 has_initcond, bit1 has_moving, bit2
+/// has_minitcond, bit3 has_combinefunc, bit4 ordered_set, bit5 hypothetical, bit6 finalfunc_extra)
+/// and, in this order, each part its bit announces: the initial condition's text (u32 length); the
+/// moving transition, inverse transition, moving state type and moving final function (empty for
+/// none); the moving initial condition's text (u32 length); the combine function's name; an
+/// ordered-set aggregate's direct argument count (u16).
 pub(crate) fn agg_entry_body(d: &crate::executor::AggDef) -> Vec<u8> {
     let mut out = Vec::new();
     push_string(&mut out, &d.name);
@@ -10998,6 +11015,15 @@ pub(crate) fn agg_entry_body(d: &crate::executor::AggDef) -> Vec<u8> {
     if !d.combinefunc.is_empty() {
         flags |= AGG_HAS_COMBINE;
     }
+    if d.ordered_set {
+        flags |= AGG_ORDERED_SET;
+    }
+    if d.hypothetical {
+        flags |= AGG_HYPOTHETICAL;
+    }
+    if d.final_extra {
+        flags |= AGG_FINAL_EXTRA;
+    }
     out.push(flags);
     if let Some(ic) = &d.initcond {
         out.extend_from_slice(&(ic.len() as u32).to_be_bytes());
@@ -11014,6 +11040,9 @@ pub(crate) fn agg_entry_body(d: &crate::executor::AggDef) -> Vec<u8> {
     }
     if !d.combinefunc.is_empty() {
         push_string(&mut out, &d.combinefunc);
+    }
+    if d.ordered_set {
+        out.extend_from_slice(&(d.num_direct as u16).to_be_bytes());
     }
     out
 }
@@ -11131,6 +11160,10 @@ pub(crate) fn decode_agg_entry(key: &str, body: &[u8]) -> Result<crate::executor
         mfinalfunc: String::new(),
         minitcond: None,
         combinefunc: String::new(),
+        ordered_set: false,
+        num_direct: 0,
+        hypothetical: flags & AGG_HYPOTHETICAL != 0,
+        final_extra: flags & AGG_FINAL_EXTRA != 0,
     };
     if flags & AGG_HAS_MOVING != 0 {
         d.msfunc = read_string(body, &mut pos)?;
@@ -11154,6 +11187,32 @@ pub(crate) fn decode_agg_entry(key: &str, body: &[u8]) -> Result<crate::executor
         d.combinefunc = read_string(body, &mut pos)?;
         if d.combinefunc.is_empty() {
             return Err(corrupt("an aggregate entry has an empty combine function"));
+        }
+    }
+    if flags & AGG_ORDERED_SET != 0 {
+        d.ordered_set = true;
+        d.num_direct = usize::from(read_u16(body, &mut pos)?);
+        if d.num_direct >= d.args.len() {
+            return Err(corrupt(
+                "an ordered-set aggregate entry has no aggregated argument",
+            ));
+        }
+        if flags & AGG_HAS_MOVING != 0 {
+            return Err(corrupt(
+                "an ordered-set aggregate entry has a moving implementation",
+            ));
+        }
+    }
+    if d.hypothetical {
+        let nd = d.num_direct;
+        let nagg = d.args.len() - nd;
+        let ok = d.ordered_set
+            && nd >= nagg
+            && (0..nagg).all(|i| d.args[nd - nagg + i] == d.args[nd + i]);
+        if !ok {
+            return Err(corrupt(
+                "a hypothetical-set aggregate entry's direct arguments do not match its aggregated arguments",
+            ));
         }
     }
     if d.name.is_empty() || d.sfunc.is_empty() || d.stype.is_empty() {

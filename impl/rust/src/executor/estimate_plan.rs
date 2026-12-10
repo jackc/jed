@@ -1313,6 +1313,10 @@ impl Engine {
                     local[UNIT_OPERATOR_EVAL],
                     sat_mul(estimator_operator_nodes(fraction), rows),
                 );
+                local[UNIT_OPERATOR_EVAL] = sat_add(
+                    local[UNIT_OPERATOR_EVAL],
+                    sat_mul(sum_expr_nodes(&agg.direct), rows),
+                );
             }
             local[UNIT_AGGREGATE_ACCUMULATE] = sat_mul(input_rows, sp.agg_specs.len() as i64);
             if let Some(having) = &sp.having {
@@ -1360,6 +1364,7 @@ impl Engine {
                     group_rows,
                     ctx,
                 );
+                self.add_expression_list_subqueries(&mut plan.root, &agg.direct, group_rows, ctx);
             }
             self.add_expression_subqueries(&mut plan.root, sp.having.as_ref(), group_rows, ctx);
             plan.nodes[0] = plan.root.clone();

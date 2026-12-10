@@ -396,7 +396,7 @@ export class EnvironmentBuilder {
       this.contents.functions,
       this.contents.hosts.types,
       spec,
-      this.contents.aggregates.map((a) => a.name),
+      this.contents.aggregates,
     );
     this.contents.functions = [...this.contents.functions, entry];
     return this;

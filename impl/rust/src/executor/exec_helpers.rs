@@ -1165,6 +1165,7 @@ pub(crate) fn select_plan_references_outer(sp: &SelectPlan, depth: usize) -> boo
                     .as_ref()
                     .and_then(|o| o.frac.as_ref())
                     .is_some_and(|f| rexpr_references_outer(f, depth))
+                || s.direct.iter().any(|e| rexpr_references_outer(e, depth))
                 || s.hypo.as_ref().is_some_and(|h| {
                     h.args
                         .iter()

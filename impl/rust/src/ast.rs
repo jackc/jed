@@ -704,6 +704,13 @@ pub struct CreateAggregate {
     pub mfinalfunc: String,
     pub minitcond: Option<String>,
     pub combinefunc: String,
+    /// An ordered-set aggregate's argument list, `name(direct ORDER BY aggregated)`: `args`' first
+    /// `num_direct` entries are its direct arguments. `hypothetical` is HYPOTHETICAL, `final_extra`
+    /// FINALFUNC_EXTRA (the final function also takes the aggregated arguments, as NULLs).
+    pub ordered_set: bool,
+    pub num_direct: usize,
+    pub hypothetical: bool,
+    pub final_extra: bool,
 }
 
 /// `DROP AGGREGATE [IF EXISTS] name ( type, … ) [, …] [CASCADE | RESTRICT]`.

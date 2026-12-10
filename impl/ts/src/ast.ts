@@ -1016,6 +1016,13 @@ export type CreateAggregate = {
   mfinalFunc: string;
   minitCond: string | null;
   combineFunc: string;
+  // orderedSet is an ordered-set aggregate's argument list, name(direct ORDER BY aggregated): args'
+  // first numDirect entries are its direct arguments. hypothetical is HYPOTHETICAL, finalExtra
+  // FINALFUNC_EXTRA (the final function also takes the aggregated arguments, as NULLs).
+  orderedSet: boolean;
+  numDirect: number;
+  hypothetical: boolean;
+  finalExtra: boolean;
 };
 
 // DropAggregate is `DROP AGGREGATE [IF EXISTS] name ( type [, …] ) [, …] [CASCADE | RESTRICT]`.

@@ -93,6 +93,9 @@ fn mark_nested_reads(plan: &SelectPlan, key: &mut [bool]) {
         if let Some(f) = s.osa.as_ref().and_then(|o| o.frac.as_ref()) {
             collect_nested_reads(f, key);
         }
+        for e in &s.direct {
+            collect_nested_reads(e, key);
+        }
         if let Some(order) = &s.order {
             for k in &order.keys {
                 collect_nested_reads(k, key);
@@ -1445,6 +1448,17 @@ impl Engine {
                                     meter.checkpoint()?;
                                     inner.fold_charged_in(v, meter, &mut charge, sess)?;
                                 }
+                                // A host ordered-set aggregate's direct arguments, evaluated per
+                                // group against the synthetic row like a percentile fraction
+                                // (unmetered).
+                                if !spec.direct.is_empty() {
+                                    inner.set_host_direct(eval_direct_args(
+                                        &spec.direct,
+                                        &srow,
+                                        &env,
+                                        meter,
+                                    )?);
+                                }
                                 inner.finalize_in(Some(&mut *meter), sess)?
                             } else {
                                 acc.finalize_metered_in(meter, sess)?
@@ -1889,6 +1903,9 @@ impl Engine {
             }
             if let Some(frac) = s.osa.as_mut().and_then(|o| o.frac.as_mut()) {
                 self.fold_uncorrelated_in_rexpr(frac, bound, ctes, cost)?;
+            }
+            for e in &mut s.direct {
+                self.fold_uncorrelated_in_rexpr(e, bound, ctes, cost)?;
             }
             if let Some(hypo) = &mut s.hypo {
                 for e in hypo.args.iter_mut().chain(hypo.keys.iter_mut()) {

@@ -1319,6 +1319,10 @@ function operatorTableDB(): Engine {
     db,
     "CREATE AGGREGATE s3(i64) (SFUNC = add8, STYPE = i64, COMBINEFUNC = add8, MSFUNC = add8, MINVFUNC = sub8, MSTYPE = i64, MFINALFUNC = neg8, MINITCOND = '0')",
   );
+  run(
+    db,
+    "CREATE AGGREGATE s4(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, INITCOND = '0', HYPOTHETICAL)",
+  );
   run(db, "CREATE CAST (json AS i64) WITH FUNCTION json_len(json) AS ASSIGNMENT");
   run(db, "CREATE TABLE t (id i32 PRIMARY KEY, n i64)");
   run(db, "INSERT INTO t VALUES (1, 2)");
@@ -2664,12 +2668,26 @@ const S3_AGG_ENTRY = Uint8Array.from(
       "\x00\x04add8\x00\x04sub8\x00\x03i64\x00\x04neg8\x00\x00\x00\x010\x00\x04add8",
   ),
 );
+// s4(i64 ORDER BY i64): name, two arguments i64 i64, sfunc add8, stype i64, finalfunc add8, flags
+// 1|16|32 (initcond, ordered-set, hypothetical), initcond "0", one direct argument (format v81).
+const S4_AGG_ENTRY = Uint8Array.from(
+  ascii(
+    "\x00\x02s4\x00\x02\x00\x03i64\x00\x03i64\x00\x04add8\x00\x03i64\x00\x04add8\x31\x00\x00\x00\x010\x00\x01",
+  ),
+);
 // json,i64: source, target, function json_len, context assignment.
 const JSON_CAST_ENTRY = Uint8Array.from(ascii("\x00\x04json\x00\x03i64\x00\x08json_len\x01"));
 
 test("definition entries are in operator_table.jed", () => {
   const image = fixture("operator_table.jed");
-  for (const e of [HASH_OPER_ENTRY, S2_AGG_ENTRY, S0_AGG_ENTRY, S3_AGG_ENTRY, JSON_CAST_ENTRY]) {
+  for (const e of [
+    HASH_OPER_ENTRY,
+    S2_AGG_ENTRY,
+    S0_AGG_ENTRY,
+    S3_AGG_ENTRY,
+    S4_AGG_ENTRY,
+    JSON_CAST_ENTRY,
+  ]) {
     findBytes(image, e);
   }
 });
@@ -2699,6 +2717,18 @@ test("definition entry corruption is rejected", () => {
     ["a moving field past the body", S3_AGG_ENTRY, [[26, 0x40]]],
     ["a combine function past the body", S3_AGG_ENTRY, [[54, 9]]],
     ["a star aggregate's key given an argument", S0_AGG_ENTRY, [[5, 1]]],
+    ["an unknown aggregate flag bit (v81)", S4_AGG_ENTRY, [[33, 0xb1]]],
+    [
+      "a hypothetical aggregate that is not ordered-set",
+      S4_AGG_ENTRY,
+      [
+        [33, 0x21],
+        [39, 0],
+        [40, 0],
+      ],
+    ],
+    ["an ordered-set aggregate without an aggregated argument", S4_AGG_ENTRY, [[40, 2]]],
+    ["an ordered-set aggregate's fields past the body", S4_AGG_ENTRY, [[33, 0x10]]],
     ["an unknown cast context", JSON_CAST_ENTRY, [[21, 3]]],
     ["a cast key that is not the definition's", JSON_CAST_ENTRY, [[8, 0x75]]],
   ];
@@ -2712,9 +2742,9 @@ test("definition entry corruption is rejected", () => {
   const e = loadEngine(patchedDefinitionImage(HASH_OPER_ENTRY, []), OPERATOR_ENV);
   const got = rows(
     e,
-    "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), CAST('[1]'::json AS i64), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t)",
+    "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), CAST('[1]'::json AS i64), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t), (SELECT s4(5) WITHIN GROUP (ORDER BY n) FROM t)",
   ).map((r) => r.map(render).join("|"));
-  assert.deepEqual(got, ["3|-3|2|-12|3|-1|2|-2"]);
+  assert.deepEqual(got, ["3|-3|2|-12|3|-1|2|-2|7"]);
 });
 
 // A file opens in an environment without a definition's function: the definition stays in the

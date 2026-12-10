@@ -1064,6 +1064,11 @@ impl Engine {
                         }),
                     )?;
                 }
+                // A host ordered-set aggregate's direct arguments, evaluated per group against the
+                // synthetic row like a percentile fraction (unmetered), after the fold as in memory.
+                if !spec.direct.is_empty() {
+                    inner.set_host_direct(eval_direct_args(&spec.direct, srow, env, meter)?);
+                }
                 // The sorted run, the key map, and the refolded collection all stay resident until the
                 // plan's own finalize below completes (memory.md §6.6).
                 self.finalize_spilled_acc(inner, spec, srow, &folded, 0, env, meter)

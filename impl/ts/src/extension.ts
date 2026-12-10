@@ -38,6 +38,7 @@ import {
   checkNameKind,
   type FuncKind,
   type HostAggEntry,
+  type KindedFunction,
 } from "./host_aggregate.ts";
 import {
   type HostColumn,
@@ -836,7 +837,7 @@ export function newHostFunction(
   existing: readonly HostFuncEntry[],
   types: readonly HostTypeEntry[],
   spec: HostFunctionSpec,
-  aggregateNames: readonly string[] = [],
+  aggregates: readonly KindedFunction[] = [],
 ): HostFuncEntry {
   const name = spec.name; // exact — host-API names are verbatim (grammar.md §3)
   const cost = spec.cost ?? 1n;
@@ -905,7 +906,7 @@ export function newHostFunction(
   // One kind per name (builtin-registration.md D10): no host function under a built-in or host
   // name of another kind — an aggregate's, a window function's, a set-returning function's or a
   // scalar function's.
-  checkNameKind("host function", name, kind, aggregateNames, existing);
+  checkNameKind("host function", name, kind, aggregates, existing);
   for (const g of existing)
     if (g.name === name && sameSignature(g, { slots: sig.slots, argTypes }))
       throw engineError(
@@ -1016,6 +1017,13 @@ export class HostFunctions {
   // gate beside the built-in aggregate names (isAggregateCall).
   isAggregate(name: string): boolean {
     return this.aggregates.some((a) => a.name === name);
+  }
+
+  // isOrderedSetAggregate reports whether name is a host ordered-set aggregate's (one kind per name,
+  // D10, so every overload of it is one).
+  isOrderedSetAggregate(name: string): boolean {
+    const a = this.aggregates.find((g) => g.name === name);
+    return a?.orderedSet === true;
   }
 
   // aggregateOverloads lists the ids of every host aggregate with this name and arity, in

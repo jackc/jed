@@ -5,11 +5,10 @@
 > and adds steps D12a and D12b after 3c; D12a (the kernel registry, `CREATE` / `DROP` / `ALTER
 > FUNCTION … LANGUAGE internal`, format v76) and D12b (`CREATE` / `DROP OPERATOR`, `AGGREGATE` and
 > `CAST`, format v77) are built (2026-12-09); step 4's §3.4 items 2 and 3 (prefix operators;
-> aggregate extras, format v78) and items 1 and 5 (host set-returning functions and `RETURNS
+> aggregate extras, format v78), items 1 and 5 (host set-returning functions and `RETURNS
 > SETOF` / `RETURNS TABLE` definitions, format v79; host window functions and `WINDOW`
-> definitions, format v80) are built (2026-12-09); item 4 (ordered-set and hypothetical-set
-> aggregates and ordered-set `CREATE AGGREGATE`, format v81) is built in the Go core (2026-12-09),
-> Rust and TypeScript following.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> definitions, format v80) and item 4 (ordered-set and hypothetical-set aggregates and
+> ordered-set `CREATE AGGREGATE`, format v81) are built (2026-12-09).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -478,7 +477,7 @@ so.
    `types/host_set_returning_jed.test`, `types/create_function_set_jed.test`; capability
    `host.set_returning`.
 2. **Prefix operators** (unary `-`, PostgreSQL's `~inet`). With item 8 a prefix operator may be any
-   symbol. S–M. *Built (step 4, Go; [extensibility.md §4.2.2](extensibility.md)):*
+   symbol. S–M. *Built (step 4; [extensibility.md §4.2.2](extensibility.md)):*
    `NewHostPrefixOperator(symbol, function, operand)` registers through `RegisterOperator` under
    `-` or any symbol that lexes as an operator and parses in prefix position (`0A000` for `+`, `*`,
    `<` and the other infix-only symbols); the function takes exactly the operand (`42883`). The
@@ -493,7 +492,7 @@ so.
    `host.prefix_operators`) and `ddl/create_operator_jed.test`.
 3. **Aggregate extras**: non-strict transition, the `count(*)` form, polymorphic arguments and
    results, collation-aware comparison, an inverse transition for sliding frames, a merge step, and
-   a declared "keeps its inputs" for query-memory charging. M. *Built (step 4, Go, format v78;
+   a declared "keeps its inputs" for query-memory charging. M. *Built (step 4, format v78;
    [extensibility.md §4.2.3](extensibility.md)):* `WithStrict(false)` (PostgreSQL's non-strict
    fold: the step sees `NULL` arguments and a `NULL` state, the final a `NULL` state, `DISTINCT`
    keeps one `NULL`); an aggregate of no argument types is called `name(*)` (`name()` is `42809`,
@@ -549,8 +548,9 @@ so.
      operation on window queries (8.10 → 8.42 MB/op, `BenchmarkWindowSlidingBuiltinCount`). Moving
      the host-only fields behind one pointer would recover it.
 4. **Ordered-set and hypothetical-set aggregates** (`WITHIN GROUP`, direct arguments). L. *Built
-   (step 4, Go, format v81; [extensibility.md §4.2.11](extensibility.md)):*
-   `NewHostOrderedSetAggregate(name, direct, aggregated, state, result, step)` with
+   (step 4, format v81; [extensibility.md §4.2.11](extensibility.md)):*
+   `NewHostOrderedSetAggregate(name, direct, aggregated, state, result, step)` (Rust
+   `HostAggregate::ordered_set`, TypeScript `orderedSet: true` with `directArgs`) with
    `WithOrderedSetFinal` and `Hypothetical`, and ordered-set `CREATE AGGREGATE name (direct ORDER BY
    aggregated)` with `FINALFUNC_EXTRA` and `HYPOTHETICAL`. The kernel sees the sorted input as a
    state fed in order: each group's rows are sorted by the `WITHIN GROUP` keys and folded through
@@ -573,7 +573,7 @@ so.
    `ddl/create_aggregate_ordered_set_jed.test`, `resource/query_memory_host_ordered_set_jed.test`
    and `resource/query_memory_host_ordered_set_spill_jed.test`.
 5. **Window functions**: a partition, peer-group and frame accessor, the `frame_sensitive` and
-   `requires_order` flags. L. *Built (step 4, Go, format v80; [extensibility.md
+   `requires_order` flags. L. *Built (step 4, format v80; [extensibility.md
    §4.2.10](extensibility.md)):* `NewHostWindowFunction` and named `NewWindowKernel`s, whose kernel
    is called once per partition row with a `HostWindow` accessor modelled on PostgreSQL's
    `WindowObject` (partition row count, current position, argument values at partition- or
@@ -1319,8 +1319,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    Item 5, window functions, is **built** (2026-12-09): host window functions, named window kernels and `CREATE FUNCTION … WINDOW`
    definitions (format v80), as §3.4 item 5 describes; corpus `types/host_window_jed.test`,
    `types/create_function_window_jed.test` and `resource/query_memory_host_window_jed.test`.
-   Item 4, ordered-set and hypothetical-set aggregates, is **built in the Go core** (2026-12-09;
-   Rust and TypeScript following): host ordered-set aggregates and ordered-set `CREATE AGGREGATE`
+   Item 4, ordered-set and hypothetical-set aggregates, is **built** (2026-12-09): host ordered-set aggregates and ordered-set `CREATE AGGREGATE`
    (format v81), as §3.4 item 4 describes; corpus `query/host_ordered_set_jed.test`,
    `ddl/create_aggregate_ordered_set_jed.test` and the two `resource/query_memory_host_ordered_set*`
    files.
@@ -1366,3 +1365,12 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    types to survive resolution. *Resolved 2026-12-09 by D12:* a SQL definition names the database
    type, and the kernel declares the shape it needs, checked at `CREATE` and on every `ALTER` of
    the type (built as D12a; a table's row type is one such type).
+7. Whether a host hypothetical-set aggregate should see its **hypothetical row in sorted
+   position** and the `WITHIN GROUP` sort direction (§3.4 item 4). As built, `HYPOTHETICAL` is
+   PostgreSQL's declaration check only and the hypothetical row reaches the final as direct
+   arguments, so a kernel computing a rank compares it against the sorted rows itself and must
+   assume an ascending order (`layouts`' `hypo_rank` does). Results match PostgreSQL's for the
+   built-in shapes. The options, each keeping memory bounded: the engine inserts the row into the
+   sorted input and marks it on the context; a streaming accessor over the sorted group in the
+   final; or the direct arguments made visible to the step. The direction would be a context
+   read in each. Raised by the step 4 item 4 build (2026-12-09); not blocking.

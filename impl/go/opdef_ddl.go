@@ -1068,7 +1068,16 @@ func (s *snapshot) definitionsUsing(f *funcDef) defSet {
 		}
 	}
 	for _, d := range s.aggregatesSorted() {
-		if names(d.SFunc, append([]string{d.SType}, d.Args...)) || (d.FinalFunc != "" && names(d.FinalFunc, []string{d.SType})) ||
+		// The signatures the aggregate binds its functions with: an ordered-set step takes only the
+		// aggregated arguments, and the final takes finalArgs (the direct ones, or every one with
+		// FINALFUNC_EXTRA).
+		final := []string{d.SType}
+		if d.FinalExtra {
+			final = append(final, d.Args...)
+		} else if d.OrderedSet {
+			final = append(final, d.Args[:d.NumDirect]...)
+		}
+		if names(d.SFunc, append([]string{d.SType}, d.Args[d.NumDirect:]...)) || (d.FinalFunc != "" && names(d.FinalFunc, final)) ||
 			(d.MSFunc != "" && (names(d.MSFunc, append([]string{d.MSType}, d.Args...)) || names(d.MInvFunc, append([]string{d.MSType}, d.Args...)) ||
 				(d.MFinalFunc != "" && names(d.MFinalFunc, []string{d.MSType})))) ||
 			(d.CombineFunc != "" && names(d.CombineFunc, []string{d.SType, d.SType})) {

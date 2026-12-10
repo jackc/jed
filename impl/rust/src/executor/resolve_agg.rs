@@ -397,6 +397,9 @@ pub(crate) fn collect_touched_plan(plan: &QueryPlan, depth: usize, touched: &mut
                 if let Some(f) = s.osa.as_ref().and_then(|o| o.frac.as_ref()) {
                     collect_touched(f, depth, touched);
                 }
+                for e in &s.direct {
+                    collect_touched(e, depth, touched);
+                }
                 if let Some(h) = &s.hypo {
                     for e in h.args.iter().chain(h.keys.iter()) {
                         collect_touched(e, depth, touched);
@@ -2294,6 +2297,7 @@ pub(crate) fn resolve_aggregate(
                     collation: None,
                     json_tys: vec![kt.clone(), vt.clone()],
                     host: None,
+                    direct: Vec::new(),
                 });
                 Ok((RExpr::Column(slot), result))
             }
@@ -2314,6 +2318,7 @@ pub(crate) fn resolve_aggregate(
                     collation: None,
                     json_tys: vec![kt.clone(), vt.clone()],
                     host: None,
+                    direct: Vec::new(),
                 });
                 Ok((RExpr::Column(slot), result))
             }
@@ -2389,6 +2394,7 @@ pub(crate) fn resolve_aggregate(
                             collation: None,
                             json_tys: Vec::new(),
                             host,
+                            direct: Vec::new(),
                         },
                         result,
                     );
@@ -2461,6 +2467,7 @@ pub(crate) fn resolve_aggregate(
                             collation: None,
                             json_tys: Vec::new(),
                             host: Some(call),
+                            direct: Vec::new(),
                         },
                         result,
                     );
@@ -2517,6 +2524,7 @@ pub(crate) fn resolve_aggregate(
             collation,
             json_tys,
             host,
+            direct: Vec::new(),
         },
         result,
     )
@@ -2630,12 +2638,45 @@ pub(crate) fn host_aggregate_over(
     ResolvedType,
     std::sync::Arc<crate::host_aggregate::HostAggCall>,
 )> {
+    let (mut nodes, result, call) =
+        host_aggregate_bind(scope, name, args, distinct, false, sub, params, rargs, tys)?;
+    let operand = match nodes.len() {
+        0 => None,
+        1 => nodes.pop(),
+        _ => Some(RExpr::Row(nodes)),
+    };
+    Ok((operand, result, call))
+}
+
+/// [`host_aggregate_over`] returning the argument nodes as the call converted them, for a call with
+/// (`within_group`) or without a `WITHIN GROUP` clause: PostgreSQL's checks once the undivided
+/// argument list has chosen an aggregate (parse_func.c) — an ordered-set aggregate without `WITHIN
+/// GROUP` is 42809, a plain one with it 42809.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn host_aggregate_bind(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    distinct: bool,
+    within_group: bool,
+    sub: &mut AggCtx,
+    params: &mut ParamTypes,
+    rargs: &mut Vec<RExpr>,
+    tys: &[ResolvedType],
+) -> Result<(
+    Vec<RExpr>,
+    ResolvedType,
+    std::sync::Arc<crate::host_aggregate::HostAggCall>,
+)> {
     let reg = host_registry(scope);
     let ids = reg.aggregate_overloads(name, rargs.len());
     let sig_of = |id: usize| reg.aggregate(id).arg_types.as_slice();
     let gen_of = |id: usize| reg.aggregate(id).gen_sig.as_ref();
     let mut call: Option<GenericCall> = None;
     let mut id = host_exact_sig_match(&sig_of, &ids, tys);
+    if id.is_some_and(|i| reg.aggregate(i).gen_sig.is_some()) {
+        id = None; // a generic entry (a container state or result) binds through the coercion pass
+    }
     if id.is_none() {
         // A database aggregate over a database type, an array or a range matches its arguments'
         // types exactly (builtin-registration.md D12b).
@@ -2671,6 +2712,18 @@ pub(crate) fn host_aggregate_over(
     // The call's own entry: a generic aggregate's types as the call bound them, and the call's
     // types and input collation for its context (HostContext::arg_type, collation).
     let h = reg.aggregate(id);
+    if h.ordered_set && !within_group {
+        return Err(EngineError::new(
+            SqlState::WrongObjectType,
+            format!("WITHIN GROUP is required for ordered-set aggregate {name}"),
+        ));
+    }
+    if !h.ordered_set && within_group {
+        return Err(EngineError::new(
+            SqlState::WrongObjectType,
+            format!("{name} is not an ordered-set aggregate, so it cannot have WITHIN GROUP"),
+        ));
+    }
     if h.gen_sig.is_some() && call.is_none() {
         return Err(no_agg_overload(name));
     }
@@ -2701,13 +2754,303 @@ pub(crate) fn host_aggregate_over(
     // The host code runs per row: a discarded lane attempt cannot take it back (cost.md §6.1).
     params.attempt_unsafe = true;
     let result = hcall.result_rt.clone();
-    let mut rargs = std::mem::take(rargs);
-    let operand = match rargs.len() {
-        0 => None,
-        1 => rargs.pop(),
-        _ => Some(RExpr::Row(rargs)),
+    Ok((std::mem::take(rargs), result, hcall))
+}
+
+/// A built-in ordered-set aggregate's call (`mode`, `percentile_*` with `WITHIN GROUP`), or, when no
+/// built-in overload takes it, the host ordered-set aggregates of the name (extensibility.md
+/// §4.2.11). Kept out of the resolver's recursive path (its frame stays small).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_ordered_set_or_host(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    keys: &[OrderKey],
+    star: bool,
+    distinct: bool,
+    filter: Option<&Expr>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let res = resolve_ordered_set_aggregate(scope, name, args, keys, distinct, filter, agg, params);
+    if let Err(err) = &res
+        && is_undefined_function(err)
+        && host_registry(scope).is_ordered_set_aggregate(name)
+    {
+        // No built-in overload: the host ordered-set aggregates of the built-in name.
+        return resolve_host_ordered_set(
+            scope,
+            name,
+            args,
+            star,
+            distinct,
+            filter,
+            Some(keys),
+            false,
+            agg,
+            params,
+        );
+    }
+    res
+}
+
+/// A host ordered-set aggregate's name, or `WITHIN GROUP` on a host aggregate's name
+/// ([`resolve_host_ordered_set`]); `None` for any other call. Kept out of the resolver's recursive
+/// path (its frame stays small).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn route_host_ordered_set(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    star: bool,
+    distinct: bool,
+    filter: Option<&Expr>,
+    within_group: Option<&[OrderKey]>,
+    has_over: bool,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Option<Result<(RExpr, ResolvedType)>> {
+    let reg = host_registry(scope);
+    if !reg.is_ordered_set_aggregate(name) && !(within_group.is_some() && reg.is_aggregate(name)) {
+        return None;
+    }
+    Some(resolve_host_ordered_set(
+        scope,
+        name,
+        args,
+        star,
+        distinct,
+        filter,
+        within_group,
+        has_over,
+        agg,
+        params,
+    ))
+}
+
+/// A host ordered-set call's argument list resolved: the direct arguments (in `direct_ctx`, the
+/// grouped context, an ungrouped column's 42803 deferred into `grouped`), then the `WITHIN GROUP`
+/// keys per row, as one list — their expressions, nodes and types — and the keys' sort specs.
+struct OsaCallList {
+    exprs: Vec<Expr>,
+    nodes: Vec<RExpr>,
+    tys: Vec<ResolvedType>,
+    sorts: Vec<KeySort>,
+    grouped: Option<EngineError>,
+}
+
+fn resolve_osa_call_list(
+    scope: &Scope,
+    direct: &[Expr],
+    keys: &[OrderKey],
+    direct_ctx: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<OsaCallList> {
+    let reg = host_registry(scope);
+    let n = direct.len() + keys.len();
+    let mut list = OsaCallList {
+        exprs: Vec::with_capacity(n),
+        nodes: Vec::with_capacity(n),
+        tys: Vec::with_capacity(n),
+        sorts: Vec::with_capacity(keys.len()),
+        grouped: None,
     };
-    Ok((operand, result, hcall))
+    let mut sub = AggCtx::Forbidden;
+    for a in direct {
+        // A direct argument is evaluated once per group, before the fold: an aggregate or a window
+        // function inside one is 42803 (PostgreSQL), and it resolves in the grouped context.
+        if expr_has_aggregate(a, reg) {
+            return Err(EngineError::new(
+                SqlState::GroupingError,
+                "aggregate function calls cannot be nested",
+            ));
+        }
+        if expr_has_window(a) {
+            return Err(EngineError::new(
+                SqlState::GroupingError,
+                "aggregate function calls cannot contain window function calls",
+            ));
+        }
+        let (r, t) = match resolve_arg(scope, a, None, direct_ctx, params) {
+            Err(e) if e.state == SqlState::GroupingError && list.grouped.is_none() => {
+                // An ungrouped column: PostgreSQL resolves the call first and reports this after
+                // (42883, 42809 and 0A000 take precedence), so type it per row for now.
+                list.grouped = Some(e);
+                resolve_arg(scope, a, None, &mut sub, params)?
+            }
+            other => other?,
+        };
+        list.exprs.push(a.clone());
+        list.nodes.push(r);
+        list.tys.push(t);
+    }
+    for key in keys {
+        if key.expr.as_ref().is_some_and(expr_has_window) {
+            return Err(EngineError::new(
+                SqlState::GroupingError,
+                "aggregate function calls cannot contain window function calls",
+            ));
+        }
+        let (knode, ktype, ks) = resolve_agg_sort_key(scope, key, params)?;
+        list.exprs.push(agg_sort_key_expr(key));
+        list.nodes.push(knode);
+        list.tys.push(ktype);
+        list.sorts.push(ks);
+    }
+    Ok(list)
+}
+
+/// Resolve a call of a host ordered-set aggregate, or a `WITHIN GROUP` call of a host aggregate's
+/// name (extensibility.md §4.2.11), by PostgreSQL's rules (parse_func.c): the call resolves on its
+/// direct arguments followed by its `WITHIN GROUP` keys, as one argument list, against the
+/// aggregates of the name; the chosen one decides the rest. An ordered-set aggregate called without
+/// `WITHIN GROUP` is 42809, and a plain one called with it is 42809 (a list that matches nothing is
+/// 42883 either way); a direct-argument count other than the declaration's is 42883; `OVER` is
+/// 0A000; `DISTINCT` is 42601. The direct arguments resolve in the grouped context — evaluated once
+/// per group, so a non-grouped column in one is 42803 and so is an aggregate — and the keys per
+/// input row; the call folds as an in-aggregate `ORDER BY` does, its order keys and operand both the
+/// aggregated arguments as the call converted them, sorted by each key's direction, NULL placement
+/// and collation.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_host_ordered_set(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    star: bool,
+    distinct: bool,
+    filter: Option<&Expr>,
+    within_group: Option<&[OrderKey]>,
+    has_over: bool,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let mut sub = AggCtx::Forbidden;
+    let Some(keys) = within_group else {
+        // An ordered-set aggregate's name without WITHIN GROUP: 42809 when the arguments match one
+        // (host_aggregate_bind), else 42883.
+        resolve_host_aggregate(scope, name, args, star, distinct, &mut sub, params)?;
+        return Err(EngineError::new(
+            SqlState::WrongObjectType,
+            format!("WITHIN GROUP is required for ordered-set aggregate {name}"),
+        ));
+    };
+    if distinct {
+        return Err(EngineError::new(
+            SqlState::SyntaxError,
+            "cannot use DISTINCT with WITHIN GROUP",
+        ));
+    }
+    // name(*) WITHIN GROUP (…): no direct argument, as PostgreSQL reads it.
+    let nd = if star { 0 } else { args.len() };
+    let OsaCallList {
+        exprs,
+        mut nodes,
+        tys,
+        mut sorts,
+        grouped,
+    } = resolve_osa_call_list(scope, &args[..nd], keys, agg, params)?;
+    let (mut nodes, result, host) = host_aggregate_bind(
+        scope, name, &exprs, false, true, &mut sub, params, &mut nodes, &tys,
+    )?;
+    if host.agg.num_direct != nd {
+        // PostgreSQL's check after resolving the undivided list: the division must be the declared
+        // one.
+        return Err(no_agg_overload(name));
+    }
+    if has_over {
+        return Err(EngineError::new(
+            SqlState::FeatureNotSupported,
+            format!("OVER is not supported for ordered-set aggregate {name}"),
+        ));
+    }
+    if !matches!(agg, AggCtx::Collect { .. } | AggCtx::GroupedWindow { .. }) {
+        return Err(EngineError::new(
+            SqlState::GroupingError,
+            "aggregate functions are not allowed here",
+        ));
+    }
+    if let Some(e) = grouped {
+        return Err(e);
+    }
+    let aggregated = nodes.split_off(nd);
+    let direct = nodes;
+    // The aggregated arguments, as the call converted them, are both the fold's operand and its
+    // WITHIN GROUP keys, each evaluated per row as an in-aggregate ORDER BY's argument and keys are.
+    // A node is not shared, so the list resolves once more, the same way, for the operand's copy.
+    let mut again =
+        resolve_osa_call_list(scope, &args[..nd], keys, &mut AggCtx::Forbidden, params)?;
+    let (mut operand_nodes, _, _) = host_aggregate_bind(
+        scope,
+        name,
+        &again.exprs,
+        false,
+        true,
+        &mut sub,
+        params,
+        &mut again.nodes,
+        &again.tys,
+    )?;
+    let operand_nodes = operand_nodes.split_off(nd);
+    for (i, t) in host.arg_rts[nd..].iter().enumerate() {
+        if !t.equatable() {
+            return Err(EngineError::new(
+                SqlState::UndefinedFunction,
+                format!(
+                    "could not identify an ordering operator for type {}",
+                    t.type_name()
+                ),
+            )
+            .hinted(error_hint::NO_ORDERING_OPERATOR));
+        }
+        if !t.collatable() {
+            sorts[i].collation = None;
+        }
+    }
+    let mut operand_nodes = operand_nodes;
+    let operand = if operand_nodes.len() == 1 {
+        operand_nodes.pop().expect("one aggregated argument")
+    } else {
+        RExpr::Row(operand_nodes)
+    };
+    let filter = resolve_agg_filter(scope, filter, params)?;
+    let spec = AggSpec {
+        plan: AggPlan::Host,
+        operand: Some(operand),
+        distinct: false,
+        filter,
+        osa: None,
+        hypo: None,
+        order: Some(AggOrder {
+            keys: aggregated,
+            sorts,
+        }),
+        collation: None,
+        json_tys: Vec::new(),
+        host: Some(host),
+        direct,
+    };
+    match agg {
+        AggCtx::Collect {
+            group_keys, specs, ..
+        } => {
+            let slot = group_keys.len() + specs.len();
+            specs.push(spec);
+            Ok((RExpr::Column(slot), result))
+        }
+        AggCtx::GroupedWindow {
+            group_keys,
+            agg_specs,
+            ..
+        } => {
+            let slot = group_keys.len() + agg_specs.len();
+            agg_specs.push(spec);
+            Ok((RExpr::Column(slot), result))
+        }
+        _ => unreachable!("the non-collecting context is rejected above"),
+    }
 }
 
 /// DISTINCT de-duplicates an aggregate's argument by equality, and `json` has none (PG ships no
@@ -3027,6 +3370,7 @@ pub(crate) fn resolve_ordered_set_aggregate(
                 collation: None,
                 json_tys: Vec::new(),
                 host: None,
+                direct: Vec::new(),
             });
             Ok((RExpr::Column(slot), result))
         }
@@ -3047,6 +3391,7 @@ pub(crate) fn resolve_ordered_set_aggregate(
                 collation: None,
                 json_tys: Vec::new(),
                 host: None,
+                direct: Vec::new(),
             });
             Ok((RExpr::Column(slot), result))
         }
@@ -3173,6 +3518,7 @@ pub(crate) fn resolve_hypothetical_set_aggregate(
                 collation: None,
                 json_tys: Vec::new(),
                 host: None,
+                direct: Vec::new(),
             });
             Ok((RExpr::Column(slot), result))
         }
@@ -3193,6 +3539,7 @@ pub(crate) fn resolve_hypothetical_set_aggregate(
                 collation: None,
                 json_tys: Vec::new(),
                 host: None,
+                direct: Vec::new(),
             });
             Ok((RExpr::Column(slot), result))
         }

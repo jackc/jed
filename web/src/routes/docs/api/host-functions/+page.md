@@ -323,9 +323,9 @@ TypeScript use the same words in their own idiom, `.strict(false)` and `strict: 
 ### Ordered-set aggregates
 
 An aggregate can also be an **ordered-set aggregate**, called as `percentile_disc` is:
-`name(direct…) WITHIN GROUP (ORDER BY aggregated…)`. In Go,
+`name(direct…) WITHIN GROUP (ORDER BY aggregated…)`. Go
 `NewHostOrderedSetAggregate(name, directArgs, aggregatedArgs, state, result, step)` registers one
-(Rust and TypeScript are following):
+(Rust `HostAggregate::ordered_set`, TypeScript `orderedSet: true` with `directArgs`):
 
 - The step folds the **aggregated** arguments, and jed feeds it each group's rows **sorted by the
   `WITHIN GROUP` keys** — ascending or descending, `NULLS FIRST` or `LAST`, collations included. The

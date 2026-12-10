@@ -157,6 +157,8 @@ mod host_lane;
 mod host_operator_facts;
 #[path = "../tests/host_operator_slot.rs"]
 mod host_operator_slot;
+#[path = "../tests/host_ordered_set.rs"]
+mod host_ordered_set;
 #[path = "../tests/host_planner_facts.rs"]
 mod host_planner_facts;
 #[path = "../tests/host_prefix_operator.rs"]

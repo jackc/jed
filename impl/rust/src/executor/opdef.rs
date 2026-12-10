@@ -115,6 +115,15 @@ pub(crate) struct AggDef {
     /// The combine function, taking (stype, stype) and returning stype, empty for none: recorded
     /// and checked, never called (jed combines no partial states).
     pub(crate) combinefunc: String,
+    /// An ordered-set aggregate, name(direct ORDER BY aggregated): `args`' first `num_direct`
+    /// entries are its direct arguments, the rest its aggregated ones; `sfunc` takes (stype,
+    /// aggregated…) and `finalfunc` (stype, direct…). `hypothetical` marks a hypothetical-set one.
+    pub(crate) ordered_set: bool,
+    pub(crate) num_direct: usize,
+    pub(crate) hypothetical: bool,
+    /// FINALFUNC_EXTRA: `finalfunc` also takes the aggregated arguments (every argument of a plain
+    /// aggregate), passed as NULLs — (stype, args…).
+    pub(crate) final_extra: bool,
 }
 
 impl AggDef {
@@ -126,20 +135,52 @@ impl AggDef {
         format!("{}({})", self.name, self.arg_list())
     }
 
-    /// The argument types spelled for a message or a statement, `*` for an aggregate of none.
+    /// The argument types spelled for a message or a statement, `*` for an aggregate of none, and
+    /// an ordered-set aggregate's as PostgreSQL does: "direct ORDER BY aggregated", or "ORDER BY
+    /// aggregated" without direct ones.
     pub(crate) fn arg_list(&self) -> String {
         if self.args.is_empty() {
-            "*".to_string()
+            return "*".to_string();
+        }
+        if self.ordered_set {
+            let agg = format!("ORDER BY {}", self.args[self.num_direct..].join(", "));
+            if self.num_direct == 0 {
+                return agg;
+            }
+            return format!("{} {agg}", self.args[..self.num_direct].join(", "));
+        }
+        self.args.join(", ")
+    }
+
+    /// The aggregate's function kind (D10).
+    pub(crate) fn kind(&self) -> FuncKind {
+        if self.ordered_set {
+            FuncKind::OrderedSet
         } else {
-            self.args.join(", ")
+            FuncKind::Aggregate
         }
     }
 
-    /// The transition function's parameter spellings: (stype, args…).
-    fn step_types(&self) -> Vec<String> {
-        let mut out = vec![self.stype.clone()];
-        out.extend(self.args.iter().cloned());
+    /// What the final function takes: the state, then the direct arguments of an ordered-set
+    /// aggregate, or with FINALFUNC_EXTRA every argument.
+    pub(crate) fn final_args(&self, state: &DefType, args: &[DefType]) -> Vec<DefType> {
+        let mut out = vec![state.clone()];
+        if self.final_extra {
+            out.extend(args.iter().cloned());
+        } else if self.ordered_set {
+            out.extend(args[..self.num_direct].iter().cloned());
+        }
         out
+    }
+
+    /// How many NULLs follow the state and the direct arguments in a call of the final function
+    /// (FINALFUNC_EXTRA's aggregated arguments).
+    pub(crate) fn final_extras(&self) -> usize {
+        if self.final_extra {
+            self.args.len() - self.num_direct
+        } else {
+            0
+        }
     }
 
     /// A CREATE AGGREGATE statement that recreates the definition (jed_aggregates' definition
@@ -155,6 +196,9 @@ impl AggDef {
         );
         if !self.finalfunc.is_empty() {
             b.push_str(&format!(", FINALFUNC = {}", self.finalfunc));
+        }
+        if self.final_extra {
+            b.push_str(", FINALFUNC_EXTRA");
         }
         if !self.combinefunc.is_empty() {
             b.push_str(&format!(", COMBINEFUNC = {}", self.combinefunc));
@@ -173,6 +217,9 @@ impl AggDef {
             if let Some(ic) = &self.minitcond {
                 b.push_str(&format!(", MINITCOND = {}", quote(ic)));
             }
+        }
+        if self.hypothetical {
+            b.push_str(", HYPOTHETICAL");
         }
         b.push(')');
         b
@@ -776,9 +823,40 @@ fn agg_step(call: AggFnCall) -> crate::host_aggregate::HostAggregateStep {
     })
 }
 
-/// A database aggregate's final calling `call` over the state.
-fn agg_final(call: AggFnCall) -> crate::host_aggregate::HostAggregateFinal {
-    Box::new(move |ctx: &mut HostContext<'_>, st: &Value| call(ctx, vec![st.clone()]))
+/// A definition's final function call `call` as an aggregate's final: final(state) for a plain
+/// aggregate, or an ordered-set one's final(state, direct…); `extras` NULLs follow
+/// (FINALFUNC_EXTRA's aggregated arguments, PostgreSQL passes them as NULLs).
+fn sql_final(
+    ordered_set: bool,
+    extras: usize,
+    call: AggFnCall,
+) -> (
+    Option<crate::host_aggregate::HostAggregateFinal>,
+    Option<crate::host_aggregate::HostOrderedSetFinal>,
+) {
+    let vals = move |st: &Value, direct: &[Value]| {
+        let mut out = Vec::with_capacity(1 + direct.len() + extras);
+        out.push(st.clone());
+        out.extend(direct.iter().cloned());
+        out.extend(std::iter::repeat_n(Value::Null, extras));
+        out
+    };
+    if ordered_set {
+        return (
+            None,
+            Some(Box::new(
+                move |ctx: &mut HostContext<'_>, st: &Value, direct: &[Value]| {
+                    call(ctx, vals(st, direct))
+                },
+            )),
+        );
+    }
+    (
+        Some(Box::new(move |ctx: &mut HostContext<'_>, st: &Value| {
+            call(ctx, vals(st, &[]))
+        })),
+        None,
+    )
 }
 
 /// What the fold charges per step of transition function `f`: a callback's declared cost; an
@@ -922,7 +1000,7 @@ impl Snapshot {
     ) -> Option<HostAggregate> {
         let state = self.def_type_of(stype)?;
         let mut step_types = vec![state.clone()];
-        step_types.extend(args.iter().cloned());
+        step_types.extend(args[d.num_direct..].iter().cloned());
         let step = |name: &str| -> Option<(&HostFunction, AggFnCall)> {
             let f = self.def_function(r, name, &step_types)?;
             let func = r.function(f);
@@ -943,10 +1021,17 @@ impl Snapshot {
         let mut result = state.sig_or_none();
         let mut result_rt = state.rt().clone();
         let mut final_fn: Option<crate::host_aggregate::HostAggregateFinal> = None;
+        let mut os_final: Option<crate::host_aggregate::HostOrderedSetFinal> = None;
         let mut final_strict = true;
         let mut volatility = sfn.volatility;
         if !final_name.is_empty() {
-            let ff = self.def_function(r, final_name, std::slice::from_ref(&state))?;
+            // A moving final takes the state only.
+            let final_args = if inv.is_empty() {
+                d.final_args(&state, args)
+            } else {
+                vec![state.clone()]
+            };
+            let ff = self.def_function(r, final_name, &final_args)?;
             let ffn = r.function(ff);
             if agg_function_usable(ffn).is_some() {
                 return None;
@@ -965,7 +1050,8 @@ impl Snapshot {
                 _ => no_sig(),
             };
             result_rt = rt;
-            final_fn = Some(agg_final(fcall));
+            let extras = if inv.is_empty() { d.final_extras() } else { 0 };
+            (final_fn, os_final) = sql_final(d.ordered_set, extras, fcall);
             final_strict = ffn.strict;
             volatility = crate::host_aggregate::max_volatility(volatility, ffn.volatility);
         }
@@ -988,6 +1074,7 @@ impl Snapshot {
         e.step_strict = sfn.strict;
         e.final_strict = final_strict;
         e.keeps_inputs = sfn.keeps_inputs;
+        e.set_ordered_set(d.ordered_set, d.num_direct, d.hypothetical, os_final);
         if !inv.is_empty() {
             let (ifn, icall) = step(inv)?;
             if ifn.strict != sfn.strict {
@@ -1028,8 +1115,9 @@ impl Snapshot {
             .ok()
         };
         let st_rule = rule(&state)?;
+        let nd = d.num_direct;
         let mut step_types = vec![state.clone()];
-        step_types.extend(args.iter().cloned());
+        step_types.extend(args[nd..].iter().cloned());
         let sf = self.def_function(r, &d.sfunc, &step_types)?;
         let sfn = r.function(sf);
         if !self.function_returns(r, sfn, &state) || agg_function_usable(sfn).is_some() {
@@ -1040,7 +1128,7 @@ impl Snapshot {
         let mut final_strict = true;
         let mut volatility = sfn.volatility;
         if !d.finalfunc.is_empty() {
-            let f = self.def_function(r, &d.finalfunc, std::slice::from_ref(&state))?;
+            let f = self.def_function(r, &d.finalfunc, &d.final_args(&state, &args))?;
             let ffn = r.function(f);
             if agg_function_usable(ffn).is_some() {
                 return None;
@@ -1054,21 +1142,28 @@ impl Snapshot {
         let env = self.env.clone();
         let reg = r.clone();
         let initcond = d.initcond.clone();
+        let (ordered_set, final_extra, extras) = (d.ordered_set, d.final_extra, d.final_extras());
         let bind: crate::host_aggregate::SqlAggBind = Box::new(
             move |ctys: &[ResolvedType], st: &ResolvedType, result: &ResolvedType| {
                 let mut step_args = vec![st.clone()];
-                step_args.extend(ctys.iter().cloned());
+                step_args.extend(ctys[nd..].iter().cloned());
                 let call = agg_function_call(&env, &reg, sf, false, &step_args, st.clone());
-                let final_fn = ff.map(|f| {
-                    agg_final(agg_function_call(
-                        &env,
-                        &reg,
-                        f,
-                        true,
-                        std::slice::from_ref(st),
-                        result.clone(),
-                    ))
-                });
+                let (final_fn, os_final) = match ff {
+                    Some(f) => {
+                        let mut fargs = vec![st.clone()];
+                        if final_extra {
+                            fargs.extend(ctys.iter().cloned());
+                        } else if ordered_set {
+                            fargs.extend(ctys[..nd].iter().cloned());
+                        }
+                        sql_final(
+                            ordered_set,
+                            extras,
+                            agg_function_call(&env, &reg, f, true, &fargs, result.clone()),
+                        )
+                    }
+                    None => (None, None),
+                };
                 // PostgreSQL reads a polymorphic state's initial condition at run time, as the
                 // bound type.
                 let initial = match &initcond {
@@ -1078,6 +1173,7 @@ impl Snapshot {
                 Ok(crate::host_aggregate::SqlAggFns {
                     step: agg_step(call),
                     final_fn,
+                    os_final,
                     initial,
                 })
             },
@@ -1100,6 +1196,7 @@ impl Snapshot {
         e.volatility = volatility;
         e.keeps_inputs = sfn.keeps_inputs;
         e.combine = d.combinefunc.clone();
+        e.set_ordered_set(d.ordered_set, d.num_direct, d.hypothetical, None);
         Some(e)
     }
 

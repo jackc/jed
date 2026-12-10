@@ -3256,8 +3256,86 @@ class Parser {
     return dop;
   }
 
-  // parseCreateAggregate parses CREATE AGGREGATE. OR REPLACE, the old syntax (BASETYPE), an
-  // ordered-set argument list and VARIADIC are 0A000.
+  // parseAggregateArgs parses an aggregate's argument list after its `(`, up to the `)` (not
+  // consumed): [args] [ORDER BY args], PostgreSQL's aggr_args. It returns the arguments and, for an
+  // ordered-set list, how many precede ORDER BY (-1 for a plain list). VARIADIC is 0A000.
+  private parseAggregateArgs(): { args: FuncParamDecl[]; numDirect: number } {
+    // ORDER BY at the list's own depth (a type's own parentheses do not count) splits it. Parse the
+    // direct part over the tokens before it, ended by a `)`, so a type is never read as a name
+    // followed by ORDER.
+    let orderAt = -1;
+    for (let i = this.pos, depth = 0; i + 1 < this.tokens.length && depth >= 0; i++) {
+      const t = this.tokens[i]!;
+      if (t.kind === "lparen") depth++;
+      else if (t.kind === "rparen") depth--;
+      else if (depth === 0 && t.kind === "word" && t.word === "order") {
+        const n = this.tokens[i + 1]!;
+        if (n.kind === "word" && n.word === "by") {
+          orderAt = i;
+          break;
+        }
+      }
+    }
+    const list = (): FuncParamDecl[] => {
+      const out: FuncParamDecl[] = [];
+      if (this.peek().kind === "rparen") return out;
+      for (;;) {
+        const d = this.parseFuncParam(false);
+        if (d.variadic) {
+          throw engineError("feature_not_supported", "a VARIADIC aggregate is not supported");
+        }
+        out.push(d);
+        if (this.peek().kind !== "comma") return out;
+        this.advance();
+      }
+    };
+    if (orderAt < 0) return { args: list(), numDirect: -1 };
+    const saved = this.tokens;
+    this.tokens = [...saved.slice(0, orderAt), { kind: "rparen" }, { kind: "eof" }];
+    let direct: FuncParamDecl[];
+    let at: number;
+    try {
+      direct = list();
+      at = this.pos;
+    } finally {
+      this.tokens = saved;
+    }
+    if (at !== orderAt) {
+      throw engineError(
+        "syntax_error",
+        `syntax error at or near ${JSON.stringify(renderToken(saved[at]!))}`,
+      );
+    }
+    this.pos = orderAt + 2; // ORDER BY
+    const aggregated = list();
+    if (aggregated.length === 0) {
+      throw engineError(
+        "syntax_error",
+        `syntax error at or near ${JSON.stringify(renderToken(this.peek()))}`,
+      );
+    }
+    return { args: [...direct, ...aggregated], numDirect: direct.length };
+  }
+
+  // parseDefBool parses a Boolean attribute's optional value (PostgreSQL's defGetBoolean): none is
+  // true; else true/false/on/off or 1/0.
+  private parseDefBool(name: string, has: boolean): boolean {
+    if (!has) return true;
+    const t = this.peek();
+    this.advance();
+    if (t.kind === "int" && (t.int === 1n || t.int === 0n)) return t.int === 1n;
+    if (isIdentKind(t.kind) || t.kind === "str") {
+      const w = (t.kind === "str" ? t.str! : identName(t)!).replace(/[A-Z]/g, (c) =>
+        c.toLowerCase(),
+      );
+      if (w === "true" || w === "on") return true;
+      if (w === "false" || w === "off") return false;
+    }
+    throw engineError("syntax_error", `${name} requires a Boolean value`);
+  }
+
+  // parseCreateAggregate parses CREATE AGGREGATE. OR REPLACE, the old syntax (BASETYPE) and VARIADIC
+  // are 0A000.
   private parseCreateAggregate(): Statement {
     this.advance(); // CREATE
     if (this.peekKeyword() === "or") {
@@ -3279,6 +3357,10 @@ class Parser {
       mfinalFunc: "",
       minitCond: null,
       combineFunc: "",
+      orderedSet: false,
+      numDirect: 0,
+      hypothetical: false,
+      finalExtra: false,
     };
     this.expect("lparen");
     // The old syntax lists attributes where the arguments go: CREATE AGGREGATE name (BASETYPE = …).
@@ -3291,27 +3373,11 @@ class Parser {
     if (this.peek().kind === "star") {
       this.advance();
       ca.star = true;
-    }
-    // An ordered-set aggregate's argument list has ORDER BY at its own depth (a type's own
-    // parentheses do not count); refuse it before parsing parameters, which would read ORDER as a name.
-    for (let i = this.pos, depth = 0; i < this.tokens.length && depth >= 0; i++) {
-      const t = this.tokens[i]!;
-      if (t.kind === "lparen") depth++;
-      else if (t.kind === "rparen") depth--;
-      else if (depth === 0 && t.kind === "word" && t.word === "order") {
-        throw engineError("feature_not_supported", "an ordered-set aggregate is not supported");
-      }
-    }
-    if (this.peek().kind !== "rparen" && !ca.star) {
-      for (;;) {
-        const d = this.parseFuncParam(false);
-        if (d.variadic) {
-          throw engineError("feature_not_supported", "a VARIADIC aggregate is not supported");
-        }
-        ca.args.push(d);
-        if (this.peek().kind !== "comma") break;
-        this.advance();
-      }
+    } else {
+      const { args, numDirect } = this.parseAggregateArgs();
+      ca.args = args;
+      ca.orderedSet = numDirect >= 0;
+      ca.numDirect = Math.max(numDirect, 0);
     }
     this.expect("rparen");
     this.expect("lparen");
@@ -3357,6 +3423,13 @@ class Parser {
           expectAttrValue(name, has);
           ca.mstype = this.parseDefTypeName();
           break;
+        case "hypothetical":
+        case "finalfunc_extra": {
+          const v = this.parseDefBool(name, has);
+          if (name === "hypothetical") ca.hypothetical = v;
+          else ca.finalExtra = v;
+          break;
+        }
         case "serialfunc":
         case "deserialfunc":
         case "msspace":
@@ -3364,8 +3437,6 @@ class Parser {
         case "mfinalfunc_modify":
         case "sortop":
         case "parallel":
-        case "hypothetical":
-        case "finalfunc_extra":
         case "finalfunc_modify":
         case "sspace":
         case "basetype":
@@ -3430,7 +3501,12 @@ class Parser {
         this.advance();
         continue;
       }
-      da.aggs.push({ name, hasArgs: true, args: this.parseFuncParams(false) });
+      // name(args), name(direct ORDER BY aggregated) or name(ORDER BY args): the identity is every
+      // argument, in order (PostgreSQL).
+      this.advance(); // (
+      const { args } = this.parseAggregateArgs();
+      this.expect("rparen");
+      da.aggs.push({ name, hasArgs: true, args });
       if (this.peek().kind !== "comma") break;
       this.advance();
     }

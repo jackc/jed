@@ -42,6 +42,7 @@ import {
 } from "./funcdef.ts";
 import {
   aggRuleName,
+  type FuncKind,
   genericAggEntry,
   HostAggEntry,
   type HostAggregateStep,
@@ -79,7 +80,7 @@ import type { StmtRng } from "./seam.ts";
 import { coerceArrayElementText, overflow } from "./store.ts";
 import { InputZone } from "./timezone.ts";
 import { inRange, type ScalarType } from "./types.ts";
-import { compareTextC, type Value } from "./value.ts";
+import { compareTextC, nullValue, type Value } from "./value.ts";
 
 // OperDef is an operator definition (CREATE OPERATOR). Never mutated in place.
 export type OperDef = {
@@ -123,6 +124,15 @@ export type AggDef = {
   // combineFunc names the combine function, taking (stype, stype) and returning stype, "" for none:
   // recorded and checked, never called (jed combines no partial states).
   combineFunc: string;
+  // orderedSet marks an ordered-set aggregate, name(direct ORDER BY aggregated): args' first
+  // numDirect entries are its direct arguments, the rest its aggregated ones; sfunc takes (stype,
+  // aggregated…) and finalFunc (stype, direct…). hypothetical marks a hypothetical-set one.
+  orderedSet: boolean;
+  numDirect: number;
+  hypothetical: boolean;
+  // finalExtra is FINALFUNC_EXTRA: finalFunc also takes the aggregated arguments (every argument of
+  // a plain aggregate), passed as NULLs — (stype, args…).
+  finalExtra: boolean;
 };
 
 // CastDef is a cast definition (CREATE CAST … WITH FUNCTION). Never mutated in place.
@@ -181,9 +191,35 @@ export function aggDisplay(d: AggDef): string {
   return `${d.name}(${aggArgList(d)})`;
 }
 
-// aggArgList spells the argument types, "*" for an aggregate of none.
+// aggKind is the aggregate's function kind (D10).
+export function aggKind(d: AggDef): FuncKind {
+  return d.orderedSet ? "orderedSet" : "aggregate";
+}
+
+// aggFinalArgs is what the final function takes: the state, then the direct arguments of an
+// ordered-set aggregate, or with FINALFUNC_EXTRA every argument.
+export function aggFinalArgs<T>(d: AggDef, state: T, args: readonly T[]): T[] {
+  if (d.finalExtra) return [state, ...args];
+  if (d.orderedSet) return [state, ...args.slice(0, d.numDirect)];
+  return [state];
+}
+
+// aggFinalExtras is how many NULLs follow the state and the direct arguments in a call of the final
+// function (FINALFUNC_EXTRA's aggregated arguments).
+export function aggFinalExtras(d: AggDef): number {
+  return d.finalExtra ? d.args.length - d.numDirect : 0;
+}
+
+// aggArgList spells the argument types, "*" for an aggregate of none, and an ordered-set aggregate's
+// as PostgreSQL does: "direct ORDER BY aggregated", or "ORDER BY aggregated" without direct ones.
 export function aggArgList(d: AggDef): string {
-  return d.args.length === 0 ? "*" : d.args.join(", ");
+  if (d.args.length === 0) return "*";
+  if (d.orderedSet) {
+    const agg = "ORDER BY " + d.args.slice(d.numDirect).join(", ");
+    if (d.numDirect === 0) return agg;
+    return d.args.slice(0, d.numDirect).join(", ") + " " + agg;
+  }
+  return d.args.join(", ");
 }
 
 // aggCreateStatement is a CREATE AGGREGATE statement that recreates the definition (jed_aggregates'
@@ -192,6 +228,7 @@ export function aggCreateStatement(d: AggDef): string {
   const quote = (t: string): string => `'${t.replaceAll("'", "''")}'`;
   let s = `CREATE AGGREGATE ${d.name}(${aggArgList(d)}) (SFUNC = ${d.sfunc}, STYPE = ${d.stype}`;
   if (d.finalFunc !== "") s += `, FINALFUNC = ${d.finalFunc}`;
+  if (d.finalExtra) s += ", FINALFUNC_EXTRA";
   if (d.combineFunc !== "") s += `, COMBINEFUNC = ${d.combineFunc}`;
   if (d.initCond !== null) s += `, INITCOND = ${quote(d.initCond)}`;
   if (d.msfunc !== "") {
@@ -199,6 +236,7 @@ export function aggCreateStatement(d: AggDef): string {
     if (d.mfinalFunc !== "") s += `, MFINALFUNC = ${d.mfinalFunc}`;
     if (d.minitCond !== null) s += `, MINITCOND = ${quote(d.minitCond)}`;
   }
+  if (d.hypothetical) s += ", HYPOTHETICAL";
   return s + ")";
 }
 
@@ -735,7 +773,7 @@ function bindAggImpl(
   const step = (
     name: string,
   ): { fn: HostFuncEntry; call: (ctx: HostContext, vals: Value[]) => Value } | null => {
-    const f = defFunction(reg, name, [state, ...args]);
+    const f = defFunction(reg, name, [state, ...args.slice(d.numDirect)]);
     if (f === null) return null;
     const fn = reg.functionAt(f);
     if (!resolvedTypeEqual(functionResult(snap, fn), state.b.rt) || aggFunctionUsable(fn) !== "") {
@@ -764,7 +802,8 @@ function bindAggImpl(
     volatility = mostVolatile(volatility, i.fn.volatility);
   }
   if (final !== "") {
-    const ff = defFunction(reg, final, [state]);
+    // A moving final takes the state only.
+    const ff = defFunction(reg, final, inv === "" ? aggFinalArgs(d, state, args) : [state]);
     if (ff === null) return null;
     const ffn = reg.functionAt(ff);
     if (aggFunctionUsable(ffn) !== "") return null;
@@ -806,14 +845,16 @@ function bindAggImpl(
   e.finalStrict = finalStrict;
   e.volatility = volatility;
   e.keepsInputs = sfn.keepsInputs;
+  e.orderedSet = d.orderedSet;
+  e.numDirect = d.numDirect;
+  e.hypothetical = d.hypothetical;
   if (inverse !== null) {
     e.inverse = inverse;
     e.invStrict = invStrict;
     e.isMoving = true;
   }
   if (fcall !== null) {
-    const f = fcall;
-    e.final = (ctx, st) => f(ctx, [st]);
+    sqlFinal(e, d.orderedSet, inv === "" ? aggFinalExtras(d) : 0, fcall);
   }
   return e;
 }
@@ -842,7 +883,7 @@ function bindGenericAggregate(
   };
   const stRule = rule(state);
   if (stRule === null) return null;
-  const sf = defFunction(reg, d.sfunc, [state, ...args]);
+  const sf = defFunction(reg, d.sfunc, [state, ...args.slice(d.numDirect)]);
   if (sf === null) return null;
   const sfn = reg.functionAt(sf);
   if (!functionReturns(snap, sfn, state) || aggFunctionUsable(sfn) !== "") return null;
@@ -851,7 +892,7 @@ function bindGenericAggregate(
   let finalStrict = true;
   let vol = sfn.volatility;
   if (d.finalFunc !== "") {
-    const f = defFunction(reg, d.finalFunc, [state]);
+    const f = defFunction(reg, d.finalFunc, aggFinalArgs(d, state, args));
     if (f === null) return null;
     ff = f;
     const ffn = reg.functionAt(ff);
@@ -886,14 +927,17 @@ function bindGenericAggregate(
   e.keepsInputs = sfn.keepsInputs;
   e.hasInitial = d.initCond !== null;
   e.combine = d.combineFunc;
+  e.orderedSet = d.orderedSet;
+  e.numDirect = d.numDirect;
+  e.hypothetical = d.hypothetical;
   e.gen = genericAggEntry(d.name, argTypes, slots, resRule);
   e.genState = genericAggEntry(d.name, argTypes, slots, stRule);
   e.sqlBind = (c, ctys, st, result) => {
-    const call = aggFunctionCall(env, reg, sf, false, [st, ...ctys], st);
+    const call = aggFunctionCall(env, reg, sf, false, [st, ...ctys.slice(d.numDirect)], st);
     c.step = wrapAggStep(call);
     if (ff >= 0) {
-      const fcall = aggFunctionCall(env, reg, ff, true, [st], result);
-      c.final = (ctx, s) => fcall(ctx, [s]);
+      const fcall = aggFunctionCall(env, reg, ff, true, aggFinalArgs(d, st, ctys), result);
+      sqlFinal(c, d.orderedSet, aggFinalExtras(d), fcall);
     }
     if (d.initCond !== null) {
       // PostgreSQL reads a polymorphic state's initial condition at run time, as the bound type.
@@ -901,6 +945,29 @@ function bindGenericAggregate(
     }
   };
   return e;
+}
+
+// sqlFinal sets a definition's final function call as entry e's final: final(state) for a plain
+// aggregate, or an ordered-set one's final(state, direct…); extras NULLs follow (FINALFUNC_EXTRA's
+// aggregated arguments, PostgreSQL passes them as NULLs).
+function sqlFinal(
+  e: HostAggEntry,
+  orderedSet: boolean,
+  extras: number,
+  fcall: (ctx: HostContext, vals: Value[]) => Value,
+): void {
+  const vals = (st: Value, direct: readonly Value[]): Value[] => {
+    const out = [st, ...direct];
+    for (let i = 0; i < extras; i++) out.push(nullValue());
+    return out;
+  };
+  if (orderedSet) {
+    e.final = null;
+    e.osFinal = (ctx, st, direct) => fcall(ctx, vals(st, direct));
+  } else {
+    e.final = (ctx, st) => fcall(ctx, vals(st, []));
+    e.osFinal = null;
+  }
 }
 
 // parseResolvedText reads text as a value of type t (an initial condition read at a call): a scalar,
@@ -1114,18 +1181,22 @@ export function definitionsUsing(snap: Snapshot, f: FuncDef): DefSet {
     name === f.name && want.length === types.length && want.every((t, i) => t === types[i]);
   return {
     ops: snap.operatorsSorted().filter((d) => names(d.func, operArgTypes(d))),
-    aggs: snap
-      .aggregatesSorted()
-      .filter(
-        (d) =>
-          names(d.sfunc, [d.stype, ...d.args]) ||
-          (d.finalFunc !== "" && names(d.finalFunc, [d.stype])) ||
-          (d.msfunc !== "" &&
-            (names(d.msfunc, [d.mstype, ...d.args]) ||
-              names(d.minvfunc, [d.mstype, ...d.args]) ||
-              (d.mfinalFunc !== "" && names(d.mfinalFunc, [d.mstype])))) ||
-          (d.combineFunc !== "" && names(d.combineFunc, [d.stype, d.stype])),
-      ),
+    aggs: snap.aggregatesSorted().filter(
+      (d) =>
+        // An ordered-set step takes only the aggregated arguments; the final takes the direct
+        // ones, or every one with FINALFUNC_EXTRA (the signatures the aggregate binds them with).
+        names(d.sfunc, [d.stype, ...d.args.slice(d.numDirect)]) ||
+        (d.finalFunc !== "" &&
+          names(d.finalFunc, [
+            d.stype,
+            ...(d.finalExtra ? d.args : d.orderedSet ? d.args.slice(0, d.numDirect) : []),
+          ])) ||
+        (d.msfunc !== "" &&
+          (names(d.msfunc, [d.mstype, ...d.args]) ||
+            names(d.minvfunc, [d.mstype, ...d.args]) ||
+            (d.mfinalFunc !== "" && names(d.mfinalFunc, [d.mstype])))) ||
+        (d.combineFunc !== "" && names(d.combineFunc, [d.stype, d.stype])),
+    ),
     casts: snap.castsSorted().filter((d) => names(d.func, [d.source])),
   };
 }

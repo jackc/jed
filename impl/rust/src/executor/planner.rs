@@ -2441,6 +2441,9 @@ fn compute_rel_masks(plan: &SelectPlan) -> Vec<Vec<bool>> {
             {
                 collect_touched(frac, 0, &mut touched);
             }
+            for e in &s.direct {
+                collect_touched(e, 0, &mut touched);
+            }
             if let Some(hypo) = &s.hypo {
                 for k in &hypo.keys {
                     collect_touched(k, 0, &mut touched);

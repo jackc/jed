@@ -47,6 +47,16 @@ pub type HostAggregateLaneStep = Box<
 pub type HostAggregateFinal =
     Box<dyn Fn(&mut HostContext<'_>, &Value) -> Result<Value> + Send + Sync>;
 
+/// An ordered-set aggregate's **final** function (extensibility.md §4.2.11): the result from the
+/// final state and the call's direct arguments (see [`HostAggregate::ordered_set`]), one value per
+/// declared direct argument, converted to the declared types and evaluated once per group. The
+/// first parameter is the call's context, as for [`HostAggregateStep`]. A strict aggregate's final
+/// is not called when the state or a direct argument is NULL: the result is then NULL, as
+/// PostgreSQL calls no strict final function with a NULL argument. An error fails the statement.
+/// The state and the direct arguments are the engine's, valid only during the call.
+pub type HostOrderedSetFinal =
+    Box<dyn Fn(&mut HostContext<'_>, &Value, &[Value]) -> Result<Value> + Send + Sync>;
+
 /// The step a host registered; `PerCall` for a polymorphic database aggregate, whose step each call
 /// builds over its bound types ([`SqlAggBind`]).
 enum Step {
@@ -69,6 +79,8 @@ struct MovingDecl {
 pub(crate) struct SqlAggFns {
     pub(crate) step: HostAggregateStep,
     pub(crate) final_fn: Option<HostAggregateFinal>,
+    /// An ordered-set aggregate's final, over the state and the direct arguments.
+    pub(crate) os_final: Option<HostOrderedSetFinal>,
     pub(crate) initial: Option<Value>,
 }
 
@@ -155,6 +167,15 @@ pub struct HostAggregate {
     pub(crate) gen_state: Option<GenericSig>,
     /// A polymorphic database aggregate's per-call step, final and initial state.
     sql_bind: Option<SqlAggBind>,
+    /// An ordered-set aggregate ([`ordered_set`](Self::ordered_set)): its arguments' first
+    /// `num_direct` are its direct arguments, the rest its aggregated (`WITHIN GROUP`) ones; the
+    /// step folds the aggregated ones in the `WITHIN GROUP` order and `os_final` (`None`: the result
+    /// is the state) takes the state and the direct arguments. `hypothetical` marks a
+    /// hypothetical-set one (a declaration only).
+    pub(crate) ordered_set: bool,
+    pub(crate) num_direct: usize,
+    pub(crate) hypothetical: bool,
+    os_final: Option<HostOrderedSetFinal>,
 }
 
 impl HostAggregate {
@@ -235,7 +256,87 @@ impl HostAggregate {
             gen_sig: None,
             gen_state: None,
             sql_bind: None,
+            ordered_set: false,
+            num_direct: 0,
+            hypothetical: false,
+            os_final: None,
         }
+    }
+
+    /// An ordered-set aggregate named `name`, PostgreSQL's `CREATE AGGREGATE name (direct ORDER BY
+    /// aggregated)` (extensibility.md §4.2.11): SQL calls it as `name(direct…) WITHIN GROUP (ORDER
+    /// BY aggregated…)`. Each group's rows are sorted by the `WITHIN GROUP` keys — each key's `ASC`
+    /// or `DESC`, `NULLS FIRST` or `LAST` and collation — and folded into the state with `step` in
+    /// that order (ties keep the input order), the step seeing the aggregated arguments only; the
+    /// direct arguments are evaluated once per group and passed to the final function
+    /// ([`ordered_set_final`](Self::ordered_set_final)). The sort buffers the group's rows as an
+    /// in-aggregate `ORDER BY` does, charged to query memory and spilled with the group on a
+    /// file-backed database. `aggregated` must be non-empty; `direct` may be empty. It has
+    /// [`new`](Self::new)'s defaults; it takes no moving implementation (an ordered-set aggregate is
+    /// never a window function), no lane step and no [`final_fn`](Self::final_fn).
+    pub fn ordered_set<A: Into<DeclaredType>, B: Into<DeclaredType>>(
+        name: impl Into<String>,
+        direct: Vec<A>,
+        aggregated: Vec<B>,
+        state: impl Into<DeclaredType>,
+        result: impl Into<DeclaredType>,
+        step: HostAggregateStep,
+    ) -> Self {
+        let mut args: Vec<DeclaredType> = direct.into_iter().map(Into::into).collect();
+        let num_direct = args.len();
+        args.extend(aggregated.into_iter().map(Into::into));
+        let mut a =
+            HostAggregate::with_step(name, args, state.into(), result.into(), Step::Row(step));
+        a.ordered_set = true;
+        a.num_direct = num_direct;
+        a
+    }
+
+    /// Set an ordered-set aggregate's final function, which turns the final state and the call's
+    /// direct arguments into the result. Without one the result is the state, and the state type
+    /// must be the result type.
+    pub fn ordered_set_final(mut self, f: HostOrderedSetFinal) -> Self {
+        self.os_final = Some(f);
+        self
+    }
+
+    /// Declare an ordered-set aggregate hypothetical-set, PostgreSQL's `HYPOTHETICAL`: its last
+    /// direct arguments, as many as it has aggregated ones, must be of the aggregated arguments'
+    /// types, one by one (the hypothetical row). As in PostgreSQL it changes how the declaration is
+    /// checked, not how the aggregate runs: the hypothetical row reaches the final function as its
+    /// direct arguments and is not inserted into the sorted rows the step sees.
+    pub fn hypothetical(mut self) -> Self {
+        self.hypothetical = true;
+        self
+    }
+
+    /// Mark a database aggregate definition's entry ordered-set (executor/opdef.rs).
+    pub(crate) fn set_ordered_set(
+        &mut self,
+        ordered_set: bool,
+        num_direct: usize,
+        hypothetical: bool,
+        os_final: Option<HostOrderedSetFinal>,
+    ) {
+        self.ordered_set = ordered_set;
+        self.num_direct = num_direct;
+        self.hypothetical = hypothetical;
+        self.os_final = os_final;
+    }
+
+    /// The aggregate's function kind (D10): an ordered-set aggregate's, or a plain aggregate's.
+    pub(crate) fn kind(&self) -> FuncKind {
+        if self.ordered_set {
+            FuncKind::OrderedSet
+        } else {
+            FuncKind::Aggregate
+        }
+    }
+
+    /// How many aggregated arguments the step takes: every argument, or an ordered-set aggregate's
+    /// after its direct ones.
+    pub(crate) fn aggregated_count(&self) -> usize {
+        self.arg_types.len() - self.num_direct
     }
 
     /// A polymorphic database aggregate (executor/opdef.rs): its argument slots and state and result
@@ -471,7 +572,7 @@ impl crate::extension::ExtensionRegistry {
     pub(crate) fn register_aggregate(&mut self, mut a: HostAggregate) -> Result<()> {
         self.resolve_host_aggregate(&mut a)?;
         let dup = |msg: String| Err(EngineError::new(SqlState::DuplicateFunction, msg));
-        self.check_name_kind("host aggregate", &a.name, FuncKind::Aggregate)?;
+        self.check_name_kind("host aggregate", &a.name, a.kind())?;
         if self
             .aggregates
             .iter()
@@ -500,6 +601,7 @@ impl crate::extension::ExtensionRegistry {
             return refuse("cost must be non-negative");
         }
         check_component_id("host aggregate", &a.name, a.component_id.as_deref())?;
+        self.check_ordered_set_shape(a)?;
         if let Some((gen_sig, gen_state)) = self.resolve_aggregate_signature(a)? {
             return self.resolve_generic_aggregate(a, gen_sig, gen_state);
         }
@@ -542,14 +644,15 @@ impl crate::extension::ExtensionRegistry {
             }
             a.lane_args = forms;
         }
-        if a.final_fn.is_none() && state != result {
+        if a.final_fn.is_none() && a.os_final.is_none() && state != result {
             return refuse("without a final function the state type must be the result type");
         }
         let strict = !a.non_strict;
-        if strict && a.initial.is_none() && arg_types.first() != Some(&state) {
-            return refuse(
-                "without an initial state a strict aggregate's first argument type must be the state type",
-            );
+        if strict && a.initial.is_none() && arg_types.get(a.num_direct) != Some(&state) {
+            return refuse(&format!(
+                "without an initial state a strict aggregate's first {}argument type must be the state type",
+                aggregated_word(a)
+            ));
         }
         a.step_strict = strict;
         a.final_strict = strict;
@@ -671,11 +774,16 @@ impl crate::extension::ExtensionRegistry {
             generic = generic || !sl.concrete_scalar();
             slots.push(sl);
         }
-        let poly = |d: &DeclaredType| match d {
-            DeclaredType::Named(n) => crate::executor::polymorphic_slot_kind(n).is_some(),
+        // A polymorphic, array or range state or result binds per call too (a container is not a
+        // signature type).
+        let container = |d: &DeclaredType| match d {
+            DeclaredType::Named(n) => {
+                crate::executor::polymorphic_slot_kind(n).is_some()
+                    || matches!(crate::executor::container_type(&self.hosts, n), Ok(Some(_)))
+            }
             DeclaredType::Scalar(_) => false,
         };
-        if !generic && !poly(&a.declared_state) && !poly(&a.declared_result) {
+        if !generic && !container(&a.declared_state) && !container(&a.declared_result) {
             return Ok(None);
         }
         let rule = |d: &DeclaredType, what: &str| -> Result<GenResultRule> {
@@ -745,17 +853,22 @@ impl crate::extension::ExtensionRegistry {
         if a.moving_decl.is_some() {
             return refuse("a polymorphic aggregate has no moving implementation");
         }
-        if a.final_fn.is_none() && agg_rule_name(&gen_sig.rule) != agg_rule_name(&gen_state.rule) {
+        if a.final_fn.is_none()
+            && a.os_final.is_none()
+            && agg_rule_name(&gen_sig.rule) != agg_rule_name(&gen_state.rule)
+        {
             return refuse("without a final function the state type must be the result type");
         }
         let strict = !a.non_strict;
         if strict
             && a.initial.is_none()
-            && gen_sig.slots.first().map(GenSlot::name) != Some(agg_rule_name(&gen_state.rule))
+            && gen_sig.slots.get(a.num_direct).map(GenSlot::name)
+                != Some(agg_rule_name(&gen_state.rule))
         {
-            return refuse(
-                "without an initial state a strict aggregate's first argument type must be the state type",
-            );
+            return refuse(&format!(
+                "without an initial state a strict aggregate's first {}argument type must be the state type",
+                aggregated_word(a)
+            ));
         }
         if matches!(a.initial, Some(Value::Null)) {
             return refuse("the initial state must not be NULL");
@@ -771,14 +884,83 @@ impl crate::extension::ExtensionRegistry {
         Ok(())
     }
 
+    /// What an ordered-set or hypothetical-set declaration adds (extensibility.md §4.2.11): an
+    /// ordered-set aggregate takes an aggregated argument, a row step, its final through
+    /// `ordered_set_final` and no moving implementation (22023); `ordered_set_final` needs an
+    /// ordered-set aggregate (22023); only an ordered-set aggregate is hypothetical, and a
+    /// hypothetical one's last direct arguments match its aggregated arguments type by type
+    /// (PostgreSQL's 42P13s).
+    fn check_ordered_set_shape(&self, a: &HostAggregate) -> Result<()> {
+        let refuse = |msg: &str| {
+            Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                format!("host aggregate {}: {msg}", a.name),
+            ))
+        };
+        if !a.ordered_set {
+            if a.hypothetical {
+                return Err(EngineError::new(
+                    SqlState::InvalidFunctionDefinition,
+                    format!(
+                        "host aggregate {}: only ordered-set aggregates can be hypothetical",
+                        a.name
+                    ),
+                ));
+            }
+            if a.os_final.is_some() {
+                return refuse("ordered_set_final needs an ordered-set aggregate");
+            }
+            return Ok(());
+        }
+        let nd = a.num_direct;
+        let nagg = a.declared_args.len() - nd;
+        if nagg < 1 {
+            return refuse("an ordered-set aggregate takes at least one aggregated argument");
+        }
+        if a.final_fn.is_some() {
+            return refuse(
+                "an ordered-set aggregate's final function is set with ordered_set_final",
+            );
+        }
+        if a.moving_decl.is_some() {
+            return refuse("an ordered-set aggregate has no moving implementation");
+        }
+        if !matches!(a.step, Step::Row(_)) {
+            return refuse("an ordered-set aggregate takes a row step");
+        }
+        if a.hypothetical {
+            let slot = |d: &DeclaredType| crate::executor::parse_host_slot(&self.hosts, d);
+            let matches = nd >= nagg
+                && (0..nagg).all(|i| {
+                    match (
+                        slot(&a.declared_args[nd - nagg + i]),
+                        slot(&a.declared_args[nd + i]),
+                    ) {
+                        (Ok(d), Ok(g)) => d.name() == g.name(),
+                        _ => true,
+                    }
+                });
+            if !matches {
+                return Err(EngineError::new(
+                    SqlState::InvalidFunctionDefinition,
+                    format!(
+                        "host aggregate {}: a hypothetical-set aggregate must have direct arguments matching its aggregated arguments",
+                        a.name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The kind of `name` in this registry: a built-in name's (`true`), else the kind of the host
     /// registration that took it first (a host function's or a host aggregate's).
     pub(crate) fn name_kind(&self, name: &str) -> Option<(FuncKind, bool)> {
         if let Some(k) = crate::executor::builtin_func_kind(name) {
             return Some((k, true));
         }
-        if self.is_aggregate(name) {
-            return Some((FuncKind::Aggregate, false));
+        if let Some(a) = self.aggregates.iter().find(|a| a.name == name) {
+            return Some((a.kind(), false));
         }
         self.function_kind(name).map(|k| (k, false))
     }
@@ -804,6 +986,15 @@ impl crate::extension::ExtensionRegistry {
     /// when none is registered.
     pub(crate) fn is_aggregate(&self, name: &str) -> bool {
         self.aggregates.iter().any(|a| a.name == name)
+    }
+
+    /// Whether `name` is a host ordered-set aggregate's (one kind per name, D10, so every overload
+    /// of it is one).
+    pub(crate) fn is_ordered_set_aggregate(&self, name: &str) -> bool {
+        self.aggregates
+            .iter()
+            .find(|a| a.name == name)
+            .is_some_and(|a| a.ordered_set)
     }
 
     /// The ids of every host aggregate with this name and arity, in registration order.
@@ -904,6 +1095,12 @@ fn same_agg_sig(a: &HostAggregate, b: &HostAggregate) -> bool {
         }
         _ => false,
     }
+}
+
+/// "aggregated " for an ordered-set aggregate (whose step takes its aggregated arguments), ""
+/// otherwise, for a registration message.
+fn aggregated_word(a: &HostAggregate) -> &'static str {
+    if a.ordered_set { "aggregated " } else { "" }
 }
 
 /// A generic aggregate's argument types: a concrete scalar slot's type, the placeholder otherwise.
@@ -1026,10 +1223,10 @@ impl HostAggCall {
     /// nothing otherwise. Charged only for a row the fold added.
     pub(crate) fn retained_bytes(&self, v: &Value) -> i64 {
         let a = &*self.agg;
-        if !a.keeps_inputs || a.arg_types.is_empty() {
+        if !a.keeps_inputs || a.aggregated_count() == 0 {
             return 0;
         }
-        if a.arg_types.len() == 1 {
+        if a.aggregated_count() == 1 {
             return crate::memsize::value_bytes(v);
         }
         match v {
@@ -1057,7 +1254,7 @@ impl HostAggCall {
         let a = &*self.agg;
         let mut none: [Value; 0] = [];
         let mut one;
-        let args: &mut [Value] = match a.arg_types.len() {
+        let args: &mut [Value] = match a.aggregated_count() {
             0 => &mut none,
             1 => {
                 one = [v];
@@ -1077,7 +1274,7 @@ impl HostAggCall {
         if a.step_strict && args.iter().any(|x| matches!(x, Value::Null)) {
             return Ok(false);
         }
-        for (slot, x) in a.arg_types.iter().zip(args.iter_mut()) {
+        for (slot, x) in a.arg_types[a.num_direct..].iter().zip(args.iter_mut()) {
             coerce_sig_arg(slot, x);
         }
         if !*started {
@@ -1115,7 +1312,7 @@ impl HostAggCall {
         sess: Option<AggSession<'_>>,
     ) -> Result<bool> {
         let a = &*self.agg;
-        let mut args: Vec<Value> = match a.arg_types.len() {
+        let mut args: Vec<Value> = match a.aggregated_count() {
             0 => Vec::new(),
             1 => vec![v],
             _ => match v {
@@ -1133,7 +1330,7 @@ impl HostAggCall {
             *count = 0;
             return Ok(true);
         }
-        for (slot, x) in a.arg_types.iter().zip(args.iter_mut()) {
+        for (slot, x) in a.arg_types[a.num_direct..].iter().zip(args.iter_mut()) {
             coerce_sig_arg(slot, x);
         }
         let next = self.call_charged(StepFn::Inverse, cur, &args, m, sess)?;
@@ -1247,36 +1444,71 @@ impl HostAggCall {
 
     /// The aggregate's result from its final state: the state without a final function; NULL for
     /// a NULL state under a strict final (no call); else final(state), called under a context on
-    /// `m` (`None`: unmetered) reading the session `sess`, checked against the result type.
+    /// `m` (`None`: unmetered) reading the session `sess`, checked against the result type. An
+    /// ordered-set aggregate's final also takes the call's direct arguments `direct`, and under a
+    /// strict final a NULL one gives NULL without a call (PostgreSQL's finalize_aggregate).
     pub(crate) fn finalize(
         &self,
         state: Value,
+        mut direct: Vec<Value>,
         m: Option<&mut Meter>,
         sess: Option<AggSession<'_>>,
     ) -> Result<Value> {
         let a = &*self.agg;
-        let f = match &self.sql {
-            Some(fns) => fns.final_fn.as_ref(),
-            None => a.final_fn.as_ref(),
+        let out = if a.ordered_set {
+            let f = match &self.sql {
+                Some(fns) => fns.os_final.as_ref(),
+                None => a.os_final.as_ref(),
+            };
+            let Some(f) = f else {
+                return Ok(state);
+            };
+            for (slot, x) in a.arg_types[..a.num_direct].iter().zip(direct.iter_mut()) {
+                coerce_sig_arg(slot, x);
+            }
+            if a.final_strict
+                && (matches!(state, Value::Null) || direct.iter().any(|x| matches!(x, Value::Null)))
+            {
+                return Ok(Value::Null);
+            }
+            let mut ctx = HostContext::for_aggregate(
+                &a.name,
+                a.volatility,
+                sess,
+                m,
+                self.coll.as_ref(),
+                Some(&self.info),
+            );
+            let out = f(&mut ctx, &state, &direct)?;
+            if let Some(e) = ctx.unreported() {
+                return Err(e);
+            }
+            out
+        } else {
+            let f = match &self.sql {
+                Some(fns) => fns.final_fn.as_ref(),
+                None => a.final_fn.as_ref(),
+            };
+            let Some(f) = f else {
+                return Ok(state);
+            };
+            if matches!(state, Value::Null) && a.final_strict {
+                return Ok(state);
+            }
+            let mut ctx = HostContext::for_aggregate(
+                &a.name,
+                a.volatility,
+                sess,
+                m,
+                self.coll.as_ref(),
+                Some(&self.info),
+            );
+            let out = f(&mut ctx, &state)?;
+            if let Some(e) = ctx.unreported() {
+                return Err(e);
+            }
+            out
         };
-        let Some(f) = f else {
-            return Ok(state);
-        };
-        if matches!(state, Value::Null) && a.final_strict {
-            return Ok(state);
-        }
-        let mut ctx = HostContext::for_aggregate(
-            &a.name,
-            a.volatility,
-            sess,
-            m,
-            self.coll.as_ref(),
-            Some(&self.info),
-        );
-        let out = f(&mut ctx, &state)?;
-        if let Some(e) = ctx.unreported() {
-            return Err(e);
-        }
         if a.def.is_some() {
             return Ok(out); // checked by the final function's call
         }
