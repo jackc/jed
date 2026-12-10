@@ -67,9 +67,9 @@ The `result` field is one field that holds *either* a scalar id from
 [../types/scalars.toml](../types/scalars.toml) *or* a reserved non-scalar id. The one
 remaining reserved id is:
 
-- `promoted` — the common promoted operand type of an arithmetic operator: `i16 + i16
-  → i16`, `i16 + i64 → i64` (the higher-`rank` operand wins, per the promotion
-  tower in [../types/compare.toml](../types/compare.toml)). It is reserved rather than a
+- `promoted` — the common operand type of an arithmetic operator: `i16 + i16 → i16`,
+  `i16 + i64 → i64` (the higher-`rank` operand wins, per the promotion tower in
+  [../types/compare.toml](../types/compare.toml); PostgreSQL's `oprresult` for each pair). It is reserved rather than a
   concrete scalar because the actual result type is computed per call from the operands.
 
 One unified field means every consumer (and the coherence checker) validates the result
@@ -114,7 +114,7 @@ the `null` field:
   NOT DISTINCT FROM NULL` is TRUE, `1 IS NOT DISTINCT FROM NULL` is FALSE, and two present
   integers compare exactly as `=` would. `IS DISTINCT FROM` is its negation. This is the
   one discipline that separates these two operators from the propagating comparisons:
-  their operand contract (`integer × integer`, `promote`) and `boolean` result are
+  their operand contract (`integer × integer`, one operator per type pair) and `boolean` result are
   identical to `=`; only the NULL handling differs. The cores implement it by short-
   circuiting the two NULL cases (both-NULL → "same", one-NULL → "distinct") and otherwise
   deferring to three-valued `=`, which is definite when neither side is NULL.
@@ -136,31 +136,33 @@ jed has no such fold (`expr/strict_call_evaluates_all_arguments.test`, override 
 ## 4. Operand resolution by reference, not duplication
 
 A single comparison operator accepts many operand pairs: `i16 = i64`, `i32 < i16`,
-and so on. The catalog expresses this with **operand families** plus a **resolution
-reference**, not an enumerated overload per type pair:
+and so on. The catalog expresses this with **operand families**, one row per operator and
+family pair, not an enumerated row per type pair:
 
 ```
 arg_families   = ["integer", "integer"]
-arg_resolution = "promote"
+arg_resolution = "none"
 ```
 
-`arg_resolution = "promote"` means "reconcile a mixed-width pair by the promotion tower in
-[../types/compare.toml](../types/compare.toml)" — widen both to the common (higher-`rank`)
-type, then compare as one integer. The catalog states the operator's *contract*; the
-*reconciliation* is deferred to the table that owns it. `compare.toml` already holds the
-promotion strategy (`max-rank`), the comparability matrix, and the NULL logic; restating
-any of it here would duplicate canonical data and drift.
+The row registers once per **member type pair** — PostgreSQL's per-pair operators (`int2 =
+int4` is `int24eq`, `int2 + int4` is `int24pl`) — each running its kernel (kernels.toml) at the
+pair's own types, with no promotion first ([builtin-registration.md](builtin-registration.md) §8
+item 14). An arithmetic row's `result = "promoted"` is the pair's higher-`rank` type
+([../types/compare.toml](../types/compare.toml) `max-rank`), PostgreSQL's `oprresult`: `i16 +
+i32` is `i32`, `i16 + i16` is `i16` and overflows there. An operator's integer literal is `i32`
+or `i64` as PostgreSQL types it ([types.md](types.md) §6), so `i16col + 1` is `int2 + int4`.
 
-The rejected alternative was an **enumerated** catalog: one entry per concrete
-`(left, right)` pair (~45 rows for five operators over the nine integer pairs). It is
-flat but re-encodes the promotion tower into the catalog, grows quadratically as families
-(decimal, text, …) arrive, and creates two places that must agree about which pairs are
-comparable. Family + reference keeps it one row per operator forever.
+The catalog keeps the family form rather than enumerating ~45 rows for five operators over the
+nine integer pairs: the pairs are the product of the families' members, so enumerating them
+would restate scalars.toml and grow quadratically as families arrive. `arg_resolution =
+"promote"` (widen the arguments to their common type first) survives only on the
+`generate_series` set-returning rows.
 
 The coherence checker ([../functions/verify.rb](../functions/verify.rb)) enforces the
-division: every `arg_families` entry must be a real `family` in `scalars.toml`, and a
-`promote` resolution must name an operand pair that `compare.toml` actually lists as
-comparable with a promotion rule for the family.
+division: every `arg_families` entry must be a real `family` in `scalars.toml`, every operator
+row's `arg_resolution` is `"none"`, and a `promote` resolution (a set-returning row) must name
+an operand pair that `compare.toml` actually lists as comparable with a promotion rule for the
+family.
 
 ## 5. `<=` and `>=` are primitive, definable as Kleene-OR
 
@@ -198,8 +200,9 @@ operator descriptor table so the value is one authored number, not three hand-co
 
 ## 7. Arithmetic result type and overflow boundary
 
-An arithmetic operator's `result = "promoted"` is the higher-`rank` operand type (the same
-promotion tower comparisons use, §4). The computed value is range-checked against **that**
+An arithmetic operator's `result = "promoted"` is the higher-`rank` operand type of its type
+pair (the same promotion tower comparisons use, §4; `i16 + i32` is `i32`, PostgreSQL's
+`int24pl`). The computed value is range-checked against **that**
 type, so `i16 + i16` overflows at the `i16` boundary (`30000 + 30000` traps `22003`),
 not at `i64`'s — the type-faithful behavior, matching PostgreSQL's `smallint + smallint`.
 This is a deterministic, cross-core-identical decision (CLAUDE.md §8): every core computes
@@ -309,7 +312,7 @@ A scalar function may still *contain* an aggregate (`abs(sum(x))`) — its argum
 in the same context the call sits in, so `sum` inside it is collected in a projection and
 rejected `42803` in a `WHERE`.
 
-**`arg_resolution = "none"`.** Unlike a binary arithmetic/comparison operator, a scalar
+**`arg_resolution = "none"`.** Like a binary arithmetic/comparison operator, a scalar
 function does **not** reconcile its arguments to one common type: `round(numeric, integer)`
 keeps a decimal value and an integer count side by side. Each argument is matched to its
 declared family directly; there is no promotion *between* arguments. A call that matches no row

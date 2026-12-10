@@ -387,9 +387,10 @@ each of these keys is an **equality key**: two values are equal iff their keys a
 not the body that holds: the float key canonicalizes `-0` to `+0` and every NaN to one NaN (both
 equal under PG's float `=`, [float.md](float.md)), and the `interval` key is the 128-bit span, which
 `'1 month'` and `'30 days'` share exactly as PG's `interval_eq` equates them
-([encoding.md](encoding.md) §2.10). A query operand of another type never reaches the opclass: a
-mixed-width compare (`f32_col = f64_value`) binds as a compare on the wider type, whose column
-side is a cast, not the bare column the opclass matches. The `gist_scalar_float_interval` suite
+([encoding.md](encoding.md) §2.10). A query operand of another width of the key's family (an
+`f64` beside an `f32` key — the per-pair `float48eq`, an `i32` beside an `i16` key) is converted
+to the key's type when it converts exactly, else it equals no key and the gather is empty
+([builtin-registration.md](builtin-registration.md) §8 item 14). The `gist_scalar_float_interval` suite
 pins the equal-but-distinct-body cases. A host type
 is admitted by the same rule when it registers no GiST opclass of its own: one of class `int*` or
 `bytes(n)` takes the scalar `=` opclass, one of class `varbytes` stays `42704`

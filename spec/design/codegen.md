@@ -149,7 +149,8 @@ eval *logic* they dispatch to stays hand-written (§2).
   that every operator row and every scalar function row no resolver hook types is implemented by
   exactly one kernel per argument-type tuple, every aggregate row by exactly one aggregate kernel per
   argument-type tuple, and every window row by exactly one window kernel per
-  call form (check 28: a promoting row's tuples are each type with itself, a polymorphic row's its
+  call form (check 28: an operator row's tuples are every pair of its families' member types —
+  PostgreSQL's per-pair operators, builtin-registration.md §8 item 14 — a polymorphic row's its
   families, an aggregate row's `numeric` pseudo-family its integer, decimal and float members, a
   window row's forms its `args` shape's); each
   generated kernel row carries its `builtin` entries, its `host` offer, for a window kernel its

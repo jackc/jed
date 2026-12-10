@@ -151,7 +151,9 @@ arm or a dedicated node kind — so nothing pays the callback path that does not
 plan-time binding of callbacks stays layout-classes §14 item 2's open question.
 
 Each engine kernel declares the **contract** its compiled code assumes: the layout classes of its
-arguments and result (`int64_add`: two `int64`-class values, an `int64`-class result), or, for a
+arguments and result (`int64_add`: two values of class `int16`, `int32` or `int64`, widened
+exactly, and an `int64`-class result — PostgreSQL's `int28pl` is `int8` arithmetic on an `int2`
+argument, §8 item 14), or, for a
 kernel that relies on a value invariant no class guarantees, the specific types whose values
 satisfy it (`text_lower` reads valid UTF-8, so it takes `text` and the types whose input guarantees
 it). A registration whose types do not meet its kernel's contract is `22023` at registration. The
@@ -1639,9 +1641,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         of the 158 operator rows (the integer arithmetic and text `||` kernels already named theirs):
         the connectives, the comparisons per family, `LIKE` / `ILIKE` and the regular-expression
         matches, the null tests, arithmetic per family and each mixed temporal pair, `||` and the
-        array and range containment, positional and set operators. A promoting row (`arg_resolution
-        = "promote"`) runs its kernel only at each type with itself, its operands promoted first, so
-        check 28 counts those tuples; a polymorphic row's kernel takes **polymorphic slots** (`{
+        array and range containment, positional and set operators. An operator row over a family
+        pair runs its kernel at every pair of member types (§8 item 14), so check 28 counts those
+        tuples; a polymorphic row's kernel takes **polymorphic slots** (`{
         polymorphic = "anyarray" }`, the pseudo-types a host signature spells, §3.1 item 2), which no
         registration's type meets. Each core binds an operator's node through its row's kernel at the
         types the row runs at (a bare `NULL` operand taking the row its sibling and the result
@@ -2084,6 +2086,32 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     oracle-checked. The other special adaptations (`timestamp + '1 day'` reading the literal as an
     interval, jsonb `-` as delete) are expressed as PostgreSQL resolves them, an unknown literal
     resolved against the candidate set.
+    *Built 2026-12-10 (all cores).* The count was 30 `promote` rows, not 32: 26 operator rows and
+    the 4 `generate_series` set-returning rows. The 26 operator rows are now `arg_resolution =
+    "none"`, each registering per member type pair: over `integer` the comparisons `= <> < > <= >=`
+    and `IS [NOT] DISTINCT FROM` (8 rows) and `+ - * / %` (5 rows) at 9 pairs each, and over
+    `float` the same 13 rows at 4 pairs each (`%` over floats a jed extension PostgreSQL lacks;
+    PostgreSQL's integer `%` is same-type only, reached through the free widening, so jed's mixed
+    `%` pairs are observably the same). Arithmetic results are PostgreSQL's `oprresult`, the pair's
+    higher-ranked type, so `i16 + i16` overflows at `i16` (`22003`). A mixed float pair runs at
+    `f64` in one node, with no `f32 → f64` cast node (cost.md "Mixed-width floats"). Kernels stay
+    one per family and width: the `int32_*` slots take classes `int16`/`int32` and the `int64_*`
+    slots `int16`/`int32`/`int64`, bound at each pair's types, as PostgreSQL's `int24pl` is `int4`
+    arithmetic on an `int2` argument; per-pair kernels would add 45 integer and 20 float kernels
+    computing the same values. An operator's integer literal is `i32` if it fits, else `i64`, and a
+    numeric literal beside a float is `f64` (an `f64` constant that is exactly an `f32` narrows
+    beside an `f32` operand); an unknown operand assumes the other operand's type, and a parameter
+    beside an integer literal takes the literal's type (types.md §6). `x = ANY(arr)` pairs a numeric
+    literal `x` the same way. A float key is bounded by a value of the other width converted
+    exactly. An arithmetic operator over only bare string literals or `NULL` is PostgreSQL's `42725`
+    (error-fields.md §11.7). The 4 `generate_series` rows keep `promote`: they are a set-returning
+    function typed by its `FROM` hook, not operators. 11 ledger entries closed (the out-of-range
+    literal `22003`s, `real_col = 0.1` and its `ANY` twin, and one parameter-width entry). Corpus
+    moves: `types/literals`, `expr/not_equal`, `between`, `in_list`, `is_distinct_from`,
+    `params/binding` (a parameter beside `1` is `i32`), `query/scalar_foundations` (`6 * 7` is
+    `i32`), `types/float_literal_adaptation`, the `types/float_mixed_width` costs and access paths,
+    and new `expr/arithmetic` records, all oracle-checked. The context-free literal default (`SELECT
+    1`, a bare `ARRAY[3]`) stays `i64` (types.md §6, array-functions.md §10.2).
 15. **The `numeric` pseudo-family of the two-argument statistics aggregates** (found building step
     6c item 3). `covar_pop`, `covar_samp`, `corr` and the `regr_*` aggregates (11 rows) take a
     `numeric` pseudo-family (the integer, decimal and float members), which is no signature family.

@@ -867,9 +867,11 @@ is a `like_escape(text, text)` argument ([grammar.md](grammar.md) §22), so a pa
 `SELECT $1`, or a gap in `$1..$N`) is `42P18 indeterminate_datatype`. Conflicting inferences for
 the same index (`i16` here, `text` there) are `42804 datatype_mismatch`. Repeated scalar
 integer constraints bind at their widest width, while each occurrence retains its local
-expression type. Two adaptable operands
-with no anchoring type (`$1 = $2`, `$1 = 5`) default the parameter to `i64`, matching the
-existing integer-literal default (a documented local-consistency divergence from PG).
+expression type. A parameter operand beside an integer literal takes the literal's PostgreSQL type
+(`$1 = 5` and `$1 + 1` type `$1` `i32`; `$1 < 5000000000` `i64`), beside a decimal literal
+`decimal` ([types.md](types.md) §6). Two parameters, or a parameter beside a string literal, with
+no anchoring type (`$1 = $2`) default the parameter to `i64`, matching the context-free
+integer-literal default (a documented local-consistency divergence from PG).
 
 **Container-typed parameters.** A parameter's type may be an array, a range, or a named composite
 type, not only a scalar. PostgreSQL's rule carries over: an untyped operand facing a container

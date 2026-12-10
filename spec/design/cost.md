@@ -129,19 +129,23 @@ hard-fenced inputs retain their staged policies ([estimator.md §9–§10](estim
   generated column** is not a leaf: it is its expansion, charged like the written-out expression,
   plus one `operator_eval` for an assignment coercion to the column type and two for a
   NULL-extension guard when present ([generated-columns.md §5.5](generated-columns.md)).
-- **Mixed-width floats.** The `f32 → f64` widening ([float.md](float.md) §2) is an implicit
-  **`cast` node** wherever the resolver builds an expression node over an `f32` operand that must
-  be `f64`: a comparison operator (`=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, and the
-  `IN`-list / `BETWEEN` / simple-`CASE` comparisons that desugar to them), an arithmetic operator,
-  a float function whose result is `f64` (every one but `abs`, which keeps its operand's width),
-  a `CASE` / `COALESCE` / `GREATEST` / `LEAST` arm (§ "Set operations" below), and an element of a
-  flat `ARRAY[…]` constructor whose element type is `f64` ([array.md](array.md) §1). The cast charges one
-  `operator_eval` each time it is evaluated; two `f32` operands need none. A comparison made
-  **inside one node** against values the resolver did not take as operands — `NULLIF`, a row or
-  record comparison, `= ANY` / `ALL` over an array or a subquery, `IN (subquery)` — widens those
-  values inside the node and charges nothing extra, as do the set-operation and `VALUES` unifications.
-  A cast operand is not a key source, so a mixed-width pair never bounds a scan, an index, or an
-  index-nested-loop inner: `f32col = f64value` scans with the comparison as its residual filter.
+- **Mixed-width floats.** A comparison operator (`=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT]
+  DISTINCT FROM`, and the `IN`-list / `BETWEEN` / simple-`CASE` comparisons that desugar to them)
+  and an arithmetic operator over an `f32` and an `f64` operand are PostgreSQL's per-pair operator
+  (`float48eq`, `float84pl`, …): **one node** that widens its `f32` operand exactly inside and
+  charges one `operator_eval`, like a same-width pair ([builtin-registration.md](builtin-registration.md)
+  §8 item 14). The `f32 → f64` widening ([float.md](float.md) §2) is an implicit **`cast` node**
+  only where the resolver builds an expression over an `f32` value that must be `f64`: a float
+  function whose result is `f64` (every one but `abs`, which keeps its operand's width), a `CASE` /
+  `COALESCE` / `GREATEST` / `LEAST` arm (§ "Set operations" below), and an element of a flat
+  `ARRAY[…]` constructor whose element type is `f64` ([array.md](array.md) §1); the cast charges
+  one `operator_eval` each time it is evaluated. A comparison made **inside one node** against
+  values the resolver did not take as operands — `NULLIF`, a row or record comparison, `= ANY` /
+  `ALL` over an array or a subquery, `IN (subquery)` — widens those values inside the node and
+  charges nothing extra, as do the set-operation and `VALUES` unifications. A mixed-width pair
+  bounds a scan, an index or an index-nested-loop inner like a same-width one: the source is
+  converted to the key's width exactly (an `f32` is the equal `f64`; an `f64` is that `f32` when it
+  is exactly one, else it equals no key — an empty equality, a dropped range endpoint).
   The integer tower and the integer → `decimal` promotion are value conversions inside the
   comparison, arithmetic, `CASE` / `COALESCE` / `GREATEST` / `LEAST` or `ARRAY[…]` node (no cast,
   nothing charged); a promoted *column* source of a key bound
@@ -1152,8 +1156,8 @@ a **promoted** numeric type is converted to the key's type per outer row, as a p
 element is (above): an integer of another width is range-checked, an integer against a `decimal`
 key is the equal decimal, and a `decimal` against an integer key is that integer when it is
 integral and in range — otherwise it equals no key, so an equality bound is empty and a range
-endpoint is dropped (a wider, still-sound scan; the full predicate is the residual). A mixed-width
-float pair is never a source (its `f32` side is a cast, § "Mixed-width floats"). **Reading the `ON` is sound here** (unlike the
+endpoint is dropped (a wider, still-sound scan; the full predicate is the residual). A float source
+of the other width converts the same way (§ "Mixed-width floats"). **Reading the `ON` is sound here** (unlike the
 constant path): the inner is re-materialized per outer row, so a LEFT join's NULL-extension is driven
 per outer row by whether *its* bounded scan (re-checked against the full `ON`) yields a match — an
 empty bound NULL-extends that outer row, exactly as a full scan with no match would. **Gated to the

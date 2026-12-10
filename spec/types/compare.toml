@@ -25,9 +25,11 @@ schema_version = 1
 # No core reads these rows (verify.rb's catalog checks do).
 
 # --- promotion tower ---------------------------------------------------------
-# When two values of the same family meet, both promote to a common type before
-# comparison. For the integer family the common type is the operand with the
-# higher `rank` in scalars.toml (widening is always lossless). i16 < i32 < i64.
+# The ordered members of a family. For the integer family the common type of two members is the
+# one with the higher `rank` in scalars.toml (widening is always lossless). i16 < i32 < i64. The
+# operators do not promote first: each type pair has its own operator (PostgreSQL's int24eq,
+# int28pl, …), compared by value, and an arithmetic pair's result is this common type
+# (../design/builtin-registration.md §8 item 14).
 [[promotion]]
 family = "integer"
 strategy = "max-rank"
@@ -133,7 +135,7 @@ strategy = "none"
 [[comparable]]
 left_family = "integer"
 right_family = "integer"
-via = "promote"          # promote both to the common type, then compare as integers
+via = "promote"          # a tower: one operator per type pair, compared by value
 
 # text × text only. via = "none": both operands are already text, so no promotion;
 # compare by the `C` collation (byte / code-point order over UTF-8). text × integer
@@ -257,8 +259,9 @@ left_family = "time"
 right_family = "time"
 via = "none"
 
-# float × float (either width). via = "promote": a mixed-width pair widens to the higher rank
-# (f32 -> f64) via the tower, then compares. Operands compare by the TOTAL order (below):
+# float × float (either width). via = "promote": a tower, one operator per type pair (PostgreSQL's
+# float4eq, float48eq, float84eq, float8eq); a mixed-width pair compares at f64 in one node (the
+# f32 operand widens exactly, no cast node). Operands compare by the TOTAL order (below):
 # -0 = +0, NaN = NaN, NaN is the largest value (PG float btree order — NOT raw IEEE, where NaN is
 # unordered). So `NaN = NaN` is TRUE and two NaNs dedup. float vs ANY other family (incl. integer
 # and decimal) is NOT listed, so it has no operator (42883) — float is a strict island, requiring an

@@ -209,7 +209,7 @@ Resolution of a generic-path call `f(a₁ … aₙ)` becomes:
   ([types.md](types.md) §6), so this is literal adaptation, not a conversion.
 - Everything else — a value, or an integer constant bound for a `decimal` slot — keeps its resolved
   expression and converts inside the call: an integer to a wider integer or to `decimal` at scale 0,
-  an `f32` to `f64`, as the arithmetic and comparison promotions do. The built-in kernels with a
+  an `f32` to `f64`, as the per-pair arithmetic and comparison operators widen a narrower operand. The built-in kernels with a
   `decimal` slot accept an integer value; a host kernel's arguments are converted to its declared
   types before it runs, on the row and batch paths alike, so the batch ABI
   ([extensibility.md](extensibility.md) §4.2.1) is unchanged.
@@ -323,8 +323,9 @@ column was `42883`; the pass gives them the same implicit conversions built-ins 
   The pass selects the `decimal` row, with the same result type, value and cost.
   `abs(integer)` and `to_char(integer, text)` stay, because PostgreSQL has them natively.
 - **`arg_resolution = "promote"` on function rows** and `promote_scalar_pair` in each core. Every
-  case it handled is a cost-ranked instance (§4.1). The field stays meaningful for operators and
-  set-returning functions.
+  case it handled is a cost-ranked instance (§4.1). The field stays meaningful only for the
+  `generate_series` set-returning rows: the operator rows dropped it too, each registering per type
+  pair ([builtin-registration.md](builtin-registration.md) §8 item 14).
 - **Four oracle overrides** that recorded `42883` for an integer call (`sqrt(4)`, `sqrt(2)`,
   `ln(2)`, `power(2, 10)`) became value overrides (§6), as did the corpus's `sign(2)`. Float-only
   calls like `sin(1)` match PostgreSQL outright. The two float-island overrides (`power(f, i)`,

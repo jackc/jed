@@ -219,14 +219,16 @@ cleanly when widened to 64-bit).
 See [../types/compare.toml](../types/compare.toml).
 
 **Promotion tower.** The three integer types form one ordered family by `rank`:
-`i16 (1) < i32 (2) < i64 (3)`. When two integers meet, both promote to the
-higher-ranked type (`strategy = "max-rank"`) and are compared there. Widening is always
-lossless, so promotion never loses information or traps.
+`i16 (1) < i32 (2) < i64 (3)`. Every integer type pair has its own operator, as PostgreSQL has
+`int24eq`, `int28pl`, …: a mixed pair compares by value, and arithmetic over it yields the
+higher-ranked type (`strategy = "max-rank"`, PostgreSQL's `oprresult`) — `i16 + i32` is `i32`,
+`i16 + i16` stays `i16` and overflows there ([builtin-registration.md](builtin-registration.md) §8
+item 14). Widening is always lossless, so it never loses information or traps.
 
 **Comparability.** Only listed `(family, family)` pairs may be compared; for everything else no
 comparison operator exists, PostgreSQL's `42883` "operator does not exist"
 ([error-fields.md](error-fields.md) §10.2). There are three rules: `integer × integer` (`via = "promote"` —
-widen to the common type, then compare), `text × text` (`via = "none"` — both are already text,
+one operator per type pair, compared by value), `text × text` (`via = "none"` — both are already text,
 compare by the `C` collation; §11), and `boolean × boolean` (`via = "none"` — compare by value,
 false `<` true; §9). The comparison operators (`= < > <= >=` and `IS [NOT] DISTINCT FROM`) are
 **overloaded** across these families (one catalog row per signature —
@@ -407,11 +409,12 @@ takes the cast target as its type (`$1 :: int` types `$1` as int — [api.md](ap
 
 ## 6. Integer-literal typing
 
-A bare integer literal (`1000`, `-32768`) is an **untyped integer constant** — in the
-spirit of Go's and Rust's untyped constants. It has no intrinsic type; it acquires one from
-its **context**, and **traps `22003`** if its value does not fit that context type. This
-keeps a literal from silently forcing a width, and makes `WHERE small = 100000` (where
-`small` is `i16`) a type error rather than a value that silently never matches.
+A bare integer literal (`1000`, `-32768`) is an **untyped integer constant** where a context
+supplies its type (an assignment, a cast), and **traps `22003`** if its value does not fit that
+context type. As an **operator operand** it has PostgreSQL's type instead: `i32` when the value
+fits, else `i64` — PostgreSQL's `int4`/`int8` — so `WHERE small = 100000` (where `small` is `i16`)
+is the ordinary `int2 = int4` comparison, false for every row, never an error
+([builtin-registration.md](builtin-registration.md) §8 item 14).
 
 - **Lexing first.** A literal is an unsigned magnitude of digits (the sign is the
   unary-minus operator); a magnitude beyond `2^63` is a *syntax* error (`42601`,
@@ -421,50 +424,42 @@ keeps a literal from silently forcing a width, and makes `WHERE small = 100000` 
 - **Assignment context** (`INSERT ... VALUES`, `UPDATE ... SET col = lit`): the context is
   the target column's type. The literal adapts to it — accepted iff in range, else `22003`.
 - **Cast context** (`CAST(lit AS T)`): the context is `T`; range-checked, else `22003`.
-- **Comparison context** (`col <op> lit`): the context is the column's type. The literal
-  adapts to it; if out of range the predicate **traps `22003` deterministically, before any
-  row is scanned** — a literal that cannot be represented in the column's type is a type
-  error, not a silent non-match, for every operator (`=`, `<`, `>`, `<=`, `>=`). In range,
-  the comparison proceeds within that type (no promotion needed). A `NULL` literal is exempt
-  (it is the absence of a value).
+- **Operator context** (`col <op> lit`, `a + lit`, `lit + lit`, for the comparisons, `IS [NOT]
+  DISTINCT FROM` and `+ - * / %`): the literal is `i32` if it fits, else `i64`, and the operator
+  is the type pair's own (§4): `small = 100000` is `int2 = int4` (false, no trap), `id =
+  5000000000` is `int4 = int8`, `small + 1` is `i32` arithmetic, `1000 + 1` is `i32 + i32`, and
+  `2147483647 + 1` overflows `i32` (`22003`), all as in PostgreSQL. A *computed* result outside
+  the result type traps `22003` at run time (`small + small` over `i16`). Beside a float operand a
+  numeric literal (integer or decimal) is `f64` (float.md §4). A `NULL`, string literal or
+  parameter operand is PostgreSQL's unknown and assumes the other operand's type; a parameter
+  beside an integer literal takes the literal's type, beside a decimal literal `decimal`
+  ([api.md](api.md) §5). An arithmetic operator whose every operand is a bare string literal or
+  `NULL` (`NULL + NULL`, `-'1'`) is PostgreSQL's `42725` "operator is not unique"
+  ([error-fields.md](error-fields.md) §11.7). The unary-minus fold (`-lit`) is one negative
+  literal, typed like any literal. A **string literal** beside a `timestamp`/`timestamptz`
+  operand is resolved against the candidate operators as PostgreSQL resolves the unknown-typed
+  literal: under `-` it assumes the sibling's type (`ts - '2023-01-01'` is a timestamp
+  difference), and under `+` it is **`interval`** (`ts + '1 day'`, `'1 day' + ts`), the only `+`
+  over a timestamp taking an interval ([interval.md §5](interval.md)); a non-interval string is
+  then the interval parser's `22007`.
 - **No context** (a bare projected literal, `SELECT 1000`): defaults to **i64**, the
   widest integer.
 
-- **Arithmetic context** (`a <op> lit`): an untyped literal operand adapts to the *other*
-  operand's type — `small + 1000` types the literal `1000` as `i16` and traps `22003` at
-  resolve if it does not fit (here it does not: `1000` fits, but `small + 100000` traps).
-  A literal meeting only literals (`1000 + 1`) has no column context, so both default to
-  `i64`. The result type is then the promotion of the operand types (§3, §4), and a
-  *computed* result outside that type still traps `22003` at run time (`30000 + 30000` over
-  `i16`). The unary-minus fold (`-lit`) is one negative literal, range-checked against its
-  context like any literal. A **string literal** beside a `timestamp`/`timestamptz` operand
-  adapts to the sibling's type (`ts - '2023-01-01'` is a timestamp difference) **except under
-  `+`**, where it adapts to **`interval`** (`ts + '1 day'`, `'1 day' + ts`) — the only `+` over a
-  timestamp takes an interval, which is how PostgreSQL resolves the unknown-typed literal
-  ([interval.md §5](interval.md)); a non-interval string is then the interval parser's `22007`.
-
-**Why this, not "smallest fitting" or "always i64".** Smallest-fitting makes ordinary
-arithmetic overflow surprisingly (`30000 + 30000` would be `i16 + i16`). Always-i64
-removes the type error in a comparison (an out-of-range literal would silently never match).
-Context-adaptation gives each literal exactly the type its use demands and surfaces an
-impossible literal as a `22003` the moment it is resolved — consistent with the strict cast
-matrix (§5: adaptation is a value-checked coercion, never a silent reinterpret), the
-promotion tower (§4: once typed, a literal participates like any value), and trap-on-overflow
-(§3).
+**Why this.** An assignment or cast context gives the literal exactly the type its use demands
+and surfaces an impossible literal as a `22003` the moment it is resolved — consistent with the
+strict cast matrix (§5: adaptation is a value-checked coercion, never a silent reinterpret) and
+trap-on-overflow (§3). Operators follow PostgreSQL (CLAUDE.md §1): a per-pair operator set with
+PostgreSQL's literal types gives PostgreSQL's results, result types and overflow points.
 
 **Deliberate PostgreSQL divergence (the no-context default).** PostgreSQL does *not* treat a
 bare integer constant as untyped: it assigns the **smallest fitting** type at parse time —
-`int4` if it fits, else `int8`, else `numeric` — independent of context. jed's untyped-constant
-model adapts to context instead, and where there is no context it defaults to **`i64`**, *not*
-PG's smallest-fitting `int4`. Two observable consequences, both intentional: (a) a context-free
-integer literal — including the elements of a bare `ARRAY[…]` constructor, which is a no-context
-position — is `i64`, so `ARRAY[1,2,3]` is `i64[]` where PG infers `int4[]`
-([array-functions.md §2/§5 #8](array-functions.md)); (b) literal-only arithmetic is more
-permissive than PG — `2000000000 + 2000000000` computes to `i64` `4000000000`, where PG
-overflows `int4` (`22003`). This is the one place jed's literal typing diverges from PG by
-default (CLAUDE.md §1/§8); the strict comparison/assignment behavior above matches the *intent*
-of a strict type system and is stricter than PG (PG silently returns no rows for
-`int2_col = 100000`, jed raises `22003`).
+`int4` if it fits, else `int8`, else `numeric` — independent of context. jed's operators type it
+the same way; where there is no context at all, jed defaults to **`i64`**, *not* PG's
+smallest-fitting `int4`. The observable consequence: a context-free integer literal — including
+the elements of a bare `ARRAY[…]` constructor, which is a no-context position — is `i64`, so
+`ARRAY[1,2,3]` is `i64[]` where PG infers `int4[]` ([array-functions.md §2/§5 #8](array-functions.md)),
+and `SELECT 1` is `i64` where PG's is `int4`. This is the one place jed's literal typing diverges
+from PG by default (CLAUDE.md §1/§8), pending a decision on context-free literal typing.
 
 **String literals adapt to a `bytea` context (the same principle).** A single-quoted literal
 is a `text` value by default (it has the one collation `C`; unlike an integer literal it has no

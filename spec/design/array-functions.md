@@ -594,6 +594,13 @@ from the hint order, not from a choice. The less accidental rule would also adap
 constructor when the right operand is a typed array, so that `ARRAY[1] <@ xs` resolves too.
 `expr/array_containment_literal_side.test` pins the current behavior.
 
+**Known consequence of the context-free default.** An operator types its integer literals as
+PostgreSQL does (`1 + 2` is `i32`, [builtin-registration.md](builtin-registration.md) §8 item 14),
+but a bare `ARRAY[3]` keeps the context-free `i64` default ([types.md](types.md) §6), and the hint
+reaches only literal elements, not an operator expression. So `ARRAY[3] @> ARRAY[1 + 2]` is
+`i64[] @> i32[]`, `42883`, where PostgreSQL (`int4[]` on both sides) returns TRUE; `ARRAY[3] @>
+ARRAY[1 + 2::i64]` resolves. This stands pending a decision on context-free literal typing.
+
 The result is **`boolean`** independent of the bound `ELEM`, so — unlike the builders (§5 #6) — an
 all-untyped-`NULL` pair (`NULL @> NULL`) is **not** `42P18`: the result type is determinable, and the
 operator evaluates to NULL at runtime (a degenerate case, out of the oracle corpus).
@@ -664,9 +671,12 @@ is `RExpr::Quantified { op: CmpOp, all: bool, lhs, array }`; no new evaluator sh
 
 ### 11.3 Resolution
 
-`x` (`lhs`) and the array operand are resolved with the **same literal adaptation** the comparison
-operators use (resolve both with no hint; a bare-literal `x` then adapts to the array's element type,
-and a bare `ARRAY[…]` operand adapts its elements to `x`'s type — the §5 #8 first-array-operand hint,
+`x` (`lhs`) and the array operand are resolved as the comparison operators pair their operands
+(resolve both with no hint; then a bare numeric-literal `x` beside an integer or float element type
+keeps PostgreSQL's type exactly as beside an `=` operand — `100000 = ANY(i16[])` is `int4 = int2`,
+`0.1 = ANY(f32[])` is `f64 = f32`, FALSE as in PostgreSQL ([builtin-registration.md](builtin-registration.md)
+§8 item 14) — any other bare literal or parameter `x` adapts to the array's element type, and a bare
+`ARRAY[…]` operand adapts its elements to `x`'s type — the §5 #8 first-array-operand hint,
 specialized to a scalar-vs-array pair). Then:
 
 1. the array operand must resolve to an **array** type `E[]`. A **non-array** right side (`1 = ANY(5)`)

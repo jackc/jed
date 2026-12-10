@@ -394,11 +394,12 @@ an `f64` column returns `f64`, but an integer or `numeric` column next to a floa
 `double precision` is an alias for `f64` in column declarations, casts, arrays, and typed
 string literals such as `DOUBLE PRECISION '1.5'`. Both words are bare SQL keywords.
 
-An `f32` next to an `f64` widens exactly to `f64` first, as PostgreSQL widens `real` to
+An `f32` next to an `f64` widens exactly to `f64`, as PostgreSQL widens `real` to
 `double precision`, so the comparison or arithmetic runs at `f64`. The widened `f32` keeps its
 binary value: `0.1::f32 = 0.1::f64` is false, because the `f32` nearest 0.1 is 0.100000001490116….
-The widening is an implicit cast (`cast(a as f64)` in `EXPLAIN (VERBOSE)`), so a comparison of an
-`f32` column with an `f64` value scans rather than using an index on that column.
+A number literal next to a float is an `f64`, as in PostgreSQL, so `f32_col = 0.1` is false too,
+while `f32_col = 2.5` (exactly representable at `f32`) matches. A comparison of an `f32` column with
+an `f64` value can still use an index on that column.
 
 `round(float, places)` rounds half away from zero, with negative `places` rounding to the left
 of the decimal point. A large finite value stays finite when its rounded result fits, and a
@@ -409,7 +410,10 @@ rounding unit larger than any finite float produces zero:
 ## Integers with defined overflow
 
 Integers are fixed-width (`i16`, `i32`, `i64`) and **trap on overflow** — there is no silent
-wraparound. Adding `1` to the largest `i16` raises error `22003`:
+wraparound. Arithmetic over two integers of different widths runs at the wider one, and an integer
+literal in an expression is an `i32` (an `i64` if it does not fit), as in PostgreSQL: `small + 1`
+is an `i32`, and `small = 100000` is simply false. Adding two `i16` values stays `i16`, so adding
+`1::i16` to the largest `i16` raises error `22003`:
 
 <LiveSql demo="overflowDemo" query={overflowDemo} rows={3} />
 

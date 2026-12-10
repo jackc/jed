@@ -210,7 +210,7 @@ These lexer facts are easy to get subtly wrong across cores, so the grammar pins
   *unsigned* magnitude of digits; `-5` is the unary-minus operator applied to `5`, and
   `- 5` with a space is now legal (it was a lex error when the sign was lexed into the
   literal). The parser folds unary-minus-of-a-literal into a single negative `Literal`
-  value, so the negative-literal range checks (types.md §6) are unchanged.
+  value, so the negative-literal typing and range checks (types.md §6) are unchanged.
   - **Magnitude range.** A magnitude must be `<= 2^63` (`9223372036854775808`); a larger
     one is a syntax error (`42601`), not a silent wrap. So that `i64`'s minimum is
     reachable, the lexer carries the magnitude *unsigned* (Rust `u64`, Go `uint64`, TS
@@ -3283,9 +3283,10 @@ grammar change AF5 makes — **no new tokens** (`ANY`/`SOME`/`ALL` are plain key
   NULL; else TRUE; **empty → TRUE**). A NULL array operand → NULL. This reuses the `IN`-list 3VL
   membership machinery (`x = ANY(arr)` ≡ `x IN (the elements)`), generalized to all five comparison
   operators and both quantifiers.
-- **Resolution.** `x` and the array operand are resolved with the same literal adaptation the
-  comparison operators use (a bare-literal `x` adapts to the element type; a bare `ARRAY[…]` adapts
-  to `x`'s type). The right operand must be an **array** — a non-array right side is **`42809`**
+- **Resolution.** `x` and the array operand are resolved as the comparison operators pair their
+  operands (a bare numeric-literal `x` beside an integer or float element keeps PostgreSQL's type,
+  any other bare-literal `x` adapts to the element type; a bare `ARRAY[…]` adapts to `x`'s type —
+  array-functions.md §11.3). The right operand must be an **array** — a non-array right side is **`42809`**
   (`op ANY/ALL (array) requires array on right side`, PG) — whose element type must be **comparable**
   with `x` (else `42883`, PG's `operator does not exist`). The result is always `boolean`. A bare
   untyped `NULL` array operand is **`42P18`** (jed's polymorphic indeterminate posture, §11).

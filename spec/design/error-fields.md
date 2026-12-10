@@ -639,7 +639,7 @@ query surfaces (CLAUDE.md §13). jed adds it as a sixth structured field.
 | a FROM-clause table or view name | `42P01` | the name — the database qualifier of `db.t` |
 | an `INSERT` / `UPDATE` / `DELETE` target, also in a writable CTE or under `EXPLAIN` | `42P01` | the name — the database qualifier of `db.t` |
 | a function call, aggregate, window function, or FROM-clause table function with no implementation for its arguments, or with several and none best | `42883`, `42725` | the function name; for a special form the keyword PostgreSQL rewrites from (`SUBSTRING`, `POSITION`, `OVERLAY`, the `AT` of `AT TIME ZONE`, the `LIKE` of `LIKE … ESCAPE`) |
-| an operator with no implementation for its operand types | `42883` | the operator token; the `NOT` of `NOT IN` / `NOT BETWEEN` / `NOT LIKE`, else the `IN` / `BETWEEN` / `LIKE` / `ILIKE` keyword; the `IS` of `IS [NOT] DISTINCT FROM`; the `NULLIF` keyword; the comparison of `op ANY` / `op ALL` |
+| an operator with no implementation for its operand types, or an arithmetic operator over only untyped operands | `42883`, `42725` | the operator token; the `NOT` of `NOT IN` / `NOT BETWEEN` / `NOT LIKE`, else the `IN` / `BETWEEN` / `LIKE` / `ILIKE` keyword; the `IS` of `IS [NOT] DISTINCT FROM`; the `NULLIF` keyword; the comparison of `op ANY` / `op ALL` |
 | a non-boolean argument of `WHERE`, `JOIN … ON`, `HAVING`, `AND`, `OR`, `NOT`, a searched `CASE WHEN`, `FILTER`, or `CHECK` | `42804` | the argument's location (below) |
 | a set of expressions with no common type: `CASE` results, `COALESCE`, `GREATEST` / `LEAST`, `ARRAY[…]` elements, a `VALUES` column, a set-operation column | `42804` | the location of the first expression that does not unify with those before it, in PostgreSQL's order: a `CASE`'s `ELSE` result first, then its `THEN` results; a set operation's right operand's column |
 | a value of the wrong type for its column: an `INSERT … VALUES` expression, an `INSERT … SELECT` column, an `UPDATE … SET` / `DO UPDATE SET` value | `42804` | the value's location |
@@ -713,8 +713,10 @@ The message names jed's type names and the operator's PostgreSQL name (`~~` for 
 row types). A row comparison of unequal sizes stays `42804` (PostgreSQL's `42601`). Where PostgreSQL
 accepts the pair through an implicit cast jed omits (`1::float8 = 1::int`) or reads a string
 literal as the other operand's type (`int_col = 'x'`, its `22P02`), jed's `42883` is a ledgered
-divergence; an operator whose every operand is an untyped string literal or `NULL` (`'1' + '2'`)
-is jed's `42883` too, PostgreSQL's `42725` (§11.7).
+divergence. An arithmetic operator (`+ - * / %`, prefix `-`) whose every operand is an untyped
+string literal or `NULL` (`'1' + '2'`, `NULL % NULL`, `-'1'`) is PostgreSQL's `42725` "operator is
+not unique: unknown + unknown" (`- unknown`) at the same token, with its hint (§11.7)
+([builtin-registration.md](builtin-registration.md) §8 item 14).
 
 A position is stamped by the **innermost** site that knows one. A column-reference error raised
 inside a subquery keeps the subquery's reference's position; an outer wrapper never overwrites it.
@@ -873,7 +875,7 @@ error carries no Position (raised at evaluation), and the shared position fixtur
 
 PostgreSQL attaches a fixed sentence to each of these conditions. jed attaches the same sentence,
 byte-for-byte, wherever it raises the same condition, including where jed's SQLSTATE differs from
-PostgreSQL's for it (an operator over only untyped literals, below). The sentence is constant
+PostgreSQL's for it. The sentence is constant
 text, so it is cross-core identical, unmetered, and changes no code, cost, or abort point.
 
 | condition | SQLSTATE | `Hint` (PostgreSQL source) |
@@ -882,7 +884,7 @@ text, so it is cross-core identical, unmetered, and changes no code, cost, or ab
 | several functions match an unknown-typed argument and none is best | `42725` | `Could not choose a best candidate function. You might need to add explicit type casts.` |
 | an infix operator with no implementation for its operand types (`+`, `=`, `\|\|`, `->`, `@>`, `LIKE`, `IN`, `BETWEEN`, `IS DISTINCT FROM`, `NULLIF`, `op ANY` / `ALL`, …) | `42883` | `No operator matches the given name and argument types. You might need to add explicit type casts.` (`parse_oper.c`) |
 | prefix `-` with no implementation for its operand type | `42883` | `No operator matches the given name and argument type. You might need to add an explicit type cast.` |
-| an operator whose every operand is an untyped string literal or `NULL` (`'1' + '2'`) | `42883` | `Could not choose a best candidate operator. You might need to add explicit type casts.` (PostgreSQL reports these as `42725`: several operators match `unknown` operands; jed types the literals `text`, which no such operator takes) |
+| an operator whose every operand is an untyped string literal or `NULL` (`'1' + '2'`) | `42725` for an arithmetic operator (`+ - * / %`, prefix `-`): several operators match `unknown` operands and none is best; `42883` for another operator with no implementation for them | `Could not choose a best candidate operator. You might need to add explicit type casts.` (`parse_oper.c`) |
 | a sort key whose type has no ordering operator (`ORDER BY` a `json` column) | `42883` | `Use an explicit ordering operator or modify the query.` (`get_sort_group_operators`) |
 | a value of the wrong type for its column: an `INSERT … VALUES` expression or literal slot, an `INSERT … SELECT` column, an `UPDATE … SET` / `DO UPDATE SET` value, a column `DEFAULT` (`CREATE TABLE`, `ADD COLUMN`, `SET DEFAULT`) | `42804` | `You will need to rewrite or cast the expression.` (`transformAssignedExpr`, `cookDefault`) |
 | a recursive CTE whose recursive term changes a column's type or typmod | `42804` | `Cast the output of the non-recursive term to the correct type.` (`parse_cte.c`) |

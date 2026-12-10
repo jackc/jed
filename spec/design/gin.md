@@ -135,7 +135,7 @@ contract are shared. Only term extraction and the accelerated operator shapes di
   `NaN = NaN`; [float.md §3](float.md)), and PG's `array_ops` (whose `float4`/`float8` element
   comparison is that order) agrees. A stored `{-0}` and a query `0` share a term; `{0,-0}` and
   `{NaN,NaN}` each extract ONE term (the dedup of §4 is over canonical bytes). jed resolves a
-  float comparison across widths by promoting the `f32` side ([float.md §2](float.md)), so a query
+  float comparison across widths at `f64`, the `f32` side widened exactly ([float.md §2](float.md)), so a query
   element of the other width (`f64 = ANY(f32[])`, `f32 = ANY(f64[])`, or the always-FALSE
   cross-width array `=`) is converted to the element width before encoding: an `f32` widens
   exactly; an `f64` narrows only when it **is** an `f32` (`(f32)x == x`, or NaN) — otherwise no

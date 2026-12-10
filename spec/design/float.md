@@ -93,34 +93,37 @@ that lets `int8` → `i64` — types.md §2, CLAUDE.md §1/§4). The `float(p)` 
 **not** accepted.
 
 **The tower (compare.toml `max-rank`).** When two floats of different width meet
-(arithmetic or comparison), both widen to the higher rank: **`f32 → f64`, which is
-lossless** (every binary32 is an exact binary64), so it is also an **implicit cast** — the
-float analogue of `i16 → i64`, and matching PG (`real` promotes to `double`). `f64 →
+(arithmetic or comparison), the pair is computed or compared at the higher rank: **`f32 → f64`,
+which is lossless** (every binary32 is an exact binary64), so it is also an **implicit cast** —
+the float analogue of `i16 → i64`, and matching PG (`real` meets `double` as `double`). `f64 →
 f32` is lossy and **explicit**. Crossing *out of* the float family (int/decimal ↔ float)
 stays **explicit** either way (§6) — within-family widening is the *only* implicit float edge.
 The widening is scalar-only: an `f32[]` never compares with an `f64[]` (`42883`, array.md §5 —
 PostgreSQL has no `real[] = double precision[]` operator either).
 
-**Where the cast sits — one rule for every core.** The values are PostgreSQL's (`float4` widens to
-`float8`, then the pair compares under the total order of §3 or computes at `f64`), so
-`0.1::f32 = 0.1::f64` is FALSE and `0.1::f32 > 0.1::f64` is TRUE. The resolver places the widening
-as an explicit `cast(x as f64)` node on the `f32` operand of every comparison operator
-(`IS [NOT] DISTINCT FROM` and the `IN`-list / `BETWEEN` / simple-`CASE` desugarings included),
-arithmetic operator, and `f64`-result float function (all but `abs`), and on the `f32` arms of
-`CASE` / `COALESCE` / `GREATEST` / `LEAST`. Two `f32` operands get no cast. Comparisons made inside
-one node — `NULLIF` (whose result keeps `a`'s width), row and record comparisons, `= ANY` / `ALL`
-over arrays and subqueries, `IN (subquery)` — widen at the value level instead. The placement is
-observable, so it is part of the cross-core contract: the cast charges one `operator_eval`, shows
-in `EXPLAIN (VERBOSE)`, and keeps the pair out of key-bound detection (a cast operand is not a key
-source), so `f32col = f64value` scans with a residual filter in every core (cost.md "Mixed-width
-floats"). Pinned by `types/float_mixed_width.test`.
+**Where the widening sits — one rule for every core.** The values are PostgreSQL's (`float4` widens
+to `float8`, then the pair compares under the total order of §3 or computes at `f64`), so
+`0.1::f32 = 0.1::f64` is FALSE and `0.1::f32 > 0.1::f64` is TRUE. A comparison operator (`IS [NOT]
+DISTINCT FROM` and the `IN`-list / `BETWEEN` / simple-`CASE` desugarings included) and an
+arithmetic operator are PostgreSQL's per-pair operators (`float4pl`, `float48pl`, `float84pl`,
+`float8pl`, `float48eq`, …; builtin-registration.md §8 item 14): one node, which widens its `f32`
+operand inside, with no cast node. The resolver places an explicit `cast(x as f64)` node only on
+the `f32` argument of an `f64`-result float function (all but `abs`) and on the `f32` arms of
+`CASE` / `COALESCE` / `GREATEST` / `LEAST`. Comparisons made inside one node — `NULLIF` (whose
+result keeps `a`'s width), row and record comparisons, `= ANY` / `ALL` over arrays and subqueries,
+`IN (subquery)` — widen at the value level too. The placement is observable, so it is part of the
+cross-core contract: a cast charges one `operator_eval` and shows in `EXPLAIN (VERBOSE)`. A
+mixed-width comparison bounds a key like a same-width one, its source converted to the key's width
+exactly (an `f64` that is no `f32` equals no `f32` key; cost.md "Mixed-width floats"), and an `f64`
+constant that is exactly an `f32` beside an `f32` operand is narrowed to that `f32` at resolve (the
+same comparison). Pinned by `types/float_mixed_width.test`.
 
 **Everything below applies to each width** (the total order §3, the trap model §3, the kernel
 §5, the exact-sum aggregates §7, the functions §8, rendering §9), differing only by width:
 `f32` arithmetic rounds to binary32 (Rust `f32`, Go `f32`, **TS `Math.fround` on every
 op/literal/cast** — the one extra determinism discipline a second width adds), stores 4 bytes,
-and `SUM`/`AVG` round at the input width. A mixed-width binary op promotes to `f64` first,
-so the actual computation is always at one width.
+and `SUM`/`AVG` round at the input width. A mixed-width binary op computes at `f64`, so the
+actual computation is always at one width.
 
 ## 3. Representation, the total order, and special values
 
@@ -186,21 +189,20 @@ identical key bytes and dedup to one bucket** (§10). The value codec stores the
 There is no dedicated float literal token; a float value is written one of three ways (the
 existing literal machinery — types.md §6, grammar.md §36):
 
-- **A decimal literal adapting to a float context.** A `.`-bearing numeric constant is an
-  untyped decimal constant (decimal.md §6) that adapts to its context. In a **float context**
-  — `INSERT`/`UPDATE` into a `f64` column, a comparison against one (`WHERE f = 1.5`), or
-  the other operand of float arithmetic — it coerces **decimal → f64** at resolve time
-  (the nearest binary64 to the exact decimal, round-ties-to-even, the IEEE conversion). An
-  integer literal adapts the same way. This is *literal adaptation*, not an implicit
-  cross-family cast (§6): a bare literal carries no type until its context names one. The
-  context **width** is the float operand's — an `f32` column, or the element of an `f32[]` in
-  `x = ANY(arr)` (array-functions.md §11.3), makes it the nearest **binary32** — so
-  `real_col = 0.1` and `0.1 = ANY(real_arr)` match a stored `0.1`. **A documented divergence at
-  `f32`:** PostgreSQL types `0.1` as `numeric`, has no `real = numeric` operator, and compares both
-  sides as `double precision`, where the widened binary32 nearest 0.1 (`0.10000000149011612`) never
-  equals the double nearest 0.1 — so PG returns FALSE. jed keeps the rule (a literal takes its
-  context's type, exactly as an integer literal takes an `i16` column's width); ledgered in
-  `oracle_overrides.toml` (`suites/types/float_literal_adaptation.test`). At `f64` the engines agree.
+- **A decimal literal in a float context.** A `.`-bearing numeric constant is an untyped
+  decimal constant (decimal.md §6). Stored into a float column (`INSERT`/`UPDATE` into an `f64` or
+  `f32` column) it adapts to the column's width. As an **operator operand** beside a float — a
+  comparison (`WHERE f = 1.5`), the other operand of float arithmetic, or the scalar of `x =
+  ANY(float_arr)` (array-functions.md §11.3) — it coerces **decimal → f64** at resolve time (the
+  nearest binary64 to the exact decimal, round-ties-to-even, the IEEE conversion), whatever the
+  float operand's width: PostgreSQL resolves its `numeric` literal against the float operators,
+  and the `f64` pair (`float8eq`, `float48eq`) is the best candidate. An integer literal enters
+  the same way. This is *literal* resolution, not an implicit cross-family cast (§6): only a
+  literal enters the float island. So `real_col = 0.1` is FALSE, as in PostgreSQL (the widened
+  binary32 nearest 0.1, `0.10000000149011612`, never equals the double nearest 0.1), and
+  `real_col = 2.5` matches; an `f64` constant exactly representable at `f32` is narrowed to `f32`
+  beside an `f32` operand (§2), the same comparison. Pinned by
+  `suites/types/float_literal_adaptation.test`.
 - **The typed literal `float '…'`** (and `f64 '…'`, `CAST('…' AS f64)`) — the
   `type 'string'` form (grammar.md §36). The string is parsed by f64's input function:
   an optional sign, decimal digits with an optional point and **`e`-notation** (`1.5e10`,
@@ -264,10 +266,10 @@ So the kernel keeps G1–G3. Only transcendentals (§8) leave the contract.
 `f64` is its own comparison/arithmetic family. **No implicit coercion** crosses into or
 out of it (stricter than PG, justified by the strict type system — CLAUDE.md §4):
 
-- `int ⊕ f64`, `decimal ⊕ f64`, `int = f64`, `decimal < f64`, … are
-  **`42804`** datatype-mismatch errors. (PG promotes the other operand to `float8`; jed
-  requires an explicit cast. A documented divergence, oracle-ledgered.) Only *literals* adapt
-  to a float context (§4) — a *value* never silently becomes a float.
+- `int ⊕ f64`, `decimal ⊕ f64`, `int = f64`, `decimal < f64`, … have no operator
+  (**`42883`**). (PG promotes the other operand to `float8`; jed requires an explicit cast. A
+  documented divergence, oracle-ledgered.) Only *literals* enter the float island (§4) — a
+  *value* never silently becomes a float.
 
 Casts (all **explicit** `CAST` — [../types/casts.toml](../types/casts.toml)), because every
 one is lossy or representation-changing:
