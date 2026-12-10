@@ -880,6 +880,7 @@ import {
   type AggregateDesc,
   type OperatorDesc,
   OVERLOADABLE_OPERATORS,
+  type WindowDesc,
 } from "./operators.ts";
 import type { ReservedTier } from "./reserved_tier.ts";
 import {
@@ -1213,6 +1214,7 @@ import {
   kregEqual,
   kregOf,
   rowKernelAt,
+  windowKernelAt,
 } from "./engine_kernel.ts";
 import type { PendingEvent } from "./notify.ts";
 import {
@@ -55025,18 +55027,6 @@ function resolveWindowCallWith(
   // OVER (a window aggregate) is deferred to S3; any other name is 42883.
   let plan: WindowPlan;
   let result: ResolvedType;
-  // The frame-insensitive no-argument ranking functions (S0/S1): row_number/rank/dense_rank → i64.
-  const noArgI64: Record<string, WindowPlan> = {
-    row_number: "rowNumber",
-    rank: "rank",
-    dense_rank: "denseRank",
-  };
-  // The frame-insensitive no-argument ratio functions (S1): percent_rank/cume_dist → f64
-  // (PG's float8 — the ratio is the IEEE correctly-rounded f64 division, window.md §4).
-  const noArgRatio: Record<string, WindowPlan> = {
-    percent_rank: "percentRank",
-    cume_dist: "cumeDist",
-  };
   // Resolved function arguments (empty for the no-argument ranking functions; ntile's bucket-count
   // argument is the one entry — window.md §4).
   const wargs: RExpr[] = [];
@@ -55082,69 +55072,13 @@ function resolveWindowCallWith(
     hostCall = node;
     wargs.push(...node.args);
     node.args = [];
-  } else if (lname in noArgI64) {
-    if (e.star || e.args.length !== 0) {
-      throw engineError("undefined_function", `${lname} takes no arguments`).hinted(
-        FUNCTION_NO_MATCH,
-      );
-    }
-    plan = noArgI64[lname]!;
-    result = { kind: "int", ty: "i64" };
-  } else if (lname in noArgRatio) {
-    if (e.star || e.args.length !== 0) {
-      throw engineError("undefined_function", `${lname} takes no arguments`).hinted(
-        FUNCTION_NO_MATCH,
-      );
-    }
-    plan = noArgRatio[lname]!;
-    result = { kind: "float", ty: "f64" };
-  } else if (lname === "ntile") {
-    // ntile(n) — one integer bucket-count argument (window.md §4), resolved in a fresh Forbidden
-    // sub-context (no aggregate/window nesting in a window argument). The argument must be int or
-    // null (42804).
-    if (e.star || e.args.length !== 1) {
-      throw engineError("undefined_function", "ntile takes exactly one argument").hinted(
-        FUNCTION_NO_MATCH,
-      );
-    }
-    const r = resolve(scope, e.args[0]!, null, sub, params);
-    if (r.type.kind !== "int" && r.type.kind !== "null") {
-      throw typeError("argument of ntile must be integer").hinted(FUNCTION_NO_MATCH);
-    }
-    wargs.push(r.node);
-    plan = "ntile";
-    result = { kind: "int", ty: "i64" };
-  } else if (lname === "lag" || lname === "lead") {
-    // lag/lead(value [, offset [, default]]) — window.md §4. The value expression's type is the
-    // result; offset is an integer (default 1); default (returned when the offset leaves the
-    // partition) must match the value type. Args resolved in a fresh Forbidden sub-context.
-    if (e.star || e.args.length === 0 || e.args.length > 3) {
-      throw engineError("undefined_function", `${lname} takes 1 to 3 arguments`).hinted(
-        FUNCTION_NO_MATCH,
-      );
-    }
-    const vr = resolve(scope, e.args[0]!, null, sub, params);
-    const vty = vr.type;
-    // A scalar hint for the default argument: an int(s)/float(s) value type carries its width down
-    // so an integer/float default literal resolves to the same scalar (matching the value type).
-    const hint: ScalarType | null = vty.kind === "int" || vty.kind === "float" ? vty.ty : null;
-    wargs.push(vr.node);
-    if (e.args.length >= 2) {
-      const or = resolve(scope, e.args[1]!, null, sub, params);
-      if (or.type.kind !== "int" && or.type.kind !== "null") {
-        throw typeError(`offset of ${lname} must be integer`).hinted(FUNCTION_NO_MATCH);
-      }
-      wargs.push(or.node);
-    }
-    if (e.args.length === 3) {
-      const dr = resolve(scope, e.args[2]!, hint, sub, params);
-      if (dr.type.kind !== "null" && !resolvedTypeEqual(dr.type, vty)) {
-        throw typeError(`default of ${lname} must match the value type`).hinted(FUNCTION_NO_MATCH);
-      }
-      wargs.push(dr.node);
-    }
-    plan = lname === "lag" ? "lag" : "lead";
-    result = vty;
+  } else if (reservedOf(scope).windowRows(lname).length > 0) {
+    // A catalog window function (window.md §4): its arguments typed by the row's shape, then the
+    // kernel of the call form bound (builtin-registration.md §7 step 6c item 1 (c)).
+    const row = reservedOf(scope).windowRows(lname)[0]!;
+    const r = resolveWindowRowCall(scope, e, row, sub, params, wargs);
+    plan = r.plan;
+    result = r.result;
   } else if (isAggregateCall(lname, hostRegistryOf(scope))) {
     // An aggregate used as a window function (S3): reuse the aggregate overload resolution to get the
     // plan + result type; applyWindowStage folds it over the default frame (running with a window
@@ -55344,30 +55278,6 @@ function resolveWindowCallWith(
       aggHost,
     });
     return { node: { kind: "column", index: slot }, type: result };
-  } else if (lname === "first_value" || lname === "last_value" || lname === "nth_value") {
-    // Frame-sensitive value pickers (S4, window.md §4). first/last_value take one value
-    // expression (→ result type); nth_value takes the value + an integer position.
-    const want = lname === "nth_value" ? 2 : 1;
-    if (e.args.length !== want) {
-      throw engineError("undefined_function", `${lname} takes ${want} argument(s)`).hinted(
-        FUNCTION_NO_MATCH,
-      );
-    }
-    const vr = resolve(scope, e.args[0]!, null, sub, params);
-    wargs.push(vr.node);
-    if (lname === "first_value") {
-      plan = "firstValue";
-    } else if (lname === "last_value") {
-      plan = "lastValue";
-    } else {
-      const nr = resolve(scope, e.args[1]!, null, sub, params);
-      if (nr.type.kind !== "int" && nr.type.kind !== "null") {
-        throw typeError("position of nth_value must be integer").hinted(FUNCTION_NO_MATCH);
-      }
-      wargs.push(nr.node);
-      plan = "nthValue";
-    }
-    result = vr.type;
   } else {
     // A known non-window function is PostgreSQL's 42809 (no hint); an unknown name is its
     // function-lookup failure (error-fields.md §11.7).
@@ -55398,6 +55308,95 @@ function resolveWindowCallWith(
       : { plan, partition, order, args: wargs, frame, host: hostCall },
   );
   return { node: { kind: "column", index: slot }, type: result };
+}
+
+// resolveWindowRowCall resolves a call of catalog window function row (window.md §4): its
+// arguments, in sub (a fresh Forbidden or the grouped context, no window nesting), are typed by the
+// row's args shape — none; one (ntile's integer bucket count, or first_value's and last_value's
+// value); a value and an integer position (nth_value); a value, an integer offset and a default of
+// the value's type (lag, lead) — and pushed onto wargs; the call form's kernel gives the window plan
+// and the result type (builtin-registration.md §7 step 6c item 1 (c)): a value function's is its
+// value's type.
+function resolveWindowRowCall(
+  scope: Scope,
+  e: WindowCallArgs,
+  row: WindowDesc,
+  sub: AggCtx,
+  params: ParamTypes,
+  wargs: RExpr[],
+): { plan: WindowPlan; result: ResolvedType } {
+  const lname = e.name;
+  let value: ResolvedType | null = null;
+  if (row.args === "none") {
+    if (e.star || e.args.length !== 0) {
+      throw engineError("undefined_function", `${lname} takes no arguments`).hinted(
+        FUNCTION_NO_MATCH,
+      );
+    }
+  } else if (row.args === "one" && row.argFamilies[0] === "integer") {
+    // ntile(n): one integer bucket count (int or NULL, else 42804).
+    if (e.star || e.args.length !== 1) {
+      throw engineError("undefined_function", `${lname} takes exactly one argument`).hinted(
+        FUNCTION_NO_MATCH,
+      );
+    }
+    const r = resolve(scope, e.args[0]!, null, sub, params);
+    if (r.type.kind !== "int" && r.type.kind !== "null") {
+      throw typeError(`argument of ${lname} must be integer`).hinted(FUNCTION_NO_MATCH);
+    }
+    wargs.push(r.node);
+  } else if (row.args === "one" || row.args === "value_n") {
+    // first_value(v), last_value(v), nth_value(v, n): frame-sensitive value pickers.
+    if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
+    const want = row.args === "value_n" ? 2 : 1;
+    if (e.args.length !== want) {
+      throw engineError("undefined_function", `${lname} takes ${want} argument(s)`).hinted(
+        FUNCTION_NO_MATCH,
+      );
+    }
+    const vr = resolve(scope, e.args[0]!, null, sub, params);
+    wargs.push(vr.node);
+    value = vr.type;
+    if (want === 2) {
+      const nr = resolve(scope, e.args[1]!, null, sub, params);
+      if (nr.type.kind !== "int" && nr.type.kind !== "null") {
+        throw typeError(`position of ${lname} must be integer`).hinted(FUNCTION_NO_MATCH);
+      }
+      wargs.push(nr.node);
+    }
+  } else {
+    // value_offset_default — lag/lead(value [, offset [, default]]): the offset is an integer
+    // (default 1); the default, returned when the offset leaves the partition, must match the value
+    // type.
+    if (e.star || e.args.length === 0 || e.args.length > 3) {
+      throw engineError("undefined_function", `${lname} takes 1 to 3 arguments`).hinted(
+        FUNCTION_NO_MATCH,
+      );
+    }
+    const vr = resolve(scope, e.args[0]!, null, sub, params);
+    const vty = vr.type;
+    // A scalar hint for the default argument: an int(s)/float(s) value type carries its width down
+    // so an integer/float default literal resolves to the same scalar (matching the value type).
+    const hint: ScalarType | null = vty.kind === "int" || vty.kind === "float" ? vty.ty : null;
+    wargs.push(vr.node);
+    value = vty;
+    if (e.args.length >= 2) {
+      const or = resolve(scope, e.args[1]!, null, sub, params);
+      if (or.type.kind !== "int" && or.type.kind !== "null") {
+        throw typeError(`offset of ${lname} must be integer`).hinted(FUNCTION_NO_MATCH);
+      }
+      wargs.push(or.node);
+    }
+    if (e.args.length === 3) {
+      const dr = resolve(scope, e.args[2]!, hint, sub, params);
+      if (dr.type.kind !== "null" && !resolvedTypeEqual(dr.type, vty)) {
+        throw typeError(`default of ${lname} must match the value type`).hinted(FUNCTION_NO_MATCH);
+      }
+      wargs.push(dr.node);
+    }
+  }
+  const wk = windowKernelAt(reservedOf(scope), row, wargs.length);
+  return { plan: wk.plan, result: wk.result ?? value! };
 }
 
 // windowKeySlot maps a resolved window-key expression to the slot the window stage indexes

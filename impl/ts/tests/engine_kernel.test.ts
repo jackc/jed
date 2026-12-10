@@ -11,8 +11,15 @@ import {
   engineKernelNamed,
   operatorKernel,
   rowKernelAt,
+  WINDOW_KERNEL_PLANS,
+  windowKernelAt,
 } from "../src/engine_kernel.ts";
-import type { ResolvedType, RExpr } from "../src/executor.ts";
+import {
+  type ResolvedType,
+  type RExpr,
+  resolvedTypeEqual,
+  type WindowPlan,
+} from "../src/executor.ts";
 import { hostCallNode } from "../src/host_resolve.ts";
 import { ENGINE_KERNEL_ROWS } from "../src/kernels_gen.ts";
 import {
@@ -92,9 +99,19 @@ function explainText(s: Session, sql: string): string {
     .join("\n");
 }
 
+// The hand-written binders bind exactly the kernels the catalog lists: a window kernel by its window
+// plan, every other kernel by a node binder.
 test("the hand-written binders bind exactly the kernels the catalog lists", () => {
+  for (const k of ENGINE_KERNEL_ROWS) {
+    const node = ENGINE_KERNEL_BINDERS.has(k.name);
+    const window = WINDOW_KERNEL_PLANS.has(k.name);
+    assert.ok(
+      node !== window && window === (k.window === true),
+      `kernel ${k.name}: node binder ${node}, window plan ${window}, window kernel ${k.window === true}`,
+    );
+  }
   const catalog = ENGINE_KERNEL_ROWS.map((k) => k.name).sort();
-  const bound = [...ENGINE_KERNEL_BINDERS.keys()].sort();
+  const bound = [...ENGINE_KERNEL_BINDERS.keys(), ...WINDOW_KERNEL_PLANS.keys()].sort();
   assert.deepEqual(bound, catalog);
 });
 
@@ -602,6 +619,48 @@ test("every operator row names its kernels, and the operator lookup picks the ro
       got,
       want,
       `operatorKernel(${name}, ${rtName(a)}, ${b === null ? "-" : rtName(b)}): ${got}, want ${want}`,
+    );
+  }
+});
+
+// Every catalog window row binds a kernel at each of its call forms (builtin-registration.md §7 step
+// 6c item 1 (c)), which gives the plan the window stage runs and the result type.
+test("every window row binds a window kernel at each call form", () => {
+  const tier = builtinTier();
+  const arities: Record<string, number[]> = {
+    none: [0],
+    one: [1],
+    value_n: [2],
+    value_offset_default: [1, 2, 3],
+  };
+  for (const w of tier.windows) {
+    const want = arities[w.args];
+    assert.ok(want !== undefined, `window ${w.name}: unknown args shape ${w.args}`);
+    for (const n of want) {
+      const wk = windowKernelAt(tier, w, n);
+      assert.ok(
+        wk.kernel.window === true && wk.kernel.frameSensitive === w.frameSensitive,
+        `window ${w.name}/${n}: kernel ${wk.kernel.name} is not a window kernel of the row's frame sensitivity`,
+      );
+    }
+    assert.equal(tier.windowKernels?.get(w)?.length, want.length, `window ${w.name}: kernels`);
+  }
+  const text: ResolvedType = { kind: "text" };
+  const cases: [string, number, WindowPlan, ResolvedType][] = [
+    ["row_number", 0, "rowNumber", resolvedTypeOf("i64")],
+    ["cume_dist", 0, "cumeDist", { kind: "float", ty: "f64" }],
+    ["ntile", 1, "ntile", resolvedTypeOf("i64")],
+    ["lag", 3, "lag", text],
+    ["lead", 2, "lead", text],
+    ["nth_value", 2, "nthValue", text],
+    ["last_value", 1, "lastValue", text],
+  ];
+  for (const [name, arity, plan, res] of cases) {
+    const wk = windowKernelAt(tier, tier.windowRows(name)[0]!, arity);
+    const got = wk.result ?? text;
+    assert.ok(
+      wk.plan === plan && resolvedTypeEqual(got, res),
+      `${name}/${arity}: plan ${wk.plan} result ${rtName(got)}, want ${plan} ${rtName(res)}`,
     );
   }
 });

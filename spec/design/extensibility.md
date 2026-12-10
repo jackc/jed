@@ -1841,7 +1841,7 @@ Both are what the index dependency list (§8.1) stores and what the reopen check
 against. Host *types* (§4.3, later) extend this to the full tuple in the persisted type catalog (§6).
 
 **The component identity is not the extension's component.** Resolution order between extensions
-([builtin-registration.md](builtin-registration.md) D1, §8 item 10, decided 2026-12-09, built in Go
+([builtin-registration.md](builtin-registration.md) D1, §8 item 10, decided 2026-12-09, built
 2026-12-10) ranks registrations by an **extension-level component**, a second identity a host names
 with a builder scope (Go `b.Component("com.example/geo", func(b *EnvironmentBuilder) error { … })`;
 registrations outside every scope form the host's default component). The `component_id` above keeps

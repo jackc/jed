@@ -19,8 +19,7 @@
 > item 11); step 6c is planned (§7), and its item 1 (a) (the scalar function rows name engine
 > kernels, no format change) is built (2026-12-10), and item 1 (b) (the operator rows name engine
 > kernels, no format change) is built (2026-12-10); item 1 (c) for the window rows (no format
-> change; the set-returning rows are all hooked) is built in Go (2026-12-10; Rust and TypeScript
-> following), and the aggregate rows' kernel is decided (§8 item 12) and being built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> change; the set-returning rows are all hooked) is built (2026-12-10), and the aggregate rows' kernel is decided (§8 item 12) and being built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1638,8 +1637,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         `!~`) negate the bound node. No corpus entry moved; the operator-dense plan benchmark
         (about fifty operators) is about 3–4% slower, roughly 120 ns an operator for the kernel lookup
         and the binder call, with no added allocation; execution is unchanged.
-        *(c) built in Go for the window rows (2026-12-10; Rust and TypeScript following); the
-        aggregate rows stopped for a decision (§8 item 12).* 15 **window kernels** (kernels.toml
+        *(c) built for the window rows (2026-12-10); the aggregate rows' kernel is decided
+        (§8 item 12 (a)) and being built.* 15 **window kernels** (kernels.toml
         `window = true`, PostgreSQL's `prokind = 'w'`, a host window kernel's shape,
         extensibility.md §4.2.10) name the arms of the 11 `[[window]]` rows, one per call form as
         PostgreSQL's `pg_proc` has one internal function per form (`lag(value)` is `window_lag`,

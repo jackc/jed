@@ -6,12 +6,13 @@
 //! ([`ExtensionRegistry::reserved_tier`](crate::extension::ExtensionRegistry::reserved_tier)), never
 //! a generated table; the tier answers the reserved component's part of each question, the host
 //! components' and the database's definitions answering theirs after it (D1). Every operator row,
-//! and every scalar function row no resolver hook types, names its engine kernels (kernels.toml
-//! builtin, §7 step 6c item 1 (a), (b)), attached to the row here ([`ReservedTier::kernel_at`],
-//! [`ReservedTier::operator_kernel`]) and bound by name (executor/engine_kernel.rs); the other rows'
-//! arms are still chosen by their resolvers. Either way
-//! a registered row binds the node it bound before, and it is still registered by an internal call
-//! (§5 item 4). Each name a dedicated resolver types
+//! every scalar function row no resolver hook types and every window row names its engine kernels
+//! (kernels.toml builtin, §7 step 6c item 1 (a)–(c)), attached to the row here
+//! ([`ReservedTier::kernel_at`], [`ReservedTier::operator_kernel`],
+//! [`ReservedTier::window_kernel_at`]) and bound by name (executor/engine_kernel.rs); the other
+//! rows' arms (the aggregates', §8 item 12, and the hooked rows') are still chosen by their
+//! resolvers. Either way a registered row binds the node or plan it bound before, and it is still
+//! registered by an internal call (§5 item 4). Each name a dedicated resolver types
 //! is registered with its resolver hook (§7 step 6b, kernels.toml `[[resolver_hook]]`,
 //! [`register_resolver_hooks`]), so the tier alone answers what owns a call.
 //!
@@ -23,12 +24,13 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::executor::{
-    ArithOp, CmpOp, FuncKind, ResolvedType, ResolverHook, RowKernel, family_matches,
+    ArithOp, CmpOp, FuncKind, ResolvedType, ResolverHook, RowKernel, WindowKernel, family_matches,
     family_param_type, is_array_slot, is_element_slot, is_ordered_set_aggregate_name,
     is_range_ctor_name, kernel_binder, object_agg_classify, polymorphic_slot_kind,
     register_resolver_hooks, resolved_to_scalar, resolved_type_of, scalar_result_type,
+    window_kernel_plan,
 };
-use crate::kernels_gen::ENGINE_KERNEL_ROWS;
+use crate::kernels_gen::{ENGINE_KERNEL_ROWS, EngineKernelRow};
 use crate::operators::{AggregateDesc, OperatorDesc, SetReturningDesc, WindowDesc};
 use crate::types::ScalarType;
 
@@ -67,6 +69,10 @@ pub(crate) struct ReservedTier {
     /// `operators`; empty for a row a resolver hook types
     /// ([`attach_row_kernels`](Self::attach_row_kernels)).
     row_kernels: Vec<Vec<RowKernel>>,
+    /// The window kernels implementing each window row's call forms (kernels.toml builtin), parallel
+    /// to `windows` ([`attach_window_kernel`](Self::attach_window_kernel); builtin-registration.md
+    /// §7 step 6c item 1 (c)).
+    window_kernels: Vec<Vec<WindowKernel>>,
     /// The operator rows' kernels at the concrete argument types each row runs at, by row name and
     /// the types' indexes (`NO_TYPE` for a unary row's absent second operand), each a packed
     /// [`kernel_ref`] ([`index_operator_kernels`](Self::index_operator_kernels);
@@ -255,7 +261,12 @@ impl ReservedTier {
     /// holds that each type tuple has exactly one kernel).
     fn attach_row_kernels(&mut self) {
         self.row_kernels = self.operators.iter().map(|_| Vec::new()).collect();
+        self.window_kernels = self.windows.iter().map(|_| Vec::new()).collect();
         for k in ENGINE_KERNEL_ROWS {
+            if k.window {
+                self.attach_window_kernel(k);
+                continue;
+            }
             let bind = kernel_binder(k.name).expect("every catalog kernel has a binder");
             for b in k.builtin {
                 let rows = self.by_name.get(b.name).map_or(&[][..], Vec::as_slice);
@@ -301,6 +312,50 @@ impl ReservedTier {
             }
         }
         self.index_operator_kernels();
+    }
+
+    /// Attach window kernel `k` to the `[[window]]` row call forms its builtin entries name, by each
+    /// form's arity; verify.rb check 28 holds that every form has exactly one.
+    fn attach_window_kernel(&mut self, k: &'static EngineKernelRow) {
+        let plan = window_kernel_plan(k.name)
+            .unwrap_or_else(|| panic!("BUG: window kernel {} has no window plan", k.name));
+        let result = if k.result.polymorphic.is_empty() {
+            let st = ScalarType::from_name(k.result.builtins[0]).unwrap_or_else(|| {
+                panic!(
+                    "BUG: window kernel {} returns unknown type {}",
+                    k.name, k.result.builtins[0]
+                )
+            });
+            Some(resolved_type_of(st))
+        } else {
+            None
+        };
+        for b in k.builtin {
+            for (i, w) in self.windows.iter().enumerate() {
+                if w.name == b.name {
+                    self.window_kernels[i].push(WindowKernel {
+                        kernel: k,
+                        arity: k.args.len(),
+                        plan,
+                        result: result.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// The window kernel of window row `w`'s call form of arity `args`.
+    pub(crate) fn window_kernel_at(&self, w: &'static WindowDesc, args: usize) -> &WindowKernel {
+        self.windows
+            .iter()
+            .position(|x| std::ptr::eq(*x, w))
+            .and_then(|i| self.window_kernels[i].iter().find(|wk| wk.arity == args))
+            .unwrap_or_else(|| {
+                panic!(
+                    "BUG: catalog window function {} has no kernel of its call form",
+                    w.name
+                )
+            })
     }
 
     /// Index every operator row with concrete argument families by the scalar type tuples it runs
@@ -727,6 +782,62 @@ pub(crate) fn builtin_tier() -> &'static ReservedTier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Every catalog window row binds a kernel at each of its call forms (builtin-registration.md §7
+    // step 6c item 1 (c)), which gives the plan the window stage runs and the result type.
+    #[test]
+    fn window_row_kernels() {
+        use crate::executor::WindowPlan as P;
+        let tier = builtin_tier();
+        for (i, &w) in tier.windows.iter().enumerate() {
+            let want: &[usize] = match w.args {
+                "none" => &[0],
+                "one" => &[1],
+                "value_n" => &[2],
+                "value_offset_default" => &[1, 2, 3],
+                _ => &[],
+            };
+            assert!(
+                !want.is_empty() && tier.window_kernels[i].len() == want.len(),
+                "window {} ({}): {} kernels",
+                w.name,
+                w.args,
+                tier.window_kernels[i].len()
+            );
+            for &n in want {
+                let wk = tier.window_kernel_at(w, n);
+                assert!(
+                    wk.kernel.window && wk.kernel.frame_sensitive == w.frame_sensitive,
+                    "window {}/{n}: kernel {} is not a window kernel of the row's frame sensitivity",
+                    w.name,
+                    wk.kernel.name
+                );
+            }
+        }
+        let text = ResolvedType::Text;
+        let i64t = resolved_type_of(ScalarType::Int64);
+        let f64t = resolved_type_of(ScalarType::Float64);
+        let cases: &[(&str, usize, P, &ResolvedType)] = &[
+            ("row_number", 0, P::RowNumber, &i64t),
+            ("cume_dist", 0, P::CumeDist, &f64t),
+            ("ntile", 1, P::Ntile, &i64t),
+            ("lag", 3, P::Lag, &text),
+            ("lead", 2, P::Lead, &text),
+            ("nth_value", 2, P::NthValue, &text),
+            ("last_value", 1, P::LastValue, &text),
+        ];
+        for (name, arity, plan, res) in cases {
+            let (p, r) = tier
+                .window_kernel_at(tier.window_rows(name)[0], *arity)
+                .bind(text.clone());
+            assert!(
+                p == *plan && r == **res,
+                "{name}/{arity}: result {}, want {}",
+                r.type_name(),
+                res.type_name()
+            );
+        }
+    }
 
     // Every catalog operator row names its kernels (builtin-registration.md §7 step 6c item 1 (b)):
     // a polymorphic row one whole-row kernel, a concrete row a kernel at each type tuple it runs at

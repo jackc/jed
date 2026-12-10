@@ -25,6 +25,7 @@ import {
   resolvedToScalar,
   type ScalarFuncName,
   scalarResultType,
+  type WindowPlan,
 } from "./executor.ts";
 import type { HostFunctionSpec, Volatility } from "./extension.ts";
 import {
@@ -42,7 +43,7 @@ import {
 } from "./kernels_gen.ts";
 import { widenFloatTo } from "./kernels.ts";
 import type { LayoutClass } from "./layout_gen.ts";
-import type { OperatorDesc } from "./operators.ts";
+import type { OperatorDesc, WindowDesc } from "./operators.ts";
 import type { ReservedTier } from "./reserved_tier.ts";
 import { regexMatchNode } from "./resolve.ts";
 import { type ParamTypes, resolvedTypeOf, type Scope } from "./scope.ts";
@@ -619,7 +620,12 @@ function attachRowKernels(t: ReservedTier): Map<OperatorDesc, RowKernel[]> {
     if (list === undefined) out.set(o, [rk]);
     else list.push(rk);
   };
+  const windows = new Map<WindowDesc, WindowKernel[]>();
   for (const k of ENGINE_KERNEL_ROWS) {
+    if (k.window === true) {
+      attachWindowKernel(t, k, windows);
+      continue;
+    }
     const bind = ENGINE_KERNEL_BINDERS.get(k.name)!;
     for (const b of k.builtin) {
       for (const o of t.namedRows(b.name)) {
@@ -643,9 +649,82 @@ function attachRowKernels(t: ReservedTier): Map<OperatorDesc, RowKernel[]> {
       }
     }
   }
+  t.windowKernels = windows;
   t.rowKernels = out;
   indexOperatorKernels(t);
   return out;
+}
+
+// WINDOW_KERNEL_PLANS binds each window kernel (kernels.toml window = true, the arms of the
+// catalog's [[window]] rows, builtin-registration.md §7 step 6c item 1 (c)) to the window plan the
+// window stage computes it by. A test checks that these and ENGINE_KERNEL_BINDERS together bind
+// exactly the catalog's kernels.
+export const WINDOW_KERNEL_PLANS: ReadonlyMap<string, WindowPlan> = new Map<string, WindowPlan>([
+  ["window_row_number", "rowNumber"],
+  ["window_rank", "rank"],
+  ["window_dense_rank", "denseRank"],
+  ["window_percent_rank", "percentRank"],
+  ["window_cume_dist", "cumeDist"],
+  ["window_ntile", "ntile"],
+  ["window_lag", "lag"],
+  ["window_lag_with_offset", "lag"],
+  ["window_lag_with_offset_and_default", "lag"],
+  ["window_lead", "lead"],
+  ["window_lead_with_offset", "lead"],
+  ["window_lead_with_offset_and_default", "lead"],
+  ["window_first_value", "firstValue"],
+  ["window_last_value", "lastValue"],
+  ["window_nth_value", "nthValue"],
+]);
+
+// WindowKernel is the window kernel implementing one call form of a [[window]] row, by its arity
+// (kernels.toml builtin; builtin-registration.md §7 step 6c item 1 (c)): the plan the window stage
+// runs it by and the result type it fixes, null when the kernel's result is polymorphic (its value
+// argument's type).
+export interface WindowKernel {
+  readonly kernel: EngineKernelRow;
+  readonly arity: number;
+  readonly plan: WindowPlan;
+  readonly result: ResolvedType | null;
+}
+
+// attachWindowKernel attaches window kernel k to the [[window]] row call forms its builtin entries
+// name (into windows), by each form's arity; verify.rb check 28 holds that every form has exactly
+// one.
+function attachWindowKernel(
+  t: ReservedTier,
+  k: EngineKernelRow,
+  windows: Map<WindowDesc, WindowKernel[]>,
+): void {
+  const plan = WINDOW_KERNEL_PLANS.get(k.name);
+  if (plan === undefined) throw new Error(`BUG: window kernel ${k.name} has no window plan`);
+  let result: ResolvedType | null = null;
+  if (k.result.polymorphic === undefined) {
+    const st = scalarTypeFromName(k.result.builtins[0]!);
+    if (st === undefined) {
+      throw new Error(`BUG: window kernel ${k.name} returns unknown type ${k.result.builtins[0]}`);
+    }
+    result = resolvedTypeOf(st);
+  }
+  const wk: WindowKernel = { kernel: k, arity: k.args.length, plan, result };
+  for (const b of k.builtin) {
+    for (const w of t.windows) {
+      if (w.name !== b.name) continue;
+      const list = windows.get(w);
+      if (list === undefined) windows.set(w, [wk]);
+      else list.push(wk);
+    }
+  }
+}
+
+// windowKernelAt is the window kernel of window row w of tier t's call form of arity args.
+export function windowKernelAt(t: ReservedTier, w: WindowDesc, args: number): WindowKernel {
+  if (t.windowKernels === null) attachRowKernels(t);
+  const kernels = t.windowKernels!.get(w);
+  if (kernels !== undefined) {
+    for (const wk of kernels) if (wk.arity === args) return wk;
+  }
+  throw new Error(`BUG: catalog window function ${w.name} has no kernel of its call form`);
 }
 
 const NO_ROW_KERNELS: readonly RowKernel[] = [];

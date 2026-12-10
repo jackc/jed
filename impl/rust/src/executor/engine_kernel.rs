@@ -795,6 +795,60 @@ impl RowKernel {
     }
 }
 
+/// Each window kernel (kernels.toml `window = true`, the arms of the catalog's `[[window]]` rows,
+/// builtin-registration.md §7 step 6c item 1 (c)) bound to the window plan the window stage computes
+/// it by. A test checks that these and the node binders together bind exactly the catalog's kernels.
+pub(crate) const WINDOW_KERNEL_PLANS: &[(&str, WindowPlan)] = &[
+    ("window_row_number", WindowPlan::RowNumber),
+    ("window_rank", WindowPlan::Rank),
+    ("window_dense_rank", WindowPlan::DenseRank),
+    ("window_percent_rank", WindowPlan::PercentRank),
+    ("window_cume_dist", WindowPlan::CumeDist),
+    ("window_ntile", WindowPlan::Ntile),
+    ("window_lag", WindowPlan::Lag),
+    ("window_lag_with_offset", WindowPlan::Lag),
+    ("window_lag_with_offset_and_default", WindowPlan::Lag),
+    ("window_lead", WindowPlan::Lead),
+    ("window_lead_with_offset", WindowPlan::Lead),
+    ("window_lead_with_offset_and_default", WindowPlan::Lead),
+    ("window_first_value", WindowPlan::FirstValue),
+    ("window_last_value", WindowPlan::LastValue),
+    ("window_nth_value", WindowPlan::NthValue),
+];
+
+/// The window plan of the window kernel named `name`.
+pub(crate) fn window_kernel_plan(name: &str) -> Option<WindowPlan> {
+    WINDOW_KERNEL_PLANS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, p)| *p)
+}
+
+/// The window kernel implementing one call form of a `[[window]]` row, by its arity (kernels.toml
+/// builtin; builtin-registration.md §7 step 6c item 1 (c)): the plan the window stage runs it by and,
+/// unless the kernel's result is polymorphic (its value argument's type), the result type it fixes.
+/// Attached to the row once, when the process-wide reserved tier is built.
+pub(crate) struct WindowKernel {
+    #[cfg_attr(not(test), allow(dead_code))] // read by the tier's tests
+    pub(crate) kernel: &'static EngineKernelRow,
+    pub(crate) arity: usize,
+    pub(crate) plan: WindowPlan,
+    /// The fixed result type; `None` when the result is the value argument's type.
+    pub(crate) result: Option<ResolvedType>,
+}
+
+impl WindowKernel {
+    /// The window plan and result type of a call of the kernel whose value argument has type
+    /// `value` (ignored unless the result is polymorphic), as a registration naming the kernel would
+    /// bind it: the window stage's own plan, with no callback.
+    pub(crate) fn bind(&self, value: ResolvedType) -> (WindowPlan, ResolvedType) {
+        match &self.result {
+            Some(r) => (self.plan, r.clone()),
+            None => (self.plan, value),
+        }
+    }
+}
+
 /// Bind a call of host function `id`, which names an engine kernel, to the built-in node that runs
 /// the kernel ([`host_call_node`]'s form for such a function). Its own never-inlined frame: a host
 /// call node is built on the recursive path of an operator chain (spec/design/cost.md §7.1).
@@ -994,13 +1048,23 @@ mod tests {
     use super::*;
 
     // The hand-written binders bind exactly the kernels the shared catalog lists: the listed ones
-    // and the operator rows' by name, the two disjoint.
+    // and the operator rows' by name, and a window kernel by its window plan, all disjoint.
     #[test]
     fn engine_kernel_binders_match_catalog() {
         let mut catalog: Vec<&str> = crate::kernels_gen::ENGINE_KERNEL_ROWS
             .iter()
             .map(|k| k.name)
             .collect();
+        for k in crate::kernels_gen::ENGINE_KERNEL_ROWS {
+            let node = kernel_binder(k.name).is_some();
+            let window = window_kernel_plan(k.name).is_some();
+            assert!(
+                node != window && window == k.window,
+                "kernel {}: node binder {node}, window plan {window}, window kernel {}",
+                k.name,
+                k.window
+            );
+        }
         let mut bound: Vec<&str> = ENGINE_KERNEL_BINDERS.iter().map(|(n, _)| *n).collect();
         for n in &bound {
             assert!(
@@ -1014,6 +1078,7 @@ mod tests {
                 .copied()
                 .filter(|n| operator_row_binder(n).is_some()),
         );
+        bound.extend(WINDOW_KERNEL_PLANS.iter().map(|(n, _)| *n));
         catalog.sort_unstable();
         bound.sort_unstable();
         assert_eq!(bound, catalog);

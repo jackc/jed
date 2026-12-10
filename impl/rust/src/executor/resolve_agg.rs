@@ -3783,22 +3783,6 @@ fn resolve_window_spec(
     host: Option<HostWindowCallNotation>,
 ) -> Result<(WindowSpec, ResolvedType)> {
     let lname = name.to_string();
-    // The plan + result type from the function name. S0: only row_number(); an aggregate name with
-    // OVER (a window aggregate) is deferred to S3; any other name is 42883.
-    // The frame-insensitive no-argument ranking functions (S0/S1): row_number/rank/dense_rank → i64.
-    let no_arg_i64 = match lname.as_str() {
-        "row_number" => Some(WindowPlan::RowNumber),
-        "rank" => Some(WindowPlan::Rank),
-        "dense_rank" => Some(WindowPlan::DenseRank),
-        _ => None,
-    };
-    // The frame-insensitive no-argument ratio functions (S1): percent_rank/cume_dist → f64
-    // (PG's float8 — the ratio is the IEEE correctly-rounded f64 division, window.md §4).
-    let no_arg_ratio = match lname.as_str() {
-        "percent_rank" => Some(WindowPlan::PercentRank),
-        "cume_dist" => Some(WindowPlan::CumeDist),
-        _ => None,
-    };
     // `f(*)` calls a window function of no arguments (PostgreSQL); on a name that is neither a
     // window function nor an aggregate it is the scalar call's error (star_not_aggregate).
     let star = if star && host.is_none() && !is_aggregate_call(&lname, host_registry(scope)) {
@@ -3827,82 +3811,10 @@ fn resolve_window_spec(
         }
         host_call = Some(Box::new(r));
         (WindowPlan::HostWindow, t)
-    } else if let Some(p) = no_arg_i64 {
-        if star || !args.is_empty() {
-            return Err(EngineError::new(
-                SqlState::UndefinedFunction,
-                format!("{lname} takes no arguments"),
-            )
-            .hinted(error_hint::FUNCTION_NO_MATCH));
-        }
-        (p, ResolvedType::Int(ScalarType::Int64))
-    } else if let Some(p) = no_arg_ratio {
-        if star || !args.is_empty() {
-            return Err(EngineError::new(
-                SqlState::UndefinedFunction,
-                format!("{lname} takes no arguments"),
-            )
-            .hinted(error_hint::FUNCTION_NO_MATCH));
-        }
-        (p, ResolvedType::Float(ScalarType::Float64))
-    } else if lname == "ntile" {
-        // ntile(n) — one integer bucket-count argument (window.md §4), resolved in a fresh
-        // Forbidden sub-context (no aggregate/window nesting in a window argument).
-        if star || args.len() != 1 {
-            return Err(EngineError::new(
-                SqlState::UndefinedFunction,
-                "ntile takes exactly one argument",
-            )
-            .hinted(error_hint::FUNCTION_NO_MATCH));
-        }
-        let (anode, aty) = resolve(scope, &args[0], None, sub, params)?;
-        if !matches!(aty, ResolvedType::Int(_) | ResolvedType::Null) {
-            return Err(type_error("argument of ntile must be integer")
-                .hinted(error_hint::FUNCTION_NO_MATCH));
-        }
-        wargs.push(anode);
-        (WindowPlan::Ntile, ResolvedType::Int(ScalarType::Int64))
-    } else if lname == "lag" || lname == "lead" {
-        // lag/lead(value [, offset [, default]]) — window.md §4. The value expression's type is the
-        // result; offset is an integer (default 1); default (returned when the offset leaves the
-        // partition) must match the value type. Args resolved in a fresh Forbidden sub-context.
-        if star || args.is_empty() || args.len() > 3 {
-            return Err(EngineError::new(
-                SqlState::UndefinedFunction,
-                format!("{lname} takes 1 to 3 arguments"),
-            )
-            .hinted(error_hint::FUNCTION_NO_MATCH));
-        }
-        let (vnode, vty) = resolve(scope, &args[0], None, sub, params)?;
-        let hint = match &vty {
-            ResolvedType::Int(s) | ResolvedType::Float(s) => Some(*s),
-            _ => None,
-        };
-        wargs.push(vnode);
-        if args.len() >= 2 {
-            let (onode, oty) = resolve(scope, &args[1], None, sub, params)?;
-            if !matches!(oty, ResolvedType::Int(_) | ResolvedType::Null) {
-                return Err(type_error(format!("offset of {lname} must be integer"))
-                    .hinted(error_hint::FUNCTION_NO_MATCH));
-            }
-            wargs.push(onode);
-        }
-        if args.len() == 3 {
-            let (dnode, dty) = resolve(scope, &args[2], hint, sub, params)?;
-            if dty != ResolvedType::Null && dty != vty {
-                return Err(
-                    type_error(format!("default of {lname} must match the value type"))
-                        .hinted(error_hint::FUNCTION_NO_MATCH),
-                );
-            }
-            wargs.push(dnode);
-        }
-        let plan = if lname == "lag" {
-            WindowPlan::Lag
-        } else {
-            WindowPlan::Lead
-        };
-        (plan, vty)
+    } else if let &[w, ..] = reserved_of(scope).window_rows(&lname) {
+        // A catalog window function (window.md §4): its arguments typed by the row's shape, then the
+        // kernel of the call form bound (builtin-registration.md §7 step 6c item 1 (c)).
+        resolve_window_row_call(scope, &lname, args, star, w, sub, params, &mut wargs)?
     } else if is_aggregate_call(&lname, host_registry(scope)) {
         // An aggregate used as a window function (S3): reuse the aggregate overload resolution to
         // get the plan + result type; apply_window_stage folds it over the default frame (running
@@ -4028,33 +3940,6 @@ fn resolve_window_spec(
         };
         agg_collation = minmax_collation(scope, aggplan, args, &result)?;
         (WindowPlan::Agg(aggplan), result)
-    } else if lname == "first_value" || lname == "last_value" || lname == "nth_value" {
-        // Frame-sensitive value pickers (S4, window.md §4). first/last_value take one value
-        // expression (→ result type); nth_value takes the value + an integer position.
-        let want = if lname == "nth_value" { 2 } else { 1 };
-        if args.len() != want {
-            return Err(EngineError::new(
-                SqlState::UndefinedFunction,
-                format!("{lname} takes {want} argument(s)"),
-            )
-            .hinted(error_hint::FUNCTION_NO_MATCH));
-        }
-        let (vnode, vty) = resolve(scope, &args[0], None, sub, params)?;
-        wargs.push(vnode);
-        let plan = if lname == "first_value" {
-            WindowPlan::FirstValue
-        } else if lname == "last_value" {
-            WindowPlan::LastValue
-        } else {
-            let (nnode, nty) = resolve(scope, &args[1], None, sub, params)?;
-            if !matches!(nty, ResolvedType::Int(_) | ResolvedType::Null) {
-                return Err(type_error("position of nth_value must be integer")
-                    .hinted(error_hint::FUNCTION_NO_MATCH));
-            }
-            wargs.push(nnode);
-            WindowPlan::NthValue
-        };
-        (plan, vty)
     } else {
         // A known non-window function is PostgreSQL's 42809 (no hint); an unknown name is its
         // function-lookup failure (error-fields.md §11.7).
@@ -4119,6 +4004,123 @@ fn resolve_window_spec(
         host: host_call,
     };
     Ok((spec, result))
+}
+
+/// Resolve a call of catalog window function `w` (window.md §4): its arguments, in `sub` (a fresh
+/// Forbidden or the grouped context, no window nesting), are typed by the row's `args` shape — none;
+/// one (ntile's integer bucket count, or first_value's and last_value's value); a value and an
+/// integer position (nth_value); a value, an integer offset and a default of the value's type (lag,
+/// lead) — and pushed onto `wargs`, and the call form's kernel gives the window plan and the result
+/// type (builtin-registration.md §7 step 6c item 1 (c)): a value function's is its value's type.
+/// Its own never-inlined frame, off the resolve recursion's (spec/design/cost.md §7.1).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn resolve_window_row_call(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    star: bool,
+    w: &'static crate::operators::WindowDesc,
+    sub: &mut AggCtx,
+    params: &mut ParamTypes,
+    wargs: &mut Vec<RExpr>,
+) -> Result<(WindowPlan, ResolvedType)> {
+    let mut value = ResolvedType::Null;
+    match w.args {
+        "none" => {
+            if star || !args.is_empty() {
+                return Err(EngineError::new(
+                    SqlState::UndefinedFunction,
+                    format!("{name} takes no arguments"),
+                )
+                .hinted(error_hint::FUNCTION_NO_MATCH));
+            }
+        }
+        "one" if w.arg_families.first() == Some(&"integer") => {
+            // ntile(n): one integer bucket count.
+            if star || args.len() != 1 {
+                return Err(EngineError::new(
+                    SqlState::UndefinedFunction,
+                    format!("{name} takes exactly one argument"),
+                )
+                .hinted(error_hint::FUNCTION_NO_MATCH));
+            }
+            let (anode, aty) = resolve(scope, &args[0], None, sub, params)?;
+            if !matches!(aty, ResolvedType::Int(_) | ResolvedType::Null) {
+                return Err(type_error(format!("argument of {name} must be integer"))
+                    .hinted(error_hint::FUNCTION_NO_MATCH));
+            }
+            wargs.push(anode);
+        }
+        "one" | "value_n" => {
+            // first_value(v), last_value(v), nth_value(v, n): frame-sensitive value pickers.
+            if star {
+                return Err(EngineError::new(
+                    SqlState::SyntaxError,
+                    "* is only valid as the argument of COUNT",
+                ));
+            }
+            let want = if w.args == "value_n" { 2 } else { 1 };
+            if args.len() != want {
+                return Err(EngineError::new(
+                    SqlState::UndefinedFunction,
+                    format!("{name} takes {want} argument(s)"),
+                )
+                .hinted(error_hint::FUNCTION_NO_MATCH));
+            }
+            let (vnode, vty) = resolve(scope, &args[0], None, sub, params)?;
+            wargs.push(vnode);
+            value = vty;
+            if want == 2 {
+                let (nnode, nty) = resolve(scope, &args[1], None, sub, params)?;
+                if !matches!(nty, ResolvedType::Int(_) | ResolvedType::Null) {
+                    return Err(type_error(format!("position of {name} must be integer"))
+                        .hinted(error_hint::FUNCTION_NO_MATCH));
+                }
+                wargs.push(nnode);
+            }
+        }
+        _ => {
+            // value_offset_default — lag/lead(value [, offset [, default]]): the offset is an
+            // integer (default 1); the default, returned when the offset leaves the partition, must
+            // match the value type.
+            if star || args.is_empty() || args.len() > 3 {
+                return Err(EngineError::new(
+                    SqlState::UndefinedFunction,
+                    format!("{name} takes 1 to 3 arguments"),
+                )
+                .hinted(error_hint::FUNCTION_NO_MATCH));
+            }
+            let (vnode, vty) = resolve(scope, &args[0], None, sub, params)?;
+            let hint = match &vty {
+                ResolvedType::Int(s) | ResolvedType::Float(s) => Some(*s),
+                _ => None,
+            };
+            wargs.push(vnode);
+            if args.len() >= 2 {
+                let (onode, oty) = resolve(scope, &args[1], None, sub, params)?;
+                if !matches!(oty, ResolvedType::Int(_) | ResolvedType::Null) {
+                    return Err(type_error(format!("offset of {name} must be integer"))
+                        .hinted(error_hint::FUNCTION_NO_MATCH));
+                }
+                wargs.push(onode);
+            }
+            if args.len() == 3 {
+                let (dnode, dty) = resolve(scope, &args[2], hint, sub, params)?;
+                if dty != ResolvedType::Null && dty != vty {
+                    return Err(
+                        type_error(format!("default of {name} must match the value type"))
+                            .hinted(error_hint::FUNCTION_NO_MATCH),
+                    );
+                }
+                wargs.push(dnode);
+            }
+            value = vty;
+        }
+    }
+    Ok(reserved_of(scope)
+        .window_kernel_at(w, wargs.len())
+        .bind(value))
 }
 
 /// Resolve the PARTITION BY and within-partition ORDER BY (→ sort keys) of an `OVER (...)` clause.

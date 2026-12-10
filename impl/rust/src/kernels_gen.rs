@@ -44,7 +44,6 @@ pub struct EngineKernelRow {
     pub host: bool,
     /// A window kernel (kernels.toml `window`), called once per partition row by the window
     /// stage, and whether its value depends on the current row's frame.
-    #[allow(dead_code)] // read once the core binds the window rows by kernel (6c item 1 (c))
     pub window: bool,
     #[allow(dead_code)] // read once the core binds the window rows by kernel (6c item 1 (c))
     pub frame_sensitive: bool,
