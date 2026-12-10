@@ -14,7 +14,7 @@
 > (2026-12-09); retiring the non-role `scalarType` members (§3.6 item 5) moves after step 6 (§7);
 > step 6a (the catalog rows as the registry's reserved tier, no format change) is built
 > (2026-12-09), with D1's host-component order decided as an extension-level identity (§8 item
-> 10) and built in Go (2026-12-10; Rust and TypeScript following).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> 10) and built (2026-12-10).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -770,7 +770,7 @@ grew out of §8 item 6, was decided later the same day, with its sub-questions s
   6. **The guarantee.** A later component never changes how a statement resolves under the earlier
      ones, except by a strictly cheaper match, as today; it protects one host extension from another
      registered after it as it protects the built-ins.
-  7. **As built** (Go 2026-12-10; Rust and TypeScript following; no format change; corpus
+  7. **As built** (2026-12-10; no format change; corpus
      `types/host_component_order_jed.test` over the `tiers` test extension, host-types.md §11.2,
      capability `host.component_order`):
      - **The scope.** `Component(name, register)` runs `register` with the builder's registrations
@@ -1571,8 +1571,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
 
     *Decided 2026-12-09: (b)*, an extension-level identity, so an extension's own overloads stay
     ambiguous (`42725`) as in PostgreSQL, and the function's identity keeps its one job (index
-    dependencies). An unscoped registration falls into the host's default component. *Built in Go
-    2026-12-10* (Rust and TypeScript following) as D1 item 7 describes. The form is the builder
+    dependencies). An unscoped registration falls into the host's default component. *Built
+    2026-12-10* as D1 item 7 describes. The form is the builder
     scope, `b.Component(name, func(b) error { … })`, chosen over a field on every registration: an
     extension names its component once rather than on each of its registrations, a registration
     cannot be left out of its extension's component by omission, and every core has the idiom (a

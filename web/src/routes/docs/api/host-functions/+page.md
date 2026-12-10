@@ -619,11 +619,14 @@ function's (`count`, `rank`), is `42723`; so is a scalar function under a set-re
 name (`generate_series`) or the reverse. A host window function may take a built-in window
 function's name (`row_number(i64)`), as a set function may take a set-returning one's.
 
+<span id="extensions-component-order"></span>
+
 ## Extensions: component order
 
 When an environment combines several extensions, register each one inside its own **component** so a
-later extension cannot change how calls of an earlier one resolve. In Go (Rust and TypeScript
-following):
+later extension cannot change how calls of an earlier one resolve. In Go (Rust:
+`b.component("com.example/geo", |b| { …; Ok(b) })?`; TypeScript:
+`b.component("com.example/geo", (b) => { … })`):
 
 ```go
 b := jed.NewEnvironmentBuilder()

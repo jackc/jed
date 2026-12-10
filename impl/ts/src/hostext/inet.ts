@@ -46,8 +46,13 @@ const NETWORK_OPS: readonly { symbol: string; fn: string; commutator: string }[]
 ];
 
 // registerInet adds the inet and cidr types, their functions, casts, operators and the inet_ops GiST
-// operator class to b. Throws an EngineError when a registration is rejected.
+// operator class to b, under the one component INET_COMPONENT_ID (EnvironmentBuilder.component).
+// Throws an EngineError when a registration is rejected.
 export function registerInet(b: EnvironmentBuilder): EnvironmentBuilder {
+  return b.component(INET_COMPONENT_ID, register);
+}
+
+function register(b: EnvironmentBuilder): void {
   // Both types are of PostgreSQL's network category I, and inet is its preferred type
   // (host-types.md §2.4, §11).
   b.registerType({
@@ -124,7 +129,6 @@ export function registerInet(b: EnvironmentBuilder): EnvironmentBuilder {
     }
     b.registerGistOpclass(t, { name: "inet_ops", operators, leafKey, union, consistent });
   }
-  return b;
 }
 
 // ---- input / output ---------------------------------------------------------------------------

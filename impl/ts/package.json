@@ -10,6 +10,7 @@
     "./browser/worker": "./src/browser/worker-runtime.ts",
     "./hostext/inet": "./src/hostext/inet.ts",
     "./hostext/layouts": "./src/hostext/layouts.ts",
+    "./hostext/tiers": "./src/hostext/tiers.ts",
     "./internal": "./src/lib.ts"
   },
   "scripts": {

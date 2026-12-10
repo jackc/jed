@@ -1139,9 +1139,14 @@ function componentOf(name: string, args: string[]): string {
 // functions (notationFunctions), the five typed functions (typedFunctions) and the eight named
 // kernels (kernels) to b, then the prefix operators, aggregate extras, set functions and set
 // kernels, and last the eleven window functions (windowFunctions) and three window kernels
-// (windowKernels).
+// (windowKernels), all under the one component LAYOUTS_COMPONENT_ID (EnvironmentBuilder.component),
+// so the overloads among them are ranked together, ambiguous on a tie (builtin-registration.md D1).
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
+  return b.component(LAYOUTS_COMPONENT_ID, register);
+}
+
+function register(b: EnvironmentBuilder): void {
   for (const [name, cls] of [
     ["ord16", "int16"],
     ["ord32", "int32"],
@@ -1400,7 +1405,6 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const f of windowFunctions()) b.registerFunction(f);
   for (const k of windowKernels()) b.registerKernel(k);
   registerOrderedSet(b);
-  return b;
 }
 
 // registerOrderedSet registers the ordered-set aggregates (builtin-registration.md §3.4 item 4;

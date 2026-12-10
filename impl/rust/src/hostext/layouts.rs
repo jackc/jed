@@ -777,8 +777,14 @@ fn component_of(name: &str, args: &[&str]) -> String {
 /// kernels, prefix operators, aggregate extras, set functions ([`set_functions`]) and set kernels
 /// ([`set_kernels`]), the eleven window functions ([`window_functions`]) and three window kernels
 /// ([`window_kernels`]), and last the ordered-set aggregates and their kernel
-/// ([`register_ordered_set`]).
-pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
+/// ([`register_ordered_set`]), all under the one component [`COMPONENT_ID`]
+/// ([`EnvironmentBuilder::component`]), so the overloads among them are ranked together, ambiguous
+/// on a tie (builtin-registration.md D1).
+pub fn register(b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
+    b.component(COMPONENT_ID, register_all)
+}
+
+fn register_all(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
         ("ord16", HostIntClass::Int16),
         ("ord32", HostIntClass::Int32),

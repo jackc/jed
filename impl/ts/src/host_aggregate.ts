@@ -213,6 +213,9 @@ export class HostAggEntry {
   readonly orderDependent: boolean;
   readonly cost: bigint;
   readonly componentId: string | null;
+  // component is the extension-level component the aggregate was registered in, its D1 tier
+  // (component_order.ts).
+  component = "";
   // The initial state, or null for none (a NULL state).
   initial: Value | null;
   // hasInitial: an initial state is declared (a polymorphic aggregate's is checked, or a database
@@ -358,6 +361,7 @@ export class HostAggEntry {
   // copyExtras copies from's fields beyond the constructor's (not moving, which the caller sets).
   private copyExtras(from: HostAggEntry): void {
     this.hasInitial = from.hasInitial;
+    this.component = from.component;
     this.def = from.def;
     this.argRTs = from.argRTs;
     this.resultRT = from.resultRT;

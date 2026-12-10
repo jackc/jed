@@ -911,6 +911,7 @@ impl Snapshot {
                 selectivity: d.restrict,
                 prefix: d.prefix(),
                 def: Some(Arc::clone(d)),
+                component: 0,
             });
             types.push((left, right));
         }

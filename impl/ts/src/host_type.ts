@@ -406,6 +406,10 @@ function preloadedDirFlags(s: ScalarType): number {
 export class HostTypeEntry {
   readonly name: string;
   readonly componentId: string;
+  // component is the extension-level component that registered the type, which owns its casts and
+  // GiST opclass (builtin-registration.md D1 item 5, component_order.ts); distinct from componentId,
+  // the type's persisted identity.
+  component = "";
   readonly version: number;
   readonly input: HostTypeInput | null;
   readonly output: HostTypeOutput | null;
@@ -639,6 +643,12 @@ export class HostTypeEntry {
 
   // clone copies the registration (the GiST opclass is re-pointed by the caller).
   clone(): HostTypeEntry {
+    const c = this.cloneEntry();
+    c.component = this.component;
+    return c;
+  }
+
+  private cloneEntry(): HostTypeEntry {
     return new HostTypeEntry(
       this.name,
       this.componentId,
@@ -1187,6 +1197,9 @@ export type HostOperatorEntry = {
   prefix?: boolean;
   // def is the database's operator definition this entry binds (opdef.ts), absent for a preloaded one.
   def?: OperDef;
+  // component is the extension-level component the operator was registered in, its D1 tier
+  // (component_order.ts): the operator's own, not its function's.
+  component?: string;
 };
 
 // ---- names -----------------------------------------------------------------------------------
@@ -2021,11 +2034,13 @@ function parseHostClass(name: string, cls: unknown): HostLayout {
   );
 }
 
-// registerHostGistOpclass gives a registered host type its GiST operator class (host-types.md §7):
-// 42704 for an unknown type, 42710 when the type already has one, 42602 for an empty name, 22023 for
+// registerHostGistOpclass gives a registered host type its GiST operator class (host-types.md §7), in
+// the component scope: 42704 for an unknown type, 42501 for a type another component (or jed)
+// registered, 42710 when the type already has one, 42602 for an empty name, 22023 for
 // a missing union or consistent, and 42883 for an operator that is not a registered host operator.
 export function registerHostGistOpclass(
   reg: HostRegistration,
+  scope: string,
   typeName: string,
   op: HostGistOpclassSpec,
 ): void {
@@ -2033,9 +2048,10 @@ export function registerHostGistOpclass(
   if (e === null) {
     throw engineError("undefined_object", `type ${JSON.stringify(typeName)} does not exist`);
   }
-  if (e.preloaded()) {
-    // jed's own types are the reserved component's (builtin-registration.md D1's ownership, as a
-    // cast's): a host gives an opclass only to a type it registered.
+  if (!ownsType(reg, scope, e)) {
+    // A type is its registering component's (builtin-registration.md D1 item 5's ownership, as a
+    // cast's; jed's own types are the reserved component's): a component gives an opclass only to
+    // a type it registered.
     throw engineError("insufficient_privilege", `must be owner of type ${typeName}`);
   }
   if (e.gist !== null) {
@@ -2105,11 +2121,19 @@ function concreteFn(f: FnSig): boolean {
   return (f.slots ?? null) === null && (f.scalar === undefined || f.scalar());
 }
 
-// registerHostCast adds cast c (host-types.md §5.2). A cast is registered by the component that owns
-// its source or its target type (builtin-registration.md D1): one of them must be a host type this
-// builder registered, so a cast between two built-in types is refused, explicit ones included. A
-// registered cast to or from text replaces the type's I/O cast of that pair (§5.1). It fails, checked
-// in this order, with 42704 for an unknown type, 42501 when neither type is a host type this builder
+// ownsType reports whether host type e was registered by the component scope (the builder's current
+// one, EnvironmentBuilder.component): the types a cast or GiST opclass registered in it may name
+// (builtin-registration.md D1 item 5).
+function ownsType(reg: HostRegistration, scope: string, e: HostTypeEntry): boolean {
+  return !e.preloaded() && reg.types.includes(e) && e.component === scope;
+}
+
+// registerHostCast adds cast c (host-types.md §5.2) in the component scope. A cast is registered by
+// the component that owns its source or its target type (builtin-registration.md D1 item 5): one of
+// them must be a host type the component registered, so a cast between two built-in types is
+// refused, explicit ones included, as is one over a type another component registered. A registered
+// cast to or from text replaces the type's I/O cast of that pair (§5.1). It fails, checked in this
+// order, with 42704 for an unknown type, 42501 when neither type is a host type the component
 // registered, 42P17 when the types are the same, 22023 for an unknown context, a coercion cost
 // declared on a cast that is not implicit or one that is not a positive integer, or not exactly one
 // of function and engineKernel, 42883 when no such function (or engine kernel) exists, 22023 when the
@@ -2119,13 +2143,14 @@ function concreteFn(f: FnSig): boolean {
 // returned; null for a function cast.
 export function registerHostCast<F extends FnSig>(
   reg: HostRegistration,
+  scope: string,
   functions: readonly F[],
   c: HostCastSpec,
   kernelCast: (kernel: string, src: HostSig, dst: HostSig) => F,
 ): F | null {
   const src = sigType(reg.types, c.source);
   const dst = sigType(reg.types, c.target);
-  const owns = (t: HostSig): boolean => sigIsHost(t) && !t.preloaded() && reg.types.includes(t);
+  const owns = (t: HostSig): boolean => sigIsHost(t) && ownsType(reg, scope, t);
   if (!owns(src) && !owns(dst)) {
     // PostgreSQL's CREATE CAST check: "must be owner of type %s or type %s".
     throw engineError(

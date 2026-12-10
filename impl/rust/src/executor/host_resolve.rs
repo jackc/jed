@@ -133,6 +133,7 @@ pub(crate) fn host_operator_entry(
             selectivity: crate::host_type::Selectivity::Opaque,
             prefix,
             def: None,
+            component: 0,
         }
     }))
 }
@@ -384,7 +385,7 @@ fn resolve_host_operator_call(
             return Ok(Some(host_call_node(registry, id, sym, rargs, true)));
         }
     }
-    let forms = plain_forms(registry, &ids);
+    let forms = operator_forms(registry, registry.hosts.operators_for(sym));
     if let Some(r) = resolve_coerced_call_with(
         scope, sym, &args, &forms, false, true, &mut rargs, &tys, agg, params,
     )? {
@@ -426,7 +427,7 @@ pub(crate) fn resolve_host_prefix_operator(
         let rargs = coerce_domain_arg_list(scope, registry.function(id), rargs, params)?;
         Some(host_call_node(registry, id, sym, rargs, true))
     } else {
-        let forms = plain_forms(registry, &ids);
+        let forms = operator_forms(registry, registry.hosts.prefix_operators_for(sym));
         match resolve_coerced_call_with(
             scope, sym, &args, &forms, false, true, &mut rargs, &tys, agg, params,
         )? {

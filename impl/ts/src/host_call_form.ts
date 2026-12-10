@@ -44,7 +44,7 @@ import {
   slotName,
   slotPolymorphic,
 } from "./host_signature.ts";
-import { type HostSig, type HostTypeEntry, sigName } from "./host_type.ts";
+import { type HostOperatorEntry, type HostSig, type HostTypeEntry, sigName } from "./host_type.ts";
 import { ownCallInfo } from "./host_typeinfo.ts";
 import { ParamTypes, type Scope } from "./scope.ts";
 import type { Value } from "./value.ts";
@@ -187,8 +187,9 @@ export type HostCallForm = {
   // variadicKw marks a form taking the call's VARIADIC keyword: its last argument is the variadic
   // parameter's array (HostContext.variadic).
   variadicKw: boolean;
-  // file marks a form of a database's function definition (D1's file tier, funcdef.ts).
-  file?: boolean;
+  // tier is the form's tier (D1, component_order.ts): its function's component's rank (a host
+  // operator's own component's), or FILE_TIER_RANK for a database's definition (funcdef.ts).
+  tier: number;
 };
 
 // formIdentity reports a form that passes the call's arguments to the parameters as written.
@@ -196,12 +197,16 @@ function formIdentity(c: HostCallForm): boolean {
   return c.params === null && c.nvargs === 0 && c.ndargs === 0;
 }
 
-// plainForms are the forms of host functions matched by position alone (a host operator's).
-export function plainForms(reg: HostFunctions, ids: readonly number[]): HostCallForm[] {
-  return ids.map((id) => {
-    const fn = reg.functionAt(id);
+// operatorForms are the forms of host operators ops, their functions matched by position alone, each
+// of its operator's tier (D1: the operator's own component, not its function's).
+export function operatorForms(
+  reg: HostFunctions,
+  ops: readonly HostOperatorEntry[],
+): HostCallForm[] {
+  return ops.map((o) => {
+    const fn = reg.functionAt(o.fn);
     return {
-      id,
+      id: o.fn,
       argTypes: fn.argTypes,
       gen: fn.generic() ? fn : null,
       params: null,
@@ -209,6 +214,7 @@ export function plainForms(reg: HostFunctions, ids: readonly number[]): HostCall
       ndargs: 0,
       ambiguous: false,
       variadicKw: false,
+      tier: reg.operatorTier(o),
     };
   });
 }
@@ -263,7 +269,7 @@ export function callForms(
     if (fn.name !== name || fn.funcKind() !== kind) continue;
     const form = callForm(fn, id, nargs, names, named, variadicKw);
     if (form === null) continue;
-    form.file = reg.isFileTier(id);
+    form.tier = reg.functionTier(id);
     addCallForm(out, form);
   }
   return out;
@@ -289,6 +295,7 @@ function callForm(
     ndargs: 0,
     ambiguous: false,
     variadicKw: false,
+    tier: 0,
   };
   let eff: readonly HostSlot[];
   if (named) {
@@ -391,9 +398,11 @@ function addCallForm(forms: HostCallForm[], form: HostCallForm): void {
   const key = formKeyOf(form);
   for (let k = 0; k < forms.length; k++) {
     if (formKeyOf(forms[k]!) !== key) continue;
-    if (form.file === true && forms[k]!.file !== true) {
-      // a database's definition is masked by a preloaded form it cannot be told apart from
-      // (builtin-registration.md D1, D12 item 4)
+    if (form.tier > forms[k]!.tier) {
+      // a later component's form (a database's definition included) is masked by an earlier one's
+      // it cannot be told apart from (builtin-registration.md D1, D12 item 4)
+    } else if (form.tier < forms[k]!.tier) {
+      forms[k] = form;
     } else if (form.nvargs > 0 && forms[k]!.nvargs === 0) {
       // the earlier non-variadic form masks the spread
     } else if (form.nvargs === 0 && forms[k]!.nvargs > 0) {

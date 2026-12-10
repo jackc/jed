@@ -436,6 +436,11 @@ pub struct HostFunction {
     /// `component_id` are different implementations (a mismatch on reopen makes a dependent index
     /// unusable, never a silent stale-key read).
     pub(crate) component_id: Option<String>,
+    /// The tier of the extension-level component the function was registered in
+    /// (builtin-registration.md D1, [`EnvironmentBuilder::component`](crate::EnvironmentBuilder::component));
+    /// distinct from `component_id`. A database's definition is of the file tier by its id
+    /// ([`ExtensionRegistry::function_tier`]).
+    pub(crate) component: usize,
     /// The **semantic version** (extensibility.md §7) — bump it whenever a change to the function's
     /// results would invalidate values/keys derived from it (a changed formula, a bug fix). A
     /// dependent index persists the version it was built against; a mismatch on reopen forces the
@@ -741,6 +746,7 @@ impl HostFunction {
             strict: true,
             per_byte: 0,
             component_id: None,
+            component: 0,
             semantic_version: 0,
             kernel,
             lane: None,
@@ -1711,6 +1717,12 @@ impl LaneScratch {
     }
 }
 
+/// The tier of a database's definitions (builtin-registration.md D1, D12 item 4): after every
+/// host component, whose tiers are their places in the component order
+/// ([`HostTypeRegistry::component_order`](crate::host_type::HostTypeRegistry::component_order)).
+/// jed's reserved component precedes them all; its rows are matched apart (reserved_tier.rs).
+pub(crate) const FILE_TIER: usize = usize::MAX;
+
 /// The host scalar functions an [`Environment`](crate::Environment) carries (extensibility.md §7,
 /// environment.md §5): registered on an [`EnvironmentBuilder`](crate::EnvironmentBuilder) and frozen
 /// with the built environment, so every database and session using that environment sees the same
@@ -1874,6 +1886,7 @@ impl ExtensionRegistry {
                 &args, &result,
             )));
         }
+        f.component = self.hosts.note_component();
         self.result_entries.push(self.result_entry(&f.result));
         self.functions.push(std::sync::Arc::new(f));
         self.file_base = self.functions.len();
@@ -1883,6 +1896,36 @@ impl ExtensionRegistry {
     /// Whether function `id` is a database's definition, not a preloaded function (D1's tiers).
     pub(crate) fn is_file_tier(&self, id: usize) -> bool {
         id >= self.file_base
+    }
+
+    /// Host function `id`'s tier (builtin-registration.md D1): its component's place, or
+    /// [`FILE_TIER`] for a database's definition.
+    pub(crate) fn function_tier(&self, id: usize) -> usize {
+        if self.is_file_tier(id) {
+            return FILE_TIER;
+        }
+        self.functions[id].component
+    }
+
+    /// Host aggregate `id`'s tier, as [`function_tier`](Self::function_tier): a database's
+    /// aggregate definition (executor/opdef.rs) is of the file tier.
+    pub(crate) fn aggregate_tier(&self, id: usize) -> usize {
+        let a = &self.aggregates[id];
+        if a.def.is_some() {
+            return FILE_TIER;
+        }
+        a.component
+    }
+
+    /// Whether host aggregates `ids` are of more than one tier, which the matchers then partition.
+    pub(crate) fn aggregates_tiered(&self, ids: &[usize]) -> bool {
+        match ids.split_first() {
+            Some((&first, rest)) => {
+                let t = self.aggregate_tier(first);
+                rest.iter().any(|&id| self.aggregate_tier(id) != t)
+            }
+            None => false,
+        }
     }
 
     /// A database's view of this (environment) registry: its preloaded functions followed by
@@ -2264,9 +2307,10 @@ impl ExtensionRegistry {
                 ),
             ));
         }
+        let component = self.hosts.note_component();
         let func = match (func, kernel) {
             (Some(id), _) => id,
-            (None, Some(k)) => self.add_kernel_cast_function(k, &src, &dst),
+            (None, Some(k)) => self.add_kernel_cast_function(k, &src, &dst, component),
             (None, None) => unreachable!("a cast names a function or a kernel"),
         };
         self.hosts.add_cast(crate::host_type::HostCastEntry {
@@ -2281,12 +2325,15 @@ impl ExtensionRegistry {
         Ok(())
     }
 
-    /// Whether `t` is a host type this registry registered: the types a cast registered on it may
-    /// convert from or to (builtin-registration.md D1's ownership; a builder's registrations are one
-    /// component's until component tiers are built).
+    /// Whether `t` is a host type the current component registered: the types a cast registered
+    /// in it may convert from or to (builtin-registration.md D1 item 5's ownership, by the
+    /// extension-level component of [`EnvironmentBuilder::component`](crate::EnvironmentBuilder::component)).
     fn owns_sig(&self, t: &SigType) -> bool {
         match t {
-            SigType::Host(h) => self.hosts.host_type(&h.name).is_some(),
+            SigType::Host(h) => self
+                .hosts
+                .host_type(&h.name)
+                .is_some_and(|e| self.hosts.owns_type(e)),
             SigType::Scalar(_) => false,
         }
     }
@@ -2300,6 +2347,7 @@ impl ExtensionRegistry {
         k: &'static crate::kernels_gen::EngineKernelRow,
         src: &SigType,
         dst: &SigType,
+        component: usize,
     ) -> usize {
         let mut f = HostFunction::with_kernel(
             "",
@@ -2310,6 +2358,7 @@ impl ExtensionRegistry {
         f.arg_types = vec![src.clone()];
         f.result = dst.clone();
         f.cast_kernel = true;
+        f.component = component;
         f.volatility = crate::engine_kernel::kernel_volatility(k);
         f.traps = k.traps;
         f.preserves_equality = k.preserves_equality;
@@ -2442,6 +2491,7 @@ impl ExtensionRegistry {
         if let Some(i) = neg {
             self.hosts.operators[i].negator = Some(symbol.to_string());
         }
+        let component = self.hosts.note_component();
         self.hosts
             .operators
             .push(crate::host_type::HostOperatorEntry {
@@ -2454,6 +2504,7 @@ impl ExtensionRegistry {
                 selectivity: o.selectivity,
                 prefix: false,
                 def: None,
+                component,
             });
         Ok(())
     }
@@ -2540,6 +2591,7 @@ impl ExtensionRegistry {
         if let Some(i) = neg {
             self.hosts.operators[i].negator = Some(symbol.to_string());
         }
+        let component = self.hosts.note_component();
         self.hosts
             .operators
             .push(crate::host_type::HostOperatorEntry {
@@ -2552,6 +2604,7 @@ impl ExtensionRegistry {
                 selectivity: o.selectivity,
                 prefix: true,
                 def: None,
+                component,
             });
         Ok(())
     }

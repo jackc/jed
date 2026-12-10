@@ -69,6 +69,8 @@ mod collation_host;
 mod comments;
 #[path = "../tests/compact.rs"]
 mod compact;
+#[path = "../tests/component_order.rs"]
+mod component_order;
 #[path = "../tests/composite.rs"]
 mod composite;
 #[path = "../tests/composite_key.rs"]

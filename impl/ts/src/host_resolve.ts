@@ -66,7 +66,7 @@ import {
   formIndexes,
   formSigs,
   namedCallNoMatch,
-  plainForms,
+  operatorForms,
 } from "./host_call_form.ts";
 import {
   castsHostToBuiltin,
@@ -509,8 +509,9 @@ function resolveHostOperatorCall(
 ): { node: RExpr; type: ResolvedType } | null {
   const reg = hostRegistryOf(scope);
   if (reg === null) return null;
-  const ids = reg.operatorsFor(sym).map((o) => o.fn);
-  if (ids.length === 0) return null;
+  const ops = reg.operatorsFor(sym);
+  if (ops.length === 0) return null;
+  const ids = ops.map((o) => o.fn);
   const args = [lhs, rhs];
   const rargs: RExpr[] = [];
   const tys: ResolvedType[] = [];
@@ -550,7 +551,7 @@ function resolveHostOperatorCall(
       return call;
     }
   }
-  const forms = plainForms(reg, ids);
+  const forms = operatorForms(reg, ops);
   const coerced = resolveCoercedHostCall(scope, sym, forms, true, args, rargs, tys, ag, params);
   if (coerced !== null) return coerced;
   if (literals !== null) {
@@ -571,8 +572,9 @@ export function resolveHostPrefixOperator(
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } | null {
   const reg = hostRegistryOf(scope)!;
-  const ids = reg.prefixOperatorsFor(sym).map((o) => o.fn);
-  const forms = plainForms(reg, ids);
+  const ops = reg.prefixOperatorsFor(sym);
+  const ids = ops.map((o) => o.fn);
+  const forms = operatorForms(reg, ops);
   const args = [operand];
   const r0 = resolveArg(scope, operand, null, ag, params);
   const rargs = [r0.node];

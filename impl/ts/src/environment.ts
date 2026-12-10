@@ -62,6 +62,8 @@ import { prefixSymbol } from "./parser.ts";
 import { OVERLOADABLE_OPERATORS } from "./operators.ts";
 import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
 import { crc32Ieee } from "./format.ts";
+import { DEFAULT_COMPONENT } from "./component_order.ts";
+import { engineError } from "./errors.ts";
 import {
   type ClockSource,
   osRandomSource,
@@ -81,6 +83,9 @@ type Contents = {
   aggregates: readonly HostAggEntry[];
   // The kernels registered by name (builtin-registration.md D12), in registration order.
   kernels: readonly KernelEntry[];
+  // componentOrder is the host components in the order of their first registrations
+  // (builtin-registration.md D1, component_order.ts).
+  componentOrder: string[];
   // The host types, casts and operators (host-types.md). The builder owns its entries; build() and
   // toBuilder() copy them (freezeHosts), so an environment never sees a later registration.
   hosts: HostRegistration;
@@ -178,6 +183,7 @@ function emptyContents(): Contents {
     functions: [],
     aggregates: [],
     kernels: [],
+    componentOrder: [],
     hosts: { types: [], casts: [], operators: [] },
     random: osRandomSource(),
     clock: wallClock(),
@@ -239,6 +245,7 @@ export class Environment {
             c.aggregates,
             c.kernels,
             this.reserved,
+            c.componentOrder,
           )
         : null;
     this.random = c.random;
@@ -278,6 +285,7 @@ export class Environment {
       functions: thawed.functions,
       aggregates: thawed.aggregates,
       kernels: thawed.kernels,
+      componentOrder: [...(hs?.componentOrder ?? [])],
       hosts: {
         types: [...(thawed.hosts.builtins ?? []), ...thawed.hosts.types],
         casts: thawed.hosts.casts,
@@ -380,6 +388,9 @@ export class Environment {
 // never affect an environment already built.
 export class EnvironmentBuilder {
   private readonly contents: Contents;
+  // scope is the component the builder's registrations belong to: the innermost component call's
+  // name, or DEFAULT_COMPONENT outside every one (component_order.ts).
+  private scope = DEFAULT_COMPONENT;
 
   // The `contents` parameter is internal (Environment.toBuilder); a host calls
   // `new EnvironmentBuilder()` or Environment.builder(). A new builder holds jed's own types,
@@ -392,6 +403,46 @@ export class EnvironmentBuilder {
   // reservedTier is the builder's reserved tier (registerBuiltins), the process-wide one.
   private reservedTier(): ReservedTier {
     return this.contents.hosts.reserved ?? builtinTier();
+  }
+
+  // component runs register with every registration it makes on the builder belonging to the
+  // component id: an extension-level identity that orders resolution between extensions
+  // (builtin-registration.md D1). The components are tiers in the order of their first
+  // registrations, after jed's own: a call is resolved by the cheapest candidate of all of them, a
+  // tie between components goes to the one registered first (within one component it is SQLSTATE
+  // 42725), and a call with unknown-typed arguments is decided by the first component that has a
+  // candidate. So an extension's overloads never change how a call resolves under an earlier
+  // extension's, except by a strictly cheaper match. A cast or GiST operator class is registered by
+  // the component that registered its type (42501 otherwise). Registrations made outside every
+  // component call form the host's default component, placed by its first registration like any
+  // other.
+  //
+  // A component may be entered more than once; it keeps the place of its first registration. A
+  // nested call scopes its own registrations and restores the outer component when it returns.
+  // register's exception propagates, the outer component restored. 22023 for an empty id, which is
+  // reserved for jed's own registrations (register is then not called).
+  component(id: string, register: (b: EnvironmentBuilder) => unknown): this {
+    if (typeof id !== "string" || id === "") {
+      throw engineError("invalid_parameter_value", "a component name must not be empty");
+    }
+    const outer = this.scope;
+    this.scope = id;
+    try {
+      register(this);
+    } finally {
+      this.scope = outer;
+    }
+    return this;
+  }
+
+  // noteComponent places the current component at its first registration and returns its key.
+  // jed's own registrations (registerBuiltins) never pass through here: the reserved component
+  // precedes every other and is never placed.
+  private noteComponent(): string {
+    const key = this.scope;
+    const order = this.contents.componentOrder;
+    if (!order.includes(key)) order.push(key);
+    return key;
   }
 
   static {
@@ -442,6 +493,7 @@ export class EnvironmentBuilder {
       this.contents.aggregates,
       this.reservedTier(),
     );
+    entry.component = this.noteComponent();
     this.contents.functions = [...this.contents.functions, entry];
     return this;
   }
@@ -463,6 +515,7 @@ export class EnvironmentBuilder {
       spec,
       this.reservedTier(),
     );
+    entry.component = this.noteComponent();
     this.contents.aggregates = [...this.contents.aggregates, entry];
     return this;
   }
@@ -479,6 +532,7 @@ export class EnvironmentBuilder {
   registerKernel(k: KernelSpec): this {
     const entry = newKernelEntry(this.contents.kernels, this.contents.hosts.types, k);
     this.contents.kernels = [...this.contents.kernels, entry];
+    this.noteComponent();
     return this;
   }
 
@@ -491,7 +545,9 @@ export class EnvironmentBuilder {
   registerType(spec: HostTypeSpec): this;
   registerType(spec: HostCodecTypeSpec): this;
   registerType(spec: HostTypeSpec | HostCodecTypeSpec): this {
+    const types = this.contents.hosts.types;
     registerHostType(this.contents.hosts, spec);
+    types[types.length - 1]!.component = this.noteComponent();
     return this;
   }
 
@@ -499,10 +555,11 @@ export class EnvironmentBuilder {
   // (HostCastSpec.function) or directly by an engine kernel (HostCastSpec.engineKernel), with an
   // implicit cast's coercion cost (HostCastSpec.cost, default DEFAULT_COERCION_COST). A cast is
   // registered by the component that owns its source or its target type (builtin-registration.md
-  // D1): one of them must be a host type this builder registered, so a cast between two built-in
-  // types is refused, explicit ones included. A registered cast to or from text replaces the type's
-  // I/O cast of that pair (§5.1). Checked in this order: 42704 for an unknown type, 42501 when neither
-  // type is a host type this builder registered, 42P17 when the types are the same, 22023 for an
+  // D1 item 5): one of them must be a host type the current component (component) registered, so a
+  // cast between two built-in types is refused, explicit ones included, as is one over a type
+  // another component registered. A registered cast to or from text replaces the type's I/O cast of
+  // that pair (§5.1). Checked in this order: 42704 for an unknown type, 42501 when neither type is a
+  // host type the current component registered, 42P17 when the types are the same, 22023 for an
   // unknown context, a coercion cost declared on a cast that is not implicit or one that is not a
   // positive integer, or not exactly one of function and engineKernel, 42883 when no such function
   // (or engine kernel) exists, 22023 when the kernel's contract does not admit the types, 0A000 when
@@ -510,11 +567,16 @@ export class EnvironmentBuilder {
   registerCast(spec: HostCastSpec): this {
     const entry = registerHostCast(
       this.contents.hosts,
+      this.scope,
       this.contents.functions,
       spec,
       newKernelCastFunction,
     );
-    if (entry !== null) this.contents.functions = [...this.contents.functions, entry];
+    if (entry !== null) {
+      entry.component = this.scope;
+      this.contents.functions = [...this.contents.functions, entry];
+    }
+    this.noteComponent();
     return this;
   }
 
@@ -540,15 +602,19 @@ export class EnvironmentBuilder {
       },
       spec,
     );
+    const ops = this.contents.hosts.operators;
+    ops[ops.length - 1]!.component = this.noteComponent();
     return this;
   }
 
   // registerGistOpclass gives a registered host type its default GiST operator class
-  // (host-types.md §7). Each listed operator must already be registered with the type on the left.
-  // 42704 for an unknown type, 42710 when the type already has one, 42602 for an empty name, 22023
+  // (host-types.md §7), in the component that registered the type (component). Each listed operator
+  // must already be registered with the type on the left. 42704 for an unknown type, 42501 for a
+  // type another component (or jed) registered, 42710 when the type already has one, 42602 for an empty name, 22023
   // for a missing union or consistent, 42883 for an operator that is not registered.
   registerGistOpclass(typeName: string, spec: HostGistOpclassSpec): this {
-    registerHostGistOpclass(this.contents.hosts, typeName, spec);
+    registerHostGistOpclass(this.contents.hosts, this.scope, typeName, spec);
+    this.noteComponent();
     return this;
   }
 
@@ -575,6 +641,7 @@ export class EnvironmentBuilder {
       functions: frozen.functions,
       aggregates: frozen.aggregates,
       kernels: frozen.kernels,
+      componentOrder: [...c.componentOrder],
       hosts: frozen.hosts,
       random: c.random,
       clock: c.clock,

@@ -1123,6 +1123,9 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // Host functions with named parameters, defaults and VARIADIC, and bare literals adapting into
     // container slots (builtin-registration.md §3.1 items 4–5, extensibility.md §4.2.7).
     "host.call_notation",
+    // Component order: precedence by extension-level component (builtin-registration.md D1, §8 item
+    // 10).
+    "host.component_order",
     // Typed kernels, prepare hooks and VARIADIC "any" (builtin-registration.md §3.2 items 3–4, §3.1
     // item 4, extensibility.md §4.2.8).
     "host.typed_kernels",

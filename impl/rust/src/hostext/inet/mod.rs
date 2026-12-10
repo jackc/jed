@@ -37,8 +37,13 @@ const NETWORK_OPS: [(&str, &str, &str); 5] = [
 ];
 
 /// Add the `inet` and `cidr` types, their functions, casts, operators and the `inet_ops` GiST
-/// operator class to `b`.
-pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
+/// operator class to `b`, under the one component [`COMPONENT_ID`]
+/// ([`EnvironmentBuilder::component`]).
+pub fn register(b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
+    b.component(COMPONENT_ID, register_all)
+}
+
+fn register_all(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     // Both types are of PostgreSQL's network category I, and inet is its preferred type
     // (spec/design/host-types.md §2.4, §11).
     let inet = HostType::new(

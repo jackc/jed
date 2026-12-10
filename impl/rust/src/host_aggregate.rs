@@ -127,6 +127,9 @@ pub struct HostAggregate {
     pub(crate) order_dependent: bool,
     pub(crate) cost: i64,
     pub(crate) component_id: Option<String>,
+    /// The tier of the extension-level component the aggregate was registered in
+    /// (builtin-registration.md D1); distinct from `component_id`.
+    pub(crate) component: usize,
     /// The resolved argument, state and result types, filled at registration.
     pub(crate) arg_types: Vec<SigType>,
     pub(crate) state: SigType,
@@ -235,6 +238,7 @@ impl HostAggregate {
             order_dependent: false,
             cost: 1,
             component_id: None,
+            component: 0,
             arg_types: Vec::new(),
             state: SigType::Scalar(ScalarType::Text),
             result: SigType::Scalar(ScalarType::Text),
@@ -583,6 +587,7 @@ impl crate::extension::ExtensionRegistry {
                 a.name
             ));
         }
+        a.component = self.hosts.note_component();
         self.aggregates.push(Arc::new(a));
         Ok(())
     }

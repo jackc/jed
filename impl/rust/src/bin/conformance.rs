@@ -318,6 +318,8 @@ fn register_extension(
             .map_err(|e| format!("load-extension: {name}: {}", e.message)),
         "layouts" => jed::hostext::layouts::register(builder)
             .map_err(|e| format!("load-extension: {name}: {}", e.message)),
+        "tiers" => jed::hostext::tiers::register(builder)
+            .map_err(|e| format!("load-extension: {name}: {}", e.message)),
         _ => Err(format!("load-extension: unknown extension {name:?}")),
     }
 }

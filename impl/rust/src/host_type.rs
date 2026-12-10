@@ -646,6 +646,11 @@ impl From<String> for DeclaredType {
 pub struct HostTypeEntry {
     pub(crate) name: String,
     pub(crate) component_id: String,
+    /// The tier of the extension-level component that registered the type, which owns its casts
+    /// and GiST opclass (builtin-registration.md D1 item 5; [`HostTypeRegistry::component_order`]);
+    /// distinct from `component_id`, the type's persisted identity. 0 for jed's own types and a
+    /// placeholder.
+    pub(crate) component: usize,
     pub(crate) version: u32,
     /// The layout class (host-types.md §2.1, §8): its descriptor byte (layout_classes.toml `code`;
     /// one a host may claim — registration and the descriptor reader check it — or a preloaded
@@ -725,6 +730,7 @@ impl HostTypeEntry {
         HostEntry(Arc::new(HostTypeEntry {
             name: name.to_string(),
             component_id: component_id.to_string(),
+            component: 0,
             version,
             layout,
             input: None,
@@ -972,6 +978,7 @@ impl HostTypeEntry {
         HostTypeEntry {
             name: self.name.clone(),
             component_id: self.component_id.clone(),
+            component: self.component,
             version: self.version,
             layout: self.layout,
             input: self.input.clone(),
@@ -1255,6 +1262,7 @@ impl HostType {
         let mut e = HostTypeEntry {
             name: self.name.clone(),
             component_id: self.component_id.clone(),
+            component: 0,
             version: self.version,
             layout: HostLayout {
                 kind,
@@ -2220,6 +2228,7 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
     let e = HostEntry(Arc::new(HostTypeEntry {
         name: name.to_string(),
         component_id: String::new(),
+        component: 0,
         version: 0,
         layout: HostLayout::VARBYTES,
         input: None,
@@ -2586,6 +2595,22 @@ pub(crate) struct HostOperatorEntry {
     /// The database's operator definition this entry binds (executor/opdef.rs), `None` for a
     /// preloaded one.
     pub(crate) def: Option<Arc<crate::executor::OperDef>>,
+    /// The tier of the extension-level component that registered the operator (not its
+    /// function's; builtin-registration.md D1); 0 for a database's operator, which is of the file
+    /// tier.
+    pub(crate) component: usize,
+}
+
+impl HostOperatorEntry {
+    /// The operator's tier (builtin-registration.md D1): the component that registered the
+    /// operator, not its function's, or [`FILE_TIER`](crate::extension::FILE_TIER) for a database's
+    /// operator definition.
+    pub(crate) fn tier(&self) -> usize {
+        if self.def.is_some() {
+            return crate::extension::FILE_TIER;
+        }
+        self.component
+    }
 }
 
 /// An operator's estimator selectivity class (spec/design/estimator.md §4): the fraction of a
@@ -2848,6 +2873,15 @@ pub(crate) struct HostTypeRegistry {
     /// Set while `register_builtins` registers jed's own types, the only registrations the reserved
     /// empty component admits (builtin-registration.md §3.6 item 3).
     seeding: bool,
+    /// The extension-level component the builder's registrations belong to (builtin-registration.md
+    /// D1, [`EnvironmentBuilder::component`](crate::EnvironmentBuilder::component)): the innermost
+    /// scope's name, or the host's default component (`""`) outside every one.
+    pub(crate) scope: String,
+    /// The host components in the order of their first registrations: a registration's tier is its
+    /// component's index here (D1's ranking; jed's reserved component precedes every one, a
+    /// database's definitions follow every one,
+    /// [`FILE_TIER`](crate::extension::FILE_TIER)).
+    pub(crate) component_order: Vec<String>,
     /// Every registered cast, in registration order; added only by [`add_cast`](Self::add_cast).
     pub(crate) casts: Vec<HostCastEntry>,
     /// The registered entries of the cast registry (layout-classes.md §13.9): each registered cast's
@@ -2905,6 +2939,30 @@ impl HostTypeRegistry {
             }
         }
         self.seeding = false;
+    }
+
+    /// Place the current component at its first registration and return its tier (its index in
+    /// `component_order`). jed's own registrations (while seeding) are not placed: the reserved
+    /// component precedes every other.
+    pub(crate) fn note_component(&mut self) -> usize {
+        if self.seeding {
+            return 0;
+        }
+        if let Some(i) = self.component_order.iter().position(|c| *c == self.scope) {
+            return i;
+        }
+        self.component_order.push(self.scope.clone());
+        self.component_order.len() - 1
+    }
+
+    /// Whether host type `e` was registered by the current component (builtin-registration.md D1
+    /// item 5): the types a cast or GiST opclass registered in it may be over.
+    pub(crate) fn owns_type(&self, e: &HostTypeEntry) -> bool {
+        !e.preloaded()
+            && self
+                .host_type(&e.name)
+                .is_some_and(|r| std::ptr::eq(&**r, e))
+            && self.component_order.get(e.component) == Some(&self.scope)
     }
 
     /// Register a host type (the checks of `register_type`).
@@ -3047,8 +3105,9 @@ impl HostTypeRegistry {
             Arc::make_mut(&mut self.builtins).push(e.clone());
             return Ok(());
         }
-        self.types
-            .push(HostEntry(Arc::new(t.new_entry(kind, width))));
+        let mut e = t.new_entry(kind, width);
+        e.component = self.note_component();
+        self.types.push(HostEntry(Arc::new(e)));
         Ok(())
     }
 
@@ -3097,6 +3156,14 @@ impl HostTypeRegistry {
             ));
         };
         let e = self.types[pos].clone();
+        if !self.owns_type(&e) {
+            // A type is its registering component's (builtin-registration.md D1 item 5's
+            // ownership, as a cast's): a component gives an opclass only to a type it registered.
+            return Err(EngineError::new(
+                SqlState::InsufficientPrivilege,
+                format!("must be owner of type {type_name}"),
+            ));
+        }
         if e.gist.is_some() {
             return Err(EngineError::new(
                 SqlState::DuplicateObject,
@@ -3167,6 +3234,7 @@ impl HostTypeRegistry {
             consistent: Some(consistent),
         }));
         self.types[pos] = HostEntry(Arc::new(copy));
+        self.note_component();
         Ok(())
     }
 

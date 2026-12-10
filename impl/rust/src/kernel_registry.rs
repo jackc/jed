@@ -498,6 +498,7 @@ impl ExtensionRegistry {
             set_record: record,
             frame_sensitive: k.frame_sensitive,
         }));
+        self.hosts.note_component();
         Ok(())
     }
 

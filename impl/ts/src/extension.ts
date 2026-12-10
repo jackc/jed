@@ -95,6 +95,7 @@ import type { DefaultDef } from "./ast.ts";
 import type { FuncDef } from "./funcdef.ts";
 import type { KernelEntry } from "./kernel_registry.ts";
 import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
+import { FILE_TIER_RANK } from "./component_order.ts";
 import type { HostPrepare } from "./host_prepare.ts";
 import { describeType, type HostCallInfo } from "./host_typeinfo.ts";
 import { callEngineKernel, sigResolved } from "./host_resolve.ts";
@@ -374,6 +375,9 @@ export class HostFuncEntry {
   readonly componentId: string | null;
   // The host's semantic version at registration (extensibility.md §7). Default 0.
   readonly semanticVersion: number;
+  // component is the extension-level component the function was registered in, its D1 tier
+  // (EnvironmentBuilder.component, component_order.ts); distinct from componentId.
+  component = "";
   // The engine kernel the function names (HostFunctionSpec.engineKernel), or null: its calls bind to
   // the built-in node that runs it (hostCallNode), never to a callback path.
   readonly ekernel: EngineKernelRow | null;
@@ -469,6 +473,7 @@ export class HostFuncEntry {
       notation,
     );
     e.castKernel = this.castKernel;
+    e.component = this.component;
     e.def = this.def;
     e.defaultExprs = this.defaultExprs;
     e.unavailable = this.unavailable;
@@ -1037,6 +1042,12 @@ export class HostFunctions {
   // environment, never copied; null on a registry built without a builder (reservedTier falls back to
   // the process-wide tier).
   private readonly reserved: ReservedTier | null;
+  // aggFileBase is fileBase for the aggregates: ids from it are a database's (opdef.ts).
+  readonly aggFileBase: number;
+  // componentOrder is the host components in the order of their first registrations, and
+  // componentRank each one's place in it: the tiers of D1 (component_order.ts).
+  readonly componentOrder: readonly string[];
+  private readonly componentRank: Map<string, number>;
 
   constructor(
     functions: readonly HostFuncEntry[],
@@ -1046,8 +1057,11 @@ export class HostFunctions {
     aggregates: readonly HostAggEntry[] = [],
     kernels: readonly KernelEntry[] = [],
     reserved: ReservedTier | null = null,
+    componentOrder: readonly string[] = [],
   ) {
     this.reserved = reserved;
+    this.componentOrder = componentOrder;
+    this.componentRank = new Map(componentOrder.map((c, i) => [c, i]));
     this.functions = functions;
     this.kernels = kernels;
     this.kernelsByName = new Map(kernels.map((k) => [k.name, k]));
@@ -1058,6 +1072,7 @@ export class HostFunctions {
     this.castIndex = new CastIndex(casts);
     this.operators = operators;
     this.aggregates = aggregates;
+    this.aggFileBase = aggregates.length;
   }
 
   // reservedTier is the registry's reserved tier (builtin-registration.md §7 step 6a); a registry
@@ -1298,6 +1313,26 @@ export class HostFunctions {
   // (D1's tiers).
   isFileTier(id: number): boolean {
     return id >= this.fileBase;
+  }
+
+  // functionTier is host function id's tier (builtin-registration.md D1, component_order.ts): its
+  // component's rank, or FILE_TIER_RANK for a database's definition.
+  functionTier(id: number): number {
+    if (id >= this.fileBase) return FILE_TIER_RANK;
+    return this.componentRank.get(this.functions[id]!.component) ?? 0;
+  }
+
+  // aggregateTier is host aggregate id's tier, as functionTier.
+  aggregateTier(id: number): number {
+    if (id >= this.aggFileBase) return FILE_TIER_RANK;
+    return this.componentRank.get(this.aggregates[id]!.component) ?? 0;
+  }
+
+  // operatorTier is host operator o's tier: its own component's rank (not its function's), or
+  // FILE_TIER_RANK for a database's operator definition.
+  operatorTier(o: HostOperatorEntry): number {
+    if (o.def !== undefined) return FILE_TIER_RANK;
+    return this.componentRank.get(o.component ?? "") ?? 0;
   }
 
   // hasDefinitions reports a database's view holding definitions.

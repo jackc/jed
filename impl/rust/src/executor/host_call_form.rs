@@ -11,7 +11,7 @@
 
 use super::*;
 use crate::extension::{ExtensionRegistry, HostFunction};
-use crate::host_type::HostTypeRegistry;
+use crate::host_type::{HostOperatorEntry, HostTypeRegistry};
 
 /// A host function's parameter slots in declared order: its generic slots, or one exact slot per
 /// concrete argument type.
@@ -174,8 +174,10 @@ pub(crate) struct HostCallForm<'a> {
     /// The call passes the variadic parameter as one array with the VARIADIC keyword
     /// (`HostContext::variadic`, extensibility.md §4.2.8).
     keyword: bool,
-    /// A form of a database's function definition (D1's file tier, executor/funcdef.rs).
-    pub(crate) file: bool,
+    /// The form's function's tier (builtin-registration.md D1): its component's place, or
+    /// [`FILE_TIER`](crate::extension::FILE_TIER) for a database's function definition
+    /// (executor/funcdef.rs); for an operator's form, the operator's own component.
+    pub(crate) tier: usize,
 }
 
 impl<'a> HostCallForm<'a> {
@@ -237,24 +239,36 @@ impl<'a> HostCallForm<'a> {
     }
 }
 
-/// The forms of host functions matched by position alone (a host operator's).
-pub(crate) fn plain_forms<'a>(reg: &'a ExtensionRegistry, ids: &[usize]) -> Vec<HostCallForm<'a>> {
-    ids.iter()
-        .map(|&id| {
-            let f = reg.function(id);
-            HostCallForm {
-                id,
-                arg_types: Cow::Borrowed(f.arg_types.as_slice()),
-                generic: f.generic.as_deref().map(Cow::Borrowed),
-                params: None,
-                nvargs: 0,
-                ndargs: 0,
-                ambiguous: false,
-                keyword: false,
-                file: reg.is_file_tier(id),
-            }
-        })
-        .collect()
+/// The forms of host operators `ops`, their functions matched by position alone, each of its
+/// operator's tier (builtin-registration.md D1: the operator's own component, not its function's).
+pub(crate) fn operator_forms<'a>(
+    reg: &'a ExtensionRegistry,
+    ops: impl Iterator<Item = &'a HostOperatorEntry>,
+) -> Vec<HostCallForm<'a>> {
+    ops.map(|o| {
+        let id = o.func;
+        let f = reg.function(id);
+        HostCallForm {
+            id,
+            arg_types: Cow::Borrowed(f.arg_types.as_slice()),
+            generic: f.generic.as_deref().map(Cow::Borrowed),
+            params: None,
+            nvargs: 0,
+            ndargs: 0,
+            ambiguous: false,
+            keyword: false,
+            tier: o.tier(),
+        }
+    })
+    .collect()
+}
+
+/// Whether `forms` are of more than one tier (builtin-registration.md D1), which the matchers then
+/// rank; when not, they skip the partition.
+pub(crate) fn forms_tiered(forms: &[HostCallForm]) -> bool {
+    forms
+        .split_first()
+        .is_some_and(|(f, rest)| rest.iter().any(|g| g.tier != f.tier))
 }
 
 /// `0 … forms.len()-1`, the candidate ids the matchers take over forms.
@@ -310,7 +324,7 @@ pub(crate) fn call_forms_of<'a>(
             continue;
         }
         if let Some(mut form) = call_form(f, id, nargs, names, named, variadic_kw) {
-            form.file = reg.is_file_tier(id);
+            form.tier = reg.function_tier(id);
             add_call_form(&mut out, form);
         }
     }
@@ -336,7 +350,7 @@ fn call_form<'a>(
         ndargs: 0,
         ambiguous: false,
         keyword: variadic_kw,
-        file: false,
+        tier: 0,
     };
     // The form's slots in call order; `None` for an identity form (the declared slots).
     let eff: Option<Vec<GenSlot>> = if named {
@@ -432,9 +446,11 @@ fn add_call_form<'a>(forms: &mut Vec<HostCallForm<'a>>, form: HostCallForm<'a>) 
         if earlier.key() != key {
             continue;
         }
-        if form.file && !earlier.file {
-            // a database's definition is masked by a preloaded form it cannot be told apart from
-            // (builtin-registration.md D1, D12 item 4)
+        if form.tier > earlier.tier {
+            // a later component's form (a database's definition included) is masked by an earlier
+            // one's it cannot be told apart from (builtin-registration.md D1, D12 item 4)
+        } else if form.tier < earlier.tier {
+            *earlier = form;
         } else if form.nvargs > 0 && earlier.nvargs == 0 {
             // the earlier non-variadic form masks the spread
         } else if form.nvargs == 0 && earlier.nvargs > 0 {

@@ -1412,9 +1412,8 @@ pub(crate) fn resolve_host_literal_call(
 ) -> Result<Option<(RExpr, ResolvedType)>> {
     let sig_of = |k: usize| forms[k].arg_types.as_ref();
     let gen_of = |k: usize| forms[k].generic.as_deref();
-    let reg = scope.catalog.host_registry();
-    let ft = |k: usize| reg.is_file_tier(forms[k].id);
-    let file_tier: Option<&dyn Fn(usize) -> bool> = form_file_tier(reg).then_some(&ft);
+    let tf = |k: usize| forms[k].tier;
+    let tier_of: Option<&dyn Fn(usize) -> usize> = forms_tiered(forms).then_some(&tf);
     let Some((k, call)) = match_host_literal(
         scope,
         name,
@@ -1428,7 +1427,7 @@ pub(crate) fn resolve_host_literal_call(
         op,
         agg,
         params,
-        file_tier,
+        tier_of,
     )?
     else {
         return Ok(None);
@@ -1436,10 +1435,44 @@ pub(crate) fn resolve_host_literal_call(
     finish_host_call(scope, name, &forms[k], rargs, call, op, params).map(Some)
 }
 
-/// Whether the registry holds a database's function definitions (D1's file tier), whose forms the
-/// matchers then rank below the preloaded functions'.
-fn form_file_tier(reg: &crate::extension::ExtensionRegistry) -> bool {
-    reg.file_base != reg.function_count()
+/// [`match_host_literal`] over candidates of more than one tier (builtin-registration.md D1 item 3,
+/// D12 item 4): the earliest component with a candidate decides a call with unknown arguments
+/// alone, 42725 included; a later one, a database's definitions last, is tried only when every
+/// earlier one has none.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn match_host_literal_tiered<'r>(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    cands: &[usize],
+    sig_of: &dyn Fn(usize) -> &'r [SigType],
+    gen_of: &dyn Fn(usize) -> Option<&'r GenericSig>,
+    rargs: &mut [RExpr],
+    tys: &[ResolvedType],
+    literals: &[bool],
+    op: bool,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+    tier_of: &dyn Fn(usize) -> usize,
+) -> Result<Option<(usize, Option<GenericCall>)>> {
+    let mut tiers: Vec<usize> = cands.iter().map(|&id| tier_of(id)).collect();
+    tiers.sort_unstable();
+    tiers.dedup();
+    for t in tiers {
+        let within: Vec<usize> = cands
+            .iter()
+            .copied()
+            .filter(|&id| tier_of(id) == t)
+            .collect();
+        let r = match_host_literal(
+            scope, name, args, &within, sig_of, gen_of, rargs, tys, literals, op, agg, params, None,
+        )?;
+        if r.is_some() {
+            return Ok(r);
+        }
+    }
+    Ok(None)
 }
 
 /// [`resolve_host_literal_call`]'s matching over candidates whose argument types `sig_of` reads (a
@@ -1461,26 +1494,12 @@ pub(crate) fn match_host_literal<'r>(
     op: bool,
     agg: &mut AggCtx,
     params: &mut ParamTypes,
-    file_tier: Option<&dyn Fn(usize) -> bool>,
+    tier_of: Option<&dyn Fn(usize) -> usize>,
 ) -> Result<Option<(usize, Option<GenericCall>)>> {
-    let mut cands = cands;
-    let file_cands: Vec<usize>;
-    if let Some(ft) = file_tier {
-        // The preloaded tier decides a call with unknown arguments alone, 42725 included; a
-        // database's definitions are tried only when it has no candidate (builtin-registration.md
-        // D1 item 3, D12 item 4).
-        let (file, pre): (Vec<usize>, Vec<usize>) = cands.iter().partition(|&&id| ft(id));
-        if !pre.is_empty() && !file.is_empty() {
-            let r = match_host_literal(
-                scope, name, args, &pre, sig_of, gen_of, rargs, tys, literals, op, agg, params,
-                None,
-            )?;
-            if r.is_some() {
-                return Ok(r);
-            }
-            file_cands = file;
-            cands = &file_cands;
-        }
+    if let Some(tf) = tier_of {
+        return match_host_literal_tiered(
+            scope, name, args, cands, sig_of, gen_of, rargs, tys, literals, op, agg, params, tf,
+        );
     }
     let registry = scope.catalog.host_registry();
     let unknown: Vec<bool> = (0..args.len())
@@ -1896,9 +1915,8 @@ pub(crate) fn resolve_coerced_call_with(
 ) -> Result<Option<(RExpr, ResolvedType)>> {
     let sig_of = |k: usize| forms[k].arg_types.as_ref();
     let gen_of = |k: usize| forms[k].generic.as_deref();
-    let reg = scope.catalog.host_registry();
-    let ft = |k: usize| reg.is_file_tier(forms[k].id);
-    let file_tier: Option<&dyn Fn(usize) -> bool> = form_file_tier(reg).then_some(&ft);
+    let tf = |k: usize| forms[k].tier;
+    let tier_of: Option<&dyn Fn(usize) -> usize> = forms_tiered(forms).then_some(&tf);
     let Some((chosen, tys)) = match_coerced(
         scope,
         name,
@@ -1912,7 +1930,7 @@ pub(crate) fn resolve_coerced_call_with(
         tys,
         agg,
         params,
-        file_tier,
+        tier_of,
     )?
     else {
         return Ok(None);
@@ -1947,7 +1965,7 @@ pub(crate) fn match_coerced<'r>(
     tys: &[ResolvedType],
     agg: &mut AggCtx,
     params: &mut ParamTypes,
-    file_tier: Option<&dyn Fn(usize) -> bool>,
+    tier_of: Option<&dyn Fn(usize) -> usize>,
 ) -> Result<Option<(CoercedCandidate, Vec<ResolvedType>)>> {
     let srcs: Vec<ArgSource> = std::iter::zip(args, tys)
         .map(|(e, t)| arg_source(e, t))
@@ -1991,12 +2009,15 @@ pub(crate) fn match_coerced<'r>(
     cands.retain(|c| c.score == min);
     if cands.iter().any(|c| c.builtin.is_some()) {
         cands.retain(|c| c.builtin.is_some());
-    } else if let Some(ft) = file_tier
-        && cands.iter().any(|c| !ft(c.host.expect("a host candidate")))
+    } else if let Some(tf) = tier_of
+        && cands.len() > 1
     {
-        // A tie between a preloaded function and a database's definition goes to the preloaded
-        // one: a definition changes resolution only by a strictly cheaper match (D1, D12 item 4).
-        cands.retain(|c| !ft(c.host.expect("a host candidate")));
+        // A tie between components goes to the earliest: a later component, a database's
+        // definitions included, changes resolution only by a strictly cheaper match (D1 item 2,
+        // D12 item 4).
+        let tier = |c: &CoercedCandidate| tf(c.host.expect("a host candidate"));
+        let earliest = cands.iter().map(tier).min().expect("a candidate");
+        cands.retain(|c| tier(c) == earliest);
     }
     let unknown: Vec<bool> = srcs
         .iter()

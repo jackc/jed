@@ -2604,6 +2604,8 @@ fn host_aggregate_bind(
     let ids = reg.aggregate_overloads(name, rargs.len());
     let sig_of = |id: usize| reg.aggregate(id).arg_types.as_slice();
     let gen_of = |id: usize| reg.aggregate(id).gen_sig.as_ref();
+    let tf = |id: usize| reg.aggregate_tier(id);
+    let tier_of: Option<&dyn Fn(usize) -> usize> = reg.aggregates_tiered(&ids).then_some(&tf);
     let mut call: Option<GenericCall> = None;
     let mut id = host_exact_sig_match(&sig_of, &ids, tys);
     if id.is_some_and(|i| reg.aggregate(i).gen_sig.is_some()) {
@@ -2621,7 +2623,8 @@ fn host_aggregate_bind(
     }
     if id.is_none()
         && let Some((chosen, _)) = match_coerced(
-            scope, name, args, &ids, &sig_of, &gen_of, false, false, rargs, tys, sub, params, None,
+            scope, name, args, &ids, &sig_of, &gen_of, false, false, rargs, tys, sub, params,
+            tier_of,
         )?
     {
         id = chosen.host;
@@ -2632,7 +2635,7 @@ fn host_aggregate_bind(
     {
         if let Some((lid, lcall)) = match_host_literal(
             scope, name, args, &ids, &sig_of, &gen_of, rargs, tys, &literals, false, sub, params,
-            None,
+            tier_of,
         )? {
             id = Some(lid);
             call = lcall;

@@ -138,6 +138,44 @@ impl EnvironmentBuilder {
         Ok(self)
     }
 
+    /// Run `register` with every registration it makes on the builder belonging to the component
+    /// `id`: an extension-level identity that orders resolution between extensions
+    /// (spec/design/builtin-registration.md D1). The components are tiers in the order of their
+    /// first registrations, after jed's own: a call is resolved by the cheapest candidate of all of
+    /// them, a tie between components goes to the one registered first (within one component it is
+    /// `42725`), and a call with unknown-typed arguments is decided by the first component that has
+    /// a candidate. So an extension's overloads never change how a call resolves under an earlier
+    /// extension's, except by a strictly cheaper match. A cast or GiST operator class is registered
+    /// by the component that registered its type (`42501` otherwise). Registrations made outside
+    /// every `component` call form the host's default component, placed by its first registration
+    /// like any other.
+    ///
+    /// A component may be entered more than once; it keeps the place of its first registration. A
+    /// nested call scopes its own registrations and restores the outer component when it returns.
+    /// Returns `register`'s error. Fails with `22023` for an empty `id`, which is reserved for jed's
+    /// own registrations, without running `register`. The component is distinct from a function's
+    /// or type's component identity, which names one implementation for a persisted dependency
+    /// (extensibility.md §7).
+    pub fn component(
+        mut self,
+        id: &str,
+        register: impl FnOnce(EnvironmentBuilder) -> Result<EnvironmentBuilder>,
+    ) -> Result<Self> {
+        if id.is_empty() {
+            return Err(crate::error::EngineError::new(
+                crate::sqlstate::SqlState::InvalidParameterValue,
+                "a component name must not be empty",
+            ));
+        }
+        let outer = std::mem::replace(
+            &mut Arc::make_mut(&mut self.contents.functions).hosts.scope,
+            id.to_string(),
+        );
+        let mut b = register(self)?;
+        Arc::make_mut(&mut b.contents.functions).hosts.scope = outer;
+        Ok(b)
+    }
+
     /// Register a host scalar function (spec/design/extensibility.md §4.2). A name may be overloaded
     /// across argument types, a built-in function's name included. Errors on a **negative cost** or
     /// an empty component identity (`22023`, the empty identity is reserved for jed's own
@@ -204,10 +242,12 @@ impl EnvironmentBuilder {
     /// [`HostCast::new`](crate::HostCast::new) (computed by a registered host function) or
     /// [`HostCast::engine_kernel`](crate::HostCast::engine_kernel) (computed directly by an engine
     /// kernel). A cast is registered by the component that owns its source or its target type
-    /// (builtin-registration.md D1): one of them must be a host type this builder registered, so a
-    /// cast between two built-in types is refused, explicit ones included. A registered cast to or
-    /// from text replaces the type's I/O cast of that pair (§5.1). Fails, checked in this order, with
-    /// `42704` for an unknown type, `42501` when neither type is a host type this builder registered,
+    /// (builtin-registration.md D1): one of them must be a host type the current
+    /// [`component`](Self::component) registered, so a cast between two built-in types is refused,
+    /// explicit ones included, as is one over a type another component registered. A registered cast
+    /// to or from text replaces the type's I/O cast of that pair (§5.1). Fails, checked in this
+    /// order, with `42704` for an unknown type, `42501` when neither type is a host type the current
+    /// component registered,
     /// `42P17` when the types are the same, `22023` for a coercion cost declared on a cast that is not
     /// implicit or one below 1, `42883` when no such function (or engine kernel) exists, `22023` when
     /// the kernel's contract does not admit the types, `0A000` when the function has a prepare hook,
@@ -236,7 +276,8 @@ impl EnvironmentBuilder {
     /// Give the registered host type `type_name` a GiST operator class — its default one for
     /// `USING gist` (spec/design/host-types.md §7). Each listed operator must already be registered
     /// with [`register_operator`](Self::register_operator), with `type_name` on the left. Fails with
-    /// `42704` for an unknown type, `42710` when the type already has an opclass, `42602` for an empty
+    /// `42704` for an unknown type, `42501` for a type another [`component`](Self::component) (or
+    /// jed) registered, `42710` when the type already has an opclass, `42602` for an empty
     /// name, `22023` for a missing `union` or `consistent`, and `42883` for an operator that is not
     /// registered.
     pub fn register_gist_opclass(

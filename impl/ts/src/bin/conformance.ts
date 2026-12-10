@@ -23,6 +23,7 @@ import { OwnerActor } from "./conformance_service.ts";
 import type { EnvironmentBuilder } from "../environment.ts";
 import { registerInet } from "../hostext/inet.ts";
 import { registerLayouts } from "../hostext/layouts.ts";
+import { registerTiers } from "../hostext/tiers.ts";
 import { DEFAULT_WORK_MEM } from "../spill.ts";
 import { resolveZone } from "../timezone.ts";
 import {
@@ -170,6 +171,7 @@ function fileEnvironment(text: string): Environment {
 const HOST_EXTENSIONS = new Map<string, (b: EnvironmentBuilder) => unknown>([
   ["inet", registerInet],
   ["layouts", registerLayouts],
+  ["tiers", registerTiers],
 ]);
 
 // parseLoadExtensionDirective parses a `# load-extension: <name>` line. Returns the name, or null if

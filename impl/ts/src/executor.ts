@@ -568,6 +568,7 @@ import {
   namedCall,
   namedCallNoMatch,
 } from "./host_call_form.ts";
+import { aggregateTiers, earliestTier, formTiers, type TierOf } from "./component_order.ts";
 import {
   HostSetStream,
   hostSetRowsSteps,
@@ -54063,7 +54064,7 @@ function resolveHostAggregateCall(
       tys,
       sub,
       params,
-      null,
+      aggregateTiers(reg, ids),
     );
     if (chosen !== null) {
       id = chosen.host;
@@ -54086,7 +54087,7 @@ function resolveHostAggregateCall(
         literals,
         sub,
         params,
-        null,
+        aggregateTiers(reg, ids),
       );
       if (m !== null) {
         id = m.id;
@@ -57323,21 +57324,11 @@ function resolveCoercedCallWith(
     tys,
     ag,
     params,
-    formFileTier(hostRegistryOf(scope), forms),
+    formTiers(forms),
   );
   if (chosen === null) return null;
   if (chosen.builtin !== null) return { desc: chosen.builtin };
   return finishHostCall(scope, name, forms[chosen.host]!, rargs, chosen.call, op, params, args);
-}
-
-// formFileTier reports, by form index, the forms of a database's function definitions (D1's file
-// tier); null when the registry has none.
-function formFileTier(
-  reg: HostFunctions | null,
-  forms: readonly HostCallForm[],
-): ((k: number) => boolean) | null {
-  if (reg === null || !reg.hasDefinitions()) return null;
-  return (k) => reg.isFileTier(forms[k]!.id);
 }
 
 // HostGenericOf reads host candidate id's generic function (extensibility.md §4.2.6), or null for a
@@ -57374,7 +57365,7 @@ function matchCoerced(
   tys: ResolvedType[],
   ag: AggCtx,
   params: ParamTypes,
-  fileTier: ((k: number) => boolean) | null,
+  tierOf: TierOf | null,
 ):
   | { builtin: OperatorDesc; host: null; call: null }
   | { builtin: null; host: number; call: GenericCall | null }
@@ -57408,10 +57399,10 @@ function matchCoerced(
   cands = cands.filter((c) => c.score === min);
   if (cands.some((c) => c.builtin !== null)) {
     cands = cands.filter((c) => c.builtin !== null);
-  } else if (fileTier !== null && cands.some((c) => !fileTier(c.host!))) {
-    // A tie between a preloaded function and a database's definition goes to the preloaded one: a
-    // definition changes resolution only by a strictly cheaper match (D1, D12 item 4).
-    cands = cands.filter((c) => !fileTier(c.host!));
+  } else if (tierOf !== null) {
+    // A tie between components goes to the earliest: a later component, a database's definitions
+    // included, changes resolution only by a strictly cheaper match (D1 item 2, D12 item 4).
+    cands = earliestTier(cands, (c) => tierOf(c.host!));
   }
   const unknown = srcs.map((s) => s.kind === "unknown");
   let chosen: CoercedCandidate;
@@ -57544,7 +57535,7 @@ export function resolveHostLiteralCall(
     literals,
     ag,
     params,
-    formFileTier(hostRegistryOf(scope), forms),
+    formTiers(forms),
   );
   if (m === null) return null;
   return finishHostCall(scope, name, forms[m.id]!, rargs, m.call, op, params, args);
@@ -57567,19 +57558,23 @@ function matchHostLiteral(
   literals: boolean[],
   ag: AggCtx,
   params: ParamTypes,
-  fileTier: ((k: number) => boolean) | null,
+  tierOf: TierOf | null,
 ): { id: number; call: GenericCall | null } | null {
-  if (fileTier !== null) {
-    // The preloaded tier decides a call with unknown arguments alone, 42725 included; a database's
-    // definitions are tried only when it has no candidate (builtin-registration.md D1 item 3, D12
-    // item 4).
-    const pre = cands.filter((id) => !fileTier(id));
-    const file = cands.filter((id) => fileTier(id));
-    if (pre.length > 0 && file.length > 0) {
+  if (tierOf !== null) {
+    // The earliest component with a candidate decides a call with unknown arguments alone, 42725
+    // included; a later one, a database's definitions last, is tried only when every earlier one has
+    // none (builtin-registration.md D1 item 3, D12 item 4).
+    const tiers: number[] = [];
+    for (const id of cands) {
+      const t = tierOf(id);
+      if (!tiers.includes(t)) tiers.push(t);
+    }
+    tiers.sort((a, b) => a - b);
+    for (const t of tiers) {
       const m = matchHostLiteral(
         scope,
         name,
-        pre,
+        cands.filter((id) => tierOf(id) === t),
         sigOf,
         genOf,
         op,
@@ -57592,8 +57587,8 @@ function matchHostLiteral(
         null,
       );
       if (m !== null) return m;
-      cands = file;
     }
+    return null;
   }
   const reg = hostRegistryOf(scope);
   const unknown = args.map((_, i) => literals[i]! || tys[i]!.kind === "null");
