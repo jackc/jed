@@ -1295,7 +1295,7 @@ extension's component id and the default static cost of 1:
 | `zone_offset_immutable(timestamptz)` → `i64` | batch | immutable | `zone_offset`'s kernel; its read of the zone fails with `38004` |
 | `sized_len(text)` → `i64` | batch | immutable, **size cost 1** | the text's length in bytes |
 
-Twelve **engine-kernel functions** ([extensibility.md §4.2.5](extensibility.md); corpus
+Thirteen **engine-kernel functions** ([extensibility.md §4.2.5](extensibility.md); corpus
 `types/host_engine_kernels_jed.test`) name an engine kernel instead of supplying a callback. They are
 registered after the context functions, in this order, each with the extension's component id and
 no declared fact except where the table says so (each takes its kernel's facts):
@@ -1314,6 +1314,7 @@ no declared fact except where the table says so (each takes its kernel's facts):
 | `glue(text, text)` → `text` | `text_concat` | |
 | `clip(text)` → `text` | `text_btrim` | |
 | `ord_plus_restated(ord64, ord64)` → `ord64` | `int64_add` | restates the kernel's facts: immutable, traps, strict, no equality preservation (a registration may restate a fact, never change it) |
+| `magnitude(family:float)` → `promoted` | `float_abs` | (a family slot: an `f32` argument computes at `f32`, any other float-family argument at `f64`) |
 
 Then seven **engine-kernel aggregates** ([builtin-registration.md](builtin-registration.md) §8 item
 12 (a); corpus `types/host_engine_aggregates_jed.test`), `NewEngineKernelAggregate` registrations in

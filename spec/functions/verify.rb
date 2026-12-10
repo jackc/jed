@@ -1088,6 +1088,12 @@ def check_kernels(operators, windows, aggregates, scalars, error_codes)
       fail!("kernel #{id}: keeps_inputs must be a boolean")
     end
     fail!("kernel #{id}: host must be a boolean") if k.key?("host") && ![true, false].include?(k["host"])
+    # A sequence kernel (its call traces the sequence a view depends on, by the function's name) and
+    # a regular-expression substring kernel (its pattern is compiled at resolve) need resolve-time
+    # state no registration supplies (builtin-registration.md §7 step 6c item 3).
+    if (id.start_with?("sequence_") || %w[text_substring_regex text_substring_similar].include?(id)) && k["host"] != false
+      fail!("kernel #{id}: needs resolve-time state, so it is not offered to a registration (host = false)")
+    end
     if k.key?("result_byte_cost") && !units.include?(k["result_byte_cost"])
       fail!("kernel #{id}: result_byte_cost #{k['result_byte_cost'].inspect} is not a schedule.toml unit")
     end

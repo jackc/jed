@@ -771,6 +771,9 @@ func engineKernelFunctions() []kernelFunction {
 		{name: "glue", args: []string{"text", "text"}, result: "text", kernel: "text_concat"},
 		{name: "clip", args: []string{"text"}, result: "text", kernel: "text_btrim"},
 		{name: "ord_plus_restated", args: o64, result: "ord64", kernel: "int64_add", restated: true},
+		// A family slot and a promoted result over a row kernel offered once its rows registered
+		// through the public path (builtin-registration.md §7 step 6c item 3).
+		{name: "magnitude", args: []string{"family:float"}, result: "promoted", kernel: "float_abs"},
 	}
 }
 
@@ -795,12 +798,12 @@ func componentOf(name string, args []string) string {
 	return ComponentID + "/" + name + "(" + strings.Join(args, ",") + ")"
 }
 
-// Register adds the nineteen types (two naming engine type codecs), their functions, json_size, jsonb_count, path_size,
+// Register adds the twenty types (two naming engine type codecs), their functions, json_size, jsonb_count, path_size,
 // lower(icase), mod(ord64, ord64), twice(text), widest and rung, the i64/ord64, i64/step64 and
-// boolean/flag casts, the implicit label → text cast, the wide chain's kernel casts, `ord64 + i64`,
+// boolean/flag casts, the implicit label → text cast, the wide chain's and twin16's kernel casts, `ord64 + i64`,
 // `ord64 <-> ord64`,
 // `ord64 ^ ord64`, `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six
-// lane-kernel functions, the six aggregates, the seven context functions, the twelve
+// lane-kernel functions, the six aggregates, the seven context functions, the thirteen
 // engine-kernel functions, the seven engine-kernel aggregates, the four operators, the thirteen generic-signature functions
 // (signatureFunctions), the nine call-notation functions (notationFunctions) and the five typed
 // functions (typedFunctions) to b, then the kernels, prefix operators, aggregate extras, set

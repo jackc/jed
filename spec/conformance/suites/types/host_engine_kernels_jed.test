@@ -1,16 +1,17 @@
 # Host functions naming engine kernels (spec/design/builtin-registration.md §2, §3.2 item 5, D2,
-# D3; extensibility.md §4.2.5), through the `layouts` test extension's twelve kernel functions
+# D3; extensibility.md §4.2.5), through the `layouts` test extension's thirteen kernel functions
 # (host-types.md §11.1): ord_plus, ord_minus, ord_quot, ord_negate and ord_magnitude (int64_add,
 # int64_sub, int64_div, int64_neg, int64_abs over ord64), ord16_plus (int16_add over ord16), i64_plus
 # (int64_add over i64), ord_from_sum (int64_add from two i64 to an ord64), shout, glue and clip
-# (text_upper, text_concat and text_btrim over text) and ord_plus_restated (int64_add restating its
-# kernel's facts, which a registration may restate but never change: D12), with the operators `ord64 + ord64`, `ord64 - ord64`, `ord64 / ord64` and `ord16 + ord16`. A call is
+# (text_upper, text_concat and text_btrim over text), ord_plus_restated (int64_add restating its
+# kernel's facts, which a registration may restate but never change: D12) and magnitude (float_abs
+# over a float family slot, its result promoted), with the operators `ord64 + ord64`, `ord64 - ord64`, `ord64 / ord64` and `ord16 + ord16`. A call is
 # bound as the built-in that uses its kernel: the same evaluation, the same cost on the same shape,
 # the same folding and EXPLAIN form, rendered by the function's name or the operator's symbol. An
 # integer kernel over a host type returns that type, raising the type's own out-of-range error.
 # jed-only (the extension has no PostgreSQL counterpart, and EXPLAIN and cost are jed's own);
 # cross-core-checked.
-# requires: host.types, host.operators, host.engine_kernels, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, ddl.check, ddl.generated_column, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.index_expr, query.select_no_from, query.where_eq, query.order_by, query.explain, expr.arithmetic, expr.text_concat, func.casing, func.abs, types.i16, types.i32, types.i64, types.text, resource.cost_metering
+# requires: host.types, host.operators, host.engine_kernels, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, ddl.check, ddl.generated_column, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.index_expr, query.select_no_from, query.where_eq, query.order_by, query.explain, expr.arithmetic, expr.text_concat, func.casing, func.abs, types.i16, types.i32, types.i64, types.f32, types.f64, types.text, resource.cost_metering
 # load-extension: layouts
 
 statement ok
@@ -309,3 +310,19 @@ INSERT INTO kc VALUES (2, '#-5', '#2')
 
 statement error 0A000 a host function in a column generation expression is not supported yet
 CREATE TABLE kg (id i32 PRIMARY KEY, a ord64, b ord64, c ord64 GENERATED ALWAYS AS (a + b) STORED)
+
+# ---- a family slot ----------------------------------------------------------------------------------
+
+# magnitude takes the float family and returns its argument's type (promoted): an f32 computes at
+# f32, an f64 at f64, and an integer converts to f64 through the implicit cast.
+# types: f32, f64, f64
+query RRR nosort
+SELECT magnitude(CAST(-1.5 AS f32)), magnitude(CAST(-2.25 AS f64)), magnitude(-3)
+----
+1.5
+2.25
+3
+
+# A text argument is no float.
+statement error 42883
+SELECT magnitude('x'::text)

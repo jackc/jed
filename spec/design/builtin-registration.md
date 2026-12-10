@@ -27,7 +27,8 @@
 > spelling `CREATE AGGREGATE f(t) (KERNEL = 'k')` (§8 item 12 (a), format v82; 2026-12-10); item 3's function registrations
 > (generated `RegisterFunction` calls naming the row kernels, shared reserved entries, a family slot
 > meeting a kernel contract, the every-row cross-check, and the switch of scalar function calls to
-> the host matcher with the catalog function path deleted; no format change) are built in Go
+> the host matcher with the catalog function path deleted, the scalar function kernels offered;
+> no format change) are built in Go
 > (2026-12-10; Rust and TypeScript following), the operator and aggregate registrations not
 > built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
@@ -1842,8 +1843,16 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         binds a function by registry id, so the reserved tier's functions need ids the operator
         registry can name; the grammar's precedence and D8's closed comparisons kept); the
         aggregate rows' `RegisterAggregate` calls (`sum` and `avg` name per-type kernels and split
-        as `abs` does); and offering the scalar and operator row kernels. The window rows stay on
-        their kernel path: no registration names a window kernel.
+        as `abs` does); and offering the operator row kernels, which waits for the operator rows'
+        public path. The window rows stay on their kernel path: no registration names a window
+        kernel. *Scalar function kernels offered in Go (2026-12-10; Rust and TypeScript
+        following).* The 150 kernels whose rows are all function rows are offered (`host = true`):
+        their rows now resolve through the public path the corpus exercises. The sequence kernels
+        (`sequence_nextval`, `sequence_setval`, …: a call traces the sequence a view depends on, by
+        the function's name) and `text_substring_regex` / `text_substring_similar` (a pattern
+        compiled at resolve) stay unoffered, since they need resolve-time state no registration
+        supplies (verify.rb holds it). Exercised by the `layouts` extension's
+        `magnitude(family:float)`, naming `float_abs` with a promoted result.
      4. **Class A hooks retire**, name by name, each name's rows registering as signatures with
         steps 3a–3c's features and keeping every error, unknown-argument outcome and implicit-cast
         node its resolver gives: first the family and `promoted` names (`resolve_div`,

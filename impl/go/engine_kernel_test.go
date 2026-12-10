@@ -179,33 +179,33 @@ func TestEngineKernelContract(t *testing.T) {
 	wantCode(t, b.RegisterFunction(NewEngineKernelFunction("s_add", []string{"i64", "i64"}, "i64", "int16_add")), "22023")
 }
 
-// A catalog row's kernel that kernels.toml does not yet offer (host = false, builtin-registration.md
-// §7 step 6c item 1) is 0A000 wherever a registration could name it — a host function, a cast, a
+// A catalog row's kernel that kernels.toml does not offer (host = false, builtin-registration.md
+// §7 step 6c items 1 and 3: text_substring_regex needs a pattern compiled at resolve) is 0A000 wherever a registration could name it — a host function, a cast, a
 // CREATE FUNCTION definition — and EngineKernels does not list it; an unknown name stays 42883.
 func TestEngineKernelNotOffered(t *testing.T) {
 	t.Parallel()
-	k, ok := engineKernelNamed("decimal_sqrt")
+	k, ok := engineKernelNamed("text_substring_regex")
 	if !ok || k.host {
-		t.Fatalf("decimal_sqrt: found %v, offered %v", ok, ok && k.host)
+		t.Fatalf("text_substring_regex: found %v, offered %v", ok, ok && k.host)
 	}
 	for _, info := range EngineKernels() {
-		if info.Name == "decimal_sqrt" {
+		if info.Name == "text_substring_regex" {
 			t.Fatal("EngineKernels lists an unoffered kernel")
 		}
 	}
 	b := kernelTypesBuilder(t)
-	err := b.RegisterFunction(NewEngineKernelFunction("root", []string{"decimal"}, "decimal", "decimal_sqrt"))
+	err := b.RegisterFunction(NewEngineKernelFunction("pick", []string{"text", "text"}, "text", "text_substring_regex"))
 	wantCode(t, err, "0A000")
-	if !strings.Contains(err.Error(), "engine kernel decimal_sqrt is not offered to a registration") {
+	if !strings.Contains(err.Error(), "engine kernel text_substring_regex is not offered to a registration") {
 		t.Fatalf("message %q", err.Error())
 	}
-	wantCode(t, b.RegisterCast(NewEngineKernelCast("money", "i64", "integer_to_hex", CastExplicit)), "0A000")
+	wantCode(t, b.RegisterCast(NewEngineKernelCast("money", "i64", "integer_eq", CastExplicit)), "0A000")
 	db, err := CreateMemory(MemoryOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	_, err = db.Exec(context.Background(), "CREATE FUNCTION root(decimal) RETURNS decimal LANGUAGE internal AS 'decimal_sqrt'")
+	_, err = db.Exec(context.Background(), "CREATE FUNCTION pick(text, text) RETURNS text LANGUAGE internal AS 'text_substring_regex'")
 	wantCode(t, err, "0A000")
 	_, err = db.Exec(context.Background(), "CREATE FUNCTION root(decimal) RETURNS decimal LANGUAGE internal AS 'decimal_root'")
 	wantCode(t, err, "42883")

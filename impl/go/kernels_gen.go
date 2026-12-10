@@ -677,7 +677,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "abs", types: []string{"decimal"}, families: true}},
 	},
 	{
@@ -694,7 +694,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "round", types: []string{"decimal"}, families: true}},
 	},
 	{
@@ -711,7 +711,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "round", types: []string{"decimal", "integer"}, families: true}},
 	},
 	{
@@ -728,7 +728,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "ceil", types: []string{"decimal"}, families: true}, {name: "ceiling", types: []string{"decimal"}, families: true}},
 	},
 	{
@@ -745,7 +745,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "floor", types: []string{"decimal"}, families: true}},
 	},
 	{
@@ -762,7 +762,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "trunc", types: []string{"decimal"}, families: true}},
 	},
 	{
@@ -779,7 +779,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "trunc", types: []string{"decimal", "integer"}, families: true}},
 	},
 	{
@@ -796,7 +796,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "sqrt", types: []string{"decimal"}, families: true}},
 	},
 	{
@@ -813,7 +813,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "exp", types: []string{"decimal"}, families: true}},
 	},
 	{
@@ -830,7 +830,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "ln", types: []string{"decimal"}, families: true}},
 	},
 	{
@@ -847,7 +847,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "log", types: []string{"decimal"}, families: true}},
 	},
 	{
@@ -864,7 +864,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "log10", types: []string{"decimal"}, families: true}},
 	},
 	{
@@ -881,7 +881,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "log", types: []string{"decimal", "decimal"}, families: true}},
 	},
 	{
@@ -898,7 +898,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "power", types: []string{"decimal", "decimal"}, families: true}, {name: "pow", types: []string{"decimal", "decimal"}, families: true}},
 	},
 	{
@@ -915,7 +915,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "sign", types: []string{"decimal"}, families: true}},
 	},
 	{
@@ -932,7 +932,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "scale", types: []string{"decimal"}, families: true}},
 	},
 	{
@@ -949,7 +949,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "min_scale", types: []string{"decimal"}, families: true}},
 	},
 	{
@@ -966,7 +966,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "trim_scale", types: []string{"decimal"}, families: true}},
 	},
 	{
@@ -983,7 +983,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "factorial", types: []string{"integer"}, families: true}},
 	},
 	{
@@ -1000,7 +1000,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "abs", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1017,7 +1017,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "ceil", types: []string{"float"}, families: true}, {name: "ceiling", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1034,7 +1034,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "floor", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1051,7 +1051,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "trunc", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1068,7 +1068,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "round", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1085,7 +1085,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "sqrt", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1102,7 +1102,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "exp", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1119,7 +1119,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "ln", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1136,7 +1136,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "log10", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1153,7 +1153,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "sin", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1170,7 +1170,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "cos", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1187,7 +1187,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "tan", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1204,7 +1204,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "cbrt", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1221,7 +1221,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "radians", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1238,7 +1238,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "degrees", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1255,7 +1255,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "asin", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1272,7 +1272,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "acos", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1289,7 +1289,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "atan", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1306,7 +1306,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "cot", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1323,7 +1323,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "sinh", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1340,7 +1340,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "cosh", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1357,7 +1357,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "tanh", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1374,7 +1374,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "asinh", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1391,7 +1391,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "acosh", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1408,7 +1408,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "atanh", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1425,7 +1425,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "sign", types: []string{"float"}, families: true}},
 	},
 	{
@@ -1442,7 +1442,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "round", types: []string{"float", "integer"}, families: true}},
 	},
 	{
@@ -1459,7 +1459,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "power", types: []string{"float", "float"}, families: true}, {name: "pow", types: []string{"float", "float"}, families: true}},
 	},
 	{
@@ -1476,7 +1476,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "atan2", types: []string{"float", "float"}, families: true}},
 	},
 	{
@@ -1493,7 +1493,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "pi", types: []string{}, families: true}},
 	},
 	{
@@ -1510,7 +1510,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "justify_hours", types: []string{"interval"}, families: true}},
 	},
 	{
@@ -1527,7 +1527,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "justify_days", types: []string{"interval"}, families: true}},
 	},
 	{
@@ -1544,7 +1544,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "justify_interval", types: []string{"interval"}, families: true}},
 	},
 	{
@@ -1561,7 +1561,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "age", types: []string{"timestamp", "timestamp"}, families: true}},
 	},
 	{
@@ -1578,7 +1578,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "age", types: []string{"timestamptz", "timestamptz"}, families: true}},
 	},
 	{
@@ -1595,7 +1595,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "age", types: []string{"timestamp"}, families: true}},
 	},
 	{
@@ -1612,7 +1612,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "age", types: []string{"timestamptz"}, families: true}},
 	},
 	{
@@ -1629,7 +1629,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "current_date", types: []string{}, families: true}},
 	},
 	{
@@ -1646,7 +1646,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "localtime", types: []string{}, families: true}},
 	},
 	{
@@ -1663,7 +1663,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "localtimestamp", types: []string{}, families: true}},
 	},
 	{
@@ -1680,7 +1680,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "now", types: []string{}, families: true}},
 	},
 	{
@@ -1697,7 +1697,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "clock_timestamp", types: []string{}, families: true}},
 	},
 	{
@@ -1714,7 +1714,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "date_part", types: []string{"text", "date"}, families: true}},
 	},
 	{
@@ -1731,7 +1731,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "date_part", types: []string{"text", "timestamp"}, families: true}},
 	},
 	{
@@ -1748,7 +1748,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "date_part", types: []string{"text", "timestamptz"}, families: true}},
 	},
 	{
@@ -1765,7 +1765,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "date_part", types: []string{"text", "interval"}, families: true}},
 	},
 	{
@@ -1782,7 +1782,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "date_part", types: []string{"text", "time"}, families: true}},
 	},
 	{
@@ -1799,7 +1799,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "to_char", types: []string{"timestamp", "text"}, families: true}},
 	},
 	{
@@ -1816,7 +1816,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "to_char", types: []string{"timestamptz", "text"}, families: true}},
 	},
 	{
@@ -1833,7 +1833,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "to_char", types: []string{"interval", "text"}, families: true}},
 	},
 	{
@@ -1850,7 +1850,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "to_char", types: []string{"i16", "text"}, families: false}, {name: "to_char", types: []string{"i32", "text"}, families: false}},
 	},
 	{
@@ -1867,7 +1867,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "to_char", types: []string{"i64", "text"}, families: false}},
 	},
 	{
@@ -1884,7 +1884,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "to_char", types: []string{"decimal", "text"}, families: true}},
 	},
 	{
@@ -1901,7 +1901,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "to_char", types: []string{"f32", "text"}, families: false}},
 	},
 	{
@@ -1918,7 +1918,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "to_char", types: []string{"f64", "text"}, families: false}},
 	},
 	{
@@ -1935,7 +1935,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "to_timestamp", types: []string{"text", "text"}, families: true}},
 	},
 	{
@@ -1952,7 +1952,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "to_date", types: []string{"text", "text"}, families: true}},
 	},
 	{
@@ -1969,7 +1969,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "to_number", types: []string{"text", "text"}, families: true}},
 	},
 	{
@@ -1986,7 +1986,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "to_timestamp", types: []string{"float"}, families: true}},
 	},
 	{
@@ -2003,7 +2003,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "uuid_extract_version", types: []string{"uuid"}, families: true}},
 	},
 	{
@@ -2020,7 +2020,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "uuid_extract_timestamp", types: []string{"uuid"}, families: true}},
 	},
 	{
@@ -2037,7 +2037,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "uuidv4", types: []string{}, families: true}, {name: "gen_random_uuid", types: []string{}, families: true}},
 	},
 	{
@@ -2054,7 +2054,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "uuidv7", types: []string{}, families: true}},
 	},
 	{
@@ -2071,7 +2071,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "uuidv7", types: []string{"interval"}, families: true}},
 	},
 	{
@@ -2173,7 +2173,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "current_setting", types: []string{"text"}, families: true}},
 	},
 	{
@@ -2190,7 +2190,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "current_setting", types: []string{"text", "boolean"}, families: true}},
 	},
 	{
@@ -2207,7 +2207,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "length", types: []string{"bytea"}, families: true}},
 	},
 	{
@@ -2224,7 +2224,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "length", types: []string{"bpchar"}, families: true}, {name: "char_length", types: []string{"bpchar"}, families: true}, {name: "character_length", types: []string{"bpchar"}, families: true}},
 	},
 	{
@@ -2241,7 +2241,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "octet_length", types: []string{"text"}, families: true}},
 	},
 	{
@@ -2258,7 +2258,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "octet_length", types: []string{"bytea"}, families: true}},
 	},
 	{
@@ -2275,7 +2275,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "octet_length", types: []string{"bpchar"}, families: true}},
 	},
 	{
@@ -2292,7 +2292,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "bit_length", types: []string{"text"}, families: true}},
 	},
 	{
@@ -2309,7 +2309,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "bit_length", types: []string{"bytea"}, families: true}},
 	},
 	{
@@ -2326,7 +2326,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "substr", types: []string{"text", "integer"}, families: true}, {name: "substring", types: []string{"text", "integer"}, families: true}},
 	},
 	{
@@ -2343,7 +2343,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "substr", types: []string{"bytea", "integer"}, families: true}, {name: "substring", types: []string{"bytea", "integer"}, families: true}},
 	},
 	{
@@ -2360,7 +2360,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "substr", types: []string{"bytea", "integer", "integer"}, families: true}, {name: "substring", types: []string{"bytea", "integer", "integer"}, families: true}},
 	},
 	{
@@ -2411,7 +2411,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "overlay", types: []string{"text", "text", "integer"}, families: true}},
 	},
 	{
@@ -2428,7 +2428,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "overlay", types: []string{"text", "text", "integer", "integer"}, families: true}},
 	},
 	{
@@ -2445,7 +2445,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "overlay", types: []string{"bytea", "bytea", "integer"}, families: true}},
 	},
 	{
@@ -2462,7 +2462,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "overlay", types: []string{"bytea", "bytea", "integer", "integer"}, families: true}},
 	},
 	{
@@ -2479,7 +2479,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "left", types: []string{"text", "integer"}, families: true}},
 	},
 	{
@@ -2496,7 +2496,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "right", types: []string{"text", "integer"}, families: true}},
 	},
 	{
@@ -2513,7 +2513,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "lpad", types: []string{"text", "integer"}, families: true}},
 	},
 	{
@@ -2530,7 +2530,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "lpad", types: []string{"text", "integer", "text"}, families: true}},
 	},
 	{
@@ -2547,7 +2547,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "rpad", types: []string{"text", "integer"}, families: true}},
 	},
 	{
@@ -2564,7 +2564,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "rpad", types: []string{"text", "integer", "text"}, families: true}},
 	},
 	{
@@ -2581,7 +2581,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "btrim", types: []string{"text", "text"}, families: true}},
 	},
 	{
@@ -2598,7 +2598,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "ltrim", types: []string{"text", "text"}, families: true}},
 	},
 	{
@@ -2615,7 +2615,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "rtrim", types: []string{"text", "text"}, families: true}},
 	},
 	{
@@ -2632,7 +2632,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "btrim", types: []string{"bytea", "bytea"}, families: true}},
 	},
 	{
@@ -2649,7 +2649,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "ltrim", types: []string{"bytea", "bytea"}, families: true}},
 	},
 	{
@@ -2666,7 +2666,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "rtrim", types: []string{"bytea", "bytea"}, families: true}},
 	},
 	{
@@ -2683,7 +2683,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "replace", types: []string{"text", "text", "text"}, families: true}},
 	},
 	{
@@ -2700,7 +2700,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "translate", types: []string{"text", "text", "text"}, families: true}},
 	},
 	{
@@ -2717,7 +2717,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "repeat", types: []string{"text", "integer"}, families: true}},
 	},
 	{
@@ -2734,7 +2734,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "reverse", types: []string{"text"}, families: true}},
 	},
 	{
@@ -2751,7 +2751,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "strpos", types: []string{"text", "text"}, families: true}, {name: "position", types: []string{"text", "text"}, families: true}},
 	},
 	{
@@ -2768,7 +2768,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "position", types: []string{"bytea", "bytea"}, families: true}},
 	},
 	{
@@ -2785,7 +2785,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "split_part", types: []string{"text", "text", "integer"}, families: true}},
 	},
 	{
@@ -2802,7 +2802,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "starts_with", types: []string{"text", "text"}, families: true}},
 	},
 	{
@@ -2819,7 +2819,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "ascii", types: []string{"text"}, families: true}},
 	},
 	{
@@ -2836,7 +2836,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "chr", types: []string{"integer"}, families: true}},
 	},
 	{
@@ -2853,7 +2853,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "initcap", types: []string{"text"}, families: true}},
 	},
 	{
@@ -2870,7 +2870,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "to_hex", types: []string{"integer"}, families: true}},
 	},
 	{
@@ -2887,7 +2887,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "encode", types: []string{"bytea", "text"}, families: true}},
 	},
 	{
@@ -2904,7 +2904,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "decode", types: []string{"text", "text"}, families: true}},
 	},
 	{
@@ -2921,7 +2921,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "get_byte", types: []string{"bytea", "integer"}, families: true}},
 	},
 	{
@@ -2938,7 +2938,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "set_byte", types: []string{"bytea", "integer", "integer"}, families: true}},
 	},
 	{
@@ -2955,7 +2955,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "get_bit", types: []string{"bytea", "integer"}, families: true}},
 	},
 	{
@@ -2972,7 +2972,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "set_bit", types: []string{"bytea", "integer", "integer"}, families: true}},
 	},
 	{
@@ -2989,7 +2989,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "md5", types: []string{"text"}, families: true}},
 	},
 	{
@@ -3006,7 +3006,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "md5", types: []string{"bytea"}, families: true}},
 	},
 	{
@@ -3023,7 +3023,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "sha224", types: []string{"bytea"}, families: true}},
 	},
 	{
@@ -3040,7 +3040,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "sha256", types: []string{"bytea"}, families: true}},
 	},
 	{
@@ -3057,7 +3057,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "sha384", types: []string{"bytea"}, families: true}},
 	},
 	{
@@ -3074,7 +3074,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "sha512", types: []string{"bytea"}, families: true}},
 	},
 	{
@@ -3091,7 +3091,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "quote_literal", types: []string{"text"}, families: true}},
 	},
 	{
@@ -3108,7 +3108,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "quote_ident", types: []string{"text"}, families: true}},
 	},
 	{
@@ -3125,7 +3125,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "quote_nullable", types: []string{"text"}, families: true}},
 	},
 	{
@@ -3142,7 +3142,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "like_escape", types: []string{"text", "text"}, families: true}},
 	},
 	{
@@ -3159,7 +3159,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "similar_to_escape", types: []string{"text"}, families: true}},
 	},
 	{
@@ -3176,7 +3176,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "similar_to_escape", types: []string{"text", "text"}, families: true}},
 	},
 	{
@@ -3193,7 +3193,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "jsonb_typeof", types: []string{"jsonb"}, families: true}},
 	},
 	{
@@ -3210,7 +3210,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "json_typeof", types: []string{"json"}, families: true}},
 	},
 	{
@@ -3227,7 +3227,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "jsonb_array_length", types: []string{"jsonb"}, families: true}},
 	},
 	{
@@ -3244,7 +3244,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "json_array_length", types: []string{"json"}, families: true}},
 	},
 	{
@@ -3261,7 +3261,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "jsonb_strip_nulls", types: []string{"jsonb"}, families: true}},
 	},
 	{
@@ -3278,7 +3278,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "json_strip_nulls", types: []string{"json"}, families: true}},
 	},
 	{
@@ -3295,7 +3295,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "",
 		resultByteCost:    0,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "jsonb_pretty", types: []string{"jsonb"}, families: true}},
 	},
 	{
@@ -3312,7 +3312,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "json_serialize", types: []string{"json"}, families: true}},
 	},
 	{
@@ -3329,7 +3329,7 @@ var engineKernelRows = [...]engineKernelRow{
 		resultByteUnit:    "scalar_byte",
 		resultByteCost:    1,
 		keepsInputs:       false,
-		host:              false,
+		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "json_serialize", types: []string{"jsonb"}, families: true}},
 	},
 	{

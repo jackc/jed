@@ -362,11 +362,15 @@ call into host code. An integer kernel over a host type returns that type, so an
 
 The kernels are listed by `jed.EngineKernels()` (Rust `engine_kernels()`, TypeScript
 `engineKernels()`): the integer arithmetic for each width (`int16_add`,
-`int32_mul`, `int64_div`, … for `add`, `sub`, `mul`, `div`, `mod`, `neg`, `abs`) and the text
+`int32_mul`, `int64_div`, … for `add`, `sub`, `mul`, `div`, `mod`, `neg`, `abs`), the text
 functions `text_lower`, `text_upper`, `text_length`, `text_concat`, `text_btrim`, `text_ltrim`,
-`text_rtrim` and `text_substr`. Each has a **contract**. An integer kernel takes host types of its
-[layout class](../host-types/) (`int64_add` takes any `int64`-class type, and `i64`). A text kernel
-takes `text` only. Registering a function whose argument or result types break the contract fails
+`text_rtrim` and `text_substr`, and the kernels of jed's built-in scalar functions (`float_abs`,
+`decimal_sqrt`, `text_lpad`, `timestamptz_to_char`, `uuid_v7`, …). The sequence functions and the
+regular-expression `substring` stay unlisted. Each has a **contract**. An integer kernel takes host
+types of its [layout class](../host-types/) (`int64_add` takes any `int64`-class type, and `i64`). A
+text kernel takes `text` only. A parameter may also name a **family** the kernel accepts in every
+member (`family:float` for `float_abs`), with a `promoted` result: the call computes at its
+argument's type. Registering a function whose argument or result types break the contract fails
 with `22023`; naming an unknown kernel fails with `42883`.
 
 The function's volatility, strictness and planner facts are the kernel's. You may restate one, but
@@ -424,7 +428,7 @@ finds no function, `42883`; a call whose polymorphic arguments are all untyped i
 `anyelement` result with no polymorphic argument, is `42P13` at registration. When an exact and a
 generic overload both fit a call equally well, the one whose parameters more of the arguments match
 exactly wins. A generic function cannot yet back an index or `CHECK` (`0A000`), bind an operator or
-cast, or be a lane kernel or an engine kernel.
+cast, or be a lane kernel; an engine kernel takes family parameters only, as above.
 
 <CodeTabs topic="host-generic-functions" />
 
