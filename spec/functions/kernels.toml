@@ -31,6 +31,11 @@ schema_version = 1
 #                       value invariant no class guarantees (text_lower reads valid UTF-8), so the
 #                       slot admits exactly these types. No host type's input is known to guarantee
 #                       such an invariant, so no host type meets a types slot.
+#                   polymorphic = "<pseudo-type>"   (any, anyelement, anyarray, anycompatible,
+#                       anycompatiblearray, anyrange, anyenum — PostgreSQL's, as a host signature
+#                       spells them, extensibility.md §4.2.6) — the kernel runs over every type the
+#                       slot binds; the call's resolution binds it. Only an unoffered (host = false)
+#                       kernel takes one today (§7 step 6c item 1 (b)).
 #                 A registration's argument and result types must each meet their slot, and its
 #                 arity the kernel's (22023 at registration otherwise, naming the kernel and slot).
 # volatility      immutable | stable | volatile — PostgreSQL's provolatile.
@@ -55,15 +60,18 @@ schema_version = 1
 # builtin         the built-in signatures (catalog.toml rows) this kernel implements, each
 #                 { name, args } with args the built-in argument types (scalar ids) at which the
 #                 row runs this kernel, or { name, families } naming a whole row by its
-#                 arg_families, which runs this kernel at every tuple of its families' types.
+#                 arg_families, which runs this kernel at every tuple of its families' types —
+#                 for a row whose operands promote to a common type first (arg_resolution =
+#                 "promote"), each member type with itself, the only tuples it runs at; for a
+#                 polymorphic family, the family itself, which only a polymorphic slot meets.
 #                 verify.rb checks each: a catalog row of that name and arity admits the types
 #                 (has exactly those families), its facts equal the kernel's (volatility, traps,
 #                 preserves_equality, strict ⇔ null = "propagates", errors, cost), and each
 #                 argument type tuple and the row's result type meet the kernel's contract; and
-#                 that every catalog scalar function row no resolver hook types has each of its
-#                 type tuples implemented by exactly one kernel (check 28). Each core binds a row
-#                 by its kernel, and registerBuiltins names it (builtin-registration.md §7 step
-#                 6c).
+#                 that every catalog operator row, and every scalar function row no resolver
+#                 hook types, has each of its type tuples implemented by exactly one kernel
+#                 (check 28). Each core binds a row by its kernel, and registerBuiltins names it
+#                 (builtin-registration.md §7 step 6c).
 # host            OPTIONAL (default true): false withholds the kernel from a registration — it is
 #                 not listed (EngineKernels), and a host function, a cast or a CREATE FUNCTION
 #                 naming it is 0A000 — while its rows still bind it. A row kernel is offered once
@@ -2850,6 +2858,2185 @@ cost = "operator_eval"
 result_byte_cost = "scalar_byte"
 host = false
 builtin = [{ name = "json_serialize", families = ["jsonb"] }]
+
+# --- the operator rows (builtin-registration.md §7 step 6c item 1 (b)) -----------------------
+# The engine arm of every catalog.toml operator row — the connectives, the comparisons, the null
+# tests, arithmetic, `||` and the containment and range operators — one kernel per row (the integer
+# arithmetic and text `||` kernels above name theirs). A row whose operands promote to a common type
+# first (arg_resolution = "promote") runs its kernel at the promoted types only, so its kernel
+# covers each type with itself. A polymorphic row's kernel takes polymorphic slots, bound per call by
+# the row's resolution. Each core binds a row by its kernel, replacing the hand-written choice of an
+# operator's node; the node and its evaluation are unchanged. None is offered to a host yet (host =
+# false); a comparison row stays one a host cannot add to (D8).
+
+# boolean_and: a AND b: three-valued conjunction (FALSE dominates a NULL).
+[[kernel]]
+name = "boolean_and"
+args = [{ types = ["boolean"] }, { types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "and", families = ["boolean", "boolean"] }]
+
+# boolean_or: a OR b: three-valued disjunction (TRUE dominates a NULL).
+[[kernel]]
+name = "boolean_or"
+args = [{ types = ["boolean"] }, { types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "or", families = ["boolean", "boolean"] }]
+
+# boolean_not: NOT a: the negation.
+[[kernel]]
+name = "boolean_not"
+args = [{ types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "not", families = ["boolean"] }]
+
+# integer_eq: integer = integer: the comparison, by value, a mixed-width pair compared at the wider
+# width.
+[[kernel]]
+name = "integer_eq"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "eq", families = ["integer", "integer"] }]
+
+# integer_ne: integer <> integer: the comparison, by value, a mixed-width pair compared at the wider
+# width.
+[[kernel]]
+name = "integer_ne"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ne", families = ["integer", "integer"] }]
+
+# integer_lt: integer < integer: the comparison, by value, a mixed-width pair compared at the wider
+# width.
+[[kernel]]
+name = "integer_lt"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "lt", families = ["integer", "integer"] }]
+
+# integer_gt: integer > integer: the comparison, by value, a mixed-width pair compared at the wider
+# width.
+[[kernel]]
+name = "integer_gt"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "gt", families = ["integer", "integer"] }]
+
+# integer_le: integer <= integer: the comparison, by value, a mixed-width pair compared at the wider
+# width.
+[[kernel]]
+name = "integer_le"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "le", families = ["integer", "integer"] }]
+
+# integer_ge: integer >= integer: the comparison, by value, a mixed-width pair compared at the wider
+# width.
+[[kernel]]
+name = "integer_ge"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ge", families = ["integer", "integer"] }]
+
+# integer_is_distinct_from: integer IS DISTINCT FROM integer: a NULL-safe comparison, NULL equal to
+# NULL, by value, a mixed-width pair compared at the wider width.
+[[kernel]]
+name = "integer_is_distinct_from"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_distinct_from", families = ["integer", "integer"] }]
+
+# integer_is_not_distinct_from: integer IS NOT DISTINCT FROM integer: a NULL-safe comparison, NULL
+# equal to NULL, by value, a mixed-width pair compared at the wider width.
+[[kernel]]
+name = "integer_is_not_distinct_from"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_not_distinct_from", families = ["integer", "integer"] }]
+
+# text_eq: text = text: the comparison, under the call's collation (= and <> by bytes).
+[[kernel]]
+name = "text_eq"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "eq", families = ["text", "text"] }]
+
+# text_ne: text <> text: the comparison, under the call's collation (= and <> by bytes).
+[[kernel]]
+name = "text_ne"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ne", families = ["text", "text"] }]
+
+# text_lt: text < text: the comparison, under the call's collation (= and <> by bytes).
+[[kernel]]
+name = "text_lt"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "lt", families = ["text", "text"] }]
+
+# text_gt: text > text: the comparison, under the call's collation (= and <> by bytes).
+[[kernel]]
+name = "text_gt"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "gt", families = ["text", "text"] }]
+
+# text_le: text <= text: the comparison, under the call's collation (= and <> by bytes).
+[[kernel]]
+name = "text_le"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "le", families = ["text", "text"] }]
+
+# text_ge: text >= text: the comparison, under the call's collation (= and <> by bytes).
+[[kernel]]
+name = "text_ge"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ge", families = ["text", "text"] }]
+
+# text_is_distinct_from: text IS DISTINCT FROM text: a NULL-safe comparison, NULL equal to NULL,
+# under the call's collation (= and <> by bytes).
+[[kernel]]
+name = "text_is_distinct_from"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_distinct_from", families = ["text", "text"] }]
+
+# text_is_not_distinct_from: text IS NOT DISTINCT FROM text: a NULL-safe comparison, NULL equal to
+# NULL, under the call's collation (= and <> by bytes).
+[[kernel]]
+name = "text_is_not_distinct_from"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_not_distinct_from", families = ["text", "text"] }]
+
+# boolean_eq: boolean = boolean: the comparison, false before true.
+[[kernel]]
+name = "boolean_eq"
+args = [{ types = ["boolean"] }, { types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "eq", families = ["boolean", "boolean"] }]
+
+# boolean_ne: boolean <> boolean: the comparison, false before true.
+[[kernel]]
+name = "boolean_ne"
+args = [{ types = ["boolean"] }, { types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ne", families = ["boolean", "boolean"] }]
+
+# boolean_lt: boolean < boolean: the comparison, false before true.
+[[kernel]]
+name = "boolean_lt"
+args = [{ types = ["boolean"] }, { types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "lt", families = ["boolean", "boolean"] }]
+
+# boolean_gt: boolean > boolean: the comparison, false before true.
+[[kernel]]
+name = "boolean_gt"
+args = [{ types = ["boolean"] }, { types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "gt", families = ["boolean", "boolean"] }]
+
+# boolean_le: boolean <= boolean: the comparison, false before true.
+[[kernel]]
+name = "boolean_le"
+args = [{ types = ["boolean"] }, { types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "le", families = ["boolean", "boolean"] }]
+
+# boolean_ge: boolean >= boolean: the comparison, false before true.
+[[kernel]]
+name = "boolean_ge"
+args = [{ types = ["boolean"] }, { types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ge", families = ["boolean", "boolean"] }]
+
+# boolean_is_distinct_from: boolean IS DISTINCT FROM boolean: a NULL-safe comparison, NULL equal to
+# NULL, false before true.
+[[kernel]]
+name = "boolean_is_distinct_from"
+args = [{ types = ["boolean"] }, { types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_distinct_from", families = ["boolean", "boolean"] }]
+
+# boolean_is_not_distinct_from: boolean IS NOT DISTINCT FROM boolean: a NULL-safe comparison, NULL
+# equal to NULL, false before true.
+[[kernel]]
+name = "boolean_is_not_distinct_from"
+args = [{ types = ["boolean"] }, { types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_not_distinct_from", families = ["boolean", "boolean"] }]
+
+# decimal_eq: decimal = decimal: the comparison, by value.
+[[kernel]]
+name = "decimal_eq"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "eq", families = ["decimal", "decimal"] }]
+
+# decimal_ne: decimal <> decimal: the comparison, by value.
+[[kernel]]
+name = "decimal_ne"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ne", families = ["decimal", "decimal"] }]
+
+# decimal_lt: decimal < decimal: the comparison, by value.
+[[kernel]]
+name = "decimal_lt"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "lt", families = ["decimal", "decimal"] }]
+
+# decimal_gt: decimal > decimal: the comparison, by value.
+[[kernel]]
+name = "decimal_gt"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "gt", families = ["decimal", "decimal"] }]
+
+# decimal_le: decimal <= decimal: the comparison, by value.
+[[kernel]]
+name = "decimal_le"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "le", families = ["decimal", "decimal"] }]
+
+# decimal_ge: decimal >= decimal: the comparison, by value.
+[[kernel]]
+name = "decimal_ge"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ge", families = ["decimal", "decimal"] }]
+
+# decimal_is_distinct_from: decimal IS DISTINCT FROM decimal: a NULL-safe comparison, NULL equal to
+# NULL, by value.
+[[kernel]]
+name = "decimal_is_distinct_from"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_distinct_from", families = ["decimal", "decimal"] }]
+
+# decimal_is_not_distinct_from: decimal IS NOT DISTINCT FROM decimal: a NULL-safe comparison, NULL
+# equal to NULL, by value.
+[[kernel]]
+name = "decimal_is_not_distinct_from"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_not_distinct_from", families = ["decimal", "decimal"] }]
+
+# bytea_eq: bytea = bytea: the comparison, by unsigned bytes.
+[[kernel]]
+name = "bytea_eq"
+args = [{ types = ["bytea"] }, { types = ["bytea"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "eq", families = ["bytea", "bytea"] }]
+
+# bytea_ne: bytea <> bytea: the comparison, by unsigned bytes.
+[[kernel]]
+name = "bytea_ne"
+args = [{ types = ["bytea"] }, { types = ["bytea"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ne", families = ["bytea", "bytea"] }]
+
+# bytea_lt: bytea < bytea: the comparison, by unsigned bytes.
+[[kernel]]
+name = "bytea_lt"
+args = [{ types = ["bytea"] }, { types = ["bytea"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "lt", families = ["bytea", "bytea"] }]
+
+# bytea_gt: bytea > bytea: the comparison, by unsigned bytes.
+[[kernel]]
+name = "bytea_gt"
+args = [{ types = ["bytea"] }, { types = ["bytea"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "gt", families = ["bytea", "bytea"] }]
+
+# bytea_le: bytea <= bytea: the comparison, by unsigned bytes.
+[[kernel]]
+name = "bytea_le"
+args = [{ types = ["bytea"] }, { types = ["bytea"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "le", families = ["bytea", "bytea"] }]
+
+# bytea_ge: bytea >= bytea: the comparison, by unsigned bytes.
+[[kernel]]
+name = "bytea_ge"
+args = [{ types = ["bytea"] }, { types = ["bytea"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ge", families = ["bytea", "bytea"] }]
+
+# bytea_is_distinct_from: bytea IS DISTINCT FROM bytea: a NULL-safe comparison, NULL equal to NULL,
+# by unsigned bytes.
+[[kernel]]
+name = "bytea_is_distinct_from"
+args = [{ types = ["bytea"] }, { types = ["bytea"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_distinct_from", families = ["bytea", "bytea"] }]
+
+# bytea_is_not_distinct_from: bytea IS NOT DISTINCT FROM bytea: a NULL-safe comparison, NULL equal
+# to NULL, by unsigned bytes.
+[[kernel]]
+name = "bytea_is_not_distinct_from"
+args = [{ types = ["bytea"] }, { types = ["bytea"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_not_distinct_from", families = ["bytea", "bytea"] }]
+
+# uuid_eq: uuid = uuid: the comparison, by unsigned bytes.
+[[kernel]]
+name = "uuid_eq"
+args = [{ types = ["uuid"] }, { types = ["uuid"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "eq", families = ["uuid", "uuid"] }]
+
+# uuid_ne: uuid <> uuid: the comparison, by unsigned bytes.
+[[kernel]]
+name = "uuid_ne"
+args = [{ types = ["uuid"] }, { types = ["uuid"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ne", families = ["uuid", "uuid"] }]
+
+# uuid_lt: uuid < uuid: the comparison, by unsigned bytes.
+[[kernel]]
+name = "uuid_lt"
+args = [{ types = ["uuid"] }, { types = ["uuid"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "lt", families = ["uuid", "uuid"] }]
+
+# uuid_gt: uuid > uuid: the comparison, by unsigned bytes.
+[[kernel]]
+name = "uuid_gt"
+args = [{ types = ["uuid"] }, { types = ["uuid"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "gt", families = ["uuid", "uuid"] }]
+
+# uuid_le: uuid <= uuid: the comparison, by unsigned bytes.
+[[kernel]]
+name = "uuid_le"
+args = [{ types = ["uuid"] }, { types = ["uuid"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "le", families = ["uuid", "uuid"] }]
+
+# uuid_ge: uuid >= uuid: the comparison, by unsigned bytes.
+[[kernel]]
+name = "uuid_ge"
+args = [{ types = ["uuid"] }, { types = ["uuid"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ge", families = ["uuid", "uuid"] }]
+
+# uuid_is_distinct_from: uuid IS DISTINCT FROM uuid: a NULL-safe comparison, NULL equal to NULL, by
+# unsigned bytes.
+[[kernel]]
+name = "uuid_is_distinct_from"
+args = [{ types = ["uuid"] }, { types = ["uuid"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_distinct_from", families = ["uuid", "uuid"] }]
+
+# uuid_is_not_distinct_from: uuid IS NOT DISTINCT FROM uuid: a NULL-safe comparison, NULL equal to
+# NULL, by unsigned bytes.
+[[kernel]]
+name = "uuid_is_not_distinct_from"
+args = [{ types = ["uuid"] }, { types = ["uuid"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_not_distinct_from", families = ["uuid", "uuid"] }]
+
+# timestamp_eq: timestamp = timestamp: the comparison, by instant.
+[[kernel]]
+name = "timestamp_eq"
+args = [{ types = ["timestamp"] }, { types = ["timestamp"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "eq", families = ["timestamp", "timestamp"] }]
+
+# timestamp_ne: timestamp <> timestamp: the comparison, by instant.
+[[kernel]]
+name = "timestamp_ne"
+args = [{ types = ["timestamp"] }, { types = ["timestamp"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ne", families = ["timestamp", "timestamp"] }]
+
+# timestamp_lt: timestamp < timestamp: the comparison, by instant.
+[[kernel]]
+name = "timestamp_lt"
+args = [{ types = ["timestamp"] }, { types = ["timestamp"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "lt", families = ["timestamp", "timestamp"] }]
+
+# timestamp_gt: timestamp > timestamp: the comparison, by instant.
+[[kernel]]
+name = "timestamp_gt"
+args = [{ types = ["timestamp"] }, { types = ["timestamp"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "gt", families = ["timestamp", "timestamp"] }]
+
+# timestamp_le: timestamp <= timestamp: the comparison, by instant.
+[[kernel]]
+name = "timestamp_le"
+args = [{ types = ["timestamp"] }, { types = ["timestamp"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "le", families = ["timestamp", "timestamp"] }]
+
+# timestamp_ge: timestamp >= timestamp: the comparison, by instant.
+[[kernel]]
+name = "timestamp_ge"
+args = [{ types = ["timestamp"] }, { types = ["timestamp"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ge", families = ["timestamp", "timestamp"] }]
+
+# timestamp_is_distinct_from: timestamp IS DISTINCT FROM timestamp: a NULL-safe comparison, NULL
+# equal to NULL, by instant.
+[[kernel]]
+name = "timestamp_is_distinct_from"
+args = [{ types = ["timestamp"] }, { types = ["timestamp"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_distinct_from", families = ["timestamp", "timestamp"] }]
+
+# timestamp_is_not_distinct_from: timestamp IS NOT DISTINCT FROM timestamp: a NULL-safe comparison,
+# NULL equal to NULL, by instant.
+[[kernel]]
+name = "timestamp_is_not_distinct_from"
+args = [{ types = ["timestamp"] }, { types = ["timestamp"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_not_distinct_from", families = ["timestamp", "timestamp"] }]
+
+# timestamptz_eq: timestamptz = timestamptz: the comparison, by instant.
+[[kernel]]
+name = "timestamptz_eq"
+args = [{ types = ["timestamptz"] }, { types = ["timestamptz"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "eq", families = ["timestamptz", "timestamptz"] }]
+
+# timestamptz_ne: timestamptz <> timestamptz: the comparison, by instant.
+[[kernel]]
+name = "timestamptz_ne"
+args = [{ types = ["timestamptz"] }, { types = ["timestamptz"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ne", families = ["timestamptz", "timestamptz"] }]
+
+# timestamptz_lt: timestamptz < timestamptz: the comparison, by instant.
+[[kernel]]
+name = "timestamptz_lt"
+args = [{ types = ["timestamptz"] }, { types = ["timestamptz"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "lt", families = ["timestamptz", "timestamptz"] }]
+
+# timestamptz_gt: timestamptz > timestamptz: the comparison, by instant.
+[[kernel]]
+name = "timestamptz_gt"
+args = [{ types = ["timestamptz"] }, { types = ["timestamptz"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "gt", families = ["timestamptz", "timestamptz"] }]
+
+# timestamptz_le: timestamptz <= timestamptz: the comparison, by instant.
+[[kernel]]
+name = "timestamptz_le"
+args = [{ types = ["timestamptz"] }, { types = ["timestamptz"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "le", families = ["timestamptz", "timestamptz"] }]
+
+# timestamptz_ge: timestamptz >= timestamptz: the comparison, by instant.
+[[kernel]]
+name = "timestamptz_ge"
+args = [{ types = ["timestamptz"] }, { types = ["timestamptz"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ge", families = ["timestamptz", "timestamptz"] }]
+
+# timestamptz_is_distinct_from: timestamptz IS DISTINCT FROM timestamptz: a NULL-safe comparison,
+# NULL equal to NULL, by instant.
+[[kernel]]
+name = "timestamptz_is_distinct_from"
+args = [{ types = ["timestamptz"] }, { types = ["timestamptz"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_distinct_from", families = ["timestamptz", "timestamptz"] }]
+
+# timestamptz_is_not_distinct_from: timestamptz IS NOT DISTINCT FROM timestamptz: a NULL-safe
+# comparison, NULL equal to NULL, by instant.
+[[kernel]]
+name = "timestamptz_is_not_distinct_from"
+args = [{ types = ["timestamptz"] }, { types = ["timestamptz"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_not_distinct_from", families = ["timestamptz", "timestamptz"] }]
+
+# interval_eq: interval = interval: the comparison, by the canonical span.
+[[kernel]]
+name = "interval_eq"
+args = [{ types = ["interval"] }, { types = ["interval"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "eq", families = ["interval", "interval"] }]
+
+# interval_ne: interval <> interval: the comparison, by the canonical span.
+[[kernel]]
+name = "interval_ne"
+args = [{ types = ["interval"] }, { types = ["interval"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ne", families = ["interval", "interval"] }]
+
+# interval_lt: interval < interval: the comparison, by the canonical span.
+[[kernel]]
+name = "interval_lt"
+args = [{ types = ["interval"] }, { types = ["interval"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "lt", families = ["interval", "interval"] }]
+
+# interval_gt: interval > interval: the comparison, by the canonical span.
+[[kernel]]
+name = "interval_gt"
+args = [{ types = ["interval"] }, { types = ["interval"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "gt", families = ["interval", "interval"] }]
+
+# interval_le: interval <= interval: the comparison, by the canonical span.
+[[kernel]]
+name = "interval_le"
+args = [{ types = ["interval"] }, { types = ["interval"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "le", families = ["interval", "interval"] }]
+
+# interval_ge: interval >= interval: the comparison, by the canonical span.
+[[kernel]]
+name = "interval_ge"
+args = [{ types = ["interval"] }, { types = ["interval"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ge", families = ["interval", "interval"] }]
+
+# interval_is_distinct_from: interval IS DISTINCT FROM interval: a NULL-safe comparison, NULL equal
+# to NULL, by the canonical span.
+[[kernel]]
+name = "interval_is_distinct_from"
+args = [{ types = ["interval"] }, { types = ["interval"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_distinct_from", families = ["interval", "interval"] }]
+
+# interval_is_not_distinct_from: interval IS NOT DISTINCT FROM interval: a NULL-safe comparison,
+# NULL equal to NULL, by the canonical span.
+[[kernel]]
+name = "interval_is_not_distinct_from"
+args = [{ types = ["interval"] }, { types = ["interval"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_not_distinct_from", families = ["interval", "interval"] }]
+
+# float_eq: float = float: the comparison, by PostgreSQL's total order (NaN above every number), a
+# mixed-width pair at f64.
+[[kernel]]
+name = "float_eq"
+args = [{ types = ["f32", "f64"] }, { types = ["f32", "f64"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "eq", families = ["float", "float"] }]
+
+# float_ne: float <> float: the comparison, by PostgreSQL's total order (NaN above every number), a
+# mixed-width pair at f64.
+[[kernel]]
+name = "float_ne"
+args = [{ types = ["f32", "f64"] }, { types = ["f32", "f64"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ne", families = ["float", "float"] }]
+
+# float_lt: float < float: the comparison, by PostgreSQL's total order (NaN above every number), a
+# mixed-width pair at f64.
+[[kernel]]
+name = "float_lt"
+args = [{ types = ["f32", "f64"] }, { types = ["f32", "f64"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "lt", families = ["float", "float"] }]
+
+# float_gt: float > float: the comparison, by PostgreSQL's total order (NaN above every number), a
+# mixed-width pair at f64.
+[[kernel]]
+name = "float_gt"
+args = [{ types = ["f32", "f64"] }, { types = ["f32", "f64"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "gt", families = ["float", "float"] }]
+
+# float_le: float <= float: the comparison, by PostgreSQL's total order (NaN above every number), a
+# mixed-width pair at f64.
+[[kernel]]
+name = "float_le"
+args = [{ types = ["f32", "f64"] }, { types = ["f32", "f64"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "le", families = ["float", "float"] }]
+
+# float_ge: float >= float: the comparison, by PostgreSQL's total order (NaN above every number), a
+# mixed-width pair at f64.
+[[kernel]]
+name = "float_ge"
+args = [{ types = ["f32", "f64"] }, { types = ["f32", "f64"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ge", families = ["float", "float"] }]
+
+# float_is_distinct_from: float IS DISTINCT FROM float: a NULL-safe comparison, NULL equal to NULL,
+# by PostgreSQL's total order (NaN above every number), a mixed-width pair at f64.
+[[kernel]]
+name = "float_is_distinct_from"
+args = [{ types = ["f32", "f64"] }, { types = ["f32", "f64"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_distinct_from", families = ["float", "float"] }]
+
+# float_is_not_distinct_from: float IS NOT DISTINCT FROM float: a NULL-safe comparison, NULL equal
+# to NULL, by PostgreSQL's total order (NaN above every number), a mixed-width pair at f64.
+[[kernel]]
+name = "float_is_not_distinct_from"
+args = [{ types = ["f32", "f64"] }, { types = ["f32", "f64"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_not_distinct_from", families = ["float", "float"] }]
+
+# text_like: text LIKE pattern: the pattern match (_ one character, % any run); 22025 for a bad
+# escape.
+[[kernel]]
+name = "text_like"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22025"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "like", families = ["text", "text"] }]
+
+# text_ilike: text ILIKE pattern: LIKE under case folding.
+[[kernel]]
+name = "text_ilike"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22025"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "ilike", families = ["text", "text"] }]
+
+# text_regex_match: text ~ pattern: a POSIX regular expression match; 2201B for a bad pattern.
+[[kernel]]
+name = "text_regex_match"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regex_match", families = ["text", "text"] }]
+
+# text_regex_imatch: text ~* pattern: the case-insensitive regular expression match.
+[[kernel]]
+name = "text_regex_imatch"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regex_imatch", families = ["text", "text"] }]
+
+# any_is_null: a IS NULL: whether the value is NULL (a row: every field NULL).
+[[kernel]]
+name = "any_is_null"
+args = [{ polymorphic = "any" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_null", families = ["any"] }]
+
+# any_is_not_null: a IS NOT NULL: whether the value is not NULL (a row: no field NULL).
+[[kernel]]
+name = "any_is_not_null"
+args = [{ polymorphic = "any" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "is_not_null", families = ["any"] }]
+
+# decimal_add: the sum (decimal.md §4); an integer operand promotes to decimal.
+[[kernel]]
+name = "decimal_add"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "add", families = ["decimal", "decimal"] }]
+
+# decimal_sub: the difference (decimal.md §4); an integer operand promotes to decimal.
+[[kernel]]
+name = "decimal_sub"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sub", families = ["decimal", "decimal"] }]
+
+# decimal_mul: the product (decimal.md §4); an integer operand promotes to decimal.
+[[kernel]]
+name = "decimal_mul"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "mul", families = ["decimal", "decimal"] }]
+
+# decimal_div: the quotient; 22012 for a zero divisor (decimal.md §4); an integer operand promotes
+# to decimal.
+[[kernel]]
+name = "decimal_div"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "22012"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "div", families = ["decimal", "decimal"] }]
+
+# decimal_mod: the remainder; 22012 for a zero divisor (decimal.md §4); an integer operand promotes
+# to decimal.
+[[kernel]]
+name = "decimal_mod"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22012"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "mod", families = ["decimal", "decimal"] }]
+
+# decimal_neg: unary minus (decimal.md §4); an integer operand promotes to decimal.
+[[kernel]]
+name = "decimal_neg"
+args = [{ types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "neg", families = ["decimal"] }]
+
+# float_add: the sum at the operands' width, a mixed-width pair at f64 (float.md §5); 22003 on
+# overflow.
+[[kernel]]
+name = "float_add"
+args = [{ types = ["f32", "f64"] }, { types = ["f32", "f64"] }]
+result = { types = ["f32", "f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "add", families = ["float", "float"] }]
+
+# float_sub: the difference at the operands' width, a mixed-width pair at f64 (float.md §5); 22003
+# on overflow.
+[[kernel]]
+name = "float_sub"
+args = [{ types = ["f32", "f64"] }, { types = ["f32", "f64"] }]
+result = { types = ["f32", "f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sub", families = ["float", "float"] }]
+
+# float_mul: the product at the operands' width, a mixed-width pair at f64 (float.md §5); 22003 on
+# overflow.
+[[kernel]]
+name = "float_mul"
+args = [{ types = ["f32", "f64"] }, { types = ["f32", "f64"] }]
+result = { types = ["f32", "f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "mul", families = ["float", "float"] }]
+
+# float_div: the quotient; 22012 for a zero divisor at the operands' width, a mixed-width pair at
+# f64 (float.md §5); 22003 on overflow.
+[[kernel]]
+name = "float_div"
+args = [{ types = ["f32", "f64"] }, { types = ["f32", "f64"] }]
+result = { types = ["f32", "f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "22012"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "div", families = ["float", "float"] }]
+
+# float_mod: the remainder; 22012 for a zero divisor at the operands' width, a mixed-width pair at
+# f64 (float.md §5); 22003 on overflow.
+[[kernel]]
+name = "float_mod"
+args = [{ types = ["f32", "f64"] }, { types = ["f32", "f64"] }]
+result = { types = ["f32", "f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22012"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "mod", families = ["float", "float"] }]
+
+# float_neg: unary minus, an IEEE sign flip at the operand's width.
+[[kernel]]
+name = "float_neg"
+args = [{ types = ["f32", "f64"] }]
+result = { types = ["f32", "f64"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "neg", families = ["float"] }]
+
+# interval_add: interval + interval: the field-wise sum (interval.md §5).
+[[kernel]]
+name = "interval_add"
+args = [{ types = ["interval"] }, { types = ["interval"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "add", families = ["interval", "interval"] }]
+
+# interval_sub: interval - interval: the field-wise difference.
+[[kernel]]
+name = "interval_sub"
+args = [{ types = ["interval"] }, { types = ["interval"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sub", families = ["interval", "interval"] }]
+
+# interval_neg: -interval: each field negated.
+[[kernel]]
+name = "interval_neg"
+args = [{ types = ["interval"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "neg", families = ["interval"] }]
+
+# timestamp_add_interval: timestamp + interval: the calendar shift (months, then days, then
+# microseconds).
+[[kernel]]
+name = "timestamp_add_interval"
+args = [{ types = ["timestamp"] }, { types = ["interval"] }]
+result = { types = ["timestamp"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "add", families = ["timestamp", "interval"] }]
+
+# interval_add_timestamp: interval + timestamp: timestamp + interval, commuted.
+[[kernel]]
+name = "interval_add_timestamp"
+args = [{ types = ["interval"] }, { types = ["timestamp"] }]
+result = { types = ["timestamp"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "add", families = ["interval", "timestamp"] }]
+
+# timestamp_sub_interval: timestamp - interval: the calendar shift by the negated interval.
+[[kernel]]
+name = "timestamp_sub_interval"
+args = [{ types = ["timestamp"] }, { types = ["interval"] }]
+result = { types = ["timestamp"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sub", families = ["timestamp", "interval"] }]
+
+# timestamptz_add_interval: timestamptz + interval: the calendar shift in the session zone.
+[[kernel]]
+name = "timestamptz_add_interval"
+args = [{ types = ["timestamptz"] }, { types = ["interval"] }]
+result = { types = ["timestamptz"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "add", families = ["timestamptz", "interval"] }]
+
+# interval_add_timestamptz: interval + timestamptz: timestamptz + interval, commuted.
+[[kernel]]
+name = "interval_add_timestamptz"
+args = [{ types = ["interval"] }, { types = ["timestamptz"] }]
+result = { types = ["timestamptz"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "add", families = ["interval", "timestamptz"] }]
+
+# timestamptz_sub_interval: timestamptz - interval: the calendar shift by the negated interval in
+# the session zone.
+[[kernel]]
+name = "timestamptz_sub_interval"
+args = [{ types = ["timestamptz"] }, { types = ["interval"] }]
+result = { types = ["timestamptz"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sub", families = ["timestamptz", "interval"] }]
+
+# timestamp_sub: timestamp - timestamp: the difference as days and microseconds.
+[[kernel]]
+name = "timestamp_sub"
+args = [{ types = ["timestamp"] }, { types = ["timestamp"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sub", families = ["timestamp", "timestamp"] }]
+
+# timestamptz_sub: timestamptz - timestamptz: the difference as days and microseconds.
+[[kernel]]
+name = "timestamptz_sub"
+args = [{ types = ["timestamptz"] }, { types = ["timestamptz"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sub", families = ["timestamptz", "timestamptz"] }]
+
+# interval_mul_integer: interval * integer: each field scaled exactly (interval.md §5).
+[[kernel]]
+name = "interval_mul_integer"
+args = [{ types = ["interval"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "mul", families = ["interval", "integer"] }]
+
+# integer_mul_interval: integer * interval: interval * integer, commuted.
+[[kernel]]
+name = "integer_mul_interval"
+args = [{ classes = ["int16", "int32", "int64"] }, { types = ["interval"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "mul", families = ["integer", "interval"] }]
+
+# interval_mul_decimal: interval * decimal: each field scaled exactly, the fractions cascaded down.
+[[kernel]]
+name = "interval_mul_decimal"
+args = [{ types = ["interval"] }, { types = ["decimal"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "mul", families = ["interval", "decimal"] }]
+
+# decimal_mul_interval: decimal * interval: interval * decimal, commuted.
+[[kernel]]
+name = "decimal_mul_interval"
+args = [{ types = ["decimal"] }, { types = ["interval"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "mul", families = ["decimal", "interval"] }]
+
+# interval_div_integer: interval / integer: each field divided exactly, the fractions cascaded down;
+# 22012 for zero.
+[[kernel]]
+name = "interval_div_integer"
+args = [{ types = ["interval"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008", "22012"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "div", families = ["interval", "integer"] }]
+
+# interval_div_decimal: interval / decimal: each field divided exactly; 22012 for zero.
+[[kernel]]
+name = "interval_div_decimal"
+args = [{ types = ["interval"] }, { types = ["decimal"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008", "22012"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "div", families = ["interval", "decimal"] }]
+
+# date_add_integer: date + integer: the date that many days later (date.md §6).
+[[kernel]]
+name = "date_add_integer"
+args = [{ types = ["date"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["date"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "add", families = ["date", "integer"] }]
+
+# integer_add_date: integer + date: date + integer, commuted.
+[[kernel]]
+name = "integer_add_date"
+args = [{ classes = ["int16", "int32", "int64"] }, { types = ["date"] }]
+result = { types = ["date"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "add", families = ["integer", "date"] }]
+
+# date_sub_integer: date - integer: the date that many days earlier.
+[[kernel]]
+name = "date_sub_integer"
+args = [{ types = ["date"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["date"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sub", families = ["date", "integer"] }]
+
+# date_sub: date - date: the days between, as i32.
+[[kernel]]
+name = "date_sub"
+args = [{ types = ["date"] }, { types = ["date"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sub", families = ["date", "date"] }]
+
+# date_add_interval: date + interval: the date at midnight as a timestamp, shifted by the interval.
+[[kernel]]
+name = "date_add_interval"
+args = [{ types = ["date"] }, { types = ["interval"] }]
+result = { types = ["timestamp"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "add", families = ["date", "interval"] }]
+
+# interval_add_date: interval + date: date + interval, commuted.
+[[kernel]]
+name = "interval_add_date"
+args = [{ types = ["interval"] }, { types = ["date"] }]
+result = { types = ["timestamp"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "add", families = ["interval", "date"] }]
+
+# date_sub_interval: date - interval: the date at midnight as a timestamp, shifted back by the
+# interval.
+[[kernel]]
+name = "date_sub_interval"
+args = [{ types = ["date"] }, { types = ["interval"] }]
+result = { types = ["timestamp"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sub", families = ["date", "interval"] }]
+
+# time_sub: time - time: the difference as an interval of microseconds (time.md §6).
+[[kernel]]
+name = "time_sub"
+args = [{ types = ["time"] }, { types = ["time"] }]
+result = { types = ["interval"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sub", families = ["time", "time"] }]
+
+# time_add_interval: time + interval: the time of day shifted by the interval's microseconds,
+# wrapping at midnight.
+[[kernel]]
+name = "time_add_interval"
+args = [{ types = ["time"] }, { types = ["interval"] }]
+result = { types = ["time"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "add", families = ["time", "interval"] }]
+
+# interval_add_time: interval + time: time + interval, commuted.
+[[kernel]]
+name = "interval_add_time"
+args = [{ types = ["interval"] }, { types = ["time"] }]
+result = { types = ["time"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "add", families = ["interval", "time"] }]
+
+# time_sub_interval: time - interval: the time of day shifted back, wrapping at midnight.
+[[kernel]]
+name = "time_sub_interval"
+args = [{ types = ["time"] }, { types = ["interval"] }]
+result = { types = ["time"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "sub", families = ["time", "interval"] }]
+
+# date_add_time: date + time: the timestamp of that date at that time.
+[[kernel]]
+name = "date_add_time"
+args = [{ types = ["date"] }, { types = ["time"] }]
+result = { types = ["timestamp"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "add", families = ["date", "time"] }]
+
+# time_add_date: time + date: date + time, commuted.
+[[kernel]]
+name = "time_add_date"
+args = [{ types = ["time"] }, { types = ["date"] }]
+result = { types = ["timestamp"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "add", families = ["time", "date"] }]
+
+# range_union: range + range: the union; 22000 when it would not be contiguous (range-functions.md
+# §4).
+[[kernel]]
+name = "range_union"
+args = [{ polymorphic = "anyrange" }, { polymorphic = "anyrange" }]
+result = { polymorphic = "anyrange" }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22000"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "range_union", families = ["anyrange", "anyrange"] }]
+
+# range_difference: range - range: the difference; 22000 when it would not be contiguous.
+[[kernel]]
+name = "range_difference"
+args = [{ polymorphic = "anyrange" }, { polymorphic = "anyrange" }]
+result = { polymorphic = "anyrange" }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22000"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "range_difference", families = ["anyrange", "anyrange"] }]
+
+# range_intersect: range * range: the intersection.
+[[kernel]]
+name = "range_intersect"
+args = [{ polymorphic = "anyrange" }, { polymorphic = "anyrange" }]
+result = { polymorphic = "anyrange" }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "range_intersect", families = ["anyrange", "anyrange"] }]
+
+# bytea_concat: bytea || bytea: the bytes appended; a growth kernel (cost.md §8.1).
+[[kernel]]
+name = "bytea_concat"
+args = [{ types = ["bytea"] }, { types = ["bytea"] }]
+result = { types = ["bytea"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "concat", families = ["bytea", "bytea"] }]
+
+# array_cat: array || array: the arrays concatenated, the operands at their common element type
+# (array-functions.md §5); 2202E for mismatched dimensions.
+[[kernel]]
+name = "array_cat"
+args = [{ polymorphic = "anycompatiblearray" }, { polymorphic = "anycompatiblearray" }]
+result = { polymorphic = "anycompatiblearray" }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["2202E"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "concat", families = ["anycompatiblearray", "anycompatiblearray"] }]
+
+# array_append: array || element: the element appended (array-functions.md §5); 22000 for a
+# multidimensional array.
+[[kernel]]
+name = "array_append"
+args = [{ polymorphic = "anycompatiblearray" }, { polymorphic = "anycompatible" }]
+result = { polymorphic = "anycompatiblearray" }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22000"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "concat", families = ["anycompatiblearray", "anycompatible"] }]
+
+# array_prepend: element || array: the element prepended; 22000 for a multidimensional array.
+[[kernel]]
+name = "array_prepend"
+args = [{ polymorphic = "anycompatible" }, { polymorphic = "anycompatiblearray" }]
+result = { polymorphic = "anycompatiblearray" }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22000"]
+cost = "operator_eval"
+result_byte_cost = "scalar_byte"
+host = false
+builtin = [{ name = "concat", families = ["anycompatible", "anycompatiblearray"] }]
+
+# array_contains: array @> array: whether every element of the second is in the first
+# (array-functions.md §10).
+[[kernel]]
+name = "array_contains"
+args = [{ polymorphic = "anyarray" }, { polymorphic = "anyarray" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "contains", families = ["anyarray", "anyarray"] }]
+
+# array_contained_by: array <@ array: whether every element of the first is in the second.
+[[kernel]]
+name = "array_contained_by"
+args = [{ polymorphic = "anyarray" }, { polymorphic = "anyarray" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "contained_by", families = ["anyarray", "anyarray"] }]
+
+# array_overlaps: array && array: whether the arrays share an element.
+[[kernel]]
+name = "array_overlaps"
+args = [{ polymorphic = "anyarray" }, { polymorphic = "anyarray" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "overlaps", families = ["anyarray", "anyarray"] }]
+
+# range_contains: range @> range: whether the first contains the second (range-functions.md §3).
+[[kernel]]
+name = "range_contains"
+args = [{ polymorphic = "anyrange" }, { polymorphic = "anyrange" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "contains", families = ["anyrange", "anyrange"] }]
+
+# range_contains_elem: range @> element: whether the range contains the element.
+[[kernel]]
+name = "range_contains_elem"
+args = [{ polymorphic = "anyrange" }, { polymorphic = "anyelement" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "contains", families = ["anyrange", "anyelement"] }]
+
+# range_contained_by: range <@ range: whether the first is contained by the second.
+[[kernel]]
+name = "range_contained_by"
+args = [{ polymorphic = "anyrange" }, { polymorphic = "anyrange" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "contained_by", families = ["anyrange", "anyrange"] }]
+
+# range_elem_contained_by: element <@ range: whether the element is in the range.
+[[kernel]]
+name = "range_elem_contained_by"
+args = [{ polymorphic = "anyelement" }, { polymorphic = "anyrange" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "contained_by", families = ["anyelement", "anyrange"] }]
+
+# range_overlaps: range && range: whether the ranges share a point.
+[[kernel]]
+name = "range_overlaps"
+args = [{ polymorphic = "anyrange" }, { polymorphic = "anyrange" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "overlaps", families = ["anyrange", "anyrange"] }]
+
+# range_strictly_left: range << range: whether the first lies wholly before the second.
+[[kernel]]
+name = "range_strictly_left"
+args = [{ polymorphic = "anyrange" }, { polymorphic = "anyrange" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "strictly_left", families = ["anyrange", "anyrange"] }]
+
+# range_strictly_right: range >> range: whether the first lies wholly after the second.
+[[kernel]]
+name = "range_strictly_right"
+args = [{ polymorphic = "anyrange" }, { polymorphic = "anyrange" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "strictly_right", families = ["anyrange", "anyrange"] }]
+
+# range_not_extend_right: range &< range: whether the first does not extend to the right of the
+# second.
+[[kernel]]
+name = "range_not_extend_right"
+args = [{ polymorphic = "anyrange" }, { polymorphic = "anyrange" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "not_extend_right", families = ["anyrange", "anyrange"] }]
+
+# range_not_extend_left: range &> range: whether the first does not extend to the left of the
+# second.
+[[kernel]]
+name = "range_not_extend_left"
+args = [{ polymorphic = "anyrange" }, { polymorphic = "anyrange" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "not_extend_left", families = ["anyrange", "anyrange"] }]
+
+# range_adjacent: range -|- range: whether the ranges are adjacent.
+[[kernel]]
+name = "range_adjacent"
+args = [{ polymorphic = "anyrange" }, { polymorphic = "anyrange" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+host = false
+builtin = [{ name = "adjacent", families = ["anyrange", "anyrange"] }]
 
 # --- type codecs -----------------------------------------------------------------------------
 # A CODEC is the engine kernel that supplies a scalar type's text input and output — PostgreSQL's

@@ -562,7 +562,7 @@ def main
   pairs = check_derived_comparison(compare, scalars, casts)
   sets = check_unknown_rule(operators, scalars, coercions)
 
-  puts "OK: #{operators.length} operators, #{aggregates.length} aggregates, #{set_returning.length} set-returning, #{windows.length} window, #{coercions.length} argument coercions, #{kernels.length} engine kernels, #{codecs.length} type codecs, #{hooks.length} resolver hooks, #{row_kernels} function rows implemented by kernels, #{pairs} type pairs and #{sets} unknown-argument candidate sets cross-checked — catalog coherent"
+  puts "OK: #{operators.length} operators, #{aggregates.length} aggregates, #{set_returning.length} set-returning, #{windows.length} window, #{coercions.length} argument coercions, #{kernels.length} engine kernels, #{codecs.length} type codecs, #{hooks.length} resolver hooks, #{row_kernels} catalog rows implemented by kernels, #{pairs} type pairs and #{sets} unknown-argument candidate sets cross-checked — catalog coherent"
 end
 
 # The literal sources of the [[arg_coercion]] table and the family each belongs to (its default
@@ -988,10 +988,16 @@ def class_range(cls)
   [-(2**(bits - 1)), (2**(bits - 1)) - 1]
 end
 
+# PostgreSQL's polymorphic pseudo-types as a catalog row's family and a kernel's polymorphic slot name
+# them (a host signature's polymorphic slots, extensibility.md §4.2.6).
+POLYMORPHIC = %w[any anyelement anyarray anycompatible anycompatiblearray anyrange anyenum].freeze
+
 # Whether built-in type `ty` meets kernel slot `slot`: one of its listed types, or a type of one of
 # its classes whose scalars.toml range is the class's whole range (a type with a value invariant —
-# date, the timestamps — is not).
+# date, the timestamps — is not). A polymorphic pseudo-type (a polymorphic row's family) meets only
+# the polymorphic slot of its own name, and that slot nothing else.
 def slot_admits?(slot, ty, scalar_by_id, class_by_id)
+  return slot["polymorphic"] == ty if slot.key?("polymorphic") || POLYMORPHIC.include?(ty)
   return slot["types"].include?(ty) if slot.key?("types")
 
   t = scalar_by_id.fetch(ty)
@@ -1004,7 +1010,12 @@ end
 
 def check_kernel_slot(id, what, slot, scalar_ids, class_by_id)
   fail!("kernel #{id}: #{what} must be a table") unless slot.is_a?(Hash)
-  fail!("kernel #{id}: #{what} needs exactly one of classes / types") unless slot.keys.length == 1 && (slot.key?("classes") || slot.key?("types"))
+  ok = slot.keys.length == 1 && (slot.key?("classes") || slot.key?("types") || slot.key?("polymorphic"))
+  fail!("kernel #{id}: #{what} needs exactly one of classes / types / polymorphic") unless ok
+  if slot.key?("polymorphic")
+    fail!("kernel #{id}: #{what} names unknown pseudo-type #{slot['polymorphic'].inspect} (#{POLYMORPHIC.join(', ')})") unless POLYMORPHIC.include?(slot["polymorphic"])
+    return
+  end
   list = slot.values.first
   fail!("kernel #{id}: #{what} lists nothing") unless list.is_a?(Array) && !list.empty? && list.uniq.length == list.length
   if slot.key?("classes")
@@ -1083,15 +1094,23 @@ def family_members(scalar_by_id)
   scalar_by_id.values.group_by { |t| t["family"] }.transform_values { |ts| ts.map { |t| t["id"] } }
 end
 
-# The argument type tuples a `builtin` entry names: its args, or every tuple of its families'
-# member types.
-def builtin_tuples(b, scalar_by_id)
+# The argument type tuples a `builtin` entry names on row `row`: its args, or every tuple of its
+# families' member types — on a row whose operands promote to a common type before it runs
+# (promoting?), only each member type with itself, the tuples its kernel runs at; a polymorphic
+# family stands for itself.
+def builtin_tuples(b, scalar_by_id, row)
   return [b["args"]] if b.key?("args")
 
   members = family_members(scalar_by_id)
-  lists = b["families"].map { |f| members.fetch(f, []) }
+  lists = b["families"].map { |f| POLYMORPHIC.include?(f) ? [f] : members.fetch(f, []) }
+  return lists[0].map { |t| [t] * lists.length } if promoting?(row)
+
   lists.empty? ? [[]] : lists[0].product(*lists[1..])
 end
+
+# Whether a catalog row's operands promote to one common type before its kernel runs
+# (arg_resolution = "promote" over one family, ../types/compare.toml).
+def promoting?(row) = row["arg_resolution"] == "promote" && row["arg_families"].uniq.length == 1
 
 # The catalog row a `builtin` entry names: by exact argument types ({ name, args }: the one row of
 # that name and arity whose families admit them) or as a whole row ({ name, families }).
@@ -1104,7 +1123,7 @@ def builtin_row(k, b, operators, scalar_by_id)
   fail!("kernel #{id}: builtin #{sig}: arity #{list.length} != the kernel's #{k['args'].length}") unless list.length == k["args"].length
   if b.key?("families")
     members = family_members(scalar_by_id)
-    list.each { |f| fail!("kernel #{id}: builtin #{sig}: #{f.inspect} is no scalars.toml family") unless members.key?(f) }
+    list.each { |f| fail!("kernel #{id}: builtin #{sig}: #{f.inspect} is no scalars.toml family") unless members.key?(f) || POLYMORPHIC.include?(f) }
     rows = operators.select { |o| o["name"] == b["name"] && o["arg_families"] == list }
     fail!("kernel #{id}: builtin #{sig}: no catalog row of that name has those families") if rows.empty?
     return [rows.first, sig]
@@ -1125,13 +1144,16 @@ end
 def check_kernel_builtin(k, b, operators, scalar_by_id, class_by_id)
   id = k["name"]
   row, sig = builtin_row(k, b, operators, scalar_by_id)
-  builtin_tuples(b, scalar_by_id).each do |args|
+  if b.key?("args") && promoting?(row) && b["args"].uniq.length != 1
+    fail!("kernel #{id}: builtin #{sig}: the row's operands promote to one type, so it never runs at a mixed tuple")
+  end
+  builtin_tuples(b, scalar_by_id, row).each do |args|
     result = row["result"]
     if result == "promoted"
       fail!("kernel #{id}: builtin #{sig}: a promoted result needs one argument type") unless args.uniq.length == 1
       result = args.first
     end
-    fail!("kernel #{id}: builtin #{sig}: result #{result.inspect} is not a scalar id") unless scalar_by_id.key?(result)
+    fail!("kernel #{id}: builtin #{sig}: result #{result.inspect} is not a scalar id") unless scalar_by_id.key?(result) || POLYMORPHIC.include?(result)
     args.each_with_index do |t, i|
       fail!("kernel #{id}: builtin #{sig}: argument #{i + 1} (#{t}) does not meet the kernel's contract") unless slot_admits?(k["args"][i], t, scalar_by_id, class_by_id)
     end
@@ -1152,9 +1174,10 @@ def check_kernel_builtin(k, b, operators, scalar_by_id, class_by_id)
   fail!("kernel #{id}: builtin #{sig}: the catalog row's cost #{row['cost'].inspect} differs from the kernel's #{k['cost']}")
 end
 
-# (28) the row kernels (builtin-registration.md §7 step 6c item 1 (a)): every catalog scalar
-# function row no resolver hook types has each of its argument type tuples implemented by exactly one
-# kernel's `builtin` entry. Returns the number of rows covered.
+# (28) the row kernels (builtin-registration.md §7 step 6c item 1 (a), (b)): every catalog operator
+# row, and every scalar function row no resolver hook types, has each of its argument type tuples
+# (builtin_tuples: the promoted ones for a promoting row, the families themselves for a polymorphic
+# one) implemented by exactly one kernel's `builtin` entry. Returns the number of rows covered.
 def check_row_kernels(operators, scalars, kernels, hooks, ranges)
   scalar_by_id = scalars.to_h { |t| [t["id"], t] }
   hooked = hooks.select { |h| h["call"] == "scalar" }.flat_map { |h| h["functions"] }.to_set
@@ -1165,19 +1188,22 @@ def check_row_kernels(operators, scalars, kernels, hooks, ranges)
   kernels.each do |k|
     k["builtin"].each do |b|
       row, = builtin_row(k, b, operators, scalar_by_id)
-      builtin_tuples(b, scalar_by_id).each { |args| covered[[row.object_id, args]] << k["name"] }
+      builtin_tuples(b, scalar_by_id, row).each { |args| covered[[row.object_id, args]] << k["name"] }
     end
   end
-  rows = operators.select { |o| o["kind"] == "function" && !hooked.include?(o["name"]) }
+  rows = operators.select { |o| o["kind"] != "function" || !hooked.include?(o["name"]) }
   rows.each do |o|
+    what = o["kind"] == "function" ? "function" : "operator"
     sig = "#{o['name']}(#{o['arg_families'].join(', ')})"
     o["arg_families"].each do |f|
-      fail!("catalog.toml: function #{sig}: family #{f} has no member types to implement") if family_members(scalar_by_id).fetch(f, []).empty?
+      next if POLYMORPHIC.include?(f)
+
+      fail!("catalog.toml: #{what} #{sig}: family #{f} has no member types to implement") if family_members(scalar_by_id).fetch(f, []).empty?
     end
-    builtin_tuples({ "families" => o["arg_families"] }, scalar_by_id).each do |args|
+    builtin_tuples({ "families" => o["arg_families"] }, scalar_by_id, o).each do |args|
       ks = covered[[o.object_id, args]]
-      fail!("catalog.toml: function #{sig} has no kernel at (#{args.join(', ')}) (kernels.toml builtin)") if ks.empty?
-      fail!("catalog.toml: function #{sig} has more than one kernel at (#{args.join(', ')}): #{ks.join(', ')}") if ks.length > 1
+      fail!("catalog.toml: #{what} #{sig} has no kernel at (#{args.join(', ')}) (kernels.toml builtin)") if ks.empty?
+      fail!("catalog.toml: #{what} #{sig} has more than one kernel at (#{args.join(', ')}): #{ks.join(', ')}") if ks.length > 1
     end
   end
   rows.length

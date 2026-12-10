@@ -2559,30 +2559,33 @@ func collateNode(s *scope, collation string, inner *rExpr, ty resolvedType) (*rE
 }
 
 // negNode is unary minus over its resolved operand: numeric (integer / decimal / float, keeping the
-// width), interval (interval.md §5), or NULL (`-NULL = NULL`); anything else is 42804.
+// width), interval (interval.md §5), or NULL (`-NULL = NULL`, as an i64); anything else is 42804.
+// The node is the neg row's kernel at the operand's type (builtin-registration.md §7 step 6c item
+// 1 (b)), from the process-wide reserved tier every registry shares.
 func negNode(rop *rExpr, ty resolvedType) (*rExpr, resolvedType, error) {
+	var st scalarType
 	switch ty.kind {
 	case rtInt:
-		return &rExpr{kind: reNeg, operand: rop, result: ty.intTy},
-			resolvedType{kind: rtInt, intTy: ty.intTy}, nil
+		st = ty.intTy
 	case rtDecimal:
-		return &rExpr{kind: reNeg, operand: rop, result: scalarDecimal},
-			resolvedType{kind: rtDecimal}, nil
+		st = scalarDecimal
 	case rtNull:
-		return &rExpr{kind: reNeg, operand: rop, result: scalarInt64}, // -NULL = NULL
-			resolvedType{kind: rtInt, intTy: scalarInt64}, nil
+		st = scalarInt64
 	case rtInterval:
-		return &rExpr{kind: reNeg, operand: rop, result: scalarInterval}, // -interval (interval.md §5)
-			resolvedType{kind: rtInterval}, nil
+		st = scalarInterval
 	case rtFloat32:
-		return &rExpr{kind: reNeg, operand: rop, result: scalarFloat32}, // -f32 (IEEE sign flip)
-			resolvedType{kind: rtFloat32}, nil
+		st = scalarFloat32 // an IEEE sign flip at f32
 	case rtFloat64:
-		return &rExpr{kind: reNeg, operand: rop, result: scalarFloat64},
-			resolvedType{kind: rtFloat64}, nil
+		st = scalarFloat64
 	default: // rtBool, rtText, ...
 		return nil, resolvedType{}, typeError("unary minus requires a numeric operand")
 	}
+	rty := resolvedTypeOf(st)
+	rk := builtinTier().operatorKernel("neg", 1, rty, resolvedType{}, st)
+	if rk == nil {
+		panic("BUG: no neg row at " + rtName(rty))
+	}
+	return mustBindOperator(rk, rop, nil, st, scalarNone), rty, nil
 }
 
 // locateNodeError decides the position of an error leaving node e's resolution
@@ -4212,13 +4215,17 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if err := requireBool(ty, "NOT requires a boolean operand"); err != nil {
 			return nil, resolvedType{}, positionError(err, exprLocation(e.Unary.Operand))
 		}
-		return &rExpr{kind: reNot, operand: rop}, resolvedType{kind: rtBool}, nil
+		return notNode(s, rop), resolvedType{kind: rtBool}, nil
 	case exprIsNull:
 		rop, _, err := resolve(s, e.IsNullOf.Operand, nil, ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		return &rExpr{kind: reIsNull, operand: rop, negated: e.IsNullOf.Negated},
+		name := "is_null"
+		if e.IsNullOf.Negated {
+			name = "is_not_null"
+		}
+		return mustBindOperator(reservedOf(s).polyKernel(name, "any"), rop, nil, scalarNone, scalarNone),
 			resolvedType{kind: rtBool}, nil
 	case exprIsJson:
 		// The operand must be a character string / json / jsonb (else 42804); a bare string literal
@@ -4283,6 +4290,15 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		}
 		rl, rr = widenMixedFloatPair(rl, lt, rr, rt)
 		rl, rr = promoteBpcharText(rl, lt, rr, rt)
+		name := "is_distinct_from"
+		if e.IsDistinct.Negated {
+			name = "is_not_distinct_from"
+		}
+		ca, cb := comparisonOperands(lt, rt)
+		if rk := reservedOf(s).operatorKernel(name, 2, ca, cb, scalarNone); rk != nil {
+			return mustBindOperator(rk, rl, rr, scalarNone, scalarNone), resolvedType{kind: rtBool}, nil
+		}
+		// A type no catalog comparison row names compares by its own order (D8).
 		return &rExpr{kind: reDistinct, lhs: rl, rhs: rr, negated: e.IsDistinct.Negated},
 			resolvedType{kind: rtBool}, nil
 	case exprIn:
@@ -4340,7 +4356,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			folded = &rExpr{kind: reInList, sargs: operands}
 		}
 		if e.In.Negated {
-			folded = &rExpr{kind: reNot, operand: folded}
+			folded = notNode(s, folded)
 		}
 		return folded, resolvedType{kind: rtBool}, nil
 	case exprBetween:
@@ -5655,7 +5671,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 		// exist"); the numeric/temporal arithmetic below never sees a range. `/` and `%` have no range
 		// meaning and fall straight through.
 		if (b.Op == opAdd || b.Op == opSub || b.Op == opMul) && (lt.kind == rtRange || rt.kind == rtRange) {
-			return resolveRangeSetOp(b.Op, rl, lt, rr, rt)
+			return resolveRangeSetOp(s, b.Op, rl, lt, rr, rt)
 		}
 		// Date arithmetic (spec/design/date.md §6): date ± int → date, date − date → i32 (days
 		// between), date ± interval → timestamp. Checked BEFORE the interval/timestamp rules below:
@@ -5670,19 +5686,19 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 			if terr != nil {
 				return nil, resolvedType{}, terr
 			}
-			return &rExpr{kind: reArith, op: b.Op, lhs: rl, rhs: rr, result: st}, resolvedTypeOf(st), nil
+			return arithNode(s, b.Op, rl, rr, lt, rt, st), resolvedTypeOf(st), nil
 		}
 		if lt.kind == rtDate || rt.kind == rtDate {
 			st, derr := dateArithResult(b.Op, lt.kind, rt.kind)
 			if derr != nil {
 				return nil, resolvedType{}, derr
 			}
-			return &rExpr{kind: reArith, op: b.Op, lhs: rl, rhs: rr, result: st}, resolvedTypeOf(st), nil
+			return arithNode(s, b.Op, rl, rr, lt, rt, st), resolvedTypeOf(st), nil
 		}
 		// interval ×÷ number → interval (the exact cascade; spec/design/interval.md §5). Checked
 		// before the ±-only temporal rule below.
 		if st, isScale := intervalScaleResult(b.Op, lt.kind, rt.kind); isScale {
-			return &rExpr{kind: reArith, op: b.Op, lhs: rl, rhs: rr, result: st}, resolvedTypeOf(st), nil
+			return arithNode(s, b.Op, rl, rr, lt, rt, st), resolvedTypeOf(st), nil
 		}
 		// Temporal arithmetic (spec/design/interval.md §5): interval ± interval, timestamp[tz] ±
 		// interval, interval + timestamp[tz], and timestamp[tz] − timestamp[tz] → interval. The
@@ -5698,7 +5714,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 			if st == scalarTimestamptz && !zonelessIntervalShift(rl, rr) {
 				params.nonimmutable = true
 			}
-			return &rExpr{kind: reArith, op: b.Op, lhs: rl, rhs: rr, result: st}, resolvedTypeOf(st), nil
+			return arithNode(s, b.Op, rl, rr, lt, rt, st), resolvedTypeOf(st), nil
 		}
 		// Float arithmetic (spec/design/float.md §5): float ⊕ float → float, mixed widths promote
 		// to f64. Float is a STRICT island — float ⊕ int/decimal is a 42804 (no cross-family
@@ -5722,7 +5738,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 			if st == scalarFloat64 {
 				rl, rr = widenFloatToF64(rl, lt), widenFloatToF64(rr, rt)
 			}
-			return &rExpr{kind: reArith, op: b.Op, lhs: rl, rhs: rr, result: st}, resolvedTypeOf(st), nil
+			return arithNode(s, b.Op, rl, rr, resolvedTypeOf(st), resolvedTypeOf(st), st), resolvedTypeOf(st), nil
 		}
 		if err := requireNumericOperand(lt); err != nil {
 			return nil, resolvedType{}, err
@@ -5731,12 +5747,12 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 			return nil, resolvedType{}, err
 		}
 		if lt.kind == rtDecimal || rt.kind == rtDecimal {
-			return &rExpr{kind: reArith, op: b.Op, lhs: rl, rhs: rr, result: scalarDecimal},
-				resolvedType{kind: rtDecimal}, nil
+			dec := resolvedType{kind: rtDecimal}
+			return arithNode(s, b.Op, rl, rr, dec, dec, scalarDecimal), dec, nil
 		}
 		result := promote(lt, rt)
-		return &rExpr{kind: reArith, op: b.Op, lhs: rl, rhs: rr, result: result},
-			resolvedType{kind: rtInt, intTy: result}, nil
+		rty := resolvedType{kind: rtInt, intTy: result}
+		return arithNode(s, b.Op, rl, rr, rty, rty, result), rty, nil
 	case opEq, opNe, opLt, opGt, opLe, opGe:
 		// Comparison is overloaded across families: integer×integer or text×text. Resolve
 		// the operands (a literal adapts to its sibling; text literals stay text), then
@@ -5798,8 +5814,17 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 				return nil, resolvedType{}, err
 			}
 		}
-		return &rExpr{kind: reCompare, op: b.Op, lhs: rl, rhs: rr, collation: coll},
-			resolvedType{kind: rtBool}, nil
+		// A comparison row's kernel (builtin-registration.md §7 step 6c item 1 (b)); a type no catalog
+		// comparison row names compares by its own order (D8).
+		var node *rExpr
+		ca, cb := comparisonOperands(lt, rt)
+		if rk := reservedOf(s).binaryOpKernel(b.Op, ca, cb, scalarNone); rk != nil {
+			node = mustBindOperator(rk, rl, rr, scalarNone, scalarNone)
+		} else {
+			node = &rExpr{kind: reCompare, op: b.Op, lhs: rl, rhs: rr}
+		}
+		node.collation = coll
+		return node, resolvedType{kind: rtBool}, nil
 	case opConcat:
 		return resolveConcat(s, b.Lhs, b.Rhs, ag, params)
 	// The containment/overlap operators (@>/<@/&&, shared by arrays and ranges) and the five
@@ -5876,11 +5901,11 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 		if err := requireBool(rt, "AND/OR requires boolean operands"); err != nil {
 			return nil, resolvedType{}, positionError(err, exprLocation(b.Rhs))
 		}
-		kind := reAnd
+		name := "and"
 		if b.Op == opOr {
-			kind = reOr
+			name = "or"
 		}
-		return &rExpr{kind: kind, lhs: rl, rhs: rr}, resolvedType{kind: rtBool}, nil
+		return mustBindOperator(reservedOf(s).soleKernel(name), rl, rr, scalarNone, scalarNone), resolvedType{kind: rtBool}, nil
 	}
 }
 
@@ -6409,8 +6434,14 @@ func resolveLike(s *scope, like *likeExpr, ag *aggCtx, params *paramTypes) (*rEx
 	if err := requireTextOrNull(rt); err != nil {
 		return nil, resolvedType{}, err
 	}
-	return &rExpr{kind: reLike, lhs: rl, rhs: rr, negated: like.Negated, insensitive: like.Insensitive},
-		resolvedType{kind: rtBool}, nil
+	// The row's kernel (builtin-registration.md §7 step 6c item 1 (b)); NOT LIKE negates its node.
+	name := "like"
+	if like.Insensitive {
+		name = "ilike"
+	}
+	node := mustBindOperator(reservedOf(s).soleKernel(name), rl, rr, scalarNone, scalarNone)
+	node.negated = like.Negated
+	return node, resolvedType{kind: rtBool}, nil
 }
 
 // resolveRegex resolves `lhs ~ rhs` and its forms, SIMILAR TO's included (grammar.md §22b, §22c).
@@ -6448,22 +6479,46 @@ func resolveRegex(s *scope, rx *regexExpr, ag *aggCtx, params *paramTypes) (*rEx
 			rr = &rExpr{kind: reConstText, cText: translated}
 		}
 	}
-	// Precompile a CONSTANT pattern ONCE (regex.md §5); a non-constant pattern compiles per row at
-	// eval. For ~* the constant is case-folded before compiling (the ILIKE mechanism). A malformed
-	// pattern surfaces 2201B (and an oversized one 54001) here, at resolve, for the constant case.
+	// `~` and `~*` are catalog rows, bound through their kernels (builtin-registration.md §7 step 6c
+	// item 1 (b)); SIMILAR TO, which has no row of its own, builds the same node over its translated
+	// pattern. `!~` / NOT SIMILAR TO negate the node.
+	var node *rExpr
+	if rx.Similar {
+		node, err = regexMatchNode(s, rl, rr, rx.Insensitive, true, params)
+	} else {
+		name := "regex_match"
+		if rx.Insensitive {
+			name = "regex_imatch"
+		}
+		node, err = bindOperator(reservedOf(s).soleKernel(name), rl, rr, scalarNone, scalarNone, s, params)
+	}
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	node.negated = rx.Negated
+	return node, resolvedType{kind: rtBool}, nil
+}
+
+// regexMatchNode is the node of a regular-expression match of rl against pattern rr (`~`, `~*`,
+// SIMILAR TO over its translated pattern). A CONSTANT pattern is precompiled ONCE (regex.md §5); a
+// non-constant pattern compiles per row at eval. For ~* the constant is case-folded before compiling
+// (the ILIKE mechanism). A malformed pattern surfaces 2201B (and an oversized one 54001) here, at
+// resolve, for the constant case.
+func regexMatchNode(s *scope, rl, rr *rExpr, insensitive, similar bool, params *paramTypes) (*rExpr, error) {
 	var prog *regexProgram
 	if rr.kind == reConstText {
 		pat := rr.cText
-		if rx.Insensitive {
+		if insensitive {
 			pat = foldRegexPattern(pat, s.catalog.session.env.propertyTable())
 		}
-		if rx.Similar {
+		var err error
+		if similar {
 			prog, err = compileSimilar(pat)
 		} else {
 			prog, err = compileRegex(pat)
 		}
 		if err != nil {
-			return nil, resolvedType{}, err
+			return nil, err
 		}
 	}
 	// A precompiled (constant-pattern) program carries the one-shot rxCompileCharged cost flag
@@ -6472,6 +6527,48 @@ func resolveRegex(s *scope, rx *regexExpr, ag *aggCtx, params *paramTypes) (*rEx
 		params.uncacheable = true
 		params.attemptUnsafe = true
 	}
-	return &rExpr{kind: reRegex, lhs: rl, rhs: rr, negated: rx.Negated, insensitive: rx.Insensitive, rxSimilar: rx.Similar, rxProgram: prog},
-		resolvedType{kind: rtBool}, nil
+	return &rExpr{kind: reRegex, lhs: rl, rhs: rr, insensitive: insensitive, rxSimilar: similar, rxProgram: prog}, nil
+}
+
+// arithNode is the node of arithmetic operator op over rl and rr: its catalog row's kernel at a and
+// b, the types the row runs at (a promoting row's operands promoted; a bare NULL takes the row its
+// sibling and the result st select), computing at st (builtin-registration.md §7 step 6c item 1
+// (b)). The resolver admits only operand types a row covers.
+func arithNode(s *scope, op binaryOp, rl, rr *rExpr, a, b resolvedType, st scalarType) *rExpr {
+	rk := reservedOf(s).binaryOpKernel(op, a, b, st)
+	if rk == nil {
+		panic("BUG: no " + op.catalogName() + " row at " + rtName(a) + ", " + rtName(b))
+	}
+	return mustBindOperator(rk, rl, rr, st, scalarNone)
+}
+
+// comparisonOperands is a comparable operand pair's types as a comparison row runs at them — two
+// integers at the wider, an integer beside a decimal at decimal, a mixed-width float pair at f64,
+// bpchar beside text at text. A pair no catalog comparison row names (date, time, enum, jsonb,
+// arrays, composites, ranges, host types, bpchar, two bare NULLs) finds no kernel at them and
+// compares by its type's own order (D8).
+func comparisonOperands(lt, rt resolvedType) (resolvedType, resolvedType) {
+	a, b := lt, rt
+	switch {
+	case a.kind == rtInt && b.kind == rtInt:
+		a = resolvedTypeOf(promote(a, b))
+		b = a
+	case a.kind == rtInt && b.kind == rtDecimal:
+		a = b
+	case a.kind == rtDecimal && b.kind == rtInt:
+		b = a
+	case isFloatKind(a.kind) && isFloatKind(b.kind) && a.kind != b.kind:
+		a = resolvedType{kind: rtFloat64}
+		b = a
+	case a.kind == rtBpchar && b.kind == rtText:
+		a = b
+	case a.kind == rtText && b.kind == rtBpchar:
+		b = a
+	}
+	return a, b
+}
+
+// notNode is NOT over a resolved boolean operand: the not row's kernel.
+func notNode(s *scope, operand *rExpr) *rExpr {
+	return mustBindOperator(reservedOf(s).soleKernel("not"), operand, nil, scalarNone, scalarNone)
 }

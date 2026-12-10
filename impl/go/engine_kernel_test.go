@@ -452,3 +452,55 @@ func TestRegisterCastErrors(t *testing.T) {
 		t.Fatalf("builder has %d function entries, want 2", n)
 	}
 }
+
+// Every catalog operator row names its kernels (builtin-registration.md §7 step 6c item 1 (b)): a
+// polymorphic row one whole-row kernel, a concrete row a kernel at each type tuple it runs at (the
+// index is built with the tier, which panics on a gap); and the lookup a resolver uses picks the
+// row a bare NULL operand's sibling and the call's result select.
+func TestOperatorRowKernels(t *testing.T) {
+	t.Parallel()
+	tier := builtinTier()
+	for _, o := range tier.operators {
+		if o.Kind == "function" {
+			continue
+		}
+		if len(o.kernels) == 0 {
+			t.Errorf("operator %s(%v) has no kernel", o.Name, o.ArgFamilies)
+		}
+		if isPolymorphicRow(o) && (len(o.kernels) != 1 || !o.kernels[0].whole) {
+			t.Errorf("polymorphic operator %s(%v): want one whole-row kernel", o.Name, o.ArgFamilies)
+		}
+	}
+	null := resolvedType{kind: rtNull}
+	rt := resolvedTypeOf
+	cases := []struct {
+		name   string
+		arity  int
+		a, b   resolvedType
+		result scalarType
+		want   string
+	}{
+		{"add", 2, rt(scalarInt32), rt(scalarInt32), scalarNone, "int32_add"},
+		{"add", 2, rt(scalarFloat32), rt(scalarFloat32), scalarNone, "float_add"},
+		{"neg", 1, rt(scalarInt64), resolvedType{}, scalarNone, "int64_neg"},
+		{"eq", 2, rt(scalarInt16), null, scalarNone, "integer_eq"},
+		{"eq", 2, uuidRT, uuidRT, scalarNone, "uuid_eq"},
+		{"sub", 2, rt(scalarTime), null, scalarInterval, "time_sub"},
+		{"add", 2, null, rt(scalarTime), scalarTime, "interval_add_time"},
+		{"add", 2, rt(scalarInterval), null, scalarInterval, "interval_add"},
+		{"mul", 2, rt(scalarInterval), null, scalarInterval, "interval_mul_integer"},
+		{"sub", 2, rt(scalarTimestamp), null, scalarInterval, "timestamp_sub"},
+		{"eq", 2, null, null, scalarNone, ""},
+		{"eq", 2, rt(scalarDate), rt(scalarDate), scalarNone, ""},
+		{"add", 2, rt(scalarInt16), rt(scalarInt64), scalarNone, ""}, // a promoting row runs at one type
+	}
+	for _, c := range cases {
+		got := ""
+		if rk := tier.operatorKernel(c.name, c.arity, c.a, c.b, c.result); rk != nil {
+			got = rk.kernel.name
+		}
+		if got != c.want {
+			t.Errorf("operatorKernel(%s, %s, %s): %q, want %q", c.name, rtName(c.a), rtName(c.b), got, c.want)
+		}
+	}
+}

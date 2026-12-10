@@ -92,6 +92,24 @@ func BenchmarkExecBuiltinFilter(b *testing.B) {
 	benchBuiltinQuery(b, 2000, "SELECT count(*) FROM t WHERE abs(x - 5000) < 3000 AND lower(s) LIKE 'row 1%'")
 }
 
+// planOperatorsSQL is dense in operator calls — arithmetic per family, comparisons, the connectives,
+// null tests, LIKE and the regular-expression match, `||` and IS DISTINCT FROM — so planning it is
+// dominated by operator resolution (builtin-registration.md §7 step 6c item 1 (b): each binds its
+// catalog row's kernel).
+const planOperatorsSQL = `SELECT x + 1, x - id, x * 2, x / 3, x % 4, -x, d + 1, d - d, d * 2, d / 3, -d,
+	f + 1, f * f, -f, f / 2, ts + interval '1 day', ts - ts, ts - interval '1 hour', interval '1 day' * 2,
+	x = 1, x <> id, x < 5, x >= id, s = 'a', s < 'b', s <> s, d >= 1, d < x, f > 0, f <= f, ts < ts,
+	x IS NULL, s IS NOT NULL, x IS DISTINCT FROM id, s LIKE 'a%', s ILIKE 'R%', s ~ 'r', NOT (x > 1),
+	(x > 1 AND id < 5) OR s = 'x', s || 'a', s || s, x IN (1, 2, 3), x BETWEEN 1 AND 10
+FROM t WHERE id = 1 AND x > 0 AND s <> 'q'`
+
+func BenchmarkPlanOperators(b *testing.B) { benchBuiltinQuery(b, 1, planOperatorsSQL) }
+
+func BenchmarkExecOperatorFilter(b *testing.B) {
+	benchBuiltinQuery(b, 2000, "SELECT count(*) FROM t WHERE x + id * 2 > 100 AND d - 1 < 500 AND f * 2 <> 3 "+
+		"AND s <> 'q' AND ts > timestamp '2024-01-02' AND NOT (x IS NULL)")
+}
+
 // planHookCallsSQL calls the names a resolver hook owns (builtin-registration.md §7 step 6b): the
 // regex, array, range, JSON, jsonpath, make_* and datetime functions and the integer helpers, so
 // planning it is dominated by the hooks' resolution.

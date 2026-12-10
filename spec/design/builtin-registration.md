@@ -17,7 +17,8 @@
 > 10) and built (2026-12-10); step 6b (every dedicated resolver's names registered with a
 > provisional resolver hook, no format change) is built (2026-12-10), the hooks retiring in 6c (§8
 > item 11); step 6c is planned (§7), and its item 1 (a) (the scalar function rows name engine
-> kernels, no format change) is built (2026-12-10).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> kernels, no format change) is built (2026-12-10), and item 1 (b) (the operator rows name engine
+> kernels, no format change) is built in Go (2026-12-10; Rust and TypeScript following).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1617,7 +1618,24 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         unoffered kernel is `0A000` from `NewEngineKernelFunction`, `NewEngineKernelCast` and
         `CREATE FUNCTION … LANGUAGE internal`, and `EngineKernels` lists only offered kernels. No
         corpus entry moved; the plan benchmark moved within noise (about +1.5%, one allocation per
-        statement). (b) and (c) are not built.
+        statement).
+        *(b) built in Go (2026-12-10; Rust and TypeScript following).* 151 new kernels name the arms
+        of the 158 operator rows (the integer arithmetic and text `||` kernels already named theirs):
+        the connectives, the comparisons per family, `LIKE` / `ILIKE` and the regular-expression
+        matches, the null tests, arithmetic per family and each mixed temporal pair, `||` and the
+        array and range containment, positional and set operators. A promoting row (`arg_resolution
+        = "promote"`) runs its kernel only at each type with itself, its operands promoted first, so
+        check 28 counts those tuples; a polymorphic row's kernel takes **polymorphic slots** (`{
+        polymorphic = "anyarray" }`, the pseudo-types a host signature spells, §3.1 item 2), which no
+        registration's type meets. Each core binds an operator's node through its row's kernel at the
+        types the row runs at (a bare `NULL` operand taking the row its sibling and the result
+        select); a comparison or `IS [NOT] DISTINCT FROM` over a type no row names (`date`, `time`, an
+        enum, `jsonb`, an array, a composite, a range, a host type, `bpchar`) keeps comparing by the
+        type's order (D8), and PostgreSQL's `anynonarray || text` forms and `SIMILAR TO`, which have
+        no row, build their nodes directly. The negated forms with no row of their own (`NOT LIKE`,
+        `!~`) negate the bound node. No corpus entry moved; the operator-dense plan benchmark
+        (about fifty operators) is about 3–4% slower, roughly 120 ns an operator for the kernel lookup
+        and the binder call, with no added allocation; execution is unchanged. (c) is not built.
      2. **The registry at catalog scale.** The host registry's functions, operators and aggregates
         are indexed by name and symbol (today a lookup scans every registration), and the reserved
         tier's registrations become registry entries built once per process and shared by every

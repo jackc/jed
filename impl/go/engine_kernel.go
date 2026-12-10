@@ -103,8 +103,11 @@ func (s engineKernelSlot) describe() string {
 }
 
 // admits reports whether signature type t meets the slot: a host type of one of its classes, or one
-// of its built-in types.
+// of its built-in types. A polymorphic slot admits no signature type (its kernel is not offered).
 func (s engineKernelSlot) admits(t hostSigType) bool {
+	if s.polymorphic != "" {
+		return false
+	}
 	if t.isHost() {
 		for _, c := range s.classes {
 			if t.host.class() == c {
@@ -155,6 +158,27 @@ type kernelCall struct {
 	// resolve (a regular expression compiled once); nil off a catalog row's call.
 	s      *scope
 	params *paramTypes
+	// ops holds an operator row's operands when args is nil, so binding an operator allocates no
+	// argument list (arg reads either).
+	ops [2]*rExpr
+	// elem is a range operator's element type, which its node carries (reRangeOp.relem).
+	elem scalarType
+}
+
+// arg is the call's argument i: args[i], or an operator row's operand.
+func (c *kernelCall) arg(i int) *rExpr {
+	if c.args != nil {
+		return c.args[i]
+	}
+	return c.ops[i]
+}
+
+// argList is the call's arguments as a list: args, or a fresh list of an operator row's operands.
+func (c *kernelCall) argList() []*rExpr {
+	if c.args != nil {
+		return c.args
+	}
+	return append([]*rExpr(nil), c.ops[:len(c.k.args)]...)
 }
 
 // kernelBinder builds the built-in node that runs a kernel over a call's resolved arguments. Only a
@@ -171,14 +195,15 @@ func sfKernel(sf scalarFunc, result scalarType) kernelBinder {
 		if res == scalarNone {
 			res = c.result
 		}
+		args := c.argList()
 		if sf != sfFloatAbs && res == scalarFloat64 && c.tys != nil {
-			for i := range c.args {
-				c.args[i] = widenFloatToF64(c.args[i], c.tys[i])
+			for i := range args {
+				args[i] = widenFloatToF64(args[i], c.tys[i])
 			}
 		}
 		vol := c.k.volatility
 		return &rExpr{
-			kind: reScalarFunc, sfunc: sf, sargs: c.args, result: res,
+			kind: reScalarFunc, sfunc: sf, sargs: args, result: res,
 			immutableCall: vol == VolatilityImmutable, volatileCall: vol == VolatilityVolatile,
 		}, nil
 	}
@@ -251,8 +276,11 @@ var rowScalarKernels = map[string]scalarFunc{
 var engineKernelBinders = func() map[string]kernelBinder {
 	arith := func(op binaryOp) kernelBinder {
 		return func(c kernelCall) (*rExpr, error) {
-			return &rExpr{kind: reArith, op: op, lhs: c.args[0], rhs: c.args[1], result: c.result}, nil
+			return &rExpr{kind: reArith, op: op, lhs: c.arg(0), rhs: c.arg(1), result: c.result}, nil
 		}
+	}
+	neg := func(c kernelCall) (*rExpr, error) {
+		return &rExpr{kind: reNeg, operand: c.arg(0), result: c.result}, nil
 	}
 	casing := func(upper bool) kernelBinder {
 		return func(c kernelCall) (*rExpr, error) {
@@ -288,9 +316,7 @@ var engineKernelBinders = func() map[string]kernelBinder {
 		m[class+"_mul"] = arith(opMul)
 		m[class+"_div"] = arith(opDiv)
 		m[class+"_mod"] = arith(opMod)
-		m[class+"_neg"] = func(c kernelCall) (*rExpr, error) {
-			return &rExpr{kind: reNeg, operand: c.args[0], result: c.result}, nil
-		}
+		m[class+"_neg"] = neg
 		m[class+"_abs"] = sfKernel(sfAbs, scalarNone)
 		for _, to := range []string{"int16", "int32", "int64"} {
 			if to != class {
@@ -302,8 +328,143 @@ var engineKernelBinders = func() map[string]kernelBinder {
 			}
 		}
 	}
+	for name, b := range operatorRowBinders(arith, neg) {
+		m[name] = b
+	}
 	return m
 }()
+
+// operatorRowBinders binds the kernels of the catalog's operator rows (kernels.toml's row kernels,
+// builtin-registration.md §7 step 6c item 1 (b)) to the node each operator has always built: the
+// comparison, connective, null-test, arithmetic, concatenation and containment nodes. arith and neg
+// are the integer kernels' arithmetic binders, which the other arithmetic families share. A
+// comparison's collation and a negated form's flag (NOT LIKE, !~) are the call's, set by its
+// resolver on the bound node.
+func operatorRowBinders(arith func(binaryOp) kernelBinder, neg kernelBinder) map[string]kernelBinder {
+	compare := func(op binaryOp) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reCompare, op: op, lhs: c.arg(0), rhs: c.arg(1)}, nil
+		}
+	}
+	distinct := func(negated bool) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reDistinct, lhs: c.arg(0), rhs: c.arg(1), negated: negated}, nil
+		}
+	}
+	connective := func(kind rExprKind) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: kind, lhs: c.arg(0), rhs: c.arg(1)}, nil
+		}
+	}
+	isNull := func(negated bool) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reIsNull, operand: c.arg(0), negated: negated}, nil
+		}
+	}
+	like := func(insensitive bool) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reLike, lhs: c.arg(0), rhs: c.arg(1), insensitive: insensitive}, nil
+		}
+	}
+	// A regular-expression match precompiles a constant pattern at resolve (regex.md §5).
+	regex := func(insensitive bool) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			return regexMatchNode(c.s, c.arg(0), c.arg(1), insensitive, false, c.params)
+		}
+	}
+	arrayFn := func(fn arrayFunc) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reArrayFunc, afunc: fn, sargs: []*rExpr{c.arg(0), c.arg(1)}}, nil
+		}
+	}
+	rangeOp := func(op rangeOp) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reRangeOp, rop: op, relem: c.elem, sargs: []*rExpr{c.arg(0), c.arg(1)}}, nil
+		}
+	}
+	rangeSetOp := func(op rangeSetOp) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reRangeSetOp, rsop: op, sargs: []*rExpr{c.arg(0), c.arg(1)}}, nil
+		}
+	}
+	m := map[string]kernelBinder{
+		"boolean_and": connective(reAnd),
+		"boolean_or":  connective(reOr),
+		"boolean_not": func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reNot, operand: c.arg(0)}, nil
+		},
+		"text_like":               like(false),
+		"text_ilike":              like(true),
+		"text_regex_match":        regex(false),
+		"text_regex_imatch":       regex(true),
+		"any_is_null":             isNull(false),
+		"any_is_not_null":         isNull(true),
+		"bytea_concat":            sfKernel(sfByteaConcat, scalarBytea),
+		"array_cat":               arrayFn(afCat),
+		"array_append":            arrayFn(afAppend),
+		"array_prepend":           arrayFn(afPrepend),
+		"array_contains":          arrayFn(afContains),
+		"array_contained_by":      arrayFn(afContainedBy),
+		"array_overlaps":          arrayFn(afOverlaps),
+		"range_contains":          rangeOp(roContains),
+		"range_contains_elem":     rangeOp(roContainsElem),
+		"range_contained_by":      rangeOp(roContainedBy),
+		"range_elem_contained_by": rangeOp(roElemContainedBy),
+		"range_overlaps":          rangeOp(roOverlaps),
+		"range_strictly_left":     rangeOp(roBefore),
+		"range_strictly_right":    rangeOp(roAfter),
+		"range_not_extend_right":  rangeOp(roOverleft),
+		"range_not_extend_left":   rangeOp(roOverright),
+		"range_adjacent":          rangeOp(roAdjacent),
+		"range_union":             rangeSetOp(rsoUnion),
+		"range_difference":        rangeSetOp(rsoDifference),
+		"range_intersect":         rangeSetOp(rsoIntersect),
+	}
+	// The comparisons, one kernel per family and operator.
+	cmps := []struct {
+		name string
+		bind kernelBinder
+	}{
+		{"eq", compare(opEq)},
+		{"ne", compare(opNe)},
+		{"lt", compare(opLt)},
+		{"gt", compare(opGt)},
+		{"le", compare(opLe)},
+		{"ge", compare(opGe)},
+		{"is_distinct_from", distinct(false)},
+		{"is_not_distinct_from", distinct(true)},
+	}
+	for _, fam := range []string{"integer", "text", "boolean", "decimal", "bytea", "uuid", "timestamp", "timestamptz", "interval", "float"} {
+		for _, c := range cmps {
+			m[fam+"_"+c.name] = c.bind
+		}
+	}
+	// The arithmetic of the other families: each the integer kernels' node, at the call's result
+	// type.
+	for _, fam := range []string{"decimal", "float"} {
+		m[fam+"_add"], m[fam+"_sub"], m[fam+"_mul"] = arith(opAdd), arith(opSub), arith(opMul)
+		m[fam+"_div"], m[fam+"_mod"], m[fam+"_neg"] = arith(opDiv), arith(opMod), neg
+	}
+	m["interval_neg"] = neg
+	for _, name := range []string{
+		"interval_add", "timestamp_add_interval", "interval_add_timestamp", "timestamptz_add_interval",
+		"interval_add_timestamptz", "date_add_integer", "integer_add_date", "date_add_interval",
+		"interval_add_date", "time_add_interval", "interval_add_time", "date_add_time", "time_add_date",
+	} {
+		m[name] = arith(opAdd)
+	}
+	for _, name := range []string{
+		"interval_sub", "timestamp_sub_interval", "timestamptz_sub_interval", "timestamp_sub",
+		"timestamptz_sub", "date_sub_integer", "date_sub", "date_sub_interval", "time_sub", "time_sub_interval",
+	} {
+		m[name] = arith(opSub)
+	}
+	for _, name := range []string{"interval_mul_integer", "integer_mul_interval", "interval_mul_decimal", "decimal_mul_interval"} {
+		m[name] = arith(opMul)
+	}
+	m["interval_div_integer"], m["interval_div_decimal"] = arith(opDiv), arith(opDiv)
+	return m
+}
 
 // kernelBinding is what a host registration naming an engine kernel adds to the built-in node it
 // binds to (rExpr.kreg).

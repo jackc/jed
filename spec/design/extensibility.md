@@ -1071,17 +1071,17 @@ check 26). Each kernel has a public name, a contract and facts:
 | Field | Meaning |
 |---|---|
 | `name` | the public name a registration names (`int64_add`, `text_upper`) — public API: renaming or retiring one is a compatibility change |
-| `args`, `result` | the contract: one **slot** per argument and one for the result, each `{ classes = [...] }` or `{ types = [...] }` |
+| `args`, `result` | the contract: one **slot** per argument and one for the result, each `{ classes = [...] }` or `{ types = [...] }`, or `{ polymorphic = "anyarray" }` (a PostgreSQL pseudo-type, as §4.2.6 spells it), which only an unoffered operator row's kernel takes (`array_cat`, `range_contains`, `any_is_null`; builtin-registration.md §7 step 6c item 1 (b)) and no registration's type meets |
 | `volatility`, `strict`, `traps`, `preserves_equality`, `errors` | the kernel's facts, a registration's defaults |
 | `keeps_inputs` | optional (default false): as an aggregate's transition, the state the kernel returns retains the row's arguments, so a `CREATE AGGREGATE` over it charges them to query memory ([builtin-registration.md](builtin-registration.md) §3.4 item 3); `text_concat` declares it |
 | `cost`, `result_byte_cost` | what one call charges (a schedule unit), and per byte of a result it builds |
-| `builtin` | the built-in signature(s) the kernel computes, for the cross-check: `{ name, args }` for one exact signature, or `{ name, families }` for a whole catalog row; a catalog row's engine arm is the kernel naming it (verify.rb check 28, [builtin-registration.md](builtin-registration.md) §7 step 6c item 1) |
+| `builtin` | the built-in signature(s) the kernel computes, for the cross-check: `{ name, args }` for one exact signature, or `{ name, families }` for a whole catalog row (a promoting operator row's at each type with itself, a polymorphic row's at its families); a catalog row's engine arm is the kernel naming it — every operator row's and every scalar function row's no resolver hook types (verify.rb check 28, [builtin-registration.md](builtin-registration.md) §7 step 6c item 1) |
 | `host` | optional (default true): whether a registration may name the kernel. `false` (a catalog row's kernel not yet offered, until its rows register through the public path) leaves it out of `EngineKernels()`, and a host function, cast or `CREATE FUNCTION … LANGUAGE internal` naming it is `0A000` (*… engine kernel decimal_sqrt is not offered to a registration*), as for a codec a type does not offer (host-types.md §2) |
 
 The first kernels are the integer arithmetic per width — `int16_*`, `int32_*`, `int64_*` for `add`,
 `sub`, `mul`, `div`, `mod`, `neg`, `abs` — and the text functions `text_lower`, `text_upper`,
 `text_length`, `text_concat` (`||`), `text_btrim`, `text_ltrim`, `text_rtrim` and `text_substr`.
-No comparison is a kernel: host comparisons come from the type's order (§4.3).
+No comparison kernel is offered (the comparison rows' kernels are `host = false`, and a comparison row stays one a host cannot add to, D8): host comparisons come from the type's order (§4.3).
 
 **The contract.** A `classes` slot admits a host type of any listed layout class
 ([layout-classes.md](layout-classes.md)) and the built-in types whose values are exactly that class's

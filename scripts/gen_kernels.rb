@@ -53,6 +53,7 @@ end
 # the class's whole range (verify.rb's slot_admits?), in scalars.toml order.
 def slot_builtins(slot)
   return slot["types"] if slot.key?("types")
+  return [] if slot.key?("polymorphic")
 
   scalars.select do |t|
     cls = class_by_id[t["class"]]
@@ -66,7 +67,7 @@ end
 def kernels
   @kernels ||= TomlRB.load_file(KERNELS).fetch("kernel").map do |k|
     slot = lambda do |s|
-      { classes: s.fetch("classes", []), builtins: slot_builtins(s) }
+      { classes: s.fetch("classes", []), builtins: slot_builtins(s), polymorphic: s.fetch("polymorphic", "") }
     end
     unit = lambda do |u|
       w = weights[u] or fail!("#{KERNELS}: kernel #{k['name']}: unknown cost unit #{u.inspect}")
@@ -150,7 +151,8 @@ def str_list(list) = list.map { |s| "\"#{s}\"" }.join(", ")
 
 def go_slot(s)
   classes = s[:classes].map { |c| "layout#{pascal(c)}" }.join(", ")
-  "{classes: []layoutClass{#{classes}}, builtins: []string{#{str_list(s[:builtins])}}}"
+  poly = s[:polymorphic].empty? ? "" : ", polymorphic: \"#{s[:polymorphic]}\""
+  "{classes: []layoutClass{#{classes}}, builtins: []string{#{str_list(s[:builtins])}}#{poly}}"
 end
 
 def go_volatility(v) = "Volatility#{pascal(v)}"
@@ -204,10 +206,13 @@ def go_file
     package jed
 
     // engineKernelSlot is one slot of an engine kernel's contract: a host type meets it when its
-    // layout class is one of classes; a built-in type when it is one of builtins.
+    // layout class is one of classes; a built-in type when it is one of builtins. A polymorphic
+    // slot (polymorphic, a PostgreSQL pseudo-type: anyarray, anyrange, …) is bound by its call's
+    // resolution; only an unoffered kernel has one.
     type engineKernelSlot struct {
-    	classes  []layoutClass
-    	builtins []string
+    	classes     []layoutClass
+    	builtins    []string
+    	polymorphic string
     }
 
     // engineKernelRow is one engine kernel: its name, contract and declared facts.
@@ -294,6 +299,7 @@ def rust_slot(s, indent)
   ["EngineKernelSlot {",
    "#{pad}    classes: &[#{classes}],",
    "#{pad}    builtins: &[#{str_list(s[:builtins])}],",
+   "#{pad}    polymorphic: \"#{s[:polymorphic]}\",",
    "#{pad}}"].join("\n")
 end
 
@@ -387,11 +393,14 @@ def rust_file
     use crate::layout_gen::LayoutClass;
 
     /// One slot of an engine kernel's contract: a host type meets it when its layout class is one of
-    /// `classes`; a built-in type when it is one of `builtins`.
+    /// `classes`; a built-in type when it is one of `builtins`. A polymorphic slot (`polymorphic`, a
+    /// PostgreSQL pseudo-type such as `anyarray`; empty otherwise) is bound by its call's resolution;
+    /// only an unoffered kernel has one.
     #[derive(Clone, Copy, Debug)]
     pub struct EngineKernelSlot {
         pub classes: &'static [LayoutClass],
         pub builtins: &'static [&'static str],
+        pub polymorphic: &'static str,
     }
 
     /// One engine kernel: its name, contract and declared facts.
@@ -477,7 +486,8 @@ def rust_file
 end
 
 def ts_slot(s)
-  "{ classes: [#{str_list(s[:classes])}], builtins: [#{str_list(s[:builtins])}] }"
+  poly = s[:polymorphic].empty? ? "" : ", polymorphic: \"#{s[:polymorphic]}\""
+  "{ classes: [#{str_list(s[:classes])}], builtins: [#{str_list(s[:builtins])}]#{poly} }"
 end
 
 def ts_builtin_lit(b)
@@ -563,6 +573,9 @@ def ts_file
     export interface EngineKernelSlot {
       readonly classes: readonly LayoutClass[];
       readonly builtins: readonly string[];
+      // A polymorphic slot's PostgreSQL pseudo-type (anyarray, anyrange, …), bound by its call's
+      // resolution; only an unoffered kernel has one.
+      readonly polymorphic?: string;
     }
 
     // One engine kernel: its name, contract and declared facts.
