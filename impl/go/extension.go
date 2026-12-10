@@ -1346,7 +1346,7 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 		laneResult:        laneResult,
 	}
 	if f.namesKernel {
-		if err := resolveEngineKernel(f, &entry); err != nil {
+		if err := resolveEngineKernel(f, &entry, b.seeding); err != nil {
 			return hostFuncEntry{}, err
 		}
 		if f.prepare != nil {

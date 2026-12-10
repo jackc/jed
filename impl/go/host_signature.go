@@ -400,16 +400,30 @@ func (b *EnvironmentBuilder) resolveGenericSignature(f *HostFunction, entry *hos
 	if !generic {
 		return nil
 	}
-	if f.laneKernel != nil || f.namesKernel {
-		what := "a lane kernel"
-		if f.namesKernel {
-			what = "an engine kernel"
-		}
-		return newError(InvalidParameterValue, "host function "+f.name+": "+what+
+	if f.laneKernel != nil {
+		return newError(InvalidParameterValue, "host function "+f.name+": a lane kernel"+
 			" takes concrete scalar argument and result types, not a family, polymorphic or container signature")
+	}
+	if f.namesKernel && !engineKernelSignature(slots, rule) {
+		// An engine kernel's contract slots name layout classes and built-in types, so a family slot
+		// meets one when every member does (builtin-registration.md §7 step 6c item 3); a polymorphic
+		// or container slot meets none a registration may name.
+		return newError(InvalidParameterValue, "host function "+f.name+": an engine kernel takes concrete scalar or family"+
+			" argument types and a concrete scalar, promoted or same_as_input result, not a polymorphic or container signature")
 	}
 	entry.slots, entry.rule = slots, rule
 	return nil
+}
+
+// engineKernelSignature reports a generic signature an engine kernel may take: concrete scalar and
+// family slots, and a concrete scalar, promoted or same_as_input result.
+func engineKernelSignature(slots []hostSlot, rule hostResultRule) bool {
+	for _, sl := range slots {
+		if !sl.concreteScalar() && sl.kind != slotFamily {
+			return false
+		}
+	}
+	return rule.kind == resultPromoted || rule.kind == resultSameAs || (rule.kind == resultFixed && rule.fixed.concreteScalar())
 }
 
 // ---- binding a generic candidate to a call (scoring) ----------------------------------------------

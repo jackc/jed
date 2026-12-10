@@ -750,27 +750,31 @@ type kernelBinding struct {
 // built-in node that runs the kernel (hostCallNode's form for such a function).
 func engineKernelCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bool) (*rExpr, resolvedType) {
 	fn := reg.function(id)
-	node := engineKernelNode(fn, id, label, rargs, op)
+	tys := make([]resolvedType, len(fn.argTypes))
+	for i, t := range fn.argTypes {
+		tys[i] = t.resolved()
+	}
+	node := engineKernelNode(fn, id, label, rargs, tys, fn.result, op)
 	return node, fn.result.resolved()
 }
 
-// engineKernelNode is the built-in node running function fn's engine kernel over rargs, bound as
-// registration id (engineKernelCallNode).
-func engineKernelNode(fn *hostFuncEntry, id int, label string, rargs []*rExpr, op bool) *rExpr {
-	carrier := scalarNone
-	if fn.result.isHost() {
-		carrier = hostClassCarrier(fn.result.host.class())
-	} else if fn.result.scalar.IsInteger() {
-		carrier = fn.result.scalar
+// engineKernelNode is the built-in node running function fn's engine kernel over rargs, of types tys,
+// at result type result, bound as registration id (engineKernelCallNode; a generic function's call
+// passes the types its binding decided, genericHostCallNode).
+func engineKernelNode(fn *hostFuncEntry, id int, label string, rargs []*rExpr, tys []resolvedType, result hostSigType, op bool) *rExpr {
+	// The kernel computes at its result type: a built-in one, or a host type's class carrier.
+	carrier := result.scalar
+	if result.isHost() {
+		carrier = hostClassCarrier(result.host.class())
 	}
-	node, err := engineKernelBinders[fn.ekernel.name](kernelCall{k: fn.ekernel, args: rargs, result: carrier})
+	node, err := engineKernelBinders[fn.ekernel.name](kernelCall{k: fn.ekernel, args: rargs, tys: tys, result: carrier})
 	if err != nil {
 		// Only an unoffered kernel's binder may fail, and no registration names one.
 		panic("BUG: engine kernel " + fn.ekernel.name + " failed to bind: " + err.Error())
 	}
 	k := &kernelBinding{fn: id, label: label, op: op, def: fn.def != nil, castKernel: fn.castKernel}
-	if fn.result.isHost() {
-		k.hostResult = fn.result.host
+	if result.isHost() {
+		k.hostResult = result.host
 	}
 	node.kreg = k
 	return node
@@ -782,10 +786,12 @@ func engineKernelNode(fn *hostFuncEntry, id int, label string, rargs []*rExpr, o
 // meter rather than charging it again.
 func (fn *hostFuncEntry) callEngineKernel(ctx *HostContext, vals []Value) (Value, error) {
 	cols := make([]*rExpr, len(fn.argTypes))
+	tys := make([]resolvedType, len(fn.argTypes))
 	for i, t := range fn.argTypes {
 		cols[i] = &rExpr{kind: reColumn, index: i, result: t.scalar}
+		tys[i] = t.resolved()
 	}
-	node := engineKernelNode(fn, -1, fn.ekernel.name, cols, false)
+	node := engineKernelNode(fn, -1, fn.ekernel.name, cols, tys, fn.result, false)
 	db := ctx.db
 	if db == nil {
 		db = &engine{}
@@ -861,13 +867,15 @@ func volatilityName(v Volatility) string {
 // unknown kernel is 42883; an arity, argument or result type the contract does not admit, a fact
 // declared other than the kernel's (weaker or stronger), or a declared cost is 22023. A fact left
 // undeclared is the kernel's, so the registration's facts are always exactly the kernel's.
-// argTypes and result are f's resolved types.
-func resolveEngineKernel(f *HostFunction, entry *hostFuncEntry) error {
+// argTypes and result are f's resolved types; a generic entry's family slots meet a contract slot
+// when every member does (builtin-registration.md §7 step 6c item 3). While seeding, jed's own
+// registrations (registerReservedFunctions) may name a kernel not offered to a host.
+func resolveEngineKernel(f *HostFunction, entry *hostFuncEntry, seeding bool) error {
 	k, ok := engineKernelNamed(f.engineKernel)
 	if !ok {
 		return newError(UndefinedFunction, fmt.Sprintf("host function %s: engine kernel %q does not exist", f.name, f.engineKernel))
 	}
-	if !k.host {
+	if !k.host && !seeding {
 		return k.notOffered("host function " + f.name)
 	}
 	fail := func(format string, args ...any) error {
@@ -879,13 +887,18 @@ func resolveEngineKernel(f *HostFunction, entry *hostFuncEntry) error {
 	if len(entry.argTypes) != len(k.args) {
 		return fail("takes %d arguments, not %d", len(k.args), len(entry.argTypes))
 	}
-	for i, t := range entry.argTypes {
-		if !k.args[i].admits(t) {
-			return fail("does not accept %s as argument %d (it takes %s)", t.CanonicalName(), i+1, k.args[i].describe())
+	slots := entry.signatureSlots()
+	for i, sl := range slots {
+		for _, t := range slotSigTypes(sl) {
+			if !k.args[i].admits(t) {
+				return fail("does not accept %s as argument %d (it takes %s)", t.CanonicalName(), i+1, k.args[i].describe())
+			}
 		}
 	}
-	if !k.result.admits(entry.result) {
-		return fail("does not return %s (it returns %s)", entry.result.CanonicalName(), k.result.describe())
+	for _, t := range resultSigTypes(entry, slots) {
+		if !k.result.admits(t) {
+			return fail("does not return %s (it returns %s)", t.CanonicalName(), k.result.describe())
+		}
 	}
 	if f.declared&(declCost|declSizeCost) != 0 {
 		return fail("charges its own cost; a function naming it declares none")
@@ -913,6 +926,39 @@ func resolveEngineKernel(f *HostFunction, entry *hostFuncEntry) error {
 	entry.cost, entry.perByte = k.cost, 0
 	entry.ekernel = k
 	return nil
+}
+
+// slotSigTypes is the types a concrete scalar or family slot admits: its one type, or every member
+// of its family.
+func slotSigTypes(sl hostSlot) []hostSigType {
+	if sl.kind != slotFamily {
+		return []hostSigType{sl.sig}
+	}
+	members := familyMembers(sl.family)
+	out := make([]hostSigType, len(members))
+	for i, st := range members {
+		out[i] = scalarSig(st)
+	}
+	return out
+}
+
+// resultSigTypes is the result types a function naming an engine kernel may have over its slots: its
+// fixed type, an argument's types (same_as_input), or a promoted family slot's members.
+func resultSigTypes(entry *hostFuncEntry, slots []hostSlot) []hostSigType {
+	if !entry.generic() {
+		return []hostSigType{entry.result}
+	}
+	switch entry.rule.kind {
+	case resultSameAs:
+		return slotSigTypes(slots[entry.rule.arg])
+	case resultPromoted:
+		for _, sl := range slots {
+			if sl.kind == slotFamily {
+				return slotSigTypes(sl)
+			}
+		}
+	}
+	return []hostSigType{entry.rule.fixed.sig}
 }
 
 // kernelArgs is a kernel-bound node's arguments in call order: an operator node's operands, a

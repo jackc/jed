@@ -62,6 +62,17 @@ type reservedTier struct {
 	// binOpKernels is opKernels' entries for the arithmetic and comparison operators (opAdd … opGe)
 	// by their binaryOp, so resolving the commonest operators reads an array rather than hashing.
 	binOpKernels *[opGe + 1][scalarTime + 1][scalarTime + 1]*rowKernel
+	// fnEntries are the reserved component's scalar function registrations — every function row an
+	// engine kernel implements, registered through RegisterFunction naming its kernel
+	// (registerReservedFunctions, builtin-registration.md §7 step 6c item 3) — in registration
+	// order, and fnEntriesNamed indexes them by name. Built once per process, on first use
+	// (scalarRegistrations; fnOnce), and shared by every environment, never copied.
+	fnOnce         sync.Once
+	fnEntries      []hostFuncEntry
+	fnEntriesNamed map[string][]int
+	// fnForms is the registrations' call forms by name and then argument count
+	// (reservedTier.functionForms), built with them.
+	fnForms map[string][][]hostCallForm
 }
 
 // opKernelKey is an operator row's name and the scalar types it runs at (b is scalarNone for a
@@ -159,6 +170,49 @@ var builtinTier = sync.OnceValue(func() *reservedTier {
 	t.attachRowKernels()
 	return t
 })
+
+// registerFunctions registers the reserved component's scalar functions (registerReservedFunctions,
+// generated from catalog.toml and kernels.toml) through the public RegisterFunction of a builder
+// that seeds with this tier as its reserved one, and keeps the entries in the tier: the process-wide
+// registrations every environment shares (builtin-registration.md §7 step 6c items 2 and 3).
+func (t *reservedTier) registerFunctions() {
+	b := &EnvironmentBuilder{reserved: t, seeding: true}
+	registerReservedFunctions(b)
+	t.fnEntries = b.functions
+	t.fnEntriesNamed = indexByKey(len(t.fnEntries), func(i int) string { return t.fnEntries[i].name })
+	t.fnForms = make(map[string][][]hostCallForm, len(t.fnEntriesNamed))
+	for name, ids := range t.fnEntriesNamed {
+		var byArity [][]hostCallForm
+		for _, id := range ids {
+			e := &t.fnEntries[id]
+			n := len(e.argTypes)
+			for len(byArity) <= n {
+				byArity = append(byArity, nil)
+			}
+			f := hostCallForm{id: id, argTypes: e.argTypes, tier: reservedTierRank, entry: e}
+			if e.generic() {
+				f.gen = e
+			}
+			byArity[n] = append(byArity[n], f)
+		}
+		t.fnForms[name] = byArity
+	}
+}
+
+// scalarRegistrations is the reserved scalar function registrations, in registration order, and
+// their ids by name, registered on first use: they are live for the rest of the process (about
+// 115 KB in Go), so a process that never resolves through them does not keep them.
+func (t *reservedTier) scalarRegistrations() ([]hostFuncEntry, map[string][]int) {
+	t.fnOnce.Do(t.registerFunctions)
+	return t.fnEntries, t.fnEntriesNamed
+}
+
+// functionEntries is the ids (indexes into scalarRegistrations' entries) of the reserved scalar
+// functions of name, in registration order.
+func (t *reservedTier) functionEntries(name string) []int {
+	_, named := t.scalarRegistrations()
+	return named[name]
+}
 
 // rowKernel is an engine kernel implementing a catalog row (kernels.toml builtin,
 // builtin-registration.md §7 step 6c item 1): at the argument types types, or at every type tuple

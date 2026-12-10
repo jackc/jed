@@ -24,8 +24,11 @@
 > aggregate over the engine's state, §8 item 12 (a); no format change) is built (2026-12-10); item 2 (the host registry indexed by name and symbol, no format
 > change) is built (2026-12-10); item 3's engine aggregate registrations (`NewEngineKernelAggregate`,
 > the plain aggregate kernels offered, no format change) are built (2026-12-10), and so is its SQL
-> spelling `CREATE AGGREGATE f(t) (KERNEL = 'k')` (§8 item 12 (a), format v82; 2026-12-10), the
-> rest of item 3 being built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> spelling `CREATE AGGREGATE f(t) (KERNEL = 'k')` (§8 item 12 (a), format v82; 2026-12-10); item 3's function registrations
+> (generated `RegisterFunction` calls naming the row kernels, shared reserved entries, a family slot
+> meeting a kernel contract, the matcher path beside the catalog path and the every-row cross-check;
+> no format change) are built in Go (2026-12-10; Rust and TypeScript following), the switch stopped
+> for a decision on one error, the operator and aggregate registrations not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1353,7 +1356,9 @@ preloaded tier (item 4).
    core, and jed vouches for them being pure, metered and byte-identical across cores
    (layout-classes §12 item 3); a callback is the registrant's code and the registrant's
    responsibility. Either registrant may name either kind.
-4. **Catalog rows register by an internal call** (step 6a, until 6c). `registerBuiltins` registers
+4. **Catalog rows register by an internal call** (step 6a, until 6c; the function rows also
+   register through `RegisterFunction` since 6c item 3, Go, while their calls still resolve by
+   the catalog path). `registerBuiltins` registers
    each catalog.toml row into the reserved component's tier through an internal registration, not
    `RegisterFunction`, `RegisterOperator` or `RegisterAggregate`. A row names no kernel: its
    evaluation arm is the engine code its name and slots select, which no public registration can
@@ -1737,8 +1742,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         is deleted (5a's verify.rb check 25 already proves the unknown-argument rules equal).
         Operators keep their grammar precedence (§5 item 2) and D8's closed comparisons: a
         comparison row is a registration a host cannot add to, not a host operator.
-        *Engine aggregate registrations built (2026-12-10); the rest of item 3 being
-        built.* §8 item 12 (a)'s registration is public:
+        *Engine aggregate registrations built (2026-12-10).* §8 item 12 (a)'s registration is public:
         `NewEngineKernelAggregate(name, args, result, kernel)` is a host aggregate whose
         implementation is an aggregate kernel. Its slots must meet the kernel's contract — a type a
         slot admits (an integer class's host type folds as its carrier), or exactly the pseudo-type
@@ -1785,10 +1789,50 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         reading core lacks leaves the entry listed and the aggregate absent from SQL. A call is the
         registration's: the built-in accumulator, its rows and its cost
         (`ddl/create_aggregate_kernel_jed.test`, capability `ddl.create_aggregate_kernel`).
-        **Not built:** the generated `RegisterFunction` /
-        `RegisterOperator` / `RegisterAggregate` calls for the catalog rows (with item 2's shared
-        reserved entries), the every-row cross-check of the two resolution paths, and the switch to
-        the host matcher and deletion of the catalog path.
+        *Function registrations built in Go (2026-12-10; Rust and TypeScript following).* Every
+        `kind = "function"` catalog row an engine kernel implements is a generated
+        `NewEngineKernelFunction` registered through `RegisterFunction` under the reserved
+        component (`registerReservedFunctions` in `kernels_gen`, 182 registrations): a kernel
+        implementing a whole row by its argument families takes the row's family slots (a
+        one-member family is its member) and the row's result (`promoted` its family), and a row
+        whose kernels name exact types registers once per type tuple — `abs(i16)`, `abs(i32)` and
+        `abs(i64)` naming `int16_abs`, `int32_abs` and `int64_abs` — as PostgreSQL has `abs(int2)`,
+        `abs(int4)` and `abs(int8)` (only `abs` and `to_char` over the integers split). A kernel
+        contract slot meets a family slot when it admits every member, and its result rule
+        (`promoted`, `same_as_input`) when the contract's result admits every type the rule can
+        give; such a registration's call binds the kernel at the call's argument and result types,
+        as a row's does. The registrations are made once per process into the reserved tier, on
+        first use (`reservedTier.registerFunctions`, through the builder's own validation, with
+        their call forms by name and arity), and shared by every environment, which copies
+        nothing, so building an environment does not grow. (Built eagerly with the tier they cost
+        creating a database about 5% in Go, all of it the collector marking their 115 KB on every
+        cycle of a small heap; a process that never resolves through them should not carry them.) A call's
+        reserved candidates are the registrations of its name and arity, the earliest tier (D1):
+        one matching exactly (each argument its slot's type, a family slot's member) wins before
+        the host functions' exact step; otherwise they join the coercion pass and the
+        bare-string-literal retry beside the host forms, and the chosen registration adopts its
+        unknown arguments by its slot's family and binds its kernel's node, as a row's call does
+        (`matchScalarCall`, `bindReservedCall`). The every-row cross-check
+        (`TestReservedFunctionCrossCheck`) resolves 37,728 calls in the default environment and
+        44,733 with host types reaching the integer and text families through implicit casts —
+        every row's argument tuple, each position replaced by a column of every type, a bare
+        `NULL`, a `$N`, bare string literals and numeric constants, every one- and two-argument
+        combination — through both paths and compares the node, type, parameter types, statement
+        flags and error: they agree everywhere except one case, and the corpus passes with either
+        path. **Stopped for a decision, the switch not made:** a host type with implicit casts to
+        two integer types (`i32` and `i64`) as the argument of `abs` or `to_char` is `42883` by the
+        catalog path, whose one integer-family row admits neither cast (arg-coercion.md §4, "casts
+        reaching two types of the family admit neither"), and `42725` by the split registrations,
+        each reached by one cast at the same cost — PostgreSQL's outcome for its three `abs`
+        functions. Moving it is an error change this step excludes; keeping `42883` needs a family
+        slot naming a kernel per member, which no registration states. The catalog path stays
+        live (`catalogFunctionPath`) until it is decided. **Not built:** the switch and deletion
+        of the catalog path; the operator rows' `RegisterOperator` calls (a reserved operator
+        binds a function by registry id, so the reserved tier's functions need ids the operator
+        registry can name; the grammar's precedence and D8's closed comparisons kept); the
+        aggregate rows' `RegisterAggregate` calls (`sum` and `avg` name per-type kernels and split
+        as `abs` does); the window rows (no registration names a window kernel); and offering the
+        scalar and operator row kernels, which waits for their rows' public path.
      4. **Class A hooks retire**, name by name, each name's rows registering as signatures with
         steps 3a–3c's features and keeping every error, unknown-argument outcome and implicit-cast
         node its resolver gives: first the family and `promoted` names (`resolve_div`,

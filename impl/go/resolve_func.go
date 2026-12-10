@@ -3870,6 +3870,9 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 		rargs = append(rargs, r)
 		tys = append(tys, t)
 	}
+	if !catalogFunctionPath {
+		return matchScalarCall(s, fc, rargs, tys, ag, params)
+	}
 	// Pick the overload by argument families, its result type by the catalog `result` code, and
 	// its kernel id by name + family (extensibility.md §5) — replacing the old hand-written
 	// (name, arg-types) switch. abs's "promoted" gives the operand's own type (its boundary
@@ -3926,12 +3929,38 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 // host-types.md §6.2) picks one (42725 otherwise). The selected
 // function's unknown arguments then adopt their slots' types. ok=false when no host function matches.
 func resolveHostLiteralCall(s *scope, fc *funcCallExpr, forms []hostCallForm, rargs []*rExpr, tys []resolvedType, literals []bool, op bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
-	k, gen, ok, err := matchHostLiteral(s, fc, formIndexes(forms), formSigs(forms), formGens(forms), rargs, tys, literals, op, ag, params, formTiers(forms))
+	k, gen, ok, err := matchHostLiteral(s, fc, formIndexes(forms), formSigs(forms), formGens(forms), formEntries(forms), rargs, tys, literals, op, ag, params, formTiers(forms))
 	if err != nil || !ok {
 		return nil, resolvedType{}, false, err
 	}
+	if e := forms[k].entry; e != nil {
+		r, t, err := bindReservedCall(s, fc, e, rargs, tys, literals, ag, params)
+		return r, t, err == nil, err
+	}
 	r, t, err := finishHostCall(s, fc, &forms[k], rargs, gen, op, params)
 	return r, t, err == nil, err
+}
+
+// hostReservedOf reads candidate id's reserved registration (a reserved function's form,
+// reservedTier.functionForms), or nil for a host candidate; a nil hostReservedOf has none.
+type hostReservedOf func(id int) *hostFuncEntry
+
+// formEntries is hostReservedOf over forms, nil when no form is a reserved function's.
+func formEntries(forms []hostCallForm) hostReservedOf {
+	for k := range forms {
+		if forms[k].entry != nil {
+			return func(k int) *hostFuncEntry { return forms[k].entry }
+		}
+	}
+	return nil
+}
+
+// reservedOfID is resOf(id), nil when resOf is nil.
+func reservedOfID(resOf hostReservedOf, id int) *hostFuncEntry {
+	if resOf == nil {
+		return nil
+	}
+	return resOf(id)
 }
 
 // hostSigsOf reads the declared argument types of host candidate id — a host function's or a host
@@ -3972,7 +4001,7 @@ func callArgs(fc *funcCallExpr, srcs []argSource, tys []resolvedType) []callArg 
 // matchHostLiteral is resolveHostLiteralCall's matching over candidates whose argument types sigOf
 // reads (and generic functions genOf reads): the chosen candidate, its unknown arguments adopted into
 // rargs, and for a generic one its per-call types. ok=false when none matches.
-func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf, genOf hostGenericOf, rargs []*rExpr, tys []resolvedType, literals []bool, op bool, ag *aggCtx, params *paramTypes, tierOf func(int) int) (int, *genericCall, bool, error) {
+func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf, genOf hostGenericOf, resOf hostReservedOf, rargs []*rExpr, tys []resolvedType, literals []bool, op bool, ag *aggCtx, params *paramTypes, tierOf func(int) int) (int, *genericCall, bool, error) {
 	if tierOf != nil {
 		// The earliest component with a candidate decides a call with unknown arguments alone,
 		// 42725 included; a later one, a database's definitions last, is tried only when every
@@ -3991,7 +4020,7 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 					in = append(in, id)
 				}
 			}
-			k, g, ok, err := matchHostLiteral(s, fc, in, sigOf, genOf, rargs, tys, literals, op, ag, params, nil)
+			k, g, ok, err := matchHostLiteral(s, fc, in, sigOf, genOf, resOf, rargs, tys, literals, op, ag, params, nil)
 			if err != nil || ok {
 				return k, g, ok, err
 			}
@@ -4070,6 +4099,10 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 		return 0, nil, false, ambiguousFuncOverload(name)
 	}
 	id := ids[k]
+	if reservedOfID(resOf, id) != nil {
+		// A reserved registration's unknown arguments are adopted as it binds (bindReservedCall).
+		return id, nil, true, nil
+	}
 	if g := slices.Index(genIDs, id); g >= 0 {
 		ctys, sigs, result, err := adoptGeneric(s, fc, genOf(id), gens[g], cargs, rargs, tys, ag, params)
 		if err != nil {
@@ -4369,13 +4402,17 @@ func scoreHost(reg *hostRegistry, id int, argTypes []hostSigType, srcs []argSour
 // candidates alone it is a host operator's pass (op, extensibility.md §4.2.2) or that of a call only
 // host functions can take. ok=false when no candidate admits the call.
 func resolveCoercedCallWith(s *scope, fc *funcCallExpr, forms []hostCallForm, builtins, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
-	chosen, ctys, ok, err := matchCoerced(s, fc, formIndexes(forms), formSigs(forms), formGens(forms), builtins, op, rargs, tys, ag, params, formTiers(forms))
+	chosen, ctys, ok, err := matchCoerced(s, fc, formIndexes(forms), formSigs(forms), formGens(forms), formEntries(forms), builtins, op, rargs, tys, ag, params, formTiers(forms))
 	if err != nil || !ok {
 		return nil, resolvedType{}, false, err
 	}
 	if chosen.builtin != nil {
 		r, t, err := adoptScalarOverload(s, fc, chosen.builtin, rargs, ctys, nil, ag, params)
 		return r, t, true, err
+	}
+	if e := forms[chosen.host].entry; e != nil {
+		r, t, err := bindReservedCall(s, fc, e, rargs, ctys, nil, ag, params)
+		return r, t, err == nil, err
 	}
 	r, t, err := finishHostCall(s, fc, &forms[chosen.host], rargs, chosen.call, op, params)
 	return r, t, err == nil, err
@@ -4386,7 +4423,7 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, forms []hostCallForm, bu
 // reads, bound by bindGeneric): the chosen candidate and the argument types after its coercions, rargs
 // rewritten for them (a re-resolved literal, a cast node, an unknown argument adopting its host slot).
 // ok=false when no candidate admits the call.
-func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, genOf hostGenericOf, builtins, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes, tierOf func(int) int) (coercedCandidate, []resolvedType, bool, error) {
+func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, genOf hostGenericOf, resOf hostReservedOf, builtins, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes, tierOf func(int) int) (coercedCandidate, []resolvedType, bool, error) {
 	name := fc.Name
 	srcs := make([]argSource, len(fc.Args))
 	for i, a := range fc.Args {
@@ -4495,7 +4532,12 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 		}
 		chosen = kept[k]
 	}
-	if chosen.gen != nil {
+	reserved := reservedOfID(resOf, chosen.host) != nil
+	if chosen.gen != nil && reserved {
+		// A reserved registration adopts its coercions as below, as jed's own functions always have:
+		// a family slot's target, or the registered implicit cast converting a host argument.
+		chosen = reservedCoercions(chosen, tys)
+	} else if chosen.gen != nil {
 		// A generic function's binding converts its arguments and decides its result
 		// (extensibility.md §4.2.6).
 		ctys, sigs, result, err := adoptGeneric(s, fc, genOf(chosen.host), *chosen.gen, cargs, rargs, tys, ag, params)
@@ -4539,7 +4581,8 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 			ctys[i] = resolvedTypeOf(to)
 		}
 	}
-	if chosen.builtin != nil {
+	if chosen.builtin != nil || reserved {
+		// A built-in's unknown arguments are adopted as it binds (bindReservedCall).
 		return chosen, ctys, true, nil
 	}
 	// An unknown-typed argument adopts its slot's declared type (functions.md §9.1).

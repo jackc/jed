@@ -1171,8 +1171,12 @@ result with no argument of its family (an `anyrange` result needs an `anyrange` 
 with family slots of two families, `same_as_input:N` naming no argument, and a family as a result.
 An unknown type or family name is `42704`. One signature per name: two registrations whose slots
 spell the same types after canonicalization (`family:text` is `text`, `T[][]` is `T[]`) are
-`42723`. A lane kernel and an engine kernel take concrete scalar types only (`22023`), since their
-lanes and contracts are per type. The six pseudo-type names are reserved: `RegisterType` under one
+`42723`. A lane kernel takes concrete scalar types only (`22023`), since its lanes are per type. An engine
+kernel takes concrete scalar or family slots and a concrete scalar, `promoted` or `same_as_input`
+result (`22023` otherwise): a family slot meets the kernel's contract when the contract admits
+every member, the result rule when the contract's result admits every type the rule can give, and
+the call binds the kernel at its argument and result types
+([builtin-registration.md](builtin-registration.md) §7 step 6c item 3). The six pseudo-type names are reserved: `RegisterType` under one
 is `42710`. A registered cast or a host operator binds a concrete function only (`42883` when only
 a generic one has the name).
 

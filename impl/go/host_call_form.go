@@ -150,6 +150,9 @@ type hostCallForm struct {
 	// tier is the form's function's tier (D1, component_order.go): its component's rank, or
 	// fileTierRank for a database's function definition (funcdef.go).
 	tier int
+	// entry is a reserved function's registration (reservedTier.functionForms), whose id indexes the
+	// reserved tier's registrations rather than the host registry's; nil for a host function.
+	entry *hostFuncEntry
 }
 
 // identity reports a form that passes the call's arguments to the parameters as written.

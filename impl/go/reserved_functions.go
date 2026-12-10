@@ -1,0 +1,203 @@
+package jed
+
+import (
+	"math"
+	"slices"
+	"strings"
+)
+
+// The reserved component's scalar functions resolved through the host signature matcher
+// (builtin-registration.md §7 step 6c item 3). Every catalog.toml function row an engine kernel
+// implements is registered once per process through the public RegisterFunction, naming its kernel
+// (registerReservedFunctions, reservedTier.registerFunctions); a call of one of those names is
+// matched by the same passes as a host function's — the exact signature, the argument-coercion pass
+// and the bare-string-literal retry — with the reserved registrations as the earliest tier (D1). A
+// chosen reserved registration binds its kernel's built-in node, adopting its arguments as jed's
+// functions always have (bindReservedCall).
+
+// reservedTierRank is the reserved tier's rank among a call's candidates: before every host
+// component (rank 0 and up) and a database's definitions (D1 item 1).
+const reservedTierRank = math.MinInt
+
+// functionForms is the call forms of the reserved scalar functions of name that take nargs
+// arguments positionally, in registration order, each of the reserved tier: shared, built once
+// with the registrations (the caller must not modify the slice).
+func (t *reservedTier) functionForms(name string, nargs int) []hostCallForm {
+	t.scalarRegistrations()
+	byArity := t.fnForms[name]
+	if nargs >= len(byArity) {
+		return nil
+	}
+	return byArity[nargs]
+}
+
+// reservedExactForm is the first reserved form whose every slot is its argument's type as written,
+// a family slot any member's: the exact step of the matcher over the reserved tier, which precedes
+// every host form's (a tie goes to the earliest tier, D1 item 2). -1 when none.
+func reservedExactForm(forms []hostCallForm, tys []resolvedType) int {
+	for k := range forms {
+		if e := forms[k].entry; e != nil && entryAdmitsExactly(e, tys) {
+			return k
+		}
+	}
+	return -1
+}
+
+// entryAdmitsExactly reports whether function e's slots each admit the type of tys at no conversion:
+// a family slot any of its members, an exact slot its own type.
+func entryAdmitsExactly(e *hostFuncEntry, tys []resolvedType) bool {
+	if len(e.argTypes) != len(tys) {
+		return false
+	}
+	if e.slots == nil {
+		for i, sig := range e.argTypes {
+			if !sigMatchesExactly(sig, tys[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	for i, sl := range e.slots {
+		if sl.kind == slotFamily {
+			if !familyMatches(sl.family, tys[i]) {
+				return false
+			}
+		} else if !sigMatchesExactly(sl.sig, tys[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// sigMatchesExactly reports an argument of type t filling a slot of type sig as written.
+func sigMatchesExactly(sig hostSigType, t resolvedType) bool {
+	own, ok := sigOfResolved(t)
+	return ok && t.kind != rtNull && own.equal(sig)
+}
+
+// reservedCoercions is a reserved registration's generic binding c (its family slots) as the
+// per-position conversions the coercion pass adopts for it: the registered implicit cast converting a
+// host argument, or the type a typed argument converts to where it is not its own.
+func reservedCoercions(c coercedCandidate, tys []resolvedType) coercedCandidate {
+	b := c.gen
+	n := len(b.target)
+	out := coercedCandidate{host: c.host, score: c.score, targets: make([]scalarType, n), hasTarget: make([]bool, n), casts: b.casts}
+	for i := 0; i < n; i++ {
+		if b.casts[i] != nil || b.unknown[i] || !b.set[i] || resolvedTypeEqual(b.target[i], tys[i]) {
+			continue
+		}
+		if st, ok := resolvedToScalar(b.target[i]); ok {
+			out.targets[i], out.hasTarget[i] = st, true
+		}
+	}
+	return out
+}
+
+// slotFamilyName is the catalog family reserved function e's slot i stands for: a family slot's
+// family, an exact slot's type's.
+func slotFamilyName(e *hostFuncEntry, i int) string {
+	if e.slots != nil && e.slots[i].kind == slotFamily {
+		return e.slots[i].family
+	}
+	if e.slots != nil {
+		return argFamily(e.slots[i].sig.resolved())
+	}
+	return argFamily(e.argTypes[i].resolved())
+}
+
+// bindReservedCall binds a call of reserved function e to its kernel's built-in node, over the
+// resolved arguments rargs of types tys (after the matcher's conversions). An unknown-typed argument
+// first adopts its slot's family (functions.md §9.1): a bare $N, or a bare string literal marked in
+// literals, is resolved again with that family's type (recording a $N's type, input-converting a
+// literal); a bare NULL stays a NULL node of that type. The kernel's binder then builds the node at
+// the argument types and the result type e's rule decides, as the registration's kernel computes it
+// (builtin-registration.md §7 step 6c item 3).
+func bindReservedCall(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*rExpr, tys []resolvedType, literals []bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	for i := range tys {
+		literal := literals != nil && literals[i]
+		if tys[i].kind != rtNull && !literal {
+			continue
+		}
+		st, ok := familyParamType(slotFamilyName(e, i))
+		if !ok {
+			continue
+		}
+		if fc.Args[i].Kind == exprParam || literal {
+			r, t, err := resolve(s, *fc.Args[i], &st, ag, params)
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			rargs[i], tys[i] = r, t
+		} else {
+			tys[i] = resolvedTypeOf(st)
+		}
+	}
+	// date_part('epoch', …) is immutable even over a timestamptz (index-dependencies.md).
+	epoch := fc.Name == "date_part" && len(rargs) > 0 && rargs[0].kind == reConstText && strings.EqualFold(rargs[0].cText, "epoch")
+	params.nonimmutable = params.nonimmutable || (e.volatility != VolatilityImmutable && !epoch)
+	params.attemptUnsafe = params.attemptUnsafe || e.volatility == VolatilityVolatile
+	result := reservedResult(e, tys)
+	node, err := engineKernelBinders[e.ekernel.name](kernelCall{k: e.ekernel, args: rargs, tys: tys, result: result, s: s, params: params})
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	return node, resolvedTypeOf(result), nil
+}
+
+// catalogFunctionPath selects the catalog path for a scalar call (selectScalarOverload and the
+// coercion pass over the catalog rows) in place of the host matcher over the reserved registrations
+// (matchScalarCall). The catalog path stays live until the switch (builtin-registration.md §7 step 6c
+// item 3); the every-row cross-check (TestReservedFunctionCrossCheck) runs both.
+var catalogFunctionPath = true
+
+// matchScalarCall resolves a scalar function call of resolved arguments rargs, of types tys, through
+// the host signature matcher over the reserved registrations of its name and the host functions'
+// forms (builtin-registration.md §7 step 6c item 3; extensibility.md §4.2): a reserved registration
+// matching exactly — every argument its slot's type, a family slot's member — then a host signature
+// matching exactly; then the argument-coercion pass over every candidate, a tie going to the
+// earliest tier (D1 item 2), the reserved registrations first; then, with no candidate, the retry
+// with the bare string literals unknown-typed, the earliest tier with a candidate deciding (D1 item
+// 3). No candidate is 42883.
+func matchScalarCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	name := fc.Name
+	reg := hostRegistryOf(s)
+	reserved := reg.reservedTier().functionForms(name, len(tys))
+	if k := reservedExactForm(reserved, tys); k >= 0 {
+		return bindReservedCall(s, fc, reserved[k].entry, rargs, tys, nil, ag, params)
+	}
+	forms := reg.callForms(name, len(tys), nil, false)
+	if k, ok := hostExactSigMatch(formSigs(forms), formIndexes(forms), tys); ok {
+		return finishHostCall(s, fc, &forms[k], rargs, nil, false, params)
+	}
+	if len(reserved) > 0 {
+		forms = append(slices.Clip(reserved), forms...)
+	}
+	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, false, false, rargs, tys, ag, params); err != nil || ok {
+		return r, t, err
+	}
+	if literals := bareStringLiterals(fc.Args); literals != nil {
+		if r, t, ok, err := resolveHostLiteralCall(s, fc, forms, rargs, tys, literals, false, ag, params); err != nil || ok {
+			return r, t, err
+		}
+	}
+	return nil, resolvedType{}, noFuncOverload(name)
+}
+
+// reservedResult is the result type reserved function e decides over argument types tys: its fixed
+// type, or its rule's (promoted, same_as_input) over the arguments.
+func reservedResult(e *hostFuncEntry, tys []resolvedType) scalarType {
+	if !e.generic() {
+		return e.result.scalar
+	}
+	switch e.rule.kind {
+	case resultPromoted:
+		for i, sl := range e.slots {
+			if sl.kind == slotFamily {
+				return resolvedScalarType(tys[i])
+			}
+		}
+	case resultSameAs:
+		return resolvedScalarType(tys[e.rule.arg])
+	}
+	return e.rule.fixed.sig.scalar
+}

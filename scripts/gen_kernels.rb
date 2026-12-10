@@ -23,6 +23,7 @@ KERNELS = File.join(REPO, "spec", "functions", "kernels.toml")
 CLASSES = File.join(REPO, "spec", "types", "layout_classes.toml")
 SCALARS = File.join(REPO, "spec", "types", "scalars.toml")
 SCHEDULE = File.join(REPO, "spec", "cost", "schedule.toml")
+CATALOG = File.join(REPO, "spec", "functions", "catalog.toml")
 
 TARGETS = [
   ["impl/rust/src/kernels_gen.rs", :rust_file],
@@ -184,6 +185,54 @@ def go_hook_rows
   end.join("\n")
 end
 
+# The reserved component's function registrations (builtin-registration.md §7 step 6c item 3): one
+# per catalog.toml kind = "function" row a scalar kernel names, in catalog order, as the public
+# registration naming that kernel spells it — [name, argument types, result, kernel]. A row the
+# kernel names by its families is one registration over the row's slots (a family of several
+# members as a family slot, family:integer; a one-member family as its type); a row whose kernels
+# name exact argument types (abs(integer), to_char(integer, text)) is one registration per type
+# tuple, as PostgreSQL has abs(int2), abs(int4) and abs(int8). A promoted result is the family
+# slot's type (promoted), or with none the first argument's.
+def reserved_functions
+  @reserved_functions ||= begin
+    members = Hash.new { |h, f| h[f] = [] }
+    scalars.each { |t| members[t["family"]] << t["id"] }
+    family_of = scalars.to_h { |t| [t["id"], t["family"]] }
+    slot = ->(fam) { members[fam].length > 1 ? "family:#{fam}" : members[fam].fetch(0) }
+    rows = TomlRB.load_file(CATALOG).fetch("operator").select { |o| o["kind"] == "function" }
+    rows.flat_map do |row|
+      fams = row["arg_families"]
+      kernels.reject { |k| k[:window] || k[:aggregate] }.flat_map do |k|
+        k[:builtin].filter_map do |b|
+          next unless b[:name] == row["name"]
+
+          if b[:families]
+            next unless b[:families] == fams
+
+            args = fams.map(&slot)
+            result = row["result"]
+            if result == "promoted" && args.none? { |a| a.start_with?("family:") }
+              result = args.fetch(0)
+            end
+          else
+            next unless b[:args].length == fams.length && b[:args].each_with_index.all? { |t, i| family_of[t] == fams[i] }
+
+            args = b[:args]
+            result = row["result"] == "promoted" ? args.fetch(0) : row["result"]
+          end
+          [row["name"], args, result, k[:name]]
+        end
+      end
+    end
+  end
+end
+
+def go_reserved_functions
+  reserved_functions.map do |name, args, result, kernel|
+    "\t\tNewEngineKernelFunction(\"#{name}\", []string{#{str_list(args)}}, \"#{result}\", \"#{kernel}\"),"
+  end.join("\n")
+end
+
 def go_file
   rows = kernels.map do |k|
     [
@@ -313,6 +362,20 @@ def go_file
     // resolverHookRows is every resolver hook, in kernels.toml order.
     var resolverHookRows = [...]resolverHookRow{
     #{go_hook_rows}
+    }
+
+    // registerReservedFunctions registers jed's scalar functions — every catalog.toml function row
+    // an engine kernel implements, in catalog order — through the public registration a host makes,
+    // each naming its row's kernel (builtin-registration.md §7 step 6c item 3). It runs once per
+    // process, while the reserved tier is built and its builder seeds (reservedTier.registerFunctions).
+    func registerReservedFunctions(b *EnvironmentBuilder) {
+    	for _, f := range []*HostFunction{
+    #{go_reserved_functions}
+    	} {
+    		if err := b.RegisterFunction(f); err != nil {
+    			panic("BUG: registering a reserved function: " + err.Error())
+    		}
+    	}
     }
   GO
 end

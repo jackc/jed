@@ -337,7 +337,7 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 		}
 	}
 	if !ok {
-		chosen, _, matched, err := matchCoerced(s, fc, ids, sigOf, genOf, false, false, rargs, tys, sub, params, aggregateTiers(reg, ids))
+		chosen, _, matched, err := matchCoerced(s, fc, ids, sigOf, genOf, nil, false, false, rargs, tys, sub, params, aggregateTiers(reg, ids))
 		if err != nil {
 			return nil, nil, resolvedType{}, nil, err
 		}
@@ -346,7 +346,7 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 	if !ok {
 		if literals := bareStringLiterals(fc.Args); literals != nil {
 			var err error
-			if id, call, ok, err = matchHostLiteral(s, fc, ids, sigOf, genOf, rargs, tys, literals, false, sub, params, aggregateTiers(reg, ids)); err != nil {
+			if id, call, ok, err = matchHostLiteral(s, fc, ids, sigOf, genOf, nil, rargs, tys, literals, false, sub, params, aggregateTiers(reg, ids)); err != nil {
 				return nil, nil, resolvedType{}, nil, err
 			}
 		}

@@ -157,7 +157,11 @@ eval *logic* they dispatch to stays hand-written (§2).
   ordered-set fields (`direct_args`, `hypothetical`, `variadic`), from which a core attaches a catalog row's kernels
   and checks a registration naming one (`NewEngineKernelAggregate`, whose contract check reads the
   same slots: a polymorphic slot is met only by its own pseudo-type). Binding a kernel name to the node that runs it stays hand-written per
-  core, with a test that the two name sets agree. The same files carry the
+  core, with a test that the two name sets agree. The Go file also carries
+  `registerReservedFunctions`, the reserved component's `RegisterFunction` calls naming the row
+  kernels, generated from the kernels' `builtin` entries and `catalog.toml`'s results
+  ([builtin-registration.md §7](builtin-registration.md) step 6c item 3; Rust and TypeScript
+  following). The same files carry the
   **type codecs** (`[[codec]]`, `ENGINE_CODEC_ROWS` / `engineCodecRows`;
   [builtin-registration.md §3.6](builtin-registration.md) item 1): each codec's name, its type, that
   type's class and `bytes(n)` width (derived from `scalars.toml`), its typmod packing, session input

@@ -67,6 +67,12 @@ func hostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bo
 // result is checked against.
 func genericHostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, argSigs []hostSigType, argTypes []resolvedType, result resolvedType) (*rExpr, resolvedType) {
 	fn := reg.function(id)
+	if fn.ekernel != nil {
+		// A generic function naming an engine kernel (family slots, builtin-registration.md §7 step
+		// 6c item 3) is the built-in node running the kernel at the call's types.
+		sig, _ := sigOfResolved(result)
+		return engineKernelNode(fn, id, label, rargs, argTypes, sig, false), result
+	}
 	scalar := scalarNone
 	if sig, ok := sigOfResolved(result); ok && sig.host == nil {
 		scalar = sig.scalar
