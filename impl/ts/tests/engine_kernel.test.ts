@@ -156,8 +156,8 @@ test("engineKernels lists the generated catalog's offered kernels, row for row, 
   });
   const byName = new Map(list.map((info) => [info.name, info]));
   const add = byName.get("int64_add")!;
-  assert.deepEqual(add.args[0]!.classes, ["int64"]);
-  assert.deepEqual(add.args[0]!.types, ["i64"]);
+  assert.deepEqual(add.args[0]!.classes, ["int16", "int32", "int64"]);
+  assert.deepEqual(add.args[0]!.types, ["i16", "i32", "i64"]);
   assert.equal(add.traps, true);
   assert.equal(add.preservesEquality, false);
   assert.equal(add.volatility, "immutable");
@@ -189,16 +189,16 @@ test("a registration must meet the kernel's contract (22023); an unknown kernel 
       "money",
       "int64_add",
       "22023",
-      "engine kernel int64_add does not accept text as argument 1 (it takes a type of class int64)",
+      "engine kernel int64_add does not accept text as argument 1 (it takes a type of class int16 or a type of class int32 or a type of class int64)",
     ],
     [
-      ["money", "small"],
-      "money",
-      "int64_add",
+      ["small", "money"],
+      "i32",
+      "int32_add",
       "22023",
-      "engine kernel int64_add does not accept small as argument 2",
+      "engine kernel int32_add does not accept money as argument 2",
     ],
-    [["money", "i32"], "money", "int64_add", "22023", "does not accept i32 as argument 2"],
+    [["small", "i64"], "i32", "int32_add", "22023", "does not accept i64 as argument 2"],
     [
       ["money", "money"],
       "i32",
@@ -208,7 +208,7 @@ test("a registration must meet the kernel's contract (22023); an unknown kernel 
     ],
     [["money", "money"], "text", "int64_add", "22023", "does not return text"],
     [["money"], "money", "int64_add", "22023", "engine kernel int64_add takes 2 arguments, not 1"],
-    [["small", "small"], "small", "int64_add", "22023", "does not accept small as argument 1"],
+    [["money", "money"], "i32", "int32_add", "22023", "does not accept money as argument 1"],
     [["money", "money", "money"], "money", "int64_add", "22023", "takes 2 arguments, not 3"],
     [
       ["money"],
@@ -635,7 +635,7 @@ test("every operator row names its kernels, and the operator lookup picks the ro
     ["sub", 2, rt("timestamp"), nul, "interval", "timestamp_sub"],
     ["eq", 2, nul, nul, null, ""],
     ["eq", 2, rt("date"), rt("date"), null, ""],
-    ["add", 2, rt("i16"), rt("i64"), null, ""], // a promoting row runs at one type
+    ["add", 2, rt("i16"), rt("i64"), null, "int64_add"], // a per-pair row (int28pl) runs at its pair
   ];
   for (const [name, arity, a, b, result, want] of cases) {
     const got = operatorKernel(tier, name, arity, a, b, result)?.kernel.name ?? "";

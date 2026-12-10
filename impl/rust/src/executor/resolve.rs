@@ -112,6 +112,11 @@ fn resolve_arith(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
+    // Two untyped operands (a string literal or NULL each) match several arithmetic operators and
+    // none is best: PostgreSQL's 42725 (error-fields.md §11.7).
+    if is_unknown_literal(lhs) && is_unknown_literal(rhs) {
+        return Err(ambiguous_operator(binary_op_symbol(op), true));
+    }
     let is_str = |e: &Expr| matches!(e, Expr::Literal(Literal::Text(_), _));
     if matches!(op, BinaryOp::Sub) || (matches!(op, BinaryOp::Add) && is_str(lhs) != is_str(rhs)) {
         return resolve_arith_peeked(scope, op, lhs, rhs, agg, params);
@@ -129,7 +134,7 @@ fn resolve_arith_plain(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
-    let pair = resolve_operand_pair(scope, lhs, rhs, agg, params)?;
+    let pair = resolve_operator_operands(scope, lhs, rhs, agg, params)?;
     arith_node(op, pair, params)
 }
 
@@ -191,15 +196,14 @@ fn resolve_arith_peeked(
             }
         }
     }
-    // Arithmetic is overloaded across integer and decimal. Resolve the operand pair
-    // (an integer literal adapts to an integer sibling), then pick the family: both
-    // integer → integer arithmetic (promotion tower); at least one decimal → decimal
-    // arithmetic (the integer operand widens at eval); a text/boolean operand is a
-    // 42804 (spec/design/decimal.md §4).
+    // Arithmetic is overloaded across integer and decimal. Resolve the operand pair (a numeric
+    // literal keeps PostgreSQL's type, resolve_operator_operands), then pick the family: both
+    // integer → the integer pair's registration; at least one decimal → decimal arithmetic (the
+    // integer operand widens at eval); a text/boolean operand has no operator, 42883.
     let (rl, lt, rr, rt) = match (pre, peeked) {
         (Some(p), _) => p,
-        (None, Some(l)) => resolve_operand_pair_with_lhs(scope, l, rhs, agg, params)?,
-        (None, None) => resolve_operand_pair(scope, lhs, rhs, agg, params)?,
+        (None, Some(l)) => resolve_operator_operands_with_lhs(scope, l, rhs, agg, params)?,
+        (None, None) => resolve_operator_operands(scope, lhs, rhs, agg, params)?,
     };
     arith_node(op, (rl, lt, rr, rt), params)
 }
@@ -293,28 +297,27 @@ fn arith_node(
             resolved_type_of(result),
         ));
     }
-    // Float arithmetic (spec/design/float.md §5): float ⊕ float → float, mixed widths
-    // PROMOTE to f64 first (the implicit f32 → f64 cast). A float paired with
-    // any non-float family is a 42804 (the strict island), reported by require_numeric
-    // below since one side is Float. A pure float pair (or float × NULL) is handled here.
+    // Float arithmetic (spec/design/float.md §5): one registration per float type pair
+    // (PostgreSQL's float4pl, float48pl, float84pl, float8pl), f32 ⊕ f32 → f32 and any f64
+    // operand → f64, a mixed pair computed at f64 with no cast node. Float is a STRICT island —
+    // float ⊕ int/decimal value has no operator (42883; only a literal enters it, as f64). A bare
+    // NULL operand assumes the other side's float type, so `f + NULL` types as that float.
     if matches!(lt, ResolvedType::Float(_)) || matches!(rt, ResolvedType::Float(_)) {
-        match promote_float_arith(rl, &lt, rr, &rt) {
-            Some((rl, rr, result)) => {
-                let aop = match op {
-                    BinaryOp::Add => ArithOp::Add,
-                    BinaryOp::Sub => ArithOp::Sub,
-                    BinaryOp::Mul => ArithOp::Mul,
-                    BinaryOp::Div => ArithOp::Div,
-                    BinaryOp::Mod => ArithOp::Mod,
-                    _ => unreachable!(),
-                };
-                let fty = ResolvedType::Float(result);
-                return Ok((arith_row_node(aop, rl, rr, &fty, &fty, result), fty));
-            }
-            // A float paired with a non-float, non-NULL family — the strict island
-            // (int/decimal × float is 42804, spec/design/float.md §6).
-            None => return Err(no_operator(binary_op_symbol(op), &lt, &rt)),
-        }
+        let (l, r) = (operand_or_sibling(&lt, &rt), operand_or_sibling(&rt, &lt));
+        let (ResolvedType::Float(a), ResolvedType::Float(b)) = (l, r) else {
+            return Err(no_operator(binary_op_symbol(op), &lt, &rt));
+        };
+        let result = if a.rank() >= b.rank() { *a } else { *b };
+        let aop = match op {
+            BinaryOp::Add => ArithOp::Add,
+            BinaryOp::Sub => ArithOp::Sub,
+            BinaryOp::Mul => ArithOp::Mul,
+            BinaryOp::Div => ArithOp::Div,
+            BinaryOp::Mod => ArithOp::Mod,
+            _ => unreachable!(),
+        };
+        let node = arith_row_node(aop, rl, rr, l, r, result);
+        return Ok((node, ResolvedType::Float(result)));
     }
     if require_numeric_operand(&lt).is_err() || require_numeric_operand(&rt).is_err() {
         return Err(no_operator(binary_op_symbol(op), &lt, &rt));
@@ -327,18 +330,26 @@ fn arith_node(
         BinaryOp::Mod => ArithOp::Mod,
         _ => unreachable!(),
     };
-    let (result, rty) = if lt == ResolvedType::Decimal || rt == ResolvedType::Decimal {
-        (ScalarType::Decimal, ResolvedType::Decimal)
-    } else {
-        let p = promote(&lt, &rt);
-        (p, ResolvedType::Int(p))
+    if lt == ResolvedType::Decimal || rt == ResolvedType::Decimal {
+        let dec = ResolvedType::Decimal;
+        let node = arith_row_node(aop, rl, rr, &dec, &dec, ScalarType::Decimal);
+        return Ok((node, dec));
+    }
+    // The integer pair's registration (int24pl …), its result the higher-ranked type; a bare NULL
+    // assumes its sibling's type, two NULLs the i64 default.
+    let result = promote(&lt, &rt);
+    let rty = ResolvedType::Int(result);
+    let (l, r) = match (operand_or_sibling(&lt, &rt), operand_or_sibling(&rt, &lt)) {
+        (ResolvedType::Null, _) => (&rty, &rty),
+        pair => pair,
     };
-    Ok((arith_row_node(aop, rl, rr, &rty, &rty, result), rty))
+    let node = arith_row_node(aop, rl, rr, l, r, result);
+    Ok((node, rty))
 }
 
 /// The node of arithmetic operator `op` over `rl` and `rr`: its catalog row's kernel at `a` and
-/// `b`, the types the row runs at (a promoting row's operands promoted; a bare NULL takes the row
-/// its sibling and the result select), computing at `result` (builtin-registration.md §7 step 6c
+/// `b`, the types the row runs at (the operand pair as written; a bare NULL takes the row its
+/// sibling and the result select), computing at `result` (builtin-registration.md §7 step 6c
 /// item 1 (b)), from the process-wide reserved tier every registry shares. The resolver admits
 /// only operand types a row covers.
 #[inline(never)]
@@ -361,23 +372,19 @@ fn arith_row_node(
     bind_binary_operator(rk, rl, rr, Some(result), None)
 }
 
-/// A comparable operand pair's types as a comparison row runs at them — two integers at the wider,
-/// an integer beside a decimal at decimal, a mixed-width float pair at f64, bpchar beside text at
-/// text. A pair no catalog comparison row names (date, time, enum, jsonb, arrays, composites,
-/// ranges, host types, bpchar, two bare NULLs) finds no kernel at them and compares by its type's
-/// own order (D8).
+/// A comparable operand pair's types as a comparison row runs at them — an integer or float pair as
+/// written (one registration per type pair, builtin-registration.md §8 item 14), an integer beside a
+/// decimal at decimal, bpchar beside text at text. A pair no catalog comparison row names (date,
+/// time, enum, jsonb, arrays, composites, ranges, host types, bpchar, two bare NULLs) finds no
+/// kernel at them and compares by its type's own order (D8).
 pub(crate) fn comparison_operands<'a>(
     lt: &'a ResolvedType,
     rt: &'a ResolvedType,
 ) -> (Cow<'a, ResolvedType>, Cow<'a, ResolvedType>) {
     let both = |t: ResolvedType| (Cow::Owned(t.clone()), Cow::Owned(t));
     match (lt, rt) {
-        (ResolvedType::Int(_), ResolvedType::Int(_)) => both(ResolvedType::Int(promote(lt, rt))),
         (ResolvedType::Int(_), ResolvedType::Decimal)
         | (ResolvedType::Decimal, ResolvedType::Int(_)) => both(ResolvedType::Decimal),
-        (ResolvedType::Float(a), ResolvedType::Float(b)) if a != b => {
-            both(ResolvedType::Float(ScalarType::Float64))
-        }
         (ResolvedType::Bpchar, ResolvedType::Text) | (ResolvedType::Text, ResolvedType::Bpchar) => {
             both(ResolvedType::Text)
         }
@@ -448,7 +455,7 @@ fn resolve_comparison(
             Ok((rl, lt, rr, rt))
         })?,
         _ => {
-            let (rl, lt, rr, rt) = resolve_operand_pair(scope, lhs, rhs, agg, params)?;
+            let (rl, lt, rr, rt) = resolve_operator_operands(scope, lhs, rhs, agg, params)?;
             reconcile_host_comparison(scope, rl, lt, rr, rt, params)
         }
     };
@@ -456,14 +463,10 @@ fn resolve_comparison(
     outline(|| {
         classify_comparable(&lt, &rt)
             .map_err(|e| comparison_operator_error(e, binary_op_symbol(op), &lt, &rt))?;
-        // A mixed-width float comparison promotes the f32 side to f64 first (the
-        // implicit cast — spec/design/float.md §2/§3), so the runtime compare sees one width.
-        let (rl, rr) = match (&lt, &rt) {
-            (ResolvedType::Float(a), ResolvedType::Float(b)) if a != b => {
-                (widen_float_to_f64(rl, &lt), widen_float_to_f64(rr, &rt))
-            }
-            _ => promote_bpchar_text(rl, &lt, rr, &rt),
-        };
+        // A mixed-width float pair is its own registration (float48eq), compared at f64 in one
+        // node; an exactly-f32 constant beside an f32 operand narrows so a key keeps its bounds.
+        let (rl, lt, rr, rt) = narrow_exact_float_constant(rl, lt, rr, rt);
+        let (rl, rr) = promote_bpchar_text(rl, &lt, rr, &rt);
         let cop = match op {
             BinaryOp::Eq => CmpOp::Eq,
             BinaryOp::Ne => CmpOp::Ne,
@@ -1718,13 +1721,20 @@ pub(crate) fn resolve_scalar_array_operands(
         }
         _ => fa.into_pair(),
     };
-    // If the array resolved to `E[]` and `x` is an adaptable bare literal, adapt `x` to `E` (with a
-    // range check) — exactly the operand pairing `=` uses (`5 = ANY(i32[]_col)` lands `x` on i32).
+    // If the array resolved to `E[]` and `x` is an adaptable bare literal, resolve `x` beside `E`
+    // exactly as `=` pairs its operands (resolve_operator_operand): a numeric literal keeps
+    // PostgreSQL's type (`100000 = ANY(i16[]_col)` is int4 = int2, `0.1 = ANY(f32[]_col)` f64 =
+    // f32), anything else adapts to `E`.
     if let ResolvedType::Array(e) = &at
         && is_adaptable_operand(lhs)
         && let Some(s) = elem_scalar_hint(e)
     {
-        (rl, lt) = resolve(scope, lhs, Some(s), agg, params)?;
+        let hint = if matches!(**e, ResolvedType::Int(_) | ResolvedType::Float(_)) {
+            operator_operand_hint(lhs, e)
+        } else {
+            Some(s)
+        };
+        (rl, lt) = resolve(scope, lhs, hint, agg, params)?;
     }
     // A bare string literal or parameter `x` beside an enum array takes the element's enum type
     // (`'sad' = ANY(moods)`, enum.md §2).
@@ -2346,9 +2356,45 @@ pub(crate) fn resolve_operand_pair(
     Ok((rl, lt, rr, rt))
 }
 
-/// [`resolve_operand_pair`] for a non-adaptable LHS already resolved (with no hint) to `(rl, lt)`.
+/// Resolve the operand pair of an arithmetic or comparison operator (`+ - * / %`, `= <> < <= > >=`,
+/// IS [NOT] DISTINCT FROM and the forms built on `=`) as PostgreSQL types it
+/// (builtin-registration.md §8 item 14): a numeric literal keeps its own type rather than its
+/// sibling's width — an integer literal is i32, or i64 when it does not fit (PostgreSQL's int4 and
+/// int8), a decimal literal decimal — and the operator's per-pair registration runs at the pair as
+/// written (`i16col + 1` is int2 + int4, an i32). A numeric literal beside a float enters the float
+/// island as f64, the cheaper of its two literal rows (compare.toml), so `f32col = 1.1` is f32 = f64
+/// as PostgreSQL's float48eq is. An unknown operand (a bind parameter, a string literal) assumes the
+/// other operand's type, a parameter beside a numeric literal that literal's type.
+pub(crate) fn resolve_operator_operands(
+    scope: &Scope,
+    lhs: &Expr,
+    rhs: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType, RExpr, ResolvedType)> {
+    // Few temporaries on purpose: this frame is on the recursive path of every operator chain
+    // (spec/design/cost.md §7.1).
+    if !is_adaptable_operand(lhs) {
+        let l = resolve(scope, lhs, None, agg, params)?;
+        return resolve_operator_operands_with_lhs(scope, l, rhs, agg, params);
+    }
+    if !is_adaptable_operand(rhs) {
+        let (rr, rt) = resolve(scope, rhs, None, agg, params)?;
+        let (rl, lt) = resolve_operator_operand(scope, lhs, &rt, agg, params)?;
+        return Ok((rl, lt, rr, rt));
+    }
+    // Two adaptable operands: each numeric literal takes its own type, and a parameter the other
+    // operand's literal type; a parameter beside a parameter or a string literal keeps the i64
+    // default.
+    let (rl, lt) = resolve(scope, lhs, Some(literal_pair_hint(lhs, rhs)), agg, params)?;
+    let (rr, rt) = resolve(scope, rhs, Some(literal_pair_hint(rhs, lhs)), agg, params)?;
+    Ok((rl, lt, rr, rt))
+}
+
+/// [`resolve_operator_operands`] for a non-adaptable LHS already resolved (with no hint) to
+/// `(rl, lt)`.
 #[inline(never)]
-pub(crate) fn resolve_operand_pair_with_lhs(
+pub(crate) fn resolve_operator_operands_with_lhs(
     scope: &Scope,
     (rl, lt): (RExpr, ResolvedType),
     rhs: &Expr,
@@ -2356,11 +2402,67 @@ pub(crate) fn resolve_operand_pair_with_lhs(
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType, RExpr, ResolvedType)> {
     let (rr, rt) = if is_adaptable_operand(rhs) {
-        resolve_adapted(scope, rhs, &lt, agg, params)?
+        resolve_operator_operand(scope, rhs, &lt, agg, params)?
     } else {
         resolve(scope, rhs, None, agg, params)?
     };
     Ok((rl, lt, rr, rt))
+}
+
+/// Resolve an adaptable operand `e` of an arithmetic or comparison operator whose other operand has
+/// type `other` ([`resolve_operator_operands`]): a bare parameter facing a container takes the
+/// container's type (api.md §5); otherwise `e` resolves with [`operator_operand_hint`]'s type.
+#[inline(never)]
+fn resolve_operator_operand(
+    scope: &Scope,
+    e: &Expr,
+    other: &ResolvedType,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    match adopt_container_param(scope, e, other, params)? {
+        Some(adopted) => Ok(adopted),
+        None => resolve(scope, e, operator_operand_hint(e, other), agg, params),
+    }
+}
+
+/// The type an adaptable operand `e` of an arithmetic or comparison operator takes beside an operand
+/// of type `other` ([`resolve_operator_operands`]): an integer literal beside an integer or a NULL is
+/// i32 or i64 by its value, a numeric literal beside a float f64; anything else assumes the other
+/// operand's type ([`ctx_of`]).
+pub(crate) fn operator_operand_hint(e: &Expr, other: &ResolvedType) -> Option<ScalarType> {
+    match (e, other) {
+        (Expr::Literal(Literal::Int(_) | Literal::Decimal(_), _), ResolvedType::Float(_)) => {
+            Some(ScalarType::Float64)
+        }
+        (Expr::Literal(Literal::Int(v), _), ResolvedType::Int(_) | ResolvedType::Null) => {
+            Some(integer_literal_type(*v))
+        }
+        _ => ctx_of(other),
+    }
+}
+
+/// The type adaptable operand `e` takes beside the adaptable operand `other`
+/// ([`resolve_operator_operands`]): an integer literal its own type; a parameter an integer or
+/// decimal literal sibling's type; anything else the i64 default (a decimal or string literal
+/// ignores it).
+fn literal_pair_hint(e: &Expr, other: &Expr) -> ScalarType {
+    match (e, other) {
+        (Expr::Literal(Literal::Int(v), _), _) => integer_literal_type(*v),
+        (Expr::Param(_, _), Expr::Literal(Literal::Int(v), _)) => integer_literal_type(*v),
+        (Expr::Param(_, _), Expr::Literal(Literal::Decimal(_), _)) => ScalarType::Decimal,
+        _ => ScalarType::Int64,
+    }
+}
+
+/// The type PostgreSQL gives an integer literal of value `v`: int4 when it fits, else int8 (a
+/// magnitude beyond i64 never lexes, grammar.md §4).
+pub(crate) fn integer_literal_type(v: i64) -> ScalarType {
+    if ScalarType::Int32.in_range(v) {
+        ScalarType::Int32
+    } else {
+        ScalarType::Int64
+    }
 }
 
 /// Resolve the adaptable operand `e` against its sibling's type `sibling`: a bare parameter facing
@@ -2916,35 +3018,49 @@ pub(crate) fn widen_float_to_f64(node: RExpr, ty: &ResolvedType) -> RExpr {
     }
 }
 
-/// Resolve a float arithmetic pair to `(lhs, rhs, result_width)` with mixed widths promoted to
-/// f64 (spec/design/float.md §5). Returns `None` when the pair is NOT a pure float pair (one
-/// side is a non-float, non-NULL family) — the caller then raises the strict-island 42804. A
-/// `float × NULL` pair adopts the float side's width (the NULL propagates at eval).
-pub(crate) fn promote_float_arith(
+/// The comparisons' (and IS [NOT] DISTINCT FROM's) rewrite of an f32 operand compared with an f64
+/// constant that is exactly an f32 value (`f32col = 2.5`, PostgreSQL's float48eq) to the f32
+/// comparison with that constant: the same comparison, since widening f32 to f64 is exact and
+/// order-preserving, so a float key keeps its bounds (builtin-registration.md §8 item 14). Any other
+/// pair is returned unchanged.
+pub(crate) fn narrow_exact_float_constant(
     rl: RExpr,
-    lt: &ResolvedType,
+    lt: ResolvedType,
     rr: RExpr,
-    rt: &ResolvedType,
-) -> Option<(RExpr, RExpr, ScalarType)> {
-    use ResolvedType::{Float, Null};
-    let width = match (lt, rt) {
-        (Float(a), Float(b)) => {
-            if a.rank() >= b.rank() {
-                *a
-            } else {
-                *b
+    rt: ResolvedType,
+) -> (RExpr, ResolvedType, RExpr, ResolvedType) {
+    let exact = |c: &RExpr| match c {
+        RExpr::ConstFloat64(f) if f64::from(*f as f32) == *f => Some(*f as f32),
+        _ => None,
+    };
+    let f32t = ResolvedType::Float(ScalarType::Float32);
+    match (&lt, &rt) {
+        (ResolvedType::Float(ScalarType::Float32), ResolvedType::Float(ScalarType::Float64)) => {
+            if let Some(n) = exact(&rr) {
+                return (rl, lt, RExpr::ConstFloat32(n), f32t);
             }
         }
-        (Float(a), Null) | (Null, Float(a)) => *a,
-        _ => return None,
-    };
-    // Promote a f32 operand to the common width when the result is f64.
-    let (rl, rr) = if width == ScalarType::Float64 {
-        (widen_float_to_f64(rl, lt), widen_float_to_f64(rr, rt))
+        (ResolvedType::Float(ScalarType::Float64), ResolvedType::Float(ScalarType::Float32)) => {
+            if let Some(n) = exact(&rl) {
+                return (RExpr::ConstFloat32(n), f32t, rr, rt);
+            }
+        }
+        _ => {}
+    }
+    (rl, lt, rr, rt)
+}
+
+/// An operator operand's type, or for a bare NULL its sibling's: PostgreSQL's unknown operand
+/// assumes the other operand's type.
+pub(crate) fn operand_or_sibling<'a>(
+    t: &'a ResolvedType,
+    sibling: &'a ResolvedType,
+) -> &'a ResolvedType {
+    if matches!(t, ResolvedType::Null) {
+        sibling
     } else {
-        (rl, rr)
-    };
-    Some((rl, rr, width))
+        t
+    }
 }
 
 /// The promotion-tower result type of two arithmetic operands: the higher-ranked

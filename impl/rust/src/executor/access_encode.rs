@@ -7511,8 +7511,10 @@ pub(crate) fn const_source(
         // bound encoder keys it by its class (indexes.md §5.1, host-types.md §8).
         RExpr::ConstHost(v) => Some(BoundSrc::Host(v.clone())),
         RExpr::ConstDecimal(d) if pk_type.is_decimal() => Some(BoundSrc::Decimal(d.clone())),
-        RExpr::ConstFloat32(v) if pk_type == ScalarType::Float32 => Some(BoundSrc::Float32(*v)),
-        RExpr::ConstFloat64(v) if pk_type == ScalarType::Float64 => Some(BoundSrc::Float64(*v)),
+        // Either width bounds either float key (a per-pair float comparison); encode_bound_key
+        // converts it exactly or finds no equal key.
+        RExpr::ConstFloat32(v) if pk_type.is_float() => Some(BoundSrc::Float32(*v)),
+        RExpr::ConstFloat64(v) if pk_type.is_float() => Some(BoundSrc::Float64(*v)),
         RExpr::ConstInterval(iv) if pk_type.is_interval() => Some(BoundSrc::Interval(*iv)),
         RExpr::OuterColumn { level, index } => Some(BoundSrc::Outer {
             level: *level,
@@ -8357,8 +8359,8 @@ pub(crate) fn encode_bound_key(
         // A host value's key is its body's bytea key (host-types.md §8).
         BoundSrc::Host(v) => encode_value_key(pk_ty, v, coll),
         BoundSrc::Decimal(d) => BoundKey::Key(d.encode_key()),
-        BoundSrc::Float32(v) => BoundKey::Key(encode_f32_key(*v)),
-        BoundSrc::Float64(v) => BoundKey::Key(encode_f64_key(*v)),
+        BoundSrc::Float32(v) => encode_value_key(pk_ty, &Value::Float32(*v), coll),
+        BoundSrc::Float64(v) => encode_value_key(pk_ty, &Value::Float64(*v), coll),
         BoundSrc::Interval(iv) => BoundKey::Key(iv.encode_key()),
         BoundSrc::Param(i) => encode_value_key(pk_ty, &params[*i], coll),
         // A correlated reference: column `index` of the enclosing row `level` hops out — the same
@@ -8504,6 +8506,21 @@ pub(crate) fn encode_value_key(pk_ty: ScalarType, v: &Value, coll: Option<&Colla
         Value::Interval(iv) => BoundKey::Key(iv.encode_key()),
         Value::Float32(v) if pk_ty == ScalarType::Float32 => BoundKey::Key(encode_f32_key(*v)),
         Value::Float64(v) if pk_ty == ScalarType::Float64 => BoundKey::Key(encode_f64_key(*v)),
+        // A float of the other width (a per-pair float comparison, f32 = f64) is first converted
+        // to the key's type, as an `= ANY` element is (point_value): an f32 is the equal f64; an
+        // f64 is that f32 when exactly one, else it equals no key (OutOfRange: an empty equality, a
+        // dropped range half-bound).
+        Value::Float32(v) if pk_ty == ScalarType::Float64 => {
+            BoundKey::Key(encode_f64_key(f64::from(*v)))
+        }
+        Value::Float64(v) if pk_ty == ScalarType::Float32 => {
+            let n = *v as f32;
+            if v.is_nan() || f64::from(n) == *v {
+                BoundKey::Key(encode_f32_key(n))
+            } else {
+                BoundKey::OutOfRange
+            }
+        }
         _ => BoundKey::OutOfRange,
     }
 }

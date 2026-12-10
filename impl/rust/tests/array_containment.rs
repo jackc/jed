@@ -138,8 +138,9 @@ fn precedence_and_associativity() {
         val(&mut db, "SELECT ARRAY[1,2] || ARRAY[3] @> ARRAY[3]"),
         "true"
     );
-    // @> binds looser than `+`: only the array operands are involved.
-    assert_eq!(val(&mut db, "SELECT ARRAY[3] @> ARRAY[1 + 2]"), "true");
+    // @> binds looser than `+`: only the array operands are involved (1 + 2 alone is i32, the
+    // bare ARRAY[3] i64[]).
+    assert_eq!(val(&mut db, "SELECT ARRAY[3] @> ARRAY[1 + 2::i64]"), "true");
     // @> binds tighter than `=`: `a @> b = c` is `(a @> b) = c`.
     assert_eq!(val(&mut db, "SELECT ARRAY[1,2] @> ARRAY[2] = true"), "true");
 }

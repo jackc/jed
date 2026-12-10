@@ -44,7 +44,7 @@ fn main() -> jed::Result<()> {
     // The kernels a function may name, with their contracts.
     for k in jed::engine_kernels() {
         if k.name == "int64_add" {
-            // int64_add ["int64"] ["i64"] cost 1
+            // int64_add ["int16", "int32", "int64"] ["i16", "i32", "i64"] cost 1
             println!("{} {:?} {:?} cost {}", k.name, k.args[0].classes, k.args[0].types, k.cost);
         }
     }

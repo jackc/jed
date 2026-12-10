@@ -50,7 +50,7 @@ func main() {
 	// The kernels a function may name, with their contracts.
 	for _, k := range jed.EngineKernels() {
 		if k.Name == "int64_add" {
-			// int64_add [int64] [i64] cost 1
+			// int64_add [int16 int32 int64] [i16 i32 i64] cost 1
 			fmt.Println(k.Name, k.Args[0].Classes, k.Args[0].Types, "cost", k.Cost)
 		}
 	}

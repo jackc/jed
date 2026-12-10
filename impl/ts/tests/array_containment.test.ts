@@ -75,7 +75,7 @@ test("@> — precedence and literal adaptation", () => {
   const db = memDb().session();
   const cases: [string, string][] = [
     ["SELECT ARRAY[1,2] || ARRAY[3] @> ARRAY[3]", "true"], // (a||b) @> c — shares ||'s rung
-    ["SELECT ARRAY[3] @> ARRAY[1 + 2]", "true"], // binds looser than +
+    ["SELECT ARRAY[3] @> ARRAY[1 + 2::i64]", "true"], // binds looser than + (1 + 2 alone is i32, the bare ARRAY[3] i64[])
     ["SELECT ARRAY[1,2] @> ARRAY[2] = true", "true"], // binds tighter than =
     ["SELECT '{1,2,3}'::i32[] @> ARRAY[2]", "true"], // bare ARRAY adapts to i32
     ["SELECT '{2}'::i32[] <@ ARRAY[1,2,3]", "true"],

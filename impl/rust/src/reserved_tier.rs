@@ -509,9 +509,9 @@ impl ReservedTier {
     }
 
     /// Index every operator row with concrete argument families by the scalar type tuples it runs
-    /// at: every tuple of its families' types, or, for a row whose operands promote to one common
-    /// type first (`arg_resolution = "promote"`), each type with itself (verify.rb check 28's
-    /// tuples). A polymorphic row is looked up by its families ([`poly_kernel`](Self::poly_kernel)).
+    /// at: every tuple of its families' types, PostgreSQL's per-pair operators
+    /// (builtin-registration.md §8 item 14; verify.rb check 28's tuples). A polymorphic row is
+    /// looked up by its families ([`poly_kernel`](Self::poly_kernel)).
     fn index_operator_kernels(&mut self) {
         let members = |fam: &str| -> Vec<ScalarType> {
             ScalarType::all()
@@ -525,14 +525,9 @@ impl ReservedTier {
             if o.kind == "function" || is_polymorphic_row(o) {
                 continue;
             }
-            let promoting = o.arg_resolution == "promote"
-                && o.arity == 2
-                && o.arg_families[0] == o.arg_families[1];
             let mut tuples: Vec<(ScalarType, Option<ScalarType>)> = Vec::new();
             if o.arity == 1 {
                 tuples.extend(members(o.arg_families[0]).into_iter().map(|a| (a, None)));
-            } else if promoting {
-                tuples.extend(members(o.arg_families[0]).into_iter().map(|a| (a, Some(a))));
             } else {
                 for a in members(o.arg_families[0]) {
                     for b in members(o.arg_families[1]) {
@@ -569,9 +564,8 @@ impl ReservedTier {
         &self.row_kernels[(r >> 16) as usize][(r & 0xFFFF) as usize]
     }
 
-    /// The kernel of operator row `name` (catalog.toml's internal name: `add`, `eq`, …) at the types
-    /// the row runs at — a promoting row's operands already promoted to one type — `b` absent for a
-    /// unary row; `None` when no row of `name` runs at them (a comparison over a type the catalog has
+    /// The kernel of operator row `name` (catalog.toml's internal name: `add`, `eq`, …) at the
+    /// operand types, `b` absent for a unary row; `None` when no row of `name` runs at them (a comparison over a type the catalog has
     /// no row for, compared by its type's order, D8). A bare NULL operand takes the row its sibling's
     /// type and, when given, the call's result type `result` select — the first such row in catalog
     /// order; with no typed operand there is none.
@@ -637,18 +631,18 @@ impl ReservedTier {
             if !matches {
                 continue;
             }
-            // The NULL operand takes its sibling's type in a promoting row, else its family's
-            // parameter type.
-            let promoting = o.arity == 2
-                && o.arg_resolution == "promote"
-                && o.arg_families[0] == o.arg_families[1];
+            // The NULL operand assumes its sibling's type when its slot admits it (PostgreSQL's
+            // unknown operand), else its family's parameter type.
             let bound: Vec<ResolvedType> = tys
                 .iter()
                 .enumerate()
                 .map(|(j, t)| {
                     if !matches!(t, ResolvedType::Null) {
                         t.clone()
-                    } else if promoting {
+                    } else if o.arity == 2
+                        && !matches!(tys[1 - j], ResolvedType::Null)
+                        && family_matches(o.arg_families[j], &tys[1 - j])
+                    {
                         tys[1 - j].clone()
                     } else if let Some(st) = family_param_type(o.arg_families[j]) {
                         resolved_type_of(st)
@@ -1477,8 +1471,8 @@ mod tests {
             ),
             ("eq", null.clone(), Some(null.clone()), None, ""),
             ("eq", rt(S::Date), Some(rt(S::Date)), None, ""),
-            // A promoting row runs at one type.
-            ("add", rt(S::Int16), Some(rt(S::Int64)), None, ""),
+            // A per-pair row (int28pl) runs at its pair.
+            ("add", rt(S::Int16), Some(rt(S::Int64)), None, "int64_add"),
         ];
         for (name, a, b, result, want) in cases {
             let got = tier

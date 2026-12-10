@@ -649,11 +649,19 @@ pub(crate) fn variadic_func_id(name: &str) -> VariadicFunc {
 }
 
 /// The result `ScalarType` of a scalar function from its catalog `result` code (functions.md §9):
-/// "promoted" = the (single) operand's own type; otherwise the code is a literal scalar-type id
-/// (e.g. "decimal", "f64", "interval", "i16", "timestamptz", "uuid") naming the result.
+/// "promoted" = the operand types' common type, the higher-ranked (PostgreSQL's `oprresult` for
+/// every integer and float operator pair: int24pl is int4, float48pl float8); otherwise the code is
+/// a literal scalar-type id (e.g. "decimal", "f64", "interval", "i16", "timestamptz", "uuid")
+/// naming the result.
 pub(crate) fn scalar_result_type(code: &str, arg_tys: &[ResolvedType]) -> ScalarType {
     if code == "promoted" {
-        return resolved_scalar_type(&arg_tys[0]);
+        let mut res = resolved_scalar_type(&arg_tys[0]);
+        for t in &arg_tys[1..] {
+            if let Some(st) = resolved_to_scalar(t).filter(|st| st.rank() > res.rank()) {
+                res = st;
+            }
+        }
+        return res;
     }
     ScalarType::from_name(code)
         .unwrap_or_else(|| unreachable!("scalar_result_type: unknown result code {code}"))

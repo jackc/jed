@@ -17457,7 +17457,12 @@ export class Engine {
           const rv = residentValue(qv);
           if (rv.kind === "host" && !hostFits(c.hostKey, rv)) return none;
         }
-        gq.push({ skey: encodeKeyValue(c.scalarType!, qv, null) });
+        // A query of another width of the key's family (an i32 beside an i16 key, an f64 beside an
+        // f32 one — a per-pair operator, builtin-registration.md §8 item 14) is the key's value when
+        // it converts exactly; otherwise no key equals it.
+        const pv = pointValue(c.scalarType!, qv);
+        if (pv === null) return none;
+        gq.push({ skey: encodeKeyValue(c.scalarType!, pv, null) });
         allAny = false;
         continue;
       }
@@ -38004,6 +38009,10 @@ function statisticsKeyValue(value: Value, ty: Type): Value | null {
   if (ty.scalar === "decimal" && value.kind === "int") {
     return decimalValue(Decimal.fromBigInt(value.int));
   }
+  if ((ty.scalar === "f32" || ty.scalar === "f64") && (value.kind === "f32" || value.kind === "f64")) {
+    // A float of the other width (a per-pair float comparison): exactly converted, or none.
+    return pointValue(ty.scalar, value);
+  }
   const compatible =
     ((ty.scalar === "i16" || ty.scalar === "i32" || ty.scalar === "i64") && value.kind === "int") ||
     (ty.scalar === "boolean" && value.kind === "bool") ||
@@ -45301,8 +45310,10 @@ export function isConstSource(e: RExpr, pkType: ScalarType, siblingRange: Column
       return isDecimal(pkType);
     case "constInterval":
       return isInterval(pkType);
+    // Either width bounds either float key (a per-pair float comparison); encodeBoundKey converts
+    // it exactly or finds no equal key.
     case "constFloat":
-      return e.ty === pkType;
+      return pkType === "f32" || pkType === "f64";
     default:
       return false;
   }
@@ -45594,10 +45605,11 @@ export function encodeBoundKey(
     case "constDecimal":
       return { kind: "key", key: src.value.encodeKey() };
     case "constFloat":
-      return {
-        kind: "key",
-        key: src.ty === "f32" ? encodeFloat32Key(src.value) : encodeFloat64Key(src.value),
-      };
+      return encodeValueKey(
+        pkType,
+        src.ty === "f32" ? float32Value(src.value) : float64Value(src.value),
+        coll,
+      );
     case "constInterval":
       return { kind: "key", key: intervalEncodeKey(src.value) };
     case "param":
@@ -45643,11 +45655,16 @@ export function encodeTextBound(s: string, coll: Collation | null): BoundKey {
 export function encodeValueKey(pkType: ScalarType, v: Value, coll: Collation | null): BoundKey {
   if (v.kind === "null") return { kind: "null" };
   // A promoted source (an integer sibling/outer column against a decimal key, or a decimal one
-  // against an integer key — the comparison widened int → decimal) is first converted to the key's
-  // type, as an `= ANY` element is (pointValue, cost.md §3): an integer is the equal decimal; a
-  // decimal is that integer when it is integral and in range, else it equals no key (outOfRange: an
-  // empty equality, a dropped range half-bound).
-  if ((isDecimal(pkType) && v.kind === "int") || (isInteger(pkType) && v.kind === "decimal")) {
+  // against an integer key — the comparison widened int → decimal) or a float of the other width (a
+  // per-pair float comparison, f32 = f64) is first converted to the key's type, as an `= ANY`
+  // element is (pointValue, cost.md §3): an integer is the equal decimal; a decimal is that integer
+  // when it is integral and in range; an f32 the equal f64; an f64 that f32 when exactly one, else
+  // it equals no key (outOfRange: an empty equality, a dropped range half-bound).
+  if (
+    (isDecimal(pkType) && v.kind === "int") ||
+    (isInteger(pkType) && v.kind === "decimal") ||
+    ((pkType === "f32" || pkType === "f64") && (v.kind === "f32" || v.kind === "f64"))
+  ) {
     const pv = pointValue(pkType, v);
     if (pv === null) return { kind: "outOfRange" };
     v = pv;
@@ -55954,13 +55971,40 @@ export function resolvedScalarType(t: ResolvedType): ScalarType {
 }
 
 // scalarResultType is the result ScalarType of a scalar function from its catalog result code
-// (functions.md §9): "promoted" = the (single) operand's own type; otherwise the code is a literal
-// scalar-type id (e.g. "decimal", "f64", "interval", "i16", "timestamptz", "uuid").
+// (functions.md §9): "promoted" = the operand types' common type, the higher-ranked (PostgreSQL's
+// oprresult for every integer and float operator pair: int24pl is int4, float48pl float8);
+// otherwise the code is a literal scalar-type id (e.g. "decimal", "f64", "interval", "i16",
+// "timestamptz", "uuid").
 export function scalarResultType(code: string, tys: ResolvedType[]): ScalarType {
-  if (code === "promoted") return resolvedScalarType(tys[0]!);
+  if (code === "promoted") {
+    let res = resolvedScalarType(tys[0]!);
+    for (let i = 1; i < tys.length; i++) {
+      const st = resolvedScalarType(tys[i]!);
+      if (promotedRank(st) > promotedRank(res)) res = st;
+    }
+    return res;
+  }
   const ty = scalarTypeFromName(code);
   if (ty === undefined) throw new Error("scalarResultType: unknown result code " + code);
   return ty;
+}
+
+// promotedRank is t's promotion-tower rank within its family (i16 < i32 < i64, and the separate
+// f32 < f64), 0 for any other type; ranks compare only within one family. Mirrors impl/go/types.go
+// scalarType.Rank.
+function promotedRank(t: ScalarType): number {
+  switch (t) {
+    case "i16":
+    case "f32":
+      return 1;
+    case "i32":
+    case "f64":
+      return 2;
+    case "i64":
+      return 3;
+    default:
+      return 0;
+  }
 }
 
 // aggregateHasStar reports whether aggregate surface (the exact call name, matched against the

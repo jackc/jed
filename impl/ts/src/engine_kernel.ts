@@ -1109,23 +1109,18 @@ function isPolymorphicRow(o: OperatorDesc): boolean {
 
 // indexOperatorKernels indexes every operator row of tier t with concrete argument families by the
 // scalar type tuples it runs at (ReservedTier.opKernels; builtin-registration.md §7 step 6c item 1
-// (b)): every tuple of its families' types, or, for a row whose operands promote to one common type
-// first (arg_resolution = "promote"), each type with itself (verify.rb check 28's tuples). A
-// polymorphic row is looked up by its families (polyKernel). Mirrors impl/go/reserved_tier.go
-// indexOperatorKernels.
+// (b)): every tuple of its families' types, PostgreSQL's per-pair operators (builtin-registration.md
+// §8 item 14; verify.rb check 28's tuples). A polymorphic row is looked up by its families
+// (polyKernel). Mirrors impl/go/reserved_tier.go indexOperatorKernels.
 function indexOperatorKernels(t: ReservedTier): void {
   const idx: OperatorKernelIndex = new Map();
   const members = (fam: string): ScalarType[] =>
     ALL_SCALAR_TYPES.filter((st) => familyMatches(fam, resolvedTypeOf(st)));
   for (const o of t.operators) {
     if (o.kind === "function" || isPolymorphicRow(o)) continue;
-    const promoting =
-      o.argResolution === "promote" && o.arity === 2 && o.argFamilies[0] === o.argFamilies[1];
     const tuples: [ScalarType, ScalarType | ""][] = [];
     if (o.arity === 1) {
       for (const a of members(o.argFamilies[0]!)) tuples.push([a, ""]);
-    } else if (promoting) {
-      for (const a of members(o.argFamilies[0]!)) tuples.push([a, a]);
     } else {
       for (const a of members(o.argFamilies[0]!)) {
         for (const b of members(o.argFamilies[1]!)) tuples.push([a, b]);
@@ -1156,11 +1151,10 @@ function indexOperatorKernels(t: ReservedTier): void {
 }
 
 // operatorKernel is the kernel of operator row name (catalog.toml's internal name: "add", "eq", …)
-// of arity 1 or 2 in tier t at the types the row runs at — a promoting row's operands already
-// promoted to one type — with b ignored for a unary row; null when no row of name runs at them (a
-// comparison over a type the catalog has no row for, compared by its type's order, D8). A bare NULL
-// operand takes the row its sibling's type and, unless null, the call's result type select — the
-// first such row in catalog order; with no typed operand there is none.
+// of arity 1 or 2 in tier t at the operand types, with b ignored for a unary row; null when no row
+// of name runs at them (a comparison over a type the catalog has no row for, compared by its type's
+// order, D8). A bare NULL operand takes the row its sibling's type and, unless null, the call's
+// result type select — the first such row in catalog order; with no typed operand there is none.
 export function operatorKernel(
   t: ReservedTier,
   name: string,
@@ -1191,14 +1185,15 @@ export function operatorKernel(
       match &&= ty.kind === "null" || familyMatches(o.argFamilies[j]!, ty);
     }
     if (!match) continue;
-    // The NULL operand takes its sibling's type in a promoting row, else its family's first type.
-    const promoting = o.argResolution === "promote" && o.argFamilies[0] === o.argFamilies[1];
+    // The NULL operand assumes its sibling's type when its slot admits it (PostgreSQL's unknown
+    // operand), else its family's first type.
     const bound: ResolvedType[] = [];
     for (let j = 0; j < tys.length; j++) {
       const ty = tys[j]!;
       let bt = ty;
       if (ty.kind === "null") {
-        if (promoting) bt = tys[1 - j]!;
+        const sib = o.arity === 2 ? tys[1 - j]! : null;
+        if (sib !== null && sib.kind !== "null" && familyMatches(o.argFamilies[j]!, sib)) bt = sib;
         else {
           const st = familyParamType(o.argFamilies[j]!);
           if (st !== null) bt = resolvedTypeOf(st);

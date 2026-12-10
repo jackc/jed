@@ -367,8 +367,9 @@ functions `text_lower`, `text_upper`, `text_length`, `text_concat`, `text_btrim`
 `text_rtrim` and `text_substr`, and the kernels of jed's built-in scalar functions (`float_abs`,
 `decimal_sqrt`, `text_lpad`, `timestamptz_to_char`, `uuid_v7`, …). The sequence functions and the
 regular-expression `substring` stay unlisted. Each has a **contract**. An integer kernel takes host
-types of its [layout class](../host-types/) (`int64_add` takes any `int64`-class type, and `i64`). A
-text kernel takes `text` only. A parameter may also name a **family** the kernel accepts in every
+types of its [layout class](../host-types/) (`int32_add` takes any `int16`- or `int32`-class type;
+`int64_add` any `int16`-, `int32`- or `int64`-class type, widening a narrower operand exactly as
+PostgreSQL's `int28pl` does). A text kernel takes `text` only. A parameter may also name a **family** the kernel accepts in every
 member (`family:float` for `float_abs`), with a `promoted` result: the call computes at its
 argument's type. Registering a function whose argument or result types break the contract fails
 with `22023`; naming an unknown kernel fails with `42883`.

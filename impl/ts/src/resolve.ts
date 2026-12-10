@@ -174,7 +174,9 @@ import {
   adoptContainerParam,
   arrayParamElem,
   resolveOperandPair,
-  resolveOperandPairWithLhs,
+  resolveOperatorOperands,
+  resolveOperatorOperandsWithLhs,
+  operatorOperandHint,
   recordCastError,
   resolveParamNode,
   resolveRowToComposite,
@@ -1107,6 +1109,7 @@ function resolveFirstNode(scope: Scope, e: Expr, ag: AggCtx, params: ParamTypes)
     }
     case "unary": {
       // hintSensitive admits only a unary minus here.
+      if (isUnknownLiteral(e.operand)) throw ambiguousOperator("-", false);
       const inner = resolveFirst(scope, e.operand, ag, params);
       const r = negNode(inner);
       return { node: r.node, type: r.type, shape: { kind: "wrap", inner } };
@@ -1284,7 +1287,10 @@ function negNode(r: { node: RExpr; type: ResolvedType }): { node: RExpr; type: R
 // raise site. A string literal's input error points at the literal. An error an operand raised was
 // already decided by that operand's own resolution, so the enclosing node never claims it.
 function locateNodeError(err: EngineError, e: Expr): EngineError {
-  const operatorError = err.state === "undefined_function" || err.state === "datatype_mismatch";
+  const operatorError =
+    err.state === "undefined_function" ||
+    err.state === "datatype_mismatch" ||
+    err.state === "ambiguous_function";
   let operatorHint: string | undefined;
   let pos: number | undefined;
   switch (e.kind) {
@@ -1346,8 +1352,9 @@ function locateNodeError(err: EngineError, e: Expr): EngineError {
 }
 
 // isUnknownLiteral reports whether e is an operand PostgreSQL types as `unknown`: a bare string
-// literal or NULL. An operator over only such operands that has no implementation is PostgreSQL's
-// ambiguous-operator case (spec/design/error-fields.md §11.7).
+// literal or NULL. An arithmetic operator over only such operands is PostgreSQL's ambiguous operator
+// (42725, ambiguousOperator), and any other operator over them with no implementation carries the
+// same hint (spec/design/error-fields.md §11.7).
 function isUnknownLiteral(e: Expr): boolean {
   return e.kind === "literal" && (e.literal.kind === "text" || e.literal.kind === "null");
 }
@@ -1549,7 +1556,7 @@ function resolveNullIfExpr(
   // result, PostgreSQL's "the first argument of the implied = operator".
   const p = reconcileHostComparison(
     scope,
-    resolveOperandPair(scope, e.args[0]!, e.args[1]!, ag, params),
+    resolveOperatorOperands(scope, e.args[0]!, e.args[1]!, ag, params),
     params,
   );
   comparableOrNoOperator(p.lt, "=", p.rt);
@@ -3184,6 +3191,7 @@ function resolveUnaryExpr(
     return resolveGenericOperator(scope, e.symbol!, null, e.operand, ag, params);
   }
   if (e.op === "neg") {
+    if (isUnknownLiteral(e.operand)) throw ambiguousOperator("-", false);
     const m = markProbe(ag, params);
     let r = resolve(scope, e.operand, ctx, ag, params);
     try {
@@ -3380,23 +3388,15 @@ function resolveIsDistinctExpr(
   // comparable (both integer-ish or both text-ish; a mixed pair has no operator, 42883). The result
   // is always a definite boolean (functions.md §3). Different host types are reconciled by an
   // implicit cast, as for `=` (host-types.md §5.2).
-  const p = reconcileHostComparison(
+  const p0 = reconcileHostComparison(
     scope,
-    resolveOperandPair(scope, e.lhs, e.rhs, ag, params),
+    resolveOperatorOperands(scope, e.lhs, e.rhs, ag, params),
     params,
   );
-  comparableOrNoOperator(p.lt, "=", p.rt);
-  // A mixed-width float pair widens its f32 side through the implicit f32 → f64 cast, exactly as
-  // `=` does (float.md §2).
-  let lhs = p.rl;
-  let rhs = p.rr;
-  if (p.lt.kind === "float" && p.rt.kind === "float") {
-    const w = promoteFloat(p.lt.ty, p.rt.ty);
-    lhs = widenFloatTo(p.rl, p.lt.ty, w);
-    rhs = widenFloatTo(p.rr, p.rt.ty, w);
-  } else {
-    [lhs, rhs] = promoteBpcharText(p.rl, p.lt, p.rr, p.rt);
-  }
+  comparableOrNoOperator(p0.lt, "=", p0.rt);
+  // A mixed-width float pair is its own operator (float48eq), compared at f64 inside the node.
+  const p = narrowExactFloatConstant(p0);
+  const [lhs, rhs] = promoteBpcharText(p.rl, p.lt, p.rr, p.rt);
   const [ca, cb] = comparisonOperands(p.lt, p.rt);
   const name = e.negated ? "is_not_distinct_from" : "is_distinct_from";
   const rk = operatorKernel(reservedOf(scope), name, 2, ca, cb, null);
@@ -3652,23 +3652,15 @@ function arithNode(
   return bindOperator(rk, rl, rr, st, null, null, null);
 }
 
-// comparisonOperands is a comparable operand pair's types as a comparison row runs at them — two
-// integers at the wider, an integer beside a decimal at decimal, a mixed-width float pair at f64,
-// bpchar beside text at text. A pair no catalog comparison row names (date, time, enum, jsonb,
-// arrays, composites, ranges, host types, bpchar, two bare NULLs) finds no kernel at them and
-// compares by its type's own order (D8).
+// comparisonOperands is a comparable operand pair's types as a comparison row runs at them — an
+// integer or float pair as written (one registration per type pair, builtin-registration.md §8 item
+// 14), an integer beside a decimal at decimal, bpchar beside text at text. A pair no catalog
+// comparison row names (date, time, enum, jsonb, arrays, composites, ranges, host types, bpchar, two
+// bare NULLs) finds no kernel at them and compares by its type's own order (D8).
 function comparisonOperands(lt: ResolvedType, rt: ResolvedType): [ResolvedType, ResolvedType] {
   // The wider operand's own type stands for the pair (no type is built per comparison).
-  if (lt.kind === "int" && rt.kind === "int") {
-    const w = promote(lt, rt) === lt.ty ? lt : rt;
-    return [w, w];
-  }
   if (lt.kind === "int" && rt.kind === "decimal") return [rt, rt];
   if (lt.kind === "decimal" && rt.kind === "int") return [lt, lt];
-  if (lt.kind === "float" && rt.kind === "float" && lt.ty !== rt.ty) {
-    const w = lt.ty === "f64" ? lt : rt;
-    return [w, w];
-  }
   if (lt.kind === "bpchar" && rt.kind === "text") return [rt, rt];
   if (lt.kind === "text" && rt.kind === "bpchar") return [lt, lt];
   return [lt, rt];
@@ -4574,6 +4566,11 @@ export function resolveBuiltinBinary(
     case "mul":
     case "div":
     case "mod": {
+      // Two untyped operands (a string literal or NULL each) match several arithmetic operators
+      // and none is best: PostgreSQL's 42725 (error-fields.md §11.7).
+      if (isUnknownLiteral(lhs) && isUnknownLiteral(rhs)) {
+        throw ambiguousOperator(binaryOpSymbol(op), true);
+      }
       // jsonb `-` is the delete operator (json-sql-functions.md §1, J6), NOT arithmetic — its right
       // operand is a key/index/keys, never an arithmetic value. Peek the LHS type; a jsonb LHS with
       // `-` routes to the delete resolver. (Only `-` has a jsonb meaning; `+ * / %` over a jsonb
@@ -4620,16 +4617,16 @@ export function resolveBuiltinBinary(
           }
         }
       }
-      // Arithmetic is overloaded across integer and decimal. Resolve the operand pair (an
-      // integer literal adapts to an integer sibling), then pick the family: both integer →
-      // integer arithmetic; at least one decimal → decimal arithmetic (the integer operand
-      // widens at eval); a text/boolean operand is a 42804 (spec/design/decimal.md §4).
+      // Arithmetic is overloaded across integer and decimal. Resolve the operand pair (a numeric
+      // literal keeps PostgreSQL's type, resolveOperatorOperands), then pick the family: both
+      // integer → the integer pair's registration; at least one decimal → decimal arithmetic (the
+      // integer operand widens at eval); a text/boolean operand has no operator, 42883.
       const p =
         pre !== null
           ? pre
           : peeked !== null
-            ? resolveOperandPairWithLhs(scope, peeked, rhs, ag, params)
-            : resolveOperandPair(scope, lhs, rhs, ag, params);
+            ? resolveOperatorOperandsWithLhs(scope, peeked, rhs, ag, params)
+            : resolveOperatorOperands(scope, lhs, rhs, ag, params);
       // Range set operators (RF4, spec/design/range-functions.md §4): `+` union, `-` difference, `*`
       // intersection over two ranges. A range operand in any of these three is the set-op axis — both
       // operands must be ranges of a common element type, else 42883 (matching PG's "operator does not
@@ -4704,21 +4701,20 @@ export function resolveBuiltinBinary(
           type: resolvedTypeOf(temporal),
         };
       }
-      // Float arithmetic (float.md §5): float ⊕ float → float for + - * / % (and unary - via the
-      // neg path). A mixed-width pair PROMOTES to f64 (the higher rank), so the computation is
-      // always at one width. NO cross-family promotion — int/decimal ⊕ float is 42804 (a float
-      // operand with a non-float, non-null sibling falls through to requireNumericOperand, which
-      // does NOT accept float, raising the type error). A float literal sibling already adapted via
-      // ctxOf, so a literal+float pair is float×float here.
+      // Float arithmetic (float.md §5): one registration per float type pair (PostgreSQL's
+      // float4pl, float48pl, float84pl, float8pl), f32 ⊕ f32 → f32 and any f64 operand → f64, a
+      // mixed pair computed at f64 with no cast node. Float is a STRICT island — float ⊕ int/decimal
+      // value has no operator (42883; only a literal enters it, as f64). A bare NULL operand assumes
+      // the other side's float type, so `f + NULL` types as that float.
       if (p.lt.kind === "float" || p.rt.kind === "float") {
-        if (p.lt.kind !== "float" || p.rt.kind !== "float") {
+        const l = operandOrSibling(p.lt, p.rt);
+        const r = operandOrSibling(p.rt, p.lt);
+        if (l.kind !== "float" || r.kind !== "float") {
           throw noOperator(binaryOpSymbol(op), p.lt, p.rt);
         }
-        const result = promoteFloat(p.lt.ty, p.rt.ty);
-        const lhsW = widenFloatTo(p.rl, p.lt.ty, result);
-        const rhsW = widenFloatTo(p.rr, p.rt.ty, result);
-        const fty: ResolvedType = { kind: "float", ty: result };
-        return { node: arithNode(scope, op, lhsW, rhsW, fty, fty, result), type: fty };
+        const result = promoteFloat(l.ty, r.ty);
+        const fty: ResolvedType = result === l.ty ? l : r;
+        return { node: arithNode(scope, op, p.rl, p.rr, l, r, result), type: fty };
       }
       if (!isNumericOperand(p.lt) || !isNumericOperand(p.rt)) {
         throw noOperator(binaryOpSymbol(op), p.lt, p.rt);
@@ -4727,9 +4723,14 @@ export function resolveBuiltinBinary(
         const dec: ResolvedType = { kind: "decimal" };
         return { node: arithNode(scope, op, p.rl, p.rr, dec, dec, "decimal"), type: dec };
       }
+      // The integer pair's registration (int24pl …), its result the higher-ranked type; a bare
+      // NULL assumes its sibling's type, two NULLs the i64 default.
       const result = promote(p.lt, p.rt);
       const rty: ResolvedType = { kind: "int", ty: result };
-      return { node: arithNode(scope, op, p.rl, p.rr, rty, rty, result), type: rty };
+      let l = operandOrSibling(p.lt, p.rt);
+      let r = operandOrSibling(p.rt, p.lt);
+      if (l.kind === "null") l = r = rty;
+      return { node: arithNode(scope, op, p.rl, p.rr, l, r, result), type: rty };
     }
     case "eq":
     case "ne":
@@ -4761,20 +4762,17 @@ export function resolveBuiltinBinary(
         };
         p = { rl: l.node, lt: l.type, rr, rt: r.type };
       } else {
-        p = reconcileHostComparison(scope, resolveOperandPair(scope, lhs, rhs, ag, params), params);
+        p = reconcileHostComparison(
+          scope,
+          resolveOperatorOperands(scope, lhs, rhs, ag, params),
+          params,
+        );
       }
       comparableOrNoOperator(p.lt, binaryOpSymbol(op), p.rt);
-      // A mixed-width float comparison promotes the narrower operand to f64 (float.md §3), so
-      // the runtime eq3/lt3/gt3 see one width (they require both sides the same float kind).
-      let cl = p.rl;
-      let cr = p.rr;
-      if (p.lt.kind === "float" && p.rt.kind === "float") {
-        const w = promoteFloat(p.lt.ty, p.rt.ty);
-        cl = widenFloatTo(p.rl, p.lt.ty, w);
-        cr = widenFloatTo(p.rr, p.rt.ty, w);
-      } else {
-        [cl, cr] = promoteBpcharText(p.rl, p.lt, p.rr, p.rt);
-      }
+      // A mixed-width float comparison is its own operator (float48eq), compared at f64 inside the
+      // node (numericCmp) with no cast node.
+      p = narrowExactFloatConstant(p);
+      const [cl, cr] = promoteBpcharText(p.rl, p.lt, p.rr, p.rt);
       // Derive the comparison's collation (spec/design/collation.md §1/§7). Only a text×text or
       // text[]×text[] comparison is collatable; a COLLATE on a non-collatable operand was already
       // rejected 42804 at the collate node. Each operand's derivation (explicit COLLATE / implicit column collation / none)
@@ -6293,11 +6291,17 @@ export function resolveScalarArrayOperands(
   if (h === null && !isAdaptableOperand(lhs) && rl.type.kind === "host" && array.kind === "array") {
     ra = hostArrayCtor(scope, array, rl.type.t, ag, params);
   }
-  // If the array resolved to E[] and `x` is an adaptable bare literal, adapt `x` to E (with a range
-  // check) — exactly the operand pairing `=` uses (`5 = ANY(i32[]_col)` lands `x` on i32).
+  // If the array resolved to E[] and `x` is an adaptable bare literal, resolve `x` beside E exactly
+  // as `=` pairs its operands (resolveOperatorOperand): a numeric literal keeps PostgreSQL's type
+  // (`100000 = ANY(i16[]_col)` is int4 = int2, `0.1 = ANY(f32[]_col)` f64 = f32), anything else
+  // adapts to E.
   if (ra.type.kind === "array" && isAdaptableOperand(lhs)) {
-    const h = elemScalarHint(ra.type.elem);
-    if (h !== null) rl = resolve(scope, lhs, h, ag, params);
+    let h = elemScalarHint(ra.type.elem);
+    if (h !== null) {
+      const ek = ra.type.elem.kind;
+      if (ek === "int" || ek === "float") h = operatorOperandHint(lhs, ra.type.elem);
+      rl = resolve(scope, lhs, h, ag, params);
+    }
   }
   // A bare string literal or parameter `x` beside an enum array takes the element's enum type
   // (`'sad' = ANY(moods)`, enum.md §2).
@@ -6451,6 +6455,19 @@ export function noOperator(sym: string, lt: ResolvedType, rt: ResolvedType): Eng
   return engineError(
     "undefined_function",
     `operator does not exist: ${rtName(lt)} ${sym} ${rtName(rt)}`,
+  );
+}
+
+// ambiguousOperator is PostgreSQL's "operator is not unique" (42725) for an arithmetic operator sym
+// whose every operand is untyped — a bare string literal or NULL (isUnknownLiteral): several of its
+// operators match unknown operands and none is best (error-fields.md §11.7). binary selects the
+// infix form `unknown + unknown`, else the prefix `- unknown`.
+function ambiguousOperator(sym: string, binary: boolean): EngineError {
+  return engineError(
+    "ambiguous_function",
+    binary
+      ? `operator is not unique: unknown ${sym} unknown`
+      : `operator is not unique: ${sym} unknown`,
   );
 }
 
@@ -6842,6 +6859,45 @@ export function promoteBpcharText(
   if (lt.kind === "bpchar" && rt.kind === "text") return [bpcharToText(rl), rr];
   if (lt.kind === "text" && rt.kind === "bpchar") return [rl, bpcharToText(rr)];
   return [rl, rr];
+}
+
+// narrowExactFloatConstant rewrites a comparison of an f32 operand with an f64 constant that is
+// exactly an f32 value (`f32col = 2.5`, PostgreSQL's float48eq) to the f32 comparison with that
+// constant: the same comparison, since widening f32 to f64 is exact and order-preserving, so a float
+// key keeps its bounds (builtin-registration.md §8 item 14). Any other pair is returned unchanged.
+function narrowExactFloatConstant(p: {
+  rl: RExpr;
+  lt: ResolvedType;
+  rr: RExpr;
+  rt: ResolvedType;
+}): { rl: RExpr; lt: ResolvedType; rr: RExpr; rt: ResolvedType } {
+  const narrow = (c: RExpr): RExpr | null => {
+    if (c.kind !== "constFloat" || c.ty !== "f64") return null;
+    const f = Math.fround(c.value);
+    // Exactly an f32 (NaN is not: it never equals itself, as in Go's and Rust's check).
+    if (f !== c.value) return null;
+    return { kind: "constFloat", ty: "f32", value: f };
+  };
+  const f32: ResolvedType = { kind: "float", ty: "f32" };
+  if (p.lt.kind === "float" && p.lt.ty === "f32" && p.rt.kind === "float" && p.rt.ty === "f64") {
+    const n = narrow(p.rr);
+    if (n !== null) return { rl: p.rl, lt: p.lt, rr: n, rt: f32 };
+  } else if (
+    p.lt.kind === "float" &&
+    p.lt.ty === "f64" &&
+    p.rt.kind === "float" &&
+    p.rt.ty === "f32"
+  ) {
+    const n = narrow(p.rl);
+    if (n !== null) return { rl: n, lt: f32, rr: p.rr, rt: p.rt };
+  }
+  return p;
+}
+
+// operandOrSibling is an operator operand's type, or for a bare NULL its sibling's: PostgreSQL's
+// unknown operand assumes the other operand's type.
+function operandOrSibling(t: ResolvedType, sibling: ResolvedType): ResolvedType {
+  return t.kind === "null" ? sibling : t;
 }
 
 // adaptBpcharArms unifies bpchar and text arms of a CASE / COALESCE / GREATEST / LEAST

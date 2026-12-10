@@ -52,7 +52,7 @@ export function configure(builder: EnvironmentBuilder): void {
 // // The kernels a function may name, with their contracts.
 // const add = engineKernels().find((k) => k.name === 'int64_add')!;
 // console.log(add.name, add.args[0].classes, add.args[0].types, 'cost', add.cost);
-// // int64_add [ 'int64' ] [ 'i64' ] cost 1n
+// // int64_add [ 'int16', 'int32', 'int64' ] [ 'i16', 'i32', 'i64' ] cost 1n
 //
 // const db = await createMemoryDatabase({
 //   extensionModule: new URL('./money-extension.ts', import.meta.url).href

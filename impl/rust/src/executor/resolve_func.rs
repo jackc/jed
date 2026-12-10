@@ -5980,6 +5980,9 @@ fn resolve_first_node(
             operand,
             ..
         } => outline(|| {
+            if is_unknown_literal(operand) {
+                return Err(ambiguous_operator("-", false));
+            }
             let m = has_prefix_minus(scope).then(|| mark_probe(agg, params));
             let first = resolve_first(scope, operand, agg, params)?;
             if let Some(m) = m.filter(|_| neg_result(&first.ty).is_err()) {
@@ -6768,7 +6771,7 @@ fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
 fn locate_node_error(err: EngineError, e: &Expr) -> EngineError {
     let operator_error = matches!(
         err.state,
-        SqlState::UndefinedFunction | SqlState::DatatypeMismatch
+        SqlState::UndefinedFunction | SqlState::DatatypeMismatch | SqlState::AmbiguousFunction
     );
     let mut operator_hint = None;
     let pos = match e {
@@ -6859,10 +6862,25 @@ fn locate_node_error(err: EngineError, e: &Expr) -> EngineError {
 }
 
 /// Whether `e` is an operand PostgreSQL types as `unknown`: a bare string literal or `NULL`. An
-/// operator over only such operands that has no implementation is PostgreSQL's ambiguous-operator
-/// case (spec/design/error-fields.md §11.7).
-fn is_unknown_literal(e: &Expr) -> bool {
+/// arithmetic operator over only such operands is PostgreSQL's ambiguous operator (42725,
+/// [`ambiguous_operator`]), and any other operator over them with no implementation carries the
+/// same hint (spec/design/error-fields.md §11.7).
+pub(crate) fn is_unknown_literal(e: &Expr) -> bool {
     matches!(e, Expr::Literal(Literal::Text(_) | Literal::Null, _))
+}
+
+/// PostgreSQL's "operator is not unique" (42725) for an arithmetic operator `sym` whose every
+/// operand is untyped — a bare string literal or NULL ([`is_unknown_literal`]): several of its
+/// operators match unknown operands and none is best (error-fields.md §11.7). `binary` selects the
+/// infix form `unknown + unknown`, else the prefix `- unknown`.
+#[cold]
+pub(crate) fn ambiguous_operator(sym: &str, binary: bool) -> EngineError {
+    let msg = if binary {
+        format!("operator is not unique: unknown {sym} unknown")
+    } else {
+        format!("operator is not unique: {sym} unknown")
+    };
+    EngineError::new(SqlState::AmbiguousFunction, msg)
 }
 
 /// A function call's special forms — a hypothetical-set or ordered-set aggregate, a host
@@ -8292,6 +8310,9 @@ fn resolve_node(
             operand,
             ..
         } => outline(|| {
+            if is_unknown_literal(operand) {
+                return Err(ambiguous_operator("-", false));
+            }
             if has_prefix_minus(scope) {
                 return neg_or_prefix_node(scope, operand, ctx, agg, params);
             }
@@ -8455,20 +8476,15 @@ fn resolve_node(
             // (a literal adapts to its sibling; a text literal stays text), then require
             // the operands be comparable (both integer-ish or both text-ish; a mixed pair
             // is 42804). The result is always a definite boolean (functions.md §3).
-            let (rl, lt, rr, rt) = resolve_operand_pair(scope, lhs, rhs, agg, params)?;
+            let (rl, lt, rr, rt) = resolve_operator_operands(scope, lhs, rhs, agg, params)?;
             // Different host types are reconciled by an implicit cast, as for `=` (host-types.md
             // §5.2).
             let (rl, lt, rr, rt) = reconcile_host_comparison(scope, rl, lt, rr, rt, params);
             classify_comparable(&lt, &rt)
                 .map_err(|e| comparison_operator_error(e, "=", &lt, &rt))?;
-            // A mixed-width float pair widens its f32 side through the implicit f32 → f64 cast,
-            // exactly as `=` does (spec/design/float.md §2).
-            let (rl, rr) = match (&lt, &rt) {
-                (ResolvedType::Float(a), ResolvedType::Float(b)) if a != b => {
-                    (widen_float_to_f64(rl, &lt), widen_float_to_f64(rr, &rt))
-                }
-                _ => promote_bpchar_text(rl, &lt, rr, &rt),
-            };
+            // A mixed-width float pair is its own registration, exactly as for `=`.
+            let (rl, lt, rr, rt) = narrow_exact_float_constant(rl, lt, rr, rt);
+            let (rl, rr) = promote_bpchar_text(rl, &lt, rr, &rt);
             Ok((
                 distinct_node(scope, (rl, &lt, rr, &rt), *negated),
                 ResolvedType::Bool,
@@ -8994,7 +9010,8 @@ fn resolve_node(
             // NULLIF(a, b) (grammar.md §58) is PostgreSQL's `CASE WHEN a = b THEN NULL ELSE a END`
             // with `a` evaluated once. The operands resolve exactly as an `=` pair: an adaptable
             // literal or parameter takes its type from its sibling.
-            let (rl, lt, rr, rt) = resolve_operand_pair(scope, &args[0], &args[1], agg, params)?;
+            let (rl, lt, rr, rt) =
+                resolve_operator_operands(scope, &args[0], &args[1], agg, params)?;
             // Different host types are reconciled as `=` reconciles them (host-types.md §5.2); `a`
             // cast to `b`'s type is then the result, PostgreSQL's "the first argument of the
             // implied = operator".

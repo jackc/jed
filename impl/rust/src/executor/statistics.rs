@@ -785,6 +785,11 @@ fn statistics_key_value(value: Value, ty: &Type) -> Option<Value> {
         (Type::Scalar(ScalarType::Decimal), Value::Int(value)) => {
             Some(Value::Decimal(Decimal::from_i64(value)))
         }
+        // A float of the other width (a per-pair float comparison): exactly converted, or none.
+        (
+            Type::Scalar(scalar @ (ScalarType::Float32 | ScalarType::Float64)),
+            value @ (Value::Float32(_) | Value::Float64(_)),
+        ) => point_value(*scalar, &value).map(Cow::into_owned),
         (Type::Scalar(scalar), value)
             if matches!(
                 (scalar, &value),

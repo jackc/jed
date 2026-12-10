@@ -503,9 +503,18 @@ impl Engine {
                     let s = comp
                         .scalar_type
                         .expect("a scalar GiST bound carries its column scalar type");
-                    let key = encode_key_value(s, &v, None)
-                        .expect("a fixed-width GiST scalar key is infallible (no collation)");
-                    gquery.push(GistQuery::Scalar(key));
+                    // A query of another width of the key's family (an i32 beside an i16 key, an
+                    // f64 beside an f32 one — a per-pair operator, builtin-registration.md §8 item
+                    // 14) is the key's value when it converts exactly; otherwise no key equals it.
+                    match point_value(s, &v) {
+                        Some(pv) => {
+                            let key = encode_key_value(s, &pv, None).expect(
+                                "a fixed-width GiST scalar key is infallible (no collation)",
+                            );
+                            gquery.push(GistQuery::Scalar(key));
+                        }
+                        None => matches_nothing = true,
+                    }
                 }
                 // `col @> 'empty'` is TRUE for every non-NULL row (the empty range is contained in
                 // every range), but an empty bound is absorbed by `range_merge`, so it is invisible

@@ -148,8 +148,8 @@ fn engine_kernels_enumeration() {
     }
     let by_name = |n: &str| list.iter().find(|i| i.name == n).unwrap().clone();
     let add = by_name("int64_add");
-    assert_eq!(add.args[0].classes, ["int64"]);
-    assert_eq!(add.args[0].types, ["i64"]);
+    assert_eq!(add.args[0].classes, ["int16", "int32", "int64"]);
+    assert_eq!(add.args[0].types, ["i16", "i32", "i64"]);
     assert!(add.traps && !add.preserves_equality && add.strict);
     assert_eq!(add.volatility, Volatility::Immutable);
     assert_eq!(add.errors, ["22003"]);
@@ -240,21 +240,21 @@ fn engine_kernel_contract() {
             "money",
             "int64_add",
             "22023",
-            "engine kernel int64_add does not accept text as argument 1 (it takes a type of class int64)",
+            "engine kernel int64_add does not accept text as argument 1 (it takes a type of class int16 or a type of class int32 or a type of class int64)",
         ),
         (
-            vec!["money", "small"],
-            "money",
-            "int64_add",
+            vec!["small", "money"],
+            "i32",
+            "int32_add",
             "22023",
-            "engine kernel int64_add does not accept small as argument 2",
+            "engine kernel int32_add does not accept money as argument 2",
         ),
         (
-            vec!["money", "i32"],
-            "money",
-            "int64_add",
+            vec!["small", "i64"],
+            "i32",
+            "int32_add",
             "22023",
-            "does not accept i32 as argument 2",
+            "does not accept i64 as argument 2",
         ),
         (
             vec!["money", "money"],
@@ -278,11 +278,11 @@ fn engine_kernel_contract() {
             "engine kernel int64_add takes 2 arguments, not 1",
         ),
         (
-            vec!["small", "small"],
-            "small",
-            "int64_add",
+            vec!["money", "money"],
+            "i32",
+            "int32_add",
             "22023",
-            "does not accept small as argument 1",
+            "does not accept money as argument 1",
         ),
         (
             vec!["money", "money", "money"],

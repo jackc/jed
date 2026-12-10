@@ -825,13 +825,19 @@ impl RExpr {
                 } else if result.is_float() {
                     // Float arithmetic (spec/design/float.md §5): the IEEE correctly-rounded op at
                     // the result width, ONE op per node (no FMA fusion — the tree-walk guarantees
-                    // it). The resolver promoted a mixed-width pair to f64, so both operands
-                    // are already the result width. A finite overflow to ±Inf traps 22003, x/0
-                    // traps 22012; an Inf/NaN operand propagates by IEEE.
+                    // it). A mixed-width pair (float48pl) computes at f64, its f32 operand widened
+                    // exactly. A finite overflow to ±Inf traps 22003, x/0 traps 22012; an Inf/NaN
+                    // operand propagates by IEEE.
                     match (a, b) {
                         (Value::Float32(x), Value::Float32(y)) => eval_float32_arith(*op, x, y),
                         (Value::Float64(x), Value::Float64(y)) => eval_float64_arith(*op, x, y),
-                        _ => unreachable!("resolver promotes float arithmetic to one width"),
+                        (Value::Float32(x), Value::Float64(y)) => {
+                            eval_float64_arith(*op, f64::from(x), y)
+                        }
+                        (Value::Float64(x), Value::Float32(y)) => {
+                            eval_float64_arith(*op, x, f64::from(y))
+                        }
+                        _ => unreachable!("resolver admits only float operands here"),
                     }
                 } else {
                     match (a, b) {

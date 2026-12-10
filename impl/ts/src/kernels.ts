@@ -339,6 +339,103 @@ export function resolveOperandPairWithLhs(
   return { rl: l.node, lt: l.type, rr: r.node, rt: r.type };
 }
 
+// resolveOperatorOperands resolves the operand pair of an arithmetic or comparison operator as
+// PostgreSQL types it (builtin-registration.md §8 item 14): a numeric literal keeps its own type (an
+// integer i32 or i64 by its value, a decimal decimal — or f64 beside a float operand), and an untyped
+// operand (a string literal, NULL, a parameter) assumes its sibling's type. Mirrors
+// impl/go/resolve.go resolveOperatorOperands.
+export function resolveOperatorOperands(
+  scope: Scope,
+  lhs: Expr,
+  rhs: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+): { rl: RExpr; lt: ResolvedType; rr: RExpr; rt: ResolvedType } {
+  if (!isAdaptableOperand(lhs)) {
+    return resolveOperatorOperandsWithLhs(
+      scope,
+      resolve(scope, lhs, null, ag, params),
+      rhs,
+      ag,
+      params,
+    );
+  }
+  if (!isAdaptableOperand(rhs)) {
+    const r = resolve(scope, rhs, null, ag, params);
+    const l = resolveOperatorOperand(scope, lhs, r.type, ag, params);
+    return { rl: l.node, lt: l.type, rr: r.node, rt: r.type };
+  }
+  // Two adaptable operands: each numeric literal takes its own type, and a parameter the other
+  // operand's literal type; a parameter beside a parameter or a string literal keeps the i64 default.
+  const l = resolve(scope, lhs, literalPairHint(lhs, rhs), ag, params);
+  const r = resolve(scope, rhs, literalPairHint(rhs, lhs), ag, params);
+  return { rl: l.node, lt: l.type, rr: r.node, rt: r.type };
+}
+
+// resolveOperatorOperandsWithLhs is resolveOperatorOperands for a non-adaptable LHS already resolved
+// (with no hint) to l.
+export function resolveOperatorOperandsWithLhs(
+  scope: Scope,
+  l: { node: RExpr; type: ResolvedType },
+  rhs: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+): { rl: RExpr; lt: ResolvedType; rr: RExpr; rt: ResolvedType } {
+  const r = isAdaptableOperand(rhs)
+    ? resolveOperatorOperand(scope, rhs, l.type, ag, params)
+    : resolve(scope, rhs, null, ag, params);
+  return { rl: l.node, lt: l.type, rr: r.node, rt: r.type };
+}
+
+// resolveOperatorOperand resolves an adaptable operand e of an arithmetic or comparison operator
+// whose other operand has type other: a bare parameter facing a container takes the container's
+// type (api.md §5); otherwise e resolves with operatorOperandHint's type.
+function resolveOperatorOperand(
+  scope: Scope,
+  e: Expr,
+  other: ResolvedType,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  return (
+    adoptContainerParam(scope, e, other, params) ??
+    resolve(scope, e, operatorOperandHint(e, other), ag, params)
+  );
+}
+
+// operatorOperandHint is the type an adaptable operand e of an arithmetic or comparison operator
+// takes beside an operand of type other: an integer literal beside an integer or a NULL is i32 or i64
+// by its value, a numeric literal beside a float f64; anything else assumes the other operand's type
+// (ctxOf).
+export function operatorOperandHint(e: Expr, other: ResolvedType): ScalarType | null {
+  if (e.kind === "literal") {
+    const k = e.literal.kind;
+    if ((k === "int" || k === "decimal") && other.kind === "float") return "f64";
+    if (e.literal.kind === "int" && (other.kind === "int" || other.kind === "null")) {
+      return integerLiteralType(e.literal.int);
+    }
+  }
+  return ctxOf(other);
+}
+
+// literalPairHint is the type adaptable operand e takes beside the adaptable operand other
+// (resolveOperatorOperands): an integer literal its own type; a parameter an integer or decimal
+// literal sibling's type; anything else the i64 default (a decimal or string literal ignores it).
+function literalPairHint(e: Expr, other: Expr): ScalarType {
+  if (e.kind === "literal" && e.literal.kind === "int") return integerLiteralType(e.literal.int);
+  if (e.kind === "param" && other.kind === "literal") {
+    if (other.literal.kind === "int") return integerLiteralType(other.literal.int);
+    if (other.literal.kind === "decimal") return "decimal";
+  }
+  return "i64";
+}
+
+// integerLiteralType is the type PostgreSQL gives an integer literal of value v: int4 when it fits,
+// else int8 (a magnitude beyond i64 never lexes, grammar.md §4).
+function integerLiteralType(v: bigint): ScalarType {
+  return v >= -2147483648n && v <= 2147483647n ? "i32" : "i64";
+}
+
 // resolveIntPair resolves the two operands of an *arithmetic* operator: both must be
 // integer (or NULL); a boolean or text operand is a 42804 type error.
 // classifyComparable requires that a comparison operand pair is comparable
