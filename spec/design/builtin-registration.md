@@ -1409,7 +1409,41 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    calls instead of resolver tables; resolution reads only the registry, tiered by component
    (D1); dedicated resolvers become resolver hooks (§3.1 item 7), then retire one by one as step
    3's language covers them. Then §3.6 item 5: each non-role `scalarType` member retires in one
-   move once no catalog row names it as a type token (§8 item 9).
+   move once no catalog row names it as a type token (§8 item 9). In three parts, each changing no
+   corpus result, cost, `EXPLAIN`, estimate or error, and no format:
+   - **6a, one registry.** catalog.toml's Go codegen emits the body of a registration routine — one
+     call per `[[operator]]`, `[[aggregate]]`, `[[set_returning]]` and `[[window]]` row and per
+     hand-resolved name — in place of the package-level tables the resolvers scanned.
+     `registerBuiltins` registers the rows, as the reserved component's tier, after the built-in
+     types. Like the types' entries (§3.6 item 2), the tier is built once per process and the same
+     tier is registered into every builder, so building an environment does not grow with the
+     catalog. Every reader asks the statement's registry: overload lookup, the coercion pass,
+     the name questions (a name's kind under D10, aggregate and window detection, `VARIADIC`, the
+     hand-resolved and set-returning names) and the operator facts. A place with no environment
+     asks the process-wide built-in registry (§2). The tier is indexed by name and symbol, so a
+     lookup is a map probe and no longer a scan of every catalog row. Resolution is stated by
+     tier: the reserved component first, then the host components in the order of their first
+     registrations, then the database's definitions (D12 item 4). A tie in the coercion pass
+     between two host components now goes to the earlier one, and a call with unknown arguments is
+     decided by the earliest host component with a candidate (D1 items 2 and 3). Until then both
+     cases were `42725`. A registered row still binds the evaluation arm or node it bound
+     before, so nothing pays for the move. **Bootstrap exception (§5 item 4):** a catalog row is
+     registered by an internal call, not a public `Register*`, because its kernel is the engine arm
+     its name and slots select, not a named kernel. 6c retires the exception.
+   - **6b, resolver hooks.** Each name a dedicated resolver owns (§1 finding 1: `lower`/`upper`,
+     `date_trunc`, the array, range, regex, JSON and `make_*` functions, …) is registered under the
+     reserved component with a named, provisional resolver hook (§3.1 item 7) in place of the
+     resolver's place in the dispatch chain, so the registry alone answers what owns a call. Each
+     hook then retires once steps 3a–3c's language states its function and the name's rows register
+     as plain signatures. The two differences step 3c left to this step (a bad constant regular
+     expression raises at resolve, a bare literal in an `"any"` slot) are settled per name as each
+     moves.
+   - **6c, rows name kernels; types by entry.** kernels.toml grows to name each catalog row's arm,
+     and `registerBuiltins` registers the rows through `RegisterFunction`, `RegisterOperator` and
+     `RegisterAggregate` naming those kernels, which retires 6a's bootstrap exception. A row's
+     types then resolve to registered entries rather than `scalarType` tokens (§8 item 9 (a)),
+     which lets §3.6 item 5 retire the non-role `scalarType` members. The two step 5b bootstrap
+     exceptions (family binding, inline value form) are revisited here.
 7. **Persistence** (§3.7 items 1–2, §3.4 item 7, §3.6 item 4): the format changes, each with its
    format bump.
 
