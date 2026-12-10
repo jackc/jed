@@ -6872,6 +6872,8 @@ pub(crate) fn neg_accepts(t: &ResolvedType) -> bool {
 
 /// Unary minus over its resolved operand: numeric (integer / decimal / float, keeping the width),
 /// interval (interval.md §5), or NULL (`-NULL = NULL`); anything else is 42804.
+/// The node is the neg row's kernel at the operand's type (builtin-registration.md §7 step 6c item 1
+/// (b)), from the process-wide reserved tier every registry shares.
 fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
     let result = neg_result(&ty)?;
     let rty = if result.is_decimal() {
@@ -6883,14 +6885,10 @@ fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
     } else {
         ResolvedType::Int(result)
     };
-    Ok((
-        RExpr::Neg {
-            operand: Box::new(rop),
-            result,
-            kreg: None,
-        },
-        rty,
-    ))
+    let Some(rk) = builtin_tier().operator_kernel("neg", &rty, None, Some(result)) else {
+        panic!("BUG: no neg row at {}", rty.type_name())
+    };
+    Ok((bind_unary_operator(rk, rop, Some(result)), rty))
 }
 
 /// Decide the position of an error leaving node `e`'s resolution (spec/design/error-fields.md
@@ -8411,18 +8409,12 @@ fn resolve_node(
             let (rop, ty) = resolve(scope, operand, None, agg, params)?;
             require_bool(&ty, "NOT requires a boolean operand")
                 .map_err(|e| e.with_position(operand.location().0))?;
-            Ok((RExpr::Not(Box::new(rop)), ResolvedType::Bool))
+            Ok((not_node(scope, rop), ResolvedType::Bool))
         }),
         Expr::IsNull { operand, negated } => outline(|| {
             // IS [NOT] NULL accepts any operand type and always yields a definite boolean.
             let (rop, _ty) = resolve(scope, operand, None, agg, params)?;
-            Ok((
-                RExpr::IsNull {
-                    operand: Box::new(rop),
-                    negated: *negated,
-                },
-                ResolvedType::Bool,
-            ))
+            Ok((is_null_node(scope, rop, *negated), ResolvedType::Bool))
         }),
         Expr::IsJson {
             operand,
@@ -8580,11 +8572,7 @@ fn resolve_node(
                 _ => promote_bpchar_text(rl, &lt, rr, &rt),
             };
             Ok((
-                RExpr::Distinct {
-                    lhs: Box::new(rl),
-                    rhs: Box::new(rr),
-                    negated: *negated,
-                },
+                distinct_node(scope, (rl, &lt, rr, &rt), *negated),
                 ResolvedType::Bool,
             ))
         }),
@@ -8725,7 +8713,7 @@ fn resolve_node(
                 RExpr::InList(operands)
             };
             if *negated {
-                node = RExpr::Not(Box::new(node));
+                node = not_node(scope, node);
             }
             Ok((node, ResolvedType::Bool))
         }),
@@ -10134,15 +10122,54 @@ fn resolve_like(
     let (rr, rt) = text_operand((rr, rt));
     require_text_or_null(&lt)?;
     require_text_or_null(&rt)?;
-    Ok((
-        RExpr::Like {
+    // The row's kernel (builtin-registration.md §7 step 6c item 1 (b)); NOT LIKE negates its node.
+    let name = if insensitive { "ilike" } else { "like" };
+    let mut node = bind_binary_operator(reserved_of(scope).sole_kernel(name), rl, rr, None, None);
+    set_negated(&mut node, negated);
+    Ok((node, ResolvedType::Bool))
+}
+
+/// Set a bound match node's negation (`NOT LIKE`, `!~`, NOT SIMILAR TO), which has no row of its
+/// own.
+fn set_negated(node: &mut RExpr, negated: bool) {
+    match node {
+        RExpr::Like { negated: n, .. } | RExpr::Regex { negated: n, .. } => *n = negated,
+        _ => unreachable!("a match operator's node"),
+    }
+}
+
+/// `IS [NOT] NULL` over a resolved operand: its row's kernel (builtin-registration.md §7 step 6c item
+/// 1 (b)).
+#[inline(never)]
+fn is_null_node(scope: &Scope, operand: RExpr, negated: bool) -> RExpr {
+    let name = if negated { "is_not_null" } else { "is_null" };
+    let rk = reserved_of(scope).poly_kernel(name, &["any"]);
+    bind_unary_operator(rk, operand, None)
+}
+
+/// `IS [NOT] DISTINCT FROM` over a resolved comparable pair (of types `lt`, `rt`): the comparison
+/// row's kernel (builtin-registration.md §7 step 6c item 1 (b)); a type no catalog comparison row
+/// names compares by its own order (D8).
+#[inline(never)]
+fn distinct_node(
+    scope: &Scope,
+    (rl, lt, rr, rt): (RExpr, &ResolvedType, RExpr, &ResolvedType),
+    negated: bool,
+) -> RExpr {
+    let name = if negated {
+        "is_not_distinct_from"
+    } else {
+        "is_distinct_from"
+    };
+    let (ca, cb) = comparison_operands(lt, rt);
+    match reserved_of(scope).operator_kernel(name, &ca, Some(&cb), None) {
+        Some(rk) => bind_binary_operator(rk, rl, rr, None, None),
+        None => RExpr::Distinct {
             lhs: Box::new(rl),
             rhs: Box::new(rr),
-            negated: negated,
-            insensitive: insensitive,
+            negated,
         },
-        ResolvedType::Bool,
-    ))
+    }
 }
 
 /// Resolve `lhs ~ rhs` and its forms, SIMILAR TO's included (grammar.md §22b, §22c).
@@ -10184,10 +10211,36 @@ fn resolve_regex(
             rr = RExpr::ConstText(crate::regex::similar_to_escape(c[0], c.get(1).copied())?);
         }
     }
-    // Precompile a CONSTANT pattern ONCE (regex.md §5); a non-constant pattern compiles per
-    // row at eval. For ~* the constant is case-folded before compiling (the ILIKE
-    // mechanism); the subject is folded per row at eval. A malformed pattern surfaces 2201B
-    // (and an oversized one 54001) here, at resolve, for the constant case.
+    // `~` and `~*` are catalog rows, bound through their kernels (builtin-registration.md §7 step 6c
+    // item 1 (b)); SIMILAR TO, which has no row of its own, builds the same node over its translated
+    // pattern. `!~` / NOT SIMILAR TO negate the node.
+    let mut node = if similar {
+        regex_match_node(scope, rl, rr, insensitive, true, params)?
+    } else {
+        let name = if insensitive {
+            "regex_imatch"
+        } else {
+            "regex_match"
+        };
+        bind_regex_operator(scope, reserved_of(scope).sole_kernel(name), rl, rr, params)?
+    };
+    set_negated(&mut node, negated);
+    Ok((node, ResolvedType::Bool))
+}
+
+/// The node of a regular-expression match of `rl` against pattern `rr` (`~`, `~*`, SIMILAR TO over
+/// its translated pattern). A CONSTANT pattern is precompiled ONCE (regex.md §5); a non-constant
+/// pattern compiles per row at eval. For ~* the constant is case-folded before compiling (the ILIKE
+/// mechanism); the subject is folded per row at eval. A malformed pattern surfaces 2201B (and an
+/// oversized one 54001) here, at resolve, for the constant case.
+pub(crate) fn regex_match_node(
+    scope: &Scope,
+    rl: RExpr,
+    rr: RExpr,
+    insensitive: bool,
+    similar: bool,
+    params: &mut ParamTypes,
+) -> Result<RExpr> {
     let program = if let RExpr::ConstText(pat) = &rr {
         let folded;
         let pat_ref = if insensitive {
@@ -10211,18 +10264,15 @@ fn resolve_regex(
         params.uncacheable = true;
         params.attempt_unsafe = true;
     }
-    Ok((
-        RExpr::Regex {
-            lhs: Box::new(rl),
-            rhs: Box::new(rr),
-            negated: negated,
-            insensitive: insensitive,
-            similar: similar,
-            program: program.map(Box::new),
-            compile_charged: std::cell::Cell::new(false),
-        },
-        ResolvedType::Bool,
-    ))
+    Ok(RExpr::Regex {
+        lhs: Box::new(rl),
+        rhs: Box::new(rr),
+        negated: false,
+        insensitive,
+        similar,
+        program: program.map(Box::new),
+        compile_charged: std::cell::Cell::new(false),
+    })
 }
 
 #[cfg(test)]

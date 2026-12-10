@@ -6,8 +6,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { COSTS } from "../src/costs.ts";
-import { ENGINE_KERNEL_BINDERS, engineKernelNamed } from "../src/engine_kernel.ts";
-import type { RExpr } from "../src/executor.ts";
+import {
+  ENGINE_KERNEL_BINDERS,
+  engineKernelNamed,
+  operatorKernel,
+  rowKernelAt,
+} from "../src/engine_kernel.ts";
+import type { ResolvedType, RExpr } from "../src/executor.ts";
 import { hostCallNode } from "../src/host_resolve.ts";
 import { ENGINE_KERNEL_ROWS } from "../src/kernels_gen.ts";
 import {
@@ -19,6 +24,9 @@ import {
   type HostFunctionSpec,
 } from "../src/lib.ts";
 import type { Session } from "../src/shared.ts";
+import { builtinTier } from "../src/reserved_tier.ts";
+import { resolvedTypeOf, rtName } from "../src/scope.ts";
+import type { ScalarType } from "../src/types.ts";
 import { render, type Value } from "../src/value.ts";
 import { queryOutcome } from "./util.ts";
 
@@ -542,4 +550,58 @@ test("registerCast's errors and their order", () => {
   // A refused kernel cast leaves no function entry behind.
   const functions = (b as unknown as { contents: { functions: unknown[] } }).contents.functions;
   assert.equal(functions.length, 2);
+});
+
+// Every catalog operator row names its kernels (builtin-registration.md §7 step 6c item 1 (b)): a
+// polymorphic row one whole-row kernel, a concrete row a kernel at each type tuple it runs at (the
+// index is built with the tier's row kernels, which throws on a gap); and the lookup a resolver uses
+// picks the row a bare NULL operand's sibling and the call's result select.
+test("every operator row names its kernels, and the operator lookup picks the row", () => {
+  const tier = builtinTier();
+  const polymorphic = new Set([
+    "any",
+    "anyelement",
+    "anyarray",
+    "anycompatible",
+    "anycompatiblearray",
+    "anyrange",
+    "anyenum",
+  ]);
+  for (const o of tier.operators) {
+    if (o.kind === "function") continue;
+    rowKernelAt(tier, o, []); // attaches the tier's row kernels
+    const kernels = tier.rowKernels?.get(o) ?? [];
+    assert.ok(kernels.length > 0, `operator ${o.name}(${o.argFamilies}) has no kernel`);
+    if (o.argFamilies.some((f) => polymorphic.has(f))) {
+      assert.ok(
+        kernels.length === 1 && kernels[0]!.types === null,
+        `polymorphic operator ${o.name}(${o.argFamilies}): want one whole-row kernel`,
+      );
+    }
+  }
+  const nul: ResolvedType = { kind: "null" };
+  const rt = resolvedTypeOf;
+  const cases: [string, number, ResolvedType, ResolvedType | null, ScalarType | null, string][] = [
+    ["add", 2, rt("i32"), rt("i32"), null, "int32_add"],
+    ["add", 2, rt("f32"), rt("f32"), null, "float_add"],
+    ["neg", 1, rt("i64"), null, null, "int64_neg"],
+    ["eq", 2, rt("i16"), nul, null, "integer_eq"],
+    ["eq", 2, rt("uuid"), rt("uuid"), null, "uuid_eq"],
+    ["sub", 2, rt("time"), nul, "interval", "time_sub"],
+    ["add", 2, nul, rt("time"), "time", "interval_add_time"],
+    ["add", 2, rt("interval"), nul, "interval", "interval_add"],
+    ["mul", 2, rt("interval"), nul, "interval", "interval_mul_integer"],
+    ["sub", 2, rt("timestamp"), nul, "interval", "timestamp_sub"],
+    ["eq", 2, nul, nul, null, ""],
+    ["eq", 2, rt("date"), rt("date"), null, ""],
+    ["add", 2, rt("i16"), rt("i64"), null, ""], // a promoting row runs at one type
+  ];
+  for (const [name, arity, a, b, result, want] of cases) {
+    const got = operatorKernel(tier, name, arity, a, b, result)?.kernel.name ?? "";
+    assert.equal(
+      got,
+      want,
+      `operatorKernel(${name}, ${rtName(a)}, ${b === null ? "-" : rtName(b)}): ${got}, want ${want}`,
+    );
+  }
 });

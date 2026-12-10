@@ -238,13 +238,7 @@ fn arith_node(
             ArithOp::Sub
         };
         return Ok((
-            RExpr::Arith {
-                op: aop,
-                lhs: Box::new(rl),
-                rhs: Box::new(rr),
-                result,
-                kreg: None,
-            },
+            arith_row_node(aop, rl, rr, &lt, &rt, result),
             resolved_type_of(result),
         ));
     }
@@ -256,13 +250,7 @@ fn arith_node(
             ArithOp::Sub
         };
         return Ok((
-            RExpr::Arith {
-                op: aop,
-                lhs: Box::new(rl),
-                rhs: Box::new(rr),
-                result,
-                kreg: None,
-            },
+            arith_row_node(aop, rl, rr, &lt, &rt, result),
             resolved_type_of(result),
         ));
     }
@@ -277,13 +265,7 @@ fn arith_node(
             ArithOp::Div
         };
         return Ok((
-            RExpr::Arith {
-                op: aop,
-                lhs: Box::new(rl),
-                rhs: Box::new(rr),
-                result,
-                kreg: None,
-            },
+            arith_row_node(aop, rl, rr, &lt, &rt, result),
             resolved_type_of(result),
         ));
     }
@@ -305,13 +287,7 @@ fn arith_node(
             ArithOp::Sub
         };
         return Ok((
-            RExpr::Arith {
-                op: aop,
-                lhs: Box::new(rl),
-                rhs: Box::new(rr),
-                result,
-                kreg: None,
-            },
+            arith_row_node(aop, rl, rr, &lt, &rt, result),
             resolved_type_of(result),
         ));
     }
@@ -330,16 +306,8 @@ fn arith_node(
                     BinaryOp::Mod => ArithOp::Mod,
                     _ => unreachable!(),
                 };
-                return Ok((
-                    RExpr::Arith {
-                        op: aop,
-                        lhs: Box::new(rl),
-                        rhs: Box::new(rr),
-                        result,
-                        kreg: None,
-                    },
-                    ResolvedType::Float(result),
-                ));
+                let fty = ResolvedType::Float(result);
+                return Ok((arith_row_node(aop, rl, rr, &fty, &fty, result), fty));
             }
             // A float paired with a non-float, non-NULL family — the strict island
             // (int/decimal × float is 42804, spec/design/float.md §6).
@@ -366,16 +334,83 @@ fn arith_node(
         let p = promote(&lt, &rt);
         (p, ResolvedType::Int(p))
     };
-    Ok((
-        RExpr::Arith {
-            op: aop,
+    Ok((arith_row_node(aop, rl, rr, &rty, &rty, result), rty))
+}
+
+/// The node of arithmetic operator `op` over `rl` and `rr`: its catalog row's kernel at `a` and
+/// `b`, the types the row runs at (a promoting row's operands promoted; a bare NULL takes the row
+/// its sibling and the result select), computing at `result` (builtin-registration.md §7 step 6c
+/// item 1 (b)), from the process-wide reserved tier every registry shares. The resolver admits
+/// only operand types a row covers.
+#[inline(never)]
+fn arith_row_node(
+    op: ArithOp,
+    rl: RExpr,
+    rr: RExpr,
+    a: &ResolvedType,
+    b: &ResolvedType,
+    result: ScalarType,
+) -> RExpr {
+    let Some(rk) = builtin_tier().arith_kernel(op, a, b, result) else {
+        panic!(
+            "BUG: no {} row at {}, {}",
+            op.op_name(),
+            a.type_name(),
+            b.type_name()
+        )
+    };
+    bind_binary_operator(rk, rl, rr, Some(result), None)
+}
+
+/// A comparable operand pair's types as a comparison row runs at them — two integers at the wider,
+/// an integer beside a decimal at decimal, a mixed-width float pair at f64, bpchar beside text at
+/// text. A pair no catalog comparison row names (date, time, enum, jsonb, arrays, composites,
+/// ranges, host types, bpchar, two bare NULLs) finds no kernel at them and compares by its type's
+/// own order (D8).
+pub(crate) fn comparison_operands<'a>(
+    lt: &'a ResolvedType,
+    rt: &'a ResolvedType,
+) -> (Cow<'a, ResolvedType>, Cow<'a, ResolvedType>) {
+    let both = |t: ResolvedType| (Cow::Owned(t.clone()), Cow::Owned(t));
+    match (lt, rt) {
+        (ResolvedType::Int(_), ResolvedType::Int(_)) => both(ResolvedType::Int(promote(lt, rt))),
+        (ResolvedType::Int(_), ResolvedType::Decimal)
+        | (ResolvedType::Decimal, ResolvedType::Int(_)) => both(ResolvedType::Decimal),
+        (ResolvedType::Float(a), ResolvedType::Float(b)) if a != b => {
+            both(ResolvedType::Float(ScalarType::Float64))
+        }
+        (ResolvedType::Bpchar, ResolvedType::Text) | (ResolvedType::Text, ResolvedType::Bpchar) => {
+            both(ResolvedType::Text)
+        }
+        _ => (Cow::Borrowed(lt), Cow::Borrowed(rt)),
+    }
+}
+
+/// The node of comparison `op` over `rl` and `rr` (of types `lt`, `rt`) under `collation`: the
+/// comparison row's kernel (builtin-registration.md §7 step 6c item 1 (b)); a type no catalog
+/// comparison row names compares by its own order (D8). Its own frame, off the recursive path
+/// (cost.md §7.1).
+#[inline(never)]
+fn compare_row_node(
+    scope: &Scope,
+    op: CmpOp,
+    (rl, lt, rr, rt): (RExpr, &ResolvedType, RExpr, &ResolvedType),
+    collation: Option<std::sync::Arc<Collation>>,
+) -> RExpr {
+    let (ca, cb) = comparison_operands(lt, rt);
+    let mut node = match reserved_of(scope).compare_kernel(op, &ca, &cb) {
+        Some(rk) => bind_binary_operator(rk, rl, rr, None, None),
+        None => RExpr::Compare {
+            op,
             lhs: Box::new(rl),
             rhs: Box::new(rr),
-            result,
-            kreg: None,
+            collation: None,
         },
-        rty,
-    ))
+    };
+    if let RExpr::Compare { collation: c, .. } = &mut node {
+        *c = collation;
+    }
+    node
 }
 
 /// Resolve a comparison operator `= <> < > <= >=`. Its own never-inlined frame: it is on the recursive path of an operator chain
@@ -454,12 +489,7 @@ fn resolve_comparison(
             None
         };
         Ok((
-            RExpr::Compare {
-                op: cop,
-                lhs: Box::new(rl),
-                rhs: Box::new(rr),
-                collation,
-            },
+            compare_row_node(scope, cop, (rl, &lt, rr, &rt), collation),
             ResolvedType::Bool,
         ))
     })
@@ -483,12 +513,26 @@ fn resolve_and_or(
         .map_err(|e| e.with_position(lhs.location().0))?;
     require_bool(&rt, "AND/OR requires boolean operands")
         .map_err(|e| e.with_position(rhs.location().0))?;
-    let node = if matches!(op, BinaryOp::And) {
-        RExpr::And(Box::new(rl), Box::new(rr))
+    Ok((and_or_node(scope, op, rl, rr), ResolvedType::Bool))
+}
+
+/// The node of `AND` / `OR` over resolved boolean operands: its row's kernel
+/// (builtin-registration.md §7 step 6c item 1 (b)). Its own frame, off the recursive path.
+#[inline(never)]
+fn and_or_node(scope: &Scope, op: BinaryOp, rl: RExpr, rr: RExpr) -> RExpr {
+    let name = if matches!(op, BinaryOp::And) {
+        "and"
     } else {
-        RExpr::Or(Box::new(rl), Box::new(rr))
+        "or"
     };
-    Ok((node, ResolvedType::Bool))
+    bind_binary_operator(reserved_of(scope).sole_kernel(name), rl, rr, None, None)
+}
+
+/// `NOT` over a resolved boolean operand: the not row's kernel (builtin-registration.md §7 step 6c
+/// item 1 (b)).
+#[inline(never)]
+pub(crate) fn not_node(scope: &Scope, operand: RExpr) -> RExpr {
+    bind_unary_operator(reserved_of(scope).sole_kernel("not"), operand, None)
 }
 
 /// Resolve a json/jsonb accessor operator (`-> ->> #> #>>`, spec/design/json-sql-functions.md §1).
@@ -697,14 +741,14 @@ pub(crate) fn resolve_set_op(
         return resolve_jsonb_contains(scope, op, lhs, rhs, fl, fr, agg, params);
     }
 
-    // ARRAY axis: only @>/<@/&& have an array overload (array-functions.md §10).
-    let func = match op {
-        BinaryOp::Contains => ArrayFunc::Contains,
-        BinaryOp::ContainedBy => ArrayFunc::ContainedBy,
-        BinaryOp::Overlaps => ArrayFunc::Overlaps,
-        // A positional/adjacency operator on non-range operands — no array overload exists.
-        _ => return Err(no_set_op_overload()),
-    };
+    // ARRAY axis: only @>/<@/&& have an array overload (array-functions.md §10); a
+    // positional/adjacency operator on non-range operands has none.
+    if !matches!(
+        op,
+        BinaryOp::Contains | BinaryOp::ContainedBy | BinaryOp::Overlaps
+    ) {
+        return Err(no_set_op_overload());
+    }
     // The element hint comes from the FIRST operand that is an array (array-functions.md §5 #8), so a
     // bare `ARRAY[…]` constructor adapts to the column's element type (`xs @> ARRAY[20]`).
     let hint = match (&lt, &rt) {
@@ -737,12 +781,11 @@ pub(crate) fn resolve_set_op(
         let d = combine_deriv(derive_collation(scope, lhs)?, derive_collation(scope, rhs)?)?;
         resolve_deriv(scope.catalog, d)?;
     }
+    // The row's kernel (array_contains, array_contained_by, array_overlaps; builtin-registration.md
+    // §7 step 6c item 1 (b)).
+    let rk = reserved_of(scope).poly_kernel(containment_name(op), &["anyarray", "anyarray"]);
     Ok((
-        RExpr::ArrayFunc {
-            func,
-            args: vec![rl, rr],
-            immutable: false,
-        },
+        bind_binary_operator(rk, rl, rr, None, None),
         ResolvedType::Bool,
     ))
 }
@@ -936,16 +979,14 @@ pub(crate) fn resolve_bytea_concat(
             ),
         ));
     }
+    // The bytea || bytea row's kernel (builtin-registration.md §7 step 6c item 1 (b)).
+    let bytea = ResolvedType::bytea();
+    let rk = reserved_of(scope)
+        .operator_kernel("concat", &bytea, Some(&bytea), None)
+        .expect("the bytea || bytea row's kernel");
     Ok((
-        RExpr::ScalarFunc {
-            func: ScalarFunc::ByteaConcat,
-            args: vec![a, b],
-            result: ScalarType::Bytea,
-            immutable: true,
-            volatile: false,
-            kreg: None,
-        },
-        ResolvedType::bytea(),
+        bind_binary_operator(rk, a, b, Some(ScalarType::Bytea), None),
+        bytea,
     ))
 }
 
@@ -986,8 +1027,22 @@ fn resolve_text_concat(
         }
         cast_to_text(first.node, first.ty, ScalarType::Text, None, params)
     };
+    let both_text = text_like(&l.ty) && text_like(&r.ty);
     let a = operand(lhs, l)?;
     let b = operand(rhs, r)?;
+    // Two text-like operands are the text || text row, bound through its kernel
+    // (builtin-registration.md §7 step 6c item 1 (b)); PostgreSQL's anynonarray || text forms have
+    // no jed row and build the same node over the converted operand.
+    if both_text {
+        let text = ResolvedType::Text;
+        let rk = reserved_of(scope)
+            .operator_kernel("concat", &text, Some(&text), None)
+            .expect("the text || text row's kernel");
+        return Ok((
+            bind_binary_operator(rk, a, b, Some(ScalarType::Text), None),
+            text,
+        ));
+    }
     Ok((
         RExpr::ScalarFunc {
             func: ScalarFunc::TextConcat,
@@ -1441,19 +1496,34 @@ pub(crate) fn json_text_path_arg(v: &Value) -> Result<Vec<Option<String>>> {
     }
 }
 
-/// Map a containment/positional `BinaryOp` to its range-against-range kernel (`RangeOp`).
-pub(crate) fn range_op_for(op: BinaryOp) -> RangeOp {
+/// The catalog row name (catalog.toml) of a containment/positional `BinaryOp`.
+pub(crate) fn containment_name(op: BinaryOp) -> &'static str {
     match op {
-        BinaryOp::Contains => RangeOp::Contains,
-        BinaryOp::ContainedBy => RangeOp::ContainedBy,
-        BinaryOp::Overlaps => RangeOp::Overlaps,
-        BinaryOp::StrictlyLeft => RangeOp::Before,
-        BinaryOp::StrictlyRight => RangeOp::After,
-        BinaryOp::NotExtendRight => RangeOp::Overleft,
-        BinaryOp::NotExtendLeft => RangeOp::Overright,
-        BinaryOp::Adjacent => RangeOp::Adjacent,
-        _ => unreachable!("range_op_for is only called for the eight set/positional operators"),
+        BinaryOp::Contains => "contains",
+        BinaryOp::ContainedBy => "contained_by",
+        BinaryOp::Overlaps => "overlaps",
+        BinaryOp::StrictlyLeft => "strictly_left",
+        BinaryOp::StrictlyRight => "strictly_right",
+        BinaryOp::NotExtendRight => "not_extend_right",
+        BinaryOp::NotExtendLeft => "not_extend_left",
+        BinaryOp::Adjacent => "adjacent",
+        _ => unreachable!("containment_name is only called for the eight set/positional operators"),
     }
+}
+
+/// The node of range operator `op` over the row with argument families `fams` (range × range, or
+/// one of `@>` / `<@`'s element overloads): the row's kernel, over a range of `elem`
+/// (builtin-registration.md §7 step 6c item 1 (b)).
+fn range_op_node(
+    scope: &Scope,
+    op: BinaryOp,
+    fams: &[&str; 2],
+    rl: RExpr,
+    rr: RExpr,
+    elem: ScalarType,
+) -> RExpr {
+    let rk = reserved_of(scope).poly_kernel(containment_name(op), fams);
+    bind_binary_operator(rk, rl, rr, None, Some(elem))
 }
 
 /// Resolve the RANGE axis of a containment/positional operator (range-functions.md §3), with both
@@ -1463,6 +1533,9 @@ pub(crate) fn range_op_for(op: BinaryOp) -> RangeOp {
 /// type-check assignability. A bare untyped `NULL` on one side is treated as a NULL range (the
 /// range×range overload; eval yields NULL). Anything else is 42883.
 #[allow(clippy::too_many_arguments)]
+/// The argument families of a range × range operator row.
+const RANGE_RANGE: [&str; 2] = ["anyrange", "anyrange"];
+
 pub(crate) fn resolve_range_op(
     scope: &Scope,
     op: BinaryOp,
@@ -1482,33 +1555,21 @@ pub(crate) fn resolve_range_op(
             }
             let elem = resolved_range_element_scalar(le).expect("a range element is scalar");
             Ok((
-                RExpr::RangeOp {
-                    op: range_op_for(op),
-                    args: vec![fl.node, fr.node],
-                    elem,
-                },
+                range_op_node(scope, op, &RANGE_RANGE, fl.node, fr.node, elem),
                 ResolvedType::Bool,
             ))
         }
         (ResolvedType::Range(le), ResolvedType::Null) => {
             let elem = resolved_range_element_scalar(le).expect("a range element is scalar");
             Ok((
-                RExpr::RangeOp {
-                    op: range_op_for(op),
-                    args: vec![fl.node, fr.node],
-                    elem,
-                },
+                range_op_node(scope, op, &RANGE_RANGE, fl.node, fr.node, elem),
                 ResolvedType::Bool,
             ))
         }
         (ResolvedType::Null, ResolvedType::Range(re)) => {
             let elem = resolved_range_element_scalar(re).expect("a range element is scalar");
             Ok((
-                RExpr::RangeOp {
-                    op: range_op_for(op),
-                    args: vec![fl.node, fr.node],
-                    elem,
-                },
+                range_op_node(scope, op, &RANGE_RANGE, fl.node, fr.node, elem),
                 ResolvedType::Bool,
             ))
         }
@@ -1521,11 +1582,14 @@ pub(crate) fn resolve_range_op(
                 return Err(no_set_op_overload());
             }
             Ok((
-                RExpr::RangeOp {
-                    op: RangeOp::ContainsElem,
-                    args: vec![fl.node, re_node],
+                range_op_node(
+                    scope,
+                    op,
+                    &["anyrange", "anyelement"],
+                    fl.node,
+                    re_node,
                     elem,
-                },
+                ),
                 ResolvedType::Bool,
             ))
         }
@@ -1537,11 +1601,14 @@ pub(crate) fn resolve_range_op(
                 return Err(no_set_op_overload());
             }
             Ok((
-                RExpr::RangeOp {
-                    op: RangeOp::ElemContainedBy,
-                    args: vec![le_node, fr.node],
+                range_op_node(
+                    scope,
+                    op,
+                    &["anyelement", "anyrange"],
+                    le_node,
+                    fr.node,
                     elem,
-                },
+                ),
                 ResolvedType::Bool,
             ))
         }
@@ -1581,17 +1648,17 @@ pub(crate) fn resolve_range_set_op(
         // A range paired with a non-range (or any other combination) — no such operator.
         _ => return Err(no_set_op_overload()),
     };
-    let setop = match op {
-        BinaryOp::Add => RangeSetOp::Union,
-        BinaryOp::Sub => RangeSetOp::Difference,
-        BinaryOp::Mul => RangeSetOp::Intersect,
+    // The row's kernel (range_union, range_difference, range_intersect; builtin-registration.md §7
+    // step 6c item 1 (b)), from the process-wide reserved tier every registry shares.
+    let name = match op {
+        BinaryOp::Add => "range_union",
+        BinaryOp::Sub => "range_difference",
+        BinaryOp::Mul => "range_intersect",
         _ => unreachable!("resolve_range_set_op is only called for +, -, *"),
     };
+    let rk = builtin_tier().poly_kernel(name, &RANGE_RANGE);
     Ok((
-        RExpr::RangeSetOp {
-            op: setop,
-            args: vec![rl, rr],
-        },
+        bind_binary_operator(rk, rl, rr, None, Some(elem)),
         ResolvedType::Range(Box::new(resolved_type_of(elem))),
     ))
 }
@@ -1954,14 +2021,6 @@ pub(crate) fn resolve_concat(
         .find_map(|o| match_poly(o.arg_families, &tys).map(|elem| (o, elem)));
     let (desc, elem) = overload.ok_or_else(no_overload)?;
     let result = poly_result_type(desc.result, &elem)?;
-    // The matched overload's slot pattern selects the kernel; the operands stay in source order
-    // (array_prepend's kernel already reads vals[0]=element, vals[1]=array).
-    let func = match desc.arg_families {
-        ["anycompatiblearray", "anycompatiblearray"] => ArrayFunc::ArrayCat,
-        ["anycompatiblearray", "anycompatible"] => ArrayFunc::ArrayAppend,
-        ["anycompatible", "anycompatiblearray"] => ArrayFunc::ArrayPrepend,
-        _ => unreachable!("concat overload has an unexpected slot pattern"),
-    };
     // An operand whose values must change to reach the common element type is cast (§2.1).
     if let Some(e) = &elem {
         let [lslot, rslot] = desc.arg_families else {
@@ -1970,14 +2029,11 @@ pub(crate) fn resolve_concat(
         rl = coerce_compatible_arg(rl, &tys[0], lslot, e);
         rr = coerce_compatible_arg(rr, &tys[1], rslot, e);
     }
-    Ok((
-        RExpr::ArrayFunc {
-            func,
-            args: vec![rl, rr],
-            immutable: false,
-        },
-        result,
-    ))
+    // The matched row's kernel (array_cat, array_append, array_prepend; builtin-registration.md §7
+    // step 6c item 1 (b)); the operands stay in source order (array_prepend reads the element
+    // first).
+    let rk = reserved_of(scope).whole_kernel(desc);
+    Ok((bind_binary_operator(rk, rl, rr, None, None), result))
 }
 
 /// Resolve the two operands of a binary operator, giving each adaptable literal the other

@@ -18,7 +18,7 @@
 > provisional resolver hook, no format change) is built (2026-12-10), the hooks retiring in 6c (§8
 > item 11); step 6c is planned (§7), and its item 1 (a) (the scalar function rows name engine
 > kernels, no format change) is built (2026-12-10), and item 1 (b) (the operator rows name engine
-> kernels, no format change) is built in Go (2026-12-10; Rust and TypeScript following).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> kernels, no format change) is built (2026-12-10).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1619,7 +1619,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         `CREATE FUNCTION … LANGUAGE internal`, and `EngineKernels` lists only offered kernels. No
         corpus entry moved; the plan benchmark moved within noise (about +1.5%, one allocation per
         statement).
-        *(b) built in Go (2026-12-10; Rust and TypeScript following).* 151 new kernels name the arms
+        *(b) built (2026-12-10).* 151 new kernels name the arms
         of the 158 operator rows (the integer arithmetic and text `||` kernels already named theirs):
         the connectives, the comparisons per family, `LIKE` / `ILIKE` and the regular-expression
         matches, the null tests, arithmetic per family and each mixed temporal pair, `||` and the

@@ -619,7 +619,7 @@ pub(crate) enum ScalarFunc {
 /// the builders return an *array* type (not a `ScalarType`), so they get their own resolved node
 /// ([`RExpr::ArrayFunc`]). The kernel id is the function name; the eval recovers everything else
 /// from the operand values (the array's own shape header), so the node carries no result type.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum ArrayFunc {
     /// array_ndims(anyarray) → i32 — the dimension count; NULL for the empty array.
     ArrayNdims,

@@ -69,7 +69,6 @@ import type {
 import type {
   AggCtx,
   AggMark,
-  ArrayFuncName,
   DeleteKind,
   FoldedPoints,
   HasKeyKind,
@@ -80,8 +79,6 @@ import type {
   QueryPlan,
   RExpr,
   RSubscript,
-  RangeOpName,
-  RangeSetOpName,
   Resolved,
   ResolvedType,
 } from "./executor.ts";
@@ -236,7 +233,15 @@ import type { RegexProgram } from "./regex.ts";
 import { type PropertyTable, sortKey as collationSortKey } from "./collation.ts";
 import { compileRegex, compileSimilar, foldRegexPattern, similarToEscape } from "./regex.ts";
 import type { Collation } from "./collation.ts";
-import type { ReservedTier } from "./reserved_tier.ts";
+import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
+import type { OperatorDesc } from "./operators.ts";
+import {
+  bindOperator,
+  operatorKernel,
+  polyKernel,
+  rowKernel,
+  soleKernel,
+} from "./engine_kernel.ts";
 import type { ArrayShape, Value } from "./value.ts";
 import { arrayShapeCmp, bpcharTrim, stringPair } from "./value.ts";
 import { COSTS } from "./costs.ts";
@@ -1251,39 +1256,25 @@ function collateNode(
 }
 
 // negNode is unary minus over its resolved operand: numeric (integer / decimal / float, keeping the
-// width), interval (interval.md §5), or NULL (-NULL = NULL); anything else is 42804.
+// width), interval (interval.md §5), or NULL (-NULL = NULL, as an i64); anything else is 42804. The
+// node is the neg row's kernel at the operand's type (builtin-registration.md §7 step 6c item 1
+// (b)), from the process-wide reserved tier every registry shares.
 function negNode(r: { node: RExpr; type: ResolvedType }): { node: RExpr; type: ResolvedType } {
   const { node, type } = r;
-  if (type.kind === "decimal") {
-    return {
-      node: { kind: "neg", result: "decimal", operand: node },
-      type: { kind: "decimal" },
-    };
-  }
-  if (type.kind === "float") {
-    // Unary minus on a float flips the sign bit (no overflow); a NaN/Inf operand passes through per
-    // IEEE (-NaN is NaN, -Inf is -Inf) — float.md §5. result keeps the width.
-    return {
-      node: { kind: "neg", result: type.ty, operand: node },
-      type: { kind: "float", ty: type.ty },
-    };
-  }
-  if (type.kind === "interval") {
-    // -interval (spec/design/interval.md §5).
-    return {
-      node: { kind: "neg", result: "interval", operand: node },
-      type: { kind: "interval" },
-    };
-  }
-  let result: ScalarType;
-  if (type.kind === "int") result = type.ty;
-  else if (type.kind === "null")
-    result = "i64"; // -NULL = NULL
+  let st: ScalarType;
+  if (type.kind === "decimal") st = "decimal";
+  // Unary minus on a float flips the sign bit (no overflow); a NaN/Inf operand passes through per
+  // IEEE (-NaN is NaN, -Inf is -Inf) — float.md §5. result keeps the width.
+  else if (type.kind === "float") st = type.ty;
+  // -interval (spec/design/interval.md §5).
+  else if (type.kind === "interval") st = "interval";
+  else if (type.kind === "int") st = type.ty;
+  else if (type.kind === "null") st = "i64";
   else throw typeError("unary minus requires a numeric operand");
-  return {
-    node: { kind: "neg", result, operand: node },
-    type: { kind: "int", ty: result },
-  };
+  const rty = resolvedTypeOf(st);
+  const rk = operatorKernel(builtinTier(), "neg", 1, rty, null, st);
+  if (rk === null) throw new Error(`BUG: no neg row at ${rtName(rty)}`);
+  return { node: bindOperator(rk, node, null, st, null, null, null), type: rty };
 }
 
 // locateNodeError decides the position of an error leaving node e's resolution
@@ -1488,8 +1479,9 @@ function resolveNode(
       return resolveUnaryExpr(scope, e, ctx, ag, params);
     case "isNull": {
       const { node } = resolve(scope, e.operand, null, ag, params);
+      const rk = polyKernel(reservedOf(scope), e.negated ? "is_not_null" : "is_null", "any");
       return {
-        node: { kind: "isNull", operand: node, negated: e.negated },
+        node: bindOperator(rk, node, null, null, null, null, null),
         type: { kind: "bool" },
       };
     }
@@ -3222,7 +3214,7 @@ function resolveUnaryExpr(
   {
     const { node, type } = resolve(scope, e.operand, null, ag, params);
     atPosition(exprLocation(e.operand), () => requireBool(type, "NOT requires a boolean operand"));
-    return { node: { kind: "not", operand: node }, type: { kind: "bool" } };
+    return { node: notNode(scope, node), type: { kind: "bool" } };
   }
 }
 
@@ -3405,6 +3397,13 @@ function resolveIsDistinctExpr(
   } else {
     [lhs, rhs] = promoteBpcharText(p.rl, p.lt, p.rr, p.rt);
   }
+  const [ca, cb] = comparisonOperands(p.lt, p.rt);
+  const name = e.negated ? "is_not_distinct_from" : "is_distinct_from";
+  const rk = operatorKernel(reservedOf(scope), name, 2, ca, cb, null);
+  if (rk !== null) {
+    return { node: bindOperator(rk, lhs, rhs, null, null, null, null), type: { kind: "bool" } };
+  }
+  // A type no catalog comparison row names compares by its own order (D8).
   return {
     node: { kind: "distinct", lhs, rhs, negated: e.negated },
     type: { kind: "bool" },
@@ -3460,7 +3459,7 @@ function resolveInExpr(
   }
   // The list is non-empty: the parser guarantees it.
   let node: RExpr = operands.length === 1 ? (operands[0] as RExpr) : { kind: "inList", operands };
-  if (e.negated) node = { kind: "not", operand: node };
+  if (e.negated) node = notNode(scope, node);
   return { node, type: { kind: "bool" } };
 }
 
@@ -3543,16 +3542,11 @@ function resolveLikeExpr(
   const pat = textOperand({ node: p.rr, type: p.rt });
   requireTextOrNull(subj.type);
   requireTextOrNull(pat.type);
-  return {
-    node: {
-      kind: "like",
-      lhs: subj.node,
-      rhs: pat.node,
-      negated: e.negated,
-      insensitive: e.insensitive,
-    },
-    type: { kind: "bool" },
-  };
+  // The row's kernel (builtin-registration.md §7 step 6c item 1 (b)); NOT LIKE negates its node.
+  const rk = soleKernel(reservedOf(scope), e.insensitive ? "ilike" : "like");
+  const node = bindOperator(rk, subj.node, pat.node, null, null, null, null);
+  (node as Extract<RExpr, { kind: "like" }>).negated = e.negated;
+  return { node, type: { kind: "bool" } };
 }
 
 function resolveRegexExpr(
@@ -3582,15 +3576,43 @@ function resolveRegexExpr(
     const [pat, esc] = rr.args as { kind: "constText"; value: string }[];
     rr = { kind: "constText", value: similarToEscape(pat.value, esc?.value) };
   }
-  // Precompile a CONSTANT pattern ONCE (regex.md §5); a non-constant pattern compiles per row at
-  // eval. For ~* the constant is case-folded before compiling (the ILIKE mechanism). A malformed
-  // pattern surfaces 2201B (and an oversized one 54001) here, at resolve, for the constant case.
+  // `~` and `~*` are catalog rows, bound through their kernels (builtin-registration.md §7 step 6c
+  // item 1 (b)); SIMILAR TO, which has no row of its own, builds the same node over its translated
+  // pattern. `!~` / NOT SIMILAR TO negate the node.
+  const node = e.similar
+    ? regexMatchNode(scope, p.rl, rr, e.insensitive, true, params)
+    : bindOperator(
+        soleKernel(reservedOf(scope), e.insensitive ? "regex_imatch" : "regex_match"),
+        p.rl,
+        rr,
+        null,
+        null,
+        scope,
+        params,
+      );
+  (node as Extract<RExpr, { kind: "regex" }>).negated = e.negated;
+  return { node, type: { kind: "bool" } };
+}
+
+// regexMatchNode is the node of a regular-expression match of rl against pattern rr (`~`, `~*`,
+// SIMILAR TO over its translated pattern). A CONSTANT pattern is precompiled ONCE (regex.md §5); a
+// non-constant pattern compiles per row at eval. For ~* the constant is case-folded before compiling
+// (the ILIKE mechanism). A malformed pattern surfaces 2201B (and an oversized one 54001) here, at
+// resolve, for the constant case.
+export function regexMatchNode(
+  scope: Scope,
+  rl: RExpr,
+  rr: RExpr,
+  insensitive: boolean,
+  similar: boolean,
+  params: ParamTypes,
+): RExpr {
   let program: RegexProgram | null = null;
   if (rr.kind === "constText") {
-    const pat = e.insensitive
+    const pat = insensitive
       ? foldRegexPattern(rr.value, scope.catalog.environment.property())
       : rr.value;
-    program = e.similar ? compileSimilar(pat) : compileRegex(pat);
+    program = similar ? compileSimilar(pat) : compileRegex(pat);
   }
   // A precompiled program carries the one-shot compileCharged cost flag mutated on first eval, so
   // a reused plan would under-charge the 2nd+ execute — never cache such a plan.
@@ -3599,18 +3621,60 @@ function resolveRegexExpr(
     params.attemptUnsafe = true;
   }
   return {
-    node: {
-      kind: "regex",
-      lhs: p.rl,
-      rhs: rr,
-      negated: e.negated,
-      insensitive: e.insensitive,
-      similar: e.similar,
-      program,
-      compileCharged: false,
-    },
-    type: { kind: "bool" },
+    kind: "regex",
+    lhs: rl,
+    rhs: rr,
+    negated: false,
+    insensitive,
+    similar,
+    program,
+    compileCharged: false,
   };
+}
+
+// arithNode is the node of arithmetic operator op over rl and rr: its catalog row's kernel at a and
+// b, the types the row runs at (a promoting row's operands promoted; a bare NULL takes the row its
+// sibling and the result st select), computing at st (builtin-registration.md §7 step 6c item 1
+// (b)). The resolver admits only operand types a row covers.
+function arithNode(
+  scope: Scope,
+  op: BinaryOp,
+  rl: RExpr,
+  rr: RExpr,
+  a: ResolvedType,
+  b: ResolvedType,
+  st: ScalarType,
+): RExpr {
+  const rk = operatorKernel(reservedOf(scope), op, 2, a, b, st);
+  if (rk === null) throw new Error(`BUG: no ${op} row at ${rtName(a)}, ${rtName(b)}`);
+  return bindOperator(rk, rl, rr, st, null, null, null);
+}
+
+// comparisonOperands is a comparable operand pair's types as a comparison row runs at them — two
+// integers at the wider, an integer beside a decimal at decimal, a mixed-width float pair at f64,
+// bpchar beside text at text. A pair no catalog comparison row names (date, time, enum, jsonb,
+// arrays, composites, ranges, host types, bpchar, two bare NULLs) finds no kernel at them and
+// compares by its type's own order (D8).
+function comparisonOperands(lt: ResolvedType, rt: ResolvedType): [ResolvedType, ResolvedType] {
+  // The wider operand's own type stands for the pair (no type is built per comparison).
+  if (lt.kind === "int" && rt.kind === "int") {
+    const w = promote(lt, rt) === lt.ty ? lt : rt;
+    return [w, w];
+  }
+  if (lt.kind === "int" && rt.kind === "decimal") return [rt, rt];
+  if (lt.kind === "decimal" && rt.kind === "int") return [lt, lt];
+  if (lt.kind === "float" && rt.kind === "float" && lt.ty !== rt.ty) {
+    const w = lt.ty === "f64" ? lt : rt;
+    return [w, w];
+  }
+  if (lt.kind === "bpchar" && rt.kind === "text") return [rt, rt];
+  if (lt.kind === "text" && rt.kind === "bpchar") return [lt, lt];
+  return [lt, rt];
+}
+
+// notNode is NOT over a resolved boolean operand: the not row's kernel.
+function notNode(scope: Scope, operand: RExpr): RExpr {
+  return bindOperator(soleKernel(reservedOf(scope), "not"), operand, null, null, null, null, null);
 }
 
 function resolveCaseExpr(
@@ -4573,7 +4637,7 @@ export function resolveBuiltinBinary(
         (op === "add" || op === "sub" || op === "mul") &&
         (p.lt.kind === "range" || p.rt.kind === "range")
       ) {
-        return resolveRangeSetOp(op, p.rl, p.lt, p.rr, p.rt);
+        return resolveRangeSetOp(scope, op, p.rl, p.lt, p.rr, p.rt);
       }
       // Date arithmetic (spec/design/date.md §6): date ± int → date, date − date → i32 (days
       // between), date ± interval → timestamp. Checked BEFORE the interval/timestamp rules below:
@@ -4586,14 +4650,14 @@ export function resolveBuiltinBinary(
       if (p.lt.kind === "time" || p.rt.kind === "time") {
         const tresult = timeArithResult(op, p.lt.kind, p.rt.kind);
         return {
-          node: { kind: "arith", op, result: tresult, lhs: p.rl, rhs: p.rr },
+          node: arithNode(scope, op, p.rl, p.rr, p.lt, p.rt, tresult),
           type: resolvedTypeOf(tresult),
         };
       }
       if (p.lt.kind === "date" || p.rt.kind === "date") {
         const dresult = dateArithResult(op, p.lt.kind, p.rt.kind);
         return {
-          node: { kind: "arith", op, result: dresult, lhs: p.rl, rhs: p.rr },
+          node: arithNode(scope, op, p.rl, p.rr, p.lt, p.rt, dresult),
           type: resolvedTypeOf(dresult),
         };
       }
@@ -4602,7 +4666,7 @@ export function resolveBuiltinBinary(
       const scaled = intervalScaleResult(op, p.lt.kind, p.rt.kind);
       if (scaled !== undefined) {
         return {
-          node: { kind: "arith", op, result: scaled, lhs: p.rl, rhs: p.rr },
+          node: arithNode(scope, op, p.rl, p.rr, p.lt, p.rt, scaled),
           type: resolvedTypeOf(scaled),
         };
       }
@@ -4619,7 +4683,7 @@ export function resolveBuiltinBinary(
           params.nonimmutable = true;
         }
         return {
-          node: { kind: "arith", op, result: temporal, lhs: p.rl, rhs: p.rr },
+          node: arithNode(scope, op, p.rl, p.rr, p.lt, p.rt, temporal),
           type: resolvedTypeOf(temporal),
         };
       }
@@ -4636,24 +4700,18 @@ export function resolveBuiltinBinary(
         const result = promoteFloat(p.lt.ty, p.rt.ty);
         const lhsW = widenFloatTo(p.rl, p.lt.ty, result);
         const rhsW = widenFloatTo(p.rr, p.rt.ty, result);
-        return {
-          node: { kind: "arith", op, result, lhs: lhsW, rhs: rhsW },
-          type: { kind: "float", ty: result },
-        };
+        const fty: ResolvedType = { kind: "float", ty: result };
+        return { node: arithNode(scope, op, lhsW, rhsW, fty, fty, result), type: fty };
       }
       requireNumericOperand(p.lt);
       requireNumericOperand(p.rt);
       if (p.lt.kind === "decimal" || p.rt.kind === "decimal") {
-        return {
-          node: { kind: "arith", op, result: "decimal", lhs: p.rl, rhs: p.rr },
-          type: { kind: "decimal" },
-        };
+        const dec: ResolvedType = { kind: "decimal" };
+        return { node: arithNode(scope, op, p.rl, p.rr, dec, dec, "decimal"), type: dec };
       }
       const result = promote(p.lt, p.rt);
-      return {
-        node: { kind: "arith", op, result, lhs: p.rl, rhs: p.rr },
-        type: { kind: "int", ty: result },
-      };
+      const rty: ResolvedType = { kind: "int", ty: result };
+      return { node: arithNode(scope, op, p.rl, p.rr, rty, rty, result), type: rty };
     }
     case "eq":
     case "ne":
@@ -4711,10 +4769,19 @@ export function resolveBuiltinBinary(
         const d = combineDeriv(deriveCollation(scope, lhs), deriveCollation(scope, rhs));
         collation = resolveDeriv(scope.catalog, d);
       }
-      return {
-        node: { kind: "compare", op, lhs: cl, rhs: cr, collation },
-        type: { kind: "bool" },
-      };
+      // A comparison row's kernel (builtin-registration.md §7 step 6c item 1 (b)); a type no catalog
+      // comparison row names compares by its own order (D8).
+      const [ca, cb] = comparisonOperands(p.lt, p.rt);
+      const rk = operatorKernel(reservedOf(scope), op, 2, ca, cb, null);
+      if (rk === null) {
+        return {
+          node: { kind: "compare", op, lhs: cl, rhs: cr, collation },
+          type: { kind: "bool" },
+        };
+      }
+      const node = bindOperator(rk, cl, cr, null, null, null, null);
+      (node as Extract<RExpr, { kind: "compare" }>).collation = collation;
+      return { node, type: { kind: "bool" } };
     }
     case "concat":
       return resolveConcat(scope, lhs, rhs, ag, params);
@@ -4790,8 +4857,9 @@ export function resolveBuiltinBinary(
       // A non-boolean operand is located at that operand (PostgreSQL's coerce_to_boolean).
       atPosition(exprLocation(lhs), () => requireBool(l.type, "AND/OR requires boolean operands"));
       atPosition(exprLocation(rhs), () => requireBool(r.type, "AND/OR requires boolean operands"));
+      const rk = soleKernel(reservedOf(scope), op === "and" ? "and" : "or");
       return {
-        node: { kind: op === "and" ? "and" : "or", lhs: l.node, rhs: r.node },
+        node: bindOperator(rk, l.node, r.node, null, null, null, null),
         type: { kind: "bool" },
       };
     }
@@ -4880,7 +4948,7 @@ export function resolveConcat(
       : fr;
   // Try the three concat overloads in catalog order; the first whose slots unify wins.
   const tys: ResolvedType[] = [rl.type, rr.type];
-  let chosen: { argFamilies: readonly string[]; result: string } | undefined;
+  let chosen: OperatorDesc | undefined;
   let elem: ResolvedType | null = null;
   for (const o of reservedOf(scope).kindRows("concat")) {
     // Only the polymorphic (anyarray-result) rows: matchPoly ignores a concrete slot, so the bytea
@@ -4895,13 +4963,7 @@ export function resolveConcat(
   }
   if (!chosen) throw noOverload();
   const type = polyResultType(chosen.result, elem);
-  // The matched overload's slot pattern selects the kernel; the operands stay in source order
-  // (array_prepend's kernel already reads vals[0]=element, vals[1]=array).
-  let func: ArrayFuncName;
   const [lslot, rslot] = chosen.argFamilies as [string, string];
-  if (lslot === "anycompatiblearray" && rslot === "anycompatiblearray") func = "array_cat";
-  else if (lslot === "anycompatiblearray" && rslot === "anycompatible") func = "array_append";
-  else func = "array_prepend";
   // An operand whose values must change to reach the common element type is cast (§2.1).
   let lnode = rl.node;
   let rnode = rr.node;
@@ -4909,7 +4971,10 @@ export function resolveConcat(
     lnode = coerceCompatibleArg(lnode, rl.type, lslot, elem);
     rnode = coerceCompatibleArg(rnode, rr.type, rslot, elem);
   }
-  return { node: { kind: "arrayFunc", func, args: [lnode, rnode] }, type };
+  // The matched row's kernel (array_cat, array_append, array_prepend; builtin-registration.md §7
+  // step 6c item 1 (b)); the operands stay in source order (array_prepend reads the element first).
+  const rk = rowKernel(reservedOf(scope), chosen);
+  return { node: bindOperator(rk, lnode, rnode, null, null, null, null), type };
 }
 
 // noSetOpOverload is the "operator does not exist" error (42883) for a containment/positional
@@ -4969,13 +5034,9 @@ export function resolveSetOp(
     return resolveJsonbContains(scope, op, lhs, rhs, fl, fr, ag, params);
   }
 
-  // ARRAY axis: only @>/<@/&& have an array overload (array-functions.md §10).
-  let func: ArrayFuncName;
-  if (op === "contains") func = "contains";
-  else if (op === "containedBy") func = "contained_by";
-  else if (op === "overlaps") func = "overlaps";
-  // A positional/adjacency operator on non-range operands — no array overload exists.
-  else throw noSetOpOverload();
+  // ARRAY axis: only @>/<@/&& have an array overload (array-functions.md §10). A positional /
+  // adjacency operator on non-range operands has none.
+  if (op !== "contains" && op !== "containedBy" && op !== "overlaps") throw noSetOpOverload();
 
   // The element hint comes from the FIRST operand that is an array (array-functions.md §5 #8).
   let hint: ScalarType | null = null;
@@ -5003,8 +5064,9 @@ export function resolveSetOp(
       combineDeriv(deriveCollation(scope, lhs), deriveCollation(scope, rhs)),
     );
   }
+  const rk = polyKernel(reservedOf(scope), containmentName(op), "anyarray", "anyarray");
   return {
-    node: { kind: "arrayFunc", func, args: [rl.node, rr.node] },
+    node: bindOperator(rk, rl.node, rr.node, null, null, null, null),
     type: { kind: "bool" },
   };
 }
@@ -5356,16 +5418,9 @@ export function resolveByteaConcat(
       `operator does not exist: ${rtName(a.type)} || ${rtName(b.type)}`,
     );
   }
-  return {
-    node: {
-      kind: "scalarFunc",
-      func: "bytea_concat",
-      args: [a.node, b.node],
-      result: "bytea",
-      immutableCall: true,
-    },
-    type: BYTEA_RT,
-  };
+  // The bytea || bytea row's kernel (builtin-registration.md §7 step 6c item 1 (b)).
+  const rk = operatorKernel(reservedOf(scope), "concat", 2, BYTEA_RT, BYTEA_RT, null)!;
+  return { node: bindOperator(rk, a.node, b.node, "bytea", null, null, null), type: BYTEA_RT };
 }
 
 // resolveTextConcat resolves `text || text` and PG's `text || anynonarray` / `anynonarray || text`
@@ -5397,6 +5452,14 @@ function resolveTextConcat(
       : castToText(r.node, r.type, "text", null, params);
   const a = operand(lhs, rl);
   const b = operand(rhs, rr);
+  // Two text-like operands are the text || text row, bound through its kernel
+  // (builtin-registration.md §7 step 6c item 1 (b)); PostgreSQL's anynonarray || text forms have no
+  // jed row and build the same node over the converted operand.
+  if (textLike(rl.type) && textLike(rr.type)) {
+    const text: ResolvedType = { kind: "text" };
+    const rk = operatorKernel(reservedOf(scope), "concat", 2, text, text, null)!;
+    return { node: bindOperator(rk, a, b, "text", null, null, null), type: text };
+  }
   return {
     node: {
       kind: "scalarFunc",
@@ -6012,28 +6075,44 @@ export function resolveJsonPassing(
   return { exprs, names };
 }
 
-// rangeOpFor maps a containment/positional BinaryOp to its range-against-range kernel (RangeOpName).
-export function rangeOpFor(op: BinaryOp): RangeOpName {
+// containmentName is the catalog row name (catalog.toml) of a containment/positional BinaryOp.
+export function containmentName(op: BinaryOp): string {
   switch (op) {
     case "contains":
       return "contains";
     case "containedBy":
-      return "containedBy";
+      return "contained_by";
     case "overlaps":
       return "overlaps";
     case "strictlyLeft":
-      return "before";
+      return "strictly_left";
     case "strictlyRight":
-      return "after";
+      return "strictly_right";
     case "notExtendRight":
-      return "overleft";
+      return "not_extend_right";
     case "notExtendLeft":
-      return "overright";
+      return "not_extend_left";
     case "adjacent":
       return "adjacent";
     default:
-      throw new Error("rangeOpFor is only called for the eight set/positional operators");
+      throw new Error("containmentName is only called for the eight set/positional operators");
   }
+}
+
+// rangeOpNode is the node of range operator op over the row with argument families f0, f1 (range ×
+// range, or one of `@>` / `<@`'s element overloads): the row's kernel, over a range of elem
+// (builtin-registration.md §7 step 6c item 1 (b)).
+function rangeOpNode(
+  scope: Scope,
+  op: BinaryOp,
+  f0: string,
+  f1: string,
+  rl: RExpr,
+  rr: RExpr,
+  elem: ScalarType,
+): RExpr {
+  const rk = polyKernel(reservedOf(scope), containmentName(op), f0, f1);
+  return bindOperator(rk, rl, rr, null, elem, null, null);
 }
 
 // resolveRangeOp resolves the RANGE axis of a containment/positional operator (range-functions.md §3),
@@ -6061,12 +6140,7 @@ export function resolveRangeOp(
     const re = resolvedRangeElementScalar(rt.elem);
     if (le === undefined || re === undefined || le !== re) throw noSetOpOverload();
     return {
-      node: {
-        kind: "rangeOp",
-        op: rangeOpFor(op),
-        args: [rl.node, rr.node],
-        elem: le,
-      },
+      node: rangeOpNode(scope, op, "anyrange", "anyrange", rl.node, rr.node, le),
       type: { kind: "bool" },
     };
   }
@@ -6075,12 +6149,7 @@ export function resolveRangeOp(
     const le = resolvedRangeElementScalar(lt.elem);
     if (le === undefined) throw noSetOpOverload();
     return {
-      node: {
-        kind: "rangeOp",
-        op: rangeOpFor(op),
-        args: [rl.node, rr.node],
-        elem: le,
-      },
+      node: rangeOpNode(scope, op, "anyrange", "anyrange", rl.node, rr.node, le),
       type: { kind: "bool" },
     };
   }
@@ -6088,12 +6157,7 @@ export function resolveRangeOp(
     const re = resolvedRangeElementScalar(rt.elem);
     if (re === undefined) throw noSetOpOverload();
     return {
-      node: {
-        kind: "rangeOp",
-        op: rangeOpFor(op),
-        args: [rl.node, rr.node],
-        elem: re,
-      },
+      node: rangeOpNode(scope, op, "anyrange", "anyrange", rl.node, rr.node, re),
       type: { kind: "bool" },
     };
   }
@@ -6105,12 +6169,7 @@ export function resolveRangeOp(
     const re = reResolve(scope, rhs, elem, rr, ag, params);
     if (!rangeBoundAssignable(re.type, elem)) throw noSetOpOverload();
     return {
-      node: {
-        kind: "rangeOp",
-        op: "containsElem",
-        args: [rl.node, re.node],
-        elem,
-      },
+      node: rangeOpNode(scope, op, "anyrange", "anyelement", rl.node, re.node, elem),
       type: { kind: "bool" },
     };
   }
@@ -6121,12 +6180,7 @@ export function resolveRangeOp(
     const le = reResolve(scope, lhs, elem, rl, ag, params);
     if (!rangeBoundAssignable(le.type, elem)) throw noSetOpOverload();
     return {
-      node: {
-        kind: "rangeOp",
-        op: "elemContainedBy",
-        args: [le.node, rr.node],
-        elem,
-      },
+      node: rangeOpNode(scope, op, "anyelement", "anyrange", le.node, rr.node, elem),
       type: { kind: "bool" },
     };
   }
@@ -6141,6 +6195,7 @@ export function resolveRangeOp(
 // that element type. range_merge does NOT come through here (it is a function call — see
 // resolveRangeFunc); it shares the "rangeSetOp" node with op = "merge".
 export function resolveRangeSetOp(
+  scope: Scope,
   op: BinaryOp,
   rl: RExpr,
   lt: ResolvedType,
@@ -6165,13 +6220,16 @@ export function resolveRangeSetOp(
     // A range paired with a non-range (or any other combination) — no such operator.
     throw noSetOpOverload();
   }
-  let setop: RangeSetOpName;
-  if (op === "add") setop = "union";
-  else if (op === "sub") setop = "difference";
-  else if (op === "mul") setop = "intersect";
+  // The row's kernel (range_union, range_difference, range_intersect; builtin-registration.md §7
+  // step 6c item 1 (b)).
+  let name: string;
+  if (op === "add") name = "range_union";
+  else if (op === "sub") name = "range_difference";
+  else if (op === "mul") name = "range_intersect";
   else throw new Error("resolveRangeSetOp is only called for +, -, *");
+  const rk = polyKernel(reservedOf(scope), name, "anyrange", "anyrange");
   return {
-    node: { kind: "rangeSetOp", op: setop, args: [rl, rr] },
+    node: bindOperator(rk, rl, rr, null, elem, null, null),
     type: { kind: "range", elem: resolvedTypeOf(elem) },
   };
 }

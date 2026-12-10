@@ -54,6 +54,31 @@ pub(crate) enum Binder {
     /// pattern's precompilation and the regex cost units (regex.md §8d, §8f.3). Bound only by its
     /// catalog rows: no registration may name it (kernels.toml `host = false`).
     Regex(RegexFunc),
+    // The binders below are the catalog operator rows' (builtin-registration.md §7 step 6c item 1
+    // (b)), each the node its operator has always built; none is offered to a registration.
+    /// A comparison (`<family>_eq` …): `RExpr::Compare`, whose collation is the call's.
+    Compare(CmpOp),
+    /// `IS DISTINCT FROM` (`false`) or `IS NOT DISTINCT FROM` (`true`): `RExpr::Distinct`.
+    Distinct(bool),
+    /// `AND`.
+    And,
+    /// `OR`.
+    Or,
+    /// `NOT`.
+    Not,
+    /// `IS NULL` (`false`) or `IS NOT NULL` (`true`).
+    IsNull(bool),
+    /// `LIKE` (`false`) or `ILIKE` (`true`); `NOT LIKE` negates the bound node.
+    Like(bool),
+    /// `~` (`false`) or `~*` (`true`), on the `RExpr::Regex` node, which precompiles a constant
+    /// pattern ([`regex_match_node`]); `!~` negates the bound node.
+    RegexMatch(bool),
+    /// An array operator (`||`'s array rows, `@>`, `<@`, `&&`): `RExpr::ArrayFunc`.
+    ArrayOp(ArrayFunc),
+    /// A range containment or positional operator: `RExpr::RangeOp` over the call's range element.
+    RangeOp(RangeOp),
+    /// A range set operator (`+ - *` over ranges): `RExpr::RangeSetOp`.
+    RangeSetOp(RangeSetOp),
 }
 
 /// Every kernel of kernels.toml, bound by name. A test checks the two agree. The entries after
@@ -423,13 +448,131 @@ const ENGINE_KERNEL_BINDERS: &[(&str, Binder)] = &[
     ),
 ];
 
-/// The binder of the kernel named `name` (every kernels.toml kernel has one).
+/// The binder of the kernel named `name` (every kernels.toml kernel has one): a kernel of
+/// [`ENGINE_KERNEL_BINDERS`], or an operator row's ([`operator_row_binder`]).
 pub(crate) fn kernel_binder(name: &str) -> Option<Binder> {
     static BY_NAME: OnceLock<HashMap<&'static str, Binder>> = OnceLock::new();
     BY_NAME
-        .get_or_init(|| ENGINE_KERNEL_BINDERS.iter().copied().collect())
+        .get_or_init(|| {
+            let mut m: HashMap<&'static str, Binder> =
+                ENGINE_KERNEL_BINDERS.iter().copied().collect();
+            for k in crate::kernels_gen::ENGINE_KERNEL_ROWS {
+                if !m.contains_key(k.name)
+                    && let Some(b) = operator_row_binder(k.name)
+                {
+                    m.insert(k.name, b);
+                }
+            }
+            m
+        })
         .get(name)
         .copied()
+}
+
+/// The binder of a kernel of the catalog's operator rows (kernels.toml's row kernels,
+/// builtin-registration.md §7 step 6c item 1 (b)), by name: the node each operator has always built
+/// — the connectives, the null tests, `LIKE` and the regular-expression matches, the concatenations,
+/// the array and range operators, the comparisons per family and the arithmetic of the families
+/// beyond the integers (whose kernels are [`ENGINE_KERNEL_BINDERS`]'), at the call's result type.
+fn operator_row_binder(name: &str) -> Option<Binder> {
+    Some(match name {
+        "boolean_and" => Binder::And,
+        "boolean_or" => Binder::Or,
+        "boolean_not" => Binder::Not,
+        "text_like" => Binder::Like(false),
+        "text_ilike" => Binder::Like(true),
+        "text_regex_match" => Binder::RegexMatch(false),
+        "text_regex_imatch" => Binder::RegexMatch(true),
+        "any_is_null" => Binder::IsNull(false),
+        "any_is_not_null" => Binder::IsNull(true),
+        "bytea_concat" => Binder::Scalar(ScalarFunc::ByteaConcat, Some(ScalarType::Bytea)),
+        "array_cat" => Binder::ArrayOp(ArrayFunc::ArrayCat),
+        "array_append" => Binder::ArrayOp(ArrayFunc::ArrayAppend),
+        "array_prepend" => Binder::ArrayOp(ArrayFunc::ArrayPrepend),
+        "array_contains" => Binder::ArrayOp(ArrayFunc::Contains),
+        "array_contained_by" => Binder::ArrayOp(ArrayFunc::ContainedBy),
+        "array_overlaps" => Binder::ArrayOp(ArrayFunc::Overlaps),
+        "range_contains" => Binder::RangeOp(RangeOp::Contains),
+        "range_contains_elem" => Binder::RangeOp(RangeOp::ContainsElem),
+        "range_contained_by" => Binder::RangeOp(RangeOp::ContainedBy),
+        "range_elem_contained_by" => Binder::RangeOp(RangeOp::ElemContainedBy),
+        "range_overlaps" => Binder::RangeOp(RangeOp::Overlaps),
+        "range_strictly_left" => Binder::RangeOp(RangeOp::Before),
+        "range_strictly_right" => Binder::RangeOp(RangeOp::After),
+        "range_not_extend_right" => Binder::RangeOp(RangeOp::Overleft),
+        "range_not_extend_left" => Binder::RangeOp(RangeOp::Overright),
+        "range_adjacent" => Binder::RangeOp(RangeOp::Adjacent),
+        "range_union" => Binder::RangeSetOp(RangeSetOp::Union),
+        "range_difference" => Binder::RangeSetOp(RangeSetOp::Difference),
+        "range_intersect" => Binder::RangeSetOp(RangeSetOp::Intersect),
+        "interval_neg" => Binder::Neg,
+        "interval_add"
+        | "timestamp_add_interval"
+        | "interval_add_timestamp"
+        | "timestamptz_add_interval"
+        | "interval_add_timestamptz"
+        | "date_add_integer"
+        | "integer_add_date"
+        | "date_add_interval"
+        | "interval_add_date"
+        | "time_add_interval"
+        | "interval_add_time"
+        | "date_add_time"
+        | "time_add_date" => Binder::Arith(ArithOp::Add),
+        "interval_sub"
+        | "timestamp_sub_interval"
+        | "timestamptz_sub_interval"
+        | "timestamp_sub"
+        | "timestamptz_sub"
+        | "date_sub_integer"
+        | "date_sub"
+        | "date_sub_interval"
+        | "time_sub"
+        | "time_sub_interval" => Binder::Arith(ArithOp::Sub),
+        "interval_mul_integer"
+        | "integer_mul_interval"
+        | "interval_mul_decimal"
+        | "decimal_mul_interval" => Binder::Arith(ArithOp::Mul),
+        "interval_div_integer" | "interval_div_decimal" => Binder::Arith(ArithOp::Div),
+        _ => return family_operator_binder(name),
+    })
+}
+
+/// [`operator_row_binder`] for a family's comparison (`<family>_eq` …) or, for decimal and float,
+/// arithmetic (`decimal_add` …).
+fn family_operator_binder(name: &str) -> Option<Binder> {
+    let (family, op) = name.split_once('_')?;
+    let compares = matches!(
+        family,
+        "integer"
+            | "text"
+            | "boolean"
+            | "decimal"
+            | "bytea"
+            | "uuid"
+            | "timestamp"
+            | "timestamptz"
+            | "interval"
+            | "float"
+    );
+    let computes = matches!(family, "decimal" | "float");
+    Some(match op {
+        "eq" if compares => Binder::Compare(CmpOp::Eq),
+        "ne" if compares => Binder::Compare(CmpOp::Ne),
+        "lt" if compares => Binder::Compare(CmpOp::Lt),
+        "gt" if compares => Binder::Compare(CmpOp::Gt),
+        "le" if compares => Binder::Compare(CmpOp::Le),
+        "ge" if compares => Binder::Compare(CmpOp::Ge),
+        "is_distinct_from" if compares => Binder::Distinct(false),
+        "is_not_distinct_from" if compares => Binder::Distinct(true),
+        "add" if computes => Binder::Arith(ArithOp::Add),
+        "sub" if computes => Binder::Arith(ArithOp::Sub),
+        "mul" if computes => Binder::Arith(ArithOp::Mul),
+        "div" if computes => Binder::Arith(ArithOp::Div),
+        "mod" if computes => Binder::Arith(ArithOp::Mod),
+        "neg" if computes => Binder::Neg,
+        _ => return None,
+    })
 }
 
 /// Build the built-in node that runs kernel `k` (bound by `binder`) over the resolved arguments.
@@ -495,6 +638,118 @@ fn bind(
             kreg,
         },
         Binder::Regex(_) => unreachable!("a regex kernel is bound only by its catalog rows"),
+        _ => unreachable!("an operator row's kernel is bound by bind_binary_operator"),
+    }
+}
+
+/// Bind binary operator row kernel `rk` over its resolved operands, as a registration naming the
+/// kernel would be bound: the operator's own node (builtin-registration.md §7 step 6c item 1 (b)).
+/// `result` is the call's result type, which an arithmetic node computes at (`None` for a node
+/// carrying none); `elem` a range operator's element type. A comparison's collation and a negated
+/// form's flag (NOT LIKE) are the call's, set by its resolver on the bound node. Its own
+/// never-inlined frame, off the resolver's recursion.
+#[inline(never)]
+pub(crate) fn bind_binary_operator(
+    rk: &RowKernel,
+    lhs: RExpr,
+    rhs: RExpr,
+    result: Option<ScalarType>,
+    elem: Option<ScalarType>,
+) -> RExpr {
+    match rk.bind {
+        Binder::Arith(op) => RExpr::Arith {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            result: result.expect("an arithmetic operator's result type"),
+            kreg: None,
+        },
+        Binder::Compare(op) => RExpr::Compare {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            collation: None,
+        },
+        Binder::Distinct(negated) => RExpr::Distinct {
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            negated,
+        },
+        Binder::And => RExpr::And(Box::new(lhs), Box::new(rhs)),
+        Binder::Or => RExpr::Or(Box::new(lhs), Box::new(rhs)),
+        Binder::Like(insensitive) => RExpr::Like {
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            negated: false,
+            insensitive,
+        },
+        Binder::Scalar(func, fixed) => RExpr::ScalarFunc {
+            func,
+            args: vec![lhs, rhs],
+            result: fixed.or(result).expect("a scalar operator's result type"),
+            immutable: rk.kernel.volatility == "immutable",
+            volatile: rk.kernel.volatility == "volatile",
+            kreg: None,
+        },
+        Binder::ArrayOp(func) => RExpr::ArrayFunc {
+            func,
+            args: vec![lhs, rhs],
+            immutable: false,
+        },
+        Binder::RangeOp(op) => RExpr::RangeOp {
+            op,
+            args: vec![lhs, rhs],
+            elem: elem.expect("a range operator's element type"),
+        },
+        Binder::RangeSetOp(op) => RExpr::RangeSetOp {
+            op,
+            args: vec![lhs, rhs],
+        },
+        _ => unreachable!("kernel {} is not a binary operator's", rk.kernel.name),
+    }
+}
+
+/// Bind unary operator row kernel `rk` over its resolved operand ([`bind_binary_operator`]'s unary
+/// form): `result` is a negation's result type.
+#[inline(never)]
+pub(crate) fn bind_unary_operator(
+    rk: &RowKernel,
+    operand: RExpr,
+    result: Option<ScalarType>,
+) -> RExpr {
+    match rk.bind {
+        Binder::Neg => RExpr::Neg {
+            operand: Box::new(operand),
+            result: result.expect("a negation's result type"),
+            kreg: None,
+        },
+        Binder::Not => RExpr::Not(Box::new(operand)),
+        Binder::IsNull(negated) => RExpr::IsNull {
+            operand: Box::new(operand),
+            negated,
+        },
+        _ => unreachable!("kernel {} is not a unary operator's", rk.kernel.name),
+    }
+}
+
+/// Bind regular-expression match row kernel `rk` (`~`, `~*`) over its resolved operands: the match
+/// node, its constant pattern precompiled ([`regex_match_node`]).
+#[inline(never)]
+pub(crate) fn bind_regex_operator(
+    scope: &Scope,
+    rk: &RowKernel,
+    lhs: RExpr,
+    rhs: RExpr,
+    params: &mut ParamTypes,
+) -> Result<RExpr> {
+    match rk.bind {
+        Binder::RegexMatch(insensitive) => {
+            regex_match_node(scope, lhs, rhs, insensitive, false, params)
+        }
+        _ => unreachable!(
+            "kernel {} is not a regular-expression match",
+            rk.kernel.name
+        ),
     }
 }
 
@@ -738,7 +993,8 @@ pub(crate) fn kernel_args(e: &RExpr) -> Vec<&RExpr> {
 mod tests {
     use super::*;
 
-    // The hand-written binders bind exactly the kernels the shared catalog lists.
+    // The hand-written binders bind exactly the kernels the shared catalog lists: the listed ones
+    // and the operator rows' by name, the two disjoint.
     #[test]
     fn engine_kernel_binders_match_catalog() {
         let mut catalog: Vec<&str> = crate::kernels_gen::ENGINE_KERNEL_ROWS
@@ -746,6 +1002,18 @@ mod tests {
             .map(|k| k.name)
             .collect();
         let mut bound: Vec<&str> = ENGINE_KERNEL_BINDERS.iter().map(|(n, _)| *n).collect();
+        for n in &bound {
+            assert!(
+                operator_row_binder(n).is_none(),
+                "kernel {n} has two binders"
+            );
+        }
+        bound.extend(
+            catalog
+                .iter()
+                .copied()
+                .filter(|n| operator_row_binder(n).is_some()),
+        );
         catalog.sort_unstable();
         bound.sort_unstable();
         assert_eq!(bound, catalog);
@@ -810,6 +1078,19 @@ pub(crate) fn engine_kernel_values(
             eval_kernel_int_convert(&kb, &vals[0], carrier)
         }
         Binder::Regex(_) => unreachable!("a regex kernel is bound only by its catalog rows"),
+        Binder::Compare(_)
+        | Binder::Distinct(_)
+        | Binder::And
+        | Binder::Or
+        | Binder::Not
+        | Binder::IsNull(_)
+        | Binder::Like(_)
+        | Binder::RegexMatch(_)
+        | Binder::ArrayOp(_)
+        | Binder::RangeOp(_)
+        | Binder::RangeSetOp(_) => {
+            unreachable!("an operator row's kernel is not offered to a registration")
+        }
         Binder::Scalar(func, result) => {
             m.charge(COSTS.operator_eval);
             if any_null {

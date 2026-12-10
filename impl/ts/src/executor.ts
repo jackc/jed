@@ -57167,7 +57167,17 @@ export function resolveScalarFunc(
   params.nonimmutable ||= desc.volatility !== "immutable" && !epoch;
   params.attemptUnsafe ||= desc.volatility === "volatile";
   const result = scalarResultType(desc.result, tys);
-  const node = rk.bind({ k: rk.kernel, args: rargs, tys, result, scope, params });
+  const node = rk.bind({
+    k: rk.kernel,
+    args: rargs,
+    tys,
+    lhs: null,
+    rhs: null,
+    elem: null,
+    result,
+    scope,
+    params,
+  });
   return { node, type: resolvedTypeOf(result) };
 }
 

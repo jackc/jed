@@ -14,18 +14,24 @@
 import type { BinaryOp } from "./ast.ts";
 import { EngineError, engineError } from "./errors.ts";
 import {
+  type ArrayFuncName,
   familyMatches,
+  familyParamType,
+  type RangeOpName,
+  type RangeSetOpName,
   type RExpr,
   type ResolvedType,
   regexFuncNode,
   resolvedToScalar,
   type ScalarFuncName,
+  scalarResultType,
 } from "./executor.ts";
 import type { HostFunctionSpec, Volatility } from "./extension.ts";
 import {
   type HostSig,
   type HostTypeEntry,
   hostIntValueOf,
+  POLYMORPHIC_TYPE_NAMES,
   sigIsHost,
   sigName,
 } from "./host_type.ts";
@@ -38,8 +44,9 @@ import { widenFloatTo } from "./kernels.ts";
 import type { LayoutClass } from "./layout_gen.ts";
 import type { OperatorDesc } from "./operators.ts";
 import type { ReservedTier } from "./reserved_tier.ts";
+import { regexMatchNode } from "./resolve.ts";
 import { type ParamTypes, resolvedTypeOf, type Scope } from "./scope.ts";
-import { promoteFloat, type ScalarType, scalarTypeFromName } from "./types.ts";
+import { ALL_SCALAR_TYPES, promoteFloat, type ScalarType, scalarTypeFromName } from "./types.ts";
 import type { Value } from "./value.ts";
 
 export type { EngineKernelRow } from "./kernels_gen.ts";
@@ -105,8 +112,9 @@ export function describeSlot(s: KernelSlotRow): string {
 }
 
 // slotAdmits reports whether signature type t meets the slot: a host type of one of its classes, or
-// one of its built-in types.
+// one of its built-in types. A polymorphic slot admits no signature type (its kernel is not offered).
 export function slotAdmits(s: KernelSlotRow, t: HostSig): boolean {
+  if (s.polymorphic !== undefined) return false;
   if (sigIsHost(t)) return s.classes.includes(t.cls);
   return s.builtins.includes(t);
 }
@@ -133,9 +141,15 @@ export interface KernelCall {
   // k is the kernel bound.
   readonly k: EngineKernelRow;
   // args are the resolved arguments, tys their types (null for a registration's call, whose
-  // arguments are already its slots' types).
-  readonly args: RExpr[];
+  // arguments are already its slots' types, and for an operator row's call). args is null for an
+  // operator row's call, whose operands are lhs and rhs (rhs null for a unary row), so binding an
+  // operator allocates no argument list (callArg reads either).
+  readonly args: RExpr[] | null;
   readonly tys: readonly ResolvedType[] | null;
+  readonly lhs: RExpr | null;
+  readonly rhs: RExpr | null;
+  // elem is a range operator's element type, which its node carries ("rangeOp" elem); null off one.
+  readonly elem: ScalarType | null;
   // result is the call's result type: the integer scalar an integer kernel computes and range-checks
   // at (its class's carrier), a catalog row's result type, or null for a registration whose result
   // is a built-in type the kernel fixes itself.
@@ -150,6 +164,19 @@ export interface KernelCall {
 // kernel no registration may name (kernels.toml host = false) may throw.
 export type KernelBinder = (c: KernelCall) => RExpr;
 
+// callArg is the call's argument i: args[i], or an operator row's operand.
+function callArg(c: KernelCall, i: number): RExpr {
+  if (c.args !== null) return c.args[i]!;
+  return i === 0 ? c.lhs! : c.rhs!;
+}
+
+// callArgList is the call's arguments as a list: args, or a fresh list of an operator row's
+// operands.
+function callArgList(c: KernelCall): RExpr[] {
+  if (c.args !== null) return c.args;
+  return c.k.args.length === 1 ? [c.lhs!] : [c.lhs!, c.rhs!];
+}
+
 // sfKernel binds a kernel evaluated by a "scalarFunc" arm: func over the arguments, at result when
 // the kernel fixes its result type, else at the call's. Over a catalog row's arguments every float
 // function computes at its first operand's float width (argWidth) — pow promotes a float pair to its
@@ -159,7 +186,7 @@ export type KernelBinder = (c: KernelCall) => RExpr;
 function sfKernel(func: ScalarFuncName, fixed: ScalarType | null): KernelBinder {
   return (c) => {
     const result = fixed ?? c.result!;
-    const args = c.args;
+    const args = callArgList(c);
     const tys = c.tys;
     let argWidth: ScalarType | undefined;
     if (tys !== null) {
@@ -369,16 +396,17 @@ const ROW_SCALAR_KERNELS: readonly (readonly [string, ScalarFuncName])[] = [
 export const ENGINE_KERNEL_BINDERS: ReadonlyMap<string, KernelBinder> = (() => {
   const arith =
     (op: BinaryOp): KernelBinder =>
-    (c) => ({ kind: "arith", op, result: c.result!, lhs: c.args[0]!, rhs: c.args[1]! });
+    (c) => ({ kind: "arith", op, result: c.result!, lhs: callArg(c, 0), rhs: callArg(c, 1) });
+  const neg: KernelBinder = (c) => ({ kind: "neg", result: c.result!, operand: callArg(c, 0) });
   const casing =
     (upper: boolean): KernelBinder =>
-    (c) => ({ kind: "casing", upper, arg: c.args[0]! });
+    (c) => ({ kind: "casing", upper, arg: callArg(c, 0) });
   // regex binds a regular-expression substring kernel to its "regexFunc" node, which owns the
   // pattern's precompilation and the regex cost units (regex.md §8e, §8f.3).
   const regex =
     (func: "substring" | "similar_substring"): KernelBinder =>
     (c) =>
-      regexFuncNode(c.scope!, func, -1, c.args, c.params!).node;
+      regexFuncNode(c.scope!, func, -1, c.args!, c.params!).node;
   const m = new Map<string, KernelBinder>([
     ["text_lower", casing(false)],
     ["text_upper", casing(true)],
@@ -398,7 +426,7 @@ export const ENGINE_KERNEL_BINDERS: ReadonlyMap<string, KernelBinder> = (() => {
     m.set(`${cls}_mul`, arith("mul"));
     m.set(`${cls}_div`, arith("div"));
     m.set(`${cls}_mod`, arith("mod"));
-    m.set(`${cls}_neg`, (c) => ({ kind: "neg", result: c.result!, operand: c.args[0]! }));
+    m.set(`${cls}_neg`, neg);
     m.set(`${cls}_abs`, sfKernel("abs", null));
     for (const to of ["int16", "int32", "int64"]) {
       if (to === cls) continue;
@@ -410,12 +438,164 @@ export const ENGINE_KERNEL_BINDERS: ReadonlyMap<string, KernelBinder> = (() => {
         typmod: null,
         varcharLen: null,
         temporal: null,
-        operand: c.args[0]!,
+        operand: callArg(c, 0),
       }));
     }
   }
+  for (const [name, b] of operatorRowBinders(arith, neg)) m.set(name, b);
   return m;
 })();
+
+// operatorRowBinders binds the kernels of the catalog's operator rows (kernels.toml's row kernels,
+// builtin-registration.md §7 step 6c item 1 (b)) to the node each operator has always built: the
+// comparison, connective, null-test, arithmetic, concatenation and containment nodes. arith and neg
+// are the integer kernels' arithmetic binders, which the other arithmetic families share. A
+// comparison's collation and a negated form's flag (NOT LIKE, !~) are the call's, set by its
+// resolver on the bound node. Each node is built with the properties, in the order, its resolver
+// built it with. Mirrors impl/go/engine_kernel.go operatorRowBinders.
+function operatorRowBinders(
+  arith: (op: BinaryOp) => KernelBinder,
+  neg: KernelBinder,
+): Map<string, KernelBinder> {
+  const compare =
+    (op: BinaryOp): KernelBinder =>
+    (c) => ({ kind: "compare", op, lhs: callArg(c, 0), rhs: callArg(c, 1), collation: null });
+  const distinct =
+    (negated: boolean): KernelBinder =>
+    (c) => ({ kind: "distinct", lhs: callArg(c, 0), rhs: callArg(c, 1), negated });
+  const connective =
+    (kind: "and" | "or"): KernelBinder =>
+    (c) => ({ kind, lhs: callArg(c, 0), rhs: callArg(c, 1) });
+  const isNull =
+    (negated: boolean): KernelBinder =>
+    (c) => ({ kind: "isNull", operand: callArg(c, 0), negated });
+  const like =
+    (insensitive: boolean): KernelBinder =>
+    (c) => ({ kind: "like", lhs: callArg(c, 0), rhs: callArg(c, 1), negated: false, insensitive });
+  // A regular-expression match precompiles a constant pattern at resolve (regex.md §5).
+  const regex =
+    (insensitive: boolean): KernelBinder =>
+    (c) =>
+      regexMatchNode(c.scope!, callArg(c, 0), callArg(c, 1), insensitive, false, c.params!);
+  const arrayFn =
+    (func: ArrayFuncName): KernelBinder =>
+    (c) => ({ kind: "arrayFunc", func, args: [callArg(c, 0), callArg(c, 1)] });
+  const rangeOp =
+    (op: RangeOpName): KernelBinder =>
+    (c) => ({ kind: "rangeOp", op, args: [callArg(c, 0), callArg(c, 1)], elem: c.elem! });
+  const rangeSetOp =
+    (op: RangeSetOpName): KernelBinder =>
+    (c) => ({ kind: "rangeSetOp", op, args: [callArg(c, 0), callArg(c, 1)] });
+  const m = new Map<string, KernelBinder>([
+    ["boolean_and", connective("and")],
+    ["boolean_or", connective("or")],
+    ["boolean_not", (c) => ({ kind: "not", operand: callArg(c, 0) })],
+    ["text_like", like(false)],
+    ["text_ilike", like(true)],
+    ["text_regex_match", regex(false)],
+    ["text_regex_imatch", regex(true)],
+    ["any_is_null", isNull(false)],
+    ["any_is_not_null", isNull(true)],
+    ["bytea_concat", sfKernel("bytea_concat", "bytea")],
+    ["array_cat", arrayFn("array_cat")],
+    ["array_append", arrayFn("array_append")],
+    ["array_prepend", arrayFn("array_prepend")],
+    ["array_contains", arrayFn("contains")],
+    ["array_contained_by", arrayFn("contained_by")],
+    ["array_overlaps", arrayFn("overlaps")],
+    ["range_contains", rangeOp("contains")],
+    ["range_contains_elem", rangeOp("containsElem")],
+    ["range_contained_by", rangeOp("containedBy")],
+    ["range_elem_contained_by", rangeOp("elemContainedBy")],
+    ["range_overlaps", rangeOp("overlaps")],
+    ["range_strictly_left", rangeOp("before")],
+    ["range_strictly_right", rangeOp("after")],
+    ["range_not_extend_right", rangeOp("overleft")],
+    ["range_not_extend_left", rangeOp("overright")],
+    ["range_adjacent", rangeOp("adjacent")],
+    ["range_union", rangeSetOp("union")],
+    ["range_difference", rangeSetOp("difference")],
+    ["range_intersect", rangeSetOp("intersect")],
+  ]);
+  // The comparisons, one kernel per family and operator.
+  const cmps: [string, KernelBinder][] = [
+    ["eq", compare("eq")],
+    ["ne", compare("ne")],
+    ["lt", compare("lt")],
+    ["gt", compare("gt")],
+    ["le", compare("le")],
+    ["ge", compare("ge")],
+    ["is_distinct_from", distinct(false)],
+    ["is_not_distinct_from", distinct(true)],
+  ];
+  for (const fam of [
+    "integer",
+    "text",
+    "boolean",
+    "decimal",
+    "bytea",
+    "uuid",
+    "timestamp",
+    "timestamptz",
+    "interval",
+    "float",
+  ]) {
+    for (const [name, bind] of cmps) m.set(`${fam}_${name}`, bind);
+  }
+  // The arithmetic of the other families: each the integer kernels' node, at the call's result
+  // type.
+  for (const fam of ["decimal", "float"]) {
+    m.set(`${fam}_add`, arith("add"));
+    m.set(`${fam}_sub`, arith("sub"));
+    m.set(`${fam}_mul`, arith("mul"));
+    m.set(`${fam}_div`, arith("div"));
+    m.set(`${fam}_mod`, arith("mod"));
+    m.set(`${fam}_neg`, neg);
+  }
+  m.set("interval_neg", neg);
+  for (const name of [
+    "interval_add",
+    "timestamp_add_interval",
+    "interval_add_timestamp",
+    "timestamptz_add_interval",
+    "interval_add_timestamptz",
+    "date_add_integer",
+    "integer_add_date",
+    "date_add_interval",
+    "interval_add_date",
+    "time_add_interval",
+    "interval_add_time",
+    "date_add_time",
+    "time_add_date",
+  ]) {
+    m.set(name, arith("add"));
+  }
+  for (const name of [
+    "interval_sub",
+    "timestamp_sub_interval",
+    "timestamptz_sub_interval",
+    "timestamp_sub",
+    "timestamptz_sub",
+    "date_sub_integer",
+    "date_sub",
+    "date_sub_interval",
+    "time_sub",
+    "time_sub_interval",
+  ]) {
+    m.set(name, arith("sub"));
+  }
+  for (const name of [
+    "interval_mul_integer",
+    "integer_mul_interval",
+    "interval_mul_decimal",
+    "decimal_mul_interval",
+  ]) {
+    m.set(name, arith("mul"));
+  }
+  m.set("interval_div_integer", arith("div"));
+  m.set("interval_div_decimal", arith("div"));
+  return m;
+}
 
 // RowKernel is an engine kernel implementing a catalog row (kernels.toml builtin,
 // builtin-registration.md §7 step 6c item 1): at the argument types `types`, or at every type tuple
@@ -464,6 +644,7 @@ function attachRowKernels(t: ReservedTier): Map<OperatorDesc, RowKernel[]> {
     }
   }
   t.rowKernels = out;
+  indexOperatorKernels(t);
   return out;
 }
 
@@ -486,6 +667,202 @@ export function rowKernelAt(
   }
   return null;
 }
+
+// rowKernels is the engine kernels implementing row o of tier t, in kernels.toml order.
+function rowKernelsOf(t: ReservedTier, o: OperatorDesc): readonly RowKernel[] {
+  return (t.rowKernels ?? attachRowKernels(t)).get(o) ?? NO_ROW_KERNELS;
+}
+
+// OperatorKernelIndex indexes the operator rows' kernels by row name, then the scalar types the row
+// runs at (the second "" for a unary row).
+export type OperatorKernelIndex = Map<string, Map<ScalarType, Map<ScalarType | "", RowKernel>>>;
+
+// isPolymorphicRow reports a row with a polymorphic argument family (any, anyarray, …).
+function isPolymorphicRow(o: OperatorDesc): boolean {
+  return o.argFamilies.some((f) => POLYMORPHIC_TYPE_NAMES.includes(f));
+}
+
+// indexOperatorKernels indexes every operator row of tier t with concrete argument families by the
+// scalar type tuples it runs at (ReservedTier.opKernels; builtin-registration.md §7 step 6c item 1
+// (b)): every tuple of its families' types, or, for a row whose operands promote to one common type
+// first (arg_resolution = "promote"), each type with itself (verify.rb check 28's tuples). A
+// polymorphic row is looked up by its families (polyKernel). Mirrors impl/go/reserved_tier.go
+// indexOperatorKernels.
+function indexOperatorKernels(t: ReservedTier): void {
+  const idx: OperatorKernelIndex = new Map();
+  const members = (fam: string): ScalarType[] =>
+    ALL_SCALAR_TYPES.filter((st) => familyMatches(fam, resolvedTypeOf(st)));
+  for (const o of t.operators) {
+    if (o.kind === "function" || isPolymorphicRow(o)) continue;
+    const promoting =
+      o.argResolution === "promote" && o.arity === 2 && o.argFamilies[0] === o.argFamilies[1];
+    const tuples: [ScalarType, ScalarType | ""][] = [];
+    if (o.arity === 1) {
+      for (const a of members(o.argFamilies[0]!)) tuples.push([a, ""]);
+    } else if (promoting) {
+      for (const a of members(o.argFamilies[0]!)) tuples.push([a, a]);
+    } else {
+      for (const a of members(o.argFamilies[0]!)) {
+        for (const b of members(o.argFamilies[1]!)) tuples.push([a, b]);
+      }
+    }
+    let byA = idx.get(o.name);
+    if (byA === undefined) {
+      byA = new Map();
+      idx.set(o.name, byA);
+    }
+    for (const [a, b] of tuples) {
+      const tys = b === "" ? [resolvedTypeOf(a)] : [resolvedTypeOf(a), resolvedTypeOf(b)];
+      const rk = rowKernelAt(t, o, tys);
+      if (rk === null) {
+        throw new Error(
+          `BUG: catalog operator ${o.name} has no engine kernel at one of its type tuples`,
+        );
+      }
+      let byB = byA.get(a);
+      if (byB === undefined) {
+        byB = new Map();
+        byA.set(a, byB);
+      }
+      byB.set(b, rk);
+    }
+  }
+  t.opKernels = idx;
+}
+
+// operatorKernel is the kernel of operator row name (catalog.toml's internal name: "add", "eq", …)
+// of arity 1 or 2 in tier t at the types the row runs at — a promoting row's operands already
+// promoted to one type — with b ignored for a unary row; null when no row of name runs at them (a
+// comparison over a type the catalog has no row for, compared by its type's order, D8). A bare NULL
+// operand takes the row its sibling's type and, unless null, the call's result type select — the
+// first such row in catalog order; with no typed operand there is none.
+export function operatorKernel(
+  t: ReservedTier,
+  name: string,
+  arity: number,
+  a: ResolvedType,
+  b: ResolvedType | null,
+  result: ScalarType | null,
+): RowKernel | null {
+  const unary = arity === 1;
+  const as = resolvedToScalar(a);
+  const bs = unary ? "" : resolvedToScalar(b!);
+  if (as !== null && bs !== null) {
+    if (t.opKernels === null) attachRowKernels(t);
+    return t.opKernels!.get(name)?.get(as)?.get(bs) ?? null;
+  }
+  const aNull = a.kind === "null";
+  const bNull = !unary && b!.kind === "null";
+  if ((aNull && (unary || bNull)) || (as === null && !aNull) || (bs === null && !bNull)) {
+    return null;
+  }
+  for (const o of t.namedRows(name)) {
+    if (o.kind === "function" || o.argFamilies.length !== o.arity || isPolymorphicRow(o)) continue;
+    if ((o.arity === 1) !== unary) continue;
+    const tys = unary ? [a] : [a, b!];
+    let match = true;
+    for (let j = 0; j < tys.length; j++) {
+      const ty = tys[j]!;
+      match &&= ty.kind === "null" || familyMatches(o.argFamilies[j]!, ty);
+    }
+    if (!match) continue;
+    // The NULL operand takes its sibling's type in a promoting row, else its family's first type.
+    const promoting = o.argResolution === "promote" && o.argFamilies[0] === o.argFamilies[1];
+    const bound: ResolvedType[] = [];
+    for (let j = 0; j < tys.length; j++) {
+      const ty = tys[j]!;
+      let bt = ty;
+      if (ty.kind === "null") {
+        if (promoting) bt = tys[1 - j]!;
+        else {
+          const st = familyParamType(o.argFamilies[j]!);
+          if (st !== null) bt = resolvedTypeOf(st);
+        }
+      }
+      bound.push(bt);
+    }
+    if (result !== null && scalarResultType(o.result, bound) !== result) continue;
+    return rowKernelAt(t, o, bound);
+  }
+  return null;
+}
+
+// polyKernel is the kernel of the polymorphic operator row name of tier t whose argument families
+// are fams.
+export function polyKernel(t: ReservedTier, name: string, f0: string, f1?: string): RowKernel {
+  for (const o of t.namedRows(name)) {
+    if (o.kind === "function") continue;
+    const fams = o.argFamilies;
+    if (f1 === undefined ? fams.length === 1 && fams[0] === f0 : fams[0] === f0 && fams[1] === f1) {
+      return rowKernelsOf(t, o)[0]!;
+    }
+  }
+  throw new Error(
+    `BUG: no catalog operator ${name} over ${f1 === undefined ? f0 : `${f0}, ${f1}`}`,
+  );
+}
+
+// soleKernel is the kernel of operator row name of tier t, the name's only row (the connectives, the
+// null tests, LIKE and the regular-expression matches): its resolver has already checked the
+// operands.
+export function soleKernel(t: ReservedTier, name: string): RowKernel {
+  const rows = t.namedRows(name);
+  const kernels = rows.length === 1 ? rowKernelsOf(t, rows[0]!) : NO_ROW_KERNELS;
+  if (kernels.length !== 1) {
+    throw new Error(`BUG: catalog operator ${name} is not one row with one kernel`);
+  }
+  return kernels[0]!;
+}
+
+// rowKernel is the kernel of polymorphic operator row o of tier t (its one whole-row kernel).
+export function rowKernel(t: ReservedTier, o: OperatorDesc): RowKernel {
+  return rowKernelsOf(t, o)[0]!;
+}
+
+// bindOperator binds an operator row's kernel over its resolved operands (rhs null for a unary row)
+// at the call's result type (null when the node carries none), as a registration naming the kernel
+// would be bound: the operator's own node (builtin-registration.md §7 step 6c item 1 (b)). elem is a
+// range operator's element type. Only the regular-expression matches' binders read scope and params
+// (and may throw); the others take null.
+export function bindOperator(
+  rk: RowKernel,
+  lhs: RExpr,
+  rhs: RExpr | null,
+  result: ScalarType | null,
+  elem: ScalarType | null,
+  scope: Scope | null,
+  params: ParamTypes | null,
+): RExpr {
+  // The call is one reused record rather than a fresh one per operator (binding the operators is on
+  // every statement's planning path): a binder reads it synchronously, keeps none of it, and binds
+  // no other operator, so it is never in use twice.
+  const c = OPERATOR_CALL;
+  c.k = rk.kernel;
+  c.lhs = lhs;
+  c.rhs = rhs;
+  c.elem = elem;
+  c.result = result;
+  c.scope = scope;
+  c.params = params;
+  const node = rk.bind(c);
+  c.lhs = c.rhs = null;
+  c.scope = null;
+  c.params = null;
+  return node;
+}
+
+// OPERATOR_CALL is bindOperator's call record.
+const OPERATOR_CALL: { -readonly [F in keyof KernelCall]: KernelCall[F] } = {
+  k: ENGINE_KERNEL_ROWS[0]!,
+  args: null,
+  tys: null,
+  lhs: null,
+  rhs: null,
+  elem: null,
+  result: null,
+  scope: null,
+  params: null,
+};
 
 // KernelBinding is what a host registration naming an engine kernel adds to the built-in node it
 // binds to (the node's `kreg`).

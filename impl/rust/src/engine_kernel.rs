@@ -109,8 +109,11 @@ pub(crate) fn describe(s: &SlotRow) -> String {
 }
 
 /// Whether signature type `t` meets the slot: a host type of one of its classes, or one of its
-/// built-in types.
+/// built-in types. A polymorphic slot admits no signature type (its kernel is not offered).
 pub(crate) fn admits(s: &SlotRow, t: &SigType) -> bool {
+    if !s.polymorphic.is_empty() {
+        return false;
+    }
     match t {
         SigType::Host(h) => s.classes.contains(&h.layout.class()),
         SigType::Scalar(_) => {
