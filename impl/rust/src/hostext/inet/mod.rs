@@ -13,8 +13,8 @@ mod addr;
 mod functions;
 
 use crate::{
-    CastContext, EngineError, EnvironmentBuilder, HostFunction, HostGistOpclass, HostGistOperator,
-    HostOperator, HostType, Result, SqlState, Value, Volatility,
+    CastContext, EngineError, EnvironmentBuilder, HostCast, HostFunction, HostGistOpclass,
+    HostGistOperator, HostOperator, HostType, Result, SqlState, Value, Volatility,
 };
 use addr::{
     FAMILY_V4, FAMILY_V6, address_ok, bitncmp, bitncommon, cidr_pton_v4, cidr_pton_v6, decode,
@@ -77,7 +77,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         ("inet", "text", "text", CastContext::Explicit),
         ("cidr", "text", "text", CastContext::Explicit),
     ] {
-        b = b.register_cast(source, target, func, ctx)?;
+        b = b.register_cast(HostCast::new(source, target, func, ctx))?;
     }
     // Each operator declares PostgreSQL's commutator for it. A commutator must be registered before
     // the operator naming it (registration then links the pair both ways), so the later of each pair

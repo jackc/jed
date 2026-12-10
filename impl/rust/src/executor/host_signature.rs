@@ -655,7 +655,7 @@ fn literal_fits(sl: &GenSlot) -> bool {
 /// Price a typed argument into a concrete, container or family slot: the cost, the type it takes,
 /// the registered implicit host cast converting it, and whether it fills the slot with its own type;
 /// `None` when nothing admits it. The costs are arg-coercion.md §3's, as for a built-in family slot
-/// (a member type at 0) and a host exact slot (a registered implicit cast at `HOST_CAST_COST`).
+/// (a member type at 0) and a host exact slot (a registered implicit cast at its coercion cost).
 fn slot_conversion(
     reg: &ExtensionRegistry,
     sl: &GenSlot,
@@ -669,7 +669,7 @@ fn slot_conversion(
             && s.is_host()
         {
             let hc = host_slot_cast(reg, h, sl.family)?;
-            return Some((HOST_CAST_COST, hc.target_type(reg), Some(hc.clone()), false));
+            return Some((hc.cost, hc.target_type(reg), Some(hc.clone()), false));
         }
         let (c, to) = cheapest_coercion(&a.src, |to| {
             arg_family(&resolved_type_of(to)) == Some(sl.family)
@@ -682,7 +682,7 @@ fn slot_conversion(
             return Some((0, a.ty.clone(), None, true));
         }
         if let Some(hc) = reg.hosts.catalog_cast(&a.ty, &ct, CastContext::Implicit) {
-            return Some((HOST_CAST_COST, ct.clone(), Some(hc.clone()), false));
+            return Some((hc.cost, ct.clone(), Some(hc.clone()), false));
         }
         // An array whose elements widen implicitly fills an array slot (PostgreSQL's implicit
         // array coercion over the element's implicit cast), at the element conversion's cost.
@@ -703,16 +703,11 @@ fn slot_conversion(
         // (builtin-registration.md D12b).
         let to = sig_resolved(reg, &sl.sig);
         let hc = reg.hosts.catalog_cast(&a.ty, &to, CastContext::Implicit)?;
-        return Some((HOST_CAST_COST, to, Some(hc.clone()), false));
+        return Some((hc.cost, to, Some(hc.clone()), false));
     }
     if sl.sig.is_host() || matches!(a.src, ArgSource::Host(_)) {
         let hc = reg.hosts.implicit_cast(own.as_ref()?, &sl.sig)?;
-        return Some((
-            HOST_CAST_COST,
-            sig_resolved(reg, &sl.sig),
-            Some(hc.clone()),
-            false,
-        ));
+        return Some((hc.cost, sig_resolved(reg, &sl.sig), Some(hc.clone()), false));
     }
     let (c, _) = cheapest_coercion(&a.src, |to| to == sl.sig.scalar())?;
     Some((c, sig_resolved(reg, &sl.sig), None, false))
@@ -918,8 +913,8 @@ fn compatible_common(reg: &ExtensionRegistry, types: &[ResolvedType]) -> Option<
 
 /// The cost of converting an argument of type `from` (an anycompatible argument, or an
 /// anycompatiblearray argument's element type) to the common type `to`: 0 when equal, the
-/// arg-coercion row's cost when one converts it (a literal by its literal rows), `HOST_CAST_COST`
-/// through a registered implicit cast, and 0 for the remaining conversions the common-type rule
+/// arg-coercion row's cost when one converts it (a literal by its literal rows), the cast's
+/// coercion cost through a registered implicit cast, and 0 for the remaining conversions the common-type rule
 /// admits (bpchar and text). `None` when nothing converts it.
 fn compatible_cost(
     reg: &ExtensionRegistry,
@@ -931,7 +926,7 @@ fn compatible_cost(
         return Some(0);
     }
     if is_host_registered(from) || is_host_registered(to) {
-        return host_implicit_cast(reg, from, to).map(|_| HOST_CAST_COST);
+        return host_implicit_cast(reg, from, to).map(|hc| hc.cost);
     }
     if let (Some(st), Some(tt)) = (resolved_to_scalar(from), resolved_to_scalar(to)) {
         let src = if *from == a.ty {

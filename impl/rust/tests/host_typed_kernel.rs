@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use jed::value::Value;
 use jed::{
-    CastContext, EngineError, Environment, EnvironmentBuilder, HostContext, HostFunction,
+    CastContext, EngineError, Environment, EnvironmentBuilder, HostCast, HostContext, HostFunction,
     HostKernel, HostType, MemoryOptions, Outcome, PreparedState, Session, SessionOptions, SqlState,
     TypeInfo, TypeKind, Volatility,
 };
@@ -177,13 +177,31 @@ fn typed_kernel_registration_errors() {
     );
     want_code(Environment::builder().register_type(any), "42710", "any");
     // A registered cast's function runs per value with no call to prepare.
+    let money = HostType::new_int(
+        "money",
+        "test/money",
+        jed::HostIntClass::Int64,
+        |t: &str| {
+            t.parse::<i64>()
+                .map_err(|_| EngineError::new(SqlState::InvalidTextRepresentation, "bad amount"))
+        },
+        |v: i64| v.to_string(),
+    );
     let b = Environment::builder()
+        .register_type(money)
+        .unwrap()
         .register_function(
-            HostFunction::new("to_text", vec!["i64"], "text", type_kernel()).prepare(no_prepare()),
+            HostFunction::new("to_text", vec!["money"], "text", type_kernel())
+                .prepare(no_prepare()),
         )
         .unwrap();
     want_code(
-        b.register_cast("i64", "text", "to_text", CastContext::Explicit),
+        b.register_cast(HostCast::new(
+            "money",
+            "text",
+            "to_text",
+            CastContext::Explicit,
+        )),
         "0A000",
         "prepare hook",
     );

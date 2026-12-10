@@ -114,9 +114,16 @@ test("typed kernel registration errors", () => {
   assert.equal(t.code(), "42710");
   // A registered cast's function runs per value with no call to prepare.
   const b = new EnvironmentBuilder();
-  b.registerFunction(fn("to_text", ["i64"], "text", { prepare: prep }));
+  b.registerType({
+    name: "money",
+    componentId: "test/money",
+    class: "int64",
+    input: (text: string): bigint => BigInt(text.replace(/^\$/, "")),
+    output: (v: bigint): string => `$${v}`,
+  });
+  b.registerFunction(fn("to_text", ["money"], "text", { prepare: prep }));
   const c = errOf(() =>
-    b.registerCast({ source: "i64", target: "text", function: "to_text", context: "explicit" }),
+    b.registerCast({ source: "money", target: "text", function: "to_text", context: "explicit" }),
   );
   assert.equal(c.code(), "0A000");
 });

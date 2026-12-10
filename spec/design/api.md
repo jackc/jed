@@ -1801,8 +1801,9 @@ registration errors are in [extensibility.md §4.2.3](extensibility.md).
 The same builder registers host **types** (`RegisterType` / `register_type` / `registerType`), casts
 (`RegisterCast` / `register_cast` / `registerCast`; in Go it takes a `*HostCast` built by `NewHostCast`, or by
 `NewEngineKernelCast` for a cast computed directly by an engine kernel, and an implicit one declares
-its coercion cost with `WithCost` (default `DefaultCoercionCost`, 10) — Rust and TypeScript
-following), operators over existing binary symbols
+its coercion cost with `WithCost` (default `DefaultCoercionCost`, 10); Rust `HostCast::new`,
+`HostCast::engine_kernel`, `.cost(n)`, `DEFAULT_COERCION_COST`; TypeScript `{ source, target,
+function | engineKernel, context, cost }`, `DEFAULT_COERCION_COST`), operators over existing binary symbols
 (`RegisterOperator`; in Go it takes a `*HostOperator` built by `NewHostOperator`, or by
 `NewHostPrefixOperator` for a prefix operator — Rust `HostOperator::prefix`, TypeScript `prefix: true` — and declaring its
 commutator, negator and `Selectivity` class) and a GiST operator class per type (`RegisterGistOpclass`), and the value API

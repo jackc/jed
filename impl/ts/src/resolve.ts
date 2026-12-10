@@ -898,7 +898,7 @@ export function setCastOperandType(params: ParamTypes, e: Expr, t: ResolvedType 
 
 // ProbeMark is the resolution state before a probe: a speculative resolution of an operand, made only
 // to learn its type, whose result is discarded when the path it probes for does not apply
-// (resolveBuiltinRegisteredCast and resolveHostCast's host-operand peek, resolveBinaryWithHosts,
+// (resolveHostCast's host-operand peek, resolveBinaryWithHosts,
 // hostSlotArgs). The path taken resolves the operand again, perhaps in another context, so nothing
 // the probe changed may survive it — the aggregates it collected, and everything it noted in the
 // parameter state: an inferred parameter type, the plan flags, a time zone dependency, the type it

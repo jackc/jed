@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use jed::value::Value;
 use jed::{
-    CastContext, Decimal, EngineError, Environment, HostFunction, HostType, HostTypeHandle,
-    MemoryOptions, Outcome, ScalarType, Session, SessionOptions, SqlState, Volatility,
+    CastContext, Decimal, EngineError, Environment, HostCast, HostFunction, HostType,
+    HostTypeHandle, MemoryOptions, Outcome, ScalarType, Session, SessionOptions, SqlState,
+    Volatility,
 };
 
 /// The largest chunk a site prefetches (extensibility.md §4.2.1).
@@ -473,7 +474,7 @@ fn cast_env(calls: Calls, batched: bool, fail_at: &'static str) -> Environment {
         .register_function(f.volatility(Volatility::Immutable).cost(5))
         .unwrap_or_else(|e| panic!("register function: {}", e.message));
     b = b
-        .register_cast("up", "lo", "to_lo", CastContext::Implicit)
+        .register_cast(HostCast::new("up", "lo", "to_lo", CastContext::Implicit))
         .unwrap_or_else(|e| panic!("register cast: {}", e.message));
     b.build()
 }
@@ -877,7 +878,7 @@ fn money2_env() -> Environment {
         ("money2", "timestamp", "m2_ts", CastContext::Explicit),
     ] {
         b = b
-            .register_cast(src, dst, func, ctx)
+            .register_cast(HostCast::new(src, dst, func, ctx))
             .unwrap_or_else(|e| panic!("register cast: {}", e.message));
     }
     b.build()

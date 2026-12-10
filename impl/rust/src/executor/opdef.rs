@@ -714,13 +714,11 @@ pub(crate) fn agg_function_usable(f: &HostFunction) -> Option<&'static str> {
     }
 }
 
-/// Why function `f` cannot back a cast, or `None` (`register_cast`'s rules): a cast's value loops
-/// call it per value, so not an engine kernel; it is applied where no call is resolved, so no
-/// prepare hook.
+/// Why function `f` cannot back a cast, or `None` (`register_cast`'s rules): a cast is applied
+/// where no call is resolved, so no prepare hook. A function naming an engine kernel backs one
+/// (builtin-registration.md §3.5 item 3): its per-value calls run the kernel's node.
 pub(crate) fn cast_function_usable(f: &HostFunction) -> Option<&'static str> {
-    if f.ekernel.is_some() {
-        Some("it names an engine kernel, which cannot back a cast yet")
-    } else if f.prepare.is_some() {
+    if f.prepare.is_some() {
         Some("it has a prepare hook, which cannot back a cast")
     } else {
         None
@@ -1236,6 +1234,13 @@ impl Snapshot {
             if src.b.domain.is_some() || dst.b.domain.is_some() {
                 continue;
             }
+            if super::opdef_ddl::builtin_cast_type(&src)
+                && super::opdef_ddl::builtin_cast_type(&dst)
+            {
+                // A cast between two of jed's types, which CREATE CAST refuses (cast ownership, D1,
+                // 42501), in a file written before the rule: kept and never applied.
+                continue;
+            }
             let Some(func) = self.def_function(r, &d.function, std::slice::from_ref(&src)) else {
                 continue;
             };
@@ -1253,6 +1258,7 @@ impl Snapshot {
                         target: dsig,
                         func,
                         context: d.context,
+                        cost: crate::host_type::DEFAULT_COERCION_COST as u32,
                         src_rt: None,
                         dst_rt: None,
                     });
@@ -1262,6 +1268,7 @@ impl Snapshot {
                     target: no_sig(),
                     func,
                     context: d.context,
+                    cost: crate::host_type::DEFAULT_COERCION_COST as u32,
                     src_rt: Some(src.rt().clone()),
                     dst_rt: Some(dst.rt().clone()),
                 }),

@@ -7,8 +7,8 @@
 > take part (§4.2). Corpus: `expr/arg_coercion.test` (capability `func.arg_coercion`); host
 > behavior: each core's host-function tests.
 >
-> **Step 5a of [builtin-registration.md](builtin-registration.md) (D9), built in the Go core
-> (2026-12-09; Rust and TypeScript following):** the value rows are no longer compare.toml rows but
+> **Step 5a of [builtin-registration.md](builtin-registration.md) (D9), built
+> 2026-12-09:** the value rows are no longer compare.toml rows but
 > the `coercion_cost` of casts.toml's implicit casts, and a host's implicit cast carries its own
 > (default 10, `HostCast.WithCost`); compare.toml keeps only the literal rows. The table the cores
 > read (`ARG_COERCIONS`) is the two concatenated, value rows first (§3).

@@ -39,6 +39,8 @@ mod cancellation;
 mod cast_array_runtime;
 #[path = "../tests/cast_bool_int.rs"]
 mod cast_bool_int;
+#[path = "../tests/cast_registry.rs"]
+mod cast_registry;
 #[path = "../tests/cast_scalar_text.rs"]
 mod cast_scalar_text;
 #[path = "../tests/cast_text_date.rs"]
@@ -139,8 +141,6 @@ mod gist_index;
 mod host_aggregate;
 #[path = "../tests/host_batch_sites.rs"]
 mod host_batch_sites;
-#[path = "../tests/host_builtin_cast.rs"]
-mod host_builtin_cast;
 #[path = "../tests/host_call_notation.rs"]
 mod host_call_notation;
 #[path = "../tests/host_context.rs"]

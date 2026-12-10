@@ -85,11 +85,6 @@ pub(crate) fn preloaded_cast(source: &SigType, target: &SigType) -> Option<CastE
         })
 }
 
-/// Whether the pair (`source`, `target`) has a preloaded entry.
-pub(crate) fn has_preloaded_cast(source: &SigType, target: &SigType) -> bool {
-    preloaded_cast(source, target).is_some()
-}
-
 /// Whether `t` is a built-in scalar type, the preloaded ones (`uuid`, `bytea`) included: every
 /// preloaded type's signature is its family scalar (host-types.md §2.2).
 pub(crate) fn is_builtin_cast_sig(t: &SigType) -> bool {
@@ -98,8 +93,8 @@ pub(crate) fn is_builtin_cast_sig(t: &SigType) -> bool {
 
 impl HostTypeRegistry {
     /// The registry's entry for the pair (`source`, `target`), if the pair has one: a registered
-    /// cast, else casts.toml's entry. A registered cast never shares a pair with a preloaded one
-    /// (registration refuses it, `42710`).
+    /// cast, else casts.toml's entry. A registered cast never shares a pair with a preloaded one: one
+    /// of its types is a host type (cast ownership, builtin-registration.md D1).
     pub(crate) fn lookup_cast(&self, source: &SigType, target: &SigType) -> Option<CastEntry<'_>> {
         if let Some(c) = self.cast(source, target) {
             return Some(CastEntry {
@@ -108,18 +103,5 @@ impl HostTypeRegistry {
             });
         }
         preloaded_cast(source, target)
-    }
-
-    /// Whether a registered cast between two built-in types targets `target`: the only case the
-    /// explicit cast's probe ([`resolve_builtin_registered_cast`]) runs.
-    ///
-    /// [`resolve_builtin_registered_cast`]: crate::executor::resolve_builtin_registered_cast
-    pub(crate) fn casts_builtin_into(&self, target: ScalarType) -> bool {
-        self.builtin_cast_targets.contains(&target)
-    }
-
-    /// Whether any registered cast is between two built-in types.
-    pub(crate) fn casts_between_builtins(&self) -> bool {
-        !self.builtin_cast_targets.is_empty()
     }
 }

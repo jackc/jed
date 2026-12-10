@@ -53,9 +53,12 @@ import { type CastEntry, CastIndex, lookupPreloadedCast } from "./cast_registry.
 import { isTextLike, type ScalarType, type Type } from "./types.ts";
 import { Decimal } from "./decimal.ts";
 import {
+  describeSlot,
   type EngineKernelFacts,
   type EngineKernelRow,
+  engineKernelNamed,
   resolveEngineKernel,
+  slotAdmits,
 } from "./engine_kernel.ts";
 import { byteaValue, decimalValue, float64Value, type Value } from "./value.ts";
 import { readHostJsonValue } from "./store.ts";
@@ -84,6 +87,7 @@ import {
   retagHost,
   sameSig,
   sigIsHost,
+  sigName,
   uuidHostValue,
 } from "./host_type.ts";
 import { resolveCallNotation } from "./host_call_form.ts";
@@ -92,7 +96,7 @@ import type { FuncDef } from "./funcdef.ts";
 import type { KernelEntry } from "./kernel_registry.ts";
 import type { HostPrepare } from "./host_prepare.ts";
 import { describeType, type HostCallInfo } from "./host_typeinfo.ts";
-import { sigResolved } from "./host_resolve.ts";
+import { callEngineKernel, sigResolved } from "./host_resolve.ts";
 import { type ResolvedType, resolvedTypeEqual } from "./executor.ts";
 import {
   type HostResultRule,
@@ -234,7 +238,7 @@ export interface HostFunctionSpec {
   // registration with 22023, as it does when an argument or the result type does not meet the
   // kernel's contract, the argument count differs from the kernel's, or the spec declares `cost` or
   // `sizeCost` — the kernel charges its own. An unknown kernel name (the empty one included) fails with 42883. A
-  // function naming a kernel cannot back a registered cast (0A000).
+  // function naming a kernel may back a registered cast, whose per-value calls run the kernel's node.
   engineKernel?: string;
   // A cost that scales with the size of the arguments (default 0n, none): each call also charges
   // sizeCost units for every byte of its arguments' values — a text's UTF-8 bytes, a bytea's or a host
@@ -372,6 +376,10 @@ export class HostFuncEntry {
   // The engine kernel the function names (HostFunctionSpec.engineKernel), or null: its calls bind to
   // the built-in node that runs it (hostCallNode), never to a callback path.
   readonly ekernel: EngineKernelRow | null;
+  // castKernel marks the unnamed entry backing a cast computed directly by an engine kernel
+  // (HostCastSpec.engineKernel, newKernelCastFunction): no SQL call reaches it, and a persisted
+  // expression records no dependency on it.
+  castKernel = false;
   // The kernel the host registered — exactly one is set (§4.2.1), or none for a function naming an
   // engine kernel: a single-row kernel is looped over a batch, and a batch or lane kernel is handed a
   // one-row batch for a lone call.
@@ -459,6 +467,7 @@ export class HostFuncEntry {
       rule,
       notation,
     );
+    e.castKernel = this.castKernel;
     e.def = this.def;
     e.defaultExprs = this.defaultExprs;
     e.unavailable = this.unavailable;
@@ -612,7 +621,10 @@ export class HostFuncEntry {
     }
     let out: Value;
     const ctx = frame.ctx;
-    if (this.kernel !== null) {
+    if (this.ekernel !== null) {
+      // A cast's per-value call of a function naming an engine kernel runs the kernel's node.
+      out = callEngineKernel(this, ctx, args);
+    } else if (this.kernel !== null) {
       out = this.kernel(ctx, args);
       ctx.throwUnreported();
     } else {
@@ -933,6 +945,53 @@ export function newHostFunction(
   return entry;
 }
 
+// newKernelCastFunction is the function entry backing a cast computed directly by engine kernel name
+// from src to dst (HostCastSpec.engineKernel, builtin-registration.md §3.5 item 3): an unnamed entry
+// naming the kernel, which no SQL call reaches (no identifier is empty) and on which a persisted
+// expression records no dependency (a kernel's behavior is public API, kernels.toml). 42883 for an
+// unknown kernel, 22023 when its contract does not admit the types.
+export function newKernelCastFunction(name: string, src: HostSig, dst: HostSig): HostFuncEntry {
+  const k = engineKernelNamed(name);
+  if (k === null) {
+    throw engineError("undefined_function", `engine kernel ${JSON.stringify(name)} does not exist`);
+  }
+  const fail = (msg: string): EngineError =>
+    engineError(
+      "invalid_parameter_value",
+      `cast from type ${sigName(src)} to type ${sigName(dst)}: engine kernel ${k.name} ${msg}`,
+    );
+  if (k.args.length !== 1) throw fail(`takes ${k.args.length} arguments, not 1`);
+  if (!slotAdmits(k.args[0]!, src)) {
+    throw fail(`does not accept ${sigName(src)} (it takes ${describeSlot(k.args[0]!)})`);
+  }
+  if (!slotAdmits(k.result, dst)) {
+    throw fail(`does not return ${sigName(dst)} (it returns ${describeSlot(k.result)})`);
+  }
+  const spec: HostFunctionSpec = { name: "", argTypes: [], result: "", engineKernel: k.name };
+  const kfacts: EngineKernelFacts = {
+    kernel: k,
+    volatility: k.volatility,
+    traps: k.traps,
+    preservesEquality: k.preservesEquality,
+    strict: k.strict,
+    keepsInputs: k.keepsInputs,
+  };
+  const entry = new HostFuncEntry(
+    "",
+    spec,
+    [src],
+    dst,
+    BigInt(k.cost),
+    null,
+    null,
+    null,
+    null,
+    kfacts,
+  );
+  entry.castKernel = true;
+  return entry;
+}
+
 // sigCollatable reports a signature type that carries a collation (text or bpchar, collation.md §1);
 // a host type carries none.
 export function sigCollatable(t: HostSig): boolean {
@@ -1116,17 +1175,6 @@ export class HostFunctions {
   // (layout-classes.md §13.9).
   lookupCast(source: HostSig, target: HostSig): CastEntry | null {
     return this.castIndex.lookup(source, target);
-  }
-
-  // castsBuiltinInto reports a registered cast between two built-in types whose target is target: the
-  // only case the explicit cast's probe (resolveBuiltinRegisteredCast) runs.
-  castsBuiltinInto(target: ScalarType): boolean {
-    return this.castIndex.castsBuiltinInto(target);
-  }
-
-  // castsBetweenBuiltins reports any registered cast between two built-in types.
-  castsBetweenBuiltins(): boolean {
-    return this.castIndex.castsBetweenBuiltins();
   }
 
   // implicitCast returns the registered implicit cast from source to target, or null.

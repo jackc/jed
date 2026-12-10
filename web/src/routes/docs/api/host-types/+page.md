@@ -208,7 +208,9 @@ The category matters in two places, both as in PostgreSQL:
 
 In Go a cast is a `*HostCast`: `jed.NewHostCast("slug", "text", "slug_text", jed.CastImplicit)`,
 `.WithCost(n)` for its coercion cost, or `jed.NewEngineKernelCast(source, target, kernel, context)`
-for a cast computed by a kernel (Rust and TypeScript following).
+for a cast computed by a kernel. Rust spells these `HostCast::new(…)`, `.cost(n)` and
+`HostCast::engine_kernel(…)`; TypeScript passes `{ source, target, function, context, cost }` or
+`{ source, target, engineKernel, context, cost }`.
 
 A registered **implicit** cast from a host type to a built-in type also lets a value of the host
 type fill a built-in function's or aggregate's argument of that type, and an operand of a built-in

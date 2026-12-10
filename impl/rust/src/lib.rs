@@ -161,11 +161,11 @@ pub use host_aggregate::{
 };
 // Host types, casts, operators and GiST opclasses (spec/design/host-types.md).
 pub use host_type::{
-    CastContext, DeclaredType, HostBoolInput, HostBoolOutput, HostClass, HostClassRule,
-    HostGistConsistent, HostGistLeafKey, HostGistOpclass, HostGistOperator, HostGistUnion,
-    HostIntClass, HostIntInput, HostIntOutput, HostIntTypmodApply, HostOperator, HostType,
-    HostTypeHandle, HostTypeInput, HostTypeKey, HostTypeOutput, HostTypmodApply, HostTypmodIn,
-    HostTypmodOut, HostValue, Selectivity,
+    CastContext, DEFAULT_COERCION_COST, DeclaredType, HostBoolInput, HostBoolOutput, HostCast,
+    HostClass, HostClassRule, HostGistConsistent, HostGistLeafKey, HostGistOpclass,
+    HostGistOperator, HostGistUnion, HostIntClass, HostIntInput, HostIntOutput, HostIntTypmodApply,
+    HostOperator, HostType, HostTypeHandle, HostTypeInput, HostTypeKey, HostTypeOutput,
+    HostTypmodApply, HostTypmodIn, HostTypmodOut, HostValue, Selectivity,
 };
 // The integrity check (spec/design/integrity-check.md): `Database::integrity_check`'s options and report.
 pub use integrity::{
@@ -1101,8 +1101,8 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "host.lane_kernels",
     // Host aggregates (extensibility.md §4.2.3).
     "host.aggregates",
-    // Host casts between two built-in types (layout-classes.md §13.9).
-    "host.builtin_casts",
+    // Graded host casts and kernel casts (builtin-registration.md §3.5 items 2–3, D9).
+    "host.cast_grading",
     // A host function's json, jsonb or jsonpath parameter (host-types.md §2.2).
     "host.json_args",
     // A host registration behaves as jed's own (builtin-registration.md §7 step 0).

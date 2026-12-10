@@ -150,6 +150,19 @@ export const ENGINE_KERNEL_BINDERS: ReadonlyMap<string, KernelBinder> = (() => {
     m.set(`${cls}_mod`, arith("mod"));
     m.set(`${cls}_neg`, (a, carrier) => ({ kind: "neg", result: carrier!, operand: a[0]! }));
     m.set(`${cls}_abs`, scalar("abs", null));
+    for (const to of ["int16", "int32", "int64"]) {
+      if (to === cls) continue;
+      // An integer conversion: a cast node at the target class's carrier, whose kernel binding makes
+      // it a lane-value conversion (evalKernelIntConvert).
+      m.set(`${cls}_to_${to}`, (a, carrier) => ({
+        kind: "cast",
+        target: carrier!,
+        typmod: null,
+        varcharLen: null,
+        temporal: null,
+        operand: a[0]!,
+      }));
+    }
   }
   return m;
 })();
@@ -170,6 +183,9 @@ export interface KernelBinding {
   // def marks the call of a database's function definition (funcdef.ts): its persisted uses name
   // the definition and record no host dependency.
   readonly def?: boolean;
+  // castKernel marks the node of a cast computed directly by a kernel (HostCastSpec.engineKernel),
+  // which records no dependency.
+  readonly castKernel?: boolean;
 }
 
 // kregOf is a node's kernel binding, or undefined for every node a built-in call or a callback's
@@ -215,12 +231,13 @@ export function kernelRangeError(k: KernelBinding, err: unknown): unknown {
 }
 
 // kernelArgs is a kernel-bound node's arguments in call order: an operator node's operands, a unary
-// node's operand, a function node's arguments.
+// node's (or an integer conversion's cast node's) operand, a function node's arguments.
 export function kernelArgs(e: RExpr): RExpr[] {
   switch (e.kind) {
     case "arith":
       return [e.lhs, e.rhs];
     case "neg":
+    case "cast":
       return [e.operand];
     case "casing":
       return [e.arg];

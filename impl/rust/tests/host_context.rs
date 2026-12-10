@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use jed::value::Value;
 use jed::{
-    CastContext, EngineError, Environment, HostAggregate, HostContext, HostFunction, Lane,
-    LaneError, LaneOut, MemoryOptions, Outcome, ScalarType, Session, SessionOptions, SqlState,
-    Volatility,
+    CastContext, EngineError, Environment, HostAggregate, HostCast, HostContext, HostFunction,
+    HostIntClass, HostType, Lane, LaneError, LaneOut, MemoryOptions, Outcome, ScalarType, Session,
+    SessionOptions, SqlState, Volatility,
 };
 
 fn db_ext(environment: Environment, stmts: &[&str]) -> Session {
@@ -453,30 +453,50 @@ fn host_registered_cast_stays_strict() {
     let calls = Arc::new(Mutex::new(0));
     let c = calls.clone();
     let env = Environment::builder()
-        .register_function(
-            HostFunction::new(
-                "nz_bool",
-                vec![ScalarType::Int16],
-                ScalarType::Bool,
-                Box::new(move |_ctx, a: &[Value]| {
-                    *c.lock().unwrap() += 1;
-                    Ok(Value::Bool(match a[0] {
-                        Value::Null => true,
-                        ref v => int(v) != 0,
-                    }))
-                }),
+        .register_type(HostType::new_int(
+            "small",
+            "test/small",
+            HostIntClass::Int16,
+            |t: &str| {
+                t.trim_start_matches('$').parse::<i64>().map_err(|_| {
+                    EngineError::new(SqlState::InvalidTextRepresentation, "bad amount")
+                })
+            },
+            |v: i64| format!("${v}"),
+        ))
+        .and_then(|b| {
+            b.register_function(
+                HostFunction::new(
+                    "nz_bool",
+                    vec!["small"],
+                    "bool",
+                    Box::new(move |_ctx, a: &[Value]| {
+                        *c.lock().unwrap() += 1;
+                        Ok(Value::Bool(match &a[0] {
+                            Value::Null => true,
+                            v => v.as_host_int() != Some(0),
+                        }))
+                    }),
+                )
+                .volatility(Volatility::Immutable)
+                .strict(false),
             )
-            .volatility(Volatility::Immutable)
-            .strict(false),
-        )
-        .and_then(|b| b.register_cast("i16", "bool", "nz_bool", CastContext::Explicit))
+        })
+        .and_then(|b| {
+            b.register_cast(HostCast::new(
+                "small",
+                "bool",
+                "nz_bool",
+                CastContext::Explicit,
+            ))
+        })
         .unwrap_or_else(|e| panic!("register: {}", e.message))
         .build();
     let mut s = db_ext(
         env,
         &[
-            "CREATE TABLE t (id i64 PRIMARY KEY, v i16)",
-            "INSERT INTO t VALUES (1, NULL), (2, 3)",
+            "CREATE TABLE t (id i64 PRIMARY KEY, v small)",
+            "INSERT INTO t VALUES (1, NULL), (2, '$3')",
         ],
     );
     let rows = rows_of(&mut s, "SELECT CAST(v AS bool) FROM t ORDER BY id");

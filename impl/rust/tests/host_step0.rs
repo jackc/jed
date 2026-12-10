@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jed::value::Value;
 use jed::{
-    CastContext, CreateOptions, Database, Decimal, EngineError, Environment, HostFunction,
-    HostType, MemoryOptions, OpenOptions, Outcome, ScalarType, Session, SessionOptions, SqlState,
-    Volatility,
+    CastContext, CreateOptions, Database, Decimal, EngineError, Environment, HostCast,
+    HostFunction, HostType, MemoryOptions, OpenOptions, Outcome, ScalarType, Session,
+    SessionOptions, SqlState, Volatility,
 };
 
 /// The toy types and functions of these tests: money2 (body = its text) with an assignment cast to
@@ -81,7 +81,7 @@ fn step_env(funcs: Vec<HostFunction>) -> Environment {
         ("up", "lo", "to_lo", CastContext::Implicit),
     ] {
         b = b
-            .register_cast(src, dst, func, ctx)
+            .register_cast(HostCast::new(src, dst, func, ctx))
             .unwrap_or_else(|e| panic!("register cast: {}", e.message));
     }
     b.build()

@@ -1131,8 +1131,8 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "host.lane_kernels",
   // Host aggregates (extensibility.md §4.2.3).
   "host.aggregates",
-  // Host casts between two built-in types (layout-classes.md §13.9).
-  "host.builtin_casts",
+  // Graded host casts and kernel casts (builtin-registration.md §3.5 items 2–3, D9).
+  "host.cast_grading",
   // A host function's json, jsonb or jsonpath parameter (host-types.md §2.2).
   "host.json_args",
   // A host registration behaves as jed's own (builtin-registration.md §7 step 0).
@@ -1333,7 +1333,12 @@ export type {
 // operator class (EnvironmentBuilder.registerType / registerCast / registerOperator /
 // registerGistOpclass), and hostValue / hostIntValue / hostBoolValue to bind one by its body or, for
 // an integer-class or bool-class type (host-types.md §2.1), its integer or boolean.
-export { hostBoolValue, hostIntValue, hostValue } from "./host_type.ts";
+export {
+  DEFAULT_COERCION_COST,
+  hostBoolValue,
+  hostIntValue,
+  hostValue,
+} from "./host_type.ts";
 export type {
   CastContext,
   HostBoolInput,

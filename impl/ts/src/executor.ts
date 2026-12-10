@@ -615,6 +615,8 @@ import {
   hostSlotArgs,
   hostSlotCast,
   isHostRegistered,
+  familyCategory,
+  pickCategoryCandidate,
   pickHostUnknownCandidate,
   type SetopConvert,
   sigCategory,
@@ -15535,6 +15537,15 @@ export class Engine {
     const snap = this.readSnap();
     const src = declaredDefType(snap, "a cast", cc.source);
     const dst = declaredDefType(snap, "a cast", cc.target);
+    if (builtinCastType(src) && builtinCastType(dst)) {
+      // Cast ownership (builtin-registration.md D1): a cast is registered only by the component
+      // owning its source or target, and jed's own types are no database's (PostgreSQL's CREATE
+      // CAST rule).
+      throw engineError(
+        "insufficient_privilege",
+        `must be owner of type ${src.sp} or type ${dst.sp}`,
+      );
+    }
     if (src.sp === dst.sp) {
       throw engineError(
         "invalid_object_definition",
@@ -15614,12 +15625,6 @@ export class Engine {
       throw engineError(
         "duplicate_object",
         `cast from type ${src.sp} to type ${dst.sp} already exists`,
-      );
-    }
-    if (cc.context === "implicit" && builtinCastType(src) && builtinCastType(dst)) {
-      throw engineError(
-        "feature_not_supported",
-        "an implicit cast between two built-in types is not supported",
       );
     }
     // A cast to or from a domain is created and ignored, as in PostgreSQL ("cast will be ignored
@@ -46840,6 +46845,9 @@ function collectHostDeps(
         `host function ${hostCallText(c, hf)} in ${site} must be IMMUTABLE`,
       );
     }
+    // A cast computed directly by a kernel: the kernel is public API (kernels.toml), so the
+    // expression records no dependency on it.
+    if (hf.castKernel) continue;
     if (hf.componentId === null) {
       throw engineError(
         "invalid_object_definition",
@@ -46918,6 +46926,7 @@ function verifyCheckHostDeps(
 // hostDepMatches reports whether a resolved host function's current registration matches one of deps
 // by signature, component identity, and semantic version.
 function hostDepMatches(hf: HostFuncEntry, deps: readonly HostFuncDep[]): boolean {
+  if (hf.castKernel) return true; // a kernel cast records no dependency (collectHostDeps)
   return deps.some(
     (d) =>
       d.name === hf.name &&
@@ -48023,6 +48032,9 @@ export type RExpr =
       // target types (casts.toml); absent ⇒ "may". Read only by the planner's safe-conjunct gate
       // (planner.md §3.5).
       trap?: TrapClass;
+      // An integer conversion kernel's binding (engine_kernel.ts): the node is then a lane-value
+      // conversion to `target`, the kernel's carrier (kernelIntConvert).
+      kreg?: KernelBinding;
     }
   // A cast that INVOLVES an array type (spec/design/array.md §7), none expressible by the scalar
   // `cast` node (whose `target` is a ScalarType): runtime text → T[] (array_in per row), array →
@@ -55695,46 +55707,25 @@ export function selectUnknownOverload(
   );
 }
 
+// NO_CAT_PAIR fills a known position of pickByUnknownPositions' rows, which the rule never reads.
+const NO_CAT_PAIR: CatPair = { cat: "", pref: false };
+
 // pickByUnknownPositions is step 3 of the unknown-argument rule (functions.md §9.1), over two or
-// more candidate rows: at each unknown position pick text if any candidate accepts it, else the one
-// family every candidate agrees on (a disagreement without text is ambiguous), then keep the
-// candidates that accept every picked family. Exactly one must remain; anything else is 42725. The
+// more candidate rows: D9's one rule (builtin-registration.md), PostgreSQL's func_select_candidate
+// unknown-position narrowing over each row's slot categories (familyCategory), the rule host
+// candidates take too (pickCategoryCandidate). Exactly one must remain; anything else is 42725. The
 // argument-coercion pass applies it to its tied built-in candidates too (arg-coercion.md §4).
 export function pickByUnknownPositions(
   name: string,
   candidates: OperatorDesc[],
   unknown: boolean[],
 ): OperatorDesc {
-  const k = pickUnknownCandidate(
-    candidates.map((o) => o.argFamilies),
-    unknown,
+  const pairs = candidates.map((o) =>
+    o.argFamilies.map((fam, j) => (unknown[j] ? familyCategory(fam) : NO_CAT_PAIR)),
   );
+  const k = pickCategoryCandidate(pairs, unknown);
   if (k < 0) throw ambiguousFuncOverload(name);
   return candidates[k]!;
-}
-
-// pickUnknownCandidate is the rule of pickByUnknownPositions over each candidate's catalog
-// families, where "text" is the string slot (host candidates take pickHostUnknownCandidate). It
-// returns the index of the one candidate it selects, or -1 when the call is ambiguous (42725).
-export function pickUnknownCandidate(
-  candidates: readonly (readonly string[])[],
-  unknown: boolean[],
-): number {
-  const picked: (string | null)[] = unknown.map(() => null);
-  for (let i = 0; i < unknown.length; i++) {
-    if (!unknown[i]) continue;
-    const first = candidates[0]![i]!;
-    if (candidates.some((c) => c[i] === "text")) picked[i] = "text";
-    else if (candidates.every((c) => c[i] === first)) picked[i] = first;
-    else return -1;
-  }
-  let kept = -1;
-  for (let k = 0; k < candidates.length; k++) {
-    if (!picked.every((p, i) => p === null || candidates[k]![i] === p)) continue;
-    if (kept >= 0) return -1;
-    kept = k;
-  }
-  return kept;
 }
 
 // familyParamType is the concrete type an unknown-typed bind parameter adopts in a function slot of
@@ -57172,8 +57163,8 @@ interface CoercedCandidate {
 // scoreBuiltin scores a built-in row against the call (arg-coercion.md §4): a family slot costs 0
 // for any member type, any, or an unknown-typed argument, else the cheapest row into one of its
 // member types. A host-registered argument fits a slot through the one registered implicit cast
-// into a member type, at HOST_CAST_COST (host-types.md §5.2). null when some position is not
-// admitted.
+// into a member type, at the cast's coercion cost (host-types.md §5.2). null when some position is
+// not admitted.
 function scoreBuiltin(
   registry: HostFunctions | null,
   desc: OperatorDesc,
@@ -57194,7 +57185,7 @@ function scoreBuiltin(
       const hc = hostSlotCast(registry, src.host, slot);
       if (hc === null) return null;
       if (casts === undefined) casts = srcs.map(() => null);
-      score += HOST_CAST_COST;
+      score += hc.cost;
       casts[i] = hc;
       targets.push(null);
       continue;
@@ -57207,13 +57198,9 @@ function scoreBuiltin(
   return { builtin: desc, host: null, score, targets, casts };
 }
 
-// HOST_CAST_COST is the cost of one registered implicit host cast in matching (host-types.md §6.2):
-// above every built-in band, so a built-in conversion is always preferred.
-export const HOST_CAST_COST = 10;
-
 // scoreHost scores a host function against the call: a host slot names one type, which only that
 // type, or an unknown-typed argument (functions.md §9.1), matches at 0; a registered implicit cast
-// into it costs HOST_CAST_COST.
+// into it costs the cast's coercion cost (HostCastSpec.cost, builtin-registration.md D9).
 function scoreHost(
   registry: HostFunctions,
   id: number,
@@ -57241,7 +57228,7 @@ function scoreHost(
       // (builtin-registration.md D12b).
       const hc = registry.catalogCast(src.rt, sigResolved(slot), "implicit");
       if (hc === null) return null;
-      score += HOST_CAST_COST;
+      score += hc.cost;
       casts[i] = hc;
       targets.push(null);
       continue;
@@ -57249,7 +57236,7 @@ function scoreHost(
     if (sigIsHost(slot) || (src.kind === "typed" && src.host !== undefined)) {
       const hc = own === null ? null : registry.implicitCast(own, slot);
       if (hc === null) return null;
-      score += HOST_CAST_COST;
+      score += hc.cost;
       casts[i] = hc;
       targets.push(null);
       continue;

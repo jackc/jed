@@ -40,9 +40,13 @@ import {
   MAX_RESULT_CHARS,
   rowKey,
   promote,
+  resolvedToScalar,
   resolvedTypeEqual,
   rtName,
 } from "./executor.ts";
+import { scalarLayout } from "./layout.ts";
+import { CAST_ROWS } from "./operators.ts";
+import { resolvedTypeOf } from "./scope.ts";
 import { classifyComparable } from "./kernels.ts";
 import { BYTEA_HOST } from "./host_type.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
@@ -836,8 +840,10 @@ export function unifyCaseTypes(arms: ResolvedType[], mismatch: string): Resolved
 // so they cannot drift:
 //
 //   - a NULL-typed side takes the other side's type;
-//   - integer widths promote to the widest, integer with decimal → decimal;
-//   - float widths promote to the widest (f32 with f64 → f64; float never meets int/decimal);
+//   - two different built-in scalars unify by PostgreSQL's select_common_type over the registered
+//     categories, preferred flags and implicit casts (commonBuiltinScalar, builtin-registration.md
+//     D9): integer widths promote to the widest, integer with decimal → decimal, f32 with f64 → f64,
+//     bpchar with text → the first; float never meets int/decimal (no implicit cast);
 //   - two arrays unify element-wise when the elements differ only in integer width (a value no-op —
 //     every integer is one bigint); any other element difference fails;
 //   - two anonymous records (ROW(…) results) of the same arity unify field-wise by the same
@@ -851,23 +857,78 @@ export function unifyCaseTypes(arms: ResolvedType[], mismatch: string): Resolved
 export function commonType(a: ResolvedType, b: ResolvedType): ResolvedType | null {
   if (a.kind === "null") return b;
   if (b.kind === "null") return a;
-  if (a.kind === "int" && b.kind === "int") return { kind: "int", ty: promote(a, b) };
-  if ((a.kind === "int" || a.kind === "decimal") && (b.kind === "int" || b.kind === "decimal")) {
-    return { kind: "decimal" };
-  }
-  if (a.kind === "float" && b.kind === "float") {
-    return { kind: "float", ty: promoteFloat(a.ty, b.ty) };
-  }
   if (a.kind === "array" && b.kind === "array") {
     const elem = commonArrayElement(a.elem, b.elem);
     return elem === null ? null : { kind: "array", elem };
   }
   if (isAnonymousRecord(a) && isAnonymousRecord(b)) return commonRecord(a, b);
-  // bpchar and text cast implicitly both ways, so the first one wins (PostgreSQL's
-  // select_common_type — bpchar.md §5).
-  if ((a.kind === "bpchar" && b.kind === "text") || (a.kind === "text" && b.kind === "bpchar"))
-    return a;
-  return resolvedTypeEqual(a, b) ? a : null;
+  if (resolvedTypeEqual(a, b)) return a;
+  const sa = builtinScalarOf(a);
+  const sb = builtinScalarOf(b);
+  if (sa === null || sb === null) return null;
+  const st = commonBuiltinScalar(sa, sb);
+  return st === null ? null : resolvedTypeOf(st);
+}
+
+// builtinScalarOf is t's built-in scalar type: a role type's kind, or a preloaded type's scalar.
+function builtinScalarOf(t: ResolvedType): ScalarType | null {
+  switch (t.kind) {
+    case "json":
+      return "json";
+    case "jsonb":
+      return "jsonb";
+    case "jsonpath":
+      return "jsonpath";
+    default:
+      return resolvedToScalar(t);
+  }
+}
+
+// commonBuiltinScalar is PostgreSQL's select_common_type over two built-in scalar types
+// (builtin-registration.md D9), read from the registered data — scalars.toml's categories and
+// preferred flags and casts.toml's implicit casts — not from a per-pair rule: types of different
+// categories do not unify; the second becomes the candidate when the first is not preferred and an
+// implicit cast reaches it one way only; the other must then reach the candidate. So integer widths
+// promote to the widest, an integer with a decimal is decimal, f32 with f64 is f64, bpchar with text
+// is the first (implicit both ways, bpchar.md §5), and int with float (no cast) does not unify.
+export function commonBuiltinScalar(a: ScalarType, b: ScalarType): ScalarType | null {
+  if (a === b) return a;
+  const la = scalarLayout(a);
+  const lb = scalarLayout(b);
+  if (la === undefined || lb === undefined || la.category !== lb.category) return null;
+  let cand = a;
+  let other = b;
+  if (!la.preferred && builtinImplicitCast(a, b) && !builtinImplicitCast(b, a)) {
+    cand = b;
+    other = a;
+  }
+  return builtinImplicitCast(other, cand) ? cand : null;
+}
+
+// BUILTIN_IMPLICIT holds casts.toml's implicit casts: each source scalar's implicit targets.
+let BUILTIN_IMPLICIT: Map<ScalarType, Set<ScalarType>> | null = null;
+
+// builtinImplicitCast reports a casts.toml implicit cast from a to b.
+function builtinImplicitCast(a: ScalarType, b: ScalarType): boolean {
+  if (BUILTIN_IMPLICIT === null) {
+    const m = new Map<ScalarType, Set<ScalarType>>();
+    for (const row of CAST_ROWS) {
+      if (row.context !== "implicit") continue;
+      const from = scalarTypeFromName(row.from);
+      const to = scalarTypeFromName(row.to);
+      if (from === undefined || to === undefined) {
+        throw new Error(`casts.toml names an unknown type: ${row.from} -> ${row.to}`);
+      }
+      let targets = m.get(from);
+      if (targets === undefined) {
+        targets = new Set();
+        m.set(from, targets);
+      }
+      targets.add(to);
+    }
+    BUILTIN_IMPLICIT = m;
+  }
+  return BUILTIN_IMPLICIT.get(a)?.has(b) === true;
 }
 
 // commonArrayElement is the common element type of two arrays (commonType's array arm): integer

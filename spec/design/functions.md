@@ -356,8 +356,8 @@ from the function's signatures (`translate($1, 'a', 'b')` types `$1` text; `tran
    dropped, then, if any remaining candidate's slot there is preferred, those whose slot is not.
    Exactly one candidate must remain; anything else is `42725`. The rule depends only on the set of
    candidates, never on catalog order. It is the one rule host candidates take too
-   ([host-types.md §6.2](host-types.md); builtin-registration.md D9, built in the Go core
-   2026-12-09, Rust and TypeScript following). Over the catalog it selects exactly what the
+   ([host-types.md §6.2](host-types.md); builtin-registration.md D9, built
+   2026-12-09). Over the catalog it selects exactly what the
    earlier family rule (`text` if any candidate accepts it, else the family every candidate agrees
    on) did: `text` is `S` and preferred, and no family besides `text`'s is preferred — `f64` and
    `timestamptz` carry no preferred flag (D9's divergence from PostgreSQL) — so a disagreement

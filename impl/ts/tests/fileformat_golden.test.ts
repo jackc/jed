@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Engine, Environment, execute } from "../src/tooling.ts";
+import type { EnvironmentBuilder } from "../src/environment.ts";
 import { catStatsBody } from "../src/catalog_tree.ts";
 import { crc32Ieee, loadEngine, statisticsColumnEntries, toImage } from "../src/format.ts";
 import { scalarT } from "../src/types.ts";
@@ -29,10 +30,35 @@ function fixture(name: string): Uint8Array {
 // (setDefaultCollation / COLLATE) and read back (the file's reference entry resolves its table from a
 // loaded bundle — collation.md §4/§9, slice 3c), and the pinned JTZ bundle for the timezone-index
 // golden (environment.md §3).
-const GOLDEN_ENV = Environment.builder()
-  .loadUnicodeData(new Uint8Array(readFileSync(specPath("collation/fixtures/unicode.jucd"))))
-  .loadTimeZoneData(new Uint8Array(readFileSync(specPath("tz/fixtures/tzdata.jtz"))))
-  .build();
+// It also registers the int64-class host type cents (decimal digits) and the host function
+// cent_val(cents) → i64 backing operator_table.jed's cast.
+const GOLDEN_ENV = goldenBuilder(true).build();
+
+// goldenBuilder is the golden environment's builder: the bundles and the cents type, and cent_val
+// when withCentVal.
+function goldenBuilder(withCentVal: boolean): EnvironmentBuilder {
+  const b = Environment.builder()
+    .loadUnicodeData(new Uint8Array(readFileSync(specPath("collation/fixtures/unicode.jucd"))))
+    .loadTimeZoneData(new Uint8Array(readFileSync(specPath("tz/fixtures/tzdata.jtz"))))
+    .registerType({
+      name: "cents",
+      componentId: "jed.test/cents",
+      class: "int64",
+      input: (text: string): bigint => BigInt(text),
+      output: (v: bigint): string => v.toString(),
+    });
+  if (withCentVal) {
+    b.registerFunction({
+      name: "cent_val",
+      argTypes: ["cents"],
+      result: "i64",
+      kernel: (_ctx, args: Value[]) => intValue((args[0] as { int: bigint }).int),
+      volatility: "immutable",
+      componentId: "jed.test/cent_val",
+    });
+  }
+  return b;
+}
 
 // GEO_HASH_ENV adds the host function geo_hash (i64 -> i64, component "com.example/geo_hash" at
 // semantic version 1) the host-function dependency goldens call.
@@ -52,19 +78,9 @@ const GEO_HASH_ENV = GOLDEN_ENV.toBuilder()
   })
   .build();
 
-// OPERATOR_ENV adds the host function json_len(json) → i64 (its text's byte length) that backs
-// operator_table.jed's cast.
-const OPERATOR_ENV = GOLDEN_ENV.toBuilder()
-  .registerFunction({
-    name: "json_len",
-    argTypes: ["json"],
-    result: "i64",
-    kernel: (_ctx, args: Value[]) =>
-      intValue(BigInt(new TextEncoder().encode(render(args[0]!)).length)),
-    volatility: "immutable",
-    componentId: "jed.test/json_len",
-  })
-  .build();
+// OPERATOR_ENV is the environment operator_table.jed is built and read in: GOLDEN_ENV, whose cents
+// type and cent_val function back the file's cast.
+const OPERATOR_ENV = GOLDEN_ENV;
 
 function run(db: Engine, sql: string): void {
   execute(db, sql);
@@ -1323,7 +1339,7 @@ function operatorTableDB(): Engine {
     db,
     "CREATE AGGREGATE s4(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, INITCOND = '0', HYPOTHETICAL)",
   );
-  run(db, "CREATE CAST (json AS i64) WITH FUNCTION json_len(json) AS ASSIGNMENT");
+  run(db, "CREATE CAST (cents AS i64) WITH FUNCTION cent_val(cents) AS ASSIGNMENT");
   run(db, "CREATE TABLE t (id i32 PRIMARY KEY, n i64)");
   run(db, "INSERT INTO t VALUES (1, 2)");
   return db;
@@ -2675,8 +2691,8 @@ const S4_AGG_ENTRY = Uint8Array.from(
     "\x00\x02s4\x00\x02\x00\x03i64\x00\x03i64\x00\x04add8\x00\x03i64\x00\x04add8\x31\x00\x00\x00\x010\x00\x01",
   ),
 );
-// json,i64: source, target, function json_len, context assignment.
-const JSON_CAST_ENTRY = Uint8Array.from(ascii("\x00\x04json\x00\x03i64\x00\x08json_len\x01"));
+// cents,i64: source, target, function cent_val, context assignment.
+const CENTS_CAST_ENTRY = Uint8Array.from(ascii("\x00\x05cents\x00\x03i64\x00\x08cent_val\x01"));
 
 test("definition entries are in operator_table.jed", () => {
   const image = fixture("operator_table.jed");
@@ -2686,7 +2702,7 @@ test("definition entries are in operator_table.jed", () => {
     S0_AGG_ENTRY,
     S3_AGG_ENTRY,
     S4_AGG_ENTRY,
-    JSON_CAST_ENTRY,
+    CENTS_CAST_ENTRY,
   ]) {
     findBytes(image, e);
   }
@@ -2729,8 +2745,8 @@ test("definition entry corruption is rejected", () => {
     ],
     ["an ordered-set aggregate without an aggregated argument", S4_AGG_ENTRY, [[40, 2]]],
     ["an ordered-set aggregate's fields past the body", S4_AGG_ENTRY, [[33, 0x10]]],
-    ["an unknown cast context", JSON_CAST_ENTRY, [[21, 3]]],
-    ["a cast key that is not the definition's", JSON_CAST_ENTRY, [[8, 0x75]]],
+    ["an unknown cast context", CENTS_CAST_ENTRY, [[22, 3]]],
+    ["a cast key that is not the definition's", CENTS_CAST_ENTRY, [[9, 0x75]]],
   ];
   for (const [what, entry, patch] of cases) {
     assert.throws(
@@ -2742,7 +2758,7 @@ test("definition entry corruption is rejected", () => {
   const e = loadEngine(patchedDefinitionImage(HASH_OPER_ENTRY, []), OPERATOR_ENV);
   const got = rows(
     e,
-    "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), CAST('[1]'::json AS i64), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t), (SELECT s4(5) WITHIN GROUP (ORDER BY n) FROM t)",
+    "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), CAST('3'::cents AS i64), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t), (SELECT s4(5) WITHIN GROUP (ORDER BY n) FROM t)",
   ).map((r) => r.map(render).join("|"));
   assert.deepEqual(got, ["3|-3|2|-12|3|-1|2|-2|7"]);
 });
@@ -2751,14 +2767,14 @@ test("definition entry corruption is rejected", () => {
 // catalog (jed_casts lists it) and SQL finds no such cast; the operators and aggregates over its
 // definitions still work.
 test("definition without its function", () => {
-  const e = loadEngine(fixture("operator_table.jed"), GOLDEN_ENV);
+  const e = loadEngine(fixture("operator_table.jed"), goldenBuilder(false).build());
   const got = rows(
     e,
     "SELECT 1 ### 2, (SELECT s2(n) FROM t), (SELECT count(*) FROM jed_casts)",
   ).map((r) => r.map(render).join("|"));
   assert.deepEqual(got, ["3|-12|1"]);
   assert.throws(
-    () => rows(e, "SELECT CAST('[1]'::json AS i64)"),
+    () => rows(e, "SELECT CAST('3'::cents AS i64)"),
     (err: unknown) => err instanceof Error && err.message.startsWith("0A000"),
   );
 });

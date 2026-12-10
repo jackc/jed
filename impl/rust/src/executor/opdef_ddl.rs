@@ -9,7 +9,7 @@ use super::*;
 use crate::ast::{
     CreateAggregate, CreateCast, CreateOperator, DropAggregate, DropCast, DropOperator,
 };
-use crate::host_type::{CastContext, Selectivity};
+use crate::host_type::Selectivity;
 use crate::parser::quote_identifier;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -273,9 +273,9 @@ fn builtin_operator_accepts_def(sym: &str, l: &DefType, r: &DefType) -> bool {
         && (matches!(l.rt(), ResolvedType::Array(_)) || matches!(r.rt(), ResolvedType::Array(_)))
 }
 
-/// Whether a type is made only of built-in types (a built-in scalar, or an array or range of one),
-/// between two of which an implicit cast is refused as `register_cast` refuses it.
-fn builtin_cast_type(t: &DefType) -> bool {
+/// Whether a type is made only of built-in types (a built-in scalar, or an array or range of one):
+/// jed owns it, so no database registers a cast between two of them (D1, 42501).
+pub(crate) fn builtin_cast_type(t: &DefType) -> bool {
     if let Some(sig) = t.sig() {
         return crate::cast_registry::is_builtin_cast_sig(&sig);
     }
@@ -1030,6 +1030,15 @@ impl Engine {
         let snap = self.read_snap();
         let src = snap.declared_def_type("a cast", &cc.source)?;
         let dst = snap.declared_def_type("a cast", &cc.target)?;
+        if builtin_cast_type(&src) && builtin_cast_type(&dst) {
+            // Cast ownership (builtin-registration.md D1): a cast is registered only by the
+            // component owning its source or target, and jed's own types are no database's
+            // (PostgreSQL's CREATE CAST rule).
+            return Err(EngineError::new(
+                SqlState::InsufficientPrivilege,
+                format!("must be owner of type {} or type {}", src.sp, dst.sp),
+            ));
+        }
         if src.same(&dst) {
             return Err(EngineError::new(
                 SqlState::InvalidObjectDefinition,
@@ -1137,12 +1146,6 @@ impl Engine {
                     "cast from type {} to type {} already exists",
                     src.sp, dst.sp
                 ),
-            ));
-        }
-        if cc.context == CastContext::Implicit && builtin_cast_type(&src) && builtin_cast_type(&dst)
-        {
-            return Err(unsupported(
-                "an implicit cast between two built-in types is not supported".into(),
             ));
         }
         // A cast to or from a domain is created and ignored, as in PostgreSQL ("cast will be

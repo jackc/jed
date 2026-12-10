@@ -543,6 +543,7 @@ pub(crate) fn substitute_body_columns(
                 varchar_len: None,
                 trap: TrapClass::None,
                 temporal: None,
+                kreg: None,
             },
         })
     })
@@ -809,6 +810,7 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
             varchar_len,
             trap,
             temporal,
+            kreg,
         } => RExpr::Cast {
             inner: boxed(inner)?,
             target: *target,
@@ -816,6 +818,7 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
             varchar_len: *varchar_len,
             trap: *trap,
             temporal: *temporal,
+            kreg: kreg.clone(),
         },
         RExpr::ScalarFunc {
             func,

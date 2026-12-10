@@ -116,29 +116,36 @@ test("the cast registry matches the engine", () => {
   assert.equal(pairs, 342);
 });
 
-// A registered cast is an entry of the same registry, beside the preloaded ones, and a registered cast
-// between two built-in types marks its target for the explicit cast's probe.
+// A registered cast is an entry of the same registry, beside the preloaded ones, with its declared
+// coercion cost.
 test("the cast registry holds registered casts", () => {
   const reg = Environment.builder()
+    .registerType({
+      name: "money",
+      componentId: "test/money",
+      class: "int64",
+      input: (text: string): bigint => BigInt(text.replace(/^\$/, "")),
+      output: (v: bigint): string => `$${v}`,
+    })
     .registerFunction({
-      name: "b2d",
-      argTypes: ["bool"],
+      name: "m2d",
+      argTypes: ["money"],
       result: "decimal",
       kernel: () => decimalValue(Decimal.fromBigInt(0n)),
     })
-    .registerCast({ source: "boolean", target: "numeric", function: "b2d", context: "explicit" })
+    .registerCast({
+      source: "money",
+      target: "numeric",
+      function: "m2d",
+      context: "implicit",
+      cost: 4,
+    })
     .build()
     .hostFunctions()!;
-  const e = reg.lookupCast("boolean", "decimal");
-  assert.ok(e !== null && e.host !== null && e.context === "explicit");
-  assert.equal(reg.functionAt(e.host.fn).name, "b2d");
+  const e = reg.lookupCast(reg.hostType("money")!, "decimal");
+  assert.ok(e !== null && e.host !== null && e.context === "implicit");
+  assert.equal(reg.functionAt(e.host.fn).name, "m2d");
+  assert.equal(e.host.cost, 4);
   const p = reg.lookupCast("i16", "i32");
   assert.ok(p !== null && p.host === null && p.context === "implicit");
-  assert.equal(reg.castsBuiltinInto("decimal"), true);
-  assert.equal(reg.castsBuiltinInto("boolean"), false);
-  const plain = Environment.builder()
-    .registerFunction({ name: "f", argTypes: ["i32"], result: "i32", kernel: (_ctx, a) => a[0]! })
-    .build()
-    .hostFunctions()!;
-  assert.equal(plain.castsBetweenBuiltins(), false);
 });

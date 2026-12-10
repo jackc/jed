@@ -259,9 +259,9 @@ test("host type registration errors", () => {
 
   for (const [source, target, fnName, want] of [
     ["nope", "text", "blob_text", "42704"],
-    // Two built-in types are no longer refused outright (layout-classes.md §13.9 item 4): the
-    // function check comes first.
-    ["i32", "text", "blob_text", "42883"],
+    // A cast between two built-in types is refused, before its function is looked up: the
+    // registering component owns neither type (builtin-registration.md D1).
+    ["i32", "text", "blob_text", "42501"],
     ["blob", "blob", "blob_id", "42P17"],
     ["blob", "text", "missing", "42883"],
     ["blob", "text", "blob_text", ""],
@@ -435,8 +435,8 @@ test("bytea is a preloaded type", () => {
     "42723",
     "registerOperator(||, bytea, bytea)",
   );
-  // A cast between bytea and uuid is between two built-in types, and the pair has one already
-  // (layout-classes.md §13.9 item 4).
+  // A cast between bytea and uuid is between two built-in types, which no host owns
+  // (builtin-registration.md D1): 42501, whether or not the pair has one.
   assert.equal(
     stateOf(() =>
       b.registerCast({
@@ -446,7 +446,7 @@ test("bytea is a preloaded type", () => {
         context: "explicit",
       }),
     ),
-    "42710",
+    "42501",
     "registerCast(bytea, uuid)",
   );
   const db = createMemoryDatabase({ environment: b.build() });
@@ -592,13 +592,13 @@ test("the integers are preloaded types", () => {
     result: "i64",
     kernel: (_ctx, a) => a[0]!,
   });
-  // A cast between two integers is between two built-in types, and the pair has one already
-  // (layout-classes.md §13.9 item 4).
+  // A cast between two integers is between two built-in types, which no host owns
+  // (builtin-registration.md D1): 42501, whether or not the pair has one.
   assert.equal(
     stateOf(() =>
       b.registerCast({ source: "i32", target: "i64", function: "i32_to_i64", context: "explicit" }),
     ),
-    "42710",
+    "42501",
     "registerCast(i32, i64)",
   );
   const env = b.build();
@@ -697,7 +697,7 @@ test("the temporal types are preloaded types", () => {
       "timestamptz",
       10,
       "int64",
-      true,
+      false,
       "timestamp with time zone",
       "2026-12-07 04:05:06-02",
       "timestamptz",
@@ -821,8 +821,8 @@ test("the temporal types are preloaded types", () => {
       return timestampValue(v.days * 86_400_000_000n);
     },
   });
-  // A cast between two temporal types is between two built-in types, and the pair has one already
-  // (layout-classes.md §13.9 item 4).
+  // A cast between two temporal types is between two built-in types, which no host owns
+  // (builtin-registration.md D1): 42501, whether or not the pair has one.
   assert.equal(
     stateOf(() =>
       b.registerCast({
@@ -832,7 +832,7 @@ test("the temporal types are preloaded types", () => {
         context: "explicit",
       }),
     ),
-    "42710",
+    "42501",
     "registerCast(date, timestamp)",
   );
   const env = b.build();
@@ -2134,7 +2134,7 @@ test("boolean is a preloaded type", () => {
 test("the floats are preloaded types", () => {
   for (const [e, st, _code, cls, preferred, aliases, intSibling] of [
     [F32_HOST, "f32", 13, "float32", false, ["real", "float4"], I32_HOST],
-    [F64_HOST, "f64", 12, "float64", true, ["double precision", "float", "float8"], I64_HOST],
+    [F64_HOST, "f64", 12, "float64", false, ["double precision", "float", "float8"], I64_HOST],
   ] as const) {
     assert.ok(
       e.preloaded() && e.inline && e.scalar === st && e.cls === cls && e.name === st,
@@ -2262,13 +2262,13 @@ test("the floats are preloaded types", () => {
       return float64Value(v.value);
     },
   });
-  // A cast between two floats is between two built-in types, and the pair has one already
-  // (layout-classes.md §13.9 item 4).
+  // A cast between two floats is between two built-in types, which no host owns
+  // (builtin-registration.md D1): 42501, whether or not the pair has one.
   assert.equal(
     stateOf(() =>
       b.registerCast({ source: "f32", target: "f64", function: "f32_to_f64", context: "explicit" }),
     ),
-    "42710",
+    "42501",
     "registerCast(f32, f64)",
   );
   const env = b.build();
@@ -2465,8 +2465,8 @@ test("the string types are preloaded types", () => {
       return bpcharValue(v.text);
     },
   });
-  // A cast between two string types is between two built-in types, and the pair has one already
-  // (layout-classes.md §13.9 item 4).
+  // A cast between two string types is between two built-in types, which no host owns
+  // (builtin-registration.md D1): 42501, whether or not the pair has one.
   for (const [source, target] of [
     ["text", "bpchar"],
     ["varchar", "bpchar"],
@@ -2480,7 +2480,7 @@ test("the string types are preloaded types", () => {
           context: "explicit",
         }),
       ),
-      "42710",
+      "42501",
       `registerCast(${source}, ${target})`,
     );
   }
@@ -2796,14 +2796,14 @@ test("decimal and interval are preloaded types", () => {
     result: "interval",
     kernel: () => intervalValue({ months: 0, days: 0, micros: 0n }),
   });
-  // A cast between decimal and interval is between two built-in types with none: an implicit one is
-  // refused (layout-classes.md §13.9 item 4).
+  // A cast between decimal and interval is between two built-in types, which no host owns
+  // (builtin-registration.md D1): 42501.
   for (const source of ["decimal", "numeric"]) {
     assert.equal(
       stateOf(() =>
         b.registerCast({ source, target: "interval", function: "dec_to_iv", context: "implicit" }),
       ),
-      "0A000",
+      "42501",
       `registerCast(${source}, interval)`,
     );
   }
@@ -3136,13 +3136,13 @@ test("json, jsonb and jsonpath are preloaded types", () => {
     result: "json",
     kernel: (_ctx, a) => jsonValue(render(a[0]!)),
   });
-  // A cast between two json types is between two built-in types: text -> json has one already, and
-  // the others name no function of their signature (layout-classes.md §13.9 item 4).
+  // A cast between two json types is between two built-in types, which no host owns
+  // (builtin-registration.md D1): 42501 before the function is looked up.
   for (const [source, target, want] of [
-    ["json", "jsonb", "42883"],
-    ["jsonb", "json", "42883"],
-    ["jsonpath", "json", "42883"],
-    ["text", "json", "42710"],
+    ["json", "jsonb", "42501"],
+    ["jsonb", "json", "42501"],
+    ["jsonpath", "json", "42501"],
+    ["text", "json", "42501"],
   ]) {
     assert.equal(
       stateOf(() =>

@@ -29,6 +29,7 @@ import {
   type HostFunctionSpec,
   HostFunctions,
   newHostFunction,
+  newKernelCastFunction,
 } from "./extension.ts";
 import { osKeyEntropy } from "./crypto.ts";
 import { type HostAggEntry, type HostAggregateSpec, newHostAggregate } from "./host_aggregate.ts";
@@ -446,16 +447,26 @@ export class EnvironmentBuilder {
     return this;
   }
 
-  // registerCast registers a cast, computed by a registered host function taking exactly the source
-  // and returning the target (host-types.md §5.2). A cast between two built-in types is accepted for a
-  // pair with no cast in the explicit and assignment contexts (layout-classes.md §13.9 item 4). A
-  // registered cast replaces the text input/output cast of the same pair. Checked in this order: 42704
-  // for an unknown type, 42P17 when the types are the same, 42883 when no such function is registered,
-  // 0A000 when the function names an engine kernel (HostFunctionSpec.engineKernel), 42710 when the
-  // pair already has a cast (built-in or registered), and 0A000 for an implicit cast between two
-  // built-in types.
+  // registerCast registers a cast (host-types.md §5.2), computed by a registered host function
+  // (HostCastSpec.function) or directly by an engine kernel (HostCastSpec.engineKernel), with an
+  // implicit cast's coercion cost (HostCastSpec.cost, default DEFAULT_COERCION_COST). A cast is
+  // registered by the component that owns its source or its target type (builtin-registration.md
+  // D1): one of them must be a host type this builder registered, so a cast between two built-in
+  // types is refused, explicit ones included. A registered cast to or from text replaces the type's
+  // I/O cast of that pair (§5.1). Checked in this order: 42704 for an unknown type, 42501 when neither
+  // type is a host type this builder registered, 42P17 when the types are the same, 22023 for an
+  // unknown context, a coercion cost declared on a cast that is not implicit or one that is not a
+  // positive integer, or not exactly one of function and engineKernel, 42883 when no such function
+  // (or engine kernel) exists, 22023 when the kernel's contract does not admit the types, 0A000 when
+  // the function has a prepare hook, and 42710 when the pair already has a registered cast.
   registerCast(spec: HostCastSpec): this {
-    registerHostCast(this.contents.hosts, this.contents.functions, spec);
+    const entry = registerHostCast(
+      this.contents.hosts,
+      this.contents.functions,
+      spec,
+      newKernelCastFunction,
+    );
+    if (entry !== null) this.contents.functions = [...this.contents.functions, entry];
     return this;
   }
 

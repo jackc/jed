@@ -192,24 +192,20 @@ impl EnvironmentBuilder {
         Ok(self)
     }
 
-    /// Register a cast from `source` to `target` computed by the registered host function `function`
-    /// (taking exactly `source` and returning `target`), applying in `context`
-    /// (spec/design/host-types.md §5.2). A cast between two built-in types is accepted for a pair with
-    /// no cast in the explicit and assignment contexts (layout-classes.md §13.9 item 4). A registered
-    /// cast replaces the text input/output cast of the same pair. Fails, checked in this order, with
-    /// `42704` for an unknown type, `42P17` when the types are the same, `42883` when no such function
-    /// is registered, `0A000` when the function names an engine kernel
-    /// ([`HostFunction::engine_kernel`]), `42710` when the pair already has a cast (built-in or
-    /// registered), and `0A000` for an implicit cast between two built-in types.
-    pub fn register_cast(
-        mut self,
-        source: &str,
-        target: &str,
-        function: &str,
-        context: crate::host_type::CastContext,
-    ) -> Result<Self> {
-        Arc::make_mut(&mut self.contents.functions)
-            .register_cast(source, target, function, context)?;
+    /// Register cast `c` (spec/design/host-types.md §5.2), built with
+    /// [`HostCast::new`](crate::HostCast::new) (computed by a registered host function) or
+    /// [`HostCast::engine_kernel`](crate::HostCast::engine_kernel) (computed directly by an engine
+    /// kernel). A cast is registered by the component that owns its source or its target type
+    /// (builtin-registration.md D1): one of them must be a host type this builder registered, so a
+    /// cast between two built-in types is refused, explicit ones included. A registered cast to or
+    /// from text replaces the type's I/O cast of that pair (§5.1). Fails, checked in this order, with
+    /// `42704` for an unknown type, `42501` when neither type is a host type this builder registered,
+    /// `42P17` when the types are the same, `22023` for a coercion cost declared on a cast that is not
+    /// implicit or one below 1, `42883` when no such function (or engine kernel) exists, `22023` when
+    /// the kernel's contract does not admit the types, `0A000` when the function has a prepare hook,
+    /// and `42710` when the pair already has a registered cast.
+    pub fn register_cast(mut self, c: crate::host_type::HostCast) -> Result<Self> {
+        Arc::make_mut(&mut self.contents.functions).register_cast(c)?;
         Ok(self)
     }
 

@@ -1,6 +1,6 @@
 use jed::{
-    CastContext, Database, EngineError, Environment, HostFunction, HostType, MemoryOptions, SqlState,
-    Value, Volatility,
+    CastContext, Database, EngineError, Environment, HostCast, HostFunction, HostType, MemoryOptions,
+    SqlState, Value, Volatility,
 };
 
 fn main() -> jed::Result<()> {
@@ -35,7 +35,7 @@ fn main() -> jed::Result<()> {
     let env = Environment::builder()
         .register_type(slug)?
         .register_function(slug_text)?
-        .register_cast("slug", "text", "slug_text", CastContext::Implicit)?
+        .register_cast(HostCast::new("slug", "text", "slug_text", CastContext::Implicit))?
         .build();
 
     let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;

@@ -1226,7 +1226,7 @@ fn preloaded_int_entry(s: ScalarType) -> HostEntry {
 
 /// The preloaded temporal types (layout-classes.md §13.7 7c, host-types.md §2.2): `date` of class
 /// `int32`, `time`, `timestamp` and `timestamptz` of class `int64`, from their scalars.toml rows
-/// (category `D`, `timestamptz` the preferred one), entered sixth to ninth after `i64`. Their input
+/// (category `D`, none preferred: D9), entered sixth to ninth after `i64`. Their input
 /// and output are the existing literal parsing and canonical rendering (`date_in`/`date_out`,
 /// `time_in`/`time_out`, `timestamp_in`/`timestamp_out`, `timestamptz_in`/`timestamptz_out`:
 /// date.md §2–§3, time.md §2–§3, timestamp.md §3–§4), with their `22007`/`22008` texts; the
@@ -1338,7 +1338,7 @@ pub(crate) fn bool_entry() -> &'static HostEntry {
 }
 
 /// The preloaded floats (layout-classes.md §13.7 7f, host-types.md §2.2): classes `float32` and
-/// `float64` from their scalars.toml rows (category `N`, `f64` the preferred one), `float4in` /
+/// `float64` from their scalars.toml rows (category `N`, neither preferred: D9), `float4in` /
 /// `float8in` (the float literal parsing, float.md §4's spellings with its `22P02` and `22003`
 /// texts) and `float4out` / `float8out` (the shortest round trip, float.md §9) as their input and
 /// output, entered eleventh and twelfth after `boolean`. Like the integers' their values stay
@@ -2734,6 +2734,8 @@ pub(crate) struct HostCastEntry {
     /// The host function id.
     pub(crate) func: usize,
     pub(crate) context: CastContext,
+    /// An implicit cast's coercion cost ([`HostCast::cost`], builtin-registration.md D9).
+    pub(crate) cost: u32,
     /// A catalog cast's source and target ([`HostTypeRegistry::catalog_casts`]), whose signature
     /// types are the placeholder; `None` for a registered cast.
     pub(crate) src_rt: Option<crate::executor::ResolvedType>,
@@ -2909,6 +2911,84 @@ impl HostOperator {
     }
 }
 
+/// An implicit cast's coercion cost when its registration declares none ([`HostCast::cost`],
+/// builtin-registration.md D9).
+pub const DEFAULT_COERCION_COST: i64 = 10;
+
+/// A cast a host registers (spec/design/host-types.md §5.2): from a source to a target type, in a
+/// context, computed by a registered host function ([`HostCast::new`]) or directly by a named engine
+/// kernel ([`HostCast::engine_kernel`]). Declare an implicit cast's coercion cost with
+/// [`HostCast::cost`], and register it with
+/// [`EnvironmentBuilder::register_cast`](crate::EnvironmentBuilder::register_cast).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostCast {
+    pub(crate) source: String,
+    pub(crate) target: String,
+    /// The backing host function's name, empty for a kernel cast.
+    pub(crate) function: String,
+    /// The engine kernel computing the cast, empty for a function cast.
+    pub(crate) kernel: String,
+    pub(crate) context: CastContext,
+    pub(crate) cost: i64,
+    pub(crate) cost_set: bool,
+}
+
+impl HostCast {
+    /// The cast from `source` to `target` computed by the registered host function `function`
+    /// (taking exactly `source` and returning `target`), applying in `context`. An implicit cast's
+    /// coercion cost starts at [`DEFAULT_COERCION_COST`].
+    pub fn new(
+        source: impl Into<String>,
+        target: impl Into<String>,
+        function: impl Into<String>,
+        context: CastContext,
+    ) -> Self {
+        HostCast {
+            source: source.into(),
+            target: target.into(),
+            function: function.into(),
+            kernel: String::new(),
+            context,
+            cost: DEFAULT_COERCION_COST,
+            cost_set: false,
+        }
+    }
+
+    /// The cast from `source` to `target` computed directly by the engine kernel `kernel`
+    /// (spec/functions/kernels.toml, builtin-registration.md §3.5 item 3), applying in `context`: no
+    /// SQL-callable function backs it. The kernel's contract must admit `source` as its one argument
+    /// and `target` as its result, as for a function naming it
+    /// ([`HostFunction::engine_kernel`](crate::HostFunction::engine_kernel)).
+    pub fn engine_kernel(
+        source: impl Into<String>,
+        target: impl Into<String>,
+        kernel: impl Into<String>,
+        context: CastContext,
+    ) -> Self {
+        HostCast {
+            source: source.into(),
+            target: target.into(),
+            function: String::new(),
+            kernel: kernel.into(),
+            context,
+            cost: DEFAULT_COERCION_COST,
+            cost_set: false,
+        }
+    }
+
+    /// Declare an implicit cast's coercion cost (builtin-registration.md D9): what an argument
+    /// converted through it adds to a candidate's cost when function and operator overloads are
+    /// graded (arg-coercion.md §3). A positive number, [`DEFAULT_COERCION_COST`] when undeclared.
+    /// jed's own implicit casts cost 1 or 2 inside a family and 3 leaving one, so a host's widening
+    /// chain declares rising costs (1 for one step, 2 for two) to grade as jed's integers do. Only an
+    /// implicit cast declares one.
+    pub fn cost(mut self, cost: i64) -> Self {
+        self.cost = cost;
+        self.cost_set = true;
+        self
+    }
+}
+
 /// The comparison and pattern symbols no registration may bind (builtin-registration.md D8): their
 /// meaning comes from a type's equality and order, or is the regex / LIKE match. `~~` and its
 /// relatives are PostgreSQL's spellings of LIKE, which jed lexes as generic operators.
@@ -2964,8 +3044,6 @@ pub(crate) struct HostTypeRegistry {
     /// position in `casts`, by its pair. The preloaded entries are casts.toml's, shared by every
     /// registry (crate::cast_registry).
     cast_index: std::collections::HashMap<(SigType, SigType), usize>,
-    /// The targets of the registered casts between two built-in types.
-    pub(crate) builtin_cast_targets: Vec<ScalarType>,
     pub(crate) operators: Vec<HostOperatorEntry>,
     /// A database's casts whose source or target is no signature type (an enum, composite or table
     /// row type, an array or a range: CREATE CAST, builtin-registration.md D12b), matched by
@@ -3283,11 +3361,6 @@ impl HostTypeRegistry {
     /// registry's index.
     pub(crate) fn add_cast(&mut self, c: HostCastEntry) {
         let key = (c.source.clone(), c.target.clone());
-        if let (SigType::Scalar(_), SigType::Scalar(t)) = (&c.source, &c.target)
-            && !self.builtin_cast_targets.contains(t)
-        {
-            self.builtin_cast_targets.push(*t);
-        }
         self.cast_index.insert(key, self.casts.len());
         self.casts.push(c);
     }
@@ -3498,7 +3571,7 @@ mod tests {
                 timestamptz_entry(),
                 ScalarType::Timestamptz,
                 LayoutClass::Int64,
-                true,
+                false,
                 "timestamp with time zone",
                 "2026-12-07 04:05:06-02",
                 Value::Timestamptz(
@@ -3641,7 +3714,7 @@ mod tests {
                 f64_entry(),
                 ScalarType::Float64,
                 LayoutClass::Float64,
-                true,
+                false,
                 &["double precision", "float", "float8"][..],
             ),
         ] {

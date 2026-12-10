@@ -141,6 +141,11 @@ fn collect_host_deps(
                 format!("host function {name} in {site} must be IMMUTABLE"),
             ));
         }
+        if hf.cast_kernel {
+            // A cast computed directly by a kernel: the kernel is public API (kernels.toml), so the
+            // expression records no dependency on it.
+            return Ok(());
+        }
         let Some(component_id) = hf.component_id.clone() else {
             return Err(EngineError::new(
                 SqlState::InvalidObjectDefinition,
@@ -268,6 +273,9 @@ fn verify_check_host_deps(
 /// Whether a resolved host function's current registration matches one of `deps` by signature,
 /// component identity, and semantic version.
 fn host_dep_matches(hf: &crate::extension::HostFunction, deps: &[HostFuncDep]) -> bool {
+    if hf.cast_kernel {
+        return true; // a kernel cast records no dependency (collect_host_deps)
+    }
     deps.iter().any(|d| {
         d.name == hf.name
             && d.arg_types == hf.arg_types

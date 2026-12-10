@@ -515,11 +515,35 @@ impl<'r> HostValueRun<'r> {
     /// checked.
     fn call_one(&self, v: Value, meter: &mut Meter) -> Result<Value> {
         let hf = self.registry.function(self.id);
+        if hf.ekernel.is_some() {
+            return self.call_engine_kernel(v);
+        }
         let mut one = [v];
         let call = HostCallView::of(hf, None);
         let mut ctx = HostContext::for_func(hf, Some(self.exec), None, Some(meter), None, call);
         let out = hf.call_one(&mut ctx, &mut one, &hf.arg_types)?;
         self.registry.checked_result(self.id, out)
+    }
+
+    /// The function's engine kernel over value `v` (a cast's function naming an engine kernel, or
+    /// one computed directly by a kernel, builtin-registration.md §3.5 item 3): its built-in arm,
+    /// on a scratch meter, since the loop has charged the function's cost (the kernel's).
+    #[inline(never)]
+    fn call_engine_kernel(&self, v: Value) -> Result<Value> {
+        let hf = self.registry.function(self.id);
+        let host_result = match &hf.result {
+            crate::host_type::SigType::Host(_) => self.registry.sig_entry(&hf.result),
+            crate::host_type::SigType::Scalar(_) => None,
+        };
+        let mut scratch = self.exec.session.scratch_meter();
+        crate::executor::engine_kernel_values(
+            hf,
+            self.id,
+            host_result,
+            vec![v],
+            self.exec.session.env.property(),
+            &mut scratch,
+        )
     }
 
     /// The function's checked result for value `k` (`v`, non-NULL, moved out of the run by the

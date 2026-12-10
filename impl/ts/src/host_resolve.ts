@@ -3,7 +3,7 @@
 // gates (§9) — mirrors impl/go/host_resolve.go.
 
 import type { FuncKind } from "./host_aggregate.ts";
-import type { HostInputColl } from "./host_context.ts";
+import type { HostContext, HostInputColl } from "./host_context.ts";
 import type { AlterTable, BinaryOp, Expr } from "./ast.ts";
 import {
   type ColType,
@@ -13,13 +13,16 @@ import {
   scalarColType,
   type Table,
 } from "./catalog.ts";
-import type { Meter } from "./cost.ts";
+import { Meter } from "./cost.ts";
 import { Environment } from "./environment.ts";
 import { EngineError, atPosition, engineError } from "./errors.ts";
 import { exprLocation, resolveTypeAndTypmod } from "./eval_ops.ts";
+import { evalExpr } from "./eval.ts";
 import {
   bareStringLiterals,
+  EMPTY_CTE_CTX,
   Engine,
+  type EvalEnv,
   familyMatches,
   resolvedTypeEqual,
   type AggCtx,
@@ -35,9 +38,7 @@ import {
 } from "./executor.ts";
 import { type HostFuncEntry, type HostFunctions, sigCollatable } from "./extension.ts";
 import { HostValueRun } from "./host_batch.ts";
-import { castAppliesIn, isBuiltinCastSig } from "./cast_registry.ts";
 import {
-  type CastContext,
   type HostCastEntry,
   type HostGistEntry,
   type HostSig,
@@ -98,16 +99,15 @@ import {
   rewindProbe,
 } from "./resolve.ts";
 import { ParamTypes, resolvedTypeOf, rtName, Scope } from "./scope.ts";
+import type { StmtRng } from "./seam.ts";
 import {
   type ScalarType,
   type Type,
-  isBool,
   isBpchar,
   isDecimal,
   isInteger,
   isText,
   isTextLike,
-  scalarTypeFromName,
   typeHostEntry,
 } from "./types.ts";
 import { typeError } from "./store.ts";
@@ -272,9 +272,52 @@ function engineKernelCallNode(
     carrier = fn.result;
   }
   const node = ENGINE_KERNEL_BINDERS.get(k.name)!(args, carrier);
-  const kreg: KernelBinding = { fn: id, label, op, hostResult, def: fn.def !== null };
+  const kreg: KernelBinding = {
+    fn: id,
+    label,
+    op,
+    hostResult,
+    def: fn.def !== null,
+    castKernel: fn.castKernel,
+  };
   (node as { kreg?: KernelBinding }).kreg = kreg;
   return { node, type: sigResolved(fn.result) };
+}
+
+// callEngineKernel runs function fn's engine kernel on one row of argument values: the per-value call
+// of a cast's function (an array's elements, a reconciled IN list or subquery, a set operation's
+// column, a store), whose loop has charged the kernel's cost, so the node runs on a scratch meter
+// rather than charging it again. The node, built once per function, reads the values as its columns.
+export function callEngineKernel(fn: HostFuncEntry, ctx: HostContext, vals: Value[]): Value {
+  let node = engineKernelNodes.get(fn);
+  if (node === undefined) {
+    const cols: RExpr[] = fn.argTypes.map((_, i) => ({ kind: "column", index: i }));
+    node = engineKernelCallNode(fn, -1, fn.ekernel!.name, cols, false).node;
+    engineKernelNodes.set(fn, node);
+  }
+  const exec = ctx.boundExec();
+  if (exec === null) return evalExpr(node, vals, kernelEvalEnv(null, null), new Meter());
+  return evalExpr(node, vals, kernelEvalEnv(exec, ctx.boundRng()), exec.session.scratchMeter());
+}
+
+// engineKernelNodes caches callEngineKernel's node per function entry.
+const engineKernelNodes = new WeakMap<HostFuncEntry, RExpr>();
+
+// kernelEvalEnv is the evaluation environment of callEngineKernel's node: the executing engine's
+// session and statement (a stable kernel reads its time zone and clock), and no row source,
+// parameter or subquery.
+function kernelEvalEnv(exec: Engine | null, rng: StmtRng | null): EvalEnv {
+  return {
+    params: [],
+    outer: [],
+    runSubquery: () => {
+      throw new Error("jed: a kernel cast's node runs no subquery");
+    },
+    environment: (exec?.session.environment ?? null) as Environment,
+    rng: rng as StmtRng,
+    ctes: EMPTY_CTE_CTX,
+    exec: exec as Engine,
+  };
 }
 
 // hostCallId is the host function a call node produced by hostCallNode calls: a hostFunc node's, or
@@ -312,8 +355,11 @@ export function hostCastNode(reg: HostFunctions, c: HostCastEntry, arg: RExpr): 
     n.strict = true;
     return n;
   }
-  const node = hostCallNode(reg, c.fn, reg.functionAt(c.fn).name, [arg], false).node;
-  (node as RExpr & { kind: "hostFunc" }).strict = true;
+  // A cast computed directly by a kernel (castKernel) is labeled by the kernel's name.
+  const fn = reg.functionAt(c.fn);
+  const label = fn.castKernel ? fn.ekernel!.name : fn.name;
+  const node = hostCallNode(reg, c.fn, label, [arg], false).node;
+  if (node.kind === "hostFunc") node.strict = true;
   return node;
 }
 
@@ -1116,81 +1162,6 @@ setBuiltinOperatorAcceptsHook((symbol: string, left: ScalarType, right: ScalarTy
 
 // ---- casts -----------------------------------------------------------------------------------
 
-// registeredBuiltinCast is the registered cast from `from` to `to` when both are built-in types and
-// the registry's entry for the pair is registered and applies in ctx; null otherwise. A registered
-// entry between built-in types exists only for a pair with no preloaded one (host-types.md §5.2), so
-// the built-in resolution, which admits exactly the preloaded entries, never reaches it.
-export function registeredBuiltinCast(
-  reg: HostFunctions | null,
-  from: ResolvedType,
-  to: ResolvedType,
-  ctx: CastContext,
-): HostCastEntry | null {
-  if (reg === null || !reg.castsBetweenBuiltins()) return null;
-  const src = sigOfResolved(from);
-  const dst = sigOfResolved(to);
-  if (
-    src === null ||
-    dst === null ||
-    !isBuiltinCastSig(src) ||
-    !isBuiltinCastSig(dst) ||
-    sigEqual(src, dst)
-  ) {
-    return null;
-  }
-  const e = reg.lookupCast(src, dst);
-  if (e === null || e.host === null || !castAppliesIn(e, ctx)) return null;
-  return e.host;
-}
-
-// resolveBuiltinRegisteredCast resolves CAST(x AS T) between two built-in types by a registered cast
-// of the pair (layout-classes.md §13.9 item 5): the cast function's call, then the typmod step for a
-// modified target. null leaves the cast to the built-in resolution, which admits the preloaded
-// entries; it runs only when the environment registers a cast between built-in types into T, and then
-// resolves the operand as the built-in resolution would (an untyped literal or parameter keeps the
-// built-in path), rewinding everything the probe changed when no registered entry applies
-// (markProbe).
-function resolveBuiltinRegisteredCast(
-  scope: Scope,
-  e: Expr & { kind: "cast" },
-  ag: AggCtx,
-  params: ParamTypes,
-): { node: RExpr; type: ResolvedType } | null {
-  const reg = hostRegistryOf(scope);
-  const inner = e.inner;
-  if (reg === null || !reg.castsBetweenBuiltins() || isAdaptableOperand(inner)) return null;
-  if (inner.kind === "literal" && inner.literal.kind === "null") return null;
-  if (e.typeName.endsWith("[]")) return null;
-  const named = scalarTypeFromName(e.typeName);
-  if (named === undefined || !reg.castsBuiltinInto(named)) return null;
-  let resolved: ReturnType<typeof resolveTypeAndTypmod>;
-  try {
-    resolved = resolveTypeAndTypmod(e.typeName, e.typeMod);
-  } catch {
-    return null;
-  }
-  const [target, typmod, varcharLen, temporal] = resolved;
-  // The operand's context is the built-in resolution's: a boolean target types its operand as i32.
-  const ctx: ScalarType | null = isBool(target) ? "i32" : null;
-  const m = markProbe(ag, params);
-  const r = resolve(scope, inner, ctx, ag, params);
-  const hc = registeredBuiltinCast(reg, r.type, resolvedTypeOf(target), "explicit");
-  if (hc === null) {
-    rewindProbe(ag, params, m);
-    return null;
-  }
-  noteHostCall(params, reg, hc.fn);
-  const node = registeredCastTypmod(
-    hostCastNode(reg, hc, r.node),
-    target,
-    typmod,
-    varcharLen,
-    temporal,
-    params,
-  );
-  return { node, type: resolvedTypeOf(target) };
-}
-
 // registeredCastTypmod coerces a registered cast's result to a built-in target's type modifier, as
 // the built-in cast to that modifier does (host-types.md §5.2): PostgreSQL's length-coercion step.
 function registeredCastTypmod(
@@ -1295,9 +1266,6 @@ export function resolveHostCast(
   // A database's cast over a catalog type (CREATE CAST, builtin-registration.md D12b).
   const catalog = resolveCatalogCast(scope, e, ag, params);
   if (catalog !== null) return catalog;
-  // A registered cast between two built-in types (layout-classes.md §13.9 item 5).
-  const builtin = resolveBuiltinRegisteredCast(scope, e, ag, params);
-  if (builtin !== null) return builtin;
   const reg = hostRegistryOf(scope);
   const inner = e.inner;
   const h = hostTypeNamed(reg, e.typeName);
@@ -1444,13 +1412,9 @@ export function hostAssignToScalar(
   if (type.kind === "host") {
     cast = hostAssignCast(scope, node, type, to);
   } else {
-    // A built-in value stores through a registered cast between two built-in types
-    // (layout-classes.md §13.9 item 5), which exists only for a pair the built-in gate refuses;
-    // a catalog type's value through a database's catalog cast (D12b).
+    // A catalog type's value stores through a database's catalog cast (D12b).
     const reg = hostRegistryOf(scope);
-    const hc =
-      reg?.catalogCast(type, to, "assignment") ??
-      registeredBuiltinCast(reg, type, to, "assignment");
+    const hc = reg?.catalogCast(type, to, "assignment") ?? null;
     cast = hc === null ? null : hostCastNode(reg!, hc, node);
   }
   if (cast === null) return { node, type };
@@ -1589,19 +1553,15 @@ export function convertMembershipValues(
 export type HostStoreCastAt = { pos: number; cast: HostCastEntry };
 
 // hostStoreCast returns the registered assignment-or-implicit cast storing a value of type from into
-// a slot of type to, when they differ and at least one is a host type or the pair is two built-in
-// types with a registered cast; null otherwise.
+// a slot of type to, when they differ and at least one is a host type; null otherwise.
 export function hostStoreCast(
   reg: HostFunctions | null,
   from: ResolvedType,
   to: ResolvedType,
 ): HostCastEntry | null {
   if (reg === null) return null;
-  if (from.kind !== "host" && to.kind !== "host") {
-    // Two built-in types store through a registered cast of the pair (layout-classes.md §13.9
-    // item 5), which exists only for a pair the built-in gate refuses.
-    return registeredBuiltinCast(reg, from, to, "assignment");
-  }
+  // No host registers a cast between two built-in types (D1).
+  if (from.kind !== "host" && to.kind !== "host") return null;
   const src = sigOfResolved(from);
   const dst = sigOfResolved(to);
   if (src === null || dst === null || sigEqual(src, dst)) return null;

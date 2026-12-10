@@ -886,6 +886,7 @@ function evalCastNode(e: Of<"cast">, row: Row, env: EvalEnv, m: Meter): EvalResu
 
 function applyCast(e: Of<"cast">, v0: Value, env: EvalEnv, m: Meter): Value {
   if (v0.kind === "null") return nullValue();
+  if (e.kreg !== undefined) return kernelIntConvert(e, v0);
   // A bpchar source (spec/design/bpchar.md §6): to text / varchar it strips its trailing spaces; to
   // bpchar it keeps its value (the length coercion below); to any other type it is read as its
   // PADDED string, PostgreSQL's I/O cast.
@@ -1303,6 +1304,18 @@ function applyArith(e: Of<"arith">, a: Value, b: Value, _env: EvalEnv, m: Meter)
   if (e.kreg !== undefined) return kernelArith(e, a, b);
   if (a.kind !== "int" || b.kind !== "int") throw typeError("internal: non-integer arithmetic");
   return evalArith(e.op, a.int, b.int, e.result);
+}
+
+// kernelIntConvert is an integer conversion kernel's evaluation (int16_to_int32 …, a cast node bound
+// from a registration): the source's lane value, checked against the target class's range (22003,
+// the host result type's own error over one), bound to the declared result.
+function kernelIntConvert(e: Of<"cast">, v: Value): Value {
+  const k = e.kreg!;
+  const n = (v as { int: bigint }).int;
+  if (!inRange(e.target, n)) {
+    throw k.hostResult !== null ? k.hostResult.outOfRange() : overflow(e.target);
+  }
+  return k.hostResult !== null ? kernelHostInt(k, n) : intValue(n);
 }
 
 // kernelArith is an integer engine kernel's arithmetic (engine_kernel.ts): the operands' integers

@@ -35,11 +35,27 @@ after(() => rmSync(scratch, { recursive: true, force: true }));
 const ENC_KEY = { key: new Uint8Array(32).fill(0x4a) };
 
 // The goldens' environment (fileformat_golden.test.ts): the pinned Unicode and time-zone bundles,
-// the geo_hash host function the host-function goldens call, and the inet example extension
-// host_inet_table.jed's host types need (host-types.md §11).
+// the geo_hash host function the host-function goldens call, the cents host type and cent_val
+// function operator_table.jed's cast names, and the inet example extension host_inet_table.jed's
+// host types need (host-types.md §11).
 const GOLDEN_ENV = registerInet(Environment.builder())
   .loadUnicodeData(new Uint8Array(readFileSync(specPath("collation/fixtures/unicode.jucd"))))
   .loadTimeZoneData(new Uint8Array(readFileSync(specPath("tz/fixtures/tzdata.jtz"))))
+  .registerType({
+    name: "cents",
+    componentId: "jed.test/cents",
+    class: "int64",
+    input: (text: string): bigint => BigInt(text),
+    output: (v: bigint): string => v.toString(),
+  })
+  .registerFunction({
+    name: "cent_val",
+    argTypes: ["cents"],
+    result: "i64",
+    kernel: (_ctx, args) => intValue((args[0] as { int: bigint }).int),
+    volatility: "immutable",
+    componentId: "jed.test/cent_val",
+  })
   .registerFunction({
     name: "geo_hash",
     argTypes: ["i64"],

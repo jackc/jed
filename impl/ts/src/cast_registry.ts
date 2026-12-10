@@ -8,7 +8,7 @@
 
 import type { CastContext, HostCastEntry, HostSig } from "./host_type.ts";
 import { CAST_ROWS } from "./operators.ts";
-import { ALL_SCALAR_TYPES, type ScalarType } from "./types.ts";
+import { ALL_SCALAR_TYPES } from "./types.ts";
 
 // CastEntry is one entry of the cast registry: the context it applies in and, for a registered cast,
 // the host cast (null for a preloaded entry, whose function is jed's intrinsic for the pair).
@@ -61,41 +61,20 @@ function buildPreloadedCasts(): Map<string, CastEntry> {
   return m;
 }
 
-// hasPreloadedCast reports a casts.toml entry for the pair (registration's 42710).
-export function hasPreloadedCast(source: HostSig, target: HostSig): boolean {
-  return preloadedCasts().has(castKeyOf(source, target));
-}
-
 // CastIndex is an environment's registry: the preloaded entries, then each registered cast, built once
-// when the environment is frozen. It also names the targets of the registered casts between two
-// built-in types, the only targets the explicit cast's probe runs for.
+// when the environment is frozen.
 export class CastIndex {
   private readonly entries: Map<string, CastEntry>;
-  private readonly builtinTargets: Set<string>;
 
   constructor(casts: readonly HostCastEntry[]) {
     this.entries = new Map(preloadedCasts());
-    this.builtinTargets = new Set();
     for (const c of casts) {
       this.entries.set(castKeyOf(c.source, c.target), { context: c.context, host: c });
-      if (isBuiltinCastSig(c.source) && isBuiltinCastSig(c.target)) {
-        this.builtinTargets.add(castSigName(c.target));
-      }
     }
   }
 
   lookup(source: HostSig, target: HostSig): CastEntry | null {
     return this.entries.get(castKeyOf(source, target)) ?? null;
-  }
-
-  // castsBuiltinInto reports a registered cast between two built-in types whose target is target.
-  castsBuiltinInto(target: ScalarType): boolean {
-    return this.builtinTargets.has(target);
-  }
-
-  // castsBetweenBuiltins reports any registered cast between two built-in types.
-  castsBetweenBuiltins(): boolean {
-    return this.builtinTargets.size > 0;
   }
 }
 

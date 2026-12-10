@@ -43,12 +43,10 @@ import type { TypeInfo } from "../host_typeinfo.ts";
 import type { HostAggregateSpec } from "../host_aggregate.ts";
 import { type FixedLane, type HostLaneKernel, HostLaneError, type VarLane } from "../host_lane.ts";
 import { hostBoolValue, hostIntValue, hostValue } from "../host_type.ts";
-import { Decimal } from "../decimal.ts";
 import {
   arrayValue,
   boolValue,
   byteaValue,
-  decimalValue,
   float32Value,
   float64Value,
   intValue,
@@ -363,13 +361,18 @@ function functions(): Fn[] {
   add("ord_from_bool", ["bool"], "ord64", (_ctx, args) =>
     hostBoolValue("ord64", boolArg(args[0]!)),
   );
-  // bool_to_decimal and i16_to_bool back the casts between two built-in types (host-types.md §11.1,
-  // layout-classes.md §13.9): boolean → decimal explicit and i16 → boolean assignment, pairs with no
-  // cast in jed or PostgreSQL.
-  add("bool_to_decimal", ["bool"], "decimal", (_ctx, args) =>
-    decimalValue(Decimal.fromBigInt(boolArg(args[0]!) ? 1n : 0n)),
-  );
-  add("i16_to_bool", ["i16"], "bool", (_ctx, args) => boolValue(intArg(args[0]!) !== 0n));
+  // widest and rung grade the wide16 → wide32 → wide64 chain's coercion costs (host-types.md §6.2,
+  // builtin-registration.md D9): each names the overload it ran.
+  for (const w of ["wide32", "wide64"]) {
+    add("widest", [w], "text", () => textValue(w));
+  }
+  for (const sig of [
+    ["wide32", "wide64"],
+    ["wide64", "wide32"],
+  ]) {
+    const label = sig.join(",");
+    add("rung", sig, "text", () => textValue(label));
+  }
   // json_size, jsonb_count and path_size take the json types (host-types.md §2.2, §11.1): any
   // preloaded type may be a host function's parameter.
   add("json_size", ["json"], "i64", (_ctx, args) => {
@@ -1125,10 +1128,10 @@ function componentOf(name: string, args: string[]): string {
   return `${LAYOUTS_COMPONENT_ID}/${name}(${args.join(",")})`;
 }
 
-// registerLayouts adds the fourteen types, their functions, json_size, jsonb_count, path_size,
-// lower(icase), mod(ord64, ord64) and twice(text), the
-// i64/ord64, i64/step64 and boolean/flag casts, the implicit label → text cast, the boolean → decimal
-// and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`,
+// registerLayouts adds the seventeen types, their functions, json_size, jsonb_count, path_size,
+// lower(icase), mod(ord64, ord64), twice(text), widest and rung, the i64/ord64, i64/step64 and
+// boolean/flag casts, the implicit label → text cast, the wide chain's kernel casts, `ord64 + i64`,
+// `ord64 <-> ord64`, `ord64 ^ ord64`,
 // `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six lane-kernel functions, the six
 // aggregates, the seven context functions, the twelve engine-kernel functions with their four
 // operators, the thirteen generic-signature functions (signatureFunctions), the nine call-notation
@@ -1235,6 +1238,21 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
     output: ordOutput,
     typmod: { in: scaledTypmodIn, out: parenTypmodOut, apply: scaledApply, classOf: scaledClass },
   });
+  // wide16, wide32 and wide64 are a widening chain of the integer classes, joined by implicit kernel
+  // casts with graded coercion costs (below).
+  for (const [name, cls] of [
+    ["wide16", "int16"],
+    ["wide32", "int32"],
+    ["wide64", "int64"],
+  ] as const) {
+    b.registerType({
+      name,
+      componentId: LAYOUTS_COMPONENT_ID,
+      class: cls,
+      input: ordInput,
+      output: ordOutput,
+    });
+  }
   for (const f of functions()) {
     b.registerFunction({
       name: f.name,
@@ -1275,13 +1293,28 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   b.registerCast({ source: "step64", target: "i64", function: "step_value", context: "explicit" });
   b.registerCast({ source: "bool", target: "flag", function: "flag", context: "assignment" });
   b.registerCast({ source: "flag", target: "bool", function: "flag_value", context: "explicit" });
+  // The wide chain: implicit casts computed directly by the integer conversion kernels, graded by
+  // their coercion costs as jed's integer widenings are (1 a step, 2 two steps), and a narrowing
+  // assignment cast back (builtin-registration.md §3.5 items 2–3).
+  for (const c of [
+    { source: "wide16", target: "wide32", kernel: "int16_to_int32", cost: 1 },
+    { source: "wide32", target: "wide64", kernel: "int32_to_int64", cost: 1 },
+    { source: "wide16", target: "wide64", kernel: "int16_to_int64", cost: 2 },
+  ]) {
+    b.registerCast({
+      source: c.source,
+      target: c.target,
+      engineKernel: c.kernel,
+      context: "implicit",
+      cost: c.cost,
+    });
+  }
   b.registerCast({
-    source: "bool",
-    target: "decimal",
-    function: "bool_to_decimal",
-    context: "explicit",
+    source: "wide64",
+    target: "wide16",
+    engineKernel: "int64_to_int16",
+    context: "assignment",
   });
-  b.registerCast({ source: "i16", target: "bool", function: "i16_to_bool", context: "assignment" });
   for (const f of laneFunctions()) {
     b.registerFunction({
       name: f.name,

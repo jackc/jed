@@ -176,9 +176,17 @@ impl RExpr {
                 typmod,
                 varchar_len,
                 temporal,
+                kreg,
                 ..
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
+                if let Some(k) = kreg {
+                    // An integer conversion kernel (engine_kernel.rs): the lane value, converted.
+                    return match inner.eval(row, env, m)? {
+                        Value::Null => Ok(Value::Null),
+                        v => eval_kernel_int_convert(k, &v, *target),
+                    };
+                }
                 // A bpchar source (spec/design/bpchar.md §6): to text / varchar it strips its
                 // trailing spaces; to bpchar it keeps its value (the length coercion below); to any
                 // other type it is read as its PADDED string, PostgreSQL's I/O cast.

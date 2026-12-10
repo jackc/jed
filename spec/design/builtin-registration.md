@@ -9,8 +9,7 @@
 > SETOF` / `RETURNS TABLE` definitions, format v79; host window functions and `WINDOW`
 > definitions, format v80) and item 4 (ordered-set and hypothetical-set aggregates and
 > ordered-set `CREATE AGGREGATE`, format v81) are built (2026-12-09); step 5a (§3.5 items 2–5 and D9's one
-> resolution algorithm, no format change) is built in the Go core (2026-12-09), Rust and
-> TypeScript following.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> resolution algorithm, no format change) is built (2026-12-09).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -611,7 +610,7 @@ so.
    widening chain ties (`42725`). An implicit cast declares its coercion cost (default 10), and
    compare.toml's value `[[arg_coercion]]` rows become the costs of casts.toml's implicit casts.
    The literal-adaptation rows (an integer literal to `i32`) stay engine rules of the role types
-   (D6). M. *Built 2026-12-09 (step 5a, Go; Rust and TypeScript following)*: casts.toml's implicit
+   (D6). M. *Built 2026-12-09 (step 5a)*: casts.toml's implicit
    rows carry `coercion_cost` (the value rows, `text → bpchar` at 3 joining them), compare.toml
    keeps the literal rows, and `spec/functions/arg_coercions.rb` concatenates the two for codegen.
    `RegisterCast` takes a `HostCast` whose `WithCost` declares an implicit cast's cost (default 10,
@@ -1318,7 +1317,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      `types/host_signature_builtin.test`, capability `host.generic_signatures`); the composite,
      enum and domain fixed slots wait on §8 item 6. No built-in resolver migrates.
    - **3b** (§3.1 items 4–5): named parameters, defaults, `VARIADIC`, and adapting a bare literal
-     into a non-scalar slot. *Built 2026-12-09* in the Go core (corpus
+     into a non-scalar slot. *Built 2026-12-09* (corpus
      `types/host_call_notation_jed.test`, capability `host.call_notation`); `VARIADIC "any"` moved to
      3c with the typed kernels it needs. No built-in resolver migrates.
    - **3c** (§3.2 items 3–4): typed kernels and prepare hooks, and `VARIADIC "any"` (§3.1 item 4),
@@ -1354,7 +1353,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    compare.toml's `[[promotion]]`, `[[comparable]]` and value `[[arg_coercion]]` rows derived and the
    pairwise verify.rb cross-check proving the corpus unchanged (D8, D9). functions.md §9.1,
    arg-coercion.md and host-types.md §2.4 and §6.2 change with it.
-   **5a built in Go** (2026-12-09; Rust and TypeScript following; no format change): the role
+   **5a built** (2026-12-09; no format change): the role
    list and `role` field in scalars.toml (D6; `f32` included), `f64` and `timestamptz` not
    preferred; coercion costs on casts.toml's implicit casts; compare.toml's `[[promotion]]` and
    `[[comparable]]` rows cross-checked as derived (verify.rb check 24: per ordered type pair, the

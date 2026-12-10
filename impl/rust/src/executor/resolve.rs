@@ -2718,6 +2718,7 @@ pub(crate) fn promote_bpchar_text(
         varchar_len: None,
         trap: cast_trap_class(&ResolvedType::Bpchar, ScalarType::Text, None),
         temporal: None,
+        kreg: None,
     };
     match (lt, rt) {
         (ResolvedType::Bpchar, ResolvedType::Text) => (to_text(rl), rr),
@@ -2736,6 +2737,7 @@ pub(crate) fn bpchar_to_text(e: RExpr) -> RExpr {
         varchar_len: None,
         trap: cast_trap_class(&ResolvedType::Bpchar, ScalarType::Text, None),
         temporal: None,
+        kreg: None,
     }
 }
 
@@ -2764,6 +2766,7 @@ pub(crate) fn match_subject((e, t): (RExpr, ResolvedType)) -> (RExpr, ResolvedTy
         varchar_len: None,
         trap: TrapClass::NoneLossy,
         temporal: None,
+        kreg: None,
     };
     (node, ResolvedType::Text)
 }
@@ -2789,6 +2792,7 @@ pub(crate) fn widen_float_to_f64(node: RExpr, ty: &ResolvedType) -> RExpr {
             varchar_len: None,
             trap: TrapClass::May,
             temporal: None,
+            kreg: None,
         }
     } else {
         node

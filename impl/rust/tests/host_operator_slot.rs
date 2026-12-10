@@ -8,8 +8,8 @@
 
 use jed::value::Value;
 use jed::{
-    CastContext, Database, EngineError, Environment, HostFunction, HostIntClass, HostType,
-    MemoryOptions, Outcome, SessionOptions, SqlState, Volatility,
+    CastContext, Database, EngineError, Environment, HostCast, HostFunction, HostIntClass,
+    HostType, MemoryOptions, Outcome, SessionOptions, SqlState, Volatility,
 };
 
 /// Three int64-class host types: amt with an implicit cast to i64, dual with implicit casts to i64
@@ -67,7 +67,7 @@ fn operator_slot_env() -> Environment {
     }
     for (func, src, dst) in casts {
         b = b
-            .register_cast(src, dst, func, CastContext::Implicit)
+            .register_cast(HostCast::new(src, dst, func, CastContext::Implicit))
             .unwrap_or_else(|e| panic!("register cast: {}", e.message));
     }
     b.build()

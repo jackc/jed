@@ -686,54 +686,35 @@ pub(crate) fn select_unknown_overload(
     pick_by_unknown_positions(name, candidates, &unknown).map(Some)
 }
 
-/// Step 3 of the unknown-argument rule (functions.md §9.1), over two or more candidate rows: at
-/// each unknown position pick `text` if any candidate accepts it, else the one family every
-/// candidate agrees on (a disagreement without `text` is ambiguous), then keep the candidates that
-/// accept every picked family. Exactly one must remain; anything else is 42725. The argument-coercion
-/// pass applies it to its tied built-in candidates too (arg-coercion.md §4).
+/// Step 3 of the unknown-argument rule (functions.md §9.1), over two or more candidate rows: D9's
+/// one rule (builtin-registration.md), PostgreSQL's `func_select_candidate` unknown-position
+/// narrowing over each row's slot categories ([`family_category`]), the rule host candidates take
+/// too ([`pick_category_candidate`]). Exactly one must remain; anything else is 42725. The
+/// argument-coercion pass applies it to its tied built-in candidates too (arg-coercion.md §4).
 pub(crate) fn pick_by_unknown_positions(
     name: &str,
     candidates: Vec<&'static OperatorDesc>,
     unknown: &[bool],
 ) -> Result<&'static OperatorDesc> {
-    let slots: Vec<&[&str]> = candidates.iter().map(|o| o.arg_families).collect();
-    match pick_unknown_candidate(&slots, unknown, "text") {
+    let pairs: Vec<Vec<(u8, bool)>> = candidates
+        .iter()
+        .map(|o| {
+            o.arg_families
+                .iter()
+                .enumerate()
+                .map(|(j, fam)| {
+                    if unknown[j] {
+                        family_category(fam)
+                    } else {
+                        (0, false)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    match pick_category_candidate(&pairs, unknown) {
         Some(i) => Ok(candidates[i]),
         None => Err(ambiguous_func_overload(name)),
-    }
-}
-
-/// The rule of [`pick_by_unknown_positions`] over each candidate's slots — catalog families, or a
-/// host function's declared types, where `text` is the string slot. The index of the one candidate
-/// it selects, or `None` when the call is ambiguous (42725).
-pub(crate) fn pick_unknown_candidate<T: Copy + PartialEq>(
-    candidates: &[&[T]],
-    unknown: &[bool],
-    text: T,
-) -> Option<usize> {
-    let mut picked: Vec<Option<T>> = vec![None; unknown.len()];
-    for i in 0..unknown.len() {
-        if !unknown[i] {
-            continue;
-        }
-        let first = candidates[0][i];
-        picked[i] = if candidates.iter().any(|c| c[i] == text) {
-            Some(text)
-        } else if candidates.iter().all(|c| c[i] == first) {
-            Some(first)
-        } else {
-            return None;
-        };
-    }
-    let mut kept = (0..candidates.len()).filter(|&k| {
-        picked
-            .iter()
-            .enumerate()
-            .all(|(i, p)| p.is_none_or(|f| candidates[k][i] == f))
-    });
-    match (kept.next(), kept.next()) {
-        (Some(k), None) => Some(k),
-        _ => None,
     }
 }
 
@@ -1169,6 +1150,7 @@ pub(crate) fn coerce_compatible_arg(
             varchar_len: None,
             trap: TrapClass::May,
             temporal: None,
+            kreg: None,
         }
     } else {
         RExpr::ArrayCast {

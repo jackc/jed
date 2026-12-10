@@ -449,6 +449,10 @@ pub struct HostFunction {
     /// registration: its calls bind to the built-in node that runs it (executor/engine_kernel.rs),
     /// never to a callback path. `None` for a callback.
     pub(crate) ekernel: Option<&'static crate::kernels_gen::EngineKernelRow>,
+    /// The unnamed entry backing a cast computed directly by an engine kernel
+    /// ([`HostCast::engine_kernel`](crate::HostCast::engine_kernel)): no SQL call reaches it, and a
+    /// persisted expression records no dependency on it.
+    pub(crate) cast_kernel: bool,
     /// Which facts a builder setter declared (`engine_kernel::DECL_*`), so a function naming an
     /// engine kernel takes the kernel's value for the rest.
     pub(crate) declared: u8,
@@ -686,7 +690,7 @@ impl HostFunction {
     /// kernel's contract, the argument count differs from the kernel's, or the function declares a
     /// cost ([`cost`](Self::cost), [`size_cost`](Self::size_cost)) — the
     /// kernel charges its own. An unknown kernel name fails with `42883`. A function naming a kernel
-    /// cannot back a registered cast (`0A000`).
+    /// may back a registered cast: its per-value calls run the kernel's node.
     pub fn engine_kernel<A: Into<DeclaredType>>(
         name: impl Into<String>,
         arg_types: Vec<A>,
@@ -741,6 +745,7 @@ impl HostFunction {
             kernel,
             lane: None,
             ekernel: None,
+            cast_kernel: false,
             declared: 0,
             generic: None,
             param_names: None,
@@ -2069,6 +2074,50 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
     }
 }
 
+/// The engine kernel named `name` backing a cast from `src` to `dst` (`HostCast::engine_kernel`):
+/// `42883` for an unknown kernel, `22023` when its contract does not admit the types.
+fn kernel_cast_row(
+    name: &str,
+    src: &SigType,
+    dst: &SigType,
+) -> Result<&'static crate::kernels_gen::EngineKernelRow> {
+    let Some(k) = crate::engine_kernel::engine_kernel_named(name) else {
+        return Err(EngineError::new(
+            SqlState::UndefinedFunction,
+            format!("engine kernel \"{name}\" does not exist"),
+        ));
+    };
+    let fail = |detail: String| {
+        EngineError::new(
+            SqlState::InvalidParameterValue,
+            format!(
+                "cast from type {} to type {}: engine kernel {} {detail}",
+                src.canonical_name(),
+                dst.canonical_name(),
+                k.name
+            ),
+        )
+    };
+    if k.args.len() != 1 {
+        return Err(fail(format!("takes {} arguments, not 1", k.args.len())));
+    }
+    if !crate::engine_kernel::admits(&k.args[0], src) {
+        return Err(fail(format!(
+            "does not accept {} (it takes {})",
+            src.canonical_name(),
+            crate::engine_kernel::describe(&k.args[0])
+        )));
+    }
+    if !crate::engine_kernel::admits(&k.result, dst) {
+        return Err(fail(format!(
+            "does not return {} (it returns {})",
+            dst.canonical_name(),
+            crate::engine_kernel::describe(&k.result)
+        )));
+    }
+    Ok(k)
+}
+
 /// The `22000` of a kernel result not matching the function's declared result type.
 fn result_type_error(hf: &HostFunction) -> EngineError {
     EngineError::new(
@@ -2084,67 +2133,94 @@ fn result_type_error(hf: &HostFunction) -> EngineError {
 }
 
 impl ExtensionRegistry {
-    /// Register a cast (spec/design/host-types.md §5.2). A cast between two built-in types is
-    /// accepted for a pair with no cast, in the explicit and assignment contexts (layout-classes.md
-    /// §13.9 item 4). The checks run in this order: `42704` for an unknown type, `42P17` when the
-    /// types are the same, `42883` when no function of exactly that signature is registered, `0A000`
-    /// when the function names an engine kernel, `42710` when the pair already has a cast (preloaded
-    /// or registered), and `0A000` for an implicit cast between two built-in types.
-    pub(crate) fn register_cast(
-        &mut self,
-        source: &str,
-        target: &str,
-        function: &str,
-        context: crate::host_type::CastContext,
-    ) -> Result<()> {
-        let src = self.hosts.sig_type(source)?;
-        let dst = self.hosts.sig_type(target)?;
+    /// Register cast `c` (spec/design/host-types.md §5.2). A cast is registered by the component
+    /// owning its source or its target type (builtin-registration.md D1): one of them must be a host
+    /// type this registry registered, so a cast between two built-in types is refused. The checks run
+    /// in this order: `42704` for an unknown type, `42501` when neither type is a registered host
+    /// type, `42P17` when the types are the same, `22023` for a coercion cost declared on a cast that
+    /// is not implicit or one below 1, `42883` when no function of exactly that signature (or no such
+    /// engine kernel) exists, `22023` when the kernel's contract does not admit the types, `0A000`
+    /// when the function has a prepare hook, and `42710` when the pair already has a registered cast.
+    pub(crate) fn register_cast(&mut self, c: crate::host_type::HostCast) -> Result<()> {
+        let src = self.hosts.sig_type(&c.source)?;
+        let dst = self.hosts.sig_type(&c.target)?;
+        if !self.owns_sig(&src) && !self.owns_sig(&dst) {
+            // PostgreSQL's CREATE CAST check: "must be owner of type %s or type %s".
+            return Err(EngineError::new(
+                SqlState::InsufficientPrivilege,
+                format!(
+                    "must be owner of type {} or type {}",
+                    src.canonical_name(),
+                    dst.canonical_name()
+                ),
+            ));
+        }
         if src == dst {
             return Err(EngineError::new(
                 SqlState::InvalidObjectDefinition,
                 "source data type and target data type are the same",
             ));
         }
-        // A cast binds a concrete function only (extensibility.md §4.2.6).
-        let Some(func) = self.functions.iter().position(|f| {
-            f.name == function
-                && f.scalar()
-                && f.generic.is_none()
-                && f.signature_matches(std::slice::from_ref(&src))
-                && f.result == dst
-        }) else {
+        if c.cost_set && c.context != crate::host_type::CastContext::Implicit {
             return Err(EngineError::new(
-                SqlState::UndefinedFunction,
+                SqlState::InvalidParameterValue,
                 format!(
-                    "function {function}({}) returning {} does not exist",
+                    "cast from type {} to type {}: only an implicit cast declares a coercion cost",
                     src.canonical_name(),
                     dst.canonical_name()
                 ),
             ));
+        }
+        if c.cost < 1 {
+            return Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                format!(
+                    "cast from type {} to type {}: coercion cost {} must be positive",
+                    src.canonical_name(),
+                    dst.canonical_name(),
+                    c.cost
+                ),
+            ));
+        }
+        let kernel = if c.kernel.is_empty() {
+            None
+        } else {
+            Some(kernel_cast_row(&c.kernel, &src, &dst)?)
         };
-        if self.functions[func].ekernel.is_some() {
-            // A cast's value loops call its function per value; a kernel-named cast is
-            // builtin-registration.md §3.5 item 3's, not built.
-            return Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                format!(
-                    "function {function} names an engine kernel, which cannot back a registered cast yet"
-                ),
-            ));
+        let mut func = None;
+        if kernel.is_none() {
+            // A cast binds a concrete function only (extensibility.md §4.2.6).
+            let Some(id) = self.functions.iter().position(|f| {
+                f.name == c.function
+                    && f.scalar()
+                    && f.generic.is_none()
+                    && f.signature_matches(std::slice::from_ref(&src))
+                    && f.result == dst
+            }) else {
+                return Err(EngineError::new(
+                    SqlState::UndefinedFunction,
+                    format!(
+                        "function {}({}) returning {} does not exist",
+                        c.function,
+                        src.canonical_name(),
+                        dst.canonical_name()
+                    ),
+                ));
+            };
+            if self.functions[id].prepare.is_some() {
+                // A cast is applied where no call is resolved as a call (extensibility.md §4.2.8):
+                // its prepare hook would have nowhere to run.
+                return Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    format!(
+                        "function {} has a prepare hook, which cannot back a registered cast",
+                        c.function
+                    ),
+                ));
+            }
+            func = Some(id);
         }
-        if self.functions[func].prepare.is_some() {
-            // A cast is applied where no call is resolved as a call (extensibility.md §4.2.8): its
-            // prepare hook would have nowhere to run.
-            return Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                format!(
-                    "function {function} has a prepare hook, which cannot back a registered cast"
-                ),
-            ));
-        }
-        if crate::cast_registry::has_preloaded_cast(&src, &dst)
-            || self.hosts.cast(&src, &dst).is_some()
-        {
+        if self.hosts.cast(&src, &dst).is_some() {
             return Err(EngineError::new(
                 SqlState::DuplicateObject,
                 format!(
@@ -2154,24 +2230,63 @@ impl ExtensionRegistry {
                 ),
             ));
         }
-        if context == crate::host_type::CastContext::Implicit
-            && crate::cast_registry::is_builtin_cast_sig(&src)
-            && crate::cast_registry::is_builtin_cast_sig(&dst)
-        {
-            return Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                "an implicit cast between two built-in types is not supported",
-            ));
-        }
+        let func = match (func, kernel) {
+            (Some(id), _) => id,
+            (None, Some(k)) => self.add_kernel_cast_function(k, &src, &dst),
+            (None, None) => unreachable!("a cast names a function or a kernel"),
+        };
         self.hosts.add_cast(crate::host_type::HostCastEntry {
             source: src,
             target: dst,
             func,
-            context,
+            context: c.context,
+            cost: u32::try_from(c.cost).unwrap_or(u32::MAX),
             src_rt: None,
             dst_rt: None,
         });
         Ok(())
+    }
+
+    /// Whether `t` is a host type this registry registered: the types a cast registered on it may
+    /// convert from or to (builtin-registration.md D1's ownership; a builder's registrations are one
+    /// component's until component tiers are built).
+    fn owns_sig(&self, t: &SigType) -> bool {
+        match t {
+            SigType::Host(h) => self.hosts.host_type(&h.name).is_some(),
+            SigType::Scalar(_) => false,
+        }
+    }
+
+    /// Append the function entry backing a cast computed directly by engine kernel `k` from `src`
+    /// to `dst` and return its id: an unnamed entry naming the kernel, which no SQL call reaches (no
+    /// identifier is empty) and on which a persisted expression records no dependency (a kernel's
+    /// behavior is public API, kernels.toml).
+    fn add_kernel_cast_function(
+        &mut self,
+        k: &'static crate::kernels_gen::EngineKernelRow,
+        src: &SigType,
+        dst: &SigType,
+    ) -> usize {
+        let mut f = HostFunction::with_kernel(
+            "",
+            Vec::<DeclaredType>::new(),
+            DeclaredType::Scalar(ScalarType::Text),
+            Kernel::Engine(k.name.to_string()),
+        );
+        f.arg_types = vec![src.clone()];
+        f.result = dst.clone();
+        f.cast_kernel = true;
+        f.volatility = crate::engine_kernel::kernel_volatility(k);
+        f.traps = k.traps;
+        f.preserves_equality = k.preserves_equality;
+        f.keeps_inputs = k.keeps_inputs;
+        f.strict = k.strict;
+        f.cost = k.cost;
+        f.ekernel = Some(k);
+        self.result_entries.push(self.result_entry(&f.result));
+        self.functions.push(std::sync::Arc::new(f));
+        self.file_base = self.functions.len();
+        self.functions.len() - 1
     }
 
     /// Register a host operator (spec/design/extensibility.md §4.2.2) with its declared planner

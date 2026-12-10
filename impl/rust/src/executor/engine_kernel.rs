@@ -44,6 +44,9 @@ enum Binder {
     Scalar(ScalarFunc, Option<ScalarType>),
     /// `upper` (`true`) or `lower`.
     Casing(bool),
+    /// An integer conversion (`int16_to_int32` …): a cast node at the target class's carrier, whose
+    /// kernel binding makes it a lane-value conversion ([`eval_kernel_int_convert`]).
+    IntConvert,
 }
 
 /// Every kernel of kernels.toml, bound by name. A test checks the two agree.
@@ -55,6 +58,8 @@ const ENGINE_KERNEL_BINDERS: &[(&str, Binder)] = &[
     ("int16_mod", Binder::Arith(ArithOp::Mod)),
     ("int16_neg", Binder::Neg),
     ("int16_abs", Binder::Scalar(ScalarFunc::Abs, None)),
+    ("int16_to_int32", Binder::IntConvert),
+    ("int16_to_int64", Binder::IntConvert),
     ("int32_add", Binder::Arith(ArithOp::Add)),
     ("int32_sub", Binder::Arith(ArithOp::Sub)),
     ("int32_mul", Binder::Arith(ArithOp::Mul)),
@@ -62,6 +67,8 @@ const ENGINE_KERNEL_BINDERS: &[(&str, Binder)] = &[
     ("int32_mod", Binder::Arith(ArithOp::Mod)),
     ("int32_neg", Binder::Neg),
     ("int32_abs", Binder::Scalar(ScalarFunc::Abs, None)),
+    ("int32_to_int16", Binder::IntConvert),
+    ("int32_to_int64", Binder::IntConvert),
     ("int64_add", Binder::Arith(ArithOp::Add)),
     ("int64_sub", Binder::Arith(ArithOp::Sub)),
     ("int64_mul", Binder::Arith(ArithOp::Mul)),
@@ -69,6 +76,8 @@ const ENGINE_KERNEL_BINDERS: &[(&str, Binder)] = &[
     ("int64_mod", Binder::Arith(ArithOp::Mod)),
     ("int64_neg", Binder::Neg),
     ("int64_abs", Binder::Scalar(ScalarFunc::Abs, None)),
+    ("int64_to_int16", Binder::IntConvert),
+    ("int64_to_int32", Binder::IntConvert),
     ("text_lower", Binder::Casing(false)),
     ("text_upper", Binder::Casing(true)),
     (
@@ -127,6 +136,15 @@ fn bind(binder: Binder, args: Vec<RExpr>, carrier: ScalarType, kreg: Box<KernelB
             result: result.unwrap_or(carrier),
             immutable: true,
             volatile: false,
+            kreg: Some(kreg),
+        },
+        Binder::IntConvert => RExpr::Cast {
+            inner: next(),
+            target: carrier,
+            typmod: None,
+            varchar_len: None,
+            trap: TrapClass::May,
+            temporal: None,
             kreg: Some(kreg),
         },
     }
@@ -209,6 +227,24 @@ impl KernelBinding {
     }
 }
 
+/// An integer conversion kernel's evaluation (`int16_to_int32` …, an `RExpr::Cast` bound from a
+/// registration) over a non-NULL value: the source's lane value, checked against the target class's
+/// carrier `result` (22003, the host result type's own error over one), bound to the declared
+/// result.
+#[inline(never)]
+pub(crate) fn eval_kernel_int_convert(
+    k: &KernelBinding,
+    v: &Value,
+    result: ScalarType,
+) -> Result<Value> {
+    let n = kernel_int_arg(v).expect("an integer conversion kernel's operand");
+    k.finish_int(
+        Some(n)
+            .filter(|x| result.in_range(*x))
+            .ok_or_else(|| overflow(result)),
+    )
+}
+
 /// `-v` for an integer kernel (`int*_neg`): computed and range-checked at the class carrier
 /// `result`, exactly as `RExpr::Neg` over an integer, then bound to the declared result type.
 #[inline(never)]
@@ -282,7 +318,8 @@ impl RExpr {
             RExpr::Arith { kreg, .. }
             | RExpr::Neg { kreg, .. }
             | RExpr::ScalarFunc { kreg, .. }
-            | RExpr::Casing { kreg, .. } => kreg.as_deref(),
+            | RExpr::Casing { kreg, .. }
+            | RExpr::Cast { kreg, .. } => kreg.as_deref(),
             _ => None,
         }
     }
@@ -305,6 +342,7 @@ pub(crate) fn kernel_args(e: &RExpr) -> Vec<&RExpr> {
         RExpr::Arith { lhs, rhs, .. } => vec![lhs, rhs],
         RExpr::Neg { operand, .. } => vec![operand],
         RExpr::Casing { arg, .. } => vec![arg],
+        RExpr::Cast { inner, .. } => vec![inner],
         RExpr::ScalarFunc { args, .. } => args.iter().collect(),
         _ => Vec::new(),
     }
@@ -381,6 +419,13 @@ pub(crate) fn engine_kernel_values(
                 Value::Text(s) => Ok(Value::Text(crate::collation::fold_case(s, upper, prop))),
                 _ => unreachable!("a casing kernel takes text"),
             }
+        }
+        Binder::IntConvert => {
+            m.charge(COSTS.operator_eval);
+            if any_null {
+                return Ok(Value::Null);
+            }
+            eval_kernel_int_convert(&kb, &vals[0], carrier)
         }
         Binder::Scalar(func, result) => {
             m.charge(COSTS.operator_eval);

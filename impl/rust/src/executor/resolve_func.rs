@@ -1585,7 +1585,10 @@ pub(crate) fn pick_host_unknown_candidate(
 
 /// `func_select_candidate`'s unknown-position narrowing over each candidate's slot (category,
 /// preferred) pairs ([`pick_host_unknown_candidate`]): the index of the one candidate left.
-fn pick_category_candidate(candidates: &[Vec<(u8, bool)>], unknown: &[bool]) -> Option<usize> {
+pub(crate) fn pick_category_candidate(
+    candidates: &[Vec<(u8, bool)>],
+    unknown: &[bool],
+) -> Option<usize> {
     let mut category = vec![0u8; unknown.len()];
     let mut preferred = vec![false; unknown.len()];
     for i in 0..unknown.len() {
@@ -1636,7 +1639,7 @@ pub(crate) fn builtin_operator_slots(symbol: &str) -> Vec<Vec<(u8, bool)>> {
 
 /// A catalog family's (category, preferred) pair: a polymorphic family is a pseudo-type
 /// (PostgreSQL's category `P`), any other family its default member type's pair.
-fn family_category(fam: &str) -> (u8, bool) {
+pub(crate) fn family_category(fam: &str) -> (u8, bool) {
     if fam.starts_with("any") {
         return (b'P', false);
     }
@@ -1733,14 +1736,14 @@ pub(crate) struct CoercedCandidate {
 /// Score a built-in row against the call (arg-coercion.md §4): a family slot costs 0 for any member
 /// type, `any`, or an unknown-typed argument, else the cheapest row into one of its member types. A
 /// host-registered argument fits a slot through the one registered implicit cast into a member type,
-/// at [`HOST_CAST_COST`] (host-types.md §5.2). `None` when some position is not admitted.
+/// at the cast's coercion cost (host-types.md §5.2). `None` when some position is not admitted.
 fn score_builtin(
     registry: &crate::extension::ExtensionRegistry,
     desc: &'static OperatorDesc,
     srcs: &[ArgSource],
     tys: &[ResolvedType],
 ) -> Option<CoercedCandidate> {
-    let mut score = 0;
+    let mut score: u32 = 0;
     let mut targets = Vec::with_capacity(srcs.len());
     let mut casts = Vec::new();
     for (i, slot) in desc.arg_families.iter().enumerate() {
@@ -1755,7 +1758,7 @@ fn score_builtin(
             if casts.is_empty() {
                 casts = vec![None; srcs.len()];
             }
-            score += HOST_CAST_COST;
+            score = score.saturating_add(hc.cost);
             casts[i] = Some(hc.clone());
             targets.push(None);
             continue;
@@ -1777,10 +1780,6 @@ fn score_builtin(
     })
 }
 
-/// The cost of one registered implicit host cast in matching (host-types.md §6.2): above every
-/// built-in band, so a built-in conversion is always preferred.
-pub(crate) const HOST_CAST_COST: u32 = 10;
-
 impl ArgSource {
     /// A typed source's signature type; `None` for an unknown or container argument. A literal is
     /// its default type.
@@ -1797,7 +1796,8 @@ impl ArgSource {
 
 /// Score a host function against the call: a host slot names one type, which only that type, or
 /// an unknown-typed argument (functions.md §9.1), matches at 0; a registered implicit cast into it
-/// costs [`HOST_CAST_COST`].
+/// costs the cast's coercion cost ([`HostCast::cost`](crate::HostCast::cost), builtin-registration.md
+/// D9).
 fn score_host(
     registry: &crate::extension::ExtensionRegistry,
     id: usize,
@@ -1805,7 +1805,7 @@ fn score_host(
     srcs: &[ArgSource],
     tys: &[ResolvedType],
 ) -> Option<CoercedCandidate> {
-    let mut score = 0;
+    let mut score: u32 = 0;
     let mut targets = Vec::with_capacity(srcs.len());
     let mut casts = Vec::with_capacity(srcs.len());
     for (i, (src, slot)) in srcs.iter().zip(arg_types).enumerate() {
@@ -1827,7 +1827,7 @@ fn score_host(
                 &sig_resolved(registry, slot),
                 crate::host_type::CastContext::Implicit,
             )?;
-            score += HOST_CAST_COST;
+            score = score.saturating_add(hc.cost);
             *casts.last_mut().expect("pushed") = Some(hc.clone());
             targets.push(None);
             continue;
@@ -1836,7 +1836,7 @@ fn score_host(
             let hc = own
                 .as_ref()
                 .and_then(|o| registry.hosts.implicit_cast(o, slot))?;
-            score += HOST_CAST_COST;
+            score = score.saturating_add(hc.cost);
             *casts.last_mut().expect("pushed") = Some(hc.clone());
             targets.push(None);
             continue;
@@ -8019,6 +8019,7 @@ fn resolve_node(
                             varchar_len: None,
                             trap: TrapClass::May,
                             temporal: Some(t),
+                            kreg: None,
                         },
                         None => node,
                     };
@@ -8131,6 +8132,7 @@ fn resolve_node(
                                     varchar_len: None,
                                     trap: TrapClass::May,
                                     temporal: None,
+                                    kreg: None,
                                 },
                                 to_rt,
                             )),
@@ -8201,6 +8203,7 @@ fn resolve_node(
                                     varchar_len: None,
                                     trap: TrapClass::May,
                                     temporal: None,
+                                    kreg: None,
                                 },
                                 ResolvedType::bytea(),
                             )),
@@ -8214,6 +8217,7 @@ fn resolve_node(
                                     varchar_len: None,
                                     trap: TrapClass::May,
                                     temporal: None,
+                                    kreg: None,
                                 },
                                 ResolvedType::bytea(),
                             )),
@@ -8251,6 +8255,7 @@ fn resolve_node(
                                     varchar_len: None,
                                     trap: TrapClass::May,
                                     temporal: None,
+                                    kreg: None,
                                 },
                                 ResolvedType::JsonPath,
                             )),
@@ -8339,6 +8344,7 @@ fn resolve_node(
                                         varchar_len: None,
                                         trap: TrapClass::May,
                                         temporal: tm.temporal,
+                                        kreg: None,
                                     },
                                     ResolvedType::Interval,
                                 ))
@@ -8396,6 +8402,7 @@ fn resolve_node(
                                     typmod,
                                     varchar_len: None,
                                     temporal: None,
+                                    kreg: None,
                                 },
                                 ResolvedType::Bool,
                             )),
@@ -8418,6 +8425,7 @@ fn resolve_node(
                                     typmod,
                                     varchar_len: None,
                                     temporal: None,
+                                    kreg: None,
                                 },
                                 ResolvedType::Int(ScalarType::Int32),
                             ));
@@ -8541,6 +8549,7 @@ fn resolve_node(
                             typmod,
                             varchar_len: None,
                             temporal: None,
+                            kreg: None,
                         },
                         result_ty,
                     ))
@@ -10154,6 +10163,7 @@ pub(crate) fn cast_to_text(
         varchar_len,
         trap,
         temporal: None,
+        kreg: None,
     };
     match ity {
         // A NULL adapts (NULL → NULL, no truncation needed).
@@ -10257,6 +10267,7 @@ pub(crate) fn cast_to_bpchar(
         varchar_len: len,
         trap: cast_trap_class(from, ScalarType::Bpchar, None),
         temporal: None,
+        kreg: None,
     };
     match ity {
         ResolvedType::Null => Ok(rinner),

@@ -60,6 +60,7 @@ import {
 } from "./host_signature.ts";
 import {
   builtinOperatorAccepts,
+  DEFAULT_COERCION_COST,
   type CastContext,
   type HostCastEntry,
   type HostOperatorEntry,
@@ -1013,11 +1014,10 @@ function bindAggregates(snap: Snapshot, env: Environment, reg: HostFunctions): H
   return aggs;
 }
 
-// castFunctionUsable is why function fn cannot back a cast, or "" (registerCast's rules): a cast's
-// value loops call it per value, so not an engine kernel; it is applied where no call is resolved, so
-// no prepare hook.
+// castFunctionUsable is why function fn cannot back a cast, or "" (registerCast's rules): a cast is
+// applied where no call is resolved, so no prepare hook. A function naming an engine kernel backs
+// one (builtin-registration.md §3.5 item 3): its per-value calls run the kernel's node.
 export function castFunctionUsable(fn: HostFuncEntry): string {
-  if (fn.ekernel !== null) return "it names an engine kernel, which cannot back a cast yet";
   if (fn.prepare !== null) return "it has a prepare hook, which cannot back a cast";
   return "";
 }
@@ -1036,6 +1036,11 @@ function bindCasts(
     const src = defTypeOf(snap, d.source);
     const dst = defTypeOf(snap, d.target);
     if (src === null || dst === null || src.b.domain !== "" || dst.b.domain !== "") continue;
+    if (builtinCastType(src) && builtinCastType(dst)) {
+      // A cast between two of jed's types, which CREATE CAST refuses (cast ownership, D1, 42501), in
+      // a file written before the rule: kept and never applied.
+      continue;
+    }
     const fn = defFunction(reg, d.func, [src]);
     if (fn === null || castFunctionUsable(reg.functionAt(fn)) !== "") continue;
     if (!resolvedTypeEqual(functionResult(snap, reg.functionAt(fn)), dst.b.rt)) continue;
@@ -1047,13 +1052,14 @@ function bindCasts(
         target: NO_SIG,
         fn,
         context: d.context,
+        cost: DEFAULT_COERCION_COST,
         srcRT: src.b.rt,
         dstRT: dst.b.rt,
       });
       continue;
     }
     if (reg.lookupCast(ssig, dsig) !== null) continue;
-    casts.push({ source: ssig, target: dsig, fn, context: d.context });
+    casts.push({ source: ssig, target: dsig, fn, context: d.context, cost: DEFAULT_COERCION_COST });
   }
   return { casts, catalogCasts: catalog };
 }
@@ -1202,7 +1208,7 @@ export function definitionsUsing(snap: Snapshot, f: FuncDef): DefSet {
 }
 
 // builtinCastType reports a type made only of built-in types (a built-in scalar, or an array or
-// range of one), between two of which an implicit cast is refused as registerCast refuses it.
+// range of one): jed owns it, so no database registers a cast between two of them (D1, 42501).
 export function builtinCastType(t: DefType): boolean {
   const sig = defTypeSig(t);
   if (sig !== null) return isBuiltinCastSig(sig);

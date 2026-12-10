@@ -45,10 +45,10 @@ const S2_AGG: AggDef = {
   combineFunc: "",
   ...PLAIN,
 };
-const JSON_CAST: CastDef = {
-  source: "json",
+const CENTS_CAST: CastDef = {
+  source: "cents",
   target: "i64",
-  func: "json_len",
+  func: "cent_val",
   context: "assignment",
 };
 
@@ -57,13 +57,13 @@ test("definition entry bodies", () => {
   const agg = bytes(
     "\x00\x02s2\x00\x01\x00\x03i64\x00\x04add8\x00\x03i64\x00\x04neg8\x01\x00\x00\x00\x0210",
   );
-  const cast = bytes("\x00\x04json\x00\x03i64\x00\x08json_len\x01");
+  const cast = bytes("\x00\x05cents\x00\x03i64\x00\x08cent_val\x01");
   assert.deepEqual(operEntryBody(HASH_OPER), oper);
   assert.deepEqual(aggEntryBody(S2_AGG), agg);
-  assert.deepEqual(castEntryBody(JSON_CAST), cast);
+  assert.deepEqual(castEntryBody(CENTS_CAST), cast);
   assert.deepEqual(decodeOperEntry("###(i64,i64)", oper), HASH_OPER);
   assert.deepEqual(decodeAggEntry("s2(i64)", agg), S2_AGG);
-  assert.deepEqual(decodeCastEntry("json,i64", cast), JSON_CAST);
+  assert.deepEqual(decodeCastEntry("cents,i64", cast), CENTS_CAST);
   // s0(*): no arguments; s3(i64): a moving implementation, a moving initial condition and a
   // combine function (format v78).
   const none = { msfunc: "", minvfunc: "", mstype: "", mfinalFunc: "", minitCond: null };

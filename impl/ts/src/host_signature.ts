@@ -19,7 +19,6 @@ import {
   cheapestCoercion,
   familyMatches,
   familyParamType,
-  HOST_CAST_COST,
   literalAdapts,
   noFuncOverload,
   type RExpr,
@@ -552,8 +551,8 @@ function literalFits(sl: HostSlot): boolean {
 // slotConversion prices a typed argument into a concrete, container or family slot: the cost, the
 // type it takes, the registered implicit host cast converting it (or null), whether it fills the slot
 // with its own type; null when nothing admits it. The costs are arg-coercion.md §3's, as for a
-// built-in family slot (a member type at 0) and a host exact slot (a registered implicit cast at
-// HOST_CAST_COST).
+// built-in family slot (a member type at 0) and a host exact slot (a registered implicit cast at its
+// coercion cost).
 function slotConversion(
   reg: HostFunctions | null,
   sl: HostSlot,
@@ -565,7 +564,7 @@ function slotConversion(
     if (h !== undefined && !h.preloaded()) {
       const hc = hostSlotCast(reg, h, sl.family);
       if (hc === null) return null;
-      return { cost: HOST_CAST_COST, target: sigResolved(hc.target), cast: hc, exact: false };
+      return { cost: hc.cost, target: sigResolved(hc.target), cast: hc, exact: false };
     }
     const c = cheapestCoercion(a.src, (to) => argFamily(resolvedTypeOf(to)) === sl.family);
     if (c === null) return null;
@@ -577,7 +576,7 @@ function slotConversion(
     // An array whose elements widen implicitly fills an array slot (PostgreSQL's implicit array
     // coercion over the element's implicit cast), at the element conversion's cost.
     const cc = reg?.catalogCast(a.ty, ct, "implicit") ?? null;
-    if (cc !== null) return { cost: HOST_CAST_COST, target: ct, cast: cc, exact: false };
+    if (cc !== null) return { cost: cc.cost, target: ct, cast: cc, exact: false };
     if (ct.kind === "array" && a.ty.kind === "array") {
       const st = resolvedToScalar(a.ty.elem);
       const to = resolvedToScalar(ct.elem);
@@ -597,14 +596,14 @@ function slotConversion(
     // (builtin-registration.md D12b).
     const to = sigResolved(sl.sig);
     const cc = reg?.catalogCast(a.ty, to, "implicit") ?? null;
-    if (cc !== null) return { cost: HOST_CAST_COST, target: to, cast: cc, exact: false };
+    if (cc !== null) return { cost: cc.cost, target: to, cast: cc, exact: false };
     return null;
   }
   if (sigIsHost(sl.sig) || (own !== null && sigIsHost(own))) {
     if (own === null || reg === null) return null;
     const hc = reg.implicitCast(own, sl.sig);
     if (hc === null) return null;
-    return { cost: HOST_CAST_COST, target: sigResolved(sl.sig), cast: hc, exact: false };
+    return { cost: hc.cost, target: sigResolved(sl.sig), cast: hc, exact: false };
   }
   const c = cheapestCoercion(a.src, (to) => to === sl.sig);
   if (c === null) return null;
@@ -766,8 +765,8 @@ function compatibleCommon(
 
 // compatibleCost is the cost of converting an argument of type from (an anycompatible argument, or an
 // anycompatiblearray argument's element type) to the common type to: 0 when equal, the arg-coercion
-// row's cost when one converts it (a literal by its literal rows), HOST_CAST_COST through a registered
-// implicit cast, and 0 for the remaining conversions the common-type rule admits (bpchar and text).
+// row's cost when one converts it (a literal by its literal rows), the cast's coercion cost through a
+// registered implicit cast, and 0 for the remaining conversions the common-type rule admits (bpchar and text).
 // null when nothing converts it.
 function compatibleCost(
   reg: HostFunctions | null,
@@ -777,7 +776,7 @@ function compatibleCost(
 ): number | null {
   if (resolvedTypeEqual(from, to)) return 0;
   if (isHostRegistered(from) || isHostRegistered(to)) {
-    return hostImplicitCast(reg, from, to) !== null ? HOST_CAST_COST : null;
+    return hostImplicitCast(reg, from, to)?.cost ?? null;
   }
   const st = resolvedToScalar(from);
   const tt = resolvedToScalar(to);

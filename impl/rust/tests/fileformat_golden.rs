@@ -62,24 +62,56 @@ fn refresh_page_crc_at(image: &mut [u8], page_start: usize, page_size: usize) {
 /// The environment every golden is built and read in: jed's pinned production `JUCD` bundle, so the
 /// `unicode`-collated goldens build (set_default_collation / COLLATE) and read back (the file's
 /// reference entry resolves its table from a loaded bundle — collation.md §4/§9, slice 3c); the
-/// pinned `JTZ` bundle for the timezone-dependent index golden; and the `geo_hash` host function for
-/// the host-function dependency goldens.
+/// pinned `JTZ` bundle for the timezone-dependent index golden; the `geo_hash` host function for
+/// the host-function dependency goldens; and the int64-class host type `cents` with the host function
+/// `cent_val(cents) → i64` backing `operator_table.jed`'s cast.
 pub(crate) fn golden_env() -> jed::Environment {
     static ENV: std::sync::OnceLock<jed::Environment> = std::sync::OnceLock::new();
-    ENV.get_or_init(|| {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../spec/collation/fixtures/unicode.jucd");
-        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        jed::Environment::builder()
-            .load_unicode_data(&bytes)
-            .expect("load unicode.jucd")
-            .load_time_zone_data(include_bytes!("../../../spec/tz/fixtures/tzdata.jtz"))
-            .expect("load tzdata.jtz")
-            .register_function(geo_hash_golden_function())
-            .expect("register geo_hash")
-            .build()
-    })
-    .clone()
+    ENV.get_or_init(|| golden_env_with(true)).clone()
+}
+
+/// `golden_env`, with the `cents` type but no `cent_val` when `cent_val` is unset.
+fn golden_env_with(cent_val: bool) -> jed::Environment {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../spec/collation/fixtures/unicode.jucd");
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let cents = jed::HostType::new_int(
+        "cents",
+        "jed.test/cents",
+        jed::HostIntClass::Int64,
+        |s: &str| {
+            s.parse::<i64>().map_err(|_| {
+                jed::EngineError::new(
+                    jed::SqlState::InvalidTextRepresentation,
+                    format!("invalid input syntax for type cents: \"{s}\""),
+                )
+            })
+        },
+        |v: i64| v.to_string(),
+    );
+    let mut b = jed::Environment::builder()
+        .load_unicode_data(&bytes)
+        .expect("load unicode.jucd")
+        .load_time_zone_data(include_bytes!("../../../spec/tz/fixtures/tzdata.jtz"))
+        .expect("load tzdata.jtz")
+        .register_function(geo_hash_golden_function())
+        .expect("register geo_hash")
+        .register_type(cents)
+        .expect("register cents");
+    if cent_val {
+        let f = jed::HostFunction::new(
+            "cent_val",
+            vec!["cents"],
+            "i64",
+            Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| {
+                Ok(Value::Int(args[0].as_host_int().unwrap_or_default()))
+            }),
+        )
+        .volatility(jed::Volatility::Immutable)
+        .component_id("jed.test/cent_val");
+        b = b.register_function(f).expect("register cent_val");
+    }
+    b.build()
 }
 
 fn run(db: &mut Session, sql: &str) {
@@ -2036,34 +2068,10 @@ fn function_entry_corruption_is_rejected() {
     );
 }
 
-/// `golden_env`'s bundles plus the host function `json_len(json) → i64` (its text's byte length)
-/// that backs `operator_table.jed`'s cast.
+/// The environment `operator_table.jed` is built and read in: `golden_env`, which registers the
+/// int64-class host type `cents` and the function `cent_val(cents) → i64` backing the file's cast.
 fn operator_golden_env() -> jed::Environment {
-    static ENV: std::sync::OnceLock<jed::Environment> = std::sync::OnceLock::new();
-    ENV.get_or_init(|| {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../spec/collation/fixtures/unicode.jucd");
-        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        let json_len = jed::HostFunction::new(
-            "json_len",
-            vec![ScalarType::Json],
-            ScalarType::Int64,
-            Box::new(|_ctx: &mut jed::HostContext<'_>, args: &[Value]| {
-                Ok(Value::Int(args[0].render().len() as i64))
-            }),
-        )
-        .volatility(jed::Volatility::Immutable)
-        .component_id("jed.test/json_len");
-        jed::Environment::builder()
-            .load_unicode_data(&bytes)
-            .expect("load unicode.jucd")
-            .load_time_zone_data(include_bytes!("../../../spec/tz/fixtures/tzdata.jtz"))
-            .expect("load tzdata.jtz")
-            .register_function(json_len)
-            .expect("register json_len")
-            .build()
-    })
-    .clone()
+    golden_env()
 }
 
 /// Operator, aggregate and cast definitions (format v77–v78, catalog groups 12–14,
@@ -2090,7 +2098,7 @@ fn operator_table_db() -> Session {
         "CREATE AGGREGATE s0(*) (SFUNC = neg8, STYPE = i64, INITCOND = '1')",
         "CREATE AGGREGATE s3(i64) (SFUNC = add8, STYPE = i64, COMBINEFUNC = add8, MSFUNC = add8, MINVFUNC = sub8, MSTYPE = i64, MFINALFUNC = neg8, MINITCOND = '0')",
         "CREATE AGGREGATE s4(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, INITCOND = '0', HYPOTHETICAL)",
-        "CREATE CAST (json AS i64) WITH FUNCTION json_len(json) AS ASSIGNMENT",
+        "CREATE CAST (cents AS i64) WITH FUNCTION cent_val(cents) AS ASSIGNMENT",
         "CREATE TABLE t (id i32 PRIMARY KEY, n i64)",
         "INSERT INTO t VALUES (1, 2)",
     ] {
@@ -2120,8 +2128,8 @@ const S4_AGG_ENTRY: &[u8] = b"\x00\x02s4\x00\x02\x00\x03i64\x00\x03i64\x00\x04ad
 /// finalfunc_extra), one direct argument.
 const X_AGG_ENTRY: &[u8] =
     b"\x00\x01x\x00\x02\x00\x03i64\x00\x03i64\x00\x04add8\x00\x03i64\x00\x03fin\x50\x00\x01";
-/// `json,i64`: source, target, function json_len, context assignment.
-const JSON_CAST_ENTRY: &[u8] = b"\x00\x04json\x00\x03i64\x00\x08json_len\x01";
+/// `cents,i64`: source, target, function cent_val, context assignment.
+const CENTS_CAST_ENTRY: &[u8] = b"\x00\x05cents\x00\x03i64\x00\x08cent_val\x01";
 
 #[test]
 fn definition_entry_bodies() {
@@ -2197,12 +2205,12 @@ fn definition_entry_bodies() {
         Err(e) => panic!("FINALFUNC_EXTRA aggregate entry: {}", e.message),
     }
     let cast = jed::executor::CastDef {
-        source: "json".into(),
+        source: "cents".into(),
         target: "i64".into(),
-        function: "json_len".into(),
+        function: "cent_val".into(),
         context: jed::host_type::CastContext::Assignment,
     };
-    assert_eq!(jed::format::cast_entry_body(&cast), JSON_CAST_ENTRY);
+    assert_eq!(jed::format::cast_entry_body(&cast), CENTS_CAST_ENTRY);
     let image = fixture("operator_table.jed");
     for e in [
         HASH_OPER_ENTRY,
@@ -2210,7 +2218,7 @@ fn definition_entry_bodies() {
         S0_AGG_ENTRY,
         S3_AGG_ENTRY,
         S4_AGG_ENTRY,
-        JSON_CAST_ENTRY,
+        CENTS_CAST_ENTRY,
     ] {
         assert!(
             image.windows(e.len()).any(|bytes| bytes == e),
@@ -2289,11 +2297,11 @@ fn definition_entry_corruption_is_rejected() {
             S0_AGG_ENTRY,
             vec![(5, 1)],
         ),
-        ("an unknown cast context", JSON_CAST_ENTRY, vec![(21, 3)]),
+        ("an unknown cast context", CENTS_CAST_ENTRY, vec![(22, 3)]),
         (
             "a cast key that is not the definition's",
-            JSON_CAST_ENTRY,
-            vec![(8, b'u')],
+            CENTS_CAST_ENTRY,
+            vec![(9, b'u')],
         ),
         (
             "an unknown aggregate flag bit (v81)",
@@ -2329,7 +2337,7 @@ fn definition_entry_corruption_is_rejected() {
         query_rows(
             &mut db,
             "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), \
-             CAST('[1]'::json AS i64), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), \
+             CAST('3'::cents AS i64), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), \
              (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t), \
              (SELECT s4(5) WITHIN GROUP (ORDER BY n) FROM t)"
         ),
@@ -2352,7 +2360,7 @@ fn definition_entry_corruption_is_rejected() {
 /// definitions still work.
 #[test]
 fn definition_without_its_function() {
-    let mut db = Database::from_image(&fixture("operator_table.jed"), golden_env())
+    let mut db = Database::from_image(&fixture("operator_table.jed"), golden_env_with(false))
         .unwrap_or_else(|e| panic!("load operator_table.jed: {}", e.message))
         .session(SessionOptions::default());
     assert_eq!(
@@ -2362,7 +2370,7 @@ fn definition_without_its_function() {
         ),
         vec![vec![Value::Int(3), Value::Int(-12), Value::Int(1)]]
     );
-    match db.query_outcome("SELECT CAST('[1]'::json AS i64)", &[]) {
+    match db.query_outcome("SELECT CAST('3'::cents AS i64)", &[]) {
         Ok(_) => panic!("a cast whose function is missing must fail"),
         Err(error) => assert_eq!(error.code(), "0A000", "{}", error.message),
     }

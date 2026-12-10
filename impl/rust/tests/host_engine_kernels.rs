@@ -6,8 +6,8 @@
 
 use jed::value::Value;
 use jed::{
-    CastContext, EngineError, Environment, EnvironmentBuilder, HostFunction, HostIntClass,
-    HostType, MemoryOptions, Outcome, Session, SessionOptions, SqlState, Volatility,
+    CastContext, EngineError, Environment, EnvironmentBuilder, HostCast, HostFunction,
+    HostIntClass, HostType, MemoryOptions, Outcome, Session, SessionOptions, SqlState, Volatility,
 };
 
 /// A builder with two int64-class host types (money, cents) and one int16-class host type (small),
@@ -555,10 +555,12 @@ fn engine_kernel_result_range() {
     }
 }
 
-// A function naming an engine kernel cannot back a registered cast (0A000).
+/// Kernel casts (builtin-registration.md §3.5 item 3): a function naming an engine kernel backs a
+/// cast, and a cast names an integer conversion kernel directly with no function. Each runs as the
+/// kernel's built-in node, on one value and element-wise, with the result type's own range error.
 #[test]
-fn engine_kernel_cast_rejected() {
-    let b = register(
+fn engine_kernel_casts() {
+    let mut b = register(
         kernel_types_builder(),
         vec![HostFunction::engine_kernel(
             "m_abs",
@@ -567,9 +569,129 @@ fn engine_kernel_cast_rejected() {
             "int64_abs",
         )],
     );
-    let e = b
-        .register_cast("money", "cents", "m_abs", CastContext::Explicit)
-        .err()
-        .expect("a kernel-named cast is not built");
-    assert_eq!(e.state, SqlState::FeatureNotSupported, "{}", e.message);
+    for c in [
+        HostCast::new("money", "cents", "m_abs", CastContext::Explicit),
+        HostCast::engine_kernel("small", "money", "int16_to_int64", CastContext::Implicit).cost(2),
+        HostCast::engine_kernel("money", "small", "int64_to_int16", CastContext::Assignment),
+        HostCast::engine_kernel("i32", "small", "int32_to_int16", CastContext::Explicit),
+    ] {
+        b = b
+            .register_cast(c)
+            .unwrap_or_else(|e| panic!("register cast: {}", e.message));
+    }
+    let mut s = db_ext(
+        b.build(),
+        &[
+            "CREATE TABLE t (id i64 PRIMARY KEY, m money, p small)",
+            "INSERT INTO t VALUES (1, '$-5', '$7'), (2, '$40000', '$-3')",
+        ],
+    );
+    for (sql, want) in [
+        ("SELECT CAST(m AS cents) FROM t WHERE id = 1", "$5"),
+        ("SELECT p::money FROM t WHERE id = 1", "$7"),
+        ("SELECT CAST(12::i32 AS small)", "$12"),
+        (
+            "SELECT CAST('{$1,NULL,$-2}'::small[] AS money[])",
+            "{$1,NULL,$-2}",
+        ),
+        ("SELECT count(*) FROM t WHERE m = p", "0"),
+    ] {
+        assert_eq!(one_val(&mut s, sql), want, "{sql}");
+    }
+    for (sql, message) in [
+        (
+            "SELECT m::small FROM t WHERE id = 2",
+            "value out of range for type small",
+        ),
+        (
+            "SELECT CAST(40000::i32 AS small)",
+            "value out of range for type small",
+        ),
+    ] {
+        let e = err_of(&mut s, sql);
+        assert_eq!(e.state, SqlState::NumericValueOutOfRange, "{sql}");
+        assert!(
+            e.message.ends_with(message),
+            "{sql}: {:?}, want {message:?}",
+            e.message
+        );
+    }
+    // The kernel cast's entry is no SQL-callable function.
+    let _ = err_of(&mut s, r#"SELECT ""(p) FROM t"#);
+}
+
+/// `register_cast`'s errors (builtin-registration.md D1, D9, §3.5): ownership (42501, before the
+/// same-type check), a coercion cost on a non-implicit cast or below 1 (22023), an unknown kernel
+/// (42883), a kernel whose contract does not admit the pair (22023), and a duplicate pair (42710).
+#[test]
+fn register_cast_errors() {
+    let b = register(
+        kernel_types_builder(),
+        vec![HostFunction::new(
+            "i_to_d",
+            vec!["i32"],
+            "decimal",
+            Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
+                Ok(Value::Decimal(jed::Decimal::from_i64(0)))
+            }),
+        )],
+    )
+    .register_cast(HostCast::engine_kernel(
+        "small",
+        "money",
+        "int16_to_int64",
+        CastContext::Implicit,
+    ))
+    .unwrap();
+    use CastContext::{Assignment, Explicit, Implicit};
+    for (c, want) in [
+        (HostCast::new("i32", "decimal", "i_to_d", Explicit), "42501"),
+        (
+            HostCast::new("boolean", "numeric", "i_to_d", Assignment),
+            "42501",
+        ),
+        (
+            HostCast::engine_kernel("i32", "i64", "int32_to_int64", Implicit),
+            "42501",
+        ),
+        (HostCast::new("i32", "i32", "nosuch", Explicit), "42501"),
+        (HostCast::new("nosuch", "money", "f", Explicit), "42704"),
+        (HostCast::new("money", "money", "f", Explicit), "42P17"),
+        (
+            HostCast::engine_kernel("money", "small", "int64_to_int16", Explicit).cost(1),
+            "22023",
+        ),
+        (
+            HostCast::engine_kernel("small", "cents", "int16_to_int64", Implicit).cost(0),
+            "22023",
+        ),
+        (
+            HostCast::engine_kernel("small", "cents", "nosuch", Implicit),
+            "42883",
+        ),
+        (
+            HostCast::engine_kernel("money", "cents", "int16_to_int64", Implicit),
+            "22023",
+        ),
+        (
+            HostCast::engine_kernel("small", "cents", "int16_add", Implicit),
+            "22023",
+        ),
+        (
+            HostCast::engine_kernel("small", "money", "int16_to_int64", Explicit),
+            "42710",
+        ),
+    ] {
+        let got = b
+            .clone()
+            .register_cast(c.clone())
+            .err()
+            .map_or(String::new(), |e| e.code().to_string());
+        assert_eq!(got, want, "{c:?}");
+    }
+    // The kernel cast's unnamed entry is the builder's second function.
+    let env = b.build();
+    let fs = &env.functions().functions;
+    assert_eq!(fs.len(), 2);
+    assert!(fs[1].cast_kernel && fs[1].name.is_empty());
 }

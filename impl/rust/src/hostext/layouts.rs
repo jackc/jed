@@ -5,7 +5,8 @@
 //! string category with an implicit cast to `text` (§2.4, §5.2, §5.3), and two types with a type
 //! modifier (§2.5) — `bounded` (`varbytes`, a length) and `step64` (`int64`, a step) — `flag`
 //! (the `bool` class), and `tag` and `scaled`, whose class follows their typmod (layout-classes.md
-//! §13.7 7i) — with a few functions, casts and an operator, so the corpus can exercise every
+//! §13.7 7i) — `wide16`, `wide32` and `wide64`, a widening chain joined by graded implicit kernel
+//! casts (builtin-registration.md §3.5 items 2–3, D9) — with a few functions, casts and an operator, so the corpus can exercise every
 //! class's bytes, keys and plans, a host type's unification with a built-in one, and typmods — three
 //! functions over the json types, so a preloaded type is a host function's parameter (host-types.md
 //! §2.2) — six functions with lane kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane
@@ -28,10 +29,10 @@
 //! ```
 
 use crate::{
-    CastContext, EngineError, EnvironmentBuilder, HostAggregate, HostBatchKernel, HostClass,
-    HostContext, HostFunction, HostIntClass, HostKernel, HostLaneKernel, HostOperator, HostType,
-    HostTypeHandle, Kernel, KernelField, KernelSlot, Lane, LaneError, LaneOut, PreparedState,
-    Result, Selectivity, SqlState, TypeInfo, TypeKind, Value, Volatility,
+    CastContext, EngineError, EnvironmentBuilder, HostAggregate, HostBatchKernel, HostCast,
+    HostClass, HostContext, HostFunction, HostIntClass, HostKernel, HostLaneKernel, HostOperator,
+    HostType, HostTypeHandle, Kernel, KernelField, KernelSlot, Lane, LaneError, LaneOut,
+    PreparedState, Result, Selectivity, SqlState, TypeInfo, TypeKind, Value, Volatility,
 };
 use crate::{HostColumn, HostRows, HostSetKernel, HostWindow, HostWindowKernel, WindowSeek};
 
@@ -764,10 +765,10 @@ fn component_of(name: &str, args: &[&str]) -> String {
     format!("{COMPONENT_ID}/{name}({})", args.join(","))
 }
 
-/// Add the fourteen types, their functions, `json_size`, `jsonb_count`, `path_size`,
-/// `lower(icase)`, `mod(ord64, ord64)` and `twice(text)`, the
-/// `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag` casts, the implicit `label → text` cast, the `boolean → decimal` and `i16 → boolean` casts between
-/// built-in types, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`, `ord64 ## ord64` (ord_near),
+/// Add the seventeen types, their functions, `json_size`, `jsonb_count`, `path_size`,
+/// `lower(icase)`, `mod(ord64, ord64)`, `twice(text)`, `widest` and `rung`, the
+/// `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag` casts, the implicit `label → text` cast, the
+/// wide chain's kernel casts, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`, `ord64 ## ord64` (ord_near),
 /// ord_heavy (declared cost 25), the six lane-kernel functions, the six aggregates, the seven
 /// context functions, the twelve engine-kernel functions with their four operators, the thirteen
 /// generic-signature functions ([`signature_functions`]), the nine call-notation functions
@@ -1000,25 +1001,40 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         result: "ord64",
         kernel: Box::new(|_ctx, args| Ok(Value::host_bool("ord64", bool_arg(&args[0])))),
     });
-    // bool_to_decimal and i16_to_bool back the casts between two built-in types (host-types.md
-    // §11.1, layout-classes.md §13.9): boolean → decimal explicit and i16 → boolean assignment, pairs
-    // with no cast in jed or PostgreSQL.
-    fs.push(Function {
-        name: "bool_to_decimal",
-        args: vec!["bool"],
-        result: "decimal",
-        kernel: Box::new(|_ctx, args| {
-            Ok(Value::Decimal(crate::Decimal::from_i64(i64::from(
-                bool_arg(&args[0]),
-            ))))
-        }),
-    });
-    fs.push(Function {
-        name: "i16_to_bool",
-        args: vec!["i16"],
-        result: "bool",
-        kernel: Box::new(|_ctx, args| Ok(Value::Bool(int_arg(&args[0]) != 0))),
-    });
+    // wide16, wide32 and wide64 are a widening chain of the integer classes, joined by implicit
+    // kernel casts with graded coercion costs (below).
+    for (name, class) in [
+        ("wide16", HostIntClass::Int16),
+        ("wide32", HostIntClass::Int32),
+        ("wide64", HostIntClass::Int64),
+    ] {
+        types.push(HostType::new_int(
+            name,
+            COMPONENT_ID,
+            class,
+            move |text: &str| ord_input(name, text),
+            ord_output,
+        ));
+    }
+    // widest and rung grade the wide16 → wide32 → wide64 chain's coercion costs (host-types.md
+    // §6.2, builtin-registration.md D9): each names the overload it ran.
+    for w in ["wide32", "wide64"] {
+        fs.push(Function {
+            name: "widest",
+            args: vec![w],
+            result: "text",
+            kernel: Box::new(move |_ctx, _args| Ok(Value::Text(w.to_string()))),
+        });
+    }
+    for (x, y) in [("wide32", "wide64"), ("wide64", "wide32")] {
+        let label = format!("{x},{y}");
+        fs.push(Function {
+            name: "rung",
+            args: vec![x, y],
+            result: "text",
+            kernel: Box::new(move |_ctx, _args| Ok(Value::Text(label.clone()))),
+        });
+    }
     // json_size, jsonb_count and path_size take the json types (host-types.md §2.2, §11.1): any
     // preloaded type may be a host function's parameter.
     fs.push(Function {
@@ -1114,9 +1130,24 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         }
         b = b.register_function(hf)?;
     }
-    b = b.register_cast("i64", "ord64", "ord64", CastContext::Assignment)?;
-    b = b.register_cast("ord64", "i64", "ord_value", CastContext::Explicit)?;
-    b = b.register_cast("label", "text", "label_text", CastContext::Implicit)?;
+    b = b.register_cast(HostCast::new(
+        "i64",
+        "ord64",
+        "ord64",
+        CastContext::Assignment,
+    ))?;
+    b = b.register_cast(HostCast::new(
+        "ord64",
+        "i64",
+        "ord_value",
+        CastContext::Explicit,
+    ))?;
+    b = b.register_cast(HostCast::new(
+        "label",
+        "text",
+        "label_text",
+        CastContext::Implicit,
+    ))?;
     for op in [
         HostOperator::new("+", "ord_add", "ord64", "i64"),
         // The distance commutes with itself.
@@ -1131,12 +1162,29 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     ] {
         b = b.register_operator(op)?;
     }
-    b = b.register_cast("i64", "step64", "step64", CastContext::Assignment)?;
-    b = b.register_cast("step64", "i64", "step_value", CastContext::Explicit)?;
-    b = b.register_cast("bool", "flag", "flag", CastContext::Assignment)?;
-    b = b.register_cast("flag", "bool", "flag_value", CastContext::Explicit)?;
-    b = b.register_cast("bool", "decimal", "bool_to_decimal", CastContext::Explicit)?;
-    b = b.register_cast("i16", "bool", "i16_to_bool", CastContext::Assignment)?;
+    for c in [
+        HostCast::new("i64", "step64", "step64", CastContext::Assignment),
+        HostCast::new("step64", "i64", "step_value", CastContext::Explicit),
+        HostCast::new("bool", "flag", "flag", CastContext::Assignment),
+        HostCast::new("flag", "bool", "flag_value", CastContext::Explicit),
+        // The wide chain: implicit casts computed directly by the integer conversion kernels,
+        // graded by their coercion costs as jed's integer widenings are (1 a step, 2 two steps),
+        // and a narrowing assignment cast back (builtin-registration.md §3.5 items 2–3).
+        HostCast::engine_kernel("wide16", "wide32", "int16_to_int32", CastContext::Implicit)
+            .cost(1),
+        HostCast::engine_kernel("wide32", "wide64", "int32_to_int64", CastContext::Implicit)
+            .cost(1),
+        HostCast::engine_kernel("wide16", "wide64", "int16_to_int64", CastContext::Implicit)
+            .cost(2),
+        HostCast::engine_kernel(
+            "wide64",
+            "wide16",
+            "int64_to_int16",
+            CastContext::Assignment,
+        ),
+    ] {
+        b = b.register_cast(c)?;
+    }
     for f in lane_functions() {
         let id = component_of(f.name, &f.args);
         let hf = HostFunction::lanes(f.name, f.args, f.result, f.kernel)

@@ -377,13 +377,124 @@ test("overflow over a host result is the result type's own 22003; over a built-i
   }
 });
 
-test("a function naming an engine kernel cannot back a registered cast (0A000)", () => {
+// Kernel casts (builtin-registration.md §3.5 item 3): a function naming an engine kernel backs a
+// cast, and a cast names an integer conversion kernel directly with no function. Each runs as the
+// kernel's built-in node, on one value and element-wise, with the result type's own range error.
+test("kernel casts: a function naming a kernel, and a kernel named directly", () => {
   const b = kernelTypesBuilder();
   b.registerFunction(kf("m_abs", ["money"], "cents", "int64_abs"));
-  assert.equal(
-    errOf(() =>
-      b.registerCast({ source: "money", target: "cents", function: "m_abs", context: "explicit" }),
-    ).code(),
-    "0A000",
-  );
+  for (const c of [
+    { source: "money", target: "cents", function: "m_abs", context: "explicit" },
+    {
+      source: "small",
+      target: "money",
+      engineKernel: "int16_to_int64",
+      context: "implicit",
+      cost: 2,
+    },
+    { source: "money", target: "small", engineKernel: "int64_to_int16", context: "assignment" },
+    { source: "i32", target: "small", engineKernel: "int32_to_int16", context: "explicit" },
+  ] as const) {
+    b.registerCast(c);
+  }
+  const s = dbExt(b, [
+    "CREATE TABLE t (id i64 PRIMARY KEY, m money, p small)",
+    "INSERT INTO t VALUES (1, '$-5', '$7'), (2, '$40000', '$-3')",
+  ]);
+  for (const [sql, want] of [
+    ["SELECT CAST(m AS cents) FROM t WHERE id = 1", "$5"],
+    ["SELECT p::money FROM t WHERE id = 1", "$7"],
+    ["SELECT CAST(12::i32 AS small)", "$12"],
+    ["SELECT CAST('{$1,NULL,$-2}'::small[] AS money[])", "{$1,NULL,$-2}"],
+    ["SELECT count(*) FROM t WHERE m = p", "0"],
+  ] as const) {
+    assert.equal(oneVal(s, sql), want, sql);
+  }
+  for (const [sql, message] of [
+    ["SELECT m::small FROM t WHERE id = 2", "value out of range for type small"],
+    ["SELECT CAST(40000::i32 AS small)", "value out of range for type small"],
+  ] as const) {
+    const err = errOf(() => rowsOf(s, sql));
+    assert.equal(err.code(), "22003", sql);
+    assert.ok(err.message.endsWith(message), `${sql}: ${err.message}, want ${message}`);
+  }
+  // The kernel cast's entry is no SQL-callable function.
+  assert.throws(() => rowsOf(s, 'SELECT ""(p) FROM t'));
+});
+
+// registerCast's errors (builtin-registration.md D1, D9, §3.5): ownership (42501, before the same-type
+// check), a coercion cost on a non-implicit cast or below 1 (22023), an unknown kernel (42883), a
+// kernel whose contract does not admit the pair (22023), and a duplicate pair (42710).
+test("registerCast's errors and their order", () => {
+  const b = kernelTypesBuilder();
+  b.registerFunction({
+    name: "i_to_d",
+    argTypes: ["i32"],
+    result: "decimal",
+    kernel: () => ({ kind: "null" }),
+  });
+  b.registerCast({
+    source: "small",
+    target: "money",
+    engineKernel: "int16_to_int64",
+    context: "implicit",
+  });
+  for (const [c, want] of [
+    [{ source: "i32", target: "decimal", function: "i_to_d", context: "explicit" }, "42501"],
+    [{ source: "boolean", target: "numeric", function: "i_to_d", context: "assignment" }, "42501"],
+    [
+      { source: "i32", target: "i64", engineKernel: "int32_to_int64", context: "implicit" },
+      "42501",
+    ],
+    [{ source: "i32", target: "i32", function: "nosuch", context: "explicit" }, "42501"],
+    [{ source: "nosuch", target: "money", function: "f", context: "explicit" }, "42704"],
+    [{ source: "money", target: "money", function: "f", context: "explicit" }, "42P17"],
+    [
+      {
+        source: "money",
+        target: "small",
+        engineKernel: "int64_to_int16",
+        context: "explicit",
+        cost: 1,
+      },
+      "22023",
+    ],
+    [
+      {
+        source: "small",
+        target: "cents",
+        engineKernel: "int16_to_int64",
+        context: "implicit",
+        cost: 0,
+      },
+      "22023",
+    ],
+    [{ source: "small", target: "cents", engineKernel: "nosuch", context: "implicit" }, "42883"],
+    [
+      { source: "money", target: "cents", engineKernel: "int16_to_int64", context: "implicit" },
+      "22023",
+    ],
+    [{ source: "small", target: "cents", engineKernel: "int16_add", context: "implicit" }, "22023"],
+    [
+      { source: "small", target: "money", engineKernel: "int16_to_int64", context: "explicit" },
+      "42710",
+    ],
+    // jed's own: exactly one of function and engineKernel.
+    [{ source: "small", target: "cents", context: "explicit" }, "22023"],
+    [
+      {
+        source: "small",
+        target: "cents",
+        function: "f",
+        engineKernel: "int16_to_int64",
+        context: "explicit",
+      },
+      "22023",
+    ],
+  ] as const) {
+    assert.equal(errOf(() => b.registerCast(c)).code(), want, JSON.stringify(c));
+  }
+  // A refused kernel cast leaves no function entry behind.
+  const functions = (b as unknown as { contents: { functions: unknown[] } }).contents.functions;
+  assert.equal(functions.length, 2);
 });

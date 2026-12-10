@@ -802,8 +802,11 @@ pub(crate) fn array_get_slice(a: &ArrayVal, bounds: &[(Option<i64>, Option<i64>)
 /// §25 "Column types"). The ONE pairwise rule every unifying construct folds, so they cannot drift:
 ///
 /// - a NULL-typed side takes the other side's type;
-/// - integer widths promote to the widest, integer with `decimal` → `decimal`;
-/// - float widths promote to the widest (`f32` with `f64` → `f64`; float never meets int/decimal);
+/// - two different built-in scalars unify by PostgreSQL's `select_common_type` over the registered
+///   categories, preferred flags and implicit casts ([`common_builtin_scalar`],
+///   builtin-registration.md D9): integer widths promote to the widest, integer with `decimal` →
+///   `decimal`, `f32` with `f64` → `f64`, `bpchar` with `text` → the first; float never meets
+///   int/decimal (no implicit cast);
 /// - two arrays unify element-wise when the elements differ only in integer width (a value no-op —
 ///   every integer is one `i64`); any other element difference is `None`;
 /// - two anonymous records (`ROW(…)` results) of the same arity unify field-wise by the same
@@ -818,25 +821,78 @@ pub(crate) fn common_type(a: &ResolvedType, b: &ResolvedType) -> Option<Resolved
     use ResolvedType::*;
     match (a, b) {
         (Null, x) | (x, Null) => Some(x.clone()),
-        (Int(_), Int(_)) => Some(Int(promote(a, b))),
-        (Decimal, Decimal) | (Int(_), Decimal) | (Decimal, Int(_)) => Some(Decimal),
-        (Float(x), Float(y)) => Some(Float(
-            if *x == ScalarType::Float64 || *y == ScalarType::Float64 {
-                ScalarType::Float64
-            } else {
-                ScalarType::Float32
-            },
-        )),
         (Array(x), Array(y)) => common_array_element(x, y).map(|e| Array(Box::new(e))),
         (Composite(x), Composite(y)) if x.name.is_none() && y.name.is_none() => {
             common_record(x, y).map(Composite)
         }
-        // bpchar and text cast implicitly both ways, so the first one wins (PostgreSQL's
-        // select_common_type — bpchar.md §5).
-        (Bpchar, Text) | (Text, Bpchar) => Some(a.clone()),
         _ if a == b => Some(a.clone()),
-        _ => None,
+        _ => {
+            let st = common_builtin_scalar(builtin_scalar_of(a)?, builtin_scalar_of(b)?)?;
+            Some(resolved_type_of(st))
+        }
     }
+}
+
+/// `t`'s built-in scalar type: a role type's, or a preloaded type's scalar.
+fn builtin_scalar_of(t: &ResolvedType) -> Option<ScalarType> {
+    match t {
+        ResolvedType::Json => Some(ScalarType::Json),
+        ResolvedType::Jsonb => Some(ScalarType::Jsonb),
+        ResolvedType::JsonPath => Some(ScalarType::JsonPath),
+        _ => resolved_to_scalar(t),
+    }
+}
+
+/// PostgreSQL's `select_common_type` over two built-in scalar types (builtin-registration.md D9),
+/// read from the registered data — scalars.toml's categories and preferred flags and casts.toml's
+/// implicit casts — not from a per-pair rule: types of different categories do not unify; the
+/// second becomes the candidate when the first is not preferred and an implicit cast reaches it one
+/// way only; the other must then reach the candidate. So integer widths promote to the widest, an
+/// integer with a decimal is decimal, f32 with f64 is f64, bpchar with text is the first (implicit
+/// both ways, bpchar.md §5), and int with float (no cast) does not unify.
+pub(crate) fn common_builtin_scalar(a: ScalarType, b: ScalarType) -> Option<ScalarType> {
+    if a == b {
+        return Some(a);
+    }
+    let (cat_a, pref_a) = scalar_category(a);
+    if scalar_category(b).0 != cat_a {
+        return None;
+    }
+    let (mut cand, mut other) = (a, b);
+    if !pref_a && builtin_implicit_cast(a, b) && !builtin_implicit_cast(b, a) {
+        (cand, other) = (b, a);
+    }
+    builtin_implicit_cast(other, cand).then_some(cand)
+}
+
+/// Whether casts.toml lists an implicit cast from `a` to `b` (a scan of the few implicit rows,
+/// allocating nothing).
+fn builtin_implicit_cast(a: ScalarType, b: ScalarType) -> bool {
+    builtin_implicit_casts().contains(&(a, b))
+}
+
+/// casts.toml's implicit casts by (source, target) scalar type, built once.
+fn builtin_implicit_casts() -> &'static [(ScalarType, ScalarType)] {
+    static IMPLICIT: std::sync::OnceLock<Vec<(ScalarType, ScalarType)>> =
+        std::sync::OnceLock::new();
+    IMPLICIT.get_or_init(|| {
+        crate::operators::CAST_ROWS
+            .iter()
+            .filter(|row| row.context == "implicit")
+            .map(|row| {
+                match (
+                    ScalarType::from_name(row.from),
+                    ScalarType::from_name(row.to),
+                ) {
+                    (Some(from), Some(to)) => (from, to),
+                    _ => panic!(
+                        "casts.toml names an unknown type: {} -> {}",
+                        row.from, row.to
+                    ),
+                }
+            })
+            .collect()
+    })
 }
 
 /// The common element type of two arrays (`common_type`'s array arm): integer widths promote (a
@@ -917,6 +973,7 @@ pub(crate) fn adapt_bpchar_arms(
                 varchar_len: None,
                 trap: cast_trap_class(&ResolvedType::Text, ScalarType::Bpchar, None),
                 temporal: None,
+                kreg: None,
             },
             (_, node) => bpchar_to_text(node),
         };

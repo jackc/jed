@@ -1044,6 +1044,10 @@ pub(crate) enum RExpr {
         /// for a text source, the qualifier the interval text is read under
         /// (spec/design/timestamp.md §8, interval.md §6.1). `None` for every other target.
         temporal: Option<TemporalTypmod>,
+        /// An integer conversion kernel's registration (`int16_to_int32` …, a host cast computed
+        /// directly by the kernel, engine_kernel.rs): the node converts the source's lane value,
+        /// range-checked at `target` (the result class's carrier) and bound to the declared result.
+        kreg: Option<Box<KernelBinding>>,
     },
     /// A cast that *involves* an array type (spec/design/array.md §7) — the three follow-on array
     /// casts, none expressible by the scalar [`RExpr::Cast`] node (whose `target` is a `ScalarType`):

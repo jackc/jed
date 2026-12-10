@@ -323,6 +323,7 @@ pub(crate) fn resolve_json_passing(
             varchar_len: None,
             trap: TrapClass::May,
             temporal: None,
+            kreg: None,
         };
         if let Some(enc) = &p.encoding {
             if !ty.is_bytea() {

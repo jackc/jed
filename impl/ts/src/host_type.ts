@@ -33,7 +33,6 @@ import {
   type TemporalTypmod,
 } from "./types.ts";
 import { parseUuid, renderUuid } from "./uuid.ts";
-import { hasPreloadedCast, isBuiltinCastSig } from "./cast_registry.ts";
 import { decodeByteaLiteral, renderByteaHex } from "./bytea.ts";
 import { parseDate, renderDate } from "./date.ts";
 import { parseTime, renderTime } from "./time.ts";
@@ -261,14 +260,32 @@ export interface HostGistOpclassSpec {
 // CastContext says where a registered host cast applies (host-types.md §5.2).
 export type CastContext = "explicit" | "assignment" | "implicit";
 
-// HostCastSpec is the registration a host passes to EnvironmentBuilder.registerCast: a cast from
-// `source` to `target` computed by the registered host function `function` (taking exactly source,
-// returning target).
+// DEFAULT_COERCION_COST is an implicit cast's coercion cost when its registration declares none
+// (HostCastSpec.cost, builtin-registration.md D9).
+export const DEFAULT_COERCION_COST = 10;
+
+// HostCastSpec is the registration a host passes to EnvironmentBuilder.registerCast
+// (host-types.md §5.2): a cast from `source` to `target`, applying in `context`, computed by exactly
+// one of:
+//
+//   - `function`: a registered host function taking exactly source and returning target;
+//   - `engineKernel`: an engine kernel (spec/functions/kernels.toml, builtin-registration.md §3.5
+//     item 3) computing it directly, with no SQL-callable function behind it. The kernel's contract
+//     must admit source as its one argument and target as its result, as for a function naming it
+//     (HostFunctionSpec.engineKernel).
+//
+// `cost` declares an implicit cast's coercion cost (builtin-registration.md D9): what an argument
+// converted through it adds to a candidate's cost when function and operator overloads are graded
+// (arg-coercion.md §3). A positive integer, DEFAULT_COERCION_COST when undeclared. jed's own implicit
+// casts cost 1 or 2 inside a family and 3 leaving one, so a host's widening chain declares rising
+// costs (1 for one step, 2 for two) to grade as jed's integers do. Only an implicit cast declares one.
 export interface HostCastSpec {
   source: string;
   target: string;
-  function: string;
+  function?: string;
+  engineKernel?: string;
   context: CastContext;
+  cost?: number;
 }
 
 // HostOperatorSpec is the registration a host passes to EnvironmentBuilder.registerOperator: the
@@ -1530,6 +1547,8 @@ export type HostCastEntry = {
   target: HostSig;
   fn: number; // the host function id
   context: CastContext;
+  // cost is an implicit cast's coercion cost (HostCastSpec.cost, builtin-registration.md D9).
+  cost: number;
   // srcRT and dstRT are a catalog cast's source and target (HostFunctions.catalogCasts, a database's
   // CREATE CAST over a type no signature type names, builtin-registration.md D12b), whose signature
   // types are NO_SIG; absent for a registered cast.
@@ -2391,74 +2410,99 @@ function concreteFn(f: FnSig): boolean {
   return (f.slots ?? null) === null && (f.scalar === undefined || f.scalar());
 }
 
-// registerHostCast adds a cast (host-types.md §5.2). A cast between two built-in types is accepted for
-// a pair with no cast in the explicit and assignment contexts (layout-classes.md §13.9 item 4). It
-// fails, checked in this order, with 42704 for an unknown type, 42P17 when the types are the same,
-// 42883 when no such function is registered, 0A000 when the function names an engine kernel
-// (HostFunctionSpec.engineKernel), 42710 when the pair already has a cast (built-in or registered),
-// and 0A000 for an implicit cast between two built-in types.
-export function registerHostCast(
+// registerHostCast adds cast c (host-types.md §5.2). A cast is registered by the component that owns
+// its source or its target type (builtin-registration.md D1): one of them must be a host type this
+// builder registered, so a cast between two built-in types is refused, explicit ones included. A
+// registered cast to or from text replaces the type's I/O cast of that pair (§5.1). It fails, checked
+// in this order, with 42704 for an unknown type, 42501 when neither type is a host type this builder
+// registered, 42P17 when the types are the same, 22023 for an unknown context, a coercion cost
+// declared on a cast that is not implicit or one that is not a positive integer, or not exactly one
+// of function and engineKernel, 42883 when no such function (or engine kernel) exists, 22023 when the
+// kernel's contract does not admit the types, 0A000 when the function has a prepare hook, and 42710
+// when the pair already has a registered cast. A cast naming an engine kernel adds the unnamed
+// function entry backing it (kernelCast builds it): the entry to append to the builder's functions,
+// returned; null for a function cast.
+export function registerHostCast<F extends FnSig>(
   reg: HostRegistration,
-  functions: readonly FnSig[],
+  functions: readonly F[],
   c: HostCastSpec,
-): void {
+  kernelCast: (kernel: string, src: HostSig, dst: HostSig) => F,
+): F | null {
   const src = sigType(reg.types, c.source);
   const dst = sigType(reg.types, c.target);
+  const owns = (t: HostSig): boolean => sigIsHost(t) && reg.types.includes(t);
+  if (!owns(src) && !owns(dst)) {
+    // PostgreSQL's CREATE CAST check: "must be owner of type %s or type %s".
+    throw engineError(
+      "insufficient_privilege",
+      `must be owner of type ${sigName(src)} or type ${sigName(dst)}`,
+    );
+  }
   if (sigEqual(src, dst)) {
     throw engineError(
       "invalid_object_definition",
       "source data type and target data type are the same",
     );
   }
-  const fn = functions.findIndex(
-    (f) =>
-      f.name === c.function &&
-      concreteFn(f) &&
-      sameSig(f.argTypes, [src]) &&
-      sigEqual(f.result, dst),
-  );
-  if (fn < 0) {
+  const context = c.context;
+  if (context !== "explicit" && context !== "assignment" && context !== "implicit") {
+    throw engineError("invalid_parameter_value", `unknown cast context ${String(context)}`);
+  }
+  if (c.cost !== undefined && context !== "implicit") {
     throw engineError(
-      "undefined_function",
-      `function ${c.function}(${sigName(src)}) returning ${sigName(dst)} does not exist`,
+      "invalid_parameter_value",
+      `cast from type ${sigName(src)} to type ${sigName(dst)}: only an implicit cast declares a coercion cost`,
     );
   }
-  if ((functions[fn]!.ekernel ?? null) !== null) {
-    // A cast's value loops call its function per value; a kernel-named cast is
-    // builtin-registration.md §3.5 item 3's, not built.
+  const cost = c.cost ?? DEFAULT_COERCION_COST;
+  if (!Number.isSafeInteger(cost) || cost < 1) {
     throw engineError(
-      "feature_not_supported",
-      `function ${c.function} names an engine kernel, which cannot back a registered cast yet`,
+      "invalid_parameter_value",
+      `cast from type ${sigName(src)} to type ${sigName(dst)}: coercion cost ${cost} must be positive`,
     );
   }
-  if ((functions[fn]!.prepare ?? null) !== null) {
-    // A cast is applied where no call is resolved as a call (extensibility.md §4.2.8): its prepare
-    // hook would have nowhere to run.
+  if ((c.function === undefined) === (c.engineKernel === undefined)) {
     throw engineError(
-      "feature_not_supported",
-      `function ${c.function} has a prepare hook, which cannot back a registered cast`,
+      "invalid_parameter_value",
+      `cast from type ${sigName(src)} to type ${sigName(dst)}: exactly one of function or engineKernel must be given`,
     );
   }
-  if (
-    hasPreloadedCast(src, dst) ||
-    reg.casts.some((x) => sigEqual(x.source, src) && sigEqual(x.target, dst))
-  ) {
+  let fn: number;
+  let entry: F | null = null;
+  if (c.engineKernel !== undefined) {
+    entry = kernelCast(c.engineKernel, src, dst);
+    fn = functions.length;
+  } else {
+    fn = functions.findIndex(
+      (f) =>
+        f.name === c.function &&
+        concreteFn(f) &&
+        sameSig(f.argTypes, [src]) &&
+        sigEqual(f.result, dst),
+    );
+    if (fn < 0) {
+      throw engineError(
+        "undefined_function",
+        `function ${c.function}(${sigName(src)}) returning ${sigName(dst)} does not exist`,
+      );
+    }
+    if ((functions[fn]!.prepare ?? null) !== null) {
+      // A cast is applied where no call is resolved as a call (extensibility.md §4.2.8): its prepare
+      // hook would have nowhere to run.
+      throw engineError(
+        "feature_not_supported",
+        `function ${c.function} has a prepare hook, which cannot back a registered cast`,
+      );
+    }
+  }
+  if (reg.casts.some((x) => sigEqual(x.source, src) && sigEqual(x.target, dst))) {
     throw engineError(
       "duplicate_object",
       `cast from type ${sigName(src)} to type ${sigName(dst)} already exists`,
     );
   }
-  const context = c.context;
-  if (context === "implicit" && isBuiltinCastSig(src) && isBuiltinCastSig(dst)) {
-    throw engineError(
-      "feature_not_supported",
-      "an implicit cast between two built-in types is not supported",
-    );
-  }
-  if (context !== "explicit" && context !== "assignment" && context !== "implicit") {
-    throw engineError("invalid_parameter_value", `unknown cast context ${String(context)}`);
-  }
-  reg.casts.push({ source: src, target: dst, fn, context });
+  reg.casts.push({ source: src, target: dst, fn, context, cost });
+  return entry;
 }
 
 // registerHostOperator binds a binary operator symbol (extensibility.md §4.2.2): 42601 for a symbol

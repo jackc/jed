@@ -115,7 +115,7 @@ export function sigCategory(t: HostSig): CatPair {
 
 // familyCategory is a catalog family's (category, preferred) pair: a polymorphic family is a
 // pseudo-type (PostgreSQL's category P), any other family its default member type's pair.
-function familyCategory(fam: string): CatPair {
+export function familyCategory(fam: string): CatPair {
   if (fam.startsWith("any")) return { cat: "P", pref: false };
   const st = familyParamType(fam);
   return st === null ? { cat: "U", pref: false } : scalarCategory(st);
@@ -145,7 +145,10 @@ export function pickHostUnknownCandidate(
 
 // pickCategoryCandidate is func_select_candidate's unknown-position narrowing over each candidate's
 // slot categories (pickHostUnknownCandidate): the index of the one candidate left, or -1.
-function pickCategoryCandidate(candidates: CatPair[][], unknown: readonly boolean[]): number {
+export function pickCategoryCandidate(
+  candidates: readonly (readonly CatPair[])[],
+  unknown: readonly boolean[],
+): number {
   const category: string[] = unknown.map(() => "");
   const preferred: boolean[] = unknown.map(() => false);
   for (let i = 0; i < unknown.length; i++) {

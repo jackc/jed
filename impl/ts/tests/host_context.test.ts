@@ -343,22 +343,30 @@ test("a non-strict function's NULL reaches every kernel form", () => {
 test("a registered cast stays strict", () => {
   let calls = 0;
   const b = new EnvironmentBuilder();
+  // small is an int16-class host type: a cast is registered by the owner of its source or target.
+  b.registerType({
+    name: "small",
+    componentId: "test/small",
+    class: "int16",
+    input: (text: string): bigint => BigInt(text.replace(/^\$/, "")),
+    output: (v: bigint): string => `$${v}`,
+  });
   b.registerFunction({
     name: "nz_bool",
-    argTypes: ["i16"],
+    argTypes: ["small"],
     result: "bool",
     volatility: "immutable",
     strict: false,
     kernel: (_ctx, a) => {
       calls++;
       const v = a[0]!;
-      return { kind: "bool", value: v.kind === "null" || asInt(v) !== 0n };
+      return { kind: "bool", value: v.kind === "null" || (v as { int: bigint }).int !== 0n };
     },
   });
-  b.registerCast({ source: "i16", target: "bool", function: "nz_bool", context: "explicit" });
+  b.registerCast({ source: "small", target: "bool", function: "nz_bool", context: "explicit" });
   const s = dbExt(b.build(), [
-    "CREATE TABLE t (id i64 PRIMARY KEY, v i16)",
-    "INSERT INTO t VALUES (1, NULL), (2, 3)",
+    "CREATE TABLE t (id i64 PRIMARY KEY, v small)",
+    "INSERT INTO t VALUES (1, NULL), (2, '$3')",
   ]);
   assert.equal(
     renderRows(rowsOf(s, "SELECT CAST(v AS bool) FROM t ORDER BY id")),

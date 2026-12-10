@@ -10,9 +10,9 @@ use std::sync::Arc;
 use jed::integrity_kinds as kinds;
 use jed::value::Value;
 use jed::{
-    AttachSource, CastContext, CreateOptions, Database, EngineError, Environment, HostClass,
-    HostFunction, HostGistOpclass, HostGistOperator, HostIntClass, HostType, IntegrityCheckOptions,
-    MemoryOptions, OpenOptions, Outcome, SessionOptions, SqlState,
+    AttachSource, CastContext, CreateOptions, Database, EngineError, Environment, HostCast,
+    HostClass, HostFunction, HostGistOpclass, HostGistOperator, HostIntClass, HostType,
+    IntegrityCheckOptions, MemoryOptions, OpenOptions, Outcome, SessionOptions, SqlState,
 };
 
 /// A process-unique path under Cargo's per-test temp dir, cleared of any earlier run.
@@ -254,9 +254,9 @@ fn host_type_registration_errors() {
 
     for (src, dst, func, want) in [
         ("nope", "text", "blob_text", "42704"),
-        // Two built-in types are no longer refused outright (layout-classes.md §13.9 item 4): the
-        // function check comes first.
-        ("i32", "text", "blob_text", "42883"),
+        // A cast between two built-in types is refused, before its function is looked up: the
+        // registering component owns neither type (builtin-registration.md D1).
+        ("i32", "text", "blob_text", "42501"),
         ("blob", "blob", "blob_id", "42P17"),
         ("blob", "text", "missing", "42883"),
         ("blob", "text", "blob_text", ""),
@@ -264,7 +264,7 @@ fn host_type_registration_errors() {
     ] {
         let r = b
             .clone()
-            .register_cast(src, dst, func, CastContext::Explicit);
+            .register_cast(HostCast::new(src, dst, func, CastContext::Explicit));
         let got = r
             .as_ref()
             .err()
@@ -1100,7 +1100,7 @@ fn host_type_category() {
         ("two", "i64", "two_i64"),
     ] {
         b = b
-            .register_cast(source, target, func, CastContext::Implicit)
+            .register_cast(HostCast::new(source, target, func, CastContext::Implicit))
             .unwrap();
     }
     let db = Database::create_memory(MemoryOptions {
@@ -1353,14 +1353,16 @@ fn bytea_is_a_preloaded_type() {
             .register_operator(jed::HostOperator::new("+", format!("{ty}_op"), ty, ty))
             .unwrap_or_else(|e| panic!("register_operator(+, {ty}, {ty}) = {e:?}"));
     }
-    // A cast between bytea and uuid is between two built-in types, and the pair has one already
-    // (layout-classes.md §13.9 item 4).
+    // A cast between bytea and uuid is between two built-in types, which no host owns
+    // (builtin-registration.md D1): 42501, whether or not the pair has one.
     assert_eq!(
-        state_of(
-            b.clone()
-                .register_cast("bytea", "uuid", "bytea_uuid", CastContext::Explicit)
-        ),
-        "42710",
+        state_of(b.clone().register_cast(HostCast::new(
+            "bytea",
+            "uuid",
+            "bytea_uuid",
+            CastContext::Explicit
+        ))),
+        "42501",
         "register_cast(bytea, uuid)"
     );
     let db = Database::create_memory(MemoryOptions {
@@ -1460,14 +1462,16 @@ fn integers_are_preloaded_types() {
     ] {
         b = b.register_function(f).unwrap();
     }
-    // A cast between two integers is between two built-in types, and the pair has one already
-    // (layout-classes.md §13.9 item 4).
+    // A cast between two integers is between two built-in types, which no host owns
+    // (builtin-registration.md D1): 42501, whether or not the pair has one.
     assert_eq!(
-        state_of(
-            b.clone()
-                .register_cast("i32", "i64", "i32_to_i64", CastContext::Explicit)
-        ),
-        "42710",
+        state_of(b.clone().register_cast(HostCast::new(
+            "i32",
+            "i64",
+            "i32_to_i64",
+            CastContext::Explicit
+        ))),
+        "42501",
         "register_cast(i32, i64)"
     );
     let db = Database::create_memory(MemoryOptions {
@@ -1610,14 +1614,16 @@ fn temporal_types_are_preloaded_types() {
     ] {
         b = b.register_function(f).unwrap();
     }
-    // A cast between two temporal types is between two built-in types, and the pair has one
-    // already (layout-classes.md §13.9 item 4).
+    // A cast between two temporal types is between two built-in types, which no host owns
+    // (builtin-registration.md D1): 42501, whether or not the pair has one.
     assert_eq!(
-        state_of(
-            b.clone()
-                .register_cast("date", "timestamp", "date_ts", CastContext::Explicit)
-        ),
-        "42710",
+        state_of(b.clone().register_cast(HostCast::new(
+            "date",
+            "timestamp",
+            "date_ts",
+            CastContext::Explicit
+        ))),
+        "42501",
         "register_cast(date, timestamp)"
     );
     let env = b.build();
@@ -1991,14 +1997,16 @@ fn floats_are_preloaded_types() {
     ] {
         b = b.register_function(f).unwrap();
     }
-    // A cast between two floats is between two built-in types, and the pair has one already
-    // (layout-classes.md §13.9 item 4).
+    // A cast between two floats is between two built-in types, which no host owns
+    // (builtin-registration.md D1): 42501, whether or not the pair has one.
     assert_eq!(
-        state_of(
-            b.clone()
-                .register_cast("f32", "f64", "f32_to_f64", CastContext::Explicit)
-        ),
-        "42710",
+        state_of(b.clone().register_cast(HostCast::new(
+            "f32",
+            "f64",
+            "f32_to_f64",
+            CastContext::Explicit
+        ))),
+        "42501",
         "register_cast(f32, f64)"
     );
     let env = b.build();
@@ -2197,15 +2205,17 @@ fn string_types_are_preloaded_types() {
     ] {
         b = b.register_function(f).unwrap();
     }
-    // A cast between two string types is between two built-in types, and the pair has one already
-    // (layout-classes.md §13.9 item 4).
+    // A cast between two string types is between two built-in types, which no host owns
+    // (builtin-registration.md D1): 42501, whether or not the pair has one.
     for (src, dst) in [("text", "bpchar"), ("varchar", "bpchar")] {
         assert_eq!(
-            state_of(
-                b.clone()
-                    .register_cast(src, dst, "text_to_bpchar", CastContext::Explicit)
-            ),
-            "42710",
+            state_of(b.clone().register_cast(HostCast::new(
+                src,
+                dst,
+                "text_to_bpchar",
+                CastContext::Explicit
+            ))),
+            "42501",
             "register_cast({src}, {dst})"
         );
     }
@@ -2428,15 +2438,17 @@ fn decimal_interval_are_preloaded_types() {
     ] {
         b = b.register_function(f).unwrap();
     }
-    // A cast between decimal and interval is between two built-in types with none: an implicit one
-    // is refused (layout-classes.md §13.9 item 4).
+    // A cast between decimal and interval is between two built-in types, which no host owns
+    // (builtin-registration.md D1): 42501.
     for src in ["decimal", "numeric"] {
         assert_eq!(
-            state_of(
-                b.clone()
-                    .register_cast(src, "interval", "dec_to_iv", CastContext::Implicit)
-            ),
-            "0A000",
+            state_of(b.clone().register_cast(HostCast::new(
+                src,
+                "interval",
+                "dec_to_iv",
+                CastContext::Implicit
+            ))),
+            "42501",
             "register_cast({src}, interval)"
         );
     }
@@ -2700,19 +2712,21 @@ fn json_types_are_preloaded_types() {
     ] {
         b = b.register_function(f).unwrap();
     }
-    // A cast between two json types is between two built-in types: text -> json has one already,
-    // and the others name no function of their signature (layout-classes.md §13.9 item 4).
+    // A cast between two json types is between two built-in types, which no host owns
+    // (builtin-registration.md D1): 42501 before the function is looked up.
     for (src, dst, want) in [
-        ("json", "jsonb", "42883"),
-        ("jsonb", "json", "42883"),
-        ("jsonpath", "json", "42883"),
-        ("text", "json", "42710"),
+        ("json", "jsonb", "42501"),
+        ("jsonb", "json", "42501"),
+        ("jsonpath", "json", "42501"),
+        ("text", "json", "42501"),
     ] {
         assert_eq!(
-            state_of(
-                b.clone()
-                    .register_cast(src, dst, "to_doc", CastContext::Explicit)
-            ),
+            state_of(b.clone().register_cast(HostCast::new(
+                src,
+                dst,
+                "to_doc",
+                CastContext::Explicit
+            ))),
             want,
             "register_cast({src}, {dst})"
         );

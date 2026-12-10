@@ -1332,8 +1332,7 @@ leaves open:
    [json.md §6.1](json.md) already listed and the engine already ran: `text` and `bpchar` → `json`
    and → `jsonb` explicit, `json → jsonb` explicit, and `jsonb → json` assignment. No row was wrong.
 4. **A registered cast between two built-in types** (host-types.md §5.2). *Superseded 2026-12-09 by
-   cast ownership ([builtin-registration.md](builtin-registration.md) D1, step 5a, built in the Go
-   core; Rust and TypeScript following): a host registers no cast between two built-in types, in
+   cast ownership ([builtin-registration.md](builtin-registration.md) D1, step 5a, built): a host registers no cast between two built-in types, in
    any context (`42501`), and items 4–5 describe the rule it replaced.* Registering one was
    accepted when the pair has no entry and the context is `explicit` or `assignment`. It is
    `42710` *cast from type S to type T already exists* when the pair has an entry, preloaded or
