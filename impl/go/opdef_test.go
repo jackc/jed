@@ -38,18 +38,22 @@ func operatorGoldenEnv() *Environment {
 	return operatorEnv
 }
 
-// operatorTableDB exercises operator, aggregate and cast definitions (format v77, catalog groups
+// operatorTableDB exercises operator, aggregate and cast definitions (format v77–v78, catalog groups
 // 12–14, spec/fileformat/format.md *Operator entry*, *Aggregate entry*, *Cast entry*): a binary
 // operator with a commutator, a prefix operator, an aggregate without and one with a final function
-// and an initial condition, and an assignment cast over a host function.
+// and an initial condition, one over * and one with a moving implementation, a moving initial
+// condition and a combine function, and an assignment cast over a host function.
 func operatorTableDB(t *testing.T) *Session {
 	db := mustSession(newInMemoryWithPageSize(goldenPageSize, operatorGoldenEnv()), SessionOptions{})
 	run(t, db, "CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'")
 	run(t, db, "CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'")
+	run(t, db, "CREATE FUNCTION sub8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_sub'")
 	run(t, db, "CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR = ###)")
 	run(t, db, "CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64)")
 	run(t, db, "CREATE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64)")
 	run(t, db, "CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10')")
+	run(t, db, "CREATE AGGREGATE s0(*) (SFUNC = neg8, STYPE = i64, INITCOND = '1')")
+	run(t, db, "CREATE AGGREGATE s3(i64) (SFUNC = add8, STYPE = i64, COMBINEFUNC = add8, MSFUNC = add8, MINVFUNC = sub8, MSTYPE = i64, MFINALFUNC = neg8, MINITCOND = '0')")
 	run(t, db, "CREATE CAST (json AS i64) WITH FUNCTION json_len(json) AS ASSIGNMENT")
 	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, n i64)")
 	run(t, db, "INSERT INTO t VALUES (1, 2)")
@@ -63,6 +67,12 @@ var (
 	hashOperEntry = []byte("\x00\x03###\x00\x03i64\x00\x03i64\x00\x04add8\x00\x03###\x00\x00\x00")
 	// s2(i64): name, one argument i64, sfunc add8, stype i64, finalfunc neg8, flags 1, initcond "10".
 	s2AggEntry = []byte("\x00\x02s2\x00\x01\x00\x03i64\x00\x04add8\x00\x03i64\x00\x04neg8\x01\x00\x00\x00\x0210")
+	// s0(): name, no arguments, sfunc neg8, stype i64, no finalfunc, flags 1, initcond "1".
+	s0AggEntry = []byte("\x00\x02s0\x00\x00\x00\x04neg8\x00\x03i64\x00\x00\x01\x00\x00\x00\x011")
+	// s3(i64): name, one argument i64, sfunc add8, stype i64, no finalfunc, flags 2|4|8, the moving
+	// add8, sub8, i64, neg8, minitcond "0", combinefunc add8.
+	s3AggEntry = []byte("\x00\x02s3\x00\x01\x00\x03i64\x00\x04add8\x00\x03i64\x00\x00\x0e" +
+		"\x00\x04add8\x00\x04sub8\x00\x03i64\x00\x04neg8\x00\x00\x00\x010\x00\x04add8")
 	// json,i64: source, target, function json_len, context assignment.
 	jsonCastEntry = []byte("\x00\x04json\x00\x03i64\x00\x08json_len\x01")
 )
@@ -75,11 +85,18 @@ func TestDefinitionEntryBodies(t *testing.T) {
 	if got := aggEntryBody(&aggDef{Name: "s2", Args: []string{"i64"}, SFunc: "add8", SType: "i64", FinalFunc: "neg8", InitCond: &ten}); !bytes.Equal(got, s2AggEntry) {
 		t.Fatalf("aggregate entry: % x", got)
 	}
+	zero, one := "0", "1"
+	if got := aggEntryBody(&aggDef{Name: "s0", SFunc: "neg8", SType: "i64", InitCond: &one}); !bytes.Equal(got, s0AggEntry) {
+		t.Fatalf("star aggregate entry: % x", got)
+	}
+	if got := aggEntryBody(&aggDef{Name: "s3", Args: []string{"i64"}, SFunc: "add8", SType: "i64", MSFunc: "add8", MInvFunc: "sub8", MSType: "i64", MFinalFunc: "neg8", MInitCond: &zero, CombineFunc: "add8"}); !bytes.Equal(got, s3AggEntry) {
+		t.Fatalf("moving aggregate entry: % x", got)
+	}
 	if got := castEntryBody(&castDef{Source: "json", Target: "i64", Function: "json_len", Context: CastAssignment}); !bytes.Equal(got, jsonCastEntry) {
 		t.Fatalf("cast entry: % x", got)
 	}
 	image := fixture(t, "operator_table.jed")
-	for _, e := range [][]byte{hashOperEntry, s2AggEntry, jsonCastEntry} {
+	for _, e := range [][]byte{hashOperEntry, s2AggEntry, s0AggEntry, s3AggEntry, jsonCastEntry} {
 		if !bytes.Contains(image, e) {
 			t.Fatalf("operator_table.jed holds no entry % x", e)
 		}
@@ -113,6 +130,11 @@ func TestDefinitionEntryCorruptionIsRejected(t *testing.T) {
 		{"an unknown aggregate flag bit", s2AggEntry, map[int]byte{28: 3}},
 		{"an aggregate body past its fields", s2AggEntry, map[int]byte{28: 0}},
 		{"an aggregate key that is not the definition's", s2AggEntry, map[int]byte{3: '3'}},
+		{"an unknown aggregate flag bit (v78)", s3AggEntry, map[int]byte{24: 0x1e}},
+		{"a moving initial condition without a moving implementation", s3AggEntry, map[int]byte{24: 0x0c}},
+		{"a moving field past the body", s3AggEntry, map[int]byte{26: 0x40}},
+		{"a combine function past the body", s3AggEntry, map[int]byte{54: 9}},
+		{"a star aggregate's key given an argument", s0AggEntry, map[int]byte{5: 1}},
 		{"an unknown cast context", jsonCastEntry, map[int]byte{21: 3}},
 		{"a cast key that is not the definition's", jsonCastEntry, map[int]byte{8: 'u'}},
 	} {
@@ -126,7 +148,7 @@ func TestDefinitionEntryCorruptionIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unpatched operator_table.jed: %v", err)
 	}
-	if got := queryJoinedInternal(t, e, "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), CAST('[1]'::json AS i64)"); got != "3|-3|2|-12|3" {
+	if got := queryJoinedInternal(t, e, "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), CAST('[1]'::json AS i64), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t)"); got != "3|-3|2|-12|3|-1|2|-2" {
 		t.Fatalf("golden uses: got %s", got)
 	}
 }

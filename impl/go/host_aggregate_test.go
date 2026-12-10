@@ -60,7 +60,17 @@ func TestHostAggregateRegistrationErrors(t *testing.T) {
 		{"unknown state type", NewHostAggregate("a", []string{"i64"}, "nope", "i64", step), "42704"},
 		{"unknown result type", NewHostAggregate("a", []string{"i64"}, "i64", "nope", step).WithFinal(final), "42704"},
 		{"negative cost", NewHostAggregate("a", []string{"i64"}, "i64", "i64", step).WithCost(-1), "22023"},
-		{"no args", NewHostAggregate("a", nil, "i64", "i64", step).WithInitial(IntValue(0)), "22023"},
+		{"no args, strict, no initial", NewHostAggregate("a", nil, "i64", "i64", step), "22023"},
+		{"unknown volatility", NewHostAggregate("a", []string{"i64"}, "i64", "i64", step).WithVolatility(Volatility(9)), "22023"},
+		{"family argument", NewHostAggregate("a", []string{"family:integer"}, "i64", "i64", step).WithInitial(IntValue(0)), "22023"},
+		{"polymorphic result, no polymorphic argument", NewHostAggregate("a", []string{"i64"}, "i64", "anyelement", step).WithFinal(final), "42P13"},
+		{"polymorphic state, no polymorphic argument", NewHostAggregate("a", []string{"i64"}, "anyarray", "i64", step).WithFinal(final), "42P13"},
+		{"moving without an inverse", NewHostAggregate("a", []string{"i64"}, "i64", "i64", step).WithMoving("i64", step, nil), "22023"},
+		{"unknown moving state type", NewHostAggregate("a", []string{"i64"}, "i64", "i64", step).WithMoving("nope", step, step), "42704"},
+		{"moving state is not result, no moving final", NewHostAggregate("a", []string{"i64"}, "i64", "i64", step).WithMoving("text", step, step).WithMovingInitial(TextValue("")), "22023"},
+		{"moving, strict, no moving initial, first arg is not the moving state", NewHostAggregate("a", []string{"i64"}, "i64", "i64", step).WithMoving("i32", step, step).WithMovingFinal(final), "22023"},
+		{"NULL moving initial", NewHostAggregate("a", []string{"i64"}, "i64", "i64", step).WithMoving("i64", step, step).WithMovingInitial(NullValue()), "22023"},
+		{"moving initial of another type", NewHostAggregate("a", []string{"i64"}, "i64", "i64", step).WithMoving("i64", step, step).WithMovingInitial(TextValue("x")), "22023"},
 		{"lane step without lane form", NewHostLaneAggregate("a", []string{"interval"}, "interval", "interval", laneStep), "22023"},
 		{"no final, state is not result", NewHostAggregate("a", []string{"i64"}, "i64", "text", step), "22023"},
 		{"no initial, first arg is not state", NewHostAggregate("a", []string{"i32"}, "i64", "i64", step), "22023"},
@@ -80,6 +90,19 @@ func TestHostAggregateRegistrationErrors(t *testing.T) {
 				t.Fatalf("got %s (%v), want %s", got, err, c.code)
 			}
 		})
+	}
+
+	// The extras that register: name(*) with an initial state, a non-strict aggregate without one
+	// (its state starts NULL), a polymorphic one and a moving one.
+	for _, a := range []*HostAggregate{
+		NewHostAggregate("star", nil, "i64", "i64", step).WithInitial(IntValue(0)),
+		NewHostAggregate("loose", []string{"i32"}, "i64", "i64", step).WithStrict(false),
+		NewHostAggregate("poly", []string{"anycompatible"}, "anycompatiblearray", "anycompatiblearray", step).WithStrict(false),
+		NewHostAggregate("mov", []string{"i64"}, "i64", "i64", step).WithMoving("i64", step, step).KeepsInputs().WithVolatility(VolatilityStable),
+	} {
+		if err := NewEnvironmentBuilder().RegisterAggregate(a); err != nil {
+			t.Fatalf("%s: %v", a.name, err)
+		}
 	}
 
 	// A built-in plain aggregate's name is overloadable.

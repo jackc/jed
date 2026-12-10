@@ -28,7 +28,13 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 77 # v77: operator, aggregate and cast definitions — catalog group 12 holds one entry per
+VERSION = 78 # v78: aggregate extras — an aggregate entry's arg_count may be 0 (name(*), keyed name()),
+# and its flags byte gains bit 1 (moving implementation: u16 msfunc ‖ u16 minvfunc ‖ u16 mstype ‖ u16
+# mfinalfunc, after the INITCOND), bit 2 (u32 minitcond, after them; only with bit 1) and bit 3 (u16
+# combinefunc, last); a reader refuses an unknown bit, bit 2 without bit 1, and an empty msfunc,
+# minvfunc, mstype or combinefunc; no other byte changes (format.md *Aggregate entry*;
+# ../design/builtin-registration.md §3.4 item 3).
+# v77: operator, aggregate and cast definitions — catalog group 12 holds one entry per
 # CREATE OPERATOR, keyed symbol(left,right) (left empty for a prefix operator), its body u16 symbol ‖ u16 left
 # ‖ u16 right ‖ u16 function ‖ u16 commutator ‖ u16 negator ‖ u8 restrict; group 13 one per CREATE
 # AGGREGATE, keyed name(type,…), its body u16 name ‖ u16 arg_count ‖ u16 type… ‖ u16 sfunc ‖ u16 stype ‖
@@ -666,13 +672,15 @@ def fparam(name, type, variadic: false, default: nil) =
 
 # Operator, aggregate and cast definitions (v77), carried in a fixture's `functions:` list beside the
 # function definitions: an operator (left nil for a prefix operator; restrict 0 opaque, 1 match, 2
-# matching), an aggregate (finalfunc nil for none, initcond nil for none) and a cast (context 0
-# explicit, 1 assignment, 2 implicit).
+# matching), an aggregate (finalfunc nil for none, initcond nil for none; args [] for name(*); v78:
+# moving a [msfunc, minvfunc, mstype, mfinalfunc-or-nil] list, minitcond and combinefunc nil for none)
+# and a cast (context 0 explicit, 1 assignment, 2 implicit).
 def odef(name, left, right, function, commutator: nil, negator: nil, restrict: 0) =
   { kind: :operator, name: name, left: left, right: right, function: function, commutator: commutator,
     negator: negator, restrict: restrict }
-def adef(name, args, sfunc, stype, finalfunc: nil, initcond: nil) =
-  { kind: :aggregate, name: name, args: args, sfunc: sfunc, stype: stype, finalfunc: finalfunc, initcond: initcond }
+def adef(name, args, sfunc, stype, finalfunc: nil, initcond: nil, moving: nil, minitcond: nil, combinefunc: nil) =
+  { kind: :aggregate, name: name, args: args, sfunc: sfunc, stype: stype, finalfunc: finalfunc, initcond: initcond,
+    moving: moving, minitcond: minitcond, combinefunc: combinefunc }
 def cdef(source, target, function, context: 0) =
   { kind: :cast, source: source, target: target, function: function, context: context }
 
@@ -1398,25 +1406,34 @@ FUNCTION_TABLE = {
 
 # Operator, aggregate and cast definitions (v77, format.md *Operator entry*, *Aggregate entry*, *Cast
 # entry*, ../design/builtin-registration.md D12 item 7): a binary operator with a commutator, a prefix
-# operator, an aggregate with neither final function nor initial condition, one with both, and an
-# assignment cast. The cores build this, in an environment whose host function json_len(json) → i64
+# operator, an aggregate with neither final function nor initial condition, one with both, (v78) one
+# over * and one with a moving implementation, a moving initial condition and a combine function, and
+# an assignment cast. The cores build this, in an environment whose host function json_len(json) → i64
 # backs the cast, via
 #   CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
 #   CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'
+#   CREATE FUNCTION sub8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_sub'
 #   CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR = ###)
 #   CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64)
 #   CREATE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64)
 #   CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10')
+#   CREATE AGGREGATE s0(*) (SFUNC = neg8, STYPE = i64, INITCOND = '1')
+#   CREATE AGGREGATE s3(i64) (SFUNC = add8, STYPE = i64, COMBINEFUNC = add8, MSFUNC = add8, MINVFUNC = sub8,
+#     MSTYPE = i64, MFINALFUNC = neg8, MINITCOND = '0')
 #   CREATE CAST (json AS i64) WITH FUNCTION json_len(json) AS ASSIGNMENT
 #   CREATE TABLE t (id i32 PRIMARY KEY, n i64)
 #   INSERT (1, 2)
 OPERATOR_TABLE = {
   functions: [fdef("add8", [fparam(nil, "i64"), fparam(nil, "i64")], "i64", "int64_add"),
               fdef("neg8", [fparam(nil, "i64")], "i64", "int64_neg"),
+              fdef("sub8", [fparam(nil, "i64"), fparam(nil, "i64")], "i64", "int64_sub"),
               odef("###", "i64", "i64", "add8", commutator: "###"),
               odef("!!", nil, "i64", "neg8"),
               adef("s1", ["i64"], "add8", "i64"),
               adef("s2", ["i64"], "add8", "i64", finalfunc: "neg8", initcond: "10"),
+              adef("s0", [], "neg8", "i64", initcond: "1"),
+              adef("s3", ["i64"], "add8", "i64", moving: ["add8", "sub8", "i64", "neg8"], minitcond: "0",
+                    combinefunc: "add8"),
               cdef("json", "i64", "json_len", context: 1)],
   tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("n", "i64")], rows: [[1, 2]] }]
 }.freeze
@@ -4664,7 +4681,13 @@ def def_entry_body(d)
     out = str.(d[:name]) + u16(d[:args].size)
     d[:args].each { |a| out << str.(a) }
     out << str.(d[:sfunc]) << str.(d[:stype]) << str.(d[:finalfunc])
-    out << (d[:initcond] ? [1].pack("C") + u32(d[:initcond].bytesize) + d[:initcond].b : [0].pack("C"))
+    flags = (d[:initcond] ? 1 : 0) | (d[:moving] ? 2 : 0) | (d[:minitcond] ? 4 : 0) | (d[:combinefunc] ? 8 : 0)
+    out << [flags].pack("C")
+    out << u32(d[:initcond].bytesize) << d[:initcond].b if d[:initcond]
+    d[:moving]&.each { |m| out << str.(m) }
+    out << u32(d[:minitcond].bytesize) << d[:minitcond].b if d[:minitcond]
+    out << str.(d[:combinefunc]) if d[:combinefunc]
+    out
   when :cast
     str.(d[:source]) + str.(d[:target]) + str.(d[:function]) + [d[:context]].pack("C")
   else function_entry_body(d)
@@ -4700,14 +4723,27 @@ def decode_def_entry(group, key_name, buf)
         args = Array.new(cb.unpack1("n")) { str.() }
         a = adef(name, args, str.(), str.(), finalfunc: opt.(str.()))
         flags = byte.()
-        raise "an aggregate entry has unknown flag bits" unless (flags & ~1).zero?
+        raise "an aggregate entry has unknown flag bits" unless (flags & ~15).zero?
+        raise "an aggregate entry has a moving initial condition without a moving implementation" if flags & 4 != 0 && flags & 2 == 0
 
-        if flags & 1 != 0
+        long = lambda do
           lb, pos = take(buf, pos, 4)
           t, pos = take(buf, pos, lb.unpack1("N"))
-          a[:initcond] = t.dup.force_encoding("UTF-8")
+          t.dup.force_encoding("UTF-8")
         end
-        raise "an aggregate entry has an empty field" if name.empty? || args.empty? || a[:sfunc].empty? || a[:stype].empty?
+        a[:initcond] = long.() if flags & 1 != 0
+        if flags & 2 != 0
+          m = Array.new(4) { str.() }
+          raise "an aggregate entry has an empty moving field" if m[0..2].any?(&:empty?)
+
+          a[:moving] = [m[0], m[1], m[2], opt.(m[3])]
+        end
+        a[:minitcond] = long.() if flags & 4 != 0
+        if flags & 8 != 0
+          a[:combinefunc] = str.()
+          raise "an aggregate entry has an empty combine function" if a[:combinefunc].empty?
+        end
+        raise "an aggregate entry has an empty field" if name.empty? || a[:sfunc].empty? || a[:stype].empty?
 
         a
       else

@@ -17,12 +17,21 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 77)
+## Version scope (`format_version` 78)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **78** — **aggregate extras** ([../design/builtin-registration.md](../design/builtin-registration.md)
+§3.4 item 3). The *Aggregate entry* gains three optional parts behind new `flags` bits: bit 1 the
+moving-aggregate implementation (`MSFUNC`, `MINVFUNC`, `MSTYPE`, `MFINALFUNC`), bit 2 the `MINITCOND`
+text and bit 3 the `COMBINEFUNC` name, each after the `INITCOND` in that order; and `arg_count` may be
+0, an aggregate over `*` (keyed `name()`). No other byte changes: a file whose aggregates use none of
+these is byte-identical to v77 apart from the version byte and the meta CRC. The `operator_table`
+golden adds `s0(*)` and `s3(i64)`, the latter with a moving implementation, a moving initial
+condition and a combine function. Readers accept only the exact current version.
 
 `format_version` **77** — **operator, aggregate and cast definitions**
 ([../design/builtin-registration.md](../design/builtin-registration.md) D12, step D12b). `CREATE
@@ -34,8 +43,7 @@ no *Type directory entry*. No other byte changes: a file with no such definition
 v76 apart from the version byte and the meta CRC, and the new `operator_table` golden pins a binary
 operator with a commutator, a prefix operator, two aggregates (one with a final function and an
 initial condition) and an assignment cast. A file opens whether or not its environment has the
-functions a definition names: such a definition loads inert. Readers accept only the exact current
-version.
+functions a definition names: such a definition loads inert.
 
 `format_version` **76** — **function definitions** ([../design/builtin-registration.md](../design/builtin-registration.md)
 D12, step D12a). A `CREATE FUNCTION … LANGUAGE internal` definition is a catalog object: catalog group
@@ -2011,25 +2019,37 @@ A link names a symbol, the partner's operand types following from the operator's
 00                             restrict opaque
 ```
 
-### Aggregate entry (group `13`, v77)
+### Aggregate entry (group `13`, v77; v78 extras)
 
 One entry per aggregate definition (`CREATE AGGREGATE`). The key's name is the aggregate's name, `(`,
-its argument types' spellings joined by `,`, and `)`: `s2(i64)`. The body:
+its argument types' spellings joined by `,`, and `)`: `s2(i64)`; an aggregate over `*` has none:
+`s0()`. The body:
 
 | field | encoding |
 |---|---|
 | `name` | `u16` length ‖ UTF-8, non-empty (the key's) |
-| `arg_count` | `u16`, at least 1 |
+| `arg_count` | `u16`; 0 for an aggregate over `*` (v78) |
 | per argument: `type` | `u16` length ‖ UTF-8 |
 | `sfunc` | `u16` length ‖ UTF-8, non-empty: the transition function, over `(stype, args…)` |
 | `stype` | `u16` length ‖ UTF-8, non-empty: the state type |
 | `finalfunc` | `u16` length ‖ UTF-8: the final function over `(stype)`, or empty |
-| `flags` | `u8`: bit 0 has an initial condition; other bits `XX001` |
+| `flags` | `u8`: bit 0 has an initial condition; bit 1 has a moving implementation (v78); bit 2 has a moving initial condition (v78, only with bit 1); bit 3 has a combine function (v78); other bits, or bit 2 without bit 1, `XX001` |
 | `initcond` | `u32` length ‖ UTF-8: the `INITCOND` text — **only when bit 0 is set** |
+| `msfunc` | `u16` length ‖ UTF-8, non-empty: the moving transition function over `(mstype, args…)` — **only when bit 1 is set** (with the next three) |
+| `minvfunc` | `u16` length ‖ UTF-8, non-empty: the inverse transition function over `(mstype, args…)` |
+| `mstype` | `u16` length ‖ UTF-8, non-empty: the moving state type |
+| `mfinalfunc` | `u16` length ‖ UTF-8: the moving final function over `(mstype)`, or empty |
+| `minitcond` | `u32` length ‖ UTF-8: the `MINITCOND` text — **only when bit 2 is set** |
+| `combinefunc` | `u16` length ‖ UTF-8, non-empty: the combine function over `(stype, stype)` — **only when bit 3 is set**; recorded, never called |
 
 `CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10')` is the body
 `00 02 73 32 | 00 01 | 00 03 69 36 34 | 00 04 61 64 64 38 | 00 03 69 36 34 | 00 04 6E 65 67 38 | 01 | 00
-00 00 02 31 30`.
+00 00 02 31 30`. `CREATE AGGREGATE s0(*) (SFUNC = neg8, STYPE = i64, INITCOND = '1')` is `00 02 73 30 |
+00 00 | 00 04 6E 65 67 38 | 00 03 69 36 34 | 00 00 | 01 | 00 00 00 01 31`, and `CREATE AGGREGATE s3(i64)
+(SFUNC = add8, STYPE = i64, COMBINEFUNC = add8, MSFUNC = add8, MINVFUNC = sub8, MSTYPE = i64, MFINALFUNC
+= neg8, MINITCOND = '0')` is `00 02 73 33 | 00 01 | 00 03 69 36 34 | 00 04 61 64 64 38 | 00 03 69 36 34
+| 00 00 | 0E | 00 04 61 64 64 38 | 00 04 73 75 62 38 | 00 03 69 36 34 | 00 04 6E 65 67 38 | 00 00 00 01
+30 | 00 04 61 64 64 38`.
 
 ### Cast entry (group `14`, v77)
 

@@ -441,6 +441,7 @@ func NewHostIntType(string, string, HostIntClass, HostIntInput, HostIntOutput) *
 func NewHostLaneAggregate(string, []string, string, string, HostAggregateLaneStep) *HostAggregate
 func NewHostLaneFunction(string, []string, string, HostLaneKernel) *HostFunction
 func NewHostOperator(string, string, string, string) *HostOperator
+func NewHostPrefixOperator(string, string, string) *HostOperator
 func NewHostType(string, string, HostTypeInput, HostTypeOutput) *HostType
 func NewKernel(string, []KernelSlot, KernelSlot, HostKernel) *Kernel
 func NewLaneKernel(string, []KernelSlot, KernelSlot, HostLaneKernel) *Kernel
@@ -526,11 +527,17 @@ method (*EnvironmentBuilder) RegisterOperator(*HostOperator) error
 method (*EnvironmentBuilder) RegisterType(*HostType) error
 method (*EnvironmentBuilder) SetClockSource(ClockSource)
 method (*EnvironmentBuilder) SetRandomSource(RandomSource)
+method (*HostAggregate) KeepsInputs() *HostAggregate
 method (*HostAggregate) OrderDependent() *HostAggregate
 method (*HostAggregate) WithComponentID(string) *HostAggregate
 method (*HostAggregate) WithCost(int64) *HostAggregate
 method (*HostAggregate) WithFinal(HostAggregateFinal) *HostAggregate
 method (*HostAggregate) WithInitial(Value) *HostAggregate
+method (*HostAggregate) WithMoving(string, HostAggregateStep, HostAggregateStep) *HostAggregate
+method (*HostAggregate) WithMovingFinal(HostAggregateFinal) *HostAggregate
+method (*HostAggregate) WithMovingInitial(Value) *HostAggregate
+method (*HostAggregate) WithStrict(bool) *HostAggregate
+method (*HostAggregate) WithVolatility(Volatility) *HostAggregate
 method (*HostContext) ArgType(int) TypeInfo
 method (*HostContext) Charge(int64) error
 method (*HostContext) CheckCancel() error
