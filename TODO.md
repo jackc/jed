@@ -47,6 +47,17 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     `count(*) WITHIN GROUP (ORDER BY a)` is 42883 in jed and 42809 in PG. Then pin them in the corpus.
   - [ ] _follow-on:_ `FROM f()` (an empty argument list) fails to parse (42601), and a scalar
     function in `FROM` (`FROM lower('a')`) is unsupported (42883); PG accepts both.
+- [ ] **Literal and cast follow-ons after PG-typed integer literals** (builtin-registration.md §8
+  items 16–17). Each differs from PostgreSQL and was outside those decisions:
+  - int → f32/f64 and decimal → f32/f64 are implicit casts in PG and explicit in jed; an integer
+    literal beside an f64 in `COALESCE` / `CASE` / `UNION` is 42804 (float strictness).
+  - integer widths stay interchangeable in an `unnest(record[])` column-definition list
+    (composite.md §13), whose reason (the i64 literal) is gone.
+  - `INSERT … SELECT 100000 WHERE false` into an i16 column succeeds (PG 22003 at plan);
+    `DEFAULT 100000` on an i16 column fails at CREATE (PG at insert).
+  - `5000000000::boolean` is 42804 (PG 42846); `to_hex(-1)` is `ffffffffffffffff` (PG `ffffffff`);
+    `i64range @> 2` is true (PG 42883); `$1 = $2` types the parameters i64 (PG text).
+  - the host APIs read every integer as one 64-bit kind (TS `bigint` for an i32 column).
 - [ ] **Dependency on an overloaded definition is by re-resolution.** `DROP AGGREGATE tsum(i32)`
   while a view uses `tsum(x)` over an `i32` column succeeds when a `tsum(i64)` remains: the view
   re-resolves to the other overload with the same plan print and is not counted as a dependent. A
