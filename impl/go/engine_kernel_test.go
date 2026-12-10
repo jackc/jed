@@ -327,12 +327,88 @@ func TestEngineKernelResultRange(t *testing.T) {
 	}
 }
 
-// A function naming an engine kernel cannot back a registered cast (0A000).
-func TestEngineKernelCastRejected(t *testing.T) {
+// Kernel casts (builtin-registration.md §3.5 item 3): a function naming an engine kernel backs a
+// cast, and a cast names an integer conversion kernel directly with no function. Each runs as the
+// kernel's built-in node, on one value and element-wise, with the result type's own range error.
+func TestEngineKernelCasts(t *testing.T) {
 	t.Parallel()
 	b := kernelTypesBuilder(t)
 	if err := b.RegisterFunction(NewEngineKernelFunction("m_abs", []string{"money"}, "cents", "int64_abs")); err != nil {
 		t.Fatal(err)
 	}
-	wantCode(t, b.RegisterCast("money", "cents", "m_abs", CastExplicit), "0A000")
+	for _, c := range []*HostCast{
+		NewHostCast("money", "cents", "m_abs", CastExplicit),
+		NewEngineKernelCast("small", "money", "int16_to_int64", CastImplicit).WithCost(2),
+		NewEngineKernelCast("money", "small", "int64_to_int16", CastAssignment),
+		NewEngineKernelCast("i32", "small", "int32_to_int16", CastExplicit),
+	} {
+		if err := b.RegisterCast(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := dbExt(t, b.Build(), "CREATE TABLE t (id i64 PRIMARY KEY, m money, p small)",
+		"INSERT INTO t VALUES (1, '$-5', '$7'), (2, '$40000', '$-3')")
+	for _, c := range []struct{ sql, want string }{
+		{"SELECT CAST(m AS cents) FROM t WHERE id = 1", "$5"},
+		{"SELECT p::money FROM t WHERE id = 1", "$7"},
+		{"SELECT CAST(12::i32 AS small)", "$12"},
+		{"SELECT CAST('{$1,NULL,$-2}'::small[] AS money[])", "{$1,NULL,$-2}"},
+		{"SELECT count(*) FROM t WHERE m = p", "0"},
+	} {
+		if v := oneVal(t, s, c.sql); v.String() != c.want {
+			t.Fatalf("%s: %v, want %s", c.sql, v, c.want)
+		}
+	}
+	for _, c := range []struct{ sql, message string }{
+		{"SELECT m::small FROM t WHERE id = 2", "value out of range for type small"},
+		{"SELECT CAST(40000::i32 AS small)", "value out of range for type small"},
+	} {
+		_, err := queryOutcome(s, c.sql, nil)
+		wantCode(t, err, "22003")
+		if !strings.HasSuffix(err.Error(), c.message) {
+			t.Fatalf("%s: %q, want %q", c.sql, err.Error(), c.message)
+		}
+	}
+	// The kernel cast's entry is no SQL-callable function.
+	_, err := queryOutcome(s, `SELECT ""(p) FROM t`, nil)
+	if err == nil {
+		t.Fatal(`""(p): want an error`)
+	}
+}
+
+// RegisterCast's errors (builtin-registration.md D1, D9, §3.5): ownership (42501, before the same-type
+// check), a coercion cost on a non-implicit cast or below 1 (22023), an unknown kernel (42883), a
+// kernel whose contract does not admit the pair (22023), and a duplicate pair (42710).
+func TestRegisterCastErrors(t *testing.T) {
+	t.Parallel()
+	b := kernelTypesBuilder(t)
+	if err := b.RegisterFunction(NewHostFunction("i_to_d", []string{"i32"}, "decimal", func(_ *HostContext, a []Value) (Value, error) { return DecimalValue(Decimal{}), nil })); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RegisterCast(NewEngineKernelCast("small", "money", "int16_to_int64", CastImplicit)); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		cast *HostCast
+		want string
+	}{
+		{NewHostCast("i32", "decimal", "i_to_d", CastExplicit), "42501"},
+		{NewHostCast("boolean", "numeric", "i_to_d", CastAssignment), "42501"},
+		{NewEngineKernelCast("i32", "i64", "int32_to_int64", CastImplicit), "42501"},
+		{NewHostCast("i32", "i32", "nosuch", CastExplicit), "42501"},
+		{NewHostCast("nosuch", "money", "f", CastExplicit), "42704"},
+		{NewHostCast("money", "money", "f", CastExplicit), "42P17"},
+		{NewEngineKernelCast("money", "small", "int64_to_int16", CastExplicit).WithCost(1), "22023"},
+		{NewEngineKernelCast("small", "cents", "int16_to_int64", CastImplicit).WithCost(0), "22023"},
+		{NewEngineKernelCast("small", "cents", "nosuch", CastImplicit), "42883"},
+		{NewEngineKernelCast("money", "cents", "int16_to_int64", CastImplicit), "22023"},
+		{NewEngineKernelCast("small", "cents", "int16_add", CastImplicit), "22023"},
+		{NewEngineKernelCast("small", "money", "int16_to_int64", CastExplicit), "42710"},
+	} {
+		wantCode(t, b.RegisterCast(c.cast), c.want)
+	}
+	// A refused kernel cast leaves no function entry behind.
+	if n := len(b.functions); n != 2 {
+		t.Fatalf("builder has %d function entries, want 2", n)
+	}
 }

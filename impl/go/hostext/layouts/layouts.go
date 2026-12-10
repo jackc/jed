@@ -41,9 +41,14 @@ var (
 	ord16 = jed.NewHostIntType("ord16", ComponentID, jed.HostInt16, ordInput, ordOutput)
 	ord32 = jed.NewHostIntType("ord32", ComponentID, jed.HostInt32, ordInput, ordOutput)
 	ord64 = jed.NewHostIntType("ord64", ComponentID, jed.HostInt64, ordInput, ordOutput)
-	hex3  = jed.NewHostBytesType("hex3", ComponentID, 3, hexInput(3), hexOutput)
-	hex8  = jed.NewHostBytesType("hex8", ComponentID, 8, hexInput(8), hexOutput)
-	hex16 = jed.NewHostBytesType("hex16", ComponentID, 16, hexInput(16), hexOutput)
+	// wide16, wide32 and wide64 are a widening chain of the integer classes, joined by implicit
+	// kernel casts with graded coercion costs (Register).
+	wide16 = jed.NewHostIntType("wide16", ComponentID, jed.HostInt16, ordInput, ordOutput)
+	wide32 = jed.NewHostIntType("wide32", ComponentID, jed.HostInt32, ordInput, ordOutput)
+	wide64 = jed.NewHostIntType("wide64", ComponentID, jed.HostInt64, ordInput, ordOutput)
+	hex3   = jed.NewHostBytesType("hex3", ComponentID, 3, hexInput(3), hexOutput)
+	hex8   = jed.NewHostBytesType("hex8", ComponentID, 8, hexInput(8), hexOutput)
+	hex16  = jed.NewHostBytesType("hex16", ComponentID, 16, hexInput(16), hexOutput)
 	// icase and opaque are varbytes types of the two kinds of host-types.md §2.3: icase compares by
 	// a custom key (its text with ASCII letters lowered), opaque is not comparable.
 	icase  = jed.NewHostType("icase", ComponentID, textInput, textOutput).WithKey(icaseKey)
@@ -365,25 +370,19 @@ func functions() []function {
 		_ = args[0].Scan(&b)
 		return jed.HostBoolValue("ord64", b), nil
 	})
-	// bool_to_decimal and i16_to_bool back the casts between two built-in types (host-types.md §11.1,
-	// layout-classes.md §13.9): boolean → decimal explicit and i16 → boolean assignment, pairs with
-	// no cast in jed or PostgreSQL.
-	add("bool_to_decimal", []string{"bool"}, "decimal", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
-		var b bool
-		_ = args[0].Scan(&b)
-		n := "0"
-		if b {
-			n = "1"
-		}
-		d, err := jed.ParseDecimal(n)
-		if err != nil {
-			return jed.Value{}, err
-		}
-		return jed.DecimalValue(d), nil
-	})
-	add("i16_to_bool", []string{"i16"}, "bool", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
-		return jed.BoolValue(intArg(args[0]) != 0), nil
-	})
+	// widest and rung grade the wide16 → wide32 → wide64 chain's coercion costs (host-types.md §6.2,
+	// builtin-registration.md D9): each names the overload it ran.
+	for _, w := range []string{"wide32", "wide64"} {
+		add("widest", []string{w}, "text", func(_ *jed.HostContext, _ []jed.Value) (jed.Value, error) {
+			return jed.TextValue(w), nil
+		})
+	}
+	for _, sig := range [][]string{{"wide32", "wide64"}, {"wide64", "wide32"}} {
+		label := sig[0] + "," + sig[1]
+		add("rung", sig, "text", func(_ *jed.HostContext, _ []jed.Value) (jed.Value, error) {
+			return jed.TextValue(label), nil
+		})
+	}
 	// json_size, jsonb_count and path_size take the json types (host-types.md §2.2, §11.1): any
 	// preloaded type may be a host function's parameter.
 	add("json_size", []string{"json"}, "i64", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
@@ -772,10 +771,10 @@ func componentOf(name string, args []string) string {
 	return ComponentID + "/" + name + "(" + strings.Join(args, ",") + ")"
 }
 
-// Register adds the fourteen types, their functions, json_size, jsonb_count, path_size, lower(icase),
-// mod(ord64, ord64) and twice(text), the
-// i64/ord64, i64/step64 and boolean/flag casts, the implicit label → text cast, the boolean →
-// decimal and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`,
+// Register adds the seventeen types, their functions, json_size, jsonb_count, path_size,
+// lower(icase), mod(ord64, ord64), twice(text), widest and rung, the i64/ord64, i64/step64 and
+// boolean/flag casts, the implicit label → text cast, the wide chain's kernel casts, `ord64 + i64`,
+// `ord64 <-> ord64`,
 // `ord64 ^ ord64`, `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six
 // lane-kernel functions, the six aggregates, the seven context functions, the twelve
 // engine-kernel functions with their four operators, the thirteen generic-signature functions
@@ -784,7 +783,7 @@ func componentOf(name string, args []string) string {
 // functions and set kernels, the eleven window functions (windowFunctions) and three window kernels
 // (windowKernels), and last the ordered-set aggregates and their kernel (registerOrderedSet).
 func Register(b *jed.EnvironmentBuilder) error {
-	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled} {
+	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, wide16, wide32, wide64} {
 		if err := b.RegisterType(t); err != nil {
 			return err
 		}
@@ -811,13 +810,13 @@ func Register(b *jed.EnvironmentBuilder) error {
 			return err
 		}
 	}
-	if err := b.RegisterCast("i64", "ord64", "ord64", jed.CastAssignment); err != nil {
+	if err := b.RegisterCast(jed.NewHostCast("i64", "ord64", "ord64", jed.CastAssignment)); err != nil {
 		return err
 	}
-	if err := b.RegisterCast("ord64", "i64", "ord_value", jed.CastExplicit); err != nil {
+	if err := b.RegisterCast(jed.NewHostCast("ord64", "i64", "ord_value", jed.CastExplicit)); err != nil {
 		return err
 	}
-	if err := b.RegisterCast("label", "text", "label_text", jed.CastImplicit); err != nil {
+	if err := b.RegisterCast(jed.NewHostCast("label", "text", "label_text", jed.CastImplicit)); err != nil {
 		return err
 	}
 	for _, op := range []*jed.HostOperator{
@@ -834,23 +833,30 @@ func Register(b *jed.EnvironmentBuilder) error {
 			return err
 		}
 	}
-	if err := b.RegisterCast("i64", "step64", "step64", jed.CastAssignment); err != nil {
+	if err := b.RegisterCast(jed.NewHostCast("i64", "step64", "step64", jed.CastAssignment)); err != nil {
 		return err
 	}
-	if err := b.RegisterCast("step64", "i64", "step_value", jed.CastExplicit); err != nil {
+	if err := b.RegisterCast(jed.NewHostCast("step64", "i64", "step_value", jed.CastExplicit)); err != nil {
 		return err
 	}
-	if err := b.RegisterCast("bool", "flag", "flag", jed.CastAssignment); err != nil {
+	if err := b.RegisterCast(jed.NewHostCast("bool", "flag", "flag", jed.CastAssignment)); err != nil {
 		return err
 	}
-	if err := b.RegisterCast("flag", "bool", "flag_value", jed.CastExplicit); err != nil {
+	if err := b.RegisterCast(jed.NewHostCast("flag", "bool", "flag_value", jed.CastExplicit)); err != nil {
 		return err
 	}
-	if err := b.RegisterCast("bool", "decimal", "bool_to_decimal", jed.CastExplicit); err != nil {
-		return err
-	}
-	if err := b.RegisterCast("i16", "bool", "i16_to_bool", jed.CastAssignment); err != nil {
-		return err
+	// The wide chain: implicit casts computed directly by the integer conversion kernels, graded by
+	// their coercion costs as jed's integer widenings are (1 a step, 2 two steps), and a narrowing
+	// assignment cast back (builtin-registration.md §3.5 items 2–3).
+	for _, c := range []*jed.HostCast{
+		jed.NewEngineKernelCast("wide16", "wide32", "int16_to_int32", jed.CastImplicit).WithCost(1),
+		jed.NewEngineKernelCast("wide32", "wide64", "int32_to_int64", jed.CastImplicit).WithCost(1),
+		jed.NewEngineKernelCast("wide16", "wide64", "int16_to_int64", jed.CastImplicit).WithCost(2),
+		jed.NewEngineKernelCast("wide64", "wide16", "int64_to_int16", jed.CastAssignment),
+	} {
+		if err := b.RegisterCast(c); err != nil {
+			return err
+		}
 	}
 	for _, f := range laneFunctions() {
 		hf := jed.NewHostLaneFunction(f.name, f.args, f.result, f.kernel).

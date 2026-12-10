@@ -86,15 +86,15 @@ func TestHostTypeRegistrationErrors(t *testing.T) {
 		want         string
 	}{
 		{"nope", "text", "blob_text", "42704"},
-		// Two built-in types are no longer refused outright (layout-classes.md §13.9 item 4): the
-		// function check comes first.
-		{"i32", "text", "blob_text", "42883"},
+		// A cast between two built-in types is refused, before its function is looked up: the
+		// registering component owns neither type (builtin-registration.md D1).
+		{"i32", "text", "blob_text", "42501"},
 		{"blob", "blob", "blob_id", "42P17"},
 		{"blob", "text", "missing", "42883"},
 		{"blob", "text", "blob_text", ""},
 		{"blob", "text", "blob_text", "42710"},
 	} {
-		if got := stateOf(b.RegisterCast(c.src, c.dst, c.fn, jed.CastExplicit)); got != c.want {
+		if got := stateOf(b.RegisterCast(jed.NewHostCast(c.src, c.dst, c.fn, jed.CastExplicit))); got != c.want {
 			t.Errorf("RegisterCast(%s, %s, %s): got %s, want %s", c.src, c.dst, c.fn, got, c.want)
 		}
 	}
@@ -645,7 +645,7 @@ func TestHostTypeCategory(t *testing.T) {
 		}
 	}
 	for _, c := range []struct{ source, target, fn string }{{"one", "i64", "one_i64"}, {"two", "i32", "two_i32"}, {"two", "i64", "two_i64"}} {
-		if err := b.RegisterCast(c.source, c.target, c.fn, jed.CastImplicit); err != nil {
+		if err := b.RegisterCast(jed.NewHostCast(c.source, c.target, c.fn, jed.CastImplicit)); err != nil {
 			t.Fatal(err)
 		}
 	}

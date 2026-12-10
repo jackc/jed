@@ -174,6 +174,15 @@ var engineKernelBinders = func() map[string]kernelBinder {
 			return &rExpr{kind: reNeg, operand: a[0], result: carrier}
 		}
 		m[class+"_abs"] = scalar(sfAbs, scalarNone)
+		for _, to := range []string{"int16", "int32", "int64"} {
+			if to != class {
+				// An integer conversion: a cast node at the target class's carrier, whose kernel
+				// binding makes it a lane-value conversion (evalKernelIntConvert).
+				m[class+"_to_"+to] = func(a []*rExpr, carrier scalarType) *rExpr {
+					return &rExpr{kind: reCast, operand: a[0], result: carrier}
+				}
+			}
+		}
 	}
 	return m
 }()
@@ -194,12 +203,22 @@ type kernelBinding struct {
 	// def marks the call of a database's function definition (funcdef.go): its persisted uses name
 	// the definition and record no host dependency.
 	def bool
+	// castKernel marks the node of a cast computed directly by a kernel (NewEngineKernelCast), which
+	// records no dependency.
+	castKernel bool
 }
 
 // engineKernelCallNode binds a call of host function id, which names an engine kernel, to the
 // built-in node that runs the kernel (hostCallNode's form for such a function).
 func engineKernelCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bool) (*rExpr, resolvedType) {
 	fn := reg.function(id)
+	node := engineKernelNode(fn, id, label, rargs, op)
+	return node, fn.result.resolved()
+}
+
+// engineKernelNode is the built-in node running function fn's engine kernel over rargs, bound as
+// registration id (engineKernelCallNode).
+func engineKernelNode(fn *hostFuncEntry, id int, label string, rargs []*rExpr, op bool) *rExpr {
 	carrier := scalarNone
 	if fn.result.isHost() {
 		carrier = hostClassCarrier(fn.result.host.class())
@@ -207,12 +226,29 @@ func engineKernelCallNode(reg *hostRegistry, id int, label string, rargs []*rExp
 		carrier = fn.result.scalar
 	}
 	node := engineKernelBinders[fn.ekernel.name](rargs, carrier)
-	k := &kernelBinding{fn: id, label: label, op: op, def: fn.def != nil}
+	k := &kernelBinding{fn: id, label: label, op: op, def: fn.def != nil, castKernel: fn.castKernel}
 	if fn.result.isHost() {
 		k.hostResult = fn.result.host
 	}
 	node.kreg = k
-	return node, fn.result.resolved()
+	return node
+}
+
+// callEngineKernel runs function fn's engine kernel on one row of argument values: the per-value
+// call of a cast's function (an array's elements, a reconciled IN list or subquery, a set
+// operation's column), whose loop has charged the kernel's cost, so the node runs on a scratch
+// meter rather than charging it again.
+func (fn *hostFuncEntry) callEngineKernel(ctx *HostContext, vals []Value) (Value, error) {
+	cols := make([]*rExpr, len(fn.argTypes))
+	for i, t := range fn.argTypes {
+		cols[i] = &rExpr{kind: reColumn, index: i, result: t.scalar}
+	}
+	node := engineKernelNode(fn, -1, fn.ekernel.name, cols, false)
+	db := ctx.db
+	if db == nil {
+		db = &engine{}
+	}
+	return node.eval(storedRow(vals), &evalEnv{exec: db, rng: ctx.rng}, db.session.scratchMeter())
 }
 
 // intResult is an integer kernel's result as the node's declared type: v itself for a built-in
@@ -227,6 +263,23 @@ func (k *kernelBinding) intResult(v Value, err error) (Value, error) {
 		return Value{}, err
 	}
 	return hostIntValueOf(k.hostResult, v.num), nil
+}
+
+// evalKernelIntConvert is an integer conversion kernel's evaluation (int16_to_int32 …, a reCast node
+// bound from a registration): the source's lane value, checked against the target class's range
+// (22003, the host result type's own error over one), bound to the declared result.
+func (e *rExpr) evalKernelIntConvert(v Value) (Value, error) {
+	n := v.num
+	if !e.result.InRange(n) {
+		if e.kreg.hostResult != nil {
+			return e.kreg.intResult(Value{}, overflowErr(e.result))
+		}
+		return Value{}, overflowErr(e.result)
+	}
+	if e.kreg.hostResult != nil {
+		return e.kreg.intResult(IntValue(n), nil)
+	}
+	return IntValue(n), nil
 }
 
 // kregEqual reports whether two nodes' kernel bindings are the same registration (or both absent),

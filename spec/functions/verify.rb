@@ -845,7 +845,7 @@ end
 
 # (22) the engine-kernel catalog (kernels.toml).
 KERNEL_FIELDS = %w[name args result volatility strict traps preserves_equality errors cost builtin].freeze
-KERNEL_OPTIONAL = %w[result_byte_cost keeps_inputs].freeze
+KERNEL_OPTIONAL = %w[result_byte_cost keeps_inputs builtin_cast].freeze
 
 # The value range an integer layout class holds: a two's-complement integer of its body width.
 def class_range(cls)
@@ -889,6 +889,7 @@ def check_kernels(operators, scalars, error_codes)
   scalar_by_id = (scalars["type"] || []).to_h { |t| [t["id"], t] }
   scalar_ids = scalar_by_id.keys.to_set
   units = TomlRB.load_file(File.join(SPEC_DIR, "cost", "schedule.toml"))["unit"].map { |u| u["id"] }.to_set
+  casts = TomlRB.load_file(File.join(SPEC_DIR, "types", "casts.toml"))["cast"]
   dup = kernels.map { |k| k["name"] }.tally.select { |_, n| n > 1 }.keys
   fail!("kernels.toml: duplicate kernel name #{dup.join(', ')}") unless dup.empty?
 
@@ -921,8 +922,24 @@ def check_kernels(operators, scalars, error_codes)
     end
     fail!("kernel #{id}: builtin must be an array") unless k["builtin"].is_a?(Array)
     k["builtin"].each { |b| check_kernel_builtin(k, b, operators, scalar_by_id, class_by_id) }
+    Array(k["builtin_cast"]).each { |c| check_kernel_cast(k, c, casts, scalar_by_id, class_by_id) }
   end
   kernels
+end
+
+# One `builtin_cast` of kernel k against the casts.toml row it names: the row exists, its types meet
+# the kernel's slots, and its traps (absent => true) and preserves_equality are the kernel's.
+def check_kernel_cast(k, c, casts, scalar_by_id, class_by_id)
+  id = k["name"]
+  fail!("kernel #{id}: builtin_cast #{c.inspect} needs exactly from and to") unless c.is_a?(Hash) && c.keys.sort == %w[from to]
+  fail!("kernel #{id}: builtin_cast needs a one-argument kernel") unless k["args"].length == 1
+  pair = "#{c['from']} -> #{c['to']}"
+  row = casts.find { |r| r["from"] == c["from"] && r["to"] == c["to"] }
+  fail!("kernel #{id}: builtin_cast #{pair} is no casts.toml row") unless row
+  fail!("kernel #{id}: builtin_cast #{pair}: #{c['from']} does not meet the argument slot") unless slot_admits?(k["args"][0], c["from"], scalar_by_id, class_by_id)
+  fail!("kernel #{id}: builtin_cast #{pair}: #{c['to']} does not meet the result slot") unless slot_admits?(k["result"], c["to"], scalar_by_id, class_by_id)
+  fail!("kernel #{id}: builtin_cast #{pair}: traps differs from casts.toml") unless row.fetch("traps", true) == k["traps"]
+  fail!("kernel #{id}: builtin_cast #{pair}: preserves_equality differs from casts.toml") unless row.fetch("preserves_equality", false) == k["preserves_equality"]
 end
 
 # One `builtin` signature of kernel k against the catalog row it names.

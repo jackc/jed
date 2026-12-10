@@ -58,12 +58,6 @@ func (r *hostRegistry) indexCasts() {
 	for i := range r.casts {
 		c := &r.casts[i]
 		r.castIndex[castKeyOf(c.source, c.target)] = castEntry{context: c.context, host: c}
-		if isBuiltinCastSig(c.source) && isBuiltinCastSig(c.target) {
-			if r.builtinCastTargets == nil {
-				r.builtinCastTargets = map[string]bool{}
-			}
-			r.builtinCastTargets[c.target.CanonicalName()] = true
-		}
 	}
 }
 
@@ -77,86 +71,6 @@ func (r *hostRegistry) lookupCast(source, target hostSigType) (castEntry, bool) 
 	}
 	e, ok := r.castIndex[k]
 	return e, ok
-}
-
-// castsBuiltinInto reports a registered cast between two built-in types whose target is target: the
-// only case the explicit cast's probe (resolveBuiltinRegisteredCast) runs.
-func (r *hostRegistry) castsBuiltinInto(target scalarType) bool {
-	return r != nil && r.builtinCastTargets[scalarSig(target).CanonicalName()]
-}
-
-// castsBetweenBuiltins reports any registered cast between two built-in types.
-func (r *hostRegistry) castsBetweenBuiltins() bool {
-	return r != nil && len(r.builtinCastTargets) > 0
-}
-
-// registeredBuiltinCast is the registered cast from from to to when both are built-in types and the
-// registry's entry for the pair is registered and applies in ctx; nil otherwise. A registered entry
-// between built-in types exists only for a pair with no preloaded one (host-types.md §5.2), so the
-// built-in resolution, which admits exactly the preloaded entries, never reaches it.
-func registeredBuiltinCast(reg *hostRegistry, from, to resolvedType, ctx CastContext) *hostCastEntry {
-	if !reg.castsBetweenBuiltins() {
-		return nil
-	}
-	src, ok1 := sigOfResolved(from)
-	dst, ok2 := sigOfResolved(to)
-	if !ok1 || !ok2 || !isBuiltinCastSig(src) || !isBuiltinCastSig(dst) || src.equal(dst) {
-		return nil
-	}
-	e, ok := reg.lookupCast(src, dst)
-	if !ok || e.preloaded() || !e.appliesIn(ctx) {
-		return nil
-	}
-	return e.host
-}
-
-// resolveBuiltinRegisteredCast resolves CAST(x AS T) between two built-in types by a registered
-// cast of the pair (layout-classes.md §13.9 item 5): the cast function's call, then the typmod step
-// for a modified target. done=false leaves the cast to the built-in resolution, which admits the
-// preloaded entries; it runs only when the environment registers a cast between built-in types into
-// T, and then resolves the operand as the built-in resolution would (an untyped literal or parameter
-// keeps the built-in path), rewinding everything the probe changed when no registered entry applies
-// (probeMark).
-func resolveBuiltinRegisteredCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
-	reg := hostRegistryOf(s)
-	c := e.Cast
-	in := c.Inner
-	if !reg.castsBetweenBuiltins() || isAdaptableOperand(in) {
-		return nil, resolvedType{}, false, nil
-	}
-	if in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalNull {
-		return nil, resolvedType{}, false, nil
-	}
-	if _, isArr := cutArraySuffix(c.TypeName); isArr {
-		return nil, resolvedType{}, false, nil
-	}
-	target, ok := scalarTypeFromName(c.TypeName)
-	if !ok || !reg.castsBuiltinInto(target) {
-		return nil, resolvedType{}, false, nil
-	}
-	target, tm, err := resolveTypeAndTypmod(c.TypeName, c.TypeMod)
-	if err != nil {
-		return nil, resolvedType{}, false, nil
-	}
-	// The operand's context is the built-in resolution's: a boolean target types its operand as i32.
-	var ctx *scalarType
-	if target.IsBool() {
-		t := scalarInt32
-		ctx = &t
-	}
-	m := markProbe(ag, params)
-	rinner, ity, err := resolve(s, in, ctx, ag, params)
-	if err != nil {
-		return nil, resolvedType{}, true, err
-	}
-	hc := registeredBuiltinCast(reg, ity, resolvedTypeOf(target), CastExplicit)
-	if hc == nil {
-		rewindProbe(ag, params, m)
-		return nil, resolvedType{}, false, nil
-	}
-	noteHostCall(params, reg, hc.fn)
-	node, err := registeredCastTypmod(hostCastNode(reg, hc, rinner), target, tm, params)
-	return node, resolvedTypeOf(target), true, err
 }
 
 // registeredCastTypmod coerces a registered cast's result to a built-in target's type modifier, as

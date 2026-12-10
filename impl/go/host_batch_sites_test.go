@@ -222,7 +222,7 @@ func castEnv(t *testing.T, calls *hostCalls, batched bool, failAt string) *Envir
 	if err := b.RegisterFunction(f.WithVolatility(VolatilityImmutable).WithCost(5)); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.RegisterCast("up", "lo", "to_lo", CastImplicit); err != nil {
+	if err := b.RegisterCast(NewHostCast("up", "lo", "to_lo", CastImplicit)); err != nil {
 		t.Fatal(err)
 	}
 	return b.Build()

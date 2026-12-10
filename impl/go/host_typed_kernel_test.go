@@ -41,11 +41,11 @@ func TestTypedKernelRegistrationErrors(t *testing.T) {
 	// "any" is a pseudo-type's name, which no host type may take.
 	wantCode(t, NewEnvironmentBuilder().RegisterType(NewHostType("any", "x", nil, nil)), "42710")
 	// A registered cast's function runs per value with no call to prepare.
-	b := NewEnvironmentBuilder()
-	if err := b.RegisterFunction(NewHostFunction("to_text", []string{"i64"}, "text", typeKernel).WithPrepare(prep)); err != nil {
+	b := kernelTypesBuilder(t)
+	if err := b.RegisterFunction(NewHostFunction("to_text", []string{"money"}, "text", typeKernel).WithPrepare(prep)); err != nil {
 		t.Fatal(err)
 	}
-	wantCode(t, b.RegisterCast("i64", "text", "to_text", CastExplicit), "0A000")
+	wantCode(t, b.RegisterCast(NewHostCast("money", "text", "to_text", CastExplicit)), "0A000")
 }
 
 // The TypeInfo surface: kinds, names, containers and component identities, as a kernel reads them.

@@ -2,34 +2,48 @@
 # database's cast binds a (source, target) pair to a function of the source type returning the target
 # — a definition of the database or a preloaded function — applied in its context: explicitly
 # (CAST, ::), on assignment (INSERT, UPDATE) as well, or implicitly (a call's argument) as well, by
-# RegisterCast's rules (extensibility.md §4.2.1). The functions are the layouts extension's
-# json_size(json) → i64, ord32(i64) → ord32, ord_value(ord16) → i64 and ord_heavy(ord64) → i64,
-# and a definition over its describe kernel. Disk mode reopens before every record.
+# RegisterCast's rules (extensibility.md §4.2.1): the database registers no cast between two of
+# jed's own types (cast ownership, builtin-registration.md D1, 42501). The functions are the layouts
+# extension's json_size(json) → i64, ord32(i64) → ord32, ord_value(ord16|ord32) → i64 and
+# ord_heavy(ord64) → i64, and a definition over its describe kernel. Disk mode reopens before every record.
 # Cross-core-checked, not oracle-checked (the layouts types have no PostgreSQL counterpart).
-# requires: ddl.create_cast, ddl.create_function, ddl.create_table, ddl.check, ddl.view, host.types, host.builtin_casts, host.typed_kernels, dml.insert, dml.update, query.select, query.select_no_from, query.order_by, cast.explicit, types.i32, types.i64, types.text, types.json, types.enum
+# requires: ddl.create_cast, ddl.create_function, ddl.create_table, ddl.check, ddl.view, host.types, host.typed_kernels, dml.insert, dml.update, query.select, query.select_no_from, query.order_by, cast.explicit, types.i32, types.i64, types.text, types.json, types.enum
 # load-extension: layouts
 
-# ---- an explicit cast between two built-in types ---------------------------------------------------------
+# ---- a cast between two built-in types is jed's (42501) ---------------------------------------------
+
+# Neither type is the database's (PostgreSQL's "must be owner of type json or type bigint"), in any
+# context; the pair keeps having no cast.
+statement error 42501
+CREATE CAST (json AS i64) WITH FUNCTION json_size(json)
+
+statement error 42501
+CREATE CAST (jsonb AS i64) WITH FUNCTION jsonb_count(jsonb) AS IMPLICIT
 
 statement error 0A000
 SELECT CAST('[1, 2, 3]'::json AS i64)
 
+# ---- an explicit cast ---------------------------------------------------------------------------------
+
+statement error 0A000
+SELECT CAST('#5'::ord32 AS i64)
+
 statement ok
-CREATE CAST (json AS i64) WITH FUNCTION json_size(json)
+CREATE CAST (ord32 AS i64) WITH FUNCTION ord_value(ord32)
 
 # types: i64, i64
 query II nosort
-SELECT CAST('[1, 2, 3]'::json AS i64), '{"a": 1}'::json::i64
+SELECT CAST('#5'::ord32 AS i64), '#7'::ord32::i64
 ----
-9
-8
+5
+7
 
 statement ok
 CREATE TABLE j (n i64)
 
 # An explicit cast applies to no assignment (42804).
 statement error 42804
-INSERT INTO j VALUES ('[1]'::json)
+INSERT INTO j VALUES ('#5'::ord32)
 
 # ---- an assignment cast ------------------------------------------------------------------------------------
 
@@ -168,16 +182,16 @@ ord32
 ord32
 assignment
 CREATE CAST (i64 AS ord32) WITH FUNCTION ord32(i64) AS ASSIGNMENT
-json
-i64
-json_size
-explicit
-CREATE CAST (json AS i64) WITH FUNCTION json_size(json)
 ord16
 i64
 ord_value
 implicit
 CREATE CAST (ord16 AS i64) WITH FUNCTION ord_value(ord16) AS IMPLICIT
+ord32
+i64
+ord_value
+explicit
+CREATE CAST (ord32 AS i64) WITH FUNCTION ord_value(ord32)
 
 # ---- errors ---------------------------------------------------------------------------------------------
 
@@ -186,31 +200,34 @@ statement error 42710
 CREATE CAST (ord64 AS i64) WITH FUNCTION ord_heavy(ord64)
 
 statement error 42710
-CREATE CAST (json AS i64) WITH FUNCTION json_size(json)
+CREATE CAST (ord32 AS i64) WITH FUNCTION ord_value(ord32)
 
 # The function takes the source type and returns the target (42P17); the types differ (42P17).
 statement error 42P17
-CREATE CAST (jsonb AS i64) WITH FUNCTION json_size
+CREATE CAST (ord32 AS i32) WITH FUNCTION json_size
 
 statement error 42P17
-CREATE CAST (json AS i32) WITH FUNCTION json_size(json)
+CREATE CAST (ord32 AS i32) WITH FUNCTION ord_value(ord32)
 
 statement error 42P17
-CREATE CAST (i64 AS i64) WITH FUNCTION json_size(json)
+CREATE CAST (ord32 AS ord32) WITH FUNCTION ord_value(ord32)
 
 statement error 42883
-CREATE CAST (json AS i32) WITH FUNCTION nosuch(json)
+CREATE CAST (ord32 AS i32) WITH FUNCTION nosuch(ord32)
 
 statement error 42883
-CREATE CAST (json AS i32) WITH FUNCTION nosuch
+CREATE CAST (ord32 AS i32) WITH FUNCTION nosuch
 
 statement error 42704
 CREATE CAST (nosuchtype AS i64) WITH FUNCTION json_size(json)
 
-# An implicit cast between two built-in types is 0A000 (RegisterCast's rule); WITHOUT FUNCTION and
-# WITH INOUT are 0A000; a database's own type is no cast type (0A000).
-statement error 0A000
-CREATE CAST (jsonb AS i64) WITH FUNCTION jsonb_count(jsonb) AS IMPLICIT
+# Ownership comes first, as in PostgreSQL: a pair of jed's types is 42501 before its function is
+# looked up. WITHOUT FUNCTION and WITH INOUT are 0A000.
+statement error 42501
+CREATE CAST (i64 AS i64) WITH FUNCTION nosuch
+
+statement error 42501
+CREATE CAST (i64[] AS text) WITH FUNCTION nosuch
 
 statement error 0A000
 CREATE CAST (i64 AS ord16) WITHOUT FUNCTION
@@ -244,21 +261,21 @@ DROP CAST (ord64 AS i64)
 # nothing more: allow_host_kernels gates binding a kernel in CREATE FUNCTION, not a use of a function.
 # allow_ddl: off
 statement error 42501
-DROP CAST (json AS i64)
+DROP CAST (ord32 AS i64)
 
 # allow_ddl: off
 statement error 42501
-CREATE CAST (jsonb AS i64) WITH FUNCTION jsonb_count(jsonb)
+CREATE CAST (ord16 AS i16) WITH FUNCTION lane_ord(ord16)
 
 # allow_host_kernels: off
 statement ok
-CREATE CAST (jsonb AS i64) WITH FUNCTION jsonb_count(jsonb)
+CREATE CAST (ord16 AS i16) WITH FUNCTION lane_ord(ord16)
 
 statement ok
-DROP CAST (jsonb AS i64)
+DROP CAST (ord16 AS i16)
 
 statement ok
-DROP CAST (json AS i64)
+DROP CAST (ord32 AS i64)
 
 statement error 0A000
-SELECT CAST('[1, 2, 3]'::json AS i64)
+SELECT CAST('#5'::ord32 AS i64)

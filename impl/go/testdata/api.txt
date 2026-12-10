@@ -22,6 +22,7 @@ const DataCorrupted SQLState
 const DataException SQLState
 const DatatypeMismatch SQLState
 const DatetimeFieldOverflow SQLState
+const DefaultCoercionCost
 const DefaultFlushInterval
 const DefaultMaxSQLLength
 const DefaultMaxTempStorageBytes
@@ -435,6 +436,7 @@ func KeyCredential([32]byte) *Credential
 func MapRows[T any](*Rows, func(*Rows) (T, error)) iter.Seq2[T, error]
 func NewAdvancingClock(int64, int64) *AdvancingClock
 func NewBatchKernel(string, []KernelSlot, KernelSlot, HostBatchKernel) *Kernel
+func NewEngineKernelCast(string, string, string, CastContext) *HostCast
 func NewEngineKernelFunction(string, []string, string, string) *HostFunction
 func NewEnvironment() *Environment
 func NewEnvironmentBuilder() *EnvironmentBuilder
@@ -442,6 +444,7 @@ func NewHostAggregate(string, []string, string, string, HostAggregateStep) *Host
 func NewHostBatchFunction(string, []string, string, HostBatchKernel) *HostFunction
 func NewHostBoolType(string, string, HostBoolInput, HostBoolOutput) *HostType
 func NewHostBytesType(string, string, int, HostTypeInput, HostTypeOutput) *HostType
+func NewHostCast(string, string, string, CastContext) *HostCast
 func NewHostFunction(string, []string, string, HostKernel) *HostFunction
 func NewHostIntType(string, string, HostIntClass, HostIntInput, HostIntOutput) *HostType
 func NewHostLaneAggregate(string, []string, string, string, HostAggregateLaneStep) *HostAggregate
@@ -533,7 +536,7 @@ method (*EnvironmentBuilder) Build() *Environment
 method (*EnvironmentBuilder) LoadTimeZoneData([]byte) error
 method (*EnvironmentBuilder) LoadUnicodeData([]byte) error
 method (*EnvironmentBuilder) RegisterAggregate(*HostAggregate) error
-method (*EnvironmentBuilder) RegisterCast(string, string, string, CastContext) error
+method (*EnvironmentBuilder) RegisterCast(*HostCast) error
 method (*EnvironmentBuilder) RegisterFunction(*HostFunction) error
 method (*EnvironmentBuilder) RegisterGistOpclass(string, *HostGistOpclass) error
 method (*EnvironmentBuilder) RegisterKernel(*Kernel) error
@@ -554,6 +557,7 @@ method (*HostAggregate) WithMovingInitial(Value) *HostAggregate
 method (*HostAggregate) WithOrderedSetFinal(HostOrderedSetFinal) *HostAggregate
 method (*HostAggregate) WithStrict(bool) *HostAggregate
 method (*HostAggregate) WithVolatility(Volatility) *HostAggregate
+method (*HostCast) WithCost(int) *HostCast
 method (*HostContext) ArgType(int) TypeInfo
 method (*HostContext) Charge(int64) error
 method (*HostContext) CheckCancel() error
@@ -784,6 +788,7 @@ type HostAggregateStep func(*HostContext, Value, []Value) (Value, error)
 type HostBatchKernel func(*HostContext, [][]Value, []Value) ([]Value, error)
 type HostBoolInput func(string) (bool, error)
 type HostBoolOutput func(bool) string
+type HostCast struct
 type HostClass struct
 type HostClassRule func(int32) HostClass
 type HostColumn struct

@@ -109,7 +109,11 @@ func hostCastNode(reg *hostRegistry, c *hostCastEntry, arg *rExpr) *rExpr {
 		n.hostCast = true
 		return n
 	}
-	n, _ := hostCallNode(reg, c.fn, reg.function(c.fn).name, []*rExpr{arg}, false)
+	label := reg.function(c.fn).name
+	if f := reg.function(c.fn); f.castKernel {
+		label = f.ekernel.name
+	}
+	n, _ := hostCallNode(reg, c.fn, label, []*rExpr{arg}, false)
 	n.hostCast = true
 	return n
 }
@@ -805,10 +809,6 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 	if r, t, done, err := resolveCatalogCast(s, e, ag, params); done {
 		return r, t, true, err
 	}
-	// A registered cast between two built-in types (layout-classes.md §13.9 item 5).
-	if r, t, done, err := resolveBuiltinRegisteredCast(s, e, ag, params); done {
-		return r, t, true, err
-	}
 	reg := hostRegistryOf(s)
 	c := e.Cast
 	in := c.Inner
@@ -1012,14 +1012,9 @@ func hostAssignToScalar(s *scope, node *rExpr, ty resolvedType, target scalarTyp
 		}
 		cast = c
 	} else {
-		// A built-in value stores through a registered cast between two built-in types
-		// (layout-classes.md §13.9 item 5), which exists only for a pair the built-in gate refuses;
-		// a catalog type's value through a database's catalog cast (D12b).
+		// A catalog type's value stores through a database's catalog cast (D12b).
 		reg := hostRegistryOf(s)
 		hc := reg.catalogCast(ty, to, CastAssignment)
-		if hc == nil {
-			hc = registeredBuiltinCast(reg, ty, to, CastAssignment)
-		}
 		if hc == nil {
 			return node, ty, false
 		}
@@ -1119,16 +1114,13 @@ type hostStoreCastAt struct {
 }
 
 // hostStoreCast returns the registered assignment-or-implicit cast storing a value of type from
-// into a slot of type to, when they differ and at least one is a host type or the pair is two
-// built-in types with a registered cast; nil otherwise.
+// into a slot of type to, when they differ and at least one is a host type; nil otherwise.
 func hostStoreCast(reg *hostRegistry, from, to resolvedType) *hostCastEntry {
 	if reg == nil {
 		return nil
 	}
 	if from.kind != rtHost && to.kind != rtHost {
-		// Two built-in types store through a registered cast of the pair (layout-classes.md §13.9
-		// item 5), which exists only for a pair the built-in gate refuses.
-		return registeredBuiltinCast(reg, from, to, CastAssignment)
+		return nil // no host registers a cast between two built-in types (D1)
 	}
 	src, ok1 := sigOfResolved(from)
 	dst, ok2 := sigOfResolved(to)

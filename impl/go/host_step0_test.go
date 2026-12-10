@@ -55,7 +55,7 @@ func stepEnv(t *testing.T, funcs ...*HostFunction) *Environment {
 		{"money2", "timestamp", "m2_ts", CastExplicit},
 		{"up", "lo", "to_lo", CastImplicit},
 	} {
-		if err := b.RegisterCast(c.src, c.dst, c.fn, c.ctx); err != nil {
+		if err := b.RegisterCast(NewHostCast(c.src, c.dst, c.fn, c.ctx)); err != nil {
 			t.Fatal(err)
 		}
 	}

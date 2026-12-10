@@ -1024,14 +1024,11 @@ func (s *snapshot) bindAggregates(r *hostRegistry) {
 	r.aggregates = aggs
 }
 
-// castFunctionUsable is why function fn cannot back a cast, or "" (RegisterCast's rules): a cast's
-// value loops call it per value, so not an engine kernel; it is applied where no call is resolved, so
-// no prepare hook.
+// castFunctionUsable is why function fn cannot back a cast, or "" (RegisterCast's rules): a cast is
+// applied where no call is resolved, so no prepare hook. A function naming an engine kernel backs
+// one (builtin-registration.md §3.5 item 3): its per-value calls run the kernel's node.
 func castFunctionUsable(fn *hostFuncEntry) string {
-	switch {
-	case fn.ekernel != nil:
-		return "it names an engine kernel, which cannot back a cast yet"
-	case fn.prepare != nil:
+	if fn.prepare != nil {
 		return "it has a prepare hook, which cannot back a cast"
 	}
 	return ""
@@ -1051,6 +1048,11 @@ func (s *snapshot) bindCasts(r *hostRegistry) {
 		if !ok1 || !ok2 || src.b.domain != "" || dst.b.domain != "" {
 			continue
 		}
+		if builtinCastType(src) && builtinCastType(dst) {
+			// A cast between two of jed's types, which CREATE CAST refuses (cast ownership, D1, 42501),
+			// in a file written before the rule: kept and never applied.
+			continue
+		}
 		fn, ok := s.defFunction(r, d.Function, []defType{src})
 		if !ok || castFunctionUsable(r.function(fn)) != "" {
 			continue
@@ -1062,17 +1064,17 @@ func (s *snapshot) bindCasts(r *hostRegistry) {
 		dsig, dok := dst.sig()
 		if !sok || !dok {
 			srt, drt := src.rt(), dst.rt()
-			catalog = append(catalog, hostCastEntry{source: noSig, target: noSig, fn: fn, context: d.Context, srcRT: &srt, dstRT: &drt})
+			catalog = append(catalog, hostCastEntry{source: noSig, target: noSig, fn: fn, context: d.Context, cost: DefaultCoercionCost, srcRT: &srt, dstRT: &drt})
 			continue
 		}
 		if _, ok := r.lookupCast(ssig, dsig); ok {
 			continue
 		}
-		casts = append(casts, hostCastEntry{source: ssig, target: dsig, fn: fn, context: d.Context})
+		casts = append(casts, hostCastEntry{source: ssig, target: dsig, fn: fn, context: d.Context, cost: DefaultCoercionCost})
 	}
 	r.casts = casts
 	r.catalogCasts = catalog
-	r.castIndex, r.builtinCastTargets = nil, nil
+	r.castIndex = nil
 	r.indexCasts()
 }
 

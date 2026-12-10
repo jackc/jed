@@ -502,6 +502,10 @@ type hostFuncEntry struct {
 	// ekernel is the engine kernel the function names (NewEngineKernelFunction), or nil: its calls
 	// bind to the built-in node that runs it (engineKernelCallNode), never to a callback path.
 	ekernel *engineKernelRow
+	// castKernel marks the unnamed entry backing a cast computed directly by an engine kernel
+	// (NewEngineKernelCast): no SQL call reaches it, and a persisted expression records no dependency
+	// on it.
+	castKernel bool
 	// laneArgs and laneResult are a lane kernel's lane forms, one per argument and the result,
 	// fixed at registration (extensibility.md §4.2.1 "Lane kernels"); nil/zero otherwise.
 	laneArgs   []laneForm
@@ -588,6 +592,9 @@ func (env *evalEnv) callScratch() *hostCallScratch {
 func (f *hostFuncEntry) callOneIn(ctx *HostContext, sc *hostCallScratch, vals []Value, argTypes []hostSigType) (Value, error) {
 	sc.args = append(sc.args[:0], vals...)
 	args := coerceSigRow(argTypes, sc.args)
+	if f.ekernel != nil {
+		return f.callEngineKernel(ctx, args)
+	}
 	if f.kernel != nil {
 		v, err := f.kernel(ctx, args)
 		if err == nil {
@@ -1143,9 +1150,7 @@ type hostRegistry struct {
 	// castIndex is the cast registry (layout-classes.md §13.9): casts.toml's preloaded entries and
 	// every registered cast, by (source, target) name; built once by indexCasts.
 	castIndex map[castKey]castEntry
-	// builtinCastTargets names the targets of the registered casts between two built-in types.
-	builtinCastTargets map[string]bool
-	operators          []hostOperatorEntry
+	operators []hostOperatorEntry
 	// aggregates is every registered host aggregate (extensibility.md §4.2.3); an index is its id.
 	aggregates []hostAggEntry
 	// ph caches the unavailable entries bindType makes for persisted identities the environment does

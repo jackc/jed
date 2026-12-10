@@ -4943,7 +4943,7 @@ type coercedCandidate struct {
 // scoreBuiltin scores a built-in row against the call (arg-coercion.md §4): a family slot costs 0
 // for any member type, any, or an unknown-typed argument, else the cheapest row into one of its
 // member types. A host-registered argument fits a slot through the one registered implicit cast
-// into a member type, at hostCastCost (host-types.md §5.2). ok=false when some position is not
+// into a member type, at the cast's coercion cost (host-types.md §5.2). ok=false when some position is not
 // admitted.
 func scoreBuiltin(reg *hostRegistry, desc *operatorDesc, srcs []argSource, tys []resolvedType) (coercedCandidate, bool) {
 	c := coercedCandidate{builtin: desc, targets: make([]scalarType, len(srcs)), hasTarget: make([]bool, len(srcs))}
@@ -4959,7 +4959,7 @@ func scoreBuiltin(reg *hostRegistry, desc *operatorDesc, srcs []argSource, tys [
 			if c.casts == nil {
 				c.casts = make([]*hostCastEntry, len(srcs))
 			}
-			c.score += hostCastCost
+			c.score += hc.cost
 			c.casts[i] = hc
 			continue
 		}
@@ -4997,13 +4997,9 @@ func hostSlotCast(reg *hostRegistry, h *hostTypeEntry, slot string) *hostCastEnt
 	return found
 }
 
-// hostCastCost is the cost of one registered implicit host cast in matching (host-types.md §6.2):
-// above every built-in band, so a built-in conversion is always preferred.
-const hostCastCost = 10
-
 // scoreHost scores a host function against the call: a host slot names one type, which only that
 // type, or an unknown-typed argument (functions.md §9.1), matches at 0; a registered implicit cast
-// into it costs hostCastCost.
+// into it costs the cast's coercion cost (HostCast.WithCost, builtin-registration.md D9).
 func scoreHost(reg *hostRegistry, id int, argTypes []hostSigType, srcs []argSource) (coercedCandidate, bool) {
 	c := coercedCandidate{host: id, targets: make([]scalarType, len(srcs)), hasTarget: make([]bool, len(srcs)), casts: make([]*hostCastEntry, len(srcs))}
 	for i, slot := range argTypes {
@@ -5021,7 +5017,7 @@ func scoreHost(reg *hostRegistry, id int, argTypes []hostSigType, srcs []argSour
 			if hc == nil {
 				return coercedCandidate{}, false
 			}
-			c.score += hostCastCost
+			c.score += hc.cost
 			c.casts[i] = hc
 			continue
 		}
@@ -5033,7 +5029,7 @@ func scoreHost(reg *hostRegistry, id int, argTypes []hostSigType, srcs []argSour
 			if hc == nil {
 				return coercedCandidate{}, false
 			}
-			c.score += hostCastCost
+			c.score += hc.cost
 			c.casts[i] = hc
 			continue
 		}

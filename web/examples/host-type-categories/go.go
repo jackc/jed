@@ -33,7 +33,7 @@ func main() {
 	if err := builder.RegisterFunction(slugText); err != nil {
 		log.Fatal(err)
 	}
-	if err := builder.RegisterCast("slug", "text", "slug_text", jed.CastImplicit); err != nil {
+	if err := builder.RegisterCast(jed.NewHostCast("slug", "text", "slug_text", jed.CastImplicit)); err != nil {
 		log.Fatal(err)
 	}
 

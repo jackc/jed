@@ -85,29 +85,22 @@ func TestCastRegistryMatchesTheEngine(t *testing.T) {
 }
 
 // TestCastRegistryHoldsRegisteredCasts: a registered cast is an entry of the same registry, beside
-// the preloaded ones, and a registered cast between two built-in types marks its target for the
-// explicit cast's probe.
+// the preloaded ones, with its declared coercion cost.
 func TestCastRegistryHoldsRegisteredCasts(t *testing.T) {
 	t.Parallel()
-	b := NewEnvironmentBuilder()
-	if err := b.RegisterFunction(NewHostFunction("b2d", []string{"bool"}, "decimal", func(_ *HostContext, a []Value) (Value, error) { return DecimalValue(Decimal{}), nil })); err != nil {
+	b := kernelTypesBuilder(t)
+	if err := b.RegisterFunction(NewHostFunction("m2d", []string{"money"}, "decimal", func(_ *HostContext, a []Value) (Value, error) { return DecimalValue(Decimal{}), nil })); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.RegisterCast("boolean", "numeric", "b2d", CastExplicit); err != nil {
+	if err := b.RegisterCast(NewHostCast("money", "numeric", "m2d", CastImplicit).WithCost(4)); err != nil {
 		t.Fatal(err)
 	}
 	reg := b.Build().hosts
-	e, ok := reg.lookupCast(scalarSig(scalarBool), scalarSig(scalarDecimal))
-	if !ok || e.preloaded() || e.context != CastExplicit || reg.function(e.host.fn).name != "b2d" {
-		t.Fatalf("boolean -> decimal = %+v, %v; want the registered explicit cast b2d", e, ok)
+	e, ok := reg.lookupCast(hostSig(reg.typesByName["money"]), scalarSig(scalarDecimal))
+	if !ok || e.preloaded() || e.context != CastImplicit || reg.function(e.host.fn).name != "m2d" || e.host.cost != 4 {
+		t.Fatalf("money -> decimal = %+v, %v; want the registered implicit cast m2d at cost 4", e, ok)
 	}
 	if p, ok := reg.lookupCast(scalarSig(scalarInt16), scalarSig(scalarInt32)); !ok || !p.preloaded() || p.context != CastImplicit {
 		t.Fatalf("i16 -> i32 = %+v, %v; want the preloaded implicit entry", p, ok)
-	}
-	if !reg.castsBuiltinInto(scalarDecimal) || reg.castsBuiltinInto(scalarBool) {
-		t.Fatal("castsBuiltinInto: want decimal only")
-	}
-	if NewEnvironment().hosts.castsBetweenBuiltins() {
-		t.Fatal("an empty environment registers a cast between built-in types")
 	}
 }

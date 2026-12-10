@@ -57,7 +57,12 @@ func operatorTableDB(t *testing.T) *Session {
 	run(t, db, "CREATE AGGREGATE s0(*) (SFUNC = neg8, STYPE = i64, INITCOND = '1')")
 	run(t, db, "CREATE AGGREGATE s3(i64) (SFUNC = add8, STYPE = i64, COMBINEFUNC = add8, MSFUNC = add8, MINVFUNC = sub8, MSTYPE = i64, MFINALFUNC = neg8, MINITCOND = '0')")
 	run(t, db, "CREATE AGGREGATE s4(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, INITCOND = '0', HYPOTHETICAL)")
-	run(t, db, "CREATE CAST (json AS i64) WITH FUNCTION json_len(json) AS ASSIGNMENT")
+	// The cast entry between two built-in types that cast ownership now refuses (CREATE CAST is 42501,
+	// builtin-registration.md D1): written directly, so the fixture keeps its bytes. A loaded one is
+	// kept and never applied (bindCasts).
+	run(t, db, "BEGIN")
+	db.engine.working().putCast(&castDef{Source: "json", Target: "i64", Function: "json_len", Context: CastAssignment})
+	run(t, db, "COMMIT")
 	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, n i64)")
 	run(t, db, "INSERT INTO t VALUES (1, 2)")
 	return db
@@ -171,7 +176,7 @@ func TestDefinitionEntryCorruptionIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unpatched operator_table.jed: %v", err)
 	}
-	if got := queryJoinedInternal(t, e, "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), CAST('[1]'::json AS i64), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t), (SELECT s4(5) WITHIN GROUP (ORDER BY n) FROM t)"); got != "3|-3|2|-12|3|-1|2|-2|7" {
+	if got := queryJoinedInternal(t, e, "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t), (SELECT s4(5) WITHIN GROUP (ORDER BY n) FROM t)"); got != "3|-3|2|-12|-1|2|-2|7" {
 		t.Fatalf("golden uses: got %s", got)
 	}
 }

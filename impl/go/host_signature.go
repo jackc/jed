@@ -514,7 +514,7 @@ func literalFits(sl hostSlot) bool {
 // type it takes, the registered implicit host cast converting it (or nil), whether it fills the slot
 // with its own type, and ok=false when nothing admits it. The costs are arg-coercion.md §3's, as for a
 // built-in family slot (a member type at 0) and a host exact slot (a registered implicit cast at
-// hostCastCost).
+// its coercion cost).
 func slotConversion(reg *hostRegistry, sl hostSlot, a callArg) (cost int, target resolvedType, cast *hostCastEntry, exact, ok bool) {
 	switch {
 	case sl.kind == slotFamily:
@@ -523,7 +523,7 @@ func slotConversion(reg *hostRegistry, sl hostSlot, a callArg) (cost int, target
 		}
 		if h := a.src.host; h != nil && !h.preloaded() {
 			if hc := hostSlotCast(reg, h, sl.family); hc != nil {
-				return hostCastCost, hc.target.resolved(), hc, false, true
+				return hc.cost, hc.target.resolved(), hc, false, true
 			}
 			return 0, resolvedType{}, nil, false, false
 		}
@@ -539,7 +539,7 @@ func slotConversion(reg *hostRegistry, sl hostSlot, a callArg) (cost int, target
 		// An array whose elements widen implicitly fills an array slot (PostgreSQL's implicit array
 		// coercion over the element's implicit cast), at the element conversion's cost.
 		if hc := reg.catalogCast(a.ty, *sl.ctype, CastImplicit); hc != nil {
-			return hostCastCost, *sl.ctype, hc, false, true
+			return hc.cost, *sl.ctype, hc, false, true
 		}
 		if sl.ctype.kind == rtArray && a.ty.kind == rtArray {
 			if st, ok := resolvedToScalar(*a.ty.elem); ok {
@@ -559,7 +559,7 @@ func slotConversion(reg *hostRegistry, sl hostSlot, a callArg) (cost int, target
 	}
 	if !ok && a.src.kind == argTyped && a.src.host == nil {
 		if hc := reg.catalogCast(a.ty, sl.sig.resolved(), CastImplicit); hc != nil {
-			return hostCastCost, sl.sig.resolved(), hc, false, true
+			return hc.cost, sl.sig.resolved(), hc, false, true
 		}
 		return 0, resolvedType{}, nil, false, false
 	}
@@ -571,7 +571,7 @@ func slotConversion(reg *hostRegistry, sl hostSlot, a callArg) (cost int, target
 		if hc == nil {
 			return 0, resolvedType{}, nil, false, false
 		}
-		return hostCastCost, sl.sig.resolved(), hc, false, true
+		return hc.cost, sl.sig.resolved(), hc, false, true
 	}
 	c, _, found := cheapestCoercion(a.src, func(to scalarType) bool { return to == sl.sig.scalar })
 	if !found {
@@ -757,16 +757,16 @@ func compatibleCommon(reg *hostRegistry, types []resolvedType) (resolvedType, bo
 
 // compatibleCost is the cost of converting an argument of type from (an anycompatible argument, or
 // an anycompatiblearray argument's element type) to the common type to: 0 when equal, the
-// arg-coercion row's cost when one converts it (a literal by its literal rows), hostCastCost through
-// a registered implicit cast, and 0 for the remaining conversions the common-type rule admits
+// arg-coercion row's cost when one converts it (a literal by its literal rows), the cast's coercion
+// cost through a registered implicit cast, and 0 for the remaining conversions the common-type rule admits
 // (bpchar and text). ok=false when nothing converts it.
 func compatibleCost(reg *hostRegistry, a callArg, from, to resolvedType) (int, bool) {
 	if resolvedTypeEqual(from, to) {
 		return 0, true
 	}
 	if isHostRegistered(from) || isHostRegistered(to) {
-		if hostImplicitCast(reg, from, to) != nil {
-			return hostCastCost, true
+		if hc := hostImplicitCast(reg, from, to); hc != nil {
+			return hc.cost, true
 		}
 		return 0, false
 	}

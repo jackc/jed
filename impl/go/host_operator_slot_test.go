@@ -46,7 +46,7 @@ func operatorSlotEnv(t *testing.T) *Environment {
 		if err := b.RegisterFunction(toInt(c.fn, c.src, c.dst)); err != nil {
 			t.Fatal(err)
 		}
-		if err := b.RegisterCast(c.src, c.dst, c.fn, CastImplicit); err != nil {
+		if err := b.RegisterCast(NewHostCast(c.src, c.dst, c.fn, CastImplicit)); err != nil {
 			t.Fatal(err)
 		}
 	}

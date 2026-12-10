@@ -1863,6 +1863,8 @@ type hostCastEntry struct {
 	source, target hostSigType
 	fn             int // the host function id
 	context        CastContext
+	// cost is an implicit cast's coercion cost (HostCast.WithCost, builtin-registration.md D9).
+	cost int
 	// srcRT and dstRT are a catalog cast's source and target (hostRegistry.catalogCasts), whose
 	// signature types are noSig; nil for a registered cast.
 	srcRT, dstRT *resolvedType
@@ -2107,65 +2109,147 @@ func (b *EnvironmentBuilder) sigType(name string) (hostSigType, error) {
 	return hostSigType{}, newError(UndefinedObject, fmt.Sprintf("type %q does not exist", name))
 }
 
-// RegisterCast adds a cast from source to target, computed by the registered host function
-// function (taking exactly source and returning target), applying in context
-// (spec/design/host-types.md §5.2). A cast between two built-in types is accepted for a pair with no
-// cast in the explicit and assignment contexts (layout-classes.md §13.9 item 4). A registered cast
-// replaces the text input/output cast of the same pair. It fails, checked in this order, with SQLSTATE
-// 42704 for an unknown type, 42P17 when the types are the same, 42883 when no such function is
-// registered, 0A000 when the function names an engine kernel ([NewEngineKernelFunction]), 42710 when
-// the pair already has a cast (built-in or registered), and 0A000 for an implicit cast between two
-// built-in types.
-func (b *EnvironmentBuilder) RegisterCast(source, target, function string, context CastContext) error {
-	src, err := b.sigType(source)
+// DefaultCoercionCost is an implicit cast's coercion cost when its registration declares none
+// ([HostCast.WithCost], builtin-registration.md D9).
+const DefaultCoercionCost = 10
+
+// HostCast is a cast a host registers (spec/design/host-types.md §5.2): from source to target, in a
+// context, computed by a registered host function or directly by a named engine kernel. Create one
+// with [NewHostCast] or [NewEngineKernelCast], declare an implicit cast's coercion cost with
+// [HostCast.WithCost], and register it with [EnvironmentBuilder.RegisterCast].
+type HostCast struct {
+	source, target   string
+	function, kernel string
+	context          CastContext
+	cost             int
+	costSet          bool
+}
+
+// NewHostCast returns the cast from source to target computed by the registered host function
+// function (taking exactly source and returning target), applying in context. An implicit cast's
+// coercion cost starts at [DefaultCoercionCost].
+func NewHostCast(source, target, function string, context CastContext) *HostCast {
+	return &HostCast{source: source, target: target, function: function, context: context, cost: DefaultCoercionCost}
+}
+
+// NewEngineKernelCast returns the cast from source to target computed directly by the engine kernel
+// kernel (spec/functions/kernels.toml, builtin-registration.md §3.5 item 3), applying in context: no
+// SQL-callable function backs it. The kernel's contract must admit source as its one argument and
+// target as its result, as for a function naming it ([NewEngineKernelFunction]).
+func NewEngineKernelCast(source, target, kernel string, context CastContext) *HostCast {
+	return &HostCast{source: source, target: target, kernel: kernel, context: context, cost: DefaultCoercionCost}
+}
+
+// WithCost declares an implicit cast's coercion cost (builtin-registration.md D9): what an argument
+// converted through it adds to a candidate's cost when function and operator overloads are graded
+// (arg-coercion.md §3). A positive number, [DefaultCoercionCost] when undeclared. jed's own implicit
+// casts cost 1 or 2 inside a family and 3 leaving one, so a host's widening chain declares rising
+// costs (1 for one step, 2 for two) to grade as jed's integers do. Only an implicit cast declares one.
+func (c *HostCast) WithCost(cost int) *HostCast {
+	c.cost, c.costSet = cost, true
+	return c
+}
+
+// RegisterCast adds cast c (spec/design/host-types.md §5.2). A cast is registered by the component
+// that owns its source or its target type (builtin-registration.md D1): one of them must be a host
+// type this builder registered, so a cast between two built-in types is refused, explicit ones
+// included. A registered cast to or from text replaces the type's I/O cast of that pair (§5.1). It
+// fails, checked in this order, with SQLSTATE 42704 for an unknown type, 42501 when neither type is
+// a host type this builder registered, 42P17 when the types are the same, 22023 for a coercion cost
+// declared on a cast that is not implicit or one below 1, 42883 when no such function (or engine
+// kernel) exists, 22023 when the kernel's contract does not admit the types, 0A000 when the function
+// has a prepare hook, and 42710 when the pair already has a registered cast.
+func (b *EnvironmentBuilder) RegisterCast(c *HostCast) error {
+	src, err := b.sigType(c.source)
 	if err != nil {
 		return err
 	}
-	dst, err := b.sigType(target)
+	dst, err := b.sigType(c.target)
 	if err != nil {
 		return err
+	}
+	if !b.ownsSig(src) && !b.ownsSig(dst) {
+		// PostgreSQL's CREATE CAST check: "must be owner of type %s or type %s".
+		return newError(InsufficientPrivilege, fmt.Sprintf("must be owner of type %s or type %s", src.CanonicalName(), dst.CanonicalName()))
 	}
 	if src.equal(dst) {
 		return newError(InvalidObjectDefinition, "source data type and target data type are the same")
 	}
+	if c.costSet && c.context != CastImplicit {
+		return newError(InvalidParameterValue, fmt.Sprintf("cast from type %s to type %s: only an implicit cast declares a coercion cost", src.CanonicalName(), dst.CanonicalName()))
+	}
+	if c.cost < 1 {
+		return newError(InvalidParameterValue, fmt.Sprintf("cast from type %s to type %s: coercion cost %d must be positive", src.CanonicalName(), dst.CanonicalName(), c.cost))
+	}
 	fn := -1
-	for i := range b.functions {
-		f := &b.functions[i]
-		if f.name == function && f.scalar() && !f.generic() && sameSig(f.argTypes, []hostSigType{src}) && f.result.equal(dst) {
-			fn = i
-			break
+	if c.kernel != "" {
+		if fn, err = b.kernelCastFunction(c.kernel, src, dst); err != nil {
+			return err
+		}
+	} else {
+		for i := range b.functions {
+			f := &b.functions[i]
+			if f.name == c.function && f.scalar() && !f.generic() && sameSig(f.argTypes, []hostSigType{src}) && f.result.equal(dst) {
+				fn = i
+				break
+			}
+		}
+		if fn < 0 {
+			return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) returning %s does not exist", c.function, src.CanonicalName(), dst.CanonicalName()))
+		}
+		if b.functions[fn].prepare != nil {
+			// A cast is applied where no call is resolved as a call (extensibility.md §4.2.8): its
+			// prepare hook would have nowhere to run.
+			return newError(FeatureNotSupported, fmt.Sprintf("function %s has a prepare hook, which cannot back a registered cast", c.function))
 		}
 	}
-	if fn < 0 {
-		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) returning %s does not exist", function, src.CanonicalName(), dst.CanonicalName()))
-	}
-	if b.functions[fn].ekernel != nil {
-		// A cast's value loops call its function per value; a kernel-named cast is
-		// builtin-registration.md §3.5 item 3's, not built.
-		return newError(FeatureNotSupported, fmt.Sprintf("function %s names an engine kernel, which cannot back a registered cast yet", function))
-	}
-	if b.functions[fn].prepare != nil {
-		// A cast is applied where no call is resolved as a call (extensibility.md §4.2.8): its
-		// prepare hook would have nowhere to run.
-		return newError(FeatureNotSupported, fmt.Sprintf("function %s has a prepare hook, which cannot back a registered cast", function))
-	}
-	exists := false
-	if _, ok := preloadedCasts[castKeyOf(src, dst)]; ok {
-		exists = true
-	}
-	for _, c := range b.casts {
-		if c.source.equal(src) && c.target.equal(dst) {
-			exists = true
+	for _, e := range b.casts {
+		if e.source.equal(src) && e.target.equal(dst) {
+			if c.kernel != "" {
+				b.functions = b.functions[:fn]
+			}
+			return newError(DuplicateObject, fmt.Sprintf("cast from type %s to type %s already exists", src.CanonicalName(), dst.CanonicalName()))
 		}
 	}
-	if exists {
-		return newError(DuplicateObject, fmt.Sprintf("cast from type %s to type %s already exists", src.CanonicalName(), dst.CanonicalName()))
-	}
-	if context == CastImplicit && isBuiltinCastSig(src) && isBuiltinCastSig(dst) {
-		return newError(FeatureNotSupported, "an implicit cast between two built-in types is not supported")
-	}
-	b.casts = append(b.casts, hostCastEntry{source: src, target: dst, fn: fn, context: context})
+	b.casts = append(b.casts, hostCastEntry{source: src, target: dst, fn: fn, context: c.context, cost: c.cost})
 	return nil
+}
+
+// ownsSig reports whether t is a host type this builder registered: the types a cast registered on
+// it may convert from or to (builtin-registration.md D1's ownership; a builder's registrations are
+// one component's until component tiers are built).
+func (b *EnvironmentBuilder) ownsSig(t hostSigType) bool {
+	return t.host != nil && b.hostType(t.host.name) == t.host
+}
+
+// kernelCastFunction appends the function entry backing a cast computed directly by engine kernel
+// name from src to dst and returns its id: an unnamed entry naming the kernel, which no SQL call
+// reaches (no identifier is empty) and on which a persisted expression records no dependency (a
+// kernel's behavior is public API, kernels.toml). 42883 for an unknown kernel, 22023 when its
+// contract does not admit the types.
+func (b *EnvironmentBuilder) kernelCastFunction(name string, src, dst hostSigType) (int, error) {
+	k, ok := engineKernelNamed(name)
+	if !ok {
+		return 0, newError(UndefinedFunction, fmt.Sprintf("engine kernel %q does not exist", name))
+	}
+	fail := func(format string, args ...any) error {
+		return newError(InvalidParameterValue, fmt.Sprintf("cast from type %s to type %s: engine kernel %s ", src.CanonicalName(), dst.CanonicalName(), k.name)+fmt.Sprintf(format, args...))
+	}
+	if len(k.args) != 1 {
+		return 0, fail("takes %d arguments, not 1", len(k.args))
+	}
+	if !k.args[0].admits(src) {
+		return 0, fail("does not accept %s (it takes %s)", src.CanonicalName(), k.args[0].describe())
+	}
+	if !k.result.admits(dst) {
+		return 0, fail("does not return %s (it returns %s)", dst.CanonicalName(), k.result.describe())
+	}
+	entry := hostFuncEntry{argTypes: []hostSigType{src}, result: dst, castKernel: true}
+	entry.volatility, entry.traps, entry.preservesEquality, entry.strict = k.volatility, k.traps, k.preservesEquality, k.strict
+	entry.cost = k.cost
+	entry.ekernel = k
+	b.functions = append(b.functions, entry)
+	return len(b.functions) - 1, nil
 }
 
 // Selectivity is an operator's estimator selectivity class (spec/design/estimator.md §4): the

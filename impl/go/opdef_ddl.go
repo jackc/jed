@@ -612,6 +612,12 @@ func (db *engine) executeCreateCast(cc *createCast) error {
 	if err != nil {
 		return err
 	}
+	if builtinCastType(src) && builtinCastType(dst) {
+		// Cast ownership (builtin-registration.md D1): a cast is registered only by the component
+		// owning its source or target, and jed's own types are no database's (PostgreSQL's CREATE
+		// CAST rule).
+		return newError(InsufficientPrivilege, fmt.Sprintf("must be owner of type %s or type %s", src.sp, dst.sp))
+	}
 	if src.same(dst) {
 		return newError(InvalidObjectDefinition, "source data type and target data type are the same")
 	}
@@ -677,9 +683,6 @@ func (db *engine) executeCreateCast(cc *createCast) error {
 	}
 	if exists {
 		return newError(DuplicateObject, fmt.Sprintf("cast from type %s to type %s already exists", src.sp, dst.sp))
-	}
-	if cc.Context == CastImplicit && builtinCastType(src) && builtinCastType(dst) {
-		return newError(FeatureNotSupported, "an implicit cast between two built-in types is not supported")
 	}
 	// A cast to or from a domain is created and ignored, as in PostgreSQL ("cast will be ignored
 	// because the source data type is a domain"): every cast applies to the domain's base.
@@ -1102,7 +1105,7 @@ func defRTs(ts []defType) []resolvedType {
 }
 
 // builtinCastType reports a type made only of built-in types (a built-in scalar, or an array or
-// range of one), between two of which an implicit cast is refused as RegisterCast refuses it.
+// range of one): jed owns it, so no database registers a cast between two of them (D1, 42501).
 func builtinCastType(t defType) bool {
 	if sig, ok := t.sig(); ok {
 		return isBuiltinCastSig(sig)

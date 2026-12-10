@@ -1682,6 +1682,9 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		if v.kind == ValNull {
 			return NullValue(), nil
 		}
+		if e.kreg != nil {
+			return e.evalKernelIntConvert(v)
+		}
 		// A bpchar source (spec/design/bpchar.md §6): to text / varchar it strips its trailing
 		// spaces; to bpchar it keeps its value (the length coercion below); to any other type it is
 		// read as its PADDED string, PostgreSQL's I/O cast.

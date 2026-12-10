@@ -54,7 +54,7 @@ func Register(b *jed.EnvironmentBuilder) error {
 		{"inet", "text", "text", jed.CastExplicit},
 		{"cidr", "text", "text", jed.CastExplicit},
 	} {
-		if err := b.RegisterCast(c.source, c.target, c.fn, c.ctx); err != nil {
+		if err := b.RegisterCast(jed.NewHostCast(c.source, c.target, c.fn, c.ctx)); err != nil {
 			return err
 		}
 	}

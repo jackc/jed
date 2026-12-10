@@ -194,7 +194,7 @@ statement error 42883
 CREATE AGGREGATE agg(i64) (SFUNC = my_lag, STYPE = i64)
 
 statement error 42P17
-CREATE CAST (i64 AS i32) WITH FUNCTION my_sum(i64)
+CREATE CAST (i64 AS ord32) WITH FUNCTION my_sum(i64)
 
 # A view that calls a window definition keeps it (2BP01).
 statement ok

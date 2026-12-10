@@ -59,6 +59,10 @@ schema_version = 1
 #                 preserves_equality, strict ⇔ null = "propagates", errors, cost), and the
 #                 argument types and the row's result type meet the kernel's contract. This is what
 #                 lets registerBuiltins name the kernel (builtin-registration.md §7 step 6).
+# builtin_cast    OPTIONAL: the casts.toml casts this kernel implements, each { from, to } (scalar
+#                 ids). verify.rb checks each: the casts.toml row exists, its from meets the
+#                 kernel's one argument slot and its to the result slot, and its traps and
+#                 preserves_equality equal the kernel's.
 #
 # A registration naming a kernel has exactly these facts (builtin-registration.md D2, D12
 # sub-question c): a fact it leaves undeclared is the kernel's, and a declared one may restate the
@@ -346,6 +350,97 @@ preserves_equality = false
 errors = ["22003"]
 cost = "operator_eval"
 builtin = [{ name = "abs", args = ["i64"] }]
+
+# --- integer conversions ---------------------------------------------------
+# One kernel per ordered pair of integer classes: the arms of casts.toml's integer casts, which a
+# cast names directly (NewEngineKernelCast, builtin-registration.md §3.5 item 3) where the preloaded
+# cast has no SQL-callable function. Widening keeps the value; narrowing checks it against the
+# target class's range (22003 outside it: over a host type of the class the type's own error, as
+# for the arithmetic kernels).
+
+# int16_to_int32: the value, widened.
+[[kernel]]
+name = "int16_to_int32"
+args = [{ classes = ["int16"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+builtin = []
+builtin_cast = [{ from = "i16", to = "i32" }]
+
+# int16_to_int64: the value, widened.
+[[kernel]]
+name = "int16_to_int64"
+args = [{ classes = ["int16"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+builtin = []
+builtin_cast = [{ from = "i16", to = "i64" }]
+
+# int32_to_int16: the value, range-checked.
+[[kernel]]
+name = "int32_to_int16"
+args = [{ classes = ["int32"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = []
+builtin_cast = [{ from = "i32", to = "i16" }]
+
+# int32_to_int64: the value, widened.
+[[kernel]]
+name = "int32_to_int64"
+args = [{ classes = ["int32"] }]
+result = { classes = ["int64"] }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+builtin = []
+builtin_cast = [{ from = "i32", to = "i64" }]
+
+# int64_to_int16: the value, range-checked.
+[[kernel]]
+name = "int64_to_int16"
+args = [{ classes = ["int64"] }]
+result = { classes = ["int16"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = []
+builtin_cast = [{ from = "i64", to = "i16" }]
+
+# int64_to_int32: the value, range-checked.
+[[kernel]]
+name = "int64_to_int32"
+args = [{ classes = ["int64"] }]
+result = { classes = ["int32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003"]
+cost = "operator_eval"
+builtin = []
+builtin_cast = [{ from = "i64", to = "i32" }]
 
 # --- text ------------------------------------------------------------------
 # The text functions: each reads valid UTF-8, an invariant of text's input that no layout class

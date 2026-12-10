@@ -275,17 +275,17 @@ func TestHostNonStrictNullReachesEveryKernelForm(t *testing.T) {
 func TestHostRegisteredCastStaysStrict(t *testing.T) {
 	t.Parallel()
 	calls := 0
-	b := NewEnvironmentBuilder()
-	if err := b.RegisterFunction(NewHostFunction("nz_bool", []string{"i16"}, "bool", func(_ *HostContext, a []Value) (Value, error) {
+	b := kernelTypesBuilder(t)
+	if err := b.RegisterFunction(NewHostFunction("nz_bool", []string{"small"}, "bool", func(_ *HostContext, a []Value) (Value, error) {
 		calls++
 		return BoolValue(a[0].IsNull() || a[0].num != 0), nil
 	}).WithVolatility(VolatilityImmutable).WithStrict(false)); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.RegisterCast("i16", "bool", "nz_bool", CastExplicit); err != nil {
+	if err := b.RegisterCast(NewHostCast("small", "bool", "nz_bool", CastExplicit)); err != nil {
 		t.Fatal(err)
 	}
-	s := dbExt(t, b.Build(), "CREATE TABLE t (id i64 PRIMARY KEY, v i16)", "INSERT INTO t VALUES (1, NULL), (2, 3)")
+	s := dbExt(t, b.Build(), "CREATE TABLE t (id i64 PRIMARY KEY, v small)", "INSERT INTO t VALUES (1, NULL), (2, '$3')")
 	rows := hostRows(t, s, "SELECT CAST(v AS bool) FROM t ORDER BY id")
 	if !rows[0][0].IsNull() || rows[1][0].String() != "true" {
 		t.Fatalf("cast rows %v", rows)

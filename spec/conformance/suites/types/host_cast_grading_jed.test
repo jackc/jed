@@ -1,0 +1,93 @@
+# Graded host casts and kernel casts (spec/design/builtin-registration.md §3.5 items 2–3, D9;
+# host-types.md §5.2, §6.2): the layouts extension's wide16 → wide32 → wide64 chain is three implicit
+# casts computed directly by the integer conversion kernels (int16_to_int32, int32_to_int64,
+# int16_to_int64; no function backs them), declared at coercion costs 1, 1 and 2 as jed's own integer
+# widenings are, and wide64 → wide16 an assignment cast through int64_to_int16. A call grades its
+# candidates by those costs, so widest(wide16) takes the one-step overload (with a flat cost for every
+# host cast it tied, 42725); a call whose candidates still cost the same is 42725. The registration
+# errors (cost on a non-implicit cast, ownership 42501, a kernel the pair does not meet) are per-core
+# host-API tests. jed-only (the extension has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.cast_grading, host.types, host.engine_kernels, ddl.create_table, dml.insert, query.select, query.select_no_from, query.where_eq, query.order_by, query.explain, cast.explicit, types.array, types.text
+# load-extension: layouts
+
+statement ok
+CREATE TABLE w (id i32 PRIMARY KEY, a wide16, b wide32, c wide64)
+
+statement ok
+INSERT INTO w VALUES (1, '#7', '#70000', '#7'), (2, '#-3', '#5', '#9000000000'), (3, NULL, NULL, NULL)
+
+# ---- the cheapest implicit cast wins ----------------------------------------------------------------
+
+# wide16 reaches wide32 at 1 and wide64 at 2: the wide32 overload. wide32 matches its own exactly.
+# types: text, text, text
+query TTT nosort
+SELECT widest(a), widest(b), widest(c) FROM w WHERE id = 1
+----
+wide32
+wide32
+wide64
+
+# Both rung overloads cost 1 + 2 from (wide16, wide16): still a tie.
+statement error 42725
+SELECT rung(a, a) FROM w
+
+# A wide64 argument reaches no wide32 slot, which leaves one candidate.
+# types: text, text
+query TT nosort
+SELECT rung(c, a), rung(a, c) FROM w WHERE id = 1
+----
+wide64,wide32
+wide32,wide64
+
+# ---- the kernel casts --------------------------------------------------------------------------------
+
+# A cast, a comparison reconciled through the implicit cast, and an array element-wise.
+# types: wide64, wide32
+query TT nosort
+SELECT CAST(a AS wide64), a::wide32 FROM w ORDER BY id
+----
+#7
+#7
+#-3
+#-3
+NULL
+NULL
+
+# types: i64
+query I nosort
+SELECT count(*) FROM w WHERE a = c
+----
+1
+
+# types: wide64[]
+query T nosort
+SELECT CAST('{#1,NULL,#-2}'::wide16[] AS wide64[])
+----
+{#1,NULL,#-2}
+
+# The assignment cast narrows, with the target type's own range error (22003).
+statement ok
+UPDATE w SET a = c WHERE id = 1
+
+statement error 22003
+UPDATE w SET a = c WHERE id = 2
+
+# types: wide16
+query T nosort
+SELECT a FROM w ORDER BY id
+----
+#7
+#-3
+NULL
+
+# Only the implicit and assignment casts exist: wide32 → wide16 has none (42804).
+statement error 42804
+SELECT CAST(b AS wide16) FROM w
+
+# The cast is the kernel's built-in node, rendered by the kernel's name.
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT a::wide64, widest(a) FROM w
+----
+0
+Scan w
+Full scan; touched=1; output=[int16_to_int64(#1), widest(int16_to_int32(#1))]

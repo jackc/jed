@@ -150,6 +150,11 @@ func collectHostDeps(node *rExpr, reg *hostRegistry, requireImmutable bool, site
 			return newError(InvalidObjectDefinition,
 				"host function "+hostCallText(n, hf)+" in "+site+" must be IMMUTABLE")
 		}
+		if hf.castKernel {
+			// A cast computed directly by a kernel: the kernel is public API (kernels.toml), so the
+			// expression records no dependency on it.
+			return nil
+		}
 		if hf.componentID == nil {
 			return newError(InvalidObjectDefinition,
 				"host function "+hostCallText(n, hf)+" used in "+site+" must declare a component identity")
@@ -215,6 +220,9 @@ func verifyCheckHostDeps(name string, node *rExpr, reg *hostRegistry, deps []hos
 // hostDepMatches reports whether a resolved host function's current registration matches one of deps
 // by signature, component identity, and semantic version.
 func hostDepMatches(hf *hostFuncEntry, deps []hostFuncDep) bool {
+	if hf.castKernel {
+		return true // a kernel cast records no dependency (collectHostDeps)
+	}
 	for _, d := range deps {
 		if d.Name == hf.name && sameSig(d.ArgTypes, hf.argTypes) &&
 			hf.componentID != nil && *hf.componentID == d.ComponentID &&
