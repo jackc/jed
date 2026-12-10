@@ -120,7 +120,7 @@ statement error 22003
 SELECT CAST(f64 'NaN' AS i32)
 
 # --- strict family: a float column vs an int column is a type error (no implicit coercion) ---
-statement error 42804
+statement error 42883
 SELECT id FROM t WHERE id = d
 
 # --- aggregates: streaming scan-order SUM/AVG (fold order ledgered non-deterministic —

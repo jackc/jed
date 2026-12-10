@@ -80,12 +80,12 @@ SELECT mod('#9'::ord64, '#4')
 statement error 22012
 SELECT mod('#9'::ord64, '#0'::ord64)
 
-# No host overload takes ord64 with an integer: the resolver's error stands (`%`'s 42804, as for
+# No host overload takes ord64 with an integer: the resolver's error stands (`%`'s 42883, as for
 # `'#9'::ord64 % 4`).
-statement error 42804
+statement error 42883
 SELECT mod('#9'::ord64, 4)
 
-statement error 42804
+statement error 42883
 SELECT '#9'::ord64 % 4
 
 query ITT nosort

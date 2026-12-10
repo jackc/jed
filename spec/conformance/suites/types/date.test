@@ -187,14 +187,14 @@ SELECT id FROM txt WHERE s = 'not a date'
 ----
 1
 
-# --- date does not compare to timestamp (a strict island): 42804 -------------
+# --- date does not compare to timestamp (a strict island): 42883 -------------
 statement ok
 CREATE TABLE m (id i32 PRIMARY KEY, a date, b timestamp)
 
 statement ok
 INSERT INTO m VALUES (1, '2024-01-01', '2024-01-01 12:00:00')
 
-statement error 42804
+statement error 42883
 SELECT id FROM m WHERE a = b
 
 # --- date PRIMARY KEY is supported (key encoding = i32) ---------------------

@@ -244,8 +244,8 @@ SELECT at, count(*) FROM dups GROUP BY at ORDER BY at
 (Oak,10)
 2
 
-# A composite compared with a non-composite is 42804; different row sizes is 42804.
-statement error 42804
+# A composite compared with a non-composite has no operator (42883); different row sizes is 42804.
+statement error 42883
 SELECT at = 1 FROM places
 
 statement error 42804

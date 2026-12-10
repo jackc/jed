@@ -78,7 +78,7 @@ strategy = "none"
 # "none"): two same-type datetime operands compare directly by their i64 instant, no
 # reconciliation. The two families do NOT reconcile with EACH OTHER (that would require a
 # zone) — there is deliberately no cross comparable rule below, so timestamp × timestamptz
-# is a 42804 type error (../design/timestamp.md).
+# has no operator, 42883 (../design/timestamp.md).
 [[promotion]]
 family = "timestamp"
 strategy = "none"
@@ -104,7 +104,7 @@ strategy = "none"
 
 # time has a single type with no promotion tower: two time operands compare directly by the i64
 # microseconds since midnight (../design/time.md §5). No cross-family rule — time × interval /
-# timestamp / text is 42804 (PG's implicit time -> interval cast is not adopted, time.md §9).
+# timestamp / text has no operator, 42883 (PG's implicit time -> interval cast is not adopted, time.md §9).
 [[promotion]]
 family = "time"
 strategy = "none"
@@ -112,8 +112,8 @@ strategy = "none"
 # float (f32, f64) forms a PROMOTION TOWER like the integers (strategy = "max-rank"):
 # when two floats of different width meet, both widen to the higher-rank type (f32 -> f64,
 # lossless) before comparison/arithmetic — exactly the integer rule, and matching PG (real promotes
-# to double). There is deliberately NO CROSS-family float reconciliation: int/decimal × float is a
-# 42804 type error (no comparable rule below) — float is a strict island requiring an explicit cast,
+# to double). There is deliberately NO CROSS-family float reconciliation: int/decimal × float has
+# no operator, 42883 (no comparable rule below) — float is a strict island requiring an explicit cast,
 # UNLIKE PG which promotes the other operand to float (a documented divergence — ../design/float.md §6).
 [[promotion]]
 family = "float"
@@ -137,7 +137,7 @@ via = "promote"          # promote both to the common type, then compare as inte
 
 # text × text only. via = "none": both operands are already text, so no promotion;
 # compare by the `C` collation (byte / code-point order over UTF-8). text × integer
-# (or any cross-family text pair) is NOT listed, so it is a 42804 type error.
+# (or any cross-family text pair) is NOT listed, so it has no operator (42883).
 [[comparable]]
 left_family = "text"
 right_family = "text"
@@ -168,7 +168,7 @@ via = "promote-to-text"
 
 # boolean × boolean only. via = "none": both operands are already boolean, no
 # promotion; compare by value (false < true). A mixed pair (boolean × integer,
-# boolean × text) is NOT listed, so it is a 42804 type error, exactly as before —
+# boolean × text) is NOT listed, so it has no operator (42883), exactly as before —
 # this rule only unblocks comparing two booleans, e.g. `flag = true`, `(a = b) =
 # (c = d)`, and `ORDER BY flag` (../design/types.md §4).
 [[comparable]]
@@ -188,7 +188,7 @@ via = "none"
 # slot anticipated above). via = "promote-to-decimal": the integer operand converts to
 # decimal (scale 0, lossless), then both compare as decimals. This is PostgreSQL's
 # numeric comparison (an integer and a numeric compare by value). So `int_col = 1.5` is
-# well-typed (and simply never matches a non-integral 1.5), not a 42804 error.
+# well-typed (and simply never matches a non-integral 1.5), not an operator error.
 [[comparable]]
 left_family = "integer"
 right_family = "decimal"
@@ -200,8 +200,8 @@ right_family = "integer"
 via = "promote-to-decimal"
 
 # bytea × bytea only. via = "none": compare by unsigned byte order (memcmp over the
-# raw bytes). bytea × text and bytea × integer are NOT listed, so they are 42804 type
-# errors (bytea is its own family — bytes are not text).
+# raw bytes). bytea × text and bytea × integer are NOT listed, so they have no
+# operator, 42883 (bytea is its own family — bytes are not text).
 [[comparable]]
 left_family = "bytea"
 right_family = "bytea"
@@ -209,7 +209,7 @@ via = "none"
 
 # uuid × uuid only. via = "none": compare by unsigned byte order (memcmp over the 16 raw
 # bytes — exactly PostgreSQL's uuid comparison). uuid × bytea / uuid × text / uuid × integer
-# are NOT listed, so they are 42804 type errors (uuid is its own family — a uuid is not a
+# are NOT listed, so they have no operator, 42883 (uuid is its own family — a uuid is not a
 # bytea even when the bytes coincide).
 [[comparable]]
 left_family = "uuid"
@@ -219,8 +219,8 @@ via = "none"
 # timestamp × timestamp and timestamptz × timestamptz only. via = "none": one type per
 # family, no promotion; compare by the i64 instant (signed numeric order), which places
 # -infinity < every finite < infinity for free (../design/timestamp.md). There is NO
-# timestamp × timestamptz rule (it would require a zone), so a mixed datetime pair is a
-# 42804 type error — likewise timestamp × {integer,decimal,text,bool,bytea}.
+# timestamp × timestamptz rule (it would require a zone), so a mixed datetime pair has
+# no operator, 42883 — likewise timestamp × {integer,decimal,text,bool,bytea}.
 [[comparable]]
 left_family = "timestamp"
 right_family = "timestamp"
@@ -233,8 +233,8 @@ via = "none"
 
 # interval × interval only. via = "none": one type per family, no promotion; compare by the
 # canonical 128-bit span (1 month = 30 days, 1 day = 24 h — ../design/interval.md §2), so
-# `'1 mon'` = `'30 days'` = `'720:00:00'`. interval × any other family is NOT listed, so it is a
-# 42804 type error.
+# `'1 mon'` = `'30 days'` = `'720:00:00'`. interval × any other family is NOT listed, so it has no
+# operator (42883).
 [[comparable]]
 left_family = "interval"
 right_family = "interval"
@@ -243,7 +243,7 @@ via = "none"
 # date × date only. via = "none": one type per family, no promotion; compare by the i32 day
 # count (signed numeric order), which places -infinity < every finite < infinity for free
 # (../design/date.md §4). date × {timestamp, timestamptz, integer, text, …} is NOT listed, so it
-# is a 42804 type error — date is a strict island this slice (PG would cast date → timestamp; a
+# has no operator (42883) — date is a strict island this slice (PG would cast date → timestamp; a
 # documented divergence deferred to the cast follow-on).
 [[comparable]]
 left_family = "date"
@@ -251,7 +251,7 @@ right_family = "date"
 via = "none"
 
 # time × time only (../design/time.md §5): signed numeric order of the µs since midnight, so
-# 24:00:00 is the largest value. Every cross-family pair is 42804.
+# 24:00:00 is the largest value. Every cross-family pair has no operator (42883).
 [[comparable]]
 left_family = "time"
 right_family = "time"
@@ -261,7 +261,7 @@ via = "none"
 # (f32 -> f64) via the tower, then compares. Operands compare by the TOTAL order (below):
 # -0 = +0, NaN = NaN, NaN is the largest value (PG float btree order — NOT raw IEEE, where NaN is
 # unordered). So `NaN = NaN` is TRUE and two NaNs dedup. float vs ANY other family (incl. integer
-# and decimal) is NOT listed, so it is a 42804 type error — float is a strict island, requiring an
+# and decimal) is NOT listed, so it has no operator (42883) — float is a strict island, requiring an
 # explicit cast (../design/float.md §3, §6).
 [[comparable]]
 left_family = "float"
@@ -269,7 +269,7 @@ right_family = "float"
 via = "promote"
 
 # jsonb × jsonb only (../design/json.md §5): PostgreSQL's jsonb btree order. jsonb × any other
-# family is 42804; json and jsonpath are not comparable at all (equality = "none").
+# family has no operator (42883); json and jsonpath are not comparable at all (equality = "none").
 [[comparable]]
 left_family = "jsonb"
 right_family = "jsonb"

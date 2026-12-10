@@ -82,6 +82,16 @@ fn run_with(db: &Database, sql: &str, params: &[Value]) -> String {
 }
 
 /// The SQLSTATE of running `sql` (empty on success).
+/// The error a host-type mismatch reports: a comparison's operator error, 42883
+/// (error-fields.md §10.2), or 42804 for an assignment, a cast or a non-boolean condition.
+fn mismatch_code(sql: &str) -> &'static str {
+    if sql.starts_with("SELECT ") && sql.contains(" = ") {
+        "42883"
+    } else {
+        "42804"
+    }
+}
+
 fn exec_state(db: &Database, sql: &str, params: &[Value]) -> String {
     let mut s = db.session(SessionOptions::default());
     state_of(s.query_outcome(sql, params))
@@ -1409,8 +1419,8 @@ fn bytea_is_a_preloaded_type() {
         Value::Bool(true),
         "the built-in <"
     );
-    assert_eq!(exec_state(&db, "SELECT b = x FROM t", &[]), "42804");
-    assert_eq!(exec_state(&db, "SELECT x = b FROM t", &[]), "42804");
+    assert_eq!(exec_state(&db, "SELECT b = x FROM t", &[]), "42883");
+    assert_eq!(exec_state(&db, "SELECT x = b FROM t", &[]), "42883");
     // DDL over the name answers as over any built-in type name (here i32).
     for ddl in [
         "DROP TYPE {}",
@@ -1520,7 +1530,7 @@ fn integers_are_preloaded_types() {
         "UPDATE t SET i = n",
         "UPDATE t SET n = i",
     ] {
-        assert_eq!(exec_state(&db, sql, &[]), "42804", "{sql}");
+        assert_eq!(exec_state(&db, sql, &[]), mismatch_code(sql), "{sql}");
     }
     // date, which shares int32 with i32, is still date (never its class's carrier).
     assert!(matches!(one("SELECT d FROM t"), Value::Date(_)));
@@ -1715,7 +1725,7 @@ fn temporal_types_are_preloaded_types() {
         "UPDATE t SET d = n32",
         "UPDATE t SET n32 = d",
     ] {
-        assert_eq!(exec_state(&db, sql, &[]), "42804", "{sql}");
+        assert_eq!(exec_state(&db, sql, &[]), mismatch_code(sql), "{sql}");
     }
     // The column types after the reopen: each is its own type (date is never i32), and
     // timestamp(3) and timestamp(2)[] keep their typmods, which still apply.
@@ -2073,8 +2083,8 @@ fn floats_are_preloaded_types() {
     assert_eq!(v.host_type_name(), None);
     assert_eq!(one("SELECT d FROM t").as_host_int(), None);
     assert_eq!(one("SELECT n FROM t").host_type_name(), Some("n64"));
-    // A host type compared with or stored into a float is 42804 (layout-classes.md §13.7 7f
-    // item 4).
+    // A host type compared with a float has no operator (42883); stored into one it is 42804
+    // (layout-classes.md §13.7 7f item 4).
     for sql in [
         "SELECT n = d FROM t",
         "SELECT d = n FROM t",
@@ -2082,7 +2092,7 @@ fn floats_are_preloaded_types() {
         "UPDATE t SET d = n",
         "UPDATE t SET n = d",
     ] {
-        assert_eq!(exec_state(&db, sql, &[]), "42804", "{sql}");
+        assert_eq!(exec_state(&db, sql, &[]), mismatch_code(sql), "{sql}");
     }
     // The float(p) precision typmod stays unaccepted (float.md §2).
     assert_eq!(exec_state(&db, "SELECT 1::float(53)", &[]), "0A000");
@@ -2288,8 +2298,8 @@ fn string_types_are_preloaded_types() {
         one("SELECT l || s FROM t WHERE id = 1"),
         Value::Text("labab".to_string())
     );
-    // A host varbytes type compared with or stored into a string type is 42804, whatever its
-    // category.
+    // A host varbytes type compared with a string type has no operator (42883); stored into one it
+    // is 42804, whatever its category.
     for sql in [
         "SELECT l = s FROM t",
         "SELECT s = l FROM t",
@@ -2300,7 +2310,7 @@ fn string_types_are_preloaded_types() {
         "UPDATE t SET c = l",
         r#"SELECT l COLLATE "unicode" FROM t"#,
     ] {
-        assert_eq!(exec_state(&db, sql, &[]), "42804", "{sql}");
+        assert_eq!(exec_state(&db, sql, &[]), mismatch_code(sql), "{sql}");
     }
     // The column types after the reopen: each is its own scalar, with its own typmod and collation
     // (varchar(10) is text, char(5) is bpchar, neither is bytea).
@@ -2527,7 +2537,8 @@ fn decimal_interval_are_preloaded_types() {
         assert_eq!(v.render(), want, "{sql}");
         assert_eq!(v.host_type_name(), None, "{sql}");
     }
-    // A host type compared with or stored into decimal or interval is 42804 (7h item 5).
+    // A host type compared with decimal or interval has no operator (42883); stored into one it is
+    // 42804 (7h item 5).
     for sql in [
         "SELECT n = e FROM t",
         "SELECT e = n FROM t",
@@ -2537,7 +2548,7 @@ fn decimal_interval_are_preloaded_types() {
         "UPDATE t SET n = e",
         "UPDATE t SET s = n",
     ] {
-        assert_eq!(exec_state(&db, sql, &[]), "42804", "{sql}");
+        assert_eq!(exec_state(&db, sql, &[]), mismatch_code(sql), "{sql}");
     }
     // The column types after the reopen: each is its own scalar with its own typmod, and the stored
     // slot is the width rule's (2, 8, 16, variable, variable).
@@ -2843,11 +2854,11 @@ fn json_types_are_preloaded_types() {
         ),
         (
             "SELECT h = b FROM t",
-            "ERROR 42804: cannot compare a jsonb value with a value of a different type",
+            "ERROR 42883: operator does not exist: hv = jsonb",
         ),
         (
             "SELECT b = h FROM t",
-            "ERROR 42804: cannot compare a jsonb value with a value of a different type",
+            "ERROR 42883: operator does not exist: jsonb = hv",
         ),
     ] {
         assert_eq!(run(&db, sql), want, "{sql}");
@@ -2860,7 +2871,7 @@ fn json_types_are_preloaded_types() {
         "SELECT h::json FROM t",
         "SELECT b::hv FROM t",
     ] {
-        assert_eq!(exec_state(&db, sql, &[]), "42804", "{sql}");
+        assert_eq!(exec_state(&db, sql, &[]), mismatch_code(sql), "{sql}");
     }
     // A jsonpath table column holds the path's canonical text, however it is declared (format v75,
     // jsonpath.md §1; the staged limitation of 7j item 2 is gone).
@@ -3041,7 +3052,7 @@ fn boolean_is_a_preloaded_type() {
         "SELECT NOT f FROM t",
         "SELECT f AND b FROM t",
     ] {
-        assert_eq!(exec_state(&db, sql, &[]), "42804", "{sql}");
+        assert_eq!(exec_state(&db, sql, &[]), mismatch_code(sql), "{sql}");
     }
     // Nor does a bool-class value fill a host function's boolean argument, nor a boolean a
     // bool-class one: 42883.

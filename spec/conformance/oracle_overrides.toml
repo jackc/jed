@@ -84,7 +84,7 @@ reason = "jed: a GROUP BY whose grouping sets exceed jed's MAX_GROUPING_SETS (40
 [[override]]
 file = "types/decimal.test"
 sql = "SELECT id FROM c WHERE d = '2.5'"
-reason = "jed: decimal vs text is not comparable (42804). PG implicitly coerces the text literal to numeric and returns a row. The strict type system (§4) rejects the cross-family comparison."
+reason = "jed: decimal vs text is not comparable — no `decimal = text` operator, 42883 (error-fields.md §10.2). PG implicitly coerces the text literal to numeric and returns a row. The strict type system (§4) rejects the cross-family comparison."
 
 [[override]]
 file = "types/decimal.test"
@@ -110,41 +110,6 @@ reason = "jed: a full scan iterates the decimal PRIMARY KEY in key (= numeric) o
 file = "expr/timestamp_arithmetic.test"
 sql = "SELECT ts - ts2 FROM t WHERE id = 3"
 reason = "jed: subtracting infinite timestamps (infinity − (−infinity)) traps 22008 — jed's interval type has NO infinity (like decimal; spec/design/interval.md §1). PG 15+ returns an infinite interval. A documented semantic divergence (jed has no interval infinity to return)."
-
-[[override]]
-file = "expr/timestamp_arithmetic.test"
-sql = "SELECT ts - ts2 - 1 FROM t WHERE id = 1"
-reason = "jed: an interval ± non-interval operand is a 42804 datatype mismatch (interval.md §5); PG reports 42883 (no `interval − integer` operator). Both reject; a documented error-class divergence."
-
-[[override]]
-file = "expr/interval_scale.test"
-sql = "SELECT 1 / INTERVAL '1 day'"
-reason = "jed: dividing a number by an interval is a 42804 datatype mismatch (interval.md §5); PG reports 42883 (no `integer / interval` operator). Both reject; a documented error-class divergence."
-
-[[override]]
-file = "expr/nullif.test"
-sql = "SELECT NULLIF(1, 'a'::text)"
-reason = "jed: NULLIF's operands must be comparable by `=`, and an integer × text pair is jed's cross-family comparison 42804 (types.md, the comparison matrix — exactly what `1 = 'a'::text` raises). PG reports 42883 (no `integer = text` operator). Both reject; a documented error-class divergence (grammar.md §58)."
-
-[[override]]
-file = "expr/interval_scale.test"
-sql = "SELECT INTERVAL '1 day' * INTERVAL '2 days'"
-reason = "jed: multiplying two intervals is a 42804 datatype mismatch (interval.md §5); PG reports 42883 (no `interval * interval` operator). Both reject; a documented error-class divergence."
-
-[[override]]
-file = "expr/interval_arithmetic.test"
-sql = "SELECT INTERVAL '1 day' + 1"
-reason = "jed: an interval ± non-interval operand is a 42804 datatype mismatch (the hand-written interval-arithmetic rule — interval.md §5). PG instead reports 42883 (no `interval + integer` operator). Both reject; jed names it a type mismatch, a documented error-class divergence."
-
-[[override]]
-file = "expr/date_arithmetic.test"
-sql = "SELECT d * 2 FROM t WHERE id = 1"
-reason = "jed: a date in any arithmetic combination other than date ± integer, date − date, or date ± interval is a 42804 datatype mismatch (the hand-written date-arithmetic rule — date.md §6). PG reports 42883 (no `date * integer` operator). Both reject; jed names it a type mismatch, the same error-class divergence the interval-arithmetic rule carries."
-
-[[override]]
-file = "expr/date_arithmetic.test"
-sql = "SELECT n - d FROM t WHERE id = 1"
-reason = "jed: there is no `integer − date` operator (only `integer + date` commutes; date.md §6), so this is a 42804 datatype mismatch. PG reports 42883 (no `integer − date` operator). Both reject; jed names it a type mismatch, the same documented error-class divergence as `date * 2`."
 
 [[override]]
 file = "types/interval.test"
@@ -294,7 +259,7 @@ reason = "jed: a seconds field of 60 is out of range (22008). PostgreSQL accepts
 [[override]]
 file = "types/timestamp.test"
 sql = "SELECT id FROM m WHERE a = b"
-reason = "jed: timestamp and timestamptz are distinct comparison families — `timestamp = timestamptz` is not comparable (42804, the strict type system §4). PostgreSQL implicitly coerces timestamp to timestamptz (at the session zone) and returns a result."
+reason = "jed: timestamp and timestamptz are distinct comparison families — `timestamp = timestamptz` is not comparable (no such operator, 42883; the strict type system §4). PostgreSQL implicitly coerces timestamp to timestamptz (at the session zone) and returns a result."
 
 # --- date (spec/design/date.md). date tracks PG's date on nearly everything (ISO rendering, BC
 # era, the infinity sentinels, comparison/ordering, a date PRIMARY KEY, 22008 field overflow), so
@@ -313,12 +278,12 @@ reason = "jed: a seconds field of 60 in a date literal's (dropped) time is out o
 [[override]]
 file = "types/date.test"
 sql = "SELECT id FROM m WHERE a = b"
-reason = "jed: date and timestamp are distinct comparison families — `date = timestamp` is not comparable (42804, the strict type system §4; date is a strict island this slice, date.md §4). PostgreSQL implicitly casts the date to timestamp and returns a result. Deferred to the date↔timestamp cast follow-on."
+reason = "jed: date and timestamp are distinct comparison families — `date = timestamp` is not comparable (no such operator, 42883; the strict type system §4; date is a strict island this slice, date.md §4). PostgreSQL implicitly casts the date to timestamp and returns a result. Deferred to the date↔timestamp cast follow-on."
 
 [[override]]
 file = "expr/timestamp_literal.test"
 sql = "SELECT TIMESTAMP '2024-01-01 00:00:00' = TIMESTAMPTZ '2024-01-01 00:00:00+00'"
-reason = "jed: timestamp and timestamptz are distinct comparison families — `timestamp = timestamptz` is not comparable (42804, the strict type system §4), here spelled with the context-free typed literals (grammar.md §36). PostgreSQL implicitly coerces timestamp to timestamptz (at the session zone) and returns a result. Same divergence as the types/timestamp.test `a = b` case."
+reason = "jed: timestamp and timestamptz are distinct comparison families — `timestamp = timestamptz` is not comparable (no such operator, 42883; the strict type system §4), here spelled with the context-free typed literals (grammar.md §36). PostgreSQL implicitly coerces timestamp to timestamptz (at the session zone) and returns a result. Same divergence as the types/timestamp.test `a = b` case."
 
 [[override]]
 file = "types/timestamptz.test"
@@ -337,22 +302,22 @@ reason = "jed: float→int rounds HALF AWAY FROM ZERO (2.5 → 3) — jed's sing
 [[override]]
 file = "types/float_mixed_width.test"
 sql = "SELECT id = b FROM t"
-reason = "jed: i32 vs f64 is not comparable (42804) — float is a strict island; only the f32 → f64 widening is implicit (float.md §2/§6). PostgreSQL implicitly coerces the integer to double precision and compares."
+reason = "jed: i32 vs f64 is not comparable (no `i32 = f64` operator, 42883) — float is a strict island; only the f32 → f64 widening is implicit (float.md §2/§6). PostgreSQL implicitly coerces the integer to double precision and compares."
 
 [[override]]
 file = "types/float_mixed_width.test"
 sql = "SELECT 1.5::decimal < a FROM t"
-reason = "jed: decimal vs f32 is not comparable (42804) — float is a strict island (float.md §2/§6). PostgreSQL implicitly coerces the numeric to real and compares."
+reason = "jed: decimal vs f32 is not comparable (no `decimal < f32` operator, 42883) — float is a strict island (float.md §2/§6). PostgreSQL implicitly coerces the numeric to real and compares."
 
 [[override]]
 file = "types/float_mixed_width.test"
 sql = "SELECT id + b FROM t"
-reason = "jed: i32 + f64 is a 42804 — float arithmetic requires both operands in the float family (float.md §5/§6). PostgreSQL implicitly coerces the integer to double precision and adds."
+reason = "jed: i32 + f64 has no operator, 42883 — float arithmetic requires both operands in the float family (float.md §5/§6). PostgreSQL implicitly coerces the integer to double precision and adds."
 
 [[override]]
 file = "types/float.test"
 sql = "SELECT id FROM t WHERE id = d"
-reason = "jed: i64 vs f64 is not comparable (42804) — the strict type system requires an explicit cast across the int/float families (no implicit int→float promotion; float.md §2/§11). PostgreSQL implicitly coerces the bigint to double precision and compares, returning an (empty) result with no error."
+reason = "jed: i64 vs f64 is not comparable (no `i64 = f64` operator, 42883) — the strict type system requires an explicit cast across the int/float families (no implicit int→float promotion; float.md §2/§11). PostgreSQL implicitly coerces the bigint to double precision and compares, returning an (empty) result with no error."
 
 [[override]]
 file = "types/float.test"
@@ -380,32 +345,12 @@ file = "ddl/create_type.test"
 sql = "DROP TYPE addr CASCADE"
 reason = "jed: DROP TYPE ... CASCADE drops only the views that depend on the type (views.md §6.1); a type a table column or composite field uses is 0A000 under CASCADE (composite.md §7). PostgreSQL drops the column too."
 
-# --- composite comparison error codes: jed reports an incomparable pair as 42804 datatype_mismatch
-# (the strict type system's uniform comparison gate — composite.md §5), where PostgreSQL surfaces a
-# more specific code. The ROWS jed returns match PG everywhere PG can evaluate; only these two
-# negative cases differ in the CODE.
-[[override]]
-file = "types/composite.test"
-sql = "SELECT at = 1 FROM places"
-reason = "jed: a composite compared with a non-composite is 42804 (datatype_mismatch — the strict comparison gate, composite.md §5). PostgreSQL has no `loc = integer` operator and raises 42883 (undefined_function). A code-only divergence; both reject."
-
+# --- composite comparison error codes: an incomparable pair is PostgreSQL's 42883 (no operator), but
+# a row comparison of unequal sizes keeps jed's 42804 where PostgreSQL raises a parse-level 42601.
 [[override]]
 file = "types/composite.test"
 sql = "SELECT ROW(1, 2) = ROW(1, 2, 3)"
 reason = "jed: comparing rows of different sizes is 42804 (datatype_mismatch — the comparison gate, composite.md §5). PostgreSQL raises 42601 (\"unequal number of entries in row expressions\"). A code-only divergence; both reject."
-
-# A row-valued subquery's rows compare through the same composite gate (grammar.md §26), so an
-# incomparable field pair in the comparison / IN forms is jed's 42804. (The ANY/ALL form keeps the
-# quantifier's 42883 posture and agrees with PG.)
-[[override]]
-file = "subquery/row_valued.test"
-sql = "SELECT ROW(1, 2) = (SELECT true, 2)"
-reason = "jed: a row-valued subquery compares as an anonymous composite, so an incomparable field pair (i64 vs boolean) is 42804 (datatype_mismatch — the composite comparison gate, composite.md §5). PostgreSQL expands the row comparison per field and raises 42883 (no `integer = boolean` operator). A code-only divergence; both reject."
-
-[[override]]
-file = "subquery/row_valued.test"
-sql = "SELECT ROW(1, 2) IN (SELECT true, 2)"
-reason = "jed: a row-valued IN subquery compares each body row as an anonymous composite, so an incomparable field pair (i64 vs boolean) is 42804 (datatype_mismatch — the same gate a single-column IN subquery uses, composite.md §5). PostgreSQL raises 42883 (no `integer = boolean` operator). A code-only divergence; both reject."
 
 # --- the anycompatible array surface (array-functions.md §2.1): jed binds the common element type
 # by its set-operation rule, where float never meets an integer or decimal (the float island,
@@ -572,53 +517,10 @@ reason = "jed extension: a 2-argument round() over f64 (catalog round/2, result 
 # parenthesized-join FROM — grammar.md §15 — have both landed, so jed now accepts them like
 # PostgreSQL; their former override entries were removed with the features.)
 
-# --- array.test PRE-EXISTING divergences (surfaced during the Batch 2 / G6–G9 work; predate it,
-# identical on the committed file). Both are intentional jed behavior, registered to keep the
-# ledger complete (conformance.md §5).
-[[override]]
-file = "types/array.test"
-sql = "SELECT id FROM t WHERE xs = tags"
-reason = "jed: comparing i32[] to text[] is a cross-type error 42804 (the strict type system, §4 — like bool = int). PostgreSQL has no such operator and raises 42883 (undefined_function). Both reject; the codes differ."
-
 # --- array_element_compare.test: two arrays compare only over the same element type, or element
-# types that differ only in integer width (array.md §5). Every other pair is jed's 42804 where
-# PostgreSQL raises 42883 (no cross-element-type array operator); the typed integer-width pair is
-# the one jed compares and PostgreSQL rejects.
-[[override]]
-file = "types/array_element_compare.test"
-sql = "SELECT id FROM t WHERE a = b"
-reason = "jed: f32[] = f64[] is a cross-element-type array comparison, 42804 (array.md §5 — arrays compare only over the same element type, up to integer width; no element-wise float widening). PostgreSQL has no real[] = double precision[] operator and raises 42883. Both reject; the codes differ."
-
-[[override]]
-file = "types/array_element_compare.test"
-sql = "SELECT id FROM t WHERE b <> a"
-reason = "jed: f64[] <> f32[] is a cross-element-type array comparison, 42804 (array.md §5). PostgreSQL has no double precision[] <> real[] operator and raises 42883. Both reject; the codes differ."
-
-[[override]]
-file = "types/array_element_compare.test"
-sql = "SELECT id FROM t WHERE a < b"
-reason = "jed: f32[] < f64[] is a cross-element-type array comparison, 42804 (array.md §5). PostgreSQL has no real[] < double precision[] operator and raises 42883. Both reject; the codes differ."
-
-[[override]]
-file = "types/array_element_compare.test"
-sql = "SELECT id FROM t WHERE a IS DISTINCT FROM b"
-reason = "jed: f32[] IS DISTINCT FROM f64[] is a cross-element-type array comparison, 42804 (array.md §5). PostgreSQL finds no real[] = double precision[] operator and raises 42883. Both reject; the codes differ."
-
-[[override]]
-file = "types/array_element_compare.test"
-sql = "SELECT '{1.5}'::f32[] = '{1.5}'::f64[]"
-reason = "jed: f32[] = f64[] is a cross-element-type array comparison, 42804 (array.md §5). PostgreSQL has no real[] = double precision[] operator and raises 42883. Both reject; the codes differ."
-
-[[override]]
-file = "types/array_element_compare.test"
-sql = "SELECT id FROM t WHERE d = g"
-reason = "jed: i32[] = decimal[] is a cross-element-type array comparison, 42804 (array.md §5 — no element-wise int -> decimal promotion inside an array). PostgreSQL has no integer[] = numeric[] operator and raises 42883. Both reject; the codes differ."
-
-[[override]]
-file = "types/array_element_compare.test"
-sql = "SELECT '{1}'::i32[] = '{1}'::decimal[]"
-reason = "jed: i32[] = decimal[] is a cross-element-type array comparison, 42804 (array.md §5). PostgreSQL has no integer[] = numeric[] operator and raises 42883. Both reject; the codes differ."
-
+# types that differ only in integer width (array.md §5). Every other pair is PostgreSQL's 42883 (no
+# cross-element-type array operator); the typed integer-width pair is the one jed compares and
+# PostgreSQL rejects.
 [[override]]
 file = "types/array_element_compare.test"
 sql = "SELECT d = e FROM t"
@@ -639,7 +541,7 @@ reason = "jed: an array PRIMARY KEY is rejected 0A000 this slice (the order-pres
 [[override]]
 file = "expr/not_equal.test"
 sql = "SELECT id FROM t WHERE a <> 'x'"
-reason = "jed: i32 vs a text literal is not comparable (42804) — the strict type system (§4) rejects the cross-family comparison rather than coercing the literal. PostgreSQL coerces 'x' to integer and fails parsing it, raising 22P02. Both reject; the codes differ (the `=`/IS DISTINCT FROM precedent)."
+reason = "jed: i32 vs a text literal is not comparable — the strict type system (§4) types 'x' text and has no `i32 <> text` operator (42883) rather than coercing the literal. PostgreSQL coerces 'x' to integer and fails parsing it, raising 22P02. Both reject; the codes differ."
 
 [[override]]
 file = "expr/not_equal.test"
@@ -781,7 +683,7 @@ reason = "jed: a magnitude beyond 2^63 cannot be represented and is a lex-time 4
 [[override]]
 file = "expr/between.test"
 sql = "SELECT id FROM t WHERE a BETWEEN 1 AND 'x'"
-reason = "jed: a cross-family BETWEEN bound is 42804 (strict typing — no implicit text->int coercion). PostgreSQL coerces 'x' to integer and reports 22P02 invalid input syntax. A standing strict-typing divergence."
+reason = "jed: a cross-family BETWEEN bound has no comparison operator, 42883 (strict typing — no implicit text->int coercion). PostgreSQL coerces 'x' to integer and reports 22P02 invalid input syntax. A standing strict-typing divergence."
 
 [[override]]
 file = "expr/between.test"
@@ -792,25 +694,14 @@ reason = "jed: an untyped literal bound adapts to the i16 column's type, so 1000
 [[override]]
 file = "expr/in_list.test"
 sql = "SELECT id FROM t WHERE a IN (10, 'x')"
-reason = "jed: a cross-family IN element is 42804 (strict typing). PostgreSQL coerces 'x' to integer and reports 22P02. A standing strict-typing divergence."
+reason = "jed: a cross-family IN element has no `=` operator, 42883 (strict typing). PostgreSQL coerces 'x' to integer and reports 22P02. A standing strict-typing divergence."
 
 [[override]]
 file = "expr/in_list.test"
 sql = "SELECT id FROM s16 WHERE v IN (1, 100000)"
 reason = "jed: an untyped literal element adapts to the i16 column's type, so 100000 overflows and traps 22003 at resolve. PostgreSQL types it as int4 and promotes the column, raising no error. A standing divergence."
 
-# --- non-text LIKE operand (strict typing): jed 42804 vs PG's no-operator 42883.
-[[override]]
-file = "expr/like.test"
-sql = "SELECT 5 LIKE '5' FROM one"
-reason = "jed: a non-text LIKE operand is 42804 (strict typing). PostgreSQL finds no ~~(integer,text) operator and reports 42883. jed owns its operator surface; a standing divergence."
-
-# --- bytea: cross-type compare, string-into-int, malformed hex input, bytea PK.
-[[override]]
-file = "types/bytea.test"
-sql = "SELECT id FROM t WHERE b = 1"
-reason = "jed: a cross-type bytea = integer comparison is 42804 (strict typing). PostgreSQL finds no =(bytea,integer) operator and reports 42883. A standing strict-typing divergence."
-
+# --- bytea: string-into-int, malformed hex input, bytea PK.
 [[override]]
 file = "types/bytea.test"
 sql = '''INSERT INTO t VALUES ('seven', '\x00')'''
@@ -861,12 +752,7 @@ file = "types/bytea.test"
 sql = "SELECT k, n FROM bk"
 reason = "jed: a full scan iterates the bytea PRIMARY KEY in unsigned-byte (key) order — '' < '\\x61' < '\\x6100ff62' < '\\x6161' < '\\x62' (encoding.md §2.6, bytea-terminated-escape). bytea's byte order matches PostgreSQL's, but with no ORDER BY the row order is unspecified (CLAUDE.md §8) and PostgreSQL returns heap/insertion order, which differs. jed's committed PK-order rows are kept; the multiset is identical."
 
-# --- uuid: cross-type compare, string-into-int (strict typing).
-[[override]]
-file = "types/uuid.test"
-sql = "SELECT id FROM t WHERE id = 1"
-reason = "jed: a cross-type uuid = integer comparison is 42804 (strict typing). PostgreSQL finds no =(uuid,integer) operator and reports 42883. A standing strict-typing divergence."
-
+# --- uuid: string-into-int (strict typing).
 [[override]]
 file = "types/uuid.test"
 sql = "INSERT INTO txt VALUES ('550e8400-e29b-41d4-a716-446655440000', 'x')"
@@ -991,12 +877,7 @@ file = "dml/insert_select.test"
 sql = "INSERT INTO log_dst SELECT a FROM src_c WHERE id < 0"
 reason = "jed: with no column list the SELECT must project one column per table column, so too few is 42601 (grammar.md §24, the §12 VALUES rule). PostgreSQL fills the omitted trailing column(s) with their declared default (here NULL) and accepts the insert. A documented surface narrowing."
 
-# --- expr/is_distinct_from.test: `IS [NOT] DISTINCT FROM` inherits `=`'s strict-typing divergences.
-[[override]]
-file = "expr/is_distinct_from.test"
-sql = "SELECT id FROM t WHERE (a = b) IS NOT DISTINCT FROM 1"
-reason = "jed: a boolean operand (a = b) IS NOT DISTINCT FROM an integer is 42804 (datatype_mismatch — the strict comparison gate, §4, like bool = int). PostgreSQL finds no boolean/integer comparison and raises 42883 (undefined_function). Both reject; the codes differ (the `=` precedent)."
-
+# --- expr/is_distinct_from.test: `IS [NOT] DISTINCT FROM` inherits `=`'s literal-typing divergence.
 [[override]]
 file = "expr/is_distinct_from.test"
 sql = "SELECT id FROM w WHERE s IS NOT DISTINCT FROM 100000"
@@ -1034,17 +915,6 @@ reason = "jed: isempty has one anyrange overload, so a bare NULL argument cannot
 file = "expr/unknown_poly_args.test"
 sql = "SELECT lower_inc(NULL)"
 reason = "jed: lower_inc has one anyrange overload, so a bare NULL argument cannot determine its range type: 42804, PostgreSQL's code for an undeterminable polymorphic type (functions.md §9.1). PostgreSQL also has lower_inc(anymultirange), and the unknown argument cannot choose between the two: 42725. jed has no multirange types."
-
-# --- expr/type_errors.test: strict-typing on boolean expressions, and the deferred boolean casts.
-[[override]]
-file = "expr/type_errors.test"
-sql = "SELECT id FROM t WHERE (a = b) = 1"
-reason = "jed: a boolean (a = b) compared with an integer is 42804 (datatype_mismatch — the strict comparison gate, §4). PostgreSQL has no boolean/integer `=` operator and raises 42883 (undefined_function). Both reject; the codes differ (the bool = int precedent)."
-
-[[override]]
-file = "expr/type_errors.test"
-sql = "SELECT (a = b) + 1 FROM t WHERE id = 1"
-reason = "jed: arithmetic on a boolean is 42804 (datatype_mismatch — the strict type system, §4: no boolean + integer). PostgreSQL has no boolean/integer `+` operator and raises 42883 (undefined_function). Both reject; the codes differ."
 
 # --- joins/errors.test: jed dropped the comma (implicit) cross join.
 [[override]]
@@ -1120,11 +990,6 @@ reason = "jed: a full scan iterates the text PRIMARY KEY in C/byte (code-point) 
 
 [[override]]
 file = "types/text.test"
-sql = "SELECT id FROM t WHERE name = 1"
-reason = "jed: text vs a non-text operand is 42804 (datatype_mismatch — strict typing, like bool = int). PostgreSQL finds no text/integer `=` operator and raises 42883 (undefined_function). Both reject; the codes differ."
-
-[[override]]
-file = "types/text.test"
 sql = "INSERT INTO t VALUES ('seven', 'g')"
 reason = "jed: a string literal into the i32 PRIMARY KEY column is 42804 (strict typing). PostgreSQL coerces 'seven'::integer and reports 22P02 (invalid_text_representation). Both reject; the code differs (the bytea/uuid precedent)."
 
@@ -1138,13 +1003,8 @@ file = "types/text.test"
 sql = "CREATE TABLE bad (k text PRIMARY KEY)"
 reason = "jed: a text PRIMARY KEY is rejected this slice (0A000), a documented narrowing (the text key encoding is authored but unexercised — types.md §11). PostgreSQL allows a text primary key."
 
-# --- types/boolean.test: bool-vs-int strict typing, the deferred CAST-to-boolean, and the
+# --- types/boolean.test: the deferred CAST-to-boolean, and the
 # boolean / composite PRIMARY-KEY scan order (jed iterates in key order; PG in heap order).
-[[override]]
-file = "types/boolean.test"
-sql = "SELECT id FROM t WHERE flag = 1"
-reason = "jed: boolean vs a non-boolean operand is 42804 (datatype_mismatch — strict typing, like bool = int). PostgreSQL finds no boolean/integer `=` operator and raises 42883 (undefined_function). Both reject; the codes differ."
-
 [[override]]
 file = "types/boolean.test"
 sql = "SELECT k, label FROM bk"
@@ -1216,13 +1076,6 @@ reason = "jed: a GIN over an array of a composite with a json field is 0A000 wit
 file = "query/gin_container_elements.test"
 sql = "CREATE INDEX tn_c_gin ON tn USING gin (c)"
 reason = "jed: a GIN over an array of a composite with an array-of-composite field is 0A000 (gin.md §3/§10): the element term is the composite's key, and an array-of-composite field has no key yet (encoding.md §2.14). PostgreSQL builds the index."
-
-# --- regex `~` non-text operand: jed reports 42804 (the same text-operator type error it gives
-# `5 LIKE '5'`); PostgreSQL resolves `~` through its operator catalog and reports 42883.
-[[override]]
-file = "expr/regex.test"
-sql = "SELECT 5 ~ '5' FROM one"
-reason = "jed: a non-text operand to the `~` regex operator is a 42804 datatype mismatch (regex.md §7, compare.toml lists only text×text — the SAME 42804 jed gives `5 LIKE '5'`). PostgreSQL resolves `~` through its operator catalog and reports 42883 (no `integer ~ unknown` operator). Both reject; a documented error-class divergence, the same shape as the interval ± non-interval cases above."
 
 # --- regex `\z` end-of-string anchor: jed's RE2-able flavor spells the absolute-end anchor `\z`
 # (regex.md §1/§2). PostgreSQL uses `\Z` for that condition and rejects lowercase `\z` as an invalid
@@ -1438,11 +1291,6 @@ reason = "jed: `t.*` is a select-list/RETURNING construct only; in a scalar expr
 file = "joins/using.test"
 sql = "SELECT * FROM a FULL JOIN b USING(k)"
 reason = "jed: FULL JOIN ... USING is 0A000 (grammar.md §15). The merged column of a FULL join is COALESCE(left.k, right.k) — a value, not a single column — which jed's single-flat-index merge model does not carry; INNER/LEFT (merge = left) and RIGHT (merge = right) are supported. PostgreSQL supports FULL JOIN USING and returns the coalesced merge. A deliberate, relaxable narrowing."
-
-[[override]]
-file = "joins/using.test"
-sql = "SELECT * FROM a JOIN tt USING(k)"
-reason = "jed: a USING column whose two sides have different types reaches jed's strict comparison, which rejects a mixed i32 = text pair as 42804 (types.md §4 — no implicit cast). PostgreSQL instead reports 42883 'operator does not exist: integer = text'. Same rejection (the join key types are incompatible), different SQLSTATE — jed's strict static type system is the documented default divergence (CLAUDE.md §4/§8)."
 
 # --- NATURAL FULL JOIN with a common column reuses the USING merge machinery, so it inherits the
 # same FULL-merge deferral as FULL JOIN USING (grammar.md §15).
@@ -1799,11 +1647,6 @@ file = "params/inference.test"
 sql = "SELECT 'x' LIKE $1"
 params = "1"
 reason = "jed binds typed host values: an integer value for a LIKE pattern (a text parameter) is the wrong family, 42804 (api.md §5). PostgreSQL's EXECUTE argument 1 is assignment-coerced to the text parameter."
-
-[[override]]
-file = "params/inference.test"
-sql = "SELECT 5 LIKE $1"
-reason = "jed types a LIKE operand parameter text and then rejects the i32 subject as a LIKE operand type error, 42804 (api.md §5). PostgreSQL finds no integer ~~ unknown operator, 42883."
 
 [[override]]
 file = "params/inference.test"
@@ -2338,18 +2181,8 @@ reason = "jed: sub-µs time fractions round half-away from zero (engine-wide rou
 
 [[override]]
 file = "types/time.test"
-sql = "SELECT TIME '10:00' = TIMESTAMP '2024-01-01 10:00'"
-reason = "jed: time is a strict island (time.md §5) — a comparison with any other family is the 42804 datatype mismatch jed reports for every cross-family compare. PostgreSQL has no time = timestamp operator either and reports 42883 (operator does not exist)."
-
-[[override]]
-file = "types/time.test"
-sql = "SELECT v FROM t WHERE v = 1"
-reason = "jed: time is a strict island (time.md §5) — time = integer is jed's cross-family 42804. PostgreSQL reports 42883 (operator does not exist)."
-
-[[override]]
-file = "types/time.test"
 sql = "SELECT TIME '10:00' < INTERVAL '10 hours'"
-reason = "jed: no implicit datetime casts (timezones.md §9.1, time.md §9) — time < interval is 42804. PostgreSQL implicitly casts the time to interval and compares the spans (false). Write t::interval."
+reason = "jed: no implicit datetime casts (timezones.md §9.1, time.md §9) — time < interval has no operator, 42883. PostgreSQL implicitly casts the time to interval and compares the spans (false). Write t::interval."
 
 [[override]]
 file = "types/time.test"
@@ -2359,32 +2192,27 @@ reason = "jed: assignment never converts across datetime families (time.md §7: 
 [[override]]
 file = "expr/time_arithmetic.test"
 sql = "SELECT TIME '10:00' + TIME '01:00'"
-reason = "jed: time + time has no meaning and no implicit cast (time.md §6) — 42804, jed's arithmetic type error. PostgreSQL finds two candidates through its implicit time → interval cast (time + interval and interval + time) and reports 42725 (operator is not unique)."
+reason = "jed: time + time has no meaning and no implicit cast (time.md §6) — no operator, 42883. PostgreSQL finds two candidates through its implicit time → interval cast (time + interval and interval + time) and reports 42725 (operator is not unique)."
 
 [[override]]
 file = "expr/time_arithmetic.test"
 sql = "SELECT TIME '10:00' * 2"
-reason = "jed: no implicit datetime casts (time.md §9) — time * integer is 42804. PostgreSQL implicitly casts the time to interval and returns the interval 20:00:00. Write t::interval * 2."
+reason = "jed: no implicit datetime casts (time.md §9) — time * integer has no operator, 42883. PostgreSQL implicitly casts the time to interval and returns the interval 20:00:00. Write t::interval * 2."
 
 [[override]]
 file = "expr/time_arithmetic.test"
 sql = "SELECT INTERVAL '1 hour' - TIME '10:00'"
-reason = "jed: no implicit datetime casts (time.md §9) — interval − time is 42804. PostgreSQL implicitly casts the time to interval and returns the interval -09:00:00. Write iv - t::interval."
+reason = "jed: no implicit datetime casts (time.md §9) — interval − time has no operator, 42883. PostgreSQL implicitly casts the time to interval and returns the interval -09:00:00. Write iv - t::interval."
 
 [[override]]
 file = "expr/time_arithmetic.test"
 sql = "SELECT TIMESTAMP '2024-01-15 00:00' + TIME '01:00'"
-reason = "jed: no implicit datetime casts (time.md §9) — timestamp + time is 42804. PostgreSQL implicitly casts the time to interval and shifts the timestamp by an hour. Write ts + t::interval (or date + time)."
+reason = "jed: no implicit datetime casts (time.md §9) — timestamp + time has no operator, 42883. PostgreSQL implicitly casts the time to interval and shifts the timestamp by an hour. Write ts + t::interval (or date + time)."
 
 [[override]]
 file = "expr/time_arithmetic.test"
 sql = "SELECT DATE '2024-01-15' - TIME '01:00'"
-reason = "jed: no implicit datetime casts (time.md §9) — date − time is 42804. PostgreSQL implicitly casts the time to interval and returns the timestamp 2024-01-14 23:00:00. Write d - t::interval."
-
-[[override]]
-file = "expr/time_arithmetic.test"
-sql = "SELECT TIME '10:00' + 1"
-reason = "jed: time + integer is jed's arithmetic type error 42804. PostgreSQL has no such operator and reports 42883."
+reason = "jed: no implicit datetime casts (time.md §9) — date − time has no operator, 42883. PostgreSQL implicitly casts the time to interval and returns the timestamp 2024-01-14 23:00:00. Write d - t::interval."
 
 [[override]]
 file = "cast/time_casts.test"

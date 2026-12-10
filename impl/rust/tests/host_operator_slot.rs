@@ -113,8 +113,8 @@ fn host_operand_conversion() {
             Ok("7,3|10"),
         ),
         // twin reaches i32 and i64, two types of the integer family: neither is chosen.
-        ("SELECT w + 1 FROM m", Err("42804")),
-        ("SELECT -w FROM m", Err("42804")),
+        ("SELECT w + 1 FROM m", Err("42883")),
+        ("SELECT -w FROM m", Err("42883")),
         ("SELECT sum(w) FROM m", Err("42883")),
         // With no cast into text, the literal's input error stands.
         ("SELECT w LIKE '1%' FROM m", Err("22P02")),

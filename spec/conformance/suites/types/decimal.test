@@ -145,8 +145,8 @@ SELECT CAST(-2.5 AS i32) FROM c WHERE id = 1
 -3
 
 # --- type errors and the deliberate narrowings ------------------------------------------------
-# decimal vs text is not comparable (a 42804 type error, like bool = int)
-statement error 42804
+# decimal vs text is not comparable (no operator, 42883, like bool = int)
+statement error 42883
 SELECT id FROM c WHERE d = '2.5'
 
 # a decimal literal stored into an integer column is a type error: decimal->int is explicit

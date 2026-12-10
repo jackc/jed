@@ -105,11 +105,11 @@ SELECT count(*) HAVING 'yes'::flag
 statement error 42804
 CREATE TABLE nope (f flag CHECK (f))
 
-# Compared with boolean: 42804, no implicit cast reconciling them.
-statement error 42804
+# Compared with boolean: no operator (42883), no implicit cast reconciling them.
+statement error 42883
 SELECT 'yes'::flag = true
 
-statement error 42804
+statement error 42883
 SELECT true IN ('yes'::flag)
 
 # The explicit cast, and the function, make it a boolean where one is needed.

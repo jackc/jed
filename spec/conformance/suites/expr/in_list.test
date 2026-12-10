@@ -133,7 +133,7 @@ statement error 42601
 SELECT id FROM t WHERE a IN ()
 
 # A cross-family element is a type error (an integer column vs a text element).
-statement error 42804
+statement error 42883
 SELECT id FROM t WHERE a IN (10, 'x')
 
 # An untyped integer-literal element too wide for the column's type traps at resolve, before

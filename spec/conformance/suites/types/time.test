@@ -168,13 +168,13 @@ statement error 22008
 INSERT INTO t VALUES (9, '25:00')
 
 # --- time is a strict island ---------------------------------------------------------------------
-statement error 42804
+statement error 42883
 SELECT TIME '10:00' = TIMESTAMP '2024-01-01 10:00'
 
-statement error 42804
+statement error 42883
 SELECT TIME '10:00' < INTERVAL '10 hours'
 
-statement error 42804
+statement error 42883
 SELECT v FROM t WHERE v = 1
 
 statement error 42804

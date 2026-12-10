@@ -231,7 +231,8 @@ fn arith_node(
     // interval + time → time, date + time / time + date → timestamp. Checked before the date
     // rule (a `date + time` pair has a date operand). Any other combination is a 42804.
     if matches!(lt, ResolvedType::Time) || matches!(rt, ResolvedType::Time) {
-        let result = time_arith_result(op, &lt, &rt)?;
+        let result = time_arith_result(op, &lt, &rt)
+            .map_err(|_| no_operator(binary_op_symbol(op), &lt, &rt))?;
         let aop = if matches!(op, BinaryOp::Add) {
             ArithOp::Add
         } else {
@@ -243,7 +244,8 @@ fn arith_node(
         ));
     }
     if matches!(lt, ResolvedType::Date) || matches!(rt, ResolvedType::Date) {
-        let result = date_arith_result(op, &lt, &rt)?;
+        let result = date_arith_result(op, &lt, &rt)
+            .map_err(|_| no_operator(binary_op_symbol(op), &lt, &rt))?;
         let aop = if matches!(op, BinaryOp::Add) {
             ArithOp::Add
         } else {
@@ -274,7 +276,7 @@ fn arith_node(
     // The eval dispatches on the value kinds; here we settle the result type. A temporal
     // operand in any other combination is a 42804.
     if let Some(res) = temporal_arith_result(op, &lt, &rt) {
-        let result = res?;
+        let result = res.map_err(|_| no_operator(binary_op_symbol(op), &lt, &rt))?;
         // timestamptz ± interval shifts in the session zone (interval.md §5), so it depends
         // on the session zone — nonimmutable (42P17 in an index expression) — unless the
         // interval is a constant pure time-of-day span (index-dependencies.md).
@@ -296,7 +298,7 @@ fn arith_node(
     // any non-float family is a 42804 (the strict island), reported by require_numeric
     // below since one side is Float. A pure float pair (or float × NULL) is handled here.
     if matches!(lt, ResolvedType::Float(_)) || matches!(rt, ResolvedType::Float(_)) {
-        match promote_float_arith(rl, lt, rr, rt) {
+        match promote_float_arith(rl, &lt, rr, &rt) {
             Some((rl, rr, result)) => {
                 let aop = match op {
                     BinaryOp::Add => ArithOp::Add,
@@ -311,15 +313,12 @@ fn arith_node(
             }
             // A float paired with a non-float, non-NULL family — the strict island
             // (int/decimal × float is 42804, spec/design/float.md §6).
-            None => {
-                return Err(type_error(
-                    "arithmetic operators require operands of the same family",
-                ));
-            }
+            None => return Err(no_operator(binary_op_symbol(op), &lt, &rt)),
         }
     }
-    require_numeric_operand(&lt)?;
-    require_numeric_operand(&rt)?;
+    if require_numeric_operand(&lt).is_err() || require_numeric_operand(&rt).is_err() {
+        return Err(no_operator(binary_op_symbol(op), &lt, &rt));
+    }
     let aop = match op {
         BinaryOp::Add => ArithOp::Add,
         BinaryOp::Sub => ArithOp::Sub,
@@ -455,7 +454,8 @@ fn resolve_comparison(
     };
     // The rest of the arm runs in its own frame, off the recursive path (cost.md §7.1).
     outline(|| {
-        classify_comparable(&lt, &rt)?;
+        classify_comparable(&lt, &rt)
+            .map_err(|e| comparison_operator_error(e, binary_op_symbol(op), &lt, &rt))?;
         // A mixed-width float comparison promotes the f32 side to f64 first (the
         // implicit cast — spec/design/float.md §2/§3), so the runtime compare sees one width.
         let (rl, rr) = match (&lt, &rt) {
@@ -1883,8 +1883,68 @@ pub(crate) fn resolve_width_bucket_array(
     ))
 }
 
+/// PostgreSQL's "operator does not exist" (42883) for the binary operator `sym` over an operand
+/// pair it has no implementation for (spec/design/error-fields.md §10.2): the error every operator
+/// type mismatch reports, as PostgreSQL's operator lookup does.
+pub(crate) fn no_operator(sym: &str, lt: &ResolvedType, rt: &ResolvedType) -> EngineError {
+    EngineError::new(
+        SqlState::UndefinedFunction,
+        format!(
+            "operator does not exist: {} {} {}",
+            lt.type_name(),
+            sym,
+            rt.type_name()
+        ),
+    )
+}
+
+/// `no_operator` for a prefix operator.
+pub(crate) fn no_prefix_operator(sym: &str, t: &ResolvedType) -> EngineError {
+    EngineError::new(
+        SqlState::UndefinedFunction,
+        format!("operator does not exist: {} {}", sym, t.type_name()),
+    )
+}
+
+/// The operator error for a pair `classify_comparable` rejected: its type mismatch is the
+/// operator's 42883 (`no_operator`). An error the check decided otherwise — a row comparison of
+/// unequal sizes (no hint), a non-comparable type's own 42883 — passes through.
+pub(crate) fn comparison_operator_error(
+    err: EngineError,
+    sym: &str,
+    lt: &ResolvedType,
+    rt: &ResolvedType,
+) -> EngineError {
+    if err.state == SqlState::DatatypeMismatch && !err.hint_decided {
+        no_operator(sym, lt, rt)
+    } else {
+        err
+    }
+}
+
+/// PostgreSQL's operator name for a LIKE form: `~~`, `~~*`, `!~~`, `!~~*`.
+pub(crate) fn like_operator_symbol(negated: bool, insensitive: bool) -> &'static str {
+    match (negated, insensitive) {
+        (false, false) => "~~",
+        (false, true) => "~~*",
+        (true, false) => "!~~",
+        (true, true) => "!~~*",
+    }
+}
+
+/// A regular-expression match's operator name: `~`, `~*`, `!~`, `!~*` (SIMILAR TO is `~` over the
+/// translated pattern, as in PostgreSQL).
+pub(crate) fn regex_operator_symbol(negated: bool, insensitive: bool) -> &'static str {
+    match (negated, insensitive) {
+        (false, false) => "~",
+        (false, true) => "~*",
+        (true, false) => "!~",
+        (true, true) => "!~*",
+    }
+}
+
 /// The infix symbol for a comparison/arithmetic `BinaryOp`, for an `operator does not exist`
-/// message (only the comparison operators reach `resolve_quantified`).
+/// message.
 pub(crate) fn binary_op_symbol(op: BinaryOp) -> &'static str {
     match op {
         BinaryOp::Eq => "=",
@@ -2862,12 +2922,12 @@ pub(crate) fn widen_float_to_f64(node: RExpr, ty: &ResolvedType) -> RExpr {
 /// `float × NULL` pair adopts the float side's width (the NULL propagates at eval).
 pub(crate) fn promote_float_arith(
     rl: RExpr,
-    lt: ResolvedType,
+    lt: &ResolvedType,
     rr: RExpr,
-    rt: ResolvedType,
+    rt: &ResolvedType,
 ) -> Option<(RExpr, RExpr, ScalarType)> {
     use ResolvedType::{Float, Null};
-    let width = match (&lt, &rt) {
+    let width = match (lt, rt) {
         (Float(a), Float(b)) => {
             if a.rank() >= b.rank() {
                 *a
@@ -2880,7 +2940,7 @@ pub(crate) fn promote_float_arith(
     };
     // Promote a f32 operand to the common width when the result is f64.
     let (rl, rr) = if width == ScalarType::Float64 {
-        (widen_float_to_f64(rl, &lt), widen_float_to_f64(rr, &rt))
+        (widen_float_to_f64(rl, lt), widen_float_to_f64(rr, rt))
     } else {
         (rl, rr)
     };

@@ -140,18 +140,18 @@ false
 false
 false
 
-# A host type with no implicit cast to a built-in type keeps the operator's error (42804): ord64 and
+# A host type with no implicit cast to a built-in type keeps the operator's error (42883): ord64 and
 # flag have only explicit and assignment casts.
-statement error 42804
+statement error 42883
 SELECT o LIKE t FROM lt
 
-statement error 42804
+statement error 42883
 SELECT t LIKE o FROM lt
 
-statement error 42804
+statement error 42883
 SELECT f ~ t FROM lt
 
-statement error 42804
+statement error 42883
 SELECT f SIMILAR TO t FROM lt
 
 # ---- || --------------------------------------------------------------------------------------------
@@ -217,15 +217,15 @@ d
 text
 
 # Without a host operator of the symbol or a cast reaching its family, the error stays: ord64 has no
-# implicit cast (42883), and label → text reaches no family of + or unary minus (42804) nor makes
+# implicit cast (42883), and label → text reaches no family of + or unary minus (42883) nor makes
 # text -> text a JSON operator (42883).
 statement error 42883
 SELECT o || o FROM lt
 
-statement error 42804
+statement error 42883
 SELECT l + 1 FROM lt
 
-statement error 42804
+statement error 42883
 SELECT -l FROM lt
 
 statement error 42883
@@ -437,5 +437,5 @@ SELECT (l ~ (l || (l ~ (l || (l ~ (l || (l ~ (l || (l ~ (l || (l ~ (l || (l ~ (l
 ----
 false
 
-statement error 42804
+statement error 42883
 SELECT l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE (l LIKE l))))))))))))))))))))))) FROM lt

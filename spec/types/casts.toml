@@ -27,7 +27,7 @@
 # reports 42846 (cannot_coerce) — a documented divergence, jed's standing convention for a
 # forbidden cast pair (per-core unit tests, not the oracle corpus). boolean is NOT implicitly
 # or assignment-castable to/from any integer (PG's contexts are `e` explicit): `INSERT INTO
-# int_col VALUES (true)` and `int_col = true` stay 42804.
+# int_col VALUES (true)` stays 42804 and `int_col = true` has no operator (42883).
 #
 # uuid (scalars.toml) now participates in four EXPLICIT cast pairs (the uuid cast slice — the four
 # [[cast]] rows at the end of this file, ../design/types.md §14): text <-> uuid and bytea <-> uuid.
@@ -78,7 +78,7 @@
 # timestamptz/interval). Folded at resolve: 42704 unknown type, 22P02 malformed, 22003 out of range
 # (../design/grammar.md §36, ../design/types.md §5). This does NOT relax the matrix below: a RUNTIME
 # text->T cast on a non-literal text expression (`CAST(text_col AS int)`) is admitted only by its own
-# (text, T) row, and a BARE string never silently becomes a number/bool (`int_col = '42'` is 42804). For integer/decimal the coercion follows jed's OWN literal
+# (text, T) row, and a BARE string never silently becomes a number/bool (`int_col = '42'` has no operator, 42883). For integer/decimal the coercion follows jed's OWN literal
 # grammar (no hex/underscore/NaN — documented §36 divergences from PG; decimal e-notation is accepted).
 #
 # ARRAY casts (the array cast follow-ons — ../design/array.md §7) likewise do NOT add (from, to)
@@ -619,7 +619,7 @@ overflow_error = "22P02"
 # casts above), charging one timezone unit per finite instant, and STABLE (an index expression
 # containing it is 42P17); every other pair is immutable. All EXPLICIT — STRICTER than PostgreSQL,
 # which assignment-casts any type to text via I/O: jed forbids the silent coercion, so
-# `INSERT INTO text_col VALUES (1)` / `text_col = 1` stay 42804. Never traps; NULL -> NULL. A
+# `INSERT INTO text_col VALUES (1)` stays 42804 (`text_col = 1`: no operator, 42883). Never traps; NULL -> NULL. A
 # varchar(n) target truncates the rendered text (types.md §15). bytea and jsonb renders are growth
 # kernels charged for their output (../design/cost.md §8.1). Oracle-checked
 # (suites/cast/scalar_to_text.test, postgres:18). text -> text is the identity (not listed).

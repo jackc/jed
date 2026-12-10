@@ -110,7 +110,7 @@ statement ok
 INSERT INTO l VALUES (1, 'a%'), (2, 'ab'), (3, NULL)
 
 # params: '5'
-statement error 42804
+statement error 42883
 SELECT 5 LIKE $1
 
 # A LIKE pattern or ESCAPE may be bound (both are like_escape arguments, typed text). A literal

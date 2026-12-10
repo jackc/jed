@@ -9,8 +9,9 @@ package jed
 
 import "testing"
 
-// Only the explicit spelling converts: storing or comparing a non-text value against text stays a
-// 42804 datatype mismatch (PostgreSQL assignment-casts to text and would accept the INSERT).
+// Only the explicit spelling converts: storing a non-text value into text stays a 42804 datatype
+// mismatch (PostgreSQL assignment-casts to text and would accept the INSERT), and comparing one with
+// text has no operator (42883).
 func TestTextCastIsExplicitOnly(t *testing.T) {
 	t.Parallel()
 	db := dbWith(t, "CREATE TABLE t (id i32 PRIMARY KEY, s text)")
@@ -18,11 +19,13 @@ func TestTextCastIsExplicitOnly(t *testing.T) {
 		"INSERT INTO t VALUES (1, 42)",
 		"INSERT INTO t VALUES (1, true)",
 		"INSERT INTO t SELECT 1, date '2024-01-02'",
-		"SELECT id FROM t WHERE s = 42",
 	} {
 		if code := castErrCode(t, db, sql); code != "42804" {
 			t.Fatalf("%q: got %s, want 42804", sql, code)
 		}
+	}
+	if code := castErrCode(t, db, "SELECT id FROM t WHERE s = 42"); code != "42883" {
+		t.Fatalf("text = integer: got %s, want 42883", code)
 	}
 	if _, err := queryOutcome(db, "INSERT INTO t SELECT 1, 42::text", nil); err != nil {
 		t.Fatal(err)

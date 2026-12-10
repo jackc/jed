@@ -69,10 +69,10 @@ NULL
 statement error 22012
 SELECT INTERVAL '1 hour' / 0
 
-# dividing a number BY an interval is a 42804 (no such operator)
-statement error 42804
+# dividing a number BY an interval has no operator (42883)
+statement error 42883
 SELECT 1 / INTERVAL '1 day'
 
-# multiplying two intervals is a 42804
-statement error 42804
+# multiplying two intervals has no operator (42883)
+statement error 42883
 SELECT INTERVAL '1 day' * INTERVAL '2 days'

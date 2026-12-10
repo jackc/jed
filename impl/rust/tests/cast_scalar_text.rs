@@ -32,8 +32,9 @@ fn one(db: &mut Session, sql: &str, params: &[Value]) -> Value {
     }
 }
 
-/// Only the explicit spelling converts: storing or comparing a non-text value against text stays a
-/// 42804 datatype mismatch (PostgreSQL assignment-casts to text and would accept the INSERT).
+/// Only the explicit spelling converts: storing a non-text value into text stays a 42804 datatype
+/// mismatch (PostgreSQL assignment-casts to text and would accept the INSERT), and comparing one with
+/// text has no operator (42883).
 #[test]
 fn text_cast_is_explicit_only() {
     let mut db = db();
@@ -52,7 +53,7 @@ fn text_cast_is_explicit_only() {
     );
     assert_eq!(
         err_code(&mut db, "SELECT id FROM t WHERE s = 42", &[]),
-        "42804"
+        "42883"
     );
     exec(&mut db, "INSERT INTO t SELECT 1, 42::text");
     assert_eq!(

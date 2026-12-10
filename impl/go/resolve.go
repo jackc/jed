@@ -2559,7 +2559,8 @@ func collateNode(s *scope, collation string, inner *rExpr, ty resolvedType) (*rE
 }
 
 // negNode is unary minus over its resolved operand: numeric (integer / decimal / float, keeping the
-// width), interval (interval.md §5), or NULL (`-NULL = NULL`, as an i64); anything else is 42804.
+// width), interval (interval.md §5), or NULL (`-NULL = NULL`, as an i64); anything else has no
+// operator (42883).
 // The node is the neg row's kernel at the operand's type (builtin-registration.md §7 step 6c item
 // 1 (b)), from the process-wide reserved tier every registry shares.
 func negNode(rop *rExpr, ty resolvedType) (*rExpr, resolvedType, error) {
@@ -2578,7 +2579,7 @@ func negNode(rop *rExpr, ty resolvedType) (*rExpr, resolvedType, error) {
 	case rtFloat64:
 		st = scalarFloat64
 	default: // rtBool, rtText, ...
-		return nil, resolvedType{}, typeError("unary minus requires a numeric operand")
+		return nil, resolvedType{}, noPrefixOperator("-", ty)
 	}
 	rty := resolvedTypeOf(st)
 	rk := builtinTier().operatorKernel("neg", 1, rty, resolvedType{}, st)
@@ -2588,9 +2589,57 @@ func negNode(rop *rExpr, ty resolvedType) (*rExpr, resolvedType, error) {
 	return mustBindOperator(rk, rop, nil, st, scalarNone), rty, nil
 }
 
+// noOperator is PostgreSQL's "operator does not exist" (42883) for the binary operator sym over an
+// operand pair it has no implementation for (spec/design/error-fields.md §10.2): the error every
+// operator type mismatch reports, as PostgreSQL's operator lookup does.
+func noOperator(sym string, lt, rt resolvedType) error {
+	return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", rtName(lt), sym, rtName(rt)))
+}
+
+// noPrefixOperator is noOperator for a prefix operator.
+func noPrefixOperator(sym string, t resolvedType) error {
+	return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s", sym, rtName(t)))
+}
+
+// comparisonOperatorError is the operator error for a pair classifyComparable rejected: its type
+// mismatch is the operator's 42883 (noOperator). An error the check decided otherwise — a row
+// comparison of unequal sizes (no hint), a non-comparable type's own 42883 — passes through.
+func comparisonOperatorError(err error, sym string, lt, rt resolvedType) error {
+	var ee *EngineError
+	if errors.As(err, &ee) && ee.State == DatatypeMismatch && !ee.hintDecided {
+		return noOperator(sym, lt, rt)
+	}
+	return err
+}
+
+// likeOperatorSymbol is PostgreSQL's operator name for a LIKE form: `~~`, `~~*`, `!~~`, `!~~*`.
+func likeOperatorSymbol(like *likeExpr) string {
+	sym := "~~"
+	if like.Insensitive {
+		sym = "~~*"
+	}
+	if like.Negated {
+		sym = "!" + sym
+	}
+	return sym
+}
+
+// regexOperatorSymbol is a regular-expression match's operator name: `~`, `~*`, `!~`, `!~*` (SIMILAR
+// TO is `~` over the translated pattern, as in PostgreSQL).
+func regexOperatorSymbol(rx *regexExpr) string {
+	sym := "~"
+	if rx.Insensitive {
+		sym = "~*"
+	}
+	if rx.Negated {
+		sym = "!" + sym
+	}
+	return sym
+}
+
 // locateNodeError decides the position of an error leaving node e's resolution
 // (spec/design/error-fields.md §10.2). A function call's 42883 / 42725 points at its name; an
-// operator's 42883 / 42804 (no operator for these operand types) points at the operator and carries
+// operator's 42883 (no operator for these operand types) points at the operator and carries
 // PostgreSQL's operator hint (§11.7). AND / OR / NOT name the offending operand instead, at their
 // raise site. A string literal's input error points at the
 // literal. An error an operand raised was already decided by that operand's own resolution, so the
@@ -3420,7 +3469,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			rlhs, lt, elem, elemFn = reconcileHostMembership(s, rlhs, lt, elem, params)
 		}
 		if err := classifyComparable(lt, elem); err != nil {
-			return nil, resolvedType{}, err
+			return nil, resolvedType{}, comparisonOperatorError(err, "=", lt, elem)
 		}
 		// `=` ignores the collation at eval (byte identity, collation.md §7), but a conflict between
 		// the operand and the body column is still 42P22 (PostgreSQL's texteq demands one).
@@ -4278,15 +4327,15 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 	case exprIsDistinct:
 		// NULL-safe equality: the SAME operand contract as `=` — resolve the pair (a
 		// literal adapts to its sibling; a text literal stays text), then require the
-		// operands be comparable (both integer-ish or both text-ish; a mixed pair is
-		// 42804). The result is always a definite boolean (functions.md §3).
+		// operands be comparable (both integer-ish or both text-ish; a mixed pair has no
+		// operator, 42883). The result is always a definite boolean (functions.md §3).
 		rl, lt, rr, rt, err := resolveOperandPair(s, e.IsDistinct.Lhs, e.IsDistinct.Rhs, ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
 		rl, lt, rr, rt = reconcileHostComparison(s, rl, lt, rr, rt, params)
 		if err := classifyComparable(lt, rt); err != nil {
-			return nil, resolvedType{}, err
+			return nil, resolvedType{}, comparisonOperatorError(err, "=", lt, rt)
 		}
 		rl, rr = widenMixedFloatPair(rl, lt, rr, rt)
 		rl, rr = promoteBpcharText(rl, lt, rr, rt)
@@ -4317,7 +4366,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// `x = a OR x = b OR x = c`; `NOT IN` is its negation (grammar.md §20). The list is
 		// non-empty (the parser rejects `IN ()` → 42601). Each `x = elem` is resolved by the `=`
 		// machinery verbatim, so the per-element operand typing (a too-wide literal → 22003, a
-		// cross-family element → 42804) falls out; the OR / NOT nodes are built here exactly as
+		// cross-family element → 42883) falls out; the OR / NOT nodes are built here exactly as
 		// resolveBinary / the NOT arm build them (both operands bool — an `=` always is), so the
 		// three-valued NULL semantics and cost fall out too. The chain is held flat, as one
 		// reInList node over the per-element `=` resolutions — the chain in every observable, but
@@ -5684,14 +5733,14 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 		if lt.kind == rtTime || rt.kind == rtTime {
 			st, terr := timeArithResult(b.Op, lt.kind, rt.kind)
 			if terr != nil {
-				return nil, resolvedType{}, terr
+				return nil, resolvedType{}, noOperator(binaryOpSymbol(b.Op), lt, rt)
 			}
 			return arithNode(s, b.Op, rl, rr, lt, rt, st), resolvedTypeOf(st), nil
 		}
 		if lt.kind == rtDate || rt.kind == rtDate {
 			st, derr := dateArithResult(b.Op, lt.kind, rt.kind)
 			if derr != nil {
-				return nil, resolvedType{}, derr
+				return nil, resolvedType{}, noOperator(binaryOpSymbol(b.Op), lt, rt)
 			}
 			return arithNode(s, b.Op, rl, rr, lt, rt, st), resolvedTypeOf(st), nil
 		}
@@ -5706,7 +5755,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 		// in any other combination is a 42804.
 		if st, isTemporal, terr := temporalArithResult(b.Op, lt.kind, rt.kind); isTemporal {
 			if terr != nil {
-				return nil, resolvedType{}, terr
+				return nil, resolvedType{}, noOperator(binaryOpSymbol(b.Op), lt, rt)
 			}
 			// timestamptz ± interval shifts in the session zone (interval.md §5), so it depends on
 			// the session zone — nonimmutable (42P17 in an index expression) — unless the interval
@@ -5730,7 +5779,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 				r = lt.kind
 			}
 			if !isFloatKind(l) || !isFloatKind(r) {
-				return nil, resolvedType{}, typeError("arithmetic operators require operands of the same family")
+				return nil, resolvedType{}, noOperator(binaryOpSymbol(b.Op), lt, rt)
 			}
 			st := promoteFloat(l, r)
 			// A mixed-width pair widens its f32 operand through the implicit f32 → f64 cast
@@ -5740,11 +5789,8 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 			}
 			return arithNode(s, b.Op, rl, rr, resolvedTypeOf(st), resolvedTypeOf(st), st), resolvedTypeOf(st), nil
 		}
-		if err := requireNumericOperand(lt); err != nil {
-			return nil, resolvedType{}, err
-		}
-		if err := requireNumericOperand(rt); err != nil {
-			return nil, resolvedType{}, err
+		if requireNumericOperand(lt) != nil || requireNumericOperand(rt) != nil {
+			return nil, resolvedType{}, noOperator(binaryOpSymbol(b.Op), lt, rt)
 		}
 		if lt.kind == rtDecimal || rt.kind == rtDecimal {
 			dec := resolvedType{kind: rtDecimal}
@@ -5785,7 +5831,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 			rl, lt, rr, rt = reconcileHostComparison(s, rl, lt, rr, rt, params)
 		}
 		if err := classifyComparable(lt, rt); err != nil {
-			return nil, resolvedType{}, err
+			return nil, resolvedType{}, comparisonOperatorError(err, binaryOpSymbol(b.Op), lt, rt)
 		}
 		rl, rr = widenMixedFloatPair(rl, lt, rr, rt)
 		rl, rr = promoteBpcharText(rl, lt, rr, rt)
@@ -6378,7 +6424,7 @@ func resolveNullIf(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr
 	// `b`'s type is then the result, PostgreSQL's "the first argument of the implied = operator".
 	rl, lt, rr, rt = reconcileHostComparison(s, rl, lt, rr, rt, params)
 	if err := classifyComparable(lt, rt); err != nil {
-		return nil, resolvedType{}, err
+		return nil, resolvedType{}, comparisonOperatorError(err, "=", lt, rt)
 	}
 	if lt.collatable() && rt.collatable() {
 		ld, err := deriveCollation(s, e.NullIf[0])
@@ -6428,11 +6474,8 @@ func resolveLike(s *scope, like *likeExpr, ag *aggCtx, params *paramTypes) (*rEx
 	// A bpchar subject matches padded; a bpchar pattern is text (bpchar.md §7).
 	rl, lt = matchSubject(rl, lt)
 	rr, rt = textOperand(rr, rt)
-	if err := requireTextOrNull(lt); err != nil {
-		return nil, resolvedType{}, err
-	}
-	if err := requireTextOrNull(rt); err != nil {
-		return nil, resolvedType{}, err
+	if requireTextOrNull(lt) != nil || requireTextOrNull(rt) != nil {
+		return nil, resolvedType{}, noOperator(likeOperatorSymbol(like), lt, rt)
 	}
 	// The row's kernel (builtin-registration.md §7 step 6c item 1 (b)); NOT LIKE negates its node.
 	name := "like"
@@ -6454,11 +6497,8 @@ func resolveRegex(s *scope, rx *regexExpr, ag *aggCtx, params *paramTypes) (*rEx
 	}
 	rl, lt = matchSubject(rl, lt)
 	rr, rt = textOperand(rr, rt)
-	if err := requireTextOrNull(lt); err != nil {
-		return nil, resolvedType{}, err
-	}
-	if err := requireTextOrNull(rt); err != nil {
-		return nil, resolvedType{}, err
+	if requireTextOrNull(lt) != nil || requireTextOrNull(rt) != nil {
+		return nil, resolvedType{}, noOperator(regexOperatorSymbol(rx), lt, rt)
 	}
 	// SIMILAR TO (regex.md §8f.2): a similar_to_escape call over constant text is translated now,
 	// so the pattern precompiles below (and a translation error surfaces at resolve).

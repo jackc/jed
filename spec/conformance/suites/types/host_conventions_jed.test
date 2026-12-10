@@ -11,27 +11,27 @@ CREATE TABLE hu (id i32 PRIMARY KEY, h hex16, u uuid)
 statement ok
 INSERT INTO hu VALUES (1, '00000000000000000000000000000001', '00000000-0000-0000-0000-000000000001'), (2, '00000000000000000000000000000002', '00000000-0000-0000-0000-000000000002'), (3, 'ffffffffffffffffffffffffffffffff', 'ffffffff-ffff-ffff-ffff-ffffffffffff')
 
-# ---- 1. a comparison with another type is jed's cross-family 42804 ------------------------------
+# ---- 1. a comparison with another type has no operator: 42883 ------------------------------------
 
-statement error 42804
+statement error 42883
 SELECT id FROM hu WHERE h = 1
 
-statement error 42804
+statement error 42883
 SELECT id FROM hu WHERE u = 1
 
-statement error 42804
+statement error 42883
 SELECT id FROM hu WHERE h = '\x00'::bytea
 
-statement error 42804
+statement error 42883
 SELECT id FROM hu WHERE u = '\x00'::bytea
 
-statement error 42804
+statement error 42883
 SELECT id FROM hu WHERE h = u
 
-statement error 42804
+statement error 42883
 SELECT id FROM hu WHERE h < 'a'::text
 
-statement error 42804
+statement error 42883
 SELECT id FROM hu WHERE u < 'a'::text
 
 # ---- 2. casts: to the type 42804, from it 0A000 -------------------------------------------------

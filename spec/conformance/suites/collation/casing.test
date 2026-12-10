@@ -164,11 +164,11 @@ true
 true
 
 # ============================================================================================
-# Errors — a non-text argument has no lower/upper overload (42883); ILIKE on non-text is 42804
+# Errors — a non-text argument has no lower/upper overload (42883); ILIKE on non-text is 42883
 # ============================================================================================
 
 statement error 42883
 SELECT upper(5)
 
-statement error 42804
+statement error 42883
 SELECT 5 ILIKE '5'

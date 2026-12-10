@@ -95,29 +95,6 @@ test("range narrowings are 0A000", () => {
   // dml/insert_select_container.test).
 });
 
-// Range comparison (R3) is restricted to the SAME element type (spec/design/ranges.md §6): a range
-// is comparable only to a range over an equal element, never to a different-element range or to a
-// bare scalar. jed reports its uniform comparison-mismatch code `42804`; PostgreSQL reports `42883`
-// ("operator does not exist") — a deliberate divergence, so this cannot live in the oracle corpus.
-// The agreeing same-element comparison (=/</ORDER BY) is covered by types/range.test.
-test("range cross-element comparison is 42804", () => {
-  const db = memDb().session();
-  // A range over i32 vs a range over i64 — different element types, no implicit cross-range cast.
-  assert.equal(
-    errCode(() => db.execute("SELECT '[1,5)'::i32range = '[1,5)'::i64range")),
-    "42804",
-  );
-  assert.equal(
-    errCode(() => db.execute("SELECT '[1,5)'::i32range < '[1,5)'::i64range")),
-    "42804",
-  );
-  // A range vs a bare scalar of its own element type is still a 42804 (a range is not its element).
-  assert.equal(
-    errCode(() => db.execute("SELECT '[1,5)'::i32range = 5")),
-    "42804",
-  );
-});
-
 // A type modifier on a range-typed composite field is `0A000`, like one on a range column — a
 // deliberate divergence (PostgreSQL raises `42601`), so it cannot live in the oracle corpus. The
 // agreeing range-field behavior is types/composite_range_field.test.

@@ -1161,7 +1161,7 @@ func widthBucketFloat(op, low, high float64, count int64) (int64, error) {
 }
 
 // requireNumericOperand requires that an arithmetic operand is numeric (integer or decimal,
-// or NULL); a boolean or text operand is a 42804 type error.
+// or NULL); any other operand is an error the operator reports as its 42883 (noOperator).
 func requireNumericOperand(t resolvedType) error {
 	if t.kind == rtBool || t.kind == rtText || t.kind == rtBpchar ||
 		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval || t.kind == rtDate ||
@@ -1179,7 +1179,7 @@ func requireNumericOperand(t resolvedType) error {
 // intervalScaleResult gives the result type of an interval ×÷ number (spec/design/interval.md §5):
 // interval * number, number * interval (commute), interval / number → interval. isScale is false
 // when no interval is involved (or the op is not * / /). number / interval and interval × interval
-// return false and fall to the ±-only temporal rule (which reports the 42804).
+// return false and fall to the ±-only temporal rule (which rejects them).
 func intervalScaleResult(op binaryOp, lt, rt rtKind) (st scalarType, isScale bool) {
 	lIv, rIv := lt == rtInterval, rt == rtInterval
 	if !lIv && !rIv {
@@ -1223,8 +1223,8 @@ func zonelessIntervalShift(rl, rr *rExpr) bool {
 
 // temporalArithResult gives the result type of a temporal +/- (spec/design/interval.md §5).
 // isTemporal is false when neither operand is temporal (then arithmetic falls through to the
-// numeric path); true with a non-nil error is a temporal operand in an unsupported combination
-// (42804). A NULL operand adopts the other side's temporal type (so `timestamp ± NULL` types as
+// numeric path); true with a non-nil error is a temporal operand in an unsupported combination (the
+// operator's 42883). A NULL operand adopts the other side's temporal type (so `timestamp ± NULL` types as
 // timestamp and evaluates to NULL).
 func temporalArithResult(op binaryOp, lt, rt rtKind) (st scalarType, isTemporal bool, err error) {
 	temporal := func(k rtKind) bool { return k == rtInterval || k == rtTimestamp || k == rtTimestamptz }
@@ -1262,9 +1262,9 @@ func temporalArithResult(op binaryOp, lt, rt rtKind) (st scalarType, isTemporal 
 // family covers i16/i32/i64), date − date → i32 (the count of days between, PG's int4), and
 // date ± interval → timestamp (the date widens to midnight, then the timestamp ± interval calendar
 // shift — PG: date + interval is a timestamp, not a date). interval + date commutes (Add only);
-// there is no integer − date nor interval − date. Any other combination involving a date is a
-// 42804 (PG reports 42883; jed uses its datatype-mismatch code, like the interval rule). A bare
-// untyped NULL partner is NOT adopted — date ± NULL is a 42804 (PG rejects the ambiguous form too).
+// there is no integer − date nor interval − date. Any other combination involving a date has no
+// operator (42883, as in PostgreSQL). A bare untyped NULL partner is NOT adopted — date ± NULL is
+// rejected too (PG rejects the ambiguous form too).
 func dateArithResult(op binaryOp, lt, rt rtKind) (scalarType, error) {
 	switch {
 	case op == opAdd && lt == rtDate && rt == rtInt,
@@ -1286,7 +1286,7 @@ func dateArithResult(op binaryOp, lt, rt rtKind) (scalarType, error) {
 // time − time → interval, time ± interval / interval + time → time, date + time / time + date →
 // timestamp. A bare NULL partner takes the type PostgreSQL's unknown-literal resolution picks:
 // `time + NULL` / `NULL + time` is `time ± interval` (→ time), `time − NULL` / `NULL − time` is
-// `time − time` (→ interval). Any other combination is a 42804.
+// `time − time` (→ interval). Any other combination has no operator (42883).
 func timeArithResult(op binaryOp, lt, rt rtKind) (scalarType, error) {
 	switch {
 	case op == opSub && lt == rtTime && (rt == rtTime || rt == rtNull),
@@ -1307,8 +1307,10 @@ func timeArithResult(op binaryOp, lt, rt rtKind) (scalarType, error) {
 // classifyComparable requires that a comparison operand pair is comparable
 // (spec/types/compare.toml): both numeric (integer and/or decimal — the integer promotes to
 // decimal), both text, or both boolean (NULL counts as either). A mixed numeric/text pair, or
-// a boolean with a non-boolean, is a 42804 type error — comparison is overloaded across these
-// families but never compares across them.
+// a boolean with a non-boolean, is rejected — comparison is overloaded across these families but
+// never compares across them. A rejected pair is a 42804 type error here, which an operator site
+// reports as PostgreSQL's 42883 "operator does not exist" (comparisonOperatorError,
+// spec/design/error-fields.md §10.2); a row comparison of unequal sizes stays 42804.
 func classifyComparable(lt, rt resolvedType) error {
 	// json is NOT comparable: PostgreSQL ships no btree/hash operator class for `json`, so jed
 	// matches it (spec/design/json.md §5). ANY json comparison — even json × json, json × jsonb,
@@ -2552,8 +2554,8 @@ func requireBool(t resolvedType, msg string) error {
 }
 
 // requireTextOrNull: LIKE requires both operands be text (or a bare NULL literal, which is
-// comparable with anything and makes the result NULL at eval). A non-text operand is a 42804
-// type error (spec/design/grammar.md §22).
+// comparable with anything and makes the result NULL at eval). A non-text operand is rejected: the
+// operator reports its 42883 (spec/design/grammar.md §22).
 func requireTextOrNull(t resolvedType) error {
 	if t.kind == rtText || t.kind == rtNull {
 		return nil

@@ -68,8 +68,8 @@ test("host operand conversion", () => {
       { sql: "SELECT d LIKE '7%', d ~ '^7' FROM m WHERE id = 1", want: "true|true" },
       { sql: "SELECT string_agg(d, ',' ORDER BY id), sum(d) FROM m", want: "7,3|10" },
       // twin reaches i32 and i64, two types of the integer family: neither is chosen.
-      { sql: "SELECT w + 1 FROM m", state: "42804" },
-      { sql: "SELECT -w FROM m", state: "42804" },
+      { sql: "SELECT w + 1 FROM m", state: "42883" },
+      { sql: "SELECT -w FROM m", state: "42883" },
       { sql: "SELECT sum(w) FROM m", state: "42883" },
       // With no cast into text, the literal's input error stands.
       { sql: "SELECT w LIKE '1%' FROM m", state: "22P02" },

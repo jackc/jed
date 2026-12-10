@@ -47,12 +47,12 @@ fn array_to_text_is_explicit_only() {
         err(&mut db, "INSERT INTO t VALUES (1, ARRAY[1,2,3])"),
         "42804"
     );
-    // Implicit context: comparing a text column to an array value is a mismatch.
+    // Implicit context: comparing a text column to an array value has no operator (42883).
     db.query_outcome("INSERT INTO t VALUES (1, '{1,2,3}')", &[])
         .unwrap();
     assert_eq!(
         err(&mut db, "SELECT id FROM t WHERE label = ARRAY[1,2,3]"),
-        "42804"
+        "42883"
     );
     // The explicit cast, by contrast, succeeds.
     assert_eq!(scalar(&mut db, "(ARRAY[1,2,3])::text"), "{1,2,3}");

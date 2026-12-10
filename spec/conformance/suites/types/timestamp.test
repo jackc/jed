@@ -180,14 +180,14 @@ SELECT id FROM txt WHERE s = 'not a timestamp'
 ----
 1
 
-# --- timestamp / timestamptz do not compare (would need a zone): 42804 --------
+# --- timestamp / timestamptz do not compare (would need a zone): 42883 --------
 statement ok
 CREATE TABLE m (id i32 PRIMARY KEY, a timestamp, b timestamptz)
 
 statement ok
 INSERT INTO m VALUES (1, '2024-01-01 12:00:00', '2024-01-01 12:00:00+00')
 
-statement error 42804
+statement error 42883
 SELECT id FROM m WHERE a = b
 
 # --- timestamp PRIMARY KEY is supported (key encoding = i64) ----------------

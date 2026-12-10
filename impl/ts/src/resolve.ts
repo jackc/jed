@@ -171,7 +171,6 @@ import {
   promote,
   requireBool,
   requireNumericOperand,
-  requireTextOrNull,
   adoptContainerParam,
   arrayParamElem,
   resolveOperandPair,
@@ -1256,7 +1255,8 @@ function collateNode(
 }
 
 // negNode is unary minus over its resolved operand: numeric (integer / decimal / float, keeping the
-// width), interval (interval.md §5), or NULL (-NULL = NULL, as an i64); anything else is 42804. The
+// width), interval (interval.md §5), or NULL (-NULL = NULL, as an i64); anything else has no
+// operator (42883). The
 // node is the neg row's kernel at the operand's type (builtin-registration.md §7 step 6c item 1
 // (b)), from the process-wide reserved tier every registry shares.
 function negNode(r: { node: RExpr; type: ResolvedType }): { node: RExpr; type: ResolvedType } {
@@ -1270,7 +1270,7 @@ function negNode(r: { node: RExpr; type: ResolvedType }): { node: RExpr; type: R
   else if (type.kind === "interval") st = "interval";
   else if (type.kind === "int") st = type.ty;
   else if (type.kind === "null") st = "i64";
-  else throw typeError("unary minus requires a numeric operand");
+  else throw noPrefixOperator("-", type);
   const rty = resolvedTypeOf(st);
   const rk = operatorKernel(builtinTier(), "neg", 1, rty, null, st);
   if (rk === null) throw new Error(`BUG: no neg row at ${rtName(rty)}`);
@@ -1552,7 +1552,7 @@ function resolveNullIfExpr(
     resolveOperandPair(scope, e.args[0]!, e.args[1]!, ag, params),
     params,
   );
-  classifyComparable(p.lt, p.rt);
+  comparableOrNoOperator(p.lt, "=", p.rt);
   // A text pair derives the comparison collation like `=` does, so a conflict is 42P21 and an
   // indeterminate implicit pair 42P22. Equality ignores the collation itself.
   if (rtCollatable(p.lt) && rtCollatable(p.rt)) {
@@ -2220,7 +2220,7 @@ function resolveInSubqueryExpr(
   } = rowValued
     ? { rl: r.node, lt: r.type, elem: bodyElem, elemFn: -1 }
     : reconcileHostMembership(scope, r.node, r.type, bodyElem, params);
-  classifyComparable(lt, elem);
+  comparableOrNoOperator(lt, "=", elem);
   // = ignores the collation at eval (byte identity, collation.md §7), but a conflict between
   // the operand and the body column is still 42P22 (PostgreSQL's texteq demands one).
   membershipCollation(scope, e.lhs, lt, elem, rowValued, plan);
@@ -3377,7 +3377,7 @@ function resolveIsDistinctExpr(
 ): { node: RExpr; type: ResolvedType } {
   // NULL-safe equality: the SAME operand contract as `=` — resolve the pair (a literal
   // adapts to its sibling; a text literal stays text), then require the operands be
-  // comparable (both integer-ish or both text-ish; a mixed pair is 42804). The result
+  // comparable (both integer-ish or both text-ish; a mixed pair has no operator, 42883). The result
   // is always a definite boolean (functions.md §3). Different host types are reconciled by an
   // implicit cast, as for `=` (host-types.md §5.2).
   const p = reconcileHostComparison(
@@ -3385,7 +3385,7 @@ function resolveIsDistinctExpr(
     resolveOperandPair(scope, e.lhs, e.rhs, ag, params),
     params,
   );
-  classifyComparable(p.lt, p.rt);
+  comparableOrNoOperator(p.lt, "=", p.rt);
   // A mixed-width float pair widens its f32 side through the implicit f32 → f64 cast, exactly as
   // `=` does (float.md §2).
   let lhs = p.rl;
@@ -3540,8 +3540,9 @@ function resolveLikeExpr(
   // A bpchar subject matches padded; a bpchar pattern is text (bpchar.md §7).
   const subj = matchSubject({ node: p.rl, type: p.lt });
   const pat = textOperand({ node: p.rr, type: p.rt });
-  requireTextOrNull(subj.type);
-  requireTextOrNull(pat.type);
+  if (!isTextOrNull(subj.type) || !isTextOrNull(pat.type)) {
+    throw noOperator(likeOperatorSymbol(e.negated, e.insensitive), subj.type, pat.type);
+  }
   // The row's kernel (builtin-registration.md §7 step 6c item 1 (b)); NOT LIKE negates its node.
   const rk = soleKernel(reservedOf(scope), e.insensitive ? "ilike" : "like");
   const node = bindOperator(rk, subj.node, pat.node, null, null, null, null);
@@ -3562,8 +3563,9 @@ function resolveRegexExpr(
   const subj = matchSubject({ node: p0.rl, type: p0.lt });
   const pat = textOperand({ node: p0.rr, type: p0.rt });
   const p = { rl: subj.node, lt: subj.type, rr: pat.node, rt: pat.type };
-  requireTextOrNull(p.lt);
-  requireTextOrNull(p.rt);
+  if (!isTextOrNull(p.lt) || !isTextOrNull(p.rt)) {
+    throw noOperator(regexOperatorSymbol(e.negated, e.insensitive), p.lt, p.rt);
+  }
   // SIMILAR TO (regex.md §8f.2): a similar_to_escape call over constant text is translated now, so
   // the pattern precompiles below (and a translation error surfaces at resolve).
   let rr = p.rr;
@@ -4648,14 +4650,24 @@ export function resolveBuiltinBinary(
       // interval + time → time, date + time / time + date → timestamp. Checked before the date rule
       // (a `date + time` pair has a date operand). Any other combination is a 42804.
       if (p.lt.kind === "time" || p.rt.kind === "time") {
-        const tresult = timeArithResult(op, p.lt.kind, p.rt.kind);
+        const tresult = arithOrNoOperator(
+          () => timeArithResult(op, p.lt.kind, p.rt.kind),
+          op,
+          p.lt,
+          p.rt,
+        );
         return {
           node: arithNode(scope, op, p.rl, p.rr, p.lt, p.rt, tresult),
           type: resolvedTypeOf(tresult),
         };
       }
       if (p.lt.kind === "date" || p.rt.kind === "date") {
-        const dresult = dateArithResult(op, p.lt.kind, p.rt.kind);
+        const dresult = arithOrNoOperator(
+          () => dateArithResult(op, p.lt.kind, p.rt.kind),
+          op,
+          p.lt,
+          p.rt,
+        );
         return {
           node: arithNode(scope, op, p.rl, p.rr, p.lt, p.rt, dresult),
           type: resolvedTypeOf(dresult),
@@ -4674,7 +4686,12 @@ export function resolveBuiltinBinary(
       // interval, interval + timestamp[tz], and timestamp[tz] − timestamp[tz] → interval. The
       // eval dispatches on the value kinds; here we settle the result type. A temporal operand in
       // any other combination is a 42804.
-      const temporal = temporalArithResult(op, p.lt.kind, p.rt.kind);
+      const temporal = arithOrNoOperator(
+        () => temporalArithResult(op, p.lt.kind, p.rt.kind),
+        op,
+        p.lt,
+        p.rt,
+      );
       if (temporal !== undefined) {
         // timestamptz ± interval shifts in the session zone (interval.md §5), so it depends on the
         // session zone — nonimmutable (42P17 in an index expression) — unless the interval is a
@@ -4695,7 +4712,7 @@ export function resolveBuiltinBinary(
       // ctxOf, so a literal+float pair is float×float here.
       if (p.lt.kind === "float" || p.rt.kind === "float") {
         if (p.lt.kind !== "float" || p.rt.kind !== "float") {
-          throw typeError("arithmetic operators require operands of the same family");
+          throw noOperator(binaryOpSymbol(op), p.lt, p.rt);
         }
         const result = promoteFloat(p.lt.ty, p.rt.ty);
         const lhsW = widenFloatTo(p.rl, p.lt.ty, result);
@@ -4703,8 +4720,9 @@ export function resolveBuiltinBinary(
         const fty: ResolvedType = { kind: "float", ty: result };
         return { node: arithNode(scope, op, lhsW, rhsW, fty, fty, result), type: fty };
       }
-      requireNumericOperand(p.lt);
-      requireNumericOperand(p.rt);
+      if (!isNumericOperand(p.lt) || !isNumericOperand(p.rt)) {
+        throw noOperator(binaryOpSymbol(op), p.lt, p.rt);
+      }
       if (p.lt.kind === "decimal" || p.rt.kind === "decimal") {
         const dec: ResolvedType = { kind: "decimal" };
         return { node: arithNode(scope, op, p.rl, p.rr, dec, dec, "decimal"), type: dec };
@@ -4745,7 +4763,7 @@ export function resolveBuiltinBinary(
       } else {
         p = reconcileHostComparison(scope, resolveOperandPair(scope, lhs, rhs, ag, params), params);
       }
-      classifyComparable(p.lt, p.rt);
+      comparableOrNoOperator(p.lt, binaryOpSymbol(op), p.rt);
       // A mixed-width float comparison promotes the narrower operand to f64 (float.md §3), so
       // the runtime eq3/lt3/gt3 see one width (they require both sides the same float kind).
       let cl = p.rl;
@@ -6426,8 +6444,76 @@ export function resolveQuantified(
   };
 }
 
+// noOperator is PostgreSQL's "operator does not exist" (42883) for the binary operator sym over an
+// operand pair it has no implementation for (spec/design/error-fields.md §10.2): the error every
+// operator type mismatch reports, as PostgreSQL's operator lookup does.
+export function noOperator(sym: string, lt: ResolvedType, rt: ResolvedType): EngineError {
+  return engineError(
+    "undefined_function",
+    `operator does not exist: ${rtName(lt)} ${sym} ${rtName(rt)}`,
+  );
+}
+
+// noPrefixOperator is noOperator for a prefix operator.
+function noPrefixOperator(sym: string, t: ResolvedType): EngineError {
+  return engineError("undefined_function", `operator does not exist: ${sym} ${rtName(t)}`);
+}
+
+// comparableOrNoOperator runs classifyComparable over an operator's operand pair: its type mismatch
+// is the operator's 42883 (noOperator). An error the check decided otherwise — a row comparison of
+// unequal sizes (no hint), a non-comparable type's own 42883 — passes through.
+function comparableOrNoOperator(lt: ResolvedType, sym: string, rt: ResolvedType): void {
+  try {
+    classifyComparable(lt, rt);
+  } catch (err) {
+    if (
+      err instanceof EngineError &&
+      err.state === "datatype_mismatch" &&
+      err.hintDecided !== true
+    ) {
+      throw noOperator(sym, lt, rt);
+    }
+    throw err;
+  }
+}
+
+// arithOrNoOperator runs a temporal arithmetic rule; a combination it rejects is the operator's 42883.
+function arithOrNoOperator<T>(rule: () => T, op: BinaryOp, lt: ResolvedType, rt: ResolvedType): T {
+  try {
+    return rule();
+  } catch {
+    throw noOperator(binaryOpSymbol(op), lt, rt);
+  }
+}
+
+// isNumericOperand reports whether an arithmetic operand is numeric (requireNumericOperand accepts it).
+function isNumericOperand(t: ResolvedType): boolean {
+  try {
+    requireNumericOperand(t);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// isTextOrNull reports whether a pattern-match operand is text or a bare NULL (requireTextOrNull).
+function isTextOrNull(t: ResolvedType): boolean {
+  return t.kind === "text" || t.kind === "null";
+}
+
+// likeOperatorSymbol is PostgreSQL's operator name for a LIKE form: `~~`, `~~*`, `!~~`, `!~~*`.
+function likeOperatorSymbol(negated: boolean, insensitive: boolean): string {
+  return (negated ? "!" : "") + (insensitive ? "~~*" : "~~");
+}
+
+// regexOperatorSymbol is a regular-expression match's operator name: `~`, `~*`, `!~`, `!~*` (SIMILAR
+// TO is `~` over the translated pattern, as in PostgreSQL).
+function regexOperatorSymbol(negated: boolean, insensitive: boolean): string {
+  return (negated ? "!" : "") + (insensitive ? "~*" : "~");
+}
+
 // binaryOpSymbol is the infix symbol of a comparison/arithmetic operator, for an
-// `operator does not exist` message (only the comparison operators reach resolveQuantified).
+// `operator does not exist` message.
 export function binaryOpSymbol(op: BinaryOp): string {
   switch (op) {
     case "eq":

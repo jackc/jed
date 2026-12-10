@@ -176,6 +176,12 @@ function inetEnv(): Environment {
 // (extensibility.md §4.2.2), which must be byte-identical across cores (CLAUDE.md §8; the corpus
 // checks only SQLSTATEs). Mirrors generic_operator_messages (Rust) and TestGenericOperatorMessages
 // (Go): the statements and wanted lines are the same in all three.
+// mismatchPattern is the error a host-type mismatch reports: a comparison's operator error, 42883
+// (error-fields.md §10.2), or 42804 for an assignment, a cast or a non-boolean condition.
+function mismatchPattern(sql: string): RegExp {
+  return sql.startsWith("SELECT ") && sql.includes(" = ") ? /^ERROR 42883:/ : /^ERROR 42804:/;
+}
+
 test("generic operator messages", () => {
   const db = createMemoryDatabase({ environment: layoutsEnv() });
   const at64 = "@".repeat(64);
@@ -472,8 +478,8 @@ test("bytea is a preloaded type", () => {
     );
     assert.equal(run(db, "SELECT b + b FROM t"), "true");
     assert.equal(run(db, "SELECT b < '\\x01'::bytea FROM t"), "true");
-    assert.match(run(db, "SELECT b = x FROM t"), /^ERROR 42804:/);
-    assert.match(run(db, "SELECT x = b FROM t"), /^ERROR 42804:/);
+    assert.match(run(db, "SELECT b = x FROM t"), /^ERROR 42883:/);
+    assert.match(run(db, "SELECT x = b FROM t"), /^ERROR 42883:/);
     // DDL over the name answers as over any built-in type name (here i32).
     for (const ddl of [
       "DROP TYPE %s",
@@ -622,7 +628,7 @@ test("the integers are preloaded types", () => {
       "UPDATE t SET i = n",
       "UPDATE t SET n = i",
     ]) {
-      assert.match(run(db, sql), /^ERROR 42804:/, sql);
+      assert.match(run(db, sql), mismatchPattern(sql), sql);
     }
     // DDL over the names answers as over any built-in type name (here bool).
     for (const ddl of [
@@ -873,7 +879,7 @@ test("the temporal types are preloaded types", () => {
       "UPDATE t SET d = n32",
       "UPDATE t SET n32 = d",
     ]) {
-      assert.match(run(db, sql), /^ERROR 42804:/, sql);
+      assert.match(run(db, sql), mismatchPattern(sql), sql);
     }
     assert.equal(
       run(db, "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"),
@@ -2091,7 +2097,7 @@ test("boolean is a preloaded type", () => {
       "SELECT NOT f FROM t",
       "SELECT f AND b FROM t",
     ]) {
-      assert.match(run(db, sql), /^ERROR 42804:/, sql);
+      assert.match(run(db, sql), mismatchPattern(sql), sql);
     }
     // Nor does a bool-class value fill a host function's boolean argument, nor a boolean a
     // bool-class one: 42883.
@@ -2298,7 +2304,8 @@ test("the floats are preloaded types", () => {
     assert.ok(h.kind === "f32" && render(h) === "0.75" && saw32 === "f32", "f32_half(r)");
     assert.equal(one("SELECT r FROM t").kind, "f32", "an f32 value is never a host value");
     assert.equal(one("SELECT d FROM t").kind, "f64", "an f64 value is never a host value");
-    // A host type compared with or stored into a float is 42804 (layout-classes.md §13.7 7f item 4).
+    // A host type compared with a float has no operator (42883); stored into one it is 42804
+    // (layout-classes.md §13.7 7f item 4).
     for (const sql of [
       "SELECT n = d FROM t",
       "SELECT d = n FROM t",
@@ -2306,7 +2313,7 @@ test("the floats are preloaded types", () => {
       "UPDATE t SET d = n",
       "UPDATE t SET n = d",
     ]) {
-      assert.match(run(db, sql), /^ERROR 42804:/, sql);
+      assert.match(run(db, sql), mismatchPattern(sql), sql);
     }
     // The float(p) precision typmod stays unaccepted (float.md §2).
     assert.match(run(db, "SELECT 1::float(53)"), /^ERROR 0A000:/, "float(53)");
@@ -2518,8 +2525,8 @@ test("the string types are preloaded types", () => {
     // `||` with text holds text by role (7g item 2): the host value reaches it through its output.
     const cat = one("SELECT l || s FROM t WHERE id = 1");
     assert.ok(cat.kind === "text" && cat.text === "labab", "l || s");
-    // A host varbytes type compared with or stored into a string type is 42804, whatever its
-    // category.
+    // A host varbytes type compared with a string type has no operator (42883); stored into one it
+    // is 42804, whatever its category.
     for (const sql of [
       "SELECT l = s FROM t",
       "SELECT s = l FROM t",
@@ -2530,7 +2537,7 @@ test("the string types are preloaded types", () => {
       "UPDATE t SET c = l",
       'SELECT l COLLATE "unicode" FROM t',
     ]) {
-      assert.match(run(db, sql), /^ERROR 42804:/, sql);
+      assert.match(run(db, sql), mismatchPattern(sql), sql);
     }
     assert.equal(
       run(db, "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"),
@@ -2851,7 +2858,8 @@ test("decimal and interval are preloaded types", () => {
       const v = one(q);
       assert.ok(v.kind !== "host" && render(v) === want, `${q}: ${render(v)}`);
     }
-    // A host type compared with or stored into decimal or interval is 42804 (7h item 5).
+    // A host type compared with decimal or interval has no operator (42883); stored into one it is
+    // 42804 (7h item 5).
     for (const sql of [
       "SELECT n = e FROM t",
       "SELECT e = n FROM t",
@@ -2861,7 +2869,7 @@ test("decimal and interval are preloaded types", () => {
       "UPDATE t SET n = e",
       "UPDATE t SET s = n",
     ]) {
-      assert.match(run(db, sql), /^ERROR 42804:/, sql);
+      assert.match(run(db, sql), mismatchPattern(sql), sql);
     }
     // jed_columns renders jed's canonical names with their typmods, as before.
     assert.equal(
@@ -3213,8 +3221,8 @@ test("json, jsonb and jsonpath are preloaded types", () => {
       ["SELECT a = h FROM t", "42883"],
       ["SELECT DISTINCT a FROM t", "42883"],
       ["SELECT '$.a'::jsonpath = '$.a'::jsonpath", "42883"],
-      ["SELECT h = b FROM t", "42804"],
-      ["SELECT b = h FROM t", "42804"],
+      ["SELECT h = b FROM t", "42883"],
+      ["SELECT b = h FROM t", "42883"],
       ["UPDATE t SET a = h", "42804"],
       ["UPDATE t SET b = h", "42804"],
       ["UPDATE t SET h = a", "42804"],

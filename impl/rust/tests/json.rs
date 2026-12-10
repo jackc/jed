@@ -77,24 +77,6 @@ fn jsonb_index_and_unique_are_unsupported() {
     );
 }
 
-/// A `jsonb` comparison with a NON-jsonb family is `42804` (jed's cross-family convention, like
-/// uuid/bytea/range) — a documented divergence from PostgreSQL, which reports `42883` (operator
-/// does not exist: jsonb = integer). The agreeing json-non-comparable behavior (always 42883) and
-/// jsonb × jsonb ordering live in suites/json/json_compare.test.
-#[test]
-fn jsonb_cross_family_comparison_is_42804() {
-    let mut db = Database::create_memory(MemoryOptions::default())
-        .unwrap()
-        .session(SessionOptions::default());
-    run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, b jsonb)");
-    // jsonb vs an integer / a real text value (not an adaptable string literal): 42804.
-    assert_eq!(err(&mut db, "SELECT id FROM t WHERE b = 5"), "42804");
-    assert_eq!(
-        err(&mut db, "SELECT id FROM t WHERE b = 'x'::text"),
-        "42804"
-    );
-}
-
 /// Casting a non-text/json/jsonb source to json/jsonb is `42804` (jed's invalid-cast convention,
 /// like "cannot cast boolean to X") — a documented divergence from PostgreSQL, which reports
 /// `42846` (cannot_coerce: cannot cast type integer to jsonb). The supported JSON cast matrix

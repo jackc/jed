@@ -13,15 +13,15 @@ import { dbWith, errCode, query, queryOutcome } from "./util.ts";
 
 const text = (s: string): Value => ({ kind: "text", text: s });
 
-// Only the explicit spelling converts: storing or comparing a non-text value against text stays a
-// 42804 datatype mismatch (PostgreSQL assignment-casts to text and would accept the INSERT).
+// Only the explicit spelling converts: storing a non-text value into text stays a 42804 datatype
+// mismatch (PostgreSQL assignment-casts to text and would accept the INSERT), and comparing one with
+// text has no operator (42883).
 test("the text cast is explicit only", () => {
   const db = dbWith(["CREATE TABLE t (id i32 PRIMARY KEY, s text)"]);
   for (const sql of [
     "INSERT INTO t VALUES (1, 42)",
     "INSERT INTO t VALUES (1, true)",
     "INSERT INTO t SELECT 1, date '2024-01-02'",
-    "SELECT id FROM t WHERE s = 42",
   ]) {
     assert.equal(
       errCode(() => db.execute(sql)),
@@ -29,6 +29,10 @@ test("the text cast is explicit only", () => {
       sql,
     );
   }
+  assert.equal(
+    errCode(() => db.execute("SELECT id FROM t WHERE s = 42")),
+    "42883",
+  );
   db.execute("INSERT INTO t SELECT 1, 42::text");
   assert.deepEqual(query(db, "SELECT s FROM t WHERE s = 42::text"), [["42"]]);
 });

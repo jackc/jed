@@ -126,6 +126,15 @@ func oneValP(t *testing.T, s *Session, sql string, params ...Value) Value {
 }
 
 // wantErrP expects sql, with params bound, to fail with code.
+// mismatchCode is the error a host-type mismatch reports: a comparison's operator error, 42883
+// (error-fields.md §10.2), or 42804 for an assignment or a non-boolean condition.
+func mismatchCode(q string) string {
+	if strings.HasPrefix(q, "SELECT ") && strings.Contains(q, " = ") {
+		return "42883"
+	}
+	return "42804"
+}
+
 func wantErrP(t *testing.T, s *Session, sql, code string, params ...Value) {
 	t.Helper()
 	_, err := queryOutcome(s, sql, params)
@@ -1804,8 +1813,8 @@ func TestIntegersArePreloadedTypes(t *testing.T) {
 		t.Fatal("an i64 value answers HostInt")
 	}
 	// An int64-class host type is not i64 (layout-classes.md §13.7 item 5).
-	wantErr(t, s, "SELECT n = i FROM t", "42804")
-	wantErr(t, s, "SELECT i = n FROM t", "42804")
+	wantErr(t, s, "SELECT n = i FROM t", "42883")
+	wantErr(t, s, "SELECT i = n FROM t", "42883")
 	wantErr(t, s, "UPDATE t SET i = n", "42804")
 	wantErr(t, s, "UPDATE t SET n = i", "42804")
 	// The column types: an integer column is bound to its preloaded entry, and date, which shares
@@ -1988,7 +1997,7 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 		"SELECT n64 = ts FROM t", "SELECT ts = n64 FROM t", "SELECT n64 = tz FROM t", "UPDATE t SET ts = n64",
 		"UPDATE t SET n64 = ts", "SELECT n32 = d FROM t", "SELECT d = n32 FROM t", "UPDATE t SET d = n32", "UPDATE t SET n32 = d",
 	} {
-		wantErr(t, s, q, "42804")
+		wantErr(t, s, q, mismatchCode(q))
 	}
 	// The column types after the reopen: each is bound to its own preloaded entry (date is never
 	// i32), and timestamp(3) and timestamp(2)[] keep their typmods.
@@ -2119,7 +2128,7 @@ func TestBooleanIsAPreloadedType(t *testing.T) {
 		"SELECT f = b FROM t", "SELECT b = f FROM t", "UPDATE t SET b = f", "UPDATE t SET f = b", "SELECT 1 FROM t WHERE f",
 		"SELECT NOT f FROM t", "SELECT f AND b FROM t",
 	} {
-		wantErr(t, s, q, "42804")
+		wantErr(t, s, q, mismatchCode(q))
 	}
 	// Nor does a flag-like value fill a host function's boolean argument, nor a boolean a bool-class one: 42883.
 	for _, q := range []string{"SELECT negate(f) FROM t", "SELECT yn(f) FROM t"} {
@@ -2285,9 +2294,10 @@ func TestFloatsArePreloadedTypes(t *testing.T) {
 	if _, ok := oneVal(t, s, "SELECT d FROM t").HostInt(); ok {
 		t.Fatal("an f64 value answers HostInt")
 	}
-	// A host type compared with or stored into a float is 42804 (layout-classes.md §13.7 7f item 4).
+	// A host type compared with a float has no operator (42883); stored into one it is 42804
+	// (layout-classes.md §13.7 7f item 4).
 	for _, q := range []string{"SELECT n = d FROM t", "SELECT d = n FROM t", "SELECT n = r FROM t", "UPDATE t SET d = n", "UPDATE t SET n = d"} {
-		wantErr(t, s, q, "42804")
+		wantErr(t, s, q, mismatchCode(q))
 	}
 	// The float(p) precision typmod stays unaccepted (float.md §2).
 	wantErr(t, s, "SELECT 1::float(53)", "0A000")
@@ -2489,9 +2499,10 @@ func TestStringTypesArePreloadedTypes(t *testing.T) {
 	if v := oneVal(t, s, "SELECT l || s FROM t WHERE id = 1"); v.Kind() != ValText || v.String() != "labab" {
 		t.Fatalf("l || s = %v (%v), want the text labab", v, v.Kind())
 	}
-	// A host varbytes type compared with or stored into a string type is 42804, whatever its category.
+	// A host varbytes type compared with a string type has no operator (42883); stored into one it is
+	// 42804, whatever its category.
 	for _, q := range []string{"SELECT l = s FROM t", "SELECT s = l FROM t", "SELECT l = c FROM t", "SELECT v = l FROM t", "UPDATE t SET s = l", "UPDATE t SET l = s", "UPDATE t SET c = l"} {
-		wantErr(t, s, q, "42804")
+		wantErr(t, s, q, mismatchCode(q))
 	}
 	wantErr(t, s, `SELECT l COLLATE "unicode" FROM t`, "42804")
 	// The column types after the reopen: each is bound to its own preloaded entry, with its own
@@ -2739,12 +2750,13 @@ func TestDecimalIntervalArePreloadedTypes(t *testing.T) {
 			t.Fatalf("%s = %q, want %q", q, v.String(), want)
 		}
 	}
-	// A host type compared with or stored into decimal or interval is 42804 (7h item 5).
+	// A host type compared with decimal or interval has no operator (42883); stored into one it is
+	// 42804 (7h item 5).
 	for _, q := range []string{
 		"SELECT n = e FROM t", "SELECT e = n FROM t", "SELECT n = a FROM t", "SELECT n = s FROM t",
 		"UPDATE t SET e = n", "UPDATE t SET n = e", "UPDATE t SET s = n",
 	} {
-		wantErr(t, s, q, "42804")
+		wantErr(t, s, q, mismatchCode(q))
 	}
 	// The column types after the reopen: each is bound to its own preloaded entry with its own
 	// typmod, and the stored slot is the width rule's (2, 8, 16, variable, variable).
@@ -2998,7 +3010,7 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	for q, code := range map[string]string{
 		"SELECT a = a FROM t": "42883", "SELECT h = a FROM t": "42883", "SELECT a = h FROM t": "42883",
 		"SELECT DISTINCT a FROM t": "42883", "SELECT '$.a'::jsonpath = '$.a'::jsonpath": "42883",
-		"SELECT h = b FROM t": "42804", "SELECT b = h FROM t": "42804",
+		"SELECT h = b FROM t": "42883", "SELECT b = h FROM t": "42883",
 		"UPDATE t SET a = h": "42804", "UPDATE t SET b = h": "42804", "UPDATE t SET h = a": "42804", "UPDATE t SET h = b": "42804",
 		"SELECT h::json FROM t": "42804", "SELECT b::hv FROM t": "42804",
 	} {
@@ -3120,8 +3132,8 @@ func TestByteaIsAPreloadedType(t *testing.T) {
 	if v := oneVal(t, s, `SELECT b < '\x01'::bytea FROM t`); v.Kind() != ValBool || !v.boolVal() {
 		t.Fatalf("b < \\x01 = %v, want the built-in's true", v)
 	}
-	wantErr(t, s, "SELECT b = x FROM t", "42804")
-	wantErr(t, s, "SELECT x = b FROM t", "42804")
+	wantErr(t, s, "SELECT b = x FROM t", "42883")
+	wantErr(t, s, "SELECT x = b FROM t", "42883")
 	// DDL over the name answers as over any built-in type name (here i32).
 	for _, ddl := range []string{"DROP TYPE %s", "ALTER TYPE %s ADD VALUE 'x'", "ALTER TYPE %s RENAME TO z"} {
 		_, errB := queryOutcome(s, fmt.Sprintf(ddl, "bytea"), nil)

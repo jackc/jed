@@ -65,23 +65,6 @@ func TestJsonbIndexAndUniqueAreUnsupported(t *testing.T) {
 	}
 }
 
-// TestJsonbCrossFamilyComparisonIs42804: a jsonb comparison with a NON-jsonb family is 42804 (jed's
-// cross-family convention, like uuid/bytea/range) — a documented divergence from PostgreSQL, which
-// reports 42883 (operator does not exist: jsonb = integer). The agreeing json-non-comparable
-// behavior (always 42883) and jsonb × jsonb ordering live in suites/json/json_compare.test.
-func TestJsonbCrossFamilyComparisonIs42804(t *testing.T) {
-	t.Parallel()
-	db := mustSession(memDB(), SessionOptions{})
-	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, b jsonb)")
-	// jsonb vs an integer / a real text value (not an adaptable string literal): 42804.
-	if got := errJSON(t, db, "SELECT id FROM t WHERE b = 5"); got != "42804" {
-		t.Errorf("jsonb = int: got %s, want 42804", got)
-	}
-	if got := errJSON(t, db, "SELECT id FROM t WHERE b = 'x'::text"); got != "42804" {
-		t.Errorf("jsonb = text: got %s, want 42804", got)
-	}
-}
-
 // TestInvalidJSONCastSourceIs42804: casting a non-text/json/jsonb source to json/jsonb is 42804
 // (jed's invalid-cast convention, like "cannot cast boolean to X") — a documented divergence from
 // PostgreSQL, which reports 42846 (cannot_coerce: cannot cast type integer to jsonb). The supported

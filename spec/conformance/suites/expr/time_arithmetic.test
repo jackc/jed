@@ -84,20 +84,20 @@ SELECT id, ends - starts, starts + lunch FROM shifts ORDER BY id
 NULL
 NULL
 
-statement error 42804
+statement error 42883
 SELECT TIME '10:00' + TIME '01:00'
 
-statement error 42804
+statement error 42883
 SELECT TIME '10:00' * 2
 
-statement error 42804
+statement error 42883
 SELECT INTERVAL '1 hour' - TIME '10:00'
 
-statement error 42804
+statement error 42883
 SELECT TIMESTAMP '2024-01-15 00:00' + TIME '01:00'
 
-statement error 42804
+statement error 42883
 SELECT DATE '2024-01-15' - TIME '01:00'
 
-statement error 42804
+statement error 42883
 SELECT TIME '10:00' + 1

@@ -16,7 +16,7 @@ const scalar = (db: ReturnType<typeof dbWith>, expr: string): string =>
 
 // --- (a) array → text is EXPLICIT-only -----------------------------------------------------------
 
-test("array → text is explicit-only (assignment / implicit context stays 42804)", () => {
+test("array → text is explicit-only (assignment 42804, comparison 42883)", () => {
   const db = dbWith(["CREATE TABLE t (id i32 PRIMARY KEY, label text)"]);
   // Assignment context: an array value into a text column is a datatype mismatch, NOT a silent
   // array_out (PG would assignment-cast it).
@@ -25,10 +25,10 @@ test("array → text is explicit-only (assignment / implicit context stays 42804
     "42804",
   );
   db.execute("INSERT INTO t VALUES (1, '{1,2,3}')");
-  // Implicit context: comparing a text column to an array value is a mismatch.
+  // Implicit context: comparing a text column to an array value has no operator (42883).
   assert.equal(
     errCode(() => db.execute("SELECT id FROM t WHERE label = ARRAY[1,2,3]")),
-    "42804",
+    "42883",
   );
   // The explicit cast, by contrast, succeeds.
   assert.equal(scalar(db, "(ARRAY[1,2,3])::text"), "{1,2,3}");

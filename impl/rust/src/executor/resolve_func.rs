@@ -6741,7 +6741,7 @@ pub(crate) fn neg_accepts(t: &ResolvedType) -> bool {
 /// The node is the neg row's kernel at the operand's type (builtin-registration.md §7 step 6c item 1
 /// (b)), from the process-wide reserved tier every registry shares.
 fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
-    let result = neg_result(&ty)?;
+    let result = neg_result(&ty).map_err(|_| no_prefix_operator("-", &ty))?;
     let rty = if result.is_decimal() {
         ResolvedType::Decimal
     } else if result.is_interval() {
@@ -6758,7 +6758,7 @@ fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
 }
 
 /// Decide the position of an error leaving node `e`'s resolution (spec/design/error-fields.md
-/// §10.2). A function call's `42883` / `42725` points at its name; an operator's `42883` / `42804`
+/// §10.2). A function call's `42883` / `42725` points at its name; an operator's `42883`
 /// (no operator for these operand types) points at the operator and carries PostgreSQL's operator
 /// hint (§11.7). AND / OR / NOT name the offending operand instead, at their raise site. A string
 /// literal's input error points at the literal. An error an operand raised was already decided by
@@ -7516,7 +7516,8 @@ fn resolve_node(
             } else {
                 reconcile_host_membership(scope, rlhs, lt, elem, params)
             };
-            classify_comparable(&lt, &elem)?;
+            classify_comparable(&lt, &elem)
+                .map_err(|e| comparison_operator_error(e, "=", &lt, &elem))?;
             // `=` ignores the collation at eval (byte identity, collation.md §7), but a conflict
             // between the operand and the body column is still 42P22 (PostgreSQL's texteq demands
             // one).
@@ -8458,7 +8459,8 @@ fn resolve_node(
             // Different host types are reconciled by an implicit cast, as for `=` (host-types.md
             // §5.2).
             let (rl, lt, rr, rt) = reconcile_host_comparison(scope, rl, lt, rr, rt, params);
-            classify_comparable(&lt, &rt)?;
+            classify_comparable(&lt, &rt)
+                .map_err(|e| comparison_operator_error(e, "=", &lt, &rt))?;
             // A mixed-width float pair widens its f32 side through the implicit f32 → f64 cast,
             // exactly as `=` does (spec/design/float.md §2).
             let (rl, rr) = match (&lt, &rt) {
@@ -8997,9 +8999,9 @@ fn resolve_node(
             // cast to `b`'s type is then the result, PostgreSQL's "the first argument of the
             // implied = operator".
             let (rl, lt, rr, rt) = reconcile_host_comparison(scope, rl, lt, rr, rt, params);
-            // The `=` comparability gate, exactly as for `a = b` (42883 json/jsonpath, 42804 for a
-            // cross-family or structurally mismatched pair).
-            classify_comparable(&lt, &rt)?;
+            // The `=` comparability gate, exactly as for `a = b` (42883: no `=` for the pair).
+            classify_comparable(&lt, &rt)
+                .map_err(|e| comparison_operator_error(e, "=", &lt, &rt))?;
             // A text pair derives the comparison collation like `=` does, so a conflict is 42P21
             // and an indeterminate implicit pair 42P22. Equality ignores the collation itself.
             if lt.collatable() && rt.collatable() {
@@ -10016,8 +10018,13 @@ fn resolve_like(
     // A bpchar subject matches padded; a bpchar pattern is text (bpchar.md §7).
     let (rl, lt) = match_subject((rl, lt));
     let (rr, rt) = text_operand((rr, rt));
-    require_text_or_null(&lt)?;
-    require_text_or_null(&rt)?;
+    if require_text_or_null(&lt).is_err() || require_text_or_null(&rt).is_err() {
+        return Err(no_operator(
+            like_operator_symbol(negated, insensitive),
+            &lt,
+            &rt,
+        ));
+    }
     // The row's kernel (builtin-registration.md §7 step 6c item 1 (b)); NOT LIKE negates its node.
     let name = if insensitive { "ilike" } else { "like" };
     let mut node = bind_binary_operator(reserved_of(scope).sole_kernel(name), rl, rr, None, None);
@@ -10085,8 +10092,13 @@ fn resolve_regex(
     let (rl, lt, rr, rt) = resolve_text_operand_pair(scope, lhs, rhs, agg, params)?;
     let (rl, lt) = match_subject((rl, lt));
     let (mut rr, rt) = text_operand((rr, rt));
-    require_text_or_null(&lt)?;
-    require_text_or_null(&rt)?;
+    if require_text_or_null(&lt).is_err() || require_text_or_null(&rt).is_err() {
+        return Err(no_operator(
+            regex_operator_symbol(negated, insensitive),
+            &lt,
+            &rt,
+        ));
+    }
     // SIMILAR TO (regex.md §8f.2): a similar_to_escape call over constant text is translated
     // now, so the pattern precompiles below (and a translation error surfaces at resolve).
     if similar

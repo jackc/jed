@@ -36,9 +36,9 @@ func TestArrayToTextIsExplicitOnly(t *testing.T) {
 	if _, err := queryOutcome(db, "INSERT INTO t VALUES (1, '{1,2,3}')", nil); err != nil {
 		t.Fatal(err)
 	}
-	// Implicit context: comparing a text column to an array value is a mismatch.
-	if got := castErr(t, db, "SELECT id FROM t WHERE label = ARRAY[1,2,3]"); got != "42804" {
-		t.Fatalf("text = array: want 42804, got %s", got)
+	// Implicit context: comparing a text column to an array value has no operator (42883).
+	if got := castErr(t, db, "SELECT id FROM t WHERE label = ARRAY[1,2,3]"); got != "42883" {
+		t.Fatalf("text = array: want 42883, got %s", got)
 	}
 	// The explicit cast, by contrast, succeeds.
 	if got := castScalar(t, db, "(ARRAY[1,2,3])::text"); got != "{1,2,3}" {

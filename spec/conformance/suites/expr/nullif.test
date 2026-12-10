@@ -150,9 +150,9 @@ SELECT NULLIF(1, 2, 3)
 statement error 42601
 SELECT NULLIF()
 
-# The pair must be comparable by `=`: an integer and a text value are a cross-family pair (42804,
-# the error jed's `1 = 'a'::text` raises; PostgreSQL reports 42883 — oracle_overrides.toml).
-statement error 42804
+# The pair must be comparable by `=`: an integer and a text value have no `=` operator (42883, the
+# error `1 = 'a'::text` raises).
+statement error 42883
 SELECT NULLIF(1, 'a'::text)
 
 # json has no equality operator.

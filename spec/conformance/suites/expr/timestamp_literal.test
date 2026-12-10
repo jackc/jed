@@ -115,6 +115,6 @@ SELECT TIMESTAMP '2024-13-01 00:00:00'
 statement error 22007
 SELECT TIMESTAMPTZ 'garbage'
 
-# the two datetime families do not reconcile: timestamp = timestamptz is 42804
-statement error 42804
+# the two datetime families do not reconcile: timestamp = timestamptz has no operator (42883)
+statement error 42883
 SELECT TIMESTAMP '2024-01-01 00:00:00' = TIMESTAMPTZ '2024-01-01 00:00:00+00'

@@ -2,12 +2,12 @@
 # share the SAME element type, or their element types differ only in integer width — the one
 # difference that leaves every element value untouched, which is what lets a bare `ARRAY[1,2]` (an
 # i64[]: a bare integer literal defaults to i64, types.md §6) compare with an i32[] column the way
-# PostgreSQL's int4-typed literal does. Every other pair is 42804 at resolve time — even where the
-# scalar pair is comparable (`f32 = f64` widens, `i32 = decimal` promotes): PostgreSQL has no
-# cross-element-type array operator (`real[] = double precision[]` is its 42883), so jed does not
-# invent an element-wise widening. Rejection applies to every comparison form: = <> < IS DISTINCT FROM.
-# PostgreSQL rejects these pairs too, as 42883; the code difference is ledgered
-# (oracle_overrides.toml), as is the typed integer-width pair PostgreSQL rejects and jed compares.
+# PostgreSQL's int4-typed literal does. Every other pair has no operator (42883) at resolve time —
+# even where the scalar pair is comparable (`f32 = f64` widens, `i32 = decimal` promotes):
+# PostgreSQL has no cross-element-type array operator (`real[] = double precision[]` is its 42883),
+# so jed does not invent an element-wise widening. Rejection applies to every comparison form: = <>
+# < IS DISTINCT FROM. The typed integer-width pair PostgreSQL rejects and jed compares is ledgered
+# (oracle_overrides.toml).
 # Format: ../../../design/conformance.md.
 # requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.where_eq, query.comparison_order, query.is_distinct_from, expr.not_equal, expr.comparison_value, cast.operator, types.array, types.f32, types.f64, types.i32, types.i64, types.decimal
 
@@ -18,26 +18,26 @@ statement ok
 INSERT INTO t VALUES (1, '{0.1,1.5}', '{0.1,1.5}', '{1,2}', '{1,2}', '{1,2}')
 
 # --- f32[] × f64[]: no array operator across float widths ----------------------------------------
-statement error 42804
+statement error 42883
 SELECT id FROM t WHERE a = b
 
-statement error 42804
+statement error 42883
 SELECT id FROM t WHERE b <> a
 
-statement error 42804
+statement error 42883
 SELECT id FROM t WHERE a < b
 
-statement error 42804
+statement error 42883
 SELECT id FROM t WHERE a IS DISTINCT FROM b
 
-statement error 42804
+statement error 42883
 SELECT '{1.5}'::f32[] = '{1.5}'::f64[]
 
 # --- i32[] × decimal[]: no array operator across numeric families ---------------------------------
-statement error 42804
+statement error 42883
 SELECT id FROM t WHERE d = g
 
-statement error 42804
+statement error 42883
 SELECT '{1}'::i32[] = '{1}'::decimal[]
 
 # --- the same element type compares element-wise ----------------------------------------------------

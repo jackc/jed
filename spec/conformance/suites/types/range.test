@@ -259,6 +259,17 @@ SELECT 'not a range'::int4range
 statement error 22003
 SELECT '[1,2147483647]'::int4range
 
+# A range compares only with a range over the same element type: no operator compares ranges of
+# different element types, or a range with its element (42883).
+statement error 42883
+SELECT '[1,5)'::int4range = '[1,5)'::int8range
+
+statement error 42883
+SELECT '[1,5)'::int4range < '[1,5)'::int8range
+
+statement error 42883
+SELECT '[1,5)'::int4range = 5
+
 # There is no range type over text — textrange is an undefined type (42704).
 statement error 42704
 CREATE TABLE bad (id i32 PRIMARY KEY, r textrange)

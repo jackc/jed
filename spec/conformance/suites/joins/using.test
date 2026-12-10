@@ -158,12 +158,12 @@ SELECT * FROM a JOIN b USING(nope)
 statement error 0A000
 SELECT * FROM a FULL JOIN b USING(k)
 
-# A type-mismatched USING column is jed's strict-comparison 42804 (PostgreSQL reports 42883
-# "operator does not exist: integer = text"). tt.k is text while a.k is i32.
+# A type-mismatched USING column has no `=` operator: 42883 "operator does not exist", as in
+# PostgreSQL. tt.k is text while a.k is i32.
 statement ok
 CREATE TABLE tt (k text, w i32)
 
-statement error 42804
+statement error 42883
 SELECT * FROM a JOIN tt USING(k)
 
 # A chain of USING joins on DIFFERENT columns lays `*` out per join, PostgreSQL's rule: each join's

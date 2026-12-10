@@ -109,6 +109,14 @@ true
 {"x": 1}
 1
 
+# jsonb compares only with jsonb: a jsonb operand beside another family has no comparison operator
+# (42883).
+statement error 42883
+SELECT id FROM t WHERE b = 5
+
+statement error 42883
+SELECT id FROM t WHERE b = 'x'::text
+
 # --- json is NOT comparable: every comparison / ordering / dedup is 42883 -----------------------
 statement ok
 CREATE TABLE j (id i32 PRIMARY KEY, doc json)
