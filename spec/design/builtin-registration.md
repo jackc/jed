@@ -2044,3 +2044,46 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     hand-resolved aggregates' 15, as §7 step 6c item 1 (c) describes; `aggregatePlan` is gone.
     `NewEngineKernelAggregate` and its SQL spelling `CREATE AGGREGATE f(t) (KERNEL = 'k')` (format
     v82) are built, as §7 step 6c item 3 describes.
+13. **An operator type mismatch's error** (found building step 6c item 3). jed's built-in operator
+    resolution reports most operator type mismatches as `42804` (error-fields.md §10.2), on
+    purpose, with 7 `oracle_overrides.toml` entries ledgering the divergence; the host signature
+    matcher reports `42883` when no candidate matches, as PostgreSQL's operator lookup does. Routing
+    the built-in operators through the matcher moves every such error. Options:
+    - (a) **Take PostgreSQL's `42883`**: close the ledger entries and update the corpus entries,
+      the error-position fixture's `# jed:` markers and error-fields.md §10.2. Both reject; only the
+      error class changes.
+    - (b) **Keep `42804`**: a reserved operator's no-match gives today's per-operator
+      classification, which is ad hoc (a range set operation is already `42883`).
+    - (c) **Register the operator rows for ids and introspection only**, keeping built-in operator
+      resolution on the hand-written path.
+
+    *Decided 2026-12-10: (a).* The built-in operators resolve through the matcher, and an operator
+    with no candidate for its operand types is `42883` as in PostgreSQL; the `42804` divergence and
+    its ledger entries are retired.
+14. **The `promote` operator rows** (found building step 6c item 3). 32 operator rows take
+    `arg_resolution = "promote"`: the operand pair is brought to its common type, and an integer
+    literal takes its sibling's width (`i16col + 1` is `i16`, where PostgreSQL's is `int4`). No
+    signature rule states "the operand pair's common type". Options:
+    - (a) **A pair-promotion rule** in the signature language (a design addition).
+    - (b) **Split per type pair as PostgreSQL does** (`int2 + int2`, `int2 + int4`, …, each with
+      PostgreSQL's result type, `pg_operator.oprresult`), so an integer literal is `i32` as
+      PostgreSQL types it and results, result types, overflow points and casts move to
+      PostgreSQL's.
+    - (c) **Keep these rows on the hand-written path.**
+
+    *Decided 2026-12-10: (b).* The rows split per type pair with PostgreSQL's result types, and the
+    sibling-width literal adaptation is gone for operators; every moved corpus row is
+    oracle-checked. The other special adaptations (`timestamp + '1 day'` reading the literal as an
+    interval, jsonb `-` as delete) are expressed as PostgreSQL resolves them, an unknown literal
+    resolved against the candidate set.
+15. **The `numeric` pseudo-family of the two-argument statistics aggregates** (found building step
+    6c item 3). `covar_pop`, `covar_samp`, `corr` and the `regr_*` aggregates (11 rows) take a
+    `numeric` pseudo-family (the integer, decimal and float members), which is no signature family.
+    Options:
+    - (a) **Split per member pair** (36 tuples each, 396 registrations).
+    - (b) **A `family:numeric`** in the signature language.
+    - (c) **`(f64, f64)` only, as PostgreSQL registers them**, integer and decimal arguments
+      reaching it through their implicit casts (cast nodes may move `EXPLAIN` and cost).
+
+    *Decided 2026-12-10: (c).* Each registers `(f64, f64)`; results stay PostgreSQL's, and any
+    moved `EXPLAIN` or cost line is updated and oracle-checked.
