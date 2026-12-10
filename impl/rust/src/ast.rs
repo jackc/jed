@@ -682,10 +682,20 @@ pub struct DropOperator {
 pub struct CreateAggregate {
     pub name: String,
     pub args: Vec<FuncParamDecl>,
+    /// `name(*)`: no arguments, called as `count(*)` is.
+    pub star: bool,
     pub sfunc: String,
     pub stype: Option<FuncParamDecl>,
     pub finalfunc: String,
     pub initcond: Option<String>,
+    /// The moving-aggregate implementation (MSFUNC, MINVFUNC, MSTYPE, MFINALFUNC, MINITCOND) and
+    /// COMBINEFUNC.
+    pub msfunc: String,
+    pub minvfunc: String,
+    pub mstype: Option<FuncParamDecl>,
+    pub mfinalfunc: String,
+    pub minitcond: Option<String>,
+    pub combinefunc: String,
 }
 
 /// `DROP AGGREGATE [IF EXISTS] name ( type, … ) [, …] [CASCADE | RESTRICT]`.

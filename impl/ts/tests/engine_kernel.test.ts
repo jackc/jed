@@ -100,6 +100,7 @@ test("engineKernels lists the generated catalog, row for row, as a fresh copy", 
     assert.equal(info.strict, k.strict);
     assert.equal(info.traps, k.traps);
     assert.equal(info.preservesEquality, k.preservesEquality);
+    assert.equal(info.keepsInputs, k.keepsInputs);
     assert.equal(info.cost, BigInt(k.cost));
     assert.equal(info.resultByteCost, BigInt(k.resultByteCost));
     assert.deepEqual(info.errors, [...k.errors]);
@@ -265,6 +266,14 @@ test("a declared fact must equal the kernel's; a different one or a cost is 2202
     [
       kf("f", ["text"], "text", "text_upper", { preservesEquality: false }),
       "has preserves_equality = true; the registration declares preserves_equality = false",
+    ],
+    [
+      kf("f", m2, "money", "int64_add", { keepsInputs: true }),
+      "has keeps_inputs = false; the registration declares keeps_inputs = true",
+    ],
+    [
+      kf("f", ["text", "text"], "text", "text_concat", { keepsInputs: false }),
+      "has keeps_inputs = true; the registration declares keeps_inputs = false",
     ],
     [kf("f", m2, "money", "int64_add", { cost: 1n }), "charges its own cost"],
     [kf("f", ["text"], "text", "text_upper", { sizeCost: 1n }), "charges its own cost"],

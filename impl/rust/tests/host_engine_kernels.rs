@@ -113,8 +113,13 @@ fn engine_kernels_enumeration() {
             k.name
         );
         assert_eq!(
-            (info.strict, info.traps, info.preserves_equality),
-            (k.strict, k.traps, k.preserves_equality),
+            (
+                info.strict,
+                info.traps,
+                info.preserves_equality,
+                info.keeps_inputs
+            ),
+            (k.strict, k.traps, k.preserves_equality, k.keeps_inputs),
             "{}",
             k.name
         );
@@ -365,6 +370,15 @@ fn engine_kernel_declared_facts() {
         (
             upper().preserves_equality(false),
             "has preserves_equality = true; the registration declares preserves_equality = false",
+        ),
+        (
+            add().keeps_inputs(true),
+            "has keeps_inputs = false; the registration declares keeps_inputs = true",
+        ),
+        (
+            HostFunction::engine_kernel("f", vec!["text", "text"], "text", "text_concat")
+                .keeps_inputs(false),
+            "has keeps_inputs = true; the registration declares keeps_inputs = false",
         ),
         (add().cost(1), "charges its own cost"),
         (upper().size_cost(1), "charges its own cost"),

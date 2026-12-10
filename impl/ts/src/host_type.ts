@@ -24,6 +24,10 @@ import { INTERVAL_QUALIFIERS } from "./datetime_units_gen.ts";
 import {
   ALL_SCALAR_TYPES,
   type DecimalTypmod,
+  isDecimal,
+  isFloat,
+  isInteger,
+  isInterval,
   type ScalarType,
   scalarTypeFromName,
   type TemporalTypmod,
@@ -270,7 +274,12 @@ export interface HostCastSpec {
 // HostOperatorSpec is the registration a host passes to EnvironmentBuilder.registerOperator: the
 // binary `symbol` over (`left`, `right`) bound to the host function `function` taking exactly those
 // two types (extensibility.md §4.2.2), with the planner facts PostgreSQL's CREATE OPERATOR declares
-// (builtin-registration.md §3.3 items 5, 6):
+// (builtin-registration.md §3.3 items 5, 6). With `prefix: true` it is the prefix operator `symbol`
+// over an operand of type `right` (PostgreSQL's CREATE OPERATOR without LEFTARG, builtin-registration.md
+// §3.4 item 2), `left` omitted, computed by a function taking exactly (right): `~ x`, `- x`. Its
+// symbol is unary minus or any symbol the grammar parses as a prefix operator (grammar.md §4) — not
+// one it parses only as infix (`+`, `*`, `/`, `%`, `^`, a comparison: 0A000). A prefix operator has
+// no commutator (42P13); its negator is another prefix operator over the same operand.
 //
 //   - `commutator` (PostgreSQL's COMMUTATOR): the operator symbol over (right, left) for which
 //     `a OP b` equals `b commutator a` for every a and b. The planner reads it to serve
@@ -289,8 +298,11 @@ export interface HostCastSpec {
 export interface HostOperatorSpec {
   symbol: string;
   function: string;
-  left: string;
+  // The left operand type; omitted for a prefix operator.
+  left?: string;
   right: string;
+  // A prefix operator (left omitted).
+  prefix?: boolean;
   commutator?: string;
   negator?: string;
   selectivity?: OperatorSelectivity;
@@ -1537,8 +1549,8 @@ export type HostOperatorEntry = {
   commutator: string;
   negator: string;
   selectivity: OperatorSelectivity;
-  // prefix marks a prefix operator (left unset): a database's CREATE OPERATOR without LEFTARG
-  // (builtin-registration.md D12 item 7); the host API registers binary operators only.
+  // prefix marks a prefix operator (left unset): a host's prefix registration (HostOperatorSpec.prefix),
+  // or a database's CREATE OPERATOR without LEFTARG (builtin-registration.md §3.4 item 2, D12 item 7).
   prefix?: boolean;
   // def is the database's operator definition this entry binds (opdef.ts), absent for a preloaded one.
   def?: OperDef;
@@ -1999,11 +2011,22 @@ export const CLOSED_OPERATORS = [
 // OperatorLexing is what registerHostOperator needs from the lexer (passed in by environment.ts:
 // host_type.ts importing lexer.ts would close an import cycle). lexes: does the symbol lex as exactly
 // one operator token (grammar.md §4)? generic: is that token a generic operator (one the grammar does
-// not rank)?
+// not rank)? prefix: does the symbol have a prefix form a host may bind (prefixSymbol)?
 export type OperatorLexing = {
   lexes: (symbol: string) => boolean;
   generic: (symbol: string) => boolean;
+  prefix: (symbol: string) => boolean;
 };
+
+// NONE_LEFT is a prefix operator's left operand type: none (host_signature.ts NO_SIG's value).
+const NONE_LEFT = "" as ScalarType;
+
+// builtinPrefixAccepts reports whether a built-in prefix operator accepts an operand of type t:
+// unary minus over the numeric families and interval, the only built-in prefix operator.
+export function builtinPrefixAccepts(symbol: string, t: HostSig): boolean {
+  if (symbol !== "-" || typeof t !== "string") return false;
+  return isInteger(t) || isDecimal(t) || isFloat(t) || isInterval(t);
+}
 
 // HostRegistration is the mutable host-extension state of an EnvironmentBuilder.
 export type HostRegistration = {
@@ -2457,13 +2480,17 @@ export function registerHostOperator(
   if (!lexing.lexes(symbol)) {
     throw engineError("syntax_error", `"${symbol}" is not an operator`);
   }
+  if (o.prefix === true) {
+    registerHostPrefixOperator(reg, functions, lexing, o);
+    return;
+  }
   if (
     CLOSED_OPERATORS.includes(symbol) ||
     !(overloadable.includes(symbol) || lexing.generic(symbol))
   ) {
     throw engineError("feature_not_supported", `operator ${symbol} cannot be overloaded`);
   }
-  const l = sigType(reg.types, o.left);
+  const l = sigType(reg.types, o.left ?? "");
   const r = sigType(reg.types, o.right);
   const fn = functions.findIndex(
     (f) => f.name === o.function && concreteFn(f) && sameSig(f.argTypes, [l, r]),
@@ -2562,16 +2589,108 @@ export function registerHostOperator(
   reg.operators.push(entry);
 }
 
-// hostOperatorIndex is the index of the host operator symbol over (left, right) in reg.operators, or
-// -1.
+// registerHostPrefixOperator is registerHostOperator for a prefix operator: PostgreSQL's CREATE
+// OPERATOR without LEFTARG. It has no commutator; a negator (the prefix operator of the symbol over
+// the same operand) and a selectivity class need a boolean result, as for a binary operator.
+function registerHostPrefixOperator(
+  reg: HostRegistration,
+  functions: readonly FnSig[],
+  lexing: OperatorLexing,
+  o: HostOperatorSpec,
+): void {
+  const symbol = o.symbol;
+  if (!lexing.prefix(symbol)) {
+    throw engineError(
+      "feature_not_supported",
+      `a prefix operator ${symbol} is not supported: the grammar parses no prefix form of ${symbol}`,
+    );
+  }
+  const r = sigType(reg.types, o.right);
+  const fn = functions.findIndex(
+    (f) => f.name === o.function && concreteFn(f) && sameSig(f.argTypes, [r]),
+  );
+  if (fn < 0) {
+    throw engineError("undefined_function", `function ${o.function}(${sigName(r)}) does not exist`);
+  }
+  if (hostOperatorIndex(reg, symbol, NONE_LEFT, r, true) >= 0 || builtinPrefixAccepts(symbol, r)) {
+    throw engineError(
+      "duplicate_function",
+      `operator ${symbol}(NONE, ${sigName(r)}) already exists`,
+    );
+  }
+  const selectivity = o.selectivity ?? "opaque";
+  if (selectivity !== "opaque" && selectivity !== "match" && selectivity !== "matching") {
+    throw engineError(
+      "invalid_parameter_value",
+      `operator ${symbol}: unknown selectivity class ${String(selectivity)}`,
+    );
+  }
+  if ((o.commutator ?? "") !== "") {
+    throw engineError("invalid_function_definition", "only binary operators can have commutators");
+  }
+  const boolResult = (f: number): boolean => functions[f]!.result === "boolean";
+  const negator = o.negator ?? "";
+  if (!boolResult(fn)) {
+    if (negator !== "") {
+      throw engineError("invalid_function_definition", "only boolean operators can have negators");
+    }
+    if (selectivity !== "opaque") {
+      throw engineError(
+        "invalid_function_definition",
+        "only boolean operators can have restriction selectivity",
+      );
+    }
+  }
+  const entry: HostOperatorEntry = {
+    symbol,
+    left: NONE_LEFT,
+    right: r,
+    fn,
+    commutator: "",
+    negator: "",
+    selectivity,
+    prefix: true,
+  };
+  let neg = -1;
+  if (negator !== "") {
+    if (negator === symbol) {
+      throw engineError("invalid_function_definition", "operator cannot be its own negator");
+    }
+    neg = hostOperatorIndex(reg, negator, NONE_LEFT, r, true);
+    if (neg < 0) {
+      throw engineError("undefined_function", `operator does not exist: ${negator} ${sigName(r)}`);
+    }
+    if (!boolResult(reg.operators[neg]!.fn)) {
+      throw engineError("invalid_function_definition", "only boolean operators can have negators");
+    }
+    const n = reg.operators[neg]!.negator;
+    if (n !== "") {
+      throw engineError(
+        "invalid_function_definition",
+        `negator operator ${negator} is already the negator of operator ${n}`,
+      );
+    }
+    entry.negator = negator;
+  }
+  if (neg >= 0) reg.operators[neg]!.negator = symbol;
+  reg.operators.push(entry);
+}
+
+// hostOperatorIndex is the index of the host operator symbol over (left, right) in reg.operators —
+// the prefix operator over (right) when prefix — or -1.
 export function hostOperatorIndex(
   reg: HostRegistration,
   symbol: string,
   left: HostSig,
   right: HostSig,
+  prefix = false,
 ): number {
   return reg.operators.findIndex(
-    (x) => x.symbol === symbol && sigEqual(x.left, left) && sigEqual(x.right, right),
+    (x) =>
+      x.symbol === symbol &&
+      (x.prefix === true) === prefix &&
+      (prefix || sigEqual(x.left, left)) &&
+      sigEqual(x.right, right),
   );
 }
 

@@ -181,6 +181,12 @@ export interface HostFunctionSpec {
   // equal values could split rows that should match; it is read only together with `traps: false`.
   // jed trusts it as declared.
   preservesEquality?: boolean;
+  // Whether, as an aggregate's transition function (CREATE AGGREGATE … SFUNC), the state the function
+  // returns retains the row's arguments (default false). An aggregate over such a transition charges
+  // each added row's arguments to query memory, as array_agg's retained inputs are
+  // (builtin-registration.md §3.4 item 3). A function naming an engine kernel takes the kernel's
+  // value; declaring a different one fails with 22023.
+  keepsInputs?: boolean;
   // The COMPONENT IDENTITY (extensibility.md §7, delivery step 4) — a stable string the host chooses
   // (e.g. "com.example.geo/geo_hash") that names this function's *implementation* independently of its
   // SQL name. undefined (the default) is fine for an ad-hoc-query-only function; it is REQUIRED to use
@@ -301,6 +307,9 @@ export class HostFuncEntry {
   // builtin-registration.md D2), read through hostTrapClass.
   readonly traps: boolean;
   readonly preservesEquality: boolean;
+  // keepsInputs is the declared transition fact (HostFunctionSpec.keepsInputs, a kernel's, an engine
+  // kernel's keeps_inputs), read when the function is an aggregate's transition.
+  keepsInputs: boolean;
   // HostFunctionSpec.strict and sizeCost, resolved (default true and 0n).
   readonly strict: boolean;
   readonly perByte: bigint;
@@ -444,12 +453,14 @@ export class HostFuncEntry {
       this.traps = kfacts.traps;
       this.preservesEquality = kfacts.preservesEquality;
       this.strict = kfacts.strict;
+      this.keepsInputs = kfacts.keepsInputs;
       this.perByte = 0n;
     } else {
       this.volatility = spec.volatility ?? "volatile";
       this.traps = spec.traps ?? true;
       this.preservesEquality = spec.preservesEquality ?? false;
       this.strict = spec.strict ?? true;
+      this.keepsInputs = spec.keepsInputs ?? false;
       this.perByte = spec.sizeCost ?? 0n;
     }
     this.cost = cost;
@@ -1057,7 +1068,7 @@ export class HostFunctions {
     return this.operators.filter((o) => o.symbol === symbol && o.prefix !== true);
   }
 
-  // prefixOperatorsFor lists the prefix operators of symbol (a database's, opdef.ts), in order.
+  // prefixOperatorsFor lists the prefix operators of symbol (preloaded, then a database's), in order.
   prefixOperatorsFor(symbol: string): HostOperatorEntry[] {
     return this.operators.filter((o) => o.symbol === symbol && o.prefix === true);
   }

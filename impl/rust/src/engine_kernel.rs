@@ -42,6 +42,9 @@ pub struct EngineKernelInfo {
     pub errors: Vec<String>,
     /// Whether equal arguments give equal results.
     pub preserves_equality: bool,
+    /// Whether, as an aggregate's transition function, the state the kernel returns retains the
+    /// row's arguments (charged to query memory per added row).
+    pub keeps_inputs: bool,
     /// The units the kernel charges to the statement's cost meter per call, before its arguments.
     pub cost: i64,
     /// The units per byte of a result the kernel builds (0 when none).
@@ -63,6 +66,7 @@ pub fn engine_kernels() -> Vec<EngineKernelInfo> {
             traps: k.traps,
             errors: k.errors.iter().map(|e| e.to_string()).collect(),
             preserves_equality: k.preserves_equality,
+            keeps_inputs: k.keeps_inputs,
             cost: k.cost,
             result_byte_cost: k.result_byte_cost,
         })
@@ -127,6 +131,7 @@ pub(crate) const DECL_PRESERVES_EQUALITY: u8 = 1 << 2;
 pub(crate) const DECL_STRICT: u8 = 1 << 3;
 pub(crate) const DECL_COST: u8 = 1 << 4;
 pub(crate) const DECL_SIZE_COST: u8 = 1 << 5;
+pub(crate) const DECL_KEEPS_INPUTS: u8 = 1 << 6;
 
 /// A volatility as kernels.toml spells it, for a message.
 fn volatility_name(v: Volatility) -> &'static str {
@@ -228,9 +233,17 @@ pub(crate) fn resolve_engine_kernel(
             &f.strict.to_string(),
         ));
     }
+    if f.declared & DECL_KEEPS_INPUTS != 0 && f.keeps_inputs != k.keeps_inputs {
+        return Err(mismatch(
+            "keeps_inputs",
+            &k.keeps_inputs.to_string(),
+            &f.keeps_inputs.to_string(),
+        ));
+    }
     f.volatility = kv;
     f.traps = k.traps;
     f.preserves_equality = k.preserves_equality;
+    f.keeps_inputs = k.keeps_inputs;
     f.strict = k.strict;
     f.cost = k.cost;
     f.per_byte = 0;

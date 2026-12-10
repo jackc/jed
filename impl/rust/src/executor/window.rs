@@ -770,6 +770,12 @@ pub(crate) fn apply_window_stage(
                             None => Ok(true),
                         }
                     };
+                    // A host aggregate's context reads the statement's session (Go's
+                    // `bindHostSession`).
+                    let sess = Some(AggSession {
+                        exec: env.exec,
+                        rng: env.rng,
+                    });
                     if spec.frame.is_none() {
                         // DEFAULT frame: a single running pass, snapshotting the accumulator at each
                         // peer-group boundary (window.md §6) — O(n).
@@ -808,9 +814,9 @@ pub(crate) fn apply_window_stage(
                                     continue; // FILTER excludes this row from the running fold
                                 }
                                 let v = opval(k, meter)?;
-                                acc.fold_charged(v, meter, &mut acc_charge)?;
+                                acc.fold_charged_in(v, meter, &mut acc_charge, sess)?;
                             }
-                            let out = acc.clone().finalize(Some(&mut *meter))?;
+                            let out = acc.clone().finalize_in(Some(&mut *meter), sess)?;
                             for &ri in &ordered[start..end] {
                                 meter.checkpoint()?;
                                 meter.charge(COSTS.window_result);
@@ -885,18 +891,23 @@ pub(crate) fn apply_window_stage(
                                         continue;
                                     }
                                     let v = eval_at(k, meter, &mut vals)?;
-                                    acc.fold_charged(v, meter, &mut acc_charge)?;
+                                    acc.fold_charged_in(v, meter, &mut acc_charge, sess)?;
                                 }
                                 meter.checkpoint()?;
                                 meter.charge(COSTS.window_result);
-                                results[ordered[pos]] = acc.finalize(Some(&mut *meter))?;
+                                results[ordered[pos]] = acc.finalize_in(Some(&mut *meter), sess)?;
                                 meter.release_query(acc_charge);
                             }
                         } else {
                             // SLIDING (monotone carry). `removable` aggregates un-fold the left edge;
                             // the rest rebuild when `lo` advances (an expanding frame never advances
                             // `lo`, so it only ever adds — the universal byte-identical case).
-                            let removable = matches!(aggplan, AggPlan::CountStar | AggPlan::Count);
+                            // A host aggregate's moving implementation removes a leaving row
+                            // with its inverse transition (resolve_agg.rs `moving_safe` picked it).
+                            let host_moving = aggplan == AggPlan::Host
+                                && spec.agg_host.as_ref().is_some_and(|h| h.agg.is_moving);
+                            let removable = matches!(aggplan, AggPlan::CountStar | AggPlan::Count)
+                                || host_moving;
                             let mut acc = Acc::with_context(
                                 aggplan,
                                 spec.agg_collation.clone(),
@@ -909,11 +920,33 @@ pub(crate) fn apply_window_stage(
                             let mut cur_hi = 0usize;
                             for pos in 0..np {
                                 let (lo, hi) = ctx.bounds(pos, &spec.frame)?;
-                                if (!removable && lo > cur_lo) || lo < cur_lo || hi < cur_hi {
-                                    // Left edge advanced over a non-invertible aggregate ⇒ rebuild.
-                                    // The carry assumes monotone bounds (window.md §6); a frame
-                                    // that moved backwards on either edge is rebuilt rather than
-                                    // carried, so a stale accumulator can never leak into a result.
+                                // Left edge advanced over a non-invertible aggregate ⇒ rebuild.
+                                // The carry assumes monotone bounds (window.md §6); a frame that
+                                // moved backwards on either edge is rebuilt rather than carried, so
+                                // a stale accumulator can never leak into a result.
+                                let mut rebuild =
+                                    (!removable && lo > cur_lo) || lo < cur_lo || hi < cur_hi;
+                                if !rebuild {
+                                    // Un-fold rows leaving on the left (invertible only; empty when
+                                    // `lo == cur_lo`) …
+                                    let rem_hi = lo.min(cur_hi);
+                                    for k in cur_lo..rem_hi {
+                                        meter.charge(COSTS.window_frame_step);
+                                        let v = eval_at(k, meter, &mut vals)?;
+                                        if !host_moving {
+                                            acc.unfold(v, meter)?;
+                                            continue;
+                                        }
+                                        if !acc.unfold_host(v, meter, &mut acc_charge, sess)? {
+                                            // The inverse could not remove the row (it returned
+                                            // NULL): refold the frame, as PostgreSQL restarts the
+                                            // aggregate.
+                                            rebuild = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if rebuild {
                                     acc = Acc::with_context(
                                         aggplan,
                                         spec.agg_collation.clone(),
@@ -926,30 +959,23 @@ pub(crate) fn apply_window_stage(
                                     for k in lo..hi {
                                         meter.charge(COSTS.window_frame_step);
                                         let v = eval_at(k, meter, &mut vals)?;
-                                        acc.fold_charged(v, meter, &mut acc_charge)?;
+                                        acc.fold_charged_in(v, meter, &mut acc_charge, sess)?;
                                     }
                                 } else {
-                                    // Un-fold rows leaving on the left (invertible only; empty when
-                                    // `lo == cur_lo`) …
-                                    let rem_hi = lo.min(cur_hi);
-                                    for k in cur_lo..rem_hi {
-                                        meter.charge(COSTS.window_frame_step);
-                                        let v = eval_at(k, meter, &mut vals)?;
-                                        acc.unfold(v, meter)?;
-                                    }
                                     // … and fold rows entering on the right.
                                     let add_lo = cur_hi.max(lo);
                                     for k in add_lo..hi {
                                         meter.charge(COSTS.window_frame_step);
                                         let v = eval_at(k, meter, &mut vals)?;
-                                        acc.fold_charged(v, meter, &mut acc_charge)?;
+                                        acc.fold_charged_in(v, meter, &mut acc_charge, sess)?;
                                     }
                                 }
                                 cur_lo = lo;
                                 cur_hi = hi;
                                 meter.checkpoint()?;
                                 meter.charge(COSTS.window_result);
-                                results[ordered[pos]] = acc.clone().finalize(Some(&mut *meter))?;
+                                results[ordered[pos]] =
+                                    acc.clone().finalize_in(Some(&mut *meter), sess)?;
                             }
                             meter.release_query(acc_charge);
                         }

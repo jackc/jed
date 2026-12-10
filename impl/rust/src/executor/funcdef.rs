@@ -552,6 +552,7 @@ pub(crate) struct KernelFacts {
     pub(crate) strict: bool,
     pub(crate) traps: bool,
     pub(crate) preserves_equality: bool,
+    pub(crate) keeps_inputs: bool,
     pub(crate) cost: i64,
 }
 
@@ -581,6 +582,7 @@ impl FuncKernel {
                 strict: k.strict,
                 traps: k.traps,
                 preserves_equality: k.preserves_equality,
+                keeps_inputs: k.keeps_inputs,
                 cost: k.cost,
             },
             FuncKernel::Host(h) => KernelFacts {
@@ -588,6 +590,7 @@ impl FuncKernel {
                 strict: h.strict,
                 traps: h.traps,
                 preserves_equality: h.preserves_equality,
+                keeps_inputs: h.keeps_inputs,
                 cost: h.cost,
             },
             FuncKernel::Missing => KernelFacts {
@@ -595,6 +598,7 @@ impl FuncKernel {
                 strict: false,
                 traps: true,
                 preserves_equality: false,
+                keeps_inputs: false,
                 cost: 1,
             },
         }
@@ -785,6 +789,7 @@ pub(crate) fn func_entry_of(
             f.strict = facts.strict;
             f.traps = facts.traps;
             f.preserves_equality = facts.preserves_equality;
+            f.keeps_inputs = facts.keeps_inputs;
             f.cost = facts.cost;
             f.ekernel = Some(*row);
         }
@@ -794,6 +799,7 @@ pub(crate) fn func_entry_of(
             f.strict = facts.strict;
             f.traps = facts.traps;
             f.preserves_equality = facts.preserves_equality;
+            f.keeps_inputs = facts.keeps_inputs;
             f.cost = facts.cost;
             f.per_byte = h.per_byte;
             f.prepare = h.prepare.clone();

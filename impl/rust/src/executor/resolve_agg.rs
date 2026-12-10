@@ -1241,8 +1241,19 @@ pub(crate) fn resolve_array_func(
         .iter()
         .find(|o| o.kind == "function" && o.name == name && o.arity as usize == args.len())
         .ok_or_else(|| no_func_overload(name))?;
-    let slots = desc.arg_families;
+    let firsts = array_func_firsts(scope, args, agg, params)?;
+    array_func_pass2(scope, name, desc, args, firsts, agg, params)
+}
 
+/// [`resolve_array_func`]'s pass 1, in a small frame: it is on the recursive path of nested array
+/// function calls (cost.md §7.1).
+#[inline(never)]
+fn array_func_firsts(
+    scope: &Scope,
+    args: &[Expr],
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Vec<FirstPass>> {
     let mut firsts = Vec::with_capacity(args.len());
     for a in args {
         // A bare `$N` an earlier occurrence typed is typed here (functions.md §9.1).
@@ -1251,6 +1262,21 @@ pub(crate) fn resolve_array_func(
             _ => resolve_first(scope, a, agg, params)?,
         });
     }
+    Ok(firsts)
+}
+
+/// [`resolve_array_func`]'s pass 2 over pass 1's arguments, and the node.
+#[inline(never)]
+fn array_func_pass2(
+    scope: &Scope,
+    name: &str,
+    desc: &'static OperatorDesc,
+    args: &[Expr],
+    firsts: Vec<FirstPass>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let slots = desc.arg_families;
     // Pass 2: adapt the polymorphic args to the array's element type, if it is a scalar. A bare
     // untyped `$N` in an array slot is not an element: it adopts the array type below.
     let hint = slots
@@ -1283,6 +1309,22 @@ pub(crate) fn resolve_array_func(
         rargs.push(r);
         tys.push(t);
     }
+    array_func_node(scope, name, desc, args, rargs, tys, params)
+}
+
+/// [`resolve_array_func`] past its resolved arguments: the overload, the result type and the node,
+/// in its own frame off the recursive path (cost.md §7.1).
+#[inline(never)]
+fn array_func_node(
+    scope: &Scope,
+    name: &str,
+    desc: &OperatorDesc,
+    args: &[Expr],
+    mut rargs: Vec<RExpr>,
+    mut tys: Vec<ResolvedType>,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let slots = desc.arg_families;
     resolve_poly_unknowns(scope, args, slots, &mut rargs, &mut tys, params)?;
     let elem = match_poly(slots, &tys).ok_or_else(|| no_func_overload(name))?;
     let elem = poly_unknown_elem(scope, args, slots, elem, &mut rargs, &mut tys, params)?;
@@ -2279,7 +2321,16 @@ pub(crate) fn resolve_aggregate(
         };
     }
     let mut host = None;
-    let (plan, operand, result, json_tys) = if star {
+    let (plan, operand, result, json_tys) = if star
+        && !aggregate_has_star(name)
+        && !host_registry(scope).aggregate_overloads(name, 0).is_empty()
+    {
+        // A host aggregate of no arguments, called as name(*) (count(*)'s form).
+        let (operand, result, call) =
+            resolve_host_aggregate(scope, name, args, true, distinct, &mut sub, params)?;
+        host = Some(call);
+        (AggPlan::Host, operand, result, Vec::new())
+    } else if star {
         // Only COUNT has a star overload (aggregates.md §3); `SUM(*)` etc. is a syntax error.
         if !aggregate_has_star(name) {
             return Err(EngineError::new(
@@ -2303,9 +2354,9 @@ pub(crate) fn resolve_aggregate(
             ));
         }
         let (operand, result, call) =
-            resolve_host_aggregate(scope, name, args, distinct, &mut sub, params)?;
+            resolve_host_aggregate(scope, name, args, false, distinct, &mut sub, params)?;
         host = Some(call);
-        (AggPlan::Host, Some(operand), result, Vec::new())
+        (AggPlan::Host, operand, result, Vec::new())
     } else if args.len() >= 2 {
         // A multi-argument aggregate (string_agg — aggregates.md §23): its arguments travel as one
         // Row operand, which the fold splits back out.
@@ -2329,7 +2380,7 @@ pub(crate) fn resolve_aggregate(
                         params,
                         AggSpec {
                             plan: AggPlan::Host,
-                            operand: Some(operand),
+                            operand,
                             distinct,
                             filter: None,
                             osa: None,
@@ -2401,7 +2452,7 @@ pub(crate) fn resolve_aggregate(
                         params,
                         AggSpec {
                             plan: AggPlan::Host,
-                            operand: Some(operand),
+                            operand,
                             distinct,
                             filter: None,
                             osa: None,
@@ -2535,14 +2586,22 @@ pub(crate) fn resolve_host_aggregate(
     scope: &Scope,
     name: &str,
     args: &[Expr],
+    star: bool,
     distinct: bool,
     sub: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(
-    RExpr,
+    Option<RExpr>,
     ResolvedType,
     std::sync::Arc<crate::host_aggregate::HostAggCall>,
 )> {
+    if !star && args.is_empty() && !host_registry(scope).aggregate_overloads(name, 0).is_empty() {
+        // PostgreSQL's 42809: a parameterless aggregate is called name(*).
+        return Err(EngineError::new(
+            SqlState::WrongObjectType,
+            format!("{name}(*) must be used to call a parameterless aggregate function"),
+        ));
+    }
     let mut rargs = Vec::with_capacity(args.len());
     let mut tys = Vec::with_capacity(args.len());
     for a in args {
@@ -2567,15 +2626,15 @@ pub(crate) fn host_aggregate_over(
     rargs: &mut Vec<RExpr>,
     tys: &[ResolvedType],
 ) -> Result<(
-    RExpr,
+    Option<RExpr>,
     ResolvedType,
     std::sync::Arc<crate::host_aggregate::HostAggCall>,
 )> {
     let reg = host_registry(scope);
     let ids = reg.aggregate_overloads(name, rargs.len());
     let sig_of = |id: usize| reg.aggregate(id).arg_types.as_slice();
-    // A host aggregate has no generic signature.
-    let gen_of = |_: usize| None;
+    let gen_of = |id: usize| reg.aggregate(id).gen_sig.as_ref();
+    let mut call: Option<GenericCall> = None;
     let mut id = host_exact_sig_match(&sig_of, &ids, tys);
     if id.is_none() {
         // A database aggregate over a database type, an array or a range matches its arguments'
@@ -2593,35 +2652,62 @@ pub(crate) fn host_aggregate_over(
         )?
     {
         id = chosen.host;
+        call = chosen.call;
     }
     if id.is_none()
         && let Some(literals) = bare_string_literals(args)
     {
-        id = match_host_literal(
+        if let Some((lid, lcall)) = match_host_literal(
             scope, name, args, &ids, &sig_of, &gen_of, rargs, tys, &literals, false, sub, params,
             None,
-        )?
-        .map(|(id, _)| id);
+        )? {
+            id = Some(lid);
+            call = lcall;
+        }
     }
     let Some(id) = id else {
         return Err(no_agg_overload(name));
     };
+    // The call's own entry: a generic aggregate's types as the call bound them, and the call's
+    // types and input collation for its context (HostContext::arg_type, collation).
     let h = reg.aggregate(id);
+    if h.gen_sig.is_some() && call.is_none() {
+        return Err(no_agg_overload(name));
+    }
+    let arg_rts = match &call {
+        Some(c) if h.gen_sig.is_some() => c.ctys.clone(),
+        _ => h.arg_resolved(reg),
+    };
+    let sigs: Vec<SigType> = std::iter::zip(&h.arg_types, &arg_rts)
+        .map(|(t, rt)| {
+            if *t == no_sig() {
+                sig_of_resolved(rt).unwrap_or_else(no_sig)
+            } else {
+                t.clone()
+            }
+        })
+        .collect();
+    let coll = host_input_collation(scope, &sigs, args.iter())?;
+    let bound = match &call {
+        Some(c) if h.gen_sig.is_some() => Some((c.ctys.as_slice(), &c.result)),
+        _ => None,
+    };
+    let hcall = reg.host_agg_call(id, bound, coll)?;
     if distinct {
-        for t in &h.arg_resolved(reg) {
+        for t in &hcall.arg_rts {
             reject_json_distinct(t)?;
         }
     }
     // The host code runs per row: a discarded lane attempt cannot take it back (cost.md §6.1).
     params.attempt_unsafe = true;
-    let result = h.result_type(reg);
+    let result = hcall.result_rt.clone();
     let mut rargs = std::mem::take(rargs);
-    let operand = if rargs.len() == 1 {
-        rargs.pop().expect("one argument")
-    } else {
-        RExpr::Row(rargs)
+    let operand = match rargs.len() {
+        0 => None,
+        1 => rargs.pop(),
+        _ => Some(RExpr::Row(rargs)),
     };
-    Ok((operand, result, reg.host_agg_call(id)))
+    Ok((operand, result, hcall))
 }
 
 /// DISTINCT de-duplicates an aggregate's argument by equality, and `json` has none (PG ships no
@@ -3602,7 +3688,18 @@ pub(crate) fn resolve_window_call(
         // An aggregate used as a window function (S3): reuse the aggregate overload resolution to
         // get the plan + result type; apply_window_stage folds it over the default frame (running
         // with a window ORDER BY, whole-partition without — spec/design/window.md §6).
-        let (aggplan, result) = if star {
+        let (aggplan, result) = if star
+            && !aggregate_has_star(&lname)
+            && !host_registry(scope)
+                .aggregate_overloads(&lname, 0)
+                .is_empty()
+        {
+            // A host aggregate of no arguments (name(*)).
+            let (_, result, call) =
+                resolve_host_aggregate(scope, &lname, args, true, false, &mut sub, params)?;
+            agg_host = Some(call);
+            (AggPlan::Host, result)
+        } else if star {
             if !aggregate_has_star(&lname) {
                 return Err(EngineError::new(
                     SqlState::SyntaxError,
@@ -3612,10 +3709,10 @@ pub(crate) fn resolve_window_call(
             (AggPlan::CountStar, ResolvedType::Int(ScalarType::Int64))
         } else if !is_aggregate_name(&lname) {
             // A host aggregate's name alone (extensibility.md §4.2.3): recomputed from the frame's
-            // start whenever it moves, as min/max are.
+            // start whenever it moves, as min/max are, unless it has a moving implementation.
             let (operand, result, call) =
-                resolve_host_aggregate(scope, &lname, args, false, &mut sub, params)?;
-            wargs.push(operand);
+                resolve_host_aggregate(scope, &lname, args, false, false, &mut sub, params)?;
+            wargs.extend(operand);
             agg_host = Some(call);
             (AggPlan::Host, result)
         } else if args.len() >= 2 {
@@ -3646,7 +3743,7 @@ pub(crate) fn resolve_window_call(
             };
             match (host_found, desc) {
                 (Some((operand, result, call)), _) => {
-                    wargs.push(operand);
+                    wargs.extend(operand);
                     agg_host = Some(call);
                     (AggPlan::Host, result)
                 }
@@ -3694,7 +3791,7 @@ pub(crate) fn resolve_window_call(
                 (desc, r, t) = converted_agg_overload(scope, &lname, r, t, params);
             }
             if let Some((operand, result, call)) = host_found {
-                wargs.push(operand);
+                wargs.extend(operand);
                 agg_host = Some(call);
                 (AggPlan::Host, result)
             } else {
@@ -3788,6 +3885,19 @@ pub(crate) fn resolve_window_call(
         }
         None => None,
     };
+    // A host aggregate's moving-aggregate implementation serves a frame whose start can advance, by
+    // PostgreSQL's rule (nodeWindowAgg.c): not one starting UNBOUNDED PRECEDING (the default frame
+    // included), nor one whose arguments or FILTER call a volatile function or hold a subquery.
+    if let Some(h) = &agg_host
+        && let Some(m) = &h.moving
+        && frame
+            .as_ref()
+            .is_some_and(|f| !matches!(f.start, ResolvedBound::UnboundedPreceding))
+        && rfilter.as_ref().is_none_or(moving_safe)
+        && wargs.iter().all(moving_safe)
+    {
+        agg_host = Some(std::sync::Arc::clone(m));
+    }
     let spec = WindowSpec {
         plan,
         partition,
@@ -4231,4 +4341,42 @@ pub(crate) fn ambiguous_func_overload(func: &str) -> EngineError {
         format!("function {func} is not unique for those argument types"),
     )
     .hinted(error_hint::FUNCTION_AMBIGUOUS)
+}
+
+/// Whether `e` calls no volatile function (a built-in's catalog volatility, a host function's
+/// declared one) and holds no subquery: a window aggregate over it may use its moving-aggregate
+/// implementation (PostgreSQL's contain_volatile_functions and contain_subplans test).
+pub(crate) fn moving_safe(e: &RExpr) -> bool {
+    match e {
+        RExpr::Subquery { .. } | RExpr::InitPlan { .. } | RExpr::InValues { .. } => false,
+        RExpr::ScalarFunc { volatile, args, .. } | RExpr::HostFunc { volatile, args, .. } => {
+            !*volatile && args.iter().all(moving_safe)
+        }
+        RExpr::Row(xs) | RExpr::InList(xs) => xs.iter().all(moving_safe),
+        RExpr::Not(x) => moving_safe(x),
+        RExpr::And(l, r) | RExpr::Or(l, r) => moving_safe(l) && moving_safe(r),
+        RExpr::Cast { inner, .. }
+        | RExpr::ArrayCast { inner, .. }
+        | RExpr::CompositeCast { inner, .. }
+        | RExpr::DomainCoerce { inner, .. }
+        | RExpr::AssignCoerce { inner, .. }
+        | RExpr::HostTypmod { inner, .. }
+        | RExpr::DateConvert { inner, .. } => moving_safe(inner),
+        RExpr::Neg { operand, .. } | RExpr::IsNull { operand, .. } => moving_safe(operand),
+        RExpr::Arith { lhs, rhs, .. }
+        | RExpr::Compare { lhs, rhs, .. }
+        | RExpr::Distinct { lhs, rhs, .. }
+        | RExpr::Like { lhs, rhs, .. } => moving_safe(lhs) && moving_safe(rhs),
+        RExpr::Case { arms, els, .. } => {
+            arms.iter().all(|(c, r)| moving_safe(c) && moving_safe(r)) && moving_safe(els)
+        }
+        RExpr::Coalesce { args, .. }
+        | RExpr::GreatestLeast { args, .. }
+        | RExpr::NullIf { args, .. } => args.iter().all(moving_safe),
+        RExpr::Casing { arg, .. } => moving_safe(arg),
+        RExpr::Extract { value, .. } => moving_safe(value),
+        RExpr::AtTimeZone { zone, value, .. } => moving_safe(zone) && moving_safe(value),
+        RExpr::Quantified { lhs, array, .. } => moving_safe(lhs) && moving_safe(array),
+        _ => true,
+    }
 }

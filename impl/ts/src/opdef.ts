@@ -21,9 +21,16 @@ import {
   type Engine,
   type RExpr,
   type ResolvedType,
+  resolvedToScalar,
   resolvedTypeEqual,
 } from "./executor.ts";
-import { checkHostResult, type HostFunctions, type HostFuncEntry } from "./extension.ts";
+import {
+  checkHostResult,
+  type HostFunctions,
+  type HostFuncEntry,
+  type Volatility,
+} from "./extension.ts";
+import { type ColType, hostColType, scalarColType } from "./catalog.ts";
 import {
   boundSlot,
   cutArraySuffix,
@@ -33,9 +40,23 @@ import {
   funcType,
   funcTypeSpelling,
 } from "./funcdef.ts";
-import { HostAggEntry } from "./host_aggregate.ts";
+import {
+  aggRuleName,
+  genericAggEntry,
+  HostAggEntry,
+  type HostAggregateStep,
+} from "./host_aggregate.ts";
+import type { HostContext } from "./host_context.ts";
 import { hostCallNode, sigOfResolved, sigResolved } from "./host_resolve.ts";
-import { checkGenericResult, concreteScalar, NO_SIG } from "./host_signature.ts";
+import {
+  checkGenericResult,
+  concreteScalar,
+  type HostResultRule,
+  type HostSlot,
+  NO_SIG,
+  parseHostResult,
+  slotName,
+} from "./host_signature.ts";
 import {
   builtinOperatorAccepts,
   type CastContext,
@@ -52,6 +73,7 @@ import {
 import { callInfoOf } from "./host_typeinfo.ts";
 import { coerceStringLiteral, coerceStringToRangeExpr } from "./kernels.ts";
 import { rangeForElement } from "./range.ts";
+import { rtName } from "./scope.ts";
 import type { Snapshot } from "./snapshot.ts";
 import type { StmtRng } from "./seam.ts";
 import { coerceArrayElementText, overflow } from "./store.ts";
@@ -81,7 +103,7 @@ export type OperDef = {
 // AggDef is an aggregate definition (CREATE AGGREGATE). Never mutated in place.
 export type AggDef = {
   name: string;
-  // args are the argument types' spellings (at least one).
+  // args are the argument types' spellings (none for an aggregate over *).
   args: string[];
   // sfunc names the transition function, taking (stype, args…) and returning stype.
   sfunc: string;
@@ -90,6 +112,17 @@ export type AggDef = {
   finalFunc: string;
   // initCond is the initial state's text (null: none, a NULL initial state).
   initCond: string | null;
+  // msfunc, minvfunc and mstype are the moving-aggregate implementation's transition, inverse
+  // transition (each taking (mstype, args…) and returning mstype) and state type, all "" for none;
+  // mfinalFunc its final function ("" for none) and minitCond its initial state's text.
+  msfunc: string;
+  minvfunc: string;
+  mstype: string;
+  mfinalFunc: string;
+  minitCond: string | null;
+  // combineFunc names the combine function, taking (stype, stype) and returning stype, "" for none:
+  // recorded and checked, never called (jed combines no partial states).
+  combineFunc: string;
 };
 
 // CastDef is a cast definition (CREATE CAST … WITH FUNCTION). Never mutated in place.
@@ -145,15 +178,27 @@ export function aggKey(d: AggDef): string {
 }
 
 export function aggDisplay(d: AggDef): string {
-  return `${d.name}(${d.args.join(", ")})`;
+  return `${d.name}(${aggArgList(d)})`;
+}
+
+// aggArgList spells the argument types, "*" for an aggregate of none.
+export function aggArgList(d: AggDef): string {
+  return d.args.length === 0 ? "*" : d.args.join(", ");
 }
 
 // aggCreateStatement is a CREATE AGGREGATE statement that recreates the definition (jed_aggregates'
 // definition column, introspection.md §5.8).
 export function aggCreateStatement(d: AggDef): string {
-  let s = `CREATE AGGREGATE ${d.name}(${d.args.join(", ")}) (SFUNC = ${d.sfunc}, STYPE = ${d.stype}`;
+  const quote = (t: string): string => `'${t.replaceAll("'", "''")}'`;
+  let s = `CREATE AGGREGATE ${d.name}(${aggArgList(d)}) (SFUNC = ${d.sfunc}, STYPE = ${d.stype}`;
   if (d.finalFunc !== "") s += `, FINALFUNC = ${d.finalFunc}`;
-  if (d.initCond !== null) s += `, INITCOND = '${d.initCond.replaceAll("'", "''")}'`;
+  if (d.combineFunc !== "") s += `, COMBINEFUNC = ${d.combineFunc}`;
+  if (d.initCond !== null) s += `, INITCOND = ${quote(d.initCond)}`;
+  if (d.msfunc !== "") {
+    s += `, MSFUNC = ${d.msfunc}, MINVFUNC = ${d.minvfunc}, MSTYPE = ${d.mstype}`;
+    if (d.mfinalFunc !== "") s += `, MFINALFUNC = ${d.mfinalFunc}`;
+    if (d.minitCond !== null) s += `, MINITCOND = ${quote(d.minitCond)}`;
+  }
   return s + ")";
 }
 
@@ -216,6 +261,53 @@ export function defTypeOf(snap: Snapshot, text: string): DefType | null {
   return b.pseudo ? null : { sp: text, b };
 }
 
+// aggTypeOf binds a stored aggregate type spelling: a definition type, or a polymorphic pseudo-type
+// (anyelement, anyarray, anycompatible, …; not "any"), which an aggregate's arguments, state and
+// result may be (builtin-registration.md §3.4 item 3). null when it does not resolve.
+export function aggTypeOf(snap: Snapshot, text: string): DefType | null {
+  let b: FuncBoundType;
+  try {
+    b = funcType(snap, text);
+  } catch {
+    return null;
+  }
+  if (b.pseudo && b.poly === "any") return null;
+  return { sp: text, b };
+}
+
+// aggTypesOf is aggTypeOf over a list (null when one does not resolve).
+export function aggTypesOf(snap: Snapshot, texts: readonly string[]): DefType[] | null {
+  const out: DefType[] = [];
+  for (const t of texts) {
+    const d = aggTypeOf(snap, t);
+    if (d === null) return null;
+    out.push(d);
+  }
+  return out;
+}
+
+// defPoly reports a polymorphic pseudo-type.
+export function defPoly(t: DefType): boolean {
+  return t.b.pseudo;
+}
+
+// sameDefType reports two definition types the same type: a pseudo-type by its spelling, a concrete
+// type by its value type.
+export function sameDefType(a: DefType, b: DefType): boolean {
+  if (defPoly(a) || defPoly(b)) return a.sp === b.sp;
+  return resolvedTypeEqual(a.b.rt, b.b.rt);
+}
+
+// anyPoly reports a polymorphic type among ts.
+export function anyPoly(ts: readonly DefType[]): boolean {
+  return ts.some(defPoly);
+}
+
+// defSlots is ts as signature slots (a pseudo-type's polymorphic slot, a concrete type's exact one).
+export function defSlots(ts: readonly DefType[]): HostSlot[] {
+  return ts.map((t) => boundSlot(t.b));
+}
+
 // defTypesOf binds stored spellings (null when one does not resolve).
 export function defTypesOf(snap: Snapshot, texts: readonly string[]): DefType[] | null {
   const out: DefType[] = [];
@@ -236,6 +328,23 @@ export function declaredDefType(snap: Snapshot, what: string, decl: FuncParamDec
     const t = defTypeOf(snap, sp);
     if (t === null) {
       throw engineError("feature_not_supported", `${what} over pseudo-type ${sp} is not supported`);
+    }
+    return t;
+  });
+}
+
+// declaredAggType resolves a declared type of an aggregate (an argument or a state type): a
+// definition type, or a polymorphic pseudo-type (builtin-registration.md §3.4 item 3); "any" is
+// 0A000.
+export function declaredAggType(snap: Snapshot, decl: FuncParamDecl): DefType {
+  return atPosition(decl.typeLoc, () => {
+    const sp = funcTypeSpelling(snap, decl.typeName, decl.array);
+    const t = aggTypeOf(snap, sp);
+    if (t === null) {
+      throw engineError(
+        "feature_not_supported",
+        `an aggregate over pseudo-type ${sp} is not supported`,
+      );
     }
     return t;
   });
@@ -273,12 +382,22 @@ export function defFunction(
   if (reg === null) return null;
   const sigs = ts.map(defTypeSig);
   const plain = sigs.every((s) => s !== null);
+  const poly = anyPoly(ts);
   const fns = reg.entries();
   for (let i = 0; i < fns.length; i++) {
     const f = fns[i]!;
     if (f.name !== name) continue;
     if (f.def === null) {
       if (plain && !f.generic() && sameSig(f.argTypes, sigs as HostSig[])) return i;
+      // A polymorphic signature names a preloaded generic function by its slots' spellings.
+      if (
+        poly &&
+        f.generic() &&
+        f.slots!.length === ts.length &&
+        f.slots!.every((sl, j) => slotName(sl) === slotName(boundSlot(ts[j]!.b)))
+      ) {
+        return i;
+      }
       continue;
     }
     if (f.def.params.length !== ts.length) continue;
@@ -295,6 +414,36 @@ export function functionResult(snap: Snapshot, fn: HostFuncEntry): ResolvedType 
     if (t !== null) return t.b.rt;
   }
   return sigResolved(fn.result);
+}
+
+// functionResultNamed is functionResult with the type's spelling: a definition's stored one, a
+// preloaded function's canonical name.
+export function functionResultNamed(
+  snap: Snapshot,
+  fn: HostFuncEntry,
+): { rt: ResolvedType; sp: string } {
+  if (fn.def !== null) {
+    const t = defTypeOf(snap, fn.def.result);
+    if (t !== null) return { rt: t.b.rt, sp: t.sp };
+  }
+  return { rt: sigResolved(fn.result), sp: sigName(fn.result) };
+}
+
+// functionResultSpelling is function fn's declared result as a type spelling: a definition's stored
+// one, a preloaded generic function's rule (a pseudo-type or a type), a preloaded function's type.
+export function functionResultSpelling(fn: HostFuncEntry): string {
+  if (fn.def !== null) return fn.def.result;
+  if (fn.generic() && (fn.rule!.kind === "poly" || fn.rule!.kind === "fixed")) {
+    return aggRuleName(fn.rule!);
+  }
+  return sigName(fn.result);
+}
+
+// functionReturns reports function fn returning type t: by spelling for a polymorphic t, else by
+// value type.
+export function functionReturns(snap: Snapshot, fn: HostFuncEntry, t: DefType): boolean {
+  if (defPoly(t)) return functionResultSpelling(fn) === t.sp;
+  return resolvedTypeEqual(functionResult(snap, fn), t.b.rt);
 }
 
 // functionArgTypes is function fn's argument types as its kernel receives them.
@@ -418,14 +567,12 @@ function bindOperators(snap: Snapshot, reg: HostFunctions): HostOperatorEntry[] 
   return ops;
 }
 
-// aggFunctionUsable is why function fn cannot be an aggregate's transition or final function, or
-// "": the aggregate calls it per row outside a call node, so not with a prepare hook; strict
-// (PostgreSQL's strict transition, the only fold a host aggregate has) and immutable (an
-// aggregate's step reads no session input, extensibility.md §4.2.3).
+// aggFunctionUsable is why function fn cannot be one of an aggregate's functions (transition,
+// final, moving, inverse), or "": the aggregate calls it per row outside a call node, so not with a
+// prepare hook. Strictness and volatility are PostgreSQL's: a non-strict function sees NULLs, and a
+// stable or volatile one reads its session inputs as in a call (builtin-registration.md §3.4 item 3).
 export function aggFunctionUsable(fn: HostFuncEntry): string {
   if (fn.prepare !== null) return "it has a prepare hook";
-  if (!fn.strict) return "it is not STRICT";
-  if (fn.volatility !== "immutable") return "it is not IMMUTABLE";
   return "";
 }
 
@@ -442,16 +589,26 @@ function aggFunctionCall(
   final: boolean,
   args: readonly ResolvedType[],
   result: ResolvedType,
-): (m: Meter | null, vals: Value[]) => Value {
+): (ctx: HostContext, vals: Value[]) => Value {
   const fn = reg.functionAt(id);
   if (fn.ekernel !== null) {
     const cols: RExpr[] = fn.argTypes.map((_, i) => ({ kind: "column", index: i }));
     const node = hostCallNode(reg, id, fn.name, cols, false).node;
     const ev = bareEvalEnv(env);
-    return (m, vals) => evalExpr(node, vals, ev, m ?? new Meter());
+    return (ctx, vals) => {
+      const m = ctx.boundMeter() ?? new Meter();
+      const exec = ctx.boundExec();
+      if (exec !== null) {
+        // The statement's session: a stable kernel reads its time zone and clock.
+        const sev = { ...ev, exec, rng: ctx.boundRng() ?? ev.rng } as EvalEnv;
+        return evalExpr(node, vals, sev, m);
+      }
+      return evalExpr(node, vals, ev, m);
+    };
   }
   const info = fn.generic() ? callInfoOf(args, result) : fn.staticInfo;
-  return (m, vals) => {
+  return (ctx, vals) => {
+    const m = ctx.boundMeter();
     if (m !== null) {
       if (final) {
         m.charge(fn.cost);
@@ -461,7 +618,7 @@ function aggFunctionCall(
     }
     const frame = fn.takeFrame(vals.length);
     for (let i = 0; i < vals.length; i++) frame.args[i] = vals[i]!;
-    frame.ctx.bindFunc(fn, null, null, m, null, info, false);
+    frame.ctx.bindFunc(fn, ctx.boundExec(), ctx.boundRng(), m, ctx.boundColl(), info, false);
     const out = fn.callFrame(frame, fn.argTypes);
     if (out.kind === "null") return out;
     if (fn.generic()) return checkGenericResult(fn, out, result);
@@ -507,21 +664,97 @@ function bindAggregate(
   reg: HostFunctions,
   d: AggDef,
 ): HostAggEntry | null {
-  const args = defTypesOf(snap, d.args);
-  const state = defTypeOf(snap, d.stype);
-  if (args === null || state === null) return null;
-  const sf = defFunction(reg, d.sfunc, [state, ...args]);
-  if (sf === null) return null;
-  const sfn = reg.functionAt(sf);
-  if (!resolvedTypeEqual(functionResult(snap, sfn), state.b.rt) || aggFunctionUsable(sfn) !== "") {
-    return null;
+  const args = aggTypesOf(snap, d.args);
+  if (args === null) return null;
+  const st = aggTypeOf(snap, d.stype);
+  if (st === null) return null;
+  if (anyPoly(args) || defPoly(st)) return bindGenericAggregate(snap, env, reg, d, args, st);
+  const e = bindAggImpl(snap, env, reg, d, args, d.sfunc, "", d.stype, d.finalFunc, d.initCond);
+  if (e === null) return null;
+  if (d.msfunc !== "") {
+    const m = bindAggImpl(
+      snap,
+      env,
+      reg,
+      d,
+      args,
+      d.msfunc,
+      d.minvfunc,
+      d.mstype,
+      d.mfinalFunc,
+      d.minitCond,
+    );
+    if (m === null || !resolvedTypeEqual(m.resultRT!, e.resultRT!)) return null;
+    e.moving = m;
+    e.volatility = mostVolatile(e.volatility, m.volatility);
   }
-  const call = aggFunctionCall(env, reg, sf, false, functionArgTypes(snap, sfn), state.b.rt);
+  e.combine = d.combineFunc;
+  return e;
+}
+
+// VOLATILITY_RANK orders volatilities, least volatile first.
+const VOLATILITY_RANK: Record<Volatility, number> = { immutable: 0, stable: 1, volatile: 2 };
+
+// mostVolatile is the more volatile of a and b.
+function mostVolatile(a: Volatility, b: Volatility): Volatility {
+  return VOLATILITY_RANK[b] > VOLATILITY_RANK[a] ? b : a;
+}
+
+// wrapAggStep is a transition call as a host aggregate step: the state, then the arguments.
+function wrapAggStep(call: (ctx: HostContext, vals: Value[]) => Value): HostAggregateStep {
+  return (ctx, st, a) => call(ctx, [st, ...a]);
+}
+
+// bindAggImpl binds one implementation of aggregate d: the plain one (sfunc, stype, final, init) or,
+// with an inverse transition inv, the moving one. Its strictness is its functions' own, its
+// volatility the most volatile of theirs.
+function bindAggImpl(
+  snap: Snapshot,
+  env: Environment,
+  reg: HostFunctions,
+  d: AggDef,
+  args: DefType[],
+  sfunc: string,
+  inv: string,
+  stype: string,
+  final: string,
+  init: string | null,
+): HostAggEntry | null {
+  const state = defTypeOf(snap, stype);
+  if (state === null) return null;
+  const step = (
+    name: string,
+  ): { fn: HostFuncEntry; call: (ctx: HostContext, vals: Value[]) => Value } | null => {
+    const f = defFunction(reg, name, [state, ...args]);
+    if (f === null) return null;
+    const fn = reg.functionAt(f);
+    if (!resolvedTypeEqual(functionResult(snap, fn), state.b.rt) || aggFunctionUsable(fn) !== "") {
+      return null;
+    }
+    return {
+      fn,
+      call: aggFunctionCall(env, reg, f, false, functionArgTypes(snap, fn), state.b.rt),
+    };
+  };
+  const sf = step(sfunc);
+  if (sf === null) return null;
+  const sfn = sf.fn;
   let resultSig = sigOrNone(state);
   let resultRT = state.b.rt;
-  let fcall: ((m: Meter | null, vals: Value[]) => Value) | null = null;
-  if (d.finalFunc !== "") {
-    const ff = defFunction(reg, d.finalFunc, [state]);
+  let fcall: ((ctx: HostContext, vals: Value[]) => Value) | null = null;
+  let finalStrict = true;
+  let volatility = sfn.volatility;
+  let inverse: HostAggregateStep | null = null;
+  let invStrict = true;
+  if (inv !== "") {
+    const i = step(inv);
+    if (i === null || i.fn.strict !== sfn.strict) return null;
+    inverse = wrapAggStep(i.call);
+    invStrict = i.fn.strict;
+    volatility = mostVolatile(volatility, i.fn.volatility);
+  }
+  if (final !== "") {
+    const ff = defFunction(reg, final, [state]);
     if (ff === null) return null;
     const ffn = reg.functionAt(ff);
     if (aggFunctionUsable(ffn) !== "") return null;
@@ -530,11 +763,13 @@ function bindAggregate(
     const sig = sigOfResolved(rt);
     resultSig = sig !== null && !ffn.generic() ? sig : NO_SIG;
     resultRT = rt;
+    finalStrict = ffn.strict;
+    volatility = mostVolatile(volatility, ffn.volatility);
   }
   let initial: Value | null = null;
-  if (d.initCond !== null) {
+  if (init !== null) {
     try {
-      initial = parseDefText(snap, state, d.initCond);
+      initial = parseDefText(snap, state, init);
     } catch {
       return null;
     }
@@ -545,7 +780,7 @@ function bindAggregate(
     sigOrNone(state),
     resultSig,
     initial,
-    null,
+    wrapAggStep(sf.call),
     null,
     null,
     null,
@@ -556,12 +791,133 @@ function bindAggregate(
   e.def = d;
   e.argRTs = defRTs(args);
   e.resultRT = resultRT;
-  e.defStep = (m, st, a) => call(m, [st, ...a]);
+  e.stateRT = state.b.rt;
+  e.stepStrict = sfn.strict;
+  e.finalStrict = finalStrict;
+  e.volatility = volatility;
+  e.keepsInputs = sfn.keepsInputs;
+  if (inverse !== null) {
+    e.inverse = inverse;
+    e.invStrict = invStrict;
+    e.isMoving = true;
+  }
   if (fcall !== null) {
     const f = fcall;
-    e.defFinal = (m, st) => f(m, [st]);
+    e.final = (ctx, st) => f(ctx, [st]);
   }
   return e;
+}
+
+// bindGenericAggregate binds a polymorphic aggregate d (builtin-registration.md §3.4 item 3): its
+// argument slots and its state and result rules make the synthetic entries a call binds through, as
+// a polymorphic host aggregate's do (bindCall), and sqlBind builds the call's step, final and
+// initial state over the bound types. A polymorphic aggregate has no moving implementation.
+function bindGenericAggregate(
+  snap: Snapshot,
+  env: Environment,
+  reg: HostFunctions,
+  d: AggDef,
+  args: DefType[],
+  state: DefType,
+): HostAggEntry | null {
+  if (d.msfunc !== "") return null;
+  const slots = defSlots(args);
+  const rule = (t: DefType): HostResultRule | null => {
+    if (!defPoly(t)) return { kind: "fixed", fixed: boundSlot(t.b) };
+    try {
+      return parseHostResult(reg.types, d.name, t.sp, slots);
+    } catch {
+      return null;
+    }
+  };
+  const stRule = rule(state);
+  if (stRule === null) return null;
+  const sf = defFunction(reg, d.sfunc, [state, ...args]);
+  if (sf === null) return null;
+  const sfn = reg.functionAt(sf);
+  if (!functionReturns(snap, sfn, state) || aggFunctionUsable(sfn) !== "") return null;
+  let resRule = stRule;
+  let ff = -1;
+  let finalStrict = true;
+  let vol = sfn.volatility;
+  if (d.finalFunc !== "") {
+    const f = defFunction(reg, d.finalFunc, [state]);
+    if (f === null) return null;
+    ff = f;
+    const ffn = reg.functionAt(ff);
+    if (aggFunctionUsable(ffn) !== "") return null;
+    const res = aggTypeOf(snap, functionResultSpelling(ffn));
+    if (res === null) return null;
+    const r = rule(res);
+    if (r === null) return null;
+    resRule = r;
+    finalStrict = ffn.strict;
+    vol = mostVolatile(vol, ffn.volatility);
+  }
+  const argTypes = slots.map((sl) => (concreteScalar(sl) ? sl.sig : NO_SIG));
+  const e = new HostAggEntry(
+    d.name,
+    argTypes,
+    NO_SIG,
+    NO_SIG,
+    null,
+    null,
+    null,
+    null,
+    null,
+    false,
+    aggFunctionCost(sfn),
+    null,
+  );
+  e.def = d;
+  e.stepStrict = sfn.strict;
+  e.finalStrict = finalStrict;
+  e.volatility = vol;
+  e.keepsInputs = sfn.keepsInputs;
+  e.hasInitial = d.initCond !== null;
+  e.combine = d.combineFunc;
+  e.gen = genericAggEntry(d.name, argTypes, slots, resRule);
+  e.genState = genericAggEntry(d.name, argTypes, slots, stRule);
+  e.sqlBind = (c, ctys, st, result) => {
+    const call = aggFunctionCall(env, reg, sf, false, [st, ...ctys], st);
+    c.step = wrapAggStep(call);
+    if (ff >= 0) {
+      const fcall = aggFunctionCall(env, reg, ff, true, [st], result);
+      c.final = (ctx, s) => fcall(ctx, [s]);
+    }
+    if (d.initCond !== null) {
+      // PostgreSQL reads a polymorphic state's initial condition at run time, as the bound type.
+      c.initial = parseResolvedText(st, d.initCond);
+    }
+  };
+  return e;
+}
+
+// parseResolvedText reads text as a value of type t (an initial condition read at a call): a scalar,
+// host or enum type, or an array of one; 0A000 for another type.
+function parseResolvedText(t: ResolvedType, text: string): Value {
+  const sig = sigOfResolved(t);
+  if (sig !== null) return parseSigText(sig, text);
+  const ct = plainColType(t);
+  if (ct !== null) return coerceArrayElementText(text, ct, utcInputZone());
+  throw engineError(
+    "feature_not_supported",
+    `an initial condition of type ${rtName(t)} is not supported`,
+  );
+}
+
+// plainColType is t as a column type when t is a scalar, host or enum type, or an array of one.
+function plainColType(t: ResolvedType): ColType | null {
+  if (t.kind === "array") {
+    const e = plainColType(t.elem);
+    if (e === null || e.kind === "array") return null;
+    return { kind: "array", elem: e };
+  }
+  if (t.kind === "host") return hostColType(t.t);
+  if (t.kind === "enum") return { kind: "enum", t: t.t };
+  const st = resolvedToScalar(t);
+  if (st !== null) return scalarColType(st);
+  return null;
 }
 
 // bindAggregates is the view's aggregates: the preloaded ones, then the database's (a preloaded one
@@ -572,7 +928,8 @@ function bindAggregates(snap: Snapshot, env: Environment, reg: HostFunctions): H
     const e = bindAggregate(snap, env, reg, d);
     if (e === null) continue;
     const masked = aggs.some(
-      (a) => a.def === null && a.name === e.name && sameSig(a.argTypes, e.argTypes),
+      (a) =>
+        a.def === null && a.gen === null && a.name === e.name && sameSig(a.argTypes, e.argTypes),
     );
     if (!masked) aggs.push(e);
   }
@@ -695,7 +1052,9 @@ export function definitionsNamingType(snap: Snapshot, name: string): DefSet {
   const names = (...ts: string[]): boolean => ts.some((t) => cutArraySuffix(t)[0] === name);
   return {
     ops: snap.operatorsSorted().filter((d) => names(d.left, d.right)),
-    aggs: snap.aggregatesSorted().filter((d) => names(d.stype, ...d.args)),
+    aggs: snap
+      .aggregatesSorted()
+      .filter((d) => names(d.stype, ...d.args) || (d.mstype !== "" && names(d.mstype))),
     casts: snap.castsSorted().filter((d) => names(d.source, d.target)),
   };
 }
@@ -750,7 +1109,12 @@ export function definitionsUsing(snap: Snapshot, f: FuncDef): DefSet {
       .filter(
         (d) =>
           names(d.sfunc, [d.stype, ...d.args]) ||
-          (d.finalFunc !== "" && names(d.finalFunc, [d.stype])),
+          (d.finalFunc !== "" && names(d.finalFunc, [d.stype])) ||
+          (d.msfunc !== "" &&
+            (names(d.msfunc, [d.mstype, ...d.args]) ||
+              names(d.minvfunc, [d.mstype, ...d.args]) ||
+              (d.mfinalFunc !== "" && names(d.mfinalFunc, [d.mstype])))) ||
+          (d.combineFunc !== "" && names(d.combineFunc, [d.stype, d.stype])),
       ),
     casts: snap.castsSorted().filter((d) => names(d.func, [d.source])),
   };

@@ -2065,10 +2065,11 @@ fn operator_golden_env() -> jed::Environment {
     .clone()
 }
 
-/// Operator, aggregate and cast definitions (format v77, catalog groups 12–14,
+/// Operator, aggregate and cast definitions (format v77–v78, catalog groups 12–14,
 /// spec/fileformat/format.md *Operator entry*, *Aggregate entry*, *Cast entry*): a binary operator
 /// with a commutator, a prefix operator, an aggregate without and one with a final function and an
-/// initial condition, and an assignment cast over a host function.
+/// initial condition, one over * and one with a moving implementation, a moving initial condition
+/// and a combine function, and an assignment cast over a host function.
 fn operator_table_db() -> Session {
     let mut db = Database::create_memory(MemoryOptions {
         environment: operator_golden_env(),
@@ -2080,10 +2081,13 @@ fn operator_table_db() -> Session {
     for sql in [
         "CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'",
         "CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'",
+        "CREATE FUNCTION sub8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_sub'",
         "CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR = ###)",
         "CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64)",
         "CREATE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64)",
         "CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10')",
+        "CREATE AGGREGATE s0(*) (SFUNC = neg8, STYPE = i64, INITCOND = '1')",
+        "CREATE AGGREGATE s3(i64) (SFUNC = add8, STYPE = i64, COMBINEFUNC = add8, MSFUNC = add8, MINVFUNC = sub8, MSTYPE = i64, MFINALFUNC = neg8, MINITCOND = '0')",
         "CREATE CAST (json AS i64) WITH FUNCTION json_len(json) AS ASSIGNMENT",
         "CREATE TABLE t (id i32 PRIMARY KEY, n i64)",
         "INSERT INTO t VALUES (1, 2)",
@@ -2100,6 +2104,13 @@ const HASH_OPER_ENTRY: &[u8] =
 /// `s2(i64)`: name, one argument i64, sfunc add8, stype i64, finalfunc neg8, flags 1, initcond "10".
 const S2_AGG_ENTRY: &[u8] =
     b"\x00\x02s2\x00\x01\x00\x03i64\x00\x04add8\x00\x03i64\x00\x04neg8\x01\x00\x00\x00\x0210";
+/// `s0()`: name, no arguments, sfunc neg8, stype i64, no finalfunc, flags 1, initcond "1".
+const S0_AGG_ENTRY: &[u8] =
+    b"\x00\x02s0\x00\x00\x00\x04neg8\x00\x03i64\x00\x00\x01\x00\x00\x00\x011";
+/// `s3(i64)`: name, one argument i64, sfunc add8, stype i64, no finalfunc, flags 2|4|8, the moving
+/// add8, sub8, i64, neg8, minitcond "0", combinefunc add8.
+const S3_AGG_ENTRY: &[u8] = b"\x00\x02s3\x00\x01\x00\x03i64\x00\x04add8\x00\x03i64\x00\x00\x0e\
+\x00\x04add8\x00\x04sub8\x00\x03i64\x00\x04neg8\x00\x00\x00\x010\x00\x04add8";
 /// `json,i64`: source, target, function json_len, context assignment.
 const JSON_CAST_ENTRY: &[u8] = b"\x00\x04json\x00\x03i64\x00\x08json_len\x01";
 
@@ -2122,8 +2133,31 @@ fn definition_entry_bodies() {
         stype: "i64".into(),
         finalfunc: "neg8".into(),
         initcond: Some("10".into()),
+        ..Default::default()
     };
     assert_eq!(jed::format::agg_entry_body(&agg), S2_AGG_ENTRY);
+    let star = jed::executor::AggDef {
+        name: "s0".into(),
+        sfunc: "neg8".into(),
+        stype: "i64".into(),
+        initcond: Some("1".into()),
+        ..Default::default()
+    };
+    assert_eq!(jed::format::agg_entry_body(&star), S0_AGG_ENTRY);
+    let moving = jed::executor::AggDef {
+        name: "s3".into(),
+        args: vec!["i64".into()],
+        sfunc: "add8".into(),
+        stype: "i64".into(),
+        msfunc: "add8".into(),
+        minvfunc: "sub8".into(),
+        mstype: "i64".into(),
+        mfinalfunc: "neg8".into(),
+        minitcond: Some("0".into()),
+        combinefunc: "add8".into(),
+        ..Default::default()
+    };
+    assert_eq!(jed::format::agg_entry_body(&moving), S3_AGG_ENTRY);
     let cast = jed::executor::CastDef {
         source: "json".into(),
         target: "i64".into(),
@@ -2132,7 +2166,13 @@ fn definition_entry_bodies() {
     };
     assert_eq!(jed::format::cast_entry_body(&cast), JSON_CAST_ENTRY);
     let image = fixture("operator_table.jed");
-    for e in [HASH_OPER_ENTRY, S2_AGG_ENTRY, JSON_CAST_ENTRY] {
+    for e in [
+        HASH_OPER_ENTRY,
+        S2_AGG_ENTRY,
+        S0_AGG_ENTRY,
+        S3_AGG_ENTRY,
+        JSON_CAST_ENTRY,
+    ] {
         assert!(
             image.windows(e.len()).any(|bytes| bytes == e),
             "operator_table.jed holds no entry {e:?}"
@@ -2173,6 +2213,23 @@ fn definition_entry_corruption_is_rejected() {
             S2_AGG_ENTRY,
             (3, b'3'),
         ),
+        (
+            "an unknown aggregate flag bit (v78)",
+            S3_AGG_ENTRY,
+            (24, 0x1e),
+        ),
+        (
+            "a moving initial condition without a moving implementation",
+            S3_AGG_ENTRY,
+            (24, 0x0c),
+        ),
+        ("a moving field past the body", S3_AGG_ENTRY, (26, 0x40)),
+        ("a combine function past the body", S3_AGG_ENTRY, (54, 9)),
+        (
+            "a star aggregate's key given an argument",
+            S0_AGG_ENTRY,
+            (5, 1),
+        ),
         ("an unknown cast context", JSON_CAST_ENTRY, (21, 3)),
         (
             "a cast key that is not the definition's",
@@ -2191,14 +2248,19 @@ fn definition_entry_corruption_is_rejected() {
     assert_eq!(
         query_rows(
             &mut db,
-            "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), CAST('[1]'::json AS i64)"
+            "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), \
+             CAST('[1]'::json AS i64), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), \
+             (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t)"
         ),
         vec![vec![
             Value::Int(3),
             Value::Int(-3),
             Value::Int(2),
             Value::Int(-12),
-            Value::Int(3)
+            Value::Int(3),
+            Value::Int(-1),
+            Value::Int(2),
+            Value::Int(-2)
         ]]
     );
 }

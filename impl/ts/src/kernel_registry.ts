@@ -106,6 +106,11 @@ export interface KernelSpec {
   strict?: boolean;
   traps?: boolean;
   preservesEquality?: boolean;
+  // As an aggregate's transition function (CREATE AGGREGATE … SFUNC naming a function bound to the
+  // kernel), the state the kernel returns retains the row's arguments (default false): the aggregate
+  // then charges each added row's arguments to query memory, as array_agg's retained inputs are. No
+  // SQL spelling: a definition's facts are its kernel's (builtin-registration.md §3.4 item 3).
+  keepsInputs?: boolean;
   // The cost charged per call (default 1n) and per byte of the arguments (default 0n); a negative
   // one fails registration with 22023.
   cost?: bigint;
@@ -143,6 +148,7 @@ export type KernelEntry = {
   readonly strict: boolean;
   readonly traps: boolean;
   readonly preservesEquality: boolean;
+  readonly keepsInputs: boolean;
   readonly cost: bigint;
   readonly perByte: bigint;
   readonly kernel: HostKernel | null;
@@ -228,6 +234,7 @@ export function newKernelEntry(
     strict: k.strict ?? true,
     traps: k.traps ?? true,
     preservesEquality: k.preservesEquality ?? false,
+    keepsInputs: k.keepsInputs ?? false,
     cost,
     perByte,
     kernel: k.kernel ?? null,

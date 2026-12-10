@@ -1086,6 +1086,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         }),
     });
     let (agg_hex8, agg_label) = (types[4].handle(), types[8].handle());
+    let (prefix_ord64, prefix_hex8) = (types[2].handle(), types[4].handle());
     for t in types {
         b = b.register_type(t)?;
     }
@@ -1193,7 +1194,250 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     for k in kernels() {
         b = b.register_kernel(k)?;
     }
+    b = register_prefix(b, prefix_ord64, prefix_hex8)?;
+    register_aggregate_extras(b)
+}
+
+/// Register the prefix operators (builtin-registration.md §3.4 item 2), after the kernels, in this
+/// order: the functions `ord_neg(ord64) → ord64` (22003 for the least ord), `hex_not(hex8) → hex8`
+/// (each byte complemented), `flag_is(flag) → boolean` and `flag_isnt(flag) → boolean`, all
+/// immutable with their component identities; then the operators `- ord64` (ord_neg), `~ hex8`
+/// (hex_not, PostgreSQL's `~inet` shape), `~ flag` (flag_isnt) and `!! flag` (flag_is, negator `~`,
+/// the match selectivity class).
+fn register_prefix(
+    mut b: EnvironmentBuilder,
+    ord64: HostTypeHandle,
+    hex8: HostTypeHandle,
+) -> Result<EnvironmentBuilder> {
+    let fs: Vec<(&str, &str, &str, HostKernel)> = vec![
+        (
+            "ord_neg",
+            "ord64",
+            "ord64",
+            Box::new(move |_ctx, args| {
+                let n = args[0].as_host_int().unwrap_or_default();
+                if n == i64::MIN {
+                    return Err(EngineError::new(
+                        SqlState::NumericValueOutOfRange,
+                        "ord64 out of range",
+                    ));
+                }
+                Ok(ord64.int_value(-n))
+            }),
+        ),
+        (
+            "hex_not",
+            "hex8",
+            "hex8",
+            Box::new(move |_ctx, args| {
+                let body: Vec<u8> = args[0]
+                    .host_body()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|c| !c)
+                    .collect();
+                Ok(hex8.value(body))
+            }),
+        ),
+        (
+            "flag_is",
+            "flag",
+            "boolean",
+            Box::new(|_ctx, args| Ok(Value::Bool(args[0].as_host_bool().unwrap_or_default()))),
+        ),
+        (
+            "flag_isnt",
+            "flag",
+            "boolean",
+            Box::new(|_ctx, args| Ok(Value::Bool(!args[0].as_host_bool().unwrap_or_default()))),
+        ),
+    ];
+    for (name, arg, result, kernel) in fs {
+        b = b.register_function(
+            HostFunction::new(name, vec![arg], result, kernel)
+                .volatility(Volatility::Immutable)
+                .component_id(component_of(name, &[arg])),
+        )?;
+    }
+    for op in [
+        HostOperator::prefix("-", "ord_neg", "ord64"),
+        HostOperator::prefix("~", "hex_not", "hex8"),
+        HostOperator::prefix("~", "flag_isnt", "flag"),
+        HostOperator::prefix("!!", "flag_is", "flag")
+            .negator("~")
+            .selectivity(Selectivity::Match),
+    ] {
+        b = b.register_operator(op)?;
+    }
     Ok(b)
+}
+
+/// Register the aggregate extras (builtin-registration.md §3.4 item 3), after the prefix
+/// operators, in this order:
+///
+/// - the kernel `nn_sum(i64, i64) → i64`, immutable, non-strict: the sum with NULL as 0 (22003 past
+///   i64), a non-strict transition for CREATE AGGREGATE;
+/// - `win_sum(i64) → i64`, strict, no initial state: the sum; its moving implementation sums from
+///   the moving state i64 (no initial state) and removes a row by subtracting it, except that its
+///   inverse returns NULL for the value 3, forcing a refold;
+/// - `count_rows(*) → i64`, initial 0: the row count, with a moving implementation (i64, initial 0)
+///   whose inverse subtracts 1;
+/// - `collect(anycompatible) → anycompatiblearray`, non-strict, keeps inputs, order-dependent: the
+///   arguments in fold order, NULLs included, NULL over no rows (PostgreSQL's array_append as a
+///   transition);
+/// - `nn_count(i64) → i64`, non-strict, initial 0: the row count, NULL arguments included;
+/// - `coll_of(text) → text`, stable: the state keeps the first argument; the final returns the
+///   call's input collation (`HostContext::collation`);
+/// - `coll_of_imm(text) → text`, immutable: the same, whose final's read is 38004;
+/// - `null_moving(i64) → i64`: the sum, whose moving step (state i64, no initial state, inverse the
+///   difference) returns NULL for a negative value (22004);
+/// - last, the kernel `array_append(anycompatiblearray, anycompatible) → anycompatiblearray`,
+///   immutable, non-strict, keeps inputs: PostgreSQL's array_append (a NULL array appends to an
+///   empty one), the transition of a polymorphic CREATE AGGREGATE that charges its inputs to query
+///   memory as array_agg does; then the kernel `array_first(anycompatiblearray) → anycompatible`,
+///   immutable and strict: the first element (NULL for an empty array), a polymorphic aggregate's
+///   final function.
+fn register_aggregate_extras(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
+    let t = KernelSlot::of_type;
+    let name = |n: &str| format!("{KERNEL_PREFIX}{n}");
+    let overflow = || EngineError::new(SqlState::NumericValueOutOfRange, "bigint out of range");
+    b = b.register_kernel(
+        Kernel::new(
+            name("nn_sum"),
+            vec![t("i64"), t("i64")],
+            t("i64"),
+            Box::new(move |_ctx, args| {
+                let a = if matches!(args[0], Value::Null) {
+                    0
+                } else {
+                    int_arg(&args[0])
+                };
+                let c = if matches!(args[1], Value::Null) {
+                    0
+                } else {
+                    int_arg(&args[1])
+                };
+                a.checked_add(c).map(Value::Int).ok_or_else(overflow)
+            }),
+        )
+        .volatility(Volatility::Immutable)
+        .strict(false),
+    )?;
+    let add = || -> crate::HostAggregateStep {
+        Box::new(|_ctx, state, args| {
+            int_arg(state)
+                .checked_add(int_arg(&args[0]))
+                .map(Value::Int)
+                .ok_or_else(|| {
+                    EngineError::new(SqlState::NumericValueOutOfRange, "bigint out of range")
+                })
+        })
+    };
+    let plus_one = || -> crate::HostAggregateStep {
+        Box::new(|_ctx, state, _args| Ok(Value::Int(int_arg(state) + 1)))
+    };
+    let minus_one = || -> crate::HostAggregateStep {
+        Box::new(|_ctx, state, _args| Ok(Value::Int(int_arg(state) - 1)))
+    };
+    let keep_first =
+        || -> crate::HostAggregateStep { Box::new(|_ctx, state, _args| Ok(state.clone())) };
+    let coll_name = || -> crate::HostAggregateFinal {
+        Box::new(|ctx, _state| Ok(Value::Text(ctx.collation()?)))
+    };
+    let agg =
+        |n: &str, args: Vec<&str>, state: &str, result: &str, step: crate::HostAggregateStep| {
+            let id = component_of(n, &args);
+            HostAggregate::new(n, args, state, result, step).component_id(id)
+        };
+    let aggs = vec![
+        agg("win_sum", vec!["i64"], "i64", "i64", add()).moving(
+            "i64",
+            add(),
+            Box::new(|_ctx, state, args| {
+                if int_arg(&args[0]) == 3 {
+                    return Ok(Value::Null); // cannot remove 3: refold
+                }
+                Ok(Value::Int(int_arg(state) - int_arg(&args[0])))
+            }),
+        ),
+        agg("count_rows", vec![], "i64", "i64", plus_one())
+            .initial(Value::Int(0))
+            .moving("i64", plus_one(), minus_one())
+            .moving_initial(Value::Int(0)),
+        agg(
+            "collect",
+            vec!["anycompatible"],
+            "anycompatiblearray",
+            "anycompatiblearray",
+            Box::new(|_ctx, state, args| {
+                let mut elements = match state {
+                    Value::Array(a) => a.elements.clone(),
+                    _ => Vec::new(),
+                };
+                elements.push(args[0].clone());
+                Ok(Value::Array(crate::ArrayVal::one_dim(elements)))
+            }),
+        )
+        .strict(false)
+        .keeps_inputs()
+        .order_dependent(),
+        agg("nn_count", vec!["i64"], "i64", "i64", plus_one())
+            .initial(Value::Int(0))
+            .strict(false),
+        agg("coll_of", vec!["text"], "text", "text", keep_first())
+            .final_fn(coll_name())
+            .volatility(Volatility::Stable),
+        agg("coll_of_imm", vec!["text"], "text", "text", keep_first()).final_fn(coll_name()),
+        agg("null_moving", vec!["i64"], "i64", "i64", add()).moving(
+            "i64",
+            Box::new(|ctx, state, args| {
+                if int_arg(&args[0]) < 0 {
+                    return Ok(Value::Null);
+                }
+                int_arg(state)
+                    .checked_add(int_arg(&args[0]))
+                    .map(Value::Int)
+                    .ok_or_else(|| {
+                        let _ = ctx;
+                        EngineError::new(SqlState::NumericValueOutOfRange, "bigint out of range")
+                    })
+            }),
+            Box::new(|_ctx, state, args| Ok(Value::Int(int_arg(state) - int_arg(&args[0])))),
+        ),
+    ];
+    for a in aggs {
+        b = b.register_aggregate(a)?;
+    }
+    b = b.register_kernel(
+        Kernel::new(
+            name("array_append"),
+            vec![t("anycompatiblearray"), t("anycompatible")],
+            t("anycompatiblearray"),
+            Box::new(|_ctx, args| {
+                let mut elements = match &args[0] {
+                    Value::Array(a) => a.elements.clone(),
+                    _ => Vec::new(),
+                };
+                elements.push(args[1].clone());
+                Ok(Value::Array(crate::ArrayVal::one_dim(elements)))
+            }),
+        )
+        .volatility(Volatility::Immutable)
+        .strict(false)
+        .keeps_inputs(true),
+    )?;
+    b.register_kernel(
+        Kernel::new(
+            name("array_first"),
+            vec![t("anycompatiblearray")],
+            t("anycompatible"),
+            Box::new(|_ctx, args| match &args[0] {
+                Value::Array(a) => Ok(a.elements.first().cloned().unwrap_or(Value::Null)),
+                _ => Ok(Value::Null),
+            }),
+        )
+        .volatility(Volatility::Immutable),
+    )
 }
 
 /// The prefix qualifying the extension's kernel names: `jed.example/layouts.describe`.

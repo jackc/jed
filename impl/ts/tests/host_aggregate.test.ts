@@ -103,7 +103,85 @@ test("host aggregate registration errors", () => {
     ["unknown state type", { ...base, name: "a", state: "nope" }, "42704"],
     ["unknown result type", { ...base, name: "a", result: "nope", final }, "42704"],
     ["negative cost", { ...base, name: "a", cost: -1n }, "22023"],
-    ["no args", { ...base, name: "a", args: [], initial: intValue(0n) }, "22023"],
+    ["no args, strict, no initial", { ...base, name: "a", args: [] }, "22023"],
+    [
+      "unknown volatility",
+      { ...base, name: "a", volatility: "sometimes" as unknown as "stable" },
+      "22023",
+    ],
+    [
+      "family argument",
+      { ...base, name: "a", args: ["family:integer"], initial: intValue(0n) },
+      "22023",
+    ],
+    [
+      "polymorphic result, no polymorphic argument",
+      { ...base, name: "a", result: "anyelement", final },
+      "42P13",
+    ],
+    [
+      "polymorphic state, no polymorphic argument",
+      { ...base, name: "a", state: "anyarray", final },
+      "42P13",
+    ],
+    [
+      "moving without an inverse",
+      { ...base, name: "a", movingState: "i64", movingStep: step },
+      "22023",
+    ],
+    [
+      "unknown moving state type",
+      { ...base, name: "a", movingState: "nope", movingStep: step, movingInverse: step },
+      "42704",
+    ],
+    [
+      "moving state is not result, no moving final",
+      {
+        ...base,
+        name: "a",
+        movingState: "text",
+        movingStep: step,
+        movingInverse: step,
+        movingInitial: textValue(""),
+      },
+      "22023",
+    ],
+    [
+      "moving, strict, no moving initial, first arg is not the moving state",
+      {
+        ...base,
+        name: "a",
+        movingState: "i32",
+        movingStep: step,
+        movingInverse: step,
+        movingFinal: final,
+      },
+      "22023",
+    ],
+    [
+      "NULL moving initial",
+      {
+        ...base,
+        name: "a",
+        movingState: "i64",
+        movingStep: step,
+        movingInverse: step,
+        movingInitial: nullValue(),
+      },
+      "22023",
+    ],
+    [
+      "moving initial of another type",
+      {
+        ...base,
+        name: "a",
+        movingState: "i64",
+        movingStep: step,
+        movingInverse: step,
+        movingInitial: textValue("x"),
+      },
+      "22023",
+    ],
     ["no step", { name: "a", args: ["i64"], state: "i64", result: "i64" }, "22023"],
     ["both steps", { ...base, name: "a", laneStep }, "22023"],
     [
@@ -128,6 +206,32 @@ test("host aggregate registration errors", () => {
       code,
       what,
     );
+  }
+
+  // The extras that register: name(*) with an initial state, a non-strict aggregate without one
+  // (its state starts NULL), a polymorphic one and a moving one.
+  for (const a of [
+    { ...base, name: "star", args: [], initial: intValue(0n) },
+    { ...base, name: "loose", args: ["i32"], strict: false },
+    {
+      ...base,
+      name: "poly",
+      args: ["anycompatible"],
+      state: "anycompatiblearray",
+      result: "anycompatiblearray",
+      strict: false,
+    },
+    {
+      ...base,
+      name: "mov",
+      movingState: "i64",
+      movingStep: step,
+      movingInverse: step,
+      keepsInputs: true,
+      volatility: "stable" as const,
+    },
+  ] as HostAggregateSpec[]) {
+    new EnvironmentBuilder().registerAggregate(a);
   }
 
   // A built-in plain aggregate's name is overloadable.

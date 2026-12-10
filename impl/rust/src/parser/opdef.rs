@@ -263,8 +263,8 @@ impl Parser {
         Ok(d)
     }
 
-    /// `CREATE AGGREGATE`. OR REPLACE, the old syntax (BASETYPE), `*`, an ordered-set argument list
-    /// and VARIADIC are 0A000.
+    /// `CREATE AGGREGATE`. OR REPLACE, the old syntax (BASETYPE), an ordered-set argument list and
+    /// VARIADIC are 0A000; `(*)` declares an aggregate over no arguments.
     pub(super) fn parse_create_aggregate(&mut self) -> Result<CreateAggregate> {
         let unsupported = |msg: String| EngineError::new(SqlState::FeatureNotSupported, msg);
         self.bump(); // CREATE
@@ -278,10 +278,17 @@ impl Parser {
         let mut ca = CreateAggregate {
             name,
             args: Vec::new(),
+            star: false,
             sfunc: String::new(),
             stype: None,
             finalfunc: String::new(),
             initcond: None,
+            msfunc: String::new(),
+            minvfunc: String::new(),
+            mstype: None,
+            mfinalfunc: String::new(),
+            minitcond: None,
+            combinefunc: String::new(),
         };
         self.expect(&Token::LParen)?;
         // The old syntax lists attributes where the arguments go: CREATE AGGREGATE name (BASETYPE =
@@ -292,9 +299,8 @@ impl Parser {
             ));
         }
         if matches!(self.peek(), Token::Star) {
-            return Err(unsupported(
-                "an aggregate over * is not supported".to_string(),
-            ));
+            self.bump();
+            ca.star = true;
         }
         // An ordered-set aggregate's argument list has ORDER BY at its own depth (a type's own
         // parentheses do not count); refuse it before parsing parameters, which would read ORDER
@@ -314,7 +320,7 @@ impl Parser {
             }
             i += 1;
         }
-        if !matches!(self.peek(), Token::RParen) {
+        if !matches!(self.peek(), Token::RParen) && !ca.star {
             loop {
                 let d = self.parse_func_param(false)?;
                 if d.variadic {
@@ -346,13 +352,31 @@ impl Parser {
                     expect_attr_value(&name, has)?;
                     ca.finalfunc = self.expect_identifier()?;
                 }
-                "initcond" | "initcond1" => {
+                "initcond" | "initcond1" | "minitcond" => {
                     expect_attr_value(&name, has)?;
-                    ca.initcond = Some(self.parse_def_text_value()?);
+                    let text = self.parse_def_text_value()?;
+                    if name == "minitcond" {
+                        ca.minitcond = Some(text);
+                    } else {
+                        ca.initcond = Some(text);
+                    }
                 }
-                "combinefunc" | "serialfunc" | "deserialfunc" | "msfunc" | "minvfunc"
-                | "mstype" | "msspace" | "mfinalfunc" | "mfinalfunc_extra"
-                | "mfinalfunc_modify" | "minitcond" | "sortop" | "parallel" | "hypothetical"
+                "msfunc" | "minvfunc" | "mfinalfunc" | "combinefunc" => {
+                    expect_attr_value(&name, has)?;
+                    let f = self.expect_identifier()?;
+                    match name.as_str() {
+                        "msfunc" => ca.msfunc = f,
+                        "minvfunc" => ca.minvfunc = f,
+                        "mfinalfunc" => ca.mfinalfunc = f,
+                        _ => ca.combinefunc = f,
+                    }
+                }
+                "mstype" => {
+                    expect_attr_value(&name, has)?;
+                    ca.mstype = Some(self.parse_def_type_name()?);
+                }
+                "serialfunc" | "deserialfunc" | "msspace" | "mfinalfunc_extra"
+                | "mfinalfunc_modify" | "sortop" | "parallel" | "hypothetical"
                 | "finalfunc_extra" | "finalfunc_modify" | "sspace" | "basetype" => {
                     return Err(unsupported(format!(
                         "CREATE AGGREGATE ... {} is not supported",
@@ -415,10 +439,19 @@ impl Parser {
                 return Err(near(&self.peek().clone()));
             }
             if matches!(self.peek_at(1), Token::Star) {
-                return Err(EngineError::new(
-                    SqlState::FeatureNotSupported,
-                    "an aggregate over * is not supported",
-                ));
+                // name(*): the aggregate of no arguments.
+                self.bump();
+                self.bump();
+                self.expect(&Token::RParen)?;
+                d.aggs.push(FuncRef {
+                    name,
+                    args: Some(Vec::new()),
+                });
+                if !matches!(self.peek(), Token::Comma) {
+                    break;
+                }
+                self.bump();
+                continue;
             }
             let args = self.parse_func_params(false)?;
             d.aggs.push(FuncRef {

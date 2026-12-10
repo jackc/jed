@@ -99,10 +99,43 @@ pub(crate) fn resolve_builtin_binary(
     }
 }
 
-/// Resolve an arithmetic operator `+ - * / %`. Its own never-inlined frame: it is on the recursive path of an operator chain
-/// (spec/design/cost.md §7.1).
+/// Resolve an arithmetic operator `+ - * / %`. Its own never-inlined frame, with no locals: it is on
+/// the recursive path of an operator chain (spec/design/cost.md §7.1), so the common shape — no
+/// jsonb `-` peek, no `+` string literal — resolves in [`resolve_arith_plain`]'s small frame and only
+/// the others in [`resolve_arith_peeked`]'s larger one.
 #[inline(never)]
 fn resolve_arith(
+    scope: &Scope,
+    op: BinaryOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let is_str = |e: &Expr| matches!(e, Expr::Literal(Literal::Text(_), _));
+    if matches!(op, BinaryOp::Sub) || (matches!(op, BinaryOp::Add) && is_str(lhs) != is_str(rhs)) {
+        return resolve_arith_peeked(scope, op, lhs, rhs, agg, params);
+    }
+    resolve_arith_plain(scope, op, lhs, rhs, agg, params)
+}
+
+/// [`resolve_arith`] over an operand pair that needs no peek.
+#[inline(never)]
+fn resolve_arith_plain(
+    scope: &Scope,
+    op: BinaryOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let pair = resolve_operand_pair(scope, lhs, rhs, agg, params)?;
+    arith_node(op, pair, params)
+}
+
+/// [`resolve_arith`] for jsonb `-` and a `+` string literal, which peek an operand first.
+#[inline(never)]
+fn resolve_arith_peeked(
     scope: &Scope,
     op: BinaryOp,
     lhs: &Expr,
@@ -168,163 +201,43 @@ fn resolve_arith(
         (None, Some(l)) => resolve_operand_pair_with_lhs(scope, l, rhs, agg, params)?,
         (None, None) => resolve_operand_pair(scope, lhs, rhs, agg, params)?,
     };
-    // The rest of the arm runs in its own frame, off the recursive path (cost.md §7.1).
-    outline(|| {
-        // Range set operators (RF4, spec/design/range-functions.md §4): `+` union, `-`
-        // difference, `*` intersection over two ranges. A range operand in any of these three is
-        // the set-op axis — both operands must be ranges of a common element type, else 42883
-        // (matching PG's "operator does not exist"); the numeric/temporal arithmetic below never
-        // sees a range. `/` and `%` have no range meaning and fall straight through.
-        if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
-            && (matches!(lt, ResolvedType::Range(_)) || matches!(rt, ResolvedType::Range(_)))
-        {
-            return resolve_range_set_op(op, rl, lt, rr, rt);
-        }
-        // Date arithmetic (spec/design/date.md §6): date ± int → date, date − date → i32
-        // (days between), date ± interval → timestamp. Checked BEFORE the interval/timestamp
-        // rules below: a `date ± interval` pair has an interval operand, which would otherwise
-        // make `temporal_arith_result` report a 42804 (date is not one of its temporal types).
-        // Any other arithmetic combination involving a date is a 42804 from `date_arith_result`.
-        // Time arithmetic (spec/design/time.md §6): time − time → interval, time ± interval /
-        // interval + time → time, date + time / time + date → timestamp. Checked before the date
-        // rule (a `date + time` pair has a date operand). Any other combination is a 42804.
-        if matches!(lt, ResolvedType::Time) || matches!(rt, ResolvedType::Time) {
-            let result = time_arith_result(op, &lt, &rt)?;
-            let aop = if matches!(op, BinaryOp::Add) {
-                ArithOp::Add
-            } else {
-                ArithOp::Sub
-            };
-            return Ok((
-                RExpr::Arith {
-                    op: aop,
-                    lhs: Box::new(rl),
-                    rhs: Box::new(rr),
-                    result,
-                    kreg: None,
-                },
-                resolved_type_of(result),
-            ));
-        }
-        if matches!(lt, ResolvedType::Date) || matches!(rt, ResolvedType::Date) {
-            let result = date_arith_result(op, &lt, &rt)?;
-            let aop = if matches!(op, BinaryOp::Add) {
-                ArithOp::Add
-            } else {
-                ArithOp::Sub
-            };
-            return Ok((
-                RExpr::Arith {
-                    op: aop,
-                    lhs: Box::new(rl),
-                    rhs: Box::new(rr),
-                    result,
-                    kreg: None,
-                },
-                resolved_type_of(result),
-            ));
-        }
-        // interval ×÷ number → interval (the exact cascade; spec/design/interval.md §5).
-        // interval * number, number * interval (commute), interval / number. Checked before
-        // the ±-only temporal rule below.
-        if let Some(res) = interval_scale_result(op, &lt, &rt) {
-            let result = res?;
-            let aop = if matches!(op, BinaryOp::Mul) {
-                ArithOp::Mul
-            } else {
-                ArithOp::Div
-            };
-            return Ok((
-                RExpr::Arith {
-                    op: aop,
-                    lhs: Box::new(rl),
-                    rhs: Box::new(rr),
-                    result,
-                    kreg: None,
-                },
-                resolved_type_of(result),
-            ));
-        }
-        // Temporal arithmetic (spec/design/interval.md §5): interval ± interval, timestamp[tz]
-        // ± interval, interval + timestamp[tz], and timestamp[tz] − timestamp[tz] → interval.
-        // The eval dispatches on the value kinds; here we settle the result type. A temporal
-        // operand in any other combination is a 42804.
-        if let Some(res) = temporal_arith_result(op, &lt, &rt) {
-            let result = res?;
-            // timestamptz ± interval shifts in the session zone (interval.md §5), so it depends
-            // on the session zone — nonimmutable (42P17 in an index expression) — unless the
-            // interval is a constant pure time-of-day span (index-dependencies.md).
-            if matches!(result, ScalarType::Timestamptz) && !zoneless_interval_shift(&rl, &rr) {
-                params.nonimmutable = true;
-            }
-            let aop = if matches!(op, BinaryOp::Add) {
-                ArithOp::Add
-            } else {
-                ArithOp::Sub
-            };
-            return Ok((
-                RExpr::Arith {
-                    op: aop,
-                    lhs: Box::new(rl),
-                    rhs: Box::new(rr),
-                    result,
-                    kreg: None,
-                },
-                resolved_type_of(result),
-            ));
-        }
-        // Float arithmetic (spec/design/float.md §5): float ⊕ float → float, mixed widths
-        // PROMOTE to f64 first (the implicit f32 → f64 cast). A float paired with
-        // any non-float family is a 42804 (the strict island), reported by require_numeric
-        // below since one side is Float. A pure float pair (or float × NULL) is handled here.
-        if matches!(lt, ResolvedType::Float(_)) || matches!(rt, ResolvedType::Float(_)) {
-            match promote_float_arith(rl, lt, rr, rt) {
-                Some((rl, rr, result)) => {
-                    let aop = match op {
-                        BinaryOp::Add => ArithOp::Add,
-                        BinaryOp::Sub => ArithOp::Sub,
-                        BinaryOp::Mul => ArithOp::Mul,
-                        BinaryOp::Div => ArithOp::Div,
-                        BinaryOp::Mod => ArithOp::Mod,
-                        _ => unreachable!(),
-                    };
-                    return Ok((
-                        RExpr::Arith {
-                            op: aop,
-                            lhs: Box::new(rl),
-                            rhs: Box::new(rr),
-                            result,
-                            kreg: None,
-                        },
-                        ResolvedType::Float(result),
-                    ));
-                }
-                // A float paired with a non-float, non-NULL family — the strict island
-                // (int/decimal × float is 42804, spec/design/float.md §6).
-                None => {
-                    return Err(type_error(
-                        "arithmetic operators require operands of the same family",
-                    ));
-                }
-            }
-        }
-        require_numeric_operand(&lt)?;
-        require_numeric_operand(&rt)?;
-        let aop = match op {
-            BinaryOp::Add => ArithOp::Add,
-            BinaryOp::Sub => ArithOp::Sub,
-            BinaryOp::Mul => ArithOp::Mul,
-            BinaryOp::Div => ArithOp::Div,
-            BinaryOp::Mod => ArithOp::Mod,
-            _ => unreachable!(),
-        };
-        let (result, rty) = if lt == ResolvedType::Decimal || rt == ResolvedType::Decimal {
-            (ScalarType::Decimal, ResolvedType::Decimal)
+    arith_node(op, (rl, lt, rr, rt), params)
+}
+
+/// The arithmetic node over a resolved operand pair, in its own frame, off the recursive path
+/// (cost.md §7.1).
+#[inline(never)]
+fn arith_node(
+    op: BinaryOp,
+    (rl, lt, rr, rt): (RExpr, ResolvedType, RExpr, ResolvedType),
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    // Range set operators (RF4, spec/design/range-functions.md §4): `+` union, `-`
+    // difference, `*` intersection over two ranges. A range operand in any of these three is
+    // the set-op axis — both operands must be ranges of a common element type, else 42883
+    // (matching PG's "operator does not exist"); the numeric/temporal arithmetic below never
+    // sees a range. `/` and `%` have no range meaning and fall straight through.
+    if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+        && (matches!(lt, ResolvedType::Range(_)) || matches!(rt, ResolvedType::Range(_)))
+    {
+        return resolve_range_set_op(op, rl, lt, rr, rt);
+    }
+    // Date arithmetic (spec/design/date.md §6): date ± int → date, date − date → i32
+    // (days between), date ± interval → timestamp. Checked BEFORE the interval/timestamp
+    // rules below: a `date ± interval` pair has an interval operand, which would otherwise
+    // make `temporal_arith_result` report a 42804 (date is not one of its temporal types).
+    // Any other arithmetic combination involving a date is a 42804 from `date_arith_result`.
+    // Time arithmetic (spec/design/time.md §6): time − time → interval, time ± interval /
+    // interval + time → time, date + time / time + date → timestamp. Checked before the date
+    // rule (a `date + time` pair has a date operand). Any other combination is a 42804.
+    if matches!(lt, ResolvedType::Time) || matches!(rt, ResolvedType::Time) {
+        let result = time_arith_result(op, &lt, &rt)?;
+        let aop = if matches!(op, BinaryOp::Add) {
+            ArithOp::Add
         } else {
-            let p = promote(&lt, &rt);
-            (p, ResolvedType::Int(p))
+            ArithOp::Sub
         };
-        Ok((
+        return Ok((
             RExpr::Arith {
                 op: aop,
                 lhs: Box::new(rl),
@@ -332,9 +245,137 @@ fn resolve_arith(
                 result,
                 kreg: None,
             },
-            rty,
-        ))
-    })
+            resolved_type_of(result),
+        ));
+    }
+    if matches!(lt, ResolvedType::Date) || matches!(rt, ResolvedType::Date) {
+        let result = date_arith_result(op, &lt, &rt)?;
+        let aop = if matches!(op, BinaryOp::Add) {
+            ArithOp::Add
+        } else {
+            ArithOp::Sub
+        };
+        return Ok((
+            RExpr::Arith {
+                op: aop,
+                lhs: Box::new(rl),
+                rhs: Box::new(rr),
+                result,
+                kreg: None,
+            },
+            resolved_type_of(result),
+        ));
+    }
+    // interval ×÷ number → interval (the exact cascade; spec/design/interval.md §5).
+    // interval * number, number * interval (commute), interval / number. Checked before
+    // the ±-only temporal rule below.
+    if let Some(res) = interval_scale_result(op, &lt, &rt) {
+        let result = res?;
+        let aop = if matches!(op, BinaryOp::Mul) {
+            ArithOp::Mul
+        } else {
+            ArithOp::Div
+        };
+        return Ok((
+            RExpr::Arith {
+                op: aop,
+                lhs: Box::new(rl),
+                rhs: Box::new(rr),
+                result,
+                kreg: None,
+            },
+            resolved_type_of(result),
+        ));
+    }
+    // Temporal arithmetic (spec/design/interval.md §5): interval ± interval, timestamp[tz]
+    // ± interval, interval + timestamp[tz], and timestamp[tz] − timestamp[tz] → interval.
+    // The eval dispatches on the value kinds; here we settle the result type. A temporal
+    // operand in any other combination is a 42804.
+    if let Some(res) = temporal_arith_result(op, &lt, &rt) {
+        let result = res?;
+        // timestamptz ± interval shifts in the session zone (interval.md §5), so it depends
+        // on the session zone — nonimmutable (42P17 in an index expression) — unless the
+        // interval is a constant pure time-of-day span (index-dependencies.md).
+        if matches!(result, ScalarType::Timestamptz) && !zoneless_interval_shift(&rl, &rr) {
+            params.nonimmutable = true;
+        }
+        let aop = if matches!(op, BinaryOp::Add) {
+            ArithOp::Add
+        } else {
+            ArithOp::Sub
+        };
+        return Ok((
+            RExpr::Arith {
+                op: aop,
+                lhs: Box::new(rl),
+                rhs: Box::new(rr),
+                result,
+                kreg: None,
+            },
+            resolved_type_of(result),
+        ));
+    }
+    // Float arithmetic (spec/design/float.md §5): float ⊕ float → float, mixed widths
+    // PROMOTE to f64 first (the implicit f32 → f64 cast). A float paired with
+    // any non-float family is a 42804 (the strict island), reported by require_numeric
+    // below since one side is Float. A pure float pair (or float × NULL) is handled here.
+    if matches!(lt, ResolvedType::Float(_)) || matches!(rt, ResolvedType::Float(_)) {
+        match promote_float_arith(rl, lt, rr, rt) {
+            Some((rl, rr, result)) => {
+                let aop = match op {
+                    BinaryOp::Add => ArithOp::Add,
+                    BinaryOp::Sub => ArithOp::Sub,
+                    BinaryOp::Mul => ArithOp::Mul,
+                    BinaryOp::Div => ArithOp::Div,
+                    BinaryOp::Mod => ArithOp::Mod,
+                    _ => unreachable!(),
+                };
+                return Ok((
+                    RExpr::Arith {
+                        op: aop,
+                        lhs: Box::new(rl),
+                        rhs: Box::new(rr),
+                        result,
+                        kreg: None,
+                    },
+                    ResolvedType::Float(result),
+                ));
+            }
+            // A float paired with a non-float, non-NULL family — the strict island
+            // (int/decimal × float is 42804, spec/design/float.md §6).
+            None => {
+                return Err(type_error(
+                    "arithmetic operators require operands of the same family",
+                ));
+            }
+        }
+    }
+    require_numeric_operand(&lt)?;
+    require_numeric_operand(&rt)?;
+    let aop = match op {
+        BinaryOp::Add => ArithOp::Add,
+        BinaryOp::Sub => ArithOp::Sub,
+        BinaryOp::Mul => ArithOp::Mul,
+        BinaryOp::Div => ArithOp::Div,
+        BinaryOp::Mod => ArithOp::Mod,
+        _ => unreachable!(),
+    };
+    let (result, rty) = if lt == ResolvedType::Decimal || rt == ResolvedType::Decimal {
+        (ScalarType::Decimal, ResolvedType::Decimal)
+    } else {
+        let p = promote(&lt, &rt);
+        (p, ResolvedType::Int(p))
+    };
+    Ok((
+        RExpr::Arith {
+            op: aop,
+            lhs: Box::new(rl),
+            rhs: Box::new(rr),
+            result,
+            kreg: None,
+        },
+        rty,
+    ))
 }
 
 /// Resolve a comparison operator `= <> < > <= >=`. Its own never-inlined frame: it is on the recursive path of an operator chain

@@ -202,6 +202,122 @@ pub(crate) fn resolve_host_overloaded_call(
     Err(err)
 }
 
+/// `div(a, b)` past [`resolve_func_call_dispatch`]'s checks, in its own frame off the recursive path
+/// (cost.md §7.1).
+#[inline(never)]
+fn resolve_div(
+    scope: &Scope,
+    args: &[Expr],
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let (rl, lt, rr, rt) = resolve_operand_pair(scope, &args[0], &args[1], agg, params)?;
+    if !decimal_argument(&lt) || !decimal_argument(&rt) {
+        return Err(no_func_overload("div"));
+    }
+    Ok((
+        RExpr::ScalarFunc {
+            func: ScalarFunc::Div,
+            args: vec![rl, rr],
+            result: ScalarType::Decimal,
+            immutable: true,
+            volatile: false,
+            kreg: None,
+        },
+        resolved_type_of(ScalarType::Decimal),
+    ))
+}
+
+/// `gcd(a, b)` / `lcm(a, b)` past [`resolve_func_call_dispatch`]'s checks, in its own frame.
+#[inline(never)]
+fn resolve_gcd_lcm(
+    scope: &Scope,
+    lname: &str,
+    args: &[Expr],
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let (rl, rr, result) =
+        resolve_int_or_decimal_pair(scope, lname, &args[0], &args[1], agg, params)?;
+    let func = if lname == "gcd" {
+        ScalarFunc::Gcd
+    } else {
+        ScalarFunc::Lcm
+    };
+    Ok((
+        RExpr::ScalarFunc {
+            func,
+            args: vec![rl, rr],
+            result,
+            immutable: true,
+            volatile: false,
+            kreg: None,
+        },
+        resolved_type_of(result),
+    ))
+}
+
+/// `width_bucket(op, low, high, count)` past [`resolve_func_call_dispatch`]'s checks, in its own
+/// frame.
+#[inline(never)]
+fn resolve_width_bucket(
+    scope: &Scope,
+    args: &[Expr],
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let mut rargs = Vec::with_capacity(4);
+    let mut tys = Vec::with_capacity(4);
+    for a in args {
+        let (r, t) = resolve(scope, a, None, agg, params)?;
+        rargs.push(r);
+        tys.push(t);
+    }
+    // count (4th) is integer (a NULL adapts and propagates).
+    if !matches!(tys[3], ResolvedType::Int(_) | ResolvedType::Null) {
+        return Err(no_func_overload("width_bucket"));
+    }
+    // The value trio is EITHER all float (+NULL) → the float kernel, OR all integer/decimal
+    // (+NULL) → the numeric kernel; a float mixed with a decimal/integer VALUE is 42883, while a
+    // numeric literal beside a float operand adapts to f64 (functions.md §9.2).
+    let any_float = tys[..3].iter().any(|t| matches!(t, ResolvedType::Float(_)));
+    for i in 0..3 {
+        if any_float {
+            if matches!(tys[i], ResolvedType::Float(_) | ResolvedType::Null) {
+                continue;
+            }
+            let Some((_, target)) =
+                cheapest_coercion(&arg_source(&args[i], &tys[i]), |to| to.is_float())
+            else {
+                continue;
+            };
+            let (r, t) = resolve(scope, &args[i], Some(target), agg, params)?;
+            rargs[i] = r;
+            tys[i] = t;
+        } else if !decimal_argument(&tys[i]) {
+            return Err(no_func_overload("width_bucket"));
+        }
+    }
+    if any_float
+        && !tys[..3]
+            .iter()
+            .all(|t| matches!(t, ResolvedType::Float(_) | ResolvedType::Null))
+    {
+        return Err(no_func_overload("width_bucket"));
+    }
+    Ok((
+        RExpr::ScalarFunc {
+            func: ScalarFunc::WidthBucket,
+            args: rargs,
+            result: ScalarType::Int32,
+            immutable: true,
+            volatile: false,
+            kreg: None,
+        },
+        resolved_type_of(ScalarType::Int32),
+    ))
+}
+
 /// [`resolve_func_call`] past its aggregate-only modifier checks and the host slot conversion: the
 /// per-name dispatch to the dedicated resolvers (and the aggregates), then the generic scalar path.
 /// With `generic` set, a call no dedicated resolver owns is not resolved: `generic` is set to `true`
@@ -495,21 +611,7 @@ fn resolve_func_call_dispatch(
                 "* is only valid as the argument of COUNT",
             ));
         }
-        let (rl, lt, rr, rt) = resolve_operand_pair(scope, &args[0], &args[1], agg, params)?;
-        if !decimal_argument(&lt) || !decimal_argument(&rt) {
-            return Err(no_func_overload("div"));
-        }
-        return Ok((
-            RExpr::ScalarFunc {
-                func: ScalarFunc::Div,
-                args: vec![rl, rr],
-                result: ScalarType::Decimal,
-                immutable: true,
-                volatile: false,
-                kreg: None,
-            },
-            resolved_type_of(ScalarType::Decimal),
-        ));
+        return resolve_div(scope, args, agg, params);
     }
     // `gcd(a, b)` / `lcm(a, b)` — resolver-routed for the same integer-promotion the arithmetic
     // operators do (a function row's "promoted" result would take only the first operand's width).
@@ -522,24 +624,7 @@ fn resolve_func_call_dispatch(
                 "* is only valid as the argument of COUNT",
             ));
         }
-        let (rl, rr, result) =
-            resolve_int_or_decimal_pair(scope, &lname, &args[0], &args[1], agg, params)?;
-        let func = if lname == "gcd" {
-            ScalarFunc::Gcd
-        } else {
-            ScalarFunc::Lcm
-        };
-        return Ok((
-            RExpr::ScalarFunc {
-                func,
-                args: vec![rl, rr],
-                result,
-                immutable: true,
-                volatile: false,
-                kreg: None,
-            },
-            resolved_type_of(result),
-        ));
+        return resolve_gcd_lcm(scope, &lname, args, agg, params);
     }
     // `width_bucket(op, low, high, count)` — resolver-routed so the three value operands reconcile
     // across the integer/decimal families PG's implicit casts span (all-integer or mixed
@@ -553,56 +638,7 @@ fn resolve_func_call_dispatch(
                 "* is only valid as the argument of COUNT",
             ));
         }
-        let mut rargs = Vec::with_capacity(4);
-        let mut tys = Vec::with_capacity(4);
-        for a in args {
-            let (r, t) = resolve(scope, a, None, agg, params)?;
-            rargs.push(r);
-            tys.push(t);
-        }
-        // count (4th) is integer (a NULL adapts and propagates).
-        if !matches!(tys[3], ResolvedType::Int(_) | ResolvedType::Null) {
-            return Err(no_func_overload("width_bucket"));
-        }
-        // The value trio is EITHER all float (+NULL) → the float kernel, OR all integer/decimal
-        // (+NULL) → the numeric kernel; a float mixed with a decimal/integer VALUE is 42883, while a
-        // numeric literal beside a float operand adapts to f64 (functions.md §9.2).
-        let any_float = tys[..3].iter().any(|t| matches!(t, ResolvedType::Float(_)));
-        for i in 0..3 {
-            if any_float {
-                if matches!(tys[i], ResolvedType::Float(_) | ResolvedType::Null) {
-                    continue;
-                }
-                let Some((_, target)) =
-                    cheapest_coercion(&arg_source(&args[i], &tys[i]), |to| to.is_float())
-                else {
-                    continue;
-                };
-                let (r, t) = resolve(scope, &args[i], Some(target), agg, params)?;
-                rargs[i] = r;
-                tys[i] = t;
-            } else if !decimal_argument(&tys[i]) {
-                return Err(no_func_overload("width_bucket"));
-            }
-        }
-        if any_float
-            && !tys[..3]
-                .iter()
-                .all(|t| matches!(t, ResolvedType::Float(_) | ResolvedType::Null))
-        {
-            return Err(no_func_overload("width_bucket"));
-        }
-        return Ok((
-            RExpr::ScalarFunc {
-                func: ScalarFunc::WidthBucket,
-                args: rargs,
-                result: ScalarType::Int32,
-                immutable: true,
-                volatile: false,
-                kreg: None,
-            },
-            resolved_type_of(ScalarType::Int32),
-        ));
+        return resolve_width_bucket(scope, args, agg, params);
     }
     // `width_bucket(operand, thresholds)` — the array-threshold variant (array-functions.md §14):
     // a binary search over a sorted thresholds array, its operand paired with the array's element
@@ -1247,6 +1283,19 @@ pub(crate) fn resolve_scalar_func(
     {
         scope.catalog.trace_sequence(text)?;
     }
+    let (rargs, tys) = resolve_args_unhinted(scope, args, agg, params)?;
+    resolve_scalar_func_over(scope, name, args, rargs, tys, agg, params)
+}
+
+/// Resolve each argument with no hint ([`resolve_arg`]), in a small frame: it is on the recursive
+/// path of nested function calls (cost.md §7.1).
+#[inline(never)]
+fn resolve_args_unhinted(
+    scope: &Scope,
+    args: &[Expr],
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(Vec<RExpr>, Vec<ResolvedType>)> {
     let mut rargs = Vec::with_capacity(args.len());
     let mut tys = Vec::with_capacity(args.len());
     for a in args {
@@ -1254,6 +1303,20 @@ pub(crate) fn resolve_scalar_func(
         rargs.push(r);
         tys.push(t);
     }
+    Ok((rargs, tys))
+}
+
+/// [`resolve_scalar_func`] over its resolved arguments: the overload and the node.
+#[inline(never)]
+fn resolve_scalar_func_over(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    mut rargs: Vec<RExpr>,
+    tys: Vec<ResolvedType>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
     // Pick the overload by argument families, its result type by the catalog `result` code, and
     // its kernel id by name (extensibility.md §5) — replacing the old hand-written (name,
     // arg-types) result match + name→variant match. abs's "promoted" gives the operand's own type
@@ -4314,7 +4377,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             op: Some(_),
             ..
         } if args.len() == 2 => binary(&args[0], name, &args[1]),
-        // A database's prefix operator (executor/opdef.rs) renders prefix, as unary minus does.
+        // A prefix operator (a host's or a database's) renders prefix, as unary minus does.
         RExpr::HostFunc {
             name,
             args,
@@ -6258,7 +6321,19 @@ fn resolve_first_node(
             operand,
             ..
         } => outline(|| {
+            let m = has_prefix_minus(scope).then(|| mark_probe(agg, params));
             let first = resolve_first(scope, operand, agg, params)?;
+            if let Some(m) = m.filter(|_| neg_result(&first.ty).is_err()) {
+                // A host prefix operator of `-` may serve the operand: resolved whole, as a
+                // converted host operand is.
+                rewind_probe(agg, params, &m);
+                let (node, ty) = resolve_node(scope, e, None, agg, params)?;
+                return Ok(FirstPass {
+                    node,
+                    ty,
+                    shape: Shape::Opaque,
+                });
+            }
             // A host operand converted through its implicit cast (neg_host_node) is resolved whole
             // again by a second pass, not re-wrapped.
             let host = super::host_unify::is_host_registered(&first.ty);
@@ -6504,6 +6579,439 @@ fn collate_node(
     Ok((rinner, ty))
 }
 
+/// A cast to an array type `…::T[]` (spec/design/array.md §7), from the cast arm of [`resolve_node`], in its own frame off the recursive path of
+/// a scalar cast chain (cost.md §7.1).
+#[inline(never)]
+fn resolve_array_cast_target(
+    scope: &Scope,
+    inner: &Expr,
+    type_mod: &Option<TypeMod>,
+    base: &str,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let (elem_col, elem_rt, elem_ty): (ColType, ResolvedType, Type) =
+        match ScalarType::from_name(base) {
+            Some(s) => (
+                ColType::of_scalar(s),
+                resolved_type_of(s),
+                Type::of_scalar(s),
+            ),
+            None => match scope.catalog.read_snap().user_type(base) {
+                Some(cty) => {
+                    scope.catalog.trace_type(base);
+                    let col = scope.catalog.read_snap().resolve_col_type(&cty);
+                    let rt = resolved_type_of_col(&cty, scope.catalog);
+                    (col, rt, cty)
+                }
+                None => {
+                    return Err(EngineError::new(
+                        SqlState::UndefinedObject,
+                        format!("type does not exist: {base}"),
+                    ));
+                }
+            },
+        };
+    // The target's element typmod (`…::numeric(5,2)[]`, array.md §13), applied to
+    // every element of the converted value under the explicit-cast rule.
+    let etm = array_element_typmod(&elem_ty, type_mod)?;
+    let typmod = (etm != Typmod::NONE).then(|| Box::new(etm));
+    if let Expr::Literal(Literal::Text(s), pos) = inner {
+        let val = fold_in_session_zone(scope, params, |iz| {
+            cast_array_typmod(coerce_string_to_array(s, &elem_col, iz)?, etm)
+        })
+        .map_err(|e| e.with_position(pos.0))?;
+        return Ok((value_to_rexpr(&val), ResolvedType::Array(Box::new(elem_rt))));
+    }
+    if let Expr::Literal(Literal::Null, _) = inner {
+        return Ok((RExpr::ConstNull, ResolvedType::Array(Box::new(elem_rt))));
+    }
+    // A bind parameter cast to an array type takes that type (api.md §5), and a
+    // typmod'd target coerces its elements.
+    if let Expr::Param(n1, _) = inner {
+        let (node, rt) = resolve_param_node(
+            scope,
+            *n1,
+            Some(ColType::Array(Box::new(elem_col.clone()))),
+            ResolvedType::Array(Box::new(elem_rt)),
+            params,
+        )?;
+        if typmod.is_none() {
+            return Ok((node, rt));
+        }
+        return Ok((
+            RExpr::ArrayCast {
+                inner: Box::new(node),
+                to_elem: Some(elem_col),
+                typmod,
+                host: None,
+                unify: false,
+            },
+            rt,
+        ));
+    }
+    // A runtime (non-literal) operand: the two follow-on array-producing casts
+    // (spec/design/array.md §7). A `text` expression coerces per row via `array_in`
+    // (runtime text→T[]); an array of the SAME element type is the identity (no node);
+    // an array of a DIFFERENT element type is an element-wise array→array cast (each
+    // element through the scalar cast, when the element pair is castable); a non-literal
+    // NULL adapts. Any other source is a 42804 datatype mismatch.
+    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+    let result_rt = ResolvedType::Array(Box::new(elem_rt.clone()));
+    return match ity {
+        ResolvedType::Null => Ok((rinner, result_rt)),
+        ResolvedType::Text => Ok((
+            RExpr::ArrayCast {
+                inner: Box::new(rinner),
+                to_elem: Some(elem_col),
+                typmod,
+                host: None,
+                unify: false,
+            },
+            result_rt,
+        )),
+        // The identity cast — same element type — is no node, unless the target
+        // has a typmod to apply to each element.
+        ResolvedType::Array(ref src_elem) if **src_elem == elem_rt => {
+            if typmod.is_none() {
+                return Ok((rinner, result_rt));
+            }
+            Ok((
+                RExpr::ArrayCast {
+                    inner: Box::new(rinner),
+                    to_elem: Some(elem_col),
+                    typmod,
+                    host: None,
+                    unify: false,
+                },
+                result_rt,
+            ))
+        }
+        // A host element on either side: the I/O casts and registered casts one
+        // level down (host-types.md §5). A bytea element keeps the scalar
+        // element casts (layout-classes.md §13.7).
+        ResolvedType::Array(ref src_elem)
+            if (matches!(**src_elem, ResolvedType::Host(_)) && !src_elem.is_bytea())
+                || matches!(elem_col, ColType::Host(ref h) if !h.entry.is_bytea()) =>
+        {
+            let node = resolve_host_array_cast(
+                scope, src_elem, &elem_col, &elem_rt, rinner, typmod, params,
+            )?;
+            Ok((node, result_rt))
+        }
+        // Element-wise text[] → enum[] (`enum_in` per element) and enum[] → text[]
+        // (the label per element) — the enum casts one level down (enum.md §2); stable.
+        // Any other pair with an enum element is 42846.
+        ResolvedType::Array(ref src_elem)
+            if matches!(**src_elem, ResolvedType::Enum(_))
+                || matches!(elem_col, ColType::Enum(_)) =>
+        {
+            let ok = matches!(
+                (&**src_elem, &elem_col),
+                (ResolvedType::Text, ColType::Enum(_))
+                    | (ResolvedType::Enum(_), ColType::Scalar(ScalarType::Text))
+            );
+            if !ok {
+                return Err(enum_cast_error(&ity, &format!("{base}[]")));
+            }
+            params.nonimmutable = true;
+            Ok((
+                RExpr::ArrayCast {
+                    inner: Box::new(rinner),
+                    to_elem: Some(elem_col),
+                    typmod,
+                    host: None,
+                    unify: false,
+                },
+                result_rt,
+            ))
+        }
+        ResolvedType::Array(ref src_elem) => {
+            // The element pair's entry in the cast registry (layout-classes.md
+            // §13.9): a preloaded one casts each element by the scalar element
+            // cast (the pairs scalar_pair_castable admits), a registered one by
+            // its function.
+            let entry = match (resolved_to_scalar(src_elem), &elem_col) {
+                (Some(src_s), ColType::Scalar(tgt_s)) => host_registry(scope)
+                    .hosts
+                    .lookup_cast(&SigType::Scalar(src_s), &SigType::Scalar(*tgt_s)),
+                _ => None,
+            };
+            if let Some(e) = entry
+                && let Some(hc) = e.host
+            {
+                // As resolve_host_array_cast's element call, which a lane
+                // attempt treats as it does the scalar cast.
+                note_host_call(params, host_registry(scope), hc.func);
+                return Ok((
+                    RExpr::ArrayCast {
+                        inner: Box::new(rinner),
+                        to_elem: Some(elem_col),
+                        typmod,
+                        host: Some(HostElemCast::Call(hc.func)),
+                        unify: false,
+                    },
+                    result_rt,
+                ));
+            }
+            match (resolved_to_scalar(src_elem), &elem_col) {
+                (Some(src_s), ColType::Scalar(tgt_s))
+                    if entry.is_some() && scalar_pair_castable(src_s, *tgt_s) =>
+                {
+                    // timestamptz elements render in the session zone (STABLE).
+                    params.nonimmutable |= src_s.is_timestamptz() && tgt_s.is_text();
+                    Ok((
+                        RExpr::ArrayCast {
+                            inner: Box::new(rinner),
+                            to_elem: Some(elem_col),
+                            typmod,
+                            host: None,
+                            unify: false,
+                        },
+                        result_rt,
+                    ))
+                }
+                // A composite element on either side is the composite cast surface
+                // (0A000 — composite casts are deferred, composite.md §8/§12).
+                (None, _) | (_, ColType::Composite { .. }) => Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    "casting between composite-element arrays is not supported yet".to_string(),
+                )),
+                // Both elements are scalars but no cast exists between them — forbidden
+                // (42804, jed's strict-matrix convention; PG reports 42846).
+                _ => Err(type_error(format!(
+                    "cannot cast {} to {base}[]",
+                    ity.type_name()
+                ))),
+            }
+        }
+        _ => Err(type_error(format!(
+            "cannot cast {} to {base}[]",
+            ity.type_name()
+        ))),
+    };
+}
+
+/// A cast to a range type (spec/design/ranges.md §1/§5), from the cast arm of [`resolve_node`], in its own frame off the recursive path of
+/// a scalar cast chain (cost.md §7.1).
+#[inline(never)]
+fn resolve_range_cast_target(
+    scope: &Scope,
+    inner: &Expr,
+    type_mod: &Option<TypeMod>,
+    desc: &'static crate::ranges_gen::RangeDesc,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    if type_mod.is_some() {
+        return Err(EngineError::new(
+            SqlState::FeatureNotSupported,
+            "a type modifier on a range type is not supported".to_string(),
+        ));
+    }
+    let elem_rt = resolved_type_of(crate::range::element_scalar(desc));
+    if let Expr::Literal(Literal::Text(s), pos) = inner {
+        return fold_in_session_zone(scope, params, |iz| coerce_string_to_range_expr(s, desc, iz))
+            .map_err(|e| e.with_position(pos.0));
+    }
+    if let Expr::Literal(Literal::Null, _) = inner {
+        return Ok((RExpr::ConstNull, ResolvedType::Range(Box::new(elem_rt))));
+    }
+    // A bind parameter cast to a range type takes that type (api.md §5).
+    if let Expr::Param(n1, _) = inner {
+        let elem = ColType::Scalar(crate::range::element_scalar(desc));
+        return resolve_param_node(
+            scope,
+            *n1,
+            Some(ColType::Range(Box::new(elem))),
+            ResolvedType::Range(Box::new(elem_rt)),
+            params,
+        );
+    }
+    // A runtime operand: a range of the SAME element type is the identity (no node — the
+    // array branch's rule, so `ROW(int4range(1,3), 1)::rr` casts its field), and a
+    // non-literal NULL adapts; every other source stays the documented 0A000 narrowing.
+    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+    let result_rt = ResolvedType::Range(Box::new(elem_rt.clone()));
+    match ity {
+        ResolvedType::Null => return Ok((rinner, result_rt)),
+        ResolvedType::Range(ref src_elem) if **src_elem == elem_rt => {
+            return Ok((rinner, result_rt));
+        }
+        _ => {}
+    }
+    return Err(EngineError::new(
+        SqlState::FeatureNotSupported,
+        "casting to a range type is only supported from a string literal this slice".to_string(),
+    ));
+}
+
+/// A cast to an enum type (spec/design/enum.md §2), from the cast arm of [`resolve_node`], in its own frame off the recursive path of
+/// a scalar cast chain (cost.md §7.1).
+#[inline(never)]
+fn resolve_enum_cast_target(
+    scope: &Scope,
+    inner: &Expr,
+    type_mod: &Option<TypeMod>,
+    et: &std::sync::Arc<crate::catalog::EnumType>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let et = et.clone();
+    scope.catalog.trace_type(&et.name);
+    if type_mod.is_some() {
+        return Err(EngineError::new(
+            SqlState::FeatureNotSupported,
+            "a type modifier is not supported on an enum type",
+        ));
+    }
+    let target_rt = ResolvedType::Enum(et.clone());
+    match inner {
+        Expr::Literal(Literal::Text(s), pos) => {
+            let e = et.parse(s).map_err(|e| e.with_position(pos.0))?;
+            return Ok((RExpr::ConstEnum(e), target_rt));
+        }
+        Expr::Literal(Literal::Null, _) => {
+            return Ok((RExpr::ConstNull, target_rt));
+        }
+        Expr::Param(n1, _) => {
+            return resolve_param_node(
+                scope,
+                *n1,
+                Some(ColType::Enum(et.clone())),
+                target_rt,
+                params,
+            );
+        }
+        _ => {}
+    }
+    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+    return match &ity {
+        ResolvedType::Null => Ok((rinner, target_rt)),
+        ResolvedType::Enum(src) if src.name == et.name => Ok((rinner, ity)),
+        ResolvedType::Text => {
+            params.nonimmutable = true;
+            Ok((
+                RExpr::CompositeCast {
+                    inner: Box::new(rinner),
+                    to: Some(ColType::Enum(et.clone())),
+                    trap: TrapClass::May,
+                },
+                target_rt,
+            ))
+        }
+        _ => Err(enum_cast_error(&ity, &et.name)),
+    };
+}
+
+/// A cast to a composite type (spec/design/composite.md §8), from the cast arm of [`resolve_node`], in its own frame off the recursive path of
+/// a scalar cast chain (cost.md §7.1).
+#[inline(never)]
+fn resolve_composite_cast_target(
+    scope: &Scope,
+    inner: &Expr,
+    type_mod: &Option<TypeMod>,
+    ct: &CompositeType,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    scope.catalog.trace_type(&ct.name);
+    if type_mod.is_some() {
+        return Err(EngineError::new(
+            SqlState::FeatureNotSupported,
+            "a type modifier is not supported on a composite type",
+        ));
+    }
+    if let Expr::Literal(Literal::Text(s), pos) = inner {
+        return fold_in_session_zone(scope, params, |iz| {
+            coerce_string_to_composite(s, ct, scope.catalog, iz)
+        })
+        .map_err(|e| e.with_position(pos.0));
+    }
+    // An anonymous `ROW(…)` (or bare `(a, b, …)`) constructor casts structurally: each
+    // field is explicitly cast to its field type (composite.md §8, PostgreSQL's
+    // record → composite coercion under the explicit context).
+    if let Expr::Row(items, _) = inner {
+        return resolve_row_to_composite(scope, items, ct, RowCoercion::Explicit, agg, params);
+    }
+    let ct_name = ct.name.clone();
+    let cty = Type::Composite(crate::types::CompositeRef {
+        name: ct_name.clone(),
+    });
+    let target_rt = resolved_type_of_col(&cty, scope.catalog);
+    // A bind parameter cast to a composite type takes that type (api.md §5).
+    if let Expr::Param(n1, _) = inner {
+        let col = scope.catalog.read_snap().resolve_col_type(&cty);
+        return resolve_param_node(scope, *n1, Some(col), target_rt, params);
+    }
+    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+    return match &ity {
+        ResolvedType::Null => Ok((rinner, target_rt)),
+        // An identical named composite is the identity cast.
+        ResolvedType::Composite(c) if c.name.as_deref() == Some(ct_name.as_str()) => {
+            Ok((rinner, ity))
+        }
+        // A runtime text value parses through `record_in` per row (22P02 malformed, a
+        // field's own input error otherwise). A timestamptz field reads an offset-less
+        // string in the session zone, so the cast is then STABLE (42P17 in an index
+        // expression), like the array_in cast.
+        ResolvedType::Text => {
+            params.nonimmutable |= target_rt.contains_timestamptz();
+            Ok((
+                RExpr::CompositeCast {
+                    inner: Box::new(rinner),
+                    to: Some(scope.catalog.read_snap().resolve_col_type(&cty)),
+                    trap: TrapClass::May,
+                },
+                target_rt,
+            ))
+        }
+        // An anonymous record that is not a ROW constructor (a derived column, a
+        // subquery) has no field expressions to cast — PostgreSQL's "cannot cast type
+        // record to addr" (42846 there).
+        ResolvedType::Composite(c) if c.name.is_none() => Err(record_cast_error(&ct_name, "")),
+        _ => Err(EngineError::new(
+            SqlState::CannotCoerce,
+            format!("cannot cast type {} to {ct_name}", ity.type_name()),
+        )),
+    };
+}
+
+/// Whether a host or database prefix operator of `-` is registered.
+fn has_prefix_minus(scope: &Scope) -> bool {
+    host_registry(scope)
+        .hosts
+        .prefix_operators_for("-")
+        .next()
+        .is_some()
+}
+
+/// Resolve unary minus over `operand` when a prefix operator of `-` is registered: the built-in one;
+/// when it does not take the operand, the host prefix operators of `-` (builtin-registration.md §3.4
+/// item 2), after the built-in one, as a binary operator's are (extensibility.md §4.2.2 step 2);
+/// then a host operand's implicit cast ([`neg_host_node`]).
+#[inline(never)]
+fn neg_or_prefix_node(
+    scope: &Scope,
+    operand: &Expr,
+    ctx: Option<ScalarType>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let m = mark_probe(agg, params);
+    let (rop, ty) = resolve(scope, operand, ctx, agg, params)?;
+    if neg_result(&ty).is_ok() {
+        return neg_host_node(scope, params, (rop, ty));
+    }
+    rewind_probe(agg, params, &m);
+    if let Some(r) = resolve_host_prefix_operator(scope, "-", operand, agg, params)? {
+        return Ok(r);
+    }
+    rewind_probe(agg, params, &m);
+    let resolved = resolve(scope, operand, ctx, agg, params)?;
+    neg_host_node(scope, params, resolved)
+}
+
 /// Unary minus over its resolved operand, as [`neg_node`], except that an operand of a
 /// host-registered type converts through its implicit cast into unary minus's family
 /// (extensibility.md §4.2.2 step 3, host-types.md §5.2); the first error stands otherwise.
@@ -6560,6 +7068,12 @@ fn neg_result(ty: &ResolvedType) -> Result<ScalarType> {
             return Err(type_error("unary minus requires a numeric operand"));
         }
     })
+}
+
+/// Whether the built-in unary minus takes an operand of type `t` (a host prefix operator of `-` over
+/// such a type would never be reached, so registering one is 42723).
+pub(crate) fn neg_accepts(t: &ResolvedType) -> bool {
+    neg_result(t).is_ok()
 }
 
 /// Unary minus over its resolved operand: numeric (integer / decimal / float, keeping the width),
@@ -7444,317 +7958,24 @@ fn resolve_node(
                     // text→array, array→text, element-wise array→array) is a documented 0A000 narrowing.
                     // The element is a scalar or a previously-defined composite (array-of-composite, §12 AC1).
                     if let Some(base) = type_name.strip_suffix("[]") {
-                        let (elem_col, elem_rt, elem_ty): (ColType, ResolvedType, Type) =
-                            match ScalarType::from_name(base) {
-                                Some(s) => (
-                                    ColType::of_scalar(s),
-                                    resolved_type_of(s),
-                                    Type::of_scalar(s),
-                                ),
-                                None => match scope.catalog.read_snap().user_type(base) {
-                                    Some(cty) => {
-                                        scope.catalog.trace_type(base);
-                                        let col = scope.catalog.read_snap().resolve_col_type(&cty);
-                                        let rt = resolved_type_of_col(&cty, scope.catalog);
-                                        (col, rt, cty)
-                                    }
-                                    None => {
-                                        return Err(EngineError::new(
-                                            SqlState::UndefinedObject,
-                                            format!("type does not exist: {base}"),
-                                        ));
-                                    }
-                                },
-                            };
-                        // The target's element typmod (`…::numeric(5,2)[]`, array.md §13), applied to
-                        // every element of the converted value under the explicit-cast rule.
-                        let etm = array_element_typmod(&elem_ty, type_mod)?;
-                        let typmod = (etm != Typmod::NONE).then(|| Box::new(etm));
-                        if let Expr::Literal(Literal::Text(s), pos) = inner.as_ref() {
-                            let val = fold_in_session_zone(scope, params, |iz| {
-                                cast_array_typmod(coerce_string_to_array(s, &elem_col, iz)?, etm)
-                            })
-                            .map_err(|e| e.with_position(pos.0))?;
-                            return Ok((
-                                value_to_rexpr(&val),
-                                ResolvedType::Array(Box::new(elem_rt)),
-                            ));
-                        }
-                        if let Expr::Literal(Literal::Null, _) = inner.as_ref() {
-                            return Ok((RExpr::ConstNull, ResolvedType::Array(Box::new(elem_rt))));
-                        }
-                        // A bind parameter cast to an array type takes that type (api.md §5), and a
-                        // typmod'd target coerces its elements.
-                        if let Expr::Param(n1, _) = inner.as_ref() {
-                            let (node, rt) = resolve_param_node(
-                                scope,
-                                *n1,
-                                Some(ColType::Array(Box::new(elem_col.clone()))),
-                                ResolvedType::Array(Box::new(elem_rt)),
-                                params,
-                            )?;
-                            if typmod.is_none() {
-                                return Ok((node, rt));
-                            }
-                            return Ok((
-                                RExpr::ArrayCast {
-                                    inner: Box::new(node),
-                                    to_elem: Some(elem_col),
-                                    typmod,
-                                    host: None,
-                                    unify: false,
-                                },
-                                rt,
-                            ));
-                        }
-                        // A runtime (non-literal) operand: the two follow-on array-producing casts
-                        // (spec/design/array.md §7). A `text` expression coerces per row via `array_in`
-                        // (runtime text→T[]); an array of the SAME element type is the identity (no node);
-                        // an array of a DIFFERENT element type is an element-wise array→array cast (each
-                        // element through the scalar cast, when the element pair is castable); a non-literal
-                        // NULL adapts. Any other source is a 42804 datatype mismatch.
-                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                        let result_rt = ResolvedType::Array(Box::new(elem_rt.clone()));
-                        return match ity {
-                            ResolvedType::Null => Ok((rinner, result_rt)),
-                            ResolvedType::Text => Ok((
-                                RExpr::ArrayCast {
-                                    inner: Box::new(rinner),
-                                    to_elem: Some(elem_col),
-                                    typmod,
-                                    host: None,
-                                    unify: false,
-                                },
-                                result_rt,
-                            )),
-                            // The identity cast — same element type — is no node, unless the target
-                            // has a typmod to apply to each element.
-                            ResolvedType::Array(ref src_elem) if **src_elem == elem_rt => {
-                                if typmod.is_none() {
-                                    return Ok((rinner, result_rt));
-                                }
-                                Ok((
-                                    RExpr::ArrayCast {
-                                        inner: Box::new(rinner),
-                                        to_elem: Some(elem_col),
-                                        typmod,
-                                        host: None,
-                                        unify: false,
-                                    },
-                                    result_rt,
-                                ))
-                            }
-                            // A host element on either side: the I/O casts and registered casts one
-                            // level down (host-types.md §5). A bytea element keeps the scalar
-                            // element casts (layout-classes.md §13.7).
-                            ResolvedType::Array(ref src_elem)
-                                if (matches!(**src_elem, ResolvedType::Host(_))
-                                    && !src_elem.is_bytea())
-                                    || matches!(elem_col, ColType::Host(ref h) if !h.entry.is_bytea()) =>
-                            {
-                                let node = resolve_host_array_cast(
-                                    scope, src_elem, &elem_col, &elem_rt, rinner, typmod, params,
-                                )?;
-                                Ok((node, result_rt))
-                            }
-                            // Element-wise text[] → enum[] (`enum_in` per element) and enum[] → text[]
-                            // (the label per element) — the enum casts one level down (enum.md §2); stable.
-                            // Any other pair with an enum element is 42846.
-                            ResolvedType::Array(ref src_elem)
-                                if matches!(**src_elem, ResolvedType::Enum(_))
-                                    || matches!(elem_col, ColType::Enum(_)) =>
-                            {
-                                let ok = matches!(
-                                    (&**src_elem, &elem_col),
-                                    (ResolvedType::Text, ColType::Enum(_))
-                                        | (
-                                            ResolvedType::Enum(_),
-                                            ColType::Scalar(ScalarType::Text)
-                                        )
-                                );
-                                if !ok {
-                                    return Err(enum_cast_error(&ity, &format!("{base}[]")));
-                                }
-                                params.nonimmutable = true;
-                                Ok((
-                                    RExpr::ArrayCast {
-                                        inner: Box::new(rinner),
-                                        to_elem: Some(elem_col),
-                                        typmod,
-                                        host: None,
-                                        unify: false,
-                                    },
-                                    result_rt,
-                                ))
-                            }
-                            ResolvedType::Array(ref src_elem) => {
-                                // The element pair's entry in the cast registry (layout-classes.md
-                                // §13.9): a preloaded one casts each element by the scalar element
-                                // cast (the pairs scalar_pair_castable admits), a registered one by
-                                // its function.
-                                let entry = match (resolved_to_scalar(src_elem), &elem_col) {
-                                    (Some(src_s), ColType::Scalar(tgt_s)) => {
-                                        host_registry(scope).hosts.lookup_cast(
-                                            &SigType::Scalar(src_s),
-                                            &SigType::Scalar(*tgt_s),
-                                        )
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(e) = entry
-                                    && let Some(hc) = e.host
-                                {
-                                    // As resolve_host_array_cast's element call, which a lane
-                                    // attempt treats as it does the scalar cast.
-                                    note_host_call(params, host_registry(scope), hc.func);
-                                    return Ok((
-                                        RExpr::ArrayCast {
-                                            inner: Box::new(rinner),
-                                            to_elem: Some(elem_col),
-                                            typmod,
-                                            host: Some(HostElemCast::Call(hc.func)),
-                                            unify: false,
-                                        },
-                                        result_rt,
-                                    ));
-                                }
-                                match (resolved_to_scalar(src_elem), &elem_col) {
-                                (Some(src_s), ColType::Scalar(tgt_s))
-                                    if entry.is_some() && scalar_pair_castable(src_s, *tgt_s) =>
-                                {
-                                    // timestamptz elements render in the session zone (STABLE).
-                                    params.nonimmutable |= src_s.is_timestamptz() && tgt_s.is_text();
-                                    Ok((
-                                        RExpr::ArrayCast {
-                                            inner: Box::new(rinner),
-                                            to_elem: Some(elem_col),
-                                            typmod,
-                                            host: None,
-                                            unify: false,
-                                        },
-                                        result_rt,
-                                    ))
-                                }
-                                // A composite element on either side is the composite cast surface
-                                // (0A000 — composite casts are deferred, composite.md §8/§12).
-                                (None, _) | (_, ColType::Composite { .. }) => Err(EngineError::new(
-                                    SqlState::FeatureNotSupported,
-                                    "casting between composite-element arrays is not supported yet"
-                                        .to_string(),
-                                )),
-                                // Both elements are scalars but no cast exists between them — forbidden
-                                // (42804, jed's strict-matrix convention; PG reports 42846).
-                                _ => Err(type_error(format!(
-                                    "cannot cast {} to {base}[]",
-                                    ity.type_name()
-                                ))),
-                            }
-                            }
-                            _ => Err(type_error(format!(
-                                "cannot cast {} to {base}[]",
-                                ity.type_name()
-                            ))),
-                        };
+                        return resolve_array_cast_target(
+                            scope, inner, type_mod, base, agg, params,
+                        );
                     }
                     // A range cast target (`'[1,5)'::i32range`, `…::int4range`). Like array, v1 supports the
                     // string-literal form and a bare NULL; every other range cast (runtime text→range,
                     // range→text) is a documented 0A000 narrowing (spec/design/ranges.md §1/§5).
                     if let Some(desc) = crate::range::range_by_name(type_name) {
-                        if type_mod.is_some() {
-                            return Err(EngineError::new(
-                                SqlState::FeatureNotSupported,
-                                "a type modifier on a range type is not supported".to_string(),
-                            ));
-                        }
-                        let elem_rt = resolved_type_of(crate::range::element_scalar(desc));
-                        if let Expr::Literal(Literal::Text(s), pos) = inner.as_ref() {
-                            return fold_in_session_zone(scope, params, |iz| {
-                                coerce_string_to_range_expr(s, desc, iz)
-                            })
-                            .map_err(|e| e.with_position(pos.0));
-                        }
-                        if let Expr::Literal(Literal::Null, _) = inner.as_ref() {
-                            return Ok((RExpr::ConstNull, ResolvedType::Range(Box::new(elem_rt))));
-                        }
-                        // A bind parameter cast to a range type takes that type (api.md §5).
-                        if let Expr::Param(n1, _) = inner.as_ref() {
-                            let elem = ColType::Scalar(crate::range::element_scalar(desc));
-                            return resolve_param_node(
-                                scope,
-                                *n1,
-                                Some(ColType::Range(Box::new(elem))),
-                                ResolvedType::Range(Box::new(elem_rt)),
-                                params,
-                            );
-                        }
-                        // A runtime operand: a range of the SAME element type is the identity (no node — the
-                        // array branch's rule, so `ROW(int4range(1,3), 1)::rr` casts its field), and a
-                        // non-literal NULL adapts; every other source stays the documented 0A000 narrowing.
-                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                        let result_rt = ResolvedType::Range(Box::new(elem_rt.clone()));
-                        match ity {
-                            ResolvedType::Null => return Ok((rinner, result_rt)),
-                            ResolvedType::Range(ref src_elem) if **src_elem == elem_rt => {
-                                return Ok((rinner, result_rt));
-                            }
-                            _ => {}
-                        }
-                        return Err(EngineError::new(
-                        SqlState::FeatureNotSupported,
-                        "casting to a range type is only supported from a string literal this slice"
-                            .to_string(),
-                    ));
+                        return resolve_range_cast_target(
+                            scope, inner, type_mod, desc, agg, params,
+                        );
                     }
                     // An enum cast target (`'ok'::mood`, spec/design/enum.md §2): a string literal reads by
                     // `enum_in` now; a runtime text / varchar operand reads per row (stable, like PostgreSQL's
                     // enum_in); a bare NULL adapts; the same enum is the identity; a bind parameter takes the
                     // type (its text read by `enum_in`). Any other operand is 42846.
                     if let Some(et) = scope.catalog.enum_type(type_name) {
-                        let et = et.clone();
-                        scope.catalog.trace_type(&et.name);
-                        if type_mod.is_some() {
-                            return Err(EngineError::new(
-                                SqlState::FeatureNotSupported,
-                                "a type modifier is not supported on an enum type",
-                            ));
-                        }
-                        let target_rt = ResolvedType::Enum(et.clone());
-                        match inner.as_ref() {
-                            Expr::Literal(Literal::Text(s), pos) => {
-                                let e = et.parse(s).map_err(|e| e.with_position(pos.0))?;
-                                return Ok((RExpr::ConstEnum(e), target_rt));
-                            }
-                            Expr::Literal(Literal::Null, _) => {
-                                return Ok((RExpr::ConstNull, target_rt));
-                            }
-                            Expr::Param(n1, _) => {
-                                return resolve_param_node(
-                                    scope,
-                                    *n1,
-                                    Some(ColType::Enum(et.clone())),
-                                    target_rt,
-                                    params,
-                                );
-                            }
-                            _ => {}
-                        }
-                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                        return match &ity {
-                            ResolvedType::Null => Ok((rinner, target_rt)),
-                            ResolvedType::Enum(src) if src.name == et.name => Ok((rinner, ity)),
-                            ResolvedType::Text => {
-                                params.nonimmutable = true;
-                                Ok((
-                                    RExpr::CompositeCast {
-                                        inner: Box::new(rinner),
-                                        to: Some(ColType::Enum(et.clone())),
-                                        trap: TrapClass::May,
-                                    },
-                                    target_rt,
-                                ))
-                            }
-                            _ => Err(enum_cast_error(&ity, &et.name)),
-                        };
+                        return resolve_enum_cast_target(scope, inner, type_mod, et, agg, params);
                     }
                     // A composite cast target (`'(…)'::addr`) — a CREATE TYPE name, not a built-in scalar
                     // (spec/design/composite.md §8). A STRING LITERAL operand coerces via `record_in` (the
@@ -7763,77 +7984,9 @@ fn resolve_node(
                     // `ROW(…)`) is a documented `0A000` narrowing this slice — relaxable. A type modifier on
                     // a composite is meaningless (`0A000`).
                     if let Some(ct) = scope.catalog.composite_type(type_name) {
-                        scope.catalog.trace_type(&ct.name);
-                        if type_mod.is_some() {
-                            return Err(EngineError::new(
-                                SqlState::FeatureNotSupported,
-                                "a type modifier is not supported on a composite type",
-                            ));
-                        }
-                        if let Expr::Literal(Literal::Text(s), pos) = inner.as_ref() {
-                            return fold_in_session_zone(scope, params, |iz| {
-                                coerce_string_to_composite(s, ct, scope.catalog, iz)
-                            })
-                            .map_err(|e| e.with_position(pos.0));
-                        }
-                        // An anonymous `ROW(…)` (or bare `(a, b, …)`) constructor casts structurally: each
-                        // field is explicitly cast to its field type (composite.md §8, PostgreSQL's
-                        // record → composite coercion under the explicit context).
-                        if let Expr::Row(items, _) = inner.as_ref() {
-                            return resolve_row_to_composite(
-                                scope,
-                                items,
-                                ct,
-                                RowCoercion::Explicit,
-                                agg,
-                                params,
-                            );
-                        }
-                        let ct_name = ct.name.clone();
-                        let cty = Type::Composite(crate::types::CompositeRef {
-                            name: ct_name.clone(),
-                        });
-                        let target_rt = resolved_type_of_col(&cty, scope.catalog);
-                        // A bind parameter cast to a composite type takes that type (api.md §5).
-                        if let Expr::Param(n1, _) = inner.as_ref() {
-                            let col = scope.catalog.read_snap().resolve_col_type(&cty);
-                            return resolve_param_node(scope, *n1, Some(col), target_rt, params);
-                        }
-                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                        return match &ity {
-                            ResolvedType::Null => Ok((rinner, target_rt)),
-                            // An identical named composite is the identity cast.
-                            ResolvedType::Composite(c)
-                                if c.name.as_deref() == Some(ct_name.as_str()) =>
-                            {
-                                Ok((rinner, ity))
-                            }
-                            // A runtime text value parses through `record_in` per row (22P02 malformed, a
-                            // field's own input error otherwise). A timestamptz field reads an offset-less
-                            // string in the session zone, so the cast is then STABLE (42P17 in an index
-                            // expression), like the array_in cast.
-                            ResolvedType::Text => {
-                                params.nonimmutable |= target_rt.contains_timestamptz();
-                                Ok((
-                                    RExpr::CompositeCast {
-                                        inner: Box::new(rinner),
-                                        to: Some(scope.catalog.read_snap().resolve_col_type(&cty)),
-                                        trap: TrapClass::May,
-                                    },
-                                    target_rt,
-                                ))
-                            }
-                            // An anonymous record that is not a ROW constructor (a derived column, a
-                            // subquery) has no field expressions to cast — PostgreSQL's "cannot cast type
-                            // record to addr" (42846 there).
-                            ResolvedType::Composite(c) if c.name.is_none() => {
-                                Err(record_cast_error(&ct_name, ""))
-                            }
-                            _ => Err(EngineError::new(
-                                SqlState::CannotCoerce,
-                                format!("cannot cast type {} to {ct_name}", ity.type_name()),
-                            )),
-                        };
+                        return resolve_composite_cast_target(
+                            scope, inner, type_mod, ct, agg, params,
+                        );
                     }
                     let (target, tm) = resolve_type_and_typmod(type_name, type_mod)?;
                     let typmod = tm.decimal;
@@ -8422,6 +8575,9 @@ fn resolve_node(
             operand,
             ..
         } => outline(|| {
+            if has_prefix_minus(scope) {
+                return neg_or_prefix_node(scope, operand, ctx, agg, params);
+            }
             let operand = resolve(scope, operand, ctx, agg, params)?;
             neg_host_node(scope, params, operand)
         }),

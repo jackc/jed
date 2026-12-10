@@ -35,6 +35,12 @@ const S2_AGG: AggDef = {
   stype: "i64",
   finalFunc: "neg8",
   initCond: "10",
+  msfunc: "",
+  minvfunc: "",
+  mstype: "",
+  mfinalFunc: "",
+  minitCond: null,
+  combineFunc: "",
 };
 const JSON_CAST: CastDef = {
   source: "json",
@@ -55,4 +61,40 @@ test("definition entry bodies", () => {
   assert.deepEqual(decodeOperEntry("###(i64,i64)", oper), HASH_OPER);
   assert.deepEqual(decodeAggEntry("s2(i64)", agg), S2_AGG);
   assert.deepEqual(decodeCastEntry("json,i64", cast), JSON_CAST);
+  // s0(*): no arguments; s3(i64): a moving implementation, a moving initial condition and a
+  // combine function (format v78).
+  const none = { msfunc: "", minvfunc: "", mstype: "", mfinalFunc: "", minitCond: null };
+  const s0: AggDef = {
+    name: "s0",
+    args: [],
+    sfunc: "neg8",
+    stype: "i64",
+    finalFunc: "",
+    initCond: "1",
+    ...none,
+    combineFunc: "",
+  };
+  const s3: AggDef = {
+    name: "s3",
+    args: ["i64"],
+    sfunc: "add8",
+    stype: "i64",
+    finalFunc: "",
+    initCond: null,
+    msfunc: "add8",
+    minvfunc: "sub8",
+    mstype: "i64",
+    mfinalFunc: "neg8",
+    minitCond: "0",
+    combineFunc: "add8",
+  };
+  const s0Bytes = bytes("\x00\x02s0\x00\x00\x00\x04neg8\x00\x03i64\x00\x00\x01\x00\x00\x00\x011");
+  const s3Bytes = bytes(
+    "\x00\x02s3\x00\x01\x00\x03i64\x00\x04add8\x00\x03i64\x00\x00\x0e" +
+      "\x00\x04add8\x00\x04sub8\x00\x03i64\x00\x04neg8\x00\x00\x00\x010\x00\x04add8",
+  );
+  assert.deepEqual(aggEntryBody(s0), s0Bytes);
+  assert.deepEqual(aggEntryBody(s3), s3Bytes);
+  assert.deepEqual(decodeAggEntry("s0()", s0Bytes), s0);
+  assert.deepEqual(decodeAggEntry("s3(i64)", s3Bytes), s3);
 });

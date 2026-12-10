@@ -165,7 +165,7 @@ mod host_batch;
 pub(crate) use host_batch::{HostBatch, HostValueRun, ReadAhead, RowWindow, read_ahead_cap};
 mod host_context;
 pub use host_context::HostContext;
-pub(crate) use host_context::HostInputColl;
+pub(crate) use host_context::{AggSession, HostInputColl};
 mod host_prepare;
 pub(crate) use host_prepare::*;
 mod host_typeinfo;

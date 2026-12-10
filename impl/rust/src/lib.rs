@@ -1084,6 +1084,14 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "host.planner_facts",
     // Declared selectivity, cost and commutator facts on host operators (§3.3 items 5, 6).
     "host.operator_facts",
+    // Host prefix operators (builtin-registration.md §3.4 item 2).
+    "host.prefix_operators",
+    // Host aggregate extras (builtin-registration.md §3.4 item 3).
+    "host.aggregate_extras",
+    "ddl.create_aggregate_extras",
+    // Polymorphic CREATE AGGREGATE and the transition kernel's keeps-inputs fact (§3.4 item 3).
+    "ddl.create_aggregate_polymorphic",
+    "ddl.create_aggregate_keeps_inputs",
     "host.comparison_casts",
     "host.typmods",
     // Host lane kernels (extensibility.md §4.2.1 "Lane kernels").

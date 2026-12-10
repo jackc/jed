@@ -994,10 +994,20 @@ export type CreateAggregate = {
   kind: "createAggregate";
   name: string;
   args: FuncParamDecl[];
+  // star is name(*): no arguments, called as count(*) is.
+  star: boolean;
   sfunc: string;
   sType: FuncParamDecl | null;
   finalFunc: string;
   initCond: string | null;
+  // The moving-aggregate implementation (MSFUNC, MINVFUNC, MSTYPE, MFINALFUNC, MINITCOND) and
+  // COMBINEFUNC.
+  msfunc: string;
+  minvfunc: string;
+  mstype: FuncParamDecl | null;
+  mfinalFunc: string;
+  minitCond: string | null;
+  combineFunc: string;
 };
 
 // DropAggregate is `DROP AGGREGATE [IF EXISTS] name ( type [, …] ) [, …] [CASCADE | RESTRICT]`.

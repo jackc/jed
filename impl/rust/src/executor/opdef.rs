@@ -10,7 +10,7 @@
 //! impl/go/opdef.go.
 
 use super::*;
-use crate::extension::{ExtensionRegistry, HostFunction, Volatility};
+use crate::extension::{ExtensionRegistry, HostFunction};
 use crate::host_aggregate::HostAggregate;
 use crate::host_type::{CastContext, HostCastEntry, HostOperatorEntry, Selectivity};
 use std::sync::Arc;
@@ -92,10 +92,10 @@ pub(crate) fn oper_def_key(sym: &str, left: &str, right: &str) -> String {
 }
 
 /// An aggregate definition (CREATE AGGREGATE).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(crate) struct AggDef {
     pub(crate) name: String,
-    /// The argument types' spellings (at least one).
+    /// The argument types' spellings (none for an aggregate over `*`).
     pub(crate) args: Vec<String>,
     /// The transition function, taking (stype, args…) and returning stype.
     pub(crate) sfunc: String,
@@ -104,6 +104,17 @@ pub(crate) struct AggDef {
     pub(crate) finalfunc: String,
     /// The initial state's text (`None`: none, a NULL initial state).
     pub(crate) initcond: Option<String>,
+    /// The moving-aggregate implementation's transition, inverse transition (each taking (mstype,
+    /// args…) and returning mstype) and state type, all empty for none; `mfinalfunc` its final
+    /// function (empty for none) and `minitcond` its initial state's text.
+    pub(crate) msfunc: String,
+    pub(crate) minvfunc: String,
+    pub(crate) mstype: String,
+    pub(crate) mfinalfunc: String,
+    pub(crate) minitcond: Option<String>,
+    /// The combine function, taking (stype, stype) and returning stype, empty for none: recorded
+    /// and checked, never called (jed combines no partial states).
+    pub(crate) combinefunc: String,
 }
 
 impl AggDef {
@@ -112,7 +123,16 @@ impl AggDef {
     }
 
     pub(crate) fn display(&self) -> String {
-        format!("{}({})", self.name, self.args.join(", "))
+        format!("{}({})", self.name, self.arg_list())
+    }
+
+    /// The argument types spelled for a message or a statement, `*` for an aggregate of none.
+    pub(crate) fn arg_list(&self) -> String {
+        if self.args.is_empty() {
+            "*".to_string()
+        } else {
+            self.args.join(", ")
+        }
     }
 
     /// The transition function's parameter spellings: (stype, args…).
@@ -125,18 +145,34 @@ impl AggDef {
     /// A CREATE AGGREGATE statement that recreates the definition (jed_aggregates' definition
     /// column, introspection.md §5.8).
     pub(crate) fn create_statement(&self) -> String {
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
         let mut b = format!(
             "CREATE AGGREGATE {}({}) (SFUNC = {}, STYPE = {}",
             self.name,
-            self.args.join(", "),
+            self.arg_list(),
             self.sfunc,
             self.stype
         );
         if !self.finalfunc.is_empty() {
             b.push_str(&format!(", FINALFUNC = {}", self.finalfunc));
         }
+        if !self.combinefunc.is_empty() {
+            b.push_str(&format!(", COMBINEFUNC = {}", self.combinefunc));
+        }
         if let Some(ic) = &self.initcond {
-            b.push_str(&format!(", INITCOND = '{}'", ic.replace('\'', "''")));
+            b.push_str(&format!(", INITCOND = {}", quote(ic)));
+        }
+        if !self.msfunc.is_empty() {
+            b.push_str(&format!(
+                ", MSFUNC = {}, MINVFUNC = {}, MSTYPE = {}",
+                self.msfunc, self.minvfunc, self.mstype
+            ));
+            if !self.mfinalfunc.is_empty() {
+                b.push_str(&format!(", MFINALFUNC = {}", self.mfinalfunc));
+            }
+            if let Some(ic) = &self.minitcond {
+                b.push_str(&format!(", MINITCOND = {}", quote(ic)));
+            }
         }
         b.push(')');
         b
@@ -314,10 +350,34 @@ impl DefType {
         self.sp == o.sp
     }
 
+    /// Whether the type is a polymorphic pseudo-type.
+    pub(crate) fn poly(&self) -> bool {
+        self.b.pseudo.is_some()
+    }
+
     /// The type's signature type, or the placeholder for a type that has none.
     fn sig_or_none(&self) -> SigType {
         self.sig().unwrap_or_else(no_sig)
     }
+}
+
+/// Whether two definition types are the same type: a pseudo-type by its spelling, a concrete type
+/// by its value type.
+pub(crate) fn same_def_type(a: &DefType, b: &DefType) -> bool {
+    if a.poly() || b.poly() {
+        return a.sp == b.sp;
+    }
+    a.rt() == b.rt()
+}
+
+/// Whether a polymorphic type is among `ts`.
+pub(crate) fn any_poly(ts: &[DefType]) -> bool {
+    ts.iter().any(DefType::poly)
+}
+
+/// `ts` as signature slots (a pseudo-type's polymorphic slot, a concrete type's exact one).
+pub(crate) fn def_slots(ts: &[DefType]) -> Vec<GenSlot> {
+    ts.iter().map(|t| t.b.slot()).collect()
 }
 
 /// A type list for a message.
@@ -344,6 +404,41 @@ impl Snapshot {
             sp: text.to_string(),
             b,
         })
+    }
+
+    /// Bind a stored aggregate type spelling: a definition type, or a polymorphic pseudo-type
+    /// (anyelement, anyarray, anycompatible, …; not `"any"`), which an aggregate's arguments, state
+    /// and result may be (builtin-registration.md §3.4 item 3). `None` when it does not resolve.
+    pub(crate) fn agg_type_of(&self, text: &str) -> Option<DefType> {
+        let b = self.func_type(text).ok()?;
+        if b.pseudo == Some(GenSlotKind::Any) {
+            return None;
+        }
+        Some(DefType {
+            sp: text.to_string(),
+            b,
+        })
+    }
+
+    /// [`agg_type_of`](Self::agg_type_of) over a list (`None` when one does not resolve).
+    pub(crate) fn agg_types_of(&self, texts: &[String]) -> Option<Vec<DefType>> {
+        texts.iter().map(|t| self.agg_type_of(t)).collect()
+    }
+
+    /// Resolve a declared type of an aggregate (an argument or a state type): a definition type, or
+    /// a polymorphic pseudo-type; `"any"` is 0A000.
+    pub(crate) fn declared_agg_type(&self, decl: &crate::ast::FuncParamDecl) -> Result<DefType> {
+        let sp = self
+            .func_type_spelling(&decl.type_name, decl.array)
+            .map_err(|e| e.with_position(decl.type_pos.0))?;
+        match self.agg_type_of(&sp) {
+            Some(t) => Ok(t),
+            None => Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!("an aggregate over pseudo-type {sp} is not supported"),
+            )
+            .with_position(decl.type_pos.0)),
+        }
     }
 
     /// Bind stored spellings (`None` when one does not resolve).
@@ -384,6 +479,7 @@ impl Snapshot {
     ) -> Option<usize> {
         let sigs: Vec<Option<SigType>> = ts.iter().map(DefType::sig).collect();
         let plain = sigs.iter().all(Option::is_some);
+        let poly = any_poly(ts);
         for i in 0..r.function_count() {
             let f = r.function(i);
             if f.name != name {
@@ -391,6 +487,18 @@ impl Snapshot {
             }
             match &f.def {
                 None => {
+                    // A polymorphic signature names a preloaded generic function by its slots'
+                    // spellings.
+                    if poly
+                        && let Some(g) = &f.generic
+                        && g.slots.len() == ts.len()
+                        && g.slots
+                            .iter()
+                            .zip(ts)
+                            .all(|(sl, t)| sl.name() == t.b.slot().name())
+                    {
+                        return Some(i);
+                    }
                     if plain
                         && f.generic.is_none()
                         && f.arg_types.len() == sigs.len()
@@ -423,6 +531,65 @@ impl Snapshot {
             return t.b.rt;
         }
         sig_resolved(r, &f.result)
+    }
+
+    /// Function `f`'s result type and its spelling for a message ([`function_result`]; a generic
+    /// preloaded function's is no type).
+    ///
+    /// [`function_result`]: Self::function_result
+    pub(crate) fn function_result_sp(
+        &self,
+        r: &ExtensionRegistry,
+        f: &HostFunction,
+    ) -> (ResolvedType, String) {
+        if let Some(d) = &f.def {
+            if let Some(t) = self.def_type_of(&d.result) {
+                return (t.b.rt, d.result.clone());
+            }
+            if f.generic.is_some() {
+                return (ResolvedType::Null, d.result.clone());
+            }
+        }
+        if f.generic.is_some() {
+            return (ResolvedType::Null, String::new());
+        }
+        (sig_resolved(r, &f.result), f.result.canonical_name())
+    }
+
+    /// Function `f`'s declared result as a type spelling: a definition's stored one, a preloaded
+    /// generic function's rule (a pseudo-type or a type), a preloaded function's type.
+    pub(crate) fn function_result_spelling(&self, f: &HostFunction) -> String {
+        if let Some(d) = &f.def {
+            return d.result.clone();
+        }
+        if let Some(g) = &f.generic
+            && matches!(g.rule, GenResultRule::Poly(_) | GenResultRule::Fixed(_))
+        {
+            return crate::host_aggregate::agg_rule_name(&g.rule);
+        }
+        f.result.canonical_name()
+    }
+
+    /// Whether function `f` returns type `t`: by spelling for a polymorphic `t`, else by value
+    /// type (a generic function's result is no concrete type).
+    pub(crate) fn function_returns(
+        &self,
+        r: &ExtensionRegistry,
+        f: &HostFunction,
+        t: &DefType,
+    ) -> bool {
+        if t.poly() {
+            return self.function_result_spelling(f) == t.sp;
+        }
+        if f.def.is_none() && f.generic.is_some() {
+            return false;
+        }
+        if let Some(d) = &f.def
+            && self.def_type_of(&d.result).is_none()
+        {
+            return false;
+        }
+        self.function_result(r, f) == *t.rt()
     }
 
     /// Function `f`'s argument types as its kernel receives them.
@@ -476,17 +643,13 @@ pub(crate) fn operator_index(
     })
 }
 
-/// Why function `f` cannot be an aggregate's transition or final function, or `None`: the
-/// aggregate calls it per row outside a call node, so not with a prepare hook; strict (PostgreSQL's
-/// strict transition, the only fold a host aggregate has) and immutable (an aggregate's step reads
-/// no session input, extensibility.md §4.2.3).
+/// Why function `f` cannot be one of an aggregate's functions (transition, final, moving, inverse),
+/// or `None`: the aggregate calls it per row outside a call node, so not with a prepare hook.
+/// Strictness and volatility are PostgreSQL's: a non-strict function sees NULLs, and a stable or
+/// volatile one reads its session inputs as in a call (builtin-registration.md §3.4 item 3).
 pub(crate) fn agg_function_usable(f: &HostFunction) -> Option<&'static str> {
     if f.prepare.is_some() {
         Some("it has a prepare hook")
-    } else if !f.strict {
-        Some("it is not STRICT")
-    } else if f.volatility != Volatility::Immutable {
-        Some("it is not IMMUTABLE")
     } else {
         None
     }
@@ -505,15 +668,17 @@ pub(crate) fn cast_function_usable(f: &HostFunction) -> Option<&'static str> {
     }
 }
 
-/// A call of a database aggregate's transition or final function over one row's values.
-type AggFnCall = Arc<dyn Fn(&mut Meter, Vec<Value>) -> Result<Value> + Send + Sync>;
+/// A call of a database aggregate's transition or final function over one row's values, under the
+/// aggregate's context (its meter, and the session, statement and input collation it reads).
+type AggFnCall = Arc<dyn Fn(&mut HostContext<'_>, Vec<Value>) -> Result<Value> + Send + Sync>;
 
-/// Function `id` of `r` as an aggregate's step or final, called under the aggregate's meter and
+/// Function `id` of `r` as an aggregate's step or final, called under the aggregate's context and
 /// charged as a call of it in SQL is: a callback's declared cost (a final's here; a step's is the
-/// aggregate's cost, which the fold charges) and size-scaled cost, its kernel, and its result
-/// checked against its type (`args` and `result`: the types a definition over a database type
-/// binds); an engine kernel's built-in arm over the values, charging what its node charges. `env`
-/// is the environment whose casing table a casing kernel reads.
+/// aggregate's cost, which the fold charges) and size-scaled cost, its kernel under a context of its
+/// own volatility reading the aggregate context's session, and its result checked against its type
+/// (`args` and `result`: the types a definition over a database type, or a polymorphic aggregate's
+/// call, binds); an engine kernel's built-in arm over the values, charging what its node charges.
+/// `env` is the environment whose casing table a casing kernel reads.
 fn agg_function_call(
     env: &crate::environment::Environment,
     r: &ExtensionRegistry,
@@ -529,7 +694,13 @@ fn agg_function_call(
             SigType::Scalar(_) => None,
         };
         let env = env.clone();
-        return Arc::new(move |m: &mut Meter, vals: Vec<Value>| {
+        return Arc::new(move |actx: &mut HostContext<'_>, vals: Vec<Value>| {
+            let (_, _, _, m) = actx.agg_call_parts();
+            let mut scratch = Meter::new();
+            let m = match m {
+                Some(m) => m,
+                None => &mut scratch,
+            };
             crate::executor::engine_kernel_values(
                 &f,
                 id,
@@ -550,7 +721,13 @@ fn agg_function_call(
     } else {
         r.result_entry(&f.result)
     };
-    Arc::new(move |m: &mut Meter, mut vals: Vec<Value>| {
+    Arc::new(move |actx: &mut HostContext<'_>, mut vals: Vec<Value>| {
+        let (exec, rng, coll, m) = actx.agg_call_parts();
+        let mut scratch = Meter::new();
+        let m = match m {
+            Some(m) => m,
+            None => &mut scratch,
+        };
         if final_fn {
             m.charge(f.cost);
             m.checkpoint()?;
@@ -558,7 +735,7 @@ fn agg_function_call(
         f.charge_size(m, &vals)?;
         let out = {
             let call = HostCallView::of(&f, info.as_ref());
-            let mut ctx = HostContext::for_func(&f, None, None, Some(&mut *m), None, call);
+            let mut ctx = HostContext::for_func(&f, exec, rng, Some(&mut *m), coll, call);
             f.call_one(&mut ctx, &mut vals, &f.arg_types)?
         };
         if matches!(out, Value::Null) {
@@ -577,19 +754,25 @@ fn agg_function_call(
     })
 }
 
+/// A database aggregate's step calling `call` over (state, args…).
+fn agg_step(call: AggFnCall) -> crate::host_aggregate::HostAggregateStep {
+    Box::new(move |ctx: &mut HostContext<'_>, st: &Value, a: &[Value]| {
+        let mut vals = Vec::with_capacity(1 + a.len());
+        vals.push(st.clone());
+        vals.extend(a.iter().cloned());
+        call(ctx, vals)
+    })
+}
+
+/// A database aggregate's final calling `call` over the state.
+fn agg_final(call: AggFnCall) -> crate::host_aggregate::HostAggregateFinal {
+    Box::new(move |ctx: &mut HostContext<'_>, st: &Value| call(ctx, vec![st.clone()]))
+}
+
 /// What the fold charges per step of transition function `f`: a callback's declared cost; an
 /// engine kernel's arm charges its own.
 fn agg_function_cost(f: &HostFunction) -> i64 {
     if f.ekernel.is_some() { 0 } else { f.cost }
-}
-
-/// Run an aggregate function call under a host context's meter (an unmetered context runs it
-/// against a scratch meter).
-fn run_agg_call(call: &AggFnCall, ctx: &mut HostContext<'_>, vals: Vec<Value>) -> Result<Value> {
-    match ctx.meter_mut() {
-        Some(m) => call(m, vals),
-        None => call(&mut Meter::new(), vals),
-    }
 }
 
 impl Snapshot {
@@ -674,35 +857,84 @@ impl Snapshot {
     /// The registry entry of aggregate `d` over `r`'s functions; `None` when its types or
     /// functions are not all available.
     fn bind_aggregate(&self, r: &ExtensionRegistry, d: &Arc<AggDef>) -> Option<HostAggregate> {
-        let args = self.def_types_of(&d.args)?;
-        let state = self.def_type_of(&d.stype)?;
+        let args = self.agg_types_of(&d.args)?;
+        let st = self.agg_type_of(&d.stype)?;
+        if any_poly(&args) || st.poly() {
+            return self.bind_generic_aggregate(r, d, args, st);
+        }
+        let mut e = self.bind_agg_impl(
+            r,
+            d,
+            &args,
+            &d.sfunc,
+            "",
+            &d.stype,
+            &d.finalfunc,
+            d.initcond.as_deref(),
+        )?;
+        if !d.msfunc.is_empty() {
+            let m = self.bind_agg_impl(
+                r,
+                d,
+                &args,
+                &d.msfunc,
+                &d.minvfunc,
+                &d.mstype,
+                &d.mfinalfunc,
+                d.minitcond.as_deref(),
+            )?;
+            if m.result_rt != e.result_rt {
+                return None;
+            }
+            e.volatility = crate::host_aggregate::max_volatility(e.volatility, m.volatility);
+            e.moving = Some(Arc::new(m));
+        }
+        e.combine = d.combinefunc.clone();
+        Some(e)
+    }
+
+    /// One implementation of aggregate `d`: the plain one (`sfunc`, `stype`, `final`, `init`) or,
+    /// with an inverse transition `inv`, the moving one. Its strictness is its functions' own, its
+    /// volatility the most volatile of theirs.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_agg_impl(
+        &self,
+        r: &ExtensionRegistry,
+        d: &Arc<AggDef>,
+        args: &[DefType],
+        sfunc: &str,
+        inv: &str,
+        stype: &str,
+        final_name: &str,
+        init: Option<&str>,
+    ) -> Option<HostAggregate> {
+        let state = self.def_type_of(stype)?;
         let mut step_types = vec![state.clone()];
         step_types.extend(args.iter().cloned());
-        let sf = self.def_function(r, &d.sfunc, &step_types)?;
-        let sfn = r.function(sf);
-        if self.function_result(r, sfn) != *state.rt() || agg_function_usable(sfn).is_some() {
-            return None;
-        }
-        let call = agg_function_call(
-            &self.env,
-            r,
-            sf,
-            false,
-            &self.function_arg_types(r, sfn),
-            state.rt().clone(),
-        );
-        let step: crate::host_aggregate::HostAggregateStep =
-            Box::new(move |ctx: &mut HostContext<'_>, st: &Value, a: &[Value]| {
-                let mut vals = Vec::with_capacity(1 + a.len());
-                vals.push(st.clone());
-                vals.extend(a.iter().cloned());
-                run_agg_call(&call, ctx, vals)
-            });
+        let step = |name: &str| -> Option<(&HostFunction, AggFnCall)> {
+            let f = self.def_function(r, name, &step_types)?;
+            let func = r.function(f);
+            if self.function_result(r, func) != *state.rt() || agg_function_usable(func).is_some() {
+                return None;
+            }
+            let call = agg_function_call(
+                &self.env,
+                r,
+                f,
+                false,
+                &self.function_arg_types(r, func),
+                state.rt().clone(),
+            );
+            Some((func, call))
+        };
+        let (sfn, call) = step(sfunc)?;
         let mut result = state.sig_or_none();
         let mut result_rt = state.rt().clone();
         let mut final_fn: Option<crate::host_aggregate::HostAggregateFinal> = None;
-        if !d.finalfunc.is_empty() {
-            let ff = self.def_function(r, &d.finalfunc, std::slice::from_ref(&state))?;
+        let mut final_strict = true;
+        let mut volatility = sfn.volatility;
+        if !final_name.is_empty() {
+            let ff = self.def_function(r, final_name, std::slice::from_ref(&state))?;
             let ffn = r.function(ff);
             if agg_function_usable(ffn).is_some() {
                 return None;
@@ -721,26 +953,142 @@ impl Snapshot {
                 _ => no_sig(),
             };
             result_rt = rt;
-            final_fn = Some(Box::new(move |ctx: &mut HostContext<'_>, st: &Value| {
-                run_agg_call(&fcall, ctx, vec![st.clone()])
-            }));
+            final_fn = Some(agg_final(fcall));
+            final_strict = ffn.strict;
+            volatility = crate::host_aggregate::max_volatility(volatility, ffn.volatility);
         }
-        let initial = match &d.initcond {
+        let initial = match init {
             Some(text) => Some(self.parse_def_text(&state, text).ok()?),
             None => None,
         };
-        Some(HostAggregate::for_definition(
+        let mut e = HostAggregate::for_definition(
             Arc::clone(d),
             args.iter().map(DefType::sig_or_none).collect(),
-            def_rts(&args),
+            args.iter().map(|a| a.rt().clone()).collect(),
             state.sig_or_none(),
             result,
             result_rt,
             agg_function_cost(sfn),
-            step,
+            agg_step(call),
             final_fn,
             initial,
-        ))
+        );
+        e.step_strict = sfn.strict;
+        e.final_strict = final_strict;
+        e.keeps_inputs = sfn.keeps_inputs;
+        if !inv.is_empty() {
+            let (ifn, icall) = step(inv)?;
+            if ifn.strict != sfn.strict {
+                return None;
+            }
+            e.set_inverse(agg_step(icall), ifn.strict);
+            volatility = crate::host_aggregate::max_volatility(volatility, ifn.volatility);
+        }
+        e.volatility = volatility;
+        Some(e)
+    }
+
+    /// Bind a polymorphic aggregate `d` (builtin-registration.md §3.4 item 3): its argument slots
+    /// and its state and result rules make the generic signatures a call binds through, as a
+    /// polymorphic host aggregate's do, and the per-call bind builds the call's step, final and
+    /// initial state over the bound types. A polymorphic aggregate has no moving implementation.
+    fn bind_generic_aggregate(
+        &self,
+        r: &ExtensionRegistry,
+        d: &Arc<AggDef>,
+        args: Vec<DefType>,
+        state: DefType,
+    ) -> Option<HostAggregate> {
+        if !d.msfunc.is_empty() {
+            return None;
+        }
+        let slots = def_slots(&args);
+        let rule = |t: &DefType| -> Option<GenResultRule> {
+            if !t.poly() {
+                return Some(GenResultRule::Fixed(t.b.slot()));
+            }
+            crate::executor::parse_host_result(
+                &r.hosts,
+                &d.name,
+                &crate::host_type::DeclaredType::Named(t.sp.clone()),
+                &slots,
+            )
+            .ok()
+        };
+        let st_rule = rule(&state)?;
+        let mut step_types = vec![state.clone()];
+        step_types.extend(args.iter().cloned());
+        let sf = self.def_function(r, &d.sfunc, &step_types)?;
+        let sfn = r.function(sf);
+        if !self.function_returns(r, sfn, &state) || agg_function_usable(sfn).is_some() {
+            return None;
+        }
+        let mut res_rule = st_rule.clone();
+        let mut ff: Option<usize> = None;
+        let mut final_strict = true;
+        let mut volatility = sfn.volatility;
+        if !d.finalfunc.is_empty() {
+            let f = self.def_function(r, &d.finalfunc, std::slice::from_ref(&state))?;
+            let ffn = r.function(f);
+            if agg_function_usable(ffn).is_some() {
+                return None;
+            }
+            let res = self.agg_type_of(&self.function_result_spelling(ffn))?;
+            res_rule = rule(&res)?;
+            final_strict = ffn.strict;
+            volatility = crate::host_aggregate::max_volatility(volatility, ffn.volatility);
+            ff = Some(f);
+        }
+        let env = self.env.clone();
+        let reg = r.clone();
+        let initcond = d.initcond.clone();
+        let bind: crate::host_aggregate::SqlAggBind = Box::new(
+            move |ctys: &[ResolvedType], st: &ResolvedType, result: &ResolvedType| {
+                let mut step_args = vec![st.clone()];
+                step_args.extend(ctys.iter().cloned());
+                let call = agg_function_call(&env, &reg, sf, false, &step_args, st.clone());
+                let final_fn = ff.map(|f| {
+                    agg_final(agg_function_call(
+                        &env,
+                        &reg,
+                        f,
+                        true,
+                        std::slice::from_ref(st),
+                        result.clone(),
+                    ))
+                });
+                // PostgreSQL reads a polymorphic state's initial condition at run time, as the
+                // bound type.
+                let initial = match &initcond {
+                    Some(text) => Some(parse_resolved_text(st, text)?),
+                    None => None,
+                };
+                Ok(crate::host_aggregate::SqlAggFns {
+                    step: agg_step(call),
+                    final_fn,
+                    initial,
+                })
+            },
+        );
+        let mut e = HostAggregate::for_generic_definition(
+            Arc::clone(d),
+            GenericSig {
+                slots: slots.clone(),
+                rule: res_rule,
+            },
+            GenericSig {
+                slots,
+                rule: st_rule,
+            },
+            agg_function_cost(sfn),
+            bind,
+        );
+        e.step_strict = sfn.strict;
+        e.final_strict = final_strict;
+        e.volatility = volatility;
+        e.keeps_inputs = sfn.keeps_inputs;
+        e.combine = d.combinefunc.clone();
+        Some(e)
     }
 
     /// Append the database's aggregates (a preloaded aggregate of the same name and argument types
@@ -751,9 +1099,12 @@ impl Snapshot {
             let Some(e) = self.bind_aggregate(r, d) else {
                 continue;
             };
-            let masked = aggs
-                .iter()
-                .any(|a| a.def.is_none() && a.name == e.name && a.arg_types == e.arg_types);
+            let masked = aggs.iter().any(|a| {
+                a.def.is_none()
+                    && a.gen_sig.is_none()
+                    && a.name == e.name
+                    && a.arg_types == e.arg_types
+            });
             if !masked {
                 aggs.push(Arc::new(e));
             }
@@ -896,7 +1247,7 @@ impl Engine {
                 for d in snap.aggregates_sorted() {
                     rows.push(vec![
                         Value::Text(d.name.clone()),
-                        Value::Text(d.args.join(", ")),
+                        Value::Text(d.arg_list()),
                         Value::Text(d.sfunc.clone()),
                         Value::Text(d.stype.clone()),
                         text_or_null(&d.finalfunc),
@@ -923,5 +1274,49 @@ impl Engine {
             meter.charge(COSTS.generated_row);
         }
         Ok(rows)
+    }
+}
+
+/// Read `text` as a value of type `t` (a polymorphic aggregate's initial condition, read at a call
+/// as its bound state type): a scalar, host or enum type, or an array of one; 0A000 for another
+/// type.
+fn parse_resolved_text(t: &ResolvedType, text: &str) -> Result<Value> {
+    let zone = crate::timezone::ZoneRef::Fixed(0);
+    let iz = InputZone::new(&zone);
+    if let Some(sig) = sig_of_resolved(t) {
+        return match (&sig, t) {
+            (SigType::Host(_), ResolvedType::Host(e)) => crate::host_type::parse_host(e, text),
+            (SigType::Scalar(s), _) => {
+                let (node, _) = coerce_string_literal(text, *s, Typmod::NONE, &iz)?;
+                rexpr_const_to_value(&node)
+            }
+            (SigType::Host(_), _) => unreachable!("a host signature type resolves to a host"),
+        };
+    }
+    match plain_col_type(t) {
+        Some(ct) => coerce_array_element_text(text, &ct, &iz),
+        None => Err(EngineError::new(
+            SqlState::FeatureNotSupported,
+            format!(
+                "an initial condition of type {} is not supported",
+                t.type_name()
+            ),
+        )),
+    }
+}
+
+/// `t` as a column type when `t` is a scalar, host or enum type, or an array of one.
+fn plain_col_type(t: &ResolvedType) -> Option<ColType> {
+    match t {
+        ResolvedType::Array(e) => {
+            let ec = plain_col_type(e)?;
+            if matches!(ec, ColType::Array(_)) {
+                return None;
+            }
+            Some(ColType::Array(Box::new(ec)))
+        }
+        ResolvedType::Host(h) => Some(ColType::Host(crate::host_type::HostUse::of(h.clone()))),
+        ResolvedType::Enum(e) => Some(ColType::Enum(e.clone())),
+        _ => resolved_to_scalar(t).map(ColType::of_scalar),
     }
 }

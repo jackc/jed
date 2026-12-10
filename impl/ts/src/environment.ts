@@ -54,6 +54,7 @@ import {
   remapKernel,
 } from "./kernel_registry.ts";
 import { isOperatorSymbol, operatorToken } from "./lexer.ts";
+import { prefixSymbol } from "./parser.ts";
 import { OVERLOADABLE_OPERATORS } from "./operators.ts";
 import { crc32Ieee } from "./format.ts";
 import {
@@ -470,7 +471,11 @@ export class EnvironmentBuilder {
       this.contents.hosts,
       this.contents.functions,
       OVERLOADABLE_OPERATORS,
-      { lexes: isOperatorSymbol, generic: (s) => operatorToken(s).kind === "op" },
+      {
+        lexes: isOperatorSymbol,
+        generic: (s) => operatorToken(s).kind === "op",
+        prefix: prefixSymbol,
+      },
       spec,
     );
     return this;

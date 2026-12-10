@@ -75,7 +75,13 @@ impl Acc {
                 .expect("a host aggregate plan carries its call")
                 .clone();
             let (cur, started) = call.fresh();
-            return Acc::Host { call, cur, started };
+            return Acc::Host {
+                call,
+                cur,
+                started,
+                count: 0,
+                added: false,
+            };
         }
         let mut acc = Acc::new(
             plan,
@@ -207,6 +213,17 @@ impl Acc {
     /// (`min_max_compare_charge`) — under a collation it compares sort keys like a collated sort
     /// (spec/design/collation.md §11).
     pub(crate) fn fold(&mut self, value: Value, m: &mut Meter) -> Result<()> {
+        self.fold_in(value, m, None)
+    }
+
+    /// [`fold`](Self::fold) with a host aggregate's context reading the session `sess` (Go's
+    /// `acc.bindHostSession`): a stable or volatile aggregate reads its session inputs only so.
+    pub(crate) fn fold_in(
+        &mut self,
+        value: Value,
+        m: &mut Meter,
+        sess: Option<AggSession<'_>>,
+    ) -> Result<()> {
         match self {
             Acc::CountStar(n) => *n += 1,
             Acc::Count(n) => {
@@ -476,7 +493,18 @@ impl Acc {
             }
             // PostgreSQL's strict transition (extensibility.md §4.2.3): skip a NULL argument, adopt
             // the first value, keep a NULL state, else charge the declared cost and step.
-            Acc::Host { call, cur, started } => call.fold(cur, started, value, m)?,
+            Acc::Host {
+                call,
+                cur,
+                started,
+                count,
+                added,
+            } => {
+                *added = call.fold(cur, started, value, m, sess)?;
+                if *added {
+                    *count += 1;
+                }
+            }
         }
         Ok(())
     }
@@ -507,6 +535,7 @@ impl Acc {
                 }
                 _ => 0,
             },
+            Acc::Host { call, .. } => call.retained_bytes(value),
             _ => 0,
         }
     }
@@ -519,12 +548,26 @@ impl Acc {
         m: &mut Meter,
         charge: &mut i64,
     ) -> Result<()> {
-        let bytes = if m.query_memory_active() {
+        self.fold_charged_in(value, m, charge, None)
+    }
+
+    /// [`fold_charged`](Self::fold_charged) reading the session `sess` ([`fold_in`](Self::fold_in)).
+    pub(crate) fn fold_charged_in(
+        &mut self,
+        value: Value,
+        m: &mut Meter,
+        charge: &mut i64,
+        sess: Option<AggSession<'_>>,
+    ) -> Result<()> {
+        let mut bytes = if m.query_memory_active() {
             self.retained_bytes(&value)
         } else {
             0
         };
-        self.fold(value, m)?;
+        self.fold_in(value, m, sess)?;
+        if let Acc::Host { added: false, .. } = self {
+            bytes = 0; // a skipped row is not retained
+        }
         if bytes > 0 {
             m.reserve_query(bytes)?;
             *charge += bytes;
@@ -553,12 +596,60 @@ impl Acc {
         Ok(())
     }
 
+    /// Remove one row from a moving host aggregate's state with its inverse transition
+    /// ([`HostAggCall::unfold`](crate::host_aggregate::HostAggCall::unfold)), releasing what the
+    /// row retained from `charge`. `Ok(false)` when the inverse returned NULL: the caller refolds
+    /// the frame.
+    pub(crate) fn unfold_host(
+        &mut self,
+        value: Value,
+        m: &mut Meter,
+        charge: &mut i64,
+        sess: Option<AggSession<'_>>,
+    ) -> Result<bool> {
+        let Acc::Host {
+            call,
+            cur,
+            started,
+            count,
+            ..
+        } = self
+        else {
+            unreachable!("only a moving host aggregate is un-folded by its inverse")
+        };
+        let bytes = if m.query_memory_active() {
+            call.retained_bytes(&value)
+        } else {
+            0
+        };
+        let before = *count;
+        if !call.unfold(cur, started, count, value, m, sess)? {
+            return Ok(false);
+        }
+        if *count < before && bytes > 0 {
+            m.release_query(bytes);
+            *charge -= bytes;
+        }
+        Ok(true)
+    }
+
     /// Produce the aggregate's final value over the group. COUNT → its count (0 over empty);
     /// SUM/MIN/MAX → NULL over an empty/all-NULL group; AVG → sum/count (NULL if count 0).
     /// [`finalize`](Self::finalize) with the statement meter in reach, so an ordered-set aggregate's
     /// collated finalize sort charges its decorations (memory.md §6.8).
     pub(crate) fn finalize_metered(self, meter: &mut Meter) -> Result<Value> {
+        self.finalize_metered_in(meter, None)
+    }
+
+    /// [`finalize_metered`](Self::finalize_metered) reading the session `sess`
+    /// ([`fold_in`](Self::fold_in)).
+    pub(crate) fn finalize_metered_in(
+        self,
+        meter: &mut Meter,
+        sess: Option<AggSession<'_>>,
+    ) -> Result<Value> {
         match self {
+            Acc::Host { call, cur, .. } => call.finalize(cur, Some(meter), sess),
             Acc::OrderedSet {
                 kind,
                 desc,
@@ -582,8 +673,17 @@ impl Acc {
     /// A host aggregate's final runs under a context on `meter` (`None`: unmetered — a columnar
     /// lane, which no host aggregate takes).
     pub(crate) fn finalize(self, meter: Option<&mut Meter>) -> Result<Value> {
+        self.finalize_in(meter, None)
+    }
+
+    /// [`finalize`](Self::finalize) reading the session `sess` ([`fold_in`](Self::fold_in)).
+    pub(crate) fn finalize_in(
+        self,
+        meter: Option<&mut Meter>,
+        sess: Option<AggSession<'_>>,
+    ) -> Result<Value> {
         Ok(match self {
-            Acc::Host { call, cur, .. } => call.finalize(cur, meter)?,
+            Acc::Host { call, cur, .. } => call.finalize(cur, meter, sess)?,
             Acc::CountStar(n) | Acc::Count(n) | Acc::RegrCount(n) => Value::Int(n),
             Acc::SumInt { sum, seen } => {
                 if seen {

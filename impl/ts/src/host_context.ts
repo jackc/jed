@@ -111,16 +111,17 @@ export class HostContext {
     this.hasFailed = false;
   }
 
-  // bindAgg readies the context for one step or final call of host aggregate agg under meter m
-  // (engine-internal). An aggregate declares no volatility, so it reads no session input.
-  bindAgg(agg: HostAggEntry, m: Meter | null): void {
+  // bindAgg readies the context for one step or final call of host aggregate agg under meter m, in
+  // the session and statement its accumulator was bound to (exec and rng, null where none): the
+  // call's types and input collation are agg's, a per-call entry's (engine-internal).
+  bindAgg(agg: HostAggEntry, m: Meter | null, exec: Engine | null, rng: StmtRng | null): void {
     this.meter = m;
-    this.exec = null;
-    this.rng = null;
+    this.exec = exec;
+    this.rng = rng;
     this.fn = null;
     this.agg = agg;
-    this.coll = null;
-    this.info = null;
+    this.coll = agg.coll;
+    this.info = agg.info;
     this.prep = null;
     this.speculative = false;
     this.abandoned = false;
@@ -155,11 +156,28 @@ export class HostContext {
     return this.hasFailed && !this.speculative ? { error: this.failed } : null;
   }
 
-  // The session inputs the registration may read: none (an immutable function, and every aggregate,
-  // which declares no volatility), stable (the time zone, the input collation and the transaction
-  // clock) or volatile (the random source too).
+  // The session inputs the registration may read: none (an immutable function or aggregate), stable
+  // (the time zone, the input collation and the transaction clock) or volatile (the random source
+  // too). An aggregate's context reaches the session only where its accumulator was bound to one.
   private level(): number {
-    return this.fn === null ? READS_NONE : readsFor(this.fn.volatility);
+    if (this.fn !== null) return readsFor(this.fn.volatility);
+    if (this.agg !== null && this.exec !== null) return readsFor(this.agg.volatility);
+    return READS_NONE;
+  }
+
+  // The meter, session, statement and input collation the context was bound with, which a database
+  // aggregate's function calls run under (engine-internal).
+  boundMeter(): Meter | null {
+    return this.meter;
+  }
+  boundExec(): Engine | null {
+    return this.exec;
+  }
+  boundRng(): StmtRng | null {
+    return this.rng;
+  }
+  boundColl(): HostInputColl | null {
+    return this.coll;
   }
 
   // who names the registration in messages ("host function f").
@@ -316,8 +334,8 @@ export class HostContext {
   }
 
   // numArgs is the number of arguments the kernel receives: the function's parameter count, or for a
-  // VARIADIC "any" function called with a spread, its fixed parameters plus the spread arguments. It
-  // is 0 in a host aggregate's context.
+  // VARIADIC "any" function called with a spread, its fixed parameters plus the spread arguments. In a
+  // host aggregate's step or final it is the aggregate call's argument count (0 for name(*)).
   numArgs(): number {
     return this.info === null ? 0 : this.info.args.length;
   }
@@ -326,12 +344,12 @@ export class HostContext {
   // declared type of a concrete parameter, and for a family, polymorphic or "any" parameter the type
   // the call bound (an enum's labels, a composite's fields, an array's element type, a range's
   // subtype, a host type's name and component) — PostgreSQL's get_fn_expr_argtype. It allocates
-  // nothing. It throws a RangeError when i is out of range, and an Error in a host aggregate's
-  // context, which has no argument types.
+  // nothing. In a host aggregate's step or final it describes the aggregate call's argument i (a
+  // polymorphic aggregate's as the call bound it). It throws a RangeError when i is out of range.
   argType(i: number): TypeInfo {
     const info = this.info;
     if (info === null) {
-      throw new Error("jed: HostContext.argType: a host aggregate's context has no argument types");
+      throw new Error("jed: HostContext.argType: the context has no argument types");
     }
     if (!Number.isInteger(i) || i < 0 || i >= info.args.length) {
       throw new RangeError(
@@ -343,7 +361,8 @@ export class HostContext {
 
   // resultType describes the call's resolved result type: the declared one, or for a generic function
   // the type its result rule decided for the call (PostgreSQL's get_call_result_type). The kernel's
-  // result is checked against it. The unknown TypeInfo in a host aggregate's context.
+  // result is checked against it. In a host aggregate's step or final, the aggregate call's result
+  // type (a polymorphic aggregate's as the call bound it).
   resultType(): TypeInfo {
     return this.info === null ? UNKNOWN_TYPE_INFO : this.info.result;
   }

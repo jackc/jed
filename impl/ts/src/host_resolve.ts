@@ -2,6 +2,7 @@
 // (spec/design/extensibility.md §4.2.2), the host casts (host-types.md §5) and the unavailable-type
 // gates (§9) — mirrors impl/go/host_resolve.go.
 
+import type { HostInputColl } from "./host_context.ts";
 import type { AlterTable, BinaryOp, Expr } from "./ast.ts";
 import {
   type ColType,
@@ -340,6 +341,17 @@ export function noteHostInputCollation(scope: Scope, r: RExpr, args: readonly Ex
   if (r.kind !== "hostFunc") return;
   const sigs = r.callSigs ?? r.argTypes;
   if (args.length !== sigs.length) return;
+  const coll = hostInputCollation(scope, sigs, args);
+  if (coll !== null) r.coll = coll;
+}
+
+// hostInputCollation is the input collation a host call's collatable arguments (of types sigs)
+// derive, null when none is collatable (noteHostInputCollation; a host aggregate's call too).
+export function hostInputCollation(
+  scope: Scope,
+  sigs: readonly HostSig[],
+  args: readonly Expr[],
+): HostInputColl | null {
   let collatable = false;
   let d: Deriv = { kind: "none" };
   for (let i = 0; i < args.length; i++) {
@@ -347,18 +359,16 @@ export function noteHostInputCollation(scope: Scope, r: RExpr, args: readonly Ex
     collatable = true;
     d = combineDeriv(d, deriveCollation(scope, args[i]!));
   }
-  if (!collatable) return;
+  if (!collatable) return null;
   switch (d.kind) {
     case "indeterminate":
     case "conflicted":
-      r.coll = { name: "", indeterminate: true };
-      return;
+      return { name: "", indeterminate: true };
     case "implicit":
     case "explicit":
-      r.coll = { name: d.name, indeterminate: false };
-      return;
+      return { name: d.name, indeterminate: false };
     default:
-      r.coll = { name: "C", indeterminate: false };
+      return { name: "C", indeterminate: false };
   }
 }
 
@@ -500,7 +510,7 @@ function resolveHostOperatorCall(
 // (CREATE OPERATOR without LEFTARG, builtin-registration.md D12 item 7) as a one-argument call of
 // their functions: an exact match, then implicit coercion, then an unknown-typed operand's adoption
 // (PostgreSQL's oper_select_candidate over the prefix candidates). null when none applies.
-function resolveHostPrefixOperator(
+export function resolveHostPrefixOperator(
   scope: Scope,
   sym: string,
   operand: Expr,

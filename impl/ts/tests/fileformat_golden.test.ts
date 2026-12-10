@@ -1304,12 +1304,18 @@ function operatorTableDB(): Engine {
   const db = goldenDb(OPERATOR_ENV);
   run(db, "CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'");
   run(db, "CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'");
+  run(db, "CREATE FUNCTION sub8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_sub'");
   run(db, "CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR = ###)");
   run(db, "CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64)");
   run(db, "CREATE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64)");
   run(
     db,
     "CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10')",
+  );
+  run(db, "CREATE AGGREGATE s0(*) (SFUNC = neg8, STYPE = i64, INITCOND = '1')");
+  run(
+    db,
+    "CREATE AGGREGATE s3(i64) (SFUNC = add8, STYPE = i64, COMBINEFUNC = add8, MSFUNC = add8, MINVFUNC = sub8, MSTYPE = i64, MFINALFUNC = neg8, MINITCOND = '0')",
   );
   run(db, "CREATE CAST (json AS i64) WITH FUNCTION json_len(json) AS ASSIGNMENT");
   run(db, "CREATE TABLE t (id i32 PRIMARY KEY, n i64)");
@@ -2407,12 +2413,26 @@ const HASH_OPER_ENTRY = Uint8Array.from(
 const S2_AGG_ENTRY = Uint8Array.from(
   ascii("\x00\x02s2\x00\x01\x00\x03i64\x00\x04add8\x00\x03i64\x00\x04neg8\x01\x00\x00\x00\x0210"),
 );
+// s0(): name, no arguments, sfunc neg8, stype i64, no finalfunc, flags 1, initcond "1".
+const S0_AGG_ENTRY = Uint8Array.from(
+  ascii("\x00\x02s0\x00\x00\x00\x04neg8\x00\x03i64\x00\x00\x01\x00\x00\x00\x011"),
+);
+// s3(i64): name, one argument i64, sfunc add8, stype i64, no finalfunc, flags 2|4|8, the moving
+// add8, sub8, i64, neg8, minitcond "0", combinefunc add8.
+const S3_AGG_ENTRY = Uint8Array.from(
+  ascii(
+    "\x00\x02s3\x00\x01\x00\x03i64\x00\x04add8\x00\x03i64\x00\x00\x0e" +
+      "\x00\x04add8\x00\x04sub8\x00\x03i64\x00\x04neg8\x00\x00\x00\x010\x00\x04add8",
+  ),
+);
 // json,i64: source, target, function json_len, context assignment.
 const JSON_CAST_ENTRY = Uint8Array.from(ascii("\x00\x04json\x00\x03i64\x00\x08json_len\x01"));
 
 test("definition entries are in operator_table.jed", () => {
   const image = fixture("operator_table.jed");
-  for (const e of [HASH_OPER_ENTRY, S2_AGG_ENTRY, JSON_CAST_ENTRY]) findBytes(image, e);
+  for (const e of [HASH_OPER_ENTRY, S2_AGG_ENTRY, S0_AGG_ENTRY, S3_AGG_ENTRY, JSON_CAST_ENTRY]) {
+    findBytes(image, e);
+  }
 });
 
 // operator_table.jed with `patch` applied to entry's bytes, the page checksum refreshed.
@@ -2435,6 +2455,11 @@ test("definition entry corruption is rejected", () => {
     ["an unknown aggregate flag bit", S2_AGG_ENTRY, [[28, 3]]],
     ["an aggregate body past its fields", S2_AGG_ENTRY, [[28, 0]]],
     ["an aggregate key that is not the definition's", S2_AGG_ENTRY, [[3, 0x33]]],
+    ["an unknown aggregate flag bit (v78)", S3_AGG_ENTRY, [[24, 0x1e]]],
+    ["a moving initial condition without a moving implementation", S3_AGG_ENTRY, [[24, 0x0c]]],
+    ["a moving field past the body", S3_AGG_ENTRY, [[26, 0x40]]],
+    ["a combine function past the body", S3_AGG_ENTRY, [[54, 9]]],
+    ["a star aggregate's key given an argument", S0_AGG_ENTRY, [[5, 1]]],
     ["an unknown cast context", JSON_CAST_ENTRY, [[21, 3]]],
     ["a cast key that is not the definition's", JSON_CAST_ENTRY, [[8, 0x75]]],
   ];
@@ -2448,9 +2473,9 @@ test("definition entry corruption is rejected", () => {
   const e = loadEngine(patchedDefinitionImage(HASH_OPER_ENTRY, []), OPERATOR_ENV);
   const got = rows(
     e,
-    "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), CAST('[1]'::json AS i64)",
+    "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), CAST('[1]'::json AS i64), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t)",
   ).map((r) => r.map(render).join("|"));
-  assert.deepEqual(got, ["3|-3|2|-12|3"]);
+  assert.deepEqual(got, ["3|-3|2|-12|3|-1|2|-2"]);
 });
 
 // A file opens in an environment without a definition's function: the definition stays in the

@@ -5,8 +5,7 @@
 > and adds steps D12a and D12b after 3c; D12a (the kernel registry, `CREATE` / `DROP` / `ALTER
 > FUNCTION … LANGUAGE internal`, format v76) and D12b (`CREATE` / `DROP OPERATOR`, `AGGREGATE` and
 > `CAST`, format v77) are built (2026-12-09); step 4's §3.4 items 2 and 3 (prefix operators;
-> aggregate extras, format v78) are built in the Go core (2026-12-09), Rust and TypeScript
-> following.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> aggregate extras, format v78) are built (2026-12-09).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1252,8 +1251,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    depends on no other step and landed first (**built**, all three cores): it changes which SQL
    lexes, with its corpus entries oracle-checked (`expr/operator_lexing.test`) and a host operator
    under a new symbol in the `layouts` test extension (`types/host_generic_operator_jed.test`).
-   Items 2 (prefix operators) and 3 (aggregate extras, format v78) are **built in the Go core**
-   (2026-12-09), Rust and TypeScript following; their `layouts` additions are listed in
+   Items 2 (prefix operators) and 3 (aggregate extras, format v78) are **built** (2026-12-09);
+   their `layouts` additions are listed in
    extensibility.md §4.2.2 and §4.2.3.
 5. **Casts and types** (§3.5, with item 5's cast ownership; §3.6 items 1–3 and 5): the role list
    in `scalars.toml` (D6); preloaded types and casts through `RegisterType` and `RegisterCast` naming engine kernels, role

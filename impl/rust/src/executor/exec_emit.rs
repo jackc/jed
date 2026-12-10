@@ -1343,7 +1343,7 @@ impl Engine {
                             // `insert` returns false when the value is a repeat. A NULL is skipped too,
                             // except by the JSON array aggregates, which fold it (aggregates.md §5).
                             if let Some(seen) = &mut groups[gi].2[si] {
-                                if matches!(v, Value::Null) && !spec.plan.distinct_keeps_null() {
+                                if matches!(v, Value::Null) && !spec.distinct_keeps_null() {
                                     continue;
                                 }
                                 charge_hash_key(meter, &v)?;
@@ -1371,7 +1371,15 @@ impl Engine {
                                 continue;
                             }
                             let group = &mut groups[gi];
-                            group.1[si].fold_charged(v, meter, &mut group.3)?;
+                            group.1[si].fold_charged_in(
+                                v,
+                                meter,
+                                &mut group.3,
+                                Some(AggSession {
+                                    exec: env.exec,
+                                    rng: env.rng,
+                                }),
+                            )?;
                         }
                     }
                     // Build one synthetic row per group of this set: each master grouping column's value
@@ -1389,6 +1397,10 @@ impl Engine {
                                 None => Value::Null,
                             });
                         }
+                        let sess = Some(AggSession {
+                            exec: env.exec,
+                            rng: env.rng,
+                        });
                         for (si, mut acc) in accs.into_iter().enumerate() {
                             // An ordered-set aggregate's percentile fraction (the direct argument) is
                             // evaluated PER GROUP here, against the synthetic row's grouping-key values
@@ -1426,11 +1438,11 @@ impl Engine {
                                     Acc::from_spec_unordered(spec, &self.session.time_zone);
                                 for v in sort_agg_order_rows(rows, order) {
                                     meter.checkpoint()?;
-                                    inner.fold_charged(v, meter, &mut charge)?;
+                                    inner.fold_charged_in(v, meter, &mut charge, sess)?;
                                 }
-                                inner.finalize(Some(&mut *meter))?
+                                inner.finalize_in(Some(&mut *meter), sess)?
                             } else {
-                                acc.finalize_metered(meter)?
+                                acc.finalize_metered_in(meter, sess)?
                             };
                             srow.push(result);
                         }

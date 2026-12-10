@@ -445,6 +445,15 @@ impl AggPlan {
     }
 }
 
+impl AggSpec {
+    /// [`AggPlan::distinct_keeps_null`], and a non-strict host aggregate's rule: its step sees a
+    /// NULL argument, so DISTINCT folds one NULL, as PostgreSQL's does.
+    pub(crate) fn distinct_keeps_null(&self) -> bool {
+        self.plan.distinct_keeps_null()
+            || (self.plan == AggPlan::Host && self.host.as_ref().is_some_and(|h| !h.step_strict()))
+    }
+}
+
 /// The resolve-time parameters of an ordered-set aggregate (spec/design/aggregates.md §13), kept
 /// off `AggPlan` (which is `Copy`/`Eq`). `desc` is the `WITHIN GROUP` sort direction; `frac` is the
 /// resolved **direct argument** (the percentile fraction) — resolved in the grouped context so it
@@ -680,6 +689,10 @@ pub(crate) enum Acc {
         call: std::sync::Arc<crate::host_aggregate::HostAggCall>,
         cur: Value,
         started: bool,
+        /// A moving aggregate's rows added and not removed (PostgreSQL's transValueCount).
+        count: i64,
+        /// Whether the last fold added its row.
+        added: bool,
     },
     /// An aggregate with an in-aggregate `ORDER BY` (aggregates.md §22): every passing input row's
     /// `[sort key…, argument]` tuple (collated text keys already replaced by their UCA sort key), in

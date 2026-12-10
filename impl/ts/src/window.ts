@@ -39,6 +39,8 @@ import {
   newAcc,
   storeValue,
   unfoldAcc,
+  unfoldHost,
+  bindHostSession,
 } from "./executor.ts";
 import { COSTS } from "./costs.ts";
 import { chargeHashKeys, chargeSortKey, chargeSortKeys } from "./key_meter.ts";
@@ -50,7 +52,7 @@ import { rangeTotalCmp } from "./range.ts";
 import { jsonNodeCmp } from "./json.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod } from "./types.ts";
 import type { ColType } from "./catalog.ts";
-import type { InputZone, ZoneRef } from "./timezone.ts";
+import type { InputZone } from "./timezone.ts";
 export function or3(
   a: "true" | "false" | "unknown",
   b: "true" | "false" | "unknown",
@@ -458,11 +460,15 @@ export function* materializeOrderExprsSteps(
 
 // windowAcc builds a fresh accumulator for an aggregate window function (plan "agg"): its resolved
 // aggregate plan, float width, json[b]_agg flags + operand type + session zone, and a text MIN/MAX's
-// comparison collation (spec/design/collation.md §1).
-function windowAcc(spec: WindowSpec, zone: ZoneRef): Acc {
+// comparison collation (spec/design/collation.md §1). A host aggregate's is bound to env's session
+// and statement (bindHostSession).
+function windowAcc(spec: WindowSpec, env: EvalEnv): Acc {
+  const zone = env.exec.session.timeZone;
   // A host window aggregate (extensibility.md §4.2.3): recomputed from the frame's start whenever it
-  // moves, as min/max are (it has no inverse).
-  if (spec.aggPlan === "hostAgg") return newHostAcc(spec.aggHost!);
+  // moves, as min/max are, unless its moving implementation was picked (its inverse removes a row).
+  if (spec.aggPlan === "hostAgg") {
+    return bindHostSession(newHostAcc(spec.aggHost!), env.exec, env.rng);
+  }
   const acc = newAcc(
     spec.aggPlan!,
     spec.aggFloatWidth ?? "f64",
@@ -734,7 +740,7 @@ export function* applyWindowStageSteps(
               }
             }
             if (np > 0) groups.push([s, np]);
-            const acc = windowAcc(spec, env.exec.session.timeZone);
+            const acc = windowAcc(spec, env);
             // What the running accumulator retains (memory.md §6.3), returned at the end of the
             // partition's pass.
             let accCharge = 0;
@@ -796,7 +802,7 @@ export function* applyWindowStageSteps(
               // skips a non-TRUE frame row.
               for (let pos = 0; pos < np; pos++) {
                 const [lo, hi] = ctx.bounds(pos, spec.frame);
-                const acc = windowAcc(spec, env.exec.session.timeZone);
+                const acc = windowAcc(spec, env);
                 let accCharge = 0;
                 for (let k = lo; k < hi; k++) {
                   if (ctx.isExcluded(pos, k, exclude)) continue;
@@ -812,9 +818,23 @@ export function* applyWindowStageSteps(
             } else {
               // SLIDING (monotone carry). removable aggregates un-fold the left edge; the rest
               // rebuild when lo advances (an expanding frame never advances lo, so it only adds).
-              const removable = spec.aggPlan === "countStar" || spec.aggPlan === "count";
-              let acc = windowAcc(spec, env.exec.session.timeZone);
+              // A host aggregate's moving implementation removes a leaving row with its inverse
+              // transition (resolveWindowCall's movingSafe picked it).
+              const hostMoving = spec.aggPlan === "hostAgg" && spec.aggHost!.isMoving;
+              const removable =
+                spec.aggPlan === "countStar" || spec.aggPlan === "count" || hostMoving;
+              let acc = windowAcc(spec, env);
               let accCharge = 0;
+              // rebuild refolds [lo, hi) into a fresh accumulator.
+              const rebuild = function* (lo: number, hi: number): Steps<void> {
+                acc = windowAcc(spec, env);
+                meter.releaseQuery(accCharge);
+                accCharge = 0;
+                for (let k = lo; k < hi; k++) {
+                  meter.charge(COSTS.windowFrameStep);
+                  accCharge += foldAccCharged(acc, yield* evalAt(k), meter);
+                }
+              };
               let curLo = 0;
               let curHi = 0;
               for (let pos = 0; pos < np; pos++) {
@@ -824,22 +844,30 @@ export function* applyWindowStageSteps(
                   // The carry assumes monotone bounds (window.md §6); a frame that moved backwards
                   // on either edge is rebuilt rather than carried, so a stale accumulator can never
                   // leak into a result.
-                  acc = windowAcc(spec, env.exec.session.timeZone);
-                  meter.releaseQuery(accCharge);
-                  accCharge = 0;
-                  for (let k = lo; k < hi; k++) {
-                    meter.charge(COSTS.windowFrameStep);
-                    accCharge += foldAccCharged(acc, yield* evalAt(k), meter);
-                  }
+                  yield* rebuild(lo, hi);
                 } else {
                   // Un-fold rows leaving on the left (invertible only; empty when lo === curLo) …
                   const remHi = Math.min(lo, curHi);
+                  let restarted = false;
                   for (let k = curLo; k < remHi; k++) {
                     meter.charge(COSTS.windowFrameStep);
-                    unfoldAcc(acc, yield* evalAt(k), meter);
+                    const v = yield* evalAt(k);
+                    if (!hostMoving) {
+                      unfoldAcc(acc, v, meter);
+                      continue;
+                    }
+                    const released = unfoldHost(acc, v, meter);
+                    if (released === null) {
+                      // The inverse could not remove the row (it returned NULL): refold the frame,
+                      // as PostgreSQL restarts the aggregate.
+                      yield* rebuild(lo, hi);
+                      restarted = true;
+                      break;
+                    }
+                    accCharge -= released;
                   }
                   // … and fold rows entering on the right.
-                  const addLo = Math.max(curHi, lo);
+                  const addLo = restarted ? hi : Math.max(curHi, lo);
                   for (let k = addLo; k < hi; k++) {
                     meter.charge(COSTS.windowFrameStep);
                     accCharge += foldAccCharged(acc, yield* evalAt(k), meter);

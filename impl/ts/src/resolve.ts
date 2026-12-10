@@ -130,6 +130,7 @@ import {
   reconcileHostMembership,
   resolveBinaryWithHosts,
   resolveGenericOperator,
+  resolveHostPrefixOperator,
   hostTypeNamed,
   noteHostInputCollation,
   resolveHostArrayCast,
@@ -3153,10 +3154,26 @@ function resolveUnaryExpr(
     return resolveGenericOperator(scope, e.symbol!, null, e.operand, ag, params);
   }
   if (e.op === "neg") {
-    const r = resolve(scope, e.operand, ctx, ag, params);
+    const m = markProbe(ag, params);
+    let r = resolve(scope, e.operand, ctx, ag, params);
     try {
       return negNode(r);
     } catch (err) {
+      const reg = hostRegistryOf(scope);
+      // The host prefix operators of `-` (builtin-registration.md §3.4 item 2), after the built-in
+      // one, as a binary operator's are (extensibility.md §4.2.2 step 2).
+      if (reg !== null && reg.prefixOperatorsFor("-").length > 0) {
+        rewindProbe(ag, params, m);
+        const h = resolveHostPrefixOperator(scope, "-", e.operand, ag, params);
+        if (h !== null) return h;
+        rewindProbe(ag, params, m);
+        r = resolve(scope, e.operand, ctx, ag, params);
+        try {
+          return negNode(r);
+        } catch {
+          // the first error stands
+        }
+      }
       // A host operand converts through its implicit cast into unary minus's family
       // (extensibility.md §4.2.2 step 3, host-types.md §5.2); the first error stands otherwise.
       const converted = hostNegNode(scope, r, params);

@@ -2827,9 +2827,34 @@ pub struct HostOperator {
     pub(crate) commutator: Option<String>,
     pub(crate) negator: Option<String>,
     pub(crate) selectivity: Selectivity,
+    /// A prefix operator ([`prefix`](Self::prefix)): `left` is unset.
+    pub(crate) prefix: bool,
 }
 
 impl HostOperator {
+    /// The prefix operator `symbol` over an operand of type `operand` (PostgreSQL's CREATE
+    /// OPERATOR without LEFTARG), computed by the registered host function `function` taking
+    /// exactly `(operand)`: `~ x`, `- x`. The symbol is unary minus or any symbol the grammar parses
+    /// as a prefix operator (grammar.md §4) — not one it parses only as infix (`+`, `*`, `/`, `%`,
+    /// `^`, a comparison). It starts with no negator and the [`Selectivity::Opaque`] class; a
+    /// prefix operator has no commutator.
+    pub fn prefix(
+        symbol: impl Into<String>,
+        function: impl Into<String>,
+        operand: impl Into<String>,
+    ) -> Self {
+        HostOperator {
+            symbol: symbol.into(),
+            function: function.into(),
+            left: String::new(),
+            right: operand.into(),
+            commutator: None,
+            negator: None,
+            selectivity: Selectivity::Opaque,
+            prefix: true,
+        }
+    }
+
     /// The binary operator `symbol` over operands of types `left` and `right`, computed by the
     /// registered host function `function` taking exactly `(left, right)`. It starts with no
     /// commutator, no negator and the [`Selectivity::Opaque`] class.
@@ -2847,6 +2872,7 @@ impl HostOperator {
             commutator: None,
             negator: None,
             selectivity: Selectivity::Opaque,
+            prefix: false,
         }
     }
 
@@ -2907,6 +2933,24 @@ pub(crate) fn overloadable_symbol(symbol: &str) -> bool {
             crate::lexer::operator_token(symbol),
             crate::token::Token::Op(_)
         )
+}
+
+/// Whether `symbol` has a prefix form a host or a database may bind (builtin-registration.md §3.4
+/// item 2): unary minus, or a symbol the grammar parses as a prefix operator (grammar.md §4) — a
+/// generic operator, or a symbol jed ranks at the "any other operator" or pattern rung. The closed
+/// comparison and pattern operators (D8) are infix forms: a prefix `~` is not the regular-expression
+/// match.
+pub(crate) fn prefix_symbol(symbol: &str) -> bool {
+    symbol == "-"
+        || crate::parser::prefix_operator_symbol(&crate::lexer::operator_token(symbol)).is_some()
+}
+
+/// Whether a built-in prefix operator accepts an operand of type `t`: unary minus over the numeric
+/// families and interval, the only built-in prefix operator.
+pub(crate) fn builtin_prefix_accepts(symbol: &str, t: &crate::executor::ResolvedType) -> bool {
+    symbol == "-"
+        && !matches!(t, crate::executor::ResolvedType::Host(_))
+        && crate::executor::neg_accepts(t)
 }
 
 /// The registry-side state of the host types, casts and operators (the functions live beside them
@@ -3289,6 +3333,13 @@ impl HostTypeRegistry {
         self.catalog_casts.iter().find(|c| {
             c.context >= ctx && c.src_rt.as_ref() == Some(from) && c.dst_rt.as_ref() == Some(to)
         })
+    }
+
+    /// The index of the prefix host operator `symbol` over `(right)` in `operators`.
+    pub(crate) fn prefix_operator_index(&self, symbol: &str, right: &SigType) -> Option<usize> {
+        self.operators
+            .iter()
+            .position(|o| o.symbol == symbol && o.prefix && o.right == *right)
     }
 
     /// The index of the host operator `symbol` over `(left, right)` in `operators`.

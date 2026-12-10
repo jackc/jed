@@ -133,7 +133,7 @@ fn generic_operator_messages() {
             "ERROR 42883: operator does not exist: || text",
         ),
         (
-            "SELECT ~ 'x'",
+            "SELECT ~ 'x'::text",
             "ERROR 42883: operator does not exist: ~ text",
         ),
         (

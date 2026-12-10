@@ -732,9 +732,10 @@ Not overloadable:
 - **Prefix forms of the infix-only symbols** (`+`, `*`, `/`, `<`, …): the grammar parses them only
   as infix, so a prefix registration under one is `0A000`.
 
-**Prefix operators** ([builtin-registration.md §3.4 item 2](builtin-registration.md); built in the
-Go core 2026-12-09, Rust and TypeScript following). A host binds a prefix symbol to a registered
-one-argument function: Go `NewHostPrefixOperator(symbol, function, operand)`, registered with
+**Prefix operators** ([builtin-registration.md §3.4 item 2](builtin-registration.md); built
+2026-12-09). A host binds a prefix symbol to a registered one-argument function: Go
+`NewHostPrefixOperator(symbol, function, operand)`, Rust `HostOperator::prefix(symbol, function,
+operand)`, TypeScript `{ symbol, function, right, prefix: true }`, registered with
 `RegisterOperator` (Rust and TS following). The symbol is `-` or any symbol that lexes as one
 operator token and parses in prefix position (`~`, `!!`, `@-`, …; PostgreSQL's `~inet`); the
 function takes exactly the operand type (`42883`). The facts are a binary operator's where
@@ -850,7 +851,7 @@ does. A strict aggregate:
 | final | `Fn(&mut HostContext, &Value) -> Result<Value>` | `func(ctx *HostContext, state Value) (Value, error)` | `(ctx: HostContext, state: Value) => Value` |
 | create | `HostAggregate::new(name, args, state, result, step)`, `HostAggregate::lanes(…)` | `NewHostAggregate(…)`, `NewHostLaneAggregate(…)` | `{ name, args, state, result, step \| laneStep, … }` |
 | options | `.initial(v)`, `.final_fn(f)`, `.order_dependent()`, `.cost(c)`, `.component_id(id)` | `.WithInitial(v)`, `.WithFinal(f)`, `.OrderDependent()`, `.WithCost(c)`, `.WithComponentID(id)` | `initial`, `final`, `orderDependent`, `cost`, `componentId` |
-| extras (Go built; Rust, TS following) | (following) | `.WithStrict(bool)`, `.WithVolatility(v)`, `.KeepsInputs()`, `.WithMoving(stateType, step, inverse)`, `.WithMovingInitial(v)`, `.WithMovingFinal(f)` | (following) |
+| extras | `.strict(bool)`, `.volatility(v)`, `.keeps_inputs()`, `.moving(state_type, step, inverse)`, `.moving_initial(v)`, `.moving_final(f)` | `.WithStrict(bool)`, `.WithVolatility(v)`, `.KeepsInputs()`, `.WithMoving(stateType, step, inverse)`, `.WithMovingInitial(v)`, `.WithMovingFinal(f)` | `strict`, `volatility`, `keepsInputs`, `movingState`, `movingStep`, `movingInverse`, `movingInitial`, `movingFinal` |
 | register | `EnvironmentBuilder::register_aggregate` | `EnvironmentBuilder.RegisterAggregate` | `registerAggregate` |
 
 A lane step folds `n ≥ 1` rows (lanes as in §4.2.1 *Lane kernels*) into the state in row order and

@@ -105,92 +105,182 @@ fn host_aggregate_registration_errors() {
         Box::new(|_ctx: &mut jed::HostContext<'_>, state: &Value| Ok(state.clone()))
     };
     let none: Vec<&str> = Vec::new();
-    let cases: Vec<(&str, HostAggregate, &str)> = vec![
-        (
-            "unknown arg type",
-            HostAggregate::new("a", vec!["nope"], "i64", "i64", keep()),
-            "42704",
-        ),
-        (
-            "unknown state type",
-            HostAggregate::new("a", vec!["i64"], "nope", "i64", keep()),
-            "42704",
-        ),
-        (
-            "unknown result type",
-            HostAggregate::new("a", vec!["i64"], "i64", "nope", keep()).final_fn(fin()),
-            "42704",
-        ),
-        (
-            "negative cost",
-            HostAggregate::new("a", vec!["i64"], "i64", "i64", keep()).cost(-1),
-            "22023",
-        ),
-        (
-            "no args",
-            HostAggregate::new("a", none, "i64", "i64", keep()).initial(Value::Int(0)),
-            "22023",
-        ),
-        (
-            "lane step without lane form",
-            HostAggregate::lanes("a", vec!["interval"], "interval", "interval", lane_keep()),
-            "22023",
-        ),
-        (
-            "no final, state is not result",
-            HostAggregate::new("a", vec!["i64"], "i64", "text", keep()),
-            "22023",
-        ),
-        (
-            "no initial, first arg is not state",
-            HostAggregate::new("a", vec!["i32"], "i64", "i64", keep()),
-            "22023",
-        ),
-        (
-            "NULL initial",
-            HostAggregate::new("a", vec!["i64"], "i64", "i64", keep()).initial(Value::Null),
-            "22023",
-        ),
-        (
-            "initial of another type",
-            HostAggregate::new("a", vec!["i64"], "i64", "i64", keep())
-                .initial(Value::Text("x".into())),
-            "22023",
-        ),
-        (
-            "built-in scalar name",
-            HostAggregate::new("abs", vec!["i64"], "i64", "i64", keep()),
-            "42723",
-        ),
-        (
-            "hand-resolved built-in name",
-            HostAggregate::new("timezone", vec!["i64"], "i64", "i64", keep()),
-            "42723",
-        ),
-        (
-            "window function name",
-            HostAggregate::new("row_number", vec!["i64"], "i64", "i64", keep()),
-            "42723",
-        ),
-        (
-            "ordered-set name",
-            HostAggregate::new("percentile_cont", vec!["i64"], "i64", "i64", keep()),
-            "42723",
-        ),
-        (
-            "set-returning name",
-            HostAggregate::new("generate_series", vec!["i64"], "i64", "i64", keep()),
-            "42723",
-        ),
-        (
-            "grouping",
-            HostAggregate::new("grouping", vec!["i64"], "i64", "i64", keep()),
-            "42723",
-        ),
-    ];
+    let cases: Vec<(&str, HostAggregate, &str)> =
+        vec![
+            (
+                "unknown arg type",
+                HostAggregate::new("a", vec!["nope"], "i64", "i64", keep()),
+                "42704",
+            ),
+            (
+                "unknown state type",
+                HostAggregate::new("a", vec!["i64"], "nope", "i64", keep()),
+                "42704",
+            ),
+            (
+                "unknown result type",
+                HostAggregate::new("a", vec!["i64"], "i64", "nope", keep()).final_fn(fin()),
+                "42704",
+            ),
+            (
+                "negative cost",
+                HostAggregate::new("a", vec!["i64"], "i64", "i64", keep()).cost(-1),
+                "22023",
+            ),
+            (
+                "no args, strict, no initial",
+                HostAggregate::new("a", none.clone(), "i64", "i64", keep()),
+                "22023",
+            ),
+            (
+                "family argument",
+                HostAggregate::new("a", vec!["family:integer"], "i64", "i64", keep())
+                    .initial(Value::Int(0)),
+                "22023",
+            ),
+            (
+                "polymorphic result, no polymorphic argument",
+                HostAggregate::new("a", vec!["i64"], "i64", "anyelement", keep()).final_fn(fin()),
+                "42P13",
+            ),
+            (
+                "polymorphic state, no polymorphic argument",
+                HostAggregate::new("a", vec!["i64"], "anyarray", "i64", keep()).final_fn(fin()),
+                "42P13",
+            ),
+            (
+                "moving initial without moving",
+                HostAggregate::new("a", vec!["i64"], "i64", "i64", keep())
+                    .moving_initial(Value::Int(0)),
+                "22023",
+            ),
+            (
+                "unknown moving state type",
+                HostAggregate::new("a", vec!["i64"], "i64", "i64", keep()).moving(
+                    "nope",
+                    keep(),
+                    keep(),
+                ),
+                "42704",
+            ),
+            (
+                "moving state is not result, no moving final",
+                HostAggregate::new("a", vec!["i64"], "i64", "i64", keep())
+                    .moving("text", keep(), keep())
+                    .moving_initial(Value::Text(String::new())),
+                "22023",
+            ),
+            (
+                "moving, strict, no moving initial, first arg is not the moving state",
+                HostAggregate::new("a", vec!["i64"], "i64", "i64", keep())
+                    .moving("i32", keep(), keep())
+                    .moving_final(fin()),
+                "22023",
+            ),
+            (
+                "NULL moving initial",
+                HostAggregate::new("a", vec!["i64"], "i64", "i64", keep())
+                    .moving("i64", keep(), keep())
+                    .moving_initial(Value::Null),
+                "22023",
+            ),
+            (
+                "moving initial of another type",
+                HostAggregate::new("a", vec!["i64"], "i64", "i64", keep())
+                    .moving("i64", keep(), keep())
+                    .moving_initial(Value::Text("x".into())),
+                "22023",
+            ),
+            (
+                "polymorphic with a moving implementation",
+                HostAggregate::new("a", vec!["anyelement"], "anyelement", "anyelement", keep())
+                    .moving("i64", keep(), keep()),
+                "22023",
+            ),
+            (
+                "lane step without lane form",
+                HostAggregate::lanes("a", vec!["interval"], "interval", "interval", lane_keep()),
+                "22023",
+            ),
+            (
+                "no final, state is not result",
+                HostAggregate::new("a", vec!["i64"], "i64", "text", keep()),
+                "22023",
+            ),
+            (
+                "no initial, first arg is not state",
+                HostAggregate::new("a", vec!["i32"], "i64", "i64", keep()),
+                "22023",
+            ),
+            (
+                "NULL initial",
+                HostAggregate::new("a", vec!["i64"], "i64", "i64", keep()).initial(Value::Null),
+                "22023",
+            ),
+            (
+                "initial of another type",
+                HostAggregate::new("a", vec!["i64"], "i64", "i64", keep())
+                    .initial(Value::Text("x".into())),
+                "22023",
+            ),
+            (
+                "built-in scalar name",
+                HostAggregate::new("abs", vec!["i64"], "i64", "i64", keep()),
+                "42723",
+            ),
+            (
+                "hand-resolved built-in name",
+                HostAggregate::new("timezone", vec!["i64"], "i64", "i64", keep()),
+                "42723",
+            ),
+            (
+                "window function name",
+                HostAggregate::new("row_number", vec!["i64"], "i64", "i64", keep()),
+                "42723",
+            ),
+            (
+                "ordered-set name",
+                HostAggregate::new("percentile_cont", vec!["i64"], "i64", "i64", keep()),
+                "42723",
+            ),
+            (
+                "set-returning name",
+                HostAggregate::new("generate_series", vec!["i64"], "i64", "i64", keep()),
+                "42723",
+            ),
+            (
+                "grouping",
+                HostAggregate::new("grouping", vec!["i64"], "i64", "i64", keep()),
+                "42723",
+            ),
+        ];
     for (name, agg, want) in cases {
         let got = code_of(Environment::builder().register_aggregate(agg));
         assert_eq!(got, want, "{name}");
+    }
+
+    // The extras that register: name(*) with an initial state, a non-strict aggregate without one
+    // (its state starts NULL), a polymorphic one and a moving one.
+    for agg in [
+        HostAggregate::new("star", none.clone(), "i64", "i64", keep()).initial(Value::Int(0)),
+        HostAggregate::new("loose", vec!["i32"], "i64", "i64", keep()).strict(false),
+        HostAggregate::new(
+            "poly",
+            vec!["anycompatible"],
+            "anycompatiblearray",
+            "anycompatiblearray",
+            keep(),
+        )
+        .strict(false),
+        HostAggregate::new("mov", vec!["i64"], "i64", "i64", keep())
+            .moving("i64", keep(), keep())
+            .keeps_inputs()
+            .volatility(jed::Volatility::Stable),
+    ] {
+        assert_eq!(
+            code_of(Environment::builder().register_aggregate(agg)),
+            "ok"
+        );
     }
 
     // A built-in plain aggregate's name is overloadable.

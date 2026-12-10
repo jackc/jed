@@ -154,7 +154,7 @@ impl Snapshot {
         for d in self.aggregates_sorted() {
             let mut ts: Vec<&str> = vec![&d.stype];
             ts.extend(d.args.iter().map(String::as_str));
-            if names(&ts) {
+            if names(&ts) || (!d.mstype.is_empty() && names(&[&d.mstype])) {
                 set.aggs.push(Arc::clone(d));
             }
         }
@@ -192,8 +192,17 @@ impl Snapshot {
         for d in self.aggregates_sorted() {
             let mut step = vec![d.stype.clone()];
             step.extend(d.args.iter().cloned());
+            let mut mstep = vec![d.mstype.clone()];
+            mstep.extend(d.args.iter().cloned());
             if names(&d.sfunc, &step)
                 || (!d.finalfunc.is_empty() && names(&d.finalfunc, std::slice::from_ref(&d.stype)))
+                || (!d.msfunc.is_empty()
+                    && (names(&d.msfunc, &mstep)
+                        || names(&d.minvfunc, &mstep)
+                        || (!d.mfinalfunc.is_empty()
+                            && names(&d.mfinalfunc, std::slice::from_ref(&d.mstype)))))
+                || (!d.combinefunc.is_empty()
+                    && names(&d.combinefunc, &[d.stype.clone(), d.stype.clone()]))
             {
                 out.aggs.push(Arc::clone(d));
             }
@@ -303,8 +312,9 @@ impl Engine {
                 format!("\"{sym}\" is not an operator"),
             ));
         }
-        if !crate::host_type::overloadable_symbol(&sym) {
-            // Comparison and pattern operators are closed (D8).
+        if co.left.is_some() && !crate::host_type::overloadable_symbol(&sym) {
+            // Binary comparison and pattern operators are closed (D8); their prefix forms are not
+            // those operators (builtin-registration.md §3.4 item 2).
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
                 format!("operator {sym} cannot be overloaded"),
@@ -323,9 +333,7 @@ impl Engine {
             return Err(invalid("operator argument types must be specified".into()));
         };
         let prefix = co.left.is_none();
-        if prefix
-            && crate::parser::prefix_operator_symbol(&crate::lexer::operator_token(&sym)).is_none()
-        {
+        if prefix && !crate::host_type::prefix_symbol(&sym) {
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
                 format!(
@@ -373,6 +381,7 @@ impl Engine {
         if snap.operator_def(&d.key()).is_some()
             || operator_index(ops, &sym, lt.as_ref(), &rt, prefix).is_some()
             || (!prefix && builtin_operator_accepts_def(&sym, lt.as_ref().unwrap(), &rt))
+            || (prefix && crate::host_type::builtin_prefix_accepts(&sym, rt.rt()))
         {
             return Err(EngineError::new(
                 SqlState::DuplicateFunction,
@@ -390,11 +399,6 @@ impl Engine {
                     ),
                 ));
             };
-            if prefix {
-                return Err(invalid(
-                    "only binary operators can have restriction selectivity".into(),
-                ));
-            }
             if !boolean {
                 return Err(invalid(
                     "only boolean operators can have restriction selectivity".into(),
@@ -601,10 +605,37 @@ impl Engine {
         if ca.sfunc.is_empty() {
             return Err(invalid("aggregate sfunc must be specified"));
         }
-        if ca.args.is_empty() {
+        // The moving-aggregate attributes come together, by PostgreSQL's DefineAggregate checks.
+        if ca.mstype.is_some() {
+            if ca.msfunc.is_empty() {
+                return Err(invalid(
+                    "aggregate msfunc must be specified when mstype is specified",
+                ));
+            }
+            if ca.minvfunc.is_empty() {
+                return Err(invalid(
+                    "aggregate minvfunc must be specified when mstype is specified",
+                ));
+            }
+        } else {
+            for (attr, set) in [
+                ("msfunc", !ca.msfunc.is_empty()),
+                ("minvfunc", !ca.minvfunc.is_empty()),
+                ("mfinalfunc", !ca.mfinalfunc.is_empty()),
+                ("minitcond", ca.minitcond.is_some()),
+            ] {
+                if set {
+                    return Err(invalid(&format!(
+                        "aggregate {attr} must not be specified without mstype"
+                    )));
+                }
+            }
+        }
+        if ca.args.is_empty() && !ca.star {
+            // PostgreSQL's grammar takes name() only as DROP's spelling; CREATE writes name(*).
             return Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                "an aggregate without arguments is not supported",
+                SqlState::SyntaxError,
+                "syntax error at or near \")\"",
             ));
         }
         let snap = self.read_snap();
@@ -615,46 +646,94 @@ impl Engine {
             stype: String::new(),
             finalfunc: ca.finalfunc.clone(),
             initcond: ca.initcond.clone(),
+            msfunc: ca.msfunc.clone(),
+            minvfunc: ca.minvfunc.clone(),
+            mstype: String::new(),
+            mfinalfunc: ca.mfinalfunc.clone(),
+            minitcond: ca.minitcond.clone(),
+            combinefunc: ca.combinefunc.clone(),
         };
         let mut args = Vec::with_capacity(ca.args.len());
         for a in &ca.args {
-            let t = snap.declared_def_type("an aggregate", a)?;
+            let t = snap.declared_agg_type(a)?;
             d.args.push(t.sp.clone());
             args.push(t);
         }
-        let state = snap.declared_def_type("an aggregate", stype)?;
+        let state = snap.declared_agg_type(stype)?;
         d.stype = state.sp.clone();
-        let mut step_args = vec![state.clone()];
-        step_args.extend(args.iter().cloned());
-        let Some(sf) = snap.def_function(reg, &ca.sfunc, &step_args) else {
-            return Err(EngineError::new(
-                SqlState::UndefinedFunction,
-                format!(
-                    "function {}({}) does not exist",
-                    ca.sfunc,
-                    def_types_display(&step_args)
-                ),
-            ));
+        // A polymorphic state or result needs an argument that determines it (PostgreSQL's
+        // check_valid_polymorphic_signature, 42P13).
+        let poly = any_poly(&args);
+        let slots = def_slots(&args);
+        let poly_rule = |t: &DefType, what: &str| -> Result<()> {
+            if !t.poly() {
+                return Ok(());
+            }
+            match crate::executor::parse_host_result(
+                &reg.hosts,
+                &ca.name,
+                &crate::host_type::DeclaredType::Named(t.sp.clone()),
+                &slots,
+            ) {
+                Ok(_) => Ok(()),
+                Err(e) if e.state == SqlState::InvalidFunctionDefinition => {
+                    Err(invalid(&format!("cannot determine {what} data type")))
+                }
+                Err(e) => Err(e),
+            }
         };
-        let sfn = reg.function(sf);
-        if snap.function_result(reg, sfn) != *state.rt() {
-            return Err(EngineError::new(
-                SqlState::DatatypeMismatch,
-                format!(
-                    "return type of transition function {} is not {}",
-                    ca.sfunc, state.sp
-                ),
-            ));
-        }
-        if let Some(why) = agg_function_usable(sfn) {
+        poly_rule(&state, "transition")?;
+        if poly && ca.mstype.is_some() {
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
-                format!(
-                    "function {} cannot be an aggregate's transition function: {why}",
-                    ca.sfunc
-                ),
+                "a polymorphic aggregate has no moving-aggregate implementation",
             ));
         }
+        // A transition function over (st, args…): it must return st and be usable.
+        let transition = |name: &str, st: &DefType, what: &str| -> Result<usize> {
+            let mut step_args = vec![st.clone()];
+            step_args.extend(args.iter().cloned());
+            let Some(f) = snap.def_function(reg, name, &step_args) else {
+                return Err(EngineError::new(
+                    SqlState::UndefinedFunction,
+                    format!(
+                        "function {name}({}) does not exist",
+                        def_types_display(&step_args)
+                    ),
+                ));
+            };
+            let func = reg.function(f);
+            if !snap.function_returns(reg, func, st) {
+                return Err(EngineError::new(
+                    SqlState::DatatypeMismatch,
+                    format!("return type of {what} function {name} is not {}", st.sp),
+                ));
+            }
+            if let Some(why) = agg_function_usable(func) {
+                return Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    format!("function {name} cannot be an aggregate's {what} function: {why}"),
+                ));
+            }
+            Ok(f)
+        };
+        // A strict transition without an initial state adopts the first argument as the state, so
+        // the state must be of its type (PostgreSQL's 42P13).
+        let omitted = |f: usize, st: &DefType, init: &Option<String>| -> Result<()> {
+            if reg.function(f).strict
+                && init.is_none()
+                && args.first().is_none_or(|a0| !same_def_type(a0, st))
+            {
+                return Err(invalid(
+                    "must not omit initial value when transition function is strict and transition type is not compatible with input type",
+                ));
+            }
+            Ok(())
+        };
+        let sf = transition(&ca.sfunc, &state, "transition")?;
+        omitted(sf, &state, &ca.initcond)?;
+        // The plain implementation's result: the final function's, or the state.
+        let (mut result, mut result_sp) = (state.rt().clone(), state.sp.clone());
         if !ca.finalfunc.is_empty() {
             let Some(ff) = snap.def_function(reg, &ca.finalfunc, std::slice::from_ref(&state))
             else {
@@ -672,32 +751,103 @@ impl Engine {
                     ),
                 ));
             }
-        }
-        if let Some(ic) = &ca.initcond {
-            let v = snap.parse_def_text(&state, ic)?;
-            if let Some(dom) = &state.b.domain {
-                // PostgreSQL reads the initial condition by the domain's input, its constraints
-                // included (23514).
-                let du = crate::catalog::DomainUse {
-                    name: dom.clone(),
-                    element: state.b.domain_array,
-                };
-                let dt = state.b.dt.clone().expect("a concrete type");
-                if let Some(plan) = self.domain_plan(&dt, Some(&du), &mut ParamTypes::default())? {
-                    self.apply_domain_plan_for_check(&plan, &v)?;
-                }
+            (result, result_sp) = snap.function_result_sp(reg, reg.function(ff));
+            if let Some(rt) = snap.agg_type_of(&snap.function_result_spelling(reg.function(ff))) {
+                poly_rule(&rt, "result")?;
             }
-        } else if args[0].rt() != state.rt() {
-            return Err(invalid(
-                "must not omit initial value when transition function is strict and transition type is not compatible with input type",
-            ));
         }
-        let want = def_rts(&args);
-        let dup = snap.aggregate_def(&d.key()).is_some()
-            || reg
-                .aggregates
-                .iter()
-                .any(|a| a.name == d.name && a.def.is_none() && a.arg_resolved(reg) == want);
+        if let Some(mstype) = &ca.mstype {
+            let mstate = snap.declared_def_type("an aggregate", mstype)?;
+            d.mstype = mstate.sp.clone();
+            let mf = transition(&ca.msfunc, &mstate, "transition")?;
+            omitted(mf, &mstate, &ca.minitcond)?;
+            let inv = transition(&ca.minvfunc, &mstate, "inverse transition")?;
+            if reg.function(mf).strict != reg.function(inv).strict {
+                return Err(invalid(
+                    "strictness of aggregate's forward and inverse transition functions must match",
+                ));
+            }
+            let (mut mresult, mut mresult_sp) = (mstate.rt().clone(), mstate.sp.clone());
+            if !ca.mfinalfunc.is_empty() {
+                let Some(mff) =
+                    snap.def_function(reg, &ca.mfinalfunc, std::slice::from_ref(&mstate))
+                else {
+                    return Err(EngineError::new(
+                        SqlState::UndefinedFunction,
+                        format!("function {}({}) does not exist", ca.mfinalfunc, mstate.sp),
+                    ));
+                };
+                if let Some(why) = agg_function_usable(reg.function(mff)) {
+                    return Err(EngineError::new(
+                        SqlState::FeatureNotSupported,
+                        format!(
+                            "function {} cannot be an aggregate's moving final function: {why}",
+                            ca.mfinalfunc
+                        ),
+                    ));
+                }
+                (mresult, mresult_sp) = snap.function_result_sp(reg, reg.function(mff));
+            }
+            if mresult != result {
+                return Err(invalid(&format!(
+                    "moving-aggregate implementation returns type {mresult_sp}, but plain implementation returns type {result_sp}"
+                )));
+            }
+            if let Some(ic) = &ca.minitcond {
+                self.read_init_cond(&snap, &mstate, ic)?;
+            }
+        }
+        if !ca.combinefunc.is_empty() {
+            // Recorded, never called: jed combines no partial states (memory.md §6.6.1).
+            let Some(cf) = snap.def_function(reg, &ca.combinefunc, &[state.clone(), state.clone()])
+            else {
+                return Err(EngineError::new(
+                    SqlState::UndefinedFunction,
+                    format!(
+                        "function {}({}, {}) does not exist",
+                        ca.combinefunc, state.sp, state.sp
+                    ),
+                ));
+            };
+            if !snap.function_returns(reg, reg.function(cf), &state) {
+                return Err(EngineError::new(
+                    SqlState::DatatypeMismatch,
+                    format!(
+                        "return type of combine function {} is not {}",
+                        ca.combinefunc, state.sp
+                    ),
+                ));
+            }
+        }
+        if let Some(ic) = &ca.initcond
+            && !state.poly()
+        {
+            // A polymorphic state's initial condition is read at each call, as its bound type
+            // (PostgreSQL reads it at run time).
+            self.read_init_cond(&snap, &state, ic)?;
+        }
+        let mut dup = snap.aggregate_def(&d.key()).is_some();
+        let want = if poly { Vec::new() } else { def_rts(&args) };
+        for a in reg.aggregates.iter() {
+            if a.name != d.name || a.def.is_some() {
+                continue;
+            }
+            if poly {
+                if let Some(g) = &a.gen_sig
+                    && g.slots.len() == args.len()
+                    && g.slots
+                        .iter()
+                        .zip(&args)
+                        .all(|(sl, t)| sl.name() == t.b.slot().name())
+                {
+                    dup = true;
+                }
+                continue;
+            }
+            if a.gen_sig.is_none() && a.arg_resolved(reg) == want {
+                dup = true;
+            }
+        }
         if dup {
             return Err(EngineError::new(
                 SqlState::DuplicateFunction,
@@ -709,6 +859,23 @@ impl Engine {
         }
         self.working_mut().put_aggregate(d);
         Ok(())
+    }
+
+    /// Read an aggregate's initial condition as state type `t` (22P02 for text it does not read),
+    /// by a domain's input, its constraints included (23514), as PostgreSQL reads it.
+    fn read_init_cond(&self, snap: &Snapshot, t: &DefType, text: &str) -> Result<Value> {
+        let v = snap.parse_def_text(t, text)?;
+        if let Some(dom) = &t.b.domain {
+            let du = crate::catalog::DomainUse {
+                name: dom.clone(),
+                element: t.b.domain_array,
+            };
+            let dt = t.b.dt.clone().expect("a concrete type");
+            if let Some(plan) = self.domain_plan(&dt, Some(&du), &mut ParamTypes::default())? {
+                self.apply_domain_plan_for_check(&plan, &v)?;
+            }
+        }
+        Ok(v)
     }
 
     // ---- DROP AGGREGATE -------------------------------------------------------------------------
@@ -750,11 +917,9 @@ impl Engine {
                     }
                     if let Some(dts) = snap.def_types_of(&types) {
                         let want = def_rts(&dts);
-                        if base
-                            .aggregates
-                            .iter()
-                            .any(|a| a.name == r.name && a.arg_resolved(base) == want)
-                        {
+                        if base.aggregates.iter().any(|a| {
+                            a.name == r.name && a.gen_sig.is_none() && a.arg_resolved(base) == want
+                        }) {
                             return Err(system());
                         }
                     }

@@ -86,6 +86,9 @@ const cases: Record<string, Example> = {
   },
   "host-function-lanes": { output: ["host function lanes verified"] },
   "host-aggregates": { output: ["north 25 [gift]", "south 4 [bulk]", "host aggregates verified"] },
+  "host-aggregate-extras": {
+    output: ["1 5 1 4", "2 5 1 4", "3 7 1 4", "4 8 1 4", "host aggregate extras verified"],
+  },
   "host-types": { output: ["host types verified"] },
   "host-type-classes": { output: ["host type classes verified"] },
   "host-type-keys": { output: ["host type keys verified"] },
@@ -359,7 +362,22 @@ try {
   await db.close();
 }
 `
-                                  : 'await import("./example.ts");\n';
+                                  : topic === "host-aggregate-extras"
+                                    ? `import assert from "node:assert/strict";
+import { createMemoryDatabase } from "jed-ts";
+const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
+try {
+  await db.execute("CREATE TABLE reading (id i32 PRIMARY KEY, v i64)");
+  await db.execute("INSERT INTO reading VALUES (1, 5), (2, NULL), (3, 7), (4, 1)");
+  const rows = await db.all("SELECT id, msum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s, missing(v) OVER () AS m, rows(*) OVER () AS n FROM reading ORDER BY id");
+  for (const r of rows) console.log(\`\${r.id} \${r.s} \${r.m} \${r.n}\`);
+  assert.deepEqual(rows.map((r) => r.s), [5n, 5n, 7n, 8n]);
+  console.log("host aggregate extras verified");
+} finally {
+  await db.close();
+}
+`
+                                    : 'await import("./example.ts");\n';
       writeFileSync(join(directory, "run.mjs"), launcher);
       // A leaked execution worker keeps the child alive and fails the timeout.
       const { stdout } = await run(process.execPath, ["run.mjs"], {

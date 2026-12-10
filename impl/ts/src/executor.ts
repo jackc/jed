@@ -486,6 +486,7 @@ import { type PrivilegeSet, Privileges } from "./privileges.ts";
 import type { HostFunctions, HostFuncEntry, Volatility } from "./extension.ts";
 import {
   boundSignature,
+  boundSlot,
   boundSlots,
   checkContract,
   cutArraySuffix,
@@ -541,6 +542,7 @@ import {
   setReturningFamilies,
   sigColType,
   sigOfResolved,
+  hostInputCollation,
   sigResolved,
 } from "./host_resolve.ts";
 import {
@@ -605,7 +607,9 @@ import {
   type CallArg,
   type GenericBinding,
   type GenericCall,
+  NO_SIG,
   parseHostResult,
+  slotName,
   slotPairs,
 } from "./host_signature.ts";
 import { type ScriptSummary, splitStatements } from "./split.ts";
@@ -625,11 +629,12 @@ import {
   rewriteColumnIdentifier,
   rewriteTableQualifier,
   textNamesIdentifier,
-  prefixOperatorSymbol,
+  prefixSymbol,
 } from "./parser.ts";
 import { charCount, isOperatorSymbol, lex, operatorToken } from "./lexer.ts";
 import {
   type AggDef,
+  aggArgList,
   aggCreateStatement,
   aggDisplay,
   aggFunctionUsable,
@@ -642,8 +647,13 @@ import {
   castDisplay,
   castFunctionUsable,
   castKey,
+  aggTypeOf,
+  anyPoly,
+  declaredAggType,
   declaredDefType,
   dedupeDefSet,
+  defPoly,
+  defSlots,
   type DefSet,
   type DefType,
   defFunction,
@@ -662,6 +672,9 @@ import {
   emptyDefSet,
   functionArgTypes,
   functionResult,
+  functionResultNamed,
+  functionResultSpelling,
+  functionReturns,
   operatorIndex,
   operCreateStatement,
   type OperDef,
@@ -671,6 +684,7 @@ import {
   operPrefix,
   parseDefText,
   resolvedTypesEqual,
+  sameDefType,
   tableRowTypeDefinitions,
 } from "./opdef.ts";
 import type { Token } from "./token.ts";
@@ -811,7 +825,7 @@ import {
 } from "./operator_facts.ts";
 import { type StmtRng, newTxClock } from "./seam.ts";
 import type { HostInputColl } from "./host_context.ts";
-import type { HostCallInfo } from "./host_typeinfo.ts";
+import { callInfoOf, type HostCallInfo } from "./host_typeinfo.ts";
 import { ginJsonbIndexTerms, ginJsonbKeyTerm } from "./gin_jsonb.ts";
 import {
   ginDecodeRun,
@@ -1850,6 +1864,13 @@ function effectiveLink(linked: string, d: OperDef | undefined, commutator: boole
 function selectivityNamed(name: string): OperatorSelectivity | null {
   const l = name.replace(/[A-Z]/g, (c) => c.toLowerCase());
   return l === "opaque" || l === "match" || l === "matching" ? l : null;
+}
+
+// builtinPrefixAcceptsRT reports whether a built-in prefix operator accepts an operand of type t:
+// unary minus over the numeric families and interval, the only built-in prefix operator.
+function builtinPrefixAcceptsRT(symbol: string, t: ResolvedType): boolean {
+  if (symbol !== "-") return false;
+  return t.kind === "int" || t.kind === "decimal" || t.kind === "float" || t.kind === "interval";
 }
 
 // overloadableSymbol reports a symbol a definition may bind: a generic operator, or a ranked symbol
@@ -14648,7 +14669,7 @@ export class Engine {
         for (const d of snap.aggregatesSorted()) {
           rows.push([
             textValue(d.name),
-            textValue(d.args.join(", ")),
+            textValue(aggArgList(d)),
             textValue(d.sfunc),
             textValue(d.stype),
             textOrNull(d.finalFunc),
@@ -14712,8 +14733,9 @@ export class Engine {
   private executeCreateOperator(co: CreateOperator): void {
     const sym = co.name;
     if (!isOperatorSymbol(sym)) throw engineError("syntax_error", `"${sym}" is not an operator`);
-    if (!overloadableSymbol(sym)) {
-      // Comparison and pattern operators are closed (D8).
+    if (co.left !== null && !overloadableSymbol(sym)) {
+      // Binary comparison and pattern operators are closed (D8); their prefix forms are not those
+      // operators (builtin-registration.md §3.4 item 2).
       throw engineError("feature_not_supported", `operator ${sym} cannot be overloaded`);
     }
     if (!co.hasFunction) {
@@ -14729,7 +14751,7 @@ export class Engine {
       throw engineError("invalid_function_definition", "operator argument types must be specified");
     }
     const prefix = co.left === null;
-    if (prefix && prefixOperatorSymbol(operatorToken(sym)) === null) {
+    if (prefix && !prefixSymbol(sym)) {
       throw engineError(
         "feature_not_supported",
         `a prefix operator ${sym} is not supported: the grammar parses no prefix form of ${sym}`,
@@ -14764,7 +14786,8 @@ export class Engine {
     if (
       snap.operators.has(operKey(d)) ||
       operatorIndex(reg!.operators, sym, lt, rt, prefix) >= 0 ||
-      (!prefix && builtinOperatorAcceptsDef(sym, lt, rt))
+      (!prefix && builtinOperatorAcceptsDef(sym, lt, rt)) ||
+      (prefix && builtinPrefixAcceptsRT(sym, rt.b.rt))
     ) {
       throw engineError("duplicate_function", `operator ${sym} already exists`);
     }
@@ -14775,12 +14798,6 @@ export class Engine {
         throw engineError(
           "invalid_parameter_value",
           `operator ${sym}: unknown selectivity class ${JSON.stringify(co.restrict)} (RESTRICT takes match, matching or opaque)`,
-        );
-      }
-      if (prefix) {
-        throw engineError(
-          "invalid_function_definition",
-          "only binary operators can have restriction selectivity",
         );
       }
       if (!boolean) {
@@ -14946,11 +14963,41 @@ export class Engine {
     if (ca.sfunc === "") {
       throw engineError("invalid_function_definition", "aggregate sfunc must be specified");
     }
-    if (ca.args.length === 0) {
-      throw engineError("feature_not_supported", "an aggregate without arguments is not supported");
+    // The moving-aggregate attributes come together, by PostgreSQL's DefineAggregate checks.
+    if (ca.mstype !== null) {
+      if (ca.msfunc === "") {
+        throw engineError(
+          "invalid_function_definition",
+          "aggregate msfunc must be specified when mstype is specified",
+        );
+      }
+      if (ca.minvfunc === "") {
+        throw engineError(
+          "invalid_function_definition",
+          "aggregate minvfunc must be specified when mstype is specified",
+        );
+      }
+    } else {
+      for (const [attr, set] of [
+        ["msfunc", ca.msfunc !== ""],
+        ["minvfunc", ca.minvfunc !== ""],
+        ["mfinalfunc", ca.mfinalFunc !== ""],
+        ["minitcond", ca.minitCond !== null],
+      ] as const) {
+        if (set) {
+          throw engineError(
+            "invalid_function_definition",
+            `aggregate ${attr} must not be specified without mstype`,
+          );
+        }
+      }
+    }
+    if (ca.args.length === 0 && !ca.star) {
+      // PostgreSQL's grammar takes name() only as DROP's spelling; CREATE writes name(*).
+      throw engineError("syntax_error", 'syntax error at or near ")"');
     }
     const snap = this.readSnap();
-    const args = ca.args.map((a) => declaredDefType(snap, "an aggregate", a));
+    const args = ca.args.map((a) => declaredAggType(snap, a));
     const d: AggDef = {
       name: ca.name,
       args: args.map((a) => a.sp),
@@ -14958,31 +15005,77 @@ export class Engine {
       stype: "",
       finalFunc: ca.finalFunc,
       initCond: ca.initCond,
+      msfunc: ca.msfunc,
+      minvfunc: ca.minvfunc,
+      mstype: "",
+      mfinalFunc: ca.mfinalFunc,
+      minitCond: ca.minitCond,
+      combineFunc: ca.combineFunc,
     };
-    const state = declaredDefType(snap, "an aggregate", ca.sType);
+    const state = declaredAggType(snap, ca.sType);
     d.stype = state.sp;
-    const stepArgs = [state, ...args];
-    const sf = defFunction(reg, ca.sfunc, stepArgs);
-    if (sf === null) {
-      throw engineError(
-        "undefined_function",
-        `function ${ca.sfunc}(${defTypesDisplay(stepArgs)}) does not exist`,
-      );
-    }
-    const sfn = reg!.functionAt(sf);
-    if (!resolvedTypeEqual(functionResult(snap, sfn), state.b.rt)) {
-      throw engineError(
-        "datatype_mismatch",
-        `return type of transition function ${ca.sfunc} is not ${state.sp}`,
-      );
-    }
-    let why = aggFunctionUsable(sfn);
-    if (why !== "") {
+    // A polymorphic state or result needs an argument that determines it (PostgreSQL's
+    // check_valid_polymorphic_signature, 42P13).
+    const poly = anyPoly(args);
+    const polyRule = (t: DefType, what: string): void => {
+      if (!defPoly(t)) return;
+      try {
+        parseHostResult(reg?.types ?? [], ca.name, t.sp, defSlots(args));
+      } catch (e) {
+        if (e instanceof EngineError && e.state === "invalid_function_definition") {
+          throw engineError("invalid_function_definition", `cannot determine ${what} data type`);
+        }
+        throw e;
+      }
+    };
+    polyRule(state, "transition");
+    if (poly && ca.mstype !== null) {
       throw engineError(
         "feature_not_supported",
-        `function ${ca.sfunc} cannot be an aggregate's transition function: ${why}`,
+        "a polymorphic aggregate has no moving-aggregate implementation",
       );
     }
+    // transition looks a transition function up over (st, args…): it must return st and be usable.
+    const transition = (name: string, st: DefType, what: string): HostFuncEntry => {
+      const stepArgs = [st, ...args];
+      const f = defFunction(reg, name, stepArgs);
+      if (f === null) {
+        throw engineError(
+          "undefined_function",
+          `function ${name}(${defTypesDisplay(stepArgs)}) does not exist`,
+        );
+      }
+      const fn = reg!.functionAt(f);
+      if (!functionReturns(snap, fn, st)) {
+        throw engineError(
+          "datatype_mismatch",
+          `return type of ${what} function ${name} is not ${st.sp}`,
+        );
+      }
+      const why = aggFunctionUsable(fn);
+      if (why !== "") {
+        throw engineError(
+          "feature_not_supported",
+          `function ${name} cannot be an aggregate's ${what} function: ${why}`,
+        );
+      }
+      return fn;
+    };
+    // A strict transition without an initial state adopts the first argument as the state, so the
+    // state must be of its type (PostgreSQL's 42P13).
+    const omitted = (fn: HostFuncEntry, st: DefType, init: string | null): void => {
+      if (fn.strict && init === null && (args.length === 0 || !sameDefType(args[0]!, st))) {
+        throw engineError(
+          "invalid_function_definition",
+          "must not omit initial value when transition function is strict and transition type is not compatible with input type",
+        );
+      }
+    };
+    const sfn = transition(ca.sfunc, state, "transition");
+    omitted(sfn, state, ca.initCond);
+    // The plain implementation's result: the final function's, or the state.
+    let result = state.b.rt;
+    let resultSp = state.sp;
     if (ca.finalFunc !== "") {
       const ff = defFunction(reg, ca.finalFunc, [state]);
       if (ff === null) {
@@ -14991,39 +15084,89 @@ export class Engine {
           `function ${ca.finalFunc}(${state.sp}) does not exist`,
         );
       }
-      why = aggFunctionUsable(reg!.functionAt(ff));
+      const ffn = reg!.functionAt(ff);
+      const why = aggFunctionUsable(ffn);
       if (why !== "") {
         throw engineError(
           "feature_not_supported",
           `function ${ca.finalFunc} cannot be an aggregate's final function: ${why}`,
         );
       }
+      ({ rt: result, sp: resultSp } = functionResultNamed(snap, ffn));
+      const rt = aggTypeOf(snap, functionResultSpelling(ffn));
+      if (rt !== null) polyRule(rt, "result");
     }
-    if (ca.initCond !== null) {
-      const v = parseDefText(snap, state, ca.initCond);
-      if (state.b.domain !== "") {
-        // PostgreSQL reads the initial condition by the domain's input, its constraints included
-        // (23514).
-        const plan = this.domainPlan(
-          state.b.dt!,
-          { name: state.b.domain, element: state.b.domainArray },
-          new ParamTypes(),
+    if (ca.mstype !== null) {
+      const mstate = declaredDefType(snap, "an aggregate", ca.mstype);
+      d.mstype = mstate.sp;
+      const mfn = transition(ca.msfunc, mstate, "transition");
+      omitted(mfn, mstate, ca.minitCond);
+      const ifn = transition(ca.minvfunc, mstate, "inverse transition");
+      if (mfn.strict !== ifn.strict) {
+        throw engineError(
+          "invalid_function_definition",
+          "strictness of aggregate's forward and inverse transition functions must match",
         );
-        if (plan !== null) {
-          this.applyDomainPlan(plan, v, this.maintenanceEnv(this.session.statementRng()), new Meter());
-        }
       }
-    } else if (!resolvedTypeEqual(args[0]!.b.rt, state.b.rt)) {
-      throw engineError(
-        "invalid_function_definition",
-        "must not omit initial value when transition function is strict and transition type is not compatible with input type",
-      );
+      let mresult = mstate.b.rt;
+      let mresultSp = mstate.sp;
+      if (ca.mfinalFunc !== "") {
+        const mf = defFunction(reg, ca.mfinalFunc, [mstate]);
+        if (mf === null) {
+          throw engineError(
+            "undefined_function",
+            `function ${ca.mfinalFunc}(${mstate.sp}) does not exist`,
+          );
+        }
+        const why = aggFunctionUsable(reg!.functionAt(mf));
+        if (why !== "") {
+          throw engineError(
+            "feature_not_supported",
+            `function ${ca.mfinalFunc} cannot be an aggregate's moving final function: ${why}`,
+          );
+        }
+        ({ rt: mresult, sp: mresultSp } = functionResultNamed(snap, reg!.functionAt(mf)));
+      }
+      if (!resolvedTypeEqual(mresult, result)) {
+        throw engineError(
+          "invalid_function_definition",
+          `moving-aggregate implementation returns type ${mresultSp}, but plain implementation returns type ${resultSp}`,
+        );
+      }
+      if (ca.minitCond !== null) this.readInitCond(snap, mstate, ca.minitCond);
+    }
+    if (ca.combineFunc !== "") {
+      // Recorded, never called: jed combines no partial states (memory.md §6.6.1).
+      const cf = defFunction(reg, ca.combineFunc, [state, state]);
+      if (cf === null) {
+        throw engineError(
+          "undefined_function",
+          `function ${ca.combineFunc}(${state.sp}, ${state.sp}) does not exist`,
+        );
+      }
+      if (!functionReturns(snap, reg!.functionAt(cf), state)) {
+        throw engineError(
+          "datatype_mismatch",
+          `return type of combine function ${ca.combineFunc} is not ${state.sp}`,
+        );
+      }
+    }
+    if (ca.initCond !== null && !defPoly(state)) {
+      // A polymorphic state's initial condition is read at each call, as its bound type
+      // (PostgreSQL reads it at run time).
+      this.readInitCond(snap, state, ca.initCond);
     }
     let dup = snap.aggregates.has(aggKey(d));
     for (const a of reg?.aggregates ?? []) {
-      if (a.name === d.name && a.def === null && resolvedTypesEqual(a.argResolved(), defRTs(args))) {
-        dup = true;
+      if (a.name !== d.name || a.def !== null) continue;
+      if (poly) {
+        if (a.gen !== null && a.gen.slots!.length === args.length) {
+          const slots = a.gen.slots!;
+          if (slots.every((sl, j) => slotName(sl) === slotName(boundSlot(args[j]!.b)))) dup = true;
+        }
+        continue;
       }
+      if (a.gen === null && resolvedTypesEqual(a.argResolved(), defRTs(args))) dup = true;
     }
     if (dup) {
       throw engineError(
@@ -15032,6 +15175,23 @@ export class Engine {
       );
     }
     this.working().putAggregate(d);
+  }
+
+  // readInitCond reads an aggregate's initial condition as state type t (22P02 for text it does not
+  // read), by a domain's input, its constraints included (23514), as PostgreSQL reads it.
+  private readInitCond(snap: Snapshot, t: DefType, text: string): Value {
+    const v = parseDefText(snap, t, text);
+    if (t.b.domain !== "") {
+      const plan = this.domainPlan(
+        t.b.dt!,
+        { name: t.b.domain, element: t.b.domainArray },
+        new ParamTypes(),
+      );
+      if (plan !== null) {
+        this.applyDomainPlan(plan, v, this.maintenanceEnv(this.session.statementRng()), new Meter());
+      }
+    }
+    return v;
   }
 
   private executeDropAggregate(da: DropAggregate): void {
@@ -33820,7 +33980,9 @@ export class Engine {
           const unique = map();
           const collections = hashRows();
           const fresh = (): Acc[] =>
-            plan.aggSpecs.map((s) => newAccFromSpec(s, this.session.timeZone));
+            plan.aggSpecs.map((s) =>
+              bindHostSession(newAccFromSpec(s, this.session.timeZone), env.exec, env.rng),
+            );
           const encodeAccs = (accs: Acc[]): Row => encodeBlockingAccs([], accs);
           if (gset.keyCols.length === 0) {
             const accs = fresh();
@@ -33847,7 +34009,13 @@ export class Engine {
               accs =
                 previous === undefined
                   ? fresh()
-                  : decodeBlockingAccs(previous, plan.aggSpecs, this.session.timeZone).accs;
+                  : decodeBlockingAccs(
+                      previous,
+                      plan.aggSpecs,
+                      this.session.timeZone,
+                      env.exec,
+                      env.rng,
+                    ).accs;
             } else {
               created = live === undefined;
               accs = live ?? fresh();
@@ -33880,7 +34048,7 @@ export class Engine {
                   ? yield* aggOrderTupleSteps(spec.order, value, row, env, meter)
                   : null;
               if (spec.distinct) {
-                if (value.kind === "null" && !aggDistinctKeepsNull(spec.plan)) continue;
+                if (value.kind === "null" && !specDistinctKeepsNull(spec)) continue;
                 chargeHashKey(meter, value); // the value set receives it (cost.md §3)
                 // The entry is (group ordinal, aggregate ordinal, value).
                 const dk = `${key.length}:${key}${si}:${distinctRowKey([value])}`;
@@ -33917,7 +34085,13 @@ export class Engine {
             const group =
               live != null
                 ? { accs: live }
-                : decodeBlockingAccs(states.get(key)!, plan.aggSpecs, this.session.timeZone);
+                : decodeBlockingAccs(
+                    states.get(key)!,
+                    plan.aggSpecs,
+                    this.session.timeZone,
+                    env.exec,
+                    env.rng,
+                  );
             const row = gset.slotSrc.map((src) => (src < 0 ? nullValue() : keys[src]!));
             for (let si = 0; si < group.accs.length; si++) {
               if (shouldCooperate()) yield COOPERATE;
@@ -34775,7 +34949,9 @@ export class Engine {
       // zero rows. Each (row × aggregate) charges aggregateAccumulate; the bucketing/finalize is
       // unmetered (cost.md §3).
       const newAccs = (): Acc[] =>
-        plan.aggSpecs.map((s) => newAccFromSpec(s, this.session.timeZone));
+        plan.aggSpecs.map((s) =>
+          bindHostSession(newAccFromSpec(s, this.session.timeZone), env.exec, env.rng),
+        );
       // One DISTINCT dedup set per DISTINCT aggregate (null for a plain aggregate — COUNT(DISTINCT
       // x), aggregates.md §5). Keyed on distinctRowKey, the same value-canonical form as the
       // group-key bucketing (so 1.5 == 1.50 and -0.0 == 0.0).
@@ -34904,7 +35080,7 @@ export class Engine {
             // array aggregates, which fold it (aggregates.md §5).
             const dedup = seen[i];
             if (dedup) {
-              if (v.kind === "null" && !aggDistinctKeepsNull(spec.plan)) continue;
+              if (v.kind === "null" && !specDistinctKeepsNull(spec)) continue;
               chargeHashKey(meter, v); // the value set receives it (cost.md §3)
               const dk = rowKey([v]);
               if (dedup.has(dk)) continue;
@@ -34975,7 +35151,11 @@ export class Engine {
             // its retention) as usual.
             if (a.ordRows !== undefined) {
               const spec = plan.aggSpecs[si]!;
-              const inner = newAccFromSpecUnordered(spec, this.session.timeZone);
+              const inner = bindHostSession(
+                newAccFromSpecUnordered(spec, this.session.timeZone),
+                env.exec,
+                env.rng,
+              );
               for (const v of sortAggOrderRows(a.ordRows, spec.order!)) {
                 if (shouldCooperate()) yield COOPERATE;
                 meter.guard();
@@ -50296,6 +50476,12 @@ export type AggOrder = {
   sorts: KeySort[];
 };
 
+// specDistinctKeepsNull is aggDistinctKeepsNull over the spec's plan, and a non-strict host
+// aggregate's rule: its step sees a NULL argument, so DISTINCT folds one NULL, as PostgreSQL's does.
+export function specDistinctKeepsNull(s: AggSpec): boolean {
+  return aggDistinctKeepsNull(s.plan) || (s.plan === "hostAgg" && !s.host!.stepStrict);
+}
+
 // aggDistinctKeepsNull reports whether a DISTINCT aggregate keeps a NULL argument as one more
 // distinct value instead of skipping it (aggregates.md §5): only the JSON array aggregates, whose
 // non-strict transition folds a NULL (even the _strict variants, which then drop it in the fold but
@@ -50570,7 +50756,26 @@ export type Acc = {
   collation?: Collation | null;
   // A host aggregate's entry (plan "hostAgg"); its state is cur (null for NULL), begun when seen.
   host?: HostAggEntry;
+  // hostExec and hostRng are the session and statement a host aggregate's context reads its session
+  // inputs from (bindHostSession); null/undefined where none is bound.
+  hostExec?: Engine | null;
+  hostRng?: StmtRng | null;
+  // hostCount is a moving host aggregate's number of rows added and not removed (PostgreSQL's
+  // transValueCount); hostAdded reports whether the last fold added its row.
+  hostCount?: number;
+  hostAdded?: boolean;
 };
+
+// bindHostSession binds a host aggregate's accumulator to the session and statement its context
+// reads (HostContext.level): a stable or volatile aggregate reads its session inputs only so. It
+// returns a.
+export function bindHostSession(a: Acc, exec: Engine | null, rng: StmtRng | null): Acc {
+  if (a.plan === "hostAgg") {
+    a.hostExec = exec;
+    a.hostRng = rng;
+  }
+  return a;
+}
 
 export function newAcc(
   plan: AggPlan,
@@ -51100,7 +51305,8 @@ export function foldAcc(a: Acc, v: Value, m: Meter): void {
     case "hostAgg":
       // PostgreSQL's strict transition (extensibility.md §4.2.3): skip a NULL argument, adopt the
       // first value, keep a NULL state, else charge the declared cost and step.
-      a.host!.fold(a, v, m);
+      a.hostAdded = a.host!.fold(a, v, m);
+      if (a.hostAdded) a.hostCount = (a.hostCount ?? 0) + 1;
       break;
     case "regrCount":
       if (pairArgs(v) !== null) a.count += 1n;
@@ -51330,6 +51536,8 @@ export function accRetainedBytes(a: Acc, v: Value): number {
       const fields = (v as { fields: Value[] }).fields;
       return fields[0]!.kind === "null" ? 0 : keyBytes(fields);
     }
+    case "hostAgg":
+      return a.host!.retainedBytes(v, valueBytes, keyBytes);
     default:
       return 0;
   }
@@ -51339,10 +51547,28 @@ export function accRetainedBytes(a: Acc, v: Value): number {
 // the bytes reserved, which the caller adds to the accumulator's running charge and releases when the
 // accumulator is discarded.
 export function foldAccCharged(a: Acc, v: Value, m: Meter): number {
-  const bytes = m.queryMemoryActive() ? accRetainedBytes(a, v) : 0;
+  let bytes = m.queryMemoryActive() ? accRetainedBytes(a, v) : 0;
   foldAcc(a, v, m);
+  if (a.plan === "hostAgg" && !a.hostAdded) bytes = 0; // a skipped row is not retained
   if (bytes > 0) m.reserveQuery(bytes);
   return bytes;
+}
+
+// unfoldHost removes one row from a moving host aggregate's state with its inverse transition
+// (HostAggEntry.unfold), returning the bytes released of what the row retained (memory.md §6.3), or
+// null when the inverse returned NULL: the caller refolds the frame.
+export function unfoldHost(a: Acc, v: Value, m: Meter): number | null {
+  const before = a.hostCount ?? 0;
+  if (!a.host!.unfold(a, v, m)) return null;
+  const removed = (a.hostCount ?? 0) < before;
+  if (removed && m.queryMemoryActive()) {
+    const bytes = a.host!.retainedBytes(v, valueBytes, keyBytes);
+    if (bytes > 0) {
+      m.releaseQuery(bytes);
+      return bytes;
+    }
+  }
+  return 0;
 }
 
 // unfoldAcc removes one input value — the inverse of foldAcc — used ONLY by the sliding-window
@@ -51386,7 +51612,7 @@ export function finalizeAcc(a: Acc, meter: Meter | null = null): Value {
     case "hostAgg":
       // NULL for a NULL state (no row passed and no initial state, or a step returned NULL);
       // otherwise final(state), or the state (extensibility.md §4.2.3).
-      return a.host!.finalize(a.cur, meter);
+      return a.host!.finalize(a.cur, meter, a.hostExec ?? null, a.hostRng ?? null);
     case "covarPop":
     case "regrR2":
     case "regrIntercept":
@@ -52996,7 +53222,26 @@ export function resolveAggregate(
   let argNodes: RExpr[] | null = null;
   // A host aggregate's entry (plan "hostAgg" — extensibility.md §4.2.3).
   let host: HostAggEntry | undefined;
-  if (e.star) {
+  if (
+    e.star &&
+    !aggregateHasStar(name) &&
+    (hostRegistryOf(scope)?.aggregateOverloads(name, 0).length ?? 0) > 0
+  ) {
+    // A host aggregate of no arguments, called as name(*) (count(*)'s form).
+    const h = resolveHostAggregateCall(
+      scope,
+      { name, args: e.args, distinct: e.distinct, star: true },
+      sub,
+      params,
+      null,
+      null,
+    );
+    plan = "hostAgg";
+    operand = h.operand;
+    argNodes = h.args;
+    result = h.type;
+    host = h.entry;
+  } else if (e.star) {
     // Only COUNT has a star overload (aggregates.md §3); SUM(*) etc. is a syntax error.
     if (!aggregateHasStar(name))
       throw engineError("syntax_error", "* is only valid as the argument of COUNT");
@@ -53151,13 +53396,26 @@ export function resolveAggregate(
 // built-in); no match is 42883.
 function resolveHostAggregateCall(
   scope: Scope,
-  e: { name: string; args: Expr[]; distinct: boolean },
+  e: { name: string; args: Expr[]; distinct: boolean; star?: boolean },
   sub: AggCtx,
   params: ParamTypes,
   rargsIn: RExpr[] | null,
   tysIn: ResolvedType[] | null,
-): { operand: RExpr; args: RExpr[]; type: ResolvedType; entry: HostAggEntry } {
+): { operand: RExpr | null; args: RExpr[]; type: ResolvedType; entry: HostAggEntry } {
   const name = e.name;
+  const reg0 = hostRegistryOf(scope);
+  if (
+    e.star !== true &&
+    e.args.length === 0 &&
+    reg0 !== null &&
+    reg0.aggregateOverloads(name, 0).length > 0
+  ) {
+    // PostgreSQL's 42809: a parameterless aggregate is called name(*).
+    throw engineError(
+      "wrong_object_type",
+      `${name}(*) must be used to call a parameterless aggregate function`,
+    );
+  }
   let rargs: RExpr[];
   let tys: ResolvedType[];
   if (rargsIn === null || tysIn === null) {
@@ -53176,6 +53434,8 @@ function resolveHostAggregateCall(
   if (reg === null) throw noAggOverload(name);
   const ids = reg.aggregateOverloads(name, rargs.length);
   const sigOf = (id: number): readonly HostSig[] => reg.aggregateAt(id).argTypes;
+  const genOf = (id: number): HostFuncEntry | null => reg.aggregateAt(id).gen;
+  let call: GenericCall | null = null;
   let id = hostExactSigMatch(sigOf, ids, tys);
   if (id === null) {
     // A database aggregate over a database type, an array or a range matches its arguments' types
@@ -53194,7 +53454,7 @@ function resolveHostAggregateCall(
       name,
       ids,
       sigOf,
-      null,
+      genOf,
       false,
       false,
       e.args,
@@ -53204,35 +53464,60 @@ function resolveHostAggregateCall(
       params,
       null,
     );
-    if (chosen !== null) id = chosen.host;
+    if (chosen !== null) {
+      id = chosen.host;
+      call = chosen.call;
+    }
   }
   if (id === null) {
     const literals = bareStringLiterals(e.args);
     if (literals !== null) {
-      id =
-        matchHostLiteral(
-          scope,
-          name,
-          ids,
-          sigOf,
-          null,
-          false,
-          e.args,
-          rargs,
-          tys,
-          literals,
-          sub,
-          params,
-          null,
-        )?.id ?? null;
+      const m = matchHostLiteral(
+        scope,
+        name,
+        ids,
+        sigOf,
+        genOf,
+        false,
+        e.args,
+        rargs,
+        tys,
+        literals,
+        sub,
+        params,
+        null,
+      );
+      if (m !== null) {
+        id = m.id;
+        call = m.call;
+      }
     }
   }
   if (id === null) throw noAggOverload(name);
-  const h = reg.aggregateAt(id);
+  // The call's own entry: a generic aggregate's types as the call bound them, and the call's types
+  // and input collation for its context (HostContext.argType, collation).
+  let h = reg.aggregateAt(id);
+  if (h.gen !== null) {
+    if (call === null) throw noAggOverload(name);
+    h = h.bindCall(reg, call.ctys, call.result);
+  } else {
+    h = h.copy();
+  }
+  h.info = callInfoOf(h.argResolved(), h.resultType());
+  const argRTs = h.argResolved();
+  const sigs = h.argTypes.map((t, i) => (t === NO_SIG ? (sigOfResolved(argRTs[i]!) ?? NO_SIG) : t));
+  h.coll = hostInputCollation(scope, sigs, e.args);
+  if (h.moving !== null) {
+    const m = h.moving.copy();
+    m.info = h.info;
+    m.coll = h.coll;
+    h.moving = m;
+  }
   if (e.distinct) for (const t of h.argResolved()) rejectJsonDistinct(t);
   // The host code runs per row: a discarded lane attempt cannot take it back (cost.md §6.1).
   params.attemptUnsafe = true;
-  const operand: RExpr = rargs.length > 1 ? { kind: "row", fields: rargs } : rargs[0]!;
+  const operand: RExpr | null =
+    rargs.length === 0 ? null : rargs.length > 1 ? { kind: "row", fields: rargs } : rargs[0]!;
   return { operand, args: rargs, type: h.resultType(), entry: h };
 }
 
@@ -53904,7 +54189,24 @@ export function resolveWindowCall(
     let aggCollation: Collation | null = null;
     // A host window aggregate's entry (extensibility.md §4.2.3).
     let aggHost: HostAggEntry | undefined;
-    if (e.star) {
+    if (
+      e.star &&
+      !aggregateHasStar(lname) &&
+      (hostRegistryOf(scope)?.aggregateOverloads(lname, 0).length ?? 0) > 0
+    ) {
+      // A host aggregate of no arguments (name(*)).
+      const h = resolveHostAggregateCall(
+        scope,
+        { name: lname, args: e.args, distinct: false, star: true },
+        sub,
+        params,
+        null,
+        null,
+      );
+      aggPlan = "hostAgg";
+      result = h.type;
+      aggHost = h.entry;
+    } else if (e.star) {
       // Only COUNT has a star overload (aggregates.md §3); SUM(*) etc. is a syntax error.
       if (!aggregateHasStar(lname))
         throw engineError("syntax_error", "* is only valid as the argument of COUNT");
@@ -53912,7 +54214,7 @@ export function resolveWindowCall(
       result = { kind: "int", ty: "i64" };
     } else if (!isAggregateName(lname)) {
       // A host aggregate's name alone (extensibility.md §4.2.3): recomputed from the frame's start
-      // whenever it moves, as min/max are.
+      // whenever it moves, as min/max are, unless it has a moving implementation.
       const h = resolveHostAggregateCall(
         scope,
         { name: lname, args: e.args, distinct: false },
@@ -53924,7 +54226,7 @@ export function resolveWindowCall(
       aggPlan = "hostAgg";
       result = h.type;
       aggHost = h.entry;
-      wargs.push(h.operand);
+      if (h.operand !== null) wargs.push(h.operand);
     } else if (e.args.length >= 2) {
       // A multi-argument aggregate's arguments travel as one Row operand (aggregates.md §23).
       let r = resolveAggArgs(scope, lname, e.args, sub, params);
@@ -53951,7 +54253,7 @@ export function resolveWindowCall(
         aggPlan = "hostAgg";
         result = h.type;
         aggHost = h.entry;
-        wargs.push(h.operand);
+        wargs.push(h.operand!);
       } else {
         [aggPlan, result, aggFloatWidth, aggJsonFlags] = aggregatePlan(
           lname,
@@ -53993,7 +54295,7 @@ export function resolveWindowCall(
         aggPlan = "hostAgg";
         result = h.type;
         aggHost = h.entry;
-        wargs.push(h.operand);
+        wargs.push(h.operand!);
       } else {
         if (!desc) {
           // A host argument converted into the built-in overloads' family (host-types.md §5.2).
@@ -54044,6 +54346,19 @@ export function resolveWindowCall(
     }
     if (ag.window === undefined) {
       throw engineError("windowing_error", "window functions are not allowed here");
+    }
+    // A host aggregate's moving-aggregate implementation serves a frame whose start can advance, by
+    // PostgreSQL's rule (nodeWindowAgg.c): not one starting UNBOUNDED PRECEDING (the default frame
+    // included), nor one whose arguments or FILTER call a volatile function or hold a subquery.
+    if (
+      aggHost !== undefined &&
+      aggHost.moving !== null &&
+      frame !== null &&
+      frame.start.kind !== "unboundedPreceding" &&
+      movingSafe(rfilter) &&
+      wargs.every(movingSafe)
+    ) {
+      aggHost = aggHost.moving;
     }
     const slot = ag.window.base + ag.window.windowSpecs.length;
     ag.window.windowSpecs.push({
@@ -57623,16 +57938,20 @@ function encodeBlockingAccs(keys: Value[], accs: Acc[]): Row {
     );
   return row;
 }
+// decodeBlockingAccs decodes a group's encoded state; a host aggregate's accumulator is bound to the
+// session and statement exec and rng (bindHostSession).
 function decodeBlockingAccs(
   row: Row,
   specs: AggSpec[],
   zone: ZoneRef,
+  exec: Engine | null = null,
+  rng: StmtRng | null = null,
 ): { keys: Value[]; accs: Acc[] } {
   const n = Number((row[0]! as { int: bigint }).int);
   const keys = row.slice(1, n + 1);
   const accs = specs.map((s, i) => {
     const at = n + 1 + i * 10;
-    const a = newAccFromSpec(s, zone);
+    const a = bindHostSession(newAccFromSpec(s, zone), exec, rng);
     a.count = (row[at]! as { int: bigint }).int;
     a.sumInt = (row[at + 1]! as { int: bigint }).int;
     a.sumDec = (row[at + 2]! as { dec: Decimal }).dec;
@@ -57931,6 +58250,26 @@ export function discardSafe(e: RExpr): boolean {
   }
 }
 
+// movingSafe reports an expression that calls no volatile function (a built-in's catalog volatility,
+// a host function's declared one) and holds no subquery: a window aggregate over it may use its
+// moving-aggregate implementation (PostgreSQL's contain_volatile_functions and contain_subplans
+// test).
+function movingSafe(e: RExpr | null): boolean {
+  if (e === null) return true;
+  switch (e.kind) {
+    case "subquery":
+    case "initPlan":
+      return false;
+    case "scalarFunc":
+      if (e.volatileCall === true) return false;
+      break;
+    case "hostFunc":
+      if (e.volatile) return false;
+      break;
+  }
+  return estimatorExpressionChildren(e).every(movingSafe);
+}
+
 // hasExpressionOperand reports whether any of plan's aggregates folds an expression rather than a
 // bare column. Such a lane run interleaves filter and operand evaluation where the row path filters
 // every row first, so it is always an attempt the row path replaces on any error (cost.md §6.1).
@@ -58074,7 +58413,11 @@ function* finalizeBlockingCollectionSteps(
         sorter.push(row);
       }
       sorted = sorter.finishSpool();
-      const inner = newAccFromSpecUnordered(spec, env.exec.session.timeZone);
+      const inner = bindHostSession(
+        newAccFromSpecUnordered(spec, env.exec.session.timeZone),
+        env.exec,
+        env.rng,
+      );
       for (const row of sorted) {
         if (shouldCooperate()) yield COOPERATE;
         meter.guard();

@@ -8,8 +8,11 @@ use std::sync::Arc;
 
 use crate::cost::Meter;
 use crate::error::{EngineError, Result, SqlState};
-use crate::executor::{FuncKind, HostContext};
-use crate::extension::{Lane, LaneError, LaneForm};
+use crate::executor::{
+    AggSession, FuncKind, GenResultRule, GenSlot, GenericSig, HostCallTypes, HostContext,
+    HostInputColl, ResolvedType,
+};
+use crate::extension::{Lane, LaneError, LaneForm, Volatility};
 use crate::host_type::{DeclaredType, HostEntry, SigType};
 use crate::types::ScalarType;
 use crate::value::Value;
@@ -44,10 +47,44 @@ pub type HostAggregateLaneStep = Box<
 pub type HostAggregateFinal =
     Box<dyn Fn(&mut HostContext<'_>, &Value) -> Result<Value> + Send + Sync>;
 
-/// The step a host registered.
+/// The step a host registered; `PerCall` for a polymorphic database aggregate, whose step each call
+/// builds over its bound types ([`SqlAggBind`]).
 enum Step {
     Row(HostAggregateStep),
     Lane(HostAggregateLaneStep),
+    PerCall,
+}
+
+/// A host aggregate's moving-aggregate implementation as declared (PostgreSQL's MSTYPE, MSFUNC,
+/// MINVFUNC, MFINALFUNC and MINITCOND).
+struct MovingDecl {
+    state: Option<DeclaredType>,
+    step: Option<HostAggregateStep>,
+    inverse: Option<HostAggregateStep>,
+    final_fn: Option<HostAggregateFinal>,
+    initial: Option<Value>,
+}
+
+/// A polymorphic database aggregate's step, final and initial state over one call's bound types.
+pub(crate) struct SqlAggFns {
+    pub(crate) step: HostAggregateStep,
+    pub(crate) final_fn: Option<HostAggregateFinal>,
+    pub(crate) initial: Option<Value>,
+}
+
+/// Build a polymorphic database aggregate's [`SqlAggFns`] over a call's argument types, state type
+/// and result type (executor/opdef.rs).
+pub(crate) type SqlAggBind =
+    Box<dyn Fn(&[ResolvedType], &ResolvedType, &ResolvedType) -> Result<SqlAggFns> + Send + Sync>;
+
+/// The more volatile of two volatilities.
+pub(crate) fn max_volatility(a: Volatility, b: Volatility) -> Volatility {
+    let rank = |v: Volatility| match v {
+        Volatility::Immutable => 0,
+        Volatility::Stable => 1,
+        Volatility::Volatile => 2,
+    };
+    if rank(b) > rank(a) { b } else { a }
 }
 
 /// An aggregate function written in Rust that SQL can call, as PostgreSQL's `CREATE AGGREGATE` with
@@ -91,6 +128,33 @@ pub struct HostAggregate {
     /// no signature type: `arg_types` and `result` hold the placeholder there); `None` otherwise.
     pub(crate) arg_rts: Option<Vec<crate::executor::ResolvedType>>,
     pub(crate) result_rt: Option<crate::executor::ResolvedType>,
+    /// [`strict`](Self::strict)`(false)` as declared.
+    non_strict: bool,
+    /// The session inputs the step and final may read (default immutable: none).
+    pub(crate) volatility: Volatility,
+    /// The state retains its inputs: each added row's arguments are charged to query memory.
+    pub(crate) keeps_inputs: bool,
+    moving_decl: Option<MovingDecl>,
+    /// PostgreSQL's strictness of the transition and final functions: a preloaded aggregate's
+    /// declared one, a database aggregate's functions' own.
+    pub(crate) step_strict: bool,
+    pub(crate) final_strict: bool,
+    /// The moving-aggregate implementation (same arguments and result; its own state, step, final
+    /// and initial state), `None` for none. On a moving entry `inverse` is the inverse transition
+    /// and `inv_strict` its strictness; `is_moving` marks it (a NULL from its step is 22004).
+    pub(crate) moving: Option<Arc<HostAggregate>>,
+    inverse: Option<HostAggregateStep>,
+    pub(crate) inv_strict: bool,
+    pub(crate) is_moving: bool,
+    /// A database aggregate's COMBINEFUNC: recorded and checked, never called (jed combines no
+    /// partial states, memory.md §6.6.1).
+    pub(crate) combine: String,
+    /// A generic aggregate's signature as a function's (its slots, and the result or the state as
+    /// the rule), `None` for a concrete one.
+    pub(crate) gen_sig: Option<GenericSig>,
+    pub(crate) gen_state: Option<GenericSig>,
+    /// A polymorphic database aggregate's per-call step, final and initial state.
+    sql_bind: Option<SqlAggBind>,
 }
 
 impl HostAggregate {
@@ -157,7 +221,56 @@ impl HostAggregate {
             def: None,
             arg_rts: None,
             result_rt: None,
+            non_strict: false,
+            volatility: Volatility::Immutable,
+            keeps_inputs: false,
+            moving_decl: None,
+            step_strict: true,
+            final_strict: true,
+            moving: None,
+            inverse: None,
+            inv_strict: true,
+            is_moving: false,
+            combine: String::new(),
+            gen_sig: None,
+            gen_state: None,
+            sql_bind: None,
         }
+    }
+
+    /// A polymorphic database aggregate (executor/opdef.rs): its argument slots and state and result
+    /// rules make the call's types, and `bind` its step, final and initial state over them.
+    pub(crate) fn for_generic_definition(
+        def: Arc<crate::executor::AggDef>,
+        gen_sig: GenericSig,
+        gen_state: GenericSig,
+        cost: i64,
+        bind: SqlAggBind,
+    ) -> Self {
+        let mut a = HostAggregate::with_step(
+            def.name.clone(),
+            Vec::<DeclaredType>::new(),
+            DeclaredType::Scalar(ScalarType::Text),
+            DeclaredType::Scalar(ScalarType::Text),
+            Step::PerCall,
+        );
+        a.arg_types = generic_arg_types(&gen_sig.slots);
+        a.state = crate::executor::no_sig();
+        a.result = crate::executor::no_sig();
+        a.cost = cost;
+        a.def = Some(def);
+        a.gen_sig = Some(gen_sig);
+        a.gen_state = Some(gen_state);
+        a.sql_bind = Some(bind);
+        a
+    }
+
+    /// Make this entry a moving implementation, its inverse transition `inverse` of strictness
+    /// `strict`.
+    pub(crate) fn set_inverse(&mut self, inverse: HostAggregateStep, strict: bool) {
+        self.inverse = Some(inverse);
+        self.inv_strict = strict;
+        self.is_moving = true;
     }
 
     /// A database's aggregate definition bound to its functions (executor/opdef.rs): its step and
@@ -220,8 +333,90 @@ impl HostAggregate {
         }
     }
 
-    /// Set the initial state, a non-NULL value of the state type. Without one, a group's first row
-    /// that passes becomes its state, so the first argument must then be of the state type.
+    /// Declare whether the aggregate folds as PostgreSQL's strict transition function does (the
+    /// default, `true`). A non-strict aggregate's step is called for every row, with its NULL
+    /// arguments and a NULL state; without an initial state the state starts NULL (no first row is
+    /// adopted), and a step returning NULL leaves a NULL state the next step receives. Its final
+    /// function is called for every group, a NULL state included; without one a NULL state is a
+    /// NULL result. Under DISTINCT a non-strict aggregate folds one NULL argument, as array_agg
+    /// does. The declaration covers the moving-aggregate implementation too (PostgreSQL requires
+    /// its forward and inverse functions' strictness to match).
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.non_strict = !strict;
+        self
+    }
+
+    /// Set the session inputs the step and final functions may read through their
+    /// [`HostContext`] (default [`Volatility::Immutable`]: none). A stable aggregate reads the input
+    /// collation (the collation its text arguments derive), the session time zone and the
+    /// transaction clock; a volatile one also the random source. As in PostgreSQL, an aggregate is
+    /// never evaluated at plan time, so the volatility only gates what its functions read — except
+    /// that an aggregate whose arguments call a volatile function never uses its moving-aggregate
+    /// implementation.
+    pub fn volatility(mut self, v: Volatility) -> Self {
+        self.volatility = v;
+        self
+    }
+
+    /// Declare that the aggregate's state retains its inputs (a collection, as array_agg and
+    /// string_agg keep theirs). Each row stepped into a group then reserves its arguments' size
+    /// against the statement's query-memory limit, as array_agg's value does, until the group is
+    /// finalized or, in a moving window frame, the row leaves the frame (memory.md §6.3). An
+    /// aggregate whose state stays small declares nothing.
+    pub fn keeps_inputs(mut self) -> Self {
+        self.keeps_inputs = true;
+        self
+    }
+
+    fn moving_decl(&mut self) -> &mut MovingDecl {
+        self.moving_decl.get_or_insert_with(|| MovingDecl {
+            state: None,
+            step: None,
+            inverse: None,
+            final_fn: None,
+            initial: None,
+        })
+    }
+
+    /// Declare the aggregate's moving-aggregate implementation: PostgreSQL's MSTYPE, MSFUNC and
+    /// MINVFUNC. A window aggregate over a frame whose start is not UNBOUNDED PRECEDING folds with
+    /// `step` from the moving state, and as the frame's start advances, removes each row leaving it
+    /// with `inverse`, which must undo exactly what `step` did for that row: the result is the one a
+    /// recompute over the frame gives. `step` must not return NULL (SQLSTATE `22004`); `inverse`
+    /// returns NULL to say it cannot remove that row, and the frame is then refolded with `step`.
+    /// The last row of a frame is never removed with `inverse`: the moving state restarts instead.
+    /// Without [`moving_final`](Self::moving_final) the moving state is the result, so `state` must
+    /// then be the result type. Strictness is the aggregate's own ([`strict`](Self::strict)).
+    pub fn moving(
+        mut self,
+        state: impl Into<DeclaredType>,
+        step: HostAggregateStep,
+        inverse: HostAggregateStep,
+    ) -> Self {
+        let m = self.moving_decl();
+        m.state = Some(state.into());
+        m.step = Some(step);
+        m.inverse = Some(inverse);
+        self
+    }
+
+    /// Set the moving implementation's initial state (PostgreSQL's MINITCOND), a non-NULL value of
+    /// its state type. It needs [`moving`](Self::moving).
+    pub fn moving_initial(mut self, v: Value) -> Self {
+        self.moving_decl().initial = Some(v);
+        self
+    }
+
+    /// Set the moving implementation's final function (PostgreSQL's MFINALFUNC), which must return
+    /// the aggregate's result type. It needs [`moving`](Self::moving).
+    pub fn moving_final(mut self, f: HostAggregateFinal) -> Self {
+        self.moving_decl().final_fn = Some(f);
+        self
+    }
+
+    /// Set the initial state, a non-NULL value of the state type. Without one, a strict
+    /// aggregate's first row that passes becomes its state, so its first argument must then be of
+    /// the state type; a non-strict one starts from a NULL state.
     pub fn initial(mut self, v: Value) -> Self {
         self.initial = Some(v);
         self
@@ -260,11 +455,16 @@ impl HostAggregate {
 }
 
 impl crate::extension::ExtensionRegistry {
-    /// Register a host aggregate (extensibility.md §4.2.3): `42704` for an unknown argument, state or
-    /// result type; `22023` for a negative cost, no argument types, a lane step over a type with no
-    /// lane form, no final function when the state type is not the result type, no initial state
-    /// when the first argument type is not the state type, an initial state that is NULL or not
-    /// of the state type, or an empty component identity (reserved for jed's own registrations);
+    /// Register a host aggregate (extensibility.md §4.2.3). An aggregate of no argument types is
+    /// called as `name(*)`, as `count(*)` is; argument types may be polymorphic, as a host
+    /// function's are, and the state and result types then polymorphic too, read back from the
+    /// call's binding. `42704` for an unknown argument, state or result type; `42P13` for a
+    /// polymorphic state or result type no polymorphic argument determines; `22023` for a negative
+    /// cost, a lane step over no arguments, a polymorphic argument or a type with no lane form, no
+    /// final function when the state type is not the result type, no initial state for a strict
+    /// aggregate when the first argument type is not the state type (or it has no arguments), an
+    /// initial state that is NULL or not of the state type, an incomplete or inconsistent moving
+    /// implementation, or an empty component identity (reserved for jed's own registrations);
     /// `42723` for a name and argument types already a host aggregate's, or a name a built-in or
     /// host function of another kind (a scalar, set-returning or window function, or an ordered-set
     /// aggregate) has.
@@ -275,7 +475,7 @@ impl crate::extension::ExtensionRegistry {
         if self
             .aggregates
             .iter()
-            .any(|g| g.name == a.name && g.arg_types == a.arg_types)
+            .any(|g| g.name == a.name && same_agg_sig(g, &a))
         {
             return dup(format!(
                 "host aggregate {} already registered with this signature",
@@ -300,8 +500,8 @@ impl crate::extension::ExtensionRegistry {
             return refuse("cost must be non-negative");
         }
         check_component_id("host aggregate", &a.name, a.component_id.as_deref())?;
-        if a.declared_args.is_empty() {
-            return refuse("an aggregate takes at least one argument");
+        if let Some((gen_sig, gen_state)) = self.resolve_aggregate_signature(a)? {
+            return self.resolve_generic_aggregate(a, gen_sig, gen_state);
         }
         let unknown = |what: &str, d: &DeclaredType| {
             EngineError::new(
@@ -325,6 +525,9 @@ impl crate::extension::ExtensionRegistry {
             .declared(&a.declared_result)
             .map_err(|_| unknown("result", &a.declared_result))?;
         if matches!(a.step, Step::Lane(_)) {
+            if arg_types.is_empty() {
+                return refuse("a lane step takes at least one argument");
+            }
             let mut forms = Vec::with_capacity(arg_types.len());
             for t in &arg_types {
                 match crate::extension::lane_form_of(t, &self.hosts) {
@@ -342,11 +545,15 @@ impl crate::extension::ExtensionRegistry {
         if a.final_fn.is_none() && state != result {
             return refuse("without a final function the state type must be the result type");
         }
-        if a.initial.is_none() && arg_types[0] != state {
+        let strict = !a.non_strict;
+        if strict && a.initial.is_none() && arg_types.first() != Some(&state) {
             return refuse(
-                "without an initial state the first argument type must be the state type",
+                "without an initial state a strict aggregate's first argument type must be the state type",
             );
         }
+        a.step_strict = strict;
+        a.final_strict = strict;
+        a.inv_strict = strict;
         if let Some(v) = a.initial.take() {
             if matches!(v, Value::Null) {
                 return refuse("the initial state must not be NULL");
@@ -364,9 +571,203 @@ impl crate::extension::ExtensionRegistry {
                 }
             }
         }
+        if let Some(mv) = a.moving_decl.take() {
+            let (Some(mstate_decl), Some(step), Some(inverse)) = (mv.state, mv.step, mv.inverse)
+            else {
+                return refuse("a moving implementation needs moving's step and inverse");
+            };
+            let mstate = self.hosts.declared(&mstate_decl).map_err(|_| {
+                EngineError::new(
+                    SqlState::UndefinedObject,
+                    format!(
+                        "host aggregate {name}: unknown moving state type {}",
+                        declared_name(&mstate_decl)
+                    ),
+                )
+            })?;
+            if mv.final_fn.is_none() && mstate != result {
+                return refuse(
+                    "without a moving final function the moving state type must be the result type",
+                );
+            }
+            if strict && mv.initial.is_none() && arg_types.first() != Some(&mstate) {
+                return refuse(
+                    "without a moving initial state a strict aggregate's first argument type must be the moving state type",
+                );
+            }
+            let mut m = HostAggregate::with_step(
+                name.clone(),
+                Vec::<DeclaredType>::new(),
+                DeclaredType::Scalar(ScalarType::Text),
+                DeclaredType::Scalar(ScalarType::Text),
+                Step::Row(step),
+            );
+            m.final_fn = mv.final_fn;
+            m.order_dependent = a.order_dependent;
+            m.cost = a.cost;
+            m.component_id = a.component_id.clone();
+            m.step_strict = strict;
+            m.final_strict = strict;
+            m.volatility = a.volatility;
+            m.keeps_inputs = a.keeps_inputs;
+            m.set_inverse(inverse, strict);
+            if let Some(v) = mv.initial {
+                if matches!(v, Value::Null) {
+                    return refuse("the moving initial state must not be NULL");
+                }
+                let entry = self.sig_entry(&mstate);
+                match check_sig_value(v, &mstate, entry.as_ref(), || {
+                    EngineError::new(SqlState::DataException, "a value not of the state type")
+                }) {
+                    Ok(v) => m.initial = Some(v),
+                    Err(_) => {
+                        return refuse(&format!(
+                            "the moving initial state is not a value of type {}",
+                            mstate.canonical_name()
+                        ));
+                    }
+                }
+            }
+            m.arg_types = arg_types.clone();
+            m.state = mstate;
+            m.result = result.clone();
+            a.moving = Some(Arc::new(m));
+        }
         a.arg_types = arg_types;
         a.state = state;
         a.result = result;
+        Ok(())
+    }
+
+    /// Read a host aggregate's argument types as a host function's slots (extensibility.md §4.2.6):
+    /// `None` when every argument, the state and the result are concrete scalar or host types, else
+    /// the generic signatures whose rules give the result and the state type a call binds (42P13
+    /// when no polymorphic argument determines one).
+    fn resolve_aggregate_signature(
+        &self,
+        a: &HostAggregate,
+    ) -> Result<Option<(GenericSig, GenericSig)>> {
+        let name = &a.name;
+        let mut slots = Vec::with_capacity(a.declared_args.len());
+        let mut generic = false;
+        for d in &a.declared_args {
+            let sl = crate::executor::parse_host_slot(&self.hosts, d).map_err(|_| {
+                EngineError::new(
+                    SqlState::UndefinedObject,
+                    format!(
+                        "host aggregate {name}: unknown argument type {}",
+                        declared_name(d)
+                    ),
+                )
+            })?;
+            if sl.kind != crate::executor::GenSlotKind::Exact && !sl.polymorphic() {
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    format!(
+                        "host aggregate {name}: a family or \"any\" argument type is not supported"
+                    ),
+                ));
+            }
+            generic = generic || !sl.concrete_scalar();
+            slots.push(sl);
+        }
+        let poly = |d: &DeclaredType| match d {
+            DeclaredType::Named(n) => crate::executor::polymorphic_slot_kind(n).is_some(),
+            DeclaredType::Scalar(_) => false,
+        };
+        if !generic && !poly(&a.declared_state) && !poly(&a.declared_result) {
+            return Ok(None);
+        }
+        let rule = |d: &DeclaredType, what: &str| -> Result<GenResultRule> {
+            let r = match crate::executor::parse_host_result(&self.hosts, name, d, &slots) {
+                Ok(r) => r,
+                Err(e) if e.state == SqlState::InvalidFunctionDefinition => {
+                    return Err(EngineError::new(
+                        SqlState::InvalidFunctionDefinition,
+                        format!("host aggregate {name}: cannot determine {what} data type"),
+                    ));
+                }
+                Err(e) if e.state == SqlState::UndefinedObject => {
+                    return Err(EngineError::new(
+                        SqlState::UndefinedObject,
+                        format!(
+                            "host aggregate {name}: unknown {} type {}",
+                            what.strip_suffix("ition").unwrap_or(what),
+                            declared_name(d)
+                        ),
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
+            if matches!(r, GenResultRule::Promoted | GenResultRule::SameAs(_)) {
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    format!(
+                        "host aggregate {name}: a {what} type is a type or a polymorphic pseudo-type"
+                    ),
+                ));
+            }
+            Ok(r)
+        };
+        let res_rule = rule(&a.declared_result, "result")?;
+        let st_rule = rule(&a.declared_state, "transition")?;
+        Ok(Some((
+            GenericSig {
+                slots: slots.clone(),
+                rule: res_rule,
+            },
+            GenericSig {
+                slots,
+                rule: st_rule,
+            },
+        )))
+    }
+
+    /// [`resolve_host_aggregate`](Self::resolve_host_aggregate)'s half for a polymorphic
+    /// aggregate: what can be checked before a call binds its types (the initial state and the
+    /// state-is-result rules wait for the call, [`host_agg_call`](Self::host_agg_call)).
+    fn resolve_generic_aggregate(
+        &self,
+        a: &mut HostAggregate,
+        gen_sig: GenericSig,
+        gen_state: GenericSig,
+    ) -> Result<()> {
+        let name = a.name.clone();
+        let refuse = |msg: &str| {
+            Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                format!("host aggregate {name}: {msg}"),
+            ))
+        };
+        if matches!(a.step, Step::Lane(_)) {
+            return refuse("a lane step takes concrete argument types");
+        }
+        if a.moving_decl.is_some() {
+            return refuse("a polymorphic aggregate has no moving implementation");
+        }
+        if a.final_fn.is_none() && agg_rule_name(&gen_sig.rule) != agg_rule_name(&gen_state.rule) {
+            return refuse("without a final function the state type must be the result type");
+        }
+        let strict = !a.non_strict;
+        if strict
+            && a.initial.is_none()
+            && gen_sig.slots.first().map(GenSlot::name) != Some(agg_rule_name(&gen_state.rule))
+        {
+            return refuse(
+                "without an initial state a strict aggregate's first argument type must be the state type",
+            );
+        }
+        if matches!(a.initial, Some(Value::Null)) {
+            return refuse("the initial state must not be NULL");
+        }
+        a.step_strict = strict;
+        a.final_strict = strict;
+        a.inv_strict = strict;
+        a.arg_types = generic_arg_types(&gen_sig.slots);
+        a.state = crate::executor::no_sig();
+        a.result = crate::executor::no_sig();
+        a.gen_sig = Some(gen_sig);
+        a.gen_state = Some(gen_state);
         Ok(())
     }
 
@@ -423,24 +824,112 @@ impl crate::extension::ExtensionRegistry {
         &self.aggregates[id]
     }
 
-    /// Aggregate `id` bound for one statement: its state and result types' registered entries, and
-    /// its initial state bound to the state type's entry.
-    pub(crate) fn host_agg_call(&self, id: usize) -> Arc<HostAggCall> {
-        let agg = self.aggregates[id].clone();
-        let state_entry = self.sig_entry(&agg.state);
-        let result_entry = self.sig_entry(&agg.result);
-        let initial = match (&agg.initial, &state_entry) {
-            (Some(Value::Host(h)), Some(e)) if !Arc::ptr_eq(&h.ty.0, &e.0) => {
-                Some(crate::host_type::retag_host(h.clone(), e))
+    /// Aggregate `id` bound for one call: a generic aggregate's types as the call bound them
+    /// (`bound`: its arguments' types after conversion and its result type), and the call's types
+    /// and input collation `coll` for its context (`HostContext::arg_type`, `collation`). Its state
+    /// and result types' registered entries check each state and the result; its initial state is
+    /// bound to the state type (a generic aggregate's checked against the bound state type: 22023
+    /// when it is not of it, as a registration's is).
+    pub(crate) fn host_agg_call(
+        &self,
+        id: usize,
+        bound: Option<(&[ResolvedType], &ResolvedType)>,
+        coll: Option<HostInputColl>,
+    ) -> Result<Arc<HostAggCall>> {
+        let agg = Arc::clone(&self.aggregates[id]);
+        let mut call = match (&agg.gen_state, bound) {
+            (Some(gen_state), Some((ctys, result))) => {
+                let Some(state) =
+                    crate::executor::generic_type_for(self, &agg.name, gen_state, ctys)
+                else {
+                    return Err(EngineError::new(
+                        SqlState::UndefinedFunction,
+                        format!(
+                            "host aggregate {}: no transition type for these argument types",
+                            agg.name
+                        ),
+                    ));
+                };
+                let state = state?;
+                let mut c = HostAggCall::plain(self, Arc::clone(&agg), coll.clone());
+                c.arg_rts = ctys.to_vec();
+                c.result_rt = result.clone();
+                c.state_check = Some(state.clone());
+                c.result_check = Some(result.clone());
+                if let Some(bind) = &agg.sql_bind {
+                    // A polymorphic CREATE AGGREGATE: its functions' calls and its initial state
+                    // over the bound types.
+                    let fns = bind(ctys, &state, result)?;
+                    c.initial = fns.initial.clone();
+                    c.sql = Some(fns);
+                } else if let Some(v) = c.initial.take() {
+                    match crate::executor::check_value_of(v, &state) {
+                        Ok(Some(v)) => c.initial = Some(v),
+                        _ => {
+                            return Err(EngineError::new(
+                                SqlState::InvalidParameterValue,
+                                format!(
+                                    "host aggregate {}: the initial state is not a value of type {}",
+                                    agg.name,
+                                    state.type_name()
+                                ),
+                            ));
+                        }
+                    }
+                }
+                c.info = HostCallTypes::of(&c.arg_rts, &c.result_rt);
+                c
             }
-            (v, _) => v.clone(),
+            _ => HostAggCall::plain(self, Arc::clone(&agg), coll.clone()),
         };
-        Arc::new(HostAggCall {
-            agg,
-            state_entry,
-            result_entry,
-            initial,
+        if let Some(m) = &agg.moving {
+            let mut mc = HostAggCall::plain(self, Arc::clone(m), coll);
+            mc.arg_rts = call.arg_rts.clone();
+            mc.result_rt = call.result_rt.clone();
+            mc.info = HostCallTypes::of(&mc.arg_rts, &mc.result_rt);
+            call.moving = Some(Arc::new(mc));
+        }
+        Ok(Arc::new(call))
+    }
+}
+
+/// Two aggregates of one signature (the duplicate-registration check): their slots when generic,
+/// else their argument types.
+fn same_agg_sig(a: &HostAggregate, b: &HostAggregate) -> bool {
+    match (&a.gen_sig, &b.gen_sig) {
+        (None, None) => a.arg_types == b.arg_types,
+        (Some(x), Some(y)) => {
+            x.slots.len() == y.slots.len()
+                && x.slots
+                    .iter()
+                    .zip(&y.slots)
+                    .all(|(p, q)| p.name() == q.name())
+        }
+        _ => false,
+    }
+}
+
+/// A generic aggregate's argument types: a concrete scalar slot's type, the placeholder otherwise.
+pub(crate) fn generic_arg_types(slots: &[GenSlot]) -> Vec<SigType> {
+    slots
+        .iter()
+        .map(|sl| {
+            if sl.concrete_scalar() {
+                sl.sig.clone()
+            } else {
+                crate::executor::no_sig()
+            }
         })
+        .collect()
+}
+
+/// A generic aggregate's result or state rule spelled (a type or a polymorphic pseudo-type).
+pub(crate) fn agg_rule_name(r: &GenResultRule) -> String {
+    match r {
+        GenResultRule::Poly(k) => GenSlot::of_kind(*k).name(),
+        GenResultRule::Fixed(sl) => sl.name(),
+        GenResultRule::Promoted => "promoted".to_string(),
+        GenResultRule::SameAs(_) => "same_as_input".to_string(),
     }
 }
 
@@ -454,42 +943,130 @@ fn declared_name(d: &DeclaredType) -> String {
 
 /// A resolved call's host aggregate (extensibility.md §4.2.3): the registered aggregate with its
 /// state and result types' entries as the statement's environment registers them, which the
-/// accumulator checks each state and the result against.
+/// accumulator checks each state and the result against, and the call's own types and input
+/// collation (a generic aggregate's as the call bound them; a polymorphic database aggregate's
+/// step, final and initial state over them).
 pub(crate) struct HostAggCall {
     pub(crate) agg: Arc<HostAggregate>,
     state_entry: Option<HostEntry>,
     result_entry: Option<HostEntry>,
     initial: Option<Value>,
+    /// The call's argument and result types.
+    pub(crate) arg_rts: Vec<ResolvedType>,
+    pub(crate) result_rt: ResolvedType,
+    /// A generic call's bound state and result types, each state and the result checked against
+    /// them; `None` for a concrete aggregate (checked against its signature types).
+    state_check: Option<ResolvedType>,
+    result_check: Option<ResolvedType>,
+    sql: Option<SqlAggFns>,
+    info: HostCallTypes,
+    coll: Option<HostInputColl>,
+    /// The moving-aggregate implementation's call (its own state; the call's types and input
+    /// collation), `None` for none.
+    pub(crate) moving: Option<Arc<HostAggCall>>,
+}
+
+/// Which of a moving implementation's functions a fold calls.
+#[derive(Clone, Copy)]
+enum StepFn {
+    Forward,
+    Inverse,
 }
 
 impl HostAggCall {
-    /// A new group's state: the initial state (started), or none.
-    pub(crate) fn fresh(&self) -> (Value, bool) {
-        match &self.initial {
-            Some(v) => (v.clone(), true),
-            None => (Value::Null, false),
+    /// A concrete aggregate's call: its registered types and entries.
+    fn plain(
+        reg: &crate::extension::ExtensionRegistry,
+        agg: Arc<HostAggregate>,
+        coll: Option<HostInputColl>,
+    ) -> HostAggCall {
+        let state_entry = reg.sig_entry(&agg.state);
+        let result_entry = reg.sig_entry(&agg.result);
+        let initial = match (&agg.initial, &state_entry) {
+            (Some(Value::Host(h)), Some(e)) if !Arc::ptr_eq(&h.ty.0, &e.0) => {
+                Some(crate::host_type::retag_host(h.clone(), e))
+            }
+            (v, _) => v.clone(),
+        };
+        let (arg_rts, result_rt) = if agg.gen_sig.is_some() {
+            (Vec::new(), ResolvedType::Null)
+        } else {
+            (agg.arg_resolved(reg), agg.result_type(reg))
+        };
+        let info = HostCallTypes::of(&arg_rts, &result_rt);
+        HostAggCall {
+            agg,
+            state_entry,
+            result_entry,
+            initial,
+            arg_rts,
+            result_rt,
+            state_check: None,
+            result_check: None,
+            sql: None,
+            info,
+            coll,
+            moving: None,
         }
     }
 
-    /// Fold one row's arguments (`v`: the argument, or a Row of them for several) into the running
-    /// state `(cur, started)` (extensibility.md §4.2.3 "Folding"): a row with a NULL argument is
-    /// skipped; without a state yet, the first argument becomes it, uncharged; a NULL state stays
-    /// NULL; otherwise the declared cost is charged and guarded, the step is called under a context
-    /// on `m`, and its result is checked against the state type.
+    /// Whether the transition is strict (a non-strict aggregate's DISTINCT folds one NULL).
+    pub(crate) fn step_strict(&self) -> bool {
+        self.agg.step_strict
+    }
+
+    /// A new group's state: the initial state (started); a non-strict aggregate's NULL state
+    /// (started: its first row is stepped, not adopted); or none.
+    pub(crate) fn fresh(&self) -> (Value, bool) {
+        match &self.initial {
+            Some(v) => (v.clone(), true),
+            None => (Value::Null, !self.agg.step_strict),
+        }
+    }
+
+    /// What one row's arguments retain in the state (memory.md §6.3): a `keeps_inputs`
+    /// aggregate's argument `value_bytes`, or its arguments' `key_bytes` when it has several;
+    /// nothing otherwise. Charged only for a row the fold added.
+    pub(crate) fn retained_bytes(&self, v: &Value) -> i64 {
+        let a = &*self.agg;
+        if !a.keeps_inputs || a.arg_types.is_empty() {
+            return 0;
+        }
+        if a.arg_types.len() == 1 {
+            return crate::memsize::value_bytes(v);
+        }
+        match v {
+            Value::Composite(fields) => crate::memsize::key_bytes(fields),
+            _ => 0,
+        }
+    }
+
+    /// Fold one row's arguments (`v`: the argument, or a Row of them for several; ignored for
+    /// `name(*)`) into the running state `(cur, started)`, returning whether the row was added
+    /// (extensibility.md §4.2.3 "Folding"). A strict aggregate skips a row with a NULL argument;
+    /// without a state yet, the first argument becomes it, uncharged; a NULL state stays NULL.
+    /// Otherwise — and for every row of a non-strict aggregate — the declared cost is charged and
+    /// guarded, the step is called under a context on `m` reading the session `sess`, and its
+    /// result is checked against the state type; a moving implementation's step may not return
+    /// NULL (22004).
     pub(crate) fn fold(
         &self,
         cur: &mut Value,
         started: &mut bool,
         v: Value,
         m: &mut Meter,
-    ) -> Result<()> {
+        sess: Option<AggSession<'_>>,
+    ) -> Result<bool> {
         let a = &*self.agg;
+        let mut none: [Value; 0] = [];
         let mut one;
-        let args: &mut [Value] = if a.arg_types.len() == 1 {
-            one = [v];
-            &mut one
-        } else {
-            match v {
+        let args: &mut [Value] = match a.arg_types.len() {
+            0 => &mut none,
+            1 => {
+                one = [v];
+                &mut one
+            }
+            _ => match v {
                 Value::Composite(fields) => {
                     one = [Value::Composite(fields)];
                     let Value::Composite(fields) = &mut one[0] else {
@@ -498,10 +1075,10 @@ impl HostAggCall {
                     fields.as_mut_slice()
                 }
                 _ => unreachable!("a multi-argument aggregate's operand is a Row"),
-            }
+            },
         };
-        if args.iter().any(|x| matches!(x, Value::Null)) {
-            return Ok(());
+        if a.step_strict && args.iter().any(|x| matches!(x, Value::Null)) {
+            return Ok(false);
         }
         for (slot, x) in a.arg_types.iter().zip(args.iter_mut()) {
             coerce_sig_arg(slot, x);
@@ -509,29 +1086,131 @@ impl HostAggCall {
         if !*started {
             *cur = std::mem::replace(&mut args[0], Value::Null);
             *started = true;
-            return Ok(());
+            return Ok(true);
         }
-        if matches!(cur, Value::Null) {
-            return Ok(());
+        if a.step_strict && matches!(cur, Value::Null) {
+            return Ok(false);
         }
+        let next = self.call_charged(StepFn::Forward, cur, args, m, sess)?;
+        if a.is_moving && matches!(next, Value::Null) {
+            return Err(EngineError::new(
+                SqlState::NullValueNotAllowed,
+                "moving-aggregate transition function must not return null",
+            ));
+        }
+        *cur = next;
+        *started = true;
+        Ok(true)
+    }
+
+    /// Remove one row leaving a moving window frame from the moving state `(cur, started)` of
+    /// `count` added rows, PostgreSQL's inverse transition (advance_windowaggregate_base): a strict
+    /// inverse skips a row with a NULL argument, as the step skipped it; the last added row is not
+    /// removed but the state restarts; otherwise the declared cost is charged and the inverse is
+    /// called. `Ok(false)` when the inverse returned NULL: the frame must be refolded.
+    pub(crate) fn unfold(
+        &self,
+        cur: &mut Value,
+        started: &mut bool,
+        count: &mut i64,
+        v: Value,
+        m: &mut Meter,
+        sess: Option<AggSession<'_>>,
+    ) -> Result<bool> {
+        let a = &*self.agg;
+        let mut args: Vec<Value> = match a.arg_types.len() {
+            0 => Vec::new(),
+            1 => vec![v],
+            _ => match v {
+                Value::Composite(fields) => fields,
+                _ => unreachable!("a multi-argument aggregate's operand is a Row"),
+            },
+        };
+        if a.inv_strict && args.iter().any(|x| matches!(x, Value::Null)) {
+            return Ok(true);
+        }
+        if *count <= 1 {
+            let (fresh, fstarted) = self.fresh();
+            *cur = fresh;
+            *started = fstarted;
+            *count = 0;
+            return Ok(true);
+        }
+        for (slot, x) in a.arg_types.iter().zip(args.iter_mut()) {
+            coerce_sig_arg(slot, x);
+        }
+        let next = self.call_charged(StepFn::Inverse, cur, &args, m, sess)?;
+        if matches!(next, Value::Null) {
+            return Ok(false);
+        }
+        *cur = next;
+        *count -= 1;
+        Ok(true)
+    }
+
+    /// Charge the declared cost, guard, call the step (or the inverse) under a context on `m` and
+    /// check the returned state against the state type (a database aggregate's function call
+    /// checks its own result).
+    fn call_charged(
+        &self,
+        which: StepFn,
+        cur: &Value,
+        args: &[Value],
+        m: &mut Meter,
+        sess: Option<AggSession<'_>>,
+    ) -> Result<Value> {
+        let a = &*self.agg;
         m.charge(a.cost);
         m.checkpoint()?;
         let next = {
-            let mut ctx = HostContext::for_aggregate(&a.name, Some(&mut *m));
-            let next = self.call_step(&mut ctx, cur, args)?;
+            let mut ctx = HostContext::for_aggregate(
+                &a.name,
+                a.volatility,
+                sess,
+                Some(&mut *m),
+                self.coll.as_ref(),
+                Some(&self.info),
+            );
+            let next = match which {
+                StepFn::Forward => match &self.sql {
+                    Some(fns) => (fns.step)(&mut ctx, cur, args)?,
+                    None => self.call_step(&mut ctx, cur, args)?,
+                },
+                StepFn::Inverse => {
+                    let inv = a.inverse.as_ref().expect("a moving entry has its inverse");
+                    inv(&mut ctx, cur, args)?
+                }
+            };
             if let Some(e) = ctx.unreported() {
                 return Err(e);
             }
             next
         };
         m.poll()?;
+        self.check_state(next)
+    }
+
+    /// Check a state a step returned against the state type: a database aggregate's step is its
+    /// transition function's call, which checked it already.
+    fn check_state(&self, next: Value) -> Result<Value> {
+        let a = &*self.agg;
         if a.def.is_some() {
-            // A database aggregate's step is its transition function's call, whose result is
-            // checked against the function's type, the state type.
-            *cur = next;
-            return Ok(());
+            return Ok(next);
         }
-        *cur = check_sig_value(next, &a.state, self.state_entry.as_ref(), || {
+        if let Some(st) = &self.state_check {
+            return match crate::executor::check_value_of(next, st)? {
+                Some(v) => Ok(v),
+                None => Err(EngineError::new(
+                    SqlState::DataException,
+                    format!(
+                        "host aggregate {} returned a state not of its state type {}",
+                        a.name,
+                        st.type_name()
+                    ),
+                )),
+            };
+        }
+        check_sig_value(next, &a.state, self.state_entry.as_ref(), || {
             EngineError::new(
                 SqlState::DataException,
                 format!(
@@ -540,8 +1219,7 @@ impl HostAggCall {
                     a.state.canonical_name()
                 ),
             )
-        })?;
-        Ok(())
+        })
     }
 
     /// Run the step over one row: the row step, or the lane step over one-row lanes. A lane step's
@@ -550,6 +1228,7 @@ impl HostAggCall {
         let a = &*self.agg;
         match &a.step {
             Step::Row(step) => step(ctx, state, args),
+            Step::PerCall => unreachable!("a per-call step is the call's own"),
             Step::Lane(step) => crate::extension::with_one_row_lanes(&a.lane_args, args, |lanes| {
                 step(ctx, state, lanes)
             })
@@ -569,24 +1248,53 @@ impl HostAggCall {
         }
     }
 
-    /// The aggregate's result from its final state: NULL for a NULL state (no call), else
-    /// final(state), called under a context on `m` (`None`: unmetered), checked against the result
-    /// type, or the state.
-    pub(crate) fn finalize(&self, state: Value, m: Option<&mut Meter>) -> Result<Value> {
+    /// The aggregate's result from its final state: the state without a final function; NULL for
+    /// a NULL state under a strict final (no call); else final(state), called under a context on
+    /// `m` (`None`: unmetered) reading the session `sess`, checked against the result type.
+    pub(crate) fn finalize(
+        &self,
+        state: Value,
+        m: Option<&mut Meter>,
+        sess: Option<AggSession<'_>>,
+    ) -> Result<Value> {
         let a = &*self.agg;
-        let Some(f) = &a.final_fn else {
+        let f = match &self.sql {
+            Some(fns) => fns.final_fn.as_ref(),
+            None => a.final_fn.as_ref(),
+        };
+        let Some(f) = f else {
             return Ok(state);
         };
-        if matches!(state, Value::Null) {
+        if matches!(state, Value::Null) && a.final_strict {
             return Ok(state);
         }
-        let mut ctx = HostContext::for_aggregate(&a.name, m);
+        let mut ctx = HostContext::for_aggregate(
+            &a.name,
+            a.volatility,
+            sess,
+            m,
+            self.coll.as_ref(),
+            Some(&self.info),
+        );
         let out = f(&mut ctx, &state)?;
         if let Some(e) = ctx.unreported() {
             return Err(e);
         }
         if a.def.is_some() {
             return Ok(out); // checked by the final function's call
+        }
+        if let Some(rt) = &self.result_check {
+            return match crate::executor::check_value_of(out, rt)? {
+                Some(v) => Ok(v),
+                None => Err(EngineError::new(
+                    SqlState::DataException,
+                    format!(
+                        "host aggregate {} returned a value not matching its result type {}",
+                        a.name,
+                        rt.type_name()
+                    ),
+                )),
+            };
         }
         check_sig_value(out, &a.result, self.result_entry.as_ref(), || {
             EngineError::new(

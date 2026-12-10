@@ -66,7 +66,18 @@ enum CtxMeter<'a> {
 enum Who<'a> {
     None,
     Func(&'a HostFunction),
-    Agg(&'a str),
+    /// A host aggregate's name and declared volatility (a database aggregate's: the most volatile of
+    /// its functions').
+    Agg(&'a str, Volatility),
+}
+
+/// The session and statement a host aggregate's context reads its session inputs from: bound where
+/// the accumulator folds within a statement's evaluation (Go's `acc.bindHostSession`), absent
+/// elsewhere (an aggregate's context then reads none).
+#[derive(Clone, Copy)]
+pub(crate) struct AggSession<'a> {
+    pub(crate) exec: &'a Engine,
+    pub(crate) rng: &'a StmtRng,
 }
 
 /// A host call's input collation (PostgreSQL's `fncollation`, collation.md §1), derived at resolve
@@ -158,20 +169,32 @@ impl<'a> HostContext<'a> {
         }
     }
 
-    /// The context of one step or final call of host aggregate `name` under `meter`. An aggregate
-    /// declares no volatility, so it reads no session input.
-    pub(crate) fn for_aggregate(name: &'a str, meter: Option<&'a mut Meter>) -> Self {
+    /// The context of one step or final call of host aggregate `name` (of volatility `volatility`)
+    /// under `meter`, reading the session `sess` (none: the aggregate reads no session input), with
+    /// the call's input collation `coll` and its types `types`.
+    pub(crate) fn for_aggregate(
+        name: &'a str,
+        volatility: Volatility,
+        sess: Option<AggSession<'a>>,
+        meter: Option<&'a mut Meter>,
+        coll: Option<&'a HostInputColl>,
+        types: Option<&'a HostCallTypes>,
+    ) -> Self {
         HostContext {
             meter: match meter {
                 Some(m) => CtxMeter::Owned(m),
                 None => CtxMeter::None,
             },
-            exec: None,
-            rng: None,
-            who: Who::Agg(name),
-            coll: None,
+            exec: sess.map(|s| s.exec),
+            rng: sess.map(|s| s.rng),
+            who: Who::Agg(name, volatility),
+            coll,
             lanes: &[],
-            call: HostCallView::default(),
+            call: HostCallView {
+                types,
+                variadic: false,
+                prepared: None,
+            },
             consts: None,
             speculative: false,
             abandoned: false,
@@ -224,6 +247,22 @@ impl<'a> HostContext<'a> {
         }
     }
 
+    /// The session parts a database aggregate's function call reads (opdef.rs): the session, the
+    /// statement's random state, the aggregate call's input collation and the meter this context
+    /// charges.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn agg_call_parts(
+        &mut self,
+    ) -> (
+        Option<&'a Engine>,
+        Option<&'a StmtRng>,
+        Option<&'a HostInputColl>,
+        Option<&mut Meter>,
+    ) {
+        let (exec, rng, coll) = (self.exec, self.rng, self.coll);
+        (exec, rng, coll, self.meter_mut())
+    }
+
     /// Whether a speculative call used its context in a way that must happen at replay's point:
     /// the prefetch is then discarded.
     pub(crate) fn abandoned(&self) -> bool {
@@ -240,16 +279,19 @@ impl<'a> HostContext<'a> {
         self.failed.take()
     }
 
-    /// The session inputs the registration may read: none (an immutable function, and every
-    /// aggregate, which declares no volatility), stable (the time zone, the input collation and the
-    /// transaction clock) or volatile (the random source too).
+    /// The session inputs the registration may read: none (an immutable function or aggregate),
+    /// stable (the time zone, the input collation and the transaction clock) or volatile (the random
+    /// source too). An aggregate's context reaches the session only where its accumulator was bound
+    /// to one ([`AggSession`]); there it reads what its volatility permits.
     fn level(&self) -> u8 {
+        let reads = |v: Volatility| match v {
+            Volatility::Stable => READS_STABLE,
+            Volatility::Volatile => READS_VOLATILE,
+            Volatility::Immutable => READS_NONE,
+        };
         match self.who {
-            Who::Func(f) => match f.volatility {
-                Volatility::Stable => READS_STABLE,
-                Volatility::Volatile => READS_VOLATILE,
-                Volatility::Immutable => READS_NONE,
-            },
+            Who::Func(f) => reads(f.volatility),
+            Who::Agg(_, v) if self.exec.is_some() => reads(v),
             _ => READS_NONE,
         }
     }
@@ -258,7 +300,7 @@ impl<'a> HostContext<'a> {
     fn who(&self) -> String {
         match self.who {
             Who::Func(f) => format!("host function {}", f.name),
-            Who::Agg(name) => format!("host aggregate {name}"),
+            Who::Agg(name, _) => format!("host aggregate {name}"),
             Who::None => "host kernel".to_string(),
         }
     }
@@ -464,7 +506,8 @@ impl<'a> HostContext<'a> {
 
     /// The number of arguments the kernel receives: the function's parameter count, or for a
     /// VARIADIC `"any"` function called with a spread, its fixed parameters plus the spread
-    /// arguments (extensibility.md §4.2.8). 0 in a host aggregate's context.
+    /// arguments (extensibility.md §4.2.8). In a host aggregate's step or final, the aggregate
+    /// call's argument count (0 for `name(*)`).
     pub fn num_args(&self) -> usize {
         self.call.types.map_or(0, |t| t.args.len())
     }
@@ -473,19 +516,21 @@ impl<'a> HostContext<'a> {
     /// type of a concrete parameter, and for a family, polymorphic or `"any"` parameter the type the
     /// call bound (an enum's labels, a composite's fields, an array's element type, a range's
     /// subtype, a host type's name and component) — PostgreSQL's `get_fn_expr_argtype`. It
-    /// allocates nothing. Panics when `i` is out of range, as an index expression does; a host
-    /// aggregate's context has no argument types.
+    /// allocates nothing. In a host aggregate's step or final it describes the aggregate call's
+    /// argument `i` (a polymorphic aggregate's as the call bound it). Panics when `i` is out of
+    /// range, as an index expression does.
     pub fn arg_type(&self, i: usize) -> TypeInfo<'a> {
         let types = self
             .call
             .types
-            .expect("jed: HostContext::arg_type: a host aggregate's context has no argument types");
+            .expect("jed: HostContext::arg_type: the context has no argument types");
         TypeInfo::of(&types.args[i])
     }
 
     /// The call's resolved result type: the declared one, or for a generic function the type its
     /// result rule decided for the call (PostgreSQL's `get_call_result_type`). The kernel's result
-    /// is checked against it. The default [`TypeInfo`] in a host aggregate's context.
+    /// is checked against it. In a host aggregate's step or final, the aggregate call's result type
+    /// (a polymorphic aggregate's as the call bound it).
     pub fn result_type(&self) -> TypeInfo<'a> {
         match self.call.types {
             Some(t) => TypeInfo::of(&t.result),

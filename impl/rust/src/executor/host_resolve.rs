@@ -73,7 +73,7 @@ pub(crate) fn host_call_node(
         };
         return generic_host_call_node(registry, id, label, args, call);
     }
-    let op = if op && f.arg_types.len() == 2 {
+    let op = if op {
         Some(host_operator_entry(registry, label, id))
     } else {
         None
@@ -269,6 +269,18 @@ pub(crate) fn note_host_input_collation<'e>(
     if args.len() != sigs.len() {
         return Ok(());
     }
+    *coll = host_input_collation(scope, sigs, args)?.map(Box::new);
+    Ok(())
+}
+
+/// The input collation a host call's collatable arguments (`args`, as written, of types `sigs`)
+/// derive, `None` when none is collatable ([`note_host_input_collation`]; a host aggregate's call
+/// too).
+pub(crate) fn host_input_collation<'e>(
+    scope: &Scope,
+    sigs: &[SigType],
+    args: impl Iterator<Item = &'e Expr>,
+) -> Result<Option<HostInputColl>> {
     let mut collatable = false;
     let mut d = Deriv::None;
     for (a, t) in args.zip(sigs) {
@@ -279,14 +291,13 @@ pub(crate) fn note_host_input_collation<'e>(
         d = combine_deriv(d, derive_collation(scope, a)?)?;
     }
     if !collatable {
-        return Ok(());
+        return Ok(None);
     }
-    *coll = Some(Box::new(match d {
+    Ok(Some(match d {
         Deriv::Indeterminate(_) | Deriv::Conflicted => HostInputColl::Indeterminate,
         Deriv::Implicit(name, _) | Deriv::Explicit(name, _) => HostInputColl::Named(name),
         Deriv::None => HostInputColl::Named("C".to_string()),
-    }));
-    Ok(())
+    }))
 }
 
 /// Resolve `lhs SYMBOL rhs` against the host operators registered for the symbol, as host functions
@@ -379,12 +390,13 @@ fn resolve_host_operator_call(
     Ok(None)
 }
 
-/// Resolve a prefix operator over a database's prefix operators of `sym` (CREATE OPERATOR without
-/// LEFTARG, builtin-registration.md D12 item 7) as a one-argument call of their functions: an exact
+/// Resolve a prefix operator over the prefix operators of `sym` (a host's
+/// `HostOperator::prefix`, builtin-registration.md §3.4 item 2, then a database's CREATE OPERATOR
+/// without LEFTARG, D12 item 7) as a one-argument call of their functions: an exact
 /// match, then implicit coercion, then an unknown-typed operand's adoption (PostgreSQL's
 /// oper_select_candidate over the prefix candidates). `Ok(None)` when none applies.
 #[inline(never)]
-fn resolve_host_prefix_operator(
+pub(crate) fn resolve_host_prefix_operator(
     scope: &Scope,
     sym: &str,
     operand: &Expr,

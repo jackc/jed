@@ -252,7 +252,11 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // [u32 initcond]; group 14 one per CREATE CAST, keyed source,target, its body u16 source ‖ u16
 // target ‖ u16 function ‖ u8 context (0 explicit, 1 assignment, 2 implicit); no other byte changes
 // (spec/fileformat/format.md v77; builtin-registration.md D12 item 7).
-pub(crate) const FORMAT_VERSION: u16 = 77;
+// v78: aggregate extras — an aggregate entry may have no arguments (name(*)) and its flags byte
+// gains bit1 has_moving (msfunc, minvfunc, mstype, mfinalfunc strings after the initial condition),
+// bit2 has_minitcond (u32 text, needs bit1) and bit3 has_combinefunc (a string, last)
+// (spec/fileformat/format.md v78; builtin-registration.md §3.4 item 3).
+pub(crate) const FORMAT_VERSION: u16 = 78;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -10862,8 +10866,14 @@ fn install_loaded_functions(snap: &mut Snapshot, entries: &[CatEntry]) -> Result
     Ok(())
 }
 
-/// An aggregate entry's flag: the initial condition follows (format.md *Aggregate entry*, v77).
+/// An aggregate entry's flag bits (format.md *Aggregate entry*, v77–v78): the initial condition
+/// follows; the moving implementation (msfunc, minvfunc, mstype, mfinalfunc) follows; the moving
+/// initial condition follows (only with the moving bit); the combine function follows.
 const AGG_HAS_INITCOND: u8 = 1 << 0;
+const AGG_HAS_MOVING: u8 = 1 << 1;
+const AGG_HAS_MINITCOND: u8 = 1 << 2;
+const AGG_HAS_COMBINE: u8 = 1 << 3;
+const AGG_FLAGS_KNOWN: u8 = AGG_HAS_INITCOND | AGG_HAS_MOVING | AGG_HAS_MINITCOND | AGG_HAS_COMBINE;
 
 /// An operator entry's body (format.md *Operator entry*, v77): the symbol, the left operand type
 /// (empty for a prefix operator), the right operand type, the function's name, the commutator and
@@ -10885,10 +10895,13 @@ pub(crate) fn oper_entry_body(d: &crate::executor::OperDef) -> Vec<u8> {
     out
 }
 
-/// An aggregate entry's body (format.md *Aggregate entry*, v77): the name, the argument count and
-/// types, the transition function's name, the state type, the final function's name (empty for
-/// none), a flags byte (bit0 has_initcond) and, when set, the initial condition's text (u32
-/// length).
+/// An aggregate entry's body (format.md *Aggregate entry*, v77–v78): the name, the argument count
+/// (0 for name(*)) and types, the transition function's name, the state type, the final function's
+/// name (empty for none), a flags byte (bit0 has_initcond, bit1 has_moving, bit2 has_minitcond, bit3
+/// has_combinefunc) and, in this order, each part its bit announces: the initial condition's text
+/// (u32 length); the moving transition, inverse transition, moving state type and moving final
+/// function (empty for none); the moving initial condition's text (u32 length); the combine
+/// function's name.
 pub(crate) fn agg_entry_body(d: &crate::executor::AggDef) -> Vec<u8> {
     let mut out = Vec::new();
     push_string(&mut out, &d.name);
@@ -10899,13 +10912,35 @@ pub(crate) fn agg_entry_body(d: &crate::executor::AggDef) -> Vec<u8> {
     push_string(&mut out, &d.sfunc);
     push_string(&mut out, &d.stype);
     push_string(&mut out, &d.finalfunc);
-    match &d.initcond {
-        None => out.push(0),
-        Some(ic) => {
-            out.push(AGG_HAS_INITCOND);
-            out.extend_from_slice(&(ic.len() as u32).to_be_bytes());
-            out.extend_from_slice(ic.as_bytes());
+    let mut flags = 0u8;
+    if d.initcond.is_some() {
+        flags |= AGG_HAS_INITCOND;
+    }
+    if !d.msfunc.is_empty() {
+        flags |= AGG_HAS_MOVING;
+    }
+    if d.minitcond.is_some() {
+        flags |= AGG_HAS_MINITCOND;
+    }
+    if !d.combinefunc.is_empty() {
+        flags |= AGG_HAS_COMBINE;
+    }
+    out.push(flags);
+    if let Some(ic) = &d.initcond {
+        out.extend_from_slice(&(ic.len() as u32).to_be_bytes());
+        out.extend_from_slice(ic.as_bytes());
+    }
+    if !d.msfunc.is_empty() {
+        for s in [&d.msfunc, &d.minvfunc, &d.mstype, &d.mfinalfunc] {
+            push_string(&mut out, s);
         }
+    }
+    if let Some(ic) = &d.minitcond {
+        out.extend_from_slice(&(ic.len() as u32).to_be_bytes());
+        out.extend_from_slice(ic.as_bytes());
+    }
+    if !d.combinefunc.is_empty() {
+        push_string(&mut out, &d.combinefunc);
     }
     out
 }
@@ -10977,9 +11012,10 @@ pub(crate) fn decode_oper_entry(key: &str, body: &[u8]) -> Result<crate::executo
     Ok(d)
 }
 
-/// Decode the aggregate entry keyed `key` (XX001 for a body that does not decode, no arguments, an
-/// empty name, transition function or state type, unknown flag bits, or a key that is not the
-/// definition's).
+/// Decode the aggregate entry keyed `key` (XX001 for a body that does not decode, an empty name,
+/// transition function or state type, unknown flag bits, a moving initial condition without a moving
+/// implementation, an empty moving transition, inverse transition, moving state type or combine
+/// function, or a key that is not the definition's).
 pub(crate) fn decode_agg_entry(key: &str, body: &[u8]) -> Result<crate::executor::AggDef> {
     let mut pos = 0usize;
     let name = read_string(body, &mut pos)?;
@@ -10992,8 +11028,13 @@ pub(crate) fn decode_agg_entry(key: &str, body: &[u8]) -> Result<crate::executor
     let stype = read_string(body, &mut pos)?;
     let finalfunc = read_string(body, &mut pos)?;
     let flags = read_u8(body, &mut pos)?;
-    if flags & !AGG_HAS_INITCOND != 0 {
+    if flags & !AGG_FLAGS_KNOWN != 0 {
         return Err(corrupt("an aggregate entry has unknown flag bits"));
+    }
+    if flags & AGG_HAS_MINITCOND != 0 && flags & AGG_HAS_MOVING == 0 {
+        return Err(corrupt(
+            "an aggregate entry has a moving initial condition without a moving implementation",
+        ));
     }
     let initcond = if flags & AGG_HAS_INITCOND != 0 {
         Some(read_long_string(
@@ -11004,17 +11045,47 @@ pub(crate) fn decode_agg_entry(key: &str, body: &[u8]) -> Result<crate::executor
     } else {
         None
     };
-    let d = crate::executor::AggDef {
+    let mut d = crate::executor::AggDef {
         name,
         args,
         sfunc,
         stype,
         finalfunc,
         initcond,
+        msfunc: String::new(),
+        minvfunc: String::new(),
+        mstype: String::new(),
+        mfinalfunc: String::new(),
+        minitcond: None,
+        combinefunc: String::new(),
     };
-    if d.name.is_empty() || d.args.is_empty() || d.sfunc.is_empty() || d.stype.is_empty() {
+    if flags & AGG_HAS_MOVING != 0 {
+        d.msfunc = read_string(body, &mut pos)?;
+        d.minvfunc = read_string(body, &mut pos)?;
+        d.mstype = read_string(body, &mut pos)?;
+        d.mfinalfunc = read_string(body, &mut pos)?;
+        if d.msfunc.is_empty() || d.minvfunc.is_empty() || d.mstype.is_empty() {
+            return Err(corrupt(
+                "an aggregate entry has an empty moving transition, inverse transition or moving state type",
+            ));
+        }
+    }
+    if flags & AGG_HAS_MINITCOND != 0 {
+        d.minitcond = Some(read_long_string(
+            body,
+            &mut pos,
+            "aggregate moving initial condition",
+        )?);
+    }
+    if flags & AGG_HAS_COMBINE != 0 {
+        d.combinefunc = read_string(body, &mut pos)?;
+        if d.combinefunc.is_empty() {
+            return Err(corrupt("an aggregate entry has an empty combine function"));
+        }
+    }
+    if d.name.is_empty() || d.sfunc.is_empty() || d.stype.is_empty() {
         return Err(corrupt(
-            "an aggregate entry has an empty name, argument list, transition function or state type",
+            "an aggregate entry has an empty name, transition function or state type",
         ));
     }
     def_entry_end("aggregate", body, pos, key, &d.key())?;

@@ -92,7 +92,7 @@ import { Decimal } from "./decimal.ts";
 import type { OnCommitAction } from "./catalog.ts";
 import { EngineError, engineError } from "./errors.ts";
 import { intervalQualifierByName } from "./interval.ts";
-import { lex, lexWithPositions, operatorSpelling } from "./lexer.ts";
+import { lex, lexWithPositions, operatorSpelling, operatorToken } from "./lexer.ts";
 import { RESERVED_KEYWORDS } from "./pg_keywords_gen.ts";
 import type { Token, TokenKind } from "./token.ts";
 
@@ -350,6 +350,16 @@ export function prefixOperatorSymbol(t: Token): string | null {
     default:
       return null;
   }
+}
+
+// prefixSymbol reports whether symbol has a prefix form a host or a database may bind
+// (builtin-registration.md §3.4 item 2): unary minus, or a symbol the grammar parses as a prefix
+// operator (grammar.md §4) — a generic operator, or a symbol jed ranks at the "any other operator"
+// or pattern rung. The closed comparison and pattern operators (D8) are infix forms: a prefix `~`
+// is not the regular-expression match.
+export function prefixSymbol(symbol: string): boolean {
+  if (symbol === "-") return true;
+  return prefixOperatorSymbol(operatorToken(symbol)) !== null;
 }
 
 // isCaret: whether a token is the lone `^` — lexed as a generic-operator token but ranked on its own
@@ -3202,7 +3212,7 @@ class Parser {
     return dop;
   }
 
-  // parseCreateAggregate parses CREATE AGGREGATE. OR REPLACE, the old syntax (BASETYPE), `*`, an
+  // parseCreateAggregate parses CREATE AGGREGATE. OR REPLACE, the old syntax (BASETYPE), an
   // ordered-set argument list and VARIADIC are 0A000.
   private parseCreateAggregate(): Statement {
     this.advance(); // CREATE
@@ -3214,10 +3224,17 @@ class Parser {
       kind: "createAggregate",
       name: this.expectIdentifier(),
       args: [],
+      star: false,
       sfunc: "",
       sType: null,
       finalFunc: "",
       initCond: null,
+      msfunc: "",
+      minvfunc: "",
+      mstype: null,
+      mfinalFunc: "",
+      minitCond: null,
+      combineFunc: "",
     };
     this.expect("lparen");
     // The old syntax lists attributes where the arguments go: CREATE AGGREGATE name (BASETYPE = …).
@@ -3228,7 +3245,8 @@ class Parser {
       );
     }
     if (this.peek().kind === "star") {
-      throw engineError("feature_not_supported", "an aggregate over * is not supported");
+      this.advance();
+      ca.star = true;
     }
     // An ordered-set aggregate's argument list has ORDER BY at its own depth (a type's own
     // parentheses do not count); refuse it before parsing parameters, which would read ORDER as a name.
@@ -3240,7 +3258,7 @@ class Parser {
         throw engineError("feature_not_supported", "an ordered-set aggregate is not supported");
       }
     }
-    if (this.peek().kind !== "rparen") {
+    if (this.peek().kind !== "rparen" && !ca.star) {
       for (;;) {
         const d = this.parseFuncParam(false);
         if (d.variadic) {
@@ -3272,20 +3290,34 @@ class Parser {
           break;
         case "initcond":
         case "initcond1":
+        case "minitcond": {
           expectAttrValue(name, has);
-          ca.initCond = this.parseDefTextValue();
+          const s = this.parseDefTextValue();
+          if (name === "minitcond") ca.minitCond = s;
+          else ca.initCond = s;
           break;
-        case "combinefunc":
-        case "serialfunc":
-        case "deserialfunc":
+        }
         case "msfunc":
         case "minvfunc":
-        case "mstype":
-        case "msspace":
         case "mfinalfunc":
+        case "combinefunc": {
+          expectAttrValue(name, has);
+          const fn = this.expectIdentifier();
+          if (name === "msfunc") ca.msfunc = fn;
+          else if (name === "minvfunc") ca.minvfunc = fn;
+          else if (name === "mfinalfunc") ca.mfinalFunc = fn;
+          else ca.combineFunc = fn;
+          break;
+        }
+        case "mstype":
+          expectAttrValue(name, has);
+          ca.mstype = this.parseDefTypeName();
+          break;
+        case "serialfunc":
+        case "deserialfunc":
+        case "msspace":
         case "mfinalfunc_extra":
         case "mfinalfunc_modify":
-        case "minitcond":
         case "sortop":
         case "parallel":
         case "hypothetical":
@@ -3345,7 +3377,14 @@ class Parser {
       const name = this.expectIdentifier();
       if (this.peek().kind !== "lparen") throw this.syntaxErrorAtCursor();
       if (this.peekKindAt(1) === "star") {
-        throw engineError("feature_not_supported", "an aggregate over * is not supported");
+        // name(*): the aggregate of no arguments.
+        this.advance();
+        this.advance();
+        this.expect("rparen");
+        da.aggs.push({ name, hasArgs: true, args: [] });
+        if (this.peek().kind !== "comma") break;
+        this.advance();
+        continue;
       }
       da.aggs.push({ name, hasArgs: true, args: this.parseFuncParams(false) });
       if (this.peek().kind !== "comma") break;

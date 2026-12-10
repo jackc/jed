@@ -416,6 +416,7 @@ export function funcEntryOf(
       traps: f.traps,
       preservesEquality: f.preserves,
       strict: f.strict,
+      keepsInputs: k.engine.keepsInputs,
     };
     cost = f.cost;
   } else {
@@ -424,6 +425,7 @@ export function funcEntryOf(
     spec.strict = h.strict;
     spec.traps = h.traps;
     spec.preservesEquality = h.preservesEquality;
+    spec.keepsInputs = h.keepsInputs;
     spec.sizeCost = h.perByte;
     if (h.prepare !== null) spec.prepare = h.prepare;
     spec.componentId = h.component;

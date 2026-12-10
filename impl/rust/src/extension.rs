@@ -394,6 +394,9 @@ pub struct HostFunction {
     /// [`preserves_equality`](Self::preserves_equality).
     pub(crate) traps: bool,
     pub(crate) preserves_equality: bool,
+    /// `keeps_inputs` (default `false`) declares that, as an aggregate's transition function, the
+    /// state the function returns retains the row's arguments ([`keeps_inputs`](Self::keeps_inputs)).
+    pub(crate) keeps_inputs: bool,
     /// `strict` (default `true`) is PostgreSQL's RETURNS NULL ON NULL INPUT: a NULL argument gives
     /// NULL without a call. `strict(false)` is CALLED ON NULL INPUT (builtin-registration.md §3.1
     /// item 3).
@@ -674,6 +677,7 @@ impl HostFunction {
             cost: 1,
             traps: true,
             preserves_equality: false,
+            keeps_inputs: false,
             strict: true,
             per_byte: 0,
             component_id: None,
@@ -727,6 +731,17 @@ impl HostFunction {
     pub fn preserves_equality(mut self, preserves: bool) -> Self {
         self.preserves_equality = preserves;
         self.declared |= crate::engine_kernel::DECL_PRESERVES_EQUALITY;
+        self
+    }
+
+    /// Declare whether, as an aggregate's transition function (`CREATE AGGREGATE … SFUNC`), the state
+    /// the function returns retains the row's arguments (default `false`). An aggregate over such a
+    /// transition charges each added row's arguments to query memory, as `array_agg`'s retained
+    /// inputs are (builtin-registration.md §3.4 item 3). A function naming an engine kernel takes the
+    /// kernel's value; declaring a different one is `22023`.
+    pub fn keeps_inputs(mut self, keeps: bool) -> Self {
+        self.keeps_inputs = keeps;
+        self.declared |= crate::engine_kernel::DECL_KEEPS_INPUTS;
         self
     }
 
@@ -1959,6 +1974,9 @@ impl ExtensionRegistry {
                 format!("\"{symbol}\" is not an operator"),
             ));
         }
+        if o.prefix {
+            return self.register_prefix_operator(o);
+        }
         if !crate::host_type::overloadable_symbol(symbol) {
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
@@ -2072,6 +2090,106 @@ impl ExtensionRegistry {
                 negator: o.negator.clone(),
                 selectivity: o.selectivity,
                 prefix: false,
+                def: None,
+            });
+        Ok(())
+    }
+
+    /// [`register_operator`](Self::register_operator) for a prefix operator: PostgreSQL's CREATE
+    /// OPERATOR without LEFTARG (builtin-registration.md §3.4 item 2). It has no commutator; a
+    /// negator (the prefix operator of the symbol over the same operand) and a selectivity class
+    /// need a boolean result, as for a binary operator.
+    fn register_prefix_operator(&mut self, o: crate::host_type::HostOperator) -> Result<()> {
+        let symbol = o.symbol.as_str();
+        if !crate::host_type::prefix_symbol(symbol) {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!(
+                    "a prefix operator {symbol} is not supported: the grammar parses no prefix form of {symbol}"
+                ),
+            ));
+        }
+        let r = self.hosts.sig_type(&o.right)?;
+        let sig = [r.clone()];
+        let Some(func) = self
+            .functions
+            .iter()
+            .position(|f| f.name == o.function && f.generic.is_none() && f.signature_matches(&sig))
+        else {
+            return Err(EngineError::new(
+                SqlState::UndefinedFunction,
+                format!(
+                    "function {}({}) does not exist",
+                    o.function,
+                    r.canonical_name()
+                ),
+            ));
+        };
+        if self.hosts.prefix_operator_index(symbol, &r).is_some()
+            || crate::host_type::builtin_prefix_accepts(
+                symbol,
+                &crate::executor::sig_resolved(self, &r),
+            )
+        {
+            return Err(EngineError::new(
+                SqlState::DuplicateFunction,
+                format!(
+                    "operator {symbol}(NONE, {}) already exists",
+                    r.canonical_name()
+                ),
+            ));
+        }
+        let invalid = |msg: String| EngineError::new(SqlState::InvalidFunctionDefinition, msg);
+        if o.commutator.is_some() {
+            return Err(invalid("only binary operators can have commutators".into()));
+        }
+        let bool_result =
+            |id: usize| self.functions[id].result == SigType::Scalar(ScalarType::Bool);
+        if !bool_result(func) {
+            if o.negator.is_some() {
+                return Err(invalid("only boolean operators can have negators".into()));
+            }
+            if o.selectivity != crate::host_type::Selectivity::Opaque {
+                return Err(invalid(
+                    "only boolean operators can have restriction selectivity".into(),
+                ));
+            }
+        }
+        let mut neg = None;
+        if let Some(n) = &o.negator {
+            if n == symbol {
+                return Err(invalid("operator cannot be its own negator".into()));
+            }
+            let Some(i) = self.hosts.prefix_operator_index(n, &r) else {
+                return Err(EngineError::new(
+                    SqlState::UndefinedFunction,
+                    format!("operator does not exist: {n} {}", r.canonical_name()),
+                ));
+            };
+            if !bool_result(self.hosts.operators[i].func) {
+                return Err(invalid("only boolean operators can have negators".into()));
+            }
+            if let Some(prior) = &self.hosts.operators[i].negator {
+                return Err(invalid(format!(
+                    "negator operator {n} is already the negator of operator {prior}"
+                )));
+            }
+            neg = Some(i);
+        }
+        if let Some(i) = neg {
+            self.hosts.operators[i].negator = Some(symbol.to_string());
+        }
+        self.hosts
+            .operators
+            .push(crate::host_type::HostOperatorEntry {
+                symbol: symbol.to_string(),
+                left: crate::executor::no_sig(),
+                right: r,
+                func,
+                commutator: None,
+                negator: o.negator.clone(),
+                selectivity: o.selectivity,
+                prefix: true,
                 def: None,
             });
         Ok(())

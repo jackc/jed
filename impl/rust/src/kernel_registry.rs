@@ -132,6 +132,7 @@ pub struct Kernel {
     strict: bool,
     traps: bool,
     preserves_equality: bool,
+    keeps_inputs: bool,
     cost: i64,
     per_byte: i64,
     code: Code,
@@ -149,6 +150,7 @@ impl Kernel {
             strict: true,
             traps: true,
             preserves_equality: false,
+            keeps_inputs: false,
             cost: 1,
             per_byte: 0,
             code,
@@ -221,6 +223,16 @@ impl Kernel {
         self
     }
 
+    /// Declare whether, as an aggregate's transition function (`CREATE AGGREGATE … SFUNC` naming a
+    /// function bound to the kernel), the state the kernel returns retains the row's arguments
+    /// (default `false`). The aggregate then charges each added row's arguments to query memory, as
+    /// `array_agg`'s retained inputs are. The fact has no SQL spelling: a definition's facts are its
+    /// kernel's (builtin-registration.md D12 sub-question c, §3.4 item 3).
+    pub fn keeps_inputs(mut self, keeps: bool) -> Self {
+        self.keeps_inputs = keeps;
+        self
+    }
+
     /// Set the cost charged per call (default 1). A negative cost fails registration with
     /// SQLSTATE `22023`.
     pub fn cost(mut self, cost: i64) -> Self {
@@ -273,6 +285,7 @@ pub(crate) struct KernelEntry {
     pub(crate) strict: bool,
     pub(crate) traps: bool,
     pub(crate) preserves_equality: bool,
+    pub(crate) keeps_inputs: bool,
     pub(crate) cost: i64,
     pub(crate) per_byte: i64,
     pub(crate) code: Code,
@@ -363,6 +376,7 @@ impl ExtensionRegistry {
             strict: k.strict,
             traps: k.traps,
             preserves_equality: k.preserves_equality,
+            keeps_inputs: k.keeps_inputs,
             cost: k.cost,
             per_byte: k.per_byte,
             code: k.code,

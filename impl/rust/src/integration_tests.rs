@@ -159,6 +159,8 @@ mod host_operator_facts;
 mod host_operator_slot;
 #[path = "../tests/host_planner_facts.rs"]
 mod host_planner_facts;
+#[path = "../tests/host_prefix_operator.rs"]
+mod host_prefix_operator;
 #[path = "../tests/host_registration.rs"]
 mod host_registration;
 #[path = "../tests/host_signature.rs"]

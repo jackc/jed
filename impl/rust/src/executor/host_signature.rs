@@ -512,6 +512,30 @@ impl GenCallArg {
     }
 }
 
+/// The type generic signature `sig`'s rule decides for a call whose arguments are of the types
+/// `ctys` (a generic aggregate's state type, bound per call); `None` when they do not bind.
+pub(crate) fn generic_type_for(
+    reg: &ExtensionRegistry,
+    func: &str,
+    sig: &GenericSig,
+    ctys: &[ResolvedType],
+) -> Option<Result<ResolvedType>> {
+    let args: Vec<GenCallArg> = ctys
+        .iter()
+        .map(|t| GenCallArg {
+            src: match t {
+                ResolvedType::Null => ArgSource::Unknown,
+                ResolvedType::Host(h) => ArgSource::Host(SigType::of_entry(h)),
+                _ => ArgSource::Typed(resolved_to_scalar(t)),
+            },
+            ty: t.clone(),
+            literal: false,
+        })
+        .collect();
+    let b = bind_generic(reg, sig, &args, false)?;
+    Some(generic_result(reg, func, sig, &b, ctys))
+}
+
 /// The call's arguments as a generic binding reads them.
 pub(crate) fn gen_call_args(args: &[Expr], tys: &[ResolvedType]) -> Vec<GenCallArg> {
     let literals = bare_string_literals(args);

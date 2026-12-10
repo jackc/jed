@@ -921,7 +921,7 @@ impl Engine {
                         None => None,
                     };
                     if spec.distinct {
-                        if matches!(v, Value::Null) && !spec.plan.distinct_keeps_null() {
+                        if matches!(v, Value::Null) && !spec.distinct_keeps_null() {
                             continue;
                         }
                         charge_hash_key(meter, &v)?;
@@ -947,6 +947,10 @@ impl Engine {
                         &[Value::Int(group), Value::Int(si as i64)],
                         &mut collections,
                         owner,
+                        Some(AggSession {
+                            exec: env.exec,
+                            rng: env.rng,
+                        }),
                     )?;
                     repack_acc(acc, packed);
                 }
@@ -1046,7 +1050,19 @@ impl Engine {
                 while let Some(mut row) = sorted.next()? {
                     meter.checkpoint()?;
                     let v = row.pop().expect("an ordered tuple ends with its value");
-                    fold_spilled_value(&mut inner, v, meter, &mut unique, &prefix, &mut folded, 0)?;
+                    fold_spilled_value(
+                        &mut inner,
+                        v,
+                        meter,
+                        &mut unique,
+                        &prefix,
+                        &mut folded,
+                        0,
+                        Some(AggSession {
+                            exec: env.exec,
+                            rng: env.rng,
+                        }),
+                    )?;
                 }
                 // The sorted run, the key map, and the refolded collection all stay resident until the
                 // plan's own finalize below completes (memory.md §6.6).
@@ -1292,7 +1308,13 @@ impl Engine {
                     Ok(Value::Jsonb(out))
                 }
             }
-            other => other.finalize(Some(&mut *meter)),
+            other => other.finalize_in(
+                Some(&mut *meter),
+                Some(AggSession {
+                    exec: env.exec,
+                    rng: env.rng,
+                }),
+            ),
         }
     }
 }
@@ -1309,8 +1331,9 @@ fn fold_spilled_value(
     prefix: &[Value],
     collections: &mut HashRows,
     owner: u64,
+    sess: Option<AggSession<'_>>,
 ) -> Result<()> {
-    acc.fold(v, meter)?;
+    acc.fold_in(v, meter, sess)?;
     if let Acc::JsonObjectAgg {
         pairs,
         unique: true,

@@ -1344,7 +1344,221 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const f of notationFunctions()) b.registerFunction(f);
   for (const f of typedFunctions()) b.registerFunction(f);
   for (const k of kernels()) b.registerKernel(k);
+  registerPrefix(b);
+  registerAggregateExtras(b);
   return b;
+}
+
+// registerPrefix registers the prefix operators (builtin-registration.md §3.4 item 2), after the
+// kernels, in this order: the functions ord_neg(ord64) → ord64 (22003 for the least ord),
+// hex_not(hex8) → hex8 (each byte complemented), flag_is(flag) → boolean and flag_isnt(flag) →
+// boolean, all immutable with their component identities; then the operators `- ord64` (ord_neg),
+// `~ hex8` (hex_not, PostgreSQL's `~inet` shape), `~ flag` (flag_isnt) and `!! flag` (flag_is,
+// negator `~`, the match selectivity class).
+function registerPrefix(b: EnvironmentBuilder): void {
+  const fns: Fn[] = [
+    {
+      name: "ord_neg",
+      args: ["ord64"],
+      result: "ord64",
+      kernel: (_ctx, args) => {
+        const n = hostIntArg(args[0]!);
+        if (n === I64_MIN)
+          throw new EngineError("numeric_value_out_of_range", "ord64 out of range");
+        return hostIntValue("ord64", -n);
+      },
+    },
+    {
+      name: "hex_not",
+      args: ["hex8"],
+      result: "hex8",
+      kernel: (_ctx, args) => {
+        const out = hostBody(args[0]!);
+        for (let i = 0; i < out.length; i++) out[i] = ~out[i]! & 0xff;
+        return hostValue("hex8", out);
+      },
+    },
+    {
+      name: "flag_is",
+      args: ["flag"],
+      result: "boolean",
+      kernel: (_ctx, args) => boolValue(hostBoolArg(args[0]!)),
+    },
+    {
+      name: "flag_isnt",
+      args: ["flag"],
+      result: "boolean",
+      kernel: (_ctx, args) => boolValue(!hostBoolArg(args[0]!)),
+    },
+  ];
+  for (const f of fns) {
+    b.registerFunction({
+      name: f.name,
+      argTypes: f.args,
+      result: f.result,
+      kernel: f.kernel,
+      volatility: "immutable",
+      componentId: componentOf(f.name, f.args),
+    });
+  }
+  b.registerOperator({ symbol: "-", function: "ord_neg", right: "ord64", prefix: true });
+  b.registerOperator({ symbol: "~", function: "hex_not", right: "hex8", prefix: true });
+  b.registerOperator({ symbol: "~", function: "flag_isnt", right: "flag", prefix: true });
+  b.registerOperator({
+    symbol: "!!",
+    function: "flag_is",
+    right: "flag",
+    prefix: true,
+    negator: "~",
+    selectivity: "match",
+  });
+}
+
+// registerAggregateExtras registers the aggregate extras (builtin-registration.md §3.4 item 3),
+// after the prefix operators, in this order:
+//
+//   - the kernel nn_sum(i64, i64) → i64, immutable, non-strict: the sum with NULL as 0 (22003 past
+//     i64), a non-strict transition for CREATE AGGREGATE;
+//   - win_sum(i64) → i64, strict, no initial state: the sum; its moving implementation sums from the
+//     moving state i64 (no initial state) and removes a row by subtracting it, except that its
+//     inverse returns NULL for the value 3, forcing a refold;
+//   - count_rows(*) → i64, initial 0: the row count, with a moving implementation (i64, initial 0)
+//     whose inverse subtracts 1;
+//   - collect(anycompatible) → anycompatiblearray, non-strict, keepsInputs, order-dependent: the
+//     arguments in fold order, NULLs included, NULL over no rows (PostgreSQL's array_append as a
+//     transition);
+//   - nn_count(i64) → i64, non-strict, initial 0: the row count, NULL arguments included;
+//   - coll_of(text) → text, stable: the state keeps the first argument; the final returns the call's
+//     input collation (HostContext.collation);
+//   - coll_of_imm(text) → text, immutable: the same, whose final's read is 38004;
+//   - null_moving(i64) → i64: the sum, whose moving step (state i64, no initial state, inverse the
+//     difference) returns NULL for a negative value (22004);
+//   - last, the kernel array_append(anycompatiblearray, anycompatible) → anycompatiblearray,
+//     immutable, non-strict, keeps inputs: PostgreSQL's array_append (a NULL array appends to an
+//     empty one), the transition of a polymorphic CREATE AGGREGATE that charges its inputs to query
+//     memory as array_agg does (builtin-registration.md §3.4 item 3); then the kernel
+//     array_first(anycompatiblearray) → anycompatible, immutable and strict: the first element
+//     (NULL for an empty array), a polymorphic aggregate's final function.
+function registerAggregateExtras(b: EnvironmentBuilder): void {
+  const t = kernelType;
+  const bigintSum = (a: bigint, c: bigint): bigint => {
+    const s = a + c;
+    if (s < I64_MIN || s > I64_MAX) {
+      throw new EngineError("numeric_value_out_of_range", "bigint out of range");
+    }
+    return s;
+  };
+  b.registerKernel({
+    name: LAYOUTS_KERNEL_PREFIX + "nn_sum",
+    args: [t("i64"), t("i64")],
+    result: t("i64"),
+    kernel: (_ctx, args) => intValue(bigintSum(intArg(args[0]!), intArg(args[1]!))),
+    volatility: "immutable",
+    strict: false,
+  });
+  const add = (_ctx: HostContext, state: Value, args: Value[]): Value =>
+    intValue(bigintSum(intArg(state), intArg(args[0]!)));
+  const sub = (_ctx: HostContext, state: Value, args: Value[]): Value => {
+    if (intArg(args[0]!) === 3n) return nullValue(); // cannot remove 3: refold
+    return intValue(intArg(state) - intArg(args[0]!));
+  };
+  const plusOne = (_ctx: HostContext, state: Value): Value => intValue(intArg(state) + 1n);
+  const minusOne = (_ctx: HostContext, state: Value): Value => intValue(intArg(state) - 1n);
+  const keepFirst = (_ctx: HostContext, state: Value): Value => state;
+  const collName = (ctx: HostContext): Value => textValue(ctx.collation());
+  const appendTo = (arr: Value, v: Value): Value =>
+    arrayValue([...(arr.kind === "array" ? arr.elements : []), v]);
+  const specs: HostAggregateSpec[] = [
+    {
+      name: "win_sum",
+      args: ["i64"],
+      state: "i64",
+      result: "i64",
+      step: add,
+      movingState: "i64",
+      movingStep: add,
+      movingInverse: sub,
+    },
+    {
+      name: "count_rows",
+      args: [],
+      state: "i64",
+      result: "i64",
+      step: plusOne,
+      initial: intValue(0n),
+      movingState: "i64",
+      movingStep: plusOne,
+      movingInverse: minusOne,
+      movingInitial: intValue(0n),
+    },
+    {
+      name: "collect",
+      args: ["anycompatible"],
+      state: "anycompatiblearray",
+      result: "anycompatiblearray",
+      step: (_ctx, state, args) => appendTo(state, args[0]!),
+      strict: false,
+      keepsInputs: true,
+      orderDependent: true,
+    },
+    {
+      name: "nn_count",
+      args: ["i64"],
+      state: "i64",
+      result: "i64",
+      step: plusOne,
+      initial: intValue(0n),
+      strict: false,
+    },
+    {
+      name: "coll_of",
+      args: ["text"],
+      state: "text",
+      result: "text",
+      step: keepFirst,
+      final: collName,
+      volatility: "stable",
+    },
+    {
+      name: "coll_of_imm",
+      args: ["text"],
+      state: "text",
+      result: "text",
+      step: keepFirst,
+      final: collName,
+    },
+    {
+      name: "null_moving",
+      args: ["i64"],
+      state: "i64",
+      result: "i64",
+      step: add,
+      movingState: "i64",
+      movingStep: (ctx, state, args) =>
+        intArg(args[0]!) < 0n ? nullValue() : add(ctx, state, args),
+      movingInverse: (_ctx, state, args) => intValue(intArg(state) - intArg(args[0]!)),
+    },
+  ];
+  for (const a of specs) b.registerAggregate({ ...a, componentId: componentOf(a.name, a.args) });
+  b.registerKernel({
+    name: LAYOUTS_KERNEL_PREFIX + "array_append",
+    args: [t("anycompatiblearray"), t("anycompatible")],
+    result: t("anycompatiblearray"),
+    kernel: (_ctx, args) => appendTo(args[0]!, args[1]!),
+    volatility: "immutable",
+    strict: false,
+    keepsInputs: true,
+  });
+  b.registerKernel({
+    name: LAYOUTS_KERNEL_PREFIX + "array_first",
+    args: [t("anycompatiblearray")],
+    result: t("anycompatible"),
+    kernel: (_ctx, args) => {
+      const a = args[0]!;
+      return a.kind === "array" && a.elements.length > 0 ? a.elements[0]! : nullValue();
+    },
+    volatility: "immutable",
+  });
 }
 
 // LAYOUTS_KERNEL_PREFIX qualifies the extension's kernel names: "jed.example/layouts.describe".

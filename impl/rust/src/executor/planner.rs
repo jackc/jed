@@ -1362,381 +1362,335 @@ impl Engine {
                 mut column_derivs,
                 mut column_typmods,
             ) = resolve_projections(&scope, items_ref, &mut agg_ctx, ptypes)?;
-            // A SEARCH / CYCLE recursive term's hidden trailing outputs (recursive-cte.md §9).
-            for e in &sel.tail {
-                outline(|| -> Result<()> {
-                    let (node, ty) = resolve(&scope, e, None, &mut agg_ctx, ptypes)?;
-                    let name = match e {
-                        Expr::QualifiedColumn { name, .. } => name.clone(),
-                        _ => "?column?".to_string(),
-                    };
-                    projections.push(node);
-                    column_names.push(name);
-                    column_types.push(ty);
-                    column_derivs.push(Deriv::None);
-                    column_typmods.push(Typmod::NONE);
-                    Ok(())
-                })?;
-            }
-            let group = outline(|| -> Result<_> {
-                Ok(if sel.join_group {
-                    Some(join_group_outputs(
-                        &scope,
-                        &mut projections,
-                        &mut column_names,
-                        &mut column_types,
-                        &mut column_derivs,
-                        &mut column_typmods,
-                    )?)
-                } else {
-                    None
-                })
-            })?;
-            // An aliased parenthesized join hides its inner relations behind its alias; a hint
-            // still walks them (error-fields.md §11.8).
-            let join_hidden =
-                (sel.paren_join && !sel.join_group).then(|| scope.join_inner_relations());
-            // Validate every WINDOW-clause entry's keys and frame, referenced or not (window.md §5.3).
-            if !windows_ref.is_empty() {
-                validate_window_clause(&scope, windows_ref, &mut agg_ctx, ptypes)?;
-            }
-            // Pull the collected aggregate + window specs (and materialized window-key expressions) out of
-            // the projection context. A grouped+window query (`GroupedWindow`) carries all; a plain
-            // aggregate/window query carries one (the rest empty). spec/design/window.md §5.1.
-            // `grouping_specs` (the GROUPING() calls — only ever collected in `Collect`) is pulled out
-            // alongside the aggregate/window specs (spec/design/aggregates.md §12).
-            let mut grouping_specs: Vec<Vec<usize>> = Vec::new();
-            let (mut agg_specs, mut window_specs, mut window_keys): (
-                Vec<AggSpec>,
-                Vec<WindowSpec>,
-                Vec<RExpr>,
-            ) = match agg_ctx {
-                AggCtx::Collect {
-                    specs,
-                    grouping_specs: gs,
-                    ..
-                } => {
-                    grouping_specs = gs;
-                    (specs, Vec::new(), Vec::new())
-                }
-                AggCtx::Window {
-                    specs, window_keys, ..
-                } => (Vec::new(), specs, window_keys),
-                AggCtx::GroupedWindow {
-                    agg_specs,
-                    grouping_specs: gs,
-                    window_specs,
-                    window_keys,
-                    ..
-                } => {
-                    grouping_specs = gs;
-                    (agg_specs, window_specs, window_keys)
-                }
-                AggCtx::Forbidden => (Vec::new(), Vec::new(), Vec::new()),
-            };
-            // `has_window` is computed after ORDER BY resolution (below) — an ORDER BY key may introduce
-            // the first window spec, so the count is not final here.
-            // SELECT DISTINCT dedups the projected rows by equality, but `json` has no equality
-            // operator (PG ships no opclass — spec/design/json.md §5), so a json output column under
-            // DISTINCT is 42883. jsonb IS distinguishable (its btree equality, §5).
-            if sel.distinct
-                && sel.distinct_on.is_empty()
-                && let Some(i) = column_types.iter().position(|t| !t.equatable())
-            {
-                return Err(distinct_json_error(
-                    &sel.items,
-                    i,
-                    &column_types[i].type_name(),
-                ));
-            }
-            // Each DISTINCT output column is a grouping target: an indeterminate one is 42P21
-            // (spec/design/collation.md §1 "A sort or grouping target").
-            if sel.distinct && sel.distinct_on.is_empty() {
-                for d in &column_derivs {
-                    reject_indeterminate_target(d)?;
-                }
-            }
-            // HAVING resolves in `Collect` mode — it may reference aggregates (collected into the SAME
-            // `agg_specs`, so their slots follow the projection's) and grouping keys, a non-grouped column
-            // is 42803, and a window function is 42P20 (HAVING runs BEFORE the window stage — window.md
-            // §7). It must be boolean (42804). A HAVING aggregate, like a projection one, is part of the
-            // grouped row, so the window slots that follow are rebased over the final aggregate count.
-            let having = outline(|| -> Result<_> {
-                Ok(match &sel.having {
-                    Some(h) => {
-                        let mut hctx = AggCtx::Collect {
-                            group_keys: group_keys.clone(),
-                            group_key_exprs: group_key_exprs.clone(),
-                            specs: std::mem::take(&mut agg_specs),
-                            grouping_specs: std::mem::take(&mut grouping_specs),
+            // The rest runs in its own frame: the projection's subqueries recurse through the call
+            // above, so that recursion carries only this prefix (spec/design/cost.md §7.1).
+            outline(|| -> Result<Box<SelectPlan>> {
+                // A SEARCH / CYCLE recursive term's hidden trailing outputs (recursive-cte.md §9).
+                for e in &sel.tail {
+                    outline(|| -> Result<()> {
+                        let (node, ty) = resolve(&scope, e, None, &mut agg_ctx, ptypes)?;
+                        let name = match e {
+                            Expr::QualifiedColumn { name, .. } => name.clone(),
+                            _ => "?column?".to_string(),
                         };
-                        let (node, ty) = resolve(&scope, h, None, &mut hctx, ptypes)?;
-                        if let AggCtx::Collect {
-                            specs,
-                            grouping_specs: gs,
-                            ..
-                        } = hctx
-                        {
-                            agg_specs = specs;
-                            grouping_specs = gs;
-                        }
-                        match ty {
-                            ResolvedType::Bool | ResolvedType::Null => {
-                                // Constant folding (planner.md §3.7) runs before the conjuncts are
-                                // cost-ordered, as for WHERE.
-                                let mut node = node;
-                                fold::fold_constants(scope.catalog, &mut node);
-                                Some(order_filter_conjuncts(node))
-                            }
-                            _ => {
-                                return Err(type_error("argument of HAVING must be boolean")
-                                    .with_position(h.location().0));
-                            }
-                        }
-                    }
-                    None => None,
-                })
-            })?;
-            // Rebase the window placeholder slots now that the row layout is final (spec/design/window.md
-            // §5.1). The window stage's row is `[input… , materialized window keys… , window results…]`,
-            // where `input_width` is the grouped row's width (group keys + every aggregate, collected from
-            // the projection + HAVING + window arguments) for a grouped+window query, else the FROM scope
-            // width. A materialized window-key slot `WINDOW_KEY_BASE + k` rewrites to `input_width + k`
-            // (in each spec's PARTITION BY / ORDER BY); a window-result slot `WINDOW_RESULT_BASE + w`
-            // rewrites to `input_width + window_keys.len() + w` (in the projection only — a window function
-            // is 42P20 in WHERE / GROUP BY / HAVING, §7). With no expression keys `window_keys` is empty, so
-            // a plain query's results land at `input_width + w` exactly as before (byte-identical).
-            // (The window / GROUPING() placeholder rebases run AFTER the ORDER BY resolution below, because
-            // an ORDER BY key may itself introduce a window function / aggregate / GROUPING() — so the final
-            // spec counts, and thus every placeholder's real slot, are not known until ORDER BY is resolved.)
-            // Build the grouping sets (spec/design/aggregates.md §12). For an aggregate query with no
-            // GROUP BY this is the single empty (whole-table) set; otherwise one entry per resolved set,
-            // each recording its bucket key columns, the per-master-slot value source (or NULL), and the
-            // GROUPING() bitmask. A non-aggregate query carries none (the field is unused).
-            let group_sets: Vec<GroupSetPlan> = outline(|| -> Result<_> {
-                Ok(if is_agg {
-                    resolved_sets
-                        .iter()
-                        .map(|set| {
-                            let mut slot_src: Vec<Option<usize>> = vec![None; group_keys.len()];
-                            for (j, &fidx) in set.iter().enumerate() {
-                                let p = group_keys.iter().position(|&g| g == fidx).unwrap();
-                                slot_src[p] = Some(j);
-                            }
-                            let mut mask: i64 = 0;
-                            for (p, src) in slot_src.iter().enumerate() {
-                                if src.is_none() {
-                                    mask |= 1i64 << p;
-                                }
-                            }
-                            GroupSetPlan {
-                                key_cols: set.clone(),
-                                slot_src,
-                                mask,
-                            }
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                })
-            })?;
-            // (The GROUPING SETS/window mutual-exclusion check and the GROUPING() placeholder rebase also run
-            // after the ORDER BY resolution below — an ORDER BY GROUPING() grows `grouping_specs`.)
-            let mut having = having;
-            // SELECT DISTINCT over an aggregate query's output (output-row dedup) dedups the projected
-            // group rows by equality (aggregates.md §10): the grouped rows are projected, deduplicated
-            // keeping the first occurrence, then LIMIT/OFFSET applied — the same project→dedup→window
-            // pipeline as the non-aggregate DISTINCT path (§11 below). The ORDER BY restriction (each
-            // key must be a select-list item) is enforced once for both paths at the §11 block.
-            let filter = match &sel.filter {
-                Some(p) => Some(resolve_ordered_filter(&scope, p, ptypes)?),
-                None => None,
-            };
-            // ORDER BY resolution (spec/design/grammar.md §10). Each key is one of three modes (set at
-            // parse): an output-column ORDINAL, a COLUMN reference, or a general EXPRESSION. A column /
-            // ordinal-to-column key resolves to a real row slot — against the GROUP KEYS in an aggregate
-            // query (a grouping column gives its synthetic slot, a non-grouping column is 42803), else
-            // against the FROM scope. A general-expression key (and an ordinal pointing at a COMPUTED
-            // select-list item) is MATERIALIZED: its expression is resolved here (introducing a new
-            // aggregate in a grouped query if it names one), collected into `order_exprs`, and given a
-            // placeholder sort slot `ORDER_EXPR_BASE + k` rebased to `final_width + k` below — the
-            // window-key precedent (window.md §5.1). The sort then runs over the appended values.
-            // DISTINCT ON (grammar.md §11.1): match its keys against the ORDER BY, giving the effective
-            // sort (the ORDER BY plus any appended ON keys) and the dedup-key count. The appended keys
-            // resolve in the loop below like any other key.
-            let written_order_len = order_by_ref.len();
-            let distinct_on_effective;
-            let mut distinct_on = 0usize;
-            let order_by_ref: &[OrderKey] = if distinct_on_ref.is_empty() {
-                order_by_ref
-            } else {
-                let (effective, n) =
-                    distinct_on_order(order_by_ref, distinct_on_ref, items_ref, &scope)?;
-                distinct_on = n;
-                distinct_on_effective = effective;
-                &distinct_on_effective
-            };
-            // A key naming a whole-row reference sorts by that record's value (grammar.md §15).
-            let whole_row_effective;
-            let order_by_ref: &[OrderKey] =
-                match whole_row_order_keys(order_by_ref, items_ref, &scope)? {
-                    Some(keys) => {
-                        whole_row_effective = keys;
-                        &whole_row_effective
-                    }
-                    None => order_by_ref,
-                };
-            let mut order: Vec<SortKey> = Vec::with_capacity(order_by_ref.len());
-            let mut order_exprs: Vec<RExpr> = Vec::new();
-            for (key_index, key) in order_by_ref.iter().enumerate() {
-                // A key with no ordering operator is reported where it was written (error-fields.md
-                // §10.2).
-                outline(|| -> Result<()> {
-                    // Classify the key into a row slot (a column / ordinal-to-column) or a source expression
-                    // (a general expression, or an ordinal pointing at a computed projection).
-                    enum Target<'a> {
-                        Slot(Resolved),
-                        Expr(&'a Expr),
-                    }
-                    let target = if let Some(ord) = key.ordinal {
-                        // An ordinal indexes the select list by 1-based position; out of `[1, ncols]` is 42P10.
-                        let ncols = match items_ref {
-                            SelectItems::All(_) => scope.width() as i64,
-                            SelectItems::Items(its) => its.len() as i64,
-                        };
-                        if ord < 1 || ord > ncols {
-                            return Err(EngineError::new(
-                                SqlState::InvalidColumnReference,
-                                format!("ORDER BY position {ord} is not in select list"),
-                            ));
-                        }
-                        let pos = (ord - 1) as usize;
-                        match items_ref {
-                            SelectItems::All(_) => Target::Slot(Resolved::Local(pos)),
-                            SelectItems::Items(its) => match &its[pos].expr {
-                                Expr::Column(name, _) => Target::Slot(scope.resolve_bare(name)?),
-                                Expr::QualifiedColumn {
-                                    qualifier, name, ..
-                                } => Target::Slot(scope.resolve_qualified(qualifier, name)?),
-                                // An ordinal at a computed item sorts by that item's value (grammar.md §10).
-                                e => Target::Expr(e),
-                            },
-                        }
-                    } else if let Some(e) = &key.expr {
-                        Target::Expr(e)
-                    } else if let Some(q) = &key.qualifier {
-                        // A qualified key (`t.a`) is always an input column — never an output alias (PG; §10).
-                        Target::Slot(scope.resolve_qualified_at(q, &key.column, key.pos)?)
+                        projections.push(node);
+                        column_names.push(name);
+                        column_types.push(ty);
+                        column_derivs.push(Deriv::None);
+                        column_typmods.push(Typmod::NONE);
+                        Ok(())
+                    })?;
+                }
+                let group = outline(|| -> Result<_> {
+                    Ok(if sel.join_group {
+                        Some(join_group_outputs(
+                            &scope,
+                            &mut projections,
+                            &mut column_names,
+                            &mut column_types,
+                            &mut column_derivs,
+                            &mut column_typmods,
+                        )?)
                     } else {
-                        // A bare name resolves an OUTPUT column (an `AS` alias or an item's derived name) BEFORE
-                        // an input column — PostgreSQL's SQL92 rule (grammar.md §10). A match routes the item
-                        // EXACTLY like the same ORDER BY ordinal (a plain column to a slot, a computed item to a
-                        // materialized key); no match falls through to the FROM scope, the prior behavior.
-                        match order_alias_match(items_ref, &key.column, &scope)? {
-                            Some(Expr::Column(name, _)) => Target::Slot(scope.resolve_bare(name)?),
-                            Some(Expr::QualifiedColumn {
-                                qualifier, name, ..
-                            }) => Target::Slot(scope.resolve_qualified(qualifier, name)?),
-                            Some(e) => Target::Expr(e),
-                            None => Target::Slot(scope.resolve_bare_at(&key.column, key.pos)?),
+                        None
+                    })
+                })?;
+                // An aliased parenthesized join hides its inner relations behind its alias; a hint
+                // still walks them (error-fields.md §11.8).
+                let join_hidden =
+                    (sel.paren_join && !sel.join_group).then(|| scope.join_inner_relations());
+                // Validate every WINDOW-clause entry's keys and frame, referenced or not (window.md §5.3).
+                if !windows_ref.is_empty() {
+                    validate_window_clause(&scope, windows_ref, &mut agg_ctx, ptypes)?;
+                }
+                // Pull the collected aggregate + window specs (and materialized window-key expressions) out of
+                // the projection context. A grouped+window query (`GroupedWindow`) carries all; a plain
+                // aggregate/window query carries one (the rest empty). spec/design/window.md §5.1.
+                // `grouping_specs` (the GROUPING() calls — only ever collected in `Collect`) is pulled out
+                // alongside the aggregate/window specs (spec/design/aggregates.md §12).
+                let mut grouping_specs: Vec<Vec<usize>> = Vec::new();
+                let (mut agg_specs, mut window_specs, mut window_keys): (
+                    Vec<AggSpec>,
+                    Vec<WindowSpec>,
+                    Vec<RExpr>,
+                ) = match agg_ctx {
+                    AggCtx::Collect {
+                        specs,
+                        grouping_specs: gs,
+                        ..
+                    } => {
+                        grouping_specs = gs;
+                        (specs, Vec::new(), Vec::new())
+                    }
+                    AggCtx::Window {
+                        specs, window_keys, ..
+                    } => (Vec::new(), specs, window_keys),
+                    AggCtx::GroupedWindow {
+                        agg_specs,
+                        grouping_specs: gs,
+                        window_specs,
+                        window_keys,
+                        ..
+                    } => {
+                        grouping_specs = gs;
+                        (agg_specs, window_specs, window_keys)
+                    }
+                    AggCtx::Forbidden => (Vec::new(), Vec::new(), Vec::new()),
+                };
+                // `has_window` is computed after ORDER BY resolution (below) — an ORDER BY key may introduce
+                // the first window spec, so the count is not final here.
+                // SELECT DISTINCT dedups the projected rows by equality, but `json` has no equality
+                // operator (PG ships no opclass — spec/design/json.md §5), so a json output column under
+                // DISTINCT is 42883. jsonb IS distinguishable (its btree equality, §5).
+                if sel.distinct
+                    && sel.distinct_on.is_empty()
+                    && let Some(i) = column_types.iter().position(|t| !t.equatable())
+                {
+                    return Err(distinct_json_error(
+                        &sel.items,
+                        i,
+                        &column_types[i].type_name(),
+                    ));
+                }
+                // Each DISTINCT output column is a grouping target: an indeterminate one is 42P21
+                // (spec/design/collation.md §1 "A sort or grouping target").
+                if sel.distinct && sel.distinct_on.is_empty() {
+                    for d in &column_derivs {
+                        reject_indeterminate_target(d)?;
+                    }
+                }
+                // HAVING resolves in `Collect` mode — it may reference aggregates (collected into the SAME
+                // `agg_specs`, so their slots follow the projection's) and grouping keys, a non-grouped column
+                // is 42803, and a window function is 42P20 (HAVING runs BEFORE the window stage — window.md
+                // §7). It must be boolean (42804). A HAVING aggregate, like a projection one, is part of the
+                // grouped row, so the window slots that follow are rebased over the final aggregate count.
+                let having = outline(|| -> Result<_> {
+                    Ok(match &sel.having {
+                        Some(h) => {
+                            let mut hctx = AggCtx::Collect {
+                                group_keys: group_keys.clone(),
+                                group_key_exprs: group_key_exprs.clone(),
+                                specs: std::mem::take(&mut agg_specs),
+                                grouping_specs: std::mem::take(&mut grouping_specs),
+                            };
+                            let (node, ty) = resolve(&scope, h, None, &mut hctx, ptypes)?;
+                            if let AggCtx::Collect {
+                                specs,
+                                grouping_specs: gs,
+                                ..
+                            } = hctx
+                            {
+                                agg_specs = specs;
+                                grouping_specs = gs;
+                            }
+                            match ty {
+                                ResolvedType::Bool | ResolvedType::Null => {
+                                    // Constant folding (planner.md §3.7) runs before the conjuncts are
+                                    // cost-ordered, as for WHERE.
+                                    let mut node = node;
+                                    fold::fold_constants(scope.catalog, &mut node);
+                                    Some(order_filter_conjuncts(node))
+                                }
+                                _ => {
+                                    return Err(type_error("argument of HAVING must be boolean")
+                                        .with_position(h.location().0));
+                                }
+                            }
                         }
+                        None => None,
+                    })
+                })?;
+                // Rebase the window placeholder slots now that the row layout is final (spec/design/window.md
+                // §5.1). The window stage's row is `[input… , materialized window keys… , window results…]`,
+                // where `input_width` is the grouped row's width (group keys + every aggregate, collected from
+                // the projection + HAVING + window arguments) for a grouped+window query, else the FROM scope
+                // width. A materialized window-key slot `WINDOW_KEY_BASE + k` rewrites to `input_width + k`
+                // (in each spec's PARTITION BY / ORDER BY); a window-result slot `WINDOW_RESULT_BASE + w`
+                // rewrites to `input_width + window_keys.len() + w` (in the projection only — a window function
+                // is 42P20 in WHERE / GROUP BY / HAVING, §7). With no expression keys `window_keys` is empty, so
+                // a plain query's results land at `input_width + w` exactly as before (byte-identical).
+                // (The window / GROUPING() placeholder rebases run AFTER the ORDER BY resolution below, because
+                // an ORDER BY key may itself introduce a window function / aggregate / GROUPING() — so the final
+                // spec counts, and thus every placeholder's real slot, are not known until ORDER BY is resolved.)
+                // Build the grouping sets (spec/design/aggregates.md §12). For an aggregate query with no
+                // GROUP BY this is the single empty (whole-table) set; otherwise one entry per resolved set,
+                // each recording its bucket key columns, the per-master-slot value source (or NULL), and the
+                // GROUPING() bitmask. A non-aggregate query carries none (the field is unused).
+                let group_sets: Vec<GroupSetPlan> = outline(|| -> Result<_> {
+                    Ok(if is_agg {
+                        resolved_sets
+                            .iter()
+                            .map(|set| {
+                                let mut slot_src: Vec<Option<usize>> = vec![None; group_keys.len()];
+                                for (j, &fidx) in set.iter().enumerate() {
+                                    let p = group_keys.iter().position(|&g| g == fidx).unwrap();
+                                    slot_src[p] = Some(j);
+                                }
+                                let mut mask: i64 = 0;
+                                for (p, src) in slot_src.iter().enumerate() {
+                                    if src.is_none() {
+                                        mask |= 1i64 << p;
+                                    }
+                                }
+                                GroupSetPlan {
+                                    key_cols: set.clone(),
+                                    slot_src,
+                                    mask,
+                                }
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    })
+                })?;
+                // (The GROUPING SETS/window mutual-exclusion check and the GROUPING() placeholder rebase also run
+                // after the ORDER BY resolution below — an ORDER BY GROUPING() grows `grouping_specs`.)
+                let mut having = having;
+                // SELECT DISTINCT over an aggregate query's output (output-row dedup) dedups the projected
+                // group rows by equality (aggregates.md §10): the grouped rows are projected, deduplicated
+                // keeping the first occurrence, then LIMIT/OFFSET applied — the same project→dedup→window
+                // pipeline as the non-aggregate DISTINCT path (§11 below). The ORDER BY restriction (each
+                // key must be a select-list item) is enforced once for both paths at the §11 block.
+                let filter = match &sel.filter {
+                    Some(p) => Some(resolve_ordered_filter(&scope, p, ptypes)?),
+                    None => None,
+                };
+                // ORDER BY resolution (spec/design/grammar.md §10). Each key is one of three modes (set at
+                // parse): an output-column ORDINAL, a COLUMN reference, or a general EXPRESSION. A column /
+                // ordinal-to-column key resolves to a real row slot — against the GROUP KEYS in an aggregate
+                // query (a grouping column gives its synthetic slot, a non-grouping column is 42803), else
+                // against the FROM scope. A general-expression key (and an ordinal pointing at a COMPUTED
+                // select-list item) is MATERIALIZED: its expression is resolved here (introducing a new
+                // aggregate in a grouped query if it names one), collected into `order_exprs`, and given a
+                // placeholder sort slot `ORDER_EXPR_BASE + k` rebased to `final_width + k` below — the
+                // window-key precedent (window.md §5.1). The sort then runs over the appended values.
+                // DISTINCT ON (grammar.md §11.1): match its keys against the ORDER BY, giving the effective
+                // sort (the ORDER BY plus any appended ON keys) and the dedup-key count. The appended keys
+                // resolve in the loop below like any other key.
+                let written_order_len = order_by_ref.len();
+                let distinct_on_effective;
+                let mut distinct_on = 0usize;
+                let order_by_ref: &[OrderKey] = if distinct_on_ref.is_empty() {
+                    order_by_ref
+                } else {
+                    let (effective, n) =
+                        distinct_on_order(order_by_ref, distinct_on_ref, items_ref, &scope)?;
+                    distinct_on = n;
+                    distinct_on_effective = effective;
+                    &distinct_on_effective
+                };
+                // A key naming a whole-row reference sorts by that record's value (grammar.md §15).
+                let whole_row_effective;
+                let order_by_ref: &[OrderKey] =
+                    match whole_row_order_keys(order_by_ref, items_ref, &scope)? {
+                        Some(keys) => {
+                            whole_row_effective = keys;
+                            &whole_row_effective
+                        }
+                        None => order_by_ref,
                     };
-
-                    match target {
-                        Target::Slot(r @ (Resolved::Outer { .. } | Resolved::Layer { .. })) => {
-                            // A correlated (outer) column ORDER BY key — the local sort row has no slot for an
-                            // enclosing-query column, so materialize it as an OuterColumn expression evaluated per
-                            // row against the outer-row environment (query.order_by_correlated), exactly like a
-                            // general-expression key. PostgreSQL accepts it (a degenerate constant leading key).
-                            // A column of a view being written through is its column or select item (views.md
-                            // §15.2), also an outer value here.
-                            if !scope.column_of(r).ty.equatable() {
-                                return Err(order_operator_error(
-                                    &scope.column_of(r).ty.canonical_name(),
-                                ));
-                            }
-                            let coll = match &key.collation {
-                                Some(name) => {
-                                    if !scope.column_of(r).ty.is_collatable() {
-                                        return Err(type_error(format!(
-                                            "collations are not supported by type {}",
-                                            scope.column_of(r).ty.canonical_name()
-                                        )));
-                                    }
-                                    resolve_collation_name(scope.catalog, name)?
-                                }
-                                None => column_collation(&scope, r)?,
-                            };
-                            let node = match r {
-                                Resolved::Outer { level, index } => {
-                                    RExpr::OuterColumn { level, index }
-                                }
-                                Resolved::Layer { level, rel, col } => {
-                                    resolve_layer_ref(
-                                        &scope,
-                                        &AggCtx::Forbidden,
-                                        level,
-                                        rel,
-                                        col,
-                                        &key.column,
-                                    )?
-                                    .0
-                                }
-                                Resolved::Local(_) => unreachable!("matched above"),
-                            };
-                            let k = order_exprs.len();
-                            order_exprs.push(node);
-                            order.push(SortKey {
-                                col: ORDER_EXPR_BASE + k,
-                                descending: key.descending,
-                                nulls_first: key.nulls_first,
-                                collation: coll,
-                            });
+                let mut order: Vec<SortKey> = Vec::with_capacity(order_by_ref.len());
+                let mut order_exprs: Vec<RExpr> = Vec::new();
+                for (key_index, key) in order_by_ref.iter().enumerate() {
+                    // A key with no ordering operator is reported where it was written (error-fields.md
+                    // §10.2).
+                    outline(|| -> Result<()> {
+                        // Classify the key into a row slot (a column / ordinal-to-column) or a source expression
+                        // (a general expression, or an ordinal pointing at a computed projection).
+                        enum Target<'a> {
+                            Slot(Resolved),
+                            Expr(&'a Expr),
                         }
-                        Target::Slot(r) => {
-                            let idx = match r {
-                                Resolved::Local(i) => i,
-                                Resolved::Outer { .. } | Resolved::Layer { .. } => {
-                                    unreachable!("the outer slot is handled above")
-                                }
+                        let target = if let Some(ord) = key.ordinal {
+                            // An ordinal indexes the select list by 1-based position; out of `[1, ncols]` is 42P10.
+                            let ncols = match items_ref {
+                                SelectItems::All(_) => scope.width() as i64,
+                                SelectItems::Items(its) => its.len() as i64,
                             };
-                            // `json` has no ordering operator (PG ships no btree opclass — json.md §5): ORDER BY
-                            // a json column is 42883. jsonb IS orderable (its btree total order, §5).
-                            if !scope.column_of(r).ty.equatable() {
-                                return Err(order_operator_error(
-                                    &scope.column_of(r).ty.canonical_name(),
+                            if ord < 1 || ord > ncols {
+                                return Err(EngineError::new(
+                                    SqlState::InvalidColumnReference,
+                                    format!("ORDER BY position {ord} is not in select list"),
                                 ));
                             }
-                            // The sort key's collation (collation.md §1/§7). An explicit `COLLATE` must be on a
-                            // text / text[] column (42804) and name a loaded collation ("C" → byte order, else 42704);
-                            // absent a clause, the key inherits the column's frozen (implicit) collation.
-                            let coll = match &key.collation {
-                                Some(name) => {
-                                    if !scope.column_of(r).ty.is_collatable() {
-                                        return Err(type_error(format!(
-                                            "collations are not supported by type {}",
-                                            scope.column_of(r).ty.canonical_name()
-                                        )));
+                            let pos = (ord - 1) as usize;
+                            match items_ref {
+                                SelectItems::All(_) => Target::Slot(Resolved::Local(pos)),
+                                SelectItems::Items(its) => match &its[pos].expr {
+                                    Expr::Column(name, _) => {
+                                        Target::Slot(scope.resolve_bare(name)?)
                                     }
-                                    resolve_collation_name(scope.catalog, name)?
+                                    Expr::QualifiedColumn {
+                                        qualifier, name, ..
+                                    } => Target::Slot(scope.resolve_qualified(qualifier, name)?),
+                                    // An ordinal at a computed item sorts by that item's value (grammar.md §10).
+                                    e => Target::Expr(e),
+                                },
+                            }
+                        } else if let Some(e) = &key.expr {
+                            Target::Expr(e)
+                        } else if let Some(q) = &key.qualifier {
+                            // A qualified key (`t.a`) is always an input column — never an output alias (PG; §10).
+                            Target::Slot(scope.resolve_qualified_at(q, &key.column, key.pos)?)
+                        } else {
+                            // A bare name resolves an OUTPUT column (an `AS` alias or an item's derived name) BEFORE
+                            // an input column — PostgreSQL's SQL92 rule (grammar.md §10). A match routes the item
+                            // EXACTLY like the same ORDER BY ordinal (a plain column to a slot, a computed item to a
+                            // materialized key); no match falls through to the FROM scope, the prior behavior.
+                            match order_alias_match(items_ref, &key.column, &scope)? {
+                                Some(Expr::Column(name, _)) => {
+                                    Target::Slot(scope.resolve_bare(name)?)
                                 }
-                                None => column_collation(&scope, r)?,
-                            };
-                            // A virtual generated column sorts by its expansion, a materialized key
-                            // (generated-columns.md §5.1), under the grouping rule (§5.4).
-                            if is_virtual_at(&scope, idx) {
-                                let octx = if is_agg {
-                                    AggCtx::Collect {
-                                        group_keys: group_keys.clone(),
-                                        group_key_exprs: group_key_exprs.clone(),
-                                        specs: Vec::new(),
-                                        grouping_specs: Vec::new(),
+                                Some(Expr::QualifiedColumn {
+                                    qualifier, name, ..
+                                }) => Target::Slot(scope.resolve_qualified(qualifier, name)?),
+                                Some(e) => Target::Expr(e),
+                                None => Target::Slot(scope.resolve_bare_at(&key.column, key.pos)?),
+                            }
+                        };
+
+                        match target {
+                            Target::Slot(r @ (Resolved::Outer { .. } | Resolved::Layer { .. })) => {
+                                // A correlated (outer) column ORDER BY key — the local sort row has no slot for an
+                                // enclosing-query column, so materialize it as an OuterColumn expression evaluated per
+                                // row against the outer-row environment (query.order_by_correlated), exactly like a
+                                // general-expression key. PostgreSQL accepts it (a degenerate constant leading key).
+                                // A column of a view being written through is its column or select item (views.md
+                                // §15.2), also an outer value here.
+                                if !scope.column_of(r).ty.equatable() {
+                                    return Err(order_operator_error(
+                                        &scope.column_of(r).ty.canonical_name(),
+                                    ));
+                                }
+                                let coll = match &key.collation {
+                                    Some(name) => {
+                                        if !scope.column_of(r).ty.is_collatable() {
+                                            return Err(type_error(format!(
+                                                "collations are not supported by type {}",
+                                                scope.column_of(r).ty.canonical_name()
+                                            )));
+                                        }
+                                        resolve_collation_name(scope.catalog, name)?
                                     }
-                                } else {
-                                    AggCtx::Forbidden
+                                    None => column_collation(&scope, r)?,
                                 };
-                                let name = scope.column_at(idx).name.clone();
-                                let node = collect_column(&scope, &octx, idx, &name)?.0;
+                                let node = match r {
+                                    Resolved::Outer { level, index } => {
+                                        RExpr::OuterColumn { level, index }
+                                    }
+                                    Resolved::Layer { level, rel, col } => {
+                                        resolve_layer_ref(
+                                            &scope,
+                                            &AggCtx::Forbidden,
+                                            level,
+                                            rel,
+                                            col,
+                                            &key.column,
+                                        )?
+                                        .0
+                                    }
+                                    Resolved::Local(_) => unreachable!("matched above"),
+                                };
                                 let k = order_exprs.len();
                                 order_exprs.push(node);
                                 order.push(SortKey {
@@ -1745,433 +1699,489 @@ impl Engine {
                                     nulls_first: key.nulls_first,
                                     collation: coll,
                                 });
-                                return Ok(());
                             }
-                            let slot = if is_agg {
-                                group_keys
-                                    .iter()
-                                    .position(|&gk| gk == idx)
-                                    .ok_or_else(|| grouping_error_column(&key.column))?
-                            } else {
-                                idx
-                            };
-                            order.push(SortKey {
-                                col: slot,
-                                descending: key.descending,
-                                nulls_first: key.nulls_first,
-                                collation: coll,
-                            });
-                        }
-                        Target::Expr(e) => {
-                            // Resolve the key expression in the SAME context the projection used, so a window
-                            // function / GROUPING() / aggregate it contains collects into the shared specs and
-                            // references the same placeholders (rebased together after this loop — grammar.md §10):
-                            // a grouped+window query resolves in `GroupedWindow` (collecting aggregates AND window
-                            // specs — query.order_by_grouped_window); a window-only query in `Window` (a window
-                            // function collects a window spec); a grouped-only query in `Collect` over the group
-                            // keys + aggregates + GROUPING() calls (a new aggregate or GROUPING() the select list
-                            // lacks is allowed); a plain query is `Forbidden` (aggregate 42803, window 42P20).
-                            let (rexpr, ty) = if is_agg && has_window_syntax {
-                                let mut octx = AggCtx::GroupedWindow {
-                                    group_keys: group_keys.clone(),
-                                    group_key_exprs: group_key_exprs.clone(),
-                                    agg_specs: std::mem::take(&mut agg_specs),
-                                    grouping_specs: std::mem::take(&mut grouping_specs),
-                                    window_specs: std::mem::take(&mut window_specs),
-                                    window_keys: std::mem::take(&mut window_keys),
-                                };
-                                let res = resolve(&scope, e, None, &mut octx, ptypes);
-                                if let AggCtx::GroupedWindow {
-                                    agg_specs: a,
-                                    grouping_specs: gs,
-                                    window_specs: ws,
-                                    window_keys: wk,
-                                    ..
-                                } = octx
-                                {
-                                    agg_specs = a;
-                                    grouping_specs = gs;
-                                    window_specs = ws;
-                                    window_keys = wk;
-                                }
-                                res?
-                            } else if has_window_syntax {
-                                let mut octx = AggCtx::Window {
-                                    specs: std::mem::take(&mut window_specs),
-                                    window_keys: std::mem::take(&mut window_keys),
-                                };
-                                let res = resolve(&scope, e, None, &mut octx, ptypes);
-                                if let AggCtx::Window {
-                                    specs,
-                                    window_keys: wk,
-                                    ..
-                                } = octx
-                                {
-                                    window_specs = specs;
-                                    window_keys = wk;
-                                }
-                                res?
-                            } else if is_agg {
-                                let mut octx = AggCtx::Collect {
-                                    group_keys: group_keys.clone(),
-                                    group_key_exprs: group_key_exprs.clone(),
-                                    specs: std::mem::take(&mut agg_specs),
-                                    grouping_specs: std::mem::take(&mut grouping_specs),
-                                };
-                                let res = resolve(&scope, e, None, &mut octx, ptypes);
-                                if let AggCtx::Collect {
-                                    specs,
-                                    grouping_specs: gs,
-                                    ..
-                                } = octx
-                                {
-                                    agg_specs = specs;
-                                    grouping_specs = gs;
-                                }
-                                res?
-                            } else {
-                                let mut octx = AggCtx::Forbidden;
-                                resolve(&scope, e, None, &mut octx, ptypes)?
-                            };
-                            // A correlated ORDER BY expression (one referencing an enclosing query) is allowed
-                            // (query.order_by_correlated): the outer column is a per-evaluation constant of the
-                            // enclosing row, evaluated against the outer-row environment that is still in scope
-                            // when `materialize_order_exprs` runs (the same env that binds the rest of this
-                            // subquery). PostgreSQL accepts it; it is a degenerate (constant) leading key.
-                            // A non-orderable result type — `json` (no btree opclass) — is 42883; `jsonb` orders.
-                            if !ty.equatable() {
-                                return Err(order_operator_error(&ty.type_name()));
-                            }
-                            // The collation of an expression key (collation.md §1): an explicit trailing
-                            // `COLLATE` (rare — `parse_expr` usually absorbs one into the key) must be on a text
-                            // key (42804); otherwise it is DERIVED from the key expression (an inner `COLLATE` is
-                            // explicit, a bare text column its frozen collation, every other shape resets to C).
-                            let coll = match &key.collation {
-                                Some(cn) => {
-                                    if !ty.collatable() && ty != ResolvedType::Null {
-                                        return Err(type_error(format!(
-                                            "collations are not supported by type {}",
-                                            ty.type_name()
-                                        )));
+                            Target::Slot(r) => {
+                                let idx = match r {
+                                    Resolved::Local(i) => i,
+                                    Resolved::Outer { .. } | Resolved::Layer { .. } => {
+                                        unreachable!("the outer slot is handled above")
                                     }
-                                    resolve_collation_name(scope.catalog, cn)?
+                                };
+                                // `json` has no ordering operator (PG ships no btree opclass — json.md §5): ORDER BY
+                                // a json column is 42883. jsonb IS orderable (its btree total order, §5).
+                                if !scope.column_of(r).ty.equatable() {
+                                    return Err(order_operator_error(
+                                        &scope.column_of(r).ty.canonical_name(),
+                                    ));
                                 }
-                                None => sort_target_collation(
-                                    scope.catalog,
-                                    derive_collation(&scope, e)?,
-                                )?,
-                            };
-                            let k = order_exprs.len();
-                            order_exprs.push(rexpr);
-                            order.push(SortKey {
-                                col: ORDER_EXPR_BASE + k,
-                                descending: key.descending,
-                                nulls_first: key.nulls_first,
-                                collation: coll,
-                            });
+                                // The sort key's collation (collation.md §1/§7). An explicit `COLLATE` must be on a
+                                // text / text[] column (42804) and name a loaded collation ("C" → byte order, else 42704);
+                                // absent a clause, the key inherits the column's frozen (implicit) collation.
+                                let coll = match &key.collation {
+                                    Some(name) => {
+                                        if !scope.column_of(r).ty.is_collatable() {
+                                            return Err(type_error(format!(
+                                                "collations are not supported by type {}",
+                                                scope.column_of(r).ty.canonical_name()
+                                            )));
+                                        }
+                                        resolve_collation_name(scope.catalog, name)?
+                                    }
+                                    None => column_collation(&scope, r)?,
+                                };
+                                // A virtual generated column sorts by its expansion, a materialized key
+                                // (generated-columns.md §5.1), under the grouping rule (§5.4).
+                                if is_virtual_at(&scope, idx) {
+                                    let octx = if is_agg {
+                                        AggCtx::Collect {
+                                            group_keys: group_keys.clone(),
+                                            group_key_exprs: group_key_exprs.clone(),
+                                            specs: Vec::new(),
+                                            grouping_specs: Vec::new(),
+                                        }
+                                    } else {
+                                        AggCtx::Forbidden
+                                    };
+                                    let name = scope.column_at(idx).name.clone();
+                                    let node = collect_column(&scope, &octx, idx, &name)?.0;
+                                    let k = order_exprs.len();
+                                    order_exprs.push(node);
+                                    order.push(SortKey {
+                                        col: ORDER_EXPR_BASE + k,
+                                        descending: key.descending,
+                                        nulls_first: key.nulls_first,
+                                        collation: coll,
+                                    });
+                                    return Ok(());
+                                }
+                                let slot = if is_agg {
+                                    group_keys
+                                        .iter()
+                                        .position(|&gk| gk == idx)
+                                        .ok_or_else(|| grouping_error_column(&key.column))?
+                                } else {
+                                    idx
+                                };
+                                order.push(SortKey {
+                                    col: slot,
+                                    descending: key.descending,
+                                    nulls_first: key.nulls_first,
+                                    collation: coll,
+                                });
+                            }
+                            Target::Expr(e) => {
+                                // Resolve the key expression in the SAME context the projection used, so a window
+                                // function / GROUPING() / aggregate it contains collects into the shared specs and
+                                // references the same placeholders (rebased together after this loop — grammar.md §10):
+                                // a grouped+window query resolves in `GroupedWindow` (collecting aggregates AND window
+                                // specs — query.order_by_grouped_window); a window-only query in `Window` (a window
+                                // function collects a window spec); a grouped-only query in `Collect` over the group
+                                // keys + aggregates + GROUPING() calls (a new aggregate or GROUPING() the select list
+                                // lacks is allowed); a plain query is `Forbidden` (aggregate 42803, window 42P20).
+                                let (rexpr, ty) = if is_agg && has_window_syntax {
+                                    let mut octx = AggCtx::GroupedWindow {
+                                        group_keys: group_keys.clone(),
+                                        group_key_exprs: group_key_exprs.clone(),
+                                        agg_specs: std::mem::take(&mut agg_specs),
+                                        grouping_specs: std::mem::take(&mut grouping_specs),
+                                        window_specs: std::mem::take(&mut window_specs),
+                                        window_keys: std::mem::take(&mut window_keys),
+                                    };
+                                    let res = resolve(&scope, e, None, &mut octx, ptypes);
+                                    if let AggCtx::GroupedWindow {
+                                        agg_specs: a,
+                                        grouping_specs: gs,
+                                        window_specs: ws,
+                                        window_keys: wk,
+                                        ..
+                                    } = octx
+                                    {
+                                        agg_specs = a;
+                                        grouping_specs = gs;
+                                        window_specs = ws;
+                                        window_keys = wk;
+                                    }
+                                    res?
+                                } else if has_window_syntax {
+                                    let mut octx = AggCtx::Window {
+                                        specs: std::mem::take(&mut window_specs),
+                                        window_keys: std::mem::take(&mut window_keys),
+                                    };
+                                    let res = resolve(&scope, e, None, &mut octx, ptypes);
+                                    if let AggCtx::Window {
+                                        specs,
+                                        window_keys: wk,
+                                        ..
+                                    } = octx
+                                    {
+                                        window_specs = specs;
+                                        window_keys = wk;
+                                    }
+                                    res?
+                                } else if is_agg {
+                                    let mut octx = AggCtx::Collect {
+                                        group_keys: group_keys.clone(),
+                                        group_key_exprs: group_key_exprs.clone(),
+                                        specs: std::mem::take(&mut agg_specs),
+                                        grouping_specs: std::mem::take(&mut grouping_specs),
+                                    };
+                                    let res = resolve(&scope, e, None, &mut octx, ptypes);
+                                    if let AggCtx::Collect {
+                                        specs,
+                                        grouping_specs: gs,
+                                        ..
+                                    } = octx
+                                    {
+                                        agg_specs = specs;
+                                        grouping_specs = gs;
+                                    }
+                                    res?
+                                } else {
+                                    let mut octx = AggCtx::Forbidden;
+                                    resolve(&scope, e, None, &mut octx, ptypes)?
+                                };
+                                // A correlated ORDER BY expression (one referencing an enclosing query) is allowed
+                                // (query.order_by_correlated): the outer column is a per-evaluation constant of the
+                                // enclosing row, evaluated against the outer-row environment that is still in scope
+                                // when `materialize_order_exprs` runs (the same env that binds the rest of this
+                                // subquery). PostgreSQL accepts it; it is a degenerate (constant) leading key.
+                                // A non-orderable result type — `json` (no btree opclass) — is 42883; `jsonb` orders.
+                                if !ty.equatable() {
+                                    return Err(order_operator_error(&ty.type_name()));
+                                }
+                                // The collation of an expression key (collation.md §1): an explicit trailing
+                                // `COLLATE` (rare — `parse_expr` usually absorbs one into the key) must be on a text
+                                // key (42804); otherwise it is DERIVED from the key expression (an inner `COLLATE` is
+                                // explicit, a bare text column its frozen collation, every other shape resets to C).
+                                let coll = match &key.collation {
+                                    Some(cn) => {
+                                        if !ty.collatable() && ty != ResolvedType::Null {
+                                            return Err(type_error(format!(
+                                                "collations are not supported by type {}",
+                                                ty.type_name()
+                                            )));
+                                        }
+                                        resolve_collation_name(scope.catalog, cn)?
+                                    }
+                                    None => sort_target_collation(
+                                        scope.catalog,
+                                        derive_collation(&scope, e)?,
+                                    )?,
+                                };
+                                let k = order_exprs.len();
+                                order_exprs.push(rexpr);
+                                order.push(SortKey {
+                                    col: ORDER_EXPR_BASE + k,
+                                    descending: key.descending,
+                                    nulls_first: key.nulls_first,
+                                    collation: coll,
+                                });
+                            }
                         }
-                    }
-                    Ok(())
-                })
-                .map_err(|e| at_order_key(e, key))
-                .map_err(|e| {
-                    // An appended DISTINCT ON key has no ORDER BY spelling: PostgreSQL reports its
-                    // missing operator as the grouping's equality operator (grammar.md §11.1).
-                    const ORDERING: &str = "could not identify an ordering operator for type ";
-                    if key_index >= written_order_len
-                        && e.state == SqlState::UndefinedFunction
-                        && let Some(name) = e.message.strip_prefix(ORDERING)
-                    {
-                        EngineError::new(
-                            SqlState::UndefinedFunction,
-                            format!("could not identify an equality operator for type {name}"),
-                        )
-                        .no_hint()
-                        .with_position(key.location().0)
+                        Ok(())
+                    })
+                    .map_err(|e| at_order_key(e, key))
+                    .map_err(|e| {
+                        // An appended DISTINCT ON key has no ORDER BY spelling: PostgreSQL reports its
+                        // missing operator as the grouping's equality operator (grammar.md §11.1).
+                        const ORDERING: &str = "could not identify an ordering operator for type ";
+                        if key_index >= written_order_len
+                            && e.state == SqlState::UndefinedFunction
+                            && let Some(name) = e.message.strip_prefix(ORDERING)
+                        {
+                            EngineError::new(
+                                SqlState::UndefinedFunction,
+                                format!("could not identify an equality operator for type {name}"),
+                            )
+                            .no_hint()
+                            .with_position(key.location().0)
+                        } else {
+                            e
+                        }
+                    })?;
+                }
+                // All specs are now final (an ORDER BY key may have introduced a window function / aggregate /
+                // GROUPING()). Recompute `has_window` and rebase every placeholder — in the projections, HAVING,
+                // AND the materialized ORDER BY expressions — to its real trailing slot (window.md §5.1). The
+                // window stage's row is `[input… , materialized window keys… , window results…]`; `input_width`
+                // is the grouped row's width (group keys + every aggregate) for a grouped+window query, else the
+                // FROM scope width.
+                let has_window = !window_specs.is_empty();
+                if has_window {
+                    // The grouped row the window stage extends is `[master cols…, agg results…, GROUPING
+                    // results…]` (the GROUPING columns precede the window columns — aggregates.md §21), so
+                    // a grouped+window query's window input width includes the GROUPING() results.
+                    let input_width = if is_agg {
+                        group_keys.len() + agg_specs.len() + grouping_specs.len()
                     } else {
-                        e
+                        scope.width()
+                    };
+                    let key_base = input_width;
+                    let result_base = input_width + window_keys.len();
+                    // Bound to [WINDOW_KEY_BASE, 2·WINDOW_KEY_BASE) so a GROUPING() placeholder (the higher
+                    // GROUPING_GS_BASE) in a window key is not clobbered here (it rebases below — §21).
+                    for spec in &mut window_specs {
+                        for pk in &mut spec.partition {
+                            if *pk >= WINDOW_KEY_BASE && *pk < WINDOW_KEY_BASE * 2 {
+                                *pk = key_base + (*pk - WINDOW_KEY_BASE);
+                            }
+                        }
+                        for SortKey { col: slot, .. } in &mut spec.order {
+                            if *slot >= WINDOW_KEY_BASE && *slot < WINDOW_KEY_BASE * 2 {
+                                *slot = key_base + (*slot - WINDOW_KEY_BASE);
+                            }
+                        }
                     }
+                    for p in &mut projections {
+                        rebase_placeholder_cols(p, WINDOW_RESULT_BASE, result_base);
+                    }
+                    for oe in &mut order_exprs {
+                        rebase_placeholder_cols(oe, WINDOW_RESULT_BASE, result_base);
+                    }
+                }
+                // GROUPING SETS / GROUPING() combined with window functions (aggregates.md §21): the window
+                // stage runs over the unioned grouping-set rows. The grouped row is `[master cols…, agg
+                // results…, GROUPING results…]` and the window stage appends `[window keys…, window results…]`
+                // after, so the two no longer collide — GROUPING rebases below the window bases.
+                // Rebase the GROUPING() placeholder slots to their real trailing synthetic slots
+                // `group_keys.len() + agg_specs.len() + g` (the GROUPING results follow the master columns and
+                // aggregate results — §12), in the projections, HAVING, and the materialized ORDER BY expressions.
+                if !grouping_specs.is_empty() {
+                    let gbase = group_keys.len() + agg_specs.len();
+                    for p in &mut projections {
+                        rebase_placeholder_cols(p, GROUPING_GS_BASE, gbase);
+                    }
+                    if let Some(h) = &mut having {
+                        rebase_placeholder_cols(h, GROUPING_GS_BASE, gbase);
+                    }
+                    for oe in &mut order_exprs {
+                        rebase_placeholder_cols(oe, GROUPING_GS_BASE, gbase);
+                    }
+                }
+                // Rebase each materialized expression-key slot to its real trailing position now that the row
+                // layout is final. The materialized order values are appended AFTER the input / window / grouped
+                // columns (grammar.md §10): for a grouped+window query the grouped row is first extended by the
+                // window stage, so the order values follow the window results.
+                let order_value_base = outline(|| -> Result<_> {
+                    Ok(if is_agg && has_window {
+                        group_keys.len()
+                            + agg_specs.len()
+                            + grouping_specs.len()
+                            + window_keys.len()
+                            + window_specs.len()
+                    } else if is_agg {
+                        group_keys.len() + agg_specs.len() + grouping_specs.len()
+                    } else if has_window {
+                        scope.width() + window_keys.len() + window_specs.len()
+                    } else {
+                        scope.width()
+                    })
                 })?;
-            }
-            // All specs are now final (an ORDER BY key may have introduced a window function / aggregate /
-            // GROUPING()). Recompute `has_window` and rebase every placeholder — in the projections, HAVING,
-            // AND the materialized ORDER BY expressions — to its real trailing slot (window.md §5.1). The
-            // window stage's row is `[input… , materialized window keys… , window results…]`; `input_width`
-            // is the grouped row's width (group keys + every aggregate) for a grouped+window query, else the
-            // FROM scope width.
-            let has_window = !window_specs.is_empty();
-            if has_window {
-                // The grouped row the window stage extends is `[master cols…, agg results…, GROUPING
-                // results…]` (the GROUPING columns precede the window columns — aggregates.md §21), so
-                // a grouped+window query's window input width includes the GROUPING() results.
-                let input_width = if is_agg {
-                    group_keys.len() + agg_specs.len() + grouping_specs.len()
-                } else {
-                    scope.width()
-                };
-                let key_base = input_width;
-                let result_base = input_width + window_keys.len();
-                // Bound to [WINDOW_KEY_BASE, 2·WINDOW_KEY_BASE) so a GROUPING() placeholder (the higher
-                // GROUPING_GS_BASE) in a window key is not clobbered here (it rebases below — §21).
-                for spec in &mut window_specs {
-                    for pk in &mut spec.partition {
-                        if *pk >= WINDOW_KEY_BASE && *pk < WINDOW_KEY_BASE * 2 {
-                            *pk = key_base + (*pk - WINDOW_KEY_BASE);
+                for SortKey { col: slot, .. } in &mut order {
+                    if *slot >= ORDER_EXPR_BASE {
+                        *slot = order_value_base + (*slot - ORDER_EXPR_BASE);
+                    }
+                }
+
+                // SELECT DISTINCT restriction (spec/design/grammar.md §11): once duplicates are collapsed, an
+                // ORDER BY key must have a per-row value in the projected output — a bare/qualified column that
+                // is projected, an ordinal (which names a select-list item by position), or a general expression
+                // that STRUCTURALLY matches a select-list item. Otherwise 42P10 (matching PostgreSQL). Aliases
+                // are invisible to ORDER BY (§8), so an aliased bare column still counts as projecting it. A
+                // `SELECT DISTINCT *` projects every column, so the restriction never bites.
+                if sel.distinct
+                    && sel.distinct_on.is_empty()
+                    && !sel.order_by.is_empty()
+                    && let SelectItems::Items(items) = items_ref
+                {
+                    let mut projected: HashSet<usize> = HashSet::new();
+                    for it in items {
+                        let idx = match &it.expr {
+                            Expr::Column(name, _) => match scope.resolve_bare(name) {
+                                Ok(Resolved::Local(i)) => Some(i),
+                                _ => None,
+                            },
+                            Expr::QualifiedColumn {
+                                qualifier, name, ..
+                            } => match scope.resolve_qualified(qualifier, name) {
+                                Ok(Resolved::Local(i)) => Some(i),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(i) = idx {
+                            projected.insert(i);
                         }
                     }
-                    for SortKey { col: slot, .. } in &mut spec.order {
-                        if *slot >= WINDOW_KEY_BASE && *slot < WINDOW_KEY_BASE * 2 {
-                            *slot = key_base + (*slot - WINDOW_KEY_BASE);
+                    let in_list = |key: &OrderKey| -> bool {
+                        if key.ordinal.is_some() {
+                            return true;
                         }
-                    }
-                }
-                for p in &mut projections {
-                    rebase_placeholder_cols(p, WINDOW_RESULT_BASE, result_base);
-                }
-                for oe in &mut order_exprs {
-                    rebase_placeholder_cols(oe, WINDOW_RESULT_BASE, result_base);
-                }
-            }
-            // GROUPING SETS / GROUPING() combined with window functions (aggregates.md §21): the window
-            // stage runs over the unioned grouping-set rows. The grouped row is `[master cols…, agg
-            // results…, GROUPING results…]` and the window stage appends `[window keys…, window results…]`
-            // after, so the two no longer collide — GROUPING rebases below the window bases.
-            // Rebase the GROUPING() placeholder slots to their real trailing synthetic slots
-            // `group_keys.len() + agg_specs.len() + g` (the GROUPING results follow the master columns and
-            // aggregate results — §12), in the projections, HAVING, and the materialized ORDER BY expressions.
-            if !grouping_specs.is_empty() {
-                let gbase = group_keys.len() + agg_specs.len();
-                for p in &mut projections {
-                    rebase_placeholder_cols(p, GROUPING_GS_BASE, gbase);
-                }
-                if let Some(h) = &mut having {
-                    rebase_placeholder_cols(h, GROUPING_GS_BASE, gbase);
-                }
-                for oe in &mut order_exprs {
-                    rebase_placeholder_cols(oe, GROUPING_GS_BASE, gbase);
-                }
-            }
-            // Rebase each materialized expression-key slot to its real trailing position now that the row
-            // layout is final. The materialized order values are appended AFTER the input / window / grouped
-            // columns (grammar.md §10): for a grouped+window query the grouped row is first extended by the
-            // window stage, so the order values follow the window results.
-            let order_value_base = outline(|| -> Result<_> {
-                Ok(if is_agg && has_window {
-                    group_keys.len()
-                        + agg_specs.len()
-                        + grouping_specs.len()
-                        + window_keys.len()
-                        + window_specs.len()
-                } else if is_agg {
-                    group_keys.len() + agg_specs.len() + grouping_specs.len()
-                } else if has_window {
-                    scope.width() + window_keys.len() + window_specs.len()
-                } else {
-                    scope.width()
-                })
-            })?;
-            for SortKey { col: slot, .. } in &mut order {
-                if *slot >= ORDER_EXPR_BASE {
-                    *slot = order_value_base + (*slot - ORDER_EXPR_BASE);
-                }
-            }
-
-            // SELECT DISTINCT restriction (spec/design/grammar.md §11): once duplicates are collapsed, an
-            // ORDER BY key must have a per-row value in the projected output — a bare/qualified column that
-            // is projected, an ordinal (which names a select-list item by position), or a general expression
-            // that STRUCTURALLY matches a select-list item. Otherwise 42P10 (matching PostgreSQL). Aliases
-            // are invisible to ORDER BY (§8), so an aliased bare column still counts as projecting it. A
-            // `SELECT DISTINCT *` projects every column, so the restriction never bites.
-            if sel.distinct
-                && sel.distinct_on.is_empty()
-                && !sel.order_by.is_empty()
-                && let SelectItems::Items(items) = items_ref
-            {
-                let mut projected: HashSet<usize> = HashSet::new();
-                for it in items {
-                    let idx = match &it.expr {
-                        Expr::Column(name, _) => match scope.resolve_bare(name) {
-                            Ok(Resolved::Local(i)) => Some(i),
-                            _ => None,
-                        },
-                        Expr::QualifiedColumn {
-                            qualifier, name, ..
-                        } => match scope.resolve_qualified(qualifier, name) {
-                            Ok(Resolved::Local(i)) => Some(i),
-                            _ => None,
-                        },
-                        _ => None,
+                        if let Some(e) = &key.expr {
+                            return items.iter().any(|it| &it.expr == e);
+                        }
+                        // A bare name that binds an output column (an alias / derived name) names a
+                        // select-list item by definition, so it is projected (the alias form, §10). Any
+                        // ambiguity was already raised in the resolution loop above, so `Ok(Some(_))` is safe.
+                        if key.qualifier.is_none()
+                            && matches!(
+                                order_alias_match(items_ref, &key.column, &scope),
+                                Ok(Some(_))
+                            )
+                        {
+                            return true;
+                        }
+                        let r = match &key.qualifier {
+                            Some(q) => scope.resolve_qualified(q, &key.column),
+                            None => scope.resolve_bare(&key.column),
+                        };
+                        matches!(r, Ok(Resolved::Local(i)) if projected.contains(&i))
                     };
-                    if let Some(i) = idx {
-                        projected.insert(i);
+                    if !order_by_ref.iter().all(in_list) {
+                        return Err(EngineError::new(
+                            SqlState::InvalidColumnReference,
+                            "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+                        ));
                     }
                 }
-                let in_list = |key: &OrderKey| -> bool {
-                    if key.ordinal.is_some() {
-                        return true;
-                    }
-                    if let Some(e) = &key.expr {
-                        return items.iter().any(|it| &it.expr == e);
-                    }
-                    // A bare name that binds an output column (an alias / derived name) names a
-                    // select-list item by definition, so it is projected (the alias form, §10). Any
-                    // ambiguity was already raised in the resolution loop above, so `Ok(Some(_))` is safe.
-                    if key.qualifier.is_none()
-                        && matches!(
-                            order_alias_match(items_ref, &key.column, &scope),
-                            Ok(Some(_))
-                        )
-                    {
-                        return true;
-                    }
-                    let r = match &key.qualifier {
-                        Some(q) => scope.resolve_qualified(q, &key.column),
-                        None => scope.resolve_bare(&key.column),
-                    };
-                    matches!(r, Ok(Resolved::Local(i)) if projected.contains(&i))
-                };
-                if !order_by_ref.iter().all(in_list) {
-                    return Err(EngineError::new(
-                        SqlState::InvalidColumnReference,
-                        "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
-                    ));
-                }
-            }
 
-            // The join predicates were resolved above (alongside the USING/NATURAL merges, which the
-            // scope now carries). Pair each with its join kind — the kind only changes how unmatched
-            // rows are handled in the executor loop, not the predicate (spec/design/grammar.md §15).
-            let joins: Vec<PlanJoin> = join_preds
-                .into_iter()
-                .zip(sel.joins.iter())
-                .map(|(on, j)| PlanJoin { kind: j.kind, on })
-                .collect();
+                // The join predicates were resolved above (alongside the USING/NATURAL merges, which the
+                // scope now carries). Pair each with its join kind — the kind only changes how unmatched
+                // rows are handled in the executor loop, not the predicate (spec/design/grammar.md §15).
+                let joins: Vec<PlanJoin> = join_preds
+                    .into_iter()
+                    .zip(sel.joins.iter())
+                    .map(|(on, j)| PlanJoin { kind: j.kind, on })
+                    .collect();
 
-            // Assemble the owned plan (table NAMES + offsets/widths replace the scope's `&Table`s,
-            // so the plan outlives the scope and a correlated subquery can re-execute it per row).
-            let mut srf_plans: Vec<Option<SrfPlan>> = srf_meta
-                .into_iter()
-                .map(|m| {
-                    m.map(|(si, args, kind, json_table, introspect_scope)| {
-                        // A record-returning SRF carries its declared columns (the C0 col-def list, held
-                        // on the synthetic table) so the row generator can map members → columns.
-                        let record_cols =
-                            if matches!(kind, SrfKind::JsonRecord { .. } | SrfKind::UnnestRecord) {
+                // Assemble the owned plan (table NAMES + offsets/widths replace the scope's `&Table`s,
+                // so the plan outlives the scope and a correlated subquery can re-execute it per row).
+                let mut srf_plans: Vec<Option<SrfPlan>> = srf_meta
+                    .into_iter()
+                    .map(|m| {
+                        m.map(|(si, args, kind, json_table, introspect_scope)| {
+                            // A record-returning SRF carries its declared columns (the C0 col-def list, held
+                            // on the synthetic table) so the row generator can map members → columns.
+                            let record_cols = if matches!(
+                                kind,
+                                SrfKind::JsonRecord { .. } | SrfKind::UnnestRecord
+                            ) {
                                 synthetic[si].columns.clone()
                             } else {
                                 Vec::new()
                             };
-                        SrfPlan {
-                            kind,
-                            args,
-                            record_cols,
-                            json_table,
-                            introspect_scope,
-                        }
+                            SrfPlan {
+                                kind,
+                                args,
+                                record_cols,
+                                json_table,
+                                introspect_scope,
+                            }
+                        })
                     })
-                })
-                .collect();
-            // Plan-time constant folding of the select list and the GROUP BY, window, and ORDER BY
-            // keys (planner.md §3.7), after every structural match between them; the WHERE, each
-            // ON, and HAVING were folded as they resolved.
-            let mut projections = projections;
-            let mut group_exprs = group_exprs;
-            let mut window_keys = window_keys;
-            let mut order_exprs = order_exprs;
-            for p in projections
-                .iter_mut()
-                .chain(group_exprs.iter_mut())
-                .chain(window_keys.iter_mut())
-                .chain(order_exprs.iter_mut())
-            {
-                fold::fold_constants(scope.catalog, p);
-            }
-            let mut filter = filter;
-            for c in pushed {
-                filter = Some(match filter {
-                    None => c,
-                    Some(acc) => RExpr::And(Box::new(acc), Box::new(c)),
-                });
-            }
-            // The body's own conjuncts and the pushed ones form one filter, cost-ordered together
-            // (planner.md §3.0).
-            let filter = filter.map(order_filter_conjuncts);
-            let rels: Vec<PlanRel> = scope
-                .rels
-                .iter()
-                .enumerate()
-                .map(|(i, r)| PlanRel {
-                    table_name: r.table.name.clone(),
-                    db: r.db.clone(),
-                    offset: r.offset,
-                    col_count: r.table.columns.len(),
-                    srf: srf_plans[i].take(),
-                    cte: r.cte,
-                    derived: derived_plans[i].take().map(Box::new),
-                    lateral: lateral_flags[i],
-                })
-                .collect();
-            let mut plan = Box::write(
-                Box::new_uninit(),
-                SelectPlan {
-                    rels,
-                    joins,
-                    filter: PlanFilter::new(filter),
-                    is_agg,
-                    group_keys,
-                    group_exprs,
-                    group_expr_types,
-                    group_sets,
-                    grouping_specs,
-                    agg_specs,
-                    has_window,
-                    window_specs,
-                    window_keys,
-                    having,
-                    order,
-                    order_exprs,
-                    projections,
-                    column_names,
-                    column_types,
-                    column_derivs,
-                    column_typmods,
-                    distinct: sel.distinct && distinct_on == 0,
-                    distinct_on,
-                    limit: resolve_row_count(self, sel.limit, true, ptypes)?,
-                    offset: resolve_row_count(self, sel.offset, false, ptypes)?,
-                    rel_masks: Vec::new(),
-                    pushdown: None,
-                    group,
-                    join_hidden,
-                    phys: PhysicalPlan::default(),
-                    deferred_bound_inits: false,
-                },
-            );
-            plan.rel_masks = compute_rel_masks(&plan);
-            // ——— Stage 2: logical rewrite rules (spec/design/planner.md §3) ———
-            // The WHERE rewrite (contradiction detection, then pushdown) is a pure plan→plan transform.
-            // fold_uncorrelated_in_plan is NOT a planner rewrite — it executes subqueries and needs
-            // bound params, so it stays post-bind in run_query_expr.
-            rewrite_where(&mut plan);
-            // A shape is read for its outputs and pushability only, then discarded (planner.md §3.2).
-            if shaping {
-                return Ok(plan);
-            }
-            self.plan_derived_bodies(
-                &mut plan,
-                &from_items,
-                &isolated,
-                &shaped,
-                &cte_bodies,
-                parent,
-                lateral_parent,
-                ctes,
-                ptypes,
-            )?;
-            //
-            // ——— Stage 3: physical/access-path selection (spec/design/planner.md §4) ———
-            self.optimize_select(&mut plan, &scope);
-            Ok(plan)
+                    .collect();
+                // Plan-time constant folding of the select list and the GROUP BY, window, and ORDER BY
+                // keys (planner.md §3.7), after every structural match between them; the WHERE, each
+                // ON, and HAVING were folded as they resolved.
+                let mut projections = projections;
+                let mut group_exprs = group_exprs;
+                let mut window_keys = window_keys;
+                let mut order_exprs = order_exprs;
+                for p in projections
+                    .iter_mut()
+                    .chain(group_exprs.iter_mut())
+                    .chain(window_keys.iter_mut())
+                    .chain(order_exprs.iter_mut())
+                {
+                    fold::fold_constants(scope.catalog, p);
+                }
+                let mut filter = filter;
+                for c in pushed {
+                    filter = Some(match filter {
+                        None => c,
+                        Some(acc) => RExpr::And(Box::new(acc), Box::new(c)),
+                    });
+                }
+                // The body's own conjuncts and the pushed ones form one filter, cost-ordered together
+                // (planner.md §3.0).
+                let filter = filter.map(order_filter_conjuncts);
+                let rels: Vec<PlanRel> = scope
+                    .rels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| PlanRel {
+                        table_name: r.table.name.clone(),
+                        db: r.db.clone(),
+                        offset: r.offset,
+                        col_count: r.table.columns.len(),
+                        srf: srf_plans[i].take(),
+                        cte: r.cte,
+                        derived: derived_plans[i].take().map(Box::new),
+                        lateral: lateral_flags[i],
+                    })
+                    .collect();
+                let mut plan = Box::write(
+                    Box::new_uninit(),
+                    SelectPlan {
+                        rels,
+                        joins,
+                        filter: PlanFilter::new(filter),
+                        is_agg,
+                        group_keys,
+                        group_exprs,
+                        group_expr_types,
+                        group_sets,
+                        grouping_specs,
+                        agg_specs,
+                        has_window,
+                        window_specs,
+                        window_keys,
+                        having,
+                        order,
+                        order_exprs,
+                        projections,
+                        column_names,
+                        column_types,
+                        column_derivs,
+                        column_typmods,
+                        distinct: sel.distinct && distinct_on == 0,
+                        distinct_on,
+                        limit: resolve_row_count(self, sel.limit, true, ptypes)?,
+                        offset: resolve_row_count(self, sel.offset, false, ptypes)?,
+                        rel_masks: Vec::new(),
+                        pushdown: None,
+                        group,
+                        join_hidden,
+                        phys: PhysicalPlan::default(),
+                        deferred_bound_inits: false,
+                    },
+                );
+                plan.rel_masks = compute_rel_masks(&plan);
+                // ——— Stage 2: logical rewrite rules (spec/design/planner.md §3) ———
+                // The WHERE rewrite (contradiction detection, then pushdown) is a pure plan→plan transform.
+                // fold_uncorrelated_in_plan is NOT a planner rewrite — it executes subqueries and needs
+                // bound params, so it stays post-bind in run_query_expr.
+                rewrite_where(&mut plan);
+                // A shape is read for its outputs and pushability only, then discarded (planner.md §3.2).
+                if shaping {
+                    return Ok(plan);
+                }
+                self.plan_derived_bodies(
+                    &mut plan,
+                    &from_items,
+                    &isolated,
+                    &shaped,
+                    &cte_bodies,
+                    parent,
+                    lateral_parent,
+                    ctes,
+                    ptypes,
+                )?;
+                //
+                // ——— Stage 3: physical/access-path selection (spec/design/planner.md §4) ———
+                self.optimize_select(&mut plan, &scope);
+                Ok(plan)
+            })
         })
     }
 

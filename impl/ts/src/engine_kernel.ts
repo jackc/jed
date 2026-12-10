@@ -55,6 +55,9 @@ export interface EngineKernelInfo {
   traps: boolean;
   errors: string[];
   preservesEquality: boolean;
+  // As an aggregate's transition function, the state the kernel returns retains the row's arguments
+  // (charged to query memory per added row).
+  keepsInputs: boolean;
   cost: bigint;
   resultByteCost: bigint;
 }
@@ -72,6 +75,7 @@ export function engineKernels(): EngineKernelInfo[] {
     traps: k.traps,
     errors: [...k.errors],
     preservesEquality: k.preservesEquality,
+    keepsInputs: k.keepsInputs,
     cost: BigInt(k.cost),
     resultByteCost: BigInt(k.resultByteCost),
   }));
@@ -234,6 +238,7 @@ export interface EngineKernelFacts {
   readonly traps: boolean;
   readonly preservesEquality: boolean;
   readonly strict: boolean;
+  readonly keepsInputs: boolean;
 }
 
 // resolveEngineKernel checks host function spec, which names an engine kernel, against the kernel's
@@ -293,11 +298,15 @@ export function resolveEngineKernel(
   if (spec.strict !== undefined && spec.strict !== k.strict) {
     throw mismatch("strict", String(k.strict), String(spec.strict));
   }
+  if (spec.keepsInputs !== undefined && spec.keepsInputs !== k.keepsInputs) {
+    throw mismatch("keeps_inputs", String(k.keepsInputs), String(spec.keepsInputs));
+  }
   return {
     kernel: k,
     volatility: k.volatility,
     traps: k.traps,
     preservesEquality: k.preservesEquality,
     strict: k.strict,
+    keepsInputs: k.keepsInputs,
   };
 }

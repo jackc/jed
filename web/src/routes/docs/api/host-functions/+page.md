@@ -293,7 +293,8 @@ stored dependency.
 
 ### More aggregate options
 
-The Go core also offers PostgreSQL's other aggregate options (Rust and TypeScript are following):
+A host aggregate also takes PostgreSQL's other aggregate options (shown with Go's names; Rust and
+TypeScript use the same words in their own idiom, `.strict(false)` and `strict: false`):
 
 - **Non-strict** (`WithStrict(false)`): the step is called for every row, NULL arguments included,
   starting from the initial state or, without one, from a NULL state; the final function sees the

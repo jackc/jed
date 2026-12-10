@@ -1706,9 +1706,9 @@ cost** — the defaults match):
 | batch kernel | `HostFunction::batched("f", vec![ScalarType::Int64], ScalarType::Int64, Box::new(\|ctx, args, out\| { out.extend(…); Ok(()) }))` | `NewHostBatchFunction("f", []string{"i64"}, "i64", func(ctx *HostContext, args [][]Value, out []Value) ([]Value, error) { …; return out, nil })` | `b.registerFunction({ name: "f", argTypes: ["i64"], result: "i64", batchKernel: (ctx, args, out) => { out.push(…) } })` |
 | lane kernel | `HostFunction::lanes("f", vec![ScalarType::Int64], ScalarType::Int64, Box::new(\|ctx, args, out\| { …; Ok(()) }))` | `NewHostLaneFunction("f", []string{"i64"}, "i64", func(ctx *HostContext, args []Lane, out *LaneOut) error { for i, x := range args[0].Int64 { out.Int64[i] = … }; return nil })` | `b.registerFunction({ name: "f", argTypes: ["i64"], result: "i64", laneKernel: (ctx, args, out) => { … } })` |
 | aggregate | `b.register_aggregate(HostAggregate::new("agg", vec!["i64"], "i64", "i64", Box::new(\|ctx, st, a\| …)).initial(Value::Int(0)))?` | `b.RegisterAggregate(NewHostAggregate("agg", []string{"i64"}, "i64", "i64", func(ctx *HostContext, state Value, args []Value) (Value, error) { … }).WithInitial(IntValue(0)))` | `b.registerAggregate({ name: "agg", args: ["i64"], state: "i64", result: "i64", step: (ctx, st, a) => …, initial: 0n })` |
-| aggregate extras | (following) | `NewHostAggregate(…).WithStrict(false).WithVolatility(VolatilityStable).KeepsInputs().WithMoving("i64", step, inverse).WithMovingInitial(IntValue(0)).WithMovingFinal(f)`; `nil` argument types for `name(*)` | (following) |
-| prefix operator | (following) | `b.RegisterOperator(NewHostPrefixOperator("~", "flag_isnt", "flag"))` | (following) |
-| transition keeps inputs | (following) | `NewHostFunction(…).WithKeepsInputs(true)`; `NewKernel(…).WithKeepsInputs(true)` (a SQL aggregate over it charges its inputs, builtin-registration.md §3.4 item 3) | (following) |
+| aggregate extras | `HostAggregate::new(…).strict(false).volatility(Volatility::Stable).keeps_inputs().moving("i64", step, inverse).moving_initial(Value::Int(0)).moving_final(f)`; an empty argument list for `name(*)` | `NewHostAggregate(…).WithStrict(false).WithVolatility(VolatilityStable).KeepsInputs().WithMoving("i64", step, inverse).WithMovingInitial(IntValue(0)).WithMovingFinal(f)`; `nil` argument types for `name(*)` | `{ …, strict: false, volatility: "stable", keepsInputs: true, movingState: "i64", movingStep, movingInverse, movingInitial, movingFinal }`; `args: []` for `name(*)` |
+| prefix operator | `b.register_operator(HostOperator::prefix("~", "flag_isnt", "flag"))?` | `b.RegisterOperator(NewHostPrefixOperator("~", "flag_isnt", "flag"))` | `b.registerOperator({ symbol: "~", function: "flag_isnt", right: "flag", prefix: true })` |
+| transition keeps inputs | `HostFunction::new(…).keeps_inputs(true)`; `Kernel::new(…).keeps_inputs(true)` | `NewHostFunction(…).WithKeepsInputs(true)`; `NewKernel(…).WithKeepsInputs(true)` (a SQL aggregate over it charges its inputs, builtin-registration.md §3.4 item 3) | `{ …, keepsInputs: true }` on a function or kernel |
 | NULL handling, size cost | `HostFunction::new(…).strict(false).size_cost(1)` | `NewHostFunction(…).WithStrict(false).WithSizeCost(1)` | `{ …, strict: false, sizeCost: 1n }` |
 | index-backing | `HostFunction::new(…).volatility(Volatility::Immutable).component_id("com.example/f").semantic_version(1)` | `NewHostFunction(…).WithVolatility(VolatilityImmutable).WithComponentID("com.example/f").WithSemanticVersion(1)` | `{ …, volatility: "immutable", componentId: "com.example/f", semanticVersion: 1 }` |
 | planner facts | `HostFunction::new(…).traps(false).preserves_equality(true)` | `NewHostFunction(…).WithTraps(false).WithPreservesEquality(true)` | `{ …, traps: false, preservesEquality: true }` |
@@ -1786,7 +1786,7 @@ PostgreSQL's `CREATE AGGREGATE`, strict by default: argument, state and result t
 initial state, a row or lane step `(state, args) → state` and an optional final `state → result`,
 each step charged the declared cost. It is called wherever a built-in aggregate may be (grouped,
 `FILTER`, `DISTINCT`, an in-aggregate `ORDER BY`, `OVER`); its name is fresh or a built-in plain
-aggregate's. In Go (Rust and TypeScript following) it may also be non-strict (`WithStrict(false)`),
+aggregate's. It may also be non-strict (`WithStrict(false)`),
 over no arguments (called `name(*)`), polymorphic, stable or volatile (`WithVolatility`, so its
 step and final read the input collation and the session through their context), declared to keep
 its inputs (`KeepsInputs()`, charged to query memory) and given a moving implementation for sliding
@@ -1798,7 +1798,7 @@ registration errors are in [extensibility.md §4.2.3](extensibility.md).
 The same builder registers host **types** (`RegisterType` / `register_type` / `registerType`), casts
 (`RegisterCast` / `register_cast` / `registerCast`), operators over existing binary symbols
 (`RegisterOperator`; in Go it takes a `*HostOperator` built by `NewHostOperator`, or by
-`NewHostPrefixOperator` for a prefix operator (Rust and TypeScript following), and declaring its
+`NewHostPrefixOperator` for a prefix operator — Rust `HostOperator::prefix`, TypeScript `prefix: true` — and declaring its
 commutator, negator and `Selectivity` class) and a GiST operator class per type (`RegisterGistOpclass`), and the value API
 gains a host kind (`ValHost` / `Value::Host` / `{ kind: "host" }`). A cast may name two built-in
 types when the pair has no cast and its context is explicit or assignment (`42710` for a pair that
