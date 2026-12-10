@@ -2821,8 +2821,10 @@ func (db *engine) execValuesPlan(plan *valuesPlan, outer []storedRow, params []V
 				return selectResult{}, err
 			}
 			// Widen to the column's unified type (the set-operation rule): int → decimal, f32 →
-			// f64; every other unified type is a value no-op.
-			out[ci] = widenToUnified(v, plan.columnTypes[ci])
+			// f64, int or decimal → float; every other unified type is a value no-op.
+			if out[ci], err = widenToUnified(v, plan.columnTypes[ci]); err != nil {
+				return selectResult{}, err
+			}
 		}
 		if err := meter.admitRow(out); err != nil { // a materialized relation row (memory.md §5.1)
 			return selectResult{}, err
@@ -2964,21 +2966,25 @@ func allStringLiterals(rows [][]*exprNode, ci int) bool {
 }
 
 // widenToUnified widens one value to a unified column type — the value side of commonType: an
-// integer becomes a decimal (scale 0) and an f32 becomes the exact f64; every other unification is a
-// value no-op (integer-width promotion is free — all integers are i64).
-func widenToUnified(v Value, to resolvedType) Value {
+// integer becomes a decimal (scale 0), an f32 becomes the exact f64, and an integer or decimal takes
+// its implicit cast to a float (22003 where a decimal overflows or underflows it, float.md §6);
+// every other unification is a value no-op (integer-width promotion is free — all integers are i64).
+func widenToUnified(v Value, to resolvedType) (Value, error) {
 	switch {
 	case to.kind == rtDecimal && v.kind == ValInt:
-		return DecimalValue(decimalFromInt64(v.num))
+		return DecimalValue(decimalFromInt64(v.num)), nil
 	case to.kind == rtFloat64 && v.kind == ValFloat32:
-		return Float64Value(float64(v.f32()))
+		return Float64Value(float64(v.f32())), nil
+	case (to.kind == rtFloat64 || to.kind == rtFloat32) && (v.kind == ValInt || v.kind == ValDecimal):
+		st, _ := floatCommonType(to)
+		return evalCast(v, st, nil, nil)
 	// bpchar ↔ text (bpchar.md §5): text keeps its string as bpchar; bpchar strips to text.
 	case to.kind == rtBpchar && v.kind == ValText:
-		return bpcharValue(v.str())
+		return bpcharValue(v.str()), nil
 	case to.kind == rtText && v.kind == ValBpchar:
-		return TextValue(bpcharTrim(v.str()))
+		return TextValue(bpcharTrim(v.str())), nil
 	}
-	return v
+	return v, nil
 }
 
 // scalarForParamHint is the scalar type to note a bind parameter at, given its VALUES column's
@@ -3056,7 +3062,11 @@ func coerceSetopRows(rows [][]Value, from, to []resolvedType) error {
 				continue
 			}
 			for r := range rows {
-				rows[r][i] = widenArrayToUnified(rows[r][i], *to[i].elem)
+				v, err := widenArrayToUnified(rows[r][i], *to[i].elem)
+				if err != nil {
+					return err
+				}
+				rows[r][i] = v
 			}
 			continue
 		}
@@ -3064,7 +3074,11 @@ func coerceSetopRows(rows [][]Value, from, to []resolvedType) error {
 			continue
 		}
 		for r := range rows {
-			rows[r][i] = widenToUnified(rows[r][i], to[i])
+			v, err := widenToUnified(rows[r][i], to[i])
+			if err != nil {
+				return err
+			}
+			rows[r][i] = v
 		}
 	}
 	return nil
@@ -3072,16 +3086,20 @@ func coerceSetopRows(rows [][]Value, from, to []resolvedType) error {
 
 // widenArrayToUnified converts each element of the array v to the common element type elem by
 // widenToUnified; a NULL array is returned as is.
-func widenArrayToUnified(v Value, elem resolvedType) Value {
+func widenArrayToUnified(v Value, elem resolvedType) (Value, error) {
 	if v.kind != ValArray {
-		return v
+		return v, nil
 	}
 	src := v.arrayVal()
 	out := make([]Value, len(src.Elements))
 	for k, el := range src.Elements {
-		out[k] = widenToUnified(el, elem)
+		w, err := widenToUnified(el, elem)
+		if err != nil {
+			return Value{}, err
+		}
+		out[k] = w
 	}
-	return arrayValueOf(&ArrayVal{Dims: src.Dims, Lbounds: src.Lbounds, Elements: out})
+	return arrayValueOf(&ArrayVal{Dims: src.Dims, Lbounds: src.Lbounds, Elements: out}), nil
 }
 
 // combineSetop combines the operands' rows per the set operator + ALL flag (spec/design/grammar.md

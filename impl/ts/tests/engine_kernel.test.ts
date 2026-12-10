@@ -631,7 +631,7 @@ test("every operator row names its kernels, and the operator lookup picks the ro
     ["sub", 2, rt("time"), nul, "interval", "time_sub"],
     ["add", 2, nul, rt("time"), "time", "interval_add_time"],
     ["add", 2, rt("interval"), nul, "interval", "interval_add"],
-    ["mul", 2, rt("interval"), nul, "interval", "interval_mul_integer"],
+    ["mul", 2, rt("interval"), nul, "interval", "interval_mul"],
     ["sub", 2, rt("timestamp"), nul, "interval", "timestamp_sub"],
     ["eq", 2, nul, nul, null, ""],
     ["eq", 2, rt("date"), rt("date"), null, ""],

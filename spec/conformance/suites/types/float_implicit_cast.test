@@ -1,0 +1,478 @@
+# Integer and decimal values meet floats through PostgreSQL's implicit casts (int2/int4/int8/numeric
+# → float4/float8; spec/design/float.md §6, builtin-registration.md §8 item 19). A mixed comparison or
+# arithmetic pair resolves to the float8 operator, the integer or decimal operand cast to f64 (beside
+# an f32 too: PostgreSQL's float84eq / float84pl), so the result of mixed arithmetic is f64. A common
+# type (CASE, COALESCE, GREATEST/LEAST, UNION, VALUES, ARRAY) is select_common_type's: an integer or
+# decimal beside f64 is f64, beside f32 is f32. A float function slot takes an integer or decimal
+# value. Conversion is to the nearest binary64 / binary32 (an i64 beyond 2^53 rounds), a decimal
+# converted from its exact value (numeric_float8 / numeric_float4). PostgreSQL-oracle-checked.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, query.union, query.subquery_in, query.subquery_quantified, query.join_inner, query.is_distinct_from, expr.in_list, expr.between, expr.case, expr.coalesce, expr.nullif, expr.greatest_least, expr.arithmetic, types.i16, types.i32, types.i64, types.decimal, types.f32, types.f64, types.array, cast.operator, func.arg_coercion
+
+statement ok
+CREATE TABLE n (id i32 PRIMARY KEY, s i16, i i32, b i64, d numeric, r f32, f f64)
+
+statement ok
+INSERT INTO n VALUES (1, 2, 3, 9007199254740993, 2.5, 1.5, 2.5), (2, -1, 0, -5, 0.1, 0.1, 0.1), (3, 7, 3, 3, 3, 3, 3), (4, NULL, NULL, NULL, NULL, NULL, NULL)
+
+# --- comparisons: the integer or decimal operand cast to f64 ---------------------------------------
+
+query IBBBBBB nosort
+SELECT id, i = f, b = f, d = f, d = r, i < f, f > d FROM n ORDER BY id
+----
+1
+false
+false
+true
+false
+false
+false
+2
+false
+false
+true
+false
+true
+false
+3
+true
+true
+true
+true
+false
+false
+4
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+
+query IBBBB nosort
+SELECT id, r = i, s <> f, b >= r, f <= s FROM n ORDER BY id
+----
+1
+false
+true
+true
+false
+2
+false
+true
+false
+false
+3
+true
+true
+true
+true
+4
+NULL
+NULL
+NULL
+NULL
+
+# 9007199254740993 rounds to 9007199254740992 as a binary64.
+query BBB nosort
+SELECT 9007199254740993::i64 = 9007199254740992::f64, 9007199254740993::i64 > 9007199254740992::f64, 0.1 = 0.1::f32
+----
+true
+false
+false
+
+query I rowsort
+SELECT id FROM n WHERE i = f
+----
+3
+
+query I rowsort
+SELECT id FROM n WHERE d = f
+----
+1
+2
+3
+
+query I rowsort
+SELECT id FROM n WHERE i IS DISTINCT FROM f
+----
+1
+2
+
+query I rowsort
+SELECT id FROM n WHERE i BETWEEN f AND 10.0::f64
+----
+1
+3
+
+query I rowsort
+SELECT id FROM n WHERE f BETWEEN i AND d
+----
+2
+3
+
+query I rowsort
+SELECT id FROM n WHERE i IN (3.0::f64, 4)
+----
+1
+3
+
+query I rowsort
+SELECT id FROM n WHERE f IN (i, 7)
+----
+3
+
+query I rowsort
+SELECT id FROM n WHERE f NOT IN (2, 3)
+----
+1
+2
+
+query IT nosort
+SELECT id, CASE i WHEN 3.0::f64 THEN 'three' ELSE 'other' END FROM n ORDER BY id
+----
+1
+three
+2
+other
+3
+three
+4
+other
+
+query IT nosort
+SELECT id, CASE f WHEN 3 THEN 'three' WHEN d THEN 'd' ELSE 'other' END FROM n ORDER BY id
+----
+1
+d
+2
+d
+3
+three
+4
+other
+
+# types: i32, f64
+query IR nosort
+SELECT id, NULLIF(i, f) FROM n ORDER BY id
+----
+1
+3
+2
+0
+3
+NULL
+4
+NULL
+
+# types: i32, f64
+query IR nosort
+SELECT id, NULLIF(f, i) FROM n ORDER BY id
+----
+1
+2.5
+2
+0.1
+3
+NULL
+4
+NULL
+
+query I rowsort
+SELECT id FROM n WHERE i = ANY (ARRAY[3.0, 2.5]::f64[])
+----
+1
+3
+
+query I rowsort
+SELECT id FROM n WHERE f = ANY (ARRAY[3, 4])
+----
+3
+
+query I rowsort
+SELECT id FROM n WHERE d < ALL (ARRAY[3.5, 4]::f64[])
+----
+1
+2
+3
+
+query I rowsort
+SELECT id FROM n WHERE i IN (SELECT f FROM n)
+----
+1
+3
+
+query I rowsort
+SELECT id FROM n WHERE f IN (SELECT i FROM n)
+----
+3
+
+query I rowsort
+SELECT id FROM n WHERE f = ANY (SELECT d FROM n)
+----
+1
+2
+3
+
+query I rowsort
+SELECT id FROM n WHERE ROW(i, d) = ROW(f, f)
+----
+3
+
+query II rowsort
+SELECT a.id, b.id FROM n a JOIN n b ON a.i = b.f
+----
+1
+3
+3
+3
+
+query II rowsort
+SELECT a.id, b.id FROM n a JOIN n b ON a.f = b.d
+----
+1
+1
+2
+2
+3
+3
+
+# --- arithmetic: the float8 operator, an f64 result ----------------------------------------------
+
+# types: f64, f64, f64, f64, f64
+query RRRRR nosort
+SELECT i + f, f - i, d * f, r + i, d / r FROM n WHERE id = 1
+----
+5.5
+-0.5
+6.25
+4.5
+1.6666666666666667
+
+# types: f64, f64, f64, f64
+query RRRR nosort
+SELECT s * f, b + f, i * r, r - d FROM n WHERE id = 3
+----
+21
+6
+9
+0
+
+# types: f64
+query R nosort
+SELECT 1 + 2.5::f64
+----
+3.5
+
+# types: f64
+query R nosort
+SELECT 2.5::f32 * 2
+----
+5
+
+# types: f64
+query R nosort
+SELECT 0.1 + 0.1::f32
+----
+0.20000000149011612
+
+# types: f64
+query R nosort
+SELECT 9007199254740993::i64 + 0::f64
+----
+9.007199254740992e+15
+
+query R nosort
+SELECT -(i + f) FROM n WHERE id = 1
+----
+-5.5
+
+# --- common types: select_common_type, an integer or decimal beside a float takes the float ----------
+
+# types: f64, f64, f64, f32, f32
+query RRRRR nosort
+SELECT COALESCE(i, f), COALESCE(f, i), COALESCE(d, f), COALESCE(d, r), COALESCE(b, r) FROM n WHERE id = 1
+----
+3
+2.5
+2.5
+2.5
+9.007199e+15
+
+# types: f64
+query R nosort
+SELECT COALESCE(NULL, 1, 2.5::f64)
+----
+1
+
+# types: f64
+query R nosort
+SELECT CASE WHEN true THEN 1 ELSE 2.5::f64 END
+----
+1
+
+# types: f64
+query R nosort
+SELECT CASE WHEN id = 1 THEN i ELSE f END FROM n WHERE id = 1
+----
+3
+
+# types: f64, f64
+query RR nosort
+SELECT GREATEST(1.5::f64, 2), LEAST(i, f, d) FROM n WHERE id = 1
+----
+2
+2.5
+
+# types: f64
+query R rowsort
+SELECT 1 UNION SELECT 2.5::f64
+----
+1
+2.5
+
+# types: f64
+query R rowsort
+SELECT i FROM n UNION SELECT f FROM n
+----
+0
+0.1
+2.5
+3
+NULL
+
+# types: f64
+query R rowsort
+SELECT d FROM n INTERSECT SELECT f FROM n
+----
+0.1
+2.5
+3
+NULL
+
+# types: f32
+query R rowsort
+SELECT b FROM n EXCEPT SELECT r FROM n
+----
+-5
+9.007199e+15
+
+# types: f64
+query R rowsort
+VALUES (1), (2.5::f64)
+----
+1
+2.5
+
+# types: f64[]
+query T nosort
+SELECT ARRAY[1, 2.5::f64]
+----
+{1,2.5}
+
+# types: f64[]
+query T nosort
+SELECT ARRAY[i, f] FROM n WHERE id = 1
+----
+{3,2.5}
+
+# types: f32[]
+query T nosort
+SELECT ARRAY[d, r] FROM n WHERE id = 3
+----
+{3,3}
+
+query R nosort
+WITH RECURSIVE c(x, k) AS (SELECT 1.5::f64, 1 UNION ALL SELECT 2, k + 1 FROM c WHERE k < 3) SELECT x FROM c ORDER BY k
+----
+1.5
+2
+2
+
+# --- function arguments: a float slot takes an integer or decimal value ----------------------------
+
+query RRR nosort
+SELECT sin(i), cos(d), atan2(i, f) FROM n WHERE id = 1
+----
+0.1411200080598672
+-0.8011436155469337
+0.8760580505981934
+
+query RR nosort
+SELECT power(f, i), power(i, f) FROM n WHERE id = 1
+----
+15.625
+15.588457268119896
+
+query I nosort
+SELECT width_bucket(f, i, 10, 5) FROM n WHERE id = 3
+----
+1
+
+query T nosort
+SELECT to_timestamp(i)::text FROM n WHERE id = 1
+----
+1970-01-01 00:00:03+00
+
+# --- arrays meeting a float ------------------------------------------------------------------------
+
+query T nosort
+SELECT ARRAY[1, 2] || 2.5::f64
+----
+{1,2,2.5}
+
+query T nosort
+SELECT array_append(ARRAY[1, 2], 2.5::f64)
+----
+{1,2,2.5}
+
+query T nosort
+SELECT array_cat(ARRAY[1.5, 2], ARRAY[2.25::f64])
+----
+{1.5,2,2.25}
+
+# --- storing: an integer or decimal value into a float column --------------------------------------
+
+statement ok
+CREATE TABLE fs (id i32 PRIMARY KEY, r f32, f f64)
+
+statement ok
+INSERT INTO fs SELECT id, b, d FROM n
+
+statement ok
+INSERT INTO fs VALUES (5, 1 + 2, 3 * 4)
+
+statement ok
+UPDATE fs SET f = f + id WHERE id = 1
+
+query IRR nosort
+SELECT id, r, f FROM fs ORDER BY id
+----
+1
+9.007199e+15
+3.5
+2
+-5
+0.1
+3
+3
+3
+4
+NULL
+NULL
+5
+3
+12
+
+# --- overflow and underflow: 22003 where PostgreSQL's conversion overflows --------------------------
+
+statement error 22003
+SELECT 1e400 + 0::f64
+
+statement error 22003
+SELECT COALESCE(1e39, 0::f32)
+
+statement error 22003
+SELECT 1e-400 = 0::f64
+
+statement error 22003
+SELECT COALESCE(1e-50, 0::f32)

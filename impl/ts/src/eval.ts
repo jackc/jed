@@ -112,7 +112,6 @@ import {
   evalRangeOp,
   evalRangeSetOp,
   f64ToMicros,
-  factorToFraction,
   gcdBigint,
   gcdDecimalValue,
   inMembership,
@@ -191,7 +190,7 @@ import {
   justifyHours,
   justifyInterval,
   makeInterval,
-  mulByFraction,
+  intervalScale,
   parseInterval,
   tsDiff,
   tsShift,
@@ -1230,17 +1229,15 @@ function applyArith(e: Of<"arith">, a: Value, b: Value, _env: EvalEnv, m: Meter)
   if (a.kind === "time" || b.kind === "time") return evalTimeArith(e.op, a, b);
   if (a.kind === "date" || b.kind === "date") return evalDateArith(e.op, a, b, e.result);
   if (isInterval(e.result) && (e.op === "mul" || e.op === "div")) {
-    // interval ×÷ number → interval (the exact cascade; spec/design/interval.md §5). Mul
-    // commutes; Div is interval / number. A zero divisor traps 22012.
+    // interval * f64, f64 * interval, interval / f64 → interval (PostgreSQL's interval_mul /
+    // interval_div; spec/design/interval.md §5). The resolver cast the factor to f64. A zero
+    // divisor traps 22012.
     const ivVal = a.kind === "interval" ? a : (b as { iv: Interval });
     const numVal = a.kind === "interval" ? b : a;
-    let [fnum, fden] = factorToFraction(numVal);
-    if (e.op === "div") {
-      if (fnum === 0n) throw engineError("division_by_zero", "division by zero");
-      // interval / number = interval * (den/num); keep fden > 0.
-      [fnum, fden] = fnum < 0n ? [-fden, -fnum] : [fden, fnum];
+    if (numVal.kind !== "f64" && numVal.kind !== "f32") {
+      throw typeError("internal: non-float interval-scale factor");
     }
-    return intervalValue(mulByFraction(ivVal.iv, fnum, fden));
+    return intervalValue(intervalScale(ivVal.iv, numVal.value, e.op === "div"));
   }
   if (isInterval(e.result)) {
     // interval ± interval → interval; timestamp[tz] − timestamp[tz] → interval (§5).
@@ -3773,7 +3770,7 @@ function* evalSubqueryNodeSteps(e: Of<"subquery">, row: Row, env: EvalEnv, m: Me
     const lv = yield* evalExprSteps(e.lhs!, row, env, m);
     const elements = r.rows.map((rr) => subqueryRowValue(rr, e.rowValued));
     // A host implicit cast reconciling the body's column converts each value (host-types.md §5.2).
-    m.charge(convertMembershipValues(env.exec, e.hostFn, elements));
+    m.charge(convertMembershipValues(env.exec, e.hostFn, elements, e.elemFloat === true));
     out = quantifiedMembership(
       e.op!,
       e.all!,
@@ -3787,7 +3784,7 @@ function* evalSubqueryNodeSteps(e: Of<"subquery">, row: Row, env: EvalEnv, m: Me
     // in
     const lv = yield* evalExprSteps(e.lhs!, row, env, m);
     const list = r.rows.map((rr) => subqueryRowValue(rr, e.rowValued));
-    m.charge(convertMembershipValues(env.exec, e.hostFn, list));
+    m.charge(convertMembershipValues(env.exec, e.hostFn, list, e.elemFloat === true));
     out = inMembership(lv, list, e.negated, m);
   }
   m.releaseQuery(held);

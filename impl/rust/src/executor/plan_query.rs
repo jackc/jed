@@ -1740,8 +1740,8 @@ impl Engine {
             for (ci, e) in row.iter().enumerate() {
                 let v = e.eval(&[], &env, &mut meter)?;
                 // Widen to the column's unified type (the set-operation rule): int → decimal,
-                // f32 → f64; every other unified type is a value no-op.
-                let v = widen_to_unified(v, &plan.column_types[ci]);
+                // f32 → f64, int or decimal → float; every other unified type is a value no-op.
+                let v = widen_to_unified(v, &plan.column_types[ci])?;
                 out.push(v);
             }
             meter.admit_row(&out)?; // a materialized relation row (memory.md §5.1)

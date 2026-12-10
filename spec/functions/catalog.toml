@@ -84,6 +84,10 @@ volatility     = "immutable"
 # arity           operand count (2 = binary, 1 = unary; scalar functions also use 1 or 2).
 # arg_families    required family of each operand, by position, referencing a
 #                 `family` in ../types/scalars.toml. "any" = unconstrained.
+# arg_types       optional: the one type tuple, each a member of its arg_families entry, the
+#                 row is implemented and registered at, where PostgreSQL has one signature
+#                 rather than one per family member (interval * float8 only; a narrower
+#                 member reaches it by its implicit cast). Absent: every member tuple.
 # arg_resolution  how a mixed-type operand pair is reconciled before the operator
 #                 runs. Every operator row is "none": a row over a family pair registers
 #                 once per member type pair, PostgreSQL's per-pair operators (int2 + int4,
@@ -1945,12 +1949,13 @@ precedence     = 40
 errors         = ["22008"]
 
 # --- arithmetic operators (interval ×÷ number) -------------------------------
-# interval × integer/decimal → interval, integer/decimal × interval (commute), interval ÷
-# integer/decimal → interval (spec/design/interval.md §5). Each field is scaled by the factor
-# with the fractional part cascading months→days→micros (1 month = 30 days, 1 day = 24 h),
-# computed EXACTLY (no float — a documented PG divergence only on sub-unit ties), µs rounded half
-# away from zero. result = "interval"; arg_resolution = "none" (the interval and the numeric
-# factor are not reconciled to one type). Overflow traps 22008; a zero divisor traps 22012.
+# PostgreSQL's single interval * float8, float8 * interval and interval / float8
+# (spec/design/interval.md §5; builtin-registration.md §8 item 19): each field is scaled by the
+# factor with the fractional part cascading months→days→micros (1 month = 30 days, 1 day = 24 h),
+# computed as PG's interval_mul / interval_div do in IEEE double, TSROUND and rint included, so the
+# result equals PG's. An integer or decimal factor reaches the float slot by its implicit cast, an
+# f32 by widening. result = "interval"; arg_resolution = "none". Overflow, a NaN factor and an
+# infinite multiplier trap 22008; a zero divisor traps 22012.
 
 [[operator]]
 volatility     = "immutable"
@@ -1958,7 +1963,8 @@ name           = "mul"
 symbol         = "*"
 kind           = "arithmetic"
 arity          = 2
-arg_families   = ["interval", "integer"]
+arg_families   = ["interval", "float"]
+arg_types      = ["interval", "f64"]
 arg_resolution = "none"
 result         = "interval"
 null           = "propagates"
@@ -1971,33 +1977,8 @@ name           = "mul"
 symbol         = "*"
 kind           = "arithmetic"
 arity          = 2
-arg_families   = ["integer", "interval"]
-arg_resolution = "none"
-result         = "interval"
-null           = "propagates"
-precedence     = 50
-errors         = ["22008"]
-
-[[operator]]
-volatility     = "immutable"
-name           = "mul"
-symbol         = "*"
-kind           = "arithmetic"
-arity          = 2
-arg_families   = ["interval", "decimal"]
-arg_resolution = "none"
-result         = "interval"
-null           = "propagates"
-precedence     = 50
-errors         = ["22008"]
-
-[[operator]]
-volatility     = "immutable"
-name           = "mul"
-symbol         = "*"
-kind           = "arithmetic"
-arity          = 2
-arg_families   = ["decimal", "interval"]
+arg_families   = ["float", "interval"]
+arg_types      = ["f64", "interval"]
 arg_resolution = "none"
 result         = "interval"
 null           = "propagates"
@@ -2010,20 +1991,8 @@ name           = "div"
 symbol         = "/"
 kind           = "arithmetic"
 arity          = 2
-arg_families   = ["interval", "integer"]
-arg_resolution = "none"
-result         = "interval"
-null           = "propagates"
-precedence     = 50
-errors         = ["22008", "22012"]
-
-[[operator]]
-volatility     = "immutable"
-name           = "div"
-symbol         = "/"
-kind           = "arithmetic"
-arity          = 2
-arg_families   = ["interval", "decimal"]
+arg_families   = ["interval", "float"]
+arg_types      = ["interval", "f64"]
 arg_resolution = "none"
 result         = "interval"
 null           = "propagates"

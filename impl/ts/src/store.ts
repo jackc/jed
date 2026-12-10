@@ -113,10 +113,8 @@ export function storeValue(
         return intValue(v.int);
       }
       if (isDecimal(colTy)) return decimalValue(coerceDecimal(Decimal.fromBigInt(v.int), typmod));
-      // An integer LITERAL adapts to a float column (float.md §4 literal adaptation — INSERT VALUES /
-      // DEFAULT bypass the expression resolver, so the adaptation lands here, like text→bytea). This
-      // is literal adaptation, NOT an implicit cross-family cast of a value (storing a f64 into a
-      // f32 is still rejected below). Out of binary range → 22003 (the finite-overflow rule).
+      // An integer stores into a float column by its implicit cast (spec/design/float.md §6): the
+      // nearest binary32 / binary64.
       if (isFloat(colTy))
         return makeFloat(
           colTy,
@@ -127,7 +125,9 @@ export function storeValue(
       );
     case "decimal":
       if (isDecimal(colTy)) return decimalValue(coerceDecimal(v.dec, typmod));
-      // A decimal LITERAL adapts to a float column (float.md §4), directly at its width.
+      // A decimal stores into a float column by its implicit cast (decimal→float at the width,
+      // ties-to-even — float.md §6); a value beyond the width's range, or a non-zero one that
+      // rounds to zero, traps 22003.
       if (isFloat(colTy)) {
         const d = colTy === "f32" ? float32FromText(v.dec.render()) : Number(v.dec.render());
         if (!Number.isFinite(d)) throw overflow(colTy);

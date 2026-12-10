@@ -1,8 +1,8 @@
 # A bare decimal literal beside a float operand (spec/design/float.md §4): compared with an f64/f32
 # operand, as the other operand of float arithmetic, or as the scalar of `x = ANY(float_array)`, it is
 # read at resolve time as the f64 nearest the decimal — PostgreSQL's numeric literal resolved against
-# the float operators, where the f64 pair (float8eq, float48eq) is the best candidate. Only a literal
-# enters the float island; a decimal/int VALUE never meets a float implicitly (§6).
+# the float operators, where the f64 pair (float8eq, float48eq) is the best candidate. A decimal/int
+# VALUE meets a float through its implicit cast to f64 instead (§6, float_implicit_cast.test).
 #
 # Beside an f32 operand the comparison is f32 = f64 (float48eq): the stored binary32 nearest 0.1
 # (0.10000000149011612 widened) never equals the double nearest 0.1, so `real_col = 0.1` is FALSE, as

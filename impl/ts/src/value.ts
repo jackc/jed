@@ -621,7 +621,23 @@ function numericCmp(a: Value, b: Value): number | undefined {
   if ((a.kind === "f32" && b.kind === "f64") || (a.kind === "f64" && b.kind === "f32")) {
     return floatTotalCmp(a.value, b.value);
   }
+  // A float beside an integer or decimal (a row or record field) compares at f64, the integer or
+  // decimal side by its implicit cast (float.md §6).
+  const aF = a.kind === "f32" || a.kind === "f64";
+  const bF = b.kind === "f32" || b.kind === "f64";
+  if (aF && (b.kind === "int" || b.kind === "decimal"))
+    return floatTotalCmp(a.value, numericAsF64(b));
+  if ((a.kind === "int" || a.kind === "decimal") && bF)
+    return floatTotalCmp(numericAsF64(a), b.value);
   return undefined;
+}
+
+// numericAsF64 is an integer or decimal value converted to f64 for a comparison with a float inside
+// a row or record (float.md §6: the integer or decimal side takes its implicit cast to f64). A
+// decimal beyond the binary64 range compares as ±Infinity and one too small for it as zero, where
+// a resolved cast node would raise 22003.
+function numericAsF64(v: Value & { kind: "int" | "decimal" }): number {
+  return v.kind === "int" ? Number(v.int) : Number(v.dec.render());
 }
 
 // compareTextC compares two strings by the `C` collation: the lexicographic order of

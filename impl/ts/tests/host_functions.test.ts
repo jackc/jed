@@ -1652,14 +1652,12 @@ test("coercion widens f32 to a host f64 parameter", () => {
   assert.equal(textOf(s, "SELECT g(r) FROM c WHERE id = 1"), "f64:f64");
 });
 
-test("coercion admits only a constant into a host float", () => {
+test("coercion admits an integer value into a host float", () => {
+  // A constant adapts; an integer value takes its implicit cast to f64 (float.md §6).
   const s = coercionDb(probe("g", ["f64"], "f64"));
   assert.equal(textOf(s, "SELECT g(2)"), "f64:f64");
   assert.equal(textOf(s, "SELECT g(2.5)"), "f64:f64");
-  assert.equal(
-    errCodeOf(() => queryOutcome(s, "SELECT g(i) FROM c WHERE id = 1")),
-    "42883",
-  );
+  assert.equal(textOf(s, "SELECT g(i) FROM c WHERE id = 1"), "f64:f64");
 });
 
 test("coercion: a host beats a costlier built-in", () => {

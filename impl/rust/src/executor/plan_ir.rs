@@ -814,8 +814,8 @@ pub(crate) struct InitPlan {
     /// run it and, if discarded, forget the result (cost.md §6.1).
     pub(crate) attempt_safe: bool,
     /// The host cast function converting each value the body produces (`RExpr::Subquery`'s
-    /// `host_elem_cast`).
-    pub(crate) host_elem_cast: Option<usize>,
+    /// `elem_cast`).
+    pub(crate) elem_cast: Option<crate::executor::rexpr::ElemCast>,
     /// What the subquery produced, once it ran. A discarded attempt clears it again.
     pub(crate) result: std::cell::RefCell<Option<std::rc::Rc<InitResult>>>,
 }

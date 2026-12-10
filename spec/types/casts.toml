@@ -239,38 +239,46 @@ overflow_error = "22003"
 # if the integer-part digits exceed p-s (../design/decimal.md §2). It is the assignment/
 # explicit coercion the casts vocabulary reserves, applied within the decimal type.
 
-# --- f64 casts: ALL explicit (every one is lossy or representation-changing) -------
-# f64 is a strict family: NO implicit coercion crosses into or out of it (UNLIKE PG, which
-# promotes int/decimal -> float8 implicitly). int->float and decimal->float are lossy (i64 >
-# 2^53 and most decimals are not exactly representable in binary64), so they are EXPLICIT, not
-# implicit like int->decimal. Conversion is to the nearest binary64, round-ties-to-even (the
-# IEEE conversion). A finite value whose magnitude overflows binary64 traps 22003 rather than
-# yielding ±Infinity (the §3 finite-overflow rule — NaN/∞ are input-only). ../design/float.md §6.
+# --- f64 casts --------------------------------------------------------------------
+# integer / decimal -> f64 is IMPLICIT, as PostgreSQL's int2/int4/int8/numeric -> float8 are
+# (builtin-registration.md §8 item 19, decided 2026-12-10; ../design/float.md §6). The conversion is
+# to the nearest binary64, round-ties-to-even (the IEEE conversion; an i64 beyond 2^53 rounds, as in
+# PostgreSQL). A decimal converts as PostgreSQL's numeric_float8: the nearest binary64 to the exact
+# decimal value; a finite value whose magnitude overflows binary64 traps 22003 rather than yielding
+# ±Infinity, and a non-zero value that rounds to 0 traps 22003 (underflow) — the §3 finite-overflow
+# rule. coercion_cost 4: above integer -> decimal (3), so an integer argument still prefers a decimal
+# overload to a float one (arg-coercion.md §6.3), and below every -> f32 row (5), so an integer or
+# decimal argument prefers f64 to f32, as PostgreSQL's preferred float8. The f64 -> integer and
+# f64 -> decimal directions stay explicit (PostgreSQL's are assignment casts; float.md §6).
 [[cast]]
 from = "i16"
 to = "f64"
-mode = "explicit"
+mode = "implicit"
+coercion_cost = 4
 traps = false
 preserves_equality = true
 
 [[cast]]
 from = "i32"
 to = "f64"
-mode = "explicit"
+mode = "implicit"
+coercion_cost = 4
 traps = false
 preserves_equality = true
 
 [[cast]]
 from = "i64"
 to = "f64"
-mode = "explicit"
+mode = "implicit"
+coercion_cost = 4
 traps = false
 preserves_equality = true
 
 [[cast]]
 from = "decimal"
 to = "f64"
-mode = "explicit"
+mode = "implicit"
+coercion_cost = 4
 on_overflow = "trap"
 overflow_error = "22003"
 
@@ -337,37 +345,42 @@ mode = "assignment"
 on_overflow = "trap"
 overflow_error = "22003"
 
-# --- f32 cross-family casts: ALL explicit (mirror the f64 rows above) ----------
-# Same strict rules as f64: int/decimal -> f32 explicit (lossy; nearest binary32,
-# round-ties-to-even; finite overflow traps 22003); f32 -> integer explicit (round half-away,
-# range-check 22003; NaN/±Inf -> 22003); f32 -> decimal explicit (exact decimal of the
-# binary32, then typmod scale; NaN/±Inf -> 22003). text <-> f32: the runtime-text and any-scalar ->
-# text sections below, like f64.
+# --- f32 cross-family casts (mirror the f64 rows above) -------------------------
+# int/decimal -> f32 IMPLICIT (PostgreSQL's int -> float4 and numeric -> float4; nearest binary32,
+# round-ties-to-even, converted once from the exact value — never through f64; finite overflow and
+# underflow trap 22003), coercion_cost 5; f32 -> integer explicit (round half-away, range-check
+# 22003; NaN/±Inf -> 22003); f32 -> decimal explicit (exact decimal of the binary32, then typmod
+# scale; NaN/±Inf -> 22003). text <-> f32: the runtime-text and any-scalar -> text sections below,
+# like f64.
 [[cast]]
 from = "i16"
 to = "f32"
-mode = "explicit"
+mode = "implicit"
+coercion_cost = 5
 traps = false
 preserves_equality = true
 
 [[cast]]
 from = "i32"
 to = "f32"
-mode = "explicit"
+mode = "implicit"
+coercion_cost = 5
 traps = false
 preserves_equality = true
 
 [[cast]]
 from = "i64"
 to = "f32"
-mode = "explicit"
+mode = "implicit"
+coercion_cost = 5
 traps = false
 preserves_equality = true
 
 [[cast]]
 from = "decimal"
 to = "f32"
-mode = "explicit"
+mode = "implicit"
+coercion_cost = 5
 on_overflow = "trap"
 overflow_error = "22003"
 

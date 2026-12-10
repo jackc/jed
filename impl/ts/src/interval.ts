@@ -4,8 +4,9 @@
 // canonical 128-bit span (1 month = 30 days, 1 day = 24 h).
 //
 // This is a §8 determinism hotspot: the fractional-unit cascade, the half-away µs rounding, and
-// the render format must be byte-identical across the Rust/Go/TS cores. ALL cascade/span math is
-// `bigint` (JS `number` is f64 — loses i64 precision), matching Rust's i128 and Go's big.Int.
+// the render format must be byte-identical across the Rust/Go/TS cores. The span math is `bigint`
+// (JS `number` is f64 — loses i64 precision), matching Rust's i128 and Go's big.Int; × / f64
+// scaling is PostgreSQL's IEEE double sequence (intervalScale).
 
 import { engineError, type EngineError } from "./errors.ts";
 import {
@@ -25,15 +26,6 @@ export const MICROS_PER_DAY = 86_400n * MICROS_PER_SEC;
 // Days in one month for the canonical span / fractional cascade (PG DAYS_PER_MONTH).
 export const DAYS_PER_MONTH = 30n;
 const MONTHS_PER_YEAR = 12n;
-// The digit bounds of an `interval × / number` factor (spec/design/interval.md §5), so the exact
-// cascade stays well-defined; over-long → 22008.
-// An interval × / number factor's digit bounds (spec/design/interval.md §6): integer digits, and
-// significant fractional digits (trailing zeros stripped first) — the bound that keeps the Rust
-// i128 cascade exact, so all cores trap at the same factor size.
-const MAX_INT_DIGITS = 18;
-const MAX_FRAC_DIGITS = 18;
-// TSROUND's 1e-6 quantum, applied to the fractional-month days (micro-days).
-const MICRO_DAYS_PER_DAY = 1_000_000n;
 const I32_MIN = -2147483648n;
 const I32_MAX = 2147483647n;
 
@@ -120,59 +112,63 @@ function roundTiesEven(x: number): number {
 }
 
 // intervalLerp(lo, hi, pct) = lo + (hi - lo)·pct, PG's orderedsetaggs.c interval interpolation
-// (spec/design/aggregates.md §13). intervalMul below replicates PG's exact field-cascade + rounding
-// so the result is byte-identical to PostgreSQL.
+// (spec/design/aggregates.md §13). intervalScale below is PG's interval_mul step for step, so the
+// result is byte-identical to PostgreSQL.
 export function intervalLerp(lo: Interval, hi: Interval, pct: number): Interval {
   const diff = intervalSub(hi, lo);
-  const scaled = intervalMul(diff, pct);
+  const scaled = intervalScale(diff, pct, false);
   return intervalAdd(scaled, lo);
 }
 
-// intervalMul is interval * f64, byte-identical to PostgreSQL's interval_mul (timestamp.c): multiply
-// each field by the factor, then cascade the fractional month/day parts down to days/micros with
-// PG's TSROUND (round to microsecond precision) and the 30 days/month, 86400 s/day conversions. The
-// operand is finite (no infinite intervals here) and the factor is a finite fraction in [0,1]. The
-// per-field arithmetic is f64 (JS number), matching PG/Rust/Go — only the FINAL micros is an i64
-// bigint. A field beyond i32/i64 traps 22008.
-export function intervalMul(span: Interval, factor: number): Interval {
+// intervalScale is interval * f64 (div false) or interval / f64 (div true), PostgreSQL's
+// interval_mul / interval_div (timestamp.c) step for step in IEEE double (spec/design/interval.md
+// §5): each of months and days is scaled and truncated toward zero (C's `(int32)`), the fractional
+// months cascade into days and the fractional days into the time with PG's two TSROUND
+// quantizations (to 1e-6, ties to even — C rint), a seconds remainder of 24 h or more moves its
+// whole days up, and the time is rint(time × factor + remainder). Every operation is one correctly
+// rounded IEEE operation in PG's order, so the cores agree byte for byte and equal PostgreSQL. A
+// zero divisor traps 22012; a NaN factor, an infinite multiplier (PG's infinite interval, which jed
+// does not have) and any field beyond i32/i64 trap 22008, as does a result equal to PG's -infinity
+// sentinel. Dividing by an infinity is the regular code, a zero interval. Only the final micros is
+// an i64 bigint; the i64 operand converts with Number(), rounding to nearest as C's (double) does.
+export function intervalScale(span: Interval, factor: number, div: boolean): Interval {
   const DAYS_PER_MONTH_F = 30.0;
   const SECS_PER_DAY_F = 86400.0;
   const USECS_PER_SEC_F = 1_000_000.0;
-  // TSROUND: round to microsecond precision (PG TS_PREC_INV = 1e6). PG rint = ties-to-EVEN.
-  const tsround = (j: number): number => roundTiesEven(j * USECS_PER_SEC_F) / USECS_PER_SEC_F;
   const oor = () => intervalFieldOverflow("interval out of range");
-  // FLOAT8_FITS_IN_INT32/64: x in [INT_MIN, -INT_MIN) — matches Rust's fits_i32/fits_i64. The
-  // bounds are exact powers of two (written `2 ** 31` / `2 ** 63` so the i64 bound is an f64-exact
-  // literal — `9223372036854775808` does not round-trip as a decimal literal).
+  if (div && factor === 0) throw engineError("division_by_zero", "division by zero");
+  if (Number.isNaN(factor) || (!div && !Number.isFinite(factor))) throw oor();
+  const scale = (x: number): number => (div ? x / factor : x * factor);
+  // TSROUND: rint(j × 1e6) / 1e6, ties to even.
+  const tsround = (j: number): number => roundTiesEven(j * USECS_PER_SEC_F) / USECS_PER_SEC_F;
+  // FLOAT8_FITS_IN_INT32 / INT64: x in [MIN, -MIN). The bounds are exact powers of two (written
+  // `2 ** 31` / `2 ** 63` so the i64 bound is an f64-exact literal).
   const fitsI32 = (x: number): boolean => x >= -(2 ** 31) && x < 2 ** 31;
   const fitsI64 = (x: number): boolean => x >= -(2 ** 63) && x < 2 ** 63;
 
-  const origMonth = span.months;
-  const origDay = span.days;
-
-  let resultDouble = span.months * factor;
+  let resultDouble = scale(span.months);
   if (Number.isNaN(resultDouble) || !fitsI32(resultDouble)) throw oor();
-  const resultMonth = Math.trunc(resultDouble);
-
-  resultDouble = span.days * factor;
+  const resultMonth = Math.trunc(resultDouble) | 0;
+  resultDouble = scale(span.days);
   if (Number.isNaN(resultDouble) || !fitsI32(resultDouble)) throw oor();
-  let resultDay = Math.trunc(resultDouble);
+  let resultDay = Math.trunc(resultDouble) | 0;
 
-  // Cascade fractional months → days, fractional days → micros (PG's exact sequence).
-  const monthRemainderDays = tsround((origMonth * factor - resultMonth) * DAYS_PER_MONTH_F);
+  const monthRemainderDays = tsround((scale(span.months) - resultMonth) * DAYS_PER_MONTH_F);
   let secRemainder = tsround(
-    (origDay * factor - resultDay + monthRemainderDays - Math.trunc(monthRemainderDays)) *
+    (scale(span.days) - resultDay + monthRemainderDays - Math.trunc(monthRemainderDays)) *
       SECS_PER_DAY_F,
   );
-  // Might exceed a day from rounding / cascade — push whole days up.
   if (Math.abs(secRemainder) >= SECS_PER_DAY_F) {
-    resultDay = checkedI32(resultDay + Math.trunc(secRemainder / SECS_PER_DAY_F));
-    secRemainder -= Math.trunc(secRemainder / SECS_PER_DAY_F) * SECS_PER_DAY_F;
+    const whole = Math.trunc(secRemainder / SECS_PER_DAY_F);
+    resultDay = checkedI32(resultDay + whole);
+    secRemainder -= whole * SECS_PER_DAY_F;
   }
   resultDay = checkedI32(resultDay + Math.trunc(monthRemainderDays));
-  resultDouble = roundTiesEven(Number(span.micros) * factor + secRemainder * USECS_PER_SEC_F);
+  resultDouble = roundTiesEven(scale(Number(span.micros)) + secRemainder * USECS_PER_SEC_F);
   if (Number.isNaN(resultDouble) || !fitsI64(resultDouble)) throw oor();
-  return { months: resultMonth, days: resultDay, micros: BigInt(resultDouble) };
+  const micros = BigInt(resultDouble);
+  if (resultMonth === -(2 ** 31) && resultDay === -(2 ** 31) && micros === I64_MIN) throw oor();
+  return { months: resultMonth, days: resultDay, micros };
 }
 
 // makeInterval builds an interval from PostgreSQL make_interval's components (functions.md §11).
@@ -213,102 +209,6 @@ export function intervalNeg(a: Interval): Interval {
     days: checkedI32(-a.days),
     micros: checkedI64(-a.micros),
   };
-}
-
-function bigGcd(a: bigint, b: bigint): bigint {
-  a = a < 0n ? -a : a;
-  b = b < 0n ? -b : b;
-  while (b !== 0n) {
-    [a, b] = [b, a % b];
-  }
-  return a;
-}
-
-// parseFactorDecimal parses a canonical decimal string `[-]int[.frac]` into an exact fraction
-// [num, den] with den = 10^len(frac) (value = num/den). Trailing fractional zeros are stripped
-// first (`1.0000000000` is the factor `1`, as it is for PG's double), then the digit counts are
-// capped (matching the Rust i128 cascade's bound) so all cores trap at the same factor size;
-// over-long → 22008.
-export function parseFactorDecimal(s: string): [bigint, bigint] {
-  const neg = s.startsWith("-");
-  const body = neg ? s.slice(1) : s;
-  const dot = body.indexOf(".");
-  const intPart = dot >= 0 ? body.slice(0, dot) : body;
-  const fracPart = dot >= 0 ? body.slice(dot + 1).replace(/0+$/, "") : "";
-  if (intPart.length > MAX_INT_DIGITS || fracPart.length > MAX_FRAC_DIGITS) {
-    throw intervalFieldOverflow("interval factor has too many digits");
-  }
-  let num = BigInt(intPart + fracPart);
-  if (neg) num = -num;
-  const den = 10n ** BigInt(fracPart.length);
-  return [num, den];
-}
-
-// mulByFraction is the ×÷ cascade (spec/design/interval.md §5): scale each field by fnum/fden
-// (fden > 0), truncating the whole months/days like PostgreSQL's `(int32)` casts and cascading the
-// fractional part months→days→micros exactly as PG's interval_mul / interval_div do — including the
-// two TSROUND quantizations (the fractional-month days to 1e-6 day, the seconds remainder to 1 µs,
-// both rounded half to even like C rint) and the move of whole days out of a seconds remainder of
-// 24 h or more. The arithmetic is EXACT rational math over bigint (PG's is double), so the cores
-// agree byte-for-byte and differ from PG only where its double lands on the other side of a quantum
-// boundary. A field beyond i32/i64 traps 22008.
-export function mulByFraction(iv: Interval, fnum: bigint, fden: bigint): Interval {
-  let g = bigGcd(fnum, fden);
-  if (g === 0n) g = 1n;
-  const fn = fnum / g;
-  const fd = fden / g;
-  const m = BigInt(iv.months);
-  const d = BigInt(iv.days);
-  const u = iv.micros;
-
-  // result.month = trunc(m × factor); the fractional months cascade to days.
-  const mTotal = m * fn;
-  const rMonth = mTotal / fd; // trunc toward zero
-  const fracMonth = mTotal - rMonth * fd; // over fd
-  // month_remainder_days = TSROUND(fracMonth/fd × 30): quantized to micro-days, half to even.
-  const mrdQ = roundHalfEvenDivBig(fracMonth * DAYS_PER_MONTH * MICRO_DAYS_PER_DAY, fd);
-  const mrdWhole = mrdQ / MICRO_DAYS_PER_DAY;
-  const mrdFrac = mrdQ - mrdWhole * MICRO_DAYS_PER_DAY; // micro-days
-
-  // result.day = trunc(d × factor); its fraction (over fd) joins the month remainder's fraction.
-  const dTotal = d * fn;
-  let rDay = dTotal / fd;
-  const dayFrac = dTotal - rDay * fd; // over fd
-  // sec_remainder = TSROUND((dayFrac/fd + mrdFrac/1e6) × 86 400): quantized to µs, half to even.
-  let secRem = roundHalfEvenDivBig(dayFrac * MICROS_PER_DAY + mrdFrac * 86_400n * fd, fd); // µs
-  // A remainder of 24 h or more (rounding, or the month cascade on top of the day fraction) moves
-  // its whole days up into the days field.
-  if ((secRem < 0n ? -secRem : secRem) >= MICROS_PER_DAY) {
-    const whole = secRem / MICROS_PER_DAY;
-    rDay += whole;
-    secRem -= whole * MICROS_PER_DAY;
-  }
-  rDay += mrdWhole;
-
-  // result.time = rint(u × factor + sec_remainder).
-  const rTime = roundHalfEvenDivBig(u * fn + secRem * fd, fd);
-
-  if (
-    rMonth < I32_MIN ||
-    rMonth > I32_MAX ||
-    rDay < I32_MIN ||
-    rDay > I32_MAX ||
-    rTime < I64_MIN ||
-    rTime > I64_MAX
-  ) {
-    throw intervalFieldOverflow("interval out of range");
-  }
-  return { months: Number(rMonth), days: Number(rDay), micros: rTime };
-}
-
-// roundHalfEvenDivBig rounds num/den (den > 0) to the nearest integer, ties to even — C rint under
-// the default rounding mode, which PostgreSQL's interval_mul/interval_div and TSROUND use.
-function roundHalfEvenDivBig(num: bigint, den: bigint): bigint {
-  const q = num / den; // truncates toward zero
-  const r = num - q * den;
-  const twice = (r < 0n ? -r : r) * 2n;
-  if (twice > den || (twice === den && q % 2n !== 0n)) return num >= 0n ? q + 1n : q - 1n;
-  return q;
 }
 
 function floorDivB(a: bigint, b: bigint): bigint {

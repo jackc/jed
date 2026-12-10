@@ -1,13 +1,14 @@
 # Two array types at a common-type site — CASE results, COALESCE, GREATEST/LEAST, a VALUES column, a
 # set-operation column and a recursive CTE's column — unify by their element types under the built-in
 # rule (types.md §4): the result is the unified element type's array, and each input of another
-# element type converts element-wise (an integer to decimal, an f32 to f64, bpchar and text), a NULL
+# element type converts element-wise (an integer to decimal, an f32 to f64, an integer or decimal to
+# a float, bpchar and text), a NULL
 # array or element staying NULL and the dimensions and bounds kept. Both are of PostgreSQL's category
 # A, so element types that do not unify are 42846 "<FORM> could not convert type X[] to Y[]" at the
 # input that cannot be converted (coerce_to_common_type); an array beside a non-array stays 42804.
 # The flat ARRAY[…] constructor's elements unify by the same rule, COALESCE's (array.md §1): an integer
 # beside a decimal is decimal (each integer converted scale-0), an f32 beside an f64 is f64, bpchar
-# and text as the first; float never meets an integer or a decimal (float.md §6, ledgered). The nested
+# and text as the first; an integer or a decimal beside a float is the float (float.md §6). The nested
 # ARRAY[ARRAY[…], …] constructor is in array_multidim.test.
 # Oracle-checked against PostgreSQL 18.
 # Format: ../../../design/conformance.md.
@@ -303,10 +304,12 @@ VALUES (ARRAY[1::i32]), (ARRAY['x'::text])
 statement error 42846
 SELECT ARRAY[1::i32] UNION ALL SELECT ARRAY['x'::text]
 
-# float never meets decimal (float.md §6), so decimal[] and f64[] do not unify: ledgered, PostgreSQL
-# casts numeric to float8 implicitly.
-statement error 42846
+# decimal[] and f64[] unify as f64[], numeric cast to float8 implicitly (float.md §6).
+query T rowsort
 SELECT d FROM t INTERSECT SELECT g FROM t
+----
+NULL
+{}
 
 statement error 42846
 SELECT f FROM t EXCEPT SELECT s FROM t
@@ -501,15 +504,24 @@ SELECT ARRAY[1, 'a'::text]
 statement error 42804
 SELECT ARRAY[1, 1.5, 'a'::text]
 
-# float never meets an integer or a decimal (float.md §6): ledgered, PostgreSQL widens to float8.
-statement error 42804
+# an integer or a decimal beside a float widens to float8 (float.md §6).
+query T nosort
 SELECT ARRAY[1.5::f64, 2]
+----
+{1.5,2}
 
-statement error 42804
+query T nosort
 SELECT ARRAY[1.5::decimal, 2.5::f64]
+----
+{1.5,2.5}
 
-statement error 42804
+query T rowsort
 SELECT ARRAY[a, g] FROM e
+----
+{1,2.5}
+{7,NULL}
+{NULL,0.1}
+{NULL,NULL}
 
 statement error 42804
 SELECT ARRAY['[1,2)'::int4range, '[1,2)'::int8range]

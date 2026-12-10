@@ -1536,7 +1536,7 @@ pub(crate) fn reconcile_host_membership(
     lt: ResolvedType,
     elem: ResolvedType,
     params: &mut ParamTypes,
-) -> (RExpr, ResolvedType, ResolvedType, Option<usize>) {
+) -> (RExpr, ResolvedType, ResolvedType, Option<ElemCast>) {
     match host_comparison_casts(scope, &lt, &elem) {
         (Some(to_r), _) => {
             note_host_call(params, host_registry(scope), to_r.func);
@@ -1547,7 +1547,7 @@ pub(crate) fn reconcile_host_membership(
         (None, Some(to_l)) => {
             note_host_call(params, host_registry(scope), to_l.func);
             let t = to_l.target_type(host_registry(scope));
-            (rl, lt, t, Some(to_l.func))
+            (rl, lt, t, Some(ElemCast::Host(to_l.func)))
         }
         (None, None) => (rl, lt, elem, None),
     }
@@ -1561,11 +1561,22 @@ pub(crate) fn reconcile_host_membership(
 /// error, charging nothing (host-types.md §5.2). No conversion costs nothing.
 pub(crate) fn convert_membership_values(
     exec: &Engine,
-    elem_cast: Option<usize>,
+    elem_cast: Option<ElemCast>,
     vals: &mut [Value],
 ) -> Result<i64> {
-    let Some(id) = elem_cast else {
-        return Ok(0);
+    let id = match elem_cast {
+        None => return Ok(0),
+        Some(ElemCast::Float) => {
+            // An integer or decimal value beside a float left operand, by its implicit cast to f64
+            // (float.md §6), inside the node, charged nothing.
+            for v in vals.iter_mut() {
+                if !matches!(v, Value::Null) {
+                    *v = crate::executor::arith::numeric_to_float(v, ScalarType::Float64)?;
+                }
+            }
+            return Ok(0);
+        }
+        Some(ElemCast::Host(id)) => id,
     };
     let hf = exec.host_registry().function(id);
     let mut run = HostValueRun::new(exec, id);

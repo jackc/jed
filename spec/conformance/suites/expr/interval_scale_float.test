@@ -1,0 +1,169 @@
+# interval × / number is PostgreSQL's single interval * float8, float8 * interval and interval /
+# float8 (spec/design/interval.md §5; builtin-registration.md §8 item 19). An integer or decimal
+# factor reaches the float8 operator by its implicit cast (a constant folds; a column is cast on each
+# row), an f32 by widening, and the scaling is interval_mul / interval_div step for step in IEEE
+# double, so the result equals PostgreSQL's — including where the double lands a sub-quantum value
+# on one side of a rounding boundary. A NaN factor, an infinite multiplier and a field beyond
+# i32/i64 are 22008; a zero divisor is 22012; dividing by an infinity is a zero interval.
+# Oracle-checked against postgres:18.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.select_no_from, query.order_by, types.i32, types.i64, types.decimal, types.f32, types.f64, types.interval, expr.interval_scale, cast.operator
+
+statement ok
+CREATE TABLE fac (id i32 PRIMARY KEY, i i32, b i64, d decimal, r f32, f f64)
+
+statement ok
+INSERT INTO fac VALUES (1, 3, 7, 0.75, 0.1, 1.5), (2, -2, 1000000, 1.00000005, 2.5, 0.1), (3, NULL, NULL, NULL, NULL, NULL)
+
+# --- an integer, decimal, f32 or f64 column factor ---------------------------------------------------
+query T nosort
+SELECT INTERVAL '1 month 1 day 1 hour' * i FROM fac ORDER BY id
+----
+3 mons 3 days 03:00:00
+-2 mons -2 days -02:00:00
+NULL
+
+query T nosort
+SELECT b * INTERVAL '1 second' FROM fac ORDER BY id
+----
+00:00:07
+277:46:40
+NULL
+
+query T nosort
+SELECT INTERVAL '1 month' * d FROM fac ORDER BY id
+----
+22 days 12:00:00
+1 mon 00:00:00.0864
+NULL
+
+query T nosort
+SELECT INTERVAL '1 day' * r FROM fac ORDER BY id
+----
+02:24:00.000129
+2 days 12:00:00
+NULL
+
+query T nosort
+SELECT f * INTERVAL '1 year 1 day' FROM fac ORDER BY id
+----
+1 year 6 mons 1 day 12:00:00
+1 mon 6 days 02:24:00
+NULL
+
+query T nosort
+SELECT INTERVAL '1 year' / i FROM fac ORDER BY id
+----
+4 mons
+-6 mons
+NULL
+
+query T nosort
+SELECT INTERVAL '1 month' / d FROM fac ORDER BY id
+----
+1 mon 10 days
+29 days 23:59:59.9136
+NULL
+
+query T nosort
+SELECT INTERVAL '10 days' / f FROM fac ORDER BY id
+----
+6 days 16:00:00
+100 days
+NULL
+
+# --- constants: the double's rounding is PostgreSQL's ---------------------------------------------
+query T nosort
+SELECT INTERVAL '1 month' * 1.00000005
+----
+1 mon 00:00:00.0864
+
+query T nosort
+SELECT INTERVAL '1 year' / 7
+----
+1 mon 21 days 10:17:08.5344
+
+query T nosort
+SELECT INTERVAL '1 day' * 0.1
+----
+02:24:00
+
+query T nosort
+SELECT INTERVAL '1 month 1 day' * 0.75
+----
+23 days 06:00:00
+
+query T nosort
+SELECT INTERVAL '3 days 5 hours' / 3.3
+----
+23:20:00
+
+query T nosort
+SELECT INTERVAL '1 microsecond' * 0.5
+----
+00:00:00
+
+query T nosort
+SELECT INTERVAL '3 microseconds' * 0.5
+----
+00:00:00.000002
+
+query T nosort
+SELECT INTERVAL '-1 month -1 day' * 0.3
+----
+-9 days -07:12:00
+
+query T nosort
+SELECT INTERVAL '29 days 23 hours' * 1.5
+----
+43 days 46:30:00
+
+query T nosort
+SELECT INTERVAL '1 day' * CAST(1.5 AS f32)
+----
+1 day 12:00:00
+
+query T nosort
+SELECT INTERVAL '1 day' * NULL::f64
+----
+NULL
+
+query T nosort
+SELECT INTERVAL '1 day' / CAST('Infinity' AS f64)
+----
+00:00:00
+
+query T nosort
+SELECT INTERVAL '1 day' / CAST('-Infinity' AS f64)
+----
+00:00:00
+
+# --- errors --------------------------------------------------------------------------------------
+statement error 22008
+SELECT INTERVAL '1 day' * CAST('NaN' AS f64)
+
+statement error 22008
+SELECT INTERVAL '1 day' * CAST('Infinity' AS f64)
+
+statement error 22008
+SELECT INTERVAL '0' * CAST('Infinity' AS f64)
+
+statement error 22008
+SELECT INTERVAL '1 day' / CAST('NaN' AS f64)
+
+statement error 22012
+SELECT INTERVAL '1 day' / CAST(0 AS f64)
+
+statement error 22012
+SELECT INTERVAL '1 day' / 0.0
+
+statement error 22008
+SELECT INTERVAL '1000000 days' * 1e10
+
+statement error 22008
+SELECT INTERVAL '1000 years' * 1e10
+
+statement error 22008
+SELECT INTERVAL '100000000 hours' * 1e10
+
+statement error 22003
+SELECT INTERVAL '1 day' * 1e400

@@ -90,9 +90,8 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			return DecimalValue(d), nil
 		}
 		if colTy.IsFloat() {
-			// An integer LITERAL adapts to a float column (spec/design/float.md §4) — INSERT VALUES
-			// / DEFAULT reach here with a literal int; an INSERT...SELECT integer VALUE is gated out
-			// upstream by assignableTo (42804), so this only ever adapts a literal.
+			// An integer stores into a float column by its implicit cast (spec/design/float.md §6):
+			// the nearest binary32 / binary64.
 			if colTy.IsFloat32() {
 				return Float32Value(intToFloat32(v.num)), nil
 			}
@@ -108,9 +107,9 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			return DecimalValue(d), nil
 		}
 		if colTy.IsFloat() {
-			// A decimal LITERAL adapts to a float column (decimal→float at the width, ties-to-even —
-			// float.md §4); a value beyond the width's range traps 22003. Same literal-only rule as
-			// the integer case (INSERT...SELECT decimal values are gated by assignableTo).
+			// A decimal stores into a float column by its implicit cast (decimal→float at the width,
+			// ties-to-even — float.md §6); a value beyond the width's range, or a non-zero one that
+			// rounds to zero, traps 22003.
 			if colTy.IsFloat32() {
 				f, err := decimalToFloat32(*v.decimal())
 				if err != nil {

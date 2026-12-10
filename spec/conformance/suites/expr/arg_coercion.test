@@ -1,9 +1,9 @@
 # Implicit argument coercion for scalar functions (spec/design/arg-coercion.md). A call that matches
 # no catalog row as written is resolved by the cheapest admissible argument coercions from the
 # compare.toml cost table: an integer (constant or value) takes a decimal overload (cost 3) before a
-# numeric constant enters the float family (cost 4), and a float-only function accepts a numeric
-# constant but never an integer or decimal value (the float island, float.md §6). The coercion
-# itself charges nothing. PostgreSQL resolves an integer through float8 instead, so the decimal
+# numeric constant or value enters the float family (cost 4), and a float-only function accepts an
+# integer or decimal argument — a constant adapting to the float, a value through its implicit cast
+# to f64 (float.md §6), a charged cast node. The decimal coercion itself charges nothing. PostgreSQL resolves an integer through float8 instead, so the decimal
 # results below are ledgered type/value divergences (oracle_overrides.toml, arg-coercion.md §6);
 # the float-only results agree with PostgreSQL. Format: ../../../design/conformance.md.
 # requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.select_no_from, query.where_eq, types.i16, types.i32, types.i64, types.decimal, types.f32, types.f64, expr.numeric_transcendental, func.arg_coercion, resource.cost_metering
@@ -67,9 +67,11 @@ SELECT sin(0), radians(180), degrees(1), atan2(1, 1)
 57.29577951308232
 0.7853981633974483
 
-# --- but never an integer or decimal value: the float island ----------------------------------
-statement error 42883
+# --- an integer or decimal value takes its implicit cast to f64 (float.md §6) --------------------
+query R nosort
 SELECT sin(i) FROM ac WHERE id = 1
+----
+0.4121184852417566
 
 # --- the coercion charges nothing: an explicit cast is one operator_eval more per row -----------
 # cost: 950

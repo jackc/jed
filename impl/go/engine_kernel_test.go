@@ -683,7 +683,7 @@ func TestOperatorRowKernels(t *testing.T) {
 		{"sub", 2, rt(scalarTime), null, scalarInterval, "time_sub"},
 		{"add", 2, null, rt(scalarTime), scalarTime, "interval_add_time"},
 		{"add", 2, rt(scalarInterval), null, scalarInterval, "interval_add"},
-		{"mul", 2, rt(scalarInterval), null, scalarInterval, "interval_mul_integer"},
+		{"mul", 2, rt(scalarInterval), null, scalarInterval, "interval_mul"},
 		{"sub", 2, rt(scalarTimestamp), null, scalarInterval, "timestamp_sub"},
 		{"eq", 2, null, null, scalarNone, ""},
 		{"eq", 2, rt(scalarDate), rt(scalarDate), scalarNone, ""},

@@ -702,7 +702,36 @@ fn numeric_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
         // total order — the f32 → f64 widening is exact (spec/design/float.md §2/§3).
         (Value::Float32(x), Value::Float64(y)) => Some(total_cmp_f64(f64::from(*x), *y)),
         (Value::Float64(x), Value::Float32(y)) => Some(total_cmp_f64(*x, f64::from(*y))),
+        // A float beside an integer or decimal (a row or record field) compares at f64, the integer
+        // or decimal side by its implicit cast (spec/design/float.md §6).
+        (Value::Float32(_) | Value::Float64(_), Value::Int(_) | Value::Decimal(_)) => {
+            Some(total_cmp_f64(float_as_f64(a), numeric_as_f64(b)))
+        }
+        (Value::Int(_) | Value::Decimal(_), Value::Float32(_) | Value::Float64(_)) => {
+            Some(total_cmp_f64(numeric_as_f64(a), float_as_f64(b)))
+        }
         _ => None,
+    }
+}
+
+/// A float value as f64 (an f32 widened exactly); 0 for any other value (never reached).
+fn float_as_f64(v: &Value) -> f64 {
+    match v {
+        Value::Float32(f) => f64::from(*f),
+        Value::Float64(f) => *f,
+        _ => 0.0,
+    }
+}
+
+/// An integer or decimal value converted to f64 for a comparison with a float inside a row or record
+/// (float.md §6: the integer or decimal side takes its implicit cast to f64). A decimal beyond the
+/// binary64 range compares as ±Infinity and one too small for it as zero, where a resolved cast node
+/// would raise 22003.
+fn numeric_as_f64(v: &Value) -> f64 {
+    match v {
+        Value::Int(n) => *n as f64,
+        Value::Decimal(d) => d.render().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
     }
 }
 

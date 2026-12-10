@@ -529,11 +529,8 @@ fn operator_row_binder(name: &str) -> Option<Binder> {
         | "date_sub_interval"
         | "time_sub"
         | "time_sub_interval" => Binder::Arith(ArithOp::Sub),
-        "interval_mul_integer"
-        | "integer_mul_interval"
-        | "interval_mul_decimal"
-        | "decimal_mul_interval" => Binder::Arith(ArithOp::Mul),
-        "interval_div_integer" | "interval_div_decimal" => Binder::Arith(ArithOp::Div),
+        "interval_mul" | "mul_d_interval" => Binder::Arith(ArithOp::Mul),
+        "interval_div" => Binder::Arith(ArithOp::Div),
         _ => return family_operator_binder(name),
     })
 }

@@ -221,6 +221,18 @@ pub(crate) fn int_to_float(n: i64, target: ScalarType) -> Value {
     }
 }
 
+/// An integer, decimal or float value by its implicit cast to the float type `target` (casts.toml,
+/// float.md §6): [`int_to_float`], [`decimal_to_float`], f32 → f64 exactly; a value already of
+/// `target` (or any other value) is returned as it is.
+pub(crate) fn numeric_to_float(v: &Value, target: ScalarType) -> Result<Value> {
+    Ok(match v {
+        Value::Int(n) => int_to_float(*n, target),
+        Value::Decimal(d) => return decimal_to_float(d, target),
+        Value::Float32(f) if !target.is_float32() => Value::Float64(f64::from(*f)),
+        other => other.clone(),
+    })
+}
+
 /// An integer literal adapted to a float context as a constant `RExpr` (spec/design/float.md §4),
 /// at the context width.
 pub(crate) fn int_to_const_float(n: i64, target: ScalarType) -> RExpr {

@@ -824,79 +824,16 @@ pub(crate) fn expect_interval(v: &Value) -> crate::interval::Interval {
 }
 
 /// `interval_lerp(lo, hi, pct)` = `lo + (hi - lo)·pct`, PG's `orderedsetaggs.c` interval
-/// interpolation (spec/design/aggregates.md §13). `interval_mul` below replicates PG's exact
-/// field-cascade + rounding so the result is byte-identical to PostgreSQL.
+/// interpolation (spec/design/aggregates.md §13). `interval_scale` (interval.rs) is PG's
+/// `interval_mul` step for step, so the result is byte-identical to PostgreSQL.
 pub(crate) fn interval_lerp(
     lo: crate::interval::Interval,
     hi: crate::interval::Interval,
     pct: f64,
 ) -> Result<crate::interval::Interval> {
     let diff = hi.sub(&lo)?;
-    let scaled = interval_mul(diff, pct)?;
+    let scaled = crate::interval::interval_scale(&diff, pct, false)?;
     scaled.add(&lo)
-}
-
-/// `interval * f64`, byte-identical to PostgreSQL's `interval_mul` (timestamp.c): multiply each
-/// field by the factor, then cascade the fractional month/day parts down to days/micros with PG's
-/// `TSROUND` (round to microsecond precision) and the `30 days/month`, `86400 s/day` conversions.
-/// The operand is finite (no infinite intervals here) and the factor is a finite fraction in [0,1].
-pub(crate) fn interval_mul(
-    span: crate::interval::Interval,
-    factor: f64,
-) -> Result<crate::interval::Interval> {
-    const DAYS_PER_MONTH: f64 = 30.0;
-    const SECS_PER_DAY: f64 = 86400.0;
-    const USECS_PER_SEC: f64 = 1_000_000.0;
-    // TSROUND: round to microsecond precision (PG TS_PREC_INV = 1e6). PG uses `rint` — round to
-    // nearest, ties to EVEN — so the result is byte-identical to PostgreSQL (not half-away-from-zero).
-    let tsround = |j: f64| -> f64 { (j * USECS_PER_SEC).round_ties_even() / USECS_PER_SEC };
-    let oor = || EngineError::new(SqlState::DatetimeFieldOverflow, "interval out of range");
-    let fits_i32 = |x: f64| x >= i32::MIN as f64 && x < -(i32::MIN as f64);
-    let fits_i64 = |x: f64| x >= i64::MIN as f64 && x < -(i64::MIN as f64);
-
-    let orig_month = span.months;
-    let orig_day = span.days;
-
-    let result_double = span.months as f64 * factor;
-    if result_double.is_nan() || !fits_i32(result_double) {
-        return Err(oor());
-    }
-    let result_month = result_double as i32;
-
-    let result_double = span.days as f64 * factor;
-    if result_double.is_nan() || !fits_i32(result_double) {
-        return Err(oor());
-    }
-    let mut result_day = result_double as i32;
-
-    // Cascade fractional months → days, fractional days → micros (PG's exact sequence).
-    let month_remainder_days =
-        tsround((orig_month as f64 * factor - result_month as f64) * DAYS_PER_MONTH);
-    let mut sec_remainder = tsround(
-        (orig_day as f64 * factor - result_day as f64 + month_remainder_days
-            - month_remainder_days as i64 as f64)
-            * SECS_PER_DAY,
-    );
-    // Might exceed a day from rounding / cascade — push whole days up.
-    if sec_remainder.abs() >= SECS_PER_DAY {
-        result_day = result_day
-            .checked_add((sec_remainder / SECS_PER_DAY) as i32)
-            .ok_or_else(oor)?;
-        sec_remainder -= (sec_remainder / SECS_PER_DAY) as i64 as f64 * SECS_PER_DAY;
-    }
-    result_day = result_day
-        .checked_add(month_remainder_days as i32)
-        .ok_or_else(oor)?;
-    let result_double =
-        (span.micros as f64 * factor + sec_remainder * USECS_PER_SEC).round_ties_even();
-    if result_double.is_nan() || !fits_i64(result_double) {
-        return Err(oor());
-    }
-    Ok(crate::interval::Interval {
-        months: result_month,
-        days: result_day,
-        micros: result_double as i64,
-    })
 }
 
 /// Compute a hypothetical-set aggregate's value (aggregates.md §19): given the buffered group key

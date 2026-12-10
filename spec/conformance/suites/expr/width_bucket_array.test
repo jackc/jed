@@ -62,10 +62,12 @@ SELECT width_bucket(0.123456789012345678901234567890, ARRAY[0.123456789012345678
 ----
 1
 
-# jed's float family is a strict island (float.md §6): a TYPED integer operand against float
-# thresholds is 42883, where PostgreSQL unifies both to double precision (a bare literal adapts, above)
-statement error 42883
+# A TYPED integer operand against float thresholds meets them at double precision, the common type
+# (an integer's implicit cast to f64, float.md §6), as in PostgreSQL
+query I nosort
 SELECT width_bucket(5::i64, ARRAY[1.5, 2.5]::f64[])
+----
+2
 
 query I nosort
 SELECT width_bucket(5, ARRAY[1.5, 2.5]::f64[])

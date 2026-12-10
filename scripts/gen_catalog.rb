@@ -185,6 +185,7 @@ def rust_entry(op)
     "        kind: #{rust_str(op['kind'])},",
     "        arity: #{op['arity']},",
     "        arg_families: #{rust_slice(op['arg_families'])},",
+    "        arg_types: #{rust_slice(op['arg_types'] || [])},",
     "        arg_resolution: #{rust_str(op['arg_resolution'])},",
     "        result: #{rust_str(op['result'])},",
     "        null: #{rust_str(op['null'])},",
@@ -280,6 +281,9 @@ def rust_file(ops, aggs, srfs, wins)
         pub kind: &'static str,
         pub arity: u8,
         pub arg_families: &'static [&'static str],
+        /// The one type tuple the row is implemented at (catalog.toml arg_types); empty = every
+        /// member tuple of arg_families.
+        pub arg_types: &'static [&'static str],
         pub arg_resolution: &'static str,
         pub result: &'static str,
         pub null: &'static str,
@@ -523,6 +527,7 @@ def go_entry(op)
     ["Kind",          go_str(op["kind"])],
     ["Arity",         op["arity"].to_s],
     ["ArgFamilies",   go_slice(op["arg_families"])],
+    *(op["arg_types"] ? [["ArgTypes", go_slice(op["arg_types"])]] : []),
     ["ArgResolution", go_str(op["arg_resolution"])],
     ["Result",        go_str(op["result"])],
     ["Null",          go_str(op["null"])],
@@ -614,6 +619,7 @@ def go_file(ops, aggs, srfs, wins)
     \tKind          string
     \tArity         int
     \tArgFamilies   []string
+    \tArgTypes      []string // the one type tuple the row is implemented at; nil = every member tuple
     \tArgResolution string
     \tResult        string
     \tNull          string
@@ -848,6 +854,7 @@ def ts_entry(op)
   lines << "    kind: #{ts_str(op['kind'])},"
   lines << "    arity: #{op['arity']},"
   lines << "    argFamilies: #{ts_arr(op['arg_families'])},"
+  lines << "    argTypes: #{ts_arr(op['arg_types'])}," if op["arg_types"]
   lines << "    argResolution: #{ts_str(op['arg_resolution'])},"
   lines << "    result: #{ts_str(op['result'])},"
   lines << "    null: #{ts_str(op['null'])},"
@@ -939,6 +946,8 @@ def ts_file(ops, aggs, srfs, wins)
       kind: string;
       arity: number;
       argFamilies: readonly string[];
+      /** The one type tuple the row is implemented at; absent = every member tuple. */
+      argTypes?: readonly string[];
       argResolution: string;
       result: string;
       null: string;

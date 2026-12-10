@@ -1294,78 +1294,18 @@ func expectInterval(v Value) Interval {
 }
 
 // intervalLerp(lo, hi, pct) = lo + (hi - lo)·pct, PG's orderedsetaggs.c interval interpolation
-// (spec/design/aggregates.md §13). intervalMul below replicates PG's exact field-cascade + rounding
+// (spec/design/aggregates.md §13). intervalScale (interval.go) is PG's interval_mul step for step,
 // so the result is byte-identical to PostgreSQL.
 func intervalLerp(lo, hi Interval, pct float64) (Interval, error) {
 	diff, err := hi.sub(lo)
 	if err != nil {
 		return Interval{}, err
 	}
-	scaled, err := intervalMul(diff, pct)
+	scaled, err := intervalScale(diff, pct, false)
 	if err != nil {
 		return Interval{}, err
 	}
 	return scaled.add(lo)
-}
-
-// intervalMul is interval * f64, byte-identical to PostgreSQL's interval_mul (timestamp.c): multiply
-// each field by the factor, then cascade the fractional month/day parts down to days/micros with
-// PG's TSROUND (round to microsecond precision) and the 30 days/month, 86400 s/day conversions. The
-// operand is finite (no infinite intervals here) and the factor is a finite fraction in [0,1].
-func intervalMul(span Interval, factor float64) (Interval, error) {
-	const (
-		daysPerMonthF = 30.0
-		secsPerDayF   = 86400.0
-		usecsPerSecF  = 1_000_000.0
-	)
-	// TSROUND: round to microsecond precision (PG TS_PREC_INV = 1e6). PG rint = ties-to-EVEN.
-	tsround := func(j float64) float64 { return math.RoundToEven(j*usecsPerSecF) / usecsPerSecF }
-	oor := func() error { return newError(DatetimeFieldOverflow, "interval out of range") }
-	// FLOAT8_FITS_IN_INT32/64: x in [INT_MIN, -INT_MIN) — matches Rust's fits_i32/fits_i64.
-	fitsI32 := func(x float64) bool { return x >= float64(math.MinInt32) && x < -float64(math.MinInt32) }
-	fitsI64 := func(x float64) bool { return x >= float64(math.MinInt64) && x < -float64(math.MinInt64) }
-
-	origMonth := span.Months
-	origDay := span.Days
-
-	resultDouble := float64(span.Months) * factor
-	if math.IsNaN(resultDouble) || !fitsI32(resultDouble) {
-		return Interval{}, oor()
-	}
-	resultMonth := int32(resultDouble)
-
-	resultDouble = float64(span.Days) * factor
-	if math.IsNaN(resultDouble) || !fitsI32(resultDouble) {
-		return Interval{}, oor()
-	}
-	resultDay := int32(resultDouble)
-
-	// Cascade fractional months → days, fractional days → micros (PG's exact sequence).
-	monthRemainderDays := tsround((float64(origMonth)*factor - float64(resultMonth)) * daysPerMonthF)
-	secRemainder := tsround(
-		(float64(origDay)*factor - float64(resultDay) + monthRemainderDays -
-			float64(int64(monthRemainderDays))) * secsPerDayF,
-	)
-	// Might exceed a day from rounding / cascade — push whole days up.
-	if math.Abs(secRemainder) >= secsPerDayF {
-		add := int32(secRemainder / secsPerDayF)
-		nd, ok := addI32(resultDay, add)
-		if !ok {
-			return Interval{}, oor()
-		}
-		resultDay = nd
-		secRemainder -= float64(int64(secRemainder/secsPerDayF)) * secsPerDayF
-	}
-	nd, ok := addI32(resultDay, int32(monthRemainderDays))
-	if !ok {
-		return Interval{}, oor()
-	}
-	resultDay = nd
-	resultDouble = math.RoundToEven(float64(span.Micros)*factor + secRemainder*usecsPerSecF)
-	if math.IsNaN(resultDouble) || !fitsI64(resultDouble) {
-		return Interval{}, oor()
-	}
-	return Interval{Months: resultMonth, Days: resultDay, Micros: int64(resultDouble)}, nil
 }
 
 // fractionToF64 converts an evaluated percentile fraction (the direct argument, evaluated per

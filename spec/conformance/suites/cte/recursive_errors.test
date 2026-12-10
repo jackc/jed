@@ -47,8 +47,8 @@ WITH RECURSIVE c(n) AS (SELECT id FROM t UNION ALL SELECT (n + 1)::i64 FROM c WH
 # A bare numeric literal in the recursive term is typed as in a UNION arm (recursive-cte.md §2): an
 # integer literal is i32 when its value fits (types.md §6, as PostgreSQL's int4), and the column's
 # type must still equal the anchor's. An i32, i64 or decimal anchor takes it; an i16 anchor is 42804,
-# as in PostgreSQL. An f64 anchor is 42804 too: jed has no implicit integer → float common type (the
-# float island, float.md §6), where PostgreSQL unifies int4 into float8 (ledgered).
+# as in PostgreSQL. An f64 anchor takes it too: the integer's implicit cast to f64 makes the common
+# type f64 (float.md §6), as PostgreSQL unifies int4 into float8.
 query II nosort
 WITH RECURSIVE c(x, n) AS (SELECT 1::i64, 1 UNION ALL SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
 ----
@@ -79,8 +79,15 @@ WITH RECURSIVE c(x, n) AS (SELECT 1::i32, 1 UNION ALL SELECT 2, n + 1 FROM c WHE
 2
 3
 
-statement error 42804
+query RI rowsort
 WITH RECURSIVE c(x, n) AS (SELECT 1.5::f64, 1 UNION ALL SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
+----
+1.5
+1
+2
+2
+2
+3
 
 statement error 42804
 WITH RECURSIVE c(x, n) AS (SELECT 1::i16, 1 UNION ALL SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c

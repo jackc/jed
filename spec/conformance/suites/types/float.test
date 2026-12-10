@@ -6,8 +6,8 @@
 # value), the trapping +-*/ kernel, casts (float->decimal yields an exact `D` value), and the
 # order-independent canonical-fold SUM/AVG. The two widths form a promotion tower (f32 widens
 # to f64, lossless). float IS keyable (the float-order-preserving key, §2.8 — the full PK/index/
-# UNIQUE/FK surface is in types/float_key.test). float vs int/decimal is 42804 (strict — an explicit
-# cast is required). Format: ../../../design/conformance.md.
+# UNIQUE/FK surface is in types/float_key.test). An int/decimal meets a float through its implicit
+# cast to f64 (float_implicit_cast.test). Format: ../../../design/conformance.md.
 # requires: ddl.create_table, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.order_by, query.aggregates, cast.explicit, types.i32, types.i64, types.decimal, types.f32, types.f64
 
 # --- storage: both widths, NULL, and the special values (NaN / ±Infinity / -0) round-trip ---
@@ -119,9 +119,10 @@ SELECT CAST(f64 '0.5' AS numeric(10,2))
 statement error 22003
 SELECT CAST(f64 'NaN' AS i32)
 
-# --- strict family: a float column vs an int column is a type error (no implicit coercion) ---
-statement error 42883
+# --- a float column vs an int column: the integer is cast to f64 (float.md §6) ---
+query I rowsort
 SELECT id FROM t WHERE id = d
+----
 
 # --- aggregates: streaming scan-order SUM/AVG (fold order ledgered non-deterministic —
 # float.md §7 / determinism_exceptions.toml `float-sum-order`; the `R` tag tolerates it),

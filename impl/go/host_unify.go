@@ -253,10 +253,12 @@ func builtinArrayConvert(node *rExpr, from, to resolvedType) *rExpr {
 }
 
 // unifyWidens reports whether a value of type from changes on its conversion to the common type to:
-// an integer to decimal, an f32 to f64, or bpchar and text either way (grammar.md §25, bpchar.md §5).
+// an integer to decimal, an f32 to f64, an integer or decimal to a float (float.md §6), or bpchar and
+// text either way (grammar.md §25, bpchar.md §5).
 func unifyWidens(from, to resolvedType) bool {
 	return (from.kind == rtInt && to.kind == rtDecimal) ||
 		(from.kind == rtFloat32 && to.kind == rtFloat64) ||
+		(isIntOrDecimalKind(from.kind) && isFloatKind(to.kind)) ||
 		(from.kind == rtText && to.kind == rtBpchar) ||
 		(from.kind == rtBpchar && to.kind == rtText)
 }

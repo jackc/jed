@@ -2104,13 +2104,14 @@ fn coercion_widens_f32_to_a_host_f64_parameter() {
 }
 
 #[test]
-fn coercion_admits_only_a_constant_into_a_host_float() {
+fn coercion_admits_an_integer_value_into_a_host_float() {
+    // A constant adapts; an integer value takes its implicit cast to f64 (float.md §6).
     let mut db = coercion_db(vec![probe("g", vec![ScalarType::Float64], "f64")]);
     assert_eq!(one(&mut db, "SELECT g(2)"), text("f64:f64"));
     assert_eq!(one(&mut db, "SELECT g(2.5)"), text("f64:f64"));
     assert_eq!(
-        err_code(db.query_outcome("SELECT g(i) FROM c WHERE id = 1", &[])),
-        "42883"
+        one(&mut db, "SELECT g(i) FROM c WHERE id = 1"),
+        text("f64:f64")
     );
 }
 

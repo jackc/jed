@@ -526,7 +526,18 @@ impl ReservedTier {
                 continue;
             }
             let mut tuples: Vec<(ScalarType, Option<ScalarType>)> = Vec::new();
-            if o.arity == 1 {
+            if o.arg_types.len() == 2 {
+                // A row narrowed to one type tuple (catalog.toml arg_types: interval * f64).
+                let named = |n: &str| {
+                    ScalarType::from_name(n).unwrap_or_else(|| {
+                        panic!(
+                            "BUG: catalog operator {} names an unknown arg_types type",
+                            o.name
+                        )
+                    })
+                };
+                tuples.push((named(o.arg_types[0]), Some(named(o.arg_types[1]))));
+            } else if o.arity == 1 {
                 tuples.extend(members(o.arg_families[0]).into_iter().map(|a| (a, None)));
             } else {
                 for a in members(o.arg_families[0]) {
@@ -1460,7 +1471,7 @@ mod tests {
                 rt(S::Interval),
                 Some(null.clone()),
                 Some(S::Interval),
-                "interval_mul_integer",
+                "interval_mul",
             ),
             (
                 "sub",

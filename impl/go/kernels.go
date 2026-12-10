@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
-	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -1177,7 +1176,8 @@ func requireNumericOperand(t resolvedType) error {
 }
 
 // intervalScaleResult gives the result type of an interval ×÷ number (spec/design/interval.md §5):
-// interval * number, number * interval (commute), interval / number → interval. isScale is false
+// PostgreSQL's single interval * float8, float8 * interval and interval / float8, which an integer
+// or decimal factor reaches by its implicit cast to f64 (and an f32 by widening). isScale is false
 // when no interval is involved (or the op is not * / /). number / interval and interval × interval
 // return false and fall to the ±-only temporal rule (which rejects them).
 func intervalScaleResult(op binaryOp, lt, rt rtKind) (st scalarType, isScale bool) {
@@ -1185,7 +1185,7 @@ func intervalScaleResult(op binaryOp, lt, rt rtKind) (st scalarType, isScale boo
 	if !lIv && !rIv {
 		return 0, false
 	}
-	numeric := func(k rtKind) bool { return k == rtInt || k == rtDecimal || k == rtNull }
+	numeric := func(k rtKind) bool { return k == rtInt || k == rtDecimal || isFloatKind(k) || k == rtNull }
 	switch op {
 	case opMul:
 		if (lIv && numeric(rt)) || (rIv && numeric(lt)) {
@@ -1197,14 +1197,6 @@ func intervalScaleResult(op binaryOp, lt, rt rtKind) (st scalarType, isScale boo
 		}
 	}
 	return 0, false
-}
-
-// factorToFraction returns a numeric factor value as an exact fraction (num, den) with den > 0.
-func factorToFraction(v Value) (*big.Int, *big.Int, error) {
-	if v.kind == ValInt {
-		return big.NewInt(v.num), big.NewInt(1), nil
-	}
-	return parseFactorDecimal(v.decimal().String())
 }
 
 // zonelessIntervalShift reports whether a timestamptz ± interval pair (either order) never consults
@@ -1473,10 +1465,13 @@ func classifyComparable(lt, rt resolvedType) error {
 	if dateL != dateR && lt.kind != rtNull && rt.kind != rtNull {
 		return typeError("cannot compare a date value with a value of a different type")
 	}
-	// float compares only with float (either width promotes — §2) or NULL; float vs any other
-	// family (incl. integer/decimal) is a 42804 — float is a strict island requiring an explicit
-	// cast (spec/design/float.md §3/§6, a documented PG divergence).
+	// float compares with float (either width promotes — §2), with an integer or decimal (its
+	// implicit cast to f64 — spec/design/float.md §6; a resolved operator casts first, a row or
+	// record field compares by value), or NULL; float vs any other family is a 42804.
 	flL, flR := isFloatKind(lt.kind), isFloatKind(rt.kind)
+	if (flL && isIntOrDecimalKind(rt.kind)) || (isIntOrDecimalKind(lt.kind) && flR) {
+		return nil
+	}
 	if flL != flR && lt.kind != rtNull && rt.kind != rtNull {
 		return typeError("cannot compare a float value with a value of a different type")
 	}

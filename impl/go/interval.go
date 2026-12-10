@@ -2,6 +2,7 @@ package jed
 
 import (
 	"fmt"
+	"math"
 	"math/big"
 	"strings"
 )
@@ -13,16 +14,13 @@ import (
 // interval_in (its unit syntax, the SQL-standard forms, ISO 8601); rendering is PG
 // `IntervalStyle = postgres`. A §8 determinism hotspot: the
 // fractional-unit cascade, the half-away µs rounding, and the render format must be byte-identical
-// across the Rust/Go/TS cores. The cascade and span use math/big (Go has no int128), so the exact
-// integer math matches Rust's i128 and TS's BigInt within the digit caps below.
+// across the Rust/Go/TS cores. The span uses math/big (Go has no int128), so the exact integer
+// math matches Rust's i128 and TS's BigInt; × / f64 scaling is PostgreSQL's IEEE double sequence.
 
 const (
-	microsPerDay    = int64(86_400) * microsPerSec // canonical "1 day = 24 h" span weight
-	daysPerMonth    = int64(30)                    // canonical "1 month = 30 days"
-	monthsPerYear   = int64(12)
-	maxIntDigits    = 18               // an interval × / number factor's digit bounds (spec/design/interval.md §6)
-	maxFracDigits   = 18               // significant fractional digits (trailing zeros stripped first)
-	microDaysPerDay = int64(1_000_000) // TSROUND's 1e-6 quantum, applied to the fractional-month days
+	microsPerDay  = int64(86_400) * microsPerSec // canonical "1 day = 24 h" span weight
+	daysPerMonth  = int64(30)                    // canonical "1 month = 30 days"
+	monthsPerYear = int64(12)
 )
 
 // Interval is the Go form of a SQL interval value. As in PostgreSQL, it keeps months, days and
@@ -135,111 +133,78 @@ func (iv Interval) neg() (Interval, error) {
 	return Interval{Months: -iv.Months, Days: -iv.Days, Micros: -iv.Micros}, nil
 }
 
-// ParseFactorDecimal parses a canonical decimal string `[-]int[.frac]` into an exact fraction
-// (num, den) with den = 10^len(frac) (value = num/den). Trailing fractional zeros are stripped
-// first (`1.0000000000` is the factor `1`, as it is for PostgreSQL's double), then the digit counts
-// are capped (spec/design/interval.md §6 — the bound that keeps the Rust i128 cascade exact) so all
-// cores trap at the same factor size; over-long → 22008.
-func parseFactorDecimal(s string) (*big.Int, *big.Int, error) {
-	neg := strings.HasPrefix(s, "-")
-	body := strings.TrimPrefix(s, "-")
-	intPart, fracPart := body, ""
-	if i := strings.IndexByte(body, '.'); i >= 0 {
-		intPart, fracPart = body[:i], body[i+1:]
+// IntervalScale is interval * f64 (div false) or interval / f64 (div true), PostgreSQL's
+// interval_mul / interval_div (timestamp.c) step for step in IEEE double (spec/design/interval.md
+// §5): each of months and days is scaled and truncated toward zero (C's `(int32)`), the fractional
+// months cascade into days and the fractional days into the time with PG's two TSROUND
+// quantizations (to 1e-6, ties to even — C rint), a seconds remainder of 24 h or more moves its
+// whole days up, and the time is rint(time × factor + remainder). Every operation is one correctly
+// rounded IEEE operation in PG's order, so the cores agree byte for byte and equal PostgreSQL. A
+// zero divisor traps 22012; a NaN factor, an infinite multiplier (PG's infinite interval, which jed
+// does not have) and any field beyond i32/i64 trap 22008, as does a result equal to PG's -infinity
+// sentinel. Dividing by an infinity is the regular code, a zero interval.
+func intervalScale(span Interval, factor float64, div bool) (Interval, error) {
+	const (
+		daysPerMonthF = 30.0
+		secsPerDayF   = 86400.0
+		usecsPerSecF  = 1_000_000.0
+	)
+	oor := func() error { return intervalFieldOverflow("interval out of range") }
+	if div && factor == 0 {
+		return Interval{}, newError(DivisionByZero, "division by zero")
 	}
-	fracPart = strings.TrimRight(fracPart, "0")
-	if len(intPart) > maxIntDigits || len(fracPart) > maxFracDigits {
-		return nil, nil, intervalFieldOverflow("interval factor has too many digits")
+	if math.IsNaN(factor) || (!div && math.IsInf(factor, 0)) {
+		return Interval{}, oor()
 	}
-	num, ok := new(big.Int).SetString(intPart+fracPart, 10)
-	if !ok {
-		return nil, nil, intervalFieldOverflow("interval factor out of range")
-	}
-	if neg {
-		num.Neg(num)
-	}
-	den := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(len(fracPart))), nil)
-	return num, den, nil
-}
-
-// MulByFraction is the ×÷ cascade (spec/design/interval.md §5): scale each field by fnum/fden
-// (fden > 0), truncating the whole months/days like PostgreSQL's `(int32)` casts and cascading the
-// fractional part months→days→micros exactly as PG's interval_mul / interval_div do — including the
-// two TSROUND quantizations (the fractional-month days to 1e-6 day, the seconds remainder to 1 µs,
-// both rounded half to even like C rint) and the move of whole days out of a seconds remainder of
-// 24 h or more. The arithmetic is EXACT rational math over big.Int (PG's is double), so the cores
-// agree byte-for-byte and differ from PG only where its double lands on the other side of a
-// quantum boundary. A field beyond i32/i64 traps 22008.
-func mulByFraction(iv Interval, fnum, fden *big.Int) (Interval, error) {
-	g := new(big.Int).GCD(nil, nil, new(big.Int).Abs(fnum), new(big.Int).Abs(fden))
-	if g.Sign() == 0 {
-		g = big.NewInt(1)
-	}
-	fn := new(big.Int).Quo(fnum, g)
-	fd := new(big.Int).Quo(fden, g)
-	m := big.NewInt(int64(iv.Months))
-	d := big.NewInt(int64(iv.Days))
-	u := big.NewInt(iv.Micros)
-	of := func() error { return intervalFieldOverflow("interval out of range") }
-
-	// result.month = trunc(m × factor); the fractional months cascade to days.
-	mTotal := new(big.Int).Mul(m, fn)
-	rMonth := new(big.Int).Quo(mTotal, fd)
-	fracMonth := new(big.Int).Sub(mTotal, new(big.Int).Mul(rMonth, fd)) // over fd
-	// month_remainder_days = TSROUND(fracMonth/fd × 30): quantized to micro-days, half to even.
-	mrdQ := roundHalfEvenDivBig(new(big.Int).Mul(fracMonth, big.NewInt(daysPerMonth*microDaysPerDay)), fd)
-	mrdWhole := new(big.Int).Quo(mrdQ, big.NewInt(microDaysPerDay))
-	mrdFrac := new(big.Int).Sub(mrdQ, new(big.Int).Mul(mrdWhole, big.NewInt(microDaysPerDay))) // micro-days
-
-	// result.day = trunc(d × factor); its fraction (over fd) joins the month remainder's fraction.
-	dTotal := new(big.Int).Mul(d, fn)
-	rDay := new(big.Int).Quo(dTotal, fd)
-	dayFrac := new(big.Int).Sub(dTotal, new(big.Int).Mul(rDay, fd)) // over fd
-	// sec_remainder = TSROUND((dayFrac/fd + mrdFrac/1e6) × 86 400): quantized to µs, half to even.
-	secNum := new(big.Int).Mul(dayFrac, big.NewInt(microsPerDay))
-	secNum.Add(secNum, new(big.Int).Mul(new(big.Int).Mul(mrdFrac, big.NewInt(secsPerDay)), fd))
-	secRem := roundHalfEvenDivBig(secNum, fd) // µs
-	// A remainder of 24 h or more (rounding, or the month cascade on top of the day fraction) moves
-	// its whole days up into the days field.
-	if new(big.Int).Abs(secRem).Cmp(big.NewInt(microsPerDay)) >= 0 {
-		whole := new(big.Int).Quo(secRem, big.NewInt(microsPerDay))
-		rDay.Add(rDay, whole)
-		secRem.Sub(secRem, new(big.Int).Mul(whole, big.NewInt(microsPerDay)))
-	}
-	rDay.Add(rDay, mrdWhole)
-
-	// result.time = rint(u × factor + sec_remainder).
-	timeNum := new(big.Int).Mul(u, fn)
-	timeNum.Add(timeNum, new(big.Int).Mul(secRem, fd))
-	rTime := roundHalfEvenDivBig(timeNum, fd)
-
-	if !rMonth.IsInt64() || !rDay.IsInt64() || !rTime.IsInt64() {
-		return Interval{}, of()
-	}
-	mi, di, ti := rMonth.Int64(), rDay.Int64(), rTime.Int64()
-	if mi < -2147483648 || mi > 2147483647 || di < -2147483648 || di > 2147483647 {
-		return Interval{}, of()
-	}
-	return Interval{Months: int32(mi), Days: int32(di), Micros: ti}, nil
-}
-
-// roundHalfEvenDivBig rounds num/den (den > 0) to the nearest integer, ties to even — C `rint`
-// under the default rounding mode, which PostgreSQL's interval_mul/interval_div and TSROUND use.
-func roundHalfEvenDivBig(num, den *big.Int) *big.Int {
-	q := new(big.Int)
-	r := new(big.Int)
-	q.QuoRem(num, den, r) // q truncated toward zero, r has the sign of num
-	twice := new(big.Int).Abs(r)
-	twice.Lsh(twice, 1) // 2*|r|
-	c := twice.Cmp(den)
-	if c > 0 || (c == 0 && q.Bit(0) == 1) {
-		if num.Sign() >= 0 {
-			q.Add(q, big.NewInt(1))
-		} else {
-			q.Sub(q, big.NewInt(1))
+	scale := func(x float64) float64 {
+		if div {
+			return x / factor
 		}
+		return x * factor
 	}
-	return q
+	// TSROUND: rint(j × 1e6) / 1e6, ties to even.
+	tsround := func(j float64) float64 { return math.RoundToEven(j*usecsPerSecF) / usecsPerSecF }
+	// FLOAT8_FITS_IN_INT32 / INT64: x in [MIN, -MIN).
+	fitsI32 := func(x float64) bool { return x >= float64(math.MinInt32) && x < -float64(math.MinInt32) }
+	fitsI64 := func(x float64) bool { return x >= float64(math.MinInt64) && x < -float64(math.MinInt64) }
+
+	resultDouble := scale(float64(span.Months))
+	if math.IsNaN(resultDouble) || !fitsI32(resultDouble) {
+		return Interval{}, oor()
+	}
+	resultMonth := int32(resultDouble)
+	resultDouble = scale(float64(span.Days))
+	if math.IsNaN(resultDouble) || !fitsI32(resultDouble) {
+		return Interval{}, oor()
+	}
+	resultDay := int32(resultDouble)
+
+	monthRemainderDays := tsround((scale(float64(span.Months)) - float64(resultMonth)) * daysPerMonthF)
+	secRemainder := tsround((scale(float64(span.Days)) - float64(resultDay) +
+		monthRemainderDays - float64(int32(monthRemainderDays))) * secsPerDayF)
+	if math.Abs(secRemainder) >= secsPerDayF {
+		whole := int32(secRemainder / secsPerDayF)
+		nd, ok := addI32(resultDay, whole)
+		if !ok {
+			return Interval{}, oor()
+		}
+		resultDay = nd
+		secRemainder -= float64(whole * int32(secsPerDayF))
+	}
+	nd, ok := addI32(resultDay, int32(monthRemainderDays))
+	if !ok {
+		return Interval{}, oor()
+	}
+	resultDay = nd
+	resultDouble = math.RoundToEven(scale(float64(span.Micros)) + secRemainder*usecsPerSecF)
+	if math.IsNaN(resultDouble) || !fitsI64(resultDouble) {
+		return Interval{}, oor()
+	}
+	r := Interval{Months: resultMonth, Days: resultDay, Micros: int64(resultDouble)}
+	if r.Months == math.MinInt32 && r.Days == math.MinInt32 && r.Micros == math.MinInt64 {
+		return Interval{}, oor()
+	}
+	return r, nil
 }
 
 // TsShift computes ts + iv (or ts - iv with subtract) for a ZONELESS operand — timestamp, or a date

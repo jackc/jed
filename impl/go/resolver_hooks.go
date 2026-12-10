@@ -415,8 +415,9 @@ func hookGcdLcm(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rE
 
 // hookWidthBucket types both width_bucket forms: `width_bucket(op, low, high, count)`, whose three
 // value operands reconcile across the integer / decimal families PostgreSQL's implicit casts span
-// (all-integer or mixed integer / decimal → numeric; all-float → float, a numeric literal adapting
-// to a float operand) with an integer count and an i32 result; and `width_bucket(operand,
+// (all-integer or mixed integer / decimal → numeric; any float → float, a numeric literal adapting
+// to the float and an integer or decimal value taking its implicit cast) with an integer count and
+// an i32 result; and `width_bucket(operand,
 // thresholds)`, the array-threshold form (array-functions.md §14). Any other arity is declined.
 func hookWidthBucket(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	switch len(fc.Args) {
@@ -451,8 +452,14 @@ func hookWidthBucket(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 			if isFloatKind(tys[i].kind) || tys[i].kind == rtNull {
 				continue
 			}
-			_, target, ok := cheapestCoercion(argSourceOf(fc.Args[i], tys[i]), func(to scalarType) bool { return to.IsFloat() })
+			src := argSourceOf(fc.Args[i], tys[i])
+			_, target, ok := cheapestCoercion(src, func(to scalarType) bool { return to.IsFloat() })
 			if !ok {
+				continue
+			}
+			if src.kind == argTyped {
+				// An integer or decimal value takes its implicit cast (float.md §6).
+				rargs[i], tys[i] = castToFloat(rargs[i], tys[i], target), resolvedTypeOf(target)
 				continue
 			}
 			r, t, err := resolve(s, *fc.Args[i], &target, ag, params)

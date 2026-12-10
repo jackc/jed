@@ -70,9 +70,8 @@ pub(crate) fn store_value(
                     typmod,
                 )?))
             } else if col_ty.is_float() {
-                // An integer adapts to a float column or parameter (spec/design/float.md §4); an
-                // INSERT ... SELECT integer value is gated out upstream (42804), so this adapts a
-                // literal or a bound host value.
+                // An integer stores into a float column or parameter by its implicit cast
+                // (spec/design/float.md §6): the nearest binary32 / binary64.
                 Ok(int_to_float(n, col_ty))
             } else {
                 Err(type_error(format!(
@@ -85,8 +84,9 @@ pub(crate) fn store_value(
             if col_ty.is_decimal() {
                 Ok(Value::Decimal(coerce_decimal(d, typmod)?))
             } else if col_ty.is_float() {
-                // A decimal adapts to a float column or parameter at its width, ties-to-even; a
-                // magnitude beyond the width traps 22003 (float.md §4). Same rule as the integer arm.
+                // A decimal stores into a float column or parameter by its implicit cast (at the
+                // width, ties-to-even — float.md §6); a value beyond the width's range, or a non-zero
+                // one that rounds to zero, traps 22003.
                 decimal_to_float(&d, col_ty)
             } else {
                 Err(type_error(format!(

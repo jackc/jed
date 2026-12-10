@@ -64,10 +64,10 @@
 #      rows are casts.toml's implicit casts, each of which declares a positive integer
 #      `coercion_cost` (no other cast does); its literal rows are compare.toml's [[arg_coercion]]
 #      rows, whose `from` is a literal source (integer_literal | decimal_literal) and whose `to` is a
-#      role type (23). Each (from, to) once, costs positive; a value row never enters the float
-#      family from outside it (only a literal does — the float island). The bands hold: every row
-#      staying in its source's family is cheaper than every row leaving it, and every row entering
-#      the float family from outside costs more than every other row.
+#      role type (23). Each (from, to) once, costs positive. The bands hold: every row staying in
+#      its source's family is cheaper than every row leaving it, and every row entering the float
+#      family from outside costs more than every other row (an integer argument prefers decimal to
+#      float, arg-coercion.md §6.3).
 #  19. OPTIONAL commutator (builtin-registration.md §3.3 item 6): a symbol, only on a binary
 #      operator with a symbol. A row with arg_families [L, R] has a commutator row: one with that
 #      symbol and arg_families [R, L]. SYMBOL-level: overloads sharing a symbol agree.
@@ -639,11 +639,6 @@ def check_arg_coercion(compare, scalars, casts)
     fail!("#{id}: cost must be a positive integer") unless r["cost"].is_a?(Integer) && r["cost"].positive?
     fail!("#{id}: duplicate") unless seen.add?([r["from"], r["to"]])
     fail!("#{id}: a row into its own type") if r["from"] == r["to"]
-    next if LITERAL_SOURCES.key?(r["from"])
-
-    if family_of[r["to"]] == "float" && family_of[r["from"]] != "float"
-      fail!("#{id}: only a literal enters the float family (float.md §6)")
-    end
   end
   source_family = ->(r) { LITERAL_SOURCES[r["from"]] || family_of[r["from"]] }
   staying, leaving = rows.partition { |r| source_family.(r) == family_of[r["to"]] }
@@ -1453,7 +1448,14 @@ def check_row_kernels(operators, windows, aggregates, scalars, kernels, hooks, r
 
       fail!("catalog.toml: #{what} #{sig}: family #{f} has no member types to implement") if family_members(scalar_by_id).fetch(f, []).empty?
     end
-    builtin_tuples({ "families" => o["arg_families"] }, scalar_by_id).each do |args|
+    # A row narrowed to exact argument types (arg_types: PostgreSQL has interval * float8 only, not
+    # one per float type) is implemented at those types alone.
+    if (types = o["arg_types"])
+      ok = types.length == o["arg_families"].length &&
+           types.zip(o["arg_families"]).all? { |t, f| scalar_by_id.dig(t, "family") == f }
+      fail!("catalog.toml: #{what} #{sig}: arg_types #{types.inspect} are not members of its families") unless ok
+    end
+    (types ? [types] : builtin_tuples({ "families" => o["arg_families"] }, scalar_by_id)).each do |args|
       ks = covered[[o.object_id, args]]
       fail!("catalog.toml: #{what} #{sig} has no kernel at (#{args.join(', ')}) (kernels.toml builtin)") if ks.empty?
       fail!("catalog.toml: #{what} #{sig} has more than one kernel at (#{args.join(', ')}): #{ks.join(', ')}") if ks.length > 1

@@ -39,7 +39,8 @@ pub(crate) enum ResolvedType {
     Time,
     /// The float family, carrying its width (spec/design/float.md §2). The two widths form a
     /// promotion tower: `f32 → f64` is the one implicit float cast; mixed-width arithmetic
-    /// and comparison promote to `f64` first. A strict island — no implicit int/decimal ↔ float.
+    /// and comparison promote to `f64` first. An integer or decimal reaches a float by its
+    /// implicit cast (float.md §6); nothing casts implicitly from a float.
     Float(ScalarType),
     Null,
     /// A composite (row) type (spec/design/composite.md §5). `name` is `Some` for a named catalog
@@ -205,8 +206,10 @@ impl ResolvedType {
             ResolvedType::Enum(_) => false,
             // A host value assigns only to its own type's column (or through a registered cast).
             ResolvedType::Host(_) => false,
-            ResolvedType::Int(_) => col_ty.is_integer() || col_ty.is_decimal(),
-            ResolvedType::Decimal => col_ty.is_decimal(),
+            // An integer or decimal also assigns to a float column through its implicit cast
+            // (float.md §6).
+            ResolvedType::Int(_) => col_ty.is_integer() || col_ty.is_decimal() || col_ty.is_float(),
+            ResolvedType::Decimal => col_ty.is_decimal() || col_ty.is_float(),
             ResolvedType::Bool => col_ty.is_bool(),
             // text and bpchar assign to each other (the implicit casts, bpchar.md §6).
             ResolvedType::Text | ResolvedType::Bpchar => col_ty.is_text_like(),
@@ -912,6 +915,18 @@ pub(crate) struct HostCallSigs {
     pub(crate) sigs: Vec<SigType>,
 }
 
+/// A membership subquery's conversion of each value its body produces (`RExpr::Subquery`'s
+/// `elem_cast`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ElemCast {
+    /// The host cast function converting each value to the left operand's type, the implicit cast
+    /// reconciling two host types (host-types.md §5.2, `reconcile_host_membership`).
+    Host(usize),
+    /// A float left operand beside an integer or decimal body column: each value by its implicit
+    /// cast to f64 (float.md §6, `float_membership_operands`), inside the node, charged nothing.
+    Float,
+}
+
 pub(crate) enum RExpr {
     Column(usize),
     ConstInt(i64),
@@ -1596,10 +1611,9 @@ pub(crate) enum RExpr {
         /// Nothing in the body leaves an effect a discarded lane attempt cannot take back (no
         /// volatile built-in, host function or precompiled regex): `ParamTypes::attempt_unsafe`.
         attempt_safe: bool,
-        /// For a membership (`In` / `Quantified`) subquery: the host cast function converting each
-        /// value the body produces to the left operand's type, the implicit cast reconciling two
-        /// host types (host-types.md §5.2, `reconcile_host_membership`); `None` for no conversion.
-        host_elem_cast: Option<usize>,
+        /// For a membership (`In` / `Quantified`) subquery: the conversion of each value the body
+        /// produces ([`ElemCast`]); `None` for no conversion.
+        elem_cast: Option<ElemCast>,
     },
     /// An **uncorrelated** subquery (spec/design/grammar.md §26) after the uncorrelated pass: its
     /// shared `slot` runs once, on first use, and every evaluation reads the slot's result. A scalar

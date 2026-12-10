@@ -3,7 +3,6 @@ package jed
 import (
 	"fmt"
 	"math"
-	"math/big"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -1950,28 +1949,14 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			return evalDateArith(e.op, a, b, e.result)
 		}
 		if e.result.IsInterval() && (e.op == opMul || e.op == opDiv) {
-			// interval ×÷ number → interval (the exact cascade; spec/design/interval.md §5).
-			// Mul commutes; Div is interval / number. A zero divisor traps 22012.
+			// interval * f64, f64 * interval, interval / f64 → interval (PostgreSQL's interval_mul /
+			// interval_div; spec/design/interval.md §5). The resolver cast the factor to f64. A zero
+			// divisor traps 22012.
 			iv, num := a, b
 			if a.kind != ValInterval {
 				iv, num = b, a
 			}
-			fnum, fden, ferr := factorToFraction(num)
-			if ferr != nil {
-				return Value{}, ferr
-			}
-			if e.op == opDiv {
-				if fnum.Sign() == 0 {
-					return Value{}, newError(DivisionByZero, "division by zero")
-				}
-				// interval / number = interval * (den/num); keep fden > 0.
-				if fnum.Sign() < 0 {
-					fnum, fden = new(big.Int).Neg(fden), new(big.Int).Neg(fnum)
-				} else {
-					fnum, fden = fden, fnum
-				}
-			}
-			r, rerr := mulByFraction(iv.interval(), fnum, fden)
+			r, rerr := intervalScale(iv.interval(), num.asF64(), e.op == opDiv)
 			if rerr != nil {
 				return Value{}, rerr
 			}

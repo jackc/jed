@@ -738,28 +738,22 @@ impl RExpr {
                     return eval_date_arith(*op, a, b, *result);
                 }
                 if result.is_interval() && matches!(op, ArithOp::Mul | ArithOp::Div) {
-                    // interval ×÷ number → interval (the exact cascade; spec/design/interval.md
-                    // §5). Mul commutes; Div is interval / number (the resolver guarantees the
-                    // interval is the left operand). A zero divisor traps 22012.
+                    // interval * f64, f64 * interval, interval / f64 → interval (PostgreSQL's
+                    // interval_mul / interval_div; spec/design/interval.md §5). The resolver cast
+                    // the factor to f64. A zero divisor traps 22012.
                     let (iv, num) = match (a, b) {
                         (Value::Interval(iv), n) | (n, Value::Interval(iv)) => (iv, n),
                         _ => unreachable!("resolver guarantees an interval ×÷ number pair"),
                     };
-                    let (fnum, fden) = factor_to_fraction(&num)?;
-                    let (fnum, fden) = if matches!(op, ArithOp::Mul) {
-                        (fnum, fden)
-                    } else if fnum == 0 {
-                        return Err(EngineError::new(
-                            SqlState::DivisionByZero,
-                            "division by zero",
-                        ));
-                    } else if fnum < 0 {
-                        (-fden, -fnum) // interval / number = interval * (den/num); keep fden > 0
-                    } else {
-                        (fden, fnum)
+                    let factor = match num {
+                        Value::Float64(f) => f,
+                        Value::Float32(f) => f as f64,
+                        _ => unreachable!("resolver casts the interval-scale factor to f64"),
                     };
-                    Ok(Value::Interval(crate::interval::mul_by_fraction(
-                        &iv, fnum, fden,
+                    Ok(Value::Interval(crate::interval::interval_scale(
+                        &iv,
+                        factor,
+                        matches!(op, ArithOp::Div),
                     )?))
                 } else if result.is_interval() {
                     // interval ± interval → interval; timestamp[tz] − timestamp[tz] → interval
@@ -3744,7 +3738,7 @@ impl RExpr {
                 lhs,
                 negated,
                 row_valued,
-                host_elem_cast,
+                elem_cast,
                 ..
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
@@ -3787,7 +3781,7 @@ impl RExpr {
                             .collect();
                         // The summed conversion cost is charged once every value converted; a
                         // conversion error is raised without it (host-types.md §5.2).
-                        match convert_membership_values(env.exec, *host_elem_cast, &mut list) {
+                        match convert_membership_values(env.exec, *elem_cast, &mut list) {
                             Ok(c) => m.charge(c),
                             Err(e) => {
                                 m.release_query(held);
@@ -3810,7 +3804,7 @@ impl RExpr {
                             .collect();
                         // The summed conversion cost is charged once every value converted; a
                         // conversion error is raised without it (host-types.md §5.2).
-                        match convert_membership_values(env.exec, *host_elem_cast, &mut elements) {
+                        match convert_membership_values(env.exec, *elem_cast, &mut elements) {
                             Ok(c) => m.charge(c),
                             Err(e) => {
                                 m.release_query(held);

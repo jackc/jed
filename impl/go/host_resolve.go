@@ -1181,6 +1181,19 @@ func applyHostStoreCasts(db *engine, casts []hostStoreCastAt, rows [][]Value, m 
 // what its kernel charges through its context, all of which is returned. A node with no conversion
 // returns 0.
 func convertMembershipValues(db *engine, e *rExpr, vals []Value) (int64, error) {
+	if e.elemFloat {
+		for i, v := range vals {
+			if v.kind == ValNull {
+				continue
+			}
+			out, err := evalCast(v, scalarFloat64, nil, nil)
+			if err != nil {
+				return 0, err
+			}
+			vals[i] = out
+		}
+		return 0, nil
+	}
 	if e.hostElemMode != hostElemCall {
 		return 0, nil
 	}

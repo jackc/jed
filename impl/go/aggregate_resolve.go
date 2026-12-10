@@ -1843,7 +1843,20 @@ func resolveAggArgs(s *scope, fc *funcCallExpr, sub *aggCtx, params *paramTypes)
 	if err := adoptAggUnknowns(s, fc, desc, args, tys, literals, sub, params); err != nil {
 		return nil, nil, nil, err
 	}
+	numericSlotsToFloat(desc, args, tys)
 	return args, tys, desc, nil
+}
+
+// numericSlotsToFloat casts each integer or decimal argument in a "numeric" pseudo-family slot (the
+// two-argument statistical aggregates, aggregates.md §23) to f64: PostgreSQL defines them over
+// (float8, float8) only, and an integer or decimal reaches them by its implicit cast (float.md §6),
+// a cast node evaluated and charged on each row the aggregate consumes.
+func numericSlotsToFloat(desc *aggregateDesc, args []*rExpr, tys []resolvedType) {
+	for i, fam := range desc.ArgFamilies {
+		if fam == "numeric" && i < len(tys) && isIntOrDecimalKind(tys[i].kind) {
+			args[i], tys[i] = castToFloat(args[i], tys[i], scalarFloat64), resolvedTypeOf(scalarFloat64)
+		}
+	}
 }
 
 // adoptAggUnknowns re-reads each unknown argument of a multi-argument aggregate call (an untyped
@@ -1892,6 +1905,7 @@ func convertedAggArgs(s *scope, fc *funcCallExpr, args []*rExpr, tys []resolvedT
 	if err := adoptAggUnknowns(s, fc, desc, cargs, ctys, literals, sub, params); err != nil {
 		return nil, nil, nil, err
 	}
+	numericSlotsToFloat(desc, cargs, ctys)
 	return cargs, ctys, desc, nil
 }
 

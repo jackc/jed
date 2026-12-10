@@ -1669,12 +1669,13 @@ func TestCoercionWidensF32ToAHostF64Parameter(t *testing.T) {
 	wantText(t, s, "SELECT g(r) FROM c WHERE id = 1", "f64:f64")
 }
 
-func TestCoercionAdmitsOnlyAConstantIntoAHostFloat(t *testing.T) {
+func TestCoercionAdmitsAnIntegerValueIntoAHostFloat(t *testing.T) {
 	t.Parallel()
+	// A constant adapts; an integer value takes its implicit cast to f64 (float.md §6).
 	s := coercionDB(t, coercionProbe("g", []string{"f64"}, "f64"))
 	wantText(t, s, "SELECT g(2)", "f64:f64")
 	wantText(t, s, "SELECT g(2.5)", "f64:f64")
-	wantErr(t, s, "SELECT g(i) FROM c WHERE id = 1", "42883")
+	wantText(t, s, "SELECT g(i) FROM c WHERE id = 1", "f64:f64")
 }
 
 func TestCoercionHostBeatsACostlierBuiltin(t *testing.T) {

@@ -373,7 +373,11 @@ pub(crate) fn convert_to_common(
 /// to a common type charge none); a NULL array stays NULL and a NULL element NULL, and the
 /// dimensions and bounds are kept. Integer widths and an anonymous record's integer fields change no
 /// value, so `node` is left unchanged. Returns whether `node` was wrapped.
-fn builtin_array_convert(node: &mut RExpr, from: &ResolvedType, to: &ResolvedType) -> bool {
+pub(crate) fn builtin_array_convert(
+    node: &mut RExpr,
+    from: &ResolvedType,
+    to: &ResolvedType,
+) -> bool {
     if !unify_widens(from, to) {
         return false;
     }
@@ -390,7 +394,8 @@ fn builtin_array_convert(node: &mut RExpr, from: &ResolvedType, to: &ResolvedTyp
 }
 
 /// Whether a value of type `from` changes on its conversion to the common type `to`: an integer to
-/// decimal, an f32 to f64, or bpchar and text either way (grammar.md §25, bpchar.md §5).
+/// decimal, an f32 to f64, an integer or decimal to a float (float.md §6), or bpchar and text either
+/// way (grammar.md §25, bpchar.md §5).
 pub(crate) fn unify_widens(from: &ResolvedType, to: &ResolvedType) -> bool {
     matches!(
         (from, to),
@@ -398,6 +403,10 @@ pub(crate) fn unify_widens(from: &ResolvedType, to: &ResolvedType) -> bool {
             | (
                 ResolvedType::Float(ScalarType::Float32),
                 ResolvedType::Float(ScalarType::Float64)
+            )
+            | (
+                ResolvedType::Int(_) | ResolvedType::Decimal,
+                ResolvedType::Float(_)
             )
             | (ResolvedType::Text, ResolvedType::Bpchar)
             | (ResolvedType::Bpchar, ResolvedType::Text)

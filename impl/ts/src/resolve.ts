@@ -107,6 +107,7 @@ import {
 import { lookupCast } from "./extension.ts";
 import {
   arrayElementPair,
+  builtinArrayConvert,
   castsHostToBuiltin,
   fixedMismatch,
   unifyHostInputs,
@@ -1228,8 +1229,12 @@ function arrayCtorNode(
   for (let i = 0; i < elemTypes.length; i++) {
     const t = elemTypes[i]!;
     const node = nodes[i]!;
-    if (common.kind === "float" && common.ty === "f64" && t.kind === "float" && t.ty === "f32") {
-      nodes[i] = widenFloatTo(node, t.ty, common.ty);
+    if (
+      common.kind === "float" &&
+      t.kind !== "null" &&
+      !(t.kind === "float" && t.ty === common.ty)
+    ) {
+      nodes[i] = castToFloat(node, t, common.ty);
       elemTypes[i] = common;
     } else if (common.kind === "decimal" && t.kind === "int" && node.kind === "constInt") {
       nodes[i] = { kind: "constDecimal", value: Decimal.fromBigInt(node.value) };
@@ -1557,10 +1562,14 @@ function resolveNullIfExpr(
   // takes its type from its sibling) and pass the `=` comparability gate. Different host types are
   // reconciled as `=` reconciles them (host-types.md §5.2); `a` cast to `b`'s type is then the
   // result, PostgreSQL's "the first argument of the implied = operator".
-  const p = reconcileHostComparison(
-    scope,
-    resolveOperatorOperands(scope, e.args[0]!, e.args[1]!, ag, params),
-    params,
+  // An integer or decimal beside a float is cast to f64 (the float8 `=`), so NULLIF(i32, f64) is an
+  // f64, as in PostgreSQL.
+  const p = floatOperands(
+    reconcileHostComparison(
+      scope,
+      resolveOperatorOperands(scope, e.args[0]!, e.args[1]!, ag, params),
+      params,
+    ),
   );
   comparableOrNoOperator(p.lt, "=", p.rt);
   // A text pair derives the comparison collation like `=` does, so a conflict is 42P21 and an
@@ -2231,20 +2240,24 @@ function resolveInSubqueryExpr(
   } = rowValued
     ? { rl: r.node, lt: r.type, elem: bodyElem, elemFn: -1 }
     : reconcileHostMembership(scope, r.node, r.type, bodyElem, params);
-  comparableOrNoOperator(lt, "=", elem);
+  const fm = rowValued
+    ? { rl: lhs, lt, elem, elemFloat: false }
+    : floatMembershipOperands(lhs, lt, elem);
+  comparableOrNoOperator(fm.lt, "=", fm.elem);
   // = ignores the collation at eval (byte identity, collation.md §7), but a conflict between
   // the operand and the body column is still 42P22 (PostgreSQL's texteq demands one).
-  membershipCollation(scope, e.lhs, lt, elem, rowValued, plan);
-  const points = subqueryPoints(lt, elem, rowValued);
+  membershipCollation(scope, e.lhs, fm.lt, fm.elem, rowValued, plan);
+  const points = subqueryPoints(fm.lt, fm.elem, rowValued);
   const node: RExpr = {
     kind: "subquery",
     plan,
     attemptSafe,
     subKind: "in",
-    lhs,
+    lhs: fm.rl,
     negated: e.negated,
     rowValued,
     ...(points !== null ? { points } : {}),
+    ...(fm.elemFloat ? { elemFloat: true } : {}),
   };
   setMembershipElemCast(node, elemFn);
   return { node, type: { kind: "bool" } };
@@ -2276,22 +2289,26 @@ function resolveQuantifiedSubqueryExpr(
   } = rowValued
     ? { rl: r.node, lt: r.type, elem: bodyElem, elemFn: -1 }
     : reconcileHostMembership(scope, r.node, r.type, bodyElem, params);
+  const fm = rowValued
+    ? { rl: lhs, lt, elem, elemFloat: false }
+    : floatMembershipOperands(lhs, lt, elem);
   try {
-    classifyComparable(lt, elem);
+    classifyComparable(fm.lt, fm.elem);
   } catch {
     throw engineError(
       "undefined_function",
-      `operator does not exist: ${rtName(lt)} ${binaryOpSymbol(e.op)} ${rtName(elem)}`,
+      `operator does not exist: ${rtName(fm.lt)} ${binaryOpSymbol(e.op)} ${rtName(fm.elem)}`,
     );
   }
-  const collation = membershipCollation(scope, e.lhs, lt, elem, rowValued, plan);
-  const points = subqueryPoints(lt, elem, rowValued);
+  const collation = membershipCollation(scope, e.lhs, fm.lt, fm.elem, rowValued, plan);
+  const points = subqueryPoints(fm.lt, fm.elem, rowValued);
   const node: RExpr = {
     kind: "subquery",
     plan,
     attemptSafe,
     subKind: "quantified",
-    lhs,
+    lhs: fm.rl,
+    ...(fm.elemFloat ? { elemFloat: true } : {}),
     negated: false,
     rowValued,
     op: e.op,
@@ -2301,6 +2318,51 @@ function resolveQuantifiedSubqueryExpr(
   };
   setMembershipElemCast(node, elemFn);
   return { node, type: { kind: "bool" } };
+}
+
+// floatArrayOperands is floatOperands for `x op ANY/ALL (array)` (builtin-registration.md §8 item
+// 19): an integer or decimal x beside a float element is cast to f64; a float x beside an integer or
+// decimal element converts the array to f64[] (PostgreSQL's array coercion to the float8 operator's
+// right type), each element by the implicit cast, charged nothing as a unifying array cast.
+function floatArrayOperands(p: { rl: RExpr; lt: ResolvedType; ra: RExpr; at: ResolvedType }): {
+  rl: RExpr;
+  lt: ResolvedType;
+  ra: RExpr;
+  at: ResolvedType;
+} {
+  if (p.at.kind !== "array") return p;
+  const elem = p.at.elem;
+  const f64: ResolvedType = { kind: "float", ty: "f64" };
+  if (isIntOrDecimalKind(p.lt) && elem.kind === "float") {
+    return { rl: castToFloat(p.rl, p.lt, "f64"), lt: f64, ra: p.ra, at: p.at };
+  }
+  if (p.lt.kind === "float" && isIntOrDecimalKind(elem)) {
+    return {
+      rl: p.rl,
+      lt: p.lt,
+      ra: builtinArrayConvert(p.ra, elem, f64),
+      at: { kind: "array", elem: f64 },
+    };
+  }
+  return p;
+}
+
+// floatMembershipOperands is floatOperands for a membership subquery whose body column is elem: an
+// integer or decimal left operand beside a float column is cast to f64; beside an integer or decimal
+// column, a float left operand compares with each value the body produces converted to f64
+// (elemFloat, inside the node, charged nothing — as the f32 / f64 widening there).
+function floatMembershipOperands(
+  rl: RExpr,
+  lt: ResolvedType,
+  elem: ResolvedType,
+): { rl: RExpr; lt: ResolvedType; elem: ResolvedType; elemFloat: boolean } {
+  const f64: ResolvedType = { kind: "float", ty: "f64" };
+  if (isIntOrDecimalKind(lt) && elem.kind === "float") {
+    return { rl: castToFloat(rl, lt, "f64"), lt: f64, elem, elemFloat: false };
+  }
+  if (lt.kind === "float" && isIntOrDecimalKind(elem))
+    return { rl, lt, elem: f64, elemFloat: true };
+  return { rl, lt, elem, elemFloat: false };
 }
 
 // setMembershipElemCast records on a membership subquery node the host cast function (elemFn ≥ 0)
@@ -3392,10 +3454,12 @@ function resolveIsDistinctExpr(
   // comparable (both integer-ish or both text-ish; a mixed pair has no operator, 42883). The result
   // is always a definite boolean (functions.md §3). Different host types are reconciled by an
   // implicit cast, as for `=` (host-types.md §5.2).
-  const p0 = reconcileHostComparison(
-    scope,
-    resolveOperatorOperands(scope, e.lhs, e.rhs, ag, params),
-    params,
+  const p0 = floatOperands(
+    reconcileHostComparison(
+      scope,
+      resolveOperatorOperands(scope, e.lhs, e.rhs, ag, params),
+      params,
+    ),
   );
   comparableOrNoOperator(p0.lt, "=", p0.rt);
   // A mixed-width float pair is its own operator (float48eq), compared at f64 inside the node.
@@ -4674,12 +4738,19 @@ export function resolveBuiltinBinary(
           type: resolvedTypeOf(dresult),
         };
       }
-      // interval ×÷ number → interval (the exact cascade; spec/design/interval.md §5). Checked
-      // before the ±-only temporal rule below.
+      // interval * f64, f64 * interval, interval / f64 → interval (PostgreSQL's interval_mul /
+      // interval_div; spec/design/interval.md §5): an integer or decimal factor takes its implicit
+      // cast to f64, an f32 widens. Checked before the ±-only temporal rule below.
       const scaled = intervalScaleResult(op, p.lt.kind, p.rt.kind);
       if (scaled !== undefined) {
+        let rl: RExpr = p.rl;
+        let lt: ResolvedType = p.lt;
+        let rr: RExpr = p.rr;
+        let rt: ResolvedType = p.rt;
+        if (lt.kind === "interval") ({ node: rr, type: rt } = floatFactor(rr, rt));
+        else ({ node: rl, type: lt } = floatFactor(rl, lt));
         return {
-          node: arithNode(scope, op, p.rl, p.rr, p.lt, p.rt, scaled),
+          node: arithNode(scope, op, rl, rr, lt, rt, scaled),
           type: resolvedTypeOf(scaled),
         };
       }
@@ -4707,18 +4778,19 @@ export function resolveBuiltinBinary(
       }
       // Float arithmetic (float.md §5): one registration per float type pair (PostgreSQL's
       // float4pl, float48pl, float84pl, float8pl), f32 ⊕ f32 → f32 and any f64 operand → f64, a
-      // mixed pair computed at f64 with no cast node. Float is a STRICT island — float ⊕ int/decimal
-      // value has no operator (42883; only a literal enters it, as f64). A bare NULL operand assumes
-      // the other side's float type, so `f + NULL` types as that float.
-      if (p.lt.kind === "float" || p.rt.kind === "float") {
-        const l = operandOrSibling(p.lt, p.rt);
-        const r = operandOrSibling(p.rt, p.lt);
+      // mixed pair computed at f64 with no cast node. An integer or decimal operand beside a float
+      // is cast to f64 (floatOperands, the float8 operator as PostgreSQL picks it). A bare NULL
+      // operand assumes the other side's float type, so `f + NULL` types as that float.
+      const fp = floatOperands(p);
+      if (fp.lt.kind === "float" || fp.rt.kind === "float") {
+        const l = operandOrSibling(fp.lt, fp.rt);
+        const r = operandOrSibling(fp.rt, fp.lt);
         if (l.kind !== "float" || r.kind !== "float") {
-          throw noOperator(binaryOpSymbol(op), p.lt, p.rt);
+          throw noOperator(binaryOpSymbol(op), fp.lt, fp.rt);
         }
         const result = promoteFloat(l.ty, r.ty);
         const fty: ResolvedType = result === l.ty ? l : r;
-        return { node: arithNode(scope, op, p.rl, p.rr, l, r, result), type: fty };
+        return { node: arithNode(scope, op, fp.rl, fp.rr, l, r, result), type: fty };
       }
       if (!isNumericOperand(p.lt) || !isNumericOperand(p.rt)) {
         throw noOperator(binaryOpSymbol(op), p.lt, p.rt);
@@ -4766,10 +4838,12 @@ export function resolveBuiltinBinary(
         };
         p = { rl: l.node, lt: l.type, rr, rt: r.type };
       } else {
-        p = reconcileHostComparison(
-          scope,
-          resolveOperatorOperands(scope, lhs, rhs, ag, params),
-          params,
+        p = floatOperands(
+          reconcileHostComparison(
+            scope,
+            resolveOperatorOperands(scope, lhs, rhs, ag, params),
+            params,
+          ),
         );
       }
       comparableOrNoOperator(p.lt, binaryOpSymbol(op), p.rt);
@@ -6335,22 +6409,32 @@ export function resolveWidthBucketArray(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
-  const [ro, rt] = resolveScalarArrayOperands(scope, operand, thresholds, ag, params);
+  const [ro0, rt0] = resolveScalarArrayOperands(scope, operand, thresholds, ag, params);
   let elem: ResolvedType;
-  if (rt.type.kind === "array") {
-    elem = rt.type.elem;
-  } else if (rt.type.kind === "null") {
+  if (rt0.type.kind === "array") {
+    elem = rt0.type.elem;
+  } else if (rt0.type.kind === "null") {
     // A bare untyped NULL array takes its type from the operand (ELEM := the operand's type); with a
     // bare NULL operand too, ELEM is undeterminable.
-    if (ro.type.kind === "null") {
+    if (ro0.type.kind === "null") {
       throw engineError(
         "indeterminate_datatype",
         "could not determine the polymorphic type of width_bucket's arguments",
       );
     }
-    elem = ro.type;
+    elem = ro0.type;
   } else {
     throw noFuncOverload("width_bucket");
+  }
+  // An integer or decimal beside float thresholds (or the reverse) meets at f64, the common type
+  // (float.md §6).
+  let ro = ro0;
+  let rt = rt0;
+  if (rt.type.kind === "array") {
+    const fa = floatArrayOperands({ rl: ro.node, lt: ro.type, ra: rt.node, at: rt.type });
+    ro = { node: fa.rl, type: fa.lt };
+    rt = { node: fa.ra, type: fa.at };
+    elem = (fa.at as ResolvedType & { kind: "array" }).elem;
   }
   if (ro.type.kind === "array") throw noFuncOverload("width_bucket");
   try {
@@ -6412,9 +6496,10 @@ export function resolveQuantified(
     { rl: l0.node, lt: l0.type, ra: a0.node, at: a0.type },
     params,
   );
-  const rl = { node: rec.rl, type: rec.lt };
-  const ra = { node: rec.ra, type: rec.at };
-  const elem = (rec.at as ResolvedType & { kind: "array" }).elem;
+  const fa = floatArrayOperands(rec);
+  const rl = { node: fa.rl, type: fa.lt };
+  const ra = { node: fa.ra, type: fa.at };
+  const elem = (fa.at as ResolvedType & { kind: "array" }).elem;
   // `x` and the element type must be comparable; PG reports operator-not-found (42883) here, NOT the
   // bare 42804 a plain `int = text` raises — matching AF4's element-mismatch posture (§10.2).
   try {
@@ -6696,11 +6781,65 @@ export function minScaleOf(d: Decimal): number {
   return t;
 }
 
-// widenTo widens a float-typed node to the unified float width (an ordinary cast, whose cost stays
-// observable) — how CASE / COALESCE / GREATEST / LEAST widen a mixed-width float set to its unified
-// f64. A non-float node (a NULL arm) is returned unchanged.
+// widenTo casts a node to the unified float type (an ordinary cast, whose cost stays observable) —
+// how CASE / COALESCE / GREATEST / LEAST bring a float set to one type: an f32 widened to the
+// unified f64, an integer or decimal by its implicit cast (castToFloat). A NULL arm is returned
+// unchanged.
 function widenTo(node: RExpr, t: ResolvedType, to: ScalarType): RExpr {
-  return t.kind === "float" ? widenFloatTo(node, t.ty, to) : node;
+  return castToFloat(node, t, to);
+}
+
+// isIntOrDecimalKind reports an integer- or decimal-typed value: what an implicit cast brings to a
+// float (casts.toml).
+export function isIntOrDecimalKind(t: ResolvedType): boolean {
+  return t.kind === "int" || t.kind === "decimal";
+}
+
+// castToFloat wraps an integer- or decimal-typed node in its implicit cast to the float type to
+// (casts.toml; builtin-registration.md §8 item 19): the nearest binary64 / binary32, 22003 where a
+// decimal overflows or underflows it, as PostgreSQL's int → float and numeric → float casts. An
+// ordinary cast node, charged like one; a constant operand folds. An f32 node widens to f64; any
+// other node (an f64, a NULL) is returned unchanged.
+export function castToFloat(node: RExpr, t: ResolvedType, to: ScalarType): RExpr {
+  if (isIntOrDecimalKind(t)) {
+    return {
+      kind: "cast",
+      target: to,
+      typmod: null,
+      varcharLen: null,
+      temporal: null,
+      operand: node,
+    };
+  }
+  if (t.kind === "float" && to === "f64") return widenFloatTo(node, t.ty, to);
+  return node;
+}
+
+// floatFactor is an interval-scaling factor (interval.md §5) as the f64 PostgreSQL's float8
+// operators take: an integer, decimal or f32 node cast to f64, a NULL left as it is.
+function floatFactor(node: RExpr, t: ResolvedType): { node: RExpr; type: ResolvedType } {
+  if (t.kind === "null") return { node, type: t };
+  return { node: castToFloat(node, t, "f64"), type: { kind: "float", ty: "f64" } };
+}
+
+// floatOperands is PostgreSQL's operator choice for an integer or decimal operand beside a float
+// (builtin-registration.md §8 item 19): the float8 operator, the integer or decimal operand cast to
+// f64 — beside an f32 too, PostgreSQL's float84eq / float84pl, the cast reaching its preferred float8
+// — and the float operand as it is. Any other pair is returned unchanged.
+export function floatOperands(p: { rl: RExpr; lt: ResolvedType; rr: RExpr; rt: ResolvedType }): {
+  rl: RExpr;
+  lt: ResolvedType;
+  rr: RExpr;
+  rt: ResolvedType;
+} {
+  const f64: ResolvedType = { kind: "float", ty: "f64" };
+  if (p.lt.kind === "float" && isIntOrDecimalKind(p.rt)) {
+    return { rl: p.rl, lt: p.lt, rr: castToFloat(p.rr, p.rt, "f64"), rt: f64 };
+  }
+  if (isIntOrDecimalKind(p.lt) && p.rt.kind === "float") {
+    return { rl: castToFloat(p.rl, p.lt, "f64"), lt: f64, rr: p.rr, rt: p.rt };
+  }
+  return p;
 }
 
 // castToText converts a resolved operand of type t to text (casts.toml, types.md §5) — the explicit

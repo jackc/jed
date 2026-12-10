@@ -611,7 +611,8 @@ FK constraints resolve **after** the table-level `PRIMARY KEY`, the `UNIQUE` con
    cross-width equalities, and integer → `numeric` is an implicit cast. `decimal` → integer is
    `42804` in both (no cast, no operator). PostgreSQL also accepts integer/`numeric` → float (an
    implicit cast to `float8`) and the `date`/`timestamp`/`timestamptz` pairs (`datetime_ops`); jed
-   rejects them, since its matrix compares none of them (§6.7). Every admitted local type is
+   rejects them (§6.7): its matrix compares none of the datetime pairs, and an integer or `decimal`
+   meets a float only through a many-to-one cast, not an exact equality. Every admitted local type is
    key-encodable, like the referenced PK/unique column, so no separate `0A000` type gate is needed.
 
    The pairing is derived from the two column types, so nothing about it is persisted (§6.9). A
@@ -871,9 +872,11 @@ and compression work **does** accrue to the originating statement's cost and to 
   referencing a float (through an implicit cast to `float8` — a lossy comparison under which many
   `i64` values equal one `f64`) and the `date` / `timestamp` / `timestamptz` pairs (its
   `datetime_ops` family — the `timestamp`↔`timestamptz` equality depends on the session `TimeZone`,
-  so the same rows would satisfy the constraint under one setting and not another). jed's float,
-  `date`, `timestamp`, and `timestamptz` are strict comparison islands (`i32 = f64` is itself
-  `42804`), so these FKs are `42804`. Likewise PostgreSQL pairs two *different* named composite
+  so the same rows would satisfy the constraint under one setting and not another). jed's `date`,
+  `timestamp`, and `timestamptz` are strict comparison islands, and an integer or `decimal` meets a
+  float only through its implicit cast to `f64` ([float.md](float.md) §6), under which many values
+  of one type equal a single key of the other, where every admitted pairing is an exact equality
+  the key probes rely on (§6.5). So these FKs are `42804`. Likewise PostgreSQL pairs two *different* named composite
   types (its `record_ops` compares any two composites field by field); a jed composite compares
   only with its own type ([composite.md](composite.md) §5), so that FK is `42804` too. A range or
   array pairs only with the same element type, in both. The strict type system (CLAUDE.md §4) and

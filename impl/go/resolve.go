@@ -2540,8 +2540,9 @@ func arrayCtorNode(s *scope, items []exprNode, nodes []*rExpr, elemTypes []resol
 	widenInts := false
 	for i, t := range elemTypes {
 		switch {
-		case common.kind == rtFloat64 && t.kind == rtFloat32:
-			nodes[i], elemTypes[i] = widenFloatToF64(nodes[i], t), common
+		case isFloatKind(common.kind) && !resolvedTypeEqual(t, common) && t.kind != rtNull:
+			st, _ := floatCommonType(common)
+			nodes[i], elemTypes[i] = castToFloat(nodes[i], t, st), common
 		case common.kind == rtDecimal && t.kind == rtInt && nodes[i].kind == reConstInt:
 			nodes[i], elemTypes[i] = &rExpr{kind: reConstDecimal, cDec: decimalFromInt64(nodes[i].cInt)}, common
 		case common.kind == rtDecimal && t.kind == rtInt:
@@ -3496,8 +3497,10 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		attemptSafe := params.lastSubqueryAttemptSafe
 		// Different host types are reconciled by an implicit cast, as for `=` (host-types.md §5.2).
 		elemFn := -1
+		elemFloat := false
 		if !rowValued {
 			rlhs, lt, elem, elemFn = reconcileHostMembership(s, rlhs, lt, elem, params)
+			rlhs, lt, elem, elemFloat = floatMembershipOperands(rlhs, lt, elem)
 		}
 		if err := classifyComparable(lt, elem); err != nil {
 			return nil, resolvedType{}, comparisonOperatorError(err, "=", lt, elem)
@@ -3508,7 +3511,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return nil, resolvedType{}, err
 		}
 		exact, promoted := subqueryElemPoints(lt, elem, rowValued)
-		node := &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqIn, lhs: rlhs, negated: is.Negated, rowValued: rowValued, elemExact: exact, elemPromoted: promoted, attemptSafe: attemptSafe}
+		node := &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqIn, lhs: rlhs, negated: is.Negated, rowValued: rowValued, elemExact: exact, elemPromoted: promoted, attemptSafe: attemptSafe, elemFloat: elemFloat}
 		setMembershipElemCast(node, elemFn)
 		return node, resolvedType{kind: rtBool}, nil
 	case exprCollate:
@@ -4368,6 +4371,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return nil, resolvedType{}, err
 		}
 		rl, lt, rr, rt = reconcileHostComparison(s, rl, lt, rr, rt, params)
+		rl, lt, rr, rt = floatOperands(rl, lt, rr, rt)
 		if err := classifyComparable(lt, rt); err != nil {
 			return nil, resolvedType{}, comparisonOperatorError(err, "=", lt, rt)
 		}
@@ -4606,12 +4610,13 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			}
 			return nil, resolvedType{}, positionError(err, mismatchLocation(types, exprs, caseTypesUnify))
 		}
-		// A mixed-width float CASE is f64: widen the f32 arms (an ordinary cast, like GREATEST).
-		if unified.kind == rtFloat64 {
+		// A float CASE casts its f32 arms (to an f64 CASE) and its integer and decimal arms to the
+		// float type (an ordinary cast, like GREATEST).
+		if st, ok := floatCommonType(unified); ok {
 			for i := range arms {
-				arms[i].result = widenFloatToF64(arms[i].result, resultTypes[i])
+				arms[i].result = castToFloat(arms[i].result, resultTypes[i], st)
 			}
-			rels = widenFloatToF64(rels, resultTypes[len(resultTypes)-1])
+			rels = castToFloat(rels, resultTypes[len(resultTypes)-1], st)
 		}
 		// A bare parameter in a result arm takes the unified scalar type. The first pass had no
 		// result context, so it recorded the occurrence as unresolved; feed the common type back
@@ -4658,10 +4663,10 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				return nil, resolvedType{}, positionError(err, mismatchLocation(argTypes, e.Coalesce, caseTypesUnify))
 			}
 		}
-		// A mixed-width float COALESCE is f64: widen the f32 arguments (as CASE).
-		if unified.kind == rtFloat64 {
+		// A float COALESCE casts its other arguments to the float type (as CASE).
+		if st, ok := floatCommonType(unified); ok {
 			for i, t := range argTypes {
-				args[i] = widenFloatToF64(args[i], t)
+				args[i] = castToFloat(args[i], t, st)
 			}
 		}
 		// A bare parameter argument takes COALESCE's unified scalar type. Each argument was
@@ -4723,11 +4728,11 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				}
 			}
 		}
-		// A mixed-width float set unifies to f64; widen the f32 arguments (an ordinary cast, whose
-		// cost stays observable) so the comparator sees one width.
-		if unified.kind == rtFloat64 {
+		// A float set casts its other arguments to the float type (an ordinary cast, whose cost stays
+		// observable) so the comparator sees one type.
+		if st, ok := floatCommonType(unified); ok {
 			for i, t := range argTypes {
-				args[i] = widenFloatToF64(args[i], t)
+				args[i] = castToFloat(args[i], t, st)
 			}
 		}
 		// Text / text[] arguments derive one comparison collation (42P21/42P22 on conflict — §52).
@@ -5786,9 +5791,15 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 			}
 			return arithNode(s, b.Op, rl, rr, lt, rt, st), resolvedTypeOf(st), nil
 		}
-		// interval ×÷ number → interval (the exact cascade; spec/design/interval.md §5). Checked
-		// before the ±-only temporal rule below.
+		// interval * f64, f64 * interval, interval / f64 → interval (PostgreSQL's interval_mul /
+		// interval_div; spec/design/interval.md §5): an integer or decimal factor takes its implicit
+		// cast to f64, an f32 widens. Checked before the ±-only temporal rule below.
 		if st, isScale := intervalScaleResult(b.Op, lt.kind, rt.kind); isScale {
+			if lt.kind == rtInterval {
+				rr, rt = floatFactor(rr, rt)
+			} else {
+				rl, lt = floatFactor(rl, lt)
+			}
 			return arithNode(s, b.Op, rl, rr, lt, rt, st), resolvedTypeOf(st), nil
 		}
 		// Temporal arithmetic (spec/design/interval.md §5): interval ± interval, timestamp[tz] ±
@@ -5809,9 +5820,11 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 		}
 		// Float arithmetic (spec/design/float.md §5): one registration per float type pair
 		// (PostgreSQL's float4pl, float48pl, float84pl, float8pl), f32 ⊕ f32 → f32 and any f64
-		// operand → f64, a mixed pair computed at f64 with no cast node. Float is a STRICT island —
-		// float ⊕ int/decimal value has no operator (42883; only a literal enters it, as f64). A bare
-		// NULL operand assumes the other side's float type, so `f + NULL` types as that float.
+		// operand → f64, a mixed pair computed at f64 with no cast node. An integer or decimal
+		// operand beside a float is cast to f64 (floatOperands, the float8 operator as PostgreSQL
+		// picks it). A bare NULL operand assumes the other side's float type, so `f + NULL` types as
+		// that float.
+		rl, lt, rr, rt = floatOperands(rl, lt, rr, rt)
 		lFloat, rFloat := isFloatKind(lt.kind), isFloatKind(rt.kind)
 		if lFloat || rFloat {
 			l, r := operandOrSibling(lt, rt), operandOrSibling(rt, lt)
@@ -5867,6 +5880,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 				return nil, resolvedType{}, err
 			}
 			rl, lt, rr, rt = reconcileHostComparison(s, rl, lt, rr, rt, params)
+			rl, lt, rr, rt = floatOperands(rl, lt, rr, rt)
 		}
 		if err := classifyComparable(lt, rt); err != nil {
 			return nil, resolvedType{}, comparisonOperatorError(err, binaryOpSymbol(b.Op), lt, rt)
@@ -6349,6 +6363,60 @@ func widenFloatToF64(node *rExpr, t resolvedType) *rExpr {
 	return node
 }
 
+// floatFactor is an interval-scaling factor (interval.md §5) as the f64 PostgreSQL's float8
+// operators take: an integer, decimal or f32 node cast to f64, a NULL left as it is.
+func floatFactor(node *rExpr, t resolvedType) (*rExpr, resolvedType) {
+	if t.kind == rtNull {
+		return node, t
+	}
+	return castToFloat(node, t, scalarFloat64), resolvedTypeOf(scalarFloat64)
+}
+
+// castToFloat wraps an integer- or decimal-typed node in its implicit cast to the float type to
+// (casts.toml; builtin-registration.md §8 item 19): the nearest binary64 / binary32, 22003 where a
+// decimal overflows or underflows it, as PostgreSQL's int → float and numeric → float casts. An
+// ordinary cast node, charged like one; a constant operand folds. An f32 node widens to f64 as
+// widenFloatToF64; any other node (an f64, a NULL) is returned unchanged.
+func castToFloat(node *rExpr, t resolvedType, to scalarType) *rExpr {
+	switch {
+	case isIntOrDecimalKind(t.kind):
+		return &rExpr{kind: reCast, operand: node, result: to}
+	case to == scalarFloat64:
+		return widenFloatToF64(node, t)
+	}
+	return node
+}
+
+// floatCommonType is the float scalar of a common type t that is a float, ok=false otherwise.
+func floatCommonType(t resolvedType) (scalarType, bool) {
+	switch t.kind {
+	case rtFloat32:
+		return scalarFloat32, true
+	case rtFloat64:
+		return scalarFloat64, true
+	}
+	return 0, false
+}
+
+// isIntOrDecimalKind reports an integer- or decimal-typed value: what an implicit cast brings to a
+// float (casts.toml).
+func isIntOrDecimalKind(k rtKind) bool { return k == rtInt || k == rtDecimal }
+
+// floatOperands is PostgreSQL's operator choice for an integer or decimal operand beside a float
+// (builtin-registration.md §8 item 19): the float8 operator, the integer or decimal operand cast to
+// f64 — beside an f32 too, PostgreSQL's float84eq / float84pl, the cast reaching its preferred float8
+// — and the float operand as it is. Any other pair is returned unchanged.
+func floatOperands(rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType) (*rExpr, resolvedType, *rExpr, resolvedType) {
+	f64 := resolvedType{kind: rtFloat64}
+	switch {
+	case isFloatKind(lt.kind) && isIntOrDecimalKind(rt.kind):
+		return rl, lt, castToFloat(rr, rt, scalarFloat64), f64
+	case isIntOrDecimalKind(lt.kind) && isFloatKind(rt.kind):
+		return castToFloat(rl, lt, scalarFloat64), f64, rr, rt
+	}
+	return rl, lt, rr, rt
+}
+
 // narrowExactFloatConstant rewrites a comparison of an f32 operand with an f64 constant that is
 // exactly an f32 value (`f32col = 2.5`, PostgreSQL's float48eq) to the f32 comparison with that
 // constant: the same comparison, since widening f32 to f64 is exact and order-preserving, so a float
@@ -6608,6 +6676,9 @@ func resolveNullIf(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr
 	// Different host types are reconciled as `=` reconciles them (host-types.md §5.2); `a` cast to
 	// `b`'s type is then the result, PostgreSQL's "the first argument of the implied = operator".
 	rl, lt, rr, rt = reconcileHostComparison(s, rl, lt, rr, rt, params)
+	// An integer or decimal beside a float is cast to f64 (the float8 `=`), so NULLIF(i32, f64) is an
+	// f64, as in PostgreSQL.
+	rl, lt, rr, rt = floatOperands(rl, lt, rr, rt)
 	if err := classifyComparable(lt, rt); err != nil {
 		return nil, resolvedType{}, comparisonOperatorError(err, "=", lt, rt)
 	}

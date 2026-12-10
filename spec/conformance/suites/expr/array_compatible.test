@@ -4,11 +4,11 @@
 # array_positions and the three array `||` operators over anycompatiblearray / anycompatible, so the
 # element type is the COMMON type of the arguments rather than requiring them to be equal. jed binds
 # it by its set-operation rule (grammar.md §25): integer widths widen, an integer meets decimal as
-# decimal, f32 meets f64 as f64, and anonymous records widen their integer fields. An argument whose
-# values must change (an integer array meeting a decimal) is cast element by element. The
-# containment operators keep the strict anyarray, as in PostgreSQL, and float never meets an
-# integer or decimal (jed's float island; PostgreSQL would choose float8 — ledgered). Every other
-# row is PostgreSQL-oracle-verified (postgres:18).
+# decimal, f32 meets f64 as f64, an integer or decimal meets a float as the float (its implicit cast,
+# float.md §6), and anonymous records widen their integer fields. An argument whose values must
+# change (an integer array meeting a decimal or a float) is cast element by element. The
+# containment operators keep the strict anyarray, as in PostgreSQL. Every other row is
+# PostgreSQL-oracle-verified (postgres:18).
 # Format: ../../../design/conformance.md.
 # requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.where_eq, types.array, types.i16, types.i32, types.i64, types.decimal, types.f32, types.f64, types.composite, types.array_composite, types.record_column, func.array, func.array_compatible, cast.explicit, resource.cost_metering
 
@@ -169,9 +169,13 @@ SELECT array_cat(xs, ARRAY['a'::text]) FROM t
 statement error 42883
 SELECT xs @> bs FROM t
 
-# Float never meets an integer or decimal (jed's float island; PostgreSQL widens to float8).
-statement error 42883
+# An integer or decimal meets a float as float8 (the implicit cast, float.md §6).
+query T rowsort
 SELECT xs || f FROM t
+----
+{1,2,2.25}
 
-statement error 42883
+query T rowsort
 SELECT array_append(ds, f) FROM t
+----
+{1.5,2.25}

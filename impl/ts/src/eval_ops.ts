@@ -74,7 +74,7 @@ import type { InputZone, ZoneRef } from "./timezone.ts";
 import { valueCmp } from "./window.ts";
 import type { Row } from "./storage.ts";
 import type { Meter } from "./cost.ts";
-import { evalExprSteps, synchronousEvalEnv } from "./eval.ts";
+import { evalCast, evalExprSteps, synchronousEvalEnv } from "./eval.ts";
 import { runSync, type Steps } from "./execution.ts";
 import {
   canonicalName,
@@ -1074,11 +1074,15 @@ export function requireSetopEquality(t: ResolvedType): void {
 }
 
 // widenToUnified widens one value to a unified column type — the value side of commonType: an
-// integer becomes a decimal (scale 0) and an f32 becomes the exact f64; every other unification is a
-// value no-op (integer-width promotion is free — all integers are bigint).
+// integer becomes a decimal (scale 0), an f32 becomes the exact f64, and an integer or decimal takes
+// its implicit cast to a float; every other unification is a value no-op (integer-width promotion is free — all integers are bigint).
 export function widenToUnified(v: Value, to: ResolvedType): Value {
   if (to.kind === "decimal" && v.kind === "int") return decimalValue(Decimal.fromBigInt(v.int));
   if (to.kind === "float" && to.ty === "f64" && v.kind === "f32") return float64Value(v.value);
+  // An integer or decimal takes its implicit cast to a float (22003 where a decimal overflows or
+  // underflows it, float.md §6).
+  if (to.kind === "float" && (v.kind === "int" || v.kind === "decimal"))
+    return evalCast(v, to.ty, null);
   // bpchar ↔ text (bpchar.md §5): text keeps its string as bpchar; bpchar strips to text.
   if (to.kind === "bpchar" && v.kind === "text") return { kind: "bpchar", text: v.text };
   if (to.kind === "text" && v.kind === "bpchar") return textValue(bpcharTrim(v.text));
@@ -1105,11 +1109,13 @@ export function coerceSetopRows(rows: Value[][], from: ResolvedType[], to: Resol
 }
 
 // unifyWidens reports whether a value of type from changes on its conversion to the common type to:
-// an integer to decimal, an f32 to f64, or bpchar and text either way (grammar.md §25, bpchar.md §5).
+// an integer to decimal, an f32 to f64, an integer or decimal to a float (float.md §6), or bpchar and
+// text either way (grammar.md §25, bpchar.md §5).
 export function unifyWidens(from: ResolvedType, to: ResolvedType): boolean {
   return (
     (from.kind === "int" && to.kind === "decimal") ||
     (from.kind === "float" && from.ty === "f32" && to.kind === "float" && to.ty === "f64") ||
+    ((from.kind === "int" || from.kind === "decimal") && to.kind === "float") ||
     (from.kind === "text" && to.kind === "bpchar") ||
     (from.kind === "bpchar" && to.kind === "text")
   );
@@ -1455,10 +1461,11 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
     // preloaded type) assigns to a bytea column.
     case "host":
       return t.t === BYTEA_HOST && isBytea(colTy);
+    // An integer or decimal also assigns to a float column through its implicit cast (float.md §6).
     case "int":
-      return isInteger(colTy) || isDecimal(colTy);
+      return isInteger(colTy) || isDecimal(colTy) || isFloat(colTy);
     case "decimal":
-      return isDecimal(colTy);
+      return isDecimal(colTy) || isFloat(colTy);
     case "float":
       // f32 → f64 widens (implicit); f64 → f32 is PostgreSQL's assignment cast (float.md §6).
       return isFloat(colTy);

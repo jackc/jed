@@ -4434,10 +4434,13 @@ cost = "operator_eval"
 host = false
 builtin = [{ name = "sub", families = ["timestamptz", "timestamptz"] }]
 
-# interval_mul_integer: interval * integer: each field scaled exactly (interval.md §5).
+# interval_mul: interval * f64 — PostgreSQL's interval_mul step for step in IEEE double (each field
+# scaled and truncated, the fractions cascaded down with PG's TSROUND; interval.md §5). An integer or
+# decimal factor reaches it by its implicit cast to f64 (builtin-registration.md §8 item 19), an f32
+# by widening. A NaN or infinite factor or a field beyond i32/i64 traps 22008.
 [[kernel]]
-name = "interval_mul_integer"
-args = [{ types = ["interval"] }, { classes = ["int16", "int32", "int64"] }]
+name = "interval_mul"
+args = [{ types = ["interval"] }, { types = ["f64"] }]
 result = { types = ["interval"] }
 volatility = "immutable"
 strict = true
@@ -4446,12 +4449,12 @@ preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
 host = false
-builtin = [{ name = "mul", families = ["interval", "integer"] }]
+builtin = [{ name = "mul", args = ["interval", "f64"] }]
 
-# integer_mul_interval: integer * interval: interval * integer, commuted.
+# mul_d_interval: f64 * interval: interval * f64, commuted (PostgreSQL's mul_d_interval).
 [[kernel]]
-name = "integer_mul_interval"
-args = [{ classes = ["int16", "int32", "int64"] }, { types = ["interval"] }]
+name = "mul_d_interval"
+args = [{ types = ["f64"] }, { types = ["interval"] }]
 result = { types = ["interval"] }
 volatility = "immutable"
 strict = true
@@ -4460,41 +4463,13 @@ preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
 host = false
-builtin = [{ name = "mul", families = ["integer", "interval"] }]
+builtin = [{ name = "mul", args = ["f64", "interval"] }]
 
-# interval_mul_decimal: interval * decimal: each field scaled exactly, the fractions cascaded down.
+# interval_div: interval / f64 — PostgreSQL's interval_div step for step in IEEE double; 22012 for
+# a zero divisor, 22008 for a NaN divisor or a field beyond i32/i64.
 [[kernel]]
-name = "interval_mul_decimal"
-args = [{ types = ["interval"] }, { types = ["decimal"] }]
-result = { types = ["interval"] }
-volatility = "immutable"
-strict = true
-traps = true
-preserves_equality = false
-errors = ["22008"]
-cost = "operator_eval"
-host = false
-builtin = [{ name = "mul", families = ["interval", "decimal"] }]
-
-# decimal_mul_interval: decimal * interval: interval * decimal, commuted.
-[[kernel]]
-name = "decimal_mul_interval"
-args = [{ types = ["decimal"] }, { types = ["interval"] }]
-result = { types = ["interval"] }
-volatility = "immutable"
-strict = true
-traps = true
-preserves_equality = false
-errors = ["22008"]
-cost = "operator_eval"
-host = false
-builtin = [{ name = "mul", families = ["decimal", "interval"] }]
-
-# interval_div_integer: interval / integer: each field divided exactly, the fractions cascaded down;
-# 22012 for zero.
-[[kernel]]
-name = "interval_div_integer"
-args = [{ types = ["interval"] }, { classes = ["int16", "int32", "int64"] }]
+name = "interval_div"
+args = [{ types = ["interval"] }, { types = ["f64"] }]
 result = { types = ["interval"] }
 volatility = "immutable"
 strict = true
@@ -4503,21 +4478,7 @@ preserves_equality = false
 errors = ["22008", "22012"]
 cost = "operator_eval"
 host = false
-builtin = [{ name = "div", families = ["interval", "integer"] }]
-
-# interval_div_decimal: interval / decimal: each field divided exactly; 22012 for zero.
-[[kernel]]
-name = "interval_div_decimal"
-args = [{ types = ["interval"] }, { types = ["decimal"] }]
-result = { types = ["interval"] }
-volatility = "immutable"
-strict = true
-traps = true
-preserves_equality = false
-errors = ["22008", "22012"]
-cost = "operator_eval"
-host = false
-builtin = [{ name = "div", families = ["interval", "decimal"] }]
+builtin = [{ name = "div", args = ["interval", "f64"] }]
 
 # date_add_integer: date + integer: the date that many days later (date.md §6).
 [[kernel]]

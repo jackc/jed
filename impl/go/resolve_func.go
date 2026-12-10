@@ -1902,6 +1902,12 @@ func resolveWidthBucketArray(s *scope, operand, thresholds exprNode, ag *aggCtx,
 	default:
 		return nil, resolvedType{}, noFuncOverload("width_bucket")
 	}
+	// An integer or decimal beside float thresholds (or the reverse) meets at f64, the common type
+	// (float.md §6).
+	if tt.kind == rtArray {
+		ro, ot, rt, tt = floatArrayOperands(ro, ot, rt, tt)
+		elem = *tt.elem
+	}
 	if ot.kind == rtArray || classifyComparable(ot, elem) != nil {
 		return nil, resolvedType{}, noFuncOverload("width_bucket")
 	}
@@ -1953,6 +1959,7 @@ func resolveQuantified(s *scope, q *quantifiedExpr, ag *aggCtx, params *paramTyp
 	// Different host types are reconciled by an implicit cast against the element type, as for `=`
 	// (host-types.md §5.2).
 	rl, lt, ra, at = reconcileHostArrayComparison(s, rl, lt, ra, at, params)
+	rl, lt, ra, at = floatArrayOperands(rl, lt, ra, at)
 	// `x` and the element type must be comparable; PG reports operator-not-found (42883) here, NOT
 	// the bare 42804 a plain `int = text` raises — matching AF4's element-mismatch posture (§10.2).
 	if err := classifyComparable(lt, *at.elem); err != nil {
@@ -2002,8 +2009,10 @@ func resolveQuantifiedSubquery(s *scope, q *quantifiedSubqueryExpr, ag *aggCtx, 
 	attemptSafe := params.lastSubqueryAttemptSafe
 	// Different host types are reconciled by an implicit cast, as for `=` (host-types.md §5.2).
 	elemFn := -1
+	elemFloat := false
 	if !rowValued {
 		rlhs, lt, elem, elemFn = reconcileHostMembership(s, rlhs, lt, elem, params)
+		rlhs, lt, elem, elemFloat = floatMembershipOperands(rlhs, lt, elem)
 	}
 	if err := classifyComparable(lt, elem); err != nil {
 		return nil, resolvedType{}, newError(UndefinedFunction,
@@ -2016,9 +2025,43 @@ func resolveQuantifiedSubquery(s *scope, q *quantifiedSubqueryExpr, ag *aggCtx, 
 		return nil, resolvedType{}, err
 	}
 	exact, promoted := subqueryElemPoints(lt, elem, rowValued)
-	node := &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqQuantified, op: q.Op, quantAll: q.All, lhs: rlhs, rowValued: rowValued, collation: coll, elemExact: exact, elemPromoted: promoted, attemptSafe: attemptSafe}
+	node := &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqQuantified, op: q.Op, quantAll: q.All, lhs: rlhs, rowValued: rowValued, collation: coll, elemExact: exact, elemPromoted: promoted, attemptSafe: attemptSafe, elemFloat: elemFloat}
 	setMembershipElemCast(node, elemFn)
 	return node, resolvedType{kind: rtBool}, nil
+}
+
+// floatArrayOperands is floatOperands for `x op ANY/ALL (array)` (builtin-registration.md §8 item
+// 19): an integer or decimal x beside a float element is cast to f64; a float x beside an integer or
+// decimal element converts the array to f64[] (PostgreSQL's array coercion to the float8 operator's
+// right type), each element by the implicit cast, charged nothing as a unifying array cast.
+func floatArrayOperands(rl *rExpr, lt resolvedType, ra *rExpr, at resolvedType) (*rExpr, resolvedType, *rExpr, resolvedType) {
+	if at.kind != rtArray || at.elem == nil {
+		return rl, lt, ra, at
+	}
+	elem := *at.elem
+	switch {
+	case isIntOrDecimalKind(lt.kind) && isFloatKind(elem.kind):
+		return castToFloat(rl, lt, scalarFloat64), resolvedType{kind: rtFloat64}, ra, at
+	case isFloatKind(lt.kind) && isIntOrDecimalKind(elem.kind):
+		f64 := resolvedType{kind: rtFloat64}
+		return rl, lt, builtinArrayConvert(ra, elem, f64), resolvedType{kind: rtArray, elem: &f64}
+	}
+	return rl, lt, ra, at
+}
+
+// floatMembershipOperands is floatOperands for a membership subquery whose body column is elem: an
+// integer or decimal left operand beside a float column is cast to f64; beside an integer or decimal
+// column, a float left operand compares with each value the body produces converted to f64
+// (elemFloat, inside the node, charged nothing — as the f32 / f64 widening there).
+func floatMembershipOperands(rl *rExpr, lt, elem resolvedType) (*rExpr, resolvedType, resolvedType, bool) {
+	f64 := resolvedType{kind: rtFloat64}
+	switch {
+	case isIntOrDecimalKind(lt.kind) && isFloatKind(elem.kind):
+		return castToFloat(rl, lt, scalarFloat64), f64, elem, false
+	case isFloatKind(lt.kind) && isIntOrDecimalKind(elem.kind):
+		return rl, lt, f64, true
+	}
+	return rl, lt, elem, false
 }
 
 // setMembershipElemCast records on a membership subquery node the host cast function (elemFn ≥ 0)
@@ -4451,6 +4494,10 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 				return coercedCandidate{}, nil, false, err
 			}
 			rargs[i], ctys[i] = r, resolvedType{kind: rtText}
+		} else if to.IsFloat() && isIntOrDecimalKind(tys[i].kind) {
+			// An integer or decimal value into a float slot takes its implicit cast (casts.toml,
+			// float.md §6): a cast node ahead of the call, charged as a cast, as PostgreSQL's.
+			rargs[i], ctys[i] = castToFloat(rargs[i], tys[i], to), resolvedTypeOf(to)
 		} else {
 			ctys[i] = resolvedTypeOf(to)
 		}

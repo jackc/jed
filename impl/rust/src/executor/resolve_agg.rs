@@ -1569,7 +1569,22 @@ pub(crate) fn resolve_agg_args(
         sub,
         params,
     )?;
+    numeric_slots_to_float(desc, &mut rargs, &mut tys);
     Ok((rargs, tys, Some(desc)))
+}
+
+/// Cast each integer or decimal argument in a "numeric" pseudo-family slot (the two-argument
+/// statistical aggregates, aggregates.md §23) to f64: PostgreSQL defines them over (float8, float8)
+/// only, and an integer or decimal reaches them by its implicit cast (float.md §6), a cast node
+/// evaluated and charged on each row the aggregate consumes.
+fn numeric_slots_to_float(desc: &AggregateDesc, rargs: &mut [RExpr], tys: &mut [ResolvedType]) {
+    for (i, fam) in desc.arg_families.iter().enumerate() {
+        if *fam == "numeric" && i < tys.len() && is_int_or_decimal(&tys[i]) {
+            let r = std::mem::replace(&mut rargs[i], RExpr::ConstNull);
+            rargs[i] = cast_to_float(r, &tys[i], ScalarType::Float64);
+            tys[i] = ResolvedType::Float(ScalarType::Float64);
+        }
+    }
 }
 
 /// Re-read each unknown argument of a multi-argument aggregate call (an untyped NULL, a `$N` or a
@@ -1654,6 +1669,7 @@ pub(crate) fn converted_agg_args(
         sub,
         params,
     )?;
+    numeric_slots_to_float(desc, &mut cargs, &mut ctys);
     Ok(Some((cargs, ctys, desc)))
 }
 

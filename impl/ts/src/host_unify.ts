@@ -459,7 +459,7 @@ export function convertToCommon(
 // conversions to a common type charge none); a NULL array stays NULL and a NULL element NULL, and
 // the dimensions and bounds are kept. Integer widths and an anonymous record's integer fields change
 // no value, so node is returned unchanged.
-function builtinArrayConvert(node: RExpr, from: ResolvedType, to: ResolvedType): RExpr {
+export function builtinArrayConvert(node: RExpr, from: ResolvedType, to: ResolvedType): RExpr {
   if (!unifyWidens(from, to)) return node;
   const st = resolvedToScalar(to)!;
   return {

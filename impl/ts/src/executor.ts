@@ -1119,6 +1119,8 @@ import {
   rejectIndeterminateTarget,
   type FirstPass,
   adoptUnknownArg,
+  castToFloat,
+  isIntOrDecimalKind,
   opaqueFirstPass,
   reResolve,
   resolve,
@@ -36026,7 +36028,7 @@ export class Engine {
       const out = r.rows.map((row) => subqueryRowValue(row, slot.rowValued));
       // A host implicit cast reconciling the body's column with the left operand converts each
       // value (host-types.md §5.2).
-      cost += convertMembershipValues(this, slot.hostFn, out);
+      cost += convertMembershipValues(this, slot.hostFn, out, slot.elemFloat === true);
       return out;
     };
     let result: InitResult;
@@ -36418,6 +36420,7 @@ export class Engine {
         if (e.collation !== undefined) slot.collation = e.collation;
         if (e.points !== undefined) slot.points = e.points;
         if (e.hostFn !== undefined) slot.hostFn = e.hostFn;
+        if (e.elemFloat === true) slot.elemFloat = true;
         return { kind: "initPlan", slot, lhs: e.lhs };
       }
       case "cast":
@@ -48172,6 +48175,8 @@ export type InitPlanSlot = {
   attemptSafe: boolean;
   // The host cast converting each value the body produces (the subquery node's hostFn).
   hostFn?: number;
+  // Each value the body produces converted to f64 (the subquery node's elemFloat).
+  elemFloat?: boolean;
   result: InitResult | null;
 };
 
@@ -48736,6 +48741,10 @@ export type RExpr =
       // reconciles to by an implicit cast (host-types.md §5.2): the cast function converting each
       // value the body produces, before any comparison.
       hostFn?: number;
+      // A non-row-valued "in" / "quantified" with a float left operand beside an integer or
+      // decimal body column: each value the body produces converted to f64 by the implicit cast
+      // (floatMembershipOperands) — inside the node, charged nothing.
+      elemFloat?: boolean;
     }
   // An UNCORRELATED subquery (grammar.md §26) after the uncorrelated pass: its shared `slot` runs
   // once, on first use, and every evaluation reads the slot's result. A scalar / EXISTS one is then
@@ -56107,7 +56116,21 @@ function resolveAggArgs(
     throw noAggOverload(name);
   }
   adoptAggUnknowns(scope, desc, args, nodes, tys, literals, sub, params);
+  numericSlotsToFloat(desc, nodes, tys);
   return { nodes, tys, desc };
+}
+
+// numericSlotsToFloat casts each integer or decimal argument in a "numeric" pseudo-family slot (the
+// two-argument statistical aggregates, aggregates.md §23) to f64: PostgreSQL defines them over
+// (float8, float8) only, and an integer or decimal reaches them by its implicit cast (float.md §6),
+// a cast node evaluated and charged on each row the aggregate consumes.
+function numericSlotsToFloat(desc: AggregateDesc, nodes: RExpr[], tys: ResolvedType[]): void {
+  desc.argFamilies.forEach((fam, i) => {
+    if (fam === "numeric" && i < tys.length && isIntOrDecimalKind(tys[i]!)) {
+      nodes[i] = castToFloat(nodes[i]!, tys[i]!, "f64");
+      tys[i] = { kind: "float", ty: "f64" };
+    }
+  });
 }
 
 // adoptAggUnknowns re-reads each unknown argument of a multi-argument aggregate call (an untyped
@@ -56165,6 +56188,7 @@ function convertedAggArgs(
   }
   if (desc === undefined) return null;
   adoptAggUnknowns(scope, desc, args, c.nodes, c.tys, literals, sub, params);
+  numericSlotsToFloat(desc, c.nodes, c.tys);
   return { nodes: c.nodes, tys: c.tys, desc };
 }
 
@@ -56536,8 +56560,9 @@ export function resolveFuncCall(
       }
       // Both width_bucket forms: `width_bucket(op, low, high, count)`, whose three value operands
       // reconcile across the integer / decimal families PostgreSQL's implicit casts span
-      // (all-integer or mixed integer / decimal → numeric; all-float → float, a numeric literal
-      // adapting to a float operand) with an integer count and an i32 result; and
+      // (all-integer or mixed integer / decimal → numeric; any float → float, a numeric literal
+      // adapting to the float and an integer or decimal value taking its implicit cast) with an
+      // integer count and an i32 result; and
       // `width_bucket(operand, thresholds)`, the array-threshold form (array-functions.md §14). Any
       // other arity is declined.
       case HOOK_WIDTH_BUCKET: {
@@ -56560,8 +56585,15 @@ export function resolveFuncCall(
         for (let i = 0; i < 3; i++) {
           if (anyFloat) {
             if (tys[i]!.kind === "float" || tys[i]!.kind === "null") continue;
-            const target = cheapestCoercion(argSource(e.args[i]!, tys[i]!), isFloat);
+            const src = argSource(e.args[i]!, tys[i]!);
+            const target = cheapestCoercion(src, isFloat);
             if (target === null) continue;
+            if (src.kind === "typed") {
+              // An integer or decimal value takes its implicit cast (float.md §6).
+              rargs[i] = castToFloat(rargs[i]!, tys[i]!, target.to);
+              tys[i] = resolvedTypeOf(target.to);
+              continue;
+            }
             const r = resolve(scope, e.args[i]!, target.to, ag, params);
             rargs[i] = r.node;
             tys[i] = r.type;
@@ -57502,6 +57534,11 @@ function matchCoerced(
       // is a real cast node ahead of the call (charged as a cast).
       rargs[i] = castToText(rargs[i]!, { kind: "bpchar" }, "text", null, params);
       tys[i] = { kind: "text" };
+    } else if (isFloat(to) && isIntOrDecimalKind(tys[i]!)) {
+      // An integer or decimal value into a float slot takes its implicit cast (casts.toml, float.md
+      // §6): a cast node ahead of the call, charged as a cast, as PostgreSQL's.
+      rargs[i] = castToFloat(rargs[i]!, tys[i]!, to);
+      tys[i] = resolvedTypeOf(to);
     } else {
       tys[i] = resolvedTypeOf(to);
     }

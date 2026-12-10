@@ -17,7 +17,7 @@ import { Meter } from "./cost.ts";
 import { Environment } from "./environment.ts";
 import { EngineError, atPosition, engineError } from "./errors.ts";
 import { exprLocation, resolveTypeAndTypmod } from "./eval_ops.ts";
-import { evalExpr } from "./eval.ts";
+import { evalCast, evalExpr } from "./eval.ts";
 import {
   bareStringLiterals,
   EMPTY_CTE_CTX,
@@ -1579,12 +1579,20 @@ export function reconcileHostMembership(
 // prefetching the run in chunks (extensibility.md §4.2.1 "per-value cast loops"). Each non-NULL value
 // costs the cast function's declared cost and size-scaled cost, and what its kernel charges through
 // its context; the total is returned for the caller to charge. A node with no conversion (hostFn
-// undefined) returns 0.
+// undefined) returns 0. With elemFloat (floatMembershipOperands) each non-NULL value is instead
+// converted to f64 by the implicit cast, charged nothing.
 export function convertMembershipValues(
   exec: Engine,
   hostFn: number | undefined,
   vals: Value[],
+  elemFloat: boolean,
 ): bigint {
+  if (elemFloat) {
+    for (let i = 0; i < vals.length; i++) {
+      if (vals[i]!.kind !== "null") vals[i] = evalCast(vals[i]!, "f64", null);
+    }
+    return 0n;
+  }
   const reg = exec.hostRegistry();
   if (hostFn === undefined || reg === null) return 0n;
   const hf = reg.functionAt(hostFn);

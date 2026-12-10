@@ -607,13 +607,37 @@ SELECT count(*) FROM t JOIN u USING (a)
 ----
 4
 
-# --- float vs another family stays a strict island -----------------------------------------------
+# --- float vs an integer or decimal: the integer or decimal is cast to f64 (float.md §6) ----------
 
-statement error 42883
+query B rowsort
 SELECT id = b FROM t
+----
+false
+false
+false
+false
+false
+false
+false
 
-statement error 42883
+query B rowsort
 SELECT 1.5::decimal < a FROM t
+----
+NULL
+false
+false
+false
+false
+true
+true
 
-statement error 42883
+query R rowsort
 SELECT id + b FROM t
+----
+1e+300
+2.1
+2.5
+4
+8
+Infinity
+NaN

@@ -158,6 +158,9 @@ func resolveArithmeticOperator(s *scope, op binaryOp, rl *rExpr, lt resolvedType
 	case operatorAmbiguous:
 		return nil, resolvedType{}, newError(AmbiguousFunction, fmt.Sprintf("operator is not unique: %s %s %s", rtName(lt), sym, rtName(rt)))
 	}
+	// An integer or decimal operand of a float operator takes its implicit cast to the operator's
+	// float type (builtin-registration.md §8 item 19), the hand path's cast node.
+	rl, rr = floatSlotOperand(rl, lt, ch.at[0]), floatSlotOperand(rr, rt, ch.at[1])
 	node, ty := bindReservedOperator(ch, rl, rr)
 	// timestamptz ± interval shifts in the session zone (interval.md §5), so it depends on the
 	// session zone — nonimmutable (42P17 in an index expression) — unless the interval is a constant
@@ -166,6 +169,18 @@ func resolveArithmeticOperator(s *scope, op binaryOp, rl *rExpr, lt resolvedType
 		params.nonimmutable = true
 	}
 	return node, ty, nil
+}
+
+// floatSlotOperand is operand node (of type t) as an operator slot of type at takes it: an integer
+// or decimal in a float slot wrapped in its implicit cast to that float type (float.md §6), an f32
+// in an f64 slot (interval * f64) widened, any other operand as it is.
+func floatSlotOperand(node *rExpr, t, at resolvedType) *rExpr {
+	if (isIntOrDecimalKind(t.kind) || (t.kind == rtFloat32 && at.kind == rtFloat64)) && isFloatKind(at.kind) {
+		if st, ok := floatCommonType(at); ok {
+			return castToFloat(node, t, st)
+		}
+	}
+	return node
 }
 
 // comparisonOperatorNode is the node of a comparison (`= <> < > <= >=`) over a comparable operand

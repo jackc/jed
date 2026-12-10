@@ -44,11 +44,6 @@ var crossCheckOperatorDifferences = map[string][2]string{
 	"NULL + c_date": {"42883 42883: operator does not exist: unknown + date", "42725 42725: operator is not unique: unknown + date"},
 	"c_time + NULL": {"", "42725 42725: operator is not unique: time + unknown"},
 	"NULL + c_time": {"", "42725 42725: operator is not unique: unknown + time"},
-	// interval * / unknown: an integer of each width and decimal, none preferred, 42725 (PostgreSQL has
-	// only interval * float8 and answers NULL: expr/interval_scale.test).
-	"c_iv * NULL": {"", "42725 42725: operator is not unique: interval * unknown"},
-	"NULL * c_iv": {"", "42725 42725: operator is not unique: unknown * interval"},
-	"c_iv / NULL": {"", "42725 42725: operator is not unique: interval / unknown"},
 	// Every operand unknown, one a parameter: the hand-written i64 default, the matcher's 42725.
 	"NULL + $1": {"", "42725 42725: operator is not unique: unknown + unknown"},
 	"$1 + NULL": {"", "42725 42725: operator is not unique: unknown + unknown"},

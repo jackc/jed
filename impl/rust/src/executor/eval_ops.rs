@@ -805,8 +805,8 @@ pub(crate) fn array_get_slice(a: &ArrayVal, bounds: &[(Option<i64>, Option<i64>)
 /// - two different built-in scalars unify by PostgreSQL's `select_common_type` over the registered
 ///   categories, preferred flags and implicit casts ([`common_builtin_scalar`],
 ///   builtin-registration.md D9): integer widths promote to the widest, integer with `decimal` →
-///   `decimal`, `f32` with `f64` → `f64`, `bpchar` with `text` → the first; float never meets
-///   int/decimal (no implicit cast);
+///   `decimal`, `f32` with `f64` → `f64`, integer or `decimal` with a float → the float (the
+///   implicit cast, float.md §6), `bpchar` with `text` → the first;
 /// - two arrays unify element-wise when the elements differ only in integer width (a value no-op —
 ///   every integer is one `i64`); any other element difference is `None`;
 /// - two anonymous records (`ROW(…)` results) of the same arity unify field-wise by the same
@@ -815,8 +815,8 @@ pub(crate) fn array_get_slice(a: &ArrayVal, bounds: &[(Option<i64>, Option<i64>)
 ///   range, same named composite or same anonymous shape) — identical types ALWAYS unify, whatever
 ///   the family (`json`, `jsonb`, `jsonpath`, `date`, `interval`, ranges, composites, …).
 ///
-/// `None` is the caller's `42804`. Only the int→decimal and f32→f64 widenings change a value; the
-/// callers apply them.
+/// `None` is the caller's `42804`. Only the int→decimal, f32→f64 and int/decimal→float conversions
+/// change a value; the callers apply them.
 pub(crate) fn common_type(a: &ResolvedType, b: &ResolvedType) -> Option<ResolvedType> {
     use ResolvedType::*;
     match (a, b) {
@@ -848,8 +848,8 @@ fn builtin_scalar_of(t: &ResolvedType) -> Option<ScalarType> {
 /// implicit casts — not from a per-pair rule: types of different categories do not unify; the
 /// second becomes the candidate when the first is not preferred and an implicit cast reaches it one
 /// way only; the other must then reach the candidate. So integer widths promote to the widest, an
-/// integer with a decimal is decimal, f32 with f64 is f64, bpchar with text is the first (implicit
-/// both ways, bpchar.md §5), and int with float (no cast) does not unify.
+/// integer with a decimal is decimal, f32 with f64 is f64, an integer or decimal with a float is the
+/// float (float.md §6), and bpchar with text is the first (implicit both ways, bpchar.md §5).
 pub(crate) fn common_builtin_scalar(a: ScalarType, b: ScalarType) -> Option<ScalarType> {
     if a == b {
         return Some(a);
@@ -1114,23 +1114,27 @@ pub(crate) fn require_setop_equality(t: &ResolvedType) -> Result<()> {
 }
 
 /// Widen one value to a unified column type — the value side of `common_type`: an integer becomes a
-/// `decimal` (scale 0) and an `f32` becomes the exact `f64`; every other unification is a value
-/// no-op (integer-width promotion is free — all integers are `i64`).
-pub(crate) fn widen_to_unified(v: Value, to: &ResolvedType) -> Value {
-    match (to, v) {
+/// `decimal` (scale 0), an `f32` becomes the exact `f64`, and an integer or decimal takes its
+/// implicit cast to a float (22003 where a decimal overflows or underflows it, float.md §6); every
+/// other unification is a value no-op (integer-width promotion is free — all integers are `i64`).
+pub(crate) fn widen_to_unified(v: Value, to: &ResolvedType) -> Result<Value> {
+    Ok(match (to, v) {
         (ResolvedType::Decimal, Value::Int(n)) => Value::Decimal(Decimal::from_i64(n)),
         (ResolvedType::Float(ScalarType::Float64), Value::Float32(f)) => Value::Float64(f as f64),
+        (ResolvedType::Float(st), v @ (Value::Int(_) | Value::Decimal(_))) => {
+            return crate::executor::arith::numeric_to_float(&v, *st);
+        }
         // bpchar ↔ text (bpchar.md §5): text keeps its string as bpchar; bpchar strips to text.
         (ResolvedType::Bpchar, Value::Text(s)) => Value::Bpchar(s),
         (ResolvedType::Text, Value::Bpchar(s)) => {
             Value::Text(crate::value::bpchar_trim(&s).to_string())
         }
         (_, v) => v,
-    }
+    })
 }
 
 /// Convert each row's values in place to the unified set-operation column types (`widen_to_unified`
-/// — integer → decimal, f32 → f64, bpchar and text; a NULL stays NULL), an array column's each
+/// — integer → decimal, f32 → f64, integer or decimal → float, bpchar and text; a NULL stays NULL), an array column's each
 /// element so (types.md §4; a NULL array or element stays NULL, dimensions and bounds kept). Only
 /// columns whose type actually changed are touched; like the scalar conversions, the element-wise
 /// one charges nothing (cost.md §3).
@@ -1146,14 +1150,14 @@ pub(crate) fn coerce_setop_rows(
             }
             for row in rows.iter_mut() {
                 let v = std::mem::replace(&mut row[i], Value::Null);
-                row[i] = widen_array_to_unified(v, te);
+                row[i] = widen_array_to_unified(v, te)?;
             }
             continue;
         }
         if unify_widens(f, t) {
             for row in rows.iter_mut() {
                 let v = std::mem::replace(&mut row[i], Value::Null);
-                row[i] = widen_to_unified(v, t);
+                row[i] = widen_to_unified(v, t)?;
             }
         }
     }
@@ -1162,20 +1166,20 @@ pub(crate) fn coerce_setop_rows(
 
 /// Convert each element of the array `v` to the common element type `elem` by `widen_to_unified`; a
 /// NULL array is returned as is.
-fn widen_array_to_unified(v: Value, elem: &ResolvedType) -> Value {
+fn widen_array_to_unified(v: Value, elem: &ResolvedType) -> Result<Value> {
     let Value::Array(a) = v else {
-        return v;
+        return Ok(v);
     };
     let elements = a
         .elements
         .into_iter()
         .map(|el| widen_to_unified(el, elem))
-        .collect();
-    Value::Array(ArrayVal {
+        .collect::<Result<Vec<Value>>>()?;
+    Ok(Value::Array(ArrayVal {
         dims: a.dims,
         lbounds: a.lbounds,
         elements,
-    })
+    }))
 }
 
 /// Combine the operands' rows per the set operator + ALL flag (spec/design/grammar.md §25). Rows

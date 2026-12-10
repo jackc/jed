@@ -300,26 +300,6 @@ sql = "SELECT CAST(f64 '2.5' AS i32)"
 reason = "jed: float→int rounds HALF AWAY FROM ZERO (2.5 → 3) — jed's single engine-wide rounding mode, no float in the value path (float.md §5, decimal.md §3). PostgreSQL's float8→int4 cast applies rint() (round half to EVEN), so 2.5 → 2. A documented divergence on the cast's rounding mode (same half-away vs half-even split as the decimal casts)."
 
 [[override]]
-file = "types/float_mixed_width.test"
-sql = "SELECT id = b FROM t"
-reason = "jed: i32 vs f64 is not comparable (no `i32 = f64` operator, 42883) — float is a strict island; only the f32 → f64 widening is implicit (float.md §2/§6). PostgreSQL implicitly coerces the integer to double precision and compares."
-
-[[override]]
-file = "types/float_mixed_width.test"
-sql = "SELECT 1.5::decimal < a FROM t"
-reason = "jed: decimal vs f32 is not comparable (no `decimal < f32` operator, 42883) — float is a strict island (float.md §2/§6). PostgreSQL implicitly coerces the numeric to real and compares."
-
-[[override]]
-file = "types/float_mixed_width.test"
-sql = "SELECT id + b FROM t"
-reason = "jed: i32 + f64 has no operator, 42883 — float arithmetic requires both operands in the float family (float.md §5/§6). PostgreSQL implicitly coerces the integer to double precision and adds."
-
-[[override]]
-file = "types/float.test"
-sql = "SELECT id FROM t WHERE id = d"
-reason = "jed: i64 vs f64 is not comparable (no `i64 = f64` operator, 42883) — the strict type system requires an explicit cast across the int/float families (no implicit int→float promotion; float.md §2/§11). PostgreSQL implicitly coerces the bigint to double precision and compares, returning an (empty) result with no error."
-
-[[override]]
 file = "types/float.test"
 sql = "CREATE TABLE bad (k f64 PRIMARY KEY)"
 reason = "jed: a float PRIMARY KEY is rejected this slice (0A000), the documented narrowing every non-integer type takes — the float-order-preserving key encoding is authored but unexercised (float.md §10, encoding.md §2.8). PostgreSQL allows a double precision primary key."
@@ -338,42 +318,7 @@ file = "types/composite.test"
 sql = "SELECT ROW(1, 2) = ROW(1, 2, 3)"
 reason = "jed: comparing rows of different sizes is 42804 (datatype_mismatch — the comparison gate, composite.md §5). PostgreSQL raises 42601 (\"unequal number of entries in row expressions\"). A code-only divergence; both reject."
 
-# --- the anycompatible array surface (array-functions.md §2.1): jed binds the common element type
-# by its set-operation rule, where float never meets an integer or decimal (the float island,
-# float.md §6). PostgreSQL's anycompatible resolution widens both to float8.
-[[override]]
-file = "expr/array_compatible.test"
-sql = "SELECT xs || f FROM t"
-reason = "jed: an i32[] meeting an f64 has no common element type — float never meets an integer or decimal implicitly (the float island, float.md §6; grammar.md §25), so no `||` overload matches: 42883. PostgreSQL's anycompatible resolution widens the pair to float8 and returns {1,2,2.25}. The same strictness jed applies to `int UNION float` (42804) and mixed int/float arithmetic."
-
-[[override]]
-file = "expr/array_compatible.test"
-sql = "SELECT array_append(ds, f) FROM t"
-reason = "jed: a decimal[] meeting an f64 has no common element type (the float island, float.md §6; grammar.md §25): 42883. PostgreSQL's anycompatible resolution widens numeric with float8 to float8 and returns {1.5,2.25}."
-
-# --- two array types at a common-type site (types.md §4): their element types unify by jed's built-in
-# rule, where float never meets an integer or decimal (the float island, float.md §6).
-[[override]]
-file = "types/array_unify.test"
-sql = "SELECT d FROM t INTERSECT SELECT g FROM t"
-reason = "jed: decimal[] and f64[] have no common element type — float never meets decimal implicitly (the float island, float.md §6; grammar.md §25) — so the f64[] column cannot be converted: 42846, as for any two array types whose elements do not unify (types.md §4). PostgreSQL's implicit numeric → float8 cast makes float8[] the common type and returns the matching rows. The same strictness jed applies to `decimal UNION f64` (42804)."
-
-# The flat ARRAY[…] constructor's elements unify by the same built-in rule (array.md §1), COALESCE's.
-[[override]]
-file = "types/array_unify.test"
-sql = "SELECT ARRAY[1.5::f64, 2]"
-reason = "jed: an f64 beside an integer has no common type — float never meets an integer implicitly (the float island, float.md §6; types.md §4), so the ARRAY[…] elements do not unify: 42804, as for COALESCE(1.5::f64, 2). PostgreSQL's implicit integer → float8 cast makes float8[] the common type and returns {1.5,2}."
-
-[[override]]
-file = "types/array_unify.test"
-sql = "SELECT ARRAY[1.5::decimal, 2.5::f64]"
-reason = "jed: a decimal beside an f64 has no common type — float never meets decimal implicitly (the float island, float.md §6; types.md §4): 42804. PostgreSQL's implicit numeric → float8 cast makes float8[] the common type and returns {1.5,2.5}."
-
-[[override]]
-file = "types/array_unify.test"
-sql = "SELECT ARRAY[a, g] FROM e"
-reason = "jed: an i32 column beside an f64 column has no common type — an integer value never becomes a float (the float island, float.md §6; types.md §4): 42804. PostgreSQL's implicit integer → float8 cast makes float8[] the common type and returns the rows."
-
+# --- an unconvertible pair at a type-unification position: 42804, where PostgreSQL says 42846.
 [[override]]
 file = "types/array_unify.test"
 sql = "SELECT ARRAY['[1,2)'::int4range, '[1,2)'::int8range]"
@@ -417,39 +362,26 @@ reason = "jed: a recursive CTE's record column keeps the anchor's static field l
 # integer through its preferred numeric type float8. Same digits for an integral result but the `D`
 # tag instead of `R`; different digits for the transcendentals (decimal's 16-significant-digit scale
 # vs float8's shortest round-trip). A deliberate, documented divergence: integer -> decimal is the
-# only lossless target, and the float island keeps a column out of float8 (arg-coercion.md §6.2).
+# only lossless target, so an exact input keeps an exact result (arg-coercion.md §6.2).
 [[override]]
 file = "expr/float_math.test"
 sql = "SELECT sqrt(4)"
-reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to a constant entering the float family (cost 4): an integer takes the decimal overload, so sqrt(4) is numeric 2.000000000000000 (the exact kernel, decimal.md §8). PostgreSQL casts int -> double precision and returns 2 (`R`). A documented divergence (arg-coercion.md §6)."
+reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to integer -> float (cost 4): an integer takes the decimal overload, so sqrt(4) is numeric 2.000000000000000 (the exact kernel, decimal.md §8). PostgreSQL casts int -> double precision and returns 2 (`R`). A documented divergence (arg-coercion.md §6)."
 
 [[override]]
 file = "expr/numeric_transcendental.test"
 sql = "SELECT sqrt(2)"
-reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to a constant entering the float family (cost 4): an integer takes the decimal overload, so sqrt(2) is numeric 1.414213562373095. PostgreSQL casts int -> double precision and returns 1.4142135623730951 (`R`). A documented value divergence (arg-coercion.md §6)."
+reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to integer -> float (cost 4): an integer takes the decimal overload, so sqrt(2) is numeric 1.414213562373095. PostgreSQL casts int -> double precision and returns 1.4142135623730951 (`R`). A documented value divergence (arg-coercion.md §6)."
 
 [[override]]
 file = "expr/numeric_transcendental.test"
 sql = "SELECT ln(2)"
-reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to a constant entering the float family (cost 4): an integer takes the decimal overload, so ln(2) is numeric 0.6931471805599453. PostgreSQL casts int -> double precision and returns float8 0.6931471805599453 (`R`). A documented divergence (arg-coercion.md §6)."
+reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to integer -> float (cost 4): an integer takes the decimal overload, so ln(2) is numeric 0.6931471805599453. PostgreSQL casts int -> double precision and returns float8 0.6931471805599453 (`R`). A documented divergence (arg-coercion.md §6)."
 
 [[override]]
 file = "expr/numeric_transcendental.test"
 sql = "SELECT power(2, 10)"
-reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to a constant entering the float family (cost 4): an integer takes the decimal overload, so power(2, 10) is numeric 1024.0000000000000. PostgreSQL casts both integers to double precision and returns 1024 (`R`). A documented value divergence (arg-coercion.md §6)."
-
-# --- a float VALUE never meets an integer value (functions.md §9.2, arg-coercion.md §3): only a
-# numeric LITERAL adapts to a float argument, exactly as for the arithmetic operators (float.md §6).
-# PostgreSQL casts the integer to double precision implicitly.
-[[override]]
-file = "expr/mixed_numeric_args.test"
-sql = "SELECT power(f, i) FROM mn WHERE id = 1"
-reason = "jed: float is a strict island (float.md §6) — an i32 column does not implicitly become f64, so no power overload matches (42883); only an integer/decimal literal adapts to the float argument. PostgreSQL casts int -> double precision and returns 8."
-
-[[override]]
-file = "expr/mixed_numeric_args.test"
-sql = "SELECT width_bucket(f, i, 10, 5) FROM mn WHERE id = 1"
-reason = "jed: float is a strict island (float.md §6) — an i32 column bound does not implicitly become f64 beside an f64 operand, so no width_bucket form matches (42883); only literal bounds adapt. PostgreSQL casts int -> double precision and returns 2."
+reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to integer -> float (cost 4): an integer takes the decimal overload, so power(2, 10) is numeric 1024.0000000000000. PostgreSQL casts both integers to double precision and returns 1024 (`R`). A documented value divergence (arg-coercion.md §6)."
 
 # --- the `%` (modulo) operator over floats is a jed extension (IEEE fmod, float.md §4).
 # PostgreSQL ships no `%` operator for double precision / real (only mod() over numeric/int), so
@@ -1107,7 +1039,7 @@ reason = "jed: a set operation with COLLATE in the trailing ORDER BY -- PostgreS
 [[override]]
 file = "expr/numeric_functions.test"
 sql = "SELECT sign(2)"
-reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to a constant entering the float family (cost 4): an integer takes the decimal overload, so sign(2) is numeric 1 (`D`). PostgreSQL resolves sign(int) to float8 (its preferred numeric type) and returns 1 (`R`). A documented result-type divergence (arg-coercion.md §6)."
+reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to integer -> float (cost 4): an integer takes the decimal overload, so sign(2) is numeric 1 (`D`). PostgreSQL resolves sign(int) to float8 (its preferred numeric type) and returns 1 (`R`). A documented result-type divergence (arg-coercion.md §6)."
 
 # --- ceil/floor/trunc over an integer: jed returns decimal/numeric (the `D` tag), like round(int) —
 # the argument-coercion pass selects the decimal row (arg-coercion.md §6). PostgreSQL has no single-arg ceil/floor/trunc(integer); it resolves the call to
@@ -1136,37 +1068,32 @@ reason = "jed: trunc() over a single integer argument returns decimal/numeric (t
 [[override]]
 file = "expr/arg_coercion.test"
 sql = "SELECT exp(1), log10(100), log(100), log(2, 8), pow(2, 3)"
-reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to a constant entering the float family (cost 4): an integer takes the decimal overload, so every column is numeric (`D`). PostgreSQL resolves the integers through float8 (`R`), except log(int) and log(int, int), which it has only over numeric. A documented divergence (arg-coercion.md §6)."
+reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to integer -> float (cost 4): an integer takes the decimal overload, so every column is numeric (`D`). PostgreSQL resolves the integers through float8 (`R`), except log(int) and log(int, int), which it has only over numeric. A documented divergence (arg-coercion.md §6)."
 
 [[override]]
 file = "expr/arg_coercion.test"
 sql = "SELECT sign(-5), sign(0), scale(5), min_scale(5), trim_scale(5)"
-reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to a constant entering the float family (cost 4): an integer takes the decimal overload, so sign is numeric (`D`); PostgreSQL resolves sign(int) through float8 (`R`). scale/min_scale/trim_scale exist only over numeric in both engines and agree. A documented divergence (arg-coercion.md §6)."
+reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to integer -> float (cost 4): an integer takes the decimal overload, so sign is numeric (`D`); PostgreSQL resolves sign(int) through float8 (`R`). scale/min_scale/trim_scale exist only over numeric in both engines and agree. A documented divergence (arg-coercion.md §6)."
 
 [[override]]
 file = "expr/arg_coercion.test"
 sql = "SELECT round(5, 2), round(7), ceil(7), ceiling(7), floor(-7)"
-reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to a constant entering the float family (cost 4): an integer takes the decimal overload, so round/ceil/ceiling/floor over an integer are numeric (`D`); PostgreSQL resolves the one-argument forms through float8 (`R`). round(int, int) is numeric in both. A documented divergence (arg-coercion.md §6)."
+reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to integer -> float (cost 4): an integer takes the decimal overload, so round/ceil/ceiling/floor over an integer are numeric (`D`); PostgreSQL resolves the one-argument forms through float8 (`R`). round(int, int) is numeric in both. A documented divergence (arg-coercion.md §6)."
 
 [[override]]
 file = "expr/arg_coercion.test"
 sql = "SELECT sqrt(i), sign(s), power(b, 2), round(b, 1), scale(b) FROM ac WHERE id = 1"
-reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to a constant entering the float family (cost 4): an integer takes the decimal overload, and an integer VALUE converts the same way at scale 0, so sqrt/sign/power are numeric (`D`). PostgreSQL resolves them through float8 (`R`); round(int, int) and scale agree. A documented divergence (arg-coercion.md §6)."
+reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to integer -> float (cost 4): an integer takes the decimal overload, and an integer VALUE converts the same way at scale 0, so sqrt/sign/power are numeric (`D`). PostgreSQL resolves them through float8 (`R`); round(int, int) and scale agree. A documented divergence (arg-coercion.md §6)."
 
 [[override]]
 file = "expr/arg_coercion.test"
 sql = "SELECT power(NULL, 2)"
-reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to a constant entering the float family (cost 4): an integer takes the decimal overload; the bare NULL adopts the selected decimal row, so the NULL is numeric (`D`). PostgreSQL resolves power(unknown, int) to float8 (`R`). A documented divergence (arg-coercion.md §6)."
-
-[[override]]
-file = "expr/arg_coercion.test"
-sql = "SELECT sin(i) FROM ac WHERE id = 1"
-reason = "jed: float is a strict island (float.md §6) — an integer VALUE never becomes a float, so the float-only sin has no admissible overload (42883); only a numeric constant enters the float family (arg-coercion.md §3). PostgreSQL casts int -> double precision implicitly and returns a value."
+reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to integer -> float (cost 4): an integer takes the decimal overload; the bare NULL adopts the selected decimal row, so the NULL is numeric (`D`). PostgreSQL resolves power(unknown, int) to float8 (`R`). A documented divergence (arg-coercion.md §6)."
 
 [[override]]
 file = "expr/arg_coercion.test"
 sql = "SELECT sqrt(i) FROM ac WHERE id = 1"
-reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to a constant entering the float family (cost 4): an integer takes the decimal overload, so sqrt(i) is numeric 3.000000000000000 (`D`). PostgreSQL resolves it through float8 and returns 3 (`R`). A documented divergence (arg-coercion.md §6)."
+reason = "jed: the argument-coercion pass (arg-coercion.md §4) prefers integer -> decimal (cost 3) to integer -> float (cost 4): an integer takes the decimal overload, so sqrt(i) is numeric 3.000000000000000 (`D`). PostgreSQL resolves it through float8 and returns 3 (`R`). A documented divergence (arg-coercion.md §6)."
 
 
 # --- regexp_* flag set: jed's RE2-able flavor (regex.md §1/§8b) knows only the `i` and `g` flags,
@@ -1403,14 +1330,6 @@ reason = "jed: no age(date, date) overload — jed has no implicit date → time
 file = "expr/age.test"
 sql = "SELECT age(timestamp '2024-03-01', timestamptz '2024-01-31 00:00:00+00')"
 reason = "jed: no mixed age(timestamp, timestamptz) overload — jed has no implicit timestamp → timestamptz cast in function resolution (timezones.md §9.1), so 42883; cast explicitly. PostgreSQL implicitly casts the timestamp to timestamptz."
-
-# --- width_bucket(operand, thresholds): the operand pairs with the element type by jed's comparison
-# matrix (array-functions.md §14), where float is a strict island (float.md §6) — a typed integer
-# against float thresholds has no common type in jed.
-[[override]]
-file = "expr/width_bucket_array.test"
-sql = "SELECT width_bucket(5::i64, ARRAY[1.5, 2.5]::f64[])"
-reason = "jed: a typed integer operand and f64 thresholds are not comparable (no implicit int→float promotion — the float strict island, float.md §6), so width_bucket(anycompatible, anycompatiblearray) finds no common type and is 42883. PostgreSQL unifies bigint with double precision and returns 2. A bare integer literal adapts to the element type and resolves in both engines."
 
 # --- Whole-row references (grammar.md §15): the anonymous record cannot be stored.
 [[override]]
@@ -1820,17 +1739,17 @@ sql = "WITH d AS (DELETE FROM ap WHERE id = 1 RETURNING id) INSERT INTO ac SELEC
 reason = "jed: inside a data-modifying WITH the foreign-key CHECKS wait for the end of the statement, but referential ACTIONS run with the sub-statement that fires them (writable-cte.md §7). The DELETE's ON DELETE CASCADE runs before the primary inserts child 100, so child 100 is an orphan at the end of the statement (23503). PostgreSQL fires the cascade as an end-of-statement trigger, after the insert, so it deletes child 100 as well and the statement succeeds. PostgreSQL leaves the sub-statement order unspecified; jed's deterministic order runs actions in place."
 
 # --- FOREIGN KEY cross-type pairing (constraints.md §6.2 step 5, §6.7). PostgreSQL accepts these
-# pairs through an implicit cast to float8 or its cross-type datetime equalities; jed keeps the same
-# type islands its comparison matrix keeps, so each is 42804.
+# pairs through an implicit cast to float8 or its cross-type datetime equalities; jed pairs only an
+# exact equality its comparison matrix defines, so each is 42804.
 [[override]]
 file = "ddl/foreign_key_cross_type.test"
 sql = "CREATE TABLE cx1 (v i32 REFERENCES pf8)"
-reason = "jed pairs foreign-key columns only when its comparison matrix defines their equality (constraints.md §6.2 step 5, §6.7; spec/types/compare.toml). PostgreSQL accepts an integer referencing float8 by casting the integer to float8 implicitly, a lossy comparison (many i64 values equal one f64). jed's float is a strict comparison island (float.md §3): i32 = f64 is itself 42804, so the FK pairing is too."
+reason = "jed pairs foreign-key columns only when its comparison matrix defines their equality (constraints.md §6.2 step 5, §6.7; spec/types/compare.toml). PostgreSQL accepts an integer referencing float8 by casting the integer to float8 implicitly, a lossy comparison (many i64 values equal one f64). jed compares i32 = f64 through the same implicit cast (float.md §6), but pairs foreign-key columns only by an exact equality, each value equal to at most one key of the other type, which the parent-side key probe relies on (constraints.md §6.5), so the FK pairing is 42804."
 
 [[override]]
 file = "ddl/foreign_key_cross_type.test"
 sql = "CREATE TABLE cx2 (v decimal REFERENCES pf8)"
-reason = "jed pairs foreign-key columns only when its comparison matrix defines their equality (constraints.md §6.2 step 5, §6.7; spec/types/compare.toml). PostgreSQL accepts a numeric referencing float8 by casting the numeric to float8 implicitly, a rounding comparison. jed's float is a strict comparison island (float.md §3): decimal = f64 is itself 42804, so the FK pairing is too."
+reason = "jed pairs foreign-key columns only when its comparison matrix defines their equality (constraints.md §6.2 step 5, §6.7; spec/types/compare.toml). PostgreSQL accepts a numeric referencing float8 by casting the numeric to float8 implicitly, a rounding comparison. jed compares decimal = f64 through the same implicit cast (float.md §6), but pairs foreign-key columns only by an exact equality, each value equal to at most one key of the other type, which the parent-side key probe relies on (constraints.md §6.5), so the FK pairing is 42804."
 
 [[override]]
 file = "ddl/foreign_key_cross_type.test"
@@ -2194,11 +2113,6 @@ reason = "jed: a bare string literal never becomes a boolean (types.md §5, stri
 # --- a bare integer literal beside a float anchor in a recursive CTE (cte/recursive_errors.test) ------
 # A recursive CTE unifies its terms as a UNION of them would (recursive-cte.md §2).
 
-[[override]]
-file = "cte/recursive_errors.test"
-sql = "WITH RECURSIVE c(x, n) AS (SELECT 1.5::f64, 1 UNION ALL SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c"
-reason = "jed: the bare integer literal is i32 (types.md §6), and f64 and i32 have no common type (no implicit int→float promotion, the float island of float.md §6), so the UNION of the two terms is 42804, as SELECT 1.5::f64 UNION SELECT 2 is. PostgreSQL unifies int4 to float8 and returns rows."
-
 
 # --- Operator, aggregate and cast definitions (builtin-registration.md D12 item 7, step D12b): jed's
 # narrower surface (the D8 closures, a selectivity class for RESTRICT, no parallel or moving
@@ -2444,3 +2358,9 @@ reason = "jed: one kind per name (builtin-registration.md D10): renaming a windo
 file = "types/create_function_window_jed.test"
 sql = "CREATE OPERATOR ### (LEFTARG = i64, RIGHTARG = i64, FUNCTION = my_lag)"
 reason = "jed: an operator, aggregate or cast calls a scalar function, so a window function's name does not resolve there (42883), as a set-returning function's does not. PostgreSQL accepts a window function as an operator's function and fails when the operator is used."
+
+# --- interval * float8 (interval.md §5): jed has no infinite interval.
+[[override]]
+file = "expr/interval_scale_float.test"
+sql = "SELECT INTERVAL '1 day' * CAST('Infinity' AS f64)"
+reason = "jed has no infinite interval (interval.md §1), so a nonzero interval times an infinite factor, which PostgreSQL's interval_mul returns as the infinite interval, is 22008 interval out of range: the same rule jed applies to every infinite interval result. A zero interval times an infinity is 22008 in both."

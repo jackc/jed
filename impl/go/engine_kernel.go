@@ -471,10 +471,10 @@ func operatorRowBinders(arith func(binaryOp) kernelBinder, neg kernelBinder) map
 	} {
 		m[name] = arith(opSub)
 	}
-	for _, name := range []string{"interval_mul_integer", "integer_mul_interval", "interval_mul_decimal", "decimal_mul_interval"} {
+	for _, name := range []string{"interval_mul", "mul_d_interval"} {
 		m[name] = arith(opMul)
 	}
-	m["interval_div_integer"], m["interval_div_decimal"] = arith(opDiv), arith(opDiv)
+	m["interval_div"] = arith(opDiv)
 	return m
 }
 

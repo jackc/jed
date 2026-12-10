@@ -8,7 +8,8 @@
 //!
 //! This is a §8 determinism hotspot: the fractional-unit cascade, the µs rounding (half away
 //! from zero — the engine's one mode), and the render format must be byte-identical across the
-//! Rust/Go/TS cores. All cascade arithmetic is exact integer math (no float in the value path).
+//! Rust/Go/TS cores. Parsing and the span are exact integer math; `× / f64` scaling is
+//! PostgreSQL's IEEE double sequence (`interval_scale`).
 
 use crate::datetime_units_gen::{INTERVAL_QUALIFIERS, IntervalQualifier};
 use crate::error::{EngineError, Result, SqlState};
@@ -117,157 +118,77 @@ impl Interval {
     }
 }
 
-/// gcd of `|a|` and `|b|` (Euclid). Used to reduce a factor fraction to lowest terms so the
-/// exact `×÷` cascade does not overflow on a factor like `2.0` (= 20/10 → 2/1).
-fn igcd(mut a: i128, mut b: i128) -> i128 {
-    a = a.abs();
-    b = b.abs();
-    while b != 0 {
-        let t = a % b;
-        a = b;
-        b = t;
+/// `interval * f64` (`div` false) or `interval / f64` (`div` true), PostgreSQL's `interval_mul` /
+/// `interval_div` (timestamp.c) step for step in IEEE double (spec/design/interval.md §5): each of
+/// months and days is scaled and truncated toward zero (C's `(int32)`), the fractional months
+/// cascade into days and the fractional days into the time with PG's two TSROUND quantizations (to
+/// 1e-6, ties to even — C `rint`), a seconds remainder of 24 h or more moves its whole days up, and
+/// the time is `rint(time × factor + remainder)`. Every operation is one correctly rounded IEEE
+/// operation in PG's order, so the cores agree byte for byte and equal PostgreSQL. A zero divisor
+/// traps `22012`; a NaN factor, an infinite multiplier (PG's infinite interval, which jed does not
+/// have) and any field beyond `i32`/`i64` trap `22008`, as does a result equal to PG's -infinity
+/// sentinel. Dividing by an infinity is the regular code, a zero interval.
+pub fn interval_scale(span: &Interval, factor: f64, div: bool) -> Result<Interval> {
+    const DAYS_PER_MONTH_F: f64 = 30.0;
+    const SECS_PER_DAY_F: f64 = 86400.0;
+    const USECS_PER_SEC_F: f64 = 1_000_000.0;
+    let oor = || field_overflow("interval out of range");
+    if div && factor == 0.0 {
+        return Err(EngineError::new(
+            SqlState::DivisionByZero,
+            "division by zero",
+        ));
     }
-    a
-}
-
-/// The maximum integer and significant fractional digits of an `interval × / number` factor
-/// (spec/design/interval.md §6). Rounded products use bounded quotient/remainder arithmetic
-/// where their common numerator can exceed i128 despite a representable result.
-const MAX_INT_DIGITS: usize = 18;
-const MAX_FRAC_DIGITS: usize = 18;
-/// TSROUND's 1e-6 quantum, applied to the fractional-month days (micro-days).
-const MICRO_DAYS_PER_DAY: i128 = 1_000_000;
-
-/// Parse a canonical decimal string `[-]int[.frac]` into an exact fraction `(num, den)` with
-/// `den = 10^len(frac) > 0` (the value = num/den). Trailing fractional zeros are stripped first
-/// (`1.0000000000` is the factor `1`, as it is for PG's double), then the digit counts are capped
-/// so the i128 cascade stays well-defined; an over-long factor traps `22008` (a documented bound —
-/// spec/design/interval.md §6 — beyond what PG's `double` represents).
-pub fn parse_factor_decimal(s: &str) -> Result<(i128, i128)> {
-    let neg = s.starts_with('-');
-    let body = s.strip_prefix('-').unwrap_or(s);
-    let (int_part, frac_part) = match body.split_once('.') {
-        Some((i, f)) => (i, f.trim_end_matches('0')),
-        None => (body, ""),
-    };
-    if int_part.len() > MAX_INT_DIGITS || frac_part.len() > MAX_FRAC_DIGITS {
-        return Err(field_overflow("interval factor has too many digits"));
+    if factor.is_nan() || (!div && factor.is_infinite()) {
+        return Err(oor());
     }
-    let digits: String = format!("{int_part}{frac_part}");
-    let mag: i128 = digits
-        .parse()
-        .map_err(|_| field_overflow("interval factor out of range"))?;
-    let num = if neg { -mag } else { mag };
-    let den = 10i128.pow(frac_part.len() as u32);
-    Ok((num, den))
-}
+    let scale = |x: f64| if div { x / factor } else { x * factor };
+    // TSROUND: rint(j × 1e6) / 1e6, ties to even.
+    let tsround = |j: f64| (j * USECS_PER_SEC_F).round_ties_even() / USECS_PER_SEC_F;
+    // FLOAT8_FITS_IN_INT32 / INT64: x in [MIN, -MIN).
+    let fits_i32 = |x: f64| x >= i32::MIN as f64 && x < -(i32::MIN as f64);
+    let fits_i64 = |x: f64| x >= i64::MIN as f64 && x < -(i64::MIN as f64);
 
-/// The `×÷` cascade (spec/design/interval.md §5): multiply each field by `fnum/fden` (`fden > 0`),
-/// truncating the whole months/days like PostgreSQL's `(int32)` casts and cascading the fractional
-/// part months→days→micros exactly as PG's `interval_mul` / `interval_div` do — including the two
-/// TSROUND quantizations (the fractional-month days to 1e-6 day, the seconds remainder to 1 µs,
-/// both rounded half to even like C `rint`) and the move of whole days out of a seconds remainder
-/// of 24 h or more. The arithmetic is EXACT rational math in i128 (PG's is `double`), so the cores
-/// agree byte-for-byte and differ from PG only where its double lands on the other side of a
-/// quantum boundary. A field beyond `i32`/`i64` traps `22008`; oversized intermediate numerators
-/// are avoided by quotient/remainder decomposition rather than rejected as field overflows.
-pub fn mul_by_fraction(iv: &Interval, fnum: i128, fden: i128) -> Result<Interval> {
-    let g = igcd(fnum, fden).max(1);
-    let fnum = fnum / g;
-    let fden = fden / g;
-    let of = || field_overflow("interval out of range");
+    let result_double = scale(span.months as f64);
+    if result_double.is_nan() || !fits_i32(result_double) {
+        return Err(oor());
+    }
+    let result_month = result_double as i32;
+    let result_double = scale(span.days as f64);
+    if result_double.is_nan() || !fits_i32(result_double) {
+        return Err(oor());
+    }
+    let mut result_day = result_double as i32;
 
-    let m = iv.months as i128;
-    let d = iv.days as i128;
-    let u = iv.micros as i128;
-
-    // result.month = trunc(m × factor); the fractional months cascade to days.
-    let m_total = m.checked_mul(fnum).ok_or_else(of)?;
-    let r_month = m_total / fden;
-    let frac_month = m_total - r_month * fden; // over fden
-    // month_remainder_days = TSROUND(frac_month/fden × 30): quantized to micro-days, half to even.
-    let mrd_q = round_half_even_div(
-        frac_month
-            .checked_mul(DAYS_PER_MONTH as i128 * MICRO_DAYS_PER_DAY)
-            .ok_or_else(of)?,
-        fden,
+    let month_remainder_days =
+        tsround((scale(span.months as f64) - result_month as f64) * DAYS_PER_MONTH_F);
+    let mut sec_remainder = tsround(
+        (scale(span.days as f64) - result_day as f64 + month_remainder_days
+            - (month_remainder_days as i32) as f64)
+            * SECS_PER_DAY_F,
     );
-    let mrd_whole = mrd_q / MICRO_DAYS_PER_DAY;
-    let mrd_frac = mrd_q - mrd_whole * MICRO_DAYS_PER_DAY; // micro-days
-
-    // result.day = trunc(d × factor); its fraction (over fden) joins the month remainder's.
-    let d_total = d.checked_mul(fnum).ok_or_else(of)?;
-    let mut r_day = d_total / fden;
-    let day_frac = d_total - r_day * fden; // over fden
-    // sec_remainder = TSROUND((day_frac/fden + mrd_frac/1e6) × 86 400): quantized to µs, half to
-    // even. mrd_frac × 86 400 is already whole µs, so add it after dividing the day fraction.
-    let mut sec_rem =
-        round_scaled_fraction(day_frac, MICROS_PER_DAY as i128, fden, mrd_frac * 86_400); // µs
-    // A remainder of 24 h or more (rounding, or the month cascade on top of the day fraction)
-    // moves its whole days up into the days field.
-    if sec_rem.abs() >= MICROS_PER_DAY as i128 {
-        let whole = sec_rem / MICROS_PER_DAY as i128;
-        r_day = r_day.checked_add(whole).ok_or_else(of)?;
-        sec_rem -= whole * MICROS_PER_DAY as i128;
+    if sec_remainder.abs() >= SECS_PER_DAY_F {
+        let whole = (sec_remainder / SECS_PER_DAY_F) as i32;
+        result_day = result_day.checked_add(whole).ok_or_else(oor)?;
+        sec_remainder -= (whole * SECS_PER_DAY_F as i32) as f64;
     }
-    r_day = r_day.checked_add(mrd_whole).ok_or_else(of)?;
-
-    // result.time = rint(u × factor + sec_remainder).
-    let time_num = u.checked_mul(fnum).ok_or_else(of)?;
-    let r_time = round_scaled_fraction(time_num, 1, fden, sec_rem);
-
-    Ok(Interval {
-        months: i32::try_from(r_month).map_err(|_| field_overflow("interval out of range"))?,
-        days: i32::try_from(r_day).map_err(|_| field_overflow("interval out of range"))?,
-        micros: i64::try_from(r_time).map_err(|_| field_overflow("interval out of range"))?,
-    })
-}
-
-/// Round `num * scale / den + offset` without materializing the potentially overflowing
-/// common numerator. The factor cap bounds `den` by 10^36, so doubling a remainder and
-/// adding another remainder fits i128. Only the day-to-microsecond product needs this
-/// bounded binary multiplication fallback; ordinary inputs keep the direct arithmetic path.
-fn round_scaled_fraction(num: i128, scale: i128, den: i128, offset: i128) -> i128 {
-    let (q, r) = if let Some(product) = num.checked_mul(scale) {
-        (product / den, product % den)
-    } else {
-        let magnitude = num.abs();
-        let whole = magnitude / den;
-        let fraction = magnitude % den;
-        let mut q = 0i128;
-        let mut r = 0i128;
-        for bit in (0..128 - scale.leading_zeros()).rev() {
-            q *= 2;
-            r *= 2;
-            if (scale >> bit) & 1 != 0 {
-                q += whole;
-                r += fraction;
-            }
-            q += r / den;
-            r %= den;
-        }
-        if num < 0 { (-q, -r) } else { (q, r) }
+    result_day = result_day
+        .checked_add(month_remainder_days as i32)
+        .ok_or_else(oor)?;
+    let result_double =
+        (scale(span.micros as f64) + sec_remainder * USECS_PER_SEC_F).round_ties_even();
+    if result_double.is_nan() || !fits_i64(result_double) {
+        return Err(oor());
+    }
+    let r = Interval {
+        months: result_month,
+        days: result_day,
+        micros: result_double as i64,
     };
-    let q = q + offset;
-    let twice = r.abs() * 2;
-    if twice > den || (twice == den && q % 2 != 0) {
-        q + r.signum()
-    } else {
-        q
+    if r.months == i32::MIN && r.days == i32::MIN && r.micros == i64::MIN {
+        return Err(oor());
     }
-}
-
-/// Round `num / den` (`den > 0`) to the nearest integer, ties to even — C `rint` under the
-/// default rounding mode, which PostgreSQL's `interval_mul`/`interval_div` and TSROUND use.
-fn round_half_even_div(num: i128, den: i128) -> i128 {
-    let q = num / den;
-    let r = num - q * den;
-    let twice = r.abs() * 2;
-    if twice > den || (twice == den && q % 2 != 0) {
-        if num >= 0 { q + 1 } else { q - 1 }
-    } else {
-        q
-    }
+    Ok(r)
 }
 
 /// `ts + iv` (or `ts - iv` with `subtract`) for a ZONELESS operand — a `timestamp`, or a date

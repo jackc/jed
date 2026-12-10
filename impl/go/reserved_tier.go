@@ -426,6 +426,14 @@ func (t *reservedTier) indexOperatorKernels() {
 		}
 		var tuples [][2]scalarType
 		switch {
+		case len(o.ArgTypes) == 2:
+			// A row narrowed to one type tuple (catalog.toml arg_types: interval * f64).
+			a, aok := scalarTypeFromName(o.ArgTypes[0])
+			b, bok := scalarTypeFromName(o.ArgTypes[1])
+			if !aok || !bok {
+				panic("BUG: catalog operator " + o.Name + " names an unknown arg_types type")
+			}
+			tuples = append(tuples, [2]scalarType{a, b})
 		case o.Arity == 1:
 			for _, a := range members(o.ArgFamilies[0]) {
 				tuples = append(tuples, [2]scalarType{a, scalarNone})

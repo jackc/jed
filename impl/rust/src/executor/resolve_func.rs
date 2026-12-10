@@ -337,20 +337,26 @@ pub(crate) fn resolve_width_bucket(
     if !matches!(tys[3], ResolvedType::Int(_) | ResolvedType::Null) {
         return Err(no_func_overload("width_bucket"));
     }
-    // The value trio is EITHER all float (+NULL) → the float kernel, OR all integer/decimal
-    // (+NULL) → the numeric kernel; a float mixed with a decimal/integer VALUE is 42883, while a
-    // numeric literal beside a float operand adapts to f64 (functions.md §9.2).
+    // The value trio is EITHER any float (+NULL) → the float kernel, a numeric literal adapting to
+    // the float and an integer or decimal value taking its implicit cast (float.md §6), OR all
+    // integer/decimal (+NULL) → the numeric kernel (functions.md §9.2).
     let any_float = tys[..3].iter().any(|t| matches!(t, ResolvedType::Float(_)));
     for i in 0..3 {
         if any_float {
             if matches!(tys[i], ResolvedType::Float(_) | ResolvedType::Null) {
                 continue;
             }
-            let Some((_, target)) =
-                cheapest_coercion(&arg_source(&args[i], &tys[i]), |to| to.is_float())
-            else {
+            let src = arg_source(&args[i], &tys[i]);
+            let Some((_, target)) = cheapest_coercion(&src, |to| to.is_float()) else {
                 continue;
             };
+            if matches!(src, ArgSource::Typed(_)) {
+                // An integer or decimal value takes its implicit cast (float.md §6).
+                let r = std::mem::replace(&mut rargs[i], RExpr::ConstNull);
+                rargs[i] = cast_to_float(r, &tys[i], target);
+                tys[i] = resolved_type_of(target);
+                continue;
+            }
             let (r, t) = resolve(scope, &args[i], Some(target), agg, params)?;
             rargs[i] = r;
             tys[i] = t;
@@ -1828,6 +1834,12 @@ pub(crate) fn match_coerced<'r>(
             let arg = std::mem::replace(&mut rargs[i], RExpr::ConstNull);
             rargs[i] = cast_to_text(arg, ResolvedType::Bpchar, ScalarType::Text, None, params)?;
             tys[i] = ResolvedType::Text;
+        } else if to.is_float() && is_int_or_decimal(&tys[i]) {
+            // An integer or decimal value into a float slot takes its implicit cast (casts.toml,
+            // float.md §6): a cast node ahead of the call, charged as a cast, as PostgreSQL's.
+            let arg = std::mem::replace(&mut rargs[i], RExpr::ConstNull);
+            rargs[i] = cast_to_float(arg, &tys[i], to);
+            tys[i] = resolved_type_of(to);
         } else {
             tys[i] = resolved_type_of(to);
         }
@@ -6233,13 +6245,9 @@ fn array_ctor_node(
     let mut widen_ints = false;
     for (node, t) in nodes.iter_mut().zip(elem_types.iter_mut()) {
         match (&common, &*t, &*node) {
-            (
-                ResolvedType::Float(ScalarType::Float64),
-                ResolvedType::Float(ScalarType::Float32),
-                _,
-            ) => {
+            (ResolvedType::Float(st), _, _) if *t != common && !matches!(t, ResolvedType::Null) => {
                 let n = std::mem::replace(node, RExpr::ConstNull);
-                *node = widen_float_to_f64(n, t);
+                *node = cast_to_float(n, t, *st);
                 *t = common.clone();
             }
             (ResolvedType::Decimal, ResolvedType::Int(_), RExpr::ConstInt(n)) => {
@@ -7533,7 +7541,7 @@ fn resolve_node(
                     row_valued: false,
                     points: None,
                     attempt_safe: params.last_subquery_attempt_safe,
-                    host_elem_cast: None,
+                    elem_cast: None,
                 },
                 out_type,
             ))
@@ -7551,7 +7559,7 @@ fn resolve_node(
                     row_valued: false,
                     points: None,
                     attempt_safe: params.last_subquery_attempt_safe,
-                    host_elem_cast: None,
+                    elem_cast: None,
                 },
                 ResolvedType::Bool,
             ))
@@ -7571,10 +7579,18 @@ fn resolve_node(
                 plan_membership_subquery(scope, lhs, query, agg, params)?;
             // Different host types are reconciled by an implicit cast, as for `=` (host-types.md
             // §5.2).
-            let (rlhs, lt, elem, host_elem_cast) = if row_valued {
+            let (rlhs, lt, elem, elem_cast) = if row_valued {
                 (rlhs, lt, elem, None)
             } else {
-                reconcile_host_membership(scope, rlhs, lt, elem, params)
+                let (rlhs, lt, elem, cast) =
+                    reconcile_host_membership(scope, rlhs, lt, elem, params);
+                let (rlhs, lt, elem, float) = float_membership_operands(rlhs, lt, elem);
+                (
+                    rlhs,
+                    lt,
+                    elem,
+                    if float { Some(ElemCast::Float) } else { cast },
+                )
             };
             classify_comparable(&lt, &elem)
                 .map_err(|e| comparison_operator_error(e, "=", &lt, &elem))?;
@@ -7593,8 +7609,9 @@ fn resolve_node(
                     points,
                     // The conversion runs host code when the body runs, so a discarded lane
                     // attempt cannot simply forget the run (cost.md §6.1).
-                    attempt_safe: params.last_subquery_attempt_safe && host_elem_cast.is_none(),
-                    host_elem_cast,
+                    attempt_safe: params.last_subquery_attempt_safe
+                        && !matches!(elem_cast, Some(ElemCast::Host(_))),
+                    elem_cast,
                 },
                 ResolvedType::Bool,
             ))
@@ -8522,6 +8539,8 @@ fn resolve_node(
             // Different host types are reconciled by an implicit cast, as for `=` (host-types.md
             // §5.2).
             let (rl, lt, rr, rt) = reconcile_host_comparison(scope, rl, lt, rr, rt, params);
+            // An integer or decimal beside a float is cast to f64 (the float8 `=`), as PostgreSQL.
+            let (rl, lt, rr, rt) = float_operands(rl, lt, rr, rt);
             classify_comparable(&lt, &rt)
                 .map_err(|e| comparison_operator_error(e, "=", &lt, &rt))?;
             // A mixed-width float pair is its own registration, exactly as for `=`.
@@ -8560,10 +8579,18 @@ fn resolve_node(
                 plan_membership_subquery(scope, lhs, query, agg, params)?;
             // Different host types are reconciled by an implicit cast, as for `=` (host-types.md
             // §5.2).
-            let (rlhs, lt, elem, host_elem_cast) = if row_valued {
+            let (rlhs, lt, elem, elem_cast) = if row_valued {
                 (rlhs, lt, elem, None)
             } else {
-                reconcile_host_membership(scope, rlhs, lt, elem, params)
+                let (rlhs, lt, elem, cast) =
+                    reconcile_host_membership(scope, rlhs, lt, elem, params);
+                let (rlhs, lt, elem, float) = float_membership_operands(rlhs, lt, elem);
+                (
+                    rlhs,
+                    lt,
+                    elem,
+                    if float { Some(ElemCast::Float) } else { cast },
+                )
             };
             classify_comparable(&lt, &elem).map_err(|_| {
                 EngineError::new(
@@ -8602,8 +8629,9 @@ fn resolve_node(
                     row_valued,
                     points,
                     // The conversion runs host code when the body runs (cost.md §6.1).
-                    attempt_safe: params.last_subquery_attempt_safe && host_elem_cast.is_none(),
-                    host_elem_cast,
+                    attempt_safe: params.last_subquery_attempt_safe
+                        && !matches!(elem_cast, Some(ElemCast::Host(_))),
+                    elem_cast,
                 },
                 ResolvedType::Bool,
             ))
@@ -8857,14 +8885,15 @@ fn resolve_node(
                         e.with_position(pos.0)
                     })?,
             };
-            // A mixed-width float CASE is f64: widen the f32 arms (an ordinary cast, like GREATEST).
-            if unified == ResolvedType::Float(ScalarType::Float64) {
+            // A float CASE casts its f32 arms (to an f64 CASE) and its integer and decimal arms to
+            // the float type (an ordinary cast, like GREATEST).
+            if let Some(st) = float_common_type(&unified) {
                 arms = arms
                     .into_iter()
                     .zip(&result_types)
-                    .map(|((c, r), ty)| (c, widen_float_to_f64(r, ty)))
+                    .map(|((c, r), ty)| (c, cast_to_float(r, ty, st)))
                     .collect();
-                rels = widen_float_to_f64(rels, &result_types[result_types.len() - 1]);
+                rels = cast_to_float(rels, &result_types[result_types.len() - 1], st);
             }
             // A bare parameter in a result arm takes the unified scalar type. The first pass had no
             // result context, so it recorded the occurrence as unresolved; feed the common type back
@@ -8935,12 +8964,12 @@ fn resolve_node(
                     )?
                 }
             };
-            // A mixed-width float COALESCE is f64: widen the f32 arguments (as CASE).
-            if unified == ResolvedType::Float(ScalarType::Float64) {
+            // A float COALESCE casts its other arguments to the float type (as CASE).
+            if let Some(st) = float_common_type(&unified) {
                 rargs = rargs
                     .into_iter()
                     .zip(&arg_types)
-                    .map(|(node, ty)| widen_float_to_f64(node, ty))
+                    .map(|(node, ty)| cast_to_float(node, ty, st))
                     .collect();
             }
             // A bare parameter argument takes COALESCE's unified scalar type. Each argument was
@@ -9019,13 +9048,13 @@ fn resolve_node(
                     params.note_col((*n as usize) - 1, hint.clone())?;
                 }
             }
-            // A mixed-width float set unifies to f64; widen the f32 arguments so the comparator
-            // sees a single width (the float island never mixes with int/decimal — §52).
-            if unified == ResolvedType::Float(ScalarType::Float64) {
+            // A float set casts its other arguments to the float type (an ordinary cast, whose cost
+            // stays observable) so the comparator sees one type.
+            if let Some(st) = float_common_type(&unified) {
                 rargs = rargs
                     .into_iter()
                     .zip(&arg_types)
-                    .map(|(node, ty)| widen_float_to_f64(node, ty))
+                    .map(|(node, ty)| cast_to_float(node, ty, st))
                     .collect();
             }
             // Text / text[] arguments derive one comparison collation (42P21/42P22 on conflict — §52).
@@ -9058,6 +9087,8 @@ fn resolve_node(
             // cast to `b`'s type is then the result, PostgreSQL's "the first argument of the
             // implied = operator".
             let (rl, lt, rr, rt) = reconcile_host_comparison(scope, rl, lt, rr, rt, params);
+            // An integer or decimal beside a float is cast to f64 (the float8 `=`), as PostgreSQL.
+            let (rl, lt, rr, rt) = float_operands(rl, lt, rr, rt);
             // The `=` comparability gate, exactly as for `a = b` (42883: no `=` for the pair).
             classify_comparable(&lt, &rt)
                 .map_err(|e| comparison_operator_error(e, "=", &lt, &rt))?;

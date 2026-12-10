@@ -260,11 +260,18 @@ fn arith_node(
             resolved_type_of(result),
         ));
     }
-    // interval ×÷ number → interval (the exact cascade; spec/design/interval.md §5).
-    // interval * number, number * interval (commute), interval / number. Checked before
-    // the ±-only temporal rule below.
+    // interval * f64, f64 * interval, interval / f64 → interval (PostgreSQL's interval_mul /
+    // interval_div; spec/design/interval.md §5): an integer or decimal factor takes its implicit
+    // cast to f64, an f32 widens. Checked before the ±-only temporal rule below.
     if let Some(res) = interval_scale_result(op, &lt, &rt) {
         let result = res?;
+        let (rl, lt, rr, rt) = if matches!(lt, ResolvedType::Interval) {
+            let (rr, rt) = float_factor(rr, rt);
+            (rl, lt, rr, rt)
+        } else {
+            let (rl, lt) = float_factor(rl, lt);
+            (rl, lt, rr, rt)
+        };
         let aop = if matches!(op, BinaryOp::Mul) {
             ArithOp::Mul
         } else {
@@ -299,9 +306,10 @@ fn arith_node(
     }
     // Float arithmetic (spec/design/float.md §5): one registration per float type pair
     // (PostgreSQL's float4pl, float48pl, float84pl, float8pl), f32 ⊕ f32 → f32 and any f64
-    // operand → f64, a mixed pair computed at f64 with no cast node. Float is a STRICT island —
-    // float ⊕ int/decimal value has no operator (42883; only a literal enters it, as f64). A bare
-    // NULL operand assumes the other side's float type, so `f + NULL` types as that float.
+    // operand → f64, a mixed pair computed at f64 with no cast node. An integer or decimal operand
+    // beside a float is cast to f64 (float_operands, the float8 operator as PostgreSQL picks it). A
+    // bare NULL operand assumes the other side's float type, so `f + NULL` types as that float.
+    let (rl, lt, rr, rt) = float_operands(rl, lt, rr, rt);
     if matches!(lt, ResolvedType::Float(_)) || matches!(rt, ResolvedType::Float(_)) {
         let (l, r) = (operand_or_sibling(&lt, &rt), operand_or_sibling(&rt, &lt));
         let (ResolvedType::Float(a), ResolvedType::Float(b)) = (l, r) else {
@@ -450,13 +458,15 @@ fn resolve_comparison(
                 row_valued: true,
                 points: None,
                 attempt_safe: params.last_subquery_attempt_safe,
-                host_elem_cast: None,
+                elem_cast: None,
             };
             Ok((rl, lt, rr, rt))
         })?,
         _ => {
             let (rl, lt, rr, rt) = resolve_operator_operands(scope, lhs, rhs, agg, params)?;
-            reconcile_host_comparison(scope, rl, lt, rr, rt, params)
+            let (rl, lt, rr, rt) = reconcile_host_comparison(scope, rl, lt, rr, rt, params);
+            // An integer or decimal beside a float is cast to f64 (the float8 operator).
+            float_operands(rl, lt, rr, rt)
         }
     };
     // The rest of the arm runs in its own frame, off the recursive path (cost.md §7.1).
@@ -1771,6 +1781,7 @@ pub(crate) fn resolve_quantified(
     // Different host types are reconciled by an implicit cast against the element type, as for `=`
     // (host-types.md §5.2).
     let (rl, lt, ra, at) = reconcile_host_array_comparison(scope, rl, lt, ra, at, params);
+    let (rl, lt, ra, at) = float_array_operands(rl, lt, ra, at);
     // The right operand must be an array.
     let elem = match &at {
         ResolvedType::Array(e) => (**e).clone(),
@@ -1846,8 +1857,8 @@ pub(crate) fn resolve_quantified(
 /// §14), PostgreSQL's `width_bucket(anycompatible, anycompatiblearray)`. The two arguments pair with
 /// the quantified comparisons' literal adaptation (`resolve_scalar_array_operands`), and the operand
 /// must be COMPARABLE with the element type under jed's comparison matrix — jed's spelling of PG's
-/// anycompatible unification (int × decimal promote; float and date are strict islands, the
-/// documented float.md §6 / date.md §4 divergences). A non-array second argument or an incomparable
+/// anycompatible unification (int × decimal promote; int or decimal × float meet at f64; date is a
+/// strict island, the documented date.md §4 divergence). A non-array second argument or an incomparable
 /// pair is 42883 (PG's function-does-not-exist); two bare untyped NULLs are 42P18 (jed's
 /// polymorphic posture). A text pair compares under the combined collation (collation.md §1).
 pub(crate) fn resolve_width_bucket_array(
@@ -1872,6 +1883,17 @@ pub(crate) fn resolve_width_bucket_array(
             ot.clone()
         }
         _ => return Err(no_func_overload("width_bucket")),
+    };
+    // An integer or decimal beside float thresholds (or the reverse) meets at f64, the common type
+    // (float.md §6).
+    let (ro, ot, rt, elem) = if matches!(tt, ResolvedType::Array(_)) {
+        let (ro, ot, rt, tt) = float_array_operands(ro, ot, rt, tt);
+        let ResolvedType::Array(e) = tt else {
+            unreachable!("float_array_operands keeps an array an array")
+        };
+        (ro, ot, rt, *e)
+    } else {
+        (ro, ot, rt, elem)
     };
     if matches!(ot, ResolvedType::Array(_)) || classify_comparable(&ot, &elem).is_err() {
         return Err(no_func_overload("width_bucket"));
@@ -2679,8 +2701,9 @@ pub(crate) fn time_arith_result(
     Ok(st)
 }
 
-/// The result type of an interval `×÷` number (spec/design/interval.md §5): `interval * number`,
-/// `number * interval` (commute), `interval / number` → interval. `None` when no interval is
+/// The result type of an interval `×÷` number (spec/design/interval.md §5): PostgreSQL's single
+/// `interval * float8`, `float8 * interval` and `interval / float8`, which an integer or decimal
+/// factor reaches by its implicit cast to f64 (and an f32 by widening). `None` when no interval is
 /// involved (or the op is not `*`/`/`). A NULL operand counts as a numeric partner (propagates).
 /// `number / interval` and `interval × interval` return `None` here and fall to the ±-only
 /// temporal rule, which reports the 42804.
@@ -2695,7 +2718,7 @@ pub(crate) fn interval_scale_result(
     if !l_iv && !r_iv {
         return None;
     }
-    let numeric = |t: &R| matches!(t, R::Int(_) | R::Decimal | R::Null);
+    let numeric = |t: &R| matches!(t, R::Int(_) | R::Decimal | R::Float(_) | R::Null);
     match op {
         BinaryOp::Mul if (l_iv && numeric(rt)) || (r_iv && numeric(lt)) => {
             Some(Ok(ScalarType::Interval))
@@ -2705,21 +2728,11 @@ pub(crate) fn interval_scale_result(
     }
 }
 
-/// A numeric factor value as an exact fraction `(num, den)` (`den > 0`): an integer is `(n, 1)`;
-/// a decimal is parsed from its canonical string (interval.rs). Used by the interval `×÷` cascade.
-pub(crate) fn factor_to_fraction(v: &Value) -> Result<(i128, i128)> {
-    match v {
-        Value::Int(n) => Ok((*n as i128, 1)),
-        Value::Decimal(d) => crate::interval::parse_factor_decimal(&d.render()),
-        _ => unreachable!("resolver guarantees a numeric interval-scale factor"),
-    }
-}
-
 pub(crate) fn require_numeric_operand(ty: &ResolvedType) -> Result<()> {
     match ty {
         ResolvedType::Int(_) | ResolvedType::Decimal | ResolvedType::Null => Ok(()),
-        // Float reaches here only as the NON-float side of a mixed pair (a pure float × float pair
-        // is routed before this) — int/decimal × float is a 42804, the strict island (float.md §6).
+        // Float never reaches here as an operand of an arithmetic pair (a float pair, or an
+        // integer or decimal cast to f64 beside one, is routed before this).
         ResolvedType::Bool
         | ResolvedType::Text
         | ResolvedType::Bpchar
@@ -2834,11 +2847,12 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
         (Composite(_), _) | (_, Composite(_)) => Err(type_error(
             "cannot compare a composite value with a value of a different type",
         )),
-        // Float is a STRICT ISLAND (spec/design/float.md §3/§6): comparable only float × float
-        // (either width — a mixed-width pair promotes to f64 first, compare.toml `max-rank`)
-        // or with a bare NULL. Float vs ANY other family (int/decimal included) is 42804 — jed
-        // requires an explicit cast, a documented divergence from PG which promotes to float8.
+        // Float compares with float (either width — a mixed-width pair promotes to f64 first,
+        // compare.toml `max-rank`), with an integer or decimal (its implicit cast to f64 —
+        // spec/design/float.md §6; a resolved operator casts first, a row or record field compares
+        // by value), or with a bare NULL; float vs any other family is a 42804.
         (Float(_), Float(_)) => Ok(()),
+        (Float(_), Int(_) | Decimal) | (Int(_) | Decimal, Float(_)) => Ok(()),
         (Float(_), Null) | (Null, Float(_)) => Ok(()),
         (Float(_), _) | (_, Float(_)) => Err(type_error(
             "cannot compare a float value with a value of a different type",
@@ -3020,6 +3034,123 @@ pub(crate) fn widen_float_to_f64(node: RExpr, ty: &ResolvedType) -> RExpr {
     }
 }
 
+/// An interval-scaling factor (interval.md §5) as the f64 PostgreSQL's float8 operators take: an
+/// integer, decimal or f32 node cast to f64, a NULL left as it is.
+pub(crate) fn float_factor(node: RExpr, ty: ResolvedType) -> (RExpr, ResolvedType) {
+    if matches!(ty, ResolvedType::Null) {
+        return (node, ty);
+    }
+    (
+        cast_to_float(node, &ty, ScalarType::Float64),
+        ResolvedType::Float(ScalarType::Float64),
+    )
+}
+
+/// Wrap an integer- or decimal-typed node in its implicit cast to the float type `to` (casts.toml;
+/// builtin-registration.md §8 item 19): the nearest binary64 / binary32, 22003 where a decimal
+/// overflows or underflows it, as PostgreSQL's int → float and numeric → float casts. An ordinary
+/// cast node, charged like one; a constant operand folds. An f32 node widens to f64 as
+/// [`widen_float_to_f64`]; any other node (an f64, a NULL) is returned unchanged.
+pub(crate) fn cast_to_float(node: RExpr, ty: &ResolvedType, to: ScalarType) -> RExpr {
+    match ty {
+        ResolvedType::Int(_) | ResolvedType::Decimal => RExpr::Cast {
+            inner: Box::new(node),
+            target: to,
+            typmod: None,
+            varchar_len: None,
+            trap: TrapClass::May,
+            temporal: None,
+            kreg: None,
+        },
+        _ if to == ScalarType::Float64 => widen_float_to_f64(node, ty),
+        _ => node,
+    }
+}
+
+/// The float scalar of a common type `t` that is a float, `None` otherwise.
+pub(crate) fn float_common_type(t: &ResolvedType) -> Option<ScalarType> {
+    match t {
+        ResolvedType::Float(st) => Some(*st),
+        _ => None,
+    }
+}
+
+/// An integer- or decimal-typed value: what an implicit cast brings to a float (casts.toml).
+pub(crate) fn is_int_or_decimal(t: &ResolvedType) -> bool {
+    matches!(t, ResolvedType::Int(_) | ResolvedType::Decimal)
+}
+
+/// PostgreSQL's operator choice for an integer or decimal operand beside a float
+/// (builtin-registration.md §8 item 19): the float8 operator, the integer or decimal operand cast
+/// to f64 — beside an f32 too, PostgreSQL's float84eq / float84pl, the cast reaching its preferred
+/// float8 — and the float operand as it is. Any other pair is returned unchanged.
+pub(crate) fn float_operands(
+    rl: RExpr,
+    lt: ResolvedType,
+    rr: RExpr,
+    rt: ResolvedType,
+) -> (RExpr, ResolvedType, RExpr, ResolvedType) {
+    let f64t = ResolvedType::Float(ScalarType::Float64);
+    if matches!(lt, ResolvedType::Float(_)) && is_int_or_decimal(&rt) {
+        let rr = cast_to_float(rr, &rt, ScalarType::Float64);
+        return (rl, lt, rr, f64t);
+    }
+    if is_int_or_decimal(&lt) && matches!(rt, ResolvedType::Float(_)) {
+        let rl = cast_to_float(rl, &lt, ScalarType::Float64);
+        return (rl, f64t, rr, rt);
+    }
+    (rl, lt, rr, rt)
+}
+
+/// [`float_operands`] for `x op ANY/ALL (array)` (builtin-registration.md §8 item 19): an integer or
+/// decimal `x` beside a float element is cast to f64; a float `x` beside an integer or decimal
+/// element converts the array to f64[] (PostgreSQL's array coercion to the float8 operator's right
+/// type), each element by the implicit cast, charged nothing as a unifying array cast.
+pub(crate) fn float_array_operands(
+    rl: RExpr,
+    lt: ResolvedType,
+    mut ra: RExpr,
+    at: ResolvedType,
+) -> (RExpr, ResolvedType, RExpr, ResolvedType) {
+    let ResolvedType::Array(elem) = &at else {
+        return (rl, lt, ra, at);
+    };
+    let f64t = ResolvedType::Float(ScalarType::Float64);
+    if is_int_or_decimal(&lt) && matches!(**elem, ResolvedType::Float(_)) {
+        let rl = cast_to_float(rl, &lt, ScalarType::Float64);
+        return (rl, f64t, ra, at);
+    }
+    if matches!(lt, ResolvedType::Float(_)) && is_int_or_decimal(elem) {
+        builtin_array_convert(&mut ra, elem, &f64t);
+        return (rl, lt, ra, ResolvedType::Array(Box::new(f64t)));
+    }
+    (rl, lt, ra, at)
+}
+
+/// [`float_operands`] for a membership subquery whose body column is `elem`: an integer or decimal
+/// left operand beside a float column is cast to f64; beside an integer or decimal column, a float
+/// left operand compares with each value the body produces converted to f64 (`ElemCast::Float`,
+/// inside the node, charged nothing — as the f32 / f64 widening there).
+pub(crate) fn float_membership_operands(
+    rl: RExpr,
+    lt: ResolvedType,
+    elem: ResolvedType,
+) -> (RExpr, ResolvedType, ResolvedType, bool) {
+    let f64t = ResolvedType::Float(ScalarType::Float64);
+    if is_int_or_decimal(&lt) && matches!(elem, ResolvedType::Float(_)) {
+        return (
+            cast_to_float(rl, &lt, ScalarType::Float64),
+            f64t,
+            elem,
+            false,
+        );
+    }
+    if matches!(lt, ResolvedType::Float(_)) && is_int_or_decimal(&elem) {
+        return (rl, lt, f64t, true);
+    }
+    (rl, lt, elem, false)
+}
+
 /// The comparisons' (and IS [NOT] DISTINCT FROM's) rewrite of an f32 operand compared with an f64
 /// constant that is exactly an f32 value (`f32col = 2.5`, PostgreSQL's float48eq) to the f32
 /// comparison with that constant: the same comparison, since widening f32 to f64 is exact and
@@ -3095,12 +3226,11 @@ pub(crate) fn require_text_or_null(ty: &ResolvedType) -> Result<()> {
 /// Unify the element types of an `ARRAY[…]` constructor into one element type (spec/design/array.md
 /// §1) by the rule every common-type site folds (`common_type`, types.md §4), COALESCE's included:
 /// all-NULL → text (the PG unknown rule); integers promote to the widest; an integer beside a
-/// decimal is decimal and an f32 beside an f64 is f64 (the caller converts those elements —
-/// `array_ctor_node`); bpchar and text unify as the first (the caller converts the others —
+/// decimal is decimal, an f32 beside an f64 is f64 and an integer or decimal beside a float is the
+/// float (the caller converts those elements — `array_ctor_node`); bpchar and text unify as the first (the caller converts the others —
 /// `adapt_bpchar_arms`); all arrays (the nested form) → the two-array rule (`common_array_type`, the
-/// caller converting the sub-arrays). Any other pair — a float beside an integer or a decimal
-/// (float's strict island, float.md §6), two different enum, range or composite types, an array
-/// beside a non-array — is 42804.
+/// caller converting the sub-arrays). Any other pair — two different enum, range or composite
+/// types, an array beside a non-array — is 42804.
 pub(crate) fn unify_array_element_types(types: &[ResolvedType]) -> Result<ResolvedType> {
     let mut acc: Option<ResolvedType> = None;
     for t in types.iter().filter(|t| **t != ResolvedType::Null) {

@@ -1,8 +1,8 @@
-# interval ×÷ number (spec/design/interval.md §5): interval × integer/decimal, integer/decimal ×
-# interval (commute), interval ÷ integer/decimal → interval. Each field is scaled by the factor
-# with the fractional part cascading months→days→micros (1 month = 30 days, 1 day = 24 h),
-# computed EXACTLY (a documented PG divergence only on sub-unit ties), µs rounded half away from
-# zero. Overflow traps 22008; a zero divisor traps 22012.
+# interval ×÷ number (spec/design/interval.md §5): PostgreSQL's interval * float8, float8 *
+# interval and interval / float8, an integer or decimal factor taking its implicit cast to f64. Each
+# field is scaled by the factor with the fractional part cascading months→days→micros (1 month =
+# 30 days, 1 day = 24 h), as PostgreSQL's interval_mul / interval_div compute it in double.
+# Overflow traps 22008; a zero divisor traps 22012. More in interval_scale_float.test.
 # requires: query.select, query.select_no_from, types.i32, types.interval, expr.interval_scale
 
 # integer factor: simple field scaling

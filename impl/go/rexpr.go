@@ -196,9 +196,10 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 	case rtNull:
 		return true
 	case rtInt:
-		return colTy.IsInteger() || colTy.IsDecimal()
+		// An integer also assigns to a float column through its implicit cast (float.md §6).
+		return colTy.IsInteger() || colTy.IsDecimal() || colTy.IsFloat()
 	case rtDecimal:
-		return colTy.IsDecimal()
+		return colTy.IsDecimal() || colTy.IsFloat()
 	case rtBool:
 		return colTy.IsBool()
 	case rtText, rtBpchar:
@@ -1550,6 +1551,10 @@ type rExpr struct {
 	// elements through castElem.Host's input) or hostElemOutput (host elements to text by output).
 	hostElemMode uint8
 	hostElemFn   int
+	// reSubquery IN / quantified membership: a float left operand beside an integer or decimal body
+	// column, each value the body produces converted to f64 by the implicit cast
+	// (floatMembershipOperands) — inside the node, charged nothing.
+	elemFloat bool
 	// reArrayCast: an array converted to a common type (host-types.md §5.3 "Arrays of host types"),
 	// charged only its non-NULL elements' calls — no operator_eval of its own, nothing for a NULL
 	// array.

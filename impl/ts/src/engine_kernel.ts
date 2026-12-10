@@ -602,16 +602,10 @@ function operatorRowBinders(
   ]) {
     m.set(name, arith("sub"));
   }
-  for (const name of [
-    "interval_mul_integer",
-    "integer_mul_interval",
-    "interval_mul_decimal",
-    "decimal_mul_interval",
-  ]) {
+  for (const name of ["interval_mul", "mul_d_interval"]) {
     m.set(name, arith("mul"));
   }
-  m.set("interval_div_integer", arith("div"));
-  m.set("interval_div_decimal", arith("div"));
+  m.set("interval_div", arith("div"));
   return m;
 }
 
@@ -1119,7 +1113,15 @@ function indexOperatorKernels(t: ReservedTier): void {
   for (const o of t.operators) {
     if (o.kind === "function" || isPolymorphicRow(o)) continue;
     const tuples: [ScalarType, ScalarType | ""][] = [];
-    if (o.arity === 1) {
+    if (o.argTypes !== undefined && o.argTypes.length === 2) {
+      // A row narrowed to one type tuple (catalog.toml arg_types: interval * f64).
+      const a = scalarTypeFromName(o.argTypes[0]!);
+      const b = scalarTypeFromName(o.argTypes[1]!);
+      if (a === undefined || b === undefined) {
+        throw new Error(`BUG: catalog operator ${o.name} names an unknown arg_types type`);
+      }
+      tuples.push([a, b]);
+    } else if (o.arity === 1) {
       for (const a of members(o.argFamilies[0]!)) tuples.push([a, ""]);
     } else {
       for (const a of members(o.argFamilies[0]!)) {

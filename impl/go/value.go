@@ -891,9 +891,25 @@ func numericCmp(a, b Value) (int, bool) {
 	case a.kind == ValDecimal && b.kind == ValInt:
 		var buf [3]uint32
 		return a.decimal().Cmp(decimalFromInt64Buf(b.num, &buf)), true
+	case a.isFloat() && (b.kind == ValInt || b.kind == ValDecimal):
+		return floatTotalCmp(a.asF64(), numericAsF64(b)), true
+	case (a.kind == ValInt || a.kind == ValDecimal) && b.isFloat():
+		return floatTotalCmp(numericAsF64(a), b.asF64()), true
 	default:
 		return 0, false
 	}
+}
+
+// numericAsF64 is an integer or decimal value converted to f64 for a comparison with a float inside
+// a row or record (float.md §6: the integer or decimal side takes its implicit cast to f64). A
+// decimal beyond the binary64 range compares as ±Infinity and one too small for it as zero, where
+// a resolved cast node would raise 22003.
+func numericAsF64(v Value) float64 {
+	if v.kind == ValInt {
+		return float64(v.num)
+	}
+	f, _ := strconv.ParseFloat(v.decimal().String(), 64)
+	return f
 }
 
 // eq3 is three-valued equality. NULL compared with anything (including NULL) is

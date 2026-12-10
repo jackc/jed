@@ -72,12 +72,7 @@ import type { Value } from "./value.ts";
 import { parseTimestamp } from "./timestamp.ts";
 import type { InputZone } from "./timezone.ts";
 import { parseDate } from "./date.ts";
-import {
-  parseFactorDecimal,
-  parseInterval,
-  parseIntervalTypmod,
-  renderInterval,
-} from "./interval.ts";
+import { parseInterval, parseIntervalTypmod, renderInterval } from "./interval.ts";
 import { jsonbIn, jsonbOut, validateJson } from "./json.ts";
 import { compile as jsonPathCompile, render as jsonPathRender } from "./jsonpath.ts";
 export function widthBucketNumeric(
@@ -603,12 +598,12 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   if ((lNum && rt.kind === "text") || (lt.kind === "text" && rNum)) {
     throw typeError("cannot compare a text value with a numeric value");
   }
-  // float is a STRICT island (float.md §3/§6): float compares ONLY with float (either width — a
-  // mixed-width pair promotes to f64) or NULL. float vs int/decimal/text/anything-else is a
-  // 42804 — NOT comparable (PG promotes the other operand; jed requires an explicit cast, a
-  // documented divergence). The pair is promoted to f64 in resolveBinary before eval.
+  // float compares with float (either width promotes — §2), with an integer or decimal (its
+  // implicit cast to f64 — spec/design/float.md §6; a resolved operator casts first, a row or
+  // record field compares by value), or NULL; float vs any other family is a 42804.
   const floatL = lt.kind === "float";
   const floatR = rt.kind === "float";
+  if ((floatL && rNum) || (lNum && floatR)) return;
   if (floatL !== floatR && lt.kind !== "null" && rt.kind !== "null") {
     throw typeError("cannot compare a float value with a value of a different type");
   }
@@ -1669,24 +1664,18 @@ export function requireNumericOperand(t: ResolvedType): void {
 export type RtKind = ResolvedType["kind"];
 
 // intervalScaleResult gives the result type of an interval ×÷ number (spec/design/interval.md §5):
-// interval * number, number * interval (commute), interval / number → interval. undefined when no
+// PostgreSQL's single interval * float8, float8 * interval and interval / float8, which an integer
+// or decimal factor reaches by its implicit cast to f64 (and an f32 by widening). undefined when no
 // interval is involved (or the op is not * / /). number / interval and interval × interval return
 // undefined and fall to the ±-only temporal rule (which reports the 42804).
 export function intervalScaleResult(op: BinaryOp, lt: RtKind, rt: RtKind): ScalarType | undefined {
   const lIv = lt === "interval";
   const rIv = rt === "interval";
   if (!lIv && !rIv) return undefined;
-  const numeric = (k: RtKind) => k === "int" || k === "decimal" || k === "null";
+  const numeric = (k: RtKind) => k === "int" || k === "decimal" || k === "float" || k === "null";
   if (op === "mul" && ((lIv && numeric(rt)) || (rIv && numeric(lt)))) return "interval";
   if (op === "div" && lIv && numeric(rt)) return "interval";
   return undefined;
-}
-
-// factorToFraction returns a numeric factor value as an exact fraction [num, den] with den > 0.
-export function factorToFraction(v: Value): [bigint, bigint] {
-  if (v.kind === "int") return [v.int, 1n];
-  if (v.kind === "decimal") return parseFactorDecimal(v.dec.render());
-  throw typeError("internal: non-numeric interval-scale factor");
 }
 
 // zonelessIntervalShift reports whether a timestamptz ± interval pair (either order) never consults
