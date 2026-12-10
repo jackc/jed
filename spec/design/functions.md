@@ -10,6 +10,14 @@ operand contract, result type, and NULL behavior. It is the single place the ope
 semantics are stated, so the per-language cores — and the future codegen "middle path"
 that emits their stubs — descend from one contract instead of N hand-written ones.
 
+Each catalog row is a **registration** of the reserved component, jed's own
+([builtin-registration.md](builtin-registration.md) §7 step 6a; the Go core today, Rust and
+TypeScript following). The generated code registers the rows into the registry's reserved tier
+once per process, and every environment registers that tier. The resolver, the name questions
+(a name's kind, aggregate and window detection, `VARIADIC`) and the operator facts read the rows
+through a registry, never the generated arrays. Where this doc says a core's descriptor table,
+read the reserved tier's rows in a core that has taken step 6a.
+
 ## 1. Role & scope
 
 The comparison and null-test operators were **backfilled**: the three cores

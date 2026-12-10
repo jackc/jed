@@ -11,8 +11,10 @@
 > ordered-set `CREATE AGGREGATE`, format v81) are built (2026-12-09); step 5a (§3.5 items 2–5 and D9's one
 > resolution algorithm, no format change) is built (2026-12-09); step 5b (§3.6 items 1–3:
 > built-in types through `RegisterType`, named type codecs, no format change) is built
-> (2026-12-09); retiring the non-role `scalarType` members
-> (§3.6 item 5) moves after step 6 (§7).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> (2026-12-09); retiring the non-role `scalarType` members (§3.6 item 5) moves after step 6 (§7);
+> step 6a (the catalog rows as the registry's reserved tier, no format change) is built in the Go
+> core (2026-12-09), Rust and TypeScript following, with D1's host-component order left to §8
+> item 10.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1303,6 +1305,12 @@ preloaded tier (item 4).
    core, and jed vouches for them being pure, metered and byte-identical across cores
    (layout-classes §12 item 3); a callback is the registrant's code and the registrant's
    responsibility. Either registrant may name either kind.
+4. **Catalog rows register by an internal call** (step 6a, until 6c). `registerBuiltins` registers
+   each catalog.toml row into the reserved component's tier through an internal registration, not
+   `RegisterFunction`, `RegisterOperator` or `RegisterAggregate`. A row names no kernel: its
+   evaluation arm is the engine code its name and slots select, which no public registration can
+   name until kernels.toml names every row's arm (6c). The row is still a registration that every
+   reader reaches through the registry. Only its registration call and its kernel binding differ.
 
 ## 6. Determinism, cost and safety
 
@@ -1422,14 +1430,20 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      hand-resolved and set-returning names) and the operator facts. A place with no environment
      asks the process-wide built-in registry (§2). The tier is indexed by name and symbol, so a
      lookup is a map probe and no longer a scan of every catalog row. Resolution is stated by
-     tier: the reserved component first, then the host components in the order of their first
-     registrations, then the database's definitions (D12 item 4). A tie in the coercion pass
-     between two host components now goes to the earlier one, and a call with unknown arguments is
-     decided by the earliest host component with a candidate (D1 items 2 and 3). Until then both
-     cases were `42725`. A registered row still binds the evaluation arm or node it bound
+     tier: the reserved component first, then the host registrations, then the database's
+     definitions (D12 item 4). Ordering the host registrations among themselves by component
+     (D1 items 2 and 3) is not part of 6a. Built, it moved two corpus results, so it waits on
+     §8 item 10; until then the host registrations are one tier and a tie between two of them
+     stays `42725`. A registered row still binds the evaluation arm or node it bound
      before, so nothing pays for the move. **Bootstrap exception (§5 item 4):** a catalog row is
      registered by an internal call, not a public `Register*`, because its kernel is the engine arm
      its name and slots select, not a named kernel. 6c retires the exception.
+     *Built 2026-12-09 in the Go core*, Rust and TypeScript following. The generated file holds
+     the rows as static data and `registerCatalogRows`, which registers them into the tier
+     (`reserved_tier.go`); `builtinTier` builds the tier once per process. No reader outside the
+     registration touches the generated arrays, and a unit test enforces that. No corpus result,
+     cost, `EXPLAIN`, estimate or error moved. Planning a statement of about 50 built-in calls got
+     22% faster; building an environment and creating a database did not measurably change.
    - **6b, resolver hooks.** Each name a dedicated resolver owns (§1 finding 1: `lower`/`upper`,
      `date_trunc`, the array, range, regex, JSON and `make_*` functions, …) is registered under the
      reserved component with a named, provisional resolver hook (§3.1 item 7) in place of the
@@ -1507,3 +1521,25 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    once nothing names it as a token), or widen the resolver's hint and result type to a type entry
    now, ahead of step 6, and retire `uuid` and `bytea` first. *Resolved 2026-12-09: item 5 runs
    after step 6 (§7 step 6)* — an ordering choice with no observable consequence.
+10. **What a component is for D1's order** (found building step 6a). D1 treats "a component" as
+    a group of registrations: a host's extension, or its default component when the
+    registrations carry no id. The only component identity the host API has is
+    extensibility.md §7's. That identity names one function's *implementation*, for a persisted
+    index's dependency, and a host gives each function its own (the corpus's layouts extension
+    uses `layouts/<name>(<args>)`). Ranking by that identity puts every overload in a tier of its
+    own. Two overloads of one extension then resolve by registration order instead of being
+    ambiguous: `dflt(1)` over `dflt(i64)` and `dflt(i64, i64 DEFAULT 10)`, and `rung(a, a)` over
+    two equally graded rungs, both now `42725`, would resolve
+    (`types/host_call_notation_jed.test`, `types/host_cast_grading_jed.test`). Options:
+    - (a) Rank by the existing identity and change those two corpus entries. This is simple, but
+      an extension's own overloads lose PostgreSQL's ambiguity error.
+    - (b) Rank by an extension-level identity: a new field of every registration, or a builder
+      scope such as `b.Component("layouts", func(b) { … })`. The function's own identity stays
+      per-implementation.
+    - (c) Rank by the identity's prefix before `/`.
+
+    Recommended: (b). It keeps the two meanings apart, and an unscoped registration falls into
+    the default component. A Go build of the ranking, keyed by the existing identity, is parked on
+    branch `worktree-agent-a38348a7836a5a709-d1-component-tiers`. It covers the coercion tie, the
+    unknown-argument pass, call-form masking and aggregates, with unit tests, and it changes only
+    which key the ranking uses.
