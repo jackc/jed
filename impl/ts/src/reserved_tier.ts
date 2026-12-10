@@ -4,8 +4,10 @@
 // (operators.ts), which registerBuiltins runs. Resolution reads a statement's registry
 // (HostFunctions.reservedTier), never a module table; the tier answers the reserved component's part
 // of each question, the host components' and the database's definitions answering theirs after it
-// (D1). A row's kernel is still the engine arm its name and slots select (the dedicated resolvers),
-// so a registered row binds the node it bound before (§5 item 4).
+// (D1). A scalar function row no resolver hook types names its engine kernels (kernels.toml builtin,
+// §7 step 6c item 1), attached to the row on first use and bound by name (engine_kernel.ts); the
+// other rows' arms are still chosen by their resolvers. Either way a registered row binds the node it
+// bound before, and it is still registered by an internal call (§5 item 4).
 //
 // Like a built-in type's entry (§3.6 item 2), the tier is built once per process and the same tier is
 // registered into every builder, so building an environment does not grow with the catalog. It is
@@ -24,6 +26,7 @@ import {
   type WindowDesc,
 } from "./operators.ts";
 import { HOOK_NONE, type ResolverHookId, registerResolverHooks } from "./resolver_hooks.ts";
+import type { RowKernel } from "./engine_kernel.ts";
 
 // ReservedName is what the reserved tier registers under one name. scalar: a kind = "function" row;
 // variadic: one of them VARIADIC; arrayFunc / rangeFunc: one of them has an anyarray / anyelement or
@@ -77,6 +80,10 @@ export class ReservedTier {
   // expression and in FROM (builtin-registration.md §7 step 6b, registerResolverHooks).
   readonly scalarHooks = new Map<string, ResolverHookId>();
   readonly setHooks = new Map<string, ResolverHookId>();
+  // rowKernels holds the engine kernels implementing each row (kernels.toml builtin), attached by
+  // engine_kernel.ts rowKernelAt on the first lookup (a row a resolver hook types has none). It is
+  // filled once, from the tier's rows alone, so it is the same whenever it is built.
+  rowKernels: Map<OperatorDesc, RowKernel[]> | null = null;
 
   // functions indexes the kind = "function" rows by name, bySymbol every row with a symbol by it,
   // byName every row by name, byKind every row by kind; each list in registration order.

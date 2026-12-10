@@ -535,10 +535,11 @@ pub(crate) fn natural_common_cols(left_names: &[&str], right: &ScopeRel) -> Vec<
 // re-encoding the name set in hand-written `match`es (the old known-name gate + result-type
 // match + name→variant match), it consults the registry's reserved tier of catalog rows
 // (reserved_tier.rs: the kind="function" rows, and the aggregates) through the lookups below, keyed
-// by (name, arg_families). The per-row KERNEL is still reached by id (`ScalarFunc` / `AggPlan`)
-// and hand-written per core — §5 forbids codegenning the kernels. The only function-specific
-// hand-written datum is `scalar_func_id` (name → kernel id); `registry_covers_catalog` (test)
-// proves it total over the catalog. Host-registered functions would extend these lookups.
+// by (name, arg_families). A scalar function row's KERNEL is the engine kernel kernels.toml names
+// for it (its builtin entries, bound by name in engine_kernel.rs, builtin-registration.md §7 step
+// 6c item 1); an aggregate's is still reached by id (`AggPlan`). The kernels are hand-written per
+// core — §5 forbids codegenning them. `registry_covers_catalog` (test) proves the bindings total
+// over the catalog.
 
 /// The argument family a resolved type satisfies, for matching a catalog `arg_families` slot.
 /// `None` for NULL: an untyped NULL matches no *concrete* family — so `abs(NULL)` / `sum(NULL)`
@@ -729,143 +730,6 @@ pub(crate) fn family_param_type(family: &str) -> Option<ScalarType> {
         "jsonpath" => ScalarType::JsonPath,
         _ => return None,
     })
-}
-
-/// The kernel id for scalar function `name` — the per-core hand-written half of the registry
-/// (§5: the kernel is reached by id, never codegenned). Total over the catalog's function names
-/// (`registry_covers_catalog` proves it); for Rust the id depends only on the name (one `Abs`
-/// arm serves int/decimal/float; one `Round` arm serves float/decimal — the eval recovers the
-/// overload from the operand value).
-pub(crate) fn scalar_func_id(name: &str) -> ScalarFunc {
-    match name {
-        "abs" => ScalarFunc::Abs,
-        "round" => ScalarFunc::Round,
-        "ceil" => ScalarFunc::Ceil,
-        "ceiling" => ScalarFunc::Ceil, // alias of ceil (same kernel)
-        "floor" => ScalarFunc::Floor,
-        "trunc" => ScalarFunc::Trunc,
-        "sqrt" => ScalarFunc::Sqrt,
-        "exp" => ScalarFunc::Exp,
-        "ln" => ScalarFunc::Ln,
-        // `log` is decimal-only (1-arg base-10 / 2-arg arbitrary-base); `log10` keeps its own id.
-        "log" => ScalarFunc::Log,
-        "log10" => ScalarFunc::Log10,
-        // `power` is PG's name for `pow` (the documented name gap) — same kernel.
-        "pow" | "power" => ScalarFunc::Pow,
-        "sin" => ScalarFunc::Sin,
-        "cos" => ScalarFunc::Cos,
-        "tan" => ScalarFunc::Tan,
-        "cbrt" => ScalarFunc::Cbrt,
-        "pi" => ScalarFunc::Pi,
-        "radians" => ScalarFunc::Radians,
-        "degrees" => ScalarFunc::Degrees,
-        "asin" => ScalarFunc::Asin,
-        "acos" => ScalarFunc::Acos,
-        "atan" => ScalarFunc::Atan,
-        "atan2" => ScalarFunc::Atan2,
-        "cot" => ScalarFunc::Cot,
-        "sinh" => ScalarFunc::Sinh,
-        "cosh" => ScalarFunc::Cosh,
-        "tanh" => ScalarFunc::Tanh,
-        "asinh" => ScalarFunc::Asinh,
-        "acosh" => ScalarFunc::Acosh,
-        "atanh" => ScalarFunc::Atanh,
-        "sign" => ScalarFunc::Sign,
-        "factorial" => ScalarFunc::Factorial,
-        "scale" => ScalarFunc::Scale,
-        "min_scale" => ScalarFunc::MinScale,
-        "trim_scale" => ScalarFunc::TrimScale,
-        "make_interval" => ScalarFunc::MakeInterval,
-        // make_timestamp / make_timestamptz resolve on their own named/un-defaulted path (§11), like
-        // make_interval; the name→kernel mapping is kept for the registry-coverage invariant.
-        "make_timestamp" => ScalarFunc::MakeTimestamp,
-        "make_timestamptz" => ScalarFunc::MakeTimestamptz,
-        "make_date" => ScalarFunc::MakeDate,
-        "make_time" => ScalarFunc::MakeTime,
-        "localtime" => ScalarFunc::LocalTime,
-        "localtimestamp" => ScalarFunc::LocalTimestamp,
-        "current_date" => ScalarFunc::CurrentDate,
-        "date_part" => ScalarFunc::DatePart,
-        // data-type formatting (formatting.md); to_char's int8 overload is refined by its
-        // argument type in adopt_scalar_overload.
-        "to_char" => ScalarFunc::ToChar,
-        "to_timestamp" => ScalarFunc::ToTimestamp,
-        "to_date" => ScalarFunc::ToDate,
-        "to_number" => ScalarFunc::ToNumber,
-        // interval normalizers (interval.md §5.1).
-        "justify_hours" => ScalarFunc::JustifyHours,
-        "justify_days" => ScalarFunc::JustifyDays,
-        "justify_interval" => ScalarFunc::JustifyInterval,
-        "age" => ScalarFunc::Age,
-        // uuid extractors + generators (functions.md §12, entropy.md §3). The generators are
-        // volatile (drawn from the entropy seam at eval); the kernel id is still the name.
-        "uuid_extract_version" => ScalarFunc::UuidExtractVersion,
-        "uuid_extract_timestamp" => ScalarFunc::UuidExtractTimestamp,
-        // gen_random_uuid is PostgreSQL's older name for uuidv4 (same kernel, entropy.md §3).
-        "uuidv4" | "gen_random_uuid" => ScalarFunc::Uuidv4,
-        "uuidv7" => ScalarFunc::Uuidv7,
-        "now" => ScalarFunc::Now,
-        "clock_timestamp" => ScalarFunc::ClockTimestamp,
-        // Sequence value functions (sequences.md §4). nextval/setval MUTATE (write path); all but
-        // lastval resolve their text argument to a catalog sequence at eval.
-        "nextval" => ScalarFunc::Nextval,
-        "currval" => ScalarFunc::Currval,
-        "setval" => ScalarFunc::Setval,
-        "lastval" => ScalarFunc::Lastval,
-        // SessionState-variable read (spec/design/session.md §6.1): reads the session's variable map.
-        "current_setting" => ScalarFunc::CurrentSetting,
-        // json/jsonb processing functions (B1, json-sql-functions.md §2).
-        "jsonb_typeof" => ScalarFunc::JsonbTypeof,
-        "json_typeof" => ScalarFunc::JsonTypeof,
-        "jsonb_array_length" => ScalarFunc::JsonbArrayLength,
-        "json_array_length" => ScalarFunc::JsonArrayLength,
-        "jsonb_strip_nulls" => ScalarFunc::JsonbStripNulls,
-        "json_strip_nulls" => ScalarFunc::JsonStripNulls,
-        "jsonb_pretty" => ScalarFunc::JsonbPretty,
-        "json_serialize" => ScalarFunc::JsonSerialize,
-        // string / text functions (string-functions.md). char_length/character_length are
-        // SQL-standard aliases of length (same code-point-count kernel).
-        "length" | "char_length" | "character_length" => ScalarFunc::Length,
-        "octet_length" => ScalarFunc::OctetLength,
-        "bit_length" => ScalarFunc::BitLength,
-        "substr" | "substring" => ScalarFunc::Substr,
-        "overlay" => ScalarFunc::Overlay,
-        "left" => ScalarFunc::Left,
-        "right" => ScalarFunc::Right,
-        "lpad" => ScalarFunc::Lpad,
-        "rpad" => ScalarFunc::Rpad,
-        "btrim" => ScalarFunc::Btrim,
-        "ltrim" => ScalarFunc::Ltrim,
-        "rtrim" => ScalarFunc::Rtrim,
-        "replace" => ScalarFunc::Replace,
-        "translate" => ScalarFunc::Translate,
-        "repeat" => ScalarFunc::Repeat,
-        "reverse" => ScalarFunc::Reverse,
-        "strpos" | "position" => ScalarFunc::Strpos,
-        "split_part" => ScalarFunc::SplitPart,
-        "starts_with" => ScalarFunc::StartsWith,
-        "ascii" => ScalarFunc::Ascii,
-        "chr" => ScalarFunc::Chr,
-        "initcap" => ScalarFunc::Initcap,
-        "to_hex" => ScalarFunc::ToHex,
-        "encode" => ScalarFunc::Encode,
-        "decode" => ScalarFunc::Decode,
-        "get_byte" => ScalarFunc::GetByte,
-        "set_byte" => ScalarFunc::SetByte,
-        "get_bit" => ScalarFunc::GetBit,
-        "set_bit" => ScalarFunc::SetBit,
-        "md5" => ScalarFunc::Md5,
-        "sha224" => ScalarFunc::Sha224,
-        "sha256" => ScalarFunc::Sha256,
-        "sha384" => ScalarFunc::Sha384,
-        "sha512" => ScalarFunc::Sha512,
-        "quote_literal" => ScalarFunc::QuoteLiteral,
-        "quote_ident" => ScalarFunc::QuoteIdent,
-        "quote_nullable" => ScalarFunc::QuoteNullable,
-        "like_escape" => ScalarFunc::LikeEscape,
-        "similar_to_escape" => ScalarFunc::SimilarToEscape,
-        _ => unreachable!("scalar_func_id: {name} is not a catalog function"),
-    }
 }
 
 /// The kernel id for VARIADIC function `name` (array-functions.md §12). Total over the catalog's

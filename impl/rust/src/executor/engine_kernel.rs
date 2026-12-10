@@ -13,6 +13,8 @@
 
 use super::*;
 use crate::extension::ExtensionRegistry;
+use crate::kernels_gen::EngineKernelRow;
+use std::sync::OnceLock;
 
 /// What a host registration naming an engine kernel adds to the built-in node it binds to (the
 /// node's `kreg`).
@@ -35,21 +37,29 @@ pub(crate) struct KernelBinding {
 
 /// The built-in node shape a kernel binds to.
 #[derive(Clone, Copy)]
-enum Binder {
+pub(crate) enum Binder {
     /// An integer operator at the class carrier.
     Arith(ArithOp),
     /// Integer negation at the class carrier.
     Neg,
-    /// A scalar function; `Some(t)` its fixed result type, `None` the class carrier.
+    /// A scalar function evaluated by one `RExpr::ScalarFunc` arm; `Some(t)` its fixed result type,
+    /// `None` the call's (a registration's class carrier, a catalog row's result type).
     Scalar(ScalarFunc, Option<ScalarType>),
     /// `upper` (`true`) or `lower`.
     Casing(bool),
     /// An integer conversion (`int16_to_int32` …): a cast node at the target class's carrier, whose
     /// kernel binding makes it a lane-value conversion ([`eval_kernel_int_convert`]).
     IntConvert,
+    /// A regular-expression substring kernel, on the `RExpr::RegexFunc` node, which owns the
+    /// pattern's precompilation and the regex cost units (regex.md §8d, §8f.3). Bound only by its
+    /// catalog rows: no registration may name it (kernels.toml `host = false`).
+    Regex(RegexFunc),
 }
 
-/// Every kernel of kernels.toml, bound by name. A test checks the two agree.
+/// Every kernel of kernels.toml, bound by name. A test checks the two agree. The entries after
+/// `text_substr` are the kernels of the catalog's scalar function rows (kernels.toml's row kernels,
+/// builtin-registration.md §7 step 6c item 1 (a)), each evaluated by one `RExpr::ScalarFunc` arm
+/// at the call's result type, but for the two regular-expression substrings.
 const ENGINE_KERNEL_BINDERS: &[(&str, Binder)] = &[
     ("int16_add", Binder::Arith(ArithOp::Add)),
     ("int16_sub", Binder::Arith(ArithOp::Sub)),
@@ -104,12 +114,339 @@ const ENGINE_KERNEL_BINDERS: &[(&str, Binder)] = &[
         "text_substr",
         Binder::Scalar(ScalarFunc::Substr, Some(ScalarType::Text)),
     ),
+    ("text_substring_regex", Binder::Regex(RegexFunc::Substring)),
+    (
+        "text_substring_similar",
+        Binder::Regex(RegexFunc::SimilarSubstring),
+    ),
+    ("decimal_abs", Binder::Scalar(ScalarFunc::Abs, None)),
+    ("decimal_round", Binder::Scalar(ScalarFunc::Round, None)),
+    ("decimal_round_to", Binder::Scalar(ScalarFunc::Round, None)),
+    ("decimal_ceil", Binder::Scalar(ScalarFunc::Ceil, None)),
+    ("decimal_floor", Binder::Scalar(ScalarFunc::Floor, None)),
+    ("decimal_trunc", Binder::Scalar(ScalarFunc::Trunc, None)),
+    ("decimal_trunc_to", Binder::Scalar(ScalarFunc::Trunc, None)),
+    ("decimal_sqrt", Binder::Scalar(ScalarFunc::Sqrt, None)),
+    ("decimal_exp", Binder::Scalar(ScalarFunc::Exp, None)),
+    ("decimal_ln", Binder::Scalar(ScalarFunc::Ln, None)),
+    ("decimal_log", Binder::Scalar(ScalarFunc::Log, None)),
+    ("decimal_log10", Binder::Scalar(ScalarFunc::Log10, None)),
+    ("decimal_log_base", Binder::Scalar(ScalarFunc::Log, None)),
+    ("decimal_power", Binder::Scalar(ScalarFunc::Pow, None)),
+    ("decimal_sign", Binder::Scalar(ScalarFunc::Sign, None)),
+    ("decimal_scale", Binder::Scalar(ScalarFunc::Scale, None)),
+    (
+        "decimal_min_scale",
+        Binder::Scalar(ScalarFunc::MinScale, None),
+    ),
+    (
+        "decimal_trim_scale",
+        Binder::Scalar(ScalarFunc::TrimScale, None),
+    ),
+    (
+        "integer_factorial",
+        Binder::Scalar(ScalarFunc::Factorial, None),
+    ),
+    ("float_abs", Binder::Scalar(ScalarFunc::Abs, None)),
+    ("float_ceil", Binder::Scalar(ScalarFunc::Ceil, None)),
+    ("float_floor", Binder::Scalar(ScalarFunc::Floor, None)),
+    ("float_trunc", Binder::Scalar(ScalarFunc::Trunc, None)),
+    ("float_round", Binder::Scalar(ScalarFunc::Round, None)),
+    ("float_round_to", Binder::Scalar(ScalarFunc::Round, None)),
+    ("float_sqrt", Binder::Scalar(ScalarFunc::Sqrt, None)),
+    ("float_exp", Binder::Scalar(ScalarFunc::Exp, None)),
+    ("float_ln", Binder::Scalar(ScalarFunc::Ln, None)),
+    ("float_log10", Binder::Scalar(ScalarFunc::Log10, None)),
+    ("float_sin", Binder::Scalar(ScalarFunc::Sin, None)),
+    ("float_cos", Binder::Scalar(ScalarFunc::Cos, None)),
+    ("float_tan", Binder::Scalar(ScalarFunc::Tan, None)),
+    ("float_cbrt", Binder::Scalar(ScalarFunc::Cbrt, None)),
+    ("float_radians", Binder::Scalar(ScalarFunc::Radians, None)),
+    ("float_degrees", Binder::Scalar(ScalarFunc::Degrees, None)),
+    ("float_asin", Binder::Scalar(ScalarFunc::Asin, None)),
+    ("float_acos", Binder::Scalar(ScalarFunc::Acos, None)),
+    ("float_atan", Binder::Scalar(ScalarFunc::Atan, None)),
+    ("float_cot", Binder::Scalar(ScalarFunc::Cot, None)),
+    ("float_sinh", Binder::Scalar(ScalarFunc::Sinh, None)),
+    ("float_cosh", Binder::Scalar(ScalarFunc::Cosh, None)),
+    ("float_tanh", Binder::Scalar(ScalarFunc::Tanh, None)),
+    ("float_asinh", Binder::Scalar(ScalarFunc::Asinh, None)),
+    ("float_acosh", Binder::Scalar(ScalarFunc::Acosh, None)),
+    ("float_atanh", Binder::Scalar(ScalarFunc::Atanh, None)),
+    ("float_sign", Binder::Scalar(ScalarFunc::Sign, None)),
+    ("float_power", Binder::Scalar(ScalarFunc::Pow, None)),
+    ("float_atan2", Binder::Scalar(ScalarFunc::Atan2, None)),
+    ("float_pi", Binder::Scalar(ScalarFunc::Pi, None)),
+    (
+        "interval_justify_hours",
+        Binder::Scalar(ScalarFunc::JustifyHours, None),
+    ),
+    (
+        "interval_justify_days",
+        Binder::Scalar(ScalarFunc::JustifyDays, None),
+    ),
+    (
+        "interval_justify",
+        Binder::Scalar(ScalarFunc::JustifyInterval, None),
+    ),
+    ("timestamp_age", Binder::Scalar(ScalarFunc::Age, None)),
+    ("timestamptz_age", Binder::Scalar(ScalarFunc::Age, None)),
+    ("timestamp_age_today", Binder::Scalar(ScalarFunc::Age, None)),
+    (
+        "timestamptz_age_today",
+        Binder::Scalar(ScalarFunc::Age, None),
+    ),
+    (
+        "date_current",
+        Binder::Scalar(ScalarFunc::CurrentDate, None),
+    ),
+    ("time_local", Binder::Scalar(ScalarFunc::LocalTime, None)),
+    (
+        "timestamp_local",
+        Binder::Scalar(ScalarFunc::LocalTimestamp, None),
+    ),
+    ("timestamptz_now", Binder::Scalar(ScalarFunc::Now, None)),
+    (
+        "timestamptz_clock",
+        Binder::Scalar(ScalarFunc::ClockTimestamp, None),
+    ),
+    ("date_part", Binder::Scalar(ScalarFunc::DatePart, None)),
+    ("timestamp_part", Binder::Scalar(ScalarFunc::DatePart, None)),
+    (
+        "timestamptz_part",
+        Binder::Scalar(ScalarFunc::DatePart, None),
+    ),
+    ("interval_part", Binder::Scalar(ScalarFunc::DatePart, None)),
+    ("time_part", Binder::Scalar(ScalarFunc::DatePart, None)),
+    (
+        "timestamp_to_char",
+        Binder::Scalar(ScalarFunc::ToChar, None),
+    ),
+    (
+        "timestamptz_to_char",
+        Binder::Scalar(ScalarFunc::ToChar, None),
+    ),
+    ("interval_to_char", Binder::Scalar(ScalarFunc::ToChar, None)),
+    ("int32_to_char", Binder::Scalar(ScalarFunc::ToChar, None)),
+    (
+        "int64_to_char",
+        Binder::Scalar(ScalarFunc::ToCharInt8, None),
+    ),
+    ("decimal_to_char", Binder::Scalar(ScalarFunc::ToChar, None)),
+    ("float32_to_char", Binder::Scalar(ScalarFunc::ToChar, None)),
+    ("float64_to_char", Binder::Scalar(ScalarFunc::ToChar, None)),
+    (
+        "text_to_timestamp",
+        Binder::Scalar(ScalarFunc::ToTimestamp, None),
+    ),
+    ("text_to_date", Binder::Scalar(ScalarFunc::ToDate, None)),
+    ("text_to_number", Binder::Scalar(ScalarFunc::ToNumber, None)),
+    (
+        "float_to_timestamp",
+        Binder::Scalar(ScalarFunc::ToTimestamp, None),
+    ),
+    (
+        "uuid_extract_version",
+        Binder::Scalar(ScalarFunc::UuidExtractVersion, None),
+    ),
+    (
+        "uuid_extract_timestamp",
+        Binder::Scalar(ScalarFunc::UuidExtractTimestamp, None),
+    ),
+    ("uuid_v4", Binder::Scalar(ScalarFunc::Uuidv4, None)),
+    ("uuid_v7", Binder::Scalar(ScalarFunc::Uuidv7, None)),
+    ("uuid_v7_shifted", Binder::Scalar(ScalarFunc::Uuidv7, None)),
+    (
+        "sequence_nextval",
+        Binder::Scalar(ScalarFunc::Nextval, None),
+    ),
+    (
+        "sequence_currval",
+        Binder::Scalar(ScalarFunc::Currval, None),
+    ),
+    ("sequence_setval", Binder::Scalar(ScalarFunc::Setval, None)),
+    (
+        "sequence_setval_called",
+        Binder::Scalar(ScalarFunc::Setval, None),
+    ),
+    (
+        "sequence_lastval",
+        Binder::Scalar(ScalarFunc::Lastval, None),
+    ),
+    (
+        "session_current_setting",
+        Binder::Scalar(ScalarFunc::CurrentSetting, None),
+    ),
+    (
+        "session_current_setting_missing_ok",
+        Binder::Scalar(ScalarFunc::CurrentSetting, None),
+    ),
+    ("bytea_length", Binder::Scalar(ScalarFunc::Length, None)),
+    ("bpchar_length", Binder::Scalar(ScalarFunc::Length, None)),
+    (
+        "text_octet_length",
+        Binder::Scalar(ScalarFunc::OctetLength, None),
+    ),
+    (
+        "bytea_octet_length",
+        Binder::Scalar(ScalarFunc::OctetLength, None),
+    ),
+    (
+        "bpchar_octet_length",
+        Binder::Scalar(ScalarFunc::OctetLength, None),
+    ),
+    (
+        "text_bit_length",
+        Binder::Scalar(ScalarFunc::BitLength, None),
+    ),
+    (
+        "bytea_bit_length",
+        Binder::Scalar(ScalarFunc::BitLength, None),
+    ),
+    ("text_substr_from", Binder::Scalar(ScalarFunc::Substr, None)),
+    (
+        "bytea_substr_from",
+        Binder::Scalar(ScalarFunc::Substr, None),
+    ),
+    ("bytea_substr", Binder::Scalar(ScalarFunc::Substr, None)),
+    ("text_overlay", Binder::Scalar(ScalarFunc::Overlay, None)),
+    (
+        "text_overlay_for",
+        Binder::Scalar(ScalarFunc::Overlay, None),
+    ),
+    ("bytea_overlay", Binder::Scalar(ScalarFunc::Overlay, None)),
+    (
+        "bytea_overlay_for",
+        Binder::Scalar(ScalarFunc::Overlay, None),
+    ),
+    ("text_left", Binder::Scalar(ScalarFunc::Left, None)),
+    ("text_right", Binder::Scalar(ScalarFunc::Right, None)),
+    ("text_lpad", Binder::Scalar(ScalarFunc::Lpad, None)),
+    ("text_lpad_fill", Binder::Scalar(ScalarFunc::Lpad, None)),
+    ("text_rpad", Binder::Scalar(ScalarFunc::Rpad, None)),
+    ("text_rpad_fill", Binder::Scalar(ScalarFunc::Rpad, None)),
+    ("text_btrim_chars", Binder::Scalar(ScalarFunc::Btrim, None)),
+    ("text_ltrim_chars", Binder::Scalar(ScalarFunc::Ltrim, None)),
+    ("text_rtrim_chars", Binder::Scalar(ScalarFunc::Rtrim, None)),
+    ("bytea_btrim", Binder::Scalar(ScalarFunc::Btrim, None)),
+    ("bytea_ltrim", Binder::Scalar(ScalarFunc::Ltrim, None)),
+    ("bytea_rtrim", Binder::Scalar(ScalarFunc::Rtrim, None)),
+    ("text_replace", Binder::Scalar(ScalarFunc::Replace, None)),
+    (
+        "text_translate",
+        Binder::Scalar(ScalarFunc::Translate, None),
+    ),
+    ("text_repeat", Binder::Scalar(ScalarFunc::Repeat, None)),
+    ("text_reverse", Binder::Scalar(ScalarFunc::Reverse, None)),
+    ("text_strpos", Binder::Scalar(ScalarFunc::Strpos, None)),
+    ("bytea_position", Binder::Scalar(ScalarFunc::Strpos, None)),
+    (
+        "text_split_part",
+        Binder::Scalar(ScalarFunc::SplitPart, None),
+    ),
+    (
+        "text_starts_with",
+        Binder::Scalar(ScalarFunc::StartsWith, None),
+    ),
+    ("text_ascii", Binder::Scalar(ScalarFunc::Ascii, None)),
+    ("integer_chr", Binder::Scalar(ScalarFunc::Chr, None)),
+    ("text_initcap", Binder::Scalar(ScalarFunc::Initcap, None)),
+    ("integer_to_hex", Binder::Scalar(ScalarFunc::ToHex, None)),
+    ("bytea_encode", Binder::Scalar(ScalarFunc::Encode, None)),
+    ("text_decode", Binder::Scalar(ScalarFunc::Decode, None)),
+    ("bytea_get_byte", Binder::Scalar(ScalarFunc::GetByte, None)),
+    ("bytea_set_byte", Binder::Scalar(ScalarFunc::SetByte, None)),
+    ("bytea_get_bit", Binder::Scalar(ScalarFunc::GetBit, None)),
+    ("bytea_set_bit", Binder::Scalar(ScalarFunc::SetBit, None)),
+    ("text_md5", Binder::Scalar(ScalarFunc::Md5, None)),
+    ("bytea_md5", Binder::Scalar(ScalarFunc::Md5, None)),
+    ("bytea_sha224", Binder::Scalar(ScalarFunc::Sha224, None)),
+    ("bytea_sha256", Binder::Scalar(ScalarFunc::Sha256, None)),
+    ("bytea_sha384", Binder::Scalar(ScalarFunc::Sha384, None)),
+    ("bytea_sha512", Binder::Scalar(ScalarFunc::Sha512, None)),
+    (
+        "text_quote_literal",
+        Binder::Scalar(ScalarFunc::QuoteLiteral, None),
+    ),
+    (
+        "text_quote_ident",
+        Binder::Scalar(ScalarFunc::QuoteIdent, None),
+    ),
+    (
+        "text_quote_nullable",
+        Binder::Scalar(ScalarFunc::QuoteNullable, None),
+    ),
+    (
+        "text_like_escape",
+        Binder::Scalar(ScalarFunc::LikeEscape, None),
+    ),
+    (
+        "text_similar_escape",
+        Binder::Scalar(ScalarFunc::SimilarToEscape, None),
+    ),
+    (
+        "text_similar_escape_with",
+        Binder::Scalar(ScalarFunc::SimilarToEscape, None),
+    ),
+    (
+        "jsonb_typeof",
+        Binder::Scalar(ScalarFunc::JsonbTypeof, None),
+    ),
+    ("json_typeof", Binder::Scalar(ScalarFunc::JsonTypeof, None)),
+    (
+        "jsonb_array_length",
+        Binder::Scalar(ScalarFunc::JsonbArrayLength, None),
+    ),
+    (
+        "json_array_length",
+        Binder::Scalar(ScalarFunc::JsonArrayLength, None),
+    ),
+    (
+        "jsonb_strip_nulls",
+        Binder::Scalar(ScalarFunc::JsonbStripNulls, None),
+    ),
+    (
+        "json_strip_nulls",
+        Binder::Scalar(ScalarFunc::JsonStripNulls, None),
+    ),
+    (
+        "jsonb_pretty",
+        Binder::Scalar(ScalarFunc::JsonbPretty, None),
+    ),
+    (
+        "json_serialize",
+        Binder::Scalar(ScalarFunc::JsonSerialize, None),
+    ),
+    (
+        "jsonb_serialize",
+        Binder::Scalar(ScalarFunc::JsonSerialize, None),
+    ),
 ];
 
-/// Build the built-in node that runs the kernel `binder` over the resolved arguments; `carrier` is
-/// the integer scalar the result is computed and range-checked at (an integer kernel's class), and
-/// is unused by a kernel whose result is a built-in type of its own.
-fn bind(binder: Binder, args: Vec<RExpr>, carrier: ScalarType, kreg: Box<KernelBinding>) -> RExpr {
+/// The binder of the kernel named `name` (every kernels.toml kernel has one).
+pub(crate) fn kernel_binder(name: &str) -> Option<Binder> {
+    static BY_NAME: OnceLock<HashMap<&'static str, Binder>> = OnceLock::new();
+    BY_NAME
+        .get_or_init(|| ENGINE_KERNEL_BINDERS.iter().copied().collect())
+        .get(name)
+        .copied()
+}
+
+/// Build the built-in node that runs kernel `k` (bound by `binder`) over the resolved arguments.
+/// `result` is the call's result type: the integer scalar an integer kernel computes and
+/// range-checks at (its class's carrier), or a catalog row's result type; a kernel whose result is
+/// a built-in type of its own ignores it. `tys` are the arguments' types for a catalog row's call
+/// (`None` for a registration's, whose arguments are already its slots' types): a scalar function
+/// computing at f64 then takes an f32 argument through the implicit f32 → f64 cast (float.md §2,
+/// cost.md "Mixed-width floats"); abs keeps its operand's width. `kreg` is a registration's binding.
+fn bind(
+    binder: Binder,
+    k: &EngineKernelRow,
+    args: Vec<RExpr>,
+    tys: Option<&[ResolvedType]>,
+    result: ScalarType,
+    kreg: Option<Box<KernelBinding>>,
+) -> RExpr {
     let mut args = args.into_iter();
     let mut next = || Box::new(args.next().expect("the kernel's arity"));
     match binder {
@@ -117,36 +454,89 @@ fn bind(binder: Binder, args: Vec<RExpr>, carrier: ScalarType, kreg: Box<KernelB
             op,
             lhs: next(),
             rhs: next(),
-            result: carrier,
-            kreg: Some(kreg),
+            result,
+            kreg,
         },
         Binder::Neg => RExpr::Neg {
             operand: next(),
-            result: carrier,
-            kreg: Some(kreg),
+            result,
+            kreg,
         },
         Binder::Casing(upper) => RExpr::Casing {
             upper,
             arg: next(),
-            kreg: Some(kreg),
+            kreg,
         },
-        Binder::Scalar(func, result) => RExpr::ScalarFunc {
-            func,
-            args: args.collect(),
-            result: result.unwrap_or(carrier),
-            immutable: true,
-            volatile: false,
-            kreg: Some(kreg),
-        },
+        Binder::Scalar(func, fixed) => {
+            let result = fixed.unwrap_or(result);
+            let args: Vec<RExpr> = match tys {
+                Some(tys) if result == ScalarType::Float64 && func != ScalarFunc::Abs => args
+                    .zip(tys)
+                    .map(|(r, t)| widen_float_to_f64(r, t))
+                    .collect(),
+                _ => args.collect(),
+            };
+            RExpr::ScalarFunc {
+                func,
+                args,
+                result,
+                immutable: k.volatility == "immutable",
+                volatile: k.volatility == "volatile",
+                kreg,
+            }
+        }
         Binder::IntConvert => RExpr::Cast {
             inner: next(),
-            target: carrier,
+            target: result,
             typmod: None,
             varchar_len: None,
             trap: TrapClass::May,
             temporal: None,
-            kreg: Some(kreg),
+            kreg,
         },
+        Binder::Regex(_) => unreachable!("a regex kernel is bound only by its catalog rows"),
+    }
+}
+
+/// Bind a catalog scalar function row's call to the engine kernel `rk` implementing it at the
+/// arguments' types `tys` (kernels.toml builtin, builtin-registration.md §7 step 6c item 1), as a
+/// registration naming the kernel would be: the same node, with no registration's binding. `result`
+/// is the row's result type at `tys`. Its own never-inlined frame, off the resolver's recursion.
+#[inline(never)]
+pub(crate) fn bind_row_kernel(
+    scope: &Scope,
+    rk: &RowKernel,
+    rargs: Vec<RExpr>,
+    tys: &[ResolvedType],
+    result: ScalarType,
+    params: &mut ParamTypes,
+) -> Result<RExpr> {
+    match rk.bind {
+        Binder::Regex(func) => regex_func_node(scope, func, None, rargs, params).map(|(n, _)| n),
+        b => Ok(bind(b, rk.kernel, rargs, Some(tys), result, None)),
+    }
+}
+
+/// An engine kernel implementing a catalog row (kernels.toml builtin, builtin-registration.md §7
+/// step 6c item 1): at the argument types `types`, or at every type tuple of the row when `whole`.
+/// Attached to the row once, when the process-wide reserved tier is built.
+pub(crate) struct RowKernel {
+    pub(crate) kernel: &'static EngineKernelRow,
+    pub(crate) bind: Binder,
+    pub(crate) types: Box<[ScalarType]>,
+    pub(crate) whole: bool,
+}
+
+impl RowKernel {
+    /// Whether the kernel implements its row at argument types `tys`.
+    pub(crate) fn implements(&self, tys: &[ResolvedType]) -> bool {
+        self.whole
+            || (self.types.len() == tys.len()
+                && self
+                    .types
+                    .iter()
+                    .zip(tys)
+                    .all(|(st, t)| resolved_to_scalar(t) == Some(*st)))
     }
 }
 
@@ -179,13 +569,9 @@ pub(crate) fn engine_kernel_call_node(
         host_result,
         def: f.def.is_some(),
     });
-    let binder = ENGINE_KERNEL_BINDERS
-        .iter()
-        .find(|(name, _)| *name == k.name)
-        .map(|(_, b)| *b)
-        .expect("every catalog kernel has a binder");
+    let binder = kernel_binder(k.name).expect("every catalog kernel has a binder");
     (
-        bind(binder, args, carrier, kreg),
+        bind(binder, k, args, None, carrier, Some(kreg)),
         sig_resolved(registry, &f.result),
     )
 }
@@ -393,11 +779,7 @@ pub(crate) fn engine_kernel_values(
         host_result,
         def: f.def.is_some(),
     };
-    let binder = ENGINE_KERNEL_BINDERS
-        .iter()
-        .find(|(name, _)| *name == k.name)
-        .map(|(_, b)| *b)
-        .expect("every catalog kernel has a binder");
+    let binder = kernel_binder(k.name).expect("every catalog kernel has a binder");
     let any_null = vals.iter().any(|v| matches!(v, Value::Null));
     match binder {
         Binder::Arith(op) => {
@@ -427,6 +809,7 @@ pub(crate) fn engine_kernel_values(
             }
             eval_kernel_int_convert(&kb, &vals[0], carrier)
         }
+        Binder::Regex(_) => unreachable!("a regex kernel is bound only by its catalog rows"),
         Binder::Scalar(func, result) => {
             m.charge(COSTS.operator_eval);
             if any_null {

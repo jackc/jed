@@ -420,6 +420,14 @@ impl Engine {
         check_func_params(&d)?;
         let k = lookup_kernel(&base, &cf.kernel);
         if matches!(k, FuncKernel::Missing) {
+            if kernel_component(&cf.kernel).is_empty()
+                && let Some(ek) = crate::engine_kernel::engine_kernel_named(&cf.kernel)
+            {
+                return Err(crate::engine_kernel::not_offered(
+                    ek,
+                    &format!("function {}", d.name),
+                ));
+            }
             let msg = if kernel_component(&cf.kernel).is_empty() {
                 format!("there is no built-in function named \"{}\"", cf.kernel)
             } else {

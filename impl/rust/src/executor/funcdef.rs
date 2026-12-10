@@ -643,13 +643,13 @@ pub(crate) enum FuncKernel {
     Missing,
 }
 
-/// The kernel `name`: an unqualified name is jed's (kernels.toml), a qualified one a host's
-/// (`register_kernel`).
+/// The kernel `name`: an unqualified name is jed's (kernels.toml, a kernel offered to a
+/// registration), a qualified one a host's (`register_kernel`).
 pub(crate) fn lookup_kernel(reg: &ExtensionRegistry, name: &str) -> FuncKernel {
     if kernel_component(name).is_empty() {
         return match crate::engine_kernel::engine_kernel_named(name) {
-            Some(k) => FuncKernel::Engine(k),
-            None => FuncKernel::Missing,
+            Some(k) if k.host => FuncKernel::Engine(k),
+            _ => FuncKernel::Missing,
         };
     }
     match reg.kernel(name) {

@@ -53,10 +53,12 @@ pub struct EngineKernelInfo {
 
 /// Every engine kernel a host function may name, in a fixed order. The names, contracts and facts
 /// are jed's public API: a name, once listed, is renamed or retired only as a compatibility change.
-/// The result is a fresh copy.
+/// A kernel kernels.toml does not yet offer to a registration (a catalog row's kernel) is not
+/// listed. The result is a fresh copy.
 pub fn engine_kernels() -> Vec<EngineKernelInfo> {
     ENGINE_KERNEL_ROWS
         .iter()
+        .filter(|k| k.host)
         .map(|k| EngineKernelInfo {
             name: k.name.to_string(),
             args: k.args.iter().map(slot_info).collect(),
@@ -118,7 +120,20 @@ pub(crate) fn admits(s: &SlotRow, t: &SigType) -> bool {
     }
 }
 
-/// The kernel catalog row named `name`.
+/// The `0A000` for a registration (`what`) naming engine kernel `k`, which kernels.toml does not yet
+/// offer to a registration (`host = false`: a catalog row's kernel, bound only by its rows until
+/// they register through the public path, builtin-registration.md §7 step 6c item 1).
+pub(crate) fn not_offered(k: &EngineKernelRow, what: &str) -> EngineError {
+    EngineError::new(
+        SqlState::FeatureNotSupported,
+        format!(
+            "{what}: engine kernel {} is not offered to a registration",
+            k.name
+        ),
+    )
+}
+
+/// The kernel catalog row named `name`, offered to a registration or not.
 pub(crate) fn engine_kernel_named(name: &str) -> Option<&'static EngineKernelRow> {
     ENGINE_KERNEL_ROWS.iter().find(|k| k.name == name)
 }
@@ -146,7 +161,7 @@ fn volatility_name(v: Volatility) -> &'static str {
 /// types are resolved, against the kernel's contract and facts, and fill its facts from them
 /// (builtin-registration.md D2, D3, D12): an unknown kernel is `42883`; an arity, argument or result
 /// type the contract does not admit, a fact declared other than the kernel's (weaker or stronger),
-/// or a declared cost is `22023`. A fact left undeclared is the kernel's, so the registration's
+/// or a declared cost is `22023`; a kernel not offered to a registration is `0A000`. A fact left undeclared is the kernel's, so the registration's
 /// facts are always exactly the kernel's. Returns the kernel's row.
 pub(crate) fn resolve_engine_kernel(
     f: &mut HostFunction,
@@ -161,6 +176,9 @@ pub(crate) fn resolve_engine_kernel(
             ),
         ));
     };
+    if !k.host {
+        return Err(not_offered(k, &format!("host function {}", f.name)));
+    }
     let fail = |detail: String| {
         EngineError::new(
             SqlState::InvalidParameterValue,

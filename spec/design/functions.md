@@ -474,8 +474,7 @@ generic path. They type an unknown argument as PostgreSQL does:
 The other dedicated resolvers (`make_interval`/`make_timestamp`/`make_date`, the regex, JSON-image,
 and VARIADIC functions, aggregates) keep their own argument typing. Each name a dedicated resolver
 types is registered with a provisional **resolver hook** (kernels.toml `[[resolver_hook]]`,
-[builtin-registration.md §7](builtin-registration.md) step 6b; Go, with Rust and TypeScript
-following), which the registry returns for the name; the hook runs the resolver, so the typing rules
+[builtin-registration.md §7](builtin-registration.md) step 6b), which the registry returns for the name; the hook runs the resolver, so the typing rules
 above are unchanged.
 
 **A parameter an earlier occurrence typed.** A `$N` is unknown-typed only until an occurrence fixes

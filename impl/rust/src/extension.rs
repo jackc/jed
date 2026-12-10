@@ -2152,7 +2152,8 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
 }
 
 /// The engine kernel named `name` backing a cast from `src` to `dst` (`HostCast::engine_kernel`):
-/// `42883` for an unknown kernel, `22023` when its contract does not admit the types.
+/// `42883` for an unknown kernel, `0A000` for one not offered to a registration, `22023` when its
+/// contract does not admit the types.
 fn kernel_cast_row(
     name: &str,
     src: &SigType,
@@ -2164,6 +2165,16 @@ fn kernel_cast_row(
             format!("engine kernel \"{name}\" does not exist"),
         ));
     };
+    if !k.host {
+        return Err(crate::engine_kernel::not_offered(
+            k,
+            &format!(
+                "cast from type {} to type {}",
+                src.canonical_name(),
+                dst.canonical_name()
+            ),
+        ));
+    }
     let fail = |detail: String| {
         EngineError::new(
             SqlState::InvalidParameterValue,

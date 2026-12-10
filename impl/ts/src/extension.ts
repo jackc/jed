@@ -57,6 +57,7 @@ import {
   type EngineKernelFacts,
   type EngineKernelRow,
   engineKernelNamed,
+  kernelNotOffered,
   resolveEngineKernel,
   slotAdmits,
 } from "./engine_kernel.ts";
@@ -956,12 +957,14 @@ export function newHostFunction(
 // from src to dst (HostCastSpec.engineKernel, builtin-registration.md §3.5 item 3): an unnamed entry
 // naming the kernel, which no SQL call reaches (no identifier is empty) and on which a persisted
 // expression records no dependency (a kernel's behavior is public API, kernels.toml). 42883 for an
-// unknown kernel, 22023 when its contract does not admit the types.
+// unknown kernel, 0A000 for one kernels.toml does not offer to a registration, 22023 when its
+// contract does not admit the types.
 export function newKernelCastFunction(name: string, src: HostSig, dst: HostSig): HostFuncEntry {
   const k = engineKernelNamed(name);
   if (k === null) {
     throw engineError("undefined_function", `engine kernel ${JSON.stringify(name)} does not exist`);
   }
+  if (!k.host) throw kernelNotOffered(k, `cast from type ${sigName(src)} to type ${sigName(dst)}`);
   const fail = (msg: string): EngineError =>
     engineError(
       "invalid_parameter_value",

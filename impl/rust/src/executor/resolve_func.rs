@@ -1937,15 +1937,11 @@ fn adopt_scalar_overload(
             *t = resolved_type_of(st);
         }
     }
-    // The regex overload substring(text, text) (regex.md §8d) runs on the RegexFunc node, which owns
-    // pattern precompilation and the regex cost units.
-    if name == "substring" && desc.arg_families == ["text", "text"] {
-        return regex_func_node(scope, RegexFunc::Substring, None, rargs, params);
-    }
-    // The SIMILAR overload substring(text, text, text) (regex.md §8f.3), on the same node.
-    if name == "substring" && desc.arg_families == ["text", "text", "text"] {
-        return regex_func_node(scope, RegexFunc::SimilarSubstring, None, rargs, params);
-    }
+    // The row's arm is its engine kernel at these argument types (kernels.toml builtin,
+    // builtin-registration.md §7 step 6c item 1), bound as a registration naming it would be.
+    let Some(rk) = reserved_of(scope).kernel_at(desc, &tys) else {
+        panic!("BUG: catalog function {name} has no engine kernel at its argument types")
+    };
     // Catalog volatility is executable admission data. date_part's epoch overload
     // is refined by its constant field, without erasing dependencies of either child.
     let epoch = name == "date_part"
@@ -1953,33 +1949,8 @@ fn adopt_scalar_overload(
     params.nonimmutable |= desc.volatility != "immutable" && !epoch;
     params.attempt_unsafe |= desc.volatility == "volatile";
     let result = scalar_result_type(desc.result, &tys);
-    let mut func = scalar_func_id(name);
-    // PostgreSQL's to_char has int4 and int8 overloads (a smallint widens to int4); they differ
-    // in EEEE, so the i64 overload is its own kernel.
-    if func == ScalarFunc::ToChar && matches!(tys[0], ResolvedType::Int(ScalarType::Int64)) {
-        func = ScalarFunc::ToCharInt8;
-    }
-    // Promote float arguments to f64 when the function computes at f64 (every float
-    // overload except `abs(f32)`, which keeps its width). The eval then sees one width.
-    let widen_args = !matches!(func, ScalarFunc::Abs);
-    if widen_args && result == ScalarType::Float64 {
-        rargs = rargs
-            .into_iter()
-            .zip(tys.iter())
-            .map(|(r, t)| widen_float_to_f64(r, t))
-            .collect();
-    }
-    Ok((
-        RExpr::ScalarFunc {
-            func,
-            args: rargs,
-            result,
-            immutable: desc.volatility == "immutable",
-            volatile: desc.volatility == "volatile",
-            kreg: None,
-        },
-        resolved_type_of(result),
-    ))
+    let node = bind_row_kernel(scope, rk, rargs, &tys, result, params)?;
+    Ok((node, resolved_type_of(result)))
 }
 
 /// Whether a VARIADIC function's FIXED parameter (concat_ws's separator, format's format string)

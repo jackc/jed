@@ -277,7 +277,15 @@ function engineKernelCallNode(
   } else if (isInteger(fn.result)) {
     carrier = fn.result;
   }
-  const node = ENGINE_KERNEL_BINDERS.get(k.name)!(args, carrier);
+  // Only an unoffered kernel's binder may throw, and no registration names one.
+  const node = ENGINE_KERNEL_BINDERS.get(k.name)!({
+    k,
+    args,
+    tys: null,
+    result: carrier,
+    scope: null,
+    params: null,
+  });
   const kreg: KernelBinding = {
     fn: id,
     label,

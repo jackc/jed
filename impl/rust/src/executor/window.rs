@@ -1692,10 +1692,10 @@ mod registry_tests {
     use super::*;
 
     // The function registry (extensibility.md §5) is data-driven over the generated catalog
-    // tables, but two halves stay hand-written per core: the scalar kernel id (`scalar_func_id`)
-    // and the result-code / plan interpreters. This guards against drift — a catalog row added
-    // without a matching kernel id or with a result code no interpreter handles fails here, not
-    // silently at some query's resolve.
+    // tables, but a scalar function row's engine kernel binding and the result-code / plan
+    // interpreters stay hand-written per core. This guards against drift — a catalog row added
+    // without a kernel at every type tuple, or with a result code no interpreter handles, fails
+    // here, not silently at some query's resolve.
     #[test]
     pub(crate) fn registry_covers_catalog() {
         let tier = builtin_tier();
@@ -1823,8 +1823,35 @@ mod registry_tests {
                 );
                 continue;
             }
-            // Every function name maps to a kernel id (panics via unreachable! if not).
-            let _ = scalar_func_id(o.name);
+            // Every tuple of the row's member types binds an engine kernel (kernels.toml builtin),
+            // unless a resolver hook types the row's name.
+            let mut tuples: Vec<Vec<ScalarType>> = if tier.scalar_hook(o.name).is_some() {
+                Vec::new()
+            } else {
+                vec![Vec::new()]
+            };
+            for fam in o.arg_families {
+                let members = family_members(fam).0;
+                tuples = tuples
+                    .iter()
+                    .flat_map(|tu| {
+                        members.iter().map(move |st| {
+                            let mut next = tu.clone();
+                            next.push(*st);
+                            next
+                        })
+                    })
+                    .collect();
+            }
+            for tu in &tuples {
+                let tys: Vec<ResolvedType> = tu.iter().map(|st| resolved_type_of(*st)).collect();
+                assert!(
+                    tier.kernel_at(o, &tys).is_some(),
+                    "function {} {:?} has no engine kernel at {tu:?}",
+                    o.name,
+                    o.arg_families
+                );
+            }
             // Every function result code is one the interpreter understands: "promoted" or a
             // literal scalar-type id.
             assert!(

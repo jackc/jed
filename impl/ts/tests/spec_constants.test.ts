@@ -20,6 +20,11 @@ import {
 } from "../src/types.ts";
 import { MAX_INT_DIGITS, MAX_PRECISION, MAX_SCALE } from "../src/decimal.ts";
 import { builtinTier } from "../src/reserved_tier.ts";
+import { ENGINE_KERNEL_BINDERS, rowKernelAt } from "../src/engine_kernel.ts";
+import type { ResolvedType } from "../src/executor.ts";
+import { familyMembers } from "../src/host_signature.ts";
+import { HOOK_NONE } from "../src/resolver_hooks.ts";
+import { resolvedTypeOf } from "../src/scope.ts";
 import { rangeByName } from "../src/range.ts";
 import { COSTS } from "../src/costs.ts";
 import { classBodyWidth, classKeyWidth, isClass, scalarLayout } from "../src/layout.ts";
@@ -348,6 +353,20 @@ test("function registry covers the catalog (extensibility.md §5)", () => {
       concreteArray ||
       scalarTypeFromName(o.result) !== undefined;
     assert.ok(ok, `function ${o.name} has unhandled result code ${o.result}`);
+    // Every tuple of the row's member types binds an engine kernel (kernels.toml builtin,
+    // builtin-registration.md §7 step 6c item 1), unless a resolver hook types the row's name.
+    if (builtinTier().scalarHook(o.name) !== HOOK_NONE) continue;
+    let tuples: ResolvedType[][] = [[]];
+    for (const fam of o.argFamilies) {
+      tuples = tuples.flatMap((tu) => familyMembers(fam).map((st) => [...tu, resolvedTypeOf(st)]));
+    }
+    for (const tu of tuples) {
+      const rk = rowKernelAt(builtinTier(), o, tu);
+      assert.ok(
+        rk !== null && ENGINE_KERNEL_BINDERS.has(rk.kernel.name),
+        `function ${o.name}(${o.argFamilies.join(", ")}) has no engine kernel at ${tu.map((t) => JSON.stringify(t)).join(", ")}`,
+      );
+    }
   }
   const AGG_RESULT_CODES = new Set([
     "i64",

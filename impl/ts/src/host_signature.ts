@@ -166,7 +166,7 @@ export function polymorphicSlotKind(name: string): HostSlotKind | null {
 
 // familyMembers lists the built-in scalar types of a scalars.toml family, in scalar order; empty for
 // a name that is no family.
-function familyMembers(family: string): ScalarType[] {
+export function familyMembers(family: string): ScalarType[] {
   return ALL_SCALAR_TYPES.filter((st) => argFamily(resolvedTypeOf(st)) === family);
 }
 

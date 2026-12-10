@@ -38,17 +38,14 @@ pub struct EngineKernelRow {
     pub keeps_inputs: bool,
     /// A registration may name the kernel (kernels.toml `host`); an unoffered kernel binds only
     /// the catalog rows it implements.
-    #[allow(dead_code)] // read once the core binds the catalog rows by kernel (step 6c)
     pub host: bool,
     /// The catalog rows the kernel implements, in kernels.toml order.
-    #[allow(dead_code)] // read once the core binds the catalog rows by kernel (step 6c)
     pub builtin: &'static [EngineKernelBuiltin],
 }
 
 /// One catalog row an engine kernel implements (kernels.toml `builtin`): the row named `name` at
 /// the argument types `types`, or, when `families`, the whole row whose argument families are
 /// `types`.
-#[allow(dead_code)] // read once the core binds the catalog rows by kernel (step 6c)
 #[derive(Clone, Copy, Debug)]
 pub struct EngineKernelBuiltin {
     pub name: &'static str,

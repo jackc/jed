@@ -5,9 +5,12 @@
 //! `with_builtins` runs. Resolution reads a statement's registry
 //! ([`ExtensionRegistry::reserved_tier`](crate::extension::ExtensionRegistry::reserved_tier)), never
 //! a generated table; the tier answers the reserved component's part of each question, the host
-//! components' and the database's definitions answering theirs after it (D1). A row's kernel is
-//! still the engine arm its name and slots select (`scalar_func_id`, the dedicated resolvers), so a
-//! registered row binds the node it bound before (§5 item 4). Each name a dedicated resolver types
+//! components' and the database's definitions answering theirs after it (D1). A scalar function row
+//! no resolver hook types names its engine kernels (kernels.toml builtin, §7 step 6c item 1),
+//! attached to the row here ([`ReservedTier::kernel_at`]) and bound by name
+//! (executor/engine_kernel.rs); the other rows' arms are still chosen by their resolvers. Either way
+//! a registered row binds the node it bound before, and it is still registered by an internal call
+//! (§5 item 4). Each name a dedicated resolver types
 //! is registered with its resolver hook (§7 step 6b, kernels.toml `[[resolver_hook]]`,
 //! [`register_resolver_hooks`]), so the tier alone answers what owns a call.
 //!
@@ -19,10 +22,13 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::executor::{
-    FuncKind, ResolverHook, is_array_slot, is_element_slot, is_ordered_set_aggregate_name,
-    is_range_ctor_name, object_agg_classify, register_resolver_hooks,
+    FuncKind, ResolvedType, ResolverHook, RowKernel, family_matches, is_array_slot,
+    is_element_slot, is_ordered_set_aggregate_name, is_range_ctor_name, kernel_binder,
+    object_agg_classify, register_resolver_hooks, resolved_type_of,
 };
+use crate::kernels_gen::ENGINE_KERNEL_ROWS;
 use crate::operators::{AggregateDesc, OperatorDesc, SetReturningDesc, WindowDesc};
+use crate::types::ScalarType;
 
 /// The reserved component's registrations in registration (catalog) order and the indexes
 /// resolution reads them through. A registration is held by reference to the generated static rows.
@@ -55,6 +61,10 @@ pub(crate) struct ReservedTier {
     /// (builtin-registration.md §7 step 6b, [`register_resolver_hooks`]).
     scalar_hooks: HashMap<&'static str, ResolverHook>,
     set_hooks: HashMap<&'static str, ResolverHook>,
+    /// The engine kernels implementing each operator row (kernels.toml builtin), parallel to
+    /// `operators`; empty for a row a resolver hook types
+    /// ([`attach_row_kernels`](Self::attach_row_kernels)).
+    row_kernels: Vec<Vec<RowKernel>>,
 }
 
 /// What the reserved tier registers under one name.
@@ -156,6 +166,91 @@ impl ReservedTier {
             group_rows(&self.aggregates, |a| Some(a.surface.to_ascii_lowercase()));
         self.windows_named = group_rows(&self.windows, |w| Some(w.surface.to_ascii_lowercase()));
         self.set_returning_named = group_rows(&self.set_returning, |r| Some(r.name));
+    }
+
+    /// Attach each kernel's builtin entries to the rows they name, once, while the process-wide tier
+    /// is built: an entry by families to the row of its name with exactly those argument families,
+    /// one by types to the row of its name and arity whose families admit them (verify.rb check 28
+    /// holds that each type tuple has exactly one kernel).
+    fn attach_row_kernels(&mut self) {
+        self.row_kernels = self.operators.iter().map(|_| Vec::new()).collect();
+        for k in ENGINE_KERNEL_ROWS {
+            let bind = kernel_binder(k.name).expect("every catalog kernel has a binder");
+            for b in k.builtin {
+                let rows = self.by_name.get(b.name).map_or(&[][..], Vec::as_slice);
+                for &o in rows {
+                    if o.arg_families.len() != b.types.len() {
+                        continue;
+                    }
+                    let i = self.row_index(o).expect("a registered row");
+                    if b.families {
+                        if o.arg_families == b.types {
+                            self.row_kernels[i].push(RowKernel {
+                                kernel: k,
+                                bind,
+                                types: Box::new([]),
+                                whole: true,
+                            });
+                        }
+                        continue;
+                    }
+                    let types: Box<[ScalarType]> = b
+                        .types
+                        .iter()
+                        .map(|t| {
+                            ScalarType::from_name(t).unwrap_or_else(|| {
+                                panic!("BUG: kernels.toml {} names unknown type {t}", k.name)
+                            })
+                        })
+                        .collect();
+                    let admits = o
+                        .arg_families
+                        .iter()
+                        .zip(types.iter())
+                        .all(|(f, st)| family_matches(f, &resolved_type_of(*st)));
+                    if admits {
+                        self.row_kernels[i].push(RowKernel {
+                            kernel: k,
+                            bind,
+                            types,
+                            whole: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// The registration position of operator row `desc` in `operators`. The rows are registered in
+    /// order from one generated static slice, so a row's position is its offset from the first; the
+    /// identity check keeps this exact.
+    fn row_index(&self, desc: &'static OperatorDesc) -> Option<usize> {
+        let first: &OperatorDesc = self.operators.first()?;
+        let at = (desc as *const OperatorDesc as usize)
+            .wrapping_sub(first as *const OperatorDesc as usize)
+            / std::mem::size_of::<OperatorDesc>();
+        match self.operators.get(at) {
+            Some(o) if std::ptr::eq(*o, desc) => Some(at),
+            _ => self.operators.iter().position(|o| std::ptr::eq(*o, desc)),
+        }
+    }
+
+    /// The engine kernels attached to operator row `desc`, in kernels.toml order.
+    fn row_kernels(&self, desc: &'static OperatorDesc) -> &[RowKernel] {
+        match self.row_index(desc) {
+            Some(i) => &self.row_kernels[i],
+            None => &[],
+        }
+    }
+
+    /// The engine kernel implementing operator row `desc` at argument types `tys`; `None` when none
+    /// does (a row a resolver hook types).
+    pub(crate) fn kernel_at(
+        &self,
+        desc: &'static OperatorDesc,
+        tys: &[ResolvedType],
+    ) -> Option<&RowKernel> {
+        self.row_kernels(desc).iter().find(|rk| rk.implements(tys))
     }
 
     fn name(&self, name: &str) -> ReservedName {
@@ -319,6 +414,7 @@ pub(crate) fn builtin_tier() -> &'static ReservedTier {
         crate::operators::register_catalog_rows(&mut t);
         register_resolver_hooks(&mut t);
         t.index();
+        t.attach_row_kernels();
         t
     })
 }

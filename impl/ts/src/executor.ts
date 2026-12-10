@@ -803,7 +803,6 @@ import {
   isInterval,
   isDate,
   isTime,
-  promoteFloat,
   rangeT,
   rank,
   scalarT,
@@ -1085,7 +1084,6 @@ import {
   resolveOperandPair,
   resolveParamNode,
   rtEquatable,
-  widenFloatTo,
 } from "./kernels.ts";
 import {
   type Deriv,
@@ -1208,7 +1206,14 @@ import type { ExplainRow, PrivReq, UnseenFrame, UnseenRel } from "./scope.ts";
 import type { ActiveTx, TxStatus } from "./snapshot.ts";
 import { Snapshot, txStatusOf } from "./snapshot.ts";
 import type { AttachmentCore, LaneAt, ReadPin } from "./session.ts";
-import { type KernelBinding, kregEqual, kregOf } from "./engine_kernel.ts";
+import {
+  engineKernelNamed,
+  type KernelBinding,
+  kernelNotOffered,
+  kregEqual,
+  kregOf,
+  rowKernelAt,
+} from "./engine_kernel.ts";
 import type { PendingEvent } from "./notify.ts";
 import {
   SessionState,
@@ -14339,6 +14344,8 @@ export class Engine {
     const k = lookupKernel(base, cf.kernel);
     if (k.engine === null && k.host === null) {
       if (kernelComponent(cf.kernel) === "") {
+        const ek = engineKernelNamed(cf.kernel);
+        if (ek !== null) throw kernelNotOffered(ek, `function ${d.name}`);
         throw engineError(
           "undefined_function",
           `there is no built-in function named ${JSON.stringify(cf.kernel)}`,
@@ -56624,8 +56631,8 @@ export function resolveRegexFunc(
 
 // regexFuncNode builds the regexFunc node over resolved arguments (source and pattern at 0 and 1,
 // the flags at flagsIdx, -1 for none): precompile a constant pattern and pick the result type.
-// Shared by the regexp_* functions and the regex substring(text, text) overload (regex.md §8e).
-function regexFuncNode(
+// Shared by the regexp_* functions and the regex substring kernels (regex.md §8e, engine_kernel.ts).
+export function regexFuncNode(
   scope: Scope,
   func: RegexFuncName,
   flagsIdx: number,
@@ -57063,56 +57070,11 @@ export function resolveScalarFunc(
       tys[i] = resolvedTypeOf(st);
     }
   }
-  // The regex overload substring(text, text) (regex.md §8e) runs on the regexFunc node, which owns
-  // pattern precompilation and the regex cost units.
-  if (
-    (name as string) === "substring" &&
-    desc.argFamilies.length === 2 &&
-    desc.argFamilies[1] === "text"
-  ) {
-    return regexFuncNode(scope, "substring", -1, rargs, params);
-  }
-  // The SIMILAR overload substring(text, text, text) (regex.md §8f.3), on the same node.
-  if (
-    (name as string) === "substring" &&
-    desc.argFamilies.length === 3 &&
-    desc.argFamilies[1] === "text"
-  ) {
-    return regexFuncNode(scope, "similar_substring", -1, rargs, params);
-  }
-  // Eval-kernel aliases that share a backing kernel id: `power(x, y)` is PG's name for jed's pow (the
-  // name gap, float.md §8); `ceiling` is PG's alias of `ceil` (functions.md §9). The catalog lookup
-  // above used the spelled name (both have catalog rows); the kernel reuses pow/ceil.
-  let func: ScalarFuncName = name;
-  if ((func as string) === "power") func = "pow";
-  if ((func as string) === "ceiling") func = "ceil";
-  // gen_random_uuid is PostgreSQL's older name for uuidv4 (entropy.md §3): the same kernel and draws.
-  if ((func as string) === "gen_random_uuid") func = "uuidv4";
-  // `substring` is the SQL name of substr (string-functions.md §4); both share the substr kernel.
-  if ((func as string) === "substring") func = "substr";
-  // `position(string, substring)` — the POSITION(sub IN s) special form's call — shares the strpos
-  // kernel, over text and bytea (string-functions.md §3/§4).
-  if ((func as string) === "position") func = "strpos";
-  // char_length / character_length are SQL-standard aliases of length (string-functions.md) with
-  // their own text-only catalog rows, looked up above by the spelled name like Rust/Go; they share
-  // the length kernel.
-  if ((func as string) === "char_length" || (func as string) === "character_length")
-    func = "length";
-  // Every float function computes at the operand's float width (argWidth), so a f32 operand
-  // rounds at binary32 even where the catalog's result is f64; abs(float) also keeps that width
-  // as its result. Non-float args carry no width. pow is the one (float, float) function — it
-  // promotes its mixed-width pair to a common width and widens both arguments to it.
-  let argWidth: ScalarType | undefined;
-  if (func === "pow" && tys[0].kind === "float" && tys[1].kind === "float") {
-    argWidth = promoteFloat(tys[0].ty, tys[1].ty);
-    rargs[0] = widenFloatTo(rargs[0]!, tys[0].ty, argWidth);
-    rargs[1] = widenFloatTo(rargs[1]!, tys[1].ty, argWidth);
-  } else if (tys.length >= 1 && tys[0].kind === "float") {
-    argWidth = tys[0].ty;
-  } else if (func === "to_char" && tys[0]!.kind === "int") {
-    // PostgreSQL has int4 and int8 overloads of to_char (a smallint widens to int4); they differ
-    // in EEEE, so the integer width picks the kernel path (formatting.md §6).
-    argWidth = tys[0]!.ty;
+  // The row's arm is its engine kernel at these argument types (kernels.toml builtin,
+  // builtin-registration.md §7 step 6c item 1), bound as a registration naming it would be.
+  const rk = rowKernelAt(reservedOf(scope), desc, tys);
+  if (rk === null) {
+    throw new Error(`BUG: catalog function ${name} has no engine kernel at its argument types`);
   }
   const epoch =
     name === "date_part" &&
@@ -57121,25 +57083,8 @@ export function resolveScalarFunc(
   params.nonimmutable ||= desc.volatility !== "immutable" && !epoch;
   params.attemptUnsafe ||= desc.volatility === "volatile";
   const result = scalarResultType(desc.result, tys);
-  // A float function that computes at f64 takes its f32 arguments through the implicit f32 → f64
-  // cast (float.md §2, cost.md "Mixed-width floats"); abs keeps its operand's width.
-  // (A mixed-width pow pair was already widened to f64 above.)
-  const powWidened = func === "pow" && argWidth === "f64";
-  if (func !== "abs" && result === "f64" && !powWidened) {
-    for (let i = 0; i < rargs.length; i++) {
-      const t = tys[i]!;
-      if (t.kind === "float" && t.ty === "f32") rargs[i] = widenFloatTo(rargs[i]!, "f32", "f64");
-    }
-    if (argWidth === "f32") argWidth = "f64";
-  }
-  return scalarFuncNode(
-    func,
-    rargs,
-    result,
-    argWidth,
-    desc.volatility === "immutable",
-    desc.volatility === "volatile",
-  );
+  const node = rk.bind({ k: rk.kernel, args: rargs, tys, result, scope, params });
+  return { node, type: resolvedTypeOf(result) };
 }
 
 // An argument's source for the argument-coercion pass (arg-coercion.md §4): a typed value (ty null

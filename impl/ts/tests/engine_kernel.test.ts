@@ -90,11 +90,12 @@ test("the hand-written binders bind exactly the kernels the catalog lists", () =
   assert.deepEqual(bound, catalog);
 });
 
-test("engineKernels lists the generated catalog, row for row, as a fresh copy", () => {
+test("engineKernels lists the generated catalog's offered kernels, row for row, as a fresh copy", () => {
   const list = engineKernels();
-  assert.equal(list.length, ENGINE_KERNEL_ROWS.length);
+  const offered = ENGINE_KERNEL_ROWS.filter((k) => k.host);
+  assert.equal(list.length, offered.length);
   list.forEach((info, i) => {
-    const k = ENGINE_KERNEL_ROWS[i]!;
+    const k = offered[i]!;
     assert.equal(info.name, k.name);
     assert.equal(info.volatility, k.volatility);
     assert.equal(info.strict, k.strict);
@@ -212,6 +213,50 @@ test("a registration must meet the kernel's contract (22023); an unknown kernel 
       ),
     ).code(),
     "22023",
+  );
+});
+
+// A catalog row's kernel that kernels.toml does not yet offer (host = false, builtin-registration.md
+// §7 step 6c item 1) is 0A000 wherever a registration could name it — a host function, a cast, a
+// CREATE FUNCTION definition — and engineKernels does not list it; an unknown name stays 42883.
+test("an unoffered kernel is 0A000 wherever a registration names it", () => {
+  const k = engineKernelNamed("decimal_sqrt");
+  assert.ok(k !== null && !k.host, "decimal_sqrt is a catalog kernel not offered");
+  assert.ok(!engineKernels().some((info) => info.name === "decimal_sqrt"));
+  const b = kernelTypesBuilder();
+  const err = errOf(() => b.registerFunction(kf("root", ["decimal"], "decimal", "decimal_sqrt")));
+  assert.equal(err.code(), "0A000");
+  assert.ok(
+    err.message.includes("engine kernel decimal_sqrt is not offered to a registration"),
+    err.message,
+  );
+  assert.equal(
+    errOf(() =>
+      b.registerCast({
+        source: "money",
+        target: "i64",
+        engineKernel: "integer_to_hex",
+        context: "explicit",
+      }),
+    ).code(),
+    "0A000",
+  );
+  const s = createMemoryDatabase().session();
+  assert.equal(
+    errOf(() =>
+      s.execute(
+        "CREATE FUNCTION root(decimal) RETURNS decimal LANGUAGE internal AS 'decimal_sqrt'",
+      ),
+    ).code(),
+    "0A000",
+  );
+  assert.equal(
+    errOf(() =>
+      s.execute(
+        "CREATE FUNCTION root(decimal) RETURNS decimal LANGUAGE internal AS 'decimal_root'",
+      ),
+    ).code(),
+    "42883",
   );
 });
 

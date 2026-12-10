@@ -97,10 +97,14 @@ fn err_of(db: &mut Session, sql: &str) -> EngineError {
     }
 }
 
-// engine_kernels lists the generated catalog, row for row, as a fresh copy.
+// engine_kernels lists the generated catalog's offered kernels (host = true), row for row, as a
+// fresh copy.
 #[test]
 fn engine_kernels_enumeration() {
-    let rows = crate::kernels_gen::ENGINE_KERNEL_ROWS;
+    let rows: Vec<_> = crate::kernels_gen::ENGINE_KERNEL_ROWS
+        .iter()
+        .filter(|k| k.host)
+        .collect();
     let mut list = jed::engine_kernels();
     assert_eq!(list.len(), rows.len());
     for (info, k) in list.iter().zip(rows) {
@@ -162,6 +166,55 @@ fn engine_kernels_enumeration() {
     let again = jed::engine_kernels();
     assert_ne!(again[0].args[0].types[0], "mutated");
     assert_ne!(again[0].errors[0], "mutated");
+}
+
+// A catalog row's kernel that kernels.toml does not yet offer (host = false, builtin-registration.md
+// §7 step 6c item 1) is 0A000 wherever a registration could name it — a host function, a cast, a
+// CREATE FUNCTION definition — and engine_kernels does not list it; an unknown name stays 42883.
+#[test]
+fn engine_kernel_not_offered() {
+    let k = crate::engine_kernel::engine_kernel_named("decimal_sqrt").expect("decimal_sqrt");
+    assert!(!k.host, "decimal_sqrt is offered");
+    assert!(
+        jed::engine_kernels()
+            .iter()
+            .all(|i| i.name != "decimal_sqrt"),
+        "engine_kernels lists an unoffered kernel"
+    );
+    let e = register_err(HostFunction::engine_kernel(
+        "root",
+        vec!["decimal"],
+        "decimal",
+        "decimal_sqrt",
+    ));
+    assert_eq!(e.state.code(), "0A000", "{}", e.message);
+    assert!(
+        e.message
+            .contains("engine kernel decimal_sqrt is not offered to a registration"),
+        "message {:?}",
+        e.message
+    );
+    let e = match kernel_types_builder().register_cast(HostCast::engine_kernel(
+        "money",
+        "i64",
+        "integer_to_hex",
+        CastContext::Explicit,
+    )) {
+        Ok(_) => panic!("registered, want an error"),
+        Err(e) => e,
+    };
+    assert_eq!(e.state.code(), "0A000", "{}", e.message);
+    let mut s = db_ext(Environment::default(), &[]);
+    let e = err_of(
+        &mut s,
+        "CREATE FUNCTION root(decimal) RETURNS decimal LANGUAGE internal AS 'decimal_sqrt'",
+    );
+    assert_eq!(e.state.code(), "0A000", "{}", e.message);
+    let e = err_of(
+        &mut s,
+        "CREATE FUNCTION root(decimal) RETURNS decimal LANGUAGE internal AS 'decimal_root'",
+    );
+    assert_eq!(e.state.code(), "42883", "{}", e.message);
 }
 
 // A registration's argument count, argument types and result type must meet the kernel's contract

@@ -364,10 +364,13 @@ export function boundRow(t: FuncBoundType): ResolvedType {
 // kernel. Both null when the environment has none of the name.
 export type FuncKernel = { engine: EngineKernelRow | null; host: KernelEntry | null };
 
-// lookupKernel finds kernel name: an unqualified name is jed's (kernels.toml), a qualified one a
-// host's (registerKernel).
+// lookupKernel finds kernel name: an unqualified name is jed's (kernels.toml, a kernel offered to a
+// registration), a qualified one a host's (registerKernel).
 export function lookupKernel(reg: HostFunctions | null, name: string): FuncKernel {
-  if (kernelComponent(name) === "") return { engine: engineKernelNamed(name), host: null };
+  if (kernelComponent(name) === "") {
+    const k = engineKernelNamed(name);
+    return { engine: k?.host ? k : null, host: null };
+  }
   return { engine: null, host: reg?.kernel(name) ?? null };
 }
 

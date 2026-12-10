@@ -149,7 +149,7 @@ pub(crate) fn is_polymorphic_type_name(name: &str) -> bool {
 
 /// The built-in scalar types of a scalars.toml family, in scalar order, with the family's name;
 /// empty for a name that is no family.
-fn family_members(family: &str) -> (Vec<ScalarType>, &'static str) {
+pub(crate) fn family_members(family: &str) -> (Vec<ScalarType>, &'static str) {
     let mut out = Vec::new();
     let mut name = "";
     for st in ScalarType::all() {

@@ -17,7 +17,7 @@
 > 10) and built (2026-12-10); step 6b (every dedicated resolver's names registered with a
 > provisional resolver hook, no format change) is built (2026-12-10), the hooks retiring in 6c (§8
 > item 11); step 6c is planned (§7), and its item 1 (a) (the scalar function rows name engine
-> kernels, no format change) is built in Go (2026-12-10; Rust and TypeScript following).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> kernels, no format change) is built (2026-12-10).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1609,7 +1609,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         up (a sequence function's view dependency, a regular expression's resolve-time compile), and
         a row kernel is offered once item 3 routes its row through the public path, where the corpus
         exercises that path for it.
-        *(a) built in Go (2026-12-10; Rust and TypeScript following).* 157 new kernels name the
+        *(a) built (2026-12-10).* 157 new kernels name the
         arms of the 175 scalar function rows no hook types (verify.rb check 28); each row's kernels
         attach to it when the reserved tier is built (`operatorDesc.kernels`), `scalarFuncID` is
         deleted, and a row's call binds the kernel at its argument types through the binder a
