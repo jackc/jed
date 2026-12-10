@@ -240,3 +240,57 @@ test("an aggregate naming an engine kernel: the registration's errors", () => {
     "42883",
   );
 });
+
+// CREATE AGGREGATE … (KERNEL = 'k') checks what registerAggregate({ engineKernel }) checks, with its
+// codes and messages (the subject "aggregate a" for "host aggregate a"), and computes what the
+// registration computes (builtin-registration.md §8 item 12 (a)).
+test("CREATE AGGREGATE naming a kernel matches the registration", () => {
+  const s = createMemoryDatabase({ environment: kernelTypesBuilder().build() }).session();
+  const cases: [string, HostAggregateSpec, string][] = [
+    [
+      "CREATE AGGREGATE a(i32) (KERNEL = 'int32_summ')",
+      ka("a", ["i32"], "i64", "int32_summ"),
+      "42883",
+    ],
+    [
+      "CREATE AGGREGATE a(anyelement) (KERNEL = 'any_mode')",
+      ka("a", ["anyelement"], "anyelement", "any_mode"),
+      "0A000",
+    ],
+    [
+      "CREATE AGGREGATE a(i64, i64) (KERNEL = 'int64_add')",
+      ka("a", ["i64", "i64"], "i64", "int64_add"),
+      "22023",
+    ],
+    [
+      "CREATE AGGREGATE a(i32, i32) (KERNEL = 'int32_sum')",
+      ka("a", ["i32", "i32"], "i64", "int32_sum"),
+      "22023",
+    ],
+    [
+      "CREATE AGGREGATE a(text) (KERNEL = 'int32_sum')",
+      ka("a", ["text"], "i64", "int32_sum"),
+      "22023",
+    ],
+    ["CREATE AGGREGATE a(i32) (KERNEL = 'any_min')", ka("a", ["i32"], "i64", "any_min"), "22023"],
+    ["CREATE AGGREGATE a(*) (KERNEL = 'any_count')", ka("a", [], "i64", "any_count"), "22023"],
+  ];
+  for (const [sql, spec, code] of cases) {
+    const apiErr = errOf(() => kernelTypesBuilder().registerAggregate(spec));
+    const sqlErr = errOf(() => s.execute(sql));
+    assert.equal(apiErr.code(), code, `${sql}: ${apiErr.message}`);
+    assert.equal(sqlErr.code(), code, `${sql}: ${sqlErr.message}`);
+    assert.equal(sqlErr.message, apiErr.message.replace("host aggregate a", "aggregate a"), sql);
+  }
+  // The registration and the definition compute the same aggregate over a host type of the kernel's
+  // class.
+  const b = kernelTypesBuilder();
+  b.registerAggregate(ka("api_total", ["money"], "decimal", "int64_sum"));
+  const s2 = createMemoryDatabase({ environment: b.build() }).session();
+  s2.execute("CREATE AGGREGATE sql_total(money) (KERNEL = 'int64_sum')");
+  s2.execute("CREATE TABLE t (m money)");
+  s2.execute("INSERT INTO t VALUES ('$5'), ('$9223372036854775807'), (NULL)");
+  const got = run(s2, "SELECT sql_total(m) FROM t");
+  assert.match(got, /^rows /);
+  assert.equal(got, run(s2, "SELECT api_total(m) FROM t"));
+});

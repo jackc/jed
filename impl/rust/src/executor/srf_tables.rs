@@ -279,10 +279,11 @@ pub(crate) fn catalog_rel_table(kind: SrfKind) -> Box<Table> {
             vec![
                 col("name", ScalarType::Text, true),
                 col("arguments", ScalarType::Text, true),
-                col("transition_function", ScalarType::Text, true),
-                col("state_type", ScalarType::Text, true),
+                col("transition_function", ScalarType::Text, false),
+                col("state_type", ScalarType::Text, false),
                 col("final_function", ScalarType::Text, false),
                 col("initial_condition", ScalarType::Text, false),
+                col("kernel", ScalarType::Text, false),
                 col("definition", ScalarType::Text, true),
             ],
         ),

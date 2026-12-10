@@ -630,6 +630,7 @@ import {
   type CallArg,
   type GenericBinding,
   type GenericCall,
+  type HostSlot,
   NO_SIG,
   parseHostResult,
   slotName,
@@ -674,6 +675,7 @@ import {
   castKey,
   aggTypeOf,
   anyPoly,
+  bindKernelAggregate,
   declaredAggType,
   declaredDefType,
   dedupeDefSet,
@@ -701,6 +703,7 @@ import {
   functionResultNamed,
   functionResultSpelling,
   functionReturns,
+  kernelAggTypeOf,
   operatorIndex,
   operCreateStatement,
   type OperDef,
@@ -714,6 +717,7 @@ import {
   tableRowTypeDefinitions,
 } from "./opdef.ts";
 import type { Token } from "./token.ts";
+import { checkEngineAggregateArgs, engineAggregateKernel } from "./engine_aggregate.ts";
 import { matviewNotSupported, notAMatview, qualifiesForConcurrentRefresh } from "./matviews.ts";
 import {
   type TraceItem,
@@ -14933,10 +14937,11 @@ export class Engine {
           rows.push([
             textValue(d.name),
             textValue(aggArgList(d)),
-            textValue(d.sfunc),
-            textValue(d.stype),
+            textOrNull(d.sfunc),
+            textOrNull(d.stype),
             textOrNull(d.finalFunc),
             d.initCond === null ? nullValue() : textValue(d.initCond),
+            textOrNull(d.kernel),
             textValue(aggCreateStatement(d)),
           ]);
         }
@@ -15240,6 +15245,10 @@ export class Engine {
         );
       }
     }
+    if (ca.kernel !== null) {
+      this.executeCreateKernelAggregate(ca, ca.kernel);
+      return;
+    }
     if (ca.hypothetical && !ca.orderedSet) {
       throw engineError(
         "invalid_function_definition",
@@ -15319,6 +15328,7 @@ export class Engine {
       numDirect: ca.numDirect,
       hypothetical: ca.hypothetical,
       finalExtra: ca.finalExtra,
+      kernel: "",
     };
     if (ca.hypothetical) {
       // The hypothetical row: the last direct arguments, one per aggregated argument, of its types
@@ -15496,24 +15506,96 @@ export class Engine {
       // (PostgreSQL reads it at run time).
       this.readInitCond(snap, state, ca.initCond);
     }
-    let dup = snap.aggregates.has(aggKey(d));
-    for (const i of reg?.aggregatesNamed(d.name) ?? []) {
-      const a = reg!.aggregates[i]!;
-      if (a.def !== null) continue;
-      if (poly) {
-        if (a.gen !== null && a.gen.slots!.length === args.length) {
-          const slots = a.gen.slots!;
-          if (slots.every((sl, j) => slotName(sl) === slotName(boundSlot(args[j]!.b)))) dup = true;
-        }
-        continue;
+    checkAggregateUnique(snap, reg, d, args);
+    this.working().putAggregate(d);
+  }
+
+  // executeCreateKernelAggregate runs CREATE AGGREGATE name(args) (KERNEL = 'k'), jed's spelling of
+  // an aggregate an engine aggregate kernel computes whole (builtin-registration.md §8 item 12 (a)):
+  // the SQL form of registerAggregate({ engineKernel }), checked as it is, with its codes and
+  // messages. The name's kind was checked (42723). KERNEL is the whole aggregate, so every other
+  // attribute is 42P13 beside it, as is an ordered-set argument list; name() is 42601. The argument
+  // types exist (42704); the kernel exists (42883), is offered to a registration (0A000) and is an
+  // aggregate kernel (22023); the arguments meet its contract (22023) — a type its slot admits, or
+  // exactly the pseudo-type a polymorphic slot names ("any" included); and the signature is new
+  // (42723). The result is the kernel's, a fixed type or one its polymorphic slot binds per call: no
+  // clause declares it.
+  private executeCreateKernelAggregate(ca: CreateAggregate, kernel: string): void {
+    for (const [attr, set] of [
+      ["sfunc", ca.sfunc !== ""],
+      ["stype", ca.sType !== null],
+      ["finalfunc", ca.finalFunc !== ""],
+      ["finalfunc_extra", ca.finalExtra],
+      ["initcond", ca.initCond !== null],
+      ["combinefunc", ca.combineFunc !== ""],
+      ["msfunc", ca.msfunc !== ""],
+      ["minvfunc", ca.minvfunc !== ""],
+      ["mstype", ca.mstype !== null],
+      ["mfinalfunc", ca.mfinalFunc !== ""],
+      ["minitcond", ca.minitCond !== null],
+      ["hypothetical", ca.hypothetical],
+    ] as const) {
+      if (set) {
+        throw engineError(
+          "invalid_function_definition",
+          `aggregate ${attr} must not be specified with kernel`,
+        );
       }
-      if (a.gen === null && resolvedTypesEqual(a.argResolved(), defRTs(args))) dup = true;
     }
-    if (dup) {
+    if (ca.orderedSet) {
       throw engineError(
-        "duplicate_function",
-        `function ${JSON.stringify(d.name)} already exists with same argument types`,
+        "invalid_function_definition",
+        "an ordered-set aggregate cannot be computed by a kernel",
       );
+    }
+    if (ca.args.length === 0 && !ca.star) {
+      // PostgreSQL's grammar takes name() only as DROP's spelling; CREATE writes name(*).
+      throw engineError("syntax_error", 'syntax error at or near ")"');
+    }
+    const snap = this.readSnap();
+    const args: DefType[] = [];
+    const slots: (HostSlot | null)[] = [];
+    for (const a of ca.args) {
+      const t = atPosition(a.typeLoc, () => {
+        const sp = funcTypeSpelling(snap, a.typeName, a.array);
+        const bound = kernelAggTypeOf(snap, sp);
+        if (bound === null) throw engineError("undefined_object", `type ${sp} does not exist`);
+        return bound;
+      });
+      args.push(t);
+      if (defPoly(t)) {
+        slots.push(boundSlot(t.b));
+      } else {
+        const sig = defTypeSig(t);
+        slots.push(sig === null ? null : { kind: "exact", sig, ctype: null, family: "" });
+      }
+    }
+    const d: AggDef = {
+      name: ca.name,
+      args: args.map((a) => a.sp),
+      sfunc: "",
+      stype: "",
+      finalFunc: "",
+      initCond: null,
+      msfunc: "",
+      minvfunc: "",
+      mstype: "",
+      mfinalFunc: "",
+      minitCond: null,
+      combineFunc: "",
+      orderedSet: false,
+      numDirect: 0,
+      hypothetical: false,
+      finalExtra: false,
+      kernel,
+    };
+    const subject = `aggregate ${d.name}`;
+    const k = engineAggregateKernel(subject, kernel);
+    checkEngineAggregateArgs(subject, k, slots, d.args);
+    const reg = this.hostRegistry();
+    checkAggregateUnique(snap, reg, d, args);
+    if (reg === null || bindKernelAggregate(snap, reg, d) === null) {
+      throw new Error("BUG: a kernel aggregate meeting its kernel's contract does not bind");
     }
     this.working().putAggregate(d);
   }
@@ -49452,10 +49534,11 @@ export function catalogRelTable(kind: CatalogRelKind): Table {
       return table("jed_aggregates", [
         col("name", "text", true),
         col("arguments", "text", true),
-        col("transition_function", "text", true),
-        col("state_type", "text", true),
+        col("transition_function", "text", false),
+        col("state_type", "text", false),
         col("final_function", "text", false),
         col("initial_condition", "text", false),
+        col("kernel", "text", false),
         col("definition", "text", true),
       ]);
     case "jed_casts":
@@ -59847,5 +59930,36 @@ export function laneIntKey(v: Value): bigint | null {
       return v.micros;
     default:
       return null;
+  }
+}
+
+// checkAggregateUnique refuses aggregate d over args when the database or a registration already has
+// an aggregate of its name and argument types (42723): the same identity, or, for a polymorphic
+// signature, a registered one whose slots are the same pseudo-types.
+function checkAggregateUnique(
+  snap: Snapshot,
+  reg: HostFunctions | null,
+  d: AggDef,
+  args: readonly DefType[],
+): void {
+  const poly = anyPoly(args);
+  let dup = snap.aggregates.has(aggKey(d));
+  for (const i of reg?.aggregatesNamed(d.name) ?? []) {
+    const a = reg!.aggregates[i]!;
+    if (a.def !== null) continue;
+    if (poly) {
+      if (a.gen !== null && a.gen.slots!.length === args.length) {
+        const slots = a.gen.slots!;
+        if (slots.every((sl, j) => slotName(sl) === slotName(boundSlot(args[j]!.b)))) dup = true;
+      }
+      continue;
+    }
+    if (a.gen === null && resolvedTypesEqual(a.argResolved(), defRTs(args))) dup = true;
+  }
+  if (dup) {
+    throw engineError(
+      "duplicate_function",
+      `function ${JSON.stringify(d.name)} already exists with same argument types`,
+    );
   }
 }

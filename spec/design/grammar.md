@@ -4249,6 +4249,7 @@ CREATE AGGREGATE name ( { * | [argname] type [, …] } ) ( SFUNC = f , STYPE = t
 CREATE AGGREGATE name ( [ [argname] type [, …] ] ORDER BY [argname] type [, …] ) ( SFUNC = f ,
     STYPE = type [, FINALFUNC = f] [, FINALFUNC_EXTRA] [, INITCOND = 'text'] [, COMBINEFUNC = f]
     [, HYPOTHETICAL] )
+CREATE AGGREGATE name ( { * | [argname] type [, …] } ) ( KERNEL = { 'kernel' | kernel } )
 DROP AGGREGATE [IF EXISTS] name ( { * | [argname] type [, …] | [ [argname] type [, …] ] ORDER BY
     [argname] type [, …] } ) [, …] [CASCADE | RESTRICT]
 CREATE CAST ( source AS target ) WITH FUNCTION f [( type )] [AS ASSIGNMENT | AS IMPLICIT]
@@ -4276,6 +4277,15 @@ argument list, after the direct arguments (none: `name(ORDER BY type)`) — with
 (builtin-registration.md §3.4 item 4, format v81; extensibility.md §4.2.11; corpus
 `ddl/create_aggregate_ordered_set_jed.test`); `ORDER BY` with no aggregated argument after it, or
 twice, is `42601`, and the moving-aggregate attributes on an ordered-set aggregate are `0A000`.
+**`KERNEL`** is jed's own attribute (builtin-registration.md §7 step 6c item 3, §8 item 12 (a);
+format v82; extensibility.md §4.2.5; corpus `ddl/create_aggregate_kernel_jed.test`): it names one of
+jed's aggregate kernels (a string or a bare word) as the whole aggregate, the SQL form of
+`NewEngineKernelAggregate` with its checks, codes and messages — an unknown kernel `42883`, one not
+offered `0A000`, a kernel that is not an aggregate kernel or arguments its contract does not admit
+`22023`. Its argument types may be any type or pseudo-type, `"any"` included; the result is the
+kernel's (no clause declares it). Any other attribute beside `KERNEL` (`SFUNC`, `STYPE`,
+`FINALFUNC`, `FINALFUNC_EXTRA`, `INITCOND`, `COMBINEFUNC`, the moving ones, `HYPOTHETICAL`) is
+`42P13` (*aggregate sfunc must not be specified with kernel*), as is an ordered-set argument list.
 `DROP AGGREGATE` names one as `name(direct ORDER BY aggregated)`, `name(ORDER BY every argument)`
 or `name(every argument)`, as PostgreSQL does. `CREATE OR REPLACE AGGREGATE`, the old syntax
 (`CREATE AGGREGATE name (BASETYPE = …)`) and `VARIADIC` arguments are `0A000`. `DROP AGGREGATE`

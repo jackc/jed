@@ -972,7 +972,10 @@ OPERATOR`, `CREATE AGGREGATE` and `CREATE CAST … WITH FUNCTION` over such func
 `allow_ddl` alone; corpus `ddl/create_operator_jed.test` and its siblings; builtin-registration.md
 §3.4 items 2–3 add prefix operators over any prefix symbol and `CREATE AGGREGATE`'s `name(*)`,
 non-strict and stable functions, moving-aggregate attributes and `COMBINEFUNC`, format v78,
-`ddl/create_aggregate_extras_jed.test`). Every other
+`ddl/create_aggregate_extras_jed.test`; its §7 step 6c item 3 adds jed's
+`CREATE AGGREGATE f(t) (KERNEL = 'k')`, an aggregate one of jed's aggregate kernels computes whole —
+`sum` over a host `int64`-class type, `count` under another name — format v82,
+`ddl/create_aggregate_kernel_jed.test`). Every other
 language (`sql`, `c`, `plpgsql`), a SQL-standard body (`RETURN` / `BEGIN ATOMIC`), `DO`, `LOAD` and
 `CREATE EXTENSION` stay `42601`. Host-registered functions are separate and unaffected
 ([extensibility.md](extensibility.md) §7).

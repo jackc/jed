@@ -809,29 +809,15 @@ impl crate::extension::ExtensionRegistry {
     /// ([`HostAggregate::engine_kernel`]; builtin-registration.md D2, D3, §8 item 12 (a)). Its
     /// types resolve as a callback aggregate's (a polymorphic signature's result read back from the
     /// call's binding), its state the result's.
-    fn resolve_engine_aggregate(&self, a: &mut HostAggregate, kernel: &str) -> Result<()> {
+    pub(crate) fn resolve_engine_aggregate(
+        &self,
+        a: &mut HostAggregate,
+        kernel: &str,
+    ) -> Result<()> {
         let name = a.name.clone();
-        let Some(k) = crate::engine_kernel::engine_kernel_named(kernel) else {
-            return Err(EngineError::new(
-                SqlState::UndefinedFunction,
-                format!("host aggregate {name}: engine kernel \"{kernel}\" does not exist"),
-            ));
-        };
-        if !k.host {
-            return Err(crate::engine_kernel::not_offered(
-                k,
-                &format!("host aggregate {name}"),
-            ));
-        }
-        let fail = |detail: String| {
-            EngineError::new(
-                SqlState::InvalidParameterValue,
-                format!("host aggregate {name}: engine kernel {} {detail}", k.name),
-            )
-        };
-        if !k.aggregate {
-            return Err(fail("is not an aggregate kernel".to_string()));
-        }
+        let subject = format!("host aggregate {name}");
+        let k = engine_aggregate_kernel(&subject, kernel)?;
+        let fail = |detail: String| engine_aggregate_fail(&subject, k, detail);
         if a.initial.is_some()
             || a.final_fn.is_some()
             || a.moving_decl.is_some()
@@ -885,13 +871,6 @@ impl crate::extension::ExtensionRegistry {
                 a.declared_args.len()
             )));
         }
-        // Each slot: a concrete type the kernel's slot admits, or the pseudo-type its slot names.
-        let meets = |sl: &GenSlot, ks: &crate::kernels_gen::EngineKernelSlot| {
-            if sl.polymorphic() || !ks.polymorphic.is_empty() {
-                return sl.polymorphic() && sl.name() == ks.polymorphic;
-            }
-            sl.concrete_scalar() && crate::engine_kernel::admits(ks, &sl.sig)
-        };
         let unknown = |what: &str, d: &DeclaredType| {
             EngineError::new(
                 SqlState::UndefinedObject,
@@ -901,18 +880,16 @@ impl crate::extension::ExtensionRegistry {
                 ),
             )
         };
-        for (i, d) in a.declared_args.iter().enumerate() {
+        // Each slot: a concrete type the kernel's slot admits, or the pseudo-type its slot names.
+        let mut slots = Vec::with_capacity(a.declared_args.len());
+        let mut names = Vec::with_capacity(a.declared_args.len());
+        for d in &a.declared_args {
             let sl = crate::executor::parse_host_slot(&self.hosts, d)
                 .map_err(|_| unknown("argument", d))?;
-            if !meets(&sl, &k.args[i]) {
-                return Err(fail(format!(
-                    "does not accept {} as argument {} (it takes {})",
-                    sl.name(),
-                    i + 1,
-                    crate::engine_kernel::describe(&k.args[i])
-                )));
-            }
+            names.push(sl.name());
+            slots.push(Some(sl));
         }
+        check_engine_aggregate_args(&subject, k, &slots, &names)?;
         let rsl = crate::executor::parse_host_slot(&self.hosts, &a.declared_result)
             .map_err(|_| unknown("result", &a.declared_result))?;
         if rsl.concrete_scalar() && matches!(rsl.sig, SigType::Host(_)) {
@@ -927,7 +904,7 @@ impl crate::extension::ExtensionRegistry {
                 ),
             ));
         }
-        if !meets(&rsl, &k.result) {
+        if !engine_aggregate_slot_meets(&rsl, &k.result) {
             return Err(fail(format!(
                 "does not return {} (it returns {})",
                 rsl.name(),
@@ -1829,4 +1806,99 @@ pub(crate) fn check_component_id(what: &str, name: &str, id: Option<&str>) -> Re
         ));
     }
     Ok(())
+}
+
+/// The aggregate kernel named `name`, as the aggregate `subject` names it ("host aggregate f",
+/// "aggregate f"): the lookup half of [`HostAggregate::engine_kernel`]'s and `CREATE AGGREGATE …
+/// (KERNEL = …)`'s checks — 42883 for an unknown kernel, 0A000 for one not offered to a
+/// registration, 22023 for one that is not an aggregate kernel.
+pub(crate) fn engine_aggregate_kernel(
+    subject: &str,
+    name: &str,
+) -> Result<&'static crate::kernels_gen::EngineKernelRow> {
+    let Some(k) = crate::engine_kernel::engine_kernel_named(name) else {
+        return Err(EngineError::new(
+            SqlState::UndefinedFunction,
+            format!("{subject}: engine kernel \"{name}\" does not exist"),
+        ));
+    };
+    if !k.host {
+        return Err(crate::engine_kernel::not_offered(k, subject));
+    }
+    if !k.aggregate {
+        return Err(engine_aggregate_fail(
+            subject,
+            k,
+            "is not an aggregate kernel".to_string(),
+        ));
+    }
+    Ok(k)
+}
+
+/// A 22023 about aggregate kernel `k`, as the aggregate `subject` names it.
+pub(crate) fn engine_aggregate_fail(
+    subject: &str,
+    k: &crate::kernels_gen::EngineKernelRow,
+    detail: String,
+) -> EngineError {
+    EngineError::new(
+        SqlState::InvalidParameterValue,
+        format!("{subject}: engine kernel {} {detail}", k.name),
+    )
+}
+
+/// Whether an aggregate's argument or result slot meets a kernel slot: a concrete type the kernel's
+/// slot admits, or exactly the pseudo-type its slot names.
+fn engine_aggregate_slot_meets(sl: &GenSlot, ks: &crate::kernels_gen::EngineKernelSlot) -> bool {
+    if sl.polymorphic() || !ks.polymorphic.is_empty() {
+        return sl.polymorphic() && sl.name() == ks.polymorphic;
+    }
+    sl.concrete_scalar() && crate::engine_kernel::admits(ks, &sl.sig)
+}
+
+/// Check an aggregate's argument slots against aggregate kernel `k`'s contract (22023): its arity,
+/// then each slot. `names` spell the slots for messages; a `None` slot (a type that is no signature
+/// type: a domain, a database type, an array) meets no kernel slot.
+pub(crate) fn check_engine_aggregate_args(
+    subject: &str,
+    k: &crate::kernels_gen::EngineKernelRow,
+    slots: &[Option<GenSlot>],
+    names: &[String],
+) -> Result<()> {
+    if slots.len() != k.args.len() {
+        return Err(engine_aggregate_fail(
+            subject,
+            k,
+            format!("takes {} arguments, not {}", k.args.len(), slots.len()),
+        ));
+    }
+    for (i, sl) in slots.iter().enumerate() {
+        if !sl
+            .as_ref()
+            .is_some_and(|sl| engine_aggregate_slot_meets(sl, &k.args[i]))
+        {
+            return Err(engine_aggregate_fail(
+                subject,
+                k,
+                format!(
+                    "does not accept {} as argument {} (it takes {})",
+                    names[i],
+                    i + 1,
+                    crate::engine_kernel::describe(&k.args[i])
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Aggregate kernel `k`'s result as a type spelling: the pseudo-type its polymorphic result slot
+/// names, or its fixed result type (a `CREATE AGGREGATE … (KERNEL = …)` definition's result, which
+/// no clause declares).
+pub(crate) fn engine_aggregate_result_name(k: &crate::kernels_gen::EngineKernelRow) -> String {
+    if k.result.polymorphic.is_empty() {
+        k.result.builtins[0].to_string()
+    } else {
+        k.result.polymorphic.to_string()
+    }
 }

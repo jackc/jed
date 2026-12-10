@@ -16,12 +16,12 @@ import (
 // backing the file's cast.
 func operatorGoldenEnv() *Environment { return goldenEnv() }
 
-// operatorTableDB exercises operator, aggregate and cast definitions (format v77–v78, v81, catalog
+// operatorTableDB exercises operator, aggregate and cast definitions (format v77–v78, v81–v82, catalog
 // groups 12–14, spec/fileformat/format.md *Operator entry*, *Aggregate entry*, *Cast entry*): a binary
 // operator with a commutator, a prefix operator, an aggregate without and one with a final function
 // and an initial condition, one over * and one with a moving implementation, a moving initial
-// condition and a combine function, a hypothetical-set ordered-set aggregate, and an assignment cast
-// over a host function.
+// condition and a combine function, a hypothetical-set ordered-set aggregate, a kernel aggregate over
+// the host type, and an assignment cast over a host function.
 func operatorTableDB(t *testing.T) *Session {
 	db := mustSession(newInMemoryWithPageSize(goldenPageSize, operatorGoldenEnv()), SessionOptions{})
 	run(t, db, "CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'")
@@ -34,6 +34,7 @@ func operatorTableDB(t *testing.T) *Session {
 	run(t, db, "CREATE AGGREGATE s0(*) (SFUNC = neg8, STYPE = i64, INITCOND = '1')")
 	run(t, db, "CREATE AGGREGATE s3(i64) (SFUNC = add8, STYPE = i64, COMBINEFUNC = add8, MSFUNC = add8, MINVFUNC = sub8, MSTYPE = i64, MFINALFUNC = neg8, MINITCOND = '0')")
 	run(t, db, "CREATE AGGREGATE s4(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, INITCOND = '0', HYPOTHETICAL)")
+	run(t, db, "CREATE AGGREGATE s5(cents) (KERNEL = 'int64_sum')")
 	run(t, db, "CREATE CAST (cents AS i64) WITH FUNCTION cent_val(cents) AS ASSIGNMENT")
 	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, n i64)")
 	run(t, db, "INSERT INTO t VALUES (1, 2)")
@@ -59,6 +60,9 @@ var (
 	// x(i64 ORDER BY i64) (… FINALFUNC = fin, FINALFUNC_EXTRA): flags 16|64 (ordered-set,
 	// finalfunc_extra), one direct argument.
 	xAggEntry = []byte("\x00\x01x\x00\x02\x00\x03i64\x00\x03i64\x00\x04add8\x00\x03i64\x00\x03fin\x50\x00\x01")
+	// s5(cents): name, one argument cents, empty sfunc, stype and finalfunc, flags 128 (kernel), the
+	// kernel int64_sum.
+	s5AggEntry = []byte("\x00\x02s5\x00\x01\x00\x05cents\x00\x00\x00\x00\x00\x00\x80\x00\x09int64_sum")
 	// cents,i64: source, target, function cent_val, context assignment.
 	centsCastEntry = []byte("\x00\x05cents\x00\x03i64\x00\x08cent_val\x01")
 )
@@ -88,11 +92,18 @@ func TestDefinitionEntryBodies(t *testing.T) {
 	if back, err := decodeAggEntry("x(i64,i64)", xAggEntry); err != nil || !reflect.DeepEqual(back, x) {
 		t.Fatalf("FINALFUNC_EXTRA aggregate entry decodes to %+v, %v", back, err)
 	}
+	s5 := &aggDef{Name: "s5", Args: []string{"cents"}, Kernel: "int64_sum"}
+	if got := aggEntryBody(s5); !bytes.Equal(got, s5AggEntry) {
+		t.Fatalf("kernel aggregate entry: % x", got)
+	}
+	if back, err := decodeAggEntry("s5(cents)", s5AggEntry); err != nil || !reflect.DeepEqual(back, s5) {
+		t.Fatalf("kernel aggregate entry decodes to %+v, %v", back, err)
+	}
 	if got := castEntryBody(&castDef{Source: "cents", Target: "i64", Function: "cent_val", Context: CastAssignment}); !bytes.Equal(got, centsCastEntry) {
 		t.Fatalf("cast entry: % x", got)
 	}
 	image := fixture(t, "operator_table.jed")
-	for _, e := range [][]byte{hashOperEntry, s2AggEntry, s0AggEntry, s3AggEntry, s4AggEntry, centsCastEntry} {
+	for _, e := range [][]byte{hashOperEntry, s2AggEntry, s0AggEntry, s3AggEntry, s4AggEntry, s5AggEntry, centsCastEntry} {
 		if !bytes.Contains(image, e) {
 			t.Fatalf("operator_table.jed holds no entry % x", e)
 		}
@@ -131,7 +142,11 @@ func TestDefinitionEntryCorruptionIsRejected(t *testing.T) {
 		{"a moving field past the body", s3AggEntry, map[int]byte{26: 0x40}},
 		{"a combine function past the body", s3AggEntry, map[int]byte{54: 9}},
 		{"a star aggregate's key given an argument", s0AggEntry, map[int]byte{5: 1}},
-		{"an unknown aggregate flag bit (v81)", s4AggEntry, map[int]byte{33: 0xb1}},
+		{"the kernel flag beside another flag (v82)", s4AggEntry, map[int]byte{33: 0xb1}},
+		{"a kernel aggregate with a transition function", s5AggEntry, map[int]byte{14: 1}},
+		{"a kernel aggregate with another flag", s5AggEntry, map[int]byte{19: 0x81}},
+		{"a kernel aggregate with an empty kernel", s5AggEntry, map[int]byte{21: 0}},
+		{"a kernel past the body", s5AggEntry, map[int]byte{21: 10}},
 		{"a hypothetical aggregate that is not ordered-set", s4AggEntry, map[int]byte{33: 0x21, 39: 0, 40: 0}},
 		{"an ordered-set aggregate without an aggregated argument", s4AggEntry, map[int]byte{40: 2}},
 		{"an ordered-set aggregate's fields past the body", s4AggEntry, map[int]byte{33: 0x10}},
@@ -148,7 +163,7 @@ func TestDefinitionEntryCorruptionIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unpatched operator_table.jed: %v", err)
 	}
-	if got := queryJoinedInternal(t, e, "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), CAST('3'::cents AS i64), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t), (SELECT s4(5) WITHIN GROUP (ORDER BY n) FROM t)"); got != "3|-3|2|-12|3|-1|2|-2|7" {
+	if got := queryJoinedInternal(t, e, "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), CAST('3'::cents AS i64), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t), (SELECT s4(5) WITHIN GROUP (ORDER BY n) FROM t), s5('3'::cents)"); got != "3|-3|2|-12|3|-1|2|-2|7|3" {
 		t.Fatalf("golden uses: got %s", got)
 	}
 }

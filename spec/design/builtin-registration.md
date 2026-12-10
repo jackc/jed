@@ -23,8 +23,9 @@
 > aggregate rows and the hand-resolved aggregates (one aggregate kernel per row or PostgreSQL
 > aggregate over the engine's state, §8 item 12 (a); no format change) is built (2026-12-10); item 2 (the host registry indexed by name and symbol, no format
 > change) is built (2026-12-10); item 3's engine aggregate registrations (`NewEngineKernelAggregate`,
-> the plain aggregate kernels offered, no format change) are built (2026-12-10), the rest of item 3
-> being built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> the plain aggregate kernels offered, no format change) are built (2026-12-10), and so is its SQL
+> spelling `CREATE AGGREGATE f(t) (KERNEL = 'k')` (§8 item 12 (a), format v82; 2026-12-10), the
+> rest of item 3 being built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1763,10 +1764,28 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         they need resolve-time state no registration supplies.
         Exercised by the `layouts` extension's `ksum`, `kspread`, `kcount`, `kmin`, `kgather` and
         `kglue` (`types/host_engine_aggregates_jed.test`, capability
-        `host.engine_aggregates`). **Not built, stopped for a decision:** the SQL spelling
-        `CREATE AGGREGATE f(t) (KERNEL = 'k')` persists a new aggregate-entry form (format.md's
-        aggregate entry has no kernel field, and a flag bit naming one changes the format), which
-        this step's "no format change" excludes. **Not built:** the generated `RegisterFunction` /
+        `host.engine_aggregates`). *The SQL spelling built (2026-12-10, format v82):*
+        `CREATE AGGREGATE f(t [, …] | *) (KERNEL = 'k')` (a string or a bare word) is the SQL form
+        of `NewEngineKernelAggregate(f, args, the kernel's result, k)`, checked as it is with the
+        same codes and messages, the subject `aggregate f` for `host aggregate f`: an unknown
+        kernel `42883`, an unoffered one `0A000`, a non-aggregate kernel or arguments the contract
+        does not admit `22023` (a domain, enum, composite or array argument meets no slot), an
+        unknown type `42704`. `"any"` is a legal argument type here, as a polymorphic slot may name
+        it (`any_count`). There is no `RETURNS`: the result is the kernel's (its fixed type, or the
+        type its polymorphic slot binds per call), so the registration's host-result `0A000` cannot
+        arise. `KERNEL` is the whole aggregate: any other attribute beside it is `42P13`
+        (`aggregate sfunc must not be specified with kernel`, PostgreSQL's `DefineAggregate`
+        wording), as is an ordered-set argument list; `f()` is `42601` as for every
+        `CREATE AGGREGATE`; `OR REPLACE` stays `0A000`, as for every aggregate. The name rules
+        (`42723` for another kind's name or an existing signature), `DROP AGGREGATE`, dependencies
+        (`2BP01` / `CASCADE`) and `jed_aggregates` (a new `kernel` column; `transition_function`
+        and `state_type` NULL for a kernel aggregate; `definition` the `KERNEL` form) are
+        `CREATE AGGREGATE`'s. The definition persists as an *Aggregate entry* with flags bit 7 and
+        the kernel's name (format.md, v82) and binds at open as the registration does; a kernel the
+        reading core lacks leaves the entry listed and the aggregate absent from SQL. A call is the
+        registration's: the built-in accumulator, its rows and its cost
+        (`ddl/create_aggregate_kernel_jed.test`, capability `ddl.create_aggregate_kernel`).
+        **Not built:** the generated `RegisterFunction` /
         `RegisterOperator` / `RegisterAggregate` calls for the catalog rows (with item 2's shared
         reserved entries), the every-row cross-check of the two resolution paths, and the switch to
         the host matcher and deletion of the catalog path.
@@ -1959,3 +1978,5 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     that breaks nothing. The hand-resolved aggregates follow the same shape.
     *Built 2026-12-10:* the 53 rows' 56 kernels and the
     hand-resolved aggregates' 15, as §7 step 6c item 1 (c) describes; `aggregatePlan` is gone.
+    `NewEngineKernelAggregate` and its SQL spelling `CREATE AGGREGATE f(t) (KERNEL = 'k')` (format
+    v82) are built, as §7 step 6c item 3 describes.

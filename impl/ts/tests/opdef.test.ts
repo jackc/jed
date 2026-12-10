@@ -29,7 +29,13 @@ const HASH_OPER: OperDef = {
   restrict: "opaque",
 };
 // PLAIN is a plain aggregate's ordered-set fields (format v81).
-const PLAIN = { orderedSet: false, numDirect: 0, hypothetical: false, finalExtra: false };
+const PLAIN = {
+  orderedSet: false,
+  numDirect: 0,
+  hypothetical: false,
+  finalExtra: false,
+  kernel: "",
+};
 const S2_AGG: AggDef = {
   name: "s2",
   args: ["i64"],
@@ -117,6 +123,7 @@ test("definition entry bodies", () => {
     numDirect: 1,
     hypothetical: true,
     finalExtra: false,
+    kernel: "",
   };
   const x: AggDef = {
     name: "x",
@@ -131,6 +138,7 @@ test("definition entry bodies", () => {
     numDirect: 1,
     hypothetical: false,
     finalExtra: true,
+    kernel: "",
   };
   const s4Bytes = bytes(
     "\x00\x02s4\x00\x02\x00\x03i64\x00\x03i64\x00\x04add8\x00\x03i64\x00\x04add8\x31\x00\x00\x00\x010\x00\x01",
@@ -142,4 +150,23 @@ test("definition entry bodies", () => {
   assert.deepEqual(aggEntryBody(x), xBytes);
   assert.deepEqual(decodeAggEntry("s4(i64,i64)", s4Bytes), s4);
   assert.deepEqual(decodeAggEntry("x(i64,i64)", xBytes), x);
+  // k(*) (KERNEL = 'star_count'): three empty names, flags 0x80 alone, then the kernel (format v82).
+  const k: AggDef = {
+    name: "k",
+    args: [],
+    sfunc: "",
+    stype: "",
+    finalFunc: "",
+    initCond: null,
+    ...none,
+    combineFunc: "",
+    orderedSet: false,
+    numDirect: 0,
+    hypothetical: false,
+    finalExtra: false,
+    kernel: "star_count",
+  };
+  const kBytes = bytes("\x00\x01k\x00\x00\x00\x00\x00\x00\x00\x00\x80\x00\x0astar_count");
+  assert.deepEqual(aggEntryBody(k), kBytes);
+  assert.deepEqual(decodeAggEntry("k()", kBytes), k);
 });

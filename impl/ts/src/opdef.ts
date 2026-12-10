@@ -40,12 +40,14 @@ import {
   funcType,
   funcTypeSpelling,
 } from "./funcdef.ts";
+import { engineAggregateKernel, engineAggregateResultName } from "./engine_aggregate.ts";
 import {
   aggRuleName,
   type FuncKind,
   genericAggEntry,
   HostAggEntry,
   type HostAggregateStep,
+  resolveKernelAggregate,
 } from "./host_aggregate.ts";
 import type { HostContext } from "./host_context.ts";
 import { hostCallNode, sigOfResolved, sigResolved } from "./host_resolve.ts";
@@ -134,6 +136,10 @@ export type AggDef = {
   // finalExtra is FINALFUNC_EXTRA: finalFunc also takes the aggregated arguments (every argument of
   // a plain aggregate), passed as NULLs — (stype, args…).
   finalExtra: boolean;
+  // kernel names the engine aggregate kernel computing the whole aggregate (CREATE AGGREGATE … (KERNEL
+  // = 'k'), builtin-registration.md §8 item 12 (a)), "" for none; with it every function and state
+  // part above is empty.
+  kernel: string;
 };
 
 // CastDef is a cast definition (CREATE CAST … WITH FUNCTION). Never mutated in place.
@@ -227,6 +233,9 @@ export function aggArgList(d: AggDef): string {
 // definition column, introspection.md §5.8).
 export function aggCreateStatement(d: AggDef): string {
   const quote = (t: string): string => `'${t.replaceAll("'", "''")}'`;
+  if (d.kernel !== "") {
+    return `CREATE AGGREGATE ${d.name}(${aggArgList(d)}) (KERNEL = ${quote(d.kernel)})`;
+  }
   let s = `CREATE AGGREGATE ${d.name}(${aggArgList(d)}) (SFUNC = ${d.sfunc}, STYPE = ${d.stype}`;
   if (d.finalFunc !== "") s += `, FINALFUNC = ${d.finalFunc}`;
   if (d.finalExtra) s += ", FINALFUNC_EXTRA";
@@ -312,6 +321,17 @@ export function aggTypeOf(snap: Snapshot, text: string): DefType | null {
   }
   if (b.pseudo && b.poly === "any") return null;
   return { sp: text, b };
+}
+
+// kernelAggTypeOf binds a stored type spelling of a kernel aggregate's argument: a definition type or
+// any pseudo-type, "any" included (an aggregate kernel's slot may name it: any_count). null when it
+// does not resolve.
+export function kernelAggTypeOf(snap: Snapshot, text: string): DefType | null {
+  try {
+    return { sp: text, b: funcType(snap, text) };
+  } catch {
+    return null;
+  }
 }
 
 // aggTypesOf is aggTypeOf over a list (null when one does not resolve).
@@ -713,6 +733,7 @@ function bindAggregate(
   reg: HostFunctions,
   d: AggDef,
 ): HostAggEntry | null {
+  if (d.kernel !== "") return bindKernelAggregate(snap, reg, d);
   const args = aggTypesOf(snap, d.args);
   if (args === null) return null;
   const st = aggTypeOf(snap, d.stype);
@@ -738,6 +759,32 @@ function bindAggregate(
     e.volatility = mostVolatile(e.volatility, m.volatility);
   }
   e.combine = d.combineFunc;
+  return e;
+}
+
+// bindKernelAggregate binds aggregate d, which names an engine aggregate kernel, as the registration
+// registerAggregate({ name, args, result: the kernel's result, engineKernel }) binds: the kernel's
+// accumulator and facts. null when an argument type no longer resolves to one the kernel's contract
+// admits (a host type the environment lacks), or the kernel is gone.
+export function bindKernelAggregate(
+  snap: Snapshot,
+  reg: HostFunctions,
+  d: AggDef,
+): HostAggEntry | null {
+  for (const a of d.args) if (kernelAggTypeOf(snap, a) === null) return null;
+  let e: HostAggEntry;
+  try {
+    const k = engineAggregateKernel(`aggregate ${d.name}`, d.kernel);
+    e = resolveKernelAggregate(reg.types, {
+      name: d.name,
+      args: d.args,
+      result: engineAggregateResultName(k),
+      engineKernel: d.kernel,
+    });
+  } catch {
+    return null;
+  }
+  e.def = d;
   return e;
 }
 

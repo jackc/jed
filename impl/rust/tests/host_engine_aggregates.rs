@@ -309,3 +309,104 @@ fn engine_kernel_aggregate_registration() {
         "42883"
     );
 }
+
+// CREATE AGGREGATE … (KERNEL = 'k') checks what HostAggregate::engine_kernel's registration
+// checks, with its codes and its messages, the aggregate named "aggregate a" where the
+// registration's is "host aggregate a" (the corpus, ddl/create_aggregate_kernel_jed.test, matches
+// codes only); the definition computes what the registration does. Mirrors impl/go's
+// TestCreateKernelAggregateMatchesRegistration.
+#[test]
+fn create_kernel_aggregate_matches_registration() {
+    let mut db = session(kernel_types_builder().build(), &[]);
+    let no_args: Vec<&str> = Vec::new();
+    for (sql, args, result, kernel, code) in [
+        (
+            "CREATE AGGREGATE a(i32) (KERNEL = 'int32_summ')",
+            vec!["i32"],
+            "i64",
+            "int32_summ",
+            "42883",
+        ),
+        (
+            "CREATE AGGREGATE a(anyelement) (KERNEL = 'any_mode')",
+            vec!["anyelement"],
+            "anyelement",
+            "any_mode",
+            "0A000",
+        ),
+        (
+            "CREATE AGGREGATE a(i64, i64) (KERNEL = 'int64_add')",
+            vec!["i64", "i64"],
+            "i64",
+            "int64_add",
+            "22023",
+        ),
+        (
+            "CREATE AGGREGATE a(i32, i32) (KERNEL = 'int32_sum')",
+            vec!["i32", "i32"],
+            "i64",
+            "int32_sum",
+            "22023",
+        ),
+        (
+            "CREATE AGGREGATE a(text) (KERNEL = 'int32_sum')",
+            vec!["text"],
+            "i64",
+            "int32_sum",
+            "22023",
+        ),
+        (
+            "CREATE AGGREGATE a(i32) (KERNEL = 'any_min')",
+            vec!["i32"],
+            "i64",
+            "any_min",
+            "22023",
+        ),
+        (
+            "CREATE AGGREGATE a(*) (KERNEL = 'any_count')",
+            no_args.clone(),
+            "i64",
+            "any_count",
+            "22023",
+        ),
+    ] {
+        let api = match kernel_types_builder()
+            .register_aggregate(HostAggregate::engine_kernel("a", args, result, kernel))
+        {
+            Ok(_) => panic!("registered, want {code}"),
+            Err(e) => e,
+        };
+        let def = match db.query_outcome(sql, &[]) {
+            Ok(_) => panic!("{sql}: created, want {code}"),
+            Err(e) => e,
+        };
+        assert_eq!(api.state.code(), code, "{}", api.message);
+        assert_eq!(def.state.code(), code, "{}", def.message);
+        assert_eq!(
+            def.message,
+            api.message.replacen("host aggregate a", "aggregate a", 1),
+            "{sql}"
+        );
+    }
+    let env = kernel_types_builder()
+        .register_aggregate(HostAggregate::engine_kernel(
+            "api_total",
+            vec!["money"],
+            "decimal",
+            "int64_sum",
+        ))
+        .unwrap()
+        .build();
+    let mut db = session(
+        env,
+        &[
+            "CREATE AGGREGATE sql_total(money) (KERNEL = 'int64_sum')",
+            "CREATE TABLE t (m money)",
+            "INSERT INTO t VALUES ('$5'), ('$9223372036854775807'), (NULL)",
+        ],
+    );
+    assert_eq!(
+        rows_of(&mut db, "SELECT sql_total(m) FROM t"),
+        rows_of(&mut db, "SELECT api_total(m) FROM t")
+    );
+}

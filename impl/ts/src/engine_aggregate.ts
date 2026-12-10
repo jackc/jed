@@ -28,6 +28,59 @@ import {
 import { type HostSig, type HostTypeEntry, sigIsHost, sigType } from "./host_type.ts";
 import type { EngineKernelSlot as KernelSlotRow } from "./kernels_gen.ts";
 
+// engineAggregateKernel is the aggregate kernel named kname, as the aggregate subject names it ("host
+// aggregate f", "aggregate f"): the lookup half of a registration's and CREATE AGGREGATE … (KERNEL =
+// …)'s checks — 42883 for an unknown kernel, 0A000 for one not offered to a registration, 22023 for
+// one that is not an aggregate kernel.
+export function engineAggregateKernel(subject: string, kname: string): EngineKernelRow {
+  const k = engineKernelNamed(kname);
+  if (k === null) {
+    throw engineError(
+      "undefined_function",
+      `${subject}: engine kernel ${JSON.stringify(kname)} does not exist`,
+    );
+  }
+  if (!k.host) throw kernelNotOffered(k, subject);
+  if (k.aggregate !== true) throw engineAggregateFail(subject, k, "is not an aggregate kernel");
+  return k;
+}
+
+// engineAggregateFail is a 22023 about aggregate kernel k, as the aggregate subject names it.
+function engineAggregateFail(subject: string, k: EngineKernelRow, msg: string): EngineError {
+  return engineError("invalid_parameter_value", `${subject}: engine kernel ${k.name} ${msg}`);
+}
+
+// checkEngineAggregateArgs checks an aggregate's argument slots against aggregate kernel k's contract
+// (22023): its arity, then each slot. names spell the slots for messages; a null slot (a type that is
+// no signature type: a domain, a database type, an array) meets no kernel slot.
+export function checkEngineAggregateArgs(
+  subject: string,
+  k: EngineKernelRow,
+  slots: readonly (HostSlot | null)[],
+  names: readonly string[],
+): void {
+  if (slots.length !== k.args.length) {
+    throw engineAggregateFail(subject, k, `takes ${k.args.length} arguments, not ${slots.length}`);
+  }
+  for (let i = 0; i < slots.length; i++) {
+    const sl = slots[i]!;
+    if (sl === null || !meetsKernelSlot(sl, k.args[i]!)) {
+      throw engineAggregateFail(
+        subject,
+        k,
+        `does not accept ${names[i]!} as argument ${i + 1} (it takes ${describeSlot(k.args[i]!)})`,
+      );
+    }
+  }
+}
+
+// engineAggregateResultName is aggregate kernel k's result as a type spelling: the pseudo-type its
+// polymorphic result slot names, or its fixed result type (a CREATE AGGREGATE … (KERNEL = …)
+// definition's result, which no clause declares).
+export function engineAggregateResultName(k: EngineKernelRow): string {
+  return k.result.polymorphic ?? k.result.builtins[0]!;
+}
+
 // meetsKernelSlot reports whether a registration's slot sl meets kernel slot ks: a concrete type the
 // slot admits, or the pseudo-type a polymorphic slot names.
 function meetsKernelSlot(sl: HostSlot, ks: KernelSlotRow): boolean {
@@ -52,21 +105,9 @@ export function resolveEngineAggregate(
   sig: (state: string) => { gen: HostFuncEntry; genState: HostFuncEntry } | null,
 ): HostAggEntry {
   const name = spec.name;
-  const kname = spec.engineKernel!;
-  const k = engineKernelNamed(kname);
-  if (k === null) {
-    throw engineError(
-      "undefined_function",
-      `host aggregate ${name}: engine kernel ${JSON.stringify(kname)} does not exist`,
-    );
-  }
-  if (!k.host) throw kernelNotOffered(k, `host aggregate ${name}`);
-  const fail = (msg: string): EngineError =>
-    engineError(
-      "invalid_parameter_value",
-      `host aggregate ${name}: engine kernel ${k.name} ${msg}`,
-    );
-  if (k.aggregate !== true) throw fail("is not an aggregate kernel");
+  const subject = `host aggregate ${name}`;
+  const k = engineAggregateKernel(subject, spec.engineKernel!);
+  const fail = (msg: string): EngineError => engineAggregateFail(subject, k, msg);
   if (
     spec.step !== undefined ||
     spec.laneStep !== undefined ||
@@ -104,20 +145,14 @@ export function resolveEngineAggregate(
     throw fail(`takes ${k.args.length} arguments, not ${spec.args.length}`);
   }
   // Each slot: a concrete type the kernel's slot admits, or the pseudo-type its slot names.
-  for (let i = 0; i < spec.args.length; i++) {
-    const n = spec.args[i]!;
-    let sl: HostSlot;
+  const slots: HostSlot[] = spec.args.map((n) => {
     try {
-      sl = parseHostSlot(types, n);
+      return parseHostSlot(types, n);
     } catch {
       throw engineError("undefined_object", `host aggregate ${name}: unknown argument type ${n}`);
     }
-    if (!meetsKernelSlot(sl, k.args[i]!)) {
-      throw fail(
-        `does not accept ${slotName(sl)} as argument ${i + 1} (it takes ${describeSlot(k.args[i]!)})`,
-      );
-    }
-  }
+  });
+  checkEngineAggregateArgs(subject, k, slots, slots.map(slotName));
   let rsl: HostSlot;
   try {
     rsl = parseHostSlot(types, spec.result);

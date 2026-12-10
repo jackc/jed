@@ -28,7 +28,11 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 81 # v81: ordered-set aggregate definitions — an aggregate entry's flags byte gains bit 4
+VERSION = 82 # v82: kernel aggregate definitions — an aggregate entry's flags byte gains bit 7 kernel
+# (CREATE AGGREGATE … (KERNEL = 'k')): sfunc, stype and finalfunc empty, no other bit, and a u16
+# kernel name after the flags; no other byte changes (format.md *Aggregate entry*;
+# ../design/builtin-registration.md §8 item 12 (a)).
+# v81: ordered-set aggregate definitions — an aggregate entry's flags byte gains bit 4
 # ordered_set (a u16 direct_count follows, after every other part), bit 5 hypothetical (only with
 # bit 4) and bit 6 finalfunc_extra; no other byte changes (format.md *Aggregate entry*;
 # ../design/builtin-registration.md §3.4 item 4).
@@ -688,15 +692,15 @@ def fparam(name, type, variadic: false, default: nil) =
 # matching), an aggregate (finalfunc nil for none, initcond nil for none; args [] for name(*); v78:
 # moving a [msfunc, minvfunc, mstype, mfinalfunc-or-nil] list, minitcond and combinefunc nil for none;
 # v81: direct the direct-argument count of an ordered-set aggregate, nil for a plain one, hypothetical
-# and finalextra booleans) and a cast (context 0 explicit, 1 assignment, 2 implicit).
+# and finalextra booleans; v82: kernel the aggregate kernel's name, with sfunc and stype nil) and a cast (context 0 explicit, 1 assignment, 2 implicit).
 def odef(name, left, right, function, commutator: nil, negator: nil, restrict: 0) =
   { kind: :operator, name: name, left: left, right: right, function: function, commutator: commutator,
     negator: negator, restrict: restrict }
 def adef(name, args, sfunc, stype, finalfunc: nil, initcond: nil, moving: nil, minitcond: nil, combinefunc: nil,
-         direct: nil, hypothetical: false, finalextra: false) =
+         direct: nil, hypothetical: false, finalextra: false, kernel: nil) =
   { kind: :aggregate, name: name, args: args, sfunc: sfunc, stype: stype, finalfunc: finalfunc, initcond: initcond,
     moving: moving, minitcond: minitcond, combinefunc: combinefunc, direct: direct, hypothetical: hypothetical,
-    finalextra: finalextra }
+    finalextra: finalextra, kernel: kernel }
 def cdef(source, target, function, context: 0) =
   { kind: :cast, source: source, target: target, function: function, context: context }
 
@@ -1424,7 +1428,8 @@ FUNCTION_TABLE = {
 # entry*, ../design/builtin-registration.md D12 item 7): a binary operator with a commutator, a prefix
 # operator, an aggregate with neither final function nor initial condition, one with both, (v78) one
 # over * and one with a moving implementation, a moving initial condition and a combine function,
-# (v81) a hypothetical-set ordered-set aggregate, and an assignment cast. The cores build this, in an
+# (v81) a hypothetical-set ordered-set aggregate, (v82) a kernel aggregate over the host type, and an
+# assignment cast. The cores build this, in an
 # environment registering the int64-class host type cents (decimal text) and the host function
 # cent_val(cents) → i64 that backs the cast (a cast between two built-in types is 42501, cast
 # ownership), via
@@ -1440,6 +1445,7 @@ FUNCTION_TABLE = {
 #     MSTYPE = i64, MFINALFUNC = neg8, MINITCOND = '0')
 #   CREATE AGGREGATE s4(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, INITCOND = '0',
 #     HYPOTHETICAL)
+#   CREATE AGGREGATE s5(cents) (KERNEL = 'int64_sum')
 #   CREATE CAST (cents AS i64) WITH FUNCTION cent_val(cents) AS ASSIGNMENT
 #   CREATE TABLE t (id i32 PRIMARY KEY, n i64)
 #   INSERT (1, 2)
@@ -1455,6 +1461,7 @@ OPERATOR_TABLE = {
               adef("s3", ["i64"], "add8", "i64", moving: ["add8", "sub8", "i64", "neg8"], minitcond: "0",
                     combinefunc: "add8"),
               adef("s4", %w[i64 i64], "add8", "i64", finalfunc: "add8", initcond: "0", direct: 1, hypothetical: true),
+              adef("s5", ["cents"], nil, nil, kernel: "int64_sum"),
               cdef("cents", "i64", "cent_val", context: 1)],
   tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("n", "i64")], rows: [[1, 2]] }]
 }.freeze
@@ -4775,6 +4782,8 @@ def def_entry_body(d)
     out = str.(d[:name]) + u16(d[:args].size)
     d[:args].each { |a| out << str.(a) }
     out << str.(d[:sfunc]) << str.(d[:stype]) << str.(d[:finalfunc])
+    return out << [128].pack("C") << str.(d[:kernel]) if d[:kernel]
+
     flags = (d[:initcond] ? 1 : 0) | (d[:moving] ? 2 : 0) | (d[:minitcond] ? 4 : 0) | (d[:combinefunc] ? 8 : 0) |
             (d[:direct] ? 16 : 0) | (d[:hypothetical] ? 32 : 0) | (d[:finalextra] ? 64 : 0)
     out << [flags].pack("C")
@@ -4819,7 +4828,19 @@ def decode_def_entry(group, key_name, buf)
         args = Array.new(cb.unpack1("n")) { str.() }
         a = adef(name, args, str.(), str.(), finalfunc: opt.(str.()))
         flags = byte.()
-        raise "an aggregate entry has unknown flag bits" unless (flags & ~127).zero?
+        if flags & 128 != 0
+          # v82: a kernel aggregate, the kernel's name its only part.
+          raise "a kernel aggregate entry has another part" unless flags == 128 && a[:sfunc].empty? &&
+                                                                  a[:stype].empty? && a[:finalfunc].nil?
+
+          a[:sfunc] = a[:stype] = nil
+          a[:kernel] = str.()
+          raise "an aggregate entry has an empty name or kernel" if name.empty? || a[:kernel].empty?
+          raise "trailing bytes in a definition entry" unless pos == buf.bytesize
+          raise "a definition entry's key is not its definition's" unless def_key_name(a).b == key_name.b
+
+          return a
+        end
         raise "an aggregate entry has a moving initial condition without a moving implementation" if flags & 4 != 0 && flags & 2 == 0
 
         long = lambda do

@@ -2078,7 +2078,8 @@ fn operator_golden_env() -> jed::Environment {
 /// spec/fileformat/format.md *Operator entry*, *Aggregate entry*, *Cast entry*): a binary operator
 /// with a commutator, a prefix operator, an aggregate without and one with a final function and an
 /// initial condition, one over * and one with a moving implementation, a moving initial condition
-/// and a combine function, and an assignment cast over a host function.
+/// and a combine function, a hypothetical-set ordered-set aggregate, a kernel aggregate over the host
+/// type, and an assignment cast over a host function.
 fn operator_table_db() -> Session {
     let mut db = Database::create_memory(MemoryOptions {
         environment: operator_golden_env(),
@@ -2098,6 +2099,7 @@ fn operator_table_db() -> Session {
         "CREATE AGGREGATE s0(*) (SFUNC = neg8, STYPE = i64, INITCOND = '1')",
         "CREATE AGGREGATE s3(i64) (SFUNC = add8, STYPE = i64, COMBINEFUNC = add8, MSFUNC = add8, MINVFUNC = sub8, MSTYPE = i64, MFINALFUNC = neg8, MINITCOND = '0')",
         "CREATE AGGREGATE s4(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, INITCOND = '0', HYPOTHETICAL)",
+        "CREATE AGGREGATE s5(cents) (KERNEL = 'int64_sum')",
         "CREATE CAST (cents AS i64) WITH FUNCTION cent_val(cents) AS ASSIGNMENT",
         "CREATE TABLE t (id i32 PRIMARY KEY, n i64)",
         "INSERT INTO t VALUES (1, 2)",
@@ -2128,6 +2130,10 @@ const S4_AGG_ENTRY: &[u8] = b"\x00\x02s4\x00\x02\x00\x03i64\x00\x03i64\x00\x04ad
 /// finalfunc_extra), one direct argument.
 const X_AGG_ENTRY: &[u8] =
     b"\x00\x01x\x00\x02\x00\x03i64\x00\x03i64\x00\x04add8\x00\x03i64\x00\x03fin\x50\x00\x01";
+/// `s5(cents)`: name, one argument cents, empty sfunc, stype and finalfunc, flags 128 (kernel), the
+/// kernel int64_sum.
+const S5_AGG_ENTRY: &[u8] =
+    b"\x00\x02s5\x00\x01\x00\x05cents\x00\x00\x00\x00\x00\x00\x80\x00\x09int64_sum";
 /// `cents,i64`: source, target, function cent_val, context assignment.
 const CENTS_CAST_ENTRY: &[u8] = b"\x00\x05cents\x00\x03i64\x00\x08cent_val\x01";
 
@@ -2204,6 +2210,17 @@ fn definition_entry_bodies() {
         Ok(back) => assert_eq!(back, extra, "FINALFUNC_EXTRA aggregate entry decodes"),
         Err(e) => panic!("FINALFUNC_EXTRA aggregate entry: {}", e.message),
     }
+    let kernel = jed::executor::AggDef {
+        name: "s5".into(),
+        args: vec!["cents".into()],
+        kernel: "int64_sum".into(),
+        ..Default::default()
+    };
+    assert_eq!(jed::format::agg_entry_body(&kernel), S5_AGG_ENTRY);
+    match jed::format::decode_agg_entry("s5(cents)", S5_AGG_ENTRY) {
+        Ok(back) => assert_eq!(back, kernel, "kernel aggregate entry decodes"),
+        Err(e) => panic!("kernel aggregate entry: {}", e.message),
+    }
     let cast = jed::executor::CastDef {
         source: "cents".into(),
         target: "i64".into(),
@@ -2218,6 +2235,7 @@ fn definition_entry_bodies() {
         S0_AGG_ENTRY,
         S3_AGG_ENTRY,
         S4_AGG_ENTRY,
+        S5_AGG_ENTRY,
         CENTS_CAST_ENTRY,
     ] {
         assert!(
@@ -2304,10 +2322,26 @@ fn definition_entry_corruption_is_rejected() {
             vec![(9, b'u')],
         ),
         (
-            "an unknown aggregate flag bit (v81)",
+            "the kernel flag beside another flag (v82)",
             S4_AGG_ENTRY,
             vec![(33, 0xb1)],
         ),
+        (
+            "a kernel aggregate with a transition function",
+            S5_AGG_ENTRY,
+            vec![(14, 1)],
+        ),
+        (
+            "a kernel aggregate with another flag",
+            S5_AGG_ENTRY,
+            vec![(19, 0x81)],
+        ),
+        (
+            "a kernel aggregate with an empty kernel",
+            S5_AGG_ENTRY,
+            vec![(21, 0)],
+        ),
+        ("a kernel past the body", S5_AGG_ENTRY, vec![(21, 10)]),
         (
             "a hypothetical aggregate that is not ordered-set",
             S4_AGG_ENTRY,
@@ -2339,7 +2373,7 @@ fn definition_entry_corruption_is_rejected() {
             "SELECT 1 ### 2, !! 3, (SELECT s1(n) FROM t), (SELECT s2(n) FROM t), \
              CAST('3'::cents AS i64), (SELECT s0(*) FROM t), (SELECT s3(n) FROM t), \
              (SELECT s3(n) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t), \
-             (SELECT s4(5) WITHIN GROUP (ORDER BY n) FROM t)"
+             (SELECT s4(5) WITHIN GROUP (ORDER BY n) FROM t), s5('3'::cents)::i64"
         ),
         vec![vec![
             Value::Int(3),
@@ -2350,7 +2384,8 @@ fn definition_entry_corruption_is_rejected() {
             Value::Int(-1),
             Value::Int(2),
             Value::Int(-2),
-            Value::Int(7)
+            Value::Int(7),
+            Value::Int(3)
         ]]
     );
 }

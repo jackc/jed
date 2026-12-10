@@ -16,7 +16,7 @@ const (
 // catGroupMax is the highest catalog group (format v77).
 const catGroupMax = catGroupCast
 
-// The aggregate entry's flag bits (format v78; v81 bits 4-6).
+// The aggregate entry's flag bits (format v78; v81 bits 4-6; v82 bit 7).
 const (
 	aggHasInitCond  = 1 << 0
 	aggHasMoving    = 1 << 1 // msfunc, minvfunc, mstype, mfinalfunc follow
@@ -25,7 +25,7 @@ const (
 	aggOrderedSet   = 1 << 4 // an ordered-set aggregate: u16 direct_count follows, last
 	aggHypothetical = 1 << 5 // HYPOTHETICAL (needs aggOrderedSet)
 	aggFinalExtra   = 1 << 6 // FINALFUNC_EXTRA
-	aggFlagsKnown   = aggHasInitCond | aggHasMoving | aggHasMInitCond | aggHasCombine | aggOrderedSet | aggHypothetical | aggFinalExtra
+	aggKernel       = 1 << 7 // KERNEL: the kernel's name follows, the only part (sfunc, stype, finalfunc empty)
 )
 
 // operEntryBody is an operator entry's body: the symbol, the left operand type ("" for a prefix
@@ -44,15 +44,24 @@ func operEntryBody(d *operDef) []byte {
 // aggEntryBody is an aggregate entry's body: the name, the argument count (0 for name(*)) and types,
 // the transition function's name, the state type, the final function's name ("" for none), a flags
 // byte (bit0 has_initcond, bit1 has_moving, bit2 has_minitcond, bit3 has_combinefunc, bit4
-// ordered_set, bit5 hypothetical, bit6 finalfunc_extra) and, in this order, each part its bit
+// ordered_set, bit5 hypothetical, bit6 finalfunc_extra, bit7 kernel) and, in this order, each part its bit
 // announces: the initial condition's text (u32 length); the moving transition, inverse transition,
 // moving state type and moving final function ("" for none); the moving initial condition's text
 // (u32 length); the combine function's name; an ordered-set aggregate's direct argument count (u16).
+// A kernel aggregate (v82) has empty sfunc, stype and finalfunc, flags bit 7 alone, and the kernel's
+// name after the flags.
 func aggEntryBody(d *aggDef) []byte {
 	out := appendString(nil, d.Name)
 	out = appendU16(out, uint16(len(d.Args)))
 	for _, a := range d.Args {
 		out = appendString(out, a)
+	}
+	if d.Kernel != "" {
+		out = appendString(out, "")
+		out = appendString(out, "")
+		out = appendString(out, "")
+		out = append(out, aggKernel)
+		return appendString(out, d.Kernel)
 	}
 	out = appendString(out, d.SFunc)
 	out = appendString(out, d.SType)
@@ -162,7 +171,7 @@ func decodeOperEntry(key string, body []byte) (*operDef, error) {
 // arguments, an empty name, transition function or state type, unknown flag bits, or a key that is
 // not the definition's; v81: an ordered-set aggregate without an aggregated argument or with a moving
 // implementation, or a hypothetical one that is not ordered-set or whose last direct arguments are
-// not its aggregated ones' types).
+// not its aggregated ones' types; v82: a kernel aggregate with another part or an empty kernel).
 func decodeAggEntry(key string, body []byte) (*aggDef, error) {
 	pos := 0
 	d := &aggDef{}
@@ -186,8 +195,18 @@ func decodeAggEntry(key string, body []byte) (*aggDef, error) {
 	if err != nil {
 		return nil, err
 	}
-	if flags&^byte(aggFlagsKnown) != 0 {
-		return nil, newError(DataCorrupted, "an aggregate entry has unknown flag bits")
+	if flags&aggKernel != 0 {
+		// A kernel aggregate (v82): the kernel's name is its only part.
+		if flags != aggKernel || d.SFunc != "" || d.SType != "" || d.FinalFunc != "" {
+			return nil, newError(DataCorrupted, "a kernel aggregate entry has another part")
+		}
+		if d.Kernel, err = readString(body, &pos); err != nil {
+			return nil, err
+		}
+		if d.Name == "" || d.Kernel == "" {
+			return nil, newError(DataCorrupted, "an aggregate entry has an empty name or kernel")
+		}
+		return d, defEntryEnd("aggregate", body, pos, key, d.key())
 	}
 	if flags&aggHasMInitCond != 0 && flags&aggHasMoving == 0 {
 		return nil, newError(DataCorrupted, "an aggregate entry has a moving initial condition without a moving implementation")

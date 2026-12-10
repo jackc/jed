@@ -103,7 +103,8 @@ Fourteen relations ship today:
   [operator](../operators/), [aggregate](../aggregates/) or [cast](../casts/) the database defines:
   an operator's `name`, `left_type` (`NULL` for a prefix operator), `right_type`, `function`,
   `commutator`, `negator` and `restrict`; an aggregate's `name`, `arguments`,
-  `transition_function`, `state_type`, `final_function` and `initial_condition`; a cast's
+  `transition_function`, `state_type`, `final_function`, `initial_condition` and `kernel` (an
+  aggregate defined by `KERNEL = '…'` has a `kernel` and no transition function or state type); a cast's
   `source`, `target`, `function` and `context` (`explicit`, `assignment` or `implicit`). Each
   has a `definition` that recreates it. Go core only for now.
 

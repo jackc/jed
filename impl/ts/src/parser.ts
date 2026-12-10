@@ -3361,6 +3361,7 @@ class Parser {
       numDirect: 0,
       hypothetical: false,
       finalExtra: false,
+      kernel: null,
     };
     this.expect("lparen");
     // The old syntax lists attributes where the arguments go: CREATE AGGREGATE name (BASETYPE = …).
@@ -3422,6 +3423,11 @@ class Parser {
         case "mstype":
           expectAttrValue(name, has);
           ca.mstype = this.parseDefTypeName();
+          break;
+        case "kernel":
+          // jed's KERNEL = 'k': an engine aggregate kernel computes the whole aggregate.
+          expectAttrValue(name, has);
+          ca.kernel = this.parseDefTextValue();
           break;
         case "hypothetical":
         case "finalfunc_extra": {

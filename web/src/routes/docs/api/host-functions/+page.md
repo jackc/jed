@@ -386,7 +386,10 @@ aggregates' (`star_count`, `any_count`, `int64_sum`, `integer_avg`, `float_var_p
 `any_array_agg`, `text_string_agg`, …; `EngineKernels()` marks them `Aggregate`). A slot either
 names a type the kernel's slot accepts or the kernel's own pseudo-type (`anyelement` for `any_min`,
 whose result is the argument's type). An aggregate naming a kernel declares no step, initial
-state, final function or cost (`22023`), and may not return a host type (`0A000`).
+state, final function or cost (`22023`), and may not return a host type (`0A000`). A database
+defines the same aggregate in SQL with
+[`CREATE AGGREGATE total(money) (KERNEL = 'int64_sum')`](../../sql/aggregates/#kernel), checked
+alike.
 
 <CodeTabs topic="host-engine-kernels" />
 

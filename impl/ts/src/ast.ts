@@ -1023,6 +1023,9 @@ export type CreateAggregate = {
   numDirect: number;
   hypothetical: boolean;
   finalExtra: boolean;
+  // kernel is KERNEL = 'k' (a jed extension): the engine aggregate kernel computing the whole
+  // aggregate, null for none (builtin-registration.md §8 item 12 (a)).
+  kernel: string | null;
 };
 
 // DropAggregate is `DROP AGGREGATE [IF EXISTS] name ( type [, …] ) [, …] [CASCADE | RESTRICT]`.

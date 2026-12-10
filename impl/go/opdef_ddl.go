@@ -285,6 +285,9 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 			return newError(DuplicateFunction, "aggregate "+ca.Name+": an "+a.kind().describe()+" has this name")
 		}
 	}
+	if ca.Kernel != nil {
+		return db.executeCreateKernelAggregate(ca)
+	}
 	if ca.Hypothetical && !ca.OrderedSet {
 		return newError(InvalidFunctionDefinition, "only ordered-set aggregates can be hypothetical")
 	}
@@ -487,7 +490,18 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 			return err
 		}
 	}
-	dup := snap.aggregates[d.key()] != nil
+	if err := snap.checkAggregateUnique(reg, d, args); err != nil {
+		return err
+	}
+	db.working().putAggregate(d)
+	return nil
+}
+
+// checkAggregateUnique is 42723 when the database or the environment has an aggregate of d's name
+// over the same argument types (args, d's bound): a polymorphic signature by its slots' spellings.
+func (s *snapshot) checkAggregateUnique(reg *hostRegistry, d *aggDef, args []defType) error {
+	poly := anyPoly(args)
+	dup := s.aggregates[d.key()] != nil
 	for _, i := range reg.aggregatesNamed(d.Name) {
 		a := &reg.aggregates[i]
 		if a.def != nil {
@@ -509,6 +523,84 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 	}
 	if dup {
 		return newError(DuplicateFunction, fmt.Sprintf("function %q already exists with same argument types", d.Name))
+	}
+	return nil
+}
+
+// executeCreateKernelAggregate runs CREATE AGGREGATE name(args) (KERNEL = 'k'), jed's spelling of an
+// aggregate an engine aggregate kernel computes whole (builtin-registration.md §8 item 12 (a)): the
+// SQL form of NewEngineKernelAggregate, checked as it is, with its codes and messages. The name's
+// kind was checked (42723). KERNEL is the whole aggregate, so every other attribute is 42P13 beside
+// it, as is an ordered-set argument list; name() is 42601. The argument types exist (42704); the
+// kernel exists (42883), is offered to a registration (0A000) and is an aggregate kernel (22023); the
+// arguments meet its contract (22023) — a type its slot admits, or exactly the pseudo-type a
+// polymorphic slot names ("any" included); and the signature is new (42723). The result is the
+// kernel's, a fixed type or one its polymorphic slot binds per call: no clause declares it.
+func (db *engine) executeCreateKernelAggregate(ca *createAggregate) error {
+	for _, a := range []struct {
+		attr string
+		set  bool
+	}{
+		{"sfunc", ca.SFunc != ""},
+		{"stype", ca.SType != nil},
+		{"finalfunc", ca.FinalFunc != ""},
+		{"finalfunc_extra", ca.FinalExtra},
+		{"initcond", ca.InitCond != nil},
+		{"combinefunc", ca.CombineFunc != ""},
+		{"msfunc", ca.MSFunc != ""},
+		{"minvfunc", ca.MInvFunc != ""},
+		{"mstype", ca.MSType != nil},
+		{"mfinalfunc", ca.MFinalFunc != ""},
+		{"minitcond", ca.MInitCond != nil},
+		{"hypothetical", ca.Hypothetical},
+	} {
+		if a.set {
+			return newError(InvalidFunctionDefinition, "aggregate "+a.attr+" must not be specified with kernel")
+		}
+	}
+	if ca.OrderedSet {
+		return newError(InvalidFunctionDefinition, "an ordered-set aggregate cannot be computed by a kernel")
+	}
+	if len(ca.Args) == 0 && !ca.Star {
+		// PostgreSQL's grammar takes name() only as DROP's spelling; CREATE writes name(*).
+		return newError(SyntaxError, "syntax error at or near \")\"")
+	}
+	snap := db.readSnap()
+	d := &aggDef{Name: ca.Name, Kernel: *ca.Kernel}
+	args := make([]defType, len(ca.Args))
+	slots := make([]*hostSlot, len(ca.Args))
+	for i, a := range ca.Args {
+		sp, err := snap.funcTypeSpelling(a.TypeName, a.Array)
+		if err != nil {
+			return positionError(err, a.TypePos)
+		}
+		t, ok := snap.kernelAggTypeOf(sp)
+		if !ok {
+			return positionError(newError(UndefinedObject, "type "+sp+" does not exist"), a.TypePos)
+		}
+		d.Args = append(d.Args, sp)
+		args[i] = t
+		if t.poly() {
+			sl := t.b.slot()
+			slots[i] = &sl
+		} else if sig, ok := t.sig(); ok {
+			slots[i] = &hostSlot{kind: slotExact, sig: sig}
+		}
+	}
+	subject := "aggregate " + d.Name
+	k, err := engineAggregateKernel(subject, d.Kernel)
+	if err != nil {
+		return err
+	}
+	if err := checkEngineAggregateArgs(subject, k, slots, d.Args); err != nil {
+		return err
+	}
+	reg := db.hostRegistry()
+	if err := snap.checkAggregateUnique(reg, d, args); err != nil {
+		return err
+	}
+	if _, ok := snap.bindKernelAggregate(reg, d); !ok {
+		panic("BUG: a kernel aggregate meeting its kernel's contract does not bind")
 	}
 	db.working().putAggregate(d)
 	return nil

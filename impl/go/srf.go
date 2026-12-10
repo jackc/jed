@@ -996,10 +996,11 @@ func catalogRelTable(kind srfKind) *catTable {
 		return &catTable{Name: "jed_aggregates", Columns: []catColumn{
 			{Name: "name", Type: scalarT(scalarText), NotNull: true},
 			{Name: "arguments", Type: scalarT(scalarText), NotNull: true},
-			{Name: "transition_function", Type: scalarT(scalarText), NotNull: true},
-			{Name: "state_type", Type: scalarT(scalarText), NotNull: true},
+			{Name: "transition_function", Type: scalarT(scalarText)},
+			{Name: "state_type", Type: scalarT(scalarText)},
 			{Name: "final_function", Type: scalarT(scalarText)},
 			{Name: "initial_condition", Type: scalarT(scalarText)},
+			{Name: "kernel", Type: scalarT(scalarText)},
 			{Name: "definition", Type: scalarT(scalarText), NotNull: true},
 		}}
 	case srfJedCasts:
@@ -1686,8 +1687,8 @@ func (db *engine) jedDefinitionRows(sp *srfPlan, m *costMeter) ([]storedRow, err
 				init = TextValue(*d.InitCond)
 			}
 			rows = append(rows, storedRow{
-				TextValue(d.Name), TextValue(d.argList()), TextValue(d.SFunc),
-				TextValue(d.SType), textOrNull(d.FinalFunc), init, TextValue(d.createStatement()),
+				TextValue(d.Name), TextValue(d.argList()), textOrNull(d.SFunc),
+				textOrNull(d.SType), textOrNull(d.FinalFunc), init, textOrNull(d.Kernel), TextValue(d.createStatement()),
 			})
 		}
 	case srfJedCasts:

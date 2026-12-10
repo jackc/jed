@@ -71,6 +71,9 @@ type createAggregate struct {
 	NumDirect    int
 	Hypothetical bool
 	FinalExtra   bool
+	// Kernel is KERNEL = 'name', jed's spelling of an aggregate an engine aggregate kernel computes
+	// whole (builtin-registration.md §8 item 12 (a)); nil when absent.
+	Kernel *string
 }
 
 // dropAggregate is DROP AGGREGATE.
@@ -536,6 +539,15 @@ func (p *parser) parseCreateAggregate() (*createAggregate, error) {
 				return nil, err
 			}
 			ca.MSType = &d
+		case "kernel":
+			if err := expectAttrValue(name, has); err != nil {
+				return nil, err
+			}
+			k, err := p.parseDefTextValue()
+			if err != nil {
+				return nil, err
+			}
+			ca.Kernel = &k
 		case "hypothetical", "finalfunc_extra":
 			v, err := p.parseDefBool(name, has)
 			if err != nil {

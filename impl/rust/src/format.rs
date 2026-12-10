@@ -268,7 +268,11 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // ordered_set (a u16 direct_count follows, after every other part), bit5 hypothetical (needs bit4)
 // and bit6 finalfunc_extra; no other byte changes (spec/fileformat/format.md v81;
 // builtin-registration.md §3.4 item 4).
-pub(crate) const FORMAT_VERSION: u16 = 81;
+// v82: kernel aggregate definitions — an aggregate entry's (group 13) flags byte gains bit7 kernel
+// (CREATE AGGREGATE … (KERNEL = 'k')): sfunc, stype and finalfunc empty, no other bit, and a u16
+// kernel name after the flags; no other byte changes (spec/fileformat/format.md v82;
+// builtin-registration.md §8 item 12 (a)).
+pub(crate) const FORMAT_VERSION: u16 = 82;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -10956,13 +10960,9 @@ const AGG_ORDERED_SET: u8 = 1 << 4;
 const AGG_HYPOTHETICAL: u8 = 1 << 5;
 /// FINALFUNC_EXTRA (v81).
 const AGG_FINAL_EXTRA: u8 = 1 << 6;
-const AGG_FLAGS_KNOWN: u8 = AGG_HAS_INITCOND
-    | AGG_HAS_MOVING
-    | AGG_HAS_MINITCOND
-    | AGG_HAS_COMBINE
-    | AGG_ORDERED_SET
-    | AGG_HYPOTHETICAL
-    | AGG_FINAL_EXTRA;
+/// KERNEL (v82): the kernel's name follows the flags, the entry's only part (sfunc, stype and
+/// finalfunc empty, no other bit).
+const AGG_KERNEL: u8 = 1 << 7;
 
 /// An operator entry's body (format.md *Operator entry*, v77): the symbol, the left operand type
 /// (empty for a prefix operator), the right operand type, the function's name, the commutator and
@@ -10984,20 +10984,29 @@ pub(crate) fn oper_entry_body(d: &crate::executor::OperDef) -> Vec<u8> {
     out
 }
 
-/// An aggregate entry's body (format.md *Aggregate entry*, v77–v78, v81): the name, the argument
+/// An aggregate entry's body (format.md *Aggregate entry*, v77–v78, v81–v82): the name, the argument
 /// count (0 for name(*)) and types, the transition function's name, the state type, the final
 /// function's name (empty for none), a flags byte (bit0 has_initcond, bit1 has_moving, bit2
 /// has_minitcond, bit3 has_combinefunc, bit4 ordered_set, bit5 hypothetical, bit6 finalfunc_extra)
 /// and, in this order, each part its bit announces: the initial condition's text (u32 length); the
 /// moving transition, inverse transition, moving state type and moving final function (empty for
 /// none); the moving initial condition's text (u32 length); the combine function's name; an
-/// ordered-set aggregate's direct argument count (u16).
+/// ordered-set aggregate's direct argument count (u16). A kernel aggregate (v82) has empty sfunc,
+/// stype and finalfunc, flags bit 7 alone, and the kernel's name after the flags.
 pub(crate) fn agg_entry_body(d: &crate::executor::AggDef) -> Vec<u8> {
     let mut out = Vec::new();
     push_string(&mut out, &d.name);
     out.extend_from_slice(&(d.args.len() as u16).to_be_bytes());
     for a in &d.args {
         push_string(&mut out, a);
+    }
+    if !d.kernel.is_empty() {
+        push_string(&mut out, "");
+        push_string(&mut out, "");
+        push_string(&mut out, "");
+        out.push(AGG_KERNEL);
+        push_string(&mut out, &d.kernel);
+        return out;
     }
     push_string(&mut out, &d.sfunc);
     push_string(&mut out, &d.stype);
@@ -11117,7 +11126,8 @@ pub(crate) fn decode_oper_entry(key: &str, body: &[u8]) -> Result<crate::executo
 /// Decode the aggregate entry keyed `key` (XX001 for a body that does not decode, an empty name,
 /// transition function or state type, unknown flag bits, a moving initial condition without a moving
 /// implementation, an empty moving transition, inverse transition, moving state type or combine
-/// function, or a key that is not the definition's).
+/// function, or a key that is not the definition's; v82: a kernel aggregate with another part or an
+/// empty kernel).
 pub(crate) fn decode_agg_entry(key: &str, body: &[u8]) -> Result<crate::executor::AggDef> {
     let mut pos = 0usize;
     let name = read_string(body, &mut pos)?;
@@ -11130,8 +11140,23 @@ pub(crate) fn decode_agg_entry(key: &str, body: &[u8]) -> Result<crate::executor
     let stype = read_string(body, &mut pos)?;
     let finalfunc = read_string(body, &mut pos)?;
     let flags = read_u8(body, &mut pos)?;
-    if flags & !AGG_FLAGS_KNOWN != 0 {
-        return Err(corrupt("an aggregate entry has unknown flag bits"));
+    if flags & AGG_KERNEL != 0 {
+        // A kernel aggregate (v82): the kernel's name is its only part.
+        if flags != AGG_KERNEL || !sfunc.is_empty() || !stype.is_empty() || !finalfunc.is_empty() {
+            return Err(corrupt("a kernel aggregate entry has another part"));
+        }
+        let kernel = read_string(body, &mut pos)?;
+        if name.is_empty() || kernel.is_empty() {
+            return Err(corrupt("an aggregate entry has an empty name or kernel"));
+        }
+        let d = crate::executor::AggDef {
+            name,
+            args,
+            kernel,
+            ..crate::executor::AggDef::default()
+        };
+        def_entry_end("aggregate", body, pos, key, &d.key())?;
+        return Ok(d);
     }
     if flags & AGG_HAS_MINITCOND != 0 && flags & AGG_HAS_MOVING == 0 {
         return Err(corrupt(
@@ -11164,6 +11189,7 @@ pub(crate) fn decode_agg_entry(key: &str, body: &[u8]) -> Result<crate::executor
         num_direct: 0,
         hypothetical: flags & AGG_HYPOTHETICAL != 0,
         final_extra: flags & AGG_FINAL_EXTRA != 0,
+        kernel: String::new(),
     };
     if flags & AGG_HAS_MOVING != 0 {
         d.msfunc = read_string(body, &mut pos)?;

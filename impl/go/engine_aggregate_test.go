@@ -166,3 +166,60 @@ func TestEngineKernelAggregateBitsOverHostType(t *testing.T) {
 		}
 	}
 }
+
+// CREATE AGGREGATE … (KERNEL = 'k') checks what NewEngineKernelAggregate checks, with its codes and
+// its messages, the aggregate named "aggregate a" where the registration's is "host aggregate a"
+// (the corpus, ddl/create_aggregate_kernel_jed.test, matches codes only).
+func TestCreateKernelAggregateMatchesRegistration(t *testing.T) {
+	t.Parallel()
+	db, err := CreateMemory(MemoryOptions{Environment: kernelTypesBuilder(t).Build()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	for _, c := range []struct {
+		sql  string
+		api  *HostAggregate
+		code string
+	}{
+		{"CREATE AGGREGATE a(i32) (KERNEL = 'int32_summ')", NewEngineKernelAggregate("a", []string{"i32"}, "i64", "int32_summ"), "42883"},
+		{"CREATE AGGREGATE a(anyelement) (KERNEL = 'any_mode')", NewEngineKernelAggregate("a", []string{"anyelement"}, "anyelement", "any_mode"), "0A000"},
+		{"CREATE AGGREGATE a(i64, i64) (KERNEL = 'int64_add')", NewEngineKernelAggregate("a", []string{"i64", "i64"}, "i64", "int64_add"), "22023"},
+		{"CREATE AGGREGATE a(i32, i32) (KERNEL = 'int32_sum')", NewEngineKernelAggregate("a", []string{"i32", "i32"}, "i64", "int32_sum"), "22023"},
+		{"CREATE AGGREGATE a(text) (KERNEL = 'int32_sum')", NewEngineKernelAggregate("a", []string{"text"}, "i64", "int32_sum"), "22023"},
+		{"CREATE AGGREGATE a(i32) (KERNEL = 'any_min')", NewEngineKernelAggregate("a", []string{"i32"}, "i64", "any_min"), "22023"},
+		{"CREATE AGGREGATE a(*) (KERNEL = 'any_count')", NewEngineKernelAggregate("a", nil, "i64", "any_count"), "22023"},
+	} {
+		apiErr := kernelTypesBuilder(t).RegisterAggregate(c.api)
+		_, sqlErr := db.Exec(ctx, c.sql)
+		wantCode(t, apiErr, c.code)
+		wantCode(t, sqlErr, c.code)
+		if want := strings.Replace(apiErr.Error(), "host aggregate a", "aggregate a", 1); sqlErr.Error() != want {
+			t.Errorf("%s:\n got %s\nwant %s", c.sql, sqlErr, want)
+		}
+	}
+	// The registration and the definition compute the same aggregate over a host type of the
+	// kernel's class.
+	b := kernelTypesBuilder(t)
+	if err := b.RegisterAggregate(NewEngineKernelAggregate("api_total", []string{"money"}, "decimal", "int64_sum")); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := CreateMemory(MemoryOptions{Environment: b.Build()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	for _, sql := range []string{
+		"CREATE AGGREGATE sql_total(money) (KERNEL = 'int64_sum')",
+		"CREATE TABLE t (m money)",
+		"INSERT INTO t VALUES ('$5'), ('$9223372036854775807'), (NULL)",
+	} {
+		if _, err := db2.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := fmt.Sprint(queryRows(t, db2, "SELECT sql_total(m) FROM t")), fmt.Sprint(queryRows(t, db2, "SELECT api_total(m) FROM t")); got != want {
+		t.Errorf("sql_total %s, api_total %s", got, want)
+	}
+}

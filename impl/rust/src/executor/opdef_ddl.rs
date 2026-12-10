@@ -635,6 +635,9 @@ impl Engine {
         {
             return Err(other_kind(a.kind()));
         }
+        if ca.kernel.is_some() {
+            return self.execute_create_kernel_aggregate(ca);
+        }
         let invalid = |msg: &str| EngineError::new(SqlState::InvalidFunctionDefinition, msg);
         if ca.hypothetical && !ca.ordered_set {
             return Err(invalid("only ordered-set aggregates can be hypothetical"));
@@ -710,6 +713,7 @@ impl Engine {
             num_direct: ca.num_direct,
             hypothetical: ca.hypothetical,
             final_extra: ca.final_extra,
+            kernel: String::new(),
         };
         let mut args = Vec::with_capacity(ca.args.len());
         for a in &ca.args {
@@ -912,39 +916,94 @@ impl Engine {
             // (PostgreSQL reads it at run time).
             self.read_init_cond(&snap, &state, ic)?;
         }
-        let mut dup = snap.aggregate_def(&d.key()).is_some();
-        let want = if poly { Vec::new() } else { def_rts(&args) };
-        for &id in reg.aggregates_named(&d.name) {
-            let a = &reg.aggregates[id];
-            if a.def.is_some() {
-                continue;
-            }
-            if poly {
-                if let Some(g) = &a.gen_sig
-                    && g.slots.len() == args.len()
-                    && g.slots
-                        .iter()
-                        .zip(&args)
-                        .all(|(sl, t)| sl.name() == t.b.slot().name())
-                {
-                    dup = true;
-                }
-                continue;
-            }
-            if a.gen_sig.is_none() && a.arg_resolved(reg) == want {
-                dup = true;
+        check_aggregate_unique(&snap, reg, &d, &args)?;
+        self.working_mut().put_aggregate(d);
+        Ok(())
+    }
+
+    /// CREATE AGGREGATE name(args) (KERNEL = 'k'), jed's spelling of an aggregate an engine
+    /// aggregate kernel computes whole (builtin-registration.md §8 item 12 (a)): the SQL form of
+    /// `HostAggregate::engine_kernel`, checked as it is, with its codes and messages. The name's
+    /// kind was checked (42723). KERNEL is the whole aggregate, so every other attribute is 42P13
+    /// beside it, as is an ordered-set argument list; name() is 42601. The argument types exist
+    /// (42704); the kernel exists (42883), is offered to a registration (0A000) and is an aggregate
+    /// kernel (22023); the arguments meet its contract (22023) — a type its slot admits, or exactly
+    /// the pseudo-type a polymorphic slot names ("any" included); and the signature is new (42723).
+    /// The result is the kernel's, a fixed type or one its polymorphic slot binds per call: no
+    /// clause declares it. Mirrors impl/go/opdef_ddl.go's executeCreateKernelAggregate.
+    fn execute_create_kernel_aggregate(&mut self, ca: CreateAggregate) -> Result<()> {
+        let invalid = |msg: &str| EngineError::new(SqlState::InvalidFunctionDefinition, msg);
+        for (attr, set) in [
+            ("sfunc", !ca.sfunc.is_empty()),
+            ("stype", ca.stype.is_some()),
+            ("finalfunc", !ca.finalfunc.is_empty()),
+            ("finalfunc_extra", ca.final_extra),
+            ("initcond", ca.initcond.is_some()),
+            ("combinefunc", !ca.combinefunc.is_empty()),
+            ("msfunc", !ca.msfunc.is_empty()),
+            ("minvfunc", !ca.minvfunc.is_empty()),
+            ("mstype", ca.mstype.is_some()),
+            ("mfinalfunc", !ca.mfinalfunc.is_empty()),
+            ("minitcond", ca.minitcond.is_some()),
+            ("hypothetical", ca.hypothetical),
+        ] {
+            if set {
+                return Err(invalid(&format!(
+                    "aggregate {attr} must not be specified with kernel"
+                )));
             }
         }
-        if dup {
-            return Err(EngineError::new(
-                SqlState::DuplicateFunction,
-                format!(
-                    "function \"{}\" already exists with same argument types",
-                    d.name
-                ),
+        if ca.ordered_set {
+            return Err(invalid(
+                "an ordered-set aggregate cannot be computed by a kernel",
             ));
         }
-        self.working_mut().put_aggregate(d);
+        if ca.args.is_empty() && !ca.star {
+            // PostgreSQL's grammar takes name() only as DROP's spelling; CREATE writes name(*).
+            return Err(EngineError::new(
+                SqlState::SyntaxError,
+                "syntax error at or near \")\"",
+            ));
+        }
+        let snap = self.read_snap();
+        let mut d = AggDef {
+            name: ca.name.clone(),
+            kernel: ca.kernel.clone().unwrap_or_default(),
+            ..AggDef::default()
+        };
+        let mut args = Vec::with_capacity(ca.args.len());
+        let mut slots = Vec::with_capacity(ca.args.len());
+        for a in &ca.args {
+            let sp = snap
+                .func_type_spelling(&a.type_name, a.array)
+                .map_err(|e| e.with_position(a.type_pos.0))?;
+            let Some(t) = snap.kernel_agg_type_of(&sp) else {
+                return Err(EngineError::new(
+                    SqlState::UndefinedObject,
+                    format!("type {sp} does not exist"),
+                )
+                .with_position(a.type_pos.0));
+            };
+            slots.push(if t.poly() {
+                Some(t.b.slot())
+            } else {
+                t.sig().map(crate::executor::GenSlot::exact)
+            });
+            d.args.push(sp);
+            args.push(t);
+        }
+        let subject = format!("aggregate {}", d.name);
+        let k = crate::host_aggregate::engine_aggregate_kernel(&subject, &d.kernel)?;
+        crate::host_aggregate::check_engine_aggregate_args(&subject, k, &slots, &d.args)?;
+        let reg = self.host_registry();
+        check_aggregate_unique(&snap, reg, &d, &args)?;
+        let d = Arc::new(d);
+        assert!(
+            snap.bind_aggregate(reg, &d).is_some(),
+            "BUG: a kernel aggregate meeting its kernel's contract does not bind"
+        );
+        self.working_mut()
+            .put_aggregate(Arc::try_unwrap(d).expect("the definition is not shared"));
         Ok(())
     }
 
@@ -1507,4 +1566,48 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+/// 42723 when the database or the environment has an aggregate of `d`'s name over the same argument
+/// types (`args`, `d`'s bound): a polymorphic signature by its slots' spellings.
+fn check_aggregate_unique(
+    snap: &Snapshot,
+    reg: &crate::extension::ExtensionRegistry,
+    d: &AggDef,
+    args: &[DefType],
+) -> Result<()> {
+    let poly = any_poly(args);
+    let mut dup = snap.aggregate_def(&d.key()).is_some();
+    let want = if poly { Vec::new() } else { def_rts(args) };
+    for &id in reg.aggregates_named(&d.name) {
+        let a = &reg.aggregates[id];
+        if a.def.is_some() {
+            continue;
+        }
+        if poly {
+            if let Some(g) = &a.gen_sig
+                && g.slots.len() == args.len()
+                && g.slots
+                    .iter()
+                    .zip(args)
+                    .all(|(sl, t)| sl.name() == t.b.slot().name())
+            {
+                dup = true;
+            }
+            continue;
+        }
+        if a.gen_sig.is_none() && a.arg_resolved(reg) == want {
+            dup = true;
+        }
+    }
+    if dup {
+        return Err(EngineError::new(
+            SqlState::DuplicateFunction,
+            format!(
+                "function \"{}\" already exists with same argument types",
+                d.name
+            ),
+        ));
+    }
+    Ok(())
 }

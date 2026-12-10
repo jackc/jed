@@ -124,6 +124,10 @@ pub(crate) struct AggDef {
     /// FINALFUNC_EXTRA: `finalfunc` also takes the aggregated arguments (every argument of a plain
     /// aggregate), passed as NULLs — (stype, args…).
     pub(crate) final_extra: bool,
+    /// The engine aggregate kernel computing the whole aggregate (CREATE AGGREGATE … (KERNEL =
+    /// 'k'), builtin-registration.md §8 item 12 (a)), empty for none. A kernel aggregate has no
+    /// other attribute: `sfunc` and `stype` are empty, and its result is the kernel's.
+    pub(crate) kernel: String,
 }
 
 impl AggDef {
@@ -187,6 +191,14 @@ impl AggDef {
     /// column, introspection.md §5.8).
     pub(crate) fn create_statement(&self) -> String {
         let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        if !self.kernel.is_empty() {
+            return format!(
+                "CREATE AGGREGATE {}({}) (KERNEL = {})",
+                self.name,
+                self.arg_list(),
+                quote(&self.kernel)
+            );
+        }
         let mut b = format!(
             "CREATE AGGREGATE {}({}) (SFUNC = {}, STYPE = {}",
             self.name,
@@ -461,6 +473,17 @@ impl Snapshot {
         if b.pseudo == Some(GenSlotKind::Any) {
             return None;
         }
+        Some(DefType {
+            sp: text.to_string(),
+            b,
+        })
+    }
+
+    /// Bind a stored type spelling of a kernel aggregate's argument: a definition type or any
+    /// pseudo-type, `"any"` included (an aggregate kernel's slot may name it: any_count). `None`
+    /// when it does not resolve.
+    pub(crate) fn kernel_agg_type_of(&self, text: &str) -> Option<DefType> {
+        let b = self.func_type(text).ok()?;
         Some(DefType {
             sp: text.to_string(),
             b,
@@ -945,7 +968,14 @@ impl Snapshot {
 
     /// The registry entry of aggregate `d` over `r`'s functions; `None` when its types or
     /// functions are not all available.
-    fn bind_aggregate(&self, r: &ExtensionRegistry, d: &Arc<AggDef>) -> Option<HostAggregate> {
+    pub(crate) fn bind_aggregate(
+        &self,
+        r: &ExtensionRegistry,
+        d: &Arc<AggDef>,
+    ) -> Option<HostAggregate> {
+        if !d.kernel.is_empty() {
+            return self.bind_kernel_aggregate(r, d);
+        }
         let args = self.agg_types_of(&d.args)?;
         let st = self.agg_type_of(&d.stype)?;
         if any_poly(&args) || st.poly() {
@@ -979,6 +1009,41 @@ impl Snapshot {
             e.moving = Some(Arc::new(m));
         }
         e.combine = d.combinefunc.clone();
+        Some(e)
+    }
+
+    /// Bind aggregate `d`, which names an engine aggregate kernel, as the registration
+    /// `HostAggregate::engine_kernel(d.name, d.args, the kernel's result, d.kernel)` binds: the
+    /// kernel's accumulator and facts. `None` when an argument type no longer resolves to one the
+    /// kernel's contract admits (a host type the environment lacks), or the kernel is gone.
+    fn bind_kernel_aggregate(
+        &self,
+        r: &ExtensionRegistry,
+        d: &Arc<AggDef>,
+    ) -> Option<HostAggregate> {
+        for a in &d.args {
+            self.kernel_agg_type_of(a)?;
+        }
+        let k = crate::host_aggregate::engine_aggregate_kernel(
+            &format!("aggregate {}", d.name),
+            &d.kernel,
+        )
+        .ok()?;
+        let args: Vec<crate::host_type::DeclaredType> = d
+            .args
+            .iter()
+            .map(|a| crate::host_type::DeclaredType::Named(a.clone()))
+            .collect();
+        let mut e = HostAggregate::engine_kernel(
+            d.name.clone(),
+            args,
+            crate::host_type::DeclaredType::Named(
+                crate::host_aggregate::engine_aggregate_result_name(k),
+            ),
+            d.kernel.clone(),
+        );
+        r.resolve_engine_aggregate(&mut e, &d.kernel).ok()?;
+        e.def = Some(Arc::clone(d));
         Some(e)
     }
 
@@ -1365,10 +1430,11 @@ impl Engine {
                     rows.push(vec![
                         Value::Text(d.name.clone()),
                         Value::Text(d.arg_list()),
-                        Value::Text(d.sfunc.clone()),
-                        Value::Text(d.stype.clone()),
+                        text_or_null(&d.sfunc),
+                        text_or_null(&d.stype),
                         text_or_null(&d.finalfunc),
                         d.initcond.clone().map_or(Value::Null, Value::Text),
+                        text_or_null(&d.kernel),
                         Value::Text(d.create_statement()),
                     ]);
                 }

@@ -17,12 +17,20 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 81)
+## Version scope (`format_version` 82)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **82** — **kernel aggregate definitions**
+([../design/builtin-registration.md](../design/builtin-registration.md) §8 item 12 (a)).
+`CREATE AGGREGATE name(args) (KERNEL = 'k')` definitions are stored: an *Aggregate entry*'s `flags`
+byte gains bit 7 (a kernel aggregate), set alone, with `sfunc`, `stype` and `finalfunc` empty and the
+kernel's name (`u16` length ‖ UTF-8, non-empty) after the flags byte as the entry's only other part.
+No other byte changes: a file with no such aggregate is byte-identical to v81 apart from the version
+byte and the meta CRC. The `operator_table` golden gains the kernel aggregate `s5` to pin the form.
 
 `format_version` **81** — **ordered-set aggregate definitions**
 ([../design/builtin-registration.md](../design/builtin-registration.md) §3.4 item 4; step 4).
@@ -2079,7 +2087,7 @@ A link names a symbol, the partner's operand types following from the operator's
 00                             restrict opaque
 ```
 
-### Aggregate entry (group `13`, v77; v78 extras; v81 ordered-set)
+### Aggregate entry (group `13`, v77; v78 extras; v81 ordered-set; v82 kernel)
 
 One entry per aggregate definition (`CREATE AGGREGATE`). The key's name is the aggregate's name, `(`,
 its argument types' spellings joined by `,`, and `)`: `s2(i64)`; an aggregate over `*` has none:
@@ -2090,10 +2098,11 @@ its argument types' spellings joined by `,`, and `)`: `s2(i64)`; an aggregate ov
 | `name` | `u16` length ‖ UTF-8, non-empty (the key's) |
 | `arg_count` | `u16`; 0 for an aggregate over `*` (v78) |
 | per argument: `type` | `u16` length ‖ UTF-8 |
-| `sfunc` | `u16` length ‖ UTF-8, non-empty: the transition function, over `(stype, args…)` — an ordered-set aggregate's over `(stype, aggregated args…)` |
-| `stype` | `u16` length ‖ UTF-8, non-empty: the state type |
-| `finalfunc` | `u16` length ‖ UTF-8: the final function over `(stype)` — an ordered-set aggregate's over `(stype, direct args…)`, with bit 6 over `(stype, args…)` — or empty |
-| `flags` | `u8`: bit 0 has an initial condition; bit 1 has a moving implementation (v78); bit 2 has a moving initial condition (v78, only with bit 1); bit 3 has a combine function (v78); bit 4 an ordered-set aggregate (v81; not with bit 1); bit 5 `HYPOTHETICAL` (v81, only with bit 4); bit 6 `FINALFUNC_EXTRA` (v81); bit 7, bit 2 without bit 1, bit 5 without bit 4, or bits 1 and 4 together, `XX001` |
+| `sfunc` | `u16` length ‖ UTF-8, non-empty: the transition function, over `(stype, args…)` — an ordered-set aggregate's over `(stype, aggregated args…)`; empty for a kernel aggregate (bit 7) |
+| `stype` | `u16` length ‖ UTF-8, non-empty: the state type; empty for a kernel aggregate |
+| `finalfunc` | `u16` length ‖ UTF-8: the final function over `(stype)` — an ordered-set aggregate's over `(stype, direct args…)`, with bit 6 over `(stype, args…)` — or empty; empty for a kernel aggregate |
+| `flags` | `u8`: bit 0 has an initial condition; bit 1 has a moving implementation (v78); bit 2 has a moving initial condition (v78, only with bit 1); bit 3 has a combine function (v78); bit 4 an ordered-set aggregate (v81; not with bit 1); bit 5 `HYPOTHETICAL` (v81, only with bit 4); bit 6 `FINALFUNC_EXTRA` (v81); bit 7 a kernel aggregate (v82: only alone, `flags` = `80`, with `sfunc`, `stype` and `finalfunc` empty); bit 7 with another bit or a non-empty name, bit 2 without bit 1, bit 5 without bit 4, or bits 1 and 4 together, `XX001` |
+| `kernel` | `u16` length ‖ UTF-8, non-empty: the engine aggregate kernel's name (v82) — **only when bit 7 is set**, and then the body's last field (no other part follows) |
 | `initcond` | `u32` length ‖ UTF-8: the `INITCOND` text — **only when bit 0 is set** |
 | `msfunc` | `u16` length ‖ UTF-8, non-empty: the moving transition function over `(mstype, args…)` — **only when bit 1 is set** (with the next three) |
 | `minvfunc` | `u16` length ‖ UTF-8, non-empty: the inverse transition function over `(mstype, args…)` |
@@ -2114,7 +2123,9 @@ its argument types' spellings joined by `,`, and `)`: `s2(i64)`; an aggregate ov
 i64, FINALFUNC = add8, INITCOND = '0', HYPOTHETICAL)`, keyed `s4(i64,i64)`, is `00 02 73 34 | 00 02 |
 00 03 69 36 34 | 00 03 69 36 34 | 00 04 61 64 64 38 | 00 03 69 36 34 | 00 04 61 64 64 38 | 31 | 00 00 00
 01 30 | 00 01`; with `FINALFUNC_EXTRA` and no `HYPOTHETICAL` or `INITCOND` its flags byte would be
-`50` and the body would end `50 | 00 01`.
+`50` and the body would end `50 | 00 01`. The kernel aggregate `CREATE AGGREGATE s5(cents) (KERNEL =
+'int64_sum')` (cents a host type), keyed `s5(cents)`, is `00 02 73 35 | 00 01 | 00 05 63 65 6E 74 73 |
+00 00 | 00 00 | 00 00 | 80 | 00 09 69 6E 74 36 34 5F 73 75 6D`.
 
 ### Cast entry (group `14`, v77)
 
@@ -2135,7 +2146,8 @@ For all three, a reader recomputes the key from the body and rejects a mismatch,
 field, trailing bytes, a body that ends early, or a type spelling that names no type of the file or
 the environment (`XX001`). The functions are **not** checked at load: an entry whose function the
 opening environment lacks (or which no longer meets the definition's rules) loads, is listed by
-introspection, and is absent from SQL. Entries are bound after every *Function entry*, in key order.
+introspection, and is absent from SQL; so does a kernel aggregate whose kernel the reading core does
+not have, or whose arguments no longer meet the kernel's contract. Entries are bound after every *Function entry*, in key order.
 
 ### Type reference (v74)
 

@@ -47,22 +47,74 @@ func newAggregateKernel(k *engineKernelRow) aggregateKernel {
 	return ak
 }
 
+// engineAggregateKernel is the aggregate kernel named name, as the aggregate subject names it (the
+// lookup half of NewEngineKernelAggregate's and CREATE AGGREGATE … (KERNEL = …)'s checks): 42883
+// for an unknown kernel, 0A000 for one not offered to a registration, 22023 for one that is not an
+// aggregate kernel. subject is how messages name the aggregate ("host aggregate f", "aggregate f").
+func engineAggregateKernel(subject, name string) (*engineKernelRow, error) {
+	k, ok := engineKernelNamed(name)
+	if !ok {
+		return nil, newError(UndefinedFunction, fmt.Sprintf("%s: engine kernel %q does not exist", subject, name))
+	}
+	if !k.host {
+		return nil, k.notOffered(subject)
+	}
+	if !k.aggregate {
+		return nil, engineAggregateFail(subject, k, "is not an aggregate kernel")
+	}
+	return k, nil
+}
+
+// engineAggregateFail is a 22023 about aggregate kernel k, as the aggregate subject names it.
+func engineAggregateFail(subject string, k *engineKernelRow, format string, args ...any) error {
+	return newError(InvalidParameterValue, fmt.Sprintf("%s: engine kernel %s ", subject, k.name)+fmt.Sprintf(format, args...))
+}
+
+// engineAggregateSlotMeets reports whether an aggregate's argument or result slot meets a kernel
+// slot: a concrete type the kernel's slot admits, or exactly the pseudo-type its slot names.
+func engineAggregateSlotMeets(sl hostSlot, ks engineKernelSlot) bool {
+	if sl.polymorphic() || ks.polymorphic != "" {
+		return sl.polymorphic() && sl.name() == ks.polymorphic
+	}
+	return sl.concreteScalar() && ks.admits(sl.sig)
+}
+
+// checkEngineAggregateArgs checks an aggregate's argument slots against aggregate kernel k's
+// contract (22023): its arity, then each slot. names spell the slots for messages; a nil slot (a
+// type that is no signature type: a domain, a database type, an array) meets no kernel slot.
+func checkEngineAggregateArgs(subject string, k *engineKernelRow, slots []*hostSlot, names []string) error {
+	if len(slots) != len(k.args) {
+		return engineAggregateFail(subject, k, "takes %d arguments, not %d", len(k.args), len(slots))
+	}
+	for i, sl := range slots {
+		if sl == nil || !engineAggregateSlotMeets(*sl, k.args[i]) {
+			return engineAggregateFail(subject, k, "does not accept %s as argument %d (it takes %s)", names[i], i+1, k.args[i].describe())
+		}
+	}
+	return nil
+}
+
+// engineAggregateResultName is aggregate kernel k's result as a type spelling: the pseudo-type its
+// polymorphic result slot names, or its fixed result type (a CREATE AGGREGATE … (KERNEL = …)
+// definition's result, which no clause declares).
+func engineAggregateResultName(k *engineKernelRow) string {
+	if k.result.polymorphic != "" {
+		return k.result.polymorphic
+	}
+	return k.result.builtins[0]
+}
+
 // resolveEngineAggregate checks host aggregate a, which names an engine aggregate kernel, against the
 // kernel's contract and facts (the registration half of RegisterAggregate for NewEngineKernelAggregate):
 // the entry binds the kernel and takes its facts (builtin-registration.md D2, D3).
 func (b *EnvironmentBuilder) resolveEngineAggregate(a *HostAggregate) (hostAggEntry, error) {
-	k, ok := engineKernelNamed(a.engineKernel)
-	if !ok {
-		return hostAggEntry{}, newError(UndefinedFunction, fmt.Sprintf("host aggregate %s: engine kernel %q does not exist", a.name, a.engineKernel))
-	}
-	if !k.host {
-		return hostAggEntry{}, k.notOffered("host aggregate " + a.name)
+	subject := "host aggregate " + a.name
+	k, err := engineAggregateKernel(subject, a.engineKernel)
+	if err != nil {
+		return hostAggEntry{}, err
 	}
 	fail := func(format string, args ...any) (hostAggEntry, error) {
-		return hostAggEntry{}, newError(InvalidParameterValue, fmt.Sprintf("host aggregate %s: engine kernel %s ", a.name, k.name)+fmt.Sprintf(format, args...))
-	}
-	if !k.aggregate {
-		return fail("is not an aggregate kernel")
+		return hostAggEntry{}, engineAggregateFail(subject, k, format, args...)
 	}
 	switch {
 	case a.hasInitial, a.final != nil, a.moving != nil, a.osFinal != nil, a.laneStep != nil, a.orderedSet, a.hypothetical:
@@ -86,20 +138,17 @@ func (b *EnvironmentBuilder) resolveEngineAggregate(a *HostAggregate) (hostAggEn
 		return fail("takes %d arguments, not %d", len(k.args), len(a.argTypeNames))
 	}
 	// Each slot: a concrete type the kernel's slot admits, or the pseudo-type its slot names.
-	meets := func(sl hostSlot, ks engineKernelSlot) bool {
-		if sl.polymorphic() || ks.polymorphic != "" {
-			return sl.polymorphic() && sl.name() == ks.polymorphic
-		}
-		return sl.concreteScalar() && ks.admits(sl.sig)
-	}
+	slots := make([]*hostSlot, len(a.argTypeNames))
+	names := make([]string, len(a.argTypeNames))
 	for i, n := range a.argTypeNames {
 		sl, err := b.parseHostSlot(n)
 		if err != nil {
 			return hostAggEntry{}, newError(UndefinedObject, "host aggregate "+a.name+": unknown argument type "+n)
 		}
-		if !meets(sl, k.args[i]) {
-			return fail("does not accept %s as argument %d (it takes %s)", sl.name(), i+1, k.args[i].describe())
-		}
+		slots[i], names[i] = &sl, sl.name()
+	}
+	if err := checkEngineAggregateArgs(subject, k, slots, names); err != nil {
+		return hostAggEntry{}, err
 	}
 	rsl, err := b.parseHostSlot(a.resultName)
 	if err != nil {
@@ -110,11 +159,16 @@ func (b *EnvironmentBuilder) resolveEngineAggregate(a *HostAggregate) (hostAggEn
 		// values is not built (a kernel whose result slot names a class: bit_and).
 		return hostAggEntry{}, newError(FeatureNotSupported, fmt.Sprintf("host aggregate %s: engine kernel %s cannot return host type %s", a.name, k.name, rsl.name()))
 	}
-	if !meets(rsl, k.result) {
+	if !engineAggregateSlotMeets(rsl, k.result) {
 		return fail("does not return %s (it returns %s)", rsl.name(), k.result.describe())
 	}
-	// The types: concrete ones, or a polymorphic signature (the result read back from the call's
-	// binding), as a callback aggregate's.
+	return b.engineAggregateEntry(a, k)
+}
+
+// engineAggregateEntry is the registry entry of aggregate a over aggregate kernel k, whose contract a
+// meets: the kernel's facts and accumulator, over a's types — concrete ones, or a polymorphic
+// signature (the result read back from the call's binding), as a callback aggregate's.
+func (b *EnvironmentBuilder) engineAggregateEntry(a *HostAggregate, k *engineKernelRow) (hostAggEntry, error) {
 	gen, _, err := b.resolveAggregateSignature(a)
 	if err != nil {
 		return hostAggEntry{}, err

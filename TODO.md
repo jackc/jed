@@ -47,6 +47,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     `count(*) WITHIN GROUP (ORDER BY a)` is 42883 in jed and 42809 in PG. Then pin them in the corpus.
   - [ ] _follow-on:_ `FROM f()` (an empty argument list) fails to parse (42601), and a scalar
     function in `FROM` (`FROM lower('a')`) is unsupported (42883); PG accepts both.
+- [ ] **Dependency on an overloaded definition is by re-resolution.** `DROP AGGREGATE tsum(i32)`
+  while a view uses `tsum(x)` over an `i32` column succeeds when a `tsum(i64)` remains: the view
+  re-resolves to the other overload with the same plan print and is not counted as a dependent. A
+  dependent must record the exact overload it bound (PG's `pg_depend` names the function OID); the
+  same check applies to functions and operators.
 
 ---
 

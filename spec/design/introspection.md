@@ -633,10 +633,11 @@ jed_aggregates(
   name                 text NOT NULL,  -- the aggregate's name
   arguments            text NOT NULL,  -- its argument types' spellings, comma-separated; an
                                        -- ordered-set aggregate's 'direct ORDER BY aggregated' (v81)
-  transition_function  text NOT NULL,  -- SFUNC
-  state_type           text NOT NULL,  -- STYPE
+  transition_function  text,           -- SFUNC; NULL for a kernel aggregate (v82)
+  state_type           text,           -- STYPE; NULL for a kernel aggregate
   final_function       text,           -- FINALFUNC, or NULL
   initial_condition    text,           -- INITCOND's text, or NULL
+  kernel               text,           -- KERNEL, the engine aggregate kernel, or NULL (v82)
   definition           text NOT NULL   -- a CREATE AGGREGATE statement that recreates it
 )
 ```
@@ -663,9 +664,11 @@ inert). A dump writes the `definition`s after the functions': operators, then ag
 An ordered-set aggregate's `arguments` spell its list as PostgreSQL's `pg_get_function_arguments`
 does — `f64 ORDER BY i64`, `ORDER BY i64` without direct arguments — and its `definition` adds
 `FINALFUNC_EXTRA` after `FINALFUNC` and `HYPOTHETICAL` last (builtin-registration.md §3.4 item 4;
-`FINALFUNC_EXTRA` on a plain aggregate too).
-Corpus: `suites/ddl/create_operator_jed.test`, `create_aggregate_jed.test`, `create_cast_jed.test`
-and `create_aggregate_ordered_set_jed.test`.
+`FINALFUNC_EXTRA` on a plain aggregate too). A kernel aggregate (`CREATE AGGREGATE f(t) (KERNEL =
+'k')`, builtin-registration.md §7 step 6c item 3) has `kernel` set, `transition_function` and
+`state_type` NULL, and the `definition` `CREATE AGGREGATE f(t) (KERNEL = 'k')`.
+Corpus: `suites/ddl/create_operator_jed.test`, `create_aggregate_jed.test`, `create_cast_jed.test`,
+`create_aggregate_ordered_set_jed.test` and `create_aggregate_kernel_jed.test`.
 
 ## 6. The host API carries no introspection convenience
 

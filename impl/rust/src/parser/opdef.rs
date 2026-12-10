@@ -391,6 +391,7 @@ impl Parser {
             num_direct: 0,
             hypothetical: false,
             final_extra: false,
+            kernel: None,
         };
         self.expect(&Token::LParen)?;
         // The old syntax lists attributes where the arguments go: CREATE AGGREGATE name (BASETYPE =
@@ -448,6 +449,10 @@ impl Parser {
                 "mstype" => {
                     expect_attr_value(&name, has)?;
                     ca.mstype = Some(self.parse_def_type_name()?);
+                }
+                "kernel" => {
+                    expect_attr_value(&name, has)?;
+                    ca.kernel = Some(self.parse_def_text_value()?);
                 }
                 "hypothetical" | "finalfunc_extra" => {
                     let v = self.parse_def_bool(&name, has)?;

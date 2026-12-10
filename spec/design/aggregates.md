@@ -119,7 +119,8 @@ reserved** — a one-token lookahead (bare identifier immediately followed by `(
 `*` stands for **no argument**, as in PostgreSQL (`ParseFuncOrColumn`), so `f(*)` is the call `f()`
 and takes only a function whose zero-argument form is an aggregate or a window function: `count(*)`
 (also with `FILTER` and `OVER`), a host or `CREATE AGGREGATE name(*)` aggregate
-([extensibility.md](extensibility.md) §4.2.3), a window function of no arguments (`row_number(*)
+([extensibility.md](extensibility.md) §4.2.3; `CREATE AGGREGATE name(*) (KERNEL = 'star_count')`,
+the `count(*)` accumulator under another name, §4.2.5), a window function of no arguments (`row_number(*)
 OVER (…)`, `rank(*)`, a host one, §4.2.10), and an ordered-set aggregate with no direct argument
 (`mode(*) WITHIN GROUP (…)`). On any other name the zero-argument call decides
 (oracle-verified, [star_argument.test](../conformance/suites/expr/star_argument.test)):

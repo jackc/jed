@@ -5796,7 +5796,9 @@ impl Session {
         }
         for d in snap.aggregates_sorted() {
             let mut types = d.args.clone();
-            types.push(d.stype.clone());
+            if !d.stype.is_empty() {
+                types.push(d.stype.clone());
+            }
             out.push((d.create_statement(), types));
         }
         for d in snap.casts_sorted() {

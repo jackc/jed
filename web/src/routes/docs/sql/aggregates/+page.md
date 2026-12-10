@@ -1,6 +1,6 @@
 <svelte:head>
 	<title>Aggregates — jed</title>
-	<meta name="description" content="CREATE AGGREGATE defines an aggregate from a transition function, a state type, an optional final function and an initial condition, with PostgreSQL's transition semantics, aggregates over *, moving-aggregate functions for sliding window frames, and ordered-set and hypothetical-set aggregates called WITHIN GROUP; DROP AGGREGATE removes it." />
+	<meta name="description" content="CREATE AGGREGATE defines an aggregate from a transition function, a state type, an optional final function and an initial condition, with PostgreSQL's transition semantics, aggregates over *, moving-aggregate functions for sliding window frames, ordered-set and hypothetical-set aggregates called WITHIN GROUP, and KERNEL, which names one of jed's built-in aggregates as the whole aggregate; DROP AGGREGATE removes it." />
 </svelte:head>
 
 # Aggregates
@@ -137,6 +137,43 @@ SELECT g, osa_sum(100) WITHIN GROUP (ORDER BY x DESC) FROM t GROUP BY g;
   never both (`42723`; PostgreSQL allows both), and the moving-aggregate attributes on an ordered-set
   aggregate are `0A000`.
 - `jed_aggregates` spells the arguments `i64 ORDER BY i64`, as PostgreSQL does.
+
+<span id="kernel"></span>
+
+### Kernel aggregates
+
+`KERNEL` (a jed extension) names one of jed's **aggregate kernels** — the accumulator a built-in
+aggregate runs — as the whole aggregate, so a database can reuse a built-in aggregate under another
+name or over an [application type](../../api/host-types/) of the right layout class: `sum` over a
+`money` stored as a 64-bit integer, `count(*)` under another name.
+
+```sql
+CREATE AGGREGATE name ( { * | [argname] type [, …] } ) ( KERNEL = 'kernel' )
+```
+
+```sql
+CREATE AGGREGATE total(i64) (KERNEL = 'int64_sum');
+CREATE AGGREGATE tally(*) (KERNEL = 'star_count');
+CREATE AGGREGATE least_of(anyelement) (KERNEL = 'any_min');
+
+SELECT g, total(x), tally(*), least_of(s) FROM t GROUP BY g;
+```
+
+- The kernel is the aggregate's implementation and its facts: a call runs exactly what the
+  built-in aggregate runs — the same rows, errors and cost, grouped, with `DISTINCT`, `FILTER` and
+  `ORDER BY`, and as a window function. There is no `RETURNS`: the result type is the kernel's
+  (`int64_sum` returns `decimal`, as `sum(i64)` does; `any_min` the argument's type).
+- The arguments must meet the kernel's signature: a type it accepts, or exactly the polymorphic type
+  it names (`anyelement`; `"any"` for `any_count`, `count(x)`'s kernel). Otherwise, or for a kernel
+  that is not an aggregate kernel, it is `22023`; an unknown kernel is `42883`, and one jed does not
+  offer (the ordered-set and JSON object aggregates') `0A000`. A domain, enum, composite or array
+  argument meets no kernel's signature.
+- `KERNEL` is the whole aggregate: any other attribute beside it (`SFUNC`, `STYPE`, `FINALFUNC`,
+  `INITCOND`, the moving ones, `HYPOTHETICAL`) is `42P13`, as is an `ORDER BY` argument list.
+- An application registers the same aggregate with
+  [`engineKernel`](../../api/host-functions/); the two are checked alike, with the same errors.
+- `jed_aggregates` lists the kernel in its `kernel` column, with no transition function or state
+  type.
 
 ## DROP AGGREGATE
 

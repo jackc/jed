@@ -821,6 +821,9 @@ var supportedCapabilities = []string{
 	"host.engine_kernels",
 	// Host aggregates naming engine aggregate kernels (builtin-registration.md §8 item 12 (a)).
 	"host.engine_aggregates",
+	// CREATE AGGREGATE … (KERNEL = 'k'): an engine aggregate kernel as a database aggregate
+	// (builtin-registration.md §8 item 12 (a)).
+	"ddl.create_aggregate_kernel",
 	// Host types naming engine type codecs (builtin-registration.md §3.6 item 1).
 	"host.type_codecs",
 	// Host functions with family, polymorphic and container signatures

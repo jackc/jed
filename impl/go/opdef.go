@@ -113,6 +113,10 @@ type aggDef struct {
 	// FinalExtra is FINALFUNC_EXTRA: FinalFunc also takes the aggregated arguments (every argument
 	// of a plain aggregate), passed as NULLs — (SType, Args…).
 	FinalExtra bool
+	// Kernel names the engine aggregate kernel computing the whole aggregate (CREATE AGGREGATE …
+	// (KERNEL = 'k'), builtin-registration.md §8 item 12 (a)), "" for none. A kernel aggregate has
+	// no other attribute: SFunc and SType are "", and its result is the kernel's.
+	Kernel string
 }
 
 func (d *aggDef) key() string { return funcDefKey(d.Name, d.Args) }
@@ -168,9 +172,12 @@ func (d *aggDef) argList() string {
 // createStatement is a CREATE AGGREGATE statement that recreates the definition (jed_aggregates'
 // definition column, introspection.md §5.8).
 func (d *aggDef) createStatement() string {
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+	if d.Kernel != "" {
+		return "CREATE AGGREGATE " + d.Name + "(" + d.argList() + ") (KERNEL = " + quote(d.Kernel) + ")"
+	}
 	var b strings.Builder
 	b.WriteString("CREATE AGGREGATE " + d.Name + "(" + d.argList() + ") (SFUNC = " + d.SFunc + ", STYPE = " + d.SType)
-	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 	if d.FinalFunc != "" {
 		b.WriteString(", FINALFUNC = " + d.FinalFunc)
 	}
@@ -371,6 +378,17 @@ func (s *snapshot) defTypeOf(text string) (defType, bool) {
 func (s *snapshot) aggTypeOf(text string) (defType, bool) {
 	b, err := s.funcType(text)
 	if err != nil || (b.pseudo && b.poly == slotAny) {
+		return defType{}, false
+	}
+	return defType{sp: text, b: b}, true
+}
+
+// kernelAggTypeOf binds a stored type spelling of a kernel aggregate's argument: a definition type or
+// any pseudo-type, "any" included (an aggregate kernel's slot may name it: any_count). ok=false when
+// it does not resolve.
+func (s *snapshot) kernelAggTypeOf(text string) (defType, bool) {
+	b, err := s.funcType(text)
+	if err != nil {
 		return defType{}, false
 	}
 	return defType{sp: text, b: b}, true
@@ -742,6 +760,9 @@ func aggFunctionCost(fn *hostFuncEntry) int64 {
 // bindAggregate is the registry entry of aggregate d over r's functions; ok=false when its types or
 // functions are not all available.
 func (s *snapshot) bindAggregate(r *hostRegistry, d *aggDef) (hostAggEntry, bool) {
+	if d.Kernel != "" {
+		return s.bindKernelAggregate(r, d)
+	}
 	args, ok := s.aggTypesOf(d.Args)
 	if !ok {
 		return hostAggEntry{}, false
@@ -766,6 +787,29 @@ func (s *snapshot) bindAggregate(r *hostRegistry, d *aggDef) (hostAggEntry, bool
 		}
 	}
 	e.combine = d.CombineFunc
+	return e, true
+}
+
+// bindKernelAggregate binds aggregate d, which names an engine aggregate kernel, as the
+// registration NewEngineKernelAggregate(d.Name, d.Args, the kernel's result, d.Kernel) binds: the
+// kernel's accumulator and facts. ok=false when an argument type no longer resolves to one the
+// kernel's contract admits (a host type the environment lacks), or the kernel is gone.
+func (s *snapshot) bindKernelAggregate(r *hostRegistry, d *aggDef) (hostAggEntry, bool) {
+	for _, a := range d.Args {
+		if _, ok := s.kernelAggTypeOf(a); !ok {
+			return hostAggEntry{}, false
+		}
+	}
+	k, err := engineAggregateKernel("aggregate "+d.Name, d.Kernel)
+	if err != nil {
+		return hostAggEntry{}, false
+	}
+	b := &EnvironmentBuilder{types: r.types}
+	e, err := b.resolveEngineAggregate(NewEngineKernelAggregate(d.Name, d.Args, engineAggregateResultName(k), d.Kernel))
+	if err != nil {
+		return hostAggEntry{}, false
+	}
+	e.def = d
 	return e, true
 }
 

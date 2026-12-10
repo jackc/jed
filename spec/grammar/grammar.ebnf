@@ -520,7 +520,10 @@ alter_function  ::= "ALTER" "FUNCTION" func_ref "RENAME" "TO" identifier
  * and CREATE OPERATOR CLASS / FAMILY are 0A000. An aggregate's argument list "(*)" declares or names
  * an aggregate over no arguments; "ORDER BY" in it declares or names an ordered-set aggregate, its
  * direct arguments before and its aggregated ones after (builtin-registration.md §3.4 item 4; an
- * empty aggregated part is 42601). FINALFUNC_EXTRA and HYPOTHETICAL are attributes without a value. */
+ * empty aggregated part is 42601). FINALFUNC_EXTRA and HYPOTHETICAL are attributes without a value.
+ * KERNEL = 'k' (a jed extension, builtin-registration.md §8 item 12 (a)) names an engine aggregate
+ * kernel as the whole aggregate; any other attribute beside it, or an ORDER BY argument list, is
+ * 42P13. */
 create_operator  ::= "CREATE" "OPERATOR" operator_symbol "(" def_attribute ("," def_attribute)* ")"
 def_attribute    ::= identifier ("=" def_value)?
 def_value        ::= type_name ("[" "]")? | operator_symbol

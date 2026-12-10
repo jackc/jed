@@ -997,6 +997,17 @@ function hasMoving(spec: HostAggregateSpec): boolean {
   );
 }
 
+// resolveKernelAggregate resolves host aggregate spec, which names an engine aggregate kernel, as
+// registerAggregate does (a CREATE AGGREGATE … (KERNEL = …) definition binds through it).
+export function resolveKernelAggregate(
+  types: readonly HostTypeEntry[],
+  spec: HostAggregateSpec,
+): HostAggEntry {
+  return resolveEngineAggregate(types, spec, (state) =>
+    resolveAggregateSignature(types, spec, state),
+  );
+}
+
 // resolveHostAggregate validates a host aggregate and resolves its type names (the registration half
 // of newHostAggregate, before the name checks).
 function resolveHostAggregate(

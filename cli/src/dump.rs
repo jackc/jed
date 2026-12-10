@@ -931,7 +931,8 @@ mod tests {
         assert_eq!(dump_to_string(&mut replayed), first);
     }
 
-    /// Operator, aggregate and cast definitions (builtin-registration.md D12b) follow the functions,
+    /// Operator, aggregate (a kernel aggregate's too) and cast definitions (builtin-registration.md
+    /// D12b, §7 step 6c item 3) follow the functions,
     /// in that order, ahead of the tables that use them; the dump replays to itself.
     #[test]
     fn operator_aggregate_cast_definitions_round_trip() {
@@ -952,6 +953,7 @@ mod tests {
             "CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR = ###)",
             "CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64)",
             "CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10')",
+            "CREATE AGGREGATE tally(*) (KERNEL = 'star_count')",
             "CREATE CAST (hex8 AS text) WITH FUNCTION hex_name(hex8)",
             "CREATE TABLE t (id i64 PRIMARY KEY, n i64 DEFAULT 1 ### 2)",
             "INSERT INTO t (id) VALUES (1)",
@@ -968,6 +970,7 @@ mod tests {
              CREATE OPERATOR !! (FUNCTION = neg8, RIGHTARG = i64);\n\
              CREATE OPERATOR ### (FUNCTION = add8, LEFTARG = i64, RIGHTARG = i64, COMMUTATOR = ###);\n\
              CREATE AGGREGATE s2(i64) (SFUNC = add8, STYPE = i64, FINALFUNC = neg8, INITCOND = '10');\n\
+             CREATE AGGREGATE tally(*) (KERNEL = 'star_count');\n\
              CREATE CAST (hex8 AS text) WITH FUNCTION hex_name(hex8);\n\
              CREATE TABLE t (\n  id i64,\n  n i64 DEFAULT 1 ### 2,\n  PRIMARY KEY (id)\n);\n\
              INSERT INTO t VALUES (1, 3);\n\

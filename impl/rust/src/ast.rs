@@ -711,6 +711,9 @@ pub struct CreateAggregate {
     pub num_direct: usize,
     pub hypothetical: bool,
     pub final_extra: bool,
+    /// `KERNEL = 'name'`, jed's spelling of an aggregate an engine aggregate kernel computes whole
+    /// (builtin-registration.md §8 item 12 (a)); `None` when absent.
+    pub kernel: Option<String>,
 }
 
 /// `DROP AGGREGATE [IF EXISTS] name ( type, … ) [, …] [CASCADE | RESTRICT]`.
