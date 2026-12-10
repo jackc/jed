@@ -10355,7 +10355,7 @@ pub const CAST_ROWS: &[CastRowDesc] = &[
     CastRowDesc { from: "time", to: "interval", context: "explicit" },
 ];
 
-/// One row of the argument-coercion cost table (spec/types/compare.toml, arg-coercion.md §3): an
+/// One row of the argument-coercion cost table (arg-coercion.md §3): an
 /// argument from `from` (a scalar id, or "integer_literal" / "decimal_literal") may stand in a slot
 /// of scalar type `to` at `cost`.
 pub struct ArgCoercionDesc {
@@ -10364,19 +10364,21 @@ pub struct ArgCoercionDesc {
     pub cost: u32,
 }
 
-/// Every argument coercion, in compare.toml order. A pair absent from this table never coerces.
+/// Every argument coercion: casts.toml's implicit casts, then compare.toml's literal rows.
+/// A pair absent from this table never coerces.
 #[rustfmt::skip]
 pub const ARG_COERCIONS: &[ArgCoercionDesc] = &[
     ArgCoercionDesc { from: "i16", to: "i32", cost: 1 },
-    ArgCoercionDesc { from: "i32", to: "i64", cost: 1 },
     ArgCoercionDesc { from: "i16", to: "i64", cost: 2 },
-    ArgCoercionDesc { from: "f32", to: "f64", cost: 1 },
-    ArgCoercionDesc { from: "bpchar", to: "text", cost: 3 },
-    ArgCoercionDesc { from: "integer_literal", to: "i32", cost: 1 },
-    ArgCoercionDesc { from: "integer_literal", to: "i16", cost: 2 },
+    ArgCoercionDesc { from: "i32", to: "i64", cost: 1 },
     ArgCoercionDesc { from: "i16", to: "decimal", cost: 3 },
     ArgCoercionDesc { from: "i32", to: "decimal", cost: 3 },
     ArgCoercionDesc { from: "i64", to: "decimal", cost: 3 },
+    ArgCoercionDesc { from: "f32", to: "f64", cost: 1 },
+    ArgCoercionDesc { from: "bpchar", to: "text", cost: 3 },
+    ArgCoercionDesc { from: "text", to: "bpchar", cost: 3 },
+    ArgCoercionDesc { from: "integer_literal", to: "i32", cost: 1 },
+    ArgCoercionDesc { from: "integer_literal", to: "i16", cost: 2 },
     ArgCoercionDesc { from: "integer_literal", to: "f64", cost: 4 },
     ArgCoercionDesc { from: "integer_literal", to: "f32", cost: 5 },
     ArgCoercionDesc { from: "decimal_literal", to: "f64", cost: 4 },

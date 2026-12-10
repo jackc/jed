@@ -10352,28 +10352,29 @@ var castRows = []castRowDesc{
 	{From: "time", To: "interval", Context: CastExplicit},
 }
 
-// argCoercionDesc is one row of the argument-coercion cost table (spec/types/compare.toml,
-// arg-coercion.md §3): an argument from From (a scalar id, or "integer_literal" /
-// "decimal_literal") may stand in a slot of scalar type To at Cost.
+// argCoercionDesc is one row of the argument-coercion cost table (arg-coercion.md §3): an
+// argument from From (a scalar id, or "integer_literal" / "decimal_literal") may stand in a slot
+// of scalar type To at Cost.
 type argCoercionDesc struct {
 	From string
 	To   string
 	Cost int
 }
 
-// argCoercions lists every argument coercion, in compare.toml order. A pair absent from it never
-// coerces.
+// argCoercions lists every argument coercion: casts.toml's implicit casts, then compare.toml's
+// literal rows. A pair absent from it never coerces.
 var argCoercions = []argCoercionDesc{
 	{From: "i16", To: "i32", Cost: 1},
-	{From: "i32", To: "i64", Cost: 1},
 	{From: "i16", To: "i64", Cost: 2},
-	{From: "f32", To: "f64", Cost: 1},
-	{From: "bpchar", To: "text", Cost: 3},
-	{From: "integer_literal", To: "i32", Cost: 1},
-	{From: "integer_literal", To: "i16", Cost: 2},
+	{From: "i32", To: "i64", Cost: 1},
 	{From: "i16", To: "decimal", Cost: 3},
 	{From: "i32", To: "decimal", Cost: 3},
 	{From: "i64", To: "decimal", Cost: 3},
+	{From: "f32", To: "f64", Cost: 1},
+	{From: "bpchar", To: "text", Cost: 3},
+	{From: "text", To: "bpchar", Cost: 3},
+	{From: "integer_literal", To: "i32", Cost: 1},
+	{From: "integer_literal", To: "i16", Cost: 2},
 	{From: "integer_literal", To: "f64", Cost: 4},
 	{From: "integer_literal", To: "f32", Cost: 5},
 	{From: "decimal_literal", To: "f64", Cost: 4},

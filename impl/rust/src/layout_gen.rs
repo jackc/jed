@@ -333,7 +333,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         order: 0,
         key: 0,
         category: b'D',
-        preferred: true,
+        preferred: false,
     },
     ScalarLayoutRow {
         id: "interval",
@@ -363,7 +363,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         order: 0,
         key: 0,
         category: b'N',
-        preferred: true,
+        preferred: false,
     },
     ScalarLayoutRow {
         id: "date",

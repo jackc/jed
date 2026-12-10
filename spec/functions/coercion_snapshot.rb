@@ -10,8 +10,8 @@
 #   ruby spec/functions/coercion_snapshot.rb --write    # rewrite the snapshot
 #
 # This is an independent reference implementation of arg-coercion.md §4 over the built-in catalog
-# (host functions are per-environment, so they are not part of it), reading the same compare.toml
-# cost table the cores' codegen reads. It covers the kind = "function" rows the generic path resolves:
+# (host functions are per-environment, so they are not part of it), reading the same cost table
+# the cores' codegen reads (arg_coercions.rb: casts.toml's implicit casts, compare.toml's literals). It covers the kind = "function" rows the generic path resolves:
 # not the VARIADIC rows, the named-argument rows (make_interval and friends, functions.md §11), or the
 # range constructors (range-functions.md), which have resolvers of their own. For each name and arity, every argument
 # position that some row types numerically ranges over the numeric sources below; a position no row
@@ -23,6 +23,7 @@
 require "bundler/setup"
 require "toml-rb"
 require "set"
+require_relative "arg_coercions"
 
 SPEC_DIR = File.expand_path("..", __dir__)
 SNAPSHOT = File.join(__dir__, "coercion_snapshot.toml")
@@ -42,7 +43,6 @@ end
 def load_data
   catalog = TomlRB.load_file(File.join(SPEC_DIR, "functions", "catalog.toml"))
   scalars = TomlRB.load_file(File.join(SPEC_DIR, "types", "scalars.toml"))
-  compare = TomlRB.load_file(File.join(SPEC_DIR, "types", "compare.toml"))
   ranges = TomlRB.load_file(File.join(SPEC_DIR, "types", "ranges.toml"))
   family_of = (scalars["type"] || []).to_h { |t| [t["id"], t["family"]] }
   range_ids = (ranges["range"] || []).to_set { |r| r["id"] }
@@ -50,7 +50,7 @@ def load_data
     o["kind"] == "function" && !o["variadic"] && !o["arg_names"] && !range_ids.include?(o["result"]) &&
       o["arg_families"].all? { |f| family_of.value?(f) || f == "any" }
   end
-  [rows, family_of, compare["arg_coercion"] || []]
+  [rows, family_of, ArgCoercions.rows(SPEC_DIR)]
 end
 
 # The cheapest coercion of `src` into a type `accept` admits (arg-coercion.md §3), or nil: a literal

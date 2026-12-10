@@ -14,6 +14,7 @@
 
 require "bundler/setup"
 require "toml-rb"
+require_relative "../spec/functions/arg_coercions"
 
 REPO = File.expand_path("..", __dir__)
 CATALOG = File.join(REPO, "spec", "functions", "catalog.toml")
@@ -117,11 +118,13 @@ end
 
 GO_CAST_CONTEXTS = { "implicit" => "CastImplicit", "assignment" => "CastAssignment", "explicit" => "CastExplicit" }.freeze
 
-# The [[arg_coercion]] cost table of spec/types/compare.toml (arg-coercion.md §3): each row is
-# [from, to, cost], in file order. spec/functions/verify.rb checks the rows; this only emits them.
+# The argument-coercion cost table (arg-coercion.md §3, builtin-registration.md D9): casts.toml's
+# implicit casts at their coercion_cost (the value rows, in casts.toml order), then compare.toml's
+# literal [[arg_coercion]] rows, each [from, to, cost]. spec/functions/verify.rb checks the rows;
+# this only emits them.
 def arg_coercions
-  rows = TomlRB.load_file(COMPARE_SRC)["arg_coercion"] || []
-  fail!("#{COMPARE_SRC}: no [[arg_coercion]] rows") if rows.empty?
+  rows = ArgCoercions.rows(File.join(REPO, "spec"))
+  fail!("no argument-coercion rows") if rows.empty?
   rows.map { |r| [r["from"], r["to"], r["cost"]] }
 end
 
@@ -407,7 +410,7 @@ def rust_file(ops, aggs, srfs, wins)
     #{cast_rows.map { |f, t, m| "    CastRowDesc { from: #{rust_str(f)}, to: #{rust_str(t)}, context: #{rust_str(m)} }," }.join("\n")}
     ];
 
-    /// One row of the argument-coercion cost table (spec/types/compare.toml, arg-coercion.md §3): an
+    /// One row of the argument-coercion cost table (arg-coercion.md §3): an
     /// argument from `from` (a scalar id, or "integer_literal" / "decimal_literal") may stand in a slot
     /// of scalar type `to` at `cost`.
     pub struct ArgCoercionDesc {
@@ -416,7 +419,8 @@ def rust_file(ops, aggs, srfs, wins)
         pub cost: u32,
     }
 
-    /// Every argument coercion, in compare.toml order. A pair absent from this table never coerces.
+    /// Every argument coercion: casts.toml's implicit casts, then compare.toml's literal rows.
+    /// A pair absent from this table never coerces.
     #[rustfmt::skip]
     pub const ARG_COERCIONS: &[ArgCoercionDesc] = &[
     #{arg_coercions.map { |f, t, c| "    ArgCoercionDesc { from: #{rust_str(f)}, to: #{rust_str(t)}, cost: #{c} }," }.join("\n")}
@@ -711,17 +715,17 @@ def go_file(ops, aggs, srfs, wins)
     #{cast_rows.map { |f, t, m| "\t{From: #{go_str(f)}, To: #{go_str(t)}, Context: #{GO_CAST_CONTEXTS.fetch(m)}}," }.join("\n")}
     }
 
-    // argCoercionDesc is one row of the argument-coercion cost table (spec/types/compare.toml,
-    // arg-coercion.md §3): an argument from From (a scalar id, or "integer_literal" /
-    // "decimal_literal") may stand in a slot of scalar type To at Cost.
+    // argCoercionDesc is one row of the argument-coercion cost table (arg-coercion.md §3): an
+    // argument from From (a scalar id, or "integer_literal" / "decimal_literal") may stand in a slot
+    // of scalar type To at Cost.
     type argCoercionDesc struct {
     \tFrom string
     \tTo   string
     \tCost int
     }
 
-    // argCoercions lists every argument coercion, in compare.toml order. A pair absent from it never
-    // coerces.
+    // argCoercions lists every argument coercion: casts.toml's implicit casts, then compare.toml's
+    // literal rows. A pair absent from it never coerces.
     var argCoercions = []argCoercionDesc{
     #{arg_coercions.map { |f, t, c| "\t{From: #{go_str(f)}, To: #{go_str(t)}, Cost: #{c}}," }.join("\n")}
     }
@@ -1005,7 +1009,7 @@ def ts_file(ops, aggs, srfs, wins)
     #{cast_rows.map { |f, t, m| "  { from: #{ts_str(f)}, to: #{ts_str(t)}, context: #{ts_str(m)} }," }.join("\n")}
     ];
 
-    // One row of the argument-coercion cost table (spec/types/compare.toml, arg-coercion.md §3): an
+    // One row of the argument-coercion cost table (arg-coercion.md §3): an
     // argument from `from` (a scalar id, or "integer_literal" / "decimal_literal") may stand in a slot
     // of scalar type `to` at `cost`.
     export interface ArgCoercionDesc {
@@ -1014,7 +1018,8 @@ def ts_file(ops, aggs, srfs, wins)
       cost: number;
     }
 
-    // Every argument coercion, in compare.toml order. A pair absent from this table never coerces.
+    // Every argument coercion: casts.toml's implicit casts, then compare.toml's literal rows.
+    // A pair absent from this table never coerces.
     export const ARG_COERCIONS: readonly ArgCoercionDesc[] = [
     #{arg_coercions.map { |f, t, c| "  { from: #{ts_str(f)}, to: #{ts_str(t)}, cost: #{c} }," }.join("\n")}
     ];

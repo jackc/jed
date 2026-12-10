@@ -59,13 +59,14 @@
 #      (kind = "function"); absent ⇒ true. traps = false requires errors = [], volatility =
 #      "immutable", and a boolean preserves_equality (which is otherwise absent). NAME-level: every
 #      overload sharing a name agrees on both (the planner looks them up by name).
-#  18. The [[arg_coercion]] cost table in ../types/compare.toml (../design/arg-coercion.md §3):
-#      `from` is a scalar id or a literal source (integer_literal | decimal_literal), `to` a scalar
-#      id, `cost` a positive integer, each (from, to) once. A value row (scalar `from`) is backed by a
-#      mode = "implicit" [[cast]] in casts.toml and never enters the float family from outside it
-#      (only a literal does — the float island). The bands hold: every row staying in its source's
-#      family is cheaper than every row leaving it, and every row entering the float family from
-#      outside costs more than every other row.
+#  18. The argument-coercion cost table (../design/arg-coercion.md §3; arg_coercions.rb): its value
+#      rows are casts.toml's implicit casts, each of which declares a positive integer
+#      `coercion_cost` (no other cast does); its literal rows are compare.toml's [[arg_coercion]]
+#      rows, whose `from` is a literal source (integer_literal | decimal_literal) and whose `to` is a
+#      role type (23). Each (from, to) once, costs positive; a value row never enters the float
+#      family from outside it (only a literal does — the float island). The bands hold: every row
+#      staying in its source's family is cheaper than every row leaving it, and every row entering
+#      the float family from outside costs more than every other row.
 #  19. OPTIONAL commutator (builtin-registration.md §3.3 item 6): a symbol, only on a binary
 #      operator with a symbol. A row with arg_families [L, R] has a commutator row: one with that
 #      symbol and arg_families [R, L]. SYMBOL-level: overloads sharing a symbol agree.
@@ -81,6 +82,18 @@
 #      whose arg_families admit its types, whose facts equal the kernel's (volatility, traps,
 #      preserves_equality, strict ⇔ null = "propagates", errors, cost), and whose argument types and
 #      result type meet the kernel's contract.
+#  23. scalars.toml's `role` (builtin-registration.md D6): a boolean on every type; boolean, text
+#      and each literal source's default type (i64, decimal) are role types.
+#  24. compare.toml's [[promotion]] and [[comparable]] rows are derived (D8, D9): over every ordered
+#      pair of built-in types, the comparison type the rows give equals the one D9's operator rule
+#      gives from casts.toml's implicit casts, their coercion costs and the preferred flags; the
+#      promotion rows are exactly the comparable families, max-rank for a tower of one-way implicit
+#      casts; and PostgreSQL's select_common_type over the same data unifies exactly the comparable
+#      pairs, to the same type when one cast direction is implicit.
+#  25. D9's unknown-argument rule (PostgreSQL's category and preferred-type narrowing) selects what
+#      the family rule it replaced selected, over every tie set the built-in coercion pass can meet
+#      (each function name and arity, unknown-position set and assignment of typed sources), except
+#      the shapes listed in UNKNOWN_RULE_EXCEPTIONS (none).
 #
 # Exit 0 = catalog is internally coherent and cross-references resolve; nonzero =
 # the offending problem.
@@ -88,6 +101,7 @@
 require "bundler/setup"
 require "toml-rb"
 require "set"
+require_relative "arg_coercions"
 
 FUNC_DIR = __dir__
 SPEC_DIR = File.expand_path("..", FUNC_DIR)
@@ -515,7 +529,12 @@ def main
   # (22) the engine-kernel catalog and its cross-check against the built-in rows
   kernels = check_kernels(operators, scalars, error_codes)
 
-  puts "OK: #{operators.length} operators, #{aggregates.length} aggregates, #{set_returning.length} set-returning, #{windows.length} window, #{coercions.length} argument coercions, #{kernels.length} engine kernels — catalog coherent"
+  # (23)–(25) the role types and D9's one algorithm against the tables it derives from
+  check_roles(compare, scalars)
+  pairs = check_derived_comparison(compare, scalars, casts)
+  sets = check_unknown_rule(operators, scalars, coercions)
+
+  puts "OK: #{operators.length} operators, #{aggregates.length} aggregates, #{set_returning.length} set-returning, #{windows.length} window, #{coercions.length} argument coercions, #{kernels.length} engine kernels, #{pairs} type pairs and #{sets} unknown-argument candidate sets cross-checked — catalog coherent"
 end
 
 # The literal sources of the [[arg_coercion]] table and the family each belongs to (its default
@@ -560,22 +579,35 @@ def check_operator_facts(operators)
 end
 
 def check_arg_coercion(compare, scalars, casts)
-  rows = compare["arg_coercion"] || []
-  fail!("compare.toml: no [[arg_coercion]] rows") if rows.empty?
   family_of = (scalars["type"] || []).to_h { |t| [t["id"], t["family"]] }
-  implicit = (casts["cast"] || []).select { |c| c["mode"] == "implicit" }.map { |c| [c["from"], c["to"]] }.to_set
+  role = (scalars["type"] || []).to_h { |t| [t["id"], t["role"]] }
+  # The value rows: every implicit cast declares its coercion cost, and no other cast does.
+  (casts["cast"] || []).each do |c|
+    id = "casts.toml cast #{c['from']} -> #{c['to']}"
+    if c["mode"] == "implicit"
+      fail!("#{id}: an implicit cast needs a positive integer coercion_cost") unless c["coercion_cost"].is_a?(Integer) && c["coercion_cost"].positive?
+    elsif c.key?("coercion_cost")
+      fail!("#{id}: coercion_cost is valid only on an implicit cast")
+    end
+  end
+  literal = ArgCoercions.literal_rows(compare)
+  fail!("compare.toml: no [[arg_coercion]] rows") if literal.empty?
+  literal.each do |r|
+    id = "arg_coercion #{r['from']} -> #{r['to']}"
+    fail!("#{id}: needs exactly from/to/cost") unless r.keys.sort == %w[cost from to]
+    fail!("#{id}: from must be a literal source (#{LITERAL_SOURCES.keys.join(', ')}); a value row is an implicit cast in casts.toml") unless LITERAL_SOURCES.key?(r["from"])
+    fail!("#{id}: to is not a scalar id") unless family_of.key?(r["to"])
+    fail!("#{id}: a literal adapts only to a role type (builtin-registration.md D6)") unless role[r["to"]]
+  end
+  rows = ArgCoercions.value_rows(casts) + literal
   seen = Set.new
   rows.each do |r|
     id = "arg_coercion #{r['from']} -> #{r['to']}"
-    fail!("#{id}: needs exactly from/to/cost") unless r.keys.sort == %w[cost from to]
-    fail!("#{id}: from is not a scalar id or literal source") unless family_of.key?(r["from"]) || LITERAL_SOURCES.key?(r["from"])
-    fail!("#{id}: to is not a scalar id") unless family_of.key?(r["to"])
     fail!("#{id}: cost must be a positive integer") unless r["cost"].is_a?(Integer) && r["cost"].positive?
     fail!("#{id}: duplicate") unless seen.add?([r["from"], r["to"]])
     fail!("#{id}: a row into its own type") if r["from"] == r["to"]
     next if LITERAL_SOURCES.key?(r["from"])
 
-    fail!("#{id}: no mode = \"implicit\" cast in casts.toml backs it") unless implicit.include?([r["from"], r["to"]])
     if family_of[r["to"]] == "float" && family_of[r["from"]] != "float"
       fail!("#{id}: only a literal enters the float family (float.md §6)")
     end
@@ -590,6 +622,225 @@ def check_arg_coercion(compare, scalars, casts)
     fail!("arg_coercion: a row entering the float family must cost more than every other row")
   end
   rows
+end
+
+# (23) the role types (builtin-registration.md D6): `role` is a boolean on every type; the types the
+# engine's own rules name are roles — boolean (conditions), text (a string literal), and each default
+# type of a literal source (i64, decimal); the literal rows' targets are checked by (18).
+def check_roles(_compare, scalars)
+  types = scalars["type"] || []
+  types.each do |t|
+    fail!("scalars.toml #{t['id']}: role must be a boolean") unless [true, false].include?(t["role"])
+  end
+  role = types.to_h { |t| [t["id"], t["role"]] }
+  (%w[boolean text] + ArgCoercions::LITERAL_SOURCES.values).each do |id|
+    fail!("scalars.toml #{id}: the engine's own rules name it, so it must be a role type (D6)") unless role[id]
+  end
+end
+
+# The category and preferred flag of a scalar type (scalars.toml).
+def type_pair(t) = [t["category"], t["preferred"]]
+
+# (24) compare.toml's [[promotion]] and [[comparable]] rows are DERIVED (builtin-registration.md D8,
+# D9): for every ordered pair of built-in types, the comparison type the tables give must equal the
+# one D9's operator rule gives over casts.toml's implicit casts (the cheaper conversion's target, a
+# cost tie going to the preferred type), and PostgreSQL's select_common_type over the same data must
+# agree on which pairs unify. Returns the number of pairs checked.
+def check_derived_comparison(compare, scalars, casts)
+  types = (scalars["type"] || [])
+  by_id = types.to_h { |t| [t["id"], t] }
+  by_family = types.group_by { |t| t["family"] }
+  comparable = ->(t) { t["equality"] != "none" }
+  cost = (casts["cast"] || []).select { |c| c["mode"] == "implicit" }.to_h { |c| [[c["from"], c["to"]], c["coercion_cost"]] }
+  implicit = ->(a, b) { cost.key?([a, b]) }
+
+  # [[promotion]]: one row per comparable family; max-rank for a tower, else none.
+  derived_promotion = {}
+  by_family.each do |fam, members|
+    next unless members.all?(&comparable)
+
+    if members.length == 1
+      derived_promotion[fam] = "none"
+      next
+    end
+    fail!("family #{fam}: several members need a rank to form a tower") unless members.all? { |t| t["rank"].is_a?(Integer) }
+    tower = members.sort_by { |t| t["rank"] }.combination(2).all? do |lo, hi|
+      implicit.(lo["id"], hi["id"]) && !implicit.(hi["id"], lo["id"])
+    end
+    fail!("family #{fam}: its members are not a tower of one-way implicit casts") unless tower
+    derived_promotion[fam] = "max-rank"
+  end
+  rows_promotion = (compare["promotion"] || []).to_h { |p| [p["family"], p["strategy"]] }
+  unless rows_promotion == derived_promotion
+    fail!("compare.toml [[promotion]] differs from the derivation: rows #{rows_promotion.sort.inspect}, derived #{derived_promotion.sort.inspect}")
+  end
+
+  via = (compare["comparable"] || []).to_h { |c| [[c["left_family"], c["right_family"]], c["via"]] }
+  # The comparison type the rows give for types a and b, or nil when they do not compare.
+  from_rows = lambda do |a, b|
+    v = via[[a["family"], b["family"]]]
+    case v
+    when nil then nil
+    when "none" then a["id"] == b["id"] ? a["id"] : (fail!("compare.toml: via none over two types #{a['id']}, #{b['id']}"))
+    when "promote" then [a, b].max_by { |t| t["rank"] }["id"]
+    when /\Apromote-to-(.+)\z/ then [a, b].find { |t| t["family"] == Regexp.last_match(1) }&.fetch("id")
+    else fail!("compare.toml: unknown via #{v.inspect}")
+    end
+  end
+  # The comparison type D9's operator rule gives: = (T, T) for each operand type T the other reaches
+  # by an implicit cast, the cheapest wins, a tie goes to the preferred type; nil when none.
+  derived = lambda do |a, b|
+    return nil unless comparable.(a) && comparable.(b)
+    return a["id"] if a["id"] == b["id"]
+
+    opts = []
+    opts << [cost[[a["id"], b["id"]]], b] if implicit.(a["id"], b["id"])
+    opts << [cost[[b["id"], a["id"]]], a] if implicit.(b["id"], a["id"])
+    return nil if opts.empty?
+
+    min = opts.map(&:first).min
+    best = opts.select { |c, _| c == min }.map(&:last)
+    best = best.select { |t| t["preferred"] } if best.length > 1 && best.any? { |t| t["preferred"] }
+    fail!("comparison #{a['id']} × #{b['id']}: the implicit casts tie and neither type is preferred") if best.length > 1
+    best.first["id"]
+  end
+  # PostgreSQL's select_common_type over the pair (a first): nil when it fails.
+  common = lambda do |a, b|
+    return a["id"] if a["id"] == b["id"]
+    return nil unless a["category"] == b["category"]
+
+    cand = !a["preferred"] && implicit.(a["id"], b["id"]) && !implicit.(b["id"], a["id"]) ? b : a
+    other = cand.equal?(a) ? b : a
+    implicit.(other["id"], cand["id"]) ? cand["id"] : nil
+  end
+  n = 0
+  types.each do |a|
+    types.each do |b|
+      n += 1
+      want = from_rows.(a, b)
+      got = derived.(a, b)
+      fail!("comparison #{a['id']} × #{b['id']}: compare.toml gives #{want.inspect}, the derivation #{got.inspect}") unless want == got
+      cm = common.(a, b)
+      next if a["id"] == b["id"] && !comparable.(a)
+
+      fail!("common type #{a['id']}, #{b['id']}: select_common_type gives #{cm.inspect} where the pair #{got ? 'compares' : 'does not'}") unless cm.nil? == got.nil?
+      one_way = implicit.(a["id"], b["id"]) != implicit.(b["id"], a["id"])
+      fail!("common type #{a['id']}, #{b['id']}: select_common_type gives #{cm}, comparison #{got}") if one_way && cm != got
+    end
+  end
+  n
+end
+
+# The (category, preferred) pair of a catalog slot family (resolve_func.go familyCategory): a
+# polymorphic family is PostgreSQL's pseudo-type category P; "numeric" is f64's; a scalar family is
+# its default member's (the highest-rank one, i64 and f64; a one-type family its type).
+def family_pair(fam, by_family, by_id)
+  return ["P", false] if fam.start_with?("any")
+  return type_pair(by_id.fetch("f64")) if fam == "numeric"
+
+  members = by_family.fetch(fam)
+  type_pair(members.max_by { |t| t["rank"] || 0 })
+end
+
+# The unknown-argument rule as it stood before D9 (functions.md §9.1 step 3, the family rule): text
+# if any candidate takes text at an unknown position, else the family every candidate agrees on.
+def old_family_rule(cands, unknown)
+  picked = {}
+  unknown.each do |i|
+    fams = cands.map { |c| c[i] }
+    if fams.include?("text")
+      picked[i] = "text"
+    elsif fams.uniq.length == 1
+      picked[i] = fams.first
+    else
+      return nil
+    end
+  end
+  kept = cands.each_index.select { |k| picked.all? { |i, f| cands[k][i] == f } }
+  kept.length == 1 ? kept.first : nil
+end
+
+# D9's rule (PostgreSQL's func_select_candidate unknown-position step, host-types.md §6.2): at each
+# unknown position the category is S if any candidate offers it, else the one category all share;
+# drop the other categories, then the non-preferred when some slot is preferred.
+def category_rule(pairs, unknown)
+  chosen = {}
+  unknown.each do |i|
+    cats = pairs.map { |c| c[i][0] }
+    cat = cats.include?("S") ? "S" : (cats.uniq.length == 1 ? cats.first : nil)
+    return nil unless cat
+
+    chosen[i] = [cat, pairs.any? { |c| c[i][0] == cat && c[i][1] }]
+  end
+  kept = pairs.each_index.select do |k|
+    chosen.all? { |i, (cat, pref)| pairs[k][i][0] == cat && (!pref || pairs[k][i][1]) }
+  end
+  kept.length == 1 ? kept.first : nil
+end
+
+# (25) D9's unknown-argument rule against the family rule it replaces, over every candidate set the
+# built-in resolution can meet: for each scalar function name and arity with several rows, each
+# non-empty set of unknown positions and each assignment of typed sources (every scalar type and the
+# literal sources) to the others, the rows the coercion pass keeps at the minimum score. A set on
+# which the two rules disagree fails unless listed in UNKNOWN_RULE_EXCEPTIONS (none: no overload set
+# has a bpchar slot without a text one at an unknown position, the one shape where they can differ,
+# builtin-registration.md D9). Returns the number of distinct candidate sets checked.
+UNKNOWN_RULE_EXCEPTIONS = [].freeze
+
+def check_unknown_rule(operators, scalars, coercions)
+  types = scalars["type"] || []
+  by_id = types.to_h { |t| [t["id"], t] }
+  by_family = types.group_by { |t| t["family"] }
+  family_of = types.to_h { |t| [t["id"], t["family"]] }
+  sources = types.map { |t| t["id"] } + ArgCoercions::LITERAL_SOURCES.keys
+  slot_cost = lambda do |slot, src|
+    own = ArgCoercions::LITERAL_SOURCES.fetch(src, src)
+    return 0 if slot == "any" || family_of[own] == slot || (slot == "numeric" && %w[integer decimal float].include?(family_of[own]))
+    return nil if slot.start_with?("any")
+
+    best = coercions.select { |r| (r["from"] == own || r["from"] == src) && (family_of[r["to"]] == slot) }.map { |r| r["cost"] }.min
+    best
+  end
+  seen = Set.new
+  groups = operators.select { |o| o["kind"] == "function" }.group_by { |o| [o["name"], o["arg_families"].length] }
+  groups.each do |(name, arity), rows|
+    next if rows.length < 2 || arity.zero?
+
+    (1..arity).each do |k|
+      (0...arity).to_a.combination(k).each do |unknown|
+        typed = (0...arity).to_a - unknown
+        choices = typed.map { |_| sources }
+        assignments = typed.empty? ? [[]] : choices.first.product(*choices.drop(1))
+        assignments.each do |assign|
+          scored = rows.filter_map do |r|
+            total = 0
+            ok = typed.each_with_index.all? do |pos, j|
+              c = slot_cost.(r["arg_families"][pos], assign[j])
+              total += c if c
+              !c.nil?
+            end
+            ok ? [total, r] : nil
+          end
+          next if scored.length < 2
+
+          min = scored.map(&:first).min
+          cands = scored.select { |s, _| s == min }.map(&:last)
+          next if cands.length < 2
+
+          fams = cands.map { |r| r["arg_families"] }
+          next unless seen.add?([name, fams, unknown])
+
+          old = old_family_rule(fams, unknown)
+          new = category_rule(fams.map { |f| f.map { |s| family_pair(s, by_family, by_id) } }, unknown)
+          next if old == new
+          next if UNKNOWN_RULE_EXCEPTIONS.include?([name, fams, unknown])
+
+          fail!("unknown-argument rule: #{name}#{fams.inspect} with unknown positions #{unknown.inspect}: the family rule picks #{old.inspect}, D9's category rule #{new.inspect}")
+        end
+      end
+    end
+  end
+  seen.length
 end
 
 # (22) the engine-kernel catalog (kernels.toml).

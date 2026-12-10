@@ -317,7 +317,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     order: 0,
     key: 0,
     category: "D",
-    preferred: true,
+    preferred: false,
   },
   {
     id: "interval",
@@ -347,7 +347,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     order: 0,
     key: 0,
     category: "N",
-    preferred: true,
+    preferred: false,
   },
   {
     id: "date",

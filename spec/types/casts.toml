@@ -12,9 +12,9 @@
 # context the row's `mode` and its function jed's intrinsic for the pair, entered before any host
 # registration. This file is every scalar cast the engine performs — "the pair has a cast" means
 # exactly "the pair has a row" — and each core pins that with a unit test over every pair of built-in
-# scalar types and every context. A host may add an `explicit` or `assignment` cast between two
-# built-in types only for a pair with no row (../design/host-types.md §5.2); the pairs below stay
-# fixed.
+# scalar types and every context. A cast is registered only by the component that owns its source
+# or target type (builtin-registration.md D1 item 5), so no host registers a cast between two
+# built-in types (42501, ../design/host-types.md §5.2); the pairs below stay fixed.
 #
 # boolean (scalars.toml) <-> i32: the boolean cast slice (the two rows at the end of this
 # file). PostgreSQL ties BOTH directions of the boolean<->integer cast to int4 ONLY and makes
@@ -100,6 +100,13 @@
 #               UPDATE, an expression DEFAULT — but not in a comparison or operator. PostgreSQL's
 #               assignment context. May fail at runtime with the row's on_overflow trap.
 #   explicit    only via an explicit CAST(...) ; may fail at runtime
+# coercion_cost (REQUIRED on an implicit row, absent otherwise): the cost of the cast as an
+#   implicit argument conversion in overload resolution (../design/arg-coercion.md §3,
+#   builtin-registration.md D9) — the value rows of the argument-coercion cost table. A host's
+#   implicit cast declares its own (default 10). Three bands, checked by ../functions/verify.rb with
+#   compare.toml's literal rows: staying in a family (1-2) < leaving it (3: integer -> decimal,
+#   bpchar <-> text) < a literal entering the float island (4-5). compare.toml's [[promotion]] and
+#   [[comparable]] rows are derived from these rows and scalars.toml's categories (verify.rb).
 # on_overflow:
 #   trap        raise the named error when the value does not fit `to` (CLAUDE.md §8)
 # traps (OPTIONAL, absent => true) / preserves_equality (REQUIRED when traps = false):
@@ -120,6 +127,7 @@ schema_version = 1
 from = "i16"
 to = "i32"
 mode = "implicit"
+coercion_cost = 1
 traps = false
 preserves_equality = true
 
@@ -127,6 +135,7 @@ preserves_equality = true
 from = "i16"
 to = "i64"
 mode = "implicit"
+coercion_cost = 2
 traps = false
 preserves_equality = true
 
@@ -134,6 +143,7 @@ preserves_equality = true
 from = "i32"
 to = "i64"
 mode = "implicit"
+coercion_cost = 1
 traps = false
 preserves_equality = true
 
@@ -173,6 +183,7 @@ overflow_error = "22003"
 from = "i16"
 to = "decimal"
 mode = "implicit"
+coercion_cost = 3
 traps = false
 preserves_equality = true
 
@@ -180,6 +191,7 @@ preserves_equality = true
 from = "i32"
 to = "decimal"
 mode = "implicit"
+coercion_cost = 3
 traps = false
 preserves_equality = true
 
@@ -187,6 +199,7 @@ preserves_equality = true
 from = "i64"
 to = "decimal"
 mode = "implicit"
+coercion_cost = 3
 traps = false
 preserves_equality = true
 
@@ -310,6 +323,7 @@ overflow_error = "22003"
 from = "f32"
 to = "f64"
 mode = "implicit"
+coercion_cost = 1
 traps = false
 preserves_equality = true
 
@@ -776,6 +790,7 @@ mode = "assignment"
 from = "bpchar"
 to = "text"
 mode = "implicit"
+coercion_cost = 3
 traps = false
 preserves_equality = true
 
@@ -783,6 +798,7 @@ preserves_equality = true
 from = "text"
 to = "bpchar"
 mode = "implicit"
+coercion_cost = 3
 traps = false
 preserves_equality = true
 

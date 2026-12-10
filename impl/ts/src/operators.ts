@@ -10060,7 +10060,7 @@ export const CAST_ROWS: readonly CastRowDesc[] = [
   { from: "time", to: "interval", context: "explicit" },
 ];
 
-// One row of the argument-coercion cost table (spec/types/compare.toml, arg-coercion.md §3): an
+// One row of the argument-coercion cost table (arg-coercion.md §3): an
 // argument from `from` (a scalar id, or "integer_literal" / "decimal_literal") may stand in a slot
 // of scalar type `to` at `cost`.
 export interface ArgCoercionDesc {
@@ -10069,18 +10069,20 @@ export interface ArgCoercionDesc {
   cost: number;
 }
 
-// Every argument coercion, in compare.toml order. A pair absent from this table never coerces.
+// Every argument coercion: casts.toml's implicit casts, then compare.toml's literal rows.
+// A pair absent from this table never coerces.
 export const ARG_COERCIONS: readonly ArgCoercionDesc[] = [
   { from: "i16", to: "i32", cost: 1 },
-  { from: "i32", to: "i64", cost: 1 },
   { from: "i16", to: "i64", cost: 2 },
-  { from: "f32", to: "f64", cost: 1 },
-  { from: "bpchar", to: "text", cost: 3 },
-  { from: "integer_literal", to: "i32", cost: 1 },
-  { from: "integer_literal", to: "i16", cost: 2 },
+  { from: "i32", to: "i64", cost: 1 },
   { from: "i16", to: "decimal", cost: 3 },
   { from: "i32", to: "decimal", cost: 3 },
   { from: "i64", to: "decimal", cost: 3 },
+  { from: "f32", to: "f64", cost: 1 },
+  { from: "bpchar", to: "text", cost: 3 },
+  { from: "text", to: "bpchar", cost: 3 },
+  { from: "integer_literal", to: "i32", cost: 1 },
+  { from: "integer_literal", to: "i16", cost: 2 },
   { from: "integer_literal", to: "f64", cost: 4 },
   { from: "integer_literal", to: "f32", cost: 5 },
   { from: "decimal_literal", to: "f64", cost: 4 },

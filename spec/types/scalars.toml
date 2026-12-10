@@ -36,9 +36,26 @@ schema_version = 1
 #               class's (bpchar's key strips trailing spaces).
 # category      PostgreSQL's typcategory, one character (N numeric, S string, B boolean, D
 #               date/time, T timespan, U user-defined, …), and
-# preferred     its typispreferred. Read only where a host type takes part in resolution or
-#               unification (../design/host-types.md §2.4, layout-classes.md §13.4); built-in
-#               overload resolution never reads them (../design/functions.md §9.1).
+# preferred     its typispreferred. Read by the one resolution algorithm (builtin-registration.md
+#               D9; ../design/functions.md §9.1, host-types.md §2.4): an unknown argument among
+#               tied candidates is narrowed by category, then to a preferred type, and a common
+#               type is PostgreSQL's select_common_type over categories, preferred flags and the
+#               implicit casts of casts.toml. PostgreSQL's pairs, except that f64 (N) and
+#               timestamptz (D) are NOT preferred — a recorded divergence (arg-coercion.md §6: an
+#               integer argument never drifts to binary float), so abs($1) and
+#               date_trunc('day', $1) stay 42725. text (S), boolean (B) and interval (T) keep
+#               PostgreSQL's flag, each alone or first in its category.
+# role          true for a ROLE TYPE (builtin-registration.md D6): a type the engine's own
+#               semantics picks, not a catalog row — bound by role to a fixed id, never rebound by a
+#               registration. The settled list: boolean (WHERE / CHECK / CASE conditions, the
+#               connectives, TRUE and FALSE); i64 (an integer literal's default type, LIMIT and
+#               OFFSET), i32 (subscripts) and i16 (the integer types an integer literal adapts to);
+#               decimal (a decimal literal); f64 and f32 (the float types a numeric literal adapts
+#               to — the literal rows of compare.toml's [[arg_coercion]] target only role types);
+#               text and bpchar (a string literal's resolution). Every other type is reached by a
+#               catalog row naming it (now() → timestamptz, current_date → date), or by a type
+#               name or a typed literal (`DATE '…'`, `INTERVAL '1' DAY`) resolving a registered
+#               name, which makes no role. Checked by ../functions/verify.rb.
 # storable      true if a column may be declared of this type (and a value of it
 #               stored on disk). false = the type exists only as an EXPRESSION type
 #               (literals, operator results) but is not a column type this slice;
@@ -118,6 +135,7 @@ family = "integer"
 class = "int16"
 category = "N"
 preferred = false
+role = true
 storable = true
 signed = true
 bits = 16
@@ -136,6 +154,7 @@ family = "integer"
 class = "int32"
 category = "N"
 preferred = false
+role = true
 storable = true
 signed = true
 bits = 32
@@ -154,6 +173,7 @@ family = "integer"
 class = "int64"
 category = "N"
 preferred = false
+role = true
 storable = true
 signed = true
 bits = 64
@@ -188,6 +208,7 @@ family = "boolean"
 class = "bool"
 category = "B"
 preferred = true
+role = true
 storable = true
 encoding = { method = "bool-byte", width_bytes = 1 }
 
@@ -211,6 +232,7 @@ family = "text"
 class = "varbytes"
 category = "S"
 preferred = true
+role = true
 storable = true
 encoding = { method = "text-terminated-escape" }
 collation = "C"
@@ -233,6 +255,7 @@ family = "bpchar"
 class = "varbytes"
 category = "S"
 preferred = false
+role = true
 equality = "custom"
 order = "custom"
 key = "custom"
@@ -267,6 +290,7 @@ family = "decimal"
 class = "decimal"
 category = "N"
 preferred = false
+role = true
 storable = true
 overflow = "trap"
 overflow_error = "22003"
@@ -298,6 +322,7 @@ family = "bytea"
 class = "varbytes"
 category = "U"
 preferred = false
+role = false
 storable = true
 encoding = { method = "bytea-terminated-escape" }
 
@@ -325,6 +350,7 @@ family = "uuid"
 class = "bytes(16)"
 category = "U"
 preferred = false
+role = false
 storable = true
 encoding = { method = "uuid-raw16", width_bytes = 16 }
 
@@ -361,6 +387,7 @@ family = "timestamp"
 class = "int64"
 category = "D"
 preferred = false
+role = false
 storable = true
 encoding = { method = "int-be-signflip", width_bytes = 8 }
 
@@ -371,7 +398,8 @@ aliases = ["timestamp with time zone"]
 family = "timestamptz"
 class = "int64"
 category = "D"
-preferred = true
+preferred = false
+role = false
 storable = true
 encoding = { method = "int-be-signflip", width_bytes = 8 }
 
@@ -406,6 +434,7 @@ family = "interval"
 class = "interval"
 category = "T"
 preferred = true
+role = false
 storable = true
 encoding = { method = "interval-span-i128" }
 
@@ -455,6 +484,7 @@ family = "float"
 class = "float32"
 category = "N"
 preferred = false
+role = true
 storable = true
 overflow = "trap"
 overflow_error = "22003"
@@ -468,7 +498,8 @@ aliases = ["double precision", "float", "float8"]
 family = "float"
 class = "float64"
 category = "N"
-preferred = true
+preferred = false
+role = true
 storable = true
 overflow = "trap"
 overflow_error = "22003"
@@ -507,6 +538,7 @@ family = "date"
 class = "int32"
 category = "D"
 preferred = false
+role = false
 storable = true
 encoding = { method = "int-be-signflip", width_bytes = 4 }
 
@@ -531,6 +563,7 @@ family = "time"
 class = "int64"
 category = "D"
 preferred = false
+role = false
 storable = true
 encoding = { method = "int-be-signflip", width_bytes = 8 }
 
@@ -552,6 +585,7 @@ family = "json"
 class = "varbytes"
 category = "U"
 preferred = false
+role = false
 equality = "none"
 order = "none"
 storable = true
@@ -578,6 +612,7 @@ family = "jsonb"
 class = "jsonb"
 category = "U"
 preferred = false
+role = false
 storable = true
 
 # --- jsonpath: a compiled SQL/JSON path (../design/jsonpath.md, slice P1a) ------
@@ -598,6 +633,7 @@ family = "jsonpath"
 class = "varbytes"
 category = "U"
 preferred = false
+role = false
 equality = "none"
 order = "none"
 storable = true

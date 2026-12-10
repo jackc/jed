@@ -215,67 +215,26 @@ func selectUnknownOverload(name string, tys []resolvedType, literals []bool) (*o
 }
 
 // pickByUnknownPositions is step 3 of the unknown-argument rule (functions.md §9.1), over two or
-// more candidate rows: at each unknown position pick text if any candidate accepts it, else the one
-// family every candidate agrees on (a disagreement without text is ambiguous), then keep the
-// candidates that accept every picked family. Exactly one must remain; anything else is 42725. The
+// more candidate rows: D9's one rule (builtin-registration.md), PostgreSQL's func_select_candidate
+// unknown-position narrowing over each row's slot categories (familyCategory), the rule host
+// candidates take too (pickCategoryCandidate). Exactly one must remain; anything else is 42725. The
 // argument-coercion pass applies it to its tied built-in candidates too (arg-coercion.md §4).
 func pickByUnknownPositions(name string, candidates []*operatorDesc, unknown []bool) (*operatorDesc, error) {
-	slots := make([][]string, len(candidates))
+	pairs := make([][]catPair, len(candidates))
 	for i, o := range candidates {
-		slots[i] = o.ArgFamilies
+		row := make([]catPair, len(o.ArgFamilies))
+		for j, fam := range o.ArgFamilies {
+			if unknown[j] {
+				row[j].cat, row[j].pref = familyCategory(fam)
+			}
+		}
+		pairs[i] = row
 	}
-	k := pickUnknownCandidate(slots, unknown)
+	k := pickCategoryCandidate(pairs, unknown)
 	if k < 0 {
 		return nil, ambiguousFuncOverload(name)
 	}
 	return candidates[k], nil
-}
-
-// pickUnknownCandidate is the rule of pickByUnknownPositions over each candidate's catalog families,
-// where "text" is the string slot (host candidates take pickHostUnknownCandidate). It returns
-// the index of the one candidate it selects, or -1 when the call is ambiguous (42725).
-func pickUnknownCandidate(candidates [][]string, unknown []bool) int {
-	picked := make([]string, len(unknown))
-	for i := range unknown {
-		if !unknown[i] {
-			continue
-		}
-		first := candidates[0][i]
-		hasText, agree := false, true
-		for _, c := range candidates {
-			if c[i] == "text" {
-				hasText = true
-			}
-			if c[i] != first {
-				agree = false
-			}
-		}
-		switch {
-		case hasText:
-			picked[i] = "text"
-		case agree:
-			picked[i] = first
-		default:
-			return -1
-		}
-	}
-	kept := -1
-	for k, c := range candidates {
-		keep := true
-		for i, p := range picked {
-			if p != "" && c[i] != p {
-				keep = false
-				break
-			}
-		}
-		if keep {
-			if kept >= 0 {
-				return -1
-			}
-			kept = k
-		}
-	}
-	return kept
 }
 
 // pickHostUnknownCandidate is PostgreSQL's func_select_candidate unknown-position rule over host
