@@ -106,9 +106,16 @@ SELECT id FROM t WHERE a BETWEEN 1 AND 20 AND id = 2 ORDER BY id
 statement error 42883
 SELECT id FROM t WHERE a BETWEEN 1 AND 'x'
 
-# An untyped integer-literal bound too wide for the column's type traps at resolve.
+# An integer-literal bound wider than the column's type is an i32 bound (int2 <= int4), not an
+# overflow: every i16 value is below it.
 statement ok
 CREATE TABLE s16 (id i32 PRIMARY KEY, v i16)
 
-statement error 22003
-SELECT id FROM s16 WHERE v BETWEEN 1 AND 100000
+statement ok
+INSERT INTO s16 VALUES (1, 5), (2, 32767)
+
+query I nosort
+SELECT id FROM s16 WHERE v BETWEEN 1 AND 100000 ORDER BY id
+----
+1
+2

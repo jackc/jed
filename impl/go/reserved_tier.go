@@ -392,9 +392,9 @@ func (w *windowDesc) kernelAt(args int) *windowKernel {
 }
 
 // indexOperatorKernels indexes every operator row with concrete argument families by the scalar
-// type tuples it runs at: every tuple of its families' types, or, for a row whose operands promote
-// to one common type first (arg_resolution = "promote"), each type with itself (verify.rb check 28's
-// tuples). A polymorphic row is looked up by its families (polyKernel).
+// type tuples it runs at: every tuple of its families' types, PostgreSQL's per-pair operators
+// (builtin-registration.md §8 item 14; verify.rb check 28's tuples). A polymorphic row is looked up
+// by its families (polyKernel).
 func (t *reservedTier) indexOperatorKernels() {
 	t.opKernels = map[opKernelKey]*rowKernel{}
 	t.binOpKernels = new([opGe + 1][scalarTime + 1][scalarTime + 1]*rowKernel)
@@ -415,16 +415,11 @@ func (t *reservedTier) indexOperatorKernels() {
 		if o.Kind == "function" || isPolymorphicRow(o) {
 			continue
 		}
-		promoting := o.ArgResolution == "promote" && o.Arity == 2 && o.ArgFamilies[0] == o.ArgFamilies[1]
 		var tuples [][2]scalarType
 		switch {
 		case o.Arity == 1:
 			for _, a := range members(o.ArgFamilies[0]) {
 				tuples = append(tuples, [2]scalarType{a, scalarNone})
-			}
-		case promoting:
-			for _, a := range members(o.ArgFamilies[0]) {
-				tuples = append(tuples, [2]scalarType{a, a})
 			}
 		default:
 			for _, a := range members(o.ArgFamilies[0]) {
@@ -461,11 +456,11 @@ func isPolymorphicRow(o *operatorDesc) bool {
 }
 
 // operatorKernel is the kernel of operator row name (catalog.toml's internal name: "add", "eq", …)
-// of arity 1 or 2 at the types the row runs at — a promoting row's operands already promoted to one
-// type — with b ignored for a unary row; nil when no row of name runs at them (a comparison over a type the
-// catalog has no row for, compared by its type's order, D8). A bare NULL operand (rtNull) takes the
-// row its sibling's type and, unless scalarNone, the call's result type select — the first such
-// row in catalog order; with no typed operand there is none.
+// of arity 1 or 2 at the operand types, with b ignored for a unary row; nil when no row of name
+// runs at them (a comparison over a type the catalog has no row for, compared by its type's order,
+// D8). A bare NULL operand (rtNull) takes the row its sibling's type and, unless scalarNone, the
+// call's result type select — the first such row in catalog order; with no typed operand there is
+// none.
 func (t *reservedTier) operatorKernel(name string, arity int, a, b resolvedType, result scalarType) *rowKernel {
 	as, aok := resolvedToScalar(a)
 	bs, bok := scalarNone, true
@@ -495,12 +490,13 @@ func (t *reservedTier) operatorKernel(name string, arity int, a, b resolvedType,
 		if !match {
 			continue
 		}
-		// The NULL operand takes its sibling's type in a promoting row, else its family's first type.
+		// The NULL operand assumes its sibling's type when its slot admits it (PostgreSQL's unknown
+		// operand), else its family's first type.
 		bound := make([]resolvedType, len(tys))
 		for j, ty := range tys {
 			bound[j] = ty
 			if ty.kind == rtNull {
-				if o.ArgResolution == "promote" && o.ArgFamilies[0] == o.ArgFamilies[1] {
+				if o.Arity == 2 && tys[1-j].kind != rtNull && familyMatches(o.ArgFamilies[j], tys[1-j]) {
 					bound[j] = tys[1-j]
 				} else if st, ok := familyParamType(o.ArgFamilies[j]); ok {
 					bound[j] = resolvedTypeOf(st)

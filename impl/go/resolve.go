@@ -2434,6 +2434,9 @@ func resolveFirstNode(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (fir
 		}
 		return firstPass{node: node, ty: ty, shape: firstShape{kind: shapeWrap, inner: &typedShape{ty: f.ty, shape: f.shape}}}, nil
 	case e.Kind == exprUnary && e.Unary.Op == opNeg:
+		if isUnknownLiteral(e.Unary.Operand) {
+			return firstPass{}, ambiguousOperator("-", false)
+		}
 		f, err := resolveFirst(s, e.Unary.Operand, ag, params)
 		if err != nil {
 			return firstPass{}, err
@@ -2596,6 +2599,17 @@ func noOperator(sym string, lt, rt resolvedType) error {
 	return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", rtName(lt), sym, rtName(rt)))
 }
 
+// ambiguousOperator is PostgreSQL's "operator is not unique" (42725) for an arithmetic operator sym
+// whose every operand is untyped — a bare string literal or NULL (isUnknownLiteral): several of its
+// operators match unknown operands and none is best (error-fields.md §11.7). binary selects the
+// infix form `unknown + unknown`, else the prefix `- unknown`.
+func ambiguousOperator(sym string, binary bool) error {
+	if binary {
+		return newError(AmbiguousFunction, fmt.Sprintf("operator is not unique: unknown %s unknown", sym))
+	}
+	return newError(AmbiguousFunction, fmt.Sprintf("operator is not unique: %s unknown", sym))
+}
+
 // noPrefixOperator is noOperator for a prefix operator.
 func noPrefixOperator(sym string, t resolvedType) error {
 	return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s", sym, rtName(t)))
@@ -2649,7 +2663,7 @@ func locateNodeError(err error, e exprNode) error {
 	if !errors.As(err, &ee) {
 		return err
 	}
-	operatorError := ee.State == UndefinedFunction || ee.State == DatatypeMismatch
+	operatorError := ee.State == UndefinedFunction || ee.State == DatatypeMismatch || ee.State == AmbiguousFunction
 	var pos srcPos
 	operatorHint := ""
 	switch e.Kind {
@@ -2712,8 +2726,9 @@ func locateNodeError(err error, e exprNode) error {
 }
 
 // isUnknownLiteral reports whether e is an operand PostgreSQL types as unknown: a bare string literal
-// or NULL. An operator over only such operands that has no implementation is PostgreSQL's
-// ambiguous-operator case (spec/design/error-fields.md §11.7).
+// or NULL. An arithmetic operator over only such operands is PostgreSQL's ambiguous operator (42725,
+// ambiguousOperator), and any other operator over them with no implementation carries the same hint
+// (spec/design/error-fields.md §11.7).
 func isUnknownLiteral(e exprNode) bool {
 	return e.Kind == exprLiteral && (e.Literal.Kind == literalText || e.Literal.Kind == literalNull)
 }
@@ -4221,6 +4236,9 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return resolveGenericOperator(s, e.Unary.Sym, nil, e.Unary.Operand, ag, params)
 		}
 		if e.Unary.Op == opNeg {
+			if isUnknownLiteral(e.Unary.Operand) {
+				return nil, resolvedType{}, ambiguousOperator("-", false)
+			}
 			m := markProbe(ag, params)
 			rop, ty, err := resolve(s, e.Unary.Operand, ctx, ag, params)
 			if err != nil {
@@ -4329,7 +4347,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// literal adapts to its sibling; a text literal stays text), then require the
 		// operands be comparable (both integer-ish or both text-ish; a mixed pair has no
 		// operator, 42883). The result is always a definite boolean (functions.md §3).
-		rl, lt, rr, rt, err := resolveOperandPair(s, e.IsDistinct.Lhs, e.IsDistinct.Rhs, ag, params)
+		rl, lt, rr, rt, err := resolveOperatorOperands(s, e.IsDistinct.Lhs, e.IsDistinct.Rhs, ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -4337,7 +4355,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if err := classifyComparable(lt, rt); err != nil {
 			return nil, resolvedType{}, comparisonOperatorError(err, "=", lt, rt)
 		}
-		rl, rr = widenMixedFloatPair(rl, lt, rr, rt)
+		rl, lt, rr, rt = narrowExactFloatConstant(rl, lt, rr, rt)
 		rl, rr = promoteBpcharText(rl, lt, rr, rt)
 		name := "is_distinct_from"
 		if e.IsDistinct.Negated {
@@ -5634,6 +5652,11 @@ func collatedValueCmp(coll *compiledCollation, a, b Value, m *costMeter) (int, e
 func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	switch b.Op {
 	case opAdd, opSub, opMul, opDiv, opMod:
+		// Two untyped operands (a string literal or NULL each) match several arithmetic operators and
+		// none is best: PostgreSQL's 42725 (error-fields.md §11.7).
+		if isUnknownLiteral(b.Lhs) && isUnknownLiteral(b.Rhs) {
+			return nil, resolvedType{}, ambiguousOperator(binaryOpSymbol(b.Op), true)
+		}
 		// jsonb `-` is the delete operator (json-sql-functions.md §1, J6), NOT arithmetic — its right
 		// operand is a key/index/keys, never an arithmetic value. Peek the LHS type; a jsonb LHS with
 		// `-` routes to the delete resolver. (Only `-` has a jsonb meaning; `+ * / %` over a jsonb
@@ -5697,19 +5720,19 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 				}
 			}
 		}
-		// Arithmetic is overloaded across integer and decimal. Resolve the operand pair (an
-		// integer literal adapts to an integer sibling), then pick the family: both integer →
-		// integer arithmetic; at least one decimal → decimal arithmetic (the integer operand
-		// widens at eval); a text/boolean operand is a 42804 (spec/design/decimal.md §4).
+		// Arithmetic is overloaded across integer and decimal. Resolve the operand pair (a numeric
+		// literal keeps PostgreSQL's type, resolveOperatorOperands), then pick the family: both
+		// integer → the integer pair's registration; at least one decimal → decimal arithmetic (the
+		// integer operand widens at eval); a text/boolean operand has no operator, 42883.
 		var rl, rr *rExpr
 		var lt, rt resolvedType
 		var err error
 		if preRl != nil {
 			rl, lt, rr, rt = preRl, preLt, preRr, preRt
 		} else if peekL != nil {
-			rl, lt, rr, rt, err = resolveOperandPairWithLhs(s, peekL, peekT, b.Rhs, ag, params)
+			rl, lt, rr, rt, err = resolveOperatorOperandsWithLhs(s, peekL, peekT, b.Rhs, ag, params)
 		} else {
-			rl, lt, rr, rt, err = resolveOperandPair(s, b.Lhs, b.Rhs, ag, params)
+			rl, lt, rr, rt, err = resolveOperatorOperands(s, b.Lhs, b.Rhs, ag, params)
 		}
 		if err != nil {
 			return nil, resolvedType{}, err
@@ -5765,29 +5788,19 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 			}
 			return arithNode(s, b.Op, rl, rr, lt, rt, st), resolvedTypeOf(st), nil
 		}
-		// Float arithmetic (spec/design/float.md §5): float ⊕ float → float, mixed widths promote
-		// to f64. Float is a STRICT island — float ⊕ int/decimal is a 42804 (no cross-family
-		// promotion, UNLIKE PG; only literals adapt to a float context — §6). A bare NULL operand
-		// adopts the other side's float type so `f + NULL` types as that float and evaluates NULL.
+		// Float arithmetic (spec/design/float.md §5): one registration per float type pair
+		// (PostgreSQL's float4pl, float48pl, float84pl, float8pl), f32 ⊕ f32 → f32 and any f64
+		// operand → f64, a mixed pair computed at f64 with no cast node. Float is a STRICT island —
+		// float ⊕ int/decimal value has no operator (42883; only a literal enters it, as f64). A bare
+		// NULL operand assumes the other side's float type, so `f + NULL` types as that float.
 		lFloat, rFloat := isFloatKind(lt.kind), isFloatKind(rt.kind)
 		if lFloat || rFloat {
-			l, r := lt.kind, rt.kind
-			if l == rtNull {
-				l = rt.kind
-			}
-			if r == rtNull {
-				r = lt.kind
-			}
-			if !isFloatKind(l) || !isFloatKind(r) {
+			l, r := operandOrSibling(lt, rt), operandOrSibling(rt, lt)
+			if !isFloatKind(l.kind) || !isFloatKind(r.kind) {
 				return nil, resolvedType{}, noOperator(binaryOpSymbol(b.Op), lt, rt)
 			}
-			st := promoteFloat(l, r)
-			// A mixed-width pair widens its f32 operand through the implicit f32 → f64 cast
-			// (float.md §2, cost.md "Mixed-width floats"), so the arithmetic runs at one width.
-			if st == scalarFloat64 {
-				rl, rr = widenFloatToF64(rl, lt), widenFloatToF64(rr, rt)
-			}
-			return arithNode(s, b.Op, rl, rr, resolvedTypeOf(st), resolvedTypeOf(st), st), resolvedTypeOf(st), nil
+			st := promoteFloat(l.kind, r.kind)
+			return arithNode(s, b.Op, rl, rr, l, r, st), resolvedTypeOf(st), nil
 		}
 		if requireNumericOperand(lt) != nil || requireNumericOperand(rt) != nil {
 			return nil, resolvedType{}, noOperator(binaryOpSymbol(b.Op), lt, rt)
@@ -5796,9 +5809,15 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 			dec := resolvedType{kind: rtDecimal}
 			return arithNode(s, b.Op, rl, rr, dec, dec, scalarDecimal), dec, nil
 		}
+		// The integer pair's registration (int24pl …), its result the higher-ranked type; a bare
+		// NULL assumes its sibling's type, two NULLs the i64 default.
 		result := promote(lt, rt)
 		rty := resolvedType{kind: rtInt, intTy: result}
-		return arithNode(s, b.Op, rl, rr, rty, rty, result), rty, nil
+		l, r := operandOrSibling(lt, rt), operandOrSibling(rt, lt)
+		if l.kind == rtNull {
+			l, r = rty, rty
+		}
+		return arithNode(s, b.Op, rl, rr, l, r, result), rty, nil
 	case opEq, opNe, opLt, opGt, opLe, opGe:
 		// Comparison is overloaded across families: integer×integer or text×text. Resolve
 		// the operands (a literal adapts to its sibling; text literals stay text), then
@@ -5824,7 +5843,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 			rr = &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqScalar, rowValued: true, attemptSafe: params.lastSubqueryAttemptSafe}
 			rt = ty
 		} else {
-			rl, lt, rr, rt, err = resolveOperandPair(s, b.Lhs, b.Rhs, ag, params)
+			rl, lt, rr, rt, err = resolveOperatorOperands(s, b.Lhs, b.Rhs, ag, params)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
@@ -5833,7 +5852,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 		if err := classifyComparable(lt, rt); err != nil {
 			return nil, resolvedType{}, comparisonOperatorError(err, binaryOpSymbol(b.Op), lt, rt)
 		}
-		rl, rr = widenMixedFloatPair(rl, lt, rr, rt)
+		rl, lt, rr, rt = narrowExactFloatConstant(rl, lt, rr, rt)
 		rl, rr = promoteBpcharText(rl, lt, rr, rt)
 		// Derive the comparison's collation (spec/design/collation.md §1/§7). Only a text×text or
 		// text[]×text[] comparison is collatable; a COLLATE on a non-collatable operand was already
@@ -6056,6 +6075,122 @@ func resolveOperandPairWithLhs(s *scope, rl *rExpr, lt resolvedType, rhs exprNod
 	return rl, lt, rr, rt, nil
 }
 
+// resolveOperatorOperands resolves the operand pair of an arithmetic or comparison operator (`+ - *
+// / %`, `= <> < <= > >=`, IS [NOT] DISTINCT FROM and the forms built on `=`) as PostgreSQL types
+// it (builtin-registration.md §8 item 14): a numeric literal keeps its own type rather than its
+// sibling's width — an integer literal is i32, or i64 when it does not fit (PostgreSQL's int4 and
+// int8), a decimal literal decimal — and the operator's per-pair registration runs at the pair as
+// written (`i16col + 1` is int2 + int4, an i32). A numeric literal beside a float enters the float
+// island as f64, the cheaper of its two literal rows (compare.toml), so `f32col = 1.1` is f32 = f64
+// as PostgreSQL's float48eq is. An unknown operand (a bind parameter, a string literal) assumes the
+// other operand's type, a parameter beside a numeric literal that literal's type.
+func resolveOperatorOperands(s *scope, lhs, rhs exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, *rExpr, resolvedType, error) {
+	lhsLit := isAdaptableOperand(lhs)
+	if !lhsLit {
+		rl, lt, err := resolve(s, lhs, nil, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, nil, resolvedType{}, err
+		}
+		return resolveOperatorOperandsWithLhs(s, rl, lt, rhs, ag, params)
+	}
+	if !isAdaptableOperand(rhs) {
+		rr, rt, err := resolve(s, rhs, nil, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, nil, resolvedType{}, err
+		}
+		rl, lt, err := resolveOperatorOperand(s, lhs, rt, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, nil, resolvedType{}, err
+		}
+		return rl, lt, rr, rt, nil
+	}
+	// Two adaptable operands: each numeric literal takes its own type, and a parameter the other
+	// operand's literal type; a parameter beside a parameter or a string literal keeps the i64
+	// default.
+	rl, lt, err := resolve(s, lhs, literalPairHint(lhs, rhs), ag, params)
+	if err != nil {
+		return nil, resolvedType{}, nil, resolvedType{}, err
+	}
+	rr, rt, err := resolve(s, rhs, literalPairHint(rhs, lhs), ag, params)
+	if err != nil {
+		return nil, resolvedType{}, nil, resolvedType{}, err
+	}
+	return rl, lt, rr, rt, nil
+}
+
+// resolveOperatorOperandsWithLhs is resolveOperatorOperands for a non-adaptable LHS already resolved
+// (with no hint) to (rl, lt).
+func resolveOperatorOperandsWithLhs(s *scope, rl *rExpr, lt resolvedType, rhs exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, *rExpr, resolvedType, error) {
+	var rr *rExpr
+	var rt resolvedType
+	var err error
+	if isAdaptableOperand(rhs) {
+		rr, rt, err = resolveOperatorOperand(s, rhs, lt, ag, params)
+	} else {
+		rr, rt, err = resolve(s, rhs, nil, ag, params)
+	}
+	if err != nil {
+		return nil, resolvedType{}, nil, resolvedType{}, err
+	}
+	return rl, lt, rr, rt, nil
+}
+
+// resolveOperatorOperand resolves an adaptable operand e of an arithmetic or comparison operator
+// whose other operand has type other (resolveOperatorOperands): a bare parameter facing a container
+// takes the container's type (api.md §5); otherwise e resolves with operatorOperandHint's type.
+func resolveOperatorOperand(s *scope, e exprNode, other resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	node, ty, adopted, err := adoptContainerParam(s, e, other, params)
+	if err != nil || adopted {
+		return node, ty, err
+	}
+	return resolve(s, e, operatorOperandHint(e, other), ag, params)
+}
+
+// operatorOperandHint is the type an adaptable operand e of an arithmetic or comparison operator takes
+// beside an operand of type other (resolveOperatorOperands): an integer literal beside an integer or
+// a NULL is i32 or i64 by its value, a numeric literal beside a float f64; anything else assumes the
+// other operand's type (ctxOf).
+func operatorOperandHint(e exprNode, other resolvedType) *scalarType {
+	if e.Kind == exprLiteral && e.Literal != nil {
+		switch {
+		case (e.Literal.Kind == literalInt || e.Literal.Kind == literalDecimal) && isFloatKind(other.kind):
+			f := scalarFloat64
+			return &f
+		case e.Literal.Kind == literalInt && (other.kind == rtInt || other.kind == rtNull):
+			t := integerLiteralType(e.Literal.Int)
+			return &t
+		}
+	}
+	return ctxOf(other)
+}
+
+// literalPairHint is the type adaptable operand e takes beside the adaptable operand other
+// (resolveOperatorOperands): an integer literal its own type; a parameter an integer or decimal
+// literal sibling's type; anything else the i64 default (a decimal or string literal ignores it).
+func literalPairHint(e, other exprNode) *scalarType {
+	var t scalarType
+	switch {
+	case e.Kind == exprLiteral && e.Literal.Kind == literalInt:
+		t = integerLiteralType(e.Literal.Int)
+	case e.Kind == exprParam && other.Kind == exprLiteral && other.Literal.Kind == literalInt:
+		t = integerLiteralType(other.Literal.Int)
+	case e.Kind == exprParam && other.Kind == exprLiteral && other.Literal.Kind == literalDecimal:
+		t = scalarDecimal
+	default:
+		t = scalarInt64
+	}
+	return &t
+}
+
+// integerLiteralType is the type PostgreSQL gives an integer literal of value v: int4 when it fits,
+// else int8 (a magnitude beyond i64 never lexes, grammar.md §4).
+func integerLiteralType(v int64) scalarType {
+	if scalarInt32.InRange(v) {
+		return scalarInt32
+	}
+	return scalarInt64
+}
+
 // resolveIntOrDecimalPair resolves a two-numeric scalar function (gcd/lcm) by reusing the arithmetic
 // operand-pair resolution (literal adaptation), then settling the result type. Both operands must be
 // integer or decimal (a float/other operand → 42883); the result is the promoted integer type when
@@ -6191,15 +6326,42 @@ func widenFloatToF64(node *rExpr, t resolvedType) *rExpr {
 	return node
 }
 
-// widenMixedFloatPair widens the f32 side of a mixed-width float comparison (=, <>, <, <=, >, >=,
-// IS [NOT] DISTINCT FROM, and the IN-list / BETWEEN / simple-CASE comparisons that desugar to them)
-// through the implicit f32 → f64 cast (float.md §2, cost.md "Mixed-width floats"). Any other pair is
-// returned unchanged.
-func widenMixedFloatPair(rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType) (*rExpr, *rExpr) {
-	if isFloatKind(lt.kind) && isFloatKind(rt.kind) && lt.kind != rt.kind {
-		return widenFloatToF64(rl, lt), widenFloatToF64(rr, rt)
+// narrowExactFloatConstant rewrites a comparison of an f32 operand with an f64 constant that is
+// exactly an f32 value (`f32col = 2.5`, PostgreSQL's float48eq) to the f32 comparison with that
+// constant: the same comparison, since widening f32 to f64 is exact and order-preserving, so a float
+// key keeps its bounds (builtin-registration.md §8 item 14). Any other pair is returned unchanged.
+func narrowExactFloatConstant(rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType) (*rExpr, resolvedType, *rExpr, resolvedType) {
+	narrow := func(c *rExpr) (*rExpr, bool) {
+		if c.kind != reConstFloat64 {
+			return c, false
+		}
+		f := float32(c.cFloat)
+		if float64(f) != c.cFloat {
+			return c, false
+		}
+		return &rExpr{kind: reConstFloat32, cFloat: float64(f)}, true
 	}
-	return rl, rr
+	f32 := resolvedType{kind: rtFloat32}
+	switch {
+	case lt.kind == rtFloat32 && rt.kind == rtFloat64:
+		if n, ok := narrow(rr); ok {
+			return rl, lt, n, f32
+		}
+	case lt.kind == rtFloat64 && rt.kind == rtFloat32:
+		if n, ok := narrow(rl); ok {
+			return n, f32, rr, rt
+		}
+	}
+	return rl, lt, rr, rt
+}
+
+// operandOrSibling is an operator operand's type, or for a bare NULL its sibling's: PostgreSQL's
+// unknown operand assumes the other operand's type.
+func operandOrSibling(t, sibling resolvedType) resolvedType {
+	if t.kind == rtNull {
+		return sibling
+	}
+	return t
 }
 
 // castToText converts a resolved operand of type ity to text (casts.toml, types.md §5) — the
@@ -6416,7 +6578,7 @@ func enumCastError(from resolvedType, to string) *EngineError {
 // comparability gate; a text pair derives the comparison collation like `=` does (42P21/42P22),
 // though equality ignores it.
 func resolveNullIf(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	rl, lt, rr, rt, err := resolveOperandPair(s, e.NullIf[0], e.NullIf[1], ag, params)
+	rl, lt, rr, rt, err := resolveOperatorOperands(s, e.NullIf[0], e.NullIf[1], ag, params)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
@@ -6582,23 +6744,17 @@ func arithNode(s *scope, op binaryOp, rl, rr *rExpr, a, b resolvedType, st scala
 	return mustBindOperator(rk, rl, rr, st, scalarNone)
 }
 
-// comparisonOperands is a comparable operand pair's types as a comparison row runs at them — two
-// integers at the wider, an integer beside a decimal at decimal, a mixed-width float pair at f64,
-// bpchar beside text at text. A pair no catalog comparison row names (date, time, enum, jsonb,
-// arrays, composites, ranges, host types, bpchar, two bare NULLs) finds no kernel at them and
-// compares by its type's own order (D8).
+// comparisonOperands is a comparable operand pair's types as a comparison row runs at them — an
+// integer or float pair as written (one registration per type pair, builtin-registration.md §8 item
+// 14), an integer beside a decimal at decimal, bpchar beside text at text. A pair no catalog
+// comparison row names (date, time, enum, jsonb, arrays, composites, ranges, host types, bpchar, two
+// bare NULLs) finds no kernel at them and compares by its type's own order (D8).
 func comparisonOperands(lt, rt resolvedType) (resolvedType, resolvedType) {
 	a, b := lt, rt
 	switch {
-	case a.kind == rtInt && b.kind == rtInt:
-		a = resolvedTypeOf(promote(a, b))
-		b = a
 	case a.kind == rtInt && b.kind == rtDecimal:
 		a = b
 	case a.kind == rtDecimal && b.kind == rtInt:
-		b = a
-	case isFloatKind(a.kind) && isFloatKind(b.kind) && a.kind != b.kind:
-		a = resolvedType{kind: rtFloat64}
 		b = a
 	case a.kind == rtBpchar && b.kind == rtText:
 		a = b

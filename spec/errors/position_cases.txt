@@ -1307,18 +1307,23 @@ code: 42883
 position: 10
 hint: No operator matches the given name and argument types. You might need to add explicit type casts.
 
-# jed: jed types a string literal text and has no text + text operator (42883); PostgreSQL types it
-# unknown, finds several candidate operators (42725). The token and hint are the same.
+# An arithmetic operator over only untyped operands (a string literal or NULL each) matches several
+# operators and none is best (error-fields.md §11.7).
 case: ambiguous operator
 run: SELECT '1' + '2'
-code: 42883
+code: 42725
 position: 12
 hint: Could not choose a best candidate operator. You might need to add explicit type casts.
 
-# jed: jed reports 42883 (no - text operator); PostgreSQL 42725. The token and hint are the same.
+case: ambiguous operator over NULLs
+run: SELECT NULL % NULL
+code: 42725
+position: 13
+hint: Could not choose a best candidate operator. You might need to add explicit type casts.
+
 case: ambiguous prefix operator
 run: SELECT -'1'
-code: 42883
+code: 42725
 position: 8
 hint: Could not choose a best candidate operator. You might need to add explicit type casts.
 

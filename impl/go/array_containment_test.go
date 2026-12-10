@@ -90,7 +90,7 @@ func TestContainmentPrecedenceAndAdaptation(t *testing.T) {
 	cases := map[string]string{
 		// @> shares ||'s precedence rung (left-assoc): `a || b @> c` is `(a||b) @> c`.
 		"SELECT ARRAY[1,2] || ARRAY[3] @> ARRAY[3]": "true",
-		"SELECT ARRAY[3] @> ARRAY[1 + 2]":           "true", // binds looser than +
+		"SELECT ARRAY[3] @> ARRAY[1 + 2::i64]":      "true", // binds looser than + (1 + 2 alone is i32, the bare ARRAY[3] i64[])
 		"SELECT ARRAY[1,2] @> ARRAY[2] = true":      "true", // binds tighter than =
 		// The bare ARRAY[…] adapts to a typed (i32[]) array's element type when the typed array is left.
 		"SELECT '{1,2,3}'::i32[] @> ARRAY[2]": "true",

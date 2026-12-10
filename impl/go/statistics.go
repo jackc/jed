@@ -679,6 +679,10 @@ func statisticsKeyValue(value Value, ty dataType) (Value, bool) {
 	if ty.Scalar == scalarDecimal && value.kind == ValInt {
 		return DecimalValue(decimalFromInt64(value.num)), true
 	}
+	if ty.Scalar.IsFloat() && (value.kind == ValFloat32 || value.kind == ValFloat64) {
+		// A float of the other width (a per-pair float comparison): exactly converted, or none.
+		return pointValue(ty.Scalar, value)
+	}
 	ok := (ty.Scalar.IsInteger() && value.kind == ValInt) ||
 		(ty.Scalar == scalarBool && value.kind == ValBool) ||
 		(ty.Scalar == scalarText && value.kind == ValText) ||

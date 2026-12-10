@@ -15,8 +15,9 @@
 #   4. result is a scalar id in scalars.toml ("boolean"), a reserved id (promoted |
 #      anyarray | anyelement | anycompatiblearray), or a concrete array result `<scalar>[]`
 #      (array_positions → i32[])
-#   5. arg_resolution is "promote" | "none"; "promote" requires the operand pair
-#      to be comparable and the family to have a promotion rule (compare.toml)
+#   5. an operator's arg_resolution is "none": a row over a family pair registers once per
+#      member type pair, PostgreSQL's per-pair operators, with no promotion before its kernel runs
+#      (builtin-registration.md §8 item 14); only a set_returning row may "promote" (12)
 #   6. null is "propagates" | "detects" | "kleene" | "null_safe" | "none" (null_safe = the
 #      NULL-safe equality discipline of IS [NOT] DISTINCT FROM; none = the non-strict array
 #      builders + the range constructors — the kernel handles NULL (a NULL range bound is an
@@ -157,7 +158,8 @@ RESERVED_RESULTS = %w[promoted anyarray anyrange anyelement anycompatiblearray a
 # (array-functions.md §10): binary infix, `(anyarray, anyarray) → boolean`, sharing `||`'s precedence.
 KNOWN_KINDS      = %w[comparison null_test arithmetic logical function concat containment].to_set
 NULL_BEHAVIORS   = %w[propagates detects null_safe kleene none].to_set
-RESOLUTIONS      = %w[promote none].to_set
+RESOLUTIONS      = %w[promote none].to_set # set_returning rows; an operator row is "none"
+OPERATOR_RESOLUTIONS = %w[none].to_set
 VOLATILITIES     = %w[immutable stable volatile].to_set
 REQUIRED_FIELDS  = %w[name kind arity arg_families arg_resolution result null errors].freeze
 
@@ -217,7 +219,6 @@ def main
   range_ids  = (ranges["range"] || []).map { |r| r["id"] }.to_set
   error_codes = (registry["error"] || []).map { |e| e["code"] }.to_set
   promotion_families = (compare["promotion"] || []).map { |p| p["family"] }.to_set
-  comparable_pairs = (compare["comparable"] || []).map { |c| [c["left_family"], c["right_family"]] }.to_set
 
   operators = catalog["operator"] || []
   fail!("catalog.toml: no [[operator]] entries") if operators.empty?
@@ -270,16 +271,9 @@ def main
       fail!("operator #{id}: result #{result.inspect} is neither a scalar id, a reserved id (#{RESERVED_RESULTS.to_a.join('|')}), a concrete array `<scalar>[]`, nor a range id")
     end
 
-    # (5) arg_resolution; promote must reference a comparable pair + promotion rule
+    # (5) arg_resolution: an operator row runs at each of its type pairs as written (§8 item 14)
     res = op["arg_resolution"]
-    fail!("operator #{id}: arg_resolution #{res.inspect} not in (#{RESOLUTIONS.to_a.join('|')})") unless RESOLUTIONS.include?(res)
-    if res == "promote"
-      fail!("operator #{id}: arg_resolution=promote needs exactly two operand families") unless args.length == 2
-      fail!("operator #{id}: operand pair #{args.inspect} is not comparable in compare.toml") unless comparable_pairs.include?(args)
-      args.uniq.each do |fam|
-        fail!("operator #{id}: no promotion rule for family #{fam.inspect} in compare.toml") unless promotion_families.include?(fam)
-      end
-    end
+    fail!("operator #{id}: arg_resolution #{res.inspect} must be none (one registration per type pair)") unless OPERATOR_RESOLUTIONS.include?(res)
 
     # (6) null behavior
     fail!("operator #{id}: null #{op['null'].inspect} not in (#{NULL_BEHAVIORS.to_a.join('|')})") unless NULL_BEHAVIORS.include?(op["null"])
@@ -1149,23 +1143,23 @@ def family_members(scalar_by_id)
   scalar_by_id.values.group_by { |t| t["family"] }.transform_values { |ts| ts.map { |t| t["id"] } }
 end
 
-# The argument type tuples a `builtin` entry names on row `row`: its args, or every tuple of its
-# families' member types — on a row whose operands promote to a common type before it runs
-# (promoting?), only each member type with itself, the tuples its kernel runs at; a polymorphic
-# family stands for itself.
-def builtin_tuples(b, scalar_by_id, row)
+# The argument type tuples a `builtin` entry names: its args, or every tuple of its families'
+# member types (an operator row over a family pair runs at each member type pair, §8 item 14); a
+# polymorphic family stands for itself.
+def builtin_tuples(b, scalar_by_id)
   return [b["args"]] if b.key?("args")
 
   members = family_members(scalar_by_id)
   lists = b["families"].map { |f| POLYMORPHIC.include?(f) ? [f] : members.fetch(f, []) }
-  return lists[0].map { |t| [t] * lists.length } if promoting?(row)
-
   lists.empty? ? [[]] : lists[0].product(*lists[1..])
 end
 
-# Whether a catalog row's operands promote to one common type before its kernel runs
-# (arg_resolution = "promote" over one family, ../types/compare.toml).
-def promoting?(row) = row["arg_resolution"] == "promote" && row["arg_families"].uniq.length == 1
+# The type a `promoted` result names at argument types args: the higher-ranked of them
+# (scalars.toml rank), PostgreSQL's oprresult for every integer and float operator pair (int24pl
+# is int4, float48pl float8); a family without ranks has one member.
+def promoted_result(args, scalar_by_id)
+  args.max_by { |t| scalar_by_id.dig(t, "rank") || 0 }
+end
 
 # The catalog row a `builtin` entry names: by exact argument types ({ name, args }: the one row of
 # that name and arity whose families admit them) or as a whole row ({ name, families }).
@@ -1199,15 +1193,9 @@ end
 def check_kernel_builtin(k, b, operators, scalar_by_id, class_by_id)
   id = k["name"]
   row, sig = builtin_row(k, b, operators, scalar_by_id)
-  if b.key?("args") && promoting?(row) && b["args"].uniq.length != 1
-    fail!("kernel #{id}: builtin #{sig}: the row's operands promote to one type, so it never runs at a mixed tuple")
-  end
-  builtin_tuples(b, scalar_by_id, row).each do |args|
+  builtin_tuples(b, scalar_by_id).each do |args|
     result = row["result"]
-    if result == "promoted"
-      fail!("kernel #{id}: builtin #{sig}: a promoted result needs one argument type") unless args.uniq.length == 1
-      result = args.first
-    end
+    result = promoted_result(args, scalar_by_id) if result == "promoted"
     fail!("kernel #{id}: builtin #{sig}: result #{result.inspect} is not a scalar id") unless scalar_by_id.key?(result) || POLYMORPHIC.include?(result)
     args.each_with_index do |t, i|
       fail!("kernel #{id}: builtin #{sig}: argument #{i + 1} (#{t}) does not meet the kernel's contract") unless slot_admits?(k["args"][i], t, scalar_by_id, class_by_id)
@@ -1400,8 +1388,8 @@ end
 
 # (28) the row kernels (builtin-registration.md §7 step 6c item 1 (a)–(c)): every catalog operator
 # row, and every scalar function row no resolver hook types, has each of its argument type tuples
-# (builtin_tuples: the promoted ones for a promoting row, the families themselves for a polymorphic
-# one) implemented by exactly one kernel's `builtin` entry, and every [[window]] row each of its call
+# (builtin_tuples: every member type tuple, the families themselves for a polymorphic one)
+# implemented by exactly one kernel's `builtin` entry, and every [[window]] row each of its call
 # forms (window_forms) by exactly one window kernel's, and every [[aggregate]] row each of its
 # argument type tuples (aggregate_tuples) by exactly one aggregate kernel's (§8 item 12 (a)). The
 # [[set_returning]] rows are all typed by FROM resolver hooks (check 27). Returns the number of rows
@@ -1453,7 +1441,7 @@ def check_row_kernels(operators, windows, aggregates, scalars, kernels, hooks, r
   kernels.each do |k|
     k["builtin"].each do |b|
       row, = builtin_row(k, b, operators, scalar_by_id)
-      builtin_tuples(b, scalar_by_id, row).each { |args| covered[[row.object_id, args]] << k["name"] }
+      builtin_tuples(b, scalar_by_id).each { |args| covered[[row.object_id, args]] << k["name"] }
     end
   end
   rows = operators.select { |o| o["kind"] != "function" || !hooked.include?(o["name"]) }
@@ -1465,7 +1453,7 @@ def check_row_kernels(operators, windows, aggregates, scalars, kernels, hooks, r
 
       fail!("catalog.toml: #{what} #{sig}: family #{f} has no member types to implement") if family_members(scalar_by_id).fetch(f, []).empty?
     end
-    builtin_tuples({ "families" => o["arg_families"] }, scalar_by_id, o).each do |args|
+    builtin_tuples({ "families" => o["arg_families"] }, scalar_by_id).each do |args|
       ks = covered[[o.object_id, args]]
       fail!("catalog.toml: #{what} #{sig} has no kernel at (#{args.join(', ')}) (kernels.toml builtin)") if ks.empty?
       fail!("catalog.toml: #{what} #{sig} has more than one kernel at (#{args.join(', ')}): #{ks.join(', ')}") if ks.length > 1

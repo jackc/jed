@@ -143,7 +143,12 @@ schema_version = 1
 # (`+ - * / %`, unary `-`) and abs(). Each computes over the class's lane value and checks the
 # result against the class's range (22003 outside it): over a host type of the class the error is
 # the type's own ("value out of range for type money"), over a built-in integer the built-in's
-# ("bigint out of range").
+# ("bigint out of range"). A binary kernel also takes the narrower classes' values, whose lane
+# values are its own: each implements every operator type pair whose result is its class, as
+# PostgreSQL's int24pl is int4 arithmetic over an int2 argument (int32_add is i16 + i32, i32 + i16
+# and i32 + i32; builtin-registration.md §8 item 14). PostgreSQL's `%` has only the same-type
+# int2mod, int4mod and int8mod, a mixed pair reaching the wider one through the implicit cast;
+# jed's mixed `%` pairs bind that kernel directly (integer widening is free), observably the same.
 
 # int16_add: the sum.
 [[kernel]]
@@ -239,7 +244,7 @@ builtin = [{ name = "abs", args = ["i16"] }]
 # int32_add: the sum.
 [[kernel]]
 name = "int32_add"
-args = [{ classes = ["int32"] }, { classes = ["int32"] }]
+args = [{ classes = ["int16", "int32"] }, { classes = ["int16", "int32"] }]
 result = { classes = ["int32"] }
 volatility = "immutable"
 strict = true
@@ -247,12 +252,16 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "operator_eval"
-builtin = [{ name = "add", args = ["i32", "i32"] }]
+builtin = [
+  { name = "add", args = ["i16", "i32"] },
+  { name = "add", args = ["i32", "i16"] },
+  { name = "add", args = ["i32", "i32"] },
+]
 
 # int32_sub: the difference.
 [[kernel]]
 name = "int32_sub"
-args = [{ classes = ["int32"] }, { classes = ["int32"] }]
+args = [{ classes = ["int16", "int32"] }, { classes = ["int16", "int32"] }]
 result = { classes = ["int32"] }
 volatility = "immutable"
 strict = true
@@ -260,12 +269,16 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "operator_eval"
-builtin = [{ name = "sub", args = ["i32", "i32"] }]
+builtin = [
+  { name = "sub", args = ["i16", "i32"] },
+  { name = "sub", args = ["i32", "i16"] },
+  { name = "sub", args = ["i32", "i32"] },
+]
 
 # int32_mul: the product.
 [[kernel]]
 name = "int32_mul"
-args = [{ classes = ["int32"] }, { classes = ["int32"] }]
+args = [{ classes = ["int16", "int32"] }, { classes = ["int16", "int32"] }]
 result = { classes = ["int32"] }
 volatility = "immutable"
 strict = true
@@ -273,12 +286,16 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "operator_eval"
-builtin = [{ name = "mul", args = ["i32", "i32"] }]
+builtin = [
+  { name = "mul", args = ["i16", "i32"] },
+  { name = "mul", args = ["i32", "i16"] },
+  { name = "mul", args = ["i32", "i32"] },
+]
 
 # int32_div: the quotient truncated toward zero; 22012 for a zero divisor.
 [[kernel]]
 name = "int32_div"
-args = [{ classes = ["int32"] }, { classes = ["int32"] }]
+args = [{ classes = ["int16", "int32"] }, { classes = ["int16", "int32"] }]
 result = { classes = ["int32"] }
 volatility = "immutable"
 strict = true
@@ -286,12 +303,16 @@ traps = true
 preserves_equality = false
 errors = ["22003", "22012"]
 cost = "operator_eval"
-builtin = [{ name = "div", args = ["i32", "i32"] }]
+builtin = [
+  { name = "div", args = ["i16", "i32"] },
+  { name = "div", args = ["i32", "i16"] },
+  { name = "div", args = ["i32", "i32"] },
+]
 
 # int32_mod: the remainder, with the dividend's sign; 22012 for a zero divisor.
 [[kernel]]
 name = "int32_mod"
-args = [{ classes = ["int32"] }, { classes = ["int32"] }]
+args = [{ classes = ["int16", "int32"] }, { classes = ["int16", "int32"] }]
 result = { classes = ["int32"] }
 volatility = "immutable"
 strict = true
@@ -299,7 +320,11 @@ traps = true
 preserves_equality = false
 errors = ["22003", "22012"]
 cost = "operator_eval"
-builtin = [{ name = "mod", args = ["i32", "i32"] }]
+builtin = [
+  { name = "mod", args = ["i16", "i32"] },
+  { name = "mod", args = ["i32", "i16"] },
+  { name = "mod", args = ["i32", "i32"] },
+]
 
 # int32_neg: unary minus.
 [[kernel]]
@@ -330,7 +355,7 @@ builtin = [{ name = "abs", args = ["i32"] }]
 # int64_add: the sum.
 [[kernel]]
 name = "int64_add"
-args = [{ classes = ["int64"] }, { classes = ["int64"] }]
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
 result = { classes = ["int64"] }
 volatility = "immutable"
 strict = true
@@ -338,12 +363,18 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "operator_eval"
-builtin = [{ name = "add", args = ["i64", "i64"] }]
+builtin = [
+  { name = "add", args = ["i16", "i64"] },
+  { name = "add", args = ["i32", "i64"] },
+  { name = "add", args = ["i64", "i16"] },
+  { name = "add", args = ["i64", "i32"] },
+  { name = "add", args = ["i64", "i64"] },
+]
 
 # int64_sub: the difference.
 [[kernel]]
 name = "int64_sub"
-args = [{ classes = ["int64"] }, { classes = ["int64"] }]
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
 result = { classes = ["int64"] }
 volatility = "immutable"
 strict = true
@@ -351,12 +382,18 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "operator_eval"
-builtin = [{ name = "sub", args = ["i64", "i64"] }]
+builtin = [
+  { name = "sub", args = ["i16", "i64"] },
+  { name = "sub", args = ["i32", "i64"] },
+  { name = "sub", args = ["i64", "i16"] },
+  { name = "sub", args = ["i64", "i32"] },
+  { name = "sub", args = ["i64", "i64"] },
+]
 
 # int64_mul: the product.
 [[kernel]]
 name = "int64_mul"
-args = [{ classes = ["int64"] }, { classes = ["int64"] }]
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
 result = { classes = ["int64"] }
 volatility = "immutable"
 strict = true
@@ -364,12 +401,18 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "operator_eval"
-builtin = [{ name = "mul", args = ["i64", "i64"] }]
+builtin = [
+  { name = "mul", args = ["i16", "i64"] },
+  { name = "mul", args = ["i32", "i64"] },
+  { name = "mul", args = ["i64", "i16"] },
+  { name = "mul", args = ["i64", "i32"] },
+  { name = "mul", args = ["i64", "i64"] },
+]
 
 # int64_div: the quotient truncated toward zero; 22012 for a zero divisor.
 [[kernel]]
 name = "int64_div"
-args = [{ classes = ["int64"] }, { classes = ["int64"] }]
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
 result = { classes = ["int64"] }
 volatility = "immutable"
 strict = true
@@ -377,12 +420,18 @@ traps = true
 preserves_equality = false
 errors = ["22003", "22012"]
 cost = "operator_eval"
-builtin = [{ name = "div", args = ["i64", "i64"] }]
+builtin = [
+  { name = "div", args = ["i16", "i64"] },
+  { name = "div", args = ["i32", "i64"] },
+  { name = "div", args = ["i64", "i16"] },
+  { name = "div", args = ["i64", "i32"] },
+  { name = "div", args = ["i64", "i64"] },
+]
 
 # int64_mod: the remainder, with the dividend's sign; 22012 for a zero divisor.
 [[kernel]]
 name = "int64_mod"
-args = [{ classes = ["int64"] }, { classes = ["int64"] }]
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
 result = { classes = ["int64"] }
 volatility = "immutable"
 strict = true
@@ -390,7 +439,13 @@ traps = true
 preserves_equality = false
 errors = ["22003", "22012"]
 cost = "operator_eval"
-builtin = [{ name = "mod", args = ["i64", "i64"] }]
+builtin = [
+  { name = "mod", args = ["i16", "i64"] },
+  { name = "mod", args = ["i32", "i64"] },
+  { name = "mod", args = ["i64", "i16"] },
+  { name = "mod", args = ["i64", "i32"] },
+  { name = "mod", args = ["i64", "i64"] },
+]
 
 # int64_neg: unary minus.
 [[kernel]]

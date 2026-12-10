@@ -107,7 +107,7 @@ SELECT id FROM t WHERE a IS DISTINCT FROM b IS DISTINCT FROM b
 statement error 42883
 SELECT id FROM t WHERE (a = b) IS NOT DISTINCT FROM 1
 
-# Cross-type operands promote exactly like `=` (i16 vs i32 widen to i32).
+# Cross-type operands compare exactly like `=` (i16 vs i32, PostgreSQL's int24eq).
 statement ok
 CREATE TABLE w (id i32 PRIMARY KEY, s i16, n i32)
 
@@ -122,7 +122,8 @@ SELECT id FROM w WHERE s IS NOT DISTINCT FROM n ORDER BY id
 ----
 1
 
-# And an untyped literal that overflows the column's type traps 22003 at resolve, before
-# any row is scanned — the same literal range check `=` performs (types.md §6).
-statement error 22003
+# And an integer literal wider than the column's type is an i32 operand, never an overflow: no row is
+# not distinct from it (types.md §6).
+query I nosort
 SELECT id FROM w WHERE s IS NOT DISTINCT FROM 100000
+----

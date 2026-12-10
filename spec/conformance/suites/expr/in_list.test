@@ -136,13 +136,18 @@ SELECT id FROM t WHERE a IN ()
 statement error 42883
 SELECT id FROM t WHERE a IN (10, 'x')
 
-# An untyped integer-literal element too wide for the column's type traps at resolve, before
-# any row is scanned — the same literal range check `=` performs (types.md §6).
+# An integer-literal element wider than the column's type is an i32 element (int2 = int4), which no
+# i16 value equals — not an overflow (types.md §6).
 statement ok
 CREATE TABLE s16 (id i32 PRIMARY KEY, v i16)
 
-statement error 22003
-SELECT id FROM s16 WHERE v IN (1, 100000)
+statement ok
+INSERT INTO s16 VALUES (1, 1), (2, 32767)
+
+query I nosort
+SELECT id FROM s16 WHERE v IN (1, 100000) ORDER BY id
+----
+1
 
 # A flat 240-element list must remain executable when its OR expansion is deep.
 # The matching value is last: both present rows and the NULL row visit all 240

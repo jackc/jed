@@ -3767,6 +3767,13 @@ func (db *engine) gistBoundRows(tableName string, gb *gistBoundPlan, queries []*
 					return nil, 0, 0, 0, nil
 				}
 			}
+			// A query of another width of the key's family (an i32 beside an i16 key, an f64 beside
+			// an f32 one — a per-pair operator, builtin-registration.md §8 item 14) is the key's value
+			// when it converts exactly; otherwise no key equals it.
+			qv, ok := pointValue(c.scalarType, qv)
+			if !ok {
+				return nil, 0, 0, 0, nil
+			}
 			k, e := encodeKeyValue(c.scalarType, qv, nil)
 			if e != nil {
 				panic("a fixed-width GiST scalar key is infallible (no collation)")
@@ -4210,10 +4217,10 @@ func isConstSource(e *rExpr, pkType scalarType, siblingColumns columnRanges) boo
 		return pkType.IsDecimal()
 	case reConstInterval:
 		return pkType.IsInterval()
-	case reConstFloat32:
-		return pkType == scalarFloat32
-	case reConstFloat64:
-		return pkType == scalarFloat64
+	case reConstFloat32, reConstFloat64:
+		// Either width bounds either float key (a per-pair float comparison); encodeBoundKey
+		// converts it exactly or finds no equal key.
+		return pkType.IsFloat()
 	}
 	return false
 }
@@ -4376,9 +4383,9 @@ func encodeBoundKey(pkType scalarType, src *rExpr, params []Value, outer []store
 	case reConstDecimal:
 		return src.cDec.encodeKey(), false, true
 	case reConstFloat32:
-		return encodeFloat32Key(math.Float32bits(float32(src.cFloat))), false, true
+		return encodeValueKey(pkType, Float32Value(float32(src.cFloat)), coll)
 	case reConstFloat64:
-		return encodeFloat64Key(math.Float64bits(src.cFloat)), false, true
+		return encodeValueKey(pkType, Float64Value(src.cFloat), coll)
 	case reConstInterval:
 		return src.cIv.encodeKey(), false, true
 	case reParam:
@@ -4488,11 +4495,13 @@ func encodeValueKey(pkType scalarType, v Value, coll *compiledCollation) (key []
 		return k, false, err == nil
 	}
 	// A promoted source (an integer sibling/outer column against a decimal key, or a decimal one
-	// against an integer key — the comparison widened int → decimal) is first converted to the key's
-	// type, as an `= ANY` element is (pointValue, cost.md §3): an integer is the equal decimal; a
-	// decimal is that integer when it is integral and in range, else it equals no key (ok=false: an
-	// empty equality, a dropped range half-bound).
-	if (pkType.IsDecimal() && v.kind == ValInt) || (pkType.IsInteger() && v.kind == ValDecimal) {
+	// against an integer key — the comparison widened int → decimal) or a float of the other width (a
+	// per-pair float comparison, f32 = f64) is first converted to the key's type, as an `= ANY`
+	// element is (pointValue, cost.md §3): an integer is the equal decimal; a decimal is that integer
+	// when it is integral and in range; an f32 the equal f64; an f64 that f32 when exactly one, else
+	// it equals no key (ok=false: an empty equality, a dropped range half-bound).
+	if (pkType.IsDecimal() && v.kind == ValInt) || (pkType.IsInteger() && v.kind == ValDecimal) ||
+		(pkType.IsFloat() && (v.kind == ValFloat32 || v.kind == ValFloat64)) {
 		pv, ok := pointValue(pkType, v)
 		if !ok {
 			return nil, false, false

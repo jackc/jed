@@ -85,13 +85,19 @@ volatility     = "immutable"
 # arg_families    required family of each operand, by position, referencing a
 #                 `family` in ../types/scalars.toml. "any" = unconstrained.
 # arg_resolution  how a mixed-type operand pair is reconciled before the operator
-#                 runs, referencing ../types/compare.toml: "promote" = widen both
-#                 to the common type via the promotion tower; "none" = no reconcile.
+#                 runs. Every operator row is "none": a row over a family pair registers
+#                 once per member type pair, PostgreSQL's per-pair operators (int2 + int4,
+#                 float4 = float8), each running its own kernel at the pair's types
+#                 (kernels.toml) with no promotion first (builtin-registration.md §8 item 14).
+#                 "promote" (widen the arguments to their common type first) survives only on
+#                 the set_returning generate_series rows below.
 # result          result type: a scalar id from scalars.toml ("boolean"), OR a
-#                 reserved non-scalar id (functions.md): "promoted" = the common
-#                 promoted operand type (arithmetic). Comparisons/null tests/logical
-#                 connectives all yield "boolean"; unknown is represented as a NULL
-#                 boolean (the three-valued domain — types.md). A scalar function with a
+#                 reserved non-scalar id (functions.md): "promoted" = the operand pair's
+#                 common type, the higher-ranked of the two (arithmetic) — PostgreSQL's
+#                 oprresult for every integer and float pair (int24pl is int4, float48pl
+#                 float8). Comparisons/null tests/logical connectives all yield "boolean";
+#                 unknown is represented as a NULL boolean (the three-valued domain —
+#                 types.md). A scalar function with a
 #                 "text" result also CARRIES ITS ARGUMENTS' COLLATION (PostgreSQL's rule —
 #                 ../design/collation.md §1 "Function results"): each core reads this field,
 #                 so no per-core list of collation-propagating functions exists.
@@ -219,12 +225,13 @@ precedence     = 30
 errors         = []
 
 # --- comparison operators ----------------------------------------------------
-# Binary comparisons over the integer family. A mixed-width pair (e.g. i16 vs
-# i64) is widened to the common type by the promotion tower, then compared as
-# one integer (../types/compare.toml). Result is a boolean: any NULL operand
-# yields unknown (a NULL boolean) — NULL = NULL is unknown, equality is not
-# reflexive across NULL. No overflow is possible (widening is lossless; no
-# arithmetic). `<=`/`>=` are primitive operators here; that they equal `< OR =` /
+# Binary comparisons over the integer family, one registration per type pair as PostgreSQL
+# has int2 = int2 … int8 = int8 and the mixed int24eq … int84eq: a mixed-width pair compares
+# by value (no promotion first), and an integer literal operand is i32 or i64 as PostgreSQL
+# types it (an out-of-range literal never traps: `i16col = 100000` is false). Result is a
+# boolean: any NULL operand yields unknown (a NULL boolean) — NULL = NULL is unknown,
+# equality is not reflexive across NULL. No overflow is possible (widening is lossless;
+# no arithmetic). `<=`/`>=` are primitive operators here; that they equal `< OR =` /
 # `> OR =` under Kleene logic is reasoning recorded in functions.md, not a data
 # field. They bind between NOT and additive (precedence 35), non-associatively.
 # `ne` (`<>`) is the not-equal operator — the 3VL negation of `=` (it propagates
@@ -239,7 +246,7 @@ symbol         = "="
 kind           = "comparison"
 arity          = 2
 arg_families   = ["integer", "integer"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "boolean"
 null           = "propagates"
 precedence     = 35
@@ -254,7 +261,7 @@ symbol         = "<>"
 kind           = "comparison"
 arity          = 2
 arg_families   = ["integer", "integer"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "boolean"
 null           = "propagates"
 precedence     = 35
@@ -269,7 +276,7 @@ symbol         = "<"
 kind           = "comparison"
 arity          = 2
 arg_families   = ["integer", "integer"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "boolean"
 null           = "propagates"
 precedence     = 35
@@ -284,7 +291,7 @@ symbol         = ">"
 kind           = "comparison"
 arity          = 2
 arg_families   = ["integer", "integer"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "boolean"
 null           = "propagates"
 precedence     = 35
@@ -299,7 +306,7 @@ symbol         = "<="
 kind           = "comparison"
 arity          = 2
 arg_families   = ["integer", "integer"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "boolean"
 null           = "propagates"
 precedence     = 35
@@ -314,7 +321,7 @@ symbol         = ">="
 kind           = "comparison"
 arity          = 2
 arg_families   = ["integer", "integer"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "boolean"
 null           = "propagates"
 precedence     = 35
@@ -324,7 +331,7 @@ negator        = "<"
 
 # --- NULL-safe comparisons ---------------------------------------------------
 # `IS [NOT] DISTINCT FROM`: NULL-safe equality. Same integer operand contract as `=`
-# (a mixed-width pair is widened by the promotion tower, then compared as one integer),
+# (one registration per type pair, a mixed-width pair compared by value),
 # but NULL is treated as a comparable value instead of poisoning the result: `NULL IS
 # NOT DISTINCT FROM NULL` is TRUE, `1 IS DISTINCT FROM NULL` is TRUE, and the result is
 # ALWAYS a definite boolean — never unknown. That total NULL handling is the only thing
@@ -340,7 +347,7 @@ name           = "is_distinct_from"
 kind           = "comparison"
 arity          = 2
 arg_families   = ["integer", "integer"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "boolean"
 null           = "null_safe"
 precedence     = 35
@@ -352,7 +359,7 @@ name           = "is_not_distinct_from"
 kind           = "comparison"
 arity          = 2
 arg_families   = ["integer", "integer"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "boolean"
 null           = "null_safe"
 precedence     = 35
@@ -1428,11 +1435,16 @@ errors         = []
 
 # --- comparison operators (f64) ------------------------------------------
 # The float-family OVERLOAD of the comparisons (`=` < > <= >=, IS [NOT] DISTINCT FROM) over
-# f64 × f64. arg_resolution = "none" — one float type, no promotion (compare.toml).
+# each float type pair (f32 = f32, f32 = f64, f64 = f32, f64 = f64 — PostgreSQL's float4eq,
+# float48eq, float84eq, float8eq), a mixed pair compared at f64 with no cast node. A numeric
+# literal beside a float operand enters the float island as f64 (the cheaper literal row,
+# compare.toml), so `f32col = 1.1` compares the f32 value widened to f64 with 1.1, false as in
+# PostgreSQL.
 # Operands compare by the TOTAL order (compare.toml `float = "float-total-order"`): -0 = +0,
 # NaN = NaN, NaN largest — NOT raw IEEE (where NaN is unordered). So `NaN = NaN` is TRUE.
 # f64 vs ANY other family (incl. integer/decimal) is NOT comparable (compare.toml lists only
-# float × float) → 42804: float is strict, requiring an explicit cast (../design/float.md §3/§6).
+# float × float) → 42883 (no operator): float is strict, requiring an explicit cast
+# (../design/float.md §3/§6).
 # Same precedence (35) and NULL discipline as the other comparisons; no failure, errors = [].
 
 [[operator]]
@@ -1442,7 +1454,7 @@ symbol         = "="
 kind           = "comparison"
 arity          = 2
 arg_families   = ["float", "float"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "boolean"
 null           = "propagates"
 precedence     = 35
@@ -1457,7 +1469,7 @@ symbol         = "<>"
 kind           = "comparison"
 arity          = 2
 arg_families   = ["float", "float"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "boolean"
 null           = "propagates"
 precedence     = 35
@@ -1472,7 +1484,7 @@ symbol         = "<"
 kind           = "comparison"
 arity          = 2
 arg_families   = ["float", "float"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "boolean"
 null           = "propagates"
 precedence     = 35
@@ -1487,7 +1499,7 @@ symbol         = ">"
 kind           = "comparison"
 arity          = 2
 arg_families   = ["float", "float"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "boolean"
 null           = "propagates"
 precedence     = 35
@@ -1502,7 +1514,7 @@ symbol         = "<="
 kind           = "comparison"
 arity          = 2
 arg_families   = ["float", "float"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "boolean"
 null           = "propagates"
 precedence     = 35
@@ -1517,7 +1529,7 @@ symbol         = ">="
 kind           = "comparison"
 arity          = 2
 arg_families   = ["float", "float"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "boolean"
 null           = "propagates"
 precedence     = 35
@@ -1531,7 +1543,7 @@ name           = "is_distinct_from"
 kind           = "comparison"
 arity          = 2
 arg_families   = ["float", "float"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "boolean"
 null           = "null_safe"
 precedence     = 35
@@ -1543,7 +1555,7 @@ name           = "is_not_distinct_from"
 kind           = "comparison"
 arity          = 2
 arg_families   = ["float", "float"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "boolean"
 null           = "null_safe"
 precedence     = 35
@@ -1581,10 +1593,14 @@ precedence     = 35
 errors         = []
 
 # --- arithmetic operators ----------------------------------------------------
-# Binary integer arithmetic. A mixed-width pair is widened to the common type by
-# the promotion tower (arg_resolution = "promote"); the result type is that
-# common type (result = "promoted"), and a result outside the common type's range
-# traps 22003 (so i16 + i16 overflows at the i16 boundary, not i64's).
+# Binary integer arithmetic, one registration per type pair as PostgreSQL has int2pl, int24pl,
+# int42pl, int4pl, … int8pl: the result type is the pair's higher-ranked type (result =
+# "promoted", PostgreSQL's oprresult), and a result outside it traps 22003 (so i16 + i16
+# overflows at the i16 boundary, "smallint out of range"). An integer literal operand is i32 or
+# i64 as PostgreSQL types it, so `i16col + 1` is int2 + int4, an i32. PostgreSQL's `%` has
+# only the same-type int2mod, int4mod and int8mod, reaching a mixed pair through the implicit
+# widening cast; jed's integer widening is free, so its mixed `%` pairs run the wider type's
+# kernel directly, observably the same.
 # Any NULL operand yields NULL (null = "propagates"). Multiplicative binds tighter
 # than additive. Division and modulo additionally trap 22012 on a zero divisor;
 # integer division truncates toward zero and the remainder takes the dividend's
@@ -1597,7 +1613,7 @@ symbol         = "+"
 kind           = "arithmetic"
 arity          = 2
 arg_families   = ["integer", "integer"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "promoted"
 null           = "propagates"
 precedence     = 40
@@ -1610,7 +1626,7 @@ symbol         = "-"
 kind           = "arithmetic"
 arity          = 2
 arg_families   = ["integer", "integer"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "promoted"
 null           = "propagates"
 precedence     = 40
@@ -1623,7 +1639,7 @@ symbol         = "*"
 kind           = "arithmetic"
 arity          = 2
 arg_families   = ["integer", "integer"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "promoted"
 null           = "propagates"
 precedence     = 50
@@ -1636,7 +1652,7 @@ symbol         = "/"
 kind           = "arithmetic"
 arity          = 2
 arg_families   = ["integer", "integer"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "promoted"
 null           = "propagates"
 precedence     = 50
@@ -1644,7 +1660,7 @@ errors         = ["22003", "22012"]
 
 # The `%` (modulo) operator. PostgreSQL also spells this as the function `mod(a, b)`; jed accepts
 # that spelling by routing a two-arg `mod(...)` call to THIS operator in the resolver (so mod() and
-# `%` are observably identical — same promotion, kernels, and 22012/22003), rather than a separate
+# `%` are observably identical — same operand typing, kernels, and 22012/22003), rather than a separate
 # catalog function row. PG's mod() is integer/numeric only; jed additionally accepts mod(float), the
 # `%`-over-float extension (float.md §4, oracle_overrides.toml).
 [[operator]]
@@ -1654,7 +1670,7 @@ symbol         = "%"
 kind           = "arithmetic"
 arity          = 2
 arg_families   = ["integer", "integer"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "promoted"
 null           = "propagates"
 precedence     = 50
@@ -2213,8 +2229,11 @@ errors         = ["22008"]
 # The float-family OVERLOAD of the arithmetic operators. f64 ⊕ f64 → f64 for
 # + - * / % and unary -, each the IEEE 754 CORRECTLY-ROUNDED operation (round-ties-to-even),
 # evaluated ONE OP PER NODE in the tree-walking evaluator (so no FMA fusion — a G3 hazard in Go;
-# ../design/float.md §5). result = "promoted" (the common operand type = f64). NO cross-family
-# promotion: int/decimal × f64 is 42804 (compare.toml has no float promotion). The PG TRAP
+# ../design/float.md §5). One registration per float type pair, as PostgreSQL has float4pl,
+# float48pl, float84pl and float8pl; result = "promoted" (the pair's higher-ranked type: f32 ⊕ f32
+# is f32, any f64 operand f64), a mixed pair computed at f64 with no cast node. `%` (fmod, a jed
+# extension PostgreSQL lacks) takes the same four pairs. NO cross-family promotion: int/decimal ×
+# f64 is 42883, though a numeric LITERAL enters the float island as f64 (compare.toml). The PG TRAP
 # model: a FINITE result that overflows binary64 traps 22003; x/0 traps 22012 — finite arithmetic
 # never PRODUCES Inf/NaN (they are input-only and propagate by IEEE once present, §3). unary neg
 # only flips the sign bit (no overflow), but a NaN/Inf operand passes through, so errors = [].
@@ -2226,7 +2245,7 @@ symbol         = "+"
 kind           = "arithmetic"
 arity          = 2
 arg_families   = ["float", "float"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "promoted"
 null           = "propagates"
 precedence     = 40
@@ -2239,7 +2258,7 @@ symbol         = "-"
 kind           = "arithmetic"
 arity          = 2
 arg_families   = ["float", "float"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "promoted"
 null           = "propagates"
 precedence     = 40
@@ -2252,7 +2271,7 @@ symbol         = "*"
 kind           = "arithmetic"
 arity          = 2
 arg_families   = ["float", "float"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "promoted"
 null           = "propagates"
 precedence     = 50
@@ -2265,7 +2284,7 @@ symbol         = "/"
 kind           = "arithmetic"
 arity          = 2
 arg_families   = ["float", "float"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "promoted"
 null           = "propagates"
 precedence     = 50
@@ -2278,7 +2297,7 @@ symbol         = "%"
 kind           = "arithmetic"
 arity          = 2
 arg_families   = ["float", "float"]
-arg_resolution = "promote"
+arg_resolution = "none"
 result         = "promoted"
 null           = "propagates"
 precedence     = 50

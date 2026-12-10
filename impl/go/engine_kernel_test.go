@@ -109,7 +109,7 @@ func TestEngineKernelsEnumeration(t *testing.T) {
 		byName[info.Name] = info
 	}
 	add := byName["int64_add"]
-	if !slices.Equal(add.Args[0].Classes, []string{"int64"}) || !slices.Equal(add.Args[0].Types, []string{"i64"}) ||
+	if !slices.Equal(add.Args[0].Classes, []string{"int16", "int32", "int64"}) || !slices.Equal(add.Args[0].Types, []string{"i16", "i32", "i64"}) ||
 		!add.Traps || add.PreservesEquality || add.Volatility != VolatilityImmutable || !add.Strict ||
 		!slices.Equal(add.Errors, []string{"22003"}) || add.Cost != costs.OperatorEval {
 		t.Fatalf("int64_add: %+v", add)
@@ -142,13 +142,13 @@ func TestEngineKernelContract(t *testing.T) {
 		kernel        string
 		code, message string
 	}{
-		{[]string{"text", "money"}, "money", "int64_add", "22023", "engine kernel int64_add does not accept text as argument 1 (it takes a type of class int64)"},
-		{[]string{"money", "small"}, "money", "int64_add", "22023", "engine kernel int64_add does not accept small as argument 2"},
-		{[]string{"money", "i32"}, "money", "int64_add", "22023", "does not accept i32 as argument 2"},
+		{[]string{"text", "money"}, "money", "int64_add", "22023", "engine kernel int64_add does not accept text as argument 1 (it takes a type of class int16 or a type of class int32 or a type of class int64)"},
+		{[]string{"small", "money"}, "i32", "int32_add", "22023", "engine kernel int32_add does not accept money as argument 2"},
+		{[]string{"small", "i64"}, "i32", "int32_add", "22023", "does not accept i64 as argument 2"},
 		{[]string{"money", "money"}, "i32", "int64_add", "22023", "engine kernel int64_add does not return i32 (it returns a type of class int64)"},
 		{[]string{"money", "money"}, "text", "int64_add", "22023", "does not return text"},
 		{[]string{"money"}, "money", "int64_add", "22023", "engine kernel int64_add takes 2 arguments, not 1"},
-		{[]string{"small", "small"}, "small", "int64_add", "22023", "does not accept small as argument 1"},
+		{[]string{"money", "money"}, "i32", "int32_add", "22023", "does not accept money as argument 1"},
 		{[]string{"money", "money", "money"}, "money", "int64_add", "22023", "takes 2 arguments, not 3"},
 		{[]string{"money"}, "text", "text_upper", "22023", "engine kernel text_upper does not accept money as argument 1 (it takes text)"},
 		{[]string{"text"}, "money", "text_upper", "22023", "engine kernel text_upper does not return money (it returns text)"},
@@ -687,7 +687,7 @@ func TestOperatorRowKernels(t *testing.T) {
 		{"sub", 2, rt(scalarTimestamp), null, scalarInterval, "timestamp_sub"},
 		{"eq", 2, null, null, scalarNone, ""},
 		{"eq", 2, rt(scalarDate), rt(scalarDate), scalarNone, ""},
-		{"add", 2, rt(scalarInt16), rt(scalarInt64), scalarNone, ""}, // a promoting row runs at one type
+		{"add", 2, rt(scalarInt16), rt(scalarInt64), scalarNone, "int64_add"}, // a per-pair row (int28pl) runs at its pair
 	}
 	for _, c := range cases {
 		got := ""

@@ -324,20 +324,6 @@ file = "types/float.test"
 sql = "CREATE TABLE bad (k f64 PRIMARY KEY)"
 reason = "jed: a float PRIMARY KEY is rejected this slice (0A000), the documented narrowing every non-integer type takes — the float-order-preserving key encoding is authored but unexercised (float.md §10, encoding.md §2.8). PostgreSQL allows a double precision primary key."
 
-# --- a bare decimal literal against an f32 operand: jed's literal adaptation (float.md §4) types the
-# literal at the CONTEXT width, so `real_col = 0.1` compares two binary32 values. PostgreSQL has no
-# `real = numeric` operator; it compares both sides as double precision, where the widened binary32
-# nearest 0.1 never equals the double nearest 0.1. (At f64 the two engines agree.)
-[[override]]
-file = "types/float_literal_adaptation.test"
-sql = "SELECT id FROM t WHERE c = 0.1"
-reason = "jed: a bare decimal literal compared with an f32 operand adapts to f32 (float.md §4 literal adaptation: the nearest binary value at the context width), so the stored f32 0.1 equals it and row 1 matches. PostgreSQL resolves real = numeric as double precision = double precision, comparing 0.10000000149011612 with 0.1, and returns no row. A documented literal-typing divergence."
-
-[[override]]
-file = "types/float_literal_adaptation.test"
-sql = "SELECT id FROM t WHERE 0.1 = ANY(a)"
-reason = "jed: the bare decimal scalar of `x = ANY(f32[])` adapts to the f32 element type (float.md §4; array-functions.md §11.3 — the comparison operators' literal adaptation), so the stored f32 0.1 element matches and row 1 is returned. PostgreSQL compares numeric with real as double precision, where the widened binary32 0.1 differs from the double 0.1, and returns no row. A documented literal-typing divergence."
-
 # --- DROP TYPE ... CASCADE of a type a table column uses is not supported (composite.md §7). PG drops
 # the type and the column depending on it; jed rejects that CASCADE 0A000 (it drops only views).
 [[override]]
@@ -536,17 +522,12 @@ file = "types/array.test"
 sql = "CREATE TABLE k (xs i32[] PRIMARY KEY)"
 reason = "jed: an array PRIMARY KEY is rejected 0A000 this slice (the order-preserving array key encoding is authored but unexercised — array.md §12). PostgreSQL allows an array primary key, so it does NOT raise. A documented narrowing."
 
-# --- not_equal.test: `<>` inherits `=`'s deliberate strict-typing divergences (the same three
+# --- not_equal.test: `<>` inherits `=`'s deliberate strict-typing divergences (the same ones
 # the sibling is_distinct_from.test exhibits), registered to keep the ledger complete.
 [[override]]
 file = "expr/not_equal.test"
 sql = "SELECT id FROM t WHERE a <> 'x'"
 reason = "jed: i32 vs a text literal is not comparable — the strict type system (§4) types 'x' text and has no `i32 <> text` operator (42883) rather than coercing the literal. PostgreSQL coerces 'x' to integer and fails parsing it, raising 22P02. Both reject; the codes differ."
-
-[[override]]
-file = "expr/not_equal.test"
-sql = "SELECT id FROM w WHERE s <> 100000"
-reason = "jed: an untyped literal adapts to the sibling column's type, so 100000 against an i16 column overflows and traps 22003 at resolve, before any row is scanned (the literal range check `=` performs — types.md §6). PostgreSQL types 100000 as int4, promotes the int2 column, and raises no error. A standing, documented divergence."
 
 [[override]]
 file = "expr/not_equal.test"
@@ -685,21 +666,11 @@ file = "expr/between.test"
 sql = "SELECT id FROM t WHERE a BETWEEN 1 AND 'x'"
 reason = "jed: a cross-family BETWEEN bound has no comparison operator, 42883 (strict typing — no implicit text->int coercion). PostgreSQL coerces 'x' to integer and reports 22P02 invalid input syntax. A standing strict-typing divergence."
 
-[[override]]
-file = "expr/between.test"
-sql = "SELECT id FROM s16 WHERE v BETWEEN 1 AND 100000"
-reason = "jed: an untyped literal bound adapts to the i16 column's type, so 100000 overflows and traps 22003 at resolve (types.md §6). PostgreSQL types 100000 as int4 and promotes the int2 column, raising no error. A standing divergence."
-
-# --- cross-family element / too-wide literal in IN (strict typing; mirror of BETWEEN).
+# --- cross-family element in IN (strict typing; mirror of BETWEEN).
 [[override]]
 file = "expr/in_list.test"
 sql = "SELECT id FROM t WHERE a IN (10, 'x')"
 reason = "jed: a cross-family IN element has no `=` operator, 42883 (strict typing). PostgreSQL coerces 'x' to integer and reports 22P02. A standing strict-typing divergence."
-
-[[override]]
-file = "expr/in_list.test"
-sql = "SELECT id FROM s16 WHERE v IN (1, 100000)"
-reason = "jed: an untyped literal element adapts to the i16 column's type, so 100000 overflows and traps 22003 at resolve. PostgreSQL types it as int4 and promotes the column, raising no error. A standing divergence."
 
 # --- bytea: string-into-int, malformed hex input, bytea PK.
 [[override]]
@@ -877,12 +848,6 @@ file = "dml/insert_select.test"
 sql = "INSERT INTO log_dst SELECT a FROM src_c WHERE id < 0"
 reason = "jed: with no column list the SELECT must project one column per table column, so too few is 42601 (grammar.md §24, the §12 VALUES rule). PostgreSQL fills the omitted trailing column(s) with their declared default (here NULL) and accepts the insert. A documented surface narrowing."
 
-# --- expr/is_distinct_from.test: `IS [NOT] DISTINCT FROM` inherits `=`'s literal-typing divergence.
-[[override]]
-file = "expr/is_distinct_from.test"
-sql = "SELECT id FROM w WHERE s IS NOT DISTINCT FROM 100000"
-reason = "jed: an untyped literal adapts to the sibling column's type, so 100000 against an i16 column overflows and traps 22003 at resolve, before any row is scanned (the literal range check, types.md §6). PostgreSQL types 100000 as int4, promotes the int2 column, and raises no error. A standing divergence (the `=`/`<>` precedent)."
-
 # --- expr/scalar_functions.test: jed's round(int) returns decimal; DISTINCT in a scalar fn.
 [[override]]
 file = "expr/scalar_functions.test"
@@ -953,27 +918,6 @@ reason = "jed: a `$N` in a select-list slot that cannot be typed from any contex
 file = "subquery/errors.test"
 sql = "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = $1)"
 reason = "jed: a `$N` typed by an inner context is inferred, so the statement expects one parameter; the no-parameter conformance harness supplies none -> 42601 (wrong parameter count). PostgreSQL reports 42P02 (no parameter $1). Both reject; the codes differ."
-
-# --- types/literals.test: untyped literal adapts to the compared column's type, then overflows.
-[[override]]
-file = "types/literals.test"
-sql = "SELECT id FROM t WHERE small = 100000"
-reason = "jed: an untyped literal adapts to the compared column's type, so 100000 overflows the i16 column and traps 22003 at resolve, before any row is scanned (types.md §6). PostgreSQL types 100000 as int4 and promotes the int2 column, raising no error. A standing strict-typing divergence."
-
-[[override]]
-file = "types/literals.test"
-sql = "SELECT id FROM t WHERE small < 100000"
-reason = "jed: the same i16 literal-overflow 22003 as the `=` case, here on an ordering comparison — the literal range check fires at resolve regardless of operator (types.md §6). PostgreSQL promotes the column to int4 and raises no error."
-
-[[override]]
-file = "types/literals.test"
-sql = "SELECT id FROM t WHERE small > 100000"
-reason = "jed: the same i16 literal-overflow 22003 (types.md §6). PostgreSQL promotes the column to int4 and raises no error."
-
-[[override]]
-file = "types/literals.test"
-sql = "SELECT id FROM t WHERE id = 5000000000"
-reason = "jed: the untyped literal adapts to the i32 column `id`, and 5000000000 fits i64 but not i32, so it traps 22003 at resolve (types.md §6). PostgreSQL types it as int8 and promotes the int4 column, returning an (empty) result with no error. A standing divergence."
 
 # --- types/text.test: the strict-typing / text-PK narrowings.
 #
@@ -1610,21 +1554,15 @@ reason = "jed unifies repeated scalar integer parameter constraints at their wid
 
 [[override]]
 file = "params/binding.test"
-sql = "SELECT id FROM narrow WHERE id = $1 OR $1 = 5"
-params = "2147483648"
-reason = "jed's two bare adaptable operands default locally to i64; that use widens the repeated i32 parameter constraint to i64 (api.md §5), so 2147483648 is a valid binding and matches no row. PostgreSQL retains its first integer parameter type and raises 22003 at EXECUTE."
-
-[[override]]
-file = "params/binding.test"
 sql = "SELECT id FROM narrow_key WHERE id = $1 AND $1 < 100000"
 params = "40000"
-reason = "jed widens the repeated parameter's i16 key context with its bare-literal i64 context (api.md §5), so 40000 is a valid binding and an out-of-range indexed-key miss. PostgreSQL retains its first smallint parameter type and raises 22003 at EXECUTE."
+reason = "jed widens the repeated parameter's i16 key context with the i32 context of its bare-literal sibling (api.md §5; an integer literal is i32, types.md §6), so 40000 is a valid binding and an out-of-range indexed-key miss. PostgreSQL retains its first smallint parameter type and raises 22003 at EXECUTE."
 
 [[override]]
 file = "params/binding.test"
 sql = "SELECT id FROM narrow_key WHERE id = $1 AND $1 < 100000"
 params = "-40000"
-reason = "jed widens the repeated parameter's i16 key context with its bare-literal i64 context (api.md §5), so -40000 is a valid binding and an out-of-range indexed-key miss. PostgreSQL retains its first smallint parameter type and raises 22003 at EXECUTE."
+reason = "jed widens the repeated parameter's i16 key context with the i32 context of its bare-literal sibling (api.md §5; an integer literal is i32, types.md §6), so -40000 is a valid binding and an out-of-range indexed-key miss. PostgreSQL retains its first smallint parameter type and raises 22003 at EXECUTE."
 
 [[override]]
 file = "params/binding.test"

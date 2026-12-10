@@ -261,7 +261,15 @@ func familyParamType(family string) (scalarType, bool) {
 // scalar-type id (e.g. "decimal", "f64", "interval", "i16", "timestamptz", "uuid").
 func scalarResultType(code string, tys []resolvedType) scalarType {
 	if code == "promoted" {
-		return resolvedScalarType(tys[0])
+		// The operand types' common type, the higher-ranked (PostgreSQL's oprresult for every
+		// integer and float operator pair: int24pl is int4, float48pl float8).
+		res := resolvedScalarType(tys[0])
+		for _, t := range tys[1:] {
+			if st := resolvedScalarType(t); st.Rank() > res.Rank() {
+				res = st
+			}
+		}
+		return res
 	}
 	ty, ok := scalarTypeFromName(code)
 	if !ok {
@@ -1798,11 +1806,17 @@ func resolveScalarArrayOperands(s *scope, lhs, array exprNode, ag *aggCtx, param
 			}
 		}
 	}
-	// If the array resolved to E[] and `x` is an adaptable bare literal, adapt `x` to E (with a
-	// range check) — exactly the operand pairing `=` uses (`5 = ANY(i32[]_col)` lands `x` on i32).
+	// If the array resolved to E[] and `x` is an adaptable bare literal, resolve `x` beside E exactly
+	// as `=` pairs its operands (resolveOperatorOperand): a numeric literal keeps PostgreSQL's type
+	// (`100000 = ANY(i16[]_col)` is int4 = int2, `0.1 = ANY(f32[]_col)` f64 = f32), anything else
+	// adapts to E.
 	if at.kind == rtArray && isAdaptableOperand(lhs) {
 		if h, ok := elemScalarHint(*at.elem); ok {
-			if rl, lt, err = resolve(s, lhs, &h, ag, params); err != nil {
+			hint := &h
+			if at.elem.kind == rtInt || isFloatKind(at.elem.kind) {
+				hint = operatorOperandHint(lhs, *at.elem)
+			}
+			if rl, lt, err = resolve(s, lhs, hint, ag, params); err != nil {
 				return nil, resolvedType{}, nil, resolvedType{}, err
 			}
 		}

@@ -6,14 +6,17 @@
 #
 # The widening is metered and planned identically in every core:
 #   - A comparison operator (= <> < <= > >=, IS [NOT] DISTINCT FROM, and the IN-list / BETWEEN /
-#     simple-CASE comparisons that desugar to them), an arithmetic operator, and a float function
-#     that computes at f64 wrap the f32 operand in an implicit f32 → f64 CAST node, which charges
-#     one operator_eval each time it is evaluated. Two f32 operands need no cast.
+#     simple-CASE comparisons that desugar to them) and an arithmetic operator are PostgreSQL's
+#     per-pair operator (float48eq, float84pl, …): one node that widens inside and charges one
+#     operator_eval, like a same-width pair — no cast node. A float function that computes at f64
+#     wraps its f32 argument in an implicit f32 → f64 CAST node, one operator_eval each time.
 #   - A comparison inside one node against values it did not resolve as operands — NULLIF, a row
 #     or record comparison, = ANY / ALL over an array or a subquery, IN (subquery) — widens the
 #     values inside that node and charges nothing extra (as the set-operation unification does).
-#   - A cast operand is not a key source, so `f32col = f64value` (or the reverse) never bounds an
-#     index or an index-nested-loop inner: it scans, and the comparison is the residual filter.
+#   - A key of one width bounds by a value of the other converted exactly: an f32 value is the
+#     equal f64; an f64 value is that f32 when exactly one, else it equals no f32 key (an empty
+#     equality, a dropped range half-bound). So `f32col = f64value` (or the reverse) bounds an index
+#     or an index-nested-loop inner like a same-width pair.
 # Oracle-checked against PostgreSQL 18 (rows only — cost is jed's). Format: ../../../design/conformance.md.
 # requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.order_by, query.qualified_column, query.join_inner, query.join_left, query.join_using, query.hash_join, query.index_nested_loop, query.subquery_scalar, query.subquery_in, query.subquery_exists, query.subquery_correlated, query.subquery_quantified, query.aggregates, query.aggregate_filter, query.group_by, query.group_by_expr, query.union, query.is_distinct_from, types.composite_bare_row, expr.in_list, expr.between, expr.case, expr.nullif, expr.arithmetic, expr.unary_minus, cast.operator, cast.string_literal, types.i32, types.f32, types.f64, types.array, null.three_valued, resource.cost_metering
 
@@ -35,10 +38,10 @@ CREATE INDEX u_a ON u (a)
 statement ok
 CREATE INDEX u_b ON u (b)
 
-# --- comparison operators: one cast per mixed comparison ------------------------------------------
+# --- comparison operators: one node per mixed comparison ------------------------------------------
 
-# 1 page + 7 scanned + 7 produced + 4 compares × 7 + 4 casts × 7 = 71.
-# cost: 71
+# 1 page + 7 scanned + 7 produced + 4 compares × 7 = 43.
+# cost: 43
 query IBBBB nosort
 SELECT id, a = b, a < b, b > a, a <> b FROM t ORDER BY id
 ----
@@ -78,7 +81,7 @@ NULL
 NULL
 NULL
 
-# cost: 26
+# cost: 19
 query I nosort
 SELECT id FROM t WHERE a = b ORDER BY id
 ----
@@ -96,7 +99,7 @@ false
 false
 true
 
-# Same-width f32 operands (a literal adapts to the f32 column) take no cast.
+# Same-width f32 operands (1.5 is exactly an f32, so `a = 1.5` compares at f32).
 # cost: 43
 query BBBB nosort
 SELECT a = a, a < a, a = 1.5, a > 0.5::f32 FROM t ORDER BY id
@@ -130,7 +133,7 @@ NULL
 NULL
 NULL
 
-# cost: 29
+# cost: 22
 query B nosort
 SELECT a IS DISTINCT FROM b FROM t ORDER BY id
 ----
@@ -142,7 +145,7 @@ false
 true
 true
 
-# cost: 29
+# cost: 22
 query B nosort
 SELECT a IS NOT DISTINCT FROM b FROM t ORDER BY id
 ----
@@ -154,8 +157,8 @@ true
 false
 false
 
-# IN (list), NOT IN, BETWEEN and simple CASE desugar to comparisons, each casting its f32 operand.
-# cost: 42
+# IN (list), NOT IN, BETWEEN and simple CASE desugar to comparisons, each a mixed-pair operator.
+# cost: 32
 query B nosort
 SELECT a IN (b, 2.0::f64) FROM t ORDER BY id
 ----
@@ -167,7 +170,7 @@ true
 false
 NULL
 
-# cost: 49
+# cost: 39
 query B nosort
 SELECT a NOT IN (b, 2.0::f64) FROM t ORDER BY id
 ----
@@ -179,7 +182,7 @@ false
 true
 NULL
 
-# cost: 48
+# cost: 35
 query B nosort
 SELECT a BETWEEN b AND 2.0::f64 FROM t ORDER BY id
 ----
@@ -191,7 +194,7 @@ false
 false
 NULL
 
-# cost: 36
+# cost: 29
 query I nosort
 SELECT CASE a WHEN b THEN 1 ELSE 0 END FROM t ORDER BY id
 ----
@@ -203,7 +206,7 @@ SELECT CASE a WHEN b THEN 1 ELSE 0 END FROM t ORDER BY id
 0
 0
 
-# cost: 33
+# cost: 26
 query B nosort
 SELECT a = (SELECT b FROM u WHERE id = 1) FROM t ORDER BY id
 ----
@@ -215,9 +218,9 @@ false
 false
 NULL
 
-# --- arithmetic and functions: the result is f64, one cast per f32 operand ------------------------
+# --- arithmetic and functions: the result is f64; a function casts its f32 argument ---------------
 
-# cost: 29
+# cost: 22
 query R nosort
 SELECT a + b FROM t ORDER BY id
 ----
@@ -229,7 +232,7 @@ Infinity
 -Infinity
 NULL
 
-# cost: 29
+# cost: 22
 query R nosort
 SELECT b - a FROM t ORDER BY id
 ----
@@ -248,7 +251,7 @@ SELECT 0.1::f32 * 3::f32, 0.1::f32 * 3::f64
 0.3
 0.30000000447034836
 
-# cost: 36
+# cost: 29
 query R nosort
 SELECT -a + b FROM t ORDER BY id
 ----
@@ -286,19 +289,19 @@ SELECT power(2::f32, 0.5::f32), power(0.1::f32, 2::f64)
 1.4142135623730951
 0.010000000298023226
 
-# cost: 27
+# cost: 24
 query R nosort
 SELECT sum(a + b) FROM t WHERE id IN (1, 2, 4)
 ----
 3.200000001490116
 
-# cost: 24
+# cost: 17
 query R nosort
 SELECT max(a) FILTER (WHERE a < b) FROM t
 ----
 -Infinity
 
-# cost: 32
+# cost: 25
 query BI nosort
 SELECT a = b AS eq, count(*) FROM t GROUP BY a = b ORDER BY 1
 ----
@@ -473,30 +476,30 @@ INSERT INTO u SELECT 1000 + n, NULL, NULL FROM generate_series(1, 60) AS n
 statement ok
 ANALYZE u
 
-# --- access paths: a widened key never bounds; a cast literal folds -------------------------------
+# --- access paths: a probe of the other width converts exactly ------------------------------------
 
-# u_a holds f32 keys; the f64 probe is compared after widening, so it scans (16777217 as f32 is
-# 16777216, which equals no f64 16777217).
-# cost: 197
+# u_a holds f32 keys; the f64 probe 1.5 is exactly an f32, so it probes u_a. 16777217 is no f32
+# (16777217 stored as f32 is 16777216, which equals no f64 16777217), so the equality is empty.
+# cost: 37
 query I nosort
 SELECT id FROM u WHERE a = 1.5::f64 ORDER BY id
 ----
 1
 
-# cost: 196
+# cost: 0
 query I nosort
 SELECT id FROM u WHERE a = 16777217::f64 ORDER BY id
 ----
 
 # An f32 literal against the f64 key folds at plan time (planner.md §3.7) to a constant the u_b
-# index probes, like a plain literal.
+# index probes as the equal f64, like a plain literal.
 # cost: 37
 query I nosort
 SELECT id FROM u WHERE b = 1.5::f32 ORDER BY id
 ----
 1
 
-# cost: 200
+# cost: 135
 query I nosort
 SELECT id FROM u WHERE a > 0.1::f64 ORDER BY id
 ----
@@ -512,22 +515,22 @@ SELECT id FROM u WHERE b < 0.1::f32 ORDER BY id
 2
 4
 
-# cost: 583
+# cost: 39
 query I nosort
 SELECT id FROM u WHERE a IN (1.5::f64, 0.1::f64, 16777217::f64) ORDER BY id
 ----
 1
 
-# A same-width f32 equality does bound the f32 index.
+# A same-width f32 equality bounds the f32 index too.
 # cost: 37
 query I nosort
 SELECT id FROM u WHERE a = 1.5 ORDER BY id
 ----
 1
 
-# --- joins: the mixed pair is a residual filter, never an index-nested-loop or hash key ------------
+# --- joins: the mixed pair keys an index-nested-loop inner (never a hash key) ---------------------
 
-# cost: 987
+# cost: 122
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON t.a = u.b
 ----
@@ -538,7 +541,7 @@ SELECT t.id, u.id FROM t JOIN u ON t.a = u.b
 4
 4
 
-# cost: 987
+# cost: 121
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON t.b = u.a
 ----
@@ -549,7 +552,7 @@ SELECT t.id, u.id FROM t JOIN u ON t.b = u.a
 4
 4
 
-# cost: 991
+# cost: 125
 query II rowsort
 SELECT t.id, u.id FROM t LEFT JOIN u ON t.b = u.a
 ----
@@ -568,7 +571,7 @@ NULL
 7
 NULL
 
-# cost: 1393
+# cost: 131
 query I nosort
 SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.b) ORDER BY id
 ----
@@ -576,7 +579,7 @@ SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.b) ORDER BY id
 3
 4
 
-# cost: 1393
+# cost: 132
 query I nosort
 SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a) ORDER BY id
 ----
@@ -584,7 +587,7 @@ SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a) ORDER BY id
 3
 4
 
-# A same-width f32 join key takes no cast.
+# A same-width f32 join key.
 # cost: 158
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON t.a = u.a

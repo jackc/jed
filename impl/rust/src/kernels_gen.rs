@@ -357,13 +357,13 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         name: "int32_add",
         args: &[
             EngineKernelSlot {
-                classes: &[LayoutClass::Int32],
-                builtins: &["i32"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32],
+                builtins: &["i16", "i32"],
                 polymorphic: "",
             },
             EngineKernelSlot {
-                classes: &[LayoutClass::Int32],
-                builtins: &["i32"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32],
+                builtins: &["i16", "i32"],
                 polymorphic: "",
             },
         ],
@@ -389,23 +389,35 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
-        builtin: &[EngineKernelBuiltin {
-            name: "add",
-            types: &["i32", "i32"],
-            families: false,
-        }],
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "add",
+                types: &["i16", "i32"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "add",
+                types: &["i32", "i16"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "add",
+                types: &["i32", "i32"],
+                families: false,
+            },
+        ],
     },
     EngineKernelRow {
         name: "int32_sub",
         args: &[
             EngineKernelSlot {
-                classes: &[LayoutClass::Int32],
-                builtins: &["i32"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32],
+                builtins: &["i16", "i32"],
                 polymorphic: "",
             },
             EngineKernelSlot {
-                classes: &[LayoutClass::Int32],
-                builtins: &["i32"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32],
+                builtins: &["i16", "i32"],
                 polymorphic: "",
             },
         ],
@@ -431,23 +443,35 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
-        builtin: &[EngineKernelBuiltin {
-            name: "sub",
-            types: &["i32", "i32"],
-            families: false,
-        }],
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "sub",
+                types: &["i16", "i32"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "sub",
+                types: &["i32", "i16"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "sub",
+                types: &["i32", "i32"],
+                families: false,
+            },
+        ],
     },
     EngineKernelRow {
         name: "int32_mul",
         args: &[
             EngineKernelSlot {
-                classes: &[LayoutClass::Int32],
-                builtins: &["i32"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32],
+                builtins: &["i16", "i32"],
                 polymorphic: "",
             },
             EngineKernelSlot {
-                classes: &[LayoutClass::Int32],
-                builtins: &["i32"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32],
+                builtins: &["i16", "i32"],
                 polymorphic: "",
             },
         ],
@@ -473,23 +497,35 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
-        builtin: &[EngineKernelBuiltin {
-            name: "mul",
-            types: &["i32", "i32"],
-            families: false,
-        }],
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "mul",
+                types: &["i16", "i32"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "mul",
+                types: &["i32", "i16"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "mul",
+                types: &["i32", "i32"],
+                families: false,
+            },
+        ],
     },
     EngineKernelRow {
         name: "int32_div",
         args: &[
             EngineKernelSlot {
-                classes: &[LayoutClass::Int32],
-                builtins: &["i32"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32],
+                builtins: &["i16", "i32"],
                 polymorphic: "",
             },
             EngineKernelSlot {
-                classes: &[LayoutClass::Int32],
-                builtins: &["i32"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32],
+                builtins: &["i16", "i32"],
                 polymorphic: "",
             },
         ],
@@ -515,23 +551,35 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
-        builtin: &[EngineKernelBuiltin {
-            name: "div",
-            types: &["i32", "i32"],
-            families: false,
-        }],
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "div",
+                types: &["i16", "i32"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "div",
+                types: &["i32", "i16"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "div",
+                types: &["i32", "i32"],
+                families: false,
+            },
+        ],
     },
     EngineKernelRow {
         name: "int32_mod",
         args: &[
             EngineKernelSlot {
-                classes: &[LayoutClass::Int32],
-                builtins: &["i32"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32],
+                builtins: &["i16", "i32"],
                 polymorphic: "",
             },
             EngineKernelSlot {
-                classes: &[LayoutClass::Int32],
-                builtins: &["i32"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32],
+                builtins: &["i16", "i32"],
                 polymorphic: "",
             },
         ],
@@ -557,11 +605,23 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
-        builtin: &[EngineKernelBuiltin {
-            name: "mod",
-            types: &["i32", "i32"],
-            families: false,
-        }],
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "mod",
+                types: &["i16", "i32"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "mod",
+                types: &["i32", "i16"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "mod",
+                types: &["i32", "i32"],
+                families: false,
+            },
+        ],
     },
     EngineKernelRow {
         name: "int32_neg",
@@ -637,13 +697,13 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         name: "int64_add",
         args: &[
             EngineKernelSlot {
-                classes: &[LayoutClass::Int64],
-                builtins: &["i64"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32, LayoutClass::Int64],
+                builtins: &["i16", "i32", "i64"],
                 polymorphic: "",
             },
             EngineKernelSlot {
-                classes: &[LayoutClass::Int64],
-                builtins: &["i64"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32, LayoutClass::Int64],
+                builtins: &["i16", "i32", "i64"],
                 polymorphic: "",
             },
         ],
@@ -669,23 +729,45 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
-        builtin: &[EngineKernelBuiltin {
-            name: "add",
-            types: &["i64", "i64"],
-            families: false,
-        }],
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "add",
+                types: &["i16", "i64"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "add",
+                types: &["i32", "i64"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "add",
+                types: &["i64", "i16"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "add",
+                types: &["i64", "i32"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "add",
+                types: &["i64", "i64"],
+                families: false,
+            },
+        ],
     },
     EngineKernelRow {
         name: "int64_sub",
         args: &[
             EngineKernelSlot {
-                classes: &[LayoutClass::Int64],
-                builtins: &["i64"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32, LayoutClass::Int64],
+                builtins: &["i16", "i32", "i64"],
                 polymorphic: "",
             },
             EngineKernelSlot {
-                classes: &[LayoutClass::Int64],
-                builtins: &["i64"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32, LayoutClass::Int64],
+                builtins: &["i16", "i32", "i64"],
                 polymorphic: "",
             },
         ],
@@ -711,23 +793,45 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
-        builtin: &[EngineKernelBuiltin {
-            name: "sub",
-            types: &["i64", "i64"],
-            families: false,
-        }],
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "sub",
+                types: &["i16", "i64"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "sub",
+                types: &["i32", "i64"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "sub",
+                types: &["i64", "i16"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "sub",
+                types: &["i64", "i32"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "sub",
+                types: &["i64", "i64"],
+                families: false,
+            },
+        ],
     },
     EngineKernelRow {
         name: "int64_mul",
         args: &[
             EngineKernelSlot {
-                classes: &[LayoutClass::Int64],
-                builtins: &["i64"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32, LayoutClass::Int64],
+                builtins: &["i16", "i32", "i64"],
                 polymorphic: "",
             },
             EngineKernelSlot {
-                classes: &[LayoutClass::Int64],
-                builtins: &["i64"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32, LayoutClass::Int64],
+                builtins: &["i16", "i32", "i64"],
                 polymorphic: "",
             },
         ],
@@ -753,23 +857,45 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
-        builtin: &[EngineKernelBuiltin {
-            name: "mul",
-            types: &["i64", "i64"],
-            families: false,
-        }],
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "mul",
+                types: &["i16", "i64"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "mul",
+                types: &["i32", "i64"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "mul",
+                types: &["i64", "i16"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "mul",
+                types: &["i64", "i32"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "mul",
+                types: &["i64", "i64"],
+                families: false,
+            },
+        ],
     },
     EngineKernelRow {
         name: "int64_div",
         args: &[
             EngineKernelSlot {
-                classes: &[LayoutClass::Int64],
-                builtins: &["i64"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32, LayoutClass::Int64],
+                builtins: &["i16", "i32", "i64"],
                 polymorphic: "",
             },
             EngineKernelSlot {
-                classes: &[LayoutClass::Int64],
-                builtins: &["i64"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32, LayoutClass::Int64],
+                builtins: &["i16", "i32", "i64"],
                 polymorphic: "",
             },
         ],
@@ -795,23 +921,45 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
-        builtin: &[EngineKernelBuiltin {
-            name: "div",
-            types: &["i64", "i64"],
-            families: false,
-        }],
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "div",
+                types: &["i16", "i64"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "div",
+                types: &["i32", "i64"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "div",
+                types: &["i64", "i16"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "div",
+                types: &["i64", "i32"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "div",
+                types: &["i64", "i64"],
+                families: false,
+            },
+        ],
     },
     EngineKernelRow {
         name: "int64_mod",
         args: &[
             EngineKernelSlot {
-                classes: &[LayoutClass::Int64],
-                builtins: &["i64"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32, LayoutClass::Int64],
+                builtins: &["i16", "i32", "i64"],
                 polymorphic: "",
             },
             EngineKernelSlot {
-                classes: &[LayoutClass::Int64],
-                builtins: &["i64"],
+                classes: &[LayoutClass::Int16, LayoutClass::Int32, LayoutClass::Int64],
+                builtins: &["i16", "i32", "i64"],
                 polymorphic: "",
             },
         ],
@@ -837,11 +985,33 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
-        builtin: &[EngineKernelBuiltin {
-            name: "mod",
-            types: &["i64", "i64"],
-            families: false,
-        }],
+        builtin: &[
+            EngineKernelBuiltin {
+                name: "mod",
+                types: &["i16", "i64"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "mod",
+                types: &["i32", "i64"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "mod",
+                types: &["i64", "i16"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "mod",
+                types: &["i64", "i32"],
+                families: false,
+            },
+            EngineKernelBuiltin {
+                name: "mod",
+                types: &["i64", "i64"],
+                families: false,
+            },
+        ],
     },
     EngineKernelRow {
         name: "int64_neg",

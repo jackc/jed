@@ -295,7 +295,7 @@ SELECT id FROM t WHERE id = $01
 # Repeated scalar integer constraints bind at the widest width, independently
 # of occurrence order. Each arithmetic occurrence retains its local result type.
 # params: 1
-# types: i16,i64
+# types: i16,i32
 # cost: 6
 query II nosort
 SELECT s + $1, $1 + 1 FROM narrow WHERE id = $1
@@ -304,7 +304,7 @@ SELECT s + $1, $1 + 1 FROM narrow WHERE id = $1
 2
 
 # params: 1
-# types: i64,i16
+# types: i32,i16
 # cost: 6
 query II nosort
 SELECT $1 + 1, s + $1 FROM narrow WHERE id = $1
@@ -330,11 +330,11 @@ query I nosort
 SELECT id FROM narrow WHERE s = $1 OR id = $1
 ----
 
+# A bare integer literal is i32 (types.md §6), so both uses bind i32 and a binding past i32 is out of
+# range.
 # params: 2147483648
-# types: i32
-query I nosort
+statement error 22003
 SELECT id FROM narrow WHERE id = $1 OR $1 = 5
-----
 
 # Real explicit casts and locally narrow arithmetic still report overflow.
 # params: 40000
