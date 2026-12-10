@@ -4240,9 +4240,13 @@ CREATE OPERATOR symbol ( {FUNCTION | PROCEDURE} = f [, LEFTARG = type] , RIGHTAR
     [, COMMUTATOR = symbol] [, NEGATOR = symbol] [, RESTRICT = match | matching | opaque] )
 DROP OPERATOR [IF EXISTS] symbol ( {type | NONE} , type ) [, …] [CASCADE | RESTRICT]
 CREATE AGGREGATE name ( { * | [argname] type [, …] } ) ( SFUNC = f , STYPE = type
-    [, FINALFUNC = f] [, INITCOND = 'text'] [, COMBINEFUNC = f]
+    [, FINALFUNC = f] [, FINALFUNC_EXTRA] [, INITCOND = 'text'] [, COMBINEFUNC = f]
     [, MSFUNC = f , MINVFUNC = f , MSTYPE = type [, MFINALFUNC = f] [, MINITCOND = 'text']] )
-DROP AGGREGATE [IF EXISTS] name ( { * | [argname] type [, …] } ) [, …] [CASCADE | RESTRICT]
+CREATE AGGREGATE name ( [ [argname] type [, …] ] ORDER BY [argname] type [, …] ) ( SFUNC = f ,
+    STYPE = type [, FINALFUNC = f] [, FINALFUNC_EXTRA] [, INITCOND = 'text'] [, COMBINEFUNC = f]
+    [, HYPOTHETICAL] )
+DROP AGGREGATE [IF EXISTS] name ( { * | [argname] type [, …] | [ [argname] type [, …] ] ORDER BY
+    [argname] type [, …] } ) [, …] [CASCADE | RESTRICT]
 CREATE CAST ( source AS target ) WITH FUNCTION f [( type )] [AS ASSIGNMENT | AS IMPLICIT]
 DROP CAST [IF EXISTS] ( source AS target ) [CASCADE | RESTRICT]
 ```
@@ -4254,17 +4258,24 @@ in any order, their names case-insensitive; a repeated attribute takes its last 
 PostgreSQL. `COMMUTATOR` and `NEGATOR` take a bare symbol (PostgreSQL's schema-qualifying
 `OPERATOR(schema.symbol)` form is `42601`: jed has one namespace). An attribute name
 PostgreSQL knows but jed does not build is `0A000` (`JOIN`, `HASHES`, `MERGES`; `SERIALFUNC`,
-`DESERIALFUNC`, `MSSPACE`, `MFINALFUNC_EXTRA`, `MFINALFUNC_MODIFY`, `SSPACE`, `FINALFUNC_EXTRA`,
-`FINALFUNC_MODIFY`, `SORTOP`, `PARALLEL`, `HYPOTHETICAL`); any other is `42601`. `sfunc1`, `stype1`
+`DESERIALFUNC`, `MSSPACE`, `MFINALFUNC_EXTRA`, `MFINALFUNC_MODIFY`, `SSPACE`,
+`FINALFUNC_MODIFY`, `SORTOP`, `PARALLEL`); any other is `42601`. `sfunc1`, `stype1`
 and `initcond1` are accepted as PostgreSQL accepts them. `COMBINEFUNC` and the moving-aggregate
 attributes (`MSFUNC`, `MINVFUNC`, `MSTYPE`, `MFINALFUNC`, `MINITCOND`) and the `*` argument list
 are built (builtin-registration.md §3.4 item 3, format v78; corpus
 `ddl/create_aggregate_extras_jed.test`). An aggregate's argument types, `STYPE` and its final
 function's result may be polymorphic pseudo-types (not `"any"`), bound per call, with PostgreSQL's
 `42P13` checks (builtin-registration.md §3.4 item 3; `ddl/create_aggregate_polymorphic_jed.test`);
-an operator's and a cast's types stay concrete. `CREATE OR REPLACE AGGREGATE`, the old syntax (`CREATE
-AGGREGATE name (BASETYPE = …)`), `VARIADIC` arguments, and `ORDER BY` in the argument list (an
-ordered-set aggregate) are `0A000`. `DROP AGGREGATE` requires its argument list
+an operator's and a cast's types stay concrete. **Ordered-set aggregates** — `ORDER BY` in the
+argument list, after the direct arguments (none: `name(ORDER BY type)`) — with `FINALFUNC_EXTRA`
+(a flag, also on a plain aggregate) and `HYPOTHETICAL` (a flag) are built
+(builtin-registration.md §3.4 item 4, format v81; extensibility.md §4.2.11; corpus
+`ddl/create_aggregate_ordered_set_jed.test`); `ORDER BY` with no aggregated argument after it, or
+twice, is `42601`, and the moving-aggregate attributes on an ordered-set aggregate are `0A000`.
+`DROP AGGREGATE` names one as `name(direct ORDER BY aggregated)`, `name(ORDER BY every argument)`
+or `name(every argument)`, as PostgreSQL does. `CREATE OR REPLACE AGGREGATE`, the old syntax
+(`CREATE AGGREGATE name (BASETYPE = …)`) and `VARIADIC` arguments are `0A000`. `DROP AGGREGATE`
+requires its argument list
 (`42601`), and `DROP OPERATOR` its operand list (`42601`, with PostgreSQL's hint to write `NONE` for a
 prefix operator's left operand). `CREATE CAST … WITHOUT FUNCTION` and `WITH INOUT` are `0A000`, as are
 `ALTER OPERATOR`, `ALTER AGGREGATE` and `CREATE OPERATOR CLASS` / `FAMILY`. No word is newly reserved:

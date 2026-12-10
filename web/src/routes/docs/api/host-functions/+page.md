@@ -318,6 +318,34 @@ TypeScript use the same words in their own idiom, `.strict(false)` and `strict: 
 
 <CodeTabs topic="host-aggregate-extras" />
 
+<span id="ordered-set-aggregates"></span>
+
+### Ordered-set aggregates
+
+An aggregate can also be an **ordered-set aggregate**, called as `percentile_disc` is:
+`name(direct…) WITHIN GROUP (ORDER BY aggregated…)`. In Go,
+`NewHostOrderedSetAggregate(name, directArgs, aggregatedArgs, state, result, step)` registers one
+(Rust and TypeScript are following):
+
+- The step folds the **aggregated** arguments, and jed feeds it each group's rows **sorted by the
+  `WITHIN GROUP` keys** — ascending or descending, `NULLS FIRST` or `LAST`, collations included. The
+  sort is the one `array_agg(x ORDER BY x)` uses: it counts toward the query's memory limit and
+  spills to disk with the group. The step cannot tell the direction; a kernel that depends on it
+  assumes one.
+- The **direct** arguments are evaluated once per group and passed to the final function,
+  `WithOrderedSetFinal(func(ctx, state, direct []Value) (Value, error))`. Under a strict aggregate a
+  NULL state or direct argument gives NULL without calling it. Without one, the result is the state.
+- `Hypothetical()` declares a hypothetical-set aggregate, as `rank(x) WITHIN GROUP (ORDER BY …)` is:
+  the last direct arguments must have the aggregated arguments' types (`42P13`). As in PostgreSQL it
+  is only a declaration: the hypothetical row reaches the final function as direct arguments.
+- An ordered-set aggregate takes a row step, no `WithFinal` and no moving implementation (`22023`).
+  Called without `WITHIN GROUP` it is `42809`, as `WITHIN GROUP` on a plain aggregate is; `OVER` is
+  `0A000`. A name is a plain or an ordered-set aggregate, not both (`42723`).
+- A state may be an array, as here, or a range type. SQL defines the same with `CREATE AGGREGATE
+  name (direct ORDER BY aggregated)` ([Aggregates](../../sql/aggregates/#ordered-set)).
+
+<CodeTabs topic="host-ordered-set-aggregates" />
+
 <span id="engine-kernels"></span>
 
 ## Engine kernels

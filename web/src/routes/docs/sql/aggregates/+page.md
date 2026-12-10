@@ -1,6 +1,6 @@
 <svelte:head>
 	<title>Aggregates — jed</title>
-	<meta name="description" content="CREATE AGGREGATE defines an aggregate from a transition function, a state type, an optional final function and an initial condition, with PostgreSQL's transition semantics, aggregates over *, and moving-aggregate functions for sliding window frames; DROP AGGREGATE removes it." />
+	<meta name="description" content="CREATE AGGREGATE defines an aggregate from a transition function, a state type, an optional final function and an initial condition, with PostgreSQL's transition semantics, aggregates over *, moving-aggregate functions for sliding window frames, and ordered-set and hypothetical-set aggregates called WITHIN GROUP; DROP AGGREGATE removes it." />
 </svelte:head>
 
 # Aggregates
@@ -16,6 +16,7 @@ CREATE AGGREGATE name ( { * | [argname] type [, …] } ) (
   SFUNC = transition_function,
   STYPE = state_type
   [, FINALFUNC = final_function]
+  [, FINALFUNC_EXTRA]
   [, INITCOND = 'initial_state']
   [, COMBINEFUNC = combine_function]
   [, MSFUNC = moving_transition_function, MINVFUNC = inverse_transition_function,
@@ -68,8 +69,10 @@ An aggregate works wherever a built-in one does: `GROUP BY`, `HAVING`, `FILTER (
 and `ORDER BY` inside the call, and `OVER` as a window aggregate. Each row charges the transition
 function's cost, and the final function's cost is charged once per group. A function's name cannot
 also name an aggregate (`42723`). `CREATE OR REPLACE AGGREGATE`, the old `BASETYPE` syntax,
-`VARIADIC` arguments, ordered-set aggregates (`ORDER BY` in the argument list), and the
-serialization, `SORTOP` and `PARALLEL` options are `0A000`.
+`VARIADIC` arguments, `FINALFUNC_MODIFY`, and the serialization, `SORTOP` and `PARALLEL` options
+are `0A000`. `FINALFUNC_EXTRA` passes the final function one `NULL` per argument after the state, as
+in PostgreSQL, so it is looked up over `(state, arguments…)`; a strict final function with it is
+`42P13`.
 
 ### Moving aggregates
 
@@ -93,11 +96,57 @@ SELECT msum(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM 
 `COMBINEFUNC` names a function over `(STYPE, STYPE)` returning `STYPE` (`42883`, `42804`). It is
 checked and stored but never called: jed does not combine partial aggregate states.
 
+<span id="ordered-set"></span>
+
+### Ordered-set aggregates
+
+`ORDER BY` in the argument list defines an **ordered-set aggregate**, called as `percentile_disc`
+is: the arguments before `ORDER BY` are **direct** arguments, evaluated once per group, and the ones
+after it are **aggregated**, given by the call's `WITHIN GROUP (ORDER BY …)`.
+
+```sql
+CREATE AGGREGATE name ( [ [argname] type [, …] ] ORDER BY [argname] type [, …] ) (
+  SFUNC = transition_function,
+  STYPE = state_type
+  [, FINALFUNC = final_function]
+  [, FINALFUNC_EXTRA]
+  [, INITCOND = 'initial_state']
+  [, HYPOTHETICAL]
+)
+```
+
+```sql
+CREATE AGGREGATE osa_sum(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, INITCOND = '0');
+
+SELECT g, osa_sum(100) WITHIN GROUP (ORDER BY x DESC) FROM t GROUP BY g;
+```
+
+- `SFUNC` takes the state and the aggregated arguments. jed calls it for the group's rows **in the
+  `WITHIN GROUP` order** (PostgreSQL leaves the order to the final function, which sorts the rows
+  itself), so a transition function sees sorted input. The rows are sorted, and spilled to disk
+  when a query's memory limit needs it, as for `array_agg(x ORDER BY x)`.
+- `FINALFUNC` takes the state and the direct arguments; with `FINALFUNC_EXTRA` it takes the state
+  and every argument, the aggregated ones passed as `NULL`. Under a strict final function a `NULL`
+  state or direct argument gives `NULL` without calling it.
+- `HYPOTHETICAL` marks a hypothetical-set aggregate, as `rank(x) WITHIN GROUP (ORDER BY …)` is: the
+  last direct arguments must have the aggregated arguments' types (`42P13`). As in PostgreSQL it
+  changes nothing when the aggregate runs: the hypothetical row reaches the final function as its
+  direct arguments.
+- Without `WITHIN GROUP` an ordered-set aggregate is `42809`, as `WITHIN GROUP` on a plain one is;
+  `OVER` is `0A000` and `DISTINCT` `42601`. A name is either a plain or an ordered-set aggregate,
+  never both (`42723`; PostgreSQL allows both), and the moving-aggregate attributes on an ordered-set
+  aggregate are `0A000`.
+- `jed_aggregates` spells the arguments `i64 ORDER BY i64`, as PostgreSQL does.
+
 ## DROP AGGREGATE
 
 ```sql
-DROP AGGREGATE [IF EXISTS] name ( { * | [argname] type [, …] } ) [, …] [CASCADE | RESTRICT];
+DROP AGGREGATE [IF EXISTS] name ( { * | [argname] type [, …] | [ [argname] type [, …] ] ORDER BY [argname] type [, …] } ) [, …] [CASCADE | RESTRICT];
 ```
+
+An ordered-set aggregate is named by its direct and aggregated arguments (`osa_sum(i64 ORDER BY
+i64)`), all of them after `ORDER BY`, or all of them without it (`osa_sum(i64, i64)`), as in
+PostgreSQL.
 
 The argument list is required. A missing aggregate is `42883`, a built-in or preloaded one is the
 system's (`2BP01`), and `DROP AGGREGATE` of a function (or `DROP FUNCTION` of an aggregate) is

@@ -618,6 +618,16 @@ ORDINALITY` (`42601`).
 `CREATE FUNCTION … WINDOW` definition over a named window kernel, is called only with `OVER`, as a
 built-in window function is ([window.md](window.md)); in `FROM` or without `OVER` it is `42809`.
 
+**Host ordered-set aggregates** ([extensibility.md §4.2.11](extensibility.md); builtin-registration.md
+§3.4 item 4) — a host's `NewHostOrderedSetAggregate`, or a `CREATE AGGREGATE name (direct ORDER BY
+aggregated)` definition — are called as the built-in ordered-set aggregates are, `name(direct…)
+WITHIN GROUP (ORDER BY aggregated…)` ([aggregates.md §13](aggregates.md)). The call resolves on its
+direct arguments and keys as one argument list, PostgreSQL's rule; without `WITHIN GROUP` it is
+`42809`, as is `WITHIN GROUP` on a host or database plain aggregate whose arguments match, and
+`OVER` is `0A000`. A built-in ordered-set name (`mode`) may be overloaded by one; a built-in plain
+aggregate called with `WITHIN GROUP` stays `42883` (PostgreSQL's `42809` when the combined list
+matches, e.g. `count(*) WITHIN GROUP (ORDER BY x)` — a divergence these resolvers predate).
+
 **Output column names (PostgreSQL's `chooseScalarFunctionAlias`).** A one-column SRF's column is
 named by catalog data, the same in every core: `column` is the name with no table alias, and
 `column_source` says where it comes from. `"out_param"` means the function declares a named OUT

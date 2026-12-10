@@ -1,12 +1,12 @@
 # Host ordered-set and hypothetical-set aggregates (spec/design/builtin-registration.md §3.4 item 4,
-# extensibility.md §4.2.11): the layouts extension's sorted_first, pct_disc, glued, key_pairs and
+# extensibility.md §4.2.11): the layouts extension's sorted_first, pct_disc, ordered_join, key_pairs and
 # hypo_rank. A call name(direct…) WITHIN GROUP (ORDER BY aggregated…) sorts each group's rows by the
 # keys — direction, NULL placement and collation — and folds the aggregated arguments into the state
 # in that order; the direct arguments are evaluated once per group (grouped columns only) and reach
 # the final function. Resolution is PostgreSQL's: the direct arguments and keys as one list, then
 # 42809 without WITHIN GROUP (or WITH it on a plain aggregate), 42883 for another division, 0A000 for
 # OVER, 42601 for DISTINCT. jed-only (the extension has no PostgreSQL counterpart); pct_disc,
-# glued, sorted_first and hypo_rank are compared below with percentile_disc, string_agg, max/min and
+# ordered_join, sorted_first and hypo_rank are compared below with percentile_disc, string_agg, max/min and
 # rank, whose rows are PostgreSQL's. Cross-core-checked.
 # requires: host.types, host.aggregates, host.aggregate_extras, host.ordered_set_aggregates, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.group_by, query.aggregates, query.ordered_set_aggregate, query.hypothetical_set_aggregate, query.aggregate_filter, query.aggregate_order_by, query.window, expr.collate, func.string_agg, types.i32, types.i64, types.f64, types.text, types.array, resource.cost_metering
 # load-extension: layouts
@@ -74,7 +74,7 @@ NULL:NULL,NULL:c,1:B,2:a,3:b,4:A,5:NULL
 # A key's collation sorts its values, here text ordered by the unicode collation.
 # types: text, text
 query TT nosort
-SELECT glued(', ') WITHIN GROUP (ORDER BY s COLLATE "unicode"), string_agg(s, ', ' ORDER BY s COLLATE "unicode") FROM t
+SELECT ordered_join(', ') WITHIN GROUP (ORDER BY s COLLATE "unicode"), string_agg(s, ', ' ORDER BY s COLLATE "unicode") FROM t
 ----
 a, A, b, B, c
 a, A, b, B, c
@@ -126,7 +126,7 @@ SELECT pct_disc(count(*) / 10.0) WITHIN GROUP (ORDER BY x) FROM t
 # FILTER drops rows before the sort; over no rows the final sees the initial state.
 # types: i32, text, text
 query ITT nosort
-SELECT g, glued('|') WITHIN GROUP (ORDER BY s DESC) FILTER (WHERE id > 1), string_agg(s, '|' ORDER BY s DESC) FILTER (WHERE id > 1)
+SELECT g, ordered_join('|') WITHIN GROUP (ORDER BY s DESC) FILTER (WHERE id > 1), string_agg(s, '|' ORDER BY s DESC) FILTER (WHERE id > 1)
 FROM t GROUP BY g ORDER BY g
 ----
 1
@@ -141,14 +141,14 @@ NULL
 
 # types: i64, text
 query IT nosort
-SELECT pct_disc(0.5) WITHIN GROUP (ORDER BY x), glued(',') WITHIN GROUP (ORDER BY s) FROM t WHERE false
+SELECT pct_disc(0.5) WITHIN GROUP (ORDER BY x), ordered_join(',') WITHIN GROUP (ORDER BY s) FROM t WHERE false
 ----
 NULL
 NULL
 
 # Empty GROUP BY input: no groups.
 query IT nosort
-SELECT g, glued(',') WITHIN GROUP (ORDER BY s) FROM t WHERE false GROUP BY g
+SELECT g, ordered_join(',') WITHIN GROUP (ORDER BY s) FROM t WHERE false GROUP BY g
 ----
 
 # ---- hypothetical-set ----------------------------------------------------------------------------------
@@ -193,7 +193,7 @@ statement error 0A000
 SELECT pct_disc(0.5) WITHIN GROUP (ORDER BY x) OVER () FROM t
 
 statement error 42601
-SELECT glued(DISTINCT ',') WITHIN GROUP (ORDER BY s) FROM t
+SELECT ordered_join(DISTINCT ',') WITHIN GROUP (ORDER BY s) FROM t
 
 statement error 42803
 SELECT id FROM t WHERE sorted_first() WITHIN GROUP (ORDER BY x) > 0

@@ -631,7 +631,8 @@ jed_operators(
 ```
 jed_aggregates(
   name                 text NOT NULL,  -- the aggregate's name
-  arguments            text NOT NULL,  -- its argument types' spellings, comma-separated
+  arguments            text NOT NULL,  -- its argument types' spellings, comma-separated; an
+                                       -- ordered-set aggregate's 'direct ORDER BY aggregated' (v81)
   transition_function  text NOT NULL,  -- SFUNC
   state_type           text NOT NULL,  -- STYPE
   final_function       text,           -- FINALFUNC, or NULL
@@ -659,7 +660,12 @@ One row per operator, aggregate or cast definition of the qualified database
 operator's links are the ones it stores, including a partner created later (builtin-registration.md
 D12b, *Shells*). A row is listed even when the environment lacks its function (the definition is then
 inert). A dump writes the `definition`s after the functions': operators, then aggregates, then casts.
-Corpus: `suites/ddl/create_operator_jed.test`, `create_aggregate_jed.test` and `create_cast_jed.test`.
+An ordered-set aggregate's `arguments` spell its list as PostgreSQL's `pg_get_function_arguments`
+does — `f64 ORDER BY i64`, `ORDER BY i64` without direct arguments — and its `definition` adds
+`FINALFUNC_EXTRA` after `FINALFUNC` and `HYPOTHETICAL` last (builtin-registration.md §3.4 item 4;
+`FINALFUNC_EXTRA` on a plain aggregate too).
+Corpus: `suites/ddl/create_operator_jed.test`, `create_aggregate_jed.test`, `create_cast_jed.test`
+and `create_aggregate_ordered_set_jed.test`.
 
 ## 6. The host API carries no introspection convenience
 

@@ -151,9 +151,9 @@ CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, INITCOND = 'ten')
 statement error 42704
 CREATE AGGREGATE bad(nosuchtype) (SFUNC = add8, STYPE = i64)
 
-# An attribute PostgreSQL does not know is 42601; the parallel and ordered-set forms, OR REPLACE and
-# the old BASETYPE syntax are 0A000. (`*`, COMBINEFUNC and the moving-aggregate attributes are
-# ddl/create_aggregate_extras_jed.test's.)
+# An attribute PostgreSQL does not know is 42601; the parallel form, OR REPLACE and the old BASETYPE
+# syntax are 0A000. (`*`, COMBINEFUNC and the moving-aggregate attributes are
+# ddl/create_aggregate_extras_jed.test's, the ordered-set form ddl/create_aggregate_ordered_set_jed.test's.)
 statement error 42601
 CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, COLOR = red)
 
@@ -165,9 +165,6 @@ CREATE OR REPLACE AGGREGATE s1(i64) (SFUNC = add8, STYPE = i64)
 
 statement error 0A000
 CREATE AGGREGATE bad (BASETYPE = i64, SFUNC = add8, STYPE = i64)
-
-statement error 0A000
-CREATE AGGREGATE bad(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64)
 
 statement error 0A000
 ALTER AGGREGATE s1(i64) RENAME TO s9

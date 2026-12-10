@@ -2532,6 +2532,26 @@ sql = "CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = anyelement, RIGHTARG = i6
 reason = "jed: an operator's or cast's types are CREATE FUNCTION's concrete signature types (built-in and host scalars, a domain, an enum, a composite, a table's row type, arrays of these); a polymorphic pseudo-type is 0A000, as no polymorphic operator or cast is resolved (an aggregate's may be polymorphic, builtin-registration.md §3.4 item 3). PostgreSQL looks the function up and reports 42883. builtin-registration.md D12 item 7."
 
 [[override]]
+file = "ddl/create_aggregate_ordered_set_jed.test"
+sql = "CREATE AGGREGATE osa_sum(i64) (SFUNC = add8, STYPE = i64)"
+reason = "jed: one kind per name (builtin-registration.md D10): a plain aggregate may not take an ordered-set aggregate's name, whatever its arguments (42723). PostgreSQL lets a plain and an ordered-set aggregate overload one name."
+
+[[override]]
+file = "ddl/create_aggregate_ordered_set_jed.test"
+sql = "CREATE AGGREGATE plainx(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64)"
+reason = "jed: one kind per name (builtin-registration.md D10): an ordered-set aggregate may not take a plain aggregate's name (42723). PostgreSQL lets them overload one name."
+
+[[override]]
+file = "ddl/create_aggregate_ordered_set_jed.test"
+sql = "CREATE AGGREGATE bad(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, MSFUNC = add8, MINVFUNC = add8, MSTYPE = i64)"
+reason = "jed: an ordered-set aggregate takes no moving-aggregate implementation (0A000; builtin-registration.md §3.4 item 4): it is never a window aggregate, so the attributes could never be used. PostgreSQL records them."
+
+[[override]]
+file = "ddl/create_aggregate_ordered_set_jed.test"
+sql = "CREATE AGGREGATE bad(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC_MODIFY = READ_ONLY)"
+reason = "jed: FINALFUNC_MODIFY is 0A000 (builtin-registration.md D12 item 7): jed's final functions never modify the state. PostgreSQL accepts it."
+
+[[override]]
 file = "ddl/create_aggregate_polymorphic_jed.test"
 sql = "CREATE AGGREGATE pm(anycompatible) (SFUNC = my_append, STYPE = anycompatiblearray, MSFUNC = my_append, MINVFUNC = my_append, MSTYPE = anycompatiblearray)"
 reason = "jed: a polymorphic aggregate has no moving-aggregate implementation (0A000), as a polymorphic host aggregate's WithMoving is refused: the moving state would bind per call too, and no case needs it yet (builtin-registration.md §3.4 item 3). PostgreSQL creates it."
@@ -2625,11 +2645,6 @@ reason = "jed: an aggregate over * is 0A000 (builtin-registration.md D12 item 7)
 file = "ddl/create_aggregate_jed.test"
 sql = "CREATE AGGREGATE bad (BASETYPE = i64, SFUNC = add8, STYPE = i64)"
 reason = "jed: the old CREATE AGGREGATE syntax is 0A000 (builtin-registration.md D12 item 7). PostgreSQL accepts it."
-
-[[override]]
-file = "ddl/create_aggregate_jed.test"
-sql = "CREATE AGGREGATE bad(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64)"
-reason = "jed: an ordered-set aggregate is 0A000 (builtin-registration.md D12 item 7). PostgreSQL checks the transition function's signature."
 
 [[override]]
 file = "ddl/create_aggregate_jed.test"

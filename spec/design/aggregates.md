@@ -373,7 +373,9 @@ The five aggregates of §1–§9 are **order-independent** — `SUM`/`COUNT`/`AV
 `MIN`/`MAX` track an extreme — so a row's *position in a sort* never enters the result. An
 **ordered-set aggregate** is the opposite: its result is *defined by* the sorted order of its input,
 so the sort key is written explicitly as a `WITHIN GROUP (ORDER BY …)` clause attached to the call
-(SQL-standard / PostgreSQL). jed ships PostgreSQL's three built-ins:
+(SQL-standard / PostgreSQL). jed ships PostgreSQL's three built-ins (a host or database may add its
+own — `NewHostOrderedSetAggregate`, `CREATE AGGREGATE name (direct ORDER BY aggregated)` — folded
+through §22's in-aggregate `ORDER BY`: [extensibility.md §4.2.11](extensibility.md)):
 
 | Aggregate | Direct arg | `WITHIN GROUP` input | Result type | What it computes |
 |---|---|---|---|---|

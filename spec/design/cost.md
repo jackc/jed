@@ -1713,6 +1713,14 @@ the `layouts` extension's `win_row_number()` (cost 1) costs `row_number()`'s 19 
 `win_lag(n)` (cost 1; it reads its offset at every row and its value at the five rows with one
 before them) 19 + 6 + 11 = **36** (`types/host_window_jed.test`).
 
+**A host or SQL ordered-set aggregate** ([extensibility.md](extensibility.md) §4.2.11) charges what
+an in-aggregate `ORDER BY` charges (aggregates.md §22: each row's keys and aggregated arguments
+evaluated and buffered, the group's sort) plus a host aggregate's per-row step cost for each row its
+step folds; its direct arguments are evaluated once per group, uncharged as a percentile fraction
+is. Over seven rows (two `NULL`) the `layouts` extension's `pct_disc(0.5) WITHIN GROUP (ORDER BY x)`
+(strict, cost 1) costs `array_agg(x ORDER BY x)`'s and `percentile_disc`'s 16 + 5 = **21**
+(`query/host_ordered_set_jed.test`).
+
 **The catalog relations ride the same unit** ([introspection.md](introspection.md) §5, slices I1 –
 I3): `jed_tables` / `jed_columns` / `jed_indexes` / `jed_constraints` / `jed_sequences` /
 `jed_types` / `jed_type_fields` are computed relations — rows

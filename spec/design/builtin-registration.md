@@ -7,14 +7,16 @@
 > `CAST`, format v77) are built (2026-12-09); step 4's §3.4 items 2 and 3 (prefix operators;
 > aggregate extras, format v78) and items 1 and 5 (host set-returning functions and `RETURNS
 > SETOF` / `RETURNS TABLE` definitions, format v79; host window functions and `WINDOW`
-> definitions, format v80) are built (2026-12-09).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> definitions, format v80) are built (2026-12-09); item 4 (ordered-set and hypothetical-set
+> aggregates and ordered-set `CREATE AGGREGATE`, format v81) is built in the Go core (2026-12-09),
+> Rust and TypeScript following.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
 > registration, size-scaled cost), step 2b (the engine-kernel catalog), step 3a (family,
 > polymorphic and container slots, result rules), step 3b (named parameters, defaults, `VARIADIC`,
-> literals into container slots), step 3c (typed kernels, prepare hooks, `VARIADIC "any"`) and step 4's items 8 (generic operator lexing, D11), 1 (set-returning functions, Go) and 5 (window
-> functions, Go) are built;
+> literals into container slots), step 3c (typed kernels, prepare hooks, `VARIADIC "any"`) and step 4's items 8 (generic operator lexing, D11), 1 (set-returning functions, Go), 4 (ordered-set
+> aggregates, Go) and 5 (window functions, Go) are built;
 > nothing else is. The contract docs describe what the
 > cores do today; §7's steps change them, each in the same change as its code.
 >
@@ -546,7 +548,30 @@ so.
      fields (`hostDB`, `hostRng`, `hostCount`, `hostAdded`), measured as about 4% more bytes per
      operation on window queries (8.10 → 8.42 MB/op, `BenchmarkWindowSlidingBuiltinCount`). Moving
      the host-only fields behind one pointer would recover it.
-4. **Ordered-set and hypothetical-set aggregates** (`WITHIN GROUP`, direct arguments). L.
+4. **Ordered-set and hypothetical-set aggregates** (`WITHIN GROUP`, direct arguments). L. *Built
+   (step 4, Go, format v81; [extensibility.md §4.2.11](extensibility.md)):*
+   `NewHostOrderedSetAggregate(name, direct, aggregated, state, result, step)` with
+   `WithOrderedSetFinal` and `Hypothetical`, and ordered-set `CREATE AGGREGATE name (direct ORDER BY
+   aggregated)` with `FINALFUNC_EXTRA` and `HYPOTHETICAL`. The kernel sees the sorted input as a
+   state fed in order: each group's rows are sorted by the `WITHIN GROUP` keys and folded through
+   the in-aggregate `ORDER BY` machinery ([aggregates.md §22](aggregates.md)), so the sort's
+   buffer is charged to query memory and spills with the group on a file-backed database exactly as
+   `array_agg(x ORDER BY x)`'s; the direct arguments are evaluated once per group, as a percentile
+   fraction is, and reach the final function. PostgreSQL's executor does not sort an ordered-set
+   aggregate's input (its C finals sort a tuplesort themselves), so feeding the transition in key
+   order refines an order PostgreSQL leaves unspecified. Resolution is PostgreSQL's
+   (`parse_func.c`): the direct arguments and the keys resolve as one list, then `42809` without
+   `WITHIN GROUP` (or with it on a plain aggregate), `42883` for another division, `0A000` for
+   `OVER`. `HYPOTHETICAL` is PostgreSQL's: a declaration check (`42P13`) with no run-time effect —
+   PostgreSQL's `unify_hypothetical_args` only acts on `VARIADIC "any"`, which an aggregate cannot
+   take in jed — so the hypothetical row reaches the final as direct arguments and is not inserted
+   into the sorted rows. One kind per name (D10): an ordered-set aggregate never shares a name with
+   a plain aggregate (PostgreSQL lets them overload; ledgered). The moving-aggregate attributes on an
+   ordered-set `CREATE AGGREGATE` are `0A000` (PostgreSQL records them, never used). A host
+   aggregate's state or result may now also be an array or range type (bound per call as a
+   polymorphic one's). Corpus `query/host_ordered_set_jed.test`,
+   `ddl/create_aggregate_ordered_set_jed.test`, `resource/query_memory_host_ordered_set_jed.test`
+   and `resource/query_memory_host_ordered_set_spill_jed.test`.
 5. **Window functions**: a partition, peer-group and frame accessor, the `frame_sensitive` and
    `requires_order` flags. L. *Built (step 4, Go, format v80; [extensibility.md
    §4.2.10](extensibility.md)):* `NewHostWindowFunction` and named `NewWindowKernel`s, whose kernel
@@ -1294,6 +1319,11 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    Item 5, window functions, is **built** (2026-12-09): host window functions, named window kernels and `CREATE FUNCTION … WINDOW`
    definitions (format v80), as §3.4 item 5 describes; corpus `types/host_window_jed.test`,
    `types/create_function_window_jed.test` and `resource/query_memory_host_window_jed.test`.
+   Item 4, ordered-set and hypothetical-set aggregates, is **built in the Go core** (2026-12-09;
+   Rust and TypeScript following): host ordered-set aggregates and ordered-set `CREATE AGGREGATE`
+   (format v81), as §3.4 item 4 describes; corpus `query/host_ordered_set_jed.test`,
+   `ddl/create_aggregate_ordered_set_jed.test` and the two `resource/query_memory_host_ordered_set*`
+   files.
 5. **Casts and types** (§3.5, with item 5's cast ownership; §3.6 items 1–3 and 5): the role list
    in `scalars.toml` (D6); preloaded types and casts through `RegisterType` and `RegisterCast` naming engine kernels, role
    types first; one registry seeded by `registerBuiltins`; the non-role `scalarType` members

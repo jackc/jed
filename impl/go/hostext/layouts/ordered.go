@@ -18,10 +18,10 @@ import (
 //     appends each value; the final is percentile_disc over the collected values — NULL for none,
 //     22003 "percentile value p is not between 0 and 1" outside [0, 1], else the value at
 //     max(ceil(p·N), 1) − 1;
-//   - glued(text ORDER BY text) → text, state text[] (initial {}), strict, KeepsInputs: the values
+//   - ordered_join(text ORDER BY text) → text, state text[] (initial {}), strict, KeepsInputs: the values
 //     joined by the direct argument, NULL for none;
-//   - key_pairs(ORDER BY i64, text) → text, state text (initial ''), non-strict: 'x:s' per row, joined by
-//     ',', a NULL written NULL;
+//   - key_pairs(ORDER BY i64, text) → text, state text (initial the empty string), non-strict:
+//     "x:s" per row, joined by ",", a NULL written NULL;
 //   - hypo_rank(i64 ORDER BY i64) → i64, hypothetical, state i64[] (initial {}), strict, KeepsInputs:
 //     1 + the number of collected values less than the direct argument (rank's hypothetical row
 //     under an ascending order);
@@ -64,8 +64,10 @@ func registerOrderedSet(b *jed.EnvironmentBuilder) error {
 					return jed.Value{}, err
 				}
 				if p < 0 || p > 1 || math.IsNaN(p) {
-					return jed.Value{}, &jed.EngineError{State: jed.NumericValueOutOfRange,
-						Message: "percentile value " + strconv.FormatFloat(p, 'g', -1, 64) + " is not between 0 and 1"}
+					return jed.Value{}, &jed.EngineError{
+						State:   jed.NumericValueOutOfRange,
+						Message: "percentile value " + strconv.FormatFloat(p, 'g', -1, 64) + " is not between 0 and 1",
+					}
 				}
 				vals, err := ints(state)
 				if err != nil || len(vals) == 0 {
@@ -74,7 +76,7 @@ func registerOrderedSet(b *jed.EnvironmentBuilder) error {
 				i := max(int(math.Ceil(p*float64(len(vals)))), 1) - 1
 				return jed.IntValue(vals[i]), nil
 			}),
-		osa("glued", []string{"text"}, []string{"text"}, "text[]", "text", appendTo).
+		osa("ordered_join", []string{"text"}, []string{"text"}, "text[]", "text", appendTo).
 			WithInitial(empty).KeepsInputs().
 			WithOrderedSetFinal(func(_ *jed.HostContext, state jed.Value, direct []jed.Value) (jed.Value, error) {
 				var a jed.ArrayVal

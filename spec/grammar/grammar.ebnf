@@ -516,9 +516,11 @@ alter_function  ::= "ALTER" "FUNCTION" func_ref "RENAME" "TO" identifier
  * ../design/grammar.md §63). operator_symbol is any operator token (§4's generic operators and the
  * placed ones). An attribute name PostgreSQL knows but jed does not build (JOIN, HASHES, MERGES,
  * SERIALFUNC, SORTOP, PARALLEL, …) is 0A000; any other unknown name is 42601. CREATE OR REPLACE
- * AGGREGATE, BASETYPE, VARIADIC arguments, ORDER BY in the argument list, WITHOUT FUNCTION, WITH
- * INOUT, ALTER OPERATOR / AGGREGATE and CREATE OPERATOR CLASS / FAMILY are 0A000. An aggregate's
- * argument list "(*)" declares or names an aggregate over no arguments. */
+ * AGGREGATE, BASETYPE, VARIADIC arguments, WITHOUT FUNCTION, WITH INOUT, ALTER OPERATOR / AGGREGATE
+ * and CREATE OPERATOR CLASS / FAMILY are 0A000. An aggregate's argument list "(*)" declares or names
+ * an aggregate over no arguments; "ORDER BY" in it declares or names an ordered-set aggregate, its
+ * direct arguments before and its aggregated ones after (builtin-registration.md §3.4 item 4; an
+ * empty aggregated part is 42601). FINALFUNC_EXTRA and HYPOTHETICAL are attributes without a value. */
 create_operator  ::= "CREATE" "OPERATOR" operator_symbol "(" def_attribute ("," def_attribute)* ")"
 def_attribute    ::= identifier ("=" def_value)?
 def_value        ::= type_name ("[" "]")? | operator_symbol
@@ -526,9 +528,12 @@ def_value        ::= type_name ("[" "]")? | operator_symbol
 operator_ref     ::= operator_symbol "(" (type_name ("[" "]")? | "NONE") "," type_name ("[" "]")? ")"
 drop_operator    ::= "DROP" "OPERATOR" ("IF" "EXISTS")? operator_ref ("," operator_ref)*
                      ("CASCADE" | "RESTRICT")?
-create_aggregate ::= "CREATE" "AGGREGATE" identifier "(" ("*" | func_param_type ("," func_param_type)*) ")"
+create_aggregate ::= "CREATE" "AGGREGATE" identifier "(" aggregate_args ")"
                      "(" def_attribute ("," def_attribute)* ")"
-aggregate_ref    ::= identifier "(" ("*" | func_param_type ("," func_param_type)*) ")"
+aggregate_args   ::= "*"
+                   | func_param_type ("," func_param_type)*
+                   | (func_param_type ("," func_param_type)*)? "ORDER" "BY" func_param_type ("," func_param_type)*
+aggregate_ref    ::= identifier "(" aggregate_args ")"
 drop_aggregate   ::= "DROP" "AGGREGATE" ("IF" "EXISTS")? aggregate_ref ("," aggregate_ref)*
                      ("CASCADE" | "RESTRICT")?
 create_cast      ::= "CREATE" "CAST" "(" type_name ("[" "]")? "AS" type_name ("[" "]")? ")"

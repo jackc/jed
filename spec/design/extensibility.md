@@ -946,8 +946,9 @@ an empty array), the transition and final function of a polymorphic `CREATE AGGR
 **Deferred:** `merge` (PostgreSQL's `COMBINEFUNC`) until a site combines partial states (a striped
 fold, a parallel plan): jed has none (memory.md §6.6.1), so the host API takes no combine function
 and SQL's `COMBINEFUNC` is checked, persisted and never called; multi-row runs at the
-aggregate-operand sites; host aggregates in the columnar aggregate lane; ordered-set and
-hypothetical-set host aggregates; family and `"any"` argument slots; a prepare hook.
+aggregate-operand sites; host aggregates in the columnar aggregate lane; family and `"any"`
+argument slots; a prepare hook. (Ordered-set and hypothetical-set host aggregates: §4.2.11. A
+state or result type may be an array or range type, bound per call as a polymorphic one is.)
 
 ### 4.2.4 The kernel context, non-strict calls and size-scaled cost ([builtin-registration.md](builtin-registration.md) §3.2 items 1–2, §3.1 item 3, D4; step 2a, built 2026-12-09)
 
@@ -1535,6 +1536,89 @@ the frame-sensitive `frame_sum` (cost 2), `frame_last` and `frame_bounds`, `fram
 frame undeclared) and `bad_window` — and window kernels `row_number`, `frame_sum` and `lag`
 (`types/host_window_jed.test`, `types/create_function_window_jed.test`,
 `resource/query_memory_host_window_jed.test`).
+
+### 4.2.11 Ordered-set and hypothetical-set aggregates ([builtin-registration.md](builtin-registration.md) §3.4 item 4; step 4, built 2026-12-09 in the Go core, Rust and TypeScript following)
+
+A host aggregate may be an **ordered-set aggregate**, PostgreSQL's `CREATE AGGREGATE name (direct
+ORDER BY aggregated)`: `NewHostOrderedSetAggregate(name, directArgs, aggregatedArgs, state, result,
+step)`, called `name(direct…) WITHIN GROUP (ORDER BY aggregated…)` — `name()` or `name(*)` when it
+has no direct argument. `aggregatedArgs` is non-empty; `directArgs` may be empty. Its identity (D10's
+overloads, `DROP AGGREGATE`) is every argument, direct then aggregated, as PostgreSQL's.
+
+**The fold.** Each group's rows are **sorted by the `WITHIN GROUP` keys** — each key's `ASC` /
+`DESC`, `NULLS FIRST` / `LAST` and collation (an explicit `COLLATE` or the key's derived one), ties
+in input order — and the step (`HostAggregateStep`, the state and the aggregated arguments, converted
+to the declared types) folds them in that order. This is the in-aggregate `ORDER BY` machinery
+([aggregates.md §22](aggregates.md)): the sort keys are the aggregated arguments as the call
+converted them, and every row's keys and arguments are buffered until the group is finalized,
+charged to query memory (memory.md §6.3) and, on a file-backed database, spooled and sorted through
+the external sorter when the budget rejects them (memory.md §6.6), exactly as
+`array_agg(x ORDER BY x)`'s are. So the kernel sees sorted input as a state fed in order and never
+holds more than its state; a `KeepsInputs` aggregate also reserves what each added row retains.
+PostgreSQL's executor does not sort an ordered-set aggregate's input — its C finals sort a tuplesort
+the transition filled — so the order the step sees refines an order PostgreSQL leaves unspecified.
+The step cannot see a key's direction; a kernel that depends on it (a rank) assumes one.
+
+**Direct arguments** are evaluated **once per group**, after the fold, as a percentile fraction is
+(aggregates.md §17): any expression over the grouping columns (an ungrouped column is `42803`, as
+are an aggregate and a window function inside one). `WithOrderedSetFinal(f)`, `HostOrderedSetFinal
+func(ctx, state Value, direct []Value) (Value, error)`, receives them converted to the declared
+types, one per direct argument; under a strict aggregate a `NULL` state or direct argument gives
+`NULL` without a call (PostgreSQL's `finalize_aggregate`). Without a final the result is the state.
+
+**Hypothetical-set.** `Hypothetical()` is PostgreSQL's `HYPOTHETICAL`: the last direct arguments,
+one per aggregated argument, must be of the aggregated arguments' types (`42P13`, *a
+hypothetical-set aggregate must have direct arguments matching its aggregated arguments*; on a
+plain aggregate `42P13`, *only ordered-set aggregates can be hypothetical*). Like PostgreSQL's it is
+a declaration and changes nothing at run time (`unify_hypothetical_args` acts only on `VARIADIC
+"any"`): the hypothetical row reaches the final as its direct arguments, not as a row of the sorted
+input. A kernel that needs its position (a rank) computes it from the state.
+
+**Resolution** follows PostgreSQL's `ParseFuncOrColumn`: the direct arguments and the keys resolve
+as **one argument list** against the aggregates of the name; then an ordered-set aggregate without
+`WITHIN GROUP` is `42809` (*WITHIN GROUP is required for ordered-set aggregate f*), a plain
+aggregate with it `42809` (*f is not an ordered-set aggregate, so it cannot have WITHIN GROUP*), a
+list that matches nothing `42883` either way, a match whose direct-argument count is not the
+declaration's `42883`, `OVER` `0A000` and `DISTINCT` `42601`; `FILTER` drops rows before the sort.
+Over no rows the final sees the initial state (an empty `GROUP BY` input gives no group). A host
+ordered-set aggregate may take a built-in ordered-set aggregate's name (`mode`) and is tried when
+the built-in takes no match.
+
+**One kind per name** (D10): an ordered-set aggregate never shares a name with a plain aggregate, a
+scalar, window or set-returning function (`42723`) — PostgreSQL lets a plain and an ordered-set
+aggregate overload one name (ledgered).
+
+**Registration** (`22023` unless stated): an ordered-set aggregate takes an aggregated argument, a
+row step (no lane step), its final through `WithOrderedSetFinal` (not `WithFinal`) and no moving
+implementation (it is never a window function); `WithOrderedSetFinal` needs an ordered-set
+aggregate; a strict one without an initial state needs its first aggregated argument of the state
+type. Polymorphic slots range over every argument. Cost, volatility, `KeepsInputs`,
+`OrderDependent` and the component identity are a plain aggregate's (§4.2.3).
+
+**SQL definitions** (D12, grammar.md §63): `CREATE AGGREGATE name ([direct, …] ORDER BY
+aggregated, …) (SFUNC, STYPE, FINALFUNC, FINALFUNC_EXTRA, INITCOND, COMBINEFUNC, HYPOTHETICAL)`. The
+transition function is looked up over `(stype, aggregated…)`, the final over `(stype, direct…)`;
+with `FINALFUNC_EXTRA` over `(stype, every argument…)`, the extra (aggregated) ones passed as NULLs
+— also on a plain aggregate, whose final then takes `(stype, args…)`; a `STRICT` final with it is
+`42P13`. A strict transition without `INITCOND` needs both the first argument (PostgreSQL's check,
+a direct one here) and the first aggregated argument of the state type (`42P13`; jed adds the
+second, the value the fold adopts). The moving-aggregate attributes are `0A000` on an ordered-set
+aggregate (PostgreSQL records them, never used); `FINALFUNC_MODIFY` stays `0A000`. `DROP AGGREGATE`
+takes `name(direct ORDER BY aggregated)`, `name(ORDER BY all…)` or `name(all…)`. `jed_aggregates`'
+`arguments` and `definition` spell the list as PostgreSQL's `pg_get_function_arguments` does,
+`direct ORDER BY aggregated`. Persisted in the aggregate entry's flags bits 4–6 and a trailing
+direct-argument count (format v81, format.md *Aggregate entry*).
+
+Exercised by the `layouts` extension's ordered-set aggregates, registered after the window kernels
+in this order: `sorted_first(ORDER BY anyelement) → anyelement` (strict, no initial state: the first
+non-NULL value in key order), `pct_disc(f64 ORDER BY i64) → i64` (state `i64[]`, `KeepsInputs`:
+percentile_disc), `ordered_join(text ORDER BY text) → text` (state `text[]`, `KeepsInputs`: the values
+joined by the direct argument), `key_pairs(ORDER BY i64, text) → text` (non-strict, initial `''`)
+and the hypothetical `hypo_rank(i64 ORDER BY i64) → i64` (state `i64[]`: rank's hypothetical row
+under an ascending order); then the kernel `sum_mark3(i64, i64, i64) → i64` (non-strict:
+`$1 + $2 + coalesce($3, 1000)`), a `FINALFUNC_EXTRA` final (`query/host_ordered_set_jed.test`,
+`ddl/create_aggregate_ordered_set_jed.test`, `resource/query_memory_host_ordered_set_jed.test`,
+`resource/query_memory_host_ordered_set_spill_jed.test`).
 
 ### 4.3 Host-defined core (scalar) types — reasonable; climb the §3 ladder, the host picks how high
 
