@@ -1183,6 +1183,9 @@ type hostRegistry struct {
 	// componentRank each one's place in it: the tiers of D1 (component_order.go).
 	componentOrder []string
 	componentRank  map[string]int
+	// names indexes the functions and aggregates by name and the operators by symbol
+	// (registry_index.go), built once the lists are final.
+	names registryNames
 }
 
 // hostPlaceholders is the placeholder cache of a hostRegistry, under mu.
@@ -1276,6 +1279,7 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 		r.aggregates[i] = a
 	}
 	r.aggFileBase = len(r.aggregates)
+	r.indexNames()
 	return r
 }
 
@@ -1370,8 +1374,8 @@ func (r *hostRegistry) hasFunction(name string) bool {
 	if r == nil {
 		return false
 	}
-	for i := range r.functions {
-		if r.functions[i].name == name && r.functions[i].scalar() {
+	for _, id := range r.functionsNamed(name) {
+		if r.functions[id].scalar() {
 			return true
 		}
 	}
@@ -1384,8 +1388,8 @@ func (r *hostRegistry) hasSetFunction(name string) bool {
 	if r == nil {
 		return false
 	}
-	for i := range r.functions {
-		if r.functions[i].name == name && r.functions[i].set != nil {
+	for _, id := range r.functionsNamed(name) {
+		if r.functions[id].set != nil {
 			return true
 		}
 	}
@@ -1398,8 +1402,8 @@ func (r *hostRegistry) hasWindowFunction(name string) bool {
 	if r == nil {
 		return false
 	}
-	for i := range r.functions {
-		if r.functions[i].name == name && r.functions[i].window != nil {
+	for _, id := range r.functionsNamed(name) {
+		if r.functions[id].window != nil {
 			return true
 		}
 	}
@@ -1412,9 +1416,9 @@ func (r *hostRegistry) resolveHost(name string, argTypes []hostSigType) (int, bo
 	if r == nil {
 		return 0, false
 	}
-	for i := range r.functions {
-		if r.functions[i].name == name && r.functions[i].scalar() && sameSig(r.functions[i].argTypes, argTypes) {
-			return i, true
+	for _, id := range r.functionsNamed(name) {
+		if r.functions[id].scalar() && sameSig(r.functions[id].argTypes, argTypes) {
+			return id, true
 		}
 	}
 	return 0, false
@@ -1428,8 +1432,8 @@ func (r *hostRegistry) takesCall(name string, n int) bool {
 	if r == nil {
 		return false
 	}
-	for i := range r.functions {
-		if r.functions[i].name == name && r.functions[i].scalar() && r.functions[i].takesArgCount(n) {
+	for _, id := range r.functionsNamed(name) {
+		if r.functions[id].scalar() && r.functions[id].takesArgCount(n) {
 			return true
 		}
 	}
@@ -1443,8 +1447,8 @@ func (r *hostRegistry) functionResultCollatable(name string, arity int) bool {
 	if r == nil {
 		return false
 	}
-	for i := range r.functions {
-		if f := &r.functions[i]; f.name == name && f.scalar() && f.takesArgCount(arity) && f.resultMayCollate() {
+	for _, id := range r.functionsNamed(name) {
+		if f := &r.functions[id]; f.scalar() && f.takesArgCount(arity) && f.resultMayCollate() {
 			return true
 		}
 	}
@@ -1476,8 +1480,8 @@ func (r *hostRegistry) aggregateResultCollatable(name string, arity int) bool {
 	if r == nil {
 		return false
 	}
-	for i := range r.aggregates {
-		if a := &r.aggregates[i]; a.name == name && len(a.argTypes) == arity && a.result.collatable() {
+	for _, id := range r.aggregatesNamed(name) {
+		if a := &r.aggregates[id]; len(a.argTypes) == arity && a.result.collatable() {
 			return true
 		}
 	}

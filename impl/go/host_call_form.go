@@ -220,9 +220,9 @@ func (r *hostRegistry) callFormsOf(name string, nargs int, names []*string, vari
 	}
 	named := namedCall(names)
 	var out []hostCallForm
-	for id := range r.functions {
+	for _, id := range r.functionsNamed(name) {
 		fn := &r.functions[id]
-		if fn.name != name || fn.funcKind() != kind {
+		if fn.funcKind() != kind {
 			continue
 		}
 		form, ok := fn.callForm(id, nargs, names, named, variadicKw)
@@ -435,11 +435,8 @@ func (r *hostRegistry) namedCallNoMatch(fc *funcCallExpr) error {
 			continue
 		}
 		found := false
-		for i := range r.functions {
-			f := &r.functions[i]
-			if f.name != fc.Name {
-				continue
-			}
+		for _, id := range r.functionsNamed(fc.Name) {
+			f := &r.functions[id]
 			for _, pn := range f.paramNames {
 				if pn != "" && pn == *n {
 					found = true
@@ -459,8 +456,8 @@ func (r *hostRegistry) hasVariadic(name string) bool {
 	if r == nil {
 		return false
 	}
-	for i := range r.functions {
-		if r.functions[i].name == name && r.functions[i].scalar() && r.functions[i].variadic {
+	for _, id := range r.functionsNamed(name) {
+		if r.functions[id].scalar() && r.functions[id].variadic {
 			return true
 		}
 	}

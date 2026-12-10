@@ -478,9 +478,9 @@ func (s *snapshot) defFunctionWhere(r *hostRegistry, name string, ts []defType, 
 		sigs[i] = sig
 	}
 	poly := anyPoly(ts)
-	for i := range r.functions {
+	for _, i := range r.functionsNamed(name) {
 		f := &r.functions[i]
-		if f.name != name || !keep(f) {
+		if !keep(f) {
 			continue
 		}
 		if f.def == nil {

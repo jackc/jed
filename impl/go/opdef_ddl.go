@@ -272,13 +272,11 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 		return newError(DuplicateFunction, "aggregate "+ca.Name+": a built-in "+k.describe()+" has this name")
 	}
 	reg := db.hostRegistry()
-	for i := range reg.functions {
-		if reg.functions[i].name == ca.Name {
-			return newError(DuplicateFunction, "aggregate "+ca.Name+": a function has this name")
-		}
+	if len(reg.functionsNamed(ca.Name)) > 0 {
+		return newError(DuplicateFunction, "aggregate "+ca.Name+": a function has this name")
 	}
-	for i := range reg.aggregates {
-		if a := &reg.aggregates[i]; a.name == ca.Name && a.kind() != kind {
+	for _, i := range reg.aggregatesNamed(ca.Name) {
+		if a := &reg.aggregates[i]; a.kind() != kind {
 			return newError(DuplicateFunction, "aggregate "+ca.Name+": an "+a.kind().describe()+" has this name")
 		}
 	}
@@ -490,9 +488,9 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 		}
 	}
 	dup := snap.aggregates[d.key()] != nil
-	for i := range reg.aggregates {
+	for _, i := range reg.aggregatesNamed(d.Name) {
 		a := &reg.aggregates[i]
-		if a.name != d.Name || a.def != nil {
+		if a.def != nil {
 			continue
 		}
 		if poly {
@@ -583,8 +581,8 @@ func (db *engine) executeDropAggregate(da *dropAggregate) error {
 			if base.reservedTier().isAggregateName(r.Name) {
 				return newError(DependentObjectsStillExist, fmt.Sprintf("cannot drop function %s(%s) because it is required by the database system", r.Name, strings.Join(types, ", ")))
 			}
-			for i := range base.aggregates {
-				if ok && base.aggregates[i].name == r.Name && resolvedTypesEqual(base.aggregates[i].argResolved(), defRTs(dts)) {
+			for _, i := range base.aggregatesNamed(r.Name) {
+				if ok && resolvedTypesEqual(base.aggregates[i].argResolved(), defRTs(dts)) {
 					return newError(DependentObjectsStillExist, fmt.Sprintf("cannot drop function %s(%s) because it is required by the database system", r.Name, strings.Join(types, ", ")))
 				}
 			}
@@ -642,8 +640,8 @@ func (db *engine) executeCreateCast(cc *createCast) error {
 		fn = id
 	} else {
 		var ids []int
-		for i := range reg.functions {
-			if reg.functions[i].name == cc.Function && reg.functions[i].scalar() {
+		for _, i := range reg.functionsNamed(cc.Function) {
+			if reg.functions[i].scalar() {
 				ids = append(ids, i)
 			}
 		}

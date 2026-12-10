@@ -2567,8 +2567,8 @@ func (r *hostRegistry) operatorOf(symbol string, fn int) *hostOperatorEntry {
 	if r == nil {
 		return nil
 	}
-	for i := range r.operators {
-		if o := &r.operators[i]; o.symbol == symbol && o.fn == fn {
+	for _, i := range r.operatorsSpelled(symbol) {
+		if o := &r.operators[i]; o.fn == fn {
 			return o
 		}
 	}
@@ -2590,8 +2590,8 @@ func (r *hostRegistry) operatorsOfArity(symbol string, prefix bool) []*hostOpera
 		return nil
 	}
 	var out []*hostOperatorEntry
-	for i := range r.operators {
-		if r.operators[i].symbol == symbol && r.operators[i].prefix == prefix {
+	for _, i := range r.operatorsSpelled(symbol) {
+		if r.operators[i].prefix == prefix {
 			out = append(out, &r.operators[i])
 		}
 	}

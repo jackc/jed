@@ -725,8 +725,11 @@ func (s *snapshot) funcRegistry(base *hostRegistry) *hostRegistry {
 			r.functions = append(r.functions, e)
 		}
 	}
-	// The operators, aggregates and casts follow, bound to the functions above (opdef.go).
+	// The operators, aggregates and casts follow, bound to the functions above (opdef.go), which
+	// they find through the name indexes.
+	r.indexNames()
 	s.bindDefinitions(&r)
+	r.indexNames()
 	s.fnReg.Store(&funcRegCache{base: base, gen: s.catGen, reg: &r})
 	return &r
 }

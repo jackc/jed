@@ -1059,12 +1059,7 @@ func (r *hostRegistry) isAggregate(name string) bool {
 	if r == nil {
 		return false
 	}
-	for i := range r.aggregates {
-		if r.aggregates[i].name == name {
-			return true
-		}
-	}
-	return false
+	return len(r.aggregatesNamed(name)) > 0
 }
 
 // isOrderedSetAggregate reports whether name is a host ordered-set aggregate's (one kind per name,
@@ -1073,10 +1068,8 @@ func (r *hostRegistry) isOrderedSetAggregate(name string) bool {
 	if r == nil {
 		return false
 	}
-	for i := range r.aggregates {
-		if r.aggregates[i].name == name {
-			return r.aggregates[i].orderedSet
-		}
+	for _, id := range r.aggregatesNamed(name) {
+		return r.aggregates[id].orderedSet
 	}
 	return false
 }
@@ -1088,9 +1081,9 @@ func (r *hostRegistry) aggregateOverloads(name string, arity int) []int {
 		return nil
 	}
 	var ids []int
-	for i := range r.aggregates {
-		if r.aggregates[i].name == name && len(r.aggregates[i].argTypes) == arity {
-			ids = append(ids, i)
+	for _, id := range r.aggregatesNamed(name) {
+		if len(r.aggregates[id].argTypes) == arity {
+			ids = append(ids, id)
 		}
 	}
 	return ids

@@ -21,7 +21,8 @@
 > kernels, no format change) is built (2026-12-10); item 1 (c) for the window rows (no format
 > change; the set-returning rows are all hooked) is built (2026-12-10), and item 1 (c) for the
 > aggregate rows and the hand-resolved aggregates (one aggregate kernel per row or PostgreSQL
-> aggregate over the engine's state, §8 item 12 (a); no format change) is built (2026-12-10).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> aggregate over the engine's state, §8 item 12 (a); no format change) is built (2026-12-10); item 2 (the host registry indexed by name and symbol, no format
+> change) is built in Go (2026-12-10; Rust and TypeScript following).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1711,6 +1712,18 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         tier's registrations become registry entries built once per process and shared by every
         environment, as the built-in types' entries are (§3.6 item 2), so registering about 500
         rows costs neither environment construction nor a per-call scan. No resolution change.
+        *Index built in Go (2026-12-10; Rust and TypeScript following).* A frozen registry indexes
+        its functions and aggregates by name and its operators by symbol (each list in registration
+        order), built when the builder is frozen and again for a database's view with its
+        definitions, whose operator, aggregate and cast bindings find their functions through it;
+        every lookup a call's resolution makes (the routing gates, the call forms, the aggregate
+        overloads, a symbol's operators) and the DDL's duplicate and kind checks probe it rather
+        than scanning every registration. A builder's registration-time duplicate checks still scan
+        the builder's own lists, once per registration. The reserved tier was already built once
+        per process and shared by every environment (6a); its rows become shared registry entries
+        when item 3 registers them. No corpus entry moved; building an environment, creating a
+        database and planning the function-, operator- and aggregate-dense statements changed
+        within noise (Go, base and after alternating), with identical allocations.
      3. **Rows through the public path.** registerCatalogRows becomes generated `RegisterFunction`,
         `RegisterOperator` and `RegisterAggregate` calls naming the row kernels, under the reserved
         component — retiring §5 item 4 — and a built-in call resolves through the host signature
