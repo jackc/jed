@@ -147,6 +147,9 @@ mod reserved_functions;
 pub(crate) use reserved_functions::*;
 mod reserved_set_functions;
 pub(crate) use reserved_set_functions::*;
+// The matcher shortcuts' cross-check (builtin-registration.md §7 step 6c item 4).
+#[cfg(test)]
+mod matcher_shortcuts_tests;
 mod operator_facts;
 pub(crate) use operator_facts::*;
 mod host_typmod;

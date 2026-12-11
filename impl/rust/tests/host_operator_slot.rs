@@ -14,7 +14,7 @@ use jed::{
 
 /// Three int64-class host types: amt with an implicit cast to i64, dual with implicit casts to i64
 /// and text, and twin with implicit casts to i32 and i64.
-fn operator_slot_env() -> Environment {
+pub(crate) fn operator_slot_env() -> Environment {
     let mut b = Environment::builder();
     for name in ["amt", "dual", "twin"] {
         let ty = HostType::new_int(

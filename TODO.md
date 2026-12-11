@@ -559,9 +559,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     **Go done** (builtin-registration.md §7 step 6c item 4, "as built (Go)"): a bare string or
     integer literal is held unresolved until a matcher step takes it, a rejected generic candidate
     allocates nothing; PlanResolverHookSRF −5% against the pre-change tip, +4% against the
-    pre-set-registration base (the jsonb set calls' registration path). **Rust and TS remain**:
-    port the same holding points and allocation-free rejection (TS resolves `make_timestamp`'s
-    integer `sec` twice), and `TestMatcherShortcutsAgree`. Still open in every core: memoize per
+    pre-set-registration base (the jsonb set calls' registration path). **TS done** ("as built
+    (TS)"; `make_timestamp`'s integer `sec` resolves once; its planning lanes within noise of the
+    pre-change tip). **Rust done** ("as built (Rust)"; SRF −2%, hook calls −3% against the
+    pre-change tip, +5% / +4.5% against pre-item 4). Still open in every core: memoize per
     (name, argument types) as the operator matcher does, or run the literal retry first when
     every untyped argument is a literal the exact step could not place (`jsonb_set(j, '{a}',
     '1')`, `jsonb_each('{"a":1}')`). _(size: S)_

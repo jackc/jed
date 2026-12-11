@@ -56362,13 +56362,7 @@ export function resolveScalarFunc(
       scope.catalog.traceSequence(first.literal.text);
     }
   }
-  const rargs: RExpr[] = [];
-  const tys: ResolvedType[] = [];
-  for (const a of e.args) {
-    const r = resolveArg(scope, a, null, ag, params);
-    rargs.push(r.node);
-    tys.push(r.type);
-  }
+  const { rargs, tys } = resolveMatchedArgs(scope, e.args, ag, params);
   // The reserved registrations of the name (every catalog row an engine kernel implements,
   // registered through registerFunction) and the host functions' forms, through the host signature
   // matcher (builtin-registration.md §7 step 6c item 3).
@@ -56383,6 +56377,79 @@ export function resolveScalarFunc(
     ag,
     params,
   );
+}
+
+// resolveMatchedArgs resolves the arguments of a call the host signature matcher resolves, each as
+// resolveArg does, except that a bare string or integer literal that would resolve to its own
+// constant (no GROUP BY expression matching it) is held unresolved: its rargs entry is undefined
+// and its type the one resolveArg gives it (text; the integer's own i32 or i64). The
+// matcher builds that constant only once a candidate takes the literal as written
+// (materializeLiterals), so a literal the chosen slot reads at another type — jsonb_set's '{"a":1}'
+// by jsonb's input, jsonb_path_exists's '$.a' by jsonpath's, make_timestamp's integer sec as an f64 —
+// is resolved once, at that type (builtin-registration.md §7 step 6c item 4, as built).
+function resolveMatchedArgs(
+  scope: Scope,
+  args: Expr[],
+  ag: AggCtx,
+  params: ParamTypes,
+): { rargs: RExpr[]; tys: ResolvedType[] } {
+  const rargs: (RExpr | undefined)[] = [];
+  const tys: ResolvedType[] = [];
+  for (const a of args) {
+    if (!matcherShortcutsOff) {
+      const t = heldLiteralType(a);
+      if (t !== null && matchGroupExpr(ag, a) === null) {
+        rargs.push(undefined);
+        tys.push(t);
+        continue;
+      }
+    }
+    const r = resolveArg(scope, a, null, ag, params);
+    rargs.push(r.node);
+    tys.push(r.type);
+  }
+  // A held entry is undefined until materializeLiterals builds it; every reader of a node runs after.
+  return { rargs: rargs as RExpr[], tys };
+}
+
+// matcherShortcutsOff, when set (a test only, setMatcherShortcutsOff), makes the host signature
+// matcher resolve every argument up front, as it did before resolveMatchedArgs held bare literals
+// unresolved, so tests/matcher_shortcuts.test.ts can compare the two.
+let matcherShortcutsOff = false;
+
+// setMatcherShortcutsOff sets matcherShortcutsOff (a test only), returning its previous value.
+export function setMatcherShortcutsOff(off: boolean): boolean {
+  const was = matcherShortcutsOff;
+  matcherShortcutsOff = off;
+  return was;
+}
+
+// heldLiteralType is the type resolution with no context gives the bare literal e, when the matcher
+// may hold it unresolved (resolveMatchedArgs): a string literal's text, an integer literal's own type
+// (types.md §6). null for anything else — a decimal literal included, whose resolution checks its
+// size.
+function heldLiteralType(e: Expr): ResolvedType | null {
+  if (e.kind !== "literal") return null;
+  if (e.literal.kind === "text") return { kind: "text" };
+  if (e.literal.kind === "int") return { kind: "int", ty: integerLiteralType(e.literal.int) };
+  return null;
+}
+
+// materializeLiterals builds the constant of each bare literal argument the matcher still holds
+// unresolved (resolveMatchedArgs) — the node resolve gives the literal with no context — before
+// anything reads the arguments' nodes. Arguments already resolved are untouched, so it is a no-op
+// for a call whose arguments were all resolved up front.
+export function materializeLiterals(args: readonly Expr[], rargs: RExpr[]): void {
+  for (let i = 0; i < rargs.length; i++) materializeLiteral(args, rargs, i);
+}
+
+// materializeLiteral is materializeLiterals at argument i alone.
+function materializeLiteral(args: readonly Expr[], rargs: RExpr[], i: number): void {
+  if (rargs[i] !== undefined) return;
+  const a = args[i];
+  if (a === undefined || a.kind !== "literal") return;
+  if (a.literal.kind === "text") rargs[i] = { kind: "constText", value: a.literal.text };
+  else if (a.literal.kind === "int") rargs[i] = { kind: "constInt", value: a.literal.int };
 }
 
 // matchScalarCall resolves a scalar function call of resolved arguments rargs, of types tys, through
@@ -56413,6 +56480,7 @@ function matchScalarCall(
   let forms = callForms(reg, name, tys.length, names, variadic);
   const exact = hostExactSigMatch(formSigs(forms), formIndexes(forms), tys);
   if (exact !== null) {
+    materializeLiterals(args, rargs);
     return finishHostCall(scope, name, forms[exact]!, rargs, null, false, params, args);
   }
   if (reserved.length > 0) forms = [...reserved, ...forms];
@@ -56469,18 +56537,13 @@ export function resolveSetCall(
   const reserved = reservedFnsCallForms(fns, name, nargs, e.argNames, false);
   let forms = callForms(reg, name, nargs, e.argNames, false, "setReturning");
   if (reserved.length === 0 && forms.length === 0) return null;
-  const rargs: RExpr[] = [];
-  const tys: ResolvedType[] = [];
-  for (const a of e.args) {
-    const r = resolveArg(scope, a, null, ag, params);
-    rargs.push(r.node);
-    tys.push(r.type);
-  }
+  const { rargs, tys } = resolveMatchedArgs(scope, e.args, ag, params);
   const k = reservedExactForm(reserved, tys);
   if (k >= 0) {
     return bindReservedSet(scope, name, reserved[k]!, fns, e.args, rargs, tys, null, ag, params);
   }
   const host = (form: HostCallForm, call: GenericCall | null): SetCall => {
+    materializeLiterals(e.args, rargs);
     const r = finishHostCall(scope, name, form, rargs, call, false, params, e.args);
     const node = r.node as Extract<RExpr, { kind: "hostFunc" }>;
     return { fn: node.fn, type: r.type, host: node, srf: null };
@@ -56615,7 +56678,9 @@ export function decimalArgument(t: ResolvedType): boolean {
 interface CoercedCandidate {
   host: number;
   score: number;
-  targets: (ScalarType | null)[];
+  // Per position, the type a coerced argument converts to, or null; empty when none converts by a
+  // target type and no position takes a cast (scoreHost).
+  targets: readonly (ScalarType | null)[];
   // Per position, the registered implicit host cast that converts it (host-types.md §6.2), or null.
   casts?: (HostCastEntry | null)[];
   // A generic host function's binding (extensibility.md §4.2.6); absent otherwise.
@@ -56631,53 +56696,59 @@ function scoreHost(
   argTypes: readonly HostSig[],
   srcs: ArgSource[],
 ): CoercedCandidate | null {
+  // The per-position conversions are allocated once a candidate needs one: a rejected candidate, or
+  // one taking every argument as it is, allocates none.
   let score = 0;
-  const targets: (ScalarType | null)[] = [];
-  const casts: (HostCastEntry | null)[] = [];
-  for (let i = 0; i < srcs.length; i++) {
+  const n = srcs.length;
+  let targets: (ScalarType | null)[] | null = null;
+  let casts: (HostCastEntry | null)[] | null = null;
+  for (let i = 0; i < n; i++) {
     const src = srcs[i]!;
     const slot = argTypes[i]!;
-    casts.push(null);
-    if (src.kind === "unknown") {
-      targets.push(null);
-      continue;
-    }
+    if (src.kind === "unknown") continue;
     const own = argSourceSig(src);
-    if (own !== null && sigEqual(own, slot)) {
-      targets.push(null);
-      continue;
-    }
+    if (own !== null && sigEqual(own, slot)) continue;
     if (own === null && src.kind === "typed" && src.host === undefined && src.rt !== undefined) {
       // A built-in type with no scalar (json, jsonb, jsonpath) fills its own slot exactly.
       const rs = sigOfResolved(src.rt);
-      if (rs !== null && sigEqual(rs, slot)) {
-        targets.push(null);
-        continue;
-      }
+      if (rs !== null && sigEqual(rs, slot)) continue;
       // A catalog type's value reaches a slot only through a database's implicit catalog cast
       // (builtin-registration.md D12b).
       const hc = registry?.catalogCast(src.rt, sigResolved(slot), "implicit") ?? null;
       if (hc === null) return null;
       score += hc.cost;
+      casts ??= nullArray(n);
       casts[i] = hc;
-      targets.push(null);
       continue;
     }
     if (sigIsHost(slot) || (src.kind === "typed" && src.host !== undefined)) {
       const hc = own === null || registry === null ? null : registry.implicitCast(own, slot);
       if (hc === null) return null;
       score += hc.cost;
+      casts ??= nullArray(n);
       casts[i] = hc;
-      targets.push(null);
       continue;
     }
     const c = cheapestCoercion(src, (to) => to === slot);
     if (c === null) return null;
     score += c.cost;
-    targets.push(c.to);
+    targets ??= nullArray(n);
+    targets[i] = c.to;
   }
-  return { host: id, score, targets, casts };
+  return casts === null
+    ? { host: id, score, targets: targets ?? NO_TARGETS }
+    : { host: id, score, targets: targets ?? nullArray(n), casts };
 }
+
+// nullArray is n nulls, built by push so the array stays packed.
+function nullArray<T>(n: number): (T | null)[] {
+  const out: (T | null)[] = [];
+  for (let i = 0; i < n; i++) out.push(null);
+  return out;
+}
+
+// NO_TARGETS is the per-position targets of a candidate converting no argument by a target type.
+const NO_TARGETS: readonly (ScalarType | null)[] = [];
 
 // resolveCoercedHostCall is the argument-coercion pass over host forms alone (a host operator's,
 // extensibility.md §4.2.2, or that of a call only host functions can take, §4.2.7).
@@ -56767,8 +56838,10 @@ function reservedCoercions(c: CoercedCandidate, tys: readonly ResolvedType[]): C
 
 // callArgs is the call's arguments as a generic binding reads them.
 function callArgs(args: Expr[], srcs: readonly ArgSource[], tys: readonly ResolvedType[]): CallArg[] {
-  const literals = bareStringLiterals(args);
-  return tys.map((ty, i) => ({ src: srcs[i]!, ty, literal: literals !== null && literals[i]! }));
+  return tys.map((ty, i) => {
+    const a = args[i]!;
+    return { src: srcs[i]!, ty, literal: a.kind === "literal" && a.literal.kind === "text" };
+  });
 }
 
 // sigPairs is a concrete host candidate's (category, preferred) pair per slot.
@@ -56856,6 +56929,7 @@ function matchCoerced(
     // A generic function's binding converts its arguments and decides its result
     // (extensibility.md §4.2.6).
     const id = chosen.host;
+    materializeLiterals(args, rargs);
     const call = adoptGeneric(scope, name, genOf!(id)!, chosen.gen, cargs!, args, rargs, tys, ag, params);
     return { host: id, call, score: chosen.score };
   }
@@ -56865,6 +56939,7 @@ function matchCoerced(
   for (let i = 0; i < chosen.targets.length; i++) {
     const hc = chosen.casts?.[i] ?? null;
     if (hc !== null) {
+      materializeLiteral(args, rargs, i);
       rargs[i] = hostCastNode(registry!, hc, rargs[i]!);
       tys[i] = castTargetType(hc);
       noteHostCall(params, registry!, hc.fn);
@@ -56888,12 +56963,16 @@ function matchCoerced(
     } else if (isFloat(to) && isIntOrDecimalKind(tys[i]!)) {
       // An integer or decimal value into a float slot takes its implicit cast (casts.toml, float.md
       // §6): a cast node ahead of the call, charged as a cast, as PostgreSQL's.
+      materializeLiteral(args, rargs, i);
       rargs[i] = castToFloat(rargs[i]!, tys[i]!, to);
       tys[i] = resolvedTypeOf(to);
     } else {
       tys[i] = resolvedTypeOf(to);
     }
   }
+  // A bare literal the chosen candidate takes as written is its own constant (resolveMatchedArgs
+  // held it unresolved); one it converts was resolved at its slot's type above.
+  materializeLiterals(args, rargs);
   const id = chosen.host;
   // A reserved registration's unknown arguments are adopted as it binds (bindReservedCall).
   if (reserved) return { host: id, call: null, score: chosen.score };
@@ -56974,6 +57053,7 @@ export function resolveHostLiteralCall(
   if (form.entry !== undefined) {
     return bindReservedCall(scope, name, form, args, rargs, tys, literals, ag, params, variadic);
   }
+  materializeLiterals(args, rargs);
   return finishHostCall(scope, name, forms[m.id]!, rargs, m.call, op, params, args);
 }
 
@@ -57032,9 +57112,8 @@ function matchHostLiteral(
   const unknown = args.map((_, i) => literals[i]! || tys[i]!.kind === "null");
   let cargs: CallArg[] | null = null;
   let ids: number[] = [];
-  let pairs: CatPair[][] = [];
   const exact: number[] = [];
-  const gens = new Map<number, GenericBinding>();
+  let gens: Map<number, GenericBinding> | null = null;
   for (const id of cands) {
     const fn = genOf === null ? null : genOf(id);
     if (fn !== null) {
@@ -57045,9 +57124,9 @@ function matchHostLiteral(
       );
       const b = bindGeneric(reg, fn, cargs, true);
       if (b === null) continue;
+      gens ??= new Map<number, GenericBinding>();
       gens.set(id, b);
       ids.push(id);
-      pairs.push(slotPairs(fn.slots!));
       exact.push(b.exact);
       continue;
     }
@@ -57076,31 +57155,36 @@ function matchHostLiteral(
     });
     if (match) {
       ids.push(id);
-      pairs.push(sigPairs(argTypes));
       exact.push(n);
     }
   }
   if (ids.length === 0) return null;
-  if (gens.size > 0) {
+  if (gens !== null && ids.length > 1) {
     // The most exact matches first (PostgreSQL's func_select_candidate), a polymorphic slot never
     // counting (mostExactCoerced).
     const best = Math.max(...exact);
     ids = ids.filter((_, k) => exact[k] === best);
-    pairs = pairs.filter((_, k) => exact[k] === best);
   }
   // A host operator with every operand unknown-typed weighs the symbol's built-in operators too, as
   // PostgreSQL's candidate set holds them.
-  const k = pickHostUnknownCandidate(
-    pairs,
-    unknown,
-    op && !unknown.includes(false) ? builtinOperatorSlots(reservedOf(scope), name) : [],
-  );
+  const extra = op && !unknown.includes(false) ? builtinOperatorSlots(reservedOf(scope), name) : [];
+  let k = 0;
+  if (ids.length > 1 || extra.length > 0) {
+    // The candidates' slot categories, which only a choice among several reads: a generic
+    // candidate's slots, a concrete one's declared types.
+    const pairs = ids.map((id) => {
+      const fn = gens?.has(id) ? genOf!(id)! : null;
+      return fn !== null ? slotPairs(fn.slots!) : sigPairs(sigOf(id));
+    });
+    k = pickHostUnknownCandidate(pairs, unknown, extra);
+  }
   if (k < 0) throw ambiguousFuncOverload(name);
   const id = ids[k]!;
   // A reserved registration's unknown arguments are adopted as it binds (bindReservedCall).
   if (resOf !== null && resOf(id) !== undefined) return { id, call: null };
-  const g = gens.get(id);
+  const g = gens?.get(id);
   if (g !== undefined) {
+    materializeLiterals(args, rargs);
     const call = adoptGeneric(scope, name, genOf!(id)!, g, cargs!, args, rargs, tys, ag, params);
     return { id, call };
   }

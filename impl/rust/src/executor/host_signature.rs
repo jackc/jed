@@ -606,26 +606,21 @@ pub(crate) fn generic_type_for(
 
 /// The call's arguments as a generic binding reads them.
 pub(crate) fn gen_call_args(args: &[Expr], tys: &[ResolvedType]) -> Vec<GenCallArg> {
-    let literals = bare_string_literals(args);
     std::iter::zip(args, tys)
-        .enumerate()
-        .map(|(i, (e, t))| GenCallArg {
+        .map(|(e, t)| GenCallArg {
             src: arg_source(e, t),
             ty: t.clone(),
-            literal: literals.as_ref().is_some_and(|l| l[i]),
+            literal: matches!(e, Expr::Literal(Literal::Text(_), _)),
         })
         .collect()
 }
 
-/// A generic host candidate bound to one call's arguments: its score, each position's target type,
-/// and the polymorphic type variables.
+/// A generic host candidate bound to one call's arguments: its score, each position's binding, and
+/// the polymorphic type variables.
 pub(crate) struct GenericBinding {
     pub(crate) score: u32,
-    /// Each position's type after conversion; `None` for an unknown argument in a polymorphic slot,
-    /// whose target the binding decides at adoption.
-    target: Vec<Option<ResolvedType>>,
-    /// Per position, a registered implicit host cast converting the argument.
-    casts: Vec<Option<HostCastEntry>>,
+    /// Each position's binding, in one allocation.
+    pos: Vec<BindPos>,
     /// The positions an argument fills with its own type, a polymorphic slot never counting
     /// (PostgreSQL's `func_select_candidate` "most exact matches").
     pub(crate) exact: usize,
@@ -634,9 +629,33 @@ pub(crate) struct GenericBinding {
     elem: Option<ResolvedType>,
     rng: Option<ResolvedType>,
     compat: Option<ResolvedType>,
-    /// A position whose argument is unknown-typed for this candidate (a bare NULL or `$N`, a bare
-    /// string literal in a polymorphic slot, or any bare literal in the literal retry).
-    unknown: Vec<bool>,
+}
+
+/// One position of a [`GenericBinding`].
+#[derive(Default)]
+struct BindPos {
+    /// The type after conversion; `None` for an unknown argument in a polymorphic slot, whose
+    /// target the binding decides at adoption.
+    target: Option<ResolvedType>,
+    /// A registered implicit host cast converting the argument.
+    cast: Option<HostCastEntry>,
+    /// The argument is unknown-typed for this candidate (a bare NULL or `$N`, a bare string literal
+    /// in a polymorphic slot, or any bare literal in the literal retry).
+    unknown: bool,
+}
+
+/// The most arguments [`bind_generic`] binds over the stack before allocating.
+const BIND_STACK_ARGS: usize = 4;
+
+/// A [`GenericBinding`] while [`bind_generic`] binds it, its positions in a caller's buffer: a
+/// candidate it rejects allocates nothing.
+struct Binder<'p> {
+    score: u32,
+    pos: &'p mut [BindPos],
+    exact: usize,
+    elem: Option<ResolvedType>,
+    rng: Option<ResolvedType>,
+    compat: Option<ResolvedType>,
 }
 
 /// Bind generic host function `sig` to the call's arguments (arg-coercion.md §4 extended,
@@ -652,55 +671,99 @@ pub(crate) fn bind_generic(
     retry: bool,
 ) -> Option<Box<GenericBinding>> {
     let n = args.len();
-    let mut b = GenericBinding {
+    // The positions bind over the stack (a heap buffer past BIND_STACK_ARGS arguments), so a
+    // candidate they reject allocates nothing; an admitted one's move into one allocation.
+    let mut stack: [BindPos; BIND_STACK_ARGS] = Default::default();
+    let mut heap: Vec<BindPos> = Vec::new();
+    let pos: &mut [BindPos] = if n <= BIND_STACK_ARGS {
+        &mut stack[..n]
+    } else {
+        heap.resize_with(n, BindPos::default);
+        &mut heap
+    };
+    let mut b = Binder {
         score: 0,
-        target: vec![None; n],
-        casts: vec![None; n],
+        pos,
         exact: 0,
         elem: None,
         rng: None,
         compat: None,
-        unknown: vec![false; n],
     };
-    for (i, a) in args.iter().enumerate() {
-        let sl = &sig.slots[i];
-        // A bare string literal is text to an "any" slot, as to jed's own concat (functions.md
-        // §9.1): unknown only in the literal retry.
-        b.unknown[i] = matches!(a.src, ArgSource::Unknown)
-            || (a.literal && (retry || (sl.polymorphic() && sl.kind != GenSlotKind::Any)));
-    }
-    // Concrete and family slots, position by position.
-    for (i, a) in args.iter().enumerate() {
-        let sl = &sig.slots[i];
-        if sl.kind == GenSlotKind::Any && !b.unknown[i] {
-            // "any" takes the argument as it is, at no cost, and never counts as an exact match.
-            b.target[i] = Some(a.ty.clone());
-            continue;
-        }
-        if sl.polymorphic() {
-            continue;
-        }
-        if b.unknown[i] {
-            if a.literal && !literal_fits(sl) {
-                return None;
-            }
-            continue;
-        }
-        let (cost, target, cast, exact) = slot_conversion(reg, sl, a)?;
-        if retry && cost != 0 {
-            return None;
-        }
-        b.score += cost;
-        b.target[i] = Some(target);
-        b.casts[i] = cast;
-        if exact {
-            b.exact += 1;
-        }
-    }
-    if !b.bind_family1(&sig.slots, args) || !b.bind_family2(reg, &sig.slots, args, retry) {
+    if !b.bind(reg, sig, args, retry) {
         return None;
     }
-    Some(Box::new(b))
+    let Binder {
+        score,
+        exact,
+        elem,
+        rng,
+        compat,
+        ..
+    } = b;
+    let pos = if n <= BIND_STACK_ARGS {
+        stack.into_iter().take(n).collect()
+    } else {
+        heap
+    };
+    Some(Box::new(GenericBinding {
+        score,
+        pos,
+        exact,
+        elem,
+        rng,
+        compat,
+    }))
+}
+
+impl Binder<'_> {
+    /// [`bind_generic`]'s binding: false when the candidate does not admit the call.
+    fn bind(
+        &mut self,
+        reg: &ExtensionRegistry,
+        sig: &GenericSig,
+        args: &[GenCallArg],
+        retry: bool,
+    ) -> bool {
+        for (i, a) in args.iter().enumerate() {
+            let sl = &sig.slots[i];
+            // A bare string literal is text to an "any" slot, as to jed's own concat
+            // (functions.md §9.1): unknown only in the literal retry.
+            self.pos[i].unknown = matches!(a.src, ArgSource::Unknown)
+                || (a.literal && (retry || (sl.polymorphic() && sl.kind != GenSlotKind::Any)));
+        }
+        // Concrete and family slots, position by position.
+        for (i, a) in args.iter().enumerate() {
+            let sl = &sig.slots[i];
+            if sl.kind == GenSlotKind::Any && !self.pos[i].unknown {
+                // "any" takes the argument as it is, at no cost, and never counts as an exact
+                // match.
+                self.pos[i].target = Some(a.ty.clone());
+                continue;
+            }
+            if sl.polymorphic() {
+                continue;
+            }
+            if self.pos[i].unknown {
+                if a.literal && !literal_fits(sl) {
+                    return false;
+                }
+                continue;
+            }
+            let Some((cost, target, cast, exact)) = slot_conversion(reg, sl, a) else {
+                return false;
+            };
+            if retry && cost != 0 {
+                return false;
+            }
+            self.score += cost;
+            self.pos[i].target = Some(target);
+            self.pos[i].cast = cast;
+            if exact {
+                self.exact += 1;
+            }
+        }
+        self.bind_family1(&sig.slots, args) && self.bind_family2(reg, &sig.slots, args, retry)
+    }
 }
 
 /// Whether a bare string literal may be read as a value of a non-polymorphic slot in the literal
@@ -810,18 +873,21 @@ impl GenericBinding {
     ) -> (Vec<Option<ScalarType>>, Vec<Option<HostCastEntry>>) {
         let targets = (0..tys.len())
             .map(|i| {
-                if self.casts[i].is_some() || self.unknown[i] {
+                let p = &self.pos[i];
+                if p.cast.is_some() || p.unknown {
                     return None;
                 }
-                match &self.target[i] {
+                match &p.target {
                     Some(t) if *t != tys[i] => resolved_to_scalar(t),
                     _ => None,
                 }
             })
             .collect();
-        (targets, self.casts)
+        (targets, self.pos.into_iter().map(|p| p.cast).collect())
     }
+}
 
+impl Binder<'_> {
     /// Bind the type variable to `t`, or check `t` agrees with its binding.
     fn bind_elem(&mut self, t: &ResolvedType) -> bool {
         match &self.elem {
@@ -842,7 +908,7 @@ impl GenericBinding {
     fn bind_family1(&mut self, slots: &[GenSlot], args: &[GenCallArg]) -> bool {
         let mut is_enum = false;
         for (i, sl) in slots.iter().enumerate() {
-            if !sl.family1() || self.unknown[i] {
+            if !sl.family1() || self.pos[i].unknown {
                 is_enum = is_enum || sl.kind == GenSlotKind::AnyEnum;
                 continue;
             }
@@ -855,7 +921,7 @@ impl GenericBinding {
                     if !self.bind_elem(e) {
                         return false;
                     }
-                    self.target[i] = Some(a.ty.clone());
+                    self.pos[i].target = Some(a.ty.clone());
                 }
                 GenSlotKind::AnyRange => {
                     let ResolvedType::Range(e) = &a.ty else {
@@ -868,7 +934,7 @@ impl GenericBinding {
                         return false;
                     }
                     self.rng = Some(a.ty.clone());
-                    self.target[i] = Some(a.ty.clone());
+                    self.pos[i].target = Some(a.ty.clone());
                 }
                 _ => {
                     // anyelement, anyenum
@@ -879,13 +945,13 @@ impl GenericBinding {
                     if !self.bind_elem(&a.ty) {
                         return false;
                     }
-                    self.target[i] = Some(a.ty.clone());
+                    self.pos[i].target = Some(a.ty.clone());
                 }
             }
         }
         for (i, sl) in slots.iter().enumerate() {
             if !matches!(sl.kind, GenSlotKind::AnyElement | GenSlotKind::AnyEnum)
-                || self.unknown[i]
+                || self.pos[i].unknown
                 || !args[i].numeric_literal()
             {
                 continue;
@@ -894,7 +960,7 @@ impl GenericBinding {
                 return false;
             };
             self.score += cost;
-            self.target[i] = self.elem.clone();
+            self.pos[i].target = self.elem.clone();
         }
         !is_enum || !matches!(&self.elem, Some(e) if !matches!(e, ResolvedType::Enum(_)))
     }
@@ -916,7 +982,7 @@ impl GenericBinding {
         let mut types: Vec<ResolvedType> = Vec::new();
         let mut literal_at: Vec<usize> = Vec::new();
         for (i, sl) in slots.iter().enumerate() {
-            if !sl.family2() || self.unknown[i] {
+            if !sl.family2() || self.pos[i].unknown {
                 continue;
             }
             let a = &args[i];
@@ -951,7 +1017,7 @@ impl GenericBinding {
             return true;
         };
         for (i, sl) in slots.iter().enumerate() {
-            if !sl.family2() || self.unknown[i] {
+            if !sl.family2() || self.pos[i].unknown {
                 continue;
             }
             let a = &args[i];
@@ -966,7 +1032,7 @@ impl GenericBinding {
                 return false;
             }
             self.score += cost;
-            self.target[i] = Some(if sl.kind == GenSlotKind::AnyCompatibleArray {
+            self.pos[i].target = Some(if sl.kind == GenSlotKind::AnyCompatibleArray {
                 ResolvedType::Array(Box::new(common.clone()))
             } else {
                 common.clone()
@@ -1106,7 +1172,7 @@ pub(crate) fn adopt_generic(
     let mut ctys = tys.to_vec();
     for (i, sl) in sig.slots.iter().enumerate() {
         let a = &args[i];
-        let target = match b.target[i].take() {
+        let target = match b.pos[i].target.take() {
             Some(t) => t,
             // An unknown argument in a polymorphic slot: the type its slot binds.
             None => match sl.kind {
@@ -1145,7 +1211,7 @@ pub(crate) fn adopt_generic(
                 },
             },
         };
-        if b.unknown[i] {
+        if b.pos[i].unknown {
             ctys[i] = adopt_unknown_to(
                 scope,
                 &exprs[i],
@@ -1155,12 +1221,14 @@ pub(crate) fn adopt_generic(
                 agg,
                 params,
             )?;
-        } else if let Some(hc) = &b.casts[i] {
-            let arg = std::mem::replace(&mut rargs[i], RExpr::ConstNull);
-            rargs[i] = host_cast_node(reg, hc, arg);
-            ctys[i] = hc.target_type(reg);
-            note_host_call(params, reg, hc.func);
-        } else if a.numeric_literal() && a.ty != target && target != ResolvedType::Decimal {
+            continue;
+        }
+        let cast = &b.pos[i].cast;
+        if cast.is_none()
+            && a.numeric_literal()
+            && a.ty != target
+            && target != ResolvedType::Decimal
+        {
             // A bare numeric constant is re-resolved in its target type (literal adaptation).
             let Some(st) = resolved_to_scalar(&target) else {
                 return Err(no_func_overload(name));
@@ -1168,6 +1236,16 @@ pub(crate) fn adopt_generic(
             let (r, t) = resolve(scope, &exprs[i], Some(st), agg, params)?;
             rargs[i] = r;
             ctys[i] = t;
+            continue;
+        }
+        // A bare literal converted or taken as written is first its own constant
+        // (resolve_matched_args held it unresolved).
+        materialize_literal(exprs, rargs, i);
+        if let Some(hc) = cast {
+            let arg = std::mem::replace(&mut rargs[i], RExpr::ConstNull);
+            rargs[i] = host_cast_node(reg, hc, arg);
+            ctys[i] = hc.target_type(reg);
+            note_host_call(params, reg, hc.func);
         } else if a.ty == target {
             ctys[i] = target;
         } else if a.ty == ResolvedType::Bpchar && target == ResolvedType::Text {

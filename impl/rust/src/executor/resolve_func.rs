@@ -913,7 +913,7 @@ pub(crate) fn resolve_scalar_func(
     {
         scope.catalog.trace_sequence(text)?;
     }
-    let (rargs, tys) = resolve_args_unhinted(scope, args, agg, params)?;
+    let (rargs, tys) = resolve_matched_args(scope, args, agg, params)?;
     // The reserved registrations of the name (every catalog row an engine kernel implements,
     // registered through `register_function`) and the host functions' forms, through the host
     // signature matcher (builtin-registration.md §7 step 6c item 3).
@@ -922,10 +922,18 @@ pub(crate) fn resolve_scalar_func(
     )
 }
 
-/// Resolve each argument with no hint ([`resolve_arg`]), in a small frame: it is on the recursive
-/// path of nested function calls (cost.md §7.1).
+/// Resolve the arguments of a call the host signature matcher resolves, each as [`resolve_arg`]
+/// does with no hint, except that a bare string or integer literal that would resolve to its own
+/// constant (no GROUP BY expression matching it) is held unresolved: its node is the placeholder
+/// `RExpr::ConstNull` and its type the one resolution gives it (text; the integer's own i32 or
+/// i64). The matcher builds that constant only once a candidate takes the literal as written
+/// ([`materialize_literals`]), so a literal the chosen slot reads at another type — jsonb_set's
+/// `'{"a":1}'` by jsonb's input, jsonb_path_exists's `'$.a'` by jsonpath's, make_timestamp's
+/// integer `sec` as an f64 — is resolved once, at that type (builtin-registration.md §7 step 6c
+/// item 4, as built). In a small frame: it is on the recursive path of nested function calls
+/// (cost.md §7.1).
 #[inline(never)]
-fn resolve_args_unhinted(
+pub(crate) fn resolve_matched_args(
     scope: &Scope,
     args: &[Expr],
     agg: &mut AggCtx,
@@ -934,11 +942,76 @@ fn resolve_args_unhinted(
     let mut rargs = Vec::with_capacity(args.len());
     let mut tys = Vec::with_capacity(args.len());
     for a in args {
+        if let Some(t) = held_literal_type(a)
+            && !matcher_shortcuts_off()
+            && match_group_expr(agg, a).is_none()
+        {
+            rargs.push(RExpr::ConstNull);
+            tys.push(t);
+            continue;
+        }
         let (r, t) = resolve_arg(scope, a, None, agg, params)?;
         rargs.push(r);
         tys.push(t);
     }
     Ok((rargs, tys))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// When set (a test only, on its own thread), the host signature matcher resolves every
+    /// argument up front, as it did before [`resolve_matched_args`] held bare literals unresolved,
+    /// so `matcher_shortcuts_agree` can compare the two.
+    pub(crate) static MATCHER_SHORTCUTS_OFF: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether the matcher's shortcuts are off ([`MATCHER_SHORTCUTS_OFF`]); never outside a test.
+#[inline]
+fn matcher_shortcuts_off() -> bool {
+    #[cfg(test)]
+    {
+        MATCHER_SHORTCUTS_OFF.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// The type resolution with no context gives the bare literal `e`, when the matcher may hold it
+/// unresolved ([`resolve_matched_args`]): a string literal's text, an integer literal's own type
+/// (types.md §6). `None` for anything else — a decimal literal included, whose resolution checks
+/// its size.
+fn held_literal_type(e: &Expr) -> Option<ResolvedType> {
+    match e {
+        Expr::Literal(Literal::Text(_), _) => Some(ResolvedType::Text),
+        Expr::Literal(Literal::Int(n), _) => Some(ResolvedType::Int(integer_literal_type(*n))),
+        _ => None,
+    }
+}
+
+/// Build the constant of each bare literal argument the matcher still holds unresolved
+/// ([`resolve_matched_args`]) — the node resolution gives the literal with no context — before
+/// anything reads the arguments' nodes. An argument already resolved is untouched (a bare string or
+/// integer literal never resolves to `RExpr::ConstNull`), so it is a no-op for a call whose
+/// arguments were all resolved up front.
+pub(crate) fn materialize_literals(args: &[Expr], rargs: &mut [RExpr]) {
+    for i in 0..rargs.len() {
+        materialize_literal(args, rargs, i);
+    }
+}
+
+/// [`materialize_literals`] at argument `i` alone.
+pub(crate) fn materialize_literal(args: &[Expr], rargs: &mut [RExpr], i: usize) {
+    if !matches!(rargs[i], RExpr::ConstNull) {
+        return;
+    }
+    match args.get(i) {
+        Some(Expr::Literal(Literal::Text(s), _)) => rargs[i] = RExpr::ConstText(s.clone()),
+        Some(Expr::Literal(Literal::Int(n), _)) => rargs[i] = RExpr::ConstInt(*n),
+        _ => {}
+    }
 }
 
 /// The host half of the bare-string-literal retry (functions.md §9.1): the host functions of the
@@ -999,6 +1072,7 @@ pub(crate) fn resolve_host_literal_call(
         )
         .map(Some);
     }
+    materialize_literals(args, &mut rargs);
     finish_host_call(scope, name, &forms[k], rargs, call, op, params).map(Some)
 }
 
@@ -1086,7 +1160,6 @@ pub(crate) fn match_host_literal<'r>(
         .map(|i| literals[i] || matches!(tys[i], ResolvedType::Null))
         .collect();
     let mut ids: Vec<usize> = Vec::new();
-    let mut pairs: Vec<Vec<(u8, bool)>> = Vec::new();
     let mut exact: Vec<usize> = Vec::new();
     let mut gens: Vec<(usize, Box<GenericBinding>)> = Vec::new();
     let mut cargs: Option<Vec<GenCallArg>> = None;
@@ -1095,7 +1168,6 @@ pub(crate) fn match_host_literal<'r>(
             let cargs = cargs.get_or_insert_with(|| gen_call_args(args, tys));
             if let Some(b) = bind_generic(registry, g, cargs, true) {
                 ids.push(id);
-                pairs.push(slot_pairs(registry, &g.slots));
                 exact.push(b.exact);
                 gens.push((id, b));
             }
@@ -1123,12 +1195,6 @@ pub(crate) fn match_host_literal<'r>(
         });
         if matched {
             ids.push(id);
-            pairs.push(
-                arg_types
-                    .iter()
-                    .map(|t| sig_category(registry, t))
-                    .collect(),
-            );
             exact.push(
                 arg_types
                     .iter()
@@ -1142,7 +1208,7 @@ pub(crate) fn match_host_literal<'r>(
         return Ok(None);
     }
     if !gens.is_empty() {
-        (ids, pairs) = most_exact(ids, pairs, &exact);
+        most_exact(&mut ids, &exact);
     }
     // A host operator with every operand unknown-typed weighs the symbol's built-in operators too,
     // as PostgreSQL's candidate set holds them.
@@ -1151,9 +1217,25 @@ pub(crate) fn match_host_literal<'r>(
     } else {
         Vec::new()
     };
-    let Some(k) = pick_host_unknown_candidate(&pairs, &unknown, &extra) else {
-        return Err(ambiguous_func_overload(name));
-    };
+    let mut k = 0;
+    if ids.len() > 1 || !extra.is_empty() {
+        // The candidates' slot categories, which only a choice among several reads: a generic
+        // candidate's slots, a concrete one's declared types.
+        let pairs: Vec<Vec<(u8, bool)>> = ids
+            .iter()
+            .map(|&id| match gen_of(id) {
+                Some(g) => slot_pairs(registry, &g.slots),
+                None => sig_of(id)
+                    .iter()
+                    .map(|t| sig_category(registry, t))
+                    .collect(),
+            })
+            .collect();
+        let Some(pick) = pick_host_unknown_candidate(&pairs, &unknown, &extra) else {
+            return Err(ambiguous_func_overload(name));
+        };
+        k = pick;
+    }
     let id = ids[k];
     if res_of.is_some_and(|r| r(id).is_some()) {
         // A reserved registration's unknown arguments are adopted as it binds
@@ -1199,13 +1281,15 @@ pub(crate) fn match_host_literal<'r>(
 /// `func_select_candidate` first step), a polymorphic slot never counting: among tied host
 /// candidates of which one is generic (extensibility.md §4.2.6), a concrete `f(i32, i32)` is
 /// preferred over `f(anyelement, anyelement)` for an i32 pair.
-fn most_exact<T>(ids: Vec<usize>, pairs: Vec<T>, exact: &[usize]) -> (Vec<usize>, Vec<T>) {
+/// The candidates are filtered in place.
+fn most_exact<T>(cands: &mut Vec<T>, exact: &[usize]) {
     let best = exact.iter().copied().max().unwrap_or(0);
-    std::iter::zip(ids, pairs)
-        .zip(exact)
-        .filter(|(_, n)| **n == best)
-        .map(|(p, _)| p)
-        .unzip()
+    let mut k = 0;
+    cands.retain(|_| {
+        let keep = exact[k] == best;
+        k += 1;
+        keep
+    });
 }
 
 /// PostgreSQL's `func_select_candidate` unknown-position rule over host candidates' slots as
@@ -1335,12 +1419,13 @@ pub(crate) fn cheapest_coercion(
         ArgSource::DecimalLiteral => (ScalarType::Decimal, Some("decimal_literal")),
         ArgSource::Typed(None) | ArgSource::Host(_) | ArgSource::Unknown => return None,
     };
+    let own_name = own.canonical_name();
     let mut best: Option<(u32, ScalarType)> = None;
-    for row in ARG_COERCIONS {
-        if row.from != own.canonical_name() && Some(row.from) != literal {
+    for row in ARG_COERCION_ROWS.iter() {
+        if row.from != own_name && Some(row.from) != literal {
             continue;
         }
-        let Some(to) = ScalarType::from_name(row.to) else {
+        let Some(to) = row.to else {
             continue;
         };
         if !accept(to) {
@@ -1358,6 +1443,26 @@ pub(crate) fn cheapest_coercion(
     }
     best
 }
+
+/// One ARG_COERCIONS row with its target type read once ([`ScalarType::from_name`]).
+struct ArgCoercionRow {
+    from: &'static str,
+    to: Option<ScalarType>,
+    cost: u32,
+}
+
+/// ARG_COERCIONS with each target type read once, in table order.
+static ARG_COERCION_ROWS: std::sync::LazyLock<Vec<ArgCoercionRow>> =
+    std::sync::LazyLock::new(|| {
+        ARG_COERCIONS
+            .iter()
+            .map(|row| ArgCoercionRow {
+                from: row.from,
+                to: ScalarType::from_name(row.to),
+                cost: row.cost,
+            })
+            .collect()
+    });
 
 /// Dedicated numeric resolvers retain their NULL and result-width rules. Integer values
 /// enter the decimal kernel only through the shared argument-coercion table; conversion
@@ -1411,23 +1516,28 @@ fn score_host(
     tys: &[ResolvedType],
 ) -> Option<CoercedCandidate> {
     let mut score: u32 = 0;
-    let mut targets = Vec::with_capacity(srcs.len());
-    let mut casts = Vec::with_capacity(srcs.len());
+    // The per-position conversions, allocated once a position converts: a rejected candidate, or
+    // one taking every argument as it is, allocates nothing (an empty list converts nothing).
+    let mut targets: Vec<Option<ScalarType>> = Vec::new();
+    let mut casts: Vec<Option<crate::host_type::HostCastEntry>> = Vec::new();
+    let n = srcs.len();
+    let positions = |targets: &mut Vec<_>, casts: &mut Vec<_>| {
+        if targets.is_empty() {
+            targets.resize(n, None);
+            casts.resize(n, None);
+        }
+    };
     for (i, (src, slot)) in srcs.iter().zip(arg_types).enumerate() {
-        casts.push(None);
         if matches!(src, ArgSource::Unknown) {
-            targets.push(None);
             continue;
         }
         let own = src.sig();
         if own.as_ref() == Some(slot) {
-            targets.push(None);
             continue;
         }
         if matches!(src, ArgSource::Typed(None)) {
             // A built-in type with no scalar (json, jsonb, jsonpath) fills its own slot exactly.
             if sig_of_resolved(&tys[i]).as_ref() == Some(slot) {
-                targets.push(None);
                 continue;
             }
             // A catalog type's value reaches a slot only through a database's implicit catalog
@@ -1438,8 +1548,8 @@ fn score_host(
                 crate::host_type::CastContext::Implicit,
             )?;
             score = score.saturating_add(hc.cost);
-            *casts.last_mut().expect("pushed") = Some(hc.clone());
-            targets.push(None);
+            positions(&mut targets, &mut casts);
+            casts[i] = Some(hc.clone());
             continue;
         }
         if slot.is_host() || matches!(src, ArgSource::Host(_)) {
@@ -1447,13 +1557,14 @@ fn score_host(
                 .as_ref()
                 .and_then(|o| registry.hosts.implicit_cast(o, slot))?;
             score = score.saturating_add(hc.cost);
-            *casts.last_mut().expect("pushed") = Some(hc.clone());
-            targets.push(None);
+            positions(&mut targets, &mut casts);
+            casts[i] = Some(hc.clone());
             continue;
         }
         let (cost, to) = cheapest_coercion(src, |to| to == slot.scalar())?;
         score += cost;
-        targets.push(Some(to));
+        positions(&mut targets, &mut casts);
+        targets[i] = Some(to);
     }
     Some(CoercedCandidate {
         host: id,
@@ -1589,7 +1700,7 @@ pub(crate) fn match_coerced<'r>(
         cands.pop().expect("one candidate")
     } else {
         if cands.iter().any(|c| c.gen_bind.is_some()) {
-            cands = most_exact_coerced(cands, sig_of, &srcs, &unknown);
+            most_exact_coerced(&mut cands, sig_of, &srcs, &unknown);
         }
         let pairs: Vec<Vec<(u8, bool)>> = cands
             .iter()
@@ -1634,6 +1745,7 @@ pub(crate) fn match_coerced<'r>(
     // a decimal slot, and a value, stay as resolved and convert inside the call (nothing charged).
     for (i, target) in chosen.targets.iter().enumerate() {
         if let Some(Some(hc)) = chosen.casts.get(i) {
+            materialize_literal(args, rargs, i);
             let arg = std::mem::replace(&mut rargs[i], RExpr::ConstNull);
             rargs[i] = host_cast_node(registry, hc, arg);
             tys[i] = hc.target_type(registry);
@@ -1655,12 +1767,14 @@ pub(crate) fn match_coerced<'r>(
         } else if tys[i] == ResolvedType::Bpchar && to.is_text() {
             // bpchar → text strips the trailing spaces (bpchar.md §7), so unlike the numeric
             // coercions it is a real cast node ahead of the call (charged as a cast).
+            materialize_literal(args, rargs, i);
             let arg = std::mem::replace(&mut rargs[i], RExpr::ConstNull);
             rargs[i] = cast_to_text(arg, ResolvedType::Bpchar, ScalarType::Text, None, params)?;
             tys[i] = ResolvedType::Text;
         } else if to.is_float() && is_int_or_decimal(&tys[i]) {
             // An integer or decimal value into a float slot takes its implicit cast (casts.toml,
             // float.md §6): a cast node ahead of the call, charged as a cast, as PostgreSQL's.
+            materialize_literal(args, rargs, i);
             let arg = std::mem::replace(&mut rargs[i], RExpr::ConstNull);
             rargs[i] = cast_to_float(arg, &tys[i], to);
             tys[i] = resolved_type_of(to);
@@ -1668,6 +1782,10 @@ pub(crate) fn match_coerced<'r>(
             tys[i] = resolved_type_of(to);
         }
     }
+    // A bare literal the chosen candidate takes as written is its own constant
+    // (resolve_matched_args held it unresolved); one it converts was resolved at its slot's type
+    // above.
+    materialize_literals(args, rargs);
     if reserved {
         // A reserved registration's unknown arguments are adopted as it binds
         // (bind_reserved_call).
@@ -1718,11 +1836,11 @@ fn adopt_coerced_generic<'r>(
 /// [`most_exact`] over the coercion pass's tied host candidates: a concrete candidate counts the
 /// typed arguments of its slots' own types, a generic one its binding's count.
 fn most_exact_coerced<'r>(
-    cands: Vec<CoercedCandidate>,
+    cands: &mut Vec<CoercedCandidate>,
     sig_of: &dyn Fn(usize) -> &'r [SigType],
     srcs: &[ArgSource],
     unknown: &[bool],
-) -> Vec<CoercedCandidate> {
+) {
     let counts: Vec<usize> = cands
         .iter()
         .map(|c| match &c.gen_bind {
@@ -1734,8 +1852,7 @@ fn most_exact_coerced<'r>(
                 .count(),
         })
         .collect();
-    let ids: Vec<usize> = (0..cands.len()).collect();
-    most_exact(ids, cands, &counts).1
+    most_exact(cands, &counts);
 }
 
 /// Which arguments are bare string literals (`'…'`, not a typed literal or a cast), or `None` when

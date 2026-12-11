@@ -129,13 +129,7 @@ pub(crate) fn resolve_set_call(
         return Ok(None);
     }
     let agg = &mut AggCtx::Forbidden;
-    let mut rargs = Vec::with_capacity(args.len());
-    let mut tys = Vec::with_capacity(args.len());
-    for a in args {
-        let (r, t) = resolve_arg(scope, a, None, agg, params)?;
-        rargs.push(r);
-        tys.push(t);
-    }
+    let (mut rargs, tys) = resolve_matched_args(scope, args, agg, params)?;
     if let Some(k) = reserved_exact_form(&reserved, &tys) {
         return bind_reserved_set(
             scope,
@@ -152,9 +146,10 @@ pub(crate) fn resolve_set_call(
     }
     let host_call = |form: &HostCallForm,
                      call: Option<GenericCall>,
-                     rargs: Vec<RExpr>,
+                     mut rargs: Vec<RExpr>,
                      params: &mut ParamTypes|
      -> Result<Option<SetCall>> {
+        materialize_literals(args, &mut rargs);
         let (r, rt) = finish_host_call(scope, name, form, rargs, call, false, params)?;
         let f = Arc::clone(host_func_arc(registry, &r));
         Ok(Some(SetCall {

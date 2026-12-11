@@ -393,6 +393,9 @@ pub(crate) fn settle_reserved_call(
         return Err(variadic_not_array());
     }
     let elem = if has_poly_slot(v) {
+        // The polymorphic binding reads the arguments' nodes (adapt_poly_constants,
+        // poly_unknown_elem).
+        materialize_literals(args, &mut rargs);
         Some(settle_reserved_poly(
             scope, name, args, v, &mut rargs, &mut tys, agg, params,
         )?)
@@ -428,6 +431,9 @@ pub(crate) fn settle_reserved_call(
             tys[i] = resolved_type_of(st);
         }
     }
+    // A bare literal no slot read by its own input above is the constant it is as written
+    // (resolve_matched_args held it unresolved).
+    materialize_literals(args, &mut rargs);
     // date_part('epoch', …) is immutable even over a timestamptz (index-dependencies.md), the
     // constant field refining the row's volatility without erasing either child's dependencies.
     let epoch = name == "date_part"
@@ -559,6 +565,7 @@ pub(crate) fn match_scalar_call(
     if !host.is_empty()
         && let Some(k) = host_exact_sig_match(&sig_of, &form_indexes(&host), &tys)
     {
+        materialize_literals(args, &mut rargs);
         return finish_host_call(scope, name, &host[k], rargs, None, false, params);
     }
     // The candidates, the reserved forms first: either list alone as it is, with no copy.

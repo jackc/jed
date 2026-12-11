@@ -538,46 +538,69 @@ export function bindGeneric(
 ): GenericBinding | null {
   const slots = fn.slots!;
   const n = args.length;
-  const b: GenericBinding = {
-    score: 0,
-    target: new Array<ResolvedType | null>(n).fill(null),
-    casts: new Array<HostCastEntry | null>(n).fill(null),
-    exact: 0,
-    elem: null,
-    rng: null,
-    compat: null,
+  // The positions are bound over the scratch arrays first, so a candidate they reject allocates
+  // nothing; an admitted one's are copied out. Binding never re-enters bindGeneric.
+  const target = scratchTarget;
+  const casts = scratchCasts;
+  const unknown = scratchUnknown;
+  for (let i = 0; i < n; i++) {
+    const a = args[i]!;
+    const sl = slots[i]!;
+    // Grown by push, so the scratch arrays stay packed.
+    if (i === target.length) {
+      target.push(null);
+      casts.push(null);
+      unknown.push(false);
+    }
+    target[i] = null;
+    casts[i] = null;
     // A bare string literal is text to an "any" slot, as to jed's own concat (functions.md §9.1):
     // unknown only in the literal retry.
-    unknown: args.map(
-      (a, i) =>
-        a.src.kind === "unknown" ||
-        (a.literal && (retry || (slotPolymorphic(slots[i]!) && slots[i]!.kind !== "any"))),
-    ),
-  };
+    unknown[i] =
+      a.src.kind === "unknown" ||
+      (a.literal && (retry || (slotPolymorphic(sl) && sl.kind !== "any")));
+  }
+  let score = 0;
+  let exact = 0;
   // Concrete and family slots, position by position.
   for (let i = 0; i < n; i++) {
     const sl = slots[i]!;
     const a = args[i]!;
-    if (sl.kind === "any" && !b.unknown[i]) {
+    if (sl.kind === "any" && !unknown[i]) {
       // "any" takes the argument as it is, at no cost, and never counts as an exact match.
-      b.target[i] = a.ty;
+      target[i] = a.ty;
       continue;
     }
     if (slotPolymorphic(sl)) continue;
-    if (b.unknown[i]) {
+    if (unknown[i]) {
       if (a.literal && !literalFits(sl)) return null;
       continue;
     }
     const c = slotConversion(reg, sl, a);
     if (c === null || (retry && c.cost !== 0)) return null;
-    b.score += c.cost;
-    b.target[i] = c.target;
-    b.casts[i] = c.cast;
-    if (c.exact) b.exact++;
+    score += c.cost;
+    target[i] = c.target;
+    casts[i] = c.cast;
+    if (c.exact) exact++;
   }
+  const b: GenericBinding = {
+    score,
+    target: target.slice(0, n),
+    casts: casts.slice(0, n),
+    exact,
+    elem: null,
+    rng: null,
+    compat: null,
+    unknown: unknown.slice(0, n),
+  };
   if (!bindFamily1(b, slots, args) || !bindFamily2(b, reg, slots, args, retry)) return null;
   return b;
 }
+
+// bindGeneric's scratch positions (it never re-enters itself), cleared per call.
+const scratchTarget: (ResolvedType | null)[] = [];
+const scratchCasts: (HostCastEntry | null)[] = [];
+const scratchUnknown: boolean[] = [];
 
 // literalFits reports whether a bare string literal may be read as a value of a non-polymorphic slot
 // in the literal retry (functions.md §9.1): a host type's input, a family literalAdapts admits, or an

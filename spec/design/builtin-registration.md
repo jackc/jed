@@ -2287,8 +2287,23 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           `generate_series`, `unnest` and `regexp_matches` plan at 7ad1b9f76's time, while a
           jsonb set call with a literal document (`jsonb_each('{"a":1}')`) is about 10% slower
           (0.8 µs) — form lookup, the coercion pass a text literal cannot pass, the literal retry
-          and the general reserved binding, where the hook read the literal directly. Rust and TS
-          port the same holding points (`TODO.md`).
+          and the general reserved binding, where the hook read the literal directly. As built
+          (TS): the same holding points (`resolveMatchedArgs`, `materializeLiterals`), `scoreHost`
+          and the literal retry allocating per-position conversions and slot categories only for a
+          candidate that needs them, and `bindGeneric` binding over scratch arrays, checked by
+          `tests/matcher_shortcuts.test.ts` (about 1.46M calls and 96k runs); TS medians of five
+          alternating rounds against 67463cd73 stay within the machine's noise (SRF −2.6%, hook
+          calls −2.8%, builtin calls, operators, aggregates and CreateMemory within ±1%), and
+          against a3c65db8e are SRF +8.1%, hook calls +10.6% — a JS allocation costs too little
+          for the hold to buy what it buys Go. As built (Rust): the same holding points
+          (`resolve_matched_args`, `materialize_literals`; a held literal's node is a
+          `RExpr::ConstNull` placeholder), `score_host` allocating its conversions only once a
+          position converts, the literal retry reading slot categories only to choose among
+          several, `bind_generic` binding over a stack buffer (allocating only on success) and the
+          coercion table's targets read once, checked by `matcher_shortcuts_agree` (about 1.46M
+          calls and 96k runs); Rust medians of five alternating rounds against 67463cd73 are SRF
+          −2.1%, hook calls −2.9%, builtin calls, operators, aggregates and CreateMemory within
+          ±1%, and against a3c65db8e SRF +5.2%, hook calls +4.5% (from +7.9% and +8.1%).
      5. **Non-role `scalarType` members retire** (§3.6 item 5), one type at a time once no row
         names it as a token: `uuid` and `bytea` first (their `bytes(n)` and `varbytes` carrier jobs
         move to the class), then `json`, `jsonb`, `jsonpath`, `date`, `time`, `timestamp`,

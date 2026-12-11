@@ -17,6 +17,7 @@ import {
   elemScalarHint,
   familyMatches,
   familyParamType,
+  materializeLiterals,
   matchPoly,
   noFuncOverload,
   polyResultType,
@@ -416,9 +417,11 @@ function polySlotAdmits(k: HostSlotKind, t: ResolvedType): boolean {
 }
 
 // entryFamilies is reserved function e's slots as catalog families (matchPoly's spelling): a
-// polymorphic slot's pseudo-type, another slot's family.
-function entryFamilies(e: HostFuncEntry): string[] {
-  return e.slots!.map((sl, i) => (slotPolymorphic(sl) ? sl.kind : (slotFamilyName(e, i) ?? "")));
+// polymorphic slot's pseudo-type, another slot's family (a concrete registration's, its argument
+// types' families).
+export function entryFamilies(e: HostFuncEntry): string[] {
+  if (e.slots === null) return e.argTypes.map((_, i) => slotFamilyName(e, i) ?? "");
+  return e.slots.map((sl, i) => (slotPolymorphic(sl) ? sl.kind : (slotFamilyName(e, i) ?? "")));
 }
 
 // settleReservedPoly binds reserved function e's polymorphic slots over the call's arguments (args,
@@ -617,9 +620,12 @@ export function settleReservedCall(
   if (variadic && e.variadicAny && (tys.length === 0 || tys[tys.length - 1]!.kind !== "array")) {
     throw engineError("datatype_mismatch", "VARIADIC argument must be an array");
   }
-  const elem = hasPolySlot(e)
-    ? settleReservedPoly(scope, name, e, args, rargs, tys, ag, params)
-    : null;
+  let elem: ResolvedType | null = null;
+  if (hasPolySlot(e)) {
+    // The polymorphic binding reads the arguments' nodes (adaptPolyConstants, polyUnknownElem).
+    materializeLiterals(args, rargs);
+    elem = settleReservedPoly(scope, name, e, args, rargs, tys, ag, params);
+  }
   for (let i = 0; i < tys.length; i++) {
     const literal = literals !== null && literals[i]!;
     if (tys[i]!.kind !== "null" && !literal) continue;
@@ -649,6 +655,9 @@ export function settleReservedCall(
       tys[i] = resolvedTypeOf(st);
     }
   }
+  // A bare string literal no slot read by its own input above is the text constant it is as
+  // written (resolveMatchedArgs held it unresolved).
+  materializeLiterals(args, rargs);
   // date_part('epoch', …) is immutable even over a timestamptz (index-dependencies.md).
   const epoch =
     name === "date_part" &&
