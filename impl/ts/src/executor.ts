@@ -42222,9 +42222,13 @@ function ginMatchOperand(
   if (typeof opclass !== "string") {
     // A host GIN opclass (builtin-registration.md §7 step 7e): `col SYM q` over an operator it
     // lists, or `q SYM' col` for the commutator SYM' of one.
+    // GIN skips NULL inputs and calls on rejected rows. Check the actual
+    // operator even when the strategy belongs to its commutator.
     if (
       filter.kind !== "hostFunc" ||
       !filter.op ||
+      !filter.strict ||
+      filter.volatile ||
       filter.args.length !== 2 ||
       filter.argTypes.length !== 2
     )

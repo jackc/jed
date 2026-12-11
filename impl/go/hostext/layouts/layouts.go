@@ -1312,30 +1312,52 @@ func registerWordset(b *jed.EnvironmentBuilder) error {
 			}
 			return jed.BoolValue(true), nil
 		}).WithVolatility(jed.VolatilityImmutable).WithComponentID(componentOf("wordset_contains", []string{"wordset", "wordset"}))
-	overlaps := jed.NewHostFunction("wordset_overlaps", []string{"wordset", "wordset"}, "boolean",
-		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
-			a := wordsOf(args[0].HostBody())
-			for _, w := range wordsOf(args[1].HostBody()) {
-				if has(a, w) {
-					return jed.BoolValue(true), nil
-				}
-			}
-			return jed.BoolValue(false), nil
-		}).WithVolatility(jed.VolatilityImmutable).WithComponentID(componentOf("wordset_overlaps", []string{"wordset", "wordset"}))
-	for _, f := range []*jed.HostFunction{contains, overlaps} {
-		if err := b.RegisterFunction(f); err != nil {
-			return err
-		}
+	if err := b.RegisterFunction(contains); err != nil {
+		return err
 	}
 	if err := b.RegisterOperator(jed.NewHostOperator("@>", "wordset_contains", "wordset", "wordset")); err != nil {
 		return err
 	}
-	if err := b.RegisterOperator(jed.NewHostOperator("&&", "wordset_overlaps", "wordset", "wordset").WithCommutator("&&")); err != nil {
-		return err
+	// The latter two operators share the overlap strategy on non-NULL inputs
+	// but need ordinary evaluation for NULLs or volatile calls.
+	for _, op := range []struct {
+		symbol, name string
+		strict       bool
+		volatility   jed.Volatility
+	}{
+		{"&&", "wordset_overlaps", true, jed.VolatilityImmutable},
+		{"&#", "wordset_or_null", false, jed.VolatilityImmutable},
+		{"&%", "wordset_volatile", true, jed.VolatilityVolatile},
+	} {
+		f := jed.NewHostFunction(op.name, []string{"wordset", "wordset"}, "boolean",
+			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+				if args[0].IsNull() || args[1].IsNull() {
+					return jed.BoolValue(true), nil
+				}
+				a := wordsOf(args[0].HostBody())
+				for _, w := range wordsOf(args[1].HostBody()) {
+					if has(a, w) {
+						return jed.BoolValue(true), nil
+					}
+				}
+				return jed.BoolValue(false), nil
+			}).WithStrict(op.strict).WithVolatility(op.volatility).
+			WithComponentID(componentOf(op.name, []string{"wordset", "wordset"}))
+		if err := b.RegisterFunction(f); err != nil {
+			return err
+		}
+		if err := b.RegisterOperator(jed.NewHostOperator(op.symbol, op.name, "wordset", "wordset").WithCommutator(op.symbol)); err != nil {
+			return err
+		}
 	}
 	return b.RegisterGinOpclass("wordset", &jed.HostGinOpclass{
-		Name:         "wordset_ops",
-		Operators:    []jed.HostGistOperator{{Symbol: "@>", Right: "wordset"}, {Symbol: "&&", Right: "wordset"}},
+		Name: "wordset_ops",
+		Operators: []jed.HostGistOperator{
+			{Symbol: "@>", Right: "wordset"},
+			{Symbol: "&&", Right: "wordset"},
+			{Symbol: "&#", Right: "wordset"},
+			{Symbol: "&%", Right: "wordset"},
+		},
 		ExtractValue: wordsOf,
 		ExtractQuery: func(symbol string, q jed.Value) ([][]byte, jed.GinSearchMode) {
 			if symbol == "@>" {

@@ -1514,28 +1514,40 @@ fn register_wordset(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         .volatility(Volatility::Immutable)
         .component_id(component_of("wordset_contains", &["wordset", "wordset"])),
     )?;
-    b = b.register_function(
-        HostFunction::new(
-            "wordset_overlaps",
-            vec!["wordset", "wordset"],
-            "boolean",
-            Box::new(move |_ctx, args| {
-                let a = words(&args[0]);
-                Ok(Value::Bool(words(&args[1]).iter().any(|w| a.contains(w))))
-            }),
-        )
-        .volatility(Volatility::Immutable)
-        .component_id(component_of("wordset_overlaps", &["wordset", "wordset"])),
-    )?;
     b = b.register_operator(HostOperator::new(
         "@>",
         "wordset_contains",
         "wordset",
         "wordset",
     ))?;
-    b = b.register_operator(
-        HostOperator::new("&&", "wordset_overlaps", "wordset", "wordset").commutator("&&"),
-    )?;
+    // The latter two operators share the overlap strategy on non-NULL inputs
+    // but need ordinary evaluation for NULLs or volatile calls.
+    for (symbol, name, strict, volatility) in [
+        ("&&", "wordset_overlaps", true, Volatility::Immutable),
+        ("&#", "wordset_or_null", false, Volatility::Immutable),
+        ("&%", "wordset_volatile", true, Volatility::Volatile),
+    ] {
+        b = b.register_function(
+            HostFunction::new(
+                name,
+                vec!["wordset", "wordset"],
+                "boolean",
+                Box::new(move |_ctx, args| {
+                    if matches!(args[0], Value::Null) || matches!(args[1], Value::Null) {
+                        return Ok(Value::Bool(true));
+                    }
+                    let a = words(&args[0]);
+                    Ok(Value::Bool(words(&args[1]).iter().any(|w| a.contains(w))))
+                }),
+            )
+            .strict(strict)
+            .volatility(volatility)
+            .component_id(component_of(name, &["wordset", "wordset"])),
+        )?;
+        b = b.register_operator(
+            HostOperator::new(symbol, name, "wordset", "wordset").commutator(symbol),
+        )?;
+    }
     b.register_gin_opclass(
         "wordset",
         crate::HostGinOpclass {
@@ -1547,6 +1559,14 @@ fn register_wordset(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
                 },
                 crate::HostGistOperator {
                     symbol: "&&".to_string(),
+                    right: "wordset".to_string(),
+                },
+                crate::HostGistOperator {
+                    symbol: "&#".to_string(),
+                    right: "wordset".to_string(),
+                },
+                crate::HostGistOperator {
+                    symbol: "&%".to_string(),
                     right: "wordset".to_string(),
                 },
             ],

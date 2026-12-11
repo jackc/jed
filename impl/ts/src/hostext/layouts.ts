@@ -1804,35 +1804,47 @@ function registerWordset(b: EnvironmentBuilder): void {
     volatility: "immutable",
     componentId: componentOf("wordset_contains", ["wordset", "wordset"]),
   });
-  b.registerFunction({
-    name: "wordset_overlaps",
-    argTypes: ["wordset", "wordset"],
-    result: "bool",
-    kernel: (_ctx, args) => {
-      const a = wordsOf(hostBody(args[0]!));
-      return boolValue(wordsOf(hostBody(args[1]!)).some((w) => hasWord(a, w)));
-    },
-    volatility: "immutable",
-    componentId: componentOf("wordset_overlaps", ["wordset", "wordset"]),
-  });
   b.registerOperator({
     symbol: "@>",
     function: "wordset_contains",
     left: "wordset",
     right: "wordset",
   });
-  b.registerOperator({
-    symbol: "&&",
-    function: "wordset_overlaps",
-    left: "wordset",
-    right: "wordset",
-    commutator: "&&",
-  });
+  // The latter two operators share the overlap strategy on non-NULL inputs
+  // but need ordinary evaluation for NULLs or volatile calls.
+  for (const [symbol, name, strict, volatility] of [
+    ["&&", "wordset_overlaps", true, "immutable"],
+    ["&#", "wordset_or_null", false, "immutable"],
+    ["&%", "wordset_volatile", true, "volatile"],
+  ] as const) {
+    b.registerFunction({
+      name,
+      argTypes: ["wordset", "wordset"],
+      result: "bool",
+      kernel: (_ctx, args) => {
+        if (args[0]!.kind === "null" || args[1]!.kind === "null") return boolValue(true);
+        const a = wordsOf(hostBody(args[0]!));
+        return boolValue(wordsOf(hostBody(args[1]!)).some((w) => hasWord(a, w)));
+      },
+      strict,
+      volatility,
+      componentId: componentOf(name, ["wordset", "wordset"]),
+    });
+    b.registerOperator({
+      symbol,
+      function: name,
+      left: "wordset",
+      right: "wordset",
+      commutator: symbol,
+    });
+  }
   b.registerGinOpclass("wordset", {
     name: "wordset_ops",
     operators: [
       { symbol: "@>", right: "wordset" },
       { symbol: "&&", right: "wordset" },
+      { symbol: "&#", right: "wordset" },
+      { symbol: "&%", right: "wordset" },
     ],
     extractValue: wordsOf,
     extractQuery: (symbol, q) => ({

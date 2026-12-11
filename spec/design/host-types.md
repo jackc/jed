@@ -1139,7 +1139,11 @@ opclass (named or not), alone or beside other key columns, and records it as a G
 the type, opclass name, component and version; another on reopen makes the index skipped by reads,
 refused by writes with `XX002`, and skipped by `integrityCheck`, until `REINDEX`). A `col SYM q`
 conjunct, or `q SYM' col` for the commutator `SYM'` of a listed operator, with `q` a constant or
-parameter, reads the index. Such a column has no GIN term statistics (statistics.md §4.5), so the
+parameter, reads the index only for a **strict, non-volatile** operator. Check the actual call
+before commuting it. A NULL key has no terms, a NULL query gathers no candidates and a rejected
+row can skip the operator call. The `layouts` fixture's `wordset` overlap variants `&#` (also
+accepts NULLs) and `&%` (volatile) exercise these restrictions in
+`query/host_gin_operator_safety_jed.test`. Such a column has no GIN term statistics (statistics.md §4.5), so the
 estimate is the access class's. `jsonb_ops` over a `jsonb`-class type stays `0A000`; `array_ops`
 over an array of a host type is unchanged. Registration errors: as a GiST opclass's (§7), a missing
 routine `22023`, a second GIN opclass `42710`, a class other than bytes, integer or `bool` `0A000`.

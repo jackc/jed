@@ -5456,10 +5456,14 @@ where
     match filter {
         RExpr::And(l, r, _) => gin_host_match_operand(l, col_global, g, query_ok)
             .or_else(|| gin_host_match_operand(r, col_global, g, query_ok)),
+        // GIN skips NULL inputs and calls on rejected rows. Check the actual
+        // operator even when the strategy belongs to its commutator.
         RExpr::HostFunc {
             name,
             args,
             op: Some(op),
+            strict: true,
+            volatile: false,
             ..
         } if args.len() == 2 => {
             if is_column(&args[0], col_global)

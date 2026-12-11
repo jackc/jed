@@ -2083,6 +2083,11 @@ func ginMatchOperand(filter *rExpr, colGlobal int, opclass ginOpclass, queryOK f
 		if filter.kind != reHostFunc || !filter.hostOp || len(filter.sargs) != 2 || len(filter.hostArgs) != 2 {
 			return 0, nil, false
 		}
+		// GIN skips NULL inputs and calls on rejected rows. Check the actual
+		// operator even when the strategy belongs to its commutator.
+		if filter.hostFn == nil || !filter.hostFn.strict || filter.hostVolatile {
+			return 0, nil, false
+		}
 		if isColumn(filter.sargs[0], colGlobal) && queryOK(filter.sargs[1]) {
 			if i := g.opIndex(filter.cText, filter.hostArgs[1]); i >= 0 {
 				return ginHostBase + ginStrategy(i), filter.sargs[1], true
