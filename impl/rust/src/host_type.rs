@@ -2029,6 +2029,10 @@ impl HostType {
             if let Some(read) = &c.host_class_typmod_input {
                 e.host_typmod_read = Some(HostTypmodRead::Class(read.clone()));
             }
+            // decimal_io's typmod is numeric(p,s)'s packing, recorded in the type directory (flags
+            // bit 7), so a column declared with one takes numeric(p,s)'s fixed-width slot (§7 step
+            // 7f).
+            e.layout.dec_pack = c.row.typmod == "decimal";
             return e;
         };
         e.float_input.clone_from(&c.float_input);
@@ -2326,8 +2330,14 @@ pub(crate) fn preloaded_by_id(name: &str) -> Option<&'static HostEntry> {
 /// A type directory entry's flags bit 6: the type registers its own GiST opclass, so a GiST index
 /// over it uses the host bound codec, not the scalar `=` opclass's (layout-classes.md §9,
 /// host-types.md §8). Bits 0–4 are the kind ([`HOST_KIND_MASK`], §2.3), bit 5 the class-rule pairs
-/// (format.md *Type directory entry*); bit 7 reads as `XX001`.
+/// (format.md *Type directory entry*), bit 7 [`HOST_FLAG_DEC_PACK`].
 pub(crate) const HOST_FLAG_GIST: u8 = 0x40;
+
+/// A type directory entry's flags bit 7 (format v89; builtin-registration.md §7 step 7f): a
+/// `decimal`-class host type naming `decimal_io`, so its typmod is `numeric(p,s)`'s packing and a
+/// table column declared with one stores in `numeric(p,s)`'s 2-, 4-, 8- or 16-byte slot. `XX001` on
+/// any other class or on a preloaded entry.
+pub(crate) const HOST_FLAG_DEC_PACK: u8 = 0x80;
 
 /// A host type's kind (host-types.md §2.3) as its descriptor flags bits 0–4 record it (§8,
 /// format v69): compares by its class.
@@ -2341,12 +2351,18 @@ pub(crate) const HOST_KIND_MASK: u8 = 0x1F;
 
 /// A host type's layout as its descriptor records it (host-types.md §8, format v69): the class's
 /// descriptor byte (layout_classes.toml `code`), a `bytes(n)` class's `n` (0 otherwise), the
-/// flags bit 6 (the type registers its own GiST opclass) and bits 0–4 (the kind, §2.3).
+/// flags bit 6 (the type registers its own GiST opclass), bit 7 (it names `decimal_io`'s typmod
+/// packing, v89) and bits 0–4 (the kind, §2.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct HostLayout {
     pub(crate) code: u8,
     pub(crate) width: u8,
     pub(crate) gist: bool,
+    /// [`HOST_FLAG_DEC_PACK`]: a `decimal`-class type naming `decimal_io`, whose table columns
+    /// declared `(p,s)` take `numeric(p,s)`'s fixed-width slot (builtin-registration.md §7 step 7f).
+    /// A registered entry sets it from its codec, a placeholder from its recorded descriptor, so the
+    /// slot decodes without the registration (host-types.md §9).
+    pub(crate) dec_pack: bool,
     /// [`HOST_KIND_CLASS`], [`HOST_KIND_CUSTOM_KEY`] or [`HOST_KIND_NOT_COMPARABLE`].
     pub(crate) kind: u8,
 }
@@ -2357,8 +2373,32 @@ impl HostLayout {
         code: 0,
         width: 0,
         gist: false,
+        dec_pack: false,
         kind: HOST_KIND_CLASS,
     };
+
+    /// The layout a descriptor records as its class code, width and flags (bits 0–4, 6 and 7).
+    pub(crate) fn of_dir(code: u8, width: u8, flags: u8) -> HostLayout {
+        HostLayout {
+            code,
+            width,
+            gist: flags & HOST_FLAG_GIST != 0,
+            dec_pack: flags & HOST_FLAG_DEC_PACK != 0,
+            kind: flags & HOST_KIND_MASK,
+        }
+    }
+
+    /// The descriptor flags this layout records: the kind, bit 6 and bit 7.
+    pub(crate) fn dir_flags(&self) -> u8 {
+        let mut flags = self.kind;
+        if self.gist {
+            flags |= HOST_FLAG_GIST;
+        }
+        if self.dec_pack {
+            flags |= HOST_FLAG_DEC_PACK;
+        }
+        flags
+    }
 
     /// The layout of class `c` (a class a host may claim, or a preloaded float's) with width `width`
     /// (`bytes(n)` only).
@@ -2367,6 +2407,7 @@ impl HostLayout {
             code: crate::layout::class_info(c).code,
             width: if c == LayoutClass::Bytes { width } else { 0 },
             gist: false,
+            dec_pack: false,
             kind: HOST_KIND_CLASS,
         }
     }
@@ -2515,6 +2556,9 @@ impl HostLayout {
         if self.gist {
             name.push_str(" with a GiST operator class");
         }
+        if self.dec_pack {
+            name.push_str(" with numeric(p,s) slots");
+        }
         name
     }
 }
@@ -2528,6 +2572,22 @@ impl HostLayout {
 pub struct HostUse {
     pub(crate) entry: HostEntry,
     pub(crate) layout: HostLayout,
+    /// A table column's fixed-width `numeric(p,s)` slot (format v89, builtin-registration.md §7
+    /// step 7f): a use of a `decimal`-class type naming `decimal_io` ([`HostLayout::dec_pack`])
+    /// declared `(p,s)` with `p ≤ 38` stores in the leaf as [`ColType::FixedDecimal`]
+    /// (crate::catalog::ColType) does. Set only by [`store_col_type`](crate::catalog::store_col_type)
+    /// for a top-level column; a field, an element and every other use keep the variable-width codec.
+    /// Its values stay host values: the slot's encoders read the carried decimal and its decoders wrap
+    /// the decimal in the use's type.
+    pub(crate) slot: Option<DecSlot>,
+}
+
+/// A fixed-width decimal slot: its width (2, 4, 8 or 16 bytes) and the column scale its unscaled
+/// integer is read at (spec/fileformat/format.md "Fixed-width column slot").
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct DecSlot {
+    pub(crate) width: u8,
+    pub(crate) scale: i16,
 }
 
 impl HostUse {
@@ -2535,7 +2595,11 @@ impl HostUse {
     /// no typmod.
     pub(crate) fn of(e: HostEntry) -> HostUse {
         let layout = e.recorded_layout();
-        HostUse { entry: e, layout }
+        HostUse {
+            entry: e,
+            layout,
+            slot: None,
+        }
     }
 
     /// The use a persisted reference records: its bound entry (or an unavailable placeholder) in
@@ -2544,6 +2608,7 @@ impl HostUse {
         HostUse {
             entry: h.entry_or_placeholder(),
             layout: h.layout,
+            slot: None,
         }
     }
 
@@ -3619,6 +3684,7 @@ pub(crate) fn read_typmod_input(
         HostUse {
             entry: e.clone(),
             layout,
+            slot: None,
         }
         .check(&v)?;
     }

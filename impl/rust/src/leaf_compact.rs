@@ -140,8 +140,11 @@ pub(super) fn for_eligible(ty: &ColType) -> bool {
     match ty {
         ColType::Scalar(s) => s.class_integer(),
         // An integer-class host type, or a `bytes(2|4|8)` one read as the integer its body would
-        // encode (host-types.md §8).
-        ColType::Host(e) => e.is_int() || matches!(e.bytes_width(), Some(2 | 4 | 8)),
+        // encode (host-types.md §8); a decimal_io column's 2/4/8-byte numeric(p,s) slot (v89).
+        ColType::Host(e) => match e.slot {
+            Some(s) => matches!(s.width, 2 | 4 | 8),
+            None => e.is_int() || matches!(e.bytes_width(), Some(2 | 4 | 8)),
+        },
         ColType::FixedDecimal { width, .. } => matches!(width, 2 | 4 | 8),
         _ => false,
     }
@@ -422,6 +425,20 @@ pub(crate) fn put_be_uint(b: &mut [u8], mut v: u64) {
 pub(super) fn for_slot(ty: &ColType, w: usize, v: &Value) -> u64 {
     let x = match (ty, v) {
         (_, Value::Int(n)) => *n,
+        // A decimal_io column's numeric(p,s) slot (v89): the carried decimal's unscaled integer.
+        (ColType::Host(u), Value::Host(h)) if let Some(s) = u.slot => {
+            let Some(d) = h.carried() else {
+                panic!("BUG: a host value with no decimal stored in a fixed-width decimal slot")
+            };
+            return for_slot(
+                &ColType::FixedDecimal {
+                    width: s.width,
+                    scale: s.scale,
+                },
+                w,
+                &d,
+            );
+        }
         // A `bytes(2|4|8)` body is the slot's own bytes (host-types.md §8).
         (_, Value::Host(h)) => match h.as_int() {
             Some(n) => n,

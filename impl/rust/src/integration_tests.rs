@@ -149,6 +149,8 @@ mod host_call_notation;
 mod host_class_lanes;
 #[path = "../tests/host_context.rs"]
 mod host_context;
+#[path = "../tests/host_decimal_slot.rs"]
+mod host_decimal_slot;
 #[path = "../tests/host_engine_aggregates.rs"]
 mod host_engine_aggregates;
 #[path = "../tests/host_engine_kernels.rs"]

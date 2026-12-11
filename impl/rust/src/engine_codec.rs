@@ -305,7 +305,7 @@ fn bind_host_class_codec(c: &mut EngineCodec) {
 /// `numeric(p,s)`'s rule as a host `typmod_in` (decimal.md §2): the written modifiers as
 /// [`crate::executor::validate_decimal_typmod`] reads them (`1 … 1000`, a scale of `−1000 … 1000`),
 /// packed as a type reference packs `decimal`'s (`p << 16 | s` as an `i16`), never negative.
-fn decimal_host_typmod_in(mods: &[i64]) -> Result<i32> {
+pub(crate) fn decimal_host_typmod_in(mods: &[i64]) -> Result<i32> {
     if mods.len() > 2 {
         return Err(EngineError::new(
             SqlState::SyntaxError,
@@ -323,7 +323,7 @@ fn decimal_host_typmod_in(mods: &[i64]) -> Result<i32> {
 }
 
 /// A packed `numeric(p,s)` typmod rendered, `(p,s)`.
-fn decimal_host_typmod_out(tm: i32) -> String {
+pub(crate) fn decimal_host_typmod_out(tm: i32) -> String {
     match (DECIMAL_TYPMOD.unpack)(tm) {
         Some((Some(d), _, _)) => format!("({},{})", d.precision, d.scale),
         _ => format!("({tm})"),
@@ -332,7 +332,7 @@ fn decimal_host_typmod_out(tm: i32) -> String {
 
 /// A decimal rounded to a packed `numeric(p,s)` typmod's scale with its precision checked (`22003`),
 /// as a `numeric(p,s)` store or cast does, in every context.
-fn decimal_host_typmod_apply(
+pub(crate) fn decimal_host_typmod_apply(
     c: crate::value::Value,
     tm: i32,
     _explicit: bool,

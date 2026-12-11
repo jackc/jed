@@ -301,7 +301,11 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // through the type's own GIN opclass, recorded as a v86 opclass dependency (index_flags bit6 now
 // legal on GIN); its posting prefix is [column tag] ‖ the terminated escape of a term's first 128
 // bytes, with no category byte (spec/fileformat/format.md v88; builtin-registration.md §7 step 7e).
-pub(crate) const FORMAT_VERSION: u16 = 88;
+// v89: a fixed-width slot for a decimal-class host column — a type directory entry's flags bit 7
+// (decimal_typmod) marks a decimal-class host type naming decimal_io, whose typmod is numeric(p,s)'s
+// packing; a table column of it declared (p,s) with p ≤ 38 stores in numeric(p,s)'s 2/4/8/16-byte
+// slot (spec/fileformat/format.md v89; builtin-registration.md §7 step 7f).
+pub(crate) const FORMAT_VERSION: u16 = 89;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -1003,7 +1007,11 @@ fn encode_host_default(layout: crate::host_type::HostLayout, v: &Value) -> Vec<u
 pub(crate) fn encode_value(ty: &ColType, v: &Value) -> Vec<u8> {
     match ty {
         ColType::Scalar(s) => encode_scalar(*s, v),
-        ColType::Host(e) => encode_host(e, v),
+        ColType::Host(e) => match e.slot {
+            // A decimal_io host column's numeric(p,s) slot (v89).
+            Some(s) => encode_fixed_decimal(s.width, s.scale, v),
+            None => encode_host(e, v),
+        },
         ColType::FixedDecimal { width, scale } => encode_fixed_decimal(*width, *scale, v),
         ColType::Composite { fields, .. } => match v {
             Value::Null => vec![0x01],
@@ -1413,9 +1421,18 @@ fn read_wide_or_signed_slot(body: &[u8], scale: i16) -> Decimal {
 /// body of the slot's width. The leaf writes the body alone; the tag keeps the [`encode_value`]
 /// shape. Store-coercion has already rounded the value to the scale and checked it against the
 /// precision, so it always fits — a value that does not reached the codec uncoerced.
+///
+/// A `decimal`-class host column naming `decimal_io` (v89) holds host values carrying the decimal;
+/// the slot is the carried decimal's.
 fn encode_fixed_decimal(width: u8, scale: i16, v: &Value) -> Vec<u8> {
     match v {
         Value::Null => vec![0x01],
+        Value::Host(h) => match h.carried() {
+            Some(d) => encode_fixed_decimal(width, scale, &d),
+            None => {
+                panic!("BUG: a host value with no decimal stored in a fixed-width decimal slot")
+            }
+        },
         // The 2-, 4- and 8-byte slots at a non-negative scale (every pre-v61 slot) keep the integer
         // codec's own path.
         Value::Decimal(d) if width <= 8 && scale >= 0 => {
@@ -1583,13 +1600,17 @@ pub(crate) fn is_spillable(ty: &ColType) -> bool {
         // An enum body is at most 256 bytes: it always stays inline (enum.md §4).
         ColType::Enum(_) => false,
         // A varbytes host body is a bytea's, and the jsonb class's tree (jsonb's) rides the same
-        // path; the fixed-width classes never leave the leaf (host-types.md §8).
-        ColType::Host(e) => matches!(
-            e.class(),
-            crate::layout_gen::LayoutClass::Varbytes
-                | crate::layout_gen::LayoutClass::Jsonb
-                | crate::layout_gen::LayoutClass::Decimal
-        ),
+        // path; the fixed-width classes never leave the leaf (host-types.md §8), nor does a
+        // decimal_io column's numeric(p,s) slot (v89).
+        ColType::Host(e) => {
+            e.slot.is_none()
+                && matches!(
+                    e.class(),
+                    crate::layout_gen::LayoutClass::Varbytes
+                        | crate::layout_gen::LayoutClass::Jsonb
+                        | crate::layout_gen::LayoutClass::Decimal
+                )
+        }
     }
 }
 
@@ -1635,8 +1656,12 @@ pub(crate) fn fixed_value_width(ty: &ColType) -> Option<usize> {
         },
         ColType::FixedDecimal { width, .. } => Some(*width as usize),
         // A host column is the built-in type of its class (host-types.md §8): an integer class's
-        // width, `bool`'s one byte, a `bytes(n)` class's `n`; a varbytes body is variable.
-        ColType::Host(e) => e.layout.fixed_width(),
+        // width, `bool`'s one byte, a `bytes(n)` class's `n`; a varbytes body is variable. A
+        // decimal_io column declared `(p,s)` takes numeric(p,s)'s slot (v89).
+        ColType::Host(e) => match e.slot {
+            Some(s) => Some(s.width as usize),
+            None => e.layout.fixed_width(),
+        },
         // An enum is a variable-length (kind 0) column (format.md v57).
         ColType::Composite { .. } | ColType::Array(_) | ColType::Range(_) | ColType::Enum(_) => {
             None
@@ -5516,7 +5541,8 @@ fn statistics_column_entries(
         entries.push(summary);
 
         // A statistics value is a single value, not a leaf slot: the self-describing codec.
-        let col_type = snapshot.store(table_key).column_type(column).value_type();
+        let value_type = snapshot.store(table_key).column_type(column).value_type();
+        let col_type = &*value_type;
         for (ordinal, mcv) in statistics.mcv.iter().enumerate() {
             let mut entry = vec![4u8, 1u8];
             push_string(&mut entry, &table.name);
@@ -5579,7 +5605,7 @@ fn decode_statistics_value(
         .store(table_key)
         .column_type(column)
         .value_type()
-        .clone();
+        .into_owned();
     let coll = declared
         .collation
         .as_deref()
@@ -10230,11 +10256,33 @@ fn read_inline_body(ty: &ColType, buf: &[u8], pos: &mut usize, mode: DecodeMode)
                 crate::layout_gen::LayoutClass::Int64 => {
                     decode_int(ScalarType::Int64, take(buf, pos, 8)?)
                 }
+                // A decimal_io column's numeric(p,s) slot (v89): the decimal, wrapped in the
+                // column's type.
+                crate::layout_gen::LayoutClass::Decimal if let Some(s) = u.slot => {
+                    let d = read_fixed_decimal(s.width, s.scale, buf, pos)?;
+                    return Ok(crate::host_class_lanes::host_class_value_of(
+                        &u.entry,
+                        Value::Decimal(d),
+                    ));
+                }
                 _ => return read_host_inline(u, buf, pos, mode),
             };
             crate::host_type::stored_int_value_of(&u.entry, n)
         }
     }
+}
+
+/// A fixed-width decimal slot's value: the unscaled integer, read at the column's scale (format.md
+/// v51). Every bit pattern is a value, as for an integer column. A decimal_io host column's slot
+/// (v89) reads here, kept out of [`read_inline_body`]'s `numeric(p,s)` arm.
+#[inline(never)]
+fn read_fixed_decimal(width: u8, scale: i16, buf: &[u8], pos: &mut usize) -> Result<Decimal> {
+    let body = take(buf, pos, width as usize)?;
+    if width > 8 || scale < 0 {
+        return Ok(read_wide_or_signed_slot(body, scale));
+    }
+    let u = decode_int(fixed_decimal_int(width), body);
+    Ok(Decimal::from_unscaled_i64(u, scale as u32))
 }
 
 /// A host value's present inline body, by its type's class (host-types.md §8): a `bool` class's as a
@@ -12164,6 +12212,68 @@ mod tests {
             width: 8,
             scale: -2
         }));
+    }
+
+    /// A decimal_io host column's slot (format v89, builtin-registration.md §7 step 7f) is
+    /// `numeric(p,s)`'s byte for byte — fixed-width, never spilled, base plus offsets at 2/4/8 bytes
+    /// — and decodes to a host value of the column's type, an unregistered one's included.
+    #[test]
+    fn host_decimal_slot_is_numerics() {
+        let layout = crate::host_type::HostLayout {
+            dec_pack: true,
+            ..crate::host_type::HostLayout::of_class(crate::layout_gen::LayoutClass::Decimal, 0)
+        };
+        let entry = crate::host_type::HostTypeEntry::placeholder(
+            "money2",
+            "test/dec",
+            1,
+            layout,
+            "it is not registered",
+        );
+        for (width, scale, digits, dscale, neg) in [
+            (2u8, 2i16, "1234", 2u32, true),
+            (4, 3, "12345", 3, false),
+            (8, 0, "999999999999999999", 0, true),
+            (8, -2, "99800", 0, false),
+            (16, 4, "99999999999999999999999999", 4, false),
+        ] {
+            let ht = ColType::Host(crate::host_type::HostUse {
+                entry: entry.clone(),
+                layout,
+                slot: Some(crate::host_type::DecSlot { width, scale }),
+            });
+            let nt = ColType::FixedDecimal { width, scale };
+            assert_eq!(fixed_value_width(&ht), fixed_value_width(&nt));
+            assert!(!is_spillable(&ht));
+            assert_eq!(
+                leaf_compact::for_eligible(&ht),
+                leaf_compact::for_eligible(&nt)
+            );
+            let d = Value::Decimal(Decimal::from_digits_scale(neg, digits, dscale));
+            let h = crate::host_class_lanes::host_class_value_of(&entry, d.clone());
+            let enc = encode_value(&ht, &h);
+            assert_eq!(enc, encode_value(&nt, &d), "{width} {scale}");
+            if leaf_compact::for_eligible(&nt) {
+                assert_eq!(
+                    leaf_compact::for_slot(&ht, width as usize, &h),
+                    leaf_compact::for_slot(&nt, width as usize, &d)
+                );
+            }
+            let back = read_inline_body(&ht, &enc, &mut 1, DecodeMode::Construct).unwrap();
+            let want = read_inline_body(&nt, &enc, &mut 1, DecodeMode::Construct).unwrap();
+            match &back {
+                Value::Host(v) => {
+                    assert_eq!(v.ty.name, "money2");
+                    assert_eq!(v.carried().as_deref(), Some(&want));
+                }
+                other => panic!("{other:?}"),
+            }
+            // A value persisted outside a leaf takes the type's variable-width codec.
+            assert_eq!(
+                *ht.value_type(),
+                ColType::Host(crate::host_type::HostUse::of(entry.clone()))
+            );
+        }
     }
 
     /// A fixed-width `numeric(p,s)` slot (format.md v51) is the unscaled integer's own integer

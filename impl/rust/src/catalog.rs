@@ -895,6 +895,12 @@ pub type EnumMap = HashMap<String, Arc<EnumType>>;
 /// column, never per value. This is the type a table's store and leaf codec hold; a type resolved
 /// for a cast, an element, or a field goes through [`resolve_col_type`], which never yields the
 /// fixed form.
+///
+/// A `decimal`-class host type naming `decimal_io` (its directory entry's flags bit 7,
+/// `HostLayout::dec_pack`; builtin-registration.md §7 step 7f) takes the same slot by the same rule
+/// over its packed typmod, so a host column declared `money2(8,2)` stores as `numeric(8,2)` does
+/// (`HostUse::slot`). Its values stay host values: the slot's encoders read the carried decimal and
+/// its decoders wrap the decimal in the column's type.
 pub fn store_col_type(
     col: &Column,
     types: &HashMap<String, CompositeType>,
@@ -910,6 +916,24 @@ pub fn store_col_type(
                 width,
                 scale: tm.scale,
             };
+        }
+    }
+    if let Type::Host(h) = &col.ty
+        && h.layout.dec_pack
+        && let Some(tm) = h.typmod
+        && let Some((Some(d), _, _)) = (crate::format::type_directory::DECIMAL_TYPMOD.unpack)(tm)
+    {
+        let width = crate::host_type::decimal_width_of_typmod(crate::executor::Typmod {
+            decimal: Some(d),
+            ..crate::executor::Typmod::NONE
+        });
+        if width != 0 {
+            let mut u = crate::host_type::HostUse::of_ref(h);
+            u.slot = Some(crate::host_type::DecSlot {
+                width,
+                scale: d.scale,
+            });
+            return ColType::Host(u);
         }
     }
     resolve_col_type(&col.ty, types, enums)
@@ -1010,12 +1034,18 @@ impl ColType {
     /// The type of this column's values **outside a leaf slot** — the self-describing value codec
     /// a statistics entry, a catalog constant, or an overflow payload uses
     /// (spec/fileformat/format.md "Fixed-width column slot": the fixed form is the leaf slot only).
-    /// A [`ColType::FixedDecimal`] column's values are plain decimals there; every other type is
+    /// A [`ColType::FixedDecimal`] column's values are plain decimals there, and a host column's
+    /// with a slot (`HostUse::slot`, v89) take the type's variable-width codec; every other type is
     /// itself.
-    pub fn value_type(&self) -> &ColType {
+    pub fn value_type(&self) -> std::borrow::Cow<'_, ColType> {
         match self {
-            ColType::FixedDecimal { .. } => &DECIMAL_VALUE,
-            other => other,
+            ColType::FixedDecimal { .. } => std::borrow::Cow::Borrowed(&DECIMAL_VALUE),
+            ColType::Host(u) if u.slot.is_some() => {
+                let mut u = u.clone();
+                u.slot = None;
+                std::borrow::Cow::Owned(ColType::Host(u))
+            }
+            other => std::borrow::Cow::Borrowed(other),
         }
     }
 

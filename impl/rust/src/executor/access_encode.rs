@@ -481,9 +481,9 @@ pub(crate) fn key_body_len(ct: &ColType, collated: bool, body: &[u8], m: u8) -> 
                 .body_len(body, m)
         }
         // A host value keys as the built-in value of its class (host-types.md §8): a constant key
-        // width unframed, a varbytes body as a bytea.
+        // width unframed, a varbytes body as a bytea, a decimal class's as a decimal's.
         ColType::Host(e) => match e.layout.key_width() {
-            0 => KeySlot::for_scalar(ScalarType::CarrierVarbytes, false)?
+            0 => KeySlot::for_scalar(e.carrier(), false)?
                 .kind
                 .body_len(body, m),
             w => KeySlotKind::Fixed(w).body_len(body, m),

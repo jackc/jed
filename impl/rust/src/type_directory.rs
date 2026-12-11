@@ -7,7 +7,7 @@
 //! encoders whose bytes are dropped), and the loader resolves it against the registry once per open.
 use super::*;
 use crate::host_type::{
-    HOST_FLAG_GIST, HOST_KIND_CLASS, HOST_KIND_CUSTOM_KEY, HOST_KIND_MASK,
+    HOST_FLAG_DEC_PACK, HOST_FLAG_GIST, HOST_KIND_CLASS, HOST_KIND_CUSTOM_KEY, HOST_KIND_MASK,
     HOST_KIND_NOT_COMPARABLE, HostEntry, HostIdent, HostLayout, HostTypeEntry, HostTypeRef,
     HostTypeRegistry, SigType,
 };
@@ -197,10 +197,7 @@ fn entry_ident(e: &HostTypeEntry) -> DirIdent {
     if e.preloaded() {
         return preloaded_ident(e);
     }
-    let mut flags = e.layout.kind;
-    if e.own_gist() {
-        flags |= HOST_FLAG_GIST;
-    }
+    let flags = e.recorded_layout().dir_flags();
     DirIdent {
         name: e.name.clone(),
         component_id: e.component_id.clone(),
@@ -213,10 +210,7 @@ fn entry_ident(e: &HostTypeEntry) -> DirIdent {
 
 /// A persisted signature's host identity's directory identity.
 fn host_ident_dir(h: &HostIdent) -> DirIdent {
-    let mut flags = h.layout.kind;
-    if h.layout.gist {
-        flags |= HOST_FLAG_GIST;
-    }
+    let flags = h.layout.dir_flags();
     DirIdent {
         name: h.name.clone(),
         component_id: h.component_id.clone(),
@@ -227,15 +221,10 @@ fn host_ident_dir(h: &HostIdent) -> DirIdent {
     }
 }
 
-/// The layout a message names for a recorded class, width, GiST flag and kind.
-fn layout_name(code: u8, width: u8, gist: bool, kind: u8) -> String {
-    HostLayout {
-        code,
-        width,
-        gist,
-        kind,
-    }
-    .name()
+/// The layout a message names for a recorded class, width and flags (the kind, the GiST flag and
+/// bit 7).
+fn layout_name(code: u8, width: u8, flags: u8) -> String {
+    HostLayout::of_dir(code, width, flags).name()
 }
 
 // ---- encoding -------------------------------------------------------------------------------------
@@ -385,10 +374,7 @@ impl DirWriter<'_> {
         let ident = || match &h.entry {
             Some(e) => entry_ident(e),
             None => {
-                let mut flags = h.layout.kind;
-                if h.layout.gist {
-                    flags |= HOST_FLAG_GIST;
-                }
+                let flags = h.layout.dir_flags();
                 DirIdent {
                     name: h.name.clone(),
                     component_id: h.component_id.clone(),
@@ -614,7 +600,14 @@ fn decode_type_dir_entry(name: String, body: &[u8]) -> Result<(DirIdent, Vec<Dir
     // other class has its scalar `=` opclass, if any (host-types.md §7).
     let gist_class =
         crate::layout::class_of_code(code).is_some_and(crate::host_type::host_gist_class);
-    if flags & 0x80 != 0 || !kind_ok(kind, code) || (flags & HOST_FLAG_GIST != 0 && !gist_class) {
+    // Bit 7 (v89) is valid only on a decimal-class host type naming decimal_io
+    // (builtin-registration.md §7 step 7f), never on a preloaded entry.
+    let dec_pack_ok = !component_id.is_empty()
+        && crate::layout::class_of_code(code) == Some(LayoutClass::Decimal);
+    if !kind_ok(kind, code)
+        || (flags & HOST_FLAG_GIST != 0 && !gist_class)
+        || (flags & HOST_FLAG_DEC_PACK != 0 && !dec_pack_ok)
+    {
         return Err(bad("invalid flags"));
     }
     let mut pairs: Vec<DirPair> = Vec::new();
@@ -667,12 +660,7 @@ fn placeholder(id: &DirIdent, reason: impl Into<String>) -> HostEntry {
         &id.name,
         &id.component_id,
         id.version,
-        HostLayout {
-            code: id.code,
-            width: id.width,
-            gist: id.flags & HOST_FLAG_GIST != 0,
-            kind: id.flags & HOST_KIND_MASK,
-        },
+        HostLayout::of_dir(id.code, id.width, id.flags),
         reason,
     )
 }
@@ -696,8 +684,8 @@ fn use_mismatch(e: &HostTypeEntry, tm: i32, code: u8, width: u8) -> Option<Strin
     let (uc, uw) = l.map_or((e.layout.code, e.layout.width), |l| (l.code, l.width));
     Some(format!(
         "the database was written with layout {}, but layout {} is registered",
-        layout_name(code, width, e.own_gist(), e.layout.kind),
-        layout_name(uc, uw, e.own_gist(), e.layout.kind)
+        layout_name(code, width, e.recorded_layout().dir_flags()),
+        layout_name(uc, uw, e.recorded_layout().dir_flags())
     ))
 }
 
@@ -746,18 +734,8 @@ impl TypeDirLoad {
                 ),
                 Some(e) => format!(
                     "the database was written with layout {}, but layout {} is preloaded",
-                    layout_name(
-                        ident.code,
-                        ident.width,
-                        ident.flags & HOST_FLAG_GIST != 0,
-                        ident.flags & HOST_KIND_MASK
-                    ),
-                    layout_name(
-                        e.layout.code,
-                        e.layout.width,
-                        false,
-                        e.dir_flags & HOST_KIND_MASK
-                    )
+                    layout_name(ident.code, ident.width, ident.flags),
+                    layout_name(e.layout.code, e.layout.width, e.dir_flags & HOST_KIND_MASK)
                 ),
             };
             if crate::layout::host_class_of_code(ident.code).is_none() {
@@ -787,13 +765,12 @@ impl TypeDirLoad {
         if entry_ident(e) != ident {
             let reason = format!(
                 "the database was written with layout {}, but layout {} is registered",
+                layout_name(ident.code, ident.width, ident.flags),
                 layout_name(
-                    ident.code,
-                    ident.width,
-                    ident.flags & HOST_FLAG_GIST != 0,
-                    ident.flags & HOST_KIND_MASK
-                ),
-                layout_name(e.layout.code, e.layout.width, e.own_gist(), e.layout.kind)
+                    e.layout.code,
+                    e.layout.width,
+                    e.recorded_layout().dir_flags()
+                )
             );
             return Ok(slot(placeholder(&ident, reason), false, None));
         }
@@ -837,6 +814,17 @@ impl TypeDirLoad {
         }
         let (mut code, mut width) = (s.ident.code, s.ident.width);
         let mut typmod = None;
+        if tm >= 0
+            && s.ident.flags & HOST_FLAG_DEC_PACK != 0
+            && (DECIMAL_TYPMOD.unpack)(tm).is_none()
+        {
+            // A use of a decimal_io type records numeric(p,s)'s packing, which decides its slot
+            // (v89).
+            return Err(corrupt(&format!(
+                "invalid type modifier for type {}",
+                s.ident.name
+            )));
+        }
         if tm >= 0 {
             typmod = Some(tm);
             s.typmods.insert(tm);
@@ -849,12 +837,7 @@ impl TypeDirLoad {
                 name: s.ident.name.clone(),
                 component_id: s.ident.component_id.clone(),
                 version: s.ident.version,
-                layout: HostLayout {
-                    code,
-                    width,
-                    gist: s.ident.flags & HOST_FLAG_GIST != 0,
-                    kind: s.ident.flags & HOST_KIND_MASK,
-                },
+                layout: HostLayout::of_dir(code, width, s.ident.flags),
                 typmod,
                 entry: None,
             }),
@@ -908,12 +891,7 @@ impl TypeDirLoad {
             name: s.ident.name.clone(),
             component_id: s.ident.component_id.clone(),
             version: s.ident.version,
-            layout: HostLayout {
-                code: s.ident.code,
-                width: s.ident.width,
-                gist: s.ident.flags & HOST_FLAG_GIST != 0,
-                kind: s.ident.flags & HOST_KIND_MASK,
-            },
+            layout: HostLayout::of_dir(s.ident.code, s.ident.width, s.ident.flags),
             preloaded: false,
         })))
     }
@@ -1141,5 +1119,66 @@ mod tests {
         let mut trailing = type_dir_entry_body(&vb, &[]);
         trailing.push(0);
         bad(trailing, "trailing bytes");
+    }
+
+    /// Bit 7 `decimal_typmod` (format v89, builtin-registration.md §7 step 7f) round-trips on a
+    /// `decimal`-class host entry and is `XX001` on another class or a preloaded entry; a reference to
+    /// a bit-7 type whose typmod is not a `numeric(p,s)` packing is `XX001`, and a valid one reads back
+    /// with the flag in its layout. Mirrors Go's `TestHostDecimalSlotDirectoryFlag`.
+    #[test]
+    fn type_dir_dec_pack_flag() {
+        let (varbytes, int64, decimal) = (0u8, 4u8, 9u8);
+        let ident = |name: &str, comp: &str, code: u8| DirIdent {
+            name: name.into(),
+            component_id: comp.into(),
+            version: 1,
+            code,
+            width: 0,
+            flags: HOST_FLAG_DEC_PACK,
+        };
+        let m2 = ident("money2", "test/dec", decimal);
+        let body = type_dir_entry_body(&m2, &[]);
+        let (got, _) = decode_type_dir_entry("money2".into(), &body).unwrap();
+        assert_eq!(got, m2);
+        for bad in [
+            ident("x", "c", varbytes),
+            ident("x", "c", int64),
+            ident("decimal", "", decimal),
+        ] {
+            let err = decode_type_dir_entry(bad.name.clone(), &type_dir_entry_body(&bad, &[]))
+                .unwrap_err();
+            assert!(
+                err.code() == "XX001" && err.message.contains("invalid flags"),
+                "{bad:?}: {}",
+                err.message
+            );
+        }
+        // A use of a bit-7 type: its typmod must be a numeric(p,s) packing.
+        let reg = HostTypeRegistry::default();
+        let mut ld = TypeDirLoad {
+            slots: vec![TypeDirLoad::resolve(m2.clone(), vec![], &reg).unwrap()],
+            bound: HashMap::new(),
+        };
+        let reference = |tm: i32| {
+            let mut buf = 0u16.to_be_bytes().to_vec();
+            buf.extend_from_slice(&tm.to_be_bytes());
+            buf
+        };
+        for tm in [0, 1001 << 16, 1 << 16 | 0x1000] {
+            let err = ld.read_type(&reference(tm), &mut 0).unwrap_err();
+            assert!(
+                err.code() == "XX001" && err.message.contains("invalid type modifier"),
+                "typmod {tm:#x}: {}",
+                err.message
+            );
+        }
+        for tm in [-1, 8 << 16 | 2, 38 << 16 | 0xFFFE] {
+            let (t, _) = ld.read_type(&reference(tm), &mut 0).unwrap();
+            let Type::Host(h) = t else {
+                panic!("typmod {tm:#x}: not a host reference")
+            };
+            assert!(h.layout.dec_pack, "typmod {tm:#x}");
+            assert_eq!(h.typmod, (tm >= 0).then_some(tm));
+        }
     }
 }

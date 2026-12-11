@@ -518,3 +518,45 @@ query I nosort
 SELECT count(*) FROM fs JOIN fb USING (id) WHERE fs.a::text = fb.a::text AND fs.b::text = fb.b::text AND fs.c::text = fb.c::text AND fs.d::text = fb.d::text
 ----
 3000
+
+# A B-tree index over a decimal-class column, read in key order past a range bound: each entry's key
+# is a decimal's, which the scan skips to reach the row it names (a slot column and the variable-width
+# codec's alike).
+statement ok
+CREATE INDEX fs_b ON fs (b)
+
+statement ok
+CREATE INDEX fb_b ON fb (b)
+
+statement ok
+CREATE INDEX sh_v ON sh (v)
+
+query IT nosort
+SELECT id, b FROM fs WHERE b > money2 '36000000' ORDER BY b LIMIT 3
+----
+2917
+36012345.3513
+2918
+36024691.0302
+2919
+36037036.7091
+
+query IT nosort
+SELECT id, b FROM fb WHERE b > 36000000 ORDER BY b LIMIT 3
+----
+2917
+36012345.3513
+2918
+36024691.0302
+2919
+36037036.7091
+
+query IT nosort
+SELECT id, v FROM sh WHERE v > money2 '39975' ORDER BY v DESC LIMIT 3
+----
+4000
+40000
+3999
+39990
+3998
+39980
