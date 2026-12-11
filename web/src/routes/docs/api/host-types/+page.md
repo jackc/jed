@@ -229,9 +229,11 @@ operator. A type of category `S` with an implicit cast to `text` then behaves li
 `varchar`: `COALESCE(slug_col, text_col)` is `text`, and `length(slug_col)`,
 `string_agg(slug_col, ',')`, `slug_col LIKE 'a%'`, `slug_col ~ '^x'`, `slug_col || slug_col`,
 `date_trunc(slug_col, ts)` and `regexp_split_to_table(slug_col, ',')` work, as does the comparison
-`slug_col = text_col`. An operator, or a function with its own argument rules (`date_trunc`, `gcd`,
-the set-returning functions), converts its operands only when it takes them in no other way and no
-host operator of the symbol matches them.
+`slug_col = text_col`. A function with its own argument rules (`date_trunc`, `gcd`, the
+set-returning functions) converts its arguments only when it takes them in no other way. An operator
+over a host operand ranks the built-in operators reached through the cast against the host operators
+of the symbol as function overloads are ranked: an exact host operator wins, otherwise the cheaper
+match (the cast's coercion cost included), and a tie goes to the built-in operator.
 
 <CodeTabs topic="host-type-categories" />
 

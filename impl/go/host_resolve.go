@@ -277,6 +277,7 @@ func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx
 		}
 		rargs[i], tys[i] = r, t
 	}
+	params.operatorCost = 0
 	if id, ok := hostExactMatch(reg, ids, tys); ok {
 		noteHostCall(params, reg, id)
 		if err := coerceDomainArgs(s, reg.function(id), rargs, params); err != nil {
@@ -319,10 +320,17 @@ func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx
 		return r, t, ok, err
 	}
 	if literals != nil {
-		return resolveHostLiteralCall(s, fc, forms, rargs, tys, literals, true, ag, params)
+		r, t, ok, err := resolveHostLiteralCall(s, fc, forms, rargs, tys, literals, true, ag, params)
+		// The unknown-argument pass: no cost to rank (operatorUnknownPass).
+		params.operatorCost = operatorUnknownPass
+		return r, t, ok, err
 	}
 	return nil, resolvedType{}, false, nil
 }
+
+// operatorUnknownPass is paramTypes.operatorCost for an operator the unknown-argument pass chose,
+// which ranks by tier alone (builtin-registration.md D1 item 3).
+const operatorUnknownPass = -1
 
 // resolveHostPrefixOperator resolves a prefix operator over a database's prefix operators of sym
 // (CREATE OPERATOR without LEFTARG, builtin-registration.md D12 item 7) as a one-argument call of
@@ -390,30 +398,77 @@ func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rE
 			hostOperand = true
 		}
 	}
-	// Each attempt that falls through is discarded and the next resolves the operands again, so
-	// what it collected is dropped first.
-	var builtinErr error
+	// The reserved operators and the host operators of the symbol are ranked together (D1 items
+	// 2–3, builtin-registration.md §7 step 6c item 3): an exact match first, the reserved one before
+	// a host one; then the coercion pass's cheapest candidate, a tie going to the reserved tier;
+	// then the unknown-argument pass tier by tier. Each attempt that falls through is discarded and
+	// the next resolves the operands again, so what it collected is dropped first; a ranked loser
+	// is resolved again only when it wins.
+	sym := binaryOpSymbol(b.Op)
 	m := markProbe(ag, params)
 	if !hostOperand {
+		// The reserved operators over the operands as written.
 		r, t, err := resolveBuiltinBinary(s, b, ag, params)
-		if err == nil || !isOperatorMismatch(err) {
+		if err != nil && !isOperatorMismatch(err) {
 			return r, t, err
 		}
-		builtinErr = err
+		builtinCost := builtinOperatorCost(b.Op, params)
+		if err == nil && builtinCost == 0 {
+			return r, t, nil
+		}
 		rewindProbe(ag, params, m)
+		hr, ht, ok, herr := resolveHostOperator(s, sym, b.Lhs, b.Rhs, ag, params)
+		hostCost := params.operatorCost
+		switch {
+		case err != nil && (herr != nil || ok):
+			return hr, ht, herr // only the host operators take the operands
+		case err != nil:
+			return nil, resolvedType{}, err
+		case herr == nil && ok && hostCost != operatorUnknownPass && hostCost < builtinCost:
+			return hr, ht, nil // a strictly cheaper host operator (D1 item 2)
+		}
+		rewindProbe(ag, params, m)
+		return resolveBuiltinBinary(s, b, ag, params)
 	}
-	r, t, ok, err := resolveHostOperator(s, binaryOpSymbol(b.Op), b.Lhs, b.Rhs, ag, params)
-	if err != nil || ok {
-		return r, t, err
+	// A host operand: the host operators over it as written, and the reserved operators over it
+	// converted through its implicit cast (extensibility.md §4.2.2 step 3), ranked together.
+	hr, ht, ok, herr := resolveHostOperator(s, sym, b.Lhs, b.Rhs, ag, params)
+	if herr != nil {
+		return nil, resolvedType{}, herr
+	}
+	hostCost := params.operatorCost
+	if ok && hostCost == 0 {
+		return hr, ht, nil
 	}
 	rewindProbe(ag, params, m)
-	if hostOperand {
-		// The built-in resolution of the operands as written (step 1 for a host operand), then
-		// step 3's conversion.
-		return resolveBuiltinBinaryStep(s, b, ag, params)
+	params.hostCastCost = 0
+	r, t, err := resolveBuiltinBinaryStep(s, b, ag, params)
+	builtinCost := builtinOperatorCost(b.Op, params) + params.hostCastCost
+	switch {
+	case !ok:
+		return r, t, err
+	case err != nil:
+		if !isOperatorMismatch(err) {
+			return nil, resolvedType{}, err
+		}
+	case hostCost == operatorUnknownPass || builtinCost <= hostCost:
+		// The reserved tier decides an unknown-argument call first (D1 item 3), and takes a tie.
+		return r, t, nil
 	}
-	// No operand is of a host-registered type: step 3 converts nothing.
-	return nil, resolvedType{}, builtinErr
+	rewindProbe(ag, params, m)
+	r, t, _, err = resolveHostOperator(s, sym, b.Lhs, b.Rhs, ag, params)
+	return r, t, err
+}
+
+// builtinOperatorCost is the coercion cost of the reserved operator the built-in resolution of op
+// just chose (with a host operand's conversion, retryWithHostOperands): the matcher's, for the
+// symbols it chooses among by cost; 0 for one an operand type alone selects (`||`, containment).
+func builtinOperatorCost(op binaryOp, params *paramTypes) int {
+	switch op {
+	case opAdd, opSub, opMul, opDiv, opMod:
+		return params.operatorCost
+	}
+	return 0
 }
 
 // resolveGenericOperator resolves a generic operator (grammar.md §4): `lhs SYMBOL rhs`, or the prefix
@@ -545,6 +600,7 @@ func retryWithHostOperands(s *scope, operands []*exprNode, families slotFamilies
 	}
 	ops := make([]exprNode, len(operands))
 	converted := false
+	castCost := 0
 	for i, a := range operands {
 		ops[i] = *a
 		if isAdaptableOperand(*a) || (a.Kind == exprLiteral && a.Literal != nil && a.Literal.Kind == literalNull) {
@@ -562,6 +618,7 @@ func retryWithHostOperands(s *scope, operands []*exprNode, families slotFamilies
 		}
 		ops[i] = exprNode{Kind: exprCast, Pos: a.Pos, Cast: &castExpr{Inner: *a, TypeName: c.target.CanonicalName(), CastPos: a.Pos}}
 		converted = true
+		castCost += c.cost
 	}
 	if !converted {
 		return nil, resolvedType{}, false
@@ -572,6 +629,8 @@ func retryWithHostOperands(s *scope, operands []*exprNode, families slotFamilies
 		rewindProbe(ag, params, m)
 		return nil, resolvedType{}, false
 	}
+	// The conversion's cost joins the operator's, for resolveBinary's ranking (D1 item 2).
+	params.hostCastCost = castCost
 	return r, t, true
 }
 

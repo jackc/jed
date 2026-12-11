@@ -753,21 +753,24 @@ functions `ord_neg(ord64) → ord64` (`22003` for the most negative value), `hex
 (`ord_neg`), `~ hex8` (`hex_not`), `~ flag` (`flag_isnt`) and `!! flag` (`flag_is`, negator `~`,
 selectivity `match`), in that order (corpus `types/host_prefix_operator_jed.test`).
 
-**Resolution: the built-in operators go first.** With both operands resolved:
+**Resolution: the reserved and host operators ranked by tier** ([builtin-registration.md](builtin-registration.md)
+D1 items 2–3, as functions are; built 2026-12-10 in Go, §7 step 6c item 3). With both operands
+resolved, the symbol's candidates are the reserved (built-in) operators — over an operand of a
+host-registered type, reached through the registered implicit cast into its operand's family
+([host-types.md §5.2](host-types.md) *A built-in operator's operand*), the cast's coercion cost
+added — and the host operators registered for the symbol, matched the way host functions are:
 
-1. Run the built-in resolution of the symbol unchanged. If it succeeds, that is the answer. No host
-   registration changes how an expression that resolves today resolves.
-2. If it fails, try the host operators registered for the symbol. Match them the way host functions
-   are matched: exact declared types first, then the argument-coercion pass
-   ([arg-coercion.md](arg-coercion.md) §4) over the host candidates, with unknown-typed operands
-   (`NULL`, `$N`, a bare string literal) following the host-function rule of
-   [functions.md §9.1](functions.md). A tie is `42725`.
-3. If no host operator matches either, run the built-in resolution once more with each host-typed
-   operand converted through the registered implicit cast into its operand's family
-   ([host-types.md §5.2](host-types.md) *A built-in operator's operand*); an operand with no such
-   cast is left as written.
-4. If that fails too, the built-in error from step 1 is raised. So an expression that fails today
-   without a host conversion available fails with the same error.
+1. **An exact match** takes the call: a reserved operator over the operands as written (or, with one
+   unknown operand, assuming the other's type), then a host operator's exact declared types.
+2. **The coercion pass** ([arg-coercion.md](arg-coercion.md) §4) scores both tiers' candidates
+   together and keeps the cheapest; a tie between the tiers goes to the reserved operator, a tie
+   within one tier is `42725`. A host operator therefore takes a call from a reserved operator only
+   by a strictly cheaper match — which needs a host operand, since a registration the built-in
+   resolution already accepts is refused (`42723`, below).
+3. **Unknown-typed operands** (`NULL`, `$N`, a bare string literal; [functions.md §9.1](functions.md))
+   run tier by tier, the reserved tier with a candidate deciding before the host one.
+4. If nothing matches, the built-in error is raised, so an expression that fails today without a
+   host candidate fails with the same error.
 
 **Registration errors** (on the environment builder, like `register_function`):
 
@@ -781,7 +784,7 @@ selectivity `match`), in that order (corpus `types/host_prefix_operator_jed.test
 | A prefix operator under an infix-only symbol | `0A000` |
 | A prefix operator with a commutator; a negator or selectivity on a non-`boolean` result; its own negator | `42P13` |
 
-The last row rejects a registration step 1 would always shadow. It is checked by running the
+The last row rejects a registration an exact or cheaper reserved match would always shadow. It is checked by running the
 built-in resolution over the two declared types, implicit promotions included.
 
 **What the operator does not carry.** PostgreSQL's `COMMUTATOR`, `NEGATOR`, `RESTRICT`, `JOIN`,

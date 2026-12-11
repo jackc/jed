@@ -1925,9 +1925,26 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         positional and adjacency kernels (their node carries the range's element type, which the
         operator's resolver supplies), which verify.rb holds unoffered with the sequence and
         regex substring kernels. No existing corpus record moved; `expr/unknown_operator_operand.test`
-        records the newly PostgreSQL outcomes (oracle-checked). **Not built:** joining host
-        operators into the matcher's candidates (they are still tried after the reserved ones, by
-        extensibility.md §4.2.2's steps 1–3).
+        records the newly PostgreSQL outcomes (oracle-checked).
+        *Operator memo, Go (2026-12-10).* The matcher's answer for two built-in scalar operand
+        types is a pure function of (symbol, left type, right type) over the immutable reserved
+        operators, so the reserved tier memoizes it process-wide (a lazily filled `sync.Map`,
+        never iterated); an unknown, host, enum, array, range or composite operand bypasses it,
+        and host operators are ranked outside it (below), so one memo serves every environment.
+        PlanOperators fell from +15% to +3.8% of the pre-switch base (`TestOperatorMemoAgrees`
+        checks every symbol over every scalar pair against the uncached matcher).
+        *Host operators ranked with the reserved ones, Go (2026-12-10; D1 items 2–3).* A
+        symbol's reserved operators — over a host operand, through its implicit cast
+        (extensibility.md §4.2.2 step 3), the cast's cost added — and its host operators are
+        ranked together: an exact match first (reserved, then host); then the coercion pass's
+        cheapest, a tie going to the reserved tier; then the unknown-argument pass tier by tier.
+        The matcher reports its choice's coercion cost (`operatorChoice.cost`); a host operator's
+        is its coercion pass score. Since a host operator the built-in resolution accepts is
+        refused (`42723`), only a host operand reaches both tiers; before, a host operator matched
+        by coercion always beat the converted reserved one. `TestHostOperatorRankedWithReserved`
+        covers a host type converting to `i64` beside a host `+(dual, f64)`: `d + 2.5` is the
+        reserved `i64 + decimal` on a tie (cast 1 + 3 = 4) and the host operator when the cast
+        costs 2; `d + CAST(2 AS i32)` is reserved; `d + 2.5::f64` is the exact host match.
         *Host aggregates take family slots, Go (2026-12-10).* A host aggregate's argument may be a
         family (`family:integer`), as a host function's may: every member at no cost, a type that
         converts into the family at its coercion cost; an aggregate naming an engine kernel meets the

@@ -144,6 +144,7 @@ func (t *reservedTier) operatorFunctionOf(o *hostOperatorEntry) *hostFuncEntry {
 func resolveArithmeticOperator(s *scope, op binaryOp, rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType, params *paramTypes) (*rExpr, resolvedType, error) {
 	sym := binaryOpSymbol(op)
 	ch, m := reservedOf(s).matchBinaryOperator(sym, lt, rt)
+	params.operatorCost = ch.cost
 	switch m {
 	case operatorNone:
 		if (op == opAdd || op == opSub || op == opMul) && (lt.kind == rtRange || rt.kind == rtRange) {
@@ -182,8 +183,9 @@ func floatSlotOperand(node *rExpr, t, at resolvedType) *rExpr {
 // pair (classifyComparable): the reserved operator the matcher chooses, bound; a pair of one type no
 // operator takes as written, or no operator at all, compares by its type's own order (D8: a
 // comparison never converts a type to another to compare it with itself).
-func comparisonOperatorNode(s *scope, op binaryOp, rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType) *rExpr {
+func comparisonOperatorNode(s *scope, op binaryOp, rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType, params *paramTypes) *rExpr {
 	ch, m := reservedOf(s).matchBinaryOperator(binaryOpSymbol(op), lt, rt)
+	params.operatorCost = ch.cost
 	a, b := operandOrSibling(lt, rt), operandOrSibling(rt, lt)
 	oneType := resolvedTypeEqual(a, b)
 	if m != operatorMatched || (oneType && !resolvedTypeEqual(ch.at[0], a)) {
@@ -289,10 +291,11 @@ func (t *reservedTier) prefixOperatorFor(symbol string, ty resolvedType) (operat
 // function (naming the kernel) and the operand types the operator runs at — its operand types, a
 // polymorphic operand's bound type.
 type operatorChoice struct {
-	id int // op's index in operatorRegistrations
-	op *hostOperatorEntry
-	fn *hostFuncEntry
-	at [2]resolvedType
+	id   int // op's index in operatorRegistrations
+	cost int // the coercion pass's cost of the choice: 0 for an exact match
+	op   *hostOperatorEntry
+	fn   *hostFuncEntry
+	at   [2]resolvedType
 }
 
 // operatorMatch is how the operator matcher answered: one operator, none, or several equally good.
@@ -323,7 +326,7 @@ func (t *reservedTier) matchBinaryOperator(symbol string, lt, rt resolvedType) (
 	ch, m := t.matchBinaryOperatorUncached(symbol, lt, rt)
 	memo := operatorMemo{match: m, id: -1}
 	if m == operatorMatched {
-		memo.id = ch.id
+		memo.id, memo.cost = ch.id, ch.cost
 		memo.asWritten = resolvedTypeEqual(ch.at[0], lt) && resolvedTypeEqual(ch.at[1], rt)
 		if !memo.asWritten && (!resolvedTypeEqual(ch.at[0], ch.op.left.resolved()) || !resolvedTypeEqual(ch.at[1], ch.op.right.resolved())) {
 			// An answer the memo cannot restate: not memoized.
@@ -347,6 +350,7 @@ type operatorMemoKey struct {
 type operatorMemo struct {
 	match     operatorMatch
 	id        int
+	cost      int
 	asWritten bool
 }
 
@@ -372,7 +376,7 @@ func (m operatorMemo) choice(t *reservedTier, lt, rt resolvedType) (operatorChoi
 	if !m.asWritten {
 		at = [2]resolvedType{o.left.resolved(), o.right.resolved()}
 	}
-	return operatorChoice{id: m.id, op: o, fn: &fns[o.fn], at: at}, operatorMatched
+	return operatorChoice{id: m.id, cost: m.cost, op: o, fn: &fns[o.fn], at: at}, operatorMatched
 }
 
 // matchBinaryOperatorUncached is matchBinaryOperator without the memo.
@@ -441,7 +445,9 @@ func (t *reservedTier) matchBinaryOperatorUncached(symbol string, lt, rt resolve
 		return operatorChoice{}, operatorAmbiguous
 	}
 	o := &ops[found]
-	return choice(found, o.left.resolved(), o.right.resolved()), operatorMatched
+	ch := choice(found, o.left.resolved(), o.right.resolved())
+	ch.cost = best
+	return ch, operatorMatched
 }
 
 // operandsExactly reports whether operator o takes operands of types a and b as they are, and the

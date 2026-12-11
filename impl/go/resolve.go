@@ -980,6 +980,13 @@ func missingFromEntry(qualifier string) error {
 // statement (spec/design/api.md §5). types[i] is the inferred scalar type of $(i+1); a nil entry
 // marks a parameter referenced before any context fixed its type.
 type paramTypes struct {
+	// operatorCost is the coercion cost of the operator or host call last chosen by a coercion pass
+	// (0 for an exact match), read by resolveBinary to rank a symbol's reserved and host operators
+	// together (builtin-registration.md D1 item 2).
+	operatorCost int
+	// hostCastCost is the coercion cost of the implicit casts converting a host operand of the
+	// built-in operator last resolved by extensibility.md §4.2.2 step 3 (retryWithHostOperands).
+	hostCastCost int
 	// resolveDepth and castOperands track the CAST(x AS t) nodes being resolved, innermost last,
 	// to record each operand's resolved type (resolve; spec/design/error-fields.md §10.2).
 	resolveDepth int
@@ -5795,7 +5802,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 		}
 		// A comparison row's kernel (builtin-registration.md §7 step 6c item 1 (b)); a type no catalog
 		// comparison row names compares by its own order (D8).
-		node := comparisonOperatorNode(s, b.Op, rl, lt, rr, rt)
+		node := comparisonOperatorNode(s, b.Op, rl, lt, rr, rt, params)
 		node.collation = coll
 		return node, resolvedType{kind: rtBool}, nil
 	case opConcat:
