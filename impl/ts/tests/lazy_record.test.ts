@@ -10,7 +10,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type ColField, type ColType, hostColType } from "../src/catalog.ts";
-import { JSON_HOST, JSONB_HOST, UUID_HOST, uuidHostValue } from "../src/host_type.ts";
+import {
+  INTERVAL_HOST,
+  JSON_HOST,
+  JSONB_HOST,
+  UUID_HOST,
+  uuidHostValue,
+} from "../src/host_type.ts";
 import { Decimal } from "../src/decimal.ts";
 import { encodeValue, inlineBodySpan, readInlineBody } from "../src/format.ts";
 import type { JsonNode } from "../src/json.ts";
@@ -98,7 +104,7 @@ test("inlineBodySpan matches the construct decode advance", () => {
     { ty: sc("timestamp"), v: timestampValue(1700000000000000n) },
     { ty: sc("timestamptz"), v: timestamptzValue(-42n) },
     { ty: sc("date"), v: dateValue(-19000n) },
-    { ty: sc("interval"), v: intervalValue({ months: 14, days: -3, micros: 123456n }) },
+    { ty: hostColType(INTERVAL_HOST), v: intervalValue({ months: 14, days: -3, micros: 123456n }) },
     { ty: sc("f64"), v: float64Value(Math.PI) },
     { ty: sc("f32"), v: float32Value(-2.5) },
     { ty: hostColType(JSON_HOST), v: jsonValue('{"k": 1}') },

@@ -28,7 +28,8 @@ import {
   scalarlessBuiltins,
   type TypmodParts,
 } from "./host_type.ts";
-import { ALL_SCALAR_TYPES, hostT, type ScalarType, type Type } from "./types.ts";
+import { ALL_SCALAR_TYPES, hostT, type Type } from "./types.ts";
+import { rangeElemNamed, rangeElemType } from "./range.ts";
 
 // TYPE_REF_SCALAR is the type reference code of a scalar type: u16 directory index ‖ i32 typmod
 // (format.md *Type reference*).
@@ -634,16 +635,20 @@ export class TypeDirLoad {
 
   // readRangeElement reads a range's element reference (its code 26 already read): a preloaded,
   // inline type with no typmod (the caller checks it is a range subtype).
-  readRangeElement(buf: Uint8Array, cur: Cursor): ScalarType {
+  readRangeElement(buf: Uint8Array, cur: Cursor): Type {
     const { s, tm } = this.readSlot(buf, cur);
     if (!s.preloaded) {
       // A range over an unavailable type cannot be represented (format.md *Load*).
       if (s.componentId === "" && s.entry.unavailable !== "") throw s.entry.unavailableErr();
       throw corrupt("a range element that is not a range subtype");
     }
-    if (tm !== -1 || !s.entry.scalarMember())
+    // The element is the range's element type, named by its entry (a scalar or a scalarless
+    // built-in, builtin-registration.md §7 step 6c item 5).
+    const elem = rangeElemNamed(s.entry.name);
+    if (tm !== -1 || (elem === undefined && !s.entry.scalarMember()))
       throw corrupt("a range element with a type modifier or of no range subtype");
-    return s.entry.scalar!;
+    if (elem === undefined) throw corrupt("type code is not a valid range element subtype");
+    return rangeElemType(elem);
   }
 
   // readSig reads a persisted function signature's type reference (code 26 included): no typmod. A

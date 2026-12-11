@@ -36,7 +36,6 @@ import {
   isUndefinedFunction,
   resolveOrderedSetAggregate,
   resolveWindowCall,
-  resolvedRangeElementScalar,
   resolvedToScalar,
   containsTimestamptz,
   rejectDefaultStructure,
@@ -162,6 +161,8 @@ import {
   preloadedNamed,
   rtIsBytea,
   rtIsTime,
+  rtIsInterval,
+  INTERVAL_RT,
 } from "./host_type.ts";
 import { starHiddenCount } from "./search_cycle.ts";
 import { castTrapClass } from "./trap_class.ts";
@@ -197,7 +198,14 @@ import {
   unifyArrayElementTypes,
   widenFloatTo,
 } from "./kernels.ts";
-import { elementScalar, rangeByName } from "./range.ts";
+import {
+  rangeByName,
+  type RangeElem,
+  rangeElemCol,
+  rangeElemOf,
+  rangeElemOfResolved,
+  rangeElemResolved,
+} from "./range.ts";
 import {
   canonicalName,
   inRange,
@@ -2108,7 +2116,7 @@ function resolveLiteralExpr(
             kind: "constInterval",
             value: parseInterval(e.literal.text),
           },
-          type: { kind: "interval" },
+          type: INTERVAL_RT,
         };
       }
       // A string literal adapts to a bpchar context (a bpchar sibling — bpchar.md §5): the unbounded
@@ -2430,7 +2438,7 @@ function resolveExtractExpr(
   // not validated — a documented narrow edge vs. PG).
   if (src.type.kind !== "null") {
     let probe: ExtractSrc;
-    switch (rtIsTime(src.type) ? "time" : src.type.kind) {
+    switch (rtIsTime(src.type) ? "time" : rtIsInterval(src.type) ? "interval" : src.type.kind) {
       case "timestamp":
         probe = { kind: "ts", micros: 0n };
         break;
@@ -2724,7 +2732,7 @@ function resolveCastExpr(
           "a type modifier on a range type is not supported",
         );
       }
-      const elemRt = resolvedTypeOf(elementScalar(rdesc));
+      const elemRt = rangeElemResolved(rangeElemOf(rdesc));
       if (e.inner.kind === "literal" && e.inner.literal.kind === "text") {
         const text = e.inner.literal.text;
         return atPosition(e.inner.loc, () =>
@@ -2742,7 +2750,7 @@ function resolveCastExpr(
         return resolveParamNode(
           scope,
           e.inner,
-          { kind: "range", elem: { kind: "scalar", scalar: elementScalar(rdesc) } },
+          { kind: "range", elem: rangeElemCol(rangeElemOf(rdesc)) },
           { kind: "range", elem: elemRt },
           params,
         );
@@ -2966,39 +2974,6 @@ function resolveCastExpr(
     if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
     throw typeError(`cannot cast ${rtName(inner.type)} to ${canonicalName(target)}`);
   }
-  // An interval TARGET (interval.md §6, types.md §5): runtime text → interval parses the per-row
-  // string with the literal's own parseInterval (22007/22008 per row) — STABLE, like PostgreSQL's
-  // interval_in, so it flags the plan non-immutable (42P17 in an index expression). An interval
-  // operand is the identity; $1::interval declares the param as interval; a NULL adapts. Any
-  // other source is a forbidden pair (42804).
-  if (isInterval(target)) {
-    if (e.inner.kind === "param") {
-      const pinner = resolve(scope, e.inner, "interval", ag, params);
-      return { node: scale(pinner.node), type: { kind: "interval" } };
-    }
-    const inner = resolve(scope, e.inner, null, ag, params);
-    const ik = inner.type.kind;
-    if (ik === "null") return { node: inner.node, type: { kind: "interval" } };
-    if (ik === "interval") return { node: scale(inner.node), type: { kind: "interval" } };
-    // time → interval: the span since midnight (time.md §7), then any qualifier/precision cut.
-    if (rtIsTime(inner.type)) {
-      return {
-        node: scale({ kind: "dateConvert", inner: inner.node, to: "interval" }),
-        type: { kind: "interval" },
-      };
-    }
-    // A qualified target cuts the parsed text (interval.md §6.1), so the one cast both parses and
-    // scales.
-    if (ik === "text" || ik === "bpchar") {
-      params.nonimmutable = true;
-      return {
-        node: { kind: "cast", target, typmod, varcharLen: null, temporal, operand: inner.node },
-        type: { kind: "interval" },
-      };
-    }
-    if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
-    throw typeError("cannot cast " + rtName(inner.type) + " to interval");
-  }
   // A bind-parameter operand takes the cast TARGET as its inferred type — `$1::int` (and
   // `CAST($1 AS int)`) declares `$1` as int, the cast-target parameter-typing case
   // (spec/design/api.md §5, grammar.md §37). Every other operand resolves with NO literal
@@ -3088,13 +3063,6 @@ function resolveCastExpr(
     throw engineError(
       "feature_not_supported",
       "casting from a timestamp type is not supported yet",
-    );
-  }
-  // Casting FROM an interval is likewise deferred (0A000).
-  if (inner.type.kind === "interval") {
-    throw engineError(
-      "feature_not_supported",
-      "casting from an interval type is not supported yet",
     );
   }
   // Casting FROM a date is likewise deferred (0A000; date↔timestamp unblocks the cross-family comparison — date.md §4/§6).
@@ -4536,12 +4504,17 @@ export function resolveBuiltinBinary(
         if (!isAdaptableOperand(other)) {
           const o = resolve(scope, other, null, ag, params);
           if (o.type.kind === "timestamp" || o.type.kind === "timestamptz" || rtIsTime(o.type)) {
-            const l = resolve(scope, lit, "interval", ag, params);
+            const l = reResolveUnder(scope, lit, INTERVAL_RT, null, ag, params);
             pre = litIsLhs
               ? { rl: l.node, lt: l.type, rr: o.node, rt: o.type }
               : { rl: o.node, lt: o.type, rr: l.node, rt: l.type };
           } else if (!litIsLhs) {
             peeked = o;
+          } else if (o.type.kind === "host" && o.type.t.inline && o.type.t.selectLiteral) {
+            // A string-native built-in with no scalar member (interval) reads the literal by its
+            // input, as its scalar's context did (builtin-registration.md §3.6 item 5).
+            const l = reResolveUnder(scope, lit, o.type, null, ag, params);
+            pre = { rl: l.node, lt: l.type, rr: o.node, rt: o.type };
           } else {
             const l = resolve(scope, lit, ctxOf(o.type), ag, params);
             pre = { rl: l.node, lt: l.type, rr: o.node, rt: o.type };
@@ -5758,9 +5731,9 @@ function rangeOpNode(
   f1: string,
   rl: RExpr,
   rr: RExpr,
-  elem: ScalarType,
+  elem: RangeElem,
 ): RExpr {
-  const er = resolvedTypeOf(elem);
+  const er = rangeElemResolved(elem);
   const rng: ResolvedType = { kind: "range", elem: er };
   const a = f0 === "anyelement" ? er : rng;
   const b = f1 === "anyelement" ? er : rng;
@@ -5789,8 +5762,8 @@ export function resolveRangeOp(
   const rt = rr.type;
   // range × range: the elements must match.
   if (lt.kind === "range" && rt.kind === "range") {
-    const le = resolvedRangeElementScalar(lt.elem);
-    const re = resolvedRangeElementScalar(rt.elem);
+    const le = rangeElemOfResolved(lt.elem);
+    const re = rangeElemOfResolved(rt.elem);
     if (le === undefined || re === undefined || le !== re) throw noSetOpOverload();
     return {
       node: rangeOpNode(scope, op, "anyrange", "anyrange", rl.node, rr.node, le),
@@ -5799,7 +5772,7 @@ export function resolveRangeOp(
   }
   // range × NULL (a bare NULL is taken as a NULL range; eval yields NULL).
   if (lt.kind === "range" && rt.kind === "null") {
-    const le = resolvedRangeElementScalar(lt.elem);
+    const le = rangeElemOfResolved(lt.elem);
     if (le === undefined) throw noSetOpOverload();
     return {
       node: rangeOpNode(scope, op, "anyrange", "anyrange", rl.node, rr.node, le),
@@ -5807,7 +5780,7 @@ export function resolveRangeOp(
     };
   }
   if (lt.kind === "null" && rt.kind === "range") {
-    const re = resolvedRangeElementScalar(rt.elem);
+    const re = rangeElemOfResolved(rt.elem);
     if (re === undefined) throw noSetOpOverload();
     return {
       node: rangeOpNode(scope, op, "anyrange", "anyrange", rl.node, rr.node, re),
@@ -5817,9 +5790,9 @@ export function resolveRangeOp(
   // `range @> element` — the element overload of `@>` (the only operator with one). Re-resolve the
   // right operand with the range's element as the hint, then check it is assignable.
   if (lt.kind === "range" && op === "contains") {
-    const elem = resolvedRangeElementScalar(lt.elem);
+    const elem = rangeElemOfResolved(lt.elem);
     if (elem === undefined) throw noSetOpOverload();
-    const re = reResolve(scope, rhs, elem, rr, ag, params);
+    const re = reResolveUnder(scope, rhs, rangeElemResolved(elem), rr, ag, params);
     if (!rangeBoundAssignable(re.type, elem)) throw noSetOpOverload();
     return {
       node: rangeOpNode(scope, op, "anyrange", "anyelement", rl.node, re.node, elem),
@@ -5828,9 +5801,9 @@ export function resolveRangeOp(
   }
   // `element <@ range` — the element overload of `<@`.
   if (rt.kind === "range" && op === "containedBy") {
-    const elem = resolvedRangeElementScalar(rt.elem);
+    const elem = rangeElemOfResolved(rt.elem);
     if (elem === undefined) throw noSetOpOverload();
-    const le = reResolve(scope, lhs, elem, rl, ag, params);
+    const le = reResolveUnder(scope, lhs, rangeElemResolved(elem), rl, ag, params);
     if (!rangeBoundAssignable(le.type, elem)) throw noSetOpOverload();
     return {
       node: rangeOpNode(scope, op, "anyelement", "anyrange", le.node, rr.node, elem),
@@ -6458,7 +6431,6 @@ export function castToText(
     case "host":
     case "timestamp":
     case "date":
-    case "interval":
       return cast;
     // array → text (spec/design/array.md §7): array_out renders {…} per row. Explicit only, like the
     // scalar casts above. Handled by arrayCast (toElem null). A timestamptz anywhere in the element

@@ -48,14 +48,15 @@ function setLayoutRow(row: ScalarLayoutRow): void {
   KEY_WIDTH.set(row.id, key);
 }
 
-// A built-in type with no scalar member (uuid, bytea, json, jsonb) keeps its row here under its own
+// A built-in type with no scalar member (uuid, bytea, json, jsonb, interval, …) keeps its row here under its own
 // name, read only by its entry; its uses store through its class's carrier (builtin-registration.md
 // §3.6 item 5), whose rows below are the classes' own, with the class's rules and no type.
 for (const row of SCALAR_LAYOUTS) setLayoutRow(row);
-for (const [id, cls, param] of [
-  ["bytes", "bytes", 16],
-  ["varbytes", "varbytes", 0],
-  ["jsonbcarrier", "jsonb", 0],
+for (const [id, cls, param, category] of [
+  ["bytes", "bytes", 16, "U"],
+  ["varbytes", "varbytes", 0, "U"],
+  ["jsonbcarrier", "jsonb", 0, "U"],
+  ["intervalcarrier", "interval", 0, "T"],
 ] as const) {
   setLayoutRow({
     id,
@@ -64,7 +65,7 @@ for (const [id, cls, param] of [
     equality: RULE_CLASS,
     order: RULE_CLASS,
     key: RULE_CLASS,
-    category: "U",
+    category,
     preferred: false,
     family: "",
     role: false,

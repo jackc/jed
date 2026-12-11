@@ -48,7 +48,6 @@ export type ScalarType =
   | "decimal"
   | "timestamp"
   | "timestamptz"
-  | "interval"
   | "date"
   // The blank-padded character type `bpchar` — `char(n)` / `character(n)` (spec/design/bpchar.md).
   // A text-shaped value (the same codec, leaf layout and length typmod slot as text, on-disk type
@@ -70,7 +69,12 @@ export type ScalarType =
   // compared by PG's total jsonb order): the preloaded jsonb's, whose values keep their inline kind
   // ({kind: "jsonb"}; builtin-registration.md §3.6 item 5). As "varbytes", no type, and no name
   // resolves to it; it is not spelled "jsonb", so no type-name test can mistake it for the type.
-  | "jsonbcarrier";
+  | "jsonbcarrier"
+  // The storage carrier of the interval layout class (interval.md: three independent fields,
+  // months/days/micros, compared by the canonical 128-bit span): the preloaded interval's, whose values
+  // keep their inline kind ({kind: "interval"}; builtin-registration.md §3.6 item 5), and the computing
+  // type of a node whose result is an interval. As "jsonbcarrier", no type, and no name resolves to it.
+  | "intervalcarrier";
 
 export const ALL_SCALAR_TYPES: readonly ScalarType[] = [
   "i16",
@@ -83,7 +87,6 @@ export const ALL_SCALAR_TYPES: readonly ScalarType[] = [
   "decimal",
   "timestamp",
   "timestamptz",
-  "interval",
   "date",
   "bpchar",
 ];
@@ -170,9 +173,10 @@ export function isTimestamptz(t: ScalarType): boolean {
   return t === "timestamptz";
 }
 
-// isInterval reports whether this is the interval (span) type.
+// isInterval reports the interval class's storage carrier: an interval column's scalar, and the
+// computing type of a node whose result is an interval (builtin-registration.md §3.6 item 5).
 export function isInterval(t: ScalarType): boolean {
-  return t === "interval";
+  return t === "intervalcarrier";
 }
 
 // isDate reports whether this is the date (calendar date) type (spec/design/date.md).
@@ -225,7 +229,8 @@ export function btreeOpclass(t: ScalarType): string | null {
       return "timestamp_ops";
     case "timestamptz":
       return "timestamptz_ops";
-    case "interval":
+    case "intervalcarrier":
+      // The interval class's carrier: its one type's class (no host claims the class).
       return "interval_ops";
     case "f32":
       return "float4_ops";
@@ -241,6 +246,8 @@ export function btreeOpclass(t: ScalarType): string | null {
 // canonicalName is the single name used in all output (determinism — CLAUDE.md §10).
 // It is the identity for this union, but kept as a function to mirror the Go/Rust API.
 export function canonicalName(t: ScalarType): string {
+  // The interval class carrier is no type; its name is its class's.
+  if (t === "intervalcarrier") return "interval";
   return t;
 }
 
@@ -299,8 +306,6 @@ export function scalarTypeFromName(name: string): ScalarType | undefined {
     case "timestamptz":
     case "timestamp with time zone":
       return "timestamptz";
-    case "interval":
-      return "interval";
     case "date":
       return "date";
     // The unbounded blank-padded type (bpchar.md §1). The `char` / `character` / `nchar` spellings
@@ -362,7 +367,7 @@ export function minOf(t: ScalarType): bigint {
     case "timestamp":
     case "timestamptz":
       throw new Error("timestamp has no integer range");
-    case "interval":
+    case "intervalcarrier":
       throw new Error("interval has no integer range");
     case "date":
       throw new Error("date has no integer range");
@@ -396,7 +401,7 @@ export function maxOf(t: ScalarType): bigint {
     case "timestamp":
     case "timestamptz":
       throw new Error("timestamp has no integer range");
-    case "interval":
+    case "intervalcarrier":
       throw new Error("interval has no integer range");
     case "date":
       throw new Error("date has no integer range");
@@ -431,7 +436,7 @@ export function rank(t: ScalarType): number {
     case "timestamp":
     case "timestamptz":
       throw new Error("timestamp has no promotion rank");
-    case "interval":
+    case "intervalcarrier":
       throw new Error("interval has no promotion rank");
     case "date":
       throw new Error("date has no promotion rank");
@@ -627,12 +632,30 @@ export function timeT(): Type {
   return timeType;
 }
 
+// intervalT is the preloaded interval type: its entry, with no scalar member (builtin-registration.md
+// §3.6 item 5). Its values stay inline ({kind: "interval"}, the value kind its codec names), stored as
+// the interval class's body through that class's carrier. Built on first use, as uuidT.
+let intervalType: Type | null = null;
+export function intervalT(): Type {
+  if (intervalType === null) {
+    intervalType = {
+      kind: "host",
+      name: INTERVAL_HOST.name,
+      componentId: INTERVAL_HOST.componentId,
+      version: INTERVAL_HOST.version,
+      layout: INTERVAL_HOST.layout(),
+      entry: INTERVAL_HOST,
+    };
+  }
+  return intervalType;
+}
+
 // The catalog types of the built-in types with a scalar member, every built-in but uuid, bytea, json,
 // jsonb, jsonpath and time: the integers, date, timestamp, timestamptz, boolean, the floats, the string types,
 // decimal and interval (layout-classes.md §13.7 7b–7j): a scalar Type bound to its entry. Built on first use (the import cycle, as uuidT), then shared; never
 // mutated. A varchar(n) or char(n), a numeric(p,s) and an interval qualifier or precision keep their
 // typmods in the column's, as before: the Type is the type's alone.
-type InlineScalar = Exclude<ScalarType, "bytes" | "varbytes" | "jsonbcarrier">;
+type InlineScalar = Exclude<ScalarType, "bytes" | "varbytes" | "jsonbcarrier" | "intervalcarrier">;
 let inlineTypes: Record<InlineScalar, Type> | null = null;
 function inlineT(s: InlineScalar): Type {
   if (inlineTypes === null) {
@@ -649,7 +672,6 @@ function inlineT(s: InlineScalar): Type {
       text: { kind: "scalar", scalar: "text", entry: TEXT_HOST },
       bpchar: { kind: "scalar", scalar: "bpchar", entry: BPCHAR_HOST },
       decimal: { kind: "scalar", scalar: "decimal", entry: DECIMAL_HOST },
-      interval: { kind: "scalar", scalar: "interval", entry: INTERVAL_HOST },
     };
   }
   return inlineTypes[s];
@@ -665,6 +687,7 @@ export function hostT(e: HostTypeEntry): Type {
   if (e === JSONB_HOST) return jsonbT();
   if (e === JSONPATH_HOST) return jsonpathT();
   if (e === TIME_HOST) return timeT();
+  if (e === INTERVAL_HOST) return intervalT();
   return {
     kind: "host",
     name: e.name,
@@ -760,7 +783,7 @@ export function recordT(fields: RecordField[]): Type {
 // (uuidT, byteaT, jsonT, jsonbT, jsonpathT; builtin-registration.md §3.6 item 5), and a class
 // carrier ("bytes", "varbytes", the jsonb class's) is no type: a carrier here is a bug.
 export function scalarT(s: ScalarType): Type {
-  if (s === "bytes" || s === "varbytes" || s === "jsonbcarrier") {
+  if (s === "bytes" || s === "varbytes" || s === "jsonbcarrier" || s === "intervalcarrier") {
     throw new Error(`BUG: the ${s} class carrier is no type (builtin-registration.md §3.6 item 5)`);
   }
   return inlineT(s);
@@ -866,6 +889,8 @@ export function hostLayoutCarrier(l: HostLayout): ScalarType {
       return "bytes";
     case "jsonb":
       return "jsonbcarrier";
+    case "interval":
+      return "intervalcarrier";
     default:
       return "varbytes";
   }
@@ -887,6 +912,9 @@ export function hostKeyScalar(l: HostLayout): ScalarType {
       return "boolean";
     case "bytes":
       return l.width === CARRIER_BYTES_WIDTH ? "bytes" : "varbytes";
+    case "interval":
+      // The interval class's carrier: its one type's key (no host claims the class).
+      return "intervalcarrier";
     default:
       return "varbytes";
   }
@@ -909,6 +937,8 @@ export function typePeelWidth(t: Type): number {
         return 8;
       case "bytes":
         return t.layout.width;
+      case "interval":
+        return classKeyWidth("intervalcarrier");
       default:
         return 0;
     }
@@ -927,10 +957,16 @@ export function typeCanonicalName(t: Type): string {
   if (t.kind === "scalar") return canonicalName(t.scalar);
   if (t.kind === "array") return typeCanonicalName(t.elem) + "[]";
   if (t.kind === "range") {
-    // A range's canonical name comes from ranges.toml keyed by the element (i32 → i32range). The
-    // RANGES table is pure data (no import cycle), so the lookup lives here directly.
-    if (t.elem.kind === "scalar") {
-      const ename = canonicalName(t.elem.scalar);
+    // A range's canonical name comes from ranges.toml keyed by the element type's name (i32 →
+    // i32range): a scalar's, or a scalarless built-in entry's. The RANGES table is pure data (no
+    // import cycle), so the lookup lives here directly.
+    const ename =
+      t.elem.kind === "scalar"
+        ? canonicalName(t.elem.scalar)
+        : t.elem.kind === "host" && t.elem.entry !== null
+          ? t.elem.entry.name
+          : undefined;
+    if (ename !== undefined) {
       const name = RANGES.find((r) => r.element === ename)?.id;
       if (name !== undefined) return name;
     }
@@ -990,8 +1026,10 @@ export function typeIsDate(t: Type): boolean {
 export function typeIsTime(t: Type): boolean {
   return t.kind === "host" && t.entry === TIME_HOST;
 }
+// typeIsInterval reports the interval type, its preloaded entry (builtin-registration.md §3.6 item 5;
+// false for a composite or array).
 export function typeIsInterval(t: Type): boolean {
-  return t.kind === "scalar" && isInterval(t.scalar);
+  return t.kind === "host" && t.entry === INTERVAL_HOST;
 }
 export function typeIsRange(t: Type): boolean {
   return t.kind === "range";

@@ -246,11 +246,19 @@ export type HostLayout = { classCode: number; width: number; gist: boolean; kind
 
 // layoutGistScalar reports whether the scalar `=` GiST opclass serves a column of a host type of this
 // recorded layout: the type registers no opclass of its own and its class has a constant key width
-// (int*, bool, bytes(n); host-types.md §4, gist.md §6).
+// (int*, bool, bytes(n), and interval, whose one type is the preloaded interval; host-types.md §4,
+// gist.md §6).
 export function layoutGistScalar(l: HostLayout): boolean {
   if (l.gist) return false;
   const c = HOST_CLASS_OF_CODE.get(l.classCode);
-  return c === "int16" || c === "int32" || c === "int64" || c === "bool" || c === "bytes";
+  return (
+    c === "int16" ||
+    c === "int32" ||
+    c === "int64" ||
+    c === "bool" ||
+    c === "bytes" ||
+    c === "interval"
+  );
 }
 
 // layoutKeyable is HostTypeEntry.keyable for a recorded host type use: its kind and class are the
@@ -396,6 +404,7 @@ export type Preload = {
   storedValid?: (v: bigint) => boolean;
   inlineTypmod?: (v: Value, tm: TypmodParts) => Value;
   declTypmod?: (tm: TypeMod) => TypmodParts;
+  typmodInput?: (text: string, tm: TypmodParts) => Value;
   typmod?: PreloadedTypmod;
 };
 
@@ -406,6 +415,11 @@ export interface TypmodParts {
   decimal: DecimalTypmod | null;
   varcharLen: number | null;
   temporal: TemporalTypmod | null;
+}
+
+// typmodPartsEmpty reports a typmod with none of its parts.
+export function typmodPartsEmpty(tm: TypmodParts): boolean {
+  return tm.decimal === null && tm.varcharLen === null && tm.temporal === null;
 }
 
 // NO_TYPMOD_PARTS is the typmod of a use declared with none.
@@ -492,6 +506,9 @@ export class HostTypeEntry {
   // elsewhere or that takes none.
   readonly inlineTypmod: ((v: Value, tm: TypmodParts) => Value) | null;
   readonly declTypmodIn: ((tm: TypeMod) => TypmodParts) | null;
+  // typmodInput is its codec's input under a declared typmod (an interval read under its qualifier,
+  // interval.md §6.1); null where the typmod applies after the input.
+  readonly typmodInput: ((text: string, tm: TypmodParts) => Value) | null;
   // The preloaded jsonb's input and output (layout-classes.md §13.7 7j; null otherwise): its values
   // stay inline ({kind: "jsonb"}), and no host type claims the class, so they have no API type.
   readonly jsonbInput: ((text: string) => JsonNode) | null;
@@ -621,6 +638,7 @@ export class HostTypeEntry {
     this.storedValid = preload?.storedValid ?? null;
     this.inlineTypmod = preload?.inlineTypmod ?? null;
     this.declTypmodIn = preload?.declTypmod ?? null;
+    this.typmodInput = preload?.typmodInput ?? null;
     this.kind = layout.kind;
     this.key = key;
     this.customKey = layout.kind === HOST_KIND_CUSTOM_KEY;
@@ -721,6 +739,17 @@ export class HostTypeEntry {
     return this.declTypmodIn(tm);
   }
 
+  // readUnderTypmod reads text as a value of the type under declared typmod tm: its codec's typmod
+  // input where it has one (an interval under its qualifier, interval.md §6.1), else its input in a
+  // session whose casing table is prop (parseTypeInputIn). It never applies inlineTypmod: a time(p)
+  // field's text is read as written.
+  readUnderTypmod(text: string, tm: TypmodParts | null, prop: PropertyTable | undefined): Value {
+    if (this.typmodInput !== null && tm !== null && !typmodPartsEmpty(tm)) {
+      return this.typmodInput(text, tm);
+    }
+    return parseTypeInputIn(this, text, prop);
+  }
+
   // applyInlineTypmod applies a declared typmod tm to a built-in's inline value v by its codec's rule
   // (time(p) rounds, time.md §4); v unchanged when the type has none or tm is empty.
   applyInlineTypmod(v: Value, tm: TypmodParts | null): Value {
@@ -774,6 +803,7 @@ export class HostTypeEntry {
             ...(this.storedValid !== null ? { storedValid: this.storedValid } : {}),
             ...(this.inlineTypmod !== null ? { inlineTypmod: this.inlineTypmod } : {}),
             ...(this.declTypmodIn !== null ? { declTypmod: this.declTypmodIn } : {}),
+            ...(this.typmodInput !== null ? { typmodInput: this.typmodInput } : {}),
             ...(this.typmodPacking !== null ? { typmod: this.typmodPacking } : {}),
           }
         : null,
@@ -912,6 +942,7 @@ const CARRIER: Partial<Record<LayoutClass, ScalarType>> = {
   bytes: "bytes",
   varbytes: "varbytes",
   jsonb: "jsonbcarrier",
+  interval: "intervalcarrier",
 };
 
 // WidthOfTypmod is a type's rule from a declared typmod to a table column's stored slot width
@@ -1067,6 +1098,15 @@ export const BPCHAR_HOST: HostTypeEntry = builtinEntry("bpchar");
 export const DECIMAL_HOST: HostTypeEntry = builtinEntry("decimal");
 export const INTERVAL_HOST: HostTypeEntry = builtinEntry("interval");
 
+// INTERVAL_RT is interval's resolved type: its preloaded entry, as time's is (interval has no scalar
+// member, builtin-registration.md §3.6 item 5).
+export const INTERVAL_RT: ResolvedType = { kind: "host", t: INTERVAL_HOST };
+
+// rtIsInterval reports the resolved interval type: its preloaded entry.
+export function rtIsInterval(t: ResolvedType): boolean {
+  return t.kind === "host" && t.t === INTERVAL_HOST;
+}
+
 // JSON_HOST, JSONB_HOST and JSONPATH_HOST are the preloaded json types (layout-classes.md §13.7 7j,
 // host-types.md §2.2), of classes varbytes, jsonb and varbytes (json and jsonpath not comparable),
 // persisted as stable type codes 18, 19 and 20. Their values stay inline ({kind: "json"}, {kind:
@@ -1159,8 +1199,6 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
       return BPCHAR_HOST;
     case "decimal":
       return DECIMAL_HOST;
-    case "interval":
-      return INTERVAL_HOST;
     default:
       return null;
   }
@@ -1296,6 +1334,15 @@ export function sigIsHost(t: HostSig): t is HostTypeEntry {
 // scalarless built-in's entry answers as the built-in type it is).
 export function sigIsRegistered(t: HostSig): t is HostTypeEntry {
   return typeof t !== "string" && !t.preloaded();
+}
+
+// sigNodeScalar is the scalar a built-in node computing a value of signature type t runs at: its
+// scalar, or the class carrier of a built-in with none whose class the engine's arms compute in (the
+// interval class's, builtin-registration.md §3.6 item 5); null for any other.
+export function sigNodeScalar(t: HostSig): ScalarType | null {
+  if (typeof t === "string") return t;
+  if (t.preloaded() && t.cls === "interval") return "intervalcarrier";
+  return null;
 }
 
 export function sigEqual(a: HostSig, b: HostSig): boolean {
@@ -2233,6 +2280,7 @@ function newEntry(
       ...(codec.storedValid !== null ? { storedValid: codec.storedValid } : {}),
       ...(codec.inlineTypmod !== null ? { inlineTypmod: codec.inlineTypmod } : {}),
       ...(codec.declTypmod !== null ? { declTypmod: codec.declTypmod } : {}),
+      ...(codec.typmodInput !== null ? { typmodInput: codec.typmodInput } : {}),
       ...(codec.typmod !== null ? { typmod: codec.typmod } : {}),
     },
     key,

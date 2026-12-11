@@ -96,7 +96,13 @@ import {
 } from "./types.ts";
 import { hostTypmodName } from "./host_typmod.ts";
 import { kernelArgs, kregOf } from "./engine_kernel.ts";
-import { rangeNameForElement } from "./range.ts";
+import {
+  type RangeElem,
+  rangeElemDesc,
+  rangeElemOfCol,
+  rangeElemOfResolved,
+  rangeElemRangeName,
+} from "./range.ts";
 import { starHiddenCount } from "./search_cycle.ts";
 import type {
   BinaryOp,
@@ -123,7 +129,7 @@ import type {
   WithQuery,
 } from "./ast.ts";
 import { cteBodyAsQuery, cteBodyIsDataModifying, forEachGroupExpr } from "./ast.ts";
-import { outputColumnLocation, requireSetopEquality } from "./eval_ops.ts";
+import { outputColumnLocation, rangeElemCoerce, requireSetopEquality } from "./eval_ops.ts";
 import { type SetopConvert, unifySetopArms } from "./host_unify.ts";
 import type { Value } from "./value.ts";
 import { bpcharTrim, copyParamValue, render, renderFloatPg } from "./value.ts";
@@ -136,10 +142,9 @@ import {
   storeValue,
 } from "./store.ts";
 import { coerceStringToRange } from "./kernels.ts";
-import { finalizeRange, rangeForElement } from "./range.ts";
-import type { RangeDesc } from "./ranges_gen.ts";
-import { type ColType, colTypeScalar } from "./catalog.ts";
-import { hostOutput } from "./host_type.ts";
+import { finalizeRange } from "./range.ts";
+import type { ColType } from "./catalog.ts";
+import { hostOutput, INTERVAL_RT } from "./host_type.ts";
 import { parseViewDefinition, quoteIdentifier } from "./parser.ts";
 import { checkTextEncoding } from "./lexer.ts";
 import type { Privilege } from "./privileges.ts";
@@ -1095,7 +1100,9 @@ export function resolvedTypeOf(ty: ScalarType): ResolvedType {
   if (isTimestamp(ty)) return { kind: "timestamp" };
   if (isTimestamptz(ty)) return { kind: "timestamptz" };
   if (isDate(ty)) return { kind: "date" };
-  if (isInterval(ty)) return { kind: "interval" };
+  // The interval class's carrier (a node computing an interval) is its one type's
+  // (builtin-registration.md §3.6 item 5).
+  if (isInterval(ty)) return INTERVAL_RT;
   return { kind: "int", ty };
 }
 
@@ -1178,8 +1185,6 @@ export function rtName(t: ResolvedType): string {
       return "timestamptz";
     case "date":
       return "date";
-    case "interval":
-      return "interval";
     case "composite":
       // A named composite is its type name; an anonymous ROW(...) is `record` (PG).
       return t.name ?? "record";
@@ -1187,11 +1192,8 @@ export function rtName(t: ResolvedType): string {
       return rtName(t.elem) + "[]";
     case "range": {
       // A range names itself by its element subtype (i32 → i32range — spec/design/ranges.md).
-      const s = resolvedRangeElementScalar(t.elem);
-      if (s !== undefined) {
-        const name = rangeNameForElement(s);
-        if (name !== undefined) return name;
-      }
+      const elem = rangeElemOfResolved(t.elem);
+      if (elem !== undefined) return rangeElemRangeName(elem);
       return `range<${rtName(t.elem)}>`;
     }
     case "enum":
@@ -1200,26 +1202,6 @@ export function rtName(t: ResolvedType): string {
       return t.t.name;
     case "null":
       return "unknown";
-  }
-}
-
-// resolvedRangeElementScalar returns the scalar element type of a resolved range element. A range's
-// element is always one of the six scalar subtypes; undefined for anything else (never a valid
-// range). Used to name a range and to build its codec.
-export function resolvedRangeElementScalar(elem: ResolvedType): ScalarType | undefined {
-  switch (elem.kind) {
-    case "int":
-      return elem.ty;
-    case "decimal":
-      return "decimal";
-    case "timestamp":
-      return "timestamp";
-    case "timestamptz":
-      return "timestamptz";
-    case "date":
-      return "date";
-    default:
-      return undefined;
   }
 }
 
@@ -2092,8 +2074,6 @@ export function typeFromResolved(rt: ResolvedType): Type {
       return scalarT("timestamptz");
     case "date":
       return scalarT("date");
-    case "interval":
-      return scalarT("interval");
     case "composite":
       if (rt.name !== null) return compositeT(rt.name);
       return recordT(rt.fields.map((f) => ({ name: f.name, ty: typeFromResolved(f.type) })));
@@ -2313,15 +2293,17 @@ function bindContainerParam(v: Value, ty: ColType, label: string, iz: InputZone)
   if (ty.kind === "scalar" && ty.host !== undefined) return storeHost(v, ty.host, false, label, iz);
   if (v.kind === "text") {
     if (ty.kind === "array") return coerceStringToArray(v.text, ty.elem, iz);
-    if (ty.kind === "range") return coerceStringToRange(v.text, rangeParamDesc(ty), iz);
+    if (ty.kind === "range") {
+      return coerceStringToRange(v.text, rangeElemDesc(rangeParamElem(ty)), iz);
+    }
     if (ty.kind === "composite") return coerceRecordTextToValue(v.text, ty, iz);
   }
   if (v.kind === "range" && ty.kind === "range" && !v.empty) {
-    const elem = colTypeScalar(ty.elem);
+    const elem = rangeParamElem(ty);
     const bound = (b: Value | null): Value | null =>
-      b === null ? null : storeValue(b, elem, null, null, null, false, label, iz);
+      b === null ? null : rangeElemCoerce(elem, b, label, iz);
     return finalizeRange(
-      rangeParamDesc(ty),
+      rangeElemDesc(elem),
       bound(v.lower),
       bound(v.upper),
       v.lowerInc,
@@ -2331,11 +2313,11 @@ function bindContainerParam(v: Value, ty: ColType, label: string, iz: InputZone)
   return coerceForStore(v, ty, null, null, null, null, false, label, iz);
 }
 
-// rangeParamDesc is the range descriptor of a range parameter type.
-function rangeParamDesc(ty: { kind: "range"; elem: ColType }): RangeDesc {
-  const desc = rangeForElement(colTypeScalar(ty.elem));
-  if (desc === undefined) throw new Error("a range parameter's element has a range type");
-  return desc;
+// rangeParamElem is the range element of a range parameter type.
+function rangeParamElem(ty: { kind: "range"; elem: ColType }): RangeElem {
+  const elem = rangeElemOfCol(ty.elem);
+  if (elem === undefined) throw new Error("a range parameter's element has a range type");
+  return elem;
 }
 
 // rejectParamsForDDL throws 42601 if bind parameters are supplied to a CREATE/DROP TABLE (which
@@ -3868,8 +3850,8 @@ export function renderRExpr(e: RExpr): string {
     case "extract":
       return `extract(${e.field} from ${renderRExpr(e.value)})`;
     case "dateConvert":
-      // Into time, which has no scalar member: its entry's name, its value kind.
-      return `cast(${renderRExpr(e.inner)} as ${e.to === "time" ? "time" : canonicalName(e.to)})`;
+      // Into time or interval, which have no scalar member: the entry's name, its value kind.
+      return `cast(${renderRExpr(e.inner)} as ${e.to === "time" || e.to === "interval" ? e.to : canonicalName(e.to)})`;
     case "dateClock":
       return `date_clock(${e.offsetDays})`;
     case "coalesce":
@@ -3901,7 +3883,7 @@ export function renderRExpr(e: RExpr): string {
         e.args,
       );
     case "rangeCtor":
-      return explainCall(rangeNameForElement(e.elem) ?? "range", e.args);
+      return explainCall(rangeElemRangeName(e.elem), e.args);
     case "rangeOp":
       return explainCall(`range_${camelToSnake(e.op)}`, e.args);
     case "rangeSetOp":

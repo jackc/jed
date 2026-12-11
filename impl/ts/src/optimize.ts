@@ -49,6 +49,7 @@ import { accessPredicate, pushdownSafe } from "./rewrite.ts";
 import type { Snapshot } from "./snapshot.ts";
 import { isAttachmentScope } from "./session.ts";
 import type { ScalarType, Type } from "./types.ts";
+import { rangeElemOfType } from "./range.ts";
 
 // optimizeSelect applies the physical rules to a freshly resolved logical plan, in a FIXED order
 // that is part of the cross-core contract (spec/design/planner.md §4): later rules read earlier
@@ -276,7 +277,9 @@ function hashJoinKeyableType(type: Type): boolean {
   // A host join key hashes its body like a bytea (host-types.md §1); not the jsonb class, which has
   // an equality and no hash form yet — kept by name of the class (layout-classes.md §13.7 7j item 3).
   if (type.kind === "host") return !layoutInClass(type.layout, "jsonb");
-  if (type.kind === "array" || type.kind === "range") {
+  // Every range element has an equality, so its range keys a hash join.
+  if (type.kind === "range") return rangeElemOfType(type.elem) !== undefined;
+  if (type.kind === "array") {
     // A bytea element (the preloaded type, layout-classes.md §13.7) keys as it did before it was
     // preloaded.
     if (type.elem.kind === "host") return type.elem.entry === BYTEA_HOST;

@@ -7,7 +7,11 @@
 
 import { encodeInt } from "./encoding.ts";
 import { type RangeDesc, RANGES } from "./ranges_gen.ts";
-import { canonicalName, scalarTypeFromName, type ScalarType } from "./types.ts";
+import { canonicalName, type ScalarType, type Type, widthBytes } from "./types.ts";
+import { type ColType, hostColType, scalarColType } from "./catalog.ts";
+import { builtinTypeNamed } from "./host_type.ts";
+import type { ResolvedType } from "./executor.ts";
+import { resolvedOfParamType } from "./resolve.ts";
 import { emptyRangeValue, rangeValue, render, renderIn, type Value } from "./value.ts";
 import type { ZoneRef } from "./timezone.ts";
 import { DATE_NEG_INFINITY, DATE_POS_INFINITY } from "./date.ts";
@@ -20,26 +24,129 @@ export function rangeByName(name: string): RangeDesc | undefined {
   return RANGES.find((r) => r.id === lname || r.aliases.includes(lname));
 }
 
-// rangeNameForElement returns the canonical range type name for an element scalar (i32 → i32range),
-// or undefined if the element has no built-in range type. Inverse of elementScalar.
-export function rangeNameForElement(elem: ScalarType): string | undefined {
-  const ename = canonicalName(elem);
-  return RANGES.find((r) => r.element === ename)?.id;
+// RangeElem names a range's element by its range: the index of the range's descriptor in RANGES
+// (ranges.toml order). The element is the built-in type its descriptor names — a scalar, or the
+// entry of a built-in with no scalar member — so no path keys a range by an element scalar
+// (builtin-registration.md §7 step 6c item 5).
+export type RangeElem = number;
+
+// RangeElemInfo is a range element's type in each of its forms.
+type RangeElemInfo = { t: Type; col: ColType; rt: ResolvedType };
+
+let rangeElemInfos: RangeElemInfo[] | null = null;
+
+// rangeElemTable resolves each range's element type once, by its descriptor's name.
+function rangeElemTable(): RangeElemInfo[] {
+  if (rangeElemInfos !== null) return rangeElemInfos;
+  rangeElemInfos = RANGES.map((r) => {
+    const t = builtinTypeNamed(r.element);
+    if (t === undefined)
+      throw new Error("BUG: a range element that names no built-in: " + r.element);
+    let col: ColType;
+    if (t.kind === "scalar") col = scalarColType(t.scalar);
+    else if (t.kind === "host" && t.entry !== null) col = hostColType(t.entry);
+    else throw new Error("BUG: a range element that is no scalar or entry: " + r.element);
+    return { t, col, rt: resolvedOfParamType(col) };
+  });
+  return rangeElemInfos;
 }
 
-// elementScalar returns the element scalar type of a range descriptor (i32range → i32). The
-// descriptor's element is always a valid scalar id, so the lookup never fails.
-export function elementScalar(desc: RangeDesc): ScalarType {
-  return scalarTypeFromName(desc.element) as ScalarType;
+// rangeElemDesc is the element's range descriptor.
+export function rangeElemDesc(e: RangeElem): RangeDesc {
+  return RANGES[e]!;
 }
 
-// rangeForElement returns the range descriptor whose element is `elem` (i32 → the i32range
-// descriptor), or undefined if the scalar has no built-in range type. Used by the storage/codec
-// paths that hold a resolved element ScalarType (a range column's range ColType element) and need
-// the descriptor's discreteness / canonicalization rule. Inverse of elementScalar.
-export function rangeForElement(elem: ScalarType): RangeDesc | undefined {
-  const ename = canonicalName(elem);
-  return RANGES.find((r) => r.element === ename);
+// rangeElemName is the element type's canonical name (i32range → i32).
+export function rangeElemName(e: RangeElem): string {
+  return RANGES[e]!.element;
+}
+
+// rangeElemRangeName is the range type's canonical name (i32 → i32range).
+export function rangeElemRangeName(e: RangeElem): string {
+  return RANGES[e]!.id;
+}
+
+// rangeElemType is the element's type (i32range → i32).
+export function rangeElemType(e: RangeElem): Type {
+  return rangeElemTable()[e]!.t;
+}
+
+// rangeElemCol is the element's column type: the type each bound is coerced to, stored and decoded
+// as.
+export function rangeElemCol(e: RangeElem): ColType {
+  return rangeElemTable()[e]!.col;
+}
+
+// rangeElemResolved is the element's resolved type.
+export function rangeElemResolved(e: RangeElem): ResolvedType {
+  return rangeElemTable()[e]!.rt;
+}
+
+// rangeElemHint is the scalar context a range's element offers a bound or element operand (a literal
+// or $N adapts to it); null for an element with no scalar member.
+export function rangeElemHint(e: RangeElem): ScalarType | null {
+  const c = rangeElemCol(e);
+  return c.kind === "scalar" && c.host === undefined ? c.scalar : null;
+}
+
+// rangeElemCarrier is the scalar the element's values are carried, keyed and compared as: its own
+// scalar, or its class's carrier.
+function rangeElemCarrier(e: RangeElem): ScalarType {
+  const c = rangeElemCol(e);
+  if (c.kind !== "scalar") throw new Error("BUG: a range element column that is no scalar");
+  return c.scalar;
+}
+
+// RANGE_ELEM_BY_DESC maps each RANGES descriptor to its index (every descriptor is one of RANGES'
+// own objects), so naming a range's element costs no search on a per-row path (finalizeRange).
+const RANGE_ELEM_BY_DESC = new Map<RangeDesc, RangeElem>(RANGES.map((r, i) => [r, i]));
+
+// rangeElemOf is the element of the range desc describes.
+export function rangeElemOf(desc: RangeDesc): RangeElem {
+  const i = RANGE_ELEM_BY_DESC.get(desc) ?? RANGES.findIndex((r) => r.id === desc.id);
+  if (i < 0) throw new Error("BUG: a range descriptor not in RANGES: " + desc.id);
+  return i;
+}
+
+// rangeElemNamed is the range element whose type's canonical name is name, undefined when no range
+// has that element.
+export function rangeElemNamed(name: string): RangeElem | undefined {
+  const i = RANGES.findIndex((r) => r.element === name);
+  return i < 0 ? undefined : i;
+}
+
+// rangeElemOfType is the range element of type t (i32 → i32range's), undefined when t has none.
+export function rangeElemOfType(t: Type): RangeElem | undefined {
+  if (t.kind === "host") return t.entry === null ? undefined : rangeElemNamed(t.entry.name);
+  if (t.kind !== "scalar") return undefined;
+  return rangeElemNamed(canonicalName(t.scalar));
+}
+
+// rangeElemOfCol is the range element of column type ct, undefined when ct has none.
+export function rangeElemOfCol(ct: ColType): RangeElem | undefined {
+  if (ct.kind !== "scalar") return undefined;
+  if (ct.host !== undefined) return rangeElemNamed(ct.host.name);
+  return rangeElemNamed(canonicalName(ct.scalar));
+}
+
+// rangeElemOfResolved is the range element of resolved type t, undefined when t has none.
+export function rangeElemOfResolved(t: ResolvedType): RangeElem | undefined {
+  switch (t.kind) {
+    case "host":
+      return rangeElemNamed(t.t.name);
+    case "int":
+      return rangeElemNamed(canonicalName(t.ty));
+    case "decimal":
+      return rangeElemNamed("decimal");
+    case "timestamp":
+      return rangeElemNamed("timestamp");
+    case "timestamptz":
+      return rangeElemNamed("timestamptz");
+    case "date":
+      return rangeElemNamed("date");
+    default:
+      return undefined;
+  }
 }
 
 // --- text input ------------------------------------------------------------
@@ -168,24 +275,33 @@ function boundInt(v: Value): bigint {
   }
 }
 
-const ELEM_MAX_FINITE: Record<string, bigint> = {
-  i16: 32767n,
-  i32: 2147483647n,
-  i64: 9223372036854775807n,
-  // date's i32::MAX is the +infinity sentinel, so the finite max is one below it.
-  date: 2147483646n,
-};
+// elemMaxFinite is the inclusive maximum finite value a discrete bound v's underlying integer may
+// hold (canonicalization steps up by one; exceeding throws 22003): its element class's integer
+// maximum, read from the element's carrier width. For a date, i32::MAX is the +infinity sentinel, so
+// the finite max is one below it.
+function elemMaxFinite(v: Value, elem: RangeElem): bigint {
+  if (v.kind === "date") return 2147483646n;
+  switch (widthBytes(rangeElemCarrier(elem))) {
+    case 2:
+      return 32767n;
+    case 4:
+      return 2147483647n;
+    default:
+      return 9223372036854775807n;
+  }
+}
 
 // incrementDiscrete steps a discrete bound value up by one unit (the canonicalization +1): an
 // integer +1 or a date +1 day. A step past the element domain throws 22003.
-function incrementDiscrete(v: Value, elem: ScalarType): Value {
-  const max = ELEM_MAX_FINITE[elem] ?? 9223372036854775807n;
+function incrementDiscrete(v: Value, elem: RangeElem): Value {
+  const max = elemMaxFinite(v, elem);
   const cur = boundInt(v);
   if (cur >= max) {
+    const name = rangeElemName(elem);
     throw engineError(
       "numeric_value_out_of_range",
-      `value out of range for type ${elem}`,
-    ).withDataType(`${elem}`);
+      `value out of range for type ${name}`,
+    ).withDataType(name);
   }
   if (v.kind === "date") return { kind: "date", days: cur + 1n };
   return { kind: "int", int: cur + 1n };
@@ -194,12 +310,8 @@ function incrementDiscrete(v: Value, elem: ScalarType): Value {
 // isInfiniteDateBound reports whether a discrete bound value is the date ±infinity sentinel. PG's
 // daterange_canonical skips such a bound: it keeps the inclusivity it was given rather than stepping
 // the sentinel (ranges.md §4).
-function isInfiniteDateBound(v: Value, elem: ScalarType): boolean {
-  return (
-    elem === "date" &&
-    v.kind === "date" &&
-    (v.days === DATE_NEG_INFINITY || v.days === DATE_POS_INFINITY)
-  );
+function isInfiniteDateBound(v: Value): boolean {
+  return v.kind === "date" && (v.days === DATE_NEG_INFINITY || v.days === DATE_POS_INFINITY);
 }
 
 // finalizeRange builds a CANONICAL range Value from coerced bound values (spec/design/ranges.md §4):
@@ -213,7 +325,7 @@ export function finalizeRange(
   lowerInc: boolean,
   upperInc: boolean,
 ): Value {
-  const elem = elementScalar(desc);
+  const elem = rangeElemOf(desc);
   // Order check: two finite bounds must be lower ≤ upper.
   if (lower !== null && upper !== null && rangeElemCmp(lower, upper) > 0) {
     throw engineError(
@@ -224,13 +336,13 @@ export function finalizeRange(
   if (desc.discrete) {
     // Canonical `[)`: an exclusive finite lower steps up to inclusive; an inclusive finite upper
     // steps up to exclusive. Infinite bounds stay exclusive.
-    if (lower !== null && !lowerInc && !isInfiniteDateBound(lower, elem)) {
+    if (lower !== null && !lowerInc && !isInfiniteDateBound(lower)) {
       lower = incrementDiscrete(lower, elem);
       lowerInc = true;
     } else if (lower === null) {
       lowerInc = false;
     }
-    if (upper !== null && upperInc && !isInfiniteDateBound(upper, elem)) {
+    if (upper !== null && upperInc && !isInfiniteDateBound(upper)) {
       upper = incrementDiscrete(upper, elem);
       upperInc = false;
     } else if (upper === null) {
@@ -355,9 +467,9 @@ function cmpBounds(
 // leading empty/non-empty discriminator (0x00 empty sorts first, 0x01 non-empty), then the lower
 // bound, then the upper bound. Each bound is either a single infinity marker (0x00 = −∞ on the lower
 // side, 0x02 = +∞ on the upper — ordered −∞ < finite < +∞) or 0x01 ‖ the element's own
-// order-preserving key ‖ an inclusivity byte. elem names the element scalar (the integer codec needs
-// the width). Keys never round-trip (the row body holds the full value), so this need only sort.
-export function encodeRangeKey(elem: ScalarType, rv: RangeShape): Uint8Array {
+// order-preserving key ‖ an inclusivity byte. elem names the element (the integer codec needs its
+// carrier's width). Keys never round-trip (the row body holds the full value), so this need only sort.
+export function encodeRangeKey(elem: RangeElem, rv: RangeShape): Uint8Array {
   if (rv.empty) return Uint8Array.of(0x00); // empty sorts below every non-empty range; whole key
   const out: number[] = [0x01];
   pushRangeBound(out, elem, rv.lower, rv.lowerInc, true);
@@ -372,7 +484,7 @@ export function encodeRangeKey(elem: ScalarType, rv: RangeShape): Uint8Array {
 // 0x00 when inc === isLower, else 0x01.
 function pushRangeBound(
   out: number[],
-  elem: ScalarType,
+  elem: RangeElem,
   v: Value | null,
   inc: boolean,
   isLower: boolean,
@@ -388,12 +500,13 @@ function pushRangeBound(
 
 // encodeRangeElem encodes one range bound value's element key. A range element is one of the six
 // scalar subtypes (i32/i64/decimal/date/timestamp/timestamptz); decimal uses decimal-order-preserving
-// (§2.5), the rest the int-be-signflip / day / instant codec.
-function encodeRangeElem(elem: ScalarType, v: Value): Uint8Array {
+// (§2.5), the rest the int-be-signflip / day / instant codec at the element carrier's width.
+function encodeRangeElem(elem: RangeElem, v: Value): Uint8Array {
   if (v.kind === "decimal") return v.dec.encodeKey();
-  if (v.kind === "date") return encodeInt(elem, v.days);
-  if (v.kind === "timestamp" || v.kind === "timestamptz") return encodeInt(elem, v.micros);
-  if (v.kind === "int") return encodeInt(elem, v.int);
+  const c = rangeElemCarrier(elem);
+  if (v.kind === "date") return encodeInt(c, v.days);
+  if (v.kind === "timestamp" || v.kind === "timestamptz") return encodeInt(c, v.micros);
+  if (v.kind === "int") return encodeInt(c, v.int);
   throw engineError("data_corrupted", "a key value does not match its column type");
 }
 

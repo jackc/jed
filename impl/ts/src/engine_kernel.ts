@@ -33,7 +33,7 @@ import {
 } from "./executor.ts";
 import type { EnumType } from "./enum_type.ts";
 import type { PathSetMode } from "./json.ts";
-import { elementScalar, rangeByName } from "./range.ts";
+import { rangeByName, type RangeElem, rangeElemOf } from "./range.ts";
 import type { HostFunctionSpec, Volatility } from "./extension.ts";
 import {
   builtinSigNamed,
@@ -176,7 +176,7 @@ export interface KernelCall {
   readonly lhs: RExpr | null;
   readonly rhs: RExpr | null;
   // elem is a range operator's element type, which its node carries ("rangeOp" elem); null off one.
-  readonly elem: ScalarType | null;
+  readonly elem: RangeElem | null;
   // result is the call's result type: the integer scalar an integer kernel computes and range-checks
   // at (its class's carrier), a catalog row's result type, or null for a registration whose result
   // is a built-in type the kernel fixes itself.
@@ -480,13 +480,13 @@ export const ENGINE_KERNEL_BINDERS: ReadonlyMap<string, KernelBinder> = (() => {
   // range type's element: the kernel coerces each bound assignment-style and parses the flags. The
   // element is read on the first bind (this table is built while the module graph initializes).
   const rangeCtor = (id: string): KernelBinder => {
-    let elem: ScalarType | null = null;
+    let elem: RangeElem | null = null;
     return (c) => {
       if (elem === null) {
         const desc = rangeByName(id);
         if (desc === undefined)
           throw new Error(`BUG: range constructor kernel of no range type ${id}`);
-        elem = elementScalar(desc);
+        elem = rangeElemOf(desc);
       }
       return { kind: "rangeCtor", elem, args: c.args! };
     };
@@ -1201,22 +1201,24 @@ function argSlotAdmits(s: KernelArgSlot, ty: ResolvedType): boolean {
     if (ty.kind !== "array") return false;
     ty = ty.elem;
   } else if (ty.kind === "array") return false;
-  let st: ScalarType;
+  let want: HostSig;
   switch (ty.kind) {
     case "int":
     case "float":
-      st = ty.ty;
+      want = ty.ty;
       break;
     case "decimal":
-      st = "decimal";
+      want = "decimal";
       break;
-    case "interval":
-      st = "interval";
+    case "host":
+      // A built-in with no scalar member (interval): its entry (builtin-registration.md §3.6 item 5).
+      if (!ty.t.preloaded()) return false;
+      want = ty.t;
       break;
     default:
       return false;
   }
-  return s.types.some((t) => t === st);
+  return s.types.some((t) => t === want);
 }
 
 // aggregateKernelAdmits reports whether a hand-resolved aggregate's kernel ak takes a call of
@@ -1315,7 +1317,7 @@ export function bindOperator(
   lhs: RExpr,
   rhs: RExpr | null,
   result: ScalarType | null,
-  elem: ScalarType | null,
+  elem: RangeElem | null,
   scope: Scope | null,
   params: ParamTypes | null,
 ): RExpr {

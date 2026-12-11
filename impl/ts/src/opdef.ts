@@ -76,7 +76,7 @@ import {
 } from "./host_type.ts";
 import { callInfoOf } from "./host_typeinfo.ts";
 import { coerceStringLiteral, coerceStringToRangeExpr } from "./kernels.ts";
-import { rangeForElement } from "./range.ts";
+import { rangeElemDesc, rangeElemOfType } from "./range.ts";
 import { rtName } from "./scope.ts";
 import type { Snapshot } from "./snapshot.ts";
 import type { StmtRng } from "./seam.ts";
@@ -1139,15 +1139,15 @@ export function parseDefText(snap: Snapshot, t: DefType, text: string): Value {
   const iz = utcInputZone();
   const dt = t.b.dt!;
   if (dt.kind === "range") {
-    const desc = dt.elem.kind === "scalar" ? rangeForElement(dt.elem.scalar) : undefined;
-    if (desc === undefined) {
+    const elem = rangeElemOfType(dt.elem);
+    if (elem === undefined) {
       throw engineError(
         "feature_not_supported",
         `an initial condition of type ${t.sp} is not supported`,
       );
     }
     return evalExpr(
-      coerceStringToRangeExpr(text, desc, iz).node,
+      coerceStringToRangeExpr(text, rangeElemDesc(elem), iz).node,
       [],
       bareEvalEnv(null),
       new Meter(),

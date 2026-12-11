@@ -12,6 +12,7 @@ import {
   JSONB_RT,
   JSONPATH_RT,
   TIME_RT,
+  INTERVAL_RT,
   UUID_RT,
 } from "../src/host_type.ts";
 import { RESERVED_OPERATOR_ROWS } from "../src/kernels_gen.ts";
@@ -67,9 +68,9 @@ test("the operator memo agrees with the matcher", () => {
     "timestamp",
     "timestamptz",
     "date",
-    "interval",
   ];
-  // uuid, bytea, json, jsonb, jsonpath and time have no scalar member (builtin-registration.md §3.6 item 5): their entries.
+  // uuid, bytea, json, jsonb, jsonpath, time and interval have no scalar member
+  // (builtin-registration.md §3.6 item 5): their entries.
   const types: ResolvedType[] = [
     ...scalars.map((s) => resolvedTypeOf(s)),
     UUID_RT,
@@ -78,6 +79,7 @@ test("the operator memo agrees with the matcher", () => {
     JSONB_RT,
     JSONPATH_RT,
     TIME_RT,
+    INTERVAL_RT,
   ];
   const seen = new Set<string>();
   let asked = 0;

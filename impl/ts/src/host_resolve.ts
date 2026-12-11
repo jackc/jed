@@ -56,11 +56,15 @@ import {
   setBuiltinOperatorAcceptsHook,
   sigEqual,
   sigIsHost,
+  sigNodeScalar,
   sigIsRegistered,
   sigName,
   UUID_HOST,
   BYTEA_HOST,
   TIME_HOST,
+  INTERVAL_HOST,
+  rtIsTime,
+  rtIsInterval,
   parseTypeInput,
   type TypmodParts,
 } from "./host_type.ts";
@@ -300,9 +304,10 @@ function engineKernelNode(
   if (sigIsRegistered(result)) {
     hostResult = result;
     carrier = classCarrier(result.cls);
-  } else if (result !== NO_SIG && !sigIsHost(result)) {
-    // A scalarless built-in result (uuid, bytea: builtin-registration.md §3.6 item 5) has no scalar.
-    carrier = result;
+  } else if (result !== NO_SIG) {
+    // A scalarless built-in result (uuid, bytea: builtin-registration.md §3.6 item 5) has no scalar;
+    // an interval's computes at its class's carrier.
+    carrier = sigNodeScalar(result);
   }
   // Only an unoffered kernel's binder may throw, and no registration names one.
   const node = ENGINE_KERNEL_BINDERS.get(k.name)!({
@@ -1425,15 +1430,103 @@ function resolveCastToTime(
       return { node: r.node, type: target };
     case "host":
       if (ity.t === h) return { node: scale(r.node), type: target };
+      // An interval's time of day (time.md §7, immutable).
+      if (rtIsInterval(ity)) {
+        return { node: scale({ kind: "dateConvert", inner: r.node, to: "time" }), type: target };
+      }
       break;
     case "text":
     case "bpchar":
     case "timestamp":
     case "timestamptz":
-    case "interval":
       params.nonimmutable ||=
         ity.kind === "text" || ity.kind === "bpchar" || ity.kind === "timestamptz";
       return { node: scale({ kind: "dateConvert", inner: r.node, to: "time" }), type: target };
+    case "enum":
+      throw enumCastError(ity, h.name);
+  }
+  throw typeError(`cannot cast ${rtName(ity)} to ${h.name}`);
+}
+
+// resolveCastToInterval resolves a cast into interval, a built-in with no scalar member
+// (builtin-registration.md §3.6 item 5; interval.md §6, types.md §5): a string literal is read under
+// the target's qualifier (interval.md §6.1); runtime text / bpchar parses the per-row string with the
+// literal's own parseInterval (22007/22008 per row), then cuts it to the qualifier — STABLE, like
+// PostgreSQL's interval_in, so it flags the plan non-immutable (42P17 in an index expression); a time
+// is the span since midnight (time.md §7). An interval operand is the identity (a qualified target
+// cuts it); `$1::interval` declares the parameter as interval; a NULL adapts. Any other source is a
+// forbidden pair (42804).
+function resolveCastToInterval(
+  scope: Scope,
+  h: HostTypeEntry,
+  e: Expr & { kind: "cast" },
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const tm: TypmodParts =
+    e.typeMod === null
+      ? { decimal: null, varcharLen: null, temporal: null }
+      : h.declTypmod(e.typeMod);
+  const target: ResolvedType = { kind: "host", t: h };
+  const temporal = tm.temporal;
+  const carrier = h.carrier;
+  // A qualified or precise target cuts the converted value — PostgreSQL's interval_scale
+  // (interval.md §6.1): a non-literal operand gets a scaling cast over its conversion.
+  const scale = (operand: RExpr): RExpr =>
+    temporal === null
+      ? operand
+      : { kind: "cast", target: carrier, typmod: null, varcharLen: null, temporal, operand };
+  const inner = e.inner;
+  if (inner.kind === "literal" && inner.literal.kind === "text") {
+    const text = inner.literal.text;
+    const v = atPosition(exprLocation(inner), () => h.readUnderTypmod(text, tm, undefined));
+    return { node: valueToRExpr(v), type: target };
+  }
+  if (inner.kind === "param") {
+    const p = resolveParamNode(scope, inner, hostColType(h), target, params);
+    return { node: scale(p.node), type: target };
+  }
+  const r = resolve(scope, inner, null, ag, params);
+  const ity = r.type;
+  if (ity.kind === "host" && ity.t !== h) {
+    // A host type's registered cast into interval, then the target's typmod (host-types.md §5.2).
+    const reg = hostRegistryOf(scope);
+    const src = sigOfResolved(ity);
+    const hc = reg !== null && src !== null ? reg.cast(src, h) : null;
+    if (hc !== null) {
+      noteHostCall(params, reg!, hc.fn);
+      return { node: scale(hostCastNode(reg!, hc, r.node)), type: target };
+    }
+  }
+  switch (ity.kind) {
+    case "null":
+      return { node: r.node, type: target };
+    case "host":
+      if (ity.t === h) return { node: scale(r.node), type: target };
+      // time → interval: the span since midnight (time.md §7), then any qualifier/precision cut.
+      if (rtIsTime(ity)) {
+        return {
+          node: scale({ kind: "dateConvert", inner: r.node, to: "interval" }),
+          type: target,
+        };
+      }
+      break;
+    case "text":
+    case "bpchar":
+      // A qualified target cuts the parsed text (interval.md §6.1), so the one cast both parses and
+      // scales.
+      params.nonimmutable = true;
+      return {
+        node: {
+          kind: "cast",
+          target: carrier,
+          typmod: null,
+          varcharLen: null,
+          temporal,
+          operand: r.node,
+        },
+        type: target,
+      };
     case "enum":
       throw enumCastError(ity, h.name);
   }
@@ -1534,6 +1627,12 @@ export function castFromRefusal(k: InlineValueKind, target: string): EngineError
       return engineError("feature_not_supported", "casting a json value is not supported yet");
     case "time":
       return typeError("cannot cast time to " + target);
+    case "interval":
+      // A cast from an interval to anything but text, bpchar, time and interval is deferred.
+      return engineError(
+        "feature_not_supported",
+        "casting from an interval type is not supported yet",
+      );
   }
   throw new Error("BUG: no cast refusal for this value kind");
 }
@@ -1571,6 +1670,8 @@ export function resolveHostCast(
   if (h !== null) {
     // A cast into time is a datetime conversion (time.md §7), its typmod the codec's.
     if (h === TIME_HOST) return resolveCastToTime(scope, h, e, ag, params);
+    // A cast into interval (interval.md §6), its typmod the codec's.
+    if (h === INTERVAL_HOST) return resolveCastToInterval(scope, h, e, ag, params);
     if (e.typeMod === null) return resolveCastToHost(scope, reg, h, inner, ag, params);
     if (h.preloaded() || !h.hasTypmod()) {
       throw engineError(

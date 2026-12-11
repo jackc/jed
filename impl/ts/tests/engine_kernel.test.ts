@@ -27,7 +27,7 @@ import {
   type WindowPlan,
 } from "../src/executor.ts";
 import { hostCallNode } from "../src/host_resolve.ts";
-import { BYTEA_RT, JSON_RT, JSONB_RT, TIME_RT, UUID_RT } from "../src/host_type.ts";
+import { BYTEA_RT, INTERVAL_RT, JSON_RT, JSONB_RT, TIME_RT, UUID_RT } from "../src/host_type.ts";
 import { ENGINE_KERNEL_ROWS } from "../src/kernels_gen.ts";
 import {
   createMemoryDatabase,
@@ -447,7 +447,13 @@ test("a call binds to the built-in's own node, with the registration on its kreg
     assert.equal(kreg.fn, 0);
     assert.equal(kreg.label, "f");
     assert.equal(kreg.hostResult !== null, result === "money", `${kernel}: host result`);
-    assert.equal(type.kind === "host", result === "money", `${kernel}: result type`);
+    // interval has no scalar member: its type is its entry (builtin-registration.md §3.6 item 5),
+    // the node computing at its class's carrier with no host result to bind.
+    assert.equal(
+      type.kind === "host",
+      result === "money" || result === "interval",
+      `${kernel}: result type`,
+    );
   }
 });
 
@@ -645,9 +651,9 @@ test("every operator row names its kernels, and the operator lookup picks the ro
     ["=", UUID_RT, UUID_RT, "uuid_eq"],
     ["-", TIME_RT, nul, "time_sub"],
     ["+", nul, TIME_RT, "ambiguous"],
-    ["+", rt("interval"), nul, "interval_add"],
-    ["*", rt("interval"), nul, "interval_mul"],
-    ["*", rt("interval"), rt("i32"), "interval_mul"], // the i32 factor's implicit cast to f64
+    ["+", INTERVAL_RT, nul, "interval_add"],
+    ["*", INTERVAL_RT, nul, "interval_mul"],
+    ["*", INTERVAL_RT, rt("i32"), "interval_mul"], // the i32 factor's implicit cast to f64
     ["-", rt("timestamp"), nul, "timestamp_sub"],
     ["-", rt("date"), nul, "date_sub"],
     ["+", rt("date"), nul, "ambiguous"],
@@ -806,7 +812,7 @@ test("every hand-resolved aggregate binds the aggregate kernel its call's types 
   const i32 = resolvedTypeOf("i32");
   const f64: ResolvedType = { kind: "float", ty: "f64" };
   const text: ResolvedType = { kind: "text" };
-  const iv: ResolvedType = { kind: "interval" };
+  const iv: ResolvedType = INTERVAL_RT;
   const dec: ResolvedType = { kind: "decimal" };
   const none: ResolvedType = { kind: "null" };
   const arr = (e: ResolvedType): ResolvedType => ({ kind: "array", elem: e });

@@ -10,13 +10,13 @@ import {
   type Scope,
   resolve,
   resolvedTypeEqual,
-  resolvedTypeOf,
   resolvedTypeOfCol,
   rtName,
   valueToRExpr,
   widthBucketErr,
 } from "./executor.ts";
 import {
+  adjustIntervalTypmod,
   adjustTimestampTypmod,
   assignmentError,
   castArrayTypmod,
@@ -24,6 +24,7 @@ import {
   floatUnderflow,
   overflow,
   rexprConstToValue,
+  storeHost,
   truncateToChars,
   bpcharCastToLen,
   typeError,
@@ -34,7 +35,7 @@ import { EngineError, atPosition, engineError, positionedAt } from "./errors.ts"
 import { assignableTo, commonArrayType, commonType, exprLocation } from "./eval_ops.ts";
 import { foldConstants } from "./fold.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
-import { emptyRangeValue, parseRecordTokens } from "./value.ts";
+import { emptyRangeValue, parseRecordTokens, textValue } from "./value.ts";
 import { decodeByteaLiteral } from "./bytea.ts";
 
 // byteain lives in bytea.ts (the preloaded bytea type's input, layout-classes.md §13.7).
@@ -49,10 +50,18 @@ import {
   typeCanonicalName,
   typeHostEntry,
 } from "./types.ts";
-import { parseHost, parseTypeInputIn, rtInClass, rtIsBytea, rtIsTime } from "./host_type.ts";
+import {
+  parseHost,
+  parseTypeInputIn,
+  rtInClass,
+  rtIsBytea,
+  rtIsTime,
+  rtIsInterval,
+} from "./host_type.ts";
 import {
   setBoolInputHook,
   setDecimalIntervalHooks,
+  setIntervalTypmodHooks,
   setFloatInputHook,
   setIntInputHook,
   setJsonHooks,
@@ -69,8 +78,17 @@ import { checkTextEncoding, radixDigitValue } from "./lexer.ts";
 import { hasEquality } from "./layout.ts";
 import type { ColType, Column, CompositeField, CompositeType } from "./catalog.ts";
 import { hostColType } from "./catalog.ts";
-import { resolvedRangeElementScalar } from "./scope.ts";
-import { elementScalar, finalizeRange, parseRangeText, rangeForElement } from "./range.ts";
+import {
+  finalizeRange,
+  parseRangeText,
+  rangeElemCol,
+  rangeElemDesc,
+  rangeElemHint,
+  rangeElemOf,
+  rangeElemOfResolved,
+  rangeElemOfType,
+  rangeElemResolved,
+} from "./range.ts";
 import type { RangeDesc } from "./ranges_gen.ts";
 import type { Value } from "./value.ts";
 import { parseTimestamp } from "./timestamp.ts";
@@ -239,9 +257,9 @@ export function adaptStringLiteralToContainer(
     return { node: valueToRExpr(val), type: other };
   }
   if (other.kind === "range") {
-    const elem = resolvedRangeElementScalar(other.elem);
-    const desc = elem === undefined ? undefined : rangeForElement(elem);
-    if (desc === undefined) return null;
+    const elem = rangeElemOfResolved(other.elem);
+    if (elem === undefined) return null;
+    const desc = rangeElemDesc(elem);
     const iz = scope.catalog.inputZone();
     const out = atPosition(loc, () => coerceStringToRangeExpr(text, desc, iz));
     params.noteInputZone(iz);
@@ -283,8 +301,8 @@ export function containerParamType(scope: Scope, rt: ResolvedType): ColType | nu
       return elem === null ? null : { kind: "array", elem };
     }
     case "range": {
-      const es = resolvedRangeElementScalar(rt.elem);
-      return es === undefined ? null : { kind: "range", elem: { kind: "scalar", scalar: es } };
+      const es = rangeElemOfResolved(rt.elem);
+      return es === undefined ? null : { kind: "range", elem: rangeElemCol(es) };
     }
     case "composite":
       return rt.name === null
@@ -583,7 +601,7 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
     if (other.kind === "bpchar" || other.kind === "text" || other.kind === "null") return;
     if (
       other.kind !== "float" &&
-      other.kind !== "interval" &&
+      !rtIsInterval(other) &&
       other.kind !== "timestamp" &&
       other.kind !== "timestamptz" &&
       other.kind !== "date" &&
@@ -599,6 +617,9 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   const timeR = rtIsTime(rt);
   if (timeL !== timeR && lt.kind !== "null" && rt.kind !== "null") {
     const other = timeL ? rt : lt;
+    if (rtIsInterval(other)) {
+      throw typeError("cannot compare an interval value with a value of a different type");
+    }
     switch (other.kind) {
       case "float":
         throw typeError("cannot compare a float value with a value of a different type");
@@ -607,8 +628,6 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
         throw typeError("cannot compare a timestamp value with a value of a different type");
       case "date":
         throw typeError("cannot compare a date value with a value of a different type");
-      case "interval":
-        throw typeError("cannot compare an interval value with a value of a different type");
       default:
         throw typeError("cannot compare a time value with a value of a different type");
     }
@@ -644,11 +663,14 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   // (layout-classes.md §13.1): it compares only with its own type (an implicit cast reconciles two
   // host types before this check, host-types.md §5.2) or a bare NULL; anything else is jed's
   // cross-family 42804, naming the preloaded operand of a pair if there is one, else the left.
-  if (lt.kind === "host" || rt.kind === "host") {
-    if (lt.kind === "host" && rt.kind === "host" && lt.t.name === rt.t.name) return;
+  // interval reports its own family's message below (builtin-registration.md §3.6 item 5).
+  const hostL = lt.kind === "host" && !rtIsInterval(lt);
+  const hostR = rt.kind === "host" && !rtIsInterval(rt);
+  if (hostL || hostR) {
+    if (hostL && hostR && lt.t.name === rt.t.name) return;
     if (lt.kind === "null" || rt.kind === "null") return;
-    let h = lt.kind === "host" ? lt.t : null;
-    if (rt.kind === "host" && (h === null || (rt.t.preloaded() && !h.preloaded()))) h = rt.t;
+    let h = hostL ? lt.t : null;
+    if (hostR && (h === null || (rt.t.preloaded() && !h.preloaded()))) h = rt.t;
     const name = h!.name;
     throw typeError(`cannot compare a ${name} value with a non-${name} value`);
   }
@@ -668,8 +690,8 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
     throw typeError("cannot compare a date value with a value of a different type");
   }
   // interval compares only with itself (or NULL); interval vs any other family is a 42804.
-  const ivL = lt.kind === "interval";
-  const ivR = rt.kind === "interval";
+  const ivL = rtIsInterval(lt);
+  const ivR = rtIsInterval(rt);
   if (ivL !== ivR && lt.kind !== "null" && rt.kind !== "null") {
     throw typeError("cannot compare an interval value with a value of a different type");
   }
@@ -707,7 +729,6 @@ export function ctxOf(t: ResolvedType): ScalarType | null {
   if (t.kind === "decimal") return "decimal";
   if (t.kind === "timestamp") return "timestamp";
   if (t.kind === "timestamptz") return "timestamptz";
-  if (t.kind === "interval") return "interval";
   if (t.kind === "date") return "date";
   // A preloaded type offers its scalar member, so a sibling literal or ARRAY[…] adapts to it as to a
   // built-in type (host-types.md §2.2); a scalarless one (uuid, bytea, json, jsonb, jsonpath, time)
@@ -949,10 +970,9 @@ export function resolveContainerAssignTy(
     const text = e.literal.text;
     const iz = scope.catalog.inputZone();
     if (colType.kind === "range") {
-      if (colType.elem.kind !== "scalar")
-        throw new Error("a range element is always a scalar (ranges.md §2)");
-      const desc = rangeForElement(colType.elem.scalar);
-      if (desc === undefined) throw new Error("a range column's element always has a range type");
+      const elem = rangeElemOfType(colType.elem);
+      if (elem === undefined) throw new Error("a range column's element always has a range type");
+      const desc = rangeElemDesc(elem);
       const node = atPosition(e.loc, () => coerceStringToRangeExpr(text, desc, iz)).node;
       params.noteInputZone(iz);
       return node;
@@ -1083,7 +1103,7 @@ export function coerceStringToRangeExpr(
   iz: InputZone,
 ): { node: RExpr; type: ResolvedType } {
   const val = coerceStringToRange(text, desc, iz);
-  const elemRt = resolvedTypeOf(elementScalar(desc));
+  const elemRt = rangeElemResolved(rangeElemOf(desc));
   return {
     node: { kind: "constRange", value: val },
     type: { kind: "range", elem: elemRt },
@@ -1093,10 +1113,15 @@ export function coerceStringToRangeExpr(
 export function coerceStringToRange(text: string, desc: RangeDesc, iz: InputZone): Value {
   const parsed = parseRangeText(text);
   if (parsed.empty) return emptyRangeValue();
-  const elem = elementScalar(desc);
+  const elem = rangeElemOf(desc);
+  const col = rangeElemCol(elem);
+  // A bound text is read as an element value: by its scalar's input, or its entry's.
   const coerceBound = (b: string | null): Value | null => {
     if (b === null) return null;
-    const { node } = coerceStringLiteral(b, elem, null, null, null, iz);
+    if (col.kind === "scalar" && col.host !== undefined) {
+      return storeHost(textValue(b), col.host, false, "range bound", iz);
+    }
+    const { node } = coerceStringLiteral(b, rangeElemHint(elem)!, null, null, null, iz);
     return rexprConstToValue(node);
   };
   const lower = coerceBound(parsed.lower);
@@ -1138,11 +1163,6 @@ export function coerceStringLiteral(
       return {
         node: { kind: "constDate", value: parseDate(s) },
         type: { kind: "date" },
-      };
-    case "interval":
-      return {
-        node: { kind: "constInterval", value: parseIntervalTypmod(s, temporal) },
-        type: { kind: "interval" },
       };
     case "text":
       // text 'x' is identity — the string IS the value. A varchar(n) 'x' typed literal /
@@ -1246,9 +1266,9 @@ export function coerceStringToComposite(
     } else if (f.type.kind === "range") {
       // A range-typed field: the token is a range text literal, coerced through range_in — the same
       // path a bare `'[1,5)'::i32range` cast uses.
-      if (f.type.elem.kind !== "scalar") throw new Error("a range element is always a scalar");
-      const desc = rangeForElement(f.type.elem.scalar);
-      if (desc === undefined) throw new Error("a range field's element always has a range type");
+      const elem = rangeElemOfType(f.type.elem);
+      if (elem === undefined) throw new Error("a range field's element always has a range type");
+      const desc = rangeElemDesc(elem);
       const { node, type } = coerceStringToRangeExpr(tok, desc, iz);
       nodes.push(node);
       fieldTypes.push({ name: f.name, type });
@@ -1262,11 +1282,18 @@ export function coerceStringToComposite(
       nodes.push({ kind: "constEnum", value: et.parse(tok) });
       fieldTypes.push({ name: f.name, type: { kind: "enum", t: et } });
     } else if (f.type.kind === "host") {
-      // A host-typed field reads its token by the type's input (host-types.md §3).
+      // A host-typed field reads its token by the type's input (host-types.md §3); a built-in's
+      // under the field's typmod (an interval's qualifier, interval.md §6.1).
       const he = typeHostEntry(f.type);
       nodes.push(
         he.inline
-          ? valueToRExpr(parseTypeInputIn(he, tok, iz.prop))
+          ? valueToRExpr(
+              he.readUnderTypmod(
+                tok,
+                { decimal: f.decimal, varcharLen: f.varcharLen, temporal: f.temporal },
+                iz.prop,
+              ),
+            )
           : { kind: "constHost", value: parseHost(he, tok) },
       );
       fieldTypes.push({ name: f.name, type: { kind: "host", t: he } });
@@ -1569,6 +1596,10 @@ setDecimalIntervalHooks(
   renderInterval,
 );
 
+// A declared interval qualifier and precision cut a value (adjustIntervalTypmod) and read a string
+// under the qualifier (parseIntervalTypmod; interval.md §6.1, builtin-registration.md §3.6 item 5).
+setIntervalTypmodHooks(adjustIntervalTypmod, parseIntervalTypmod);
+
 // The preloaded json types' input and output (layout-classes.md §13.7 7j): json_in is validateJson
 // (the text kept verbatim), jsonb_in and jsonb_out are jsonbIn and jsonbOut, and jsonpath_in is the
 // compiler and its canonical render under the ASCII casing table; jsonpath's session input compiles
@@ -1640,7 +1671,6 @@ export function requireBool(t: ResolvedType, msg: string): void {
     t.kind === "decimal" ||
     t.kind === "timestamp" ||
     t.kind === "timestamptz" ||
-    t.kind === "interval" ||
     t.kind === "date" ||
     t.kind === "range" ||
     t.kind === "host"

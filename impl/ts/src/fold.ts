@@ -343,7 +343,7 @@ function foldOperandsConstant(e: RExpr): boolean {
         foldConstant(e.operand) &&
         !(
           (e.operand.kind === "constText" || e.operand.kind === "constBpchar") &&
-          (e.target === "date" || e.target === "timestamp" || e.target === "interval")
+          (e.target === "date" || e.target === "timestamp" || e.target === "intervalcarrier")
         )
       );
     case "neg":

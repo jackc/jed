@@ -468,7 +468,7 @@ test("isFixedWidth partitions the widthBytes domain", () => {
     "f32",
     "f64",
     "date",
-    "interval",
+    "intervalcarrier",
   ] as const) {
     assert.equal(isFixedWidth(t), true, `${t} is fixed-width`);
   }

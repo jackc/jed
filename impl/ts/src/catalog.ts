@@ -648,10 +648,9 @@ export type ColType =
   // carried inline, recursively; v1 element types are scalars.
   | { kind: "array"; elem: ColType }
   // A range's resolved element type (spec/design/ranges.md §3). Structural like array — the element
-  // is carried inline, but is always one of the six scalar subtypes (i32/i64/decimal/timestamp/
-  // timestamptz/date), never composite/array/nested-range. The codec reads the element scalar for
-  // the bound bodies; the descriptor (discreteness) is re-derived from the element via
-  // rangeForElement.
+  // is carried inline, but is always one of the six range element types (i32/i64/decimal/timestamp/
+  // timestamptz/date), never composite/array/nested-range. The codec reads the element's column type
+  // for the bound bodies; the descriptor (discreteness) is the element's range's (rangeElemOfCol).
   | { kind: "range"; elem: ColType }
   // An enum type's resolved label table (spec/design/enum.md §3): the codec maps a stored sort key to
   // its shared label entry through it. Rebuilt for every table that uses the type when

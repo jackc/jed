@@ -1600,8 +1600,6 @@ export function valueMatchesResult(v: Value, sig: HostSig): boolean {
       return ty === "timestamptz";
     case "date":
       return ty === "date";
-    case "interval":
-      return ty === "interval";
     default:
       // composite / array / range / unfetched: a host scalar function declares a scalar result.
       return false;

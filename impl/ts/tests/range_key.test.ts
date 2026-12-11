@@ -6,7 +6,7 @@
 
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { encodeRangeKey } from "../src/range.ts";
+import { encodeRangeKey, type RangeElem, rangeElemNamed } from "../src/range.ts";
 import { Decimal } from "../src/decimal.ts";
 import { decimalValue, emptyRangeValue, intValue, rangeValue, type Value } from "../src/value.ts";
 
@@ -28,8 +28,15 @@ function i32r(lo: number | null, hi: number | null): RangeValue {
   ) as RangeValue;
 }
 
+// testRangeElem is the range element named name (i32 → i32range's).
+function testRangeElem(name: string): RangeElem {
+  const elem = rangeElemNamed(name);
+  if (elem === undefined) throw new Error("no range over " + name);
+  return elem;
+}
+
 function encI32(v: RangeValue): Uint8Array {
-  return encodeRangeKey("i32", v);
+  return encodeRangeKey(testRangeElem("i32"), v);
 }
 
 test("encodeRangeKey i32range byte-exact", () => {
@@ -63,7 +70,7 @@ test("encodeRangeKey inclusivity tie-break + decimal scale-independence", () => 
     decimalValue(Decimal.fromDigitsScale(false, digits, scale));
   const numr = (loInc: boolean, hiInc: boolean): RangeValue =>
     rangeValue(dec("1", 0), dec("2", 0), loInc, hiInc) as RangeValue;
-  const encN = (v: RangeValue) => hex(encodeRangeKey("decimal", v));
+  const encN = (v: RangeValue) => hex(encodeRangeKey(testRangeElem("decimal"), v));
   // [1,2) < (1,2)  (inclusive lower before exclusive lower)
   assert.ok(encN(numr(true, false)) < encN(numr(false, false)));
   // (1,2) < (1,2]  (exclusive upper before inclusive upper)

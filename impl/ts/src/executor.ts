@@ -609,6 +609,8 @@ import {
   JSONPATH_RT,
   TIME_HOST,
   TIME_RT,
+  INTERVAL_RT,
+  rtIsInterval,
   rtIsJsonPath,
   rtIsJson,
   rtIsJsonb,
@@ -1004,7 +1006,19 @@ import {
   prettySize as jsonPrettySize,
   writeJsonString,
 } from "./json.ts";
-import { elementScalar, encodeRangeKey, rangeByName, rangeOverlaps } from "./range.ts";
+import {
+  encodeRangeKey,
+  rangeByName,
+  type RangeElem,
+  rangeElemHint,
+  rangeElemCol,
+  rangeElemOf,
+  rangeElemOfCol,
+  rangeElemOfType,
+  rangeElemResolved,
+  rangeElemType,
+  rangeOverlaps,
+} from "./range.ts";
 import {
   GIST_SCALAR_OPCLASS,
   type GistLeafInput,
@@ -1203,7 +1217,6 @@ import {
   renderBoundSrc,
   renderBoundTerms,
   renderRExpr,
-  resolvedRangeElementScalar,
   resolvedTypeOf,
   resolvedTypeOfCol,
   rtCollatable,
@@ -1947,7 +1960,7 @@ function selectivityNamed(name: string): OperatorSelectivity | null {
 // unary minus over the numeric families and interval, the only built-in prefix operator.
 function builtinPrefixAcceptsRT(symbol: string, t: ResolvedType): boolean {
   if (symbol !== "-") return false;
-  return t.kind === "int" || t.kind === "decimal" || t.kind === "float" || t.kind === "interval";
+  return t.kind === "int" || t.kind === "decimal" || t.kind === "float" || rtIsInterval(t);
 }
 
 // overloadableSymbol reports a symbol a definition may bind: a generic operator, or a ranked symbol
@@ -8746,7 +8759,7 @@ export class Engine {
           );
         }
         const rdesc = rangeByName(def.typeName)!;
-        colType = rangeT(scalarT(elementScalar(rdesc)));
+        colType = rangeT(rangeElemType(rangeElemOf(rdesc)));
         decimal = null;
       } else if (builtinTypeNamed(def.typeName) !== undefined) {
         const [bt, d, vl, tm] = resolveBuiltinDecl(def.typeName, def.typeMod);
@@ -12969,7 +12982,7 @@ export class Engine {
           "feature_not_supported",
           "a type modifier on a range type is not supported",
         );
-      type = rangeT(scalarT(elementScalar(rangeByName(def.typeName)!)));
+      type = rangeT(rangeElemType(rangeElemOf(rangeByName(def.typeName)!)));
     } else if (builtinTypeNamed(def.typeName) !== undefined) {
       const [bt, d, vl, tm] = resolveBuiltinDecl(def.typeName, def.typeMod);
       type = bt;
@@ -14165,7 +14178,7 @@ export class Engine {
             "a type modifier on a range type is not supported",
           );
         }
-        fty = rangeT(scalarT(elementScalar(rangeByName(f.typeName)!)));
+        fty = rangeT(rangeElemType(rangeElemOf(rangeByName(f.typeName)!)));
       } else if (this.readSnap().userType(f.typeName) !== null) {
         // A composite or enum field (composite.md §3, enum.md §1); a host field's typmod is its
         // typmod_in's (host-types.md §2.5).
@@ -16065,7 +16078,7 @@ export class Engine {
       if (typeMod !== null) {
         throw engineError("feature_not_supported", "a type modifier on a range type is not supported");
       }
-      return { type: rangeT(scalarT(elementScalar(rd))), ...none };
+      return { type: rangeT(rangeElemType(rangeElemOf(rd))), ...none };
     }
     if (builtinTypeNamed(name) !== undefined) {
       const [bt, d, vl, tm] = resolveBuiltinDecl(name, typeMod);
@@ -29582,7 +29595,7 @@ export class Engine {
         return bt;
       }
       const rdesc = rangeByName(n);
-      if (rdesc !== undefined) return { kind: "range", elem: scalarT(elementScalar(rdesc)) };
+      if (rdesc !== undefined) return { kind: "range", elem: rangeElemType(rangeElemOf(rdesc)) };
       // A domain in a column-definition list is a follow-on (spec/design/domain.md §4).
       if (this.readSnap().domain(n) !== undefined) {
         throw engineError(
@@ -32883,8 +32896,9 @@ export class Engine {
         // result is of an integer layout class (so the bigint bucket is again a bijection), and it is
         // safe to discard, since a run that evaluates it is always an attempt (cost.md §6.1).
         if (ord !== store.columnTypes().length) return false;
-        const st = resolvedRangeElementScalar(plan.groupExprTypes[0]!);
-        if (st === undefined || !classInteger(st) || !discardSafe(plan.groupExprs[0]!)) return false;
+        if (!integerLaneResult(plan.groupExprTypes[0]!) || !discardSafe(plan.groupExprs[0]!)) {
+          return false;
+        }
       } else if (!store.columnIsIntClass(ord)) {
         return false;
       }
@@ -37874,7 +37888,6 @@ function statisticsKeyValue(value: Value, ty: Type): Value | null {
     (ty.scalar === "timestamp" && value.kind === "timestamp") ||
     (ty.scalar === "timestamptz" && value.kind === "timestamptz") ||
     (ty.scalar === "date" && value.kind === "date") ||
-    (ty.scalar === "interval" && value.kind === "interval") ||
     (ty.scalar === "f32" && value.kind === "f32") ||
     (ty.scalar === "f64" && value.kind === "f64");
   return compatible ? value : null;
@@ -42374,8 +42387,6 @@ export function resolvedToKeyType(rt: ResolvedType): Type | null {
       return scalarT("timestamp");
     case "timestamptz":
       return scalarT("timestamptz");
-    case "interval":
-      return scalarT("interval");
     case "date":
       return scalarT("date");
     case "array": {
@@ -42583,7 +42594,7 @@ export function gistOpclassFor(colType: Type): GistOpclass {
     return { scalar: false, host: typeHostEntry(colType).gist ?? MISSING_HOST_GIST };
   }
   if (colType.kind === "range") {
-    return gistRangeOpclass({ kind: "scalar", scalar: typeScalar(colType.elem) });
+    return gistRangeOpclass(rangeElemCol(rangeElemOfType(colType.elem)!));
   }
   return GIST_SCALAR_OPCLASS;
 }
@@ -42633,7 +42644,7 @@ export function* gistEntriesSteps(
       continue;
     }
     if (colType.kind === "range" && v.kind === "range") {
-      inputs.push({ range: { kind: "scalar", scalar: typeScalar(colType.elem) }, value: v });
+      inputs.push({ range: rangeElemCol(rangeElemOfType(colType.elem)!), value: v });
     } else if (colType.kind === "range") {
       return []; // unreachable: a range column holds a range or NULL (handled above)
     } else {
@@ -43071,8 +43082,6 @@ function ginValueFits(ct: ColType, v: Value): boolean {
           return s === "timestamptz";
         case "date":
           return s === "date";
-        case "interval":
-          return s === "interval";
         case "f32":
           return s === "f32";
         case "f64":
@@ -44301,7 +44310,11 @@ export function encodeTypedKey(ty: Type, value: Value, coll: Collation | null): 
   if (value.kind === "range") {
     if (ty.kind !== "range")
       throw engineError("data_corrupted", "a key value does not match its column type");
-    return encodeRangeKey(typeScalar(ty.elem), value);
+    const elem = rangeElemOfType(ty.elem);
+    if (elem === undefined) {
+      throw engineError("data_corrupted", "a key value does not match its column type");
+    }
+    return encodeRangeKey(elem, value);
   }
   if (value.kind === "array") {
     if (ty.kind !== "array")
@@ -44363,7 +44376,11 @@ export function encodeColTypeKey(ct: ColType, value: Value, coll: Collation | nu
   if (ct.kind === "range") {
     if (value.kind !== "range")
       throw engineError("data_corrupted", "a key value does not match its column type");
-    return encodeRangeKey(colTypeScalar(ct.elem), value);
+    const elem = rangeElemOfCol(ct.elem);
+    if (elem === undefined) {
+      throw engineError("data_corrupted", "a key value does not match its column type");
+    }
+    return encodeRangeKey(elem, value);
   }
   if (ct.kind === "array") {
     if (value.kind !== "array")
@@ -47960,7 +47977,6 @@ export type ResolvedType =
   | { kind: "timestamp" } // zoneless instant; does not compare/cast to timestamptz
   | { kind: "timestamptz" } // UTC instant; does not compare/cast to timestamp
   | { kind: "date" } // calendar date (i32 days); strict island, no compare/cast to timestamp
-  | { kind: "interval" } // a span; compares only with itself, by the canonical span
   // A composite (row) type (spec/design/composite.md §5). `name` is non-null for a named catalog
   // type — rendered in the `# types:` output and the basis for cross-comparability — or null for an
   // anonymous ROW(...) result. `fields` are the resolved (name, type) pairs in declaration order
@@ -47981,8 +47997,9 @@ export type ResolvedType =
   // catalog. Comparable only with the same enum type (42883 otherwise, §6).
   | { kind: "enum"; t: EnumType }
   // A host type (spec/design/host-types.md), carrying its registered (or placeholder) entry.
-  // Comparable only with the same host type, by canonical body (§3). uuid, bytea, json, jsonb and
-  // jsonpath are the preloaded types UUID_HOST, BYTEA_HOST, JSON_HOST, JSONB_HOST and JSONPATH_HOST
+  // Comparable only with the same host type, by canonical body (§3). uuid, bytea, json, jsonb,
+  // jsonpath, time and interval (INTERVAL_RT, a span comparing only with itself by the canonical span)
+  // are among the preloaded types UUID_HOST, BYTEA_HOST, JSON_HOST, JSONB_HOST and JSONPATH_HOST
   // with no scalar member (host-types.md §2.2, builtin-registration.md §3.6 item 5; UUID_RT,
   // BYTEA_RT, JSON_RT, JSONB_RT, JSONPATH_RT); json and jsonpath are not comparable, and jsonb
   // compares only with itself by PG's total order (json.md §5).
@@ -48471,13 +48488,13 @@ export type RExpr =
   // optional bounds-flags TEXT. Non-strict (null = "none"): a NULL bound is an infinite bound,
   // handled in the kernel. The kernel coerces each bound to `elem` (assignment-style), reads the
   // bounds flags, and finalizes (canonicalize / order-check / empty-normalize).
-  | { kind: "rangeCtor"; elem: ScalarType; args: RExpr[] }
+  | { kind: "rangeCtor"; elem: RangeElem; args: RExpr[] }
   // A range BOOLEAN operator (spec/design/range-functions.md §3 — `@> <@ && << >> &< &> -|-`).
   // `args` are the two operands. STRICT: a NULL operand → NULL (handled in the eval arm). `elem` is
-  // the range's element scalar — used only by the "containsElem"/"elemContainedBy" element overloads
+  // the range's element — used only by the "containsElem"/"elemContainedBy" element overloads
   // to coerce the bare-element operand to the range's element type at eval; unused (but carried) for
   // the range-against-range operators.
-  | { kind: "rangeOp"; op: RangeOpName; args: RExpr[]; elem: ScalarType }
+  | { kind: "rangeOp"; op: RangeOpName; args: RExpr[]; elem: RangeElem }
   // A range SET operator (spec/design/range-functions.md §4 — `+` union, `-` difference, `*`
   // intersection, and range_merge). `args` are the two range operands. STRICT: a NULL operand → NULL
   // (handled in the eval arm). Unlike "rangeOp" it carries no element scalar — the kernels work off
@@ -49773,8 +49790,9 @@ function coerceJsonMemberVerbatim(
   if (typeIsJsonb(colTy)) return jsonbValue(jsonbIn(sub));
   // A scalarless built-in (uuid, bytea, jsonpath) reads the text by its input, a jsonpath's under the
   // session (builtin-registration.md §3.6 item 5).
+  // Read under the column's typmod (an interval's qualifier, interval.md §6.1).
   const h = scalarlessEntry(colTy);
-  if (h !== null) return parseTypeInputIn(h, text, env.environment.property());
+  if (h !== null) return h.readUnderTypmod(text, tm, env.environment.property());
   const st = typeScalar(colTy);
   const { node: rexpr } = coerceStringLiteral(
     text,
@@ -49812,8 +49830,9 @@ export function coerceJsonMember(
   if (text === null) return nullValue();
   // A scalarless built-in (uuid, bytea, jsonpath) reads the text by its input, a jsonpath's under the
   // session (builtin-registration.md §3.6 item 5).
+  // Read under the column's typmod (an interval's qualifier, interval.md §6.1).
   const h = scalarlessEntry(colTy);
-  if (h !== null) return parseTypeInputIn(h, text, env.environment.property());
+  if (h !== null) return h.readUnderTypmod(text, tm, env.environment.property());
   const { node: rexpr } = coerceStringLiteral(
     text,
     st,
@@ -54824,7 +54843,6 @@ export function hypoArgCompatible(arg: ResolvedType, key: ResolvedType): boolean
     (arg.kind === "timestamp" && key.kind === "timestamp") ||
     (arg.kind === "timestamptz" && key.kind === "timestamptz") ||
     (arg.kind === "date" && key.kind === "date") ||
-    (arg.kind === "interval" && key.kind === "interval") ||
     (arg.kind === "host" && key.kind === "host" && arg.t.name === key.t.name)
   );
 }
@@ -55655,8 +55673,6 @@ export function argFamily(t: ResolvedType): string | null {
       return "timestamptz";
     case "date":
       return "date";
-    case "interval":
-      return "interval";
     case "composite":
       // No catalog function takes a composite this slice; it matches no concrete family (only the
       // wildcard "any" slot, via familyMatches) — spec/design/composite.md.
@@ -55738,7 +55754,6 @@ export function familyParamScalar(family: string): ScalarType | null {
     case "date":
     case "timestamp":
     case "timestamptz":
-    case "interval":
       return family;
     default:
       return null;
@@ -56344,10 +56359,12 @@ export function resolveMakeInterval(
     if (!ok) throw noFuncOverload("make_interval");
     rargs.push(r.node);
   }
+  // interval has no scalar member: the node computes at its class's carrier, its type the entry
+  // (builtin-registration.md §3.6 item 5).
   return scalarFuncNode(
     "make_interval",
     rargs,
-    "interval",
+    "intervalcarrier",
     undefined,
     desc.volatility === "immutable",
   );
@@ -57562,8 +57579,6 @@ export function resolvedToScalar(t: ResolvedType): ScalarType | null {
       return "timestamptz";
     case "date":
       return "date";
-    case "interval":
-      return "interval";
     default:
       return null; // composite / array / range / json / jsonb / jsonpath / null
   }
@@ -57787,8 +57802,6 @@ export function elemScalarHint(t: ResolvedType): ScalarType | null {
       return "timestamptz";
     case "date":
       return "date";
-    case "interval":
-      return "interval";
     default:
       return null;
   }
@@ -57889,7 +57902,7 @@ export function resolveDateTrunc(
   const value = resolve(scope, e.args[1], null, ag, params);
   if (unit.type.kind !== "text" && unit.type.kind !== "null") throw noFuncOverload("date_trunc");
   const vk = value.type.kind;
-  if (vk !== "timestamp" && vk !== "timestamptz" && vk !== "interval") {
+  if (vk !== "timestamp" && vk !== "timestamptz" && !rtIsInterval(value.type)) {
     throw noFuncOverload("date_trunc");
   }
   let zone: RExpr | null = null;
@@ -57929,22 +57942,21 @@ export function isRangeCtorName(name: string): boolean {
 // decimal element; a decimal to a decimal element; an already-temporal value to its own element;
 // and a string literal/text to a temporal element (parsed at eval). Anything else is no overload
 // (42883).
-export function rangeBoundAssignable(t: ResolvedType, elem: ScalarType): boolean {
+export function rangeBoundAssignable(t: ResolvedType, elem: RangeElem): boolean {
+  const e = rangeElemResolved(elem);
   switch (t.kind) {
     case "null":
       return true;
     case "int":
-      return isInteger(elem) || isDecimal(elem);
+      return e.kind === "int" || e.kind === "decimal";
     case "decimal":
-      return isDecimal(elem);
+      return e.kind === "decimal";
     case "timestamp":
-      return isTimestamp(elem);
     case "timestamptz":
-      return isTimestamptz(elem);
     case "date":
-      return isDate(elem);
+      return e.kind === t.kind;
     case "text":
-      return isTimestamp(elem) || isTimestamptz(elem) || isDate(elem);
+      return e.kind === "timestamp" || e.kind === "timestamptz" || e.kind === "date";
     default:
       return false;
   }
@@ -57967,7 +57979,8 @@ export function resolveRangeCtor(
   const name = e.name;
   const desc = rangeByName(name);
   if (desc === undefined) throw new Error("isRangeCtorName gated the call");
-  const elem = elementScalar(desc);
+  const elem = rangeElemOf(desc);
+  const hint = rangeElemHint(elem);
   // Only the 2-arg (lo, hi) and 3-arg (lo, hi, bounds) overloads exist.
   if (e.args.length !== 2 && e.args.length !== 3) throw noFuncOverload(name);
   const rargs: RExpr[] = [];
@@ -57976,7 +57989,7 @@ export function resolveRangeCtor(
     if (i < 2) {
       // A bound: offer the element scalar as the literal-adaptation hint, then check the resolved
       // type is assignable to the element (else no overload).
-      const r = resolveArg(scope, a, elem, ag, params);
+      const r = resolveArg(scope, a, hint, ag, params);
       if (!rangeBoundAssignable(r.type, elem)) throw noFuncOverload(name);
       rargs.push(r.node);
     } else {
@@ -57989,8 +58002,24 @@ export function resolveRangeCtor(
   }
   return {
     node: { kind: "rangeCtor", elem, args: rargs },
-    type: { kind: "range", elem: resolvedTypeOf(elem) },
+    type: { kind: "range", elem: rangeElemResolved(elem) },
   };
+}
+
+// integerLaneResult reports whether an expression key's result is of an integer layout class with a
+// scalar member (an integer, date, timestamp or timestamptz), whose bigint bucket the integer GROUP
+// BY lane keys by.
+function integerLaneResult(t: ResolvedType): boolean {
+  switch (t.kind) {
+    case "int":
+      return classInteger(t.ty);
+    case "date":
+    case "timestamp":
+    case "timestamptz":
+      return true;
+    default:
+      return false;
+  }
 }
 
 // groupingErrorColumn is the 42803 for a non-aggregated column with no GROUP BY.
@@ -59053,13 +59082,9 @@ function recordFieldFits(field: Type, decl: Type): boolean {
     );
   }
   if (field.kind === "range" || decl.kind === "range") {
-    return (
-      field.kind === "range" &&
-      decl.kind === "range" &&
-      field.elem.kind === "scalar" &&
-      decl.elem.kind === "scalar" &&
-      field.elem.scalar === decl.elem.scalar
-    );
+    if (field.kind !== "range" || decl.kind !== "range") return false;
+    const fe = rangeElemOfType(field.elem);
+    return fe !== undefined && fe === rangeElemOfType(decl.elem);
   }
   if (field.kind === "composite" || decl.kind === "composite") {
     return field.kind === "composite" && decl.kind === "composite" && field.name === decl.name;

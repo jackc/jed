@@ -14,7 +14,7 @@
 import { engineError } from "./errors.ts";
 import { INTERVAL_QUALIFIERS } from "./datetime_units_gen.ts";
 import { ENGINE_CODEC_ROWS, type EngineCodecRow } from "./kernels_gen.ts";
-import type { ScalarType } from "./types.ts";
+import type { ScalarType, TemporalTypmod } from "./types.ts";
 import { parseUuid, renderUuid } from "./uuid.ts";
 import { decodeByteaLiteral, renderByteaHex } from "./bytea.ts";
 import { parseDate, renderDate } from "./date.ts";
@@ -115,6 +115,21 @@ let declPrecisionHook: ((tm: TypeMod) => TypmodParts) | null = null;
 
 export function setDeclPrecisionHook(f: (tm: TypeMod) => TypmodParts): void {
   declPrecisionHook = f;
+}
+
+// intervalTypmodHook is a qualified interval's cut to its qualifier and precision (adjustIntervalTypmod,
+// interval.md §6.1), and intervalTypmodInputHook interval_in under a declared qualifier
+// (parseIntervalTypmod: a bare field reads as the qualifier's last field); set by kernels.ts, which
+// imports their owners.
+let intervalTypmodHook: ((iv: Interval, tm: TemporalTypmod | null) => Interval) | null = null;
+let intervalTypmodInputHook: ((text: string, tm: TemporalTypmod | null) => Interval) | null = null;
+
+export function setIntervalTypmodHooks(
+  adjust: (iv: Interval, tm: TemporalTypmod | null) => Interval,
+  input: (text: string, tm: TemporalTypmod | null) => Interval,
+): void {
+  intervalTypmodHook = adjust;
+  intervalTypmodInputHook = input;
 }
 
 // SessionInput is a codec's session input (EngineCodec.sessionInput): its input as a cast or a
@@ -254,7 +269,14 @@ function decimalWidthOfTypmod(tm: Typmod): 0 | 2 | 4 | 8 | 16 {
 // ---- the codecs -------------------------------------------------------------------------------
 
 // InlineValueKind is the value kind of an inline-only codec's values (EngineCodec.valueKind).
-export type InlineValueKind = "text" | "bpchar" | "json" | "jsonb" | "jsonpath" | "time";
+export type InlineValueKind =
+  | "text"
+  | "bpchar"
+  | "json"
+  | "jsonb"
+  | "jsonpath"
+  | "time"
+  | "interval";
 
 // EngineCodec is a codec's bound code: the input and output of every value form it serves.
 export interface EngineCodec {
@@ -302,6 +324,10 @@ export interface EngineCodec {
   // read theirs elsewhere.
   inlineTypmod: ((v: Value, tm: TypmodParts) => Value) | null;
   declTypmod: ((tm: TypeMod) => TypmodParts) | null;
+  // typmodInput reads text under a declared typmod, where that is not reading it and then applying
+  // the typmod: an interval literal or stored string is read under its qualifier (`'5'` is 5 hours
+  // under HOUR, interval.md §6.1). null for a codec whose typmod applies after the input.
+  typmodInput: ((text: string, tm: TypmodParts) => Value) | null;
   // widthOfTypmod is the codec's rule from a typmod to a table column's slot width (decimal's,
   // layout-classes.md §14 item 11); null for every other codec.
   widthOfTypmod: WidthOfTypmod | null;
@@ -366,6 +392,7 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
     storedValid: null,
     inlineTypmod: null,
     declTypmod: null,
+    typmodInput: null,
     widthOfTypmod: null,
     typmod: null,
   };
@@ -383,6 +410,9 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
       break;
     case "interval":
       c.typmod = INTERVAL_TYPMOD;
+      // The interval rule's declared typmod is the precision rule's (its qualifier and precision,
+      // interval.md §6.1).
+      c.declTypmod = (tm: TypeMod): TypmodParts => declPrecisionHook!(tm);
       break;
   }
   switch (row.name) {
@@ -460,7 +490,19 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
         input: (text: string): Interval => intervalInputHook!(text),
         output: (v: Interval): string => intervalOutputHook!(v),
       };
+      // A built-in interval's values keep their inline kind ({kind: "interval"}), stored in the
+      // interval class; a declared qualifier or precision cuts a value (inlineTypmod) and reads a
+      // string under the qualifier (typmodInput, interval.md §6.1).
+      c.valueKind = "interval";
       c.selectLiteral = true;
+      c.inlineTypmod = (v: Value, tm: TypmodParts): Value => {
+        if (v.kind !== "interval" || tm.temporal === null) return v;
+        return { kind: "interval", iv: intervalTypmodHook!(v.iv, tm.temporal) };
+      };
+      c.typmodInput = (text: string, tm: TypmodParts): Value => ({
+        kind: "interval",
+        iv: intervalTypmodInputHook!(text, tm.temporal),
+      });
       break;
     case "float32_io":
       bindFloatCodec(c, "f32");

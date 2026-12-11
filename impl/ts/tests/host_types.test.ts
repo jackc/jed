@@ -2632,7 +2632,6 @@ test("the string types are preloaded types", () => {
 test("decimal and interval are preloaded types", () => {
   for (const [e, st, _code, category, preferred, aliases] of [
     [DECIMAL_HOST, "decimal", 6, "N", false, ["numeric", "dec"]],
-    [INTERVAL_HOST, "interval", 11, "T", true, []],
   ] as const) {
     assert.ok(
       e.preloaded() && e.inline && e.scalar === st && e.cls === st && e.name === st,
@@ -2664,7 +2663,7 @@ test("decimal and interval are preloaded types", () => {
       !typeIsInteger(dt) &&
         !typeIsFloat(dt) &&
         typeIsDecimal(dt) === (st === "decimal") &&
-        typeIsInterval(dt) === (st === "interval"),
+        !typeIsInterval(dt),
       `${st}: scalar predicates`,
     );
     assert.equal(typeCanonicalName(dt), st);
@@ -2675,6 +2674,36 @@ test("decimal and interval are preloaded types", () => {
     const at = arrayT(dt);
     assert.ok(at.kind === "array" && at.elem === dt && !typeIsHostOnly(at), `${st}: array type`);
   }
+  // interval has no scalar member (builtin-registration.md §3.6 item 5): its entry alone, its value
+  // its codec's inline kind, its stored form its class's carrier; the class is closed to hosts.
+  assert.ok(
+    INTERVAL_HOST.preloaded() &&
+      INTERVAL_HOST.inline &&
+      INTERVAL_HOST.scalar === null &&
+      INTERVAL_HOST.cls === "interval" &&
+      INTERVAL_HOST.valueKind === "interval" &&
+      INTERVAL_HOST.carrier === "intervalcarrier" &&
+      preloadedNamed("interval") === INTERVAL_HOST &&
+      preloadedOfScalar("intervalcarrier") === null &&
+      scalarTypeFromName("interval") === undefined &&
+      INTERVAL_HOST.category === "T" &&
+      INTERVAL_HOST.preferred &&
+      !LAYOUT_CLASSES.find((c) => c.name === "interval")!.host &&
+      !HOST_CLASS_CODE_OK.has(INTERVAL_HOST.classCode),
+    "interval entry",
+  );
+  const ivt = hostT(INTERVAL_HOST);
+  assert.ok(
+    ivt.kind === "host" && ivt.entry === INTERVAL_HOST && typeIsInterval(ivt),
+    "interval: Type",
+  );
+  assert.equal(typeScalar(ivt), "intervalcarrier", "interval: carrier");
+  assert.equal(typeKeyScalar(ivt), "intervalcarrier", "interval: key scalar");
+  const ivct = hostColType(INTERVAL_HOST);
+  assert.ok(
+    ivct.kind === "scalar" && ivct.scalar === "intervalcarrier" && ivct.host === INTERVAL_HOST,
+    "interval: column type",
+  );
   // decimal's input is numeric_in (decimal.md §6, 22P02 and the value caps' 22003), its output the
   // value at its display scale; the value is the inline decimal.
   for (const [text, want] of [
@@ -2766,8 +2795,8 @@ test("decimal and interval are preloaded types", () => {
   }
   // decimal is never interval, nor either an integer or a float.
   assert.ok(
-    scalarT("decimal") !== scalarT("interval") &&
-      sigType([], "decimal") !== sigType([], "interval") &&
+    scalarT("decimal") !== hostT(INTERVAL_HOST) &&
+      sigType([], "decimal") !== INTERVAL_HOST &&
       DECIMAL_HOST !== INTERVAL_HOST &&
       DECIMAL_HOST.cls !== I64_HOST.cls &&
       INTERVAL_HOST.cls !== I64_HOST.cls,
@@ -2799,7 +2828,7 @@ test("decimal and interval are preloaded types", () => {
       `registerType(${name})`,
     );
     assert.ok(builtinTypeName(name), `${name} is a built-in name`);
-    assert.notEqual(scalarTypeFromName(name), undefined, `${name} names a scalar`);
+    assert.notEqual(builtinTypeNamed(name), undefined, `${name} names a built-in type`);
   }
   b.registerType({
     name: "n64",
@@ -2942,12 +2971,16 @@ test("decimal and interval are preloaded types", () => {
       [3, "decimal"],
       [4, "decimal"],
       [5, "decimal"],
-      [6, "interval"],
-      [7, "interval"],
     ] as const) {
       const ty = cols[i]!.type;
       assert.equal(ty, scalarT(want), `${cols[i]!.name}: type`);
       assert.ok(ty.kind === "scalar" && ty.entry === preloadedOfScalar(want), cols[i]!.name);
+    }
+    // interval has no scalar member: its column is its entry (builtin-registration.md §3.6 item 5).
+    for (const i of [6, 7]) {
+      const ty = cols[i]!.type;
+      assert.equal(ty, hostT(INTERVAL_HOST), `${cols[i]!.name}: type`);
+      assert.ok(ty.kind === "host" && ty.entry === INTERVAL_HOST, cols[i]!.name);
     }
     for (const [i, p, s, slot] of [
       [1, 4, 1, 2],

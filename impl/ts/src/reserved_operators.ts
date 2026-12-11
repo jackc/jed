@@ -36,7 +36,7 @@ import {
   namedFunction,
   registerHostOperator,
   sigEqual,
-  sigIsHost,
+  sigNodeScalar,
   sigIsRegistered,
 } from "./host_type.ts";
 import { RESERVED_OPERATOR_ROWS } from "./kernels_gen.ts";
@@ -52,7 +52,8 @@ import {
   noSetOpOverload,
   operandOrSibling,
 } from "./resolve.ts";
-import { type ParamTypes, resolvedRangeElementScalar, rtName, type Scope } from "./scope.ts";
+import { type ParamTypes, rtName, type Scope } from "./scope.ts";
+import { type RangeElem, rangeElemOfResolved } from "./range.ts";
 import type { ScalarType } from "./types.ts";
 import { zonelessIntervalShift } from "./kernels.ts";
 
@@ -411,18 +412,18 @@ export function bindReservedOperator(
   const fn = ch.fn;
   let result: ScalarType | null = null;
   let type = ch.at[0]!;
-  let elem: ScalarType | null = null;
+  let elem: RangeElem | null = null;
   for (const a of ch.at) {
     if (a.kind === "range") {
-      elem = resolvedRangeElementScalar(a.elem) ?? null;
+      elem = rangeElemOfResolved(a.elem) ?? null;
       type = a;
       break;
     }
   }
   if (!fn.generic()) {
     // A scalarless built-in result (bytea, builtin-registration.md §3.6 item 5) has no scalar: the
-    // node's type is its entry.
-    result = sigIsHost(fn.result) ? null : fn.result;
+    // node's type is its entry, an interval's computing at its class's carrier.
+    result = sigNodeScalar(fn.result);
     type = sigResolved(fn.result);
   } else if (fn.rule !== null && fn.rule.kind === "fixed") {
     type = sigResolved(fn.rule.fixed.sig);

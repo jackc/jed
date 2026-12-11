@@ -209,7 +209,7 @@ import {
   residentRef,
   rowAt,
 } from "./pmap.ts";
-import { rangeElemCmp, rangeForElement } from "./range.ts";
+import { rangeElemCmp } from "./range.ts";
 import type { Child, LeafEdits, LeafShape, LeafSizer, PackedLeaf, PNode, Span } from "./pmap.ts";
 import {
   arrElems,
@@ -454,7 +454,7 @@ function readArrayElementType(
 // typmod — numrange's element is the unconstrained decimal. The reference identifies which of the six
 // ranges the column is.
 function pushRangeElementType(w: ByteWriter, dir: TypeDirWriter, elem: Type): void {
-  if (elem.kind !== "scalar") {
+  if (elem.kind !== "scalar" && elem.kind !== "host") {
     throw new Error("a range element is always a scalar subtype (ranges.md §2)");
   }
   dir.typeRef(w, elem, NO_TYPMOD_PARTS);
@@ -466,11 +466,7 @@ function readRangeElementType(buf: Uint8Array, cur: Cursor, ld: TypeDirLoad): Ty
   if (readU8(buf, cur) !== TYPE_REF_SCALAR) {
     throw engineError("data_corrupted", "invalid range element type reference");
   }
-  const s = ld.readRangeElement(buf, cur);
-  if (rangeForElement(s) === undefined) {
-    throw engineError("data_corrupted", "type code is not a valid range element subtype");
-  }
-  return scalarT(s);
+  return ld.readRangeElement(buf, cur);
 }
 
 // Keep this re-export for the collation/time-zone artifact codecs and white-box format tests. The
@@ -11571,9 +11567,12 @@ function readHostInline(
     if (mode === "skip") return nullValue();
     return hostValueOf(e, b.slice());
   }
-  // The jsonb class's tagged-node tree: its inline value ({kind: "jsonb"}), as the class's carrier
-  // reads it (builtin-registration.md §3.6 item 5).
-  if (isJsonbCarrier(carrier)) return readInlineScalar(carrier, buf, cur, mode);
+  // The jsonb class's tagged-node tree, or the interval class's three fields: its inline value
+  // ({kind: "jsonb"}, {kind: "interval"}), as the class's carrier reads it (builtin-registration.md
+  // §3.6 item 5).
+  if (isJsonbCarrier(carrier) || isInterval(carrier)) {
+    return readInlineScalar(carrier, buf, cur, mode);
+  }
   // A string-valued inline type's body (json's): its inline value, UTF-8 checked, read in place.
   if (e.stringInput !== null) {
     const n = readU16(buf, cur);

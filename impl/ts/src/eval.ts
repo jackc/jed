@@ -953,7 +953,7 @@ function evalTemporalCast(v: Value, target: ScalarType, tm: TemporalTypmod): Val
   if (v.kind === "timestamptz" && target === "timestamptz") {
     return timestamptzValue(adjustTimestampTypmod(v.micros, tm));
   }
-  if (v.kind === "interval" && target === "interval") {
+  if (v.kind === "interval" && target === "intervalcarrier") {
     return intervalValue(adjustIntervalTypmod(v.iv, tm));
   }
   const out = evalCast(v, target, null);
@@ -1006,7 +1006,7 @@ function arrayHasScalarElems(a: Value[], toElem: ColType | null): boolean {
       case "time":
         return toElem.host?.valueKind === "time";
       case "interval":
-        return s === "interval";
+        return toElem.host?.valueKind === "interval";
       default:
         return false;
     }

@@ -61,7 +61,9 @@ import {
   rangeBefore,
   rangeContains,
   rangeContainsElem,
-  rangeForElement,
+  type RangeElem,
+  rangeElemCol,
+  rangeElemDesc,
   rangeIntersect,
   rangeMinus,
   rangeOverlaps,
@@ -70,7 +72,7 @@ import {
   rangeUnion,
 } from "./range.ts";
 import { engineError } from "./errors.ts";
-import { assignmentError, storeValue, typeError } from "./store.ts";
+import { assignmentError, coerceForStore, storeValue, typeError } from "./store.ts";
 import type { InputZone, ZoneRef } from "./timezone.ts";
 import { valueCmp } from "./window.ts";
 import type { Row } from "./storage.ts";
@@ -84,7 +86,6 @@ import {
   isDecimal,
   isFloat,
   isInteger,
-  isInterval,
   isText,
   isTextLike,
   isBpchar,
@@ -225,9 +226,8 @@ export function evalRangeFunc(func: RangeFuncName, vals: Value[]): Value {
 // the bounds flags are read (default `[)`; a NULL 3-arg flags → 22000; an invalid flags string →
 // 42601), and finalizeRange produces the canonical value (order-check 22000, canonicalize,
 // empty-normalize).
-export function evalRangeCtor(elem: ScalarType, vals: Value[], iz: InputZone): Value {
-  const desc = rangeForElement(elem);
-  if (desc === undefined) throw new Error("a range constructor's elem has a range");
+export function evalRangeCtor(elem: RangeElem, vals: Value[], iz: InputZone): Value {
+  const desc = rangeElemDesc(elem);
   const lower = coerceRangeBound(vals[0]!, elem, iz);
   const upper = coerceRangeBound(vals[1]!, elem, iz);
   let lowerInc: boolean;
@@ -251,9 +251,20 @@ export function evalRangeCtor(elem: ScalarType, vals: Value[], iz: InputZone): V
 // for a NULL bound (an infinite bound). Reuses storeValue (the INSERT/UPDATE assignment coercion):
 // an integer range-checks into the element (22003), an int→decimal widens, a text→temporal parses,
 // and a non-assignable value is 42804 (the resolver already screened the common 42883 cases).
-export function coerceRangeBound(v: Value, elem: ScalarType, iz: InputZone): Value | null {
-  const stored = storeValue(v, elem, null, null, null, false, "range bound", iz);
+export function coerceRangeBound(v: Value, elem: RangeElem, iz: InputZone): Value | null {
+  const stored = rangeElemCoerce(elem, v, "range bound", iz);
   return stored.kind === "null" ? null : stored;
+}
+
+// rangeElemCoerce coerces v to the range element elem assignment-style (storeValue's coercions: an
+// integer range-checks, an int→decimal widens, a text→temporal parses; label names the value in an
+// error), through the element's column type.
+export function rangeElemCoerce(elem: RangeElem, v: Value, label: string, iz: InputZone): Value {
+  const c = rangeElemCol(elem);
+  if (c.kind === "scalar" && c.host === undefined) {
+    return storeValue(v, c.scalar, null, null, null, false, label, iz);
+  }
+  return coerceForStore(v, c, null, null, null, null, false, label, iz);
 }
 
 // expectRange extracts the range value the resolver guaranteed is a (non-NULL) range operand.
@@ -272,7 +283,7 @@ export function evalRangeOp(
   op: RangeOpName,
   l: Value,
   r: Value,
-  elem: ScalarType,
+  elem: RangeElem,
   iz: InputZone,
 ): Value {
   if (l.kind === "null" || r.kind === "null") return nullValue();
@@ -280,13 +291,13 @@ export function evalRangeOp(
   switch (op) {
     // `range @> element`: l is the range, r the element (coerced to the range's element type).
     case "containsElem": {
-      const e = storeValue(r, elem, null, null, null, false, "range element", iz);
+      const e = rangeElemCoerce(elem, r, "range element", iz);
       result = rangeContainsElem(expectRange(l), e);
       break;
     }
     // `element <@ range`: l is the element, r the range.
     case "elemContainedBy": {
-      const e = storeValue(l, elem, null, null, null, false, "range element", iz);
+      const e = rangeElemCoerce(elem, l, "range element", iz);
       result = rangeContainsElem(expectRange(r), e);
       break;
     }
@@ -1011,8 +1022,6 @@ export function scalarForParamHint(rt: ResolvedType): ScalarType | null {
       return "timestamptz";
     case "date":
       return "date";
-    case "interval":
-      return "interval";
     default:
       return null;
   }
@@ -1450,8 +1459,6 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
       return isTimestamptz(colTy);
     case "date":
       return isDate(colTy);
-    case "interval":
-      return isInterval(colTy);
   }
 }
 
@@ -1491,7 +1498,7 @@ export function resolveTypeAndTypmod(
   // varchar(n) and char(n) share the length typmod (types.md §15, bpchar.md §1).
   if (isText(ty)) return [ty, null, validateVarcharTypmod(typeMod), null];
   if (isBpchar(ty)) return [ty, null, validateLengthTypmod(typeMod, "char"), null];
-  if (ty === "timestamp" || ty === "timestamptz" || ty === "interval") {
+  if (ty === "timestamp" || ty === "timestamptz") {
     return [ty, null, null, validateTemporalTypmod(typeMod)];
   }
   throw engineError(

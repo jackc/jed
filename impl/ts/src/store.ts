@@ -79,7 +79,7 @@ import {
 } from "./host_type.ts";
 import { castAppliesIn, lookupPreloadedCast } from "./cast_registry.ts";
 import { storeHostTypmod } from "./host_typmod.ts";
-import { rangeForElement } from "./range.ts";
+import { rangeElemDesc, rangeElemOfCol } from "./range.ts";
 import type { DateConvertTo, Engine, EvalEnv, RExpr } from "./executor.ts";
 import type { Environment } from "./environment.ts";
 import type { StmtRng } from "./seam.ts";
@@ -398,6 +398,16 @@ export function coerceForStore(
 ): Value {
   if (ty.kind === "scalar") {
     if (ty.host !== undefined) {
+      if (
+        v.kind === "text" &&
+        ty.host.typmodInput !== null &&
+        ty.host.unavailable === "" &&
+        (typmod !== null || varcharLen !== null || temporal !== null)
+      ) {
+        // A string read under the declared typmod (an interval under its qualifier, interval.md
+        // §6.1), not read and then cut.
+        return ty.host.typmodInput(v.text, { decimal: typmod, varcharLen, temporal });
+      }
       const hv = storeHost(v, ty.host, notNull, colName, iz);
       if (ty.host.inlineTypmod !== null && hv.kind !== "null") {
         // A built-in's own typmod (time(p)), its codec's rule.
@@ -701,12 +711,10 @@ export function materializeInsertValue(
     }
   }
   if (ty.kind === "range") {
-    // A range column's element is always a scalar; the descriptor (for canonicalization) is
-    // re-derived from it (spec/design/ranges.md §3/§4).
-    if (ty.elem.kind !== "scalar")
-      throw new Error("a range element is always a scalar (ranges.md §2)");
-    const desc = rangeForElement(ty.elem.scalar);
-    if (desc === undefined) throw new Error("a range column's element always has a range type");
+    // The descriptor (for canonicalization) is the range element's (spec/design/ranges.md §3/§4).
+    const elem = rangeElemOfCol(ty.elem);
+    if (elem === undefined) throw new Error("a range column's element always has a range type");
+    const desc = rangeElemDesc(elem);
     switch (iv.kind) {
       case "lit":
         // A bare string literal adapts to the range context via range_in (the same
@@ -865,8 +873,15 @@ export function coerceRecordTextToValue(
     const f = ct.fields[i]!;
     if (f.type.kind === "composite") return coerceRecordTextToValue(tok, f.type, iz);
     if (f.type.kind === "enum") return { kind: "enum", e: f.type.t.parse(tok) } as Value;
-    if (f.type.kind === "scalar" && f.type.host !== undefined)
-      return parseTypeInputIn(f.type.host, tok, iz.prop);
+    // A built-in's token is read under the field's typmod (an interval's qualifier, interval.md
+    // §6.1), as its scalar's was.
+    if (f.type.kind === "scalar" && f.type.host !== undefined) {
+      return f.type.host.readUnderTypmod(
+        tok,
+        { decimal: f.typmod, varcharLen: f.varcharLen, temporal: f.temporal },
+        iz.prop,
+      );
+    }
     // An array field applies its element typmod under the explicit-cast rule (array.md §13).
     if (f.type.kind === "array") {
       return castArrayTypmod(coerceStringToArray(tok, f.type.elem, iz), {
@@ -877,10 +892,9 @@ export function coerceRecordTextToValue(
     }
     // A range-typed field: the token is a range text literal (range_in).
     if (f.type.kind === "range") {
-      if (f.type.elem.kind !== "scalar") throw new Error("a range element is always a scalar");
-      const desc = rangeForElement(f.type.elem.scalar);
-      if (desc === undefined) throw new Error("a range field's element always has a range type");
-      return coerceStringToRange(tok, desc, iz);
+      const elem = rangeElemOfCol(f.type.elem);
+      if (elem === undefined) throw new Error("a range field's element always has a range type");
+      return coerceStringToRange(tok, rangeElemDesc(elem), iz);
     }
     const { node } = coerceStringLiteral(
       tok,
