@@ -137,7 +137,11 @@ test("error codes are registered in spec/errors/registry.toml", () => {
 test("operators match spec/functions/catalog.toml", () => {
   // The generated operator descriptor table (codegen middle path, CLAUDE.md §5) must
   // match the canonical catalog field-for-field.
-  const rows = readTomlTables(specPath("functions/catalog.toml"), "operator");
+  // A row only another core has so far is not this core's (catalog.toml `cores`, a Go-first step
+  // of builtin-registration.md §7 step 6c item 4).
+  const rows = readTomlTables(specPath("functions/catalog.toml"), "operator").filter(
+    (row) => row.strs("cores").length === 0 || row.strs("cores").includes("ts"),
+  );
   assert.equal(rows.length, builtinTier().operators.length, "operator count");
   // Operators are overloaded across operand families (one row per (name, arg_families) —
   // e.g. `eq` for integer and for text), so match on the full signature, not the name.

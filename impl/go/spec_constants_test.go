@@ -240,15 +240,25 @@ func TestOperatorsMatchSpec(t *testing.T) {
 	t.Parallel()
 	// The generated operator descriptor table (codegen middle path, CLAUDE.md §5) must
 	// match the canonical catalog field-for-field.
-	rows := readTomlTables(t, specPath(t, "functions/catalog.toml"), "operator")
+	// A row another core has and Go does not yet is not Go's (catalog.toml cores).
+	var rows []tomlRow
+	for _, row := range readTomlTables(t, specPath(t, "functions/catalog.toml"), "operator") {
+		if !row.has("cores") || slices.Contains(row.strs("cores"), "go") {
+			rows = append(rows, row)
+		}
+	}
 	if len(rows) != len(builtinTier().operators) {
 		t.Fatalf("operator count: spec %d, generated %d", len(rows), len(builtinTier().operators))
 	}
 	// Operators are overloaded across operand families (one row per (name, arg_families)
-	// — e.g. `eq` for integer and for text), so match on the full signature, not the name.
-	find := func(name string, fams []string) (operatorDesc, bool) {
+	// — e.g. `eq` for integer and for text), so match on the full signature, not the name: the
+	// kind (a function row may share an operator row's internal name, div) and a row's exact
+	// argument types (arg_types) too.
+	find := func(name, kind string, fams, types []string) (operatorDesc, bool) {
 		for _, d := range builtinTier().operators {
-			if d.Name == name && strings.Join(d.ArgFamilies, ",") == strings.Join(fams, ",") {
+			if d.Name == name && (d.Kind == "function") == (kind == "function") &&
+				strings.Join(d.ArgFamilies, ",") == strings.Join(fams, ",") &&
+				strings.Join(d.ArgTypes, ",") == strings.Join(types, ",") {
 				return *d, true
 			}
 		}
@@ -256,7 +266,7 @@ func TestOperatorsMatchSpec(t *testing.T) {
 	}
 	for _, row := range rows {
 		name := row.str("name")
-		desc, ok := find(name, row.strs("arg_families"))
+		desc, ok := find(name, row.str("kind"), row.strs("arg_families"), row.strs("arg_types"))
 		if !ok {
 			t.Fatalf("generated table missing operator %q %v", name, row.strs("arg_families"))
 		}

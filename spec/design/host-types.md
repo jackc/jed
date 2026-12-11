@@ -720,7 +720,9 @@ keeps its own rule.
 
 **A resolver-routed function's argument.** A built-in function typed by a dedicated resolver
 instead of a catalog row (the names [catalog.toml](../functions/catalog.toml) lists in
-`hand_resolved_functions` that are not aggregates or window functions: `gcd`, `lcm`, `div`,
+`hand_resolved_functions` that are not aggregates or window functions: `gcd`, `lcm`, `div`
+(until its resolver retires: in Go `div(decimal, decimal)` is a signature and takes a host argument
+as any function does, [builtin-registration.md](builtin-registration.md) §7 step 6c item 4),
 `width_bucket`, `date_trunc`, `timezone`, `jsonb_set` and the jsonpath functions, and the
 set-returning functions in `FROM`) takes a host argument as a built-in operator takes a host
 operand. When the resolution of the arguments as written declines them (`42883`, `42804`, `42725`,

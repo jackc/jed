@@ -85,7 +85,9 @@ schema_version = 1
 #                 same_as_input result are the anyelement slot. Its facts are checked against the
 #                 window row (errors, frame_sensitive; immutable, cost window_result). Each core
 #                 binds a row by its kernel, and registerBuiltins names it
-#                 (builtin-registration.md §7 step 6c).
+#                 (builtin-registration.md §7 step 6c). An entry naming a function row whose
+#                 name an operator row shares as its internal name (div, `/`'s) says
+#                 kind = "function"; without it the entry names the operator row.
 # window          OPTIONAL (default false): true makes the kernel a window kernel, PostgreSQL's
 #                 CREATE FUNCTION … WINDOW (prokind = 'w'): called once per partition row by the
 #                 window stage, as a host window kernel is (extensibility.md §4.2.10), never as a
@@ -948,6 +950,21 @@ preserves_equality = false
 errors = ["22003"]
 cost = "operator_eval"
 builtin = [{ name = "factorial", families = ["integer"] }]
+
+# decimal_div_trunc: div(decimal, decimal): the quotient truncated toward zero, at scale 0 (PG's
+# numeric_div_trunc); an integer argument converts inside the call; 22012 for a zero divisor.
+[[kernel]]
+name = "decimal_div_trunc"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["decimal"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22003", "22012"]
+cost = "operator_eval"
+builtin = [{ name = "div", kind = "function", families = ["decimal", "decimal"] }]
+cores = ["go"]
 
 # float_abs: abs(float): the absolute value, at the argument's own width.
 [[kernel]]
@@ -6296,6 +6313,12 @@ host = false
 #                     alias (../types/ranges.toml) — the range constructors.
 # retires             what retires the hook: the signature-language capability its names need
 #                     (builtin-registration.md §7 step 6b's inventory).
+# cores               OPTIONAL (default every core; also a [[kernel]]'s and a catalog.toml row's
+#                     field): the cores the entry is in so far, while a step lands Go first and Rust
+#                     and TypeScript follow (builtin-registration.md §7 step 6c item 4). A hook that
+#                     has retired in Go lists the cores that still run it; the rows and kernels that
+#                     replace it list ["go"]. Each core's generated files are its view, and verify.rb
+#                     checks 27 and 28 hold in every core's. The port deletes the field.
 
 [[resolver_hook]]
 name = "resolve_variadic_any"
@@ -6399,6 +6422,7 @@ name = "resolve_div"
 call = "scalar"
 functions = ["div"]
 retires = "catalog rows resolved as signatures (fixed numeric slots, step 3a); the row needs an identity apart from the / operator's internal name div"
+cores = ["rust", "ts"]
 
 [[resolver_hook]]
 name = "resolve_gcd_lcm"

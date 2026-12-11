@@ -2007,6 +2007,54 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         `resolve_json_elements` and `resolve_jsonpath_set`. A conversion that would change an
         observable keeps its hook and is listed here. The class B hooks stay, each retiring with
         the capability §7 step 6b's inventory names.
+        *Being built, Go first (2026-12-10).* **Go-first data.** A retirement changes shared data
+        (a new catalog row and kernel, a hook row gone) that Rust and TypeScript bind by hand, so
+        while it lands in Go alone the entries carry a transitional `cores` field (kernels.toml
+        `[[kernel]]` and `[[resolver_hook]]`, catalog.toml rows): the new rows and kernels list
+        `["go"]`, the retired hook the cores that still run it, and each core's generated files are
+        its view (gen_kernels.rb, gen_catalog.rb; verify.rb checks 27 and 28 hold in every core's
+        view). The port deletes the field. A function row may share an operator row's internal
+        name (`div` is `/`'s): a kernel's `builtin` entry naming it says `kind = "function"`. A row
+        may narrow to exact argument types (`arg_types`) beside a sibling of the same families, as
+        PostgreSQL's `mod(int2, int2)` and `mod(int4, int4)` are two signatures (verify.rb's
+        uniqueness and kernel checks read it). A name whose hook has retired in a core is not
+        hand-routed there (§3.8 item 1's host-argument retry): its rows' registrations take a host
+        argument as any function's do. **The cross-check** (`TestHookCrossCheck`, run with
+        `JED_HOOK_CROSSCHECK=<names>` while a hook and its rows' registrations coexist) resolves
+        every call of the names — at one to four arguments, every argument kind at each position
+        (a column of each of 27 types including arrays, ranges, an enum and `jsonpath`, a bare
+        `NULL`, `$N`, string literals of each input shape, numeric constants, `ARRAY[…]`), every
+        one- and two-argument combination and each row's tuple varied position by position, in
+        the default environment and with host types reaching the built-in types through implicit
+        casts — through the hook and through the registrations, and groups the differences by
+        class.
+        - **`resolve_div` retired (Go).** `div(decimal, decimal)` is a function row naming the
+          kernel `decimal_div_trunc` (PostgreSQL's `numeric_div_trunc`); an integer argument
+          converts inside the call, so the node is the hook's. 2,162 calls (2,450 with host types)
+          differ only in classes that take PostgreSQL's outcome, no corpus record moving: a string
+          literal beside a non-numeric argument is `42883` (PostgreSQL's `div(uuid, unknown)` does
+          not exist) where the hook read it as the sibling's type and raised its input error
+          (`22P02`, `22007`, `42601`; 640 calls); a `$N` beside an integer is `decimal`, the slot's
+          type, where the hook gave it the integer's (15); and a host argument whose implicit cast
+          reaches an integer, not `decimal`, is `42883`, one cast or none as for every function
+          (§8 item 20's host two-step, `TestHostOperandConversion`), where the hand-routed retry
+          converted it twice (21).
+        - **`resolve_gcd_lcm` keeps its hook.** The corpus pins the hook's `gcd(12::i16, NULL)`
+          as `i16` and `gcd(NULL, NULL)` / `lcm(NULL, NULL)` as `i64`
+          (`expr/numeric_resolver_coercion.test`). As signatures they move either way:
+          registered per type pair, as the integer operators are (§8 item 14), an integer beside
+          an unknown is `42725` (PostgreSQL's outcome for `int2` but not for `int4`, whose
+          `gcd(int4, int4)` matches the known argument exactly); registered as PostgreSQL's
+          `gcd(int4, int4)`, `gcd(int8, int8)`, `gcd(numeric, numeric)`, `gcd(i16, i16)` becomes
+          `i32` and `gcd(i16, NULL)` `i32`.
+        - **`resolve_mod` keeps its hook.** Registered as PostgreSQL's `mod(int2, int2)`,
+          `mod(int4, int4)`, `mod(int8, int8)`, `mod(numeric, numeric)` plus jed's float
+          extension, each naming its `%` kernel, typed pairs keep the hook's node, but two classes
+          move away from PostgreSQL: `mod(NULL, '1')` is `42883` (the bare-string-literal retry
+          finds no candidate) where the hook's `%` gives PostgreSQL's `42725`; and a host argument
+          with implicit casts to two integer types beside an integer (`mod(i16_col, twin_col)`)
+          resolves by the coercion pass's cheaper cast where PostgreSQL's `func_select_candidate`
+          finds it ambiguous (`42725`) and the hook's `%` finds no operator (`42883`).
      5. **Non-role `scalarType` members retire** (§3.6 item 5), one type at a time once no row
         names it as a token: `uuid` and `bytea` first (their `bytes(n)` and `varbytes` carrier jobs
         move to the class), then `json`, `jsonb`, `jsonpath`, `date`, `time`, `timestamp`,

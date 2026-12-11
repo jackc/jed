@@ -86,8 +86,14 @@ volatility     = "immutable"
 #                 `family` in ../types/scalars.toml. "any" = unconstrained.
 # arg_types       optional: the one type tuple, each a member of its arg_families entry, the
 #                 row is implemented and registered at, where PostgreSQL has one signature
-#                 rather than one per family member (interval * float8 only; a narrower
-#                 member reaches it by its implicit cast). Absent: every member tuple.
+#                 rather than one per family member (interval * float8; a narrower
+#                 member reaches it by its implicit cast). Absent: every member tuple. Two rows
+#                 of one name and arg_families may differ in arg_types (PostgreSQL's
+#                 mod(int2, int2) and mod(int4, int4)); (name, arg_types) is then the identity.
+# cores           OPTIONAL (transitional): the cores that have the row so far, while a step lands
+#                 Go first (builtin-registration.md §7 step 6c item 4; kernels.toml's field).
+#                 A function row may share an operator row's internal name (div); a kernel
+#                 entry naming it says kind = "function".
 # arg_resolution  how a mixed-type operand pair is reconciled before the operator
 #                 runs. Every operator row is "none": a row over a family pair registers
 #                 once per member type pair, PostgreSQL's per-pair operators (int2 + int4,
@@ -2995,6 +3001,22 @@ arg_resolution = "none"
 result         = "decimal"
 null           = "propagates"
 errors         = ["22003"]
+
+# div(a, b) — the truncated (toward zero) integer quotient at scale 0, PostgreSQL's div(numeric,
+# numeric). An integer argument converts inside the call (arg-coercion.md §4); 22012 on a zero
+# divisor. `cores`: Go first (builtin-registration.md §7 step 6c item 4); Rust and TypeScript keep
+# the resolve_div hook.
+[[operator]]
+volatility     = "immutable"
+name           = "div"
+kind           = "function"
+arity          = 2
+arg_families   = ["decimal", "decimal"]
+arg_resolution = "none"
+result         = "decimal"
+null           = "propagates"
+errors         = ["22003", "22012"]
+cores          = ["go"]
 
 # scale / min_scale / trim_scale — decimal introspection (decimal.md), EXACT/in-contract.
 #   scale(numeric) → int — the DISPLAY scale (fractional-digit count): scale(1.50) = 2, scale(5) = 0.

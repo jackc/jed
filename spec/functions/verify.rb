@@ -203,6 +203,19 @@ def fail!(msg)
   exit 1
 end
 
+# The cores of the differential set. A catalog row, kernel or resolver hook may name the cores it is
+# in so far (`cores`, absent: every core) while a step lands Go first and Rust and TypeScript follow
+# (builtin-registration.md §7 step 6c item 4); checks 27 and 28 hold in each core's view.
+CORES = %w[go rust ts].freeze
+
+def check_cores(entry, what)
+  return unless entry.key?("cores")
+
+  c = entry["cores"]
+  ok = c.is_a?(Array) && !c.empty? && c == c.uniq && c.all? { |x| CORES.include?(x) } && c.length < CORES.length
+  fail!("#{what}: cores must be a non-empty proper subset of #{CORES.inspect}") unless ok
+end
+
 def main
   catalog = TomlRB.load_file(File.join(FUNC_DIR, "catalog.toml"))
   scalars = TomlRB.load_file(File.join(SPEC_DIR, "types", "scalars.toml"))
@@ -362,7 +375,10 @@ def main
     # (9) collect for uniqueness — keyed by operand-family signature, so an operator
     # overloaded across families (one row per arg_families) is allowed; a true
     # duplicate (same name AND same operand families) is still rejected.
-    name_sigs << [op["name"], args]
+    # A row narrowed to exact argument types (arg_types) is its own signature, as PostgreSQL's
+    # mod(int2, int2) and mod(int4, int4) are two.
+    name_sigs << [kind == "function", op["name"], op["arg_types"] || args]
+    check_cores(op, "operator #{id}")
     symbol_sigs << [op["symbol"], kind, op["arity"], args] if op.key?("symbol")
   end
 
@@ -383,7 +399,7 @@ def main
   # (9) uniqueness of overload signatures
   dup_names = name_sigs.tally.select { |_, n| n > 1 }.keys
   unless dup_names.empty?
-    fail!("duplicate operator (name, arg_families): #{dup_names.map { |n, a| "#{n}#{a.inspect}" }.join(', ')}")
+    fail!("duplicate operator (name, arg_families): #{dup_names.map { |_, n, a| "#{n}#{a.inspect}" }.join(', ')}")
   end
   dup_syms = symbol_sigs.tally.select { |_, n| n > 1 }.keys
   unless dup_syms.empty?
@@ -555,12 +571,24 @@ def main
   # (26) the type codecs
   codecs = check_codecs(scalars, kernels)
 
-  # (27) the resolver hooks
-  hooks = check_resolver_hooks(catalog, operators, set_returning, kernels, codecs)
-
-  # (28) every operator row, scalar function row no hook types, aggregate row and window row has its
-  # kernels
-  row_kernels = check_row_kernels(operators, windows, aggregates, scalars["type"] || [], kernels, hooks, ranges["range"] || [])
+  # (27) the resolver hooks and (28) every operator row, scalar function row no hook types, aggregate
+  # row and window row has its kernels — each in every core's view (`cores`, a Go-first step's rows,
+  # kernels and hooks, builtin-registration.md §7 step 6c item 4)
+  hooks = nil
+  row_kernels = nil
+  CORES.each do |core|
+    in_core = ->(e) { Array(e.fetch("cores", CORES)).include?(core) }
+    core_ops = operators.select(&in_core)
+    # An entry naming a function row the core does not have yet is not the core's (gen_kernels.rb).
+    fn_names = core_ops.select { |o| o["kind"] == "function" }.map { |o| o["name"] }.to_set
+    core_kernels = kernels.select(&in_core).map do |k|
+      k.merge("builtin" => k["builtin"].reject { |b| b["kind"] == "function" && !fn_names.include?(b["name"]) })
+    end
+    core_hooks = check_resolver_hooks(catalog, core_ops, set_returning, core_kernels, codecs, core)
+    covered = check_row_kernels(core_ops, windows, aggregates, scalars["type"] || [], core_kernels, core_hooks, ranges["range"] || [])
+    hooks ||= core_hooks
+    row_kernels ||= covered
+  end
 
   # (23)–(25) the role types and D9's one algorithm against the tables it derives from
   check_roles(compare, scalars)
@@ -874,7 +902,7 @@ end
 # (27) the resolver hooks (kernels.toml [[resolver_hook]], builtin-registration.md §3.1 item 7, §7
 # step 6b).
 HOOK_FIELDS = %w[name call functions retires].freeze
-HOOK_OPTIONAL = %w[range_constructors].freeze
+HOOK_OPTIONAL = %w[range_constructors cores].freeze
 HOOK_CALLS = %w[scalar from].to_set
 # hand_resolved_functions names with no hook: the grammar forms (§3.1 item 6), the names reserved
 # for a set-returning function no core resolves yet (functions.md §10), and the aggregates and
@@ -883,9 +911,11 @@ HOOKLESS_GRAMMAR = %w[grouping merge_action].to_set
 HOOKLESS_RESERVED = %w[generate_subscripts string_to_table].to_set
 HOOKLESS_AGGREGATES = %w[cume_dist dense_rank mode percent_rank percentile_cont percentile_disc rank].to_set
 
-def check_resolver_hooks(catalog, operators, set_returning, kernels, codecs)
+def check_resolver_hooks(catalog, operators, set_returning, kernels, codecs, core)
   hooks = TomlRB.load_file(File.join(FUNC_DIR, "kernels.toml"))["resolver_hook"] || []
   fail!("kernels.toml: no [[resolver_hook]] entries") if hooks.empty?
+  hooks.each { |h| check_cores(h, "resolver hook #{h['name']}") }
+  hooks = hooks.select { |h| Array(h.fetch("cores", CORES)).include?(core) }
   taken = (kernels.map { |k| k["name"] } + codecs.map { |c| c["name"] }).to_set
   names = hooks.map { |h| h["name"] }
   dup = names.tally.select { |_, n| n > 1 }.keys
@@ -919,7 +949,7 @@ def check_resolver_hooks(catalog, operators, set_returning, kernels, codecs)
               end
       fail!("resolver hook #{id}: #{n} is not a built-in function of its call position") unless known
       other = hooked[h["call"]][n]
-      fail!("resolver hook #{id}: #{n} already has resolver hook #{other}") if other
+      fail!("resolver hook #{id}: #{n} already has resolver hook #{other} (#{core})") if other
       hooked[h["call"]][n] = id
     end
   end
@@ -928,7 +958,7 @@ def check_resolver_hooks(catalog, operators, set_returning, kernels, codecs)
     poly = o["arg_families"].any? { |f| POLYMORPHIC_FAMILIES.include?(f) }
     next unless o["variadic"] || poly
     next if hooked["scalar"][o["name"]]
-    fail!("catalog.toml: function #{o['name']} (#{o['variadic'] ? 'VARIADIC' : 'a polymorphic slot'}) has no scalar resolver hook")
+    fail!("catalog.toml: function #{o['name']} (#{o['variadic'] ? 'VARIADIC' : 'a polymorphic slot'}) has no scalar resolver hook (#{core})")
   end
   srf_names.each do |n|
     fail!("catalog.toml: set-returning function #{n} has no FROM resolver hook") unless hooked["from"][n]
@@ -936,7 +966,10 @@ def check_resolver_hooks(catalog, operators, set_returning, kernels, codecs)
   hand.each do |n|
     next if HOOKLESS_GRAMMAR.include?(n) || HOOKLESS_RESERVED.include?(n) || HOOKLESS_AGGREGATES.include?(n)
     next if hooked["scalar"][n] || hooked["from"][n]
-    fail!("catalog.toml: hand-resolved function #{n} has no resolver hook")
+    # A name whose hook has retired in this core resolves through its rows' registrations.
+    next if fn_names.include?(n)
+
+    fail!("catalog.toml: hand-resolved function #{n} has no resolver hook (#{core})")
   end
   (HOOKLESS_RESERVED - hand_sets).each { |n| fail!("verify.rb: #{n} is not a hand-resolved set-returning name") }
   hooks
@@ -980,7 +1013,7 @@ end
 
 # (22) the engine-kernel catalog (kernels.toml).
 KERNEL_FIELDS = %w[name args result volatility strict traps preserves_equality errors cost builtin].freeze
-KERNEL_OPTIONAL = %w[result_byte_cost keeps_inputs builtin_cast host window frame_sensitive aggregate direct_args hypothetical variadic].freeze
+KERNEL_OPTIONAL = %w[result_byte_cost keeps_inputs builtin_cast host window frame_sensitive aggregate direct_args hypothetical variadic cores].freeze
 # The aggregate-only fields: an ordered-set kernel's direct-argument count, and the hypothetical-set
 # and VARIADIC "any" flags (PostgreSQL's aggkind, aggnumdirectargs, provariadic).
 AGGREGATE_ONLY_FIELDS = %w[direct_args hypothetical variadic].freeze
@@ -1063,6 +1096,7 @@ def check_kernels(operators, windows, aggregates, scalars, error_codes)
     KERNEL_FIELDS.each { |f| fail!("kernel #{id}: missing field `#{f}`") unless k.key?(f) }
     extra = k.keys - KERNEL_FIELDS - KERNEL_OPTIONAL
     fail!("kernel #{id}: unknown field(s) #{extra.join(', ')}") unless extra.empty?
+    check_cores(k, "kernel #{id}")
     fail!("kernel #{id}: name must be lowercase snake_case") unless id.match?(/\A[a-z][a-z0-9]*(_[a-z0-9]+)+\z/)
     fail!("kernel #{id}: args must be an array") unless k["args"].is_a?(Array)
     k["args"].each_with_index { |s, i| check_kernel_slot(id, "argument #{i + 1}", s, scalar_ids, class_by_id) }
@@ -1168,8 +1202,13 @@ end
 # that name and arity whose families admit them) or as a whole row ({ name, families }).
 def builtin_row(k, b, operators, scalar_by_id)
   id = k["name"]
-  ok = b.is_a?(Hash) && (b.keys.sort == %w[args name] || b.keys.sort == %w[families name])
-  fail!("kernel #{id}: builtin #{b.inspect} needs exactly name and args, or name and families") unless ok
+  keys = b.is_a?(Hash) ? b.keys.sort - %w[kind] : []
+  ok = b.is_a?(Hash) && (keys == %w[args name] || keys == %w[families name]) && [nil, "function"].include?(b["kind"])
+  fail!("kernel #{id}: builtin #{b.inspect} needs exactly name and args, or name and families (and kind = \"function\")") unless ok
+  # An entry names a function row when it says so, or when no operator row shares its name (an
+  # operator row's internal name, div or mod, is the operator's otherwise).
+  function = b["kind"] == "function" || operators.none? { |o| o["kind"] != "function" && o["name"] == b["name"] }
+  operators = operators.select { |o| (o["kind"] == "function") == function }
   list = b["args"] || b["families"]
   sig = "#{b['name']}(#{Array(list).join(', ')})"
   fail!("kernel #{id}: builtin #{sig}: arity #{list.length} != the kernel's #{k['args'].length}") unless list.length == k["args"].length
@@ -1183,7 +1222,8 @@ def builtin_row(k, b, operators, scalar_by_id)
   list.each { |t| fail!("kernel #{id}: builtin #{sig}: unknown type #{t.inspect}") unless scalar_by_id.key?(t) }
   rows = operators.select do |o|
     o["name"] == b["name"] && o["arity"] == list.length &&
-      o["arg_families"].zip(list).all? { |fam, t| fam == "any" || fam == scalar_by_id[t]["family"] }
+      o["arg_families"].zip(list).all? { |fam, t| fam == "any" || fam == scalar_by_id[t]["family"] } &&
+      (o["arg_types"].nil? || o["arg_types"] == list)
   end
   fail!("kernel #{id}: builtin #{sig}: no catalog row of that name admits those types") if rows.empty?
   fail!("kernel #{id}: builtin #{sig}: more than one catalog row admits those types") if rows.length > 1
@@ -1479,3 +1519,4 @@ def check_row_kernels(operators, windows, aggregates, scalars, kernels, hooks, r
 end
 
 main
+

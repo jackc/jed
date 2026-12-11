@@ -37,7 +37,6 @@ const (
 	hookIDRange
 	hookIDRangeConstructor
 	hookIDRegexp
-	hookIDDiv
 	hookIDGcdLcm
 	hookIDWidthBucket
 	hookIDMod
@@ -77,7 +76,6 @@ var resolverHookIDs = map[string]resolverHookID{
 	"resolve_range":             hookIDRange,
 	"resolve_range_constructor": hookIDRangeConstructor,
 	"resolve_regexp":            hookIDRegexp,
-	"resolve_div":               hookIDDiv,
 	"resolve_gcd_lcm":           hookIDGcdLcm,
 	"resolve_width_bucket":      hookIDWidthBucket,
 	"resolve_mod":               hookIDMod,
@@ -127,6 +125,17 @@ func registerResolverHooks(t *reservedTier) {
 	}
 }
 
+// hookCrossCheck, when set (a test only), makes the resolver hooks of the names in hookBypass
+// decline, so their calls resolve through the registrations of their rows as they will once the
+// hooks retire (builtin-registration.md §7 step 6c item 4's cross-checks). Never set in production.
+var (
+	hookCrossCheck bool
+	hookBypass     map[string]bool
+)
+
+// hookBypassed reports name's hook bypassed by a cross-check.
+func hookBypassed(name string) bool { return hookCrossCheck && hookBypass[name] }
+
 // scalarHook is the resolver hook registered for name in an expression, or hookNone.
 func (t *reservedTier) scalarHook(name string) resolverHookID { return t.scalarHooks[name] }
 
@@ -170,8 +179,6 @@ func runScalarHook(id resolverHookID, s *scope, fc *funcCallExpr, ag *aggCtx, pa
 		return hookRangeConstructor(s, fc, ag, params)
 	case hookIDRegexp:
 		return hookRegexp(s, fc, ag, params)
-	case hookIDDiv:
-		return hookDiv(s, fc, ag, params)
 	case hookIDGcdLcm:
 		return hookGcdLcm(s, fc, ag, params)
 	case hookIDWidthBucket:
@@ -369,28 +376,6 @@ func hookRegexp(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rE
 		return nil, resolvedType{}, err
 	}
 	return resolveRegexFunc(s, fc, ag, params)
-}
-
-// hookDiv types `div(a, b)`, the truncated (toward zero) integer quotient of two numerics at scale 0
-// (PostgreSQL's div(numeric, numeric)). Integer and decimal operands are accepted (integers promote,
-// as PostgreSQL's implicit casts do); a float or other operand is 42883. It takes two arguments
-// only, declining any other arity (42883).
-func hookDiv(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	if len(fc.Args) != 2 {
-		return nil, resolvedType{}, errGenericFuncCall
-	}
-	if err := noNamedNoStar(fc); err != nil {
-		return nil, resolvedType{}, err
-	}
-	rl, lt, rr, rt, err := resolveOperandPair(s, *fc.Args[0], *fc.Args[1], ag, params)
-	if err != nil {
-		return nil, resolvedType{}, err
-	}
-	if !decimalArgument(lt) || !decimalArgument(rt) {
-		return nil, resolvedType{}, noFuncOverload("div")
-	}
-	dec := scalarResultType("decimal", nil)
-	return &rExpr{kind: reScalarFunc, sfunc: sfDiv, sargs: []*rExpr{rl, rr}, result: dec, immutableCall: true}, resolvedTypeOf(dec), nil
 }
 
 // hookGcdLcm types `gcd(a, b)` / `lcm(a, b)` with the integer promotion the arithmetic operators do

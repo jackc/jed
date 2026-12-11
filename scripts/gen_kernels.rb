@@ -26,10 +26,36 @@ SCHEDULE = File.join(REPO, "spec", "cost", "schedule.toml")
 CATALOG = File.join(REPO, "spec", "functions", "catalog.toml")
 
 TARGETS = [
-  ["impl/rust/src/kernels_gen.rs", :rust_file],
-  ["impl/go/kernels_gen.go",       :go_file],
-  ["impl/ts/src/kernels_gen.ts",   :ts_file],
+  ["impl/rust/src/kernels_gen.rs", :rust_file, "rust"],
+  ["impl/go/kernels_gen.go",       :go_file,   "go"],
+  ["impl/ts/src/kernels_gen.ts",   :ts_file,   "ts"],
 ].freeze
+
+# The cores of the differential set. A kernel, a catalog row or a resolver hook may name the cores
+# it is in so far (`cores`, absent: every core) while a step lands Go first and Rust and TypeScript
+# follow (builtin-registration.md §7 step 6c item 4): each file is generated from its core's view.
+CORES = %w[go rust ts].freeze
+
+# The core whose file is being generated (main sets it per target).
+def core = @core
+
+# Whether a kernels.toml or catalog.toml entry is in the core being generated.
+def in_core?(entry) = Array(entry.fetch("cores", CORES)).include?(core)
+
+# The catalog.toml operator and function rows of the core being generated.
+def catalog_rows
+  @catalog_rows ||= {}
+  @catalog_rows[core] ||= TomlRB.load_file(CATALOG).fetch("operator").select { |o| in_core?(o) }
+end
+
+# Whether a kernel's builtin entry b names a function row: one marked kind = "function", or one whose
+# name no operator row of the core shares (an operator row's internal name, div or mod, is the
+# operator's unless the entry says otherwise).
+def names_function?(b)
+  return true if b[:kind] == "function"
+
+  catalog_rows.none? { |o| o["kind"] != "function" && o["name"] == b[:name] }
+end
 
 def fail!(msg)
   warn "FAIL: #{msg}"
@@ -66,7 +92,8 @@ def slot_builtins(slot)
 end
 
 def kernels
-  @kernels ||= TomlRB.load_file(KERNELS).fetch("kernel").map do |k|
+  @kernels ||= {}
+  @kernels[core] ||= TomlRB.load_file(KERNELS).fetch("kernel").select { |k| in_core?(k) }.map do |k|
     slot = lambda do |s|
       { classes: s.fetch("classes", []), builtins: slot_builtins(s), polymorphic: s.fetch("polymorphic", "") }
     end
@@ -98,8 +125,14 @@ def kernels
       hypothetical: k.fetch("hypothetical", false),
       variadic: k.fetch("variadic", false),
       # The catalog rows the kernel implements: { name, args } (exact types) or { name, families }
-      # (a whole row by its argument families), or { name } alone (a hand-resolved aggregate).
-      builtin: k.fetch("builtin").map { |b| { name: b.fetch("name"), args: b["args"], families: b["families"] } },
+      # (a whole row by its argument families), or { name } alone (a hand-resolved aggregate); kind
+      # "function" names the function row of a name an operator row shares. An entry naming a
+      # function row the core does not have yet is not the core's.
+      builtin: k.fetch("builtin").filter_map do |b|
+        next if b["kind"] == "function" && catalog_rows.none? { |o| o["kind"] == "function" && o["name"] == b["name"] }
+
+        { name: b.fetch("name"), args: b["args"], families: b["families"], kind: b["kind"] }
+      end,
     }
   end
 end
@@ -134,7 +167,8 @@ end
 HOOK_CALLS = %w[scalar from].freeze
 
 def resolver_hooks
-  @resolver_hooks ||= TomlRB.load_file(KERNELS).fetch("resolver_hook", []).map do |h|
+  @resolver_hooks ||= {}
+  @resolver_hooks[core] ||= TomlRB.load_file(KERNELS).fetch("resolver_hook", []).select { |h| in_core?(h) }.map do |h|
     HOOK_CALLS.include?(h.fetch("call")) or
       fail!("#{KERNELS}: resolver hook #{h['name']}: unknown call #{h['call'].inspect}")
     {
@@ -168,7 +202,8 @@ def go_volatility(v) = "Volatility#{pascal(v)}"
 
 def go_builtin(b)
   list = b[:families] || b[:args]
-  "{name: \"#{b[:name]}\", types: []string{#{str_list(list)}}, families: #{!b[:families].nil?}}"
+  function = b[:kind] == "function" ? ", function: true" : ""
+  "{name: \"#{b[:name]}\", types: []string{#{str_list(list)}}, families: #{!b[:families].nil?}#{function}}"
 end
 
 def go_codec_rows
@@ -192,19 +227,22 @@ end
 # members as a family slot, family:integer; a one-member family as its type); a row whose kernels
 # name exact argument types (abs(integer), to_char(integer, text)) is one registration per type
 # tuple, as PostgreSQL has abs(int2), abs(int4) and abs(int8). A promoted result is the family
-# slot's type (promoted), or with none the first argument's.
+# slot's type (promoted), or with none the tuple's higher-ranked member (gcd(i16, i32) is i32, as the
+# arithmetic operators' per-pair results are).
 def reserved_functions
-  @reserved_functions ||= begin
+  @reserved_functions ||= {}
+  @reserved_functions[core] ||= begin
     members = Hash.new { |h, f| h[f] = [] }
     scalars.each { |t| members[t["family"]] << t["id"] }
     family_of = scalars.to_h { |t| [t["id"], t["family"]] }
+    rank = scalars.each_with_index.to_h { |t, i| [t["id"], i] }
     slot = ->(fam) { members[fam].length > 1 ? "family:#{fam}" : members[fam].fetch(0) }
-    rows = TomlRB.load_file(CATALOG).fetch("operator").select { |o| o["kind"] == "function" }
+    rows = catalog_rows.select { |o| o["kind"] == "function" }
     rows.flat_map do |row|
       fams = row["arg_families"]
       kernels.reject { |k| k[:window] || k[:aggregate] }.flat_map do |k|
         k[:builtin].filter_map do |b|
-          next unless b[:name] == row["name"]
+          next unless b[:name] == row["name"] && names_function?(b)
 
           if b[:families]
             next unless b[:families] == fams
@@ -216,9 +254,10 @@ def reserved_functions
             end
           else
             next unless b[:args].length == fams.length && b[:args].each_with_index.all? { |t, i| family_of[t] == fams[i] }
+            next unless row["arg_types"].nil? || row["arg_types"] == b[:args]
 
             args = b[:args]
-            result = row["result"] == "promoted" ? args.fetch(0) : row["result"]
+            result = row["result"] == "promoted" ? args.max_by { |t| rank.fetch(t) } : row["result"]
           end
           [row["name"], args, result, k[:name]]
         end
@@ -242,17 +281,18 @@ end
 # tuple's higher-ranked member. The operator names its kernel's function (a reserved registration of
 # the kernel's name at the tuple's types).
 def reserved_operators
-  @reserved_operators ||= begin
+  @reserved_operators ||= {}
+  @reserved_operators[core] ||= begin
     members = Hash.new { |h, f| h[f] = [] }
     scalars.each { |t| members[t["family"]] << t["id"] }
     rank = scalars.each_with_index.to_h { |t, i| [t["id"], i] }
     family_of = scalars.to_h { |t| [t["id"], t["family"]] }
-    rows = TomlRB.load_file(CATALOG).fetch("operator").select { |o| o["kind"] != "function" && o["symbol"] }
+    rows = catalog_rows.select { |o| o["kind"] != "function" && o["symbol"] }
     rows.flat_map do |row|
       fams = row["arg_families"]
       kernels.reject { |k| k[:window] || k[:aggregate] }.flat_map do |k|
         k[:builtin].flat_map do |b|
-          next [] unless b[:name] == row["name"]
+          next [] unless b[:name] == row["name"] && b[:kind] != "function"
 
           tuples =
             if b[:args]
@@ -291,7 +331,8 @@ end
 # kernel's: its pseudo-type, its fixed type, or, for a result named by layout class (bit_and), the
 # argument's type.
 def reserved_aggregates
-  @reserved_aggregates ||= begin
+  @reserved_aggregates ||= {}
+  @reserved_aggregates[core] ||= begin
     members = Hash.new { |h, f| h[f] = [] }
     scalars.each { |t| members[t["family"]] << t["id"] }
     family_of = scalars.to_h { |t| [t["id"], t["family"]] }
@@ -437,6 +478,9 @@ def go_file
     	name     string
     	types    []string
     	families bool
+    	// function: the entry names the function row of a name an operator row shares (kernels.toml
+    	// kind = "function").
+    	function bool
     }
 
     // engineKernelRows is every engine kernel, in kernels.toml order.
@@ -1111,7 +1155,8 @@ end
 def main
   check = ARGV.include?("--check")
   stale = []
-  TARGETS.each do |rel, builder|
+  TARGETS.each do |rel, builder, target_core|
+    @core = target_core
     path = File.join(REPO, rel)
     content = send(builder)
     if check

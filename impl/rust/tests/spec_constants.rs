@@ -264,7 +264,18 @@ fn operators_match_spec() {
     // match the canonical catalog field-for-field. This also compiles the generated
     // table into the crate, so a malformed generation fails the build.
     let v: toml::Value = toml::from_str(&spec("functions/catalog.toml")).unwrap();
-    let ops = v["operator"].as_array().expect("[[operator]] array");
+    // A row only another core has so far is not this core's (catalog.toml `cores`, a Go-first
+    // step of builtin-registration.md §7 step 6c item 4).
+    let ops: Vec<&toml::Value> = v["operator"]
+        .as_array()
+        .expect("[[operator]] array")
+        .iter()
+        .filter(|row| {
+            row.get("cores")
+                .and_then(|c| c.as_array())
+                .is_none_or(|c| c.iter().any(|x| x.as_str() == Some("rust")))
+        })
+        .collect();
     let operators = &builtin_tier().operators;
     assert_eq!(ops.len(), operators.len(), "operator count");
 

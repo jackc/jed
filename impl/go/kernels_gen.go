@@ -64,6 +64,9 @@ type engineKernelBuiltin struct {
 	name     string
 	types    []string
 	families bool
+	// function: the entry names the function row of a name an operator row shares (kernels.toml
+	// kind = "function").
+	function bool
 }
 
 // engineKernelRows is every engine kernel, in kernels.toml order.
@@ -985,6 +988,23 @@ var engineKernelRows = [...]engineKernelRow{
 		keepsInputs:       false,
 		host:              true,
 		builtin:           []engineKernelBuiltin{{name: "factorial", types: []string{"integer"}, families: true}},
+	},
+	{
+		name:              "decimal_div_trunc",
+		args:              []engineKernelSlot{{classes: []layoutClass{}, builtins: []string{"decimal"}}, {classes: []layoutClass{}, builtins: []string{"decimal"}}},
+		result:            engineKernelSlot{classes: []layoutClass{}, builtins: []string{"decimal"}},
+		volatility:        VolatilityImmutable,
+		strict:            true,
+		traps:             true,
+		preservesEquality: false,
+		errors:            []string{"22003", "22012"},
+		costUnit:          "operator_eval",
+		cost:              1,
+		resultByteUnit:    "",
+		resultByteCost:    0,
+		keepsInputs:       false,
+		host:              true,
+		builtin:           []engineKernelBuiltin{{name: "div", types: []string{"decimal", "decimal"}, families: true, function: true}},
 	},
 	{
 		name:              "float_abs",
@@ -7558,7 +7578,6 @@ var resolverHookRows = [...]resolverHookRow{
 	{name: "resolve_range", from: false, functions: []string{"isempty", "lower_inc", "lower_inf", "range_merge", "upper_inc", "upper_inf"}, rangeConstructors: false},
 	{name: "resolve_range_constructor", from: false, functions: []string{}, rangeConstructors: true},
 	{name: "resolve_regexp", from: false, functions: []string{"regexp_count", "regexp_instr", "regexp_like", "regexp_match", "regexp_replace", "regexp_split_to_array", "regexp_substr"}, rangeConstructors: false},
-	{name: "resolve_div", from: false, functions: []string{"div"}, rangeConstructors: false},
 	{name: "resolve_gcd_lcm", from: false, functions: []string{"gcd", "lcm"}, rangeConstructors: false},
 	{name: "resolve_width_bucket", from: false, functions: []string{"width_bucket"}, rangeConstructors: false},
 	{name: "resolve_mod", from: false, functions: []string{"mod"}, rangeConstructors: false},
@@ -7631,6 +7650,7 @@ func registerReservedFunctions(b *EnvironmentBuilder) {
 		NewEngineKernelFunction("sign", []string{"decimal"}, "decimal", "decimal_sign"),
 		NewEngineKernelFunction("sign", []string{"family:float"}, "f64", "float_sign"),
 		NewEngineKernelFunction("factorial", []string{"family:integer"}, "decimal", "integer_factorial"),
+		NewEngineKernelFunction("div", []string{"decimal", "decimal"}, "decimal", "decimal_div_trunc"),
 		NewEngineKernelFunction("scale", []string{"decimal"}, "i32", "decimal_scale"),
 		NewEngineKernelFunction("min_scale", []string{"decimal"}, "i32", "decimal_min_scale"),
 		NewEngineKernelFunction("trim_scale", []string{"decimal"}, "decimal", "decimal_trim_scale"),

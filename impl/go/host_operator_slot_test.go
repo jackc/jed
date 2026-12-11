@@ -95,7 +95,11 @@ func TestHostOperandConversion(t *testing.T) {
 		{sql: "SELECT a = 5 FROM m WHERE id = 1", want: "true"},
 		// A resolver-routed function (host-types.md §5.2 "A resolver-routed function's argument")
 		// retries with amt → i64 once the call as written declines.
-		{sql: "SELECT gcd(a, 15), lcm(a, 3), div(a, 2), mod(a, 3), width_bucket(a, 0, 10, 5) FROM m WHERE id = 1", want: "5|15|2|2|3"},
+		{sql: "SELECT gcd(a, 15), lcm(a, 3), mod(a, 3), width_bucket(a, 0, 10, 5) FROM m WHERE id = 1", want: "5|15|2|3"},
+		// div's rows register as signatures (builtin-registration.md §7 step 6c item 4): a host
+		// argument reaches its decimal slot by one implicit cast or not at all, as for any function
+		// (and PostgreSQL's can_coerce_type); amt → i64 → decimal is two.
+		{sql: "SELECT div(a, 2) FROM m WHERE id = 1", state: "42883"},
 		{sql: "SELECT gcd(a, 15) FROM m WHERE id = 2", want: "NULL"},
 		{sql: "SELECT count(*) FROM m, LATERAL generate_series(1, m.a) g WHERE m.id = 1", want: "5"},
 		// With no catalog rows every built-in type is gcd's family, so dual's two casts admit

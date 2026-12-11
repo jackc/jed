@@ -145,6 +145,20 @@ func (t *reservedTier) index() {
 	t.setReturningNamed = groupRows(t.setReturning, func(r *setReturningDesc) (string, bool) { return r.Name, true })
 }
 
+// retireHandResolved clears the hand-resolved flag of a name whose resolver hook has retired here: it
+// has function rows and no hook, so its calls resolve through its rows' registrations, as any
+// function row's do, not the hand-routed host-argument retry (builtin-registration.md §7 step 6c
+// item 4). catalog.toml still lists the name while another core keeps the hook.
+func (t *reservedTier) retireHandResolved() {
+	for _, name := range t.handResolved {
+		n := t.names[name]
+		if n.handResolved && n.scalar && t.scalarHooks[name] == hookNone && t.setHooks[name] == hookNone {
+			n.handResolved = false
+			t.names[name] = n
+		}
+	}
+}
+
 // groupRows indexes the rows key admits by their key, each group in row order. The groups share one
 // backing array, so an index is a few objects however many keys it has.
 func groupRows[T any](rows []*T, key func(*T) (string, bool)) map[string][]*T {
@@ -180,6 +194,7 @@ var builtinTier = sync.OnceValue(func() *reservedTier {
 	registerCatalogRows(t)
 	registerResolverHooks(t)
 	t.index()
+	t.retireHandResolved()
 	t.attachRowKernels()
 	return t
 })
@@ -283,8 +298,13 @@ func (t *reservedTier) attachRowKernels() {
 		}
 		bind := engineKernelBinders[k.name]
 		for _, b := range k.builtin {
-			for _, o := range t.byName[b.name] {
-				if len(o.ArgFamilies) != len(b.types) {
+			rows := t.byName[b.name]
+			// An entry names a function row when it says so (kind = "function"), or when no
+			// operator row shares its name (an operator's internal name, div or mod, is the
+			// operator's otherwise).
+			function := b.function || !slices.ContainsFunc(rows, func(o *operatorDesc) bool { return o.Kind != "function" })
+			for _, o := range rows {
+				if len(o.ArgFamilies) != len(b.types) || (o.Kind == "function") != function {
 					continue
 				}
 				if b.families {
@@ -303,7 +323,8 @@ func (t *reservedTier) attachRowKernels() {
 					types[j] = st
 					match = match && familyMatches(o.ArgFamilies[j], resolvedTypeOf(st))
 				}
-				if match {
+				// A row narrowed to exact argument types (catalog.toml arg_types) runs at those alone.
+				if match && (o.ArgTypes == nil || slices.Equal(o.ArgTypes, b.types)) {
 					o.kernels = append(o.kernels, rowKernel{kernel: k, bind: bind, types: types})
 				}
 			}

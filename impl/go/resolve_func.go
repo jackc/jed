@@ -3236,7 +3236,7 @@ func resolveFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 		fc = hostSlotArgs(s, fc, ag, params)
 		// A resolver-routed function converts a host argument by a retry once its resolution as
 		// written declines (host-types.md §5.2 "A resolver-routed function's argument").
-		if reservedOf(s).isHandResolved(name) {
+		if reservedOf(s).isHandResolved(name) && !hookBypassed(name) {
 			return resolveHandRoutedCall(s, orig, fc, ag, params)
 		}
 	}
@@ -3382,7 +3382,7 @@ func resolveFuncCallByName(s *scope, fc *funcCallExpr, isAgg bool, ag *aggCtx, p
 	// A name a resolver hook is registered with (builtin-registration.md §7 step 6b) is typed by the
 	// hook, which may decline an arity it does not take (errGenericFuncCall). The registry answers
 	// which hook owns the call; no name list is read here.
-	if hook := reservedOf(s).scalarHook(name); hook != hookNone {
+	if hook := reservedOf(s).scalarHook(name); hook != hookNone && !hookBypassed(name) {
 		return runScalarHook(hook, s, fc, ag, params)
 	}
 	// GROUPING(c1, …, ck) — the grouping-sets membership function (spec/design/aggregates.md §12), a

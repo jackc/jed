@@ -24,10 +24,15 @@ COMPARE_SRC = File.join(REPO, "spec", "types", "compare.toml")
 
 # (relative path, builder method) for each generated file.
 TARGETS = [
-  ["impl/rust/src/operators.rs", :rust_file],
-  ["impl/go/operators.go",       :go_file],
-  ["impl/ts/src/operators.ts",   :ts_file],
+  ["impl/rust/src/operators.rs", :rust_file, "rust"],
+  ["impl/go/operators.go",       :go_file,   "go"],
+  ["impl/ts/src/operators.ts",   :ts_file,   "ts"],
 ].freeze
+
+# The cores of the differential set. An operator or function row may name the cores it is in so far
+# (`cores`, absent: every core) while a step lands Go first and Rust and TypeScript follow
+# (builtin-registration.md §7 step 6c item 4): each file is generated from its core's rows.
+CORES = %w[go rust ts].freeze
 
 # (relative path, builder method) for the range-type descriptor table, generated from the
 # SEPARATE spec/types/ranges.toml (the six built-in range types as data — CLAUDE.md §4/§5).
@@ -1155,9 +1160,10 @@ def main
   rngs = ranges
   stale = []
 
-  TARGETS.each do |rel, builder|
+  TARGETS.each do |rel, builder, core|
     path = File.join(REPO, rel)
-    content = send(builder, ops, aggs, srfs, wins)
+    core_ops = ops.select { |o| Array(o.fetch("cores", CORES)).include?(core) }
+    content = send(builder, core_ops, aggs, srfs, wins)
     if check
       current = File.exist?(path) ? File.read(path) : nil
       stale << rel unless current == content
