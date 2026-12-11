@@ -1739,24 +1739,32 @@ fn temporal_types_are_preloaded_types() {
     {
         use jed::types::{ScalarType, Type};
         let t = db.table("t").expect("table t");
-        for (i, s, carrier) in [
-            (1, ScalarType::Date, ScalarType::Int32),
-            (2, ScalarType::Timestamp, ScalarType::Int64),
-            (3, ScalarType::Timestamptz, ScalarType::Int64),
-        ] {
-            let ty = &t.columns[i].ty;
-            assert_eq!(*ty, Type::Scalar(s), "column {i}");
-            assert_ne!(*ty, Type::Scalar(carrier), "column {i}");
-            assert!(!ty.is_host() && !ty.is_integer(), "column {i}");
-        }
+        // date has no scalar member: its catalog type is its entry (builtin-registration.md §3.6
+        // item 5), never i32.
+        let d = &t.columns[1].ty;
+        assert!(d.is_date() && d.is_host() && !d.is_integer(), "column d");
+        assert_ne!(*d, Type::Scalar(ScalarType::Int32), "column d");
+        // So has timestamp: its catalog type is its entry, never i64.
+        let ts = &t.columns[2].ty;
+        assert!(
+            ts.is_timestamp() && ts.is_host() && !ts.is_integer(),
+            "column ts"
+        );
+        assert_ne!(*ts, Type::Scalar(ScalarType::Int64), "column ts");
+        // And timestamptz.
+        let tz = &t.columns[3].ty;
+        assert!(
+            tz.is_timestamptz() && tz.is_host() && !tz.is_integer(),
+            "column tz"
+        );
+        assert_ne!(*tz, Type::Scalar(ScalarType::Int64), "column tz");
         assert_eq!(
             t.columns[2].temporal.map(|m| m.precision),
             Some(Some(3)),
             "column ts typmod"
         );
-        assert_eq!(
-            t.columns[6].ty,
-            Type::Array(Box::new(Type::Scalar(ScalarType::Timestamp))),
+        assert!(
+            matches!(&t.columns[6].ty, Type::Array(e) if e.is_timestamp()),
             "column tsa type"
         );
         assert_eq!(

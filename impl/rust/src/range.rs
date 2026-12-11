@@ -143,9 +143,6 @@ impl RangeElem {
             ResolvedType::Host(h) => RangeElem::named(&h.name),
             ResolvedType::Int(s) => RangeElem::of_scalar(*s),
             ResolvedType::Decimal => RangeElem::of_scalar(ScalarType::Decimal),
-            ResolvedType::Timestamp => RangeElem::of_scalar(ScalarType::Timestamp),
-            ResolvedType::Timestamptz => RangeElem::of_scalar(ScalarType::Timestamptz),
-            ResolvedType::Date => RangeElem::of_scalar(ScalarType::Date),
             _ => None,
         }
     }
@@ -180,15 +177,6 @@ impl RangeElem {
         &range_elem_table()[self.0 as usize].rt
     }
 
-    /// The scalar context the element offers a bound or element operand (a literal or `$N` adapts
-    /// to it); `None` for an element with no scalar member.
-    pub(crate) fn hint(self) -> Option<ScalarType> {
-        match self.col() {
-            crate::catalog::ColType::Scalar(s) => Some(*s),
-            _ => None,
-        }
-    }
-
     /// The scalar the element's class computes and keys at: its scalar member, or its class's
     /// carrier.
     fn carrier(self) -> ScalarType {
@@ -210,6 +198,12 @@ impl RangeElem {
         match self.col() {
             crate::catalog::ColType::Scalar(s) => {
                 crate::executor::store_value(v, *s, crate::executor::Typmod::NONE, false, label, iz)
+            }
+            // A built-in element's own inline value (a date's) is the element as it stands.
+            crate::catalog::ColType::Host(u)
+                if u.entry.preloaded() && u.entry.value_kind.is_some_and(|k| k.holds(&v)) =>
+            {
+                Ok(v)
             }
             c => crate::executor::coerce_for_store(
                 v,
@@ -239,7 +233,7 @@ impl RangeElem {
                 &u.entry,
                 false,
                 "range bound",
-                iz.casing(),
+                Some(iz),
             ),
             _ => unreachable!("a range element is a built-in scalar or entry"),
         }

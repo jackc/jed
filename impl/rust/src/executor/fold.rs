@@ -446,10 +446,16 @@ const FOLD_MAX_CALL_BYTES: i64 = 1024;
 fn fold_operands_constant(e: &RExpr) -> bool {
     match e {
         // Text → date / timestamp / interval parses the clock-relative specials (date.md §6).
-        RExpr::Cast { inner, target, .. } => {
+        RExpr::Cast {
+            inner,
+            target,
+            to_entry,
+            ..
+        } => {
             fold_constant(inner)
                 && !(matches!(**inner, RExpr::ConstText(_) | RExpr::ConstBpchar(_))
-                    && (target.is_date() || target.is_timestamp() || target.is_interval()))
+                    && (target.is_interval()
+                        || to_entry.as_ref().is_some_and(|h| h.is_timestamp())))
         }
         RExpr::Neg { operand, .. } | RExpr::IsNull { operand, .. } => fold_constant(operand),
         RExpr::Not(x, _) => fold_constant(x),

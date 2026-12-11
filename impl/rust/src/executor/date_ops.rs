@@ -215,18 +215,14 @@ pub(crate) fn date_midnight_micros(d: i32) -> Result<i64> {
 /// reserved sentinel traps `22008`), `date − date → i32` (days between; an ±infinity operand traps
 /// `22008`, "cannot subtract infinite dates"; a difference beyond i32 traps `22008`), and
 /// `date ± interval → timestamp` (the date widens to midnight, then the timestamp ± interval
-/// calendar shift). The resolver guarantees a Date operand is present and settled `result`.
-pub(crate) fn eval_date_arith(
-    op: ArithOp,
-    a: Value,
-    b: Value,
-    result: ScalarType,
-) -> Result<Value> {
+/// calendar shift), dispatched on the operands' kinds. The resolver guarantees a Date operand is
+/// present.
+pub(crate) fn eval_date_arith(op: ArithOp, a: Value, b: Value) -> Result<Value> {
     use crate::date::{NEG_INFINITY as D_NEG, POS_INFINITY as D_POS};
     let dt_oflow = |msg: &'static str| EngineError::new(SqlState::DatetimeFieldOverflow, msg);
 
     // date ± interval → timestamp: widen the date to midnight micros, then the calendar shift.
-    if matches!(result, ScalarType::Timestamp) {
+    if matches!(a, Value::Interval(_)) || matches!(b, Value::Interval(_)) {
         let (d, iv) = match (a, b) {
             (Value::Date(d), Value::Interval(iv)) | (Value::Interval(iv), Value::Date(d)) => {
                 (d, iv)

@@ -996,7 +996,7 @@ fn gin_value_fits(ct: &ColType, v: &Value) -> bool {
         // The preloaded uuid's and bytea's inline values (host-types.md §2.2).
         (ColType::Host(h), Value::Uuid(_)) => h.entry.is_uuid(),
         (ColType::Host(h), Value::Bytea(_)) => h.entry.is_bytea(),
-        // A built-in's inline value (time's): its codec's kind (builtin-registration.md §3.6 item 5).
+        // A built-in's inline value (date's, time's): its codec's kind (builtin-registration.md §3.6 item 5).
         (ColType::Host(h), v) if h.entry.inline_scalarless().is_some_and(|k| k.holds(v)) => true,
         (ColType::Host(_), _) => false,
         // A composite field is never the top-level fixed-width decimal slot.
@@ -1008,9 +1008,6 @@ fn gin_value_fits(ct: &ColType, v: &Value) -> bool {
             Value::Bool(_) => *s == ScalarType::Bool,
             Value::Decimal(_) => *s == ScalarType::Decimal,
             Value::Bytea(_) => *s == ScalarType::CarrierVarbytes,
-            Value::Timestamp(_) => *s == ScalarType::Timestamp,
-            Value::Timestamptz(_) => *s == ScalarType::Timestamptz,
-            Value::Date(_) => *s == ScalarType::Date,
             Value::Float32(_) => *s == ScalarType::Float32,
             Value::Float64(_) => *s == ScalarType::Float64,
             _ => false,

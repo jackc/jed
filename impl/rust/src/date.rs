@@ -42,12 +42,6 @@ pub fn date_clock_special(input: &str) -> Option<(i32, bool)> {
     }
 }
 
-/// Whether `input` names a CLOCK-RELATIVE special — `'today'`/`'now'`/`'tomorrow'`/`'yesterday'`,
-/// but not `'epoch'` (a foldable constant).
-pub fn date_clock_is_relative(input: &str) -> bool {
-    matches!(date_clock_special(input), Some((_, false)))
-}
-
 /// Build a date from its `(year, month, day)` fields — PostgreSQL's `make_date`, the
 /// `make_timestamp` sibling (spec/design/functions.md §11). A negative year is BC; year zero, a
 /// bad month/day-for-month, or a day count beyond the finite i32 window traps `22008` (PG "date

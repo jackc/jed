@@ -846,7 +846,12 @@ pub(crate) fn resolve_make_timestamp(
         params.attempt_unsafe |= desc.volatility == "volatile";
     }
     let (func, result) = if name == "make_date" {
-        (ScalarFunc::MakeDate, ScalarType::Date)
+        // date has no scalar member: the node computes over its class's carrier, and its result is
+        // the entry (builtin-registration.md §3.6 item 5).
+        (
+            ScalarFunc::MakeDate,
+            crate::host_type::date_entry().carrier(),
+        )
     } else if name == "make_time" {
         // time has no scalar member: the node computes over its class's carrier, and its result is
         // the entry (builtin-registration.md §3.6 item 5).
@@ -855,9 +860,18 @@ pub(crate) fn resolve_make_timestamp(
             crate::host_type::time_entry().carrier(),
         )
     } else if is_tz {
-        (ScalarFunc::MakeTimestamptz, ScalarType::Timestamptz)
+        // timestamptz has no scalar member either (builtin-registration.md §3.6 item 5).
+        (
+            ScalarFunc::MakeTimestamptz,
+            crate::host_type::timestamptz_entry().carrier(),
+        )
     } else {
-        (ScalarFunc::MakeTimestamp, ScalarType::Timestamp)
+        // timestamp has no scalar member: the node computes over its class's carrier, and its
+        // result is the entry (builtin-registration.md §3.6 item 5).
+        (
+            ScalarFunc::MakeTimestamp,
+            crate::host_type::timestamp_entry().carrier(),
+        )
     };
     Ok((
         RExpr::ScalarFunc {
@@ -868,10 +882,12 @@ pub(crate) fn resolve_make_timestamp(
             volatile: false,
             kreg: None,
         },
-        if func == ScalarFunc::MakeTime {
-            ResolvedType::time()
-        } else {
-            resolved_type_of(result)
+        match func {
+            ScalarFunc::MakeTime => ResolvedType::time(),
+            ScalarFunc::MakeDate => ResolvedType::date(),
+            ScalarFunc::MakeTimestamp => ResolvedType::timestamp(),
+            ScalarFunc::MakeTimestamptz => ResolvedType::timestamptz(),
+            _ => resolved_type_of(result),
         },
     ))
 }
@@ -1198,7 +1214,9 @@ pub(crate) fn match_host_literal<'r>(
                 // A numeric constant takes its literal coercions here too (an integer constant
                 // into a wider integer slot, arg-coercion.md §3), as PostgreSQL's int4 constant
                 // reaches an int8 operand.
-                !slot.is_host()
+                // A built-in with no scalar member takes none (builtin-registration.md §3.6
+                // item 5): its class's carrier is not its type.
+                matches!(slot, SigType::Scalar(_))
                     && is_numeric_literal_arg(&args[i])
                     && cheapest_coercion(&arg_source(&args[i], &tys[i]), |to| to == slot.scalar())
                         .is_some()
@@ -1262,7 +1280,7 @@ pub(crate) fn match_host_literal<'r>(
     }
     for (i, slot) in sig_of(id).iter().enumerate() {
         if !unknown[i] {
-            if !slot.is_host()
+            if matches!(slot, SigType::Scalar(_))
                 && sig_of_resolved(&tys[i]).as_ref() != Some(slot)
                 && is_numeric_literal_arg(&args[i])
             {
@@ -1572,7 +1590,12 @@ fn score_host(
             casts[i] = Some(hc.clone());
             continue;
         }
-        let (cost, to) = cheapest_coercion(src, |to| to == slot.scalar())?;
+        // A built-in with no scalar member is no coercion target (builtin-registration.md §3.6
+        // item 5): a value of its class's carrier is not one of its values.
+        let SigType::Scalar(want) = *slot else {
+            return None;
+        };
+        let (cost, to) = cheapest_coercion(src, |to| to == want)?;
         score += cost;
         positions(&mut targets, &mut casts);
         targets[i] = Some(to);
@@ -2436,9 +2459,6 @@ pub(crate) fn resolve_boolean_filter_unfolded(
         | ResolvedType::Text
         | ResolvedType::Bpchar
         | ResolvedType::Decimal
-        | ResolvedType::Timestamp
-        | ResolvedType::Timestamptz
-        | ResolvedType::Date
         | ResolvedType::Float(_)
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
@@ -2650,24 +2670,6 @@ pub(crate) fn rewind_probe(agg: &mut AggCtx, params: &mut ParamTypes, m: &ProbeM
     }
 }
 
-/// Resolve a date-context string literal naming one of the special values beyond ±infinity
-/// (date.md §6): `'epoch'` folds to the constant 1970-01-01 like any date literal, while the
-/// CLOCK-RELATIVE words `'today'` / `'now'` / `'tomorrow'` / `'yesterday'` become the STABLE
-/// `DateClock` node — the transaction clock's day in the session zone, computed at EVAL and never
-/// folded at resolve. (PostgreSQL folds the literal at parse — the frozen-'today'
-/// DEFAULT/index/prepared-statement footgun — a documented divergence; jed's node re-evaluates
-/// per execution, so a cached plan tracks the clock.) The node flags the plan non-immutable,
-/// exactly like the runtime text→date cast (42P17 in an index expression). `None` for an
-/// ordinary date string, which takes the caller's normal parse-to-constant path.
-fn date_clock_literal(s: &str, params: &mut ParamTypes) -> Option<(RExpr, ResolvedType)> {
-    let (offset_days, epoch) = crate::date::date_clock_special(s)?;
-    if epoch {
-        return Some((RExpr::ConstDate(0), ResolvedType::Date));
-    }
-    params.nonimmutable = true;
-    Some((RExpr::DateClock { offset_days }, ResolvedType::Date))
-}
-
 /// Run a resolve-time text-input fold (a string literal adapting to a datetime/container context) in
 /// the session zone, recording on `params` whether it read the zone ([`ParamTypes::note_input_zone`]).
 fn fold_in_session_zone<T>(
@@ -2799,6 +2801,36 @@ pub(crate) fn resolve_arg(
     resolve(scope, e, hint, agg, params)
 }
 
+/// Whether `t` is an inline built-in of an integer class or the interval class (date, time,
+/// interval): the element types whose scalar element casts survive their scalar member's
+/// retirement.
+fn inline_datetime_elem(t: &ResolvedType) -> bool {
+    matches!(t, ResolvedType::Host(h) if h.inline_scalarless().is_some()
+        && (h.is_int() || h.class() == crate::layout_gen::LayoutClass::Interval))
+}
+
+/// [`resolve_arg`] with `t` as the slot's type: a scalar's is `resolve_arg`'s hint; for a type with
+/// no scalar member (date, builtin-registration.md §3.6 item 5) a bare `$N` an earlier occurrence
+/// typed keeps its type, and any other operand resolves under `t` ([`resolve_under`]: a bare string
+/// literal read by its input, a bare `$N` typed as `t`).
+pub(crate) fn resolve_arg_adopting(
+    scope: &Scope,
+    e: &Expr,
+    t: &ResolvedType,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    if let Some(st) = super::host_signature::scalar_of_resolved(t) {
+        return resolve_arg(scope, e, Some(st), agg, params);
+    }
+    if let Expr::Param(n1, _) = e
+        && let Some(Some(_)) = params.types.get(*n1 as usize - 1)
+    {
+        return resolve_arg(scope, e, None, agg, params);
+    }
+    resolve_under(scope, e, t, agg, params)
+}
+
 /// Type an unknown-typed function argument as `ct` (functions.md §9.1): a bare `$N` records the
 /// type; a bare `NULL` keeps its node, now the NULL of that type. Returns the argument's new type.
 pub(crate) fn adopt_unknown_arg(
@@ -2875,11 +2907,16 @@ pub(crate) fn adapt_string_literal_to_container(
             let e = t.parse(s).map_err(|e| e.with_position(pos.0))?;
             Ok(Some((RExpr::ConstEnum(e), other.clone())))
         }
-        // A host type reads the literal by its input (host-types.md §3).
+        // A host type reads the literal by its input (host-types.md §3); a literal naming the
+        // transaction clock (`date`'s `'today'`) is its STABLE clock node (date.md §6).
         ResolvedType::Host(h) => {
-            let casing = super::host_resolve::session_casing(scope, h);
-            let v = crate::host_type::parse_host_in(h, s, casing)
+            if let Some(node) = super::host_resolve::host_clock_literal(h, s, Some(params)) {
+                return Ok(Some((node, other.clone())));
+            }
+            let iz = super::host_resolve::session_zone(scope, h);
+            let v = crate::host_type::parse_host_in(h, s, iz.as_ref())
                 .map_err(|e| e.with_position(pos.0))?;
+            super::host_resolve::note_session_zone(Some(params), iz.as_ref());
             Ok(Some((
                 super::host_resolve::host_const_node(v),
                 other.clone(),
@@ -5468,6 +5505,18 @@ pub(crate) fn cast_from_refusal(
             SqlState::FeatureNotSupported,
             "casting from an interval type is not supported yet",
         ),
+        // A cast from a date to anything but text, bpchar, timestamp, timestamptz and date is
+        // deferred (date.md §6).
+        Some(InlineKind::Date) => EngineError::new(
+            SqlState::FeatureNotSupported,
+            "casting from a date type is not supported yet",
+        ),
+        // A cast from a timestamp or a timestamptz to anything but text, bpchar, the datetime types
+        // and itself is deferred (timestamp.md §3).
+        Some(InlineKind::Timestamp | InlineKind::Timestamptz) => EngineError::new(
+            SqlState::FeatureNotSupported,
+            "casting from a timestamp type is not supported yet",
+        ),
         _ => unreachable!("no cast refusal for this value kind"),
     }
 }
@@ -5489,12 +5538,6 @@ pub(crate) fn resolved_type_of(ty: ScalarType) -> ResolvedType {
     } else if ty.is_carrier() {
         // A class carrier names no type (builtin-registration.md §3.6 item 5).
         unreachable!("a class carrier has no resolved type")
-    } else if ty.is_timestamp() {
-        ResolvedType::Timestamp
-    } else if ty.is_timestamptz() {
-        ResolvedType::Timestamptz
-    } else if ty.is_date() {
-        ResolvedType::Date
     } else if ty.is_float() {
         ResolvedType::Float(ty)
     } else {
@@ -6200,7 +6243,12 @@ pub(crate) fn host_array_ctor(
             let mut elem_types = Vec::with_capacity(items.len());
             for ((it, node), (ty, _)) in items.iter().zip(elems).zip(shapes) {
                 if matches!(it, Expr::Literal(Literal::Text(_), _)) {
-                    nodes.push(super::host_resolve::host_literal_const(scope, e, it)?);
+                    nodes.push(super::host_resolve::host_literal_const(
+                        scope,
+                        e,
+                        it,
+                        Some(params),
+                    )?);
                     elem_types.push(ResolvedType::Host(e.clone()));
                 } else if matches!(it, Expr::Param(..)) && e.preloaded() {
                     // A bare $N takes a built-in's type, as its scalar context gave it
@@ -6486,13 +6534,16 @@ fn resolve_array_cast_target(
             // §13.9): a preloaded one casts each element by the scalar element
             // cast (the pairs scalar_pair_castable admits), a registered one by
             // its function.
-            // A bytea element has no scalar member (builtin-registration.md §3.6 item 5): its
+            // A bytea element, or an inline built-in's of an integer or the interval class (date,
+            // time, interval), has no scalar member (builtin-registration.md §3.6 item 5): its
             // signature is its entry's, and of the scalar element casts it takes those every type
-            // takes, to text and bpchar.
+            // takes, to text and bpchar. (A json-family element's are not built yet: 0A000.)
             let src_scalar = resolved_to_scalar(src_elem);
             let src_sig = match src_scalar {
                 Some(s) => Some(SigType::Scalar(s)),
-                None if src_elem.is_bytea() => sig_of_resolved(src_elem),
+                None if src_elem.is_bytea() || inline_datetime_elem(src_elem) => {
+                    sig_of_resolved(src_elem)
+                }
                 None => None,
             };
             let entry = match (&src_sig, &elem_col) {
@@ -6525,8 +6576,7 @@ fn resolve_array_cast_target(
                             || src_scalar.is_some_and(|s| scalar_pair_castable(s, *tgt_s))) =>
                 {
                     // timestamptz elements render in the session zone (STABLE).
-                    params.nonimmutable |=
-                        src_scalar.is_some_and(|s| s.is_timestamptz()) && tgt_s.is_text();
+                    params.nonimmutable |= src_elem.is_timestamptz() && tgt_s.is_text();
                     Ok((
                         RExpr::ArrayCast {
                             inner: Box::new(rinner),
@@ -7360,32 +7410,10 @@ fn resolve_node(
             Ok((RExpr::ConstInt(*n), ResolvedType::Int(ty)))
         }),
         Expr::Literal(Literal::Text(s), _) => outline(|| {
-            // A string literal is text by default (collation `C`). It adapts to a TIMESTAMP/
-            // TIMESTAMPTZ context (parse the datetime,
-            // 22007/22008 — spec/design/timestamp.md). Any other context keeps it text.
+            // A string literal is text by default (collation `C`). It adapts to a TIMESTAMPTZ
+            // context (parse the datetime, 22007/22008 — spec/design/timestamp.md). Any other
+            // context keeps it text.
             match ctx {
-                Some(t) if t.is_timestamp() => Ok((
-                    RExpr::ConstTimestamp(parse_timestamp(s)?),
-                    ResolvedType::Timestamp,
-                )),
-                // An offset-less string reads in the SESSION zone, as PostgreSQL's timestamptz_in
-                // does (timezones.md §9.3).
-                Some(t) if t.is_timestamptz() => Ok((
-                    RExpr::ConstTimestamptz(fold_in_session_zone(scope, params, |iz| {
-                        iz.parse_timestamptz(s)
-                    })?),
-                    ResolvedType::Timestamptz,
-                )),
-                // A string adapts to a DATE context (parse the ISO date, dropping any time/offset;
-                // 22007/22008 — spec/design/date.md §2), exactly like timestamp adaptation. A
-                // clock-relative special ('today'/'now'/…) becomes the STABLE DateClock node
-                // instead of a constant (date.md §6).
-                Some(t) if t.is_date() => {
-                    if let Some((node, rt)) = date_clock_literal(s, params) {
-                        return Ok((node, rt));
-                    }
-                    Ok((RExpr::ConstDate(parse_date(s)?), ResolvedType::Date))
-                }
                 // A string adapts to an INTERVAL context (PostgreSQL's interval input,
                 // 22007/22008 — spec/design/interval.md), exactly like timestamp adaptation.
                 Some(t) if t.is_interval() => Ok((
@@ -7465,9 +7493,15 @@ fn resolve_node(
             // A host type name (`inet '10.0.0.1'`) reads the string by the type's input
             // (host-types.md §3).
             if let Some(h) = host_registry(scope).hosts.named(type_name) {
-                let casing = super::host_resolve::session_casing(scope, h);
-                let v = crate::host_type::parse_host_in(h, text, casing)
+                // DATE 'today' / DATE 'now' / … — a literal naming the transaction clock is its
+                // STABLE clock node (date.md §6).
+                if let Some(node) = super::host_resolve::host_clock_literal(h, text, Some(params)) {
+                    return Ok((node, ResolvedType::Host(h.clone())));
+                }
+                let iz = super::host_resolve::session_zone(scope, h);
+                let v = crate::host_type::parse_host_in(h, text, iz.as_ref())
                     .map_err(|e| e.with_position(pos.0))?;
+                super::host_resolve::note_session_zone(Some(params), iz.as_ref());
                 return Ok((
                     super::host_resolve::host_const_node(v),
                     ResolvedType::Host(h.clone()),
@@ -7489,13 +7523,6 @@ fn resolve_node(
                 .map_err(|e| e.with_position(pos.0));
             }
             let (target, _) = resolve_type_and_typmod(type_name, &None)?;
-            // DATE 'today' / DATE 'now' / … — the clock-relative specials become the STABLE
-            // DateClock node, exactly like the ctx-adaptation form (date.md §6).
-            if target.is_date()
-                && let Some((node, rt)) = date_clock_literal(text, params)
-            {
-                return Ok((node, rt));
-            }
             fold_in_session_zone(scope, params, |iz| {
                 coerce_string_literal(text, target, Typmod::NONE, iz)
             })
@@ -7625,13 +7652,13 @@ fn resolve_node(
             // is not validated — a documented narrow edge vs. PG, which still errors on a bad field).
             if !matches!(src_t, ResolvedType::Null) {
                 let probe = match src_t {
-                    ResolvedType::Timestamp => ExtractSrc::Timestamp(0),
-                    ResolvedType::Timestamptz => ExtractSrc::Timestamptz {
+                    ref t if t.is_timestamp() => ExtractSrc::Timestamp(0),
+                    ref t if t.is_timestamptz() => ExtractSrc::Timestamptz {
                         instant: 0,
                         local: 0,
                         offset_secs: 0,
                     },
-                    ResolvedType::Date => ExtractSrc::Date(0),
+                    ref t if t.is_date() => ExtractSrc::Date(0),
                     ref t if t.is_time() => ExtractSrc::Time(0),
                     ref t if t.is_interval() => ExtractSrc::Interval(crate::interval::Interval {
                         months: 0,
@@ -7652,8 +7679,7 @@ fn resolve_node(
                 // Validate field-for-type (0A000 / 22023); the value is discarded.
                 extract_field(field, probe)?;
             }
-            params.nonimmutable |=
-                matches!(src_t, ResolvedType::Timestamptz) && !field.eq_ignore_ascii_case("epoch");
+            params.nonimmutable |= src_t.is_timestamptz() && !field.eq_ignore_ascii_case("epoch");
             Ok((
                 RExpr::Extract {
                     field: field.clone(),
@@ -7762,105 +7788,18 @@ fn resolve_node(
                     let (target, tm) = resolve_type_and_typmod(type_name, type_mod)?;
                     let typmod = tm.decimal;
                     let varchar_len = tm.varchar_len;
-                    // A `timestamp(p)` / `timestamptz(p)` / qualified-interval target rounds or cuts the
-                    // converted value — PostgreSQL's `timestamp_scale` / `interval_scale` (timestamp.md §8,
-                    // interval.md §6.1): a non-literal operand gets a scaling `Cast` over its conversion.
-                    let scale = |node: RExpr| match tm.temporal {
-                        Some(t) => RExpr::Cast {
-                            inner: Box::new(node),
-                            target,
-                            typmod: None,
-                            varchar_len: None,
-                            trap: TrapClass::May,
-                            temporal: Some(t),
-                            kreg: None,
-                            to_entry: None,
-                        },
-                        None => node,
-                    };
                     // A string LITERAL operand is coerced to the target at resolve — `CAST('42' AS int)`,
                     // the same primitive as the `type 'string'` typed literal (grammar.md §36, types.md §5).
                     // This is the ONLY text→T cast admitted ahead of the general cast slice; a non-literal
                     // text operand still falls through to the deferred 0A000 below. A `varchar(n)` target
                     // truncates the literal to n code points (types.md §15).
                     if let Expr::Literal(Literal::Text(s), pos) = inner.as_ref() {
-                        // 'today'::date / CAST('now' AS date) — the clock-relative specials become the
-                        // STABLE DateClock node, exactly like the ctx-adaptation form (date.md §6).
-                        if target.is_date()
-                            && let Some((node, rt)) = date_clock_literal(s, params)
-                        {
-                            return Ok((node, rt));
-                        }
                         // The literal's input error points at the literal (PostgreSQL coerces it at parse
                         // time — spec/design/error-fields.md §10.2).
                         return fold_in_session_zone(scope, params, |iz| {
                             coerce_string_literal(s, target, tm, iz)
                         })
                         .map_err(|e| e.with_position(pos.0));
-                    }
-                    // Datetime casts (timezones.md §9.3, types.md §5): a `timestamp`/`timestamptz`/`date`
-                    // TARGET from another datetime family or from runtime text. A same-family cast is the
-                    // identity; a cross-family or text cast becomes a `DateConvert` node (the zone-crossing
-                    // ones read the session zone at eval); any other source is a forbidden pair (42804).
-                    // `text`-literal operands and bind params are handled above / just below. A `NULL`
-                    // operand adapts to the target.
-                    if target.is_timestamp() || target.is_timestamptz() || target.is_date() {
-                        if matches!(inner.as_ref(), Expr::Param(_, _)) {
-                            // `$1::timestamp` declares the parameter as the target type (the cast-target
-                            // parameter-typing case, api.md §5), exactly like the generic path below.
-                            let (rinner, _) = resolve(scope, inner, Some(target), agg, params)?;
-                            return Ok((scale(rinner), resolved_type_of(target)));
-                        }
-                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                        let to_rt = resolved_type_of(target);
-                        return match ity {
-                            ResolvedType::Null => Ok((rinner, to_rt)),
-                            ResolvedType::Timestamp if target.is_timestamp() => {
-                                Ok((scale(rinner), ity))
-                            }
-                            ResolvedType::Timestamptz if target.is_timestamptz() => {
-                                Ok((scale(rinner), ity))
-                            }
-                            ResolvedType::Date if target.is_date() => Ok((rinner, ity)),
-                            ResolvedType::Timestamp
-                            | ResolvedType::Timestamptz
-                            | ResolvedType::Date => {
-                                params.nonimmutable |= matches!(ity, ResolvedType::Timestamptz)
-                                    || target.is_timestamptz();
-                                Ok((
-                                    scale(RExpr::DateConvert {
-                                        inner: Box::new(rinner),
-                                        to: DateTarget::of_scalar(target),
-                                    }),
-                                    to_rt,
-                                ))
-                            }
-                            ResolvedType::Text | ResolvedType::Bpchar => {
-                                // The runtime text → date / timestamp / timestamptz casts (date.md §6,
-                                // types.md §5): a NON-literal text source (a string LITERAL operand was folded
-                                // by `coerce_string_literal` above) parses per row via the literal's own parser
-                                // (22007/22008 per row); text → timestamptz reads an offset-less string in the
-                                // session zone. STABLE, not immutable — like PostgreSQL's date_in /
-                                // timestamp_in / timestamptz_in — so it flags the plan non-immutable (42P17 in
-                                // an index expression, as in PG).
-                                params.nonimmutable = true;
-                                Ok((
-                                    scale(RExpr::DateConvert {
-                                        inner: Box::new(rinner),
-                                        to: DateTarget::of_scalar(target),
-                                    }),
-                                    to_rt,
-                                ))
-                            }
-                            ResolvedType::Enum(_) => {
-                                Err(enum_cast_error(&ity, target.canonical_name()))
-                            }
-                            _ => Err(type_error(format!(
-                                "cannot cast {} to {}",
-                                ity.type_name(),
-                                target.canonical_name()
-                            ))),
-                        };
                     }
                     // Casting TO text (casts.toml, types.md §5): every built-in scalar renders its own output
                     // form, the text a result cell shows — json verbatim, jsonb canonical, uuid lowercase,
@@ -7993,21 +7932,6 @@ fn resolve_node(
                         // is non-literal (a column / expression). Fall through to the numeric `Cast` node.
                         // A bpchar source reads its padded string the same way (bpchar.md §6).
                         ResolvedType::Text | ResolvedType::Bpchar => {}
-                        // Casting FROM a timestamp is likewise deferred (0A000).
-                        ResolvedType::Timestamp | ResolvedType::Timestamptz => {
-                            return Err(EngineError::new(
-                                SqlState::FeatureNotSupported,
-                                "casting from a timestamp type is not supported yet",
-                            ));
-                        }
-                        // Casting FROM a date is likewise deferred (0A000; date↔timestamp unblocks the
-                        // cross-family comparison — spec/design/date.md §4/§6).
-                        ResolvedType::Date => {
-                            return Err(EngineError::new(
-                                SqlState::FeatureNotSupported,
-                                "casting from a date type is not supported yet",
-                            ));
-                        }
                         // An enum casts only to text / varchar / itself (enum.md §2): 42846.
                         ResolvedType::Enum(_) => {
                             return Err(enum_cast_error(&ity, target.canonical_name()));
@@ -9707,22 +9631,18 @@ pub(crate) fn cast_to_text(
         }),
         // bpchar → text strips the trailing spaces (bpchar.md §6).
         ResolvedType::Bpchar => Ok(cast(rinner)),
-        // timestamptz → text reads the session zone, so it is STABLE (42P17 in an index
-        // expression), as PG's timestamptz_out is.
-        ResolvedType::Timestamptz => {
-            params.nonimmutable = true;
-            Ok(cast(rinner))
-        }
         ResolvedType::Int(_)
         | ResolvedType::Decimal
         | ResolvedType::Float(_)
-        | ResolvedType::Bool
-        | ResolvedType::Timestamp
-        | ResolvedType::Date => Ok(cast(rinner)),
+        | ResolvedType::Bool => Ok(cast(rinner)),
         // host → text / varchar(n) runs the type's output (host-types.md §5.1; the preloaded
         // uuid's is uuid_out, §2.2): immutable, and trap-free with equal results for equal values
-        // (layout-classes.md §13.1, [`cast_trap_class`]).
-        ResolvedType::Host(_) => Ok(cast(rinner)),
+        // (layout-classes.md §13.1, [`cast_trap_class`]). timestamptz → text reads the session
+        // zone, so it is STABLE (42P17 in an index expression), as PG's timestamptz_out is.
+        ResolvedType::Host(ref h) => {
+            params.nonimmutable |= h.is_timestamptz();
+            Ok(cast(rinner))
+        }
         // array → text (spec/design/array.md §7): `array_out` renders `{…}` per row. Explicit
         // only — like the scalar casts above. Handled by `ArrayCast`. A `timestamptz` anywhere in
         // the element type renders in the session zone, so the cast is then STABLE (timezones.md

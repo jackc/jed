@@ -846,7 +846,12 @@ fn slot_conversion(
         let hc = reg.hosts.implicit_cast(own.as_ref()?, &sl.sig)?;
         return Some((hc.cost, sig_resolved(reg, &sl.sig), Some(hc.clone()), false));
     }
-    let (c, _) = cheapest_coercion(&a.src, |to| to == sl.sig.scalar())?;
+    // A built-in with no scalar member (date, timestamp, …) is no coercion target: a value of its
+    // class's carrier is not one of its values (builtin-registration.md §3.6 item 5).
+    let SigType::Scalar(target) = sl.sig else {
+        return None;
+    };
+    let (c, _) = cheapest_coercion(&a.src, |to| to == target)?;
     Some((c, sig_resolved(reg, &sl.sig), None, false))
 }
 

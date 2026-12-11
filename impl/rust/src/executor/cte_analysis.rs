@@ -979,9 +979,6 @@ pub(crate) fn type_from_resolved(rt: &ResolvedType) -> Result<Type> {
         ResolvedType::Text | ResolvedType::Null => Type::Scalar(ScalarType::Text),
         ResolvedType::Bpchar => Type::Scalar(ScalarType::Bpchar),
         ResolvedType::Decimal => Type::Scalar(ScalarType::Decimal),
-        ResolvedType::Timestamp => Type::Scalar(ScalarType::Timestamp),
-        ResolvedType::Timestamptz => Type::Scalar(ScalarType::Timestamptz),
-        ResolvedType::Date => Type::Scalar(ScalarType::Date),
         ResolvedType::Composite(r) => match &r.name {
             Some(n) => Type::Composite(crate::types::CompositeRef { name: n.clone() }),
             // An anonymous `ROW(…)` column carries its shape inline (composite.md §1).
@@ -1001,12 +998,13 @@ pub(crate) fn type_from_resolved(rt: &ResolvedType) -> Result<Type> {
     })
 }
 
-/// Whether an expression key's result is of an integer layout class with a scalar member (an
-/// integer, date, timestamp or timestamptz), whose i64 bucket the integer GROUP BY lane keys by.
+/// Whether an expression key's result is of an integer layout class with an inline value (an
+/// integer, or a built-in of an integer class: date, time, timestamp, timestamptz), whose i64
+/// bucket the integer GROUP BY lane keys by.
 pub(crate) fn integer_lane_result(t: &ResolvedType) -> bool {
     match t {
         ResolvedType::Int(s) => s.class_integer(),
-        ResolvedType::Date | ResolvedType::Timestamp | ResolvedType::Timestamptz => true,
+        ResolvedType::Host(h) => h.preloaded() && h.value_kind.is_some() && h.is_int(),
         _ => false,
     }
 }

@@ -812,9 +812,6 @@ fn statistics_key_value(value: Value, ty: &Type) -> Option<Value> {
                     | (ScalarType::Text, Value::Text(_))
                     | (ScalarType::Bpchar, Value::Bpchar(_))
                     | (ScalarType::Decimal, Value::Decimal(_))
-                    | (ScalarType::Timestamp, Value::Timestamp(_))
-                    | (ScalarType::Timestamptz, Value::Timestamptz(_))
-                    | (ScalarType::Date, Value::Date(_))
                     | (ScalarType::Float32, Value::Float32(_))
                     | (ScalarType::Float64, Value::Float64(_))
             ) =>
@@ -932,11 +929,14 @@ fn statistics_comparison_rows(
     }
 }
 
-fn statistics_bound_value(src: &BoundSrc, ty: ScalarType) -> Option<Value> {
+/// The value a constant bound source probes a column of type `col` with: a timestamp-family
+/// constant is the column's own kind (timestamp's or timestamptz's, both seeking by the int64 class's
+/// carrier).
+fn statistics_bound_value(src: &BoundSrc, col: &Type) -> Option<Value> {
     Some(match src {
         BoundSrc::Int(value) => Value::Int(*value),
         BoundSrc::Bool(value) => Value::Bool(*value),
-        BoundSrc::Timestamp(value) if ty == ScalarType::Timestamptz => Value::Timestamptz(*value),
+        BoundSrc::Timestamp(value) if col.is_timestamptz() => Value::Timestamptz(*value),
         BoundSrc::Timestamp(value) => Value::Timestamp(*value),
         BoundSrc::Date(value) => Value::Date(*value),
         BoundSrc::Time(value) => Value::Time(*value),
@@ -978,7 +978,7 @@ pub(crate) fn statistics_bound_source_selectivity(
             current.rows,
         ));
     };
-    let value = statistics_bound_value(&source, key_type)?;
+    let value = statistics_bound_value(&source, &rel.table.columns[column].ty)?;
     let key = statistics_value_key(&value, rel, column, catalog)?;
     Some(statistics_fraction(
         statistics_comparison_rows(&current, op, &key),
@@ -1007,10 +1007,11 @@ pub(crate) fn statistics_bound_terms_selectivity(
     if let (Some(lower), Some(upper)) = (lower, upper) {
         let current = current_column_statistics(rel, column, catalog)?;
         let key_type = rel.table.columns[column].ty.scalar();
+        let col_ty = &rel.table.columns[column].ty;
         let lower_value =
-            statistics_bound_value(&*estimator_bound_value(&lower.src, key_type)?, key_type)?;
+            statistics_bound_value(&*estimator_bound_value(&lower.src, key_type)?, col_ty)?;
         let upper_value =
-            statistics_bound_value(&*estimator_bound_value(&upper.src, key_type)?, key_type)?;
+            statistics_bound_value(&*estimator_bound_value(&upper.src, key_type)?, col_ty)?;
         let lower_probe = statistics_value_key(&lower_value, rel, column, catalog)?;
         let upper_probe = statistics_value_key(&upper_value, rel, column, catalog)?;
         let mcv_rows = current.mcv.iter().fold(0i64, |sum, (key, rows)| {

@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use jed::value::Value;
 use jed::{
-    CastContext, EngineError, Environment, HostAggregate, HostCast, HostContext, HostFunction,
-    HostIntClass, HostType, Lane, LaneError, LaneOut, MemoryOptions, Outcome, ScalarType, Session,
-    SessionOptions, SqlState, Volatility,
+    CastContext, DeclaredType, EngineError, Environment, HostAggregate, HostCast, HostContext,
+    HostFunction, HostIntClass, HostType, Lane, LaneError, LaneOut, MemoryOptions, Outcome,
+    ScalarType, Session, SessionOptions, SqlState, Volatility,
 };
 
 fn db_ext(environment: Environment, stmts: &[&str]) -> Session {
@@ -218,9 +218,12 @@ fn host_context_charges_through_a_batch_of_one_call() {
 /// collation, the transaction clock or the random source.
 fn context_reader(name: &str, v: Volatility, input: &'static str) -> HostFunction {
     let (args, result) = match input {
-        "collation" => (vec![ScalarType::Text], ScalarType::Text),
-        "clock" => (vec![], ScalarType::Timestamptz),
-        _ => (vec![ScalarType::Int64], ScalarType::Int64),
+        "collation" => (vec![ScalarType::Text], DeclaredType::from(ScalarType::Text)),
+        "clock" => (vec![], DeclaredType::from("timestamptz")),
+        _ => (
+            vec![ScalarType::Int64],
+            DeclaredType::from(ScalarType::Int64),
+        ),
     };
     HostFunction::new(
         name,

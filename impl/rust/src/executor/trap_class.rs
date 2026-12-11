@@ -46,8 +46,6 @@ fn resolved_scalar_name(t: &ResolvedType) -> Option<&'static str> {
         ResolvedType::Host(h) if h.preloaded() => {
             return crate::host_type::preloaded_named(&h.name).map(|e| e.name.as_str());
         }
-        ResolvedType::Timestamp => "timestamp",
-        ResolvedType::Date => "date",
         _ => return None,
     })
 }

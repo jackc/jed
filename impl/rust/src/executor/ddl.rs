@@ -1543,19 +1543,10 @@ impl Engine {
                 (None, None, None)
             } else {
                 let sty = ty.scalar();
-                // A clock-relative date string DEFAULT ('today'/'now'/…) must NOT fold at CREATE
-                // TABLE: it routes to the EXPRESSION path below, re-resolved to the STABLE
-                // DateClock node and evaluated per INSERT — where PostgreSQL folds the literal to
-                // the table-creation day, the documented fold-footgun divergence (date.md §6).
-                // 'epoch' and every ordinary date string stay foldable constants.
-                let clock_default = sty.is_date()
-                    && matches!(&def.default, Some(d)
-                        if matches!(&d.expr, Expr::Literal(Literal::Text(s), _)
-                            if crate::date::date_clock_is_relative(s)));
                 match &def.default {
                     None => (None, None, None),
                     Some(d) => match &d.expr {
-                        Expr::Literal(lit, _) if !clock_default => (
+                        Expr::Literal(lit, _) => (
                             Some(
                                 store_value(
                                     literal_to_value_for(lit, sty)?,
@@ -1799,9 +1790,6 @@ impl Engine {
                 | ResolvedType::Text
                 | ResolvedType::Bpchar
                 | ResolvedType::Decimal
-                | ResolvedType::Timestamp
-                | ResolvedType::Timestamptz
-                | ResolvedType::Date
                 | ResolvedType::Float(_)
                 | ResolvedType::Composite(_)
                 | ResolvedType::Array(_)
@@ -5276,15 +5264,31 @@ impl Engine {
         }
         match ty {
             Type::Composite(_) | Type::Enum(_) | Type::Host(_) => {
+                // A bare literal over a built-in's entry converts now, as a constant default does
+                // (the scalar arm below): its conversion error is the DDL's; the text is still
+                // what persists. A literal naming the transaction clock (date's 'today') stays an
+                // expression (date.md §6).
+                if let Type::Host(h) = ty
+                    && let Some(e) = h.entry.as_ref().filter(|e| e.inline_scalarless().is_some())
+                    && let Expr::Literal(lit, _) = &def.expr
+                    && !matches!(lit, Literal::Text(t) if e.clock_special(t))
+                {
+                    coerce_for_store(
+                        literal_to_value(lit),
+                        &ColType::Host(HostUse::of(e.clone())),
+                        Typmod::NONE,
+                        false,
+                        name,
+                        &self.input_zone(),
+                    )
+                    .map_err(assignment_hint)?;
+                }
                 Ok(Some(self.build_container_default(ty, name, def)?))
             }
             Type::Scalar(sty) => {
                 // A bare literal converts now, as a constant default does — its conversion error
                 // (`'x'` for an integer is 22P02) is the DDL's; the text is still what persists.
-                if let Expr::Literal(lit, _) = &def.expr
-                    && !(sty.is_date()
-                        && matches!(lit, Literal::Text(t) if crate::date::date_clock_is_relative(t)))
-                {
+                if let Expr::Literal(lit, _) = &def.expr {
                     store_value(
                         literal_to_value_for(lit, *sty)?,
                         *sty,
@@ -5347,6 +5351,16 @@ impl Engine {
             return Ok(None);
         };
         let entry = h.entry_or_placeholder();
+        if let Literal::Text(t) = lit
+            && entry.clock_relative(t)
+        {
+            // A literal naming the transaction clock (date's 'today'/'now'/…) must NOT fold at
+            // CREATE TABLE: it is an EXPRESSION default, re-resolved to the STABLE clock node and
+            // evaluated per INSERT — where PostgreSQL folds the literal to the table-creation day,
+            // the documented fold-footgun divergence (date.md §6). 'epoch' and every ordinary
+            // string stay constants.
+            return Ok(None);
+        }
         let rule = entry.class_rule.is_some();
         let v = coerce_for_store(
             literal_to_value(lit),
@@ -5399,11 +5413,7 @@ impl Engine {
             ));
         };
         let sty = *sty;
-        let clock_default = sty.is_date()
-            && matches!(&def.expr, Expr::Literal(Literal::Text(s), _) if crate::date::date_clock_is_relative(s));
-        if let Expr::Literal(lit, _) = &def.expr
-            && !clock_default
-        {
+        if let Expr::Literal(lit, _) = &def.expr {
             return Ok((
                 Some(
                     store_value(

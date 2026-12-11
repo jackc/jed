@@ -233,15 +233,48 @@ pub(crate) fn host_exact_sig_match<'r>(
 }
 
 /// A bare string literal read as a host type's input (a host-type constant), in `scope`'s session
-/// ([`crate::host_type::parse_host_in`]).
-pub(crate) fn host_literal_const(scope: &Scope, e: &HostEntry, arg: &Expr) -> Result<RExpr> {
+/// ([`crate::host_type::parse_host_in`]). A literal naming the transaction clock (`date`'s
+/// `'today'`) is its STABLE clock node ([`host_clock_literal`]), which flags `params` (when given)
+/// non-immutable.
+pub(crate) fn host_literal_const(
+    scope: &Scope,
+    e: &HostEntry,
+    arg: &Expr,
+    params: Option<&mut ParamTypes>,
+) -> Result<RExpr> {
     let Expr::Literal(Literal::Text(s), _) = arg else {
         unreachable!("a host literal constant reads a bare string literal")
     };
-    let v = crate::host_type::parse_host_in(e, s, session_casing(scope, e))
+    let mut params = params;
+    if let Some(node) = host_clock_literal(e, s, params.as_deref_mut()) {
+        return Ok(node);
+    }
+    let iz = session_zone(scope, e);
+    let v = crate::host_type::parse_host_in(e, s, iz.as_ref())
         .map_err(|err| err.with_position(arg.location().0))?;
+    note_session_zone(params, iz.as_ref());
     // A scalarless inline built-in's value (json's, jsonpath's) is the constant of its inline kind.
     Ok(value_to_rexpr(&v))
+}
+
+/// The node of a literal of `e` that names the transaction clock (its codec's clock literal:
+/// `date`'s `'today'`, `'now'`, `'tomorrow'`, `'yesterday'`, date.md §6) — the STABLE
+/// [`RExpr::DateClock`] node, computed at evaluation and never folded, which flags the plan
+/// non-immutable (42P17 in an index expression; PostgreSQL folds the literal at parse, a documented
+/// divergence) — or the constant of `'epoch'`; `None` for any other literal or type.
+pub(crate) fn host_clock_literal(
+    e: &HostEntry,
+    text: &str,
+    params: Option<&mut ParamTypes>,
+) -> Option<RExpr> {
+    let (offset_days, epoch) = (e.clock_literal?)(text)?;
+    if epoch {
+        return Some(RExpr::ConstDate(0));
+    }
+    if let Some(p) = params {
+        p.nonimmutable = true;
+    }
+    Some(RExpr::DateClock { offset_days })
 }
 
 /// The constant node of a typed literal, a sibling's literal or a composite literal's field a host
@@ -250,21 +283,30 @@ pub(crate) fn host_literal_const(scope: &Scope, e: &HostEntry, arg: &Expr) -> Re
 pub(crate) fn host_const_node(v: Value) -> RExpr {
     match v {
         Value::JsonPath(s) => RExpr::ConstJsonPath(s),
+        Value::Date(d) => RExpr::ConstDate(d),
+        Value::Timestamp(m) => RExpr::ConstTimestamp(m),
+        Value::Timestamptz(m) => RExpr::ConstTimestamptz(m),
         Value::Time(t) => RExpr::ConstTime(t),
         Value::Interval(iv) => RExpr::ConstInterval(iv),
         v => RExpr::ConstHost(v),
     }
 }
 
-/// The session's casing table for a literal read of `e` in `scope`, `None` when `e`'s input reads
-/// no session (only a codec with a session input reads it: jsonpath's, builtin-registration.md
-/// §3.6 item 5).
-pub(crate) fn session_casing<'s>(
-    scope: &'s Scope,
-    e: &HostEntry,
-) -> Option<&'s crate::collation::PropertyTable> {
-    e.session_input?;
-    scope.catalog.session.env.property()
+/// The session input context for a literal read of `e` in `scope` (its casing table and time zone),
+/// `None` when `e`'s input reads no session (only a codec with a session or a zone input reads it:
+/// jsonpath's, timestamptz's, builtin-registration.md §3.6 item 5). A caller notes the zone consult
+/// it records ([`note_session_zone`]).
+pub(crate) fn session_zone<'s>(scope: &'s Scope, e: &HostEntry) -> Option<InputZone<'s>> {
+    e.reads_session().then(|| scope.catalog.input_zone())
+}
+
+/// Record a literal read's zone consult in `params` ([`ParamTypes::note_input_zone`]): an
+/// offset-less timestamptz read in the session zone keeps the plan uncacheable and non-immutable
+/// (timezones.md §9.3).
+pub(crate) fn note_session_zone(params: Option<&mut ParamTypes>, iz: Option<&InputZone>) {
+    if let (Some(params), Some(iz)) = (params, iz) {
+        params.note_input_zone(iz);
+    }
 }
 
 /// Resolve `e` with built-in type entry `h` (one with no scalar member: json, builtin-registration.md
@@ -280,7 +322,7 @@ pub(crate) fn resolve_adopting_entry(
 ) -> Result<(RExpr, ResolvedType)> {
     match e {
         Expr::Literal(Literal::Text(_), _) => Ok((
-            host_literal_const(scope, h, e)?,
+            host_literal_const(scope, h, e, Some(params))?,
             ResolvedType::Host(h.clone()),
         )),
         Expr::Param(n1, _) => resolve_param_node(
@@ -310,7 +352,7 @@ pub(crate) fn adopt_host_slot(
         // A host type's, or a built-in with no scalar member's (uuid, bytea), input.
         if matches!(slot, SigType::Host(_)) {
             let e = registry.sig_entry(slot).expect("a host type");
-            *r = host_literal_const(scope, &e, arg)?;
+            *r = host_literal_const(scope, &e, arg, Some(params))?;
             return Ok(ResolvedType::Host(e));
         }
         let (node, t) = resolve(scope, arg, Some(slot.scalar()), agg, params)?;
@@ -1326,6 +1368,21 @@ pub(crate) fn resolve_host_cast(
             return resolve_cast_to_time(scope, registry, h, inner, type_mod, agg, params)
                 .map(Some);
         }
+        if h.is_timestamp() {
+            // A cast into timestamp (timestamp.md §3, timezones.md §9.3), its typmod the codec's.
+            return resolve_cast_to_timestamp(scope, registry, h, inner, type_mod, agg, params)
+                .map(Some);
+        }
+        if h.is_timestamptz() {
+            // A cast into timestamptz (timestamp.md §3, timezones.md §9.3), its typmod the codec's.
+            return resolve_cast_to_timestamptz(scope, registry, h, inner, type_mod, agg, params)
+                .map(Some);
+        }
+        if h.is_date() {
+            // A cast into date (date.md §6).
+            return resolve_cast_to_date(scope, registry, h, inner, type_mod, agg, params)
+                .map(Some);
+        }
         if h.is_interval() {
             // A cast into interval (interval.md §6), its typmod the codec's.
             return resolve_cast_to_interval(scope, registry, h, inner, type_mod, agg, params)
@@ -1500,23 +1557,271 @@ fn resolve_cast_to_time(
     match &ity {
         ResolvedType::Null => Ok((rinner, target)),
         t if t.is_time() => Ok((scale(rinner), target)),
-        t if matches!(
-            t,
-            ResolvedType::Text
-                | ResolvedType::Bpchar
-                | ResolvedType::Timestamp
-                | ResolvedType::Timestamptz
-        ) || t.is_interval() =>
+        t if matches!(t, ResolvedType::Text | ResolvedType::Bpchar)
+            || t.is_timestamptz()
+            || t.is_timestamp()
+            || t.is_interval() =>
         {
-            params.nonimmutable |= matches!(
-                ity,
-                ResolvedType::Text | ResolvedType::Bpchar | ResolvedType::Timestamptz
-            );
+            params.nonimmutable |=
+                matches!(ity, ResolvedType::Text | ResolvedType::Bpchar) || ity.is_timestamptz();
             Ok((
                 scale(RExpr::DateConvert {
                     inner: Box::new(rinner),
                     to: DateTarget::Time,
                 }),
+                target,
+            ))
+        }
+        ResolvedType::Enum(_) => Err(enum_cast_error(&ity, &h.name)),
+        _ => Err(type_error(format!(
+            "cannot cast {} to {}",
+            ity.type_name(),
+            h.name
+        ))),
+    }
+}
+
+/// Resolve a cast into `timestamp` (`h`), a built-in with no scalar member (builtin-registration.md
+/// §3.6 item 5; timestamp.md §3, timezones.md §9.3): a string literal is read by its input (a
+/// `timestamp(p)` target rounds the constant); runtime text / bpchar parses per row (STABLE — 42P17
+/// in an index expression, like PostgreSQL's timestamp_in); a date is its midnight (immutable); a
+/// timestamptz its wall clock in the session zone (stable); a timestamp operand is the identity (a
+/// `timestamp(p)` target rounds it). `$1::timestamp` declares the parameter as timestamp; a NULL
+/// adapts. A host type's registered cast into timestamp applies, then the typmod (host-types.md
+/// §5.2). Any other source is a forbidden pair (42804).
+fn resolve_cast_to_timestamp(
+    scope: &Scope,
+    registry: &ExtensionRegistry,
+    h: &HostEntry,
+    inner: &Expr,
+    type_mod: &Option<TypeMod>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let tm = match type_mod {
+        Some(tm) => h.decl_typmod_of(tm)?,
+        None => Typmod::NONE,
+    };
+    let target = ResolvedType::Host(h.clone());
+    // A `timestamp(p)` target rounds the converted value (timestamp.md §8): a scaling cast into the
+    // entry, over its class carrier.
+    let scale = |node: RExpr| match tm.temporal {
+        Some(t) => RExpr::Cast {
+            inner: Box::new(node),
+            target: h.layout.carrier(),
+            typmod: None,
+            varchar_len: None,
+            trap: TrapClass::May,
+            temporal: Some(t),
+            kreg: None,
+            to_entry: Some(h.clone()),
+        },
+        None => node,
+    };
+    match inner {
+        Expr::Literal(Literal::Text(s), pos) => {
+            // The literal's input error points at the literal (error-fields.md §10.2).
+            let v = crate::host_type::parse_host_in(h, s, None)
+                .and_then(|v| h.apply_inline_typmod(v, &tm))
+                .map_err(|e| e.with_position(pos.0))?;
+            return Ok((value_to_rexpr(&v), target));
+        }
+        Expr::Param(n1, _) => {
+            let ct = ColType::Host(HostUse::of(h.clone()));
+            let (node, t) = resolve_param_node(scope, *n1, Some(ct), target, params)?;
+            return Ok((scale(node), t));
+        }
+        _ => {}
+    }
+    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+    if let ResolvedType::Host(src) = &ity
+        && src.name != h.name
+        && let Some(sig) = sig_of_resolved(&ity)
+        && let Some(hc) = registry.hosts.cast(&sig, &SigType::of_entry(h))
+    {
+        note_host_call(params, registry, hc.func);
+        return Ok((scale(host_cast_node(registry, hc, rinner)), target));
+    }
+    match &ity {
+        ResolvedType::Null => Ok((rinner, target)),
+        t if t.is_timestamp() => Ok((scale(rinner), target)),
+        t if matches!(t, ResolvedType::Text | ResolvedType::Bpchar)
+            || t.is_timestamptz()
+            || t.is_date() =>
+        {
+            // A cross-family or runtime-text conversion (timezones.md §9.3): text parses per row
+            // (STABLE, as PostgreSQL's timestamp_in), timestamptz reads the session zone.
+            params.nonimmutable |=
+                matches!(ity, ResolvedType::Text | ResolvedType::Bpchar) || ity.is_timestamptz();
+            Ok((
+                scale(RExpr::DateConvert {
+                    inner: Box::new(rinner),
+                    to: DateTarget::Timestamp,
+                }),
+                target,
+            ))
+        }
+        ResolvedType::Enum(_) => Err(enum_cast_error(&ity, &h.name)),
+        _ => Err(type_error(format!(
+            "cannot cast {} to {}",
+            ity.type_name(),
+            h.name
+        ))),
+    }
+}
+
+/// Resolve a cast into `timestamptz` (`h`), a built-in with no scalar member
+/// (builtin-registration.md §3.6 item 5; timestamp.md §3, timezones.md §9.3): a string literal is
+/// read by its session-zone input (an offset-less one in the session zone, which makes the plan
+/// uncacheable and non-immutable — [`ParamTypes::note_input_zone`]; a `timestamptz(p)` target rounds
+/// the constant); runtime text / bpchar parses per row in the session zone (STABLE — 42P17 in an
+/// index expression, like PostgreSQL's timestamptz_in); a date or a timestamp reads its wall clock in
+/// the session zone (stable); a timestamptz operand is the identity (a `timestamptz(p)` target
+/// rounds it). `$1::timestamptz` declares the parameter as timestamptz; a NULL adapts. A host type's
+/// registered cast into timestamptz applies, then the typmod (host-types.md §5.2). Any other source
+/// is a forbidden pair (42804).
+fn resolve_cast_to_timestamptz(
+    scope: &Scope,
+    registry: &ExtensionRegistry,
+    h: &HostEntry,
+    inner: &Expr,
+    type_mod: &Option<TypeMod>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let tm = match type_mod {
+        Some(tm) => h.decl_typmod_of(tm)?,
+        None => Typmod::NONE,
+    };
+    let target = ResolvedType::Host(h.clone());
+    // A `timestamptz(p)` target rounds the converted value (timestamp.md §8): a scaling cast into
+    // the entry, over its class carrier.
+    let scale = |node: RExpr| match tm.temporal {
+        Some(t) => RExpr::Cast {
+            inner: Box::new(node),
+            target: h.layout.carrier(),
+            typmod: None,
+            varchar_len: None,
+            trap: TrapClass::May,
+            temporal: Some(t),
+            kreg: None,
+            to_entry: Some(h.clone()),
+        },
+        None => node,
+    };
+    match inner {
+        Expr::Literal(Literal::Text(s), pos) => {
+            // The literal's input error points at the literal (error-fields.md §10.2).
+            let iz = scope.catalog.input_zone();
+            let v = crate::host_type::parse_host_in(h, s, Some(&iz))
+                .and_then(|v| h.apply_inline_typmod(v, &tm));
+            params.note_input_zone(&iz);
+            let v = v.map_err(|e| e.with_position(pos.0))?;
+            return Ok((value_to_rexpr(&v), target));
+        }
+        Expr::Param(n1, _) => {
+            let ct = ColType::Host(HostUse::of(h.clone()));
+            let (node, t) = resolve_param_node(scope, *n1, Some(ct), target, params)?;
+            return Ok((scale(node), t));
+        }
+        _ => {}
+    }
+    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+    if let ResolvedType::Host(src) = &ity
+        && src.name != h.name
+        && let Some(sig) = sig_of_resolved(&ity)
+        && let Some(hc) = registry.hosts.cast(&sig, &SigType::of_entry(h))
+    {
+        note_host_call(params, registry, hc.func);
+        return Ok((scale(host_cast_node(registry, hc, rinner)), target));
+    }
+    match &ity {
+        ResolvedType::Null => Ok((rinner, target)),
+        t if t.is_timestamptz() => Ok((scale(rinner), target)),
+        t if matches!(t, ResolvedType::Text | ResolvedType::Bpchar)
+            || t.is_timestamp()
+            || t.is_date() =>
+        {
+            // A cross-family or runtime-text conversion (timezones.md §9.3): each reads the
+            // session zone.
+            params.nonimmutable = true;
+            Ok((
+                scale(RExpr::DateConvert {
+                    inner: Box::new(rinner),
+                    to: DateTarget::Timestamptz,
+                }),
+                target,
+            ))
+        }
+        ResolvedType::Enum(_) => Err(enum_cast_error(&ity, &h.name)),
+        _ => Err(type_error(format!(
+            "cannot cast {} to {}",
+            ity.type_name(),
+            h.name
+        ))),
+    }
+}
+
+/// Resolve a cast into `date` (`h`), a built-in with no scalar member (builtin-registration.md §3.6
+/// item 5; date.md §6, types.md §5): a string literal is read by its input, a clock-relative one
+/// (`'today'`, `'now'`, …) the STABLE clock node; runtime text / bpchar parses per row (STABLE —
+/// 42P17 in an index expression, like PostgreSQL's date_in); a timestamp takes its day (immutable),
+/// a timestamptz its day in the session zone (stable). A date operand is the identity, with no node;
+/// `$1::date` declares the parameter as date; a NULL adapts. A host type's registered cast into date
+/// applies (host-types.md §5.2). Any other source is a forbidden pair (42804). date takes no typmod
+/// (0A000).
+fn resolve_cast_to_date(
+    scope: &Scope,
+    registry: &ExtensionRegistry,
+    h: &HostEntry,
+    inner: &Expr,
+    type_mod: &Option<TypeMod>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    if let Some(tm) = type_mod {
+        h.decl_typmod_of(tm)?;
+    }
+    let target = ResolvedType::Host(h.clone());
+    match inner {
+        Expr::Literal(Literal::Text(s), pos) => {
+            if let Some(node) = host_clock_literal(h, s, Some(params)) {
+                return Ok((node, target));
+            }
+            // The literal's input error points at the literal (error-fields.md §10.2).
+            let v =
+                crate::host_type::parse_host_in(h, s, None).map_err(|e| e.with_position(pos.0))?;
+            return Ok((value_to_rexpr(&v), target));
+        }
+        Expr::Param(n1, _) => {
+            let ct = ColType::Host(HostUse::of(h.clone()));
+            return resolve_param_node(scope, *n1, Some(ct), target, params);
+        }
+        _ => {}
+    }
+    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+    if let ResolvedType::Host(src) = &ity
+        && src.name != h.name
+        && let Some(sig) = sig_of_resolved(&ity)
+        && let Some(hc) = registry.hosts.cast(&sig, &SigType::of_entry(h))
+    {
+        note_host_call(params, registry, hc.func);
+        return Ok((host_cast_node(registry, hc, rinner), target));
+    }
+    match &ity {
+        ResolvedType::Null => Ok((rinner, target)),
+        t if t.is_date() => Ok((rinner, target)),
+        t if matches!(t, ResolvedType::Text | ResolvedType::Bpchar)
+            || t.is_timestamptz()
+            || t.is_timestamp() =>
+        {
+            params.nonimmutable |=
+                matches!(ity, ResolvedType::Text | ResolvedType::Bpchar) || ity.is_timestamptz();
+            Ok((
+                RExpr::DateConvert {
+                    inner: Box::new(rinner),
+                    to: DateTarget::Date,
+                },
                 target,
             ))
         }
@@ -1644,7 +1949,7 @@ fn resolve_cast_to_host(
     let target = ResolvedType::Host(h.clone());
     match inner {
         Expr::Literal(Literal::Text(_), _) => {
-            return Ok((host_literal_const(scope, h, inner)?, target));
+            return Ok((host_literal_const(scope, h, inner, Some(params))?, target));
         }
         Expr::Literal(Literal::Null, _) => return Ok((RExpr::ConstNull, target)),
         Expr::Param(n1, _) => {

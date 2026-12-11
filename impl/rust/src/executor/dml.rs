@@ -536,9 +536,7 @@ impl Engine {
                                 // takes the normal materialize path (parse to a value);
                                 // non-literal text DATA (INSERT … SELECT, a $N bind) stays strict —
                                 // the specials are literal/cast syntax, not an assignment coercion.
-                                InsertValue::Lit(Literal::Text(s), _)
-                                    if matches!(&col_types[i], ColType::Scalar(sc) if sc.is_date())
-                                        && crate::date::date_clock_special(s).is_some() =>
+                                InsertValue::Lit(Literal::Text(s), _) if matches!(&col_types[i], ColType::Host(u) if u.entry.clock_special(s)) =>
                                 {
                                     let (offset_days, epoch) = crate::date::date_clock_special(s)
                                         .expect("guard matched a special");
@@ -692,8 +690,14 @@ impl Engine {
                                 super::plan_query::output_column_string_literal(&source, p)
                             })
                         {
-                            store_host(Value::Text(text.to_string()), e, false, &col.name, None)
-                                .map_err(|e| e.with_position(loc))?;
+                            store_host(
+                                Value::Text(text.to_string()),
+                                e,
+                                false,
+                                &col.name,
+                                Some(&self.input_zone()),
+                            )
+                            .map_err(|e| e.with_position(loc))?;
                         }
                         continue;
                     }
@@ -1429,9 +1433,7 @@ impl Engine {
                             ctx,
                             &mut meter,
                         )?,
-                        InsertValue::Lit(Literal::Text(s), _)
-                            if matches!(&plan.col_types[i], ColType::Scalar(sc) if sc.is_date())
-                                && crate::date::date_clock_special(s).is_some() =>
+                        InsertValue::Lit(Literal::Text(s), _) if matches!(&plan.col_types[i], ColType::Host(u) if u.entry.clock_special(s)) =>
                         {
                             let (offset_days, epoch) = crate::date::date_clock_special(s)
                                 .expect("guard matched a special");

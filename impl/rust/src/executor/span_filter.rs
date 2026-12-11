@@ -587,14 +587,14 @@ fn compile_atom<'a>(
                     (ElemCodec::Fixed(_), Value::Int(n)) if scalar.is_integer() => {
                         scalar.in_range(*n)
                     }
-                    // A temporal element of the column's own type: every value of it has a body.
-                    (ElemCodec::Fixed(_), Value::Date(_)) => scalar == ScalarType::Date,
-                    (ElemCodec::Fixed(_), Value::Time(_)) => {
-                        matches!(&**elem_ty, ColType::Host(h) if h.entry.is_time())
-                    }
-                    (ElemCodec::Fixed(_), Value::Timestamp(_)) => scalar == ScalarType::Timestamp,
-                    (ElemCodec::Fixed(_), Value::Timestamptz(_)) => {
-                        scalar == ScalarType::Timestamptz
+                    // A built-in's inline element of the column's own type (a date's, a
+                    // timestamptz's, builtin-registration.md §3.6 item 5): every value of it has a
+                    // body.
+                    (ElemCodec::Fixed(_), v)
+                        if matches!(&**elem_ty, ColType::Host(h)
+                            if h.entry.inline_scalarless().is_some_and(|k| k.holds(v))) =>
+                    {
+                        true
                     }
                     // An integer-class host element: its lane value, encoded as its class's integer.
                     (ElemCodec::Fixed(_), Value::Host(h))

@@ -420,7 +420,7 @@ pub(crate) fn adapt_literal_to_common(
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
     match to {
-        ResolvedType::Host(h) => Ok((host_literal_const(scope, h, e)?, to.clone())),
+        ResolvedType::Host(h) => Ok((host_literal_const(scope, h, e, Some(params))?, to.clone())),
         ResolvedType::Text => {
             let Expr::Literal(Literal::Text(s), _) = e else {
                 unreachable!("a literal input is a bare string literal")

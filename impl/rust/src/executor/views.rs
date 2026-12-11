@@ -1283,7 +1283,7 @@ pub(crate) fn view_column_type_text(t: &ResolvedType, tm: Typmod) -> String {
         return format!("{}[]", view_column_type_text(elem, tm));
     }
     if let Some(temporal) = tm.temporal
-        && (matches!(t, ResolvedType::Timestamp | ResolvedType::Timestamptz) || t.is_interval())
+        && (t.is_timestamptz() || t.is_timestamp() || t.is_interval())
     {
         return t.type_name() + &crate::catalog::temporal_typmod_text(temporal);
     }

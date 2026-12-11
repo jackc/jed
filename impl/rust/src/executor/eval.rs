@@ -333,14 +333,8 @@ impl RExpr {
                     // no scalar), above.
                     Value::Bytea(_) => unreachable!("resolver rejects a bytea cast operand"),
                     Value::Uuid(_) => unreachable!("resolver rejects a uuid cast operand"),
-                    // timestamp(p) / timestamptz(p) / a qualified interval over a value already of
-                    // the type (the typmod scaling Cast — timestamp.md §8, interval.md §6.1).
-                    Value::Timestamp(t) if target.is_timestamp() => {
-                        Ok(Value::Timestamp(adjust_timestamp_typmod(t, *temporal)?))
-                    }
-                    Value::Timestamptz(t) if target.is_timestamptz() => {
-                        Ok(Value::Timestamptz(adjust_timestamp_typmod(t, *temporal)?))
-                    }
+                    // A qualified interval over a value already of the type (the typmod scaling
+                    // Cast — interval.md §6.1).
                     Value::Interval(iv) if target.is_interval() => {
                         Ok(Value::Interval(adjust_interval_typmod(iv, *temporal)?))
                     }
@@ -567,8 +561,7 @@ impl RExpr {
                     // A bpchar source is read as its PADDED string, PostgreSQL's I/O cast
                     // (bpchar.md §6), as by every built-in input cast.
                     (Value::Text(s) | Value::Bpchar(s), Some(ColType::Host(e))) => {
-                        let casing = env.exec.session.env.property();
-                        crate::host_type::parse_host_in(&e.entry, &s, casing)
+                        crate::host_type::parse_host_in(&e.entry, &s, Some(&env.exec.input_zone()))
                     }
                     _ => unreachable!(
                         "a CompositeCast operand is text or composite (resolver-gated)"
@@ -724,7 +717,7 @@ impl RExpr {
                     return eval_time_arith(*op, a, b);
                 }
                 if matches!(a, Value::Date(_)) || matches!(b, Value::Date(_)) {
-                    return eval_date_arith(*op, a, b, *result);
+                    return eval_date_arith(*op, a, b);
                 }
                 if result.is_interval() && matches!(op, ArithOp::Mul | ArithOp::Div) {
                     // interval * f64, f64 * interval, interval / f64 → interval (PostgreSQL's
@@ -762,9 +755,13 @@ impl RExpr {
                         }
                         _ => unreachable!("resolver guarantees a temporal-difference pair here"),
                     }
-                } else if result.is_timestamp() || result.is_timestamptz() {
+                } else if matches!(a, Value::Timestamp(_) | Value::Timestamptz(_))
+                    || matches!(b, Value::Timestamp(_) | Value::Timestamptz(_))
+                {
                     // timestamp[tz] ± interval → timestamp[tz] (calendar month-add with clamping;
-                    // spec/design/interval.md §5). interval + timestamp commutes.
+                    // spec/design/interval.md §5). interval + timestamp commutes; timestamp −
+                    // timestamp is the interval result above. Found by the operands' kinds:
+                    // timestamp has no scalar member (builtin-registration.md §3.6 item 5).
                     let subtract = matches!(op, ArithOp::Sub);
                     let (t, iv, is_tz) = match (a, b) {
                         (Value::Timestamp(t), Value::Interval(iv)) => (t, iv, false),
@@ -4262,15 +4259,19 @@ fn call_host_one(
 /// cast — the identity cast to a typmod'd target (`decimal[]` → `decimal(5,2)[]`, array.md §13),
 /// whose elements need only the typmod. Only the typmod-bearing element types qualify.
 fn array_has_scalar_elems(a: &ArrayVal, to_elem: &Option<ColType>) -> bool {
-    // A `time(p)[]` target: time has no scalar member, so its entry names it (builtin-registration.md
-    // §3.6 item 5).
+    // A `time(p)[]`, `timestamp(p)[]` or `timestamptz(p)[]` target: the type has no scalar member,
+    // so its entry names it (builtin-registration.md §3.6 item 5).
     if let Some(ColType::Host(h)) = to_elem
-        && h.entry.is_time()
+        && let Some(
+            k @ (crate::host_type::InlineKind::Time
+            | crate::host_type::InlineKind::Timestamp
+            | crate::host_type::InlineKind::Timestamptz),
+        ) = h.entry.inline_scalarless()
     {
         return a
             .elements
             .iter()
-            .all(|e| matches!(e, Value::Null | Value::Time(_)));
+            .all(|e| matches!(e, Value::Null) || k.holds(e));
     }
     let Some(ColType::Scalar(s)) = to_elem else {
         return false;
@@ -4280,8 +4281,6 @@ fn array_has_scalar_elems(a: &ArrayVal, to_elem: &Option<ColType>) -> bool {
         Value::Decimal(_) => s.is_decimal(),
         Value::Text(_) => s.is_text(),
         Value::Bpchar(_) => s.is_bpchar(),
-        Value::Timestamp(_) => s.is_timestamp(),
-        Value::Timestamptz(_) => s.is_timestamptz(),
         Value::Interval(_) => s.is_interval(),
         _ => false,
     })
@@ -4318,7 +4317,7 @@ fn eval_host_array_cast(
                     Value::Text(s) | Value::Bpchar(s) => s.as_str(),
                     _ => "",
                 };
-                crate::host_type::parse_host_in(&e.entry, text, env.exec.session.env.property())?
+                crate::host_type::parse_host_in(&e.entry, text, Some(&env.exec.input_zone()))?
             }
             HostElemCast::Output => {
                 let text = match &el {

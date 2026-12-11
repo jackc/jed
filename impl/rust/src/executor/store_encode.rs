@@ -46,7 +46,9 @@ pub(crate) fn store_value(
     tm: Typmod,
     not_null: bool,
     col_name: &str,
-    iz: &InputZone,
+    // The session input context: no scalar member's input reads it (a zone-reading type is its
+    // entry, `store_host`'s — builtin-registration.md §3.6 item 5).
+    _iz: &InputZone,
 ) -> Result<Value> {
     let typmod = tm.decimal;
     let varchar_len = tm.varchar_len;
@@ -127,20 +129,6 @@ pub(crate) fn store_value(
                     varchar_len,
                     col_name,
                 )?))
-            } else if col_ty.is_timestamp() {
-                // A string literal adapts to a timestamp column (spec/design/timestamp.md);
-                // malformed input traps 22007, an out-of-range field 22008. A `timestamp(p)`
-                // column rounds it (§8).
-                Ok(Value::Timestamp(adjust_timestamp_typmod(
-                    parse_timestamp(&s)?,
-                    tm.temporal,
-                )?))
-            } else if col_ty.is_timestamptz() {
-                // An offset-less string reads in the session zone (timezones.md §9.3).
-                Ok(Value::Timestamptz(adjust_timestamp_typmod(
-                    iz.parse_timestamptz(&s)?,
-                    tm.temporal,
-                )?))
             } else if col_ty.is_interval() {
                 // A string literal adapts to an interval column (spec/design/interval.md);
                 // malformed input traps 22007, an out-of-range field 22008. A qualified column
@@ -149,10 +137,6 @@ pub(crate) fn store_value(
                     &s,
                     tm.temporal,
                 )?))
-            } else if col_ty.is_date() {
-                // A string literal adapts to a date column (spec/design/date.md); malformed
-                // input traps 22007, an out-of-range field 22008.
-                Ok(Value::Date(parse_date(&s)?))
             } else if col_ty.is_float32() {
                 // A string literal adapts to a float column via float's input parse (the float8in
                 // spellings — sign/digits/e-notation/Infinity/NaN; spec/design/float.md §4).
@@ -180,36 +164,18 @@ pub(crate) fn store_value(
                 )))
             }
         }
-        Value::Timestamp(m) => {
-            if col_ty.is_timestamp() {
-                Ok(Value::Timestamp(adjust_timestamp_typmod(m, tm.temporal)?))
-            } else {
-                Err(type_error(format!(
-                    "cannot store a timestamp value in {} column {col_name}",
-                    col_ty.canonical_name()
-                )))
-            }
-        }
-        Value::Timestamptz(m) => {
-            if col_ty.is_timestamptz() {
-                Ok(Value::Timestamptz(adjust_timestamp_typmod(m, tm.temporal)?))
-            } else {
-                Err(type_error(format!(
-                    "cannot store a timestamptz value in {} column {col_name}",
-                    col_ty.canonical_name()
-                )))
-            }
-        }
-        Value::Date(d) => {
-            if col_ty.is_date() {
-                Ok(Value::Date(d))
-            } else {
-                Err(type_error(format!(
-                    "cannot store a date value in {} column {col_name}",
-                    col_ty.canonical_name()
-                )))
-            }
-        }
+        Value::Timestamp(_) => Err(type_error(format!(
+            "cannot store a timestamp value in {} column {col_name}",
+            col_ty.canonical_name()
+        ))),
+        Value::Timestamptz(_) => Err(type_error(format!(
+            "cannot store a timestamptz value in {} column {col_name}",
+            col_ty.canonical_name()
+        ))),
+        Value::Date(_) => Err(type_error(format!(
+            "cannot store a date value in {} column {col_name}",
+            col_ty.canonical_name()
+        ))),
         Value::Time(_) => Err(type_error(format!(
             "cannot store a time value in {} column {col_name}",
             col_ty.canonical_name()
@@ -347,7 +313,7 @@ pub(crate) fn coerce_for_store(
                 // interval.md §6.1), not read and then cut.
                 return input(s, &tm);
             }
-            let v = store_host(v, &u.entry, not_null, col_name, iz.casing())?;
+            let v = store_host(v, &u.entry, not_null, col_name, Some(iz))?;
             // A declared typmod (host-types.md §2.5): the store's typmod_apply, explicit false; a
             // built-in's is its codec's rule (`time(p)` rounds, time.md §4).
             let v = store_host_typmod(v, &u.entry, tm.host, iz)?;
@@ -365,20 +331,21 @@ pub(crate) fn coerce_for_store(
 /// Coerce a value into a host-type column (spec/design/host-types.md §3): NULL honours NOT NULL
 /// (23502); a host value of the column's type is taken; a text value — a bound parameter — is read
 /// by the type's input (22P02); any other value, another host type's included, is the built-in
-/// store mismatch 42804 (layout-classes.md §13.1). An unavailable type is XX002 (§9). `casing` is
-/// the casing table of the session a text value is read in (`None`: the ASCII table).
+/// store mismatch 42804 (layout-classes.md §13.1). An unavailable type is XX002 (§9). `iz` is the
+/// session input context a text value is read in (its casing table and time zone; `None`: the ASCII
+/// table, UTC).
 pub(crate) fn store_host(
     v: Value,
     e: &HostEntry,
     not_null: bool,
     col_name: &str,
-    casing: Option<&crate::collation::PropertyTable>,
+    iz: Option<&InputZone>,
 ) -> Result<Value> {
     if e.unavailable.is_some() {
         return Err(e.unavailable_err());
     }
     if let Some(k) = e.inline_scalarless() {
-        return store_inline(v, e, k, not_null, col_name, casing);
+        return store_inline(v, e, k, not_null, col_name, iz);
     }
     match v {
         Value::Null => {
@@ -413,7 +380,7 @@ fn store_inline(
     k: crate::host_type::InlineKind,
     not_null: bool,
     col_name: &str,
-    casing: Option<&crate::collation::PropertyTable>,
+    iz: Option<&InputZone>,
 ) -> Result<Value> {
     if k.holds(&v) {
         return Ok(v);
@@ -425,7 +392,7 @@ fn store_inline(
             }
             return Ok(Value::Null);
         }
-        Value::Text(s) => return crate::host_type::parse_host_in(e, s, casing),
+        Value::Text(s) => return crate::host_type::parse_host_in(e, s, iz),
         Value::Jsonb(_) => Some(SigType::of_entry(crate::host_type::jsonb_entry())),
         Value::Bpchar(_) => Some(SigType::Scalar(ScalarType::Bpchar)),
         Value::JsonPath(_) => Some(SigType::of_entry(crate::host_type::jsonpath_entry())),
@@ -444,7 +411,7 @@ fn store_inline(
             Value::Bpchar(s) | Value::JsonPath(s) => s.clone(),
             _ => unreachable!("an inline source"),
         };
-        return crate::host_type::parse_host_in(e, &text, casing);
+        return crate::host_type::parse_host_in(e, &text, iz);
     }
     Err(type_error(format!(
         "cannot store {} value in {} column {col_name}",
@@ -1321,7 +1288,7 @@ pub(crate) fn coerce_array_element_text(
         }
         ColType::Composite { name, fields } => coerce_record_text(tok, name, fields, iz),
         ColType::Enum(t) => Ok(Value::Enum(t.parse(tok)?)),
-        ColType::Host(e) => crate::host_type::parse_host_in(&e.entry, tok, iz.casing()),
+        ColType::Host(e) => crate::host_type::parse_host_in(&e.entry, tok, Some(iz)),
         ColType::Array(inner) => coerce_string_to_array(tok, inner, iz),
         // A range element token is unreachable: array-of-range is not a storable jed type (R2),
         // so an array element ColType is never a range.
@@ -1374,7 +1341,7 @@ pub(crate) fn coerce_record_text(
                     &e.entry,
                     &s,
                     &Typmod::of_col_field(f),
-                    iz.casing(),
+                    Some(iz),
                 )?,
                 ColType::Array(inner) => cast_array_typmod(
                     coerce_string_to_array(&s, inner, iz)?,

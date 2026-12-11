@@ -341,14 +341,11 @@ const ENGINE_KERNEL_BINDERS: &[(&str, Binder)] = &[
         Binder::Scalar(ScalarFunc::Div, Some(ScalarType::Decimal)),
     ),
     // make_date / make_time / make_timestamp (§7 step 6c item 4).
-    (
-        "make_date",
-        Binder::Scalar(ScalarFunc::MakeDate, Some(ScalarType::Date)),
-    ),
+    ("make_date", Binder::Scalar(ScalarFunc::MakeDate, None)),
     ("make_time", Binder::Scalar(ScalarFunc::MakeTime, None)),
     (
         "make_timestamp",
-        Binder::Scalar(ScalarFunc::MakeTimestamp, Some(ScalarType::Timestamp)),
+        Binder::Scalar(ScalarFunc::MakeTimestamp, None),
     ),
     // The range accessors (§7 step 6c item 4).
     ("range_lower", Binder::RangeFunc(RangeFunc::Lower)),

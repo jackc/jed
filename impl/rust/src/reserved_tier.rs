@@ -1502,9 +1502,14 @@ mod tests {
             ("*", ResolvedType::interval(), null.clone(), "interval_mul"),
             // The i32 factor's implicit cast to f64.
             ("*", ResolvedType::interval(), rt(S::Int32), "interval_mul"),
-            ("-", rt(S::Timestamp), null.clone(), "timestamp_sub"),
-            ("-", rt(S::Date), null.clone(), "date_sub"),
-            ("+", rt(S::Date), null.clone(), "ambiguous"),
+            (
+                "-",
+                ResolvedType::timestamp(),
+                null.clone(),
+                "timestamp_sub",
+            ),
+            ("-", ResolvedType::date(), null.clone(), "date_sub"),
+            ("+", ResolvedType::date(), null.clone(), "ambiguous"),
             ("=", null.clone(), null.clone(), "ambiguous"),
             ("+", rt(S::Bool), rt(S::Int32), ""),
             // A per-pair operator (int28pl) runs at its pair.

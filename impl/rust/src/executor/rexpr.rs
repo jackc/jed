@@ -25,13 +25,6 @@ pub(crate) enum ResolvedType {
     Text,
     /// The decimal family (one type; the per-column typmod is carried separately, not here).
     Decimal,
-    /// The `timestamp` family (zoneless instant). Does not compare/cast to `Timestamptz`.
-    Timestamp,
-    /// The `timestamptz` family (UTC instant). Does not compare/cast to `Timestamp`.
-    Timestamptz,
-    /// The `date` family (calendar date). A strict island — compares only with itself (by the
-    /// i32 day count); no implicit cast to `timestamp` this slice (spec/design/date.md §4).
-    Date,
     /// The float family, carrying its width (spec/design/float.md §2). The two widths form a
     /// promotion tower: `f32 → f64` is the one implicit float cast; mixed-width arithmetic
     /// and comparison promote to `f64` first. An integer or decimal reaches a float by its
@@ -77,25 +70,21 @@ pub(crate) enum DateTarget {
 }
 
 impl DateTarget {
-    /// The target of a conversion to datetime scalar `s` (`date`, `timestamp`, `timestamptz`,
-    /// `interval`).
+    /// The target of a conversion to datetime scalar `s` (`interval`'s carrier).
     pub(crate) fn of_scalar(s: ScalarType) -> DateTarget {
         match s {
-            ScalarType::Date => DateTarget::Date,
-            ScalarType::Timestamp => DateTarget::Timestamp,
-            ScalarType::Timestamptz => DateTarget::Timestamptz,
             // The interval class's carrier (builtin-registration.md §3.6 item 5).
             ScalarType::CarrierInterval => DateTarget::Interval,
             _ => unreachable!("a date conversion to a non-datetime type"),
         }
     }
 
-    /// The target type's name, as EXPLAIN shows the conversion (`time` names its entry).
+    /// The target type's name, as EXPLAIN shows the conversion (each names its entry).
     pub(crate) fn name(self) -> &'static str {
         match self {
-            DateTarget::Date => "date",
-            DateTarget::Timestamp => "timestamp",
-            DateTarget::Timestamptz => "timestamptz",
+            DateTarget::Date => crate::host_type::date_entry().name.as_str(),
+            DateTarget::Timestamp => crate::host_type::timestamp_entry().name.as_str(),
+            DateTarget::Timestamptz => crate::host_type::timestamptz_entry().name.as_str(),
             DateTarget::Interval => crate::host_type::interval_entry().name.as_str(),
             DateTarget::Time => crate::host_type::time_entry().name.as_str(),
         }
@@ -195,6 +184,40 @@ impl ResolvedType {
         matches!(self, ResolvedType::Host(h) if h.is_interval())
     }
 
+    /// The `date` type, its preloaded entry (builtin-registration.md §3.6 item 5): a calendar date
+    /// (date.md), a strict island — it compares only with itself (by the i32 day count), with no
+    /// implicit cast to `timestamp` (§4).
+    pub(crate) fn date() -> ResolvedType {
+        ResolvedType::Host(crate::host_type::date_entry().clone())
+    }
+
+    /// Whether this is the `date` type ([`ResolvedType::date`]).
+    pub(crate) fn is_date(&self) -> bool {
+        matches!(self, ResolvedType::Host(h) if h.is_date())
+    }
+
+    /// The `timestamp` type, its preloaded entry (builtin-registration.md §3.6 item 5): the zoneless
+    /// wall clock (timestamp.md), which does not compare or cast implicitly to `timestamptz`.
+    pub(crate) fn timestamp() -> ResolvedType {
+        ResolvedType::Host(crate::host_type::timestamp_entry().clone())
+    }
+
+    /// Whether this is the `timestamp` type ([`ResolvedType::timestamp`]).
+    pub(crate) fn is_timestamp(&self) -> bool {
+        matches!(self, ResolvedType::Host(h) if h.is_timestamp())
+    }
+
+    /// The `timestamptz` type, its preloaded entry (builtin-registration.md §3.6 item 5): the UTC
+    /// instant (timestamp.md), which does not compare or cast implicitly to `timestamp`.
+    pub(crate) fn timestamptz() -> ResolvedType {
+        ResolvedType::Host(crate::host_type::timestamptz_entry().clone())
+    }
+
+    /// Whether this is the `timestamptz` type ([`ResolvedType::timestamptz`]).
+    pub(crate) fn is_timestamptz(&self) -> bool {
+        matches!(self, ResolvedType::Host(h) if h.is_timestamptz())
+    }
+
     /// Whether this is a type on the host path whose entry's layout class is `c` (a property no type
     /// name states: no host type may claim the `jsonb` class, layout-classes.md §13.7 7j item 5).
     pub(crate) fn in_class(&self, c: crate::layout_gen::LayoutClass) -> bool {
@@ -206,7 +229,7 @@ impl ResolvedType {
     /// (timezones.md §9.5).
     pub(crate) fn contains_timestamptz(&self) -> bool {
         match self {
-            ResolvedType::Timestamptz => true,
+            ResolvedType::Host(h) => h.is_timestamptz(),
             ResolvedType::Array(e) | ResolvedType::Range(e) => e.contains_timestamptz(),
             ResolvedType::Composite(c) => c.fields.iter().any(|(_, t)| t.contains_timestamptz()),
             _ => false,
@@ -242,9 +265,6 @@ impl ResolvedType {
             ResolvedType::Text => "text".to_string(),
             ResolvedType::Bpchar => "bpchar".to_string(),
             ResolvedType::Decimal => "decimal".to_string(),
-            ResolvedType::Timestamp => "timestamp".to_string(),
-            ResolvedType::Timestamptz => "timestamptz".to_string(),
-            ResolvedType::Date => "date".to_string(),
             ResolvedType::Float(st) => st.canonical_name().to_string(),
             ResolvedType::Null => "unknown".to_string(),
             ResolvedType::Composite(c) => c.name.clone().unwrap_or_else(|| "record".to_string()),
@@ -294,9 +314,6 @@ impl ResolvedType {
             ResolvedType::Bool => col_ty.is_bool(),
             // text and bpchar assign to each other (the implicit casts, bpchar.md §6).
             ResolvedType::Text | ResolvedType::Bpchar => col_ty.is_text_like(),
-            ResolvedType::Timestamp => col_ty.is_timestamp(),
-            ResolvedType::Timestamptz => col_ty.is_timestamptz(),
-            ResolvedType::Date => col_ty.is_date(),
             // A float assigns to either float column: f32 → f64 is the implicit widening cast and
             // f64 → f32 PostgreSQL's assignment cast (nearest binary32, 22003 out of range —
             // float.md §6). store_value converts per row (spec/types/casts.toml).

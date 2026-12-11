@@ -556,9 +556,9 @@ pub(crate) fn arg_family(t: &ResolvedType) -> Option<&'static str> {
         // (host-types.md §2.2).
         ResolvedType::Host(h) if h.is_bytea() => Some("bytea"),
         ResolvedType::Host(h) if h.is_uuid() => Some("uuid"),
-        ResolvedType::Timestamp => Some("timestamp"),
-        ResolvedType::Timestamptz => Some("timestamptz"),
-        ResolvedType::Date => Some("date"),
+        ResolvedType::Host(h) if h.is_timestamp() => Some("timestamp"),
+        ResolvedType::Host(h) if h.is_timestamptz() => Some("timestamptz"),
+        ResolvedType::Host(h) if h.is_date() => Some("date"),
         ResolvedType::Host(h) if h.is_time() => Some("time"),
         ResolvedType::Host(h) if h.is_interval() => Some("interval"),
         ResolvedType::Host(h) if h.is_json() => Some("json"),
@@ -631,9 +631,6 @@ pub(crate) fn family_param_scalar(family: &str) -> Option<ScalarType> {
         "decimal" => ScalarType::Decimal,
         "text" => ScalarType::Text,
         "boolean" => ScalarType::Bool,
-        "date" => ScalarType::Date,
-        "timestamp" => ScalarType::Timestamp,
-        "timestamptz" => ScalarType::Timestamptz,
         _ => return None,
     })
 }
@@ -704,9 +701,6 @@ pub(crate) fn resolved_to_scalar(t: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Bpchar => ScalarType::Bpchar,
         // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
         ResolvedType::Host(h) if h.preloaded() => h.family_scalar()?,
-        ResolvedType::Timestamp => ScalarType::Timestamp,
-        ResolvedType::Timestamptz => ScalarType::Timestamptz,
-        ResolvedType::Date => ScalarType::Date,
         ResolvedType::Composite(_)
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
@@ -956,9 +950,6 @@ pub(crate) fn elem_scalar_hint(t: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Bool => Some(ScalarType::Bool),
         // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
         ResolvedType::Host(h) if h.preloaded() => h.family_scalar(),
-        ResolvedType::Timestamp => Some(ScalarType::Timestamp),
-        ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
-        ResolvedType::Date => Some(ScalarType::Date),
         ResolvedType::Null
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
@@ -1046,8 +1037,8 @@ pub(crate) fn resolve_timezone(
     // allowed (it propagates to NULL at eval).
     let zone_ok = matches!(zone_t, ResolvedType::Text | ResolvedType::Null);
     let (to_timestamptz, result) = match (zone_ok, value_t) {
-        (true, ResolvedType::Timestamptz) => (false, ResolvedType::Timestamp),
-        (true, ResolvedType::Timestamp) => (true, ResolvedType::Timestamptz),
+        (true, ref t) if t.is_timestamptz() => (false, ResolvedType::timestamp()),
+        (true, ref t) if t.is_timestamp() => (true, ResolvedType::timestamptz()),
         _ => return Err(no_func_overload("timezone")),
     };
     params.note_index_zone(&zone_r, &scope.catalog.session.env)?;
@@ -1088,14 +1079,13 @@ pub(crate) fn resolve_date_trunc(
         return Err(no_func_overload("date_trunc"));
     }
     let result = match value_t {
-        ResolvedType::Timestamp | ResolvedType::Timestamptz => value_t,
-        ref t if t.is_interval() => value_t,
+        ref t if t.is_timestamp() || t.is_timestamptz() || t.is_interval() => value_t,
         _ => return Err(no_func_overload("date_trunc")),
     };
     let zone = if args.len() == 3 {
         // The 3-arg form is `date_trunc(text, timestamptz, text)` only (PG): a 3-arg call on a
         // timestamp/interval value is "no such function".
-        if !matches!(result, ResolvedType::Timestamptz) {
+        if !result.is_timestamptz() {
             return Err(no_func_overload("date_trunc"));
         }
         let (zone_r, zone_t) = text_operand(resolve(
@@ -1115,7 +1105,7 @@ pub(crate) fn resolve_date_trunc(
     if let Some(z) = &zone {
         params.note_index_zone(z, &scope.catalog.session.env)?;
     } else {
-        params.nonimmutable |= matches!(result, ResolvedType::Timestamptz);
+        params.nonimmutable |= result.is_timestamptz();
     }
     Ok((
         RExpr::DateTrunc {
@@ -1124,7 +1114,7 @@ pub(crate) fn resolve_date_trunc(
             zone,
             // date_trunc over a timestamp or an interval is immutable; over a timestamptz it reads
             // a zone.
-            immutable: !matches!(result, ResolvedType::Timestamptz),
+            immutable: !result.is_timestamptz(),
         },
         result,
     ))
@@ -1149,11 +1139,9 @@ pub(crate) fn range_bound_assignable(t: &ResolvedType, elem: crate::range::Range
         ResolvedType::Null => true,
         ResolvedType::Int(_) => matches!(e, ResolvedType::Int(_) | ResolvedType::Decimal),
         ResolvedType::Decimal => matches!(e, ResolvedType::Decimal),
-        ResolvedType::Timestamp | ResolvedType::Timestamptz | ResolvedType::Date => e == t,
-        ResolvedType::Text => matches!(
-            e,
-            ResolvedType::Timestamp | ResolvedType::Timestamptz | ResolvedType::Date
-        ),
+        // A built-in element with no scalar member (date, timestamp, timestamptz): its own type.
+        ResolvedType::Host(h) => matches!(e, ResolvedType::Host(eh) if eh.name == h.name),
+        ResolvedType::Text => e.is_timestamptz() || e.is_timestamp() || e.is_date(),
         _ => false,
     }
 }
@@ -1174,7 +1162,6 @@ pub(crate) fn resolve_range_ctor(
 ) -> Result<(RExpr, ResolvedType)> {
     let desc = crate::range::range_by_name(name).expect("is_range_ctor_name gated the call");
     let elem = crate::range::RangeElem::of(desc);
-    let hint = elem.hint();
     // Only the 2-arg (lo, hi) and 3-arg (lo, hi, bounds) overloads exist.
     if args.len() != 2 && args.len() != 3 {
         return Err(no_func_overload(name));
@@ -1184,7 +1171,7 @@ pub(crate) fn resolve_range_ctor(
         if i < 2 {
             // A bound: offer the element scalar as the literal-adaptation hint, then check the
             // resolved type is assignable to the element (else no overload).
-            let (r, t) = resolve_arg(scope, a, hint, agg, params)?;
+            let (r, t) = resolve_arg_adopting(scope, a, elem.resolved(), agg, params)?;
             if !range_bound_assignable(&t, elem) {
                 return Err(no_func_overload(name));
             }
@@ -2576,9 +2563,10 @@ pub(crate) fn resolve_hypothetical_set_aggregate(
         // A bare string literal beside a host key (uuid included) reads by the type's input, and
         // a bare parameter takes the key's type (host-types.md §3, layout-classes.md §13.1 item 9).
         let (anode, atype) = match (&ktype, arg) {
-            (ResolvedType::Host(h), Expr::Literal(Literal::Text(_), _)) => {
-                (host_literal_const(scope, h, arg)?, ktype.clone())
-            }
+            (ResolvedType::Host(h), Expr::Literal(Literal::Text(_), _)) => (
+                host_literal_const(scope, h, arg, Some(params))?,
+                ktype.clone(),
+            ),
             (ResolvedType::Host(h), Expr::Param(n1, _)) => resolve_param_node(
                 scope,
                 *n1,
@@ -2671,14 +2659,7 @@ pub(crate) fn hypo_arg_compatible(arg: &ResolvedType, key: &ResolvedType) -> boo
     }
     matches!(
         (arg, key),
-        (Int(_), Int(_))
-            | (Decimal, Decimal)
-            | (Float(_), Float(_))
-            | (Text, Text)
-            | (Bool, Bool)
-            | (Timestamp, Timestamp)
-            | (Timestamptz, Timestamptz)
-            | (Date, Date)
+        (Int(_), Int(_)) | (Decimal, Decimal) | (Float(_), Float(_)) | (Text, Text) | (Bool, Bool)
     )
 }
 

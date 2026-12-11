@@ -15,7 +15,7 @@ use crate::format::type_directory::{
     DECIMAL_TYPMOD, INTERVAL_TYPMOD, LENGTH_TYPMOD, PRECISION_TYPMOD, TypmodPacking,
 };
 use crate::host_type::{
-    DecimalInput, DecimalOutput, DeclTypmod, FloatInput, FloatOutput, HostBoolInput,
+    ClockLiteral, DecimalInput, DecimalOutput, DeclTypmod, FloatInput, FloatOutput, HostBoolInput,
     HostBoolOutput, HostIntInput, HostIntOutput, HostTypeInput, HostTypeOutput, InlineKind,
     InlineTypmod, IntervalInput, IntervalOutput, JsonbInput, JsonbOutput, SessionInput,
     StoredValid, StringInput, StringOutput, TypmodInput, WidthOfTypmod,
@@ -53,6 +53,11 @@ pub(crate) struct EngineCodec {
     /// (jsonpath.md §2.3), and a per-row cast passes its meter, which the compile charges (§7);
     /// `None` reads `string_input`. It reads no time zone.
     pub(crate) session_input: Option<SessionInput>,
+    /// The input a literal, a store, a cast from text or a bound parameter reads under the
+    /// session's time zone: `timestamptz_in` reads an offset-less wall clock in the session zone
+    /// and reports the consult (timezones.md §9.3) — the kernels row's `session_input`, which the
+    /// type-level input (`int_input`, UTC) does not read; `None` for every other codec.
+    pub(crate) zone_input: Option<crate::host_type::ZoneInput>,
     /// A cast of a value of the type into the type is its operand, with no cast node
     /// (PostgreSQL's), where an inline built-in's otherwise keeps its node (its cost).
     pub(crate) cast_identity_bare: bool,
@@ -78,6 +83,11 @@ pub(crate) struct EngineCodec {
     /// Validates a declared typmod of a built-in with no scalar member (`time(p)`) by the codec's
     /// typmod rule; `None` for a codec whose types read theirs elsewhere.
     pub(crate) decl_typmod: Option<DeclTypmod>,
+    /// Classifies a literal of the type that names the transaction clock rather than a value:
+    /// `date`'s `'today'`, `'now'`, `'tomorrow'` and `'yesterday'` and its constant `'epoch'`
+    /// (date.md §6), which a literal read takes ahead of the input (a STABLE node, never a folded
+    /// constant); `None` for every other codec.
+    pub(crate) clock_literal: Option<ClockLiteral>,
     pub(crate) jsonb_input: Option<JsonbInput>,
     pub(crate) jsonb_output: Option<JsonbOutput>,
     pub(crate) decimal_input: Option<DecimalInput>,
@@ -161,6 +171,7 @@ fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
         string_output: None,
         value_kind: None,
         session_input: None,
+        zone_input: None,
         cast_identity_bare: false,
         cast_refusal: None,
         select_literal: false,
@@ -168,6 +179,7 @@ fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
         inline_typmod: None,
         typmod_input: None,
         decl_typmod: None,
+        clock_literal: None,
         jsonb_input: None,
         jsonb_output: None,
         decimal_input: None,
@@ -248,19 +260,28 @@ fn bind_codec_code(c: &mut EngineCodec) {
             }));
         }
         "timestamp_io" => {
+            // A built-in timestamp's values keep their inline kind (`Value::Timestamp`), stored as
+            // the int64 class's body; timestamp(p) rounds a value (timestamp.md §8).
             c.int_input = Some(Arc::new(crate::timestamp::parse_timestamp));
             c.int_output = Some(Arc::new(crate::timestamp::render_timestamp));
+            c.value_kind = Some(InlineKind::Timestamp);
             c.select_literal = true;
+            c.inline_typmod = Some(timestamp_inline_typmod);
         }
         "timestamptz_io" => {
             // timestamptz_in / timestamptz_out at the type level read no environment, so they take
-            // the instant in UTC (the canonical +00); a cast or a literal reads the session zone
-            // (the row's session_input, timestamp.md §3).
+            // the instant in UTC (the canonical +00); a cast, a literal, a store and a bound
+            // parameter read the session zone (`zone_input`, the row's session_input, timestamp.md
+            // §3). A built-in timestamptz's values keep their inline kind (`Value::Timestamptz`),
+            // stored as the int64 class's body; timestamptz(p) rounds a value (timestamp.md §8).
             c.int_input = Some(Arc::new(|text: &str| {
                 crate::timestamp::parse_timestamptz(text, &crate::timezone::ZoneRef::Fixed(0))
             }));
             c.int_output = Some(Arc::new(crate::timestamp::render_timestamptz));
+            c.zone_input = Some(crate::timestamp::parse_timestamptz_in);
+            c.value_kind = Some(InlineKind::Timestamptz);
             c.select_literal = true;
+            c.inline_typmod = Some(timestamptz_inline_typmod);
         }
         "interval_io" => {
             // A built-in interval's values keep their inline kind (`Value::Interval`), stored in the
@@ -288,9 +309,13 @@ fn bind_codec_code(c: &mut EngineCodec) {
             c.int_input = Some(Arc::new(|text: &str| {
                 crate::date::parse_date(text).map(i64::from)
             }));
-            // A date value is an i32 day count; the output takes it widened.
+            // A date value is an i32 day count; the output takes it widened. A built-in date's
+            // values keep their inline kind (`Value::Date`), stored as the int32 class's body; a
+            // literal may name the transaction clock's day (date.md §6).
             c.int_output = Some(Arc::new(|v: i64| crate::date::render_date(v as i32)));
+            c.value_kind = Some(InlineKind::Date);
             c.select_literal = true;
+            c.clock_literal = Some(crate::date::date_clock_special);
         }
         "time_io" => {
             // A built-in time's values keep their inline kind (`Value::Time`), stored as the int64
@@ -357,6 +382,36 @@ fn time_inline_typmod(
     }
 }
 
+/// A `timestamp(p)` over a timestamp value: rounded to `p` fractional digits (timestamp.md §8).
+fn timestamp_inline_typmod(
+    v: crate::value::Value,
+    tm: &crate::executor::Typmod,
+) -> Result<crate::value::Value> {
+    match v {
+        crate::value::Value::Timestamp(m) if tm.temporal.is_some() => {
+            Ok(crate::value::Value::Timestamp(
+                crate::executor::adjust_timestamp_typmod(m, tm.temporal)?,
+            ))
+        }
+        v => Ok(v),
+    }
+}
+
+/// A `timestamptz(p)` over a timestamptz value: rounded to `p` fractional digits (timestamp.md §8).
+fn timestamptz_inline_typmod(
+    v: crate::value::Value,
+    tm: &crate::executor::Typmod,
+) -> Result<crate::value::Value> {
+    match v {
+        crate::value::Value::Timestamptz(m) if tm.temporal.is_some() => {
+            Ok(crate::value::Value::Timestamptz(
+                crate::executor::adjust_timestamp_typmod(m, tm.temporal)?,
+            ))
+        }
+        v => Ok(v),
+    }
+}
+
 /// A qualified or precise interval over an interval value: cut to the qualifier and precision
 /// (interval.md §6.1).
 fn interval_inline_typmod(
@@ -399,6 +454,13 @@ mod tests {
     fn every_codec_is_bound() {
         for c in bound_codecs() {
             assert!(c.bound(), "codec {} has no binder", c.row.name);
+            // The row's session_input is a zone input: the codec reads the session's time zone.
+            assert_eq!(
+                c.row.session_input,
+                c.zone_input.is_some(),
+                "codec {}: session_input vs zone input bound",
+                c.row.name
+            );
         }
     }
 

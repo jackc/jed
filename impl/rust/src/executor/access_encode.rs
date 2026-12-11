@@ -5708,9 +5708,6 @@ pub(crate) fn resolved_to_key_type(rt: &ResolvedType) -> Option<Type> {
         ResolvedType::Text => Type::Scalar(ScalarType::Text),
         ResolvedType::Bpchar => Type::Scalar(ScalarType::Bpchar),
         ResolvedType::Decimal => Type::Scalar(ScalarType::Decimal),
-        ResolvedType::Timestamp => Type::Scalar(ScalarType::Timestamp),
-        ResolvedType::Timestamptz => Type::Scalar(ScalarType::Timestamptz),
-        ResolvedType::Date => Type::Scalar(ScalarType::Date),
         ResolvedType::Array(elem) => {
             let et = resolved_to_key_type(elem)?;
             if !is_keyable_scalar(&et) && !et.is_enum() && !et.is_host() {
@@ -6486,12 +6483,7 @@ pub(crate) fn encode_key_value(
 ) -> Result<Vec<u8>> {
     // The integer codec takes its width from `ty`, which must then be a fixed-width integer-coded type.
     let int_key = |n: i64| match ty {
-        ScalarType::Int16
-        | ScalarType::Int32
-        | ScalarType::Int64
-        | ScalarType::Timestamp
-        | ScalarType::Timestamptz
-        | ScalarType::Date => Ok(encode_int(ty, n)),
+        ScalarType::Int16 | ScalarType::Int32 | ScalarType::Int64 => Ok(encode_int(ty, n)),
         _ => Err(key_kind_mismatch()),
     };
     Ok(match value {
@@ -7534,11 +7526,22 @@ pub(crate) fn const_source(
         RExpr::ConstNull => Some(BoundSrc::Null),
         RExpr::ConstInt(n) if pk_type.is_integer() => Some(BoundSrc::Int(*n)),
         RExpr::ConstBool(b) if pk_type.is_bool() => Some(BoundSrc::Bool(*b)),
-        RExpr::ConstTimestamp(m) if pk_type.is_timestamp() => Some(BoundSrc::Timestamp(*m)),
-        RExpr::ConstTimestamptz(m) if pk_type.is_timestamptz() => Some(BoundSrc::Timestamp(*m)),
-        RExpr::ConstDate(d) if pk_type.is_date() => Some(BoundSrc::Date(*d)),
-        // A time constant pairs only with a time key, which seeks by its class's carrier
-        // (builtin-registration.md §3.6 item 5).
+        // A timestamp constant pairs only with a timestamp key, which seeks by its class's carrier.
+        RExpr::ConstTimestamp(m) if pk_type == crate::host_type::timestamp_entry().carrier() => {
+            Some(BoundSrc::Timestamp(*m))
+        }
+        // A timestamptz constant pairs only with a timestamptz key, which seeks by its class's
+        // carrier.
+        RExpr::ConstTimestamptz(m)
+            if pk_type == crate::host_type::timestamptz_entry().carrier() =>
+        {
+            Some(BoundSrc::Timestamp(*m))
+        }
+        // A date or time constant pairs only with a key of its type, which seeks by its class's
+        // carrier (builtin-registration.md §3.6 item 5).
+        RExpr::ConstDate(d) if pk_type == crate::host_type::date_entry().carrier() => {
+            Some(BoundSrc::Date(*d))
+        }
         RExpr::ConstTime(t) if pk_type == crate::host_type::time_entry().carrier() => {
             Some(BoundSrc::Time(*t))
         }

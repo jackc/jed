@@ -1053,9 +1053,6 @@ pub(crate) fn scalar_for_param_hint(rt: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Decimal => Some(ScalarType::Decimal),
         // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
         ResolvedType::Host(h) if h.preloaded() => h.family_scalar(),
-        ResolvedType::Timestamp => Some(ScalarType::Timestamp),
-        ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
-        ResolvedType::Date => Some(ScalarType::Date),
         ResolvedType::Null
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
@@ -1367,9 +1364,6 @@ pub(crate) fn require_bool(ty: &ResolvedType, msg: &str) -> Result<()> {
         | ResolvedType::Text
         | ResolvedType::Bpchar
         | ResolvedType::Decimal
-        | ResolvedType::Timestamp
-        | ResolvedType::Timestamptz
-        | ResolvedType::Date
         | ResolvedType::Float(_)
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
@@ -1525,7 +1519,7 @@ pub(crate) fn resolve_type_and_typmod(
                         ..Typmod::NONE
                     },
                 ))
-            } else if ty.is_timestamp() || ty.is_timestamptz() || ty.is_interval() {
+            } else if ty.is_interval() {
                 Ok((
                     ty,
                     Typmod {
@@ -1813,7 +1807,7 @@ pub(crate) fn coerce_string_to_composite(
                             &e,
                             &s,
                             &Typmod::of_field(f),
-                            iz.casing(),
+                            Some(iz),
                         )?;
                         let v = e.apply_inline_typmod(v, &Typmod::of_field(f))?;
                         (
@@ -2128,7 +2122,9 @@ fn resolve_container_assign_with(
                 return Ok(RExpr::ConstEnum(e));
             }
             // A host column reads the literal by the type's input (host-types.md §3).
-            Type::Host(h) => return host_literal_const(scope, &h.entry_or_placeholder(), e),
+            Type::Host(h) => {
+                return host_literal_const(scope, &h.entry_or_placeholder(), e, Some(params));
+            }
             Type::Scalar(_) => {
                 unreachable!("resolve_container_assign is only called for containers")
             }
@@ -2281,24 +2277,13 @@ pub(crate) fn coerce_string_literal(
     s: &str,
     target: ScalarType,
     tm: Typmod,
-    iz: &InputZone,
+    // The session input context: no scalar member's input reads it (a zone-reading type is its
+    // entry — builtin-registration.md §3.6 item 5).
+    _iz: &InputZone,
 ) -> Result<(RExpr, ResolvedType)> {
     let typmod = tm.decimal;
     let varchar_len = tm.varchar_len;
     Ok(match target {
-        // A `timestamp(p)` target rounds the parsed value (timestamp.md §8).
-        ScalarType::Timestamp => (
-            RExpr::ConstTimestamp(adjust_timestamp_typmod(parse_timestamp(s)?, tm.temporal)?),
-            ResolvedType::Timestamp,
-        ),
-        ScalarType::Timestamptz => (
-            RExpr::ConstTimestamptz(adjust_timestamp_typmod(
-                iz.parse_timestamptz(s)?,
-                tm.temporal,
-            )?),
-            ResolvedType::Timestamptz,
-        ),
-        ScalarType::Date => (RExpr::ConstDate(parse_date(s)?), ResolvedType::Date),
         // `text 'x'` is identity — the string IS the value. A `varchar(n) 'x'` typed literal /
         // `CAST('x' AS varchar(n))` silently truncates to n code points (the explicit-cast rule,
         // spec/design/types.md §15) — no 22001 at resolve.
@@ -2783,18 +2768,15 @@ pub(crate) fn check_conflict_names(catalog: &Engine, c: &ConflictColumn) -> Resu
 }
 
 /// Every scalar type, for the operator-class name set.
-const ALL_SCALARS: [ScalarType; 11] = [
+const ALL_SCALARS: [ScalarType; 8] = [
     ScalarType::Int16,
     ScalarType::Int32,
     ScalarType::Int64,
     ScalarType::Text,
     ScalarType::Bool,
     ScalarType::Decimal,
-    ScalarType::Timestamp,
-    ScalarType::Timestamptz,
     ScalarType::Float32,
     ScalarType::Float64,
-    ScalarType::Date,
 ];
 
 /// A B-tree operator-class name resolved to the class jed keys with (spec/design/upsert.md §2):

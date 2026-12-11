@@ -179,7 +179,7 @@ fn resolve_arith_peeked(
         let (lit, other) = if lit_is_lhs { (lhs, rhs) } else { (rhs, lhs) };
         if !is_adaptable_operand(other) {
             let (ro, ot) = resolve(scope, other, None, agg, params)?;
-            if matches!(ot, ResolvedType::Timestamp | ResolvedType::Timestamptz) || ot.is_time() {
+            if ot.is_timestamptz() || ot.is_timestamp() || ot.is_time() {
                 let (rlit, lit_t) = super::resolve_func::resolve_under(
                     scope,
                     lit,
@@ -259,7 +259,7 @@ fn arith_node(
     // constant pure time-of-day span (index-dependencies.md).
     let zoneless = zoneless_interval_shift(&rl, &rr);
     let (node, ty) = tier.operator_registrations().bind(&ch, rl, Some(rr));
-    if matches!(ty, ResolvedType::Timestamptz) && !zoneless {
+    if ty.is_timestamptz() && !zoneless {
         params.nonimmutable = true;
     }
     Ok((node, ty))
@@ -2271,11 +2271,6 @@ pub(crate) fn ctx_of(ty: &ResolvedType) -> Option<ScalarType> {
         // ARRAY[…] adapts to it as to a built-in type (host-types.md §2.2); a registered host type
         // offers none.
         ResolvedType::Host(h) => h.family_scalar(),
-        // A datetime sibling offers its type so a string literal parses as that datetime.
-        ResolvedType::Timestamp => Some(ScalarType::Timestamp),
-        ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
-        // A date sibling offers its type so a string literal parses as a date.
-        ResolvedType::Date => Some(ScalarType::Date),
         // A float sibling offers its width so an integer/decimal literal ADAPTS to a float
         // context (decimal/int → float at the sibling's width — spec/design/float.md §4). A bare
         // string literal does NOT adapt to a float sibling (its Literal::Text arm keeps it text),
@@ -2301,10 +2296,7 @@ pub(crate) fn zoneless_interval_shift(rl: &RExpr, rr: &RExpr) -> bool {
 /// boolean/non-boolean, bytea/non-bytea, …) is a 42804 type error — comparison is overloaded
 /// across these families but never compares across them.
 pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Result<()> {
-    use ResolvedType::{
-        Array, Bool, Composite, Date, Decimal, Float, Int, Null, Range, Text, Timestamp,
-        Timestamptz,
-    };
+    use ResolvedType::{Array, Bool, Composite, Decimal, Float, Int, Null, Range, Text};
     match (lt, rt) {
         // json is NOT comparable: PostgreSQL ships no btree/hash operator class for `json`, so jed
         // matches it (spec/design/json.md §5). ANY json comparison — even json × json, json × jsonb,
@@ -2428,20 +2420,34 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
         }
         // timestamp / timestamptz compare only within their own family (or with a bare NULL).
         // A mixed timestamp × timestamptz pair — or a datetime vs any other family — would need
-        // a zone, so it is a 42804 type error (spec/design/timestamp.md §5).
-        (Timestamp, Timestamp) | (Timestamptz, Timestamptz) => Ok(()),
-        (Timestamp, Null) | (Null, Timestamp) | (Timestamptz, Null) | (Null, Timestamptz) => Ok(()),
-        (Timestamp, _) | (_, Timestamp) | (Timestamptz, _) | (_, Timestamptz) => Err(type_error(
-            "cannot compare a timestamp value with a value of a different type",
-        )),
+        // a zone, so it is a 42804 type error (spec/design/timestamp.md §5). Each is its preloaded
+        // entry (builtin-registration.md §3.6 item 5), reporting its own family's message ahead of
+        // the host arms below.
+        (a, b) if a.is_timestamp() && (b.is_timestamp() || *b == Null) => Ok(()),
+        (a, b) if *a == Null && b.is_timestamp() => Ok(()),
+        (a, b) if a.is_timestamptz() && (b.is_timestamptz() || *b == Null) => Ok(()),
+        (a, b) if *a == Null && b.is_timestamptz() => Ok(()),
+        (a, b)
+            if a.is_timestamp() || b.is_timestamp() || a.is_timestamptz() || b.is_timestamptz() =>
+        {
+            Err(type_error(
+                "cannot compare a timestamp value with a value of a different type",
+            ))
+        }
         // date compares only within its own family (or with a bare NULL), by the i32 day count
         // (spec/design/date.md §4). date vs any other family — including timestamp, which would
-        // need a cast (a documented divergence from PG) — is a 42804.
-        (Date, Date) => Ok(()),
-        (Date, Null) | (Null, Date) => Ok(()),
-        (Date, _) | (_, Date) => Err(type_error(
-            "cannot compare a date value with a value of a different type",
-        )),
+        // need a cast (a documented divergence from PG) — is a 42804. It is its preloaded entry
+        // (builtin-registration.md §3.6 item 5), reporting its own family's message ahead of the
+        // host arms below.
+        (a, b) if a.is_date() || b.is_date() => {
+            if (a.is_date() || *a == Null) && (b.is_date() || *b == Null) {
+                Ok(())
+            } else {
+                Err(type_error(
+                    "cannot compare a date value with a value of a different type",
+                ))
+            }
+        }
         // time compares only within its own family (or with a bare NULL), by the µs count
         // (spec/design/time.md §5). time vs any other family is a 42804, after the families above
         // report their own.

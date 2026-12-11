@@ -245,11 +245,8 @@ fn is_fixed_width_partitions_width_bytes_domain() {
         ScalarType::Int64,
         ScalarType::Bool,
         ScalarType::CarrierBytes,
-        ScalarType::Timestamp,
-        ScalarType::Timestamptz,
         ScalarType::Float32,
         ScalarType::Float64,
-        ScalarType::Date,
         ScalarType::CarrierInterval,
     ] {
         assert!(st.is_fixed_width(), "{st:?} is fixed-width");

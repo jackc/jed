@@ -7308,7 +7308,8 @@ impl PaxDirs {
             let n = u.wrapping_sub(half) as i64;
             elements.push(match &**elem {
                 ColType::Host(h) => crate::host_type::stored_int_value_of(&h.entry, n)?,
-                ColType::Scalar(s) => int_class_value(*s, n)?,
+                // An integer's value is the integer itself (layout-classes.md §3).
+                ColType::Scalar(_) => Value::Int(n),
                 _ => unreachable!("a packed-array element is of an integer class"),
             });
             bit += bits;
@@ -9941,6 +9942,24 @@ fn read_inline_body(ty: &ColType, buf: &[u8], pos: &mut usize, mode: DecodeMode)
         ColType::Range(elem) => read_range_body(elem, buf, pos, mode),
         ColType::Enum(t) => read_enum_body(t, buf, pos, mode),
         ColType::Host(u) => {
+            // A datetime built-in's body, its codec's inline kind over its class's integer (date,
+            // timestamp, timestamptz: builtin-registration.md §3.6 item 5) — the hot scan path,
+            // read straight to the value as the scalar members' were.
+            match u.entry.value_kind {
+                Some(crate::host_type::InlineKind::Timestamp) => {
+                    let n = decode_int(ScalarType::Int64, take(buf, pos, 8)?);
+                    return Ok(Value::Timestamp(n));
+                }
+                Some(crate::host_type::InlineKind::Timestamptz) => {
+                    let n = decode_int(ScalarType::Int64, take(buf, pos, 8)?);
+                    return Ok(Value::Timestamptz(n));
+                }
+                Some(crate::host_type::InlineKind::Date) => {
+                    let n = decode_int(ScalarType::Int32, take(buf, pos, 4)?);
+                    return Ok(Value::Date(n as i32));
+                }
+                _ => {}
+            }
             // An integer class's body is read here, before the other classes' out-of-line reader:
             // the integer of the use's width, as the type's value (a built-in's stored range checked:
             // time's, XX001). It is asked per stored value, so each arm names its width.
@@ -10307,19 +10326,6 @@ fn read_inline_scalar(
                 .map_err(|_| corrupt("invalid f32 length"))?;
             Ok(Value::Float32(f32::from_bits(u32::from_be_bytes(b))))
         }
-        ScalarType::Timestamp => {
-            let vb = take(buf, pos, ty.width_bytes())?;
-            Ok(Value::Timestamp(decode_int(ty, vb)))
-        }
-        ScalarType::Timestamptz => {
-            let vb = take(buf, pos, ty.width_bytes())?;
-            Ok(Value::Timestamptz(decode_int(ty, vb)))
-        }
-        ScalarType::Date => {
-            // 4-byte i32 day count, same order-preserving codec as i32 (spec/design/date.md).
-            let vb = take(buf, pos, ty.width_bytes())?;
-            Ok(Value::Date(decode_int(ty, vb) as i32))
-        }
         ScalarType::CarrierInterval => {
             // The interval class's fixed 16-byte body: i32 months + i32 days + i64 micros,
             // big-endian (no sign-flip).
@@ -10350,17 +10356,6 @@ fn read_inline_scalar(
             Ok(Value::Int(decode_int(ty, vb)))
         }
     }
-}
-
-/// The value of an integer-class scalar `s` whose body decodes to `n` (layout-classes.md §3): the
-/// value kind is the type's, the payload the integer itself.
-fn int_class_value(s: ScalarType, n: i64) -> Result<Value> {
-    Ok(match s {
-        ScalarType::Date => Value::Date(n as i32),
-        ScalarType::Timestamp => Value::Timestamp(n),
-        ScalarType::Timestamptz => Value::Timestamptz(n),
-        _ => Value::Int(n),
-    })
 }
 
 /// Decode a decimal value's body — `flags` (sign), `u16` scale, `u16` ndigits, then that many
@@ -12371,14 +12366,23 @@ mod tests {
                 Value::Uuid([7u8; 16]),
             ),
             (
-                ColType::Scalar(ScalarType::Timestamp),
+                ColType::Host(crate::host_type::HostUse::of(
+                    crate::host_type::timestamp_entry().clone(),
+                )),
                 Value::Timestamp(1_700_000_000_000_000),
             ),
             (
-                ColType::Scalar(ScalarType::Timestamptz),
+                ColType::Host(crate::host_type::HostUse::of(
+                    crate::host_type::timestamptz_entry().clone(),
+                )),
                 Value::Timestamptz(-42),
             ),
-            (ColType::Scalar(ScalarType::Date), Value::Date(-19000)),
+            (
+                ColType::Host(crate::host_type::HostUse::of(
+                    crate::host_type::date_entry().clone(),
+                )),
+                Value::Date(-19000),
+            ),
             (
                 ColType::Host(crate::host_type::HostUse::of(
                     crate::host_type::interval_entry().clone(),

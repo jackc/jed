@@ -31,7 +31,6 @@ pub(crate) use crate::catalog::{
 pub(crate) use crate::collation::{self, Collation};
 pub(crate) use crate::cost::{Lifetime, Meter};
 pub(crate) use crate::costs::COSTS;
-pub(crate) use crate::date::parse_date;
 pub(crate) use crate::decimal::{self, Decimal, MAX_PRECISION};
 pub(crate) use crate::encoding::{KeyOrder, encode_bool, encode_int, encode_terminated};
 pub(crate) use crate::error::{EngineError, Result, SqlState};
@@ -45,7 +44,7 @@ pub(crate) use crate::reserved_tier::{ReservedTier, builtin_tier};
 pub(crate) use crate::spill::SortKey;
 pub(crate) use crate::stack::outline;
 pub(crate) use crate::storage::{Row, TableStore};
-pub(crate) use crate::timestamp::{InputZone, parse_timestamp};
+pub(crate) use crate::timestamp::InputZone;
 pub(crate) use crate::types::{DecimalTypmod, ScalarType, TemporalTypmod, Type};
 pub(crate) use crate::value::{
     ArrayVal, RangeVal, ThreeValued, Value, and3, from3, not3, or3, parse_bytea_hex,

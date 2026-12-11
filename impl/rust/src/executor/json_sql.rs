@@ -375,10 +375,9 @@ pub(crate) fn resolve_json_passing(
                 | ResolvedType::Text,
                 false,
             ) => r,
-            (ResolvedType::Date | ResolvedType::Timestamp | ResolvedType::Timestamptz, false) => {
-                return unsupported("date/time");
-            }
-            (ResolvedType::Host(h), false) if h.is_time() => {
+            (ResolvedType::Host(h), false)
+                if h.is_time() || h.is_date() || h.is_timestamp() || h.is_timestamptz() =>
+            {
                 return unsupported("date/time");
             }
             (_, false) => to_jsonb(r, ty, params),
@@ -729,12 +728,8 @@ fn coerce_json_member_verbatim(
         Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.scalarless_builtin()) => {
             let e = h.entry.as_ref().expect("a bound built-in");
             // Read under the column's typmod (an interval's qualifier, interval.md §6.1).
-            let v = crate::host_type::read_under_typmod(
-                e,
-                &text,
-                &tm,
-                env.exec.session.env.property(),
-            )?;
+            let v =
+                crate::host_type::read_under_typmod(e, &text, &tm, Some(&env.exec.input_zone()))?;
             e.apply_inline_typmod(v, &tm)
         }
         _ => Err(EngineError::new(
@@ -773,7 +768,7 @@ pub(crate) fn coerce_json_member(
                         e,
                         &text,
                         &tm,
-                        env.exec.session.env.property(),
+                        Some(&env.exec.input_zone()),
                     )?;
                     e.apply_inline_typmod(v, &tm)
                 }

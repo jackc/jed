@@ -48,7 +48,7 @@ fn step_env(funcs: Vec<HostFunction>) -> Environment {
         HostFunction::new(
             "m2_ts",
             vec!["money2"],
-            ScalarType::Timestamp,
+            "timestamp",
             Box::new(
                 |_ctx: &mut jed::HostContext<'_>, _: &[Value]| -> jed::Result<Value> {
                     Ok(Value::Timestamp(1_500_000))

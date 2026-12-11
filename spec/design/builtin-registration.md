@@ -38,9 +38,9 @@
 > all cores); item 4 (the class A hooks retire) is built in every core, the `FROM` hooks through
 > set-returning registrations included (2026-12-11; §7 step 6c item 4 lists the hooks retired and
 > those kept); item 5 (the non-role `scalarType` members retire, no format change) is built in every
-> core for `uuid`, `bytea`, `json`, `jsonb`, `jsonpath`, `time` and `interval`, and in Go for `date`, `timestamp`
+> core for `uuid`, `bytea`, `json`, `jsonb`, `jsonpath`, `time`, `interval`, `date`, `timestamp`
 > and `timestamptz` (2026-12-11; §7 step 6c item 5 inventories each member's uses and what replaced them), so it is
-> complete in Go, whose only `scalarType` members are the role types' and four class carriers; in every core a range's
+> complete in every core, whose only `scalarType` members are the nine role types' and four class carriers; in every core a range's
 > element is a type, not a scalar (2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
@@ -740,12 +740,13 @@ so.
    `jsonpath`'s values keep their inline kinds, which their codecs name, and `jsonpath`'s cast rules
    are its codec's; *built in every core for `time`* (2026-12-11), its values its codec's kind over an
    `i64` column; *built in every core for `interval`* (2026-12-11), its values `ValInterval` over its class's
-   carrier constant, read under a declared qualifier by its codec's typmod input; *built (Go) for `date`,
+   carrier constant, read under a declared qualifier by its codec's typmod input; *built in every core for `date`,
    `timestamp` and `timestamptz`* (2026-12-11), `date`'s `ValDate` over an `i32` column, its
    transaction-clock literals (`'today'`) its codec's property, `timestamp`'s `ValTimestamp` over an
    `i64` column, `timestamp(p)` its codec's rounding, and `timestamptz`'s `ValTimestamptz` over an
    `i64` column, read under the session's time zone by its codec's zone input (§7 step 6c item 5).
-   Item 5 is complete in Go: only the role types keep a member.
+   Item 5 is complete in every core: only the nine role types keep a member, beside the four class
+   carriers.
 
 ### 3.7 Persistence
 
@@ -2849,12 +2850,84 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         America/New_York, Asia/Kolkata, Australia/Lord_Howe and Europe/London, and in a file under
         America/New_York, reopened under Asia/Kolkata — against 9da84e8be).
 
-        *What remains (Go, 2026-12-11).* Item 5 is **complete in Go**. The `scalarType` members are
-        the nine role types' (`i16`, `i32`, `i64`, `text`, `bpchar`, `boolean`, `decimal`, `f32`,
-        `f64`), beside four carrier constants that name no type (`carrierBytes`,
-        `carrierVarbytes`, `carrierJsonb`, `carrierInterval`); the `int32` and `int64` classes'
-        carriers are the role integers' own members. Rust and TypeScript remain for `date`,
-        `timestamp` and `timestamptz`.
+        *Built (TS) for `date`, `timestamp` and `timestamptz`* (2026-12-11, no format change):
+        `"date"`, `"timestamp"` and `"timestamptz"` leave `ScalarType` and `ResolvedType`; each is
+        `{kind: "host"}` over its entry (`DATE_RT`, `TIMESTAMP_RT`, `TIMESTAMPTZ_RT`), its values
+        its codec's kind (`{kind: "date"}`, `{kind: "timestamp"}`, `{kind: "timestamptz"}`), its
+        column the `i32` or `i64` carrier with the entry, and `daterange`'s, `tsrange`'s and
+        `tstzrange`'s elements the entries. As in Go: the codec properties (`date_io`'s clock
+        literal, read by `hostClockLiteral` wherever a scalarless entry adopts a literal;
+        `timestamp_io`'s and `timestamptz_io`'s `inlineTypmod`; `timestamptz_io`'s zone input,
+        `parseTimestamptzIn`, taking the zone by value and returning the consult, which
+        `parseTypeInputIn` records on the `InputZone` every text-input point now passes); the cast
+        blocks (`resolveCastToDate`, `resolveCastToTimestamp`, `resolveCastToTimestamptz`, reached
+        from `resolveHostCast`) and the `0A000` cast-from refusals by value kind; a range
+        constructor's argument resolved under the element type (`resolveArgAdopting`); the
+        operand-kind evaluator arms; `make_timestamp`'s and `make_timestamptz`'s entry results;
+        `ownCompareMessage`; and the span-filter atom over any built-in's inline element. The same
+        three moved behaviors answer again as before `time`'s and `interval`'s retirements (the
+        `time[]` and `interval[]` → `text[]` element casts, a `time(p)` field read from
+        record text rounding through `readUnderTypmod`, and a domain default over an inline
+        built-in converting a bare literal at DDL time), now matching the corpus. One TS-only fix:
+        a string literal beside `= ANY`/`<> ALL` over an array of a scalarless built-in's elements
+        (`'2024-01-01' = ANY(date_arr)`, and likewise over `uuid[]`, `time[]` and `interval[]`)
+        adopts the element type, as Go and Rust do; TS answered `42883` (unpinned by the
+        corpus). `engine_codec.test.ts` checks each codec row's `session_input` against its bound
+        zone input. Every other corpus record, cost, EXPLAIN text, parameter type, error and file byte is unchanged against
+        5358df037's TS sources (the 37,900-statement corpus probe, memory and file; the datetime,
+        range, `time`, `interval`, `date` and `timestamp` probes; and a 280-statement
+        `timestamptz` probe in memory under UTC, America/New_York, Asia/Kolkata,
+        Australia/Lord_Howe and Europe/Paris, and in a file under America/New_York, reopened
+        under Asia/Kolkata). TS's `ScalarType` members are now the nine role types and the four
+        class carriers (`bytes`, `varbytes`, `jsonbcarrier`, `intervalcarrier`).
+
+        *Built (Rust) for `date`, `timestamp` and `timestamptz`* (2026-12-11, no format change; the
+        last core): `ScalarType::{Date, Timestamp, Timestamptz}` and the matching `ResolvedType`
+        variants are gone; each type is `Type::Host` over its entry (`ResolvedType::date()`,
+        `timestamp()`, `timestamptz()`), its values `Value::Date`, `Value::Timestamp` and
+        `Value::Timestamptz` through the codec's kind (`InlineKind`), its column the `i32` or `i64`
+        carrier with the entry, and the three ranges' elements the entries. As in Go and TS: the
+        codec properties (`date_io`'s `clock_literal`, read by `host_clock_literal` wherever a
+        scalarless entry adopts a literal; `timestamp_io`'s and `timestamptz_io`'s
+        `inline_typmod`; `timestamptz_io`'s `zone_input`, `parse_timestamptz_in`, taking the zone by
+        reference and returning the consult, which `parse_host_in` records on the `InputZone` that
+        `parse_host_in`, `read_under_typmod` and `store_host` now take at every text-input point,
+        the resolve-time literal reads noting it through `session_zone` / `note_session_zone`); the
+        cast blocks (`resolve_cast_to_date`, `resolve_cast_to_timestamp`,
+        `resolve_cast_to_timestamptz`, reached from `resolve_host_cast`) and the `0A000` cast-from
+        refusals by value kind; a range constructor's argument resolved under the element type
+        (`resolve_arg_adopting`); the operand-kind evaluator arms for `date`/`timestamp` ±
+        `interval`; the `make_*` entry results; `classify_comparable`'s family arms as guards
+        (`own_compare_message` was unused and is gone); and the span-filter atom over any
+        built-in's inline element. Two Rust-only fixes keep the observables: a slot of a built-in
+        with no scalar member takes no numeric coercion through its class's carrier (otherwise
+        `tsrange(1, 2)` would bind an `i64` into the `timestamp` slot instead of answering `42883`),
+        and the estimator's constant probe reads the column's type to tell a `timestamptz`
+        constant from a `timestamp`'s, both now seeking the `i64` carrier. A stored `date`,
+        `timestamp` or `timestamptz` body decodes straight to its codec's inline kind ahead of the
+        integer-class host path (without it, scanning a `timestamp` or `timestamptz` column was
+        about 7% slower than its scalar's; with it the datetime and range lanes are within noise of
+        5358df037, `XdContains` −6%). The same three moved
+        behaviors answer again as before `time`'s and `interval`'s retirements (the `time[]` and
+        `interval[]` → `text[]` element casts, a `time(p)` field read from record text rounding,
+        and a domain default over an inline built-in converting a bare literal at DDL time, with
+        the store's error and no position), now matching the corpus and Go.
+        `every_codec_is_bound` checks each codec row's `session_input` against its bound zone
+        input. Every other corpus record, cost, EXPLAIN text, parameter type, error and file byte
+        is unchanged against 5358df037's Rust sources (the 24,800-statement corpus probe, memory
+        and file, and in memory under America/New_York, Asia/Kolkata, Australia/Lord_Howe and
+        Europe/Paris — the fixture tz data has no Europe/London; the datetime, range, `time`,
+        `interval`, `date`, `timestamp` and `timestamptz` probes, the last under UTC,
+        America/New_York, Asia/Kolkata, Australia/Lord_Howe and Europe/Paris and in a file under
+        America/New_York reopened under Asia/Kolkata).
+
+        *Item 5 is complete in every core (2026-12-11).* The scalar members are the nine role
+        types' (`i16`, `i32`, `i64`, `text`, `bpchar`, `boolean`, `decimal`, `f32`, `f64`), beside
+        four carrier constants that name no type (Go's `carrierBytes`, `carrierVarbytes`,
+        `carrierJsonb`, `carrierInterval`; TS's `"bytes"`, `"varbytes"`, `"jsonbcarrier"`,
+        `"intervalcarrier"`; Rust's `ScalarType::CarrierBytes`, `CarrierVarbytes`, `CarrierJsonb`,
+        `CarrierInterval`); the `int32` and `int64` classes' carriers are the role integers' own
+        members. Every other built-in is its preloaded entry alone.
      6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
         whether a type's family binding and inline value form can become registration fields a
         host type may set, or stay the built-ins' with a stated reason.

@@ -89,6 +89,17 @@ pub(crate) type DeclTypmod = fn(&crate::ast::TypeMod) -> Result<crate::executor:
 /// §6.1), where reading the text and then applying the typmod would differ.
 pub(crate) type TypmodInput = fn(&str, &crate::executor::Typmod) -> Result<Value>;
 
+/// A codec's classification of a literal naming the transaction clock rather than a value (date.md
+/// §6): `date`'s `'today'`, `'now'`, `'tomorrow'` and `'yesterday'` (the day offset from the clock's
+/// day in the session zone, `false`) and its constant `'epoch'` (`true`), which a literal read takes
+/// ahead of the input (a STABLE node, never a folded constant); `None` for any other text.
+pub(crate) type ClockLiteral = fn(&str) -> Option<(i32, bool)>;
+
+/// A codec's input under the session's time zone (`timestamptz_in`'s, the kernels row's
+/// `session_input`): the text read as an instant, an offset-less wall clock in `zone`, and whether it
+/// consulted the zone (timezones.md §9.3). The caller records the consult.
+pub(crate) type ZoneInput = fn(&str, &crate::timezone::ZoneRef) -> Result<(i64, bool)>;
+
 /// A preloaded string-valued type's text output: `textout`/`bpcharout`/`json_out`/`jsonpath_out`,
 /// the text itself.
 pub(crate) type StringOutput = Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -107,6 +118,9 @@ pub(crate) enum InlineKind {
     Jsonb,
     Time,
     Interval,
+    Date,
+    Timestamp,
+    Timestamptz,
 }
 
 impl InlineKind {
@@ -117,8 +131,13 @@ impl InlineKind {
             InlineKind::Json => Value::Json(s),
             InlineKind::JsonPath => Value::JsonPath(s),
             InlineKind::Text => Value::Text(s),
-            InlineKind::Jsonb | InlineKind::Time | InlineKind::Interval => {
-                unreachable!("jsonb's, time's and interval's values are not strings")
+            InlineKind::Jsonb
+            | InlineKind::Time
+            | InlineKind::Interval
+            | InlineKind::Date
+            | InlineKind::Timestamp
+            | InlineKind::Timestamptz => {
+                unreachable!("jsonb's and the datetime types' values are not strings")
             }
         }
     }
@@ -134,6 +153,9 @@ impl InlineKind {
                 | (InlineKind::Jsonb, Value::Jsonb(_))
                 | (InlineKind::Time, Value::Time(_))
                 | (InlineKind::Interval, Value::Interval(_))
+                | (InlineKind::Date, Value::Date(_))
+                | (InlineKind::Timestamp, Value::Timestamp(_))
+                | (InlineKind::Timestamptz, Value::Timestamptz(_))
         )
     }
 }
@@ -761,6 +783,9 @@ pub struct HostTypeEntry {
     pub(crate) session_input: Option<SessionInput>,
     pub(crate) cast_identity_bare: bool,
     pub(crate) cast_refusal: Option<SqlState>,
+    /// Its codec's input under the session's time zone (`timestamptz`'s,
+    /// [`crate::engine_codec::EngineCodec`]); `None` for every other entry.
+    pub(crate) zone_input: Option<ZoneInput>,
     /// Its codec's literal and typmod rules ([`crate::engine_codec::EngineCodec`]): a bare string
     /// literal an `INSERT ... SELECT` list projects adapts to it, the range its stored integer-class
     /// body must hold, the rule applying a declared typmod to an inline value, and the rule
@@ -772,6 +797,9 @@ pub struct HostTypeEntry {
     /// Its codec's input under a declared typmod (an interval read under its qualifier,
     /// interval.md §6.1); `None` where the typmod applies after the input.
     pub(crate) typmod_input: Option<TypmodInput>,
+    /// Its codec's classification of a literal naming the transaction clock (`date`'s `'today'`,
+    /// date.md §6); `None` for none.
+    pub(crate) clock_literal: Option<ClockLiteral>,
     /// The preloaded `decimal`'s and `interval`'s input and output (layout-classes.md §13.7 7h):
     /// their values stay inline ([`Value::Decimal`], [`Value::Interval`]), and no host type claims
     /// either class, so they have no API type.
@@ -846,6 +874,7 @@ impl HostTypeEntry {
             string_output: None,
             value_kind: None,
             session_input: None,
+            zone_input: None,
             cast_identity_bare: false,
             cast_refusal: None,
             select_literal: false,
@@ -853,6 +882,7 @@ impl HostTypeEntry {
             inline_typmod: None,
             decl_typmod: None,
             typmod_input: None,
+            clock_literal: None,
             decimal_input: None,
             decimal_output: None,
             interval_input: None,
@@ -929,6 +959,45 @@ impl HostTypeEntry {
     /// are held inline as [`Value::Interval`].
     pub(crate) fn is_interval(&self) -> bool {
         self.is_preloaded && self.scalar.is_none() && self.value_kind == Some(InlineKind::Interval)
+    }
+
+    /// Whether this is the preloaded `date` (builtin-registration.md §3.6 item 5), whose values are
+    /// held inline as [`Value::Date`].
+    pub(crate) fn is_date(&self) -> bool {
+        self.is_preloaded && self.scalar.is_none() && self.value_kind == Some(InlineKind::Date)
+    }
+
+    /// Whether this is the preloaded `timestamp` (builtin-registration.md §3.6 item 5), whose values
+    /// are held inline as [`Value::Timestamp`].
+    pub(crate) fn is_timestamp(&self) -> bool {
+        self.is_preloaded && self.scalar.is_none() && self.value_kind == Some(InlineKind::Timestamp)
+    }
+
+    /// Whether this is the preloaded `timestamptz` (builtin-registration.md §3.6 item 5), whose
+    /// values are held inline as [`Value::Timestamptz`].
+    pub(crate) fn is_timestamptz(&self) -> bool {
+        self.is_preloaded
+            && self.scalar.is_none()
+            && self.value_kind == Some(InlineKind::Timestamptz)
+    }
+
+    /// Whether the type's input reads the session (its casing table or its time zone): a codec
+    /// with a session input or a zone input.
+    pub(crate) fn reads_session(&self) -> bool {
+        self.session_input.is_some() || self.zone_input.is_some()
+    }
+
+    /// Whether a literal of the type names a moment of the transaction clock (`date`'s `'today'`,
+    /// `'now'`, `'tomorrow'`, `'yesterday'`; not `'epoch'`, a constant — date.md §6).
+    pub(crate) fn clock_relative(&self, text: &str) -> bool {
+        self.clock_literal
+            .is_some_and(|f| matches!(f(text), Some((_, false))))
+    }
+
+    /// Whether a literal of the type names the transaction clock or its constant `'epoch'` (date.md
+    /// §6).
+    pub(crate) fn clock_special(&self, text: &str) -> bool {
+        self.clock_literal.is_some_and(|f| f(text).is_some())
     }
 
     /// Whether a bare string literal in an `INSERT ... SELECT` list adapts to the type (grammar.md
@@ -1196,6 +1265,7 @@ impl HostTypeEntry {
             string_output: self.string_output.clone(),
             value_kind: self.value_kind,
             session_input: self.session_input,
+            zone_input: self.zone_input,
             cast_identity_bare: self.cast_identity_bare,
             cast_refusal: self.cast_refusal,
             select_literal: self.select_literal,
@@ -1203,6 +1273,7 @@ impl HostTypeEntry {
             inline_typmod: self.inline_typmod,
             decl_typmod: self.decl_typmod,
             typmod_input: self.typmod_input,
+            clock_literal: self.clock_literal,
             decimal_input: self.decimal_input.clone(),
             decimal_output: self.decimal_output.clone(),
             interval_input: self.interval_input.clone(),
@@ -1493,6 +1564,7 @@ impl HostType {
             string_output: None,
             value_kind: None,
             session_input: None,
+            zone_input: None,
             cast_identity_bare: false,
             cast_refusal: None,
             select_literal: false,
@@ -1500,6 +1572,7 @@ impl HostType {
             inline_typmod: None,
             decl_typmod: None,
             typmod_input: None,
+            clock_literal: None,
             decimal_input: None,
             decimal_output: None,
             interval_input: None,
@@ -1542,6 +1615,7 @@ impl HostType {
         e.string_output.clone_from(&c.string_output);
         e.value_kind = c.value_kind;
         e.session_input = c.session_input;
+        e.zone_input = c.zone_input;
         e.cast_identity_bare = c.cast_identity_bare;
         e.cast_refusal = c.cast_refusal;
         e.select_literal = c.select_literal;
@@ -1549,6 +1623,7 @@ impl HostType {
         e.inline_typmod = c.inline_typmod;
         e.decl_typmod = c.decl_typmod;
         e.typmod_input = c.typmod_input;
+        e.clock_literal = c.clock_literal;
         e.jsonb_input.clone_from(&c.jsonb_input);
         e.jsonb_output.clone_from(&c.jsonb_output);
         e.decimal_input.clone_from(&c.decimal_input);
@@ -1734,9 +1809,6 @@ pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
         ScalarType::Int16 => Some(i16_entry()),
         ScalarType::Int32 => Some(i32_entry()),
         ScalarType::Int64 => Some(i64_entry()),
-        ScalarType::Date => Some(date_entry()),
-        ScalarType::Timestamp => Some(timestamp_entry()),
-        ScalarType::Timestamptz => Some(timestamptz_entry()),
         ScalarType::Bool => Some(bool_entry()),
         ScalarType::Float32 => Some(f32_entry()),
         ScalarType::Float64 => Some(f64_entry()),
@@ -2562,6 +2634,7 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         string_output: None,
         value_kind: None,
         session_input: None,
+        zone_input: None,
         cast_identity_bare: false,
         cast_refusal: None,
         select_literal: false,
@@ -2569,6 +2642,7 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         inline_typmod: None,
         decl_typmod: None,
         typmod_input: None,
+        clock_literal: None,
         decimal_input: None,
         decimal_output: None,
         interval_input: None,
@@ -2663,10 +2737,14 @@ pub(crate) fn stored_host_value(e: &HostEntry, body: Vec<u8>) -> Result<Value> {
 /// an `i64`'s is (layout-classes.md §6: no allocation per value).
 #[inline]
 pub(crate) fn host_int_value_of(e: &HostEntry, n: i64) -> Value {
-    if e.value_kind == Some(InlineKind::Time) {
-        // A built-in's inline value (time's): its kind, the integer held as it
-        // (builtin-registration.md §3.6 item 5).
-        return Value::Time(n);
+    match e.value_kind {
+        // A built-in's inline value (date's, time's, timestamp's): its kind, the integer held as it
+        // (builtin-registration.md §3.6 item 5). A date's integer is its i32 day count.
+        Some(InlineKind::Time) => return Value::Time(n),
+        Some(InlineKind::Date) => return Value::Date(n as i32),
+        Some(InlineKind::Timestamp) => return Value::Timestamp(n),
+        Some(InlineKind::Timestamptz) => return Value::Timestamptz(n),
+        _ => {}
     }
     Value::Host(HostValue {
         ty: e.clone(),
@@ -2781,32 +2859,44 @@ pub(crate) fn bind_host(v: Value, e: &HostEntry) -> Result<Value> {
     }
 }
 
-/// [`parse_host`] for a cast or a literal read in a session whose casing table is `casing` (`None`:
-/// the ASCII table): a type whose codec has a session input (`jsonpath`'s, builtin-registration.md
-/// §3.6 item 5) reads the text under it, unmetered; any other type is [`parse_host`].
+/// [`parse_host`] for a cast, a literal, a store or a bound parameter read in session input
+/// context `iz` (`None`: none — the ASCII casing table, UTC): a type whose codec reads the session
+/// (builtin-registration.md §3.6 item 5) reads the text under it — `jsonpath`'s compile under the
+/// context's casing table, unmetered; `timestamptz`'s offset-less wall clock in the context's zone,
+/// the consult recorded in it (timezones.md §9.3); any other type is [`parse_host`].
 pub(crate) fn parse_host_in(
     e: &HostEntry,
     text: &str,
-    casing: Option<&crate::collation::PropertyTable>,
+    iz: Option<&crate::timestamp::InputZone>,
 ) -> Result<Value> {
+    if let (Some(input), Some(iz)) = (e.zone_input, iz) {
+        let (n, consulted) = input(text, iz.zone())?;
+        if consulted {
+            iz.note_consult();
+        }
+        return Ok(host_int_value_of(e, n));
+    }
     match (e.session_input, e.value_kind) {
-        (Some(input), Some(k)) => Ok(k.string_value(input(text, casing, None)?)),
+        (Some(input), Some(k)) => {
+            Ok(k.string_value(input(text, iz.and_then(|z| z.casing()), None)?))
+        }
         _ => parse_host(e, text),
     }
 }
 
 /// Read `text` as a value of type `e` under declared typmod `tm`: its codec's typmod input where it
-/// has one (an interval under its qualifier, interval.md §6.1), else [`parse_host_in`]. The typmod
-/// is not otherwise applied here (a `time(p)` composite field is read, not rounded, by this).
+/// has one (an interval under its qualifier, interval.md §6.1), else [`parse_host_in`] in session
+/// input context `iz` with the typmod then applied (`timestamp(p)` and `time(p)` round,
+/// timestamp.md §8).
 pub(crate) fn read_under_typmod(
     e: &HostEntry,
     text: &str,
     tm: &crate::executor::Typmod,
-    casing: Option<&crate::collation::PropertyTable>,
+    iz: Option<&crate::timestamp::InputZone>,
 ) -> Result<Value> {
     match e.typmod_input {
         Some(input) if *tm != crate::executor::Typmod::NONE => input(text, tm),
-        _ => parse_host_in(e, text, casing),
+        _ => e.apply_inline_typmod(parse_host_in(e, text, iz)?, tm),
     }
 }
 
@@ -2859,14 +2949,14 @@ pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
         // Likewise the preloaded interval's (7h).
         return Ok(Value::Interval(input(text)?));
     }
-    if let Some(s) = e.inline_scalar() {
-        // An inline preloaded type (an integer, a temporal type): its input straight to its own
-        // scalar's inline value, never a host value (layout-classes.md §13.7 7b, 7c).
+    if e.inline_scalar().is_some() {
+        // An inline preloaded integer: its input straight to its own scalar's inline value, never a
+        // host value (layout-classes.md §13.7 7b).
         let input = e
             .int_input
             .as_ref()
             .expect("an inline preloaded type has an input");
-        return Ok(inline_value(s, input(text)?));
+        return Ok(Value::Int(input(text)?));
     }
     if e.unavailable.is_some() {
         return Err(e.unavailable_err());
@@ -2894,19 +2984,6 @@ pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
     let body = input(text)?;
     e.check_bytes(body.len())?;
     Ok(host_value_of(e, body))
-}
-
-/// The inline value of scalar `s` (an inline preloaded type's, [`HostTypeEntry::inline_scalar`])
-/// holding `n`, built with the scalar's own value form: an integer's [`Value::Int`], a temporal
-/// type's [`Value::Date`] (a day count `n` the date input produced, so within `i32`),
-/// [`Value::Time`], [`Value::Timestamp`] or [`Value::Timestamptz`].
-fn inline_value(s: ScalarType, n: i64) -> Value {
-    match s {
-        ScalarType::Date => Value::Date(n as i32),
-        ScalarType::Timestamp => Value::Timestamp(n),
-        ScalarType::Timestamptz => Value::Timestamptz(n),
-        _ => Value::Int(n),
-    }
 }
 
 // ---- registration helpers ----------------------------------------------------------------------
@@ -3886,99 +3963,51 @@ mod tests {
     }
 
     /// date, time, timestamp and timestamptz are the preloaded types of classes int32 and int64
-    /// (layout-classes.md §13.7 7c): their entries are type-level only, their catalog type is their
-    /// own scalar bound to the entry (never their class's carrier: date is not i32, the others are
-    /// not i64), their input is the zone-free, clock-free literal parsing with its 22007/22008 and
-    /// their output the canonical rendering, and their values stay inline in the scalar's own form.
-    /// The SQL and host-API side is tests/host_types.rs `temporal_types_are_preloaded_types`.
-    /// Mirrors impl/go TestTemporalTypesArePreloadedTypes.
+    /// (layout-classes.md §13.7 7c), each with no scalar member (builtin-registration.md §3.6 item 5):
+    /// its entry alone, never its class's carrier (date is not i32, the others are not i64), its
+    /// type-level input the zone-free, clock-free literal parsing with its 22007/22008, its output the
+    /// canonical rendering, and its values its codec's inline kind. The SQL and host-API side is
+    /// tests/host_types.rs `temporal_types_are_preloaded_types`. Mirrors impl/go
+    /// TestTemporalTypesArePreloadedTypes.
     #[test]
     fn temporal_types_are_preloaded_entries() {
-        let registry = HostTypeRegistry::default();
-        for (e, s, class, preferred, alias, input, value, output) in [
-            (
-                date_entry(),
-                ScalarType::Date,
-                LayoutClass::Int32,
-                false,
-                "date",
-                " 2026-12-07 ",
-                Value::Date(crate::date::parse_date("2026-12-07").unwrap()),
-                "2026-12-07",
-            ),
-            (
-                timestamp_entry(),
-                ScalarType::Timestamp,
-                LayoutClass::Int64,
-                false,
-                "timestamp without time zone",
-                "2026-12-07 04:05:06",
-                Value::Timestamp(crate::timestamp::parse_timestamp("2026-12-07 04:05:06").unwrap()),
-                "2026-12-07 04:05:06",
-            ),
-            (
-                timestamptz_entry(),
-                ScalarType::Timestamptz,
-                LayoutClass::Int64,
-                false,
-                "timestamp with time zone",
-                "2026-12-07 04:05:06-02",
-                Value::Timestamptz(
-                    crate::timestamp::parse_timestamp("2026-12-07 06:05:06").unwrap(),
-                ),
-                "2026-12-07 06:05:06+00",
-            ),
-        ] {
-            let name = s.canonical_name();
-            assert!(e.preloaded() && e.unavailable.is_none(), "{name}");
-            assert_eq!(e.name, name);
-            assert_eq!(e.inline_scalar(), Some(s), "{name}");
-            assert_eq!(e.family_scalar(), Some(s), "{name}");
-            assert_eq!(e.scalar, Some(s), "{name}");
-            assert_eq!(e.dir_flags, preloaded_dir_flags(s.layout()), "{name}");
-            assert_eq!(e.class(), class, "{name}");
-            assert!(e.is_int() && !e.is_uuid() && !e.is_bytea(), "{name}");
-            assert!(
-                Arc::ptr_eq(&preloaded_of_scalar(s).unwrap().0, &e.0),
-                "{name}"
-            );
-            assert_eq!((e.category, e.preferred), (b'D', preferred), "{name}");
-            // The catalog type is the type's own scalar, never its class's carrier nor the host
-            // path; the signature type is the scalar.
-            assert_eq!(Type::of_entry(e), Type::Scalar(s), "{name}");
-            assert_eq!(Type::of_scalar(s), Type::Scalar(s), "{name}");
-            assert_ne!(e.carrier(), s, "{name}");
-            assert_ne!(Type::of_entry(e), Type::of_scalar(e.carrier()), "{name}");
-            let t = Type::of_scalar(s);
-            assert!(!t.is_host() && !t.is_integer(), "{name}");
-            assert_eq!(SigType::of_entry(e), SigType::Scalar(s), "{name}");
-            for n in [name, alias] {
-                assert_eq!(ScalarType::from_name(n), Some(s), "{n}");
-                assert_eq!(registry.sig_type(n).unwrap(), SigType::Scalar(s), "{n}");
-                assert!(builtin_type_name(n), "{n}");
-                assert!(registry.named(n).is_none(), "{n} is not on the host path");
-            }
-            // The input is the existing literal parsing; the value is the scalar's own inline
-            // form; the output is the canonical rendering.
-            let v = parse_host(e, input).unwrap();
-            assert_eq!(v, value, "{name} input {input:?}");
-            let n = match v {
-                Value::Date(d) => i64::from(d),
-                Value::Timestamp(n) | Value::Timestamptz(n) => n,
-                ref v => panic!("{name} input: {v:?}"),
-            };
-            assert_eq!((e.int_output.as_ref().unwrap())(n), output, "{name}");
-            assert_eq!(v.render(), output, "{name}");
-            // Malformed input is 22007 (never 22P02); the clock-relative specials are not the
-            // entry's (it reads no clock).
-            for bad in ["x", "now", "today"] {
-                assert_eq!(
-                    parse_host(e, bad).unwrap_err().code(),
-                    "22007",
-                    "{name} input {bad:?}"
-                );
-            }
+        // timestamptz: its entry alone; its type-level input reads no zone (UTC), its zone input
+        // the session's (timezones.md §9.3).
+        let tze = timestamptz_entry();
+        assert!(tze.preloaded() && tze.scalar.is_none() && tze.scalarless_builtin());
+        assert_eq!(tze.class(), LayoutClass::Int64);
+        assert_eq!(tze.inline_scalarless(), Some(InlineKind::Timestamptz));
+        assert!(tze.is_timestamptz() && tze.is_int() && tze.reads_session());
+        assert!(Arc::ptr_eq(
+            &preloaded_named("timestamp with time zone").unwrap().0,
+            &tze.0
+        ));
+        assert!(ScalarType::from_name("timestamptz").is_none());
+        assert_eq!(
+            Type::of_entry(tze),
+            Type::Host(HostTypeRef::of_entry(tze)),
+            "timestamptz's catalog type is its entry"
+        );
+        assert_eq!(HostUse::of(tze.clone()).carrier(), ScalarType::Int64);
+        let v = parse_host(tze, "2026-12-07 04:05:06-02").unwrap();
+        assert_eq!(
+            v,
+            Value::Timestamptz(crate::timestamp::parse_timestamp("2026-12-07 06:05:06").unwrap())
+        );
+        assert_eq!(v.render(), "2026-12-07 06:05:06+00");
+        for bad in ["x", "now", "today"] {
+            assert_eq!(parse_host(tze, bad).unwrap_err().code(), "22007", "{bad}");
         }
+        // The zone input reads an offset-less wall clock in the context's zone and records the
+        // consult; an explicit offset consults nothing.
+        let zone = crate::timezone::ZoneRef::Fixed(3600);
+        let iz = crate::timestamp::InputZone::new(&zone);
+        let v = parse_host_in(tze, "2026-12-07 06:05:06+00", Some(&iz)).unwrap();
+        assert!(!iz.consulted());
+        assert_eq!(v.render(), "2026-12-07 06:05:06+00");
+        let v = parse_host_in(tze, "2026-12-07 07:05:06", Some(&iz)).unwrap();
+        assert!(iz.consulted());
+        assert_eq!(v.render(), "2026-12-07 06:05:06+00");
         // time has no scalar member (builtin-registration.md §3.6 item 5): its entry alone, its
         // value its codec's inline kind, its stored form its class's carrier.
         let te = time_entry();
@@ -4010,10 +4039,75 @@ mod tests {
                 .code(),
             "XX001"
         );
+        // date has no scalar member either: its entry alone, its value its codec's inline kind,
+        // its stored form the int32 class's carrier; a literal naming the transaction clock is its
+        // codec's property (date.md §6), never its input's.
+        let de = date_entry();
+        assert!(de.preloaded() && de.scalar.is_none() && de.scalarless_builtin());
+        assert_eq!(de.class(), LayoutClass::Int32);
+        assert_eq!(de.inline_scalarless(), Some(InlineKind::Date));
+        assert!(de.is_date() && de.is_int());
+        assert!(Arc::ptr_eq(&preloaded_named("date").unwrap().0, &de.0));
+        assert!(ScalarType::from_name("date").is_none());
         assert_eq!(
-            parse_host(date_entry(), "2026-13-01").unwrap_err().code(),
-            "22008"
+            Type::of_entry(de),
+            Type::Host(HostTypeRef::of_entry(de)),
+            "date's catalog type is its entry"
         );
+        assert_eq!(HostUse::of(de.clone()).carrier(), ScalarType::Int32);
+        assert!(de.clock_relative("today") && !de.clock_relative("epoch"));
+        assert!(de.clock_special("epoch") && !de.clock_special("2026-12-07"));
+        let v = parse_host(de, " 2026-12-07 ").unwrap();
+        let Value::Date(d) = v else {
+            panic!("date input: {v:?}")
+        };
+        assert_eq!(
+            (de.int_output.as_ref().unwrap())(i64::from(d)),
+            "2026-12-07"
+        );
+        for bad in ["x", "now", "today"] {
+            assert_eq!(parse_host(de, bad).unwrap_err().code(), "22007", "{bad}");
+        }
+        assert_eq!(parse_host(de, "2026-13-01").unwrap_err().code(), "22008");
+        // timestamp has no scalar member either: its entry alone, its value its codec's inline
+        // kind, its stored form the int64 class's carrier, timestamp(p) its codec's rounding.
+        let tse = timestamp_entry();
+        assert!(tse.preloaded() && tse.scalar.is_none() && tse.scalarless_builtin());
+        assert_eq!(tse.class(), LayoutClass::Int64);
+        assert_eq!(tse.inline_scalarless(), Some(InlineKind::Timestamp));
+        assert!(tse.is_timestamp() && tse.is_int());
+        assert!(Arc::ptr_eq(
+            &preloaded_named("timestamp without time zone").unwrap().0,
+            &tse.0
+        ));
+        assert!(ScalarType::from_name("timestamp").is_none());
+        assert_eq!(
+            Type::of_entry(tse),
+            Type::Host(HostTypeRef::of_entry(tse)),
+            "timestamp's catalog type is its entry"
+        );
+        assert_eq!(HostUse::of(tse.clone()).carrier(), ScalarType::Int64);
+        let v = parse_host(tse, "2026-12-07 04:05:06").unwrap();
+        let Value::Timestamp(n) = v else {
+            panic!("timestamp input: {v:?}")
+        };
+        assert_eq!((tse.int_output.as_ref().unwrap())(n), "2026-12-07 04:05:06");
+        let rounded = tse
+            .apply_inline_typmod(
+                parse_host(tse, "2026-12-07 04:05:06.98765").unwrap(),
+                &crate::executor::Typmod {
+                    temporal: Some(crate::types::TemporalTypmod {
+                        fields: 0,
+                        precision: Some(3),
+                    }),
+                    ..crate::executor::Typmod::NONE
+                },
+            )
+            .unwrap();
+        assert_eq!(rounded.render(), "2026-12-07 04:05:06.988");
+        for bad in ["x", "now", "today"] {
+            assert_eq!(parse_host(tse, bad).unwrap_err().code(), "22007", "{bad}");
+        }
         // timestamptz's entry reads an offset-less input in UTC, never the session zone.
         assert_eq!(
             parse_host(timestamptz_entry(), "2026-12-07 04:05:06")

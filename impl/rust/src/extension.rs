@@ -1392,12 +1392,7 @@ impl HostFunction {
         if let Some(e) = entry {
             return Ok(crate::host_type::host_int_value_of(e, n));
         }
-        Ok(match self.result.scalar() {
-            ScalarType::Date => Value::Date(n as i32),
-            ScalarType::Timestamp => Value::Timestamp(n),
-            ScalarType::Timestamptz => Value::Timestamptz(n),
-            _ => Value::Int(n),
-        })
+        Ok(Value::Int(n))
     }
 
     /// This function's size-scaled argument charge for one call (extensibility.md §9 design (b)):
@@ -2233,6 +2228,13 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
                     h.preloaded && h.name == crate::host_type::jsonpath_entry().name
                 }
                 Value::Time(_) => h.preloaded && h.name == crate::host_type::time_entry().name,
+                Value::Date(_) => h.preloaded && h.name == crate::host_type::date_entry().name,
+                Value::Timestamp(_) => {
+                    h.preloaded && h.name == crate::host_type::timestamp_entry().name
+                }
+                Value::Timestamptz(_) => {
+                    h.preloaded && h.name == crate::host_type::timestamptz_entry().name
+                }
                 Value::Interval(_) => {
                     h.preloaded && h.name == crate::host_type::interval_entry().name
                 }
@@ -2253,9 +2255,6 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
         Value::Text(_) => ty == ScalarType::Text,
         Value::Bpchar(_) => ty == ScalarType::Bpchar,
         Value::Decimal(_) => ty == ScalarType::Decimal,
-        Value::Timestamp(_) => ty == ScalarType::Timestamp,
-        Value::Timestamptz(_) => ty == ScalarType::Timestamptz,
-        Value::Date(_) => ty == ScalarType::Date,
         // Host scalar functions declare a scalar result; a container/unfetched value never matches.
         Value::Composite(_)
         | Value::Array(_)
@@ -2268,6 +2267,9 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
         | Value::Jsonb(_)
         | Value::JsonPath(_)
         | Value::Time(_)
+        | Value::Date(_)
+        | Value::Timestamp(_)
+        | Value::Timestamptz(_)
         | Value::Interval(_)
         | Value::Unfetched(_) => false,
     }

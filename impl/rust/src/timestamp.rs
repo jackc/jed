@@ -445,19 +445,41 @@ impl<'a> InputZone<'a> {
 
     /// [`parse_timestamptz`] in this zone, recording a zone consult for an offset-less wall clock.
     pub(crate) fn parse_timestamptz(&self, s: &str) -> Result<i64> {
-        match parse_timestamptz_input(s)? {
-            TimestamptzInput::Instant(micros) => Ok(micros),
-            TimestamptzInput::Local(wall) => {
-                self.consulted.set(true);
-                crate::timezone::local_to_instant_micros(self.zone, wall)
-                    .ok_or_else(zone_shift_out_of_range)
-            }
+        let (micros, consulted) = parse_timestamptz_in(s, self.zone)?;
+        if consulted {
+            self.consulted.set(true);
         }
+        Ok(micros)
+    }
+
+    /// The zone an offset-less `timestamptz` reads in.
+    pub(crate) fn zone(&self) -> &'a crate::timezone::ZoneRef {
+        self.zone
+    }
+
+    /// Record that a parse through this context read the zone.
+    pub(crate) fn note_consult(&self) {
+        self.consulted.set(true);
     }
 
     /// Whether any parse through this input read the zone.
     pub(crate) fn consulted(&self) -> bool {
         self.consulted.get()
+    }
+}
+
+/// Read `s` as a `timestamptz`, an offset-less wall clock in `zone`, and report whether it consulted
+/// the zone (timezones.md §9.3): `timestamptz`'s codec zone input
+/// ([`crate::host_type::ZoneInput`]).
+pub(crate) fn parse_timestamptz_in(
+    s: &str,
+    zone: &crate::timezone::ZoneRef,
+) -> Result<(i64, bool)> {
+    match parse_timestamptz_input(s)? {
+        TimestamptzInput::Instant(micros) => Ok((micros, false)),
+        TimestamptzInput::Local(wall) => crate::timezone::local_to_instant_micros(zone, wall)
+            .map(|m| (m, true))
+            .ok_or_else(zone_shift_out_of_range),
     }
 }
 
