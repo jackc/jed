@@ -576,6 +576,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     entry (`daterange`/`tsrange`/`tstzrange` key their element by scalar), in every core, benched on
     the json (`BenchmarkJSON*`) and datetime (`BenchmarkDatetime*`) lanes.
     _(size: L)_
+  - [ ] _follow-on:_ a constant `DEFAULT` on a `time(p)` (and any typmod'd) column keeps its
+    unrounded constant, so `ALTER … TYPE` rounds it once as PostgreSQL does (today jed rounds at
+    store and again on the type change; ledgered in `types/time_precision.test`). Every core.
+    _(size: S)_
 - [x] **Runtime function registry.** → [extensibility.md §5](spec/design/extensibility.md)
   - [ ] _follow-on:_ built-in type-vtable dogfood (Fork A).
 - [x] **Batched host scalar functions.** → [extensibility.md §4.2/§5.1](spec/design/extensibility.md)

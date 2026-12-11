@@ -2443,3 +2443,8 @@ reason = "PostgreSQL expands a row = into an AND of per-field comparisons and st
 file = "expr/interval_scale_float.test"
 sql = "SELECT INTERVAL '1 day' * CAST('Infinity' AS f64)"
 reason = "jed has no infinite interval (interval.md §1), so a nonzero interval times an infinite factor, which PostgreSQL's interval_mul returns as the infinite interval, is 22008 interval out of range: the same rule jed applies to every infinite interval result. A zero interval times an infinity is 22008 in both."
+
+[[override]]
+file = "types/time_precision.test"
+sql = "SELECT id, e, f FROM tdef ORDER BY id"
+reason = "jed stores a constant DEFAULT on a time(p) column already rounded to p, so ALTER ... TYPE time(q) rounds the stored default a second time (01:02:03.456 -> 01:02:03.5 -> 01:02:04). PostgreSQL keeps the default expression's unrounded constant and rounds it once for the new type (01:02:03). Behavior predates the time member's retirement; TODO.md tracks aligning with PostgreSQL."

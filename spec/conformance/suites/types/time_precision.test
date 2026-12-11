@@ -123,9 +123,10 @@ statement error 42601
 SELECT '10:00'::time(-1)
 
 # A constant DEFAULT on a time(p) column rounds to the column's precision when it is stored, and an
-# ALTER … TYPE time(q) converts the stored default as it converts the rows (PostgreSQL re-coerces the
-# default expression), so a row inserted afterwards takes the converted default; an ADD COLUMN default
-# fills the existing rows rounded. (These records are not yet oracle-checked.)
+# ALTER … TYPE time(q) converts the stored default as it converts the rows, so a row inserted
+# afterwards takes the converted default; an ADD COLUMN default fills the existing rows rounded.
+# Oracle-checked: PostgreSQL keeps the default's unrounded constant and rounds it once for time(0)
+# (row 2 is 01:02:03 there); jed rounds twice — a ledgered divergence (oracle_overrides.toml).
 statement ok
 CREATE TABLE tdef (id i32 PRIMARY KEY, e time(1) DEFAULT '01:02:03.456')
 
