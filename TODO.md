@@ -548,10 +548,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [ ] **Built-ins as registrations** — jed's types, functions, operators and casts registered
   through the public API by a generated `registerBuiltins`, precedence by component order.
   → [builtin-registration.md](spec/design/builtin-registration.md) (**decided**, being built;
-  decisions D1–D12, delivery steps 0–7 plus D12a/D12b; steps 0, 1a, 1b, 2a, 2b, 3a and D11's
-  generic operator lexing built in all three cores on branch `claude/layout-classes-spec-e1e48c`;
-  D12 — kernels in the environment, `CREATE FUNCTION … LANGUAGE internal` definitions in SQL —
-  decided 2026-12-09, not built). _(size: L)_
+  decisions D1–D12, delivery steps 0–7 plus D12a/D12b; every step built in all three cores on
+  branch `claude/layout-classes-spec-e1e48c` (2026-12-11), apart from step 7g, deferred; the
+  follow-ons below remain). _(size: L)_
   - [ ] _follow-on:_ the reserved coercion pass's per-call cost. A built-in call whose argument
     needs an implicit cast (`div(d, 2)`, `make_timestamp(…, 5)`, `corr(i, i)`) now goes through
     the generic coercion pass where a hand resolver typed it directly: about 0.2–0.4 µs a call in
@@ -572,16 +571,16 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] _follow-on:_ the 5b exceptions revisited → builtin-registration.md §7 step 6c item 6
     (sub-steps 6a–6d; 6d format v83): complete in every core (2026-12-11); the sim's
     `host_class_lanes` knob is on in `ddl-churn`.
-  - [ ] Step 7 — persistence (builtin-registration.md §7 step 7, **planned 2026-12-11**), each
-    sub-step its own format version, Go first: **7a** host functions in stored generated columns
-    and domain checks/defaults (v84; **built in every core 2026-12-11**; the sim's `host_persisted` knob on in `ddl-churn`); **7b** generic host functions in persisted expressions
-    (v85; **built in every core 2026-12-11**; the sim's `host_persisted_generic` knob on in
-    `ddl-churn`); **7c** host opclass dependencies on an index, integer/`bool`-class GiST opclasses
-    (v86; **built in every core 2026-12-11**; the sim's `host_int_gist` knob on in `ddl-churn`); **7d** `EXCLUDE` with a host operator, `=` in a host GiST opclass (v87; **built in every core 2026-12-11**; the sim's `host_gist_exclude` knob on in
-    `ddl-churn`); **7e** host GIN
-    opclasses (v88; **built in every core 2026-12-11**; the sim's `host_gin` knob on in `ddl-churn`); **7f** a fixed-width slot for a `decimal`-class host column (v89, the 6d
-    follow-on; **built in every core 2026-12-11**; the golden `host_class_lanes_table.jed`'s
-    `money2(8,2)`/`money2(20,4)` slots, the `host_class_lanes_jed.test` slot section); **7g** collatable host types — deferred (decided 2026-12-11, §8 item 21) until nondeterministic collations and collation-aware `LIKE` land. Step 7 is complete in every core apart from 7g. _(size: L)_
+  - [x] Step 7 — persistence (builtin-registration.md §7 step 7): **complete in every core
+    2026-12-11 apart from 7g**, each sub-step its own format version: **7a** host functions in
+    stored generated columns and domain checks/defaults (v84); **7b** generic host functions in
+    persisted expressions (v85); **7c** host opclass dependencies on an index, integer/`bool`-class
+    GiST opclasses (v86); **7d** `EXCLUDE` with a host operator, `=` in a host GiST opclass (v87);
+    **7e** host GIN opclasses (v88); **7f** a fixed-width slot for a `decimal`-class host column
+    (v89). The sim's `host_persisted`, `host_persisted_generic`, `host_int_gist`,
+    `host_gist_exclude` and `host_gin` knobs are on in `ddl-churn`.
+  - [ ] _deferred:_ step **7g**, collatable host types (decided 2026-12-11, builtin-registration.md
+    §8 item 21) — until nondeterministic collations and collation-aware `LIKE` land. _(size: L)_
   - [ ] _follow-on:_ GIN over a `jsonb`-class host type (`jsonb_ops` for a host type; `0A000`
     today, builtin-registration.md §7 step 6c item 6d; not in step 7e, whose `jsonb`-class
     `0A000` stays).
