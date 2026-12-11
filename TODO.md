@@ -572,10 +572,16 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] _follow-on:_ the 5b exceptions revisited → builtin-registration.md §7 step 6c item 6
     (sub-steps 6a–6d; 6d format v83): complete in every core (2026-12-11); the sim's
     `host_class_lanes` knob is on in `ddl-churn`.
+  - [ ] Step 7 — persistence (builtin-registration.md §7 step 7, **planned 2026-12-11**), each
+    sub-step its own format version, Go first: **7a** host functions in stored generated columns
+    and domain checks/defaults (v84); **7b** generic host functions in persisted expressions
+    (v85); **7c** host opclass dependencies on an index, integer/`bool`-class GiST opclasses
+    (v86); **7d** `EXCLUDE` with a host operator, `=` in a host GiST opclass (v87); **7e** host GIN
+    opclasses (v88); **7f** a fixed-width slot for a `decimal`-class host column (v89, the 6d
+    follow-on); **7g** collatable host types — deferred (decided 2026-12-11, §8 item 21) until nondeterministic collations and collation-aware `LIKE` land. _(size: L)_
   - [ ] _follow-on:_ GIN over a `jsonb`-class host type (`jsonb_ops` for a host type; `0A000`
-    today, builtin-registration.md §7 step 6c item 6d), and a fixed-width slot for a
-    `decimal`-class host column (its typmod packing recorded in the type directory; a format
-    change).
+    today, builtin-registration.md §7 step 6c item 6d; not in step 7e, whose `jsonb`-class
+    `0A000` stays).
   - [ ] _follow-on:_ a constant `DEFAULT` on a `time(p)` (and any typmod'd) column keeps its
     unrounded constant, so `ALTER … TYPE` rounds it once as PostgreSQL does (today jed rounds at
     store and again on the type change; ledgered in `types/time_precision.test`). A `time(p)` value

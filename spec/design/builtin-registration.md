@@ -44,7 +44,7 @@
 > element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
 > (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
 > input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
-> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -3434,7 +3434,110 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         Five alternating runs (JSON, datetime, range, float/decimal/interval, planning and
         `CreateMemory` lanes) are all within ±2.1% of the base, none a loss above noise.
 7. **Persistence** (§3.7 items 1–2, §3.4 item 7, §3.6 item 4): the format changes, each with its
-   format bump.
+   format bump. *Planned 2026-12-11* as the sub-steps below, in order, each alone and each a
+   format version of its own, Go first, then Rust and TypeScript. §3.7 item 4 (generic host
+   functions in a persisted expression, step 3a's `0A000`) joins them: it is the remaining
+   persisted-dependency format change. §3.7 item 3 needs nothing (D5). D12's definitions already
+   carry their own dependency (a kernel's name and version on the function entry), so what remains
+   is the **preloaded** tier's: by D5 a persisted use records a dependency on every registration
+   outside the reserved component — a host function, and (7c) a host opclass — and a use of one
+   that is stale is refused where its stored data would be extended, never read silently stale.
+
+   **7a. Host functions in stored generated columns and domains** (§3.7 item 1; format v84).
+   - **Admission.** A **stored** generated column may call a preloaded host function (directly,
+     or through a host operator or cast) under the index rule extensibility.md §8.1 named for it:
+     immutable (§2.3 step 4's existing `42P17` *generation expression is not immutable*) and with a
+     component identity (`42P17` *host function f used in a column generation expression must
+     declare a component identity*); a family, polymorphic or container signature stays `0A000`
+     until 7b. A **virtual** column keeps PostgreSQL's `0A000` *generation expression uses
+     user-defined function* (PostgreSQL's `check_virtual_generated_security` refuses an
+     extension's functions too). A **domain check** takes the table `CHECK` rule
+     (extensibility.md §7.1.2): a component identity (`42P17`), no volatility gate. A **domain
+     default** takes the `DEFAULT` rule (§7.1.1): admitted, nothing recorded, resolved only by a
+     write that applies it (already so). The narrowing `0A000`s retire.
+   - **Recorded.** One dependency per distinct host signature (the v31 list, sorted as an index's),
+     on the column and on each domain check.
+   - **Verified** wherever the expression is resolved to be evaluated, before any mutation: a
+     write computing the column (`INSERT`, an `UPDATE` assigning a column it reads, `MERGE`, an
+     `ON CONFLICT` update) and every application of the domain (an assignment, a cast, a
+     definition's domain parameter, `integrityCheck`). A component or version mismatch is `XX002`
+     (*generated column g of table t depends on host function f whose registered component/version
+     no longer matches the file; the column must be recomputed* / *check constraint c of domain d
+     depends on …; the constraint must be re-added*); a missing function is resolution's `42883`.
+     Reads never resolve either, so a stale column or check costs reads nothing.
+   - **Re-collected** by a statement that recomputes or rechecks every row: `SET EXPRESSION` (the
+     rebuild), `ADD COLUMN`, `ALTER COLUMN … TYPE` of the generated column; `ALTER DOMAIN … ADD
+     CONSTRAINT` (with `NOT VALID`, recorded at admission) and `VALIDATE CONSTRAINT`. A stale
+     domain check is rebuilt by `DROP CONSTRAINT` then `ADD CONSTRAINT` in one transaction.
+   - **Format v84.** A generated column (flags bit7), in every column layout, gains `u8
+     generated_flags` right after its expression text: bit0 `has_host_deps` (then the v31 list;
+     `XX001` on a virtual column), bits 1–7 reserved. A domain entry's `check_flags` gains bit1
+     `has_host_deps`, the v31 list after `check_expr`. Goldens: every golden with a generated
+     column changes by that byte; new `hostfunc_generated_table.jed` (a stored generated column
+     and a domain check over `geo_hash`).
+   - **Tests.** Corpus `types/host_persisted_deps_jed.test` (capability `host.persisted_deps`,
+     the layouts extension): stored columns over host functions, operators and casts (insert,
+     update recompute, `ADD COLUMN` backfill, `SET EXPRESSION`, indexes and keys over them),
+     the virtual `0A000`, domain checks (`23514`, casts, `NOT VALID`, `VALIDATE`) and domain
+     defaults. Per-core unit tests (the corpus cannot reopen under another registry): the
+     identity `42P17`s; reopen with the function missing or changed (writes `42883` / `XX002`
+     before mutation, `SELECT` and `DELETE` unaffected), the two rebuilds, `integrityCheck`'s
+     skip. Sim: a `host_persisted` knob (a stored generated column and a domain over layouts
+     functions in `main`), off until Rust and TypeScript port.
+   - **Port** (Rust, TypeScript): the admission, verification and re-collection sites, v84, the
+     golden, the corpus capability, the sim knob on in `ddl-churn`.
+
+   **7b. Generic host functions in persisted expressions** (§3.7 item 4; format v85). A
+   dependency names a family, polymorphic or container slot by its signature spelling
+   (`family:integer`, `anyelement`, `anycompatiblearray`, an array of a host type): the v31 list's
+   argument and result references take a second form, code `27 ‖ u16 len ‖ spelling`, sorted with
+   the type names by spelling. Verification matches name and slots against the registration, so a
+   generic host function may back an index, a `CHECK` and 7a's sites. Its bound types are the call's
+   own, re-resolved from the stored text, so nothing else is stored. Unit tests per core, corpus
+   records indexing a layouts generic function, golden `hostfunc_generic_index_table.jed`; port.
+
+   **7c. Opclass dependencies; integer- and `bool`-class GiST opclasses** (§3.4 item 7, first part;
+   format v86). A host GiST opclass is a registration outside the reserved component, so by D5 an
+   index over it records it: `HostGistOpclass` gains a component identity and a version (default
+   the type's), and a GiST index keying a host opclass records `(type, opclass name, component,
+   version)` per keyed column behind `index_flags` bit6 `has_opclass_deps`. A mismatch on reopen
+   takes the index rule (reads skip the index, writes `XX002`, `REINDEX` re-records), where today
+   a changed `union` or `consistent` leaves a stale tree. An integer- or `bool`-class host type may
+   register a GiST opclass (the routines see the class's key bytes), lifting host-types §7's
+   `0A000`; the type directory's `own_gist` bit becomes valid on those classes. Tests: per-core
+   reopen tests, corpus over a layouts integer-class opclass, the `inet` golden's index bytes;
+   port.
+
+   **7d. `EXCLUDE` with a host operator; `=` in a host GiST opclass** (§3.7 item 2, §3.4 item 7;
+   format v87). An exclusion element over a column whose type has its own GiST opclass may name
+   any operator the opclass lists that is its own commutator, as PostgreSQL requires (`42809`
+   *operator is not commutative*; an operator outside the opclass `42809`, PostgreSQL's codes). A
+   host opclass may list `=`: the type's equality (D8, not an overload), passed to `consistent`
+   as any listed symbol, so `EXCLUDE (addr WITH =)` and `WHERE addr = q` take the opclass. Format:
+   `excl_op` takes `2`, a host operator, followed by `u16 symbol ‖ symbol ‖` the right operand's
+   type reference; the backing index records the operator's function as a v31 dependency (a stale
+   one refuses writes). The exclusion probe is the GiST read's `consistent` descent with the
+   always-recheck of the operator. Corpus over `inet` (`EXCLUDE USING gist (net inet_ops WITH
+   &&)`, oracle-checkable), golden `host_exclude_table.jed`; port.
+
+   **7e. Host GIN opclasses** (§3.4 item 7; format v88). `RegisterGinOpclass(type,
+   HostGinOpclass{Name, ComponentID, Version, Operators, ExtractValue, ExtractQuery})`,
+   PostgreSQL's support roles: `extract_value(body) → terms`, `extract_query(symbol, query) →
+   (terms, mode)` with mode any, all or everything; jed sorts and deduplicates the terms (bytes)
+   and always rechecks, so no `consistent` is needed (gin.md's posture). A GIN index over a
+   non-array host type takes the type's opclass and records it as 7c does; a conjunct `col SYM q`
+   with `q` a constant or parameter reads it; `array_ops` over a host element is unchanged. The
+   `jsonb_ops` of a `jsonb`-class type stays `0A000` (its strategies are the built-in's operator
+   rows). Tests: a layouts opclass in the corpus, per-core reopen tests, golden
+   `host_gin_table.jed`, the sim `gin` knob growing a host column; port.
+
+   **7f. A fixed-width slot for a `decimal`-class host column** (TODO.md's follow-on of 6d; format
+   v89). The type directory records that a host type names `decimal_io`'s typmod packing (flags bit
+   7), so its `numeric(p,s)`-shaped uses take the 2/4/8/16-byte slot and a file opened without the
+   registration still decodes. Golden `host_class_lanes_table.jed` changes; port.
+
+   **7g. Collatable host types** (§3.6 item 4). *Open*, §8 item 21; nothing here is built until it
+   is decided.
 
 ## 8. Open questions
 
@@ -3918,3 +4021,23 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     (§7 step 6c item 3) — no corpus record moved; `aggregates/unknown_argument.test` adds
     `count()` `42809` and the unknown-argument outcomes, and host-types.md §5.2's aggregate
     paragraph states the function rule.
+21. **What a collatable host type is, and whether to build it now** (§3.6 item 4, §7 step 7g; found
+    planning step 7). §3.6 item 4 proposes a `collatable` property of the `varbytes` class so a
+    `citext`-like type gets its case-insensitivity from a collation (D8), and leaves open "whether
+    jed's `LIKE` honors a collation's case rules". Planning step 7 found the premise does not hold
+    today: every jed collation is **deterministic** (collation.md §6: equality is byte identity;
+    nondeterministic collations are deferred, §14), and `LIKE` and the pattern operators run by
+    byte semantics under any collation (collation.md §7). So a collation can reorder a host type's
+    values but cannot make `'a' = 'A'`; that case-insensitivity is already expressible as a
+    custom equality, order and key (layout-classes §4; the layouts extension's `icase`). Options:
+    - (a) **Defer 7g** until collation.md's nondeterministic collations and collation-aware `LIKE`
+      land, then design the host property with them (no format change now).
+    - (b) **Build the ordering half now**: a `collatable` `varbytes`-class host type whose input
+      guarantees UTF-8 takes `COLLATE`, a column collation and a collated key (its sort key as
+      `text`'s), a format change (the directory entry's flag and the column's `has_collation` on a
+      host type); equality stays byte identity, `LIKE` byte semantics.
+    - (c) **Drop §3.6 item 4**: a host type that wants linguistic order converts to `text`.
+
+    Recommended: (a). (b) is a format change that buys order only, and the property's real use —
+    a case-insensitive text type — needs the nondeterministic collations it would have to be
+    redesigned around. Not blocking: 7a–7f do not depend on it.
