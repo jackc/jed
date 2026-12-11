@@ -115,7 +115,18 @@ fn host_operand_conversion() {
         // twin reaches i32 and i64, two types of the integer family: neither is chosen.
         ("SELECT w + 1 FROM m", Err("42883")),
         ("SELECT -w FROM m", Err("42883")),
-        ("SELECT sum(w) FROM m", Err("42883")),
+        // An aggregate registered per type, as abs: twin reaches sum(i32) and sum(i64) alike,
+        // 42725 (builtin-registration.md §8 item 20 (a)).
+        ("SELECT sum(w) FROM m", Err("42725")),
+        // One implicit cast to a statistics aggregate's (f64, f64), as sin(amt) is: amt → i64 does
+        // not reach f64 (§8 items 15 and 20).
+        ("SELECT corr(a, 1.5) FROM m", Err("42883")),
+        ("SELECT sin(a) FROM m", Err("42883")),
+        // Each argument one implicit cast to text: bpchar → text, dual → text.
+        (
+            "SELECT string_agg(CAST(d AS text)::char(2), d ORDER BY id) FROM m",
+            Ok("733"),
+        ),
         // With no cast into text, the literal's input error stands.
         ("SELECT w LIKE '1%' FROM m", Err("22P02")),
         // A comparison keeps its own rule: amt and i64 reconcile through amt → i64.
@@ -248,5 +259,61 @@ fn host_operator_ranked_with_reserved() {
             Err(e) => panic!("cast cost {cast_cost}: {sql}: {}", e.message),
         };
         assert_eq!(got, want, "cast cost {cast_cost}: {sql}");
+    }
+}
+
+// The cost a built-in operator chosen without the operator matcher reports (resolve_binary's
+// ranking, D1 item 2): jsonb `-` is the delete operator, chosen by its left operand's type alone,
+// so it costs 0 — a host `-(jsonb, decimal)` reaching `jsonb - i32` by coercion never takes the
+// call. Before the fix the cost the nested `1.5::decimal + 1.0::f64` left behind (decimal → f64, 4)
+// outranked the host operator's i32 → decimal. Mirrors impl/go TestJSONbDeleteRanksAtNoCost.
+#[test]
+fn jsonb_delete_ranks_at_no_cost() {
+    let env = Environment::builder()
+        .register_function(
+            HostFunction::new(
+                "jb_minus_dec",
+                vec!["jsonb", "decimal"],
+                "text",
+                Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
+                    Ok(Value::Text("host".to_string()))
+                }),
+            )
+            .volatility(Volatility::Immutable),
+        )
+        .and_then(|b| {
+            b.register_operator(jed::HostOperator::new(
+                "-",
+                "jb_minus_dec",
+                "jsonb",
+                "decimal",
+            ))
+        })
+        .unwrap_or_else(|e| panic!("register: {}", e.message))
+        .build();
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: env,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    for (sql, want) in [
+        (
+            "SELECT '[1, 2, 3, 4]'::jsonb - CAST(1.5::decimal + 1.0::f64 AS i32)",
+            "[1, 2, 3]",
+        ),
+        ("SELECT '[1, 2, 3, 4]'::jsonb - 2", "[1, 2, 4]"),
+        ("SELECT '[1, 2, 3, 4]'::jsonb - 2.5", "host"),
+    ] {
+        let got = match db.query_outcome(sql, &[]) {
+            Ok(Outcome::Query { rows, .. }) => rows
+                .iter()
+                .map(|r| r[0].render())
+                .collect::<Vec<_>>()
+                .join(","),
+            Ok(_) => panic!("{sql}: not a query"),
+            Err(e) => panic!("{sql}: {}", e.message),
+        };
+        assert_eq!(got, want, "{sql}");
     }
 }

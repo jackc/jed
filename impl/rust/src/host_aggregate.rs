@@ -914,7 +914,10 @@ impl crate::extension::ExtensionRegistry {
         // The types: concrete ones, or a polymorphic signature (the result read back from the
         // call's binding), as a callback aggregate's; the state rule is the result's, so a call's
         // binding reads it back without a transition type of its own.
-        if let Some((gen_sig, gen_state)) = self.resolve_aggregate_signature(a)? {
+        if let Some((mut gen_sig, mut gen_state)) = self.resolve_aggregate_signature(a)? {
+            // The kernel decides a polymorphic result (and state) over the call (generic_result).
+            gen_sig.aggregate_kernel = Some(k);
+            gen_state.aggregate_kernel = Some(k);
             a.arg_types = generic_arg_types(&gen_sig.slots);
             a.state = crate::executor::no_sig();
             a.result = crate::executor::no_sig();
@@ -1018,10 +1021,12 @@ impl crate::extension::ExtensionRegistry {
             GenericSig {
                 slots: slots.clone(),
                 rule: res_rule,
+                aggregate_kernel: None,
             },
             GenericSig {
                 slots,
                 rule: st_rule,
+                aggregate_kernel: None,
             },
         )))
     }

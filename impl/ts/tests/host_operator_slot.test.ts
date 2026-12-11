@@ -70,7 +70,15 @@ test("host operand conversion", () => {
       // twin reaches i32 and i64, two types of the integer family: neither is chosen.
       { sql: "SELECT w + 1 FROM m", state: "42883" },
       { sql: "SELECT -w FROM m", state: "42883" },
-      { sql: "SELECT sum(w) FROM m", state: "42883" },
+      // An aggregate registered per type, as abs: twin reaches sum(i32) and sum(i64) alike,
+      // 42725 (builtin-registration.md §8 item 20 (a)).
+      { sql: "SELECT sum(w) FROM m", state: "42725" },
+      // One implicit cast to a statistics aggregate's (f64, f64), as sin(amt) is: amt → i64 does
+      // not reach f64 (§8 items 15 and 20).
+      { sql: "SELECT corr(a, 1.5) FROM m", state: "42883" },
+      { sql: "SELECT sin(a) FROM m", state: "42883" },
+      // Each argument one implicit cast to text: bpchar → text, dual → text.
+      { sql: "SELECT string_agg(CAST(d AS text)::char(2), d ORDER BY id) FROM m", want: "733" },
       // With no cast into text, the literal's input error stands.
       { sql: "SELECT w LIKE '1%' FROM m", state: "22P02" },
       // A comparison keeps its own rule: amt and i64 reconcile through amt → i64.

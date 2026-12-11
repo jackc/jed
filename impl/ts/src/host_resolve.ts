@@ -841,17 +841,24 @@ function resolveBuiltinBinaryStep(
   params: ParamTypes,
   key: object | null,
 ): { node: RExpr; type: ResolvedType } {
-  if (!overloadableOperator(op)) return resolveBuiltinBinary(scope, op, lhs, rhs, ag, params);
+  if (!overloadableOperator(op)) {
+    const r = resolveBuiltinBinary(scope, op, lhs, rhs, ag, params);
+    params.hostCastCost = 0;
+    return r;
+  }
   const sym = binaryOpSymbol(op);
   return hostOperandStep(
     scope,
     key,
     [lhs, rhs],
     rowFamilies(reservedOf(scope).symbolRows(sym), (o) => o.kind !== "function" && o.arity === 2),
-    (ops) =>
-      ops === null
-        ? resolveBuiltinBinary(scope, op, lhs, rhs, ag, params)
-        : resolveBuiltinBinary(scope, op, ops[0]!, ops[1]!, ag, params),
+    (ops) => {
+      if (ops !== null) return resolveBuiltinBinary(scope, op, ops[0]!, ops[1]!, ag, params);
+      // The operands as written: no conversion, whatever a nested operator's left.
+      const r = resolveBuiltinBinary(scope, op, lhs, rhs, ag, params);
+      params.hostCastCost = 0;
+      return r;
+    },
     ag,
     params,
   );

@@ -1250,10 +1250,12 @@ impl Snapshot {
             GenericSig {
                 slots: slots.clone(),
                 rule: res_rule,
+                aggregate_kernel: None,
             },
             GenericSig {
                 slots,
                 rule: st_rule,
+                aggregate_kernel: None,
             },
             agg_function_cost(sfn),
             bind,

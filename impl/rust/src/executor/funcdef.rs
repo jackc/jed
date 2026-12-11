@@ -995,6 +995,7 @@ pub(crate) fn func_entry_of(
         f.generic = Some(Box::new(GenericSig {
             slots: slots.clone(),
             rule,
+            aggregate_kernel: None,
         }));
     }
     match (&reason, k) {

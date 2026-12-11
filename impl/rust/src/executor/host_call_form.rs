@@ -456,7 +456,11 @@ fn call_form<'a>(
         None => None,
         Some(g) => {
             let rule = form.call_rule(g, eff.len());
-            Some(Cow::Owned(GenericSig { slots: eff, rule }))
+            Some(Cow::Owned(GenericSig {
+                slots: eff,
+                rule,
+                aggregate_kernel: g.aggregate_kernel,
+            }))
         }
     };
     Some(form)

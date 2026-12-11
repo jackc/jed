@@ -106,6 +106,11 @@ test("an aggregate naming an engine kernel computes the built-in's rows and cost
     "SELECT gather(DISTINCT g ORDER BY g), total(x) FILTER (WHERE g = 1) FROM t",
     "SELECT array_agg(DISTINCT g ORDER BY g), sum(x) FILTER (WHERE g = 1) FROM t",
   );
+  // The kernel decides a polymorphic result: an array argument stacks one dimension deeper.
+  same(
+    "SELECT gather(ARRAY[x, g] ORDER BY x) FROM t",
+    "SELECT array_agg(ARRAY[x, g] ORDER BY x) FROM t",
+  );
   same(
     `SELECT least_of(s COLLATE "C") OVER (), least_of(s) FROM t`,
     `SELECT min(s COLLATE "C") OVER (), min(s) FROM t`,

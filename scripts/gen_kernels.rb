@@ -614,6 +614,18 @@ def rust_reserved_operators
   end.join("\n")
 end
 
+# rust_reserved_aggregates is reserved_aggregates as rustfmt prints its rows, one field per line.
+def rust_reserved_aggregates
+  reserved_aggregates.map do |name, args, result, kernel|
+    ["    ReservedAggregateRow {",
+     "        name: \"#{name}\",",
+     "        args: &[#{str_list(args)}],",
+     "        result: \"#{result}\",",
+     "        kernel: \"#{kernel}\",",
+     "    },"].join("\n")
+  end.join("\n")
+end
+
 def rust_file
   rows = kernels.map do |k|
     lines = ["    EngineKernelRow {", "        name: \"#{k[:name]}\","]
@@ -803,6 +815,26 @@ def rust_file
     pub const RESERVED_OPERATOR_ROWS: &[ReservedOperatorRow] = &[
     #{rust_reserved_operators}
     ];
+
+    /// One of jed's aggregate registrations (builtin-registration.md §7 step 6c item 3): a
+    /// catalog.toml `[[aggregate]]` row at one argument type tuple, as the public registration naming
+    /// its kernel spells it — its SQL name, argument types (a type or a polymorphic pseudo-type; none
+    /// for `count(*)`), result (the kernel's) and kernel.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ReservedAggregateRow {
+        pub name: &'static str,
+        pub args: &'static [&'static str],
+        pub result: &'static str,
+        pub kernel: &'static str,
+    }
+
+    /// jed's aggregates — every catalog.toml `[[aggregate]]` row at each argument type tuple, in
+    /// catalog order — each naming its row's aggregate kernel, which the reserved tier registers
+    /// once per process through the public registration a host makes
+    /// (reserved_tier.rs, `ReservedTier::aggregate_entries`).
+    pub const RESERVED_AGGREGATE_ROWS: &[ReservedAggregateRow] = &[
+    #{rust_reserved_aggregates}
+    ];
   RS
 end
 
@@ -873,6 +905,18 @@ def ts_reserved_operators
 
     ["  {", "    symbol: \"#{symbol}\",", "    kernel: \"#{kernel}\",", "    left: \"#{left}\",",
      "    right: \"#{right}\",", "    result: \"#{result}\",", "  },"].join("\n")
+  end.join("\n")
+end
+
+# ts_reserved_aggregates is reserved_aggregates as TypeScript rows, as biome prints them: one line
+# when it fits, else one field per line.
+def ts_reserved_aggregates
+  reserved_aggregates.map do |name, args, result, kernel|
+    one = "  { name: \"#{name}\", args: [#{str_list(args)}], result: \"#{result}\", kernel: \"#{kernel}\" },"
+    next one if one.length <= 100
+
+    ["  {", "    name: \"#{name}\",", "    args: [#{str_list(args)}],", "    result: \"#{result}\",",
+     "    kernel: \"#{kernel}\",", "  },"].join("\n")
   end.join("\n")
 end
 
@@ -1043,6 +1087,23 @@ def ts_file
     // reserved_operators.ts registerReservedOperators through the public registrations a host makes).
     export const RESERVED_OPERATOR_ROWS: readonly ReservedOperatorRow[] = [
     #{ts_reserved_operators}
+    ];
+
+    // One of the reserved component's aggregate registrations (builtin-registration.md §7 step 6c
+    // item 3): a catalog.toml [[aggregate]] row at one argument type tuple, as the public registration
+    // naming its aggregate kernel spells it — its name, argument types, result and kernel.
+    export interface ReservedAggregateRow {
+      readonly name: string;
+      readonly args: readonly string[];
+      readonly result: string;
+      readonly kernel: string;
+    }
+
+    // jed's aggregates — every catalog.toml [[aggregate]] row at each argument type tuple, in catalog
+    // order — each naming its row's aggregate kernel (registered once per process by
+    // reserved_aggregates.ts registerReservedAggregates through the public registration a host makes).
+    export const RESERVED_AGGREGATE_ROWS: readonly ReservedAggregateRow[] = [
+    #{ts_reserved_aggregates}
     ];
   TS
 end

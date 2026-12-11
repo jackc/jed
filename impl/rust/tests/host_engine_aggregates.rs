@@ -133,6 +133,11 @@ fn engine_kernel_aggregate() {
         "SELECT gather(DISTINCT g ORDER BY g), total(x) FILTER (WHERE g = 1) FROM t",
         "SELECT array_agg(DISTINCT g ORDER BY g), sum(x) FILTER (WHERE g = 1) FROM t",
     );
+    // The kernel decides a polymorphic result: an array argument stacks one dimension deeper.
+    same(
+        "SELECT gather(ARRAY[x, g] ORDER BY x) FROM t",
+        "SELECT array_agg(ARRAY[x, g] ORDER BY x) FROM t",
+    );
     // Over a host type: the result is the kernel's over the class carrier, and kmin keeps the type.
     same(
         "SELECT least_of(m), gather(m ORDER BY m) FROM t",

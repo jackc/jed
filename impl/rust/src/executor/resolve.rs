@@ -160,7 +160,11 @@ fn resolve_arith_peeked(
     if matches!(op, BinaryOp::Sub) {
         let (rl, lt) = resolve(scope, lhs, None, agg, params)?;
         if matches!(lt, ResolvedType::Jsonb) {
-            return resolve_jsonb_delete(scope, false, lhs, rhs, rl, agg, params);
+            let r = resolve_jsonb_delete(scope, false, lhs, rhs, rl, agg, params);
+            // Chosen by the operand type alone, at no coercion cost: the cost a nested operator
+            // left while the right operand resolved is not this operator's (resolve_binary).
+            params.operator_cost = 0;
+            return r;
         }
         if !is_adaptable_operand(lhs) {
             peeked = Some((rl, lt));

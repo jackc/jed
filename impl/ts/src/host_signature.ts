@@ -9,6 +9,7 @@
 
 import type { Expr } from "./ast.ts";
 import { type ColType, hostColType, scalarColType } from "./catalog.ts";
+import { bindAggregateKernel } from "./engine_kernel.ts";
 import { engineError } from "./errors.ts";
 import { commonType, exprLocation } from "./eval_ops.ts";
 import {
@@ -959,6 +960,13 @@ export function genericResult(
   b: GenericBinding | null,
   ctys: readonly ResolvedType[] | null,
 ): ResolvedType {
+  const ak = fn.aggKernel;
+  if (ak !== null && ak.resultPoly !== undefined && ctys !== null) {
+    // An engine aggregate kernel's polymorphic result is the kernel's over the call's first argument
+    // (array_agg stacks an array argument one dimension deeper, as PostgreSQL's array_agg(anyarray)
+    // does).
+    return bindAggregateKernel(ak, ctys[0]!)[1];
+  }
   const r = fn.rule!;
   switch (r.kind) {
     case "fixed":

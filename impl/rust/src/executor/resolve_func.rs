@@ -2649,7 +2649,9 @@ pub(crate) struct ParamTypes {
     /// The coercion cost of the operator or host call last chosen by a coercion pass (0 for an
     /// exact match, [`OPERATOR_UNKNOWN_PASS`] for the unknown-argument pass), read by
     /// `resolve_binary` to rank a symbol's reserved and host operators together
-    /// (builtin-registration.md D1 item 2).
+    /// (builtin-registration.md D1 item 2). Every path choosing an operator sets it once its
+    /// operands are resolved — one that skips the matcher (jsonb `-`) to 0 — so a nested operator's
+    /// cost never stands for the enclosing one.
     pub(crate) operator_cost: i64,
     /// The coercion cost of the implicit casts converting a host operand of the built-in operator
     /// last resolved by extensibility.md §4.2.2 step 3 (`retry_with_host_operands`).

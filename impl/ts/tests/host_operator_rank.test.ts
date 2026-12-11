@@ -66,3 +66,33 @@ test("host operators are ranked with the reserved operators", () => {
     }
   }
 });
+
+// The cost a built-in operator chosen without the operator matcher reports (resolveBinaryWithHosts's
+// ranking, D1 item 2): jsonb `-` is the delete operator, chosen by its left operand's type alone, so it
+// costs 0 — a host `-(jsonb, decimal)` reaching `jsonb - i32` by coercion never takes the call. Before
+// the fix the cost the nested `1.5::decimal + 1.0::f64` left behind (decimal → f64, 4) outranked the
+// host operator's i32 → decimal.
+test("jsonb - ranks at no cost", () => {
+  const b = Environment.builder();
+  b.registerFunction({
+    name: "jb_minus_dec",
+    argTypes: ["jsonb", "decimal"],
+    result: "text",
+    kernel: () => textValue("host"),
+    volatility: "immutable",
+  });
+  b.registerOperator({ symbol: "-", function: "jb_minus_dec", left: "jsonb", right: "decimal" });
+  const db = createMemoryDatabase({ environment: b.build() });
+  try {
+    for (const [sql, want] of [
+      ["SELECT '[1, 2, 3, 4]'::jsonb - CAST(1.5::decimal + 1.0::f64 AS i32)", "[1, 2, 3]"],
+      ["SELECT '[1, 2, 3, 4]'::jsonb - 2", "[1, 2, 4]"],
+      ["SELECT '[1, 2, 3, 4]'::jsonb - 2.5", "host"],
+    ] as const) {
+      const got = [...db.query(sql)].map((r) => render(r[0]!)).join(",");
+      assert.equal(got, want, sql);
+    }
+  } finally {
+    db.close();
+  }
+});

@@ -182,6 +182,8 @@ export function resolveEngineAggregate(
   const s = sig(spec.result);
   if (s !== null) {
     const e = kernelEntry(spec, k, s.gen.argTypes, NO_SIG);
+    // The kernel decides a polymorphic result over the call (genericResult).
+    s.gen.aggKernel = e.eagg;
     e.gen = s.gen;
     e.genState = s.gen;
     return e;

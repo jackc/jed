@@ -29,6 +29,7 @@ import {
 import { HOOK_NONE, type ResolverHookId, registerResolverHooks } from "./resolver_hooks.ts";
 import type { AggregateKernel, RowKernel, WindowKernel } from "./engine_kernel.ts";
 import type { HostFuncEntry } from "./extension.ts";
+import type { HostAggEntry } from "./host_aggregate.ts";
 import type { HostOperatorEntry } from "./host_type.ts";
 import type { OperatorMemo } from "./reserved_operators.ts";
 import type { HostCallForm } from "./host_call_form.ts";
@@ -115,6 +116,13 @@ export class ReservedTier {
   // opKernels each function's kernel binding. opsBySymbol indexes ops. Built once per process, on
   // first use (operatorRegistrations).
   ops: HostOperatorEntry[] | null = null;
+  // aggEntries are the reserved component's aggregates — every catalog aggregate row at each
+  // argument type tuple, registered through newHostAggregate naming its kernel
+  // (reserved_aggregates.ts registerReservedAggregates, builtin-registration.md §7 step 6c item 3) —
+  // in registration order, and aggByArity indexes them by name and then argument count. Built once
+  // per process, on first use (aggregateEntries).
+  aggEntries: HostAggEntry[] | null = null;
+  aggByArity: Map<string, HostAggEntry[][]> | null = null;
   opFns: HostFuncEntry[] | null = null;
   opKernels: RowKernel[] | null = null;
   opsBySymbol: Map<string, number[]> | null = null;

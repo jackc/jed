@@ -18,7 +18,10 @@
 //! [`register_resolver_hooks`]), so the tier alone answers what owns a call. The operator rows with
 //! a symbol also register through the public path, once per type tuple, and every built-in operator
 //! resolves through the operator matcher over those registrations (§7 step 6c item 3,
-//! executor/reserved_operators.rs).
+//! executor/reserved_operators.rs). The aggregate rows register through the public path too, once
+//! per argument type tuple ([`ReservedTier::aggregate_entries`]), and every built-in aggregate
+//! resolves through the aggregate matcher over those registrations and the host aggregates
+//! (executor/resolve_agg.rs, `resolve_aggregate_call`).
 //!
 //! Like a built-in type's entry (§3.6 item 2), the tier is built once per process and the same tier
 //! is registered into every builder, so building an environment does not grow with the catalog. It
@@ -35,7 +38,10 @@ use crate::executor::{
     resolved_type_of, window_kernel_plan,
 };
 use crate::extension::{ExtensionRegistry, HostFunction};
-use crate::kernels_gen::{ENGINE_KERNEL_ROWS, EngineKernelRow, RESERVED_FUNCTION_ROWS};
+use crate::host_aggregate::HostAggregate;
+use crate::kernels_gen::{
+    ENGINE_KERNEL_ROWS, EngineKernelRow, RESERVED_AGGREGATE_ROWS, RESERVED_FUNCTION_ROWS,
+};
 use crate::operators::{AggregateDesc, OperatorDesc, SetReturningDesc, WindowDesc};
 use crate::types::ScalarType;
 
@@ -104,6 +110,12 @@ pub(crate) struct ReservedTier {
     /// name reaches. Built once per process, on first use
     /// ([`operator_registrations`](Self::operator_registrations)).
     pub(crate) ops: OnceLock<crate::executor::ReservedOperators>,
+    /// The reserved component's aggregates — every catalog aggregate row at each argument type
+    /// tuple, registered through `register_aggregate` naming its kernel (`RESERVED_AGGREGATE_ROWS`,
+    /// builtin-registration.md §7 step 6c item 3) — by name and then argument count, each list in
+    /// registration order. Built once per process, on first use
+    /// ([`aggregate_entries`](Self::aggregate_entries)), and shared by every environment.
+    aggs: OnceLock<HashMap<&'static str, Vec<Vec<Arc<HostAggregate>>>>>,
 }
 
 /// Whether operator row `o` has a polymorphic argument family (`any`, `anyarray`, …).
@@ -661,6 +673,56 @@ impl ReservedTier {
         forms
             .get(name)
             .and_then(|by_arity| by_arity.get(nargs))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    // --- the aggregate registrations ----------------------------------------------------------
+
+    /// The reserved aggregates of `name` taking `arity` arguments, in registration order: jed's
+    /// aggregates registered on first use through the public registration a host makes, each naming
+    /// its row's aggregate kernel, under the reserved component (builtin-registration.md §7 step 6c
+    /// item 3). A concrete registration's argument and result types are resolved once here, which
+    /// the aggregate matcher reads per call.
+    pub(crate) fn aggregate_entries(
+        &'static self,
+        name: &str,
+        arity: usize,
+    ) -> &'static [Arc<HostAggregate>] {
+        let by_name = self.aggs.get_or_init(|| {
+            let mut r = ExtensionRegistry::seeding_reserved(self);
+            for row in RESERVED_AGGREGATE_ROWS {
+                let a = HostAggregate::engine_kernel(
+                    row.name,
+                    row.args.to_vec(),
+                    row.result,
+                    row.kernel,
+                );
+                if let Err(e) = r.register_aggregate(a) {
+                    panic!("BUG: registering the reserved aggregate {}: {e}", row.name);
+                }
+            }
+            let mut m: HashMap<&'static str, Vec<Vec<Arc<HostAggregate>>>> = HashMap::new();
+            let entries = std::mem::take(&mut r.aggregates);
+            for (mut a, row) in entries.into_iter().zip(RESERVED_AGGREGATE_ROWS) {
+                if a.gen_sig.is_none() {
+                    let arg_rts = a.arg_resolved(&r);
+                    let result_rt = a.result_type(&r);
+                    let e = Arc::get_mut(&mut a).expect("a fresh registration is unshared");
+                    e.arg_rts = Some(arg_rts);
+                    e.result_rt = Some(result_rt);
+                }
+                let by_arity = m.entry(row.name).or_default();
+                let n = row.args.len();
+                if by_arity.len() <= n {
+                    by_arity.resize_with(n + 1, Vec::new);
+                }
+                by_arity[n].push(a);
+            }
+            m
+        });
+        by_name
+            .get(name)
+            .and_then(|by_arity| by_arity.get(arity))
             .map_or(&[], Vec::as_slice)
     }
 

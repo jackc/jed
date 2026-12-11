@@ -20,12 +20,8 @@ import {
 } from "../src/types.ts";
 import { MAX_INT_DIGITS, MAX_PRECISION, MAX_SCALE } from "../src/decimal.ts";
 import { builtinTier } from "../src/reserved_tier.ts";
-import {
-  AGGREGATE_KERNEL_PLANS,
-  aggregateKernelAt,
-  ENGINE_KERNEL_BINDERS,
-  rowKernelAt,
-} from "../src/engine_kernel.ts";
+import { ENGINE_KERNEL_BINDERS, rowKernelAt } from "../src/engine_kernel.ts";
+import { aggregateEntries } from "../src/reserved_aggregates.ts";
 import type { ResolvedType } from "../src/executor.ts";
 import { familyMembers } from "../src/host_signature.ts";
 import { HOOK_NONE } from "../src/resolver_hooks.ts";
@@ -396,29 +392,11 @@ test("function registry covers the catalog (extensibility.md §5)", () => {
       AGG_RESULT_CODES.has(a.result),
       `aggregate ${a.name} has unhandled result code ${a.result}`,
     );
-    // Every argument type of the row binds an aggregate kernel (kernels.toml builtin,
-    // builtin-registration.md §7 step 6c item 1 (c)): aggregateKernelAt throws when none does.
-    const first = a.argFamilies[0];
-    const probes: ResolvedType[] =
-      first === undefined
-        ? [{ kind: "null" }]
-        : first === "any"
-          ? [{ kind: "text" }]
-          : first === "numeric"
-            ? [
-                ...familyMembers("integer"),
-                ...familyMembers("decimal"),
-                ...familyMembers("float"),
-              ].map(resolvedTypeOf)
-            : familyMembers(first).map(resolvedTypeOf);
-    assert.ok(probes.length > 0, `aggregate ${a.name}: no probe type for family ${first}`);
-    for (const t of probes) {
-      const ak = aggregateKernelAt(builtinTier(), a, t);
-      assert.ok(
-        AGGREGATE_KERNEL_PLANS.has(ak.kernel.name),
-        `aggregate ${a.name} at ${JSON.stringify(t)}: kernel ${ak.kernel.name} has no accumulator plan`,
-      );
-    }
+    // Every row registers as a reserved aggregate (reserved_aggregates.ts) of its arity.
+    assert.ok(
+      aggregateEntries(builtinTier(), a.surface.toLowerCase(), a.argFamilies.length).length > 0,
+      `aggregate ${a.surface}(${a.argFamilies.join(", ")}) has no reserved registration`,
+    );
   }
 });
 

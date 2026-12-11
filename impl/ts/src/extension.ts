@@ -53,6 +53,7 @@ import { type CastEntry, CastIndex, lookupPreloadedCast } from "./cast_registry.
 import { isTextLike, type ScalarType, type Type } from "./types.ts";
 import { Decimal } from "./decimal.ts";
 import {
+  type AggregateKernel,
   describeSlot,
   type EngineKernelFacts,
   type EngineKernelRow,
@@ -382,6 +383,10 @@ export class HostFuncEntry {
   // The engine kernel the function names (HostFunctionSpec.engineKernel), or null: its calls bind to
   // the built-in node that runs it (hostCallNode), never to a callback path.
   readonly ekernel: EngineKernelRow | null;
+  // aggKernel is, on a generic aggregate's signature entry (an aggregate naming an engine aggregate
+  // kernel), that kernel as a call binds it: it decides a polymorphic result over the call
+  // (host_signature.ts genericResult). null otherwise.
+  aggKernel: AggregateKernel | null = null;
   // castKernel marks the unnamed entry backing a cast computed directly by an engine kernel
   // (HostCastSpec.engineKernel, newKernelCastFunction): no SQL call reaches it, and a persisted
   // expression records no dependency on it.
@@ -474,6 +479,7 @@ export class HostFuncEntry {
       notation,
     );
     e.castKernel = this.castKernel;
+    e.aggKernel = this.aggKernel;
     e.component = this.component;
     e.def = this.def;
     e.defaultExprs = this.defaultExprs;

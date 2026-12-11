@@ -182,6 +182,9 @@ pub(crate) enum GenResultRule {
 pub(crate) struct GenericSig {
     pub(crate) slots: Vec<GenSlot>,
     pub(crate) rule: GenResultRule,
+    /// The engine aggregate kernel a host aggregate's registration names, whose polymorphic result
+    /// (and state) the kernel decides over the call ([`generic_result`]); `None` otherwise.
+    pub(crate) aggregate_kernel: Option<&'static crate::kernels_gen::EngineKernelRow>,
 }
 
 /// The placeholder type identity of [`no_sig`]: a host identity no registered type has (a host type
@@ -474,7 +477,11 @@ pub(crate) fn resolve_host_signature(
     Ok((
         arg_types,
         result,
-        Some(Box::new(GenericSig { slots, rule })),
+        Some(Box::new(GenericSig {
+            slots,
+            rule,
+            aggregate_kernel: None,
+        })),
     ))
 }
 
@@ -1220,6 +1227,15 @@ fn generic_result(
             "could not determine polymorphic type because input has type unknown",
         )
     };
+    if let Some(k) = sig.aggregate_kernel
+        && !k.result.polymorphic.is_empty()
+    {
+        // An engine aggregate kernel's polymorphic result is the kernel's over the call's first
+        // argument (array_agg stacks an array argument one dimension deeper, as PostgreSQL's
+        // array_agg(anyarray) does).
+        let t = ctys.first().unwrap_or(&ResolvedType::Null);
+        return Ok(AggregateKernel::new(k).bind(t).1);
+    }
     match &sig.rule {
         GenResultRule::Fixed(sl) => Ok(match &sl.ctype {
             Some(ct) => fresh_type(reg, ct),

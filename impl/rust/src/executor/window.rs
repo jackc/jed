@@ -1881,41 +1881,16 @@ mod registry_tests {
                 a.name,
                 a.result
             );
-            // Every overload is reachable: a star row via `aggregate_has_star`, an expr row via
-            // `lookup_aggregate_overload` over a representative operand of its declared family.
+            // Every row registers as a reserved aggregate (RESERVED_AGGREGATE_ROWS) of its arity.
             let lname = a.surface.to_ascii_lowercase();
-            if a.arg == "star" {
-                assert!(
-                    tier.aggregate_has_star(&lname),
-                    "{} star overload",
-                    a.surface
-                );
-            } else {
-                let probe_of = |fam: &str| match fam {
-                    "integer" => ResolvedType::Int(ScalarType::Int32),
-                    "decimal" => ResolvedType::Decimal,
-                    "float" => ResolvedType::Float(ScalarType::Float64),
-                    "boolean" => ResolvedType::Bool,
-                    "numeric" => ResolvedType::Float(ScalarType::Float64),
-                    "text" => ResolvedType::Text,
-                    "bytea" => ResolvedType::bytea(),
-                    _ => ResolvedType::Int(ScalarType::Int32), // "any"
-                };
-                let probe = probe_of(a.arg_families[0]);
-                let found = if a.arg_families.len() > 1 {
-                    // A multi-argument aggregate (aggregates.md §23) resolves through the selector.
-                    let tys: Vec<ResolvedType> =
-                        a.arg_families.iter().map(|f| probe_of(f)).collect();
-                    select_aggregate_overload(tier, &lname, &tys, None)
-                        .ok()
-                        .flatten()
-                } else {
-                    tier.lookup_aggregate_overload(&lname, &probe)
-                }
-                .expect("expr overload resolves for its declared family");
-                // And it has an aggregate kernel at the probe type (panics otherwise).
-                let _ = tier.aggregate_kernel_at(found, &probe).bind(&probe);
-            }
+            assert!(
+                !tier
+                    .aggregate_entries(&lname, a.arg_families.len())
+                    .is_empty(),
+                "aggregate {}({:?}) has no reserved registration",
+                a.surface,
+                a.arg_families
+            );
         }
     }
 

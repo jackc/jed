@@ -676,7 +676,10 @@ pub(crate) fn resolve_builtin_binary_step(
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
     if !overloadable_operator(op) || !casts_host_to_builtin(host_registry(scope)) {
-        return resolve_builtin_binary(scope, op, lhs, rhs, agg, params);
+        let r = resolve_builtin_binary(scope, op, lhs, rhs, agg, params);
+        // The operands as written: no conversion, whatever a nested operator's left.
+        params.host_cast_cost = 0;
+        return r;
     }
     resolve_builtin_binary_converting(scope, op, lhs, rhs, agg, params)
 }
@@ -699,7 +702,12 @@ fn resolve_builtin_binary_converting(
             o.kind != "function" && o.arity == 2
         }),
         &|ops, agg, params| match ops {
-            None => resolve_builtin_binary(scope, op, lhs, rhs, agg, params),
+            None => {
+                // The operands as written: no conversion, whatever a nested operator's left.
+                let r = resolve_builtin_binary(scope, op, lhs, rhs, agg, params);
+                params.host_cast_cost = 0;
+                r
+            }
             Some(o) => resolve_builtin_binary(scope, op, &o[0], &o[1], agg, params),
         },
         agg,

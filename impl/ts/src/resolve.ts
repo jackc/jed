@@ -4605,7 +4605,11 @@ export function resolveBuiltinBinary(
       if (op === "sub") {
         const peek = resolve(scope, lhs, null, ag, params);
         if (peek.type.kind === "jsonb") {
-          return resolveJsonbDelete(scope, false, rhs, peek.node, ag, params);
+          const r = resolveJsonbDelete(scope, false, rhs, peek.node, ag, params);
+          // Chosen by the operand type alone, at no coercion cost: the cost a nested operator left
+          // while the right operand resolved is not this operator's (resolveBinaryWithHosts).
+          params.operatorCost = 0;
+          return r;
         }
         if (!isAdaptableOperand(lhs)) peeked = peek;
       }
