@@ -4910,6 +4910,36 @@ cost = "operator_eval"
 builtin = [{ name = "array_position", families = ["anycompatiblearray", "anycompatible", "integer"] }]
 cores = ["go"]
 
+# array_to_string: array_to_string(anyarray, text): the elements as text joined by the delimiter (array-functions.md §15).
+# Stable: a timestamptz element renders in the session zone.
+[[kernel]]
+name = "array_to_string"
+args = [{ polymorphic = "anyarray" }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "stable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["42804", "54000"]
+cost = "operator_eval"
+builtin = [{ name = "array_to_string", families = ["anyarray", "text"] }]
+cores = ["go"]
+
+# array_to_string_null: array_to_string(anyarray, text, text): the elements as text joined by the delimiter, a NULL element as the third argument (array-functions.md §15).
+# Stable: a timestamptz element renders in the session zone.
+[[kernel]]
+name = "array_to_string_null"
+args = [{ polymorphic = "anyarray" }, { types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "stable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["42804", "54000"]
+cost = "operator_eval"
+builtin = [{ name = "array_to_string", families = ["anyarray", "text", "text"] }]
+cores = ["go"]
+
 # bytea_concat: bytea || bytea: the bytes appended; a growth kernel (cost.md §8.1).
 [[kernel]]
 name = "bytea_concat"
@@ -6708,6 +6738,14 @@ name = "resolve_array_text"
 call = "scalar"
 functions = ["array_to_string", "string_to_array"]
 retires = "catalog rows resolved as signatures (an anyarray slot, a fixed text[] result, step 3a)"
+cores = ["rust", "ts"]
+
+[[resolver_hook]]
+name = "resolve_string_to_array"
+call = "scalar"
+functions = ["string_to_array"]
+retires = "a reserved registration with a fixed container result (string_to_array → text[]); array_to_string is a signature in Go (builtin-registration.md §7 step 6c item 4)"
+cores = ["go"]
 
 [[resolver_hook]]
 name = "resolve_array"

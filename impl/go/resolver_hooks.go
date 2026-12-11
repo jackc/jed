@@ -66,7 +66,7 @@ var resolverHookIDs = map[string]resolverHookID{
 	"resolve_json_image":        hookIDJSONImage,
 	"resolve_json_object":       hookIDJSONObject,
 	"resolve_jsonpath":          hookIDJsonpath,
-	"resolve_array_text":        hookIDArrayText,
+	"resolve_string_to_array":   hookIDArrayText,
 	"resolve_array_positions":   hookIDArray,
 	"resolve_range_constructor": hookIDRangeConstructor,
 	"resolve_regexp":            hookIDRegexp,

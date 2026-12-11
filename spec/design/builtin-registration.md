@@ -36,7 +36,7 @@
 > the reserved ones by D1 are built (2026-12-10, all cores); §8 item 19 (integer and `decimal` → float implicit, as
 > PostgreSQL; interval scaling as PostgreSQL's single `interval * float8`) is built (2026-12-10,
 > all cores); item 4 (the class A hooks retire) is being built Go first (2026-12-10): `resolve_div`,
-> `resolve_lower_upper`, `resolve_range`, `resolve_enum_support` and `resolve_array` (but `array_positions`) retired in Go, `resolve_gcd_lcm`, `resolve_mod` and
+> `resolve_lower_upper`, `resolve_range`, `resolve_enum_support`, `resolve_array` (but `array_positions`) and `resolve_array_text` (but `string_to_array`) retired in Go, `resolve_gcd_lcm`, `resolve_mod` and
 > `resolve_width_bucket` kept, the rest not yet reached.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
@@ -1569,7 +1569,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
        `resolve_mod` (family and fixed slots, a `promoted` result); and in `FROM`
        `resolve_regexp_set`, `resolve_json_each`, `resolve_json_elements` and `resolve_jsonpath_set`
        (§3.4 item 1's set functions with 3b's and 3c's features). Step 6c item 4 retires them
-       (in Go so far `resolve_div`, `resolve_lower_upper`, `resolve_range`, `resolve_enum_support` and `resolve_array`) or keeps one whose
+       (in Go so far `resolve_div`, `resolve_lower_upper`, `resolve_range`, `resolve_enum_support`, `resolve_array` and `resolve_array_text`) or keeps one whose
        conversion would move an observable: `resolve_gcd_lcm`, `resolve_mod` and
        `resolve_width_bucket` stay, with the reasons item 4 gives.
      - **B, argument-sensitive volatility and dependency classes (§3.3 item 9):** the json builders
@@ -2114,7 +2114,13 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           `array_append('{1}', 2::int2)` is `{1,2}`, `array_position('{1}', 1::int2)` is `1`, a
           malformed one `22P02` / `22007` — and a lone one is `42804` (`array_dims('abc')`), where
           the hook gave `42883` (1,608 calls).
-        - **Not yet reached (Go):** `resolve_array_text`, `resolve_range_constructor`,
+        - **`resolve_array_text` retired (Go)** but for `string_to_array` (its `text[]` result,
+          as `array_positions`; a Go-only hook row `resolve_string_to_array` keeps it).
+          `array_to_string`'s two forms register through `array_to_string` and
+          `array_to_string_null`. 2,298 calls (2,595 with host types) differ only where an untyped
+          `NULL` array beside a non-text delimiter is PostgreSQL's `42883` (oracle:
+          `array_to_string(unknown, smallint)` does not exist) where the hook gave `42804` (330).
+        - **Not yet reached (Go):** `resolve_range_constructor`,
           `resolve_jsonb_set`, `resolve_json_object`, `resolve_jsonpath`, `resolve_make_datetime`,
           `resolve_variadic_any`, `resolve_regexp` and the `FROM` hooks. Rust and TypeScript keep
           every hook.

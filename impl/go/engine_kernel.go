@@ -482,16 +482,18 @@ func operatorRowBinders(arith func(binaryOp) kernelBinder, neg kernelBinder) map
 		"enum_range_all":     enumFn(efRange),
 		"enum_range_between": enumFn(efRangeBetween),
 		// The array functions (array-functions.md), each the node of its function.
-		"array_ndims":         arrayCall(afNdims),
-		"array_length":        arrayCall(afLength),
-		"array_lower":         arrayCall(afLower),
-		"array_upper":         arrayCall(afUpper),
-		"array_cardinality":   arrayCall(afCardinality),
-		"array_dims":          arrayCall(afDims),
-		"array_remove":        arrayCall(afRemove),
-		"array_replace":       arrayCall(afReplace),
-		"array_position":      arrayCall(afPosition),
-		"array_position_from": arrayCall(afPosition),
+		"array_ndims":          arrayCall(afNdims),
+		"array_length":         arrayCall(afLength),
+		"array_lower":          arrayCall(afLower),
+		"array_upper":          arrayCall(afUpper),
+		"array_cardinality":    arrayCall(afCardinality),
+		"array_dims":           arrayCall(afDims),
+		"array_remove":         arrayCall(afRemove),
+		"array_replace":        arrayCall(afReplace),
+		"array_position":       arrayCall(afPosition),
+		"array_position_from":  arrayCall(afPosition),
+		"array_to_string":      arrayCall(afToString),
+		"array_to_string_null": arrayCall(afToString),
 	}
 	// The comparisons, one kernel per family and operator.
 	cmps := []struct {
