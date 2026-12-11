@@ -1,6 +1,7 @@
 package jed
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -206,15 +207,44 @@ func verifyIndexHostDeps(node *rExpr, reg *hostRegistry, deps []hostFuncDep) err
 // index there is no read-side fallback to take — only a statement that evaluates the check resolves it.
 // A check that persisted no dependency but now resolves to a host function fails the same way.
 func verifyCheckHostDeps(name string, node *rExpr, reg *hostRegistry, deps []hostFuncDep) error {
-	return walkIndexExprHostFuncs(node, func(n *rExpr, fn int) error {
+	if call := staleHostCall(node, reg, deps); call != "" {
+		return newError(CollationVersionMismatch, "check constraint "+name+" depends on host function "+call+
+			" whose registered component/version no longer matches the file; the constraint must be re-added")
+	}
+	return nil
+}
+
+// staleHostCall is the shared walk of verifyCheckHostDeps and its kin: the text of the first host call
+// of node that no dependency of deps matches, "" when every one does (each caller's XX002 names it).
+func staleHostCall(node *rExpr, reg *hostRegistry, deps []hostFuncDep) string {
+	var call string
+	_ = walkIndexExprHostFuncs(node, func(n *rExpr, fn int) error {
 		hf := reg.function(fn)
 		if hostDepMatches(hf, deps) {
 			return nil
 		}
-		return newError(CollationVersionMismatch,
-			"check constraint "+name+" depends on host function "+hostCallText(n, hf)+" whose registered "+
-				"component/version no longer matches the file; the constraint must be re-added")
+		call = hostCallText(n, hf)
+		return errStopWalk
 	})
+	return call
+}
+
+// errStopWalk ends a walk early; staleHostCall discards it.
+var errStopWalk = errors.New("stop")
+
+// staleHostDep reports the first recorded dependency of deps whose function the registry no longer
+// registers at that signature, component identity and version ("" when every one is current). A
+// statement that keeps stored values computed under deps and re-records them (ALTER COLUMN … TYPE of
+// a stored generated column, builtin-registration.md §7 step 7a) checks it first, so re-recording
+// never stamps stale values as current.
+func staleHostDep(reg *hostRegistry, deps []hostFuncDep) string {
+	for _, dep := range deps {
+		id, ok := reg.resolveHost(dep.Name, dep.ArgTypes)
+		if !ok || !hostDepMatches(reg.function(id), []hostFuncDep{dep}) {
+			return dep.Name
+		}
+	}
+	return ""
 }
 
 // hostDepMatches reports whether a resolved host function's current registration matches one of deps

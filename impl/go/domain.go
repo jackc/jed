@@ -225,9 +225,25 @@ type domainPlanEntry struct {
 
 func (c *domainPlanCache) clear() { c.entries = nil }
 
-// compileDomainCheck resolves one domain check expression against its domain's value scope. Its
-// volatility and cacheability flow into params.
+// compileDomainCheck resolves one domain check expression against its domain's value scope, to be
+// applied: every host call must match a dependency recorded with the check, else XX002
+// (builtin-registration.md §7 step 7a). Its volatility and cacheability flow into params.
 func (db *engine) compileDomainCheck(d *domainType, c *domainCheck, params *paramTypes) (*rExpr, error) {
+	node, err := db.resolveDomainCheck(d, c, params)
+	if err != nil {
+		return nil, err
+	}
+	if call := staleHostCall(node, db.session.env.hosts, c.HostDeps); call != "" {
+		return nil, newError(CollationVersionMismatch, "check constraint "+c.Name+" of domain "+d.Name+
+			" depends on host function "+call+" whose registered component/version no longer matches the"+
+			" file; the constraint must be re-added")
+	}
+	return node, nil
+}
+
+// resolveDomainCheck resolves one domain check expression against its domain's value scope, with no
+// dependency verification (compileDomainCheck's, and validateDomainCheckRows' before it re-records).
+func (db *engine) resolveDomainCheck(d *domainType, c *domainCheck, params *paramTypes) (*rExpr, error) {
 	if c.Unparsed {
 		return nil, unparsableError(fmt.Sprintf("check constraint %q of domain %q", c.Name, d.Name))
 	}

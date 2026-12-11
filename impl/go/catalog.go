@@ -111,6 +111,10 @@ type domainCheck struct {
 	// Unparsed marks stored text this binary's parser rejects: applying the domain is XX003.
 	Unparsed bool
 	NotValid bool
+	// HostDeps are the check's persisted host-function dependencies (builtin-registration.md §7
+	// step 7a, format_version 84; a table CHECK's rule, extensibility.md §7.1.2), verified whenever
+	// the check is compiled to be applied.
+	HostDeps []hostFuncDep
 }
 
 // domainType is a domain (spec/design/domain.md): a named base type plus constraints. Type and the
@@ -191,6 +195,11 @@ type defaultExprDef struct {
 	// Unparsed marks stored text this binary's parser rejects (spec/design/unparsable-definitions.md):
 	// Expr is empty, ExprText is kept verbatim, and applying the default is XX003.
 	Unparsed bool
+	// HostDeps are a stored generated column's persisted host-function dependencies
+	// (builtin-registration.md §7 step 7a, format_version 84): the v31 list, sorted as an index's,
+	// verified whenever a write computes the column. Always nil for a default (extensibility.md
+	// §7.1.1 records nothing for one) and for a virtual column.
+	HostDeps []hostFuncDep
 }
 
 // Table is a table definition.

@@ -168,6 +168,9 @@ var integrityGoldenSkips = map[string][]IntegritySkip{
 	// The constraint stage: a CHECK calling the unregistered geo_hash skips, though its table is empty
 	// (decided before rows).
 	"hostfunc_check_table.jed": {{Object: "t_a_check1", Reason: IntegritySkipMissingHostFunction}},
+	// The column stage: the domain small's check calls the unregistered geo_hash (builtin-registration.md
+	// §7 step 7a); the stored generated column g is read as stored.
+	"hostfunc_generated_table.jed": {{Object: "t.b", Reason: IntegritySkipMissingHostFunction}},
 	"unparsable_definitions.jed": {
 		{Object: "e_r_excl", Reason: IntegritySkipUnparsableDefinition},
 		{Object: "p_future_idx", Reason: IntegritySkipUnparsableDefinition},

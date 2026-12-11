@@ -70,51 +70,30 @@ func (db *engine) resolvePlainType(name string, tm *typeMod, pos srcPos) (dataTy
 	return ut, typmod{}, nil
 }
 
-// validateDomainCheck validates one domain CHECK (domain.md §1) against the domain being defined.
-func (db *engine) validateDomainCheck(d *domainType, def *checkDef) error {
+// validateDomainCheck validates one domain CHECK (domain.md §1) against the domain being defined and
+// returns its host-function dependencies: a table CHECK's rule (extensibility.md §7.1.2,
+// builtin-registration.md §7 step 7a) — each host function declares a component identity (42P17),
+// with no volatility gate.
+func (db *engine) validateDomainCheck(d *domainType, def *checkDef) ([]hostFuncDep, error) {
 	if err := rejectCheckStructure(def.Expr, db.hostRegistry()); err != nil {
-		return err
+		return nil, err
 	}
 	table := domainValueTable(d, db.readSnap().defaultCollation)
 	node, ty, err := resolve(singleScope(db, table), def.Expr, nil, &aggCtx{collecting: false}, &paramTypes{})
 	if err != nil {
-		return err
-	}
-	if ty.kind != rtBool && ty.kind != rtNull {
-		return positionError(typeError("argument of CHECK must be type boolean, not type "+rtName(ty)), exprLocation(def.Expr))
-	}
-	return db.rejectDomainHostCalls(node)
-}
-
-// rejectDomainHostCalls is 0A000 for a host function call in a domain check or default.
-func (db *engine) rejectDomainHostCalls(node *rExpr) error {
-	deps, err := collectCheckHostDeps(node, db.session.env.hosts)
-	if err != nil {
-		return err
-	}
-	if len(deps) > 0 {
-		return newError(FeatureNotSupported, "a host function in a domain check or default is not supported yet")
-	}
-	return nil
-}
-
-// domainDefaultOf is the DEFAULT of a domain (domain.md §1).
-func (db *engine) domainDefaultOf(d *domainType, def *defaultDef) (*defaultExprDef, error) {
-	built, err := db.buildDomainDefault(d.Type, d.Name, def)
-	if err != nil {
 		return nil, err
 	}
-	if built != nil && d.Type.isScalar() {
-		sty := d.Type.Scalar
-		node, _, err := resolve(emptyScope(db), def.Expr, &sty, &aggCtx{collecting: false}, &paramTypes{})
-		if err != nil {
-			return nil, err
-		}
-		if err := db.rejectDomainHostCalls(node); err != nil {
-			return nil, err
-		}
+	if ty.kind != rtBool && ty.kind != rtNull {
+		return nil, positionError(typeError("argument of CHECK must be type boolean, not type "+rtName(ty)), exprLocation(def.Expr))
 	}
-	return built, nil
+	return collectCheckHostDeps(node, db.session.env.hosts)
+}
+
+// domainDefaultOf is the DEFAULT of a domain (domain.md §1). A host function in it takes a column
+// DEFAULT's rule (extensibility.md §7.1.1): admitted, nothing recorded, resolved only by a write that
+// applies it.
+func (db *engine) domainDefaultOf(d *domainType, def *defaultDef) (*defaultExprDef, error) {
+	return db.buildDomainDefault(d.Type, d.Name, def)
 }
 
 // executeCreateDomain runs CREATE DOMAIN (spec/design/domain.md §1).
@@ -163,8 +142,9 @@ func (db *engine) executeCreateDomain(cd *createDomain) (outcome, error) {
 			return outcome{}, err
 		}
 	}
+	checkDeps := make([][]hostFuncDep, len(cd.Checks))
 	for i := range cd.Checks {
-		if err := db.validateDomainCheck(d, &cd.Checks[i]); err != nil {
+		if checkDeps[i], err = db.validateDomainCheck(d, &cd.Checks[i]); err != nil {
 			return outcome{}, err
 		}
 	}
@@ -184,7 +164,7 @@ func (db *engine) executeCreateDomain(cd *createDomain) (outcome, error) {
 			})
 		}
 	}
-	for _, c := range cd.Checks {
+	for i, c := range cd.Checks {
 		cname := c.Name
 		if cname != "" {
 			if d.hasConstraint(cname) {
@@ -195,7 +175,7 @@ func (db *engine) executeCreateDomain(cd *createDomain) (outcome, error) {
 				return d.hasConstraint(n) || slices.Contains(explicit, n)
 			})
 		}
-		d.Checks = append(d.Checks, domainCheck{Name: cname, ExprText: c.Text, Expr: c.Expr})
+		d.Checks = append(d.Checks, domainCheck{Name: cname, ExprText: c.Text, Expr: c.Expr, HostDeps: checkDeps[i]})
 	}
 	sortDomainChecks(d)
 	db.working().putDomain(d)
@@ -306,12 +286,18 @@ func (db *engine) scanDomainValues(name string, meter *costMeter, bad func(Value
 }
 
 // validateDomainCheckRows validates the domain's check c over every stored value (23514 on FALSE).
+// Every value is checked under the current registry, so c's host-function dependencies are recorded
+// anew from this resolution rather than verified (extensibility.md §7.1.2's re-collection; ADD
+// CONSTRAINT and VALIDATE CONSTRAINT, builtin-registration.md §7 step 7a).
 func (db *engine) validateDomainCheckRows(d *domainType, c *domainCheck, meter *costMeter) error {
 	if err := db.refuseDomainContainers(d.Name); err != nil {
 		return err
 	}
-	rx, err := db.compileDomainCheck(d, c, &paramTypes{})
+	rx, err := db.resolveDomainCheck(d, c, &paramTypes{})
 	if err != nil {
+		return err
+	}
+	if c.HostDeps, err = collectCheckHostDeps(rx, db.session.env.hosts); err != nil {
 		return err
 	}
 	env := &evalEnv{exec: db, rng: db.session.statementRng()}
@@ -379,7 +365,8 @@ func (db *engine) executeAlterDomain(ad *alterDomain) (outcome, error) {
 		}
 		d.NotNull, d.NotNullName = true, name
 	case adAddCheck:
-		if err := db.validateDomainCheck(d, &ad.Check); err != nil {
+		deps, err := db.validateDomainCheck(d, &ad.Check)
+		if err != nil {
 			return outcome{}, err
 		}
 		name := ad.Check.Name
@@ -390,7 +377,7 @@ func (db *engine) executeAlterDomain(ad *alterDomain) (outcome, error) {
 		} else {
 			name = chooseObjectName(d.Name, "", false, "check", d.hasConstraint)
 		}
-		c := domainCheck{Name: name, ExprText: ad.Check.Text, Expr: ad.Check.Expr, NotValid: ad.NotValid}
+		c := domainCheck{Name: name, ExprText: ad.Check.Text, Expr: ad.Check.Expr, NotValid: ad.NotValid, HostDeps: deps}
 		if !ad.NotValid {
 			if err := db.validateDomainCheckRows(d, &c, meter); err != nil {
 				return outcome{}, err
@@ -427,6 +414,7 @@ func (db *engine) executeAlterDomain(ad *alterDomain) (outcome, error) {
 			return outcome{}, err
 		}
 		d.Checks[i].NotValid = false
+		d.Checks[i].HostDeps = c.HostDeps
 	case adRenameConstraint:
 		if !d.hasConstraint(ad.ConName) {
 			return outcome{}, missingDomainConstraint(ad.ConName, d.Name)

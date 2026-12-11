@@ -59,6 +59,7 @@ module SimGen
     "bool" => 0,         # one bit per bool value (format v72): `boolean` / `flag` (main only) columns, also added by ADD COLUMN and indexed; the permille chance a new table is bool-heavy (every column a bool)
     "gin" => 0,          # GIN (format v64): `i32[]` columns holding `{}`, NULL and element arrays, GIN-indexed
     "generated" => 0,    # generated columns (format v55/v62): stored and virtual columns over id, created and added, never written
+    "host_persisted" => 0, # host functions in persisted expressions (format v84): stored generated columns over the layouts extension's i64_plus / shout and an `hpos` domain whose check calls i64_plus, in main, created and added; Go only until Rust and TS port step 7a
     "replay_after_commit" => 0, # S13: the permille chance an encrypted trace replays right after a commit
     "steps" => 300,
     "max_tables" => 3,
@@ -325,6 +326,12 @@ module SimGen
     # time_io type, whose 24:00:00 end of day rides the leaves; each stored as the built-in of its class.
     HOST_CLASS_LANES_TYPES = %w[celsius money2(8,2) lapse(1) doc tod celsius[]].freeze
 
+    # The `host_persisted` knob's stored generated expressions (builtin-registration.md §7 step 7a,
+    # format v84): over the layouts extension's engine-kernel functions, immutable and versioned, so
+    # each column records a host-function dependency list. Its `hpos` domain (created at bootstrap)
+    # checks through i64_plus. Main only, as inet.
+    HOST_PERSISTED_EXPRS = [["i64", "i64_plus(id, 5)"], ["text", "shout('k' || id::text)"]].freeze
+
     # The `jsonpath` knob's column types (jsonpath.md §1, format v75): a path stored as its canonical text
     # exactly as a json value is (inline, or past the record cap through overflow and LZ4), and an array
     # of paths. Never keyed (a jsonpath has no equality), so never indexed. Any database may hold them:
@@ -349,6 +356,10 @@ module SimGen
       if @p["domain"].positive?
         @txdb = "main"
         on("CREATE DOMAIN posint AS i32 CHECK (VALUE >= 0)")
+      end
+      if @p["host_persisted"].positive?
+        @txdb = "main"
+        on("CREATE DOMAIN hpos AS i64 CHECK (i64_plus(VALUE, 1) > 0)")
       end
       create_table
       insert
@@ -1065,6 +1076,7 @@ module SimGen
       types += HOST_LAYOUTS_TYPES if @p["host_layouts"].positive? && db == "main"
       types += HOST_CLASS_RULE_TYPES if @p["host_class_rule"].positive? && db == "main"
       types += HOST_CLASS_LANES_TYPES if @p["host_class_lanes"].positive? && db == "main"
+      types += %w[hpos] if @p["host_persisted"].positive? && db == "main"
       types += JSONPATH_TYPES if @p["jsonpath"].positive?
       types += bool_types(db)
       # A bool-heavy table (the `bool` knob): every column a bool, so a leaf holds many rows of bits.
@@ -1075,6 +1087,7 @@ module SimGen
       end
       # A generated column (generated-columns.md): its slot is computed (stored) or NULL (virtual).
       cols << ["g#{n + 1}", generated_decl, :generated] if @p["generated"].positive? && @rng.chance(600)
+      cols << ["h#{n + 1}", host_generated_decl, :generated] if @p["host_persisted"].positive? && db == "main" && @rng.chance(600)
       t = Table.new(name: name, cols: cols, orig: cols.length, next_id: 1, indexes: {}, maybe: false,
                     matviews: {})
       @working[name] = t
@@ -1193,11 +1206,16 @@ module SimGen
                        (@p["host_layouts"].positive? && db_of(t.name) == "main" ? HOST_LAYOUTS_TYPES : []) +
                        (@p["host_class_rule"].positive? && db_of(t.name) == "main" ? HOST_CLASS_RULE_TYPES : []) +
                        (@p["host_class_lanes"].positive? && db_of(t.name) == "main" ? HOST_CLASS_LANES_TYPES : []) +
+                       (@p["host_persisted"].positive? && db_of(t.name) == "main" ? %w[hpos] : []) +
                        (@p["jsonpath"].positive? ? JSONPATH_TYPES : []) +
                        bool_types(db_of(t.name)))
       name = "c#{t.cols.length}x#{@next['col'] += 1}"
       if @p["generated"].positive? && @rng.chance(400)
         t.cols << [name, generated_decl, :generated]
+        return on("ALTER TABLE #{t.name} ADD COLUMN #{name} #{generated_decl_of(t.cols.last)}")
+      end
+      if @p["host_persisted"].positive? && db_of(t.name) == "main" && @rng.chance(300)
+        t.cols << [name, host_generated_decl, :generated]
         return on("ALTER TABLE #{t.name} ADD COLUMN #{name} #{generated_decl_of(t.cols.last)}")
       end
       t.cols << [name, type, :plain]
@@ -1230,6 +1248,12 @@ module SimGen
     end
 
     def generated_decl_of(col) = col[1]
+
+    # A stored generated column over a layouts host function (the `host_persisted` knob).
+    def host_generated_decl
+      type, expr = @rng.pick(HOST_PERSISTED_EXPRS)
+      "#{type} GENERATED ALWAYS AS (#{expr}) STORED"
+    end
 
     def analyze
       t = pick_table or return
@@ -1392,7 +1416,7 @@ module SimGen
       when "i32range" then range_expr(x)
       when "mood" then enum_expr(x)
       when "mood[]" then "ARRAY[#{enum_expr(x)}, #{enum_expr("(#{x} + 1)")}]"
-      when "posint" then "(#{x} * #{@rng.range(1, 97)} + #{@rng.range(0, 50)}) % 1000"
+      when "posint", "hpos" then "(#{x} * #{@rng.range(1, 97)} + #{@rng.range(0, 50)}) % 1000"
       when "posint[]" then "ARRAY[(#{x} % 1000)::posint, NULL]"
       # An array value must already have the column's array type (array.md §4: no element-wise
       # assignment cast, unlike PostgreSQL), so integer elements are cast to its element type.
@@ -1518,7 +1542,7 @@ module SimGen
       when "i32range" then range_expr("id")
       when "mood" then enum_expr("id")
       when "mood[]" then "ARRAY[#{enum_expr('id')}]"
-      when "posint" then @rng.chance(500) ? "(#{name} + 1) % 1000" : "(id * #{@rng.range(1, 97)}) % 1000"
+      when "posint", "hpos" then @rng.chance(500) ? "(#{name} + 1) % 1000" : "(id * #{@rng.range(1, 97)}) % 1000"
       when "posint[]" then "ARRAY[(id % 1000)::posint]"
       when "decimal(5,2)[]" then "ARRAY[(id * #{@rng.range(1, 97)} % 1000) / 3.0]"
       when "varchar(8)[]" then "ARRAY[md5(id::text), 'x']::varchar(8)[]"

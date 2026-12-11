@@ -124,11 +124,23 @@ TABLE` (and `ADD COLUMN`, and `SET EXPRESSION` — §6.3) in this order:
      `generation expression uses user-defined type`, detail `Virtual generated columns that make use
      of user-defined types are not yet supported.` Every other way an expression reaches a
      user-defined type passes through one of these, so this is PostgreSQL's per-node type test.
-6. **Narrowings** (`0A000`, a follow-on — §11): a host function in a **stored** column's expression
-   (`a host function in a column generation expression is not supported yet`), and, for either kind,
-   an expression with a **timezone-data dependency** (a named zone, or a nonconstant zone
-   expression). `AT TIME ZONE 'UTC'` and fixed offsets have none and are admitted.
-7. **Assignment type.** The result must coerce to the column type by the assignment rule, else
+6. **Host functions in a stored column** take the index rule
+   ([extensibility.md §8.1](extensibility.md); [builtin-registration.md](builtin-registration.md)
+   §7 step 7a, format v84): each host function, operator or cast the expression resolves to must be
+   immutable (item 4's `42P17`) and declare a component identity (`42P17` `host function f used in
+   a column generation expression must declare a component identity`). The column records one
+   dependency per signature (name, argument and result types, component id, semantic version). A
+   file reopened where a recorded function is missing raises `42883` on a write that computes the
+   column; where its component or version differs, `XX002` *generated column "g" of table "t"
+   depends on host function f whose registered component/version no longer matches the file; the
+   column must be recomputed*, before any mutation. Reads, an `UPDATE` assigning no column the
+   expression reads, and `DELETE` never resolve it. `SET EXPRESSION` recomputes every row under the
+   current function and records it; `ALTER COLUMN … TYPE` of the column converts the stored values,
+   so it is `XX002` while a recorded dependency is stale and re-records the dependencies otherwise.
+7. **Narrowing** (`0A000`, a follow-on — §13): for either kind, an expression with a
+   **timezone-data dependency** (a named zone, or a nonconstant zone expression).
+   `AT TIME ZONE 'UTC'` and fixed offsets have none and are admitted.
+8. **Assignment type.** The result must coerce to the column type by the assignment rule, else
    `42804` `column "b" is of type i32 but default expression is of type text` with hint `You will
    need to rewrite or cast the expression.` The message says "default expression", which is what
    PostgreSQL 18 prints for a generation expression too.
@@ -508,10 +520,10 @@ expression, and the simulation's `generated` knob (`ddl-churn`) carries both kin
 - **Admission micro-order.** As for `CHECK`, the structural rejections run in one pre-walk before
   name resolution, so an expression with two different errors may report a different (equally
   valid) one than PostgreSQL.
-- **Host functions and timezone-dependent expressions** in a stored column are `0A000` (§2.3) where
-  PostgreSQL admits any immutable function. (In a virtual column PostgreSQL rejects user-defined
-  functions too; jed's message there is PostgreSQL's.) A timezone-dependent expression is `0A000` in
-  a virtual column too.
+- **Timezone-dependent expressions** in a stored column are `0A000` (§2.3) where PostgreSQL admits
+  any immutable function, and in a virtual column too. A **host function** in a stored column must
+  declare a component identity (`42P17`, §2.3), which PostgreSQL has no counterpart of. (In a
+  virtual column PostgreSQL rejects user-defined functions too; jed's message there is PostgreSQL's.)
 - **A virtual column on a NULL-extendable relation with no `NOT NULL` column** and an expression
   that is not null-propagating is `0A000` (§5.3). PostgreSQL evaluates the expression below the
   join.
@@ -534,8 +546,6 @@ expression, and the simulation's `generated` knob (`ddl-churn`) carries both kin
 
 ## 13. Follow-ons
 
-- Host functions in a generation expression, under the index rule, with a persisted dependency
-  list on the column ([extensibility.md §8.1](extensibility.md)).
 - Timezone-dependent generation expressions, with a persisted timezone dependency list
   ([index-dependencies.md](index-dependencies.md)).
 - Carrying a virtual column's value through an outer join, to lift the §5.3 narrowing.

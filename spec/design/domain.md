@@ -61,9 +61,19 @@ DROP DOMAIN [IF EXISTS] posint [, …] [CASCADE | RESTRICT]
   `"value"` is the same name and `posint.value` is `42P01`. It is validated as a table `CHECK`
   ([constraints.md §4.2](constraints.md)): a subquery is `0A000`, an aggregate `42803`, a window
   function `42P20`, a parameter `42P02`, any other column name `42703`, a non-boolean result `42804`
-  *argument of CHECK must be type boolean*. A **host function** call in a domain check or default is
-  `0A000` (§9, a follow-on). A volatile function is allowed (PostgreSQL allows it); the check is
-  evaluated at each assignment.
+  *argument of CHECK must be type boolean*. A volatile function is allowed (PostgreSQL allows it);
+  the check is evaluated at each assignment.
+- **Host functions** ([builtin-registration.md](builtin-registration.md) §7 step 7a, format v84).
+  A domain check may call a host function, operator or cast that declares a component identity —
+  the table `CHECK` rule ([extensibility.md §7.1](extensibility.md)), `42P17` otherwise, with no
+  volatility gate — and records one dependency per signature in the domain entry. A file reopened
+  where one is missing raises `42883` wherever the check applies (a write or cast to the domain);
+  where its component or version differs, `XX002` *check constraint "c" of domain "d" depends on
+  host function f whose registered component/version no longer matches the file; the constraint must
+  be re-added*, before any mutation. `DROP CONSTRAINT` then `ADD CONSTRAINT` (validating every
+  value) re-records it, as does `VALIDATE CONSTRAINT`, which checks every value under the current
+  function. A domain default may call any host function: it is resolved when a row takes it and
+  records nothing, as a column default.
 - **Constraint names** are unique per domain (`42710` *constraint "c" for domain "d" already
   exists*). An unnamed `CHECK` is named `<domain>_check`, then `<domain>_check1`, `…2`, the first
   free — PostgreSQL's `ChooseConstraintName` with the table-check truncation rule
@@ -290,7 +300,8 @@ corpus exercises them:
 5. **`d[]` of a domain over an array** is `0A000` (jed has no nested array types); PostgreSQL
    creates an array of the array domain.
 6. **No `NOTICE`** for `DROP CONSTRAINT IF EXISTS` / `DROP DOMAIN IF EXISTS` of a missing name.
-7. **Host functions** in a domain check or default are `0A000` (PostgreSQL has none).
+7. **Host functions** in a domain check must declare a component identity (`42P17`, §1); PostgreSQL
+   has no counterpart.
 8. **A cast to a domain with a collation** keeps its operand's collation derivation; PostgreSQL's
    `CoerceToDomain` carries the domain's collation (implicit). A column of the domain does take the
    domain's collation (§1).
@@ -299,7 +310,6 @@ corpus exercises them:
 
 - `CREATE TABLE … AS` / views keeping the domain of a bare domain-typed column (§8.1).
 - Domains in column-definition lists and `json[b]_populate_record` (§4).
-- Host functions in domain checks and defaults, with persisted host-function dependencies (§1).
 - A cast to a collated domain deriving the domain's collation (§8.8).
 - `RENAME TO` rewriting the stored expressions and view bodies that name the domain (§5).
 - `DROP … CASCADE` dropping the defaults, constraints, indexes, and columns whose stored expressions
@@ -316,11 +326,12 @@ corpus exercises them:
 |---|---|
 | `CREATE DOMAIN` / `CREATE TYPE` of an existing type name; a duplicate constraint name | `42710` duplicate_object |
 | `NULL` with `NOT NULL`; `DEFAULT` or `COLLATE` twice; a type modifier on a domain | `42601` syntax_error |
-| `NOT NULL` twice in `CREATE DOMAIN` | `42P17` invalid_object_definition |
+| `NOT NULL` twice in `CREATE DOMAIN`; a host function without a component identity in a check (§1) | `42P17` invalid_object_definition |
+| Applying a check whose recorded host function is registered at another component or version (§1) | `XX002` |
 | A missing base type, domain, or constraint | `42704` undefined_object |
 | `ALTER DOMAIN` / `DROP DOMAIN` of a composite or enum; `VALIDATE` of the `NOT NULL` | `42809` wrong_object_type |
 | `COLLATE` on a non-collatable base; a non-boolean check; a default not assignable to the base | `42804` datatype_mismatch |
-| A subquery in a check or default; a column reference in a default; `NOT NULL NOT VALID`; `ADD`/`SET NOT NULL`/`VALIDATE` while a container column uses the domain; `RENAME TO` blocked (§5); `DROP … CASCADE` with column or stored-expression dependents; a host function in a check or default; `OWNER TO` / `SET SCHEMA`; `d[]` over an array or typmod domain | `0A000` feature_not_supported |
+| A subquery in a check or default; a column reference in a default; `NOT NULL NOT VALID`; `ADD`/`SET NOT NULL`/`VALIDATE` while a container column uses the domain; `RENAME TO` blocked (§5); `DROP … CASCADE` with column or stored-expression dependents; `OWNER TO` / `SET SCHEMA`; `d[]` over an array or typmod domain | `0A000` feature_not_supported |
 | A NULL assigned to a `NOT NULL` domain; `SET NOT NULL` over a stored NULL | `23502` not_null_violation |
 | A value failing a domain check; `ADD CHECK` / `VALIDATE` over a failing stored value | `23514` check_violation |
 | An identity column of a domain type | `22023` invalid_parameter_value |

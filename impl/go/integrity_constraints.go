@@ -200,9 +200,30 @@ func (k *integrityChecker) columnDomainPlan(col *catColumn) (*domainPlan, Integr
 	case UndefinedFunction:
 		return nil, IntegritySkipMissingHostFunction, nil
 	case CollationVersionMismatch:
+		// XX002 is a stale collation, or a host function a domain check of the column's type
+		// recorded at another component or version (builtin-registration.md §7 step 7a).
+		if k.reachesStaleDomainCheck(col) {
+			return nil, IntegritySkipMissingHostFunction, nil
+		}
 		return nil, IntegritySkipMissingLoadedData, nil
 	}
 	return nil, "", err
+}
+
+// reachesStaleDomainCheck reports whether col's type reaches a domain one of whose checks records a
+// host function this environment no longer registers at that signature, component and version.
+func (k *integrityChecker) reachesStaleDomainCheck(col *catColumn) bool {
+	reg := k.snap.env.hosts
+	for name, d := range k.snap.domains {
+		for i := range d.Checks {
+			direct := col.Domain != nil && !col.Domain.Element && k.snap.domainReaches(col.Domain.Name, name)
+			if staleHostDep(reg, d.Checks[i].HostDeps) != "" &&
+				(direct || k.snap.declContainsDomain(col.Type, col.Domain, name, 0)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // valueNotNullHolds reports whether a value of type ct holds no NULL in a composite field declared

@@ -44,7 +44,7 @@
 > element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
 > (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
 > input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
-> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in Go (2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -3486,6 +3486,12 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      functions in `main`), off until Rust and TypeScript port.
    - **Port** (Rust, TypeScript): the admission, verification and re-collection sites, v84, the
      golden, the corpus capability, the sim knob on in `ddl-churn`.
+   - **Built in Go (2026-12-11).** As planned. `ALTER COLUMN … TYPE` of the generated column
+     converts the stored values rather than recomputing them, so it is `XX002` while a recorded
+     dependency is stale (no laundering of stale values) and re-records the new resolution's
+     dependencies otherwise. `integrityCheck` reports a domain column whose check calls a missing or
+     stale host function as a `missing_host_function` skip of the column. Rust and TypeScript not
+     yet built.
 
    **7b. Generic host functions in persisted expressions** (§3.7 item 4; format v85). A
    dependency names a family, polymorphic or container slot by its signature spelling

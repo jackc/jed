@@ -10,7 +10,7 @@ func domainCorrupt(msg string) error { return newError(DataCorrupted, msg) }
 // pushDomainColumn appends a domain column's entry: a Direct use is type code 22, the flags, the
 // domain's name, then the expression default (or generation expression) text and the collation
 // name; an element use is an array column (15) whose element descriptor is 22 + name.
-func pushDomainColumn(out []byte, col *catColumn) []byte {
+func pushDomainColumn(out []byte, w *typeDirWriter, col *catColumn) []byte {
 	du := col.Domain
 	var flags byte
 	if col.NotNull {
@@ -29,6 +29,7 @@ func pushDomainColumn(out []byte, col *catColumn) []byte {
 		out = append(out, 15, flags)
 		out = pushNamedType(out, 22, du.Name)
 		out = pushGeneratedText(out, col)
+		out = pushGeneratedFlags(out, w, col)
 	} else {
 		out = append(out, 22, flags)
 		out = appendU16(out, uint16(len(du.Name)))
@@ -37,6 +38,7 @@ func pushDomainColumn(out []byte, col *catColumn) []byte {
 			out = appendU16(out, uint16(len(de.ExprText)))
 			out = append(out, de.ExprText...)
 		}
+		out = pushGeneratedFlags(out, w, col)
 	}
 	if col.Collation != "" {
 		out = appendU16(out, uint16(len(col.Collation)))
@@ -48,7 +50,7 @@ func pushDomainColumn(out []byte, col *catColumn) []byte {
 // decodeDomainColumn decodes a code-22 domain column (the inverse of pushDomainColumn's Direct form).
 // Its type is a placeholder until the loader erases the domain. Flags: bit1, bit3 (+ text), bit6
 // (+ collation), bit7 with bit3; any other bit is XX001.
-func decodeDomainColumn(buf []byte, pos *int, cname string) (catColumn, error) {
+func decodeDomainColumn(buf []byte, pos *int, ld *typeDirLoad, cname string) (catColumn, error) {
 	flags, err := readU8(buf, pos)
 	if err != nil {
 		return catColumn{}, err
@@ -72,6 +74,9 @@ func decodeDomainColumn(buf []byte, pos *int, cname string) (catColumn, error) {
 	}
 	if isGenerated {
 		generated, defaultExpr = defaultExpr, nil
+		if generated.HostDeps, err = readGeneratedFlags(buf, pos, ld, false); err != nil {
+			return catColumn{}, err
+		}
 	}
 	collation := ""
 	if flags&0b100_0000 != 0 {
@@ -136,12 +141,20 @@ func domainEntryBody(d *domainType, w *typeDirWriter) []byte {
 	out = appendU16(out, uint16(len(d.Checks)))
 	for _, c := range d.Checks {
 		putStr(c.Name)
+		// check_flags: bit0 not_valid, bit1 has_host_deps (v84, builtin-registration.md §7 step 7a),
+		// the dependency list after the expression text.
+		var cflags byte
 		if c.NotValid {
-			out = append(out, 1)
-		} else {
-			out = append(out, 0)
+			cflags |= 0b1
 		}
+		if len(c.HostDeps) > 0 {
+			cflags |= 0b10
+		}
+		out = append(out, cflags)
 		putStr(c.ExprText)
+		if len(c.HostDeps) > 0 {
+			out = appendHostDeps(out, w, c.HostDeps)
+		}
 	}
 	return out
 }
@@ -236,12 +249,18 @@ func decodeDomainEntry(buf []byte, pos *int, ld *typeDirLoad) (*domainType, erro
 		if err != nil {
 			return nil, err
 		}
-		if cflags&^0b1 != 0 {
+		if cflags&^0b11 != 0 {
 			return nil, domainCorrupt("reserved domain check flag set")
 		}
 		e, err := readStoredExpr(buf, pos)
 		if err != nil {
 			return nil, err
+		}
+		var deps []hostFuncDep
+		if cflags&0b10 != 0 {
+			if deps, err = readHostDeps(buf, pos, ld); err != nil {
+				return nil, err
+			}
 		}
 		if n := len(d.Checks); n > 0 && d.Checks[n-1].Name >= cname {
 			return nil, domainCorrupt("domain check names are not strictly ascending")
@@ -249,7 +268,7 @@ func decodeDomainEntry(buf []byte, pos *int, ld *typeDirLoad) (*domainType, erro
 		if d.NotNull && d.NotNullName == cname {
 			return nil, domainCorrupt("a domain check has the NOT NULL constraint's name")
 		}
-		d.Checks = append(d.Checks, domainCheck{Name: cname, ExprText: e.ExprText, Expr: e.Expr, Unparsed: e.Unparsed, NotValid: cflags&0b1 != 0})
+		d.Checks = append(d.Checks, domainCheck{Name: cname, ExprText: e.ExprText, Expr: e.Expr, Unparsed: e.Unparsed, NotValid: cflags&0b1 != 0, HostDeps: deps})
 	}
 	return d, nil
 }

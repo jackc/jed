@@ -21,8 +21,8 @@ in the options of any constructor: `create` and `open` take it among the open se
 immutable — it also carries the loaded Unicode and time-zone data and the random and clock sources —
 so the set of functions is fixed for the handle's lifetime and shared into every session. One environment can serve many databases. Registering code never mutates
 schema, and the function itself is never written to the file: a reopening host brings its own. Only
-an index or `CHECK` that uses a host function records which implementation it was built against
-(below).
+an index, `CHECK`, stored generated column or domain check that uses a host function records which
+implementation it was built against (below).
 
 For TypeScript, register functions in a module that exports `configure(builder)`, as shown below.
 Registration runs inside the database's worker. Node loads the module from the trusted file URL
@@ -731,10 +731,41 @@ new version:
 ALTER TABLE items DROP CONSTRAINT items_sku_check, ADD CONSTRAINT items_sku_check CHECK (valid_sku(sku));
 ```
 
+## In generated columns and domains
+
+A **stored generated column** may call a host function (directly, or through a host operator or
+cast). Its stored values are derived from the function as an index's keys are, so it takes the
+index's rule: the function must be `immutable` and declare a **`component_id`** (`42P17`
+otherwise), and the file records its identity and `semantic_version`. On reopen with a different
+identity or a bumped version, a write that would compute the column — an `INSERT`, or an `UPDATE`
+assigning a column the expression reads — is refused with `XX002` before writing anything (`42883`
+with the function missing). Reads, `DELETE` and an `UPDATE` touching neither keep working, reading
+the values as stored. To adopt the new version, recompute every row:
+
+```sql
+ALTER TABLE items ALTER COLUMN cell SET EXPRESSION AS (geo_hash(location));
+```
+
+A **virtual** generated column cannot call a host function (`0A000`, as PostgreSQL refuses an
+extension's function there).
+
+A **domain's `CHECK`** follows a table check's rule — a `component_id` is required, any volatility
+is allowed — and is verified wherever the domain applies (a write or a cast to it): `XX002` on a
+mismatch, `42883` with the function missing. Re-add it to adopt a new version, in one transaction:
+
+```sql
+BEGIN;
+ALTER DOMAIN sku DROP CONSTRAINT sku_check;
+ALTER DOMAIN sku ADD CONSTRAINT sku_check CHECK (valid_sku(VALUE));
+COMMIT;
+```
+
+A **domain's `DEFAULT`** is a default: any host function, nothing recorded.
+
 Registration stays a **host-API act, never SQL** — there is no `CREATE FUNCTION` statement, so an
 untrusted query surface can never register or redefine host code. The environment itself is a host
-input a reopening host brings; only the *dependency* of an index or check on a function is
-written to the file.
+input a reopening host brings; only the *dependency* of an index, check or generated column on a
+function is written to the file.
 
 ## The boundary
 

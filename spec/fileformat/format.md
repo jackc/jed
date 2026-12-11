@@ -17,12 +17,27 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 83)
+## Version scope (`format_version` 84)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **84** — **host functions in stored generated columns and domain checks**
+([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7a;
+[../design/generated-columns.md](../design/generated-columns.md) §2.3,
+[../design/domain.md](../design/domain.md) §1). Every generated column (`flags` bit7), in each column
+layout — scalar, composite, enum, array, range and domain — gains a u8 **`generated_flags`** right
+after its generation expression's text (before any collation name): bit0 `has_host_deps`, then (only
+when set) the v31 host-function dependency list of the host functions, operators and casts the
+expression resolves to; bits 1–7 reserved, written 0 (`XX001`). Bit0 on a virtual column (`flags`
+bit0) is `XX001`: a virtual expression calls no host function. A *Domain entry* check's
+`check_flags` gains bit1 `has_host_deps`, the v31 list following the check's text. A column that is
+not generated writes no byte. A file with a generated column moves from v83 by one `0x00` byte per
+such column; a file with none is byte-identical to v83 apart from the version byte and the meta CRC.
+The new golden is `hostfunc_generated_table.jed` (a stored column over `geo_hash`, one with the byte
+clear, and a domain check over `geo_hash`).
 
 `format_version` **83** — **host types of the float, decimal, interval and jsonb classes**
 ([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 6c item 6d;
@@ -1489,6 +1504,8 @@ after the checks, and retires column-flag bit0; **v56** drops the name, and move
 | &nbsp;&nbsp;`default` | value-codec bytes — **only present when `flags` bit2 (`has_default`)**; written *after* the typmod. A host type's constant default is in its class's value codec (host-types.md §8), the class of the reference's typmod (*Type directory entry*, pairs) |
 | &nbsp;&nbsp;`default_expr_len` | u16 — **only present when `flags` bit3 (`default_is_expr`)**; written *after* the typmod (in place of `default`) |
 | &nbsp;&nbsp;`default_expr` | UTF-8 — the default's expression text (*Check-expression text* below), `default_expr_len` bytes; with `flags` bit7 (**v55**) the generation expression's text instead |
+| &nbsp;&nbsp;`generated_flags` | u8 — **only present when `flags` bit7 (`is_generated`)** (**new in v84**), after the generation text: bit0 `has_host_deps` (not with `flags` bit0, else `XX001`); bits 1–7 reserved, written 0 |
+| &nbsp;&nbsp;`generated_host_deps` | only when `generated_flags` bit0: the v31 dependency list (Version scope above) of the host functions the stored generation expression calls ([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7a) |
 | &nbsp;&nbsp;`collation_len` | u16 — **only present when `flags` bit6 (`has_collation`)** (**new in v17**); written *after* the default |
 | &nbsp;&nbsp;`collation` | UTF-8 — the effective collation name (`collation.md` §5), `collation_len` bytes |
 | `pk_count` | u16 — primary-key member count (**new in v5**; `0` = no PK, synthetic rowid keys) |
@@ -1565,7 +1582,8 @@ appear in this catalog's composite-type entries (else `XX001`). The entry's `fla
 only bit1 `not_null` and (**v44**) bit3 `default_is_expr`: a composite column's DEFAULT is always an
 expression default ([../design/composite.md §12](../design/composite.md)), whose expr-text
 (`u16` length + UTF-8) follows the type name when bit3 is set. **v55**: bit7 `is_generated` (with
-bit3) makes that text the generation expression of a stored generated column. Any other flag bit
+bit3) makes that text the generation expression of a stored generated column, followed (**v84**) by
+its `generated_flags` byte and optional dependency list, as on a scalar column. Any other flag bit
 (bit0 `generated_virtual` included — a virtual column never has a composite or enum type) is
 `XX001`.
 
@@ -1582,12 +1600,12 @@ nominal), so an array column is self-describing. The entry's `flags` byte is a s
 collation, whose name (`u16` length + UTF-8) then follows the element descriptor; the bit on a
 non-`text` element is `XX001`. **New in v55**, bit7 `is_generated` with bit3 marks a stored generated
 column: its generation expression's text (`u16` length + UTF-8) follows the element descriptor,
-before any collation name. Bit3 without bit7, bit7 without bit3, or bit2, bit4 or bit5 is `XX001`.
+then (**v84**) its `generated_flags` byte and optional dependency list, before any collation name. Bit3 without bit7, bit7 without bit3, or bit2, bit4 or bit5 is `XX001`.
 **New in v62**, bit0 `generated_virtual` with bit7 marks a virtual generated column; bit0 without
 bit7 is `XX001`. A **range column** (`type_code == 17`) appends its element's type reference (**v74**
 — `26 ‖ u16 type_index ‖ i32 typmod`, the typmod `−1`, the type one of `i32`, `i64`, `decimal`,
 `timestamp`, `timestamptz` or `date`; [../design/ranges.md §3](../design/ranges.md)) and takes the
-same v55 and v62 rules, the text following the element reference; bit6 on a range column is
+same v55, v62 and v84 rules, the text (and `generated_flags`) following the element reference; bit6 on a range column is
 `XX001`. An array column is **not** a key this slice — an
 array `PRIMARY KEY` / index / `UNIQUE` is rejected `0A000` at DDL ([../design/array.md §8](../design/array.md)).
 
@@ -1799,7 +1817,7 @@ A column, composite field, or array element of an enum type stores code `21` and
 name (`u16 name_len` + UTF-8) where a composite stores code `14` and its name; the name must name an
 enum-type entry, else `XX001`. An **enum column**'s `flags` byte follows the composite column's
 rules: bit1 `not_null`, bit3 `default_is_expr` with its expression text after the name, bit7
-`is_generated` with bit3; any other bit is `XX001`. Enum entries are loaded with the composite types,
+`is_generated` with bit3 (the text followed by the v84 `generated_flags`); any other bit is `XX001`. Enum entries are loaded with the composite types,
 before any table or composite field resolves a name.
 
 ### Domain entry (group `9`, v58)
@@ -1819,8 +1837,9 @@ body:
 | `check_count` | u16 |
 | per check (×`check_count`), in ascending byte order of the name: | |
 | &nbsp;&nbsp;`check_name_len`, `check_name` | u16 + UTF-8 |
-| &nbsp;&nbsp;`check_flags` | u8 — bit0 `not_valid`; bits 1–7 reserved, written 0 |
+| &nbsp;&nbsp;`check_flags` | u8 — bit0 `not_valid`; bit1 `has_host_deps` (**new in v84**); bits 2–7 reserved, written 0 |
 | &nbsp;&nbsp;`check_expr_len`, `check_expr` | u16 + UTF-8 — the expression text (*Check-expression text*; the checked value renders `value`) |
+| &nbsp;&nbsp;`check_host_deps` | only when `check_flags` bit1 (**v84**): the v31 dependency list of the host functions the check calls ([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7a) |
 
 The domain's **erased base** is the innermost non-domain type reached through code-`22` bases, with
 its typmod. A reader rejects as `XX001`: a domain whose name is also a composite or enum type's; a
@@ -1837,7 +1856,8 @@ domain's name (`u16 name_len` + UTF-8) where a composite stores code `14` and it
 typmod — the domain's base carries it. A **domain column**'s `flags` byte: bit1 `not_null`, bit3
 `default_is_expr` with its expression text after the name (a default on a domain column is always an
 expression default), bit6 `has_collation` with the column's effective collation name after the
-default text, bit7 `is_generated` with bit3; any other bit is `XX001`, and bit6 on a column whose
+default text, bit7 `is_generated` with bit3 (the text followed by the v84 `generated_flags` byte and
+optional dependency list, before the collation name); any other bit is `XX001`, and bit6 on a column whose
 erased base is not `text` or `text[]` is `XX001`. Domain entries are loaded with the composite and enum types,
 before any composite field or table resolves a name: the reader first resolves every domain's erased
 base, then the composite types, then the tables.
@@ -3341,6 +3361,7 @@ the interior-node format and the split contract.
 | `exclude_followon_table.jed` | **Exclusion follow-ons** (v45) — an `EXCLUDE USING btree (a WITH =, c WITH =)` whose backing index `t_a_c_excl` is an ordered, non-unique two-column index (every row has an entry, NULL slots included) beside a partial `EXCLUDE USING gist (span WITH &&) WHERE (b > 0)` whose GiST index `t_span_excl` carries `has_predicate` + the text `b > 0` and holds only the rows the predicate admits ([../design/gist.md §7.1/§7.2](../design/gist.md)) |
 | `view_table.jed` | **views** (v38) — a table `t(a, b)` with two rows and three views: `v` = `SELECT * FROM t WHERE a > 0` (its stored text shows the frozen `"t" . "a" , "t" . "b"` expansion; dependency on `t` columns `a`, `b`), `w (x) AS SELECT a FROM v` (a column-list rename, a view dependency with no column list), and `n AS SELECT count(*) AS c FROM t` (a table dependency with zero columns); entries emitted after the table entry in name order `n`, `v`, `w` ([../design/views.md](../design/views.md)) |
 | `check_table.jed` | **`CHECK` constraints** (v4) — the catalog check list: an auto-named single-column check, an explicitly-named multi-column check, and a check whose text exercises the token rendering (string + decimal literals, `<=`); stored in name order |
+| `hostfunc_generated_table.jed` | **host functions in stored generated columns and domain checks** (v84) — `g i64 GENERATED ALWAYS AS (geo_hash(a)) STORED` with `generated_flags` 1 + the dependency list (`geo_hash(i64) -> i64`, component `com.example/geo_hash`, semantic version 1), `h` (`a + 1`) with `generated_flags` 0, and a column of the domain `small`, whose check `small_check` (`geo_hash(VALUE) < 100`) carries `check_flags` bit1 + the list; one row |
 | `hostfunc_check_table.jed` | **host-function check dependencies** (v35) — `t_a_check` with `check_flags` 0 beside `t_a_check1`, which calls the host function `geo_hash(i64) -> i64` (component `com.example/geo_hash`, semantic version 1) and so carries flags 1 + the dependency list (empty table) |
 | `tall_tree.jed` | 18 rows with a distinct 54-byte text each: an **interior root over six leaves** (three rows a leaf) — interior child pointers, copy-up separators, and post-order page allocation |
 | `torn_meta_slot0.jed` | slot 0 checksum corrupted → loader falls back to slot 1 |

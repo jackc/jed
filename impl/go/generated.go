@@ -202,8 +202,10 @@ func rexprCallsHost(node *rExpr) bool {
 // admitGeneratedExpr admits column ci's generation expression against table
 // (generated-columns.md §2), in PostgreSQL's order: the structural pre-walk; name and type
 // resolution (42703, operator errors); a reference to a generated column (42P17); immutability
-// (42P17); then the host-function and timezone narrowings (0A000) and the assignment type (42804).
-// table holds every column of the statement's end shape, so a later column is in scope.
+// (42P17); a virtual column's user-defined function or type (0A000); a stored column's host
+// functions, recorded on ge (42P17 without a component identity); the timezone narrowing (0A000)
+// and the assignment type (42804). table holds every column of the statement's end shape, so a
+// later column is in scope.
 func (db *engine) admitGeneratedExpr(table *catTable, ci int) error {
 	col := &table.Columns[ci]
 	ge := col.Generated
@@ -253,9 +255,14 @@ func (db *engine) admitGeneratedExpr(table *catTable, ci int) error {
 				withDetail(virtualUDTDetail)
 		}
 	}
-	if rexprCallsHost(node) {
-		return newError(FeatureNotSupported, "a host function in a column generation expression is not supported yet")
+	// A stored column's host functions are recorded under the index rule (builtin-registration.md §7
+	// step 7a): immutable and with a component identity (each 42P17), one dependency per signature.
+	var deps []hostFuncDep
+	if err := collectHostDeps(node, db.session.env.hosts, true, "a column generation expression", &deps); err != nil {
+		return err
 	}
+	sortHostDeps(deps)
+	ge.HostDeps = deps
 	if !pt.timezoneDeps.empty() {
 		return newError(FeatureNotSupported, "a time zone dependency in a column generation expression is not supported yet")
 	}
@@ -288,22 +295,41 @@ func (db *engine) resolveGeneratedExprs(table *catTable, need []bool, ptypes *pa
 		if ge.Unparsed {
 			return nil, unparsableGeneratedError(table.Name, col.Name)
 		}
+		var node *rExpr
 		if col.Type.isScalar() {
 			sty := col.Type.ScalarTy()
-			node, _, err := resolve(s, ge.Expr, &sty, &aggCtx{collecting: false}, ptypes)
+			n, _, err := resolve(s, ge.Expr, &sty, &aggCtx{collecting: false}, ptypes)
 			if err != nil {
 				return nil, err
 			}
-			out[i] = node
-			continue
+			node = n
+		} else {
+			n, err := resolveContainerAssignTy(s, col.Type, col.Name, ge.Expr, &aggCtx{collecting: false}, ptypes)
+			if err != nil {
+				return nil, err
+			}
+			node = n
 		}
-		node, err := resolveContainerAssignTy(s, col.Type, col.Name, ge.Expr, &aggCtx{collecting: false}, ptypes)
-		if err != nil {
+		// Reopen soundness (builtin-registration.md §7 step 7a): every host call must match a
+		// dependency recorded with the column, else XX002 before the write mutates anything.
+		if err := verifyGeneratedHostDeps(table.Name, col.Name, node, db.session.env.hosts, ge.HostDeps); err != nil {
 			return nil, err
 		}
 		out[i] = node
 	}
 	return out, nil
+}
+
+// verifyGeneratedHostDeps is verifyCheckHostDeps for a stored generated column (builtin-registration.md
+// §7 step 7a): a host call whose registration no longer matches the column's recorded dependencies is
+// XX002. Only a write computing the column resolves its expression, so reads never reach it.
+func verifyGeneratedHostDeps(table, column string, node *rExpr, reg *hostRegistry, deps []hostFuncDep) error {
+	if call := staleHostCall(node, reg, deps); call != "" {
+		return newError(CollationVersionMismatch, "generated column "+column+" of table "+table+
+			" depends on host function "+call+" whose registered component/version no longer matches the file;"+
+			" the column must be recomputed")
+	}
+	return nil
 }
 
 // computeGenerated computes each stored generated column's resolved expression (generated[i], read
@@ -808,23 +834,45 @@ func (db *engine) checkGeneratedRetype(table *catTable, ci int, target *catColum
 			target.Name, target.Type.CanonicalName(),
 		)).noHint()
 	}
+	var node *rExpr
 	if target.Type.isScalar() {
 		sty := target.Type.ScalarTy()
-		_, rt, err := resolve(s, ge.Expr, &sty, &aggCtx{}, pt)
+		n, rt, err := resolve(s, ge.Expr, &sty, &aggCtx{}, pt)
 		if err != nil {
 			return err
 		}
 		if !assignableTo(rt, sty) {
 			return mismatch()
 		}
+		node = n
+	} else {
+		n, err := resolveContainerAssignTy(s, target.Type, target.Name, ge.Expr, &aggCtx{}, pt)
+		if err != nil {
+			if ee, ok := err.(*EngineError); ok && ee.State == DatatypeMismatch {
+				return mismatch()
+			}
+			return err
+		}
+		node = n
+	}
+	if len(ge.HostDeps) == 0 && !rexprCallsHost(node) {
 		return nil
 	}
-	if _, err := resolveContainerAssignTy(s, target.Type, target.Name, ge.Expr, &aggCtx{}, pt); err != nil {
-		if ee, ok := err.(*EngineError); ok && ee.State == DatatypeMismatch {
-			return mismatch()
-		}
+	// The stored values keep the implementations that computed them, so the recorded ones must still
+	// be registered (XX002 otherwise); the new type may resolve another overload, so the list is then
+	// re-recorded from this resolution (builtin-registration.md §7 step 7a).
+	if f := staleHostDep(db.session.env.hosts, ge.HostDeps); f != "" {
+		return newError(CollationVersionMismatch, "generated column "+target.Name+" of table "+table.Name+
+			" depends on host function "+f+" whose registered component/version no longer matches the file; the column must be recomputed")
+	}
+	var deps []hostFuncDep
+	if err := collectHostDeps(node, db.session.env.hosts, true, "a column generation expression", &deps); err != nil {
 		return err
 	}
+	sortHostDeps(deps)
+	g := *ge
+	g.HostDeps = deps
+	target.Generated = &g
 	return nil
 }
 

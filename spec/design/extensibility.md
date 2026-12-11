@@ -1866,10 +1866,12 @@ and the extension's component is never written to the file. A host may use one s
 > **Status: landed (all three cores, `format_version` 35).** This closes the §14 step-4 deferral.
 > The Ruby gem cannot yet declare a `component_id`, so its host functions cannot back a `CHECK` (or
 > an index); that is a gem follow-on in [TODO.md](../../TODO.md). Generated columns are **out of
-> scope** here: a stored generated column ([generated-columns.md](generated-columns.md)) rejects a
-> host function with `0A000` for now, and admitting one would take the **index** rule (§8.1), not
-> this one. Its stored value is derived from the function the way an index key is, so a changed
-> implementation would leave stored values stale.
+> scope** here: a stored generated column ([generated-columns.md](generated-columns.md) §2.3) takes
+> the **index** rule (§8.1), not this one — its stored value is derived from the function the way an
+> index key is, so a changed implementation would leave stored values stale. A **domain check**
+> ([domain.md](domain.md) §1) takes this section's `CHECK` rule, its dependency list in the domain
+> entry, and a domain default the `DEFAULT` rule. Both are
+> [builtin-registration.md](builtin-registration.md) §7 step 7a (`format_version` 84).
 
 **The gap this closes.** This is not a missing feature: a host function in a `DEFAULT` or `CHECK` is
 **accepted today, unchecked**. The `DEFAULT`/`CHECK` expression is persisted as text and re-resolved

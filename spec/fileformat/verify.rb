@@ -28,7 +28,13 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 83 # v83: host types of every layout class — a type directory entry of a host type may name
+VERSION = 84 # v84: host functions in stored generated columns and domain checks — a generated column
+# (flags bit7), in every column layout, gains a u8 generated_flags after its expression text: bit0
+# has_host_deps, then the v31 dependency list (invalid on a virtual column); a domain check's
+# check_flags gains bit1 has_host_deps, the v31 list after its text (format.md;
+# ../design/builtin-registration.md §7 step 7a). A fixture writes a column's list as
+# `generated_host_deps:` and a domain check's as its fourth element.
+# v83: host types of every layout class — a type directory entry of a host type may name
 # class float32 (5), float64 (6), interval (8), decimal (9) or jsonb (10), its values the built-in type
 # of that class for every byte rule (decimal's variable-width codec, never a fixed slot); flags bit 6 is
 # invalid on any class but varbytes and bytes(n); no other byte changes (format.md *Type directory
@@ -2762,6 +2768,26 @@ HOSTFUNC_CHECK_TABLE = {
   rows: []
 }.freeze
 
+# Host functions in a stored generated column and a domain check (v84 — ../design/builtin-registration.md
+# §7 step 7a): pins the generated_flags byte with bit0 has_host_deps and the v31 dependency list after
+# the generation text (column g), the byte clear on a generated column without a host call (h), and a
+# domain check's check_flags bit1 with its list after the text. geo_hash is i64 -> i64 (a * 10),
+# component "com.example/geo_hash" at semantic version 1. The cores build this with that function via
+#   CREATE DOMAIN small AS i64 CONSTRAINT small_check CHECK (geo_hash(VALUE) < 100)
+#   CREATE TABLE t (id i64 PRIMARY KEY, a i64, g i64 GENERATED ALWAYS AS (geo_hash(a)) STORED,
+#                   h i64 GENERATED ALWAYS AS (a + 1) STORED, b small)
+#   INSERT INTO t (id, a, b) VALUES (1, 3, 4)
+GEO_HASH_DEP = { name: "geo_hash", arg_types: ["i64"], result: "i64",
+                 component_id: "com.example/geo_hash", semantic_version: 1 }.freeze
+HOSTFUNC_GENERATED_TABLE = {
+  types: [dtype("small", "i64", checks: [["small_check", "geo_hash ( value ) < 100", false, [GEO_HASH_DEP]]])],
+  tables: [{ name: "t",
+             columns: [col("id", "i64", pk: true), col("a", "i64"),
+                       col("g", "i64", generated: "geo_hash ( a )").merge(generated_host_deps: [GEO_HASH_DEP]),
+                       col("h", "i64", generated: "a + 1"), col("b", "small")],
+             rows: [[1, 3, 30, 4, 4]] }]
+}.freeze
+
 HOSTFUNC_INDEX_TABLE = {
   name: "t",
   columns: [col("id", "i64", pk: true), col("a", "i64")],
@@ -3837,6 +3863,8 @@ FIXTURES = ([
   { file: "timezone_index_table.jed", page_size: 256, tables: [TIMEZONE_INDEX_TABLE] },
   { file: "hostfunc_index_table.jed", page_size: 256, tables: [HOSTFUNC_INDEX_TABLE] },
   { file: "hostfunc_check_table.jed", page_size: 256, tables: [HOSTFUNC_CHECK_TABLE] },
+  { file: "hostfunc_generated_table.jed", page_size: 256, types: HOSTFUNC_GENERATED_TABLE[:types],
+    tables: HOSTFUNC_GENERATED_TABLE[:tables] },
   { file: "gin_array_table.jed", page_size: 256, tables: [GIN_ARRAY_TABLE] },
   { file: "gin_uuid_table.jed", page_size: 256, tables: [GIN_UUID_TABLE] },
   { file: "gin_float_table.jed", page_size: 256, tables: [GIN_FLOAT_TABLE] },
@@ -4536,6 +4564,7 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
       out << u16(c[:type].bytesize) << c[:type].b
       text = c[:default_expr] || c[:generated]
       out << u16(text.bytesize) << text.b if text
+      out << generated_flags_bytes(c)
       next
     end
     # An array column (v10): type_code 15, flags, then the element-type descriptor
@@ -4553,6 +4582,7 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
       out << [aflags].pack("C")
       push_array_element_type(out, elem, c)
       out << u16(c[:generated].bytesize) << c[:generated].b if c[:generated]
+      out << generated_flags_bytes(c)
       out << u16(c[:collation].bytesize) << c[:collation].b if c[:collation]
       next
     end
@@ -4568,6 +4598,7 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
       out << [rflags].pack("C")
       out << scalar_ref(relem) # the element's reference, no typmod (v74)
       out << u16(c[:generated].bytesize) << c[:generated].b if c[:generated]
+      out << generated_flags_bytes(c)
       next
     end
     # A scalar column (v74): code 26, flags, then the rest of its type reference — u16 directory
@@ -4610,6 +4641,7 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
     elsif c[:generated]
       out << u16(c[:generated].bytesize) << c[:generated].b
     end
+    out << generated_flags_bytes(c)
     # The effective collation name (v17, flags bit6) — last in the per-column entry (collation.md §5).
     out << u16(c[:collation].bytesize) << c[:collation].b if c[:collation]
   end
@@ -7877,6 +7909,7 @@ def domain_column_bytes(c)
     text = c[:default_expr] || c[:generated]
     out << u16(text.bytesize) << text.b if text
   end
+  out << generated_flags_bytes(c)
   out << u16(c[:collation].bytesize) << c[:collation].b if c[:collation]
   out
 end
@@ -7912,10 +7945,37 @@ def domain_entry_body(d)
   out << u16(d[:default].bytesize) << d[:default].b if d[:default]
   out << u16(d[:collation].bytesize) << d[:collation].b if d[:collation]
   out << u16(d[:checks].size)
-  d[:checks].each do |cname, text, not_valid|
-    out << u16(cname.bytesize) << cname.b << [not_valid ? 1 : 0].pack("C") << u16(text.bytesize) << text.b
+  d[:checks].each do |cname, text, not_valid, deps|
+    # check_flags: bit0 not_valid, bit1 has_host_deps (v84), the list after the text.
+    deps ||= []
+    out << u16(cname.bytesize) << cname.b << [(not_valid ? 1 : 0) | (deps.empty? ? 0 : 2)].pack("C")
+    out << u16(text.bytesize) << text.b
+    write_host_deps(out, deps) unless deps.empty?
   end
   out
+end
+
+# A generated column's generated_flags byte (v84, ../design/builtin-registration.md §7 step 7a), after
+# its expression text: bit0 has_host_deps, then the v31 list. Nothing for a column that is not
+# generated.
+def generated_flags_bytes(c)
+  return "".b unless c[:generated]
+
+  deps = c[:generated_host_deps] || []
+  out = [deps.empty? ? 0 : 1].pack("C")
+  write_host_deps(out, deps) unless deps.empty?
+  out
+end
+
+# Read a generated_flags byte: a reserved bit, or bit0 on a virtual column, is corrupt.
+def read_generated_flags(buf, pos, virtual)
+  gb, pos = take(buf, pos, 1)
+  g = gb.getbyte(0)
+  raise "reserved generated_flags bit set" if (g & ~1 & 0xff) != 0
+  return [[], pos] if g.zero?
+  raise "a virtual generated column with host-function dependencies" if virtual
+
+  read_host_deps(buf, pos)
 end
 
 # Decode a domain entry (inverse of domain_entry_body), validating the flags, the check order, and
@@ -7964,13 +8024,15 @@ def decode_domain_entry(name, buf, pos)
   nb.unpack1("n").times do
     cname, pos = str.call(pos)
     cf, pos = take(buf, pos, 1)
-    raise "reserved domain check flag set" if (cf.getbyte(0) & ~1) != 0
+    raise "reserved domain check flag set" if (cf.getbyte(0) & ~3 & 0xff) != 0
 
     text, pos = str.call(pos)
+    cdeps = []
+    cdeps, pos = read_host_deps(buf, pos) if (cf.getbyte(0) & 2) != 0
     raise "domain check names are not strictly ascending" if checks.any? && checks.last[0].b >= cname.b
     raise "a domain check has the NOT NULL constraint's name" if cname == not_null
 
-    checks << [cname, text, cf.getbyte(0) == 1]
+    checks << [cname, text, (cf.getbyte(0) & 1) == 1] + (cdeps.empty? ? [] : [cdeps])
   end
   [dtype(name.dup.force_encoding("UTF-8"), base, not_null: not_null, default: default,
          collation: collation, checks: checks, precision: precision, scale: scale,
@@ -8048,13 +8110,16 @@ def decode_table_entry(buf, pos, state: true)
       dname, pos = take_str(buf, pos)
       text = nil
       text, pos = take_str(buf, pos) if (f & 0b1000) != 0
+      gen = (f & 0b1000_0000) != 0 ? text : nil
+      gdeps = []
+      gdeps, pos = read_generated_flags(buf, pos, false) if gen
       dcoll = nil
       dcoll, pos = take_str(buf, pos) if (f & 0b100_0000) != 0
-      gen = (f & 0b1000_0000) != 0 ? text : nil
       columns << { name: cname, type: dname, pk: false, not_null: (f & 0b10) != 0,
                    precision: nil, scale: nil, varchar_len: nil, default: :none,
                    default_expr: gen ? nil : text, identity: nil, collation: dcoll, temporal: nil,
                    domain: dname }.merge(gen ? { generated: gen } : {})
+                 .merge(gdeps.empty? ? {} : { generated_host_deps: gdeps })
       next
     end
     # A composite column (v9, type_code 14): flags, then the type NAME in the typmod slot
@@ -8077,9 +8142,12 @@ def decode_table_entry(buf, pos, state: true)
       end
       cgenerated = nil
       cgenerated, cdefault_expr = cdefault_expr, nil if (cf & 0b1000_0000) != 0
+      cdeps = []
+      cdeps, pos = read_generated_flags(buf, pos, false) if cgenerated
       columns << { name: cname, type: tname, pk: false, not_null: (cf & 0b10) != 0,
                    precision: nil, scale: nil, varchar_len: nil, default: :none,
                    default_expr: cdefault_expr, identity: nil, collation: nil, temporal: nil }.merge(cgenerated ? { generated: cgenerated } : {})
+                 .merge(cdeps.empty? ? {} : { generated_host_deps: cdeps })
       next
     end
     # An array column (v10, type_code 15): flags, then the element-type descriptor
@@ -8103,6 +8171,8 @@ def decode_table_entry(buf, pos, state: true)
       end
       agenerated = nil
       agenerated, pos = take_str(buf, pos) if (af & 0b1000_0000) != 0
+      adeps = []
+      adeps, pos = read_generated_flags(buf, pos, (af & 0b1) != 0) if agenerated
       # bit6 has_collation (v36): a text[] column's collation name follows the element descriptor.
       collation = nil
       if (af & 0b100_0000) != 0
@@ -8117,6 +8187,7 @@ def decode_table_entry(buf, pos, state: true)
                    default: :none, default_expr: nil, identity: nil, collation: collation,
                    temporal: etm[:temporal] }
                  .merge(agenerated ? { generated: agenerated } : {})
+                 .merge(adeps.empty? ? {} : { generated_host_deps: adeps })
                  .merge((af & 0b1) != 0 ? { virtual: true } : {})
                  .merge(elem_domain ? { domain: "#{elem_type}[]" } : {})
       next
@@ -8136,10 +8207,13 @@ def decode_table_entry(buf, pos, state: true)
       rname, pos = read_range_elem(buf, pos)
       rgenerated = nil
       rgenerated, pos = take_str(buf, pos) if (rf & 0b1000_0000) != 0
+      rdeps = []
+      rdeps, pos = read_generated_flags(buf, pos, (rf & 0b1) != 0) if rgenerated
       columns << { name: cname, type: rname, pk: false, not_null: (rf & 0b10) != 0,
                    precision: nil, scale: nil, varchar_len: nil, default: :none,
                    default_expr: nil, identity: nil, collation: nil, temporal: nil }
                  .merge(rgenerated ? { generated: rgenerated } : {})
+                 .merge(rdeps.empty? ? {} : { generated_host_deps: rdeps })
                  .merge((rf & 0b1) != 0 ? { virtual: true } : {})
       next
     end
@@ -8176,6 +8250,8 @@ def decode_table_entry(buf, pos, state: true)
       de, pos = take(buf, pos, el.unpack1("n"))
       default_expr = de.force_encoding("UTF-8")
     end
+    sdeps = []
+    sdeps, pos = read_generated_flags(buf, pos, (f & 0b1) != 0) if (f & 0b1000_0000) != 0
     # The effective collation name (v17, flags bit6) — last in the per-column entry (collation.md §5).
     collation = nil
     if (f & 0b100_0000) != 0
@@ -8189,6 +8265,7 @@ def decode_table_entry(buf, pos, state: true)
                  precision: precision, scale: scale, varchar_len: varchar_len, default: default,
                  default_expr: default_expr, identity: identity, collation: collation,
                  temporal: tm }.merge(generated ? { generated: generated } : {})
+                 .merge(sdeps.empty? ? {} : { generated_host_deps: sdeps })
                  .merge((f & 0b1) != 0 ? { virtual: true } : {})
   end
   # The primary key (v5): member ordinals in KEY order; pk membership marks the columns.
@@ -9579,6 +9656,7 @@ def expected_tables(fx)
           default: c[:default], default_expr: c[:default_expr], identity: c[:identity],
           collation: c[:collation], temporal: c[:temporal] }
           .merge(c[:generated] ? { generated: c[:generated] } : {})
+          .merge((c[:generated_host_deps] || []).empty? ? {} : { generated_host_deps: c[:generated_host_deps] })
           .merge(c[:virtual] ? { virtual: true } : {})
           .merge(c[:domain] ? { domain: c[:domain] } : {})
           .merge(c[:host] ? { host: c[:host] } : {})

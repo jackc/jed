@@ -244,6 +244,23 @@ func hostfuncCheckTableDB(t *testing.T) *Session {
 	return s
 }
 
+// hostfuncGeneratedTableDB pins v84 (builtin-registration.md §7 step 7a): a stored generated column
+// calling the host function geo_hash records its dependency after the generation text (g), one without
+// a host call writes the byte clear (h), and a domain check calling it records its list (small).
+func hostfuncGeneratedTableDB(t *testing.T) *Session {
+	env := envWith(t, geoHash("com.example/geo_hash", 1))
+	db, err := CreateMemory(MemoryOptions{PageSize: goldenPageSize, Environment: env})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	s := mustSession(db, SessionOptions{})
+	run(t, s, "CREATE DOMAIN small AS i64 CONSTRAINT small_check CHECK (geo_hash(VALUE) < 100)")
+	run(t, s, "CREATE TABLE t (id i64 PRIMARY KEY, a i64, g i64 GENERATED ALWAYS AS (geo_hash(a)) STORED, "+
+		"h i64 GENERATED ALWAYS AS (a + 1) STORED, b small)")
+	run(t, s, "INSERT INTO t (id, a, b) VALUES (1, 3, 4)")
+	return s
+}
+
 // uniqueTableDB has UNIQUE indexes (v6 — the per-index flags byte, indexes.md §8):
 // t_v_key (a UNIQUE constraint's auto-name) over a nullable column holding two NULLs
 // (NULLS DISTINCT — both stored), the named two-column constraint wv, a CREATE UNIQUE
@@ -1545,6 +1562,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"timezone_index_table.jed", timezoneIndexTableDB},
 		{"hostfunc_index_table.jed", hostfuncIndexTableDB},
 		{"hostfunc_check_table.jed", hostfuncCheckTableDB},
+		{"hostfunc_generated_table.jed", hostfuncGeneratedTableDB},
 		{"gin_array_table.jed", ginArrayTableDB},
 		{"gin_uuid_table.jed", ginUuidTableDB},
 		{"gin_float_table.jed", ginFloatTableDB},

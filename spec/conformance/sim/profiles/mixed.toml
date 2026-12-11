@@ -27,6 +27,7 @@ jsonpath = 0                     # 1: `jsonpath` / `jsonpath[]` columns (canonic
 bool = 0                         # >0: `boolean` / `flag` columns (one bit per value, format v72), also via ADD COLUMN and indexed; the permille chance a new table is all bools
 gin = 0                          # 1: `i32[]` columns holding `{}` / NULL / element arrays, GIN-indexed (the empty item), also via ADD COLUMN
 generated = 0                    # 1: stored and virtual generated columns over id (`i64` / `text`), created and added by ADD COLUMN, never written
+host_persisted = 0               # 1: stored generated columns over the layouts extension's `i64_plus` / `shout` and an `hpos` domain checked through `i64_plus`, in main (format v84), also via ADD COLUMN; Go only until Rust and TS port step 7a — enable in ddl-churn then
 
 # Relative weights of generator actions (scripts/sim_gen.rb). An action that is impossible in the
 # current state (e.g. a statement with no write session open) is skipped for that draw.

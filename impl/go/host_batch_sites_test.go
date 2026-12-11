@@ -466,8 +466,9 @@ func TestHostAssignmentCastIntoBuiltinTarget(t *testing.T) {
 	} {
 		wantErr(t, s, stmt, "42804")
 	}
-	// A generation expression may not call a host function, the cast's included.
-	wantErr(t, s, "CREATE TABLE g (id i32 PRIMARY KEY, m money2, n numeric GENERATED ALWAYS AS (m) STORED)", "0A000")
+	// A stored generation expression's host functions, the cast's included, declare a component
+	// identity (builtin-registration.md §7 step 7a); m2_num does not (42P17).
+	wantErr(t, s, "CREATE TABLE g (id i32 PRIMARY KEY, m money2, n numeric GENERATED ALWAYS AS (m) STORED)", "42P17")
 }
 
 // textRows renders a query's rows with NULL spelled out.
