@@ -152,7 +152,8 @@ eval *logic* they dispatch to stays hand-written (§2).
   call form (check 28: an operator row's tuples are every pair of its families' member types —
   PostgreSQL's per-pair operators, builtin-registration.md §8 item 14 — a polymorphic row's its
   families, an aggregate row's `numeric` pseudo-family its integer, decimal and float members, a
-  window row's forms its `args` shape's); each
+  window row's forms its `args` shape's), and every set-returning row no `FROM` hook types by
+  exactly one set kernel (`set_returning = true`) per argument-type tuple; each
   generated kernel row carries its `builtin` entries, its `host` offer, for a window kernel its
   `window` and `frame_sensitive` flags and for an aggregate kernel its `aggregate` flag and
   ordered-set fields (`direct_args`, `hypothetical`, `variadic`), from which a core attaches a catalog row's kernels
@@ -182,7 +183,10 @@ eval *logic* they dispatch to stays hand-written (§2).
   VARIADIC row (`variadic = true`) its VARIADIC last parameter (`WithVariadic`), so a spread or the
   keyword's array reaches it, and a row with `arg_defaults` its defaults (`WithDefaults(reservedDefault(type, literal))`,
   each literal read by its parameter's type); a `"text[]"` family in a function row's `arg_families` is a fixed
-  container slot ([builtin-registration.md §7](builtin-registration.md) step 6c item 4). The same files carry the
+  container slot ([builtin-registration.md §7](builtin-registration.md) step 6c item 4). Go's files also
+  carry its set-returning registrations (`registerReservedSetFunctions`): one per `[[set_returning]]`
+  row no `FROM` hook types and set kernel naming it, a `TABLE(...)` kernel's `columns` its OUT
+  parameters, with the row's names, defaults and volatility (step 6c item 4, Go first). The same files carry the
   **type codecs** (`[[codec]]`, `ENGINE_CODEC_ROWS` / `engineCodecRows`;
   [builtin-registration.md §3.6](builtin-registration.md) item 1): each codec's name, its type, that
   type's class and `bytes(n)` width (derived from `scalars.toml`), its typmod packing, session input

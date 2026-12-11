@@ -35,8 +35,9 @@
 > the catalog aggregate path deleted), the operator matcher's memo and host operators ranked with
 > the reserved ones by D1 are built (2026-12-10, all cores); §8 item 19 (integer and `decimal` → float implicit, as
 > PostgreSQL; interval scaling as PostgreSQL's single `interval * float8`) is built (2026-12-10,
-> all cores); item 4 (the class A hooks retire) is being built Go first (2026-12-10; §7 step 6c item 4
-> lists the hooks retired in Go and those kept).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> all cores); item 4 (the class A hooks retire) is built in Go, the `FROM` hooks through
+> set-returning registrations included (2026-12-10; §7 step 6c item 4 lists the hooks retired in Go
+> and those kept), its later retirements to be ported to Rust and TypeScript.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -2216,7 +2217,51 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           and +13% in Rust, almost all in calls whose string literals fail the coercion pass and
           then take the literal retry (`jsonb_set(j, '{a}', '1')`, about 0.5–0.7 µs a call);
           accepted, TODO.md's follow-up names it.
-        - **Not yet reached (Go):** the `FROM` hooks.
+        - **Set-returning registrations** (Go): a kernel may return a set (`set_returning = true`,
+          PostgreSQL's `proretset`), of its `result` or, returning `TABLE(...)`, of its `columns`
+          (the OUT parameters, in place of `result`). `gen_kernels.rb` generates one reserved
+          set registration per `[[set_returning]]` row no `FROM` hook types × its set kernels
+          (`registerReservedSetFunctions`: `newEngineKernelSetFunction` /
+          `newEngineKernelTableFunction`, unexported, since no set kernel is offered), with the
+          row's `arg_names`, `arg_defaults` and `volatility`. They live apart from the scalar
+          registrations (`reservedTier.sets`), so an expression never resolves a set name.
+          `resolveSRF` resolves such a call through the matcher (`resolveSetCall`: the reserved
+          and host set forms, exact, then the coercion pass, then the bare-literal retry, as
+          `matchScalarCall`), and the kernel's set binder (`setKernelBinders`) builds the engine's
+          own row source (`srfPlan` of the built-in producer kind), so a call's execution, cost,
+          EXPLAIN and estimate are the hook's. `jsonb_path_query` and `jsonb_path_query_tz` are
+          one 4-argument row each with PostgreSQL's names and defaults (`vars => '{}'`,
+          `silent => false`; `_tz` stable) in place of the 2-argument row (Rust, TypeScript). A
+          host set function whose parameters include no collatable type returns its type's
+          default collation, as PostgreSQL's does, in place of none (`jsonb_array_elements_text`'s
+          column). verify.rb: a `[[set_returning]]` row's optional fields, each set kernel against
+          the row it names (errors, volatility, strict, cost `generated_row`, result or last
+          column), and (27, 28) every set row of a core's view has a `FROM` hook or exactly one
+          set kernel at each of its families' member type tuples.
+        - **`resolve_regexp_set`, `resolve_json_each`, `resolve_json_elements` and
+          `resolve_jsonpath_set` retired (Go).** Their sixteen names register through sixteen set
+          kernels (`regexp_matches[_flags]`, `regexp_split_to_table[_flags]`, the json and jsonb
+          `array_elements[_text]`, `object_keys` and `each[_text]`, `jsonb_path_query[_tz]`). The
+          `FROM` cross-check (`TestHookSetCrossCheck`, run with `JED_HOOK_CROSSCHECK`: each name's
+          calls at zero to five arguments, every row tuple varied by position, named and mixed
+          notation, `name(*)`, without an alias, with one and with a column-definition list,
+          comparing relation, row source, parameter types, flags and error, then each constant
+          call's rows, column types, cost and EXPLAIN) resolves 159,018 calls (177,090 with host
+          types) and differs only toward PostgreSQL, no corpus record moving: a column-definition
+          list on a function not returning `record` is checked once the call resolves, with
+          PostgreSQL's message (`a column definition list is only allowed for functions returning
+          "record"`), so an argument's error comes first (52,992 calls; oracle:
+          `jsonb_array_elements(1) AS a(x text)` is `42883`, `jsonb_array_elements('abc') AS a(x
+          text)` `22P02`); a non-text argument of the regexp pair is `42883` where the hook gave
+          `42804` (10,032; oracle: `regexp_matches(smallint, smallint)` does not exist); and an
+          argument no slot takes is `42883` before a literal elsewhere is read (4,988, `ARRAY['a']`
+          a `text[]` among them; oracle: `jsonb_path_query(unknown, smallint)`,
+          `json_each(text[])` do not exist). The coercion cost a coercion pass records differs
+          for a `char(n)` or host argument (no operator reads it in `FROM`). **The other `FROM`
+          hooks are class B** (`resolve_generate_series`, `resolve_unnest`,
+          `resolve_json_to_record`, `resolve_json_populate`; §7 step 6b) and stay.
+        - The set-returning registrations and the four retired `FROM` hooks are Go-only until
+          ported.
      5. **Non-role `scalarType` members retire** (§3.6 item 5), one type at a time once no row
         names it as a token: `uuid` and `bytea` first (their `bytes(n)` and `varbytes` carrier jobs
         move to the class), then `json`, `jsonb`, `jsonpath`, `date`, `time`, `timestamp`,
