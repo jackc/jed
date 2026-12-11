@@ -579,6 +579,9 @@ type inputZone struct {
 	// meter is the statement's cost meter a store charges a host typmod_apply call to (host-types.md
 	// §2.5); nil where the store is not metered (a DDL default's plan-time check).
 	meter *costMeter
+	// db is the handle whose session a host type's session-reading input reads the transaction clock
+	// of (HostContext.TransactionTime); nil where no session is in scope.
+	db *engine
 }
 
 // parseTimestamptz is the package parseTimestamptz in this zone, recording a zone consult for an

@@ -256,6 +256,19 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 // (spec/design/composite.md §4): a scalar dispatches to storeValue; a composite to storeComposite.
 func coerceForStore(v Value, ty colType, tm typmod, notNull bool, colName string, iz *inputZone) (Value, error) {
 	if ty.Elem != nil {
+		if e := ty.Elem.Host; v.kind == ValText && e != nil && e.hasTypmodInput() {
+			// An array literal of a host element with a typmod input (materializeInsertValue): each
+			// element read under the declared typmod, in place of its input and typmod_apply
+			// (host-types.md §2.5); with no typmod declared, read and stored as any array literal.
+			if tm.Host == nil {
+				a, err := coerceStringToArray(v.str(), *ty.Elem, iz)
+				if err != nil {
+					return Value{}, err
+				}
+				return storeArray(a, *ty.Elem, tm, notNull, colName, iz)
+			}
+			return coerceStringToArrayUnder(v.str(), *ty.Elem, tm.Host, iz)
+		}
 		return storeArray(v, *ty.Elem, tm, notNull, colName, iz)
 	}
 	if ty.RangeElem != nil {
@@ -272,6 +285,14 @@ func coerceForStore(v Value, ty colType, tm typmod, notNull bool, colName string
 			// A string read under the declared typmod (an interval under its qualifier,
 			// interval.md §6.1), not read and then cut.
 			return ty.Host.typmodInput(v.str(), tm)
+		}
+		if v.kind == ValText && tm.Host != nil && ty.Host.hasTypmodInput() {
+			// A host type's typmod input reads the string under the declared typmod, in place of its
+			// input and the store's typmod_apply (host-types.md §2.5), charged as that call.
+			if iz != nil && iz.meter != nil {
+				iz.meter.Charge(costs.OperatorEval)
+			}
+			return ty.Host.readTypmodInput(v.str(), *tm.Host, iz)
 		}
 		v, err := storeHost(v, ty.Host, notNull, colName, iz)
 		if err == nil && ty.Host.inlineTypmod != nil && v.kind != ValNull {
@@ -323,7 +344,8 @@ func storeHost(v Value, e *hostTypeEntry, notNull bool, colName string, iz *inpu
 		}
 		return bindHost(v, e)
 	case ValText:
-		return parseHost(e, v.str())
+		// A STABLE input reads the store's session (host-types.md §5.1).
+		return parseHostIn(e, v.str(), iz)
 	default:
 		return Value{}, typeError("cannot store " + storedValueNoun(v) + " value in " + e.name + " column " + colName)
 	}
@@ -760,7 +782,11 @@ func materializeInsertValue(iv insertValue, ty colType, bound []Value, iz *input
 			return Value{}, newError(SyntaxError, "DEFAULT is not allowed inside ARRAY[...]")
 		case iv.Lit.Kind == literalText:
 			// A bare string literal adapts to the array context via array_in (the same
-			// string-adapts-to-context rule bytea/uuid use — spec/design/array.md §7).
+			// string-adapts-to-context rule bytea/uuid use — spec/design/array.md §7). A host element
+			// with a typmod input is read under the column's typmod, by coerceForStore, which has it.
+			if e := ty.Elem.Host; e != nil && e.hasTypmodInput() {
+				return TextValue(iv.Lit.Str), nil
+			}
 			return coerceStringToArray(iv.Lit.Str, *ty.Elem, iz)
 		case iv.Lit.Kind == literalNull:
 			return NullValue(), nil
@@ -887,13 +913,26 @@ func materializeInsertValue(iv insertValue, ty colType, bound []Value, iz *input
 // array_in (spec/design/array.md §7): each token is coerced to the element type (an unquoted NULL
 // token → NULL element). A malformed literal is 22P02.
 func coerceStringToArray(s string, elem colType, iz *inputZone) (Value, error) {
+	return coerceStringToArrayUnder(s, elem, nil, iz)
+}
+
+// coerceStringToArrayUnder is coerceStringToArray with a host element read under the host typmod tm
+// (nil: none) by its type's typmod input, when it has one (host-types.md §2.5), in place of its input
+// and typmod_apply.
+func coerceStringToArrayUnder(s string, elem colType, tm *int32, iz *inputZone) (Value, error) {
 	var vals []Value
 	parsed, err := parseArrayLiteral(s, func(tok *string) error {
 		if tok == nil {
 			vals = append(vals, NullValue())
 			return nil
 		}
-		ev, err := coerceArrayElementText(*tok, elem, iz)
+		var ev Value
+		var err error
+		if tm != nil && elem.Host != nil && elem.Host.hasTypmodInput() {
+			ev, err = elem.Host.readTypmodInput(*tok, *tm, iz)
+		} else {
+			ev, err = coerceArrayElementText(*tok, elem, iz)
+		}
 		if err != nil {
 			return err
 		}

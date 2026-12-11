@@ -602,9 +602,15 @@ method (*HostType) Preferred() *HostType
 method (*HostType) Value([]byte) Value
 method (*HostType) WithCategory(byte) *HostType
 method (*HostType) WithClassRule(HostClassRule) *HostType
+method (*HostType) WithIntSessionInput(HostIntSessionInput) *HostType
+method (*HostType) WithIntSessionTypmodInput(HostIntSessionTypmodInput) *HostType
 method (*HostType) WithIntTypmod(HostTypmodIn, HostTypmodOut, HostIntTypmodApply) *HostType
+method (*HostType) WithIntTypmodInput(HostIntTypmodInput) *HostType
 method (*HostType) WithKey(HostTypeKey) *HostType
+method (*HostType) WithSessionInput(HostSessionInput) *HostType
+method (*HostType) WithSessionTypmodInput(HostSessionTypmodInput) *HostType
 method (*HostType) WithTypmod(HostTypmodIn, HostTypmodOut, HostTypmodApply) *HostType
+method (*HostType) WithTypmodInput(HostTypmodInput) *HostType
 method (*HostType) WithVersion(uint32) *HostType
 method (*HostWindow) ArgCurrent(int) (Value, error)
 method (*HostWindow) ArgInFrame(int, int64, WindowSeek) (Value, bool, error)
@@ -805,7 +811,10 @@ type HostGistOperator struct
 type HostIntClass uint8
 type HostIntInput func(string) (int64, error)
 type HostIntOutput func(int64) string
+type HostIntSessionInput func(*HostContext, string) (int64, error)
+type HostIntSessionTypmodInput func(*HostContext, string, int32) (int64, error)
 type HostIntTypmodApply func(int64, int32, bool) (int64, error)
+type HostIntTypmodInput func(string, int32) (int64, error)
 type HostKernel func(*HostContext, []Value) (Value, error)
 type HostLaneKernel func(*HostContext, []Lane, *LaneOut) error
 type HostOperator struct
@@ -813,6 +822,8 @@ type HostOrderedSetFinal func(*HostContext, Value, []Value) (Value, error)
 type HostPrepare func(*HostContext) (any, error)
 type HostRows interface
 type HostRowsFunc func(*HostContext) ([]Value, bool, error)
+type HostSessionInput func(*HostContext, string) ([]byte, error)
+type HostSessionTypmodInput func(*HostContext, string, int32) ([]byte, error)
 type HostSetKernel func(*HostContext, []Value) (HostRows, error)
 type HostType struct
 type HostTypeInput func(string) ([]byte, error)
@@ -820,6 +831,7 @@ type HostTypeKey func([]byte) []byte
 type HostTypeOutput func([]byte) string
 type HostTypmodApply func([]byte, int32, bool) ([]byte, error)
 type HostTypmodIn func([]int64) (int32, error)
+type HostTypmodInput func(string, int32) ([]byte, error)
 type HostTypmodOut func(int32) string
 type HostWindow struct
 type HostWindowKernel func(*HostContext, *HostWindow) (Value, error)

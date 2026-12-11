@@ -3999,8 +3999,13 @@ func (db *engine) hostConstDefault(ty dataType, tm typmod, name string, def *def
 		// fold-footgun divergence (date.md §6). 'epoch' and every ordinary string stay constants.
 		return nil, false, nil
 	}
-	// A built-in's own typmod (time(p)) applies as its scalar's did; a host use's is its reference's.
-	v, err := coerceForStore(literalToValue(*def.Expr.Literal), hostColType(ty.Host.entry), typmod{Temporal: tm.Temporal}, false, name, db.inputZone())
+	// A built-in's own typmod (time(p)) applies as its scalar's did; a host use's is its reference's,
+	// but a type with a typmod input reads the literal under it (host-types.md §2.5).
+	ctm := typmod{Temporal: tm.Temporal}
+	if ty.Host.entry.hasTypmodInput() {
+		ctm.Host = ty.Host.Typmod
+	}
+	v, err := coerceForStore(literalToValue(*def.Expr.Literal), hostColType(ty.Host.entry), ctm, false, name, db.inputZone())
 	if err != nil {
 		return nil, true, assignmentHint(err)
 	}

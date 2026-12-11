@@ -98,6 +98,9 @@ Optionally, a **GiST opclass** (§7).
 | An empty `component_id` | `22023` |
 | A type codec that does not exist (below) | `42883` |
 | A type codec not offered to a host type (below) | `0A000` |
+| A typmod input on a type with no typmod, or in the other lane's form (§2.5) | `22023` |
+| A session input on a `bool` class, or in the other lane's form; no input at all (§5.1) | `22023` |
+| A typmod or session input beside a codec, or a typmod beside a codec that brings one (below) | `22023` |
 
 **A named type codec instead of the two functions** (*built 2026-12-09, Go; Rust and TypeScript
 following*; [builtin-registration.md §3.6](builtin-registration.md) item 1). A host type may take
@@ -107,10 +110,19 @@ its input and output from one of jed's **type codecs**, the named engine kernels
 codec's (`date_io`: `int32`) and its values that class's host form (§2.1), so it is stored, keyed and
 ordered as the class is, with the codec's input, output and error texts; it is not the built-in type
 whose codec it names (no function, operator or cast but the I/O casts of §5.1). The catalog offers a
-codec to a host (`host = true`) only when a host may claim its class, it has no type modifier and no
-session input, and its output is defined for every value of the class: `int16_io`, `int32_io`,
-`int64_io`, `bool_io`, `date_io`, `bytea_io` and `uuid_io`. The layouts extension's `isodate`
-(`date_io`) and `rawbytes` (`bytea_io`) exercise it (§11.1; corpus `types/host_codec_jed.test`).
+codec to a host (`host = true`) only when a host may claim its class, its output is defined for
+every value of the class, and its type modifier and session input are expressible by a host's own
+fields (§2.5's typmod and typmod input, §5.1's session-reading input; builtin-registration.md §7
+step 6c item 6c): `int16_io`, `int32_io`, `int64_io`, `bool_io`, `date_io`, `bytea_io`, `uuid_io`,
+`timestamp_io` and `timestamptz_io` (*the last two built 2026-12-11, Go; Rust and TypeScript
+following*). A codec with a typmod brings it: the host type takes the codec's `typmod_in`,
+`typmod_out` and `typmod_apply` (`precision`: `(p)`, `0 … 6`, rounding), and registering a typmod
+of its own beside a codec that has one, or a typmod or session input beside any codec, is `22023`. A codec with a session input brings that too: a
+type naming `timestamptz_io` reads an offset-less text in the session zone (a STABLE input, §5.1)
+and renders in the session zone, as `timestamptz` does, so its cast to text is STABLE and its value
+renders in the zone at any depth (an array, a record, json). The layouts extension's `isodate`
+(`date_io`), `rawbytes` (`bytea_io`), `isots` (`timestamp_io`) and `isotstz` (`timestamptz_io`)
+exercise it (§11.1; corpus `types/host_codec_jed.test`, `types/host_codec_timestamp_jed.test`).
 
 Types are registered before the functions, casts and operators that name them; a host function's
 argument or result type may then be the host type's name. A host type name is case-folded like any
@@ -466,11 +478,23 @@ type's class: the other one, or a typmod on a preloaded type, is
 the class's own error (`22000` *must be built from bytes* / *from an integer*). Go and TS also
 reject a typmod missing one of its three functions; Rust's signatures make that impossible. All three must be pure (§10).
 
-*Decided, not built* ([builtin-registration.md §7](builtin-registration.md) step 6c item 6, sub-step
-6c, A-2): a type with a typmod may also register a **typmod-aware input**, PostgreSQL's
-`typinput(text, typioparam, typmod)`, which reads text under a declared typmod in place of the input
-followed by `typmod_apply` (Go `WithTypmodInput` / `WithIntTypmodInput`, Rust `with_typmod_input` /
-`with_int_typmod_input`, TS `typmod.input`); one registered on a type with no typmod is `22023`.
+*Built 2026-12-11, Go; Rust and TypeScript following* ([builtin-registration.md
+§7](builtin-registration.md) step 6c item 6, sub-step 6c, A-2): a type with a typmod may also
+register a **typmod-aware input**, PostgreSQL's `typinput(text, typioparam, typmod)`, which reads
+text under a declared typmod in place of the input followed by `typmod_apply` (Go `WithTypmodInput`
+/ `WithIntTypmodInput`, Rust `with_typmod_input` / `with_int_typmod_input`, TS `typmod.input`; the
+form must match the class's lane, as the apply's does). One registered on a type with no typmod is
+`22023` *host type NAME: a typmod input needs a type modifier*. It is read wherever text meets a
+declared typmod: a typed or cast literal `H(3) '…'`, a cast of runtime text to `H(3)` (one node,
+charged two `operator_eval` per row, the I/O cast and the typmod call it replaces), a text value or
+literal stored into an `H(3)` column, domain or array element (`INSERT`, `UPDATE`, `MERGE`, `ON
+CONFLICT`, a `DEFAULT` literal), and the record and array text readers under a typmod; without a
+typmod the plain input reads the text. A value that is not text (an `H` value, a parameter bound as
+`H`, a generated column's result) still takes `typmod_apply`. It is pure unless registered in its
+session-reading form (Go `WithSessionTypmodInput` / `WithIntSessionTypmodInput`), which makes the
+type's input STABLE (§5.1). The `json_to_record` family's column-definition lists do not take host
+types, so the JSON record readers do not reach it. Corpus: `types/host_typmod_input_jed.test`
+(the layouts extension's `ticks`, §11.1).
 
 **Where it applies**, as PostgreSQL applies a length coercion:
 
@@ -598,11 +622,21 @@ following*; through then a cast to `H` was `42804` and one from `H` `0A000`).
 
 *Decided 2026-12-11* ([builtin-registration.md §7](builtin-registration.md) step 6c item 6):
 **C3** — every missing cast is `42846`, as PostgreSQL, in both directions and for the built-in
-types alike (sub-step 6a, above). **C2** — the I/O casts' purity rule relaxes for a type that registers a
-**session-reading input** (sub-step 6c): its input reads the time zone, casing table or transaction
-clock through the kernel context, the type declares it `stable`, and text → `H` and a literal of `H`
-that consulted the session are then STABLE exactly as `timestamptz`'s are (no plan-cache folding,
-`42P17` in an index expression or predicate). The output stays pure. PostgreSQL also allows a stable
+types alike (sub-step 6a, above). **C2** (*built 2026-12-11, Go; Rust and TypeScript following*) —
+the I/O casts' purity rule relaxes for a type that registers a **session-reading input** (sub-step
+6c; Go `WithSessionInput` / `WithIntSessionInput`, the constructor's input then nil, and the typmod
+forms of §2.5; not on a `bool` class, `22023`): its input takes the kernel context and reads the
+time zone (`TimeZoneOffset`), casing table (`Collation`, the input's being `C`) or transaction clock
+(`TransactionTime`; `0A000` where no transaction runs, as an aggregate's `INITCOND`) through it; any
+other read is `38004`, as is a read whose error the input drops. The type's input is then STABLE:
+text → `H` (and an array of `H`) is STABLE, and a literal of `H` whose read consulted the session is
+STABLE exactly as an offset-less `timestamptz` literal is (no plan-cache folding, so a prepared
+statement reads it again under a new `timezone`; `42P17` in an index expression or predicate and a
+generated column; the `nonimmutable` flags), while a literal that consulted nothing stays immutable.
+A `DEFAULT` literal is read once, at `CREATE TABLE`, and a `CHECK` constraint's under each
+statement's session, as `timestamptz`'s are. A bound parameter is read in the session that binds it.
+The output stays pure (only a named codec's session output, `timestamptz_io`'s, renders in the zone,
+§2). Corpus: `types/host_session_input_jed.test` (the layouts extension's `zstamp`, §11.1). PostgreSQL also allows a stable
 `typinput`; jed keeps every declared volatility honest and does not copy PostgreSQL's few IMMUTABLE
 declarations of session-reading code (`jsonpath_in`), each recorded for a decision instead.
 
@@ -1270,6 +1304,16 @@ Two types exercise §2.5's typmods, one per apply form:
 
 with the functions `step64(i64)` and `step_value(step64)` → `i64`, and the casts `i64 → step64`
 assignment and `step64 → i64` explicit, as `ord64`'s.
+
+Two `int64` types exercise §2.5's typmod input and §5.1's session-reading input:
+
+| Type | Class | Input | Text form |
+|---|---|---|---|
+| `ticks` | `int64` | a count of seconds; one modifier `u`, `1 … 86400` (else `22023` *unit for type ticks must be between 1 and 86400*), output `(u)`; apply: cut toward zero to a multiple of `u`; **typmod input**: the text is a count of units, `N` read as `N × u` (`22003` *value out of range for type ticks* past `i64`) | an optional `-` and ASCII digits (`22P02` otherwise, `22003` past `i64`); output `Ns` |
+| `zstamp` | `int64` | seconds since 1970-01-01 00:00:00 UTC; **session-reading input**: `N` that instant (reads nothing), `N local` the instant whose wall clock in the session zone is `N` (two `TimeZoneOffset` reads), `now` the transaction clock floored to the second, `N coll` `N` after a `Collation` read | as `ticks`, then optionally ` local` or ` coll`, or exactly `now` (`22P02` otherwise); output `@N` |
+
+and two `int64` types name the precision codecs (§2): `isots` (`timestamp_io`) and `isotstz`
+(`timestamptz_io`).
 
 One more `varbytes` type exercises §2.4, §5.2 and §5.3 beside a built-in type:
 

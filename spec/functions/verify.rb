@@ -1084,7 +1084,7 @@ def check_codecs(scalars, kernels)
   codecs.each do |c|
     id = c["name"] || "(unnamed)"
     CODEC_FIELDS.each { |f| fail!("codec #{id}: missing field `#{f}`") unless c.key?(f) }
-    extra = c.keys - CODEC_FIELDS - %w[session_input]
+    extra = c.keys - CODEC_FIELDS - %w[session_input host_cores]
     fail!("codec #{id}: unknown field(s) #{extra.join(', ')}") unless extra.empty?
     fail!("codec #{id}: name is a kernel's too") if kernel_names.include?(id)
     fail!("codec #{id}: name must be snake_case ending in _io") unless id.match?(/\A[a-z][a-z0-9_]*_io\z/)
@@ -1094,8 +1094,14 @@ def check_codecs(scalars, kernels)
     fail!("codec #{id}: session_input must be a boolean") unless [true, false].include?(session)
     fail!("codec #{id}: host must be a boolean") unless [true, false].include?(c["host"])
     cls = classes[t["class"].sub(/\(\d+\)\z/, "")] or fail!("codec #{id}: type #{t['id']} has no known class")
-    if c["host"] && !(cls["host"] && c["typmod"] == "none" && !session)
-      fail!("codec #{id}: host = true needs a class a host may claim, typmod none and no session input")
+    if c["host"] && !(cls["host"] && %w[none precision].include?(c["typmod"]))
+      fail!("codec #{id}: host = true needs a class a host may claim and a typmod a host registration expresses (none or precision)")
+    end
+    if c.key?("host_cores")
+      cores = c["host_cores"]
+      unless cores.is_a?(Array) && !cores.empty? && (cores - %w[go rust ts]).empty? && c["host"]
+        fail!("codec #{id}: host_cores must be a non-empty list of go, rust, ts on a codec with host = true")
+      end
     end
   end
   missing = scalar_by_id.keys - codecs.map { |c| c["type"] }

@@ -607,7 +607,7 @@ func newEngineIn(env *Environment) *engine {
 // inputZone is the session zone as a text-input context (timezones.md §9.3): every parse of an
 // offset-less timestamptz string — literal, assignment, bound parameter, container text — reads it.
 func (db *engine) inputZone() *inputZone {
-	return &inputZone{zone: db.session.timeZone, prop: db.session.env.propertyTable()}
+	return &inputZone{zone: db.session.timeZone, prop: db.session.env.propertyTable(), db: db}
 }
 
 // meteredInputZone is inputZone for a store under meter m: a host typmod_apply call it makes charges

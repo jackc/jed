@@ -85,7 +85,7 @@ type compositeRField struct {
 func (t resolvedType) containsTimestamptz() bool {
 	switch t.kind {
 	case rtHost:
-		return t.isTimestamptz()
+		return t.rendersInZone()
 	case rtArray, rtRange:
 		return t.elem != nil && t.elem.containsTimestamptz()
 	case rtComposite:
@@ -343,6 +343,13 @@ func (t resolvedType) ownCompareMessage() bool {
 // isTimestamptz reports the timestamptz type, its preloaded entry (builtin-registration.md §3.6
 // item 5).
 func (t resolvedType) isTimestamptz() bool { return t.kind == rtHost && t.host == timestamptzHostType }
+
+// rendersInZone reports a type whose text render reads the session zone: timestamptz, or a host type
+// naming timestamptz_io (builtin-registration.md §7 step 6c item 6c), whose cast to text is then
+// STABLE.
+func (t resolvedType) rendersInZone() bool {
+	return t.kind == rtHost && t.host != nil && (t.host == timestamptzHostType || t.host.zoneOutput)
+}
 
 // timestamptzRT is timestamptz's resolved type.
 var timestamptzRT = resolvedType{kind: rtHost, host: timestamptzHostType}

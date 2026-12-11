@@ -3514,6 +3514,18 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				if err != nil {
 					return nil, resolvedType{}, err
 				}
+				if in := e.Cast.Inner; h.hasTypmodInput() && in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalText {
+					// A type with a typmod input reads each element under the typmod, in place of its
+					// input and typmod_apply (host-types.md §2.5).
+					iz := s.catalog.inputZone()
+					val, err := coerceStringToArrayUnder(in.Literal.Str, hostColType(h), htm, iz)
+					if err != nil {
+						return nil, resolvedType{}, positionError(err, in.Pos)
+					}
+					params.noteInputZone(iz)
+					elemRT := resolvedType{kind: rtHost, host: h}
+					return valueToRExpr(val), resolvedType{kind: rtArray, elem: &elemRT}, nil
+				}
 				plain := *e.Cast
 				plain.TypeMod = nil
 				e2 := e
@@ -6186,7 +6198,7 @@ func castToText(rinner *rExpr, ity resolvedType, target scalarType, varcharLen *
 		cast.trap = castTrapClass(ity, scalarText, nil)
 		return cast, nil
 	case rtInt, rtDecimal, rtFloat32, rtFloat64, rtBool, rtHost:
-		if ity.isTimestamptz() {
+		if ity.rendersInZone() {
 			// timestamptz → text reads the session zone, so it is STABLE (42P17 in an index
 			// expression), as PG's timestamptz_out is.
 			params.nonimmutable = true

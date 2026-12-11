@@ -1,0 +1,177 @@
+# A host type's typmod-aware input (spec/design/host-types.md §2.5; builtin-registration.md §7 step 6c
+# item 6c, A-2), PostgreSQL's typinput(text, typioparam, typmod), through the `layouts` test
+# extension's ticks: an int64 count of seconds whose typmod u is a unit. typmod_apply cuts a value
+# toward zero to a multiple of u; the typmod input reads a count of units, so '5' under ticks(60) is
+# 300s where the input followed by typmod_apply would make it 0s, as PostgreSQL's interval reads '5'
+# under HOUR. The typmod input is read wherever text meets a declared typmod — a cast or typed
+# literal, a cast of runtime text, a store into a column (INSERT VALUES, INSERT … SELECT of a bare
+# literal), an array literal under an element typmod and a record text field — and a value that is
+# not text (a ticks value, a bound parameter typed ticks) still takes typmod_apply. jed-only (the
+# extension has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.types, host.typmods, host.typmod_input, harness.params, ddl.create_table, ddl.primary_key, ddl.column_default, ddl.generated_column, types.domain, dml.insert_on_conflict, dml.merge, dml.insert, dml.insert_select, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, query.values, query.derived_table, cast.explicit, cast.string_literal, types.i32, types.text, types.array, types.composite, resource.cost_metering
+# load-extension: layouts
+
+# ---- literals and casts ---------------------------------------------------------------------------
+
+query TTTTT nosort
+SELECT '5'::ticks, '5'::ticks(60), ticks(60) '5', CAST('7' AS ticks(60)), '-5'::ticks(60)
+----
+5s
+300s
+300s
+420s
+-300s
+
+# A value that is not text takes typmod_apply: 125s cut to 120s.
+query TT nosort
+SELECT '125'::ticks::ticks(60), ('2'::ticks(60))::ticks(3600)
+----
+120s
+0s
+
+statement error 22P02
+SELECT 'x'::ticks(60)
+
+statement error 22003
+SELECT '200000000000000000'::ticks(60)
+
+statement error 22023
+SELECT '5'::ticks(0)
+
+# Runtime text: one node reading each row under the typmod, charged as the I/O cast and the typmod
+# call it replaces (two operator_eval per row).
+# cost: 12
+query T nosort
+SELECT t::ticks(60) FROM (VALUES ('5'), ('7')) v(t) ORDER BY 1
+----
+300s
+420s
+
+query TT nosort
+SELECT t::ticks(60), t::ticks FROM (VALUES ('9')) v(t)
+----
+540s
+9s
+
+# ---- arrays and records ---------------------------------------------------------------------------
+
+query TT nosort
+SELECT '{5,7,NULL}'::ticks(60)[], '{5,7}'::ticks[]
+----
+{300s,420s,NULL}
+{5s,7s}
+
+statement ok
+CREATE TYPE tp AS (d ticks(60), e ticks)
+
+query T nosort
+SELECT '(5,5)'::tp
+----
+(300s,5s)
+
+# ---- stores ---------------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE tk (id i32 PRIMARY KEY, a ticks(60), b ticks(60)[], c ticks, p tp)
+
+statement ok
+INSERT INTO tk VALUES (1, '5', '{5,7}', '5', '(2,2)')
+
+statement ok
+INSERT INTO tk (id, a) SELECT 2, '3'
+
+# A bound text parameter takes the column's type, so its value is read by the input (4s) and the
+# store applies the typmod (0s), as PostgreSQL's parameter of the column's type is.
+# params: 3, '4'
+statement ok
+INSERT INTO tk (id, a) VALUES ($1, $2)
+
+query ITTTT nosort
+SELECT id, a, b, c, p FROM tk ORDER BY id
+----
+1
+300s
+{300s,420s}
+5s
+(120s,2s)
+2
+180s
+NULL
+NULL
+NULL
+3
+0s
+NULL
+NULL
+NULL
+
+statement ok
+UPDATE tk SET a = '1', c = '1' WHERE id = 1
+
+statement ok
+UPDATE tk SET a = '125'::ticks WHERE id = 2
+
+query ITT nosort
+SELECT id, a, c FROM tk WHERE id < 3 ORDER BY id
+----
+1
+60s
+1s
+2
+120s
+NULL
+
+statement error 22003
+INSERT INTO tk (id, a) VALUES (4, '200000000000000000')
+
+# A DEFAULT literal is read under the column's typmod, as PostgreSQL coerces it.
+statement ok
+CREATE TABLE td (id i32 PRIMARY KEY, d ticks(60) DEFAULT '2')
+
+statement ok
+INSERT INTO td (id) VALUES (1)
+
+query IT nosort
+SELECT id, d FROM td
+----
+1
+120s
+
+statement error 22P02
+UPDATE td SET d = 'x' WHERE id = 99
+
+# A domain over a use with a typmod reads the text under it; ON CONFLICT and MERGE assignments store as
+# UPDATE does; a generated column's value is a ticks value, so it takes typmod_apply.
+statement ok
+CREATE DOMAIN dt AS ticks(60)
+
+query T nosort
+SELECT '5'::dt
+----
+300s
+
+statement ok
+CREATE TABLE q (id i32 PRIMARY KEY, a ticks(60), d dt, g ticks(60) GENERATED ALWAYS AS ('5'::ticks) STORED)
+
+statement ok
+INSERT INTO q (id, a, d) VALUES (1, '5', '5')
+
+statement ok
+INSERT INTO q (id, a, d) VALUES (1, '5', '5') ON CONFLICT (id) DO UPDATE SET a = '2', d = '3'
+
+query TTT nosort
+SELECT a, d, g FROM q
+----
+120s
+180s
+0s
+
+statement ok
+MERGE INTO q USING (VALUES (1)) v(i) ON q.id = v.i WHEN MATCHED THEN UPDATE SET a = '4'
+
+query TTT nosort
+SELECT a, d, g FROM q
+----
+240s
+180s
+0s

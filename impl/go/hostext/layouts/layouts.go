@@ -84,7 +84,118 @@ var (
 	// function and no cast but the I/O casts to text.
 	isodate  = jed.NewHostCodecType("isodate", ComponentID, "date_io")
 	rawbytes = jed.NewHostCodecType("rawbytes", ComponentID, "bytea_io")
+	// isots and isotstz name the codecs with a typmod and a session input (builtin-registration.md
+	// §7 step 6c item 6c): isots is an int64 type whose input, output and precision typmod are
+	// timestamp's (timestamp_io), isotstz one whose are timestamptz's (timestamptz_io): its input reads
+	// an offset-less text in the session zone, and it renders in the session zone.
+	isots   = jed.NewHostCodecType("isots", ComponentID, "timestamp_io")
+	isotstz = jed.NewHostCodecType("isotstz", ComponentID, "timestamptz_io")
+	// ticks is an int64 count of seconds whose typmod u (1 … 86400) is a unit (host-types.md §2.5):
+	// typmod_apply cuts a value toward zero to a multiple of u, and its typmod input reads a count of
+	// units, so '5'::ticks(60) is 300s where the input and typmod_apply would make it 0s — as
+	// PostgreSQL's interval reads '5' under HOUR.
+	ticks = jed.NewHostIntType("ticks", ComponentID, jed.HostInt64, ticksInput, ticksOutput).
+		WithIntTypmod(ticksTypmodIn, parenTypmodOut, ticksApply).
+		WithIntTypmodInput(ticksTypmodInput)
+	// zstamp is an int64 count of seconds since 1970-01-01 00:00:00 UTC whose input reads the session
+	// (host-types.md §5.1): `N` is that instant, `N local` a wall clock of N seconds in the session time
+	// zone, `now` the transaction clock (to the second) and `N coll` N after reading the input
+	// collation. Its output, `@N`, is pure.
+	zstamp = jed.NewHostIntType("zstamp", ComponentID, jed.HostInt64, nil, zstampOutput).
+		WithIntSessionInput(zstampInput)
 )
+
+// ticksInput reads an optional `-` and one or more ASCII digits as a count of seconds.
+func ticksInput(text string) (int64, error) {
+	digits := strings.TrimPrefix(text, "-")
+	if digits == "" {
+		return 0, errInput
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, errInput
+		}
+	}
+	n, err := strconv.ParseInt(text, 10, 64)
+	if err != nil {
+		return 0, &jed.EngineError{State: jed.NumericValueOutOfRange, Message: "value out of range for type ticks"}
+	}
+	return n, nil
+}
+
+func ticksOutput(v int64) string { return strconv.FormatInt(v, 10) + "s" }
+
+func ticksTypmodIn(mods []int64) (int32, error) {
+	return oneModifier(mods, 1, 86400, "unit for type ticks must be between 1 and 86400")
+}
+
+// ticksApply cuts v toward zero to a multiple of u, which cannot overflow.
+func ticksApply(v int64, u int32, _ bool) (int64, error) { return v - v%int64(u), nil }
+
+// ticksTypmodInput reads a count of units of u seconds.
+func ticksTypmodInput(text string, u int32) (int64, error) {
+	n, err := ticksInput(text)
+	if err != nil {
+		return 0, err
+	}
+	if n > math.MaxInt64/int64(u) || n < math.MinInt64/int64(u) {
+		return 0, &jed.EngineError{State: jed.NumericValueOutOfRange, Message: "value out of range for type ticks"}
+	}
+	return n * int64(u), nil
+}
+
+// zstampInput reads `N`, `N local`, `N coll` or `now` (zstamp's comment).
+func zstampInput(ctx *jed.HostContext, text string) (int64, error) {
+	if text == "now" {
+		us, err := ctx.TransactionTime()
+		if err != nil {
+			return 0, err
+		}
+		return floorDivInt(us, 1_000_000), nil
+	}
+	num, suffix, _ := strings.Cut(text, " ")
+	n, err := ticksInput(num)
+	if err != nil {
+		return 0, errInput
+	}
+	switch suffix {
+	case "":
+		return n, nil
+	case "coll":
+		if _, err := ctx.Collation(); err != nil {
+			return 0, err
+		}
+		return n, nil
+	case "local":
+		// The instant whose wall clock in the session zone is n: n less the zone's offset there,
+		// read again at the shifted instant across an offset change.
+		if n > math.MaxInt64/1_000_000-86400 || n < math.MinInt64/1_000_000+86400 {
+			return 0, &jed.EngineError{State: jed.NumericValueOutOfRange, Message: "value out of range for type zstamp"}
+		}
+		off, err := ctx.TimeZoneOffset(n * 1_000_000)
+		if err != nil {
+			return 0, err
+		}
+		inst := n - int64(off)
+		off2, err := ctx.TimeZoneOffset(inst * 1_000_000)
+		if err != nil {
+			return 0, err
+		}
+		return n - int64(off2), nil
+	}
+	return 0, errInput
+}
+
+func zstampOutput(v int64) string { return "@" + strconv.FormatInt(v, 10) }
+
+// floorDivInt is a / b rounded toward negative infinity, b > 0.
+func floorDivInt(a, b int64) int64 {
+	q := a / b
+	if a%b != 0 && a < 0 {
+		q--
+	}
+	return q
+}
 
 // tagInput keeps printable ASCII text (0x20–0x7E) as written, so a byte is a character.
 func tagInput(text string) ([]byte, error) {
@@ -814,7 +925,7 @@ func componentOf(name string, args []string) string {
 func Register(b *jed.EnvironmentBuilder) error { return b.Component(ComponentID, register) }
 
 func register(b *jed.EnvironmentBuilder) error {
-	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, wide16, wide32, wide64, isodate, rawbytes, twin16} {
+	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, wide16, wide32, wide64, isodate, rawbytes, twin16, isots, isotstz, ticks, zstamp} {
 		if err := b.RegisterType(t); err != nil {
 			return err
 		}

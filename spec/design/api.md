@@ -1827,7 +1827,7 @@ TS `class: "bool"`, and its value is built and read as a boolean (Go `BoolValue`
 A type may take its input and output from a named engine type codec instead of callbacks
 ([host-types.md §2](host-types.md), [builtin-registration.md §3.6](builtin-registration.md) item 1):
 Go `NewHostCodecType(name, componentID, codec)`, the class being the codec's, and `EngineCodecs()`
-listing the codecs offered (`date_io`, `bytea_io`, …); Rust `HostType::new_codec(name,
+listing the codecs offered (`date_io`, `bytea_io`, `timestamptz_io`, …); Rust `HostType::new_codec(name,
 component_id, codec)` and `engine_codecs()`; TypeScript `registerType({ name, componentId, codec })`
 and `engineCodecs()`. jed's own
 types register through the same `RegisterType`, first, when a builder is created.
@@ -1847,7 +1847,18 @@ layout class a use declared with a typmod stores in, within the registered class
 `.WithClassRule(rule)` with `HostClassRule func(typmod int32) HostClass` and the class built by
 `HostClassOfInt`, `HostClassOfBytes`, `HostClassVarbytes` or `HostClassBool` (`HostClass.String`
 names it), Rust `.with_class_rule(rule)` returning a `HostClass`, TS the registration's
-`typmod.classOf` returning a `class` string.
+`typmod.classOf` returning a `class` string. Such a type may register a **typmod-aware input**
+([host-types.md §2.5](host-types.md)), PostgreSQL's `typinput(text, typmod)`, read in place of the
+input followed by `typmod_apply` wherever text meets a declared typmod: Go `.WithTypmodInput(f)` /
+`.WithIntTypmodInput(f)` (`HostTypmodInput func(text string, typmod int32) ([]byte, error)`,
+`HostIntTypmodInput`), Rust `.with_typmod_input` / `.with_int_typmod_input`, TS `typmod.input`.
+Any type but a `bool` one may register a **session-reading input** ([host-types.md
+§5.1](host-types.md)), declared STABLE, which takes the kernel context (the time zone, `Collation`,
+`TransactionTime`): Go `.WithSessionInput(f)` / `.WithIntSessionInput(f)` (`HostSessionInput
+func(ctx *HostContext, text string) ([]byte, error)`, `HostIntSessionInput`; the input passed to the
+constructor may then be nil) and, for a typmod input that reads the session,
+`.WithSessionTypmodInput(f)` / `.WithIntSessionTypmodInput(f)`; Rust `.with_session_input`, TS
+`input` with `inputVolatility: "stable"` (Go built 2026-12-11; Rust and TypeScript following).
 
 ### Scalar allocation setting
 

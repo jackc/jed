@@ -109,11 +109,14 @@ its `bytea` casts, and the API still reads and binds it as a uuid, not as a host
 
 **A type codec instead of input and output.** A type may take its text input and output from one of
 the named codecs jed's own types register with — `int16_io`, `int32_io`, `int64_io`, `bool_io`,
-`date_io`, `bytea_io` and `uuid_io` are offered to a host. Its class is the codec's (`date_io` is
+`date_io`, `bytea_io` and `uuid_io` are offered to a host, and in Go also `timestamp_io` and
+`timestamptz_io`. Its class is the codec's (`date_io` is
 `int32`), and it reads and writes text exactly as that built-in type does, errors included, but it
 is still its own type: no function, operator or cast of `date` applies to it. An unknown codec is
-`42883` at registration; a codec not offered (a float, `numeric` or `interval` codec, or one with a
-type modifier) is `0A000`.
+`42883` at registration; a codec not offered (a float, `numeric` or `interval` codec) is `0A000`.
+A codec with a precision brings it: a type naming `timestamp_io` takes `(p)` as `timestamp` does. A
+type naming `timestamptz_io` reads text without an offset in the session time zone and shows its
+values in it, so, as for `timestamptz`, its input and its cast to text are STABLE.
 
 **A `bool` type is not `boolean`.** It has `boolean`'s bytes, keys, indexes and costs, but `WHERE`,
 `HAVING`, `ON`, `CHECK`, `CASE WHEN`, `FILTER` and `AND`/`OR`/`NOT` take only a real `boolean`, and
@@ -304,6 +307,43 @@ nearest value the column can hold, so the result is the same as without the inde
 another class for a stored typmod makes those columns unavailable (`XX002`).
 
 <CodeTabs topic="host-type-typmods" />
+
+### Reading text under the typmod
+
+A type with a typmod may also register a **typmod input**, PostgreSQL's `typinput(text, typmod)`. jed
+calls it in place of the input followed by `typmod_apply` wherever text meets a declared typmod: a
+typed or cast literal (`ticks(60) '5'`), a cast of text to `ticks(60)`, and text stored into a
+column, composite field, domain or array element declared with the typmod. A value that is not text
+still takes `typmod_apply`. A `ticks` whose typmod is a unit can read `'5'` under `ticks(60)` as five
+minutes, where the input and `typmod_apply` would read five seconds and cut them to zero.
+
+| | Go | Rust | TypeScript |
+|---|---|---|---|
+| bytes classes | `t.WithTypmodInput(func(text string, typmod int32) ([]byte, error))` | not yet | not yet |
+| integer classes | `t.WithIntTypmodInput(func(text string, typmod int32) (int64, error))` | not yet | not yet |
+
+A typmod input on a type without a typmod, or in the other class's form, is `22023`.
+
+### An input that reads the session
+
+A type's input may read the session, as `timestamptz`'s reads the time zone: it then takes the
+kernel context, and through it the session time zone (`TimeZoneOffset`), the input collation
+(`Collation`, `C` for an input) and the transaction clock (`TransactionTime`); any other read is
+`38004`. The input is then STABLE, as `timestamptz`'s is: a literal whose read used the session is
+read again when the session changes, even in a prepared statement, and is `42P17` in an index
+expression or predicate and in a generated column, while a literal that read nothing stays
+constant. A cast of text to the type is STABLE. The output stays pure.
+
+| | Go | Rust | TypeScript |
+|---|---|---|---|
+| bytes classes | `t.WithSessionInput(func(ctx *jed.HostContext, text string) ([]byte, error))` | not yet | not yet |
+| integer classes | `t.WithIntSessionInput(func(ctx *jed.HostContext, text string) (int64, error))` | not yet | not yet |
+| a typmod input that reads the session | `t.WithSessionTypmodInput(…)`, `t.WithIntSessionTypmodInput(…)` | not yet | not yet |
+
+The input passed to the type's constructor may then be `nil`. A `bool` type takes no session input,
+and a type naming a codec takes its input from the codec (`22023`).
+
+<CodeTabs topic="host-input-forms" />
 
 ## Reopening without the type
 

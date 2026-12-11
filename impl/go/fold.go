@@ -214,8 +214,9 @@ func foldAdmitted(db *engine, e *rExpr) bool {
 	case reCompositeCast:
 		return hostIOCast(e)
 	case reHostTypmod:
-		// A host type's typmod coercion: typmod_apply is pure (host-types.md §2.5).
-		return true
+		// A host type's typmod coercion: typmod_apply is pure (host-types.md §2.5), and so is a typmod
+		// input unless it reads the session (§5.1).
+		return !e.hostTypmodEntry().typmodReadsSession
 	}
 	return false
 }
@@ -227,7 +228,8 @@ func hostIOCast(e *rExpr) bool {
 		return false
 	}
 	if e.castElem != nil {
-		return e.castElem.Host != nil
+		// text → host runs the input, STABLE when it reads the session (host-types.md §5.1).
+		return e.castElem.Host != nil && !e.castElem.Host.stableInput()
 	}
 	return e.operand.kind == reConstHost
 }

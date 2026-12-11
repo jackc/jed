@@ -1,0 +1,161 @@
+# A host type's session-reading input (spec/design/host-types.md §5.1; builtin-registration.md §4 C2,
+# §7 step 6c item 6c), through the `layouts` test extension's zstamp: an int64 count of seconds since
+# 1970-01-01 00:00:00 UTC whose input takes the kernel context — `N` is that instant and reads
+# nothing, `N local` a wall clock of N seconds in the session time zone, `now` the transaction clock
+# and `N coll` N after reading the input collation — and whose output, `@N`, is pure. The input is
+# STABLE exactly as timestamptz's is: a literal whose read consulted the session is not folded into a
+# cached plan (the same statement under another `# timezone:` reads it again), and is 42P17 in an
+# index expression or predicate and a generated column, while a literal that read nothing stays
+# immutable; a cast of runtime text is STABLE. A DEFAULT literal is read once, when the table is
+# created, and a CHECK constraint's literal under the statement's session, as timestamptz's are.
+# jed-only (the extension has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.types, host.session_input, harness.params, session.timezone, ddl.create_table, ddl.primary_key, ddl.column_default, ddl.check, ddl.secondary_index, ddl.index_expr, ddl.index_partial, ddl.generated_column, dml.insert, query.select, query.select_no_from, query.order_by, query.values, query.derived_table, cast.explicit, cast.string_literal, types.i32, types.i64, types.text, types.boolean, func.now, expr.extract
+# load-extension: layouts
+# load-timezone: America/New_York
+
+query TTTT nosort
+SELECT '10'::zstamp, zstamp '0 local', '20 coll'::zstamp, CAST('-5 local' AS zstamp)
+----
+@10
+@0
+@20
+@-5
+
+# The same statement under three zones: a literal that consulted the zone is read each time.
+query T nosort
+SELECT '0 local'::zstamp
+----
+@0
+
+# timezone: America/New_York
+query T nosort
+SELECT '0 local'::zstamp
+----
+@18000
+
+query T nosort
+SELECT '0 local'::zstamp
+----
+@0
+
+# A literal that read nothing is the same instant in every zone.
+# timezone: America/New_York
+query T nosort
+SELECT '10'::zstamp
+----
+@10
+
+# A wall clock across the zone's spring-forward change (2024-03-10 07:00 UTC): 01:30 is EST, 03:30
+# EDT.
+# timezone: America/New_York
+query TT nosort
+SELECT '1710034200 local'::zstamp, '1710041400 local'::zstamp
+----
+@1710052200
+@1710055800
+
+query T nosort
+SELECT CAST('now'::zstamp AS text) = '@' || CAST(CAST(floor(EXTRACT(epoch FROM now())) AS i64) AS text)
+----
+true
+
+statement error 22P02
+SELECT 'x'::zstamp
+
+statement error 22P02
+SELECT '5 nowhere'::zstamp
+
+# Runtime text, read per row in the session.
+# timezone: America/New_York
+query T nosort
+SELECT t::zstamp FROM (VALUES ('0 local'), ('7')) v(t) ORDER BY 1
+----
+@7
+@18000
+
+# A bound parameter is read in the session that binds it.
+# timezone: America/New_York
+# params: '0 local'
+query T nosort
+SELECT CAST($1 AS zstamp)
+----
+@18000
+
+# params: '0 local'
+query T nosort
+SELECT CAST($1 AS zstamp)
+----
+@0
+
+# ---- stores, defaults and constraints -------------------------------------------------------------
+
+# The CHECK's literal is read under each statement's session: row 2's @0 passes under New York, where
+# '0 local' is @18000, and @18000 does not.
+statement ok
+CREATE TABLE zt (id i32 PRIMARY KEY, z zstamp, t text, d zstamp DEFAULT '0 local', c zstamp CHECK (c <> '0 local'))
+
+statement ok
+INSERT INTO zt (id, z, t) VALUES (1, '0 local', '0 local')
+
+# timezone: America/New_York
+statement ok
+INSERT INTO zt (id, z, t, c) VALUES (2, '0 local', '0 local', '0')
+
+# timezone: America/New_York
+statement error 23514
+INSERT INTO zt (id, c) VALUES (3, '18000')
+
+query ITTTT nosort
+SELECT id, z, t, d, c FROM zt ORDER BY id
+----
+1
+@0
+0 local
+@0
+NULL
+2
+@18000
+0 local
+@0
+@0
+
+# timezone: America/New_York
+query IT nosort
+SELECT id, t::zstamp FROM zt ORDER BY id
+----
+1
+@18000
+2
+@18000
+
+# ---- not immutable where a literal read the session --------------------------------------------------
+
+statement error 42P17
+CREATE INDEX zt_local ON zt ((z = '5 local'))
+
+statement error 42P17
+CREATE INDEX zt_now ON zt ((z < 'now'))
+
+statement error 42P17
+CREATE INDEX zt_coll ON zt ((z = '5 coll'))
+
+statement error 42P17
+CREATE INDEX zt_cast ON zt ((t::zstamp))
+
+statement error 42P17
+CREATE INDEX zt_pred ON zt (id) WHERE z > '5 local'
+
+statement ok
+CREATE INDEX zt_fixed ON zt ((z = '5'))
+
+statement ok
+CREATE INDEX zt_fixed_pred ON zt (id) WHERE z > '5'
+
+statement error 42P17
+CREATE TABLE zg (id i32 PRIMARY KEY, z zstamp GENERATED ALWAYS AS ('5 local'::zstamp) STORED)
+
+statement error 42P17
+CREATE TABLE zg (id i32 PRIMARY KEY, t text, z zstamp GENERATED ALWAYS AS (t::zstamp) STORED)
+
+statement ok
+CREATE TABLE zg (id i32 PRIMARY KEY, z zstamp GENERATED ALWAYS AS ('5'::zstamp) STORED)

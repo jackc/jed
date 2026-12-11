@@ -996,6 +996,13 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 		if err != nil {
 			return nil, resolvedType{}, true, err
 		}
+		if h.hasTypmodInput() {
+			// A type with a typmod input reads text under the typmod in place of the I/O cast and
+			// typmod_apply (host-types.md §2.5, builtin-registration.md §7 step 6c item 6c).
+			if node, t, ok, err := resolveTypmodInputCast(s, h, *htm, in, ag, params); ok {
+				return node, t, true, err
+			}
+		}
 		node, t, done, err := resolveCastToHost(s, reg, h, in, ag, params)
 		if err != nil {
 			return node, t, done, err
@@ -1003,6 +1010,41 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 		return hostTypmodNode(node, h, htm, deriveTypmod(s, in), false), t, done, nil
 	}
 	return resolveCastFromHost(s, reg, e, ag, params)
+}
+
+// resolveTypmodInputCast resolves a cast of text to host type h written with typmod tm, h having a
+// typmod input (host-types.md §2.5): a string literal is read under the typmod at resolve — a
+// constant, in the session when the input reads one, its consult noted — and runtime text (text or
+// bpchar) is a reHostTypmod node reading it under the typmod at evaluation, STABLE when the input
+// reads the session. ok is false for any other operand, which takes the I/O cast and typmod_apply.
+func resolveTypmodInputCast(s *scope, h *hostTypeEntry, tm int32, in exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	target := resolvedType{kind: rtHost, host: h}
+	if in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalText {
+		var iz *inputZone
+		if h.typmodReadsSession && s != nil && s.catalog != nil {
+			iz = s.catalog.inputZone()
+		}
+		v, err := h.readTypmodInput(in.Literal.Str, tm, iz)
+		if err != nil {
+			return nil, resolvedType{}, true, positionError(err, exprLocation(in))
+		}
+		noteSessionZone(params, iz)
+		return &rExpr{kind: reConstHost, cHost: v}, target, true, nil
+	}
+	if in.Kind == exprLiteral || in.Kind == exprParam || isAdaptableOperand(in) {
+		return nil, resolvedType{}, false, nil
+	}
+	m := markProbe(ag, params)
+	rinner, ity, err := resolve(s, in, nil, ag, params)
+	if err != nil {
+		return nil, resolvedType{}, true, err
+	}
+	if ity.kind != rtText && ity.kind != rtBpchar {
+		rewindProbe(ag, params, m)
+		return nil, resolvedType{}, false, nil
+	}
+	params.nonimmutable = params.nonimmutable || h.typmodReadsSession
+	return hostTypmodInputNode(rinner, h, tm), target, true, nil
 }
 
 // resolveCatalogCast resolves CAST(x AS T) by a database's catalog cast of the pair (a CREATE CAST
@@ -1099,6 +1141,8 @@ func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNod
 		return nil, resolvedType{}, true, castMissingError(ity, h.name)
 	}
 	if ity.kind == rtText || ity.kind == rtBpchar {
+		// The I/O cast runs the input, STABLE when it reads the session (host-types.md §5.1).
+		params.nonimmutable = params.nonimmutable || h.stableInput()
 		to := hostColType(h)
 		return &rExpr{kind: reCompositeCast, operand: rinner, castElem: &to}, target, true, nil
 	}
@@ -1452,10 +1496,14 @@ func resolveHostArrayCast(s *scope, from resolvedType, elemCol colType, to resol
 		// text / bpchar → host: the type's input per element (a bpchar element read padded, as by
 		// every built-in input cast — bpchar.md §6).
 		node.hostElemMode = hostElemInput
+		// A STABLE input reads the session (host-types.md §5.1).
+		params.nonimmutable = params.nonimmutable || elemCol.Host.stableInput()
 		return node, nil
 	case from.kind == rtHost && toTextLike:
-		// host → text / bpchar: the type's output per element, as the scalar element cast renders.
+		// host → text / bpchar: the type's output per element, as the scalar element cast renders —
+		// in the session zone for a type naming timestamptz_io, STABLE then.
 		node.hostElemMode = hostElemOutput
+		params.nonimmutable = params.nonimmutable || from.rendersInZone()
 		return node, nil
 	case from.isBytea() && elemCol.Host == uuidHostType,
 		from.kind == rtHost && from.host == uuidHostType && elemCol.Host == byteaHostType:
@@ -1518,16 +1566,32 @@ func (e *rExpr) evalHostArrayCast(v Value, env *evalEnv, m *costMeter) (Value, e
 		}
 		switch e.hostElemMode {
 		case hostElemInput:
-			r, err := parseHost(e.castElem.Host, el.str())
+			var r Value
+			var err error
+			if h := e.castElem.Host; h.readsSession() {
+				// A STABLE input reads the session (host-types.md §5.1).
+				r, err = parseHostIn(h, el.str(), env.exec.meteredInputZone(m))
+			} else {
+				r, err = parseHost(h, el.str())
+			}
 			if err != nil {
 				return Value{}, err
 			}
 			out[i] = r
 		default:
-			if e.castElem.Scalar == scalarBpchar {
-				out[i] = bpcharValue(hostOutput(el))
+			text := ""
+			if el.zoneRendered() {
+				var err error
+				if text, err = scalarToText(el, env, m); err != nil {
+					return Value{}, err
+				}
 			} else {
-				out[i] = TextValue(hostOutput(el))
+				text = hostOutput(el)
+			}
+			if e.castElem.Scalar == scalarBpchar {
+				out[i] = bpcharValue(text)
+			} else {
+				out[i] = TextValue(text)
 			}
 		}
 	}

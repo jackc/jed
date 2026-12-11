@@ -90,6 +90,40 @@ type engineCodec struct {
 	// declTypmod validates a declared typmod of a built-in with no scalar member (time(p)) by the
 	// codec's typmod rule; nil for a codec whose types read theirs elsewhere.
 	declTypmod func(tm *typeMod) (typmod, error)
+	// hostTypmodIn, hostTypmodOut and hostIntTypmodApply are the codec's typmod rules as a host
+	// type naming it takes them (host-types.md §2.5, builtin-registration.md §7 step 6c item 6c):
+	// the precision rule's typmod_in (0 … 6, a larger one taken as 6), `(p)`, and the rounding of an
+	// integer-class value to p fractional digits (timestamp.md §8). nil for a codec with another
+	// typmod or none.
+	hostTypmodIn       HostTypmodIn
+	hostTypmodOut      HostTypmodOut
+	hostIntTypmodApply HostIntTypmodApply
+}
+
+// precisionTypmodIn is the precision rule as a host typmod_in: the written modifiers as
+// declPrecisionTypmod reads them, its precision the typmod.
+func precisionTypmodIn(mods []int64) (int32, error) {
+	var tm typeMod
+	if len(mods) > 0 {
+		tm.Precision = &mods[0]
+	}
+	if len(mods) > 1 {
+		tm.Scale = &mods[1]
+	}
+	t, err := validateTemporalTypmod(&tm)
+	if err != nil {
+		return 0, err
+	}
+	return int32(t.Precision), nil
+}
+
+// precisionTypmodOut renders a precision typmod, `(p)`.
+func precisionTypmodOut(tm int32) string { return "(" + strconv.FormatInt(int64(tm), 10) + ")" }
+
+// precisionTypmodApply rounds a timestamp's or timestamptz's microseconds to tm fractional digits
+// (adjustTimestampTypmod), in every context.
+func precisionTypmodApply(v int64, tm int32, _ bool) (int64, error) {
+	return adjustTimestampTypmod(v, &temporalTypmod{Precision: uint8(tm)})
 }
 
 // declPrecisionTypmod is the precision rule's declared typmod (time(p), timestamp(p)): 0..6; the
@@ -143,6 +177,10 @@ func bindEngineCodecs() []*engineCodec {
 		case "precision":
 			c.packTypmod, c.unpackTypmod = packPrecisionTypmod, unpackPrecisionTypmod
 			c.declTypmod = declPrecisionTypmod
+			if c.row.name != "time_io" {
+				// time_io's offer waits for its stored-range check (§7 step 6c item 6d).
+				c.hostTypmodIn, c.hostTypmodOut, c.hostIntTypmodApply = precisionTypmodIn, precisionTypmodOut, precisionTypmodApply
+			}
 		case "interval":
 			c.packTypmod, c.unpackTypmod = packIntervalTypmod, unpackIntervalTypmod
 			c.declTypmod = declPrecisionTypmod

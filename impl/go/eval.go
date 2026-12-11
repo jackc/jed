@@ -1765,6 +1765,11 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		if err != nil {
 			return Value{}, err
 		}
+		if v.kind == ValText || v.kind == ValBpchar {
+			// A cast of runtime text to a type with a typmod input (host-types.md §2.5): the text
+			// read under the typmod, charged as the I/O cast and the typmod call it replaces.
+			return e.evalHostTypmodInput(v, env, m)
+		}
 		return e.evalHostTypmod(v, m)
 	case reRowFloat:
 		// A composite compared with floats: its integer and decimal fields beside a float take the
@@ -1820,7 +1825,10 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		}
 		if e.castElem != nil && e.castElem.Host != nil {
 			// A bpchar source is read as its PADDED string, PostgreSQL's I/O cast (bpchar.md §6),
-			// as by every built-in input cast.
+			// as by every built-in input cast. A STABLE input reads the session (host-types.md §5.1).
+			if h := e.castElem.Host; h.readsSession() {
+				return parseHostIn(h, v.str(), env.exec.meteredInputZone(m))
+			}
 			return parseHost(e.castElem.Host, v.str())
 		}
 		if e.castElem != nil && e.castElem.Enum != nil {
@@ -5175,6 +5183,19 @@ func scalarToText(v Value, env *evalEnv, m *costMeter) (string, error) {
 			}
 		}
 		return renderTimestamptzIn(v.num, env.exec.session.timeZone)
+	case ValHost:
+		if v.zoneRendered() {
+			// A host type naming timestamptz_io renders as timestamptz does (builtin-registration.md
+			// §7 step 6c item 6c).
+			if v.num != negInfinity && v.num != posInfinity {
+				m.Charge(costs.Timezone)
+				if err := m.Guard(); err != nil {
+					return "", err
+				}
+			}
+			return renderTimestamptzIn(v.num, env.exec.session.timeZone)
+		}
+		return v.String(), nil
 	default:
 		return v.String(), nil
 	}

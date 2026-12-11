@@ -44,7 +44,7 @@
 > element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
 > (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
 > input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
-> opened to hosts (6d)); 6a and 6b are built in every core (2026-12-11), the rest not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> opened to hosts (6d)); 6a and 6b are built in every core and 6c in Go (2026-12-11), 6d not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -3198,6 +3198,38 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           `timezone` settings, `42P17` in an index expression, a plan re-read after `SET
           timezone`); `host_codec_jed.test` grows a `timestamptz_io` type; registration errors are
           per-core host-API tests; the web host-API docs and examples.
+
+        *Built (Go)* (2026-12-11, no format change). The six registration forms are Go
+        `WithTypmodInput` / `WithIntTypmodInput`, `WithSessionInput` / `WithIntSessionInput` (the
+        constructor's input then nil) and `WithSessionTypmodInput` / `WithIntSessionTypmodInput`
+        (a typmod input that reads the session), each checked against the class's lane at
+        `RegisterType`, with host-types §2's `22023` errors. One reader serves every site:
+        `readUnderTypmod` (the record and array readers) and the store, cast and literal paths read
+        text under a declared typmod through the typmod input, and a runtime cast of text to `H(n)`
+        is one `reHostTypmod` node over the text (charged two `operator_eval`, the I/O cast and the
+        typmod call it replaces). The session input runs with a `HostContext` bound to the input
+        (`hostReadsStable`; a disallowed read `38004`, the transaction clock `0A000` where no
+        transaction runs) whose reads set the `inputZone`'s `consulted` flag, the flag an
+        offset-less `timestamptz` literal sets: `noteInputZone` / `noteSessionZone` then make the
+        plan uncacheable and `nonimmutable` unchanged, so no tracking was added beside it.
+        `timestamptz`'s own literal path is unchanged (the design names no move onto the host
+        form). The two codecs are offered through kernels.toml's `host` flag with a per-core
+        `host_cores` gate (Go only until Rust and TypeScript port; the field goes when they do): a
+        codec type takes the codec's precision typmod, and `timestamptz_io`'s zone input and
+        session output, rendering in the zone wherever `timestamptz` does (`rendersInZone`).
+        Decisions settled building it: the type's input is one STABLE function, as PostgreSQL's one
+        `typinput` has one volatility, so a cast of runtime text to `H` is STABLE with or without a
+        typmod when either form reads the session; the input's `Collation` is `C`; a `DEFAULT`
+        literal of a session-reading type is read once at `CREATE TABLE` and a `CHECK` constraint's
+        under each statement's session, as `timestamptz`'s are; a parameter bound as `H` takes
+        `typmod_apply`, as PostgreSQL's does. Corpus (`host.typmod_input`, `host.session_input`):
+        `types/host_typmod_input_jed.test` (`ticks`), `types/host_session_input_jed.test` (`zstamp`),
+        and `types/host_codec_timestamp_jed.test` (`isots`, `isotstz`) — a file of its own rather
+        than `host_codec_jed.test`'s growth, so that file keeps running in Rust and TypeScript until
+        they offer the codecs. The `json_to_record` family's column-definition lists take no host
+        type, so the JSON record readers are not reached. Go unit tests
+        (`host_input_forms_test.go`) cover the registration errors and the context's seams. Probes
+        against be4b0519c are byte-identical for the built-ins.
 
         **6d. Host types of the `float32`, `float64`, `decimal`, `interval` and `jsonb` classes
         (C1, with A-3).** layout_classes.toml marks these classes `host = true`, and their codecs

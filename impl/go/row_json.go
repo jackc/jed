@@ -60,8 +60,13 @@ func datumToJSON(v Value, ty resolvedType, zone zoneRef, out *strings.Builder) e
 		// An enum is a JSON string of its label (spec/design/enum.md §2).
 		writeJSONString(v.enumLabel().Label, out)
 	case ValHost:
-		// A host value is a JSON string of its output (host-types.md §3).
-		writeJSONString(v.String(), out)
+		// A host value is a JSON string of its output (host-types.md §3), a type naming
+		// timestamptz_io's in the session zone.
+		text, err := v.renderIn(zone)
+		if err != nil {
+			return err
+		}
+		writeJSONString(text, out)
 	case ValJSON:
 		// json embeds its text verbatim; jsonb its canonical (spaced) output.
 		out.WriteString(v.str())

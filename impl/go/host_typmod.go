@@ -220,6 +220,27 @@ func (e *rExpr) evalHostTypmod(v Value, m *costMeter) (Value, error) {
 	return arrayValueOf(&ArrayVal{Dims: a.Dims, Lbounds: a.Lbounds, Elements: out}), nil
 }
 
+// evalHostTypmodInput evaluates a reHostTypmod node over text (hostTypmodInputNode): its type's
+// typmod input reads the text under the node's typmod, in session env when the input reads one —
+// one operator_eval for the I/O cast and one for the typmod call (host-types.md §2.5).
+func (e *rExpr) evalHostTypmodInput(v Value, env *evalEnv, m *costMeter) (Value, error) {
+	h := e.hostTypmodEntry()
+	m.Charge(2 * costs.OperatorEval)
+	var iz *inputZone
+	if h.typmodReadsSession {
+		iz = env.exec.meteredInputZone(m)
+	}
+	return h.readTypmodInput(v.str(), int32(e.cInt), iz)
+}
+
+// hostTypmodInputNode is the cast of text node to host type e written with typmod tm when e has a
+// typmod input (host-types.md §2.5): one reHostTypmod node over the text, which its typmod input reads
+// (evalHostTypmodInput), in place of the I/O cast and typmod_apply.
+func hostTypmodInputNode(node *rExpr, e *hostTypeEntry, tm int32) *rExpr {
+	ct := hostColType(e)
+	return &rExpr{kind: reHostTypmod, operand: node, castElem: &ct, cInt: int64(tm), negated: true}
+}
+
 // storeHostTypmod applies a declared typmod to a value stored into a host column, field, domain base
 // or array element (explicit false), charging the statement's meter when the store has one.
 func storeHostTypmod(v Value, e *hostTypeEntry, tm *int32, iz *inputZone) (Value, error) {

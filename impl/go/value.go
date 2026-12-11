@@ -817,6 +817,12 @@ func (v Value) renderZoned(zone *zoneRef) (string, error) {
 		if zone != nil {
 			return renderTimestamptzIn(v.num, *zone)
 		}
+	case ValHost:
+		if zone != nil && v.zoneRendered() {
+			// A host type naming timestamptz_io renders in the zone as timestamptz does
+			// (builtin-registration.md §7 step 6c item 6c).
+			return renderTimestamptzIn(v.num, *zone)
+		}
 	case ValComposite:
 		return recordOutZoned(*v.composite(), zone)
 	case ValArray:
@@ -834,6 +840,10 @@ func (v Value) zoneRenderCount() int64 {
 	switch v.kind {
 	case ValTimestamptz:
 		if v.num != negInfinity && v.num != posInfinity {
+			return 1
+		}
+	case ValHost:
+		if v.zoneRendered() && v.num != negInfinity && v.num != posInfinity {
 			return 1
 		}
 	case ValComposite:

@@ -7622,13 +7622,20 @@ builtin = [{ name = "jsonb_path_query_tz", families = ["jsonb", "jsonpath", "jso
 #                (timestamp(p), time(p)) or "interval" (a field qualifier and precision).
 # session_input  OPTIONAL (default false): the input reads the session time zone when a value is
 #                read by a cast or a literal (timestamptz_in); the type-level input, which reads no
-#                environment, takes it in UTC.
-# host           true: a host type may name the codec. Only a codec whose class a host type may
-#                claim (layout_classes.toml host), with no typmod and no session input, and whose
-#                output is defined for every value of its class, is offered; the others stay the
-#                built-in type's own until a host may claim their class (layout-classes.md §14
-#                item 5) or declare their typmod (22023 / 0A000 at registration, Go
-#                RegisterType).
+#                environment, takes it in UTC. A host type naming such a codec has a STABLE input and
+#                renders in the session zone, as timestamptz does (builtin-registration.md §7 step 6c
+#                item 6c).
+# host           true: a host type may name the codec. A codec is offered when its class is one a host
+#                type may claim (layout_classes.toml host), its output is defined for every value of
+#                its class, and its typmod rules and session input are what a host type's
+#                registration can express (host-types.md §2.5, §5.1; builtin-registration.md §7 step
+#                6c item 6c): typmod "none" or "precision" (as typmod_in, typmod_out and
+#                typmod_apply). The others stay the built-in type's own until a host may claim their
+#                class (layout-classes.md §14 item 5, step 6c item 6d) or express their rules (0A000
+#                at registration, Go RegisterType).
+# host_cores     OPTIONAL (default every core): the cores that offer the codec to a host so far, while
+#                a step lands Go first and Rust and TypeScript follow; a core not listed generates
+#                host = false. The port deletes the field.
 
 [[codec]]
 name = "int16_io"
@@ -7688,14 +7695,16 @@ host = true
 name = "timestamp_io"
 type = "timestamp"
 typmod = "precision"
-host = false
+host = true
+host_cores = ["go"]
 
 [[codec]]
 name = "timestamptz_io"
 type = "timestamptz"
 typmod = "precision"
 session_input = true
-host = false
+host = true
+host_cores = ["go"]
 
 [[codec]]
 name = "interval_io"

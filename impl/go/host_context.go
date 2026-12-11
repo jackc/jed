@@ -33,6 +33,13 @@ type HostContext struct {
 	// registration in messages and give the session inputs it may read (level).
 	fn  *hostFuncEntry
 	agg *hostAggEntry
+	// input is the host type whose session-reading input is called (builtin-registration.md §7 step
+	// 6c item 6c, C2): a STABLE registration reading the session time zone inputZone (UTC with no
+	// session), every read of which sets inputRead, which the caller copies to its inputZone's
+	// consulted flag (a value, not the inputZone, so the inputZone does not escape to the host).
+	input     *hostTypeEntry
+	inputZone zoneRef
+	inputRead bool
 	// coll is the call's input collation, recorded on the call node at resolve; nil for none.
 	coll *hostInputColl
 	// info is the call's types, VARIADIC-keyword flag and prepared state (host_typeinfo.go), from the
@@ -102,6 +109,9 @@ func (c *HostContext) level() uint8 {
 	switch {
 	case c.fn != nil:
 		return readsFor(c.fn.volatility)
+	case c.input != nil:
+		// A type's session-reading input is STABLE (host-types.md §5.1).
+		return hostReadsStable
 	case c.agg != nil && c.db != nil:
 		// An aggregate's context reaches the session only where its accumulator was bound to one
 		// (acc.bindHostSession); there it reads what its volatility permits.
@@ -117,9 +127,16 @@ func (c *HostContext) who() string {
 		return "host function " + c.fn.name
 	case c.agg != nil:
 		return "host aggregate " + c.agg.name
+	case c.input != nil:
+		return "the input of host type " + c.input.name
 	}
 	return "host kernel"
 }
+
+// noteSessionRead records a session read of a type's input in its session (the literal it reads
+// then consulted the session: not folded into a cached plan, not admitted where an immutable
+// expression is required — paramTypes.noteInputZone).
+func (c *HostContext) noteSessionRead() { c.inputRead = true }
 
 // fail records err as the call's failure and returns it. A failure in a speculative call abandons
 // it too: replay then calls the kernel row by row, and the error surfaces at its own row.
@@ -222,8 +239,8 @@ func (c *HostContext) needs(level uint8, input string) error {
 // TimeZoneOffset returns the session time zone's offset from UTC, in seconds east, at the instant
 // micros (microseconds since 1970-01-01 00:00:00 UTC, a timestamptz's value), as jed reads it to
 // render a timestamptz. It charges one timezone unit, as a built-in's session-zone lookup does. Only
-// a STABLE or VOLATILE function may read it: from any other registration it fails with SQLSTATE
-// 38004.
+// a STABLE or VOLATILE function, or a type's session-reading input, may read it: from any other
+// registration it fails with SQLSTATE 38004.
 func (c *HostContext) TimeZoneOffset(micros int64) (int32, error) {
 	if err := c.needs(hostReadsStable, "the session time zone"); err != nil {
 		return 0, err
@@ -231,17 +248,24 @@ func (c *HostContext) TimeZoneOffset(micros int64) (int32, error) {
 	if err := c.Charge(costs.Timezone); err != nil {
 		return 0, err
 	}
+	if c.input != nil {
+		// A type's input reads the zone of the session it reads in (UTC with none).
+		c.noteSessionRead()
+		return offsetAtRef(c.inputZone, floorDiv(micros, 1_000_000)).Utoff, nil
+	}
 	return offsetAtRef(c.db.session.timeZone, floorDiv(micros, 1_000_000)).Utoff, nil
 }
 
 // Collation returns the name of the call's input collation: the collation its collatable (text)
-// arguments derive, "C" when they derive none, and "" when no argument is collatable. Arguments of
-// two different implicit collations fail with SQLSTATE 42P22, as a comparison of them does. Only a
-// STABLE or VOLATILE function may read it: from any other registration it fails with SQLSTATE 38004.
+// arguments derive, "C" when they derive none, and "" when no argument is collatable; a type's
+// session-reading input reads "C". Arguments of two different implicit collations fail with SQLSTATE
+// 42P22, as a comparison of them does. Only a STABLE or VOLATILE function, or a type's
+// session-reading input, may read it: from any other registration it fails with SQLSTATE 38004.
 func (c *HostContext) Collation() (string, error) {
 	if err := c.needs(hostReadsStable, "the input collation"); err != nil {
 		return "", err
 	}
+	c.noteSessionRead()
 	switch {
 	case c.coll == nil:
 		return "", nil
@@ -254,13 +278,22 @@ func (c *HostContext) Collation() (string, error) {
 
 // TransactionTime returns the transaction clock, in microseconds since 1970-01-01 00:00:00 UTC: the
 // instant now() returns, read from the environment's clock source once per transaction. Only a
-// STABLE or VOLATILE function may read it: from any other registration it fails with SQLSTATE 38004.
+// STABLE or VOLATILE function, or a type's session-reading input, may read it: from any other
+// registration it fails with SQLSTATE 38004. A session-reading input read where no transaction runs
+// (an aggregate's INITCOND) fails with SQLSTATE 0A000.
 func (c *HostContext) TransactionTime() (int64, error) {
 	if err := c.needs(hostReadsStable, "the transaction clock"); err != nil {
 		return 0, err
 	}
 	if c.prep != nil {
 		return 0, c.fail(c.notInPrepare("read the transaction clock"))
+	}
+	if c.input != nil {
+		c.noteSessionRead()
+		if c.db == nil {
+			// A read with no session in scope (an aggregate's INITCOND, read once for every session).
+			return 0, c.fail(newError(FeatureNotSupported, c.who()+" reads the transaction clock, which is not available here"))
+		}
 	}
 	rng := c.rng
 	if rng == nil {

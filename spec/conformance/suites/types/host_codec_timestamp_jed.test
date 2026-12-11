@@ -1,0 +1,105 @@
+# Host types naming the timestamp_io and timestamptz_io codecs (spec/design/builtin-registration.md §7
+# step 6c item 6c; host-types.md §2), through the `layouts` test extension: isots is an int64 type
+# whose input, output and precision typmod are timestamp's, isotstz one whose are timestamptz's. The
+# codec's precision is the host type's typmod — typmod_in reads 0 … 6 (a larger precision is 6),
+# typmod_out writes `(p)`, typmod_apply rounds — and timestamptz_io's zone input and session output
+# make isotstz's input STABLE (an offset-less text is read in the session zone, not folded into a
+# cached plan, 42P17 where an immutable expression is required) and its render the session zone's, at
+# any depth (a result, a cast to text, an array, a record, json), its cast to text STABLE. Neither is
+# the built-in type whose codec it names. jed-only (the extension has no PostgreSQL counterpart);
+# cross-core-checked. host_codec_jed.test holds the codecs offered before (date_io, bytea_io).
+# requires: host.types, host.type_codecs, host.typmods, host.session_input, session.timezone, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, dml.insert, query.select, query.select_no_from, query.order_by, query.where_eq, cast.explicit, cast.string_literal, types.i32, types.text, types.array, types.composite, types.json, func.to_jsonb
+# load-extension: layouts
+# load-timezone: America/New_York
+
+query TTTT nosort
+SELECT isots '2024-01-02 03:04:05.678', '2024-01-02 03:04:05.678'::isots(1), isots(0) '2024-01-02 03:04:05.5', 'infinity'::isots
+----
+2024-01-02 03:04:05.678
+2024-01-02 03:04:05.7
+2024-01-02 03:04:06
+infinity
+
+query TTT nosort
+SELECT isotstz '2024-01-02 03:04:05', isotstz '2024-01-02 03:04:05+02', '2024-01-02 03:04:05.456+00'::isotstz(2)
+----
+2024-01-02 03:04:05+00
+2024-01-02 01:04:05+00
+2024-01-02 03:04:05.46+00
+
+statement error 22007
+SELECT 'not a time'::isots
+
+statement error 42601
+SELECT '2024-01-02'::isots(1, 2)
+
+# The same statement under another zone reads the offset-less text there, and renders in it.
+# timezone: America/New_York
+query TTTT nosort
+SELECT isotstz '2024-01-02 03:04:05', isotstz '2024-01-02 03:04:05+02', CAST(isotstz '2024-01-02 03:04:05+02' AS text), isots '2024-01-02 03:04:05'
+----
+2024-01-02 03:04:05-05
+2024-01-01 20:04:05-05
+2024-01-01 20:04:05-05
+2024-01-02 03:04:05
+
+query TT nosort
+SELECT isotstz '2024-01-02 03:04:05', isotstz '2024-01-02 03:04:05+02'
+----
+2024-01-02 03:04:05+00
+2024-01-02 01:04:05+00
+
+# timezone: America/New_York
+query TTT nosort
+SELECT ARRAY[isotstz '2024-07-01 12:00:00+00'], to_json(isotstz '2024-07-01 12:00:00+00'), ROW(isotstz '2024-07-01 12:00:00+00', 1)
+----
+{"2024-07-01 08:00:00-04"}
+"2024-07-01 08:00:00-04"
+("2024-07-01 08:00:00-04",1)
+
+# ---- stored and keyed as the int64 class --------------------------------------------------------
+
+statement ok
+CREATE TABLE ev (id i32 PRIMARY KEY, at isotstz, local isots(0), t text)
+
+statement ok
+INSERT INTO ev VALUES (1, '2024-01-02 03:04:05', '2024-01-02 03:04:05.9', '2024-01-02 00:00:00')
+
+# timezone: America/New_York
+statement ok
+INSERT INTO ev VALUES (2, '2024-01-02 03:04:05', '2024-01-02 03:04:05.1', '2024-01-02 00:00:00')
+
+query ITTT nosort
+SELECT id, at, local, t::isotstz FROM ev ORDER BY at
+----
+1
+2024-01-02 03:04:05+00
+2024-01-02 03:04:06
+2024-01-02 00:00:00+00
+2
+2024-01-02 08:04:05+00
+2024-01-02 03:04:05
+2024-01-02 00:00:00+00
+
+query I nosort
+SELECT id FROM ev WHERE at = '2024-01-02 03:04:05+00'
+----
+1
+
+statement ok
+CREATE INDEX ev_local ON ev ((local = '2024-01-02 03:04:05'))
+
+statement error 42P17
+CREATE INDEX ev_at ON ev ((at = '2024-01-02 03:04:05'))
+
+statement ok
+CREATE INDEX ev_at_offset ON ev ((at = '2024-01-02 03:04:05+00'))
+
+statement error 42P17
+CREATE INDEX ev_text ON ev ((CAST(at AS text)))
+
+statement error 42P17
+CREATE INDEX ev_in ON ev ((t::isotstz))
+
+statement error 42883
+SELECT isotstz '2024-01-02 03:04:05+00' = timestamptz '2024-01-02 03:04:05+00'

@@ -104,6 +104,18 @@ type HostType struct {
 	// classRule is the type's class rule (WithClassRule, layout-classes.md §13.7 7i): the class a
 	// use with a typmod takes; nil when every use takes the registered class.
 	classRule HostClassRule
+	// typmodInput or intTypmodInput is the type's typmod-aware input (WithTypmodInput,
+	// WithSessionTypmodInput, …; host-types.md §2.5, builtin-registration.md §7 step 6c item 6c), in
+	// its class's lane form and taking the session context (nil unless typmodReadsSession); nil when
+	// the type has none.
+	typmodInput        HostSessionTypmodInput
+	intTypmodInput     HostIntSessionTypmodInput
+	typmodReadsSession bool
+	// sessionInput or intSessionInput is the type's session-reading input (WithSessionInput,
+	// WithIntSessionInput; host-types.md §5.1, C2), which replaces input / intInput wherever text is
+	// read; nil when the type's input reads no session.
+	sessionInput    HostSessionInput
+	intSessionInput HostIntSessionInput
 	// codec is the named type codec (spec/functions/kernels.toml [[codec]]) the type's input and
 	// output come from — NewHostCodecType's, or a built-in type's (builtin-registration.md §3.6
 	// item 1); "" for a type with its own callbacks.
@@ -225,6 +237,91 @@ func (t *HostType) WithTypmod(in HostTypmodIn, out HostTypmodOut, apply HostTypm
 // value. RegisterType rejects it on a bytes class (SQLSTATE 22023).
 func (t *HostType) WithIntTypmod(in HostTypmodIn, out HostTypmodOut, apply HostIntTypmodApply) *HostType {
 	t.typmodIn, t.typmodOut, t.intTypmodApply = in, out, apply
+	return t
+}
+
+// HostTypmodInput reads a bytes-class type's text under a declared typmod (spec/design/host-types.md
+// §2.5), PostgreSQL's typinput(text, typioparam, typmod): it replaces the input followed by
+// typmod_apply wherever text is read into a use declared with a typmod. It must be a pure function
+// of its arguments. Its errors are raised as the input's are ([HostTypeInput]).
+type HostTypmodInput func(text string, typmod int32) ([]byte, error)
+
+// HostIntTypmodInput is [HostTypmodInput] for an integer-class type: it returns the value.
+type HostIntTypmodInput func(text string, typmod int32) (int64, error)
+
+// HostSessionInput is a bytes-class type's session-reading input (spec/design/host-types.md §5.1):
+// it reads text as [HostTypeInput] does, and may read the session time zone, the input collation and
+// the transaction clock through ctx ([HostContext.TimeZoneOffset], [HostContext.Collation],
+// [HostContext.TransactionTime]), which makes the type's input STABLE, as timestamptz's is. It must
+// be a pure function of its arguments and what it reads through ctx; the random source is not
+// readable (SQLSTATE 38004). ctx is valid only during the call.
+type HostSessionInput func(ctx *HostContext, text string) ([]byte, error)
+
+// HostIntSessionInput is [HostSessionInput] for an integer-class type: it returns the value.
+type HostIntSessionInput func(ctx *HostContext, text string) (int64, error)
+
+// HostSessionTypmodInput is a bytes-class type's typmod-aware input that reads the session: a
+// [HostTypmodInput] taking the context of a [HostSessionInput].
+type HostSessionTypmodInput func(ctx *HostContext, text string, typmod int32) ([]byte, error)
+
+// HostIntSessionTypmodInput is [HostSessionTypmodInput] for an integer-class type.
+type HostIntSessionTypmodInput func(ctx *HostContext, text string, typmod int32) (int64, error)
+
+// WithTypmodInput gives a bytes-class type with a type modifier a typmod-aware input
+// (spec/design/host-types.md §2.5): a typed or cast literal `H(3) '…'`, a cast of text to `H(3)`, a
+// store of text into an `H(3)` use and a record or array text read under a declared typmod read the
+// text with it, in place of the input followed by typmod_apply. A value that is not text still takes
+// typmod_apply. RegisterType rejects it on a type with no type modifier or of an integer class
+// (SQLSTATE 22023; use WithIntTypmodInput).
+func (t *HostType) WithTypmodInput(in HostTypmodInput) *HostType {
+	t.typmodInput, t.intTypmodInput, t.typmodReadsSession = nil, nil, false
+	if in != nil {
+		t.typmodInput = func(_ *HostContext, text string, tm int32) ([]byte, error) { return in(text, tm) }
+	}
+	return t
+}
+
+// WithIntTypmodInput is [HostType.WithTypmodInput] for an integer-class type. RegisterType rejects it
+// on a bytes class (SQLSTATE 22023).
+func (t *HostType) WithIntTypmodInput(in HostIntTypmodInput) *HostType {
+	t.typmodInput, t.intTypmodInput, t.typmodReadsSession = nil, nil, false
+	if in != nil {
+		t.intTypmodInput = func(_ *HostContext, text string, tm int32) (int64, error) { return in(text, tm) }
+	}
+	return t
+}
+
+// WithSessionTypmodInput is [HostType.WithTypmodInput] with an input that reads the session through
+// its context, as [HostType.WithSessionInput]'s does; it makes the type's input STABLE.
+func (t *HostType) WithSessionTypmodInput(in HostSessionTypmodInput) *HostType {
+	t.typmodInput, t.intTypmodInput, t.typmodReadsSession = in, nil, in != nil
+	return t
+}
+
+// WithIntSessionTypmodInput is [HostType.WithSessionTypmodInput] for an integer-class type.
+func (t *HostType) WithIntSessionTypmodInput(in HostIntSessionTypmodInput) *HostType {
+	t.typmodInput, t.intTypmodInput, t.typmodReadsSession = nil, in, in != nil
+	return t
+}
+
+// WithSessionInput gives a bytes-class type a session-reading input (spec/design/host-types.md §5.1,
+// builtin-registration.md §4 C2) in place of the input it was built with, which may then be nil:
+// every cast, literal, store and bound parameter reads text with it, passing the session context. Its
+// input is STABLE, as timestamptz's is: a literal whose read consulted the session (a context read of
+// the time zone, the input collation or the transaction clock) is not folded into a cached plan and
+// is not admitted in an index expression or predicate or a generated column (SQLSTATE 42P17), and a
+// cast of text to the type is STABLE; a literal that read nothing stays immutable. The output stays
+// pure. RegisterType rejects it on an integer or bool class (SQLSTATE 22023; use
+// WithIntSessionInput).
+func (t *HostType) WithSessionInput(in HostSessionInput) *HostType {
+	t.sessionInput, t.intSessionInput = in, nil
+	return t
+}
+
+// WithIntSessionInput is [HostType.WithSessionInput] for an integer-class type, in place of its
+// integer input. RegisterType rejects it on a bytes or bool class (SQLSTATE 22023).
+func (t *HostType) WithIntSessionInput(in HostIntSessionInput) *HostType {
+	t.sessionInput, t.intSessionInput = nil, in
 	return t
 }
 
@@ -480,6 +577,21 @@ type hostTypeEntry struct {
 	// the class a use with a typmod stores in. nil when every use takes the registered class (and on
 	// a placeholder, which carries the class its directory entry records).
 	classRule HostClassRule
+	// hostTypmodInput or hostIntTypmodInput is a registered type's typmod-aware input (host-types.md
+	// §2.5, builtin-registration.md §7 step 6c item 6c, A-2), in its class's lane form; it takes the
+	// session context when typmodReadsSession. nil for none.
+	hostTypmodInput    HostSessionTypmodInput
+	hostIntTypmodInput HostIntSessionTypmodInput
+	typmodReadsSession bool
+	// hostSessionInput or hostIntSessionInput is a registered type's session-reading input
+	// (host-types.md §5.1, C2), which replaces input / intInput wherever text is read; nil for none.
+	hostSessionInput    HostSessionInput
+	hostIntSessionInput HostIntSessionInput
+	// zoneOutput marks a type whose value renders in the session time zone wherever the engine
+	// renders a timestamptz in it (timezones.md §9.5): a host type naming timestamptz_io, whose
+	// codec's session output is timestamptz_out (§7 step 6c item 6c). Its output (hostOutput)
+	// renders in UTC where no session is in scope.
+	zoneOutput bool
 	// dirFlags are a preloaded type's type-directory flags, its scalars.toml rules (layout-classes.md
 	// §13.8 item 3); 0 for any other entry.
 	dirFlags uint8
@@ -664,7 +776,9 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 		classCode: layoutClasses[t.class].code, width: uint8(width), kind: kind, key: t.key,
 		category: t.category, preferred: t.preferred,
 		typmodIn: t.typmodIn, typmodOut: t.typmodOut, typmodApply: t.typmodApply, intTypmodApply: t.intTypmodApply,
-		classRule: t.classRule,
+		classRule:       t.classRule,
+		hostTypmodInput: t.typmodInput, hostIntTypmodInput: t.intTypmodInput, typmodReadsSession: t.typmodReadsSession,
+		hostSessionInput: t.sessionInput, hostIntSessionInput: t.intSessionInput,
 	}
 	c := engineCodecNamed(t.codec)
 	if c == nil {
@@ -674,6 +788,14 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 	e.intInput, e.intOutput, e.boolInput, e.boolOutput = c.intInput, c.intOutput, c.boolInput, c.boolOutput
 	row := t.builtin
 	if row == nil {
+		// A host type naming a codec takes its typmod rules and session input as the host fields
+		// express them (builtin-registration.md §7 step 6c item 6c): timestamp_io's and
+		// timestamptz_io's precision as typmod_in / typmod_out / typmod_apply, timestamptz_io's zone
+		// input, and its session output, rendering in the session zone.
+		e.typmodIn, e.typmodOut, e.intTypmodApply = c.hostTypmodIn, c.hostTypmodOut, c.hostIntTypmodApply
+		if c.row.sessionInput {
+			e.zoneInput, e.zoneOutput = c.zoneInput, true
+		}
 		return e
 	}
 	e.floatInput, e.floatOutput = c.floatInput, c.floatOutput
@@ -976,6 +1098,8 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		outputString: e.outputString, category: e.category, preferred: e.preferred,
 		typmodIn: e.typmodIn, typmodOut: e.typmodOut, typmodApply: e.typmodApply, intTypmodApply: e.intTypmodApply,
 		classRule: e.classRule, dirFlags: e.dirFlags, packTypmod: e.packTypmod, unpackTypmod: e.unpackTypmod,
+		hostTypmodInput: e.hostTypmodInput, hostIntTypmodInput: e.hostIntTypmodInput, typmodReadsSession: e.typmodReadsSession,
+		hostSessionInput: e.hostSessionInput, hostIntSessionInput: e.hostIntSessionInput, zoneOutput: e.zoneOutput,
 	}
 }
 
@@ -1458,6 +1582,10 @@ func (e *hostTypeEntry) readUnderTypmod(text string, tm typmod, iz *inputZone) (
 	if e.typmodInput != nil && tm != (typmod{}) {
 		return e.typmodInput(text, tm)
 	}
+	if tm.Host != nil && e.hasTypmodInput() {
+		// A host type's typmod input (host-types.md §2.5): in place of the input and typmod_apply.
+		return e.readTypmodInput(text, *tm.Host, iz)
+	}
 	v, err := parseHostIn(e, text, iz)
 	if err != nil {
 		return Value{}, err
@@ -1526,6 +1654,13 @@ func (v Value) isPreloadedBody() bool {
 	}
 	_, ok := v.ref.(string)
 	return ok
+}
+
+// zoneRendered reports a ValHost value of a type that renders in the session zone (zoneOutput: a
+// host type naming timestamptz_io).
+func (v Value) zoneRendered() bool {
+	e, ok := v.ref.(*hostTypeEntry)
+	return ok && e.zoneOutput
 }
 
 // hostInline reports a ValHost value in the inline form (hostIntValueOf): an integer-class or a
@@ -1797,6 +1932,8 @@ func (e *hostTypeEntry) checkBytes(m int) error {
 // (timezones.md §9.3); any other type is parseHost.
 func parseHostIn(e *hostTypeEntry, text string, iz *inputZone) (Value, error) {
 	switch {
+	case e.hostSessionInput != nil || e.hostIntSessionInput != nil:
+		return e.readSessionInput(text, iz)
 	case e.zoneInput != nil && iz != nil:
 		n, consulted, err := e.zoneInput(text, iz.zone)
 		if err != nil {
@@ -1815,8 +1952,130 @@ func parseHostIn(e *hostTypeEntry, text string, iz *inputZone) (Value, error) {
 }
 
 // readsSession reports a type whose input reads the session (its casing table or its time zone):
-// a codec with a session input or a zone input.
-func (e *hostTypeEntry) readsSession() bool { return e.sessionInput != nil || e.zoneInput != nil }
+// a codec with a session input or a zone input, or a host type with a session-reading input or
+// typmod input (host-types.md §5.1, C2).
+func (e *hostTypeEntry) readsSession() bool {
+	return e.sessionInput != nil || e.zoneInput != nil || e.stableInput()
+}
+
+// stableInput reports a type whose input is STABLE (host-types.md §5.1, builtin-registration.md §4
+// C2): a host type with a session-reading input or typmod input, or one naming timestamptz_io (its
+// zone input). A cast of runtime text to it is then STABLE, never folded and not admitted where an
+// immutable expression is required. jsonpath's codec reads the casing table but stays immutable, as
+// PostgreSQL declares jsonpath_in (§7 step 6c item 6c records it for a decision).
+func (e *hostTypeEntry) stableInput() bool {
+	return e.hostSessionInput != nil || e.hostIntSessionInput != nil || e.typmodReadsSession || (e.zoneInput != nil && !e.isPreloaded)
+}
+
+// hasTypmodInput reports a host type with a typmod-aware input (host-types.md §2.5, A-2).
+func (e *hostTypeEntry) hasTypmodInput() bool {
+	return e.hostTypmodInput != nil || e.hostIntTypmodInput != nil
+}
+
+// inputContext is the call context of host type e's input read in session iz (nil: none — the input
+// reads UTC and the C collation, and the transaction clock is not available): the reads its stable
+// input may make, each recorded in iz as a consult (inputZone.consulted).
+func (e *hostTypeEntry) inputContext(iz *inputZone) *HostContext {
+	c := &HostContext{input: e, inputZone: zoneRef{Fixed: true}, coll: &hostInputColl{name: "C"}}
+	if iz != nil {
+		c.inputZone, c.meter, c.db = iz.zone, iz.meter, iz.db
+	}
+	return c
+}
+
+// noteInputRead records an input call's session reads (HostContext.inputRead) in its session iz.
+func noteInputRead(c *HostContext, iz *inputZone) {
+	if c != nil && c.inputRead && iz != nil {
+		iz.consulted = true
+	}
+}
+
+// readSessionInput runs host type e's session-reading input over text in session iz (nil: none): a
+// host *EngineError passes through, any other error is 22P02, and the result is checked against the
+// class.
+func (e *hostTypeEntry) readSessionInput(text string, iz *inputZone) (Value, error) {
+	if e.unavailable != "" {
+		return Value{}, e.unavailableErr()
+	}
+	c := e.inputContext(iz)
+	if e.hostIntSessionInput != nil {
+		n, err := e.hostIntSessionInput(c, text)
+		noteInputRead(c, iz)
+		if err == nil {
+			err = c.unreported()
+		}
+		if err != nil {
+			return Value{}, hostInputErr(e, text, err)
+		}
+		if err := e.checkInt(n); err != nil {
+			return Value{}, err
+		}
+		return hostIntValueOf(e, n), nil
+	}
+	body, err := e.hostSessionInput(c, text)
+	noteInputRead(c, iz)
+	if err == nil {
+		err = c.unreported()
+	}
+	if err != nil {
+		return Value{}, hostInputErr(e, text, err)
+	}
+	if err := e.checkBytes(len(body)); err != nil {
+		return Value{}, err
+	}
+	return hostValueOf(e, string(body)), nil
+}
+
+// readTypmodInput runs host type e's typmod input over text under typmod tm in session iz (nil:
+// none), in place of the input followed by typmod_apply (host-types.md §2.5, A-2): its errors are the
+// input's, and its result is checked as typmod_apply's is, against the class the use declared with
+// tm stores in (layout-classes.md §13.7 7i item 5).
+func (e *hostTypeEntry) readTypmodInput(text string, tm int32, iz *inputZone) (Value, error) {
+	if e.unavailable != "" {
+		return Value{}, e.unavailableErr()
+	}
+	var c *HostContext
+	if e.typmodReadsSession {
+		c = e.inputContext(iz)
+	}
+	var v Value
+	if e.hostIntTypmodInput != nil {
+		n, err := e.hostIntTypmodInput(c, text, tm)
+		noteInputRead(c, iz)
+		if err == nil && c != nil {
+			err = c.unreported()
+		}
+		if err != nil {
+			return Value{}, hostInputErr(e, text, err)
+		}
+		if err := e.checkInt(n); err != nil {
+			return Value{}, err
+		}
+		v = hostIntValueOf(e, n)
+	} else {
+		body, err := e.hostTypmodInput(c, text, tm)
+		noteInputRead(c, iz)
+		if err == nil && c != nil {
+			err = c.unreported()
+		}
+		if err != nil {
+			return Value{}, hostInputErr(e, text, err)
+		}
+		if err := e.checkBytes(len(body)); err != nil {
+			return Value{}, err
+		}
+		v = hostValueOf(e, string(body))
+	}
+	if e.classRule != nil {
+		if code, width, ok := e.useClass(&tm); ok {
+			ct := hostUseColType(e, code, width)
+			if err := ct.checkHostUse(v); err != nil {
+				return Value{}, err
+			}
+		}
+	}
+	return v, nil
+}
 
 // sessionZone is the session input context for a literal read of e in scope s, nil when e's input
 // reads no session (only a codec with a session or a zone input reads it). A caller notes the zone
@@ -1840,6 +2099,10 @@ func noteSessionZone(params *paramTypes, iz *inputZone) {
 func parseHost(e *hostTypeEntry, text string) (Value, error) {
 	if e.unavailable != "" {
 		return Value{}, e.unavailableErr()
+	}
+	if e.hostSessionInput != nil || e.hostIntSessionInput != nil {
+		// A session-reading input read where no session is in scope (an aggregate's INITCOND).
+		return e.readSessionInput(text, nil)
 	}
 	if e.class() == layoutBool {
 		b, err := e.boolInput(text)
@@ -2139,17 +2402,27 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 	}
 	switch {
 	case t.codec != "":
-		// The codec supplies the input and output (bound for every row: TestEngineCodecsBound).
+		// The codec supplies the input and output (bound for every row: TestEngineCodecsBound), and
+		// its typmod rules and session input (builtin-registration.md §7 step 6c item 6c).
+		if t.sessionInput != nil || t.intSessionInput != nil || t.typmodInput != nil || t.intTypmodInput != nil {
+			return newError(InvalidParameterValue, "host type "+t.name+": a type naming a codec takes its input from the codec")
+		}
+		if c := engineCodecNamed(t.codec); c != nil && c.row.typmod != "none" && t.typmodIn != nil {
+			return newError(InvalidParameterValue, "host type "+t.name+": type codec "+t.codec+" brings its own type modifier")
+		}
 	case t.class == layoutBool:
 		if t.boolInput == nil || t.boolOutput == nil {
 			return newError(InvalidParameterValue, "host type "+t.name+": input and output are required")
 		}
 	case layoutClasses[t.class].integer:
-		if t.intInput == nil || t.intOutput == nil {
+		if (t.intInput == nil && t.intSessionInput == nil) || t.intOutput == nil {
 			return newError(InvalidParameterValue, "host type "+t.name+": input and output are required")
 		}
-	case t.input == nil || t.output == nil:
+	case (t.input == nil && t.sessionInput == nil) || t.output == nil:
 		return newError(InvalidParameterValue, "host type "+t.name+": input and output are required")
+	}
+	if err := t.checkInputForms(); err != nil {
+		return err
 	}
 	width := 0
 	if t.class == layoutBytes {
@@ -2204,6 +2477,33 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 	e := t.newEntry(kind, width)
 	e.component = b.noteComponent()
 	b.types = append(b.types, e)
+	return nil
+}
+
+// checkInputForms is RegisterType's check of a type's typmod-aware and session-reading inputs
+// (builtin-registration.md §7 step 6c item 6c): each in its class's lane form, a bool class taking
+// neither, and a typmod input only on a type with a type modifier (SQLSTATE 22023).
+func (t *HostType) checkInputForms() error {
+	integer := layoutClasses[t.class].integer
+	switch {
+	case t.class == layoutBool && (t.sessionInput != nil || t.intSessionInput != nil):
+		return newError(InvalidParameterValue, "host type "+t.name+": a bool class takes no session input")
+	case integer && t.sessionInput != nil:
+		return newError(InvalidParameterValue, "host type "+t.name+": an integer class takes its session input with WithIntSessionInput")
+	case !integer && t.intSessionInput != nil:
+		return newError(InvalidParameterValue, "host type "+t.name+": a bytes class takes its session input with WithSessionInput")
+	}
+	if t.typmodInput == nil && t.intTypmodInput == nil {
+		return nil
+	}
+	switch {
+	case t.typmodIn == nil:
+		return newError(InvalidParameterValue, "host type "+t.name+": a typmod input needs a type modifier")
+	case integer && t.typmodInput != nil:
+		return newError(InvalidParameterValue, "host type "+t.name+": an integer class takes its typmod input with WithIntTypmodInput")
+	case !integer && t.intTypmodInput != nil:
+		return newError(InvalidParameterValue, "host type "+t.name+": a bytes class takes its typmod input with WithTypmodInput")
+	}
 	return nil
 }
 

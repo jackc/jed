@@ -1691,6 +1691,23 @@ func resolveContainerDefault(s *scope, colTy dataType, colName string, e exprNod
 	return resolveContainerAssignWith(s, colTy, colName, e, ag, params, assignDefault)
 }
 
+// typmodInputUse is the host type with a typmod input (host-types.md §2.5) and the typmod of a
+// column type declared with one — the type itself or an array's element; nil for any other type.
+func typmodInputUse(colTy dataType) (*hostTypeEntry, *int32) {
+	tm := hostTypmodOf(colTy)
+	if tm == nil {
+		return nil, nil
+	}
+	ty := colTy
+	if ty.Array != nil {
+		ty = *ty.Array
+	}
+	if ty.Host == nil || ty.Host.entry == nil || !ty.Host.entry.hasTypmodInput() {
+		return nil, nil
+	}
+	return ty.Host.entry, tm
+}
+
 func resolveContainerAssignWith(s *scope, colTy dataType, colName string, e exprNode, ag *aggCtx, params *paramTypes, kind assignKind) (*rExpr, error) {
 	snap := s.catalog.readSnap()
 	colRT := resolvedTypeOfCol(colTy, snap)
@@ -1708,6 +1725,23 @@ func resolveContainerAssignWith(s *scope, colTy dataType, colName string, e expr
 			node, _, err := coerceStringToRangeExpr(e.Literal.Str, desc, iz)
 			params.noteInputZone(iz)
 			return node, positionError(err, e.Pos)
+		}
+		if h, tm := typmodInputUse(colTy); h != nil {
+			// A host column or array column whose type has a typmod input, declared with a typmod:
+			// the store reads the literal under the typmod (coerceForStore), in place of the input
+			// and typmod_apply (host-types.md §2.5). Read here too, so a malformed literal fails at
+			// resolve as any literal does.
+			iz := s.catalog.inputZone()
+			var err error
+			if colTy.Array != nil {
+				_, err = coerceStringToArrayUnder(e.Literal.Str, hostColType(h), tm, iz)
+			} else {
+				_, err = h.readTypmodInput(e.Literal.Str, *tm, iz)
+			}
+			if err != nil {
+				return nil, positionError(err, e.Pos)
+			}
+			return &rExpr{kind: reConstText, cText: e.Literal.Str}, nil
 		}
 		if colTy.IsHost() {
 			// A host column reads the literal by the type's input (host-types.md §3).
