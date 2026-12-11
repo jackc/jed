@@ -338,12 +338,12 @@ function foldSizeOk(e: RExpr, v: Value): boolean {
 function foldOperandsConstant(e: RExpr): boolean {
   switch (e.kind) {
     case "cast":
-      // Text → date / timestamp / interval parses the clock-relative specials (date.md §6).
+      // Text → timestamp / interval parses the clock-relative specials (date.md §6).
       return (
         foldConstant(e.operand) &&
         !(
           (e.operand.kind === "constText" || e.operand.kind === "constBpchar") &&
-          (e.target === "date" || e.target === "timestamp" || e.target === "intervalcarrier")
+          (e.target === "intervalcarrier" || e.to?.valueKind === "timestamp")
         )
       );
     case "neg":

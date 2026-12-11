@@ -452,8 +452,8 @@ test("isFixedWidth partitions the widthBytes domain", () => {
     }
     assert.equal(isFixedWidth(t), widthOk, `${t}: isFixedWidth must match the widthBytes domain`);
   }
-  // The concrete partition, spelled out so the intent is legible and all 14 types are accounted
-  // for (3 variable-width + 11 fixed-width).
+  // The concrete partition, spelled out so the intent is legible and all 11 types are accounted
+  // for (3 variable-width + 8 fixed-width).
   for (const t of ["text", "decimal", "varbytes"] as const) {
     assert.equal(isFixedWidth(t), false, `${t} is variable-width`);
   }
@@ -463,11 +463,8 @@ test("isFixedWidth partitions the widthBytes domain", () => {
     "i64",
     "boolean",
     "bytes",
-    "timestamp",
-    "timestamptz",
     "f32",
     "f64",
-    "date",
     "intervalcarrier",
   ] as const) {
     assert.equal(isFixedWidth(t), true, `${t} is fixed-width`);

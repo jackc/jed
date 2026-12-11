@@ -65,11 +65,11 @@ import {
   typeCategory,
 } from "./host_unify.ts";
 import { adaptStringLiteralToContainer, containerParamType } from "./kernels.ts";
-import { rangeByName } from "./range.ts";
+import { rangeByName, rangeElemOf, rangeElemResolved } from "./range.ts";
 import { adoptUnknownArg, bpcharToText, resolve } from "./resolve.ts";
 import { type ParamTypes, resolvedTypeOf, rtName, type Scope } from "./scope.ts";
 import { overflow } from "./store.ts";
-import { ALL_SCALAR_TYPES, inRange, type ScalarType, scalarTypeFromName } from "./types.ts";
+import { ALL_SCALAR_TYPES, inRange, type ScalarType } from "./types.ts";
 import type { Value } from "./value.ts";
 
 // HostSlotKind is what one declared argument slot of a generic host function admits: "exact" one
@@ -215,7 +215,7 @@ export function containerType(types: readonly HostTypeEntry[], name: string): Re
   if (r !== undefined) {
     const rt: ResolvedType = {
       kind: "range",
-      elem: resolvedTypeOf(scalarTypeFromName(r.element)!),
+      elem: rangeElemResolved(rangeElemOf(r)),
     };
     return array ? { kind: "array", elem: rt } : rt;
   }

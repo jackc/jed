@@ -47,10 +47,6 @@ function resolvedScalarName(t: ResolvedType): string | null {
     case "host":
       // A preloaded type's catalog name (uuid); null for a host-registered type (host-types.md §2.2).
       return t.t.preloaded() ? t.t.family : null;
-    case "timestamp":
-      return "timestamp";
-    case "date":
-      return "date";
     default:
       return null;
   }

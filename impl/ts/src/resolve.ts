@@ -75,7 +75,6 @@ import type {
   JsonImageFunc,
   JsonPathFnKind,
   JsonSqlKind,
-  DateConvertTo,
   QueryPlan,
   RExpr,
   RSubscript,
@@ -141,7 +140,9 @@ import {
   resolveAdopting,
   castFromRefusal,
   inlineCastNode,
-  sessionProp,
+  noteSessionZone,
+  sessionZone,
+  hostClockLiteral,
 } from "./host_resolve.ts";
 import {
   BYTEA_HOST,
@@ -161,6 +162,9 @@ import {
   preloadedNamed,
   rtIsBytea,
   rtIsTime,
+  rtIsDate,
+  rtIsTimestamp,
+  rtIsTimestamptz,
   rtIsInterval,
   INTERVAL_RT,
 } from "./host_type.ts";
@@ -210,7 +214,6 @@ import {
   canonicalName,
   inRange,
   isBool,
-  isDate,
   isDecimal,
   isFloat,
   isInteger,
@@ -219,8 +222,6 @@ import {
   isText,
   isBpchar,
   isTextLike,
-  isTimestamp,
-  isTimestamptz,
   hostT,
   scalarT,
   scalarTypeFromName,
@@ -232,9 +233,7 @@ import {
   jsonbT,
 } from "./types.ts";
 import { hostTypmodIn, hostTypmodNode } from "./host_typmod.ts";
-import { parseTimestamp } from "./timestamp.ts";
 import type { InputZone } from "./timezone.ts";
-import { dateClockSpecial, parseDate } from "./date.ts";
 import { parseInterval } from "./interval.ts";
 import { jsonbIn, parsePreservingJson, parseShapeJson } from "./json.ts";
 import {
@@ -840,26 +839,6 @@ function planMembershipSubquery(
     throw engineError("syntax_error", "subquery has too many columns");
   }
   return { plan, elem: plan.columnTypes[0]!, rowValued: false };
-}
-
-// dateClockLiteral resolves a date-context string literal naming one of the special values beyond
-// ±infinity (date.md §6): 'epoch' folds to the constant 1970-01-01 like any date literal, while
-// the CLOCK-RELATIVE words 'today' / 'now' / 'tomorrow' / 'yesterday' become the STABLE dateClock
-// node — the transaction clock's day in the session zone, computed at EVAL and never folded at
-// resolve. (PostgreSQL folds the literal at parse — the frozen-'today'
-// DEFAULT/index/prepared-statement footgun — a documented divergence; jed's node re-evaluates per
-// execution, so a cached plan tracks the clock.) The node flags the plan non-immutable, exactly
-// like the runtime text→date cast (42P17 in an index expression). null for an ordinary date
-// string, which takes the caller's normal parse-to-constant path.
-function dateClockLiteral(
-  s: string,
-  params: ParamTypes,
-): { node: RExpr; type: ResolvedType } | null {
-  const sp = dateClockSpecial(s);
-  if (sp === null) return null;
-  if (sp.epoch) return { node: { kind: "constDate", value: 0n }, type: { kind: "date" } };
-  params.nonimmutable = true;
-  return { node: { kind: "dateClock", offsetDays: sp.offsetDays }, type: { kind: "date" } };
 }
 
 // foldInSessionZone runs a resolve-time text-input fold (a string literal adapting to a
@@ -1475,11 +1454,16 @@ function resolveNode(
     case "typedLiteral": {
       // A host type name (`inet '10.0.0.1'`) reads the string by the type's input (host-types.md §3).
       const h = hostTypeNamed(hostRegistryOf(scope), e.typeName);
+      // DATE 'today' / DATE 'now' / … — a literal naming the transaction clock is its STABLE clock
+      // node (date.md §6).
+      const clock = h !== null ? hostClockLiteral(h, e.text, params) : null;
+      if (clock !== null) return { node: clock, type: { kind: "host", t: h! } };
       if (h?.inline) {
         // An inline built-in (json, jsonpath) reads it into its inline value under the session
         // (builtin-registration.md §3.6 item 5).
-        const prop = sessionProp(scope, h);
-        const v = atPosition(e.loc, () => parseTypeInputIn(h, e.text, prop));
+        const iz = sessionZone(scope, h);
+        const v = atPosition(e.loc, () => parseTypeInputIn(h, e.text, iz));
+        noteSessionZone(params, iz);
         return { node: valueToRExpr(v), type: { kind: "host", t: h } };
       }
       if (h !== null) {
@@ -1681,7 +1665,7 @@ function hostArrayCtor(
   const elemTypes: ResolvedType[] = [];
   for (const el of e.elements) {
     if (el.kind === "literal" && el.literal.kind === "text") {
-      nodes.push(hostLiteralConst(scope, t, el));
+      nodes.push(hostLiteralConst(scope, t, el, params));
       elemTypes.push({ kind: "host", t });
       continue;
     }
@@ -1843,6 +1827,34 @@ export function resolveArg(
     }
   }
   return resolve(scope, e, hint, ag, params);
+}
+
+// inlineDatetimeElem reports whether e is an inline built-in of an integer class or the interval class
+// (date, time, interval): the element types whose scalar element casts survive their scalar member's
+// retirement.
+function inlineDatetimeElem(e: HostTypeEntry): boolean {
+  if (!e.inline || !e.preloaded()) return false;
+  return e.isInt || e.cls === "interval";
+}
+
+// resolveArgAdopting is resolveArg with t as the slot's type: a scalar's is resolveArg's hint; for a
+// type with no scalar member (date, builtin-registration.md §3.6 item 5) a bare $N an earlier
+// occurrence typed keeps its type, and any other operand resolves under t (reResolveUnder: a bare
+// string literal read by its input, a bare $N typed as t).
+export function resolveArgAdopting(
+  scope: Scope,
+  e: Expr,
+  t: ResolvedType,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const st = elemScalarHint(t);
+  if (st !== null) return resolveArg(scope, e, st, ag, params);
+  if (e.kind === "param") {
+    const ct = params.types[e.index - 1];
+    if (ct !== undefined && ct !== null) return resolveArg(scope, e, null, ag, params);
+  }
+  return reResolveUnder(scope, e, t, null, ag, params);
 }
 
 // adoptUnknownArg types an unknown-typed function argument as ct (functions.md §9.1): a bare $N
@@ -2044,12 +2056,6 @@ function resolveTypedLiteralExpr(
       foldInSessionZone(scope, params, (iz) => coerceStringToRangeExpr(e.text, rdesc, iz)),
     );
   const [target] = resolveTypeAndTypmod(e.typeName, null);
-  // DATE 'today' / DATE 'now' / … — the clock-relative specials become the STABLE dateClock
-  // node, exactly like the ctx-adaptation form (date.md §6).
-  if (isDate(target)) {
-    const clock = dateClockLiteral(e.text, params);
-    if (clock !== null) return clock;
-  }
   return atPosition(e.loc, () =>
     foldInSessionZone(scope, params, (iz) =>
       coerceStringLiteral(e.text, target, null, null, null, iz),
@@ -2072,42 +2078,10 @@ function resolveLiteralExpr(
         type: { kind: "bool" },
       };
     case "text": {
-      // A string literal is text by default (collation C). A TIMESTAMP/TIMESTAMPTZ context parses
-      // the datetime (22007/22008 — spec/design/timestamp.md). Any other context keeps it text; a
-      // uuid or bytea beside it (no scalar member, builtin-registration.md §3.6 item 5) adopts it
-      // on the host path, by the type's input.
-      if (ctx !== null && isTimestamp(ctx)) {
-        return {
-          node: {
-            kind: "constTimestamp",
-            value: parseTimestamp(e.literal.text),
-          },
-          type: { kind: "timestamp" },
-        };
-      }
-      // An offset-less string reads in the SESSION zone, as PostgreSQL's timestamptz_in does
-      // (timezones.md §9.3).
-      if (ctx !== null && isTimestamptz(ctx)) {
-        const text = e.literal.text;
-        return {
-          node: {
-            kind: "constTimestamptz",
-            value: foldInSessionZone(scope, params, (iz) => iz.parseTimestamptz(text)),
-          },
-          type: { kind: "timestamptz" },
-        };
-      }
-      if (ctx !== null && isDate(ctx)) {
-        // A string adapts to a DATE context (the ISO date, dropping any time/offset; date.md
-        // §2). A clock-relative special ('today'/'now'/…) becomes the STABLE dateClock node
-        // instead of a constant (date.md §6).
-        const clock = dateClockLiteral(e.literal.text, params);
-        if (clock !== null) return clock;
-        return {
-          node: { kind: "constDate", value: parseDate(e.literal.text) },
-          type: { kind: "date" },
-        };
-      }
+      // A string literal is text by default (collation C). A TIMESTAMPTZ context parses the
+      // datetime (22007/22008 — spec/design/timestamp.md). Any other context keeps it text; a type
+      // with no scalar member beside it (uuid, bytea, date, timestamp: builtin-registration.md §3.6
+      // item 5) adopts it on the host path, by the type's input.
       if (ctx !== null && isInterval(ctx)) {
         // A string adapts to an INTERVAL context (PostgreSQL's interval input,
         // 22007/22008 — spec/design/interval.md), like timestamp adaptation.
@@ -2438,7 +2412,19 @@ function resolveExtractExpr(
   // not validated — a documented narrow edge vs. PG).
   if (src.type.kind !== "null") {
     let probe: ExtractSrc;
-    switch (rtIsTime(src.type) ? "time" : rtIsInterval(src.type) ? "interval" : src.type.kind) {
+    switch (
+      rtIsTime(src.type)
+        ? "time"
+        : rtIsInterval(src.type)
+          ? "interval"
+          : rtIsDate(src.type)
+            ? "date"
+            : rtIsTimestamp(src.type)
+              ? "timestamp"
+              : rtIsTimestamptz(src.type)
+                ? "timestamptz"
+                : src.type.kind
+    ) {
       case "timestamp":
         probe = { kind: "ts", micros: 0n };
         break;
@@ -2462,7 +2448,7 @@ function resolveExtractExpr(
     }
     extractField(e.field, probe); // validate field-for-type (0A000 / 22023); value discarded
   }
-  params.nonimmutable ||= src.type.kind === "timestamptz" && e.field.toLowerCase() !== "epoch";
+  params.nonimmutable ||= rtIsTimestamptz(src.type) && e.field.toLowerCase() !== "epoch";
   return {
     node: { kind: "extract", field: e.field, value: src.node },
     type: { kind: "decimal" },
@@ -2665,11 +2651,15 @@ function resolveCastExpr(
           type: resultType,
         };
       }
-      // A bytea element has no scalar member (builtin-registration.md §3.6 item 5): its signature
-      // is its entry's, and of the scalar element casts it takes those every type takes, to text
-      // and bpchar.
+      // A bytea element, or an inline built-in's of an integer or the interval class (date, time,
+      // interval), has no scalar member (builtin-registration.md §3.6 item 5): its signature is its
+      // entry's, and of the scalar element casts it takes those every type takes, to text and
+      // bpchar. (A json-family element's are not built yet: 0A000.)
       const srcS = resolvedToScalar(inner.type.elem);
-      const srcSig: HostSig | null = srcS ?? (rtIsBytea(inner.type.elem) ? BYTEA_HOST : null);
+      const ie = inner.type.elem;
+      const srcSig: HostSig | null =
+        srcS ??
+        (rtIsBytea(ie) ? BYTEA_HOST : ie.kind === "host" && inlineDatetimeElem(ie.t) ? ie.t : null);
       if (srcSig !== null && elemCol.kind === "scalar") {
         // The element pair's entry in the cast registry (layout-classes.md §13.9): a preloaded one
         // casts each element by the scalar element cast (the pairs scalarPairCastable admits), a
@@ -2682,7 +2672,7 @@ function resolveCastExpr(
         const ce = lookupCast(hostRegistryOf(scope), srcSig, tgtHost ?? elemCol.scalar);
         if (ce !== null && ce.host === null && castable) {
           // timestamptz elements render in the session zone (STABLE).
-          params.nonimmutable ||= srcS === "timestamptz" && isText(elemCol.scalar);
+          params.nonimmutable ||= rtIsTimestamptz(inner.type.elem) && isText(elemCol.scalar);
           return {
             node: { kind: "arrayCast", toElem: elemCol, operand: inner.node, typmod },
             type: resultType,
@@ -2871,25 +2861,12 @@ function resolveCastExpr(
     throw engineError("cannot_coerce", `cannot cast type ${rtName(inner.type)} to ${ct.name}`);
   }
   const [target, typmod, varcharLen, temporal] = resolveTypeAndTypmod(e.typeName, e.typeMod);
-  // A timestamp(p) / timestamptz(p) / qualified-interval target rounds or cuts the converted value
-  // — PostgreSQL's timestamp_scale / interval_scale (timestamp.md §8, interval.md §6.1): a
-  // non-literal operand gets a scaling cast over its conversion.
-  const scale = (node: RExpr): RExpr =>
-    temporal === null
-      ? node
-      : { kind: "cast", target, typmod: null, varcharLen: null, temporal, operand: node };
   // A string LITERAL operand is coerced to the target at resolve — CAST('42' AS int), the same
   // primitive as the `type 'string'` typed literal (grammar.md §36, types.md §5). The ONLY
   // text→T cast admitted ahead of the general cast slice; a non-literal text operand still
   // falls through to the deferred 0A000 below. A varchar(n) target truncates the literal to n
   // code points (types.md §15).
   if (e.inner.kind === "literal" && e.inner.literal.kind === "text") {
-    // 'today'::date / CAST('now' AS date) — the clock-relative specials become the STABLE
-    // dateClock node, exactly like the ctx-adaptation form (date.md §6).
-    if (isDate(target)) {
-      const clock = dateClockLiteral(e.inner.literal.text, params);
-      if (clock !== null) return clock;
-    }
     const text = e.inner.literal.text;
     // The literal's input error points at the literal (PostgreSQL coerces it at parse time —
     // spec/design/error-fields.md §10.2).
@@ -2918,7 +2895,6 @@ function resolveCastExpr(
   }
   if (isText(target)) {
     const inner = resolve(scope, e.inner, e.inner.kind === "param" ? "text" : null, ag, params);
-    const ik = inner.type.kind;
     return {
       node: castToText(inner.node, inner.type, target, varcharLen, params),
       type: { kind: "text" },
@@ -2927,53 +2903,6 @@ function resolveCastExpr(
   // A boolean target (`CAST(x AS boolean)`, `x::boolean`) is the boolean cast slice
   // (spec/types/casts.toml, types.md §9). It needs the inner type to decide (only an i32 / NULL
   // / bool source is castable), so it is handled AFTER the inner is resolved, below.
-  // Datetime casts (timezones.md §9.3, types.md §5): a timestamp/timestamptz/date TARGET from
-  // another datetime family or from runtime text. A same-family cast is the identity; a
-  // cross-family or text cast becomes a dateConvert node (the zone-crossing ones read the session
-  // zone at eval); any other source is a forbidden pair (42804). A NULL operand adapts to the
-  // target.
-  if (isTimestamp(target) || isTimestamptz(target) || isDate(target)) {
-    if (e.inner.kind === "param") {
-      const pinner = resolve(scope, e.inner, target, ag, params);
-      return { node: scale(pinner.node), type: resolvedTypeOf(target) };
-    }
-    const inner = resolve(scope, e.inner, null, ag, params);
-    const toRt = resolvedTypeOf(target);
-    const ik = inner.type.kind;
-    if (ik === "null") return { node: inner.node, type: toRt };
-    if (
-      (ik === "timestamp" && isTimestamp(target)) ||
-      (ik === "timestamptz" && isTimestamptz(target))
-    ) {
-      return { node: scale(inner.node), type: inner.type };
-    }
-    if (ik === "date" && isDate(target)) {
-      return { node: inner.node, type: inner.type };
-    }
-    if (ik === "timestamp" || ik === "timestamptz" || ik === "date") {
-      params.nonimmutable ||= ik === "timestamptz" || isTimestamptz(target);
-      return {
-        node: scale({ kind: "dateConvert", inner: inner.node, to: target as DateConvertTo }),
-        type: toRt,
-      };
-    }
-    // A bpchar source reads its padded string the same way (bpchar.md §6).
-    if (ik === "text" || ik === "bpchar") {
-      // The runtime text → date / timestamp / timestamptz casts (date.md §6, types.md §5): a
-      // NON-literal text source (a string LITERAL operand was already folded by the
-      // literal-adaptation path above) parses per row via the literal's own parser (22007/22008
-      // per row); text → timestamptz reads an offset-less string in the session zone. STABLE,
-      // not immutable — like PostgreSQL's date_in / timestamp_in / timestamptz_in — so it flags
-      // the plan non-immutable (42P17 in an index expression).
-      params.nonimmutable = true;
-      return {
-        node: scale({ kind: "dateConvert", inner: inner.node, to: target as DateConvertTo }),
-        type: toRt,
-      };
-    }
-    if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
-    throw typeError(`cannot cast ${rtName(inner.type)} to ${canonicalName(target)}`);
-  }
   // A bind-parameter operand takes the cast TARGET as its inferred type — `$1::int` (and
   // `CAST($1 AS int)`) declares `$1` as int, the cast-target parameter-typing case
   // (spec/design/api.md §5, grammar.md §37). Every other operand resolves with NO literal
@@ -3057,17 +2986,6 @@ function resolveCastExpr(
       "feature_not_supported",
       `casting from ${inner.type.t.name} is not supported yet`,
     );
-  }
-  // Casting FROM a timestamp is likewise deferred (0A000).
-  if (inner.type.kind === "timestamp" || inner.type.kind === "timestamptz") {
-    throw engineError(
-      "feature_not_supported",
-      "casting from a timestamp type is not supported yet",
-    );
-  }
-  // Casting FROM a date is likewise deferred (0A000; date↔timestamp unblocks the cross-family comparison — date.md §4/§6).
-  if (inner.type.kind === "date") {
-    throw engineError("feature_not_supported", "casting from a date type is not supported yet");
   }
   // An enum casts only to text / varchar / itself (enum.md §2): 42846.
   if (inner.type.kind === "enum") throw enumCastError(inner.type, canonicalName(target));
@@ -4503,7 +4421,7 @@ export function resolveBuiltinBinary(
         const other = litIsLhs ? rhs : lhs;
         if (!isAdaptableOperand(other)) {
           const o = resolve(scope, other, null, ag, params);
-          if (o.type.kind === "timestamp" || o.type.kind === "timestamptz" || rtIsTime(o.type)) {
+          if (rtIsTimestamp(o.type) || rtIsTimestamptz(o.type) || rtIsTime(o.type)) {
             const l = reResolveUnder(scope, lit, INTERVAL_RT, null, ag, params);
             pre = litIsLhs
               ? { rl: l.node, lt: l.type, rr: o.node, rt: o.type }
@@ -5705,12 +5623,7 @@ export function resolveJsonPassing(
       ty.kind === "text"
     ) {
       value = r.node;
-    } else if (
-      ty.kind === "date" ||
-      rtIsTime(ty) ||
-      ty.kind === "timestamp" ||
-      ty.kind === "timestamptz"
-    ) {
+    } else if (rtIsDate(ty) || rtIsTime(ty) || rtIsTimestamp(ty) || rtIsTimestamptz(ty)) {
       throw unsupported("date/time");
     } else {
       value = toJsonb();
@@ -5866,9 +5779,10 @@ export function resolveScalarArrayOperands(
       rl = resolve(scope, lhs, h, ag, params);
     }
   }
-  // A bare string literal or parameter `x` beside an enum array takes the element's enum type
-  // (`'sad' = ANY(moods)`, enum.md §2).
-  if (ra.type.kind === "array" && ra.type.elem.kind === "enum") {
+  // A bare string literal or parameter `x` beside an enum or host-typed array takes the element's
+  // type (`'sad' = ANY(moods)`, enum.md §2; a date[]'s, read by its input, as the Go and Rust cores
+  // read it).
+  if (ra.type.kind === "array" && (ra.type.elem.kind === "enum" || ra.type.elem.kind === "host")) {
     const adopted = adoptContainerParam(scope, lhs, ra.type.elem, params);
     if (adopted !== null) rl = adopted;
   }
@@ -6417,11 +6331,6 @@ export function castToText(
     // bpchar → text strips the trailing spaces (bpchar.md §6).
     case "bpchar":
       return cast;
-    // timestamptz → text reads the session zone, so it is STABLE (42P17 in an index expression), as
-    // PG's timestamptz_out is.
-    case "timestamptz":
-      params.nonimmutable = true;
-      return cast;
     case "int":
     case "decimal":
     case "float":
@@ -6429,8 +6338,9 @@ export function castToText(
     // host → text / varchar(n) runs the type's output (host-types.md §5.1); immutable, and
     // trap-free with equal results for equal values (castTrapClass, layout-classes.md §13.1).
     case "host":
-    case "timestamp":
-    case "date":
+      // timestamptz → text reads the session zone, so it is STABLE (42P17 in an index expression),
+      // as PG's timestamptz_out is.
+      params.nonimmutable ||= rtIsTimestamptz(t);
       return cast;
     // array → text (spec/design/array.md §7): array_out renders {…} per row. Explicit only, like the
     // scalar casts above. Handled by arrayCast (toElem null). A timestamptz anywhere in the element

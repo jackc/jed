@@ -14,7 +14,11 @@ import { compareTextC } from "./value.ts";
 import { engineError } from "./errors.ts";
 import { crc32Ieee } from "./format.ts";
 import { lz4Compress, lz4Decompress } from "./lz4.ts";
-import { setTimestamptzInputHook } from "./engine_codec.ts";
+import {
+  setTimestamptzInputHook,
+  setTimestamptzZoneInputHook,
+  type ZoneReading,
+} from "./engine_codec.ts";
 import {
   NEG_INFINITY,
   POS_INFINITY,
@@ -763,12 +767,21 @@ export function localToInstantMicros(zr: ZoneRef, wallMicros: bigint): bigint {
 // behind the literal, typed-literal, cast-of-a-literal, assignment, and container (array/range/record
 // text) inputs. It meters nothing: a caller that evaluates per row charges the zone consult.
 export function parseTimestamptz(s: string, zr: ZoneRef): bigint {
-  return new InputZone(zr).parseTimestamptz(s);
+  return parseTimestamptzIn(s, zr).micros;
 }
 
 // The preloaded timestamptz's input is parseTimestamptz in UTC: an offset-less input read at +00,
 // never the session zone (layout-classes.md §13.7 7c item 1).
 setTimestamptzInputHook((s: string): bigint => parseTimestamptz(s, { fixed: true, off: 0 }));
+
+// parseTimestamptzIn reads s as a timestamptz, an offset-less wall clock in zone, and reports whether
+// it consulted the zone (timezones.md §9.3): timestamptz's codec zone input.
+export function parseTimestamptzIn(s: string, zone: ZoneRef): ZoneReading {
+  const parsed = parseTimestamptzInput(s);
+  if (!parsed.local) return { micros: parsed.micros, consulted: false };
+  return { micros: localToInstantMicros(zone, parsed.micros), consulted: true };
+}
+setTimestamptzZoneInputHook(parseTimestamptzIn);
 
 // InputZone is the zone a text input reads an offset-less timestamptz in — always the session zone
 // (timezones.md §9.3) — plus a record of whether any parse actually consulted it. Threaded through
@@ -790,14 +803,6 @@ export class InputZone {
   constructor(zone: ZoneRef, prop?: PropertyTable) {
     this.zone = zone;
     this.prop = prop;
-  }
-
-  // parseTimestamptz in this zone, recording a zone consult for an offset-less wall clock.
-  parseTimestamptz(s: string): bigint {
-    const parsed = parseTimestamptzInput(s);
-    if (!parsed.local) return parsed.micros;
-    this.consulted = true;
-    return localToInstantMicros(this.zone, parsed.micros);
   }
 }
 

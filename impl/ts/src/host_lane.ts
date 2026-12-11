@@ -23,15 +23,12 @@ import type { LayoutClass } from "./layout_gen.ts";
 import {
   boolValue,
   bpcharValue,
-  dateValue,
   float32Value,
   float64Value,
   intValue,
   jsonPathValue,
   jsonValue,
   textValue,
-  timestampValue,
-  timestamptzValue,
   type Value,
 } from "./value.ts";
 
@@ -600,16 +597,7 @@ export function laneResultValue(
     }
   }
   // An integer class.
-  // A host type's, or an integer-class built-in's with no scalar member (time's inline value).
+  // A host type's, or an integer-class built-in's with no scalar member (date's, time's inline value).
   if (host !== null) return intEntryValue(host, n);
-  switch (result) {
-    case "date":
-      return dateValue(n);
-    case "timestamp":
-      return timestampValue(n);
-    case "timestamptz":
-      return timestamptzValue(n);
-    default:
-      return intValue(n);
-  }
+  return intValue(n);
 }

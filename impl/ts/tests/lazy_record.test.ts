@@ -11,9 +11,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type ColField, type ColType, hostColType } from "../src/catalog.ts";
 import {
+  DATE_HOST,
   INTERVAL_HOST,
   JSON_HOST,
   JSONB_HOST,
+  TIMESTAMP_HOST,
+  TIMESTAMPTZ_HOST,
   UUID_HOST,
   uuidHostValue,
 } from "../src/host_type.ts";
@@ -101,9 +104,9 @@ test("inlineBodySpan matches the construct decode advance", () => {
     { ty: sc("varbytes"), v: byteaValue(new Uint8Array([0, 1, 2, 255, 254])) },
     // uuid is the preloaded host type (host-types.md §2.2): its column type and value forms.
     { ty: hostColType(UUID_HOST), v: uuidHostValue(new Uint8Array(16).fill(7)) },
-    { ty: sc("timestamp"), v: timestampValue(1700000000000000n) },
-    { ty: sc("timestamptz"), v: timestamptzValue(-42n) },
-    { ty: sc("date"), v: dateValue(-19000n) },
+    { ty: hostColType(TIMESTAMP_HOST), v: timestampValue(1700000000000000n) },
+    { ty: hostColType(TIMESTAMPTZ_HOST), v: timestamptzValue(-42n) },
+    { ty: hostColType(DATE_HOST), v: dateValue(-19000n) },
     { ty: hostColType(INTERVAL_HOST), v: intervalValue({ months: 14, days: -3, micros: 123456n }) },
     { ty: sc("f64"), v: float64Value(Math.PI) },
     { ty: sc("f32"), v: float32Value(-2.5) },

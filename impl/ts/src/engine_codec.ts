@@ -17,9 +17,10 @@ import { ENGINE_CODEC_ROWS, type EngineCodecRow } from "./kernels_gen.ts";
 import type { ScalarType, TemporalTypmod } from "./types.ts";
 import { parseUuid, renderUuid } from "./uuid.ts";
 import { decodeByteaLiteral, renderByteaHex } from "./bytea.ts";
-import { parseDate, renderDate } from "./date.ts";
+import { dateClockSpecial, parseDate, renderDate } from "./date.ts";
 import { adjustTimeForTypmod, isValidTime, parseTime, renderTime } from "./time.ts";
 import {
+  adjustTimestampForTypmod,
   MAX_TIMESTAMP_PRECISION,
   parseTimestamp,
   renderTimestamp,
@@ -44,6 +45,7 @@ import type { Meter } from "./cost.ts";
 import type { SqlState } from "./sqlstate.ts";
 import type { TypeMod } from "./ast.ts";
 import type { Value } from "./value.ts";
+import type { ZoneRef } from "./timezone.ts";
 
 // ---- hooks: the inputs and outputs owned by modules that import host_type.ts ------------------
 
@@ -52,6 +54,25 @@ let intInputHook: ((text: string, ty: ScalarType) => bigint) | null = null;
 
 export function setIntInputHook(f: (text: string, ty: ScalarType) => bigint): void {
   intInputHook = f;
+}
+
+// ZoneReading is a zone input's reading: the instant, and whether it consulted the zone (an
+// offset-less wall clock does, timezones.md §9.3).
+export interface ZoneReading {
+  micros: bigint;
+  consulted: boolean;
+}
+
+// ZoneInput is a codec's input under the session's time zone (timestamptz_in's): it reads text with
+// an offset-less wall clock in zone and reports the consult.
+export type ZoneInput = (text: string, zone: ZoneRef) => ZoneReading;
+
+// timestamptzZoneInputHook is timestamptz_in in a zone, parseTimestamptzIn (set by timezone.ts,
+// which owns it).
+let timestamptzZoneInputHook: ZoneInput | null = null;
+
+export function setTimestamptzZoneInputHook(f: ZoneInput): void {
+  timestamptzZoneInputHook = f;
 }
 
 // timestamptzInputHook is timestamptz_in in UTC, parseTimestamptz with an offset-less input read at
@@ -268,6 +289,11 @@ function decimalWidthOfTypmod(tm: Typmod): 0 | 2 | 4 | 8 | 16 {
 
 // ---- the codecs -------------------------------------------------------------------------------
 
+// ClockLiteral is a codec's classification of a literal naming the transaction clock
+// (EngineCodec.clockLiteral): the day offset from the clock's day, or the constant 'epoch'; null for
+// any other literal.
+export type ClockLiteral = (text: string) => { offsetDays: bigint; epoch: boolean } | null;
+
 // InlineValueKind is the value kind of an inline-only codec's values (EngineCodec.valueKind).
 export type InlineValueKind =
   | "text"
@@ -275,7 +301,10 @@ export type InlineValueKind =
   | "json"
   | "jsonb"
   | "jsonpath"
+  | "date"
   | "time"
+  | "timestamp"
+  | "timestamptz"
   | "interval";
 
 // EngineCodec is a codec's bound code: the input and output of every value form it serves.
@@ -328,6 +357,16 @@ export interface EngineCodec {
   // the typmod: an interval literal or stored string is read under its qualifier (`'5'` is 5 hours
   // under HOUR, interval.md §6.1). null for a codec whose typmod applies after the input.
   typmodInput: ((text: string, tm: TypmodParts) => Value) | null;
+  // zoneInput is the input a literal, a store, a cast from text or a bound parameter reads under the
+  // session's time zone: timestamptz_in reads an offset-less wall clock in the session zone and
+  // reports the consult (timezones.md §9.3) — the row's session_input, which the type-level input
+  // (intInput, UTC) does not read; null for every other codec.
+  zoneInput: ZoneInput | null;
+  // clockLiteral classifies a literal of the type that names the transaction clock rather than a
+  // value: date's 'today', 'now', 'tomorrow' and 'yesterday' (offsetDays from the clock's day in the
+  // session zone) and its constant 'epoch' (date.md §6), which a literal read takes ahead of the input
+  // (a STABLE node, never a folded constant); null for every other codec.
+  clockLiteral: ClockLiteral | null;
   // widthOfTypmod is the codec's rule from a typmod to a table column's slot width (decimal's,
   // layout-classes.md §14 item 11); null for every other codec.
   widthOfTypmod: WidthOfTypmod | null;
@@ -393,6 +432,8 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
     inlineTypmod: null,
     declTypmod: null,
     typmodInput: null,
+    zoneInput: null,
+    clockLiteral: null,
     widthOfTypmod: null,
     typmod: null,
   };
@@ -472,9 +513,21 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
       c.output = renderUuid;
       break;
     case "timestamp_io":
+      // A built-in timestamp's values keep their inline kind ({kind: "timestamp"}), stored as the
+      // int64 class's body; timestamp(p) rounds a value (timestamp.md §8).
       c.intInput = parseTimestamp;
       c.intOutput = renderTimestamp;
+      c.valueKind = "timestamp";
       c.selectLiteral = true;
+      c.inlineTypmod = (v: Value, tm: TypmodParts): Value => {
+        if (v.kind !== "timestamp" || tm.temporal === null || tm.temporal.precision === null) {
+          return v;
+        }
+        return {
+          kind: "timestamp",
+          micros: adjustTimestampForTypmod(v.micros, tm.temporal.precision),
+        };
+      };
       break;
     case "timestamptz_io":
       // timestamptz_in / timestamptz_out at the type level read no environment, so they take the
@@ -482,7 +535,23 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
       // zone (the row's session_input, timestamp.md §3).
       c.intInput = (text: string): bigint => timestamptzInputHook!(text);
       c.intOutput = renderTimestamptz;
+      // A cast, a literal, a store and a bound parameter read the session zone (zoneInput, the row's
+      // session_input). A built-in timestamptz's values keep their inline kind ({kind:
+      // "timestamptz"}), stored as the int64 class's body; timestamptz(p) rounds a value
+      // (timestamp.md §8).
+      c.zoneInput = (text: string, zone: ZoneRef): ZoneReading =>
+        timestamptzZoneInputHook!(text, zone);
+      c.valueKind = "timestamptz";
       c.selectLiteral = true;
+      c.inlineTypmod = (v: Value, tm: TypmodParts): Value => {
+        if (v.kind !== "timestamptz" || tm.temporal === null || tm.temporal.precision === null) {
+          return v;
+        }
+        return {
+          kind: "timestamptz",
+          micros: adjustTimestampForTypmod(v.micros, tm.temporal.precision),
+        };
+      };
       break;
     case "interval_io":
       // interval_in (interval.md §3's PostgreSQL subset) and interval_out (IntervalStyle postgres).
@@ -511,9 +580,13 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
       bindFloatCodec(c, "f64");
       break;
     case "date_io":
+      // A built-in date's values keep their inline kind ({kind: "date"}), stored as the int32 class's
+      // body; a literal may name the transaction clock's day (date.md §6).
       c.intInput = parseDate;
       c.intOutput = renderDate;
+      c.valueKind = "date";
       c.selectLiteral = true;
+      c.clockLiteral = dateClockSpecial;
       break;
     case "time_io":
       // A built-in time's values keep their inline kind ({kind: "time"}), stored as the int64 class's

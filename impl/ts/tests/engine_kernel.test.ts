@@ -27,7 +27,16 @@ import {
   type WindowPlan,
 } from "../src/executor.ts";
 import { hostCallNode } from "../src/host_resolve.ts";
-import { BYTEA_RT, INTERVAL_RT, JSON_RT, JSONB_RT, TIME_RT, UUID_RT } from "../src/host_type.ts";
+import {
+  BYTEA_RT,
+  DATE_RT,
+  INTERVAL_RT,
+  JSON_RT,
+  JSONB_RT,
+  TIME_RT,
+  TIMESTAMP_RT,
+  UUID_RT,
+} from "../src/host_type.ts";
 import { ENGINE_KERNEL_ROWS } from "../src/kernels_gen.ts";
 import {
   createMemoryDatabase,
@@ -654,9 +663,9 @@ test("every operator row names its kernels, and the operator lookup picks the ro
     ["+", INTERVAL_RT, nul, "interval_add"],
     ["*", INTERVAL_RT, nul, "interval_mul"],
     ["*", INTERVAL_RT, rt("i32"), "interval_mul"], // the i32 factor's implicit cast to f64
-    ["-", rt("timestamp"), nul, "timestamp_sub"],
-    ["-", rt("date"), nul, "date_sub"],
-    ["+", rt("date"), nul, "ambiguous"],
+    ["-", TIMESTAMP_RT, nul, "timestamp_sub"],
+    ["-", DATE_RT, nul, "date_sub"],
+    ["+", DATE_RT, nul, "ambiguous"],
     ["=", nul, nul, "ambiguous"],
     ["+", rt("boolean"), rt("i32"), ""],
     ["+", rt("i16"), rt("i64"), "int64_add"], // a per-pair operator (int28pl) runs at its pair

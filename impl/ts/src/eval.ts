@@ -69,7 +69,6 @@ import {
 import { parseNameText } from "./parser.ts";
 import {
   adjustIntervalTypmod,
-  adjustTimestampTypmod,
   castArrayTypmod,
   bpcharCastToLen,
   coerceForStore,
@@ -171,8 +170,6 @@ import {
   isInterval,
   isText,
   isBpchar,
-  isTimestamp,
-  isTimestamptz,
 } from "./types.ts";
 import {
   age,
@@ -209,6 +206,7 @@ import {
   hostOutput,
   isByteaValue,
   parseTypeInput,
+  parseTypeInputIn,
   uuidHostValue,
 } from "./host_type.ts";
 import { evalHostTypmod } from "./host_typmod.ts";
@@ -941,18 +939,11 @@ function applyCast(e: Of<"cast">, v0: Value, env: EvalEnv, m: Meter): Value {
   return out;
 }
 
-// evalTemporalCast is a cast to a timestamp(p) / timestamptz(p) / qualified interval target: a
-// value already of the type is rounded / cut (the typmod scaling Cast — timestamp.md §8, interval.md
-// §6.1). A runtime text is read WITHOUT the qualifier and then cut to it, as PostgreSQL's
+// evalTemporalCast is a cast to a qualified interval target: a value already of the type is cut (the
+// typmod scaling Cast — interval.md §6.1). A runtime text is read WITHOUT the qualifier and then cut to it, as PostgreSQL's
 // CoerceViaIO + interval_scale does — only a literal or an assigned/record string is read under the
 // qualifier.
 function evalTemporalCast(v: Value, target: ScalarType, tm: TemporalTypmod): Value {
-  if (v.kind === "timestamp" && target === "timestamp") {
-    return timestampValue(adjustTimestampTypmod(v.micros, tm));
-  }
-  if (v.kind === "timestamptz" && target === "timestamptz") {
-    return timestamptzValue(adjustTimestampTypmod(v.micros, tm));
-  }
   if (v.kind === "interval" && target === "intervalcarrier") {
     return intervalValue(adjustIntervalTypmod(v.iv, tm));
   }
@@ -1000,9 +991,9 @@ function arrayHasScalarElems(a: Value[], toElem: ColType | null): boolean {
       case "bpchar":
         return isBpchar(s);
       case "timestamp":
-        return s === "timestamp";
+        return toElem.host?.valueKind === "timestamp";
       case "timestamptz":
-        return s === "timestamptz";
+        return toElem.host?.valueKind === "timestamptz";
       case "time":
         return toElem.host?.valueKind === "time";
       case "interval":
@@ -1256,8 +1247,15 @@ function applyArith(e: Of<"arith">, a: Value, b: Value, _env: EvalEnv, m: Meter)
     }
     throw typeError("internal: bad temporal-difference operands");
   }
-  if (isTimestamp(e.result) || isTimestamptz(e.result)) {
-    // timestamp[tz] ± interval → timestamp[tz] (calendar month-add; interval + ts commutes).
+  if (
+    a.kind === "timestamp" ||
+    b.kind === "timestamp" ||
+    a.kind === "timestamptz" ||
+    b.kind === "timestamptz"
+  ) {
+    // timestamp[tz] ± interval → timestamp[tz] (calendar month-add; interval + ts commutes;
+    // timestamp − timestamp is the interval result above). Found by the operands' kinds: timestamp
+    // has no scalar member (builtin-registration.md §3.6 item 5).
     let instant: bigint;
     let iv: Interval;
     if (a.kind === "interval") {
@@ -1267,7 +1265,7 @@ function applyArith(e: Of<"arith">, a: Value, b: Value, _env: EvalEnv, m: Meter)
       instant = (a as { micros: bigint }).micros;
       iv = (b as { iv: Interval }).iv;
     }
-    if (isTimestamptz(e.result)) {
+    if (a.kind === "timestamptz" || b.kind === "timestamptz") {
       // A timestamptz shifts in the SESSION zone (PG timestamptz_pl_interval; interval.md §5): its
       // months/days steps each consult the zone, charged one timezone unit apiece before the shift
       // runs (cost.md, the AT TIME ZONE unit).
@@ -4580,6 +4578,8 @@ function castIntoEntry(v: Value, h: HostTypeEntry, env: EvalEnv, m: Meter): Valu
   // jsonb_out's canonical text is well-formed json, so the input's check is skipped.
   if (v.kind === "jsonb" && h.valueKind === "json") return jsonValue(jsonbOut(v.node));
   const text = scalarToText(v, env, m);
+  // timestamptz's input reads an offset-less wall clock in the session zone (timezones.md §9.3).
+  if (h.zoneInput !== null) return parseTypeInputIn(h, text, env.exec.inputZone());
   if (h.sessionInput !== null) {
     return {
       kind: h.valueKind,

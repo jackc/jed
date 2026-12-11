@@ -40,6 +40,9 @@ import {
   engineCodecNamed,
   hostCodecError,
   type InlineValueKind,
+  type ClockLiteral,
+  type ZoneInput,
+  type ZoneReading,
   type SessionInput,
   type PreloadedDecimalIO,
   type PreloadedFloatIO,
@@ -57,7 +60,7 @@ import type { Interval } from "./interval.ts";
 import type { Typmod } from "./resolve.ts";
 import type { JsonNode } from "./json.ts";
 import type { SqlState } from "./sqlstate.ts";
-import type { PropertyTable } from "./collation.ts";
+import type { InputZone } from "./timezone.ts";
 import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
 
 // HostTypeInput parses a host type's text form into its canonical body; it throws to fail. A thrown
@@ -405,6 +408,8 @@ export type Preload = {
   inlineTypmod?: (v: Value, tm: TypmodParts) => Value;
   declTypmod?: (tm: TypeMod) => TypmodParts;
   typmodInput?: (text: string, tm: TypmodParts) => Value;
+  clockLiteral?: ClockLiteral;
+  zoneInput?: ZoneInput;
   typmod?: PreloadedTypmod;
 };
 
@@ -509,6 +514,12 @@ export class HostTypeEntry {
   // typmodInput is its codec's input under a declared typmod (an interval read under its qualifier,
   // interval.md §6.1); null where the typmod applies after the input.
   readonly typmodInput: ((text: string, tm: TypmodParts) => Value) | null;
+  // zoneInput is its codec's input under the session's time zone (timestamptz's, EngineCodec); null
+  // for every other entry.
+  readonly zoneInput: ZoneInput | null;
+  // clockLiteral is its codec's classification of a literal naming the transaction clock (date's
+  // 'today'); null for none.
+  readonly clockLiteral: ClockLiteral | null;
   // The preloaded jsonb's input and output (layout-classes.md §13.7 7j; null otherwise): its values
   // stay inline ({kind: "jsonb"}), and no host type claims the class, so they have no API type.
   readonly jsonbInput: ((text: string) => JsonNode) | null;
@@ -639,6 +650,8 @@ export class HostTypeEntry {
     this.inlineTypmod = preload?.inlineTypmod ?? null;
     this.declTypmodIn = preload?.declTypmod ?? null;
     this.typmodInput = preload?.typmodInput ?? null;
+    this.clockLiteral = preload?.clockLiteral ?? null;
+    this.zoneInput = preload?.zoneInput ?? null;
     this.kind = layout.kind;
     this.key = key;
     this.customKey = layout.kind === HOST_KIND_CUSTOM_KEY;
@@ -739,15 +752,35 @@ export class HostTypeEntry {
     return this.declTypmodIn(tm);
   }
 
+  // clockRelative reports a literal of the type naming a moment of the transaction clock (date's
+  // 'today', 'now', 'tomorrow', 'yesterday'; not 'epoch', a constant — date.md §6).
+  clockRelative(text: string): boolean {
+    if (this.clockLiteral === null) return false;
+    const sp = this.clockLiteral(text);
+    return sp !== null && !sp.epoch;
+  }
+
+  // clockSpecial reports a literal of the type naming the transaction clock or its constant 'epoch'
+  // (date.md §6).
+  clockSpecial(text: string): boolean {
+    return this.clockLiteral !== null && this.clockLiteral(text) !== null;
+  }
+
   // readUnderTypmod reads text as a value of the type under declared typmod tm: its codec's typmod
   // input where it has one (an interval under its qualifier, interval.md §6.1), else its input in a
-  // session whose casing table is prop (parseTypeInputIn). It never applies inlineTypmod: a time(p)
-  // field's text is read as written.
-  readUnderTypmod(text: string, tm: TypmodParts | null, prop: PropertyTable | undefined): Value {
+  // session iz (parseTypeInputIn), with the typmod then applied (timestamp(p) and time(p) round,
+  // timestamp.md §8).
+  readUnderTypmod(text: string, tm: TypmodParts | null, iz: InputZone | undefined): Value {
     if (this.typmodInput !== null && tm !== null && !typmodPartsEmpty(tm)) {
       return this.typmodInput(text, tm);
     }
-    return parseTypeInputIn(this, text, prop);
+    return this.applyInlineTypmod(parseTypeInputIn(this, text, iz), tm);
+  }
+
+  // readsSession reports a type whose input reads the session (its casing table or its time zone): a
+  // codec with a session input or a zone input.
+  readsSession(): boolean {
+    return this.sessionInput !== null || this.zoneInput !== null;
   }
 
   // applyInlineTypmod applies a declared typmod tm to a built-in's inline value v by its codec's rule
@@ -804,6 +837,8 @@ export class HostTypeEntry {
             ...(this.inlineTypmod !== null ? { inlineTypmod: this.inlineTypmod } : {}),
             ...(this.declTypmodIn !== null ? { declTypmod: this.declTypmodIn } : {}),
             ...(this.typmodInput !== null ? { typmodInput: this.typmodInput } : {}),
+            ...(this.clockLiteral !== null ? { clockLiteral: this.clockLiteral } : {}),
+            ...(this.zoneInput !== null ? { zoneInput: this.zoneInput } : {}),
             ...(this.typmodPacking !== null ? { typmod: this.typmodPacking } : {}),
           }
         : null,
@@ -1074,6 +1109,33 @@ export function rtIsTime(t: ResolvedType): boolean {
   return t.kind === "host" && t.t === TIME_HOST;
 }
 
+// DATE_RT is date's resolved type: its preloaded entry, as time's is (builtin-registration.md §3.6
+// item 5).
+export const DATE_RT: ResolvedType = { kind: "host", t: DATE_HOST };
+
+// rtIsDate reports the resolved date type: its preloaded entry.
+export function rtIsDate(t: ResolvedType): boolean {
+  return t.kind === "host" && t.t === DATE_HOST;
+}
+
+// TIMESTAMP_RT is timestamp's resolved type: its preloaded entry (builtin-registration.md §3.6
+// item 5).
+export const TIMESTAMP_RT: ResolvedType = { kind: "host", t: TIMESTAMP_HOST };
+
+// rtIsTimestamp reports the resolved timestamp type: its preloaded entry.
+export function rtIsTimestamp(t: ResolvedType): boolean {
+  return t.kind === "host" && t.t === TIMESTAMP_HOST;
+}
+
+// TIMESTAMPTZ_RT is timestamptz's resolved type: its preloaded entry (builtin-registration.md §3.6
+// item 5).
+export const TIMESTAMPTZ_RT: ResolvedType = { kind: "host", t: TIMESTAMPTZ_HOST };
+
+// rtIsTimestamptz reports the resolved timestamptz type: its preloaded entry.
+export function rtIsTimestamptz(t: ResolvedType): boolean {
+  return t.kind === "host" && t.t === TIMESTAMPTZ_HOST;
+}
+
 // BOOL_HOST is the preloaded `boolean` (layout-classes.md §13.7 7d, host-types.md §2.2): class bool,
 // persisted as stable type code 5. Its values stay inline ({kind: "bool"}).
 export const BOOL_HOST: HostTypeEntry = builtinEntry("boolean");
@@ -1183,12 +1245,6 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
       return I32_HOST;
     case "i64":
       return I64_HOST;
-    case "date":
-      return DATE_HOST;
-    case "timestamp":
-      return TIMESTAMP_HOST;
-    case "timestamptz":
-      return TIMESTAMPTZ_HOST;
     case "f32":
       return F32_HOST;
     case "f64":
@@ -1596,6 +1652,9 @@ export function intEntryValue(e: HostTypeEntry, n: bigint): Value {
 // kind over n (time's {kind: "time"}; builtin-registration.md §3.6 item 5).
 export function inlineIntValue(e: HostTypeEntry, n: bigint): Value {
   if (e.valueKind === "time") return { kind: "time", micros: n };
+  if (e.valueKind === "date") return { kind: "date", days: n };
+  if (e.valueKind === "timestamp") return { kind: "timestamp", micros: n };
+  if (e.valueKind === "timestamptz") return { kind: "timestamptz", micros: n };
   throw new Error(`BUG: no integer inline value kind for ${e.name}`);
 }
 
@@ -1852,19 +1911,26 @@ export function parseHost(e: HostTypeEntry, text: string): HostValue {
   return hostValueOf(e, body);
 }
 
-// parseTypeInputIn is parseTypeInput for a cast or a literal read in a session whose casing table is
-// prop (undefined: the ASCII table): a type whose codec has a session input (jsonpath's,
-// builtin-registration.md §3.6 item 5) reads text under prop, unmetered; any other type is
-// parseTypeInput.
-export function parseTypeInputIn(
-  e: HostTypeEntry,
-  text: string,
-  prop: PropertyTable | undefined,
-): Value {
+// parseTypeInputIn is parseTypeInput for a cast, a literal, a store or a bound parameter read in
+// session iz (undefined: none — the ASCII casing table, UTC): a type whose codec reads the session
+// (builtin-registration.md §3.6 item 5) reads text under it — jsonpath's compile under iz's casing
+// table, unmetered; timestamptz's offset-less wall clock in iz's zone, the consult recorded in iz
+// (timezones.md §9.3); any other type is parseTypeInput.
+export function parseTypeInputIn(e: HostTypeEntry, text: string, iz: InputZone | undefined): Value {
+  if (e.zoneInput !== null && iz !== undefined) {
+    let r: ZoneReading;
+    try {
+      r = e.zoneInput(text, iz.zone);
+    } catch (err) {
+      throw hostInputErr(e, text, err);
+    }
+    if (r.consulted) iz.consulted = true;
+    return intEntryValue(e, r.micros);
+  }
   if (e.sessionInput === null) return parseTypeInput(e, text);
   let out: string;
   try {
-    out = e.sessionInput(text, prop, null);
+    out = e.sessionInput(text, iz?.prop, null);
   } catch (err) {
     throw hostInputErr(e, text, err);
   }
@@ -1906,18 +1972,10 @@ export function parseTypeInput(e: HostTypeEntry, text: string): Value {
   if (e.intervalInput !== null) return { kind: "interval", iv: e.intervalInput(text) };
   const n = e.intInput!(text);
   e.checkInt(n);
-  // An integer-class built-in with no scalar member (time) keeps its codec's inline kind.
+  // An integer-class built-in with no scalar member (date, time, timestamp, timestamptz) keeps its
+  // codec's inline kind.
   if (e.valueKind !== null) return inlineIntValue(e, n);
-  switch (e.scalar) {
-    case "date":
-      return { kind: "date", days: n };
-    case "timestamp":
-      return { kind: "timestamp", micros: n };
-    case "timestamptz":
-      return { kind: "timestamptz", micros: n };
-    default:
-      return { kind: "int", int: n };
-  }
+  return { kind: "int", int: n };
 }
 
 // ---- persisted identities ---------------------------------------------------------------------
@@ -2281,6 +2339,8 @@ function newEntry(
       ...(codec.inlineTypmod !== null ? { inlineTypmod: codec.inlineTypmod } : {}),
       ...(codec.declTypmod !== null ? { declTypmod: codec.declTypmod } : {}),
       ...(codec.typmodInput !== null ? { typmodInput: codec.typmodInput } : {}),
+      ...(codec.clockLiteral !== null ? { clockLiteral: codec.clockLiteral } : {}),
+      ...(codec.zoneInput !== null ? { zoneInput: codec.zoneInput } : {}),
       ...(codec.typmod !== null ? { typmod: codec.typmod } : {}),
     },
     key,

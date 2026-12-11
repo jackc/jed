@@ -791,8 +791,14 @@ function compileSpanAtom(
         if (isText(es) && v.kind === "text") fits = UTF8.encode(v.text).length <= 0xffff;
         else if (isVarbytesCarrier(es) && isByteaValue(v)) fits = v.body.length <= 0xffff;
         else if (isInteger(es) && v.kind === "int") fits = inRange(es, v.int);
-        // A temporal element of the column's own type: every value of it has a body.
-        else if (!isInteger(es) && t.elem.host === undefined && v.kind === es) fits = true;
+        // A built-in's inline element of the column's own type (a date's, a timestamptz's,
+        // builtin-registration.md §3.6 item 5): every value of it has a body.
+        else if (
+          t.elem.host !== undefined &&
+          t.elem.host.valueKind !== null &&
+          v.kind === t.elem.host.valueKind
+        )
+          fits = true;
         // An integer-class host element is its lane value, encoded as the integer of its class
         // (host-types.md §3).
         else if (

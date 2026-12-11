@@ -82,13 +82,6 @@ export function rangeElemResolved(e: RangeElem): ResolvedType {
   return rangeElemTable()[e]!.rt;
 }
 
-// rangeElemHint is the scalar context a range's element offers a bound or element operand (a literal
-// or $N adapts to it); null for an element with no scalar member.
-export function rangeElemHint(e: RangeElem): ScalarType | null {
-  const c = rangeElemCol(e);
-  return c.kind === "scalar" && c.host === undefined ? c.scalar : null;
-}
-
 // rangeElemCarrier is the scalar the element's values are carried, keyed and compared as: its own
 // scalar, or its class's carrier.
 function rangeElemCarrier(e: RangeElem): ScalarType {
@@ -138,12 +131,6 @@ export function rangeElemOfResolved(t: ResolvedType): RangeElem | undefined {
       return rangeElemNamed(canonicalName(t.ty));
     case "decimal":
       return rangeElemNamed("decimal");
-    case "timestamp":
-      return rangeElemNamed("timestamp");
-    case "timestamptz":
-      return rangeElemNamed("timestamptz");
-    case "date":
-      return rangeElemNamed("date");
     default:
       return undefined;
   }

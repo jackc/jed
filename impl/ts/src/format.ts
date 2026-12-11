@@ -261,10 +261,7 @@ import {
   isVarbytesCarrier,
   isTextLike,
   isBpchar,
-  isTimestamp,
-  isTimestamptz,
   isInterval,
-  isDate,
   isBytesCarrier,
   isJsonbCarrier,
   rangeT,
@@ -303,12 +300,9 @@ import {
   float64Value,
   intValue,
   intervalValue,
-  dateValue,
   nullValue,
   textValue,
   bpcharValue,
-  timestampValue,
-  timestamptzValue,
   jsonbValue,
 } from "./value.ts";
 import { type JsonNode, MAX_JSON_DEPTH } from "./json.ts";
@@ -1500,15 +1494,6 @@ function arrElemWidth(ty: ColType): number {
 // two timestamps, whose bodies are all the int-be-signflip codec.
 function packedArrayElemWidth(s: ScalarType): number {
   return classInteger(s) ? classBodyWidth(s) : 0;
-}
-
-// intClassValue is the value of an integer-class scalar s whose body decodes to n: the value kind is
-// the type's, the payload the integer itself.
-function intClassValue(s: ScalarType, n: bigint): Value {
-  if (isDate(s)) return dateValue(n);
-  if (isTimestamp(s)) return timestampValue(n);
-  if (isTimestamptz(s)) return timestamptzValue(n);
-  return intValue(n);
 }
 
 // forSlotValue is a base-plus-offsets column's present value as the signed integer its slot holds.
@@ -9734,9 +9719,6 @@ function paxForValue(ty: ColType, r: FixedRegion, payload: Uint8Array, i: number
   if (ty.kind === "scalar" && ty.fixedDec !== undefined) {
     return decimalValue(Decimal.fromUnscaledNumber(x, ty.fixedDec.scale));
   }
-  if (ty.kind === "scalar" && isDate(ty.scalar)) return dateValue(BigInt(x));
-  if (ty.kind === "scalar" && isTimestamp(ty.scalar)) return timestampValue(BigInt(x));
-  if (ty.kind === "scalar" && isTimestamptz(ty.scalar)) return timestamptzValue(BigInt(x));
   return intValue(BigInt(x));
 }
 
@@ -9921,16 +9903,13 @@ function paxArrValue(payload: Uint8Array, r: ArrRegion, i: number, ty: ColType):
     }
   }
   // An integer-class host element type wraps each integer as its host value (host-types.md §8); a
-  // temporal element type (date, time, the two timestamps — integer layout classes) builds a value of
-  // its own kind from the integer its body is.
+  // temporal element type (date, time, the two timestamps — integer-class built-ins with no scalar
+  // member) builds a value of its own kind from the integer its body is.
   const elem = ty.kind === "array" && ty.elem.kind === "scalar" ? ty.elem : undefined;
   const host = elem?.host;
   if (host !== undefined) {
     for (let e = 0; e < cnt; e++)
       elements[e] = storedIntValueOf(host, (elements[e] as { int: bigint }).int);
-  } else if (elem !== undefined && !isInteger(elem.scalar)) {
-    for (let e = 0; e < cnt; e++)
-      elements[e] = intClassValue(elem.scalar, (elements[e] as { int: bigint }).int);
   }
   return { kind: "array", dims: [cnt], lbounds: [1], elements };
 }
@@ -11774,10 +11753,6 @@ function readInlineScalar(ty: ScalarType, buf: Uint8Array, cur: Cursor, mode: De
     const b = take(buf, cur, 4);
     return float32Value(new DataView(b.buffer, b.byteOffset, b.byteLength).getFloat32(0, false));
   }
-  if (isTimestamp(ty)) return timestampValue(readIntBody(ty, buf, cur));
-  if (isTimestamptz(ty)) return timestamptzValue(readIntBody(ty, buf, cur));
-  // A date is a 4-byte i32 day count, same order-preserving codec as i32 (spec/design/date.md).
-  if (isDate(ty)) return dateValue(readIntBody(ty, buf, cur));
   if (isInterval(ty)) {
     // Fixed 16-byte body: i32 months + i32 days + i64 micros, big-endian (no sign-flip).
     const b = take(buf, cur, 16);

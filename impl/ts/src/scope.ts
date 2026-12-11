@@ -77,7 +77,6 @@ import {
   recordT,
   isBool,
   isVarbytesCarrier,
-  isDate,
   isDecimal,
   isFloat,
   isInteger,
@@ -85,8 +84,6 @@ import {
   isJsonbCarrier,
   isText,
   isBpchar,
-  isTimestamp,
-  isTimestamptz,
   isBytesCarrier,
   hostT,
   withHostTypmod,
@@ -1097,9 +1094,6 @@ export function resolvedTypeOf(ty: ScalarType): ResolvedType {
   if (isBytesCarrier(ty) || isVarbytesCarrier(ty) || isJsonbCarrier(ty)) {
     throw new Error(`BUG: the ${ty} class carrier has no resolved type`);
   }
-  if (isTimestamp(ty)) return { kind: "timestamp" };
-  if (isTimestamptz(ty)) return { kind: "timestamptz" };
-  if (isDate(ty)) return { kind: "date" };
   // The interval class's carrier (a node computing an interval) is its one type's
   // (builtin-registration.md §3.6 item 5).
   if (isInterval(ty)) return INTERVAL_RT;
@@ -1179,12 +1173,6 @@ export function rtName(t: ResolvedType): string {
       return "bpchar";
     case "decimal":
       return "decimal";
-    case "timestamp":
-      return "timestamp";
-    case "timestamptz":
-      return "timestamptz";
-    case "date":
-      return "date";
     case "composite":
       // A named composite is its type name; an anonymous ROW(...) is `record` (PG).
       return t.name ?? "record";
@@ -2068,12 +2056,6 @@ export function typeFromResolved(rt: ResolvedType): Type {
       return scalarT("bpchar");
     case "decimal":
       return scalarT("decimal");
-    case "timestamp":
-      return scalarT("timestamp");
-    case "timestamptz":
-      return scalarT("timestamptz");
-    case "date":
-      return scalarT("date");
     case "composite":
       if (rt.name !== null) return compositeT(rt.name);
       return recordT(rt.fields.map((f) => ({ name: f.name, ty: typeFromResolved(f.type) })));
@@ -3850,8 +3832,8 @@ export function renderRExpr(e: RExpr): string {
     case "extract":
       return `extract(${e.field} from ${renderRExpr(e.value)})`;
     case "dateConvert":
-      // Into time or interval, which have no scalar member: the entry's name, its value kind.
-      return `cast(${renderRExpr(e.inner)} as ${e.to === "time" || e.to === "interval" ? e.to : canonicalName(e.to)})`;
+      // Into a datetime type, which has no scalar member: the entry's name, its value kind.
+      return `cast(${renderRExpr(e.inner)} as ${e.to})`;
     case "dateClock":
       return `date_clock(${e.offsetDays})`;
     case "coalesce":

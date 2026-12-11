@@ -38,6 +38,7 @@ import {
   sigEqual,
   sigNodeScalar,
   sigIsRegistered,
+  rtIsTimestamptz,
 } from "./host_type.ts";
 import { RESERVED_OPERATOR_ROWS } from "./kernels_gen.ts";
 import { isOperatorSymbol, operatorToken } from "./lexer.ts";
@@ -469,7 +470,7 @@ export function resolveArithmeticOperator(
   // timestamptz ± interval shifts in the session zone (interval.md §5), so it depends on the session
   // zone — nonimmutable (42P17 in an index expression) — unless the interval is a constant pure
   // time-of-day span (index-dependencies.md).
-  if (bound.type.kind === "timestamptz" && !zonelessIntervalShift(l, r)) {
+  if (rtIsTimestamptz(bound.type) && !zonelessIntervalShift(l, r)) {
     params.nonimmutable = true;
   }
   return bound;

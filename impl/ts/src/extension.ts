@@ -1594,12 +1594,6 @@ export function valueMatchesResult(v: Value, sig: HostSig): boolean {
       return ty === "bpchar";
     case "decimal":
       return ty === "decimal";
-    case "timestamp":
-      return ty === "timestamp";
-    case "timestamptz":
-      return ty === "timestamptz";
-    case "date":
-      return ty === "date";
     default:
       // composite / array / range / unfetched: a host scalar function declares a scalar result.
       return false;

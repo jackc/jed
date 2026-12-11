@@ -48,7 +48,15 @@ function stateOf(f: () => unknown): string {
 
 // Every codec row is bound, and every built-in type's entry takes its codec's code.
 test("every engine codec is bound and every built-in names its own", () => {
-  for (const c of ENGINE_CODECS) assert.ok(codecBound(c), `codec ${c.row.name} has no binder`);
+  for (const c of ENGINE_CODECS) {
+    assert.ok(codecBound(c), `codec ${c.row.name} has no binder`);
+    // The row's session_input is a zone input: the codec reads the session's time zone.
+    assert.equal(
+      c.row.sessionInput,
+      c.zoneInput !== null,
+      `codec ${c.row.name}: session_input vs zone input bound`,
+    );
+  }
   for (const row of SCALAR_LAYOUTS) {
     const codecs = ENGINE_CODECS.filter((c) => c.row.builtin === row.id);
     assert.equal(codecs.length, 1, `built-in type ${row.id} names one codec`);

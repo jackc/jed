@@ -37,6 +37,11 @@ import {
   JSONPATH_HOST,
 } from "./host_type.ts";
 
+// ScalarType's members are the nine role types (the integer, text, bpchar, boolean, decimal and float
+// built-ins the engine reaches by role) and the four class carriers (bytes, varbytes, jsonbcarrier,
+// intervalcarrier). Every other built-in — uuid, bytea, json, jsonb, jsonpath, date, time, timestamp,
+// timestamptz, interval — has no scalar member: it is its preloaded entry alone, as a host type is
+// (builtin-registration.md §3.6 item 5).
 export type ScalarType =
   | "i16"
   | "i32"
@@ -46,9 +51,6 @@ export type ScalarType =
   | "text"
   | "boolean"
   | "decimal"
-  | "timestamp"
-  | "timestamptz"
-  | "date"
   // The blank-padded character type `bpchar` — `char(n)` / `character(n)` (spec/design/bpchar.md).
   // A text-shaped value (the same codec, leaf layout and length typmod slot as text, on-disk type
   // code 23) whose trailing spaces are insignificant to comparison, hashing and keys. The `char(n)`
@@ -85,9 +87,6 @@ export const ALL_SCALAR_TYPES: readonly ScalarType[] = [
   "text",
   "boolean",
   "decimal",
-  "timestamp",
-  "timestamptz",
-  "date",
   "bpchar",
 ];
 
@@ -163,25 +162,10 @@ export function isBytesCarrier(t: ScalarType): boolean {
   return t === "bytes";
 }
 
-// isTimestamp reports whether this is the zoneless timestamp type (spec/design/timestamp.md).
-export function isTimestamp(t: ScalarType): boolean {
-  return t === "timestamp";
-}
-
-// isTimestamptz reports whether this is the UTC-instant timestamptz type.
-export function isTimestamptz(t: ScalarType): boolean {
-  return t === "timestamptz";
-}
-
 // isInterval reports the interval class's storage carrier: an interval column's scalar, and the
 // computing type of a node whose result is an interval (builtin-registration.md §3.6 item 5).
 export function isInterval(t: ScalarType): boolean {
   return t === "intervalcarrier";
-}
-
-// isDate reports whether this is the date (calendar date) type (spec/design/date.md).
-export function isDate(t: ScalarType): boolean {
-  return t === "date";
 }
 
 // isJsonbCarrier reports the jsonb class's storage carrier: a jsonb column's scalar
@@ -225,10 +209,6 @@ export function btreeOpclass(t: ScalarType): string | null {
     case "varbytes":
     case "jsonbcarrier":
       return null;
-    case "timestamp":
-      return "timestamp_ops";
-    case "timestamptz":
-      return "timestamptz_ops";
     case "intervalcarrier":
       // The interval class's carrier: its one type's class (no host claims the class).
       return "interval_ops";
@@ -236,8 +216,6 @@ export function btreeOpclass(t: ScalarType): string | null {
       return "float4_ops";
     case "f64":
       return "float8_ops";
-    case "date":
-      return "date_ops";
     case "bpchar":
       return "bpchar_ops";
   }
@@ -300,14 +278,6 @@ export function scalarTypeFromName(name: string): ScalarType | undefined {
     case "numeric":
     case "dec":
       return "decimal";
-    case "timestamp":
-    case "timestamp without time zone":
-      return "timestamp";
-    case "timestamptz":
-    case "timestamp with time zone":
-      return "timestamptz";
-    case "date":
-      return "date";
     // The unbounded blank-padded type (bpchar.md §1). The `char` / `character` / `nchar` spellings
     // are type-grammar keywords the parser turns into `bpchar` with a length, so a quoted "char"
     // reaches here as an unknown name.
@@ -364,13 +334,8 @@ export function minOf(t: ScalarType): bigint {
     case "bytes":
     case "varbytes":
       throw new Error("a bytes class carrier has no integer range");
-    case "timestamp":
-    case "timestamptz":
-      throw new Error("timestamp has no integer range");
     case "intervalcarrier":
       throw new Error("interval has no integer range");
-    case "date":
-      throw new Error("date has no integer range");
     case "jsonbcarrier":
       throw new Error("the jsonb class carrier has no integer range");
   }
@@ -398,13 +363,8 @@ export function maxOf(t: ScalarType): bigint {
     case "bytes":
     case "varbytes":
       throw new Error("a bytes class carrier has no integer range");
-    case "timestamp":
-    case "timestamptz":
-      throw new Error("timestamp has no integer range");
     case "intervalcarrier":
       throw new Error("interval has no integer range");
-    case "date":
-      throw new Error("date has no integer range");
     case "jsonbcarrier":
       throw new Error("the jsonb class carrier has no integer range");
   }
@@ -433,13 +393,8 @@ export function rank(t: ScalarType): number {
     case "bytes":
     case "varbytes":
       throw new Error("a bytes class carrier has no promotion rank");
-    case "timestamp":
-    case "timestamptz":
-      throw new Error("timestamp has no promotion rank");
     case "intervalcarrier":
       throw new Error("interval has no promotion rank");
-    case "date":
-      throw new Error("date has no promotion rank");
     case "jsonbcarrier":
       throw new Error("the jsonb class carrier has no promotion rank");
   }
@@ -632,6 +587,62 @@ export function timeT(): Type {
   return timeType;
 }
 
+// dateT is the preloaded date type: its entry, with no scalar member (builtin-registration.md §3.6
+// item 5). Its values stay inline ({kind: "date"}, the value kind its codec names), stored as the
+// int32 class's body through that class's carrier. Built on first use, as uuidT.
+let dateType: Type | null = null;
+export function dateT(): Type {
+  if (dateType === null) {
+    dateType = {
+      kind: "host",
+      name: DATE_HOST.name,
+      componentId: DATE_HOST.componentId,
+      version: DATE_HOST.version,
+      layout: DATE_HOST.layout(),
+      entry: DATE_HOST,
+    };
+  }
+  return dateType;
+}
+
+// timestampT is the preloaded timestamp type: its entry, with no scalar member
+// (builtin-registration.md §3.6 item 5). Its values stay inline ({kind: "timestamp"}, the value kind
+// its codec names), stored as the int64 class's body through that class's carrier. Built on first
+// use, as uuidT.
+let timestampType: Type | null = null;
+export function timestampT(): Type {
+  if (timestampType === null) {
+    timestampType = {
+      kind: "host",
+      name: TIMESTAMP_HOST.name,
+      componentId: TIMESTAMP_HOST.componentId,
+      version: TIMESTAMP_HOST.version,
+      layout: TIMESTAMP_HOST.layout(),
+      entry: TIMESTAMP_HOST,
+    };
+  }
+  return timestampType;
+}
+
+// timestamptzT is the preloaded timestamptz type: its entry, with no scalar member
+// (builtin-registration.md §3.6 item 5). Its values stay inline ({kind: "timestamptz"}, the value
+// kind its codec names), stored as the int64 class's body through that class's carrier. Built on
+// first use, as uuidT.
+let timestamptzType: Type | null = null;
+export function timestamptzT(): Type {
+  if (timestamptzType === null) {
+    timestamptzType = {
+      kind: "host",
+      name: TIMESTAMPTZ_HOST.name,
+      componentId: TIMESTAMPTZ_HOST.componentId,
+      version: TIMESTAMPTZ_HOST.version,
+      layout: TIMESTAMPTZ_HOST.layout(),
+      entry: TIMESTAMPTZ_HOST,
+    };
+  }
+  return timestamptzType;
+}
+
 // intervalT is the preloaded interval type: its entry, with no scalar member (builtin-registration.md
 // §3.6 item 5). Its values stay inline ({kind: "interval"}, the value kind its codec names), stored as
 // the interval class's body through that class's carrier. Built on first use, as uuidT.
@@ -663,9 +674,6 @@ function inlineT(s: InlineScalar): Type {
       i16: { kind: "scalar", scalar: "i16", entry: I16_HOST },
       i32: { kind: "scalar", scalar: "i32", entry: I32_HOST },
       i64: { kind: "scalar", scalar: "i64", entry: I64_HOST },
-      date: { kind: "scalar", scalar: "date", entry: DATE_HOST },
-      timestamp: { kind: "scalar", scalar: "timestamp", entry: TIMESTAMP_HOST },
-      timestamptz: { kind: "scalar", scalar: "timestamptz", entry: TIMESTAMPTZ_HOST },
       boolean: { kind: "scalar", scalar: "boolean", entry: BOOL_HOST },
       f32: { kind: "scalar", scalar: "f32", entry: F32_HOST },
       f64: { kind: "scalar", scalar: "f64", entry: F64_HOST },
@@ -687,6 +695,9 @@ export function hostT(e: HostTypeEntry): Type {
   if (e === JSONB_HOST) return jsonbT();
   if (e === JSONPATH_HOST) return jsonpathT();
   if (e === TIME_HOST) return timeT();
+  if (e === DATE_HOST) return dateT();
+  if (e === TIMESTAMP_HOST) return timestampT();
+  if (e === TIMESTAMPTZ_HOST) return timestamptzT();
   if (e === INTERVAL_HOST) return intervalT();
   return {
     kind: "host",
@@ -1012,14 +1023,20 @@ export function typeIsCollatable(t: Type): boolean {
 export function typeIsBytea(t: Type): boolean {
   return t.kind === "host" && t.entry === BYTEA_HOST;
 }
+// typeIsTimestamp reports the timestamp type, its preloaded entry (builtin-registration.md §3.6
+// item 5; false for a composite or array).
 export function typeIsTimestamp(t: Type): boolean {
-  return t.kind === "scalar" && isTimestamp(t.scalar);
+  return t.kind === "host" && t.entry === TIMESTAMP_HOST;
 }
+// typeIsTimestamptz reports the timestamptz type, its preloaded entry (builtin-registration.md §3.6
+// item 5; false for a composite or array).
 export function typeIsTimestamptz(t: Type): boolean {
-  return t.kind === "scalar" && isTimestamptz(t.scalar);
+  return t.kind === "host" && t.entry === TIMESTAMPTZ_HOST;
 }
+// typeIsDate reports the date type, its preloaded entry (builtin-registration.md §3.6 item 5; false
+// for a composite or array).
 export function typeIsDate(t: Type): boolean {
-  return t.kind === "scalar" && isDate(t.scalar);
+  return t.kind === "host" && t.entry === DATE_HOST;
 }
 // typeIsTime reports the time type, its preloaded entry (builtin-registration.md §3.6 item 5; false
 // for a composite or array).

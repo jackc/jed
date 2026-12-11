@@ -51,19 +51,11 @@ import {
   kernelComponent,
 } from "./kernel_registry.ts";
 import { bindDefinitions } from "./opdef.ts";
-import { rangeByName } from "./range.ts";
+import { rangeByName, rangeElemOf, rangeElemType } from "./range.ts";
 import { resolve } from "./resolve.ts";
 import { ParamTypes, resolvedTypeOf, resolvedTypeOfCol, rtName, Scope } from "./scope.ts";
 import type { Snapshot } from "./snapshot.ts";
-import {
-  arrayT,
-  hostTypmodOf,
-  rangeT,
-  recordT,
-  scalarT,
-  scalarTypeFromName,
-  type Type,
-} from "./types.ts";
+import { arrayT, hostTypmodOf, rangeT, recordT, scalarTypeFromName, type Type } from "./types.ts";
 import { nullValue } from "./value.ts";
 
 export type { FuncBoundType } from "./kernel_registry.ts";
@@ -274,7 +266,7 @@ export function funcType(snap: Snapshot, text: string): FuncBoundType {
   } else if (bt !== undefined) {
     dt = bt;
   } else if (r !== undefined) {
-    dt = rangeT(scalarT(scalarTypeFromName(r.element)!));
+    dt = rangeT(rangeElemType(rangeElemOf(r)));
   } else if (ut !== null) {
     dt = ut;
   } else if (t !== undefined && !array) {

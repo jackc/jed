@@ -476,7 +476,7 @@ export function adaptLiteralToCommon(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
-  if (to.kind === "host") return { node: hostLiteralConst(scope, to.t, e), type: to };
+  if (to.kind === "host") return { node: hostLiteralConst(scope, to.t, e, params), type: to };
   if (to.kind === "text" && e.kind === "literal" && e.literal.kind === "text") {
     return { node: { kind: "constText", value: e.literal.text }, type: to };
   }
@@ -912,7 +912,7 @@ export function unifyHostSetopColumn(
     } else if (literal[k] && common.kind === "host") {
       // The literal is read at execution; a malformed one is reported here, at the literal.
       const item = outputColumnUnknownItem(arms[k]!, i);
-      if (item !== undefined) hostLiteralConst(scope, common.t, item.expr);
+      if (item !== undefined) hostLiteralConst(scope, common.t, item.expr, ptypes);
       conv[k] = { kind: "input", input: common.t };
     } else if (literal[k] || resolvedTypeEqual(t, common) || t.kind === "null") {
       // nothing to convert
@@ -981,7 +981,7 @@ export function applySetopConverts(
       for (const row of rows) {
         const v = row[pos]!;
         if (v.kind !== "text") continue;
-        row[pos] = parseTypeInputIn(c.input, v.text, env.environment.property());
+        row[pos] = parseTypeInputIn(c.input, v.text, env.exec.inputZone());
       }
     }
   }

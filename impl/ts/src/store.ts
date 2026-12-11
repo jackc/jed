@@ -38,15 +38,12 @@ import {
   canonicalName,
   inRange,
   isBool,
-  isDate,
   isDecimal,
   isFloat,
   isInteger,
   isInterval,
   isText,
   isBpchar,
-  isTimestamp,
-  isTimestamptz,
 } from "./types.ts";
 import { Decimal } from "./decimal.ts";
 import { float32FromText } from "./float_input.ts";
@@ -164,16 +161,6 @@ export function storeValue(
       }
       // text → bpchar keeps the value; a char(n) column pads it (bpchar.md §3).
       if (isBpchar(colTy)) return bpcharValue(coerceBpcharStore(v.text, varcharLen, colName));
-      // A string literal adapts to a timestamp column (spec/design/timestamp.md); bad input traps 22007/22008. A
-      // timestamp(p) column rounds it (§8).
-      if (isTimestamp(colTy)) {
-        return timestampValue(adjustTimestampTypmod(parseTimestamp(v.text), temporal));
-      }
-      // An offset-less string reads in the session zone (timezones.md §9.3).
-      if (isTimestamptz(colTy)) {
-        return timestamptzValue(adjustTimestampTypmod(iz.parseTimestamptz(v.text), temporal));
-      }
-      if (isDate(colTy)) return dateValue(parseDate(v.text));
       // ... or to an interval column (spec/design/interval.md); bad input traps 22007/22008. A
       // qualified column reads it under its qualifier and cuts it (§6.1).
       if (isInterval(colTy)) return intervalValue(parseIntervalTypmod(v.text, temporal));
@@ -188,17 +175,14 @@ export function storeValue(
         "cannot store a text value in " + canonicalName(colTy) + " column " + colName,
       );
     case "timestamp":
-      if (isTimestamp(colTy)) return timestampValue(adjustTimestampTypmod(v.micros, temporal));
       throw typeError(
         "cannot store a timestamp value in " + canonicalName(colTy) + " column " + colName,
       );
     case "timestamptz":
-      if (isTimestamptz(colTy)) return timestamptzValue(adjustTimestampTypmod(v.micros, temporal));
       throw typeError(
         "cannot store a timestamptz value in " + canonicalName(colTy) + " column " + colName,
       );
     case "date":
-      if (isDate(colTy)) return v;
       throw typeError(
         "cannot store a date value in " + canonicalName(colTy) + " column " + colName,
       );
@@ -480,7 +464,7 @@ function storeInline(
     return v;
   }
   if (v.kind === e.valueKind) return v;
-  if (v.kind === "text") return parseTypeInputIn(e, v.text, iz?.prop);
+  if (v.kind === "text") return parseTypeInputIn(e, v.text, iz ?? undefined);
   const src = inlineEntryOf(v);
   if (src !== null) {
     const c = lookupPreloadedCast(src, e);
@@ -840,7 +824,7 @@ export function coerceArrayElementText(tok: string, elem: ColType, iz: InputZone
   if (elem.kind === "composite") return coerceRecordTextToValue(tok, elem, iz);
   if (elem.kind === "enum") return { kind: "enum", e: elem.t.parse(tok) };
   if (elem.kind === "scalar" && elem.host !== undefined) {
-    return parseTypeInputIn(elem.host, tok, iz.prop);
+    return parseTypeInputIn(elem.host, tok, iz);
   }
   if (elem.kind === "array") return coerceStringToArray(tok, elem.elem, iz);
   // A range element is unreachable: array-of-range is not a storable jed type (R2), so an array
@@ -879,7 +863,7 @@ export function coerceRecordTextToValue(
       return f.type.host.readUnderTypmod(
         tok,
         { decimal: f.typmod, varcharLen: f.varcharLen, temporal: f.temporal },
-        iz.prop,
+        iz,
       );
     }
     // An array field applies its element typmod under the explicit-cast rule (array.md §13).
@@ -1063,7 +1047,7 @@ export function dateMidnightMicros(d: bigint): bigint {
 // is present and settled `result`. Day counts are bigint (the uniform-integer discipline).
 export function evalDateArith(op: BinaryOp, a: Value, b: Value, result: ScalarType): Value {
   // date ± interval → timestamp: widen the date to midnight micros, then the calendar shift.
-  if (isTimestamp(result)) {
+  if (a.kind === "interval" || b.kind === "interval") {
     const d = a.kind === "date" ? a.days : (b as { days: bigint }).days;
     const iv = a.kind === "interval" ? a.iv : (b as { iv: Interval }).iv;
     return timestampValue(tsShift(dateMidnightMicros(d), iv, op === "sub"));

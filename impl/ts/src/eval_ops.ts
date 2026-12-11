@@ -82,15 +82,12 @@ import { runSync, type Steps } from "./execution.ts";
 import {
   canonicalName,
   isBool,
-  isDate,
   isDecimal,
   isFloat,
   isInteger,
   isText,
   isTextLike,
   isBpchar,
-  isTimestamp,
-  isTimestamptz,
   scalarTypeFromName,
 } from "./types.ts";
 import { Decimal, MAX_PRECISION } from "./decimal.ts";
@@ -264,6 +261,9 @@ export function rangeElemCoerce(elem: RangeElem, v: Value, label: string, iz: In
   if (c.kind === "scalar" && c.host === undefined) {
     return storeValue(v, c.scalar, null, null, null, false, label, iz);
   }
+  // A built-in element's own inline value (a date's, a timestamp's) is already the element:
+  // coerceForStore with no typmod would return it unchanged.
+  if (c.kind === "scalar" && v.kind === c.host!.valueKind) return v;
   return coerceForStore(v, c, null, null, null, null, false, label, iz);
 }
 
@@ -1016,12 +1016,6 @@ export function scalarForParamHint(rt: ResolvedType): ScalarType | null {
     // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
     case "host":
       return rt.t.scalar;
-    case "timestamp":
-      return "timestamp";
-    case "timestamptz":
-      return "timestamptz";
-    case "date":
-      return "date";
     default:
       return null;
   }
@@ -1453,12 +1447,6 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
       // stringLiteralAdaptsTo for an INSERT ... SELECT projection. text and bpchar assign to each
       // other (the implicit casts, bpchar.md §6).
       return isTextLike(colTy);
-    case "timestamp":
-      return isTimestamp(colTy);
-    case "timestamptz":
-      return isTimestamptz(colTy);
-    case "date":
-      return isDate(colTy);
   }
 }
 
@@ -1498,9 +1486,6 @@ export function resolveTypeAndTypmod(
   // varchar(n) and char(n) share the length typmod (types.md §15, bpchar.md §1).
   if (isText(ty)) return [ty, null, validateVarcharTypmod(typeMod), null];
   if (isBpchar(ty)) return [ty, null, validateLengthTypmod(typeMod, "char"), null];
-  if (ty === "timestamp" || ty === "timestamptz") {
-    return [ty, null, null, validateTemporalTypmod(typeMod)];
-  }
   throw engineError(
     "feature_not_supported",
     "a type modifier is not supported for type " + canonicalName(ty),

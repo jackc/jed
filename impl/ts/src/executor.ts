@@ -608,7 +608,16 @@ import {
   JSONB_RT,
   JSONPATH_RT,
   TIME_HOST,
+  TIMESTAMP_HOST,
+  TIMESTAMPTZ_HOST,
   TIME_RT,
+  DATE_HOST,
+  DATE_RT,
+  rtIsDate,
+  TIMESTAMP_RT,
+  rtIsTimestamp,
+  TIMESTAMPTZ_RT,
+  rtIsTimestamptz,
   INTERVAL_RT,
   rtIsInterval,
   rtIsJsonPath,
@@ -835,10 +844,7 @@ import {
   isText,
   isBpchar,
   isTextLike,
-  isTimestamp,
-  isTimestamptz,
   isInterval,
-  isDate,
   rangeT,
   rank,
   scalarT,
@@ -1010,7 +1016,6 @@ import {
   encodeRangeKey,
   rangeByName,
   type RangeElem,
-  rangeElemHint,
   rangeElemCol,
   rangeElemOf,
   rangeElemOfCol,
@@ -1082,7 +1087,7 @@ import {
   typeError,
   withAssignmentHint,
 } from "./store.ts";
-import { dateClockIsRelative, dateClockSpecial } from "./date.ts";
+import { dateClockSpecial } from "./date.ts";
 import {
   assignableTo,
   astDeepEqual,
@@ -1149,6 +1154,7 @@ import {
   resolve,
   reResolveUnder,
   resolveArg,
+  resolveArgAdopting,
   resolveBinary,
   resolveBooleanFilter,
   resolveBooleanFilterUnfolded,
@@ -8936,17 +8942,7 @@ export class Engine {
         }
       } else if (def.default !== null) {
         const sty = typeScalar(colType);
-        // A clock-relative date string DEFAULT ('today'/'now'/…) must NOT fold at CREATE TABLE:
-        // it routes to the EXPRESSION path below, re-resolved to the STABLE dateClock node and
-        // evaluated per INSERT — where PostgreSQL folds the literal to the table-creation day,
-        // the documented fold-footgun divergence (date.md §6). 'epoch' and every ordinary date
-        // string stay foldable constants.
-        const clockDefault =
-          sty === "date" &&
-          def.default.expr.kind === "literal" &&
-          def.default.expr.literal.kind === "text" &&
-          dateClockIsRelative(def.default.expr.literal.text);
-        if (def.default.expr.kind === "literal" && !clockDefault) {
+        if (def.default.expr.kind === "literal") {
           const lit = literalToValue(def.default.expr.literal);
           def_default = withAssignmentHint(() =>
             storeValue(lit, sty, decimal, varcharLen, temporal, false, def.name, this.inputZone()),
@@ -12777,8 +12773,15 @@ export class Engine {
     def: DefaultDef | null,
   ): Value | undefined {
     if (ty.kind !== "host" || def === null || def.expr.kind !== "literal") return undefined;
-    const lit = literalToValue(def.expr.literal);
     const entry = typeHostEntry(ty);
+    if (def.expr.literal.kind === "text" && entry.clockRelative(def.expr.literal.text)) {
+      // A literal naming the transaction clock (date's 'today'/'now'/…) must NOT fold at CREATE
+      // TABLE: it is an EXPRESSION default, re-resolved to the STABLE clock node and evaluated per
+      // INSERT — where PostgreSQL folds the literal to the table-creation day, the documented
+      // fold-footgun divergence (date.md §6). 'epoch' and every ordinary string stay constants.
+      return undefined;
+    }
+    const lit = literalToValue(def.expr.literal);
     // A built-in's own typmod (time(p)) applies as its scalar's did; a host use's is its reference's.
     const v = withAssignmentHint(() =>
       coerceForStore(
@@ -12828,20 +12831,39 @@ export class Engine {
   buildDomainDefault(ty: Type, name: string, def: DefaultDef): DefaultExpr | null {
     if (isBareNullDefault(def)) return null;
     if (ty.kind === "composite" || ty.kind === "enum" || ty.kind === "host") {
+      // A bare literal over a built-in's entry converts now, as a constant default does (the scalar
+      // arm below): its conversion error is the DDL's; the text is still what persists. A literal
+      // naming the transaction clock (date's 'today') stays an expression (date.md §6).
+      const e = ty.kind === "host" ? ty.entry : null;
+      if (
+        e !== null &&
+        e.preloaded() &&
+        e.inline &&
+        def.expr.kind === "literal" &&
+        !(def.expr.literal.kind === "text" && e.clockSpecial(def.expr.literal.text))
+      ) {
+        const lit = literalToValue(def.expr.literal);
+        withAssignmentHint(() =>
+          coerceForStore(
+            lit,
+            hostColType(e),
+            null,
+            null,
+            null,
+            null,
+            false,
+            name,
+            this.inputZone(),
+          ),
+        );
+      }
       return this.buildContainerDefault(ty, name, def);
     }
     if (ty.kind === "scalar") {
       const sty = ty.scalar;
       // A bare literal converts now, as a constant default does — its conversion error is the
       // DDL's; the text is still what persists.
-      if (
-        def.expr.kind === "literal" &&
-        !(
-          sty === "date" &&
-          def.expr.literal.kind === "text" &&
-          dateClockIsRelative(def.expr.literal.text)
-        )
-      ) {
+      if (def.expr.kind === "literal") {
         const lit = literalToValue(def.expr.literal);
         withAssignmentHint(() =>
           storeValue(lit, sty, null, null, null, false, name, this.inputZone()),
@@ -12894,12 +12916,7 @@ export class Engine {
         "feature_not_supported",
         "a DEFAULT on this container type is not supported yet",
       );
-    const clockDefault =
-      sty === "date" &&
-      def.expr.kind === "literal" &&
-      def.expr.literal.kind === "text" &&
-      dateClockIsRelative(def.expr.literal.text);
-    if (def.expr.kind === "literal" && !clockDefault) {
+    if (def.expr.kind === "literal") {
       const lit = literalToValue(def.expr.literal);
       return {
         ...col,
@@ -18030,10 +18047,10 @@ export class Engine {
           rv[p] = yield* this.evalValueExprSteps(plan.valueExprs[r]![p], bound, rng, ctx, meter);
         } else if (
           ct.kind === "scalar" &&
-          ct.scalar === "date" &&
+          ct.host !== undefined &&
           iv.kind === "lit" &&
           iv.lit.kind === "text" &&
-          dateClockSpecial(iv.lit.text) !== null
+          ct.host.clockSpecial(iv.lit.text)
         ) {
           const sp = dateClockSpecial(iv.lit.text)!;
           rv[p] = sp.epoch
@@ -18614,10 +18631,10 @@ export class Engine {
             rv[p] = yield* this.evalValueExprSteps(valueExprs[r]![p], bound, stmtRng, ctx, meter);
           } else if (
             ct.kind === "scalar" &&
-            ct.scalar === "date" &&
+            ct.host !== undefined &&
             iv.kind === "lit" &&
             iv.lit.kind === "text" &&
-            dateClockSpecial(iv.lit.text) !== null
+            ct.host.clockSpecial(iv.lit.text)
           ) {
             // A date-special string in a VALUES slot is LITERAL adaptation (date.md §6): 'epoch'
             // is the constant 1970-01-01, and a clock-relative word ('today'/'now'/…) names the
@@ -37885,9 +37902,6 @@ function statisticsKeyValue(value: Value, ty: Type): Value | null {
     (ty.scalar === "text" && value.kind === "text") ||
     (ty.scalar === "bpchar" && value.kind === "bpchar") ||
     (ty.scalar === "decimal" && value.kind === "decimal") ||
-    (ty.scalar === "timestamp" && value.kind === "timestamp") ||
-    (ty.scalar === "timestamptz" && value.kind === "timestamptz") ||
-    (ty.scalar === "date" && value.kind === "date") ||
     (ty.scalar === "f32" && value.kind === "f32") ||
     (ty.scalar === "f64" && value.kind === "f64");
   return compatible ? value : null;
@@ -42383,12 +42397,6 @@ export function resolvedToKeyType(rt: ResolvedType): Type | null {
       return scalarT("bpchar");
     case "decimal":
       return scalarT("decimal");
-    case "timestamp":
-      return scalarT("timestamp");
-    case "timestamptz":
-      return scalarT("timestamptz");
-    case "date":
-      return scalarT("date");
     case "array": {
       const et = resolvedToKeyType(rt.elem);
       if (et === null || (!typeIsKeyableScalar(et) && et.kind !== "enum" && et.kind !== "host"))
@@ -43076,12 +43084,6 @@ function ginValueFits(ct: ColType, v: Value): boolean {
         case "host":
           // A bytea in a ColType that names its class carrier only (no host entry).
           return s === "varbytes" && v.entry === BYTEA_HOST;
-        case "timestamp":
-          return s === "timestamp";
-        case "timestamptz":
-          return s === "timestamptz";
-        case "date":
-          return s === "date";
         case "f32":
           return s === "f32";
         case "f64":
@@ -45182,11 +45184,14 @@ export function isConstSource(e: RExpr, pkType: ScalarType, siblingRange: Column
     case "constBool":
       return isBool(pkType);
     case "constTimestamp":
-      return isTimestamp(pkType);
+      // A timestamp constant pairs only with a timestamp key, which seeks by its class's carrier.
+      return pkType === TIMESTAMP_HOST.carrier;
     case "constTimestamptz":
-      return isTimestamptz(pkType);
+      // A timestamptz constant pairs only with a timestamptz key, which seeks by its class's carrier.
+      return pkType === TIMESTAMPTZ_HOST.carrier;
     case "constDate":
-      return isDate(pkType);
+      // A date constant pairs only with a date key, which seeks by its class's carrier.
+      return pkType === DATE_HOST.carrier;
     case "constTime":
       // A time constant pairs only with a time key, which seeks by its class's carrier.
       return pkType === TIME_HOST.carrier;
@@ -47974,9 +47979,6 @@ export type ResolvedType =
   // beside the type, as varchar(n)'s is.
   | { kind: "bpchar" }
   | { kind: "decimal" } // the decimal family (one type; the per-column typmod is separate)
-  | { kind: "timestamp" } // zoneless instant; does not compare/cast to timestamptz
-  | { kind: "timestamptz" } // UTC instant; does not compare/cast to timestamp
-  | { kind: "date" } // calendar date (i32 days); strict island, no compare/cast to timestamp
   // A composite (row) type (spec/design/composite.md §5). `name` is non-null for a named catalog
   // type — rendered in the `# types:` output and the basis for cross-comparability — or null for an
   // anonymous ROW(...) result. `fields` are the resolved (name, type) pairs in declaration order
@@ -48335,8 +48337,8 @@ export type RExpr =
   // A cross-family datetime cast (timezones.md §9.3) to `to` (timestamp/timestamptz/date) from
   // another datetime family — or the runtime text → date cast (date.md §6). The casts crossing
   // the timestamptz boundary consult the session zone.
-  // A datetime conversion (timezones.md §9.3, time.md §7) into its target's value kind: a scalar
-  // (date, the two timestamps, interval) or time, which has no scalar member.
+  // A datetime conversion (timezones.md §9.3, time.md §7) into its target's value kind (date,
+  // time, the two timestamps, interval — none has a scalar member).
   | { kind: "dateConvert"; inner: RExpr; to: DateConvertTo }
   // A clock-relative date literal — 'today'/'now' (0), 'tomorrow' (+1), 'yesterday' (−1) —
   // resolved to a STABLE node, never folded (date.md §6): at eval it reads the STATEMENT clock
@@ -49792,7 +49794,7 @@ function coerceJsonMemberVerbatim(
   // session (builtin-registration.md §3.6 item 5).
   // Read under the column's typmod (an interval's qualifier, interval.md §6.1).
   const h = scalarlessEntry(colTy);
-  if (h !== null) return h.readUnderTypmod(text, tm, env.environment.property());
+  if (h !== null) return h.readUnderTypmod(text, tm, env.exec.inputZone());
   const st = typeScalar(colTy);
   const { node: rexpr } = coerceStringLiteral(
     text,
@@ -49832,7 +49834,7 @@ export function coerceJsonMember(
   // session (builtin-registration.md §3.6 item 5).
   // Read under the column's typmod (an interval's qualifier, interval.md §6.1).
   const h = scalarlessEntry(colTy);
-  if (h !== null) return h.readUnderTypmod(text, tm, env.environment.property());
+  if (h !== null) return h.readUnderTypmod(text, tm, env.exec.inputZone());
   const { node: rexpr } = coerceStringLiteral(
     text,
     st,
@@ -54791,7 +54793,7 @@ export function resolveHypotheticalSetAggregate(
     if (ktype.kind === "host" && arg.kind === "literal" && arg.literal.kind === "text") {
       // A bare string literal beside a host key is read by the key type's input, as a built-in
       // key's literal adapts to it (layout-classes.md §13.1).
-      ar = { node: hostLiteralConst(scope, ktype.t, arg), type: ktype };
+      ar = { node: hostLiteralConst(scope, ktype.t, arg, params), type: ktype };
     } else if (ktype.kind === "host" && arg.kind === "param") {
       // An untyped $N takes the host key's type.
       ar = resolveParamNode(scope, arg, hostColType(ktype.t), ktype, params);
@@ -54840,9 +54842,6 @@ export function hypoArgCompatible(arg: ResolvedType, key: ResolvedType): boolean
     (arg.kind === "float" && key.kind === "float") ||
     (arg.kind === "text" && key.kind === "text") ||
     (arg.kind === "bool" && key.kind === "bool") ||
-    (arg.kind === "timestamp" && key.kind === "timestamp") ||
-    (arg.kind === "timestamptz" && key.kind === "timestamptz") ||
-    (arg.kind === "date" && key.kind === "date") ||
     (arg.kind === "host" && key.kind === "host" && arg.t.name === key.t.name)
   );
 }
@@ -55667,12 +55666,6 @@ export function argFamily(t: ResolvedType): string | null {
       return "text";
     case "bpchar":
       return "bpchar";
-    case "timestamp":
-      return "timestamp";
-    case "timestamptz":
-      return "timestamptz";
-    case "date":
-      return "date";
     case "composite":
       // No catalog function takes a composite this slice; it matches no concrete family (only the
       // wildcard "any" slot, via familyMatches) — spec/design/composite.md.
@@ -55751,9 +55744,6 @@ export function familyParamScalar(family: string): ScalarType | null {
     case "decimal":
     case "text":
     case "boolean":
-    case "date":
-    case "timestamp":
-    case "timestamptz":
       return family;
     default:
       return null;
@@ -56427,7 +56417,13 @@ export function resolveMakeTimestamp(
     params.attemptUnsafe ||= desc.volatility === "volatile";
   }
   const immutable = !isTz && desc.volatility === "immutable";
-  if (name === "make_date") return scalarFuncNode("make_date", rargs, "date", undefined, immutable);
+  if (name === "make_date") {
+    // date has no scalar member: its result is the entry (builtin-registration.md §3.6 item 5).
+    return {
+      node: { kind: "scalarFunc", func: "make_date", args: rargs, result: null, immutableCall: immutable },
+      type: DATE_RT,
+    };
+  }
   if (name === "make_time") {
     // time has no scalar member: its result is the entry (builtin-registration.md §3.6 item 5).
     return {
@@ -56435,9 +56431,30 @@ export function resolveMakeTimestamp(
       type: TIME_RT,
     };
   }
-  return isTz
-    ? scalarFuncNode("make_timestamptz", rargs, "timestamptz", undefined, false)
-    : scalarFuncNode("make_timestamp", rargs, "timestamp", undefined, immutable);
+  if (!isTz) {
+    // timestamp has no scalar member: its result is the entry (builtin-registration.md §3.6 item 5).
+    return {
+      node: {
+        kind: "scalarFunc",
+        func: "make_timestamp",
+        args: rargs,
+        result: null,
+        immutableCall: immutable,
+      },
+      type: TIMESTAMP_RT,
+    };
+  }
+  // timestamptz has no scalar member either: its result is the entry.
+  return {
+    node: {
+      kind: "scalarFunc",
+      func: "make_timestamptz",
+      args: rargs,
+      result: null,
+      immutableCall: false,
+    },
+    type: TIMESTAMPTZ_RT,
+  };
 }
 
 // f64ToMicros converts make_interval's secs (double precision) to a microsecond count: one
@@ -57573,12 +57590,6 @@ export function resolvedToScalar(t: ResolvedType): ScalarType | null {
     // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
     case "host":
       return t.t.scalar;
-    case "timestamp":
-      return "timestamp";
-    case "timestamptz":
-      return "timestamptz";
-    case "date":
-      return "date";
     default:
       return null; // composite / array / range / json / jsonb / jsonpath / null
   }
@@ -57606,8 +57617,8 @@ export function scalarPairCastable(from: ScalarType, to: ScalarType): boolean {
 // zone (timezones.md §9.5).
 export function containsTimestamptz(t: ResolvedType): boolean {
   switch (t.kind) {
-    case "timestamptz":
-      return true;
+    case "host":
+      return t.t === TIMESTAMPTZ_HOST;
     case "array":
     case "range":
       return containsTimestamptz(t.elem);
@@ -57796,12 +57807,6 @@ export function elemScalarHint(t: ResolvedType): ScalarType | null {
     // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
     case "host":
       return t.t.scalar;
-    case "timestamp":
-      return "timestamp";
-    case "timestamptz":
-      return "timestamptz";
-    case "date":
-      return "date";
     default:
       return null;
   }
@@ -57869,18 +57874,18 @@ export function resolveTimezone(
   // such function" (PG-matching, oracle-pinned), not a datatype_mismatch. A NULL zone is allowed (it
   // propagates to NULL at eval).
   const zoneOk = zone.type.kind === "text" || zone.type.kind === "null";
-  if (zoneOk && value.type.kind === "timestamptz") {
+  if (zoneOk && rtIsTimestamptz(value.type)) {
     params.noteIndexZone(zone.node, scope.catalog.environment);
     return {
       node: { kind: "atTimeZone", zone: zone.node, value: value.node, toTimestamptz: false },
-      type: { kind: "timestamp" },
+      type: TIMESTAMP_RT,
     };
   }
-  if (zoneOk && value.type.kind === "timestamp") {
+  if (zoneOk && rtIsTimestamp(value.type)) {
     params.noteIndexZone(zone.node, scope.catalog.environment);
     return {
       node: { kind: "atTimeZone", zone: zone.node, value: value.node, toTimestamptz: true },
-      type: { kind: "timestamptz" },
+      type: TIMESTAMPTZ_RT,
     };
   }
   throw noFuncOverload("timezone");
@@ -57901,19 +57906,19 @@ export function resolveDateTrunc(
   const unit = textOperand(resolve(scope, e.args[0], "text", ag, params));
   const value = resolve(scope, e.args[1], null, ag, params);
   if (unit.type.kind !== "text" && unit.type.kind !== "null") throw noFuncOverload("date_trunc");
-  const vk = value.type.kind;
-  if (vk !== "timestamp" && vk !== "timestamptz" && !rtIsInterval(value.type)) {
+  const tz = rtIsTimestamptz(value.type);
+  if (!rtIsTimestamp(value.type) && !tz && !rtIsInterval(value.type)) {
     throw noFuncOverload("date_trunc");
   }
   let zone: RExpr | null = null;
   if (e.args.length === 3) {
-    if (vk !== "timestamptz") throw noFuncOverload("date_trunc");
+    if (!tz) throw noFuncOverload("date_trunc");
     const z = textOperand(resolve(scope, e.args[2], "text", ag, params));
     if (z.type.kind !== "text" && z.type.kind !== "null") throw noFuncOverload("date_trunc");
     zone = z.node;
   }
   if (zone) params.noteIndexZone(zone, scope.catalog.environment);
-  else params.nonimmutable ||= vk === "timestamptz";
+  else params.nonimmutable ||= tz;
   // date_trunc over a timestamp or an interval is immutable; over a timestamptz it reads a zone.
   return {
     node: {
@@ -57921,7 +57926,7 @@ export function resolveDateTrunc(
       unit: unit.node,
       value: value.node,
       zone,
-      immutableCall: vk !== "timestamptz",
+      immutableCall: !tz,
     },
     type: value.type,
   };
@@ -57951,12 +57956,11 @@ export function rangeBoundAssignable(t: ResolvedType, elem: RangeElem): boolean 
       return e.kind === "int" || e.kind === "decimal";
     case "decimal":
       return e.kind === "decimal";
-    case "timestamp":
-    case "timestamptz":
-    case "date":
-      return e.kind === t.kind;
+    case "host":
+      // A built-in element with no scalar member (date, timestamp, timestamptz): its own type.
+      return e.kind === "host" && e.t === t.t;
     case "text":
-      return e.kind === "timestamp" || e.kind === "timestamptz" || e.kind === "date";
+      return rtIsTimestamp(e) || rtIsTimestamptz(e) || rtIsDate(e);
     default:
       return false;
   }
@@ -57980,16 +57984,15 @@ export function resolveRangeCtor(
   const desc = rangeByName(name);
   if (desc === undefined) throw new Error("isRangeCtorName gated the call");
   const elem = rangeElemOf(desc);
-  const hint = rangeElemHint(elem);
   // Only the 2-arg (lo, hi) and 3-arg (lo, hi, bounds) overloads exist.
   if (e.args.length !== 2 && e.args.length !== 3) throw noFuncOverload(name);
   const rargs: RExpr[] = [];
   for (let i = 0; i < e.args.length; i++) {
     const a = e.args[i]!;
     if (i < 2) {
-      // A bound: offer the element scalar as the literal-adaptation hint, then check the resolved
-      // type is assignable to the element (else no overload).
-      const r = resolveArg(scope, a, hint, ag, params);
+      // A bound: resolved under the element type (a literal or $N adapts to it), then checked
+      // assignable to the element (else no overload).
+      const r = resolveArgAdopting(scope, a, rangeElemResolved(elem), ag, params);
       if (!rangeBoundAssignable(r.type, elem)) throw noFuncOverload(name);
       rargs.push(r.node);
     } else {
@@ -58006,17 +58009,15 @@ export function resolveRangeCtor(
   };
 }
 
-// integerLaneResult reports whether an expression key's result is of an integer layout class with a
-// scalar member (an integer, date, timestamp or timestamptz), whose bigint bucket the integer GROUP
-// BY lane keys by.
+// integerLaneResult reports whether an expression key's result is of an integer layout class with an
+// inline value (an integer, or a built-in of an integer class: date, time, timestamp, timestamptz),
+// whose bigint bucket the integer GROUP BY lane keys by.
 function integerLaneResult(t: ResolvedType): boolean {
   switch (t.kind) {
     case "int":
       return classInteger(t.ty);
-    case "date":
-    case "timestamp":
-    case "timestamptz":
-      return true;
+    case "host":
+      return t.t.inline && t.t.valueKind !== null && classInteger(t.t.carrier);
     default:
       return false;
   }

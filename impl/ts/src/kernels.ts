@@ -17,7 +17,6 @@ import {
 } from "./executor.ts";
 import {
   adjustIntervalTypmod,
-  adjustTimestampTypmod,
   assignmentError,
   castArrayTypmod,
   coerceStringToArray,
@@ -56,6 +55,9 @@ import {
   rtInClass,
   rtIsBytea,
   rtIsTime,
+  rtIsDate,
+  rtIsTimestamp,
+  rtIsTimestamptz,
   rtIsInterval,
 } from "./host_type.ts";
 import {
@@ -72,7 +74,9 @@ import {
   hostAssignToScalar,
   hostLiteralConst,
   inlineAssignable,
-  sessionProp,
+  noteSessionZone,
+  sessionZone,
+  hostClockLiteral,
 } from "./host_resolve.ts";
 import { checkTextEncoding, radixDigitValue } from "./lexer.ts";
 import { hasEquality } from "./layout.ts";
@@ -83,7 +87,6 @@ import {
   parseRangeText,
   rangeElemCol,
   rangeElemDesc,
-  rangeElemHint,
   rangeElemOf,
   rangeElemOfResolved,
   rangeElemOfType,
@@ -91,9 +94,7 @@ import {
 } from "./range.ts";
 import type { RangeDesc } from "./ranges_gen.ts";
 import type { Value } from "./value.ts";
-import { parseTimestamp } from "./timestamp.ts";
 import type { InputZone } from "./timezone.ts";
-import { parseDate } from "./date.ts";
 import { parseInterval, parseIntervalTypmod, renderInterval } from "./interval.ts";
 import { jsonbIn, jsonbOut, validateJson } from "./json.ts";
 import {
@@ -271,17 +272,19 @@ export function adaptStringLiteralToContainer(
     const e = atPosition(loc, () => t.parse(text));
     return { node: { kind: "constEnum", value: e }, type: other };
   }
-  // A host type reads the literal by its input (host-types.md §3).
+  // A host type reads the literal by its input (host-types.md §3); a literal naming the transaction
+  // clock (date's 'today') is its STABLE clock node (date.md §6).
   if (other.kind === "host") {
     const h = other.t;
+    const clock = hostClockLiteral(h, text, params);
+    if (clock !== null) return { node: clock, type: other };
     // An inline built-in (json, jsonpath) reads it into its inline value under the session
     // (builtin-registration.md §3.6 item 5).
     if (h.inline) {
-      const prop = sessionProp(scope, h);
-      return {
-        node: valueToRExpr(atPosition(loc, () => parseTypeInputIn(h, text, prop))),
-        type: other,
-      };
+      const iz = sessionZone(scope, h);
+      const v = atPosition(loc, () => parseTypeInputIn(h, text, iz));
+      noteSessionZone(params, iz);
+      return { node: valueToRExpr(v), type: other };
     }
     return {
       node: { kind: "constHost", value: atPosition(loc, () => parseHost(h, text)) },
@@ -602,9 +605,9 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
     if (
       other.kind !== "float" &&
       !rtIsInterval(other) &&
-      other.kind !== "timestamp" &&
-      other.kind !== "timestamptz" &&
-      other.kind !== "date" &&
+      !rtIsTimestamp(other) &&
+      !rtIsTimestamptz(other) &&
+      !rtIsDate(other) &&
       !rtIsTime(other)
     )
       throw typeError("cannot compare a bpchar value with a value of a different type");
@@ -620,14 +623,15 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
     if (rtIsInterval(other)) {
       throw typeError("cannot compare an interval value with a value of a different type");
     }
+    if (rtIsDate(other)) {
+      throw typeError("cannot compare a date value with a value of a different type");
+    }
+    if (rtIsTimestamp(other) || rtIsTimestamptz(other)) {
+      throw typeError("cannot compare a timestamp value with a value of a different type");
+    }
     switch (other.kind) {
       case "float":
         throw typeError("cannot compare a float value with a value of a different type");
-      case "timestamp":
-      case "timestamptz":
-        throw typeError("cannot compare a timestamp value with a value of a different type");
-      case "date":
-        throw typeError("cannot compare a date value with a value of a different type");
       default:
         throw typeError("cannot compare a time value with a value of a different type");
     }
@@ -663,9 +667,10 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   // (layout-classes.md §13.1): it compares only with its own type (an implicit cast reconciles two
   // host types before this check, host-types.md §5.2) or a bare NULL; anything else is jed's
   // cross-family 42804, naming the preloaded operand of a pair if there is one, else the left.
-  // interval reports its own family's message below (builtin-registration.md §3.6 item 5).
-  const hostL = lt.kind === "host" && !rtIsInterval(lt);
-  const hostR = rt.kind === "host" && !rtIsInterval(rt);
+  // interval and date report their own family's message below (builtin-registration.md §3.6 item
+  // 5).
+  const hostL = lt.kind === "host" && !ownCompareMessage(lt);
+  const hostR = rt.kind === "host" && !ownCompareMessage(rt);
   if (hostL || hostR) {
     if (hostL && hostR && lt.t.name === rt.t.name) return;
     if (lt.kind === "null" || rt.kind === "null") return;
@@ -677,15 +682,20 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   // timestamp / timestamptz compare only within their own family (or with NULL). A mixed
   // timestamp × timestamptz pair, or a datetime vs any other family, would need a zone, so it
   // is a 42804 type error (spec/design/timestamp.md §5).
-  const tsL = lt.kind === "timestamp" || lt.kind === "timestamptz";
-  const tsR = rt.kind === "timestamp" || rt.kind === "timestamptz";
-  if ((tsL || tsR) && lt.kind !== rt.kind && lt.kind !== "null" && rt.kind !== "null") {
+  const tsL = rtIsTimestamp(lt) || rtIsTimestamptz(lt);
+  const tsR = rtIsTimestamp(rt) || rtIsTimestamptz(rt);
+  if (
+    (tsL || tsR) &&
+    (rtIsTimestamp(lt) !== rtIsTimestamp(rt) || rtIsTimestamptz(lt) !== rtIsTimestamptz(rt)) &&
+    lt.kind !== "null" &&
+    rt.kind !== "null"
+  ) {
     throw typeError("cannot compare a timestamp value with a value of a different type");
   }
   // date compares only within its own family (or with NULL); date vs any other family — incl.
   // timestamp, which would need a cast — is a 42804 (date is a strict island, spec/design/date.md §4).
-  const dateL = lt.kind === "date";
-  const dateR = rt.kind === "date";
+  const dateL = rtIsDate(lt);
+  const dateR = rtIsDate(rt);
   if (dateL !== dateR && lt.kind !== "null" && rt.kind !== "null") {
     throw typeError("cannot compare a date value with a value of a different type");
   }
@@ -695,6 +705,13 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   if (ivL !== ivR && lt.kind !== "null" && rt.kind !== "null") {
     throw typeError("cannot compare an interval value with a value of a different type");
   }
+}
+
+// ownCompareMessage reports a built-in with no scalar member whose cross-family comparison keeps its
+// family's own 42804 text (interval's, date's: classifyComparable), as its scalar's did, rather than
+// a host type's.
+export function ownCompareMessage(t: ResolvedType): boolean {
+  return rtIsInterval(t) || rtIsDate(t) || rtIsTimestamp(t) || rtIsTimestamptz(t);
 }
 
 // isAdaptableOperand reports whether e is an adaptable operand — one that takes its type from its
@@ -727,9 +744,6 @@ export function ctxOf(t: ResolvedType): ScalarType | null {
   if (t.kind === "bpchar") return "bpchar";
   if (t.kind === "bool") return "boolean";
   if (t.kind === "decimal") return "decimal";
-  if (t.kind === "timestamp") return "timestamp";
-  if (t.kind === "timestamptz") return "timestamptz";
-  if (t.kind === "date") return "date";
   // A preloaded type offers its scalar member, so a sibling literal or ARRAY[…] adapts to it as to a
   // built-in type (host-types.md §2.2); a scalarless one (uuid, bytea, json, jsonb, jsonpath, time)
   // and a registered host type offer none, a sibling adopting it through the host path.
@@ -988,7 +1002,7 @@ export function resolveContainerAssignTy(
     }
     // A host column reads the literal by the type's input (host-types.md §3).
     if (colType.kind === "host" && colRT.kind === "host") {
-      return hostLiteralConst(scope, colRT.t, e);
+      return hostLiteralConst(scope, colRT.t, e, params);
     }
     // An enum column reads the literal by enum_in (spec/design/enum.md §2).
     if (colType.kind === "enum") {
@@ -1121,7 +1135,8 @@ export function coerceStringToRange(text: string, desc: RangeDesc, iz: InputZone
     if (col.kind === "scalar" && col.host !== undefined) {
       return storeHost(textValue(b), col.host, false, "range bound", iz);
     }
-    const { node } = coerceStringLiteral(b, rangeElemHint(elem)!, null, null, null, iz);
+    if (col.kind !== "scalar") throw new Error("BUG: a range element column that is no scalar");
+    const { node } = coerceStringLiteral(b, col.scalar, null, null, null, iz);
     return rexprConstToValue(node);
   };
   const lower = coerceBound(parsed.lower);
@@ -1146,24 +1161,6 @@ export function coerceStringLiteral(
   iz: InputZone,
 ): { node: RExpr; type: ResolvedType } {
   switch (target) {
-    case "timestamp":
-      return {
-        node: { kind: "constTimestamp", value: adjustTimestampTypmod(parseTimestamp(s), temporal) },
-        type: { kind: "timestamp" },
-      };
-    case "timestamptz":
-      return {
-        node: {
-          kind: "constTimestamptz",
-          value: adjustTimestampTypmod(iz.parseTimestamptz(s), temporal),
-        },
-        type: { kind: "timestamptz" },
-      };
-    case "date":
-      return {
-        node: { kind: "constDate", value: parseDate(s) },
-        type: { kind: "date" },
-      };
     case "text":
       // text 'x' is identity — the string IS the value. A varchar(n) 'x' typed literal /
       // CAST('x' AS varchar(n)) silently truncates to n code points (the explicit-cast rule,
@@ -1291,7 +1288,7 @@ export function coerceStringToComposite(
               he.readUnderTypmod(
                 tok,
                 { decimal: f.decimal, varcharLen: f.varcharLen, temporal: f.temporal },
-                iz.prop,
+                iz,
               ),
             )
           : { kind: "constHost", value: parseHost(he, tok) },
@@ -1669,9 +1666,6 @@ export function requireBool(t: ResolvedType, msg: string): void {
     t.kind === "text" ||
     t.kind === "bpchar" ||
     t.kind === "decimal" ||
-    t.kind === "timestamp" ||
-    t.kind === "timestamptz" ||
-    t.kind === "date" ||
     t.kind === "range" ||
     t.kind === "host"
   ) {

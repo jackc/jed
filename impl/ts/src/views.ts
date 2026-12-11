@@ -29,7 +29,7 @@ import { renderTokens } from "./parser.ts";
 import type { Token } from "./token.ts";
 import { compareTextC } from "./value.ts";
 import { hostTypmodName } from "./host_typmod.ts";
-import { rtIsInterval } from "./host_type.ts";
+import { rtIsInterval, rtIsTimestamp, rtIsTimestamptz } from "./host_type.ts";
 
 // TraceItem is one traced FROM item (views.md §7): what it binds and where it is written.
 export type TraceItem = { kind: ViewDepKind; name: string; pos: TableRefPos };
@@ -116,10 +116,7 @@ export function viewColumnTypeText(t: ResolvedType, tm: Typmod): string {
   if (t.kind === "decimal" && tm.decimal !== null) {
     return `decimal(${tm.decimal.precision},${tm.decimal.scale})`;
   }
-  if (
-    (t.kind === "timestamp" || t.kind === "timestamptz" || rtIsInterval(t)) &&
-    tm.temporal !== null
-  ) {
+  if ((rtIsTimestamp(t) || rtIsTimestamptz(t) || rtIsInterval(t)) && tm.temporal !== null) {
     return rtName(t) + temporalTypmodText(tm.temporal);
   }
   if (t.kind === "host" && tm.host !== null) return hostTypmodName(t.t, tm.host);
