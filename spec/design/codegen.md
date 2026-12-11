@@ -180,7 +180,9 @@ eval *logic* they dispatch to stays hand-written (§2).
   file's core, and verify.rb runs checks 27 and 28 over each core's view. A row with parameter names
   (`arg_names`) registers declaring them (`WithParamNames`), so named notation reaches it, and a
   VARIADIC row (`variadic = true`) its VARIADIC last parameter (`WithVariadic`), so a spread or the
-  keyword's array reaches it ([builtin-registration.md §7](builtin-registration.md) step 6c item 4). The same files carry the
+  keyword's array reaches it, and a row with `arg_defaults` its defaults (`WithDefaults(reservedDefault(type, literal))`,
+  each literal read by its parameter's type); a `"text[]"` family in a function row's `arg_families` is a fixed
+  container slot ([builtin-registration.md §7](builtin-registration.md) step 6c item 4). The same files carry the
   **type codecs** (`[[codec]]`, `ENGINE_CODEC_ROWS` / `engineCodecRows`;
   [builtin-registration.md §3.6](builtin-registration.md) item 1): each codec's name, its type, that
   type's class and `bytes(n)` width (derived from `scalars.toml`), its typmod packing, session input

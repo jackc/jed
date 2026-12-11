@@ -117,10 +117,10 @@ rows, because the conversion needs the argument's static type (§2.2).
 | `row_to_json(record [, pretty bool])` | composite | `json` | composite value → object (§2.2) |
 | `array_to_json(anyarray [, pretty bool])` | array | `json` | array value → JSON array (§2.2) |
 
-**The path mutators' signatures.** `jsonb_set`, `jsonb_set_lax`, and `jsonb_insert` are resolved by
-name, not from catalog rows: the `text[]` path takes a bare `'{a,b}'` literal, the value takes a bare
-string literal as `jsonb`, and `jsonb_set_lax`'s text DEFAULT is outside the catalog's integer-only
-`arg_defaults` ([functions.md §11](functions.md)). They still take PostgreSQL's named notation, with
+**The path mutators' signatures.** `jsonb_set`, `jsonb_set_lax`, and `jsonb_insert` take a `text[]`
+path (a bare `'{a,b}'` literal adapts) and a `jsonb` value (a bare string literal adapts). In Go
+they are catalog rows with a `"text[]"` slot and typed `arg_defaults`; Rust and TypeScript still
+resolve them by name ([functions.md §11](functions.md)). They still take PostgreSQL's named notation, with
 PostgreSQL's parameter names: `jsonb_in`, `path`, `replacement`, then `create_if_missing`
 (`jsonb_set`, `jsonb_set_lax`, default `true`) or `insert_after` (`jsonb_insert`, default `false`), then
 `null_value_treatment` (`jsonb_set_lax`, default `'use_json_null'`).

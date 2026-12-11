@@ -92,6 +92,37 @@ func (t *reservedTier) buildCallForms(name string, nargs int, names []*string, n
 	return slices.Clip(out)
 }
 
+// reservedDefault is a reserved registration's default (catalog.toml arg_defaults, generated): the
+// literal lit read as a value of its parameter's type typ — true / false for a boolean, a quoted
+// string by the type's input (text, json, jsonb). Registering the default checks it against the
+// type (resolveCallNotation); a literal no rule here reads is a bug.
+func reservedDefault(typ, lit string) Value {
+	switch {
+	case typ == "boolean" && (lit == "true" || lit == "false"):
+		return BoolValue(lit == "true")
+	case len(lit) >= 2 && lit[0] == '\'' && lit[len(lit)-1] == '\'':
+		str := strings.ReplaceAll(lit[1:len(lit)-1], "''", "'")
+		switch typ {
+		case "text":
+			return TextValue(str)
+		case "jsonb":
+			n, err := jsonbIn(str)
+			if err != nil {
+				panic("BUG: reserved default " + lit + " is no jsonb: " + err.Error())
+			}
+			// An empty container holds no member list, as the engine's own constants do.
+			if len(n.Obj) == 0 {
+				n.Obj = nil
+			}
+			if len(n.Arr) == 0 {
+				n.Arr = nil
+			}
+			return JSONBValue(n)
+		}
+	}
+	panic("BUG: reserved default " + lit + " of type " + typ + " is not read")
+}
+
 // layoutReservedArgs lays a non-identity form's call-order arguments (rargs, of types tys) back out
 // in its registration decl's declared parameter order: a named argument at its parameter, an omitted
 // parameter's default as a constant of its type. A VARIADIC "any" spread is already its parameters'
@@ -172,6 +203,11 @@ func entryAdmitsExactly(e *hostFuncEntry, tys []resolvedType) bool {
 			}
 			if sl.kind != slotAny {
 				poly++
+			}
+		case sl.ctype != nil:
+			// A fixed container slot (jsonb_set's text[] path): its own type.
+			if !resolvedTypeEqual(*sl.ctype, tys[i]) {
+				return false
 			}
 		case !sigMatchesExactly(sl.sig, tys[i]):
 			return false
@@ -413,6 +449,23 @@ func bindReservedCall(s *scope, fc *funcCallExpr, form *hostCallForm, rargs []*r
 	for i := range tys {
 		literal := literals != nil && literals[i]
 		if tys[i].kind != rtNull && !literal {
+			continue
+		}
+		if e.slots != nil && e.slots[i].ctype != nil {
+			// A fixed container slot (jsonb_set's text[] path): a bare $N or string literal adopts
+			// its type through the container's input, a bare NULL is a NULL of it.
+			ct := *e.slots[i].ctype
+			if fc.Args[i].Kind == exprParam || literal {
+				r, t, ok, err := adoptContainerParam(s, *fc.Args[i], ct, params)
+				if err != nil {
+					return nil, resolvedType{}, err
+				}
+				if ok {
+					rargs[i], tys[i] = r, t
+					continue
+				}
+			}
+			tys[i] = ct
 			continue
 		}
 		st, ok := familyParamType(slotFamilyName(e, i))

@@ -5656,6 +5656,237 @@ host = false
 builtin = [{ name = "num_nonnulls", families = ["any"] }]
 cores = ["go"]
 
+# --- the json functions with a text[] slot or defaults (§7 step 6c item 4, Go first) ----------
+# Each kernel is its function's node over the declared parameters, the call's omitted ones filled
+# from the registration's defaults (json-sql-functions.md §2, jsonpath.md §5).
+
+# jsonb_set: jsonb_set(jsonb, text[], jsonb, boolean): the value at the path replaced (or created).
+[[kernel]]
+name = "jsonb_set"
+args = [{ types = ["jsonb"] }, { types = ["text[]"] }, { types = ["jsonb"] }, { types = ["boolean"] }]
+result = { types = ["jsonb"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023", "22P02"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_set", families = ["jsonb", "text[]", "jsonb", "boolean"] }]
+cores = ["go"]
+
+# jsonb_set_lax: jsonb_set_lax(jsonb, text[], jsonb, boolean, text): jsonb_set, a NULL replacement
+# treated as the text argument says.
+[[kernel]]
+name = "jsonb_set_lax"
+args = [{ types = ["jsonb"] }, { types = ["text[]"] }, { types = ["jsonb"] }, { types = ["boolean"] }, { types = ["text"] }]
+result = { types = ["jsonb"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22004", "22023", "22P02"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_set_lax", families = ["jsonb", "text[]", "jsonb", "boolean", "text"] }]
+cores = ["go"]
+
+# jsonb_insert: jsonb_insert(jsonb, text[], jsonb, boolean): the value inserted at the path.
+[[kernel]]
+name = "jsonb_insert"
+args = [{ types = ["jsonb"] }, { types = ["text[]"] }, { types = ["jsonb"] }, { types = ["boolean"] }]
+result = { types = ["jsonb"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023", "22P02"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_insert", families = ["jsonb", "text[]", "jsonb", "boolean"] }]
+cores = ["go"]
+
+# json_object: json_object(text[]): an object from alternating keys and values.
+[[kernel]]
+name = "json_object"
+args = [{ types = ["text[]"] }]
+result = { types = ["json"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22004", "22023", "2202E"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "json_object", families = ["text[]"] }]
+cores = ["go"]
+
+# json_object_pairs: json_object(text[], text[]): an object from a keys array and a values array.
+[[kernel]]
+name = "json_object_pairs"
+args = [{ types = ["text[]"] }, { types = ["text[]"] }]
+result = { types = ["json"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22004", "22023", "2202E"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "json_object", families = ["text[]", "text[]"] }]
+cores = ["go"]
+
+# jsonb_object: jsonb_object(text[]): json_object's jsonb form.
+[[kernel]]
+name = "jsonb_object"
+args = [{ types = ["text[]"] }]
+result = { types = ["jsonb"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22004", "22023", "2202E"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_object", families = ["text[]"] }]
+cores = ["go"]
+
+# jsonb_object_pairs: jsonb_object(text[], text[]): json_object's two-array jsonb form.
+[[kernel]]
+name = "jsonb_object_pairs"
+args = [{ types = ["text[]"] }, { types = ["text[]"] }]
+result = { types = ["jsonb"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22004", "22023", "2202E"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_object", families = ["text[]", "text[]"] }]
+cores = ["go"]
+
+# jsonb_path_exists: jsonb_path_exists(jsonb, jsonpath, jsonb, boolean): whether the path yields an item.
+[[kernel]]
+name = "jsonb_path_exists"
+args = [{ types = ["jsonb"] }, { types = ["jsonpath"] }, { types = ["jsonb"] }, { types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_path_exists", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
+cores = ["go"]
+
+# jsonb_path_exists_tz: jsonb_path_exists's stable twin (jsonpath.md §5.1).
+[[kernel]]
+name = "jsonb_path_exists_tz"
+args = [{ types = ["jsonb"] }, { types = ["jsonpath"] }, { types = ["jsonb"] }, { types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_path_exists_tz", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
+cores = ["go"]
+
+# jsonb_path_match: jsonb_path_match(jsonb, jsonpath, jsonb, boolean): the path's one boolean result.
+[[kernel]]
+name = "jsonb_path_match"
+args = [{ types = ["jsonb"] }, { types = ["jsonpath"] }, { types = ["jsonb"] }, { types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_path_match", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
+cores = ["go"]
+
+# jsonb_path_match_tz: jsonb_path_match's stable twin.
+[[kernel]]
+name = "jsonb_path_match_tz"
+args = [{ types = ["jsonb"] }, { types = ["jsonpath"] }, { types = ["jsonb"] }, { types = ["boolean"] }]
+result = { types = ["boolean"] }
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_path_match_tz", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
+cores = ["go"]
+
+# jsonb_path_query_array: jsonb_path_query_array(jsonb, jsonpath, jsonb, boolean): the path's items as
+# a jsonb array.
+[[kernel]]
+name = "jsonb_path_query_array"
+args = [{ types = ["jsonb"] }, { types = ["jsonpath"] }, { types = ["jsonb"] }, { types = ["boolean"] }]
+result = { types = ["jsonb"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_path_query_array", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
+cores = ["go"]
+
+# jsonb_path_query_array_tz: jsonb_path_query_array's stable twin.
+[[kernel]]
+name = "jsonb_path_query_array_tz"
+args = [{ types = ["jsonb"] }, { types = ["jsonpath"] }, { types = ["jsonb"] }, { types = ["boolean"] }]
+result = { types = ["jsonb"] }
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_path_query_array_tz", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
+cores = ["go"]
+
+# jsonb_path_query_first: jsonb_path_query_first(jsonb, jsonpath, jsonb, boolean): the path's first item.
+[[kernel]]
+name = "jsonb_path_query_first"
+args = [{ types = ["jsonb"] }, { types = ["jsonpath"] }, { types = ["jsonb"] }, { types = ["boolean"] }]
+result = { types = ["jsonb"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_path_query_first", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
+cores = ["go"]
+
+# jsonb_path_query_first_tz: jsonb_path_query_first's stable twin.
+[[kernel]]
+name = "jsonb_path_query_first_tz"
+args = [{ types = ["jsonb"] }, { types = ["jsonpath"] }, { types = ["jsonb"] }, { types = ["boolean"] }]
+result = { types = ["jsonb"] }
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "jsonb_path_query_first_tz", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
+cores = ["go"]
+
 # --- the window function rows (builtin-registration.md §7 step 6c item 1 (c)) ----------------
 # The engine arm of every catalog.toml [[window]] row, one kernel per call form, as PostgreSQL's
 # pg_proc has one internal function per form (lag(anyelement) is window_lag, lag(anyelement,
@@ -7180,6 +7411,7 @@ name = "resolve_jsonb_set"
 call = "scalar"
 functions = ["jsonb_insert", "jsonb_set", "jsonb_set_lax"]
 retires = "catalog rows resolved as signatures (named parameters, constant defaults, a text[] slot adapting a literal, step 3b)"
+cores = ["rust", "ts"]
 
 [[resolver_hook]]
 name = "resolve_json_image"
@@ -7192,12 +7424,14 @@ name = "resolve_json_object"
 call = "scalar"
 functions = ["json_object", "jsonb_object"]
 retires = "catalog rows resolved as signatures (text[] slots adapting a literal, step 3b)"
+cores = ["rust", "ts"]
 
 [[resolver_hook]]
 name = "resolve_jsonpath"
 call = "scalar"
 functions = ["jsonb_path_exists", "jsonb_path_exists_tz", "jsonb_path_match", "jsonb_path_match_tz", "jsonb_path_query_array", "jsonb_path_query_array_tz", "jsonb_path_query_first", "jsonb_path_query_first_tz"]
 retires = "catalog rows resolved as signatures (named parameters, constant defaults, step 3b; a jsonpath literal adapts as a value)"
+cores = ["rust", "ts"]
 
 [[resolver_hook]]
 name = "resolve_range_constructor"

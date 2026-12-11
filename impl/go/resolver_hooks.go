@@ -26,10 +26,7 @@ const (
 	hookIDMakeDatetime
 	hookIDTimezone
 	hookIDDateTrunc
-	hookIDJSONbSet
 	hookIDJSONImage
-	hookIDJSONObject
-	hookIDJsonpath
 	hookIDRangeConstructor
 	hookIDGcdLcm
 	hookIDWidthBucket
@@ -59,10 +56,7 @@ var resolverHookIDs = map[string]resolverHookID{
 	"resolve_make_datetime":     hookIDMakeDatetime,
 	"resolve_timezone":          hookIDTimezone,
 	"resolve_date_trunc":        hookIDDateTrunc,
-	"resolve_jsonb_set":         hookIDJSONbSet,
 	"resolve_json_image":        hookIDJSONImage,
-	"resolve_json_object":       hookIDJSONObject,
-	"resolve_jsonpath":          hookIDJsonpath,
 	"resolve_range_constructor": hookIDRangeConstructor,
 	"resolve_gcd_lcm":           hookIDGcdLcm,
 	"resolve_width_bucket":      hookIDWidthBucket,
@@ -145,14 +139,8 @@ func runScalarHook(id resolverHookID, s *scope, fc *funcCallExpr, ag *aggCtx, pa
 		return hookTimezone(s, fc, ag, params)
 	case hookIDDateTrunc:
 		return hookDateTrunc(s, fc, ag, params)
-	case hookIDJSONbSet:
-		return hookJSONbSet(s, fc, ag, params)
 	case hookIDJSONImage:
 		return hookJSONImage(s, fc, ag, params)
-	case hookIDJSONObject:
-		return hookJSONObject(s, fc, ag, params)
-	case hookIDJsonpath:
-		return hookJsonpath(s, fc, ag, params)
 	case hookIDRangeConstructor:
 		return hookRangeConstructor(s, fc, ag, params)
 	case hookIDGcdLcm:
@@ -237,21 +225,6 @@ func hookDateTrunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (
 	return resolveDateTrunc(s, fc, ag, params)
 }
 
-// hookJSONbSet types jsonb_set / jsonb_set_lax / jsonb_insert (json-sql-functions.md §2): a jsonb
-// target, a text[] path (a bare `'{a,b}'` literal adapts, like `#>`), a jsonb new value, an optional
-// boolean flag and (jsonb_set_lax) an optional null_value_treatment text, with PostgreSQL's parameter
-// names, so named notation works.
-func hookJSONbSet(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	if fc.Star {
-		return nil, resolvedType{}, starArgument()
-	}
-	mode := psSet
-	if fc.Name == "jsonb_insert" {
-		mode = psInsert
-	}
-	return resolveJSONSetInsert(s, fc.Name, mode, fc, ag, params)
-}
-
 // hookJSONImage types the JSON-image functions (json-sql-functions.md §2.2), which carry their
 // argument's static type to evaluation (a composite's field names key its members): row_to_json
 // takes any composite; JSON_SCALAR(expr) is PostgreSQL's JSCTOR_JSON_SCALAR, the same conversion as
@@ -262,36 +235,6 @@ func hookJSONImage(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (
 	}
 	fn, _ := jsonImageClassify(fc.Name)
 	return resolveJSONImage(s, fn, fc.Name, fc, ag, params)
-}
-
-// hookJSONObject types json_object / jsonb_object (json-sql-functions.md §2): an object from one
-// text[] of alternating keys and values, or two text[] (keys, values).
-func hookJSONObject(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	if err := noNamedNoStar(fc); err != nil {
-		return nil, resolvedType{}, err
-	}
-	return resolveJSONObject(s, fc.Name, fc.Name == "json_object", fc, ag, params)
-}
-
-// hookJsonpath types the scalar jsonpath query functions (jsonpath.md §5): `(target jsonb, path
-// jsonpath [, vars jsonb [, silent boolean]])` and their _tz forms.
-func hookJsonpath(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	if fc.Star {
-		return nil, resolvedType{}, starArgument()
-	}
-	base := strings.TrimSuffix(fc.Name, "_tz")
-	var kind jsonPathFnKind
-	switch base {
-	case "jsonb_path_exists":
-		kind = jpfExists
-	case "jsonb_path_query_first":
-		kind = jpfQueryFirst
-	case "jsonb_path_match":
-		kind = jpfMatch
-	default: // jsonb_path_query_array
-		kind = jpfQueryArray
-	}
-	return resolveJsonpathFn(s, fc.Name, kind, base != fc.Name, fc, ag, params)
 }
 
 // hookRangeConstructor types a range constructor (range-functions.md §2): a call whose name is a

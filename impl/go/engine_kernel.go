@@ -329,7 +329,41 @@ var engineKernelBinders = func() map[string]kernelBinder {
 			return &rExpr{kind: reVariadic, vfunc: fn, sargs: c.args, variadicArray: c.variadic, immutableCall: c.k.volatility == VolatilityImmutable}, nil
 		}
 	}
+	// jsonSet binds jsonb_set / jsonb_set_lax / jsonb_insert to the reJsonSetInsert node over the
+	// declared parameters, the defaults filled (json-sql-functions.md §2).
+	jsonSet := func(mode pathSetMode, lax bool) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reJsonSetInsert, psMode: mode, psLax: lax, sargs: c.args}, nil
+		}
+	}
+	jsonObject := func(json bool) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reJsonObject, jbJson: json, sargs: c.args}, nil
+		}
+	}
+	// jsonpathFn binds a scalar jsonpath query function to its reJsonPathFn node (jsonpath.md §5):
+	// target, path, vars and silent, a _tz form PostgreSQL's stable twin.
+	jsonpathFn := func(kind jsonPathFnKind, tz bool) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reJsonPathFn, jpFnKind: kind, jpTz: tz, sargs: c.args}, nil
+		}
+	}
 	m := map[string]kernelBinder{
+		"jsonb_set":                   jsonSet(psSet, false),
+		"jsonb_set_lax":               jsonSet(psSet, true),
+		"jsonb_insert":                jsonSet(psInsert, false),
+		"json_object":                 jsonObject(true),
+		"json_object_pairs":           jsonObject(true),
+		"jsonb_object":                jsonObject(false),
+		"jsonb_object_pairs":          jsonObject(false),
+		"jsonb_path_exists":           jsonpathFn(jpfExists, false),
+		"jsonb_path_exists_tz":        jsonpathFn(jpfExists, true),
+		"jsonb_path_match":            jsonpathFn(jpfMatch, false),
+		"jsonb_path_match_tz":         jsonpathFn(jpfMatch, true),
+		"jsonb_path_query_array":      jsonpathFn(jpfQueryArray, false),
+		"jsonb_path_query_array_tz":   jsonpathFn(jpfQueryArray, true),
+		"jsonb_path_query_first":      jsonpathFn(jpfQueryFirst, false),
+		"jsonb_path_query_first_tz":   jsonpathFn(jpfQueryFirst, true),
 		"any_concat":                  variadicFn(vfConcat),
 		"any_concat_ws":               variadicFn(vfConcatWs),
 		"any_format":                  variadicFn(vfFormat),
@@ -1008,6 +1042,14 @@ func resolveEngineKernel(f *HostFunction, entry *hostFuncEntry, seeding bool) er
 			// contract slot of the same pseudo-type.
 			if k.args[i].polymorphic != polymorphicSlotName(sl.kind) {
 				return fail("does not accept %s as argument %d (it takes %s)", polymorphicSlotName(sl.kind), i+1, k.args[i].describe())
+			}
+			continue
+		}
+		if sl.ctype != nil {
+			// A fixed container slot (jed's own registrations only: jsonb_set's text[] path) meets
+			// the contract slot naming that type.
+			if name := sl.name(); !slices.Contains(k.args[i].builtins, name) {
+				return fail("does not accept %s as argument %d (it takes %s)", name, i+1, k.args[i].describe())
 			}
 			continue
 		}

@@ -737,14 +737,15 @@ the scalar-function (`[[operator]]`) mold ([../functions/catalog.toml](../functi
   no parameter names ⇒ named notation on it is `42883`** (PG's behavior for `abs`/`round`/the
   aggregates, which simply omit the field — so every pre-existing row is unchanged and
   positional-only).
-- `arg_defaults` — integer-literal default strings for the **trailing** parameters (length ≤
-  arity; a default may occupy only a trailing slot, like PG). An omitted trailing argument is
+- `arg_defaults` — default literals for the **trailing** parameters (length ≤ arity; a default
+  may occupy only a trailing slot, like PG): an integer, `true` / `false`, or a quoted string
+  (`'{}'`, `'use_json_null'`), read by its parameter's type. An omitted trailing argument is
   filled with its default at resolve, and the default literal **adapts to its slot's family**
   (so `make_interval`'s `"0"` becomes `f64 0.0` for `secs`, `i64 0` elsewhere).
 
 Both are codegen'd into the per-core descriptor table (`OperatorDesc`) as data (CLAUDE.md §5) —
 the resolver **reads** the names/defaults rather than re-hardcoding them. `verify.rb` checks the
-shapes (length, no duplicate names, trailing-only defaults, integer-literal defaults) and a
+shapes (length, no duplicate names, trailing-only defaults, the default literal forms) and a
 **cross-overload consistency** rule: a parameter name maps to one position across all overloads
 of a function, so named→slot resolution is well-defined independent of which arity overload
 matches (`make_interval` is single-signature, so this is trivially satisfied today; the rule
@@ -804,11 +805,12 @@ microseconds exactly as `make_timestamp`'s does; an hour outside `0 … 24`, a m
 a second outside `0 … 60`, or a total past `24:00:00` traps `22008` ([time.md §8](time.md));
 `immutable`.
 
-**Hand-resolved named functions — the jsonb path mutators.** `jsonb_set`, `jsonb_set_lax`, and
-`jsonb_insert` have no catalog row (their `text[]` path and adapting literals are outside the family
-mold, [json-sql-functions.md §2](json-sql-functions.md)), and `jsonb_set_lax`'s
-`null_value_treatment DEFAULT 'use_json_null'` is a text default the integer-only `arg_defaults` cannot
-hold. Their resolver supplies PostgreSQL's parameter names and defaults itself and places the
+**The jsonb path mutators.** In Go, `jsonb_set`, `jsonb_set_lax` and `jsonb_insert` are catalog
+rows: a `"text[]"` container slot, PostgreSQL's parameter names and typed defaults (`true`, `false`,
+`'use_json_null'`), as are `json_object` / `jsonb_object` and the scalar jsonpath functions (`'{}'`,
+`false`) ([builtin-registration.md §7](builtin-registration.md) step 6c item 4). In Rust and
+TypeScript the rows are not yet theirs (`cores = ["go"]`) and the functions are hand-resolved
+([json-sql-functions.md §2](json-sql-functions.md)): the resolver supplies PostgreSQL's parameter names and defaults itself and places the
 arguments through the same slot-placement step `normalize_named_args` uses, so their named notation
 has the same errors and rules. Every other hand-resolved function still rejects named notation
 (`42883`).

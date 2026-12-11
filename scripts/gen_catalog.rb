@@ -631,7 +631,7 @@ def go_file(ops, aggs, srfs, wins)
     \tPrecedence    int
     \tErrors        []string
     \t// ArgNames holds the parameter names for PostgreSQL named notation (functions.md §11);
-    \t// empty = none. ArgDefaults holds integer-literal DEFAULTs for the trailing parameters.
+    \t// empty = none. ArgDefaults holds the trailing parameters' DEFAULT literals (integer, true / false, 'quoted').
     \tArgNames    []string
     \tArgDefaults []string
     \t// Volatility is the value-stability class (functions.md §12): "immutable" | "stable" |

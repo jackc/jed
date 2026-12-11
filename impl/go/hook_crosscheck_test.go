@@ -168,7 +168,7 @@ func crossCheckHookIn(t *testing.T, c hookCrossCheckCase, env *Environment, host
 					mismatches++
 					cls := diffClass(hook, matcher)
 					classes[cls]++
-					if classes[cls] <= 3 {
+					if classes[cls] <= 3 || os.Getenv("JED_HOOK_CROSSCHECK_ALL") != "" {
 						t.Errorf("[%s] %s: %s", cls, call, diff)
 					}
 				}

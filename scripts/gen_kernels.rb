@@ -240,6 +240,7 @@ def reserved_functions
     rank = scalars.each_with_index.to_h { |t, i| [t["id"], i] }
     slot = lambda do |fam|
       next fam if fam.start_with?("any") # a polymorphic pseudo-type (lower(anyrange))
+      next fam if fam.end_with?("[]") # a fixed container slot (jsonb_set's text[] path)
 
       members[fam].length > 1 ? "family:#{fam}" : members[fam].fetch(0)
     end
@@ -265,7 +266,7 @@ def reserved_functions
             args = b[:args]
             result = row["result"] == "promoted" ? args.max_by { |t| rank.fetch(t) } : row["result"]
           end
-          [row["name"], args, result, k[:name], row["arg_names"], row["variadic"]]
+          [row["name"], args, result, k[:name], row["arg_names"], row["variadic"], row["arg_defaults"]]
         end
       end
     end
@@ -274,11 +275,20 @@ end
 
 # A registration of a row with parameter names (make_date(year, month, day)) declares them, so named
 # notation reaches it, and of a VARIADIC row its VARIADIC last parameter, so a spread or the VARIADIC
-# keyword's array reaches it (builtin-registration.md §7 step 6c item 4).
+# keyword's array reaches it, and of a row with defaults (arg_defaults) its defaults, each the literal
+# read by its parameter's type (reservedDefault), so a call may omit them (builtin-registration.md §7
+# step 6c item 4).
 def go_reserved_functions
-  reserved_functions.map do |name, args, result, kernel, names, variadic|
+  reserved_functions.map do |name, args, result, kernel, names, variadic, defaults|
     named = names ? ".WithParamNames(#{str_list(names)})" : ""
     named += ".WithVariadic()" if variadic
+    if defaults
+      first = args.length - defaults.length
+      values = defaults.each_with_index.map do |d, i|
+        "reservedDefault(\"#{args.fetch(first + i)}\", #{d.dump})"
+      end
+      named += ".WithDefaults(#{values.join(', ')})"
+    end
     "\t\tNewEngineKernelFunction(\"#{name}\", []string{#{str_list(args)}}, \"#{result}\", \"#{kernel}\")#{named},"
   end.join("\n")
 end

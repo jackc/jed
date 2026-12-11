@@ -2203,45 +2203,6 @@ func textArrayOperand(r *rExpr, t resolvedType, sym string) (*rExpr, error) {
 	}
 }
 
-// resolveTextArrayFnArg is resolveTextArrayArg for a function's text[] argument (functions.md §9.1):
-// a bare $N an earlier occurrence typed keeps that type, and an untyped one is a text[].
-func resolveTextArrayFnArg(s *scope, e exprNode, name string, ag *aggCtx, params *paramTypes) (*rExpr, error) {
-	if e.Kind != exprParam {
-		return resolveTextArrayArg(s, e, name, ag, params)
-	}
-	r, t, err := resolveArg(s, e, nil, ag, params)
-	if err != nil {
-		return nil, err
-	}
-	if t.kind == rtNull {
-		elem := scalarColType(scalarText)
-		if t, err = adoptUnknownArg(s, e, colType{Elem: &elem}, &r, params); err != nil {
-			return nil, err
-		}
-	}
-	return textArrayOperand(r, t, name)
-}
-
-// resolveJsonpathFn resolves a scalar jsonpath query function (P2, jsonpath.md §5): `(target jsonb,
-// path jsonpath [, vars jsonb [, silent boolean]])`, positionally or in named notation, the omitted
-// trailing arguments filled with PostgreSQL's DEFAULTs ('{}', false). A bare string literal adapts.
-// STRICT (any NULL → SQL NULL). A _tz form (tz) is PostgreSQL's STABLE twin, so it is nonimmutable
-// (42P17 in an index expression).
-func resolveJsonpathFn(s *scope, name string, kind jsonPathFnKind, tz bool, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	args, err := resolveJsonpathArgs(s, name, fc.Args, fc.ArgNames, ag, params)
-	if err != nil {
-		return nil, resolvedType{}, err
-	}
-	if tz {
-		params.nonimmutable = true
-	}
-	result := resolvedType{kind: rtJsonb}
-	if kind == jpfExists || kind == jpfExistsSilent || kind == jpfMatch || kind == jpfMatchSilent {
-		result = resolvedType{kind: rtBool}
-	}
-	return &rExpr{kind: reJsonPathFn, jpFnKind: kind, jpTz: tz, sargs: args}, result, nil
-}
-
 // resolveJSONSqlFn resolves a SQL/JSON query function JSON_EXISTS / JSON_VALUE / JSON_QUERY
 // (json-sql-functions.md §5, S2) → an reJsonSqlFn node + its fixed result type. ctx is json/jsonb/
 // text (coerced to a jsonb document at eval); path is a jsonpath (a bare string literal compiles).
@@ -2674,113 +2635,6 @@ func evalJsonpathOn(node JSONNode, path Value, opts jpEvalOpts, silent bool, m *
 	return seq, false, err
 }
 
-// resolveJSONSetInsert resolves jsonb_set / jsonb_set_lax / jsonb_insert (json-sql-functions.md
-// §2): `(jsonb_in jsonb, path text[], replacement jsonb [, flag boolean [, null_value_treatment
-// text]])` → jsonb, in positional or named notation (PostgreSQL's parameter names, functions.md
-// §11). A bare `'{a,b}'` path literal adapts to text[] and a bare string `replacement` literal
-// adapts to jsonb. The flag defaults to `true` for jsonb_set / jsonb_set_lax (create_if_missing)
-// and `false` for jsonb_insert (insert_after); jsonb_set_lax's null_value_treatment defaults to
-// 'use_json_null'.
-func resolveJSONSetInsert(s *scope, name string, mode pathSetMode, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	lax := name == "jsonb_set_lax"
-	flagName := "create_if_missing"
-	if mode == psInsert {
-		flagName = "insert_after"
-	}
-	paramNames := []string{"jsonb_in", "path", "replacement", flagName}
-	if lax {
-		paramNames = append(paramNames, "null_value_treatment")
-	}
-	slots, err := placeNamedArgs(name, paramNames, fc.Args, fc.ArgNames)
-	if err != nil {
-		return nil, resolvedType{}, err
-	}
-	// The first three parameters have no DEFAULT.
-	for i := 0; i < 3; i++ {
-		if slots[i] == nil {
-			return nil, resolvedType{}, noFuncOverload(name)
-		}
-	}
-	jsonbHint := scalarJsonb
-	target, t0, err := resolveArg(s, *slots[0], &jsonbHint, ag, params)
-	if err != nil {
-		return nil, resolvedType{}, err
-	}
-	if t0.kind != rtJsonb && t0.kind != rtNull {
-		return nil, resolvedType{}, noFuncOverload(name)
-	}
-	path, err := resolveTextArrayFnArg(s, *slots[1], name, ag, params)
-	if err != nil {
-		return nil, resolvedType{}, err
-	}
-	value, t2, err := resolveArg(s, *slots[2], &jsonbHint, ag, params)
-	if err != nil {
-		return nil, resolvedType{}, err
-	}
-	if t2.kind != rtJsonb && t2.kind != rtNull {
-		return nil, resolvedType{}, noFuncOverload(name)
-	}
-	var flag *rExpr
-	if slots[3] != nil {
-		boolHint := scalarBool
-		f, tf, err := resolveArg(s, *slots[3], &boolHint, ag, params)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		if tf.kind != rtBool && tf.kind != rtNull {
-			return nil, resolvedType{}, noFuncOverload(name)
-		}
-		flag = f
-	} else {
-		// Default: create_if_missing = true; insert_after = false.
-		flag = valueToRExpr(BoolValue(mode == psSet))
-	}
-	sargs := []*rExpr{target, path, value, flag}
-	if lax {
-		var treatment *rExpr
-		if slots[4] != nil {
-			textHint := scalarText
-			t, tt, err := resolveArg(s, *slots[4], &textHint, ag, params)
-			if err != nil {
-				return nil, resolvedType{}, err
-			}
-			t, tt = textOperand(t, tt)
-			if tt.kind != rtText && tt.kind != rtNull {
-				return nil, resolvedType{}, noFuncOverload(name)
-			}
-			treatment = t
-		} else {
-			treatment = valueToRExpr(TextValue("use_json_null"))
-		}
-		sargs = append(sargs, treatment)
-	}
-	return &rExpr{kind: reJsonSetInsert, psMode: mode, psLax: lax, sargs: sargs},
-		resolvedType{kind: rtJsonb}, nil
-}
-
-// resolveJSONObject resolves json_object / jsonb_object (json-sql-functions.md §2): one `text[]` of
-// alternating keys/values, or two `text[]` (keys, values). A bare `'{…}'` literal adapts to text[].
-// STRICT (the eval propagates a NULL whole-array argument). `jsonResult` selects the json (insertion
-// order + dups + " : " spacing) vs jsonb (canonical) result.
-func resolveJSONObject(s *scope, name string, jsonResult bool, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	if len(fc.Args) == 0 || len(fc.Args) > 2 {
-		return nil, resolvedType{}, noFuncOverload(name)
-	}
-	rargs := make([]*rExpr, 0, len(fc.Args))
-	for _, a := range fc.Args {
-		r, err := resolveTextArrayFnArg(s, *a, name, ag, params)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		rargs = append(rargs, r)
-	}
-	result := rtJsonb
-	if jsonResult {
-		result = rtJson
-	}
-	return &rExpr{kind: reJsonObject, jbJson: jsonResult, sargs: rargs}, resolvedType{kind: result}, nil
-}
-
 // jsonImageClassify maps a JSON-image function name to its jsonImageFunc (json-sql-functions.md §2.2).
 func jsonImageClassify(name string) (jsonImageFunc, bool) {
 	switch name {
@@ -3124,7 +2978,9 @@ func resolveGenericFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *para
 					return nil, resolvedType{}, err
 				}
 				if slices.Contains(positional, nil) {
-					return nil, resolvedType{}, noFuncOverload(name) // a parameter left out
+					// A parameter left out: a registration's default fills it, the call matched in
+					// its named form (callForms); with none it is 42883.
+					return resolveScalarFunc(s, fc, ag, params)
 				}
 				call := *fc
 				call.Args, call.ArgNames = positional, nil

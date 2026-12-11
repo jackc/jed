@@ -6416,6 +6416,213 @@ result         = "json"
 null           = "none"
 errors         = ["22023", "22004", "0A000"]
 
+# The json functions with a fixed text[] slot or constant defaults (json-sql-functions.md §2,
+# jsonpath.md §5), PostgreSQL's signatures, parameter names and DEFAULTs: rows of their own once a
+# registration takes a container slot and typed defaults (builtin-registration.md §7 step 6c item 4;
+# Go first, Rust and TypeScript type them by their resolver hooks). An arg_defaults entry is a
+# literal read by its parameter's type: an integer, true / false, or a quoted string.
+[[operator]]
+volatility     = "immutable"
+name           = "jsonb_set"
+kind           = "function"
+arity          = 4
+arg_families   = ["jsonb", "text[]", "jsonb", "boolean"]
+arg_resolution = "none"
+result         = "jsonb"
+null           = "propagates"
+errors         = ["22023", "22P02"]
+arg_names      = ["jsonb_in", "path", "replacement", "create_if_missing"]
+arg_defaults   = ["true"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "immutable"
+name           = "jsonb_set_lax"
+kind           = "function"
+arity          = 5
+arg_families   = ["jsonb", "text[]", "jsonb", "boolean", "text"]
+arg_resolution = "none"
+result         = "jsonb"
+null           = "none"
+errors         = ["22004", "22023", "22P02"]
+arg_names      = ["jsonb_in", "path", "replacement", "create_if_missing", "null_value_treatment"]
+arg_defaults   = ["true", "'use_json_null'"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "immutable"
+name           = "jsonb_insert"
+kind           = "function"
+arity          = 4
+arg_families   = ["jsonb", "text[]", "jsonb", "boolean"]
+arg_resolution = "none"
+result         = "jsonb"
+null           = "propagates"
+errors         = ["22023", "22P02"]
+arg_names      = ["jsonb_in", "path", "replacement", "insert_after"]
+arg_defaults   = ["false"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "immutable"
+name           = "json_object"
+kind           = "function"
+arity          = 1
+arg_families   = ["text[]"]
+arg_resolution = "none"
+result         = "json"
+null           = "propagates"
+errors         = ["2202E", "22004", "22023"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "immutable"
+name           = "json_object"
+kind           = "function"
+arity          = 2
+arg_families   = ["text[]", "text[]"]
+arg_resolution = "none"
+result         = "json"
+null           = "propagates"
+errors         = ["2202E", "22004", "22023"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "immutable"
+name           = "jsonb_object"
+kind           = "function"
+arity          = 1
+arg_families   = ["text[]"]
+arg_resolution = "none"
+result         = "jsonb"
+null           = "propagates"
+errors         = ["2202E", "22004", "22023"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "immutable"
+name           = "jsonb_object"
+kind           = "function"
+arity          = 2
+arg_families   = ["text[]", "text[]"]
+arg_resolution = "none"
+result         = "jsonb"
+null           = "propagates"
+errors         = ["2202E", "22004", "22023"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "immutable"
+name           = "jsonb_path_exists"
+kind           = "function"
+arity          = 4
+arg_families   = ["jsonb", "jsonpath", "jsonb", "boolean"]
+arg_resolution = "none"
+result         = "boolean"
+null           = "propagates"
+errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+arg_names      = ["target", "path", "vars", "silent"]
+arg_defaults   = ["'{}'", "false"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "stable"
+name           = "jsonb_path_exists_tz"
+kind           = "function"
+arity          = 4
+arg_families   = ["jsonb", "jsonpath", "jsonb", "boolean"]
+arg_resolution = "none"
+result         = "boolean"
+null           = "propagates"
+errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+arg_names      = ["target", "path", "vars", "silent"]
+arg_defaults   = ["'{}'", "false"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "immutable"
+name           = "jsonb_path_match"
+kind           = "function"
+arity          = 4
+arg_families   = ["jsonb", "jsonpath", "jsonb", "boolean"]
+arg_resolution = "none"
+result         = "boolean"
+null           = "propagates"
+errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+arg_names      = ["target", "path", "vars", "silent"]
+arg_defaults   = ["'{}'", "false"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "stable"
+name           = "jsonb_path_match_tz"
+kind           = "function"
+arity          = 4
+arg_families   = ["jsonb", "jsonpath", "jsonb", "boolean"]
+arg_resolution = "none"
+result         = "boolean"
+null           = "propagates"
+errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+arg_names      = ["target", "path", "vars", "silent"]
+arg_defaults   = ["'{}'", "false"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "immutable"
+name           = "jsonb_path_query_array"
+kind           = "function"
+arity          = 4
+arg_families   = ["jsonb", "jsonpath", "jsonb", "boolean"]
+arg_resolution = "none"
+result         = "jsonb"
+null           = "propagates"
+errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+arg_names      = ["target", "path", "vars", "silent"]
+arg_defaults   = ["'{}'", "false"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "stable"
+name           = "jsonb_path_query_array_tz"
+kind           = "function"
+arity          = 4
+arg_families   = ["jsonb", "jsonpath", "jsonb", "boolean"]
+arg_resolution = "none"
+result         = "jsonb"
+null           = "propagates"
+errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+arg_names      = ["target", "path", "vars", "silent"]
+arg_defaults   = ["'{}'", "false"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "immutable"
+name           = "jsonb_path_query_first"
+kind           = "function"
+arity          = 4
+arg_families   = ["jsonb", "jsonpath", "jsonb", "boolean"]
+arg_resolution = "none"
+result         = "jsonb"
+null           = "propagates"
+errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+arg_names      = ["target", "path", "vars", "silent"]
+arg_defaults   = ["'{}'", "false"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "stable"
+name           = "jsonb_path_query_first_tz"
+kind           = "function"
+arity          = 4
+arg_families   = ["jsonb", "jsonpath", "jsonb", "boolean"]
+arg_resolution = "none"
+result         = "jsonb"
+null           = "propagates"
+errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+arg_names      = ["target", "path", "vars", "silent"]
+arg_defaults   = ["'{}'", "false"]
+cores          = ["go"]
+
 # === aggregate functions =====================================================
 # Aggregates collapse the rows of a group (or, with no GROUP BY, the whole table) into a
 # SINGLE value. They are NOT operators — no infix symbol, no precedence, no

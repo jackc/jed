@@ -2166,12 +2166,33 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           a host argument whose implicit cast reaches `text` fills the separator or format string
           (`concat_ws(dual_col, 1)` resolves, as PostgreSQL's implicit cast does) where the hook gave
           `42883`.
+        - **Typed defaults and fixed container slots** (Go): a catalog row's `arg_defaults` entry
+          is a literal read by its parameter's type (an integer, `true` / `false`, or a quoted
+          string: `'{}'` for a jsonb, `'use_json_null'` for a text), emitted as
+          `WithDefaults(reservedDefault(type, literal))`; and a scalar function row's
+          `arg_families` entry may name a fixed container (`"text[]"`), meeting the kernel contract
+          slot naming that type. A reserved registration's container slot admits its own type
+          exactly; a bare `$N` or string literal there adopts it through the container's input
+          (`'{a,b}'`, a malformed one `22P02` at its position), a bare NULL is a NULL of it. A
+          built-in type with no scalar (`jsonb`, `jsonpath`) fills its own generic slot exactly. A
+          named call leaving a defaulted parameter out matches the registration's named form.
+        - **`resolve_jsonb_set`, `resolve_json_object` and `resolve_jsonpath` retired (Go).**
+          `jsonb_set`, `jsonb_set_lax`, `jsonb_insert`, `json_object` / `jsonb_object` (one and two
+          `text[]`) and the eight scalar jsonpath functions are catalog rows with PostgreSQL's
+          parameter names and defaults, each over a kernel whose binder builds the hook's node. The
+          cross-check (default environment; host types in parentheses) differs only toward
+          PostgreSQL: a call with an argument no slot takes is `42883` before a literal elsewhere
+          is parsed, where the hook gave the literal's `22P02` or `42601` (json_object 476 (518),
+          jsonb_set 6 (6), jsonpath 2,112 (2,280); oracle: `jsonb_path_exists(unknown, boolean)`,
+          `json_object(unknown, integer)`, `jsonb_set(text[], …)` do not exist), and `42883`'s
+          message is the matcher's rather than the hook's "right argument must be text[]" (3,536
+          (4,070) and 102 (111)). `jsonb_set(*)` is `42883`, as PostgreSQL and every other
+          function, where the hook gave `42601`.
         - **Not yet reached (Go):** `resolve_range_constructor` (its aliases `int4range` and
           `int8range` have no catalog rows, and the hook reads a text value as a temporal bound and
           an integer as a `numeric` bound without a cast node, which the coercion pass would not:
-          rows for the aliases and a cross-check are its next step), `resolve_jsonb_set`,
-          `resolve_json_object`, `resolve_jsonpath` and the `FROM` hooks. Rust and TypeScript have retired
-          every hook Go retired through 68a2ac3d2; later retirements are Go-only until ported.
+          rows for the aliases and a cross-check are its next step) and the `FROM` hooks. Rust and TypeScript have retired every hook Go retired through 68a2ac3d2;
+          later retirements are Go-only until ported.
      5. **Non-role `scalarType` members retire** (§3.6 item 5), one type at a time once no row
         names it as a token: `uuid` and `bytea` first (their `bytes(n)` and `varbytes` carrier jobs
         move to the class), then `json`, `jsonb`, `jsonpath`, `date`, `time`, `timestamp`,

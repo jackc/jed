@@ -149,6 +149,16 @@ SPEC_DIR = File.expand_path("..", FUNC_DIR)
 # its result codes are `anyenum` (= ENUM) and `anyarray` (= ENUM[], enum_range's).
 POLYMORPHIC_FAMILIES = %w[anyarray anyrange anyelement anycompatiblearray anycompatible anyenum].to_set
 
+# A fixed container slot of a scalar function row: an array of one scalar type ("text[]"), which
+# stands for itself as a polymorphic family does (builtin-registration.md §7 step 6c item 4).
+def container_family?(fam, scalar_ids)
+  fam.is_a?(String) && fam.end_with?("[]") && scalar_ids.include?(fam.delete_suffix("[]"))
+end
+
+# An arg_defaults entry: a literal read by its parameter's type — an integer, true / false, or a
+# quoted string ('{}', 'use_json_null').
+DEFAULT_LITERAL = /\A(-?\d+|true|false|'(?:[^']|'')*')\z/
+
 # `none` is the non-strict discipline (array_append/prepend/cat): the resolver does NOT
 # short-circuit a NULL argument — the kernel handles NULL itself (array-functions.md §4).
 RESERVED_RESULTS = %w[promoted anyarray anyrange anyelement anycompatiblearray anyenum].to_set
@@ -271,6 +281,10 @@ def main
     # (3) arg_families reference real families (or "any", or a polymorphic pseudo-family)
     args.each do |fam|
       next if fam == "any" || POLYMORPHIC_FAMILIES.include?(fam)
+      # A fixed container slot: an array of one scalar type ("text[]"), a scalar function's only
+      # (jsonb_set's path; builtin-registration.md §7 step 6c item 4).
+      next if kind == "function" && container_family?(fam, scalar_ids)
+
       fail!("operator #{id}: arg family #{fam.inspect} is not a family in scalars.toml") unless families.include?(fam)
     end
 
@@ -324,7 +338,7 @@ def main
       fail!("operator #{id}: arg_defaults must be an array") unless defs.is_a?(Array)
       fail!("operator #{id}: arg_defaults length #{defs.length} > arity #{op['arity']}") if defs.length > op["arity"]
       defs.each do |d|
-        fail!("operator #{id}: arg_defaults entry #{d.inspect} must be an integer-literal string") unless d.is_a?(String) && d.match?(/\A-?\d+\z/)
+        fail!("operator #{id}: arg_defaults entry #{d.inspect} must be an integer, true / false or a quoted-string literal") unless d.is_a?(String) && d.match?(DEFAULT_LITERAL)
       end
     end
 
@@ -1195,7 +1209,7 @@ def builtin_tuples(b, scalar_by_id)
   return [b["args"]] if b.key?("args")
 
   members = family_members(scalar_by_id)
-  lists = b["families"].map { |f| POLYMORPHIC.include?(f) ? [f] : members.fetch(f, []) }
+  lists = b["families"].map { |f| POLYMORPHIC.include?(f) || container_family?(f, scalar_by_id.keys) ? [f] : members.fetch(f, []) }
   lists.empty? ? [[]] : lists[0].product(*lists[1..])
 end
 
@@ -1222,7 +1236,7 @@ def builtin_row(k, b, operators, scalar_by_id)
   fail!("kernel #{id}: builtin #{sig}: arity #{list.length} != the kernel's #{k['args'].length}") unless list.length == k["args"].length
   if b.key?("families")
     members = family_members(scalar_by_id)
-    list.each { |f| fail!("kernel #{id}: builtin #{sig}: #{f.inspect} is no scalars.toml family") unless members.key?(f) || POLYMORPHIC.include?(f) }
+    list.each { |f| fail!("kernel #{id}: builtin #{sig}: #{f.inspect} is no scalars.toml family") unless members.key?(f) || POLYMORPHIC.include?(f) || container_family?(f, scalar_by_id.keys) }
     rows = operators.select { |o| o["name"] == b["name"] && o["arg_families"] == list }
     fail!("kernel #{id}: builtin #{sig}: no catalog row of that name has those families") if rows.empty?
     return [rows.first, sig]
@@ -1504,7 +1518,7 @@ def check_row_kernels(operators, windows, aggregates, scalars, kernels, hooks, r
     what = o["kind"] == "function" ? "function" : "operator"
     sig = "#{o['name']}(#{o['arg_families'].join(', ')})"
     o["arg_families"].each do |f|
-      next if POLYMORPHIC.include?(f)
+      next if POLYMORPHIC.include?(f) || container_family?(f, scalar_by_id.keys)
 
       fail!("catalog.toml: #{what} #{sig}: family #{f} has no member types to implement") if family_members(scalar_by_id).fetch(f, []).empty?
     end
