@@ -294,6 +294,22 @@ function hashJoinKeyableScalar(type: ScalarType): boolean {
   return hasEquality(type);
 }
 
+// A host GiST probe from WHERE can skip rows before ON runs. Apply the
+// error gate to every inventory used by the legacy and costed join rules.
+function inventoryJoinScanCandidates(
+  plan: SelectPlan,
+  rel: ScopeRel,
+  snap: Snapshot,
+  eng: Engine,
+): ScanCandidate[] {
+  return inventoryScanCandidates(accessPredicate(plan), rel, snap, eng).filter(
+    ({ bound }) =>
+      bound?.kind !== "gist" ||
+      !bound.gist.comps.some((c) => c.strategy === "host") ||
+      plan.joins.every((j) => j.on === null || pushdownSafe(j.on)),
+  );
+}
+
 // ruleScanBounds — primary-key / index predicate pushdown, per base relation: detect WHERE
 // conjuncts that bound that relation's storage key, so its scan seeks/ranges instead of walking
 // the whole B-tree (cost.md §3 "bounded scan"). The filter is resolved against the full FROM
@@ -318,7 +334,7 @@ function ruleScanBounds(plan: SelectPlan, rels: ScopeRel[], snap: Snapshot, eng:
     const candidates =
       rels.length === 1
         ? inventorySingleRelationCandidates(accessPredicate(plan), rel, snap, eng)
-        : inventoryScanCandidates(accessPredicate(plan), rel, snap, eng);
+        : inventoryJoinScanCandidates(plan, rel, snap, eng);
     const estimates = estimateScanCandidates(
       candidates,
       rel,
@@ -503,8 +519,8 @@ function ruleCostedTwoRelationJoin(
   }
 
   const ordinary = [
-    inventoryScanCandidates(accessPredicate(plan), rels[0]!, snap, eng),
-    inventoryScanCandidates(accessPredicate(plan), rels[1]!, snap, eng),
+    inventoryJoinScanCandidates(plan, rels[0]!, snap, eng),
+    inventoryJoinScanCandidates(plan, rels[1]!, snap, eng),
   ];
   const candidates: TwoRelationCandidate[] = [];
   for (const order of [
@@ -857,7 +873,7 @@ function expandJoinSearchState(
     }
     const hasHash =
       buildHashJoinPlanForOns(plan, rels, state.order, inner, onIndices, true) !== null;
-    for (const access of inventoryScanCandidates(accessPredicate(plan), rels[inner]!, snap, eng)) {
+    for (const access of inventoryJoinScanCandidates(plan, rels[inner]!, snap, eng)) {
       if (hasHash) {
         const candidate = cloneJoinSearchState(state);
         candidate.order.push(inner);
@@ -944,12 +960,7 @@ function searchJoinIsland(
       insertJoinFrontier(frontiers[joinFrontierIndex(0, prefix.satisfiesQueryOrder)]!, prefix);
     } else {
       for (const ordinal of island) {
-        for (const access of inventoryScanCandidates(
-          accessPredicate(plan),
-          rels[ordinal]!,
-          snap,
-          eng,
-        )) {
+        for (const access of inventoryJoinScanCandidates(plan, rels[ordinal]!, snap, eng)) {
           const state = initialJoinSearchState(plan, rels, ordinal, access, snap, eng);
           insertJoinFrontier(
             frontiers[joinFrontierIndex(islandMask(state, island), state.satisfiesQueryOrder)]!,
@@ -1002,12 +1013,7 @@ function searchJoinIsland(
     } else {
       const drivers: JoinSearchState[] = [];
       for (const ordinal of island) {
-        for (const access of inventoryScanCandidates(
-          accessPredicate(plan),
-          rels[ordinal]!,
-          snap,
-          eng,
-        )) {
+        for (const access of inventoryJoinScanCandidates(plan, rels[ordinal]!, snap, eng)) {
           drivers.push(initialJoinSearchState(plan, rels, ordinal, access, snap, eng));
         }
       }

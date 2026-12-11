@@ -3,6 +3,7 @@ package jed
 import (
 	"bytes"
 	"math/bits"
+	"slices"
 	"sort"
 )
 
@@ -262,6 +263,17 @@ func (db *engine) ruleOrderByLimitTopK(plan *selectPlan, _ []scopeRel) {
 	plan.phys.topK = &k
 }
 
+// A host GiST probe from WHERE can skip rows before ON runs. Apply the
+// error gate to every inventory used by the legacy and costed join rules.
+func inventoryJoinScanCandidates(plan *selectPlan, rel scopeRel, db *engine) []scanCandidate {
+	candidates := inventoryScanCandidates(plan.accessPredicate(), rel, db)
+	return slices.DeleteFunc(candidates, func(c scanCandidate) bool {
+		return c.bound != nil && c.bound.gist != nil &&
+			slices.ContainsFunc(c.bound.gist.comps, func(comp gistComp) bool { return comp.host != nil }) &&
+			slices.ContainsFunc(plan.joins, func(j planJoin) bool { return j.on != nil && !pushdownSafe(j.on) })
+	})
+}
+
 // ruleScanBounds — scan-bound pushdown, per base relation: detect WHERE conjuncts that bound that
 // relation's scan — a PK range, else a secondary-index equality — so it seeks/ranges instead of
 // walking the whole B-tree (cost.md §3 "bounded scan" / "index-bounded scan"; indexes.md §5). The
@@ -284,7 +296,7 @@ func (db *engine) ruleScanBounds(plan *selectPlan, rels []scopeRel) {
 		if len(plan.rels) == 1 {
 			candidates = inventorySingleRelationCandidates(plan.accessPredicate(), rel, db)
 		} else {
-			candidates = inventoryScanCandidates(plan.accessPredicate(), rel, db)
+			candidates = inventoryJoinScanCandidates(plan, rel, db)
 		}
 		producesRows := len(rels) == 1 && !plan.isAgg && !plan.distinct && plan.limit == nil && plan.offset == nil && !plan.hasWindow
 		plan.phys.relEstimates[i] = db.estimateScanCandidates(candidates, rel, producesRows)
@@ -466,8 +478,8 @@ func (db *engine) ruleCostedTwoRelationJoin(plan *selectPlan, rels []scopeRel) {
 	}
 
 	ordinary := [2][]scanCandidate{
-		inventoryScanCandidates(plan.accessPredicate(), rels[0], db),
-		inventoryScanCandidates(plan.accessPredicate(), rels[1], db),
+		inventoryJoinScanCandidates(plan, rels[0], db),
+		inventoryJoinScanCandidates(plan, rels[1], db),
 	}
 	var candidates []twoRelationCandidate
 	for _, order := range [][2]int{{0, 1}, {1, 0}} {
@@ -791,7 +803,7 @@ func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state
 			out = append(out, candidate)
 		}
 		hasHash := buildHashJoinPlanForOns(plan, rels, state.order, inner, onIndices, true) != nil
-		for _, access := range inventoryScanCandidates(plan.accessPredicate(), rels[inner], db) {
+		for _, access := range inventoryJoinScanCandidates(plan, rels[inner], db) {
 			if hasHash {
 				candidate := cloneJoinSearchState(state)
 				candidate.order = append(candidate.order, inner)
@@ -868,7 +880,7 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 			insertJoinFrontier(&frontiers[joinFrontierIndex(0, prefix.satisfiesQueryOrder)], cloneJoinSearchState(*prefix))
 		} else {
 			for _, ordinal := range island {
-				for _, access := range inventoryScanCandidates(plan.accessPredicate(), rels[ordinal], db) {
+				for _, access := range inventoryJoinScanCandidates(plan, rels[ordinal], db) {
 					state := db.initialJoinSearchState(plan, rels, ordinal, access)
 					idx := joinFrontierIndex(joinIslandMask(state, island), state.satisfiesQueryOrder)
 					insertJoinFrontier(&frontiers[idx], state)
@@ -912,7 +924,7 @@ func (db *engine) searchJoinIsland(plan *selectPlan, rels []scopeRel, prefix *jo
 		} else {
 			var drivers []joinSearchState
 			for _, ordinal := range island {
-				for _, access := range inventoryScanCandidates(plan.accessPredicate(), rels[ordinal], db) {
+				for _, access := range inventoryJoinScanCandidates(plan, rels[ordinal], db) {
 					drivers = append(drivers, db.initialJoinSearchState(plan, rels, ordinal, access))
 				}
 			}

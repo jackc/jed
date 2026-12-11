@@ -16,7 +16,7 @@ import {
 import { Meter } from "./cost.ts";
 import { Environment } from "./environment.ts";
 import { EngineError, atPosition, engineError } from "./errors.ts";
-import { exprLocation, resolveTypeAndTypmod } from "./eval_ops.ts";
+import { evalRangeCtor, exprLocation, resolveTypeAndTypmod } from "./eval_ops.ts";
 import { applyFloatConv, evalExpr } from "./eval.ts";
 import {
   bareStringLiterals,
@@ -39,7 +39,7 @@ import {
 } from "./executor.ts";
 import { type HostFuncEntry, type HostFunctions, lookupCast, sigCollatable } from "./extension.ts";
 import { HostValueRun } from "./host_batch.ts";
-import { type InputZone, renderTimestamptzIn } from "./timezone.ts";
+import { InputZone, renderTimestamptzIn } from "./timezone.ts";
 import { castAppliesIn, lookupPreloadedCast } from "./cast_registry.ts";
 import {
   type HostCastEntry,
@@ -78,7 +78,7 @@ import {
 import { hostTypmodIn, hostTypmodInputNode, hostTypmodNode } from "./host_typmod.ts";
 import { COSTS } from "./costs.ts";
 import { NEG_INFINITY, POS_INFINITY } from "./timestamp.ts";
-import { prepareHostCall } from "./host_prepare.ts";
+import { constArgValue, prepareHostCall } from "./host_prepare.ts";
 import { callInfoOf } from "./host_typeinfo.ts";
 import { genericResult, NO_SIG } from "./host_signature.ts";
 import { coerceDomainArgs, funcTypeSpelling } from "./funcdef.ts";
@@ -128,7 +128,8 @@ import {
   isTextLike,
   typeHostEntry,
 } from "./types.ts";
-import { castTrapClass, hostTrapClass } from "./trap_class.ts";
+import { pushdownSafe } from "./rewrite.ts";
+import { castTrapClass, hostTrapClass, nonTrapping } from "./trap_class.ts";
 import {
   classCarrier,
   ENGINE_KERNEL_BINDERS,
@@ -2461,6 +2462,39 @@ export function evalHostArrayCast(
 
 // ---- GiST --------------------------------------------------------------------------------------
 
+// Range overlap and containment on already typed ranges are total. Preserve
+// multicolumn host/range plans when both operands are safe.
+function gistConjunctSafe(e: RExpr): boolean {
+  if (e.kind === "and") return gistConjunctSafe(e.lhs) && gistConjunctSafe(e.rhs);
+  if (
+    e.kind === "rangeOp" &&
+    (e.op === "overlaps" || e.op === "contains" || e.op === "containedBy")
+  ) {
+    return e.args.every(gistRangeOperandSafe);
+  }
+  return pushdownSafe(e);
+}
+
+function gistRangeOperandSafe(e: RExpr): boolean {
+  if (e.kind !== "rangeCtor") return nonTrapping(e);
+  // Text bounds can read the session zone. Check other literal constructors
+  // for invalid flags, reversed bounds and overflow without raising at plan time.
+  const vals: Value[] = [];
+  for (const [i, a] of e.args.entries()) {
+    if (i < 2 && (a.kind === "constText" || a.kind === "constBpchar")) return false;
+    const v = constArgValue(a);
+    if (v === null) return false;
+    vals.push(v);
+  }
+  try {
+    evalRangeCtor(e.elem, vals, new InputZone({ fixed: true, off: 0 }));
+    return true;
+  } catch (err) {
+    if (!(err instanceof EngineError)) throw err;
+    return false;
+  }
+}
+
 // gistHostMatch finds the first WHERE AND-chain conjunct a host GiST opclass on colGlobal
 // accelerates (host-types.md §7.2): a host operator call `col SYMBOL Q` whose (symbol, right type)
 // the opclass lists, with Q a constant; or `Q SYMBOL col` when the operator declares a commutator C
@@ -2473,7 +2507,12 @@ export function gistHostMatch(
 ): { query: RExpr; symbol: string } | null {
   if (filter === null || g === null) return null;
   if (filter.kind === "and") {
-    return gistHostMatch(filter.lhs, colGlobal, g) ?? gistHostMatch(filter.rhs, colGlobal, g);
+    // Either sibling can run on a row omitted by the probe, including a NULL key.
+    if (gistConjunctSafe(filter.rhs)) {
+      const match = gistHostMatch(filter.lhs, colGlobal, g);
+      if (match !== null) return match;
+    }
+    return gistConjunctSafe(filter.lhs) ? gistHostMatch(filter.rhs, colGlobal, g) : null;
   }
   // The type's own `=`, when the opclass lists it (builtin-registration.md §7 step 7d): a
   // comparison of the bare column with a constant, which the comparison resolved to the type's.

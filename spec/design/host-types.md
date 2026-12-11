@@ -1076,6 +1076,13 @@ operator declares a commutator `COM` (§6) that the opclass lists for `q`'s type
 takes the bound when the opclass lists `=` (§7). The join-sibling query (gist.md §6.1) is a
 follow-on.
 
+Pruning a row can suppress an error in another conjunct, even on the right of a strict
+operator when a NULL key would have produced UNKNOWN. Require every other `WHERE` conjunct
+and every join `ON` expression to pass the [safe-conjunct gate](planner.md) (§3.5).
+For a sibling range-against-range `&&`, `@>` or `<@`, non-trapping operands suffice.
+A literal range constructor qualifies if its bounds need no text conversion and evaluating
+the constructor succeeds. A failed proof leaves the expression for normal execution.
+
 **`EXCLUDE`** (format v87, [builtin-registration.md](builtin-registration.md) §7 step 7d) takes the
 opclass for an element whose operator it lists (§4). The probe for a written row descends the
 backing index with `consistent(bound, symbol, value)` per host element, conjoined with the other

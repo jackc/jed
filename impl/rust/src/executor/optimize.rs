@@ -24,6 +24,27 @@ fn relation_columns(plan: &SelectPlan, ordinal: usize) -> (usize, usize) {
     (rel.offset, rel.offset + rel.col_count)
 }
 
+// A host GiST probe from WHERE can skip rows before ON runs. Apply the
+// error gate to every inventory used by the legacy and costed join rules.
+fn inventory_join_scan_candidates<'a>(
+    plan: &'a SelectPlan,
+    rel: &ScopeRel,
+    catalog: &Engine,
+) -> Vec<ScanCandidate<'a>> {
+    let mut candidates = inventory_scan_candidates(plan.filter.access(), rel, catalog);
+    candidates.retain(|c| {
+        let Some(ScanBound::Gist(g)) = &c.bound else {
+            return true;
+        };
+        !g.comps.iter().any(|c| c.host.is_some())
+            || plan
+                .joins
+                .iter()
+                .all(|j| j.on.as_ref().is_none_or(pushdown_safe))
+    });
+    candidates
+}
+
 /// One relation's inventoried access paths, owned: each identity and the bound the executor
 /// would run for it.
 type OwnedCandidates = Rc<Vec<(ScanCandidateIdentity, Option<ScanBound>)>>;
@@ -48,14 +69,10 @@ impl NwayInventoryMemo {
             .entry(ordinal)
             .or_insert_with(|| {
                 Rc::new(
-                    inventory_scan_candidates(
-                        plan.filter.access(),
-                        &scope.rels[ordinal],
-                        scope.catalog,
-                    )
-                    .into_iter()
-                    .map(|candidate| (candidate.identity, candidate.bound))
-                    .collect(),
+                    inventory_join_scan_candidates(plan, &scope.rels[ordinal], scope.catalog)
+                        .into_iter()
+                        .map(|candidate| (candidate.identity, candidate.bound))
+                        .collect(),
                 )
             })
             .clone()
@@ -252,8 +269,8 @@ impl Engine {
         }
 
         let mut ordinary = [
-            inventory_scan_candidates(plan.filter.access(), &scope.rels[0], scope.catalog),
-            inventory_scan_candidates(plan.filter.access(), &scope.rels[1], scope.catalog),
+            inventory_join_scan_candidates(plan, &scope.rels[0], scope.catalog),
+            inventory_join_scan_candidates(plan, &scope.rels[1], scope.catalog),
         ];
         let mut candidates = Vec::new();
         for order in [[0, 1], [1, 0]] {
@@ -261,11 +278,8 @@ impl Engine {
             let has_hash = self.hash_join_plan_for(plan, scope, outer, inner).is_some();
             let outer_access = std::mem::take(&mut ordinary[outer]);
             for oc in outer_access {
-                let inner_access = inventory_scan_candidates(
-                    plan.filter.access(),
-                    &scope.rels[inner],
-                    scope.catalog,
-                );
+                let inner_access =
+                    inventory_join_scan_candidates(plan, &scope.rels[inner], scope.catalog);
                 for mut ic in inner_access {
                     if has_hash {
                         candidates.push(Candidate {
@@ -279,14 +293,11 @@ impl Engine {
                         });
                         // Rebuild the same ordinary bound for the nested alternative; ScanBound is
                         // intentionally owned, so inventory rather than cloning keeps the type flat.
-                        ic = inventory_scan_candidates(
-                            plan.filter.access(),
-                            &scope.rels[inner],
-                            scope.catalog,
-                        )
-                        .into_iter()
-                        .find(|c| c.identity == ic.identity)
-                        .expect("ordinary candidate identity is reproducible");
+                        ic =
+                            inventory_join_scan_candidates(plan, &scope.rels[inner], scope.catalog)
+                                .into_iter()
+                                .find(|c| c.identity == ic.identity)
+                                .expect("ordinary candidate identity is reproducible");
                     }
                     candidates.push(Candidate {
                         order,
@@ -319,7 +330,7 @@ impl Engine {
                 // expansion and attach by identity below.
             }
             ordinary[outer] =
-                inventory_scan_candidates(plan.filter.access(), &scope.rels[outer], scope.catalog);
+                inventory_join_scan_candidates(plan, &scope.rels[outer], scope.catalog);
         }
         if candidates.is_empty() {
             return;
@@ -336,7 +347,7 @@ impl Engine {
         for mut candidate in candidates {
             let [outer, inner] = candidate.order;
             let mut outer_candidate =
-                inventory_scan_candidates(plan.filter.access(), &scope.rels[outer], scope.catalog)
+                inventory_join_scan_candidates(plan, &scope.rels[outer], scope.catalog)
                     .into_iter()
                     .find(|c| c.identity == candidate.outer_identity)
                     .expect("outer candidate identity is reproducible");
@@ -1181,7 +1192,7 @@ impl Engine {
             let candidates = if plan.rels.len() == 1 {
                 inventory_single_relation_candidates(plan.filter.access(), rel, scope.catalog)
             } else {
-                inventory_scan_candidates(plan.filter.access(), rel, scope.catalog)
+                inventory_join_scan_candidates(plan, rel, scope.catalog)
             };
             let estimates = estimate_scan_candidates(
                 &candidates,

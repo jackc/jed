@@ -2443,6 +2443,40 @@ pub(crate) fn resolve_host_array_cast(
     }
 }
 
+// Range overlap and containment on already typed ranges are total. Preserve
+// multicolumn host/range plans when both operands are safe.
+fn gist_conjunct_safe(e: &RExpr) -> bool {
+    match e {
+        RExpr::And(l, r, _) => gist_conjunct_safe(l) && gist_conjunct_safe(r),
+        RExpr::RangeOp {
+            op: RangeOp::Overlaps | RangeOp::Contains | RangeOp::ContainedBy,
+            args,
+            ..
+        } => args.iter().all(gist_range_operand_safe),
+        _ => pushdown_safe(e),
+    }
+}
+
+fn gist_range_operand_safe(e: &RExpr) -> bool {
+    let RExpr::RangeCtor { elem, args } = e else {
+        return non_trapping(e);
+    };
+    // Text bounds can read the session zone. Check other literal constructors
+    // for invalid flags, reversed bounds and overflow without raising at plan time.
+    let mut vals = Vec::with_capacity(args.len());
+    for (i, a) in args.iter().enumerate() {
+        if i < 2 && matches!(a, RExpr::ConstText(_) | RExpr::ConstBpchar(_)) {
+            return false;
+        }
+        let Ok(v) = rexpr_const_to_value(a) else {
+            return false;
+        };
+        vals.push(v);
+    }
+    let zone = crate::timezone::ZoneRef::Fixed(0);
+    eval_range_ctor(*elem, &vals, &InputZone::new(&zone)).is_ok()
+}
+
 /// The first WHERE AND-chain conjunct a host GiST opclass on `col_global` accelerates
 /// (host-types.md §7.2): a host operator call `col SYMBOL Q` whose (symbol, right type) the opclass
 /// lists, with `Q` a constant; or `Q SYMBOL col` when the operator declares a commutator `C` the
@@ -2455,8 +2489,18 @@ pub(crate) fn gist_host_match<'e>(
     g: &HostGistEntry,
 ) -> Option<(&'e RExpr, &'e str)> {
     match filter? {
-        RExpr::And(l, r, _) => gist_host_match(Some(l), col_global, g)
-            .or_else(|| gist_host_match(Some(r), col_global, g)),
+        RExpr::And(l, r, _) => {
+            // Either sibling can run on a row omitted by the probe, including a NULL key.
+            if gist_conjunct_safe(r)
+                && let Some(m) = gist_host_match(Some(l), col_global, g)
+            {
+                return Some(m);
+            }
+            if gist_conjunct_safe(l) {
+                return gist_host_match(Some(r), col_global, g);
+            }
+            None
+        }
         // The type's own `=`, when the opclass lists it (builtin-registration.md §7 step 7d): a
         // comparison of the bare column with a constant, which the comparison resolved to the
         // type's.

@@ -1598,6 +1598,39 @@ func (e *rExpr) evalHostArrayCast(v Value, env *evalEnv, m *costMeter) (Value, e
 	return arrayValueOf(&ArrayVal{Dims: src.Dims, Lbounds: src.Lbounds, Elements: out}), nil
 }
 
+// Range overlap and containment on already typed ranges are total. Preserve
+// multicolumn host/range plans when both operands are safe.
+func gistConjunctSafe(e *rExpr) bool {
+	if e.kind == reAnd {
+		return gistConjunctSafe(e.lhs) && gistConjunctSafe(e.rhs)
+	}
+	if e.kind == reRangeOp && (e.rop == roOverlaps || e.rop == roContains || e.rop == roContainedBy) {
+		return gistRangeOperandSafe(e.sargs[0]) && gistRangeOperandSafe(e.sargs[1])
+	}
+	return pushdownSafe(e)
+}
+
+func gistRangeOperandSafe(e *rExpr) bool {
+	if e.kind != reRangeCtor {
+		return nonTrapping(e)
+	}
+	// Text bounds can read the session zone. Check other literal constructors
+	// for invalid flags, reversed bounds and overflow without raising at plan time.
+	vals := make([]Value, len(e.sargs))
+	for i, a := range e.sargs {
+		if i < 2 && (a.kind == reConstText || a.kind == reConstBpchar) {
+			return false
+		}
+		v, ok := constArgValue(nil, a)
+		if !ok {
+			return false
+		}
+		vals[i] = v
+	}
+	_, err := evalRangeCtor(e.relem, vals, nil)
+	return err == nil
+}
+
 // gistHostMatch finds the first WHERE AND-chain conjunct a host GiST opclass on colGlobal
 // accelerates (host-types.md §7.2): a host operator call `col SYMBOL Q` whose (symbol, right type)
 // the opclass lists, with Q a constant; or `Q SYMBOL col` when the operator declares a commutator C
@@ -1608,10 +1641,16 @@ func gistHostMatch(_ *hostRegistry, filter *rExpr, colGlobal int, g *hostGistEnt
 		return nil, "", false
 	}
 	if filter.kind == reAnd {
-		if q, sym, ok := gistHostMatch(nil, filter.lhs, colGlobal, g); ok {
-			return q, sym, true
+		// Either sibling can run on a row omitted by the probe, including a NULL key.
+		if gistConjunctSafe(filter.rhs) {
+			if q, sym, ok := gistHostMatch(nil, filter.lhs, colGlobal, g); ok {
+				return q, sym, true
+			}
 		}
-		return gistHostMatch(nil, filter.rhs, colGlobal, g)
+		if gistConjunctSafe(filter.lhs) {
+			return gistHostMatch(nil, filter.rhs, colGlobal, g)
+		}
+		return nil, "", false
 	}
 	// The type's own `=`, when the opclass lists it (builtin-registration.md §7 step 7d): a
 	// comparison of the bare column with a constant, which the comparison resolved to the type's.

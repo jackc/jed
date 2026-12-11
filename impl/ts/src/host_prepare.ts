@@ -125,7 +125,7 @@ export function prepareHostCall(scope: Scope, params: ParamTypes | null, r: RExp
 // constArgValue is a call argument's value when the resolved node is a constant: a literal, NULL, a
 // constant array, range, enum or host value, or an omitted parameter's default (finishHostCall writes
 // it as one). null for anything computed per row.
-function constArgValue(a: RExpr): Value | null {
+export function constArgValue(a: RExpr): Value | null {
   switch (a.kind) {
     case "constInt":
       return intValue(a.value);
