@@ -232,10 +232,10 @@ func hostLiteralConst(s *scope, e *hostTypeEntry, arg exprNode) (*rExpr, error) 
 
 // hostConstNode is the constant node of a typed literal, a sibling's literal or a composite
 // literal's field a host type's input read: its value held as read (reConstHost), but a jsonpath's,
-// which is the compiled path's constant (reConstJsonPath) every path argument reads, and a time's,
-// its own constant (reConstTime) as its scalar's was.
+// which is the compiled path's constant (reConstJsonPath) every path argument reads, and a time's or
+// an interval's, its own constant (reConstTime, reConstInterval) as its scalar's was.
 func hostConstNode(v Value) *rExpr {
-	if v.kind == ValJSONPath || v.kind == ValTime {
+	if v.kind == ValJSONPath || v.kind == ValTime || v.kind == ValInterval {
 		return valueToRExpr(v)
 	}
 	return &rExpr{kind: reConstHost, cHost: v}
@@ -935,6 +935,11 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 			r, t, err := resolveCastToTime(s, h, e, ag, params)
 			return r, t, true, err
 		}
+		if h == intervalHostType {
+			// A cast into interval (interval.md §6), its typmod the codec's.
+			r, t, err := resolveCastToInterval(s, h, e, ag, params)
+			return r, t, true, err
+		}
 		if c.TypeMod == nil {
 			return resolveCastToHost(s, reg, h, in, ag, params)
 		}
@@ -1279,6 +1284,9 @@ func castFromRefusal(k ValueKind, target string) error {
 	case ValTime:
 		// A time casts only to text/bpchar, interval and time (time.md §7).
 		return typeError("cannot cast time to " + target)
+	case ValInterval:
+		// A cast from an interval to anything but text, bpchar, time and interval is deferred.
+		return newError(FeatureNotSupported, "casting from an interval type is not supported yet")
 	}
 	panic("BUG: no cast refusal for this value kind")
 }

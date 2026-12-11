@@ -1537,8 +1537,6 @@ func valueMatchesResult(v Value, sig hostSigType) bool {
 		return ty == scalarTimestamptz
 	case ValDate:
 		return ty == scalarDate
-	case ValInterval:
-		return ty == scalarInterval
 	default:
 		// ValComposite / ValArray / ValRange / ValUnfetched: a host scalar function declares a
 		// scalar result; a container/unfetched value never matches.

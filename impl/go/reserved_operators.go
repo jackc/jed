@@ -230,7 +230,7 @@ func bindReservedOperator(ch operatorChoice, rl, rr *rExpr) (*rExpr, resolvedTyp
 	}
 	switch {
 	case !ch.fn.generic():
-		result, ty = ch.fn.result.scalar, ch.fn.result.resolved()
+		result, ty = ch.fn.result.nodeScalar(), ch.fn.result.resolved()
 	case ch.fn.rule.kind == resultFixed:
 		ty = ch.fn.rule.fixed.sig.resolved()
 	}

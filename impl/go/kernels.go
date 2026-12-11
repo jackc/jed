@@ -1257,7 +1257,7 @@ func classifyComparable(lt, rt resolvedType) error {
 			return nil
 		case other.kind == rtTimestamp || other.kind == rtTimestamptz:
 			return typeError("cannot compare a timestamp value with a value of a different type")
-		case other.kind == rtInterval:
+		case other.isInterval():
 			return typeError("cannot compare an interval value with a value of a different type")
 		case other.kind == rtDate:
 			return typeError("cannot compare a date value with a value of a different type")
@@ -1276,10 +1276,12 @@ func classifyComparable(lt, rt resolvedType) error {
 		if lt.kind != rtBpchar {
 			other = lt
 		}
-		switch other.kind {
-		case rtBpchar, rtText, rtNull:
+		switch {
+		case other.kind == rtBpchar, other.kind == rtText, other.kind == rtNull:
 			return nil
-		case rtBool, rtInt, rtDecimal, rtHost:
+		case other.kind == rtBool, other.kind == rtInt, other.kind == rtDecimal,
+			other.kind == rtHost && !other.isInterval():
+			// interval reports its own family's message below.
 			return typeError("cannot compare a bpchar value with a value of a different type")
 		}
 	}
@@ -1303,15 +1305,17 @@ func classifyComparable(lt, rt resolvedType) error {
 	// (layout-classes.md §13.1): it compares only with its own type (an implicit cast reconciles two
 	// host types before this check, host-types.md §5.2) or a bare NULL; anything else is jed's
 	// cross-family 42804, naming the preloaded operand of a pair if there is one, else the left.
-	if lt.kind == rtHost || rt.kind == rtHost {
-		if lt.kind == rtHost && rt.kind == rtHost && lt.host.name == rt.host.name {
+	// interval reports its own family's message below (builtin-registration.md §3.6 item 5).
+	hostL, hostR := lt.kind == rtHost && !lt.isInterval(), rt.kind == rtHost && !rt.isInterval()
+	if hostL || hostR {
+		if hostL && hostR && lt.host.name == rt.host.name {
 			return nil
 		}
 		if lt.kind == rtNull || rt.kind == rtNull {
 			return nil
 		}
 		h := lt.host
-		if lt.kind != rtHost || (rt.kind == rtHost && rt.host.preloaded() && !lt.host.preloaded()) {
+		if !hostL || (hostR && rt.host.preloaded() && !lt.host.preloaded()) {
 			h = rt.host
 		}
 		return typeError("cannot compare a " + h.name + " value with a non-" + h.name + " value")
@@ -1325,7 +1329,7 @@ func classifyComparable(lt, rt resolvedType) error {
 		return typeError("cannot compare a timestamp value with a value of a different type")
 	}
 	// interval compares only with itself (or NULL); interval vs any other family is a 42804.
-	ivL, ivR := lt.kind == rtInterval, rt.kind == rtInterval
+	ivL, ivR := lt.isInterval(), rt.isInterval()
 	if ivL != ivR && lt.kind != rtNull && rt.kind != rtNull {
 		return typeError("cannot compare an interval value with a value of a different type")
 	}
@@ -1459,9 +1463,10 @@ func coerceStringToComposite(text string, ct *compositeType, catalog *engine, iz
 			nodes[i] = node
 			fields[i] = compositeRField{name: f.Name, ty: ty}
 		case f.Type.hostPath():
-			// A host-typed field reads its token by the type's input (host-types.md §3).
+			// A host-typed field reads its token by the type's input (host-types.md §3); a built-in's
+			// under the field's typmod (an interval's qualifier, interval.md §6.1).
 			ht := resolveColType(f.Type, snap.types, snap.enums).Host
-			v, err := parseHostIn(ht, *tokens[i], izProp(iz))
+			v, err := ht.readUnderTypmod(*tokens[i], fieldTypmod(&f), izProp(iz))
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
@@ -1910,12 +1915,6 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 			return nil, resolvedType{}, err
 		}
 		return &rExpr{kind: reConstTimestamptz, cInt: m}, resolvedType{kind: rtTimestamptz}, nil
-	case scalarInterval:
-		iv, err := parseIntervalTypmod(s, tm.Temporal)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		return &rExpr{kind: reConstInterval, cIv: iv}, resolvedType{kind: rtInterval}, nil
 	case scalarDate:
 		d, err := parseDate(s)
 		if err != nil {
@@ -2380,7 +2379,7 @@ func promote(a, b resolvedType) scalarType {
 
 func requireBool(t resolvedType, msg string) error {
 	if t.kind == rtInt || t.kind == rtText || t.kind == rtBpchar || t.kind == rtDecimal ||
-		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval || t.kind == rtDate ||
+		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtDate ||
 		t.kind == rtRange || t.kind == rtEnum || t.kind == rtHost {
 		return typeError(msg)
 	}

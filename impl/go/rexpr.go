@@ -29,7 +29,6 @@ const (
 	rtTimestamp   // timestamp (zoneless instant); does not compare/cast to timestamptz
 	rtTimestamptz // timestamptz (UTC instant); does not compare/cast to timestamp
 	rtDate        // date (calendar date, i32 days); strict island, no compare/cast to timestamp
-	rtInterval    // interval (a span); compares only with itself, by the canonical span
 	rtFloat32     // f32 / real (binary32); promotes to f64; a strict island vs int/decimal
 	rtFloat64     // f64 / double precision (binary64)
 	// rtComposite is a composite (row) type (spec/design/composite.md §5): comp carries the
@@ -141,7 +140,8 @@ func resolvedOfColumn(ty scalarType) resolvedType {
 	case ty.IsDate():
 		return resolvedType{kind: rtDate}
 	case ty.IsInterval():
-		return resolvedType{kind: rtInterval}
+		// The interval class's carrier is its one type's (builtin-registration.md §3.6 item 5).
+		return intervalRT
 	case ty.IsFloat32():
 		return resolvedType{kind: rtFloat32}
 	case ty.IsFloat64():
@@ -185,8 +185,6 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 		return colTy.IsTimestamptz()
 	case rtDate:
 		return colTy.IsDate()
-	case rtInterval:
-		return colTy.IsInterval()
 	case rtFloat32:
 		// f32 assigns to a f32 OR a f64 column (the implicit, lossless widen — §2).
 		return colTy.IsFloat32() || colTy.IsFloat64()
@@ -239,8 +237,6 @@ func rtName(t resolvedType) string {
 		return "timestamptz"
 	case rtDate:
 		return "date"
-	case rtInterval:
-		return "interval"
 	case rtFloat32:
 		return "f32"
 	case rtFloat64:
@@ -328,9 +324,6 @@ func ctxOf(t resolvedType) *scalarType {
 	case rtDate:
 		ty := scalarDate
 		return &ty
-	case rtInterval:
-		ty := scalarInterval
-		return &ty
 	case rtFloat32:
 		ty := scalarFloat32
 		return &ty
@@ -387,13 +380,19 @@ func (e *rExpr) dateConvertTo() ValueKind {
 		return ValTimestamptz
 	case scalarDate:
 		return ValDate
-	case scalarInterval:
+	case carrierInterval:
 		return ValInterval
 	}
 	panic("BUG: a date conversion to a non-datetime type")
 }
 
 func (t resolvedType) isTime() bool { return t.kind == rtHost && t.host == timeHostType }
+
+// isInterval reports the interval type, its preloaded entry (builtin-registration.md §3.6 item 5).
+func (t resolvedType) isInterval() bool { return t.kind == rtHost && t.host == intervalHostType }
+
+// intervalRT is interval's resolved type.
+var intervalRT = resolvedType{kind: rtHost, host: intervalHostType}
 
 // timeRT is time's resolved type.
 var timeRT = resolvedType{kind: rtHost, host: timeHostType}

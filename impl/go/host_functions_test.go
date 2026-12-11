@@ -2620,7 +2620,6 @@ func TestDecimalIntervalArePreloadedTypes(t *testing.T) {
 		kind      ValueKind
 	}{
 		{decimalHostType, scalarDecimal, 6, layoutDecimal, decimalHostRef, decimalHostID, 'N', false, []string{"numeric", "dec"}, ValDecimal},
-		{intervalHostType, scalarInterval, 11, layoutInterval, intervalHostRef, intervalHostID, 'T', true, nil, ValInterval},
 	} {
 		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.class() != p.class ||
 			preloadedOfScalar(p.st) != p.e ||
@@ -2642,7 +2641,7 @@ func TestDecimalIntervalArePreloadedTypes(t *testing.T) {
 		// The catalog binding names the entry; the scalar accessors read the entry's own scalar.
 		dt := scalarT(p.st)
 		if dt.Host != p.ref || dt.hostPath() || dt.IsHost() || !dt.isScalar() || dt.IsInteger() || dt.IsFloat() ||
-			dt.IsDecimal() != (p.st == scalarDecimal) || dt.IsInterval() != (p.st == scalarInterval) ||
+			dt.IsDecimal() != (p.st == scalarDecimal) || dt.IsInterval() ||
 			dt.ScalarTy() != p.st || dt.CanonicalName() != p.st.CanonicalName() || dt.hostEntry() != nil {
 			t.Fatalf("%s: dataType %+v", p.e.name, dt)
 		}
@@ -2716,8 +2715,29 @@ func TestDecimalIntervalArePreloadedTypes(t *testing.T) {
 			t.Fatalf("%s carries a width rule", e.name)
 		}
 	}
+	// interval has no scalar member (builtin-registration.md §3.6 item 5): its entry alone, its value
+	// its codec's inline kind, its stored form its class's carrier; the class is closed to hosts.
+	if intervalHostType.scalarMember() || !intervalHostType.inline || intervalHostType.class() != layoutInterval ||
+		intervalHostType.valueKind != ValInterval || preloadedNamed("interval") != intervalHostType ||
+		intervalHostType.internID() != intervalHostID || layoutClasses[layoutInterval].host ||
+		hostClassCodeOK[intervalHostType.classCode] {
+		t.Fatalf("interval entry %+v", intervalHostType)
+	}
+	if c, pref := intervalHostType.categoryPair(); c != 'T' || !pref {
+		t.Fatalf("interval category %c %v", c, pref)
+	}
+	if dt := hostT(intervalHostType); dt != intervalT() || dt.Host != intervalHostRef || dt.Scalar != scalarNone ||
+		!dt.IsInterval() || dt.isScalar() || dt.ScalarTy() != carrierInterval {
+		t.Fatalf("interval dataType %+v", dt)
+	}
+	if ct := hostColType(intervalHostType); ct.Host != intervalHostType || ct.Scalar != carrierInterval {
+		t.Fatalf("interval colType %+v", ct)
+	}
+	if s, ok := intervalT().keyScalar(); !ok || s != carrierInterval {
+		t.Fatalf("interval keyScalar = %v, %v", s, ok)
+	}
 	// decimal is never interval, nor either an integer or a float.
-	if scalarT(scalarDecimal) == scalarT(scalarInterval) || scalarSig(scalarDecimal) == scalarSig(scalarInterval) ||
+	if scalarT(scalarDecimal) == intervalT() || scalarSig(scalarDecimal) == hostSig(intervalHostType) ||
 		decimalHostType == intervalHostType || decimalHostType.class() == i64HostType.class() ||
 		intervalHostType.class() == i64HostType.class() || lastBodyPreloadedID >= decimalHostID {
 		t.Fatal("decimal and interval share an identity")
@@ -2734,7 +2754,7 @@ func TestDecimalIntervalArePreloadedTypes(t *testing.T) {
 		if err := b.RegisterType(NewHostIntType(name, "test/t", HostInt64, in, out)); err == nil || err.(*EngineError).Code() != "42710" {
 			t.Fatalf("RegisterType(%s) = %v, want 42710", name, err)
 		}
-		if _, ok := scalarTypeFromName(name); !ok || !builtinTypeName(name) {
+		if _, ok := builtinTypeNamed(name); !ok || !builtinTypeName(name) {
 			t.Fatalf("%q is not a built-in name", name)
 		}
 	}
@@ -2808,8 +2828,13 @@ func TestDecimalIntervalArePreloadedTypes(t *testing.T) {
 	// typmod, and the stored slot is the width rule's (2, 8, 16, variable, variable).
 	tab, _ := db.table("t")
 	cols := tab.Columns
-	for i, w := range []dataType{scalarT(scalarDecimal), scalarT(scalarDecimal), scalarT(scalarDecimal), scalarT(scalarDecimal), scalarT(scalarDecimal), scalarT(scalarInterval), scalarT(scalarInterval)} {
-		if ty := cols[i+1].Type; ty != w || ty.Host.entry != preloadedOfScalar(w.Scalar) || ty.hostPath() {
+	for i, w := range []dataType{scalarT(scalarDecimal), scalarT(scalarDecimal), scalarT(scalarDecimal), scalarT(scalarDecimal), scalarT(scalarDecimal), intervalT(), intervalT()} {
+		// interval has no scalar member: its column is its entry (builtin-registration.md §3.6 item 5).
+		want := preloadedOfScalar(w.Scalar)
+		if w.Scalar == scalarNone {
+			want = intervalHostType
+		}
+		if ty := cols[i+1].Type; ty != w || ty.Host.entry != want || ty.hostPath() != (w.Scalar == scalarNone) {
 			t.Fatalf("column %d type %+v, want %+v", i+1, ty, w)
 		}
 	}

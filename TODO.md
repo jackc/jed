@@ -571,9 +571,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     the `bytes(n)`, `varbytes` and `jsonb` carriers are class constants, `json`, `jsonb` and
     `jsonpath` keep their inline value kinds, and `jsonpath`'s cast rules are its codec's). **Done
     in every core for `time`** (2026-12-11; codec-bound entry properties replace
-    `stringLiteralAdaptsTo`). Then `interval` (a class carrier, a qualifier-aware store
-    input), and `date`, `timestamp` and `timestamptz`, which wait for a range's element to be an
-    entry (`daterange`/`tsrange`/`tstzrange` key their element by scalar), in every core, benched on
+    `stringLiteralAdaptsTo`). **Go done for `interval`** (2026-12-11; a class carrier
+    `carrierInterval` and a codec typmod input reading a text under its qualifier) and for a range's
+    element as a type; **Rust and TS remain** for both. Then `date`, `timestamp` and `timestamptz`,
+    which waited for a range's element to be a type (now so in Go), in every core, benched on
     the json (`BenchmarkJSON*`) and datetime (`BenchmarkDatetime*`) lanes.
     _(size: L)_
   - [ ] _follow-on:_ a constant `DEFAULT` on a `time(p)` (and any typmod'd) column keeps its

@@ -2105,7 +2105,8 @@ func coerceJSONMemberVerbatim(sub string, colTy dataType, tm typmod, env *evalEn
 		return JSONValue(sub), nil
 	default:
 		if h := scalarlessEntry(colTy); h != nil {
-			return parseHostIn(h, text, env.exec.session.env.propertyTable())
+			// Read under the column's typmod (an interval's qualifier, interval.md §6.1).
+			return h.readUnderTypmod(text, tm, env.exec.session.env.propertyTable())
 		}
 		rexpr, _, err := coerceStringLiteral(text, st, tm, env.exec.inputZone())
 		if err != nil {
@@ -2147,7 +2148,8 @@ func coerceJSONMember(node *JSONNode, colTy dataType, tm typmod, env *evalEnv, m
 			return NullValue(), nil
 		}
 		if h := scalarlessEntry(colTy); h != nil {
-			return parseHostIn(h, text, env.exec.session.env.propertyTable())
+			// Read under the column's typmod (an interval's qualifier, interval.md §6.1).
+			return h.readUnderTypmod(text, tm, env.exec.session.env.propertyTable())
 		}
 		rexpr, _, err := coerceStringLiteral(text, st, tm, env.exec.inputZone())
 		if err != nil {

@@ -203,8 +203,6 @@ func resolvedToKeyType(rt resolvedType) (dataType, bool) {
 		return scalarT(scalarTimestamp), true
 	case rtTimestamptz:
 		return scalarT(scalarTimestamptz), true
-	case rtInterval:
-		return scalarT(scalarInterval), true
 	case rtDate:
 		return scalarT(scalarDate), true
 	case rtEnum:

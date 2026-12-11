@@ -59,8 +59,13 @@ type engineCodec struct {
 	// checked on read (XX001): time's 0 ..= 24:00:00 (time.md §5); nil for every other codec.
 	storedValid func(v int64) bool
 	// inlineTypmod applies a declared typmod to a built-in's inline value: time(p) rounds to the
-	// precision (time.md §4); nil for every other codec.
-	inlineTypmod   func(v Value, tm typmod) (Value, error)
+	// precision (time.md §4), a qualified interval is cut to its qualifier and precision
+	// (interval.md §6.1); nil for every other codec.
+	inlineTypmod func(v Value, tm typmod) (Value, error)
+	// typmodInput reads text under a declared typmod, where that is not reading it and then applying
+	// the typmod: an interval literal or stored string is read under its qualifier (`'5'` is 5 hours
+	// under HOUR, interval.md §6.1). nil for a codec whose typmod applies after the input.
+	typmodInput    func(text string, tm typmod) (Value, error)
 	jsonbInput     func(text string) (JSONNode, error)
 	jsonbOutput    func(v *JSONNode) string
 	decimalInput   func(text string) (Decimal, error)
@@ -79,7 +84,8 @@ type engineCodec struct {
 	declTypmod func(tm *typeMod) (typmod, error)
 }
 
-// declPrecisionTypmod is the precision rule's declared typmod (time(p), timestamp(p)): 0..6.
+// declPrecisionTypmod is the precision rule's declared typmod (time(p), timestamp(p)): 0..6; the
+// interval rule's too (its qualifier and precision, interval.md §6.1).
 func declPrecisionTypmod(tm *typeMod) (typmod, error) {
 	t, err := validateTemporalTypmod(tm)
 	if err != nil {
@@ -131,6 +137,7 @@ func bindEngineCodecs() []*engineCodec {
 			c.declTypmod = declPrecisionTypmod
 		case "interval":
 			c.packTypmod, c.unpackTypmod = packIntervalTypmod, unpackIntervalTypmod
+			c.declTypmod = declPrecisionTypmod
 		}
 		out[i] = c
 	}
@@ -206,8 +213,28 @@ func bindEngineCodec(c *engineCodec) {
 		c.intOutput = renderTimestamptz
 		c.selectLiteral = true
 	case "interval_io":
+		// A built-in interval's values keep their inline kind (ValInterval), stored in the interval
+		// class; a declared qualifier or precision cuts a value (inlineTypmod) and reads a string
+		// under the qualifier (typmodInput, interval.md §6.1).
 		c.intervalInput, c.intervalOutput = parseInterval, renderInterval
-		c.selectLiteral = true
+		c.valueKind, c.selectLiteral = ValInterval, true
+		c.inlineTypmod = func(v Value, tm typmod) (Value, error) {
+			if v.kind != ValInterval || tm.Temporal == nil {
+				return v, nil
+			}
+			iv, err := adjustIntervalTypmod(v.interval(), tm.Temporal)
+			if err != nil {
+				return Value{}, err
+			}
+			return IntervalValue(iv), nil
+		}
+		c.typmodInput = func(text string, tm typmod) (Value, error) {
+			iv, err := parseIntervalTypmod(text, tm.Temporal)
+			if err != nil {
+				return Value{}, err
+			}
+			return IntervalValue(iv), nil
+		}
 	case "float32_io":
 		bindFloatCodec(c, scalarFloat32, 32)
 	case "float64_io":

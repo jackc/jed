@@ -57,8 +57,6 @@ func argFamily(t resolvedType) string {
 		return "timestamptz"
 	case rtDate:
 		return "date"
-	case rtInterval:
-		return "interval"
 	default: // rtNull
 		return ""
 	}
@@ -256,8 +254,6 @@ func familyParamScalar(family string) (scalarType, bool) {
 		return scalarTimestamp, true
 	case "timestamptz":
 		return scalarTimestamptz, true
-	case "interval":
-		return scalarInterval, true
 	}
 	return 0, false
 }
@@ -404,8 +400,6 @@ func resolvedToScalar(t resolvedType) (scalarType, bool) {
 		return scalarTimestamptz, true
 	case rtDate:
 		return scalarDate, true
-	case rtInterval:
-		return scalarInterval, true
 	case rtFloat32:
 		return scalarFloat32, true
 	case rtFloat64:
@@ -645,8 +639,6 @@ func elemScalarHint(t resolvedType) (scalarType, bool) {
 		return scalarTimestamptz, true
 	case rtDate:
 		return scalarDate, true
-	case rtInterval:
-		return scalarInterval, true
 	default:
 		return 0, false
 	}
@@ -784,8 +776,8 @@ func resolveDateTrunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		return nil, resolvedType{}, noFuncOverload("date_trunc")
 	}
 	var result resolvedType
-	switch valueT.kind {
-	case rtTimestamp, rtTimestamptz, rtInterval:
+	switch {
+	case valueT.kind == rtTimestamp, valueT.kind == rtTimestamptz, valueT.isInterval():
 		result = valueT
 	default:
 		return nil, resolvedType{}, noFuncOverload("date_trunc")
@@ -3057,8 +3049,10 @@ func resolveMakeInterval(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTy
 		}
 		rargs = append(rargs, r)
 	}
-	return &rExpr{kind: reScalarFunc, sfunc: sfMakeInterval, sargs: rargs, result: scalarInterval, immutableCall: desc.Volatility == "immutable"},
-		resolvedTypeOf(scalarInterval), nil
+	// interval has no scalar member: the node computes at its class's carrier, its type the entry
+	// (builtin-registration.md §3.6 item 5).
+	return &rExpr{kind: reScalarFunc, sfunc: sfMakeInterval, sargs: rargs, result: carrierInterval, immutableCall: desc.Volatility == "immutable"},
+		intervalRT, nil
 }
 
 // resolveMakeTimestamp resolves make_timestamp(year, month, mday, hour, min, sec) /

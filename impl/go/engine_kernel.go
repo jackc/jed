@@ -829,23 +829,28 @@ func (s *kernelArgSlot) admits(t resolvedType) bool {
 	} else if t.kind == rtArray {
 		return false
 	}
-	var st scalarType
+	var want hostSigType
 	switch t.kind {
 	case rtInt:
-		st = t.intTy
+		want = scalarSig(t.intTy)
 	case rtDecimal:
-		st = scalarDecimal
+		want = scalarSig(scalarDecimal)
 	case rtFloat32:
-		st = scalarFloat32
+		want = scalarSig(scalarFloat32)
 	case rtFloat64:
-		st = scalarFloat64
-	case rtInterval:
-		st = scalarInterval
+		want = scalarSig(scalarFloat64)
+	case rtHost:
+		// A built-in with no scalar member (interval): its entry (builtin-registration.md §3.6
+		// item 5).
+		if !t.host.preloaded() {
+			return false
+		}
+		want = hostSig(t.host)
 	default:
 		return false
 	}
 	for _, sig := range s.types {
-		if sig.equal(scalarSig(st)) {
+		if sig.equal(want) {
 			return true
 		}
 	}
@@ -940,7 +945,7 @@ func engineKernelCallNode(reg *hostRegistry, id int, label string, rargs []*rExp
 // passes the types its binding decided, genericHostCallNode).
 func engineKernelNode(fn *hostFuncEntry, id int, label string, rargs []*rExpr, tys []resolvedType, result hostSigType, op bool) *rExpr {
 	// The kernel computes at its result type: a built-in one, or a host type's class carrier.
-	carrier := result.scalar
+	carrier := result.nodeScalar()
 	if result.isHost() {
 		carrier = hostClassCarrier(result.host.class())
 	}
@@ -965,7 +970,7 @@ func (fn *hostFuncEntry) callEngineKernel(ctx *HostContext, vals []Value) (Value
 	cols := make([]*rExpr, len(fn.argTypes))
 	tys := make([]resolvedType, len(fn.argTypes))
 	for i, t := range fn.argTypes {
-		cols[i] = &rExpr{kind: reColumn, index: i, result: t.scalar}
+		cols[i] = &rExpr{kind: reColumn, index: i, result: t.nodeScalar()}
 		tys[i] = t.resolved()
 	}
 	node := engineKernelNode(fn, -1, fn.ekernel.name, cols, tys, fn.result, false)

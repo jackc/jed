@@ -2076,8 +2076,6 @@ func typeFromResolved(rt resolvedType) (dataType, error) {
 		return scalarT(scalarTimestamptz), nil
 	case rtDate:
 		return scalarT(scalarDate), nil
-	case rtInterval:
-		return scalarT(scalarInterval), nil
 	case rtComposite:
 		if rt.comp != nil && rt.comp.named {
 			return compositeT(rt.comp.name), nil
@@ -3021,9 +3019,6 @@ func scalarForParamHint(rt resolvedType) *scalarType {
 		return &t
 	case rtDate:
 		t := scalarDate
-		return &t
-	case rtInterval:
-		t := scalarInterval
 		return &t
 	default:
 		return nil

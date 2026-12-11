@@ -14,11 +14,10 @@ func TestOperatorMemoAgrees(t *testing.T) {
 	for _, st := range []scalarType{
 		scalarInt16, scalarInt32, scalarInt64, scalarDecimal, scalarFloat32, scalarFloat64, scalarBool,
 		scalarText, scalarBpchar, scalarTimestamp, scalarTimestamptz, scalarDate,
-		scalarInterval,
 	} {
 		types = append(types, resolvedTypeOf(st))
 	}
-	types = append(types, timeRT, uuidRT, byteaRT, jsonRT, jsonbRT, jsonpathRT)
+	types = append(types, intervalRT, timeRT, uuidRT, byteaRT, jsonRT, jsonbRT, jsonpathRT)
 	ops, _ := tier.operatorRegistrations()
 	seen := map[string]bool{}
 	asked := 0

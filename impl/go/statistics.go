@@ -692,7 +692,6 @@ func statisticsKeyValue(value Value, ty dataType) (Value, bool) {
 		(ty.Scalar == scalarTimestamp && value.kind == ValTimestamp) ||
 		(ty.Scalar == scalarTimestamptz && value.kind == ValTimestamptz) ||
 		(ty.Scalar == scalarDate && value.kind == ValDate) ||
-		(ty.Scalar == scalarInterval && value.kind == ValInterval) ||
 		(ty.Scalar == scalarFloat32 && value.kind == ValFloat32) ||
 		(ty.Scalar == scalarFloat64 && value.kind == ValFloat64)
 	return value, ok

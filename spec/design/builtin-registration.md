@@ -38,7 +38,7 @@
 > all cores); item 4 (the class A hooks retire) is built in every core, the `FROM` hooks through
 > set-returning registrations included (2026-12-11; §7 step 6c item 4 lists the hooks retired and
 > those kept); item 5 (the non-role `scalarType` members retire, no format change) is built in every
-> core for `uuid`, `bytea`, `json`, `jsonb`, `jsonpath` and `time` (2026-12-11; §7 step 6c
+> core for `uuid`, `bytea`, `json`, `jsonb`, `jsonpath` and `time` and in Go for `interval` (2026-12-11; §7 step 6c
 > item 5 inventories each member's uses and what replaced them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
@@ -737,7 +737,8 @@ so.
    `jsonb` classes' carriers are carrier constants that name no type; `json`'s, `jsonb`'s and
    `jsonpath`'s values keep their inline kinds, which their codecs name, and `jsonpath`'s cast rules
    are its codec's; *built in every core for `time`* (2026-12-11), its values its codec's kind over an
-   `i64` column (§7 step 6c item 5).
+   `i64` column; *built (Go) for `interval`* (2026-12-11), its values `ValInterval` over its class's
+   carrier constant, read under a declared qualifier by its codec's typmod input (§7 step 6c item 5).
 
 ### 3.7 Persistence
 
@@ -2621,6 +2622,30 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         `time(p)[]`, a domain, a composite field, a generated column, GIN, expression and partial
         indexes, `ANALYZE` over each, parameters, casts both ways, `CREATE TABLE AS`, views, `MERGE`,
         `ALTER … TYPE`, defaults, a host cast into `time` and the file reopened).
+
+        *Built (Go) for `interval`* (2026-12-11, no format change): `scalarInterval` and
+        `rtInterval` are gone; `interval` is `rtHost` over its entry, its values `ValInterval`
+        through the codec's kind, and its class (`interval`, 16-byte span) stores through a carrier
+        constant naming no type, `carrierInterval`, as `carrierJsonb`. Its codec (`interval_io`)
+        binds `selectLiteral`, the declared-typmod rule (the qualifier and `(p)`, packed as before),
+        `inlineTypmod` (the qualifier's and precision's adjustment of a value) and one property new
+        here, a **typmod input**: the text read under a declared qualifier, where a bare field
+        reads as the qualifier's last field (`'5'` under `HOUR` is five hours, interval.md §6.1),
+        which the codec's plain input cannot do. Every read of a text under a declared typmod —
+        a store, a composite field (a literal, a record text, `json_populate_record`), a
+        definition-list column of `json_to_record` and a `JSON_VALUE`/`JSON_TABLE` item — reads
+        it. A cast into `interval` is its own resolver block reached from the host cast by the
+        entry (as `time`'s), and a cast from it keeps its deferral text (`0A000`), read from its
+        value kind. A kernel node over an `interval` result computes at the class carrier
+        (`hostSigType.nodeScalar`), so the evaluator's interval arms are unchanged; a string
+        literal beside an `interval` operand of an arithmetic operator reads by the entry's input
+        (`'10:00' + INTERVAL '1 hour'` is an `interval`, as before). The cross-family comparison
+        arms keep each family's message. Every corpus record, cost, EXPLAIN text, parameter type,
+        error and file byte is unchanged (probes of about 24,800 corpus statements over the
+        datetime and range files, the 230-statement datetime file probe and a 180-statement
+        `interval` file probe — qualifiers on columns, a domain, composite fields, arrays and a
+        generated column, keys, B-tree, GiST, GIN and expression indexes, `EXCLUDE`, `ANALYZE`,
+        aggregates, window `RANGE` offsets, casts and `$N` contexts — against 1e3ecac04).
      6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
         whether a type's family binding and inline value form can become registration fields a
         host type may set, or stay the built-ins' with a stated reason.

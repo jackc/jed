@@ -29,11 +29,6 @@ const (
 	scalarTimestamp
 	// Timestamptz is the UTC instant, i64 microseconds since the Unix epoch.
 	scalarTimestamptz
-	// IntervalType is a span of time — three independent fields (months/days/micros), compared
-	// by the canonical 128-bit span (spec/design/interval.md). Not a key this slice; not
-	// serialized through the fixed-width integer codec. (Named IntervalType, not Interval,
-	// because Interval is the value struct.)
-	scalarInterval
 	// Float32 is IEEE 754 binary32 / real (spec/design/float.md): the lower rung of the float
 	// promotion tower (rank 1, 4 bytes). Approximate, admits NaN/±Infinity, compared by the PG
 	// total order (NOT raw IEEE). Storable; never a key (float PRIMARY KEY → 0A000).
@@ -70,11 +65,18 @@ const (
 	// kind ValJSONB; builtin-registration.md §3.6 item 5). As carrierVarbytes, it names no type and
 	// no name resolves to it; its layout row is the class's own (layout.go).
 	carrierJsonb
+	// carrierInterval is no type: it is the storage carrier of the interval layout class
+	// (interval.md: three independent fields, months/days/micros, compared by the canonical 128-bit
+	// span), the Scalar of a colType whose use stores in that class — the preloaded interval's
+	// (intervalHostType, whose values keep their inline kind ValInterval; builtin-registration.md
+	// §3.6 item 5) — and the computing type of a node whose result is an interval. As carrierJsonb,
+	// it names no type and no name resolves to it; its layout row is the class's own (layout.go).
+	carrierInterval
 )
 
 // lastCarrier is the highest scalarType a layout row describes (the class carriers follow the
 // built-in scalars).
-const lastCarrier = carrierJsonb
+const lastCarrier = carrierInterval
 
 // carrierBytesWidth is the width carrierBytes's layout row answers (bytes(16)): a bytes(n) use of
 // any other width reads its n from colType.hostWidth (hostBytesWidth), and a key bound seeks a
@@ -118,7 +120,8 @@ func (t scalarType) BtreeOpclass() string {
 		return "timestamp_ops"
 	case scalarTimestamptz:
 		return "timestamptz_ops"
-	case scalarInterval:
+	case carrierInterval:
+		// The interval class's carrier: its one type's class (no host claims the class).
 		return "interval_ops"
 	case scalarFloat32:
 		return "float4_ops"
@@ -179,8 +182,6 @@ func (t scalarType) CanonicalName() string {
 		return "timestamp"
 	case scalarTimestamptz:
 		return "timestamptz"
-	case scalarInterval:
-		return "interval"
 	case scalarFloat32:
 		return "f32"
 	case scalarFloat64:
@@ -195,6 +196,9 @@ func (t scalarType) CanonicalName() string {
 	case carrierJsonb:
 		// The jsonb class carrier is no type; its name is its class's.
 		return "jsonb"
+	case carrierInterval:
+		// The interval class carrier is no type; its name is its class's.
+		return "interval"
 	default:
 		return "?"
 	}
@@ -228,8 +232,6 @@ func scalarTypeFromName(name string) (scalarType, bool) {
 		return scalarTimestamp, true
 	case "timestamptz", "timestamp with time zone":
 		return scalarTimestamptz, true
-	case "interval":
-		return scalarInterval, true
 	case "f32", "real", "float4":
 		// f32 / real / float4 (binary32). A bare `float` (no precision) is double precision in
 		// PG, so it maps to f64 below — NOT here (spec/design/float.md §2).
@@ -279,8 +281,9 @@ func (t scalarType) IsTimestamp() bool { return t == scalarTimestamp }
 // IsTimestamptz reports whether this is the UTC-instant timestamptz type.
 func (t scalarType) IsTimestamptz() bool { return t == scalarTimestamptz }
 
-// IsInterval reports whether this is the interval (span) type.
-func (t scalarType) IsInterval() bool { return t == scalarInterval }
+// IsInterval reports the interval class's storage carrier: an interval column's Scalar, and the
+// computing type of a node whose result is an interval (builtin-registration.md §3.6 item 5).
+func (t scalarType) IsInterval() bool { return t == carrierInterval }
 
 // IsDate reports whether this is the date (calendar date) type.
 func (t scalarType) IsDate() bool { return t == scalarDate }
@@ -381,7 +384,7 @@ func (t scalarType) InRange(v int64) bool {
 
 // AllScalarTypes returns every type, for exhaustive iteration in tests.
 func allScalarTypes() []scalarType {
-	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarTimestamp, scalarTimestamptz, scalarInterval, scalarFloat32, scalarFloat64, scalarDate, scalarBpchar}
+	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarTimestamp, scalarTimestamptz, scalarFloat32, scalarFloat64, scalarDate, scalarBpchar}
 }
 
 // Type is a column / value type: either a built-in ScalarType or a reference to a user-defined
@@ -510,8 +513,6 @@ func scalarT(s scalarType) dataType {
 		return dataType{Host: bpcharHostRef, Scalar: s}
 	case scalarDecimal:
 		return dataType{Host: decimalHostRef, Scalar: s}
-	case scalarInterval:
-		return dataType{Host: intervalHostRef, Scalar: s}
 	}
 	return dataType{Scalar: s}
 }
@@ -721,8 +722,15 @@ func (t dataType) IsTime() bool {
 	return t.Host != nil && t.Host.entry == timeHostType && t.Comp == nil && t.Array == nil && t.Range == nil
 }
 
-// IsInterval reports whether this is the scalar interval type (false for a composite/array).
-func (t dataType) IsInterval() bool { return t.isScalar() && t.Scalar.IsInterval() }
+// IsInterval reports whether this is the interval type, its preloaded entry (builtin-registration.md
+// §3.6 item 5; false for a composite/array).
+func (t dataType) IsInterval() bool {
+	return t.Host != nil && t.Host.entry == intervalHostType && t.Comp == nil && t.Array == nil && t.Range == nil
+}
+
+// intervalT is the interval type: its preloaded entry, with no scalar (builtin-registration.md §3.6
+// item 5).
+func intervalT() dataType { return dataType{Host: intervalHostRef, Scalar: scalarNone} }
 
 // IsJson reports whether this is the json type, its preloaded entry (builtin-registration.md §3.6
 // item 5; false for a composite/array).

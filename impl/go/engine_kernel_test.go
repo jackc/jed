@@ -348,7 +348,9 @@ func TestEngineKernelBindsBuiltinNode(t *testing.T) {
 		if node.kind != c.kind || node.kreg == nil || node.kreg.fn != 0 || node.kreg.label != "f" {
 			t.Fatalf("%s: node kind %v kreg %+v", c.kernel, node.kind, node.kreg)
 		}
-		if (node.kreg.hostResult != nil) != (c.result == "money") || (ty.kind == rtHost) != (c.result == "money") {
+		// interval has no scalar member: its type is its entry (builtin-registration.md §3.6 item 5),
+		// the node computing at its class's carrier with no host result to bind.
+		if (node.kreg.hostResult != nil) != (c.result == "money") || (ty.kind == rtHost) != (c.result == "money" || c.result == "interval") {
 			t.Fatalf("%s: host result %v, type %+v", c.kernel, node.kreg.hostResult, ty)
 		}
 	}
@@ -613,7 +615,7 @@ func TestHandAggregateKernels(t *testing.T) {
 		t.Errorf("%d hand-resolved aggregates have kernels, want 11", len(tier.handAggregates))
 	}
 	i32, f64 := resolvedTypeOf(scalarInt32), resolvedType{kind: rtFloat64}
-	text, iv, dec := resolvedType{kind: rtText}, resolvedType{kind: rtInterval}, resolvedType{kind: rtDecimal}
+	text, iv, dec := resolvedType{kind: rtText}, intervalRT, resolvedType{kind: rtDecimal}
 	arr := func(e resolvedType) resolvedType { return resolvedType{kind: rtArray, elem: &e} }
 	cases := []struct {
 		name string
@@ -691,9 +693,9 @@ func TestOperatorRowKernels(t *testing.T) {
 		{"=", uuidRT, uuidRT, "uuid_eq"},
 		{"-", timeRT, null, "time_sub"},
 		{"+", null, timeRT, "ambiguous"},
-		{"+", rt(scalarInterval), null, "interval_add"},
-		{"*", rt(scalarInterval), null, "interval_mul"},
-		{"*", rt(scalarInterval), rt(scalarInt32), "interval_mul"}, // the i32 factor's implicit cast to f64
+		{"+", intervalRT, null, "interval_add"},
+		{"*", intervalRT, null, "interval_mul"},
+		{"*", intervalRT, rt(scalarInt32), "interval_mul"}, // the i32 factor's implicit cast to f64
 		{"-", rt(scalarTimestamp), null, "timestamp_sub"},
 		{"-", rt(scalarDate), null, "date_sub"},
 		{"+", rt(scalarDate), null, "ambiguous"},

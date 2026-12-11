@@ -40,7 +40,7 @@ func init() {
 	for _, row := range scalarLayouts {
 		st, ok := scalarTypeFromName(row.id)
 		if !ok {
-			// A built-in type with no scalar member (uuid, bytea, json, jsonb): its registered entry is the type
+			// A built-in type with no scalar member (uuid, bytea, json, jsonb, interval, …): its registered entry is the type
 			// (builtin-registration.md §3.6 item 5), and its uses store through its class's carrier.
 			continue
 		}
@@ -53,6 +53,7 @@ func init() {
 	set(carrierBytes, scalarLayoutRow{class: layoutBytes, param: carrierBytesWidth, category: 'U'})
 	set(carrierVarbytes, scalarLayoutRow{class: layoutVarbytes, category: 'U'})
 	set(carrierJsonb, scalarLayoutRow{class: layoutJsonb, category: 'U'})
+	set(carrierInterval, scalarLayoutRow{class: layoutInterval, category: 'T'})
 }
 
 // layout returns this scalar's layout row; ok is false for scalarNone (a composite, array, range,
@@ -228,6 +229,9 @@ func (h *hostTypeRef) keyScalar() scalarType {
 		return scalarBool
 	case c == layoutBytes && h.Width == carrierBytesWidth:
 		return carrierBytes
+	case c == layoutInterval:
+		// The interval class's carrier: its one type's key (no host claims the class).
+		return carrierInterval
 	}
 	return carrierVarbytes
 }

@@ -8069,10 +8069,11 @@ func readHostUse(e *hostTypeEntry, carrier scalarType, width uint8, buf []byte, 
 		return Value{kind: ValHost, num: uuidHostID, ref: string(b)}, nil
 	}
 	c := carrierClass(carrier)
-	if c == layoutJsonb {
-		// The jsonb class's tagged-node tree: its inline value (ValJSONB), as the class's carrier
-		// reads it (builtin-registration.md §3.6 item 5).
-		return readInlineScalar(carrierJsonb, buf, pos, mode)
+	if c == layoutJsonb || c == layoutInterval {
+		// The jsonb class's tagged-node tree, or the interval class's three fields: its inline value
+		// (ValJSONB, ValInterval), as the class's carrier reads it (builtin-registration.md §3.6
+		// item 5).
+		return readInlineScalar(carrier, buf, pos, mode)
 	}
 	if c == layoutBytes {
 		b, err := take(buf, pos, int(width))

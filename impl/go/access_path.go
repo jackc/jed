@@ -3528,8 +3528,6 @@ func ginValueFits(ct colType, v Value) bool {
 		return s == scalarTimestamptz
 	case ValDate:
 		return s == scalarDate
-	case ValInterval:
-		return s == scalarInterval
 	case ValFloat32:
 		return s == scalarFloat32
 	case ValFloat64:

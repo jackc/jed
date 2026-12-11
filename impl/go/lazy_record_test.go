@@ -57,7 +57,7 @@ func TestInlineBodySpanMatchesDecode(t *testing.T) {
 		{scalarColType(scalarTimestamp), TimestampValue(1700000000000000)},
 		{scalarColType(scalarTimestamptz), TimestamptzValue(-42)},
 		{scalarColType(scalarDate), DateValue(-19000)},
-		{scalarColType(scalarInterval), IntervalValue(Interval{Months: 14, Days: -3, Micros: 123456})},
+		{hostColType(intervalHostType), IntervalValue(Interval{Months: 14, Days: -3, Micros: 123456})},
 		{scalarColType(scalarFloat64), Float64Value(3.141592653589793)},
 		{scalarColType(scalarFloat32), Float32Value(-2.5)},
 		{hostColType(jsonHostType), JSONValue(`{"k": 1}`)},

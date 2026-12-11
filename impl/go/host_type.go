@@ -414,6 +414,9 @@ type hostTypeEntry struct {
 	inlineTypmod func(v Value, tm typmod) (Value, error)
 	// declTypmodIn is its codec's declared-typmod rule (time(p)); nil for none.
 	declTypmodIn func(tm *typeMod) (typmod, error)
+	// typmodInput is its codec's input under a declared typmod (an interval read under its
+	// qualifier); nil where the typmod applies after the input.
+	typmodInput func(text string, tm typmod) (Value, error)
 	// jsonbInput and jsonbOutput are the preloaded jsonb's input and output (layout-classes.md §13.7
 	// 7j): its values stay inline (ValJSONB), and no host type claims the class, so they have no API
 	// type.
@@ -673,7 +676,7 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 	e.jsonbInput, e.jsonbOutput = c.jsonbInput, c.jsonbOutput
 	e.sessionInput, e.castIdentityBare, e.castRefusal = c.sessionInput, c.castIdentityBare, c.castRefusal
 	e.selectLiteral, e.storedValid, e.inlineTypmod = c.selectLiteral, c.storedValid, c.inlineTypmod
-	e.declTypmodIn = c.declTypmod
+	e.declTypmodIn, e.typmodInput = c.declTypmod, c.typmodInput
 	e.decimalInput, e.decimalOutput = c.decimalInput, c.decimalOutput
 	e.intervalInput, e.intervalOutput = c.intervalInput, c.intervalOutput
 	e.widthOfTypmod, e.packTypmod, e.unpackTypmod = c.widthOfTypmod, c.packTypmod, c.unpackTypmod
@@ -742,8 +745,6 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 		return bpcharHostType
 	case scalarDecimal:
 		return decimalHostType
-	case scalarInterval:
-		return intervalHostType
 	}
 	return nil
 }
@@ -887,6 +888,9 @@ const (
 // byteaHostRef is the one persisted reference of a bytea column, field or element type.
 var byteaHostRef = scalarlessRefs[byteaHostType]
 
+// intervalHostRef is the one persisted reference of an interval column, field or element type.
+var intervalHostRef = scalarlessRefs[intervalHostType]
+
 // byteaRT is bytea's resolved type.
 var byteaRT = resolvedType{kind: rtHost, host: byteaHostType}
 
@@ -948,7 +952,6 @@ var (
 	textHostRef        = &hostTypeRef{Name: "text", ClassCode: textHostType.classCode, entry: textHostType}
 	bpcharHostRef      = &hostTypeRef{Name: "bpchar", ClassCode: bpcharHostType.classCode, entry: bpcharHostType}
 	decimalHostRef     = &hostTypeRef{Name: "decimal", ClassCode: decimalHostType.classCode, entry: decimalHostType}
-	intervalHostRef    = &hostTypeRef{Name: "interval", ClassCode: intervalHostType.classCode, entry: intervalHostType}
 )
 
 // clone copies an entry's registration (not its interned id).
@@ -960,7 +963,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		stringInput: e.stringInput, stringOutput: e.stringOutput, valueKind: e.valueKind, jsonbInput: e.jsonbInput, jsonbOutput: e.jsonbOutput,
 		sessionInput: e.sessionInput, castIdentityBare: e.castIdentityBare, castRefusal: e.castRefusal,
 		selectLiteral: e.selectLiteral, storedValid: e.storedValid, inlineTypmod: e.inlineTypmod,
-		declTypmodIn: e.declTypmodIn,
+		declTypmodIn: e.declTypmodIn, typmodInput: e.typmodInput,
 		decimalInput: e.decimalInput, decimalOutput: e.decimalOutput, intervalInput: e.intervalInput, intervalOutput: e.intervalOutput,
 		widthOfTypmod: e.widthOfTypmod, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, isPreloaded: e.isPreloaded,
 		family: e.family, scalar: e.scalar, inline: e.inline,
@@ -1050,6 +1053,16 @@ func (t hostSigType) outputIsUTF8Text() bool {
 // isHost reports a host-registered type: a preloaded type answers as the built-in type it is
 // (host-types.md §2.2).
 func (t hostSigType) isHost() bool { return t.host != nil && !t.host.preloaded() }
+
+// nodeScalar is the scalar a built-in node computing a value of this type runs at: its scalar
+// member, or the class carrier of a built-in with none whose class the engine's arms compute in (the
+// interval class's, builtin-registration.md §3.6 item 5); scalarNone for any other.
+func (t hostSigType) nodeScalar() scalarType {
+	if t.host != nil && t.host.preloaded() && t.host.class() == layoutInterval {
+		return carrierInterval
+	}
+	return t.scalar
+}
 
 // collatable reports a signature type that carries a collation (text or bpchar, collation.md §1); a
 // host type carries none.
@@ -1153,13 +1166,13 @@ func (h *hostTypeRef) preloaded() bool { return h != nil && h.entry != nil && h.
 
 // gistScalar reports whether the scalar `=` GiST opclass serves a column of this host type: the type
 // registers no opclass of its own and its recorded class has a constant key width (int*, bool,
-// bytes(n); host-types.md §4, gist.md §6).
+// bytes(n), and interval, whose one type is the preloaded interval; host-types.md §4, gist.md §6).
 func (h *hostTypeRef) gistScalar() bool {
 	if h.Gist {
 		return false
 	}
 	c := hostClassOfCode[h.ClassCode]
-	return layoutClasses[c].integer || c == layoutBool || c == layoutBytes
+	return layoutClasses[c].integer || c == layoutBool || c == layoutBytes || c == layoutInterval
 }
 
 // hostT builds a host Type from a registered entry.
@@ -1219,6 +1232,8 @@ func carrierClass(s scalarType) layoutClass {
 		return layoutBytes
 	case carrierJsonb:
 		return layoutJsonb
+	case carrierInterval:
+		return layoutInterval
 	}
 	return layoutVarbytes
 }
@@ -1409,6 +1424,16 @@ func (e *hostTypeEntry) declTypmod(tm *typeMod) (typmod, error) {
 		return typmod{}, newError(FeatureNotSupported, "a type modifier is not supported for type "+e.name)
 	}
 	return e.declTypmodIn(tm)
+}
+
+// readUnderTypmod reads text as a value of the type under declared typmod tm: its codec's typmod input
+// where it has one (an interval under its qualifier, interval.md §6.1), else its input in session
+// prop.
+func (e *hostTypeEntry) readUnderTypmod(text string, tm typmod, prop *propertyTable) (Value, error) {
+	if e.typmodInput != nil && tm != (typmod{}) {
+		return e.typmodInput(text, tm)
+	}
+	return parseHostIn(e, text, prop)
 }
 
 // applyInlineTypmod applies a declared typmod tm to a built-in's inline value v by its codec's rule
@@ -1924,6 +1949,8 @@ func hostClassCarrier(c layoutClass) scalarType {
 		return carrierBytes
 	case layoutJsonb:
 		return carrierJsonb
+	case layoutInterval:
+		return carrierInterval
 	}
 	return carrierVarbytes
 }

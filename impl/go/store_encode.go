@@ -324,6 +324,11 @@ func coerceForStore(v Value, ty colType, tm typmod, notNull bool, colName string
 		return storeEnum(v, ty.Enum, notNull, colName)
 	}
 	if ty.Host != nil {
+		if v.kind == ValText && ty.Host.typmodInput != nil && tm != (typmod{}) && ty.Host.unavailable == "" {
+			// A string read under the declared typmod (an interval under its qualifier,
+			// interval.md §6.1), not read and then cut.
+			return ty.Host.typmodInput(v.str(), tm)
+		}
 		v, err := storeHost(v, ty.Host, notNull, colName, iz)
 		if err == nil && ty.Host.inlineTypmod != nil && v.kind != ValNull {
 			// A built-in's own typmod (time(p)), its codec's rule.
@@ -1019,7 +1024,9 @@ func coerceRecordTextToValue(text string, ct colType, iz *inputZone) (Value, err
 				v = enumValue(l)
 			}
 		case f.Type.Host != nil:
-			v, err = parseHostIn(f.Type.Host, *tokens[i], izProp(iz))
+			// A built-in's token is read under the field's typmod (an interval's qualifier,
+			// interval.md §6.1), as its scalar's was.
+			v, err = f.Type.Host.readUnderTypmod(*tokens[i], colFieldTypmod(&f), izProp(iz))
 		case f.Type.Composite:
 			v, err = coerceRecordTextToValue(*tokens[i], f.Type, iz)
 		case f.Type.Elem != nil:
