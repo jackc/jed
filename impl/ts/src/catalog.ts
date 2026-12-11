@@ -278,8 +278,15 @@ export type HostFuncDep = {
   // The exact argument signature — with `name`, identifies which overload this dependency pins. A
   // host-type argument is persisted with its type's identity (host-types.md §8).
   argTypes: HostSig[];
+  // argSpellings is a generic function's signature (format_version 85, builtin-registration.md §7
+  // step 7b): per argument, "" where argTypes names the slot's type, else the slot's spelling
+  // (family:integer, anyelement, i64[]) with argTypes NO_SIG. Absent for a concrete signature.
+  argSpellings?: string[];
   // The declared result type at CREATE INDEX (recorded for completeness / introspection).
   result: HostSig;
+  // resultSpelling is a generic function's result rule or container result (promoted,
+  // same_as_input, anyelement, text[]) with result NO_SIG; absent or "" when result names the type.
+  resultSpelling?: string;
   // The host's stable component identity (HostFunction.componentId) at CREATE INDEX. Required for an
   // index-backing function; a reopen whose registry supplies a different componentId for this
   // signature makes the index unusable.
@@ -287,6 +294,18 @@ export type HostFuncDep = {
   // The host's semantic version at CREATE INDEX. A reopen whose registry bumped it forces a rebuild
   // (the index is unusable meanwhile), never a silent stale-key read.
   semanticVersion: number;
+};
+
+// HostOpclassDep is one GiST key column's host opclass dependency (builtin-registration.md §7 step
+// 7c, D5): a host opclass is a registration outside the reserved component, so an index over it
+// records which routines built its bounds.
+export type HostOpclassDep = {
+  // type is the keyed column's host type (a type reference, no typmod).
+  type: HostSig;
+  // opclass is the opclass's name; componentId and version its identity at CREATE INDEX or REINDEX.
+  opclass: string;
+  componentId: string;
+  version: number;
 };
 
 // IndexKey is one index key element (spec/design/indexes.md §1): a bare column (by ordinal into the
@@ -334,6 +353,11 @@ export type IndexDef = {
   // (name, arg-type codes). B-tree only (a GIN/GiST index's keys are plain columns).
   hostDeps?: HostFuncDep[];
   timezoneDeps?: TimeZoneDeps;
+  // opclassDeps are a GiST index's host opclass dependencies (format_version 86,
+  // builtin-registration.md §7 step 7c): one per key column whose type's own opclass it keys, in key
+  // order, pinning the opclass's name, component identity and version. Absent for every other index.
+  // A reopen whose registry supplies another makes the index unusable until REINDEX.
+  opclassDeps?: HostOpclassDep[];
   // orders is the per-key-element sort order (spec/design/indexes.md §11, format_version 46),
   // parallel to keys. undefined / EMPTY when every element is the default ASC NULLS LAST — the
   // overwhelmingly common index, written with no option bytes (byte-identical to v45); otherwise

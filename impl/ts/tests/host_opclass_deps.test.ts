@@ -1,0 +1,281 @@
+// Host GiST opclass dependencies (spec/design/builtin-registration.md §7 step 7c, format v86): the
+// parts the corpus cannot reach (CLAUDE.md §7) — a file reopened under another registry. A GiST index
+// keying an integer-class type's opclass records the opclass's name, component and version; the same
+// registration reads and writes through it, while another name, component or version makes the index
+// stale: reads skip it (same rows, a full scan), a write that maintains it is XX002, integrityCheck
+// skips it, and REINDEX rebuilds it under the current routines and records them. The SQL behavior is
+// spec/conformance/suites/types/host_int_gist_opclass_jed.test. Mirrors
+// impl/go/host_opclass_deps_test.go.
+
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import {
+  createDatabase,
+  type Database,
+  EngineError,
+  Environment,
+  openDatabase,
+} from "../src/lib.ts";
+import { boolValue, render, type Value } from "../src/value.ts";
+import { queryOutcome } from "./util.ts";
+
+const BAND_COMPONENT = "com.example/band";
+
+function bandFloor(v: bigint): bigint {
+  const q = v / 10n;
+  return v % 10n < 0n ? q - 1n : q;
+}
+
+// bandKey decodes an int64 key image (big-endian, sign bit flipped).
+function bandKey(k: Uint8Array): bigint {
+  let u = 0n;
+  for (let i = 0; i < 8; i++) u = (u << 8n) | BigInt(k[i]!);
+  return BigInt.asIntN(64, u ^ (1n << 63n));
+}
+
+function lessBytes(a: Uint8Array, b: Uint8Array): boolean {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i]! < b[i]!;
+  return a.length < b.length;
+}
+
+function intOf(v: Value): bigint {
+  if (v.kind === "int") return v.int;
+  if (v.kind === "host" && v.int !== undefined) return v.int;
+  throw new Error(`expected an integer, got ${v.kind}`);
+}
+
+// bandEnv registers band (an int64-class type, component BAND_COMPONENT v1) with the operator
+// `band ~= i64` (floor(v / 10) = q) and its GiST opclass name at opComponent/opVersion (undefined:
+// the type's own identity).
+function bandEnv(name: string, opComponent?: string, opVersion?: number): Environment {
+  return Environment.builder()
+    .registerType({
+      name: "band",
+      componentId: BAND_COMPONENT,
+      class: "int64",
+      input: (s: string): bigint => BigInt(s),
+      output: (v: bigint): string => v.toString(),
+    })
+    .registerFunction({
+      name: "band_has",
+      argTypes: ["band", "i64"],
+      result: "bool",
+      kernel: (_ctx, args) => boolValue(bandFloor(intOf(args[0]!)) === intOf(args[1]!)),
+      volatility: "immutable",
+      componentId: BAND_COMPONENT,
+    })
+    .registerOperator({ symbol: "~=", function: "band_has", left: "band", right: "i64" })
+    .registerGistOpclass("band", {
+      name,
+      operators: [{ symbol: "~=", right: "i64" }],
+      leafKey: (k) => {
+        const out = new Uint8Array(k.length * 2);
+        out.set(k, 0);
+        out.set(k, k.length);
+        return out;
+      },
+      union: (a, c) => {
+        let lo = a.subarray(0, 8);
+        let hi = a.subarray(8);
+        if (lessBytes(c.subarray(0, 8), lo)) lo = c.subarray(0, 8);
+        if (lessBytes(hi, c.subarray(8))) hi = c.subarray(8);
+        const out = new Uint8Array(16);
+        out.set(lo, 0);
+        out.set(hi, 8);
+        return out;
+      },
+      consistent: (bound, _symbol, q) => {
+        const band = intOf(q);
+        return (
+          bandFloor(bandKey(bound.subarray(0, 8))) <= band &&
+          band <= bandFloor(bandKey(bound.subarray(8)))
+        );
+      },
+      ...(opComponent !== undefined ? { componentId: opComponent } : {}),
+      ...(opVersion !== undefined ? { version: opVersion } : {}),
+    })
+    .build();
+}
+
+const scratch = mkdtempSync(join(tmpdir(), "jed-opclass-deps-"));
+after(() => rmSync(scratch, { recursive: true, force: true }));
+
+function openFile(path: string, env: Environment): Database {
+  return openDatabase(path, { skipFsync: true, environment: env });
+}
+
+function createFile(name: string, env: Environment, stmts: string[]): string {
+  const path = join(scratch, name);
+  const db = createDatabase(path, { skipFsync: true, environment: env });
+  for (const s of stmts) db.execute(s);
+  db.close();
+  return path;
+}
+
+// createBandFile writes a table b over band with a GiST index b_v, rows 1–3 and filler 100 … 399.
+function createBandFile(name: string): string {
+  return createFile(name, bandEnv("band_ops"), [
+    "CREATE TABLE b (id i64 PRIMARY KEY, v band)",
+    "INSERT INTO b VALUES (1, '12'), (2, '-3'), (3, '19')",
+    "INSERT INTO b SELECT i, (i * 7)::text::band FROM generate_series(100, 399) AS s(i)",
+    "CREATE INDEX b_v ON b USING gist (v)",
+  ]);
+}
+
+function codeOf(db: Database, sql: string): string | null {
+  try {
+    queryOutcome(db, sql);
+    return null;
+  } catch (e) {
+    if (e instanceof EngineError) return e.code();
+    throw e;
+  }
+}
+
+function wantCode(db: Database, sql: string, code: string): void {
+  assert.equal(codeOf(db, sql), code, sql);
+}
+
+function wantOK(db: Database, sql: string): void {
+  queryOutcome(db, sql);
+}
+
+function ints(db: Database, sql: string): bigint[] {
+  const o = queryOutcome(db, sql);
+  if (o.kind !== "query") throw new Error(`expected a query result for ${sql}`);
+  return o.rows.map((r) => intOf(r[0]!));
+}
+
+// plan is EXPLAIN's text for sql.
+function plan(db: Database, sql: string): string {
+  const o = queryOutcome(db, `EXPLAIN ${sql}`);
+  if (o.kind !== "query") throw new Error(`expected a query result for EXPLAIN ${sql}`);
+  return o.rows.map((r) => r.map((v) => render(v)).join(" ")).join(" ");
+}
+
+const BAND_QUERY = "SELECT id FROM b WHERE v ~= 1 ORDER BY id";
+
+test("opclass dependencies reopen with a matching registry", () => {
+  // The type's own identity, spelled out, is the same recorded opclass.
+  const db = openFile(createBandFile("opclass_match.jed"), bandEnv("band_ops", BAND_COMPONENT));
+  try {
+    assert.match(plan(db, BAND_QUERY), /GiST bound: using b_v/);
+    wantOK(db, "INSERT INTO b VALUES (4, '15')");
+    assert.deepEqual(ints(db, BAND_QUERY), [1n, 3n, 4n]);
+    const r = db.integrityCheck("main", { level: "full" });
+    assert.deepEqual([r.findings, r.skipped], [[], []]);
+  } finally {
+    db.close();
+  }
+});
+
+for (const [name, env] of [
+  ["version", () => bandEnv("band_ops", undefined, 2)],
+  ["component", () => bandEnv("band_ops", "org.other/band")],
+  ["name", () => bandEnv("band_ops2")],
+] as const) {
+  test(`opclass dependencies reopen with a different ${name}`, () => {
+    const db = openFile(createBandFile(`opclass_stale_${name}.jed`), env());
+    try {
+      // Reads skip the stale index and answer the same rows.
+      assert.doesNotMatch(plan(db, BAND_QUERY), /GiST/);
+      assert.deepEqual(ints(db, BAND_QUERY), [1n, 3n]);
+      // Every write that maintains it is refused.
+      wantCode(db, "INSERT INTO b VALUES (4, '15')", "XX002");
+      wantCode(db, "UPDATE b SET v = '16' WHERE id = 1", "XX002");
+      wantCode(db, "DELETE FROM b WHERE id = 1", "XX002");
+      const r = db.integrityCheck("main", { level: "full" });
+      assert.ok(
+        r.skipped.some((s) => s.object === "b_v" && s.reason === "missing_host_type"),
+        `integrity skipped ${JSON.stringify(r.skipped)}, want b_v missing_host_type`,
+      );
+    } finally {
+      db.close();
+    }
+  });
+}
+
+// REINDEX rebuilds the index under the current opclass and records it, after which the old
+// registration is the stale one.
+test("REINDEX re-records an index's opclass dependencies", () => {
+  const path = createBandFile("opclass_rebuild.jed");
+  let db = openFile(path, bandEnv("band_ops", undefined, 2));
+  wantOK(db, "REINDEX INDEX b_v");
+  wantOK(db, "INSERT INTO b VALUES (4, '15')");
+  assert.match(plan(db, BAND_QUERY), /GiST bound: using b_v/);
+  db.close();
+  db = openFile(path, bandEnv("band_ops", undefined, 2));
+  wantOK(db, "INSERT INTO b VALUES (5, '11')");
+  assert.deepEqual(ints(db, BAND_QUERY), [1n, 3n, 4n, 5n]);
+  db.close();
+  db = openFile(path, bandEnv("band_ops"));
+  try {
+    wantCode(db, "INSERT INTO b VALUES (6, '1')", "XX002");
+  } finally {
+    db.close();
+  }
+});
+
+// A bool-class type may register an opclass too: its routines see the one key byte.
+test("a bool-class opclass sees the one key byte", () => {
+  const seen: Uint8Array[] = [];
+  const env = (): Environment =>
+    Environment.builder()
+      .registerType({
+        name: "yes",
+        componentId: "com.example/yes",
+        class: "bool",
+        input: (s: string): boolean => s === "true",
+        output: (v: boolean): string => String(v),
+      })
+      .registerFunction({
+        name: "yes_is",
+        argTypes: ["yes", "bool"],
+        result: "bool",
+        kernel: (_ctx, args) => {
+          const a = args[0]!;
+          const b = args[1]!;
+          return boolValue(a.kind === "host" && b.kind === "bool" && a.bool === b.value);
+        },
+        volatility: "immutable",
+        componentId: "com.example/yes",
+      })
+      .registerOperator({ symbol: "~=", function: "yes_is", left: "yes", right: "bool" })
+      .registerGistOpclass("yes", {
+        name: "yes_ops",
+        operators: [{ symbol: "~=", right: "bool" }],
+        // A bound is a bitset of the values under it: bit k for the key byte k (0 false, 1 true).
+        leafKey: (k) => {
+          seen.push(k.slice());
+          return Uint8Array.of(1 << (k[0]! & 1));
+        },
+        union: (a, c) => Uint8Array.of(a[0]! | c[0]!),
+        consistent: (bound, _symbol, q) => {
+          const bit = q.kind === "bool" && q.value ? 2 : 1;
+          return (bound[0]! & bit) !== 0;
+        },
+      })
+      .build();
+  const path = createFile("opclass_bool.jed", env(), [
+    "CREATE TABLE y (id i64 PRIMARY KEY, v yes)",
+    "INSERT INTO y VALUES (1, 'true'), (2, 'false'), (3, 'true')",
+    "CREATE INDEX y_v ON y USING gist (v)",
+  ]);
+  const db = openFile(path, env());
+  try {
+    assert.deepEqual(ints(db, "SELECT id FROM y WHERE v ~= true ORDER BY id"), [1n, 3n]);
+  } finally {
+    db.close();
+  }
+  assert.ok(seen.length > 0, "leafKey never called");
+  for (const k of seen) {
+    assert.ok(
+      k.length === 1 && k[0]! <= 1,
+      `leafKey saw ${Array.from(k)}, want one key byte 0 or 1`,
+    );
+  }
+});

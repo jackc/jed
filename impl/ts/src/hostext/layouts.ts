@@ -1286,7 +1286,7 @@ function componentOf(name: string, args: string[]): string {
   return `${LAYOUTS_COMPONENT_ID}/${name}(${args.join(",")})`;
 }
 
-// registerLayouts adds the twenty-four types (four naming engine type codecs), their functions,
+// registerLayouts adds the twenty-five types (four naming engine type codecs), their functions,
 // json_size, jsonb_count, path_size,
 // lower(icase), mod(ord64, ord64), twice(text), widest and rung, the i64/ord64, i64/step64 and
 // boolean/flag casts, the implicit label → text cast, the wide chain's and twin16's kernel casts,
@@ -1298,7 +1298,8 @@ function componentOf(name: string, args: string[]): string {
 // functions (notationFunctions), the five typed functions (typedFunctions) and the eight named
 // kernels (kernels) to b, then the prefix operators, aggregate extras, set functions and set
 // kernels, and last the eleven window functions (windowFunctions) and three window kernels
-// (windowKernels), all under the one component LAYOUTS_COMPONENT_ID (EnvironmentBuilder.component),
+// (windowKernels), the ordered-set aggregates and, last, band64 with its GiST opclass band_ops
+// (registerBand), all under the one component LAYOUTS_COMPONENT_ID (EnvironmentBuilder.component),
 // so the overloads among them are ranked together, ambiguous on a tie (builtin-registration.md D1).
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
@@ -1637,6 +1638,87 @@ function register(b: EnvironmentBuilder): void {
   for (const f of windowFunctions()) b.registerFunction(f);
   for (const k of windowKernels()) b.registerKernel(k);
   registerOrderedSet(b);
+  registerBand(b);
+}
+
+// bandOf is floor(v / 10): monotonic, so a [min, max] bound holds every band between its ends'.
+function bandOf(v: bigint): bigint {
+  const q = v / 10n;
+  return v % 10n < 0n ? q - 1n : q;
+}
+
+// bandKey decodes an int64 key image (big-endian, sign bit flipped) back to its value.
+function bandKey(k: Uint8Array): bigint {
+  let u = 0n;
+  for (let i = 0; i < 8; i++) u = (u << 8n) | BigInt(k[i]!);
+  return BigInt.asIntN(64, u ^ (1n << 63n));
+}
+
+// lessBytes reports whether a sorts before b, byte by byte.
+function lessBytes(a: Uint8Array, b: Uint8Array): boolean {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i]! < b[i]!;
+  return a.length < b.length;
+}
+
+// registerBand registers band64, an int64-class type ("#n", as ord64) with a GiST operator class of
+// its own (builtin-registration.md §7 step 7c), last: `v ~= q` (band_has) holds when v lies in band
+// q, floor(v / 10) = q; band64(i64) and the assignment cast i64 → band64 build one; and band_ops
+// bounds a subtree by the [min, max] of its values, whose routines read the class's key bytes
+// (big-endian, sign bit flipped).
+function registerBand(b: EnvironmentBuilder): void {
+  b.registerType({
+    name: "band64",
+    componentId: LAYOUTS_COMPONENT_ID,
+    class: "int64",
+    input: ordInput,
+    output: ordOutput,
+  });
+  b.registerFunction({
+    name: "band_has",
+    argTypes: ["band64", "i64"],
+    result: "bool",
+    kernel: (_ctx, args) => boolValue(bandOf(hostIntArg(args[0]!)) === intArg(args[1]!)),
+    volatility: "immutable",
+    componentId: componentOf("band_has", ["band64", "i64"]),
+  });
+  b.registerFunction({
+    name: "band64",
+    argTypes: ["i64"],
+    result: "band64",
+    kernel: (_ctx, args) => hostIntValue("band64", intArg(args[0]!)),
+    volatility: "immutable",
+    componentId: componentOf("band64", ["i64"]),
+  });
+  b.registerCast({ source: "i64", target: "band64", function: "band64", context: "assignment" });
+  b.registerOperator({ symbol: "~=", function: "band_has", left: "band64", right: "i64" });
+  b.registerGistOpclass("band64", {
+    name: "band_ops",
+    operators: [{ symbol: "~=", right: "i64" }],
+    // A leaf's bound is [v, v]: its key twice.
+    leafKey: (key) => {
+      const out = new Uint8Array(key.length * 2);
+      out.set(key, 0);
+      out.set(key, key.length);
+      return out;
+    },
+    union: (a, c) => {
+      let lo = a.subarray(0, 8);
+      let hi = a.subarray(8);
+      if (lessBytes(c.subarray(0, 8), lo)) lo = c.subarray(0, 8);
+      if (lessBytes(hi, c.subarray(8))) hi = c.subarray(8);
+      const out = new Uint8Array(16);
+      out.set(lo, 0);
+      out.set(hi, 8);
+      return out;
+    },
+    consistent: (bound, _symbol, q) => {
+      const band = intArg(q);
+      return (
+        bandOf(bandKey(bound.subarray(0, 8))) <= band && band <= bandOf(bandKey(bound.subarray(8)))
+      );
+    },
+  });
 }
 
 // registerOrderedSet registers the ordered-set aggregates (builtin-registration.md §3.4 item 4;

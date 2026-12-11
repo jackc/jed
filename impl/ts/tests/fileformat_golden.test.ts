@@ -78,6 +78,44 @@ const GEO_HASH_ENV = GOLDEN_ENV.toBuilder()
   })
   .build();
 
+// GEN_ENV adds the generic host functions hostfunc_generic_index_table.jed calls, each at component
+// "com.example/gen", semantic version 1 (builtin-registration.md §7 step 7b): gen_hash(family:integer)
+// → same_as_input, gen_first(anyarray) → anyelement and gen_mix(family:integer, i64) → i64. Mirrors
+// impl/go's genHash, genFirst and genMix.
+const GEN_ENV = GOLDEN_ENV.toBuilder()
+  .registerFunction({
+    name: "gen_hash",
+    argTypes: ["family:integer"],
+    result: "same_as_input",
+    kernel: (_ctx, args: Value[]) => intValue((args[0] as { int: bigint }).int * 10n),
+    volatility: "immutable",
+    componentId: "com.example/gen",
+    semanticVersion: 1,
+  })
+  .registerFunction({
+    name: "gen_first",
+    argTypes: ["anyarray"],
+    result: "anyelement",
+    kernel: (_ctx, args: Value[]) => {
+      const a = args[0]!;
+      return a.kind === "array" && a.elements.length > 0 ? a.elements[0]! : nullValue();
+    },
+    volatility: "immutable",
+    componentId: "com.example/gen",
+    semanticVersion: 1,
+  })
+  .registerFunction({
+    name: "gen_mix",
+    argTypes: ["family:integer", "i64"],
+    result: "i64",
+    kernel: (_ctx, args: Value[]) =>
+      intValue((args[0] as { int: bigint }).int + (args[1] as { int: bigint }).int),
+    volatility: "immutable",
+    componentId: "com.example/gen",
+    semanticVersion: 1,
+  })
+  .build();
+
 // OPERATOR_ENV is the environment operator_table.jed is built and read in: GOLDEN_ENV, whose cents
 // type and cent_val function back the file's cast.
 const OPERATOR_ENV = GOLDEN_ENV;
@@ -327,6 +365,20 @@ function hostfuncGeneratedTableDB(): Engine {
       "h i64 GENERATED ALWAYS AS (a + 1) STORED, b small)",
   );
   run(db, "INSERT INTO t (id, a, b) VALUES (1, 3, 4)");
+  return db;
+}
+
+// hostfuncGenericIndexTableDB pins v85 (builtin-registration.md §7 step 7b): generic host functions
+// recorded by their slot spellings — code 27 for gen_hash's family:integer argument and same_as_input
+// result, gen_first's anyarray argument and anyelement result, and gen_mix's family:integer argument
+// beside its code-26 i64 argument and i64 result. Index t_gen_idx keys gen_hash(a) and gen_first(xs)
+// (its list sorted by name: gen_first, then gen_hash), t_mix_idx gen_mix(a, id). EMPTY table, so the
+// fixture isolates the v85 catalog change. Mirrors impl/go's hostfuncGenericIndexTableDB.
+function hostfuncGenericIndexTableDB(): Engine {
+  const db = goldenDb(GEN_ENV);
+  run(db, "CREATE TABLE t (id i64 PRIMARY KEY, a i32, xs i64[])");
+  run(db, "CREATE INDEX t_gen_idx ON t (gen_hash(a), gen_first(xs))");
+  run(db, "CREATE INDEX t_mix_idx ON t (gen_mix(a, id))");
   return db;
 }
 
@@ -1843,6 +1895,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "hostfunc_index_table.jed", build: hostfuncIndexTableDB },
     { name: "hostfunc_check_table.jed", build: hostfuncCheckTableDB },
     { name: "hostfunc_generated_table.jed", build: hostfuncGeneratedTableDB },
+    { name: "hostfunc_generic_index_table.jed", build: hostfuncGenericIndexTableDB },
     { name: "gin_array_table.jed", build: ginArrayTableDB },
     { name: "gin_uuid_table.jed", build: ginUuidTableDB },
     { name: "gin_float_table.jed", build: ginFloatTableDB },
@@ -1953,6 +2006,7 @@ test("read goldens reproduces rows", () => {
     { name: "hostfunc_index_table.jed", build: hostfuncIndexTableDB, table: "t" },
     { name: "hostfunc_check_table.jed", build: hostfuncCheckTableDB, table: "t" },
     { name: "hostfunc_generated_table.jed", build: hostfuncGeneratedTableDB, table: "t" },
+    { name: "hostfunc_generic_index_table.jed", build: hostfuncGenericIndexTableDB, table: "t" },
     { name: "gin_array_table.jed", build: ginArrayTableDB, table: "t" },
     { name: "gin_uuid_table.jed", build: ginUuidTableDB, table: "t" },
     { name: "gin_float_table.jed", build: ginFloatTableDB, table: "t" },

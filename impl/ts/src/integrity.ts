@@ -71,6 +71,7 @@ import {
   sameSet,
   sortedUnique,
   uniqueProbeBound,
+  verifyOpclassDeps,
 } from "./executor.ts";
 import {
   CAT_COL_TYPES,
@@ -106,7 +107,8 @@ import {
   gistOpsUsable,
   gistSplitLeafKey,
 } from "./gist.ts";
-import { isByteaValue, sameSig } from "./host_type.ts";
+import { isByteaValue } from "./host_type.ts";
+import { depSigMatches } from "./host_signature.ts";
 import { applyTypmod } from "./host_typmod.ts";
 import { verifyIndexTimezoneDeps } from "./index_dependencies.ts";
 import type { IntegrityKindName, IntegritySkipReasonName } from "./integrity_kinds.ts";
@@ -802,6 +804,9 @@ class Checker {
     // cannot be derived (host-types.md §9).
     if (def.kind === "gist" && !gistOpsUsable(gistOpclasses(table, def)))
       return "missing_host_type";
+    // Nor from a host opclass other than the one that built them (builtin-registration.md §7 step
+    // 7c).
+    if (verifyOpclassDeps(table, def) !== null) return "missing_host_type";
     // Nor can a key over a custom-key host type whose key code is not registered (host-types.md
     // §2.3, §9).
     for (const ci of indexColumnOrdinals(def) ?? []) {
@@ -858,8 +863,8 @@ class Checker {
       (dep) =>
         !registered.some(
           (hf) =>
-            hf.name === dep.name &&
-            sameSig(hf.argTypes, dep.argTypes) &&
+            hf.scalar() &&
+            depSigMatches(dep, hf) &&
             hf.componentId === dep.componentId &&
             hf.semanticVersion === dep.semanticVersion,
         ),

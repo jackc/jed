@@ -469,6 +469,11 @@ export interface HostGistOpclassSpec {
   leafKey?: (body: Uint8Array) => Uint8Array;
   union: (a: Uint8Array, b: Uint8Array) => Uint8Array;
   consistent: (bound: Uint8Array, symbol: string, query: Value) => boolean;
+  // componentId and version identify the opclass's routines, which a GiST index over it records
+  // (builtin-registration.md §7 step 7c): a reopen under another identity or version makes the
+  // index unusable until REINDEX. Absent (or "" and 0) take the type's own.
+  componentId?: string;
+  version?: number;
 }
 
 // CastContext says where a registered host cast applies (host-types.md §5.2).
@@ -1759,6 +1764,10 @@ export type HostGistOp = { symbol: string; right: HostSig };
 // HostGistEntry is a resolved host GiST opclass.
 export class HostGistEntry {
   readonly name: string;
+  // componentId and version are the opclass's identity, recorded by a GiST index over it
+  // (builtin-registration.md §7 step 7c).
+  readonly componentId: string;
+  readonly version: number;
   readonly ops: HostGistOp[];
   readonly leafKey: ((body: Uint8Array) => Uint8Array) | null;
   readonly union: (a: Uint8Array, b: Uint8Array) => Uint8Array;
@@ -1770,8 +1779,12 @@ export class HostGistEntry {
     leafKey: ((body: Uint8Array) => Uint8Array) | null,
     union: (a: Uint8Array, b: Uint8Array) => Uint8Array,
     consistent: (bound: Uint8Array, symbol: string, query: Value) => boolean,
+    componentId = "",
+    version = 0,
   ) {
     this.name = name;
+    this.componentId = componentId;
+    this.version = version;
     this.ops = ops;
     this.leafKey = leafKey;
     this.union = union;
@@ -3492,9 +3505,9 @@ export function registerHostGistOpclass(
       `host type ${e.name}: a type with a class rule takes no GiST operator class`,
     );
   }
-  if (e.cls !== "varbytes" && e.cls !== "bytes") {
-    // A type of any class but the bytes classes has the scalar `=` opclass of its class, if any,
-    // instead (host-types.md §7, a follow-on): its bound bytes are its class's key.
+  if (!hostGistClass(e.cls)) {
+    // A type of another class has the scalar `=` opclass of its class, if any, instead
+    // (host-types.md §7): only the bytes, integer and bool classes take an opclass of their own.
     throw engineError(
       "feature_not_supported",
       `a GiST operator class on host type ${JSON.stringify(typeName)} of class ${hostLayoutName({ ...e.layout(), gist: false })} is not supported yet`,
@@ -3523,7 +3536,23 @@ export function registerHostGistOpclass(
     }
     ops.push({ symbol: o.symbol, right });
   }
-  e.gist = new HostGistEntry(op.name, ops, op.leafKey ?? null, op.union, op.consistent);
+  e.gist = new HostGistEntry(
+    op.name,
+    ops,
+    op.leafKey ?? null,
+    op.union,
+    op.consistent,
+    op.componentId !== undefined && op.componentId !== "" ? op.componentId : e.componentId,
+    op.version !== undefined && op.version !== 0 ? op.version : e.version,
+  );
+}
+
+// hostGistClass reports a layout class whose host type may register its own GiST opclass
+// (host-types.md §7; builtin-registration.md §7 step 7c): the bytes classes, whose routines see the
+// stored body, and the integer and bool classes, whose routines see the class's key bytes.
+export function hostGistClass(cls: LayoutClass | undefined): boolean {
+  if (cls === "varbytes" || cls === "bytes" || cls === "bool") return true;
+  return LAYOUT_CLASSES.some((c) => c.name === cls && c.integer);
 }
 
 // A host function as registration needs it: its name, argument types and result.
@@ -3987,6 +4016,8 @@ export function copyRegistration(
         g.leafKey,
         g.union,
         g.consistent,
+        g.componentId,
+        g.version,
       );
     }
   }

@@ -1607,6 +1607,7 @@ test("host type descriptor kind bits", () => {
     [varbytes, 0, 0x1f, false],
     [varbytes, 0, 0x20, false],
     [int32, 0, 0x20, false],
+    [int32, 0, 0x40, true],
     [varbytes, 0, 0x67, false],
     [varbytes, 0, 0x80, false],
     [bytes, 16, 0x07, false],
@@ -1654,7 +1655,8 @@ test("host type class registration", () => {
     ),
     "22023",
   );
-  // A GiST opclass on an integer-class type is a follow-on.
+  // An integer-class type may register a GiST opclass, whose routines see its key bytes
+  // (builtin-registration.md §7 step 7c).
   const b = Environment.builder().registerType({
     name: "num",
     componentId: "test/num",
@@ -1670,7 +1672,7 @@ test("host type class registration", () => {
   };
   assert.equal(
     stateOf(() => b.registerGistOpclass("num", op)),
-    "0A000",
+    "",
   );
   // Values the class cannot hold.
   b.registerType({
@@ -3603,8 +3605,7 @@ test("host type bool class", () => {
     input: decimalIn,
     output: decimalOut,
   });
-  // A GiST opclass on a bool-class type is a follow-on, as on an integer class: it takes the scalar
-  // `=` opclass.
+  // A bool-class type may register a GiST opclass, as an integer-class one may (§7 step 7c).
   const op: HostGistOpclassSpec = {
     name: "tb_ops",
     leafKey: (x) => x,
@@ -3613,12 +3614,13 @@ test("host type bool class", () => {
   };
   assert.equal(
     stateOf(() => b.registerGistOpclass("tb", op)),
-    "0A000",
+    "",
     "registerGistOpclass on bool",
   );
-  // A descriptor naming class 1 (bool) is admitted from format v71; its GiST bit is invalid.
+  // A descriptor naming class 1 (bool) is admitted from format v71; its GiST bit from v86 (§7 step
+  // 7c).
   assert.ok(validHostDescriptor("tb", "test/tb", 1, 0, 0), "bool descriptor");
-  assert.ok(!validHostDescriptor("tb", "test/tb", 1, 0, 0x40), "bool descriptor with bit 6");
+  assert.ok(validHostDescriptor("tb", "test/tb", 1, 0, 0x40), "bool descriptor with bit 6");
   assert.ok(!validHostDescriptor("tb", "test/tb", 1, 0, 0x07), "bool descriptor with a custom key");
   const db = createMemoryDatabase({ environment: b.build() });
   try {

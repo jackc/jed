@@ -13,6 +13,7 @@ import {
   HOST_CLASS_CODE_OK,
   HOST_CLASS_OF_CODE,
   HOST_FLAG_GIST,
+  hostGistClass,
   HOST_KIND_CLASS,
   HOST_KIND_MASK,
   type HostLayout,
@@ -449,7 +450,7 @@ export function decodeTypeDirEntry(
   if (
     (flags & 0x80) !== 0 ||
     !hostKindOK(kind, code) ||
-    ((flags & HOST_FLAG_GIST) !== 0 && cls !== "bytes" && cls !== "varbytes")
+    ((flags & HOST_FLAG_GIST) !== 0 && !hostGistClass(cls))
   )
     throw bad("invalid flags");
   const pairs: TypeDirPair[] = [];

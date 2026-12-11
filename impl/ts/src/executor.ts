@@ -170,6 +170,7 @@ import {
   type FkAction,
   type ForeignKey,
   type HostFuncDep,
+  type HostOpclassDep,
   type TimeZoneDeps,
   type IdentityKind,
   type IndexDef,
@@ -640,10 +641,10 @@ import {
   intEntryValue,
   layoutGistScalar,
   layoutKeyable,
-  sameSig,
   sigEqual,
   sigIsHost,
   sigIsRegistered,
+  sigName,
   CLOSED_OPERATORS,
   type OperatorSelectivity,
 } from "./host_type.ts";
@@ -672,6 +673,9 @@ import {
   adoptGeneric,
   bindGeneric,
   type CallArg,
+  depArgName,
+  depSigMatches,
+  depSpellings,
   type GenericBinding,
   type GenericCall,
   type HostSlot,
@@ -9463,7 +9467,7 @@ export class Engine {
       // Insert the backing GiST index in catalog (ascending name byte) order.
       let pos = table.indexes.findIndex((ix) => compareName(ix, { name }) > 0);
       if (pos < 0) pos = table.indexes.length;
-      table.indexes.splice(pos, 0, {
+      const xdef: IndexDef = {
         name,
         keys: indices.map((c) => ({ kind: "column", column: c })),
         // A btree exclusion's index is NOT unique (PostgreSQL's indisunique = false): the
@@ -9475,7 +9479,10 @@ export class Engine {
         // Plain-column keys; only a partial predicate can carry a dependency.
         hostDeps: hostDeps.length > 0 ? hostDeps : undefined,
         timezoneDeps,
-      });
+      };
+      const xdeps = gistOpclassDeps(table.columns, xdef);
+      if (xdeps !== undefined) xdef.opclassDeps = xdeps;
+      table.indexes.splice(pos, 0, xdef);
       table.exclusions.push({ name, index: name, elements });
     }
     // Held in ascending name byte order (the catalog's on-disk order — gist.md §8).
@@ -9716,6 +9723,9 @@ export class Engine {
     if (indexUnparsed(def)) throw unparsableIndexError(table.name, def.name);
     ptypes.uncacheable ||= def.timezoneDeps?.dynamic ?? false;
     verifyIndexTimezoneDeps(def.timezoneDeps, this.environment);
+    // A GiST index's host opclasses must still be the ones that built its bounds (§7 step 7c).
+    const stale = verifyOpclassDeps(table, def);
+    if (stale !== null) throw stale;
     const keys: ResolvedKey[] = def.keys.map((k) => {
       if (k.kind === "column") return { kind: "column", column: k.column };
       const scope = Scope.index(this, table);
@@ -11772,7 +11782,7 @@ export class Engine {
                   (n) => workingRelationTaken(n) || derivedTaken(n),
                 );
               }
-              table.indexes.push({
+              const xdef: IndexDef = {
                 name,
                 keys: cols.map((column) => ({ kind: "column", column })),
                 unique: false,
@@ -11780,7 +11790,10 @@ export class Engine {
                 predicate,
                 hostDeps: hostDeps.length > 0 ? hostDeps : undefined,
                 timezoneDeps,
-              });
+              };
+              const xdeps = gistOpclassDeps(table.columns, xdef);
+              if (xdeps !== undefined) xdef.opclassDeps = xdeps;
+              table.indexes.push(xdef);
               table.exclusions.push({ name, index: name, elements });
               table.indexes.sort(compareName);
               table.exclusions.sort(compareName);
@@ -13764,6 +13777,8 @@ export class Engine {
       timezoneDeps,
       orders: canonicalKeyOrders(ci.keyOrders.map(indexKeyOrderEffective)),
     };
+    const opclassDeps = gistOpclassDeps(table.columns, def);
+    if (opclassDeps !== undefined) def.opclassDeps = opclassDeps;
     const meter = this.session.newMeter();
     const entries = yield* this.buildIndexEntriesSteps(ci.db, table, def, meter);
     meter.guard();
@@ -13858,7 +13873,25 @@ export class Engine {
     if (old.predicate) this.admitIndexExpr(table, old.predicate.expr, true, hostDeps, timezoneDeps);
     sortHostDeps(hostDeps);
     validateTimezoneDeps(timezoneDeps);
-    return { ...old, hostDeps: hostDeps.length > 0 ? hostDeps : undefined, timezoneDeps };
+    const def: IndexDef = {
+      ...old,
+      hostDeps: hostDeps.length > 0 ? hostDeps : undefined,
+      timezoneDeps,
+    };
+    // The opclasses are re-recorded from the current registrations; one now missing is 42704 as at
+    // CREATE INDEX (builtin-registration.md §7 step 7c).
+    const opclassDeps = gistOpclassDeps(table.columns, def);
+    delete def.opclassDeps;
+    if (opclassDeps !== undefined) def.opclassDeps = opclassDeps;
+    for (const dep of old.opclassDeps ?? []) {
+      if (!(opclassDeps ?? []).some((d) => sigEqual(d.type, dep.type))) {
+        throw engineError(
+          "undefined_object",
+          `data type ${sigName(dep.type)} has no default operator class for access method gist`,
+        );
+      }
+    }
+    return def;
   }
 
   // reindexTargets resolves a REINDEX's targets (spec/design/indexes.md §10) as (scope, table key,
@@ -17569,8 +17602,9 @@ export class Engine {
       const qv = values[i]!;
       strats.push(c.strategy);
       if (c.strategy === "host") {
-        // A host opclass (host-types.md §7.2): a NULL query is never TRUE.
-        if (qv.kind !== "host") return none;
+        // A host opclass (host-types.md §7.2): a NULL query is never TRUE. The query is of the
+        // operator's right type, a host or a built-in one (band64 ~= i64).
+        if (qv.kind === "null") return none;
         gq.push({ hostSym: c.hostSym!, hostQ: qv });
         allAny = false;
         continue;
@@ -42044,6 +42078,8 @@ export function buildGistBoundForIndex(
   if (idx.kind !== "gist") return null;
   const cols = indexColumnOrdinals(idx);
   if (cols === null) return null;
+  // A host opclass no longer the one that built the bounds: never read (§7 step 7c).
+  if (verifyOpclassDeps(rel.table, idx) !== null) return null;
   const comps: GistComp[] = [];
   for (const ci of cols) {
     const colGlobal = rel.offset + ci;
@@ -42669,6 +42705,63 @@ export function* indexEntryKeysColumnsSteps(
   return [concatBytes(parts)];
 }
 
+// gistOpclassDeps collects a GiST index's host opclass dependencies (builtin-registration.md §7 step
+// 7c): one per key column whose type keys its own opclass, in key order. undefined for any other
+// index, or a GiST index of none.
+export function gistOpclassDeps(
+  columns: readonly Column[],
+  def: Pick<IndexDef, "kind" | "keys">,
+): HostOpclassDep[] | undefined {
+  if (def.kind !== "gist") return undefined;
+  const deps: HostOpclassDep[] = [];
+  for (const k of def.keys) {
+    if (k.kind !== "column") continue;
+    const ty = columns[k.column]!.type;
+    if (ty.kind !== "host" || layoutGistScalar(ty.layout)) continue;
+    const e = typeHostEntry(ty);
+    const g = e.gist;
+    if (e.unavailable !== "" || g === null || !g.usable()) continue;
+    deps.push({ type: e, opclass: g.name, componentId: g.componentId, version: g.version });
+  }
+  return deps.length > 0 ? deps : undefined;
+}
+
+// verifyOpclassDeps checks a GiST index's recorded host opclasses against the ones its key columns'
+// types now register (builtin-registration.md §7 step 7c): another name, component identity or
+// version, or none, is XX002 — the read path skips the index, a write that maintains it is refused,
+// and REINDEX re-records them. null for an index that records none or whose record is current.
+export function verifyOpclassDeps(table: Table, def: IndexDef): EngineError | null {
+  const deps = def.opclassDeps;
+  if (deps === undefined || deps.length === 0) return null;
+  const cur = gistOpclassDeps(table.columns, def) ?? [];
+  for (let i = 0; i < deps.length; i++) {
+    const dep = deps[i]!;
+    const c = cur[i];
+    if (
+      c !== undefined &&
+      sigEqual(c.type, dep.type) &&
+      c.opclass === dep.opclass &&
+      c.componentId === dep.componentId &&
+      c.version === dep.version
+    )
+      continue;
+    return engineError(
+      "collation_version_mismatch",
+      `index ${def.name} depends on GiST operator class ${dep.opclass} of type ${sigName(dep.type)} ` +
+        "whose registered component/version no longer matches the file; the index is unusable until it is rebuilt",
+    );
+  }
+  return null;
+}
+
+// hostGistBody is the bytes a host GiST opclass's leafKey sees for a value of colType (host-types.md
+// §7.1; builtin-registration.md §7 step 7c): a bytes-class type's stored body, an integer- or
+// bool-class type's key bytes (the order-preserving key encoding of its class, as a B-tree keys it).
+function hostGistBody(colType: Type, v: Value & { kind: "host" }): Uint8Array {
+  if (v.body !== undefined) return v.body;
+  return encodeKeyValue(typeScalar(colType), v, null);
+}
+
 // gistOpclassFor is the opclass for a GiST index over a column of type colType (gist.md §5/§6):
 // range_ops for a range column (its element subtype as a ColType — the codec/comparator key for the
 // R-tree bounds, §4.1), the scalar `=` opclass otherwise (a fixed-width keyable scalar, the CREATE
@@ -42714,12 +42807,12 @@ export function* gistEntriesSteps(
     const v = yield* residentValueSteps(row[ci]!); // a spilled range (a numrange over huge decimals) may be deferred
     if (v.kind === "null") return []; // any NULL excluded column → row not indexed (NULL rule)
     if (colType.kind === "host" && !layoutGistScalar(colType.layout)) {
-      // A host opclass: the row body's leafKey (host-types.md §7.1).
+      // A host opclass: the leafKey of the row's body, or of an integer- or bool-class value's key
+      // bytes (host-types.md §7.1; builtin-registration.md §7 step 7c).
       const h = typeHostEntry(colType);
       const g = h.gist;
-      const body = v.kind === "host" ? v.body : undefined;
-      if (g === null || body === undefined) throw missingGistErr(h);
-      const hb = g.leafBound(body);
+      if (g === null || v.kind !== "host") throw missingGistErr(h);
+      const hb = g.leafBound(hostGistBody(colType, v));
       if (hb.length > MAX_HOST_GIST_BOUND) {
         throw engineError(
           "program_limit_exceeded",
@@ -47074,22 +47167,23 @@ function collectHostDeps(
         `host function ${hostCallText(c, hf)} used in ${site} must declare a component identity`,
       );
     }
-    if (hf.generic()) {
-      // A dependency records the function's exact signature by type codes (format.md v31), which a
-      // family, polymorphic or container slot has none of (extensibility.md §4.2.6).
-      throw engineError(
-        "feature_not_supported",
-        `host function ${hostCallText(c, hf)} has a family, polymorphic or container signature and cannot be used in ${site}`,
-      );
-    }
-    if (!out.some((d) => d.name === hf.name && sameSig(d.argTypes, hf.argTypes))) {
-      out.push({
+    if (!out.some((d) => depSigMatches(d, hf))) {
+      // A generic function's family, polymorphic and container slots are recorded by their
+      // spellings (format v85, builtin-registration.md §7 step 7b); the call's bound types are
+      // re-resolved from the stored text, so nothing else is recorded.
+      const dep: HostFuncDep = {
         name: hf.name,
         argTypes: [...hf.argTypes],
         result: hf.result,
         componentId: hf.componentId,
         semanticVersion: hf.semanticVersion,
-      });
+      };
+      const spell = depSpellings(hf);
+      if (spell !== null) {
+        dep.argSpellings = spell.args;
+        if (spell.result !== "") dep.resultSpelling = spell.result;
+      }
+      out.push(dep);
     }
   }
 }
@@ -47169,13 +47263,12 @@ export function staleHostDep(
   if (deps === undefined) return null;
   const registered = reg?.entries() ?? [];
   for (const dep of deps) {
-    const ok = registered.some(
-      (hf) =>
-        hf.name === dep.name &&
-        sameSig(hf.argTypes, dep.argTypes) &&
-        hf.componentId === dep.componentId &&
-        hf.semanticVersion === dep.semanticVersion,
-    );
+    // The registered scalar function the dependency names, by name and slots (§7 step 7b).
+    const hf = registered.find((f) => f.scalar() && depSigMatches(dep, f));
+    const ok =
+      hf !== undefined &&
+      hf.componentId === dep.componentId &&
+      hf.semanticVersion === dep.semanticVersion;
     if (!ok) return dep.name;
   }
   return null;
@@ -47187,15 +47280,15 @@ function hostDepMatches(hf: HostFuncEntry, deps: readonly HostFuncDep[]): boolea
   if (hf.castKernel) return true; // a kernel cast records no dependency (collectHostDeps)
   return deps.some(
     (d) =>
-      d.name === hf.name &&
-      sameSig(d.argTypes, hf.argTypes) &&
+      depSigMatches(d, hf) &&
       hf.componentId === d.componentId &&
       hf.semanticVersion === d.semanticVersion,
   );
 }
 
 // compareHostDeps fixes a dependency list's stable on-disk / cross-core order (CLAUDE.md §8;
-// extensibility.md §8.1): by name, then by the argument types' names compared one by one (a list
+// extensibility.md §8.1): by name, then by the argument types' names (a generic slot's spelling,
+// format v85) compared one by one (a list
 // before every list it is a prefix of), so neither registration order nor a file's type directory
 // numbering leaks into the order (format.md *Version scope*, v31 and v74). Names compare by their
 // UTF-8 bytes (matching Rust's String Ord and Go's strings.Compare).
@@ -47204,9 +47297,7 @@ function compareHostDeps(a: HostFuncDep, b: HostFuncDep): number {
   if (c !== 0) return c;
   const n = Math.min(a.argTypes.length, b.argTypes.length);
   for (let i = 0; i < n; i++) {
-    const x = a.argTypes[i]!;
-    const y = b.argTypes[i]!;
-    const t = compareUtf8(typeof x === "string" ? x : x.name, typeof y === "string" ? y : y.name);
+    const t = compareUtf8(depArgName(a, i), depArgName(b, i));
     if (t !== 0) return t;
   }
   return a.argTypes.length - b.argTypes.length;

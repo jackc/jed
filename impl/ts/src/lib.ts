@@ -1135,6 +1135,11 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "host.class_lanes",
   // Host functions in stored generated columns and domain checks (builtin-registration.md §7 step 7a).
   "host.persisted_deps",
+  // Generic host functions in persisted expressions (builtin-registration.md §7 step 7b).
+  "host.persisted_generic_deps",
+  // Integer- and bool-class host GiST opclasses, recorded with the index (builtin-registration.md §7
+  // step 7c).
+  "host.int_gist_opclass",
   // Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
   "host.lane_kernels",
   // Host aggregates (extensibility.md §4.2.3).

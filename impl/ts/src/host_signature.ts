@@ -8,7 +8,7 @@
 // Mirrors impl/go/host_signature.go.
 
 import type { Expr } from "./ast.ts";
-import { type ColType, hostColType, scalarColType } from "./catalog.ts";
+import { type ColType, type HostFuncDep, hostColType, scalarColType } from "./catalog.ts";
 import { bindAggregateKernel } from "./engine_kernel.ts";
 import { engineError } from "./errors.ts";
 import { commonType, exprLocation } from "./eval_ops.ts";
@@ -455,6 +455,60 @@ export function sameSignature(
   const x = signatureSlots(a);
   const y = signatureSlots(b);
   return x.length === y.length && x.every((sl, i) => slotName(sl) === slotName(y[i]!));
+}
+
+// ruleSpelling is a result rule's canonical spelling, the form a persisted dependency records
+// (builtin-registration.md §7 step 7b): promoted, same_as_input (argument 1) or same_as_input:N, a
+// polymorphic pseudo-type, or a fixed slot's name.
+export function ruleSpelling(r: HostResultRule): string {
+  switch (r.kind) {
+    case "promoted":
+      return "promoted";
+    case "sameAs":
+      return r.arg === 0 ? SAME_AS_INPUT_RULE : `${SAME_AS_INPUT_RULE}:${r.arg + 1}`;
+    case "poly":
+      return r.poly;
+    case "fixed":
+      return slotName(r.fixed);
+  }
+}
+
+// depSpellings are a generic function's persisted signature spellings (format v85): per argument ""
+// for a concrete scalar slot (recorded as a type reference), else the slot's canonical name; and the
+// result rule's spelling, "" for a concrete scalar result. null for a concrete function.
+export function depSpellings(f: {
+  slots: readonly HostSlot[] | null;
+  rule: HostResultRule | null;
+}): { args: string[]; result: string } | null {
+  if (f.slots === null) return null;
+  const args = f.slots.map((sl) => (concreteScalar(sl) ? "" : slotName(sl)));
+  const r = f.rule!;
+  const result = r.kind !== "fixed" || !concreteScalar(r.fixed) ? ruleSpelling(r) : "";
+  return { args, result };
+}
+
+// depArgName is a dependency's argument i as the list sorts it (format.md v31, v74, v85): a type
+// reference's type name, or a slot's spelling.
+export function depArgName(d: HostFuncDep, i: number): string {
+  const spelling = d.argSpellings?.[i] ?? "";
+  return spelling !== "" ? spelling : sigName(d.argTypes[i]!);
+}
+
+// depSigMatches reports whether a dependency names f's signature: its name, and per argument the same
+// type (a concrete slot) or the same slot spelling (builtin-registration.md §7 step 7b).
+export function depSigMatches(
+  d: HostFuncDep,
+  f: { name: string; slots: readonly HostSlot[] | null; argTypes: readonly HostSig[] },
+): boolean {
+  if (d.name !== f.name || d.argTypes.length !== f.argTypes.length) return false;
+  for (let i = 0; i < d.argTypes.length; i++) {
+    const sl = f.slots?.[i];
+    const want = sl !== undefined && !concreteScalar(sl) ? slotName(sl) : "";
+    const have = d.argSpellings?.[i] ?? "";
+    if (want !== have) return false;
+    if (want === "" && !sigEqual(d.argTypes[i]!, f.argTypes[i]!)) return false;
+  }
+  return true;
 }
 
 // resultMayCollate reports whether a function's result may be of a collatable type: a declared text

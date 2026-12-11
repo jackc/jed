@@ -21,6 +21,7 @@ import {
   type Database,
   EngineError,
   Environment,
+  type HostFunctionSpec,
   type IntegrityReport,
   IntegrityKind,
   IntegritySkipReason,
@@ -166,6 +167,12 @@ const NOT_CLEAN = (f: string): boolean =>
 // key is unknown, so the index over it cannot be derived (host-types.md §2.3, §9).
 const GOLDEN_FULL_SKIPS: Record<string, { object: string; reason: string }[]> = {
   "host_layouts_table.jed": [{ object: "s_v", reason: "missing_host_type" }],
+  // Generic host functions recorded by their slots (builtin-registration.md §7 step 7b), none
+  // registered.
+  "hostfunc_generic_index_table.jed": [
+    { object: "t_gen_idx", reason: "missing_host_function" },
+    { object: "t_mix_idx", reason: "missing_host_function" },
+  ],
 };
 
 test("every clean golden checks with no findings at both levels and with constraints", () => {
@@ -272,6 +279,32 @@ test("indexes whose definition or environment cannot be evaluated are skipped", 
   }
   r = check("hostfunc_index_table.jed", GOLDEN_ENV);
   assert.deepEqual([r.findings, r.skipped], [[], []]);
+  // A generic function's dependency matches by its slots (builtin-registration.md §7 step 7b).
+  const gen = (
+    name: string,
+    argTypes: string[],
+    result: string,
+    semanticVersion: number,
+  ): HostFunctionSpec => ({
+    name,
+    argTypes,
+    result,
+    kernel: (_ctx, args) => args[0]!,
+    volatility: "immutable",
+    componentId: "com.example/gen",
+    semanticVersion,
+  });
+  const gens = (mixVersion: number): Environment =>
+    Environment.builder()
+      .registerFunction(gen("gen_hash", ["family:integer"], "same_as_input", 1))
+      .registerFunction(gen("gen_first", ["anyarray"], "anyelement", 1))
+      .registerFunction(gen("gen_mix", ["family:integer", "i64"], "i64", mixVersion))
+      .build();
+  r = check("hostfunc_generic_index_table.jed", gens(1));
+  assert.deepEqual([r.findings, r.skipped], [[], []]);
+  r = check("hostfunc_generic_index_table.jed", gens(2));
+  assert.deepEqual(r.findings, []);
+  assert.deepEqual(r.skipped, [{ object: "t_mix_idx", reason: "missing_host_function" }]);
   // A time zone the index pinned that the environment does not load.
   r = check("timezone_index_table.jed", new Environment());
   assert.deepEqual(r.findings, []);
