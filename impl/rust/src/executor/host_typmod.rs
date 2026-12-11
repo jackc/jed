@@ -153,17 +153,39 @@ pub(crate) fn host_typmod_node(
     }
 }
 
+/// The cast of text `node` to host type `e` written with typmod `tm` when `e` has a typmod input
+/// (host-types.md §2.5): one [`RExpr::HostTypmod`] node over the text, which its typmod input reads
+/// ([`eval_host_typmod`]), in place of the I/O cast and `typmod_apply`.
+pub(crate) fn host_typmod_input_node(node: RExpr, e: &HostEntry, tm: i32) -> RExpr {
+    RExpr::HostTypmod {
+        inner: Box::new(node),
+        entry: e.clone(),
+        array: false,
+        typmod: tm,
+        explicit: true,
+    }
+}
+
 /// Evaluate an [`RExpr::HostTypmod`] node's coercion of `v`: one `operator_eval` per `typmod_apply`
-/// call — per non-NULL element of an array (cost.md §3, host-types.md §2.5).
+/// call — per non-NULL element of an array (cost.md §3, host-types.md §2.5). Text (a
+/// [`host_typmod_input_node`]'s operand) is read by the type's typmod input under the typmod, in the
+/// session of `iz` when the input reads one, charged two `operator_eval`: the I/O cast and the
+/// typmod call it replaces.
 pub(crate) fn eval_host_typmod(
     e: &HostEntry,
     tm: i32,
     explicit: bool,
     v: Value,
+    iz: Option<&InputZone>,
     m: &mut Meter,
 ) -> Result<Value> {
     match v {
         Value::Null => Ok(Value::Null),
+        Value::Text(s) | Value::Bpchar(s) => {
+            m.charge(2 * COSTS.operator_eval);
+            let iz = iz.filter(|_| e.typmod_reads_session());
+            crate::host_type::read_typmod_input(e, &s, tm, iz, Some(m))
+        }
         Value::Array(a) => {
             let mut out = Vec::with_capacity(a.elements.len());
             for el in a.elements {
@@ -205,11 +227,15 @@ pub(crate) fn store_host_typmod(
     apply_host_typmod(e, v, tm, false)
 }
 
-/// Charge `m` one `operator_eval` per host `typmod_apply` call a store made through `iz`
-/// (host-types.md §2.5).
+/// Charge `m` one `operator_eval` per host `typmod_apply` call or typmod-input read a store made
+/// through `iz` (host-types.md §2.5), and what a session-reading input it ran charged (§5.1).
 pub(crate) fn charge_host_applies(iz: &InputZone, m: &mut Meter) {
     for _ in 0..iz.take_host_applies() {
         m.charge(COSTS.operator_eval);
+    }
+    let units = iz.take_host_charges();
+    if units > 0 {
+        m.charge(units);
     }
 }
 

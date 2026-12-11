@@ -167,9 +167,11 @@ pub use host_aggregate::{
 pub use host_type::{
     CastContext, DEFAULT_COERCION_COST, DeclaredType, HostBoolInput, HostBoolOutput, HostCast,
     HostClass, HostClassRule, HostGistConsistent, HostGistLeafKey, HostGistOpclass,
-    HostGistOperator, HostGistUnion, HostIntClass, HostIntInput, HostIntOutput, HostIntTypmodApply,
-    HostOperator, HostType, HostTypeHandle, HostTypeInput, HostTypeKey, HostTypeOutput,
-    HostTypmodApply, HostTypmodIn, HostTypmodOut, HostValue, Selectivity,
+    HostGistOperator, HostGistUnion, HostIntClass, HostIntInput, HostIntOutput,
+    HostIntSessionInput, HostIntSessionTypmodInput, HostIntTypmodApply, HostIntTypmodInput,
+    HostOperator, HostSessionInput, HostSessionTypmodInput, HostType, HostTypeHandle,
+    HostTypeInput, HostTypeKey, HostTypeOutput, HostTypmodApply, HostTypmodIn, HostTypmodInput,
+    HostTypmodOut, HostValue, Selectivity,
 };
 // The integrity check (spec/design/integrity-check.md): `Database::integrity_check`'s options and report.
 pub use integrity::{
@@ -1101,6 +1103,9 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "ddl.create_aggregate_keeps_inputs",
     "host.comparison_casts",
     "host.typmods",
+    // Host typmod-aware and session-reading inputs (builtin-registration.md §7 step 6c item 6c).
+    "host.typmod_input",
+    "host.session_input",
     // Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
     "host.lane_kernels",
     // Host aggregates (extensibility.md §4.2.3).

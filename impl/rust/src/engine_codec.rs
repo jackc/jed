@@ -97,6 +97,11 @@ pub(crate) struct EngineCodec {
     /// The codec's typmod packing into a type reference's `i32` and back (format.md *Type
     /// reference*, the row's typmod); `None` for a codec with none.
     pub(crate) packing: Option<TypmodPacking>,
+    /// The codec's typmod rules as a host type naming it takes them (host-types.md §2.5,
+    /// builtin-registration.md §7 step 6c item 6c): the precision rule's `typmod_in` (0 … 6, a
+    /// larger one taken as 6), `(p)`, and the rounding of an integer-class value to `p` fractional
+    /// digits (timestamp.md §8). `None` for a codec with another typmod or none.
+    pub(crate) host_typmod: Option<crate::host_type::HostTypmod>,
 }
 
 impl EngineCodec {
@@ -184,6 +189,7 @@ fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
         interval_output: None,
         width_of_typmod: None,
         packing: None,
+        host_typmod: None,
     };
     bind_codec_code(&mut c);
     match row.typmod {
@@ -195,6 +201,16 @@ fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
         "precision" => {
             c.packing = Some(PRECISION_TYPMOD);
             c.decl_typmod = Some(decl_precision_typmod);
+            if row.name != "time_io" {
+                // time_io's offer waits for its stored-range check (§7 step 6c item 6d).
+                c.host_typmod = Some(crate::host_type::HostTypmod {
+                    input: Arc::new(precision_typmod_in),
+                    output: Arc::new(|tm: i32| format!("({tm})")),
+                    apply: crate::host_type::HostTypmodApplyFn::Int(Arc::new(
+                        precision_typmod_apply,
+                    )),
+                });
+            }
         }
         // The interval rule: its qualifier and precision (interval.md §6.1), validated as the
         // precision rule's.
@@ -363,6 +379,28 @@ fn decl_precision_typmod(tm: &crate::ast::TypeMod) -> Result<crate::executor::Ty
     })
 }
 
+/// The precision rule as a host `typmod_in`: the written modifiers as [`decl_precision_typmod`]
+/// reads them, its precision the typmod.
+fn precision_typmod_in(mods: &[i64]) -> Result<i32> {
+    let tm = crate::ast::TypeMod {
+        precision: mods.first().copied(),
+        scale: mods.get(1).copied(),
+        interval_fields: 0,
+        host_typmod: None,
+    };
+    let t = crate::executor::validate_temporal_typmod(&tm)?;
+    Ok(i32::from(
+        t.precision
+            .unwrap_or(crate::timestamp::MAX_TIMESTAMP_PRECISION),
+    ))
+}
+
+/// The precision rule as a host `typmod_apply`: a timestamp's or timestamptz's microseconds rounded
+/// to `tm` fractional digits (timestamp.md §8), in every context.
+fn precision_typmod_apply(v: i64, tm: i32, _explicit: bool) -> Result<i64> {
+    crate::timestamp::adjust_timestamp_for_typmod(v, tm as u8)
+}
+
 /// `time(p)` over a time value: round to the precision (time.md §4).
 fn time_inline_typmod(
     v: crate::value::Value,
@@ -464,7 +502,15 @@ mod tests {
         assert_eq!(
             engine_codecs(),
             [
-                "int16_io", "int32_io", "int64_io", "bool_io", "bytea_io", "uuid_io", "date_io"
+                "int16_io",
+                "int32_io",
+                "int64_io",
+                "bool_io",
+                "bytea_io",
+                "uuid_io",
+                "timestamp_io",
+                "timestamptz_io",
+                "date_io"
             ]
         );
     }

@@ -114,8 +114,7 @@ codec to a host (`host = true`) only when a host may claim its class, its output
 every value of the class, and its type modifier and session input are expressible by a host's own
 fields (§2.5's typmod and typmod input, §5.1's session-reading input; builtin-registration.md §7
 step 6c item 6c): `int16_io`, `int32_io`, `int64_io`, `bool_io`, `date_io`, `bytea_io`, `uuid_io`,
-`timestamp_io` and `timestamptz_io` (*the last two built 2026-12-11, Go; Rust and TypeScript
-following*). A codec with a typmod brings it: the host type takes the codec's `typmod_in`,
+`timestamp_io` and `timestamptz_io` (*the last two built 2026-12-11 in every core*). A codec with a typmod brings it: the host type takes the codec's `typmod_in`,
 `typmod_out` and `typmod_apply` (`precision`: `(p)`, `0 … 6`, rounding), and registering a typmod
 of its own beside a codec that has one, or a typmod or session input beside any codec, is `22023`. A codec with a session input brings that too: a
 type naming `timestamptz_io` reads an offset-less text in the session zone (a STABLE input, §5.1)
@@ -478,7 +477,7 @@ type's class: the other one, or a typmod on a preloaded type, is
 the class's own error (`22000` *must be built from bytes* / *from an integer*). Go and TS also
 reject a typmod missing one of its three functions; Rust's signatures make that impossible. All three must be pure (§10).
 
-*Built 2026-12-11, Go; Rust and TypeScript following* ([builtin-registration.md
+*Built 2026-12-11 in every core* ([builtin-registration.md
 §7](builtin-registration.md) step 6c item 6, sub-step 6c, A-2): a type with a typmod may also
 register a **typmod-aware input**, PostgreSQL's `typinput(text, typioparam, typmod)`, which reads
 text under a declared typmod in place of the input followed by `typmod_apply` (Go `WithTypmodInput`
@@ -491,7 +490,8 @@ literal stored into an `H(3)` column, domain or array element (`INSERT`, `UPDATE
 CONFLICT`, a `DEFAULT` literal), and the record and array text readers under a typmod; without a
 typmod the plain input reads the text. A value that is not text (an `H` value, a parameter bound as
 `H`, a generated column's result) still takes `typmod_apply`. It is pure unless registered in its
-session-reading form (Go `WithSessionTypmodInput` / `WithIntSessionTypmodInput`), which makes the
+session-reading form (Go `WithSessionTypmodInput` / `WithIntSessionTypmodInput`, Rust
+`with_session_typmod_input` / `with_int_session_typmod_input`, TS `typmod.sessionInput`), which makes the
 type's input STABLE (§5.1). The `json_to_record` family's column-definition lists do not take host
 types, so the JSON record readers do not reach it. Corpus: `types/host_typmod_input_jed.test`
 (the layouts extension's `ticks`, §11.1).
@@ -622,11 +622,13 @@ following*; through then a cast to `H` was `42804` and one from `H` `0A000`).
 
 *Decided 2026-12-11* ([builtin-registration.md §7](builtin-registration.md) step 6c item 6):
 **C3** — every missing cast is `42846`, as PostgreSQL, in both directions and for the built-in
-types alike (sub-step 6a, above). **C2** (*built 2026-12-11, Go; Rust and TypeScript following*) —
+types alike (sub-step 6a, above). **C2** (*built 2026-12-11 in every core*) —
 the I/O casts' purity rule relaxes for a type that registers a **session-reading input** (sub-step
-6c; Go `WithSessionInput` / `WithIntSessionInput`, the constructor's input then nil, and the typmod
-forms of §2.5; not on a `bool` class, `22023`): its input takes the kernel context and reads the
-time zone (`TimeZoneOffset`), casing table (`Collation`, the input's being `C`) or transaction clock
+6c; Go `WithSessionInput` / `WithIntSessionInput`, the constructor's input then nil, Rust
+`with_session_input` / `with_int_session_input`, the constructor's input then never called, TS
+`sessionInput` with `input` left out, and the typmod forms of §2.5, TS `typmod.sessionInput`; not
+on a `bool` class, `22023`): its input takes the kernel context and reads the time zone
+(`TimeZoneOffset`), casing table (`Collation`, the input's being `C`) or transaction clock
 (`TransactionTime`; `0A000` where no transaction runs, as an aggregate's `INITCOND`) through it; any
 other read is `38004`, as is a read whose error the input drops. The type's input is then STABLE:
 text → `H` (and an array of `H`) is STABLE, and a literal of `H` whose read consulted the session is

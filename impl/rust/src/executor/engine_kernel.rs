@@ -1487,7 +1487,6 @@ pub(crate) fn engine_kernel_call_node(
     op: bool,
 ) -> (RExpr, ResolvedType) {
     let f = registry.function(id);
-    let k = f.ekernel.expect("a function naming an engine kernel");
     // A host-registered result binds the kernel's value to its entry; a built-in one (a scalarless
     // built-in's included: uuid, bytea) is the kernel's own value, computed at its class carrier.
     let host_result = if f.result.is_host() {
@@ -1495,6 +1494,23 @@ pub(crate) fn engine_kernel_call_node(
     } else {
         None
     };
+    (
+        engine_kernel_node_of(f, id, label, host_result, args, op),
+        sig_resolved(registry, &f.result),
+    )
+}
+
+/// The built-in node running engine kernel function `f` (function `id`, its result's host entry
+/// `host_result`, if any) over `args` ([`engine_kernel_call_node`]'s node).
+pub(crate) fn engine_kernel_node_of(
+    f: &crate::extension::HostFunction,
+    id: usize,
+    label: &str,
+    host_result: Option<HostEntry>,
+    args: Vec<RExpr>,
+    op: bool,
+) -> RExpr {
+    let k = f.ekernel.expect("a function naming an engine kernel");
     let carrier = match &host_result {
         Some(e) => e.carrier(),
         None => f.result.scalar(),
@@ -1507,10 +1523,7 @@ pub(crate) fn engine_kernel_call_node(
         def: f.def.is_some(),
     });
     let binder = kernel_binder(k.name).expect("every catalog kernel has a binder");
-    (
-        bind(binder, k, args, None, Some(carrier), Some(kreg)),
-        sig_resolved(registry, &f.result),
-    )
+    bind(binder, k, args, None, Some(carrier), Some(kreg))
 }
 
 /// Bind a call of generic host function `id` (family slots and a `promoted` or `same_as_input`
@@ -1777,9 +1790,8 @@ mod tests {
     }
 }
 
-/// Run function `f` (id `id`), which names an engine kernel, over evaluated values: a database
-/// aggregate's transition or final function (executor/opdef.rs), called per row outside a call
-/// node. It computes and charges exactly what the kernel's built-in node does over column
+/// Run function `f` (id `id`), which names an engine kernel, over evaluated values: a cast's function
+/// (executor/host_batch.rs), called per value outside a call node. It computes and charges exactly what the kernel's built-in node does over column
 /// references (no argument charges a thing): the node's own weight, then its arm over the values.
 /// `host_result` is the entry of its host result type, if any; `prop` the environment's casing
 /// table, which a casing kernel reads.

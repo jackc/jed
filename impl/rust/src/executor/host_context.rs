@@ -51,6 +51,13 @@ pub struct HostContext<'a> {
     /// The first error a method returned, which fails the call even when the kernel returns a
     /// result.
     failed: Option<EngineError>,
+    /// The text-input context of a host type's session-reading input (builtin-registration.md §7
+    /// step 6c item 6c, C2): the session time zone it reads (`None`: no session — UTC) and where a
+    /// charge with no meter is recorded for the store that drains it. `None` for every other call.
+    input_zone: Option<&'a InputZone<'a>>,
+    /// Whether a session-reading input read the session (its time zone, the input collation or the
+    /// transaction clock): its caller then records the consult on its input zone.
+    input_read: bool,
 }
 
 /// The meter a context charges: the statement's (a one-row call), a shared view a speculative call
@@ -69,6 +76,8 @@ enum Who<'a> {
     /// A host aggregate's name and declared volatility (a database aggregate's: the most volatile of
     /// its functions').
     Agg(&'a str, Volatility),
+    /// The name of a host type whose session-reading input is called (host-types.md §5.1): STABLE.
+    Input(&'a str),
 }
 
 /// The session and statement a host aggregate's context reads its session inputs from: bound where
@@ -121,6 +130,8 @@ impl<'a> HostContext<'a> {
             speculative: false,
             abandoned: false,
             failed: None,
+            input_zone: None,
+            input_read: false,
         }
     }
 
@@ -166,6 +177,8 @@ impl<'a> HostContext<'a> {
             speculative: true,
             abandoned: false,
             failed: None,
+            input_zone: None,
+            input_read: false,
         }
     }
 
@@ -199,7 +212,49 @@ impl<'a> HostContext<'a> {
             speculative: false,
             abandoned: false,
             failed: None,
+            input_zone: None,
+            input_read: false,
         }
+    }
+
+    /// The context of one call of host type `type_name`'s session-reading input (host-types.md §5.1)
+    /// in text-input context `iz` (`None`: no session — the input reads UTC and the `C` collation,
+    /// and the transaction clock is not available), charging `meter` when given and otherwise
+    /// recording its charges on `iz`.
+    pub(crate) fn for_input(
+        type_name: &'a str,
+        iz: Option<&'a InputZone<'a>>,
+        meter: Option<&'a mut Meter>,
+    ) -> Self {
+        static C_COLLATION: std::sync::LazyLock<HostInputColl> =
+            std::sync::LazyLock::new(|| HostInputColl::Named("C".to_string()));
+        HostContext {
+            meter: match meter {
+                Some(m) => CtxMeter::Owned(m),
+                None => CtxMeter::None,
+            },
+            exec: iz.and_then(InputZone::exec),
+            rng: None,
+            who: Who::Input(type_name),
+            coll: Some(&C_COLLATION),
+            lanes: &[],
+            call: HostCallView {
+                types: None,
+                variadic: false,
+                prepared: None,
+            },
+            consts: None,
+            speculative: false,
+            abandoned: false,
+            failed: None,
+            input_zone: iz,
+            input_read: false,
+        }
+    }
+
+    /// Whether a session-reading input's call read the session ([`HostContext::for_input`]).
+    pub(crate) fn input_read(&self) -> bool {
+        self.input_read
     }
 
     /// This context for one lane-kernel call over `lanes`, whose NULL masks the kernel reads with
@@ -222,6 +277,8 @@ impl<'a> HostContext<'a> {
             speculative: self.speculative,
             abandoned: false,
             failed: None,
+            input_zone: self.input_zone,
+            input_read: false,
         }
     }
 
@@ -292,6 +349,8 @@ impl<'a> HostContext<'a> {
         match self.who {
             Who::Func(f) => reads(f.volatility),
             Who::Agg(_, v) if self.exec.is_some() => reads(v),
+            // A type's session-reading input is STABLE (host-types.md §5.1).
+            Who::Input(_) => READS_STABLE,
             _ => READS_NONE,
         }
     }
@@ -301,6 +360,7 @@ impl<'a> HostContext<'a> {
         match self.who {
             Who::Func(f) => format!("host function {}", f.name),
             Who::Agg(name, _) => format!("host aggregate {name}"),
+            Who::Input(name) => format!("the input of host type {name}"),
             Who::None => "host kernel".to_string(),
         }
     }
@@ -353,10 +413,18 @@ impl<'a> HostContext<'a> {
         if self.speculative {
             return Err(self.abandon());
         }
-        if let CtxMeter::Owned(m) = &mut self.meter {
-            m.charge(units);
-            if let Err(e) = m.guard() {
-                return Err(self.fail(e));
+        match &mut self.meter {
+            CtxMeter::Owned(m) => {
+                m.charge(units);
+                if let Err(e) = m.guard() {
+                    return Err(self.fail(e));
+                }
+            }
+            // A session-reading input's charge in a store, drained into the store's meter.
+            _ => {
+                if let Some(iz) = self.input_zone {
+                    iz.note_host_charge(units);
+                }
             }
         }
         Ok(())
@@ -422,11 +490,20 @@ impl<'a> HostContext<'a> {
     /// The session time zone's offset from UTC, in seconds east, at the instant `micros`
     /// (microseconds since 1970-01-01 00:00:00 UTC, a `timestamptz`'s value), as jed reads it to
     /// render a `timestamptz`. It charges one `timezone` unit, as a built-in's session-zone lookup
-    /// does. Only a STABLE or VOLATILE function may read it: from any other registration it fails
-    /// with SQLSTATE `38004`.
+    /// does. Only a STABLE or VOLATILE function, or a type's session-reading input, may read it:
+    /// from any other registration it fails with SQLSTATE `38004`.
     pub fn time_zone_offset(&mut self, micros: i64) -> Result<i32> {
         self.needs(READS_STABLE, "the session time zone")?;
         self.charge(COSTS.timezone)?;
+        if let Who::Input(_) = self.who {
+            // A type's input reads the zone of the session it reads in (UTC with none).
+            self.input_read = true;
+            let secs = micros.div_euclid(1_000_000);
+            return Ok(match self.input_zone {
+                Some(iz) => crate::timezone::offset_at_ref(iz.zone(), secs).utoff,
+                None => 0,
+            });
+        }
         Ok(match self.exec {
             Some(exec) => {
                 crate::timezone::offset_at_ref(
@@ -440,12 +517,14 @@ impl<'a> HostContext<'a> {
     }
 
     /// The name of the call's input collation: the collation its collatable (text) arguments
-    /// derive, `"C"` when they derive none, and `""` when no argument is collatable. Arguments of
-    /// two different implicit collations fail with SQLSTATE `42P22`, as a comparison of them does.
-    /// Only a STABLE or VOLATILE function may read it: from any other registration it fails with
-    /// SQLSTATE `38004`.
+    /// derive, `"C"` when they derive none, and `""` when no argument is collatable; a type's
+    /// session-reading input reads `"C"`. Arguments of two different implicit collations fail with
+    /// SQLSTATE `42P22`, as a comparison of them does. Only a STABLE or VOLATILE function, or a
+    /// type's session-reading input, may read it: from any other registration it fails with SQLSTATE
+    /// `38004`.
     pub fn collation(&mut self) -> Result<String> {
         self.needs(READS_STABLE, "the input collation")?;
+        self.input_read = true;
         match self.coll {
             None => Ok(String::new()),
             Some(HostInputColl::Named(name)) => Ok(name.clone()),
@@ -462,11 +541,28 @@ impl<'a> HostContext<'a> {
 
     /// The transaction clock, in microseconds since 1970-01-01 00:00:00 UTC: the instant `now()`
     /// returns, read from the environment's clock source once per transaction. Only a STABLE or
-    /// VOLATILE function may read it: from any other registration it fails with SQLSTATE `38004`.
+    /// VOLATILE function, or a type's session-reading input, may read it: from any other
+    /// registration it fails with SQLSTATE `38004`. A session-reading input read where no
+    /// transaction runs (an aggregate's `INITCOND`) fails with SQLSTATE `0A000`.
     pub fn transaction_time(&mut self) -> Result<i64> {
         self.needs(READS_STABLE, "the transaction clock")?;
         if self.consts.is_some() {
             return Err(self.not_in_prepare("read the transaction clock"));
+        }
+        if let Who::Input(_) = self.who {
+            self.input_read = true;
+            if self.exec.is_none() {
+                // A read with no session in scope (an aggregate's INITCOND, read once for every
+                // session).
+                let e = EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    format!(
+                        "{} reads the transaction clock, which is not available here",
+                        self.who()
+                    ),
+                );
+                return Err(self.fail(e));
+            }
         }
         let Some(exec) = self.exec else {
             return Ok(0);

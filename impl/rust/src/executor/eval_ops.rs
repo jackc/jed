@@ -2063,6 +2063,20 @@ pub(crate) fn resolve_container_default(
     resolve_container_assign_with(scope, col_ty, col_name, e, agg, params, AssignKind::Default)
 }
 
+/// The host type with a typmod input (host-types.md §2.5) and the typmod of a column type declared
+/// with one — the type itself or an array's element; `None` for any other type.
+fn typmod_input_use(col_ty: &Type) -> Option<(HostEntry, i32)> {
+    let ty = match col_ty {
+        Type::Array(elem) => elem.as_ref(),
+        t => t,
+    };
+    let Type::Host(h) = ty else {
+        return None;
+    };
+    let e = h.entry.as_ref().filter(|e| e.has_typmod_input())?;
+    Some((e.clone(), h.typmod?))
+}
+
 fn resolve_container_assign_with(
     scope: &Scope,
     col_ty: &Type,
@@ -2077,6 +2091,20 @@ fn resolve_container_assign_with(
     // rule the cast and INSERT VALUES paths use).
     if let Expr::Literal(Literal::Text(s), pos) = e {
         let iz = scope.catalog.input_zone();
+        if let Some((h, tm)) = typmod_input_use(col_ty) {
+            // A host column or array column whose type has a typmod input, declared with a typmod:
+            // the store reads the literal under the typmod (coerce_for_store), in place of the
+            // input and typmod_apply (host-types.md §2.5). Read here too, so a malformed literal
+            // fails at resolve as any literal does.
+            let read = if matches!(col_ty, Type::Array(_)) {
+                let elem = ColType::Host(HostUse::of(h.clone()));
+                coerce_string_to_array_under(s, &elem, Some(tm), &iz)
+            } else {
+                crate::host_type::read_typmod_input(&h, s, tm, Some(&iz), None)
+            };
+            read.map_err(|e| e.with_position(pos.0))?;
+            return Ok(RExpr::ConstText(s.clone()));
+        }
         match col_ty {
             Type::Range(elem) => {
                 let desc = crate::range::RangeElem::of_type(elem)

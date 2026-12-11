@@ -49,8 +49,9 @@ pub(crate) fn datum_to_json(
         Value::Text(s) | Value::Bpchar(s) => json::write_json_string(s, out),
         // An enum is a JSON string of its label (spec/design/enum.md §2).
         Value::Enum(e) => json::write_json_string(&e.label, out),
-        // A host value is a JSON string of its output (host-types.md §3).
-        Value::Host(h) => json::write_json_string(&h.output(), out),
+        // A host value is a JSON string of its output (host-types.md §3), a type naming
+        // timestamptz_io's in the session zone.
+        Value::Host(_) => json::write_json_string(&v.render_in(zone)?, out),
         // json embeds its text verbatim; jsonb its canonical (spaced) output.
         Value::Json(s) => out.push_str(s),
         Value::Jsonb(n) => out.push_str(&json::jsonb_out(n)),

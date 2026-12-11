@@ -407,6 +407,14 @@ pub(crate) struct InputZone<'a> {
     /// ([`InputZone::take_host_applies`]); an unmetered one (a DDL default's plan-time check)
     /// drops them.
     host_applies: std::cell::Cell<u32>,
+    /// The cost units a host type's session-reading input charged through this context
+    /// (host-types.md §5.1: a time-zone read's `timezone` unit), drained into a metered store's
+    /// meter with its `typmod_apply` calls; dropped where the read is not metered (a literal read at
+    /// resolve).
+    host_charges: std::cell::Cell<i64>,
+    /// The handle whose session a host type's session-reading input reads the transaction clock of
+    /// ([`crate::HostContext::transaction_time`]); `None` where no session is in scope.
+    exec: Option<&'a crate::executor::Engine>,
 }
 
 impl<'a> InputZone<'a> {
@@ -425,7 +433,32 @@ impl<'a> InputZone<'a> {
             casing,
             consulted: std::cell::Cell::new(false),
             host_applies: std::cell::Cell::new(0),
+            host_charges: std::cell::Cell::new(0),
+            exec: None,
         }
+    }
+
+    /// This context reading the session of `exec` (its transaction clock).
+    pub(crate) fn with_exec(self, exec: &'a crate::executor::Engine) -> Self {
+        Self {
+            exec: Some(exec),
+            ..self
+        }
+    }
+
+    /// The handle whose session this context reads, if any.
+    pub(crate) fn exec(&self) -> Option<&'a crate::executor::Engine> {
+        self.exec
+    }
+
+    /// Record `units` a host type's session-reading input charged (host-types.md §5.1).
+    pub(crate) fn note_host_charge(&self, units: i64) {
+        self.host_charges.set(self.host_charges.get() + units);
+    }
+
+    /// The units recorded by [`InputZone::note_host_charge`] since the last take, reset to none.
+    pub(crate) fn take_host_charges(&self) -> i64 {
+        self.host_charges.replace(0)
     }
 
     /// Record one host `typmod_apply` call a store made (host-types.md §2.5).

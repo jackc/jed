@@ -560,8 +560,14 @@ impl RExpr {
                     (Value::Host(h), None) => Ok(Value::Text(h.output())),
                     // A bpchar source is read as its PADDED string, PostgreSQL's I/O cast
                     // (bpchar.md §6), as by every built-in input cast.
+                    // A STABLE input reads the session (host-types.md §5.1), charging the meter.
                     (Value::Text(s) | Value::Bpchar(s), Some(ColType::Host(e))) => {
-                        crate::host_type::parse_host_in(&e.entry, &s, Some(&env.exec.input_zone()))
+                        crate::host_type::parse_host_metered(
+                            &e.entry,
+                            &s,
+                            Some(&env.exec.input_zone()),
+                            Some(m),
+                        )
                     }
                     _ => unreachable!(
                         "a CompositeCast operand is text or composite (resolver-gated)"
@@ -597,7 +603,11 @@ impl RExpr {
                 ..
             } => outline(|| {
                 let v = inner.eval(row, env, m)?;
-                eval_host_typmod(entry, *typmod, *explicit, v, m)
+                if matches!(v, Value::Text(_) | Value::Bpchar(_)) && entry.typmod_reads_session() {
+                    let iz = env.exec.input_zone();
+                    return eval_host_typmod(entry, *typmod, *explicit, v, Some(&iz), m);
+                }
+                eval_host_typmod(entry, *typmod, *explicit, v, None, m)
             }),
             RExpr::DomainCoerce {
                 inner,
@@ -4325,10 +4335,18 @@ fn eval_host_array_cast(
                     Value::Text(s) | Value::Bpchar(s) => s.as_str(),
                     _ => "",
                 };
-                crate::host_type::parse_host_in(&e.entry, text, Some(&env.exec.input_zone()))?
+                // A STABLE input reads the session (host-types.md §5.1), charging the meter.
+                crate::host_type::parse_host_metered(
+                    &e.entry,
+                    text,
+                    Some(&env.exec.input_zone()),
+                    Some(m),
+                )?
             }
             HostElemCast::Output => {
                 let text = match &el {
+                    // A type naming timestamptz_io renders in the session zone.
+                    Value::Host(h) if h.ty.zone_output => scalar_to_text(el.clone(), env, m)?,
                     Value::Host(h) => h.output(),
                     Value::Uuid(u) => crate::value::render_uuid(u),
                     _ => {

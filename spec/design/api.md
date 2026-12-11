@@ -1857,8 +1857,16 @@ Any type but a `bool` one may register a **session-reading input** ([host-types.
 `TransactionTime`): Go `.WithSessionInput(f)` / `.WithIntSessionInput(f)` (`HostSessionInput
 func(ctx *HostContext, text string) ([]byte, error)`, `HostIntSessionInput`; the input passed to the
 constructor may then be nil) and, for a typmod input that reads the session,
-`.WithSessionTypmodInput(f)` / `.WithIntSessionTypmodInput(f)`; Rust `.with_session_input`, TS
-`input` with `inputVolatility: "stable"` (Go built 2026-12-11; Rust and TypeScript following).
+`.WithSessionTypmodInput(f)` / `.WithIntSessionTypmodInput(f)`; Rust `.with_session_input(f)` /
+`.with_int_session_input(f)` (`HostSessionInput` = `Fn(&mut HostContext, &str) -> Result<Vec<u8>>`,
+`HostIntSessionInput`; the constructor's input is then never called) and
+`.with_session_typmod_input(f)` / `.with_int_session_typmod_input(f)` (`HostSessionTypmodInput`,
+`HostIntSessionTypmodInput`), the pure typmod input's types being `HostTypmodInput` /
+`HostIntTypmodInput`; TS
+`sessionInput: (ctx, text) => …` (`HostSessionInput`, `HostIntSessionInput`; `input` may then be
+left out) and `typmod.sessionInput: (ctx, text, typmod) => …` (`HostSessionTypmodInput`,
+`HostIntSessionTypmodInput`), the pure typmod input being `typmod.input` (`HostTypmodInput`,
+`HostIntTypmodInput`) (built in every core 2026-12-11).
 
 ### Scalar allocation setting
 

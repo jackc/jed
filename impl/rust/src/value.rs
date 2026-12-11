@@ -924,6 +924,11 @@ impl Value {
     fn render_zoned(&self, zone: Option<&crate::timezone::ZoneRef>) -> EngineResult<String> {
         match (self, zone) {
             (Value::Timestamptz(m), Some(z)) => timestamp::render_timestamptz_in(*m, z),
+            // A host type naming timestamptz_io renders in the zone as timestamptz does
+            // (builtin-registration.md §7 step 6c item 6c).
+            (Value::Host(h), Some(z)) if h.ty.zone_output => {
+                timestamp::render_timestamptz_in(h.as_int().unwrap_or_default(), z)
+            }
             (Value::Composite(fields), _) => record_out_zoned(fields, zone),
             (Value::Array(a), _) => array_out_zoned(a, zone),
             (Value::Range(r), _) => crate::range::range_out_zoned(r, zone),
@@ -954,6 +959,10 @@ impl Value {
         match self {
             Value::Timestamptz(m) => {
                 u64::from(*m != timestamp::NEG_INFINITY && *m != timestamp::POS_INFINITY)
+            }
+            Value::Host(h) if h.ty.zone_output => {
+                let m = h.as_int().unwrap_or_default();
+                u64::from(m != timestamp::NEG_INFINITY && m != timestamp::POS_INFINITY)
             }
             Value::Composite(fields) => fields.iter().map(Value::zone_render_count).sum(),
             Value::Array(a) => a.elements.iter().map(Value::zone_render_count).sum(),

@@ -7728,6 +7728,22 @@ fn resolve_node(
                     Some(h) => host_typmod_in(h, type_mod)?,
                     None => None,
                 };
+                if let (Some(h), Some(tm), Expr::Literal(Literal::Text(text), pos)) =
+                    (&host_elem, host_elem_typmod, inner.as_ref())
+                    && h.has_typmod_input()
+                {
+                    // A type with a typmod input reads each element under the typmod, in place of
+                    // its input and typmod_apply (host-types.md §2.5).
+                    let iz = scope.catalog.input_zone();
+                    let elem = ColType::Host(HostUse::of(h.clone()));
+                    let val = coerce_string_to_array_under(text, &elem, Some(tm), &iz)
+                        .map_err(|e| e.with_position(pos.0))?;
+                    params.note_input_zone(&iz);
+                    return Ok((
+                        value_to_rexpr(&val),
+                        ResolvedType::Array(Box::new(ResolvedType::Host(h.clone()))),
+                    ));
+                }
                 let type_mod: &Option<TypeMod> = if host_elem.is_some() { &None } else { type_mod };
                 let r = (|| -> Result<(RExpr, ResolvedType)> {
                     // A host type on either side (host-types.md §5).
@@ -9618,8 +9634,8 @@ pub(crate) fn cast_to_text(
         // uuid's is uuid_out, §2.2): immutable, and trap-free with equal results for equal values
         // (layout-classes.md §13.1, [`cast_trap_class`]). timestamptz → text reads the session
         // zone, so it is STABLE (42P17 in an index expression), as PG's timestamptz_out is.
-        ResolvedType::Host(ref h) => {
-            params.nonimmutable |= h.is_timestamptz();
+        ResolvedType::Host(_) => {
+            params.nonimmutable |= ity.renders_in_zone();
             Ok(cast(rinner))
         }
         // array → text (spec/design/array.md §7): `array_out` renders `{…}` per row. Explicit

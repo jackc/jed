@@ -574,10 +574,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     cast is `42846` as PostgreSQL (retires `castRefusal` and the strict-matrix `42804`; **done in
     every core** 2026-12-11); **6b** the family binding dissolves for non-role types (A-1; **done
     in every core** 2026-12-11); **6c** a host input with a typmod (A-2) and
-    a session-reading `stable` input (C2), offering `timestamp_io` and `timestamptz_io` (**Go
-    done** 2026-12-11, Rust and TS remain: they skip the `host.typmod_input` /
-    `host.session_input` files until they register the layouts types `ticks`, `zstamp`, `isots`
-    and `isotstz`, and kernels.toml's `host_cores` gate goes with the port); **6d**
+    a session-reading `stable` input (C2), offering `timestamp_io` and `timestamptz_io` (**done
+    in every core** 2026-12-11); **6d**
     host types of the `float32`, `float64`, `decimal`, `interval` and `jsonb` classes (C1) and a
     stored-range check offering `time_io` (A-3), a format change. _(size: L)_
   - [ ] _follow-on:_ a constant `DEFAULT` on a `time(p)` (and any typmod'd) column keeps its

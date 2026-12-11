@@ -5362,11 +5362,16 @@ impl Engine {
             return Ok(None);
         }
         let rule = entry.class_rule.is_some();
+        // A built-in's own typmod (time(p)) applies as its scalar's did; a host use's is its
+        // reference's, but a type with a typmod input reads the literal under it (host-types.md
+        // §2.5).
+        let host = h.typmod.filter(|_| entry.has_typmod_input());
         let v = coerce_for_store(
             literal_to_value(lit),
             &ColType::Host(HostUse::of(entry)),
             Typmod {
                 temporal,
+                host,
                 ..Typmod::NONE
             },
             false,

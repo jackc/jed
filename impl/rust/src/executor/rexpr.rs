@@ -213,6 +213,13 @@ impl ResolvedType {
         ResolvedType::Host(crate::host_type::timestamptz_entry().clone())
     }
 
+    /// Whether this type's text render reads the session zone: `timestamptz`, or a host type naming
+    /// `timestamptz_io` (builtin-registration.md §7 step 6c item 6c), whose cast to text is then
+    /// STABLE.
+    pub(crate) fn renders_in_zone(&self) -> bool {
+        matches!(self, ResolvedType::Host(h) if h.is_timestamptz() || h.zone_output)
+    }
+
     /// Whether this is the `timestamptz` type ([`ResolvedType::timestamptz`]).
     pub(crate) fn is_timestamptz(&self) -> bool {
         matches!(self, ResolvedType::Host(h) if h.is_timestamptz())
@@ -229,7 +236,7 @@ impl ResolvedType {
     /// (timezones.md §9.5).
     pub(crate) fn contains_timestamptz(&self) -> bool {
         match self {
-            ResolvedType::Host(h) => h.is_timestamptz(),
+            ResolvedType::Host(_) => self.renders_in_zone(),
             ResolvedType::Array(e) | ResolvedType::Range(e) => e.contains_timestamptz(),
             ResolvedType::Composite(c) => c.fields.iter().any(|(_, t)| t.contains_timestamptz()),
             _ => false,

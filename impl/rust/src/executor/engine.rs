@@ -10,7 +10,7 @@ impl Engine {
     /// `timestamptz` string — literal, assignment, bound parameter, container text — reads it. It
     /// carries the environment's casing table for jsonpath text input.
     pub(crate) fn input_zone(&self) -> InputZone<'_> {
-        InputZone::with_casing(&self.session.time_zone, self.session.env.property())
+        InputZone::with_casing(&self.session.time_zone, self.session.env.property()).with_exec(self)
     }
 
     /// A fresh in-memory handle over a fresh empty environment (spec/design/environment.md §7).

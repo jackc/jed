@@ -1400,6 +1400,13 @@ pub(crate) fn resolve_host_cast(
         // A target written with a typmod (host-types.md §2.5): the cast, then typmod_apply under
         // the explicit rule — unless the operand already has that typmod.
         let htm = host_typmod_in(h, type_mod)?;
+        if let (Some(tm), true) = (htm, h.has_typmod_input()) {
+            // A type with a typmod input reads text under the typmod in place of the I/O cast and
+            // typmod_apply (host-types.md §2.5, builtin-registration.md §7 step 6c item 6c).
+            if let Some(r) = resolve_typmod_input_cast(scope, h, tm, inner, agg, params)? {
+                return Ok(Some(r));
+            }
+        }
         let (node, t) = resolve_cast_to_host(scope, registry, h, inner, agg, params)?;
         return Ok(Some((
             host_typmod_node(node, h, htm, derive_typmod(scope, inner), false),
@@ -1447,6 +1454,40 @@ pub(crate) fn resolve_host_cast(
     }
     rewind_probe(agg, params, &m);
     Ok(None)
+}
+
+/// Resolve a cast of text to host type `h` written with typmod `tm`, `h` having a typmod input
+/// (host-types.md §2.5): a string literal is read under the typmod at resolve — a constant, in the
+/// session when the input reads one, its consult noted — and runtime text (text or bpchar) is one
+/// [`RExpr::HostTypmod`] node reading it under the typmod at evaluation, STABLE when the input reads
+/// the session. `None` for any other operand, which takes the I/O cast and `typmod_apply`.
+fn resolve_typmod_input_cast(
+    scope: &Scope,
+    h: &HostEntry,
+    tm: i32,
+    inner: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Option<(RExpr, ResolvedType)>> {
+    let target = ResolvedType::Host(h.clone());
+    if let Expr::Literal(Literal::Text(text), pos) = inner {
+        let iz = h.typmod_reads_session().then(|| scope.catalog.input_zone());
+        let v = crate::host_type::read_typmod_input(h, text, tm, iz.as_ref(), None)
+            .map_err(|err| err.with_position(pos.0))?;
+        note_session_zone(Some(params), iz.as_ref());
+        return Ok(Some((RExpr::ConstHost(v), target)));
+    }
+    if matches!(inner, Expr::Literal(..) | Expr::Param(..)) || is_adaptable_operand(inner) {
+        return Ok(None);
+    }
+    let m = mark_probe(agg, params);
+    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+    if !matches!(ity, ResolvedType::Text | ResolvedType::Bpchar) {
+        rewind_probe(agg, params, &m);
+        return Ok(None);
+    }
+    params.nonimmutable |= h.typmod_reads_session();
+    Ok(Some((host_typmod_input_node(rinner, h, tm), target)))
 }
 
 /// Coerce a registered cast's result `node` to a built-in target's type modifier, as the built-in
@@ -1949,6 +1990,8 @@ fn resolve_cast_to_host(
         return Ok((host_cast_node(registry, hc, rinner), target));
     }
     if matches!(ity, ResolvedType::Text | ResolvedType::Bpchar) {
+        // The I/O cast runs the input, STABLE when it reads the session (host-types.md §5.1).
+        params.nonimmutable |= h.stable_input();
         return Ok((
             RExpr::CompositeCast {
                 inner: Box::new(rinner),
@@ -2374,11 +2417,15 @@ pub(crate) fn resolve_host_array_cast(
     match (from, elem_col) {
         // text / bpchar → host: the type's input per element (a bpchar element read padded, as by
         // every built-in input cast — bpchar.md §6).
-        (ResolvedType::Text | ResolvedType::Bpchar, ColType::Host(_)) => {
+        (ResolvedType::Text | ResolvedType::Bpchar, ColType::Host(h)) => {
+            // A STABLE input reads the session (host-types.md §5.1).
+            params.nonimmutable |= h.entry.stable_input();
             Ok(node(Some(HostElemCast::Input)))
         }
-        // host → text / bpchar: the type's output per element, as the scalar element cast renders.
+        // host → text / bpchar: the type's output per element, as the scalar element cast renders —
+        // in the session zone for a type naming timestamptz_io, STABLE then.
         (ResolvedType::Host(_), ColType::Scalar(s)) if s.is_text_like() => {
+            params.nonimmutable |= from.renders_in_zone();
             Ok(node(Some(HostElemCast::Output)))
         }
         // bytea ⇄ uuid, jed's intrinsic casts bound to the preloaded type (host-types.md §2.2): the

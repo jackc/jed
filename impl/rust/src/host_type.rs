@@ -211,6 +211,73 @@ pub type HostTypmodApply = Arc<dyn Fn(&[u8], i32, bool) -> Result<Vec<u8>> + Sen
 /// [`HostTypmodApply`] for an integer-class host type: it takes and returns the value.
 pub type HostIntTypmodApply = Arc<dyn Fn(i64, i32, bool) -> Result<i64> + Send + Sync>;
 
+/// A bytes-class host type's typmod-aware input (spec/design/host-types.md §2.5), PostgreSQL's
+/// `typinput(text, typioparam, typmod)`: text and a declared typmod → the canonical body. It replaces
+/// the input followed by `typmod_apply` wherever text is read into a use declared with a typmod. Must
+/// be a pure function of its arguments; its errors are raised as the input's are.
+pub type HostTypmodInput = Arc<dyn Fn(&str, i32) -> Result<Vec<u8>> + Send + Sync>;
+
+/// [`HostTypmodInput`] for an integer-class host type: it returns the value.
+pub type HostIntTypmodInput = Arc<dyn Fn(&str, i32) -> Result<i64> + Send + Sync>;
+
+/// A bytes-class host type's session-reading input (spec/design/host-types.md §5.1): it reads text
+/// as [`HostTypeInput`] does, and may read the session time zone, the input collation and the
+/// transaction clock through the context ([`HostContext::time_zone_offset`],
+/// [`HostContext::collation`], [`HostContext::transaction_time`]), which makes the type's input
+/// STABLE, as `timestamptz`'s is. It must be a pure function of its arguments and what it reads
+/// through the context; the random source is not readable (SQLSTATE `38004`).
+///
+/// [`HostContext::time_zone_offset`]: crate::HostContext::time_zone_offset
+/// [`HostContext::collation`]: crate::HostContext::collation
+/// [`HostContext::transaction_time`]: crate::HostContext::transaction_time
+pub type HostSessionInput =
+    Arc<dyn Fn(&mut crate::HostContext<'_>, &str) -> Result<Vec<u8>> + Send + Sync>;
+
+/// [`HostSessionInput`] for an integer-class host type: it returns the value.
+pub type HostIntSessionInput =
+    Arc<dyn Fn(&mut crate::HostContext<'_>, &str) -> Result<i64> + Send + Sync>;
+
+/// A bytes-class host type's typmod-aware input that reads the session: a [`HostTypmodInput`] taking
+/// the context of a [`HostSessionInput`].
+pub type HostSessionTypmodInput =
+    Arc<dyn Fn(&mut crate::HostContext<'_>, &str, i32) -> Result<Vec<u8>> + Send + Sync>;
+
+/// [`HostSessionTypmodInput`] for an integer-class host type.
+pub type HostIntSessionTypmodInput =
+    Arc<dyn Fn(&mut crate::HostContext<'_>, &str, i32) -> Result<i64> + Send + Sync>;
+
+/// A registered typmod-aware input (host-types.md §2.5, builtin-registration.md §7 step 6c item 6c,
+/// A-2) in its lane's form, pure or reading the session.
+#[derive(Clone)]
+pub(crate) enum HostTypmodRead {
+    Bytes(HostTypmodInput),
+    Int(HostIntTypmodInput),
+    SessionBytes(HostSessionTypmodInput),
+    SessionInt(HostIntSessionTypmodInput),
+}
+
+impl HostTypmodRead {
+    /// Whether the input reads the session (its registration's STABLE form).
+    pub(crate) fn reads_session(&self) -> bool {
+        matches!(
+            self,
+            HostTypmodRead::SessionBytes(_) | HostTypmodRead::SessionInt(_)
+        )
+    }
+
+    /// Whether the input is in the integer lane's form.
+    fn integer(&self) -> bool {
+        matches!(self, HostTypmodRead::Int(_) | HostTypmodRead::SessionInt(_))
+    }
+}
+
+/// A registered session-reading input (host-types.md §5.1, C2) in its lane's form.
+#[derive(Clone)]
+pub(crate) enum HostSessionRead {
+    Bytes(HostSessionInput),
+    Int(HostIntSessionInput),
+}
+
 /// A registered type modifier's three functions (host-types.md §2.5).
 #[derive(Clone)]
 pub(crate) struct HostTypmod {
@@ -332,6 +399,13 @@ pub struct HostType {
     /// The class rule ([`HostType::with_class_rule`], layout-classes.md §13.7 7i): the class a use
     /// with a typmod takes; `None` when every use takes the registered class.
     pub(crate) class_rule: Option<HostClassRule>,
+    /// The typmod-aware input ([`HostType::with_typmod_input`] and its forms, host-types.md §2.5);
+    /// `None` when the type has none.
+    pub(crate) typmod_read: Option<HostTypmodRead>,
+    /// The session-reading input ([`HostType::with_session_input`] /
+    /// [`HostType::with_int_session_input`], host-types.md §5.1), which replaces the input the type
+    /// was built with wherever text is read; `None` when the type's input reads no session.
+    pub(crate) session_read: Option<HostSessionRead>,
     /// The named type codec (spec/functions/kernels.toml `[[codec]]`) the type's input and output
     /// come from — [`HostType::new_codec`]'s, or a built-in type's (builtin-registration.md §3.6
     /// item 1); `None` for a type with its own callbacks.
@@ -374,6 +448,8 @@ impl HostType {
             preferred: false,
             typmod: None,
             class_rule: None,
+            typmod_read: None,
+            session_read: None,
             codec: None,
             builtin: None,
             interned: None,
@@ -429,6 +505,8 @@ impl HostType {
             preferred: false,
             typmod: None,
             class_rule: None,
+            typmod_read: None,
+            session_read: None,
             codec: None,
             builtin: None,
             interned: None,
@@ -464,6 +542,8 @@ impl HostType {
             preferred: false,
             typmod: None,
             class_rule: None,
+            typmod_read: None,
+            session_read: None,
             codec: None,
             builtin: None,
             interned: None,
@@ -505,6 +585,8 @@ impl HostType {
             preferred: false,
             typmod: None,
             class_rule: None,
+            typmod_read: None,
+            session_read: None,
             codec: Some(codec),
             builtin: None,
             interned: None,
@@ -599,6 +681,80 @@ impl HostType {
         rule: impl Fn(i32) -> HostClass + Send + Sync + 'static,
     ) -> Self {
         self.class_rule = Some(Arc::new(rule));
+        self
+    }
+
+    /// Give a bytes-class type with a type modifier a typmod-aware input (spec/design/host-types.md
+    /// §2.5), PostgreSQL's `typinput(text, typmod)`: a typed or cast literal `h(3) '…'`, a cast of
+    /// text to `h(3)`, a store of text into an `h(3)` use and a record or array text read under a
+    /// declared typmod read the text with it, in place of the input followed by `typmod_apply`. A
+    /// value that is not text still takes `typmod_apply`. Registration rejects it on a type with no
+    /// type modifier or of an integer class (SQLSTATE `22023`; use
+    /// [`HostType::with_int_typmod_input`]).
+    pub fn with_typmod_input(
+        mut self,
+        input: impl Fn(&str, i32) -> Result<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
+        self.typmod_read = Some(HostTypmodRead::Bytes(Arc::new(input)));
+        self
+    }
+
+    /// [`HostType::with_typmod_input`] for an integer-class type, whose input returns the value.
+    /// Registration rejects it on a bytes class (SQLSTATE `22023`).
+    pub fn with_int_typmod_input(
+        mut self,
+        input: impl Fn(&str, i32) -> Result<i64> + Send + Sync + 'static,
+    ) -> Self {
+        self.typmod_read = Some(HostTypmodRead::Int(Arc::new(input)));
+        self
+    }
+
+    /// [`HostType::with_typmod_input`] with an input that reads the session through its context, as
+    /// [`HostType::with_session_input`]'s does; it makes the type's input STABLE.
+    pub fn with_session_typmod_input(
+        mut self,
+        input: impl Fn(&mut crate::HostContext<'_>, &str, i32) -> Result<Vec<u8>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.typmod_read = Some(HostTypmodRead::SessionBytes(Arc::new(input)));
+        self
+    }
+
+    /// [`HostType::with_session_typmod_input`] for an integer-class type.
+    pub fn with_int_session_typmod_input(
+        mut self,
+        input: impl Fn(&mut crate::HostContext<'_>, &str, i32) -> Result<i64> + Send + Sync + 'static,
+    ) -> Self {
+        self.typmod_read = Some(HostTypmodRead::SessionInt(Arc::new(input)));
+        self
+    }
+
+    /// Give a bytes-class type a session-reading input (spec/design/host-types.md §5.1,
+    /// builtin-registration.md §4 C2) in place of the input it was built with, which is then never
+    /// called: every cast, literal, store and bound parameter reads text with it, passing the
+    /// session context. Its input is STABLE, as `timestamptz`'s is: a literal whose read consulted
+    /// the session (a context read of the time zone, the input collation or the transaction clock)
+    /// is not folded into a cached plan and is not admitted in an index expression or predicate or a
+    /// generated column (SQLSTATE `42P17`), and a cast of text to the type is STABLE; a literal that
+    /// read nothing stays immutable. The output stays pure. Registration rejects it on an integer or
+    /// bool class (SQLSTATE `22023`; use [`HostType::with_int_session_input`]).
+    pub fn with_session_input(
+        mut self,
+        input: impl Fn(&mut crate::HostContext<'_>, &str) -> Result<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
+        self.session_read = Some(HostSessionRead::Bytes(Arc::new(input)));
+        self
+    }
+
+    /// [`HostType::with_session_input`] for an integer-class type, in place of its integer input.
+    /// Registration rejects it on a bytes or bool class (SQLSTATE `22023`).
+    pub fn with_int_session_input(
+        mut self,
+        input: impl Fn(&mut crate::HostContext<'_>, &str) -> Result<i64> + Send + Sync + 'static,
+    ) -> Self {
+        self.session_read = Some(HostSessionRead::Int(Arc::new(input)));
         self
     }
 
@@ -842,6 +998,17 @@ pub struct HostTypeEntry {
     /// use with a typmod stores in. `None` when every use takes the registered class (and on a
     /// placeholder, which carries the class its descriptor records).
     pub(crate) class_rule: Option<HostClassRule>,
+    /// A registered type's typmod-aware input (host-types.md §2.5, builtin-registration.md §7 step
+    /// 6c item 6c, A-2), in its class's lane form, reading the session or not; `None` for none.
+    pub(crate) host_typmod_read: Option<HostTypmodRead>,
+    /// A registered type's session-reading input (host-types.md §5.1, C2), which replaces the input
+    /// wherever text is read; `None` for none.
+    pub(crate) host_session_read: Option<HostSessionRead>,
+    /// A type whose value renders in the session time zone wherever the engine renders a
+    /// `timestamptz` in it (timezones.md §9.5): a host type naming `timestamptz_io`, whose codec's
+    /// session output is `timestamptz_out` (§7 step 6c item 6c). Its output renders in UTC where no
+    /// session is in scope.
+    pub(crate) zone_output: bool,
     /// The process-local id a spilled value carries (assigned on first spill).
     spill_id: OnceLock<u32>,
 }
@@ -898,6 +1065,9 @@ impl HostTypeEntry {
             preferred: false,
             typmod: None,
             class_rule: None,
+            host_typmod_read: None,
+            host_session_read: None,
+            zone_output: false,
             spill_id: OnceLock::new(),
         }))
     }
@@ -979,9 +1149,37 @@ impl HostTypeEntry {
     }
 
     /// Whether the type's input reads the session (its casing table or its time zone): a codec
-    /// with a session input or a zone input.
+    /// with a session input or a zone input, or a host type with a session-reading input or typmod
+    /// input (host-types.md §5.1, C2).
     pub(crate) fn reads_session(&self) -> bool {
-        self.session_input.is_some() || self.zone_input.is_some()
+        self.session_input.is_some() || self.zone_input.is_some() || self.stable_input()
+    }
+
+    /// Whether the type's input is STABLE (host-types.md §5.1, builtin-registration.md §4 C2): a
+    /// host type with a session-reading input or typmod input, or one naming `timestamptz_io` (its
+    /// zone input). A cast of runtime text to it is then STABLE, never folded and not admitted where
+    /// an immutable expression is required. jsonpath's codec reads the casing table but stays
+    /// immutable, as PostgreSQL declares `jsonpath_in` (§7 step 6c item 6c records it for a
+    /// decision).
+    pub(crate) fn stable_input(&self) -> bool {
+        self.host_session_read.is_some()
+            || self
+                .host_typmod_read
+                .as_ref()
+                .is_some_and(HostTypmodRead::reads_session)
+            || (self.zone_input.is_some() && !self.is_preloaded)
+    }
+
+    /// Whether the type has a typmod-aware input (host-types.md §2.5, A-2).
+    pub(crate) fn has_typmod_input(&self) -> bool {
+        self.host_typmod_read.is_some()
+    }
+
+    /// Whether the type's typmod input reads the session.
+    pub(crate) fn typmod_reads_session(&self) -> bool {
+        self.host_typmod_read
+            .as_ref()
+            .is_some_and(HostTypmodRead::reads_session)
     }
 
     /// Whether a literal of the type names a moment of the transaction clock (`date`'s `'today'`,
@@ -1288,6 +1486,9 @@ impl HostTypeEntry {
             preferred: self.preferred,
             typmod: self.typmod.clone(),
             class_rule: self.class_rule.clone(),
+            host_typmod_read: self.host_typmod_read.clone(),
+            host_session_read: self.host_session_read.clone(),
+            zone_output: self.zone_output,
             spill_id: OnceLock::new(),
         }
     }
@@ -1527,6 +1728,8 @@ fn builtin_type(row: &'static crate::layout_gen::ScalarLayoutRow) -> HostType {
         preferred: row.preferred,
         typmod: None,
         class_rule: None,
+        typmod_read: None,
+        session_read: None,
         codec,
         builtin: Some(row),
         interned: None,
@@ -1534,6 +1737,44 @@ fn builtin_type(row: &'static crate::layout_gen::ScalarLayoutRow) -> HostType {
 }
 
 impl HostType {
+    /// `register_type`'s check of a type's typmod-aware and session-reading inputs
+    /// (builtin-registration.md §7 step 6c item 6c): each in its class's lane form, a bool class
+    /// taking neither, and a typmod input only on a type with a type modifier (SQLSTATE `22023`).
+    fn check_input_forms(&self) -> Result<()> {
+        let integer = crate::layout::class_info(self.class).integer;
+        let err = |what: &str| {
+            Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                format!("host type {}: {what}", self.name),
+            ))
+        };
+        match &self.session_read {
+            Some(_) if self.class == LayoutClass::Bool => {
+                return err("a bool class takes no session input");
+            }
+            Some(HostSessionRead::Bytes(_)) if integer => {
+                return err("an integer class takes its session input with with_int_session_input");
+            }
+            Some(HostSessionRead::Int(_)) if !integer => {
+                return err("a bytes class takes its session input with with_session_input");
+            }
+            _ => {}
+        }
+        let Some(read) = &self.typmod_read else {
+            return Ok(());
+        };
+        if self.typmod.is_none() {
+            return err("a typmod input needs a type modifier");
+        }
+        match (integer, read.integer()) {
+            (true, false) => {
+                err("an integer class takes its typmod input with with_int_typmod_input")
+            }
+            (false, true) => err("a bytes class takes its typmod input with with_typmod_input"),
+            _ => Ok(()),
+        }
+    }
+
     /// The entry `register_type` registers for this type (kind and width validated by it): its own
     /// callbacks, or its codec's input and output in its class's value form. A built-in's entry also
     /// takes its codec's inline forms and typmod packing, its scalar binding and its directory flags
@@ -1586,6 +1827,9 @@ impl HostType {
             preferred: self.preferred,
             typmod: self.typmod.clone(),
             class_rule: self.class_rule.clone(),
+            host_typmod_read: self.typmod_read.clone(),
+            host_session_read: self.session_read.clone(),
+            zone_output: false,
             spill_id: OnceLock::new(),
         };
         let Some(c) = self
@@ -1602,6 +1846,17 @@ impl HostType {
         e.bool_input.clone_from(&c.bool_input);
         e.bool_output.clone_from(&c.bool_output);
         let Some(row) = self.builtin else {
+            // A host type naming a codec takes its typmod rules and session input as the host
+            // fields express them (builtin-registration.md §7 step 6c item 6c): timestamp_io's and
+            // timestamptz_io's precision as typmod_in / typmod_out / typmod_apply, timestamptz_io's
+            // zone input, and its session output, rendering in the session zone.
+            if let Some(tm) = &c.host_typmod {
+                e.typmod = Some(tm.clone());
+            }
+            if c.row.session_input {
+                e.zone_input = c.zone_input;
+                e.zone_output = true;
+            }
             return e;
         };
         e.float_input.clone_from(&c.float_input);
@@ -2650,6 +2905,9 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         preferred: false,
         typmod: None,
         class_rule: None,
+        host_typmod_read: None,
+        host_session_read: None,
+        zone_output: false,
         spill_id: OnceLock::new(),
     }));
     all.push(e.clone());
@@ -2858,6 +3116,21 @@ pub(crate) fn parse_host_in(
     text: &str,
     iz: Option<&crate::timestamp::InputZone>,
 ) -> Result<Value> {
+    parse_host_metered(e, text, iz, None)
+}
+
+/// [`parse_host_in`] charging `meter` (a per-row cast's) for what a host type's session-reading
+/// input charges (host-types.md §5.1); with none, a charge is recorded on `iz` for the store that
+/// drains it.
+pub(crate) fn parse_host_metered(
+    e: &HostEntry,
+    text: &str,
+    iz: Option<&crate::timestamp::InputZone>,
+    meter: Option<&mut crate::cost::Meter>,
+) -> Result<Value> {
+    if let Some(read) = &e.host_session_read {
+        return read_session_input(e, read, text, iz, meter);
+    }
     if let (Some(input), Some(iz)) = (e.zone_input, iz) {
         let (n, consulted) = input(text, iz.zone())?;
         if consulted {
@@ -2883,15 +3156,135 @@ pub(crate) fn read_under_typmod(
     tm: &crate::executor::Typmod,
     iz: Option<&crate::timestamp::InputZone>,
 ) -> Result<Value> {
+    if let (Some(htm), Some(_)) = (tm.host, &e.host_typmod_read) {
+        // A host type's typmod input (host-types.md §2.5): in place of the input and typmod_apply.
+        return read_typmod_input(e, text, htm, iz, None);
+    }
     match e.typmod_input {
         Some(input) if *tm != crate::executor::Typmod::NONE => input(text, tm),
         _ => e.apply_inline_typmod(parse_host_in(e, text, iz)?, tm),
     }
 }
 
+/// Record a session-reading input call's session reads in its text-input context `iz`: the literal
+/// it read then consulted the session (not folded into a cached plan, not admitted where an
+/// immutable expression is required — [`crate::executor::ParamTypes::note_input_zone`]).
+fn note_input_read(ctx: &crate::HostContext<'_>, iz: Option<&crate::timestamp::InputZone>) {
+    if let (true, Some(iz)) = (ctx.input_read(), iz) {
+        iz.note_consult();
+    }
+}
+
+/// Run host type `e`'s session-reading input `read` over `text` in text-input context `iz`
+/// (`None`: no session — UTC, the `C` collation, no transaction clock), charging `meter` when
+/// given (host-types.md §5.1, C2). Its error is raised as is, a context failure it dropped is
+/// raised, and the result is checked against the class.
+pub(crate) fn read_session_input(
+    e: &HostEntry,
+    read: &HostSessionRead,
+    text: &str,
+    iz: Option<&crate::timestamp::InputZone>,
+    meter: Option<&mut crate::cost::Meter>,
+) -> Result<Value> {
+    if e.unavailable.is_some() {
+        return Err(e.unavailable_err());
+    }
+    let mut ctx = crate::HostContext::for_input(&e.name, iz, meter);
+    match read {
+        HostSessionRead::Int(input) => {
+            let r = input(&mut ctx, text);
+            note_input_read(&ctx, iz);
+            let n = r?;
+            if let Some(err) = ctx.unreported() {
+                return Err(err);
+            }
+            e.check_int(n)?;
+            Ok(host_int_value_of(e, n))
+        }
+        HostSessionRead::Bytes(input) => {
+            let r = input(&mut ctx, text);
+            note_input_read(&ctx, iz);
+            let body = r?;
+            if let Some(err) = ctx.unreported() {
+                return Err(err);
+            }
+            e.check_bytes(body.len())?;
+            Ok(host_value_of(e, body))
+        }
+    }
+}
+
+/// Run host type `e`'s typmod input over `text` under typmod `tm` in text-input context `iz`
+/// (`None`: none), charging `meter` when given, in place of the input followed by `typmod_apply`
+/// (host-types.md §2.5, A-2): its errors are the input's, and its result is checked as
+/// `typmod_apply`'s is, against the class the use declared with `tm` stores in (layout-classes.md
+/// §13.7 7i item 5).
+pub(crate) fn read_typmod_input(
+    e: &HostEntry,
+    text: &str,
+    tm: i32,
+    iz: Option<&crate::timestamp::InputZone>,
+    meter: Option<&mut crate::cost::Meter>,
+) -> Result<Value> {
+    if e.unavailable.is_some() {
+        return Err(e.unavailable_err());
+    }
+    let Some(read) = &e.host_typmod_read else {
+        unreachable!("a typmod input read of a type that has none")
+    };
+    let v = match read {
+        HostTypmodRead::Int(input) => {
+            let n = input(text, tm)?;
+            e.check_int(n)?;
+            host_int_value_of(e, n)
+        }
+        HostTypmodRead::Bytes(input) => {
+            let body = input(text, tm)?;
+            e.check_bytes(body.len())?;
+            host_value_of(e, body)
+        }
+        HostTypmodRead::SessionInt(input) => {
+            let mut ctx = crate::HostContext::for_input(&e.name, iz, meter);
+            let r = input(&mut ctx, text, tm);
+            note_input_read(&ctx, iz);
+            let n = r?;
+            if let Some(err) = ctx.unreported() {
+                return Err(err);
+            }
+            e.check_int(n)?;
+            host_int_value_of(e, n)
+        }
+        HostTypmodRead::SessionBytes(input) => {
+            let mut ctx = crate::HostContext::for_input(&e.name, iz, meter);
+            let r = input(&mut ctx, text, tm);
+            note_input_read(&ctx, iz);
+            let body = r?;
+            if let Some(err) = ctx.unreported() {
+                return Err(err);
+            }
+            e.check_bytes(body.len())?;
+            host_value_of(e, body)
+        }
+    };
+    if e.class_rule.is_some()
+        && let Some(layout) = e.use_layout(Some(tm))
+    {
+        HostUse {
+            entry: e.clone(),
+            layout,
+        }
+        .check(&v)?;
+    }
+    Ok(v)
+}
+
 /// Run a host type's input over text (the I/O cast, a literal, a text parameter). The result is
 /// checked against the class (host-types.md §2.1).
 pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
+    if let Some(read) = &e.host_session_read {
+        // A session-reading input read where no session is in scope (an aggregate's INITCOND).
+        return read_session_input(e, read, text, None, None);
+    }
     if e.is_uuid() {
         // The preloaded uuid: uuid_in straight to the inline value (host-types.md §2.2).
         return Ok(Value::Uuid(uuid_in(text)?));
@@ -3530,7 +3923,31 @@ impl HostTypeRegistry {
             && !reserved
         {
             crate::engine_codec::host_codec_error(&t.name, codec)?;
+            // The codec supplies the input and output, and its typmod rules and session input
+            // (builtin-registration.md §7 step 6c item 6c).
+            if t.session_read.is_some() || t.typmod_read.is_some() {
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    format!(
+                        "host type {}: a type naming a codec takes its input from the codec",
+                        t.name
+                    ),
+                ));
+            }
+            if crate::engine_codec::engine_codec_named(codec)
+                .is_some_and(|c| c.row.typmod != "none")
+                && t.typmod.is_some()
+            {
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    format!(
+                        "host type {}: type codec {codec} brings its own type modifier",
+                        t.name
+                    ),
+                ));
+            }
         }
+        t.check_input_forms()?;
         let mut width = 0u8;
         if t.class == LayoutClass::Bytes {
             if !(1..=255).contains(&t.width) {

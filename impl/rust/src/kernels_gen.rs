@@ -23494,7 +23494,7 @@ pub const ENGINE_CODEC_ROWS: &[EngineCodecRow] = &[
         param: 0,
         typmod: "precision",
         session_input: false,
-        host: false,
+        host: true,
     },
     EngineCodecRow {
         name: "timestamptz_io",
@@ -23503,7 +23503,7 @@ pub const ENGINE_CODEC_ROWS: &[EngineCodecRow] = &[
         param: 0,
         typmod: "precision",
         session_input: true,
-        host: false,
+        host: true,
     },
     EngineCodecRow {
         name: "interval_io",

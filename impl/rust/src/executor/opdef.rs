@@ -757,8 +757,9 @@ type AggFnCall = Arc<dyn Fn(&mut HostContext<'_>, Vec<Value>) -> Result<Value> +
 /// aggregate's cost, which the fold charges) and size-scaled cost, its kernel under a context of its
 /// own volatility reading the aggregate context's session, and its result checked against its type
 /// (`args` and `result`: the types a definition over a database type, or a polymorphic aggregate's
-/// call, binds); an engine kernel's built-in arm over the values, charging what its node charges.
-/// `env` is the environment whose casing table a casing kernel reads.
+/// call, binds); an engine kernel's built-in node over the values as column references, charging
+/// what it charges, under the statement's session (a stable kernel reads its time zone and clock),
+/// or, with none, a handle over `env` alone.
 fn agg_function_call(
     env: &crate::environment::Environment,
     r: &ExtensionRegistry,
@@ -776,20 +777,39 @@ fn agg_function_call(
         };
         let env = env.clone();
         return Arc::new(move |actx: &mut HostContext<'_>, vals: Vec<Value>| {
-            let (_, _, _, m) = actx.agg_call_parts();
+            // The kernel's node over the values as column references (a node is not shared across
+            // threads, so each call binds its own).
+            let cols = (0..vals.len()).map(RExpr::Column).collect();
+            let node = engine_kernel_node_of(&f, id, &f.name, host_result.clone(), cols, false);
+            let (exec, rng, _, m) = actx.agg_call_parts();
             let mut scratch = Meter::new();
             let m = match m {
                 Some(m) => m,
                 None => &mut scratch,
             };
-            crate::executor::engine_kernel_values(
-                &f,
-                id,
-                host_result.clone(),
-                vals,
-                env.property(),
-                m,
-            )
+            if let (Some(exec), Some(rng)) = (exec, rng) {
+                let ev = EvalEnv {
+                    exec,
+                    params: &[],
+                    outer: &[],
+                    rng,
+                    ctes: CteCtx::empty(),
+                    host_batch: None,
+                };
+                return node.eval(&vals, &ev, m);
+            }
+            let mut exec = Engine::new();
+            exec.set_environment(env.clone());
+            let rng = exec.session.statement_rng();
+            let ev = EvalEnv {
+                exec: &exec,
+                params: &[],
+                outer: &[],
+                rng: &rng,
+                ctes: CteCtx::empty(),
+                host_batch: None,
+            };
+            node.eval(&vals, &ev, m)
         });
     }
     let info = f.generic.as_ref().map(|_| HostCallInfo {

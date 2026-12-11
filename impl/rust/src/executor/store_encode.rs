@@ -300,7 +300,22 @@ pub(crate) fn coerce_for_store(
         ColType::Composite { name, fields } => {
             store_composite(v, name, fields, not_null, col_name, iz)
         }
-        ColType::Array(elem) => store_array(v, elem, tm, not_null, col_name, iz),
+        ColType::Array(elem) => {
+            if let (Value::Text(s), ColType::Host(h)) = (&v, elem.as_ref())
+                && h.entry.has_typmod_input()
+            {
+                // An array literal of a host element with a typmod input (materialize_insert_value):
+                // each element read under the declared typmod, in place of its input and
+                // typmod_apply (host-types.md §2.5); with no typmod declared, read and stored as any
+                // array literal.
+                if tm.host.is_none() {
+                    let a = coerce_string_to_array(s, elem, iz)?;
+                    return store_array(a, elem, tm, not_null, col_name, iz);
+                }
+                return coerce_string_to_array_under(s, elem, tm.host, iz);
+            }
+            store_array(v, elem, tm, not_null, col_name, iz)
+        }
         ColType::Range(elem) => store_range(v, elem, not_null, col_name, iz),
         ColType::Enum(t) => store_enum(v, t, not_null, col_name),
         ColType::Host(u) => {
@@ -312,6 +327,12 @@ pub(crate) fn coerce_for_store(
                 // A string read under the declared typmod (an interval under its qualifier,
                 // interval.md §6.1), not read and then cut.
                 return input(s, &tm);
+            }
+            if let (Value::Text(s), Some(htm), true) = (&v, tm.host, u.entry.has_typmod_input()) {
+                // A host type's typmod input reads the string under the declared typmod, in place of
+                // its input and the store's typmod_apply (host-types.md §2.5), charged as that call.
+                iz.note_host_apply();
+                return crate::host_type::read_typmod_input(&u.entry, s, htm, Some(iz), None);
             }
             let v = store_host(v, &u.entry, not_null, col_name, Some(iz))?;
             // A declared typmod (host-types.md §2.5): the store's typmod_apply, explicit false; a
@@ -358,7 +379,8 @@ pub(crate) fn store_host(
         // The preloaded uuid's and bytea's inline values (host-types.md §2.2).
         Value::Uuid(_) if e.is_uuid() => Ok(v),
         Value::Bytea(_) if e.is_bytea() => Ok(v),
-        Value::Text(s) => crate::host_type::parse_host(e, &s),
+        // A STABLE input reads the store's session (host-types.md §5.1).
+        Value::Text(s) => crate::host_type::parse_host_in(e, &s, iz),
         _ => Err(type_error(format!(
             "cannot store {} value in {} column {col_name}",
             stored_value_noun(&v),
@@ -1007,7 +1029,12 @@ pub(crate) fn materialize_insert_value(
             }
             // A bare string literal adapts to the array context via `array_in` (the same
             // string-adapts-to-context rule bytea/uuid use — types.md §6; spec/design/array.md §7).
-            InsertValue::Lit(Literal::Text(s), _) => coerce_string_to_array(s, elem, iz),
+            // A host element with a typmod input is read under the column's typmod, by
+            // `coerce_for_store`, which has it.
+            InsertValue::Lit(Literal::Text(s), _) => match elem.as_ref() {
+                ColType::Host(h) if h.entry.has_typmod_input() => Ok(Value::Text(s.clone())),
+                _ => coerce_string_to_array(s, elem, iz),
+            },
             InsertValue::Lit(Literal::Null, _) => Ok(Value::Null),
             InsertValue::Param(nn) => Ok(bound[(*nn as usize) - 1].clone()),
             InsertValue::Lit(_, _) => Err(type_error(
@@ -1221,6 +1248,16 @@ pub(crate) fn scalar_to_text(v: Value, env: &EvalEnv, m: &mut Meter) -> Result<S
             }
             crate::timestamp::render_timestamptz_in(mc, &env.exec.session.time_zone)
         }
+        // A host type naming timestamptz_io renders as timestamptz does (builtin-registration.md
+        // §7 step 6c item 6c).
+        Value::Host(h) if h.ty.zone_output => {
+            let mc = h.as_int().unwrap_or_default();
+            if mc != NEG_INFINITY && mc != POS_INFINITY {
+                m.charge(COSTS.timezone);
+                m.guard()?;
+            }
+            crate::timestamp::render_timestamptz_in(mc, &env.exec.session.time_zone)
+        }
         v => Ok(v.render()),
     }
 }
@@ -1253,13 +1290,32 @@ pub(crate) fn scalar_pair_castable(from: ScalarType, to: ScalarType) -> bool {
 }
 
 pub(crate) fn coerce_string_to_array(s: &str, elem: &ColType, iz: &InputZone) -> Result<Value> {
+    coerce_string_to_array_under(s, elem, None, iz)
+}
+
+/// [`coerce_string_to_array`] with a host element read under the host typmod `tm` (`None`: none)
+/// by its type's typmod input, when it has one (host-types.md §2.5), in place of its input and
+/// `typmod_apply`.
+pub(crate) fn coerce_string_to_array_under(
+    s: &str,
+    elem: &ColType,
+    tm: Option<i32>,
+    iz: &InputZone,
+) -> Result<Value> {
     // Each element converts as it is read (spec/design/error-fields.md §9.9.2): a NULL token is a
     // NULL element; a scalar goes through the string-literal coercion, a composite through
     // record_in (array-of-composite, spec/design/array.md §12 AC1).
+    let typmod_input = match (tm, elem) {
+        (Some(tm), ColType::Host(h)) if h.entry.has_typmod_input() => Some((&h.entry, tm)),
+        _ => None,
+    };
     let mut convert = |tok: Option<String>| -> Result<Value> {
-        match tok {
-            None => Ok(Value::Null),
-            Some(t) => coerce_array_element_text(&t, elem, iz),
+        match (tok, typmod_input) {
+            (None, _) => Ok(Value::Null),
+            (Some(t), Some((e, tm))) => {
+                crate::host_type::read_typmod_input(e, &t, tm, Some(iz), None)
+            }
+            (Some(t), None) => coerce_array_element_text(&t, elem, iz),
         }
     };
     let parsed = crate::value::parse_array_literal(s, &mut convert)?;

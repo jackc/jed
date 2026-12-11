@@ -148,8 +148,7 @@ end
 CODEC_TYPMODS = %w[none length decimal precision interval].freeze
 
 def codecs
-  @codecs ||= {}
-  @codecs[core] ||= TomlRB.load_file(KERNELS).fetch("codec", []).map do |c|
+  @codecs ||= TomlRB.load_file(KERNELS).fetch("codec", []).map do |c|
     t = scalars.find { |s| s["id"] == c.fetch("type") } or
       fail!("#{KERNELS}: codec #{c['name']}: unknown type #{c['type'].inspect}")
     CODEC_TYPMODS.include?(c.fetch("typmod")) or
@@ -163,7 +162,7 @@ def codecs
       param: m[2].to_i,
       typmod: c.fetch("typmod"),
       session_input: c.fetch("session_input", false),
-      host: c.fetch("host") && Array(c.fetch("host_cores", CORES)).include?(core),
+      host: c.fetch("host"),
     }
   end
 end

@@ -109,8 +109,7 @@ its `bytea` casts, and the API still reads and binds it as a uuid, not as a host
 
 **A type codec instead of input and output.** A type may take its text input and output from one of
 the named codecs jed's own types register with — `int16_io`, `int32_io`, `int64_io`, `bool_io`,
-`date_io`, `bytea_io` and `uuid_io` are offered to a host, and in Go also `timestamp_io` and
-`timestamptz_io`. Its class is the codec's (`date_io` is
+`date_io`, `bytea_io`, `uuid_io`, `timestamp_io` and `timestamptz_io` are offered to a host. Its class is the codec's (`date_io` is
 `int32`), and it reads and writes text exactly as that built-in type does, errors included, but it
 is still its own type: no function, operator or cast of `date` applies to it. An unknown codec is
 `42883` at registration; a codec not offered (a float, `numeric` or `interval` codec) is `0A000`.
@@ -319,8 +318,8 @@ minutes, where the input and `typmod_apply` would read five seconds and cut them
 
 | | Go | Rust | TypeScript |
 |---|---|---|---|
-| bytes classes | `t.WithTypmodInput(func(text string, typmod int32) ([]byte, error))` | not yet | not yet |
-| integer classes | `t.WithIntTypmodInput(func(text string, typmod int32) (int64, error))` | not yet | not yet |
+| bytes classes | `t.WithTypmodInput(func(text string, typmod int32) ([]byte, error))` | `.with_typmod_input(f)`, `f: Fn(&str, i32) -> Result<Vec<u8>>` | `typmod: { …, input: (text, typmod) => Uint8Array }` |
+| integer classes | `t.WithIntTypmodInput(func(text string, typmod int32) (int64, error))` | `.with_int_typmod_input(f)`, `f: Fn(&str, i32) -> Result<i64>` | `typmod: { …, input: (text, typmod) => bigint }` |
 
 A typmod input on a type without a typmod, or in the other class's form, is `22023`.
 
@@ -336,12 +335,13 @@ constant. A cast of text to the type is STABLE. The output stays pure.
 
 | | Go | Rust | TypeScript |
 |---|---|---|---|
-| bytes classes | `t.WithSessionInput(func(ctx *jed.HostContext, text string) ([]byte, error))` | not yet | not yet |
-| integer classes | `t.WithIntSessionInput(func(ctx *jed.HostContext, text string) (int64, error))` | not yet | not yet |
-| a typmod input that reads the session | `t.WithSessionTypmodInput(…)`, `t.WithIntSessionTypmodInput(…)` | not yet | not yet |
+| bytes classes | `t.WithSessionInput(func(ctx *jed.HostContext, text string) ([]byte, error))` | `.with_session_input(f)`, `f: Fn(&mut HostContext, &str) -> Result<Vec<u8>>` | `sessionInput: (ctx, text) => Uint8Array` |
+| integer classes | `t.WithIntSessionInput(func(ctx *jed.HostContext, text string) (int64, error))` | `.with_int_session_input(f)`, `f: Fn(&mut HostContext, &str) -> Result<i64>` | `sessionInput: (ctx, text) => bigint` |
+| a typmod input that reads the session | `t.WithSessionTypmodInput(…)`, `t.WithIntSessionTypmodInput(…)` | `.with_session_typmod_input(…)`, `.with_int_session_typmod_input(…)` | `typmod: { …, sessionInput: (ctx, text, typmod) => … }` |
 
-The input passed to the type's constructor may then be `nil`. A `bool` type takes no session input,
-and a type naming a codec takes its input from the codec (`22023`).
+The input passed to the type's constructor may then be `nil` (in Rust it is never called; in
+TypeScript, `input` may be left out). A `bool` type takes no session input, and a type naming a codec takes its input from the codec
+(`22023`). In TypeScript a type with both `typmod.input` and `typmod.sessionInput` is `22023`.
 
 <CodeTabs topic="host-input-forms" />
 

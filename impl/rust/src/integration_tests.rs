@@ -153,6 +153,8 @@ mod host_engine_aggregates;
 mod host_engine_kernels;
 #[path = "../tests/host_functions.rs"]
 mod host_functions;
+#[path = "../tests/host_input_forms.rs"]
+mod host_input_forms;
 #[path = "../tests/host_json_input.rs"]
 mod host_json_input;
 #[path = "../tests/host_lane.rs"]

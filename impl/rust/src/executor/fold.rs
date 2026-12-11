@@ -362,9 +362,10 @@ fn fold_admitted(engine: &Engine, e: &RExpr) -> bool {
     if matches!(e, RExpr::CompositeCast { .. }) {
         return host_io_cast(e);
     }
-    // A host type's typmod coercion: typmod_apply is pure (host-types.md §2.5).
-    if matches!(e, RExpr::HostTypmod { .. }) {
-        return true;
+    // A host type's typmod coercion: typmod_apply is pure (host-types.md §2.5), and so is a typmod
+    // input unless it reads the session (§5.1).
+    if let RExpr::HostTypmod { entry, .. } = e {
+        return !entry.typmod_reads_session();
     }
     matches!(
         e,
@@ -403,7 +404,10 @@ fn fold_immutable_call(e: &RExpr) -> bool {
 /// host → text its output; both immutable.
 fn host_io_cast(e: &RExpr) -> bool {
     match e {
-        RExpr::CompositeCast { to: Some(to), .. } => matches!(to, ColType::Host(_)),
+        // text → host runs the input, STABLE when it reads the session (host-types.md §5.1).
+        RExpr::CompositeCast { to: Some(to), .. } => {
+            matches!(to, ColType::Host(h) if !h.entry.stable_input())
+        }
         RExpr::CompositeCast {
             inner, to: None, ..
         } => matches!(**inner, RExpr::ConstHost(_)),

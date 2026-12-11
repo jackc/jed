@@ -44,7 +44,7 @@
 > element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
 > (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
 > input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
-> opened to hosts (6d)); 6a and 6b are built in every core and 6c in Go (2026-12-11), 6d not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> opened to hosts (6d)); 6a, 6b and 6c are built in every core (2026-12-11), 6d not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -3163,7 +3163,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         - **A session-reading input** (C2): the input takes the kernel context (D4's
           `*HostContext`) and the type declares its input `stable`: Go `WithSessionInput(func(ctx
           *HostContext, text string) ([]byte, error))` (with the integer and typmod forms), Rust
-          `with_session_input`, TS `input` with `inputVolatility: "stable"` and the context first.
+          `with_session_input` (with the integer and typmod forms), TS `sessionInput: (ctx, text)
+          => …` and `typmod.sessionInput`
+          (built names; the context first).
           Through the context it may read the time zone, the casing table (`Collation`) and the
           transaction clock (`TransactionTime`), the reads `timestamptz`'s, `jsonpath`'s and
           `date`'s inputs make; an undeclared read stays `38004`. Each read is recorded: a literal
@@ -3230,6 +3232,44 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         type, so the JSON record readers are not reached. Go unit tests
         (`host_input_forms_test.go`) cover the registration errors and the context's seams. Probes
         against be4b0519c are byte-identical for the built-ins.
+
+        *Built (ts)* (2026-12-11, no format change). The forms are registration fields rather than
+        methods: `typmod.input` (`HostTypmodInput` / `HostIntTypmodInput`, `(text, typmod)`),
+        a top-level `sessionInput` (`HostSessionInput` / `HostIntSessionInput`, `(ctx, text)`; the
+        spec's `input` then optional) and `typmod.sessionInput` (`HostSessionTypmodInput` /
+        `HostIntSessionTypmodInput`, `(ctx, text, typmod)`); both typmod forms on one type is
+        `22023`. The design's `inputVolatility: "stable"` beside `input` was not taken: an optional
+        discriminant leaves an absent one undiscriminated, so `input`'s parameters lost their
+        contextual types (`noImplicitAny`). The sites mirror Go's: `readTypmodInput` for the store,
+        the array and record readers, the composite-literal field, `DEFAULT` and the `UPDATE`
+        literal (read at resolve for its error, stored as text); a runtime cast to `H(n)` is one
+        `hostTypmod` node charged two `operator_eval`, folded only when the typmod input reads no
+        session; the input's `HostContext` (`bindInput`) gets the zone copied in and reports its
+        read back to the `InputZone`'s `consulted` flag. A codec type takes `timestamp_io`'s and
+        `timestamptz_io`'s precision typmod from the `EngineCodec` (`hostTypmod`), and
+        `timestamptz_io`'s zone input and output (`zoneOutput`) render in the zone in a cast, an
+        array, a record and `to_json`. Unit tests: `tests/host_input_forms.test.ts`. Probes against
+        99d9f42ec are byte-identical for the built-ins.
+
+        *Built (rust)* (2026-12-11, no format change). The builders mirror Go's: `with_typmod_input`
+        / `with_int_typmod_input`, `with_session_input` / `with_int_session_input` and
+        `with_session_typmod_input` / `with_int_session_typmod_input` (the `Host*Input` closure
+        types); a session input replaces the constructor's input, which is then never called (a Rust
+        constructor takes no `None`). The input's `HostContext` (`for_input`) borrows the
+        `InputZone`, reads its zone, records a read for the zone's `consulted` flag, and charges its
+        meter or, without one, the zone's pending charges the store drains (`charge_host_applies`).
+        The sites mirror Go's: `read_typmod_input` for the store, `coerce_string_to_array_under`,
+        the record reader, `DEFAULT` (`host_const_default`) and the `UPDATE` literal
+        (`typmod_input_use`, read at resolve and stored as text); a runtime cast to `H(n)` is one
+        `RExpr::HostTypmod` over text charged two `operator_eval`. `timestamptz_io`'s zone output
+        is the entry's `zone_output`: `scalar_to_text`, `render_zoned`, `row_json` and the array
+        output cast render it in the zone, and `ResolvedType::renders_in_zone` makes its text cast
+        STABLE. Unit tests: `tests/host_input_forms.rs`. Probes against 99d9f42ec are
+        byte-identical for the built-ins. kernels.toml's `host_cores` gate is gone. Rust also
+        dropped its own panic on a database aggregate whose transition or final function names a
+        non-integer kernel: the call now binds the kernel's node over column references and
+        evaluates it under the statement's session, as Go does (corpus
+        `ddl/create_aggregate_kernel_functions_jed.test`).
 
         **6d. Host types of the `float32`, `float64`, `decimal`, `interval` and `jsonb` classes
         (C1, with A-3).** layout_classes.toml marks these classes `host = true`, and their codecs

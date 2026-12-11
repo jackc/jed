@@ -7632,10 +7632,7 @@ builtin = [{ name = "jsonb_path_query_tz", families = ["jsonb", "jsonpath", "jso
 #                6c item 6c): typmod "none" or "precision" (as typmod_in, typmod_out and
 #                typmod_apply). The others stay the built-in type's own until a host may claim their
 #                class (layout-classes.md §14 item 5, step 6c item 6d) or express their rules (0A000
-#                at registration, Go RegisterType).
-# host_cores     OPTIONAL (default every core): the cores that offer the codec to a host so far, while
-#                a step lands Go first and Rust and TypeScript follow; a core not listed generates
-#                host = false. The port deletes the field.
+#                at registration).
 
 [[codec]]
 name = "int16_io"
@@ -7696,7 +7693,6 @@ name = "timestamp_io"
 type = "timestamp"
 typmod = "precision"
 host = true
-host_cores = ["go"]
 
 [[codec]]
 name = "timestamptz_io"
@@ -7704,7 +7700,6 @@ type = "timestamptz"
 typmod = "precision"
 session_input = true
 host = true
-host_cores = ["go"]
 
 [[codec]]
 name = "interval_io"

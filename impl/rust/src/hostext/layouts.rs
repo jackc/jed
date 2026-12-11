@@ -22,7 +22,9 @@
 //! extensibility.md §4.2.5) — and generic signatures (§3.1 items 1–2, extensibility.md §4.2.6) and
 //! call notation: named parameters, defaults and VARIADIC (§3.1 item 4, extensibility.md §4.2.7) —
 //! and typed kernels, a prepare hook and VARIADIC "any" (§3.2 items 3–4, extensibility.md §4.2.8) —
-//! and eight named kernels a `CREATE FUNCTION … LANGUAGE internal` binds (D12 item 1).
+//! and eight named kernels a `CREATE FUNCTION … LANGUAGE internal` binds (D12 item 1) — and
+//! `isots` and `isotstz` (the codecs `timestamp_io` and `timestamptz_io`), `ticks` (a typmod input)
+//! and `zstamp` (a session-reading input) (builtin-registration.md §7 step 6c item 6c).
 //! It has no PostgreSQL counterpart.
 //!
 //! ```
@@ -141,6 +143,69 @@ fn step64_typmod_in(mods: &[i64]) -> Result<i32> {
         1_000_000,
         "step for type step64 must be between 1 and 1000000",
     )
+}
+
+/// `ticks`' and `zstamp`'s count: an optional `-` and one or more ASCII digits (`22P02` otherwise,
+/// `22003` past `i64`).
+fn ticks_input(type_name: &str, text: &str) -> Result<i64> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(input_err(type_name, text));
+    }
+    text.parse::<i64>().map_err(|_| out_of_range_err(type_name))
+}
+
+/// The `22003` of a value past a type's range.
+fn out_of_range_err(type_name: &str) -> EngineError {
+    EngineError::new(
+        SqlState::NumericValueOutOfRange,
+        format!("value out of range for type {type_name}"),
+    )
+}
+
+/// `ticks`' typmod: its unit, 1 … 86400 seconds.
+fn ticks_typmod_in(mods: &[i64]) -> Result<i32> {
+    one_modifier(
+        mods,
+        1,
+        86400,
+        "unit for type ticks must be between 1 and 86400",
+    )
+}
+
+/// `ticks`' typmod input: a count of units of `u` seconds.
+fn ticks_typmod_input(text: &str, u: i32) -> Result<i64> {
+    ticks_input("ticks", text)?
+        .checked_mul(i64::from(u))
+        .ok_or_else(|| out_of_range_err("ticks"))
+}
+
+/// `zstamp`'s session-reading input: `N`, `N local`, `N coll` or `now` (its registration's comment).
+fn zstamp_input(ctx: &mut HostContext<'_>, text: &str) -> Result<i64> {
+    if text == "now" {
+        return Ok(ctx.transaction_time()?.div_euclid(1_000_000));
+    }
+    let (num, suffix) = text.split_once(' ').unwrap_or((text, ""));
+    let n = ticks_input("zstamp", num).map_err(|_| input_err("zstamp", text))?;
+    match suffix {
+        "" => Ok(n),
+        "coll" => {
+            ctx.collation()?;
+            Ok(n)
+        }
+        "local" => {
+            // The instant whose wall clock in the session zone is n: n less the zone's offset there,
+            // read again at the shifted instant across an offset change.
+            if n > i64::MAX / 1_000_000 - 86400 || n < i64::MIN / 1_000_000 + 86400 {
+                return Err(out_of_range_err("zstamp"));
+            }
+            let off = ctx.time_zone_offset(n * 1_000_000)?;
+            let inst = n - i64::from(off);
+            let off2 = ctx.time_zone_offset(inst * 1_000_000)?;
+            Ok(n - i64::from(off2))
+        }
+        _ => Err(input_err("zstamp", text)),
+    }
 }
 
 /// A one-modifier typmod rendered `(n)`.
@@ -1058,6 +1123,47 @@ fn register_all(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     // and no cast but the I/O casts to text.
     types.push(HostType::new_codec("isodate", COMPONENT_ID, "date_io"));
     types.push(HostType::new_codec("rawbytes", COMPONENT_ID, "bytea_io"));
+    // isots and isotstz name the codecs with a typmod and a session input (builtin-registration.md
+    // §7 step 6c item 6c): isots is an int64 type whose input, output and precision typmod are
+    // timestamp's (timestamp_io), isotstz one whose are timestamptz's (timestamptz_io): its input
+    // reads an offset-less text in the session zone, and it renders in the session zone.
+    types.push(HostType::new_codec("isots", COMPONENT_ID, "timestamp_io"));
+    types.push(HostType::new_codec(
+        "isotstz",
+        COMPONENT_ID,
+        "timestamptz_io",
+    ));
+    // ticks is an int64 count of seconds whose typmod u (1 … 86400) is a unit (host-types.md §2.5):
+    // typmod_apply cuts a value toward zero to a multiple of u, and its typmod input reads a count of
+    // units, so '5'::ticks(60) is 300s where the input and typmod_apply would make it 0s — as
+    // PostgreSQL's interval reads '5' under HOUR.
+    types.push(
+        HostType::new_int(
+            "ticks",
+            COMPONENT_ID,
+            HostIntClass::Int64,
+            |text: &str| ticks_input("ticks", text),
+            |v: i64| format!("{v}s"),
+        )
+        .with_int_typmod(ticks_typmod_in, paren_typmod_out, |v, u, _| {
+            Ok(v - v % i64::from(u))
+        })
+        .with_int_typmod_input(ticks_typmod_input),
+    );
+    // zstamp is an int64 count of seconds since 1970-01-01 00:00:00 UTC whose input reads the
+    // session (host-types.md §5.1): `N` is that instant, `N local` a wall clock of N seconds in the
+    // session time zone, `now` the transaction clock (to the second) and `N coll` N after reading the
+    // input collation. Its output, `@N`, is pure.
+    types.push(
+        HostType::new_int(
+            "zstamp",
+            COMPONENT_ID,
+            HostIntClass::Int64,
+            |text: &str| ticks_input("zstamp", text),
+            |v: i64| format!("@{v}"),
+        )
+        .with_int_session_input(zstamp_input),
+    );
     // twin16 casts implicitly to two built-in integer types, i32 and i64, at one cost (below).
     types.push(HostType::new_int(
         "twin16",
