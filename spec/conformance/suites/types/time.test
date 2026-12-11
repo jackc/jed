@@ -4,7 +4,7 @@
 # (an optional leading date and numeric offset are validated then dropped), rendering, comparison
 # and ordering, a time PRIMARY KEY / UNIQUE / secondary index, and the parse-error codes (22007
 # malformed / 22008 field out of range). time is a strict island — it compares only to time.
-# requires: ddl.create_table, ddl.primary_key, ddl.unique, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.is_null, query.is_distinct_from, query.order_by, query.distinct, query.group_by, query.aggregates, cast.explicit, cast.string_literal, types.i32, types.text, types.time
+# requires: ddl.create_table, ddl.primary_key, ddl.unique, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.is_null, query.is_distinct_from, query.order_by, query.distinct, query.derived_table, query.join_inner, query.qualified_column, query.group_by, query.aggregates, cast.explicit, cast.string_literal, types.i32, types.text, types.time
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v time)
@@ -212,6 +212,20 @@ SELECT t, label FROM k WHERE t < '12:00' ORDER BY t DESC
 nine
 00:00:00
 midnight
+
+# A time constant compared with the key through a derived table and a join: the conjunct moves into
+# the derived body or onto the joined scan with its constant.
+query TT nosort
+SELECT t, label FROM (SELECT * FROM k) d WHERE t = '00:00'
+----
+00:00:00
+midnight
+
+query TT nosort
+SELECT a.t, b.label FROM k a JOIN k b ON a.t = b.t WHERE a.t = '24:00'
+----
+24:00:00
+end of day
 
 statement ok
 CREATE TABLE s (id i32 PRIMARY KEY, opens time UNIQUE, closes time)

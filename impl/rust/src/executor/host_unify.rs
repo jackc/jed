@@ -648,7 +648,7 @@ pub(crate) fn host_slot_convert(
         let mut usable = true;
         for o in &rows {
             let fam = o.arg_families[i];
-            if family_matches(fam, &t) {
+            if slot_matches(fam, &t) {
                 usable = false; // a row takes the host value as it is
                 break;
             }
@@ -738,7 +738,7 @@ pub(crate) fn host_slot_cast<'r>(
         if c.context != CastContext::Implicit
             || c.source != src
             || c.target.is_host()
-            || !family_matches(slot, &builtin_sig_resolved(&c.target))
+            || !slot_matches(slot, &builtin_sig_resolved(&c.target))
         {
             continue;
         }

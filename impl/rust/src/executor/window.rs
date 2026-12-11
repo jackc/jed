@@ -1816,7 +1816,7 @@ mod registry_tests {
                 vec![Vec::new()]
             };
             for fam in o.arg_families {
-                let members = family_members(fam).0;
+                let members = slot_members(fam);
                 tuples = tuples
                     .iter()
                     .flat_map(|tu| {

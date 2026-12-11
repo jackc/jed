@@ -2407,7 +2407,7 @@ fn definition_without_its_function() {
     );
     match db.query_outcome("SELECT CAST('3'::cents AS i64)", &[]) {
         Ok(_) => panic!("a cast whose function is missing must fail"),
-        Err(error) => assert_eq!(error.code(), "0A000", "{}", error.message),
+        Err(error) => assert_eq!(error.code(), "42846", "{}", error.message),
     }
 }
 

@@ -839,6 +839,12 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
             kreg: kreg.clone(),
             to_entry: to_entry.clone(),
         },
+        // A host → text cast (its trap class `None`, layout-classes.md §13.1).
+        RExpr::CompositeCast { inner, to, trap } => RExpr::CompositeCast {
+            inner: boxed(inner)?,
+            to: to.clone(),
+            trap: *trap,
+        },
         RExpr::ScalarFunc {
             func,
             args,
@@ -900,6 +906,7 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
         RExpr::ConstInt(v) => RExpr::ConstInt(*v),
         RExpr::ConstBool(v) => RExpr::ConstBool(*v),
         RExpr::ConstText(v) => RExpr::ConstText(v.clone()),
+        RExpr::ConstBpchar(v) => RExpr::ConstBpchar(v.clone()),
         RExpr::ConstDecimal(v) => RExpr::ConstDecimal(v.clone()),
         RExpr::ConstFloat32(v) => RExpr::ConstFloat32(*v),
         RExpr::ConstFloat64(v) => RExpr::ConstFloat64(*v),
@@ -911,6 +918,8 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
         RExpr::ConstTimestamp(v) => RExpr::ConstTimestamp(*v),
         RExpr::ConstTimestamptz(v) => RExpr::ConstTimestamptz(*v),
         RExpr::ConstDate(v) => RExpr::ConstDate(*v),
+        RExpr::ConstTime(v) => RExpr::ConstTime(*v),
+        RExpr::ConstEnum(v) => RExpr::ConstEnum(v.clone()),
         RExpr::ConstInterval(v) => RExpr::ConstInterval(*v),
         RExpr::ConstArray(v) => RExpr::ConstArray(v.clone()),
         RExpr::ConstRange(v) => RExpr::ConstRange(v.clone()),

@@ -121,25 +121,27 @@ fn entry_families(v: ReservedView) -> Vec<&'static str> {
             if sl.polymorphic() {
                 polymorphic_slot_name(sl.kind)
             } else {
-                slot_family_name(v, i).unwrap_or("")
+                slot_catalog_name(v, i).unwrap_or("")
             }
         })
         .collect()
 }
 
-/// The catalog family registration view `v`'s slot `i` stands for: a family slot's family, an exact
-/// scalar slot's type's; `None` for a polymorphic or container slot, which an unknown argument does
-/// not adopt a family of.
-fn slot_family_name(v: ReservedView, i: usize) -> Option<&'static str> {
+/// The catalog slot registration view `v`'s slot `i` stands for: a family slot's family, an exact
+/// slot's type's ([`sig_catalog_slot`]: a role type's group, a non-role type's name); `None` for a
+/// polymorphic or container slot, which an unknown argument does not adopt a type of.
+fn slot_catalog_name(v: ReservedView, i: usize) -> Option<&'static str> {
     if let Some(g) = v.generic {
         let sl = &g.slots[i];
-        match sl.kind {
-            GenSlotKind::Family => return Some(sl.family),
-            GenSlotKind::Exact if sl.ctype.is_none() => {}
-            _ => return None,
-        }
+        // A generic registration's exact slot carries its type itself (its `arg_types` entry is a
+        // placeholder).
+        return match sl.kind {
+            GenSlotKind::Family => Some(sl.family),
+            GenSlotKind::Exact if sl.ctype.is_none() => sig_catalog_slot(&sl.sig),
+            _ => None,
+        };
     }
-    arg_family(&builtin_sig_resolved(&v.arg_types[i]))
+    sig_catalog_slot(&v.arg_types[i])
 }
 
 /// Bind registration view `v`'s polymorphic slots over the call's arguments (`args`, resolved to
@@ -421,7 +423,7 @@ pub(crate) fn settle_reserved_call(
             tys[i] = ct.clone();
             continue;
         }
-        let Some(st) = slot_family_name(v, i).and_then(family_param_type) else {
+        let Some(st) = slot_catalog_name(v, i).and_then(slot_param_type) else {
             continue;
         };
         if literal || matches!(args[i], Expr::Param(_, _)) {
@@ -606,14 +608,14 @@ mod tests {
     use super::*;
     use crate::engine_kernel::volatility_name;
 
-    /// Every argument type tuple of function row `o`: the cross product of its families' member
-    /// types.
+    /// Every argument type tuple of function row `o`: the cross product of its slots' member types
+    /// (`slot_members`: a role group's, or the one non-role type a slot names).
     fn row_tuples(o: &OperatorDesc) -> Vec<Vec<ResolvedType>> {
         let mut out: Vec<Vec<ResolvedType>> = vec![Vec::new()];
         for fam in o.arg_families {
             let mut next = Vec::new();
             for prefix in &out {
-                for st in family_members(fam).0 {
+                for st in slot_members(fam) {
                     let mut t = prefix.clone();
                     t.push(builtin_sig_resolved(&st));
                     next.push(t);

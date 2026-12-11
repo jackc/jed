@@ -61,9 +61,6 @@ pub(crate) struct EngineCodec {
     /// A cast of a value of the type into the type is its operand, with no cast node
     /// (PostgreSQL's), where an inline built-in's otherwise keeps its node (its cost).
     pub(crate) cast_identity_bare: bool,
-    /// The SQLSTATE of a cast into the type from a source with no cast: `None` for jed's
-    /// forbidden-cast 42804, or PostgreSQL's 42846 (jsonpath.md §1).
-    pub(crate) cast_refusal: Option<SqlState>,
     /// A bare string literal an `INSERT ... SELECT` list projects adapts to a column of the type,
     /// read by its input when the statement is analyzed (grammar.md §24) — the datetime codecs'. A
     /// built-in type whose codec does not say so takes the literal as text (42804) when its values
@@ -173,7 +170,6 @@ fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
         session_input: None,
         zone_input: None,
         cast_identity_bare: false,
-        cast_refusal: None,
         select_literal: false,
         stored_valid: None,
         inline_typmod: None,
@@ -351,11 +347,9 @@ fn bind_codec_code(c: &mut EngineCodec) {
             c.value_kind = Some(InlineKind::JsonPath);
             // A cast or a literal compiles under the session's casing table (its like_regex `i`
             // flag folds the pattern), and a cast's per-row compile is metered as jsonpath_compile
-            // (jsonpath.md §7). As PostgreSQL's: an identity cast is its operand, and a source with
-            // no cast is 42846.
+            // (jsonpath.md §7). As PostgreSQL's, an identity cast is its operand.
             c.session_input = Some(crate::jsonpath::jsonpath_session_input);
             c.cast_identity_bare = true;
-            c.cast_refusal = Some(SqlState::CannotCoerce);
         }
         _ => {}
     }

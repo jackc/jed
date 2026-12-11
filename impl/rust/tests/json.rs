@@ -77,20 +77,6 @@ fn jsonb_index_and_unique_are_unsupported() {
     );
 }
 
-/// Casting a non-text/json/jsonb source to json/jsonb is `42804` (jed's invalid-cast convention,
-/// like "cannot cast boolean to X") — a documented divergence from PostgreSQL, which reports
-/// `42846` (cannot_coerce: cannot cast type integer to jsonb). The supported JSON cast matrix
-/// (json↔jsonb, json/jsonb→text, text→json/jsonb) is oracle-clean in suites/json/json_casts.test.
-#[test]
-fn invalid_json_cast_source_is_42804() {
-    let mut db = Database::create_memory(MemoryOptions::default())
-        .unwrap()
-        .session(SessionOptions::default());
-    assert_eq!(err(&mut db, "SELECT 5::jsonb"), "42804");
-    assert_eq!(err(&mut db, "SELECT (1.5)::json"), "42804");
-    assert_eq!(err(&mut db, "SELECT true::jsonb"), "42804");
-}
-
 /// `jsonb_pretty` renders the PG indented multi-line form (4-space indent, one space after `:`, a
 /// container ALWAYS multi-lines — an empty `{}` is `{` newline `}`). Pinned against the postgres:18
 /// oracle; the multi-line output can't live in the line-based corpus.

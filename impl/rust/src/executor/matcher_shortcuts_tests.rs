@@ -389,7 +389,7 @@ fn entry_families(e: &HostFunction) -> Vec<String> {
                     }
                     .to_string();
                 }
-                _ => arg_family(&builtin_sig_resolved(&v.arg_types[i])),
+                _ => sig_catalog_slot(&v.arg_types[i]),
             };
             fam.unwrap_or("").to_string()
         })

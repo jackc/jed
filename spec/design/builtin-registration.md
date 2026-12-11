@@ -44,7 +44,7 @@
 > element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
 > (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
 > input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
-> opened to hosts (6d)); 6a and 6b are built in Go (2026-12-11), the rest not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> opened to hosts (6d)); 6a and 6b are built in every core (2026-12-11), the rest not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -3038,6 +3038,37 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         deferrals. Oracle not reachable when built: the changed and added records are unchecked.
         Rust and TypeScript follow.
 
+        *6a built (TypeScript, 2026-12-11).* As Go's: `castMissingError` (the former
+        `enumCastError`, resolve.ts) and `pgCastUnbuilt` serve every site above, `castFromRefusal`
+        and `castRefusal` (`EngineCodec`, `HostTypeEntry`, `Preload`) are gone, the boolean target
+        skips the `i32` context for an integer literal beyond `i32` (`intLiteralBeyondInt32`), and a
+        `cannot_coerce` at a cast node is located at the `::` or `CAST`. The TS unit tests that
+        pinned the old codes moved to the corpus (cast_bool_int's three, json's invalid source,
+        datetime_conversions' forbidden source, cast_array_runtime's element pair);
+        cast_text_string_native's forbidden-source test became the `0A000` deferral test;
+        host_types and the golden's definition-without-its-function read `42846`. Probe: every source (typed column and
+        literal of each built-in, arrays, ranges, enum, composite, bare literals, `NULL`, `$1`,
+        constants) cast to every target, 7,893 statements: 5,228 change against the parent
+        commit, and every outcome (SQLSTATE, message, position) equals Go's.
+
+        *6a built (Rust, 2026-12-11; the last core).* As Go's: `cast_missing_error` (the former
+        `enum_cast_error`, resolve_func.rs) and `pg_cast_unbuilt` serve every site above;
+        `cast_from_refusal` and the codec's `cast_refusal` are gone; the boolean target skips the
+        `i32` context for an integer literal beyond `i32` (`int_literal_beyond_i32`); a
+        `CannotCoerce` at a cast node is located at the `::` or `CAST`; and the element-wise array
+        cast looks up the element pair's casts.toml row for a built-in entry target too, so an
+        unrun row (`date[]` → `timestamp[]`) is `0A000`. The Rust tests that pinned the old codes
+        moved to the corpus (cast_bool_int's three, json's invalid source, datetime_conversions'
+        forbidden source, cast_array_runtime's element pair); cast_text_string_native's
+        forbidden-source test became the `0A000` deferral test (`unbuilt_postgresql_cast_is_0a000`);
+        host_types and the golden's definition-without-its-function read `42846`. Probe: every
+        source (typed column and literal of each built-in, arrays, ranges, enum, composite, bare
+        literals, `NULL`, `$1`) cast to every target, 10,631 statements in memory and file mode:
+        7,090 change against the parent commit, and every outcome (SQLSTATE, message, position)
+        equals Go's; the 36,787-statement corpus extract changes only in records the corpus now
+        expects. One message moves with the code: a JSON_VALUE/JSON_QUERY behavior expression of a
+        type with no cast reads `cannot cast type i32 to jsonb`, as Go's.
+
         **6b. The family binding dissolves for non-role types (A-1).** A family other than the
         role groups has one member (verify.rb checks it over catalog.toml `arg_families` and
         kernels.toml `families`); a slot naming it is an exact slot of that member's entry
@@ -3077,6 +3108,45 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         constants (7,748 calls), and host functions over every `family:` slot, overloaded,
         mixed and promoted. Rust and TypeScript follow; their `literal_adapts` lists omit `time`
         too.
+
+        *6b built (TypeScript, 2026-12-11).* As Go's: `Preload.family` and the entry's `family` are
+        gone, `typeSlotEntry` (host_type.ts, the former `familyEntryOf`) maps a non-role built-in's
+        name to its entry, `slotMatches`, `slotParamType` and `catalogSlotOf` (executor.ts) read
+        catalog slots and `slotCatalogName` (reserved_functions.ts) a reserved registration's, and
+        every catalog-slot caller goes through them (the row and aggregate kernels' attach, the
+        reserved functions' exact admission, polymorphic matching, variadic and fixed slots, host
+        slot casts, host unification, `IS DISTINCT FROM`'s row, a slot's category);
+        `LITERAL_FAMILIES` is the rule. The observable change is the same three records: TS already
+        read a bare literal into a host function's `time` slot (its `literalFits` admitted every
+        preloaded entry), so only a database definition's `time` slot moves. Probes against the
+        parent commit: every catalog row's calls (8,796 statements, with each call's EXPLAIN
+        VERBOSE) identical but for `uuidv7`'s entropy, host functions over every `family:` slot
+        (891) identical, both in memory and file mode, the database files byte-identical; each
+        statement's outcome equals Go's.
+
+        *6b built (Rust, 2026-12-11; the last core).* As Go's: `scalarless_builtin_of_family` is
+        `type_slot_entry` (host_type.rs: a non-role built-in by its name), `slot_matches`,
+        `slot_param_type`, `catalog_slot_of` and `sig_catalog_slot` (resolve_agg.rs) read catalog
+        slots and `slot_catalog_name` (reserved_functions.rs, the former `slot_family_name`) a
+        reserved registration's; every catalog-slot caller goes through them (the row and aggregate
+        kernels' attach, polymorphic matching, variadic and fixed slots, host slot casts, host
+        unification, unknown-argument adoption, a slot's category); `arg_family`, `family_matches`,
+        `family_param_type` and `family_members` serve the role groups and `numeric` only;
+        `parse_host_slot` reads `family:<non-role>` as that entry's exact slot; `literal_adapts`
+        and `literal_fits` follow the rule (a family slot reads no literal). Rust's `IS DISTINCT
+        FROM` row reads the kernel's exact types, no family. The same three `time` records move.
+        Two Rust-only fixes found on the way: `slot_catalog_name` read a generic registration's
+        placeholder `arg_types` entry for an exact slot, so `concat_ws($1, …)` and `format($1, …)`
+        typed `$1` `i64` (`42804` on a text value; `params/inference.test` adds 2 records); and an
+        engine-kernel registration's arithmetic node over non-integer operands (a database
+        function naming `time_sub`, `date_sub_interval`, `decimal_add`, …) took the integer
+        kernel's arm and panicked, now the built-in dispatch. Probes against the parent commit:
+        every catalog row's calls (8,796 statements) identical but for those two `$1` forms and
+        `uuidv7`'s entropy, host functions over every `family:` slot (891) identical but for the
+        three bare literals into a `time` slot, every arithmetic kernel named by a database
+        function (222) equal to Go's, both in memory and file mode, the database files
+        byte-identical. Resolve benchmarks (five alternating rounds against the parent commit):
+        PlanBuiltinCalls, PlanOperators, CreateMemory and DatetimeCasts within the machine's noise.
 
         **6c. Host input with a typmod and with the session (A-2, C2).** Two optional registration
         fields on a host type, each in its class's lane form (host-types §2.1):

@@ -147,9 +147,8 @@ pub(crate) fn is_polymorphic_type_name(name: &str) -> bool {
     polymorphic_slot_kind(name).is_some()
 }
 
-/// The built-in types of a scalars.toml family, the scalar members in scalar order and then the
-/// built-in with no scalar member (time: its entry, builtin-registration.md §3.6 item 5), with the
-/// family's name; empty for a name that is no family.
+/// The role types of a role group (integer, float, or a role type's own), in scalar order, with the
+/// group's name; empty for a name that is no role group.
 pub(crate) fn family_members(family: &str) -> (Vec<SigType>, &'static str) {
     let mut out = Vec::new();
     let mut name = "";
@@ -161,13 +160,17 @@ pub(crate) fn family_members(family: &str) -> (Vec<SigType>, &'static str) {
             name = f;
         }
     }
-    if let Some(e) = crate::host_type::scalarless_builtin_of_family(family)
-        && let Some(f) = arg_family(&ResolvedType::Host(e.clone()))
-    {
-        out.push(SigType::of_entry(e));
-        name = f;
-    }
     (out, name)
+}
+
+/// The types a catalog slot admits as written: a role group's members, or the one non-role type the
+/// slot names (builtin-registration.md §7 step 6c item 6b).
+#[cfg(test)]
+pub(crate) fn slot_members(slot: &str) -> Vec<SigType> {
+    if let Some(e) = crate::host_type::type_slot_entry(slot) {
+        return vec![SigType::of_entry(e)];
+    }
+    family_members(slot).0
 }
 
 /// How a generic host function's result type is decided.
@@ -232,6 +235,11 @@ pub(crate) fn parse_host_slot(hosts: &HostTypeRegistry, d: &DeclaredType) -> Res
         DeclaredType::Named(n) => n.as_str(),
     };
     if let Some(fam) = name.strip_prefix(FAMILY_SLOT_PREFIX) {
+        if let Some(e) = crate::host_type::type_slot_entry(fam) {
+            // A non-role type's family is the type alone (builtin-registration.md §7 step 6c item
+            // 6b): the slot is that type's.
+            return Ok(GenSlot::exact(SigType::of_entry(e)));
+        }
         let (members, fname) = family_members(fam);
         return match members.len() {
             0 => Err(EngineError::new(
@@ -768,12 +776,13 @@ impl Binder<'_> {
 }
 
 /// Whether a bare string literal may be read as a value of a non-polymorphic slot in the literal
-/// retry (functions.md §9.1): a host type's input, a family `literal_adapts` admits, or an array or
-/// range slot's input — `'{a,b}'` into `text[]`, `'[1,5)'` into `int8range`, as PostgreSQL coerces
-/// an unknown literal to its slot's type (builtin-registration.md §3.1 item 5).
+/// retry (functions.md §9.1): a host or non-role built-in type's input, text's, or an array or range
+/// slot's input — `'{a,b}'` into `text[]`, `'[1,5)'` into `int8range`, as PostgreSQL coerces an
+/// unknown literal to its slot's type (builtin-registration.md §3.1 item 5). A family slot (integer,
+/// float) reads none.
 fn literal_fits(sl: &GenSlot) -> bool {
     if sl.kind == GenSlotKind::Family {
-        return literal_adapts(sl.family);
+        return false;
     }
     if sl.ctype.is_some() {
         return true;
@@ -781,7 +790,7 @@ fn literal_fits(sl: &GenSlot) -> bool {
     if sl.sig.is_host() {
         return true;
     }
-    arg_family(&builtin_sig_resolved(&sl.sig)).is_some_and(literal_adapts)
+    sig_catalog_slot(&sl.sig).is_some_and(literal_adapts)
 }
 
 /// Price a typed argument into a concrete, container or family slot: the cost, the type it takes,

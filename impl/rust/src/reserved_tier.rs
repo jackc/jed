@@ -35,8 +35,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 use crate::executor::HostCallForm;
 use crate::executor::{
     AggregateKernel, FuncKind, KernelArgSlot, ResolvedType, ResolverHook, RowKernel, WindowKernel,
-    family_matches, is_array_slot, is_element_slot, is_ordered_set_aggregate_name,
-    is_range_ctor_name, kernel_binder, polymorphic_slot_kind, register_resolver_hooks,
+    is_array_slot, is_element_slot, is_ordered_set_aggregate_name, is_range_ctor_name,
+    kernel_binder, polymorphic_slot_kind, register_resolver_hooks, slot_matches,
     window_kernel_plan,
 };
 use crate::extension::{ExtensionRegistry, HostFunction};
@@ -283,7 +283,7 @@ impl ReservedTier {
                         .arg_families
                         .iter()
                         .zip(types.iter())
-                        .all(|(f, st)| family_matches(f, &builtin_sig_resolved(st)));
+                        .all(|(f, st)| slot_matches(f, &builtin_sig_resolved(st)));
                     // A row narrowed to exact argument types (catalog.toml arg_types) runs at those
                     // alone.
                     if admits && (o.arg_types.is_empty() || o.arg_types == b.types) {
@@ -389,7 +389,7 @@ impl ReservedTier {
                 let attach = match &types {
                     None => a.arg_families == b.types,
                     Some(types) => {
-                        family_matches(a.arg_families[0], &builtin_sig_resolved(&types[0]))
+                        slot_matches(a.arg_families[0], &builtin_sig_resolved(&types[0]))
                     }
                 };
                 if attach {

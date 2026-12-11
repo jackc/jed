@@ -5,8 +5,8 @@
 //!   (a) array → text is EXPLICIT-only — an assignment/implicit context stays 42804 (stricter than
 //!       PG's assignment-cast-to-text, the same convention as uuid/json → text);
 //!   (b) the jed-only element casts uuid⇄bytea, which SUCCEED where PG errors (42846);
-//!   (c) the forbidden scalar element pair → 42804 (jed's strict-matrix convention; PG reports
-//!       42846) and a composite-element array cast → 0A000;
+//!   (c) a composite-element array cast → 0A000 (an element pair with no cast is 42846, in
+//!       `suites/cast/missing_cast.test`);
 //!   (d) runtime text → f32[]/f64[] element casts, kept out of the corpus because the float renderer
 //!       is in the determinism-exception ledger.
 
@@ -82,19 +82,14 @@ fn uuid_array_to_bytea_array_and_back() {
     );
 }
 
-// --- (c) forbidden scalar element pair (42804) + composite-element array cast (0A000) -------------
+// --- (c) a composite-element array cast (0A000) --------------------------------------------------
 
 #[test]
 fn forbidden_element_pairs() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
-    // A scalar element pair with no cast between the element types → 42804 (jed's strict-matrix
-    // convention; PG reports 42846). i32 → timestamp has no cast.
-    assert_eq!(
-        err(&mut db, "SELECT (ARRAY[1,2,3]::i32[])::timestamp[]"),
-        "42804",
-    );
+    // (A scalar element pair with no cast is 42846, as PostgreSQL: suites/cast/missing_cast.test.)
     // A composite-element array cast is the deferred composite cast surface → 0A000.
     db.query_outcome("CREATE TYPE addr AS (street text, zip i32)", &[])
         .unwrap();

@@ -83,10 +83,13 @@ fn run_with(db: &Database, sql: &str, params: &[Value]) -> String {
 
 /// The SQLSTATE of running `sql` (empty on success).
 /// The error a host-type mismatch reports: a comparison's operator error, 42883
-/// (error-fields.md §10.2), or 42804 for an assignment, a cast or a non-boolean condition.
+/// (error-fields.md §10.2), a cast's missing cast, 42846 (as PostgreSQL), or 42804 for an
+/// assignment or a non-boolean condition.
 fn mismatch_code(sql: &str) -> &'static str {
     if sql.starts_with("SELECT ") && sql.contains(" = ") {
         "42883"
+    } else if sql.starts_with("SELECT ") && (sql.contains("::") || sql.contains("CAST(")) {
+        "42846"
     } else {
         "42804"
     }

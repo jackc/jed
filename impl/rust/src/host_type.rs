@@ -778,11 +778,9 @@ pub struct HostTypeEntry {
     /// other entry.
     pub(crate) value_kind: Option<InlineKind>,
     /// Its codec's cast rules ([`crate::engine_codec::EngineCodec`]): `jsonpath`'s session-aware,
-    /// metered compile, its node-free identity cast and its 42846 refusal (builtin-registration.md
-    /// §3.6 item 5).
+    /// metered compile and its node-free identity cast (builtin-registration.md §3.6 item 5).
     pub(crate) session_input: Option<SessionInput>,
     pub(crate) cast_identity_bare: bool,
-    pub(crate) cast_refusal: Option<SqlState>,
     /// Its codec's input under the session's time zone (`timestamptz`'s,
     /// [`crate::engine_codec::EngineCodec`]); `None` for every other entry.
     pub(crate) zone_input: Option<ZoneInput>,
@@ -876,7 +874,6 @@ impl HostTypeEntry {
             session_input: None,
             zone_input: None,
             cast_identity_bare: false,
-            cast_refusal: None,
             select_literal: false,
             stored_valid: None,
             inline_typmod: None,
@@ -1267,7 +1264,6 @@ impl HostTypeEntry {
             session_input: self.session_input,
             zone_input: self.zone_input,
             cast_identity_bare: self.cast_identity_bare,
-            cast_refusal: self.cast_refusal,
             select_literal: self.select_literal,
             stored_valid: self.stored_valid,
             inline_typmod: self.inline_typmod,
@@ -1566,7 +1562,6 @@ impl HostType {
             session_input: None,
             zone_input: None,
             cast_identity_bare: false,
-            cast_refusal: None,
             select_literal: false,
             stored_valid: None,
             inline_typmod: None,
@@ -1617,7 +1612,6 @@ impl HostType {
         e.session_input = c.session_input;
         e.zone_input = c.zone_input;
         e.cast_identity_bare = c.cast_identity_bare;
-        e.cast_refusal = c.cast_refusal;
         e.select_literal = c.select_literal;
         e.stored_valid = c.stored_valid;
         e.inline_typmod = c.inline_typmod;
@@ -1853,16 +1847,12 @@ pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
     names.get(name).map(|&i| &builtins().entries[i])
 }
 
-/// The built-in type with no scalar member whose catalog family is `family` (`uuid`, `bytea`, `json`,
-/// `jsonb`:
-/// builtin-registration.md §3.6 item 5), if any: the type a slot of that family names is the entry
-/// alone.
-pub(crate) fn scalarless_builtin_of_family(family: &str) -> Option<&'static HostEntry> {
-    builtin_types()
-        .iter()
-        .filter(|t| t.builtin.is_some_and(|r| r.family == family))
-        .filter_map(|t| t.interned.as_ref())
-        .find(|e| e.scalarless_builtin())
+/// The non-role built-in type named `slot` (`uuid`, `date`, `json`, …: builtin-registration.md §3.6
+/// item 5), if any: a catalog slot naming it is that entry's exact slot (§7 step 6c item 6b), as a
+/// host function's `family:uuid` is. The role types (D6) are not among them: a slot naming one of
+/// their groups is a family slot.
+pub(crate) fn type_slot_entry(slot: &str) -> Option<&'static HostEntry> {
+    scalarless_builtin_named(slot).filter(|e| e.name == slot)
 }
 
 /// The built-in type named `name` that has no scalar member (`uuid`, `bytea`, `json`, `jsonb`:
@@ -2636,7 +2626,6 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         session_input: None,
         zone_input: None,
         cast_identity_bare: false,
-        cast_refusal: None,
         select_literal: false,
         stored_valid: None,
         inline_typmod: None,
@@ -4694,14 +4683,12 @@ mod tests {
         assert_eq!(jpsig, SigType::of_entry(jpe));
         assert!(jpsig.scalarless_builtin().is_some_and(|e| e.is_jsonpath()));
         assert!(jpe.session_input.is_some() && jpe.cast_identity_bare);
-        assert_eq!(jpe.cast_refusal, Some(SqlState::CannotCoerce));
         for e in [json_entry(), jsonb_entry()] {
             assert!(
                 e.session_input.is_none() && !e.cast_identity_bare,
                 "{}",
                 e.name
             );
-            assert_eq!(e.cast_refusal, None, "{}", e.name);
         }
         for e in [json_entry(), jsonb_entry(), jsonpath_entry()] {
             assert!(!e.select_literal_adapts(), "{}", e.name);

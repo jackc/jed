@@ -1205,9 +1205,9 @@ pub(crate) fn match_host_literal<'r>(
             |i: usize, slot: &SigType| sig_of_resolved(&tys[i]).is_some_and(|t| &t == slot);
         let matched = arg_types.iter().enumerate().all(|(i, slot)| {
             if literals[i] {
-                // A literal is read by a host type's input, or a scalar family's.
-                slot.is_host()
-                    || arg_family(&builtin_sig_resolved(slot)).is_some_and(literal_adapts)
+                // A literal is read by a host type's input, or a catalog slot's
+                // (literal_adapts).
+                slot.is_host() || sig_catalog_slot(slot).is_some_and(literal_adapts)
             } else if unknown[i] || is_exact(i, slot) {
                 true
             } else {
@@ -1403,7 +1403,7 @@ pub(crate) fn family_category(fam: &str) -> (u8, bool) {
     if fam.starts_with("any") {
         return (b'P', false);
     }
-    family_param_type(fam).map_or((b'U', false), |t| type_category(&t))
+    slot_param_type(fam).map_or((b'U', false), |t| type_category(&t))
 }
 
 /// Whether `e` is a bare integer or decimal constant argument.
@@ -1900,10 +1900,10 @@ pub(crate) fn bare_string_literals(args: &[Expr]) -> Option<Vec<bool>> {
 }
 
 /// Whether a VARIADIC function's FIXED parameter (concat_ws's separator, format's format string)
-/// admits an argument of type `t`: its family, or an untyped NULL, which is the NULL of that family
-/// (functions.md §9.1).
+/// admits an argument of type `t`: its slot ([`slot_matches`]), or an untyped NULL, which is the NULL
+/// of that slot (functions.md §9.1).
 fn fixed_slot_matches(slot: &str, t: &ResolvedType) -> bool {
-    matches!(t, ResolvedType::Null) || family_matches(slot, t)
+    matches!(t, ResolvedType::Null) || slot_matches(slot, t)
 }
 
 /// The 42804 raised when a `VARIADIC` operand is not an array (array-functions.md §12 / §7).
@@ -1967,7 +1967,7 @@ pub(crate) fn resolve_variadic_func(
                 match &t {
                     ResolvedType::Array(elem) => {
                         // "any" accepts any element type; a concrete variadic family must match.
-                        if var_family != "any" && !family_matches(var_family, elem) {
+                        if var_family != "any" && !slot_matches(var_family, elem) {
                             return Err(no_func_overload(name));
                         }
                     }
@@ -2015,7 +2015,7 @@ pub(crate) fn resolve_variadic_func(
             if !(if i < k - 1 {
                 fixed_slot_matches(slot, &t)
             } else {
-                family_matches(slot, &t)
+                slot_matches(slot, &t)
             }) {
                 return Err(no_func_overload(name));
             }
@@ -5485,42 +5485,6 @@ pub(crate) fn resolved_type_of_col(ty: &Type, db: &Engine) -> ResolvedType {
     }
 }
 
-/// The refusal of a cast from a value of kind `k` to `target` with no cast: the JSON value kinds
-/// (json, jsonb, jsonpath) share one `0A000` wording (json.md §6), whichever type carries them; a
-/// time casts only to text/bpchar, interval and time (`42804`, time.md §7); a cast from an interval
-/// to anything else is deferred (`0A000`).
-pub(crate) fn cast_from_refusal(
-    k: Option<crate::host_type::InlineKind>,
-    target: &str,
-) -> EngineError {
-    use crate::host_type::InlineKind;
-    match k {
-        Some(InlineKind::Json | InlineKind::Jsonb | InlineKind::JsonPath) => EngineError::new(
-            SqlState::FeatureNotSupported,
-            "casting a json value is not supported yet",
-        ),
-        Some(InlineKind::Time) => type_error(format!("cannot cast time to {target}")),
-        // A cast from an interval to anything but text, bpchar, time and interval is deferred.
-        Some(InlineKind::Interval) => EngineError::new(
-            SqlState::FeatureNotSupported,
-            "casting from an interval type is not supported yet",
-        ),
-        // A cast from a date to anything but text, bpchar, timestamp, timestamptz and date is
-        // deferred (date.md §6).
-        Some(InlineKind::Date) => EngineError::new(
-            SqlState::FeatureNotSupported,
-            "casting from a date type is not supported yet",
-        ),
-        // A cast from a timestamp or a timestamptz to anything but text, bpchar, the datetime types
-        // and itself is deferred (timestamp.md §3).
-        Some(InlineKind::Timestamp | InlineKind::Timestamptz) => EngineError::new(
-            SqlState::FeatureNotSupported,
-            "casting from a timestamp type is not supported yet",
-        ),
-        _ => unreachable!("no cast refusal for this value kind"),
-    }
-}
-
 /// The resolved (static) type of a column of scalar type `ty`.
 pub(crate) fn resolved_type_of(ty: ScalarType) -> ResolvedType {
     if ty.is_text() {
@@ -6455,7 +6419,7 @@ fn resolve_array_cast_target(
     // (runtime text→T[]); an array of the SAME element type is the identity (no node);
     // an array of a DIFFERENT element type is an element-wise array→array cast (each
     // element through the scalar cast, when the element pair is castable); a non-literal
-    // NULL adapts. Any other source is a 42804 datatype mismatch.
+    // NULL adapts. Any other source has no cast (42846).
     let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
     let result_rt = ResolvedType::Array(Box::new(elem_rt.clone()));
     return match ity {
@@ -6515,7 +6479,7 @@ fn resolve_array_cast_target(
                     | (ResolvedType::Enum(_), ColType::Scalar(ScalarType::Text))
             );
             if !ok {
-                return Err(enum_cast_error(&ity, &format!("{base}[]")));
+                return Err(cast_missing_error(&ity, &format!("{base}[]")));
             }
             params.nonimmutable = true;
             Ok((
@@ -6546,10 +6510,13 @@ fn resolve_array_cast_target(
                 }
                 None => None,
             };
-            let entry = match (&src_sig, &elem_col) {
-                (Some(src), ColType::Scalar(tgt_s)) => host_registry(scope)
-                    .hosts
-                    .lookup_cast(src, &SigType::Scalar(*tgt_s)),
+            let tgt_sig = match &elem_col {
+                ColType::Scalar(tgt_s) => Some(SigType::Scalar(*tgt_s)),
+                ColType::Host(_) => sig_of_resolved(&elem_rt),
+                _ => None,
+            };
+            let entry = match (&src_sig, &tgt_sig) {
+                (Some(src), Some(tgt)) => host_registry(scope).hosts.lookup_cast(src, tgt),
                 _ => None,
             };
             if let Some(e) = entry
@@ -6569,12 +6536,22 @@ fn resolve_array_cast_target(
                     result_rt,
                 ));
             }
+            let castable = matches!(&elem_col, ColType::Scalar(tgt_s)
+                if tgt_s.is_text_like()
+                    || src_scalar.is_some_and(|s| scalar_pair_castable(s, *tgt_s)));
+            if entry.is_some() && !castable {
+                // The element pair has a cast (casts.toml) the element-wise cast does not run yet
+                // (date[] → timestamp[]): a deferral, not a missing cast.
+                return Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    format!(
+                        "casting {} to {base}[] is not supported yet",
+                        ity.type_name()
+                    ),
+                ));
+            }
             match (&src_sig, &elem_col) {
-                (Some(_), ColType::Scalar(tgt_s))
-                    if entry.is_some()
-                        && (tgt_s.is_text_like()
-                            || src_scalar.is_some_and(|s| scalar_pair_castable(s, *tgt_s))) =>
-                {
+                (Some(_), ColType::Scalar(tgt_s)) if entry.is_some() => {
                     // timestamptz elements render in the session zone (STABLE).
                     params.nonimmutable |= src_elem.is_timestamptz() && tgt_s.is_text();
                     Ok((
@@ -6590,22 +6567,22 @@ fn resolve_array_cast_target(
                 }
                 // A composite element on either side is the composite cast surface
                 // (0A000 — composite casts are deferred, composite.md §8/§12).
-                (None, _) | (_, ColType::Composite { .. }) => Err(EngineError::new(
-                    SqlState::FeatureNotSupported,
-                    "casting between composite-element arrays is not supported yet".to_string(),
-                )),
-                // Both elements are scalars but no cast exists between them — forbidden
-                // (42804, jed's strict-matrix convention; PG reports 42846).
-                _ => Err(type_error(format!(
-                    "cannot cast {} to {base}[]",
-                    ity.type_name()
-                ))),
+                _ if matches!(**src_elem, ResolvedType::Composite(_))
+                    || matches!(elem_col, ColType::Composite { .. }) =>
+                {
+                    Err(EngineError::new(
+                        SqlState::FeatureNotSupported,
+                        "casting between composite-element arrays is not supported yet".to_string(),
+                    ))
+                }
+                // No cast exists between the elements: PostgreSQL's 42846 (or a deferral of a
+                // cast PostgreSQL has, jsonb[] → i32[]).
+                _ => Err(cast_missing_error(&ity, &format!("{base}[]"))),
             }
         }
-        _ => Err(type_error(format!(
-            "cannot cast {} to {base}[]",
-            ity.type_name()
-        ))),
+        // A non-array source: no cast to an array, as PostgreSQL (bpchar's I/O cast is a
+        // deferral).
+        _ => Err(cast_missing_error(&ity, &format!("{base}[]"))),
     };
 }
 
@@ -6647,7 +6624,8 @@ fn resolve_range_cast_target(
     }
     // A runtime operand: a range of the SAME element type is the identity (no node — the
     // array branch's rule, so `ROW(int4range(1,3), 1)::rr` casts its field), and a
-    // non-literal NULL adapts; every other source stays the documented 0A000 narrowing.
+    // non-literal NULL adapts; a runtime text is the documented 0A000 narrowing (PostgreSQL's I/O
+    // cast), and every other source has no cast (42846, a range of another element type included).
     let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
     let result_rt = ResolvedType::Range(Box::new(elem_rt.clone()));
     match ity {
@@ -6655,7 +6633,8 @@ fn resolve_range_cast_target(
         ResolvedType::Range(ref src_elem) if **src_elem == elem_rt => {
             return Ok((rinner, result_rt));
         }
-        _ => {}
+        ResolvedType::Text | ResolvedType::Bpchar => {}
+        _ => return Err(cast_missing_error(&ity, &result_rt.type_name())),
     }
     return Err(EngineError::new(
         SqlState::FeatureNotSupported,
@@ -6717,7 +6696,7 @@ fn resolve_enum_cast_target(
                 target_rt,
             ))
         }
-        _ => Err(enum_cast_error(&ity, &et.name)),
+        _ => Err(cast_missing_error(&ity, &et.name)),
     };
 }
 
@@ -6961,13 +6940,20 @@ fn locate_node_error(err: EngineError, e: &Expr) -> EngineError {
         // input error points at the literal.
         Expr::Literal(Literal::Text(_), pos) => *pos,
         // A cast's unknown target type points at the type name; a cast with no conversion for its
-        // operand type at the `::` / `CAST` token (PostgreSQL's 42846, jed's 42804).
+        // operand type at the `::` / `CAST` token (42846, as PostgreSQL; a 42804 of the operand's).
         Expr::Cast { type_pos, .. } | Expr::TypedLiteral { type_pos, .. }
             if err.state == SqlState::UndefinedObject =>
         {
             *type_pos
         }
-        Expr::Cast { cast_pos, .. } if err.state == SqlState::DatatypeMismatch => *cast_pos,
+        Expr::Cast { cast_pos, .. }
+            if matches!(
+                err.state,
+                SqlState::DatatypeMismatch | SqlState::CannotCoerce
+            ) =>
+        {
+            *cast_pos
+        }
         // EXTRACT is PostgreSQL's `extract(…)` function: a source type with none is its lookup failure.
         Expr::Extract { pos, .. } if err.state == SqlState::UndefinedFunction => *pos,
         _ => SrcPos::NONE,
@@ -7840,13 +7826,13 @@ fn resolve_node(
                     // the context only for a parameter leaves all existing CAST behavior untouched.
                     let inner_ctx = if matches!(inner.as_ref(), Expr::Param(_, _)) {
                         Some(target)
-                    } else if target.is_bool() {
+                    } else if target.is_bool() && !int_literal_beyond_i32(inner) {
                         // A boolean TARGET accepts only an i32 source (the boolean cast slice). An untyped
                         // integer literal operand therefore adapts to i32 — `CAST(5 AS boolean)` / `5::boolean`
                         // — matching PG (a bare `5` is int4, then int4→bool). Without this the literal would
-                        // default to i64 and the i64→boolean pair is forbidden. A column/expression operand
-                        // ignores this literal context and keeps its own type (an i64 column → 42804). A
-                        // literal beyond i32 range then traps 22003 (PG says 42846 — a documented divergence).
+                        // default to i64, which has no cast to boolean. A column/expression operand ignores
+                        // this literal context and keeps its own type, and so does a literal beyond i32 range,
+                        // which is i64 (PostgreSQL's int8) and has no cast to boolean (42846, as PostgreSQL).
                         Some(ScalarType::Int32)
                     } else {
                         None
@@ -7857,8 +7843,7 @@ fn resolve_node(
                     // source (the eval maps 0→false, nonzero→true); a boolean SOURCE produces an i32 (true→1,
                     // false→0). Both are handled here, ahead of the generic numeric cast logic below — the
                     // generic `result_ty` assumes an int/decimal/float target, so a boolean target must not
-                    // fall through. A bool⇄i16 / bool⇄i64 pair is a forbidden 42804 (jed's datatype-mismatch
-                    // convention; PG reports 42846 — a documented divergence, casts.toml).
+                    // fall through. A bool⇄i16 / bool⇄i64 pair has no cast (42846, as PostgreSQL).
                     if target.is_bool() {
                         return match ity {
                             // A runtime `text` source is the runtime-text-cast slice (grammar.md §36): the
@@ -7882,13 +7867,9 @@ fn resolve_node(
                                 },
                                 ResolvedType::Bool,
                             )),
-                            ResolvedType::Enum(_) => {
-                                Err(enum_cast_error(&ity, target.canonical_name()))
-                            }
-                            _ => Err(type_error(format!(
-                                "cannot cast {} to boolean",
-                                ity.type_name()
-                            ))),
+                            // Any other source has no cast to boolean (42846, as PostgreSQL; jsonb's
+                            // is a deferral).
+                            _ => Err(cast_missing_error(&ity, "boolean")),
                         };
                     }
                     if matches!(ity, ResolvedType::Bool) {
@@ -7907,10 +7888,9 @@ fn resolve_node(
                                 ResolvedType::Int(ScalarType::Int32),
                             ));
                         }
-                        return Err(type_error(format!(
-                            "cannot cast boolean to {}",
-                            target.canonical_name()
-                        )));
+                        // boolean → i32 is the one boolean-source cast; any other target has none
+                        // (42846).
+                        return Err(cast_missing_error(&ity, target.canonical_name()));
                     }
                     match ity {
                         // int→int (range check), int→decimal (widen), decimal→int (explicit, round),
@@ -7932,51 +7912,18 @@ fn resolve_node(
                         // is non-literal (a column / expression). Fall through to the numeric `Cast` node.
                         // A bpchar source reads its padded string the same way (bpchar.md §6).
                         ResolvedType::Text | ResolvedType::Bpchar => {}
-                        // An enum casts only to text / varchar / itself (enum.md §2): 42846.
-                        ResolvedType::Enum(_) => {
-                            return Err(enum_cast_error(&ity, target.canonical_name()));
-                        }
-                        // So is casting FROM a host type (bytea and uuid among them, the preloaded ones —
-                        // host-types.md §2.2) with no registered cast to the target
-                        // (layout-classes.md §13.1; resolve_host_cast resolved every cast that exists).
-                        // An inline built-in with no scalar member (json, jsonb, jsonpath, time) words
-                        // its refusal as its scalar did (json.md §6, time.md §7), by its values' kind.
-                        ResolvedType::Host(ref h) if h.inline_scalarless().is_some() => {
-                            return Err(cast_from_refusal(h.value_kind, target.canonical_name()));
-                        }
-                        ResolvedType::Host(ref h) => {
-                            return Err(EngineError::new(
-                                SqlState::FeatureNotSupported,
-                                format!("casting from {} is not supported yet", h.name),
-                            ));
-                        }
-                        // A composite casts only to text or a composite (composite.md §8): a numeric
-                        // target is a forbidden pair (42846 cannot_coerce, as PostgreSQL).
-                        ResolvedType::Composite(_) => {
-                            return Err(EngineError::new(
-                                SqlState::CannotCoerce,
-                                format!(
-                                    "cannot cast type {} to {}",
-                                    ity.type_name(),
-                                    target.canonical_name()
-                                ),
-                            ));
-                        }
-                        // Casting FROM an array (array→text, element-wise array→array) is deferred
-                        // (spec/design/array.md §7/§12).
-                        ResolvedType::Array(_) => {
-                            return Err(EngineError::new(
-                                SqlState::FeatureNotSupported,
-                                "casting an array value is not supported yet",
-                            ));
-                        }
-                        // Casting FROM a range (range→text, range→range) is deferred (ranges.md §5/§10);
-                        // a range cast TARGET is handled above (the string-literal form).
-                        ResolvedType::Range(_) => {
-                            return Err(EngineError::new(
-                                SqlState::FeatureNotSupported,
-                                "casting a range value is not supported yet",
-                            ));
+                        // A source of any other kind has no cast to a numeric target (42846, as
+                        // PostgreSQL; builtin-registration.md §7 step 6c item 6, 6a): an enum (enum.md
+                        // §2), a composite (composite.md §8), an array, a range, or a host type with no
+                        // registered cast (resolve_host_cast resolved every cast that exists). bytea's
+                        // and jsonb's PostgreSQL casts to the numeric types are deferrals (0A000,
+                        // pg_cast_unbuilt).
+                        ResolvedType::Enum(_)
+                        | ResolvedType::Host(_)
+                        | ResolvedType::Composite(_)
+                        | ResolvedType::Array(_)
+                        | ResolvedType::Range(_) => {
+                            return Err(cast_missing_error(&ity, target.canonical_name()));
                         }
                     }
                     let result_ty = if target.is_decimal() {
@@ -9588,13 +9535,45 @@ pub(crate) fn collated_or_value_cmp(
     }
 }
 
-/// The `42846` cannot_coerce of a cast between an enum and a type it has no cast to — every type
-/// but text, varchar, and itself (spec/design/enum.md §2), as in PostgreSQL.
-pub(crate) fn enum_cast_error(from: &ResolvedType, to: &str) -> EngineError {
+/// The refusal of an explicit cast whose source has no cast to its target (named `to`): `42846`
+/// cannot_coerce "cannot cast type S to T", as PostgreSQL's coerce_type (builtin-registration.md §7
+/// step 6c item 6, 6a; types.md §5). A cast PostgreSQL has that jed has not built
+/// ([`pg_cast_unbuilt`]) is `0A000` instead.
+pub(crate) fn cast_missing_error(from: &ResolvedType, to: &str) -> EngineError {
+    let src = from.type_name();
+    if pg_cast_unbuilt(&src, to) {
+        return EngineError::new(
+            SqlState::FeatureNotSupported,
+            format!("casting {src} to {to} is not supported yet"),
+        );
+    }
     EngineError::new(
         SqlState::CannotCoerce,
-        format!("cannot cast type {} to {to}", from.type_name()),
+        format!("cannot cast type {src} to {to}"),
     )
+}
+
+/// Whether PostgreSQL has an explicit cast from the type named `src` to the type named `to` that
+/// jed has not built, so its refusal is a deferral, not a missing cast: the I/O casts from and to a
+/// string type, PostgreSQL 18's bytea ⇄ integer casts, and jsonb's casts to boolean and the numeric
+/// types — one array level down too, as PostgreSQL casts an array element-wise.
+fn pg_cast_unbuilt(src: &str, to: &str) -> bool {
+    let (src, to) = match (src.strip_suffix("[]"), to.strip_suffix("[]")) {
+        (Some(s), Some(t)) => (s, t),
+        _ => (src, to),
+    };
+    if src == "text" || src == "bpchar" || to == "text" || to == "bpchar" {
+        return true;
+    }
+    match src {
+        "bytea" => matches!(to, "i16" | "i32" | "i64"),
+        "i16" | "i32" | "i64" => to == "bytea",
+        "jsonb" => matches!(
+            to,
+            "boolean" | "decimal" | "i16" | "i32" | "i64" | "f32" | "f64"
+        ),
+        _ => false,
+    }
 }
 
 /// Convert a resolved operand of type `ity` to text (casts.toml, types.md §5) — the explicit
@@ -10038,4 +10017,10 @@ mod probe_tests {
             );
         }
     }
+}
+
+/// Whether `e` is an integer literal outside i32's range, which keeps its own type (i64) where an
+/// i32 context would trap it (types.md §6).
+fn int_literal_beyond_i32(e: &Expr) -> bool {
+    matches!(e, Expr::Literal(Literal::Int(n), _) if i32::try_from(*n).is_err())
 }

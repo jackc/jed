@@ -541,9 +541,11 @@ pub(crate) fn natural_common_cols(left_names: &[&str], right: &ScopeRel) -> Vec<
 // core — §5 forbids codegenning them. `registry_covers_catalog` (test) proves the bindings total
 // over the catalog.
 
-/// The argument family a resolved type satisfies, for matching a catalog `arg_families` slot.
-/// `None` for NULL: an untyped NULL matches no *concrete* family — so `abs(NULL)` / `sum(NULL)`
-/// find no overload (42883, the pre-registry behavior) — and only the wildcard "any" accepts it.
+/// The role group a resolved type belongs to, for matching a catalog slot naming a family (D6's role
+/// core: integer, float, and each other role type's own). `None` for every other type: a non-role
+/// built-in fills only its own exact slot ([`slot_matches`]), a host-registered type none, and an
+/// untyped NULL no concrete slot — so `abs(NULL)` / `sum(NULL)` find no overload (42883) — only the
+/// wildcard "any".
 pub(crate) fn arg_family(t: &ResolvedType) -> Option<&'static str> {
     match t {
         ResolvedType::Int(_) => Some("integer"),
@@ -552,22 +554,9 @@ pub(crate) fn arg_family(t: &ResolvedType) -> Option<&'static str> {
         ResolvedType::Bool => Some("boolean"),
         ResolvedType::Text => Some("text"),
         ResolvedType::Bpchar => Some("bpchar"),
-        // A preloaded type's catalog family (bytea, uuid); none for a host-registered type
-        // (host-types.md §2.2).
-        ResolvedType::Host(h) if h.is_bytea() => Some("bytea"),
-        ResolvedType::Host(h) if h.is_uuid() => Some("uuid"),
-        ResolvedType::Host(h) if h.is_timestamp() => Some("timestamp"),
-        ResolvedType::Host(h) if h.is_timestamptz() => Some("timestamptz"),
-        ResolvedType::Host(h) if h.is_date() => Some("date"),
-        ResolvedType::Host(h) if h.is_time() => Some("time"),
-        ResolvedType::Host(h) if h.is_interval() => Some("interval"),
-        ResolvedType::Host(h) if h.is_json() => Some("json"),
-        ResolvedType::Host(h) if h.is_jsonb() => Some("jsonb"),
-        ResolvedType::Host(h) if h.is_jsonpath() => Some("jsonpath"),
-        ResolvedType::Null => None,
-        // A composite/array/range is no concrete built-in argument family this slice. (A range's
-        // polymorphic `anyrange` family is matched separately by the range resolver — RF1.)
-        ResolvedType::Composite(_)
+        // NULL, a non-role built-in or host type, a container.
+        ResolvedType::Null
+        | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
         | ResolvedType::Enum(_)
@@ -575,8 +564,8 @@ pub(crate) fn arg_family(t: &ResolvedType) -> Option<&'static str> {
     }
 }
 
-/// Whether a resolved argument satisfies one catalog family slot. "any" accepts everything
-/// (NULL included); a concrete family matches only its own type.
+/// Whether a resolved argument satisfies a family slot: a role group, the numeric pseudo-family, or
+/// the wildcard "any" (which accepts everything, NULL included).
 pub(crate) fn family_matches(slot: &str, t: &ResolvedType) -> bool {
     if slot == "numeric" {
         // The pseudo-family of the two-argument statistical aggregates (aggregates.md §23): any
@@ -589,40 +578,85 @@ pub(crate) fn family_matches(slot: &str, t: &ResolvedType) -> bool {
     slot == "any" || arg_family(t) == Some(slot)
 }
 
-/// Whether a bare string literal can be read as a value of a slot's family: the families whose input
-/// the literal resolver converts (`resolve_node`'s `Literal::Text` arm), plus `text` itself and the
-/// unconstrained `any`. The numeric and boolean families are not among them.
+/// Whether a resolved argument fills one catalog slot (catalog.toml `arg_families`, kernels.toml
+/// `families`): a slot naming a non-role built-in type by that type alone — the slot is the type's
+/// exact slot, its family having that one member (builtin-registration.md §7 step 6c item 6b;
+/// verify.rb) — and any other by [`family_matches`].
+pub(crate) fn slot_matches(slot: &str, t: &ResolvedType) -> bool {
+    if let ResolvedType::Host(h) = t
+        && h.preloaded()
+        && h.name == slot
+    {
+        return true;
+    }
+    family_matches(slot, t)
+}
+
+/// The catalog slot a resolved type fills exactly: a role type's group ([`arg_family`]), a non-role
+/// built-in's own name, `None` for any other type.
+pub(crate) fn catalog_slot_of(t: &ResolvedType) -> Option<&str> {
+    match t {
+        ResolvedType::Host(h) if h.preloaded() => Some(h.name.as_str()),
+        _ => arg_family(t),
+    }
+}
+
+/// [`catalog_slot_of`] of a signature type: a non-role built-in's own name, a role type's group,
+/// `None` for a host-registered type.
+pub(crate) fn sig_catalog_slot(sig: &SigType) -> Option<&'static str> {
+    if let Some(e) = sig.scalarless_builtin() {
+        return Some(e.name.as_str());
+    }
+    match sig {
+        SigType::Scalar(s) => arg_family(&resolved_type_of(*s)),
+        SigType::Host(_) => None,
+    }
+}
+
+/// Whether a bare string literal can be read as a value of a catalog slot ([`catalog_slot_of`]): a
+/// non-role built-in type's, whose input reads it (`resolve_node`'s `Literal::Text` arm), as a host
+/// type's does (host-types.md §6.2); among the role types only `text`'s; and the unconstrained
+/// `any`. The numeric and boolean families are not among them.
 pub(crate) fn literal_adapts(slot: &str) -> bool {
+    match slot {
+        "any" | "text" => true,
+        _ => !names_no_type(slot) && crate::host_type::type_slot_entry(slot).is_some(),
+    }
+}
+
+/// Whether catalog slot `slot` names a role group ([`arg_family`]'s), the numeric pseudo-family or
+/// a polymorphic pseudo-type: no non-role type's slot, so [`type_slot_entry`] need not be asked
+/// (the resolver's hot path reads it per candidate slot).
+///
+/// [`type_slot_entry`]: crate::host_type::type_slot_entry
+fn names_no_type(slot: &str) -> bool {
     matches!(
         slot,
-        "any"
-            | "text"
-            | "bytea"
-            | "uuid"
-            | "date"
-            | "timestamp"
-            | "timestamptz"
-            | "interval"
-            | "json"
-            | "jsonb"
-            | "jsonpath"
-    )
+        "integer" | "decimal" | "float" | "boolean" | "text" | "bpchar" | "numeric"
+    ) || polymorphic_family(slot)
 }
 
-/// The concrete type an unknown-typed bind parameter adopts in a function slot of `family`
-/// (functions.md §9.1): the integer family's default `i64`, the float family's `f64`, and each
-/// single-type family its own type — its scalar member's, or, for a built-in type with no scalar
-/// member (`uuid`, `bytea`, `json`, `jsonb`, `jsonpath`: builtin-registration.md §3.6 item 5), its registered
-/// entry. `None` for
-/// `any` (and the polymorphic pseudo-families).
-pub(crate) fn family_param_type(family: &str) -> Option<ResolvedType> {
-    if let Some(s) = family_param_scalar(family) {
-        return Some(resolved_type_of(s));
+/// The concrete type an unknown-typed bind parameter adopts in a catalog slot (functions.md §9.1):
+/// a family slot's ([`family_param_type`]), and a non-role built-in type's slot that type's entry.
+/// `None` for `any` (and the polymorphic pseudo-families).
+pub(crate) fn slot_param_type(slot: &str) -> Option<ResolvedType> {
+    if let Some(t) = family_param_type(slot) {
+        return Some(t);
     }
-    crate::host_type::scalarless_builtin_of_family(family).map(|e| ResolvedType::Host(e.clone()))
+    if names_no_type(slot) {
+        return None;
+    }
+    crate::host_type::type_slot_entry(slot).map(|e| ResolvedType::Host(e.clone()))
 }
 
-/// [`family_param_type`] for a family whose type is a scalar member.
+/// The concrete type an unknown-typed bind parameter adopts in a family slot: the integer family's
+/// default `i64`, the float family's and the numeric pseudo-family's `f64`, and each other role
+/// type's own.
+pub(crate) fn family_param_type(family: &str) -> Option<ResolvedType> {
+    family_param_scalar(family).map(resolved_type_of)
+}
+
+/// [`family_param_type`] for a role type's scalar.
 pub(crate) fn family_param_scalar(family: &str) -> Option<ScalarType> {
     Some(match family {
         "numeric" => ScalarType::Float64,
@@ -844,7 +878,7 @@ pub(crate) fn match_poly(slots: &[&str], tys: &[ResolvedType]) -> Option<Option<
             && *slot != "anyrange"
             && *slot != "anyenum"
             && !is_element_slot(slot)
-            && !family_matches(slot, t)
+            && !slot_matches(slot, t)
         {
             return None;
         }

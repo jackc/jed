@@ -1198,7 +1198,7 @@ pub(crate) fn host_families_cast<'r>(
         }
         if known {
             let target = c.target_type(registry);
-            if !fams.iter().any(|f| family_matches(f, &target)) {
+            if !fams.iter().any(|f| slot_matches(f, &target)) {
                 continue;
             }
         }
@@ -1408,7 +1408,7 @@ pub(crate) fn resolve_host_cast(
     }
     // A host operand to a non-host target: a registered cast, else the I/O cast to text, else the
     // built-in cast resolution reports it exactly as for a built-in island source (layout-classes.md
-    // §13.1): a target that names its accepted sources is 42804, any other 0A000.
+    // §13.1): no cast, 42846.
     if registry.hosts.types.is_empty()
         || is_adaptable_operand(inner)
         || matches!(inner, Expr::Param(..))
@@ -1500,7 +1500,7 @@ pub(crate) fn registered_cast_typmod(
 /// PostgreSQL's time_in); timestamp / interval take their time of day (immutable); timestamptz does
 /// so in the session zone (stable); a time operand is the identity (a `time(p)` target rounds it).
 /// `$1::time` declares the parameter as time; a NULL adapts. A host type's registered cast into time
-/// applies, then the typmod (host-types.md §5.2). Any other source is a forbidden pair (42804).
+/// applies, then the typmod (host-types.md §5.2). Any other source has no cast (42846).
 fn resolve_cast_to_time(
     scope: &Scope,
     registry: &ExtensionRegistry,
@@ -1572,12 +1572,7 @@ fn resolve_cast_to_time(
                 target,
             ))
         }
-        ResolvedType::Enum(_) => Err(enum_cast_error(&ity, &h.name)),
-        _ => Err(type_error(format!(
-            "cannot cast {} to {}",
-            ity.type_name(),
-            h.name
-        ))),
+        _ => Err(cast_missing_error(&ity, &h.name)),
     }
 }
 
@@ -1588,7 +1583,7 @@ fn resolve_cast_to_time(
 /// timestamptz its wall clock in the session zone (stable); a timestamp operand is the identity (a
 /// `timestamp(p)` target rounds it). `$1::timestamp` declares the parameter as timestamp; a NULL
 /// adapts. A host type's registered cast into timestamp applies, then the typmod (host-types.md
-/// §5.2). Any other source is a forbidden pair (42804).
+/// §5.2). Any other source has no cast (42846).
 fn resolve_cast_to_timestamp(
     scope: &Scope,
     registry: &ExtensionRegistry,
@@ -1661,12 +1656,7 @@ fn resolve_cast_to_timestamp(
                 target,
             ))
         }
-        ResolvedType::Enum(_) => Err(enum_cast_error(&ity, &h.name)),
-        _ => Err(type_error(format!(
-            "cannot cast {} to {}",
-            ity.type_name(),
-            h.name
-        ))),
+        _ => Err(cast_missing_error(&ity, &h.name)),
     }
 }
 
@@ -1679,7 +1669,7 @@ fn resolve_cast_to_timestamp(
 /// the session zone (stable); a timestamptz operand is the identity (a `timestamptz(p)` target
 /// rounds it). `$1::timestamptz` declares the parameter as timestamptz; a NULL adapts. A host type's
 /// registered cast into timestamptz applies, then the typmod (host-types.md §5.2). Any other source
-/// is a forbidden pair (42804).
+/// has no cast (42846).
 fn resolve_cast_to_timestamptz(
     scope: &Scope,
     registry: &ExtensionRegistry,
@@ -1753,12 +1743,7 @@ fn resolve_cast_to_timestamptz(
                 target,
             ))
         }
-        ResolvedType::Enum(_) => Err(enum_cast_error(&ity, &h.name)),
-        _ => Err(type_error(format!(
-            "cannot cast {} to {}",
-            ity.type_name(),
-            h.name
-        ))),
+        _ => Err(cast_missing_error(&ity, &h.name)),
     }
 }
 
@@ -1768,7 +1753,7 @@ fn resolve_cast_to_timestamptz(
 /// 42P17 in an index expression, like PostgreSQL's date_in); a timestamp takes its day (immutable),
 /// a timestamptz its day in the session zone (stable). A date operand is the identity, with no node;
 /// `$1::date` declares the parameter as date; a NULL adapts. A host type's registered cast into date
-/// applies (host-types.md §5.2). Any other source is a forbidden pair (42804). date takes no typmod
+/// applies (host-types.md §5.2). Any other source has no cast (42846). date takes no typmod
 /// (0A000).
 fn resolve_cast_to_date(
     scope: &Scope,
@@ -1825,12 +1810,7 @@ fn resolve_cast_to_date(
                 target,
             ))
         }
-        ResolvedType::Enum(_) => Err(enum_cast_error(&ity, &h.name)),
-        _ => Err(type_error(format!(
-            "cannot cast {} to {}",
-            ity.type_name(),
-            h.name
-        ))),
+        _ => Err(cast_missing_error(&ity, &h.name)),
     }
 }
 
@@ -1841,8 +1821,8 @@ fn resolve_cast_to_date(
 /// interval_in, so it flags the plan non-immutable (42P17 in an index expression); a time is the span
 /// since midnight (time.md §7). An interval operand is the identity (a qualified target cuts it);
 /// `$1::interval` declares the parameter as interval; a NULL adapts. A host type's registered cast
-/// into interval applies, then the typmod (host-types.md §5.2). Any other source is a forbidden pair
-/// (42804).
+/// into interval applies, then the typmod (host-types.md §5.2). Any other source has no cast
+/// (42846).
 fn resolve_cast_to_interval(
     scope: &Scope,
     registry: &ExtensionRegistry,
@@ -1927,12 +1907,7 @@ fn resolve_cast_to_interval(
                 target,
             ))
         }
-        ResolvedType::Enum(_) => Err(enum_cast_error(&ity, &h.name)),
-        _ => Err(type_error(format!(
-            "cannot cast {} to {}",
-            ity.type_name(),
-            h.name
-        ))),
+        _ => Err(cast_missing_error(&ity, &h.name)),
     }
 }
 
@@ -2008,16 +1983,10 @@ fn resolve_cast_to_host(
             target,
         ));
     }
-    if matches!(ity, ResolvedType::Enum(_)) {
-        return Err(enum_cast_error(&ity, &h.name));
-    }
-    // No cast to the host type: jed's forbidden-cast 42804, as for a built-in target
-    // (layout-classes.md §13.1).
-    Err(type_error(format!(
-        "cannot cast {} to {}",
-        ity.type_name(),
-        h.name
-    )))
+    // No cast to the host type: 42846, as PostgreSQL and as for a built-in target
+    // (builtin-registration.md §7 step 6c item 6, 6a; an integer to bytea is PostgreSQL 18's cast,
+    // a deferral).
+    Err(cast_missing_error(&ity, &h.name))
 }
 
 /// [`resolve_cast_to_host`] into a built-in type with no scalar member whose values are inline
@@ -2025,8 +1994,7 @@ fn resolve_cast_to_host(
 /// (`text`, `bpchar`, `jsonb → json`) are I/O casts (`cast_into_entry`, json.md §6.1; a codec's
 /// session input compiles a jsonpath per row, metered), and the identity cast keeps its node (its
 /// cost), as a scalar's did, unless the codec's is bare (jsonpath's, as PostgreSQL's: no node);
-/// any other source is jed's forbidden-cast 42804 (PG reports 42846 — a documented divergence),
-/// or the codec's own refusal (jsonpath's 42846, as PostgreSQL).
+/// any other source has no cast (42846, as PostgreSQL).
 fn resolve_cast_to_inline_entry(
     registry: &ExtensionRegistry,
     h: &HostEntry,
@@ -2060,20 +2028,7 @@ fn resolve_cast_to_inline_entry(
     {
         return Ok((node(rinner), target));
     }
-    if matches!(ity, ResolvedType::Enum(_)) {
-        return Err(enum_cast_error(&ity, &h.name));
-    }
-    if let Some(code) = h.cast_refusal {
-        return Err(EngineError::new(
-            code,
-            format!("cannot cast type {} to {}", ity.type_name(), h.name),
-        ));
-    }
-    Err(type_error(format!(
-        "cannot cast type {} to {}",
-        ity.type_name(),
-        h.name
-    )))
+    Err(cast_missing_error(&ity, &h.name))
 }
 
 /// `node` (of type `from`) converted to the assignment target `to` by a registered assignment or
@@ -2390,7 +2345,7 @@ pub(crate) fn apply_host_store_casts(
 
 /// Complete an element-wise array cast with a host element on either side: a registered cast of
 /// the element pair (any context — this is an explicit cast), else `text[] → H[]` by the input or
-/// `H[] → text[]` by the output, else 42804 (host-types.md §5). A cast through a registered cast's
+/// `H[] → text[]` by the output, else no cast, 42846 (host-types.md §5). A cast through a registered cast's
 /// function calls it on every element, so the statement is not attempt-safe (cost.md §6.1), as for
 /// the scalar cast (host-types.md §5.2).
 pub(crate) fn resolve_host_array_cast(
@@ -2434,11 +2389,10 @@ pub(crate) fn resolve_host_array_cast(
         (ResolvedType::Host(h), ColType::Host(b)) if h.is_uuid() && b.entry.is_bytea() => {
             Ok(node(None))
         }
-        _ => Err(type_error(format!(
-            "cannot cast {}[] to {}[]",
-            from.type_name(),
-            to.type_name()
-        ))),
+        _ => Err(cast_missing_error(
+            &ResolvedType::Array(Box::new(from.clone())),
+            &format!("{}[]", to.type_name()),
+        )),
     }
 }
 

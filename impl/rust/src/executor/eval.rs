@@ -629,9 +629,12 @@ impl RExpr {
             } => outline(|| {
                 m.charge(operator_cost("neg"));
                 let v = operand.eval(row, env, m)?;
-                if let Some(k) = kreg.as_deref() {
+                if let Some(k) = kreg.as_deref()
+                    && kernel_int_arg(&v).is_some()
+                {
                     // An integer engine kernel, over a host type of its class or not
-                    // (engine_kernel.rs).
+                    // (engine_kernel.rs). Another kernel's operand (an interval, decimal or float
+                    // kernel a database function names) takes the built-in dispatch below.
                     return eval_kernel_neg(k, v, *result);
                 }
                 match v {
@@ -702,9 +705,14 @@ impl RExpr {
                 if matches!(a, Value::Null) || matches!(b, Value::Null) {
                     return Ok(Value::Null);
                 }
-                if let Some(k) = kreg.as_deref() {
+                if let Some(k) = kreg.as_deref()
+                    && kernel_int_arg(&a).is_some()
+                    && kernel_int_arg(&b).is_some()
+                {
                     // An integer engine kernel, over a host type of its class or not
                     // (engine_kernel.rs): the operands' integers, the result bound to its type.
+                    // Another kernel's operands (a datetime, decimal or float kernel a database
+                    // function names) take the built-in dispatch below.
                     return eval_kernel_arith(k, *op, &a, &b, *result);
                 }
                 // Date arithmetic (spec/design/date.md §6): date ± int → date, date − date → i32,

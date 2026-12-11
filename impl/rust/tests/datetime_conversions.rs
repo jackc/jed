@@ -11,8 +11,9 @@
 //!     oracle-checked in `suites/expr/extract_infinity.test`.) (timezones.md §9.2)
 //!   * `EXTRACT(timezone* FROM ±infinity timestamp)` — jed validates EXTRACT's field at resolve, so
 //!     it is `0A000` as for a finite timestamp; PG decides per value and returns NULL.
-//!   * a non-datetime, non-text source to a datetime target — jed `42804` (PG `42846`)
-//!     (timezones.md §9.3, casts.toml).
+//!
+//! (A non-datetime, non-text source to a datetime target has no cast, `42846` as PostgreSQL:
+//! `suites/cast/missing_cast.test`.)
 
 use jed::{Database, MemoryOptions, Session, SessionOptions};
 
@@ -137,20 +138,6 @@ fn extract_timezone_from_infinite_timestamp_is_unsupported() {
         let sql = format!("SELECT EXTRACT({field} FROM timestamp 'infinity')");
         assert_eq!(err_code(&mut db, &sql), "0A000", "{sql}");
     }
-}
-
-/// A non-datetime source to a datetime target is a forbidden pair in jed (42804; PG 42846). The
-/// runtime text → datetime casts have landed (tests/cast_text_string_native.rs).
-#[test]
-fn non_datetime_source_to_datetime_is_forbidden() {
-    let mut db = Database::create_memory(MemoryOptions::default())
-        .unwrap()
-        .session(SessionOptions::default());
-    // int → timestamp: jed 42804, PG 42846.
-    assert_eq!(
-        err_code(&mut db, "SELECT CAST(1 + 1 AS timestamp)"),
-        "42804"
-    );
 }
 
 // Calendar arithmetic must preserve the earliest finite second just as input

@@ -4,7 +4,7 @@
 # JSON rendering, `||`, and enum_first / enum_last / enum_range. The DDL surface is
 # ../ddl/enum_ddl.test. Oracle-clean: every record matches PostgreSQL.
 # Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.unique, ddl.secondary_index, ddl.foreign_key, ddl.drop_table, dml.insert, dml.update, query.select, query.order_by, query.where_eq, query.comparison_order, query.distinct, query.group_by, query.aggregates, types.enum, types.composite, types.array, types.i32, types.text, func.enum_support, types.json, types.jsonb, func.to_jsonb, func.row_to_json, cast.explicit, cast.operator
+# requires: ddl.create_table, ddl.primary_key, ddl.unique, ddl.secondary_index, ddl.foreign_key, ddl.drop_table, dml.insert, dml.update, query.select, query.order_by, query.derived_table, query.where_eq, query.comparison_order, query.distinct, query.group_by, query.aggregates, types.enum, types.composite, types.array, types.i32, types.text, func.enum_support, types.json, types.jsonb, func.to_jsonb, func.row_to_json, cast.explicit, cast.operator
 
 statement ok
 CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
@@ -234,6 +234,14 @@ h
 query T nosort
 SELECT note FROM ranked WHERE m = 'ok'
 ----
+o
+
+# An enum constant compared through a derived table: the conjunct moves into the derived body with
+# its constant.
+query TT nosort
+SELECT m, note FROM (SELECT * FROM ranked) d WHERE m = 'ok'
+----
+ok
 o
 
 statement ok
