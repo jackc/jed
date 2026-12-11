@@ -1543,8 +1543,6 @@ func valueMatchesResult(v Value, sig hostSigType) bool {
 		return ty == scalarTime
 	case ValInterval:
 		return ty == scalarInterval
-	case ValJSONB:
-		return ty == scalarJsonb
 	case ValJSONPath:
 		return ty == scalarJsonPath
 	default:

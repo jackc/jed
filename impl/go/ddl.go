@@ -792,8 +792,8 @@ func (db *engine) typeIsKeyable(ty dataType) bool {
 		return true
 	case ty.hostPath():
 		// A host type keys as its body's bytea key (host-types.md §1) or its custom key; a
-		// non-comparable one has none (§2.3).
-		return ty.equatable()
+		// non-comparable one has none (§2.3), nor yet does the jsonb class.
+		return hostRefKeyable(ty.Host)
 	case ty.Comp != nil:
 		return resolveColType(ty, db.readSnap().types, db.readSnap().enums).keyable()
 	case ty.Array != nil:

@@ -1192,8 +1192,9 @@ func classifyComparable(lt, rt resolvedType) error {
 	}
 	// jsonb IS comparable — PostgreSQL's total btree order (spec/design/json.md §5) — but only with
 	// another jsonb (or a bare NULL). jsonb vs any other family is 42804 (jed's cross-family
-	// convention, like uuid/bytea/range; a documented divergence from PG's 42883).
-	jsonbL, jsonbR := lt.kind == rtJsonb, rt.kind == rtJsonb
+	// convention, like uuid/bytea/range; a documented divergence from PG's 42883). The rule is the
+	// jsonb class's, which no host type may claim (layout-classes.md §13.7 7j item 5).
+	jsonbL, jsonbR := lt.inClass(layoutJsonb), rt.inClass(layoutJsonb)
 	if jsonbL || jsonbR {
 		if (jsonbL && jsonbR) || (jsonbL && rt.kind == rtNull) || (lt.kind == rtNull && jsonbR) {
 			return nil
@@ -1921,14 +1922,6 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 			return nil, resolvedType{}, err
 		}
 		return &rExpr{kind: reConstTime, cInt: adjustTimeTypmod(t, tm.Temporal)}, resolvedType{kind: rtTime}, nil
-	case scalarJsonb:
-		// `jsonb '…'` / CAST('…' AS jsonb) — parse + canonicalize (numbers→decimal, keys deduped +
-		// sorted — §2); malformed → 22P02.
-		node, err := jsonbIn(s)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		return &rExpr{kind: reConstJsonb, cJsonb: &node}, resolvedType{kind: rtJsonb}, nil
 	case scalarJsonPath:
 		// '…'::jsonpath / jsonpath '…' — compile (P1a structural subset) + store the canonical
 		// normalized text. Malformed → 42601; an unsupported (valid-PG) construct → 0A000.
@@ -2400,7 +2393,7 @@ func promote(a, b resolvedType) scalarType {
 func requireBool(t resolvedType, msg string) error {
 	if t.kind == rtInt || t.kind == rtText || t.kind == rtBpchar || t.kind == rtDecimal ||
 		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval || t.kind == rtDate ||
-		t.kind == rtRange || t.kind == rtJsonb || t.kind == rtJsonPath || t.kind == rtEnum || t.kind == rtHost {
+		t.kind == rtRange || t.kind == rtJsonPath || t.kind == rtEnum || t.kind == rtHost {
 		return typeError(msg)
 	}
 	return nil

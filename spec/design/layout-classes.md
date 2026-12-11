@@ -170,7 +170,8 @@ to (a property of input parsing, not of layout; it becomes the category rule of 
 hash-join key and statistics-distribution gates exclude the json types by name (`json`, `jsonpath`
 have no equality; `jsonb` has one but no hash or distribution form yet); they become rule tests
 with step 4. (7j item 3 converts `json`'s and `jsonpath`'s arms of these three lists; `jsonb`'s
-stay by name.)
+stay by name — of its class, `jsonb`, once its scalar member retires, builtin-registration.md §7
+step 6c item 5: no host type may claim that class, so the class test names that one type.)
 
 The class set and each class's properties are shared data,
 [../types/layout_classes.toml](../types/layout_classes.toml), and each built-in type's class is a

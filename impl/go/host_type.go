@@ -492,6 +492,15 @@ func (e *hostTypeEntry) customKey() bool { return e.kind == hostKindCustomKey }
 // comparable reports a type with an equality and an order.
 func (e *hostTypeEntry) comparable() bool { return e.kind != hostKindNotComparable }
 
+// keyable reports a type with a key encoding: a comparable one, but not one of the jsonb class, which
+// has an equality and no key yet — kept by name of the class (layout-classes.md §13.7 7j item 3).
+func (e *hostTypeEntry) keyable() bool { return e.comparable() && e.class() != layoutJsonb }
+
+// hostRefKeyable is keyable for a recorded host type use: its kind and class are the descriptor's.
+func hostRefKeyable(r *hostTypeRef) bool {
+	return r.Kind != hostKindNotComparable && hostClassOfCode[r.ClassCode] != layoutJsonb
+}
+
 // preloaded reports one of jed's own types entered through the host-type path (host-types.md §2.2):
 // a built-in name, persisted in the type directory with an empty component, never a host value at
 // the API.
@@ -714,8 +723,6 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 		return decimalHostType
 	case scalarInterval:
 		return intervalHostType
-	case scalarJsonb:
-		return jsonbHostType
 	case scalarJsonPath:
 		return jsonpathHostType
 	}
@@ -907,7 +914,6 @@ var (
 	bpcharHostRef      = &hostTypeRef{Name: "bpchar", ClassCode: bpcharHostType.classCode, entry: bpcharHostType}
 	decimalHostRef     = &hostTypeRef{Name: "decimal", ClassCode: decimalHostType.classCode, entry: decimalHostType}
 	intervalHostRef    = &hostTypeRef{Name: "interval", ClassCode: intervalHostType.classCode, entry: intervalHostType}
-	jsonbHostRef       = &hostTypeRef{Name: "jsonb", ClassCode: jsonbHostType.classCode, entry: jsonbHostType}
 	jsonpathHostRef    = &hostTypeRef{Name: "jsonpath", ClassCode: jsonpathHostType.classCode, entry: jsonpathHostType}
 )
 
@@ -1072,8 +1078,6 @@ func sigOfResolved(t resolvedType) (hostSigType, bool) {
 	switch t.kind {
 	case rtHost:
 		return hostSig(t.host), true
-	case rtJsonb:
-		return scalarSig(scalarJsonb), true
 	case rtJsonPath:
 		return scalarSig(scalarJsonPath), true
 	}
@@ -1178,6 +1182,8 @@ func carrierClass(s scalarType) layoutClass {
 		return layoutBool
 	case carrierBytes:
 		return layoutBytes
+	case carrierJsonb:
+		return layoutJsonb
 	}
 	return layoutVarbytes
 }
@@ -1825,6 +1831,8 @@ func hostClassCarrier(c layoutClass) scalarType {
 		return scalarBool
 	case layoutBytes:
 		return carrierBytes
+	case layoutJsonb:
+		return carrierJsonb
 	}
 	return carrierVarbytes
 }

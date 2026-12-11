@@ -227,14 +227,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			}
 			return IntervalValue(iv), nil
 		}
-		if colTy.IsJsonb() {
-			// A string literal adapts to a jsonb column (§2): parse + canonicalize; → 22P02.
-			node, err := jsonbIn(v.str())
-			if err != nil {
-				return Value{}, err
-			}
-			return JSONBValue(node), nil
-		}
 		if colTy.IsJsonPath() {
 			// A string literal (or a host's text value) adapts to a jsonpath column through
 			// jsonpath_in: compiled, kept as its canonical text; malformed → 42601 (jsonpath.md §1).
@@ -325,9 +317,7 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 		}
 		return Value{}, typeError("cannot store a jsonpath value in " + colTy.CanonicalName() + " column " + colName)
 	case ValJSONB:
-		if colTy.IsJsonb() {
-			return v, nil
-		}
+		// A jsonb value stores into a jsonb column (storeInline).
 		return Value{}, typeError("cannot store a jsonb value in " + colTy.CanonicalName() + " column " + colName)
 	case ValEnum:
 		// An enum never assigns to a scalar column: enum → text is an explicit cast (enum.md §2).
@@ -1521,7 +1511,7 @@ func isKeyableScalarType(s scalarType) bool {
 // keyable — the array key admits only scalar elements, so array-of-composite stays 0A000 even though
 // the bare composite container is now itself keyable (§2.15).
 func isArrayKeyable(ty dataType) bool {
-	return ty.Array != nil && (ty.Array.Enum != nil || ty.Array.hostPath() && ty.Array.equatable() || (ty.Array.isScalar() && isKeyableScalarType(ty.Array.Scalar)))
+	return ty.Array != nil && (ty.Array.Enum != nil || ty.Array.hostPath() && hostRefKeyable(ty.Array.Host) || (ty.Array.isScalar() && isKeyableScalarType(ty.Array.Scalar)))
 }
 
 // fkProbeKind tags which physical tree a built foreign-key probe addresses.

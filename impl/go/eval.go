@@ -887,8 +887,6 @@ func commonType(a, b resolvedType) (resolvedType, bool) {
 // builtinScalarOf is t's built-in scalar type: a role type's kind, or a preloaded type's scalar.
 func builtinScalarOf(t resolvedType) (scalarType, bool) {
 	switch t.kind {
-	case rtJsonb:
-		return scalarJsonb, true
 	case rtJsonPath:
 		return scalarJsonPath, true
 	}
@@ -5233,16 +5231,8 @@ func castIntoEntry(v Value, h *hostTypeEntry, env *evalEnv, m *costMeter) (Value
 }
 
 func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *temporalTypmod) (Value, error) {
-	// The JSON cast matrix (spec/design/json.md §6.1): text → jsonb parses + canonicalizes (a cast
-	// into json is castIntoEntry's).
+	// The JSON cast matrix (spec/design/json.md §6.1): a cast into json or jsonb is castIntoEntry's.
 	if v.kind == ValText {
-		if target.IsJsonb() {
-			n, err := jsonbIn(v.str())
-			if err != nil {
-				return Value{}, err
-			}
-			return JSONBValue(n), nil
-		}
 		// text → interval (types.md §5): the literal's own input per row — parseInterval
 		// (22007/22008). A runtime text is
 		// read WITHOUT the qualifier and then cut to it, as PostgreSQL's CoerceViaIO + interval_scale
@@ -5332,28 +5322,10 @@ func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *tempo
 	if v.isUUID() || v.isBytea() {
 		panic("BUG: resolver rejects this uuid or bytea cast target")
 	}
-	// json → jsonb re-parses + canonicalizes (json → text is scalarToText: the identity on the
-	// verbatim bytes).
-	if v.kind == ValJSON {
-		switch {
-		case target.IsJsonb():
-			n, err := jsonbIn(v.str())
-			if err != nil {
-				return Value{}, err
-			}
-			return JSONBValue(n), nil
-		default:
-			panic("BUG: resolver rejects this json cast target")
-		}
-	}
-	// jsonb → jsonb is the identity (jsonb → text is scalarToText; jsonb → json is castIntoEntry's).
-	if v.kind == ValJSONB {
-		switch {
-		case target.IsJsonb():
-			return v, nil
-		default:
-			panic("BUG: resolver rejects this jsonb cast target")
-		}
+	// json ⇄ jsonb and their identities are castIntoEntry's (json → text and jsonb → text are
+	// scalarToText's).
+	if v.kind == ValJSON || v.kind == ValJSONB {
+		panic("BUG: resolver rejects this json cast target")
 	}
 	if v.kind == ValBool {
 		// boolean → boolean is the identity cast (`x::boolean` on a boolean).

@@ -1000,8 +1000,7 @@ func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNod
 	}
 	if ity.kind == rtHost && ity.host == h && h.inline {
 		// An inline built-in's identity cast keeps its node, as a scalar's does (its cost).
-		to := hostColType(h)
-		return &rExpr{kind: reCast, operand: rinner, result: scalarNone, castElem: &to}, target, true, nil
+		return inlineCastNode(h, rinner), target, true, nil
 	}
 	if ity.kind == rtNull || (ity.kind == rtHost && ity.host.name == h.name) {
 		return rinner, target, true, nil
@@ -1018,8 +1017,7 @@ func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNod
 		// source is jed's forbidden-cast 42804 (PG reports 42846 — a documented divergence).
 		if src, ok := sigOfResolved(ity); ok {
 			if _, ok := preloadedCasts[castKeyOf(src, hostSig(h))]; ok {
-				to := hostColType(h)
-				return &rExpr{kind: reCast, operand: rinner, result: scalarNone, castElem: &to}, target, true, nil
+				return inlineCastNode(h, rinner), target, true, nil
 			}
 		}
 		if ity.kind == rtEnum {
@@ -1239,6 +1237,23 @@ func reconcileHostMembership(s *scope, rl *rExpr, lt, elem resolvedType, params 
 type hostStoreCastAt struct {
 	pos  int
 	cast *hostCastEntry
+}
+
+// castFromDeferral is the 0A000 text of a deferred cast from a value of kind k: the JSON value kinds
+// (json, jsonb, jsonpath) share one wording (json.md §6), whichever type carries them.
+func castFromDeferral(k ValueKind) string {
+	switch k {
+	case ValJSON, ValJSONB, ValJSONPath:
+		return "casting a json value is not supported yet"
+	}
+	panic("BUG: no cast deferral for this value kind")
+}
+
+// inlineCastNode is a cast of operand into h, a built-in type with no scalar member whose values are
+// inline (json, jsonb; builtin-registration.md §3.6 item 5): the reCast node castIntoEntry evaluates.
+func inlineCastNode(h *hostTypeEntry, operand *rExpr) *rExpr {
+	to := hostColType(h)
+	return &rExpr{kind: reCast, operand: operand, result: scalarNone, castElem: &to}
 }
 
 // inlineAssignable reports a value of type from assignable to to, a built-in type with no scalar

@@ -865,7 +865,7 @@ func (ct colType) keyable() bool {
 	case ct.Host != nil:
 		// A host type keys by its class or its custom key; a non-comparable one has no key
 		// (host-types.md §2.3).
-		return ct.Host.comparable()
+		return ct.Host.keyable()
 	case ct.Composite:
 		for _, f := range ct.Fields {
 			if !f.Type.keyable() {
@@ -885,7 +885,7 @@ func (ct colType) keyable() bool {
 			return true
 		}
 		if ct.Elem.Host != nil {
-			return ct.Elem.Host.comparable()
+			return ct.Elem.Host.keyable()
 		}
 		return ct.Elem.Composite == false && ct.Elem.RangeElem == nil && ct.Elem.Elem == nil &&
 			ct.Elem.Scalar.IsKeyable()

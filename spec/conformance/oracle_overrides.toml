@@ -1434,6 +1434,23 @@ file = "ddl/alter_column_type_index_gate.test"
 sql = "ALTER TABLE t ALTER COLUMN n TYPE json USING NULL"
 reason = "jed: an ordered index over a non-key-encodable type reports 0A000 (a json index column is not supported yet), as at CREATE INDEX (indexes.md §1). PostgreSQL reports 42704 (no default btree operator class for json). Same rejection, different code — the existing CREATE INDEX divergence reached through a retype."
 
+# --- an expression index over a key-less result (indexes.md §1): json has no equality and jsonb no
+# ordered key yet, 0A000 as for a json or jsonb index column.
+[[override]]
+file = "ddl/expression_index.test"
+sql = "CREATE INDEX ON ej ((j -> 'a'))"
+reason = "jed: an ordered index over a non-key-encodable result reports 0A000 (indexes.md §1), as for a json index column. PostgreSQL reports 42704 (no default btree operator class for json)."
+
+[[override]]
+file = "ddl/expression_index.test"
+sql = "CREATE INDEX ON ej ((b -> 'a'))"
+reason = "jed: jsonb has no ordered key yet (json.md §5), so an ordered index over a jsonb result is 0A000, as for a jsonb index column. PostgreSQL builds it with jsonb_ops."
+
+[[override]]
+file = "ddl/expression_index.test"
+sql = "CREATE INDEX ON ej ((ARRAY[b]))"
+reason = "jed: jsonb has no ordered key yet (json.md §5), so an ordered index over a jsonb[] result is 0A000, as for a jsonb[] index column. PostgreSQL builds it with array_ops."
+
 # --- bound parameters (params/*.test, conformance.md §1.2): the oracle replays a bound record as
 # PREPARE + EXECUTE. jed binds TYPED host values and infers parameter types by its own rules
 # (api.md §5); PostgreSQL's EXECUTE argument is an untyped literal and its inference differs.

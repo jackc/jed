@@ -1506,8 +1506,6 @@ func resolvedTypeOf(ty scalarType) resolvedType {
 		return resolvedType{kind: rtFloat32}
 	case ty.IsFloat64():
 		return resolvedType{kind: rtFloat64}
-	case ty.IsJsonb():
-		return resolvedType{kind: rtJsonb}
 	case ty.IsJsonPath():
 		return resolvedType{kind: rtJsonPath}
 	default:
@@ -3334,15 +3332,6 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 					return nil, resolvedType{}, err
 				}
 				return &rExpr{kind: reConstInterval, cIv: iv}, resolvedType{kind: rtInterval}, nil
-			case ctx != nil && ctx.IsJsonb():
-				// A string literal adapts to a jsonb context (the sibling of a jsonb column / a jsonb
-				// cast), so `jsonbcol = '{"a":1}'` compares jsonb × jsonb; malformed → 22P02
-				// (spec/design/json.md §2). jsonb canonicalizes.
-				node, err := jsonbIn(e.Literal.Str)
-				if err != nil {
-					return nil, resolvedType{}, err
-				}
-				return &rExpr{kind: reConstJsonb, cJsonb: &node}, resolvedType{kind: rtJsonb}, nil
 			case ctx != nil && ctx.IsJsonPath():
 				// A string literal adapts to a jsonpath context (a jsonpath function argument) — it
 				// is compiled to a path at resolve (jsonpath.md §1); malformed → 42601.
@@ -3904,42 +3893,6 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			params.noteInputZone(iz)
 			return node, rt, positionError(err, in.Pos)
 		}
-		// The JSON cast matrix (spec/design/json.md §6.1): casting TO jsonb from a runtime
-		// text/json/jsonb expression (a string LITERAL operand was already coerced above by
-		// coerceStringLiteral). text → jsonb parses + canonicalizes; json → jsonb re-parses +
-		// canonicalizes; same-type is the identity. Any other source is a 42804 cast error (jed's
-		// invalid-cast convention; PG reports 42846 — a documented divergence). A json target is its
-		// entry, cast by resolveCastToHost (builtin-registration.md §3.6 item 5).
-		if target.IsJsonb() {
-			if e.Cast.Inner.Kind == exprParam {
-				t := target
-				pinner, _, err := resolve(s, e.Cast.Inner, &t, ag, params)
-				if err != nil {
-					return nil, resolvedType{}, err
-				}
-				return pinner, resolvedTypeOf(target), nil
-			}
-			rinner, ity, err := resolve(s, e.Cast.Inner, nil, ag, params)
-			if err != nil {
-				return nil, resolvedType{}, err
-			}
-			toRt := resolvedTypeOf(target)
-			if ity.isJson() {
-				return &rExpr{kind: reCast, operand: rinner, result: target}, toRt, nil
-			}
-			switch ity.kind {
-			case rtNull:
-				return rinner, toRt, nil
-			case rtText, rtBpchar, rtJsonb:
-				return &rExpr{kind: reCast, operand: rinner, result: target}, toRt, nil
-			case rtEnum:
-				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
-			default:
-				return nil, resolvedType{}, typeError(
-					"cannot cast type " + rtName(ity) + " to " + target.CanonicalName(),
-				)
-			}
-		}
 		// Casting TO text (casts.toml, types.md §5): every built-in scalar renders its own output form,
 		// the text a result cell shows — json verbatim, jsonb canonical, uuid lowercase, bytea \x hex,
 		// timestamptz in the SESSION zone (timezones.md §9.5). Explicit only — stricter than PG's
@@ -4192,9 +4145,9 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// (layout-classes.md §13.1; resolveHostCast resolved every cast that exists).
 		if ity.kind == rtHost {
 			if ity.host.inline && !ity.host.scalarMember() {
-				// An inline built-in with no scalar member (json) words its deferral by its family, as
-				// its scalar did (json.md §6).
-				return nil, resolvedType{}, newError(FeatureNotSupported, "casting a "+ity.host.family+" value is not supported yet")
+				// An inline built-in with no scalar member (json, jsonb) words its deferral as its
+				// scalar did (json.md §6), by its values' kind.
+				return nil, resolvedType{}, newError(FeatureNotSupported, castFromDeferral(ity.host.valueKind))
 			}
 			return nil, resolvedType{}, newError(FeatureNotSupported, "casting from "+ity.host.name+" is not supported yet")
 		}
@@ -4225,8 +4178,8 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		}
 		// Casting FROM json/jsonb (json↔jsonb, json[b]→text, text→json[b]) lands in J3
 		// (spec/design/json.md §6); deferred this slice.
-		if ity.kind == rtJsonb || ity.kind == rtJsonPath {
-			return nil, resolvedType{}, newError(FeatureNotSupported, "casting a json value is not supported yet")
+		if ity.kind == rtJsonPath {
+			return nil, resolvedType{}, newError(FeatureNotSupported, castFromDeferral(ValJSONPath))
 		}
 		// int→int (range check), int→decimal (widen), decimal→int (explicit, round),
 		// decimal→decimal (re-scale), and NULL are all castable.
@@ -4307,7 +4260,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return nil, resolvedType{}, err
 		}
 		switch {
-		case ty.kind == rtText, ty.isJson(), ty.kind == rtJsonb, ty.kind == rtNull:
+		case ty.kind == rtText, ty.isJson(), ty.isJsonb(), ty.kind == rtNull:
 			// ok
 		default:
 			return nil, resolvedType{}, newError(DatatypeMismatch,
@@ -5673,7 +5626,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
-			if lt.kind == rtJsonb {
+			if lt.isJsonb() {
 				r, t, err := resolveJSONbDelete(s, false, b.Rhs, rl, ag, params)
 				// Chosen by the operand type alone, at no coercion cost: the cost a nested operator
 				// left while the right operand resolved is not this operator's (resolveBinary).
@@ -5839,12 +5792,11 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 		if b.Op == opJsonPathMatch {
 			sym, fnKind = "@@", jpfMatchSilent
 		}
-		jsonbHint := scalarJsonb
-		ctx, ct, err := resolve(s, b.Lhs, &jsonbHint, ag, params)
+		ctx, ct, err := resolveUnder(s, b.Lhs, jsonbRT, ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		if ct.kind != rtJsonb && ct.kind != rtNull {
+		if !ct.isJsonb() && ct.kind != rtNull {
 			return nil, resolvedType{}, newError(UndefinedFunction,
 				fmt.Sprintf("operator does not exist: %s %s jsonpath", rtName(ct), sym))
 		}
@@ -5862,14 +5814,11 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 	// The jsonb delete-at-path operator `#-` (spec/design/json-sql-functions.md §1, J6). `||` and
 	// `-` (delete) are dispatched by operand type in resolveConcat / the arithmetic arm.
 	case opJsonDeletePath:
-		jsonbHint := scalarJsonb
-		rbase, baseTy, err := resolve(s, b.Lhs, &jsonbHint, ag, params)
+		rbase, baseTy, err := resolveUnder(s, b.Lhs, jsonbRT, ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		switch baseTy.kind {
-		case rtJsonb, rtNull:
-		default:
+		if !baseTy.isJsonb() && baseTy.kind != rtNull {
 			return nil, resolvedType{}, newError(UndefinedFunction,
 				fmt.Sprintf("operator does not exist: %s #- text[]", rtName(baseTy)))
 		}
@@ -6451,7 +6400,7 @@ func castToText(rinner *rExpr, ity resolvedType, target scalarType, varcharLen *
 		params.nonimmutable = true
 		return cast, nil
 	case rtInt, rtDecimal, rtFloat32, rtFloat64, rtBool, rtHost, rtTimestamp, rtDate,
-		rtTime, rtInterval, rtJsonb, rtJsonPath:
+		rtTime, rtInterval, rtJsonPath:
 		// The planner's trap classification (casts.toml, planner.md §3.5).
 		cast.trap = castTrapClass(ity, scalarText, nil)
 		return cast, nil

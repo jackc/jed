@@ -2080,8 +2080,6 @@ func typeFromResolved(rt resolvedType) (dataType, error) {
 		return scalarT(scalarTime), nil
 	case rtInterval:
 		return scalarT(scalarInterval), nil
-	case rtJsonb:
-		return scalarT(scalarJsonb), nil
 	case rtJsonPath:
 		return scalarT(scalarJsonPath), nil
 	case rtComposite:
@@ -3033,9 +3031,6 @@ func scalarForParamHint(rt resolvedType) *scalarType {
 		return &t
 	case rtInterval:
 		t := scalarInterval
-		return &t
-	case rtJsonb:
-		t := scalarJsonb
 		return &t
 	case rtJsonPath:
 		t := scalarJsonPath

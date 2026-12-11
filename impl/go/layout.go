@@ -10,9 +10,9 @@ package jed
 // resolved once (built from scalarLayouts by canonical name; spec_constants_test.go checks every
 // scalar has a row). Flat arrays: the value codec reads these widths per value.
 var (
-	scalarLayoutOf  [carrierVarbytes + 1]scalarLayoutRow
-	scalarBodyWidth [carrierVarbytes + 1]uint8
-	scalarKeyWidth  [carrierVarbytes + 1]uint8
+	scalarLayoutOf  [lastCarrier + 1]scalarLayoutRow
+	scalarBodyWidth [lastCarrier + 1]uint8
+	scalarKeyWidth  [lastCarrier + 1]uint8
 	// hostClassOfCode maps a class byte to its class (every class: a preloaded type's entry records
 	// its class's code even where no host may claim it, the floats', layout-classes.md §13.7 7f), and
 	// hostClassCodeOK says whether a host may claim it (layout_classes.toml `code`, `host`;
@@ -40,7 +40,7 @@ func init() {
 	for _, row := range scalarLayouts {
 		st, ok := scalarTypeFromName(row.id)
 		if !ok {
-			// A built-in type with no scalar member (uuid, bytea): its registered entry is the type
+			// A built-in type with no scalar member (uuid, bytea, json, jsonb): its registered entry is the type
 			// (builtin-registration.md §3.6 item 5), and its uses store through its class's carrier.
 			continue
 		}
@@ -52,6 +52,7 @@ func init() {
 	// The class carriers' rows are their classes' own, with the class's rules and no type.
 	set(carrierBytes, scalarLayoutRow{class: layoutBytes, param: carrierBytesWidth, category: 'U'})
 	set(carrierVarbytes, scalarLayoutRow{class: layoutVarbytes, category: 'U'})
+	set(carrierJsonb, scalarLayoutRow{class: layoutJsonb, category: 'U'})
 }
 
 // layout returns this scalar's layout row; ok is false for scalarNone (a composite, array, range,
@@ -250,8 +251,6 @@ func typeCategory(t resolvedType) (byte, bool) {
 		return 'E', false
 	case rtRange:
 		return 'R', false
-	case rtJsonb:
-		return scalarCategory(scalarJsonb)
 	case rtJsonPath:
 		return scalarCategory(scalarJsonPath)
 	}

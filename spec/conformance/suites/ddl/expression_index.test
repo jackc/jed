@@ -8,7 +8,7 @@
 # AGREE with PostgreSQL (oracle-checked); the jed-specific pieces (canonical text in
 # jed_indexes, the conservative timestamptz-expression 42P17, C-collation keys) live in the
 # per-core tests. Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.unique, ddl.index_expr, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.where_eq, query.order_by, query.point_lookup, query.index_expr, query.explain, query.aggregates, query.window_ranking, query.subquery_scalar, types.i32, types.text, types.timestamptz, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.unique, ddl.index_expr, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.where_eq, query.order_by, query.point_lookup, query.index_expr, query.explain, query.aggregates, query.window_ranking, query.subquery_scalar, types.i32, types.text, types.timestamptz, types.json, types.jsonb, types.array, func.jsonb_access, resource.cost_metering
 
 # --- a plain expression index accelerates a WHERE on the same expression -------------------------
 
@@ -213,3 +213,20 @@ CREATE INDEX ON v (a + a)
 # a parenthesized bare column normalizes to a plain column key (not an expression) — succeeds
 statement ok
 CREATE INDEX ON v ((a))
+
+# --- a key-less result type: json has no equality, jsonb no ordered key yet (0A000, indexes.md §1) --
+
+statement ok
+CREATE TABLE ej (id i32 PRIMARY KEY, j json, b jsonb)
+
+statement ok
+INSERT INTO ej VALUES (1, '{"a": 1}', '{"a": 1}')
+
+statement error 0A000
+CREATE INDEX ON ej ((j -> 'a'))
+
+statement error 0A000
+CREATE INDEX ON ej ((b -> 'a'))
+
+statement error 0A000
+CREATE INDEX ON ej ((ARRAY[b]))

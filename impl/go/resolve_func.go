@@ -61,8 +61,6 @@ func argFamily(t resolvedType) string {
 		return "time"
 	case rtInterval:
 		return "interval"
-	case rtJsonb:
-		return "jsonb"
 	case rtJsonPath:
 		return "jsonpath"
 	default: // rtNull
@@ -266,8 +264,6 @@ func familyParamScalar(family string) (scalarType, bool) {
 		return scalarTimestamptz, true
 	case "interval":
 		return scalarInterval, true
-	case "jsonb":
-		return scalarJsonb, true
 	case "jsonpath":
 		return scalarJsonPath, true
 	}
@@ -663,8 +659,6 @@ func elemScalarHint(t resolvedType) (scalarType, bool) {
 		return scalarTime, true
 	case rtInterval:
 		return scalarInterval, true
-	case rtJsonb:
-		return scalarJsonb, true
 	case rtJsonPath:
 		return scalarJsonPath, true
 	default:
@@ -1092,7 +1086,7 @@ func resolveConcat(s *scope, lhs, rhs exprNode, ag *aggCtx, params *paramTypes) 
 	typedText := func(t resolvedType, e exprNode) bool { return t.kind == rtText && !isStringLiteral(e) }
 	anyTypedText := typedText(lt, lhs) || typedText(rt, rhs)
 	// JSONB axis: a jsonb operand routes `||` to jsonb concat/merge (json-sql-functions.md §1, J6).
-	if (lt.kind == rtJsonb || rt.kind == rtJsonb) && !anyTypedText {
+	if (lt.isJsonb() || rt.isJsonb()) && !anyTypedText {
 		return resolveJSONbConcat(s, lhs, rhs, fl, fr, ag, params)
 	}
 	// BYTEA axis: a bytea operand with no array operand routes `||` to bytea concatenation
@@ -1218,7 +1212,7 @@ func resolveSetOp(s *scope, op binaryOp, lhs, rhs exprNode, ag *aggCtx, params *
 	// JSONB axis: only @>/<@ have a jsonb overload (json-sql-functions.md §1, J5). A jsonb operand
 	// (or a string literal adapting to one) routes here; `&&`/the positional operators have no jsonb
 	// overload and fall through to the array branch (42883). A json operand has no @> opclass (42883).
-	if (op == opContains || op == opContainedBy) && (lt.kind == rtJsonb || rt.kind == rtJsonb) {
+	if (op == opContains || op == opContainedBy) && (lt.isJsonb() || rt.isJsonb()) {
 		return resolveJSONbContains(s, op, lhs, rhs, fl, fr, ag, params)
 	}
 
@@ -1717,9 +1711,9 @@ func resolveJSONAccess(s *scope, op binaryOp, lhs, rhs exprNode, ag *aggCtx, par
 	}
 	// The base must be jsonb or json (a json base returns verbatim sub-text — json.md §4); any other
 	// base type has no such operator (42883). The document result keeps the base's type.
-	docTy := resolvedType{kind: rtJsonb}
+	docTy := jsonbRT
 	switch {
-	case baseTy.kind == rtJsonb:
+	case baseTy.isJsonb():
 	case baseTy.isJson():
 		docTy = jsonRT
 	case baseTy.kind == rtNull:
@@ -1837,15 +1831,14 @@ func objectKeyNull() error {
 // has no @> operator class (42883). `<@` resolves to `reJsonContains` with the operands swapped
 // (`a <@ b` is `b @> a`). The result is boolean; the operator is strict (a NULL operand → SQL NULL).
 func resolveJSONbContains(s *scope, op binaryOp, lhs, rhs exprNode, fl, fr firstPass, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	jsonbHint := scalarJsonb
-	// Resolve each operand with a jsonb context, so a bare `'{"a":1}'` string literal adapts.
+	// Resolve each operand under jsonb, so a bare `'{"a":1}'` string literal adapts.
 	resolveJSONb := func(e exprNode, first firstPass) (*rExpr, error) {
-		r, t, err := reResolve(s, e, &jsonbHint, first, ag, params)
+		r, t, err := reResolveUnder(s, e, jsonbRT, first, ag, params)
 		if err != nil {
 			return nil, err
 		}
-		switch t.kind {
-		case rtJsonb, rtNull:
+		switch {
+		case t.isJsonb(), t.kind == rtNull:
 			return r, nil
 		default:
 			return nil, newError(UndefinedFunction,
@@ -1873,14 +1866,11 @@ func resolveJSONbContains(s *scope, op binaryOp, lhs, rhs exprNode, fl, fr first
 // `?|`/`?&` take a `text[]` (a bare `'{a,b}'` string literal adapts via array_in). The result is
 // boolean; the operator is strict.
 func resolveJSONHasKey(s *scope, kind hasKeyKind, lhs, rhs exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	jsonbHint := scalarJsonb
-	rbase, baseTy, err := resolve(s, lhs, &jsonbHint, ag, params)
+	rbase, baseTy, err := resolveUnder(s, lhs, jsonbRT, ag, params)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	switch baseTy.kind {
-	case rtJsonb, rtNull:
-	default:
+	if !baseTy.isJsonb() && baseTy.kind != rtNull {
 		return nil, resolvedType{}, newError(UndefinedFunction,
 			fmt.Sprintf("operator does not exist: %s %s", rtName(baseTy), hasKeySymbol(kind)))
 	}
@@ -1943,14 +1933,13 @@ func hasKeySymbol(kind hasKeyKind) string {
 // resolveJSONbConcat resolves a jsonb `||` concatenation/merge (json-sql-functions.md §1, J6). Both
 // operands must be jsonb (a string literal adapts via `jsonbIn`). Result jsonb; strict.
 func resolveJSONbConcat(s *scope, lhs, rhs exprNode, fl, fr firstPass, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	jsonbHint := scalarJsonb
 	resolveJSONb := func(e exprNode, first firstPass) (*rExpr, error) {
-		r, t, err := reResolve(s, e, &jsonbHint, first, ag, params)
+		r, t, err := reResolveUnder(s, e, jsonbRT, first, ag, params)
 		if err != nil {
 			return nil, err
 		}
-		switch t.kind {
-		case rtJsonb, rtNull:
+		switch {
+		case t.isJsonb(), t.kind == rtNull:
 			return r, nil
 		default:
 			return nil, newError(UndefinedFunction,
@@ -1965,7 +1954,7 @@ func resolveJSONbConcat(s *scope, lhs, rhs exprNode, fl, fr firstPass, ag *aggCt
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	return &rExpr{kind: reJsonConcat, lhs: a, rhs: b}, resolvedType{kind: rtJsonb}, nil
+	return &rExpr{kind: reJsonConcat, lhs: a, rhs: b}, jsonbRT, nil
 }
 
 // resolveByteaConcat resolves `bytea || bytea` (string-functions.md §4): each operand is re-resolved
@@ -2079,7 +2068,7 @@ func resolveJSONbDelete(s *scope, isPath bool, rhs exprNode, rbase *rExpr, ag *a
 				fmt.Sprintf("operator does not exist: jsonb - %s (expected text, integer, or text[])", rtName(t)))
 		}
 	}
-	return &rExpr{kind: reJsonDelete, delKind: kind, lhs: rbase, rhs: rarg}, resolvedType{kind: rtJsonb}, nil
+	return &rExpr{kind: reJsonDelete, delKind: kind, lhs: rbase, rhs: rarg}, jsonbRT, nil
 }
 
 // resolveTextArrayArg resolves a `text[]` operator argument (the `#-` path): a bare string literal
@@ -2119,13 +2108,12 @@ func textArrayOperand(r *rExpr, t resolvedType, sym string) (*rExpr, error) {
 func resolveJSONSqlFn(s *scope, kind jsonSqlKind, ctx, path exprNode, passing []jsonPassing, returning *string, wrapper jsonWrapper, keepQuotes bool, onEmpty, onError *jsonBehavior, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	// The context item — json / jsonb / text, coerced to a jsonb document at eval; a bare string
 	// literal adapts to jsonb.
-	jsonbHint := scalarJsonb
-	rctx, ctxTy, err := resolve(s, ctx, &jsonbHint, ag, params)
+	rctx, ctxTy, err := resolveUnder(s, ctx, jsonbRT, ag, params)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
 	switch {
-	case ctxTy.kind == rtJsonb, ctxTy.isJson(), ctxTy.kind == rtText, ctxTy.kind == rtNull:
+	case ctxTy.isJsonb(), ctxTy.isJson(), ctxTy.kind == rtText, ctxTy.kind == rtNull:
 		// ok
 	default:
 		return nil, resolvedType{}, newError(DatatypeMismatch,
@@ -2153,7 +2141,7 @@ func resolveJSONSqlFn(s *scope, kind jsonSqlKind, ctx, path exprNode, passing []
 	case returning == nil && kind == jsValue:
 		returningT = scalarT(scalarText)
 	case returning == nil: // jsQuery
-		returningT = scalarT(scalarJsonb)
+		returningT = hostT(jsonbHostType)
 	default:
 		bt, ok := builtinTypeNamed(*returning)
 		if !ok {
@@ -2266,7 +2254,7 @@ func resolveJSONBehavior(s *scope, clause *jsonBehavior, fallback jsonOnBehavior
 		return 0, nil, err
 	}
 	switch {
-	case ty.kind == rtNull || ty.kind == rtJsonb || resolvedTypeEqual(ty, retRT):
+	case ty.kind == rtNull || ty.isJsonb() || resolvedTypeEqual(ty, retRT):
 		// kept
 	case ty.kind == rtBool && !(returning.isScalar() && returning.Scalar == scalarInt32):
 		t := ty
@@ -2353,10 +2341,10 @@ func resolveJSONPassing(s *scope, passing []jsonPassing, ag *aggCtx, params *par
 		switch {
 		case ty.isBytea() && p.FormatJSON:
 			value = r
-		case ty.kind == rtNull || ty.kind == rtJsonb:
+		case ty.kind == rtNull || ty.isJsonb():
 			value = r
 		case ty.isJson() || (ty.kind == rtText && p.FormatJSON):
-			value = &rExpr{kind: reCast, operand: r, result: scalarJsonb}
+			value = inlineCastNode(jsonbHostType, r)
 		case p.FormatJSON:
 			value = toJsonb()
 		case ty.kind == rtBool || ty.kind == rtInt || ty.kind == rtDecimal || ty.kind == rtText ||
@@ -2587,7 +2575,7 @@ func resolveJSONImage(s *scope, fn jsonImageFunc, name string, fc *funcCallExpr,
 	params.nonimmutable = params.nonimmutable || ty.containsTimestamptz()
 	result := jsonRT
 	if fn == jiToJsonb {
-		result = resolvedType{kind: rtJsonb}
+		result = jsonbRT
 	}
 	return &rExpr{kind: reJsonImage, jiFunc: fn, sargs: sargs, jiType: &ty}, result, nil
 }

@@ -2833,7 +2833,6 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 		comparable bool
 		kind       ValueKind
 	}{
-		{jsonbHostType, scalarJsonb, 19, layoutJsonb, jsonbHostRef, jsonbHostID, true, ValJSONB},
 		{jsonpathHostType, scalarJsonPath, 20, layoutVarbytes, jsonpathHostRef, jsonpathHostID, false, ValJSONPath},
 	} {
 		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.class() != p.class ||
@@ -2851,7 +2850,7 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 		// The catalog binding names the entry; the scalar accessors read the entry's own scalar.
 		dt := scalarT(p.st)
 		if dt.Host != p.ref || dt.hostPath() || dt.IsHost() || !dt.isScalar() || dt.IsText() || dt.IsBytea() || dt.IsCollatable() ||
-			dt.IsJson() || dt.IsJsonb() != (p.st == scalarJsonb) || dt.IsJsonPath() != (p.st == scalarJsonPath) ||
+			dt.IsJson() || dt.IsJsonb() || dt.IsJsonPath() != (p.st == scalarJsonPath) ||
 			dt.equatable() != p.comparable || dt.ScalarTy() != p.st || dt.CanonicalName() != p.st.CanonicalName() || dt.hostEntry() != nil {
 			t.Fatalf("%s: dataType %+v", p.e.name, dt)
 		}
@@ -2896,6 +2895,25 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	}
 	if _, err := storedHostValue(je, "\xff"); err == nil {
 		t.Fatal("json: a non-UTF-8 stored body is accepted")
+	}
+	// jsonb has no scalar member either: its values stay inline (ValJSONB), held and stored as the jsonb
+	// class's tree through that class's carrier, and it is comparable by its entry's rule.
+	jbe := jsonbHostType
+	if !jbe.preloaded() || !jbe.inline || jbe.scalar != scalarNone || jbe.class() != layoutJsonb ||
+		jbe.internID() != jsonbHostID || jbe.name != "jsonb" || preloadedNamed("jsonb") != jbe || jbe.family != "jsonb" ||
+		jbe.valueKind != ValJSONB || !jbe.comparable() || jbe.customKey() || jbe.scalarMember() {
+		t.Fatalf("jsonb: entry %+v", jbe)
+	}
+	jbdt := hostT(jbe)
+	if jbdt.Host == nil || jbdt.Host.entry != jbe || jbdt.Scalar != scalarNone || jbdt.IsJson() || !jbdt.IsJsonb() || jbdt.IsJsonPath() ||
+		!jbdt.equatable() || jbdt.CanonicalName() != "jsonb" || !jbdt.hostPath() {
+		t.Fatalf("jsonb: dataType %+v", jbdt)
+	}
+	if ct := hostColType(jbe); ct.Host != jbe || ct.Scalar != carrierJsonb || ct.keyable() || !ct.Scalar.isClass(layoutJsonb) {
+		t.Fatalf("jsonb: column type %+v", ct)
+	}
+	if sig := hostSig(jbe); sig.host != jbe || sig.scalar != scalarNone || sig.outputIsUTF8Text() || !jsonbRT.isJsonb() || sig.resolved() != jsonbRT || !jsonbRT.inClass(layoutJsonb) {
+		t.Fatalf("jsonb: signature %+v", sig)
 	}
 	// No host may claim jsonb's class; varbytes is open (7j item 5).
 	if layoutClasses[layoutJsonb].host || hostClassCodeOK[jsonbHostType.classCode] || !hostClassCodeOK[jsonHostType.classCode] {
@@ -2955,10 +2973,14 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	}
 	// json is never jsonb, text or bytea, nor jsonpath json, though json, jsonpath, text and bytea
 	// share a class; only bytea is held as a body.
-	for _, other := range []scalarType{scalarJsonb, scalarText, carrierVarbytes, scalarJsonPath} {
-		if hostT(jsonHostType) == scalarT(other) || hostSig(jsonHostType) == scalarSig(other) || preloadedOfScalar(other) == jsonHostType {
-			t.Fatalf("json shares an identity with %s", other.CanonicalName())
+	for _, other := range []scalarType{scalarText, carrierVarbytes, carrierJsonb, scalarJsonPath} {
+		if hostT(jsonHostType) == scalarT(other) || hostSig(jsonHostType) == scalarSig(other) || preloadedOfScalar(other) == jsonHostType ||
+			hostT(jsonbHostType) == scalarT(other) || hostSig(jsonbHostType) == scalarSig(other) || preloadedOfScalar(other) == jsonbHostType {
+			t.Fatalf("json or jsonb shares an identity with %s", other.CanonicalName())
 		}
+	}
+	if hostT(jsonHostType) == hostT(jsonbHostType) || hostSig(jsonHostType).equal(hostSig(jsonbHostType)) {
+		t.Fatal("json shares an identity with jsonb")
 	}
 	if scalarT(scalarJsonPath) == scalarT(scalarText) || scalarSig(scalarJsonPath) == scalarSig(scalarText) {
 		t.Fatal("jsonpath shares an identity with text")
@@ -3071,12 +3093,12 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	// The column types after the reopen: each is bound to its own preloaded entry.
 	tab, _ := db.table("t")
 	cols := tab.Columns
-	for i, w := range []dataType{hostT(jsonHostType), scalarT(scalarJsonb)} {
-		if ty := cols[i+1].Type; ty != w || ty.Host.entry != [2]*hostTypeEntry{jsonHostType, jsonbHostType}[i] || ty.hostPath() != (i == 0) {
+	for i, w := range []dataType{hostT(jsonHostType), hostT(jsonbHostType)} {
+		if ty := cols[i+1].Type; ty != w || ty.Host.entry != [2]*hostTypeEntry{jsonHostType, jsonbHostType}[i] || !ty.hostPath() {
 			t.Fatalf("column %d type %+v, want %+v", i+1, ty, w)
 		}
 	}
-	for i, w := range []dataType{hostT(jsonHostType), scalarT(scalarJsonb)} {
+	for i, w := range []dataType{hostT(jsonHostType), hostT(jsonbHostType)} {
 		if c := cols[i+3]; c.Type.Array == nil || *c.Type.Array != w {
 			t.Fatalf("column %s type %+v, want %s[]", c.Name, c.Type, w.CanonicalName())
 		}

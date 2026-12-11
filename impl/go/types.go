@@ -45,10 +45,6 @@ const (
 	// (spec/design/date.md). Reuses timestamp's calendar core; stored as a 4-byte order-preserving
 	// i32 body (type code 16). A key this slice (the i32 key encoding is exercised).
 	scalarDate
-	// Jsonb is canonicalized binary JSON (spec/design/json.md §2): parsed to a tagged-node tree
-	// (numbers exact Decimal, object keys deduped last-wins + sorted), stored compactly. On-disk type
-	// code 19. Variable-width; comparable by PG's total btree order (§5); not a key this slice.
-	scalarJsonb
 	// JsonPathType is a compiled SQL/JSON path (spec/design/jsonpath.md, slice P1a): a first-class
 	// scalar (reserved on-disk type code 20), built from a '…'::jsonpath literal. NOT comparable (PG
 	// ships no opclass — 42883), and storable from format v75 (jsonpath.md §1): the value, held and
@@ -78,7 +74,17 @@ const (
 	// type's (builtin-registration.md §3.6 item 5). As carrierBytes, it names no type and no name
 	// resolves to it; its layout row is the class's own (layout.go).
 	carrierVarbytes
+	// carrierJsonb is no type: it is the storage carrier of the jsonb layout class (json.md §2: the
+	// canonical tagged-node tree, compared by PG's total jsonb order), the Scalar of a colType whose
+	// use stores in that class — the preloaded jsonb's (jsonbHostType, whose values keep their inline
+	// kind ValJSONB; builtin-registration.md §3.6 item 5). As carrierVarbytes, it names no type and
+	// no name resolves to it; its layout row is the class's own (layout.go).
+	carrierJsonb
 )
+
+// lastCarrier is the highest scalarType a layout row describes (the class carriers follow the
+// built-in scalars).
+const lastCarrier = carrierJsonb
 
 // carrierBytesWidth is the width carrierBytes's layout row answers (bytes(16)): a bytes(n) use of
 // any other width reads its n from colType.hostWidth (hostBytesWidth), and a key bound seeks a
@@ -130,8 +136,6 @@ func (t scalarType) BtreeOpclass() string {
 		return "float8_ops"
 	case scalarDate:
 		return "date_ops"
-	case scalarJsonb:
-		return "jsonb_ops"
 	case scalarBpchar:
 		return "bpchar_ops"
 	case scalarTime:
@@ -195,8 +199,6 @@ func (t scalarType) CanonicalName() string {
 		return "f64"
 	case scalarDate:
 		return "date"
-	case scalarJsonb:
-		return "jsonb"
 	case scalarJsonPath:
 		return "jsonpath"
 	case scalarBpchar:
@@ -206,6 +208,9 @@ func (t scalarType) CanonicalName() string {
 	case carrierBytes:
 		// The bytes(n) class carrier is no type; its name is its class's.
 		return "bytes"
+	case carrierJsonb:
+		// The jsonb class carrier is no type; its name is its class's.
+		return "jsonb"
 	default:
 		return "?"
 	}
@@ -253,8 +258,6 @@ func scalarTypeFromName(name string) (scalarType, bool) {
 		return scalarFloat64, true
 	case "date":
 		return scalarDate, true
-	case "jsonb":
-		return scalarJsonb, true
 	case "jsonpath":
 		return scalarJsonPath, true
 	case "bpchar":
@@ -307,19 +310,19 @@ func (t scalarType) IsDate() bool { return t == scalarDate }
 // IsTime reports whether this is the time (time of day) type.
 func (t scalarType) IsTime() bool { return t == scalarTime }
 
-// IsJsonb reports whether this is the canonicalized-binary jsonb type.
-func (t scalarType) IsJsonb() bool { return t == scalarJsonb }
+// isJsonbCarrier reports the jsonb class's storage carrier: a jsonb column's Scalar.
+func (t scalarType) isJsonbCarrier() bool { return t == carrierJsonb }
 
 // IsJsonPath reports whether this is the jsonpath type.
 func (t scalarType) IsJsonPath() bool { return t == scalarJsonPath }
 
 // IsKeyable reports whether this scalar has an order-preserving key encoding (encoding.md §2): a
 // built-in scalar with an equality (json and jsonpath have none and so no key, layout-classes.md
-// §13.3 item 4), except jsonb, whose key is authored but deferred (§2.13) — kept by name
-// (layout-classes.md §13.7 7j item 3). False for scalarNone. Used by the composite key gate (§2.15)
-// and the container element gates (isKeyableScalarType).
+// §13.3 item 4), except the jsonb class's, whose key is authored but deferred (§2.13) — kept by
+// name of the class (layout-classes.md §13.7 7j item 3). False for scalarNone. Used by the composite
+// key gate (§2.15) and the container element gates (isKeyableScalarType).
 func (t scalarType) IsKeyable() bool {
-	return t.hasEquality() && t != scalarJsonb
+	return t.hasEquality() && !t.isClass(layoutJsonb)
 }
 
 // IsFloat32 reports whether this is the binary32 float type (real).
@@ -406,7 +409,7 @@ func (t scalarType) InRange(v int64) bool {
 
 // AllScalarTypes returns every type, for exhaustive iteration in tests.
 func allScalarTypes() []scalarType {
-	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarTimestamp, scalarTimestamptz, scalarInterval, scalarFloat32, scalarFloat64, scalarDate, scalarJsonb, scalarJsonPath, scalarBpchar, scalarTime}
+	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarTimestamp, scalarTimestamptz, scalarInterval, scalarFloat32, scalarFloat64, scalarDate, scalarJsonPath, scalarBpchar, scalarTime}
 }
 
 // Type is a column / value type: either a built-in ScalarType or a reference to a user-defined
@@ -539,8 +542,6 @@ func scalarT(s scalarType) dataType {
 		return dataType{Host: decimalHostRef, Scalar: s}
 	case scalarInterval:
 		return dataType{Host: intervalHostRef, Scalar: s}
-	case scalarJsonb:
-		return dataType{Host: jsonbHostRef, Scalar: s}
 	case scalarJsonPath:
 		return dataType{Host: jsonpathHostRef, Scalar: s}
 	}
@@ -772,8 +773,11 @@ func (t dataType) customKeyUnavailable() bool {
 	return h != nil && h.Kind == hostKindCustomKey && (h.entry == nil || h.entry.key == nil)
 }
 
-// IsJsonb reports whether this is the scalar jsonb type (false for a composite/array).
-func (t dataType) IsJsonb() bool { return t.isScalar() && t.Scalar.IsJsonb() }
+// IsJsonb reports whether this is the jsonb type, its preloaded entry (builtin-registration.md §3.6
+// item 5; false for a composite/array).
+func (t dataType) IsJsonb() bool {
+	return t.Host != nil && t.Host.entry == jsonbHostType && t.Comp == nil && t.Array == nil && t.Range == nil
+}
 
 // IsJsonPath reports whether this is the scalar jsonpath type (false for a composite/array).
 func (t dataType) IsJsonPath() bool { return t.isScalar() && t.Scalar.IsJsonPath() }

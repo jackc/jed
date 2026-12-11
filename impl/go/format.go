@@ -3594,7 +3594,7 @@ func valuePayload(ty colType, v Value) []byte {
 	// (spec/design/json.md §4/§2, jsonpath.md §1).
 	case ty.Scalar.IsJsonPath():
 		return []byte(v.str())
-	case ty.Scalar.IsJsonb():
+	case ty.Scalar.isJsonbCarrier():
 		return encodeJsonbBody(v.jsonb(), nil)
 	case ty.Scalar.IsDecimal():
 		return encodeScalar(ty.Scalar, v)[1:] // strip the leading presence tag
@@ -3646,7 +3646,7 @@ func valueFromPayload(ty colType, payload []byte) (Value, error) {
 	if ty.Host == byteaHostType {
 		return ByteaValue(payload), nil
 	}
-	if ty.Host != nil {
+	if ty.Host != nil && !ty.Scalar.isJsonbCarrier() {
 		return storedHostValue(ty.Host, string(payload))
 	}
 	if ty.Elem != nil {
@@ -3683,7 +3683,7 @@ func valueFromPayload(ty colType, payload []byte) (Value, error) {
 			return Value{}, newError(DataCorrupted, "non-UTF-8 jsonpath value")
 		}
 		return JSONPathValue(string(payload)), nil
-	case ty.Scalar.IsJsonb():
+	case ty.Scalar.isJsonbCarrier():
 		pos := 0
 		n, err := decodeJsonbBody(payload, &pos, decodeConstruct)
 		if err != nil {
@@ -8087,6 +8087,11 @@ func readHostUse(e *hostTypeEntry, carrier scalarType, width uint8, buf []byte, 
 		return Value{kind: ValHost, num: uuidHostID, ref: string(b)}, nil
 	}
 	c := carrierClass(carrier)
+	if c == layoutJsonb {
+		// The jsonb class's tagged-node tree: its inline value (ValJSONB), as the class's carrier
+		// reads it (builtin-registration.md §3.6 item 5).
+		return readInlineScalar(carrierJsonb, buf, pos, mode)
+	}
 	if c == layoutBytes {
 		b, err := take(buf, pos, int(width))
 		if err != nil || !mode.constructs() {
@@ -8433,7 +8438,7 @@ func readInlineScalar(ty scalarType, buf []byte, pos *int, mode decodeMode) (Val
 			return Value{}, newError(DataCorrupted, "non-UTF-8 jsonpath value")
 		}
 		return JSONPathValue(string(sb)), nil
-	case ty.IsJsonb():
+	case ty.isJsonbCarrier():
 		// jsonb: the self-delimiting tagged-node tree (spec/design/json.md §2).
 		node, err := decodeJsonbBody(buf, pos, mode)
 		if err != nil {

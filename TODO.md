@@ -567,9 +567,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     every untyped argument is a literal the exact step could not place (`jsonb_set(j, '{a}',
     '1')`, `jsonb_each('{"a":1}')`). _(size: S)_
   - [ ] _follow-on:_ retire the non-role `scalarType` members (builtin-registration.md §7 step 6c
-    item 5). **Done in every core for `uuid` and `bytea`** (2026-12-11; the `bytes(n)` and
-    `varbytes` carriers are class constants), **and for `json`** (2026-12-11; `json` keeps its
-    inline value kind). Then `jsonb`, `jsonpath`, `date`, `time`,
+    item 5). **Done in every core for `uuid`, `bytea` and `json`** (2026-12-11; the `bytes(n)` and
+    `varbytes` carriers are class constants, `json` keeps its inline value kind). **Go done for
+    `jsonb`** (2026-12-11; a `jsonb` carrier constant; inline value kind); **Rust and TS remain** for
+    `jsonb` (and Rust for 7a739dc43's parameter contexts). Then `jsonpath`, `date`, `time`,
     `timestamp`, `timestamptz` and `interval` in every core, benched on the json (`BenchmarkJSON*`)
     and datetime lanes. _(size: L)_
 - [x] **Runtime function registry.** → [extensibility.md §5](spec/design/extensibility.md)

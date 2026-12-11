@@ -55,8 +55,8 @@ type termStatisticsEntry struct {
 // termEligible reports whether this resolved column type has a GIN operator class (statistics.md
 // §4.5): jsonb, or an array whose element type a GIN index admits.
 func termEligible(ct colType) bool {
-	if ct.isScalar() {
-		return ct.Scalar == scalarJsonb
+	if ct.Host != nil {
+		return ct.Host == jsonbHostType // jsonb_ops (gin.md §2.1), the entry's opclass
 	}
 	return ct.Elem != nil && ginElementAdmitted(*ct.Elem)
 }
@@ -671,7 +671,8 @@ func statisticsKeyValue(value Value, ty dataType) (Value, bool) {
 		return value, value.kind == ValEnum
 	}
 	if ty.hostPath() {
-		return value, value.kind == ValHost
+		// A host value, or an inline built-in's of its own kind (json's, jsonb's).
+		return value, value.kind == ValHost || (ty.Host.entry != nil && ty.Host.entry.valueKind != 0 && value.kind == ty.Host.entry.valueKind)
 	}
 	if ty.Comp != nil || ty.Array != nil || ty.Record != nil {
 		return Value{}, false
@@ -695,7 +696,6 @@ func statisticsKeyValue(value Value, ty dataType) (Value, bool) {
 		(ty.Scalar == scalarInterval && value.kind == ValInterval) ||
 		(ty.Scalar == scalarFloat32 && value.kind == ValFloat32) ||
 		(ty.Scalar == scalarFloat64 && value.kind == ValFloat64) ||
-		(ty.Scalar == scalarJsonb && value.kind == ValJSONB) ||
 		(ty.Scalar == scalarJsonPath && value.kind == ValJSONPath)
 	return value, ok
 }
@@ -1340,10 +1340,11 @@ func statisticsHash(b []byte) uint64 {
 
 // statisticsDistributionEligible reports a column type with a distribution (statistics.md §4): not
 // a container, not a scalar without an equality (json, jsonpath: layout-classes.md §13.3 item 4),
-// and not jsonb, which has an equality and no distribution form yet — kept by name (§13.7 7j item
-// 3).
+// and not the jsonb class, which has an equality and no distribution form yet — kept by name of the
+// class (§13.7 7j item 3).
 func statisticsDistributionEligible(ty dataType) bool {
-	if ty.IsComposite() || ty.IsRecord() || ty.IsArray() || ty.isScalar() && ty.Scalar.equalityNone() || ty.IsJsonb() {
+	if ty.IsComposite() || ty.IsRecord() || ty.IsArray() || ty.isScalar() && ty.Scalar.equalityNone() ||
+		ty.hostPath() && hostClassOfCode[ty.Host.ClassCode] == layoutJsonb {
 		return false
 	}
 	if e := ty.hostEntry(); e != nil && e.inline && !e.comparable() {

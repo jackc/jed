@@ -38,8 +38,8 @@
 > all cores); item 4 (the class A hooks retire) is built in every core, the `FROM` hooks through
 > set-returning registrations included (2026-12-11; §7 step 6c item 4 lists the hooks retired and
 > those kept); item 5 (the non-role `scalarType` members retire, no format change) is built in every
-> core for `uuid`, `bytea` and `json` (2026-12-11; §7 step 6c item 5 inventories each member's uses and what
-> replaced them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> core for `uuid`, `bytea` and `json` and in Go for `jsonb` (2026-12-11; §7 step 6c item 5 inventories
+> each member's uses and what replaced them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -732,10 +732,10 @@ so.
    class's storage carrier (`uuid`'s for `bytes(n)`), the class takes that job. On-disk type
    codes are unchanged: they belong to the registered entry, not the enum. Mechanical but wide:
    every core. The role types' hot paths are untouched; the json, jsonb and datetime paths are what the
-   benches watch. L. *Built (every core) for `uuid`, `bytea` and `json`* (2026-12-11):
-   each type is its entry alone, and the `bytes(n)` and `varbytes` classes' carriers are carrier
-   constants that name no type; `json`'s values keep their inline kind, which its codec names (§7
-   step 6c item 5).
+   benches watch. L. *Built (every core) for `uuid`, `bytea` and `json`, (Go) for `jsonb`*
+   (2026-12-11): each type is its entry alone, and the `bytes(n)`, `varbytes` and `jsonb` classes'
+   carriers are carrier constants that name no type; `json`'s and `jsonb`'s values keep their inline
+   kinds, which their codecs name (§7 step 6c item 5).
 
 ### 3.7 Persistence
 
@@ -2401,8 +2401,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         `rtJson` are gone, and every corpus record, cost, EXPLAIN text, parameter type, error and
         file byte is unchanged (a probe of about 230 statements, rows, types, costs and errors, and
         the bytes of the file it builds, against 67a8b5de2). The lanes are `BenchmarkJSON*` (scan,
-        operators, path queries, builders, store; `json_bench_test.go`). The jsonb, jsonpath and
-        datetime members remain. TypeScript as built: `"json"` leaves `ScalarType` and the resolved
+        operators, path queries, builders, store; `json_bench_test.go`). TypeScript as built: `"json"` leaves `ScalarType` and the resolved
         `{kind: "json"}` becomes `{kind: "host"}` over the entry; the reserved-operator memo keys a
         scalarless built-in by its entry's name, so `json` operands stay memoized; the
         `jsonb → json` cast and store take `jsonb_out`'s text without re-checking it (it is
@@ -2414,7 +2413,16 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         statements (ANALYZE over `json` and `json[]`, json-result expression indexes among them) and
         its files are unchanged against 0efba215d.
 
-        `jsonb` (inventory; not built). It keeps (b), `ValJSONB`, which `jsonb_io` already names.
+        Two parameter contexts the retired scalars' hints supplied were lost by the `uuid`,
+        `bytea` and `json` retirements and are restored (Go, 2026-12-11): a `VALUES` column typed
+        by a built-in row types its `$N` rows by the entry, and a bare `$N` element of the
+        `ARRAY[…]` operand beside a built-in (`u = ANY(ARRAY[$1])`) takes the entry, as a
+        string-literal element does (array-functions.md §11.3); a host-registered type's `$N`
+        stays unknown in both, as before (`params/builtin_contexts.test`). The `json` retirement
+        also gave an `ANALYZE` over a `json` column and an expression index of a `json` result
+        `XX001`; both answer as before (no distribution; `0A000`).
+
+        `jsonb`. It keeps (b), `ValJSONB`, which `jsonb_io` already names.
         Its resolved kind `rtJsonb` retires to `rtHost` over the entry, as `rtJson` did.
         - (a) as `json`: name lookups, catalog and kernels.toml slots and results (the `jsonb_*`
           functions and operators, `to_jsonb`, the builders), the hints (an assignment, a cast's
@@ -2434,6 +2442,16 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         - dead: the scalar store's and cast evaluator's `jsonb` targets (the store takes
           `ValJSONB` by the entry's kind), `coerceStringLiteral`'s `jsonb` case.
 
+        *Built (Go) for `jsonb`* (2026-12-11, no format change): `scalarJsonb` and `rtJsonb` are
+        gone. The class rules are stated on the class (`layoutJsonb`): a host type's key,
+        expression-index result, hash-join key and distribution all refuse it, which no host type
+        can reach (the class is closed) and so is the `jsonb` type's rule alone. The deferral
+        text for a cast from an inline entry reads its value kind (`ValJSON`, `ValJSONB`,
+        `ValJSONPath` share "casting a json value"), not its family. Every corpus record, cost,
+        EXPLAIN text, parameter type, error and file byte is unchanged (probes of about 400
+        statements over `jsonb`, `jsonb[]`, a domain, a composite field, spilled values, GIN and
+        expression indexes, parameters and the file they build, against 7a739dc43).
+
         `jsonpath` (inventory; not built). It keeps (b), `ValJSONPath`, which `jsonpath_io` names;
         its class is `varbytes` and it is not comparable, so it follows `json` nearly line for
         line (`rtJsonPath` → `rtHost`, the store and reader through `carrierVarbytes`, the
@@ -2444,6 +2462,18 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         literal, an assignment) must keep the session compile, so the host path's literal
         adoption for this entry calls the session-aware compile rather than the codec's input
         (an entry-level input that reads the session, not a type-name test).
+
+        Its casts do not follow `json`'s either (found building `jsonb`, 2026-12-11). A cast into
+        `jsonpath` is its own branch of the resolver: a `NULL` or `jsonpath` operand is returned
+        with **no** cast node (so no cast cost, where the inline-entry identity keeps a node); a
+        `text` or `bpchar` operand is a per-row compile through the session's property table,
+        metered as `jsonpath_compile` per byte (jsonpath.md §7), not `castIntoEntry`'s unmetered
+        I/O read; `$N::jsonpath` types the parameter; any other source is `42846` ("cannot cast
+        type … to jsonpath"), where the host cast's branch reports `42804`. Retiring it therefore
+        needs either those three rules as properties the host cast branch reads from the entry
+        (a node-free identity, a metered compile as the cast's evaluation, the refusal code), or a
+        decided change of cost and error code; neither is a type-name test. `jsonpath` is not
+        built.
      6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
         whether a type's family binding and inline value form can become registration fields a
         host type may set, or stay the built-ins' with a stated reason.

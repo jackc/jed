@@ -554,7 +554,7 @@ func TestRegistryCoversCatalog(t *testing.T) {
 		case "json":
 			return jsonRT
 		case "jsonb":
-			return resolvedType{kind: rtJsonb}
+			return jsonbRT
 		default: // "integer" or "any"
 			return resolvedType{kind: rtInt, intTy: scalarInt32}
 		}

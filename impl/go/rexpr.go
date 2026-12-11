@@ -44,10 +44,6 @@ const (
 	// (subtype) type. Two ranges are comparable iff their elements are equal; the element is one of
 	// the six scalar subtypes that have a range.
 	rtRange
-
-	// rtJsonb is the jsonb family (canonical binary — spec/design/json.md §2). Comparable with itself
-	// by PG's total btree order (§5).
-	rtJsonb
 	// rtJsonPath is the jsonpath type (spec/design/jsonpath.md, P1a). NOT comparable (42883);
 	// literal-only.
 	rtJsonPath
@@ -191,8 +187,6 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 	case rtText, rtBpchar:
 		// text and bpchar assign to each other (the implicit casts, bpchar.md §6).
 		return colTy.IsTextLike()
-	case rtJsonb:
-		return colTy.IsJsonb()
 	case rtTimestamp:
 		return colTy.IsTimestamp()
 	case rtTimestamptz:
@@ -266,8 +260,6 @@ func rtName(t resolvedType) string {
 		return "f32"
 	case rtFloat64:
 		return "f64"
-	case rtJsonb:
-		return "jsonb"
 	case rtJsonPath:
 		return "jsonpath"
 	case rtEnum:
@@ -368,10 +360,6 @@ func ctxOf(t resolvedType) *scalarType {
 	case rtFloat64:
 		ty := scalarFloat64
 		return &ty
-	case rtJsonb:
-		// A jsonb sibling offers its type so a string literal parses as that type.
-		ty := scalarJsonb
-		return &ty
 	case rtHost:
 		// A preloaded type offers the scalar its family names (uuid, bytea), so a sibling literal or ARRAY[…]
 		// adapts to it as to a built-in type (host-types.md §2.2); a registered host type offers none.
@@ -395,6 +383,18 @@ func (t resolvedType) isJson() bool { return t.kind == rtHost && t.host == jsonH
 
 // jsonRT is json's resolved type.
 var jsonRT = resolvedType{kind: rtHost, host: jsonHostType}
+
+// isJsonb reports the jsonb type, its preloaded entry (builtin-registration.md §3.6 item 5).
+func (t resolvedType) isJsonb() bool { return t.kind == rtHost && t.host == jsonbHostType }
+
+// inClass reports a type on the host path whose entry's layout class is c (a property no type name
+// states: no host type may claim the jsonb class, layout-classes.md §13.7 7j item 5).
+func (t resolvedType) inClass(c layoutClass) bool {
+	return t.kind == rtHost && t.host != nil && t.host.class() == c
+}
+
+// jsonbRT is jsonb's resolved type.
+var jsonbRT = resolvedType{kind: rtHost, host: jsonbHostType}
 
 // equatable reports a type that has an equality, and so an order (layout-classes.md §13.3): a
 // scalar unless its scalars.toml row says `equality = "none"` (json, jsonpath), a host type unless

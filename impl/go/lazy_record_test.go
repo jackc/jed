@@ -61,7 +61,7 @@ func TestInlineBodySpanMatchesDecode(t *testing.T) {
 		{scalarColType(scalarFloat64), Float64Value(3.141592653589793)},
 		{scalarColType(scalarFloat32), Float32Value(-2.5)},
 		{hostColType(jsonHostType), JSONValue(`{"k": 1}`)},
-		{scalarColType(scalarJsonb), JSONBValue(doc)},
+		{hostColType(jsonbHostType), JSONBValue(doc)},
 		// Array of i32 with a NULL element (exercises the has-nulls bitmap branch).
 		{arrI32, arrayValueOf(oneDimArray([]Value{IntValue(1), NullValue(), IntValue(3)}))},
 		// Array of text (variable-length elements recurse through readInlineBody).

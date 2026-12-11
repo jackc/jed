@@ -180,8 +180,8 @@ func (r *resolvedIndex) columnOrdinals() []int {
 }
 
 // resolvedToKeyType returns the order-preserving key Type an index-expression result encodes
-// under, or ok=false when the result type is not key-encodable (a composite / json / unknown
-// result — 0A000 at CREATE INDEX). Every scalar is keyable (encoding.md §2); a keyable-scalar-
+// under, or ok=false when the result type is not key-encodable (a composite / json / jsonb /
+// unknown result — 0A000 at CREATE INDEX). Every scalar is keyable (encoding.md §2); a keyable-scalar-
 // element array/range is too.
 func resolvedToKeyType(rt resolvedType) (dataType, bool) {
 	switch rt.kind {
@@ -213,7 +213,9 @@ func resolvedToKeyType(rt resolvedType) (dataType, bool) {
 		// An enum keys by its label's sort key (encoding.md §2.17).
 		return enumT(rt.enum.Name), true
 	case rtHost:
-		return hostT(rt.host), true
+		// A host type keys as its class or custom key; a non-comparable one (json) has none, nor yet
+		// does the jsonb class (host-types.md §2.3).
+		return hostT(rt.host), rt.host.keyable()
 	case rtArray:
 		et, ok := resolvedToKeyType(*rt.elem)
 		if ok && (et.Enum != nil || et.hostPath()) {
@@ -229,7 +231,7 @@ func resolvedToKeyType(rt resolvedType) (dataType, bool) {
 			return dataType{}, false
 		}
 		return dataType{Range: &et}, true
-	default: // rtNull, rtComposite, rtJson, rtJsonb, rtJsonPath
+	default: // rtNull, rtComposite, rtJsonPath
 		return dataType{}, false
 	}
 }
