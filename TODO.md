@@ -574,10 +574,13 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     `stringLiteralAdaptsTo`). **Done in every core for `interval`** (2026-12-11; a class carrier
     `carrierInterval` / `"intervalcarrier"` / `CarrierInterval` and a codec typmod input reading
     a text under its qualifier). A range's element is a type, not a scalar, **in every core**
-    (2026-12-11; `rangeElem` / `RangeElem`, the enabler for the three below). Then `date`, `timestamp` and `timestamptz` in
-    every core (Go next: each moves its range's context hints and `rangeBoundAssignable` with it),
-    benched on the json (`BenchmarkJSON*`), datetime (`BenchmarkDatetime*`) and range
-    (`BenchmarkRange*`) lanes.
+    (2026-12-11; `rangeElem` / `RangeElem`). **Go done for `date`** (2026-12-11; a codec
+    clock-literal property, read wherever a scalarless entry adopts a literal), **`timestamp`**
+    (2026-12-11; codec `inlineTypmod`, operand-kind evaluator arms) **and `timestamptz`**
+    (2026-12-11; a codec zone input reading an offset-less text in the session zone wherever an
+    entry reads text), so **item 5 is complete in Go** (only the role types and four class carriers
+    remain); Rust and TS remain for `date`, `timestamp` and `timestamptz`, benched on the json
+    (`BenchmarkJSON*`), datetime (`BenchmarkDatetime*`) and range (`BenchmarkRange*`) lanes.
     _(size: L)_
   - [ ] _follow-on:_ a constant `DEFAULT` on a `time(p)` (and any typmod'd) column keeps its
     unrounded constant, so `ALTER … TYPE` rounds it once as PostgreSQL does (today jed rounds at

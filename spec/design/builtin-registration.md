@@ -38,9 +38,10 @@
 > all cores); item 4 (the class A hooks retire) is built in every core, the `FROM` hooks through
 > set-returning registrations included (2026-12-11; §7 step 6c item 4 lists the hooks retired and
 > those kept); item 5 (the non-role `scalarType` members retire, no format change) is built in every
-> core for `uuid`, `bytea`, `json`, `jsonb`, `jsonpath`, `time` and `interval` (2026-12-11; §7 step 6c
-> item 5 inventories each member's uses and what replaced them), and in every core a range's element is a type, not a scalar
-> (2026-12-11), the move `date`, `timestamp` and `timestamptz` wait on.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> core for `uuid`, `bytea`, `json`, `jsonb`, `jsonpath`, `time` and `interval`, and in Go for `date`, `timestamp`
+> and `timestamptz` (2026-12-11; §7 step 6c item 5 inventories each member's uses and what replaced them), so it is
+> complete in Go, whose only `scalarType` members are the role types' and four class carriers; in every core a range's
+> element is a type, not a scalar (2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -739,7 +740,12 @@ so.
    `jsonpath`'s values keep their inline kinds, which their codecs name, and `jsonpath`'s cast rules
    are its codec's; *built in every core for `time`* (2026-12-11), its values its codec's kind over an
    `i64` column; *built in every core for `interval`* (2026-12-11), its values `ValInterval` over its class's
-   carrier constant, read under a declared qualifier by its codec's typmod input (§7 step 6c item 5).
+   carrier constant, read under a declared qualifier by its codec's typmod input; *built (Go) for `date`,
+   `timestamp` and `timestamptz`* (2026-12-11), `date`'s `ValDate` over an `i32` column, its
+   transaction-clock literals (`'today'`) its codec's property, `timestamp`'s `ValTimestamp` over an
+   `i64` column, `timestamp(p)` its codec's rounding, and `timestamptz`'s `ValTimestamptz` over an
+   `i64` column, read under the session's time zone by its codec's zone input (§7 step 6c item 5).
+   Item 5 is complete in Go: only the role types keep a member.
 
 ### 3.7 Persistence
 
@@ -2570,7 +2576,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           and applies it to an inline value (`inlineTypmod`).
         - other: `classifyComparable`'s cross-family arms (each family's own message), `extract`'s
           source kinds, `AT TIME ZONE`, `date_trunc`, `make_*` results, `generate_series` and the
-          window `RANGE` offsets read the resolved kind (`rtDate` …), which becomes the entry test.
+          window `RANGE` offsets read the resolved kind (`rtTimestamp` …), which becomes the entry test.
         - other: the stored-range check (`time` outside 0..24:00 is `XX001`) moves from the scalar
           reader to the codec (`storedValid`), read wherever an integer class value is decoded.
         - (c) **ranges**: `daterange`, `tsrange` and `tstzrange` name their element by its scalar
@@ -2737,6 +2743,118 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         parameter type, error and file byte is unchanged against 15c220b9c's Rust sources (the
         corpus probe, a 133-statement probe over all six range types and a 33-statement
         canonicalization, hash-join and `GROUP BY` probe, memory and file, the file reopened).
+
+        *Built (Go) for `date`* (2026-12-11, no format change): `scalarDate` and `rtDate` are gone;
+        `date` is `rtHost` over its entry, its values `ValDate` through the codec's kind, its column
+        a `scalarInt32` carrier with the entry, and `daterange`'s element is the entry. Its codec
+        (`date_io`) binds `selectLiteral` and one property new here, a **clock literal**: the
+        literals naming the transaction clock (`'today'`, `'now'`, `'tomorrow'`, `'yesterday'`,
+        STABLE) and its constant `'epoch'` (date.md §6). Every place a scalarless entry adopts a
+        string literal reads it first (`hostClockLiteral`: a bare literal beside a `date`
+        operand, a typed literal, a cast literal, a `CASE`/`VALUES`/`ARRAY`/set-operation sibling,
+        a function or range-constructor argument, a column default, which stays an expression
+        default for a clock-relative literal), so a clock literal is the same STABLE node as
+        before. A cast into `date` is its own resolver block (`resolveCastToDate`) reached from the
+        host cast by the entry, as `time`'s and `interval`'s; its node (`reDateConvert`) names its
+        target by entry, and a cast from `date` to a type it has none to keeps its deferral text,
+        read from its value kind. `make_date`'s result, `extract`'s source kind, the JSON `PASSING`
+        kinds, the comparison arms (`date`'s own message beside an unrelated family) and the date
+        arithmetic read the entry. A range constructor's and `@>`/`<@`'s element operand resolves
+        under the element type (`resolveArgAdopting`: a scalar's hint, else the entry's literal
+        rule and parameter type), and `rangeBoundAssignable` tests an entry element by identity.
+        A domain default over an inline built-in converts a bare literal now, as a column default
+        does, so its error is the store's (`cannot store an integer value in date column …`), and
+        an element cast from an array of `date`, `time` or `interval` to `text[]`, `varchar[]` or
+        `bpchar[]` is the element cast every type takes. Both had moved for `time` and `interval`
+        at their retirements, unpinned, and answer again as before them (`cast/scalar_to_text.test`
+        now pins the array casts; a json-family element stays `0A000`, as it always was). Every
+        other corpus record, cost, EXPLAIN text, parameter type, error and file byte is unchanged
+        (the 24,800-statement corpus probe, the datetime, range, `time` and `interval` file
+        probes, and a 150-statement `date` file probe — clock literals in every adoption context
+        and as column and domain defaults, keys, B-tree and GiST indexes, `daterange`
+        constructors and element operators, casts both ways and element-wise, `extract`,
+        arithmetic, aggregates, `$N` contexts, `ALTER … TYPE`, generated columns, the file
+        reopened — against 467b8e4a7).
+        *Built (Go) for `timestamp`* (2026-12-11, no format change): `scalarTimestamp` and
+        `rtTimestamp` are gone; `timestamp` is `rtHost` over its entry, its values `ValTimestamp`
+        through the codec's kind, its column a `scalarInt64` carrier with the entry, and
+        `tsrange`'s element is the entry. Its codec (`timestamp_io`) binds `selectLiteral` and
+        `inlineTypmod` (`timestamp(p)` rounding, timestamp.md §8), as `time_io` does; the declared
+        typmod is the `precision` rule it already named. A cast into `timestamp` is its own
+        resolver block (`resolveCastToTimestamp`) reached from the host cast by the entry — a
+        string literal read by the input and rounded by the target's typmod, runtime text and
+        `timestamptz` STABLE, `date` immutable — and a cast from it to a type it has none to keeps
+        its deferral, read from its value kind. The evaluator's `timestamp ± interval` and
+        `date ± interval` arms dispatch on the operands' value kinds, not the node's result
+        scalar (a timestamptz operand still shifts in the session zone, charged per consult);
+        `make_timestamp`'s result, `AT TIME ZONE`'s, `date_trunc`, `extract` and the JSON
+        `PASSING` kinds read the entry; `timestamp` keeps its own comparison message beside every
+        other family (`ownCompareMessage`) and a timestamp × timestamptz pair stays `42804`. A
+        built-in's field or token read from text under a declared typmod
+        (`readUnderTypmod`: record text, `json_populate_record`, `json_to_record`) applies its
+        codec's `inlineTypmod` after its input, so a `timestamp(0)` field read from record text
+        rounds as its scalar did; a `time(p)` field had stopped rounding there at `time`'s
+        retirement, unpinned, and rounds again as before it (`types/time_precision.test` now pins
+        it; oracle unreachable). Every other corpus record, cost, EXPLAIN text, parameter type,
+        error and file byte is unchanged (the 24,800-statement corpus probe; the datetime, range,
+        `time`, `interval` and `date` file probes; a 200-statement `timestamp` file probe —
+        `timestamp(p)` columns, arrays, defaults, domains and composite fields, keys, B-tree,
+        GiST, GIN and expression indexes, `ANALYZE`, `tsrange` constructors and element operators,
+        casts both ways and element-wise, arithmetic, `AT TIME ZONE`, `date_trunc`, `extract`,
+        views and `CREATE TABLE AS`, the file reopened; and a parameter and session-zone probe
+        under UTC, America/New_York and Asia/Kolkata — against 467b8e4a7). A range element of a
+        built-in's own inline value is the element as it stands (`rangeElem.coerce`), which
+        `BenchmarkRangeOperators` (+5% without it) needed.
+
+        *Built (Go) for `timestamptz`* (2026-12-11, no format change): `scalarTimestamptz` and
+        `rtTimestamptz` are gone; `timestamptz` is `rtHost` over its entry, its values
+        `ValTimestamptz` through the codec's kind, its column a `scalarInt64` carrier with the
+        entry, and `tstzrange`'s element is the entry. Its codec (`timestamptz_io`) binds
+        `selectLiteral`, `inlineTypmod` (`timestamptz(p)` rounding) and one property new here, a
+        **zone input**: the input a literal, a store, a cast from text, a bound parameter and a
+        text read under a declared typmod take, which reads an offset-less wall clock in the
+        session's time zone and records the consult (`inputZone.parseTimestamptz`, timezones.md
+        §9.3), where the type-level input (`timestamptz_in` with no environment) reads UTC. It is
+        the row's `session_input` (kernels.toml), which `TestEngineCodecsBound` now checks against
+        the binding. Every text-input point of an entry takes the session input context, not a
+        casing table: `parseHostIn`, `readUnderTypmod`, `storeInline` and the array, record and
+        range text readers pass the `inputZone`, from which jsonpath's session input reads the
+        casing table it read before. The zone input takes the zone by value and returns whether it
+        consulted it (`parseTimestamptzIn`), which `parseHostIn` records: passing the `inputZone`
+        through the codec's function value would move it to the heap at every stored cell (+6
+        allocations a row in `BenchmarkDatetimeStore`, +8.5%). A resolve-time read of an offset-less literal (a literal
+        beside a `timestamptz` operand or slot, a typed literal, a cast literal, a set-operation or
+        `VALUES` sibling) notes the consult, so the plan stays uncacheable and non-immutable
+        (`42P17` in an index expression or predicate) exactly as before. A cast into `timestamptz` is
+        its own resolver block (`resolveCastToTimestamptz`) reached from the host cast by the entry —
+        a string literal read by the zone input and rounded by the target's typmod; runtime text,
+        `date` and `timestamp` STABLE per-row conversions (`reDateConvert` naming the entry) — and a
+        cast from it to a type it has none to keeps its deferral text (`0A000`), read from its value
+        kind. `timestamptz → text` stays STABLE with no trap class; `AT TIME ZONE`, `date_trunc` (its
+        three-argument form only over `timestamptz`), `extract`, `make_timestamptz`, the
+        `timestamptz ± interval` zone flag, the comparison arms (the timestamp family's own message)
+        and the JSON `PASSING` kinds read the entry. One fast path widened: an `= ANY`/`@>`/`&&`
+        array constant over an array column of any built-in's inline element (a `date[]`, a
+        `timestamptz[]`) is a span-filter atom again (an element of the column's own kind always
+        has a body), which the `date`, `time` and `timestamp` retirements had dropped to the generic
+        path at the same cost. Every corpus record, cost, EXPLAIN text, parameter type, error and
+        file byte is unchanged (all of the corpus, about 37,900 statements; the datetime, range,
+        `time`, `interval`, `date` and `timestamp` file probes; and a 280-statement `timestamptz`
+        probe — offset-less and offset literals in every adoption context, DST gaps and overlaps,
+        `timestamptz(p)` columns, arrays, defaults (`now()`, `'now'`), domains and composite fields,
+        keys, B-tree, GIN and expression indexes and zone-dependent partial and expression indexes
+        (`42P17`), `ANALYZE`, `tstzrange`, casts both ways and element-wise, arithmetic across DST,
+        `AT TIME ZONE`, `date_trunc`, `extract`, `to_char`, `JSON_VALUE`/`JSON_TABLE`/
+        `json_to_record`/`json_populate_record`, `$N` in every context — run in memory under UTC,
+        America/New_York, Asia/Kolkata, Australia/Lord_Howe and Europe/London, and in a file under
+        America/New_York, reopened under Asia/Kolkata — against 9da84e8be).
+
+        *What remains (Go, 2026-12-11).* Item 5 is **complete in Go**. The `scalarType` members are
+        the nine role types' (`i16`, `i32`, `i64`, `text`, `bpchar`, `boolean`, `decimal`, `f32`,
+        `f64`), beside four carrier constants that name no type (`carrierBytes`,
+        `carrierVarbytes`, `carrierJsonb`, `carrierInterval`); the `int32` and `int64` classes'
+        carriers are the role integers' own members. Rust and TypeScript remain for `date`,
+        `timestamp` and `timestamptz`.
      6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
         whether a type's family binding and inline value form can become registration fields a
         host type may set, or stay the built-ins' with a stated reason.
