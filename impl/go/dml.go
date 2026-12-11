@@ -588,7 +588,15 @@ func ginEntries(columns []catColumn, colTypes []colType, cols []int, storageKey 
 		}
 		tag, tagged := ginColumnTag(len(cols), pos)
 		var terms [][]byte
-		if !opclass.jsonb && v.kind == ValArray && len(v.arrayVal().Elements) == 0 {
+		if opclass.host != nil {
+			// A host GIN opclass (builtin-registration.md §7 step 7e): ExtractValue's terms, framed.
+			if v.kind != ValNull {
+				terms = ginHostTerms(opclass.host.extractValue([]byte(hostGistBody(columns[ci].Type, v))))
+			}
+			for i, t := range terms {
+				terms[i] = ginPostingPrefix(tag, tagged, opclass, t)
+			}
+		} else if !opclass.jsonb && v.kind == ValArray && len(v.arrayVal().Elements) == 0 {
 			// An array with no element at all carries the empty item (gin.md §4, format v64); an
 			// array of only NULL elements and a NULL value carry nothing.
 			terms = [][]byte{ginEmptyItemPrefix(tag, tagged)}
@@ -635,7 +643,7 @@ func ginPostingPrefix(tag byte, tagged bool, opclass ginOpclass, term []byte) []
 	if tagged {
 		out = append(out, tag)
 	}
-	if !opclass.jsonb {
+	if !opclass.jsonb && opclass.host == nil {
 		out = append(out, ginCatNormKey)
 	}
 	return append(out, term...)
@@ -655,6 +663,9 @@ func ginEmptyItemPrefix(tag byte, tagged bool) []byte {
 // functions take the column's resolved colType for it).
 type ginOpclass struct {
 	jsonb bool
+	// host is a host type's own GIN opclass (builtin-registration.md §7 step 7e), whose terms are
+	// its routines' bytes, each framed by ginHostTerms.
+	host *hostGinEntry
 }
 
 // ginOpclassFor is the GIN operator class a column type implies, or ok=false when it has none: jsonb,
@@ -664,9 +675,28 @@ func ginOpclassFor(ty dataType) (ginOpclass, bool) {
 		return ginOpclass{jsonb: true}, true
 	}
 	if ty.Array == nil {
+		if ty.hostPath() && ty.Host.entry != nil && ty.Host.entry.unavailable == "" && ty.Host.entry.gin != nil {
+			return ginOpclass{host: ty.Host.entry.gin}, true
+		}
 		return ginOpclass{}, false
 	}
 	return ginOpclass{}, true
+}
+
+// ginHostTerms frames a host GIN opclass's terms (builtin-registration.md §7 step 7e): each its first
+// ginMaxTermBytes bytes under the terminated escape (encoding.md §2.6), so a term is self-delimiting
+// before the storage key; deduplicated and in ascending byte order. A cut term may stand for several
+// (the recheck decides).
+func ginHostTerms(raw [][]byte) [][]byte {
+	terms := make([][]byte, 0, len(raw))
+	for _, t := range raw {
+		if len(t) > ginMaxTermBytes {
+			t = t[:ginMaxTermBytes]
+		}
+		terms = append(terms, encodeTerminated(t))
+	}
+	slices.SortFunc(terms, bytes.Compare)
+	return slices.CompactFunc(terms, bytes.Equal)
 }
 
 // ginValueTerms is one resident value's GIN term set (gin.md §4): its distinct terms in ascending

@@ -290,6 +290,8 @@ like a type name.
    access method.
 3. The key column must exist — **42703** — and satisfy the opclass:
    - a **`jsonb`** column takes `jsonb_ops` (§2.1);
+   - a column of a host type that registers a GIN opclass of its own takes it (format v88,
+     [host-types.md §7.4](host-types.md); Go so far);
    - any other **non-array** column (including `json`) has no GIN operator class — **42704**
      (PG's "data type … has no default operator class for access method gin"; jed matches the
      code, house-style message);

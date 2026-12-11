@@ -28,7 +28,11 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 87 # v87: EXCLUDE with a host operator — an exclusion element's operator code may be 2, an
+VERSION = 88 # v88: host GIN opclasses — a GIN index may key a column of a host type that is not an
+# array through the type's own GIN opclass (builtin-registration.md §7 step 7e), recorded as a v86
+# opclass dependency (index_flags bit6, now legal on GIN); its posting prefix is [column tag] ‖ the
+# terminated escape of each term's first 128 bytes, no category byte.
+# v87: EXCLUDE with a host operator — an exclusion element's operator code may be 2, an
 # operator of the column's host GiST opclass, followed by u16 symbol ‖ the right operand's type
 # reference; the backing GiST index (partial or not) records the operator's function in its v31 list
 # (format.md; ../design/builtin-registration.md §7 step 7d). A fixture writes the element as
@@ -836,6 +840,8 @@ HOST_TYPES = { "inet" => htype("inet", "jed.example/inet", gist: true),
                "lapse" => htype("lapse", "jed.example/layouts", cls: 8),
                "doc" => htype("doc", "jed.example/layouts", cls: 10),
                "tod" => htype("tod", "jed.example/layouts", cls: 4),
+               # v88 (builtin-registration.md §7 step 7e): wordset (varbytes) with a GIN opclass.
+               "wordset" => htype("wordset", "jed.example/layouts"),
                # v73 class rules (host-types.md §11.1): tag(n) stores as bytes(n), scaled(p) as int16 for
                # p ≤ 4, int32 for p ≤ 9, int64 otherwise.
                "tag" => htype("tag", "jed.example/layouts", rule: ->(n) { [HOST_CLASS_BYTES, n] }),
@@ -1358,6 +1364,10 @@ def inet_union(x, y)
   n = inet_bitncommon(xp, pad.(y.byteslice(2..)), n)
   [x.getbyte(0), n].pack("CC") + inet_mask(xp.byteslice(0, (n + 7) / 8), n)
 end
+
+# The host GIN opclasses (v88), keyed by host type name: extract_value over a stored body (the layouts
+# extension's wordset_ops: the comma-separated words, empty ones dropped).
+HOST_GIN_OPCLASSES = { "wordset" => { name: "wordset_ops", extract: ->(body) { body.b.split(",".b).reject(&:empty?) } } }.freeze
 
 # The host GiST opclasses, keyed by host type name: leaf key and union over bound bytes.
 HOST_GIST_OPCLASSES = { "inet" => { name: "inet_ops", leaf: ->(v) { inet_leaf_bound(v) }, union: ->(a, b) { inet_union(a, b) } },
@@ -2260,6 +2270,23 @@ HOST_INET_TABLE = {
 #   CREATE TABLE t (id i32 PRIMARY KEY, net inet, EXCLUDE USING gist (net inet_ops WITH &&))
 #   INSERT INTO t VALUES (1, '10.0.0.0/16'), (2, '192.168.1.0/24'), (3, '2001:db8::/48'),
 #     (4, NULL), (5, '10.1.0.0/16'), (6, '172.16.0.0/12'), (7, '::1')
+# A GIN index over a host type that is not an array (v88, ../design/builtin-registration.md §7 step 7e):
+# the layouts extension's wordset (varbytes, comma-separated words) through its wordset_ops, recorded
+# as an opclass dependency (index_flags bit6: type, "wordset_ops", the type's component, version 0).
+# Each posting prefix is the terminated escape of a word; a NULL value and an empty set carry none,
+# and row 3's repeated word one entry. The cores build this via
+#   CREATE TABLE t (id i32 PRIMARY KEY, s wordset)
+#   INSERT INTO t VALUES (1, 'red,green'), (2, 'blue'), (3, 'red,blue,red'), (4, ''), (5, NULL),
+#     (6, 'green,,yellow')
+#   CREATE INDEX t_s ON t USING gin (s)
+# (HOST_GIN_SQL in each core's golden test; page size 1024).
+HOST_GIN_TABLE = {
+  tables: [{ name: "t",
+             columns: [col("id", "i32", pk: true), col("s", "wordset")],
+             indexes: [{ name: "t_s", cols: [1], kind: "gin" }],
+             rows: [[1, "red,green"], [2, "blue"], [3, "red,blue,red"], [4, ""], [5, nil], [6, "green,,yellow"]] }]
+}.freeze
+
 HOST_EXCLUDE_TABLE = {
   tables: [{ name: "t",
              columns: [col("id", "i32", pk: true), col("net", "inet")],
@@ -3970,6 +3997,7 @@ FIXTURES = ([
   { file: "bpchar_table.jed", page_size: 256, types: BPCHAR_TABLE[:types], tables: BPCHAR_TABLE[:tables] },
   { file: "time_table.jed", page_size: 256, types: TIME_TABLE[:types], tables: TIME_TABLE[:tables] },
   { file: "host_exclude_table.jed", page_size: 1024, tables: HOST_EXCLUDE_TABLE[:tables] },
+  { file: "host_gin_table.jed", page_size: 1024, tables: HOST_GIN_TABLE[:tables] },
   { file: "host_inet_table.jed", page_size: 1024, types: HOST_INET_TABLE[:types],
     tables: HOST_INET_TABLE[:tables] },
   { file: "host_layouts_table.jed", page_size: 1024, types: HOST_LAYOUTS_TABLE[:types],
@@ -5718,8 +5746,12 @@ end
 # document's flagged terms; for an array, v64's category byte 0x00 ‖ each distinct non-NULL element's
 # key, or the empty item 0x02 alone when the array has no element at all. A NULL value, and an array
 # of only NULL elements, carry none.
-def gin_posting_prefixes(col_type, value)
+def gin_posting_prefixes(col_type, value, host = nil)
   return [] if value.nil?
+  if host && !array_elem(col_type) && (gin_op = HOST_GIN_OPCLASSES[host[:name]])
+    # v88: a host opclass's terms, each its first 128 bytes, terminated; no category byte.
+    return gin_op[:extract].call(value).map { |t| enc_terminated(t.byteslice(0, GIN_JSONB_MAX_TERM_BYTES)) }.uniq
+  end
   return gin_jsonb_terms(value).map(&:b).uniq if col_type == "jsonb"
 
   elems = value.is_a?(Hash) ? value[:elements] : value
@@ -5733,11 +5765,12 @@ def gin_index_entries(table, ix)
   ix[:cols].each_with_index do |ci, pos|
     col_type = table[:columns][ci][:type]
     elem_type = array_elem(col_type)
-    raise "a GIN index column must be an array or jsonb" unless elem_type || col_type == "jsonb"
+    gin_op = (h = table[:columns][ci][:host]) && !elem_type ? HOST_GIN_OPCLASSES[h[:name]] : nil
+    raise "a GIN index column must be an array, jsonb or a host type with a GIN opclass" unless elem_type || col_type == "jsonb" || gin_op
     tag = ix[:cols].size > 1 ? [pos].pack("C") : "".b
     table_entries(table).each do |storage_key, row|
       av = row[ci]
-      gin_posting_prefixes(col_type, av).each { |term| postings[(tag + term).b] << storage_key.b }
+      gin_posting_prefixes(col_type, av, table[:columns][ci][:host]).each { |term| postings[(tag + term).b] << storage_key.b }
     end
   end
   postings.keys.sort.flat_map do |term|
@@ -5833,6 +5866,15 @@ end
 # per key column whose host type registers its own opclass, in key order — the type, the opclass's
 # name, and its component and version (the type's unless HOST_GIST_OPCLASSES gives its own).
 def index_opclass_deps(table, ix)
+  if ix[:kind] == "gin"
+    # v88: each key column of a host type with its own GIN opclass, in key order.
+    return ix[:cols].filter_map do |ci|
+      h = table[:columns][ci][:host]
+      next unless h && !array_elem(table[:columns][ci][:type]) && (op = HOST_GIN_OPCLASSES[h[:name]])
+
+      { type: h, opclass: op[:name], component: h[:component], version: h[:version] }
+    end
+  end
   return [] unless ix[:kind] == "gist"
 
   ix[:cols].filter_map do |ci|
@@ -8435,7 +8477,7 @@ def decode_table_entry(buf, pos, state: true)
     raise "a constraint index must be unique (v50)" if (fb.getbyte(0) & 32) != 0 && (fb.getbyte(0) & 1).zero?
     kb, pos = take(buf, pos, 1) # v13: index_kind byte (0 = btree, 1 = GIN); v20: 2 = GiST
     raise "reserved index kind (only 0=btree, 1=gin, 2=gist defined — v20)" if kb.getbyte(0) > 2
-    raise "a non-GiST index with host opclass dependencies (v86)" if (fb.getbyte(0) & 64) != 0 && kb.getbyte(0) != 2
+    raise "a non-GiST, non-GIN index with host opclass dependencies (v86, v88)" if (fb.getbyte(0) & 64) != 0 && kb.getbyte(0).zero?
     has_predicate = (fb.getbyte(0) & 0b10) != 0
     # v45: a GiST index may be partial (the backing index of EXCLUDE … WHERE, gist.md §7.1).
     raise "a gin index cannot be partial (v27)" if has_predicate && kb.getbyte(0) == 1
@@ -8493,7 +8535,9 @@ def decode_table_entry(buf, pos, state: true)
       raise "invalid host opclass dependency count" if oc.unpack1("n").zero? || oc.unpack1("n") > cols.size
       oc.unpack1("n").times do
         _type, h, pos = read_plain_type_ref(buf, pos, "a host opclass dependency")
-        raise "a host opclass dependency on a type that is not a host type with an opclass" unless h && h[:gist]
+        # A GiST dependency names a type with its own GiST opclass; a GIN one (v88) a host type of a
+        # class an opclass may key (varbytes, bytes(n), bool, the integers).
+        raise "a host opclass dependency on a type that is not a host type with an opclass" unless h && (kb.getbyte(0) == 2 ? h[:gist] : [HOST_CLASS_VARBYTES, HOST_CLASS_BOOL, HOST_CLASS_BYTES, *HOST_INT_CLASSES.keys].include?(h[:cls]))
 
         opclass, pos = take_str(buf, pos)
         component, pos = take_str(buf, pos)

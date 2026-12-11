@@ -628,6 +628,7 @@ A host value is the pair (type, body). In the host API:
 | `PRIMARY KEY`, `UNIQUE`, an ordered B-tree index, `FOREIGN KEY` between equal types | yes — keys are the class's key image of the body (a `varbytes` type's the `bytea` key, an `int64` type's the `i64` key, a `bytes(n)` type's the `n` bytes, unframed), and a comparison, `IN` list or join on the key seeks it as it seeks a key of the built-in type of its class ([indexes.md §5.1](indexes.md)), a primary key included. A foreign key between two different host types, or a host type and `bytea`, is `42804` (PostgreSQL accepts `inet` referencing `cidr` through `cidr`'s binary coercion; host types have none) |
 | expression or partial index over a host-typed expression | yes, as for any keyable type |
 | `USING gist` index | yes when the type registers a GiST opclass (§7); otherwise, for a column whose use's class (§8) has a constant key width (`int*`, `bool`, `bytes(n)`), the scalar `=` opclass as for the built-in type of its class ([gist.md §6](gist.md)); otherwise `42704` |
+| `USING gin` (over a host type with its own GIN opclass) | yes (format v88, §7.4): the type's opclass; another type that is not an array has none, `42704` |
 | `USING gin` (over `host[]`) | yes — `array_ops`, its element terms the class's keys, as for the built-in type of its class ([gin.md](gin.md)); a host GIN opclass is a follow-on |
 | `EXCLUDE … WITH =` over a host-type column | yes for a type without a GiST opclass of its own and a use's class (§8) with a constant key width: the scalar `=` opclass, as for the built-in type of its class ([gist.md §7](gist.md)) |
 | `EXCLUDE … WITH op` over a type with its own GiST opclass | yes (format v87, [builtin-registration.md](builtin-registration.md) §7 step 7d): any operator the opclass lists over (type, type) that is its own commutator, or the type's `=` when the opclass lists it (§7.2); the opclass name may be written (`net inet_ops WITH &&`). An operator with no (type, type) form is `42883`, one that is not its own commutator or not in the opclass `42809`, PostgreSQL's codes. Not over a type without one: a host operator there is `0A000` |
@@ -1095,7 +1096,37 @@ type's registered opclass name for `gist`. Any other name — including a built-
 whose acceptance is a follow-on — is `42704` *operator class "x" does not exist for access method
 "gist"*. The name is not persisted (it changes nothing), and `jed_indexes` and the CLI dump omit
 it. (PostgreSQL's `inet` has no *default* GiST opclass, so a PostgreSQL index needs the name; jed
-accepts it with or without.)
+accepts it with or without.) For `gin`, a host type's registered GIN opclass name (§7.4).
+
+### 7.4 GIN operator classes
+
+Format v88, [builtin-registration.md](builtin-registration.md) §7 step 7e (Go so far). A type that is
+not an array, of a bytes, integer or `bool` class, may register one GIN opclass:
+
+```
+gin_opclass {
+  name                                   -- e.g. "wordset_ops"; accepted in CREATE INDEX (§7.3)
+  operators: [(symbol, right_type)]      -- each a registered host operator (symbol, this type, right_type)
+  extract_value(body) -> [term]          -- a stored value's terms
+  extract_query(symbol, query) -> ([term], mode)   -- mode: any, all or everything
+  component_id, version                  -- default the type's; recorded with each index
+}
+```
+
+The routines see what a GiST opclass's do (a bytes-class body, an integer or `bool` class's key
+bytes). jed takes each term's first 128 bytes under the terminated escape (encoding.md §2.6), sorts
+and deduplicates them; the posting prefix is that framed term (after a multi-column index's column
+tag), with no category byte. There is no `consistent`: every candidate is rechecked with the
+operator. A query's terms combine by `any` (union; none matches no row), `all` (intersection; none
+reads every row) or `everything` (every row). A GIN index over a column of the type takes the
+opclass (named or not), alone or beside other key columns, and records it as a GiST index does (7c:
+the type, opclass name, component and version; another on reopen makes the index skipped by reads,
+refused by writes with `XX002`, and skipped by `integrityCheck`, until `REINDEX`). A `col SYM q`
+conjunct, or `q SYM' col` for the commutator `SYM'` of a listed operator, with `q` a constant or
+parameter, reads the index. Such a column has no GIN term statistics (statistics.md §4.5), so the
+estimate is the access class's. `jsonb_ops` over a `jsonb`-class type stays `0A000`; `array_ops`
+over an array of a host type is unchanged. Registration errors: as a GiST opclass's (§7), a missing
+routine `22023`, a second GIN opclass `42710`, a class other than bytes, integer or `bool` `0A000`.
 
 ## 8. Format (`format_version` 74)
 
@@ -1594,7 +1625,6 @@ type. This doc describes what is built and is edited as each step of that design
 - An unknown argument beside a typed argument that needs a coercion into a host function's slot:
   `set_masklen('10.0.0.0/8', 16)` (an `i64` constant for the `i32` slot) is `42883`, where
   PostgreSQL selects `set_masklen(inet, integer)`.
-- A host GIN opclass.
 - The join-sibling GiST bound.
 - Built-in opclass names in `CREATE INDEX`.
 - A declared per-type cost for input/output; the §9 cost-admission gate for host types.

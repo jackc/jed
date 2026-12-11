@@ -1944,7 +1944,7 @@ func (db *engine) ginCandidateTermEstimate(bound *scanBound, residual *rExpr, re
 	var arms []armOperand
 	if len(gb.orArms) == 0 {
 		// A single-conjunct bound is one arm on its own index and column.
-		strategy, operand, ok := ginMatch(residual, gb.colGlobal, gb.jsonb)
+		strategy, operand, ok := ginMatch(residual, gb.colGlobal, gb.opclass())
 		if !ok || strategy != gb.strategy {
 			return ginCandidateTermOverride{}, false
 		}
@@ -1959,7 +1959,7 @@ func (db *engine) ginCandidateTermEstimate(bound *scanBound, residual *rExpr, re
 		}
 		for i, d := range ginOrArms(or) {
 			arm := gb.orArms[i]
-			_, operand, ok := ginMatch(d, arm.colGlobal, arm.opclass.jsonb)
+			_, operand, ok := ginMatch(d, arm.colGlobal, arm.opclass)
 			if !ok {
 				return ginCandidateTermOverride{}, false
 			}
@@ -2060,7 +2060,7 @@ func (db *engine) ginCandidateTermEstimate(bound *scanBound, residual *rExpr, re
 func (db *engine) ginCombinedTermEstimate(gb *ginBoundPlan, filter *rExpr, rel scopeRel) (ginCandidateTermOverride, bool) {
 	var rows, entries int64
 	for i, col := range gb.andCols {
-		strategy, operand, ok := ginMatch(filter, col.colGlobal, col.opclass.jsonb)
+		strategy, operand, ok := ginMatch(filter, col.colGlobal, col.opclass)
 		if !ok || strategy != col.strategy || col.colGlobal < rel.offset {
 			return ginCandidateTermOverride{}, false
 		}

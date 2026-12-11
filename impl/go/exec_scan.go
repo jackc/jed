@@ -2485,7 +2485,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		var query *rExpr
 		if inl {
 			for _, filter := range inlFilters {
-				if _, q, ok := ginSiblingMatch(filter, sb.gin.colGlobal, sb.gin.jsonb, siblingColumns); ok {
+				if _, q, ok := ginSiblingMatch(filter, sb.gin.colGlobal, sb.gin.opclass(), siblingColumns); ok {
 					query = q
 					break
 				}

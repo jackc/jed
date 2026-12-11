@@ -71,6 +71,11 @@ On the same environment builder, a host also registers:
   skipped by reads and refuses writes (`XX002`) until `REINDEX` rebuilds it. The opclass may also
   list the type's own `=` (`{Symbol: "=", Right: <the type>}`; Go so far), which then serves
   `col = q` and `EXCLUDE (col WITH =)`.
+- **A GIN operator class** (Go so far: `RegisterGinOpclass`) that lets `CREATE INDEX … USING gin`
+  index a type that is not an array: `ExtractValue` returns a value's terms and `ExtractQuery` the
+  terms a row must hold for `col SYMBOL query`, with a search mode — any of them, all of them, or
+  everything (the index cannot narrow the query). jed sorts and deduplicates the terms and rechecks
+  every candidate with the operator. The opclass is recorded with the index like a GiST one.
 
 Like functions, types are part of the immutable `Environment`, never written to the file. The file
 records each type's name, component identity, version and layout class where it is used.

@@ -536,7 +536,7 @@ func (db *engine) statisticsGinLeafSelectivity(expr *rExpr, rel scopeRel) (selec
 		if !ok {
 			continue
 		}
-		strategy, operand, ok := ginMatch(expr, rel.offset+column, opclass.jsonb)
+		strategy, operand, ok := ginMatch(expr, rel.offset+column, opclass)
 		if !ok {
 			continue
 		}

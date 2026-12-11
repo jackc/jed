@@ -819,6 +819,7 @@ var supportedCapabilities = []string{
 	"host.int_gist_opclass",
 	// EXCLUDE with a host operator; `=` in a host GiST opclass (builtin-registration.md §7 step 7d).
 	"host.gist_exclude",
+	"host.gin_opclass",
 	// Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
 	"host.lane_kernels",
 	"host.aggregates",

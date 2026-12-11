@@ -22,6 +22,7 @@
 package layouts
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -1155,7 +1156,10 @@ func register(b *jed.EnvironmentBuilder) error {
 	if err := registerOrderedSet(b); err != nil {
 		return err
 	}
-	return registerBand(b)
+	if err := registerBand(b); err != nil {
+		return err
+	}
+	return registerWordset(b)
 }
 
 // band64 is an int64-class type ("#n", as ord64) with a GiST operator class of its own
@@ -1232,6 +1236,80 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 			}
 			band := intArg(q)
 			return bandOf(bandKey(bound[:8])) <= band && band <= bandOf(bandKey(bound[8:]))
+		},
+	})
+}
+
+// wordset is a varbytes type whose value is a set of words, written comma-separated ('red,blue'), with
+// a GIN operator class of its own (builtin-registration.md §7 step 7e): `a @> b` holds when every word
+// of b is in a, `a && b` when they share a word, and wordset_ops indexes each word as a term. The body
+// is the text as written (no canonical order), so two spellings of one set are distinct values.
+var wordset = jed.NewHostType("wordset", ComponentID, func(text string) ([]byte, error) { return []byte(text), nil },
+	func(body []byte) string { return string(body) })
+
+// wordsOf is a wordset body's words: its comma-separated parts, empty parts dropped.
+func wordsOf(body []byte) [][]byte {
+	var out [][]byte
+	for _, w := range bytes.Split(body, []byte(",")) {
+		if len(w) > 0 {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func registerWordset(b *jed.EnvironmentBuilder) error {
+	if err := b.RegisterType(wordset); err != nil {
+		return err
+	}
+	has := func(words [][]byte, w []byte) bool {
+		for _, x := range words {
+			if bytes.Equal(x, w) {
+				return true
+			}
+		}
+		return false
+	}
+	contains := jed.NewHostFunction("wordset_contains", []string{"wordset", "wordset"}, "boolean",
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			a := wordsOf(args[0].HostBody())
+			for _, w := range wordsOf(args[1].HostBody()) {
+				if !has(a, w) {
+					return jed.BoolValue(false), nil
+				}
+			}
+			return jed.BoolValue(true), nil
+		}).WithVolatility(jed.VolatilityImmutable).WithComponentID(componentOf("wordset_contains", []string{"wordset", "wordset"}))
+	overlaps := jed.NewHostFunction("wordset_overlaps", []string{"wordset", "wordset"}, "boolean",
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			a := wordsOf(args[0].HostBody())
+			for _, w := range wordsOf(args[1].HostBody()) {
+				if has(a, w) {
+					return jed.BoolValue(true), nil
+				}
+			}
+			return jed.BoolValue(false), nil
+		}).WithVolatility(jed.VolatilityImmutable).WithComponentID(componentOf("wordset_overlaps", []string{"wordset", "wordset"}))
+	for _, f := range []*jed.HostFunction{contains, overlaps} {
+		if err := b.RegisterFunction(f); err != nil {
+			return err
+		}
+	}
+	if err := b.RegisterOperator(jed.NewHostOperator("@>", "wordset_contains", "wordset", "wordset")); err != nil {
+		return err
+	}
+	if err := b.RegisterOperator(jed.NewHostOperator("&&", "wordset_overlaps", "wordset", "wordset").WithCommutator("&&")); err != nil {
+		return err
+	}
+	return b.RegisterGinOpclass("wordset", &jed.HostGinOpclass{
+		Name:         "wordset_ops",
+		Operators:    []jed.HostGistOperator{{Symbol: "@>", Right: "wordset"}, {Symbol: "&&", Right: "wordset"}},
+		ExtractValue: wordsOf,
+		ExtractQuery: func(symbol string, q jed.Value) ([][]byte, jed.GinSearchMode) {
+			if symbol == "@>" {
+				return wordsOf(q.HostBody()), jed.GinSearchAll
+			}
+			return wordsOf(q.HostBody()), jed.GinSearchAny
 		},
 	})
 }

@@ -465,6 +465,43 @@ type HostGistOpclass struct {
 	Version     uint32
 }
 
+// GinSearchMode is how a host GIN opclass's query terms combine (builtin-registration.md §7 step
+// 7e; PostgreSQL's GIN search modes).
+type GinSearchMode int
+
+const (
+	// GinSearchAny: a row holding any of the terms is a candidate; no terms match nothing.
+	GinSearchAny GinSearchMode = iota
+	// GinSearchAll: a row holding every term is a candidate; no terms make every row one.
+	GinSearchAll
+	// GinSearchEverything: every row is a candidate (the index cannot narrow the query).
+	GinSearchEverything
+)
+
+// HostGinOpclass is a GIN operator class for a host type that is not an array
+// (builtin-registration.md §7 step 7e): the index holds, for every row, the terms ExtractValue
+// yields from its value, and answers `col SYMBOL query` from the terms ExtractQuery yields. jed
+// sorts and deduplicates terms by their bytes and rechecks every candidate row with the operator,
+// so a term set that is too wide costs work, never a wrong row. A bytes-class type's routines see
+// its body; an integer- or bool-class type's its key bytes, as a GiST opclass's do.
+type HostGinOpclass struct {
+	// Name is the opclass name, accepted after the column in CREATE INDEX … USING gin (col name).
+	Name string
+	// Operators lists the operators the index can accelerate: each a registered host operator
+	// (Symbol, the type, Right).
+	Operators []HostGistOperator
+	// ExtractValue returns the terms of one stored value (in any order; duplicates are dropped).
+	ExtractValue func(body []byte) [][]byte
+	// ExtractQuery returns the terms a row must hold to satisfy `value SYMBOL query`, and how they
+	// combine.
+	ExtractQuery func(symbol string, query Value) ([][]byte, GinSearchMode)
+	// ComponentID and Version identify the opclass's routines, which a GIN index over it records:
+	// a reopen under another identity or version makes the index unusable until REINDEX. Empty and
+	// 0 take the type's own.
+	ComponentID string
+	Version     uint32
+}
+
 // CastContext says where a registered host cast applies (spec/design/host-types.md §5.2).
 type CastContext int
 
@@ -563,6 +600,8 @@ type hostTypeEntry struct {
 	classTypmodApply func(c Value, tm int32, explicit bool) (Value, error)
 	classTypmodInput func(text string, tm int32) (Value, error)
 	gist             *hostGistEntry
+	// gin is the type's own GIN opclass (builtin-registration.md §7 step 7e), nil when none.
+	gin *hostGinEntry
 	// unavailable is the reason the type cannot be used ("" for a registered type).
 	unavailable string
 	// nameOnly marks the shared entry of a value built by name alone (HostValue), not yet bound.
@@ -1128,7 +1167,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		selectLiteral: e.selectLiteral, storedValid: e.storedValid, inlineTypmod: e.inlineTypmod,
 		declTypmodIn: e.declTypmodIn, typmodInput: e.typmodInput, clockLiteral: e.clockLiteral,
 		decimalInput: e.decimalInput, decimalOutput: e.decimalOutput, intervalInput: e.intervalInput, intervalOutput: e.intervalOutput,
-		widthOfTypmod: e.widthOfTypmod, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, isPreloaded: e.isPreloaded,
+		widthOfTypmod: e.widthOfTypmod, gist: e.gist, gin: e.gin, unavailable: e.unavailable, nameOnly: e.nameOnly, isPreloaded: e.isPreloaded,
 		classInput: e.classInput, classOutput: e.classOutput, classTypmodApply: e.classTypmodApply, classTypmodInput: e.classTypmodInput,
 		scalar: e.scalar, inline: e.inline,
 		outputString: e.outputString, category: e.category, preferred: e.preferred,
@@ -1150,6 +1189,29 @@ type hostGistEntry struct {
 	leafKey     func(body []byte) []byte
 	union       func(a, b []byte) []byte
 	consistent  func(bound []byte, symbol string, query Value) bool
+}
+
+// hostGinEntry is a registered host GIN opclass (builtin-registration.md §7 step 7e).
+type hostGinEntry struct {
+	name         string
+	componentID  string
+	version      uint32
+	ops          []hostGistOp
+	extractValue func(body []byte) [][]byte
+	extractQuery func(symbol string, query Value) ([][]byte, GinSearchMode)
+}
+
+// opIndex is the position of (symbol, right) in the opclass's operator list, or -1.
+func (g *hostGinEntry) opIndex(symbol string, right hostSigType) int {
+	if g == nil {
+		return -1
+	}
+	for i, op := range g.ops {
+		if op.symbol == symbol && op.right.equal(right) {
+			return i
+		}
+	}
+	return -1
 }
 
 // hostGistOp is one (symbol, right type) pair a host opclass accelerates.
@@ -2704,6 +2766,61 @@ func (b *EnvironmentBuilder) RegisterGistOpclass(typeName string, op *HostGistOp
 	return nil
 }
 
+// RegisterGinOpclass gives a host type that is not an array a GIN operator class of its own
+// (builtin-registration.md §7 step 7e), which CREATE INDEX … USING gin over a column of the type
+// takes. The type must be of a bytes, integer or bool class, as for a GiST opclass.
+func (b *EnvironmentBuilder) RegisterGinOpclass(typeName string, op *HostGinOpclass) error {
+	e := b.hostType(typeName)
+	if e == nil {
+		return newError(UndefinedObject, fmt.Sprintf("type %q does not exist", typeName))
+	}
+	if !b.ownsType(e) {
+		return newError(InsufficientPrivilege, fmt.Sprintf("must be owner of type %s", typeName))
+	}
+	if e.gin != nil {
+		return newError(DuplicateObject, fmt.Sprintf("type %q already has a GIN operator class", typeName))
+	}
+	if e.classRule != nil {
+		return newError(InvalidParameterValue, "host type "+typeName+": a type with a class rule takes no GIN operator class")
+	}
+	if !hostGistClass(e.class()) {
+		return newError(FeatureNotSupported, fmt.Sprintf("a GIN operator class on host type %q of class %s is not supported yet", typeName, hostLayoutName(e.classCode, e.width, false, e.kind)))
+	}
+	if op.Name == "" {
+		return newError(InvalidName, "host type "+typeName+": GIN opclass name must not be empty")
+	}
+	if op.ExtractValue == nil || op.ExtractQuery == nil {
+		return newError(InvalidParameterValue, "host type "+typeName+": GIN opclass needs ExtractValue and ExtractQuery")
+	}
+	g := &hostGinEntry{name: op.Name, componentID: op.ComponentID, version: op.Version, extractValue: op.ExtractValue, extractQuery: op.ExtractQuery}
+	if g.componentID == "" {
+		g.componentID = e.componentID
+	}
+	if g.version == 0 {
+		g.version = e.version
+	}
+	for _, o := range op.Operators {
+		right, err := b.sigType(o.Right)
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, ho := range b.operators {
+			if ho.symbol == o.Symbol && ho.left.host == e && ho.right.equal(right) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", e.name, o.Symbol, right.CanonicalName()))
+		}
+		g.ops = append(g.ops, hostGistOp{symbol: o.Symbol, right: right})
+	}
+	e.gin = g
+	b.noteComponent()
+	return nil
+}
+
 // hostGistClass reports a layout class whose host type may register its own GiST opclass
 // (host-types.md §7; builtin-registration.md §7 step 7c): the bytes classes, whose routines see the
 // stored body, and the integer and bool classes, whose routines see the class's key bytes.
@@ -3479,6 +3596,9 @@ func missingGistErr(h *hostTypeRef) error {
 // 7c): one per key column whose type keys its own opclass, in key order. nil for any other index, or
 // a GiST index of none.
 func gistOpclassDeps(columns []catColumn, def *indexDef) []hostOpclassDep {
+	if def.Kind == indexGin {
+		return ginOpclassDeps(columns, def)
+	}
 	if def.Kind != indexGist {
 		return nil
 	}
@@ -3498,6 +3618,31 @@ func gistOpclassDeps(columns []catColumn, def *indexDef) []hostOpclassDep {
 	return deps
 }
 
+// ginOpclassDeps is a GIN index's host opclass dependencies (builtin-registration.md §7 step 7e): one
+// per key column of a host type that is not an array and registers a GIN opclass, in key order.
+func ginOpclassDeps(columns []catColumn, def *indexDef) []hostOpclassDep {
+	var deps []hostOpclassDep
+	for _, k := range def.Keys {
+		ci, ok := k.asColumn()
+		if !ok {
+			continue
+		}
+		ty := columns[ci].Type
+		if !ty.hostPath() || ty.Array != nil || ty.Host.entry == nil || ty.Host.entry.unavailable != "" || ty.Host.entry.gin == nil {
+			continue
+		}
+		g := ty.Host.entry.gin
+		deps = append(deps, hostOpclassDep{Type: hostSig(ty.Host.entry), Opclass: g.name, ComponentID: g.componentID, Version: g.version})
+	}
+	return deps
+}
+
+// opclassDepsCurrent reports whether an index's recorded host opclasses are still the ones its key
+// columns' types register (verifyOpclassDeps without the error).
+func opclassDepsCurrent(columns []catColumn, def *indexDef) bool {
+	return verifyOpclassDeps(&catTable{Columns: columns}, def) == nil
+}
+
 // verifyOpclassDeps checks a GiST index's recorded host opclasses against the ones its key columns'
 // types now register (builtin-registration.md §7 step 7c): another name, component identity or
 // version, or none, is XX002 — the read path skips the index, a write that maintains it is refused,
@@ -3512,9 +3657,9 @@ func verifyOpclassDeps(table *catTable, def *indexDef) error {
 			cur[i].ComponentID == dep.ComponentID && cur[i].Version == dep.Version {
 			continue
 		}
-		return newError(CollationVersionMismatch, fmt.Sprintf("index %s depends on GiST operator class %s of type %s "+
+		return newError(CollationVersionMismatch, fmt.Sprintf("index %s depends on %s operator class %s of type %s "+
 			"whose registered component/version no longer matches the file; the index is unusable until it is rebuilt",
-			def.Name, dep.Opclass, dep.Type.CanonicalName()))
+			def.Name, map[indexKind]string{indexGist: "GiST", indexGin: "GIN"}[def.Kind], dep.Opclass, dep.Type.CanonicalName()))
 	}
 	return nil
 }
@@ -3523,6 +3668,11 @@ func verifyOpclassDeps(table *catTable, def *indexDef) error {
 // the key already gets: only a host type's registered GiST opclass is accepted this slice
 // (host-types.md §7.3). ci < 0 (an unknown column) answers false; the column error is raised later.
 func opclassIsDefault(kind indexKind, columns []catColumn, ci int, name string) bool {
+	if kind == indexGin && ci >= 0 {
+		// A host type's own GIN opclass (builtin-registration.md §7 step 7e).
+		h := columns[ci].Type.Host
+		return h != nil && columns[ci].Type.Array == nil && h.entry != nil && h.entry.gin != nil && h.entry.gin.name == name
+	}
 	if kind != indexGist || ci < 0 {
 		return false
 	}

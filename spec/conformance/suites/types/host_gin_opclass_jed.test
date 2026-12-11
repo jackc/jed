@@ -1,0 +1,151 @@
+# A GIN operator class of a host type that is not an array (spec/design/builtin-registration.md §7
+# step 7e; host-types.md §7.4): the `layouts` extension's wordset (varbytes, comma-separated words)
+# registers wordset_ops, whose ExtractValue yields a value's words and whose ExtractQuery yields a
+# query's words, all of them for `a @> q` (every word of q in a) and any of them for `a && q` (a
+# shared word). A GIN index over wordset takes wordset_ops, its default (named or not); a `col SYM q`
+# conjunct over one of its operators, or the commuted `q && col`, reads it, alone and in a
+# multi-column index beside array_ops; every candidate is rechecked; writes maintain it. A query whose
+# terms the index cannot narrow (`@>` of the empty set) reads every row; `&&` of the empty set matches
+# none. The opclass's identity is recorded with the index (format v88), pinned by the fileformat
+# golden host_gin_table.jed and the per-core reopen tests. jed-only (the extension has no PostgreSQL
+# counterpart); cross-core-checked.
+# requires: host.types, host.operators, host.gin_opclass, ddl.create_table, ddl.primary_key, ddl.gin_index, ddl.gin_multi_column, dml.insert, dml.insert_select, dml.update, dml.delete, dml.explain, query.select, query.order_by, query.set_returning, query.explain, query.gin_scan, types.i32, types.text
+# load-extension: layouts
+
+statement ok
+CREATE TABLE w (id i32 PRIMARY KEY, s wordset, tags text[])
+
+statement ok
+INSERT INTO w VALUES (1, 'red,green', '{a}'), (2, 'blue', '{b}'), (3, 'red,blue,red', '{a,b}'), (4, '', '{}'), (5, NULL, NULL), (6, 'green,,yellow', '{c}')
+
+# Filler rows of their own words, so a selective conjunct reads the index.
+statement ok
+INSERT INTO w SELECT g, ('w' || g::text || ',x' || (g % 7)::text)::text::wordset, ARRAY['z' || (g % 5)::text] FROM generate_series(100, 400) AS s(g)
+
+statement ok
+CREATE INDEX w_s ON w USING gin (s wordset_ops)
+
+query I nosort
+SELECT id FROM w WHERE s @> 'red' ORDER BY id
+----
+1
+3
+
+query I nosort
+SELECT id FROM w WHERE s @> 'blue,red' ORDER BY id
+----
+3
+
+query I nosort
+SELECT id FROM w WHERE s && 'yellow,blue' ORDER BY id
+----
+2
+3
+6
+
+# The commuted spelling: && is its own commutator.
+query I nosort
+SELECT id FROM w WHERE 'green'::wordset && s ORDER BY id
+----
+1
+6
+
+query T nosort
+EXPLAIN SELECT id FROM w WHERE s @> 'red'
+----
+0
+Filter
+conjuncts=1
+4
+153
+1
+Scan w
+GIN bound: using w_s; touched=2
+4
+145
+
+# Containing the empty set: every non-NULL row (the index cannot narrow it).
+query I nosort
+SELECT count(*) FROM w WHERE s @> ''
+----
+306
+
+# Overlapping the empty set: none.
+query I nosort
+SELECT count(*) FROM w WHERE s && ''
+----
+0
+
+query I nosort
+SELECT count(*) FROM w WHERE s && NULL
+----
+0
+
+# Writes maintain the index.
+statement ok
+UPDATE w SET s = 'red,purple' WHERE id = 2
+
+statement ok
+DELETE FROM w WHERE id = 1
+
+query I nosort
+SELECT id FROM w WHERE s @> 'red' ORDER BY id
+----
+2
+3
+
+query I nosort
+SELECT id FROM w WHERE s && 'x3' ORDER BY id LIMIT 3
+----
+101
+108
+115
+
+# A multi-column index: wordset_ops beside array_ops.
+statement ok
+CREATE INDEX w_st ON w USING gin (tags, s)
+
+statement ok
+DROP INDEX w_s
+
+query I nosort
+SELECT id FROM w WHERE s && 'blue' AND tags @> '{b}' ORDER BY id
+----
+3
+
+query T nosort
+EXPLAIN SELECT id FROM w WHERE s && 'blue' AND tags @> '{b}'
+----
+0
+Filter
+conjuncts=2
+1
+41
+1
+Scan w
+GIN bound: using w_st; touched=3
+1
+37
+
+query TTT nosort
+SELECT name, columns, method FROM jed_indexes WHERE name = 'w_st'
+----
+w_st
+{tags,s}
+gin
+
+# Another opclass name is 42704; a type without a GIN opclass of its own has none.
+statement error 42704
+CREATE INDEX w_bad ON w USING gin (s other_ops)
+
+statement ok
+CREATE TABLE b (id i32 PRIMARY KEY, v band64)
+
+statement error 42704
+CREATE INDEX b_v ON b USING gin (v)
+
+# An operator the opclass does not list is filtered, not read through the index.
+query I nosort
+SELECT count(*) FROM w WHERE s = 'blue'
+----
+0

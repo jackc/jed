@@ -63,6 +63,7 @@ module SimGen
     "host_persisted_generic" => 0, # generic host functions in persisted expressions (format v85): stored generated columns over the layouts extension's fam_double / first_elem / fam_max (family, polymorphic and container slots) and an `hgen` domain whose check calls fam_max, in main, created and added; on in ddl-churn
     "host_int_gist" => 0, # integer-class host GiST opclasses (format v86): `band64` columns of the layouts extension in main, created, added, updated and GiST-indexed with its own `band_ops` (whole, partial and multi-column), so the index's recorded opclass and host bounds over key bytes ride the table entry and the tree; on in ddl-churn
     "host_gist_exclude" => 0, # EXCLUDE with a host operator (format v87): an inet / cidr / band64 column of main (the host_inet / host_int_gist knobs) sometimes gains `ALTER TABLE … ADD CONSTRAINT … EXCLUDE USING gist (id WITH =, col WITH &&)` (inet_ops) or `(id WITH =, col WITH =)` (band_ops' `=`) instead of an index — the key making a conflict impossible — so the exclusion's host operator and its backing index's recorded function ride the table entry and every write probes them under faults; Go only until Rust and TS port step 7d
+    "host_gin" => 0, # host GIN opclasses (format v88): `wordset` columns of the layouts extension in main, created, added, updated and GIN-indexed with its own `wordset_ops` (the `gin` knob's index, grown a host column), so the index's recorded opclass and its framed terms ride the table entry and the posting tree; Go only until Rust and TS port step 7e
     "replay_after_commit" => 0, # S13: the permille chance an encrypted trace replays right after a commit
     "steps" => 300,
     "max_tables" => 3,
@@ -1091,6 +1092,7 @@ module SimGen
       types += %w[hpos] if @p["host_persisted"].positive? && db == "main"
       types += %w[hgen] if @p["host_persisted_generic"].positive? && db == "main"
       types += %w[band64] if @p["host_int_gist"].positive? && db == "main"
+      types += %w[wordset] if @p["host_gin"].positive? && db == "main"
       types += JSONPATH_TYPES if @p["jsonpath"].positive?
       types += bool_types(db)
       # A bool-heavy table (the `bool` knob): every column a bool, so a leaf holds many rows of bits.
@@ -1180,7 +1182,7 @@ module SimGen
     # `bounded(8)` by their bodies, `tag(3)` and `scaled(4)` by their uses' class keys). A key column (i64 or icase) may be uniquely indexed.
     def create_index
       t = pick_table or return
-      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12) numeric(30,4) time i32[] inet cidr icase step64(10) bounded(8) tag(3) scaled(4) boolean flag celsius money2(8,2) lapse(1) tod band64].include?(type) }
+      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12) numeric(30,4) time i32[] inet cidr icase step64(10) bounded(8) tag(3) scaled(4) boolean flag celsius money2(8,2) lapse(1) tod band64 wordset].include?(type) }
       return if cols.empty?
 
       col, type, role = @rng.pick(cols)
@@ -1192,7 +1194,7 @@ module SimGen
         on("ALTER TABLE #{t.name} ADD CONSTRAINT #{fresh('xc')} EXCLUDE USING gist (id WITH =, #{col} WITH #{type == 'band64' ? '=' : '&&'})")
         return
       end
-      am = { "i32range" => true, "inet" => true, "cidr" => true, "band64" => true, "i32[]" => :gin }[type]
+      am = { "i32range" => true, "inet" => true, "cidr" => true, "band64" => true, "i32[]" => :gin, "wordset" => :gin }[type]
       unique = role == :key && @rng.chance(500)
       name = fresh("ix")
       # A partial GiST index (gist.md §5.1) holds only the rows its predicate admits.
@@ -1231,6 +1233,7 @@ module SimGen
                        (@p["host_persisted"].positive? && db_of(t.name) == "main" ? %w[hpos] : []) +
                        (@p["host_persisted_generic"].positive? && db_of(t.name) == "main" ? %w[hgen] : []) +
                        (@p["host_int_gist"].positive? && db_of(t.name) == "main" ? %w[band64] : []) +
+                       (@p["host_gin"].positive? && db_of(t.name) == "main" ? %w[wordset] : []) +
                        (@p["jsonpath"].positive? ? JSONPATH_TYPES : []) +
                        bool_types(db_of(t.name)))
       name = "c#{t.cols.length}x#{@next['col'] += 1}"
@@ -1485,6 +1488,9 @@ module SimGen
       when "inet[]" then "ARRAY[#{inet_expr(x)}, NULL]"
       # band64 (builtin-registration.md §7 step 7c): signed values spread over many bands.
       when "band64" then "band64((#{x})::i64 * #{@rng.range(1, 97)} - #{@rng.range(0, 5000)})"
+      # wordset (builtin-registration.md §7 step 7e): a few words drawn from a small vocabulary, so
+      # rows share terms.
+      when "wordset" then "('w' || ((#{x}) % #{@rng.range(3, 40)})::text || ',v' || ((#{x}) % #{@rng.range(2, 9)})::text)::text::wordset"
       # The layouts extension's types (host-types.md §11.1), each always valid for a store. An icase
       # key mixes the case of a prefix before the unique id, so two rows never fold to one key; a plain
       # icase repeats every 23 rows in either case. A bounded(8) is cut by its explicit cast, or fits
@@ -1598,6 +1604,7 @@ module SimGen
       when "cidr" then "set_masklen(#{name}, #{@rng.range(0, 16)})"
       when "inet[]" then "ARRAY[#{inet_expr('id')}]"
       when "band64" then "band64(id * #{@rng.range(1, 97)} - #{@rng.range(0, 5000)})"
+      when "wordset" then "('u' || (id % #{@rng.range(2, 30)})::text)::text::wordset"
       # An icase rewritten through text (its I/O casts), a bounded(8) grown and cut back by the explicit
       # cast, a step64(10) moved through its i64 value, a bounded(4)[] replaced.
       when "icase" then @rng.chance(500) ? "(upper(#{name}::text) || 'x')::icase" : "('Upd' || (id % 17)::text)::icase"

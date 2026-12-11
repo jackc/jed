@@ -44,7 +44,7 @@
 > element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
 > (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
 > input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
-> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`), and 7b (format v85) and 7c (format v86) are built in every core (2026-12-11; the sim's `host_persisted_generic` and `host_int_gist` knobs are on in `ddl-churn`), and 7d (format v87) is built in Go (2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`), and 7b (format v85) and 7c (format v86) are built in every core (2026-12-11; the sim's `host_persisted_generic` and `host_int_gist` knobs are on in `ddl-churn`), and 7d (format v87) and 7e (format v88) are built in Go (2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -3655,6 +3655,23 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    `jsonb_ops` of a `jsonb`-class type stays `0A000` (its strategies are the built-in's operator
    rows). Tests: a layouts opclass in the corpus, per-core reopen tests, golden
    `host_gin_table.jed`, the sim `gin` knob growing a host column; port.
+   - **Built in Go (2026-12-11).** As planned ([host-types.md §7.4](host-types.md)). The API:
+     `RegisterGinOpclass(type, *HostGinOpclass{Name, Operators []HostGistOperator, ExtractValue,
+     ExtractQuery, ComponentID, Version})`, `GinSearchMode` `GinSearchAny` / `GinSearchAll` /
+     `GinSearchEverything`; the type must be of a bytes, integer or `bool` class (`0A000`), as for a
+     GiST opclass, and each listed operator a registered host operator (`42883`). A term is framed as
+     its first 128 bytes under the terminated escape, with no category byte; `any` with no terms
+     matches no row, `all` with none and `everything` read every row. A strategy is the operator's
+     position in the opclass (planner-internal). The opclass is recorded as 7c's dependency on the
+     GIN index (format.md v88), and a stale one is skipped by reads, `XX002` for writes,
+     `missing_host_type` for `integrityCheck`, until `REINDEX`. No GIN term statistics for such a
+     column (the access class prices it). The layouts extension gains `wordset` (varbytes,
+     comma-separated words) with `@>`, `&&` and `wordset_ops`. Corpus
+     `types/host_gin_opclass_jed.test` under `host.gin_opclass`; unit tests `host_gin_test.go`
+     (registration errors, a parameter query, the everything mode, a cut term, reopen stale and
+     without the opclass, `REINDEX`) and the golden's write and read tests; the sim's `host_gin` knob
+     (off until Rust and TypeScript port) adds `wordset` columns to main, GIN-indexed by the `gin`
+     knob's path. Rust and TypeScript not yet built.
 
    **7f. A fixed-width slot for a `decimal`-class host column** (TODO.md's follow-on of 6d; format
    v89). The type directory records that a host type names `decimal_io`'s typmod packing (flags bit

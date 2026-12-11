@@ -783,7 +783,7 @@ func (db *engine) retypeGistDefinitions(table *catTable, sources []alterColumnSo
 	}
 	for i := range table.Indexes {
 		def := &table.Indexes[i]
-		if def.Kind != indexGist || !slices.ContainsFunc(def.Keys, func(k indexKey) bool { return k.Expr == nil && retyped(k.Col) }) {
+		if (def.Kind != indexGist && def.Kind != indexGin) || !slices.ContainsFunc(def.Keys, func(k indexKey) bool { return k.Expr == nil && retyped(k.Col) }) {
 			continue
 		}
 		def.OpclassDeps = gistOpclassDeps(table.Columns, def)
@@ -952,6 +952,14 @@ func (db *engine) indexColumnTypeGate(kind indexKind, ty dataType) error {
 			return newError(FeatureNotSupported, "a gin index on "+ty.CanonicalName()+" is not supported yet")
 		}
 		if ty.Array == nil {
+			// A host type's own GIN opclass (builtin-registration.md §7 step 7e).
+			if ty.hostPath() && ty.Host.entry != nil {
+				if e := ty.Host.entry; e.unavailable != "" {
+					return e.unavailableErr()
+				} else if e.gin != nil {
+					return nil
+				}
+			}
 			return newError(UndefinedObject,
 				"data type "+ty.CanonicalName()+" has no default operator class for access method gin")
 		}

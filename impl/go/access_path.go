@@ -468,6 +468,9 @@ const (
 	// full scan. The recovered query operand is the jsonpath P.
 	ginJsonPathExists
 	ginJsonPathMatch
+	// ginHostBase + i is a host GIN opclass's i-th operator, `col SYM q` (builtin-registration.md
+	// §7 step 7e): its query terms are ExtractQuery's for that operator's symbol.
+	ginHostBase ginStrategy = 1000
 )
 
 // ginBoundPlan is the plan-time result for one eligible GIN index (spec/design/gin.md §6): its array
@@ -483,6 +486,9 @@ type ginBoundPlan struct {
 	// column (array_ops, whose element type the gather reads from the index's key column type). It
 	// selects which strategies ginMatch admits.
 	jsonb bool
+	// host is a host type's own GIN opclass (builtin-registration.md §7 step 7e); its strategies are
+	// ginHostBase + the operator's position in the opclass.
+	host *hostGinEntry
 	// orArms is a disjunctive bound's arms (gin.md §6.3): every arm of an OR conjunct (an IN list
 	// desugars to one), in source order, each with the strategy, index and key column that serve
 	// it. Empty for the ordinary single-conjunct bound; non-empty, strategy is the first arm's. A
@@ -1701,7 +1707,7 @@ func inventoryINLCandidates(on *rExpr, whereFilter *rExpr, rel scopeRel, sibling
 		}
 	}
 	for _, idx := range rel.table.Indexes {
-		if idx.Kind != indexGin {
+		if idx.Kind != indexGin || !opclassDepsCurrent(rel.table.Columns, &idx) {
 			continue
 		}
 		cols := idx.columnOrdinals()
@@ -1710,12 +1716,12 @@ func inventoryINLCandidates(on *rExpr, whereFilter *rExpr, rel scopeRel, sibling
 		for pos, ci := range cols {
 			colGlobal := rel.offset + ci
 			at := rel.table.Columns[ci].Type
-			jsonb := at.IsJsonb()
-			if at.Array == nil && !jsonb {
+			opc, isGin := ginOpclassFor(at)
+			if !isGin {
 				continue
 			}
 			for _, filter := range filters {
-				if s, _, ok := ginSiblingMatch(filter, colGlobal, jsonb, siblingColumns); ok {
+				if s, _, ok := ginSiblingMatch(filter, colGlobal, opc, siblingColumns); ok {
 					bound := &scanBound{gin: newGinBoundPlan(idx.Name, at, s, colGlobal)}
 					bound.gin.tag, bound.gin.tagged = ginColumnTag(len(cols), pos)
 					candidates = append(candidates, storageOrderCandidate(scanCandidateGin, bound.gin.nameKey, bound, whereFilter))
@@ -1806,7 +1812,8 @@ func (db *engine) keyCollationCtx(col catColumn) (*compiledCollation, bool) {
 // (`col @> const`, `col && const`, `const = ANY(col)`, or `col = const`). The complete inventory
 // calls it once per catalog index; legacy selection later chooses the lowest name.
 func buildGinBoundForIndex(filter *rExpr, idx indexDef, columns []catColumn, offset int) *ginBoundPlan {
-	if filter == nil || idx.Kind != indexGin {
+	if filter == nil || idx.Kind != indexGin || !opclassDepsCurrent(columns, &idx) {
+		// A host opclass no longer the one that built the terms: never read (§7 step 7e).
 		return nil
 	}
 	cols := idx.columnOrdinals()
@@ -1817,11 +1824,11 @@ func buildGinBoundForIndex(filter *rExpr, idx indexDef, columns []catColumn, off
 	var matched []ginArm
 	for pos, ci := range cols {
 		at := columns[ci].Type
-		jsonb := at.IsJsonb()
-		if at.Array == nil && !jsonb {
+		opc, isGin := ginOpclassFor(at)
+		if !isGin {
 			continue // a GIN column is always an array or jsonb (the CREATE INDEX gate); defensive
 		}
-		if s, _, ok := ginMatch(filter, offset+ci, jsonb); ok {
+		if s, _, ok := ginMatch(filter, offset+ci, opc); ok {
 			gb := newGinBoundPlan(idx.Name, at, s, offset+ci)
 			gb.tag, gb.tagged = ginColumnTag(len(cols), pos)
 			if first == nil {
@@ -1840,12 +1847,12 @@ func buildGinBoundForIndex(filter *rExpr, idx indexDef, columns []catColumn, off
 	// column) bounds the scan by the union of the arms' gathers (gin.md §6.3).
 	for pos, ci := range cols {
 		at := columns[ci].Type
-		jsonb := at.IsJsonb()
-		if at.Array == nil && !jsonb {
+		opc, isGin := ginOpclassFor(at)
+		if !isGin {
 			continue
 		}
 		colGlobal := offset + ci
-		or := ginOrMatch(filter, colGlobal, jsonb)
+		or := ginOrMatch(filter, colGlobal, opc)
 		if or == nil {
 			continue
 		}
@@ -1853,7 +1860,7 @@ func buildGinBoundForIndex(filter *rExpr, idx indexDef, columns []catColumn, off
 		gb.tag, gb.tagged = ginColumnTag(len(cols), pos)
 		var arms []ginArm
 		for _, arm := range ginOrArms(or) {
-			s, _, _ := ginMatch(arm, colGlobal, jsonb)
+			s, _, _ := ginMatch(arm, colGlobal, opc)
 			arms = append(arms, ginArm{strategy: s, nameKey: idx.Name, opclass: gb.opclass(), colGlobal: colGlobal, tag: gb.tag, tagged: gb.tagged})
 		}
 		gb.strategy = arms[0].strategy
@@ -1867,19 +1874,19 @@ func buildGinBoundForIndex(filter *rExpr, idx indexDef, columns []catColumn, off
 // AND-chain that is an OR (an IN list over the column desugars to one) every one of whose disjuncts
 // — flattened left to right — holds a constant accelerable conjunct on the indexed column
 // (ginMatch). Returns the OR node; ginOrArms lists its disjuncts.
-func ginOrMatch(filter *rExpr, colGlobal int, jsonb bool) *rExpr {
+func ginOrMatch(filter *rExpr, colGlobal int, opclass ginOpclass) *rExpr {
 	if filter == nil {
 		return nil
 	}
 	switch filter.kind {
 	case reAnd:
-		if or := ginOrMatch(filter.lhs, colGlobal, jsonb); or != nil {
+		if or := ginOrMatch(filter.lhs, colGlobal, opclass); or != nil {
 			return or
 		}
-		return ginOrMatch(filter.rhs, colGlobal, jsonb)
+		return ginOrMatch(filter.rhs, colGlobal, opclass)
 	case reOr, reInList:
 		for _, arm := range ginOrArms(filter) {
-			if _, _, ok := ginMatch(arm, colGlobal, jsonb); !ok {
+			if _, _, ok := ginMatch(arm, colGlobal, opclass); !ok {
 				return nil
 			}
 		}
@@ -1902,14 +1909,14 @@ func ginBoundQuery(filter *rExpr, gb *ginBoundPlan) *rExpr {
 	if len(gb.andCols) > 0 {
 		// A combined bound re-finds each column's conjunct in the whole filter (gin.md §4.4).
 		for _, col := range gb.andCols {
-			if _, _, ok := ginMatch(filter, col.colGlobal, col.opclass.jsonb); !ok {
+			if _, _, ok := ginMatch(filter, col.colGlobal, col.opclass); !ok {
 				return nil
 			}
 		}
 		return filter
 	}
 	if len(gb.orArms) == 0 {
-		if _, q, ok := ginMatch(filter, gb.colGlobal, gb.jsonb); ok {
+		if _, q, ok := ginMatch(filter, gb.colGlobal, gb.opclass()); ok {
 			return q
 		}
 		return nil
@@ -1938,7 +1945,7 @@ func ginOrMatchArms(filter *rExpr, arms []ginArm) *rExpr {
 			return nil
 		}
 		for i, d := range disjuncts {
-			s, _, ok := ginMatch(d, arms[i].colGlobal, arms[i].opclass.jsonb)
+			s, _, ok := ginMatch(d, arms[i].colGlobal, arms[i].opclass)
 			if !ok || s != arms[i].strategy {
 				return nil
 			}
@@ -1970,7 +1977,7 @@ func buildGinMultiArmBound(filter *rExpr, rel scopeRel) *ginBoundPlan {
 	}
 	var serving []servingIndex
 	for _, idx := range rel.table.Indexes {
-		if idx.Kind != indexGin {
+		if idx.Kind != indexGin || !opclassDepsCurrent(rel.table.Columns, &idx) {
 			continue
 		}
 		cols := idx.columnOrdinals()
@@ -1994,7 +2001,7 @@ func buildGinMultiArmBound(filter *rExpr, rel scopeRel) *ginBoundPlan {
 	resolve := func(d *rExpr) (ginArm, bool) {
 		for _, si := range serving {
 			for _, k := range si.keyed {
-				if s, _, ok := ginMatch(d, k.colGlobal, k.opclass.jsonb); ok {
+				if s, _, ok := ginMatch(d, k.colGlobal, k.opclass); ok {
 					return ginArm{strategy: s, nameKey: si.name, opclass: k.opclass, colGlobal: k.colGlobal, tag: k.tag, tagged: k.tagged}, true
 				}
 			}
@@ -2021,7 +2028,7 @@ func buildGinMultiArmBound(filter *rExpr, rel scopeRel) *ginBoundPlan {
 		}
 		first := arms[0]
 		gb := &ginBoundPlan{
-			strategy: first.strategy, colGlobal: first.colGlobal, jsonb: first.opclass.jsonb,
+			strategy: first.strategy, colGlobal: first.colGlobal, jsonb: first.opclass.jsonb, host: first.opclass.host,
 			tag: first.tag, tagged: first.tagged, orArms: arms,
 		}
 		gb.nameKey = strings.Join(gb.indexNames(), ", ")
@@ -2033,7 +2040,8 @@ func buildGinMultiArmBound(filter *rExpr, rel scopeRel) *ginBoundPlan {
 // newGinBoundPlan builds the plan for one GIN index over a column of type colTy (an array — array_ops
 // — or jsonb — jsonb_ops).
 func newGinBoundPlan(name string, colTy dataType, s ginStrategy, colGlobal int) *ginBoundPlan {
-	return &ginBoundPlan{nameKey: name, strategy: s, colGlobal: colGlobal, jsonb: colTy.IsJsonb()}
+	opclass, _ := ginOpclassFor(colTy)
+	return &ginBoundPlan{nameKey: name, strategy: s, colGlobal: colGlobal, jsonb: opclass.jsonb, host: opclass.host}
 }
 
 // ginMatch finds the first WHERE AND-chain conjunct a GIN index on colGlobal accelerates
@@ -2048,30 +2056,49 @@ func newGinBoundPlan(name string, colTy dataType, s ginStrategy, colGlobal int) 
 // jsonb selects the opclass: on a jsonb column only the jsonb_ops shapes match (gin.md §2.1 —
 // `col @> Q` / `Q <@ col`, `col ? k`, `col ?| K`, `col ?& K`), on an array column only the array_ops
 // shapes (so `jsonbcol = Q` never becomes an array-equality bound).
-func ginMatch(filter *rExpr, colGlobal int, jsonb bool) (ginStrategy, *rExpr, bool) {
+func ginMatch(filter *rExpr, colGlobal int, opclass ginOpclass) (ginStrategy, *rExpr, bool) {
 	// A correlated subquery's outer columns are fixed for one execution (gin.md §6).
-	return ginMatchOperand(filter, colGlobal, jsonb, rexprIsCorrelatedConstant)
+	return ginMatchOperand(filter, colGlobal, opclass, rexprIsCorrelatedConstant)
 }
 
 // ginSiblingMatch is the join counterpart of ginMatch: Q must be an expression over earlier-sibling
 // columns (and outer columns, params, literals) reading at least one sibling column (gin.md §6.1).
 // The indexed inner column and later-sibling columns are rejected.
-func ginSiblingMatch(filter *rExpr, colGlobal int, jsonb bool, siblingColumns columnRanges) (ginStrategy, *rExpr, bool) {
-	return ginMatchOperand(filter, colGlobal, jsonb, func(e *rExpr) bool {
+func ginSiblingMatch(filter *rExpr, colGlobal int, opclass ginOpclass, siblingColumns columnRanges) (ginStrategy, *rExpr, bool) {
+	return ginMatchOperand(filter, colGlobal, opclass, func(e *rExpr) bool {
 		return e != nil && rexprIsSiblingExpression(e, siblingColumns.contains)
 	})
 }
 
-func ginMatchOperand(filter *rExpr, colGlobal int, jsonb bool, queryOK func(*rExpr) bool) (ginStrategy, *rExpr, bool) {
+func ginMatchOperand(filter *rExpr, colGlobal int, opclass ginOpclass, queryOK func(*rExpr) bool) (ginStrategy, *rExpr, bool) {
 	if filter == nil {
 		return 0, nil, false
 	}
 	if filter.kind == reAnd {
-		if s, q, ok := ginMatchOperand(filter.lhs, colGlobal, jsonb, queryOK); ok {
+		if s, q, ok := ginMatchOperand(filter.lhs, colGlobal, opclass, queryOK); ok {
 			return s, q, true
 		}
-		return ginMatchOperand(filter.rhs, colGlobal, jsonb, queryOK)
+		return ginMatchOperand(filter.rhs, colGlobal, opclass, queryOK)
 	}
+	if g := opclass.host; g != nil {
+		// A host GIN opclass (builtin-registration.md §7 step 7e): `col SYM q` over an operator it
+		// lists, or `q SYM' col` for the commutator SYM' of one.
+		if filter.kind != reHostFunc || !filter.hostOp || len(filter.sargs) != 2 || len(filter.hostArgs) != 2 {
+			return 0, nil, false
+		}
+		if isColumn(filter.sargs[0], colGlobal) && queryOK(filter.sargs[1]) {
+			if i := g.opIndex(filter.cText, filter.hostArgs[1]); i >= 0 {
+				return ginHostBase + ginStrategy(i), filter.sargs[1], true
+			}
+		}
+		if o := filter.hostOperator; o != nil && o.commutator != "" && isColumn(filter.sargs[1], colGlobal) && queryOK(filter.sargs[0]) {
+			if i := g.opIndex(o.commutator, filter.hostArgs[0]); i >= 0 {
+				return ginHostBase + ginStrategy(i), filter.sargs[0], true
+			}
+		}
+		return 0, nil, false
+	}
+	jsonb := opclass.jsonb
 	if jsonb {
 		// jsonb_ops (gin.md §2.1): the indexed column is the containing operand of @> (`Q <@ col`
 		// resolves to the same reJsonContains node) and the base of ? / ?| / ?&.
@@ -3123,7 +3150,7 @@ func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr,
 	if len(gb.andCols) > 0 {
 		trees := make([]*ginTree, 0, len(gb.andCols))
 		for _, col := range gb.andCols {
-			strategy, operand, _ := ginMatch(query, col.colGlobal, col.opclass.jsonb)
+			strategy, operand, _ := ginMatch(query, col.colGlobal, col.opclass)
 			qv, err := operand.evalUnmetered(queryRow, env, meter)
 			if err != nil {
 				return nil, 0, 0, 0, err
@@ -3176,7 +3203,7 @@ func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr,
 		arms = arms[:0]
 		for i, d := range ginOrArms(query) {
 			arm := gb.orArms[i]
-			_, q, _ := ginMatch(d, arm.colGlobal, arm.opclass.jsonb)
+			_, q, _ := ginMatch(d, arm.colGlobal, arm.opclass)
 			arms = append(arms, armQuery{arm, q})
 		}
 	}
@@ -3240,7 +3267,7 @@ func (s ginStrategy) isAny() bool {
 
 // opclass is the bound column's GIN operator class.
 func (gb *ginBoundPlan) opclass() ginOpclass {
-	return ginOpclass{jsonb: gb.jsonb}
+	return ginOpclass{jsonb: gb.jsonb, host: gb.host}
 }
 
 // ginGroupLookups: a skip-scan leaf group of at most this many candidates finds each candidate's run
@@ -3340,6 +3367,22 @@ type ginQuery struct {
 // col is the indexed column's resolved type (an array's element type keys its terms). Fails only on
 // a query value whose kind disagrees with it, which resolution rules out.
 func ginQueryTerms(opclass ginOpclass, col colType, strategy ginStrategy, qv Value) (ginQuery, error) {
+	if g := opclass.host; g != nil {
+		// A host GIN opclass (builtin-registration.md §7 step 7e): ExtractQuery's terms and mode. A
+		// NULL query is never TRUE (the operators are strict).
+		if qv.kind == ValNull || strategy < ginHostBase || int(strategy-ginHostBase) >= len(g.ops) {
+			return ginQuery{kind: ginQueryEmpty}, nil
+		}
+		raw, mode := g.extractQuery(g.ops[strategy-ginHostBase].symbol, qv)
+		terms := ginHostTerms(raw)
+		switch {
+		case mode == GinSearchEverything, mode == GinSearchAll && len(terms) == 0:
+			return ginQuery{kind: ginQueryFullScan}, nil
+		case len(terms) == 0:
+			return ginQuery{kind: ginQueryEmpty}, nil
+		}
+		return ginQuery{kind: ginQueryGather, tree: ginTreeFromTerms(mode == GinSearchAny, terms)}, nil
+	}
 	if opclass.jsonb {
 		return jsonbQueryTerms(strategy, qv), nil
 	}

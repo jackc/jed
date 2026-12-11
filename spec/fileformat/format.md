@@ -17,12 +17,26 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 87)
+## Version scope (`format_version` 88)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **88** — **host GIN opclasses**
+([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7e;
+[../design/host-types.md](../design/host-types.md) §7.4). A GIN index (`index_kind` 1) may key a
+column of a host type that is not an array through the type's own GIN opclass. The index records it
+in the v86 opclass dependency list (`index_flags` bit6, now legal on a GIN index as on a GiST one):
+one dependency per such key column, in key order, naming the column's type (a host type of class
+varbytes, bytes(n), bool or an integer class), the opclass name, component and version. A GIN key
+column that is neither term-eligible nor matched by a dependency, or a dependency matching no
+column, is `XX001`. Each posting prefix of such a column is the column tag (multi-column only) ‖ the
+terminated escape (encoding.md §2.6) of one term's first 128 bytes — no category byte; a NULL value
+or a value with no terms carries none. A file with no such index is byte-identical to v87 apart from
+the version byte and the meta CRC; the new golden `host_gin_table.jed` pins one over the layouts
+extension's `wordset` with `wordset_ops` (component `jed.example/layouts`, version 0).
 
 `format_version` **87** — **`EXCLUDE` with a host operator**
 ([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7d;

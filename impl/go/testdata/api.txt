@@ -42,6 +42,9 @@ const ExternalRoutineException SQLState
 const FeatureNotSupported SQLState
 const ForeignKeyViolation SQLState
 const GeneratedAlways SQLState
+const GinSearchAll GinSearchMode
+const GinSearchAny GinSearchMode
+const GinSearchEverything GinSearchMode
 const GroupingError SQLState
 const HostFloat32 HostFloatClass
 const HostFloat64 HostFloatClass
@@ -297,6 +300,12 @@ field EngineKernelSlot.Polymorphic string
 field EngineKernelSlot.Types []string
 field HostColumn.Name string
 field HostColumn.Type string
+field HostGinOpclass.ComponentID string
+field HostGinOpclass.ExtractQuery func(symbol string, query Value) ([][]byte, GinSearchMode)
+field HostGinOpclass.ExtractValue func(body []byte) [][]byte
+field HostGinOpclass.Name string
+field HostGinOpclass.Operators []HostGistOperator
+field HostGinOpclass.Version uint32
 field HostGistOpclass.ComponentID string
 field HostGistOpclass.Consistent func(bound []byte, symbol string, query Value) bool
 field HostGistOpclass.LeafKey func(body []byte) []byte
@@ -556,6 +565,7 @@ method (*EnvironmentBuilder) LoadUnicodeData([]byte) error
 method (*EnvironmentBuilder) RegisterAggregate(*HostAggregate) error
 method (*EnvironmentBuilder) RegisterCast(*HostCast) error
 method (*EnvironmentBuilder) RegisterFunction(*HostFunction) error
+method (*EnvironmentBuilder) RegisterGinOpclass(string, *HostGinOpclass) error
 method (*EnvironmentBuilder) RegisterGistOpclass(string, *HostGistOpclass) error
 method (*EnvironmentBuilder) RegisterKernel(*Kernel) error
 method (*EnvironmentBuilder) RegisterOperator(*HostOperator) error
@@ -818,6 +828,7 @@ type EngineKernelInfo struct
 type EngineKernelSlot struct
 type Environment struct
 type EnvironmentBuilder struct
+type GinSearchMode int
 type HostAggregate struct
 type HostAggregateFinal func(*HostContext, Value) (Value, error)
 type HostAggregateLaneStep func(*HostContext, Value, []Lane) (Value, error)
@@ -838,6 +849,7 @@ type HostFloatInput func(string) (float64, error)
 type HostFloatOutput func(float64) string
 type HostFloatTypmodApply func(float64, int32, bool) (float64, error)
 type HostFunction struct
+type HostGinOpclass struct
 type HostGistOpclass struct
 type HostGistOperator struct
 type HostIntClass uint8

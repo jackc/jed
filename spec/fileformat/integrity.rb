@@ -262,7 +262,7 @@ class IntegrityCheck
       terms = []
       ix[:cols].each_with_index do |ci, pos|
         tag = ix[:cols].size > 1 ? [pos].pack("C") : "".b
-        gin_posting_prefixes(t[:columns][ci][:type], row[ci]).each { |term| terms << (tag + term).b }
+        gin_posting_prefixes(t[:columns][ci][:type], row[ci], t[:columns][ci][:host]).each { |term| terms << (tag + term).b }
       end
       terms.sort.map { |term| [term, key] }
     when "gist"
