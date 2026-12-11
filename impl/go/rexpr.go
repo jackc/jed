@@ -390,8 +390,7 @@ func ctxOf(t resolvedType) *scalarType {
 	case rtHost:
 		// A preloaded type offers the scalar its family names (uuid, bytea), so a sibling literal or ARRAY[…]
 		// adapts to it as to a built-in type (host-types.md §2.2); a registered host type offers none.
-		if t.host.preloaded() {
-			ty := t.host.scalar
+		if ty, ok := t.host.familyScalar(); ok {
 			return &ty
 		}
 		return nil
@@ -2082,7 +2081,7 @@ type jtColOrdinality struct {
 // JSON_QUERY (json/jsonb) semantics, coerce to `returning`, and write it to flat index `idx`.
 type jtColRegular struct {
 	idx       int
-	returning scalarType
+	returning dataType
 	decimal   *decimalTypmod
 	path      string
 	// query selects JSON_QUERY semantics (json/jsonb returning) vs JSON_VALUE (scalar).
@@ -2100,7 +2099,7 @@ type jtColRegular struct {
 // to flat index `idx`.
 type jtColExists struct {
 	idx       int
-	returning scalarType
+	returning dataType
 	path      string
 	onError   jsonOnBehavior
 }

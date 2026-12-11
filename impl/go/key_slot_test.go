@@ -38,11 +38,11 @@ func TestKeySlotSkipsEveryOrderedVector(t *testing.T) {
 			case strings.Contains(name, "range") || strings.Contains(name, "[]") || strings.Contains(name, "("):
 				skip = true // a container group: its slot is not skippable by keySlot (§5.1)
 			default:
-				ty, ok := scalarTypeFromName(name)
+				bt, ok := builtinTypeNamed(name)
 				if !ok {
 					t.Fatalf("unknown type %q", name)
 				}
-				slot, _ = keySlotForScalar(ty, false)
+				slot, _ = colKeySlot(resolveColType(bt, nil, nil), false)
 				skip = false
 			}
 			continue

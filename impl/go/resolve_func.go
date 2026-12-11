@@ -209,16 +209,42 @@ func familyCategory(fam string) (byte, bool) {
 	if strings.HasPrefix(fam, "any") {
 		return 'P', false
 	}
-	if st, ok := familyParamType(fam); ok {
-		return scalarCategory(st)
+	if t, ok := familyParamType(fam); ok {
+		return typeCategory(t)
 	}
 	return 'U', false
 }
 
 // familyParamType is the concrete type an unknown-typed bind parameter adopts in a function slot
 // of family (functions.md §9.1): the integer family's default i64, the float family's f64, and
-// each single-type family its own scalar. ok=false for "any" (and the polymorphic pseudo-families).
-func familyParamType(family string) (scalarType, bool) {
+// each single-type family its own type — its scalar member's, or, for a built-in type with no
+// scalar member (uuid, builtin-registration.md §3.6 item 5), its registered entry. ok=false for
+// "any" (and the polymorphic pseudo-families).
+func familyParamType(family string) (resolvedType, bool) {
+	if st, ok := familyParamScalar(family); ok {
+		return resolvedTypeOf(st), true
+	}
+	if e := familyEntries[family]; e != nil {
+		return resolvedType{kind: rtHost, host: e}, true
+	}
+	return resolvedType{}, false
+}
+
+// familyEntries maps the family of each built-in type with no scalar member (uuid) to its entry:
+// the type a slot of that family names is the entry alone (builtin-registration.md §3.6 item 5).
+// Filled by init, after every built-in's entry is interned.
+var familyEntries = map[string]*hostTypeEntry{}
+
+func init() {
+	for _, t := range builtinTypes {
+		if e := t.interned; e.scalar == scalarNone {
+			familyEntries[e.family] = e
+		}
+	}
+}
+
+// familyParamScalar is familyParamType for a family whose type is a scalar member.
+func familyParamScalar(family string) (scalarType, bool) {
 	switch family {
 	case "numeric":
 		return scalarFloat64, true
@@ -234,8 +260,6 @@ func familyParamType(family string) (scalarType, bool) {
 		return scalarBool, true
 	case "bytea":
 		return scalarBytea, true
-	case "uuid":
-		return scalarUuid, true
 	case "date":
 		return scalarDate, true
 	case "time":
@@ -389,8 +413,9 @@ func resolvedToScalar(t resolvedType) (scalarType, bool) {
 	case rtDecimal:
 		return scalarDecimal, true
 	case rtHost:
-		// A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
-		return t.host.scalar, t.host.preloaded()
+		// A preloaded type's family scalar (host-types.md §2.2); a host-registered type, and a
+		// built-in with no scalar member (uuid, builtin-registration.md §3.6 item 5), has none.
+		return t.host.familyScalar()
 	case rtTimestamp:
 		return scalarTimestamp, true
 	case rtTimestamptz:
@@ -631,8 +656,9 @@ func elemScalarHint(t resolvedType) (scalarType, bool) {
 	case rtBool:
 		return scalarBool, true
 	case rtHost:
-		// A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
-		return t.host.scalar, t.host.preloaded()
+		// A preloaded type's family scalar (host-types.md §2.2); a host-registered type, and a
+		// built-in with no scalar member (uuid, builtin-registration.md §3.6 item 5), has none.
+		return t.host.familyScalar()
 	case rtTimestamp:
 		return scalarTimestamp, true
 	case rtTimestamptz:
@@ -826,11 +852,11 @@ func resolvePolyUnknowns(s *scope, fc *funcCallExpr, slots []string, rargs []*rE
 		if tys[i].kind != rtNull || isPolySlot(slot) {
 			continue
 		}
-		st, ok := familyParamType(slot)
+		ft, ok := familyParamType(slot)
 		if !ok {
 			continue
 		}
-		t, err := adoptUnknownArg(s, *fc.Args[i], scalarColType(st), &rargs[i], params)
+		t, err := adoptUnknownArg(s, *fc.Args[i], *unifiedParamType(ft), &rargs[i], params)
 		if err != nil {
 			return err
 		}
@@ -2127,32 +2153,33 @@ func resolveJSONSqlFn(s *scope, kind jsonSqlKind, ctx, path exprNode, passing []
 	if !keepQuotes {
 		return nil, resolvedType{}, newError(FeatureNotSupported, "JSON_QUERY OMIT QUOTES is not supported yet")
 	}
-	// The fixed RETURNING scalar type.
-	var returningST scalarType
+	// The fixed RETURNING type: a built-in type (a scalar member's, or a scalarless built-in's
+	// entry, builtin-registration.md §3.6 item 5).
+	var returningT dataType
 	switch {
 	case kind == jsExists:
-		returningST = scalarBool
+		returningT = scalarT(scalarBool)
 	case returning == nil && kind == jsValue:
-		returningST = scalarText
+		returningT = scalarT(scalarText)
 	case returning == nil: // jsQuery
-		returningST = scalarJsonb
+		returningT = scalarT(scalarJsonb)
 	default:
-		st, ok := scalarTypeFromName(*returning)
+		bt, ok := builtinTypeNamed(*returning)
 		if !ok {
 			return nil, resolvedType{}, newError(UndefinedObject, fmt.Sprintf("type \"%s\" does not exist", *returning))
 		}
-		returningST = st
+		returningT = bt
 	}
 	// JSON_QUERY's result must be a JSON type (json/jsonb); JSON_VALUE's must be a scalar — a
 	// composite/array RETURNING is a deferred 0A000 (it cannot hold an extracted scalar).
-	if kind == jsQuery && returningST != scalarJson && returningST != scalarJsonb {
+	if kind == jsQuery && !returningT.IsJson() && !returningT.IsJsonb() {
 		return nil, resolvedType{}, newError(FeatureNotSupported, "JSON_QUERY RETURNING a non-json type is not supported yet")
 	}
 	passingExprs, passingNames, err := resolveJSONPassing(s, passing, ag, params)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	onEmptyB, onEmptyDefault, err := resolveJSONBehavior(s, onEmpty, jOBNull, returningST, params)
+	onEmptyB, onEmptyDefault, err := resolveJSONBehavior(s, onEmpty, jOBNull, returningT, params)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
@@ -2160,7 +2187,7 @@ func resolveJSONSqlFn(s *scope, kind jsonSqlKind, ctx, path exprNode, passing []
 	if kind == jsExists {
 		onErrorFallback = jOBFalse
 	}
-	onErrorB, onErrorDefault, err := resolveJSONBehavior(s, onError, onErrorFallback, returningST, params)
+	onErrorB, onErrorDefault, err := resolveJSONBehavior(s, onError, onErrorFallback, returningT, params)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
@@ -2175,19 +2202,36 @@ func resolveJSONSqlFn(s *scope, kind jsonSqlKind, ctx, path exprNode, passing []
 		onErrorAt = len(sargs)
 		sargs = append(sargs, onErrorDefault)
 	}
-	return &rExpr{
+	node := &rExpr{
 		kind:             reJsonSqlFn,
 		jsKind:           kind,
 		sargs:            sargs,
 		jsPassingNames:   passingNames,
-		result:           returningST,
+		result:           scalarNone,
 		jsWrapper:        wrapper,
 		jsKeepQuotes:     keepQuotes,
 		jsOnEmpty:        onEmptyB,
 		jsOnError:        onErrorB,
 		jsOnEmptyDefault: onEmptyAt,
 		jsOnErrorDefault: onErrorAt,
-	}, resolvedTypeOf(returningST), nil
+	}
+	if st, ok := returningT.AsScalar(); ok {
+		node.result = st
+	} else {
+		// A scalarless built-in RETURNING type (uuid) is its entry, carried as castElem.
+		ct := hostColType(returningT.hostEntry())
+		node.castElem = &ct
+	}
+	return node, resolvedTypeOfCol(returningT, nil), nil
+}
+
+// jsonSqlReturning is a SQL/JSON query function node's RETURNING type: its result scalar, or the
+// scalarless built-in entry its castElem carries (resolveJSONSqlFn).
+func jsonSqlReturning(e *rExpr) dataType {
+	if e.castElem != nil && e.castElem.Host != nil {
+		return hostT(e.castElem.Host)
+	}
+	return scalarT(e.result)
 }
 
 // jsonExistsBehavior wraps JSON_EXISTS's constant ON ERROR behavior (nil when absent) as a clause.
@@ -2207,7 +2251,7 @@ func jsonExistsBehavior(b *jsonOnBehavior) *jsonBehavior {
 // item when the behavior fires) are kept; a boolean is made a JSON boolean for the same runtime
 // coercion unless the RETURNING type is i32 (the cast); any other type is cast explicitly to the
 // RETURNING type, 42846 when no cast exists. Port of impl/rust `resolve_json_behavior`.
-func resolveJSONBehavior(s *scope, clause *jsonBehavior, fallback jsonOnBehavior, returning scalarType, params *paramTypes) (jsonOnBehavior, *rExpr, error) {
+func resolveJSONBehavior(s *scope, clause *jsonBehavior, fallback jsonOnBehavior, returning dataType, params *paramTypes) (jsonOnBehavior, *rExpr, error) {
 	if clause == nil {
 		return fallback, nil, nil
 	}
@@ -2225,15 +2269,15 @@ func resolveJSONBehavior(s *scope, clause *jsonBehavior, fallback jsonOnBehavior
 		}
 		return 0, nil, err
 	}
-	hint := returning
-	r, ty, err := resolve(s, expr, &hint, &aggCtx{}, params)
+	retRT := resolvedTypeOfCol(returning, nil)
+	r, ty, err := resolveUnder(s, expr, retRT, &aggCtx{}, params)
 	if err != nil {
 		return 0, nil, err
 	}
 	switch {
-	case ty.kind == rtNull || ty.kind == rtJsonb || resolvedTypeEqual(ty, resolvedTypeOf(returning)):
+	case ty.kind == rtNull || ty.kind == rtJsonb || resolvedTypeEqual(ty, retRT):
 		// kept
-	case ty.kind == rtBool && returning != scalarInt32:
+	case ty.kind == rtBool && !(returning.isScalar() && returning.Scalar == scalarInt32):
 		t := ty
 		r = &rExpr{kind: reJsonImage, jiFunc: jiToJsonb, sargs: []*rExpr{r}, jiType: &t}
 	default:
@@ -3403,7 +3447,7 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 			switch {
 			case literals[i]:
 				// A literal is read by a host type's input, or a scalar family's.
-				match = slot.isHost() || literalAdapts(argFamily(resolvedTypeOf(slot.scalar)))
+				match = slot.isHost() || literalAdapts(argFamily(slot.resolved()))
 			case unknown[i]:
 			default:
 				sig, ok := sigOfResolved(tys[i])

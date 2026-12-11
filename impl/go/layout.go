@@ -10,9 +10,9 @@ package jed
 // resolved once (built from scalarLayouts by canonical name; spec_constants_test.go checks every
 // scalar has a row). Flat arrays: the value codec reads these widths per value.
 var (
-	scalarLayoutOf  [scalarTime + 1]scalarLayoutRow
-	scalarBodyWidth [scalarTime + 1]uint8
-	scalarKeyWidth  [scalarTime + 1]uint8
+	scalarLayoutOf  [carrierBytes + 1]scalarLayoutRow
+	scalarBodyWidth [carrierBytes + 1]uint8
+	scalarKeyWidth  [carrierBytes + 1]uint8
 	// hostClassOfCode maps a class byte to its class (every class: a preloaded type's entry records
 	// its class's code even where no host may claim it, the floats', layout-classes.md §13.7 7f), and
 	// hostClassCodeOK says whether a host may claim it (layout_classes.toml `code`, `host`;
@@ -32,15 +32,25 @@ func hostClassCodes() (classOf [256]layoutClass, ok [256]bool) {
 }
 
 func init() {
-	for _, row := range scalarLayouts {
-		st, ok := scalarTypeFromName(row.id)
-		if !ok || st.CanonicalName() != row.id {
-			panic("layout_gen.go names an unknown scalar " + row.id)
-		}
+	set := func(st scalarType, row scalarLayoutRow) {
 		scalarLayoutOf[st] = row
 		scalarBodyWidth[st] = uint8(layoutWidth(layoutClasses[row.class].bodyWidth, row.param))
 		scalarKeyWidth[st] = uint8(layoutWidth(layoutClasses[row.class].keyWidth, row.param))
 	}
+	for _, row := range scalarLayouts {
+		st, ok := scalarTypeFromName(row.id)
+		if !ok {
+			// A built-in type with no scalar member (uuid): its registered entry is the type
+			// (builtin-registration.md §3.6 item 5), and its uses store through its class's carrier.
+			continue
+		}
+		if st.CanonicalName() != row.id {
+			panic("layout_gen.go names an unknown scalar " + row.id)
+		}
+		set(st, row)
+	}
+	// The class carriers' rows are their classes' own, with the class's rules and no type.
+	set(carrierBytes, scalarLayoutRow{class: layoutBytes, param: carrierBytesWidth, category: 'U'})
 }
 
 // layout returns this scalar's layout row; ok is false for scalarNone (a composite, array, range,
@@ -162,7 +172,7 @@ func (t scalarType) isClass(c layoutClass) bool {
 
 // hostBytesWidth is a bytes(n) host column's n; ok is false for every other column type.
 func (ct *colType) hostBytesWidth() (int, bool) {
-	if ct.Host != nil && ct.Scalar == scalarUuid {
+	if ct.Host != nil && ct.Scalar == carrierBytes {
 		return int(ct.hostWidth), true
 	}
 	return 0, false
@@ -214,8 +224,8 @@ func (h *hostTypeRef) keyScalar() scalarType {
 		return scalarInt64
 	case c == layoutBool:
 		return scalarBool
-	case c == layoutBytes && h.Width == 16:
-		return scalarUuid
+	case c == layoutBytes && h.Width == carrierBytesWidth:
+		return carrierBytes
 	}
 	return scalarBytea
 }

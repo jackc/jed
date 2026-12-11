@@ -153,11 +153,11 @@ func (db *engine) resolveJSONRecord(name string, jsonb, set bool, args []*exprNo
 			return nil, nil, newError(FeatureNotSupported,
 				"a composite/array column in a record column-definition list is not supported yet")
 		}
-		st, tm, err := resolveTypeAndTypmod(d.TypeName, d.TypeMod)
+		bt, tm, err := resolveBuiltinDecl(d.TypeName, d.TypeMod)
 		if err != nil {
 			return nil, nil, err
 		}
-		columns = append(columns, catColumn{Name: d.Name, Type: scalarT(st), Decimal: tm.Decimal, VarcharLen: tm.VarcharLen, Temporal: tm.Temporal})
+		columns = append(columns, catColumn{Name: d.Name, Type: bt, Decimal: tm.Decimal, VarcharLen: tm.VarcharLen, Temporal: tm.Temporal})
 	}
 	tname := name
 	if alias != nil {
@@ -315,7 +315,7 @@ func (db *engine) resolveJtColumns(cols []jtColumn, outColumns *[]catColumn, arg
 			}
 			ordinalityFound = true
 			idx := len(*outColumns)
-			*outColumns = append(*outColumns, newJtColumn(c.Name, scalarInt32, nil))
+			*outColumns = append(*outColumns, newJtColumn(c.Name, scalarT(scalarInt32), nil))
 			resolved = append(resolved, &jtColOrdinality{idx: idx})
 		case *jtColumnRegular:
 			if c.Array {
@@ -328,7 +328,7 @@ func (db *engine) resolveJtColumns(cols []jtColumn, outColumns *[]catColumn, arg
 			if !c.KeepQuotes {
 				return nil, newError(FeatureNotSupported, "JSON_TABLE OMIT QUOTES is not supported yet")
 			}
-			query := st == scalarJson || st == scalarJsonb
+			query := st.IsJson() || st.IsJsonb()
 			if !query && c.Wrapper != jWWithout {
 				return nil, newError(FeatureNotSupported, "a WRAPPER on a scalar JSON_TABLE column is not supported yet")
 			}
@@ -561,12 +561,12 @@ func (db *engine) resolveUnnestRecord(rec *compositeRType, defs []typeFieldDef, 
 // unknown name is 42704.
 func (db *engine) resolveColdefType(d typeFieldDef) (dataType, error) {
 	named := func(n string) (dataType, error) {
-		if _, ok := scalarTypeFromName(n); ok {
-			s, _, err := resolveTypeAndTypmod(n, nil)
+		if _, ok := builtinTypeNamed(n); ok {
+			bt, _, err := resolveBuiltinDecl(n, nil)
 			if err != nil {
 				return dataType{}, err
 			}
-			return scalarT(s), nil
+			return bt, nil
 		}
 		if rdesc, ok := rangeByName(n); ok {
 			return rangeT(scalarT(elementScalar(rdesc))), nil
@@ -592,9 +592,9 @@ func (db *engine) resolveColdefType(d typeFieldDef) (dataType, error) {
 		}
 		return arrayT(elem), nil
 	}
-	if _, ok := scalarTypeFromName(d.TypeName); ok {
+	if _, ok := builtinTypeNamed(d.TypeName); ok {
 		// Validate the modifier as a column's would be, then drop it.
-		if _, _, err := resolveTypeAndTypmod(d.TypeName, d.TypeMod); err != nil {
+		if _, _, err := resolveBuiltinDecl(d.TypeName, d.TypeMod); err != nil {
 			return dataType{}, err
 		}
 	}
@@ -2097,12 +2097,24 @@ func coerceJSONMemberVerbatim(sub string, colTy dataType, tm typmod, env *evalEn
 		}
 		return JSONValue(sub), nil
 	default:
+		if h := scalarlessEntry(colTy); h != nil {
+			return parseHost(h, text)
+		}
 		rexpr, _, err := coerceStringLiteral(text, st, tm, env.exec.inputZone())
 		if err != nil {
 			return Value{}, err
 		}
 		return rexpr.eval(nil, env, m)
 	}
+}
+
+// scalarlessEntry is the entry of a scalarless built-in type t (uuid), which reads a text by its
+// input (builtin-registration.md §3.6 item 5); nil for any other type.
+func scalarlessEntry(t dataType) *hostTypeEntry {
+	if h := t.hostEntry(); h != nil && h.preloaded() && h.scalar == scalarNone {
+		return h
+	}
+	return nil
 }
 
 // coerceJSONMember coerces a JSON member node to a record column's type (R1, the JSON_VALUE scalar
@@ -2126,6 +2138,9 @@ func coerceJSONMember(node *JSONNode, colTy dataType, tm typmod, env *evalEnv, m
 		text, ok := jsonNodeToText(node)
 		if !ok {
 			return NullValue(), nil
+		}
+		if h := scalarlessEntry(colTy); h != nil {
+			return parseHost(h, text)
 		}
 		rexpr, _, err := coerceStringLiteral(text, st, tm, env.exec.inputZone())
 		if err != nil {
@@ -2167,7 +2182,7 @@ const (
 // expr` is evaluated here, outside the clause: its own errors propagate, as in PostgreSQL. Its value
 // is already of the RETURNING type, except a jsonb value, which is coerced as a JSON item
 // (PostgreSQL's runtime json_populate_type coercion); a failure there is 42804.
-func applyJSONBehavior(behavior jsonOnBehavior, clause jsonClause, defaults jsonDefaults, underlying error, returning scalarType, env *evalEnv, m *costMeter) (Value, error) {
+func applyJSONBehavior(behavior jsonOnBehavior, clause jsonClause, defaults jsonDefaults, underlying error, returning dataType, env *evalEnv, m *costMeter) (Value, error) {
 	switch behavior {
 	case jOBDefault:
 		expr, name := defaults.onEmpty, "EMPTY"
@@ -2178,10 +2193,10 @@ func applyJSONBehavior(behavior jsonOnBehavior, clause jsonClause, defaults json
 		if err != nil {
 			return Value{}, err
 		}
-		if v.kind != ValJSONB || returning == scalarJsonb {
+		if v.kind != ValJSONB || returning.IsJsonb() {
 			return v, nil
 		}
-		out, err := coerceJSONMember(v.jsonb(), scalarT(returning), typmod{}, env, m)
+		out, err := coerceJSONMember(v.jsonb(), returning, typmod{}, env, m)
 		if err != nil {
 			var ee *EngineError
 			if !isSQLJSONError(err) || !errors.As(err, &ee) {
@@ -2209,15 +2224,15 @@ func applyJSONBehavior(behavior jsonOnBehavior, clause jsonClause, defaults json
 
 // jsonNodeAsReturning renders a json result node as the RETURNING type: `jsonb` embeds, `json` its
 // canonical text, any other scalar coerces the node's `->>`-style text through the cast machinery.
-func jsonNodeAsReturning(node JSONNode, returning scalarType, env *evalEnv, m *costMeter) (Value, error) {
-	return coerceJSONMember(&node, scalarT(returning), typmod{}, env, m)
+func jsonNodeAsReturning(node JSONNode, returning dataType, env *evalEnv, m *costMeter) (Value, error) {
+	return coerceJSONMember(&node, returning, typmod{}, env, m)
 }
 
 // evalJSONSqlResult applies the SQL/JSON query-function semantics (JSON_VALUE / JSON_QUERY) to an
 // evaluated sequence. (JSON_EXISTS is handled inline — non-empty → true.)
 // constant reports that the context and path are both constant operands, so a wrapped JSON_QUERY
 // result is free like any constant growth kernel (cost.md §8.1).
-func evalJSONSqlResult(kind jsonSqlKind, seq []JSONNode, returning scalarType, wrapper jsonWrapper, onEmpty, onError jsonOnBehavior, defaults jsonDefaults, constant bool, env *evalEnv, m *costMeter) (Value, error) {
+func evalJSONSqlResult(kind jsonSqlKind, seq []JSONNode, returning dataType, wrapper jsonWrapper, onEmpty, onError jsonOnBehavior, defaults jsonDefaults, constant bool, env *evalEnv, m *costMeter) (Value, error) {
 	switch kind {
 	case jsExists:
 		return BoolValue(len(seq) > 0), nil
@@ -2239,7 +2254,7 @@ func evalJSONSqlResult(kind jsonSqlKind, seq []JSONNode, returning scalarType, w
 		}
 		// Coerce the scalar to the RETURNING type (a JSON null → SQL NULL). A coercion failure is a
 		// SQL/JSON error honored by ON ERROR.
-		v, err := coerceJSONMember(&item, scalarT(returning), typmod{}, env, m)
+		v, err := coerceJSONMember(&item, returning, typmod{}, env, m)
 		if err != nil {
 			if isSQLJSONError(err) {
 				return applyJSONBehavior(onError, jsonClauseError, defaults, err, returning, env, m)
@@ -2362,8 +2377,8 @@ func (db *engine) jsonTableRows(sp *srfPlan, env *evalEnv, m *costMeter) ([]stor
 }
 
 // jtColumn builds a synthetic JSON_TABLE output column.
-func newJtColumn(name string, ty scalarType, decimal *decimalTypmod) catColumn {
-	return catColumn{Name: name, Type: scalarT(ty), Decimal: decimal}
+func newJtColumn(name string, ty dataType, decimal *decimalTypmod) catColumn {
+	return catColumn{Name: name, Type: ty, Decimal: decimal}
 }
 
 // jtBehavior resolves an optional ON EMPTY / ON ERROR behavior to its value, falling back to def.
@@ -2402,14 +2417,14 @@ func checkJtDuplicateNames(cols []jtColumn, seen map[string]bool) error {
 
 // jtScalarType resolves a JSON_TABLE column type name → its scalar type + decimal typmod (a composite
 // → 0A000, an unknown name → 42704).
-func jtScalarType(db *engine, typeName string) (scalarType, *decimalTypmod, error) {
-	if st, ok := scalarTypeFromName(typeName); ok {
-		return st, nil, nil
+func jtScalarType(db *engine, typeName string) (dataType, *decimalTypmod, error) {
+	if bt, ok := builtinTypeNamed(typeName); ok {
+		return bt, nil, nil
 	}
 	if db.compositeType(typeName) != nil || db.readSnap().enumType(typeName) != nil {
-		return 0, nil, newError(FeatureNotSupported, "a composite or enum JSON_TABLE column is not supported yet")
+		return dataType{}, nil, newError(FeatureNotSupported, "a composite or enum JSON_TABLE column is not supported yet")
 	}
-	return 0, nil, newError(UndefinedObject, fmt.Sprintf("type \"%s\" does not exist", typeName))
+	return dataType{}, nil, newError(UndefinedObject, fmt.Sprintf("type \"%s\" does not exist", typeName))
 }
 
 // jtCompilePath compiles a JSON_TABLE column path — the explicit `PATH p`, or the default

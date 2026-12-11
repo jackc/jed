@@ -55,8 +55,15 @@ func TestReservedFunctionEntries(t *testing.T) {
 				}
 				continue
 			}
-			if got, want := reservedResult(e, tys), scalarResultType(o.Result, tys); got != want {
-				t.Errorf("%s at %v: registration returns %s, the row %s", o.Name, tys, got.CanonicalName(), want.CanonicalName())
+			var want resolvedType
+			if be := scalarlessBuiltinNamed(o.Result); be != nil {
+				// A scalarless built-in result (uuid) is its entry.
+				want = resolvedType{kind: rtHost, host: be}
+			} else {
+				want = resolvedTypeOf(scalarResultType(o.Result, tys))
+			}
+			if got := reservedResult(e, tys); !resolvedTypeEqual(got, want) {
+				t.Errorf("%s at %v: registration returns %s, the row %s", o.Name, tys, rtName(got), rtName(want))
 			}
 		}
 	}

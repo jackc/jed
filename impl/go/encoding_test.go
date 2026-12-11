@@ -23,8 +23,10 @@ func TestEncodingVectors(t *testing.T) {
 	checked := 0
 	for _, c := range cases {
 		st, ok := scalarTypeFromName(c.typ)
-		if !ok {
+		if _, builtin := builtinTypeNamed(c.typ); !builtin {
 			t.Fatalf("unknown type %q", c.typ)
+		} else if !ok && c.typ != "uuid" {
+			t.Fatalf("type %q has no key vectors here", c.typ)
 		}
 		var got []byte
 		if c.typ == "uuid" {

@@ -533,7 +533,7 @@ func isGistDeferredScalarType(ty dataType) bool {
 	s, ok := ty.AsScalar()
 	if !ok && ty.Host.preloaded() && ty.Array == nil {
 		// A preloaded type (bytea) answers as the built-in type it was (layout-classes.md §13.7).
-		s, ok = ty.Host.entry.scalar, true
+		s, ok = ty.Host.entry.familyScalar()
 	}
 	return ok && s.hasEquality() && (s.isClass(layoutVarbytes) || s.isClass(layoutDecimal))
 }
@@ -936,6 +936,13 @@ func canonicalBtreeOpclass(name string) string {
 	for _, s := range allScalarTypes() {
 		if op := s.BtreeOpclass(); op != "" && op == name {
 			return op
+		}
+	}
+	// A built-in with no scalar member (uuid) keys by its column's class, named for the type
+	// (columnBtreeOpclass; builtin-registration.md §3.6 item 5).
+	for _, t := range builtinTypes {
+		if e := t.interned; e.scalar == scalarNone && name == e.name+"_ops" {
+			return name
 		}
 	}
 	return ""

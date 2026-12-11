@@ -45,13 +45,13 @@ func TestCastRegistryMatchesTheEngine(t *testing.T) {
 			if a == b {
 				continue
 			}
-			from, _ := scalarTypeFromName(a)
-			to, _ := scalarTypeFromName(b)
-			entry, ok := reg.lookupCast(scalarSig(from), scalarSig(to))
+			from, _ := builtinSigNamed(a)
+			to, _ := builtinSigNamed(b)
+			entry, ok := reg.lookupCast(from, to)
 			if ok && !entry.preloaded() {
 				t.Fatalf("%s -> %s: a registered entry in an environment that registers none", a, b)
 			}
-			if nilEntry, nilOK := (*hostRegistry)(nil).lookupCast(scalarSig(from), scalarSig(to)); nilOK != ok || nilEntry != entry {
+			if nilEntry, nilOK := (*hostRegistry)(nil).lookupCast(from, to); nilOK != ok || nilEntry != entry {
 				t.Errorf("%s -> %s: the environment's registry and the preloaded entries disagree", a, b)
 			}
 			want := func(ctx CastContext) bool { return ok && entry.appliesIn(ctx) }

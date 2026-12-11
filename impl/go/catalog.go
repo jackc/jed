@@ -752,7 +752,7 @@ type colType struct {
 	keyAt uint16
 	// Scalar is the inner scalar type when Composite == false && Elem == nil.
 	Scalar scalarType
-	// hostWidth is a host column's bytes(n) n when Scalar is its class's carrier scalarUuid (uuid's
+	// hostWidth is a host column's bytes(n) n when Scalar is its class's carrier carrierBytes (uuid's
 	// 16 included), 0 otherwise. With Scalar it names the class this use of the type stores in, which
 	// a class rule may make differ from the type's registered class (layout-classes.md §13.7 7i):
 	// every byte rule reads the use's class here (hostClass), never the entry's. It fills the byte

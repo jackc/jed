@@ -26,7 +26,7 @@ func typeTarget(ty dataType, dec *decimalTypmod, vlen *uint32, tm *temporalTypmo
 }
 
 func isBuiltinTypeName(name string) bool {
-	if _, ok := scalarTypeFromName(name); ok {
+	if _, ok := builtinTypeNamed(name); ok {
 		return true
 	}
 	_, ok := rangeByName(name)

@@ -35,12 +35,12 @@ var preloadedCasts = buildPreloadedCasts()
 func buildPreloadedCasts() map[castKey]castEntry {
 	m := make(map[castKey]castEntry, len(castRows))
 	for _, row := range castRows {
-		from, ok1 := scalarTypeFromName(row.From)
-		to, ok2 := scalarTypeFromName(row.To)
+		from, ok1 := builtinSigNamed(row.From)
+		to, ok2 := builtinSigNamed(row.To)
 		if !ok1 || !ok2 {
 			panic("casts.toml names an unknown type: " + row.From + " -> " + row.To)
 		}
-		m[castKeyOf(scalarSig(from), scalarSig(to))] = castEntry{context: row.Context}
+		m[castKeyOf(from, to)] = castEntry{context: row.Context}
 	}
 	return m
 }

@@ -968,8 +968,8 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 			// name); a nested-array element stays deferred (0A000). The declaration's typmod is the
 			// element's (numeric(p,s)[], array.md §13).
 			var elem dataType
-			if elemScalar, scalarOK := scalarTypeFromName(base); scalarOK {
-				elem = scalarT(elemScalar)
+			if bt, ok := builtinTypeNamed(base); ok {
+				elem = bt
 			} else if ut, ok := db.readSnap().userType(base); ok {
 				// A composite or enum element (composite.md §12, enum.md §1).
 				elem = ut
@@ -992,12 +992,12 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 			}
 			colType = rangeT(scalarT(elementScalar(rdesc)))
 			isRange = true
-		} else if _, ok := scalarTypeFromName(def.TypeName); ok {
-			ty, tm, err := resolveTypeAndTypmod(def.TypeName, def.TypeMod)
+		} else if _, ok := builtinTypeNamed(def.TypeName); ok {
+			ty, tm, err := resolveBuiltinDecl(def.TypeName, def.TypeMod)
 			if err != nil {
 				return outcome{}, err
 			}
-			colType = scalarT(ty)
+			colType = ty
 			decimal = tm.Decimal
 			varcharLen = tm.VarcharLen
 			temporal = tm.Temporal
@@ -4083,8 +4083,8 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 		ty = scalarT(serialKind)
 	} else if base, ok := strings.CutSuffix(def.TypeName, "[]"); ok {
 		var elem dataType
-		if s, ok := scalarTypeFromName(base); ok {
-			elem = scalarT(s)
+		if bt, ok := builtinTypeNamed(base); ok {
+			elem = bt
 		} else if ut, ok := db.readSnap().userType(base); ok {
 			elem = ut
 		} else {
@@ -4101,12 +4101,12 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 			return catColumn{}, newError(FeatureNotSupported, "a type modifier on a range type is not supported")
 		}
 		ty = rangeT(scalarT(elementScalar(r)))
-	} else if _, ok := scalarTypeFromName(def.TypeName); ok {
-		s, tm, err := resolveTypeAndTypmod(def.TypeName, def.TypeMod)
+	} else if _, ok := builtinTypeNamed(def.TypeName); ok {
+		bt, tm, err := resolveBuiltinDecl(def.TypeName, def.TypeMod)
 		if err != nil {
 			return catColumn{}, err
 		}
-		ty, decimal, varcharLen, temporal = scalarT(s), tm.Decimal, tm.VarcharLen, tm.Temporal
+		ty, decimal, varcharLen, temporal = bt, tm.Decimal, tm.VarcharLen, tm.Temporal
 	} else if ut, ok := db.readSnap().userType(def.TypeName); ok {
 		if ht, ok, err := hostDeclType(ut, def.TypeMod); ok {
 			if err != nil {
@@ -5536,8 +5536,8 @@ func (db *engine) executeCreateType(ct *createType) (outcome, error) {
 			// 14 + name on disk); a nested-array element stays deferred (0A000), exactly as for an
 			// array column. The declaration's typmod is the element's (array.md §13).
 			var elem dataType
-			if elemScalar, scalarOK := scalarTypeFromName(base); scalarOK {
-				elem = scalarT(elemScalar)
+			if bt, ok := builtinTypeNamed(base); ok {
+				elem = bt
 			} else if ut, ok := db.readSnap().userType(base); ok {
 				elem = ut
 			} else {
@@ -5548,12 +5548,12 @@ func (db *engine) executeCreateType(ct *createType) (outcome, error) {
 				return outcome{}, err
 			}
 			fty, fdecimal, fvarchar, ftemporal = arrayT(elem), tm.Decimal, tm.VarcharLen, tm.Temporal
-		} else if _, ok := scalarTypeFromName(f.TypeName); ok {
-			s, tm, err := resolveTypeAndTypmod(f.TypeName, f.TypeMod)
+		} else if _, ok := builtinTypeNamed(f.TypeName); ok {
+			bt, tm, err := resolveBuiltinDecl(f.TypeName, f.TypeMod)
 			if err != nil {
 				return outcome{}, err
 			}
-			fty, fdecimal, fvarchar, ftemporal = scalarT(s), tm.Decimal, tm.VarcharLen, tm.Temporal
+			fty, fdecimal, fvarchar, ftemporal = bt, tm.Decimal, tm.VarcharLen, tm.Temporal
 		} else if rdesc, ok := rangeByName(f.TypeName); ok {
 			// A range-typed field (spec/design/composite.md §3, format_version 41): the element is
 			// carried inline like a range column's, and a range takes no typmod.

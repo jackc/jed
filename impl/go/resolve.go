@@ -1494,9 +1494,7 @@ func resolvedTypeOf(ty scalarType) resolvedType {
 	case ty.IsBytea():
 		// The scalar the bytea family names is the preloaded bytea type (layout-classes.md §13.7).
 		return byteaRT
-	case ty == scalarUuid:
-		// The scalar the uuid family names is the preloaded uuid type (host-types.md §2.2).
-		return uuidRT
+
 	case ty.IsTimestamp():
 		return resolvedType{kind: rtTimestamp}
 	case ty.IsTimestamptz():
@@ -2832,6 +2830,23 @@ func resolvedOfParamType(ct colType) resolvedType {
 	return resolvedTypeOf(ct.Scalar)
 }
 
+// resolveUnder resolves e with type t as its context (resolve's hint): a type with a scalar member
+// gives it as the hint; a scalarless built-in (uuid, builtin-registration.md §3.6 item 5) or a host
+// type is adopted by a bare string literal or $N (adoptUnknownTo), as a host type's sibling is, and
+// anything else resolves with no hint.
+func resolveUnder(s *scope, e exprNode, t resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	if st, ok := scalarOfResolved(t); ok {
+		return resolve(s, e, &st, ag, params)
+	}
+	literal := e.Kind == exprLiteral && e.Literal != nil && e.Literal.Kind == literalText
+	if literal || e.Kind == exprParam {
+		var r *rExpr
+		rt, err := adoptUnknownTo(s, e, literal, t, &r, ag, params)
+		return r, rt, err
+	}
+	return resolve(s, e, nil, ag, params)
+}
+
 // resolveArg resolves a function argument whose slot offers hint (functions.md §9.1). A bare $N that
 // an earlier occurrence in resolution order already typed is typed: it keeps that type, and the hint
 // does not apply. Anything else resolves as resolve(s, e, hint, …), so an untyped $N adopts the hint,
@@ -3577,6 +3592,12 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				elemCol = scalarColType(elemScalar)
 				elemRT = resolvedTypeOf(elemScalar)
 				elemTy = scalarT(elemScalar)
+			} else if be := scalarlessBuiltinNamed(base); be != nil {
+				// A scalarless built-in element (uuid[]): its entry (builtin-registration.md §3.6
+				// item 5).
+				elemCol = hostColType(be)
+				elemRT = resolvedType{kind: rtHost, host: be}
+				elemTy = hostT(be)
 			} else if ut, ok := snap.userType(base); ok {
 				s.catalog.traceType(base)
 				elemCol = resolveColType(ut, snap.types, snap.enums)
@@ -5354,7 +5375,7 @@ func resolveDomainHook(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params
 // isDomainCastTarget reports whether a cast target names a domain or an array of one.
 func isDomainCastTarget(s *scope, typeName string) bool {
 	base := strings.TrimSuffix(typeName, "[]")
-	if _, ok := scalarTypeFromName(base); ok {
+	if _, ok := builtinTypeNamed(base); ok {
 		return false
 	}
 	return s.catalog.readSnap().domain(base) != nil
@@ -5388,7 +5409,7 @@ func resolveDomainCast(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params
 // or an array of one — runs on the converted value (domain.md §4), or nil.
 func compositeCastDomainPlan(s *scope, typeName string, params *paramTypes) (*domainPlan, error) {
 	base, array := strings.CutSuffix(typeName, "[]")
-	if _, ok := scalarTypeFromName(base); ok {
+	if _, ok := builtinTypeNamed(base); ok {
 		return nil, nil
 	}
 	if s.catalog.readSnap().compositeType(base) == nil {

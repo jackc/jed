@@ -10,11 +10,15 @@ import (
 // second answer read from the memo), answers as the uncached matcher does.
 func TestOperatorMemoAgrees(t *testing.T) {
 	tier := builtinTier()
-	scalars := []scalarType{
+	var types []resolvedType
+	for _, st := range []scalarType{
 		scalarInt16, scalarInt32, scalarInt64, scalarDecimal, scalarFloat32, scalarFloat64, scalarBool,
-		scalarText, scalarBpchar, scalarBytea, scalarUuid, scalarTimestamp, scalarTimestamptz, scalarDate,
+		scalarText, scalarBpchar, scalarBytea, scalarTimestamp, scalarTimestamptz, scalarDate,
 		scalarTime, scalarInterval, scalarJson, scalarJsonb, scalarJsonPath,
+	} {
+		types = append(types, resolvedTypeOf(st))
 	}
+	types = append(types, uuidRT)
 	ops, _ := tier.operatorRegistrations()
 	seen := map[string]bool{}
 	asked := 0
@@ -23,9 +27,8 @@ func TestOperatorMemoAgrees(t *testing.T) {
 			continue
 		}
 		seen[ops[i].symbol] = true
-		for _, l := range scalars {
-			for _, r := range scalars {
-				lt, rt := resolvedTypeOf(l), resolvedTypeOf(r)
+		for _, lt := range types {
+			for _, rt := range types {
 				want, wm := tier.matchBinaryOperatorUncached(ops[i].symbol, lt, rt)
 				for pass := 0; pass < 2; pass++ {
 					got, gm := tier.matchBinaryOperator(ops[i].symbol, lt, rt)

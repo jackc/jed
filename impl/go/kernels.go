@@ -1889,13 +1889,7 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 			return nil, resolvedType{}, err
 		}
 		return byteaConst(b), byteaRT, nil
-	case scalarUuid:
-		// The preloaded type the uuid family names: its input (host-types.md §2.2).
-		v, err := parseHost(uuidHostType, s)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		return &rExpr{kind: reConstHost, cHost: v}, uuidRT, nil
+
 	// A timestamp(p) target rounds the parsed value (timestamp.md §8); a qualified interval target
 	// reads the text under its qualifier and cuts it (interval.md §6.1).
 	case scalarTimestamp:

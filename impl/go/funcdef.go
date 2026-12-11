@@ -275,6 +275,9 @@ func (s *snapshot) funcTypeSpelling(name string, array bool) (string, error) {
 	if st, ok := scalarTypeFromName(name); ok {
 		return rtName(resolvedTypeOf(st)) + suffix, nil
 	}
+	if e := scalarlessBuiltinNamed(name); e != nil {
+		return e.name + suffix, nil
+	}
 	if _, ok := rangeByName(name); ok {
 		return name + suffix, nil
 	}
@@ -319,8 +322,8 @@ func (s *snapshot) funcType(text string) (funcBoundType, error) {
 	if d := s.domains[base]; d != nil {
 		out.domain, out.domainArray = base, array
 		dt = d.Type
-	} else if st, ok := scalarTypeFromName(base); ok {
-		dt = scalarT(st)
+	} else if bt, ok := builtinTypeNamed(base); ok {
+		dt = bt
 	} else if r, ok := rangeByName(base); ok {
 		dt = rangeT(scalarT(elementScalar(r)))
 	} else if ut, ok := s.userType(base); ok {

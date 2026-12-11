@@ -37,7 +37,9 @@
 > PostgreSQL; interval scaling as PostgreSQL's single `interval * float8`) is built (2026-12-10,
 > all cores); item 4 (the class A hooks retire) is built in every core, the `FROM` hooks through
 > set-returning registrations included (2026-12-11; §7 step 6c item 4 lists the hooks retired and
-> those kept).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> those kept); item 5 (the non-role `scalarType` members retire, no format change) is built in Go
+> for `uuid` (2026-12-11; §7 step 6c item 5 inventories each member's uses and what replaced
+> them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -727,10 +729,11 @@ so.
    role types keep one. Each switch on the enum for `uuid`, `date`, `json`, `jsonb`, `jsonpath`,
    `bytea`, `time`, `timestamp`, `timestamptz`, `interval`, `float4` and the rest dispatches on the
    layout class or the entry's named kernels instead, as `inet` does; where a member doubles as a
-   class's storage carrier (`scalarUuid` for `bytes(n)`), the class takes that job. On-disk type
+   class's storage carrier (`uuid`'s for `bytes(n)`), the class takes that job. On-disk type
    codes are unchanged: they belong to the registered entry, not the enum. Mechanical but wide:
    every core. The role types' hot paths are untouched; the json, jsonb and datetime paths are what the
-   benches watch. L.
+   benches watch. L. *Built (Go) for `uuid`* (2026-12-11): the type is its entry alone, and the
+   `bytes(n)` class's carrier is a carrier constant that names no type (§7 step 6c item 5).
 
 ### 3.7 Persistence
 
@@ -2308,6 +2311,46 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         names it as a token: `uuid` and `bytea` first (their `bytes(n)` and `varbytes` carrier jobs
         move to the class), then `json`, `jsonb`, `jsonpath`, `date`, `time`, `timestamp`,
         `timestamptz` and `interval`, the json and datetime paths benched as each moves.
+
+        *Inventory (Go, 2026-12-11).* A member does three jobs: (a) a **type token**, naming the
+        type where a name resolves, a slot or result is declared, or a resolver passes a context
+        hint; (b) a **value kind**; (c) a **storage carrier**, the scalar a column of the class
+        stores through. `uuid` and `bytea` already lost (b) in layout-classes.md §13.7 (their values
+        are the entry's host values; the API's `ValUUID`/`ValBytea` are names, never stored kinds).
+
+        `uuid`:
+        - (a) type name lookups (a column, a cast target, a domain base, a function or column
+          definition list, a registration's declared types): read the entry, which a type name
+          resolves to by the built-in type directory; a type modifier on it is `0A000` as before.
+        - (a) the `uuid` family's parameter type (an unknown argument in a family slot): the entry.
+        - (a) the resolver's context hint for a literal or `$N` beside a `uuid` (a sibling, a
+          `RETURNING` type, a family slot): the host path's literal adoption, which reads the
+          entry's input, with the same `22P02` and position.
+        - (a) a fixed result (`gen_random_uuid`, `uuidv4`, `uuidv7`): the declared signature's type.
+        - (a) `JSON_VALUE … RETURNING uuid` and a `JSON_TABLE` `uuid` column: the declared type
+          carries the entry, and the item is read by its input.
+        - other: the `bytea → uuid` cast, which checked the width under the member: a cast to the
+          entry checks the `bytes(n)` width the entry records (`22P02`, the same text).
+        - other: the B-tree class `uuid_ops`, named by the type over its column's class.
+        - (c) the `bytes(n)` carrier (column, leaf slot, key encoding, the class rule's key
+          probe): `carrierBytes`, a carrier constant of the class that names no type, its width
+          from the use.
+
+        `bytea`:
+        - (a) type name lookups and the `bytea` family's parameter type: the entry, as for `uuid`.
+        - (a) the hints a `bytea` context passes: `||` over a `bytea` operand, a cast target's
+          parameter, an array element's literal, `bytea_concat`'s result: the entry, through the
+          host path's adoption.
+        - (a) the casts to `bytea` (from `text`, `uuid`, an array element): a cast to the entry.
+        - (c) the `varbytes` carrier: column, leaf and key codecs, the catalog tree's own column,
+          the span filter, the hash-join key test and the store's literal adaptation: a
+          `carrierVarbytes` constant of the class, as for `bytes(n)`.
+
+        *Built (Go) for `uuid`* (2026-12-11, no format change). `scalarUuid` is gone; the type is
+        its entry everywhere (`builtinTypeNamed` resolves a built-in name to a scalar or a
+        scalarless entry), and every corpus record, cost, EXPLAIN text, parameter type and file
+        byte is unchanged. The lanes are `BenchmarkCarrier*` (insert, scan, filtered scan and index
+        probe over a `uuid` and a `bytea` column, `carrier_lanes_bench_test.go`).
      6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
         whether a type's family binding and inline value form can become registration fields a
         host type may set, or stay the built-ins' with a stated reason.

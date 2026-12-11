@@ -3016,10 +3016,10 @@ func scalarForParamHint(rt resolvedType) *scalarType {
 		return &t
 	case rtHost:
 		// A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
-		if !rt.host.preloaded() {
+		t, ok := rt.host.familyScalar()
+		if !ok {
 			return nil
 		}
-		t := rt.host.scalar
 		return &t
 	case rtTimestamp:
 		t := scalarTimestamp

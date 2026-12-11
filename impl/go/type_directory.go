@@ -760,7 +760,7 @@ func (ld *typeDirLoad) readSig(buf []byte, pos *int) (hostSigType, error) {
 		return hostSigType{}, newError(DataCorrupted, "a type modifier in a function signature")
 	}
 	if s.preloaded {
-		return scalarSig(s.entry.scalar), nil
+		return hostSig(s.entry), nil
 	}
 	return hostSig(&hostTypeEntry{
 		name: s.name, componentID: s.componentID, version: s.version, classCode: s.classCode, width: s.width,

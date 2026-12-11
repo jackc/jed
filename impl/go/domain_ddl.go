@@ -30,8 +30,8 @@ func (db *engine) resolvePlainType(name string, tm *typeMod, pos srcPos) (dataTy
 	}
 	if base, ok := strings.CutSuffix(name, "[]"); ok {
 		var elem dataType
-		if s, ok := scalarTypeFromName(base); ok {
-			elem = scalarT(s)
+		if t, ok := builtinTypeNamed(base); ok {
+			elem = t
 		} else {
 			ut, ok := db.readSnap().userType(base)
 			if !ok {
@@ -52,12 +52,8 @@ func (db *engine) resolvePlainType(name string, tm *typeMod, pos srcPos) (dataTy
 		}
 		return rangeT(scalarT(elementScalar(r))), typmod{}, nil
 	}
-	if _, ok := scalarTypeFromName(name); ok {
-		s, t, err := resolveTypeAndTypmod(name, tm)
-		if err != nil {
-			return dataType{}, typmod{}, err
-		}
-		return scalarT(s), t, nil
+	if _, ok := builtinTypeNamed(name); ok {
+		return resolveBuiltinDecl(name, tm)
 	}
 	ut, ok := db.readSnap().userType(name)
 	if !ok {

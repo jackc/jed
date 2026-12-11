@@ -908,8 +908,7 @@ func adoptGeneric(s *scope, fc *funcCallExpr, fn *hostFuncEntry, b genericBindin
 				// parameter type (functions.md §9.1).
 				switch {
 				case sl.kind == slotFamily:
-					st, _ := familyParamType(sl.family)
-					target = resolvedTypeOf(st)
+					target, _ = familyParamType(sl.family)
 				case sl.ctype != nil:
 					target = *sl.ctype
 				default:
@@ -1092,10 +1091,7 @@ func scalarOfResolved(t resolvedType) (scalarType, bool) {
 	case rtJsonPath:
 		return scalarJsonPath, true
 	case rtHost:
-		if t.host.preloaded() {
-			return t.host.scalar, true
-		}
-		return 0, false
+		return t.host.familyScalar()
 	}
 	return resolvedToScalar(t)
 }
@@ -1111,8 +1107,8 @@ func slotPairs(slots []hostSlot) []catPair {
 		case sl.polymorphic():
 			out[i] = catPair{cat: 'P'}
 		case sl.kind == slotFamily:
-			st, _ := familyParamType(sl.family)
-			out[i].cat, out[i].pref = scalarCategory(st)
+			ft, _ := familyParamType(sl.family)
+			out[i].cat, out[i].pref = typeCategory(ft)
 		case sl.ctype != nil:
 			out[i].cat, out[i].pref = typeCategory(*sl.ctype)
 		default:

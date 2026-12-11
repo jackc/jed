@@ -988,7 +988,9 @@ func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNod
 	if ity.isBytea() && h == uuidHostType {
 		// bytea → uuid, jed's intrinsic cast bound to the preloaded type (host-types.md §2.2,
 		// types.md §14): the 16 raw bytes, 22P02 on another length.
-		return &rExpr{kind: reCast, operand: rinner, result: scalarUuid}, target, true, nil
+		// The target is uuid's entry (it has no scalar member): the node carries it as castElem.
+		to := hostColType(h)
+		return &rExpr{kind: reCast, operand: rinner, result: scalarNone, castElem: &to}, target, true, nil
 	}
 	if ity.kind == rtEnum {
 		return nil, resolvedType{}, true, enumCastError(ity, h.name)

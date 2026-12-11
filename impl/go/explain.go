@@ -1542,6 +1542,10 @@ func renderRExpr(e *rExpr) string {
 		}
 		return b.String()
 	case reCast:
+		if e.castElem != nil && e.castElem.Host != nil {
+			// A cast into a preloaded type with no scalar member (bytea → uuid) names its entry.
+			return "cast(" + renderRExpr(e.operand) + " as " + e.castElem.Name + ")"
+		}
 		return "cast(" + renderRExpr(e.operand) + " as " + e.result.CanonicalName() + ")"
 	case reArrayCast:
 		return "array_cast(" + renderRExpr(e.operand) + ")"
@@ -2057,7 +2061,7 @@ func renderExplainJSONSQL(e *rExpr) string {
 		b.WriteString(" on error")
 	case jsValue:
 		b.WriteString(" returning ")
-		b.WriteString(e.result.CanonicalName())
+		b.WriteString(jsonSqlReturning(e).CanonicalName())
 		b.WriteByte(' ')
 		b.WriteString(explainJSONBehavior(e.jsOnEmpty, e, e.jsOnEmptyDefault))
 		b.WriteString(" on empty ")
@@ -2065,7 +2069,7 @@ func renderExplainJSONSQL(e *rExpr) string {
 		b.WriteString(" on error")
 	case jsQuery:
 		b.WriteString(" returning ")
-		b.WriteString(e.result.CanonicalName())
+		b.WriteString(jsonSqlReturning(e).CanonicalName())
 		b.WriteByte(' ')
 		b.WriteString(explainJSONWrapper(e.jsWrapper))
 		if e.jsKeepQuotes {

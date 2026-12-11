@@ -1333,7 +1333,7 @@ func encodeKeyValue(ty scalarType, value Value, coll *compiledCollation) ([]byte
 			}
 			return encodeInt(value.hostType().carrier(), value.num), nil
 		}
-		if ty == scalarUuid || (ty != scalarBytea && value.hostType().class() == layoutBytes) {
+		if ty == carrierBytes || (ty != scalarBytea && value.hostType().class() == layoutBytes) {
 			return []byte(value.str()), nil
 		}
 		// A custom-key type keys by its key, under the same framing (host-types.md §2.3); without

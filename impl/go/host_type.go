@@ -425,7 +425,7 @@ type hostTypeEntry struct {
 	// casts name ("" for a host-registered type, which the catalog never names).
 	isPreloaded bool
 	family      string
-	// scalar is a preloaded type's family scalar (scalarUuid for uuid); scalarNone otherwise.
+	// scalar is a preloaded type's family scalar (scalarBytea for bytea); scalarNone otherwise, uuid's included (builtin-registration.md §3.6 item 5).
 	scalar scalarType
 	// inline marks a preloaded type whose values keep their built-in inline form (every preloaded
 	// type but uuid and bytea, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4, 7f item 3,
@@ -491,6 +491,13 @@ func (e *hostTypeEntry) comparable() bool { return e.kind != hostKindNotComparab
 // a built-in name, persisted in the type directory with an empty component, never a host value at
 // the API.
 func (e *hostTypeEntry) preloaded() bool { return e.isPreloaded }
+
+// familyScalar is the scalar member a preloaded type's family binds (its own for an inline type,
+// bytea's for bytea); ok is false for a host-registered type and for a built-in with no scalar
+// member (uuid: builtin-registration.md §3.6 item 5), which is its entry alone.
+func (e *hostTypeEntry) familyScalar() (scalarType, bool) {
+	return e.scalar, e.isPreloaded && e.scalar != scalarNone
+}
 
 // The built-in scalar types are registrations (builtin-registration.md §3.6 items 1–2, D6): each is
 // a HostType built from its scalars.toml row (builtinTypes) that names its type codec
@@ -630,8 +637,14 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 	e.intervalInput, e.intervalOutput = c.intervalInput, c.intervalOutput
 	e.widthOfTypmod, e.packTypmod, e.unpackTypmod = c.widthOfTypmod, c.packTypmod, c.unpackTypmod
 	e.isPreloaded, e.family = true, row.family
-	e.scalar, _ = scalarTypeFromName(row.id)
-	e.inline = row.id != "uuid" && row.id != "bytea"
+	// A built-in type with a scalar member keeps its inline value form and its scalar; one with
+	// none (uuid) is its entry alone, its values host bodies (§3.6 item 5).
+	st, ok := scalarTypeFromName(row.id)
+	e.scalar = scalarNone
+	if ok {
+		e.scalar = st
+	}
+	e.inline = ok && row.id != "bytea"
 	e.dirFlags = preloadedFlags(*row)
 	return e
 }
@@ -658,15 +671,13 @@ func decimalWidthOfTypmod(tm typmod) uint8 {
 	return 0
 }
 
-// preloadedOfScalar is the preloaded type the catalog family of scalar st names (uuidHostType for
-// scalarUuid, byteaHostType for scalarBytea, and every other built-in scalar's inline entry for
-// its own), or nil.
+// preloadedOfScalar is the preloaded type the catalog family of scalar st names (byteaHostType for
+// scalarBytea, and every other built-in scalar's inline entry for its own), or nil. uuid has no
+// scalar (builtin-registration.md §3.6 item 5).
 func preloadedOfScalar(st scalarType) *hostTypeEntry {
 	switch st {
 	case scalarBool:
 		return boolHostType
-	case scalarUuid:
-		return uuidHostType
 	case scalarBytea:
 		return byteaHostType
 	case scalarInt16:
@@ -711,8 +722,6 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 // jsonpath share bytea's class but are never bodies (7g item 5, 7j item 6).
 func bodyPreloadedOfScalar(st scalarType) *hostTypeEntry {
 	switch st {
-	case scalarUuid:
-		return uuidHostType
 	case scalarBytea:
 		return byteaHostType
 	}
@@ -731,6 +740,57 @@ func preloadedNamed(name string) *hostTypeEntry {
 		return byteaHostType
 	}
 	return nil
+}
+
+// scalarlessBuiltinNamed is the built-in type named name that has no scalar member (uuid,
+// builtin-registration.md §3.6 item 5), or nil: such a type is its registered entry alone, and every
+// place a built-in type name resolves reads it as that entry.
+func scalarlessBuiltinNamed(name string) *hostTypeEntry {
+	if e := preloadedNamed(name); e != nil && e.scalar == scalarNone {
+		return e
+	}
+	return nil
+}
+
+// builtinTypeNamed is the built-in type that name (canonical or alias) names: a scalar member's
+// (scalarTypeFromName), or a scalarless built-in's entry (scalarlessBuiltinNamed). ok=false for any
+// other name.
+func builtinTypeNamed(name string) (dataType, bool) {
+	if st, ok := scalarTypeFromName(name); ok {
+		return scalarT(st), true
+	}
+	if e := scalarlessBuiltinNamed(name); e != nil {
+		return hostT(e), true
+	}
+	return dataType{}, false
+}
+
+// builtinSigNamed is builtinTypeNamed as a signature type.
+func builtinSigNamed(name string) (hostSigType, bool) {
+	if st, ok := scalarTypeFromName(name); ok {
+		return scalarSig(st), true
+	}
+	if e := scalarlessBuiltinNamed(name); e != nil {
+		return hostSig(e), true
+	}
+	return hostSigType{}, false
+}
+
+// resolveBuiltinDecl is resolveTypeAndTypmod over builtinTypeNamed: the declared type and typmod of
+// a built-in type name. A scalarless built-in takes no type modifier (0A000, as a scalar taking
+// none).
+func resolveBuiltinDecl(name string, tm *typeMod) (dataType, typmod, error) {
+	if e := scalarlessBuiltinNamed(name); e != nil {
+		if tm != nil {
+			return dataType{}, typmod{}, newError(FeatureNotSupported, "a type modifier is not supported for type "+e.name)
+		}
+		return hostT(e), typmod{}, nil
+	}
+	st, t, err := resolveTypeAndTypmod(name, tm)
+	if err != nil {
+		return dataType{}, typmod{}, err
+	}
+	return scalarT(st), t, nil
 }
 
 // hostTypeNamed is the type entry SQL finds by name on the host-type path: a body-held preloaded
@@ -908,7 +968,7 @@ type hostSigType struct {
 }
 
 // scalarSig is a built-in scalar's signature type; the scalar a body-held preloaded type's family
-// names (scalarUuid, scalarBytea) is that type. An inline preloaded type's signature (every other
+// names (scalarBytea) is that type. An inline preloaded type's signature (every other
 // built-in scalar's: an integer's, a temporal type's, boolean's, a float's, a string type's,
 // decimal's, interval's, a json type's) is its scalar, which names its preloaded entry (preloadedOfScalar): its values reach a host function inline.
 func scalarSig(s scalarType) hostSigType {
@@ -1094,7 +1154,7 @@ func hostUseColType(e *hostTypeEntry, code, width uint8) colType {
 }
 
 // hostClass is the class a host column's use stores in (layout-classes.md §13.7 7i): the class its
-// carrier scalar names, bytes(hostWidth) for scalarUuid. Meaningful only when ct.Host is set.
+// carrier scalar names, bytes(hostWidth) for carrierBytes. Meaningful only when ct.Host is set.
 func (ct *colType) hostClass() layoutClass { return carrierClass(ct.Scalar) }
 
 // carrierClass is the host class whose carrier is s (hostClassCarrier's inverse): varbytes for
@@ -1109,7 +1169,7 @@ func carrierClass(s scalarType) layoutClass {
 		return layoutInt64
 	case scalarBool:
 		return layoutBool
-	case scalarUuid:
+	case carrierBytes:
 		return layoutBytes
 	}
 	return layoutVarbytes
@@ -1556,7 +1616,7 @@ func (ct *colType) checkHostUse(v Value) error {
 		if !ct.Scalar.InRange(v.num) {
 			return newError(NumericValueOutOfRange, "value out of range for type "+ct.Host.name)
 		}
-	case ct.Scalar == scalarUuid:
+	case ct.Scalar == carrierBytes:
 		if m := len(v.str()); m != int(ct.hostWidth) {
 			return newError(DataException, fmt.Sprintf("a value of host type %s must be %d bytes, not %d", ct.Host.name, ct.hostWidth, m))
 		}
@@ -1741,7 +1801,7 @@ func hostClassCarrier(c layoutClass) scalarType {
 	case layoutBool:
 		return scalarBool
 	case layoutBytes:
-		return scalarUuid
+		return carrierBytes
 	}
 	return scalarBytea
 }
@@ -1842,7 +1902,7 @@ func isHostTypeName(name string) bool {
 
 // builtinTypeName reports whether name is a built-in type name or alias.
 func builtinTypeName(name string) bool {
-	if _, ok := scalarTypeFromName(name); ok {
+	if _, ok := builtinTypeNamed(name); ok {
 		return true
 	}
 	switch name {
@@ -2030,8 +2090,8 @@ func (b *EnvironmentBuilder) hostType(name string) *hostTypeEntry {
 // sigType resolves a declared type name of a host function, cast or operator: a built-in scalar
 // name or a registered host type (42704 otherwise).
 func (b *EnvironmentBuilder) sigType(name string) (hostSigType, error) {
-	if st, ok := scalarTypeFromName(name); ok {
-		return scalarSig(st), nil
+	if sig, ok := builtinSigNamed(name); ok {
+		return sig, nil
 	}
 	if e := b.hostType(strings.ToLower(name)); e != nil {
 		return hostSig(e), nil

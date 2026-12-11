@@ -497,8 +497,20 @@ func settleReservedCall(s *scope, fc *funcCallExpr, form *hostCallForm, fns *res
 			tys[i] = ct
 			continue
 		}
-		st, ok := familyParamType(slotFamilyName(e, i))
+		ft, ok := familyParamType(slotFamilyName(e, i))
 		if !ok {
+			continue
+		}
+		st, ok := scalarOfResolved(ft)
+		if !ok {
+			// A family bound to a built-in type with no scalar member (uuid): the argument adopts
+			// the entry, as an unknown argument adopts a host type (builtin-registration.md §3.6
+			// item 5).
+			t, err := adoptUnknownTo(s, *fc.Args[i], literal, ft, &rargs[i], ag, params)
+			if err != nil {
+				return kernelCall{}, resolvedType{}, err
+			}
+			tys[i] = t
 			continue
 		}
 		if fc.Args[i].Kind == exprParam || literal {
@@ -533,8 +545,12 @@ func settleReservedCall(s *scope, fc *funcCallExpr, form *hostCallForm, fns *res
 	case e.generic() && e.rule.kind == resultFixed && e.rule.fixed.ctype != nil:
 		rt = *e.rule.fixed.ctype
 	default:
-		result = reservedResult(e, tys)
-		rt = resolvedTypeOf(result)
+		rt = reservedResult(e, tys)
+		// A scalarless built-in result (uuid, builtin-registration.md §3.6 item 5) has no scalar:
+		// the node's type is its entry, rt.
+		if st, ok := scalarOfResolved(rt); ok {
+			result = st
+		}
 	}
 	if !form.identity() {
 		rargs, tys = layoutReservedArgs(&fns.entries[form.id], form, rargs, tys)
@@ -577,20 +593,21 @@ func matchScalarCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolvedT
 }
 
 // reservedResult is the result type reserved function e decides over argument types tys: its fixed
-// type, or its rule's (promoted, same_as_input) over the arguments.
-func reservedResult(e *hostFuncEntry, tys []resolvedType) scalarType {
+// type (a scalar member's, or a scalarless built-in's entry), or its rule's (promoted,
+// same_as_input) over the arguments.
+func reservedResult(e *hostFuncEntry, tys []resolvedType) resolvedType {
 	if !e.generic() {
-		return e.result.scalar
+		return e.result.resolved()
 	}
 	switch e.rule.kind {
 	case resultPromoted:
 		for i, sl := range e.slots {
 			if sl.kind == slotFamily {
-				return resolvedScalarType(tys[i])
+				return resolvedTypeOf(resolvedScalarType(tys[i]))
 			}
 		}
 	case resultSameAs:
-		return resolvedScalarType(tys[e.rule.arg])
+		return resolvedTypeOf(resolvedScalarType(tys[e.rule.arg]))
 	}
-	return e.rule.fixed.sig.scalar
+	return e.rule.fixed.sig.resolved()
 }

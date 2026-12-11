@@ -1739,6 +1739,12 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 				return Value{}, err
 			}
 			out = TextValue(s)
+		} else if e.castElem != nil && e.castElem.Host != nil {
+			// A cast into a preloaded type with no scalar (bytea → uuid): its target is the entry.
+			out, err = castByteaToBytes(v, e.castElem.Host)
+			if err != nil {
+				return Value{}, err
+			}
 		} else {
 			out, err = evalCast(v, e.result, e.typmod, e.temporal)
 			if err != nil {
@@ -4769,7 +4775,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			// A SQL/JSON (data-exception) error from path navigation is caught by ON ERROR; anything
 			// else (a cost abort, a missing variable, etc.) propagates.
 			if isSQLJSONError(err) {
-				return applyJSONBehavior(e.jsOnError, jsonClauseError, defaults, err, e.result, env, m)
+				return applyJSONBehavior(e.jsOnError, jsonClauseError, defaults, err, jsonSqlReturning(e), env, m)
 			}
 			return Value{}, err
 		}
@@ -4782,7 +4788,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		for _, a := range e.sargs[:2+len(e.jsPassingNames)] {
 			constant = constant && rexprIsConstant(a)
 		}
-		return evalJSONSqlResult(e.jsKind, seq, e.result, e.jsWrapper, e.jsOnEmpty, e.jsOnError, defaults, constant, env, m)
+		return evalJSONSqlResult(e.jsKind, seq, jsonSqlReturning(e), e.jsWrapper, e.jsOnEmpty, e.jsOnError, defaults, constant, env, m)
 	case reSubquery:
 		// A correlated subquery (spec/design/grammar.md §26): re-executed once per outer row.
 		// Push the current row onto the outer-row stack, run the inner plan, fold its accrued
@@ -5195,6 +5201,17 @@ func scalarToText(v Value, env *evalEnv, m *costMeter) (string, error) {
 // evalCast evaluates a (non-NULL) CAST to target. int→int range-checks (22003); int→decimal
 // widens then coerces to the typmod; decimal→int rounds half-away to scale 0 then range-checks
 // (22003); decimal→decimal re-scales to the typmod (spec/design/decimal.md §6).
+// castByteaToBytes is the intrinsic bytea → uuid cast (a jed cast PG lacks; casts.toml, types.md
+// §14), whose target h is the preloaded uuid, a bytes(n) type: exactly n raw bytes; any other length
+// traps 22P02 (the wrong-width body — no PG code to match).
+func castByteaToBytes(v Value, h *hostTypeEntry) (Value, error) {
+	if len(v.str()) != int(h.width) {
+		return Value{}, newError(InvalidTextRepresentation,
+			fmt.Sprintf("invalid length for type %s: %d bytes (expected %d)", h.name, len(v.str()), h.width))
+	}
+	return hostValueOf(h, v.str()), nil
+}
+
 func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *temporalTypmod) (Value, error) {
 	// The JSON cast matrix (spec/design/json.md §6.1): text → json validates + stores verbatim
 	// (22P02 on malformed); text → jsonb parses + canonicalizes.
@@ -5312,16 +5329,8 @@ func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *tempo
 		}
 		panic("BUG: resolver rejects this uuid cast target")
 	}
-	// bytea → uuid (the intrinsic cast — a jed cast PG lacks; target is the uuid family's scalar):
-	// exactly 16 raw bytes; any other length traps 22P02 (the wrong-width body — no PG code to match).
+	// bytea → uuid is castByteaToBytes (its target is uuid's entry, which has no scalar).
 	if v.isBytea() {
-		if target == scalarUuid {
-			if len(v.str()) != 16 {
-				return Value{}, newError(InvalidTextRepresentation,
-					fmt.Sprintf("invalid length for type uuid: %d bytes (expected 16)", len(v.str())))
-			}
-			return UUIDValue([]byte(v.str())), nil
-		}
 		panic("BUG: resolver rejects this bytea cast target")
 	}
 	// json → jsonb re-parses + canonicalizes; json → json is the identity (json → text is
@@ -5825,7 +5834,14 @@ func (e *rExpr) evalArrayCastValue(v Value, env *evalEnv, m *costMeter) (Value, 
 			newElems[i] = TextValue(s)
 			continue
 		}
-		ce, err := evalCast(el, scalar, nil, nil)
+		var ce Value
+		var err error
+		if h := e.castElem.Host; h != nil && h.scalar == scalarNone {
+			// A scalarless built-in element target (bytea[] → uuid[]): its entry is the target.
+			ce, err = castByteaToBytes(el, h)
+		} else {
+			ce, err = evalCast(el, scalar, nil, nil)
+		}
 		if err != nil {
 			return Value{}, err
 		}

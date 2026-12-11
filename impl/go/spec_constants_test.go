@@ -37,13 +37,22 @@ func TestBtreeOpclassesMatchSpec(t *testing.T) {
 	t.Parallel()
 	for _, row := range readTomlTables(t, specPath(t, "types/scalars.toml"), "type") {
 		id := row.str("id")
-		st, ok := scalarTypeFromName(id)
-		if !ok {
-			t.Fatalf("unknown type id %s", id)
-		}
 		want := ""
 		if row.has("btree_opclass") {
 			want = row.str("btree_opclass")
+		}
+		st, ok := scalarTypeFromName(id)
+		if !ok {
+			// A built-in with no scalar member (builtin-registration.md §3.6 item 5): its column's
+			// class, which an inference decoration names.
+			e := scalarlessBuiltinNamed(id)
+			if e == nil {
+				t.Fatalf("unknown type id %s", id)
+			}
+			if got := columnBtreeOpclass(hostT(e)); got != want || canonicalBtreeOpclass(want) != want {
+				t.Errorf("%s btree_opclass: got %q (canonical %q), want %q", id, got, canonicalBtreeOpclass(want), want)
+			}
+			continue
 		}
 		if got := st.BtreeOpclass(); got != want {
 			t.Errorf("%s btree_opclass: got %q, want %q", id, got, want)
@@ -185,14 +194,16 @@ func TestScalarTypesMatchSpec(t *testing.T) {
 	if !uuid.boolVal("storable") {
 		t.Errorf("uuid must be storable")
 	}
-	if got, ok := scalarTypeFromName("uuid"); !ok || got != scalarUuid {
-		t.Errorf("\"uuid\" should resolve to Uuid")
+	// uuid has no scalar member (builtin-registration.md §3.6 item 5): the name resolves to its entry,
+	// which stores in bytes(16) through the class carrier.
+	if _, ok := scalarTypeFromName("uuid"); ok {
+		t.Errorf("\"uuid\" should name no scalar member")
 	}
-	if scalarUuid.CanonicalName() != "uuid" {
-		t.Errorf("uuid canonical name mismatch")
+	if bt, ok := builtinTypeNamed("uuid"); !ok || bt.hostEntry() != uuidHostType || bt.CanonicalName() != "uuid" {
+		t.Errorf("\"uuid\" should resolve to the preloaded uuid entry")
 	}
-	if scalarUuid.WidthBytes() != 16 {
-		t.Errorf("uuid should be fixed 16 bytes, got %d", scalarUuid.WidthBytes())
+	if ct := hostColType(uuidHostType); ct.Scalar != carrierBytes || ct.hostWidth != 16 || ct.Scalar.WidthBytes() != 16 {
+		t.Errorf("uuid should store as bytes(16), got %v/%d", ct.Scalar, ct.hostWidth)
 	}
 }
 
@@ -674,7 +685,7 @@ func TestRegistryCoversCatalog(t *testing.T) {
 			}
 		}
 		// The result code is "promoted" or a literal scalar-type id.
-		if _, ok := scalarTypeFromName(o.Result); o.Result != "promoted" && !ok {
+		if _, ok := builtinTypeNamed(o.Result); o.Result != "promoted" && !ok {
 			t.Fatalf("function %s has unhandled result code %s", o.Name, o.Result)
 		}
 	}
@@ -716,7 +727,7 @@ func TestIsFixedWidthPartitionsWidthBytes(t *testing.T) {
 			t.Errorf("%v should be variable-width", st)
 		}
 	}
-	for _, st := range []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarBool, scalarUuid, scalarTimestamp, scalarTimestamptz, scalarFloat32, scalarFloat64, scalarDate, scalarInterval} {
+	for _, st := range []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarBool, carrierBytes, scalarTimestamp, scalarTimestamptz, scalarFloat32, scalarFloat64, scalarDate, scalarInterval} {
 		if !st.IsFixedWidth() {
 			t.Errorf("%v should be fixed-width", st)
 		}
@@ -734,7 +745,20 @@ func TestLayoutClassesMatchSpec(t *testing.T) {
 		id := row.str("id")
 		st, ok := scalarTypeFromName(id)
 		if !ok {
-			t.Fatalf("unknown type id %s", id)
+			// A built-in with no scalar member (builtin-registration.md §3.6 item 5): its entry
+			// records its class.
+			e := scalarlessBuiltinNamed(id)
+			if e == nil {
+				t.Fatalf("unknown type id %s", id)
+			}
+			class := layoutClasses[e.class()].name
+			if e.class() == layoutBytes {
+				class = fmt.Sprintf("%s(%d)", class, e.width)
+			}
+			if got, want := class, row.str("class"); got != want {
+				t.Errorf("%s class: got %s, want %s", id, got, want)
+			}
+			continue
 		}
 		seen[st] = true
 		lr, ok := st.layout()

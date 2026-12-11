@@ -3953,6 +3953,15 @@ func (k keyMatch) matches(x *rExpr) bool {
 	return rexprEqShifted(x, k.expr, k.offset)
 }
 
+// castElemHost is a reCast's target entry when it names one (a cast into a preloaded type with no
+// scalar member, bytea → uuid), else nil.
+func castElemHost(e *rExpr) *hostTypeEntry {
+	if e.castElem == nil {
+		return nil
+	}
+	return e.castElem.Host
+}
+
 // rexprEqShifted is a SOUND-if-incomplete structural equality for index-expression matching
 // (spec/design/indexes.md §5): does the WHERE conjunct operand a (GLOBAL column indices) equal the
 // resolved index key expression b (table-local Column(i), matched as Column(i + offset))? Covers
@@ -4047,7 +4056,7 @@ func rexprEqShifted(a, b *rExpr, offset int) bool {
 	case reCast:
 		// A scalar cast, no typmod / varchar(n) (those would change the value's byte form).
 		return a.typmod == nil && b.typmod == nil && a.varchar == nil && b.varchar == nil && a.temporal == nil && b.temporal == nil &&
-			a.result == b.result && rexprEqShifted(a.operand, b.operand, offset)
+			a.result == b.result && castElemHost(a) == castElemHost(b) && rexprEqShifted(a.operand, b.operand, offset)
 	case reNeg:
 		return rexprEqShifted(a.operand, b.operand, offset)
 	case reNot:

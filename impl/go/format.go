@@ -694,7 +694,7 @@ func encodeScalar(ty scalarType, v Value) []byte {
 	if v.kind == ValHost {
 		// A host value is encoded as the value of its class (host-types.md §8); ty is the column's
 		// carrier scalar. bytes(n): a fixed n-byte body, NO length prefix (format.md; uuid's).
-		if ty == scalarUuid {
+		if ty == carrierBytes {
 			out := make([]byte, 0, 1+len(v.str()))
 			out = append(out, 0x00) // present
 			return append(out, v.str()...)
@@ -7228,7 +7228,12 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap, ld *typeDirLoad) (*cat
 				dv, err = readHostDefault(ty.Host, buf, pos)
 			} else {
 				var sink []uint32
-				dv, err = readValue(scalarColType(ty.ScalarTy()), buf, pos, nil, &sink)
+				ct := scalarColType(ty.ScalarTy())
+				if ty.hostPath() {
+					// A preloaded type's default is in its entry's codec (uuid's 16 raw bytes).
+					ct = hostColType(ty.Host.entry)
+				}
+				dv, err = readValue(ct, buf, pos, nil, &sink)
 			}
 			if err != nil {
 				return nil, err
@@ -8445,15 +8450,10 @@ func readInlineScalar(ty scalarType, buf []byte, pos *int, mode decodeMode) (Val
 			return NullValue(), nil // skip: tree walked, not built
 		}
 		return JSONBValue(node), nil
-	case ty == scalarUuid:
-		// The uuid family's scalar: a uuid value (the preloaded type, host-types.md §2.2), fixed 16
-		// raw bytes, no length prefix. Must branch before the integer path — DecodeInt would
-		// sign-flip and WidthBytes is 16 there too.
-		ub, err := take(buf, pos, 16)
-		if err != nil {
-			return Value{}, err
-		}
-		return UUIDValue(ub), nil
+	case ty == carrierBytes:
+		// A bytes(n) use decodes through readHostUse (its entry and width are the colType's). Must
+		// branch before the integer path — DecodeInt would sign-flip.
+		panic("BUG: a bytes(n) use decodes through readHostUse")
 	case ty.IsTimestamp() || ty.IsTimestamptz():
 		vb, err := take(buf, pos, ty.WidthBytes())
 		if err != nil {

@@ -238,7 +238,7 @@ func storeHostTypmod(v Value, e *hostTypeEntry, tm *int32, iz *inputZone) (Value
 // the class cannot hold matches nothing or moves its bound (probe). nil for every other key column,
 // whose probes key by the value's own class as before.
 type hostKeyUse struct {
-	// carrier is the use's class carrier: an integer, scalarUuid for bytes(width), or scalarBytea
+	// carrier is the use's class carrier: an integer, carrierBytes for bytes(width), or scalarBytea
 	// for varbytes.
 	carrier scalarType
 	width   int
@@ -286,7 +286,7 @@ func (h *hostKeyUse) probe(v Value, op binaryOp) (key []byte, inc, empty, drop b
 		default:
 			return nil, inc, !above, above
 		}
-	case h.carrier == scalarUuid:
+	case h.carrier == carrierBytes:
 		b := v.str()
 		switch m := len(b); {
 		case m == h.width:
@@ -311,7 +311,7 @@ func (h *hostKeyUse) fits(v Value) bool {
 	switch {
 	case h.carrier.IsInteger():
 		return h.carrier.InRange(v.num)
-	case h.carrier == scalarUuid:
+	case h.carrier == carrierBytes:
 		return len(v.str()) == h.width
 	}
 	return true
