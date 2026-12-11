@@ -24,8 +24,11 @@ export default defineConfig({
   // Each live panel owns a database worker and autoruns independently. Pages with many examples
   // (the select page has 28, types 37) load and execute several workers concurrently, especially
   // expensive while the full gate is running. These bound how long a correct page may take;
-  // a wrong answer still fails, just later. No retries: a flake stays visible.
-  timeout: 60_000,
+  // a wrong answer still fails, just later. No retries: a flake stays visible. The test budget is
+  // page load plus every assertion: under the full gate the indexes page (17 panels) once took ~60s
+  // to load and show its first result, so the next assertion was cut off before its first poll
+  // (Dec 2026); 120s leaves room for that while each assertion still has its own 20s bound.
+  timeout: 120_000,
   expect: { timeout: 20_000 },
   use: { baseURL: `http://localhost:${PORT}${BASE}/` },
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
