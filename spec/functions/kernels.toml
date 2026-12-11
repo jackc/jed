@@ -2835,7 +2835,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "and", families = ["boolean", "boolean"] }]
 
 # boolean_or: a OR b: three-valued disjunction (TRUE dominates a NULL).
@@ -2849,7 +2848,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "or", families = ["boolean", "boolean"] }]
 
 # boolean_not: NOT a: the negation.
@@ -2863,7 +2861,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "not", families = ["boolean"] }]
 
 # integer_eq: integer = integer: the comparison, by value, a mixed-width pair compared at the wider
@@ -2878,7 +2875,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "eq", families = ["integer", "integer"] }]
 
 # integer_ne: integer <> integer: the comparison, by value, a mixed-width pair compared at the wider
@@ -2893,7 +2889,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ne", families = ["integer", "integer"] }]
 
 # integer_lt: integer < integer: the comparison, by value, a mixed-width pair compared at the wider
@@ -2908,7 +2903,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "lt", families = ["integer", "integer"] }]
 
 # integer_gt: integer > integer: the comparison, by value, a mixed-width pair compared at the wider
@@ -2923,7 +2917,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "gt", families = ["integer", "integer"] }]
 
 # integer_le: integer <= integer: the comparison, by value, a mixed-width pair compared at the wider
@@ -2938,7 +2931,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "le", families = ["integer", "integer"] }]
 
 # integer_ge: integer >= integer: the comparison, by value, a mixed-width pair compared at the wider
@@ -2953,7 +2945,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ge", families = ["integer", "integer"] }]
 
 # integer_is_distinct_from: integer IS DISTINCT FROM integer: a NULL-safe comparison, NULL equal to
@@ -2968,7 +2959,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_distinct_from", families = ["integer", "integer"] }]
 
 # integer_is_not_distinct_from: integer IS NOT DISTINCT FROM integer: a NULL-safe comparison, NULL
@@ -2983,7 +2973,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_not_distinct_from", families = ["integer", "integer"] }]
 
 # text_eq: text = text: the comparison, under the call's collation (= and <> by bytes).
@@ -2997,7 +2986,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "eq", families = ["text", "text"] }]
 
 # text_ne: text <> text: the comparison, under the call's collation (= and <> by bytes).
@@ -3011,7 +2999,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ne", families = ["text", "text"] }]
 
 # text_lt: text < text: the comparison, under the call's collation (= and <> by bytes).
@@ -3025,7 +3012,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "lt", families = ["text", "text"] }]
 
 # text_gt: text > text: the comparison, under the call's collation (= and <> by bytes).
@@ -3039,7 +3025,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "gt", families = ["text", "text"] }]
 
 # text_le: text <= text: the comparison, under the call's collation (= and <> by bytes).
@@ -3053,7 +3038,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "le", families = ["text", "text"] }]
 
 # text_ge: text >= text: the comparison, under the call's collation (= and <> by bytes).
@@ -3067,7 +3051,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ge", families = ["text", "text"] }]
 
 # text_is_distinct_from: text IS DISTINCT FROM text: a NULL-safe comparison, NULL equal to NULL,
@@ -3082,7 +3065,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_distinct_from", families = ["text", "text"] }]
 
 # text_is_not_distinct_from: text IS NOT DISTINCT FROM text: a NULL-safe comparison, NULL equal to
@@ -3097,7 +3079,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_not_distinct_from", families = ["text", "text"] }]
 
 # boolean_eq: boolean = boolean: the comparison, false before true.
@@ -3111,7 +3092,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "eq", families = ["boolean", "boolean"] }]
 
 # boolean_ne: boolean <> boolean: the comparison, false before true.
@@ -3125,7 +3105,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ne", families = ["boolean", "boolean"] }]
 
 # boolean_lt: boolean < boolean: the comparison, false before true.
@@ -3139,7 +3118,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "lt", families = ["boolean", "boolean"] }]
 
 # boolean_gt: boolean > boolean: the comparison, false before true.
@@ -3153,7 +3131,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "gt", families = ["boolean", "boolean"] }]
 
 # boolean_le: boolean <= boolean: the comparison, false before true.
@@ -3167,7 +3144,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "le", families = ["boolean", "boolean"] }]
 
 # boolean_ge: boolean >= boolean: the comparison, false before true.
@@ -3181,7 +3157,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ge", families = ["boolean", "boolean"] }]
 
 # boolean_is_distinct_from: boolean IS DISTINCT FROM boolean: a NULL-safe comparison, NULL equal to
@@ -3196,7 +3171,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_distinct_from", families = ["boolean", "boolean"] }]
 
 # boolean_is_not_distinct_from: boolean IS NOT DISTINCT FROM boolean: a NULL-safe comparison, NULL
@@ -3211,7 +3185,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_not_distinct_from", families = ["boolean", "boolean"] }]
 
 # decimal_eq: decimal = decimal: the comparison, by value.
@@ -3225,7 +3198,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "eq", families = ["decimal", "decimal"] }]
 
 # decimal_ne: decimal <> decimal: the comparison, by value.
@@ -3239,7 +3211,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ne", families = ["decimal", "decimal"] }]
 
 # decimal_lt: decimal < decimal: the comparison, by value.
@@ -3253,7 +3224,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "lt", families = ["decimal", "decimal"] }]
 
 # decimal_gt: decimal > decimal: the comparison, by value.
@@ -3267,7 +3237,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "gt", families = ["decimal", "decimal"] }]
 
 # decimal_le: decimal <= decimal: the comparison, by value.
@@ -3281,7 +3250,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "le", families = ["decimal", "decimal"] }]
 
 # decimal_ge: decimal >= decimal: the comparison, by value.
@@ -3295,7 +3263,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ge", families = ["decimal", "decimal"] }]
 
 # decimal_is_distinct_from: decimal IS DISTINCT FROM decimal: a NULL-safe comparison, NULL equal to
@@ -3310,7 +3277,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_distinct_from", families = ["decimal", "decimal"] }]
 
 # decimal_is_not_distinct_from: decimal IS NOT DISTINCT FROM decimal: a NULL-safe comparison, NULL
@@ -3325,7 +3291,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_not_distinct_from", families = ["decimal", "decimal"] }]
 
 # bytea_eq: bytea = bytea: the comparison, by unsigned bytes.
@@ -3339,7 +3304,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "eq", families = ["bytea", "bytea"] }]
 
 # bytea_ne: bytea <> bytea: the comparison, by unsigned bytes.
@@ -3353,7 +3317,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ne", families = ["bytea", "bytea"] }]
 
 # bytea_lt: bytea < bytea: the comparison, by unsigned bytes.
@@ -3367,7 +3330,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "lt", families = ["bytea", "bytea"] }]
 
 # bytea_gt: bytea > bytea: the comparison, by unsigned bytes.
@@ -3381,7 +3343,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "gt", families = ["bytea", "bytea"] }]
 
 # bytea_le: bytea <= bytea: the comparison, by unsigned bytes.
@@ -3395,7 +3356,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "le", families = ["bytea", "bytea"] }]
 
 # bytea_ge: bytea >= bytea: the comparison, by unsigned bytes.
@@ -3409,7 +3369,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ge", families = ["bytea", "bytea"] }]
 
 # bytea_is_distinct_from: bytea IS DISTINCT FROM bytea: a NULL-safe comparison, NULL equal to NULL,
@@ -3424,7 +3383,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_distinct_from", families = ["bytea", "bytea"] }]
 
 # bytea_is_not_distinct_from: bytea IS NOT DISTINCT FROM bytea: a NULL-safe comparison, NULL equal
@@ -3439,7 +3397,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_not_distinct_from", families = ["bytea", "bytea"] }]
 
 # uuid_eq: uuid = uuid: the comparison, by unsigned bytes.
@@ -3453,7 +3410,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "eq", families = ["uuid", "uuid"] }]
 
 # uuid_ne: uuid <> uuid: the comparison, by unsigned bytes.
@@ -3467,7 +3423,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ne", families = ["uuid", "uuid"] }]
 
 # uuid_lt: uuid < uuid: the comparison, by unsigned bytes.
@@ -3481,7 +3436,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "lt", families = ["uuid", "uuid"] }]
 
 # uuid_gt: uuid > uuid: the comparison, by unsigned bytes.
@@ -3495,7 +3449,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "gt", families = ["uuid", "uuid"] }]
 
 # uuid_le: uuid <= uuid: the comparison, by unsigned bytes.
@@ -3509,7 +3462,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "le", families = ["uuid", "uuid"] }]
 
 # uuid_ge: uuid >= uuid: the comparison, by unsigned bytes.
@@ -3523,7 +3475,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ge", families = ["uuid", "uuid"] }]
 
 # uuid_is_distinct_from: uuid IS DISTINCT FROM uuid: a NULL-safe comparison, NULL equal to NULL, by
@@ -3538,7 +3489,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_distinct_from", families = ["uuid", "uuid"] }]
 
 # uuid_is_not_distinct_from: uuid IS NOT DISTINCT FROM uuid: a NULL-safe comparison, NULL equal to
@@ -3553,7 +3503,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_not_distinct_from", families = ["uuid", "uuid"] }]
 
 # timestamp_eq: timestamp = timestamp: the comparison, by instant.
@@ -3567,7 +3516,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "eq", families = ["timestamp", "timestamp"] }]
 
 # timestamp_ne: timestamp <> timestamp: the comparison, by instant.
@@ -3581,7 +3529,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ne", families = ["timestamp", "timestamp"] }]
 
 # timestamp_lt: timestamp < timestamp: the comparison, by instant.
@@ -3595,7 +3542,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "lt", families = ["timestamp", "timestamp"] }]
 
 # timestamp_gt: timestamp > timestamp: the comparison, by instant.
@@ -3609,7 +3555,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "gt", families = ["timestamp", "timestamp"] }]
 
 # timestamp_le: timestamp <= timestamp: the comparison, by instant.
@@ -3623,7 +3568,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "le", families = ["timestamp", "timestamp"] }]
 
 # timestamp_ge: timestamp >= timestamp: the comparison, by instant.
@@ -3637,7 +3581,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ge", families = ["timestamp", "timestamp"] }]
 
 # timestamp_is_distinct_from: timestamp IS DISTINCT FROM timestamp: a NULL-safe comparison, NULL
@@ -3652,7 +3595,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_distinct_from", families = ["timestamp", "timestamp"] }]
 
 # timestamp_is_not_distinct_from: timestamp IS NOT DISTINCT FROM timestamp: a NULL-safe comparison,
@@ -3667,7 +3609,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_not_distinct_from", families = ["timestamp", "timestamp"] }]
 
 # timestamptz_eq: timestamptz = timestamptz: the comparison, by instant.
@@ -3681,7 +3622,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "eq", families = ["timestamptz", "timestamptz"] }]
 
 # timestamptz_ne: timestamptz <> timestamptz: the comparison, by instant.
@@ -3695,7 +3635,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ne", families = ["timestamptz", "timestamptz"] }]
 
 # timestamptz_lt: timestamptz < timestamptz: the comparison, by instant.
@@ -3709,7 +3648,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "lt", families = ["timestamptz", "timestamptz"] }]
 
 # timestamptz_gt: timestamptz > timestamptz: the comparison, by instant.
@@ -3723,7 +3661,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "gt", families = ["timestamptz", "timestamptz"] }]
 
 # timestamptz_le: timestamptz <= timestamptz: the comparison, by instant.
@@ -3737,7 +3674,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "le", families = ["timestamptz", "timestamptz"] }]
 
 # timestamptz_ge: timestamptz >= timestamptz: the comparison, by instant.
@@ -3751,7 +3687,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ge", families = ["timestamptz", "timestamptz"] }]
 
 # timestamptz_is_distinct_from: timestamptz IS DISTINCT FROM timestamptz: a NULL-safe comparison,
@@ -3766,7 +3701,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_distinct_from", families = ["timestamptz", "timestamptz"] }]
 
 # timestamptz_is_not_distinct_from: timestamptz IS NOT DISTINCT FROM timestamptz: a NULL-safe
@@ -3781,7 +3715,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_not_distinct_from", families = ["timestamptz", "timestamptz"] }]
 
 # interval_eq: interval = interval: the comparison, by the canonical span.
@@ -3795,7 +3728,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "eq", families = ["interval", "interval"] }]
 
 # interval_ne: interval <> interval: the comparison, by the canonical span.
@@ -3809,7 +3741,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ne", families = ["interval", "interval"] }]
 
 # interval_lt: interval < interval: the comparison, by the canonical span.
@@ -3823,7 +3754,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "lt", families = ["interval", "interval"] }]
 
 # interval_gt: interval > interval: the comparison, by the canonical span.
@@ -3837,7 +3767,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "gt", families = ["interval", "interval"] }]
 
 # interval_le: interval <= interval: the comparison, by the canonical span.
@@ -3851,7 +3780,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "le", families = ["interval", "interval"] }]
 
 # interval_ge: interval >= interval: the comparison, by the canonical span.
@@ -3865,7 +3793,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ge", families = ["interval", "interval"] }]
 
 # interval_is_distinct_from: interval IS DISTINCT FROM interval: a NULL-safe comparison, NULL equal
@@ -3880,7 +3807,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_distinct_from", families = ["interval", "interval"] }]
 
 # interval_is_not_distinct_from: interval IS NOT DISTINCT FROM interval: a NULL-safe comparison,
@@ -3895,7 +3821,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_not_distinct_from", families = ["interval", "interval"] }]
 
 # float_eq: float = float: the comparison, by PostgreSQL's total order (NaN above every number), a
@@ -3910,7 +3835,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "eq", families = ["float", "float"] }]
 
 # float_ne: float <> float: the comparison, by PostgreSQL's total order (NaN above every number), a
@@ -3925,7 +3849,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ne", families = ["float", "float"] }]
 
 # float_lt: float < float: the comparison, by PostgreSQL's total order (NaN above every number), a
@@ -3940,7 +3863,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "lt", families = ["float", "float"] }]
 
 # float_gt: float > float: the comparison, by PostgreSQL's total order (NaN above every number), a
@@ -3955,7 +3877,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "gt", families = ["float", "float"] }]
 
 # float_le: float <= float: the comparison, by PostgreSQL's total order (NaN above every number), a
@@ -3970,7 +3891,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "le", families = ["float", "float"] }]
 
 # float_ge: float >= float: the comparison, by PostgreSQL's total order (NaN above every number), a
@@ -3985,7 +3905,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ge", families = ["float", "float"] }]
 
 # float_is_distinct_from: float IS DISTINCT FROM float: a NULL-safe comparison, NULL equal to NULL,
@@ -4000,7 +3919,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_distinct_from", families = ["float", "float"] }]
 
 # float_is_not_distinct_from: float IS NOT DISTINCT FROM float: a NULL-safe comparison, NULL equal
@@ -4015,7 +3933,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_not_distinct_from", families = ["float", "float"] }]
 
 # text_like: text LIKE pattern: the pattern match (_ one character, % any run); 22025 for a bad
@@ -4030,7 +3947,6 @@ traps = true
 preserves_equality = false
 errors = ["22025"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "like", families = ["text", "text"] }]
 
 # text_ilike: text ILIKE pattern: LIKE under case folding.
@@ -4044,7 +3960,6 @@ traps = true
 preserves_equality = false
 errors = ["22025"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "ilike", families = ["text", "text"] }]
 
 # text_regex_match: text ~ pattern: a POSIX regular expression match; 2201B for a bad pattern.
@@ -4086,7 +4001,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_null", families = ["any"] }]
 
 # any_is_not_null: a IS NOT NULL: whether the value is not NULL (a row: no field NULL).
@@ -4100,7 +4014,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "is_not_null", families = ["any"] }]
 
 # decimal_add: the sum (decimal.md §4); an integer operand promotes to decimal.
@@ -4114,7 +4027,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "add", families = ["decimal", "decimal"] }]
 
 # decimal_sub: the difference (decimal.md §4); an integer operand promotes to decimal.
@@ -4128,7 +4040,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "sub", families = ["decimal", "decimal"] }]
 
 # decimal_mul: the product (decimal.md §4); an integer operand promotes to decimal.
@@ -4142,7 +4053,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "mul", families = ["decimal", "decimal"] }]
 
 # decimal_div: the quotient; 22012 for a zero divisor (decimal.md §4); an integer operand promotes
@@ -4157,7 +4067,6 @@ traps = true
 preserves_equality = false
 errors = ["22003", "22012"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "div", families = ["decimal", "decimal"] }]
 
 # decimal_mod: the remainder; 22012 for a zero divisor (decimal.md §4); an integer operand promotes
@@ -4172,7 +4081,6 @@ traps = true
 preserves_equality = false
 errors = ["22012"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "mod", families = ["decimal", "decimal"] }]
 
 # decimal_neg: unary minus (decimal.md §4); an integer operand promotes to decimal.
@@ -4186,7 +4094,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "neg", families = ["decimal"] }]
 
 # float_add: the sum at the operands' width, a mixed-width pair at f64 (float.md §5); 22003 on
@@ -4201,7 +4108,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "add", families = ["float", "float"] }]
 
 # float_sub: the difference at the operands' width, a mixed-width pair at f64 (float.md §5); 22003
@@ -4216,7 +4122,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "sub", families = ["float", "float"] }]
 
 # float_mul: the product at the operands' width, a mixed-width pair at f64 (float.md §5); 22003 on
@@ -4231,7 +4136,6 @@ traps = true
 preserves_equality = false
 errors = ["22003"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "mul", families = ["float", "float"] }]
 
 # float_div: the quotient; 22012 for a zero divisor at the operands' width, a mixed-width pair at
@@ -4246,7 +4150,6 @@ traps = true
 preserves_equality = false
 errors = ["22003", "22012"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "div", families = ["float", "float"] }]
 
 # float_mod: the remainder; 22012 for a zero divisor at the operands' width, a mixed-width pair at
@@ -4261,7 +4164,6 @@ traps = true
 preserves_equality = false
 errors = ["22012"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "mod", families = ["float", "float"] }]
 
 # float_neg: unary minus, an IEEE sign flip at the operand's width.
@@ -4275,7 +4177,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "neg", families = ["float"] }]
 
 # interval_add: interval + interval: the field-wise sum (interval.md §5).
@@ -4289,7 +4190,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "add", families = ["interval", "interval"] }]
 
 # interval_sub: interval - interval: the field-wise difference.
@@ -4303,7 +4203,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "sub", families = ["interval", "interval"] }]
 
 # interval_neg: -interval: each field negated.
@@ -4317,7 +4216,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "neg", families = ["interval"] }]
 
 # timestamp_add_interval: timestamp + interval: the calendar shift (months, then days, then
@@ -4332,7 +4230,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "add", families = ["timestamp", "interval"] }]
 
 # interval_add_timestamp: interval + timestamp: timestamp + interval, commuted.
@@ -4346,7 +4243,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "add", families = ["interval", "timestamp"] }]
 
 # timestamp_sub_interval: timestamp - interval: the calendar shift by the negated interval.
@@ -4360,7 +4256,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "sub", families = ["timestamp", "interval"] }]
 
 # timestamptz_add_interval: timestamptz + interval: the calendar shift in the session zone.
@@ -4374,7 +4269,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "add", families = ["timestamptz", "interval"] }]
 
 # interval_add_timestamptz: interval + timestamptz: timestamptz + interval, commuted.
@@ -4388,7 +4282,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "add", families = ["interval", "timestamptz"] }]
 
 # timestamptz_sub_interval: timestamptz - interval: the calendar shift by the negated interval in
@@ -4403,7 +4296,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "sub", families = ["timestamptz", "interval"] }]
 
 # timestamp_sub: timestamp - timestamp: the difference as days and microseconds.
@@ -4417,7 +4309,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "sub", families = ["timestamp", "timestamp"] }]
 
 # timestamptz_sub: timestamptz - timestamptz: the difference as days and microseconds.
@@ -4431,7 +4322,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "sub", families = ["timestamptz", "timestamptz"] }]
 
 # interval_mul: interval * f64 — PostgreSQL's interval_mul step for step in IEEE double (each field
@@ -4448,7 +4338,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "mul", args = ["interval", "f64"] }]
 
 # mul_d_interval: f64 * interval: interval * f64, commuted (PostgreSQL's mul_d_interval).
@@ -4462,7 +4351,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "mul", args = ["f64", "interval"] }]
 
 # interval_div: interval / f64 — PostgreSQL's interval_div step for step in IEEE double; 22012 for
@@ -4477,7 +4365,6 @@ traps = true
 preserves_equality = false
 errors = ["22008", "22012"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "div", args = ["interval", "f64"] }]
 
 # date_add_integer: date + integer: the date that many days later (date.md §6).
@@ -4491,7 +4378,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "add", families = ["date", "integer"] }]
 
 # integer_add_date: integer + date: date + integer, commuted.
@@ -4505,7 +4391,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "add", families = ["integer", "date"] }]
 
 # date_sub_integer: date - integer: the date that many days earlier.
@@ -4519,7 +4404,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "sub", families = ["date", "integer"] }]
 
 # date_sub: date - date: the days between, as i32.
@@ -4533,7 +4417,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "sub", families = ["date", "date"] }]
 
 # date_add_interval: date + interval: the date at midnight as a timestamp, shifted by the interval.
@@ -4547,7 +4430,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "add", families = ["date", "interval"] }]
 
 # interval_add_date: interval + date: date + interval, commuted.
@@ -4561,7 +4443,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "add", families = ["interval", "date"] }]
 
 # date_sub_interval: date - interval: the date at midnight as a timestamp, shifted back by the
@@ -4576,7 +4457,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "sub", families = ["date", "interval"] }]
 
 # time_sub: time - time: the difference as an interval of microseconds (time.md §6).
@@ -4590,7 +4470,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "sub", families = ["time", "time"] }]
 
 # time_add_interval: time + interval: the time of day shifted by the interval's microseconds,
@@ -4605,7 +4484,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "add", families = ["time", "interval"] }]
 
 # interval_add_time: interval + time: time + interval, commuted.
@@ -4619,7 +4497,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "add", families = ["interval", "time"] }]
 
 # time_sub_interval: time - interval: the time of day shifted back, wrapping at midnight.
@@ -4633,7 +4510,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "sub", families = ["time", "interval"] }]
 
 # date_add_time: date + time: the timestamp of that date at that time.
@@ -4647,7 +4523,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "add", families = ["date", "time"] }]
 
 # time_add_date: time + date: date + time, commuted.
@@ -4661,7 +4536,6 @@ traps = true
 preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "add", families = ["time", "date"] }]
 
 # range_union: range + range: the union; 22000 when it would not be contiguous (range-functions.md
@@ -4676,7 +4550,6 @@ traps = true
 preserves_equality = false
 errors = ["22000"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "range_union", families = ["anyrange", "anyrange"] }]
 
 # range_difference: range - range: the difference; 22000 when it would not be contiguous.
@@ -4690,7 +4563,6 @@ traps = true
 preserves_equality = false
 errors = ["22000"]
 cost = "operator_eval"
-host = false
 builtin = [{ name = "range_difference", families = ["anyrange", "anyrange"] }]
 
 # range_intersect: range * range: the intersection.
@@ -4704,7 +4576,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "range_intersect", families = ["anyrange", "anyrange"] }]
 
 # bytea_concat: bytea || bytea: the bytes appended; a growth kernel (cost.md §8.1).
@@ -4781,7 +4652,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "contains", families = ["anyarray", "anyarray"] }]
 
 # array_contained_by: array <@ array: whether every element of the first is in the second.
@@ -4795,7 +4665,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "contained_by", families = ["anyarray", "anyarray"] }]
 
 # array_overlaps: array && array: whether the arrays share an element.
@@ -4809,7 +4678,6 @@ traps = true
 preserves_equality = false
 errors = []
 cost = "operator_eval"
-host = false
 builtin = [{ name = "overlaps", families = ["anyarray", "anyarray"] }]
 
 # range_contains: range @> range: whether the first contains the second (range-functions.md §3).

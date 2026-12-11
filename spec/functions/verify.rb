@@ -984,6 +984,12 @@ KERNEL_OPTIONAL = %w[result_byte_cost keeps_inputs builtin_cast host window fram
 # The aggregate-only fields: an ordered-set kernel's direct-argument count, and the hypothetical-set
 # and VARIADIC "any" flags (PostgreSQL's aggkind, aggnumdirectargs, provariadic).
 AGGREGATE_ONLY_FIELDS = %w[direct_args hypothetical variadic].freeze
+# The row kernels besides the sequence kernels that need resolve-time state, so stay unoffered.
+RESOLVE_STATE_KERNELS = %w[
+  text_substring_regex text_substring_similar text_regex_match text_regex_imatch
+  range_contains range_contains_elem range_contained_by range_elem_contained_by range_overlaps
+  range_strictly_left range_strictly_right range_not_extend_right range_not_extend_left range_adjacent
+].freeze
 # The aggregates with no [[aggregate]] row (builtin-registration.md §7 step 6c item 1 (c)), typed by
 # their own resolvers, and the kind of each: an ordered-set or hypothetical-set aggregate (the
 # hand_resolved_functions names HOOKLESS_AGGREGATES lists) or a plain one (the object aggregates).
@@ -1077,10 +1083,12 @@ def check_kernels(operators, windows, aggregates, scalars, error_codes)
       fail!("kernel #{id}: keeps_inputs must be a boolean")
     end
     fail!("kernel #{id}: host must be a boolean") if k.key?("host") && ![true, false].include?(k["host"])
-    # A sequence kernel (its call traces the sequence a view depends on, by the function's name) and
-    # a regular-expression substring kernel (its pattern is compiled at resolve) need resolve-time
-    # state no registration supplies (builtin-registration.md §7 step 6c item 3).
-    if (id.start_with?("sequence_") || %w[text_substring_regex text_substring_similar].include?(id)) && k["host"] != false
+    # A sequence kernel (its call traces the sequence a view depends on, by the function's name), a
+    # regular-expression substring or match kernel (its pattern is compiled at resolve) and a range
+    # containment, positional or adjacency kernel (its node carries the range's element type, which
+    # the operator's resolver supplies) need resolve-time state no registration supplies
+    # (builtin-registration.md §7 step 6c item 3).
+    if (id.start_with?("sequence_") || RESOLVE_STATE_KERNELS.include?(id)) && k["host"] != false
       fail!("kernel #{id}: needs resolve-time state, so it is not offered to a registration (host = false)")
     end
     if k.key?("result_byte_cost") && !units.include?(k["result_byte_cost"])

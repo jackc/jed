@@ -2566,46 +2566,21 @@ func collateNode(s *scope, collation string, inner *rExpr, ty resolvedType) (*rE
 	return inner, ty, nil
 }
 
-// negNode is unary minus over its resolved operand: numeric (integer / decimal / float, keeping the
-// width), interval (interval.md §5), or NULL (`-NULL = NULL`, as an i64); anything else has no
-// operator (42883).
-// The node is the neg row's kernel at the operand's type (builtin-registration.md §7 step 6c item
-// 1 (b)), from the process-wide reserved tier every registry shares.
+// negNode is unary minus over its resolved operand: the reserved prefix `-` operator taking the
+// operand's type (integer, decimal and float keeping the width, interval; interval.md §5), bound
+// through its kernel (builtin-registration.md §7 step 6c item 3), from the process-wide reserved tier
+// every registry shares. An unknown-typed operand (an untyped $N) matches every one of them and none
+// is best: PostgreSQL's 42725; any other type has no operator (42883).
 func negNode(rop *rExpr, ty resolvedType) (*rExpr, resolvedType, error) {
-	if operatorMatcherPath {
-		ch, ok := builtinTier().prefixOperatorFor("-", ty)
-		if !ok {
-			if ty.kind == rtNull {
-				return nil, resolvedType{}, ambiguousOperator("-", false)
-			}
-			return nil, resolvedType{}, noPrefixOperator("-", ty)
+	ch, ok := builtinTier().prefixOperatorFor("-", ty)
+	if !ok {
+		if ty.kind == rtNull {
+			return nil, resolvedType{}, ambiguousOperator("-", false)
 		}
-		node, rty := bindReservedOperator(ch, rop, nil)
-		return node, rty, nil
-	}
-	var st scalarType
-	switch ty.kind {
-	case rtInt:
-		st = ty.intTy
-	case rtDecimal:
-		st = scalarDecimal
-	case rtNull:
-		st = scalarInt64
-	case rtInterval:
-		st = scalarInterval
-	case rtFloat32:
-		st = scalarFloat32 // an IEEE sign flip at f32
-	case rtFloat64:
-		st = scalarFloat64
-	default: // rtBool, rtText, ...
 		return nil, resolvedType{}, noPrefixOperator("-", ty)
 	}
-	rty := resolvedTypeOf(st)
-	rk := builtinTier().operatorKernel("neg", 1, rty, resolvedType{}, st)
-	if rk == nil {
-		panic("BUG: no neg row at " + rtName(rty))
-	}
-	return mustBindOperator(rk, rop, nil, st, scalarNone), rty, nil
+	node, rty := bindReservedOperator(ch, rop, nil)
+	return node, rty, nil
 }
 
 // noOperator is PostgreSQL's "operator does not exist" (42883) for the binary operator sym over an
@@ -4310,7 +4285,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if e.IsNullOf.Negated {
 			name = "is_not_null"
 		}
-		return mustBindOperator(reservedOf(s).polyKernel(name, "any"), rop, nil, scalarNone, scalarNone),
+		return mustBindOperator(reservedOf(s).soleKernel(name), rop, nil, scalarNone, scalarNone),
 			resolvedType{kind: rtBool}, nil
 	case exprIsJson:
 		// The operand must be a character string / json / jsonb (else 42804); a bare string literal
@@ -4380,13 +4355,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if e.IsDistinct.Negated {
 			name = "is_not_distinct_from"
 		}
-		ca, cb := comparisonOperands(lt, rt)
-		if rk := reservedOf(s).operatorKernel(name, 2, ca, cb, scalarNone); rk != nil {
-			return mustBindOperator(rk, rl, rr, scalarNone, scalarNone), resolvedType{kind: rtBool}, nil
-		}
-		// A type no catalog comparison row names compares by its own order (D8).
-		return &rExpr{kind: reDistinct, lhs: rl, rhs: rr, negated: e.IsDistinct.Negated},
-			resolvedType{kind: rtBool}, nil
+		return distinctOperatorNode(s, name, e.IsDistinct.Negated, rl, lt, rr, rt), resolvedType{kind: rtBool}, nil
 	case exprIn:
 		// An EMPTY list reaches here only from folding an IN-subquery whose result was empty
 		// (grammar.md §26; the parser rejects literal `IN ()` → 42601). The value is a constant —
@@ -5757,98 +5726,10 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		// Range set operators (RF4, spec/design/range-functions.md §4): `+` union, `-` difference, `*`
-		// intersection over two ranges. A range operand in any of these three is the set-op axis — both
-		// operands must be ranges of a common element type, else 42883 (matching PG's "operator does not
-		// exist"); the numeric/temporal arithmetic below never sees a range. `/` and `%` have no range
-		// meaning and fall straight through.
-		if operatorMatcherPath {
-			return resolveArithmeticOperator(s, b.Op, rl, lt, rr, rt, params)
-		}
-		if (b.Op == opAdd || b.Op == opSub || b.Op == opMul) && (lt.kind == rtRange || rt.kind == rtRange) {
-			return resolveRangeSetOp(s, b.Op, rl, lt, rr, rt)
-		}
-		// Date arithmetic (spec/design/date.md §6): date ± int → date, date − date → i32 (days
-		// between), date ± interval → timestamp. Checked BEFORE the interval/timestamp rules below:
-		// a `date ± interval` pair has an interval operand, which would otherwise make
-		// temporalArithResult report a 42804 (date is not one of its temporal kinds). Any other
-		// arithmetic combination involving a date is a 42804 from dateArithResult.
-		// Time arithmetic (spec/design/time.md §6): time − time → interval, time ± interval /
-		// interval + time → time, date + time / time + date → timestamp. Checked before the date rule
-		// (a `date + time` pair has a date operand). Any other combination is a 42804.
-		if lt.kind == rtTime || rt.kind == rtTime {
-			st, terr := timeArithResult(b.Op, lt.kind, rt.kind)
-			if terr != nil {
-				return nil, resolvedType{}, noOperator(binaryOpSymbol(b.Op), lt, rt)
-			}
-			return arithNode(s, b.Op, rl, rr, lt, rt, st), resolvedTypeOf(st), nil
-		}
-		if lt.kind == rtDate || rt.kind == rtDate {
-			st, derr := dateArithResult(b.Op, lt.kind, rt.kind)
-			if derr != nil {
-				return nil, resolvedType{}, noOperator(binaryOpSymbol(b.Op), lt, rt)
-			}
-			return arithNode(s, b.Op, rl, rr, lt, rt, st), resolvedTypeOf(st), nil
-		}
-		// interval * f64, f64 * interval, interval / f64 → interval (PostgreSQL's interval_mul /
-		// interval_div; spec/design/interval.md §5): an integer or decimal factor takes its implicit
-		// cast to f64, an f32 widens. Checked before the ±-only temporal rule below.
-		if st, isScale := intervalScaleResult(b.Op, lt.kind, rt.kind); isScale {
-			if lt.kind == rtInterval {
-				rr, rt = floatFactor(rr, rt)
-			} else {
-				rl, lt = floatFactor(rl, lt)
-			}
-			return arithNode(s, b.Op, rl, rr, lt, rt, st), resolvedTypeOf(st), nil
-		}
-		// Temporal arithmetic (spec/design/interval.md §5): interval ± interval, timestamp[tz] ±
-		// interval, interval + timestamp[tz], and timestamp[tz] − timestamp[tz] → interval. The
-		// eval dispatches on the value kinds; here we settle the result type. A temporal operand
-		// in any other combination is a 42804.
-		if st, isTemporal, terr := temporalArithResult(b.Op, lt.kind, rt.kind); isTemporal {
-			if terr != nil {
-				return nil, resolvedType{}, noOperator(binaryOpSymbol(b.Op), lt, rt)
-			}
-			// timestamptz ± interval shifts in the session zone (interval.md §5), so it depends on
-			// the session zone — nonimmutable (42P17 in an index expression) — unless the interval
-			// is a constant pure time-of-day span (index-dependencies.md).
-			if st == scalarTimestamptz && !zonelessIntervalShift(rl, rr) {
-				params.nonimmutable = true
-			}
-			return arithNode(s, b.Op, rl, rr, lt, rt, st), resolvedTypeOf(st), nil
-		}
-		// Float arithmetic (spec/design/float.md §5): one registration per float type pair
-		// (PostgreSQL's float4pl, float48pl, float84pl, float8pl), f32 ⊕ f32 → f32 and any f64
-		// operand → f64, a mixed pair computed at f64 with no cast node. An integer or decimal
-		// operand beside a float is cast to f64 (floatOperands, the float8 operator as PostgreSQL
-		// picks it). A bare NULL operand assumes the other side's float type, so `f + NULL` types as
-		// that float.
-		rl, lt, rr, rt = floatOperands(rl, lt, rr, rt)
-		lFloat, rFloat := isFloatKind(lt.kind), isFloatKind(rt.kind)
-		if lFloat || rFloat {
-			l, r := operandOrSibling(lt, rt), operandOrSibling(rt, lt)
-			if !isFloatKind(l.kind) || !isFloatKind(r.kind) {
-				return nil, resolvedType{}, noOperator(binaryOpSymbol(b.Op), lt, rt)
-			}
-			st := promoteFloat(l.kind, r.kind)
-			return arithNode(s, b.Op, rl, rr, l, r, st), resolvedTypeOf(st), nil
-		}
-		if requireNumericOperand(lt) != nil || requireNumericOperand(rt) != nil {
-			return nil, resolvedType{}, noOperator(binaryOpSymbol(b.Op), lt, rt)
-		}
-		if lt.kind == rtDecimal || rt.kind == rtDecimal {
-			dec := resolvedType{kind: rtDecimal}
-			return arithNode(s, b.Op, rl, rr, dec, dec, scalarDecimal), dec, nil
-		}
-		// The integer pair's registration (int24pl …), its result the higher-ranked type; a bare
-		// NULL assumes its sibling's type, two NULLs the i64 default.
-		result := promote(lt, rt)
-		rty := resolvedType{kind: rtInt, intTy: result}
-		l, r := operandOrSibling(lt, rt), operandOrSibling(rt, lt)
-		if l.kind == rtNull {
-			l, r = rty, rty
-		}
-		return arithNode(s, b.Op, rl, rr, l, r, result), rty, nil
+		// The operator matcher chooses among the symbol's operators (builtin-registration.md §7 step
+		// 6c item 3): the integer, decimal and float pairs, the temporal pairs, interval scaling and the
+		// range set operations (`+` union, `-` difference, `*` intersection).
+		return resolveArithmeticOperator(s, b.Op, rl, lt, rr, rt, params)
 	case opEq, opNe, opLt, opGt, opLe, opGe:
 		// Comparison is overloaded across families: integer×integer or text×text. Resolve
 		// the operands (a literal adapts to its sibling; text literals stay text), then
@@ -5914,17 +5795,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 		}
 		// A comparison row's kernel (builtin-registration.md §7 step 6c item 1 (b)); a type no catalog
 		// comparison row names compares by its own order (D8).
-		var node *rExpr
-		if operatorMatcherPath {
-			node = comparisonOperatorNode(s, b.Op, rl, lt, rr, rt, params)
-		} else {
-			ca, cb := comparisonOperands(lt, rt)
-			if rk := reservedOf(s).binaryOpKernel(b.Op, ca, cb, scalarNone); rk != nil {
-				node = mustBindOperator(rk, rl, rr, scalarNone, scalarNone)
-			} else {
-				node = &rExpr{kind: reCompare, op: b.Op, lhs: rl, rhs: rr}
-			}
-		}
+		node := comparisonOperatorNode(s, b.Op, rl, lt, rr, rt)
 		node.collation = coll
 		return node, resolvedType{kind: rtBool}, nil
 	case opConcat:
@@ -6361,15 +6232,6 @@ func widenFloatToF64(node *rExpr, t resolvedType) *rExpr {
 		return &rExpr{kind: reCast, operand: node, result: scalarFloat64}
 	}
 	return node
-}
-
-// floatFactor is an interval-scaling factor (interval.md §5) as the f64 PostgreSQL's float8
-// operators take: an integer, decimal or f32 node cast to f64, a NULL left as it is.
-func floatFactor(node *rExpr, t resolvedType) (*rExpr, resolvedType) {
-	if t.kind == rtNull {
-		return node, t
-	}
-	return castToFloat(node, t, scalarFloat64), resolvedTypeOf(scalarFloat64)
 }
 
 // castToFloat wraps an integer- or decimal-typed node in its implicit cast to the float type to
@@ -6915,38 +6777,6 @@ func regexMatchNode(s *scope, rl, rr *rExpr, insensitive, similar bool, params *
 		params.attemptUnsafe = true
 	}
 	return &rExpr{kind: reRegex, lhs: rl, rhs: rr, insensitive: insensitive, rxSimilar: similar, rxProgram: prog}, nil
-}
-
-// arithNode is the node of arithmetic operator op over rl and rr: its catalog row's kernel at a and
-// b, the types the row runs at (a promoting row's operands promoted; a bare NULL takes the row its
-// sibling and the result st select), computing at st (builtin-registration.md §7 step 6c item 1
-// (b)). The resolver admits only operand types a row covers.
-func arithNode(s *scope, op binaryOp, rl, rr *rExpr, a, b resolvedType, st scalarType) *rExpr {
-	rk := reservedOf(s).binaryOpKernel(op, a, b, st)
-	if rk == nil {
-		panic("BUG: no " + op.catalogName() + " row at " + rtName(a) + ", " + rtName(b))
-	}
-	return mustBindOperator(rk, rl, rr, st, scalarNone)
-}
-
-// comparisonOperands is a comparable operand pair's types as a comparison row runs at them — an
-// integer or float pair as written (one registration per type pair, builtin-registration.md §8 item
-// 14), an integer beside a decimal at decimal, bpchar beside text at text. A pair no catalog
-// comparison row names (date, time, enum, jsonb, arrays, composites, ranges, host types, bpchar, two
-// bare NULLs) finds no kernel at them and compares by its type's own order (D8).
-func comparisonOperands(lt, rt resolvedType) (resolvedType, resolvedType) {
-	a, b := lt, rt
-	switch {
-	case a.kind == rtInt && b.kind == rtDecimal:
-		a = b
-	case a.kind == rtDecimal && b.kind == rtInt:
-		b = a
-	case a.kind == rtBpchar && b.kind == rtText:
-		a = b
-	case a.kind == rtText && b.kind == rtBpchar:
-		b = a
-	}
-	return a, b
 }
 
 // notNode is NOT over a resolved boolean operand: the not row's kernel.

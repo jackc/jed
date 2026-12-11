@@ -1902,10 +1902,28 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         §8 item 19's single `interval * f64` removed the three interval pins (21 remain), and the
         matcher casts an integer or `decimal` operand into a float slot as the hand path does.
         The corpus passed on the matcher path except `expr/interval_scale.test`'s
-        `INTERVAL '1 day' * NULL`, which item 19 resolves. **Not built:** the switch (deleting the hand-written dispatch and
-        `binaryOpKernel` / `polyKernel` / `operatorKernel`), joining host operators into the
-        matcher's candidates (they are still tried after the reserved ones, D1), and offering the
-        operator kernels.
+        `INTERVAL '1 day' * NULL`, which item 19 resolves.
+        *Operator switch built, Go (2026-12-10).* Re-run before the switch (extended to
+        `IS [NOT] DISTINCT FROM` over every operand pair: 48,645 calls by default, 55,344 with host
+        types), the cross-check differed only on the 21 pinned unknown-operand calls, whose matcher
+        outcome §8 item 18 decided. Every operator the matcher covered resolves through it alone:
+        the hand-written arithmetic family dispatch (time, date, interval scaling, temporal, float,
+        decimal, integer and the range set operations), the comparison kernel choice, the `text ||
+        text` and `bytea || bytea` lookups, the array `||` overload loop, the array and range
+        containment and positional kernels, and unary minus are deleted, with `binaryOpKernel`,
+        `polyKernel`, `operatorKernel`, the reserved tier's per-pair operator kernel index, the
+        test toggle and the cross-check. `IS [NOT] DISTINCT FROM` takes the `=` operator the
+        matcher chooses for its operands, as PostgreSQL resolves it through `=`, and binds its own
+        row's kernel at the types that operator runs at (a pair of one type no `=` takes as
+        written compares by its type's order, D8). The operator row kernels are offered to a
+        registration (`host = true`, 132 kernels), except `text_regex_match` /
+        `text_regex_imatch` (a constant pattern compiled at resolve) and the range containment,
+        positional and adjacency kernels (their node carries the range's element type, which the
+        operator's resolver supplies), which verify.rb holds unoffered with the sequence and
+        regex substring kernels. No existing corpus record moved; `expr/unknown_operator_operand.test`
+        records the newly PostgreSQL outcomes (oracle-checked). **Not built:** joining host
+        operators into the matcher's candidates (they are still tried after the reserved ones, by
+        extensibility.md §4.2.2's steps 1–3).
         *Host aggregates take family slots, Go (2026-12-10).* A host aggregate's argument may be a
         family (`family:integer`), as a host function's may: every member at no cost, a type that
         converts into the family at its coercion cost; an aggregate naming an engine kernel meets the
@@ -2302,8 +2320,17 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     `interval * float8` so no rule is needed.* Item 19 registered interval scaling at `(interval,
     f64)`, `(f64, interval)` and `(interval, f64)` only, so the matcher answers `interval * NULL`,
     `NULL * interval` and `interval / NULL` through the single candidate (NULL), as PostgreSQL and
-    the hand-written path do; those three pins left the cross-check, 21 remain. The switch itself
-    is not built.
+    the hand-written path do; those three pins left the cross-check, 21 remain.
+    *Built, Go (2026-12-10):* the switch (§7 step 6c item 3) takes the matcher's outcome for all 21.
+    No corpus record moved; `expr/unknown_operator_operand.test` records them, oracle-checked. One
+    differs from PostgreSQL after all, which the list above got wrong: `time + NULL` (and
+    `NULL + time`) returns a `time` NULL in PostgreSQL, whose last `oper_select_candidate` step
+    assumes the unknown is a `time` and keeps the one candidate that accepts a `time` there through
+    an implicit cast — `time + interval`, by its implicit `time → interval` cast. jed keeps that
+    cast explicit (time.md §9), so no candidate accepts a `time` there and the call is `42725`,
+    ledgered in `oracle_overrides.toml` with the cast divergence as its cause. (Making `time →
+    interval` implicit, as PostgreSQL, would also need that last step in the matcher; neither is
+    taken here.)
 19. **Integer and `decimal` into float** (found stopping item 15). jed's float was a strict island:
     an integer or `decimal` value reached `f32`/`f64` only by an explicit cast, a numeric literal
     adapting to a float operand being the one exception, where PostgreSQL's `int2`/`int4`/`int8`/

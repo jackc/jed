@@ -1,0 +1,84 @@
+# An unknown-typed operand (a bare NULL, an untyped $N) beside an operator symbol with several
+# operators resolves as PostgreSQL's oper_select_candidate does (builtin-registration.md §8 item 18,
+# §7 step 6c item 3): first an operator taking the other operand's type for both (binary_oper_exact:
+# `date - NULL` is `date - date`), then the implicit-coercion pass over every operator of the symbol,
+# where several candidates spanning categories are 42725 (`date + NULL`: `date + integer`,
+# `date + interval`, `date + time`). With every operand unknown, a parameter among them, no
+# operator is best: 42725. Oracle-checked against postgres:18.
+# requires: harness.params, query.select_no_from, types.i32, types.date, types.time, types.timestamp, types.timestamptz, types.interval, expr.date_arithmetic, expr.timestamp_arithmetic, expr.interval_arithmetic, null.three_valued
+
+# date - unknown is date - date (an integer).
+# types: i32
+query I nosort
+SELECT DATE '2024-01-02' - NULL
+----
+NULL
+
+# types: i32
+query I nosort
+SELECT NULL - DATE '2024-01-02'
+----
+NULL
+
+# timestamp + unknown: the only `+` over a timestamp takes an interval.
+# types: timestamp
+query T nosort
+SELECT TIMESTAMP '2024-01-02 03:04:05' + NULL
+----
+NULL
+
+# types: timestamp
+query T nosort
+SELECT NULL + TIMESTAMP '2024-01-02 03:04:05'
+----
+NULL
+
+# types: timestamptz
+query T nosort
+SELECT TIMESTAMPTZ '2024-01-02 03:04:05+00' + NULL
+----
+NULL
+
+# types: timestamptz
+query T nosort
+SELECT NULL + TIMESTAMPTZ '2024-01-02 03:04:05+00'
+----
+NULL
+
+# date + unknown and time + unknown: the candidates span categories, so none is best.
+statement error 42725
+SELECT DATE '2024-01-02' + NULL
+
+statement error 42725
+SELECT NULL + DATE '2024-01-02'
+
+statement error 42725
+SELECT TIME '03:04:05' + NULL
+
+statement error 42725
+SELECT NULL + TIME '03:04:05'
+
+# Every operand unknown, a parameter among them.
+# params: 1
+statement error 42725
+SELECT NULL + $1
+
+# params: 1
+statement error 42725
+SELECT $1 - NULL
+
+# params: 1
+statement error 42725
+SELECT NULL * $1
+
+# params: 1
+statement error 42725
+SELECT $1 / NULL
+
+# params: 1
+statement error 42725
+SELECT NULL % $1
+
+# params: 1
+statement error 42725
+SELECT - $1

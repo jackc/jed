@@ -138,11 +138,6 @@ func (t *reservedTier) operatorFunctionOf(o *hostOperatorEntry) *hostFuncEntry {
 	return &fns[o.fn]
 }
 
-// operatorMatcherPath routes the arithmetic and comparison operators through the operator matcher
-// over the reserved operator registrations (the cross-check flips it; default the hand-written
-// dispatch).
-var operatorMatcherPath = false
-
 // resolveArithmeticOperator chooses and binds an arithmetic operator (`+ - * / %`, a range set
 // operation) over resolved operands through the operator matcher: no operator is 42883, several
 // equally good 42725.
@@ -187,7 +182,7 @@ func floatSlotOperand(node *rExpr, t, at resolvedType) *rExpr {
 // pair (classifyComparable): the reserved operator the matcher chooses, bound; a pair of one type no
 // operator takes as written, or no operator at all, compares by its type's own order (D8: a
 // comparison never converts a type to another to compare it with itself).
-func comparisonOperatorNode(s *scope, op binaryOp, rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType, _ *paramTypes) *rExpr {
+func comparisonOperatorNode(s *scope, op binaryOp, rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType) *rExpr {
 	ch, m := reservedOf(s).matchBinaryOperator(binaryOpSymbol(op), lt, rt)
 	a, b := operandOrSibling(lt, rt), operandOrSibling(rt, lt)
 	oneType := resolvedTypeEqual(a, b)
@@ -196,6 +191,24 @@ func comparisonOperatorNode(s *scope, op binaryOp, rl *rExpr, lt resolvedType, r
 	}
 	node, _ := bindReservedOperator(ch, rl, rr)
 	return node
+}
+
+// distinctOperatorNode is the node of `IS [NOT] DISTINCT FROM` (the row name, negated for the NOT
+// form) over a comparable operand pair: PostgreSQL resolves it through the `=` operator, so the `=`
+// operator the matcher chooses gives the types its row's kernel runs at; a pair a comparison compares
+// by its type's own order (comparisonOperatorNode's D8 rule) does the same here.
+func distinctOperatorNode(s *scope, name string, negated bool, rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType) *rExpr {
+	t := reservedOf(s)
+	ch, m := t.matchBinaryOperator("=", lt, rt)
+	a, b := operandOrSibling(lt, rt), operandOrSibling(rt, lt)
+	if m == operatorMatched && (!resolvedTypeEqual(a, b) || resolvedTypeEqual(ch.at[0], a)) {
+		for _, o := range t.byName[name] {
+			if rk := o.kernelAt(ch.at[:]); rk != nil {
+				return mustBindOperator(rk, rl, rr, scalarNone, scalarNone)
+			}
+		}
+	}
+	return &rExpr{kind: reDistinct, lhs: rl, rhs: rr, negated: negated}
 }
 
 // bindReservedOperator binds the chosen reserved operator's kernel over its operands (the function
@@ -400,4 +413,18 @@ func operandCoercion(t resolvedType, to hostSigType) (cost, exact int, ok bool) 
 	st, sok := resolvedToScalar(t)
 	cost, _, ok = cheapestCoercion(argSource{kind: argTyped, scalar: st, scalarOK: sok, rt: t}, func(s scalarType) bool { return s == to.scalar })
 	return cost, 0, ok
+}
+
+// zonelessIntervalShift reports whether a timestamptz ± interval pair (either order) never consults
+// the session zone: its interval operand is a constant with zero months and days (a pure
+// microsecond shift on the instant), so the expression depends on its arguments only
+// (index-dependencies.md). A constant with a calendar field, or any non-constant interval, consults
+// the session zone at eval (interval.md §5).
+func zonelessIntervalShift(rl, rr *rExpr) bool {
+	for _, e := range []*rExpr{rl, rr} {
+		if e.kind == reConstInterval && e.cIv.Months == 0 && e.cIv.Days == 0 {
+			return true
+		}
+	}
+	return false
 }

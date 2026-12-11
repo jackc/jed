@@ -1453,53 +1453,25 @@ func resolveConcat(s *scope, lhs, rhs exprNode, ag *aggCtx, params *paramTypes) 
 			}
 		}
 	}
-	// Try the three concat overloads in catalog order; the first whose slots unify wins. Only the
-	// polymorphic (anyarray-result) rows: matchPoly ignores a concrete slot, so the bytea row (routed
-	// above) must not take part.
+	// The polymorphic `||` operators in registration order (array_cat, array_append, array_prepend);
+	// the first whose pseudo-types bind the operands wins. The bytea operator, routed above, is not
+	// polymorphic and takes no part. An operand whose values must change to reach the common element
+	// type is cast (§2.1); the operands stay in source order (array_prepend reads the element first).
 	tys := []resolvedType{lt, rt}
-	if operatorMatcherPath {
-		ch, elem, ok := reservedOf(s).concatOperator(tys)
-		if !ok {
-			return nil, resolvedType{}, noOverload()
-		}
-		result, err := polyResultType(polymorphicSlotName(ch.fn.rule.poly), elem)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		if elem != nil {
-			rl = coerceCompatibleArg(rl, lt, ch.op.slots[0], *elem)
-			rr = coerceCompatibleArg(rr, rt, ch.op.slots[1], *elem)
-		}
-		node, _ := bindReservedOperator(ch, rl, rr)
-		return node, result, nil
-	}
-	var desc *operatorDesc
-	var elem *resolvedType
-	for _, o := range reservedOf(s).kindRows("concat") {
-		if o.Result != "anycompatiblearray" {
-			continue
-		}
-		if e, matched := matchPoly(o.ArgFamilies, tys); matched {
-			desc = o
-			elem = e
-			break
-		}
-	}
-	if desc == nil {
+	ch, elem, ok := reservedOf(s).concatOperator(tys)
+	if !ok {
 		return nil, resolvedType{}, noOverload()
 	}
-	result, err := polyResultType(desc.Result, elem)
+	result, err := polyResultType(polymorphicSlotName(ch.fn.rule.poly), elem)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	// An operand whose values must change to reach the common element type is cast (§2.1).
 	if elem != nil {
-		rl = coerceCompatibleArg(rl, lt, desc.ArgFamilies[0], *elem)
-		rr = coerceCompatibleArg(rr, rt, desc.ArgFamilies[1], *elem)
+		rl = coerceCompatibleArg(rl, lt, ch.op.slots[0], *elem)
+		rr = coerceCompatibleArg(rr, rt, ch.op.slots[1], *elem)
 	}
-	// The matched row's kernel (array_cat, array_append, array_prepend; builtin-registration.md §7
-	// step 6c item 1 (b)); the operands stay in source order (array_prepend reads the element first).
-	return mustBindOperator(&desc.kernels[0], rl, rr, scalarNone, scalarNone), result, nil
+	node, _ := bindReservedOperator(ch, rl, rr)
+	return node, result, nil
 }
 
 // noSetOpOverload is the "operator does not exist" error (42883) for a containment/positional operator
@@ -1631,54 +1603,27 @@ func resolveSetOp(s *scope, op binaryOp, lhs, rhs exprNode, ag *aggCtx, params *
 			return nil, resolvedType{}, err
 		}
 	}
-	if operatorMatcherPath {
-		node, _ := bindReservedOperator(reservedOf(s).polymorphicOperator(binaryOpSymbol(op), "anyarray", "anyarray", lt, rt), rl, rr)
-		return node, resolvedType{kind: rtBool}, nil
-	}
-	return mustBindOperator(reservedOf(s).polyKernel(op.containmentName(), "anyarray", "anyarray"), rl, rr, scalarNone, scalarNone),
-		resolvedType{kind: rtBool}, nil
+	// The reserved anyarray × anyarray operator of the symbol (builtin-registration.md §7 step 6c item
+	// 3), bound at the operand types.
+	node, _ := bindReservedOperator(reservedOf(s).polymorphicOperator(binaryOpSymbol(op), "anyarray", "anyarray", lt, rt), rl, rr)
+	return node, resolvedType{kind: rtBool}, nil
 }
 
-// containmentName is the catalog row name (catalog.toml) of a containment/positional BinaryOp.
-func (op binaryOp) containmentName() string {
-	switch op {
-	case opContains:
-		return "contains"
-	case opContainedBy:
-		return "contained_by"
-	case opOverlaps:
-		return "overlaps"
-	case opStrictlyLeft:
-		return "strictly_left"
-	case opStrictlyRight:
-		return "strictly_right"
-	case opNotExtendRight:
-		return "not_extend_right"
-	case opNotExtendLeft:
-		return "not_extend_left"
-	default: // OpAdjacent
-		return "adjacent"
-	}
-}
-
-// rangeOpNode is the node of range operator op over the row with argument families f0, f1 (range ×
-// range, or one of `@>` / `<@`'s element overloads): the row's kernel, over a range of elem
-// (builtin-registration.md §7 step 6c item 1 (b)).
+// rangeOpNode is the node of range operator op over the reserved operator whose pseudo-types are f0,
+// f1 (range × range, or one of `@>` / `<@`'s element overloads), bound over a range of elem
+// (builtin-registration.md §7 step 6c item 3).
 func rangeOpNode(s *scope, op binaryOp, f0, f1 string, rl, rr *rExpr, elem scalarType) *rExpr {
-	if operatorMatcherPath {
-		er := resolvedTypeOf(elem)
-		rng := resolvedType{kind: rtRange, elem: &er}
-		a, b := rng, rng
-		if f0 == "anyelement" {
-			a = er
-		}
-		if f1 == "anyelement" {
-			b = er
-		}
-		node, _ := bindReservedOperator(reservedOf(s).polymorphicOperator(binaryOpSymbol(op), f0, f1, a, b), rl, rr)
-		return node
+	er := resolvedTypeOf(elem)
+	rng := resolvedType{kind: rtRange, elem: &er}
+	a, b := rng, rng
+	if f0 == "anyelement" {
+		a = er
 	}
-	return mustBindOperator(reservedOf(s).polyKernel(op.containmentName(), f0, f1), rl, rr, scalarNone, elem)
+	if f1 == "anyelement" {
+		b = er
+	}
+	node, _ := bindReservedOperator(reservedOf(s).polymorphicOperator(binaryOpSymbol(op), f0, f1, a, b), rl, rr)
+	return node
 }
 
 // resolveRangeOp resolves the RANGE axis of a containment/positional operator (range-functions.md §3),
@@ -1731,49 +1676,6 @@ func resolveRangeOp(s *scope, op binaryOp, lhs, rhs exprNode, fl, fr firstPass, 
 	default:
 		return nil, resolvedType{}, noSetOpOverload()
 	}
-}
-
-// resolveRangeSetOp resolves a range SET operator (`+` union, `-` difference, `*` intersection —
-// range-functions.md §4), reached from resolveBinary when a `+`/`-`/`*` has a range operand (the
-// operands are already resolved). Both must be ranges over the SAME element type — a range × non-range,
-// or a cross-element pair, is 42883 (PG's "operator does not exist"); a bare untyped NULL beside a range
-// is taken as a NULL range (the range×range overload; eval → NULL, strict). The result is a range over
-// that element type. range_merge does NOT come through here (it is a function call — see
-// resolveRangeFunc); it shares the reRangeSetOp node with op = rsoMerge.
-func resolveRangeSetOp(s *scope, op binaryOp, rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType) (*rExpr, resolvedType, error) {
-	var elem scalarType
-	switch {
-	case lt.kind == rtRange && rt.kind == rtRange:
-		le, _ := resolvedRangeElementScalar(lt.elem)
-		re, _ := resolvedRangeElementScalar(rt.elem)
-		if le != re {
-			return nil, resolvedType{}, noSetOpOverload()
-		}
-		elem = le
-	case lt.kind == rtRange && rt.kind == rtNull:
-		elem, _ = resolvedRangeElementScalar(lt.elem)
-	case lt.kind == rtNull && rt.kind == rtRange:
-		elem, _ = resolvedRangeElementScalar(rt.elem)
-	// A range paired with a non-range (or any other combination) — no such operator.
-	default:
-		return nil, resolvedType{}, noSetOpOverload()
-	}
-	// The row's kernel (range_union, range_difference, range_intersect; builtin-registration.md §7
-	// step 6c item 1 (b)).
-	var name string
-	switch op {
-	case opAdd:
-		name = "range_union"
-	case opSub:
-		name = "range_difference"
-	case opMul:
-		name = "range_intersect"
-	default:
-		panic("resolveRangeSetOp is only called for +, -, *")
-	}
-	elemRT := resolvedTypeOf(elem)
-	return mustBindOperator(reservedOf(s).polyKernel(name, "anyrange", "anyrange"), rl, rr, scalarNone, elem),
-		resolvedType{kind: rtRange, elem: &elemRT}, nil
 }
 
 // arrayParamElem is the element type an array parameter takes beside an operand of type t: t itself
@@ -2404,13 +2306,10 @@ func resolveByteaConcat(s *scope, lhs, rhs exprNode, fl, fr firstPass, ag *aggCt
 		return nil, resolvedType{}, newError(UndefinedFunction,
 			fmt.Sprintf("operator does not exist: %s || %s", rtName(at), rtName(bt)))
 	}
-	// The bytea || bytea row's kernel (builtin-registration.md §7 step 6c item 1 (b)).
-	if operatorMatcherPath {
-		ch, _ := reservedOf(s).matchBinaryOperator("||", byteaRT, byteaRT)
-		node, _ := bindReservedOperator(ch, a, b)
-		return node, byteaRT, nil
-	}
-	return mustBindOperator(reservedOf(s).operatorKernel("concat", 2, byteaRT, byteaRT, scalarNone), a, b, scalarBytea, scalarNone), byteaRT, nil
+	// The reserved bytea || bytea operator (builtin-registration.md §7 step 6c item 3).
+	ch, _ := reservedOf(s).matchBinaryOperator("||", byteaRT, byteaRT)
+	node, _ := bindReservedOperator(ch, a, b)
+	return node, byteaRT, nil
 }
 
 // resolveTextConcat resolves `text || text` and PG's `text || anynonarray` / `anynonarray || text`
@@ -2446,12 +2345,9 @@ func resolveTextConcat(s *scope, lhs, rhs exprNode, fl, fr firstPass, ag *aggCtx
 	// same node over the converted operand.
 	if textLike(fl.ty) && textLike(fr.ty) {
 		text := resolvedType{kind: rtText}
-		if operatorMatcherPath {
-			ch, _ := reservedOf(s).matchBinaryOperator("||", text, text)
-			node, _ := bindReservedOperator(ch, a, b)
-			return node, text, nil
-		}
-		return mustBindOperator(reservedOf(s).operatorKernel("concat", 2, text, text, scalarNone), a, b, scalarText, scalarNone), text, nil
+		ch, _ := reservedOf(s).matchBinaryOperator("||", text, text)
+		node, _ := bindReservedOperator(ch, a, b)
+		return node, text, nil
 	}
 	return &rExpr{kind: reScalarFunc, sfunc: sfTextConcat, sargs: []*rExpr{a, b}, result: scalarText, immutableCall: true},
 		resolvedType{kind: rtText}, nil

@@ -71,15 +71,6 @@ const (
 // isFloatKind reports whether a resolvedType is one of the two float kinds.
 func isFloatKind(k rtKind) bool { return k == rtFloat32 || k == rtFloat64 }
 
-// promoteFloat is the float promotion tower (compare.toml max-rank): a mixed-width pair widens to
-// f64; same-width stays. Caller guarantees both kinds are float.
-func promoteFloat(a, b rtKind) scalarType {
-	if a == rtFloat64 || b == rtFloat64 {
-		return scalarFloat64
-	}
-	return scalarFloat32
-}
-
 type resolvedType struct {
 	kind  rtKind
 	intTy scalarType      // valid when kind == rtInt

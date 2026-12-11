@@ -199,7 +199,7 @@ func TestEngineKernelNotOffered(t *testing.T) {
 	if !strings.Contains(err.Error(), "engine kernel text_substring_regex is not offered to a registration") {
 		t.Fatalf("message %q", err.Error())
 	}
-	wantCode(t, b.RegisterCast(NewEngineKernelCast("money", "i64", "integer_eq", CastExplicit)), "0A000")
+	wantCode(t, b.RegisterCast(NewEngineKernelCast("money", "i64", "text_regex_match", CastExplicit)), "0A000")
 	db, err := CreateMemory(MemoryOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -324,6 +324,11 @@ func TestEngineKernelBindsBuiltinNode(t *testing.T) {
 		{"int64_abs", []string{"money"}, "money", reScalarFunc},
 		{"text_upper", []string{"text"}, "text", reCasing},
 		{"text_concat", []string{"text", "text"}, "text", reScalarFunc},
+		// Operator row kernels, offered once their rows resolve through the public path
+		// (builtin-registration.md §7 step 6c item 3).
+		{"float_add", []string{"f64", "f64"}, "f64", reArith},
+		{"interval_add", []string{"interval", "interval"}, "interval", reArith},
+		{"text_like", []string{"text", "text"}, "boolean", reLike},
 	} {
 		b := kernelTypesBuilder(t)
 		if err := b.RegisterFunction(NewEngineKernelFunction("f", c.args, c.result, c.kernel)); err != nil {
@@ -668,34 +673,43 @@ func TestOperatorRowKernels(t *testing.T) {
 	}
 	null := resolvedType{kind: rtNull}
 	rt := resolvedTypeOf
+	// The operator matcher's choice (builtin-registration.md §7 step 6c item 3), by its kernel: ""
+	// for no operator, "ambiguous" for several equally good (PostgreSQL's oper_select_candidate).
 	cases := []struct {
-		name   string
-		arity  int
-		a, b   resolvedType
-		result scalarType
-		want   string
+		sym  string
+		a, b resolvedType
+		want string
 	}{
-		{"add", 2, rt(scalarInt32), rt(scalarInt32), scalarNone, "int32_add"},
-		{"add", 2, rt(scalarFloat32), rt(scalarFloat32), scalarNone, "float_add"},
-		{"neg", 1, rt(scalarInt64), resolvedType{}, scalarNone, "int64_neg"},
-		{"eq", 2, rt(scalarInt16), null, scalarNone, "integer_eq"},
-		{"eq", 2, uuidRT, uuidRT, scalarNone, "uuid_eq"},
-		{"sub", 2, rt(scalarTime), null, scalarInterval, "time_sub"},
-		{"add", 2, null, rt(scalarTime), scalarTime, "interval_add_time"},
-		{"add", 2, rt(scalarInterval), null, scalarInterval, "interval_add"},
-		{"mul", 2, rt(scalarInterval), null, scalarInterval, "interval_mul"},
-		{"sub", 2, rt(scalarTimestamp), null, scalarInterval, "timestamp_sub"},
-		{"eq", 2, null, null, scalarNone, ""},
-		{"eq", 2, rt(scalarDate), rt(scalarDate), scalarNone, ""},
-		{"add", 2, rt(scalarInt16), rt(scalarInt64), scalarNone, "int64_add"}, // a per-pair row (int28pl) runs at its pair
+		{"+", rt(scalarInt32), rt(scalarInt32), "int32_add"},
+		{"+", rt(scalarFloat32), rt(scalarFloat32), "float_add"},
+		{"=", rt(scalarInt16), null, "integer_eq"},
+		{"=", uuidRT, uuidRT, "uuid_eq"},
+		{"-", rt(scalarTime), null, "time_sub"},
+		{"+", null, rt(scalarTime), "ambiguous"},
+		{"+", rt(scalarInterval), null, "interval_add"},
+		{"*", rt(scalarInterval), null, "interval_mul"},
+		{"*", rt(scalarInterval), rt(scalarInt32), "interval_mul"}, // the i32 factor's implicit cast to f64
+		{"-", rt(scalarTimestamp), null, "timestamp_sub"},
+		{"-", rt(scalarDate), null, "date_sub"},
+		{"+", rt(scalarDate), null, "ambiguous"},
+		{"=", null, null, "ambiguous"},
+		{"+", rt(scalarBool), rt(scalarInt32), ""},
+		{"+", rt(scalarInt16), rt(scalarInt64), "int64_add"}, // a per-pair operator (int28pl) runs at its pair
 	}
 	for _, c := range cases {
+		ch, m := tier.matchBinaryOperator(c.sym, c.a, c.b)
 		got := ""
-		if rk := tier.operatorKernel(c.name, c.arity, c.a, c.b, c.result); rk != nil {
-			got = rk.kernel.name
+		switch m {
+		case operatorMatched:
+			got = ch.fn.ekernel.name
+		case operatorAmbiguous:
+			got = "ambiguous"
 		}
 		if got != c.want {
-			t.Errorf("operatorKernel(%s, %s, %s): %q, want %q", c.name, rtName(c.a), rtName(c.b), got, c.want)
+			t.Errorf("%s %s %s: %q, want %q", rtName(c.a), c.sym, rtName(c.b), got, c.want)
 		}
+	}
+	if ch, ok := tier.prefixOperatorFor("-", rt(scalarInt64)); !ok || ch.fn.ekernel.name != "int64_neg" {
+		t.Errorf("- i64: %v %v, want int64_neg", ok, ch.fn)
 	}
 }

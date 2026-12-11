@@ -3697,7 +3697,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "and", types: ["boolean", "boolean"], families: true }],
   },
   {
@@ -3717,7 +3717,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "or", types: ["boolean", "boolean"], families: true }],
   },
   {
@@ -3734,7 +3734,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "not", types: ["boolean"], families: true }],
   },
   {
@@ -3754,7 +3754,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "eq", types: ["integer", "integer"], families: true }],
   },
   {
@@ -3774,7 +3774,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ne", types: ["integer", "integer"], families: true }],
   },
   {
@@ -3794,7 +3794,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "lt", types: ["integer", "integer"], families: true }],
   },
   {
@@ -3814,7 +3814,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "gt", types: ["integer", "integer"], families: true }],
   },
   {
@@ -3834,7 +3834,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "le", types: ["integer", "integer"], families: true }],
   },
   {
@@ -3854,7 +3854,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ge", types: ["integer", "integer"], families: true }],
   },
   {
@@ -3874,7 +3874,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_distinct_from", types: ["integer", "integer"], families: true }],
   },
   {
@@ -3894,7 +3894,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_not_distinct_from", types: ["integer", "integer"], families: true }],
   },
   {
@@ -3914,7 +3914,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "eq", types: ["text", "text"], families: true }],
   },
   {
@@ -3934,7 +3934,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ne", types: ["text", "text"], families: true }],
   },
   {
@@ -3954,7 +3954,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "lt", types: ["text", "text"], families: true }],
   },
   {
@@ -3974,7 +3974,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "gt", types: ["text", "text"], families: true }],
   },
   {
@@ -3994,7 +3994,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "le", types: ["text", "text"], families: true }],
   },
   {
@@ -4014,7 +4014,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ge", types: ["text", "text"], families: true }],
   },
   {
@@ -4034,7 +4034,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_distinct_from", types: ["text", "text"], families: true }],
   },
   {
@@ -4054,7 +4054,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_not_distinct_from", types: ["text", "text"], families: true }],
   },
   {
@@ -4074,7 +4074,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "eq", types: ["boolean", "boolean"], families: true }],
   },
   {
@@ -4094,7 +4094,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ne", types: ["boolean", "boolean"], families: true }],
   },
   {
@@ -4114,7 +4114,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "lt", types: ["boolean", "boolean"], families: true }],
   },
   {
@@ -4134,7 +4134,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "gt", types: ["boolean", "boolean"], families: true }],
   },
   {
@@ -4154,7 +4154,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "le", types: ["boolean", "boolean"], families: true }],
   },
   {
@@ -4174,7 +4174,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ge", types: ["boolean", "boolean"], families: true }],
   },
   {
@@ -4194,7 +4194,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_distinct_from", types: ["boolean", "boolean"], families: true }],
   },
   {
@@ -4214,7 +4214,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_not_distinct_from", types: ["boolean", "boolean"], families: true }],
   },
   {
@@ -4234,7 +4234,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "eq", types: ["decimal", "decimal"], families: true }],
   },
   {
@@ -4254,7 +4254,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ne", types: ["decimal", "decimal"], families: true }],
   },
   {
@@ -4274,7 +4274,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "lt", types: ["decimal", "decimal"], families: true }],
   },
   {
@@ -4294,7 +4294,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "gt", types: ["decimal", "decimal"], families: true }],
   },
   {
@@ -4314,7 +4314,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "le", types: ["decimal", "decimal"], families: true }],
   },
   {
@@ -4334,7 +4334,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ge", types: ["decimal", "decimal"], families: true }],
   },
   {
@@ -4354,7 +4354,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_distinct_from", types: ["decimal", "decimal"], families: true }],
   },
   {
@@ -4374,7 +4374,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_not_distinct_from", types: ["decimal", "decimal"], families: true }],
   },
   {
@@ -4394,7 +4394,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "eq", types: ["bytea", "bytea"], families: true }],
   },
   {
@@ -4414,7 +4414,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ne", types: ["bytea", "bytea"], families: true }],
   },
   {
@@ -4434,7 +4434,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "lt", types: ["bytea", "bytea"], families: true }],
   },
   {
@@ -4454,7 +4454,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "gt", types: ["bytea", "bytea"], families: true }],
   },
   {
@@ -4474,7 +4474,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "le", types: ["bytea", "bytea"], families: true }],
   },
   {
@@ -4494,7 +4494,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ge", types: ["bytea", "bytea"], families: true }],
   },
   {
@@ -4514,7 +4514,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_distinct_from", types: ["bytea", "bytea"], families: true }],
   },
   {
@@ -4534,7 +4534,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_not_distinct_from", types: ["bytea", "bytea"], families: true }],
   },
   {
@@ -4554,7 +4554,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "eq", types: ["uuid", "uuid"], families: true }],
   },
   {
@@ -4574,7 +4574,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ne", types: ["uuid", "uuid"], families: true }],
   },
   {
@@ -4594,7 +4594,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "lt", types: ["uuid", "uuid"], families: true }],
   },
   {
@@ -4614,7 +4614,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "gt", types: ["uuid", "uuid"], families: true }],
   },
   {
@@ -4634,7 +4634,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "le", types: ["uuid", "uuid"], families: true }],
   },
   {
@@ -4654,7 +4654,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ge", types: ["uuid", "uuid"], families: true }],
   },
   {
@@ -4674,7 +4674,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_distinct_from", types: ["uuid", "uuid"], families: true }],
   },
   {
@@ -4694,7 +4694,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_not_distinct_from", types: ["uuid", "uuid"], families: true }],
   },
   {
@@ -4714,7 +4714,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "eq", types: ["timestamp", "timestamp"], families: true }],
   },
   {
@@ -4734,7 +4734,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ne", types: ["timestamp", "timestamp"], families: true }],
   },
   {
@@ -4754,7 +4754,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "lt", types: ["timestamp", "timestamp"], families: true }],
   },
   {
@@ -4774,7 +4774,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "gt", types: ["timestamp", "timestamp"], families: true }],
   },
   {
@@ -4794,7 +4794,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "le", types: ["timestamp", "timestamp"], families: true }],
   },
   {
@@ -4814,7 +4814,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ge", types: ["timestamp", "timestamp"], families: true }],
   },
   {
@@ -4834,7 +4834,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_distinct_from", types: ["timestamp", "timestamp"], families: true }],
   },
   {
@@ -4854,7 +4854,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_not_distinct_from", types: ["timestamp", "timestamp"], families: true }],
   },
   {
@@ -4874,7 +4874,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "eq", types: ["timestamptz", "timestamptz"], families: true }],
   },
   {
@@ -4894,7 +4894,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ne", types: ["timestamptz", "timestamptz"], families: true }],
   },
   {
@@ -4914,7 +4914,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "lt", types: ["timestamptz", "timestamptz"], families: true }],
   },
   {
@@ -4934,7 +4934,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "gt", types: ["timestamptz", "timestamptz"], families: true }],
   },
   {
@@ -4954,7 +4954,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "le", types: ["timestamptz", "timestamptz"], families: true }],
   },
   {
@@ -4974,7 +4974,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ge", types: ["timestamptz", "timestamptz"], families: true }],
   },
   {
@@ -4994,7 +4994,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_distinct_from", types: ["timestamptz", "timestamptz"], families: true }],
   },
   {
@@ -5014,7 +5014,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [
       { name: "is_not_distinct_from", types: ["timestamptz", "timestamptz"], families: true },
     ],
@@ -5036,7 +5036,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "eq", types: ["interval", "interval"], families: true }],
   },
   {
@@ -5056,7 +5056,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ne", types: ["interval", "interval"], families: true }],
   },
   {
@@ -5076,7 +5076,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "lt", types: ["interval", "interval"], families: true }],
   },
   {
@@ -5096,7 +5096,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "gt", types: ["interval", "interval"], families: true }],
   },
   {
@@ -5116,7 +5116,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "le", types: ["interval", "interval"], families: true }],
   },
   {
@@ -5136,7 +5136,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ge", types: ["interval", "interval"], families: true }],
   },
   {
@@ -5156,7 +5156,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_distinct_from", types: ["interval", "interval"], families: true }],
   },
   {
@@ -5176,7 +5176,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_not_distinct_from", types: ["interval", "interval"], families: true }],
   },
   {
@@ -5196,7 +5196,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "eq", types: ["float", "float"], families: true }],
   },
   {
@@ -5216,7 +5216,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ne", types: ["float", "float"], families: true }],
   },
   {
@@ -5236,7 +5236,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "lt", types: ["float", "float"], families: true }],
   },
   {
@@ -5256,7 +5256,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "gt", types: ["float", "float"], families: true }],
   },
   {
@@ -5276,7 +5276,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "le", types: ["float", "float"], families: true }],
   },
   {
@@ -5296,7 +5296,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ge", types: ["float", "float"], families: true }],
   },
   {
@@ -5316,7 +5316,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_distinct_from", types: ["float", "float"], families: true }],
   },
   {
@@ -5336,7 +5336,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_not_distinct_from", types: ["float", "float"], families: true }],
   },
   {
@@ -5356,7 +5356,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "like", types: ["text", "text"], families: true }],
   },
   {
@@ -5376,7 +5376,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "ilike", types: ["text", "text"], families: true }],
   },
   {
@@ -5433,7 +5433,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_null", types: ["any"], families: true }],
   },
   {
@@ -5450,7 +5450,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "is_not_null", types: ["any"], families: true }],
   },
   {
@@ -5470,7 +5470,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "add", types: ["decimal", "decimal"], families: true }],
   },
   {
@@ -5490,7 +5490,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "sub", types: ["decimal", "decimal"], families: true }],
   },
   {
@@ -5510,7 +5510,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "mul", types: ["decimal", "decimal"], families: true }],
   },
   {
@@ -5530,7 +5530,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "div", types: ["decimal", "decimal"], families: true }],
   },
   {
@@ -5550,7 +5550,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "mod", types: ["decimal", "decimal"], families: true }],
   },
   {
@@ -5567,7 +5567,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "neg", types: ["decimal"], families: true }],
   },
   {
@@ -5587,7 +5587,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "add", types: ["float", "float"], families: true }],
   },
   {
@@ -5607,7 +5607,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "sub", types: ["float", "float"], families: true }],
   },
   {
@@ -5627,7 +5627,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "mul", types: ["float", "float"], families: true }],
   },
   {
@@ -5647,7 +5647,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "div", types: ["float", "float"], families: true }],
   },
   {
@@ -5667,7 +5667,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "mod", types: ["float", "float"], families: true }],
   },
   {
@@ -5684,7 +5684,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "neg", types: ["float"], families: true }],
   },
   {
@@ -5704,7 +5704,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "add", types: ["interval", "interval"], families: true }],
   },
   {
@@ -5724,7 +5724,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "sub", types: ["interval", "interval"], families: true }],
   },
   {
@@ -5741,7 +5741,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "neg", types: ["interval"], families: true }],
   },
   {
@@ -5761,7 +5761,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "add", types: ["timestamp", "interval"], families: true }],
   },
   {
@@ -5781,7 +5781,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "add", types: ["interval", "timestamp"], families: true }],
   },
   {
@@ -5801,7 +5801,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "sub", types: ["timestamp", "interval"], families: true }],
   },
   {
@@ -5821,7 +5821,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "add", types: ["timestamptz", "interval"], families: true }],
   },
   {
@@ -5841,7 +5841,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "add", types: ["interval", "timestamptz"], families: true }],
   },
   {
@@ -5861,7 +5861,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "sub", types: ["timestamptz", "interval"], families: true }],
   },
   {
@@ -5881,7 +5881,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "sub", types: ["timestamp", "timestamp"], families: true }],
   },
   {
@@ -5901,7 +5901,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "sub", types: ["timestamptz", "timestamptz"], families: true }],
   },
   {
@@ -5921,7 +5921,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "mul", types: ["interval", "f64"], families: false }],
   },
   {
@@ -5941,7 +5941,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "mul", types: ["f64", "interval"], families: false }],
   },
   {
@@ -5961,7 +5961,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "div", types: ["interval", "f64"], families: false }],
   },
   {
@@ -5981,7 +5981,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "add", types: ["date", "integer"], families: true }],
   },
   {
@@ -6001,7 +6001,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "add", types: ["integer", "date"], families: true }],
   },
   {
@@ -6021,7 +6021,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "sub", types: ["date", "integer"], families: true }],
   },
   {
@@ -6041,7 +6041,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "sub", types: ["date", "date"], families: true }],
   },
   {
@@ -6061,7 +6061,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "add", types: ["date", "interval"], families: true }],
   },
   {
@@ -6081,7 +6081,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "add", types: ["interval", "date"], families: true }],
   },
   {
@@ -6101,7 +6101,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "sub", types: ["date", "interval"], families: true }],
   },
   {
@@ -6121,7 +6121,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "sub", types: ["time", "time"], families: true }],
   },
   {
@@ -6141,7 +6141,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "add", types: ["time", "interval"], families: true }],
   },
   {
@@ -6161,7 +6161,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "add", types: ["interval", "time"], families: true }],
   },
   {
@@ -6181,7 +6181,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "sub", types: ["time", "interval"], families: true }],
   },
   {
@@ -6201,7 +6201,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "add", types: ["date", "time"], families: true }],
   },
   {
@@ -6221,7 +6221,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "add", types: ["time", "date"], families: true }],
   },
   {
@@ -6241,7 +6241,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "range_union", types: ["anyrange", "anyrange"], families: true }],
   },
   {
@@ -6261,7 +6261,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "range_difference", types: ["anyrange", "anyrange"], families: true }],
   },
   {
@@ -6281,7 +6281,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "range_intersect", types: ["anyrange", "anyrange"], families: true }],
   },
   {
@@ -6383,7 +6383,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "contains", types: ["anyarray", "anyarray"], families: true }],
   },
   {
@@ -6403,7 +6403,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "contained_by", types: ["anyarray", "anyarray"], families: true }],
   },
   {
@@ -6423,7 +6423,7 @@ export const ENGINE_KERNEL_ROWS: readonly EngineKernelRow[] = [
     resultByteUnit: "",
     resultByteCost: 0,
     keepsInputs: false,
-    host: false,
+    host: true,
     builtin: [{ name: "overlaps", types: ["anyarray", "anyarray"], families: true }],
   },
   {

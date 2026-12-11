@@ -778,6 +778,17 @@ file = "expr/unknown_function_args.test"
 sql = "SELECT round(NULL, 2)"
 reason = "jed: round has (decimal, integer), (integer, integer), and (float, integer) rows, so a bare NULL first argument cannot decide among them: 42725 (functions.md §9.1). PostgreSQL has only round(numeric, integer) for two arguments and returns a numeric NULL. The catalogs differ (jed's integer rows stand in for PG's implicit int-to-numeric cast; round(float, integer) is a jed extension), and jed applies no preferred-type or same-as-known-argument heuristic, which here would pick an overload PostgreSQL does not have."
 
+# --- expr/unknown_operator_operand.test: time + an unknown operand.
+[[override]]
+file = "expr/unknown_operator_operand.test"
+sql = "SELECT TIME '03:04:05' + NULL"
+reason = "jed: the `+` operators beside a time take an interval, a date or a time (time + date, time + interval, interval + time …), so an unknown operand spans categories and no operator is best: 42725 (builtin-registration.md §8 item 18). PostgreSQL's last oper_select_candidate step assumes the unknown is a time and keeps the candidates that accept a time there by an implicit cast: only time + interval does, through PostgreSQL's implicit time -> interval cast, so it returns a time NULL. jed keeps time -> interval explicit (time.md §9, casts.toml), so no candidate accepts a time there."
+
+[[override]]
+file = "expr/unknown_operator_operand.test"
+sql = "SELECT NULL + TIME '03:04:05'"
+reason = "jed: as `TIME '03:04:05' + NULL` — the `+` operators beside a time span categories, so an unknown operand is 42725. PostgreSQL reaches interval + time through its implicit time -> interval cast; jed keeps that cast explicit (time.md §9)."
+
 # --- expr/unknown_poly_args.test: a bare NULL range argument with no multirange overloads.
 [[override]]
 file = "expr/unknown_poly_args.test"

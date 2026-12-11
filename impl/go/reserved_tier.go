@@ -56,12 +56,6 @@ type reservedTier struct {
 	// Each maps a name to its hook.
 	scalarHooks map[string]resolverHookID
 	setHooks    map[string]resolverHookID
-	// opKernels indexes the operator rows' kernels at the concrete argument types each row runs at
-	// (attachRowKernels; builtin-registration.md §7 step 6c item 1 (b)).
-	opKernels map[opKernelKey]*rowKernel
-	// binOpKernels is opKernels' entries for the arithmetic and comparison operators (opAdd … opGe)
-	// by their binaryOp, so resolving the commonest operators reads an array rather than hashing.
-	binOpKernels *[opGe + 1][scalarTime + 1][scalarTime + 1]*rowKernel
 	// fnEntries are the reserved component's scalar function registrations — every function row an
 	// engine kernel implements, registered through RegisterFunction naming its kernel
 	// (registerReservedFunctions, builtin-registration.md §7 step 6c item 3) — in registration
@@ -82,13 +76,6 @@ type reservedTier struct {
 	ops         []hostOperatorEntry
 	opFns       []hostFuncEntry
 	opsBySymbol map[string][]int
-}
-
-// opKernelKey is an operator row's name and the scalar types it runs at (b is scalarNone for a
-// unary row).
-type opKernelKey struct {
-	name string
-	a, b scalarType
 }
 
 // reservedName is what the reserved tier registers under one name.
@@ -276,7 +263,6 @@ func (t *reservedTier) attachRowKernels() {
 			}
 		}
 	}
-	t.indexOperatorKernels()
 }
 
 // attachWindowKernel attaches window kernel k to the [[window]] row call forms its builtin entries
@@ -400,68 +386,6 @@ func (w *windowDesc) kernelAt(args int) *windowKernel {
 	panic("BUG: catalog window function " + w.Name + " has no kernel of its call form")
 }
 
-// indexOperatorKernels indexes every operator row with concrete argument families by the scalar
-// type tuples it runs at: every tuple of its families' types, PostgreSQL's per-pair operators
-// (builtin-registration.md §8 item 14; verify.rb check 28's tuples). A polymorphic row is looked up
-// by its families (polyKernel).
-func (t *reservedTier) indexOperatorKernels() {
-	t.opKernels = map[opKernelKey]*rowKernel{}
-	t.binOpKernels = new([opGe + 1][scalarTime + 1][scalarTime + 1]*rowKernel)
-	binOps := map[string]binaryOp{}
-	for op := opAdd; op <= opGe; op++ {
-		binOps[op.catalogName()] = op
-	}
-	members := func(fam string) []scalarType {
-		var out []scalarType
-		for st := scalarInt16; st <= scalarTime; st++ {
-			if familyMatches(fam, resolvedTypeOf(st)) {
-				out = append(out, st)
-			}
-		}
-		return out
-	}
-	for _, o := range t.operators {
-		if o.Kind == "function" || isPolymorphicRow(o) {
-			continue
-		}
-		var tuples [][2]scalarType
-		switch {
-		case len(o.ArgTypes) == 2:
-			// A row narrowed to one type tuple (catalog.toml arg_types: interval * f64).
-			a, aok := scalarTypeFromName(o.ArgTypes[0])
-			b, bok := scalarTypeFromName(o.ArgTypes[1])
-			if !aok || !bok {
-				panic("BUG: catalog operator " + o.Name + " names an unknown arg_types type")
-			}
-			tuples = append(tuples, [2]scalarType{a, b})
-		case o.Arity == 1:
-			for _, a := range members(o.ArgFamilies[0]) {
-				tuples = append(tuples, [2]scalarType{a, scalarNone})
-			}
-		default:
-			for _, a := range members(o.ArgFamilies[0]) {
-				for _, b := range members(o.ArgFamilies[1]) {
-					tuples = append(tuples, [2]scalarType{a, b})
-				}
-			}
-		}
-		for _, tu := range tuples {
-			tys := []resolvedType{resolvedTypeOf(tu[0])}
-			if tu[1] != scalarNone {
-				tys = append(tys, resolvedTypeOf(tu[1]))
-			}
-			rk := o.kernelAt(tys)
-			if rk == nil {
-				panic("BUG: catalog operator " + o.Name + " has no engine kernel at one of its type tuples")
-			}
-			t.opKernels[opKernelKey{name: o.Name, a: tu[0], b: tu[1]}] = rk
-			if op, ok := binOps[o.Name]; ok && o.Arity == 2 {
-				t.binOpKernels[op][tu[0]][tu[1]] = rk
-			}
-		}
-	}
-}
-
 // isPolymorphicRow reports a row with a polymorphic argument family (any, anyarray, …).
 func isPolymorphicRow(o *operatorDesc) bool {
 	for _, f := range o.ArgFamilies {
@@ -470,83 +394,6 @@ func isPolymorphicRow(o *operatorDesc) bool {
 		}
 	}
 	return false
-}
-
-// operatorKernel is the kernel of operator row name (catalog.toml's internal name: "add", "eq", …)
-// of arity 1 or 2 at the operand types, with b ignored for a unary row; nil when no row of name
-// runs at them (a comparison over a type the catalog has no row for, compared by its type's order,
-// D8). A bare NULL operand (rtNull) takes the row its sibling's type and, unless scalarNone, the
-// call's result type select — the first such row in catalog order; with no typed operand there is
-// none.
-func (t *reservedTier) operatorKernel(name string, arity int, a, b resolvedType, result scalarType) *rowKernel {
-	as, aok := resolvedToScalar(a)
-	bs, bok := scalarNone, true
-	unary := arity == 1
-	if !unary {
-		bs, bok = resolvedToScalar(b)
-	}
-	if aok && bok {
-		return t.opKernels[opKernelKey{name: name, a: as, b: bs}]
-	}
-	aNull, bNull := a.kind == rtNull, !unary && b.kind == rtNull
-	if (aNull && (unary || bNull)) || (!aok && !aNull) || (!bok && !bNull) {
-		return nil
-	}
-	for _, o := range t.byName[name] {
-		if o.Kind == "function" || len(o.ArgFamilies) != o.Arity || isPolymorphicRow(o) {
-			continue
-		}
-		if (o.Arity == 1) != unary {
-			continue
-		}
-		tys := []resolvedType{a, b}[:o.Arity]
-		match := true
-		for j, ty := range tys {
-			match = match && (ty.kind == rtNull || familyMatches(o.ArgFamilies[j], ty))
-		}
-		if !match {
-			continue
-		}
-		// The NULL operand assumes its sibling's type when its slot admits it (PostgreSQL's unknown
-		// operand), else its family's first type.
-		bound := make([]resolvedType, len(tys))
-		for j, ty := range tys {
-			bound[j] = ty
-			if ty.kind == rtNull {
-				if o.Arity == 2 && tys[1-j].kind != rtNull && familyMatches(o.ArgFamilies[j], tys[1-j]) {
-					bound[j] = tys[1-j]
-				} else if st, ok := familyParamType(o.ArgFamilies[j]); ok {
-					bound[j] = resolvedTypeOf(st)
-				}
-			}
-		}
-		if result != scalarNone && scalarResultType(o.Result, bound) != result {
-			continue
-		}
-		return o.kernelAt(bound)
-	}
-	return nil
-}
-
-// binaryOpKernel is operatorKernel for an arithmetic or comparison operator (opAdd … opGe), read
-// from the dense index when both operands are typed.
-func (t *reservedTier) binaryOpKernel(op binaryOp, a, b resolvedType, result scalarType) *rowKernel {
-	if as, ok := resolvedToScalar(a); ok && as <= scalarTime {
-		if bs, ok := resolvedToScalar(b); ok && bs <= scalarTime {
-			return t.binOpKernels[op][as][bs]
-		}
-	}
-	return t.operatorKernel(op.catalogName(), 2, a, b, result)
-}
-
-// polyKernel is the kernel of the polymorphic operator row name whose argument families are fams.
-func (t *reservedTier) polyKernel(name string, fams ...string) *rowKernel {
-	for _, o := range t.byName[name] {
-		if o.Kind != "function" && slices.Equal(o.ArgFamilies, fams) {
-			return &o.kernels[0]
-		}
-	}
-	panic("BUG: no catalog operator " + name + " over " + strings.Join(fams, ", "))
 }
 
 // soleKernel is the kernel of operator row name, the name's only row (the connectives, the null

@@ -452,11 +452,17 @@ PostgreSQL's implicit or assignment cast of the constant would:
   `1000 + 1` is `i32 + i32`, and `2147483647 + 1` overflows `i32` (`22003`), all as in
   PostgreSQL. A *computed* result outside the result type traps `22003` at run time (`small +
   small` over `i16`). Beside a float operand a numeric literal (integer or decimal) is `f64`
-  (float.md §4), as an integer or decimal value is cast to `f64` there (float.md §6). A `NULL`, string literal or parameter operand is PostgreSQL's unknown and
-  assumes the other operand's type; a parameter beside an integer literal takes the literal's
-  type, beside a decimal literal `decimal` ([api.md](api.md) §5). An arithmetic operator whose
-  every operand is a bare string literal or `NULL` (`NULL + NULL`, `-'1'`) is PostgreSQL's
-  `42725` "operator is not unique" ([error-fields.md](error-fields.md) §11.7). A **string
+  (float.md §4), as an integer or decimal value is cast to `f64` there (float.md §6). A `NULL`, string literal or parameter operand is PostgreSQL's unknown,
+  and the operator is chosen as PostgreSQL's `oper_select_candidate` chooses it
+  ([builtin-registration.md](builtin-registration.md) §8 item 18): an operator taking the other
+  operand's type for both wins (`i16col + NULL` is `i16 + i16`, `date - NULL` is `date - date`);
+  otherwise the implicit-coercion pass over the symbol's operators decides, and candidates that
+  span categories are `42725` (`date + NULL`, `time + NULL`; PostgreSQL reaches `time + interval`
+  through its implicit `time → interval` cast, which jed keeps explicit, time.md §9). A parameter
+  beside an integer literal takes the literal's type, beside a decimal literal `decimal`
+  ([api.md](api.md) §5). An arithmetic operator whose every operand is unknown (`NULL + NULL`,
+  `-'1'`, `NULL + $1`, `- $1`) is PostgreSQL's `42725` "operator is not unique"
+  ([error-fields.md](error-fields.md) §11.7). A **string
   literal** beside a `timestamp`/`timestamptz` operand is resolved against the candidate
   operators as PostgreSQL resolves the unknown-typed literal: under `-` it assumes the sibling's
   type (`ts - '2023-01-01'` is a timestamp difference), and under `+` it is **`interval`** (`ts +
