@@ -224,10 +224,12 @@ func hostLiteralConst(s *scope, e *hostTypeEntry, arg exprNode, params *paramTyp
 	if node, ok := hostClockLiteral(e, arg.Literal.Str, params); ok {
 		return node, nil
 	}
-	v, err := parseHostIn(e, arg.Literal.Str, sessionProp(s, e))
+	iz := sessionZone(s, e)
+	v, err := parseHostIn(e, arg.Literal.Str, iz)
 	if err != nil {
 		return nil, positionError(err, exprLocation(arg))
 	}
+	noteSessionZone(params, iz)
 	if v.kind != ValHost {
 		return valueToRExpr(v), nil
 	}
@@ -240,7 +242,8 @@ func hostLiteralConst(s *scope, e *hostTypeEntry, arg exprNode, params *paramTyp
 // time's or an interval's, its own constant (reConstDate, reConstTime, reConstInterval) as its
 // scalar's was.
 func hostConstNode(v Value) *rExpr {
-	if v.kind == ValJSONPath || v.kind == ValTime || v.kind == ValInterval || v.kind == ValDate || v.kind == ValTimestamp {
+	if v.kind == ValJSONPath || v.kind == ValTime || v.kind == ValInterval || v.kind == ValDate || v.kind == ValTimestamp ||
+		v.kind == ValTimestamptz {
 		return valueToRExpr(v)
 	}
 	return &rExpr{kind: reConstHost, cHost: v}
@@ -966,6 +969,11 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 			r, t, err := resolveCastToTimestamp(s, h, e, ag, params)
 			return r, t, true, err
 		}
+		if h == timestamptzHostType {
+			// A cast into timestamptz (timestamp.md §3, timezones.md §9.3), its typmod the codec's.
+			r, t, err := resolveCastToTimestamptz(s, h, e, ag, params)
+			return r, t, true, err
+		}
 		if h == dateHostType {
 			// A cast into date (date.md §6).
 			r, t, err := resolveCastToDate(s, h, e, ag, params)
@@ -1327,9 +1335,9 @@ func castFromRefusal(k ValueKind, target string) error {
 		// A cast from a date to anything but text, bpchar, timestamp, timestamptz and date is
 		// deferred (date.md §6).
 		return newError(FeatureNotSupported, "casting from a date type is not supported yet")
-	case ValTimestamp:
-		// A cast from a timestamp to anything but text, bpchar, the datetime types and itself is
-		// deferred (timestamp.md §3).
+	case ValTimestamp, ValTimestamptz:
+		// A cast from a timestamp or a timestamptz to anything but text, bpchar, the datetime types
+		// and itself is deferred (timestamp.md §3).
 		return newError(FeatureNotSupported, "casting from a timestamp type is not supported yet")
 	}
 	panic("BUG: no cast refusal for this value kind")

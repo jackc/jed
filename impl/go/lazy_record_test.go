@@ -55,7 +55,7 @@ func TestInlineBodySpanMatchesDecode(t *testing.T) {
 		{scalarColType(carrierVarbytes), ByteaValue([]byte{0, 1, 2, 255, 254})},
 		{hostColType(uuidHostType), UUIDValue(bytes.Repeat([]byte{7}, 16))},
 		{hostColType(timestampHostType), TimestampValue(1700000000000000)},
-		{scalarColType(scalarTimestamptz), TimestamptzValue(-42)},
+		{hostColType(timestamptzHostType), TimestamptzValue(-42)},
 		{hostColType(dateHostType), DateValue(-19000)},
 		{hostColType(intervalHostType), IntervalValue(Interval{Months: 14, Days: -3, Micros: 123456})},
 		{scalarColType(scalarFloat64), Float64Value(3.141592653589793)},

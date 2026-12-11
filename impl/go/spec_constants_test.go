@@ -538,7 +538,7 @@ func TestRegistryCoversCatalog(t *testing.T) {
 		case "timestamp":
 			return timestampRT
 		case "timestamptz":
-			return resolvedType{kind: rtTimestamptz}
+			return timestamptzRT
 		case "time":
 			return timeRT
 		case "text":
@@ -727,7 +727,7 @@ func TestIsFixedWidthPartitionsWidthBytes(t *testing.T) {
 			t.Errorf("%v should be variable-width", st)
 		}
 	}
-	for _, st := range []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarBool, carrierBytes, scalarTimestamptz, scalarFloat32, scalarFloat64, carrierInterval} {
+	for _, st := range []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarBool, carrierBytes, scalarFloat32, scalarFloat64, carrierInterval} {
 		if !st.IsFixedWidth() {
 			t.Errorf("%v should be fixed-width", st)
 		}

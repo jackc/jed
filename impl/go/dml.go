@@ -199,8 +199,6 @@ func resolvedToKeyType(rt resolvedType) (dataType, bool) {
 		return scalarT(scalarBpchar), true
 	case rtDecimal:
 		return scalarT(scalarDecimal), true
-	case rtTimestamptz:
-		return scalarT(scalarTimestamptz), true
 	case rtEnum:
 		// An enum keys by its label's sort key (encoding.md §2.17).
 		return enumT(rt.enum.Name), true

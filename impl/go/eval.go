@@ -1105,10 +1105,10 @@ func resolveScalarAssign(s *scope, e exprNode, colTy scalarType, col string, par
 const maxVarcharLen uint64 = 10485760
 
 // resolveTypeAndTypmod resolves a scalar type name + optional type modifier, returning the type and
-// its typmod: the decimal numeric(p,s) (decimal), the varchar(n) max length (text —
-// spec/design/types.md §15), or the timestamp precision / interval qualifier and precision
-// (spec/design/timestamp.md §8, interval.md §6.1). At most one part is ever set (each belongs to its
-// own types); a typmod on any other type is 0A000.
+// its typmod: the decimal numeric(p,s) (decimal) or the varchar(n) max length (text —
+// spec/design/types.md §15). At most one part is ever set (each belongs to its own types); a typmod
+// on any other type is 0A000 (a datetime's precision and an interval's qualifier are its codec's —
+// builtin-registration.md §3.6 item 5).
 func resolveTypeAndTypmod(name string, tm *typeMod) (scalarType, typmod, error) {
 	ty, ok := scalarTypeFromName(name)
 	if !ok {
@@ -1135,13 +1135,6 @@ func resolveTypeAndTypmod(name string, tm *typeMod) (scalarType, typmod, error) 
 			return 0, typmod{}, err
 		}
 		return ty, typmod{VarcharLen: vl}, nil
-	}
-	if ty.IsTimestamptz() || ty.IsInterval() {
-		t, err := validateTemporalTypmod(tm)
-		if err != nil {
-			return 0, typmod{}, err
-		}
-		return ty, typmod{Temporal: t}, nil
 	}
 	return 0, typmod{}, newError(FeatureNotSupported,
 		"a type modifier is not supported for type "+ty.CanonicalName())
@@ -5288,15 +5281,8 @@ func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *tempo
 		}
 		return IntValue(n), nil
 	}
-	// timestamp(p) / timestamptz(p) / a qualified interval over a value already of the type (the
-	// typmod scaling cast — timestamp.md §8, interval.md §6.1).
-	if v.kind == ValTimestamptz && target.IsTimestamptz() {
-		m, err := adjustTimestampTypmod(v.num, temporal)
-		if err != nil {
-			return Value{}, err
-		}
-		return TimestamptzValue(m), nil
-	}
+	// A qualified interval over a value already of the type (the typmod scaling cast — interval.md
+	// §6.1).
 	if v.kind == ValInterval && target.IsInterval() {
 		iv, err := adjustIntervalTypmod(v.interval(), temporal)
 		if err != nil {
@@ -5835,7 +5821,7 @@ func arrayHasScalarElems(a *ArrayVal, to *colType) bool {
 		case ValTimestamp:
 			ok = to.Host != nil && to.Host.valueKind == ValTimestamp
 		case ValTimestamptz:
-			ok = sc.IsTimestamptz()
+			ok = to.Host != nil && to.Host.valueKind == ValTimestamptz
 		case ValInterval:
 			ok = sc.IsInterval()
 		case ValTime:

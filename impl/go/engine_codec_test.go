@@ -17,6 +17,10 @@ func TestEngineCodecsBound(t *testing.T) {
 		if !c.bound() {
 			t.Errorf("codec %s has no binder", c.row.name)
 		}
+		// The row's session_input is a zone input: the codec reads the session's time zone.
+		if c.row.sessionInput != (c.zoneInput != nil) {
+			t.Errorf("codec %s: session_input %v, zone input bound %v", c.row.name, c.row.sessionInput, c.zoneInput != nil)
+		}
 	}
 	for _, ty := range builtinTypes {
 		c := engineCodecNamed(ty.codec)

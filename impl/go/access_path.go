@@ -3522,8 +3522,6 @@ func ginValueFits(ct colType, v Value) bool {
 		return s == scalarBool
 	case ValDecimal:
 		return s == scalarDecimal
-	case ValTimestamptz:
-		return s == scalarTimestamptz
 	case ValFloat32:
 		return s == scalarFloat32
 	case ValFloat64:
@@ -4206,7 +4204,8 @@ func isConstSource(e *rExpr, pkType scalarType, siblingColumns columnRanges) boo
 		// A timestamp constant pairs only with a timestamp key, which seeks by its class's carrier.
 		return pkType == hostClassCarrier(timestampHostType.class())
 	case reConstTimestamptz:
-		return pkType.IsTimestamptz()
+		// A timestamptz constant pairs only with a timestamptz key, which seeks by its class's carrier.
+		return pkType == hostClassCarrier(timestamptzHostType.class())
 	case reConstDate:
 		// A date constant pairs only with a date key, which seeks by its class's carrier.
 		return pkType == hostClassCarrier(dateHostType.class())

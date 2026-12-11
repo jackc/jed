@@ -165,8 +165,6 @@ func rangeElemOfResolved(t *resolvedType) (rangeElem, bool) {
 		return rangeElemNamed(t.intTy.CanonicalName())
 	case rtDecimal:
 		return rangeElemNamed(scalarDecimal.CanonicalName())
-	case rtTimestamptz:
-		return rangeElemNamed(scalarTimestamptz.CanonicalName())
 	}
 	return 0, false
 }

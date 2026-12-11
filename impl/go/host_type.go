@@ -405,6 +405,9 @@ type hostTypeEntry struct {
 	sessionInput     func(text string, prop *propertyTable, m *costMeter) (string, error)
 	castIdentityBare bool
 	castRefusal      SQLState
+	// zoneInput is its codec's input under the session's time zone (timestamptz's, engineCodec); nil
+	// for every other entry.
+	zoneInput func(text string, iz *inputZone) (int64, error)
 	// selectLiteral and storedValid are its codec's (engineCodec): a bare string literal an INSERT
 	// ... SELECT list projects adapts to it, and the range its stored integer-class body must hold.
 	selectLiteral bool
@@ -678,6 +681,7 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 	e.stringInput, e.stringOutput, e.valueKind = c.stringInput, c.stringOutput, c.valueKind
 	e.jsonbInput, e.jsonbOutput = c.jsonbInput, c.jsonbOutput
 	e.sessionInput, e.castIdentityBare, e.castRefusal = c.sessionInput, c.castIdentityBare, c.castRefusal
+	e.zoneInput = c.zoneInput
 	e.selectLiteral, e.storedValid, e.inlineTypmod = c.selectLiteral, c.storedValid, c.inlineTypmod
 	e.declTypmodIn, e.typmodInput, e.clockLiteral = c.declTypmod, c.typmodInput, c.clockLiteral
 	e.decimalInput, e.decimalOutput = c.decimalInput, c.decimalOutput
@@ -732,8 +736,6 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 		return i32HostType
 	case scalarInt64:
 		return i64HostType
-	case scalarTimestamptz:
-		return timestamptzHostType
 	case scalarFloat32:
 		return f32HostType
 	case scalarFloat64:
@@ -896,6 +898,9 @@ var dateHostRef = scalarlessRefs[dateHostType]
 // timestampHostRef is the one persisted reference of a timestamp column, field or element type.
 var timestampHostRef = scalarlessRefs[timestampHostType]
 
+// timestamptzHostRef is the one persisted reference of a timestamptz column, field or element type.
+var timestamptzHostRef = scalarlessRefs[timestamptzHostType]
+
 // byteaRT is bytea's resolved type.
 var byteaRT = resolvedType{kind: rtHost, host: byteaHostType}
 
@@ -937,24 +942,22 @@ func init() {
 	}
 }
 
-// The inline preloaded types' persisted references: an integer, temporal, boolean, float, string,
-// decimal, interval or json column, field or element type is bound to its entry, its scalar carried
-// beside it (dataType.Scalar), so every scalar accessor reads the entry's own type, never its class's
-// carrier (date is never i32; timestamp and timestamptz are never i64; f32 is never f64; text
-// is never bpchar, nor either bytea; json and jsonpath are never text or bytea, and json is never
-// jsonb). A varchar(n) or char(n), a numeric(p,s) and an interval qualifier or
-// precision keep their typmods in the column's, as before: the reference is the type's alone.
+// The role types' persisted references: an integer, boolean, float, string or decimal column, field
+// or element type is bound to its entry, its scalar carried beside it (dataType.Scalar), so every
+// scalar accessor reads the entry's own type, never its class's carrier (f32 is never f64; text is
+// never bpchar, nor either bytea). A varchar(n) or char(n) and a numeric(p,s) keep their typmods in
+// the column's, as before: the reference is the type's alone. Every other built-in's is
+// scalarlessRefs's (builtin-registration.md §3.6 item 5).
 var (
-	i16HostRef         = &hostTypeRef{Name: "i16", ClassCode: i16HostType.classCode, entry: i16HostType}
-	i32HostRef         = &hostTypeRef{Name: "i32", ClassCode: i32HostType.classCode, entry: i32HostType}
-	i64HostRef         = &hostTypeRef{Name: "i64", ClassCode: i64HostType.classCode, entry: i64HostType}
-	timestamptzHostRef = &hostTypeRef{Name: "timestamptz", ClassCode: timestamptzHostType.classCode, entry: timestamptzHostType}
-	boolHostRef        = &hostTypeRef{Name: "boolean", ClassCode: boolHostType.classCode, entry: boolHostType}
-	f32HostRef         = &hostTypeRef{Name: "f32", ClassCode: f32HostType.classCode, entry: f32HostType}
-	f64HostRef         = &hostTypeRef{Name: "f64", ClassCode: f64HostType.classCode, entry: f64HostType}
-	textHostRef        = &hostTypeRef{Name: "text", ClassCode: textHostType.classCode, entry: textHostType}
-	bpcharHostRef      = &hostTypeRef{Name: "bpchar", ClassCode: bpcharHostType.classCode, entry: bpcharHostType}
-	decimalHostRef     = &hostTypeRef{Name: "decimal", ClassCode: decimalHostType.classCode, entry: decimalHostType}
+	i16HostRef     = &hostTypeRef{Name: "i16", ClassCode: i16HostType.classCode, entry: i16HostType}
+	i32HostRef     = &hostTypeRef{Name: "i32", ClassCode: i32HostType.classCode, entry: i32HostType}
+	i64HostRef     = &hostTypeRef{Name: "i64", ClassCode: i64HostType.classCode, entry: i64HostType}
+	boolHostRef    = &hostTypeRef{Name: "boolean", ClassCode: boolHostType.classCode, entry: boolHostType}
+	f32HostRef     = &hostTypeRef{Name: "f32", ClassCode: f32HostType.classCode, entry: f32HostType}
+	f64HostRef     = &hostTypeRef{Name: "f64", ClassCode: f64HostType.classCode, entry: f64HostType}
+	textHostRef    = &hostTypeRef{Name: "text", ClassCode: textHostType.classCode, entry: textHostType}
+	bpcharHostRef  = &hostTypeRef{Name: "bpchar", ClassCode: bpcharHostType.classCode, entry: bpcharHostType}
+	decimalHostRef = &hostTypeRef{Name: "decimal", ClassCode: decimalHostType.classCode, entry: decimalHostType}
 )
 
 // clone copies an entry's registration (not its interned id).
@@ -965,6 +968,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		boolInput: e.boolInput, boolOutput: e.boolOutput, floatInput: e.floatInput, floatOutput: e.floatOutput,
 		stringInput: e.stringInput, stringOutput: e.stringOutput, valueKind: e.valueKind, jsonbInput: e.jsonbInput, jsonbOutput: e.jsonbOutput,
 		sessionInput: e.sessionInput, castIdentityBare: e.castIdentityBare, castRefusal: e.castRefusal,
+		zoneInput:     e.zoneInput,
 		selectLiteral: e.selectLiteral, storedValid: e.storedValid, inlineTypmod: e.inlineTypmod,
 		declTypmodIn: e.declTypmodIn, typmodInput: e.typmodInput, clockLiteral: e.clockLiteral,
 		decimalInput: e.decimalInput, decimalOutput: e.decimalOutput, intervalInput: e.intervalInput, intervalOutput: e.intervalOutput,
@@ -1019,11 +1023,10 @@ type hostSigType struct {
 	host   *hostTypeEntry
 }
 
-// scalarSig is a built-in scalar's signature type: an inline preloaded type's signature (every
-// built-in scalar's: an integer's, a temporal type's, boolean's, a float's, a string type's,
-// decimal's, interval's, a json type's) is its scalar, which names its preloaded entry
-// (preloadedOfScalar): its values reach a host function inline. A body-held preloaded type (uuid,
-// bytea) has no scalar (builtin-registration.md §3.6 item 5); its signature is hostSig's.
+// scalarSig is a built-in scalar's signature type: a role type's signature (an integer's,
+// boolean's, a float's, a string type's, decimal's) is its scalar, which names its preloaded entry
+// (preloadedOfScalar): its values reach a host function inline. Every other built-in has no scalar
+// (builtin-registration.md §3.6 item 5); its signature is hostSig's.
 func scalarSig(s scalarType) hostSigType {
 	return hostSigType{scalar: s}
 }
@@ -1450,13 +1453,13 @@ func (e *hostTypeEntry) clockSpecial(text string) bool {
 }
 
 // readUnderTypmod reads text as a value of the type under declared typmod tm: its codec's typmod input
-// where it has one (an interval under its qualifier, interval.md §6.1), else its input in session
-// prop with the typmod then applied (timestamp(p) and time(p) round, timestamp.md §8).
-func (e *hostTypeEntry) readUnderTypmod(text string, tm typmod, prop *propertyTable) (Value, error) {
+// where it has one (an interval under its qualifier, interval.md §6.1), else its input in session iz
+// with the typmod then applied (timestamp(p) and time(p) round, timestamp.md §8).
+func (e *hostTypeEntry) readUnderTypmod(text string, tm typmod, iz *inputZone) (Value, error) {
 	if e.typmodInput != nil && tm != (typmod{}) {
 		return e.typmodInput(text, tm)
 	}
-	v, err := parseHostIn(e, text, prop)
+	v, err := parseHostIn(e, text, iz)
 	if err != nil {
 		return Value{}, err
 	}
@@ -1788,27 +1791,48 @@ func (e *hostTypeEntry) checkBytes(m int) error {
 	return nil
 }
 
-// parseHostIn is parseHost for a cast or a literal read in a session whose casing table is prop (nil:
-// the ASCII table): a type whose codec has a session input (jsonpath's, builtin-registration.md §3.6
-// item 5) reads text under prop, unmetered; any other type is parseHost.
-func parseHostIn(e *hostTypeEntry, text string, prop *propertyTable) (Value, error) {
-	if e.sessionInput == nil {
-		return parseHost(e, text)
+// parseHostIn is parseHost for a cast, a literal, a store or a bound parameter read in session iz
+// (nil: none — the ASCII casing table, UTC): a type whose codec reads the session
+// (builtin-registration.md §3.6 item 5) reads text under it — jsonpath's compile under iz's casing
+// table, unmetered; timestamptz's offset-less wall clock in iz's zone, the consult recorded in iz
+// (timezones.md §9.3); any other type is parseHost.
+func parseHostIn(e *hostTypeEntry, text string, iz *inputZone) (Value, error) {
+	switch {
+	case e.zoneInput != nil && iz != nil:
+		n, err := e.zoneInput(text, iz)
+		if err != nil {
+			return Value{}, hostInputErr(e, text, err)
+		}
+		return hostIntValueOf(e, n), nil
+	case e.sessionInput != nil:
+		s, err := e.sessionInput(text, izProp(iz), nil)
+		if err != nil {
+			return Value{}, hostInputErr(e, text, err)
+		}
+		return Value{kind: e.valueKind, ref: s}, nil
 	}
-	s, err := e.sessionInput(text, prop, nil)
-	if err != nil {
-		return Value{}, hostInputErr(e, text, err)
-	}
-	return Value{kind: e.valueKind, ref: s}, nil
+	return parseHost(e, text)
 }
 
-// sessionProp is the session's casing table for a literal read of e in scope s, nil when e's input
-// reads no session (only a codec with a session input reads it).
-func sessionProp(s *scope, e *hostTypeEntry) *propertyTable {
-	if e.sessionInput == nil || s == nil || s.catalog == nil {
+// readsSession reports a type whose input reads the session (its casing table or its time zone):
+// a codec with a session input or a zone input.
+func (e *hostTypeEntry) readsSession() bool { return e.sessionInput != nil || e.zoneInput != nil }
+
+// sessionZone is the session input context for a literal read of e in scope s, nil when e's input
+// reads no session (only a codec with a session or a zone input reads it). A caller notes the zone
+// consult it records (noteSessionZone).
+func sessionZone(s *scope, e *hostTypeEntry) *inputZone {
+	if !e.readsSession() || s == nil || s.catalog == nil {
 		return nil
 	}
-	return s.catalog.session.env.propertyTable()
+	return s.catalog.inputZone()
+}
+
+// noteSessionZone records a literal read's zone consult in params (noteInputZone); nil-safe in both.
+func noteSessionZone(params *paramTypes, iz *inputZone) {
+	if params != nil && iz != nil {
+		params.noteInputZone(iz)
+	}
 }
 
 // parseHost runs a host type's input over text (the I/O cast, a literal, a text parameter): a host
@@ -1838,9 +1862,9 @@ func parseHost(e *hostTypeEntry, text string) (Value, error) {
 			return Value{}, err
 		}
 		if e.inline && e.valueKind == 0 {
-			// An inline preloaded type's value (an integer, a temporal type) is its own scalar's,
-			// never a host value (layout-classes.md §13.7 7b, 7c).
-			return intClassValue(e.scalar, n), nil
+			// An inline preloaded integer's value is its own scalar's, never a host value
+			// (layout-classes.md §13.7 7b).
+			return IntValue(n), nil
 		}
 		// A host value, or a built-in's inline value of its codec's kind (time's ValTime).
 		return hostIntValueOf(e, n), nil

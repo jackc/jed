@@ -602,8 +602,9 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 				fits = len(v.str()) <= 0xFFFF
 			case es.IsInteger() && v.kind == ValInt:
 				fits = es.InRange(v.num)
-			case !es.IsInteger() && t.Elem.Host == nil && v.kind == intClassValue(es, 0).kind:
-				// A temporal element of the column's own type: every value of it has a body.
+			case t.Elem.Host != nil && t.Elem.Host.valueKind != 0 && v.kind == t.Elem.Host.valueKind:
+				// A built-in's inline element of the column's own type (a date's, a timestamptz's,
+				// builtin-registration.md §3.6 item 5): every value of it has a body.
 				fits = true
 			case es.IsInteger() && t.Elem.Host != nil && v.kind == ValHost && v.hostInline():
 				// An integer-class host element: its lane value, encoded as its class's integer.

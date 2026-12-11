@@ -161,17 +161,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			}
 			return bpcharValue(s), nil
 		}
-		if colTy.IsTimestamptz() {
-			// An offset-less string reads in the session zone (timezones.md §9.3).
-			m, err := iz.parseTimestamptz(v.str())
-			if err != nil {
-				return Value{}, err
-			}
-			if m, err = adjustTimestampTypmod(m, tm.Temporal); err != nil {
-				return Value{}, err
-			}
-			return TimestamptzValue(m), nil
-		}
 		if colTy.IsFloat() {
 			// A string literal adapts to a float column via float's input parse (the float8in
 			// spellings — sign/digits/e-notation/Infinity/NaN; spec/design/float.md §4). Malformed
@@ -200,16 +189,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 	case ValTimestamp:
 		return Value{}, typeError("cannot store a timestamp value in " + colTy.CanonicalName() + " column " + colName)
 	case ValTimestamptz:
-		if colTy.IsTimestamptz() {
-			if tm.Temporal == nil {
-				return v, nil
-			}
-			m, err := adjustTimestampTypmod(v.num, tm.Temporal)
-			if err != nil {
-				return Value{}, err
-			}
-			return TimestamptzValue(m), nil
-		}
 		return Value{}, typeError("cannot store a timestamptz value in " + colTy.CanonicalName() + " column " + colName)
 	case ValDate:
 		return Value{}, typeError("cannot store a date value in " + colTy.CanonicalName() + " column " + colName)
@@ -367,7 +346,7 @@ func storeInline(v Value, e *hostTypeEntry, notNull bool, colName string, iz *in
 	case e.valueKind:
 		return v, nil
 	case ValText:
-		return parseHostIn(e, v.str(), izProp(iz))
+		return parseHostIn(e, v.str(), iz)
 	}
 	if src := inlineEntryOf(v); src != nil {
 		if c, ok := preloadedCasts[castKeyOf(hostSig(src), hostSig(e))]; ok && c.appliesIn(CastAssignment) {
@@ -944,7 +923,7 @@ func coerceArrayElementText(tok string, elem colType, iz *inputZone) (Value, err
 		}
 		return enumValue(l), nil
 	case elem.Host != nil:
-		return parseHostIn(elem.Host, tok, izProp(iz))
+		return parseHostIn(elem.Host, tok, iz)
 	case elem.Composite:
 		return coerceRecordTextToValue(tok, elem, iz)
 	case elem.Elem != nil:
@@ -991,7 +970,7 @@ func coerceRecordTextToValue(text string, ct colType, iz *inputZone) (Value, err
 		case f.Type.Host != nil:
 			// A built-in's token is read under the field's typmod (an interval's qualifier,
 			// interval.md §6.1), as its scalar's was.
-			v, err = f.Type.Host.readUnderTypmod(*tokens[i], colFieldTypmod(&f), izProp(iz))
+			v, err = f.Type.Host.readUnderTypmod(*tokens[i], colFieldTypmod(&f), iz)
 		case f.Type.Composite:
 			v, err = coerceRecordTextToValue(*tokens[i], f.Type, iz)
 		case f.Type.Elem != nil:

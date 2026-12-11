@@ -24,11 +24,10 @@ const (
 	rtNull rtKind = iota // an untyped NULL literal
 	rtInt                // integer; intTy carries the ScalarType
 	rtBool
-	rtText        // text (one family, collation C); does not promote
-	rtDecimal     // decimal (one family; the per-column typmod is carried separately)
-	rtTimestamptz // timestamptz (UTC instant); does not compare/cast to timestamp
-	rtFloat32     // f32 / real (binary32); promotes to f64; a strict island vs int/decimal
-	rtFloat64     // f64 / double precision (binary64)
+	rtText    // text (one family, collation C); does not promote
+	rtDecimal // decimal (one family; the per-column typmod is carried separately)
+	rtFloat32 // f32 / real (binary32); promotes to f64; a strict island vs int/decimal
+	rtFloat64 // f64 / double precision (binary64)
 	// rtComposite is a composite (row) type (spec/design/composite.md §5): comp carries the
 	// (optional) name and resolved field list. A named catalog type's name drives the `# types:`
 	// output; an anonymous ROW(...) result has a nil name (rendered "record").
@@ -85,8 +84,8 @@ type compositeRField struct {
 // the session zone (timezones.md §9.5).
 func (t resolvedType) containsTimestamptz() bool {
 	switch t.kind {
-	case rtTimestamptz:
-		return true
+	case rtHost:
+		return t.isTimestamptz()
 	case rtArray, rtRange:
 		return t.elem != nil && t.elem.containsTimestamptz()
 	case rtComposite:
@@ -131,8 +130,6 @@ func resolvedOfColumn(ty scalarType) resolvedType {
 		return resolvedType{kind: rtBpchar}
 	case ty.IsDecimal():
 		return resolvedType{kind: rtDecimal}
-	case ty.IsTimestamptz():
-		return resolvedType{kind: rtTimestamptz}
 	case ty.IsInterval():
 		// The interval class's carrier is its one type's (builtin-registration.md §3.6 item 5).
 		return intervalRT
@@ -173,8 +170,6 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 	case rtText, rtBpchar:
 		// text and bpchar assign to each other (the implicit casts, bpchar.md §6).
 		return colTy.IsTextLike()
-	case rtTimestamptz:
-		return colTy.IsTimestamptz()
 	case rtFloat32:
 		// f32 assigns to a f32 OR a f64 column (the implicit, lossless widen — §2).
 		return colTy.IsFloat32() || colTy.IsFloat64()
@@ -221,8 +216,6 @@ func rtName(t resolvedType) string {
 		return "bpchar"
 	case rtDecimal:
 		return "decimal"
-	case rtTimestamptz:
-		return "timestamptz"
 	case rtFloat32:
 		return "f32"
 	case rtFloat64:
@@ -279,9 +272,6 @@ func ctxOf(t resolvedType) *scalarType {
 	case rtDecimal:
 		ty := scalarDecimal
 		return &ty
-	case rtTimestamptz:
-		ty := scalarTimestamptz
-		return &ty
 	case rtFloat32:
 		ty := scalarFloat32
 		return &ty
@@ -332,8 +322,6 @@ func (e *rExpr) dateConvertTo() ValueKind {
 		return e.castElem.Host.valueKind
 	}
 	switch e.result {
-	case scalarTimestamptz:
-		return ValTimestamptz
 	case carrierInterval:
 		return ValInterval
 	}
@@ -349,8 +337,15 @@ func (t resolvedType) isDate() bool { return t.kind == rtHost && t.host == dateH
 // its family's own 42804 text (interval's, date's: classifyComparable), as its scalar's did, rather
 // than a host type's.
 func (t resolvedType) ownCompareMessage() bool {
-	return t.isInterval() || t.isDate() || t.isTimestamp()
+	return t.isInterval() || t.isDate() || t.isTimestamp() || t.isTimestamptz()
 }
+
+// isTimestamptz reports the timestamptz type, its preloaded entry (builtin-registration.md §3.6
+// item 5).
+func (t resolvedType) isTimestamptz() bool { return t.kind == rtHost && t.host == timestamptzHostType }
+
+// timestamptzRT is timestamptz's resolved type.
+var timestamptzRT = resolvedType{kind: rtHost, host: timestamptzHostType}
 
 // isTimestamp reports the timestamp type, its preloaded entry (builtin-registration.md §3.6 item 5).
 func (t resolvedType) isTimestamp() bool { return t.kind == rtHost && t.host == timestampHostType }

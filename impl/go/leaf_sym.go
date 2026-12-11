@@ -955,7 +955,6 @@ func (r *lazyRegion) arrValue(i int) (Value, error) {
 	if r.ty.Elem.Host != nil {
 		host = r.ty.Elem.Host
 	}
-	es := r.ty.Elem.Scalar
 	for e := range elems {
 		n := int64(base + getBits(data, bit, bw) - half)
 		if host != nil {
@@ -965,7 +964,7 @@ func (r *lazyRegion) arrValue(i int) (Value, error) {
 			}
 			elems[e] = v
 		} else {
-			elems[e] = intClassValue(es, n)
+			elems[e] = IntValue(n)
 		}
 		bit += bw
 	}
@@ -1200,16 +1199,6 @@ func packedArrayElemWidth(s scalarType) int {
 		return 0
 	}
 	return s.classBodyWidth()
-}
-
-// intClassValue is the value of an integer-class scalar s whose body decodes to n: the value kind
-// is the type's, the payload the integer itself.
-func intClassValue(s scalarType, n int64) Value {
-	switch s {
-	case scalarTimestamptz:
-		return TimestamptzValue(n)
-	}
-	return IntValue(n)
 }
 
 // getBits reads bw bits at bit offset at, MSB-first.

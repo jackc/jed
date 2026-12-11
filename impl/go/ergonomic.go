@@ -1016,22 +1016,14 @@ func hostTimeParam(v Value, to ValueKind) (Value, error) {
 }
 
 // hostTimeKind is the datetime value kind a host time.Time bound to a parameter of type ct takes
-// (hostTimeParam): a timestamp's, a timestamptz's or a date's, by its scalar or its built-in entry's
-// inline kind (builtin-registration.md §3.6 item 5); 0 for any other type, a container's included.
+// (hostTimeParam): a timestamp's, a timestamptz's or a date's, by its built-in entry's inline kind
+// (builtin-registration.md §3.6 item 5); 0 for any other type, a container's included.
 func hostTimeKind(ct colType) ValueKind {
 	if !ct.Composite && ct.Elem == nil && ct.RangeElem == nil && ct.Enum == nil && ct.Host != nil {
 		switch k := ct.Host.valueKind; k {
 		case ValDate, ValTimestamp, ValTimestamptz:
 			return k
 		}
-		return 0
-	}
-	if !ct.isScalar() {
-		return 0
-	}
-	switch {
-	case ct.Scalar.IsTimestamptz():
-		return ValTimestamptz
 	}
 	return 0
 }

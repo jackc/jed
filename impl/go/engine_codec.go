@@ -44,6 +44,11 @@ type engineCodec struct {
 	// the compile charges (§7); nil reads stringInput. It reads no time zone, so the row's
 	// session_input (timestamptz_in's) stays false.
 	sessionInput func(text string, prop *propertyTable, m *costMeter) (string, error)
+	// zoneInput is the input a literal, a store, a cast from text or a bound parameter reads under
+	// the session's time zone: timestamptz_in reads an offset-less wall clock in the session zone,
+	// the consult recorded in iz (timezones.md §9.3) — the row's session_input, which the type-level
+	// input (intInput, UTC) does not read; nil for every other codec.
+	zoneInput func(text string, iz *inputZone) (int64, error)
 	// castIdentityBare: a cast of a value of the type into the type is its operand, with no cast node
 	// (PostgreSQL's), where an inline built-in's otherwise keeps its node (its cost).
 	castIdentityBare bool
@@ -224,11 +229,24 @@ func bindEngineCodec(c *engineCodec) {
 		}
 	case "timestamptz_io":
 		// timestamptz_in / timestamptz_out at the type level read no environment, so they take the
-		// instant in UTC (renderTimestamptz's canonical +00); a cast or a literal reads the session
-		// zone (the row's session_input, timestamp.md §3).
+		// instant in UTC (renderTimestamptz's canonical +00); a cast, a literal, a store and a bound
+		// parameter read the session zone (zoneInput, the row's session_input, timestamp.md §3). A
+		// built-in timestamptz's values keep their inline kind (ValTimestamptz), stored as the int64
+		// class's body; timestamptz(p) rounds a value (timestamp.md §8).
 		c.intInput = func(text string) (int64, error) { return parseTimestamptz(text, zoneRef{Fixed: true}) }
 		c.intOutput = renderTimestamptz
-		c.selectLiteral = true
+		c.zoneInput = func(text string, iz *inputZone) (int64, error) { return iz.parseTimestamptz(text) }
+		c.valueKind, c.selectLiteral = ValTimestamptz, true
+		c.inlineTypmod = func(v Value, tm typmod) (Value, error) {
+			if v.kind != ValTimestamptz || tm.Temporal == nil {
+				return v, nil
+			}
+			m, err := adjustTimestampTypmod(v.num, tm.Temporal)
+			if err != nil {
+				return Value{}, err
+			}
+			return TimestamptzValue(m), nil
+		}
 	case "interval_io":
 		// A built-in interval's values keep their inline kind (ValInterval), stored in the interval
 		// class; a declared qualifier or precision cuts a value (inlineTypmod) and reads a string

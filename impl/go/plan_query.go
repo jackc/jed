@@ -2070,8 +2070,6 @@ func typeFromResolved(rt resolvedType) (dataType, error) {
 		return scalarT(scalarBpchar), nil
 	case rtDecimal:
 		return scalarT(scalarDecimal), nil
-	case rtTimestamptz:
-		return scalarT(scalarTimestamptz), nil
 	case rtComposite:
 		if rt.comp != nil && rt.comp.named {
 			return compositeT(rt.comp.name), nil
@@ -2543,7 +2541,7 @@ func applySetopConverts(reg *hostRegistry, conv []setopConvert, rows [][]Value, 
 				if row[pos].kind != ValText {
 					continue
 				}
-				v, err := parseHostIn(c.input, row[pos].str(), env.exec.session.env.propertyTable())
+				v, err := parseHostIn(c.input, row[pos].str(), env.exec.inputZone())
 				if err != nil {
 					return err
 				}
@@ -3006,9 +3004,6 @@ func scalarForParamHint(rt resolvedType) *scalarType {
 		if !ok {
 			return nil
 		}
-		return &t
-	case rtTimestamptz:
-		t := scalarTimestamptz
 		return &t
 	default:
 		return nil

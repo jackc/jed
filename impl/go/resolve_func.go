@@ -51,8 +51,6 @@ func argFamily(t resolvedType) string {
 	case rtHost:
 		// A preloaded type's catalog family (bytea, uuid); "" for a host-registered type (host-types.md §2.2).
 		return t.host.family
-	case rtTimestamptz:
-		return "timestamptz"
 	default: // rtNull
 		return ""
 	}
@@ -244,8 +242,6 @@ func familyParamScalar(family string) (scalarType, bool) {
 		return scalarText, true
 	case "boolean":
 		return scalarBool, true
-	case "timestamptz":
-		return scalarTimestamptz, true
 	}
 	return 0, false
 }
@@ -386,8 +382,6 @@ func resolvedToScalar(t resolvedType) (scalarType, bool) {
 		// A preloaded type's family scalar (host-types.md §2.2); a host-registered type, and a
 		// built-in with no scalar member (uuid, builtin-registration.md §3.6 item 5), has none.
 		return t.host.familyScalar()
-	case rtTimestamptz:
-		return scalarTimestamptz, true
 	case rtFloat32:
 		return scalarFloat32, true
 	case rtFloat64:
@@ -621,8 +615,6 @@ func elemScalarHint(t resolvedType) (scalarType, bool) {
 		// A preloaded type's family scalar (host-types.md §2.2); a host-registered type, and a
 		// built-in with no scalar member (uuid, builtin-registration.md §3.6 item 5), has none.
 		return t.host.familyScalar()
-	case rtTimestamptz:
-		return scalarTimestamptz, true
 	default:
 		return 0, false
 	}
@@ -724,10 +716,10 @@ func resolveTimezone(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 	var toTimestamptz bool
 	var result resolvedType
 	switch {
-	case zoneOK && valueT.kind == rtTimestamptz:
+	case zoneOK && valueT.isTimestamptz():
 		toTimestamptz, result = false, timestampRT
 	case zoneOK && valueT.isTimestamp():
-		toTimestamptz, result = true, resolvedType{kind: rtTimestamptz}
+		toTimestamptz, result = true, timestamptzRT
 	default:
 		return nil, resolvedType{}, noFuncOverload("timezone")
 	}
@@ -761,14 +753,14 @@ func resolveDateTrunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	}
 	var result resolvedType
 	switch {
-	case valueT.isTimestamp(), valueT.kind == rtTimestamptz, valueT.isInterval():
+	case valueT.isTimestamp(), valueT.isTimestamptz(), valueT.isInterval():
 		result = valueT
 	default:
 		return nil, resolvedType{}, noFuncOverload("date_trunc")
 	}
 	sargs := []*rExpr{unitR, valueR}
 	if len(fc.Args) == 3 {
-		if result.kind != rtTimestamptz {
+		if !result.isTimestamptz() {
 			return nil, resolvedType{}, noFuncOverload("date_trunc")
 		}
 		zoneR, zoneT, err := resolve(s, *fc.Args[2], &textHint, ag, params)
@@ -786,10 +778,10 @@ func resolveDateTrunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 			return nil, resolvedType{}, err
 		}
 	} else {
-		params.nonimmutable = params.nonimmutable || valueT.kind == rtTimestamptz
+		params.nonimmutable = params.nonimmutable || valueT.isTimestamptz()
 	}
 	// date_trunc over a timestamp or an interval is immutable; over a timestamptz it reads a zone.
-	return &rExpr{kind: reDateTrunc, sargs: sargs, immutableCall: result.kind != rtTimestamptz}, result, nil
+	return &rExpr{kind: reDateTrunc, sargs: sargs, immutableCall: !result.isTimestamptz()}, result, nil
 }
 
 // resolvePolyUnknowns types the unknown-typed arguments in the concrete slots of a polymorphic
@@ -895,13 +887,11 @@ func rangeBoundAssignable(t resolvedType, elem rangeElem) bool {
 		return e.kind == rtInt || e.kind == rtDecimal
 	case rtDecimal:
 		return e.kind == rtDecimal
-	case rtTimestamptz:
-		return e.kind == t.kind
 	case rtHost:
-		// A built-in element with no scalar member (date): its own type.
+		// A built-in element with no scalar member (date, timestamptz): its own type.
 		return e.kind == rtHost && e.host == t.host
 	case rtText:
-		return e.isTimestamp() || e.kind == rtTimestamptz || e.isDate()
+		return e.isTimestamp() || e.isTimestamptz() || e.isDate()
 	default:
 		return false
 	}
@@ -2311,7 +2301,7 @@ func resolveJSONPassing(s *scope, passing []jsonPassing, ag *aggCtx, params *par
 		case ty.kind == rtBool || ty.kind == rtInt || ty.kind == rtDecimal || ty.kind == rtText ||
 			ty.kind == rtFloat32 || ty.kind == rtFloat64:
 			value = r
-		case ty.isDate() || ty.isTime() || ty.isTimestamp() || ty.kind == rtTimestamptz:
+		case ty.isDate() || ty.isTime() || ty.isTimestamp() || ty.isTimestamptz():
 			return nil, nil, unsupported("date/time")
 		default:
 			value = toJsonb()
@@ -3115,11 +3105,11 @@ func resolveMakeTimestamp(s *scope, name string, fc *funcCallExpr, ag *aggCtx, p
 		params.nonimmutable = params.nonimmutable || desc.Volatility != "immutable"
 		params.attemptUnsafe = params.attemptUnsafe || desc.Volatility == "volatile"
 	}
-	// timestamp has no scalar member: its result is the entry (builtin-registration.md §3.6 item 5).
+	// timestamp and timestamptz have no scalar member: the result is the entry
+	// (builtin-registration.md §3.6 item 5).
 	sf, result, rt := sfMakeTimestamp, scalarNone, timestampRT
 	if isTz {
-		sf, result = sfMakeTimestamptz, scalarTimestamptz
-		rt = resolvedTypeOf(result)
+		sf, rt = sfMakeTimestamptz, timestamptzRT
 	}
 	if name == "make_date" {
 		// date has no scalar member: its result is the entry (builtin-registration.md §3.6 item 5).

@@ -1886,58 +1886,38 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 	// stay inline and are never host values, a host function over one resolves and receives the
 	// inline value, and a type's identity is its own, never its class's carrier (date is not i32;
 	// time, timestamp and timestamptz are not i64) nor a host type of its class.
-	for _, p := range []struct {
-		e         *hostTypeEntry
-		st        scalarType
-		code      byte
-		class     layoutClass
-		ref       *hostTypeRef
-		preferred bool
-		lookup    string
-		in, out   string
-	}{
-		{timestamptzHostType, scalarTimestamptz, 10, layoutInt64, timestamptzHostRef, false, "timestamp with time zone", "2026-12-07 04:05:06-02", "2026-12-07 06:05:06+00"},
-	} {
-		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.class() != p.class ||
-			preloadedOfScalar(p.st) != p.e {
-			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
-		}
-		if st, ok := scalarTypeFromName(p.lookup); !ok || st != p.st {
-			t.Fatalf("%s: alias %q names %v", p.e.name, p.lookup, st)
-		}
-		if c, pref := p.e.categoryPair(); c != 'D' || pref != p.preferred {
-			t.Fatalf("%s: category %c %v, want D %v", p.e.name, c, pref, p.preferred)
-		}
-		// The catalog binding names the entry; the scalar accessors read the entry's own scalar.
-		dt := scalarT(p.st)
-		if dt.Host != p.ref || dt.hostPath() || dt.IsHost() || !dt.isScalar() || dt.IsInteger() || dt.ScalarTy() != p.st ||
-			dt.CanonicalName() != p.st.CanonicalName() || dt == scalarT(hostClassCarrier(p.class)) {
-			t.Fatalf("%s: dataType %+v", p.e.name, dt)
-		}
-		if s, ok := dt.AsScalar(); !ok || s != p.st {
-			t.Fatalf("%s: AsScalar = %v, %v", p.e.name, s, ok)
-		}
-		if s, ok := dt.keyScalar(); !ok || s != p.st {
-			t.Fatalf("%s: keyScalar = %v, %v", p.e.name, s, ok)
-		}
-		if ct := hostColType(p.e); hostT(p.e) != dt || ct.Host != nil || ct.Scalar != p.st || !reflect.DeepEqual(ct, scalarColType(p.st)) {
-			t.Fatalf("%s: hostT / hostColType are not the scalar's", p.e.name)
-		}
-		if sig := scalarSig(p.st); sig.host != nil || sig.scalar != p.st || hostSig(p.e) != sig {
-			t.Fatalf("%s: signature %+v", p.e.name, sig)
-		}
-		// The input is the existing literal parsing (22007/22008), the output the canonical render;
-		// the value is the type's own inline form.
-		v, err := parseHost(p.e, p.in)
-		if err != nil || v.kind != intClassValue(p.st, 0).kind || v.kind == ValHost {
-			t.Fatalf("%s input: %v, %v", p.e.name, v, err)
-		}
-		if got := p.e.intOutput(v.num); got != p.out {
-			t.Fatalf("%s output = %q, want %q", p.e.name, got, p.out)
-		}
-		if _, err := parseHost(p.e, "x"); err == nil || err.(*EngineError).Code() != "22007" {
-			t.Fatalf("%s input x: %v, want 22007", p.e.name, err)
-		}
+	// timestamptz has no scalar member: its entry alone, its value ValTimestamptz, its stored form the
+	// int64 class's carrier, timestamptz(p) its codec's rounding; its type-level input reads UTC and
+	// its zone input the session zone (timezones.md §9.3).
+	if timestamptzHostType.scalarMember() || !timestamptzHostType.inline || timestamptzHostType.class() != layoutInt64 ||
+		timestamptzHostType.valueKind != ValTimestamptz || preloadedNamed("timestamp with time zone") != timestamptzHostType ||
+		timestamptzHostType.zoneInput == nil || !timestamptzHostType.readsSession() {
+		t.Fatalf("timestamptz entry %+v", timestamptzHostType)
+	}
+	if c, pref := timestamptzHostType.categoryPair(); c != 'D' || pref {
+		t.Fatalf("timestamptz category %c %v, want D false", c, pref)
+	}
+	if dt := hostT(timestamptzHostType); dt != timestamptzT() || dt.Scalar != scalarNone || !dt.IsTimestamptz() || dt.CanonicalName() != "timestamptz" {
+		t.Fatalf("timestamptz dataType %+v", dt)
+	}
+	if ct := hostColType(timestamptzHostType); ct.Host != timestamptzHostType || ct.Scalar != scalarInt64 {
+		t.Fatalf("timestamptz colType %+v", ct)
+	}
+	if v, err := parseHost(timestamptzHostType, "2026-12-07 04:05:06-02"); err != nil || v.kind != ValTimestamptz || timestamptzHostType.intOutput(v.num) != "2026-12-07 06:05:06+00" {
+		t.Fatalf("timestamptz input: %v, %v", v, err)
+	}
+	if _, err := parseHost(timestamptzHostType, "x"); err == nil || err.(*EngineError).Code() != "22007" {
+		t.Fatalf("timestamptz input x: %v, want 22007", err)
+	}
+	ny := zoneRef{Fixed: true, Off: -5 * 3600}
+	iz := &inputZone{zone: ny}
+	if v, err := parseHostIn(timestamptzHostType, "2026-12-07 04:05:06", iz); err != nil || v.kind != ValTimestamptz ||
+		timestamptzHostType.intOutput(v.num) != "2026-12-07 09:05:06+00" || !iz.consulted {
+		t.Fatalf("timestamptz zone input: %v, %v, consulted %v", v, err, iz.consulted)
+	}
+	iz = &inputZone{zone: ny}
+	if v, err := parseHostIn(timestamptzHostType, "2026-12-07 04:05:06+01", iz); err != nil || timestamptzHostType.intOutput(v.num) != "2026-12-07 03:05:06+00" || iz.consulted {
+		t.Fatalf("timestamptz offset input: %v, %v, consulted %v", v, err, iz.consulted)
 	}
 	// time has no scalar member (builtin-registration.md §3.6 item 5): its entry alone, its value
 	// its codec's inline kind, its stored form its class's carrier.
@@ -2074,7 +2054,7 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 	// The column types after the reopen: each is bound to its own preloaded entry (date is never
 	// i32), and timestamp(3) and timestamp(2)[] keep their typmods.
 	tab, _ := db.table("t")
-	for i, want := range []dataType{dateT(), timestampT(), scalarT(scalarTimestamptz)} {
+	for i, want := range []dataType{dateT(), timestampT(), timestamptzT()} {
 		entry := preloadedOfScalar(want.Scalar)
 		if want.Scalar == scalarNone {
 			entry = want.Host.entry

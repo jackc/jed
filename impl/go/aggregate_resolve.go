@@ -913,7 +913,6 @@ func hypoArgCompatible(arg, key resolvedType) bool {
 		isFloatKind(arg.kind) && isFloatKind(key.kind),
 		arg.kind == rtText && key.kind == rtText,
 		arg.kind == rtBool && key.kind == rtBool,
-		arg.kind == rtTimestamptz && key.kind == rtTimestamptz,
 		arg.kind == rtHost && key.kind == rtHost && arg.host.name == key.host.name:
 		return true
 	}

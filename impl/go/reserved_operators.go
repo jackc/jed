@@ -161,7 +161,7 @@ func resolveArithmeticOperator(s *scope, op binaryOp, rl *rExpr, lt resolvedType
 	// timestamptz ± interval shifts in the session zone (interval.md §5), so it depends on the
 	// session zone — nonimmutable (42P17 in an index expression) — unless the interval is a constant
 	// pure time-of-day span (index-dependencies.md).
-	if ty.kind == rtTimestamptz && !zonelessIntervalShift(rl, rr) {
+	if ty.isTimestamptz() && !zonelessIntervalShift(rl, rr) {
 		params.nonimmutable = true
 	}
 	return node, ty, nil

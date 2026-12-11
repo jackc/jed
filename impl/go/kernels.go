@@ -1255,7 +1255,7 @@ func classifyComparable(lt, rt resolvedType) error {
 		switch {
 		case other.isTime(), other.kind == rtNull:
 			return nil
-		case other.isTimestamp() || other.kind == rtTimestamptz:
+		case other.isTimestamp() || other.isTimestamptz():
 			return typeError("cannot compare a timestamp value with a value of a different type")
 		case other.isInterval():
 			return typeError("cannot compare an interval value with a value of a different type")
@@ -1324,9 +1324,9 @@ func classifyComparable(lt, rt resolvedType) error {
 	// timestamp / timestamptz compare only within their own family (or with NULL). A mixed
 	// timestamp × timestamptz pair, or a datetime vs any other family, would need a zone, so
 	// it is a 42804 type error (spec/design/timestamp.md §5).
-	tsL := lt.isTimestamp() || lt.kind == rtTimestamptz
-	tsR := rt.isTimestamp() || rt.kind == rtTimestamptz
-	if (tsL || tsR) && (lt.isTimestamp() != rt.isTimestamp() || (lt.kind == rtTimestamptz) != (rt.kind == rtTimestamptz)) &&
+	tsL := lt.isTimestamp() || lt.isTimestamptz()
+	tsR := rt.isTimestamp() || rt.isTimestamptz()
+	if (tsL || tsR) && (lt.isTimestamp() != rt.isTimestamp() || lt.isTimestamptz() != rt.isTimestamptz()) &&
 		lt.kind != rtNull && rt.kind != rtNull {
 		return typeError("cannot compare a timestamp value with a value of a different type")
 	}
@@ -1468,7 +1468,7 @@ func coerceStringToComposite(text string, ct *compositeType, catalog *engine, iz
 			// A host-typed field reads its token by the type's input (host-types.md §3); a built-in's
 			// under the field's typmod (an interval's qualifier, interval.md §6.1).
 			ht := resolveColType(f.Type, snap.types, snap.enums).Host
-			v, err := ht.readUnderTypmod(*tokens[i], fieldTypmod(&f), izProp(iz))
+			v, err := ht.readUnderTypmod(*tokens[i], fieldTypmod(&f), iz)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
@@ -1897,18 +1897,6 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 	decTypmod := tm.Decimal
 	varcharLen := tm.VarcharLen
 	switch target {
-	// A timestamp(p) target rounds the parsed value (timestamp.md §8); a qualified interval target
-	// reads the text under its qualifier and cuts it (interval.md §6.1).
-	case scalarTimestamptz:
-		// An offset-less string reads in the session zone (timezones.md §9.3).
-		m, err := iz.parseTimestamptz(s)
-		if err == nil {
-			m, err = adjustTimestampTypmod(m, tm.Temporal)
-		}
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		return &rExpr{kind: reConstTimestamptz, cInt: m}, resolvedType{kind: rtTimestamptz}, nil
 	case scalarText:
 		// text 'x' is identity — the string IS the value. A varchar(n) 'x' typed literal /
 		// CAST('x' AS varchar(n)) silently truncates to n code points (the explicit-cast rule,
@@ -2367,7 +2355,6 @@ func promote(a, b resolvedType) scalarType {
 
 func requireBool(t resolvedType, msg string) error {
 	if t.kind == rtInt || t.kind == rtText || t.kind == rtBpchar || t.kind == rtDecimal ||
-		t.kind == rtTimestamptz ||
 		t.kind == rtRange || t.kind == rtEnum || t.kind == rtHost {
 		return typeError(msg)
 	}
