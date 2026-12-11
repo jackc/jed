@@ -109,7 +109,8 @@ func resolveSetCall(s *scope, fc *funcCallExpr, params *paramTypes) (setCall, bo
 	if len(reserved) > 0 {
 		forms = append(slices.Clip(reserved), forms...)
 	}
-	chosen, ctys, ok, err := matchCoerced(s, fc, formIndexes(forms), formSigs(forms), formGens(forms), formEntries(forms), false, rargs, tys, ag, params, formTiers(forms))
+	entries := formEntries(forms)
+	chosen, ctys, ok, err := matchCoerced(s, fc, formIndexes(forms), formSigs(forms), formGens(forms), entries, false, rargs, tys, ag, params, formTiers(forms))
 	if err != nil {
 		return setCall{}, false, err
 	}
@@ -125,7 +126,7 @@ func resolveSetCall(s *scope, fc *funcCallExpr, params *paramTypes) (setCall, bo
 	if literals == nil {
 		return setCall{}, false, nil
 	}
-	k, gen, ok, err := matchHostLiteral(s, fc, formIndexes(forms), formSigs(forms), formGens(forms), formEntries(forms), rargs, tys, literals, false, ag, params, formTiers(forms))
+	k, gen, ok, err := matchHostLiteral(s, fc, formIndexes(forms), formSigs(forms), formGens(forms), entries, rargs, tys, literals, false, ag, params, formTiers(forms))
 	if err != nil || !ok {
 		return setCall{}, false, err
 	}

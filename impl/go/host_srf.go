@@ -308,7 +308,6 @@ func (db *engine) resolveHostSRF(name string, args []*exprNode, argNames []*stri
 		return newError(SyntaxError, `a column definition list is only allowed for functions returning "record"`)
 	}
 	var table *catTable
-	var cols []resolvedType
 	switch fn.set.form {
 	case hostSetOf:
 		if columnDefs != nil {
@@ -330,7 +329,6 @@ func (db *engine) resolveHostSRF(name string, args []*exprNode, argNames []*stri
 			}
 			setSyntheticCollation(&table.Columns[0], d)
 		}
-		cols = []resolvedType{t}
 	case hostSetTable:
 		if columnDefs != nil {
 			return nil, nil, notRecord()
@@ -343,7 +341,6 @@ func (db *engine) resolveHostSRF(name string, args []*exprNode, argNames []*stri
 				return nil, nil, err
 			}
 			sc[i] = srfCol{name: f.name, ty: ty}
-			cols = append(cols, f.ty)
 		}
 		if len(sc) == 1 {
 			// PostgreSQL's one-column TABLE: an OUT parameter's name, kept under an alias, and a
@@ -361,13 +358,24 @@ func (db *engine) resolveHostSRF(name string, args []*exprNode, argNames []*stri
 			tname = *alias
 		}
 		table = &catTable{Name: tname, Columns: defCols}
-		for _, f := range argScope.srfRow.comp.fields {
-			cols = append(cols, f.ty)
-		}
 	}
 	if m.host == nil {
 		// A reserved registration's row source: the engine's own producer over its arguments.
 		return table, &srfPlan{kind: m.kind, args: m.args}, nil
+	}
+	// A host function's: its kernel's stream, each row read at the declared column types.
+	var cols []resolvedType
+	switch fn.set.form {
+	case hostSetOf:
+		cols = []resolvedType{t}
+	case hostSetTable:
+		for _, f := range fn.set.row.comp.fields {
+			cols = append(cols, f.ty)
+		}
+	case hostSetRecord:
+		for _, f := range argScope.srfRow.comp.fields {
+			cols = append(cols, f.ty)
+		}
 	}
 	return table, &srfPlan{kind: srfHost, args: []*rExpr{m.host}, hostCols: cols, hostRows: fn.set.rows}, nil
 }
