@@ -188,6 +188,8 @@ func (b *EnvironmentBuilder) engineAggregateEntry(a *HostAggregate, k *engineKer
 		ekernel: k, eagg: newAggregateKernel(k),
 	}
 	if gen != nil {
+		// The kernel decides a polymorphic result over the call (genericResult).
+		gen.ekernel = k
 		// No state type: the kernel's state is the engine's. The state rule is the result's, so a
 		// call's binding (bindCall) reads it back without a transition type of its own.
 		entry.argTypes, entry.state, entry.result, entry.gen, entry.genState = gen.argTypes, noSig, noSig, gen, gen

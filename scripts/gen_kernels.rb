@@ -279,6 +279,69 @@ def reserved_operators
   end
 end
 
+# The reserved component's aggregate registrations (builtin-registration.md §7 step 6c item 3): one
+# per argument type tuple of every catalog.toml [[aggregate]] row, in catalog order, as the public
+# registration spells it — [name, argument types, result, kernel], the SQL name (the row's surface,
+# count for count_star). A row's kernel named by exact argument types registers at those types; one
+# named by the row's families registers at every tuple of its families' member types, as PostgreSQL
+# has one aggregate per argument type (avg(int2), avg(int4), avg(int8)); a polymorphic family ("any")
+# registers once at the kernel's pseudo-type ("any", anyelement); the statistics aggregates' numeric
+# pseudo-family registers (f64, f64) only, as PostgreSQL's, an integer or decimal argument reaching it
+# by its implicit cast (§8 items 15 and 19); count(*) registers over no argument. The result is the
+# kernel's: its pseudo-type, its fixed type, or, for a result named by layout class (bit_and), the
+# argument's type.
+def reserved_aggregates
+  @reserved_aggregates ||= begin
+    members = Hash.new { |h, f| h[f] = [] }
+    scalars.each { |t| members[t["family"]] << t["id"] }
+    family_of = scalars.to_h { |t| [t["id"], t["family"]] }
+    rows = TomlRB.load_file(CATALOG).fetch("aggregate")
+    rows.flat_map do |row|
+      fams = row["arg"] == "star" ? [] : row.fetch("arg_families")
+      kernels.select { |k| k[:aggregate] }.flat_map do |k|
+        k[:builtin].flat_map do |b|
+          next [] unless b[:name] == row["name"]
+
+          tuples =
+            if b[:args]
+              next [] unless b[:args].length == fams.length && b[:args].each_with_index.all? { |t, i| family_of[t] == fams[i] }
+
+              [b[:args]]
+            elsif b[:families] == fams
+              if fams.empty?
+                [[]]
+              elsif fams.all? { |f| f == "numeric" }
+                [fams.map { "f64" }]
+              else
+                fams.each_with_index.map do |f, i|
+                  f.start_with?("any") ? [k[:args][i][:polymorphic]] : members.fetch(f)
+                end.reduce { |acc, m| acc.product(m).map(&:flatten) }.map { |t| Array(t) }
+              end
+            else
+              []
+            end
+          name = row["arg"] == "star" ? row["surface"].downcase : row["name"]
+          tuples.map do |tuple|
+            res = k[:result]
+            result =
+              if !res[:polymorphic].empty? then res[:polymorphic]
+              elsif !res[:builtins].empty? && res[:classes].empty? then res[:builtins].fetch(0)
+              else tuple.fetch(0)
+              end
+            [name, tuple, result, k[:name]]
+          end
+        end
+      end
+    end
+  end
+end
+
+def go_reserved_aggregates
+  reserved_aggregates.map do |name, args, result, kernel|
+    "\t\tNewEngineKernelAggregate(\"#{name}\", []string{#{str_list(args)}}, \"#{result}\", \"#{kernel}\"),"
+  end.join("\n")
+end
+
 def go_reserved_operators
   reserved_operators.map do |symbol, kernel, left, right, result|
     "\t{symbol: \"#{symbol}\", kernel: \"#{kernel}\", left: \"#{left}\", right: \"#{right}\", result: \"#{result}\"},"
@@ -426,6 +489,21 @@ def go_file
     	} {
     		if err := b.RegisterFunction(f); err != nil {
     			panic("BUG: registering a reserved function: " + err.Error())
+    		}
+    	}
+    }
+
+    // registerReservedAggregates registers jed's aggregates — every catalog.toml [[aggregate]] row at
+    // each argument type tuple, in catalog order — through the public registration a host makes,
+    // each naming its row's aggregate kernel (builtin-registration.md §7 step 6c item 3). It runs once
+    // per process, while the reserved tier is built and its builder seeds
+    // (reservedTier.registerAggregates).
+    func registerReservedAggregates(b *EnvironmentBuilder) {
+    	for _, a := range []*HostAggregate{
+    #{go_reserved_aggregates}
+    	} {
+    		if err := b.RegisterAggregate(a); err != nil {
+    			panic("BUG: registering a reserved aggregate: " + err.Error())
     		}
     	}
     }

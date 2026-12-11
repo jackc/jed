@@ -76,6 +76,14 @@ type reservedTier struct {
 	ops         []hostOperatorEntry
 	opFns       []hostFuncEntry
 	opsBySymbol map[string][]int
+	// aggEntries are the reserved component's aggregates — every catalog aggregate row at each
+	// argument type tuple, registered through RegisterAggregate naming its kernel
+	// (registerReservedAggregates, builtin-registration.md §7 step 6c item 3) — in registration
+	// order, and aggEntriesNamed indexes them by name. Built once per process, on first use
+	// (aggregateEntries; aggOnce).
+	aggOnce         sync.Once
+	aggEntries      []hostAggEntry
+	aggEntriesNamed map[string][]int
 }
 
 // reservedName is what the reserved tier registers under one name.
@@ -193,6 +201,28 @@ func (t *reservedTier) registerFunctions() {
 		}
 		t.fnForms[name] = byArity
 	}
+}
+
+// registerAggregates registers the reserved component's aggregates (registerReservedAggregates)
+// through a builder that seeds with this tier as its reserved one, and keeps the entries in the
+// tier, indexed by name: the process-wide registrations every environment shares.
+func (t *reservedTier) registerAggregates() {
+	b := &EnvironmentBuilder{reserved: t, seeding: true}
+	registerReservedAggregates(b)
+	t.aggEntries = b.aggregates
+	t.aggEntriesNamed = indexByKey(len(t.aggEntries), func(i int) string { return t.aggEntries[i].name })
+}
+
+// aggregateEntries is the reserved aggregates of name taking arity arguments, in registration order.
+func (t *reservedTier) aggregateEntries(name string, arity int) []*hostAggEntry {
+	t.aggOnce.Do(t.registerAggregates)
+	var out []*hostAggEntry
+	for _, id := range t.aggEntriesNamed[name] {
+		if e := &t.aggEntries[id]; len(e.argTypes) == arity {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // scalarRegistrations is the reserved scalar function registrations, in registration order, and

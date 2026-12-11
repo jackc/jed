@@ -68,6 +68,25 @@ func rejectOuterLevelAggregate(ag *aggCtx, before int) error {
 	return nil
 }
 
+// aggregateMatcherPath routes a built-in aggregate's call through the aggregate matcher over its
+// reserved registrations (resolveAggregateCall) instead of the catalog rows; the cross-check flips
+// it (builtin-registration.md §7 step 6c item 3).
+var aggregateMatcherPath = false
+
+// reservedAggregatePlan is hostAggregatePlan for a call the aggregate matcher resolved, then a
+// DISTINCT call's equality check over its argument types (42883 for json).
+func reservedAggregatePlan(h *hostAggEntry, result resolvedType, distinct bool) (aggPlan, resolvedType, *hostAggEntry, []resolvedType, error) {
+	plan, rt, host, jsonTypes, err := hostAggregatePlan(h, result)
+	if err == nil && distinct {
+		for _, t := range h.argResolved() {
+			if err := rejectJSONDistinct(t); err != nil {
+				return 0, resolvedType{}, nil, nil, err
+			}
+		}
+	}
+	return plan, rt, host, jsonTypes, err
+}
+
 func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	if !ag.collecting {
 		return nil, resolvedType{}, newError(GroupingError, "aggregate functions are not allowed here")
@@ -129,7 +148,17 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	}
 	var argNodes []*rExpr
 	var host *hostAggEntry
-	if fc.Star && !reservedOf(s).aggregateHasStar(name) && len(hostRegistryOf(s).aggregateOverloads(name, 0)) > 0 {
+	if aggregateMatcherPath && reservedOf(s).isAggregateName(name) {
+		// A built-in aggregate: its reserved registrations and the host aggregates of its name,
+		// through the aggregate matcher (builtin-registration.md §7 step 6c item 3).
+		var err error
+		if operand, argNodes, result, host, err = resolveAggregateCall(s, fc, sub, params, nil, nil, true); err != nil {
+			return nil, resolvedType{}, err
+		}
+		if plan, result, host, jsonTypes, err = reservedAggregatePlan(host, result, fc.Distinct); err != nil {
+			return nil, resolvedType{}, err
+		}
+	} else if fc.Star && !reservedOf(s).aggregateHasStar(name) && len(hostRegistryOf(s).aggregateOverloads(name, 0)) > 0 {
 		// A host aggregate of no arguments, called as name(*) (count(*)'s form).
 		var err error
 		if operand, argNodes, result, host, err = resolveHostAggregate(s, fc, sub, params, nil, nil); err != nil {
@@ -301,9 +330,36 @@ func collectAggSpec(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes, 
 // (the argument, or a Row of them), the argument nodes, the result type and the entry. DISTINCT needs
 // equatable argument types (42883, as for a built-in); no match is 42883.
 func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *paramTypes, rargs []*rExpr, tys []resolvedType) (*rExpr, []*rExpr, resolvedType, *hostAggEntry, error) {
+	return resolveAggregateCall(s, fc, sub, params, rargs, tys, false)
+}
+
+// resolveAggregateCall resolves an aggregate call against its candidates — with reserved, the
+// reserved registrations of its name and arity (registerReservedAggregates, builtin-registration.md
+// §7 step 6c item 3), then the host aggregates' — by a host function's rules (matchScalarCall's): a
+// reserved registration matching exactly (each argument its slot's type, or a polymorphic slot over
+// typed arguments), a host signature matching exactly, the coercion pass over every candidate (a tie
+// going to the earliest tier, D1 item 2), then the bare string literals read as unknown. rargs and
+// tys are the arguments already resolved, or nil to resolve them here, in sub, each refused when it
+// holds a window function (window.md §7). It returns the operand (the argument, or a Row of them),
+// the argument nodes, the result type and the entry. DISTINCT needs equatable argument types (42883,
+// as for a built-in); no match is 42883.
+func resolveAggregateCall(s *scope, fc *funcCallExpr, sub *aggCtx, params *paramTypes, rargs []*rExpr, tys []resolvedType, reserved bool) (*rExpr, []*rExpr, resolvedType, *hostAggEntry, error) {
 	name := fc.Name
 	reg := hostRegistryOf(s)
-	if !fc.Star && len(fc.Args) == 0 && len(reg.aggregateOverloads(name, 0)) > 0 {
+	var cands []*hostAggEntry
+	if reserved {
+		cands = reg.reservedTier().aggregateEntries(name, len(fc.Args))
+	}
+	nres := len(cands)
+	hostIDs := reg.aggregateOverloads(name, len(fc.Args))
+	for _, id := range hostIDs {
+		cands = append(cands, reg.aggregate(id))
+	}
+	if reserved && !fc.Star && len(fc.Args) == 0 && len(cands) == 0 {
+		_, err := aggArg(fc)
+		return nil, nil, resolvedType{}, nil, err
+	}
+	if !fc.Star && len(fc.Args) == 0 && len(cands) > 0 {
 		// PostgreSQL's 42809: a parameterless aggregate is called name(*).
 		return nil, nil, resolvedType{}, nil, newError(WrongObjectType, name+"(*) must be used to call a parameterless aggregate function")
 	}
@@ -311,6 +367,9 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 		rargs = make([]*rExpr, len(fc.Args))
 		tys = make([]resolvedType, len(fc.Args))
 		for i, a := range fc.Args {
+			if reserved && exprHasWindow(*a) {
+				return nil, nil, resolvedType{}, nil, newError(GroupingError, "aggregate function calls cannot contain window function calls")
+			}
 			r, t, err := resolveArg(s, *a, nil, sub, params)
 			if err != nil {
 				return nil, nil, resolvedType{}, nil, err
@@ -318,45 +377,101 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 			rargs[i], tys[i] = r, t
 		}
 	}
-	ids := reg.aggregateOverloads(name, len(rargs))
-	sigOf := func(id int) []hostSigType { return reg.aggregate(id).argTypes }
-	genOf := func(id int) *hostFuncEntry { return reg.aggregate(id).gen }
+	literals := bareStringLiterals(fc.Args)
+	hostArg := false
+	for _, t := range tys {
+		hostArg = hostArg || isHostRegistered(t)
+		if t.kind != rtNull {
+			continue
+		}
+		for _, c := range cands[:nres] {
+			if c.ekernel != nil && c.ekernel.result.polymorphic == "anyarray" {
+				// array_agg is PostgreSQL's array_agg(anynonarray) and array_agg(anyarray): an
+				// unknown argument matches both, 42725.
+				return nil, nil, resolvedType{}, nil, ambiguousFuncOverload(name)
+			}
+		}
+	}
+	ids := make([]int, len(cands))
+	for k := range ids {
+		ids[k] = k
+	}
+	sigOf := func(k int) []hostSigType { return cands[k].argTypes }
+	genOf := func(k int) *hostFuncEntry { return cands[k].gen }
+	tierOf := func(k int) int {
+		if k < nres {
+			return reservedTierRank
+		}
+		return reg.aggregateTier(hostIDs[k-nres])
+	}
+	if nres == 0 {
+		hostTiers := aggregateTiers(reg, hostIDs)
+		tierOf = nil
+		if hostTiers != nil {
+			tierOf = func(k int) int { return hostTiers(hostIDs[k]) }
+		}
+	}
+	concrete := func(from, to int) []int {
+		var out []int
+		for _, k := range ids[from:to] {
+			if cands[k].gen == nil {
+				out = append(out, k)
+			}
+		}
+		return out
+	}
 	var call *genericCall
-	id, ok := hostExactSigMatch(sigOf, ids, tys)
-	if ok && reg.aggregate(id).gen != nil {
-		ok = false // a generic entry (a container state or result) binds through the coercion pass
+	// A reserved registration matching exactly: each argument its slot's type, or a polymorphic
+	// registration (count, min, array_agg, json_agg), which takes its argument as resolved — an
+	// unknown one too, as the built-in aggregates always have (min(NULL), json_agg('a')).
+	id, ok := hostExactSigMatch(sigOf, concrete(0, nres), tys)
+	asResolved := false
+	for _, k := range ids[:nres] {
+		if !ok && cands[k].gen != nil {
+			id, ok, asResolved = k, true, true
+		}
+	}
+	if !ok {
+		// A host signature matching exactly; a generic entry (a container state or result) binds
+		// through the coercion pass.
+		id, ok = hostExactSigMatch(sigOf, concrete(nres, len(ids)), tys)
 	}
 	if !ok {
 		// A database aggregate over a database type, an array or a range matches its arguments'
 		// types exactly (builtin-registration.md D12b).
-		for _, cand := range ids {
-			if a := reg.aggregate(cand); a.argRTs != nil && resolvedTypesEqual(a.argRTs, tys) {
-				id, ok = cand, true
+		for _, k := range ids[nres:] {
+			if a := cands[k]; a.argRTs != nil && resolvedTypesEqual(a.argRTs, tys) {
+				id, ok = k, true
 				break
 			}
 		}
 	}
 	if !ok {
-		chosen, _, matched, err := matchCoerced(s, fc, ids, sigOf, genOf, nil, false, rargs, tys, sub, params, aggregateTiers(reg, ids))
+		chosen, _, matched, err := matchCoerced(s, fc, ids, sigOf, genOf, nil, false, rargs, tys, sub, params, tierOf)
 		if err != nil {
 			return nil, nil, resolvedType{}, nil, err
 		}
 		id, ok, call = chosen.host, matched, chosen.call
 	}
 	if !ok {
-		if literals := bareStringLiterals(fc.Args); literals != nil {
+		if literals != nil {
 			var err error
-			if id, call, ok, err = matchHostLiteral(s, fc, ids, sigOf, genOf, nil, rargs, tys, literals, false, sub, params, aggregateTiers(reg, ids)); err != nil {
+			if id, call, ok, err = matchHostLiteral(s, fc, ids, sigOf, genOf, nil, rargs, tys, literals, false, sub, params, tierOf); err != nil {
 				return nil, nil, resolvedType{}, nil, err
 			}
 		}
 	}
 	if !ok {
+		if fc.Star {
+			// name(*) is a call of name() (aggregates.md §5).
+			return nil, nil, resolvedType{}, nil, noZeroArgFunction(name)
+		}
 		return nil, nil, resolvedType{}, nil, noAggOverload(name)
 	}
 	// The call's own entry: a generic aggregate's types as the call bound them, and the call's types
 	// and input collation for its context (HostContext.ArgType, Collation).
-	h := reg.aggregate(id)
+	h := cands[id]
+	isReserved := id < nres
 	// PostgreSQL's checks once the undivided argument list has chosen an aggregate (parse_func.c).
 	if h.orderedSet && fc.WithinGroup == nil {
 		return nil, nil, resolvedType{}, nil, newError(WrongObjectType, "WITHIN GROUP is required for ordered-set aggregate "+name)
@@ -364,7 +479,13 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 	if !h.orderedSet && fc.WithinGroup != nil {
 		return nil, nil, resolvedType{}, nil, newError(WrongObjectType, name+" is not an ordered-set aggregate, so it cannot have WITHIN GROUP")
 	}
-	if h.gen != nil {
+	if asResolved {
+		// The kernel decides the result over the arguments as resolved (hostAggregatePlan).
+		c := *h
+		_, rt := c.eagg.bind(tys[0])
+		c.argRTs, c.resultRT = slices.Clone(tys), &rt
+		h = &c
+	} else if h.gen != nil {
 		if call == nil {
 			return nil, nil, resolvedType{}, nil, noAggOverload(name)
 		}
@@ -377,30 +498,41 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 		c := *h
 		h = &c
 	}
-	h.info = callInfoOf(h.argResolved(), h.resultType())
-	sigs := make([]hostSigType, len(h.argTypes))
-	for i, t := range h.argTypes {
-		sigs[i] = t
-		if t == noSig {
-			sigs[i], _ = sigOfResolved(h.argResolved()[i])
+	// A reserved aggregate's kernel reads no call context: min and max take their collation from
+	// minmaxCollation, as the built-in always has.
+	if !isReserved {
+		h.info = callInfoOf(h.argResolved(), h.resultType())
+		sigs := make([]hostSigType, len(h.argTypes))
+		for i, t := range h.argTypes {
+			sigs[i] = t
+			if t == noSig {
+				sigs[i], _ = sigOfResolved(h.argResolved()[i])
+			}
+		}
+		coll, err := hostInputCollation(s, sigs, fc.Args)
+		if err != nil {
+			return nil, nil, resolvedType{}, nil, err
+		}
+		h.coll = coll
+		if h.moving != nil {
+			m := *h.moving
+			m.info, m.coll = h.info, h.coll
+			h.moving = &m
 		}
 	}
-	coll, err := hostInputCollation(s, sigs, fc.Args)
-	if err != nil {
-		return nil, nil, resolvedType{}, nil, err
-	}
-	h.coll = coll
-	if h.moving != nil {
-		m := *h.moving
-		m.info, m.coll = h.info, h.coll
-		h.moving = &m
-	}
-	if fc.Distinct {
+	if fc.Distinct && !isReserved {
+		// (A reserved aggregate's is checked once its plan is bound, reservedAggregatePlan: min
+		// over json is 42883 first.)
 		for _, t := range h.argResolved() {
 			if err := rejectJSONDistinct(t); err != nil {
 				return nil, nil, resolvedType{}, nil, err
 			}
 		}
+	}
+	if isReserved && hostArg && h.gen == nil {
+		// A host argument converted through its registered implicit cast: the cast's host code
+		// runs per row, which a discarded lane attempt cannot take back (cost.md §6.1).
+		params.attemptUnsafe = true
 	}
 	// The host code runs per row: a discarded lane attempt cannot take it back (cost.md §6.1). An
 	// engine kernel's accumulator is the built-in's, which runs none.
@@ -1115,7 +1247,20 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 		// An aggregate used as a window function (S3): reuse the aggregate overload resolution to
 		// get the plan + result type; applyWindowStage folds it over the default frame (running
 		// with a window ORDER BY, whole-partition without — spec/design/window.md §6).
-		if fc.Star && !reservedOf(s).aggregateHasStar(name) && len(hostRegistryOf(s).aggregateOverloads(name, 0)) > 0 {
+		if aggregateMatcherPath && reservedOf(s).isAggregateName(name) {
+			// A built-in aggregate, through the aggregate matcher (as resolveAggregate's).
+			operand, _, rt, h, err := resolveAggregateCall(s, fc, sub, params, nil, nil, true)
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			var perr error
+			if wagg, result, aggHost, aggJSONTypes, perr = reservedAggregatePlan(h, rt, false); perr != nil {
+				return nil, resolvedType{}, perr
+			}
+			if operand != nil {
+				wargs = append(wargs, operand)
+			}
+		} else if fc.Star && !reservedOf(s).aggregateHasStar(name) && len(hostRegistryOf(s).aggregateOverloads(name, 0)) > 0 {
 			// A host aggregate of no arguments (name(*)).
 			_, _, rt, h, err := resolveHostAggregate(s, fc, sub, params, nil, nil)
 			if err != nil {

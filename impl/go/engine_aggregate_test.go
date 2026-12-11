@@ -58,6 +58,8 @@ func TestEngineKernelAggregate(t *testing.T) {
 		"SELECT g, x, sum(x) OVER (ORDER BY x), count(*) OVER (), min(x) OVER (PARTITION BY g) FROM t ORDER BY g, x")
 	same("SELECT gather(DISTINCT g ORDER BY g), total(x) FILTER (WHERE g = 1) FROM t",
 		"SELECT array_agg(DISTINCT g ORDER BY g), sum(x) FILTER (WHERE g = 1) FROM t")
+	// The kernel decides a polymorphic result: an array argument stacks one dimension deeper.
+	same("SELECT gather(ARRAY[x, g] ORDER BY x) FROM t", "SELECT array_agg(ARRAY[x, g] ORDER BY x) FROM t")
 	// min's missing order is the built-in's.
 	if got, want := codeOf(db, "SELECT least_of(j) FROM (SELECT '{}'::json AS j) s"), codeOf(db, "SELECT min(j) FROM (SELECT '{}'::json AS j) s"); got != want || got != "42883" {
 		t.Errorf("least_of(json): %s, min(json): %s", got, want)

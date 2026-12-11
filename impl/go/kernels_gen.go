@@ -7767,6 +7767,103 @@ func registerReservedFunctions(b *EnvironmentBuilder) {
 	}
 }
 
+// registerReservedAggregates registers jed's aggregates — every catalog.toml [[aggregate]] row at
+// each argument type tuple, in catalog order — through the public registration a host makes,
+// each naming its row's aggregate kernel (builtin-registration.md §7 step 6c item 3). It runs once
+// per process, while the reserved tier is built and its builder seeds
+// (reservedTier.registerAggregates).
+func registerReservedAggregates(b *EnvironmentBuilder) {
+	for _, a := range []*HostAggregate{
+		NewEngineKernelAggregate("count", []string{}, "i64", "star_count"),
+		NewEngineKernelAggregate("count", []string{"any"}, "i64", "any_count"),
+		NewEngineKernelAggregate("sum", []string{"i16"}, "i64", "int16_sum"),
+		NewEngineKernelAggregate("sum", []string{"i32"}, "i64", "int32_sum"),
+		NewEngineKernelAggregate("sum", []string{"i64"}, "decimal", "int64_sum"),
+		NewEngineKernelAggregate("sum", []string{"decimal"}, "decimal", "decimal_sum"),
+		NewEngineKernelAggregate("avg", []string{"i16"}, "decimal", "integer_avg"),
+		NewEngineKernelAggregate("avg", []string{"i32"}, "decimal", "integer_avg"),
+		NewEngineKernelAggregate("avg", []string{"i64"}, "decimal", "integer_avg"),
+		NewEngineKernelAggregate("avg", []string{"decimal"}, "decimal", "decimal_avg"),
+		NewEngineKernelAggregate("sum", []string{"f32"}, "f32", "float32_sum"),
+		NewEngineKernelAggregate("sum", []string{"f64"}, "f64", "float64_sum"),
+		NewEngineKernelAggregate("avg", []string{"f32"}, "f32", "float32_avg"),
+		NewEngineKernelAggregate("avg", []string{"f64"}, "f64", "float64_avg"),
+		NewEngineKernelAggregate("min", []string{"anyelement"}, "anyelement", "any_min"),
+		NewEngineKernelAggregate("max", []string{"anyelement"}, "anyelement", "any_max"),
+		NewEngineKernelAggregate("bool_and", []string{"boolean"}, "boolean", "boolean_bool_and"),
+		NewEngineKernelAggregate("every", []string{"boolean"}, "boolean", "boolean_bool_and"),
+		NewEngineKernelAggregate("bool_or", []string{"boolean"}, "boolean", "boolean_bool_or"),
+		NewEngineKernelAggregate("bit_and", []string{"i16"}, "i16", "int16_bit_and"),
+		NewEngineKernelAggregate("bit_and", []string{"i32"}, "i32", "int32_bit_and"),
+		NewEngineKernelAggregate("bit_and", []string{"i64"}, "i64", "int64_bit_and"),
+		NewEngineKernelAggregate("bit_or", []string{"i16"}, "i16", "int16_bit_or"),
+		NewEngineKernelAggregate("bit_or", []string{"i32"}, "i32", "int32_bit_or"),
+		NewEngineKernelAggregate("bit_or", []string{"i64"}, "i64", "int64_bit_or"),
+		NewEngineKernelAggregate("bit_xor", []string{"i16"}, "i16", "int16_bit_xor"),
+		NewEngineKernelAggregate("bit_xor", []string{"i32"}, "i32", "int32_bit_xor"),
+		NewEngineKernelAggregate("bit_xor", []string{"i64"}, "i64", "int64_bit_xor"),
+		NewEngineKernelAggregate("string_agg", []string{"text", "text"}, "text", "text_string_agg"),
+		NewEngineKernelAggregate("string_agg", []string{"bytea", "bytea"}, "bytea", "bytea_string_agg"),
+		NewEngineKernelAggregate("var_pop", []string{"i16"}, "decimal", "integer_var_pop"),
+		NewEngineKernelAggregate("var_pop", []string{"i32"}, "decimal", "integer_var_pop"),
+		NewEngineKernelAggregate("var_pop", []string{"i64"}, "decimal", "integer_var_pop"),
+		NewEngineKernelAggregate("var_pop", []string{"decimal"}, "decimal", "decimal_var_pop"),
+		NewEngineKernelAggregate("var_pop", []string{"f32"}, "f64", "float_var_pop"),
+		NewEngineKernelAggregate("var_pop", []string{"f64"}, "f64", "float_var_pop"),
+		NewEngineKernelAggregate("var_samp", []string{"i16"}, "decimal", "integer_var_samp"),
+		NewEngineKernelAggregate("var_samp", []string{"i32"}, "decimal", "integer_var_samp"),
+		NewEngineKernelAggregate("var_samp", []string{"i64"}, "decimal", "integer_var_samp"),
+		NewEngineKernelAggregate("var_samp", []string{"decimal"}, "decimal", "decimal_var_samp"),
+		NewEngineKernelAggregate("var_samp", []string{"f32"}, "f64", "float_var_samp"),
+		NewEngineKernelAggregate("var_samp", []string{"f64"}, "f64", "float_var_samp"),
+		NewEngineKernelAggregate("variance", []string{"i16"}, "decimal", "integer_var_samp"),
+		NewEngineKernelAggregate("variance", []string{"i32"}, "decimal", "integer_var_samp"),
+		NewEngineKernelAggregate("variance", []string{"i64"}, "decimal", "integer_var_samp"),
+		NewEngineKernelAggregate("variance", []string{"decimal"}, "decimal", "decimal_var_samp"),
+		NewEngineKernelAggregate("variance", []string{"f32"}, "f64", "float_var_samp"),
+		NewEngineKernelAggregate("variance", []string{"f64"}, "f64", "float_var_samp"),
+		NewEngineKernelAggregate("stddev_pop", []string{"i16"}, "decimal", "integer_stddev_pop"),
+		NewEngineKernelAggregate("stddev_pop", []string{"i32"}, "decimal", "integer_stddev_pop"),
+		NewEngineKernelAggregate("stddev_pop", []string{"i64"}, "decimal", "integer_stddev_pop"),
+		NewEngineKernelAggregate("stddev_pop", []string{"decimal"}, "decimal", "decimal_stddev_pop"),
+		NewEngineKernelAggregate("stddev_pop", []string{"f32"}, "f64", "float_stddev_pop"),
+		NewEngineKernelAggregate("stddev_pop", []string{"f64"}, "f64", "float_stddev_pop"),
+		NewEngineKernelAggregate("stddev_samp", []string{"i16"}, "decimal", "integer_stddev_samp"),
+		NewEngineKernelAggregate("stddev_samp", []string{"i32"}, "decimal", "integer_stddev_samp"),
+		NewEngineKernelAggregate("stddev_samp", []string{"i64"}, "decimal", "integer_stddev_samp"),
+		NewEngineKernelAggregate("stddev_samp", []string{"decimal"}, "decimal", "decimal_stddev_samp"),
+		NewEngineKernelAggregate("stddev_samp", []string{"f32"}, "f64", "float_stddev_samp"),
+		NewEngineKernelAggregate("stddev_samp", []string{"f64"}, "f64", "float_stddev_samp"),
+		NewEngineKernelAggregate("stddev", []string{"i16"}, "decimal", "integer_stddev_samp"),
+		NewEngineKernelAggregate("stddev", []string{"i32"}, "decimal", "integer_stddev_samp"),
+		NewEngineKernelAggregate("stddev", []string{"i64"}, "decimal", "integer_stddev_samp"),
+		NewEngineKernelAggregate("stddev", []string{"decimal"}, "decimal", "decimal_stddev_samp"),
+		NewEngineKernelAggregate("stddev", []string{"f32"}, "f64", "float_stddev_samp"),
+		NewEngineKernelAggregate("stddev", []string{"f64"}, "f64", "float_stddev_samp"),
+		NewEngineKernelAggregate("covar_pop", []string{"f64", "f64"}, "f64", "numeric_covar_pop"),
+		NewEngineKernelAggregate("covar_samp", []string{"f64", "f64"}, "f64", "numeric_covar_samp"),
+		NewEngineKernelAggregate("corr", []string{"f64", "f64"}, "f64", "numeric_corr"),
+		NewEngineKernelAggregate("regr_count", []string{"f64", "f64"}, "i64", "numeric_regr_count"),
+		NewEngineKernelAggregate("regr_avgx", []string{"f64", "f64"}, "f64", "numeric_regr_avgx"),
+		NewEngineKernelAggregate("regr_avgy", []string{"f64", "f64"}, "f64", "numeric_regr_avgy"),
+		NewEngineKernelAggregate("regr_sxx", []string{"f64", "f64"}, "f64", "numeric_regr_sxx"),
+		NewEngineKernelAggregate("regr_syy", []string{"f64", "f64"}, "f64", "numeric_regr_syy"),
+		NewEngineKernelAggregate("regr_sxy", []string{"f64", "f64"}, "f64", "numeric_regr_sxy"),
+		NewEngineKernelAggregate("regr_slope", []string{"f64", "f64"}, "f64", "numeric_regr_slope"),
+		NewEngineKernelAggregate("regr_intercept", []string{"f64", "f64"}, "f64", "numeric_regr_intercept"),
+		NewEngineKernelAggregate("regr_r2", []string{"f64", "f64"}, "f64", "numeric_regr_r2"),
+		NewEngineKernelAggregate("array_agg", []string{"anyelement"}, "anyarray", "any_array_agg"),
+		NewEngineKernelAggregate("jsonb_agg", []string{"anyelement"}, "jsonb", "any_jsonb_agg"),
+		NewEngineKernelAggregate("json_agg", []string{"anyelement"}, "json", "any_json_agg"),
+		NewEngineKernelAggregate("jsonb_agg_strict", []string{"anyelement"}, "jsonb", "any_jsonb_agg_strict"),
+		NewEngineKernelAggregate("json_agg_strict", []string{"anyelement"}, "json", "any_json_agg_strict"),
+	} {
+		if err := b.RegisterAggregate(a); err != nil {
+			panic("BUG: registering a reserved aggregate: " + err.Error())
+		}
+	}
+}
+
 // reservedOperatorRows is jed's operators — every catalog.toml operator row with a symbol, one
 // row per type tuple it runs at, in catalog order — each naming its row's kernel; left is "" for
 // a prefix operator (builtin-registration.md §7 step 6c item 3). registerReservedOperators

@@ -28,11 +28,12 @@
 > (generated `RegisterFunction` calls naming the row kernels, shared reserved entries, a family slot
 > meeting a kernel contract, the every-row cross-check, and the switch of scalar function calls to
 > the host matcher with the catalog function path deleted, the scalar function kernels offered;
-> no format change) are built (2026-12-10); its operator registrations, the operator matcher and
-> the every-row operator cross-check are built in Go (2026-12-10), the switch stopped on §8 item 18
-> (decided 2026-12-10, not built);
-> host aggregates take family slots (Go); the aggregate registrations are not built (§8 item 15
-> stopped, then superseded by item 19); §8 item 19 (integer and `decimal` → float implicit, as
+> no format change) are built (2026-12-10); its operator registrations, the operator matcher, the
+> every-row operator cross-check and the switch of every built-in operator to the matcher (§8 item
+> 18 as decided; the operator kernels offered) are built in Go (2026-12-10), Rust and TS not yet;
+> host aggregates take family slots (Go); item 3's aggregate registrations, the aggregate matcher
+> and its every-row cross-check are built in Go (2026-12-10), the switch stopped on §8 item 20
+> (not decided); §8 item 19 (integer and `decimal` → float implicit, as
 > PostgreSQL; interval scaling as PostgreSQL's single `interval * float8`) is built (2026-12-10,
 > all cores).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
@@ -1368,7 +1369,10 @@ preloaded tier (item 4).
    rows an engine kernel implements (6c item 3, all cores):* they register
    through `RegisterFunction` and their calls resolve through the host matcher; their catalog rows
    stay data that the resolver hooks, collation derivation and a host argument's slot conversion
-   read. The operator, aggregate and window rows still register by the internal call. `registerBuiltins` registers
+   read. *Retired for the operator rows (Go):* they register through `RegisterOperator` and every
+   built-in operator call resolves through the operator matcher. The aggregate rows also register
+   through `RegisterAggregate` (Go), but their calls still resolve by the catalog rows until §8
+   item 20 is decided; the window rows still register by the internal call. `registerBuiltins` registers
    each catalog.toml row into the reserved component's tier through an internal registration, not
    `RegisterFunction`, `RegisterOperator` or `RegisterAggregate`. A row names no kernel: its
    evaluation arm is the engine code its name and slots select, which no public registration can
@@ -1928,11 +1932,42 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         family (`family:integer`), as a host function's may: every member at no cost, a type that
         converts into the family at its coercion cost; an aggregate naming an engine kernel meets the
         kernel's slot when the kernel admits every member (`integer_avg` over `family:integer`).
-        **Not built:** the reserved aggregate registrations (`sum`, `avg`, `bit_*` per type;
-        `count`, `min`, `max`, `array_agg`, the JSON aggregates over `"any"` / `anyelement`), their
-        cross-check and switch — stopped on §8 item 15, whose decided `(f64, f64)` would reject
-        the integer and `decimal` statistics calls the corpus makes; item 19 made those casts
-        implicit, so the `(f64, f64)` registrations are unblocked.
+        *Aggregate registrations and the aggregate matcher built, Go (2026-12-10); switch stopped on
+        §8 item 20.* gen_kernels.rb emits `registerReservedAggregates`: 83 `NewEngineKernelAggregate`
+        registrations, one per argument type tuple of every catalog aggregate row a plain kernel
+        implements — `sum`, `avg`, `bit_and`/`bit_or`/`bit_xor` and `var_*`/`stddev*`/`variance`
+        per member type (PostgreSQL's per-type signatures: `avg(i16)`, `avg(i32)`, `avg(i64)`,
+        `var_pop(f32)` → `f64`), `count(*)` over none, `count` on `"any"`, `min`, `max`,
+        `array_agg` and the four JSON aggregates on `anyelement`, `bool_and`/`every`/`bool_or`,
+        both `string_agg`s, and the 12 statistics aggregates `(f64, f64)` (item 15 (c)); the 15
+        hand-resolved aggregates and the window rows keep their paths. They register once per
+        process, on first use, into the reserved tier (`aggregateEntries`). The **aggregate
+        matcher** (`resolveAggregateCall`, which the host aggregate path now shares) is
+        `matchScalarCall`'s order over the reserved registrations of a name and arity then the host
+        aggregates': a reserved registration matching exactly (a polymorphic one takes its argument
+        as resolved, an unknown too, as the catalog's `any` family did: `min(NULL)`,
+        `json_agg('a')`; `array_agg` over an untyped NULL stays `42725`, PostgreSQL's
+        `anynonarray`/`anyarray` pair), a host signature matching exactly, the coercion pass over
+        every candidate (a tie to the earliest tier), then the bare string literals as unknown; a
+        host argument converted by its implicit cast marks the statement lane-unsafe, as the
+        catalog's conversion did. An engine aggregate kernel's polymorphic result is now the
+        kernel's over the call (`genericResult`), so a host registration naming `any_array_agg`
+        stacks an array argument as `array_agg` does (it was `42704`). The every-row cross-check
+        (`TestReservedAggregateCrossCheck`, behind a test toggle) resolves 20,663 calls by default
+        and 23,903 with host types — every built-in aggregate name over `name(*)`, `name()`, one
+        argument of each of 36–39 kinds plain, `DISTINCT` and as `OVER ()` window aggregates over
+        a row of NULLs, and the two-argument names over every pair — comparing the aggregate spec,
+        type, parameter types, statement flags and error. Differences by class: decided —
+        `unknown-ambiguous` (110: an unknown argument of a per-type aggregate is `42725`, as
+        `abs($1)`), `unknown-boolean` (30: `bool_and(NULL)` takes its one registration), and
+        `float-literal` (2,760: a numeric constant into a statistics aggregate is resolved again as
+        an `f64` constant rather than cast per row, same values, lower cost); stopped — §8 item 20's
+        `count-empty` (2), `host-two-step` (722) and `host-ambiguous` (33). On the matcher path the
+        whole corpus passes unchanged (memory 972, disk 859) and one unit test moves
+        (`TestHostOperandConversion`'s `sum(twin)`, `42883` → `42725`). **Not built:** the switch,
+        deleting the catalog aggregate path (`lookupAggregateOverload`, `selectAggregateOverload`,
+        `resolveAggArgs`, `convertAggregateArgs`) and `numericSlotsToFloat`, which the matcher's
+        implicit-cast pass replaces.
      4. **Class A hooks retire**, name by name, each name's rows registering as signatures with
         steps 3a–3c's features and keeping every error, unknown-argument outcome and implicit-cast
         node its resolver gives: first the family and `promoted` names (`resolve_div`,
@@ -2395,3 +2430,35 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     arg-coercion.md §6.3); float → integer and float → `decimal` stay explicit where PostgreSQL has
     assignment casts; and a row or record `decimal` field beyond the `f64` range compares as ±∞
     instead of raising `22003`.
+20. **What the aggregate matcher changes beyond the decided moves** (found building step 6c item
+    3's aggregate cross-check, §7). Over the reserved aggregate registrations, the matcher agrees
+    with the catalog aggregate path except the decided moves (an unknown argument of a per-type
+    aggregate is `42725`, as `abs($1)`; `bool_and(NULL)` takes its one registration; a numeric
+    constant into a statistics aggregate is an `f64` constant, not a per-row cast) and three
+    classes no decision covers:
+    - **`count()`** is PostgreSQL's `42809` ("count(*) must be used to call a parameterless
+      aggregate function", the host aggregates' rule), not today's `42883` "no aggregate function
+      matches the given argument count".
+    - **Host two-step:** a statistics aggregate over a host type whose implicit cast reaches an
+      integer or `decimal` (`corr(i64_col, amt_col)`, `amt → i64`) is `42883` — one implicit cast
+      to `(f64, f64)`, as the scalar `sin(amt_col)` is and as PostgreSQL's `can_coerce_type` is —
+      where today it converts twice (`amt → i64` by the host cast into the `numeric`
+      pseudo-family, then `→ f64`); and `string_agg(bpchar_col, dual_col)` (each argument one
+      implicit cast to `text`) now resolves, where today it is `42883`. 722 calls.
+    - **Host ambiguous:** a per-type aggregate over a host type with implicit casts to two of its
+      types (`sum(twin_col)`, `twin → i32` and `twin → i64`) is `42725`, as `abs(twin_col)` is,
+      not today's `42883` (the catalog converted only by the one cast reaching the row's family).
+      33 calls; `TestHostOperandConversion` pins today's `42883`.
+    Options:
+    - (a) **Take the matcher's outcome for all three**, the host aggregates' and scalar functions'
+      rules (and PostgreSQL's for `count()`): one resolution algorithm for every call; the corpus
+      does not move; `TestHostOperandConversion` moves to `42725`; host-types.md §5.2's
+      aggregate paragraph is reworded to the function rule.
+    - (b) **Keep today's outcomes** with shims in the aggregate matcher: the `count()` message,
+      a retry converting a host argument into a statistics slot's integer/`decimal` family, and
+      the host coercion pass excluded from a per-type aggregate.
+    - (c) (a) for `count()` (PostgreSQL's), (b) for the host classes.
+
+    Recommended: (a). The host classes only reach hosts that register implicit casts to built-in
+    types, and (a) is what a built-in registered as a host's would do (the goal of this doc);
+    the shims of (b) would be a second aggregate-only coercion rule.

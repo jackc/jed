@@ -945,6 +945,14 @@ func arrayOfType(t resolvedType) (resolvedType, error) {
 // genericResult is the result type a generic function's rule decides for a call whose arguments
 // converted to ctys.
 func genericResult(fn *hostFuncEntry, b genericBinding, ctys []resolvedType) (resolvedType, error) {
+	if k := fn.ekernel; k != nil && k.aggregate && k.result.polymorphic != "" {
+		// An engine aggregate kernel's polymorphic result is the kernel's over the call's first
+		// argument (array_agg stacks an array argument one dimension deeper, as PostgreSQL's
+		// array_agg(anyarray) does).
+		ak := newAggregateKernel(k)
+		_, rt := ak.bind(ctys[0])
+		return rt, nil
+	}
 	r := fn.rule
 	switch r.kind {
 	case resultFixed:
