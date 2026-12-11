@@ -9965,9 +9965,27 @@ export class Engine {
 
   // --- Domains (spec/design/domain.md §3–§4) ----------------------------------------------------
 
-  // compileDomainCheck resolves one domain check expression against its domain's `value` scope. Its
-  // volatility and cacheability flow into `params` (a domain cast is immutable when its checks are).
+  // compileDomainCheck resolves one domain check expression against its domain's `value` scope, to be
+  // applied: every host call must match a dependency recorded with the check, else XX002
+  // (builtin-registration.md §7 step 7a). Its volatility and cacheability flow into `params` (a
+  // domain cast is immutable when its checks are).
   compileDomainCheck(d: DomainType, c: DomainCheck, params: ParamTypes): RExpr {
+    const node = this.resolveDomainCheck(d, c, params);
+    const call = staleHostCall(node, this.session.environment.hostFunctions(), c.hostDeps);
+    if (call !== null) {
+      throw engineError(
+        "collation_version_mismatch",
+        `check constraint ${c.name} of domain ${d.name} depends on host function ${call} whose ` +
+          "registered component/version no longer matches the file; the constraint must be re-added",
+      );
+    }
+    return node;
+  }
+
+  // resolveDomainCheck resolves one domain check expression against its domain's value scope, with no
+  // dependency verification (compileDomainCheck's, and validateDomainCheckRows' before it
+  // re-records).
+  private resolveDomainCheck(d: DomainType, c: DomainCheck, params: ParamTypes): RExpr {
     if (c.unparsed) throw unparsableDomainCheckError(d.name, c.name);
     // Checks that cast to each other's domains compile inside one another; a cycle is bounded here
     // (domain.md §3, cost.md §7b). A plan's walk over a type's structure is bounded by the composite
@@ -10230,8 +10248,11 @@ export class Engine {
   // admitGeneratedExpr admits column ci's generation expression against table
   // (generated-columns.md §2), in PostgreSQL's order: the structural pre-walk; name and type
   // resolution (42703, operator errors); a reference to a generated column (42P17); immutability
-  // (42P17); then the host-function and timezone narrowings (0A000) and the assignment type
-  // (42804). table holds every column of the statement's end shape, so a later column is in scope.
+  // (42P17); a virtual column's user-defined function or type (0A000); a stored column's host
+  // functions, recorded on the expression (42P17 without a component identity or when not
+  // immutable — builtin-registration.md §7 step 7a); the timezone narrowing (0A000) and the
+  // assignment type (42804). table holds every column of the statement's end shape, so a later
+  // column is in scope.
   private admitGeneratedExpr(table: Table, ci: number): void {
     const col = table.columns[ci]!;
     const ge = col.generated!;
@@ -10245,7 +10266,7 @@ export class Engine {
     if (col.type.kind === "scalar") {
       const r = resolve(scope, ge.expr, col.type.scalar, forbidden, pt);
       // A host value would store through a registered assignment or implicit cast (host-types.md
-      // §5.2) — a host function call, which the narrowing below refuses (0A000).
+      // §5.2) — a host function call, which the index rule below admits and records.
       const a = hostAssignToScalar(scope, r.node, r.type, col.type.scalar, null);
       node = a.node;
       rty = a.type;
@@ -10280,12 +10301,14 @@ export class Engine {
         ).withDetail(UDT_DETAIL);
       }
     }
-    if (rexprCallsHost(node)) {
-      throw engineError(
-        "feature_not_supported",
-        "a host function in a column generation expression is not supported yet",
-      );
-    }
+    // A stored column's host functions are recorded under the index rule (builtin-registration.md §7
+    // step 7a): immutable and with a component identity (each 42P17), one dependency per signature.
+    const reg = this.session.environment.hostFunctions();
+    const deps: HostFuncDep[] = [];
+    if (reg !== null) collectHostDeps(node, reg, true, "a column generation expression", deps);
+    sortHostDeps(deps);
+    if (deps.length > 0) ge.hostDeps = deps;
+    else delete ge.hostDeps;
     if (pt.timezoneDeps.dynamic || pt.timezoneDeps.zones.length > 0) {
       throw engineError(
         "feature_not_supported",
@@ -10366,17 +10389,39 @@ export class Engine {
       assignmentError(
         `generation expression for column ${target.name} cannot be cast automatically to type ${typeCanonicalName(target.type)}`,
       ).noHint();
+    let node: RExpr;
     if (target.type.kind === "scalar") {
       const r = resolve(scope, ge.expr, target.type.scalar, forbidden, pt);
       if (!assignableTo(r.type, target.type.scalar)) throw err();
-      return;
+      node = r.node;
+    } else {
+      try {
+        node = resolveContainerAssignTy(scope, target.type, target.name, ge.expr, forbidden, pt);
+      } catch (e) {
+        if (e instanceof EngineError && e.state === "datatype_mismatch") throw err();
+        throw e;
+      }
     }
-    try {
-      resolveContainerAssignTy(scope, target.type, target.name, ge.expr, forbidden, pt);
-    } catch (e) {
-      if (e instanceof EngineError && e.state === "datatype_mismatch") throw err();
-      throw e;
+    if ((ge.hostDeps === undefined || ge.hostDeps.length === 0) && !rexprCallsHost(node)) return;
+    // The stored values keep the implementations that computed them, so the recorded ones must still
+    // be registered (XX002 otherwise); the new type may resolve another overload, so the list is then
+    // re-recorded from this resolution (builtin-registration.md §7 step 7a).
+    const reg = this.session.environment.hostFunctions();
+    const stale = staleHostDep(reg, ge.hostDeps);
+    if (stale !== null) {
+      throw engineError(
+        "collation_version_mismatch",
+        `generated column ${target.name} of table ${table.name} depends on host function ${stale} whose ` +
+          "registered component/version no longer matches the file; the column must be recomputed",
+      );
     }
+    const deps: HostFuncDep[] = [];
+    if (reg !== null) collectHostDeps(node, reg, true, "a column generation expression", deps);
+    sortHostDeps(deps);
+    const g: DefaultExpr = { ...ge };
+    if (deps.length > 0) g.hostDeps = deps;
+    else delete g.hostDeps;
+    target.generated = g;
   }
 
   // resolveGeneratedExprs resolves the generation expressions a write statement computes, one slot
@@ -10396,10 +10441,21 @@ export class Engine {
       if ((need !== null && !need[i]) || (isVirtual(col) && !col.notNull)) return null;
       if (ge.unparsed) throw unparsableGeneratedError(table.name, col.name);
       const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
-      if (col.type.kind === "scalar") {
-        return resolve(scope, ge.expr, col.type.scalar, forbidden, ptypes).node;
+      const node =
+        col.type.kind === "scalar"
+          ? resolve(scope, ge.expr, col.type.scalar, forbidden, ptypes).node
+          : resolveContainerAssignTy(scope, col.type, col.name, ge.expr, forbidden, ptypes);
+      // Reopen soundness (builtin-registration.md §7 step 7a): every host call must match a
+      // dependency recorded with the column, else XX002 before the write mutates anything.
+      const call = staleHostCall(node, this.session.environment.hostFunctions(), ge.hostDeps);
+      if (call !== null) {
+        throw engineError(
+          "collation_version_mismatch",
+          `generated column ${col.name} of table ${table.name} depends on host function ${call} whose ` +
+            "registered component/version no longer matches the file; the column must be recomputed",
+        );
       }
-      return resolveContainerAssignTy(scope, col.type, col.name, ge.expr, forbidden, ptypes);
+      return node;
     });
   }
 
@@ -10986,7 +11042,8 @@ export class Engine {
         }
         if (c.generated) {
           const x = rw(c.generated.exprText);
-          out = { ...out, generated: { exprText: x.text, expr: x.expr } };
+          // The text changes, not the resolution: the recorded host dependencies stay.
+          out = { ...out, generated: { ...c.generated, exprText: x.text, expr: x.expr } };
         }
         return out;
       });
@@ -16129,9 +16186,11 @@ export class Engine {
   }
 
   // validateDomainCheck validates one domain CHECK (domain.md §1) against the domain being defined:
-  // the structural rejections a table check has, resolution in the `value` scope, a boolean result,
-  // and no host function.
-  private validateDomainCheck(d: DomainType, def: CheckDef): void {
+  // the structural rejections a table check has, resolution in the `value` scope and a boolean
+  // result. It returns the check's host-function dependencies: a table CHECK's rule
+  // (extensibility.md §7.1.2, builtin-registration.md §7 step 7a) — each host function declares a
+  // component identity (42P17), with no volatility gate.
+  private validateDomainCheck(d: DomainType, def: CheckDef): HostFuncDep[] | undefined {
     rejectCheckStructure(def.expr, this.hostRegistry());
     const table = domainValueTable(d, this.readSnap().defaultCollation);
     const { node, type } = resolve(
@@ -16147,35 +16206,14 @@ export class Engine {
         exprLocation(def.expr),
       );
     }
-    this.rejectDomainHostCalls(node);
-  }
-
-  // rejectDomainHostCalls is 0A000 for a host function call in a domain check or default
-  // (domain.md §1, a follow-on).
-  private rejectDomainHostCalls(node: RExpr): void {
-    if (collectCheckHostDeps(node, this.session.environment.hostFunctions()) !== undefined) {
-      throw engineError(
-        "feature_not_supported",
-        "a host function in a domain check or default is not supported yet",
-      );
-    }
+    return collectCheckHostDeps(node, this.session.environment.hostFunctions());
   }
 
   // domainDefaultOf is the DEFAULT of a domain (domain.md §1): a column expression default over the
-  // erased base, with no host function.
+  // erased base. A host function in it takes a column DEFAULT's rule (extensibility.md §7.1.1):
+  // admitted, nothing recorded, resolved only by a write that applies it.
   private domainDefaultOf(d: DomainType, def: DefaultDef): DefaultExpr | null {
-    const built = this.buildDomainDefault(d.type, d.name, def);
-    if (built !== null && d.type.kind === "scalar") {
-      const { node } = resolve(
-        Scope.empty(this),
-        def.expr,
-        d.type.scalar,
-        { collecting: false, groupKeys: [], specs: [] },
-        new ParamTypes(),
-      );
-      this.rejectDomainHostCalls(node);
-    }
-    return built;
+    return this.buildDomainDefault(d.type, d.name, def);
   }
 
   // executeCreateDomain runs CREATE DOMAIN (spec/design/domain.md §1).
@@ -16218,7 +16256,7 @@ export class Engine {
       d.collation = cd.collation;
     }
     if (cd.default !== null) d.default = this.domainDefaultOf(d, cd.default);
-    for (const def of cd.checks) this.validateDomainCheck(d, def);
+    const checkDeps = cd.checks.map((def) => this.validateDomainCheck(d, def));
     // Naming (domain.md §1): the NOT NULL first, then the checks in declaration order; an explicit
     // name taken already is 42710, a derived one walks past every taken name.
     const explicit = cd.checks.flatMap((c) => (c.name === null ? [] : [c.name]));
@@ -16228,7 +16266,7 @@ export class Engine {
           ? cd.notNull
           : chooseObjectName(cd.name, null, "not_null", (n) => explicit.includes(n));
     }
-    for (const def of cd.checks) {
+    for (const [i, def] of cd.checks.entries()) {
       let name: string;
       if (def.name !== null) {
         if (domainHasConstraint(d, def.name)) throw duplicateDomainConstraint(def.name, cd.name);
@@ -16241,7 +16279,14 @@ export class Engine {
           (n) => domainHasConstraint(d, n) || explicit.includes(n),
         );
       }
-      d.checks.push({ name, exprText: def.text, expr: def.expr, notValid: false });
+      const hostDeps = checkDeps[i];
+      d.checks.push({
+        name,
+        exprText: def.text,
+        expr: def.expr,
+        notValid: false,
+        ...(hostDeps !== undefined ? { hostDeps } : {}),
+      });
     }
     d.checks.sort((a, b) => compareTextC(a.name, b.name));
     this.working().putDomain(d);
@@ -16317,10 +16362,18 @@ export class Engine {
   }
 
   // validateDomainCheckRows validates the domain's check `c` over every stored value (domain.md §5):
-  // 23514 on a FALSE.
-  private validateDomainCheckRows(d: DomainType, c: DomainCheck, meter: Meter): void {
+  // 23514 on a FALSE. Every value is checked under the current registry, so c's host-function
+  // dependencies are recorded anew from this resolution rather than verified (extensibility.md
+  // §7.1.2's re-collection; ADD CONSTRAINT and VALIDATE CONSTRAINT, builtin-registration.md §7 step
+  // 7a): it returns them.
+  private validateDomainCheckRows(
+    d: DomainType,
+    c: DomainCheck,
+    meter: Meter,
+  ): HostFuncDep[] | undefined {
     this.refuseDomainContainers(d.name);
-    const rx = this.compileDomainCheck(d, c, new ParamTypes());
+    const rx = this.resolveDomainCheck(d, c, new ParamTypes());
+    const hostDeps = collectCheckHostDeps(rx, this.session.environment.hostFunctions());
     const env = this.maintenanceEnv(this.session.statementRng());
     this.scanDomainValues(
       d.name,
@@ -16337,6 +16390,7 @@ export class Engine {
           .withTable(t)
           .withColumn(col),
     );
+    return hostDeps;
   }
 
   // executeAlterDomain runs ALTER DOMAIN (spec/design/domain.md §5).
@@ -16386,7 +16440,7 @@ export class Engine {
         break;
       }
       case "addCheck": {
-        this.validateDomainCheck(d, a.check);
+        const hostDeps = this.validateDomainCheck(d, a.check);
         let name: string;
         if (a.check.name !== null) {
           if (domainHasConstraint(d, a.check.name)) {
@@ -16401,6 +16455,7 @@ export class Engine {
           exprText: a.check.text,
           expr: a.check.expr,
           notValid: a.notValid,
+          ...(hostDeps !== undefined ? { hostDeps } : {}),
         };
         if (!a.notValid) this.validateDomainCheckRows(d, c, meter);
         d.checks.push(c);
@@ -16427,8 +16482,11 @@ export class Engine {
           throw missingDomainConstraint(a.name, d.name);
         }
         if (!d.checks[i]!.notValid) return done(0n);
-        this.validateDomainCheckRows(d, d.checks[i]!, meter);
-        d.checks[i] = { ...d.checks[i]!, notValid: false };
+        const hostDeps = this.validateDomainCheckRows(d, d.checks[i]!, meter);
+        const next: DomainCheck = { ...d.checks[i]!, notValid: false };
+        if (hostDeps !== undefined) next.hostDeps = hostDeps;
+        else delete next.hostDeps;
+        d.checks[i] = next;
         break;
       }
       case "renameConstraint": {
@@ -47071,18 +47129,56 @@ function verifyCheckHostDeps(
   reg: HostFunctions | null,
   deps: readonly HostFuncDep[],
 ): void {
+  const call = staleHostCall(node, reg, deps);
+  if (call !== null) {
+    throw engineError(
+      "collation_version_mismatch",
+      `check constraint ${name} depends on host function ${call} whose registered ` +
+        "component/version no longer matches the file; the constraint must be re-added",
+    );
+  }
+}
+
+// staleHostCall is the shared walk of verifyCheckHostDeps and its kin: the text of the first host
+// call of node that no dependency of deps matches, null when every one does (each caller's XX002
+// names it). A node that calls no host function costs one walk and no allocation beyond it.
+export function staleHostCall(
+  node: RExpr,
+  reg: HostFunctions | null,
+  deps: readonly HostFuncDep[] | undefined,
+): string | null {
+  if (reg === null) return null;
   const calls: HostCall[] = [];
   collectHostFuncNodes(node, calls);
   for (const c of calls) {
-    const hf = reg!.functionAt(c.id);
-    if (!hostDepMatches(hf, deps)) {
-      throw engineError(
-        "collation_version_mismatch",
-        `check constraint ${name} depends on host function ${hostCallText(c, hf)} whose registered ` +
-          "component/version no longer matches the file; the constraint must be re-added",
-      );
-    }
+    const hf = reg.functionAt(c.id);
+    if (!hostDepMatches(hf, deps ?? [])) return hostCallText(c, hf);
   }
+  return null;
+}
+
+// staleHostDep reports the name of the first recorded dependency of deps whose function the registry
+// no longer registers at that signature, component identity and version (null when every one is
+// current). A statement that keeps stored values computed under deps and re-records them (ALTER
+// COLUMN … TYPE of a stored generated column, builtin-registration.md §7 step 7a) checks it first, so
+// re-recording never stamps stale values as current.
+export function staleHostDep(
+  reg: HostFunctions | null,
+  deps: readonly HostFuncDep[] | undefined,
+): string | null {
+  if (deps === undefined) return null;
+  const registered = reg?.entries() ?? [];
+  for (const dep of deps) {
+    const ok = registered.some(
+      (hf) =>
+        hf.name === dep.name &&
+        sameSig(hf.argTypes, dep.argTypes) &&
+        hf.componentId === dep.componentId &&
+        hf.semanticVersion === dep.semanticVersion,
+    );
+    if (!ok) return dep.name;
+  }
+  return null;
 }
 
 // hostDepMatches reports whether a resolved host function's current registration matches one of deps

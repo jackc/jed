@@ -303,6 +303,26 @@ test("CHECK constraints whose definition or environment cannot be evaluated are 
   assert.deepEqual(r.skipped, [{ object: "t_a_check1", reason: "missing_host_function" }]);
   r = check("hostfunc_check_table.jed", GOLDEN_ENV);
   assert.deepEqual([r.findings, r.skipped], [[], []]);
+  // The column stage: the domain small's check calls geo_hash, unregistered or registered at another
+  // version (builtin-registration.md §7 step 7a); the stored generated column g is read as stored.
+  const geoV2 = Environment.builder()
+    .registerFunction({
+      name: "geo_hash",
+      argTypes: ["i64"],
+      result: "i64",
+      kernel: (_ctx, args) => args[0]!,
+      volatility: "immutable",
+      componentId: "com.example/geo_hash",
+      semanticVersion: 2,
+    })
+    .build();
+  for (const env of [new Environment(), geoV2]) {
+    r = check("hostfunc_generated_table.jed", env);
+    assert.deepEqual(r.findings, []);
+    assert.deepEqual(r.skipped, [{ object: "t.b", reason: "missing_host_function" }]);
+  }
+  r = check("hostfunc_generated_table.jed", GOLDEN_ENV);
+  assert.deepEqual([r.findings, r.skipped], [[], []]);
 });
 
 test("every kind and skip reason the check emits is registered", () => {

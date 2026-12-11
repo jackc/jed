@@ -1133,6 +1133,8 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // Host types of the float, decimal, interval and jsonb classes (builtin-registration.md §7 step 6c
   // item 6d).
   "host.class_lanes",
+  // Host functions in stored generated columns and domain checks (builtin-registration.md §7 step 7a).
+  "host.persisted_deps",
   // Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
   "host.lane_kernels",
   // Host aggregates (extensibility.md §4.2.3).

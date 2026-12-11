@@ -125,6 +125,10 @@ export type DomainCheck = {
   expr: Expr;
   unparsed?: true;
   notValid: boolean;
+  // hostDeps are the check's persisted host-function dependencies (builtin-registration.md §7 step
+  // 7a, format_version 84; a table CHECK's rule, extensibility.md §7.1.2), verified whenever the check
+  // is compiled to be applied.
+  hostDeps?: HostFuncDep[];
 };
 
 // DomainType is a domain (spec/design/domain.md): a named base type plus constraints. `type` and the
@@ -165,7 +169,16 @@ export type IdentityKind = "always" | "byDefault";
 // CheckConstraint.
 // unparsed marks stored text this binary's parser rejects (spec/design/unparsable-definitions.md):
 // expr is a placeholder, exprText is kept verbatim, and applying the default is XX003.
-export type DefaultExpr = { exprText: string; expr: Expr; unparsed?: true };
+// hostDeps are a stored generated column's persisted host-function dependencies
+// (builtin-registration.md §7 step 7a, format_version 84): the v31 list, sorted as an index's,
+// verified whenever a write computes the column. Never set for a default (extensibility.md §7.1.1
+// records nothing for one) or a virtual column.
+export type DefaultExpr = {
+  exprText: string;
+  expr: Expr;
+  unparsed?: true;
+  hostDeps?: HostFuncDep[];
+};
 
 // Table is a table definition.
 export type Table = {

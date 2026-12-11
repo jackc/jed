@@ -692,13 +692,14 @@ test("host assignment cast into a built-in target", () => {
       stmt,
     );
   }
-  // A generation expression may not call a host function, the cast's included.
+  // A stored generation expression's host functions, the cast's included, declare a component
+  // identity (builtin-registration.md §7 step 7a); m2_num does not (42P17).
   assert.equal(
     errCodeOf(() =>
       s.execute(
         "CREATE TABLE g (id i32 PRIMARY KEY, m money2, n numeric GENERATED ALWAYS AS (m) STORED)",
       ),
     ),
-    "0A000",
+    "42P17",
   );
 });

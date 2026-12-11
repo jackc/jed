@@ -53,7 +53,7 @@ import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import { Meter } from "./cost.ts";
 import { type KeyOrder, keyOrderNullTag, keyOrderPresentTag } from "./encoding.ts";
 import { keyBlockMismatch } from "./crypto.ts";
-import type { DomainPlan } from "./domain.ts";
+import { declContainsDomain, domainReaches, type DomainPlan } from "./domain.ts";
 import { evalExprSteps } from "./eval.ts";
 import {
   encodePkKey,
@@ -835,6 +835,21 @@ class Checker {
     return null;
   }
 
+  // reachesStaleDomainCheck reports whether col's type reaches a domain one of whose checks records a
+  // host function this environment no longer registers at that signature, component and version.
+  private reachesStaleDomainCheck(col: Column): boolean {
+    const snap = this.target.snap;
+    const du = col.domain ?? null;
+    for (const d of snap.domains.values()) {
+      for (const c of d.checks) {
+        if (!this.hostDepsMissing(c.hostDeps)) continue;
+        const direct = du !== null && !du.element && domainReaches(snap, du.name, d.name);
+        if (direct || declContainsDomain(snap, col.type, du, d.name, 0)) return true;
+      }
+    }
+    return false;
+  }
+
   // hostDepsMissing reports whether a pinned host-function dependency is not registered by the
   // environment at its signature, component, and version (§3.5).
   private hostDepsMissing(deps: HostFuncDep[] | undefined): boolean {
@@ -1425,7 +1440,13 @@ class Checker {
       try {
         return storage.columnDomainPlan(col);
       } catch (e) {
-        this.skipped.push({ object: `${table.name}.${col.name}`, reason: resolveSkip(e) });
+        let reason = resolveSkip(e);
+        // XX002 is a stale collation, or a host function a domain check of the column's type
+        // recorded at another component or version (builtin-registration.md §7 step 7a).
+        if (reason === "missing_loaded_data" && this.reachesStaleDomainCheck(col)) {
+          reason = "missing_host_function";
+        }
+        this.skipped.push({ object: `${table.name}.${col.name}`, reason });
         return null;
       }
     });

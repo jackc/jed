@@ -314,6 +314,22 @@ function hostfuncCheckTableDB(): Engine {
   return db;
 }
 
+// hostfuncGeneratedTableDB pins v84 (builtin-registration.md §7 step 7a): a stored generated column
+// calling the host function geo_hash records its dependency after the generation text (g), one
+// without a host call writes the byte clear (h), and a domain check calling it records its list
+// (small). Mirrors impl/go's hostfuncGeneratedTableDB.
+function hostfuncGeneratedTableDB(): Engine {
+  const db = goldenDb(GEO_HASH_ENV);
+  run(db, "CREATE DOMAIN small AS i64 CONSTRAINT small_check CHECK (geo_hash(VALUE) < 100)");
+  run(
+    db,
+    "CREATE TABLE t (id i64 PRIMARY KEY, a i64, g i64 GENERATED ALWAYS AS (geo_hash(a)) STORED, " +
+      "h i64 GENERATED ALWAYS AS (a + 1) STORED, b small)",
+  );
+  run(db, "INSERT INTO t (id, a, b) VALUES (1, 3, 4)");
+  return db;
+}
+
 // fkTableDB has FOREIGN KEY constraints (v11 — spec/design/constraints.md §6): pins the catalog
 // foreign-key list. Parent `p` (a PK + two UNIQUE constraints, the FK targets); child `c` with
 // four FKs covering every shape — a named FK to the UNIQUE column (c_code_fk), a self-reference to
@@ -1826,6 +1842,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "timezone_index_table.jed", build: timezoneIndexTableDB },
     { name: "hostfunc_index_table.jed", build: hostfuncIndexTableDB },
     { name: "hostfunc_check_table.jed", build: hostfuncCheckTableDB },
+    { name: "hostfunc_generated_table.jed", build: hostfuncGeneratedTableDB },
     { name: "gin_array_table.jed", build: ginArrayTableDB },
     { name: "gin_uuid_table.jed", build: ginUuidTableDB },
     { name: "gin_float_table.jed", build: ginFloatTableDB },
@@ -1935,6 +1952,7 @@ test("read goldens reproduces rows", () => {
     { name: "timezone_index_table.jed", build: timezoneIndexTableDB, table: "t" },
     { name: "hostfunc_index_table.jed", build: hostfuncIndexTableDB, table: "t" },
     { name: "hostfunc_check_table.jed", build: hostfuncCheckTableDB, table: "t" },
+    { name: "hostfunc_generated_table.jed", build: hostfuncGeneratedTableDB, table: "t" },
     { name: "gin_array_table.jed", build: ginArrayTableDB, table: "t" },
     { name: "gin_uuid_table.jed", build: ginUuidTableDB, table: "t" },
     { name: "gin_float_table.jed", build: ginFloatTableDB, table: "t" },
