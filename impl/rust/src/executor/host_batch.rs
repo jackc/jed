@@ -203,7 +203,7 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
         }
         RExpr::Cast { inner, .. } => collect(inner, ext, out),
         RExpr::Neg { operand, .. } | RExpr::IsNull { operand, .. } => collect(operand, ext, out),
-        RExpr::Not(operand) => collect(operand, ext, out),
+        RExpr::Not(operand, _) => collect(operand, ext, out),
         RExpr::Arith { lhs, rhs, .. } | RExpr::Compare { lhs, rhs, .. } => {
             collect(lhs, ext, out);
             collect(rhs, ext, out);

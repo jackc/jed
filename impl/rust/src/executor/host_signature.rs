@@ -114,7 +114,7 @@ impl GenSlot {
 }
 
 /// A polymorphic slot kind's PostgreSQL pseudo-type name.
-fn polymorphic_slot_name(k: GenSlotKind) -> &'static str {
+pub(crate) fn polymorphic_slot_name(k: GenSlotKind) -> &'static str {
     match k {
         GenSlotKind::AnyElement => "anyelement",
         GenSlotKind::AnyArray => "anyarray",
@@ -459,7 +459,9 @@ pub(crate) fn resolve_host_signature(
         // An engine kernel's contract slots name layout classes and built-in types, so a family
         // slot meets one when every member does (builtin-registration.md §7 step 6c item 3); a
         // polymorphic or container slot meets none a registration may name.
-        Some(FixedKernel::Engine) if !engine_kernel_signature(&slots, &rule) => {
+        Some(k @ (FixedKernel::Engine | FixedKernel::EngineSeeding))
+            if !engine_kernel_signature(&slots, &rule, k == FixedKernel::EngineSeeding) =>
+        {
             return Err(EngineError::new(
                 SqlState::InvalidParameterValue,
                 format!(
@@ -481,19 +483,24 @@ pub(crate) fn resolve_host_signature(
 pub(crate) enum FixedKernel {
     Lane,
     Engine,
+    /// An engine kernel named by one of jed's own registrations while the reserved tier seeds,
+    /// which may take polymorphic slots and a polymorphic result ([`engine_kernel_signature`]).
+    EngineSeeding,
 }
 
 /// Whether a generic signature is one an engine kernel may take: concrete scalar and family slots,
-/// and a concrete scalar, promoted or same_as_input result.
-fn engine_kernel_signature(slots: &[GenSlot], rule: &GenResultRule) -> bool {
-    slots
-        .iter()
-        .all(|sl| sl.concrete_scalar() || sl.kind == GenSlotKind::Family)
-        && match rule {
-            GenResultRule::Promoted | GenResultRule::SameAs(_) => true,
-            GenResultRule::Fixed(sl) => sl.concrete_scalar(),
-            GenResultRule::Poly(_) => false,
-        }
+/// and a concrete scalar, promoted or same_as_input result. While jed's own registrations seed
+/// (`reserved`: the polymorphic operator rows' functions, `array_cat`, `range_union`, …), a
+/// polymorphic slot and result are also taken, each meeting only the contract slot of the same
+/// pseudo-type (`resolve_engine_kernel`); a host's function naming a kernel may not take one yet.
+fn engine_kernel_signature(slots: &[GenSlot], rule: &GenResultRule, reserved: bool) -> bool {
+    slots.iter().all(|sl| {
+        sl.concrete_scalar() || sl.kind == GenSlotKind::Family || (reserved && sl.polymorphic())
+    }) && match rule {
+        GenResultRule::Promoted | GenResultRule::SameAs(_) => true,
+        GenResultRule::Fixed(sl) => sl.concrete_scalar(),
+        GenResultRule::Poly(_) => reserved,
+    }
 }
 
 /// The types slot `sl` admits at no conversion, for an engine kernel's contract check: its one type,

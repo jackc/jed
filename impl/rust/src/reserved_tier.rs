@@ -8,14 +8,17 @@
 //! components' and the database's definitions answering theirs after it (D1). Every operator row,
 //! every scalar function row no resolver hook types, every window row and every aggregate row names
 //! its engine kernels (kernels.toml builtin, §7 step 6c item 1 (a)–(c)), attached to the row here
-//! ([`ReservedTier::kernel_at`], [`ReservedTier::operator_kernel`],
-//! [`ReservedTier::window_kernel_at`], [`ReservedTier::aggregate_kernel_at`]) and bound by name
+//! ([`ReservedTier::kernel_at`], [`ReservedTier::window_kernel_at`],
+//! [`ReservedTier::aggregate_kernel_at`]) and bound by name
 //! (executor/engine_kernel.rs), as are the hand-resolved aggregates' kernels
 //! ([`ReservedTier::hand_aggregate_kernel`]); the hooked rows' arms are still chosen by their
 //! resolvers. Either way a registered row binds the node or plan it bound before, and it is still
 //! registered by an internal call (§5 item 4). Each name a dedicated resolver types
 //! is registered with its resolver hook (§7 step 6b, kernels.toml `[[resolver_hook]]`,
-//! [`register_resolver_hooks`]), so the tier alone answers what owns a call.
+//! [`register_resolver_hooks`]), so the tier alone answers what owns a call. The operator rows with
+//! a symbol also register through the public path, once per type tuple, and every built-in operator
+//! resolves through the operator matcher over those registrations (§7 step 6c item 3,
+//! executor/reserved_operators.rs).
 //!
 //! Like a built-in type's entry (§3.6 item 2), the tier is built once per process and the same tier
 //! is registered into every builder, so building an environment does not grow with the catalog. It
@@ -26,11 +29,10 @@ use std::sync::{Arc, OnceLock};
 
 use crate::executor::HostCallForm;
 use crate::executor::{
-    AggregateKernel, ArithOp, CmpOp, FuncKind, KernelArgSlot, ResolvedType, ResolverHook,
-    RowKernel, WindowKernel, family_matches, family_param_type, is_array_slot, is_element_slot,
-    is_ordered_set_aggregate_name, is_range_ctor_name, kernel_binder, polymorphic_slot_kind,
-    register_resolver_hooks, resolved_to_scalar, resolved_type_of, scalar_result_type,
-    window_kernel_plan,
+    AggregateKernel, FuncKind, KernelArgSlot, ResolvedType, ResolverHook, RowKernel, WindowKernel,
+    family_matches, is_array_slot, is_element_slot, is_ordered_set_aggregate_name,
+    is_range_ctor_name, kernel_binder, polymorphic_slot_kind, register_resolver_hooks,
+    resolved_type_of, window_kernel_plan,
 };
 use crate::extension::{ExtensionRegistry, HostFunction};
 use crate::kernels_gen::{ENGINE_KERNEL_ROWS, EngineKernelRow, RESERVED_FUNCTION_ROWS};
@@ -49,12 +51,11 @@ pub(crate) struct ReservedTier {
     /// `names` holds their flags.
     pub(crate) hand_resolved: Vec<&'static str>,
 
-    /// The `kind = "function"` rows by name, every row with a symbol by it, every row by name, every
-    /// row by kind; each list in registration order.
+    /// The `kind = "function"` rows by name, every row with a symbol by it, every row by name; each
+    /// list in registration order.
     functions: HashMap<&'static str, Vec<&'static OperatorDesc>>,
     by_symbol: HashMap<&'static str, Vec<&'static OperatorDesc>>,
     by_name: HashMap<&'static str, Vec<&'static OperatorDesc>>,
-    by_kind: HashMap<&'static str, Vec<&'static OperatorDesc>>,
     /// The aggregate and window rows by their call name, the lower-cased surface: catalog surfaces
     /// are authored in uppercase (`COUNT`), and a function name (already folded, grammar.md §3)
     /// names one only as its lowercase spelling — `count` resolves, a quoted `"COUNT"` does not
@@ -89,15 +90,6 @@ pub(crate) struct ReservedTier {
     /// The hand-resolved aggregates that are neither ordered-set nor hypothetical-set
     /// (`json[b]_object_agg[_unique]`), which every aggregate call asks about first.
     plain_hand_aggregates: Vec<&'static str>,
-    /// The operator rows' kernels at the concrete argument types each row runs at, by row name and
-    /// the types' indexes (`NO_TYPE` for a unary row's absent second operand), each a packed
-    /// [`kernel_ref`] ([`index_operator_kernels`](Self::index_operator_kernels);
-    /// builtin-registration.md §7 step 6c item 1 (b)).
-    op_kernels: HashMap<(&'static str, u8, u8), u32>,
-    /// `op_kernels`' entries for the arithmetic and comparison operators (`+ - * / %`, `= <> < > <=
-    /// >=`) by [`bin_op_slot`] and the two operand types, so resolving the commonest operators reads
-    /// an array rather than hashing; `NO_KERNEL` where no row runs.
-    bin_op_kernels: Option<Box<BinOpKernels>>,
     /// The reserved component's scalar function registrations — every function row an engine
     /// kernel implements, registered through `register_function` naming its kernel
     /// (`RESERVED_FUNCTION_ROWS`, builtin-registration.md §7 step 6c item 3) — in registration
@@ -106,69 +98,12 @@ pub(crate) struct ReservedTier {
     /// environment, never copied.
     fn_entries: OnceLock<Vec<Arc<HostFunction>>>,
     fn_forms: OnceLock<HashMap<&'static str, Vec<Vec<HostCallForm<'static>>>>>,
-}
-
-/// The number of built-in scalar types, the dense operator index's type dimension.
-const SCALARS: usize = ScalarType::all().len();
-
-/// The dense index of the arithmetic and comparison operators' kernels.
-type BinOpKernels = [[[u32; SCALARS]; SCALARS]; 11];
-
-/// An empty dense index slot.
-const NO_KERNEL: u32 = u32::MAX;
-
-/// The absent second operand of a unary row's `op_kernels` key.
-const NO_TYPE: u8 = u8::MAX;
-
-/// A row kernel packed as its row's position in `operators` and its position among the row's
-/// kernels.
-fn kernel_ref(row: usize, k: usize) -> u32 {
-    assert!(
-        row < 1 << 16 && k < 1 << 16,
-        "BUG: the operator index overflows"
-    );
-    ((row as u32) << 16) | k as u32
-}
-
-/// The dense index slot of an arithmetic operator.
-fn arith_slot(op: ArithOp) -> usize {
-    match op {
-        ArithOp::Add => 0,
-        ArithOp::Sub => 1,
-        ArithOp::Mul => 2,
-        ArithOp::Div => 3,
-        ArithOp::Mod => 4,
-    }
-}
-
-/// The dense index slot of a comparison operator.
-fn cmp_slot(op: CmpOp) -> usize {
-    match op {
-        CmpOp::Eq => 5,
-        CmpOp::Ne => 6,
-        CmpOp::Lt => 7,
-        CmpOp::Gt => 8,
-        CmpOp::Le => 9,
-        CmpOp::Ge => 10,
-    }
-}
-
-/// The dense index slot of operator row `name`, when it is an arithmetic or comparison operator.
-fn bin_op_slot(name: &str) -> Option<usize> {
-    Some(match name {
-        "add" => arith_slot(ArithOp::Add),
-        "sub" => arith_slot(ArithOp::Sub),
-        "mul" => arith_slot(ArithOp::Mul),
-        "div" => arith_slot(ArithOp::Div),
-        "mod" => arith_slot(ArithOp::Mod),
-        "eq" => cmp_slot(CmpOp::Eq),
-        "ne" => cmp_slot(CmpOp::Ne),
-        "lt" => cmp_slot(CmpOp::Lt),
-        "gt" => cmp_slot(CmpOp::Gt),
-        "le" => cmp_slot(CmpOp::Le),
-        "ge" => cmp_slot(CmpOp::Ge),
-        _ => return None,
-    })
+    /// The reserved component's operators — every catalog operator row with a symbol at each type
+    /// tuple, registered through `register_operator` (`RESERVED_OPERATOR_ROWS`,
+    /// builtin-registration.md §7 step 6c item 3) — and the functions they name, which no call by
+    /// name reaches. Built once per process, on first use
+    /// ([`operator_registrations`](Self::operator_registrations)).
+    pub(crate) ops: OnceLock<crate::executor::ReservedOperators>,
 }
 
 /// Whether operator row `o` has a polymorphic argument family (`any`, `anyarray`, …).
@@ -260,7 +195,6 @@ impl ReservedTier {
         });
         self.by_symbol = group_rows(&self.operators, |o| o.symbol);
         self.by_name = group_rows(&self.operators, |o| Some(o.name));
-        self.by_kind = group_rows(&self.operators, |o| Some(o.kind));
         for o in &self.operators {
             if o.kind != "function" {
                 continue;
@@ -346,7 +280,6 @@ impl ReservedTier {
             .filter(|(_, ks)| ks[0].kernel.direct_args < 0)
             .map(|(n, _)| *n)
             .collect();
-        self.index_operator_kernels();
     }
 
     /// Attach window kernel `k` to the `[[window]]` row call forms its builtin entries name, by each
@@ -508,231 +441,12 @@ impl ReservedTier {
         self.plain_hand_aggregates.contains(&name)
     }
 
-    /// Index every operator row with concrete argument families by the scalar type tuples it runs
-    /// at: every tuple of its families' types, PostgreSQL's per-pair operators
-    /// (builtin-registration.md §8 item 14; verify.rb check 28's tuples). A polymorphic row is
-    /// looked up by its families ([`poly_kernel`](Self::poly_kernel)).
-    fn index_operator_kernels(&mut self) {
-        let members = |fam: &str| -> Vec<ScalarType> {
-            ScalarType::all()
-                .into_iter()
-                .filter(|st| family_matches(fam, &resolved_type_of(*st)))
-                .collect()
-        };
-        let mut dense = Box::new([[[NO_KERNEL; SCALARS]; SCALARS]; 11]);
-        let mut index = HashMap::new();
-        for (i, &o) in self.operators.iter().enumerate() {
-            if o.kind == "function" || is_polymorphic_row(o) {
-                continue;
-            }
-            let mut tuples: Vec<(ScalarType, Option<ScalarType>)> = Vec::new();
-            if o.arg_types.len() == 2 {
-                // A row narrowed to one type tuple (catalog.toml arg_types: interval * f64).
-                let named = |n: &str| {
-                    ScalarType::from_name(n).unwrap_or_else(|| {
-                        panic!(
-                            "BUG: catalog operator {} names an unknown arg_types type",
-                            o.name
-                        )
-                    })
-                };
-                tuples.push((named(o.arg_types[0]), Some(named(o.arg_types[1]))));
-            } else if o.arity == 1 {
-                tuples.extend(members(o.arg_families[0]).into_iter().map(|a| (a, None)));
-            } else {
-                for a in members(o.arg_families[0]) {
-                    for b in members(o.arg_families[1]) {
-                        tuples.push((a, Some(b)));
-                    }
-                }
-            }
-            let slot = bin_op_slot(o.name).filter(|_| o.arity == 2);
-            for (a, b) in tuples {
-                let mut tys = vec![resolved_type_of(a)];
-                tys.extend(b.map(resolved_type_of));
-                let k = self.row_kernels[i]
-                    .iter()
-                    .position(|rk| rk.implements(&tys))
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "BUG: catalog operator {} has no engine kernel at {a:?}, {b:?}",
-                            o.name
-                        )
-                    });
-                let r = kernel_ref(i, k);
-                index.insert((o.name, a as u8, b.map_or(NO_TYPE, |b| b as u8)), r);
-                if let (Some(slot), Some(b)) = (slot, b) {
-                    dense[slot][a as usize][b as usize] = r;
-                }
-            }
-        }
-        self.op_kernels = index;
-        self.bin_op_kernels = Some(dense);
-    }
-
-    /// The row kernel a packed [`kernel_ref`] names.
-    fn kernel_of(&self, r: u32) -> &RowKernel {
-        &self.row_kernels[(r >> 16) as usize][(r & 0xFFFF) as usize]
-    }
-
-    /// The kernel of operator row `name` (catalog.toml's internal name: `add`, `eq`, …) at the
-    /// operand types, `b` absent for a unary row; `None` when no row of `name` runs at them (a comparison over a type the catalog has
-    /// no row for, compared by its type's order, D8). A bare NULL operand takes the row its sibling's
-    /// type and, when given, the call's result type `result` select — the first such row in catalog
-    /// order; with no typed operand there is none.
-    pub(crate) fn operator_kernel(
-        &self,
-        name: &'static str,
-        a: &ResolvedType,
-        b: Option<&ResolvedType>,
-        result: Option<ScalarType>,
-    ) -> Option<&RowKernel> {
-        let sa = resolved_to_scalar(a);
-        let sb = b.map(resolved_to_scalar);
-        match (sa, sb) {
-            (Some(x), None) => self.indexed_kernel(name, x, None),
-            (Some(x), Some(Some(y))) => self.indexed_kernel(name, x, Some(y)),
-            _ => self.null_operand_kernel(name, a, b, result),
-        }
-    }
-
-    /// The indexed kernel of operator row `name` at concrete types `a`, `b`.
-    fn indexed_kernel(
-        &self,
-        name: &'static str,
-        a: ScalarType,
-        b: Option<ScalarType>,
-    ) -> Option<&RowKernel> {
-        let key = (name, a as u8, b.map_or(NO_TYPE, |b| b as u8));
-        self.op_kernels.get(&key).map(|r| self.kernel_of(*r))
-    }
-
-    /// [`operator_kernel`](Self::operator_kernel) when an operand is not a concrete scalar: a bare
-    /// NULL beside a typed operand takes the first row in catalog order its sibling (and `result`)
-    /// select; anything else has no row.
-    #[inline(never)]
-    fn null_operand_kernel(
-        &self,
-        name: &'static str,
-        a: &ResolvedType,
-        b: Option<&ResolvedType>,
-        result: Option<ScalarType>,
-    ) -> Option<&RowKernel> {
-        let unary = b.is_none();
-        let a_null = matches!(a, ResolvedType::Null);
-        let b_null = matches!(b, Some(ResolvedType::Null));
-        let a_ok = resolved_to_scalar(a).is_some();
-        let b_ok = b.is_none_or(|b| resolved_to_scalar(b).is_some());
-        if (a_null && (unary || b_null)) || (!a_ok && !a_null) || (!b_ok && !b_null) {
-            return None;
-        }
-        let tys: Vec<ResolvedType> = std::iter::once(a).chain(b).cloned().collect();
-        for &o in self.named_rows(name) {
-            if o.kind == "function"
-                || o.arg_families.len() != o.arity as usize
-                || is_polymorphic_row(o)
-                || (o.arity == 1) != unary
-            {
-                continue;
-            }
-            let matches = tys
-                .iter()
-                .zip(o.arg_families)
-                .all(|(t, f)| matches!(t, ResolvedType::Null) || family_matches(f, t));
-            if !matches {
-                continue;
-            }
-            // The NULL operand assumes its sibling's type when its slot admits it (PostgreSQL's
-            // unknown operand), else its family's parameter type.
-            let bound: Vec<ResolvedType> = tys
-                .iter()
-                .enumerate()
-                .map(|(j, t)| {
-                    if !matches!(t, ResolvedType::Null) {
-                        t.clone()
-                    } else if o.arity == 2
-                        && !matches!(tys[1 - j], ResolvedType::Null)
-                        && family_matches(o.arg_families[j], &tys[1 - j])
-                    {
-                        tys[1 - j].clone()
-                    } else if let Some(st) = family_param_type(o.arg_families[j]) {
-                        resolved_type_of(st)
-                    } else {
-                        t.clone()
-                    }
-                })
-                .collect();
-            if result.is_some_and(|r| scalar_result_type(o.result, &bound) != r) {
-                continue;
-            }
-            return self.kernel_at(o, &bound);
-        }
-        None
-    }
-
-    /// [`operator_kernel`](Self::operator_kernel) for an arithmetic operator, read from the dense
-    /// index when both operands are typed.
-    pub(crate) fn arith_kernel(
-        &self,
-        op: ArithOp,
-        a: &ResolvedType,
-        b: &ResolvedType,
-        result: ScalarType,
-    ) -> Option<&RowKernel> {
-        if let (Some(x), Some(y)) = (resolved_to_scalar(a), resolved_to_scalar(b)) {
-            return self.dense_kernel(arith_slot(op), x, y);
-        }
-        self.null_operand_kernel(op.op_name(), a, Some(b), Some(result))
-    }
-
-    /// [`operator_kernel`](Self::operator_kernel) for a comparison operator, read from the dense
-    /// index when both operands are typed.
-    pub(crate) fn compare_kernel(
-        &self,
-        op: CmpOp,
-        a: &ResolvedType,
-        b: &ResolvedType,
-    ) -> Option<&RowKernel> {
-        if let (Some(x), Some(y)) = (resolved_to_scalar(a), resolved_to_scalar(b)) {
-            return self.dense_kernel(cmp_slot(op), x, y);
-        }
-        self.null_operand_kernel(op.op_name(), a, Some(b), None)
-    }
-
-    /// The dense index's kernel at `slot` over `a`, `b`.
-    fn dense_kernel(&self, slot: usize, a: ScalarType, b: ScalarType) -> Option<&RowKernel> {
-        let dense = self.bin_op_kernels.as_deref()?;
-        let r = dense[slot][a as usize][b as usize];
-        (r != NO_KERNEL).then(|| self.kernel_of(r))
-    }
-
-    /// The kernel of the polymorphic operator row `name` whose argument families are `fams`.
-    pub(crate) fn poly_kernel(&self, name: &str, fams: &[&str]) -> &RowKernel {
-        for &o in self.named_rows(name) {
-            if o.kind != "function" && o.arg_families == fams {
-                return &self.row_kernels(o)[0];
-            }
-        }
-        panic!("BUG: no catalog operator {name} over {fams:?}")
-    }
-
     /// The kernel of operator row `name`, the name's only row (the connectives, LIKE and the
     /// regular-expression matches): its resolver has already checked the operands.
     pub(crate) fn sole_kernel(&self, name: &str) -> &RowKernel {
         match self.named_rows(name) {
             [o] if self.row_kernels(o).len() == 1 => &self.row_kernels(o)[0],
             _ => panic!("BUG: catalog operator {name} is not one row with one kernel"),
-        }
-    }
-
-    /// The one whole-row kernel of polymorphic operator row `desc` (array `||`'s rows).
-    pub(crate) fn whole_kernel(&self, desc: &'static OperatorDesc) -> &RowKernel {
-        match self.row_kernels(desc) {
-            [rk] if rk.whole => rk,
-            _ => panic!(
-                "BUG: catalog operator {} has no whole-row kernel",
-                desc.name
-            ),
         }
     }
 
@@ -874,11 +588,6 @@ impl ReservedTier {
     /// The rows spelled `symbol`, in registration order.
     pub(crate) fn symbol_rows(&self, symbol: &str) -> &[&'static OperatorDesc] {
         self.by_symbol.get(symbol).map_or(&[], Vec::as_slice)
-    }
-
-    /// The rows of kind `kind`, in registration order.
-    pub(crate) fn kind_rows(&self, kind: &str) -> &[&'static OperatorDesc] {
-        self.by_kind.get(kind).map_or(&[], Vec::as_slice)
     }
 
     /// Every row of `name` (all kinds), in registration order.
@@ -1423,95 +1132,46 @@ mod tests {
                 );
             }
         }
+        // The operator matcher's choice (builtin-registration.md §7 step 6c item 3), by its kernel:
+        // "" for no operator, "ambiguous" for several equally good (PostgreSQL's
+        // oper_select_candidate).
         let null = ResolvedType::Null;
         let rt = resolved_type_of;
         let uuid = ResolvedType::uuid();
         use ScalarType as S;
-        let cases: &[(
-            &'static str,
-            ResolvedType,
-            Option<ResolvedType>,
-            Option<S>,
-            &str,
-        )] = &[
-            ("add", rt(S::Int32), Some(rt(S::Int32)), None, "int32_add"),
-            (
-                "add",
-                rt(S::Float32),
-                Some(rt(S::Float32)),
-                None,
-                "float_add",
-            ),
-            ("neg", rt(S::Int64), None, None, "int64_neg"),
-            ("eq", rt(S::Int16), Some(null.clone()), None, "integer_eq"),
-            ("eq", uuid.clone(), Some(uuid.clone()), None, "uuid_eq"),
-            (
-                "sub",
-                rt(S::Time),
-                Some(null.clone()),
-                Some(S::Interval),
-                "time_sub",
-            ),
-            (
-                "add",
-                null.clone(),
-                Some(rt(S::Time)),
-                Some(S::Time),
-                "interval_add_time",
-            ),
-            (
-                "add",
-                rt(S::Interval),
-                Some(null.clone()),
-                Some(S::Interval),
-                "interval_add",
-            ),
-            (
-                "mul",
-                rt(S::Interval),
-                Some(null.clone()),
-                Some(S::Interval),
-                "interval_mul",
-            ),
-            (
-                "sub",
-                rt(S::Timestamp),
-                Some(null.clone()),
-                Some(S::Interval),
-                "timestamp_sub",
-            ),
-            ("eq", null.clone(), Some(null.clone()), None, ""),
-            ("eq", rt(S::Date), Some(rt(S::Date)), None, ""),
-            // A per-pair row (int28pl) runs at its pair.
-            ("add", rt(S::Int16), Some(rt(S::Int64)), None, "int64_add"),
+        let cases: &[(&str, ResolvedType, ResolvedType, &str)] = &[
+            ("+", rt(S::Int32), rt(S::Int32), "int32_add"),
+            ("+", rt(S::Float32), rt(S::Float32), "float_add"),
+            ("=", rt(S::Int16), null.clone(), "integer_eq"),
+            ("=", uuid.clone(), uuid.clone(), "uuid_eq"),
+            ("-", rt(S::Time), null.clone(), "time_sub"),
+            ("+", null.clone(), rt(S::Time), "ambiguous"),
+            ("+", rt(S::Interval), null.clone(), "interval_add"),
+            ("*", rt(S::Interval), null.clone(), "interval_mul"),
+            // The i32 factor's implicit cast to f64.
+            ("*", rt(S::Interval), rt(S::Int32), "interval_mul"),
+            ("-", rt(S::Timestamp), null.clone(), "timestamp_sub"),
+            ("-", rt(S::Date), null.clone(), "date_sub"),
+            ("+", rt(S::Date), null.clone(), "ambiguous"),
+            ("=", null.clone(), null.clone(), "ambiguous"),
+            ("+", rt(S::Bool), rt(S::Int32), ""),
+            // A per-pair operator (int28pl) runs at its pair.
+            ("+", rt(S::Int16), rt(S::Int64), "int64_add"),
         ];
-        for (name, a, b, result, want) in cases {
-            let got = tier
-                .operator_kernel(name, a, b.as_ref(), *result)
-                .map_or("", |rk| rk.kernel.name);
-            let b = b.as_ref().map(ResolvedType::type_name);
-            assert_eq!(
-                got,
-                *want,
-                "operator_kernel({name}, {}, {b:?})",
-                a.type_name()
-            );
+        let regs = tier.operator_registrations();
+        for _ in 0..2 {
+            // Twice: the second pass reads the memo the first filled.
+            for (sym, a, b, want) in cases {
+                let got = match tier.match_binary_operator(sym, a, b) {
+                    crate::executor::OperatorMatch::Matched(ch) => regs.kernel(ch.id).name,
+                    crate::executor::OperatorMatch::Ambiguous => "ambiguous",
+                    crate::executor::OperatorMatch::None => "",
+                };
+                assert_eq!(got, *want, "{} {sym} {}", a.type_name(), b.type_name());
+            }
         }
-        // The dense index agrees with the keyed one.
-        let i32t = rt(S::Int32);
-        assert_eq!(
-            tier.arith_kernel(ArithOp::Add, &i32t, &i32t, S::Int32)
-                .map(|rk| rk.kernel.name),
-            Some("int32_add")
-        );
-        assert_eq!(
-            tier.compare_kernel(CmpOp::Lt, &uuid, &uuid)
-                .map(|rk| rk.kernel.name),
-            Some("uuid_lt")
-        );
-        assert!(
-            tier.compare_kernel(CmpOp::Eq, &rt(S::Date), &rt(S::Date))
-                .is_none()
-        );
+        let ch = tier.prefix_operator_for("-", &rt(S::Int64)).expect("- i64");
+        assert_eq!(regs.kernel(ch.id).name, "int64_neg");
+        assert!(tier.prefix_operator_for("-", &null).is_none());
     }
 }

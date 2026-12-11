@@ -17,7 +17,6 @@ import {
   type AggPlan,
   type ArrayFuncName,
   familyMatches,
-  familyParamType,
   type RangeOpName,
   type RangeSetOpName,
   type RExpr,
@@ -26,7 +25,6 @@ import {
   resolvedToScalar,
   type JsonAggFlags,
   type ScalarFuncName,
-  scalarResultType,
   type WindowPlan,
 } from "./executor.ts";
 import type { HostFunctionSpec, Volatility } from "./extension.ts";
@@ -34,7 +32,6 @@ import {
   type HostSig,
   type HostTypeEntry,
   hostIntValueOf,
-  POLYMORPHIC_TYPE_NAMES,
   sigIsHost,
   sigName,
 } from "./host_type.ts";
@@ -48,6 +45,7 @@ import {
   type GenericSignature,
   type HostSlot,
   signatureSlots,
+  slotPolymorphic,
 } from "./host_signature.ts";
 import { widenFloatTo } from "./kernels.ts";
 import type { LayoutClass } from "./layout_gen.ts";
@@ -55,7 +53,7 @@ import type { AggregateDesc, OperatorDesc, WindowDesc } from "./operators.ts";
 import type { ReservedTier } from "./reserved_tier.ts";
 import { regexMatchNode } from "./resolve.ts";
 import { type ParamTypes, resolvedTypeOf, type Scope } from "./scope.ts";
-import { ALL_SCALAR_TYPES, promoteFloat, type ScalarType, scalarTypeFromName } from "./types.ts";
+import { promoteFloat, type ScalarType, scalarTypeFromName } from "./types.ts";
 import type { Value } from "./value.ts";
 
 export type { EngineKernelRow } from "./kernels_gen.ts";
@@ -670,7 +668,6 @@ function attachRowKernels(t: ReservedTier): Map<OperatorDesc, RowKernel[]> {
   t.aggregateKernels = aggregates;
   t.handAggregates = hand;
   t.rowKernels = out;
-  indexOperatorKernels(t);
   return out;
 }
 
@@ -1092,138 +1089,6 @@ function rowKernelsOf(t: ReservedTier, o: OperatorDesc): readonly RowKernel[] {
   return (t.rowKernels ?? attachRowKernels(t)).get(o) ?? NO_ROW_KERNELS;
 }
 
-// OperatorKernelIndex indexes the operator rows' kernels by row name, then the scalar types the row
-// runs at (the second "" for a unary row).
-export type OperatorKernelIndex = Map<string, Map<ScalarType, Map<ScalarType | "", RowKernel>>>;
-
-// isPolymorphicRow reports a row with a polymorphic argument family (any, anyarray, …).
-function isPolymorphicRow(o: OperatorDesc): boolean {
-  return o.argFamilies.some((f) => POLYMORPHIC_TYPE_NAMES.includes(f));
-}
-
-// indexOperatorKernels indexes every operator row of tier t with concrete argument families by the
-// scalar type tuples it runs at (ReservedTier.opKernels; builtin-registration.md §7 step 6c item 1
-// (b)): every tuple of its families' types, PostgreSQL's per-pair operators (builtin-registration.md
-// §8 item 14; verify.rb check 28's tuples). A polymorphic row is looked up by its families
-// (polyKernel). Mirrors impl/go/reserved_tier.go indexOperatorKernels.
-function indexOperatorKernels(t: ReservedTier): void {
-  const idx: OperatorKernelIndex = new Map();
-  const members = (fam: string): ScalarType[] =>
-    ALL_SCALAR_TYPES.filter((st) => familyMatches(fam, resolvedTypeOf(st)));
-  for (const o of t.operators) {
-    if (o.kind === "function" || isPolymorphicRow(o)) continue;
-    const tuples: [ScalarType, ScalarType | ""][] = [];
-    if (o.argTypes !== undefined && o.argTypes.length === 2) {
-      // A row narrowed to one type tuple (catalog.toml arg_types: interval * f64).
-      const a = scalarTypeFromName(o.argTypes[0]!);
-      const b = scalarTypeFromName(o.argTypes[1]!);
-      if (a === undefined || b === undefined) {
-        throw new Error(`BUG: catalog operator ${o.name} names an unknown arg_types type`);
-      }
-      tuples.push([a, b]);
-    } else if (o.arity === 1) {
-      for (const a of members(o.argFamilies[0]!)) tuples.push([a, ""]);
-    } else {
-      for (const a of members(o.argFamilies[0]!)) {
-        for (const b of members(o.argFamilies[1]!)) tuples.push([a, b]);
-      }
-    }
-    let byA = idx.get(o.name);
-    if (byA === undefined) {
-      byA = new Map();
-      idx.set(o.name, byA);
-    }
-    for (const [a, b] of tuples) {
-      const tys = b === "" ? [resolvedTypeOf(a)] : [resolvedTypeOf(a), resolvedTypeOf(b)];
-      const rk = rowKernelAt(t, o, tys);
-      if (rk === null) {
-        throw new Error(
-          `BUG: catalog operator ${o.name} has no engine kernel at one of its type tuples`,
-        );
-      }
-      let byB = byA.get(a);
-      if (byB === undefined) {
-        byB = new Map();
-        byA.set(a, byB);
-      }
-      byB.set(b, rk);
-    }
-  }
-  t.opKernels = idx;
-}
-
-// operatorKernel is the kernel of operator row name (catalog.toml's internal name: "add", "eq", …)
-// of arity 1 or 2 in tier t at the operand types, with b ignored for a unary row; null when no row
-// of name runs at them (a comparison over a type the catalog has no row for, compared by its type's
-// order, D8). A bare NULL operand takes the row its sibling's type and, unless null, the call's
-// result type select — the first such row in catalog order; with no typed operand there is none.
-export function operatorKernel(
-  t: ReservedTier,
-  name: string,
-  arity: number,
-  a: ResolvedType,
-  b: ResolvedType | null,
-  result: ScalarType | null,
-): RowKernel | null {
-  const unary = arity === 1;
-  const as = resolvedToScalar(a);
-  const bs = unary ? "" : resolvedToScalar(b!);
-  if (as !== null && bs !== null) {
-    if (t.opKernels === null) attachRowKernels(t);
-    return t.opKernels!.get(name)?.get(as)?.get(bs) ?? null;
-  }
-  const aNull = a.kind === "null";
-  const bNull = !unary && b!.kind === "null";
-  if ((aNull && (unary || bNull)) || (as === null && !aNull) || (bs === null && !bNull)) {
-    return null;
-  }
-  for (const o of t.namedRows(name)) {
-    if (o.kind === "function" || o.argFamilies.length !== o.arity || isPolymorphicRow(o)) continue;
-    if ((o.arity === 1) !== unary) continue;
-    const tys = unary ? [a] : [a, b!];
-    let match = true;
-    for (let j = 0; j < tys.length; j++) {
-      const ty = tys[j]!;
-      match &&= ty.kind === "null" || familyMatches(o.argFamilies[j]!, ty);
-    }
-    if (!match) continue;
-    // The NULL operand assumes its sibling's type when its slot admits it (PostgreSQL's unknown
-    // operand), else its family's first type.
-    const bound: ResolvedType[] = [];
-    for (let j = 0; j < tys.length; j++) {
-      const ty = tys[j]!;
-      let bt = ty;
-      if (ty.kind === "null") {
-        const sib = o.arity === 2 ? tys[1 - j]! : null;
-        if (sib !== null && sib.kind !== "null" && familyMatches(o.argFamilies[j]!, sib)) bt = sib;
-        else {
-          const st = familyParamType(o.argFamilies[j]!);
-          if (st !== null) bt = resolvedTypeOf(st);
-        }
-      }
-      bound.push(bt);
-    }
-    if (result !== null && scalarResultType(o.result, bound) !== result) continue;
-    return rowKernelAt(t, o, bound);
-  }
-  return null;
-}
-
-// polyKernel is the kernel of the polymorphic operator row name of tier t whose argument families
-// are fams.
-export function polyKernel(t: ReservedTier, name: string, f0: string, f1?: string): RowKernel {
-  for (const o of t.namedRows(name)) {
-    if (o.kind === "function") continue;
-    const fams = o.argFamilies;
-    if (f1 === undefined ? fams.length === 1 && fams[0] === f0 : fams[0] === f0 && fams[1] === f1) {
-      return rowKernelsOf(t, o)[0]!;
-    }
-  }
-  throw new Error(
-    `BUG: no catalog operator ${name} over ${f1 === undefined ? f0 : `${f0}, ${f1}`}`,
-  );
-}
-
 // soleKernel is the kernel of operator row name of tier t, the name's only row (the connectives, the
 // null tests, LIKE and the regular-expression matches): its resolver has already checked the
 // operands.
@@ -1234,11 +1099,6 @@ export function soleKernel(t: ReservedTier, name: string): RowKernel {
     throw new Error(`BUG: catalog operator ${name} is not one row with one kernel`);
   }
   return kernels[0]!;
-}
-
-// rowKernel is the kernel of polymorphic operator row o of tier t (its one whole-row kernel).
-export function rowKernel(t: ReservedTier, o: OperatorDesc): RowKernel {
-  return rowKernelsOf(t, o)[0]!;
 }
 
 // bindOperator binds an operator row's kernel over its resolved operands (rhs null for a unary row)
@@ -1412,7 +1272,18 @@ export function resolveEngineKernel(
     throw fail(`takes ${k.args.length} arguments, not ${slots.length}`);
   }
   for (let i = 0; i < slots.length; i++) {
-    for (const t of slotSigTypes(slots[i]!)) {
+    const sl = slots[i]!;
+    if (slotPolymorphic(sl)) {
+      // A polymorphic slot (jed's own registrations only, engineKernelSignature) meets the contract
+      // slot of the same pseudo-type.
+      if (k.args[i]!.polymorphic !== sl.kind) {
+        throw fail(
+          `does not accept ${sl.kind} as argument ${i + 1} (it takes ${describeSlot(k.args[i]!)})`,
+        );
+      }
+      continue;
+    }
+    for (const t of slotSigTypes(sl)) {
       if (!slotAdmits(k.args[i]!, t)) {
         throw fail(
           `does not accept ${sigName(t)} as argument ${i + 1} (it takes ${describeSlot(k.args[i]!)})`,
@@ -1420,9 +1291,15 @@ export function resolveEngineKernel(
       }
     }
   }
-  for (const t of resultSigTypes(sig, slots)) {
-    if (!slotAdmits(k.result, t)) {
-      throw fail(`does not return ${sigName(t)} (it returns ${describeSlot(k.result)})`);
+  if (sig.rule !== null && sig.rule.kind === "poly") {
+    if (k.result.polymorphic !== sig.rule.poly) {
+      throw fail(`does not return ${sig.rule.poly} (it returns ${describeSlot(k.result)})`);
+    }
+  } else {
+    for (const t of resultSigTypes(sig, slots)) {
+      if (!slotAdmits(k.result, t)) {
+        throw fail(`does not return ${sigName(t)} (it returns ${describeSlot(k.result)})`);
+      }
     }
   }
   if (spec.cost !== undefined || spec.sizeCost !== undefined) {

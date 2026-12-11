@@ -39,16 +39,17 @@ pub(crate) fn filter_implies_predicate(filter: &RExpr, pred: &RExpr, offset: usi
 pub(crate) fn predicate_rejects_null(pred: &RExpr) -> bool {
     let bare = |e: &RExpr| matches!(e, RExpr::Column(_));
     match pred {
-        RExpr::And(a, b) => predicate_rejects_null(a) || predicate_rejects_null(b),
-        RExpr::Or(a, b) => predicate_rejects_null(a) && predicate_rejects_null(b),
+        RExpr::And(a, b, _) => predicate_rejects_null(a) || predicate_rejects_null(b),
+        RExpr::Or(a, b, _) => predicate_rejects_null(a) && predicate_rejects_null(b),
         RExpr::InList(operands) => operands.iter().all(predicate_rejects_null),
         RExpr::Compare { lhs, rhs, .. } => bare(lhs) || bare(rhs),
         RExpr::IsNull {
             operand,
             negated: true,
+            ..
         } => bare(operand),
         RExpr::Column(_) => true,
-        RExpr::Not(inner) => bare(inner),
+        RExpr::Not(inner, _) => bare(inner),
         RExpr::Quantified {
             all: false, lhs, ..
         } => bare(lhs),
@@ -58,7 +59,7 @@ pub(crate) fn predicate_rejects_null(pred: &RExpr) -> bool {
 }
 
 fn flatten_and<'a>(e: &'a RExpr, out: &mut Vec<&'a RExpr>) {
-    if let RExpr::And(l, r) = e {
+    if let RExpr::And(l, r, _) = e {
         flatten_and(l, out);
         flatten_and(r, out);
     } else {
@@ -219,6 +220,7 @@ fn comparison_atom(w: &RExpr) -> Option<Atom<'_>> {
             lhs,
             rhs,
             collation,
+            ..
         } => {
             let c_order = collation.is_none();
             if let Some(value) = ConstSrc::of(rhs) {
@@ -242,7 +244,7 @@ fn comparison_atom(w: &RExpr) -> Option<Atom<'_>> {
             value: ConstSrc::Bool(true),
             c_order: true,
         }),
-        RExpr::Not(inner) => match inner.as_ref() {
+        RExpr::Not(inner, _) => match inner.as_ref() {
             RExpr::Column(_) => Some(Atom {
                 operand: inner,
                 op: CmpOp::Eq,
@@ -326,9 +328,11 @@ fn mentions(p: &RExpr, x: &RExpr, offset: usize) -> bool {
         return true;
     }
     match p {
-        RExpr::And(a, b) | RExpr::Or(a, b) => mentions(a, x, offset) || mentions(b, x, offset),
+        RExpr::And(a, b, _) | RExpr::Or(a, b, _) => {
+            mentions(a, x, offset) || mentions(b, x, offset)
+        }
         RExpr::InList(operands) => operands.iter().any(|o| mentions(o, x, offset)),
-        RExpr::Not(inner) => mentions(inner, x, offset),
+        RExpr::Not(inner, _) => mentions(inner, x, offset),
         RExpr::Compare { lhs, rhs, .. } => {
             rexpr_eq_shifted(x, lhs, offset) || rexpr_eq_shifted(x, rhs, offset)
         }
@@ -360,7 +364,7 @@ impl Prover {
         if !self.tick() {
             return false;
         }
-        if let RExpr::And(a, b) = p {
+        if let RExpr::And(a, b, _) = p {
             return self.implied_by_conjuncts(ws, a) && self.implied_by_conjuncts(ws, b);
         }
         for w in ws {
@@ -368,13 +372,13 @@ impl Prover {
                 return true;
             }
         }
-        if let RExpr::Or(a, b) = p {
+        if let RExpr::Or(a, b, _) = p {
             return self.implied_by_conjuncts(ws, a) || self.implied_by_conjuncts(ws, b);
         }
         if let RExpr::InList(operands) = p {
             return operands.iter().any(|o| self.implied_by_conjuncts(ws, o));
         }
-        if let RExpr::Not(q) = p {
+        if let RExpr::Not(q, _) = p {
             return self.refuted_by_conjuncts(ws, q);
         }
         false
@@ -387,7 +391,7 @@ impl Prover {
             return false;
         }
         match q {
-            RExpr::Or(a, b) => {
+            RExpr::Or(a, b, _) => {
                 return self.refuted_by_conjuncts(ws, a) && self.refuted_by_conjuncts(ws, b);
             }
             RExpr::InList(operands) => {
@@ -401,10 +405,10 @@ impl Prover {
             }
         }
         match q {
-            RExpr::And(a, b) => {
+            RExpr::And(a, b, _) => {
                 self.refuted_by_conjuncts(ws, a) || self.refuted_by_conjuncts(ws, b)
             }
-            RExpr::Not(r) => self.implied_by_conjuncts(ws, r),
+            RExpr::Not(r, _) => self.implied_by_conjuncts(ws, r),
             _ => false,
         }
     }
@@ -417,13 +421,13 @@ impl Prover {
         if rexpr_eq_shifted(w, p, self.offset) {
             return true;
         }
-        if let RExpr::And(a, b) = p {
+        if let RExpr::And(a, b, _) = p {
             return self.clause_implies(w, a) && self.clause_implies(w, b);
         }
         match w {
-            RExpr::Or(a, b) => return self.clause_implies(a, p) && self.clause_implies(b, p),
+            RExpr::Or(a, b, _) => return self.clause_implies(a, p) && self.clause_implies(b, p),
             RExpr::InList(operands) => return operands.iter().all(|o| self.clause_implies(o, p)),
-            RExpr::And(a, b) => return self.clause_implies(a, p) || self.clause_implies(b, p),
+            RExpr::And(a, b, _) => return self.clause_implies(a, p) || self.clause_implies(b, p),
             _ => {}
         }
         if let Some((operand, elems, c_order)) = self.any_array_premise(w, p) {
@@ -438,7 +442,7 @@ impl Prover {
             }
             return any;
         }
-        if let RExpr::Or(a, b) = p
+        if let RExpr::Or(a, b, _) = p
             && (self.clause_implies(w, a) || self.clause_implies(w, b))
         {
             return true;
@@ -448,7 +452,7 @@ impl Prover {
         {
             return true;
         }
-        if let RExpr::Not(q) = p
+        if let RExpr::Not(q, _) = p
             && self.clause_refutes(w, q)
         {
             return true;
@@ -475,11 +479,11 @@ impl Prover {
             return false;
         }
         match p {
-            RExpr::And(a, b) => {
+            RExpr::And(a, b, _) => {
                 return self.atom_implies(x, op1, c1, c_order1, a)
                     && self.atom_implies(x, op1, c1, c_order1, b);
             }
-            RExpr::Or(a, b) => {
+            RExpr::Or(a, b, _) => {
                 return self.atom_implies(x, op1, c1, c_order1, a)
                     || self.atom_implies(x, op1, c1, c_order1, b);
             }
@@ -492,8 +496,9 @@ impl Prover {
             RExpr::IsNull {
                 operand,
                 negated: true,
+                ..
             } => return rexpr_eq_shifted(x, operand, self.offset),
-            RExpr::Not(q) => return self.atom_refutes(x, op1, c1, c_order1, q),
+            RExpr::Not(q, _) => return self.atom_refutes(x, op1, c1, c_order1, q),
             _ => {}
         }
         self.atom_compare(x, op1, c1, c_order1, p, comparison_implies)
@@ -538,19 +543,19 @@ impl Prover {
             return false;
         }
         match q {
-            RExpr::Or(a, b) => return self.clause_refutes(w, a) && self.clause_refutes(w, b),
+            RExpr::Or(a, b, _) => return self.clause_refutes(w, a) && self.clause_refutes(w, b),
             RExpr::InList(operands) => return operands.iter().all(|o| self.clause_refutes(w, o)),
-            RExpr::And(a, b) => return self.clause_refutes(w, a) || self.clause_refutes(w, b),
+            RExpr::And(a, b, _) => return self.clause_refutes(w, a) || self.clause_refutes(w, b),
             _ => {}
         }
         match w {
-            RExpr::And(a, b) => return self.clause_refutes(a, q) || self.clause_refutes(b, q),
-            RExpr::Or(a, b) => return self.clause_refutes(a, q) && self.clause_refutes(b, q),
+            RExpr::And(a, b, _) => return self.clause_refutes(a, q) || self.clause_refutes(b, q),
+            RExpr::Or(a, b, _) => return self.clause_refutes(a, q) && self.clause_refutes(b, q),
             RExpr::InList(operands) => return operands.iter().all(|o| self.clause_refutes(o, q)),
             _ => {}
         }
         // `NOT r` TRUE makes `r` FALSE.
-        if let RExpr::Not(r) = w
+        if let RExpr::Not(r, _) = w
             && rexpr_eq_shifted(r, q, self.offset)
         {
             return true;
@@ -560,10 +565,12 @@ impl Prover {
             RExpr::IsNull {
                 operand: a,
                 negated: na,
+                ..
             },
             RExpr::IsNull {
                 operand: b,
                 negated: nb,
+                ..
             },
         ) = (w, q)
             && na != nb
@@ -581,7 +588,7 @@ impl Prover {
             }
             return any;
         }
-        if let RExpr::Not(r) = q
+        if let RExpr::Not(r, _) = q
             && self.clause_implies(w, r)
         {
             return true;
@@ -608,7 +615,7 @@ impl Prover {
             return false;
         }
         match q {
-            RExpr::Or(a, b) => {
+            RExpr::Or(a, b, _) => {
                 return self.atom_refutes(x, op1, c1, c_order1, a)
                     && self.atom_refutes(x, op1, c1, c_order1, b);
             }
@@ -617,7 +624,7 @@ impl Prover {
                     .iter()
                     .all(|o| self.atom_refutes(x, op1, c1, c_order1, o));
             }
-            RExpr::And(a, b) => {
+            RExpr::And(a, b, _) => {
                 return self.atom_refutes(x, op1, c1, c_order1, a)
                     || self.atom_refutes(x, op1, c1, c_order1, b);
             }
@@ -625,8 +632,9 @@ impl Prover {
             RExpr::IsNull {
                 operand,
                 negated: false,
+                ..
             } => return rexpr_eq_shifted(x, operand, self.offset),
-            RExpr::Not(r) => return self.atom_implies(x, op1, c1, c_order1, r),
+            RExpr::Not(r, _) => return self.atom_implies(x, op1, c1, c_order1, r),
             _ => {}
         }
         self.atom_compare(x, op1, c1, c_order1, q, comparison_refutes)

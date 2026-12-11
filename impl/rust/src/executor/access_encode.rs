@@ -1025,7 +1025,7 @@ pub(crate) fn estimator_predicate_selectivity(
             // program shallow (estimator.rs `or_selectivities`).
             crate::estimator::or_selectivities(parts)
         }
-        RExpr::Not(child) => estimator_predicate_selectivity(Some(child)).not(),
+        RExpr::Not(child, _) => estimator_predicate_selectivity(Some(child)).not(),
         RExpr::Compare { lhs, rhs, .. } if estimator_is_null(lhs) || estimator_is_null(rhs) => {
             Selectivity::Zero
         }
@@ -1226,7 +1226,7 @@ pub(crate) fn estimator_predicate_selectivity_with_statistics(
         RExpr::Or(..) | RExpr::InList(..) => {
             estimator_disjunction_selectivity_with_statistics(&[expr], rel, catalog)
         }
-        RExpr::Not(child) => statistics_negated_leaf_selectivity(child, rel, catalog)
+        RExpr::Not(child, _) => statistics_negated_leaf_selectivity(child, rel, catalog)
             .unwrap_or_else(|| {
                 estimator_predicate_selectivity_with_statistics(Some(child), rel, catalog).not()
             }),
@@ -1269,7 +1269,7 @@ pub(crate) fn estimator_disjunction_selectivity_with_statistics(
 
 pub(crate) fn estimator_flatten_boolean<'a>(expr: &'a RExpr, and: bool, out: &mut Vec<&'a RExpr>) {
     match (and, expr) {
-        (true, RExpr::And(lhs, rhs)) | (false, RExpr::Or(lhs, rhs)) => {
+        (true, RExpr::And(lhs, rhs, _)) | (false, RExpr::Or(lhs, rhs, _)) => {
             estimator_flatten_boolean(lhs, and, out);
             estimator_flatten_boolean(rhs, and, out);
         }
@@ -2642,7 +2642,7 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
             estimator_operator_nodes(Some(lhs)),
             estimator_operator_nodes(Some(array)),
         ),
-        RExpr::And(lhs, rhs) | RExpr::Or(lhs, rhs) => {
+        RExpr::And(lhs, rhs, _) | RExpr::Or(lhs, rhs, _) => {
             // A left-deep AND / OR chain (an IN list's desugar, grammar.md §20) is summed along
             // its left spine iteratively, not by recursing into each lhs, so the stack does not
             // grow with the chain (cost.md §7f); the saturating sum is the same.
@@ -2651,8 +2651,8 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
             let mut spine: &RExpr = lhs;
             loop {
                 let (l, r) = match spine {
-                    RExpr::And(l, r) if is_and => (l, r),
-                    RExpr::Or(l, r) if !is_and => (l, r),
+                    RExpr::And(l, r, _) if is_and => (l, r),
+                    RExpr::Or(l, r, _) if !is_and => (l, r),
                     _ => break,
                 };
                 total = sat_add(total, sat_add(1, estimator_operator_nodes(Some(r))));
@@ -2678,7 +2678,7 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
         | RExpr::IsNull { operand, .. }
         | RExpr::IsJson { operand, .. }
         | RExpr::JsonCtor { operand, .. } => estimator_operator_nodes(Some(operand)),
-        RExpr::Not(child) => estimator_operator_nodes(Some(child)),
+        RExpr::Not(child, _) => estimator_operator_nodes(Some(child)),
         RExpr::Casing { arg, .. } => estimator_operator_nodes(Some(arg)),
         RExpr::AtTimeZone { zone, value, .. } => sat_add(
             estimator_operator_nodes(Some(zone)),
@@ -2808,8 +2808,8 @@ pub(crate) fn estimator_expression_children(expr: &RExpr) -> Vec<&RExpr> {
         | RExpr::Regex {
             lhs, rhs: array, ..
         }
-        | RExpr::And(lhs, array)
-        | RExpr::Or(lhs, array) => vec![lhs, array],
+        | RExpr::And(lhs, array, _)
+        | RExpr::Or(lhs, array, _) => vec![lhs, array],
         RExpr::Cast { inner, .. }
         | RExpr::ArrayCast { inner, .. }
         | RExpr::CompositeCast { inner, .. }
@@ -2822,7 +2822,7 @@ pub(crate) fn estimator_expression_children(expr: &RExpr) -> Vec<&RExpr> {
         | RExpr::IsNull { operand, .. }
         | RExpr::IsJson { operand, .. }
         | RExpr::JsonCtor { operand, .. } => vec![operand],
-        RExpr::Not(child) => vec![child],
+        RExpr::Not(child, _) => vec![child],
         RExpr::Casing { arg, .. } => vec![arg],
         RExpr::AtTimeZone { zone, value, .. } => vec![zone, value],
         RExpr::DateTrunc {
@@ -3648,7 +3648,7 @@ fn detect_interval_set_conjuncts(
     for (i, e) in conjuncts.iter().enumerate() {
         if !matches!(
             e,
-            RExpr::Or(_, _)
+            RExpr::Or(_, _, _)
                 | RExpr::InList(_)
                 | RExpr::Quantified { .. }
                 | RExpr::Subquery { .. }
@@ -3720,7 +3720,7 @@ fn detect_tuple_interval_set_conjuncts(
 /// The top-level AND-chain's conjuncts, in order.
 fn flatten_conjuncts(filter: &RExpr) -> Vec<&RExpr> {
     fn flatten<'a>(e: &'a RExpr, out: &mut Vec<&'a RExpr>) {
-        if let RExpr::And(l, r) = e {
+        if let RExpr::And(l, r, _) = e {
             flatten(l, out);
             flatten(r, out);
         } else {
@@ -3758,7 +3758,7 @@ fn walk_tuple_members(
         for (i, e) in conjuncts.iter().enumerate() {
             if !matches!(
                 e,
-                RExpr::Or(_, _)
+                RExpr::Or(_, _, _)
                     | RExpr::InList(_)
                     | RExpr::Quantified { .. }
                     | RExpr::Subquery { .. }
@@ -3827,7 +3827,7 @@ pub(crate) fn reduce_interval_union(
     col_coll: Option<&str>,
     siblings: Option<&[(usize, usize)]>,
 ) -> Option<Vec<IntervalSpec>> {
-    if let RExpr::Or(l, r) = e {
+    if let RExpr::Or(l, r, _) = e {
         let mut left = reduce_interval_union(l, key_idx, key_type, col_coll, siblings)?;
         let right = reduce_interval_union(r, key_idx, key_type, col_coll, siblings)?;
         left.extend(right);
@@ -3855,7 +3855,7 @@ pub(crate) fn reduce_interval_union(
         siblings: Option<&[(usize, usize)]>,
         out: &mut IntervalSpec,
     ) -> bool {
-        if let RExpr::And(l, r) = e {
+        if let RExpr::And(l, r, _) = e {
             return leaf_terms(l, key_idx, key_type, col_coll, siblings, out)
                 && leaf_terms(r, key_idx, key_type, col_coll, siblings, out);
         }
@@ -4963,7 +4963,7 @@ pub(crate) fn gin_or_match(
     opclass: GinOpclass,
 ) -> Option<&RExpr> {
     match filter {
-        RExpr::And(l, r) => {
+        RExpr::And(l, r, _) => {
             gin_or_match(l, col_global, opclass).or_else(|| gin_or_match(r, col_global, opclass))
         }
         RExpr::Or(..) | RExpr::InList(..) => gin_or_arms(filter)
@@ -5006,7 +5006,7 @@ pub(crate) fn gin_bound_query<'a>(filter: &'a RExpr, gb: &GinBound) -> Option<&'
 /// Plan time takes the first `OR` every arm of which resolves, so the two agree by construction.
 pub(crate) fn gin_or_match_arms<'a>(filter: &'a RExpr, arms: &[GinArm]) -> Option<&'a RExpr> {
     match filter {
-        RExpr::And(l, r) => gin_or_match_arms(l, arms).or_else(|| gin_or_match_arms(r, arms)),
+        RExpr::And(l, r, _) => gin_or_match_arms(l, arms).or_else(|| gin_or_match_arms(r, arms)),
         RExpr::Or(..) | RExpr::InList(..) => {
             let disjuncts = gin_or_arms(filter);
             (disjuncts.len() == arms.len()
@@ -5200,7 +5200,7 @@ where
     F: Fn(&RExpr) -> bool + Copy,
 {
     match filter {
-        RExpr::And(l, r) => gist_match_operand(l, col_global, query_ok)
+        RExpr::And(l, r, _) => gist_match_operand(l, col_global, query_ok)
             .or_else(|| gist_match_operand(r, col_global, query_ok)),
         // `col OP Q` takes OP's strategy (&& or @>); `Q OP col` is `col OP' Q` for OP's commutator
         // OP' (catalog data: `Q && col` is `col && Q`, `Q <@ col` is `col @> Q` —
@@ -5278,7 +5278,7 @@ where
 {
     use crate::gist::GistStrategy;
     match filter {
-        RExpr::And(l, r) => gist_scalar_match_operand(l, col_global, query_ok)
+        RExpr::And(l, r, _) => gist_scalar_match_operand(l, col_global, query_ok)
             .or_else(|| gist_scalar_match_operand(r, col_global, query_ok)),
         RExpr::Compare {
             op: CmpOp::Eq,
@@ -5380,7 +5380,7 @@ where
     F: Fn(&RExpr) -> bool + Copy,
 {
     match filter {
-        RExpr::And(l, r) => gin_jsonb_match_operand(l, col_global, query_ok)
+        RExpr::And(l, r, _) => gin_jsonb_match_operand(l, col_global, query_ok)
             .or_else(|| gin_jsonb_match_operand(r, col_global, query_ok)),
         RExpr::JsonContains { a, b } => (is_column(a, col_global) && query_ok(b))
             .then_some((GinStrategy::JsonContains, b.as_ref())),
@@ -5419,7 +5419,7 @@ where
     F: Fn(&RExpr) -> bool + Copy,
 {
     match filter {
-        RExpr::And(l, r) => gin_match_operand(l, col_global, query_ok)
+        RExpr::And(l, r, _) => gin_match_operand(l, col_global, query_ok)
             .or_else(|| gin_match_operand(r, col_global, query_ok)),
         // `col OP Q` takes OP's strategy; `Q OP col` is `col OP' Q` for OP's commutator OP'
         // (catalog data: @> and <@ commute, && commutes with itself — gin.md §2,
@@ -5570,7 +5570,7 @@ pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: 
         | RExpr::RowFloat { inner, .. }
         | RExpr::HostTypmod { inner, .. } => rexpr_available(inner, col_ok, outer),
         RExpr::Neg { operand, .. } => rexpr_available(operand, col_ok, outer),
-        RExpr::Not(x) => rexpr_available(x, col_ok, outer),
+        RExpr::Not(x, _) => rexpr_available(x, col_ok, outer),
         RExpr::Casing { arg, .. } => rexpr_available(arg, col_ok, outer),
         RExpr::AtTimeZone { zone, value, .. } => {
             rexpr_available(zone, col_ok, outer) && rexpr_available(value, col_ok, outer)
@@ -5591,8 +5591,8 @@ pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: 
         | RExpr::Distinct { lhs, rhs, .. }
         | RExpr::Like { lhs, rhs, .. }
         | RExpr::Regex { lhs, rhs, .. }
-        | RExpr::And(lhs, rhs)
-        | RExpr::Or(lhs, rhs) => {
+        | RExpr::And(lhs, rhs, _)
+        | RExpr::Or(lhs, rhs, _) => {
             rexpr_available(lhs, col_ok, outer) && rexpr_available(rhs, col_ok, outer)
         }
         RExpr::InList(operands) => operands.iter().all(|x| rexpr_available(x, col_ok, outer)),
@@ -7328,7 +7328,7 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
             },
         ) => ta == tb && rexpr_eq_shifted(ia, ib, offset),
         (Neg { operand: x, .. }, Neg { operand: y, .. }) => rexpr_eq_shifted(x, y, offset),
-        (Not(x), Not(y)) => rexpr_eq_shifted(x, y, offset),
+        (Not(x, _), Not(y, _)) => rexpr_eq_shifted(x, y, offset),
         // A comparison (`status = 'active'`, `amt > 0`) is the canonical partial-index predicate
         // shape (indexes.md §9): same operator + same derived collation + structurally-equal operands.
         (
@@ -7337,12 +7337,14 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
                 lhs: la,
                 rhs: ra,
                 collation: ca,
+                ..
             },
             Compare {
                 op: ob,
                 lhs: lb,
                 rhs: rb,
                 collation: cb,
+                ..
             },
         ) => {
             // `=`/`<>` are byte identity under every collation (collation.md §7), so their
@@ -7354,7 +7356,7 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
                 && rexpr_eq_shifted(la, lb, offset)
                 && rexpr_eq_shifted(ra, rb, offset)
         }
-        (And(la, ra), And(lb, rb)) => {
+        (And(la, ra, _), And(lb, rb, _)) => {
             rexpr_eq_shifted(la, lb, offset) && rexpr_eq_shifted(ra, rb, offset)
         }
         // An `InList` is its left-deep OR chain (cost.md §7f), so OR nodes and lists compare by
@@ -7372,10 +7374,12 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
             IsNull {
                 operand: x,
                 negated: na,
+                ..
             },
             IsNull {
                 operand: y,
                 negated: nb,
+                ..
             },
         ) => na == nb && rexpr_eq_shifted(x, y, offset),
         // `lower(x)` / `upper(x)` (spec/design/collation.md §16) resolve to a dedicated `Casing`
@@ -7402,7 +7406,7 @@ fn or_spine(e: &RExpr) -> Vec<&RExpr> {
     let mut node = e;
     loop {
         match node {
-            RExpr::Or(l, r) => {
+            RExpr::Or(l, r, _) => {
                 rights.push(r.as_ref());
                 node = l;
             }
@@ -7427,7 +7431,7 @@ pub(crate) fn collect_bound_terms(
     terms: &mut Vec<BoundTerm>,
 ) {
     match e {
-        RExpr::And(l, r) => {
+        RExpr::And(l, r, _) => {
             collect_bound_terms(l, key, pk_type, col_coll, sibling_columns, terms);
             collect_bound_terms(r, key, pk_type, col_coll, sibling_columns, terms);
         }
@@ -7454,6 +7458,7 @@ pub(crate) fn collect_bound_terms(
             lhs,
             rhs,
             collation,
+            ..
         } if !matches!(op, CmpOp::Ne)
             && (collation.as_ref().map(|c| c.name.as_str()) == col_coll
                 || (matches!(op, CmpOp::Eq) && matches!(key, KeyMatch::Expr(..)))) =>
@@ -8915,10 +8920,10 @@ pub(crate) fn discard_safe(e: &RExpr) -> bool {
         | RExpr::ConstDate(_)
         | RExpr::ConstInterval(_)
         | RExpr::ConstNull => true,
-        RExpr::Not(inner) => discard_safe(inner),
+        RExpr::Not(inner, _) => discard_safe(inner),
         RExpr::Cast { inner, .. } => discard_safe(inner),
         RExpr::Neg { operand, .. } | RExpr::IsNull { operand, .. } => discard_safe(operand),
-        RExpr::And(lhs, rhs) | RExpr::Or(lhs, rhs) => discard_safe(lhs) && discard_safe(rhs),
+        RExpr::And(lhs, rhs, _) | RExpr::Or(lhs, rhs, _) => discard_safe(lhs) && discard_safe(rhs),
         RExpr::InList(operands) => operands.iter().all(discard_safe),
         RExpr::Arith { lhs, rhs, .. }
         | RExpr::Compare { lhs, rhs, .. }

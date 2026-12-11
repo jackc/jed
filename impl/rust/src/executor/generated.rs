@@ -759,6 +759,7 @@ pub(crate) fn resolve_virtual_column(
                 RExpr::IsNull {
                     operand: Box::new(test),
                     negated: false,
+                    kreg: None,
                 },
                 RExpr::ConstNull,
             )],

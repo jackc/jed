@@ -89,12 +89,12 @@ fn estimate_expression_owner(
             .position(|rel| *global >= rel.offset && *global < rel.offset + rel.col_count)),
         RExpr::Compare { lhs, rhs, .. }
         | RExpr::Distinct { lhs, rhs, .. }
-        | RExpr::And(lhs, rhs)
-        | RExpr::Or(lhs, rhs) => merge_expression_owner(
+        | RExpr::And(lhs, rhs, _)
+        | RExpr::Or(lhs, rhs, _) => merge_expression_owner(
             estimate_expression_owner(sp, lhs),
             estimate_expression_owner(sp, rhs),
         ),
-        RExpr::Not(child) | RExpr::IsNull { operand: child, .. } => {
+        RExpr::Not(child, _) | RExpr::IsNull { operand: child, .. } => {
             estimate_expression_owner(sp, child)
         }
         // The chain's owner: its operands merged left to right, as the nested pairs merge.
@@ -242,11 +242,11 @@ impl Engine {
             let mut node: &RExpr = expr;
             loop {
                 match node {
-                    RExpr::And(l, r) if is_and => {
+                    RExpr::And(l, r, _) if is_and => {
                         rhss.push(r);
                         node = l;
                     }
-                    RExpr::Or(l, r) if !is_and => {
+                    RExpr::Or(l, r, _) if !is_and => {
                         rhss.push(r);
                         node = l;
                     }
@@ -417,10 +417,10 @@ impl Engine {
             return estimator_predicate_selectivity_with_statistics(Some(expr), &rel, self);
         }
         match expr {
-            RExpr::And(lhs, rhs) => self
+            RExpr::And(lhs, rhs, _) => self
                 .estimate_predicate_selectivity_with_statistics(sp, Some(lhs))
                 .and(self.estimate_predicate_selectivity_with_statistics(sp, Some(rhs))),
-            RExpr::Or(lhs, rhs) => self
+            RExpr::Or(lhs, rhs, _) => self
                 .estimate_predicate_selectivity_with_statistics(sp, Some(lhs))
                 .or(self.estimate_predicate_selectivity_with_statistics(sp, Some(rhs))),
             // The left-deep chain's recursion, unrolled: descend the prefixes `o1 … ok` until one
@@ -465,7 +465,7 @@ impl Engine {
                 }
                 crate::estimator::or_selectivities(parts)
             }
-            RExpr::Not(child) => self
+            RExpr::Not(child, _) => self
                 .estimate_predicate_selectivity_with_statistics(sp, Some(child))
                 .not(),
             _ => estimator_predicate_selectivity(Some(expr)),

@@ -553,6 +553,7 @@ function resolveHostOperatorCall(
     rargs.push(r.node);
     tys.push(r.type);
   }
+  params.operatorCost = 0;
   const exact = hostExactMatch(reg, ids, tys);
   if (exact !== null) {
     noteHostCall(params, reg, exact);
@@ -588,10 +589,28 @@ function resolveHostOperatorCall(
   const coerced = resolveCoercedHostCall(scope, sym, forms, true, args, rargs, tys, ag, params);
   if (coerced !== null) return coerced;
   if (literals !== null) {
-    return resolveHostLiteralCall(scope, sym, forms, true, args, rargs, tys, literals, ag, params);
+    const r = resolveHostLiteralCall(
+      scope,
+      sym,
+      forms,
+      true,
+      args,
+      rargs,
+      tys,
+      literals,
+      ag,
+      params,
+    );
+    // The unknown-argument pass: no cost to rank (OPERATOR_UNKNOWN_PASS).
+    params.operatorCost = OPERATOR_UNKNOWN_PASS;
+    return r;
   }
   return null;
 }
+
+// OPERATOR_UNKNOWN_PASS is ParamTypes.operatorCost for an operator the unknown-argument pass chose,
+// which ranks by tier alone (builtin-registration.md D1 item 3).
+const OPERATOR_UNKNOWN_PASS = -1;
 
 // resolveHostPrefixOperator resolves a prefix operator over a database's prefix operators of sym
 // (CREATE OPERATOR without LEFTARG, builtin-registration.md D12 item 7) as a one-argument call of
@@ -703,12 +722,14 @@ export function hostOperandCandidate(scope: Scope, op: BinaryOp): boolean {
   return overloadableOperator(op) && castsHostToBuiltin(hostRegistryOf(scope));
 }
 
-// resolveBinaryWithHosts resolves a binary operator: the built-in resolution first, then, for an
-// overloadable symbol with host operators registered, the host operators, then the built-in
-// resolution over the host operands converted through their implicit casts (extensibility.md
-// §4.2.2). An operand of a host type skips straight to the host operators, since the built-ins
-// accept none (except `||` beside text, which they keep when no host operator matches). key is the
-// operator's AST node (hostOperandStep's memo), or null for a synthesized one.
+// resolveBinaryWithHosts resolves a binary operator over the reserved operators and, for an
+// overloadable symbol with host operators registered, the host operators, ranked together (D1 items
+// 2–3, builtin-registration.md §7 step 6c item 3): an exact match first, the reserved one before a
+// host one; then the coercion pass's cheapest candidate, a tie going to the reserved tier; then the
+// unknown-argument pass tier by tier. An operand of a host type is taken by the host operators as
+// written and by the reserved operators converted through its implicit cast (extensibility.md
+// §4.2.2 step 3), the cast's cost added. key is the operator's AST node (hostOperandStep's memo), or
+// null for a synthesized one.
 export function resolveBinaryWithHosts(
   scope: Scope,
   op: BinaryOp,
@@ -738,26 +759,74 @@ export function resolveBinaryWithHosts(
     }
   }
   // Each attempt that falls through is discarded and the next resolves the operands again, so what
-  // it collected is dropped first.
+  // it collected is dropped first; a ranked loser is resolved again only when it wins.
+  const sym = binaryOpSymbol(op);
   const m = markProbe(ag, params);
-  let builtinErr: unknown = null;
   if (!hostOperand) {
+    // The reserved operators over the operands as written.
+    let builtinErr: unknown = null;
     try {
-      return resolveBuiltinBinary(scope, op, lhs, rhs, ag, params);
+      const r = resolveBuiltinBinary(scope, op, lhs, rhs, ag, params);
+      if (builtinOperatorCost(op, params) === 0) return r;
     } catch (err) {
       if (!isOperatorMismatch(err)) throw err;
       builtinErr = err;
     }
+    const builtinCost = builtinOperatorCost(op, params);
     rewindProbe(ag, params, m);
+    // A host operator's own error stands only when the reserved operators took nothing.
+    let host: { node: RExpr; type: ResolvedType } | null;
+    try {
+      host = resolveHostOperator(scope, sym, lhs, rhs, ag, params);
+    } catch (err) {
+      if (builtinErr !== null || !(err instanceof EngineError)) throw err;
+      host = null;
+    }
+    const hostCost = params.operatorCost;
+    if (builtinErr !== null) {
+      if (host !== null) return host; // only the host operators take the operands
+      throw builtinErr;
+    }
+    if (host !== null && hostCost !== OPERATOR_UNKNOWN_PASS && hostCost < builtinCost) {
+      return host; // a strictly cheaper host operator (D1 item 2)
+    }
+    rewindProbe(ag, params, m);
+    return resolveBuiltinBinary(scope, op, lhs, rhs, ag, params);
   }
-  const r = resolveHostOperator(scope, binaryOpSymbol(op), lhs, rhs, ag, params);
-  if (r !== null) return r;
+  // A host operand: the host operators over it as written, and the reserved operators over it
+  // converted through its implicit cast (extensibility.md §4.2.2 step 3), ranked together.
+  const host = resolveHostOperator(scope, sym, lhs, rhs, ag, params);
+  const hostCost = params.operatorCost;
+  if (host !== null && hostCost === 0) return host;
   rewindProbe(ag, params, m);
-  // The built-in resolution of the operands as written (step 1 for a host operand), then step 3's
-  // conversion.
-  if (hostOperand) return resolveBuiltinBinaryStep(scope, op, lhs, rhs, ag, params, key);
-  // No operand is of a host-registered type: step 3 converts nothing.
-  throw builtinErr;
+  params.hostCastCost = 0;
+  if (host === null) return resolveBuiltinBinaryStep(scope, op, lhs, rhs, ag, params, key);
+  try {
+    const r = resolveBuiltinBinaryStep(scope, op, lhs, rhs, ag, params, key);
+    const builtinCost = builtinOperatorCost(op, params) + params.hostCastCost;
+    // The reserved tier decides an unknown-argument call first (D1 item 3), and takes a tie.
+    if (hostCost === OPERATOR_UNKNOWN_PASS || builtinCost <= hostCost) return r;
+  } catch (err) {
+    if (!isOperatorMismatch(err)) throw err;
+  }
+  rewindProbe(ag, params, m);
+  return resolveHostOperator(scope, sym, lhs, rhs, ag, params)!;
+}
+
+// builtinOperatorCost is the coercion cost of the reserved operator the built-in resolution of op
+// just chose (with a host operand's conversion, retryWithHostOperands): the matcher's, for the
+// symbols it chooses among by cost; 0 for one an operand type alone selects (`||`, containment).
+function builtinOperatorCost(op: BinaryOp, params: ParamTypes): number {
+  switch (op) {
+    case "add":
+    case "sub":
+    case "mul":
+    case "div":
+    case "mod":
+      return params.operatorCost;
+    default:
+      return 0;
+  }
 }
 
 // resolveBuiltinBinaryStep is the built-in resolution of a binary operator followed, when that
@@ -861,6 +930,7 @@ function retryWithHostOperands<T>(
   if (reg === null || !castsHostToBuiltin(reg)) return null;
   const ops = operands.slice();
   let converted = false;
+  let castCost = 0;
   for (let i = 0; i < operands.length; i++) {
     const a = operands[i]!;
     if (isAdaptableOperand(a) || (a.kind === "literal" && a.literal.kind === "null")) continue;
@@ -880,11 +950,15 @@ function retryWithHostOperands<T>(
       castLoc: loc,
     };
     converted = true;
+    castCost += c.cost;
   }
   if (!converted) return null;
   const m = markProbe(ag, params);
   try {
-    return resolveWith(ops);
+    const r = resolveWith(ops);
+    // The conversion's cost joins the operator's, for resolveBinaryWithHosts's ranking (D1 item 2).
+    params.hostCastCost = castCost;
+    return r;
   } catch (err) {
     if (!(err instanceof EngineError)) throw err;
     rewindProbe(ag, params, m);

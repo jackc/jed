@@ -27,7 +27,7 @@ impl RExpr {
     /// longer be TRUE), PostgreSQL's qual-list rule; each AND node charges on entry as in `eval`,
     /// and every other node evaluates as a value (spec/design/cost.md §3).
     pub(crate) fn eval_filter(&self, row: &[Value], env: &EvalEnv, m: &mut Meter) -> Result<bool> {
-        if let RExpr::And(l, r) = self {
+        if let RExpr::And(l, r, _) = self {
             m.guard()?;
             m.charge(operator_cost("and"));
             return Ok(l.eval_filter(row, env, m)? && r.eval_filter(row, env, m)?);
@@ -705,7 +705,7 @@ impl RExpr {
                     }
                 }
             }),
-            RExpr::Not(e) => outline(|| {
+            RExpr::Not(e, _) => outline(|| {
                 m.charge(operator_cost("not"));
                 let v = e.eval(row, env, m)?;
                 Ok(not3(&v))
@@ -848,6 +848,7 @@ impl RExpr {
                 lhs,
                 rhs,
                 collation,
+                ..
             } => outline(|| {
                 m.charge(operator_cost(op.op_name()));
                 let a = lhs.eval(row, env, m)?;
@@ -1422,7 +1423,7 @@ impl RExpr {
             }),
             // AND / OR short-circuit left to right (cost.md §3): a FALSE left operand decides AND,
             // a TRUE one decides OR, and the right operand is then never evaluated or charged.
-            RExpr::And(l, r) => outline(|| {
+            RExpr::And(l, r, _) => outline(|| {
                 m.charge(operator_cost("and"));
                 let lv = l.eval(row, env, m)?;
                 if matches!(lv, Value::Bool(false)) {
@@ -1431,7 +1432,7 @@ impl RExpr {
                 let rv = r.eval(row, env, m)?;
                 Ok(and3(&lv, &rv))
             }),
-            RExpr::Or(l, r) => outline(|| {
+            RExpr::Or(l, r, _) => outline(|| {
                 if matches!(**l, RExpr::Or(..)) {
                     return eval_or_chain(self, row, env, m);
                 }
@@ -1444,7 +1445,9 @@ impl RExpr {
                 Ok(or3(&lv, &rv))
             }),
             RExpr::InList(operands) => outline(|| eval_in_list(operands, row, env, m)),
-            RExpr::IsNull { operand, negated } => outline(|| {
+            RExpr::IsNull {
+                operand, negated, ..
+            } => outline(|| {
                 m.charge(COSTS.operator_eval);
                 // IS [NOT] NULL is always a definite boolean, never unknown (CLAUDE.md §4). For a
                 // composite operand this is PG's recursive all-fields rule (NOT a negation —
@@ -1515,7 +1518,9 @@ impl RExpr {
                     _ => unreachable!("resolver restricts JSON() to a text operand"),
                 }
             }),
-            RExpr::Distinct { lhs, rhs, negated } => outline(|| {
+            RExpr::Distinct {
+                lhs, rhs, negated, ..
+            } => outline(|| {
                 m.charge(COSTS.operator_eval);
                 let lv = lhs.eval(row, env, m)?;
                 let rv = rhs.eval(row, env, m)?;
@@ -1535,6 +1540,7 @@ impl RExpr {
                 rhs,
                 negated,
                 insensitive,
+                ..
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
                 let subject = lhs.eval(row, env, m)?;
@@ -3519,7 +3525,7 @@ impl RExpr {
             // A range SET operator (spec/design/range-functions.md §4). One operator_eval; the
             // operands charge their own evaluation. STRICT — a NULL operand short-circuits to NULL in
             // `eval_range_set_op`.
-            RExpr::RangeSetOp { op, args } => outline(|| {
+            RExpr::RangeSetOp { op, args, .. } => outline(|| {
                 m.charge(COSTS.operator_eval);
                 let l = args[0].eval(row, env, m)?;
                 let r = args[1].eval(row, env, m)?;
@@ -4076,7 +4082,7 @@ fn eval_or_chain(e: &RExpr, row: &[Value], env: &EvalEnv, m: &mut Meter) -> Resu
     let mut heap: Vec<&RExpr> = Vec::new();
     let mut len = 0usize;
     let mut node = e;
-    while let RExpr::Or(l, _) = node {
+    while let RExpr::Or(l, _, _) = node {
         m.charge(operator_cost("or"));
         if len < INLINE {
             inline[len] = node;
@@ -4095,7 +4101,7 @@ fn eval_or_chain(e: &RExpr, row: &[Value], env: &EvalEnv, m: &mut Meter) -> Resu
         if matches!(acc, Value::Bool(true)) {
             return Ok(acc);
         }
-        let RExpr::Or(_, r) = or else {
+        let RExpr::Or(_, r, _) = or else {
             unreachable!("the spine holds OR nodes only")
         };
         let rv = r.eval(row, env, m)?;

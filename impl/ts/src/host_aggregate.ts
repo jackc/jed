@@ -59,7 +59,6 @@ import {
   remapRule,
   remapSlot,
   slotName,
-  slotPolymorphic,
 } from "./host_signature.ts";
 import type { HostCallInfo } from "./host_typeinfo.ts";
 import { resolveEngineAggregate } from "./engine_aggregate.ts";
@@ -816,7 +815,8 @@ export function genericAggEntry(
 }
 
 // resolveAggregateSignature reads a host aggregate's argument types as a host function's slots
-// (extensibility.md §4.2.6): null when every argument, the state and the result are concrete types,
+// (extensibility.md §4.2.6) — a concrete, family (family:integer, every member at no cost),
+// polymorphic or "any" slot: null when every argument, the state and the result are concrete types,
 // else the synthetic function entries whose result rules give the result and the state type a call
 // binds (42P13 when no polymorphic argument determines one).
 function resolveAggregateSignature(
@@ -833,12 +833,6 @@ function resolveAggregateSignature(
       sl = parseHostSlot(types, n);
     } catch {
       throw engineError("undefined_object", `host aggregate ${name}: unknown argument type ${n}`);
-    }
-    if (sl.kind !== "exact" && !slotPolymorphic(sl)) {
-      throw engineError(
-        "invalid_parameter_value",
-        `host aggregate ${name}: a family or "any" argument type is not supported`,
-      );
     }
     slots.push(sl);
     generic ||= !concreteScalar(sl);
@@ -893,7 +887,7 @@ function resolveAggregateSignature(
 // already registered and returns its entry — the check behind EnvironmentBuilder.registerAggregate.
 // Throws 42704 for an unknown argument, state or result type name; 42P13 for a polymorphic state or
 // result type no polymorphic argument determines; 22023 for a negative cost, an unknown volatility,
-// not exactly one step, a family or "any" argument, a lane step over no arguments, a polymorphic
+// not exactly one step, a lane step over no arguments, a polymorphic
 // argument or a type with no lane form, no final when the state type is not the result type, no
 // initial state for a strict aggregate when the first argument type is not the state type (or it has
 // no arguments), an initial state that is NULL or not of the state type, an incomplete or

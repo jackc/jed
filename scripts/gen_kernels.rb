@@ -523,6 +523,19 @@ def rust_reserved_functions
   end.join("\n")
 end
 
+# rust_reserved_operators is reserved_operators as rustfmt prints its rows, one field per line.
+def rust_reserved_operators
+  reserved_operators.map do |symbol, kernel, left, right, result|
+    ["    ReservedOperatorRow {",
+     "        symbol: \"#{symbol}\",",
+     "        kernel: \"#{kernel}\",",
+     "        left: \"#{left}\",",
+     "        right: \"#{right}\",",
+     "        result: \"#{result}\",",
+     "    },"].join("\n")
+  end.join("\n")
+end
+
 def rust_file
   rows = kernels.map do |k|
     lines = ["    EngineKernelRow {", "        name: \"#{k[:name]}\","]
@@ -692,6 +705,26 @@ def rust_file
     pub const RESERVED_FUNCTION_ROWS: &[ReservedFunctionRow] = &[
     #{rust_reserved_functions}
     ];
+
+    /// One of jed's operator registrations (builtin-registration.md §7 step 6c item 3): `symbol` over
+    /// (`left`, `right`) — `left` empty for a prefix operator — computed by the function of `kernel`'s
+    /// name at those types, returning `result` (a type or a polymorphic pseudo-type).
+    #[derive(Clone, Copy, Debug)]
+    pub struct ReservedOperatorRow {
+        pub symbol: &'static str,
+        pub kernel: &'static str,
+        pub left: &'static str,
+        pub right: &'static str,
+        pub result: &'static str,
+    }
+
+    /// jed's operators — every catalog.toml operator row with a symbol, one row per type tuple it
+    /// runs at, in catalog order — each naming its row's kernel, which the reserved tier registers
+    /// once per process through the public registrations a host makes
+    /// (reserved_tier.rs, `ReservedTier::operator_registrations`).
+    pub const RESERVED_OPERATOR_ROWS: &[ReservedOperatorRow] = &[
+    #{rust_reserved_operators}
+    ];
   RS
 end
 
@@ -750,6 +783,18 @@ def ts_reserved_functions
 
     ["  {", "    name: \"#{name}\",", "    args: [#{str_list(args)}],", "    result: \"#{result}\",",
      "    kernel: \"#{kernel}\",", "  },"].join("\n")
+  end.join("\n")
+end
+
+# ts_reserved_operators is reserved_operators as TypeScript rows, as biome prints them: one line
+# when it fits, else one field per line.
+def ts_reserved_operators
+  reserved_operators.map do |symbol, kernel, left, right, result|
+    one = "  { symbol: \"#{symbol}\", kernel: \"#{kernel}\", left: \"#{left}\", right: \"#{right}\", result: \"#{result}\" },"
+    next one if one.length <= 100
+
+    ["  {", "    symbol: \"#{symbol}\",", "    kernel: \"#{kernel}\",", "    left: \"#{left}\",",
+     "    right: \"#{right}\",", "    result: \"#{result}\",", "  },"].join("\n")
   end.join("\n")
 end
 
@@ -902,6 +947,24 @@ def ts_file
     // process by reserved_functions.ts registerReservedFunctions).
     export const RESERVED_FUNCTION_ROWS: readonly ReservedFunctionRow[] = [
     #{ts_reserved_functions}
+    ];
+
+    // One of the reserved component's operator registrations (builtin-registration.md §7 step 6c
+    // item 3): symbol over (left, right) — left "" for a prefix operator — computed by the function
+    // of kernel's name at those types, returning result (a type or a polymorphic pseudo-type).
+    export interface ReservedOperatorRow {
+      readonly symbol: string;
+      readonly kernel: string;
+      readonly left: string;
+      readonly right: string;
+      readonly result: string;
+    }
+
+    // jed's operators — every catalog.toml operator row with a symbol, one row per type tuple it runs
+    // at, in catalog order — each naming its row's kernel (registered once per process by
+    // reserved_operators.ts registerReservedOperators through the public registrations a host makes).
+    export const RESERVED_OPERATOR_ROWS: readonly ReservedOperatorRow[] = [
+    #{ts_reserved_operators}
     ];
   TS
 end

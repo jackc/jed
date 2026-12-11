@@ -2599,17 +2599,38 @@ pub(crate) struct HostOperatorEntry {
     /// function's; builtin-registration.md D1); 0 for a database's operator, which is of the file
     /// tier.
     pub(crate) component: usize,
+    /// One of jed's own operators (the reserved tier's, registered while it seeds,
+    /// builtin-registration.md §7 step 6c item 3): `func` is then an id of the reserved tier's
+    /// operator functions, not of the registry's — the first level of an operator's two-level
+    /// function id.
+    pub(crate) reserved: bool,
+    /// A reserved comparison or pattern operator (D8): registered, but a symbol no host may add an
+    /// operator to.
+    pub(crate) closed: bool,
+    /// A reserved polymorphic operator's operand pseudo-types (left, right; `""` for a concrete
+    /// operand), whose `left` and `right` are then the placeholder.
+    pub(crate) slots: [&'static str; 2],
 }
 
 impl HostOperatorEntry {
-    /// The operator's tier (builtin-registration.md D1): the place of the component that registered
-    /// the operator, not its function's, plus one (after the reserved tier), or
-    /// [`FILE_TIER`](crate::extension::FILE_TIER) for a database's operator definition.
+    /// The operator's tier (builtin-registration.md D1): the reserved tier for one of jed's own,
+    /// the place of the component that registered the operator, not its function's, plus one
+    /// (after the reserved tier), or [`FILE_TIER`](crate::extension::FILE_TIER) for a database's
+    /// operator definition.
     pub(crate) fn tier(&self) -> usize {
+        if self.reserved {
+            return crate::extension::RESERVED_TIER;
+        }
         if self.def.is_some() {
             return crate::extension::FILE_TIER;
         }
         self.component + 1
+    }
+
+    /// Whether the operator's operands are concrete types (not a polymorphic operator's
+    /// pseudo-types).
+    pub(crate) fn concrete(&self) -> bool {
+        self.slots == ["", ""]
     }
 }
 

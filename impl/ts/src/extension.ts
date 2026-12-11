@@ -901,6 +901,7 @@ export function newHostFunction(
     spec.argTypes,
     setSignatureResult(spec),
     laneKernel !== null ? "lane" : namesKernel ? "engine" : null,
+    seeding,
   );
   const { argTypes } = sig;
   let result = sig.result;

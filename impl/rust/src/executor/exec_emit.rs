@@ -2024,7 +2024,7 @@ impl Engine {
             RExpr::Neg { operand, .. } => {
                 self.fold_uncorrelated_in_rexpr(operand, bound, ctes, cost)
             }
-            RExpr::Not(x) => self.fold_uncorrelated_in_rexpr(x, bound, ctes, cost),
+            RExpr::Not(x, _) => self.fold_uncorrelated_in_rexpr(x, bound, ctes, cost),
             RExpr::Casing { arg, .. } => self.fold_uncorrelated_in_rexpr(arg, bound, ctes, cost),
             RExpr::AtTimeZone { zone, value, .. } => {
                 self.fold_uncorrelated_in_rexpr(zone, bound, ctes, cost)?;
@@ -2068,11 +2068,11 @@ impl Engine {
                 let mut node = std::mem::replace(e, RExpr::ConstNull);
                 let mut leaf = loop {
                     match node {
-                        RExpr::And(l, r) if is_and => {
+                        RExpr::And(l, r, _) if is_and => {
                             rhss.push(*r);
                             node = *l;
                         }
-                        RExpr::Or(l, r) if !is_and => {
+                        RExpr::Or(l, r, _) if !is_and => {
                             rhss.push(*r);
                             node = *l;
                         }
@@ -2091,9 +2091,9 @@ impl Engine {
                 let mut chain = leaf;
                 for r in rhss.into_iter().rev() {
                     chain = if is_and {
-                        RExpr::And(Box::new(chain), Box::new(r))
+                        RExpr::And(Box::new(chain), Box::new(r), None)
                     } else {
-                        RExpr::Or(Box::new(chain), Box::new(r))
+                        RExpr::Or(Box::new(chain), Box::new(r), None)
                     };
                 }
                 *e = chain;
@@ -2683,7 +2683,7 @@ fn bound_capable_inits(filter: &RExpr) -> Vec<&std::sync::Arc<InitPlan>> {
     let mut stack: Vec<&RExpr> = vec![filter];
     while let Some(e) = stack.pop() {
         match e {
-            RExpr::And(l, r) | RExpr::Or(l, r) => {
+            RExpr::And(l, r, _) | RExpr::Or(l, r, _) => {
                 stack.push(r);
                 stack.push(l);
             }

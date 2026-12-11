@@ -451,7 +451,7 @@ impl Engine {
                     None,
                     &mut ParamTypes::default(),
                 )? {
-                    Some(view) => RExpr::And(Box::new(view), Box::new(cond)),
+                    Some(view) => RExpr::And(Box::new(view), Box::new(cond), None),
                     None => cond,
                 },
             )

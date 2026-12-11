@@ -1502,7 +1502,7 @@ impl Engine {
 }
 
 pub(crate) fn flatten_hash_join_conjuncts<'a>(expr: &'a RExpr, out: &mut Vec<&'a RExpr>) {
-    if let RExpr::And(lhs, rhs) = expr {
+    if let RExpr::And(lhs, rhs, _) = expr {
         flatten_hash_join_conjuncts(lhs, out);
         flatten_hash_join_conjuncts(rhs, out);
     } else {

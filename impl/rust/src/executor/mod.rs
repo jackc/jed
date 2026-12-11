@@ -89,6 +89,8 @@ pub use access_encode::{LANE_CEILING_ATTEMPTS, LANE_CEILING_OFF};
 pub use blocking_spill::LANE_GROUP_HANDOVERS;
 mod engine_kernel;
 pub(crate) use engine_kernel::*;
+mod reserved_operators;
+pub(crate) use reserved_operators::*;
 mod eval;
 mod exec_emit;
 pub(crate) use exec_emit::FkKeyedTarget;

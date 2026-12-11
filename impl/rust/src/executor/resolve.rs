@@ -209,222 +209,124 @@ fn resolve_arith_peeked(
 }
 
 /// The arithmetic node over a resolved operand pair, in its own frame, off the recursive path
-/// (cost.md §7.1).
+/// (cost.md §7.1): the operator matcher chooses among the symbol's operators
+/// (builtin-registration.md §7 step 6c item 3) — the integer, decimal and float pairs, the temporal
+/// pairs, interval scaling and the range set operations (`+` union, `-` difference, `*`
+/// intersection). No operator is 42883, several equally good 42725.
 #[inline(never)]
 fn arith_node(
     op: BinaryOp,
     (rl, lt, rr, rt): (RExpr, ResolvedType, RExpr, ResolvedType),
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
-    // Range set operators (RF4, spec/design/range-functions.md §4): `+` union, `-`
-    // difference, `*` intersection over two ranges. A range operand in any of these three is
-    // the set-op axis — both operands must be ranges of a common element type, else 42883
-    // (matching PG's "operator does not exist"); the numeric/temporal arithmetic below never
-    // sees a range. `/` and `%` have no range meaning and fall straight through.
-    if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
-        && (matches!(lt, ResolvedType::Range(_)) || matches!(rt, ResolvedType::Range(_)))
-    {
-        return resolve_range_set_op(op, rl, lt, rr, rt);
-    }
-    // Date arithmetic (spec/design/date.md §6): date ± int → date, date − date → i32
-    // (days between), date ± interval → timestamp. Checked BEFORE the interval/timestamp
-    // rules below: a `date ± interval` pair has an interval operand, which would otherwise
-    // make `temporal_arith_result` report a 42804 (date is not one of its temporal types).
-    // Any other arithmetic combination involving a date is a 42804 from `date_arith_result`.
-    // Time arithmetic (spec/design/time.md §6): time − time → interval, time ± interval /
-    // interval + time → time, date + time / time + date → timestamp. Checked before the date
-    // rule (a `date + time` pair has a date operand). Any other combination is a 42804.
-    if matches!(lt, ResolvedType::Time) || matches!(rt, ResolvedType::Time) {
-        let result = time_arith_result(op, &lt, &rt)
-            .map_err(|_| no_operator(binary_op_symbol(op), &lt, &rt))?;
-        let aop = if matches!(op, BinaryOp::Add) {
-            ArithOp::Add
-        } else {
-            ArithOp::Sub
-        };
-        return Ok((
-            arith_row_node(aop, rl, rr, &lt, &rt, result),
-            resolved_type_of(result),
-        ));
-    }
-    if matches!(lt, ResolvedType::Date) || matches!(rt, ResolvedType::Date) {
-        let result = date_arith_result(op, &lt, &rt)
-            .map_err(|_| no_operator(binary_op_symbol(op), &lt, &rt))?;
-        let aop = if matches!(op, BinaryOp::Add) {
-            ArithOp::Add
-        } else {
-            ArithOp::Sub
-        };
-        return Ok((
-            arith_row_node(aop, rl, rr, &lt, &rt, result),
-            resolved_type_of(result),
-        ));
-    }
-    // interval * f64, f64 * interval, interval / f64 → interval (PostgreSQL's interval_mul /
-    // interval_div; spec/design/interval.md §5): an integer or decimal factor takes its implicit
-    // cast to f64, an f32 widens. Checked before the ±-only temporal rule below.
-    if let Some(res) = interval_scale_result(op, &lt, &rt) {
-        let result = res?;
-        let (rl, lt, rr, rt) = if matches!(lt, ResolvedType::Interval) {
-            let (rr, rt) = float_factor(rr, rt);
-            (rl, lt, rr, rt)
-        } else {
-            let (rl, lt) = float_factor(rl, lt);
-            (rl, lt, rr, rt)
-        };
-        let aop = if matches!(op, BinaryOp::Mul) {
-            ArithOp::Mul
-        } else {
-            ArithOp::Div
-        };
-        return Ok((
-            arith_row_node(aop, rl, rr, &lt, &rt, result),
-            resolved_type_of(result),
-        ));
-    }
-    // Temporal arithmetic (spec/design/interval.md §5): interval ± interval, timestamp[tz]
-    // ± interval, interval + timestamp[tz], and timestamp[tz] − timestamp[tz] → interval.
-    // The eval dispatches on the value kinds; here we settle the result type. A temporal
-    // operand in any other combination is a 42804.
-    if let Some(res) = temporal_arith_result(op, &lt, &rt) {
-        let result = res.map_err(|_| no_operator(binary_op_symbol(op), &lt, &rt))?;
-        // timestamptz ± interval shifts in the session zone (interval.md §5), so it depends
-        // on the session zone — nonimmutable (42P17 in an index expression) — unless the
-        // interval is a constant pure time-of-day span (index-dependencies.md).
-        if matches!(result, ScalarType::Timestamptz) && !zoneless_interval_shift(&rl, &rr) {
-            params.nonimmutable = true;
+    let sym = binary_op_symbol(op);
+    let tier = builtin_tier();
+    let ch = match tier.match_binary_operator(sym, &lt, &rt) {
+        OperatorMatch::Matched(ch) => {
+            // Ranked against the symbol's host operators (builtin-registration.md D1 item 2).
+            params.operator_cost = i64::from(ch.cost);
+            ch
         }
-        let aop = if matches!(op, BinaryOp::Add) {
-            ArithOp::Add
-        } else {
-            ArithOp::Sub
-        };
-        return Ok((
-            arith_row_node(aop, rl, rr, &lt, &rt, result),
-            resolved_type_of(result),
-        ));
-    }
-    // Float arithmetic (spec/design/float.md §5): one registration per float type pair
-    // (PostgreSQL's float4pl, float48pl, float84pl, float8pl), f32 ⊕ f32 → f32 and any f64
-    // operand → f64, a mixed pair computed at f64 with no cast node. An integer or decimal operand
-    // beside a float is cast to f64 (float_operands, the float8 operator as PostgreSQL picks it). A
-    // bare NULL operand assumes the other side's float type, so `f + NULL` types as that float.
-    let (rl, lt, rr, rt) = float_operands(rl, lt, rr, rt);
-    if matches!(lt, ResolvedType::Float(_)) || matches!(rt, ResolvedType::Float(_)) {
-        let (l, r) = (operand_or_sibling(&lt, &rt), operand_or_sibling(&rt, &lt));
-        let (ResolvedType::Float(a), ResolvedType::Float(b)) = (l, r) else {
-            return Err(no_operator(binary_op_symbol(op), &lt, &rt));
-        };
-        let result = if a.rank() >= b.rank() { *a } else { *b };
-        let aop = match op {
-            BinaryOp::Add => ArithOp::Add,
-            BinaryOp::Sub => ArithOp::Sub,
-            BinaryOp::Mul => ArithOp::Mul,
-            BinaryOp::Div => ArithOp::Div,
-            BinaryOp::Mod => ArithOp::Mod,
-            _ => unreachable!(),
-        };
-        let node = arith_row_node(aop, rl, rr, l, r, result);
-        return Ok((node, ResolvedType::Float(result)));
-    }
-    if require_numeric_operand(&lt).is_err() || require_numeric_operand(&rt).is_err() {
-        return Err(no_operator(binary_op_symbol(op), &lt, &rt));
-    }
-    let aop = match op {
-        BinaryOp::Add => ArithOp::Add,
-        BinaryOp::Sub => ArithOp::Sub,
-        BinaryOp::Mul => ArithOp::Mul,
-        BinaryOp::Div => ArithOp::Div,
-        BinaryOp::Mod => ArithOp::Mod,
-        _ => unreachable!(),
+        OperatorMatch::None => {
+            if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+                && (matches!(lt, ResolvedType::Range(_)) || matches!(rt, ResolvedType::Range(_)))
+            {
+                return Err(no_set_op_overload());
+            }
+            return Err(no_operator(sym, &lt, &rt));
+        }
+        OperatorMatch::Ambiguous => return Err(ambiguous_binary_operator(sym, &lt, &rt)),
     };
-    if lt == ResolvedType::Decimal || rt == ResolvedType::Decimal {
-        let dec = ResolvedType::Decimal;
-        let node = arith_row_node(aop, rl, rr, &dec, &dec, ScalarType::Decimal);
-        return Ok((node, dec));
+    // An integer or decimal operand of a float operator takes its implicit cast to the operator's
+    // float type (builtin-registration.md §8 item 19).
+    let rl = float_slot_operand(rl, &lt, &ch.at[0]);
+    let rr = float_slot_operand(rr, &rt, &ch.at[1]);
+    // timestamptz ± interval shifts in the session zone (interval.md §5), so it depends on the
+    // session zone — nonimmutable (42P17 in an index expression) — unless the interval is a
+    // constant pure time-of-day span (index-dependencies.md).
+    let zoneless = zoneless_interval_shift(&rl, &rr);
+    let (node, ty) = tier.operator_registrations().bind(&ch, rl, Some(rr));
+    if matches!(ty, ResolvedType::Timestamptz) && !zoneless {
+        params.nonimmutable = true;
     }
-    // The integer pair's registration (int24pl …), its result the higher-ranked type; a bare NULL
-    // assumes its sibling's type, two NULLs the i64 default.
-    let result = promote(&lt, &rt);
-    let rty = ResolvedType::Int(result);
-    let (l, r) = match (operand_or_sibling(&lt, &rt), operand_or_sibling(&rt, &lt)) {
-        (ResolvedType::Null, _) => (&rty, &rty),
-        pair => pair,
-    };
-    let node = arith_row_node(aop, rl, rr, l, r, result);
-    Ok((node, rty))
+    Ok((node, ty))
 }
 
-/// The node of arithmetic operator `op` over `rl` and `rr`: its catalog row's kernel at `a` and
-/// `b`, the types the row runs at (the operand pair as written; a bare NULL takes the row its
-/// sibling and the result select), computing at `result` (builtin-registration.md §7 step 6c
-/// item 1 (b)), from the process-wide reserved tier every registry shares. The resolver admits
-/// only operand types a row covers.
-#[inline(never)]
-fn arith_row_node(
-    op: ArithOp,
-    rl: RExpr,
-    rr: RExpr,
-    a: &ResolvedType,
-    b: &ResolvedType,
-    result: ScalarType,
-) -> RExpr {
-    let Some(rk) = builtin_tier().arith_kernel(op, a, b, result) else {
-        panic!(
-            "BUG: no {} row at {}, {}",
-            op.op_name(),
-            a.type_name(),
-            b.type_name()
-        )
-    };
-    bind_binary_operator(rk, rl, rr, Some(result), None)
+/// PostgreSQL's "operator is not unique" (42725) for the binary operator `sym` over operands of
+/// types `lt`, `rt` that several operators take equally well.
+pub(crate) fn ambiguous_binary_operator(
+    sym: &str,
+    lt: &ResolvedType,
+    rt: &ResolvedType,
+) -> EngineError {
+    EngineError::new(
+        SqlState::AmbiguousFunction,
+        format!(
+            "operator is not unique: {} {sym} {}",
+            lt.type_name(),
+            rt.type_name()
+        ),
+    )
 }
 
-/// A comparable operand pair's types as a comparison row runs at them — an integer or float pair as
-/// written (one registration per type pair, builtin-registration.md §8 item 14), an integer beside a
-/// decimal at decimal, bpchar beside text at text. A pair no catalog comparison row names (date,
-/// time, enum, jsonb, arrays, composites, ranges, host types, bpchar, two bare NULLs) finds no
-/// kernel at them and compares by its type's own order (D8).
-pub(crate) fn comparison_operands<'a>(
-    lt: &'a ResolvedType,
-    rt: &'a ResolvedType,
-) -> (Cow<'a, ResolvedType>, Cow<'a, ResolvedType>) {
-    let both = |t: ResolvedType| (Cow::Owned(t.clone()), Cow::Owned(t));
-    match (lt, rt) {
-        (ResolvedType::Int(_), ResolvedType::Decimal)
-        | (ResolvedType::Decimal, ResolvedType::Int(_)) => both(ResolvedType::Decimal),
-        (ResolvedType::Bpchar, ResolvedType::Text) | (ResolvedType::Text, ResolvedType::Bpchar) => {
-            both(ResolvedType::Text)
+/// Operand node `node` (of type `t`) as an operator slot of type `at` takes it: an integer or
+/// decimal in a float slot wrapped in its implicit cast to that float type (float.md §6), an f32 in
+/// an f64 slot (interval * f64) widened, any other operand as it is.
+pub(crate) fn float_slot_operand(node: RExpr, t: &ResolvedType, at: &ResolvedType) -> RExpr {
+    let to = match at {
+        ResolvedType::Float(st) => *st,
+        _ => return node,
+    };
+    match t {
+        ResolvedType::Int(_) | ResolvedType::Decimal => cast_to_float(node, t, to),
+        ResolvedType::Float(ScalarType::Float32) if to == ScalarType::Float64 => {
+            cast_to_float(node, t, to)
         }
-        _ => (Cow::Borrowed(lt), Cow::Borrowed(rt)),
+        _ => node,
     }
 }
 
 /// The node of comparison `op` over `rl` and `rr` (of types `lt`, `rt`) under `collation`: the
-/// comparison row's kernel (builtin-registration.md §7 step 6c item 1 (b)); a type no catalog
-/// comparison row names compares by its own order (D8). Its own frame, off the recursive path
-/// (cost.md §7.1).
+/// reserved operator the matcher chooses, bound (builtin-registration.md §7 step 6c item 3); a pair
+/// of one type no operator takes as written, or no operator at all, compares by its type's own order
+/// (D8: a comparison never converts a type to another to compare it with itself). Its own frame, off
+/// the recursive path (cost.md §7.1).
 #[inline(never)]
 fn compare_row_node(
-    scope: &Scope,
     op: CmpOp,
     (rl, lt, rr, rt): (RExpr, &ResolvedType, RExpr, &ResolvedType),
     collation: Option<std::sync::Arc<Collation>>,
 ) -> RExpr {
-    let (ca, cb) = comparison_operands(lt, rt);
-    let mut node = match reserved_of(scope).compare_kernel(op, &ca, &cb) {
-        Some(rk) => bind_binary_operator(rk, rl, rr, None, None),
-        None => RExpr::Compare {
+    let tier = builtin_tier();
+    let mut node = match tier.match_binary_operator(op.symbol(), lt, rt) {
+        OperatorMatch::Matched(ch) if !one_type_converted(&ch, lt, rt) => {
+            tier.operator_registrations().bind(&ch, rl, Some(rr)).0
+        }
+        _ => RExpr::Compare {
             op,
             lhs: Box::new(rl),
             rhs: Box::new(rr),
             collation: None,
+            kreg: None,
         },
     };
     if let RExpr::Compare { collation: c, .. } = &mut node {
         *c = collation;
     }
     node
+}
+
+/// Whether the matcher's choice `ch` for a comparison over `lt`, `rt` converts a pair of one type
+/// (an unknown operand taking its sibling's) to another type: such a pair compares by its type's
+/// own order instead (D8).
+pub(crate) fn one_type_converted(
+    ch: &OperatorChoice,
+    lt: &ResolvedType,
+    rt: &ResolvedType,
+) -> bool {
+    let a = operand_or_sibling(lt, rt);
+    let b = operand_or_sibling(rt, lt);
+    a == b && ch.at[0] != *a
 }
 
 /// Resolve a comparison operator `= <> < > <= >=`. Its own never-inlined frame: it is on the recursive path of an operator chain
@@ -502,7 +404,7 @@ fn resolve_comparison(
             None
         };
         Ok((
-            compare_row_node(scope, cop, (rl, &lt, rr, &rt), collation),
+            compare_row_node(cop, (rl, &lt, rr, &rt), collation),
             ResolvedType::Bool,
         ))
     })
@@ -797,11 +699,13 @@ pub(crate) fn resolve_set_op(
         let d = combine_deriv(derive_collation(scope, lhs)?, derive_collation(scope, rhs)?)?;
         resolve_deriv(scope.catalog, d)?;
     }
-    // The row's kernel (array_contains, array_contained_by, array_overlaps; builtin-registration.md
-    // §7 step 6c item 1 (b)).
-    let rk = reserved_of(scope).poly_kernel(containment_name(op), &["anyarray", "anyarray"]);
+    // The reserved anyarray × anyarray operator of the symbol (builtin-registration.md §7 step 6c
+    // item 3), bound at the operand types.
+    let tier = reserved_of(scope);
+    let [a, b] = tys;
+    let ch = tier.polymorphic_operator(binary_op_symbol(op), ["anyarray", "anyarray"], a, b);
     Ok((
-        bind_binary_operator(rk, rl, rr, None, None),
+        tier.operator_registrations().bind(&ch, rl, Some(rr)).0,
         ResolvedType::Bool,
     ))
 }
@@ -995,15 +899,9 @@ pub(crate) fn resolve_bytea_concat(
             ),
         ));
     }
-    // The bytea || bytea row's kernel (builtin-registration.md §7 step 6c item 1 (b)).
+    // The reserved bytea || bytea operator (builtin-registration.md §7 step 6c item 3).
     let bytea = ResolvedType::bytea();
-    let rk = reserved_of(scope)
-        .operator_kernel("concat", &bytea, Some(&bytea), None)
-        .expect("the bytea || bytea row's kernel");
-    Ok((
-        bind_binary_operator(rk, a, b, Some(ScalarType::Bytea), None),
-        bytea,
-    ))
+    Ok((concat_operator_node(scope, &bytea, a, b), bytea))
 }
 
 /// Resolve `text || text` and PG's `text || anynonarray` / `anynonarray || text`
@@ -1051,13 +949,7 @@ fn resolve_text_concat(
     // no jed row and build the same node over the converted operand.
     if both_text {
         let text = ResolvedType::Text;
-        let rk = reserved_of(scope)
-            .operator_kernel("concat", &text, Some(&text), None)
-            .expect("the text || text row's kernel");
-        return Ok((
-            bind_binary_operator(rk, a, b, Some(ScalarType::Text), None),
-            text,
-        ));
+        return Ok((concat_operator_node(scope, &text, a, b), text));
     }
     Ok((
         RExpr::ScalarFunc {
@@ -1512,24 +1404,9 @@ pub(crate) fn json_text_path_arg(v: &Value) -> Result<Vec<Option<String>>> {
     }
 }
 
-/// The catalog row name (catalog.toml) of a containment/positional `BinaryOp`.
-pub(crate) fn containment_name(op: BinaryOp) -> &'static str {
-    match op {
-        BinaryOp::Contains => "contains",
-        BinaryOp::ContainedBy => "contained_by",
-        BinaryOp::Overlaps => "overlaps",
-        BinaryOp::StrictlyLeft => "strictly_left",
-        BinaryOp::StrictlyRight => "strictly_right",
-        BinaryOp::NotExtendRight => "not_extend_right",
-        BinaryOp::NotExtendLeft => "not_extend_left",
-        BinaryOp::Adjacent => "adjacent",
-        _ => unreachable!("containment_name is only called for the eight set/positional operators"),
-    }
-}
-
-/// The node of range operator `op` over the row with argument families `fams` (range × range, or
-/// one of `@>` / `<@`'s element overloads): the row's kernel, over a range of `elem`
-/// (builtin-registration.md §7 step 6c item 1 (b)).
+/// The node of range operator `op` over the reserved operator whose pseudo-types are `fams` (range ×
+/// range, or one of `@>` / `<@`'s element overloads), bound over a range of `elem`
+/// (builtin-registration.md §7 step 6c item 3).
 fn range_op_node(
     scope: &Scope,
     op: BinaryOp,
@@ -1538,8 +1415,18 @@ fn range_op_node(
     rr: RExpr,
     elem: ScalarType,
 ) -> RExpr {
-    let rk = reserved_of(scope).poly_kernel(containment_name(op), fams);
-    bind_binary_operator(rk, rl, rr, None, Some(elem))
+    let er = resolved_type_of(elem);
+    let rng = ResolvedType::Range(Box::new(er.clone()));
+    let at = |f: &str| {
+        if f == "anyelement" {
+            er.clone()
+        } else {
+            rng.clone()
+        }
+    };
+    let tier = reserved_of(scope);
+    let ch = tier.polymorphic_operator(binary_op_symbol(op), *fams, at(fams[0]), at(fams[1]));
+    tier.operator_registrations().bind(&ch, rl, Some(rr)).0
 }
 
 /// Resolve the RANGE axis of a containment/positional operator (range-functions.md §3), with both
@@ -1630,53 +1517,6 @@ pub(crate) fn resolve_range_op(
         }
         _ => Err(no_set_op_overload()),
     }
-}
-
-/// Resolve a range SET operator (`+` union, `-` difference, `*` intersection — range-functions.md §4),
-/// reached from [`resolve_binary`] when a `+`/`-`/`*` has a range operand (the operands are already
-/// resolved). Both must be ranges over the SAME element type — a range × non-range, or a cross-element
-/// pair, is `42883` (PG's "operator does not exist"); a bare untyped `NULL` beside a range is taken as
-/// a NULL range (the range×range overload; eval → NULL, strict). The result is a range over that
-/// element type. `range_merge` does NOT come through here (it is a function call — see
-/// [`resolve_range_func`]); it shares the [`RExpr::RangeSetOp`] node with `op = Merge`.
-pub(crate) fn resolve_range_set_op(
-    op: BinaryOp,
-    rl: RExpr,
-    lt: ResolvedType,
-    rr: RExpr,
-    rt: ResolvedType,
-) -> Result<(RExpr, ResolvedType)> {
-    let elem = match (&lt, &rt) {
-        (ResolvedType::Range(le), ResolvedType::Range(re)) => {
-            let le = resolved_range_element_scalar(le).expect("a range element is scalar");
-            let re = resolved_range_element_scalar(re).expect("a range element is scalar");
-            if le != re {
-                return Err(no_set_op_overload());
-            }
-            le
-        }
-        (ResolvedType::Range(le), ResolvedType::Null) => {
-            resolved_range_element_scalar(le).expect("a range element is scalar")
-        }
-        (ResolvedType::Null, ResolvedType::Range(re)) => {
-            resolved_range_element_scalar(re).expect("a range element is scalar")
-        }
-        // A range paired with a non-range (or any other combination) — no such operator.
-        _ => return Err(no_set_op_overload()),
-    };
-    // The row's kernel (range_union, range_difference, range_intersect; builtin-registration.md §7
-    // step 6c item 1 (b)), from the process-wide reserved tier every registry shares.
-    let name = match op {
-        BinaryOp::Add => "range_union",
-        BinaryOp::Sub => "range_difference",
-        BinaryOp::Mul => "range_intersect",
-        _ => unreachable!("resolve_range_set_op is only called for +, -, *"),
-    };
-    let rk = builtin_tier().poly_kernel(name, &RANGE_RANGE);
-    Ok((
-        bind_binary_operator(rk, rl, rr, None, Some(elem)),
-        ResolvedType::Range(Box::new(resolved_type_of(elem))),
-    ))
 }
 
 /// Resolve a scalar operand `x` against an array operand with the comparison operators' literal
@@ -2108,30 +1948,32 @@ pub(crate) fn resolve_concat(
         _ => fr.into_pair(),
     };
 
-    // Try the three concat overloads in catalog order; the first whose slots unify wins.
+    // The polymorphic `||` operators in registration order (array_cat, array_append,
+    // array_prepend); the first whose pseudo-types bind the operands wins (builtin-registration.md §7
+    // step 6c item 3). The bytea operator, routed above, is not polymorphic and takes no part. An
+    // operand whose values must change to reach the common element type is cast (§2.1); the
+    // operands stay in source order (array_prepend reads the element first).
     let tys = [lt, rt];
-    // Only the polymorphic (anyarray-result) rows: `match_poly` ignores a concrete slot, so the
-    // bytea row (routed above) must not take part.
-    let overload = reserved_of(scope)
-        .kind_rows("concat")
-        .iter()
-        .filter(|o| o.result == "anycompatiblearray")
-        .find_map(|o| match_poly(o.arg_families, &tys).map(|elem| (o, elem)));
-    let (desc, elem) = overload.ok_or_else(no_overload)?;
-    let result = poly_result_type(desc.result, &elem)?;
-    // An operand whose values must change to reach the common element type is cast (§2.1).
+    let tier = reserved_of(scope);
+    let (ch, elem) = tier.concat_operator(&tys).ok_or_else(no_overload)?;
+    let regs = tier.operator_registrations();
+    let result = poly_result_type("anycompatiblearray", &elem)?;
     if let Some(e) = &elem {
-        let [lslot, rslot] = desc.arg_families else {
-            unreachable!("a concat overload is binary")
-        };
+        let [lslot, rslot] = regs.ops[ch.id].slots;
         rl = coerce_compatible_arg(rl, &tys[0], lslot, e);
         rr = coerce_compatible_arg(rr, &tys[1], rslot, e);
     }
-    // The matched row's kernel (array_cat, array_append, array_prepend; builtin-registration.md §7
-    // step 6c item 1 (b)); the operands stay in source order (array_prepend reads the element
-    // first).
-    let rk = reserved_of(scope).whole_kernel(desc);
-    Ok((bind_binary_operator(rk, rl, rr, None, None), result))
+    Ok((regs.bind(&ch, rl, Some(rr)).0, result))
+}
+
+/// The node of a concrete `||` operator over two operands of type `t` (text or bytea): the reserved
+/// operator the matcher chooses (builtin-registration.md §7 step 6c item 3), bound.
+fn concat_operator_node(scope: &Scope, t: &ResolvedType, a: RExpr, b: RExpr) -> RExpr {
+    let tier = reserved_of(scope);
+    let OperatorMatch::Matched(ch) = tier.match_binary_operator("||", t, t) else {
+        panic!("BUG: no reserved || operator over {}", t.type_name())
+    };
+    tier.operator_registrations().bind(&ch, a, Some(b)).0
 }
 
 /// Resolve the two operands of a binary operator, giving each adaptable literal the other
@@ -2603,46 +2445,6 @@ pub(crate) fn ctx_of(ty: &ResolvedType) -> Option<ScalarType> {
     }
 }
 
-/// Require that an arithmetic operand is numeric (integer or decimal, or NULL); a boolean,
-/// text, or bytea operand is a 42804 type error.
-/// The result type of a temporal `+`/`-` (spec/design/interval.md §5), or `None` when neither
-/// operand is temporal (interval / timestamp / timestamptz) — then arithmetic falls through to
-/// the numeric path. `Some(Err)` is a temporal operand in an unsupported combination (42804). A
-/// NULL operand adopts the other side's temporal type (so `timestamp ± NULL` types as timestamp
-/// and evaluates to NULL).
-pub(crate) fn temporal_arith_result(
-    op: BinaryOp,
-    lt: &ResolvedType,
-    rt: &ResolvedType,
-) -> Option<Result<ScalarType>> {
-    use ResolvedType as R;
-    let temporal = |t: &R| matches!(t, R::Interval | R::Timestamp | R::Timestamptz);
-    if !temporal(lt) && !temporal(rt) {
-        return None;
-    }
-    let l = if matches!(lt, R::Null) { rt } else { lt };
-    let r = if matches!(rt, R::Null) { lt } else { rt };
-    use BinaryOp::{Add, Sub};
-    let st = match (op, l, r) {
-        (Add | Sub, R::Interval, R::Interval) => ScalarType::Interval,
-        (Add, R::Timestamp, R::Interval)
-        | (Add, R::Interval, R::Timestamp)
-        | (Sub, R::Timestamp, R::Interval) => ScalarType::Timestamp,
-        (Add, R::Timestamptz, R::Interval)
-        | (Add, R::Interval, R::Timestamptz)
-        | (Sub, R::Timestamptz, R::Interval) => ScalarType::Timestamptz,
-        (Sub, R::Timestamp, R::Timestamp) | (Sub, R::Timestamptz, R::Timestamptz) => {
-            ScalarType::Interval
-        }
-        _ => {
-            return Some(Err(type_error(
-                "unsupported operand types for temporal arithmetic",
-            )));
-        }
-    };
-    Some(Ok(st))
-}
-
 /// Whether a `timestamptz ± interval` pair (either order) never consults the session zone: its
 /// interval operand is a constant with zero months and days (a pure microsecond shift on the
 /// instant), so the expression depends on its arguments only (index-dependencies.md). A constant
@@ -2652,108 +2454,6 @@ pub(crate) fn zoneless_interval_shift(rl: &RExpr, rr: &RExpr) -> bool {
     [rl, rr]
         .iter()
         .any(|e| matches!(e, RExpr::ConstInterval(iv) if iv.months == 0 && iv.days == 0))
-}
-
-/// The result type of a `date` arithmetic operator (spec/design/date.md §6): `date ± integer →
-/// date`, `integer + date → date` (Add commutes; an integer of any width — the family matches
-/// i16/i32/i64), `date − date → i32` (the count of days between, PG's int4), and `date ± interval
-/// → timestamp` (the date widens to midnight, then the timestamp ± interval calendar shift — PG:
-/// `date + interval` is a `timestamp`, not a date). `interval + date` commutes (Add only); there
-/// is no `integer − date` nor `interval − date`. Any other combination involving a date is a
-/// 42804 (PG reports "operator does not exist"; jed uses the datatype-mismatch code its other
-/// arithmetic type errors use). A bare untyped NULL partner is NOT adopted — `date ± NULL` is a
-/// 42804 (PG rejects the ambiguous form too); a typed NULL keeps its family and resolves here.
-pub(crate) fn date_arith_result(
-    op: BinaryOp,
-    lt: &ResolvedType,
-    rt: &ResolvedType,
-) -> Result<ScalarType> {
-    use BinaryOp::{Add, Sub};
-    use ResolvedType as R;
-    let st = match (op, lt, rt) {
-        (Add, R::Date, R::Int(_)) | (Add, R::Int(_), R::Date) | (Sub, R::Date, R::Int(_)) => {
-            ScalarType::Date
-        }
-        (Sub, R::Date, R::Date) => ScalarType::Int32,
-        (Add, R::Date, R::Interval) | (Add, R::Interval, R::Date) | (Sub, R::Date, R::Interval) => {
-            ScalarType::Timestamp
-        }
-        _ => return Err(type_error("unsupported operand types for date arithmetic")),
-    };
-    Ok(st)
-}
-
-/// The result type of a `time` arithmetic operator (spec/design/time.md §6). A bare NULL partner
-/// takes the type PostgreSQL's unknown-literal resolution picks: `time + NULL` / `NULL + time` is
-/// `time ± interval` (→ time), `time − NULL` / `NULL − time` is `time − time` (→ interval).
-pub(crate) fn time_arith_result(
-    op: BinaryOp,
-    lt: &ResolvedType,
-    rt: &ResolvedType,
-) -> Result<ScalarType> {
-    use BinaryOp::{Add, Sub};
-    use ResolvedType as R;
-    let st = match (op, lt, rt) {
-        (Sub, R::Time, R::Time | R::Null) | (Sub, R::Null, R::Time) => ScalarType::Interval,
-        (Add, R::Time, R::Interval | R::Null)
-        | (Add, R::Interval | R::Null, R::Time)
-        | (Sub, R::Time, R::Interval) => ScalarType::Time,
-        (Add, R::Date, R::Time) | (Add, R::Time, R::Date) => ScalarType::Timestamp,
-        _ => return Err(type_error("unsupported operand types for time arithmetic")),
-    };
-    Ok(st)
-}
-
-/// The result type of an interval `×÷` number (spec/design/interval.md §5): PostgreSQL's single
-/// `interval * float8`, `float8 * interval` and `interval / float8`, which an integer or decimal
-/// factor reaches by its implicit cast to f64 (and an f32 by widening). `None` when no interval is
-/// involved (or the op is not `*`/`/`). A NULL operand counts as a numeric partner (propagates).
-/// `number / interval` and `interval × interval` return `None` here and fall to the ±-only
-/// temporal rule, which reports the 42804.
-pub(crate) fn interval_scale_result(
-    op: BinaryOp,
-    lt: &ResolvedType,
-    rt: &ResolvedType,
-) -> Option<Result<ScalarType>> {
-    use ResolvedType as R;
-    let l_iv = matches!(lt, R::Interval);
-    let r_iv = matches!(rt, R::Interval);
-    if !l_iv && !r_iv {
-        return None;
-    }
-    let numeric = |t: &R| matches!(t, R::Int(_) | R::Decimal | R::Float(_) | R::Null);
-    match op {
-        BinaryOp::Mul if (l_iv && numeric(rt)) || (r_iv && numeric(lt)) => {
-            Some(Ok(ScalarType::Interval))
-        }
-        BinaryOp::Div if l_iv && numeric(rt) => Some(Ok(ScalarType::Interval)),
-        _ => None,
-    }
-}
-
-pub(crate) fn require_numeric_operand(ty: &ResolvedType) -> Result<()> {
-    match ty {
-        ResolvedType::Int(_) | ResolvedType::Decimal | ResolvedType::Null => Ok(()),
-        // Float never reaches here as an operand of an arithmetic pair (a float pair, or an
-        // integer or decimal cast to f64 beside one, is routed before this).
-        ResolvedType::Bool
-        | ResolvedType::Text
-        | ResolvedType::Bpchar
-        | ResolvedType::Timestamp
-        | ResolvedType::Timestamptz
-        | ResolvedType::Date
-        | ResolvedType::Time
-        | ResolvedType::Interval
-        | ResolvedType::Float(_)
-        | ResolvedType::Json
-        | ResolvedType::Jsonb
-        | ResolvedType::JsonPath
-        | ResolvedType::Composite(_)
-        | ResolvedType::Array(_)
-        | ResolvedType::Range(_)
-        | ResolvedType::Enum(_)
-        | ResolvedType::Host(_) => Err(type_error("arithmetic operators require numeric operands")),
-    }
 }
 
 /// Require that a comparison operand pair is comparable (spec/types/compare.toml): both
@@ -3035,18 +2735,6 @@ pub(crate) fn widen_float_to_f64(node: RExpr, ty: &ResolvedType) -> RExpr {
     } else {
         node
     }
-}
-
-/// An interval-scaling factor (interval.md §5) as the f64 PostgreSQL's float8 operators take: an
-/// integer, decimal or f32 node cast to f64, a NULL left as it is.
-pub(crate) fn float_factor(node: RExpr, ty: ResolvedType) -> (RExpr, ResolvedType) {
-    if matches!(ty, ResolvedType::Null) {
-        return (node, ty);
-    }
-    (
-        cast_to_float(node, &ty, ScalarType::Float64),
-        ResolvedType::Float(ScalarType::Float64),
-    )
 }
 
 /// Wrap an integer- or decimal-typed node in its implicit cast to the float type `to` (casts.toml;

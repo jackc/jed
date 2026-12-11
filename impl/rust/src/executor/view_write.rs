@@ -619,7 +619,7 @@ impl Engine {
                 let node = resolve_ordered_filter(&lscope, filter, &mut ParamTypes::default())?;
                 out = Some(match out {
                     None => node,
-                    Some(prev) => RExpr::And(Box::new(prev), Box::new(node)),
+                    Some(prev) => RExpr::And(Box::new(prev), Box::new(node), None),
                 });
             }
         }
@@ -627,7 +627,7 @@ impl Engine {
             let node = resolve_ordered_filter(scope, p, ptypes)?;
             out = Some(match out {
                 None => node,
-                Some(prev) => RExpr::And(Box::new(prev), Box::new(node)),
+                Some(prev) => RExpr::And(Box::new(prev), Box::new(node), None),
             });
         }
         Ok(out)

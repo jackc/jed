@@ -2164,6 +2164,14 @@ export class ParamTypes {
   // castOperandTypes, keyed by the operand) with the value it replaced, so a probe can rewind them
   // (resolve.ts markProbe).
   castJournal: { e: Expr; prev: ResolvedType | undefined }[] = [];
+  // operatorCost is the coercion cost of the operator or host call last chosen by a coercion pass
+  // (0 for an exact match, OPERATOR_UNKNOWN_PASS for the unknown-argument pass), read by
+  // resolveBinaryWithHosts to rank a symbol's reserved and host operators together
+  // (builtin-registration.md D1 item 2).
+  operatorCost = 0;
+  // hostCastCost is the coercion cost of the implicit casts converting a host operand of the
+  // built-in operator last resolved by extensibility.md §4.2.2 step 3 (retryWithHostOperands).
+  hostCastCost = 0;
   noteIndexZone(node: RExpr, env: Environment): void {
     if (this.indexContext) noteIndexZone(this.timezoneDeps, node, env);
   }

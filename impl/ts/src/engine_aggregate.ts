@@ -19,6 +19,7 @@ import type { HostFuncEntry } from "./extension.ts";
 import { HostAggEntry, type HostAggregateSpec } from "./host_aggregate.ts";
 import {
   concreteScalar,
+  familyMembers,
   type HostSlot,
   NO_SIG,
   parseHostSlot,
@@ -82,11 +83,13 @@ export function engineAggregateResultName(k: EngineKernelRow): string {
 }
 
 // meetsKernelSlot reports whether a registration's slot sl meets kernel slot ks: a concrete type the
-// slot admits, or the pseudo-type a polymorphic slot names.
+// slot admits, a family slot whose every member it admits, or the pseudo-type a polymorphic slot
+// names.
 function meetsKernelSlot(sl: HostSlot, ks: KernelSlotRow): boolean {
   if (slotPolymorphic(sl) || ks.polymorphic !== undefined) {
     return slotPolymorphic(sl) && slotName(sl) === ks.polymorphic;
   }
+  if (sl.kind === "family") return familyMembers(sl.family).every((t) => slotAdmits(ks, t));
   return concreteScalar(sl) && slotAdmits(ks, sl.sig);
 }
 

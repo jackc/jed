@@ -689,6 +689,7 @@ pub(crate) fn resolve_array_text_func(
             func: array_func_id(name),
             args: rargs,
             immutable,
+            kreg: None,
         },
         result,
     ))
@@ -1688,6 +1689,7 @@ pub(crate) fn resolve_coerced_call_with(
     };
     let rargs = std::mem::take(rargs);
     let k = chosen.host;
+    params.operator_cost = i64::from(chosen.score);
     if let Some(e) = forms[k].entry {
         return bind_reserved_call(scope, name, args, e, rargs, tys, None, agg, params).map(Some);
     }
@@ -2554,7 +2556,7 @@ pub(crate) fn order_filter_conjuncts(e: RExpr) -> RExpr {
         let c = slots[i].take().expect("each conjunct is placed once");
         out = Some(match out {
             None => c,
-            Some(prev) => RExpr::And(Box::new(prev), Box::new(c)),
+            Some(prev) => RExpr::And(Box::new(prev), Box::new(c), None),
         });
     }
     out.expect("a reordered chain has conjuncts")
@@ -2563,7 +2565,7 @@ pub(crate) fn order_filter_conjuncts(e: RExpr) -> RExpr {
 /// `estimator_flatten_boolean` over AND, taking ownership of the conjuncts.
 fn flatten_and_owned(e: RExpr, out: &mut Vec<RExpr>) {
     match e {
-        RExpr::And(l, r) => {
+        RExpr::And(l, r, _) => {
             flatten_and_owned(*l, out);
             flatten_and_owned(*r, out);
         }
@@ -2587,13 +2589,13 @@ pub(crate) fn has_correlated_subquery(e: &RExpr) -> bool {
         let mut node: &RExpr = e;
         loop {
             match node {
-                RExpr::And(l, r) if is_and => {
+                RExpr::And(l, r, _) if is_and => {
                     if has_correlated_subquery(r) {
                         return true;
                     }
                     node = l;
                 }
-                RExpr::Or(l, r) if !is_and => {
+                RExpr::Or(l, r, _) if !is_and => {
                     if has_correlated_subquery(r) {
                         return true;
                     }
@@ -2644,7 +2646,19 @@ pub(crate) struct ParamTypes {
     /// and, once [`resolve`] has resolved it, its type — what decides whether the cast is a no-op
     /// and so where it is located (spec/design/error-fields.md §10.2).
     pub(crate) cast_operands: Vec<(usize, Option<ResolvedType>)>,
+    /// The coercion cost of the operator or host call last chosen by a coercion pass (0 for an
+    /// exact match, [`OPERATOR_UNKNOWN_PASS`] for the unknown-argument pass), read by
+    /// `resolve_binary` to rank a symbol's reserved and host operators together
+    /// (builtin-registration.md D1 item 2).
+    pub(crate) operator_cost: i64,
+    /// The coercion cost of the implicit casts converting a host operand of the built-in operator
+    /// last resolved by extensibility.md §4.2.2 step 3 (`retry_with_host_operands`).
+    pub(crate) host_cast_cost: i64,
 }
+
+/// [`ParamTypes::operator_cost`] for an operator the unknown-argument pass chose, which ranks by
+/// tier alone (builtin-registration.md D1 item 3).
+pub(crate) const OPERATOR_UNKNOWN_PASS: i64 = -1;
 
 /// The resolution state before a probe: a speculative resolution of an operand, made only to learn
 /// its type, whose result is discarded when the path it probes for does not apply
@@ -3880,11 +3894,11 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             None => render_rexpr(inner),
         },
         RExpr::Neg { operand, .. } => format!("(-{})", render_rexpr(operand)),
-        RExpr::Not(operand) => format!("(not {})", render_rexpr(operand)),
+        RExpr::Not(operand, _) => format!("(not {})", render_rexpr(operand)),
         RExpr::Arith { op, lhs, rhs, .. } => binary(lhs, explain_arith_op(*op), rhs),
         RExpr::Compare { op, lhs, rhs, .. } => binary(lhs, bound_op_text(*op), rhs),
-        RExpr::And(lhs, rhs) => binary(lhs, "and", rhs),
-        RExpr::Or(lhs, rhs) => binary(lhs, "or", rhs),
+        RExpr::And(lhs, rhs, _) => binary(lhs, "and", rhs),
+        RExpr::Or(lhs, rhs, _) => binary(lhs, "or", rhs),
         // The left-deep chain's rendering, built in one pass (cost.md §7f): every chain node's
         // opening parenthesis, then each operand closing one.
         RExpr::InList(operands) => {
@@ -3959,7 +3973,9 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             on_empty_default.as_deref(),
             on_error_default.as_deref(),
         ),
-        RExpr::IsNull { operand, negated } => format!(
+        RExpr::IsNull {
+            operand, negated, ..
+        } => format!(
             "({} is {}null)",
             render_rexpr(operand),
             if *negated { "not " } else { "" }
@@ -3992,7 +4008,9 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
                 ""
             }
         ),
-        RExpr::Distinct { lhs, rhs, negated } => binary(
+        RExpr::Distinct {
+            lhs, rhs, negated, ..
+        } => binary(
             lhs,
             if *negated {
                 "is not distinct from"
@@ -4006,6 +4024,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             rhs,
             negated,
             insensitive,
+            ..
         } => binary(
             lhs,
             match (*negated, *insensitive) {
@@ -4107,7 +4126,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         RExpr::RangeOp { op, args, .. } => {
             explain_call(&format!("range_{}", explain_range_op(*op)), args)
         }
-        RExpr::RangeSetOp { op, args } => {
+        RExpr::RangeSetOp { op, args, .. } => {
             explain_call(&format!("range_{}", explain_range_set_op(*op)), args)
         }
         RExpr::Variadic { func, args, .. } => explain_call(explain_variadic_func(func), args),
@@ -4161,7 +4180,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
 /// Count the top-level AND conjuncts of a predicate for compact, non-verbose plan text.
 pub(crate) fn conjunct_count(e: &RExpr) -> i64 {
     match e {
-        RExpr::And(l, r) => conjunct_count(l) + conjunct_count(r),
+        RExpr::And(l, r, _) => conjunct_count(l) + conjunct_count(r),
         _ => 1,
     }
 }
@@ -5569,6 +5588,7 @@ pub(crate) fn resolve_whole_row_record(
                 RExpr::IsNull {
                     operand: Box::new(test),
                     negated: false,
+                    kreg: None,
                 },
                 RExpr::ConstNull,
             )],
@@ -6040,7 +6060,7 @@ fn resolve_first_node(
             }
             let m = has_prefix_minus(scope).then(|| mark_probe(agg, params));
             let first = resolve_first(scope, operand, agg, params)?;
-            if let Some(m) = m.filter(|_| neg_result(&first.ty).is_err()) {
+            if let Some(m) = m.filter(|_| !neg_accepts(&first.ty)) {
                 // A host prefix operator of `-` may serve the operand: resolved whole, as a
                 // converted host operand is.
                 rewind_probe(agg, params, &m);
@@ -6713,7 +6733,7 @@ fn neg_or_prefix_node(
 ) -> Result<(RExpr, ResolvedType)> {
     let m = mark_probe(agg, params);
     let (rop, ty) = resolve(scope, operand, ctx, agg, params)?;
-    if neg_result(&ty).is_ok() {
+    if neg_accepts(&ty) {
         return neg_host_node(scope, params, (rop, ty));
     }
     rewind_probe(agg, params, &m);
@@ -6745,7 +6765,7 @@ fn neg_host_node(
     );
     if let Some(c) = host_families_cast(registry, &ty, &fams, known) {
         let target = c.target_type(registry);
-        if neg_result(&target).is_ok() {
+        if neg_accepts(&target) {
             note_host_call(params, registry, c.func);
             return neg_node((host_cast_node(registry, c, rop), target));
         }
@@ -6753,62 +6773,27 @@ fn neg_host_node(
     neg_node((rop, ty))
 }
 
-/// Unary minus's result type over an operand of type `ty` (see [`neg_node`]); anything other than a
-/// numeric, interval or NULL operand is 42804.
-fn neg_result(ty: &ResolvedType) -> Result<ScalarType> {
-    Ok(match ty {
-        ResolvedType::Int(t) => *t,
-        ResolvedType::Decimal => ScalarType::Decimal,
-        // -float flips the sign bit (no overflow; a NaN/Inf operand passes through —
-        // spec/design/float.md §5). The result keeps the operand's width.
-        ResolvedType::Float(t) => *t,
-        ResolvedType::Null => ScalarType::Int64, // -NULL = NULL
-        ResolvedType::Interval => ScalarType::Interval, // -interval (interval.md §5)
-        ResolvedType::Bool
-        | ResolvedType::Text
-        | ResolvedType::Bpchar
-        | ResolvedType::Timestamp
-        | ResolvedType::Timestamptz
-        | ResolvedType::Date
-        | ResolvedType::Time
-        | ResolvedType::Json
-        | ResolvedType::Jsonb
-        | ResolvedType::JsonPath
-        | ResolvedType::Composite(_)
-        | ResolvedType::Array(_)
-        | ResolvedType::Range(_)
-        | ResolvedType::Enum(_)
-        | ResolvedType::Host(_) => {
-            return Err(type_error("unary minus requires a numeric operand"));
-        }
-    })
-}
-
-/// Whether the built-in unary minus takes an operand of type `t` (a host prefix operator of `-` over
-/// such a type would never be reached, so registering one is 42723).
+/// Whether the built-in unary minus takes an operand of type `t`: a reserved prefix `-` operator
+/// takes it exactly (a host prefix operator of `-` over such a type would never be reached, so
+/// registering one is 42723).
 pub(crate) fn neg_accepts(t: &ResolvedType) -> bool {
-    neg_result(t).is_ok()
+    builtin_tier().prefix_operator_for("-", t).is_some()
 }
 
-/// Unary minus over its resolved operand: numeric (integer / decimal / float, keeping the width),
-/// interval (interval.md §5), or NULL (`-NULL = NULL`); anything else is 42804.
-/// The node is the neg row's kernel at the operand's type (builtin-registration.md §7 step 6c item 1
-/// (b)), from the process-wide reserved tier every registry shares.
+/// Unary minus over its resolved operand: the reserved prefix `-` operator taking the operand's type
+/// (integer, decimal and float keeping the width, interval; interval.md §5), bound through its kernel
+/// (builtin-registration.md §7 step 6c item 3), from the process-wide reserved tier every registry
+/// shares. An unknown-typed operand (an untyped `$N`, a bare NULL) matches every one of them and none
+/// is best: PostgreSQL's 42725; any other type has no operator (42883).
 fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
-    let result = neg_result(&ty).map_err(|_| no_prefix_operator("-", &ty))?;
-    let rty = if result.is_decimal() {
-        ResolvedType::Decimal
-    } else if result.is_interval() {
-        ResolvedType::Interval
-    } else if result.is_float() {
-        ResolvedType::Float(result)
-    } else {
-        ResolvedType::Int(result)
+    let tier = builtin_tier();
+    let Some(ch) = tier.prefix_operator_for("-", &ty) else {
+        if matches!(ty, ResolvedType::Null) {
+            return Err(ambiguous_operator("-", false));
+        }
+        return Err(no_prefix_operator("-", &ty));
     };
-    let Some(rk) = builtin_tier().operator_kernel("neg", &rty, None, Some(result)) else {
-        panic!("BUG: no neg row at {}", rty.type_name())
-    };
-    Ok((bind_unary_operator(rk, rop, Some(result)), rty))
+    Ok(tier.operator_registrations().bind(&ch, rop, None))
 }
 
 /// Decide the position of an error leaving node `e`'s resolution (spec/design/error-fields.md
@@ -10132,13 +10117,14 @@ fn set_negated(node: &mut RExpr, negated: bool) {
 #[inline(never)]
 fn is_null_node(scope: &Scope, operand: RExpr, negated: bool) -> RExpr {
     let name = if negated { "is_not_null" } else { "is_null" };
-    let rk = reserved_of(scope).poly_kernel(name, &["any"]);
+    let rk = reserved_of(scope).sole_kernel(name);
     bind_unary_operator(rk, operand, None)
 }
 
-/// `IS [NOT] DISTINCT FROM` over a resolved comparable pair (of types `lt`, `rt`): the comparison
-/// row's kernel (builtin-registration.md §7 step 6c item 1 (b)); a type no catalog comparison row
-/// names compares by its own order (D8).
+/// `IS [NOT] DISTINCT FROM` over a resolved comparable pair (of types `lt`, `rt`): PostgreSQL
+/// resolves it through the `=` operator, so the `=` operator the matcher chooses gives the types its
+/// row's kernel runs at (builtin-registration.md §7 step 6c item 3); a pair a comparison compares by
+/// its type's own order ([`one_type_converted`], D8) does the same here.
 #[inline(never)]
 fn distinct_node(
     scope: &Scope,
@@ -10150,14 +10136,21 @@ fn distinct_node(
     } else {
         "is_distinct_from"
     };
-    let (ca, cb) = comparison_operands(lt, rt);
-    match reserved_of(scope).operator_kernel(name, &ca, Some(&cb), None) {
-        Some(rk) => bind_binary_operator(rk, rl, rr, None, None),
-        None => RExpr::Distinct {
-            lhs: Box::new(rl),
-            rhs: Box::new(rr),
-            negated,
-        },
+    let tier = reserved_of(scope);
+    if let OperatorMatch::Matched(ch) = tier.match_binary_operator("=", lt, rt)
+        && !one_type_converted(&ch, lt, rt)
+        && let Some(rk) = tier
+            .named_rows(name)
+            .iter()
+            .find_map(|o| tier.kernel_at(o, &ch.at))
+    {
+        return bind_binary_operator(rk, rl, rr, None, None);
+    }
+    RExpr::Distinct {
+        lhs: Box::new(rl),
+        rhs: Box::new(rr),
+        negated,
+        kreg: None,
     }
 }
 

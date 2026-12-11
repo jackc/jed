@@ -308,13 +308,16 @@ export type GenericSignature = {
 // (newHostFunction): slots stays null when every slot is one concrete scalar or host type and the
 // result one fixed one, so such a function keeps the concrete path exactly. 42704 for an unknown
 // type, 42P13 for a result the slots cannot decide, and 22023 for a lane kernel with a generic
-// signature or an engine kernel with a polymorphic or container one.
+// signature or an engine kernel with a polymorphic or container one. seeding marks jed's own
+// registrations (the reserved operators' functions), whose engine kernel may take a polymorphic slot
+// and result (engineKernelSignature).
 export function resolveGenericSignature(
   types: readonly HostTypeEntry[],
   name: string,
   argTypeNames: readonly string[],
   resultName: string,
   laneOrKernel: "lane" | "engine" | null,
+  seeding = false,
 ): GenericSignature {
   const slots: HostSlot[] = [];
   let generic = false;
@@ -350,7 +353,7 @@ export function resolveGenericSignature(
       `host function ${name}: a lane kernel takes concrete scalar argument and result types, not a family, polymorphic or container signature`,
     );
   }
-  if (laneOrKernel === "engine" && !engineKernelSignature(slots, rule)) {
+  if (laneOrKernel === "engine" && !engineKernelSignature(slots, rule, seeding)) {
     // An engine kernel's contract slots name layout classes and built-in types, so a family slot
     // meets one when every member does (builtin-registration.md §7 step 6c item 3); a polymorphic or
     // container slot meets none a registration may name.
@@ -363,9 +366,22 @@ export function resolveGenericSignature(
 }
 
 // engineKernelSignature reports a generic signature an engine kernel may take: concrete scalar and
-// family slots, and a concrete scalar, promoted or same_as_input result.
-function engineKernelSignature(slots: readonly HostSlot[], rule: HostResultRule): boolean {
-  for (const sl of slots) if (!concreteScalar(sl) && sl.kind !== "family") return false;
+// family slots, and a concrete scalar, promoted or same_as_input result. While jed's own
+// registrations seed (reserved: the polymorphic operator rows' functions, array_cat, range_union, …),
+// a polymorphic slot and result are also taken, each meeting only the contract slot of the same
+// pseudo-type (engine_kernel.ts resolveEngineKernel); a host's function naming a kernel may not take
+// one yet.
+function engineKernelSignature(
+  slots: readonly HostSlot[],
+  rule: HostResultRule,
+  reserved: boolean,
+): boolean {
+  for (const sl of slots) {
+    if (!concreteScalar(sl) && sl.kind !== "family" && !(reserved && slotPolymorphic(sl))) {
+      return false;
+    }
+  }
+  if (reserved && rule.kind === "poly") return true;
   return (
     rule.kind === "promoted" ||
     rule.kind === "sameAs" ||

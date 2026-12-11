@@ -1244,7 +1244,7 @@ pub(crate) fn rexpr_references_outer(e: &RExpr, depth: usize) -> bool {
             rexpr_references_outer(inner, depth)
         }
         RExpr::Neg { operand, .. } => rexpr_references_outer(operand, depth),
-        RExpr::Not(x) => rexpr_references_outer(x, depth),
+        RExpr::Not(x, _) => rexpr_references_outer(x, depth),
         RExpr::Casing { arg, .. } => rexpr_references_outer(arg, depth),
         RExpr::AtTimeZone { zone, value, .. } => {
             rexpr_references_outer(zone, depth) || rexpr_references_outer(value, depth)
@@ -1275,7 +1275,7 @@ pub(crate) fn rexpr_references_outer(e: &RExpr, depth: usize) -> bool {
         RExpr::JsonContains { a, b } | RExpr::JsonConcat { a, b } => {
             rexpr_references_outer(a, depth) || rexpr_references_outer(b, depth)
         }
-        RExpr::And(l, r) | RExpr::Or(l, r) => {
+        RExpr::And(l, r, _) | RExpr::Or(l, r, _) => {
             rexpr_references_outer(l, depth) || rexpr_references_outer(r, depth)
         }
         RExpr::InList(operands) => operands.iter().any(|o| rexpr_references_outer(o, depth)),
@@ -1439,7 +1439,7 @@ fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: b
             collect_touched_mode(inner, depth, touched, direct)
         }
         RExpr::Neg { operand, .. } => collect_touched_mode(operand, depth, touched, direct),
-        RExpr::Not(x) => collect_touched_mode(x, depth, touched, direct),
+        RExpr::Not(x, _) => collect_touched_mode(x, depth, touched, direct),
         RExpr::Casing { arg, .. } => collect_touched_mode(arg, depth, touched, direct),
         RExpr::AtTimeZone { zone, value, .. } => {
             collect_touched_mode(zone, depth, touched, direct);
@@ -1474,7 +1474,7 @@ fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: b
             collect_touched_mode(a, depth, touched, direct);
             collect_touched_mode(b, depth, touched, direct);
         }
-        RExpr::And(l, r) | RExpr::Or(l, r) => {
+        RExpr::And(l, r, _) | RExpr::Or(l, r, _) => {
             collect_touched_mode(l, depth, touched, direct);
             collect_touched_mode(r, depth, touched, direct);
         }

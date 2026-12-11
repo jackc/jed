@@ -1044,7 +1044,10 @@ pub(crate) fn statistics_leaf_selectivity(
     if let Some(selectivity) = statistics_gin_leaf_selectivity(expr, rel, catalog) {
         return Some(selectivity);
     }
-    if let RExpr::IsNull { operand, negated } = expr {
+    if let RExpr::IsNull {
+        operand, negated, ..
+    } = expr
+    {
         let column = statistics_column(operand, rel)?;
         let current = current_column_statistics(rel, column, catalog)?;
         let rows = if *negated {
@@ -1253,7 +1256,7 @@ fn statistics_collect_equality_disjunction<'a>(
     column: &mut Option<usize>,
     literals: &mut Vec<&'a RExpr>,
 ) -> bool {
-    if let RExpr::Or(lhs, rhs) = expr {
+    if let RExpr::Or(lhs, rhs, _) = expr {
         return statistics_collect_equality_disjunction(lhs, rel, column, literals)
             && statistics_collect_equality_disjunction(rhs, rel, column, literals);
     }
@@ -1408,7 +1411,7 @@ pub(crate) fn statistics_negated_leaf_selectivity(
     if let Some(estimate) = statistics_equality_disjunction_selectivity(expr, rel, catalog, true) {
         return Some(estimate);
     }
-    if let RExpr::And(lhs, rhs) = expr
+    if let RExpr::And(lhs, rhs, _) = expr
         && let Some(estimate) = statistics_negated_paired_range_selectivity(lhs, rhs, rel, catalog)
     {
         return Some(estimate);

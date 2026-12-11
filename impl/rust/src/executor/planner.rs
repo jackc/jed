@@ -2128,7 +2128,7 @@ impl Engine {
                 for c in pushed {
                     filter = Some(match filter {
                         None => c,
-                        Some(acc) => RExpr::And(Box::new(acc), Box::new(c)),
+                        Some(acc) => RExpr::And(Box::new(acc), Box::new(c), None),
                     });
                 }
                 // The body's own conjuncts and the pushed ones form one filter, cost-ordered together

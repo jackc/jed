@@ -635,7 +635,18 @@ fn bind(
             kreg,
         },
         Binder::Regex(_) => unreachable!("a regex kernel is bound only by its catalog rows"),
-        _ => unreachable!("an operator row's kernel is bound by bind_binary_operator"),
+        // An operator row's kernel named by a registration (offered once its rows resolve through
+        // the public path, builtin-registration.md §7 step 6c item 3): the operator's own node. The
+        // node kinds below carry no registration binding, so the call renders and records as the
+        // operator does.
+        Binder::Not | Binder::IsNull(_) => {
+            bind_unary_binder(binder, k, *next(), Some(result), kreg)
+        }
+        _ => {
+            let lhs = *next();
+            let rhs = *next();
+            bind_binary_binder(binder, k, lhs, rhs, Some(result), None, kreg)
+        }
     }
 }
 
@@ -653,45 +664,64 @@ pub(crate) fn bind_binary_operator(
     result: Option<ScalarType>,
     elem: Option<ScalarType>,
 ) -> RExpr {
-    match rk.bind {
+    bind_binary_binder(rk.bind, rk.kernel, lhs, rhs, result, elem, None)
+}
+
+/// [`bind_binary_operator`] by the kernel `kernel` and its binder `bind`: a reserved operator
+/// registration's kernel (builtin-registration.md §7 step 6c item 3) or a row's; `kreg` is a host
+/// registration's binding (`None` for jed's own operator).
+pub(crate) fn bind_binary_binder(
+    bind: Binder,
+    kernel: &EngineKernelRow,
+    lhs: RExpr,
+    rhs: RExpr,
+    result: Option<ScalarType>,
+    elem: Option<ScalarType>,
+    kreg: Option<Box<KernelBinding>>,
+) -> RExpr {
+    match bind {
         Binder::Arith(op) => RExpr::Arith {
             op,
             lhs: Box::new(lhs),
             rhs: Box::new(rhs),
             result: result.expect("an arithmetic operator's result type"),
-            kreg: None,
+            kreg,
         },
         Binder::Compare(op) => RExpr::Compare {
             op,
             lhs: Box::new(lhs),
             rhs: Box::new(rhs),
             collation: None,
+            kreg,
         },
         Binder::Distinct(negated) => RExpr::Distinct {
             lhs: Box::new(lhs),
             rhs: Box::new(rhs),
             negated,
+            kreg,
         },
-        Binder::And => RExpr::And(Box::new(lhs), Box::new(rhs)),
-        Binder::Or => RExpr::Or(Box::new(lhs), Box::new(rhs)),
+        Binder::And => RExpr::And(Box::new(lhs), Box::new(rhs), kreg),
+        Binder::Or => RExpr::Or(Box::new(lhs), Box::new(rhs), kreg),
         Binder::Like(insensitive) => RExpr::Like {
             lhs: Box::new(lhs),
             rhs: Box::new(rhs),
             negated: false,
             insensitive,
+            kreg,
         },
         Binder::Scalar(func, fixed) => RExpr::ScalarFunc {
             func,
             args: vec![lhs, rhs],
             result: fixed.or(result).expect("a scalar operator's result type"),
-            immutable: rk.kernel.volatility == "immutable",
-            volatile: rk.kernel.volatility == "volatile",
-            kreg: None,
+            immutable: kernel.volatility == "immutable",
+            volatile: kernel.volatility == "volatile",
+            kreg,
         },
         Binder::ArrayOp(func) => RExpr::ArrayFunc {
             func,
             args: vec![lhs, rhs],
             immutable: false,
+            kreg,
         },
         Binder::RangeOp(op) => RExpr::RangeOp {
             op,
@@ -701,8 +731,9 @@ pub(crate) fn bind_binary_operator(
         Binder::RangeSetOp(op) => RExpr::RangeSetOp {
             op,
             args: vec![lhs, rhs],
+            kreg,
         },
-        _ => unreachable!("kernel {} is not a binary operator's", rk.kernel.name),
+        _ => unreachable!("kernel {} is not a binary operator's", kernel.name),
     }
 }
 
@@ -714,18 +745,30 @@ pub(crate) fn bind_unary_operator(
     operand: RExpr,
     result: Option<ScalarType>,
 ) -> RExpr {
-    match rk.bind {
+    bind_unary_binder(rk.bind, rk.kernel, operand, result, None)
+}
+
+/// [`bind_unary_operator`] by the kernel `kernel` and its binder `bind`.
+pub(crate) fn bind_unary_binder(
+    bind: Binder,
+    kernel: &EngineKernelRow,
+    operand: RExpr,
+    result: Option<ScalarType>,
+    kreg: Option<Box<KernelBinding>>,
+) -> RExpr {
+    match bind {
         Binder::Neg => RExpr::Neg {
             operand: Box::new(operand),
             result: result.expect("a negation's result type"),
-            kreg: None,
+            kreg,
         },
-        Binder::Not => RExpr::Not(Box::new(operand)),
+        Binder::Not => RExpr::Not(Box::new(operand), kreg),
         Binder::IsNull(negated) => RExpr::IsNull {
             operand: Box::new(operand),
             negated,
+            kreg,
         },
-        _ => unreachable!("kernel {} is not a unary operator's", rk.kernel.name),
+        _ => unreachable!("kernel {} is not a unary operator's", kernel.name),
     }
 }
 
@@ -1313,7 +1356,16 @@ impl RExpr {
             | RExpr::Neg { kreg, .. }
             | RExpr::ScalarFunc { kreg, .. }
             | RExpr::Casing { kreg, .. }
-            | RExpr::Cast { kreg, .. } => kreg.as_deref(),
+            | RExpr::Cast { kreg, .. }
+            | RExpr::Compare { kreg, .. }
+            | RExpr::Distinct { kreg, .. }
+            | RExpr::Like { kreg, .. }
+            | RExpr::IsNull { kreg, .. }
+            | RExpr::ArrayFunc { kreg, .. }
+            | RExpr::RangeSetOp { kreg, .. }
+            | RExpr::And(_, _, kreg)
+            | RExpr::Or(_, _, kreg)
+            | RExpr::Not(_, kreg) => kreg.as_deref(),
             _ => None,
         }
     }
@@ -1337,7 +1389,15 @@ pub(crate) fn kernel_args(e: &RExpr) -> Vec<&RExpr> {
         RExpr::Neg { operand, .. } => vec![operand],
         RExpr::Casing { arg, .. } => vec![arg],
         RExpr::Cast { inner, .. } => vec![inner],
-        RExpr::ScalarFunc { args, .. } => args.iter().collect(),
+        RExpr::ScalarFunc { args, .. }
+        | RExpr::ArrayFunc { args, .. }
+        | RExpr::RangeSetOp { args, .. } => args.iter().collect(),
+        RExpr::Compare { lhs, rhs, .. }
+        | RExpr::Distinct { lhs, rhs, .. }
+        | RExpr::Like { lhs, rhs, .. }
+        | RExpr::And(lhs, rhs, _)
+        | RExpr::Or(lhs, rhs, _) => vec![lhs, rhs],
+        RExpr::IsNull { operand, .. } | RExpr::Not(operand, _) => vec![operand],
         _ => Vec::new(),
     }
 }

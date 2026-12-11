@@ -1200,6 +1200,17 @@ export type HostOperatorEntry = {
   // component is the extension-level component the operator was registered in, its D1 tier
   // (component_order.ts): the operator's own, not its function's.
   component?: string;
+  // reserved marks one of jed's own operators (reserved_operators.ts registerReservedOperators): fn
+  // is then an id of the reserved tier's operator functions (ReservedTier.opFns), not of the host
+  // registry's — the first level of an operator's two-level function id (builtin-registration.md §7
+  // step 6c item 3).
+  reserved?: boolean;
+  // closed marks a reserved comparison or pattern operator (D8): registered, but a symbol no host may
+  // add an operator to.
+  closed?: boolean;
+  // slots names a reserved polymorphic operator's operand pseudo-types (left, right; "" for a
+  // concrete operand), whose left and right are then NO_SIG; absent on a concrete operator.
+  slots?: readonly [string, string];
 };
 
 // ---- names -----------------------------------------------------------------------------------
@@ -2241,33 +2252,36 @@ export function registerHostOperator(
   overloadable: readonly string[],
   lexing: OperatorLexing,
   o: HostOperatorSpec,
+  seeding = false,
 ): void {
   const symbol = o.symbol;
   if (!lexing.lexes(symbol)) {
     throw engineError("syntax_error", `"${symbol}" is not an operator`);
   }
   if (o.prefix === true) {
-    registerHostPrefixOperator(reg, functions, lexing, o);
+    registerHostPrefixOperator(reg, functions, lexing, o, seeding);
     return;
   }
-  if (
-    CLOSED_OPERATORS.includes(symbol) ||
-    !(overloadable.includes(symbol) || lexing.generic(symbol))
-  ) {
+  // jed's own comparison and pattern operators register while seeding, closed (D8).
+  const closed =
+    CLOSED_OPERATORS.includes(symbol) || !(overloadable.includes(symbol) || lexing.generic(symbol));
+  if (closed && !seeding) {
     throw engineError("feature_not_supported", `operator ${symbol} cannot be overloaded`);
   }
-  const l = sigType(reg.types, o.left ?? "");
-  const r = sigType(reg.types, o.right);
-  const fn = functions.findIndex(
-    (f) => f.name === o.function && concreteFn(f) && sameSig(f.argTypes, [l, r]),
-  );
+  const left = o.left ?? "";
+  const l = operandSig(reg, left, seeding);
+  const r = operandSig(reg, o.right, seeding);
+  const fn = operatorFunction(functions, o.function, [left, o.right], [l, r], seeding);
   if (fn < 0) {
     throw engineError(
       "undefined_function",
       `function ${o.function}(${sigName(l)}, ${sigName(r)}) does not exist`,
     );
   }
-  if (hostOperatorIndex(reg, symbol, l, r) >= 0 || builtinOperatorAccepts(symbol, l, r)) {
+  if (
+    !seeding &&
+    (hostOperatorIndex(reg, symbol, l, r) >= 0 || builtinOperatorAccepts(symbol, l, r))
+  ) {
     throw engineError(
       "duplicate_function",
       `operator ${symbol}(${sigName(l)}, ${sigName(r)}) already exists`,
@@ -2303,6 +2317,7 @@ export function registerHostOperator(
     negator: "",
     selectivity,
   };
+  if (seeding) markReservedOperator(entry, left, o.right, closed);
   // The commutator and negator are validated before anything is recorded, so a failed registration
   // changes nothing (PostgreSQL's link fill-in, pg_operator.c OperatorUpd, without shell operators).
   let com = -1;
@@ -2363,6 +2378,7 @@ function registerHostPrefixOperator(
   functions: readonly FnSig[],
   lexing: OperatorLexing,
   o: HostOperatorSpec,
+  seeding: boolean,
 ): void {
   const symbol = o.symbol;
   if (!lexing.prefix(symbol)) {
@@ -2371,14 +2387,15 @@ function registerHostPrefixOperator(
       `a prefix operator ${symbol} is not supported: the grammar parses no prefix form of ${symbol}`,
     );
   }
-  const r = sigType(reg.types, o.right);
-  const fn = functions.findIndex(
-    (f) => f.name === o.function && concreteFn(f) && sameSig(f.argTypes, [r]),
-  );
+  const r = operandSig(reg, o.right, seeding);
+  const fn = operatorFunction(functions, o.function, [o.right], [r], seeding);
   if (fn < 0) {
     throw engineError("undefined_function", `function ${o.function}(${sigName(r)}) does not exist`);
   }
-  if (hostOperatorIndex(reg, symbol, NONE_LEFT, r, true) >= 0 || builtinPrefixAccepts(symbol, r)) {
+  if (
+    !seeding &&
+    (hostOperatorIndex(reg, symbol, NONE_LEFT, r, true) >= 0 || builtinPrefixAccepts(symbol, r))
+  ) {
     throw engineError(
       "duplicate_function",
       `operator ${symbol}(NONE, ${sigName(r)}) already exists`,
@@ -2417,6 +2434,7 @@ function registerHostPrefixOperator(
     selectivity,
     prefix: true,
   };
+  if (seeding) markReservedOperator(entry, "", o.right, false);
   let neg = -1;
   if (negator !== "") {
     if (negator === symbol) {
@@ -2440,6 +2458,66 @@ function registerHostPrefixOperator(
   }
   if (neg >= 0) reg.operators[neg]!.negator = symbol;
   reg.operators.push(entry);
+}
+
+// operandSig is an operator registration's operand type named name: a registered type, or — only
+// while jed's own registrations seed — a polymorphic pseudo-type, as NONE_LEFT (its function's slot
+// carries it).
+function operandSig(reg: HostRegistration, name: string, seeding: boolean): HostSig {
+  if (seeding && POLYMORPHIC_TYPE_NAMES.includes(name)) return NONE_LEFT;
+  return sigType(reg.types, name);
+}
+
+// operatorFunction is the index of the scalar function an operator registration names: name taking
+// exactly sigs (a concrete signature), or — while seeding — the function of name whose declared
+// argument types are spelled names (a polymorphic one included); -1 when none.
+function operatorFunction(
+  functions: readonly FnSig[],
+  name: string,
+  names: readonly string[],
+  sigs: readonly HostSig[],
+  seeding: boolean,
+): number {
+  const fn = functions.findIndex(
+    (f) => f.name === name && concreteFn(f) && sameSig(f.argTypes, sigs),
+  );
+  if (fn >= 0 || !seeding) return fn;
+  return namedFunction(functions, name, names);
+}
+
+// namedFunction is the index of the scalar function of name whose declared argument types are
+// spelled names — a polymorphic slot by its pseudo-type, any other by its type's name — or -1.
+export function namedFunction(
+  functions: readonly FnSig[],
+  name: string,
+  names: readonly string[],
+): number {
+  return functions.findIndex((f) => {
+    if (f.name !== name || f.argTypes.length !== names.length) return false;
+    if (f.scalar !== undefined && !f.scalar()) return false;
+    for (let i = 0; i < names.length; i++) {
+      const sl = f.slots?.[i] as { kind: string; sig: HostSig } | undefined;
+      const n = sl === undefined || sl.kind === "exact" ? sigName(f.argTypes[i]!) : sl.kind;
+      if (n !== names[i]) return false;
+    }
+    return true;
+  });
+}
+
+// markReservedOperator marks an operator registered while jed's own registrations seed as reserved
+// (its function id the reserved tier's), closed when its symbol takes no host operator (D8), and
+// records its polymorphic operands.
+function markReservedOperator(
+  e: HostOperatorEntry,
+  left: string,
+  right: string,
+  closed: boolean,
+): void {
+  e.reserved = true;
+  if (closed) e.closed = true;
+  const pl = POLYMORPHIC_TYPE_NAMES.includes(left) ? left : "";
+  const pr = POLYMORPHIC_TYPE_NAMES.includes(right) ? right : "";
+  if (pl !== "" || pr !== "") e.slots = [pl, pr];
 }
 
 // hostOperatorIndex is the index of the host operator symbol over (left, right) in reg.operators —

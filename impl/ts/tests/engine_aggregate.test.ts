@@ -157,6 +157,46 @@ test("a bit aggregate over a host integer type returns its carrier", () => {
   }
 });
 
+// A host aggregate's argument may be a family slot (extensibility.md §4.2.5): it takes every member
+// at no cost and any type that converts into the family implicitly; an engine kernel's contract slot
+// must admit every member. A callback aggregate may take a family or an "any" slot.
+test("a host aggregate's argument may be a family slot", () => {
+  const b = kernelTypesBuilder();
+  const count = (_ctx: unknown, state: Value): Value =>
+    intValue((state as { kind: "int"; int: bigint }).int + 1n);
+  b.registerAggregate(ka("mean", ["family:integer"], "decimal", "integer_avg"));
+  for (const [name, arg] of [
+    ["countish", "family:float"],
+    ["countany", "any"],
+  ] as const) {
+    b.registerAggregate({
+      name,
+      args: [arg],
+      state: "i64",
+      result: "i64",
+      step: count,
+      initial: intValue(0n),
+    });
+  }
+  assert.equal(
+    errOf(() => b.registerAggregate(ka("bad", ["family:float"], "decimal", "integer_avg"))).code(),
+    "22023",
+  );
+  const s = createMemoryDatabase({ environment: b.build() }).session();
+  s.execute("CREATE TABLE t (a i16, b i32, c i64, f f32, d f64)");
+  s.execute(
+    "INSERT INTO t VALUES (1, 10, 100, 1.5, 2.5), (2, 20, 200, NULL, 3.5), (NULL, NULL, NULL, 2.5, NULL)",
+  );
+  const rows = (sql: string): string => run(s, sql).replace(/ cost \d+$/, "");
+  assert.equal(
+    rows(
+      "SELECT mean(a), mean(b), mean(c), countish(f), countish(d), countany(a), countany(f) FROM t",
+    ),
+    rows("SELECT avg(a), avg(b), avg(c), count(f), count(d), count(a), count(f) FROM t"),
+  );
+  assert.equal(run(s, "SELECT mean(f) FROM t"), "error 42883");
+});
+
 test("an aggregate naming an engine kernel: the registration's errors", () => {
   const cases: [HostAggregateSpec, string, string][] = [
     [ka("a", ["i32"], "i64", "int32_summ"), "42883", 'engine kernel "int32_summ" does not exist'],

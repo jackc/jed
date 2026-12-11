@@ -317,6 +317,18 @@ impl CmpOp {
             CmpOp::Ge => "ge",
         }
     }
+
+    /// The comparison's operator symbol.
+    pub(crate) fn symbol(self) -> &'static str {
+        match self {
+            CmpOp::Eq => "=",
+            CmpOp::Ne => "<>",
+            CmpOp::Lt => "<",
+            CmpOp::Gt => ">",
+            CmpOp::Le => "<=",
+            CmpOp::Ge => ">=",
+        }
+    }
 }
 
 /// The scalar functions (kind = "function", spec/design/functions.md §9), parsed from a call
@@ -1158,7 +1170,9 @@ pub(crate) enum RExpr {
         /// (engine_kernel.rs; builtin-registration.md D3), or `None` on every built-in call.
         kreg: Option<Box<super::engine_kernel::KernelBinding>>,
     },
-    Not(Box<RExpr>),
+    /// `NOT operand`; the second field is a host registration naming `boolean_not`'s kernel
+    /// (engine_kernel.rs), `None` for the operator itself.
+    Not(Box<RExpr>, Option<Box<super::engine_kernel::KernelBinding>>),
     Arith {
         op: ArithOp,
         lhs: Box<RExpr>,
@@ -1179,9 +1193,22 @@ pub(crate) enum RExpr {
         /// collation only changes the ordering ops at eval — but it is derived (and conflict-checked,
         /// 42P22) for every comparison op.
         collation: Option<std::sync::Arc<Collation>>,
+        /// A host registration naming the operator's engine kernel (engine_kernel.rs): the
+        /// registration's binding; `None` for the operator itself.
+        kreg: Option<Box<super::engine_kernel::KernelBinding>>,
     },
-    And(Box<RExpr>, Box<RExpr>),
-    Or(Box<RExpr>, Box<RExpr>),
+    /// `lhs AND rhs` / `lhs OR rhs`; the third field is a host registration naming `boolean_and` /
+    /// `boolean_or`'s kernel (engine_kernel.rs), `None` for the operator itself.
+    And(
+        Box<RExpr>,
+        Box<RExpr>,
+        Option<Box<super::engine_kernel::KernelBinding>>,
+    ),
+    Or(
+        Box<RExpr>,
+        Box<RExpr>,
+        Option<Box<super::engine_kernel::KernelBinding>>,
+    ),
     /// A literal `x IN (v1, …, vn)` list with `n ≥ 2` (grammar.md §20, cost.md §7f): the operands
     /// are the resolved `x = vi`, in list order, and the node is exactly the left-deep OR chain
     /// `((x = v1 OR x = v2) OR …) OR x = vn` — its value, charges, folding, estimate, rendering and
@@ -1284,6 +1311,9 @@ pub(crate) enum RExpr {
     IsNull {
         operand: Box<RExpr>,
         negated: bool,
+        /// A host registration naming the operator's engine kernel (engine_kernel.rs): the
+        /// registration's binding; `None` for the operator itself.
+        kreg: Option<Box<super::engine_kernel::KernelBinding>>,
     },
     /// `operand IS [NOT] JSON …` (json-sql-functions.md §5): well-formedness + optional kind /
     /// unique-keys test over a string / json / jsonb operand. A NULL operand → NULL; else a definite
@@ -1308,6 +1338,9 @@ pub(crate) enum RExpr {
         lhs: Box<RExpr>,
         rhs: Box<RExpr>,
         negated: bool,
+        /// A host registration naming the operator's engine kernel (engine_kernel.rs): the
+        /// registration's binding; `None` for the operator itself.
+        kreg: Option<Box<super::engine_kernel::KernelBinding>>,
     },
     /// `lhs LIKE rhs` / `lhs NOT LIKE rhs` — text pattern match (grammar.md §22). Both operands
     /// resolve to text (or NULL); a NULL operand makes the result NULL. The matcher runs over
@@ -1320,6 +1353,9 @@ pub(crate) enum RExpr {
         rhs: Box<RExpr>,
         negated: bool,
         insensitive: bool,
+        /// A host registration naming the operator's engine kernel (engine_kernel.rs): the
+        /// registration's binding; `None` for the operator itself.
+        kreg: Option<Box<super::engine_kernel::KernelBinding>>,
     },
     /// `lhs ~ rhs` / `~*` / `!~` / `!~*` — regular-expression match (regex.md). Both operands
     /// resolve to text (or NULL); a NULL operand makes the result NULL (before the matcher runs).
@@ -1533,6 +1569,9 @@ pub(crate) enum RExpr {
         /// A function spelling whose registration is immutable (an array operator never sets
         /// it), so it folds over constants (planner.md §3.7).
         immutable: bool,
+        /// A host registration naming the operator's engine kernel (engine_kernel.rs): the
+        /// registration's binding; `None` for the operator itself.
+        kreg: Option<Box<super::engine_kernel::KernelBinding>>,
     },
     /// A polymorphic range accessor (spec/design/range-functions.md §1 — lower/upper/isempty/
     /// lower_inc/upper_inc/lower_inf/upper_inf). Like [`RExpr::ArrayFunc`], the resolved element type
@@ -1585,6 +1624,9 @@ pub(crate) enum RExpr {
     RangeSetOp {
         op: RangeSetOp,
         args: Vec<RExpr>,
+        /// A host registration naming the operator's engine kernel (engine_kernel.rs): the
+        /// registration's binding; `None` for the operator itself.
+        kreg: Option<Box<super::engine_kernel::KernelBinding>>,
     },
     /// A VARIADIC argument-counting call (spec/design/array-functions.md §12 — num_nulls/
     /// num_nonnulls). Non-strict (`null = "none"`): the kernel inspects null-ness itself, so there

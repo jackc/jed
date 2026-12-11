@@ -134,6 +134,9 @@ pub(crate) fn host_operator_entry(
             prefix,
             def: None,
             component: 0,
+            reserved: false,
+            closed: false,
+            slots: ["", ""],
         }
     }))
 }
@@ -352,6 +355,7 @@ fn resolve_host_operator_call(
         rargs.push(r);
         tys.push(t);
     }
+    params.operator_cost = 0;
     if let Some(id) = host_exact_match(registry, &ids, &tys) {
         note_host_call(params, registry, id);
         let rargs = coerce_domain_arg_list(scope, registry.function(id), rargs, params)?;
@@ -392,9 +396,12 @@ fn resolve_host_operator_call(
         return Ok(Some(r));
     }
     if let Some(literals) = literals {
-        return resolve_host_literal_call(
+        let r = resolve_host_literal_call(
             scope, sym, &args, &forms, rargs, &tys, &literals, true, agg, params,
         );
+        // The unknown-argument pass: no cost to rank (OPERATOR_UNKNOWN_PASS).
+        params.operator_cost = OPERATOR_UNKNOWN_PASS;
+        return r;
     }
     Ok(None)
 }
@@ -574,27 +581,85 @@ fn resolve_binary_with_host_operators(
             host_operand = true;
         }
     }
-    // Each attempt that falls through is discarded and the next resolves the operands again, so
-    // what it collected is dropped first.
+    // The reserved operators and the host operators of the symbol are ranked together (D1 items
+    // 2–3, builtin-registration.md §7 step 6c item 3): an exact match first, the reserved one before
+    // a host one; then the coercion pass's cheapest candidate, a tie going to the reserved tier;
+    // then the unknown-argument pass tier by tier. Each attempt that falls through is discarded and
+    // the next resolves the operands again, so what it collected is dropped first; a ranked loser
+    // is resolved again only when it wins.
+    let sym = binary_op_symbol(op);
     let m = mark_probe(agg, params);
-    let mut builtin_err = None;
     if !host_operand {
-        match resolve_builtin_binary(scope, op, lhs, rhs, agg, params) {
-            Err(err) if is_operator_mismatch(&err) => builtin_err = Some(err),
-            r => return r,
+        // The reserved operators over the operands as written.
+        let builtin = resolve_builtin_binary(scope, op, lhs, rhs, agg, params);
+        if let Err(e) = &builtin
+            && !is_operator_mismatch(e)
+        {
+            return builtin;
+        }
+        let builtin_cost = builtin_operator_cost(op, params);
+        if builtin.is_ok() && builtin_cost == 0 {
+            return builtin;
         }
         rewind_probe(agg, params, &m);
+        let host = resolve_host_operator(scope, sym, lhs, rhs, agg, params);
+        let host_cost = params.operator_cost;
+        match (builtin, host) {
+            // Only the host operators take the operands.
+            (Err(_), Err(e)) => return Err(e),
+            (Err(_), Ok(Some(r))) => return Ok(r),
+            (Err(e), Ok(None)) => return Err(e),
+            // A strictly cheaper host operator (D1 item 2).
+            (Ok(_), Ok(Some(r)))
+                if host_cost != OPERATOR_UNKNOWN_PASS && host_cost < builtin_cost =>
+            {
+                return Ok(r);
+            }
+            _ => {}
+        }
+        rewind_probe(agg, params, &m);
+        return resolve_builtin_binary(scope, op, lhs, rhs, agg, params);
     }
-    if let Some(r) = resolve_host_operator(scope, binary_op_symbol(op), lhs, rhs, agg, params)? {
-        return Ok(r);
+    // A host operand: the host operators over it as written, and the reserved operators over it
+    // converted through its implicit cast (extensibility.md §4.2.2 step 3), ranked together.
+    let host = resolve_host_operator(scope, sym, lhs, rhs, agg, params)?;
+    let host_cost = params.operator_cost;
+    let host = match host {
+        Some(r) if host_cost == 0 => return Ok(r),
+        h => h,
+    };
+    rewind_probe(agg, params, &m);
+    params.host_cast_cost = 0;
+    let builtin = resolve_builtin_binary_step(scope, op, lhs, rhs, agg, params);
+    let builtin_cost = builtin_operator_cost(op, params) + params.host_cast_cost;
+    if host.is_none() {
+        return builtin;
+    }
+    match &builtin {
+        Err(e) if !is_operator_mismatch(e) => return builtin,
+        Err(_) => {}
+        // The reserved tier decides an unknown-argument call first (D1 item 3), and takes a tie.
+        Ok(_) if host_cost == OPERATOR_UNKNOWN_PASS || builtin_cost <= host_cost => {
+            return builtin;
+        }
+        Ok(_) => {}
     }
     rewind_probe(agg, params, &m);
-    match builtin_err {
-        Some(err) => Err(err),
-        // The built-in resolution of the operands as written (step 1 for a host operand), then step
-        // 3's conversion. With no operand of a host-registered type (`builtin_err` set), step 3
-        // converts nothing.
-        None => resolve_builtin_binary_step(scope, op, lhs, rhs, agg, params),
+    match resolve_host_operator(scope, sym, lhs, rhs, agg, params)? {
+        Some(r) => Ok(r),
+        None => builtin,
+    }
+}
+
+/// The coercion cost of the reserved operator the built-in resolution of `op` just chose (with a
+/// host operand's conversion, `retry_with_host_operands`): the matcher's, for the symbols it chooses
+/// among by cost; 0 for one an operand type alone selects (`||`, containment) or a comparison (D8).
+fn builtin_operator_cost(op: BinaryOp, params: &ParamTypes) -> i64 {
+    match op {
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+            params.operator_cost
+        }
+        _ => 0,
     }
 }
 
@@ -779,6 +844,7 @@ fn retry_with_host_operands(
 ) -> Option<(RExpr, ResolvedType)> {
     let registry = host_registry(scope);
     let mut ops: Vec<Option<Expr>> = vec![None; operands.len()];
+    let mut cast_cost = 0;
     for (i, a) in operands.iter().enumerate() {
         if is_adaptable_operand(a) || matches!(a, Expr::Literal(Literal::Null, _)) {
             continue;
@@ -790,6 +856,7 @@ fn retry_with_host_operands(
             continue;
         };
         ops[i] = Some(super::host_unify::host_cast_expr(a, c));
+        cast_cost += i64::from(c.cost);
     }
     if ops.iter().all(Option::is_none) {
         return None;
@@ -801,7 +868,11 @@ fn retry_with_host_operands(
         .collect();
     let m = mark_probe(agg, params);
     match resolve_with(Some(&converted), agg, params) {
-        Ok(r) => Some(r),
+        Ok(r) => {
+            // The conversion's cost joins the operator's, for resolve_binary's ranking (D1 item 2).
+            params.host_cast_cost = cast_cost;
+            Some(r)
+        }
         Err(_) => {
             rewind_probe(agg, params, &m);
             None
@@ -1710,7 +1781,7 @@ pub(crate) fn gist_host_match<'e>(
     g: &HostGistEntry,
 ) -> Option<(&'e RExpr, &'e str)> {
     match filter? {
-        RExpr::And(l, r) => gist_host_match(Some(l), col_global, g)
+        RExpr::And(l, r, _) => gist_host_match(Some(l), col_global, g)
             .or_else(|| gist_host_match(Some(r), col_global, g)),
         RExpr::HostFunc {
             name,

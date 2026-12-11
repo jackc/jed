@@ -935,6 +935,9 @@ impl Snapshot {
                 prefix: d.prefix(),
                 def: Some(Arc::clone(d)),
                 component: 0,
+                reserved: false,
+                closed: false,
+                slots: ["", ""],
             });
             types.push((left, right));
         }

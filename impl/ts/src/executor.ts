@@ -57401,6 +57401,7 @@ function resolveCoercedCallWith(
     formTiers(forms),
   );
   if (chosen === null) return null;
+  params.operatorCost = chosen.score;
   const e = forms[chosen.host]!.entry;
   if (e !== undefined) return bindReservedCall(scope, name, e, args, rargs, tys, null, ag, params);
   return finishHostCall(scope, name, forms[chosen.host]!, rargs, chosen.call, op, params, args);
@@ -57466,7 +57467,7 @@ function matchCoerced(
   ag: AggCtx,
   params: ParamTypes,
   tierOf: TierOf | null,
-): { host: number; call: GenericCall | null } | null {
+): { host: number; call: GenericCall | null; score: number } | null {
   const srcs = args.map((a, i) => argSource(a, tys[i]!));
   let cands: CoercedCandidate[] = [];
   const registry = hostRegistryOf(scope);
@@ -57524,7 +57525,7 @@ function matchCoerced(
     // (extensibility.md §4.2.6).
     const id = chosen.host;
     const call = adoptGeneric(scope, name, genOf!(id)!, chosen.gen, cargs!, args, rargs, tys, ag, params);
-    return { host: id, call };
+    return { host: id, call, score: chosen.score };
   }
   // Adopt the coerced types. A bare numeric constant is resolved again in its slot's type (an f64
   // or f32 float slot, a narrower host integer), as literal adaptation; an integer bound for a
@@ -57563,7 +57564,7 @@ function matchCoerced(
   }
   const id = chosen.host;
   // A reserved registration's unknown arguments are adopted as it binds (bindReservedCall).
-  if (reserved) return { host: id, call: null };
+  if (reserved) return { host: id, call: null, score: chosen.score };
   // An unknown-typed argument adopts its slot's declared type (functions.md §9.1).
   const argTypes = sigOf(id);
   for (let i = 0; i < argTypes.length; i++) {
@@ -57572,7 +57573,7 @@ function matchCoerced(
     rargs[i] = r.node;
     tys[i] = r.type;
   }
-  return { host: id, call: null };
+  return { host: id, call: null, score: chosen.score };
 }
 
 // mostExactCoerced keeps, among the coercion pass's tied host candidates of which one is generic

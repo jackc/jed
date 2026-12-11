@@ -410,3 +410,63 @@ fn create_kernel_aggregate_matches_registration() {
         rows_of(&mut db, "SELECT api_total(m) FROM t")
     );
 }
+
+// A host aggregate's argument may be a family slot (extensibility.md §4.2.5): it takes every member
+// at no cost and any type that converts into the family implicitly; an engine kernel's contract
+// slot must admit every member. A callback aggregate may take a family or an "any" slot.
+#[test]
+fn host_aggregate_family_slot() {
+    let count = |name: &str, arg: &str| {
+        HostAggregate::new(
+            name,
+            vec![arg],
+            "i64",
+            "i64",
+            Box::new(
+                |_ctx: &mut jed::HostContext<'_>, state: &Value, _: &[Value]| match state {
+                    Value::Int(n) => Ok(Value::Int(n + 1)),
+                    _ => Ok(Value::Int(1)),
+                },
+            ),
+        )
+        .initial(Value::Int(0))
+    };
+    let mut b = kernel_types_builder();
+    for a in [
+        HostAggregate::engine_kernel("mean", vec!["family:integer"], "decimal", "integer_avg"),
+        count("countish", "family:float"),
+        count("countany", "any"),
+    ] {
+        b = b
+            .register_aggregate(a)
+            .unwrap_or_else(|e| panic!("register: {}", e.message));
+    }
+    let bad = kernel_types_builder().register_aggregate(HostAggregate::engine_kernel(
+        "bad",
+        vec!["family:float"],
+        "decimal",
+        "integer_avg",
+    ));
+    match bad {
+        Ok(_) => panic!("mean over family:float registered, want 22023"),
+        Err(e) => assert_eq!(e.state.code(), "22023", "{}", e.message),
+    }
+    let mut db = session(
+        b.build(),
+        &[
+            "CREATE TABLE t (a i16, b i32, c i64, f f32, d f64)",
+            "INSERT INTO t VALUES (1, 10, 100, 1.5, 2.5), (2, 20, 200, NULL, 3.5), (NULL, NULL, NULL, 2.5, NULL)",
+        ],
+    );
+    assert_eq!(
+        rows_of(
+            &mut db,
+            "SELECT mean(a), mean(b), mean(c), countish(f), countish(d), countany(a), countany(f) FROM t"
+        ),
+        rows_of(
+            &mut db,
+            "SELECT avg(a), avg(b), avg(c), count(f), count(d), count(a), count(f) FROM t"
+        )
+    );
+    assert_eq!(code_of(&mut db, "SELECT mean(f) FROM t"), "42883");
+}

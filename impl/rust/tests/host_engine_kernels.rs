@@ -210,7 +210,7 @@ fn engine_kernel_not_offered() {
     let e = match kernel_types_builder().register_cast(HostCast::engine_kernel(
         "money",
         "i64",
-        "integer_eq",
+        "text_regex_match",
         CastContext::Explicit,
     )) {
         Ok(_) => panic!("registered, want an error"),
@@ -524,6 +524,18 @@ fn engine_kernel_binds_builtin_node() {
         ("int64_abs", vec!["money"], "money", "scalar"),
         ("text_upper", vec!["text"], "text", "casing"),
         ("text_concat", vec!["text", "text"], "text", "scalar"),
+        // Operator row kernels, offered once their rows resolve through the public path
+        // (builtin-registration.md §7 step 6c item 3).
+        ("float_add", vec!["f64", "f64"], "f64", "arith"),
+        (
+            "interval_add",
+            vec!["interval", "interval"],
+            "interval",
+            "arith",
+        ),
+        ("text_like", vec!["text", "text"], "boolean", "like"),
+        ("integer_eq", vec!["i64", "i64"], "boolean", "compare"),
+        ("boolean_and", vec!["boolean", "boolean"], "boolean", "and"),
     ] {
         let n = args.len();
         let env = register(
@@ -538,6 +550,9 @@ fn engine_kernel_binds_builtin_node() {
             RExpr::Neg { .. } => "neg",
             RExpr::ScalarFunc { .. } => "scalar",
             RExpr::Casing { .. } => "casing",
+            RExpr::Like { .. } => "like",
+            RExpr::Compare { .. } => "compare",
+            RExpr::And(..) => "and",
             _ => "other",
         };
         assert_eq!(got, kind, "{kernel}");

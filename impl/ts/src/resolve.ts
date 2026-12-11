@@ -164,17 +164,13 @@ import {
   coerceStringToComposite,
   coerceStringToRangeExpr,
   ctxOf,
-  dateArithResult,
-  timeArithResult,
   floatFromDecimalLiteral,
-  intervalScaleResult,
   isAdaptableOperand,
   integerLiteralType,
   narrowAssignedConst,
   parseBoolLiteral,
   promote,
   requireBool,
-  requireNumericOperand,
   adoptContainerParam,
   arrayParamElem,
   resolveOperandPair,
@@ -185,8 +181,6 @@ import {
   resolveParamNode,
   resolveRowToComposite,
   resolveTextOperandPair,
-  temporalArithResult,
-  zonelessIntervalShift,
   unifyArrayElementTypes,
   widenFloatTo,
 } from "./kernels.ts";
@@ -211,7 +205,6 @@ import {
   isTextLike,
   isTimestamp,
   isTimestamptz,
-  promoteFloat,
   scalarT,
   scalarTypeFromName,
   typeIsCollatable,
@@ -240,14 +233,19 @@ import { type PropertyTable, sortKey as collationSortKey } from "./collation.ts"
 import { compileRegex, compileSimilar, foldRegexPattern, similarToEscape } from "./regex.ts";
 import type { Collation } from "./collation.ts";
 import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
-import type { OperatorDesc } from "./operators.ts";
+import { bindOperator, soleKernel } from "./engine_kernel.ts";
 import {
-  bindOperator,
-  operatorKernel,
-  polyKernel,
-  rowKernel,
-  soleKernel,
-} from "./engine_kernel.ts";
+  AMBIGUOUS_OPERATOR,
+  bindReservedOperator,
+  comparisonOperatorNode,
+  concatOperator,
+  distinctOperatorNode,
+  matchBinaryOperator,
+  type OperatorChoice,
+  polymorphicOperator,
+  prefixOperatorFor,
+  resolveArithmeticOperator,
+} from "./reserved_operators.ts";
 import type { ArrayShape, Value } from "./value.ts";
 import { arrayShapeCmp, bpcharTrim, stringPair } from "./value.ts";
 import { COSTS } from "./costs.ts";
@@ -1266,27 +1264,19 @@ function collateNode(
   return { node: r.node, type: r.type };
 }
 
-// negNode is unary minus over its resolved operand: numeric (integer / decimal / float, keeping the
-// width), interval (interval.md §5), or NULL (-NULL = NULL, as an i64); anything else has no
-// operator (42883). The
-// node is the neg row's kernel at the operand's type (builtin-registration.md §7 step 6c item 1
-// (b)), from the process-wide reserved tier every registry shares.
+// negNode is unary minus over its resolved operand: the reserved prefix `-` operator taking the
+// operand's type (integer, decimal and float keeping the width — a float's sign bit flips, float.md
+// §5 — and interval, interval.md §5), bound through its kernel (builtin-registration.md §7 step 6c
+// item 3), from the process-wide reserved tier every registry shares. An unknown-typed operand (an
+// untyped $N) matches every one of them and none is best: PostgreSQL's 42725; any other type has no
+// operator (42883).
 function negNode(r: { node: RExpr; type: ResolvedType }): { node: RExpr; type: ResolvedType } {
-  const { node, type } = r;
-  let st: ScalarType;
-  if (type.kind === "decimal") st = "decimal";
-  // Unary minus on a float flips the sign bit (no overflow); a NaN/Inf operand passes through per
-  // IEEE (-NaN is NaN, -Inf is -Inf) — float.md §5. result keeps the width.
-  else if (type.kind === "float") st = type.ty;
-  // -interval (spec/design/interval.md §5).
-  else if (type.kind === "interval") st = "interval";
-  else if (type.kind === "int") st = type.ty;
-  else if (type.kind === "null") st = "i64";
-  else throw noPrefixOperator("-", type);
-  const rty = resolvedTypeOf(st);
-  const rk = operatorKernel(builtinTier(), "neg", 1, rty, null, st);
-  if (rk === null) throw new Error(`BUG: no neg row at ${rtName(rty)}`);
-  return { node: bindOperator(rk, node, null, st, null, null, null), type: rty };
+  const ch = prefixOperatorFor(builtinTier(), "-", r.type);
+  if (ch === null) {
+    if (r.type.kind === "null") throw ambiguousOperator("-", false);
+    throw noPrefixOperator("-", r.type);
+  }
+  return bindReservedOperator(ch, r.node, null);
 }
 
 // locateNodeError decides the position of an error leaving node e's resolution
@@ -1495,7 +1485,7 @@ function resolveNode(
       return resolveUnaryExpr(scope, e, ctx, ag, params);
     case "isNull": {
       const { node } = resolve(scope, e.operand, null, ag, params);
-      const rk = polyKernel(reservedOf(scope), e.negated ? "is_not_null" : "is_null", "any");
+      const rk = soleKernel(reservedOf(scope), e.negated ? "is_not_null" : "is_null");
       return {
         node: bindOperator(rk, node, null, null, null, null, null),
         type: { kind: "bool" },
@@ -3467,15 +3457,9 @@ function resolveIsDistinctExpr(
   // A mixed-width float pair is its own operator (float48eq), compared at f64 inside the node.
   const p = narrowExactFloatConstant(p0);
   const [lhs, rhs] = promoteBpcharText(p.rl, p.lt, p.rr, p.rt);
-  const [ca, cb] = comparisonOperands(p.lt, p.rt);
   const name = e.negated ? "is_not_distinct_from" : "is_distinct_from";
-  const rk = operatorKernel(reservedOf(scope), name, 2, ca, cb, null);
-  if (rk !== null) {
-    return { node: bindOperator(rk, lhs, rhs, null, null, null, null), type: { kind: "bool" } };
-  }
-  // A type no catalog comparison row names compares by its own order (D8).
   return {
-    node: { kind: "distinct", lhs, rhs, negated: e.negated },
+    node: distinctOperatorNode(scope, name, e.negated, lhs, p.lt, rhs, p.rt),
     type: { kind: "bool" },
   };
 }
@@ -3702,38 +3686,6 @@ export function regexMatchNode(
     program,
     compileCharged: false,
   };
-}
-
-// arithNode is the node of arithmetic operator op over rl and rr: its catalog row's kernel at a and
-// b, the types the row runs at (a promoting row's operands promoted; a bare NULL takes the row its
-// sibling and the result st select), computing at st (builtin-registration.md §7 step 6c item 1
-// (b)). The resolver admits only operand types a row covers.
-function arithNode(
-  scope: Scope,
-  op: BinaryOp,
-  rl: RExpr,
-  rr: RExpr,
-  a: ResolvedType,
-  b: ResolvedType,
-  st: ScalarType,
-): RExpr {
-  const rk = operatorKernel(reservedOf(scope), op, 2, a, b, st);
-  if (rk === null) throw new Error(`BUG: no ${op} row at ${rtName(a)}, ${rtName(b)}`);
-  return bindOperator(rk, rl, rr, st, null, null, null);
-}
-
-// comparisonOperands is a comparable operand pair's types as a comparison row runs at them — an
-// integer or float pair as written (one registration per type pair, builtin-registration.md §8 item
-// 14), an integer beside a decimal at decimal, bpchar beside text at text. A pair no catalog
-// comparison row names (date, time, enum, jsonb, arrays, composites, ranges, host types, bpchar, two
-// bare NULLs) finds no kernel at them and compares by its type's own order (D8).
-function comparisonOperands(lt: ResolvedType, rt: ResolvedType): [ResolvedType, ResolvedType] {
-  // The wider operand's own type stands for the pair (no type is built per comparison).
-  if (lt.kind === "int" && rt.kind === "decimal") return [rt, rt];
-  if (lt.kind === "decimal" && rt.kind === "int") return [lt, lt];
-  if (lt.kind === "bpchar" && rt.kind === "text") return [rt, rt];
-  if (lt.kind === "text" && rt.kind === "bpchar") return [lt, lt];
-  return [lt, rt];
 }
 
 // notNode is NOT over a resolved boolean operand: the not row's kernel.
@@ -4697,118 +4649,10 @@ export function resolveBuiltinBinary(
           : peeked !== null
             ? resolveOperatorOperandsWithLhs(scope, peeked, rhs, ag, params)
             : resolveOperatorOperands(scope, lhs, rhs, ag, params);
-      // Range set operators (RF4, spec/design/range-functions.md §4): `+` union, `-` difference, `*`
-      // intersection over two ranges. A range operand in any of these three is the set-op axis — both
-      // operands must be ranges of a common element type, else 42883 (matching PG's "operator does not
-      // exist"); the numeric/temporal arithmetic below never sees a range. `/` and `%` have no range
-      // meaning and fall straight through.
-      if (
-        (op === "add" || op === "sub" || op === "mul") &&
-        (p.lt.kind === "range" || p.rt.kind === "range")
-      ) {
-        return resolveRangeSetOp(scope, op, p.rl, p.lt, p.rr, p.rt);
-      }
-      // Date arithmetic (spec/design/date.md §6): date ± int → date, date − date → i32 (days
-      // between), date ± interval → timestamp. Checked BEFORE the interval/timestamp rules below:
-      // a `date ± interval` pair has an interval operand, which would otherwise make
-      // temporalArithResult throw a 42804 (date is not one of its temporal kinds). Any other
-      // arithmetic combination involving a date throws a 42804 from dateArithResult.
-      // Time arithmetic (spec/design/time.md §6): time − time → interval, time ± interval /
-      // interval + time → time, date + time / time + date → timestamp. Checked before the date rule
-      // (a `date + time` pair has a date operand). Any other combination is a 42804.
-      if (p.lt.kind === "time" || p.rt.kind === "time") {
-        const tresult = arithOrNoOperator(
-          () => timeArithResult(op, p.lt.kind, p.rt.kind),
-          op,
-          p.lt,
-          p.rt,
-        );
-        return {
-          node: arithNode(scope, op, p.rl, p.rr, p.lt, p.rt, tresult),
-          type: resolvedTypeOf(tresult),
-        };
-      }
-      if (p.lt.kind === "date" || p.rt.kind === "date") {
-        const dresult = arithOrNoOperator(
-          () => dateArithResult(op, p.lt.kind, p.rt.kind),
-          op,
-          p.lt,
-          p.rt,
-        );
-        return {
-          node: arithNode(scope, op, p.rl, p.rr, p.lt, p.rt, dresult),
-          type: resolvedTypeOf(dresult),
-        };
-      }
-      // interval * f64, f64 * interval, interval / f64 → interval (PostgreSQL's interval_mul /
-      // interval_div; spec/design/interval.md §5): an integer or decimal factor takes its implicit
-      // cast to f64, an f32 widens. Checked before the ±-only temporal rule below.
-      const scaled = intervalScaleResult(op, p.lt.kind, p.rt.kind);
-      if (scaled !== undefined) {
-        let rl: RExpr = p.rl;
-        let lt: ResolvedType = p.lt;
-        let rr: RExpr = p.rr;
-        let rt: ResolvedType = p.rt;
-        if (lt.kind === "interval") ({ node: rr, type: rt } = floatFactor(rr, rt));
-        else ({ node: rl, type: lt } = floatFactor(rl, lt));
-        return {
-          node: arithNode(scope, op, rl, rr, lt, rt, scaled),
-          type: resolvedTypeOf(scaled),
-        };
-      }
-      // Temporal arithmetic (spec/design/interval.md §5): interval ± interval, timestamp[tz] ±
-      // interval, interval + timestamp[tz], and timestamp[tz] − timestamp[tz] → interval. The
-      // eval dispatches on the value kinds; here we settle the result type. A temporal operand in
-      // any other combination is a 42804.
-      const temporal = arithOrNoOperator(
-        () => temporalArithResult(op, p.lt.kind, p.rt.kind),
-        op,
-        p.lt,
-        p.rt,
-      );
-      if (temporal !== undefined) {
-        // timestamptz ± interval shifts in the session zone (interval.md §5), so it depends on the
-        // session zone — nonimmutable (42P17 in an index expression) — unless the interval is a
-        // constant pure time-of-day span (index-dependencies.md).
-        if (temporal === "timestamptz" && !zonelessIntervalShift(p.rl, p.rr)) {
-          params.nonimmutable = true;
-        }
-        return {
-          node: arithNode(scope, op, p.rl, p.rr, p.lt, p.rt, temporal),
-          type: resolvedTypeOf(temporal),
-        };
-      }
-      // Float arithmetic (float.md §5): one registration per float type pair (PostgreSQL's
-      // float4pl, float48pl, float84pl, float8pl), f32 ⊕ f32 → f32 and any f64 operand → f64, a
-      // mixed pair computed at f64 with no cast node. An integer or decimal operand beside a float
-      // is cast to f64 (floatOperands, the float8 operator as PostgreSQL picks it). A bare NULL
-      // operand assumes the other side's float type, so `f + NULL` types as that float.
-      const fp = floatOperands(p);
-      if (fp.lt.kind === "float" || fp.rt.kind === "float") {
-        const l = operandOrSibling(fp.lt, fp.rt);
-        const r = operandOrSibling(fp.rt, fp.lt);
-        if (l.kind !== "float" || r.kind !== "float") {
-          throw noOperator(binaryOpSymbol(op), fp.lt, fp.rt);
-        }
-        const result = promoteFloat(l.ty, r.ty);
-        const fty: ResolvedType = result === l.ty ? l : r;
-        return { node: arithNode(scope, op, fp.rl, fp.rr, l, r, result), type: fty };
-      }
-      if (!isNumericOperand(p.lt) || !isNumericOperand(p.rt)) {
-        throw noOperator(binaryOpSymbol(op), p.lt, p.rt);
-      }
-      if (p.lt.kind === "decimal" || p.rt.kind === "decimal") {
-        const dec: ResolvedType = { kind: "decimal" };
-        return { node: arithNode(scope, op, p.rl, p.rr, dec, dec, "decimal"), type: dec };
-      }
-      // The integer pair's registration (int24pl …), its result the higher-ranked type; a bare
-      // NULL assumes its sibling's type, two NULLs the i64 default.
-      const result = promote(p.lt, p.rt);
-      const rty: ResolvedType = { kind: "int", ty: result };
-      let l = operandOrSibling(p.lt, p.rt);
-      let r = operandOrSibling(p.rt, p.lt);
-      if (l.kind === "null") l = r = rty;
-      return { node: arithNode(scope, op, p.rl, p.rr, l, r, result), type: rty };
+      // The operator matcher chooses among the symbol's operators (builtin-registration.md §7 step 6c
+      // item 3): the integer, decimal and float pairs, the temporal pairs, interval scaling and the
+      // range set operations (`+` union, `-` difference, `*` intersection).
+      return resolveArithmeticOperator(scope, op, p.rl, p.lt, p.rr, p.rt, params);
     }
     case "eq":
     case "ne":
@@ -4865,17 +4709,9 @@ export function resolveBuiltinBinary(
         const d = combineDeriv(deriveCollation(scope, lhs), deriveCollation(scope, rhs));
         collation = resolveDeriv(scope.catalog, d);
       }
-      // A comparison row's kernel (builtin-registration.md §7 step 6c item 1 (b)); a type no catalog
-      // comparison row names compares by its own order (D8).
-      const [ca, cb] = comparisonOperands(p.lt, p.rt);
-      const rk = operatorKernel(reservedOf(scope), op, 2, ca, cb, null);
-      if (rk === null) {
-        return {
-          node: { kind: "compare", op, lhs: cl, rhs: cr, collation },
-          type: { kind: "bool" },
-        };
-      }
-      const node = bindOperator(rk, cl, cr, null, null, null, null);
+      // The reserved comparison operator the matcher chooses (builtin-registration.md §7 step 6c item
+      // 3); a type no comparison operator takes as written compares by its own order (D8).
+      const node = comparisonOperatorNode(scope, op, cl, p.lt, cr, p.rt, params);
       (node as Extract<RExpr, { kind: "compare" }>).collation = collation;
       return { node, type: { kind: "bool" } };
     }
@@ -5042,35 +4878,23 @@ export function resolveConcat(
     hint !== null && rt0.kind !== "null" && !adoptedR
       ? reResolve(scope, rhs, hint, fr, ag, params)
       : fr;
-  // Try the three concat overloads in catalog order; the first whose slots unify wins.
-  const tys: ResolvedType[] = [rl.type, rr.type];
-  let chosen: OperatorDesc | undefined;
-  let elem: ResolvedType | null = null;
-  for (const o of reservedOf(scope).kindRows("concat")) {
-    // Only the polymorphic (anyarray-result) rows: matchPoly ignores a concrete slot, so the bytea
-    // row (routed above) must not take part.
-    if (o.result !== "anycompatiblearray") continue;
-    const m = matchPoly(o.argFamilies, tys);
-    if (m.matched) {
-      chosen = o;
-      elem = m.elem;
-      break;
-    }
-  }
-  if (!chosen) throw noOverload();
-  const type = polyResultType(chosen.result, elem);
-  const [lslot, rslot] = chosen.argFamilies as [string, string];
-  // An operand whose values must change to reach the common element type is cast (§2.1).
+  // The polymorphic `||` operators in registration order (array_cat, array_append, array_prepend);
+  // the first whose pseudo-types bind the operands wins. The bytea operator, routed above, is not
+  // polymorphic and takes no part. An operand whose values must change to reach the common element
+  // type is cast (§2.1); the operands stay in source order (array_prepend reads the element first).
+  const m = concatOperator(reservedOf(scope), [rl.type, rr.type]);
+  if (m === null) throw noOverload();
+  const { ch, elem } = m;
+  const rule = ch.fn.rule!;
+  const type = polyResultType(rule.kind === "poly" ? rule.poly : "", elem);
+  const [lslot, rslot] = ch.op.slots!;
   let lnode = rl.node;
   let rnode = rr.node;
   if (elem !== null) {
     lnode = coerceCompatibleArg(lnode, rl.type, lslot, elem);
     rnode = coerceCompatibleArg(rnode, rr.type, rslot, elem);
   }
-  // The matched row's kernel (array_cat, array_append, array_prepend; builtin-registration.md §7
-  // step 6c item 1 (b)); the operands stay in source order (array_prepend reads the element first).
-  const rk = rowKernel(reservedOf(scope), chosen);
-  return { node: bindOperator(rk, lnode, rnode, null, null, null, null), type };
+  return { node: bindReservedOperator(ch, lnode, rnode).node, type };
 }
 
 // noSetOpOverload is the "operator does not exist" error (42883) for a containment/positional
@@ -5164,11 +4988,17 @@ export function resolveSetOp(
       combineDeriv(deriveCollation(scope, lhs), deriveCollation(scope, rhs)),
     );
   }
-  const rk = polyKernel(reservedOf(scope), containmentName(op), "anyarray", "anyarray");
-  return {
-    node: bindOperator(rk, rl.node, rr.node, null, null, null, null),
-    type: { kind: "bool" },
-  };
+  // The reserved anyarray × anyarray operator of the symbol (builtin-registration.md §7 step 6c item
+  // 3), bound at the operand types.
+  const ch = polymorphicOperator(
+    reservedOf(scope),
+    binaryOpSymbol(op),
+    "anyarray",
+    "anyarray",
+    rl.type,
+    rr.type,
+  );
+  return { node: bindReservedOperator(ch, rl.node, rr.node).node, type: { kind: "bool" } };
 }
 
 // resolveJsonAccess resolves a json/jsonb accessor operator (`-> ->> #> #>>`,
@@ -5518,9 +5348,19 @@ export function resolveByteaConcat(
       `operator does not exist: ${rtName(a.type)} || ${rtName(b.type)}`,
     );
   }
-  // The bytea || bytea row's kernel (builtin-registration.md §7 step 6c item 1 (b)).
-  const rk = operatorKernel(reservedOf(scope), "concat", 2, BYTEA_RT, BYTEA_RT, null)!;
-  return { node: bindOperator(rk, a.node, b.node, "bytea", null, null, null), type: BYTEA_RT };
+  // The reserved bytea || bytea operator (builtin-registration.md §7 step 6c item 3).
+  const ch = reservedConcat(scope, BYTEA_RT);
+  return { node: bindReservedOperator(ch, a.node, b.node).node, type: BYTEA_RT };
+}
+
+// reservedConcat is the reserved `||` operator over two operands of type t (bytea or text), which
+// the matcher takes exactly.
+function reservedConcat(scope: Scope, t: ResolvedType): OperatorChoice {
+  const ch = matchBinaryOperator(reservedOf(scope), "||", t, t);
+  if (ch === null || ch === AMBIGUOUS_OPERATOR) {
+    throw new Error(`BUG: no reserved operator ${rtName(t)} || ${rtName(t)}`);
+  }
+  return ch;
 }
 
 // resolveTextConcat resolves `text || text` and PG's `text || anynonarray` / `anynonarray || text`
@@ -5557,8 +5397,8 @@ function resolveTextConcat(
   // jed row and build the same node over the converted operand.
   if (textLike(rl.type) && textLike(rr.type)) {
     const text: ResolvedType = { kind: "text" };
-    const rk = operatorKernel(reservedOf(scope), "concat", 2, text, text, null)!;
-    return { node: bindOperator(rk, a, b, "text", null, null, null), type: text };
+    const ch = reservedConcat(scope, text);
+    return { node: bindReservedOperator(ch, a, b).node, type: text };
   }
   return {
     node: {
@@ -6175,33 +6015,9 @@ export function resolveJsonPassing(
   return { exprs, names };
 }
 
-// containmentName is the catalog row name (catalog.toml) of a containment/positional BinaryOp.
-export function containmentName(op: BinaryOp): string {
-  switch (op) {
-    case "contains":
-      return "contains";
-    case "containedBy":
-      return "contained_by";
-    case "overlaps":
-      return "overlaps";
-    case "strictlyLeft":
-      return "strictly_left";
-    case "strictlyRight":
-      return "strictly_right";
-    case "notExtendRight":
-      return "not_extend_right";
-    case "notExtendLeft":
-      return "not_extend_left";
-    case "adjacent":
-      return "adjacent";
-    default:
-      throw new Error("containmentName is only called for the eight set/positional operators");
-  }
-}
-
-// rangeOpNode is the node of range operator op over the row with argument families f0, f1 (range ×
-// range, or one of `@>` / `<@`'s element overloads): the row's kernel, over a range of elem
-// (builtin-registration.md §7 step 6c item 1 (b)).
+// rangeOpNode is the node of range operator op over the reserved operator whose pseudo-types are f0,
+// f1 (range × range, or one of `@>` / `<@`'s element overloads), bound over a range of elem
+// (builtin-registration.md §7 step 6c item 3).
 function rangeOpNode(
   scope: Scope,
   op: BinaryOp,
@@ -6211,8 +6027,12 @@ function rangeOpNode(
   rr: RExpr,
   elem: ScalarType,
 ): RExpr {
-  const rk = polyKernel(reservedOf(scope), containmentName(op), f0, f1);
-  return bindOperator(rk, rl, rr, null, elem, null, null);
+  const er = resolvedTypeOf(elem);
+  const rng: ResolvedType = { kind: "range", elem: er };
+  const a = f0 === "anyelement" ? er : rng;
+  const b = f1 === "anyelement" ? er : rng;
+  const ch = polymorphicOperator(reservedOf(scope), binaryOpSymbol(op), f0, f1, a, b);
+  return bindReservedOperator(ch, rl, rr).node;
 }
 
 // resolveRangeOp resolves the RANGE axis of a containment/positional operator (range-functions.md §3),
@@ -6285,53 +6105,6 @@ export function resolveRangeOp(
     };
   }
   throw noSetOpOverload();
-}
-
-// resolveRangeSetOp resolves a range SET operator (`+` union, `-` difference, `*` intersection —
-// range-functions.md §4), reached from resolveBinary when a `+`/`-`/`*` has a range operand (the
-// operands are already resolved). Both must be ranges over the SAME element type — a range × non-range,
-// or a cross-element pair, is 42883 (PG's "operator does not exist"); a bare untyped NULL beside a range
-// is taken as a NULL range (the range×range overload; eval → NULL, strict). The result is a range over
-// that element type. range_merge does NOT come through here (it is a function call — see
-// resolveRangeFunc); it shares the "rangeSetOp" node with op = "merge".
-export function resolveRangeSetOp(
-  scope: Scope,
-  op: BinaryOp,
-  rl: RExpr,
-  lt: ResolvedType,
-  rr: RExpr,
-  rt: ResolvedType,
-): { node: RExpr; type: ResolvedType } {
-  let elem: ScalarType;
-  if (lt.kind === "range" && rt.kind === "range") {
-    const le = resolvedRangeElementScalar(lt.elem);
-    const re = resolvedRangeElementScalar(rt.elem);
-    if (le === undefined || re === undefined || le !== re) throw noSetOpOverload();
-    elem = le;
-  } else if (lt.kind === "range" && rt.kind === "null") {
-    const le = resolvedRangeElementScalar(lt.elem);
-    if (le === undefined) throw noSetOpOverload();
-    elem = le;
-  } else if (lt.kind === "null" && rt.kind === "range") {
-    const re = resolvedRangeElementScalar(rt.elem);
-    if (re === undefined) throw noSetOpOverload();
-    elem = re;
-  } else {
-    // A range paired with a non-range (or any other combination) — no such operator.
-    throw noSetOpOverload();
-  }
-  // The row's kernel (range_union, range_difference, range_intersect; builtin-registration.md §7
-  // step 6c item 1 (b)).
-  let name: string;
-  if (op === "add") name = "range_union";
-  else if (op === "sub") name = "range_difference";
-  else if (op === "mul") name = "range_intersect";
-  else throw new Error("resolveRangeSetOp is only called for +, -, *");
-  const rk = polyKernel(reservedOf(scope), name, "anyrange", "anyrange");
-  return {
-    node: bindOperator(rk, rl, rr, null, elem, null, null),
-    type: { kind: "range", elem: resolvedTypeOf(elem) },
-  };
 }
 
 // resolveScalarArrayOperands resolves a scalar operand `x` against an array operand with the
@@ -6592,25 +6365,6 @@ function comparableOrNoOperator(lt: ResolvedType, sym: string, rt: ResolvedType)
   }
 }
 
-// arithOrNoOperator runs a temporal arithmetic rule; a combination it rejects is the operator's 42883.
-function arithOrNoOperator<T>(rule: () => T, op: BinaryOp, lt: ResolvedType, rt: ResolvedType): T {
-  try {
-    return rule();
-  } catch {
-    throw noOperator(binaryOpSymbol(op), lt, rt);
-  }
-}
-
-// isNumericOperand reports whether an arithmetic operand is numeric (requireNumericOperand accepts it).
-function isNumericOperand(t: ResolvedType): boolean {
-  try {
-    requireNumericOperand(t);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 // isTextOrNull reports whether a pattern-match operand is text or a bare NULL (requireTextOrNull).
 function isTextOrNull(t: ResolvedType): boolean {
   return t.kind === "text" || t.kind === "null";
@@ -6818,13 +6572,6 @@ export function castToFloat(node: RExpr, t: ResolvedType, to: ScalarType): RExpr
   }
   if (t.kind === "float" && to === "f64") return widenFloatTo(node, t.ty, to);
   return node;
-}
-
-// floatFactor is an interval-scaling factor (interval.md §5) as the f64 PostgreSQL's float8
-// operators take: an integer, decimal or f32 node cast to f64, a NULL left as it is.
-function floatFactor(node: RExpr, t: ResolvedType): { node: RExpr; type: ResolvedType } {
-  if (t.kind === "null") return { node, type: t };
-  return { node: castToFloat(node, t, "f64"), type: { kind: "float", ty: "f64" } };
 }
 
 // floatOperands is PostgreSQL's operator choice for an integer or decimal operand beside a float
@@ -7132,7 +6879,7 @@ function narrowExactFloatConstant(p: {
 
 // operandOrSibling is an operator operand's type, or for a bare NULL its sibling's: PostgreSQL's
 // unknown operand assumes the other operand's type.
-function operandOrSibling(t: ResolvedType, sibling: ResolvedType): ResolvedType {
+export function operandOrSibling(t: ResolvedType, sibling: ResolvedType): ResolvedType {
   return t.kind === "null" ? sibling : t;
 }
 

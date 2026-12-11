@@ -133,12 +133,6 @@ fn host_aggregate_registration_errors() {
                 "22023",
             ),
             (
-                "family argument",
-                HostAggregate::new("a", vec!["family:integer"], "i64", "i64", keep())
-                    .initial(Value::Int(0)),
-                "22023",
-            ),
-            (
                 "polymorphic result, no polymorphic argument",
                 HostAggregate::new("a", vec!["i64"], "i64", "anyelement", keep()).final_fn(fin()),
                 "42P13",

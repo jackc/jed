@@ -966,14 +966,6 @@ impl crate::extension::ExtensionRegistry {
                     ),
                 )
             })?;
-            if sl.kind != crate::executor::GenSlotKind::Exact && !sl.polymorphic() {
-                return Err(EngineError::new(
-                    SqlState::InvalidParameterValue,
-                    format!(
-                        "host aggregate {name}: a family or \"any\" argument type is not supported"
-                    ),
-                ));
-            }
             generic = generic || !sl.concrete_scalar();
             slots.push(sl);
         }
@@ -1848,8 +1840,15 @@ pub(crate) fn engine_aggregate_fail(
 }
 
 /// Whether an aggregate's argument or result slot meets a kernel slot: a concrete type the kernel's
-/// slot admits, or exactly the pseudo-type its slot names.
+/// slot admits, a family slot whose every member it admits, or exactly the pseudo-type its slot
+/// names.
 fn engine_aggregate_slot_meets(sl: &GenSlot, ks: &crate::kernels_gen::EngineKernelSlot) -> bool {
+    if sl.kind == crate::executor::GenSlotKind::Family {
+        return ks.polymorphic.is_empty()
+            && crate::executor::slot_sig_types(sl)
+                .iter()
+                .all(|t| crate::engine_kernel::admits(ks, t));
+    }
     if sl.polymorphic() || !ks.polymorphic.is_empty() {
         return sl.polymorphic() && sl.name() == ks.polymorphic;
     }

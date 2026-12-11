@@ -78,7 +78,7 @@ fn fold_children(engine: &Engine, e: &mut RExpr) {
         | RExpr::AssignCoerce { inner, .. }
         | RExpr::HostTypmod { inner, .. } => fold_constants(engine, inner),
         RExpr::Neg { operand, .. } => fold_constants(engine, operand),
-        RExpr::Not(x) => fold_constants(engine, x),
+        RExpr::Not(x, _) => fold_constants(engine, x),
         RExpr::Casing { arg, .. } => fold_constants(engine, arg),
         RExpr::AtTimeZone { zone, value, .. } => {
             fold_constants(engine, zone);
@@ -103,7 +103,7 @@ fn fold_children(engine: &Engine, e: &mut RExpr) {
             fold_constants(engine, lhs);
             fold_constants(engine, rhs);
         }
-        RExpr::And(l, r) | RExpr::Or(l, r) => {
+        RExpr::And(l, r, _) | RExpr::Or(l, r, _) => {
             fold_constants(engine, l);
             fold_constants(engine, r);
         }
@@ -247,10 +247,10 @@ fn fold_in_list(engine: &Engine, e: &mut RExpr) {
     for r in rest {
         if acc.len() == 1 {
             let l = acc.pop().expect("one operand");
-            let mut node = RExpr::Or(Box::new(l), Box::new(r));
+            let mut node = RExpr::Or(Box::new(l), Box::new(r), None);
             fold_node(engine, &mut node);
             match node {
-                RExpr::Or(l, r) => {
+                RExpr::Or(l, r, _) => {
                     acc.push(*l);
                     acc.push(*r);
                 }
@@ -273,8 +273,8 @@ fn fold_in_list(engine: &Engine, e: &mut RExpr) {
 /// is the identity leaves the left. Each is exact under three-valued logic.
 fn fold_connective(e: &mut RExpr) {
     let (decides, l, r) = match e {
-        RExpr::And(l, r) => (false, l, r), // FALSE decides AND
-        RExpr::Or(l, r) => (true, l, r),   // TRUE decides OR
+        RExpr::And(l, r, _) => (false, l, r), // FALSE decides AND
+        RExpr::Or(l, r, _) => (true, l, r),   // TRUE decides OR
         _ => return,
     };
     if let RExpr::ConstBool(b) = **l {
@@ -370,7 +370,7 @@ fn fold_admitted(engine: &Engine, e: &RExpr) -> bool {
         e,
         RExpr::Cast { .. }
             | RExpr::Neg { .. }
-            | RExpr::Not(_)
+            | RExpr::Not(_, _)
             | RExpr::Arith { .. }
             | RExpr::Compare { .. }
             | RExpr::And(..)
@@ -452,11 +452,11 @@ fn fold_operands_constant(e: &RExpr) -> bool {
                     && (target.is_date() || target.is_timestamp() || target.is_interval()))
         }
         RExpr::Neg { operand, .. } | RExpr::IsNull { operand, .. } => fold_constant(operand),
-        RExpr::Not(x) => fold_constant(x),
+        RExpr::Not(x, _) => fold_constant(x),
         RExpr::Arith { lhs, rhs, .. }
         | RExpr::Compare { lhs, rhs, .. }
         | RExpr::Distinct { lhs, rhs, .. } => fold_constant(lhs) && fold_constant(rhs),
-        RExpr::And(l, r) | RExpr::Or(l, r) => fold_constant(l) && fold_constant(r),
+        RExpr::And(l, r, _) | RExpr::Or(l, r, _) => fold_constant(l) && fold_constant(r),
         RExpr::Case { arms, els, .. } => {
             arms.iter()
                 .all(|(c, res)| fold_constant(c) && fold_constant(res))

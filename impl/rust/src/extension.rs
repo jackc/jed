@@ -1842,6 +1842,7 @@ impl ExtensionRegistry {
         // polymorphic or container slots or a result rule.
         let fixed_kernel = match f.kernel {
             Kernel::Lane(_) => Some(crate::executor::FixedKernel::Lane),
+            Kernel::Engine(_) if self.seeding => Some(crate::executor::FixedKernel::EngineSeeding),
             Kernel::Engine(_) => Some(crate::executor::FixedKernel::Engine),
             _ => None,
         };
@@ -2476,24 +2477,18 @@ impl ExtensionRegistry {
         if o.prefix {
             return self.register_prefix_operator(o);
         }
-        if !crate::host_type::overloadable_symbol(symbol) {
+        // jed's own comparison and pattern operators register while seeding, closed (D8).
+        let closed = !crate::host_type::overloadable_symbol(symbol);
+        if closed && !self.seeding {
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
                 format!("operator {symbol} cannot be overloaded"),
             ));
         }
-        let l = self.hosts.sig_type(&o.left)?;
-        let r = self.hosts.sig_type(&o.right)?;
+        let l = self.operand_sig(&o.left)?;
+        let r = self.operand_sig(&o.right)?;
         let sig = [l.clone(), r.clone()];
-        let Some(func) = self
-            .functions_named(&o.function)
-            .iter()
-            .copied()
-            .find(|&id| {
-                let f = &self.functions[id];
-                f.scalar() && f.generic.is_none() && f.signature_matches(&sig)
-            })
-        else {
+        let Some(func) = self.operator_function(&o.function, &[&o.left, &o.right], &sig) else {
             return Err(EngineError::new(
                 SqlState::UndefinedFunction,
                 format!(
@@ -2504,8 +2499,9 @@ impl ExtensionRegistry {
                 ),
             ));
         };
-        if self.hosts.operator_index(symbol, &l, &r).is_some()
-            || crate::executor::builtin_operator_accepts(symbol, &l, &r)
+        if !self.seeding
+            && (self.hosts.operator_index(symbol, &l, &r).is_some()
+                || crate::executor::builtin_operator_accepts(symbol, &l, &r))
         {
             return Err(EngineError::new(
                 SqlState::DuplicateFunction,
@@ -2582,7 +2578,8 @@ impl ExtensionRegistry {
         if let Some(i) = neg {
             self.hosts.operators[i].negator = Some(symbol.to_string());
         }
-        let component = self.hosts.note_component();
+        let component = self.operator_component();
+        let slots = self.operator_slots(&o.left, &o.right);
         self.hosts
             .push_operator(crate::host_type::HostOperatorEntry {
                 symbol: symbol.to_string(),
@@ -2595,8 +2592,101 @@ impl ExtensionRegistry {
                 prefix: false,
                 def: None,
                 component,
+                reserved: self.seeding,
+                closed,
+                slots,
             });
         Ok(())
+    }
+
+    /// An operator registration's operand type named `name`: a registered type, or — only while
+    /// jed's own registrations seed — a polymorphic pseudo-type, as the placeholder (its function's
+    /// slot carries it).
+    fn operand_sig(&self, name: &str) -> Result<SigType> {
+        if self.seeding && crate::executor::is_polymorphic_type_name(name) {
+            return Ok(crate::executor::no_sig());
+        }
+        self.hosts.sig_type(name)
+    }
+
+    /// The id of the scalar function an operator registration names: `name` taking exactly `sig`
+    /// (a concrete signature), or — while seeding — the function of `name` whose declared argument
+    /// types are spelled `names` (a polymorphic one).
+    fn operator_function(&self, name: &str, names: &[&str], sig: &[SigType]) -> Option<usize> {
+        let ids = self.functions_named(name);
+        if let Some(&id) = ids.iter().find(|&&id| {
+            let f = &self.functions[id];
+            f.scalar() && f.generic.is_none() && f.signature_matches(sig)
+        }) {
+            return Some(id);
+        }
+        if !self.seeding {
+            return None;
+        }
+        self.named_function(name, names)
+    }
+
+    /// The id of the registry's scalar function `name` whose declared argument types are spelled
+    /// `names`.
+    fn named_function(&self, name: &str, names: &[&str]) -> Option<usize> {
+        self.functions_named(name).iter().copied().find(|&id| {
+            let f = &self.functions[id];
+            f.scalar()
+                && f.arg_types.len() == names.len()
+                && crate::executor::signature_slot_names(f)
+                    .iter()
+                    .zip(names)
+                    .all(|(a, b)| a == b)
+        })
+    }
+
+    /// The component an operator being registered belongs to: the current one placed, or none for
+    /// one of jed's own (the reserved tier, `HostOperatorEntry::tier`).
+    fn operator_component(&mut self) -> usize {
+        if self.seeding {
+            return 0;
+        }
+        self.hosts.note_component()
+    }
+
+    /// A reserved polymorphic operator's operand pseudo-types (`""` for a concrete operand).
+    fn operator_slots(&self, left: &str, right: &str) -> [&'static str; 2] {
+        let slot = |n: &str| {
+            if !self.seeding {
+                return "";
+            }
+            crate::executor::polymorphic_slot_kind(n)
+                .map_or("", crate::executor::polymorphic_slot_name)
+        };
+        [slot(left), slot(right)]
+    }
+
+    /// Register one of jed's operators while the reserved tier seeds (`RESERVED_OPERATOR_ROWS`):
+    /// its function (the kernel's name at the row's types, once per distinct signature) and then the
+    /// operator, through the public registrations a host makes.
+    pub(crate) fn register_reserved_operator(
+        &mut self,
+        row: &crate::kernels_gen::ReservedOperatorRow,
+    ) -> Result<()> {
+        let args: Vec<&str> = if row.left.is_empty() {
+            vec![row.right]
+        } else {
+            vec![row.left, row.right]
+        };
+        if self.named_function(row.kernel, &args).is_none() {
+            self.register_function(HostFunction::engine_kernel(
+                row.kernel,
+                args.clone(),
+                row.result,
+                row.kernel,
+            ))?;
+        }
+        let op = if row.left.is_empty() {
+            crate::host_type::HostOperator::prefix(row.symbol, row.kernel, row.right)
+        } else {
+            crate::host_type::HostOperator::new(row.symbol, row.kernel, row.left, row.right)
+        };
+        self.register_operator(op)
     }
 
     /// [`register_operator`](Self::register_operator) for a prefix operator: PostgreSQL's CREATE
@@ -2613,17 +2703,9 @@ impl ExtensionRegistry {
                 ),
             ));
         }
-        let r = self.hosts.sig_type(&o.right)?;
+        let r = self.operand_sig(&o.right)?;
         let sig = [r.clone()];
-        let Some(func) = self
-            .functions_named(&o.function)
-            .iter()
-            .copied()
-            .find(|&id| {
-                let f = &self.functions[id];
-                f.scalar() && f.generic.is_none() && f.signature_matches(&sig)
-            })
-        else {
+        let Some(func) = self.operator_function(&o.function, &[&o.right], &sig) else {
             return Err(EngineError::new(
                 SqlState::UndefinedFunction,
                 format!(
@@ -2633,11 +2715,12 @@ impl ExtensionRegistry {
                 ),
             ));
         };
-        if self.hosts.prefix_operator_index(symbol, &r).is_some()
-            || crate::host_type::builtin_prefix_accepts(
-                symbol,
-                &crate::executor::sig_resolved(self, &r),
-            )
+        if !self.seeding
+            && (self.hosts.prefix_operator_index(symbol, &r).is_some()
+                || crate::host_type::builtin_prefix_accepts(
+                    symbol,
+                    &crate::executor::sig_resolved(self, &r),
+                ))
         {
             return Err(EngineError::new(
                 SqlState::DuplicateFunction,
@@ -2687,7 +2770,8 @@ impl ExtensionRegistry {
         if let Some(i) = neg {
             self.hosts.operators[i].negator = Some(symbol.to_string());
         }
-        let component = self.hosts.note_component();
+        let component = self.operator_component();
+        let slots = self.operator_slots("", &o.right);
         self.hosts
             .push_operator(crate::host_type::HostOperatorEntry {
                 symbol: symbol.to_string(),
@@ -2700,6 +2784,9 @@ impl ExtensionRegistry {
                 prefix: true,
                 def: None,
                 component,
+                reserved: self.seeding,
+                closed: false,
+                slots,
             });
         Ok(())
     }

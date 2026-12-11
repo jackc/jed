@@ -54,7 +54,7 @@ impl PlanFilter {
         }
         let mut e = self.tree.as_ref()?;
         for _ in 0..self.appended {
-            let RExpr::And(lhs, _) = e else {
+            let RExpr::And(lhs, _, _) = e else {
                 unreachable!("the access predicate's left spine holds the WHERE")
             };
             e = lhs;
@@ -69,7 +69,7 @@ impl PlanFilter {
         }
         let mut e = self.tree.as_mut()?;
         for _ in 0..self.appended {
-            let RExpr::And(lhs, _) = e else {
+            let RExpr::And(lhs, _, _) = e else {
                 unreachable!("the access predicate's left spine holds the WHERE")
             };
             e = lhs;
@@ -85,7 +85,7 @@ impl PlanFilter {
         }
         let mut e = self.tree?;
         for _ in 0..self.appended {
-            let RExpr::And(lhs, _) = e else {
+            let RExpr::And(lhs, _, _) = e else {
                 unreachable!("the access predicate's left spine holds the WHERE")
             };
             e = *lhs;
@@ -672,14 +672,15 @@ fn relation_of_slot(plan: &SelectPlan, slot: usize) -> Option<usize> {
 /// trapping casts and functions, subqueries, outer references — stays in the residual.
 pub(crate) fn pushdown_safe(e: &RExpr) -> bool {
     match e {
-        RExpr::And(l, r) | RExpr::Or(l, r) => pushdown_safe(l) && pushdown_safe(r),
+        RExpr::And(l, r, _) | RExpr::Or(l, r, _) => pushdown_safe(l) && pushdown_safe(r),
         RExpr::InList(operands) => operands.iter().all(pushdown_safe),
-        RExpr::Not(operand) => pushdown_safe(operand),
+        RExpr::Not(operand, _) => pushdown_safe(operand),
         RExpr::Compare {
             op,
             lhs,
             rhs,
             collation,
+            ..
         } => {
             if collation.is_some() && !matches!(op, CmpOp::Eq | CmpOp::Ne) {
                 return false;
@@ -709,7 +710,7 @@ pub(crate) fn pushdown_safe(e: &RExpr) -> bool {
 fn and_conjunct(acc: Option<RExpr>, c: RExpr) -> RExpr {
     match acc {
         None => c,
-        Some(acc) => RExpr::And(Box::new(acc), Box::new(c)),
+        Some(acc) => RExpr::And(Box::new(acc), Box::new(c), None),
     }
 }
 
@@ -733,45 +734,60 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
     Some(match e {
         RExpr::Column(i) => column(*i)?,
         RExpr::Param(i) => RExpr::Param(*i),
-        RExpr::And(l, r) => RExpr::And(boxed(l)?, boxed(r)?),
-        RExpr::Or(l, r) => RExpr::Or(boxed(l)?, boxed(r)?),
+        RExpr::And(l, r, _) => RExpr::And(boxed(l)?, boxed(r)?, None),
+        RExpr::Or(l, r, _) => RExpr::Or(boxed(l)?, boxed(r)?, None),
         RExpr::InList(operands) => RExpr::InList(
             operands
                 .iter()
                 .map(|o| map_pushdown_safe(o, column))
                 .collect::<Option<Vec<_>>>()?,
         ),
-        RExpr::Not(operand) => RExpr::Not(boxed(operand)?),
+        RExpr::Not(operand, _) => RExpr::Not(boxed(operand)?, None),
         RExpr::Compare {
             op,
             lhs,
             rhs,
             collation,
+            kreg,
         } => RExpr::Compare {
             op: *op,
             lhs: boxed(lhs)?,
             rhs: boxed(rhs)?,
             collation: collation.clone(),
+            kreg: kreg.clone(),
         },
-        RExpr::Distinct { lhs, rhs, negated } => RExpr::Distinct {
+        RExpr::Distinct {
+            lhs,
+            rhs,
+            negated,
+            kreg,
+        } => RExpr::Distinct {
             lhs: boxed(lhs)?,
             rhs: boxed(rhs)?,
             negated: *negated,
+            kreg: kreg.clone(),
         },
-        RExpr::IsNull { operand, negated } => RExpr::IsNull {
+        RExpr::IsNull {
+            operand,
+            negated,
+            kreg,
+        } => RExpr::IsNull {
             operand: boxed(operand)?,
             negated: *negated,
+            kreg: kreg.clone(),
         },
         RExpr::Like {
             lhs,
             rhs,
             negated,
             insensitive,
+            kreg,
         } => RExpr::Like {
             lhs: boxed(lhs)?,
             rhs: boxed(rhs)?,
             negated: *negated,
             insensitive: *insensitive,
+            kreg: kreg.clone(),
         },
         RExpr::Regex {
             lhs,

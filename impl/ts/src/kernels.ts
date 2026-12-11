@@ -30,7 +30,7 @@ import {
   bpcharCastToLen,
   typeError,
 } from "./store.ts";
-import type { BinaryOp, Expr, SrcLoc, TypeMod } from "./ast.ts";
+import type { Expr, SrcLoc, TypeMod } from "./ast.ts";
 import type { AggCtx, RExpr, ResolvedType } from "./executor.ts";
 import { EngineError, atPosition, engineError, positionedAt } from "./errors.ts";
 import { assignableTo, commonArrayType, commonType, exprLocation } from "./eval_ops.ts";
@@ -1628,56 +1628,6 @@ export function promote(a: ResolvedType, b: ResolvedType): ScalarType {
   return "i64";
 }
 
-// requireNumericOperand requires that an arithmetic operand is numeric (integer or decimal,
-// or NULL); a boolean or text operand is a 42804 type error.
-export function requireNumericOperand(t: ResolvedType): void {
-  if (
-    t.kind === "bool" ||
-    t.kind === "text" ||
-    t.kind === "bpchar" ||
-    t.kind === "timestamp" ||
-    t.kind === "timestamptz" ||
-    t.kind === "interval" ||
-    t.kind === "date" ||
-    t.kind === "time" ||
-    t.kind === "json" ||
-    t.kind === "jsonb" ||
-    t.kind === "jsonpath" ||
-    // A range/composite/array operand is non-numeric (range arithmetic + * - lands in RF4).
-    t.kind === "range" ||
-    t.kind === "composite" ||
-    t.kind === "array" ||
-    t.kind === "host" ||
-    // A float operand is handled before this (the both-float case, and an int/decimal ⊕ float pair
-    // whose int/decimal side the resolver casts to f64, float.md §6); reject it here too so any
-    // other caller treats it as a non-(int/decimal) operand.
-    t.kind === "float"
-  ) {
-    throw typeError("arithmetic operators require numeric operands");
-  }
-}
-
-// temporalArithResult gives the result type of a temporal +/- (spec/design/interval.md §5), or
-// undefined when neither operand is temporal (then arithmetic falls through to the numeric path).
-// A temporal operand in an unsupported combination throws 42804. A NULL operand adopts the other
-// side's temporal type (so `timestamp ± NULL` types as timestamp and evaluates to NULL).
-export type RtKind = ResolvedType["kind"];
-
-// intervalScaleResult gives the result type of an interval ×÷ number (spec/design/interval.md §5):
-// PostgreSQL's single interval * float8, float8 * interval and interval / float8, which an integer
-// or decimal factor reaches by its implicit cast to f64 (and an f32 by widening). undefined when no
-// interval is involved (or the op is not * / /). number / interval and interval × interval return
-// undefined and fall to the ±-only temporal rule (which reports the 42804).
-export function intervalScaleResult(op: BinaryOp, lt: RtKind, rt: RtKind): ScalarType | undefined {
-  const lIv = lt === "interval";
-  const rIv = rt === "interval";
-  if (!lIv && !rIv) return undefined;
-  const numeric = (k: RtKind) => k === "int" || k === "decimal" || k === "float" || k === "null";
-  if (op === "mul" && ((lIv && numeric(rt)) || (rIv && numeric(lt)))) return "interval";
-  if (op === "div" && lIv && numeric(rt)) return "interval";
-  return undefined;
-}
-
 // zonelessIntervalShift reports whether a timestamptz ± interval pair (either order) never consults
 // the session zone: its interval operand is a constant with zero months and days (a pure microsecond
 // shift on the instant), so the expression depends on its arguments only (index-dependencies.md). A
@@ -1688,79 +1638,6 @@ export function zonelessIntervalShift(rl: RExpr, rr: RExpr): boolean {
     if (e.kind === "constInterval" && e.value.months === 0 && e.value.days === 0) return true;
   }
   return false;
-}
-
-export function temporalArithResult(op: BinaryOp, lt: RtKind, rt: RtKind): ScalarType | undefined {
-  const temporal = (k: RtKind) => k === "interval" || k === "timestamp" || k === "timestamptz";
-  if (!temporal(lt) && !temporal(rt)) return undefined;
-  const l = lt === "null" ? rt : lt;
-  const r = rt === "null" ? lt : rt;
-  if ((op === "add" || op === "sub") && l === "interval" && r === "interval") return "interval";
-  if (
-    op === "add" &&
-    ((l === "timestamp" && r === "interval") || (l === "interval" && r === "timestamp"))
-  )
-    return "timestamp";
-  if (op === "sub" && l === "timestamp" && r === "interval") return "timestamp";
-  if (
-    op === "add" &&
-    ((l === "timestamptz" && r === "interval") || (l === "interval" && r === "timestamptz"))
-  )
-    return "timestamptz";
-  if (op === "sub" && l === "timestamptz" && r === "interval") return "timestamptz";
-  if (
-    op === "sub" &&
-    ((l === "timestamp" && r === "timestamp") || (l === "timestamptz" && r === "timestamptz"))
-  )
-    return "interval";
-  throw typeError("unsupported operand types for temporal arithmetic");
-}
-
-// dateArithResult settles the result type of a date arithmetic operator (spec/design/date.md §6):
-// date ± integer → date, integer + date → date (Add commutes; an integer of any width — the family
-// covers i16/i32/i64), date − date → i32 (the count of days between, PG's int4), and date ±
-// interval → timestamp (the date widens to midnight, then the timestamp ± interval calendar shift —
-// PG: date + interval is a timestamp, not a date). interval + date commutes (Add only); there is no
-// integer − date nor interval − date. Any other combination involving a date is a 42804 (PG reports
-// 42883; jed uses its datatype-mismatch code, like the interval rule). A bare untyped NULL partner
-// is NOT adopted — date ± NULL is a 42804 (PG rejects the ambiguous form too).
-export function dateArithResult(op: BinaryOp, lt: RtKind, rt: RtKind): ScalarType {
-  if (
-    (op === "add" && lt === "date" && rt === "int") ||
-    (op === "add" && lt === "int" && rt === "date") ||
-    (op === "sub" && lt === "date" && rt === "int")
-  )
-    return "date";
-  if (op === "sub" && lt === "date" && rt === "date") return "i32";
-  if (
-    (op === "add" && lt === "date" && rt === "interval") ||
-    (op === "add" && lt === "interval" && rt === "date") ||
-    (op === "sub" && lt === "date" && rt === "interval")
-  )
-    return "timestamp";
-  throw typeError("unsupported operand types for date arithmetic");
-}
-
-// timeArithResult settles the result type of a time arithmetic operator (spec/design/time.md §6):
-// time − time → interval; time ± interval / interval + time → time; date + time / time + date →
-// timestamp. A bare NULL partner takes the type PostgreSQL's unknown-literal resolution picks:
-// `time + NULL` / `NULL + time` is time ± interval (→ time), `time − NULL` / `NULL − time` is
-// time − time (→ interval). Any other combination is a 42804.
-export function timeArithResult(op: BinaryOp, lt: RtKind, rt: RtKind): ScalarType {
-  if (
-    op === "sub" &&
-    ((lt === "time" && (rt === "time" || rt === "null")) || (lt === "null" && rt === "time"))
-  )
-    return "interval";
-  if (
-    (op === "add" && lt === "time" && (rt === "interval" || rt === "null")) ||
-    (op === "add" && (lt === "interval" || lt === "null") && rt === "time") ||
-    (op === "sub" && lt === "time" && rt === "interval")
-  )
-    return "time";
-  if (op === "add" && ((lt === "date" && rt === "time") || (lt === "time" && rt === "date")))
-    return "timestamp";
-  throw typeError("unsupported operand types for time arithmetic");
 }
 
 export function requireBool(t: ResolvedType, msg: string): void {

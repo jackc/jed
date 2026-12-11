@@ -219,7 +219,7 @@ pub(crate) fn rebase_placeholder_cols(e: &mut RExpr, from: usize, target: usize)
             rebase_placeholder_cols(inner, from, target)
         }
         RExpr::Neg { operand, .. } => rebase_placeholder_cols(operand, from, target),
-        RExpr::Not(x) => rebase_placeholder_cols(x, from, target),
+        RExpr::Not(x, _) => rebase_placeholder_cols(x, from, target),
         RExpr::Casing { arg, .. } => rebase_placeholder_cols(arg, from, target),
         RExpr::AtTimeZone { zone, value, .. } => {
             rebase_placeholder_cols(zone, from, target);
@@ -244,7 +244,7 @@ pub(crate) fn rebase_placeholder_cols(e: &mut RExpr, from: usize, target: usize)
             rebase_placeholder_cols(lhs, from, target);
             rebase_placeholder_cols(rhs, from, target);
         }
-        RExpr::And(l, r) | RExpr::Or(l, r) => {
+        RExpr::And(l, r, _) | RExpr::Or(l, r, _) => {
             rebase_placeholder_cols(l, from, target);
             rebase_placeholder_cols(r, from, target);
         }
@@ -1072,6 +1072,7 @@ fn array_func_node(
             func: array_func_id(name),
             args: rargs,
             immutable: desc.volatility == "immutable",
+            kreg: None,
         },
         result,
     ))
@@ -1207,6 +1208,7 @@ pub(crate) fn resolve_range_func(
             RExpr::RangeSetOp {
                 op: RangeSetOp::Merge,
                 args: rargs,
+                kreg: None,
             },
             result,
         ));
@@ -4389,8 +4391,8 @@ pub(crate) fn moving_safe(e: &RExpr) -> bool {
             !*volatile && args.iter().all(moving_safe)
         }
         RExpr::Row(xs) | RExpr::InList(xs) => xs.iter().all(moving_safe),
-        RExpr::Not(x) => moving_safe(x),
-        RExpr::And(l, r) | RExpr::Or(l, r) => moving_safe(l) && moving_safe(r),
+        RExpr::Not(x, _) => moving_safe(x),
+        RExpr::And(l, r, _) | RExpr::Or(l, r, _) => moving_safe(l) && moving_safe(r),
         RExpr::Cast { inner, .. }
         | RExpr::ArrayCast { inner, .. }
         | RExpr::CompositeCast { inner, .. }

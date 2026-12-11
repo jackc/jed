@@ -27,13 +27,10 @@ import {
   type WindowDesc,
 } from "./operators.ts";
 import { HOOK_NONE, type ResolverHookId, registerResolverHooks } from "./resolver_hooks.ts";
-import type {
-  AggregateKernel,
-  OperatorKernelIndex,
-  RowKernel,
-  WindowKernel,
-} from "./engine_kernel.ts";
+import type { AggregateKernel, RowKernel, WindowKernel } from "./engine_kernel.ts";
 import type { HostFuncEntry } from "./extension.ts";
+import type { HostOperatorEntry } from "./host_type.ts";
+import type { OperatorMemo } from "./reserved_operators.ts";
 import type { HostCallForm } from "./host_call_form.ts";
 
 // ReservedName is what the reserved tier registers under one name. scalar: a kind = "function" row;
@@ -92,10 +89,6 @@ export class ReservedTier {
   // engine_kernel.ts rowKernelAt on the first lookup (a row a resolver hook types has none). It is
   // filled once, from the tier's rows alone, so it is the same whenever it is built.
   rowKernels: Map<OperatorDesc, RowKernel[]> | null = null;
-  // opKernels indexes the operator rows' kernels at the concrete argument types each row runs at
-  // (engine_kernel.ts indexOperatorKernels, built with rowKernels; builtin-registration.md §7 step 6c
-  // item 1 (b)).
-  opKernels: OperatorKernelIndex | null = null;
   // windowKernels holds the window kernels implementing each window row's call forms (kernels.toml
   // window = true; builtin-registration.md §7 step 6c item 1 (c)), attached with rowKernels.
   windowKernels: Map<WindowDesc, WindowKernel[]> | null = null;
@@ -115,6 +108,20 @@ export class ReservedTier {
   fnEntries: HostFuncEntry[] | null = null;
   fnEntriesNamed: Map<string, number[]> | null = null;
   fnForms: Map<string, HostCallForm[][]> | null = null;
+  // ops are the reserved component's operators — every catalog operator row with a symbol at each
+  // type tuple, registered through registerHostOperator (reserved_operators.ts
+  // registerReservedOperators, builtin-registration.md §7 step 6c item 3) — and opFns the functions
+  // they name, which no call by name reaches (an operator's function is named by its kernel), with
+  // opKernels each function's kernel binding. opsBySymbol indexes ops. Built once per process, on
+  // first use (operatorRegistrations).
+  ops: HostOperatorEntry[] | null = null;
+  opFns: HostFuncEntry[] | null = null;
+  opKernels: RowKernel[] | null = null;
+  opsBySymbol: Map<string, number[]> | null = null;
+  // opMemo memoizes the operator matcher's answers over two built-in scalar operand types, by symbol,
+  // then left and right operand type (reserved_operators.ts matchBinaryOperator): filled lazily,
+  // never iterated.
+  readonly opMemo = new Map<string, Map<string, Map<string, OperatorMemo>>>();
 
   // functions indexes the kind = "function" rows by name, bySymbol every row with a symbol by it,
   // byName every row by name, byKind every row by kind; each list in registration order.

@@ -15,7 +15,6 @@ import {
   engineKernelNamed,
   handAggregateKernel,
   handAggregateKernels,
-  operatorKernel,
   rowKernelAt,
   WINDOW_KERNEL_PLANS,
   windowKernelAt,
@@ -39,6 +38,11 @@ import {
   type HostFunctionSpec,
 } from "../src/lib.ts";
 import type { Session } from "../src/shared.ts";
+import {
+  AMBIGUOUS_OPERATOR,
+  matchBinaryOperator,
+  prefixOperatorFor,
+} from "../src/reserved_operators.ts";
 import { builtinTier } from "../src/reserved_tier.ts";
 import { resolvedTypeOf, rtName } from "../src/scope.ts";
 import type { ScalarType } from "../src/types.ts";
@@ -284,7 +288,7 @@ test("an unoffered kernel is 0A000 wherever a registration names it", () => {
       b.registerCast({
         source: "money",
         target: "i64",
-        engineKernel: "integer_eq",
+        engineKernel: "text_regex_match",
         context: "explicit",
       }),
     ).code(),
@@ -420,6 +424,11 @@ test("a call binds to the built-in's own node, with the registration on its kreg
     ["int64_abs", ["money"], "money", "scalarFunc"],
     ["text_upper", ["text"], "text", "casing"],
     ["text_concat", ["text", "text"], "text", "scalarFunc"],
+    // Operator row kernels, offered once their rows resolve through the public path
+    // (builtin-registration.md §7 step 6c item 3).
+    ["float_add", ["f64", "f64"], "f64", "arith"],
+    ["interval_add", ["interval", "interval"], "interval", "arith"],
+    ["text_like", ["text", "text"], "boolean", "like"],
   ];
   for (const [kernel, args, result, kind] of cases) {
     const b = kernelTypesBuilder();
@@ -622,29 +631,33 @@ test("every operator row names its kernels, and the operator lookup picks the ro
   }
   const nul: ResolvedType = { kind: "null" };
   const rt = resolvedTypeOf;
-  const cases: [string, number, ResolvedType, ResolvedType | null, ScalarType | null, string][] = [
-    ["add", 2, rt("i32"), rt("i32"), null, "int32_add"],
-    ["add", 2, rt("f32"), rt("f32"), null, "float_add"],
-    ["neg", 1, rt("i64"), null, null, "int64_neg"],
-    ["eq", 2, rt("i16"), nul, null, "integer_eq"],
-    ["eq", 2, rt("uuid"), rt("uuid"), null, "uuid_eq"],
-    ["sub", 2, rt("time"), nul, "interval", "time_sub"],
-    ["add", 2, nul, rt("time"), "time", "interval_add_time"],
-    ["add", 2, rt("interval"), nul, "interval", "interval_add"],
-    ["mul", 2, rt("interval"), nul, "interval", "interval_mul"],
-    ["sub", 2, rt("timestamp"), nul, "interval", "timestamp_sub"],
-    ["eq", 2, nul, nul, null, ""],
-    ["eq", 2, rt("date"), rt("date"), null, ""],
-    ["add", 2, rt("i16"), rt("i64"), null, "int64_add"], // a per-pair row (int28pl) runs at its pair
+  // The operator matcher's choice (builtin-registration.md §7 step 6c item 3), by its kernel: "" for
+  // no operator, "ambiguous" for several equally good (PostgreSQL's oper_select_candidate).
+  const cases: [string, ResolvedType, ResolvedType, string][] = [
+    ["+", rt("i32"), rt("i32"), "int32_add"],
+    ["+", rt("f32"), rt("f32"), "float_add"],
+    ["=", rt("i16"), nul, "integer_eq"],
+    ["=", rt("uuid"), rt("uuid"), "uuid_eq"],
+    ["-", rt("time"), nul, "time_sub"],
+    ["+", nul, rt("time"), "ambiguous"],
+    ["+", rt("interval"), nul, "interval_add"],
+    ["*", rt("interval"), nul, "interval_mul"],
+    ["*", rt("interval"), rt("i32"), "interval_mul"], // the i32 factor's implicit cast to f64
+    ["-", rt("timestamp"), nul, "timestamp_sub"],
+    ["-", rt("date"), nul, "date_sub"],
+    ["+", rt("date"), nul, "ambiguous"],
+    ["=", nul, nul, "ambiguous"],
+    ["+", rt("boolean"), rt("i32"), ""],
+    ["+", rt("i16"), rt("i64"), "int64_add"], // a per-pair operator (int28pl) runs at its pair
   ];
-  for (const [name, arity, a, b, result, want] of cases) {
-    const got = operatorKernel(tier, name, arity, a, b, result)?.kernel.name ?? "";
-    assert.equal(
-      got,
-      want,
-      `operatorKernel(${name}, ${rtName(a)}, ${b === null ? "-" : rtName(b)}): ${got}, want ${want}`,
-    );
+  for (const [sym, a, b, want] of cases) {
+    const ch = matchBinaryOperator(tier, sym, a, b);
+    const got =
+      ch === null ? "" : ch === AMBIGUOUS_OPERATOR ? "ambiguous" : (ch.fn.ekernel?.name ?? "?");
+    assert.equal(got, want, `${rtName(a)} ${sym} ${rtName(b)}: ${got}, want ${want}`);
   }
+  const neg = prefixOperatorFor(tier, "-", rt("i64"));
+  assert.equal(neg?.fn.ekernel?.name, "int64_neg", "- i64");
 });
 
 // Every catalog window row binds a kernel at each of its call forms (builtin-registration.md §7 step

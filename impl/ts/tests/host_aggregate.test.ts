@@ -110,11 +110,6 @@ test("host aggregate registration errors", () => {
       "22023",
     ],
     [
-      "family argument",
-      { ...base, name: "a", args: ["family:integer"], initial: intValue(0n) },
-      "22023",
-    ],
-    [
       "polymorphic result, no polymorphic argument",
       { ...base, name: "a", result: "anyelement", final },
       "42P13",

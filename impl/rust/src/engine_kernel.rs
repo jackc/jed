@@ -225,6 +225,21 @@ pub(crate) fn resolve_engine_kernel(
     }
     let (args, results) = contract_types(f);
     for (i, types) in args.iter().enumerate() {
+        if let Some(sl) = f.generic.as_ref().map(|g| &g.slots[i])
+            && sl.polymorphic()
+        {
+            // A polymorphic slot (jed's own registrations only, while the reserved tier seeds)
+            // meets the contract slot of the same pseudo-type.
+            let name = crate::executor::polymorphic_slot_name(sl.kind);
+            if k.args[i].polymorphic != name {
+                return Err(fail(format!(
+                    "does not accept {name} as argument {} (it takes {})",
+                    i + 1,
+                    describe(&k.args[i])
+                )));
+            }
+            continue;
+        }
         for t in types {
             if !admits(&k.args[i], t) {
                 return Err(fail(format!(
@@ -234,6 +249,15 @@ pub(crate) fn resolve_engine_kernel(
                     describe(&k.args[i])
                 )));
             }
+        }
+    }
+    if let Some(crate::executor::GenResultRule::Poly(kind)) = f.generic.as_ref().map(|g| &g.rule) {
+        let name = crate::executor::polymorphic_slot_name(*kind);
+        if k.result.polymorphic != name {
+            return Err(fail(format!(
+                "does not return {name} (it returns {})",
+                describe(&k.result)
+            )));
         }
     }
     for t in &results {

@@ -157,3 +157,96 @@ fn host_operand_conversion() {
         }
     }
 }
+
+// D1 items 2–3 for operators (builtin-registration.md §7 step 6c item 3): a host operand that both
+// a host operator (by coercing the other operand) and the reserved operators (through its implicit
+// cast into a built-in type, extensibility.md §4.2.2 step 3) take is ranked by the coercion pass
+// over both, the cheaper winning and a tie going to the reserved tier; an exact host match takes
+// the call before any coercion. Mirrors impl/go/host_operator_rank_test.go.
+#[test]
+fn host_operator_ranked_with_reserved() {
+    let cases: &[(i64, &str, &str)] = &[
+        // dual + 2.5: the host +(dual, f64) costs decimal → f64 (4); the reserved i64 + decimal
+        // costs the cast dual → i64 plus i64 → decimal (3).
+        (1, "SELECT d + 2.5 FROM m", "9.5"), // a tie (1 + 3 = 4): the reserved tier
+        (2, "SELECT d + 2.5 FROM m", "host"), // host: 4 < 2 + 3
+        // dual + i32: the host costs i32 → f64 (4), the reserved the cast alone: the reserved.
+        (2, "SELECT d + CAST(2 AS i32) FROM m", "9"),
+        (1, "SELECT d + 2.5::f64 FROM m", "host"), // an exact host match
+    ];
+    for &(cast_cost, sql, want) in cases {
+        let ty = HostType::new_int(
+            "dual",
+            "test/dual",
+            HostIntClass::Int64,
+            |s: &str| {
+                s.strip_prefix('$')
+                    .unwrap_or(s)
+                    .parse::<i64>()
+                    .map_err(|_| EngineError::new(SqlState::InvalidTextRepresentation, "bad"))
+            },
+            |v: i64| format!("${v}"),
+        );
+        let env = Environment::builder()
+            .register_type(ty)
+            .and_then(|b| {
+                b.register_function(
+                    HostFunction::new(
+                        "dual_i64",
+                        vec!["dual"],
+                        "i64",
+                        Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+                            Ok(Value::Int(a[0].as_host_int().expect("a dual")))
+                        }),
+                    )
+                    .volatility(Volatility::Immutable),
+                )
+            })
+            .and_then(|b| {
+                b.register_cast(
+                    HostCast::new("dual", "i64", "dual_i64", CastContext::Implicit).cost(cast_cost),
+                )
+            })
+            .and_then(|b| {
+                b.register_function(
+                    HostFunction::new(
+                        "dual_plus_f64",
+                        vec!["dual", "f64"],
+                        "text",
+                        Box::new(|_ctx: &mut jed::HostContext<'_>, _: &[Value]| {
+                            Ok(Value::Text("host".to_string()))
+                        }),
+                    )
+                    .volatility(Volatility::Immutable),
+                )
+            })
+            .and_then(|b| {
+                b.register_operator(jed::HostOperator::new("+", "dual_plus_f64", "dual", "f64"))
+            })
+            .unwrap_or_else(|e| panic!("register: {}", e.message))
+            .build();
+        let mut db = Database::create_memory(MemoryOptions {
+            environment: env,
+            ..Default::default()
+        })
+        .unwrap()
+        .session(SessionOptions::default());
+        for s in [
+            "CREATE TABLE m (id i32 PRIMARY KEY, d dual)",
+            "INSERT INTO m VALUES (1, '$7')",
+        ] {
+            db.query_outcome(s, &[])
+                .unwrap_or_else(|e| panic!("{s}: {}", e.message));
+        }
+        let got = match db.query_outcome(sql, &[]) {
+            Ok(Outcome::Query { rows, .. }) => rows
+                .iter()
+                .map(|r| r[0].render())
+                .collect::<Vec<_>>()
+                .join(","),
+            Ok(_) => panic!("{sql}: not a query"),
+            Err(e) => panic!("cast cost {cast_cost}: {sql}: {}", e.message),
+        };
+        assert_eq!(got, want, "cast cost {cast_cost}: {sql}");
+    }
+}

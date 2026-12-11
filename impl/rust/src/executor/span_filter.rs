@@ -197,7 +197,7 @@ impl<'a> SpanPred<'a> {
         env: &EvalEnv,
     ) -> SpanPred<'a> {
         match filter {
-            RExpr::And(l, r) => SpanPred::And(
+            RExpr::And(l, r, _) => SpanPred::And(
                 Box::new(SpanPred::compile(l, col_types, mask, env)),
                 Box::new(SpanPred::compile(r, col_types, mask, env)),
             ),
@@ -445,7 +445,9 @@ fn compile_atom<'a>(
         _ => None,
     };
     match e {
-        RExpr::IsNull { operand, negated } => {
+        RExpr::IsNull {
+            operand, negated, ..
+        } => {
             let col = column(operand)?;
             // A composite's IS NULL is the all-fields rule (composite.md §5) — not nullness.
             if matches!(col_types[col], ColType::Composite { .. }) {
