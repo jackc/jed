@@ -462,6 +462,8 @@ func settleReservedCall(s *scope, fc *funcCallExpr, form *hostCallForm, fns *res
 	var elem *resolvedType
 	poly := hasPolySlot(e)
 	if poly {
+		// The polymorphic binding reads the arguments' nodes (adaptPolyConstants, polyUnknownElem).
+		materializeLiterals(fc, rargs)
 		var err error
 		if elem, err = settleReservedPoly(s, fc, e, rargs, tys, ag, params); err != nil {
 			return kernelCall{}, resolvedType{}, err
@@ -503,6 +505,9 @@ func settleReservedCall(s *scope, fc *funcCallExpr, form *hostCallForm, fns *res
 			tys[i] = resolvedTypeOf(st)
 		}
 	}
+	// A bare string literal no slot read by its own input above is the text constant it is as
+	// written (resolveMatchedArgs held it unresolved).
+	materializeLiterals(fc, rargs)
 	// date_part('epoch', …) is immutable even over a timestamptz (index-dependencies.md).
 	epoch := fc.Name == "date_part" && len(rargs) > 0 && rargs[0].kind == reConstText && strings.EqualFold(rargs[0].cText, "epoch")
 	params.nonimmutable = params.nonimmutable || (e.volatility != VolatilityImmutable && !epoch)
@@ -548,6 +553,7 @@ func matchScalarCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolvedT
 	}
 	forms := reg.callForms(name, len(tys), fc.ArgNames, fc.Variadic)
 	if k, ok := hostExactSigMatch(formSigs(forms), formIndexes(forms), tys); ok {
+		materializeLiterals(fc, rargs)
 		return finishHostCall(s, fc, &forms[k], rargs, nil, false, params)
 	}
 	if len(reserved) > 0 {

@@ -83,20 +83,16 @@ func resolveSetCall(s *scope, fc *funcCallExpr, params *paramTypes) (setCall, bo
 		return setCall{}, false, nil
 	}
 	ag := &aggCtx{}
-	rargs := make([]*rExpr, len(fc.Args))
-	tys := make([]resolvedType, len(fc.Args))
-	for i, a := range fc.Args {
-		r, t, err := resolveArg(s, *a, nil, ag, params)
-		if err != nil {
-			return setCall{}, false, err
-		}
-		rargs[i], tys[i] = r, t
+	rargs, tys, err := resolveMatchedArgs(s, fc, ag, params)
+	if err != nil {
+		return setCall{}, false, err
 	}
 	if k := reservedExactForm(reserved, tys); k >= 0 {
 		c, err := bindReservedSet(s, fc, &reserved[k], fns, rargs, tys, nil, ag, params)
 		return c, err == nil, err
 	}
 	host := func(form *hostCallForm, call *genericCall) (setCall, bool, error) {
+		materializeLiterals(fc, rargs)
 		r, t, err := finishHostCall(s, fc, form, rargs, call, false, params)
 		if err != nil {
 			return setCall{}, false, err

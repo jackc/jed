@@ -3174,20 +3174,93 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 			}
 		}
 	}
-	rargs := make([]*rExpr, 0, len(fc.Args))
-	tys := make([]resolvedType, 0, len(fc.Args))
-	for _, a := range fc.Args {
-		r, t, err := resolveArg(s, *a, nil, ag, params)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		rargs = append(rargs, r)
-		tys = append(tys, t)
+	rargs, tys, err := resolveMatchedArgs(s, fc, ag, params)
+	if err != nil {
+		return nil, resolvedType{}, err
 	}
 	// The reserved registrations of the name (every catalog row an engine kernel implements,
 	// registered through RegisterFunction) and the host functions' forms, through the host signature
 	// matcher (builtin-registration.md §7 step 6c item 3).
 	return matchScalarCall(s, fc, rargs, tys, ag, params)
+}
+
+// resolveMatchedArgs resolves the arguments of a call the host signature matcher resolves, each as
+// resolveArg does, except that a bare string or integer literal that would resolve to its own
+// constant (no GROUP BY expression matching it) is held unresolved: its rargs entry is nil and its
+// type the one resolveArg gives it (text; the integer's own i32 or i64). The matcher builds that
+// constant only once a candidate takes the literal as written (materializeLiterals), so a literal
+// the chosen slot reads at another type — jsonb_set's '{"a":1}' by jsonb's input, jsonb_path_exists's
+// '$.a' by jsonpath's, make_timestamp's integer sec as an f64 — is resolved once, at that type
+// (builtin-registration.md §7 step 6c item 4, as built).
+func resolveMatchedArgs(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) ([]*rExpr, []resolvedType, error) {
+	rargs := make([]*rExpr, len(fc.Args))
+	tys := make([]resolvedType, len(fc.Args))
+	for i, a := range fc.Args {
+		if t, ok := deferredLiteralType(a); ok && !matcherShortcutsOff {
+			if _, _, grouped := matchGroupExpr(ag, *a); !grouped {
+				tys[i] = t
+				continue
+			}
+		}
+		r, t, err := resolveArg(s, *a, nil, ag, params)
+		if err != nil {
+			return nil, nil, err
+		}
+		rargs[i], tys[i] = r, t
+	}
+	return rargs, tys, nil
+}
+
+// matcherShortcutsOff, when set (a test only), makes the host signature matcher resolve every
+// argument up front, as it did before resolveMatchedArgs held bare literals unresolved, so
+// TestMatcherShortcutsAgree can compare the two.
+var matcherShortcutsOff bool
+
+// isBareStringLiteral reports a bare string literal ('…', not a typed literal or a cast).
+func isBareStringLiteral(e *exprNode) bool {
+	return e.Kind == exprLiteral && e.Literal != nil && e.Literal.Kind == literalText
+}
+
+// deferredLiteralType is the type resolution with no context gives the bare literal e, when the
+// matcher may hold it unresolved (resolveMatchedArgs): a string literal's text, an integer literal's
+// own type (types.md §6). ok=false for anything else — a decimal literal included, whose resolution
+// checks its size.
+func deferredLiteralType(e *exprNode) (resolvedType, bool) {
+	if e.Kind != exprLiteral || e.Literal == nil {
+		return resolvedType{}, false
+	}
+	switch e.Literal.Kind {
+	case literalText:
+		return resolvedType{kind: rtText}, true
+	case literalInt:
+		return resolvedType{kind: rtInt, intTy: integerLiteralType(e.Literal.Int)}, true
+	}
+	return resolvedType{}, false
+}
+
+// materializeLiterals builds the constant of each bare literal argument the matcher still holds
+// unresolved (resolveMatchedArgs) — the node resolve gives the literal with no context — before
+// anything reads the arguments' nodes. Arguments already resolved are untouched, so it is a no-op
+// for a call whose arguments were all resolved up front.
+func materializeLiterals(fc *funcCallExpr, rargs []*rExpr) {
+	for i := range rargs {
+		materializeLiteral(fc, rargs, i)
+	}
+}
+
+// materializeLiteral is materializeLiterals at argument i alone.
+func materializeLiteral(fc *funcCallExpr, rargs []*rExpr, i int) {
+	if rargs[i] != nil || i >= len(fc.Args) {
+		return
+	}
+	if l := fc.Args[i].Literal; fc.Args[i].Kind == exprLiteral && l != nil {
+		switch l.Kind {
+		case literalText:
+			rargs[i] = &rExpr{kind: reConstText, cText: l.Str}
+		case literalInt:
+			rargs[i] = &rExpr{kind: reConstInt, cInt: l.Int}
+		}
+	}
 }
 
 // resolveHostLiteralCall is the host half of the bare-string-literal retry (functions.md §9.1): the
@@ -3205,6 +3278,7 @@ func resolveHostLiteralCall(s *scope, fc *funcCallExpr, forms []hostCallForm, ra
 		r, t, err := bindReservedCall(s, fc, &forms[k], rargs, tys, literals, ag, params)
 		return r, t, err == nil, err
 	}
+	materializeLiterals(fc, rargs)
 	r, t, err := finishHostCall(s, fc, &forms[k], rargs, gen, op, params)
 	return r, t, err == nil, err
 }
@@ -3213,14 +3287,10 @@ func resolveHostLiteralCall(s *scope, fc *funcCallExpr, forms []hostCallForm, ra
 // reservedTier.functionForms), or nil for a host candidate; a nil hostReservedOf has none.
 type hostReservedOf func(id int) *hostFuncEntry
 
-// formEntries is hostReservedOf over forms, nil when no form is a reserved function's.
+// formEntries is hostReservedOf over forms: a host function's form reads nil. Its one return keeps
+// the closure on its caller's stack when inlined.
 func formEntries(forms []hostCallForm) hostReservedOf {
-	for k := range forms {
-		if forms[k].entry != nil {
-			return func(k int) *hostFuncEntry { return forms[k].entry }
-		}
-	}
-	return nil
+	return func(k int) *hostFuncEntry { return forms[k].entry }
 }
 
 // reservedOfID is resOf(id), nil when resOf is nil.
@@ -3258,10 +3328,9 @@ type genericCall struct {
 
 // callArgs is the call's arguments as a generic binding reads them.
 func callArgs(fc *funcCallExpr, srcs []argSource, tys []resolvedType) []callArg {
-	literals := bareStringLiterals(fc.Args)
 	out := make([]callArg, len(tys))
 	for i := range tys {
-		out[i] = callArg{src: srcs[i], ty: tys[i], literal: literals != nil && literals[i]}
+		out[i] = callArg{src: srcs[i], ty: tys[i], literal: isBareStringLiteral(fc.Args[i])}
 	}
 	return out
 }
@@ -3302,17 +3371,17 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 		unknown[i] = literals[i] || tys[i].kind == rtNull
 	}
 	var cargs []callArg
-	var ids []int
-	var pairs [][]catPair
-	var exact []int
+	var idBuf, exactBuf [4]int
+	ids, exact := idBuf[:0], exactBuf[:0]
 	var gens []genericBinding
 	var genIDs []int
 	for _, id := range cands {
 		if fn := genericOf(genOf, id); fn != nil {
 			if cargs == nil {
-				srcs := make([]argSource, len(fc.Args))
+				var srcBuf [8]argSource
+				srcs := srcBuf[:0]
 				for i, a := range fc.Args {
-					srcs[i] = argSourceOf(a, tys[i])
+					srcs = append(srcs, argSourceOf(a, tys[i]))
 				}
 				cargs = callArgs(fc, srcs, tys)
 			}
@@ -3322,7 +3391,6 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 			}
 			gens, genIDs = append(gens, b), append(genIDs, id)
 			ids = append(ids, id)
-			pairs = append(pairs, slotPairs(fn.slots))
 			exact = append(exact, b.exact)
 			continue
 		}
@@ -3353,7 +3421,6 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 		}
 		if match {
 			ids = append(ids, id)
-			pairs = append(pairs, sigPairs(argTypes))
 			exact = append(exact, n)
 		}
 	}
@@ -3361,7 +3428,7 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 		return 0, nil, false, nil
 	}
 	if len(gens) > 0 {
-		ids, pairs = mostExact(ids, pairs, exact)
+		ids = mostExact(ids, exact)
 	}
 	// A host operator with every operand unknown-typed weighs the symbol's built-in operators too,
 	// as PostgreSQL's candidate set holds them.
@@ -3369,7 +3436,20 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 	if op && !slices.Contains(unknown, false) {
 		extra = reg.reservedTier().builtinOperatorSlots(name)
 	}
-	k := pickHostUnknownCandidate(pairs, unknown, extra)
+	k := 0
+	if len(ids) > 1 || len(extra) > 0 {
+		// The candidates' slot categories, which only a choice among several reads: a generic
+		// candidate's slots, a concrete one's declared types.
+		pairs := make([][]catPair, len(ids))
+		for j, id := range ids {
+			if fn := genericOf(genOf, id); fn != nil {
+				pairs[j] = slotPairs(fn.slots)
+			} else {
+				pairs[j] = sigPairs(sigOf(id))
+			}
+		}
+		k = pickHostUnknownCandidate(pairs, unknown, extra)
+	}
 	if k < 0 {
 		return 0, nil, false, ambiguousFuncOverload(name)
 	}
@@ -3379,6 +3459,7 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 		return id, nil, true, nil
 	}
 	if g := slices.Index(genIDs, id); g >= 0 {
+		materializeLiterals(fc, rargs)
 		ctys, sigs, result, err := adoptGeneric(s, fc, genOf(id), gens[g], cargs, rargs, tys, ag, params)
 		if err != nil {
 			return 0, nil, false, err
@@ -3435,20 +3516,18 @@ func sigPairs(sigs []hostSigType) []catPair {
 // (PostgreSQL's func_select_candidate first step), a polymorphic slot never counting: among tied host
 // candidates of which one is generic (extensibility.md §4.2.6), a concrete f(i32, i32) is preferred
 // over f(anyelement, anyelement) for an i32 pair.
-func mostExact(ids []int, pairs [][]catPair, exact []int) ([]int, [][]catPair) {
+func mostExact(ids []int, exact []int) []int {
 	best := -1
 	for _, n := range exact {
 		best = max(best, n)
 	}
-	var keptIDs []int
-	var keptPairs [][]catPair
+	var kept []int
 	for k, n := range exact {
 		if n == best {
-			keptIDs = append(keptIDs, ids[k])
-			keptPairs = append(keptPairs, pairs[k])
+			kept = append(kept, ids[k])
 		}
 	}
-	return keptIDs, keptPairs
+	return kept
 }
 
 // argSourceKind is where one argument of a call comes from, for the argument-coercion pass
@@ -3608,7 +3687,9 @@ func hostSlotCast(reg *hostRegistry, h *hostTypeEntry, slot string) *hostCastEnt
 // type, or an unknown-typed argument (functions.md §9.1), matches at 0; a registered implicit cast
 // into it costs the cast's coercion cost (HostCast.WithCost, builtin-registration.md D9).
 func scoreHost(reg *hostRegistry, id int, argTypes []hostSigType, srcs []argSource) (coercedCandidate, bool) {
-	c := coercedCandidate{host: id, targets: make([]scalarType, len(srcs)), hasTarget: make([]bool, len(srcs)), casts: make([]*hostCastEntry, len(srcs))}
+	// The per-position conversions are allocated once a candidate needs one, and for every admitted
+	// candidate: a rejected one allocates nothing.
+	c := coercedCandidate{host: id}
 	for i, slot := range argTypes {
 		if srcs[i].kind == argUnknown {
 			continue
@@ -3629,6 +3710,7 @@ func scoreHost(reg *hostRegistry, id int, argTypes []hostSigType, srcs []argSour
 				return coercedCandidate{}, false
 			}
 			c.score += hc.cost
+			c.positions(len(srcs))
 			c.casts[i] = hc
 			continue
 		}
@@ -3641,6 +3723,7 @@ func scoreHost(reg *hostRegistry, id int, argTypes []hostSigType, srcs []argSour
 				return coercedCandidate{}, false
 			}
 			c.score += hc.cost
+			c.positions(len(srcs))
 			c.casts[i] = hc
 			continue
 		}
@@ -3649,9 +3732,18 @@ func scoreHost(reg *hostRegistry, id int, argTypes []hostSigType, srcs []argSour
 			return coercedCandidate{}, false
 		}
 		c.score += cost
+		c.positions(len(srcs))
 		c.targets[i], c.hasTarget[i] = to, true
 	}
+	c.positions(len(srcs))
 	return c, true
+}
+
+// positions allocates c's per-position conversions over n arguments, once.
+func (c *coercedCandidate) positions(n int) {
+	if c.targets == nil {
+		c.targets, c.hasTarget, c.casts = make([]scalarType, n), make([]bool, n), make([]*hostCastEntry, n)
+	}
 }
 
 // resolveCoercedCallWith is the argument-coercion pass (arg-coercion.md §4), reached when no built-in
@@ -3683,11 +3775,13 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, forms []hostCallForm, op
 // ok=false when no candidate admits the call.
 func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, genOf hostGenericOf, resOf hostReservedOf, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes, tierOf func(int) int) (coercedCandidate, []resolvedType, bool, error) {
 	name := fc.Name
-	srcs := make([]argSource, len(fc.Args))
+	var srcBuf [8]argSource
+	srcs := srcBuf[:0]
 	for i, a := range fc.Args {
-		srcs[i] = argSourceOf(a, tys[i])
+		srcs = append(srcs, argSourceOf(a, tys[i]))
 	}
-	var cands []coercedCandidate
+	var candBuf [4]coercedCandidate
+	cands := candBuf[:0]
 	reg := hostRegistryOf(s)
 	var cargs []callArg
 	for _, id := range hostIDs {
@@ -3763,6 +3857,7 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 	} else if chosen.gen != nil {
 		// A generic function's binding converts its arguments and decides its result
 		// (extensibility.md §4.2.6).
+		materializeLiterals(fc, rargs)
 		ctys, sigs, result, err := adoptGeneric(s, fc, genOf(chosen.host), *chosen.gen, cargs, rargs, tys, ag, params)
 		if err != nil {
 			return coercedCandidate{}, nil, false, err
@@ -3776,6 +3871,7 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 	ctys := append([]resolvedType(nil), tys...)
 	for i := range chosen.targets {
 		if chosen.casts != nil && chosen.casts[i] != nil {
+			materializeLiteral(fc, rargs, i)
 			rargs[i] = hostCastNode(reg, chosen.casts[i], rargs[i])
 			ctys[i] = chosen.casts[i].targetType()
 			noteHostCall(params, reg, chosen.casts[i].fn)
@@ -3800,6 +3896,7 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 		} else if tys[i].kind == rtBpchar && to.IsText() {
 			// bpchar → text strips the trailing spaces (bpchar.md §7), so unlike the numeric
 			// coercions it is a real cast node ahead of the call (charged as a cast).
+			materializeLiteral(fc, rargs, i)
 			r, err := castToText(rargs[i], tys[i], scalarText, nil, params)
 			if err != nil {
 				return coercedCandidate{}, nil, false, err
@@ -3808,11 +3905,15 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 		} else if to.IsFloat() && isIntOrDecimalKind(tys[i].kind) {
 			// An integer or decimal value into a float slot takes its implicit cast (casts.toml,
 			// float.md §6): a cast node ahead of the call, charged as a cast, as PostgreSQL's.
+			materializeLiteral(fc, rargs, i)
 			rargs[i], ctys[i] = castToFloat(rargs[i], tys[i], to), resolvedTypeOf(to)
 		} else {
 			ctys[i] = resolvedTypeOf(to)
 		}
 	}
+	// A bare literal the chosen candidate takes as written is its own constant (resolveMatchedArgs
+	// held it unresolved); one it converts was resolved at its slot's type above.
+	materializeLiterals(fc, rargs)
 	if reserved {
 		// A reserved registration's unknown arguments are adopted as it binds (bindReservedCall).
 		return chosen, ctys, true, nil

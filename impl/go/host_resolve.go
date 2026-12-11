@@ -196,13 +196,17 @@ func hostExactMatch(reg *hostRegistry, ids []int, tys []resolvedType) (int, bool
 // hostExactSigMatch is hostExactMatch over candidates whose argument types sigOf reads (a host
 // function's or a host aggregate's).
 func hostExactSigMatch(sigOf hostSigsOf, ids []int, tys []resolvedType) (int, bool) {
-	sigs := make([]hostSigType, len(tys))
-	for i, t := range tys {
+	if len(ids) == 0 {
+		return 0, false
+	}
+	var buf [8]hostSigType
+	sigs := buf[:0]
+	for _, t := range tys {
 		sig, ok := sigOfResolved(t)
 		if !ok {
 			return 0, false
 		}
-		sigs[i] = sig
+		sigs = append(sigs, sig)
 	}
 	for _, id := range ids {
 		if sameSig(sigOf(id), sigs) {
