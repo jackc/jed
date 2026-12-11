@@ -682,13 +682,17 @@ operator: `amt_col = 5`, with `amt → i64` implicit, is `i64 = i32`, as Postgre
 when an implicit cast `S → B` is registered for a type `B` of the slot's family, at the cast's
 coercion cost (as §6.2's conversion into a host slot), and converts through that cast before the kernel runs
 ([arg-coercion.md §4.2](arg-coercion.md)). When the registered implicit casts from `S` reach more
-than one type of the family, the slot does not admit `S`. A **built-in aggregate's** argument takes
-the same conversion (`string_agg(label_col, ',')`, `string_agg(t, label_col)`) when no overload of
-the aggregate takes the arguments as written, its family that of the catalog rows of the
-aggregate's name and arity at its position; when the name also has host aggregates, they are matched
-first ([extensibility.md §4.2.3](extensibility.md)), so a host aggregate's exact signature keeps
-its precedence. The cast is evaluated on each row the aggregate consumes, a NULL one included, and
-charged as a call there.
+than one type of the family, the slot does not admit `S`. A **built-in aggregate** resolves as a
+function does ([builtin-registration.md](builtin-registration.md) §8 item 20 (a)): its reserved
+registrations and the host aggregates of its name are matched together — an exact match first, then
+the coercion pass over both, where an argument of `S` reaches a registration's type `B` through one
+implicit cast `S → B` at its coercion cost (`string_agg(label_col, ',')`, `string_agg(t, label_col)`,
+`string_agg(bpchar_col, label_col)`), a tie between the tiers going to the reserved one. So a
+per-type aggregate over an `S` whose casts reach two of its types is `42725` (`sum(twin_col)` with
+`twin → i32` and `twin → i64`, as `abs(twin_col)`), and a statistics aggregate's `(f64, f64)` takes
+no `S` whose only cast reaches an integer (`corr(i64_col, amt_col)` is `42883`, as `sin(amt_col)`).
+A host aggregate's exact signature keeps its precedence. The cast is evaluated on each row the
+aggregate consumes, a NULL one included, and charged as a call there.
 
 **A built-in operator's operand.** An operand of a host type `S` of a built-in operator (`||`, the
 arithmetic operators and unary minus, the JSON operators, `LIKE`/`ILIKE`/`SIMILAR TO` with
@@ -705,9 +709,10 @@ argument, a built-in function's slot (above). A bare string literal beside a hos
 as the host type as written, and as `B` once the operand converts, as PostgreSQL reads an unknown
 literal as the operator's chosen type: a literal the host type's input rejects (`22P02`) declines
 the operands as written like a type mismatch. An operand that fails to resolve, or none that
-converts, leaves the step-1 error. This is the last step of
-[extensibility.md §4.2.2](extensibility.md)'s resolution: it applies only when the built-in
-resolution of the operands as written and every host operator of the symbol have declined, so no
+converts, leaves the step-1 error. The converted operands are the reserved tier's candidate in
+[extensibility.md §4.2.2](extensibility.md)'s ranking: the cast's coercion cost added, they compete
+with the host operators of the symbol in the coercion pass, a host operator winning only an exact
+match or a strictly cheaper one. A built-in operator never needs it over built-in operands, so no
 expression that resolves without it changes (`label_col || 'x'` keeps `||`'s text rendering of the
 other operand); with it, `label_col || label_col`, `label_col LIKE 'L%'` and `t ~ label_col` are
 `text` operations. The cast is charged as a call where it is evaluated. A comparison (§3, above)

@@ -1,0 +1,38 @@
+# An aggregate call resolves as a function call (builtin-registration.md §7 step 6c item 3, §8 item
+# 20): an unknown-typed argument (a bare NULL, an untyped $N) of an aggregate registered per type
+# (sum, avg, bit_and, variance, …) matches several of them, 42725, as abs(NULL) does; one with a
+# single registration (bool_and) takes its type; and a parameterless aggregate is called name(*), so
+# count() is 42809. Oracle-checked against postgres:18.
+# requires: harness.params, query.select_no_from, query.aggregates, types.boolean_storable, func.bool_and
+
+statement error 42725
+SELECT sum(NULL)
+
+statement error 42725
+SELECT avg(NULL)
+
+statement error 42725
+SELECT bit_and(NULL)
+
+statement error 42725
+SELECT variance(NULL)
+
+# params: 1
+statement error 42725
+SELECT sum($1)
+
+# bool_and has one registration, which the unknown argument takes.
+# types: boolean
+query B nosort
+SELECT bool_and(NULL)
+----
+NULL
+
+# types: boolean
+query B nosort
+SELECT every(NULL)
+----
+NULL
+
+statement error 42809
+SELECT count()

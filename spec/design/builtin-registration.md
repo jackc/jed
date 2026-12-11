@@ -32,8 +32,9 @@
 > every-row operator cross-check and the switch of every built-in operator to the matcher (§8 item
 > 18 as decided; the operator kernels offered) are built in Go (2026-12-10), Rust and TS not yet;
 > host aggregates take family slots (Go); item 3's aggregate registrations, the aggregate matcher
-> and its every-row cross-check are built in Go (2026-12-10), the switch stopped on §8 item 20
-> (not decided); §8 item 19 (integer and `decimal` → float implicit, as
+> and the aggregate switch (§8 item 20 decided (a), the catalog aggregate path deleted), the
+> operator matcher's memo and host operators ranked with the reserved ones by D1 are built in Go
+> (2026-12-10), Rust and TS not yet; §8 item 19 (integer and `decimal` → float implicit, as
 > PostgreSQL; interval scaling as PostgreSQL's single `interval * float8`) is built (2026-12-10,
 > all cores).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
@@ -1981,10 +1982,18 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         an `f64` constant rather than cast per row, same values, lower cost); stopped — §8 item 20's
         `count-empty` (2), `host-two-step` (722) and `host-ambiguous` (33). On the matcher path the
         whole corpus passes unchanged (memory 972, disk 859) and one unit test moves
-        (`TestHostOperandConversion`'s `sum(twin)`, `42883` → `42725`). **Not built:** the switch,
-        deleting the catalog aggregate path (`lookupAggregateOverload`, `selectAggregateOverload`,
-        `resolveAggArgs`, `convertAggregateArgs`) and `numericSlotsToFloat`, which the matcher's
-        implicit-cast pass replaces.
+        (`TestHostOperandConversion`'s `sum(twin)`, `42883` → `42725`).
+        *The aggregate switch, Go (2026-12-10; §8 item 20 (a)).* Every built-in aggregate, plain
+        and as a window aggregate, resolves through `resolveAggregateCall`; the catalog aggregate
+        path (`lookupAggregateOverload`, `selectAggregateOverload`, `resolveAggArgs`,
+        `convertAggregateArgs`, `convertedAggArgs`, `convertedAggOverload`, `adoptAggUnknowns`,
+        `checkPolymorphicAggOperand`, `starAggregate`/`aggregateHasStar`), `numericSlotsToFloat`,
+        the test toggle and the cross-check are deleted (`TestSpecConstants` checks every
+        aggregate row registers). `aggregates/unknown_argument.test` records `sum(NULL)`,
+        `avg(NULL)`, `bit_and(NULL)`, `sum($1)` (`42725`), `bool_and(NULL)`/`every(NULL)` and
+        `count()` (`42809`), oracle-checked; `variance(NULL)` is ledgered (PostgreSQL's
+        preferred-type step picks `float8`, §8 item 4). `TestHostOperandConversion` covers the host
+        classes: `sum(twin)` `42725`, `corr(amt, 1.5)` `42883`, `string_agg(bpchar, dual)`.
      4. **Class A hooks retire**, name by name, each name's rows registering as signatures with
         steps 3a–3c's features and keeping every error, unknown-argument outcome and implicit-cast
         node its resolver gives: first the family and `promoted` names (`resolve_div`,
@@ -2382,7 +2391,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     cast explicit (time.md §9), so no candidate accepts a `time` there and the call is `42725`,
     ledgered in `oracle_overrides.toml` with the cast divergence as its cause. (Making `time →
     interval` implicit, as PostgreSQL, would also need that last step in the matcher; neither is
-    taken here.)
+    taken here.) Built (Go).
 19. **Integer and `decimal` into float** (found stopping item 15). jed's float was a strict island:
     an integer or `decimal` value reached `f32`/`f64` only by an explicit cast, a numeric literal
     adapting to a float operand being the one exception, where PostgreSQL's `int2`/`int4`/`int8`/
@@ -2479,3 +2488,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     Recommended: (a). The host classes only reach hosts that register implicit casts to built-in
     types, and (a) is what a built-in registered as a host's would do (the goal of this doc);
     the shims of (b) would be a second aggregate-only coercion rule.
+
+    *Decided 2026-12-10 (a), by the lead agent under the maintainer's standing brief; consistent
+    with the abs rule and scalar host conversion.* *Built (Go), 2026-12-10:* the aggregate switch
+    (§7 step 6c item 3) — no corpus record moved; `aggregates/unknown_argument.test` adds
+    `count()` `42809` and the unknown-argument outcomes, and host-types.md §5.2's aggregate
+    paragraph states the function rule.

@@ -669,27 +669,11 @@ func TestRegistryCoversCatalog(t *testing.T) {
 		default:
 			t.Fatalf("aggregate %s has unhandled result code %s", a.Name, a.Result)
 		}
+		// Every row registers as a reserved aggregate (registerReservedAggregates) of its arity.
 		surface := toLowerASCII(a.Surface)
-		if a.Arg == "star" {
-			if !builtinTier().aggregateHasStar(surface) {
-				t.Fatalf("aggregate %s star overload not found", a.Surface)
-			}
-			continue
+		if len(builtinTier().aggregateEntries(surface, len(a.ArgFamilies))) == 0 {
+			t.Fatalf("aggregate %s(%v) has no reserved registration", a.Surface, a.ArgFamilies)
 		}
-		pt := probe(a.ArgFamilies[0])
-		found := builtinTier().lookupAggregateOverload(surface, pt)
-		if len(a.ArgFamilies) > 1 {
-			// A multi-argument aggregate (aggregates.md §23) resolves through the overload selector.
-			tys := make([]resolvedType, len(a.ArgFamilies))
-			for j, fam := range a.ArgFamilies {
-				tys[j] = probe(fam)
-			}
-			found, _ = builtinTier().selectAggregateOverload(surface, tys, nil)
-		}
-		if found == nil {
-			t.Fatalf("aggregate %s expr overload not found for its family", a.Surface)
-		}
-		_, _ = found.kernelAt(pt).bind(pt) // panics if the row has no kernel at its family's probe type
 	}
 }
 

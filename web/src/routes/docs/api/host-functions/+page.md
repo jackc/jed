@@ -273,7 +273,8 @@ By default the step is **strict**, with PostgreSQL's rules:
 
 A host aggregate is called anywhere a built-in aggregate is: a plain or grouped query, grouping
 sets, `HAVING`, `FILTER`, `DISTINCT`, `ORDER BY` inside the call, and `OVER` as a window aggregate.
-It resolves after the built-in aggregates, by the same rules as a host function, so a host `sum`
+It resolves together with the built-in aggregates of its name, by the same rules as a host function
+(an exact match first, then the cheapest conversion, a tie going to the built-in), so a host `sum`
 over a [host type](../host-types/) of your own overloads the built-in `sum` without hiding it. Each
 step charges the declared **cost**. An aggregate whose result depends on the order rows reach the
 step declares that it is **order-dependent**. Give such an aggregate an `ORDER BY` inside the call,

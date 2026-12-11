@@ -888,8 +888,11 @@ names of aggregates and other functions do not overlap. PostgreSQL lets them ove
 argument types; jed restricts the host API, not SQL. A host aggregate may overload a built-in aggregate's name
 (`sum(ord64)`), and the built-in wins an exact signature, as for functions.
 
-**Resolution** is a host function's (§4.2): an exact match, unknown arguments, the coercion pass,
-after the built-in aggregates are tried. A polymorphic aggregate binds its slots per call as a
+**Resolution** is a host function's (§4.2), with the built-in aggregate's reserved registrations as
+the first tier ([builtin-registration.md](builtin-registration.md) §8 item 20 (a), built in Go
+2026-12-10): an exact match (reserved, then host), the coercion pass over both tiers (the cheapest,
+a tie to the reserved tier), then unknown arguments tier by tier. `count()` (no argument, no `*`)
+is `42809` as for a host aggregate. A polymorphic aggregate binds its slots per call as a
 polymorphic host function does (§4.2.6), and its state and result types are read from that binding.
 `name(*)` resolves only an aggregate of no arguments, and `name()` naming one is `42809`
 (PostgreSQL's "name(*) must be used to call a parameterless aggregate function"). A call records

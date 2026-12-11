@@ -778,6 +778,12 @@ file = "expr/unknown_function_args.test"
 sql = "SELECT round(NULL, 2)"
 reason = "jed: round has (decimal, integer), (integer, integer), and (float, integer) rows, so a bare NULL first argument cannot decide among them: 42725 (functions.md §9.1). PostgreSQL has only round(numeric, integer) for two arguments and returns a numeric NULL. The catalogs differ (jed's integer rows stand in for PG's implicit int-to-numeric cast; round(float, integer) is a jed extension), and jed applies no preferred-type or same-as-known-argument heuristic, which here would pick an overload PostgreSQL does not have."
 
+# --- aggregates/unknown_argument.test: no preferred-type step for an aggregate's unknown argument.
+[[override]]
+file = "aggregates/unknown_argument.test"
+sql = "SELECT variance(NULL)"
+reason = "jed: an aggregate resolves as a function (builtin-registration.md §8 item 20), and variance has integer, decimal and float registrations, so a bare NULL argument is 42725 as abs(NULL) is. PostgreSQL's variance rows are all in the numeric category, so its preferred-type step picks float8 and returns a double-precision NULL; sum and avg also take interval (another category) and stay ambiguous there. jed omits the preferred-type step (§8 item 4 open; arg-coercion.md §6): a cast chooses the registration."
+
 # --- expr/unknown_operator_operand.test: time + an unknown operand.
 [[override]]
 file = "expr/unknown_operator_operand.test"

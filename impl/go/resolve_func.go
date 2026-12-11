@@ -3188,32 +3188,6 @@ func binaryOpSymbol(op binaryOp) string {
 	}
 }
 
-// aggregateHasStar reports whether aggregate surface (exact) has a COUNT(*)-style star
-// overload — only COUNT does. The data-driven replacement for the special-cased star arm.
-func (t *reservedTier) aggregateHasStar(surface string) bool { return t.starAggregate(surface) != nil }
-
-// starAggregate is the star row (arg = "star", COUNT(*)) of aggregate surface (exact), or nil.
-func (t *reservedTier) starAggregate(surface string) *aggregateDesc {
-	for _, a := range t.aggregateRows(surface) {
-		if a.Arg == "star" {
-			return a
-		}
-	}
-	return nil
-}
-
-// lookupAggregateOverload returns the matched aggregate overload row for surface (exact)
-// over a single operand of resolved type t: the Arg=="expr" catalog row whose lone ArgFamilies
-// slot matches. nil ⇒ no overload (42883, e.g. SUM(text)). MIN/MAX/COUNT take "any".
-func (rt *reservedTier) lookupAggregateOverload(surface string, t resolvedType) *aggregateDesc {
-	for _, a := range rt.aggregateRows(surface) {
-		if a.Arg == "expr" && len(a.ArgFamilies) == 1 && familyMatches(a.ArgFamilies[0], t) {
-			return a
-		}
-	}
-	return nil
-}
-
 // resolveFuncCall resolves a function call: an aggregate (COUNT/SUM/MIN/MAX/AVG), a scalar
 // function (abs/round/…, spec/design/functions.md §9), the named/defaulted make_interval (§11),
 // or 42883 for any other name. Aggregates and scalar functions share the call syntax (grammar.md
