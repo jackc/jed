@@ -60,7 +60,8 @@ schema_version = 1
 #                 facts are its kernel's (D12 sub-question c).
 # builtin         the built-in signatures (catalog.toml rows) this kernel implements, each
 #                 { name, args } with args the built-in argument types (scalar ids) at which the
-#                 row runs this kernel, or { name, families } naming a whole row by its
+#                 row runs this kernel (an entry may carry its own `cores`, below), or
+#                 { name, families } naming a whole row by its
 #                 arg_families, which runs this kernel at every tuple of its families' types —
 #                 for a row whose operands promote to a common type first (arg_resolution =
 #                 "promote"), each member type with itself, the only tuples it runs at; for a
@@ -7082,8 +7083,8 @@ host = false
 #                     alias (../types/ranges.toml) — the range constructors.
 # retires             what retires the hook: the signature-language capability its names need
 #                     (builtin-registration.md §7 step 6b's inventory).
-# cores               OPTIONAL (default every core; also a [[kernel]]'s and a catalog.toml row's
-#                     field): the cores the entry is in so far, while a step lands Go first and Rust
+# cores               OPTIONAL (default every core; also a [[kernel]]'s, a kernel's `builtin`
+#                     entry's and a catalog.toml row's field): the cores the entry is in so far, while a step lands Go first and Rust
 #                     and TypeScript follow (builtin-registration.md §7 step 6c item 4). A hook that
 #                     has retired in Go lists the cores that still run it; the rows and kernels that
 #                     replace it list ["go"]. Each core's generated files are its view, and verify.rb

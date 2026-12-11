@@ -479,8 +479,10 @@ and VARIADIC functions, aggregates) keep their own argument typing. Each name a 
 types is registered with a provisional **resolver hook** (kernels.toml `[[resolver_hook]]`,
 [builtin-registration.md §7](builtin-registration.md) step 6b), which the registry returns for the name; the hook runs the resolver, so the typing rules
 above are unchanged. Step 6c item 4 retires the hooks whose names the signature language states,
-their rows registering as signatures (in Go so far `div`, `lower`/`upper` and the range functions;
-a polymorphic slot settles its unknown arguments as §9.1 does).
+their rows registering as signatures (in Go so far `div`, `lower`/`upper`, the range functions, the
+enum support functions, the array functions, `array_to_string`/`string_to_array`, `make_date`/
+`make_time`/`make_timestamp` and the `regexp_*` scalar functions; a polymorphic slot settles its
+unknown arguments as §9.1 does, and a registration declaring parameter names takes named notation).
 
 **A parameter an earlier occurrence typed.** A `$N` is unknown-typed only until an occurrence fixes
 its type. Resolution meets a statement's occurrences in a fixed order (below). Once one has typed
