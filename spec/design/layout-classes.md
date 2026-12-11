@@ -1398,7 +1398,10 @@ Taken with the approval of 2026-12-06. Items 2 and 4 are still open.
    the assembly question for Go. Each needs explicit confirmation before any code
    (CLAUDE.md §13, §14).
 5. **Which classes a host may claim first — decided.** `varbytes`, `bytes(n)`, `int*`, `bool`.
-   `float*`, `decimal` and `interval` follow when a host type needs one.
+   `float*`, `decimal` and `interval` follow when a host type needs one. *Revised 2026-12-11 (C1,
+   [builtin-registration.md §7](builtin-registration.md) step 6c item 6, sub-step 6d, not built):*
+   they open now, with `jsonb`, each with its host value form in all three host APIs (Go `float64`,
+   `Decimal`, `Interval`, `JSONNode`) and its codec offered; a format change.
 6. **`bytes(n)` details — decided.** `1 ≤ n ≤ 255`, and `bytes(2|4|8)` takes the
    base-plus-offset regions. No built-in type is affected by either.
 7. **On-disk byte order of lane classes — decided.** Big-endian sign-flipped bodies stay: they

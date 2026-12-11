@@ -466,6 +466,12 @@ type's class: the other one, or a typmod on a preloaded type, is
 the class's own error (`22000` *must be built from bytes* / *from an integer*). Go and TS also
 reject a typmod missing one of its three functions; Rust's signatures make that impossible. All three must be pure (§10).
 
+*Decided, not built* ([builtin-registration.md §7](builtin-registration.md) step 6c item 6, sub-step
+6c, A-2): a type with a typmod may also register a **typmod-aware input**, PostgreSQL's
+`typinput(text, typioparam, typmod)`, which reads text under a declared typmod in place of the input
+followed by `typmod_apply` (Go `WithTypmodInput` / `WithIntTypmodInput`, Rust `with_typmod_input` /
+`with_int_typmod_input`, TS `typmod.input`); one registered on a type with no typmod is `22023`.
+
 **Where it applies**, as PostgreSQL applies a length coercion:
 
 | Context | `explicit` |
@@ -589,6 +595,17 @@ cast to text in jed, `H → text` is explicit only ([types.md §5](types.md)). O
 unless one is registered (§5.2): a cast to `H` from a type with neither is `42804` *cannot cast X
 to H*, and a cast from `H` to one is `0A000` *casting from H is not supported yet*, the built-in
 `bytea` and `uuid` answers (PostgreSQL says `42846`).
+
+*Decided 2026-12-11, not built* ([builtin-registration.md §7](builtin-registration.md) step 6c item
+6): **C3** — every missing cast is `42846` *cannot cast type S to H* / *… H to T*, as PostgreSQL, in
+both directions and for the built-in types alike (sub-step 6a), retiring the `42804` and `0A000`
+answers above. **C2** — the I/O casts' purity rule relaxes for a type that registers a
+**session-reading input** (sub-step 6c): its input reads the time zone, casing table or transaction
+clock through the kernel context, the type declares it `stable`, and text → `H` and a literal of `H`
+that consulted the session are then STABLE exactly as `timestamptz`'s are (no plan-cache folding,
+`42P17` in an index expression or predicate). The output stays pure. PostgreSQL also allows a stable
+`typinput`; jed keeps every declared volatility honest and does not copy PostgreSQL's few IMMUTABLE
+declarations of session-reading code (`jsonpath_in`), each recorded for a decision instead.
 
 ### 5.2 Registered casts
 
