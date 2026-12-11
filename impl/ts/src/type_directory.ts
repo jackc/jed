@@ -12,6 +12,7 @@ import type { HostFunctions } from "./extension.ts";
 import {
   HOST_CLASS_CODE_OK,
   HOST_CLASS_OF_CODE,
+  HOST_FLAG_DEC_PACK,
   HOST_FLAG_GIST,
   hostGistClass,
   HOST_KIND_CLASS,
@@ -26,6 +27,7 @@ import {
   NO_TYPMOD_PARTS,
   placeholderEntry,
   preloadedOfScalar,
+  type PreloadedTypmod,
   scalarlessBuiltins,
   type TypmodParts,
 } from "./host_type.ts";
@@ -53,7 +55,8 @@ type TypeDirIdent = {
   classCode: number;
   // bytes(n)'s n; 0 for every other class.
   width: number;
-  // Bits 0–4 the kind (host-types.md §2.3), bit 6 the type's own GiST opclass.
+  // Bits 0–4 the kind (host-types.md §2.3), bit 6 the type's own GiST opclass, bit 7 decimal_io's
+  // typmod packing (HOST_FLAG_DEC_PACK, format v89).
   flags: number;
 };
 
@@ -107,7 +110,7 @@ function entryDirIdent(e: HostTypeEntry): TypeDirIdent {
     version: e.version,
     classCode: e.classCode,
     width: dirWidth(e.classCode, e.width),
-    flags: e.kind | (e.ownGist() ? HOST_FLAG_GIST : 0),
+    flags: e.kind | (e.ownGist() ? HOST_FLAG_GIST : 0) | (e.decPack ? HOST_FLAG_DEC_PACK : 0),
   };
 }
 
@@ -244,7 +247,10 @@ export class TypeDirWriter {
             version: t.version,
             classCode: l.classCode,
             width: dirWidth(l.classCode, l.width),
-            flags: l.kind | (l.gist ? HOST_FLAG_GIST : 0),
+            flags:
+              l.kind |
+              (l.gist ? HOST_FLAG_GIST : 0) |
+              (l.decPack === true ? HOST_FLAG_DEC_PACK : 0),
           };
     this.refRest(w, id, t.typmod ?? -1, l.classCode, l.width);
   }
@@ -383,6 +389,12 @@ type TypeDirSlot = TypeDirIdent & {
   used: boolean;
 };
 
+// decimalPacking is numeric(p,s)'s typmod packing (the preloaded decimal's), which a decimal_io host
+// type's typmod uses.
+function decimalPacking(): PreloadedTypmod {
+  return preloadedOfScalar("decimal")!.typmodPacking!;
+}
+
 // PRELOADED_BY_NAME is every preloaded type by its name (its scalars.toml id).
 let preloadedByName: Map<string, HostTypeEntry> | null = null;
 function preloadedNamed(name: string): HostTypeEntry | null {
@@ -427,7 +439,13 @@ function sameLane(a: number, b: number): boolean {
 
 // layoutOf is the HostLayout of a recorded class and flags.
 function layoutOf(classCode: number, width: number, flags: number): HostLayout {
-  return { classCode, width, gist: (flags & HOST_FLAG_GIST) !== 0, kind: flags & HOST_KIND_MASK };
+  return {
+    classCode,
+    width,
+    gist: (flags & HOST_FLAG_GIST) !== 0,
+    kind: flags & HOST_KIND_MASK,
+    decPack: (flags & HOST_FLAG_DEC_PACK) !== 0,
+  };
 }
 
 // decodeTypeDirEntry decodes one directory entry's body, validating it as format.md *Type directory
@@ -448,9 +466,10 @@ export function decodeTypeDirEntry(
   const kind = flags & HOST_KIND_MASK;
   const cls = HOST_CLASS_OF_CODE.get(code);
   if (
-    (flags & 0x80) !== 0 ||
     !hostKindOK(kind, code) ||
-    ((flags & HOST_FLAG_GIST) !== 0 && !hostGistClass(cls))
+    ((flags & HOST_FLAG_GIST) !== 0 && !hostGistClass(cls)) ||
+    // Bit 7 (v89): a decimal-class host type naming decimal_io (builtin-registration.md §7 step 7f).
+    ((flags & HOST_FLAG_DEC_PACK) !== 0 && (componentId === "" || cls !== "decimal"))
   )
     throw bad("invalid flags");
   const pairs: TypeDirPair[] = [];
@@ -610,6 +629,9 @@ export class TypeDirLoad {
       }
       return { type: hostT(e), tm: parts };
     }
+    // A use of a decimal_io type records numeric(p,s)'s packing, which decides its slot (v89).
+    if (tm >= 0 && (s.flags & HOST_FLAG_DEC_PACK) !== 0 && decimalPacking().unpack(tm) === null)
+      throw corrupt("invalid type modifier for type " + s.name);
     let code = s.classCode;
     let width = s.width;
     if (tm >= 0) {

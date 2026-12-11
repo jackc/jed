@@ -1222,9 +1222,10 @@ export class HostFunctions {
       use.classCode === l.classCode &&
       use.width === l.width &&
       e.ownGist() === l.gist &&
+      e.decPack === (l.decPack === true) &&
       e.kind === l.kind;
     if (identical && (!hasTypmod || e.hasTypmod())) return e;
-    const key = `${ref.name}\0${ref.componentId}\0${ref.version}\0${l.classCode}\0${l.width}\0${l.gist}\0${l.kind}\0${hasTypmod ? ref.typmod : ""}`;
+    const key = `${ref.name}\0${ref.componentId}\0${ref.version}\0${l.classCode}\0${l.width}\0${l.gist}\0${l.decPack === true}\0${l.kind}\0${hasTypmod ? ref.typmod : ""}`;
     const cached = this.placeholders.get(key);
     if (cached !== undefined) return cached;
     let reason: string;

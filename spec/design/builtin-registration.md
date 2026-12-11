@@ -44,7 +44,7 @@
 > element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
 > (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
 > input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
-> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`), and 7b (format v85) and 7c (format v86) are built in every core (2026-12-11; the sim's `host_persisted_generic` and `host_int_gist` knobs are on in `ddl-churn`), and 7d (format v87) and 7e (format v88) are built in every core (2026-12-11; the sim's `host_gist_exclude` and `host_gin` knobs are on in `ddl-churn`), and 7f (format v89) is built in Go (2026-12-11), so step 7 is complete in Go apart from the deferred 7g.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`), and 7b (format v85) and 7c (format v86) are built in every core (2026-12-11; the sim's `host_persisted_generic` and `host_int_gist` knobs are on in `ddl-churn`), and 7d (format v87) and 7e (format v88) are built in every core (2026-12-11; the sim's `host_gist_exclude` and `host_gin` knobs are on in `ddl-churn`), and 7f (format v89) is built in every core (2026-12-11), so step 7 is complete in every core apart from the deferred 7g.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -3757,7 +3757,51 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      and a negative scale); unit tests `host_decimal_slot_test.go` (the column class against
      `numeric(p,s)`'s, the flag and its `XX001`s, reopen with, without and under a changed
      registration). The sim's `host_class_lanes` knob already declares `money2(8,2)` columns, which
-     now take the slot. Rust and TypeScript not yet built (they port 6d first).
+     now take the slot.
+   - **Built (TypeScript) (2026-12-11).** As Go. `HostLayout` gains `decPack` (absent is false) and
+     `HostTypeEntry.decPack` is set by registration from the codec (a type naming `decimal_io`, never
+     a built-in's own entry) or from a placeholder's recorded flags; it is part of the layout an
+     identity check and a placeholder key compare, and of the message name. `storeColType` gives a
+     `decPack` host column with a packed typmod `numeric(p,s)`'s `fixedDec` beside its `host`, and
+     `singleValueColType` keeps the host when it drops the slot. `writeFixedDecimal`, `forSlotValue`
+     and `forSlotNum` read the carried decimal; `readInlineBody` and `paxForValue` (the
+     `fixedDec` check now ahead of the host branch) wrap the slot's decimal through `slotDecimal`. The
+     span compiler's `decCmp` atom and the decimal `SUM`/`AVG` fold already decline a host column, so
+     a `money2(p,s)` predicate or aggregate takes the general path. The corpus passes in memory and
+     on disk; `host_class_lanes_table.jed` is byte-identical on write and reads back; unit tests
+     `host_decimal_slot.test.ts` mirror Go's (plus a `REINDEX` after reopen). Probes: `money2(p,s)`
+     beside `numeric(p,s)` for (8,2), (20,4), (3,−2), (4,2), (12,3) and (30,2) over 3000 rows
+     (scans, filters, B-tree and primary key, `ORDER BY`, `GROUP BY`, `DISTINCT`, joins, windows,
+     `ANALYZE`/`EXPLAIN`, updates and deletes, a reopen under a 16 KiB `work_mem`, a domain, array and composite, a
+     typmod `DEFAULT`, `ALTER … TYPE`, `REINDEX`, integrity, reopen without the registration) give
+     the numeric twin's output in every row; against the prior tree (its version set to 89) the same
+     probes differ only in a `money2(p,s)` scan's `page_read` cost and the file bytes v89 changes
+     (a file whose `money2` uses take no slot differs only in the directory flag and its checksums).
+     Bench (×5 alternating, medians, `numeric(12,2)` lanes): `SUM` +0.2%, `AVG` +0.3%, filter +2.2%,
+     `GROUP BY` −1.8% (high-cardinality −2.2%, ordered −1.6%), top-N −2.9%, `CreateMemory` +1.3%,
+     noise. A `money2(p,s)` `SUM` is `42883` as before (the type has no aggregate of its own).
+   - **Built (Rust) (2026-12-11).** As Go. `HostLayout` gains `dec_pack` (set by registration from
+     a codec whose typmod is `decimal`'s, never on a built-in's entry, or from a placeholder's
+     recorded flags; `HostLayout::of_dir` and `dir_flags` read and write the descriptor's bits), so
+     the identity check, a placeholder and the message name carry it. `store_col_type` gives a
+     `dec_pack` host column with a packed typmod a `HostUse::slot` (`DecSlot { width, scale }`), and
+     `ColType::value_type` (now a `Cow`) drops it. `encode_fixed_decimal` and `for_slot` read the
+     carried decimal; `read_inline_body`'s decimal-class host arm reads the slot and wraps it
+     (`host_class_value_of`); `fixed_value_width`, `is_spillable` and `for_eligible` answer the
+     slot's. The probes found that an ordered B-tree walk past a range bound over a decimal-class
+     host index (`WHERE v > … ORDER BY v LIMIT n`) failed `XX001` in Rust with or without the slot:
+     `key_body_len` skipped a host key with no constant width as a bytea's; it now takes the class
+     carrier's slot form, as Go's `colKeySlot` and TS's `keyTypeBodyLen` do, and the corpus slot
+     section gains three such reads (one over a variable-width `money2` index). Unit tests
+     `tests/host_decimal_slot.rs` (the column class against `numeric(p,s)`'s, reopen with, without
+     and under a changed registration, `REINDEX`), `type_dir_dec_pack_flag` (the flag and its
+     `XX001`s) and `host_decimal_slot_is_numerics` (the slot bytes). Probes: as TypeScript's, over
+     4000 rows, plus windows, a typmod `DEFAULT`, `DESC` and unique indexes; every `money2(p,s)` row
+     equals its `numeric(p,s)` twin. Against the prior tree (its version set to 89) the `numeric`
+     probes and their file are identical, the `money2` ones differ only in a scan's `page_read` cost
+     and the formerly failing reads, and a file of unmodified `money2` uses differs only in bit 7 and
+     its checksums. Bench (alternating ×5, the `decimal_*` lanes and `create_memory`): within noise,
+     −4.7 % to +3.6 % per lane with mixed signs; `create_memory` +0.2 %.
 
    **7g. Collatable host types** (§3.6 item 4). **Deferred (decided 2026-12-11**, §8 item 21, option
    (a)): nothing here is built until collation.md's nondeterministic collations and collation-aware

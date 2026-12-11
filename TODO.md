@@ -580,9 +580,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     (v86; **built in every core 2026-12-11**; the sim's `host_int_gist` knob on in `ddl-churn`); **7d** `EXCLUDE` with a host operator, `=` in a host GiST opclass (v87; **built in every core 2026-12-11**; the sim's `host_gist_exclude` knob on in
     `ddl-churn`); **7e** host GIN
     opclasses (v88; **built in every core 2026-12-11**; the sim's `host_gin` knob on in `ddl-churn`); **7f** a fixed-width slot for a `decimal`-class host column (v89, the 6d
-    follow-on; **built in Go 2026-12-11**, Rust and TS to port: verify.rb's v89 (directory
-    flags bit 7), the golden `host_class_lanes_table.jed`'s `money2(8,2)`/`money2(20,4)` slots, the new
-    `host_class_lanes_jed.test` slot section); **7g** collatable host types — deferred (decided 2026-12-11, §8 item 21) until nondeterministic collations and collation-aware `LIKE` land. Step 7 is complete in Go apart from 7g. _(size: L)_
+    follow-on; **built in every core 2026-12-11**; the golden `host_class_lanes_table.jed`'s
+    `money2(8,2)`/`money2(20,4)` slots, the `host_class_lanes_jed.test` slot section); **7g** collatable host types — deferred (decided 2026-12-11, §8 item 21) until nondeterministic collations and collation-aware `LIKE` land. Step 7 is complete in every core apart from 7g. _(size: L)_
   - [ ] _follow-on:_ GIN over a `jsonb`-class host type (`jsonb_ops` for a host type; `0A000`
     today, builtin-registration.md §7 step 6c item 6d; not in step 7e, whose `jsonb`-class
     `0A000` stays).

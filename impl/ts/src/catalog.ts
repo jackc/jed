@@ -20,6 +20,7 @@ import {
   type HostSig,
   type HostTypeEntry,
   placeholderEntry,
+  preloadedOfScalar,
 } from "./host_type.ts";
 import { engineError } from "./errors.ts";
 
@@ -674,7 +675,10 @@ export type ColType =
   // codec.
   // The type is a decimal everywhere but the leaf slot — `scalar` stays "decimal", so keys,
   // comparison, coercion, and rendering are the scalar's. Set only by storeColType for a top-level
-  // column; a decimal field, element, or range bound never carries it.
+  // column; a decimal field, element, or range bound never carries it. A decimal-class host column
+  // naming decimal_io (`host` set) carries it too (format v89, builtin-registration.md §7 step 7f):
+  // its slot's encoders read the carried decimal and its decoders wrap the decimal in a host value of
+  // the type.
   //
   // `keyAt`, when set (nonzero), says this TABLE COLUMN is a primary-key member whose value its row's
   // storage key reproduces (format.md v52 "Elided key columns"): the column's key bytes start at
@@ -849,6 +853,11 @@ export type FixedDec = { width: 2 | 4 | 8 | 16; scale: number };
 // layout-classes.md §13.7 7h item 2), read here once per column, never per value. This is the type a
 // table's store and leaf codec hold; a type resolved for a cast, an element, or a field goes through
 // resolveColType, which never yields the fixed form.
+//
+// A decimal-class host type naming decimal_io (its directory entry's flags bit 7, HostLayout.decPack;
+// builtin-registration.md §7 step 7f) takes the same slot by the same rule over its packed typmod, so a
+// host column declared money2(8,2) stores as numeric(8,2) does. Its values stay host values: the
+// slot's encoders read the carried decimal and its decoders wrap the decimal in the column's type.
 export function storeColType(
   col: StoredColumn,
   types: Map<string, CompositeType>,
@@ -864,6 +873,28 @@ export function storeColType(
     if (width !== 0) {
       return { kind: "scalar", scalar: "decimal", fixedDec: { width, scale: col.decimal.scale } };
     }
+  } else if (
+    col.type.kind === "host" &&
+    col.type.layout.decPack === true &&
+    col.type.typmod !== undefined &&
+    col.type.typmod !== null
+  ) {
+    const ct = resolveColType(col.type, types, enums);
+    const dec = preloadedOfScalar("decimal")!;
+    const tm = dec.typmodPacking!.unpack(col.type.typmod);
+    if (ct.kind === "scalar" && ct.host !== undefined && tm !== null && tm.decimal !== null) {
+      const width = dec.widthOfTypmod!({ ...tm, host: null });
+      if (width !== 0) {
+        return {
+          kind: "scalar",
+          scalar: ct.scalar,
+          fixedDec: { width, scale: tm.decimal.scale },
+          host: ct.host,
+          hostWidth: ct.hostWidth,
+        };
+      }
+    }
+    return ct;
   }
   return resolveColType(col.type, types, enums);
 }
@@ -881,9 +912,18 @@ export type StoredColumn = {
 // without the fixed-width marker, since the slot form is the leaf's alone (format.md "Fixed-width
 // column slot").
 export function singleValueColType(ct: ColType): ColType {
-  return ct.kind === "scalar" && ct.fixedDec !== undefined
-    ? { kind: "scalar", scalar: ct.scalar, fixedDec: undefined }
-    : ct;
+  if (ct.kind !== "scalar" || ct.fixedDec === undefined) return ct;
+  // A decimal_io host column's single value is its type's variable-width decimal codec (v89).
+  if (ct.host !== undefined) {
+    return {
+      kind: "scalar",
+      scalar: ct.scalar,
+      fixedDec: undefined,
+      host: ct.host,
+      hostWidth: ct.hostWidth,
+    };
+  }
+  return { kind: "scalar", scalar: ct.scalar, fixedDec: undefined };
 }
 
 // ColField is one resolved field of a composite ColType — its name, recursively-resolved type, the

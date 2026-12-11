@@ -394,8 +394,14 @@ const VARBYTES_CODE = HOST_CLASS_CODE.get("varbytes")!;
 // HOST_FLAG_GIST is a type directory entry's flags bit 6: the type registers its own GiST opclass,
 // so a GiST index over it uses the host bound codec, not the scalar `=` opclass's (layout-classes.md
 // §9, host-types.md §8). Bits 0–4 are the kind (HOST_KIND_MASK, §2.3), bit 5 the class-rule pairs
-// (format.md *Type directory entry*); bit 7 reads as XX001.
+// (format.md *Type directory entry*); bit 7 is HOST_FLAG_DEC_PACK.
 export const HOST_FLAG_GIST = 0x40;
+
+// HOST_FLAG_DEC_PACK is a type directory entry's flags bit 7 (format v89; builtin-registration.md §7
+// step 7f): a decimal-class host type naming decimal_io, so its typmod is numeric(p,s)'s packing and a
+// table column declared with one stores in numeric(p,s)'s 2-, 4-, 8- or 16-byte slot (catalog.ts
+// storeColType). XX001 on any other class or on a preloaded entry.
+export const HOST_FLAG_DEC_PACK = 0x80;
 
 // A host type's kind (host-types.md §2.3) and its descriptor flags bits 0–4 (§8, format v69).
 export const HOST_KIND_CLASS = 0;
@@ -405,7 +411,15 @@ export const HOST_KIND_MASK = 0x1f;
 
 // HostLayout is a host type's recorded layout: its class byte, its bytes(n) width (0 otherwise),
 // whether it registers its own GiST opclass (the descriptor's flags bit 6) and its kind (bits 0–4).
-export type HostLayout = { classCode: number; width: number; gist: boolean; kind: number };
+// decPack is the flags bit 7 (HOST_FLAG_DEC_PACK, format v89): a decimal-class type naming
+// decimal_io; absent means false.
+export type HostLayout = {
+  classCode: number;
+  width: number;
+  gist: boolean;
+  kind: number;
+  decPack?: boolean;
+};
 
 // layoutGistScalar reports whether the scalar `=` GiST opclass serves a column of a host type of this
 // recorded layout: the type registers no opclass of its own and its class has a constant key width
@@ -449,6 +463,7 @@ export function hostLayoutName(l: HostLayout): string {
   if (l.kind === HOST_KIND_CUSTOM_KEY) name += " with a custom key";
   else if (l.kind === HOST_KIND_NOT_COMPARABLE) name += ", not comparable";
   if (l.gist) name += " with a GiST operator class";
+  if (l.decPack === true) name += " with numeric(p,s) slots";
   return name;
 }
 
@@ -672,6 +687,12 @@ export class HostTypeEntry {
   readonly width: number;
   // A placeholder's recorded descriptor bit 6; a registered entry answers from gist (ownGist).
   readonly gistFlag: boolean;
+  // decPack is the type directory's flags bit 7 (builtin-registration.md §7 step 7f): a decimal-class
+  // host type that names decimal_io, so its typmod is numeric(p,s)'s packing and a table column
+  // declared with one takes numeric(p,s)'s fixed-width slot (catalog.ts storeColType). A registered
+  // entry sets it from its codec, a placeholder from its recorded descriptor, so the slot decodes
+  // without the registration (host-types.md §9).
+  readonly decPack: boolean;
   // An integer class's input and output (null for another class or a placeholder).
   readonly intInput: HostIntInput | null;
   readonly intOutput: HostIntOutput | null;
@@ -840,6 +861,7 @@ export class HostTypeEntry {
     this.classCode = layout.classCode;
     this.width = layout.width;
     this.gistFlag = layout.gist;
+    this.decPack = layout.decPack === true;
     this.intInput = intInput;
     this.intOutput = intOutput;
     this.boolInput = boolIO?.input ?? null;
@@ -1183,7 +1205,13 @@ export class HostTypeEntry {
 
   // layout is the entry's recorded layout (its descriptor's class, width and GiST flag).
   layout(): HostLayout {
-    return { classCode: this.classCode, width: this.width, gist: this.ownGist(), kind: this.kind };
+    return {
+      classCode: this.classCode,
+      width: this.width,
+      gist: this.ownGist(),
+      kind: this.kind,
+      decPack: this.decPack,
+    };
   }
 
   // keyOf is a custom-key type's key of body (host-types.md §2.3); a placeholder (an unavailable
@@ -3037,6 +3065,10 @@ function addHostType(
       width: codec.row.class === "bytes" ? codec.row.param : 0,
       gist: false,
       kind: 0,
+      // decimal_io's typmod is numeric(p,s)'s packing, recorded in the type directory (flags bit 7),
+      // so a column declared with one takes numeric(p,s)'s fixed-width slot (§7 step 7f). A
+      // built-in's own entry never records it.
+      decPack: builtin === null && codec.row.typmod === "decimal",
     };
   } else {
     layout = parseHostClass(t.name, spec.class);
@@ -3582,7 +3614,7 @@ export function registerHostGistOpclass(
     // (host-types.md §7): only the bytes, integer and bool classes take an opclass of their own.
     throw engineError(
       "feature_not_supported",
-      `a GiST operator class on host type ${JSON.stringify(typeName)} of class ${hostLayoutName({ ...e.layout(), gist: false })} is not supported yet`,
+      `a GiST operator class on host type ${JSON.stringify(typeName)} of class ${hostLayoutName({ ...e.layout(), gist: false, decPack: false })} is not supported yet`,
     );
   }
   if (typeof op.name !== "string" || op.name === "") {
@@ -3665,7 +3697,7 @@ export function registerHostGinOpclass(
   if (!hostGistClass(e.cls)) {
     throw engineError(
       "feature_not_supported",
-      `a GIN operator class on host type ${JSON.stringify(typeName)} of class ${hostLayoutName({ ...e.layout(), gist: false })} is not supported yet`,
+      `a GIN operator class on host type ${JSON.stringify(typeName)} of class ${hostLayoutName({ ...e.layout(), gist: false, decPack: false })} is not supported yet`,
     );
   }
   if (typeof op.name !== "string" || op.name === "") {

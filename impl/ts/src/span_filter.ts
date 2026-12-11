@@ -630,7 +630,8 @@ function compileDecCmp(
   const t = colTypes[col]!;
   // The 16-byte slot and a negative scale take the general comparison (their slot integer is not a
   // safe-integer coefficient at the value's own scale).
-  if (t.kind !== "scalar" || t.fixedDec === undefined) return null;
+  // A decimal_io host column's slot (v89) compares host values: the general comparison.
+  if (t.kind !== "scalar" || t.fixedDec === undefined || t.host !== undefined) return null;
   if (t.fixedDec.width === 16 || t.fixedDec.scale < 0) return null;
   const ke = lc !== null ? e.rhs : e.lhs;
   const constant = (x: RExpr): boolean =>

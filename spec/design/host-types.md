@@ -236,8 +236,9 @@ A `decimal`-class column stores by the class's variable-width codec, except that
 (`format_version` 89, [builtin-registration.md §7](builtin-registration.md) step 7f). The type
 directory records which packing a type uses (§8, `flags` bit 7), so a column's bytes still follow from
 its directory entry and its typmod alone, and a file opened without the registration decodes them
-(§9); a type with a typmod of its own keeps the variable-width codec. It is not the built-in type of
-its class (§2.2's last item).
+(§9); a type with a typmod of its own (Go `WithDecimalTypmod`, Rust `with_decimal_typmod`, TS the
+registration's `typmod`) keeps the variable-width codec. It is not the built-in type of its class
+(§2.2's last item).
 
 ### 2.2 Preloaded types
 
