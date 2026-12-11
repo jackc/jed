@@ -1,4 +1,16 @@
-# A GiST interior root with zero children is corrupt. Open reads every GiST node (gist.md §4.1).
-# requires: harness.fixture_open, harness.fixture_open_error
+# Opening keeps the root reference. A table lookup works even with a zero-child
+# GiST root. A probe that reads the root reports XX001, including on a retry.
+# requires: harness.fixture_open, query.select, query.where_eq, query.gist_scan, types.i32, types.range, func.range_constructors, func.range_operators
 # skip: disk prebuilt malformed image must remain the initial state
-# fixture: fileformat/fixtures/malformed_gist_empty.jed error XX001
+# fixture: fileformat/fixtures/malformed_gist_empty.jed
+
+query I nosort
+SELECT id FROM t WHERE id = 1
+----
+1
+
+statement error XX001
+SELECT id FROM t WHERE r && int4range(4,6)
+
+statement error XX001
+SELECT id FROM t WHERE r && int4range(150,160)

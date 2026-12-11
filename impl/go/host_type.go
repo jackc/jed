@@ -3591,9 +3591,7 @@ func (g *hostGistEntry) leafBound(body string) []byte {
 
 // missingHostGist is the opclass of a GiST index over a host type whose opclass this environment
 // does not provide (an unavailable type, or one registered without an opclass): its bounds decode,
-// but it has no routines, so no resident tree is built and the index is never used (§9). A commit
-// still rewrites the R-tree from its unchanged leaf entries (gist.md §4.1), with every interior
-// bound empty — the empty union.
+// but it has no routines, so the index cannot be used (§9). Copies keep the stored bounds intact.
 var missingHostGist = &hostGistEntry{union: func(a, b []byte) []byte { return nil }}
 
 // usable reports whether the opclass has its routines (not missingHostGist).

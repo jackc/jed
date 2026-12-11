@@ -33,6 +33,7 @@ use crate::executor::{
     encode_pk_key, fk_match_full_violated, fk_probe, key_body_len, store_value,
 };
 use crate::format::{Cap, IntegrityFree, IntegrityGeneration, PageRef, TreeRead};
+use crate::gist::disk::{GistTarget, gist_items, gist_ops};
 use crate::gist::{DecodedBound, GistOpclass};
 use crate::integrity_kinds as kinds;
 use crate::paging::SharedPaging;
@@ -931,7 +932,7 @@ impl Checker<'_> {
                 self.check_leaf_depth(object, page.page, depth, &mut leaf_depth)?;
             }
             if let Some(parent) = &parent
-                && !items.iter().all(|item| parent.contains(&item.bound))
+                && !parent.covers(&items)
             {
                 let detail = "a bound lies outside its parent's bound for this page".to_string();
                 self.add(
@@ -1696,18 +1697,6 @@ enum Lookup {
     Gist(PageRef, Vec<GistOpclass>),
 }
 
-/// A GiST index's opclasses, one per indexed column (gist.md §6, §7); empty for another kind.
-fn gist_ops(table: &Table, idx: &IndexDef) -> Vec<GistOpclass> {
-    if idx.kind != IndexKind::Gist {
-        return Vec::new();
-    }
-    idx.column_ordinals()
-        .unwrap_or_default()
-        .iter()
-        .map(|&ci| crate::gist::opclass_for(&table.columns[ci].ty))
-        .collect()
-}
-
 /// What one table's rows need to be checked, from the pinned snapshot.
 fn table_ctx<'t>(snap: &'t Snapshot, table: &'t Table) -> TableCtx<'t> {
     TableCtx {
@@ -1800,66 +1789,6 @@ fn fk_referenced_index<'t>(parent: &'t Table, fk: &ForeignKeyConstraint) -> Opti
         .indexes
         .iter()
         .find(|i| i.unique && i.column_ordinals().is_some_and(|c| sorted(&c) == refs))
-}
-
-/// What one GiST entry names: a leaf's storage key, or an interior's child page.
-enum GistTarget {
-    Leaf(Vec<u8>),
-    Child(PageRef),
-}
-
-/// One GiST node entry: its bound decoded under the index's opclasses and as stored, and its target.
-struct GistItem {
-    bound: DecodedBound,
-    raw: Vec<u8>,
-    target: GistTarget,
-}
-
-/// A GiST page's entries (gist.md §4.1), every bound decoded exactly under `ops` (`XX001`
-/// otherwise); `None` for another page type.
-fn gist_items(
-    raw: &crate::format::RawPage,
-    ops: &[GistOpclass],
-    cap: Cap,
-) -> Result<Option<Vec<GistItem>>> {
-    let leaf = match raw.page_type {
-        crate::gist::PAGE_GIST_LEAF => true,
-        crate::gist::PAGE_GIST_INTERIOR => false,
-        _ => return Ok(None),
-    };
-    crate::gist::check_item_count(raw.item_count)?;
-    let payload = &raw.content;
-    let mut pos = 0usize;
-    let take = |pos: &mut usize| -> Result<Vec<u8>> {
-        let at = *pos;
-        let len = payload
-            .get(at..at + 2)
-            .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
-            .ok_or_else(truncated)?;
-        let bytes = payload.get(at + 2..at + 2 + len).ok_or_else(truncated)?;
-        *pos = at + 2 + len;
-        Ok(bytes.to_vec())
-    };
-    let mut items = Vec::with_capacity(raw.item_count as usize);
-    for _ in 0..raw.item_count {
-        let bound_raw = take(&mut pos)?;
-        let bound = DecodedBound::decode(ops, &bound_raw)?;
-        let target = if leaf {
-            GistTarget::Leaf(take(&mut pos)?)
-        } else {
-            GistTarget::Child(crate::format::integrity_read_ptr(payload, &mut pos, cap)?)
-        };
-        items.push(GistItem {
-            bound,
-            raw: bound_raw,
-            target,
-        });
-    }
-    Ok(Some(items))
-}
-
-fn truncated() -> EngineError {
-    EngineError::new(SqlState::DataCorrupted, "truncated GiST node payload")
 }
 
 #[cfg(test)]

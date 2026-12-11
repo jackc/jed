@@ -129,6 +129,23 @@ module Sim
     nil
   end
 
+  # Successful GiST NoREC probes return a row only on a mismatch. Check this
+  # independently of cross-core agreement, including in single-core runs.
+  def gist_count_failures(path, transcripts)
+    steps = File.readlines(path, chomp: true).reject { |l| l.start_with?("#") || l.strip.empty? }
+    checks = steps.each_index.select { |i| steps[i].match?(/\Aon \S+ SELECT 1 AS gist_count_mismatch WHERE /) }
+    return [] if checks.empty?
+
+    transcripts.flat_map do |core, text|
+      text.each_line.filter_map do |line|
+        r = JSON.parse(line)
+        next unless checks.include?(r["i"]) && r.fetch("rows", 0).positive?
+
+        "#{File.basename(path, '.sim')} [#{core}]: indexed count disagrees with row evaluation at step #{r['i']}"
+      end
+    end
+  end
+
   # Run `paths` on `cores` and report. Returns the list of failure strings. With `images`, every
   # recovery's image is also decoded by the independent checker (check_images).
   def run_and_compare(paths, cores, out, jobs:, images: false)
@@ -146,6 +163,7 @@ module Sim
       end
       transcripts = cores.to_h { |core| [core, transcript(out, name, core)] }.compact
       transcripts.each { |core, text| (f = rejected(path, core, text)) && failures << f }
+      failures.concat(gist_count_failures(path, transcripts))
       next if transcripts.values.uniq.size <= 1
       next if per_core?(path)
 

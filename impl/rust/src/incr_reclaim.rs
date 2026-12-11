@@ -20,19 +20,16 @@
 
 use std::collections::HashSet;
 
-use crate::format::{CommitPlan, IncrementalWrite};
+use crate::format::CommitPlan;
 
 /// A file storage's incremental-reclamation state. Nothing in it is persisted: it is rebuilt at open
 /// from what the load reads anyway, and its loss (a role change, a foreign commit) only leaks pages
 /// until the leak-triggered rebuild.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct IncrState {
-    /// Whether `gist` and `manifest` name the committed state's GiST R-tree pages and
-    /// manifest-overflow pages (the catalog is a tree, found by the orphan walk). A page client's
-    /// commit leaves them unknown (the owner did not plan it); the next owner commit then leaks
-    /// them.
+    /// Whether the manifest chain and prior wholesale inventory are known.
+    /// A page client's commit leaves these unknown.
     pub(crate) known: bool,
-    pub(crate) gist: Vec<u32>,
     pub(crate) manifest: Vec<u32>,
     /// How many manifest-overflow pages the committed meta names (known or not).
     pub(crate) manifest_count: u32,
@@ -139,7 +136,6 @@ impl IncrState {
     ) -> (Vec<u32>, Vec<u32>) {
         let mut all = self.tree.clone();
         if self.known {
-            all.extend_from_slice(&self.gist);
             all.extend_from_slice(&self.manifest);
         }
         all.extend_from_slice(free_chain);
@@ -171,11 +167,9 @@ impl IncrState {
     }
 
     /// Record a published incremental commit at `txid`. `page_count` is the high-water before it.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn after(
         &mut self,
         txid: u64,
-        write: &IncrementalWrite,
         plan: &CommitPlan,
         listed: Vec<u32>,
         held: Vec<u32>,
@@ -208,7 +202,6 @@ impl IncrState {
         if plan.page_count < page_count {
             trim_gens(&mut self.gens, plan.page_count);
         }
-        self.gist = write.gist_ids.clone();
         self.manifest = plan.manifest.iter().map(|(index, _)| *index).collect();
         self.manifest_count = self.manifest.len() as u32;
         self.known = true;
@@ -236,7 +229,6 @@ impl IncrState {
         }
         self.gens = gens;
         self.known = false;
-        self.gist.clear();
         self.manifest.clear();
         self.manifest_count = manifest_pages;
         self.tree.clear();

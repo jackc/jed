@@ -42,7 +42,6 @@ import {
   type DomainCheck,
   type DomainType,
   type DomainUse,
-  colTypeGistScalar,
   colTypeKeyable,
   indexColumnOrdinals,
   pkIndices,
@@ -161,6 +160,7 @@ import {
   encodeTypedKey,
   Engine,
   fkTypesComparable,
+  gistIndexOps,
   isGistScalarType,
   sameSet,
   Snapshot,
@@ -168,11 +168,10 @@ import {
 } from "./executor.ts";
 import {
   buildGistFromLeafKeys,
-  GIST_SCALAR_OPCLASS,
+  type DiskGist,
   type GistOpclass,
   type GistPage,
-  gistRangeOpclass,
-  readGistLeafKeysSteps,
+  walkDiskGistSteps,
   serializeGistTreeTo,
 } from "./gist.ts";
 import { lz4CompressScratch, lz4Decompress } from "./lz4.ts";
@@ -190,7 +189,6 @@ import {
   hostValueOf,
   storedHostValue,
   layoutInClass,
-  MISSING_HOST_GIST,
   hostGistClass,
   sigEqual,
   sigIsRegistered,
@@ -6556,15 +6554,15 @@ export function writeImage(
       let ir = NO_TREE;
       if (idx.kind === "gist") {
         // GiST: the on-disk form is the R-tree (pages 5/6), not the flat leaf store (gist.md §4.1).
-        const r = serializeGistIndex(
-          snap.indexStore(idx.name),
-          gistColOpclasses(store, indexColumnOrdinals(idx)!),
-          nextIndex,
-          seal,
-          sink,
+        ir = runSync(
+          serializeGistIndexSteps(
+            snap.indexStore(idx.name),
+            gistIndexOps(snap.tables.get(keys[ti]!)!, idx),
+            seal,
+            () => nextIndex++,
+            sink,
+          ),
         );
-        ir = r.ref;
-        nextIndex = r.next;
       } else {
         const istore = snap.indexStore(idx.name);
         const iroot = istore.treeRoot();
@@ -6614,63 +6612,31 @@ export function writeImage(
   return pageCount;
 }
 
-// gistColOpclasses are the per-column opclasses of a GiST index (spec/design/gist.md §5/§6/§7): one
-// per indexed column — range_ops over a range column (its element ColType the codec key), the scalar
-// `=` opclass over a fixed-width keyable scalar. Single for a GX1/GX2 index, one per WITH column for
-// an EXCLUDE backing index. Taken from the TABLE store's resolved column types so it matches the
-// executor's gistEntries encoding; the bound flavor a node holds is keyed off the column type.
-function gistColOpclasses(tableStore: TableStore, cols: number[]): GistOpclass[] {
-  const types = tableStore.columnTypes();
-  return cols.map((ci) => {
-    const ct = types[ci]!;
-    // A host column's bounds are u16 len ‖ bytes, under its opclass or the routine-less placeholder
-    // (host-types.md §7.1, §9), unless its type takes the scalar `=` opclass (§4, §8).
-    if (ct.kind === "scalar" && ct.host !== undefined && !colTypeGistScalar(ct, ct.host)) {
-      return { scalar: false, host: ct.host.gist ?? MISSING_HOST_GIST };
-    }
-    return ct.kind === "range" ? gistRangeOpclass(ct.elem) : GIST_SCALAR_OPCLASS;
-  });
-}
-
-// checkGistPage rejects a rebuilt GiST node that cannot fit its page: the leaf keys a valid file
-// yields always fit, so an oversized node comes from keys read back from a corrupt or misdirected
-// page (storage.md §7), and writing it would overrun the page buffer.
-function checkGistPage(p: GistPage, cap: Cap): void {
-  if (p.payload.length > cap.c) throw engineError("data_corrupted", "GiST node overflows its page");
-}
-
-// serializeGistIndex builds a GiST index's canonical R-tree from its leaf-key store and serializes it
-// to node pages (spec/design/gist.md §3/§4.1). The on-disk form of a GiST index is the R-tree (page
-// types 5/6), NOT the flat leaf-key B-tree the in-memory index store holds. The tree is rebuilt
-// CANONICALLY from the leaf set, so its bytes are a pure function of the set — content-deterministic
-// and cross-core identical (§3). Returns the root pointer + the next free index; an empty index
-// returns root 0 and writes no pages.
-function serializeGistIndex(
+// Stream clean nodes in canonical post-order with fresh child pointers.
+// Edited indexes still use the canonical build over their leaf-key set.
+// A synchronous image writer has already prefetched an async source.
+function* serializeGistIndexSteps(
   istore: TableStore,
   ops: GistOpclass[],
-  nextIndex: number,
   seal: Sealer,
+  alloc: () => number,
   sink: PageSinkFn,
-): { ref: TreeRef; next: number } {
+): Steps<TreeRef> {
+  const emit = (p: GistPage) => {
+    if (p.payload.length > seal.cap.c)
+      throw engineError("data_corrupted", "GiST node overflows its page");
+    const { bytes, tag } = seal.page(p.pageNo, p.pageType, 0, p.itemCount, 0, NO_TAG, p.payload);
+    sink(p.pageNo, bytes);
+    return tag;
+  };
+  if (istore.diskGist !== null) {
+    return yield* walkDiskGistSteps(istore.diskGist, {
+      copy: { tagLen: seal.cap.tag, alloc, emit },
+    });
+  }
   const keys = istore.entriesInKeyOrder().map((e) => e.key);
-  if (keys.length === 0) return { ref: NO_TREE, next: nextIndex };
-  const tree = buildGistFromLeafKeys(ops, keys);
-  let n = nextIndex;
-  // Each node page streams to the sink as it is encoded and sealed, so the image never holds an
-  // index's pages at once (host compaction's bounded memory, api.md §2.6).
-  const root = serializeGistTreeTo(
-    tree,
-    ops,
-    () => n++,
-    (p) => {
-      checkGistPage(p, seal.cap);
-      const { bytes, tag } = seal.page(p.pageNo, p.pageType, 0, p.itemCount, 0, NO_TAG, p.payload);
-      sink(p.pageNo, bytes);
-      return tag;
-    },
-    seal.cap.tag,
-  );
-  return { ref: root, next: n };
+  if (keys.length === 0) return NO_TREE;
+  return serializeGistTreeTo(buildGistFromLeafKeys(ops, keys), ops, alloc, emit, seal.cap.tag);
 }
 
 // serializeNode serializes one node and its subtree post-order, emitting each page to sink, and
@@ -6771,6 +6737,7 @@ export type IncrementalWrite = {
   // gistIds is the GiST R-tree pages written, which the next commit orphans whole
   // (incremental-reclaim.md §3.1).
   gistIds: number[];
+  diskGist: Map<string, DiskGist>;
   // catGrew says the commit adds a catalog entry or lengthens one: the catalog clause of the storage
   // limit's repair exemption (memory.md §8.3).
   catGrew: boolean;
@@ -6785,9 +6752,17 @@ export type IncrementalWrite = {
 // LiveCount is the live-page accounting of one committed file state (spec/design/memory.md §8.7):
 // live is the number of pages reachable from the catalog root — every B-tree node (the catalog tree's
 // among them) and GiST node, and every live overflow page; never the meta slots, free-list pages, or
-// manifest pages. gist is the part of live that every commit rewrites whole, so the next commit
-// orphans it all. live is persisted at meta offset 56 (v34); gist is recounted on open.
-export type LiveCount = { live: number; gist: number };
+// manifest pages. live is persisted at meta offset 56 (v34). The first commit
+// counts loaded GiST roots when retiring them. Later commits know the count.
+export type LiveCount = { live: number; gist: number; diskGist?: DiskGist[] };
+
+function* loadedGistPagesSteps(count: LiveCount, ids?: number[]): Steps<number> {
+  if (count.diskGist === undefined) return 0;
+  const seen = new Set<number>();
+  for (const tree of count.diskGist)
+    yield* walkDiskGistSteps(tree, { page: (pg) => ids?.push(pg) }, seen);
+  return seen.size;
+}
 
 // liveAfter is the accounting after write replaces prev (the committed snapshot count describes):
 // every written page is reachable from the new root, and the orphans are prev's whole GiST forest and
@@ -6818,7 +6793,13 @@ export function* liveAfterSteps(
     paging,
     paging.cap(),
   );
-  const live = count.live + write.pages.length + write.retained - count.gist - orphaned;
+  const live =
+    count.live +
+    write.pages.length +
+    write.retained -
+    count.gist -
+    orphaned -
+    (yield* loadedGistPagesSteps(count));
   if (live < 0 || live > 0xffff_ffff) {
     throw engineError("data_corrupted", "live page count out of range");
   }
@@ -6835,6 +6816,7 @@ export function* liveAfterIdsSteps(
 ): Steps<{ live: LiveCount; ids: number[] }> {
   const ids: number[] = [];
   yield* orphanedTreePageIdsSteps(prev, write.kept, write.sharedChains, paging, paging.cap(), ids);
+  yield* loadedGistPagesSteps(count, ids);
   const live = count.live + write.pages.length + write.retained - count.gist - ids.length;
   if (live < 0 || live > 0xffff_ffff) {
     throw engineError("data_corrupted", "live page count out of range");
@@ -7293,6 +7275,7 @@ function* serializeIncrementalSteps(
   const shared = new Set<number>();
   let gistPages = 0;
   const gistIds: number[] = [];
+  const diskGist = new Map<string, DiskGist>();
   const rootDataPage: TreeRef[] = new Array(keys.length).fill(NO_TREE);
   const indexRoots: TreeRef[][] = keys.map(() => []);
   const indexColTypes: ColType[] = [];
@@ -7323,38 +7306,20 @@ function* serializeIncrementalSteps(
     for (const idx of snap.tables.get(keys[ti]!)!.indexes) {
       let ir = NO_TREE;
       if (idx.kind === "gist") {
-        // GiST rewrites its WHOLE R-tree every commit (gist.md §4.1(b)): fresh pages from the
-        // allocator (free-list first), the old tree's pages reclaimed on the next open.
-        const istore = snap.indexStore(idx.name);
-        const keysList = istore.entriesInKeyOrder().map((e) => e.key);
-        if (keysList.length > 0) {
-          const ops = gistColOpclasses(store, indexColumnOrdinals(idx)!);
-          const tree = buildGistFromLeafKeys(ops, keysList);
-          ir = serializeGistTreeTo(
-            tree,
-            ops,
-            () => alloc.take(),
-            (p) => {
-              // A tree rebuilt from valid leaf keys always fits; an oversized node means the loaded
-              // keys were corrupt.
-              checkGistPage(p, cap);
-              gistPages++;
-              gistIds.push(p.pageNo);
-              const { bytes, tag } = seal.page(
-                p.pageNo,
-                p.pageType,
-                0,
-                p.itemCount,
-                0,
-                NO_TAG,
-                p.payload,
-              );
-              pages.push({ index: p.pageNo, bytes });
-              return tag;
-            },
-            cap.tag,
-          );
-        }
+        const ops = gistIndexOps(snap.tables.get(keys[ti]!)!, idx);
+        ir = yield* serializeGistIndexSteps(
+          snap.indexStore(idx.name),
+          ops,
+          seal,
+          () => alloc.take(),
+          (index, bytes) => {
+            gistPages++;
+            gistIds.push(index);
+            pages.push({ index, bytes });
+          },
+        );
+        if (paging !== null && ir.page !== 0)
+          diskGist.set(idx.name, { root: ir, ops, paging, pageCount: alloc.next });
         snap.gistRoots.set(idx.name, ir);
       } else {
         const iroot = snap.indexStore(idx.name).treeRoot();
@@ -7431,6 +7396,7 @@ function* serializeIncrementalSteps(
     sharedChains: shared,
     gistPages,
     gistIds,
+    diskGist,
     catGrew: snap.catGrew,
     retained: pass?.retained ?? 0,
     retainedIds: pass?.retainedIds ?? [],
@@ -7824,7 +7790,7 @@ function* collectLeafOverflowSteps(
 // overflow chains. It is the basis of within-session compaction (persist.ts maybeCompact / planFreeList):
 // node page ids come from the in-memory tree walk (no pager reads), and only the catalog chain and
 // spillable-leaf overflow are read through the pager. It does NOT cover a GiST index's on-disk R-tree
-// pages (the resident GiST store holds only the leaf-key set, no on-disk page ids) nor the current
+// pages (the entire tree is written in this commit) nor the current
 // persisted free-list pages — both are handled by the caller unioning the pages this commit just wrote
 // into the reached set (a GiST index rewrites its whole R-tree every commit — gist.md §4.1(b) — so all
 // live GiST pages are in that write set), so a rebuild never frees a live GiST or free-list page.
@@ -7874,7 +7840,7 @@ export function* reachablePagesSteps(
   return reached;
 }
 
-// prefetchSnapshotSteps reads every on-disk page of snap's table and index B+trees, and the live
+// prefetchSnapshotSteps reads every on-disk page of snap's B+trees, GiST trees and the live
 // overflow chains of its table leaves, through paging's awaitable read and keeps them opened in paging
 // (SharedPaging.prefetchSteps), so the synchronous from-scratch serializer and a rekey's rebuild run
 // without a read under an asynchronous codec or device (a storage rewrite on the OPFS host,
@@ -7884,6 +7850,7 @@ export function* prefetchSnapshotSteps(snap: Snapshot, paging: SharedPaging): St
   const read: PageFetch = (p, t) => paging.prefetchSteps(p, t);
   const stores = [...snap.stores.values(), ...snap.indexStores.values()];
   for (const st of stores) {
+    if (st.diskGist !== null) yield* walkDiskGistSteps(st.diskGist, { prefetch: true });
     const root = st.treeRoot();
     if (root === null || root.page === 0) continue;
     yield* prefetchTreeSteps(
@@ -8464,10 +8431,8 @@ function* loadAtMetaSteps(
   const loadedViews: ViewDef[] = [];
   // v25: the free-list is read from the persisted chain (below), not reconstructed by a reachability
   // walk — so the catalog + skeleton load no longer tracks a reached set. The live-page count comes
-  // from the meta (v34); its GiST part is counted as the load reads it (memory.md §8.7).
+  // from the meta (v34). Opening retains only the GiST root references.
   const live: LiveCount = { live: mt.livePages, gist: 0 };
-  // The GiST R-tree pages the load reads (incr_reclaim.ts: the next commit orphans them whole).
-  const loadedGist: number[] = [];
   // typesChecked records that every composite type registered so far has passed
   // validateCompositeTypes. A table resolves its column types as it is registered, so the types it
   // reaches must be known-present and acyclic first (composite.md §3).
@@ -8655,29 +8620,20 @@ function* loadAtMetaSteps(
       const istore = new TableStore(cap, []);
       const iroot = indexRoots[k]!;
       if (iroot.page !== 0 && table.indexes[k]!.kind === "gist") {
-        // GiST is EAGER-loaded, not demand-paged (gist.md §4.1(a)): read the whole R-tree, recover
-        // its leaf keys into a fully-resident leaf store (registered without a pager).
-        const out: Uint8Array[] = [];
-        yield* readGistLeafKeysSteps(
-          function* (p, t) {
-            live.gist++;
-            loadedGist.push(p);
-            at.gist?.(p);
-            const pg2 = parsePage(yield* paging.readBodyPageSteps(p, t));
-            return { pageType: pg2.pageType, itemCount: pg2.itemCount, payload: pg2.payload };
-          },
-          iroot.page,
-          out,
-          new Set<number>(),
-          1,
-          iroot.tag,
-          cap.tag,
-        );
-        for (const key of out) istore.insert(key, []);
-        // These keys reconstruct committed state; opening a file stages no writes.
-        istore.clearStaged();
-        snap.indexStores.set(table.indexes[k]!.name, istore);
-        snap.gistRoots.set(table.indexes[k]!.name, iroot);
+        const idx = table.indexes[k]!;
+        const tree = {
+          root: iroot,
+          ops: gistIndexOps(table, idx),
+          paging,
+          pageCount: mt.pageCount,
+        };
+        istore.installDiskGist(tree);
+        live.diskGist ??= [];
+        live.diskGist.push(tree);
+        // Physical backups and page-replay simulation request a complete inventory.
+        if (at.gist !== undefined) yield* walkDiskGistSteps(tree, { page: at.gist });
+        snap.indexStores.set(idx.name, istore);
+        snap.gistRoots.set(idx.name, iroot);
         continue;
       }
       istore.attachPaging(paging);
@@ -8730,7 +8686,7 @@ function* loadAtMetaSteps(
   }
   // Views (v38): structural checks only — the bodies are parsed, never planned (views.md §3).
   installViews(snap, loadedViews);
-  // Build each GiST index's resident R-tree from its eager-loaded leaf store (gist.md §4.1).
+  // Bind eligible GiST roots to the loaded snapshot without reading their pages.
   snap.rebuildGistTrees();
   adoptCatalogTree(snap, treeCat);
 
@@ -8760,11 +8716,10 @@ function* loadAtMetaSteps(
   if (estimate > 0) db.liveAtCompaction = estimate;
   db.live = live;
   if (adopt !== null) {
-    // The committed state's wholesale pages, which the next commit orphans (incr_reclaim.ts): the
-    // GiST pages just read, and the meta's manifest-overflow chain.
+    // The next commit orphans this manifest-overflow chain. It enumerates
+    // loaded GiST roots from live when it needs the old pages.
     const inc = newIncrState();
     inc.known = true;
-    inc.gist = loadedGist;
     inc.manifestCount = mt.overflowCount;
     let id = mt.overflowHead;
     for (let i = 0; i < mt.overflowCount; i++) {

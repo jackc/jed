@@ -3263,9 +3263,9 @@ periodic rebuild. The list's bytes are unchanged; what a commit puts on it is th
   `synchronous = off`, to the batch rule (validated-cow.md §4, which also defines the **held** pages:
   orphans written inside the pending batch, listed by the first commit planned with nothing
   pending). Because the orphans are persisted with the commit that created them, a close or a crash
-  leaks none of them. The ids of the GiST and manifest pages are not derivable from `N`'s
-  snapshot, so the writer keeps them from the commit that wrote them; at open they come from what the
-  load reads anyway (the GiST pages and the selected meta's manifest chain). See
+  leaks none of them. The writer gets GiST orphan ids
+  from the previous snapshot when needed. It retains the manifest chain ids from
+  the last commit or reads them at open. See
   [incremental-reclaim.md](../design/incremental-reclaim.md).
 
 - **The backstop rebuild.** The writer can still rebuild the free list as `[2, page_count)` minus

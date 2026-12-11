@@ -446,7 +446,7 @@ impl Snapshot {
     }
 
     /// Gather a GiST-bounded scan's candidate rows (spec/design/gist.md §5). Evaluates the
-    /// query operands (one per key column, §5.2), then **descends the index's resident R-tree** visiting only children
+    /// query operands (one per key column, §5.2), then descends the index's R-tree visiting only children
     /// `consistent` with the query, collecting candidate storage keys at the leaves; each candidate
     /// row is point-looked-up in storage-key order. The original `&&`/`@>` predicate stays the
     /// residual WHERE filter (always-recheck, re-applied downstream), so the result is exactly the
@@ -549,11 +549,11 @@ impl Snapshot {
             let (entries, pages, slabs) = store.scan_with_units(mask)?;
             return Ok((entries, (pages, slabs, 0)));
         }
-        // Descend the resident R-tree (rebuilt at each mutating statement, gist.md §3/§4.1), so the
+        // Descend the statement-visible R-tree (gist.md §3/§4.1), so the
         // gather visits only consistent nodes — no per-query build. An index with no tree yet (never
         // populated) yields no candidates. `page_read` per node touched + `gist_descent` per interior.
         let (mut skeys, nodes, interior) = match self.gist_tree(&gb.name_key) {
-            Some(tree) => tree.search(&gquery, &strats),
+            Some(tree) => tree.search(&gquery, &strats, Some(meter))?,
             None => (Vec::new(), 0, 0),
         };
         meter.charge(COSTS.gist_descent * interior as i64);

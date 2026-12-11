@@ -19,7 +19,7 @@ import { CAT_STORE_KEY } from "../catalog_tree.ts";
 import type { Credential } from "../crypto.ts";
 import { Environment } from "../environment.ts";
 import { engineError } from "../errors.ts";
-import { ioSteps, runSync } from "../execution.ts";
+import { runSync } from "../execution.ts";
 import {
   chainPages,
   chainStep,
@@ -28,7 +28,6 @@ import {
   parsePage,
   unlockPagerSteps,
 } from "../format.ts";
-import { type GistPageRead, readGistLeafKeysSteps } from "../gist.ts";
 import { integrityCheckSteps, type IntegrityReport } from "../integrity.ts";
 import { MemoryBlockStore } from "../memoryblockstore.ts";
 import { Pager } from "../pager.ts";
@@ -49,9 +48,6 @@ export class CheckError extends Error {
 function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
-
-const PAGE_GIST_INTERIOR = 6;
-const PAGE_GIST_LEAF = 5;
 
 // selectMeta repeats the loader's meta selection (format.ts loadEnginePaged) against an already
 // loaded paging context: the highest-txid parseable meta whose manifest validates. It returns the
@@ -272,41 +268,9 @@ export function pointerKinds(
     const root = ist.treeRoot();
     if (root !== null && root.page !== 0) walk(root, "root");
   }
-  // A GiST R-tree is read whole at load (gist.md §4.1): its pages are the ones the load visited. Each
-  // interior's children come from the loader's own parser, reading only that page; whatever no
-  // interior names is a root.
-  const named = new Set<number>();
-  for (const pg of gist) {
-    const stored = paging.readBlock(pg);
-    // The load already checked the stored tag against its pointer.
-    const tag = cap.tag === 0 ? NO_TAG : stored.slice(stored.length - cap.tag);
-    const parsed = parsePage(paging.readBody(pg, tag));
-    if (parsed.pageType !== PAGE_GIST_INTERIOR) continue;
-    runSync(
-      readGistLeafKeysSteps(
-        (p) =>
-          ioSteps((): GistPageRead => {
-            if (p !== pg) {
-              named.add(p);
-              // Stop descent with one dummy leaf entry (two zero-length fields).
-              return { pageType: PAGE_GIST_LEAF, itemCount: 1, payload: new Uint8Array(4) };
-            }
-            return {
-              pageType: parsed.pageType,
-              itemCount: parsed.itemCount,
-              payload: parsed.payload,
-            };
-          }),
-        pg,
-        [],
-        new Set<number>(),
-        1,
-        tag,
-        cap.tag,
-      ),
-    );
-  }
-  for (const pg of gist) add(named.has(pg) ? "gist_child" : "root", pg);
+  // This explicit inventory requests a complete walk, unlike normal open.
+  const roots = new Set([...snap.gistRoots.values()].map((ref) => ref.page));
+  for (const pg of gist) add(roots.has(pg) ? "root" : "gist_child", pg);
   const kinds = new Map<string, number[]>();
   for (const [kind, set] of sets)
     kinds.set(

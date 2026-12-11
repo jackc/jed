@@ -1,4 +1,18 @@
-# Five well-formed entries fit on this GiST leaf but exceed the maximum fanout (gist.md §4.1).
-# requires: harness.fixture_open, harness.fixture_open_error
+# The first leaf contains five well-framed entries with a valid checksum.
+# Opening and a probe confined to a different branch must leave it unread.
+# requires: harness.fixture_open, query.select, query.gist_scan, types.i32, types.range, func.range_constructors, func.range_operators
 # skip: disk prebuilt malformed image must remain the initial state
-# fixture: fileformat/fixtures/malformed_gist_overfull.jed error XX001
+# fixture: fileformat/fixtures/malformed_gist_overfull.jed
+
+query I nosort
+SELECT id FROM t WHERE r && int4range(150,160)
+----
+4
+
+statement error XX001
+SELECT id FROM t WHERE r && int4range(4,6)
+
+query I nosort
+SELECT id FROM t WHERE r && int4range(150,160)
+----
+4

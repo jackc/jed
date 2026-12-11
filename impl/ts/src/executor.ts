@@ -1041,8 +1041,8 @@ import {
   gistRangeOpclass,
   type GistQuery,
   type GistStrategy,
-  gistSearch,
-  type GistTree,
+  gistSearchSteps,
+  type ReadGist,
 } from "./gist.ts";
 import {
   captureArray,
@@ -5709,11 +5709,8 @@ export class Engine {
     // (materialized-views.md §4).
     this.checkMatviewsPopulated(stmt);
     const out = yield* this.dispatchStmtBodySteps(stmt, params, insertHolder, allowInsertFill);
-    // Keep each GiST index's resident R-tree current: after a statement that mutated the main image,
-    // rebuild it from the (now-updated) leaf store so the next read descends a fresh tree (gist.md
-    // §3/§4.1). A no-op for reads / temp-only writes (mainDirty unset), preserving the
-    // temp-no-file-write invariant. A temp table's GiST trees live on the session temp snapshot and
-    // are refreshed the same way, gated on tempDirty (gist.md §4.2).
+    // Rebuild private GiST trees from edited leaf sets and retain unedited
+    // disk roots for the next read. Each domain owns its own trees (§4.1–4.2).
     const tx = this.session.tx;
     if (tx?.mainDirty) yield* tx.working.rebuildGistTreesSteps();
     if (tx?.tempDirty) yield* tx.tempWorking.rebuildGistTreesSteps();
@@ -13761,7 +13758,7 @@ export class Engine {
     }
     // GiST narrowings (gist.md §1/§5.2): no uniqueness (express it as EXCLUDE … WITH =, GX3). A
     // multi-column GiST index takes up to 32 key columns (PostgreSQL's INDEX_MAX_KEYS, 54011), each
-    // with its own opclass. A temp table's GiST index keeps its resident R-tree on the session temp
+    // with its own opclass. A temp table's GiST index keeps its R-tree on the session temp
     // snapshot (gist.md §4.2).
     if (kind === "gist") {
       if (ci.unique) {
@@ -17746,13 +17743,13 @@ export class Engine {
       const u = yield* store.scanWithUnitsSteps(mask);
       return { entries: u.entries, pages: u.pages, slabs: u.slabs, fetches: 0 };
     }
-    // Descend the resident R-tree (rebuilt at each mutating statement, gist.md §3/§4.1) — no per-query
-    // build. page_read per node touched + gist_descent per interior node.
+    // Descend the snapshot's R-tree (gist.md §3/§4.1). Charge page_read
+    // per node touched and gist_descent per interior node.
     let pages = 0;
     let skeys: Uint8Array[] = [];
     const tree = snap.gistTreeFor(gb.nameKey);
     if (tree !== undefined) {
-      const r = gistSearch(tree, gq, strats);
+      const r = yield* gistSearchSteps(tree, gq, strats, meter);
       skeys = r.keys;
       pages += r.nodes;
       meter.charge(COSTS.gistDescent * BigInt(r.interior));
@@ -36973,7 +36970,7 @@ export type IndexProbe = { bound: KeyBound; prefixLen: number; suffix: KeySlot[]
 // index is a candidate only when the WHERE constrains every key column (gist.md §5.2), and its descent
 // is the per-column conjunction. The inventory owns one plan per eligible index; the selector chooses
 // among them. Like GinBound, the constant query operands are NOT stored (re-found in plan.filter at
-// exec time by gistQueryOperands). No element type — the gather descends the resident R-tree
+// exec time by gistQueryOperands). No element type — the gather descends the snapshot's R-tree
 // (gist.md §4.1), whose bounds are already decoded.
 export type GistBound = {
   nameKey: string;
@@ -43084,6 +43081,16 @@ export function gistOpclassFor(colType: Type): GistOpclass {
   return GIST_SCALAR_OPCLASS;
 }
 
+// A changed host class cannot interpret old bound bytes. Preserve their
+// encoding and withhold even its union routine on a copy or integrity walk.
+export function gistIndexOps(table: Table, index: IndexDef): GistOpclass[] {
+  const current = opclassDepsCurrent(table.columns, index);
+  return indexColumnOrdinals(index)!.map((ci) => {
+    const op = gistOpclassFor(table.columns[ci]!.type);
+    return !current && op.host ? { scalar: false, host: MISSING_HOST_GIST } : op;
+  });
+}
+
 // gistEntries builds a GiST index's entry keys for one row (spec/design/gist.md §4.1/§7): exactly one
 // leaf key, the per-column component bounds concatenated then ‖ storage_key (the GIN term ‖ skey
 // pattern), so all existing index maintenance (insert/update/delete) reuses it unchanged. A
@@ -43146,7 +43153,7 @@ export function* gistEntriesSteps(
 // (the row is EXEMPT, never conflicts) when the NULL rule fires (any excluded column is NULL) or when
 // a && element holds the empty range (empty && anything is FALSE, so the conjunction can never be
 // TRUE — this also sidesteps the empty-range overlap-descend trap, gist.md §5). The query is fed to
-// the resident GiST tree's search, whose leaf recheck IS the full conjunction, so a hit is a conflict.
+// the snapshot's GiST tree's search, whose leaf recheck IS the full conjunction, so a hit is a conflict.
 export function exclusionProbeQuery(
   columns: Column[],
   exc: ExclusionConstraint,
@@ -43211,7 +43218,7 @@ export type ExclusionKey =
 // scoped lookups, or the integrity check's pinned snapshot, and the stored row a candidate names.
 export type ExclusionIndexes = {
   index: (name: string) => TableStore;
-  gist: (name: string) => GistTree | undefined;
+  gist: (name: string) => ReadGist | undefined;
   row: (key: Uint8Array) => Steps<Row | undefined>;
 };
 
@@ -43272,7 +43279,7 @@ export function* exclusionConflictKeySteps(
   }
   const tree = indexes.gist(chk.rindex.name);
   if (tree === undefined) return null;
-  const hits = gistSearch(tree, key.query, key.strats).keys;
+  const hits = (yield* gistSearchSteps(tree, key.query, key.strats)).keys;
   if (chk.recheck === undefined || chk.recheck === null) {
     return leastKey(hits.filter((h) => !rewritten.has(h.join(","))));
   }
@@ -43307,7 +43314,7 @@ export function* exclusionKeysConflictSteps(
 }
 
 // exclusionPairConflicts reports whether the (expr_i op_i) conjunction holds between two rows
-// (spec/design/gist.md §7). Used for the in-batch new-row-vs-new-row check (the resident GiST tree
+// (spec/design/gist.md §7). Used for the in-batch new-row-vs-new-row check (the snapshot's GiST tree
 // holds only stored rows). A NULL in any excluded column of either row, or an empty range under &&
 // (rangeOverlaps of an empty range is FALSE), makes that element not-TRUE → no conflict. Returns true
 // only when EVERY element is definitely TRUE.

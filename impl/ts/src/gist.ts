@@ -23,8 +23,18 @@
 
 import type { ColType } from "./catalog.ts";
 import { engineError } from "./errors.ts";
-import { ioSteps, runSync, type Steps } from "./execution.ts";
-import { encodeRangeBody, MAX_TREE_DEPTH, readRangeBody } from "./format.ts";
+import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
+import { capFirstBody } from "./cap.ts";
+import type { Meter } from "./cost.ts";
+import { MEMORY_ENTRY } from "./costs.ts";
+import type { SharedPaging } from "./paging.ts";
+import {
+  encodeRangeBody,
+  MAX_TREE_DEPTH,
+  parsePage,
+  readRangeBody,
+  type TreeRef,
+} from "./format.ts";
 import { rangeContains, rangeOverlaps, rangeTotalCmp, rangeUnion } from "./range.ts";
 import type { Value } from "./value.ts";
 import type { HostGistEntry } from "./host_type.ts";
@@ -98,6 +108,17 @@ type GistNode =
 
 // GistTree is an operation-deterministic GiST R-tree over one or more columns.
 export type GistTree = { root: GistNode; len: number };
+
+// A snapshot owns the root pointer (including its authentication tag), the
+// decoding context and the generation's high-water mark. No decoded child
+// survives a probe. Snapshot clones can share this descriptor unchanged.
+export type DiskGist = {
+  root: TreeRef;
+  paging: SharedPaging;
+  ops: GistOpclass[];
+  pageCount: number;
+};
+export type ReadGist = GistTree | DiskGist;
 
 // GistPage is one serialized GiST node page: page number, type (leaf 5 / interior 6), entry count
 // (the header item_count), and payload bytes after the 16-byte header.
@@ -236,15 +257,31 @@ export function gistInsert(
 // consistent; recheck the exact operators at the leaf). query and strats are one entry per indexed
 // column. Returns { keys, nodes, interior } — nodes (interior + leaf) is the page_read charge,
 // interior the gist_descent charge (spec/design/gist.md §9).
-export function gistSearch(
-  tree: GistTree,
+export function* gistSearchSteps(
+  tree: ReadGist,
   query: GistQuery[],
   strats: GistStrategy[],
-): { keys: Uint8Array[]; nodes: number; interior: number } {
-  const out: Uint8Array[] = [];
+  meter?: Meter,
+): Steps<{ keys: Uint8Array[]; nodes: number; interior: number }> {
+  const keys: Uint8Array[] = [];
   const counts = { nodes: 0, interior: 0 };
-  searchNode(tree.root, query, strats, out, counts);
-  return { keys: out, nodes: counts.nodes, interior: counts.interior };
+  const charge = meter?.stateCharge();
+  const visit = () => {
+    charge?.reserve(meter!, MEMORY_ENTRY + 4);
+    counts.nodes++;
+  };
+  try {
+    if ("paging" in tree) {
+      yield* walkDiskGistSteps(tree, {
+        probe: { query, strats, visit, counts, keys },
+      });
+    } else {
+      searchNode(tree.root, query, strats, keys, counts, visit);
+    }
+    return { keys, nodes: counts.nodes, interior: counts.interior };
+  } finally {
+    charge?.releaseAll();
+  }
 }
 
 // chooseChild picks the child to descend on insert: the one whose union, merged with the new entry,
@@ -354,7 +391,9 @@ function descendComp(union: GistBound, query: GistQuery, strat: GistStrategy): b
   if (strat === "host") {
     const u = union as { host: HostGistEntry; hb: Uint8Array };
     const q = query as { hostSym: string; hostQ: Value };
-    return u.host.consistent(u.hb, q.hostSym, q.hostQ);
+    // An older rewrite without the host could only persist an opaque,
+    // empty cover. It cannot safely exclude any descendant.
+    return u.hb.length === 0 || u.host.consistent(u.hb, q.hostSym, q.hostQ);
   }
   if (strat === "equal") {
     const u = union as { smin: Uint8Array; smax: Uint8Array };
@@ -409,8 +448,9 @@ function searchNode(
   strats: GistStrategy[],
   out: Uint8Array[],
   counts: { nodes: number; interior: number },
+  visit: () => void,
 ): void {
-  counts.nodes++;
+  visit();
   if (node.leaf) {
     for (const e of node.entries) {
       if (tupleLeafMatches(e.bound, query, strats)) out.push(e.skey);
@@ -419,7 +459,7 @@ function searchNode(
   }
   counts.interior++;
   for (const c of node.children) {
-    if (tupleDescend(c.bound, query, strats)) searchNode(c.node, query, strats, out, counts);
+    if (tupleDescend(c.bound, query, strats)) searchNode(c.node, query, strats, out, counts, visit);
   }
 }
 
@@ -603,15 +643,9 @@ export function gistBoundContains(outer: GistBound[], inner: GistBound[]): boole
   for (let i = 0; i < outer.length; i++) {
     const a = outer[i]!;
     const b = inner[i]!;
-    if ("host" in a) {
-      // A host bound covers another when their union is the outer bound itself (an unavailable
-      // opclass, whose routines are unknown, is not checked).
-      const bh = (b as { hb: Uint8Array }).hb;
-      if (a.host.usable() && a.hb.length > 0 && cmpBytes(a.host.union(a.hb, bh), a.hb) !== 0) {
-        return false;
-      }
-      continue;
-    }
+    // A host union need not be idempotent. A single descendant cannot
+    // prove non-containment; validate host covers from the whole child.
+    if ("host" in a) continue;
     if ("rng" in a) {
       if (!rangeContains(a.rng, (b as { rng: RangeVal }).rng)) return false;
     } else {
@@ -637,72 +671,149 @@ export function buildGistFromLeafKeys(ops: GistOpclass[], keys: Uint8Array[]): G
   return tree;
 }
 
-// readGistLeafKeys walks a persisted GiST R-tree (rooted at root, page types 5/6), collecting each
-// leaf's leaf key (bound ‖ skey — the tuple's self-delimiting bound bytes concatenated with the storage
-// key). OPCLASS-AGNOSTIC: the whole bound blob is copied verbatim (single- or multi-column), so no
-// element type is needed. read returns one page's { pageType, itemCount, payload }. seen holds the
-// pages already walked: a page reached twice is a misdirected child pointer (data_corrupted), not a
-// reason to recurse without bound; depth bounds the recursion the same way (MAX_TREE_DEPTH).
-export function readGistLeafKeys(
-  read: (pageNo: number) => GistPageRead,
-  pageNo: number,
-  out: Uint8Array[],
-  seen: Set<number> = new Set<number>(),
-  depth = 1,
-): void {
-  runSync(
-    readGistLeafKeysSteps((p) => ioSteps(() => read(p)), pageNo, out, seen, depth, NO_GIST_TAG, 0),
-  );
+// The integrity walk and the query/maintenance paths share the node codec.
+// Slots are views into the currently held page; only a matching storage key
+// or a newly allocated leaf-store key escapes the traversal.
+export type GistItem = {
+  bound: GistBound[];
+  raw: Uint8Array;
+  skey: Uint8Array | null;
+  child: TreeRef | null;
+};
+export type DiskGistNode = { leaf: boolean; items: GistItem[] };
+
+export function parseGistNode(
+  pg: ReturnType<typeof parsePage>,
+  tagLen: number,
+  ops: GistOpclass[],
+): DiskGistNode | null {
+  const leaf = pg.pageType === PAGE_GIST_LEAF;
+  if (!leaf && pg.pageType !== PAGE_GIST_INTERIOR) return null;
+  checkGistItemCount(pg.itemCount);
+  const items: GistItem[] = [];
+  const cur = { pos: 0 };
+  const buf = pg.payload;
+  const field = () => takeBytes(buf, cur, readU16(buf, cur));
+  for (let i = 0; i < pg.itemCount; i++) {
+    const raw = field();
+    const bound = gistDecodeBound(ops, raw);
+    if (leaf) {
+      const skey = field();
+      const prev = items[i - 1];
+      if (prev !== undefined) {
+        const c = tupleTotalCmp(prev.bound, bound);
+        if (c > 0 || (c === 0 && cmpBytes(prev.skey!, skey) >= 0))
+          throw engineError("data_corrupted", "GiST leaf entries are not strictly ordered");
+      }
+      items.push({ bound, raw, skey, child: null });
+    } else {
+      const page = readU32(buf, cur);
+      const tag = tagLen === 0 ? NO_GIST_TAG : takeBytes(buf, cur, tagLen).slice();
+      if (page === 0 && tag.some((b) => b !== 0))
+        throw engineError("data_corrupted", "a pointer to no page carries a tag");
+      items.push({ bound, raw, skey: null, child: { page, tag } });
+    }
+  }
+  return { leaf, items };
 }
 
-export type GistPageRead = { pageType: number; itemCount: number; payload: Uint8Array };
+// Host unions can carry metadata that depends on the fold order. Replay
+// the writer's actual fold, without invoking a missing or stale class.
+export function validGistCover(parent: GistBound[], items: GistItem[]): boolean {
+  if (!items.every((item) => gistBoundContains(parent, item.bound))) return false;
+  for (let i = 0; i < parent.length; i++) {
+    const outer = parent[i]!;
+    if (!("host" in outer) || !outer.host.usable() || outer.hb.length === 0) continue;
+    let union: Uint8Array | undefined;
+    for (const it of items) {
+      const b = it.bound[i]!;
+      if (!("host" in b) || b.hb.length === 0) {
+        union = undefined;
+        break;
+      }
+      union = union === undefined ? b.hb : outer.host.union(union, b.hb);
+    }
+    if (union !== undefined && cmpBytes(union, outer.hb) !== 0) return false;
+  }
+  return true;
+}
 
-// readGistLeafKeysSteps is readGistLeafKeys over an awaitable page read (an asynchronous open,
-// ts-runtime.md §11.1): each page is awaited before its children are followed.
-// In an encrypted file (tagLen 16) every interior child pointer carries the child page's tag, which
-// read receives with the page number (spec/fileformat/encrypted.md §2).
-export function* readGistLeafKeysSteps(
-  read: (pageNo: number, tag: Uint8Array) => Steps<GistPageRead>,
-  pageNo: number,
-  out: Uint8Array[],
-  seen: Set<number> = new Set<number>(),
-  depth = 1,
-  tag: Uint8Array = NO_GIST_TAG,
-  tagLen = 0,
-): Steps<void> {
-  if (seen.has(pageNo)) throw engineError("data_corrupted", "GiST page reached twice");
-  seen.add(pageNo);
-  if (depth > MAX_TREE_DEPTH)
-    throw engineError("data_corrupted", "GiST tree deeper than any valid tree");
-  const { pageType, itemCount, payload } = yield* read(pageNo, tag);
-  checkGistItemCount(itemCount);
-  const cur = { pos: 0 };
-  if (pageType === PAGE_GIST_LEAF) {
-    for (let i = 0; i < itemCount; i++) {
-      const blen = readU16(payload, cur);
-      const bound = takeBytes(payload, cur, blen);
-      const slen = readU16(payload, cur);
-      const skey = takeBytes(payload, cur, slen);
-      out.push(joinBytes([bound, skey]));
+type GistWalk = {
+  probe?: {
+    query: GistQuery[];
+    strats: GistStrategy[];
+    visit: () => void;
+    counts: { interior: number };
+    keys: Uint8Array[];
+  };
+  page?: (page: number) => void;
+  leaf?: (key: Uint8Array) => void;
+  prefetch?: boolean;
+  copy?: {
+    tagLen: number;
+    alloc: () => number;
+    emit: (page: GistPage) => Uint8Array;
+  };
+};
+
+// Queries only visit consistent subtrees. Whole-tree consumers use the same
+// validated descent. A copy preserves the exact opaque bounds and rewrites
+// child pointers and tags post-order, retaining only the current path.
+export function* walkDiskGistSteps(
+  tree: DiskGist,
+  walk: GistWalk,
+  seen = new Set<number>(),
+): Steps<TreeRef> {
+  const { paging, ops, pageCount } = tree;
+  const { copy, probe } = walk;
+  const cap = paging.cap();
+  function* visit(ref: TreeRef, depth: number, parent: GistBound[] | null): Steps<TreeRef> {
+    if (shouldCooperate()) yield COOPERATE;
+    probe?.visit();
+    const { page, tag } = ref;
+    if (depth > MAX_TREE_DEPTH || page < capFirstBody(cap) || page >= pageCount)
+      throw engineError("data_corrupted", "invalid GiST page reference or depth");
+    if (seen.has(page)) throw engineError("data_corrupted", "GiST page reached twice");
+    seen.add(page);
+    const block = walk.prefetch
+      ? yield* paging.prefetchSteps(page, tag)
+      : probe || walk.leaf
+        ? yield* paging.readBodySteps(page, tag)
+        : yield* paging.readBodyPageSteps(page, tag);
+    const pg = parsePage(block);
+    const node = parseGistNode(pg, cap.tag, ops);
+    if (node === null) throw engineError("data_corrupted", "expected a GiST node page");
+    if (parent !== null && !validGistCover(parent, node.items))
+      throw engineError("data_corrupted", "GiST child outside parent bound");
+    walk.page?.(page);
+    if (probe && !node.leaf) probe.counts.interior++;
+    const parts: Uint8Array[] = [];
+    for (const it of node.items) {
+      if (copy) parts.push(be16(it.raw.length), it.raw);
+      if (it.skey !== null) {
+        if (probe && tupleLeafMatches(it.bound, probe.query, probe.strats))
+          probe.keys.push(it.skey.slice());
+        walk.leaf?.(joinBytes([it.raw, it.skey]));
+        if (copy) parts.push(be16(it.skey.length), it.skey);
+      } else if (!probe || tupleDescend(it.bound, probe.query, probe.strats)) {
+        const child = yield* visit(it.child!, depth + 1, it.bound);
+        if (copy) {
+          parts.push(be32(child.page));
+          if (copy.tagLen !== 0) parts.push(child.tag.subarray(0, copy.tagLen));
+        }
+      }
     }
-    return;
+    if (!copy) return ref;
+    const pageNo = copy.alloc();
+    const newTag = copy.emit({
+      pageNo,
+      pageType: pg.pageType,
+      itemCount: pg.itemCount,
+      payload: joinBytes(parts),
+    });
+    return { page: pageNo, tag: newTag };
   }
-  if (pageType === PAGE_GIST_INTERIOR) {
-    const children: { page: number; tag: Uint8Array }[] = [];
-    for (let i = 0; i < itemCount; i++) {
-      const blen = readU16(payload, cur);
-      takeBytes(payload, cur, blen); // skip the union bound
-      const page = readU32(payload, cur);
-      const ctag = tagLen === 0 ? NO_GIST_TAG : takeBytes(payload, cur, tagLen).slice();
-      if (page === 0 && ctag.some((b) => b !== 0))
-        throw engineError("data_corrupted", "a pointer to no page carries a tag");
-      children.push({ page, tag: ctag });
-    }
-    for (const c of children)
-      yield* readGistLeafKeysSteps(read, c.page, out, seen, depth + 1, c.tag, tagLen);
-    return;
-  }
-  throw engineError("data_corrupted", "expected a GiST node page");
+  return yield* visit(tree.root, 1, null);
 }
 
 function readU16(buf: Uint8Array, cur: { pos: number }): number {

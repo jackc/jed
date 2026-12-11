@@ -94,11 +94,16 @@ func gistOpclassFor(ty dataType) gistOpclass {
 	return gistOpclass{scalar: true}
 }
 
-// gistOpclassesFor returns the per-column opclasses of a GiST index (one per indexed column).
-func gistOpclassesFor(cols []int, columns []catColumn) []gistOpclass {
-	ops := make([]gistOpclass, len(cols))
-	for i, ci := range cols {
-		ops[i] = gistOpclassFor(columns[ci].Type)
+// gistOps resolves the bound codecs for a stored index. A stale opclass
+// still uses host framing, but its replacement must never see stored bytes.
+func (idx *indexDef) gistOps(columns []catColumn) []gistOpclass {
+	current := opclassDepsCurrent(columns, idx)
+	ops := make([]gistOpclass, len(idx.Keys))
+	for i, key := range idx.Keys {
+		ops[i] = gistOpclassFor(columns[key.Col].Type)
+		if !current && ops[i].host != nil {
+			ops[i].host = missingHostGist
+		}
 	}
 	return ops
 }
@@ -278,6 +283,7 @@ type gistChildEntry struct {
 // gistNode is a leaf of row entries or an interior of child entries (each carrying its subtree's
 // covering union as its bound). Unlike the ordered B-tree, an interior holds ONE bound per child.
 type gistNode struct {
+	disk     *gistDiskNode // an immutable on-disk node; entries are decoded on descent
 	leaf     bool
 	entries  []gistLeafEntry  // when leaf
 	children []gistChildEntry // when interior
@@ -286,7 +292,8 @@ type gistNode struct {
 // gistTree is an operation-deterministic GiST R-tree over one or more columns.
 type gistTree struct {
 	root *gistNode
-	len  int
+	len  int // -1 for a nonempty disk tree whose count is unknown
+	ops  []gistOpclass
 }
 
 func newGistTree() *gistTree { return &gistTree{root: &gistNode{leaf: true}, len: 0} }
@@ -319,8 +326,10 @@ func (t *gistTree) insert(ops []gistOpclass, bound []gistBound, skey []byte) {
 // consistent; recheck the exact operators at the leaf). query and strats are one entry per indexed
 // column. Returns (storage keys, nodesVisited, interiorVisited) — nodesVisited (interior + leaf) is
 // the page_read charge, interiorVisited the gist_descent charge (gist.md §9).
-func (t *gistTree) search(query []gistQuery, strats []gistStrategy) (out [][]byte, nodes, interior int) {
-	gistSearchNode(t.root, query, strats, &out, &nodes, &interior)
+func (t *gistTree) search(query []gistQuery, strats []gistStrategy, meter *costMeter) (out [][]byte, nodes, interior int, err error) {
+	probe := newGistProbe(meter)
+	defer probe.charge.releaseAll()
+	err = gistSearchNode(t.root, query, strats, &out, &nodes, &interior, &probe)
 	return
 }
 
@@ -417,12 +426,16 @@ func gistSubtreeMinSkey(node *gistNode) []byte {
 	return min
 }
 
+func gistLeafCmp(a, b gistLeafEntry) int {
+	if c := gistTupleCmp(a.bound, b.bound); c != 0 {
+		return c
+	}
+	return bytes.Compare(a.skey, b.skey)
+}
+
 func gistSortLeaf(entries []gistLeafEntry) {
 	sort.SliceStable(entries, func(i, j int) bool {
-		if c := gistTupleCmp(entries[i].bound, entries[j].bound); c != 0 {
-			return c < 0
-		}
-		return bytes.Compare(entries[i].skey, entries[j].skey) < 0
+		return gistLeafCmp(entries[i], entries[j]) < 0
 	})
 }
 
@@ -451,7 +464,9 @@ func gistDescendComp(union gistBound, query gistQuery, strat gistStrategy) bool 
 	case gistEqual:
 		return bytes.Compare(union.smin, query.skey) <= 0 && bytes.Compare(query.skey, union.smax) <= 0
 	case gistHost:
-		return union.host.consistent(union.hb, query.hostSym, query.hostQ)
+		// An opaque interior written without a registered Union has no
+		// covering bound. Descend and recheck each leaf.
+		return len(union.hb) == 0 || union.host.consistent(union.hb, query.hostSym, query.hostQ)
 	}
 	return false
 }
@@ -499,7 +514,11 @@ func gistLeafMatches(bound []gistBound, query []gistQuery, strats []gistStrategy
 	return true
 }
 
-func gistSearchNode(node *gistNode, query []gistQuery, strats []gistStrategy, out *[][]byte, nodes, interior *int) {
+func gistSearchNode(ref *gistNode, query []gistQuery, strats []gistStrategy, out *[][]byte, nodes, interior *int, probe *gistProbe) error {
+	node, err := probe.load(ref)
+	if err != nil {
+		return err
+	}
 	*nodes++
 	if node.leaf {
 		for i := range node.entries {
@@ -507,14 +526,17 @@ func gistSearchNode(node *gistNode, query []gistQuery, strats []gistStrategy, ou
 				*out = append(*out, node.entries[i].skey)
 			}
 		}
-		return
+		return nil
 	}
 	*interior++
 	for i := range node.children {
 		if gistDescend(node.children[i].bound, query, strats) {
-			gistSearchNode(node.children[i].node, query, strats, out, nodes, interior)
+			if err := gistSearchNode(node.children[i].node, query, strats, out, nodes, interior, probe); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
 // ---- on-disk node codec (gist.md §4.1) -------------------------------------------------------
@@ -543,10 +565,14 @@ func serializeGistTree(t *gistTree, ops []gistOpclass, alloc func() uint32, emit
 // an interior entry carries after its child page when tagLen is 16 (an encrypted file —
 // spec/fileformat/encrypted.md §2). Returns the root page and its tag.
 func serializeGistTreeTagged(t *gistTree, ops []gistOpclass, tagLen int, alloc func() uint32, emit func(gistPage) (pageTag, error)) (pageRef, error) {
-	return gistSerializeNode(t.root, ops, tagLen, alloc, emit)
+	return gistSerializeNode(t.root, ops, tagLen, alloc, emit, map[uint32]bool{})
 }
 
-func gistSerializeNode(node *gistNode, ops []gistOpclass, tagLen int, alloc func() uint32, emit func(gistPage) (pageTag, error)) (pageRef, error) {
+func gistSerializeNode(ref *gistNode, ops []gistOpclass, tagLen int, alloc func() uint32, emit func(gistPage) (pageTag, error), seen map[uint32]bool) (pageRef, error) {
+	node, err := ref.loadOnce(seen)
+	if err != nil {
+		return pageRef{}, err
+	}
 	if node.leaf {
 		var payload []byte
 		for i := range node.entries {
@@ -563,7 +589,7 @@ func gistSerializeNode(node *gistNode, ops []gistOpclass, tagLen int, alloc func
 	// Children first (post-order), in the node's canonical entry order.
 	childPages := make([]pageRef, len(node.children))
 	for i := range node.children {
-		pg, err := gistSerializeNode(node.children[i].node, ops, tagLen, alloc, emit)
+		pg, err := gistSerializeNode(node.children[i].node, ops, tagLen, alloc, emit, seen)
 		if err != nil {
 			return pageRef{}, err
 		}
@@ -615,126 +641,35 @@ func decodeGistLeafKey(ops []gistOpclass, key []byte) ([]gistBound, []byte, erro
 	return b, append([]byte(nil), key[pos:]...), nil
 }
 
-// buildGistFromLeafKeys builds the persisted R-tree from the index store's leaf keys. The keys are
+// buildGistFromStore builds the canonical R-tree from the index store's leaf keys. The keys are
 // decoded and inserted in CANONICAL order (gistTupleCmp, ties by storage key), so the tree is a pure
 // function of the leaf SET — content-deterministic, independent of the original mutation order
 // (gist.md §3); the cross-core / golden round-trip property the build relies on.
-func buildGistFromLeafKeys(ops []gistOpclass, keys [][]byte) (*gistTree, error) {
-	type entry struct {
-		bound []gistBound
-		skey  []byte
-	}
-	entries := make([]entry, 0, len(keys))
-	for _, k := range keys {
-		bound, skey, err := decodeGistLeafKey(ops, k)
-		if err != nil {
+func buildGistFromStore(ops []gistOpclass, store *tableStore) (*gistTree, error) {
+	var entries []gistLeafEntry
+	if store != nil {
+		// Retain only the decoded canonical-sort input. Whole-store row and raw key
+		// arrays would duplicate the material already held by the leaf store.
+		if err := store.ScanRange(unboundedBound(), func(k []byte, _ storedRow) (bool, error) {
+			bound, skey, err := decodeGistLeafKey(ops, k)
+			if err != nil {
+				return false, err
+			}
+			entries = append(entries, gistLeafEntry{bound: bound, skey: skey})
+			return true, nil
+		}); err != nil {
 			return nil, err
 		}
-		entries = append(entries, entry{bound: bound, skey: skey})
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
-		if c := gistTupleCmp(entries[i].bound, entries[j].bound); c != 0 {
-			return c < 0
-		}
-		return bytes.Compare(entries[i].skey, entries[j].skey) < 0
+		return gistLeafCmp(entries[i], entries[j]) < 0
 	})
 	t := newGistTree()
+	t.ops = ops
 	for _, e := range entries {
 		t.insert(ops, e.bound, e.skey)
 	}
 	return t, nil
-}
-
-// gistLeafKeysOf flattens a tree back to its leaf keys (gistLeafKey per row) — used on load to
-// rebuild the index store from the persisted R-tree. Order is irrelevant (the store re-sorts).
-func gistLeafKeysOf(t *gistTree, ops []gistOpclass) [][]byte {
-	out := make([][]byte, 0, t.len)
-	gistCollectLeafKeys(t.root, ops, &out)
-	return out
-}
-
-func gistCollectLeafKeys(node *gistNode, ops []gistOpclass, out *[][]byte) {
-	if node.leaf {
-		for i := range node.entries {
-			*out = append(*out, gistLeafKey(ops, node.entries[i].bound, node.entries[i].skey))
-		}
-		return
-	}
-	for i := range node.children {
-		gistCollectLeafKeys(node.children[i].node, ops, out)
-	}
-}
-
-// readGistLeafKeys walks a persisted GiST R-tree (rooted at root, page types 5/6), collecting each
-// leaf's leaf key (bound ‖ skey — the tuple's self-delimiting bound bytes concatenated with the
-// storage key). OPCLASS-AGNOSTIC: the whole bound blob is copied verbatim (single- or multi-column),
-// so no element type is needed. read returns one page's (pageType, itemCount, payload). seen holds
-// the pages already walked: a page reached twice is a misdirected child pointer (data_corrupted), not
-// a reason to recurse without bound.
-func readGistLeafKeys(read func(pageRef) (byte, uint32, []byte, error), pageNo pageRef, pcap pageCap, out *[][]byte, seen map[uint32]bool, depth int) error {
-	if depth > maxTreeDepth {
-		return newError(DataCorrupted, "GiST tree deeper than any valid tree")
-	}
-	if seen[pageNo.page] {
-		return newError(DataCorrupted, "GiST page reached twice")
-	}
-	seen[pageNo.page] = true
-	pageType, n, payload, err := read(pageNo)
-	if err != nil {
-		return err
-	}
-	if err := checkGistItemCount(n); err != nil {
-		return err
-	}
-	pos := 0
-	switch pageType {
-	case pageGistLeaf:
-		for i := uint32(0); i < n; i++ {
-			blen, err := gistReadU16(payload, &pos)
-			if err != nil {
-				return err
-			}
-			bound, err := gistTakeBytes(payload, &pos, blen)
-			if err != nil {
-				return err
-			}
-			slen, err := gistReadU16(payload, &pos)
-			if err != nil {
-				return err
-			}
-			skey, err := gistTakeBytes(payload, &pos, slen)
-			if err != nil {
-				return err
-			}
-			key := append(append([]byte(nil), bound...), skey...)
-			*out = append(*out, key)
-		}
-		return nil
-	case pageGistInterior:
-		children := make([]pageRef, 0, n)
-		for i := uint32(0); i < n; i++ {
-			blen, err := gistReadU16(payload, &pos)
-			if err != nil {
-				return err
-			}
-			if _, err := gistTakeBytes(payload, &pos, blen); err != nil { // skip the union bound
-				return err
-			}
-			cp, err := readPageRef(payload, &pos, pcap)
-			if err != nil {
-				return err
-			}
-			children = append(children, cp)
-		}
-		for _, cp := range children {
-			if err := readGistLeafKeys(read, cp, pcap, out, seen, depth+1); err != nil {
-				return err
-			}
-		}
-		return nil
-	default:
-		return newError(DataCorrupted, "expected a GiST node page")
-	}
 }
 
 func gistReadU16(buf []byte, pos *int) (int, error) {

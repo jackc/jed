@@ -1705,7 +1705,7 @@ module SimGen
           return read_on(@writer, read_sql(@rng.pick(mvs)))
         end
         t = pick_table or return
-        read_on(@writer, read_sql(t.name))
+        read_on(@writer, gist_probe_sql(t) || read_sql(t.name))
         return
       end
       return if @readers.empty?
@@ -1715,6 +1715,22 @@ module SimGen
       return if names.empty?
 
       read_on(sid, read_sql(@rng.pick(names)))
+    end
+
+    # Compare an indexed probe with per-row evaluation inside the same writer
+    # snapshot, including edits made after reopening a file.
+    def gist_probe_sql(table)
+      candidates = table.indexes.sort.filter_map do |_, (col, _, am, where)|
+        next unless am == true && where.nil?
+        table.cols.find { |name, type, _| name == col && %w[i32range band64].include?(type) }
+      end
+      return if candidates.empty? || !@rng.chance(500)
+
+      name, type, = @rng.pick(candidates)
+      key = @rng.range(1, 500)
+      predicate = type == "i32range" ? "#{name} && i32range(#{key},#{key + 1})" : "#{name} = '#{key}'::band64"
+      "SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM #{table.name} WHERE #{predicate}) <> " \
+        "(SELECT count(CASE WHEN #{predicate} THEN 1 END) FROM #{table.name})"
     end
 
     # The sorting and grouping shapes spill under a small work_mem, so a spill fault may arm them.

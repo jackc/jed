@@ -13,6 +13,8 @@
 import type { Unfetched, Value } from "./value.ts";
 import { type Cap, NO_TAG } from "./cap.ts";
 import type { ColType } from "./catalog.ts";
+import { engineError } from "./errors.ts";
+import { type DiskGist, walkDiskGistSteps } from "./gist.ts";
 import {
   decodedLeafCopy,
   decodedRows,
@@ -103,6 +105,9 @@ class PagedSource implements LeafSource {
 // TableStore holds one table's rows, keyed by encoded primary key.
 export class TableStore {
   private rows: PMap;
+  // A committed GiST tree owns the keys in place of the flat writer map.
+  // A clone shares the descriptor until its first actual edit.
+  diskGist: DiskGist | null = null;
   // nextRowid is the next synthetic rowid for a table with no primary key. Monotonic —
   // never reused, so a DELETE-then-INSERT cannot collide with a freed key. Unused for
   // tables with a primary key. Reconstructed on load (spec/fileformat).
@@ -172,6 +177,7 @@ export class TableStore {
       this.paging,
       this.shape.keyLen,
     );
+    store.diskGist = this.diskGist;
     store.staged = this.staged;
     store.stagedKeys = this.stagedKeys.clone();
     store.net = this.net;
@@ -329,6 +335,24 @@ export class TableStore {
     return recordFootprint(this.colTypes, key, row, this.cap, this.compressMemo());
   }
 
+  installDiskGist(tree: DiskGist): void {
+    this.diskGist = tree;
+    this.rows = new PMap();
+  }
+
+  // Reconstruct only the writer's copy. Keep staged bytes and net-staging
+  // keys untouched and retain the old root if validation or I/O fails.
+  private *restoreGistSteps(tree: DiskGist): Steps<void> {
+    const flat = new TableStore(this.cap, []);
+    yield* walkDiskGistSteps(tree, {
+      leaf: (key) => {
+        if (!flat.insert(key, [])) throw engineError("data_corrupted", "duplicate GiST leaf key");
+      },
+    });
+    this.rows = flat.rows;
+    this.diskGist = null;
+  }
+
   // insert adds a row under its encoded key. Returns false if the key already exists
   // (primary-key uniqueness); the caller decides how to surface that. May fault the target leaf
   // through the buffer pool (an I/O error then throws).
@@ -337,6 +361,7 @@ export class TableStore {
   }
 
   *insertSteps(key: Uint8Array, row: Row): Steps<boolean> {
+    if (this.diskGist !== null) yield* this.restoreGistSteps(this.diskGist);
     const src = this.leafSrc();
     if ((yield* this.rows.getSteps(key, src)) !== undefined) return false;
     const [weight, stored] = this.weight(key, row);
@@ -382,6 +407,7 @@ export class TableStore {
   }
 
   *removeSteps(key: Uint8Array): Steps<boolean> {
+    if (this.diskGist !== null) yield* this.restoreGistSteps(this.diskGist);
     const removed = yield* this.rows.deleteSteps(key, this.cap, this.writeShape(), this.leafSrc());
     if (removed) this.unstage(key);
     return removed;

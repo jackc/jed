@@ -555,6 +555,10 @@ A GiST index stores a tree of bounding keys, so it can answer questions an order
 above all **range overlap and containment**. It is also what backs an
 [`EXCLUDE` constraint](../tables/#exclusion-constraints).
 
+Opening a database loads each GiST root reference. Queries read the pages they visit.
+If a page is damaged, a query can report `XX001` when it first reaches that page.
+Use an integrity check to examine the entire index.
+
 <LiveSql seed={gistSeed} query={gistQuery} rows={6} />
 
 - **Range columns** — the planner considers the index for `col && Q` (overlaps) and `col @> Q`

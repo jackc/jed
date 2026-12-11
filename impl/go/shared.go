@@ -954,6 +954,7 @@ func (st *storage) commitFile(snap *snapshot, write incrementalWrite, live liveC
 	}); err != nil {
 		return false, err
 	}
+	snap.publishGistRoots(write.gistRoots)
 	if st.recordCommits {
 		st.lastMeta = sealed
 		st.lastWritten = st.lastWritten[:0]
@@ -1026,6 +1027,7 @@ func (st *storage) commitInMemory(snap *snapshot, write incrementalWrite, canRec
 	}); err != nil {
 		return err
 	}
+	snap.publishGistRoots(write.gistRoots)
 	return st.adoptStagedLocked(snap, newStagedCommit("", write), canReclaim)
 }
 
@@ -1085,7 +1087,7 @@ func (st *storage) admitFile(write incrementalWrite, budget *budgetCtx) (liveCou
 	var live liveCount
 	var err error
 	if st.incrActive() {
-		live, st.incr.tree, err = st.live.afterIDs(write, budget.prev, st.paging)
+		live, st.incr.tree, err = st.live.afterIDs(write, budget.prev, st.paging, st.incr.known)
 	} else {
 		live, err = st.live.after(write, budget.prev, st.paging)
 	}
@@ -1604,6 +1606,7 @@ func (st *storage) stageInMemoryLocked(snap *snapshot, budget *budgetCtx, name s
 	}); err != nil {
 		return stagedCommit{}, err
 	}
+	snap.publishGistRoots(write.gistRoots)
 	snap.demoteCleanLeaves()
 	return newStagedCommit(name, write), nil
 }

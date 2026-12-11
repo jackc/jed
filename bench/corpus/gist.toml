@@ -1,0 +1,11 @@
+# A compact source image excludes recovery work from the first open.
+warmup = 3
+samples = 11
+setup = [
+  "CREATE TABLE points (id i32 PRIMARY KEY, v i32)",
+  "INSERT INTO points SELECT i, i FROM generate_series(1, 2000) AS s(i)",
+  "CREATE INDEX points_v ON points USING gist(v)",
+  "CREATE TABLE notes (id i32 PRIMARY KEY)"
+]
+probe = "SELECT id FROM points WHERE v = 1000"
+answer = "1000"

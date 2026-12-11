@@ -73,7 +73,9 @@ pub(crate) use autoname::*;
 mod create_table_as;
 mod ddl;
 mod generated;
-pub(crate) use ddl::{IndexDeriveSkip, rexpr_calls_host, rexpr_calls_host_callback};
+pub(crate) use ddl::{
+    IndexDeriveSkip, opclass_deps_current, rexpr_calls_host, rexpr_calls_host_callback,
+};
 pub(crate) use generated::*;
 mod index_dependencies;
 pub(crate) use index_dependencies::*;
@@ -547,16 +549,9 @@ pub struct Snapshot {
     /// (`db.set_default_collation`); persisted as the `is_default` flag bit on that collation's
     /// `entry_kind = 3` snapshot, restored on load. `C` ⇒ no snapshot carries the bit.
     default_collation: Option<String>,
-    /// Each GiST index's **resident R-tree** (spec/design/gist.md §4.1), keyed by the exact
-    /// index name. The leaf-key store (`index_stores`) stays the maintained source of truth (so all
-    /// insert/update/delete index maintenance is reused, gist.md §4.1); this tree is the acceleration
-    /// structure the planner descends. Rebuilt **canonically** (`build_from_leaf_keys` — content-
-    /// deterministic, a pure function of the leaf SET, gist.md §3) at every mutating statement and on
-    /// load, so a committed snapshot always carries a fresh, cross-core-identical tree a SELECT can
-    /// descend lock-free (the immutable-snapshot read path, §3). `Arc` so a snapshot clone stays O(1)
-    /// (the tree is replaced wholesale on rebuild, never mutated in place). The on-disk form is the
-    /// persisted R-tree (page types 5/6); this in-memory tree is rebuilt from the loaded leaf store.
-    gist_trees: std::sync::Arc<HashMap<String, std::sync::Arc<crate::gist::GistTree>>>,
+    /// Statement-visible GiST trees survive a writer's private leaf-store changes.
+    /// A published disk root carries the authenticated pager for its snapshot.
+    gist_trees: std::sync::Arc<HashMap<String, crate::gist::disk::GistIndex>>,
     /// This snapshot's domain paging context — the pager a store created IN-SESSION
     /// (`put_table_resolved` / `put_index_store` / `put_index`) binds at creation, so it joins the
     /// post-commit residency flip (`demote_clean_leaves`) instead of staying a fully-resident decoded

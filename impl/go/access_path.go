@@ -3833,12 +3833,15 @@ func (db *engine) gistBoundRows(scope *string, tableName string, gb *gistBoundPl
 		entries, p, sl, e := store.ScanWithUnits(mask)
 		return entries, p, sl, 0, e
 	}
-	// Descend the resident R-tree (rebuilt at each mutating statement, gist.md §3/§4.1) — no per-query
-	// build. page_read per node touched + gist_descent per interior node.
+	// Charge page_read per node visited and gist_descent per interior node.
 	var skeys [][]byte
 	if tree := snap.gistTreeFor(gb.nameKey); tree != nil {
 		nodes, interior := 0, 0
-		skeys, nodes, interior = tree.search(gq, strats)
+		var err error
+		skeys, nodes, interior, err = tree.search(gq, strats, meter)
+		if err != nil {
+			return nil, 0, 0, 0, err
+		}
 		pages += nodes
 		meter.Charge(costs.GistDescent * int64(interior))
 	}

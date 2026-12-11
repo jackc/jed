@@ -3100,7 +3100,7 @@ impl Engine {
                 let Some(tree) = snap.gist_tree(&chk.rindex.name) else {
                     return Ok(None);
                 };
-                let hits = tree.search(query, strats).0;
+                let hits = tree.search(query, strats, None)?.0;
                 let Some(probe_row) = probe_row.as_ref().filter(|_| !chk.recheck.is_empty()) else {
                     return Ok(hits
                         .into_iter()

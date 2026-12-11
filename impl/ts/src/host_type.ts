@@ -1909,9 +1909,8 @@ export class HostGinEntry {
 
 // MISSING_HOST_GIST is the opclass of a GiST index over a host type whose opclass this environment
 // does not provide (an unavailable type, or one registered without an opclass): its bounds decode,
-// but it has no routines, so no resident tree is built and the index is never used (§9). A commit
-// still rewrites the R-tree from its unchanged leaf entries, with every interior bound empty — the
-// empty union.
+// but it has no routines, so no resident tree is built and the index is never used (§9). A copy
+// carries the encoded bounds through unchanged without invoking the unavailable opclass.
 export const MISSING_HOST_GIST: HostGistEntry = new HostGistEntry(
   "",
   [],

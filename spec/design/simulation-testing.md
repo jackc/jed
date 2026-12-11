@@ -630,6 +630,11 @@ table the transaction changed becomes *maybe*: its next use re-establishes it id
 table also re-creates them (`CREATE MATERIALIZED VIEW IF NOT EXISTS`) and refreshes each, which
 settles whether it is populated; only a populated materialized view of a certain table is read.
 
+Writer reads of a single-column range or `band64` GiST index can compare the filtered count
+with the count obtained by evaluating its predicate for each row. The driver fails a run if
+a successful `gist_count_mismatch` query returns a row. A regression also probes a pinned
+reader across committed edits and restores both compacted and page-identical backups.
+
 Other commits are just as uncertain, and the model merges them the same way:
 
 - **A crash under `synchronous = off`.** An acknowledged relaxed commit is durable only once a flush

@@ -841,7 +841,7 @@ A `range_col && Q` / `range_col @> Q` over a **GiST-indexed** range column
 ([gist.md §5](gist.md)), or a `scalar_col = Q` over a **GiST-indexed** fixed-width scalar column
 (the scalar `=` opclass, [gist.md §6](gist.md)), bounds the scan when `Q` is constant, or a bare
 earlier-sibling column in the join-INL form below. The planner **descends the index's
-resident R-tree**, visiting only the children whose bounding union is `consistent` with the query (for
+R-tree**, visiting only the children whose bounding union is `consistent` with the query (for
 `=`, whose `[min,max]` key-byte interval brackets the query key). In place of the full-scan block it
 accrues:
 
@@ -854,7 +854,7 @@ accrues:
 - the residual `operator_eval` of the always-rechecked `&&`/`@>`/`=` per candidate, and `row_produced`
   per emitted row.
 
-The count is byte-identical across cores: the resident tree is rebuilt **canonically** from the leaf
+The count is byte-identical across cores: the tree is built **canonically** from the leaf
 set (`build_from_leaf_keys` — content-deterministic, gist.md §3), so the nodes-visited and the
 `gist_descent` charge are a pure function of `(query, row set)`, independent of insertion order or
 medium (in-memory vs reopened file). With a non-blocking `LIMIT`, the R-tree descent still completes

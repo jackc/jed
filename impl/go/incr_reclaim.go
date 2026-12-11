@@ -317,13 +317,25 @@ func mergeSortedU32(a, b []uint32) []uint32 {
 	return append(out, b[j:]...)
 }
 
-// afterIDs is liveCount.after that also returns the orphaned B-tree and overflow page ids.
-func (lc liveCount) afterIDs(write incrementalWrite, prev *snapshot, paging *sharedPaging) (liveCount, []uint32, error) {
+// afterIDs also lists the orphaned tree and overflow pages. As before,
+// a foreign commit's wholesale pages count toward the delta but stay
+// off the incremental free list until its next rebuild.
+func (lc liveCount) afterIDs(write incrementalWrite, prev *snapshot, paging *sharedPaging, known bool) (liveCount, []uint32, error) {
 	ids, err := orphanedTreePageIDs(prev, write.kept, write.sharedChains, paging, paging.cap())
 	if err != nil {
 		return liveCount{}, nil, err
 	}
-	live := int64(lc.live) + int64(len(write.pages)) + int64(write.retained) - int64(lc.gist) - int64(len(ids))
+	var unlisted int64
+	if err := lc.walkLoadedGist(func(id uint32) {
+		if known {
+			ids = append(ids, id)
+		} else {
+			unlisted++
+		}
+	}); err != nil {
+		return liveCount{}, nil, err
+	}
+	live := int64(lc.live) + int64(len(write.pages)) + int64(write.retained) - int64(lc.gist) - int64(len(ids)) - unlisted
 	if live < 0 || live > 1<<32-1 {
 		return liveCount{}, nil, newError(DataCorrupted, "live page count out of range")
 	}

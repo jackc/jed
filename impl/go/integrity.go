@@ -765,7 +765,7 @@ func (k *integrityChecker) checkIndex(table *catTable, store *tableStore, colls 
 	var entries uint64
 	var gistOps []gistOpclass
 	if def.Kind == indexGist {
-		gistOps = gistOpclassesFor(def.columnOrdinals(), table.Columns)
+		gistOps = def.gistOps(table.Columns)
 		walk := &integrityGist{k: k, object: def.Name, ops: gistOps, leafDepth: -1, readable: true}
 		if !k.gistKnown {
 			walk.readable = false
@@ -903,7 +903,7 @@ func (k *integrityChecker) resolveForAgreement(table *catTable, def indexDef) (r
 	}
 	// A GiST index over a host type whose opclass this environment does not provide: its entries
 	// cannot be derived (host-types.md §9).
-	if def.Kind == indexGist && !gistOpsUsable(gistOpclassesFor(def.columnOrdinals(), table.Columns)) {
+	if def.Kind == indexGist && !gistOpsUsable(def.gistOps(table.Columns)) {
 		return resolvedIndex{}, IntegritySkipMissingHostType, nil
 	}
 	// Nor from a host opclass other than the one that built them (builtin-registration.md §7 step 7c).
@@ -1037,7 +1037,7 @@ func (k *integrityChecker) gistSearch(ops []gistOpclass, ref pageRef, bound []gi
 			}
 			continue
 		}
-		if !gistBoundContains(it.bound, bound) {
+		if !nativeGistBoundsContain(it.bound, bound) {
 			continue
 		}
 		ok, err := k.gistSearch(ops, it.child, bound, boundBytes, key, depth+1)
@@ -1591,14 +1591,9 @@ func (w *integrityGist) visit(ref pageRef, depth int, parent []gistBound) error 
 			}
 		}
 	}
-	if parent != nil {
-		for _, it := range items {
-			if !gistBoundContains(parent, it.bound) {
-				if err := w.k.add(IntegrityGistBoundsViolation, w.object, integrityPage(ref.page), nil, "a bound lies outside its parent's bound for this page"); err != nil {
-					return err
-				}
-				break
-			}
+	if parent != nil && !validGistChildBounds(parent, items) {
+		if err := w.k.add(IntegrityGistBoundsViolation, w.object, integrityPage(ref.page), nil, "a bound lies outside its parent's bound for this page"); err != nil {
+			return err
 		}
 	}
 	if leaf {
@@ -1644,15 +1639,17 @@ func parseIntegrityGist(pg page, pcap pageCap, ops []gistOpclass) ([]integrityGi
 		if err != nil {
 			return nil, true, err
 		}
-		at := 0
-		bound, err := readBoundTuple(ops, raw, &at)
-		if err != nil {
-			return nil, true, err
+		it := integrityGistItem{raw: raw}
+		if ops != nil {
+			at := 0
+			it.bound, err = readBoundTuple(ops, raw, &at)
+			if err != nil {
+				return nil, true, err
+			}
+			if at != len(raw) {
+				return nil, true, newError(DataCorrupted, "GiST bound has trailing bytes")
+			}
 		}
-		if at != len(raw) {
-			return nil, true, newError(DataCorrupted, "GiST bound has trailing bytes")
-		}
-		it := integrityGistItem{raw: raw, bound: bound}
 		if leaf {
 			sn, err := gistReadU16(payload, &pos)
 			if err != nil {
@@ -1664,22 +1661,56 @@ func parseIntegrityGist(pg page, pcap pageCap, ops []gistOpclass) ([]integrityGi
 		} else if it.child, err = readPageRef(payload, &pos, pcap); err != nil {
 			return nil, true, err
 		}
+		if leaf && ops != nil && len(items) > 0 {
+			prev := items[len(items)-1]
+			if gistLeafCmp(gistLeafEntry{prev.bound, prev.skey}, gistLeafEntry{it.bound, it.skey}) >= 0 {
+				return nil, true, newError(DataCorrupted, "GiST leaf entries are not strictly ordered")
+			}
+		}
 		items = append(items, it)
 	}
 	return items, true, nil
 }
 
-// gistBoundContains reports whether tuple bound outer contains inner, per component: a range `@>`
-// (anything contains empty, empty contains only empty); a scalar's [min, max] key bytes bytewise.
-func gistBoundContains(outer, inner []gistBound) bool {
+// A writer constructs a host parent bound by folding the child's entries in slot
+// order. Replaying that fold works even when a union includes extra information
+// such as a merge count. A legacy opaque rewrite can leave an empty interior
+// bound, which carries no assertion, and unavailable routines cannot be invoked.
+func validGistChildBounds(parent []gistBound, items []integrityGistItem) bool {
+	if len(items) == 0 {
+		return false
+	}
+	for _, item := range items {
+		if !nativeGistBoundsContain(parent, item.bound) {
+			return false
+		}
+	}
+	for col, p := range parent {
+		if !p.host.usable() || len(p.hb) == 0 {
+			continue
+		}
+		u := items[0].bound[col]
+		for _, other := range items[1:] {
+			if len(u.hb) == 0 || len(other.bound[col].hb) == 0 {
+				u.hb = nil
+				break
+			}
+			u = gistCompUnion(u, other.bound[col])
+		}
+		if len(u.hb) != 0 && !bytes.Equal(p.hb, u.hb) {
+			return false
+		}
+	}
+	return true
+}
+
+// nativeGistBoundsContain checks native components. A general host union
+// need not be idempotent, so the per-key integrity search descends through
+// opaque bounds and the physical walk checks their whole fold instead.
+func nativeGistBoundsContain(outer, inner []gistBound) bool {
 	for i := range outer {
 		a, b := outer[i], inner[i]
 		if a.host != nil {
-			// A host bound covers another when their union is the outer bound itself (an
-			// unavailable opclass, whose routines are unknown, is not checked).
-			if a.host.usable() && len(a.hb) > 0 && !bytes.Equal(a.host.union(a.hb, b.hb), a.hb) {
-				return false
-			}
 			continue
 		}
 		if a.rng != nil || b.rng != nil {

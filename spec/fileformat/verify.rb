@@ -3811,6 +3811,10 @@ MALFORMED_FK_TYPE_TABLES = [
   { name: "p", columns: [col("pid", "i32", pk: true)], rows: [] }
 ].freeze
 
+# Keep the same seven keys but enough heap rows for an indexed probe to win
+# over a table scan. A NULL key never enters the R-tree.
+GIST_PROBE_TABLE = GIST_RANGE_TABLE.merge(rows: GIST_RANGE_TABLE[:rows] + (1001..1060).map { |id| [id, nil] }).freeze
+
 MALFORMED_FIXTURES = [
   { file: "malformed_leaf_directory.jed", page_size: 256, tables: [MALFORMED_PK_TABLE],
     malformed: :leaf_directory, reject: true },
@@ -3818,9 +3822,9 @@ MALFORMED_FIXTURES = [
     malformed: :wrong_tree_leaf, reject: true },
   { file: "malformed_interior_cycle.jed", page_size: 256, tables: [MALFORMED_PK_TABLE],
     malformed: :interior_cycle, reject: true },
-  { file: "malformed_gist_empty.jed", page_size: 256, tables: [GIST_RANGE_TABLE],
+  { file: "malformed_gist_empty.jed", page_size: 256, tables: [GIST_PROBE_TABLE],
     malformed: :gist_empty, reject: true },
-  { file: "malformed_gist_overfull.jed", page_size: 256, tables: [GIST_RANGE_TABLE],
+  { file: "malformed_gist_overfull.jed", page_size: 256, tables: [GIST_PROBE_TABLE],
     malformed: :gist_overfull, reject: true },
   { file: "malformed_decimal_group.jed", page_size: 256, tables: [DECIMAL_TABLE],
     malformed: :decimal_group, reject: true },
@@ -7684,7 +7688,7 @@ def malformed_fixture_image(fx)
     require_relative "integrity"
     root = integrity_roots(image, ps).fetch("t_r_gist")
     if fx[:malformed] == :gist_empty
-      # An empty interior root would make every indexed row disappear on open.
+      # An empty interior root would silently suppress every hit during a probe.
       set_page_u32(image, ps, root, 4, 0)
     else
       # Five well-framed entries fit comfortably on one page but exceed the GiST fanout.

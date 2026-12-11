@@ -823,6 +823,7 @@ function* commitFileSteps(
     db.liveAtCompaction = plan.newLive;
     db.freeGenTxid = plan.newGen;
     db.live = live;
+    snap.publishGist(write.diskGist);
     // Deferral (deferred-interior.md §9): the list this commit published stays installed.
     published = true;
     if (incr !== null && db.incr!.unknownBefore) {
@@ -858,6 +859,7 @@ function commitInMemory(
   const meta = metaPage(db.pageSize, snap.txid, write.rootPage, write.pageCount, 0, 0);
   paging.writeBlock(Number(snap.txid & 1n), meta);
   paging.sync();
+  snap.publishGist(write.diskGist);
   adoptStaged(db, snap, stagedFromWrite("", write), canReclaim);
 }
 
@@ -978,6 +980,7 @@ export function stageInMemory(
   }
   // No meta write, no sync: never reopened, no durability barrier.
   snap.catGrew = false; // the commit is planned and written; the fact was its plan's
+  snap.publishGist(write.diskGist);
   snap.demoteCleanLeaves();
   return stagedFromWrite(name, write);
 }

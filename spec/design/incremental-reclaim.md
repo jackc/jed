@@ -62,10 +62,10 @@ Commit `N`'s **orphan set** is every page reachable from `N−1`'s meta that `N`
 Items 1–3 are live pages of `N−1`; 4–5 are its non-live dependencies. The sets are disjoint from each
 other and from `N−1`'s free list.
 
-The ids of 2, 3 and 5 are not derivable from `N`'s snapshot, so the writer keeps them from the commit
-that wrote them. At open they come from what the load reads anyway: the catalog chain, the eagerly
-loaded GiST pages, and the selected meta's manifest chain (its length is in the meta; reading it costs
-`manifest_pages` page reads, zero for small commits). Item 4 is the chain the open just read.
+The writer identifies GiST orphans from the previous snapshot at commit, walking
+the old roots when their pages are needed. Opening a handle reads the free-list
+chain and the selected meta's manifest chain (`manifest_pages` page reads),
+without enumerating GiST nodes. Item 2 applies only through v55.
 
 ### 3.2 The rule
 

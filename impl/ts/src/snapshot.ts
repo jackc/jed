@@ -21,13 +21,13 @@ import { indexColumnOrdinals, sameSequenceDefinition } from "./catalog.ts";
 import { TableStore } from "./storage.ts";
 import { unboundedBound } from "./pmap.ts";
 import type { Collation } from "./collation.ts";
-import type { GistOpclass, GistTree } from "./gist.ts";
+import type { DiskGist, GistOpclass, ReadGist } from "./gist.ts";
 import type { SharedPaging } from "./paging.ts";
 import { cloneStores } from "./scope.ts";
 import {
   MAX_COMPOSITE_DEPTH,
   encodePkKey,
-  gistOpclassFor,
+  gistIndexOps,
   indexEntryKeysColumns,
 } from "./executor.ts";
 import { buildGistFromLeafKeys, gistOpsUsable } from "./gist.ts";
@@ -144,16 +144,10 @@ export class Snapshot {
   // An un-annotated text column inherits this at CREATE TABLE. Persisted as the is_default flag bit
   // on that collation's entry_kind = 3 reference entry, restored on load.
   defaultCollation: string | null;
-  // gistTrees holds each GiST index's resident R-tree (spec/design/gist.md §4.1), keyed by exact
-  // index name. The leaf-key store (indexStores) stays the maintained source of truth; this tree is
-  // the acceleration structure the planner descends. Rebuilt CANONICALLY (buildGistFromLeafKeys —
-  // content-deterministic, gist.md §3) at every mutating statement and on load. Never mutated in
-  // place (replaced wholesale on rebuild), so clone shallow-copies it.
-  gistTrees: Map<string, GistTree> = new Map();
-  // gistRoots records each GiST index's on-disk R-tree root as of the generation this snapshot was
-  // loaded from or committed as (gist.md §4.1(b): the R-tree is rewritten whole every commit, so the
-  // resident leaf store does not know it). The integrity check walks the R-tree from it and
-  // re-encodes the catalog with it (spec/design/integrity-check.md §3.1). Never serialized.
+  // Snapshot clones share immutable GiST roots. A private writer replaces
+  // the affected trees after each statement. Committed roots also serve
+  // integrity checking and catalog reconstruction.
+  gistTrees: Map<string, ReadGist> = new Map();
   gistRoots: Map<string, TreeRef> = new Map();
   // storePaging is this snapshot's domain paging context — the pager a store created IN-SESSION
   // (putTableResolved / putIndexStore / putIndex) binds at creation, so it joins the post-commit
@@ -361,18 +355,22 @@ export class Snapshot {
     if (columns.size === 0) this.statistics.delete(key);
   }
 
-  // gistTreeFor returns the resident GiST R-tree of the named index (exact key), or undefined if
-  // the index is not GiST / not present (spec/design/gist.md §4.1).
-  gistTreeFor(nameKey: string): GistTree | undefined {
+  gistTreeFor(nameKey: string): ReadGist | undefined {
     return this.gistTrees.get(nameKey);
   }
 
-  // rebuildGistTrees rebuilds EVERY GiST index's resident R-tree from its leaf-key store
-  // (spec/design/gist.md §3/§4.1). Called after any statement that may have changed a GiST index's
-  // leaf set (the mutating-statement hook) and on load, so the working snapshot always carries a fresh
-  // tree a subsequent read descends. Each tree is built CANONICALLY (buildGistFromLeafKeys), making it
-  // a pure function of the leaf SET — content-deterministic, cross-core identical, and identical to the
-  // on-disk persisted R-tree. Trees whose index has been dropped are removed.
+  // Publish only after the pages are stored. A plan that is retried or
+  // discarded never points its stores at uncommitted page numbers.
+  publishGist(roots: Map<string, DiskGist>): void {
+    for (const [name, tree] of roots) {
+      this.indexStore(name).installDiskGist(tree);
+      if (gistOpsUsable(tree.ops)) this.gistTrees.set(name, tree);
+      else this.gistTrees.delete(name);
+    }
+  }
+
+  // Publish unedited roots directly. A writer rebuilds an edited tree
+  // canonically from the private leaf-key set at statement end (§4.1).
   rebuildGistTrees(): void {
     return runSync(this.rebuildGistTreesSteps());
   }
@@ -384,7 +382,7 @@ export class Snapshot {
         if (idx.kind !== "gist") continue;
         // One opclass per indexed column (gist.md §7): single for a GX1/GX2 index, one per WITH
         // column for an EXCLUDE backing index.
-        const ops = indexColumnOrdinals(idx)!.map((ci) => gistOpclassFor(t.columns[ci]!.type));
+        const ops = gistIndexOps(t, idx);
         // A host opclass whose routines are unknown: no resident tree (host-types.md §9).
         if (!gistOpsUsable(ops)) continue;
         specs.push({ nameKey: idx.name, ops });
@@ -395,6 +393,10 @@ export class Snapshot {
     for (const sp of specs) {
       if (shouldCooperate()) yield COOPERATE;
       const store = this.indexStores.get(sp.nameKey);
+      if (store?.diskGist) {
+        this.gistTrees.set(sp.nameKey, store.diskGist);
+        continue;
+      }
       const keys = store ? (yield* store.entriesInKeyOrderSteps()).map((e) => e.key) : [];
       this.gistTrees.set(sp.nameKey, buildGistFromLeafKeys(sp.ops, keys));
     }
@@ -425,6 +427,7 @@ export class Snapshot {
     out.stores = empty(this.stores);
     out.indexStores = empty(this.indexStores);
     out.gistTrees = new Map();
+    out.gistRoots = new Map();
     out.storePaging = paging;
     return out;
   }
@@ -442,6 +445,12 @@ export class Snapshot {
       for (const name of [...sources.keys()].sort(compareTextC)) {
         const source = sources.get(name)!;
         const into = targets.get(name)!;
+        // A rekey can stream a GiST tree from the pinned source. Its
+        // serializer rewrites all child pointers under the new layout.
+        if (source.diskGist !== null) {
+          into.installDiskGist(source.diskGist);
+          continue;
+        }
         source.scanRange(unboundedBound(), (key, row) => {
           if (!into.insert(key, source.resolveAll(row.slice()))) {
             throw engineError("data_corrupted", "duplicate key in a store");

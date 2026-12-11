@@ -281,22 +281,13 @@ fn expected(j: &Json) -> String {
     )
 }
 
-/// Open rejects these images, so install each under a live handle to exercise both walks.
+/// Root-only open defers both structural faults to the first page visit.
 #[test]
 fn gist_fanout() {
     let dir = spec("fileformat/fixtures");
-    let path = tmp("integrity_gist.jed");
-    std::fs::copy(dir.join("gist_range_table.jed"), &path).unwrap();
-    let db = Database::open_with_options(
-        &path,
-        OpenOptions {
-            read_only: true,
-            ..OpenOptions::default()
-        },
-    )
-    .unwrap();
     for name in ["malformed_gist_empty.jed", "malformed_gist_overfull.jed"] {
-        std::fs::copy(dir.join(name), &path).unwrap();
+        let image = std::fs::read(dir.join(name)).unwrap();
+        let db = open_copy(name, &image, None).unwrap();
         for level in [IntegrityLevel::Quick, IntegrityLevel::Full] {
             let r = db.integrity_check("main", &opts(level, 100)).unwrap();
             assert_eq!(r.findings.len(), 1, "{name} {level:?}: {:?}", r.findings);

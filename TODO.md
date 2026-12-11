@@ -185,8 +185,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ a `ROW(...)` constructor query operand is not constant-folded, so a composite
     GIN bound gets the structural estimate instead of term statistics (gin.md §4.6).
 - [x] **GiST and `EXCLUDE` constraints.** → [gist.md](spec/design/gist.md), [constraints.md §5](spec/design/constraints.md)
+  - [x] Demand-paged GiST reads, including exclusion probes. See [gist.md §4.1](spec/design/gist.md).
   - [ ] _follow-on, needs a decision:_ general-expression `WITH` operands. Blocked on GiST
-    expression keys, whose opclass must be known when the resident tree is rebuilt at file open,
+    expression keys, whose opclass must be known to decode a paged index,
     where no expression resolver exists: persist the key type (format change), resolve with builtins
     only, or build expression-keyed trees lazily (gist.md §11).
   - [ ] _follow-on, needs a decision:_ KNN `ORDER BY col <-> const [LIMIT n]`. PostgreSQL core has
@@ -368,7 +369,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ repack half-empty leaves, and change `page_size` during the rewrite. _(size: M)_
 - [x] **Sort and hash spill.** → [spill.md](spec/design/spill.md), [memory.md](spec/design/memory.md)
   - [ ] _follow-on:_ host scratch storage for OPFS/WASI (see *OPFS disk-spill*).
-  - [ ] _follow-on:_ bound the interior skeleton and resident GiST R-tree once they page
+  - [ ] _follow-on:_ page the interior skeleton and bound private GiST rebuilds
     ([memory.md §8](spec/design/memory.md)).
 - [x] **Per-row key metering.** → [cost.md §3](spec/design/cost.md)
   - [x] _follow-on:_ meter `MIN`/`MAX` over `text`/`bytea` (one unmetered comparison per row):

@@ -1,0 +1,37 @@
+# Probe a cold GiST before and after an indexed edit. Back up the unmodified
+# snapshot, reclaim pages after the writer commits, and restore each backup.
+# format: simulation
+# profile: mixed
+# seed: 3
+# page_size: 1024
+# cache_bytes: 4096
+# clock: 1700000000000000
+open w1 write
+on w1 CREATE TABLE spans (id i32 PRIMARY KEY, r i32range)
+on w1 INSERT INTO spans SELECT i, i32range(i,i+4) FROM generate_series(1,96) s(i)
+on w1 CREATE INDEX spans_r ON spans USING gist(r)
+commit w1
+reopen
+open r1 read
+on r1 SELECT id FROM spans WHERE r && i32range(42,43) ORDER BY id
+backup compacted
+open w2 write
+on w2 DELETE FROM spans WHERE id=42
+on w2 UPDATE spans SET r='[42,43)' WHERE id=2
+on w2 SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM spans WHERE r && i32range(42,43)) <> (SELECT count(CASE WHEN r && i32range(42,43) THEN 1 END) FROM spans)
+commit w2
+on r1 SELECT id FROM spans WHERE r && i32range(42,43) ORDER BY id
+close r1
+backup page_identical
+compact
+check
+restore 2
+open r2 read
+on r2 SELECT id FROM spans WHERE r && i32range(42,43) ORDER BY id
+close r2
+check
+restore 1
+open r3 read
+on r3 SELECT id FROM spans WHERE r && i32range(42,43) ORDER BY id
+close r3
+check

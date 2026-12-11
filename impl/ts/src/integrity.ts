@@ -63,7 +63,7 @@ import {
   exclusionConflictKeySteps,
   fkMatchFullViolated,
   fkProbeSteps,
-  gistOpclassFor,
+  gistIndexOps,
   indexEntryKeysSteps,
   keyTypeBodyLen,
   type ResolvedIndex,
@@ -100,11 +100,13 @@ import {
 } from "./format.ts";
 import { ginDecodeRun, ginRunAtOrAfterSteps, ginRunPostings } from "./gin_runs.ts";
 import {
-  checkGistItemCount,
+  type DiskGistNode,
+  type GistItem,
   type GistBound,
   type GistOpclass,
   gistBoundContains,
-  gistDecodeBound,
+  parseGistNode,
+  validGistCover,
   gistOpsUsable,
   gistSplitLeafKey,
 } from "./gist.ts";
@@ -754,7 +756,7 @@ class Checker {
       const before = this.findings.length;
       let entries = 0;
       let indexReadable: boolean;
-      const ops = def.kind === "gist" ? gistOpclasses(table, def) : [];
+      const ops = def.kind === "gist" ? gistIndexOps(table, def) : [];
       if (def.kind === "gist") {
         const walk = yield* this.gist(def.name, snap.gistRoots.get(def.name) ?? NO_TREE_REF, ops);
         indexReadable = walk.readable;
@@ -803,8 +805,7 @@ class Checker {
     if (reason !== null) return reason;
     // A GiST index over a host type whose opclass this environment does not provide: its entries
     // cannot be derived (host-types.md §9).
-    if (def.kind === "gist" && !gistOpsUsable(gistOpclasses(table, def)))
-      return "missing_host_type";
+    if (def.kind === "gist" && !gistOpsUsable(gistIndexOps(table, def))) return "missing_host_type";
     // Nor from a host opclass other than the one that built them (builtin-registration.md §7 step
     // 7c).
     if (verifyOpclassDeps(table, def) !== null) return "missing_host_type";
@@ -1307,7 +1308,7 @@ class Checker {
         );
       } else {
         let pg: ReturnType<typeof parsePage> | null = null;
-        let parsed: GistNode | null = null;
+        let parsed: DiskGistNode | null = null;
         try {
           pg = yield* this.readPage(node.page, node.tag);
           parsed = parseGistNode(pg, this.tagLen, ops);
@@ -1340,7 +1341,7 @@ class Checker {
             }
           }
           const parent = node.parent;
-          if (parent !== null && !parsed.items.every((it) => gistBoundContains(parent, it.bound))) {
+          if (parent !== null && !validGistCover(parent, parsed.items)) {
             this.add(
               "gist_bounds_violation",
               object,
@@ -1839,8 +1840,6 @@ class Checker {
 // INTEGRITY_MAX_TREE_DEPTH caps a walk's depth (root at 0; spec/design/integrity-check.md §5.2): a page
 // at this depth or deeper is reached and reported page_corrupt without being read.
 const INTEGRITY_MAX_TREE_DEPTH = 256;
-const PAGE_GIST_LEAF = 5;
-const PAGE_GIST_INTERIOR = 6;
 const NO_TREE_REF: TreeRef = { page: 0, tag: NO_TAG };
 
 type Pending = {
@@ -1882,63 +1881,6 @@ function nextChild(stack: Frame[]): Pending | null {
 
 function treeRef(n: { page: number; tag?: Uint8Array } | null): TreeRef {
   return n === null || n.page === 0 ? NO_TREE_REF : { page: n.page, tag: n.tag ?? NO_TAG };
-}
-
-// One GiST node entry: its decoded bound, the bound's bytes, and the leaf's storage key or the
-// interior's child pointer.
-type GistItem = {
-  bound: GistBound[];
-  raw: Uint8Array;
-  skey: Uint8Array | null;
-  child: TreeRef | null;
-};
-type GistNode = { leaf: boolean; items: GistItem[] };
-
-// parseGistNode parses a GiST page's entries (gist.md §4.1), decoding every bound under ops exactly
-// (§3.2), or returns null for a page of another type. A malformed entry or bound is data_corrupted.
-function parseGistNode(
-  pg: ReturnType<typeof parsePage>,
-  tagLen: number,
-  ops: GistOpclass[],
-): GistNode | null {
-  if (pg.pageType !== PAGE_GIST_LEAF && pg.pageType !== PAGE_GIST_INTERIOR) return null;
-  checkGistItemCount(pg.itemCount);
-  const buf = pg.payload;
-  let pos = 0;
-  const take = (n: number): Uint8Array => {
-    if (n > buf.length - pos) throw engineError("data_corrupted", "unexpected end of page data");
-    const at = pos;
-    pos += n;
-    return buf.subarray(at, pos);
-  };
-  const u16 = (): number => {
-    const b = take(2);
-    return (b[0]! << 8) | b[1]!;
-  };
-  const items: GistItem[] = [];
-  if (pg.pageType === PAGE_GIST_LEAF) {
-    for (let i = 0; i < pg.itemCount; i++) {
-      const raw = take(u16());
-      const skey = take(u16());
-      items.push({ bound: gistDecodeBound(ops, raw), raw, skey, child: null });
-    }
-    return { leaf: true, items };
-  }
-  for (let i = 0; i < pg.itemCount; i++) {
-    const raw = take(u16());
-    const p = take(4);
-    const page = ((p[0]! << 24) | (p[1]! << 16) | (p[2]! << 8) | p[3]!) >>> 0;
-    const tag = tagLen === 0 ? NO_TAG : take(tagLen).slice();
-    if (page === 0 && tag.some((b) => b !== 0))
-      throw engineError("data_corrupted", "a pointer to no page carries a tag");
-    items.push({ bound: gistDecodeBound(ops, raw), raw, skey: null, child: { page, tag } });
-  }
-  return { leaf: false, items };
-}
-
-// gistOpclasses are a GiST index's per-column opclasses (gist.md §5, §6): its key columns in order.
-function gistOpclasses(table: Table, def: IndexDef): GistOpclass[] {
-  return (indexColumnOrdinals(def) ?? []).map((ci) => gistOpclassFor(table.columns[ci]!.type));
 }
 
 // resolveSkip maps a failure to resolve an index for maintenance onto its skip reason (§3.5): XX003 is

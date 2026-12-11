@@ -6,6 +6,8 @@ use crate::pager::Pager;
 
 struct Counts {
     store: MemoryBlockStore,
+    page_size: usize,
+    gist_reads: usize,
     writes: usize,
     syncs: usize,
     grows: usize,
@@ -13,7 +15,12 @@ struct Counts {
 struct CountingStore(Arc<Mutex<Counts>>);
 impl BlockStore for CountingStore {
     fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        self.0.lock().unwrap().store.read_at(offset, len)
+        let mut c = self.0.lock().unwrap();
+        let bytes = c.store.read_at(offset, len)?;
+        if len == c.page_size && gist_page(&bytes) {
+            c.gist_reads += 1;
+        }
+        Ok(bytes)
     }
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
         let mut c = self.0.lock().unwrap();
@@ -38,10 +45,17 @@ fn image(count: &Arc<Mutex<Counts>>) -> Vec<u8> {
     let n = c.store.size().unwrap() as usize;
     c.store.read_at(0, n).unwrap()
 }
-#[test]
-fn unchanged_commits_preserve_bytes_and_skip_barriers() {
-    let bytes = Engine::new().to_image(4096, 1).unwrap();
+fn gist_page(bytes: &[u8]) -> bool {
+    matches!(
+        bytes[0],
+        crate::gist::PAGE_GIST_LEAF | crate::gist::PAGE_GIST_INTERIOR
+    )
+}
+
+fn counting_db(bytes: Vec<u8>) -> (Database, Arc<Mutex<Counts>>) {
     let count = Arc::new(Mutex::new(Counts {
+        page_size: u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize,
+        gist_reads: 0,
         store: MemoryBlockStore::new(bytes),
         writes: 0,
         syncs: 0,
@@ -55,7 +69,45 @@ fn unchanged_commits_preserve_bytes_and_skip_barriers() {
     )
     .unwrap();
     engine.path = Some("counting-device".into());
-    let db = Database::from_engine(engine);
+    (Database::from_engine(engine), count)
+}
+
+#[test]
+fn gist_page_reads_follow_the_probe() {
+    // Serialize from scratch, so no recovery manifest includes index pages.
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
+    let mut s = db.session(SessionOptions::default());
+    for sql in [
+        "CREATE TABLE t (id i32 PRIMARY KEY, v i32)",
+        "INSERT INTO t SELECT i,i FROM generate_series(1,240) i",
+        "CREATE INDEX t_v ON t USING gist(v)",
+    ] {
+        s.query_outcome(sql, &[]).unwrap();
+    }
+    let bytes = db.serialize("main").unwrap();
+    let size = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let pages = bytes.chunks_exact(size).filter(|p| gist_page(p)).count();
+    let (disk, count) = counting_db(bytes);
+    assert_eq!(count.lock().unwrap().gist_reads, 0);
+    let mut s = disk.session(SessionOptions::default());
+    let Outcome::Query { rows, .. } = s
+        .query_outcome("SELECT id FROM t WHERE v = 187", &[])
+        .unwrap()
+    else {
+        panic!("expected rows")
+    };
+    assert_eq!(rows, vec![vec![crate::Value::Int(187)]]);
+    let reads = count.lock().unwrap().gist_reads;
+    assert!(
+        reads > 0 && reads < pages / 2,
+        "read {reads} of {pages} GiST pages"
+    );
+}
+
+#[test]
+fn unchanged_commits_preserve_bytes_and_skip_barriers() {
+    let bytes = Engine::new().to_image(4096, 1).unwrap();
+    let (db, count) = counting_db(bytes);
     let mut s = db.session(SessionOptions::default());
     for sql in [
         "CREATE TABLE t (id i32 PRIMARY KEY, v i32)",

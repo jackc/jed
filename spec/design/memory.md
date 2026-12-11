@@ -434,6 +434,7 @@ Each is reserved as the entry is inserted and released when its owner completes.
 | Owner | Reserve | Release |
 |---|---|---|
 | Hash-join build table (two-relation, N-way, and bounded-lane eager steps) | `entry_bytes(build key)` per build row whose key has no NULL, after its `hash_build` charge | with the step's input rows, once the step's output is built (§5.3) |
+| GiST probe visited set ([gist.md §4.1](gist.md)) | `ENTRY + 4` per visited node for the set entry and u32 page number, before visiting it. Charge the same logical set for resident and paged trees on each metered search | at the end of that descent, including on error |
 | Group table, per grouping set (eager and vectorized paths) | `entry_bytes(group key)` when a group is created, before the creating row is folded; the whole-table (`()`) group reserves `ENTRY` when pre-created | each group with its accumulator state (below), when the group is finalized — after its synthetic row is built, before that row is admitted |
 | `SELECT DISTINCT` dedup set (eager, grouped, and streaming-scan DISTINCT) | `entry_bytes(projected row)` per first occurrence, before the kept row is admitted | when the DISTINCT pass completes (the streaming scan: when the scan ends) |
 | Set-operation dedup (`UNION`, `INTERSECT`, `EXCEPT`, distinct and `ALL`) | `entry_bytes(row)` per distinct right-arm row of an `INTERSECT`/`EXCEPT` (its set or count table, built first), then per row a `UNION`/`INTERSECT`/`EXCEPT` (distinct) keeps | when the combine completes |
@@ -1063,14 +1064,11 @@ state it accurately:
   traversal plus each open streaming cursor's current leaf: concurrent readers ×
   tree height. It is guardrail overshoot.
 - **Not bounded by `cache_bytes`:** the **interior skeleton**, always resident and
-  roughly `page_count / fan-out` pages ([pager.md](pager.md) §1); the **resident
-  GiST R-tree**, eager on both backings and proportional to indexed rows
-  ([gist.md](gist.md) §4); and in-memory databases' pinned pool, which caches the
-  committed storage of §8.1 and is accounted there. For in-memory domains,
-  `max_storage_bytes` bounds the skeleton and the GiST tree indirectly, because
-  both are proportional to page counts it limits. For file-backed databases they
-  are bounded by file size until interior paging and GiST demand paging land
-  (pager.md §6, gist.md §11).
+  roughly `page_count / fan-out` pages ([pager.md](pager.md) §1), and in-memory
+  databases' pinned pool, which caches the committed storage of §8.1 and is
+  accounted there. A committed GiST root allows reads one page at a time, with
+  temporary storage along a path and a visited set (§5). The writer can still
+  materialize an entire edited index ([gist.md §4.1](gist.md)).
 
 The handle gains one read-only **deterministic gauge**, `storage_bytes(name)`
 (Rust/Go/TS idiomatic spellings, like `resident_leaves`). It reports the measure
@@ -1136,10 +1134,9 @@ Each term is exact:
   chain — is reachable from the new root. Free-list and manifest pages are planned
   separately and are not counted.
 - **`catalog`, `gist`**: the catalog chain and every GiST R-tree are rewritten whole
-  by every commit ([gist.md](gist.md) §4.1(b)), so the previous ones are orphaned
-  whole. Their sizes are remembered from the last commit, or counted at open while
-  the loader reads the catalog chain and eagerly walks each GiST tree. **From format
-  v56** the catalog is a B+tree: `catalog(before)` leaves the formula, the catalog
+  by every commit ([gist.md](gist.md) §4.1), so the previous ones are orphaned
+  whole. A previous GiST tree's pages can be counted at commit by walking the
+  previous root. **From format v56** the catalog is a B+tree: `catalog(before)` leaves the formula, the catalog
   tree's dirty nodes are in `written` and the nodes they replace in `orphaned`, like
   any tree's, and nothing is remembered or counted at open for it.
 - **`orphaned`**: the previous snapshot's B-tree pages that the new one no longer
@@ -1195,7 +1192,7 @@ mismatch; the conformance harnesses turn this on for the whole disk pass.
 
 ### 8.8 Not covered
 
-Q4 leaves these outside every account: the interior skeleton and GiST R-tree of
+Q4 leaves these outside every account: the interior skeleton and private GiST rebuilds of
 file-backed databases as resident memory (§8.6; their pages count toward a file's
 live pages), a file's dead pages (§8.7), the catalog (proportional to schema size; DDL is
 gated by `allow_ddl`), persisted statistics (bounded by the statistics target,
@@ -1234,8 +1231,7 @@ bounded overshoot of at most one extra page per resident leaf.
   through an owner and a page client. Per-core tests cover the open option, the persisted count across a
   reopen, file attachments and their multi-root rejection, and a reachability
   recount across B-tree, GIN, GiST, overflow, drop, and compaction.
-- **Follow-ons:** bounding the interior skeleton and GiST tree under `cache_bytes`
-  once they page.
+- **Follow-ons:** paging the interior skeleton and bounding the workspace of GiST rebuilds.
 
 ## 9. Rollout gates
 

@@ -1055,10 +1055,10 @@ func (b *pageSink) page(index uint32, pageType byte, itemCount uint32, next page
 	return tag, b.sink(index, bytes)
 }
 
-// serializeGistIndex builds a GiST index's canonical R-tree from its leaf-key store and serializes it
+// serializeGistIndex obtains the GiST index's canonical R-tree and serializes it
 // to node pages (spec/design/gist.md §3/§4.1). The on-disk form of a GiST index is the R-tree (page
 // types 5/6), NOT the flat leaf-key B-tree the in-memory index store holds — so the index store is
-// never serialized for a GiST index; this is. The tree is rebuilt CANONICALLY from the leaf set, so
+// never serialized for a GiST index; this is. The tree is canonical for its leaf set, so
 // its bytes are a pure function of the set — content-deterministic and cross-core identical (§3).
 // alloc hands out page numbers (a counter for the whole image, the free-list allocator for an
 // incremental commit); emit receives each node page, in post-order, once its bytes are final.
@@ -1067,23 +1067,9 @@ func (b *pageSink) page(index uint32, pageType byte, itemCount uint32, next page
 func serializeGistIndex(s *snapshot, table *catTable, idx indexDef, pcap pageCap, alloc func() uint32, emit func(gistPage) (pageTag, error)) (pageRef, error) {
 	// One opclass per indexed column (gist.md §7): single for a GX1/GX2 index, one per WITH column
 	// for an EXCLUDE backing index. A GiST index is always plain-column (columnOrdinals non-nil).
-	ops := gistOpclassesFor(idx.columnOrdinals(), table.Columns)
-	var keys [][]byte
-	if istore := s.indexStores[idx.Name]; istore != nil {
-		entries, err := istore.EntriesInKeyOrder()
-		if err != nil {
-			return pageRef{}, err
-		}
-		keys = make([][]byte, len(entries))
-		for i, e := range entries {
-			keys[i] = e.Key
-		}
-	}
-	if len(keys) == 0 {
-		return pageRef{}, nil
-	}
-	tree, err := buildGistFromLeafKeys(ops, keys)
-	if err != nil {
+	ops := idx.gistOps(table.Columns)
+	tree, err := s.canonicalGistTree(idx.Name, ops)
+	if err != nil || tree.isEmpty() {
 		return pageRef{}, err
 	}
 	// Leaf keys are rebuilt from the stored index, so a corrupt key length can grow a node past its
@@ -1201,6 +1187,7 @@ type incrementalWrite struct {
 	sharedChains map[uint32]bool
 	// gistPages is how many of pages are GiST R-tree pages, which are rewritten whole every commit.
 	gistPages uint32
+	gistRoots map[string]*gistTree
 	// catGrew says the commit adds a catalog entry or lengthens one: the catalog clause of the storage
 	// limit's repair exemption (memory.md §8.3).
 	catGrew bool
@@ -1306,6 +1293,7 @@ func (s *snapshot) incrementalImageDeferred(pageSize, startPage uint32, free []u
 	kept := make(map[uint32]bool)
 	shared := make(map[uint32]bool)
 	var gistPages uint32
+	var gistRoots map[string]*gistTree
 	var gistIDs []uint32
 	rootDataPage := make([]pageRef, len(keys))
 	indexRoots := make([][]pageRef, len(keys))
@@ -1340,6 +1328,12 @@ func (s *snapshot) incrementalImageDeferred(pageSize, startPage uint32, free []u
 					return incrementalWrite{}, err
 				}
 				r = root
+				if root.page != 0 {
+					if gistRoots == nil {
+						gistRoots = make(map[string]*gistTree)
+					}
+					gistRoots[idx.Name] = newDiskGistTree(paging, idx.gistOps(s.tables[k].Columns), root, alloc.next)
+				}
 			} else if root := s.indexStores[idx.Name].treeRoot(); root != nil {
 				rp, err := serializeDirty(root, indexColTypes, 0, nil, seal, alloc, &pages, kept, shared, paging, d)
 				if err != nil {
@@ -1411,6 +1405,7 @@ func (s *snapshot) incrementalImageDeferred(pageSize, startPage uint32, free []u
 		sharedChains:  shared,
 		gistPages:     gistPages,
 		gistIDs:       gistIDs,
+		gistRoots:     gistRoots,
 		catGrew:       s.catGrew,
 	}
 	if d != nil {
@@ -1771,9 +1766,8 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 	var loadedViews []*viewDef
 	// v25: the free-list is read from the persisted chain (below), not reconstructed by a reachability
 	// walk — so the catalog + skeleton load no longer tracks a reached set. The live count is the meta's
-	// (v34); the GiST R-trees a commit rewrites whole are counted as they are read.
+	// (v34). Catalog GiST roots are enough to open and probe the indexes.
 	live := liveCount{live: mt.livePages}
-	var loadedGist []uint32 // incr_reclaim.go
 	catPage := pageRef{page: mt.rootPage, tag: mt.rootTag}
 	// typesChecked records that every composite type registered so far has passed
 	// validateCompositeTypes. A table resolves its column types as it is registered, so the types it
@@ -2026,35 +2020,17 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 		for k, idx := range table.Indexes {
 			istore := newTableStore(pcap, nil)
 			if indexRoots[k].page != 0 && idx.Kind == indexGist {
-				// GiST is EAGER-loaded, not demand-paged (gist.md §4.1(a)): read the whole R-tree,
-				// recover its leaf keys into a fully-resident leaf store.
-				var keys [][]byte
-				read := func(p pageRef) (byte, uint32, []byte, error) {
-					live.gist++
-					loadedGist = append(loadedGist, p.page)
-					if at.gist != nil {
-						at.gist(p.page)
-					}
-					block, err := paging.readBody(p)
-					if err != nil {
-						return 0, 0, nil, err
-					}
-					pg, err := parsePage(block)
-					if err != nil {
-						return 0, 0, nil, err
-					}
-					return pg.pageType, pg.itemCount, pg.payload, nil
-				}
-				if err := readGistLeafKeys(read, indexRoots[k], pcap, &keys, map[uint32]bool{}, 1); err != nil {
-					return nil, err
-				}
-				for _, key := range keys {
-					if _, err := istore.Insert(key, nil); err != nil {
+				ops := idx.gistOps(table.Columns)
+				tree := newDiskGistTree(paging, ops, indexRoots[k], mt.pageCount)
+				istore.gist = tree
+				live.diskGist = append(live.diskGist, tree.root.disk)
+				// Backup and storage simulation explicitly enumerate physical pages.
+				// Opening an ordinary query handle only retains its authenticated root.
+				if at.gist != nil {
+					if err := tree.root.disk.walkPages(nil, at.gist); err != nil {
 						return nil, err
 					}
 				}
-				// These keys reconstruct committed state; opening a file stages no writes.
-				istore.clearStaged()
 			} else {
 				istore.attachPaging(paging)
 				if indexRoots[k].page != 0 {
@@ -2130,7 +2106,7 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 	if err := installViews(snap, loadedViews); err != nil {
 		return nil, err
 	}
-	// Build each GiST index's resident R-tree from its eager-loaded leaf store (gist.md §4.1).
+	// Publish the restored trees, canonically rebuilding any recovered from leaf keys (gist.md §4.1).
 	if err := snap.rebuildGistTrees(); err != nil {
 		return nil, err
 	}
@@ -2159,8 +2135,8 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 	db.live = live
 	if incrOn() && at.meta == nil {
 		// The committed state's wholesale pages, which the next commit
-		// orphans: the GiST pages just read, and the meta's manifest-overflow chain.
-		in := &incrState{known: true, gist: loadedGist, manifestCount: mt.manifestPages}
+		// orphans. The loaded GiST roots in live are enumerated at that first commit.
+		in := &incrState{known: true, manifestCount: mt.manifestPages}
 		id := mt.manifestHead
 		for i := uint32(0); i < mt.manifestPages; i++ {
 			block, err := pgr.readBlock(id)
@@ -2338,10 +2314,13 @@ func (s *snapshot) reachablePages(paging *sharedPaging, catRoot pageRef) (map[ui
 // is the number of pages reachable from the catalog root — every B-tree node (the catalog tree's
 // among them) and GiST node, and every live overflow page; never the meta slots, free-list pages, or
 // manifest pages. gist is the part of live that every commit rewrites whole, so the next commit
-// orphans it all. live is persisted at meta offset 56 (v34); gist is recounted on open.
+// orphans it all. live is persisted at meta offset 56 (v34); gist covers writes since open, with loaded roots counted on the first commit.
 type liveCount struct {
 	live uint32
 	gist uint32
+	// diskGist holds the roots opened from the catalog. Only the first
+	// subsequent file write needs their page count and reclamation inventory.
+	diskGist []*gistDiskNode
 }
 
 // after is the accounting once write replaces prev (the committed snapshot this count describes):
@@ -2353,7 +2332,11 @@ func (lc liveCount) after(write incrementalWrite, prev *snapshot, paging *shared
 	if err != nil {
 		return liveCount{}, err
 	}
-	live := int64(lc.live) + int64(len(write.pages)) + int64(write.retained) - int64(lc.gist) - int64(orphaned)
+	var diskPages uint64
+	if err := lc.walkLoadedGist(func(uint32) { diskPages++ }); err != nil {
+		return liveCount{}, err
+	}
+	live := int64(lc.live) + int64(len(write.pages)) + int64(write.retained) - int64(lc.gist) - int64(diskPages) - int64(orphaned)
 	if live < 0 || live > math.MaxUint32 {
 		return liveCount{}, newError(DataCorrupted, "live page count out of range")
 	}

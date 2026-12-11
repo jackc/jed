@@ -99,12 +99,10 @@ type snapshot struct {
 	// An un-annotated text column inherits this at CREATE TABLE. Persisted as the is_default flag bit
 	// on that collation's entry_kind = 3 reference entry, restored on load.
 	defaultCollation string
-	// gistTrees holds each GiST index's resident R-tree (spec/design/gist.md §4.1), keyed by the
-	// exact index name. The leaf-key store (indexStores) stays the maintained source of truth;
-	// this tree is the acceleration structure the planner descends. Rebuilt CANONICALLY
-	// (buildGistFromLeafKeys — content-deterministic, gist.md §3) at every mutating statement and on
-	// load, so a committed snapshot always carries a fresh, cross-core-identical tree a SELECT can
-	// descend. Never mutated in place (replaced wholesale on rebuild), so clone shallow-copies it.
+	// gistTrees is the statement-visible GiST hierarchy by exact index name. During
+	// a write, the working index store maintains the next tree privately. At the
+	// statement boundary it is published here alongside the updated leaf set.
+	// Snapshot clones share immutable nodes and disk roots.
 	gistTrees map[string]*gistTree
 	// storePaging is this snapshot's domain paging context — the pager a store created IN-SESSION
 	// (putTableResolved / putIndexStore / putIndex) binds at creation, so it joins the post-commit
@@ -217,8 +215,7 @@ func (s *snapshot) clone() *snapshot {
 	for k, v := range s.collations {
 		collations[k] = v
 	}
-	// GiST trees are never mutated in place — only replaced wholesale on rebuild — so the map copy is
-	// shallow (spec/design/gist.md §4.1).
+	// Published GiST trees are immutable, so the map copy is shallow (gist.md §4.1).
 	gistTrees := make(map[string]*gistTree, len(s.gistTrees))
 	for k, v := range s.gistTrees {
 		gistTrees[k] = v
@@ -1462,7 +1459,7 @@ func (s *snapshot) checkTruncateForeignKeys(truncates map[string]bool) error {
 func (s *snapshot) truncateTable(t *catTable) bool {
 	empty := s.stores[t.Name].treeRoot() == nil
 	for _, ix := range t.Indexes {
-		if s.indexStores[ix.Name].treeRoot() != nil {
+		if st := s.indexStores[ix.Name]; st.treeRoot() != nil || (st.gist != nil && !st.gist.isEmpty()) {
 			empty = false
 		}
 	}
@@ -1793,7 +1790,7 @@ func (s *snapshot) putIndexStore(nameKey string, store *tableStore) {
 	s.indexStores[nameKey] = store
 }
 
-// gistTreeFor returns the resident GiST R-tree of the named index (exact key), or nil if the
+// gistTreeFor returns the GiST R-tree of the named index (exact key), or nil if the
 // index is not GiST / not present (spec/design/gist.md §4.1). The planner descends it for a &&/@>
 // bound.
 func (s *snapshot) gistTreeFor(nameKey string) *gistTree { return s.gistTrees[nameKey] }
@@ -1842,6 +1839,13 @@ func (s *snapshot) rebuildRows(target *snapshot, stageBytes int64, stage func(*s
 		sort.Strings(names)
 		for _, name := range names {
 			source, dest := from[name], to[name]
+			if index && source.gist != nil && source.gist.root.disk != nil {
+				// The staging writer streams GiST nodes into its own pager.
+				// Keeping the source tree here also preserves interior bounds
+				// whose host union callback is absent during a rekey.
+				dest.gist = source.gist
+				continue
+			}
 			err := source.ScanRange(unboundedBound(), func(key []byte, row storedRow) (bool, error) {
 				row, err := source.resolveAll(row)
 				if err != nil {
@@ -1868,14 +1872,7 @@ func (s *snapshot) rebuildRows(target *snapshot, stageBytes int64, stage func(*s
 	return stage(target)
 }
 
-// rebuildGistTrees rebuilds EVERY GiST index's resident R-tree from its leaf-key store
-// (spec/design/gist.md §3/§4.1). Called after any statement that may have changed a GiST index's
-// leaf set (the mutating-statement hook) and on load, so the working snapshot always carries a fresh
-// tree a subsequent read descends. Each tree is built CANONICALLY (buildGistFromLeafKeys), making it
-// a pure function of the leaf SET — content-deterministic, cross-core identical, and identical to the
-// on-disk persisted R-tree. Trees whose index has been dropped are removed. A whole-tree rewrite (the
-// §4.1(b) narrowing extended to in-memory writes); the O(rows)-per-mutation cost is unmetered
-// structure maintenance on the (trusted) write path — the untrusted surface is SELECT-only.
+// rebuildGistTrees refreshes the resident trees of changed indexes and drops obsolete ones.
 func (s *snapshot) rebuildGistTrees() error {
 	type spec struct {
 		nameKey string
@@ -1890,7 +1887,7 @@ func (s *snapshot) rebuildGistTrees() error {
 			}
 			// One opclass per indexed column (gist.md §7): single for a GX1/GX2 index, one per
 			// WITH column for an EXCLUDE backing index.
-			ops := gistOpclassesFor(idx.columnOrdinals(), t.Columns)
+			ops := idx.gistOps(t.Columns)
 			if !gistOpsUsable(ops) {
 				continue // a host opclass whose routines are unknown: no resident tree (host-types.md §9)
 			}
@@ -1907,24 +1904,39 @@ func (s *snapshot) rebuildGistTrees() error {
 		}
 	}
 	for _, sp := range specs {
-		var keys [][]byte
-		if store := s.indexStores[sp.nameKey]; store != nil {
-			entries, err := store.EntriesInKeyOrder()
-			if err != nil {
-				return err
-			}
-			keys = make([][]byte, len(entries))
-			for i, e := range entries {
-				keys[i] = e.Key
-			}
-		}
-		tree, err := buildGistFromLeafKeys(sp.ops, keys)
+		tree, err := s.canonicalGistTree(sp.nameKey, sp.ops)
 		if err != nil {
 			return err
 		}
 		s.gistTrees[sp.nameKey] = tree
+		if store := s.indexStores[sp.nameKey]; store != nil {
+			store.gist = tree
+		}
 	}
 	return nil
+}
+
+// canonicalGistTree returns the tree for this leaf set and opclasses. It also serves
+// serializers that encounter a fresh store during staging or an unavailable host opclass.
+func (s *snapshot) canonicalGistTree(name string, ops []gistOpclass) (*gistTree, error) {
+	store := s.indexStores[name]
+	if store != nil && store.gist != nil && sameGistOps(store.gist.ops, ops) {
+		return store.gist, nil
+	}
+	return buildGistFromStore(ops, store)
+}
+
+func sameGistOps(a, b []gistOpclass) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i, x := range a {
+		y := b[i]
+		if x.scalar != y.scalar || x.host != y.host || x.elem.Scalar != y.elem.Scalar {
+			return false
+		}
+	}
+	return true
 }
 
 // removeIndex removes one secondary index (DROP INDEX): its definition from the owning

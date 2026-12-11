@@ -757,6 +757,7 @@ impl Storage {
         for (index, _) in &write.pages {
             self.paging.invalidate(*index);
         }
+        snap.publish_gist_roots(&self.paging, write.gist_roots, write.page_count);
         snap.cat_grew = false; // the commit is planned and written; the fact was its plan's
         snap.demote_clean_leaves();
         Ok(StagedCommit {
@@ -857,7 +858,12 @@ impl Storage {
         ctx: &BudgetCtx<'_>,
     ) -> Result<(crate::format::LiveCount, Vec<u32>)> {
         let (live, tree) = if self.incr_on() {
-            self.live.after_ids(write, ctx.prev, &self.paging)?
+            self.live.after_ids(
+                write,
+                ctx.prev,
+                &self.paging,
+                self.incr.as_ref().is_some_and(|incr| incr.known),
+            )?
         } else {
             (self.live.after(write, ctx.prev, &self.paging)?, Vec::new())
         };
@@ -1336,7 +1342,7 @@ impl Storage {
     /// whether the commit reached the relaxed batch cap (a flush follows).
     fn commit_file(
         &mut self,
-        snap: &Snapshot,
+        snap: &mut Snapshot,
         write: crate::format::IncrementalWrite,
         live: crate::format::LiveCount,
         can_reclaim: bool,
@@ -1468,7 +1474,6 @@ impl Storage {
                 .expect("incr_active creates the state")
                 .after(
                     snap.txid,
-                    &write,
                     &plan,
                     incr_plan.listed,
                     held,
@@ -1512,6 +1517,7 @@ impl Storage {
         if cap_reached {
             self.start_cap_flush();
         }
+        snap.publish_gist_roots(&self.paging, write.gist_roots, plan.page_count);
         Ok(cap_reached)
     }
 
@@ -1573,7 +1579,7 @@ impl Storage {
     /// in-commit.
     fn commit_in_memory(
         &mut self,
-        snap: &Snapshot,
+        snap: &mut Snapshot,
         write: crate::format::IncrementalWrite,
         can_reclaim: bool,
     ) -> Result<()> {
@@ -1607,6 +1613,7 @@ impl Storage {
             written: write.pages.iter().map(|(index, _)| *index).collect(),
             free_remaining: write.free_remaining,
         };
+        snap.publish_gist_roots(&self.paging, write.gist_roots, write.page_count);
         self.adopt_staged(snap, staged, can_reclaim)
     }
 

@@ -143,6 +143,8 @@ fn make_src<'a>(
 #[derive(Clone)]
 pub struct TableStore {
     rows: PMap,
+    /// An unmodified GiST index owns a disk root instead of a flat key store.
+    pub(crate) disk_gist: Option<Arc<crate::gist::disk::DiskGist>>,
     /// Next synthetic rowid for a table with no primary key. Monotonic — never
     /// reused, so a DELETE-then-INSERT cannot collide with a freed key. Unused for
     /// tables that have a primary key. Reconstructed on load (spec/fileformat).
@@ -213,6 +215,7 @@ impl TableStore {
     ) -> Self {
         TableStore {
             rows: PMap::new(),
+            disk_gist: None,
             next_rowid: 0,
             cap,
             col_types: shape.col_types.clone(),
@@ -241,6 +244,7 @@ impl TableStore {
     pub(crate) fn truncated(&self) -> TableStore {
         TableStore {
             rows: PMap::new(),
+            disk_gist: None,
             next_rowid: self.next_rowid,
             cap: self.cap,
             col_types: self.col_types.clone(),
@@ -294,10 +298,29 @@ impl TableStore {
             .then(|| crate::compress_memo::lend_to_tree(self.memo.upgrade()))
     }
 
+    /// Materialize canonical maintenance keys only in the writer's private copy.
+    /// Loading committed entries must neither stage writes nor expose a partial
+    /// rebuild after a bad page. A snapshot still uses the original disk tree.
+    fn restore_gist_keys(&mut self) -> Result<()> {
+        if let Some(tree) = &self.disk_gist {
+            let mut fresh = Self::new(self.cap, Vec::new());
+            tree.leaf_keys(|key| fresh.put_unstaged(key, Vec::new()))?;
+            self.rows = fresh.rows;
+            self.disk_gist = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publish_gist(&mut self, tree: Arc<crate::gist::disk::DiskGist>) {
+        self.rows = PMap::new();
+        self.disk_gist = Some(tree);
+    }
+
     /// Insert a row under its encoded key. Returns `Ok(false)` if the key already exists
     /// (primary-key uniqueness); the caller decides how to surface that. May fault the target leaf
     /// through the buffer pool (an I/O error then propagates).
     pub fn insert(&mut self, key: Vec<u8>, row: Row) -> Result<bool> {
+        self.restore_gist_keys()?;
         let (w, stored) = self.weight(&key, &row); // full `&self` borrow — before the leaf source
         // The tree takes the key; staging names it only while staged keys are recorded.
         let staged_key = if self.net { key.clone() } else { Vec::new() };
@@ -440,6 +463,7 @@ impl TableStore {
     /// Remove the row at `key` (DELETE). Returns whether a row was present. May fault leaves the
     /// delete descends into / rebalances against.
     pub fn remove(&mut self, key: &[u8]) -> Result<bool> {
+        self.restore_gist_keys()?;
         let src = make_src(&self.paging, &self.shape);
         let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
         let _memo = self.lend_memo();
@@ -1141,7 +1165,10 @@ impl TableStore {
     /// Total on-disk record bytes this store holds — the deterministic, cross-core-identical
     /// footprint measure the temp-table budget sums (spec/design/temp-tables.md §7).
     pub(crate) fn stored_bytes(&self) -> u64 {
-        self.rows.resident_record_bytes()
+        self.disk_gist.as_ref().map_or_else(
+            || self.rows.resident_record_bytes(),
+            |tree| tree.stored_bytes,
+        )
     }
 }
 

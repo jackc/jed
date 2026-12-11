@@ -2600,9 +2600,8 @@ pub(crate) struct IncrementalWrite {
     pub(crate) shared_chains: HashSet<u32>,
     /// How many of `pages` are GiST R-tree pages, which are rewritten whole every commit.
     pub(crate) gist_pages: u32,
-    /// The GiST R-tree pages written, which the next commit orphans whole
-    /// (incremental-reclaim.md §3.1).
-    pub(crate) gist_ids: Vec<u32>,
+    /// New authenticated roots to publish after the pages have been written.
+    pub(crate) gist_roots: Vec<(String, PageRef, Vec<crate::gist::GistOpclass>)>,
     /// The commit adds a catalog entry or lengthens one: the catalog clause of the storage limit's
     /// repair exemption (memory.md §8.3).
     pub(crate) cat_grew: bool,
@@ -2618,20 +2617,16 @@ pub(crate) struct IncrementalWrite {
 /// The live-page accounting of one committed file state (spec/design/memory.md §8.7): `live` is the
 /// number of pages reachable from the catalog root — every B-tree node (the catalog tree's among
 /// them) and GiST node, and every live overflow page; never the meta slots, free-list pages, or
-/// manifest pages. `gist` is the part of `live` that every commit rewrites whole, so the next commit
-/// orphans it all. `live` is persisted at meta offset 56 (v34); `gist` is recounted on open.
+/// manifest pages. The count is persisted at meta offset 56 (v34).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LiveCount {
     pub(crate) live: u32,
-    pub(crate) gist: u32,
 }
 
 impl LiveCount {
     /// The accounting after `write` replaces `prev` (the committed snapshot this count describes):
-    /// every written page is reachable from the new root, and the orphans are `prev`'s whole GiST
-    /// forest and each B-tree node outside the shared subtrees (the catalog tree's among them)
-    /// together with its leaf's overflow pages. A count that would go negative means the persisted
-    /// count was wrong: `XX001`.
+    /// every written page is reachable from the new root. Subtract all the old
+    /// orphaned pages, counting GiST pages by walking the old authenticated roots.
     pub(crate) fn after(
         self,
         write: &IncrementalWrite,
@@ -2646,13 +2641,10 @@ impl LiveCount {
             paging.cap(),
         )?;
         let live = i64::from(self.live) + write.pages.len() as i64 + i64::from(write.retained)
-            - i64::from(self.gist)
+            - orphaned_gist_pages(prev, |_| {})? as i64
             - orphaned as i64;
         let live = u32::try_from(live).map_err(|_| corrupt("live page count out of range"))?;
-        Ok(LiveCount {
-            live,
-            gist: write.gist_pages,
-        })
+        Ok(LiveCount { live })
     }
 
     /// [`after`](Self::after) that also returns the orphaned B-tree and overflow page ids
@@ -2662,26 +2654,38 @@ impl LiveCount {
         write: &IncrementalWrite,
         prev: &Snapshot,
         paging: &SharedPaging,
+        list_gist: bool,
     ) -> Result<(LiveCount, Vec<u32>)> {
-        let ids = orphaned_tree_page_ids(
+        let mut ids = orphaned_tree_page_ids(
             prev,
             &write.kept,
             &write.shared_chains,
             paging,
             paging.cap(),
         )?;
-        let live = i64::from(self.live) + write.pages.len() as i64 + i64::from(write.retained)
-            - i64::from(self.gist)
-            - ids.len() as i64;
+        let mut orphans = ids.len() as i64;
+        // A foreign commit leaves the owner without a known wholesale
+        // inventory. Count these pages but leave them unlisted.
+        orphans += orphaned_gist_pages(prev, |page| {
+            if list_gist {
+                ids.push(page);
+            }
+        })? as i64;
+        let live =
+            i64::from(self.live) + write.pages.len() as i64 + i64::from(write.retained) - orphans;
         let live = u32::try_from(live).map_err(|_| corrupt("live page count out of range"))?;
-        Ok((
-            LiveCount {
-                live,
-                gist: write.gist_pages,
-            },
-            ids,
-        ))
+        Ok((LiveCount { live }, ids))
     }
+}
+
+fn orphaned_gist_pages(prev: &Snapshot, mut visit: impl FnMut(u32)) -> Result<usize> {
+    let mut seen = HashSet::new();
+    for st in prev.index_stores_iter() {
+        if let Some(tree) = &st.disk_gist {
+            tree.pages(&mut seen, &mut visit)?;
+        }
+    }
+    Ok(seen.len())
 }
 
 /// [`orphaned_tree_pages`] listing the pages instead of counting them (incremental-reclaim.md §2). An
@@ -2796,7 +2800,7 @@ pub(crate) fn orphaned_tree_pages(
         }
     }
     // A GiST leaf-key store is never serialized (its nodes keep page 0); its R-tree pages are
-    // counted wholesale through `LiveCount::gist`.
+    // enumerated separately by orphaned_gist_pages.
     for st in prev.index_stores_iter() {
         if let Some(root) = st.tree_root() {
             count += orphaned_node_pages(root, kept, shared, paging, None, cap)?;
@@ -3084,7 +3088,7 @@ impl Snapshot {
         let mut kept: HashSet<u32> = HashSet::new();
         let mut shared: HashSet<u32> = HashSet::new();
         let mut gist_pages = 0u32;
-        let mut gist_ids: Vec<u32> = Vec::new();
+        let mut gist_roots = Vec::new();
         let mut root_data_page = vec![PageRef::NONE; tables.len()];
         let mut index_roots: Vec<Vec<PageRef>> = vec![Vec::new(); tables.len()];
         for (ti, (_, table, store)) in tables.iter().enumerate() {
@@ -3121,7 +3125,6 @@ impl Snapshot {
                             return Err(corrupt("GiST node overflows its page"));
                         }
                         gist_pages += 1;
-                        gist_ids.push(p.page_no);
                         let (bytes, tag) = seal.page(
                             p.page_no,
                             p.page_type,
@@ -3151,6 +3154,9 @@ impl Snapshot {
                         None => PageRef::NONE,
                     }
                 };
+                if idx.kind == IndexKind::Gist && r.page != 0 {
+                    gist_roots.push((idx.name.clone(), r, crate::gist::disk::gist_ops(table, idx)));
+                }
                 index_roots[ti].push(r);
             }
         }
@@ -3222,7 +3228,7 @@ impl Snapshot {
             kept,
             shared_chains: shared,
             gist_pages,
-            gist_ids,
+            gist_roots,
             cat_grew,
             retained,
             retained_ids,
@@ -3721,13 +3727,10 @@ impl Engine {
             (usize, usize, usize),
         > = std::collections::HashMap::new();
         let mut loaded_views: Vec<crate::catalog::ViewDef> = Vec::new();
-        let mut live = LiveCount {
+        let live = LiveCount {
             live: meta.live_pages,
-            gist: 0,
         };
-        // The GiST R-tree pages the load reads: the next commit orphans them whole
-        // (incremental-reclaim.md §3.1).
-        let loaded_gist: std::cell::RefCell<Vec<u32>> = std::cell::RefCell::new(Vec::new());
+        let mut seen_gist = HashSet::new();
         // Index stores are keyed by index name alone, so a repeated name would share one tree.
         let mut index_names: HashSet<String> = HashSet::new();
         // Whether every composite type registered so far has passed `validate_composite_types`. A
@@ -3965,34 +3968,21 @@ impl Engine {
                 let mut istore = TableStore::new(cap, Vec::new());
                 if iroot.page != 0 {
                     if idx.kind == IndexKind::Gist {
-                        // GiST is EAGER-loaded, not demand-paged (gist.md §4.1(a)): read the
-                        // whole R-tree, recover its leaf keys into a fully-resident leaf store.
-                        // The resident R-tree is rebuilt below.
-                        let mut keys = Vec::new();
-                        let gist_pages = std::cell::Cell::new(0u32);
-                        read_gist_leaf_keys(
-                            &|p: PageRef| {
-                                gist_pages.set(gist_pages.get() + 1);
-                                loaded_gist.borrow_mut().push(p.page);
-                                if let Some(hook) = at.gist {
-                                    hook(p.page);
-                                }
-                                let block = paging.read_body(p)?;
-                                let pg = parse_page(&block)?;
-                                Ok((pg.page_type, pg.item_count, pg.payload.to_vec()))
-                            },
+                        let tree = crate::gist::disk::DiskGist::new(
+                            paging.clone(),
                             iroot,
-                            cap,
-                            &mut keys,
-                            &mut HashSet::new(),
-                            1,
-                        )?;
-                        live.gist += gist_pages.get();
-                        for k in keys {
-                            istore.insert(k, Vec::new())?;
+                            meta.page_count,
+                            crate::gist::disk::gist_ops(
+                                snap.table_by_key(&name).expect("table just loaded"),
+                                idx,
+                            ),
+                            0,
+                        );
+                        // Only an explicit backup/simulation walk inventories pages.
+                        if let Some(hook) = at.gist {
+                            tree.pages(&mut seen_gist, hook)?;
                         }
-                        // These keys reconstruct committed state; opening a file stages no writes.
-                        istore.clear_staged();
+                        istore.publish_gist(tree);
                     } else {
                         istore.attach_paging(paging.clone());
                         // An index tree has zero value columns (empty-payload records); its
@@ -4058,7 +4048,7 @@ impl Engine {
         }
         // Views (v38): structural checks only — the bodies are parsed, never planned (views.md §3).
         install_views(&mut snap, loaded_views)?;
-        // Build each GiST index's resident R-tree from its eager-loaded leaf store (gist.md §4.1).
+        // Register the statement-visible GiST roots without descending into them.
         snap.rebuild_gist_trees()?;
         snap.adopt_catalog_tree(tree_cat);
         let mut db = Engine::new();
@@ -4088,12 +4078,9 @@ impl Engine {
         db.live_at_compaction = meta.page_count.saturating_sub(db.free_pages.len() as u32);
         db.live = live;
         if !given {
-            // The committed state's wholesale pages, which the next commit orphans
-            // (incremental-reclaim.md §3.1): the GiST pages just read, and the meta's
-            // manifest-overflow chain.
+            // Record the committed manifest overflow chain for reclamation.
             let mut incr = crate::incr_reclaim::IncrState {
                 known: true,
-                gist: loaded_gist.into_inner(),
                 manifest_count: meta.manifest_pages,
                 ..Default::default()
             };
@@ -4771,15 +4758,8 @@ fn read_separators(payload: &[u8], pos: &mut usize, n: usize) -> Result<Vec<Vec<
     Ok(keys)
 }
 
-/// Build a GiST index's canonical R-tree from its leaf-key store and serialize it to node pages
-/// (spec/design/gist.md §3/§4.1). The on-disk form of a GiST index is the R-tree (page types 5/6),
-/// NOT the flat leaf-key B-tree the in-memory index store holds — so the index store is never
-/// serialized for a GiST index; this is. The tree is rebuilt **canonically** (`build_from_leaf_keys`)
-/// from the leaf set, so its bytes are a pure function of the set — content-deterministic and
-/// cross-core identical (§3); the whole tree is rewritten every commit (§4.1(b)). `alloc` hands out
-/// page numbers (a counter for the whole image, the free-list allocator for an incremental commit).
-/// Returns the node pages + the root page; an empty index returns no pages and root `0` (the
-/// empty-index convention shared with ordinary indexes).
+/// Stream an unchanged disk tree, or build a private writer's canonical
+/// tree from its leaf keys. Both emit children before their parent.
 fn serialize_gist_index<A, E>(
     snap: &Snapshot,
     table: &Table,
@@ -4792,15 +4772,11 @@ where
     A: FnMut() -> u32,
     E: FnMut(crate::gist::GistPage) -> Result<crate::crypto::Tag>,
 {
-    // One opclass per indexed column (gist.md §7): single for a GX1/GX2 index, one per `WITH`
-    // column for an EXCLUDE backing index.
-    let ops: Vec<crate::gist::GistOpclass> = idx
-        .column_ordinals()
-        .expect("a GiST index is plain-column")
-        .iter()
-        .map(|&ci| crate::gist::opclass_for(&table.columns[ci].ty))
-        .collect();
     let istore = snap.index_store(&idx.name);
+    if let Some(tree) = &istore.disk_gist {
+        return tree.copy_to(cap, alloc, emit);
+    }
+    let ops = crate::gist::disk::gist_ops(table, idx);
     let keys: Vec<Vec<u8>> = istore.iter_entries()?.into_iter().map(|(k, _)| k).collect();
     if keys.is_empty() {
         return Ok(PageRef::NONE);
@@ -4809,78 +4785,6 @@ where
     drop(keys); // the tree holds every entry now; free the key copies before encoding pages
     let (page, tag) = crate::gist::serialize_tree_to(&tree, &ops, cap.tag, alloc, emit)?;
     Ok(PageRef { page, tag })
-}
-
-/// Walk a persisted GiST R-tree (rooted at `root`, page types 5/6 — spec/design/gist.md §4.1),
-/// collecting each leaf's **leaf key** (`bound ‖ skey` — the bound bytes concatenated with the
-/// storage key, recovered by re-joining the two length-prefixed fields). The bound bytes are the
-/// opclass's self-delimiting form (`range_ops`' range body / the scalar `=` opclass's `[min,max]` key
-/// blob), copied verbatim — so this walk is **opclass-agnostic** (no element type needed). The leaf
-/// keys repopulate the in-memory leaf-key store (the maintenance source of truth); the resident
-/// R-tree the planner descends is rebuilt canonically from them afterward
-/// (`Snapshot::rebuild_gist_trees`). `read` returns one page's `(page_type, item_count, payload)`,
-/// reading from the whole image or through the pager.
-/// `seen` holds the pages already walked: a page reached twice is a misdirected child pointer
-/// (`data_corrupted`), not a reason to recurse without bound.
-fn read_gist_leaf_keys<F>(
-    read: &F,
-    page_no: PageRef,
-    cap: Cap,
-    out: &mut Vec<Vec<u8>>,
-    seen: &mut HashSet<u32>,
-    depth: usize,
-) -> Result<()>
-where
-    F: Fn(PageRef) -> Result<(u8, u32, Vec<u8>)>,
-{
-    if !seen.insert(page_no.page) {
-        return Err(corrupt("GiST page reached twice"));
-    }
-    if depth > MAX_TREE_DEPTH {
-        return Err(corrupt("GiST tree deeper than any valid tree"));
-    }
-    let (page_type, n, payload) = read(page_no)?;
-    crate::gist::check_item_count(n)?;
-    let mut pos = 0usize;
-    match page_type {
-        t if t == crate::gist::PAGE_GIST_LEAF => {
-            for _ in 0..n {
-                let blen = read_u16(&payload, &mut pos)? as usize;
-                let bound = take_bytes(&payload, &mut pos, blen)?;
-                let slen = read_u16(&payload, &mut pos)? as usize;
-                let skey = take_bytes(&payload, &mut pos, slen)?;
-                let mut key = bound;
-                key.extend_from_slice(&skey);
-                out.push(key);
-            }
-            Ok(())
-        }
-        t if t == crate::gist::PAGE_GIST_INTERIOR => {
-            // Collect child pages first (the payload borrow ends before recursing).
-            let mut children = Vec::with_capacity(n as usize);
-            for _ in 0..n {
-                let blen = read_u16(&payload, &mut pos)? as usize;
-                let _ = take_bytes(&payload, &mut pos, blen)?; // skip the union bound
-                children.push(PageRef::read(&payload, &mut pos, cap)?);
-            }
-            for cp in children {
-                read_gist_leaf_keys(read, cp, cap, out, seen, depth + 1)?;
-            }
-            Ok(())
-        }
-        _ => Err(corrupt("expected a GiST node page")),
-    }
-}
-
-/// Copy `n` bytes from `buf` at `*pos`, advancing it (bounds-checked) — the byte-slice analogue of
-/// `read_u16`/`read_u32` used by the GiST node walk.
-fn take_bytes(buf: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u8>> {
-    if *pos + n > buf.len() {
-        return Err(corrupt("truncated GiST node payload"));
-    }
-    let v = buf[*pos..*pos + n].to_vec();
-    *pos += n;
-    Ok(v)
 }
 
 /// Build a v24 **interior** node payload (spec/fileformat/format.md "Interior node"): `N+1` child
@@ -6486,7 +6390,7 @@ pub(crate) fn sim_selected_meta(paging: &SharedPaging) -> Result<SimMeta> {
 }
 
 /// Open `image` the way a new process would, with `credential`, and list the GiST R-tree pages the
-/// load read (a GiST tree is read whole at load, gist.md §4.1; the reachability walk omits it).
+/// simulation explicitly enumerates (gist.md §4.1).
 #[cfg(feature = "sim")]
 pub(crate) fn sim_open_with_gist(
     image: &[u8],
@@ -6614,48 +6518,15 @@ pub(crate) fn sim_pointer_kinds(
             walk(root, "root", &mut add);
         }
     }
-    // A GiST R-tree is read whole at load (gist.md §4.1): its pages are the ones the load visited.
-    // Each interior's children come from the loader's own parser, reading only that page; whatever
-    // no interior names is a root.
-    let named = std::cell::RefCell::new(HashSet::new());
-    for &pg in &gist {
-        let stored = paging.pager().read_block(pg)?;
-        let mut tag = crate::crypto::NO_TAG;
-        if cap.tag != 0 {
-            // The load already checked it against its pointer.
-            let at = stored.len() - tag.len();
-            tag.copy_from_slice(&stored[at..]);
-        }
-        let block = paging.read_body(PageRef { page: pg, tag })?;
-        let Ok(page) = parse_page(&block) else {
-            continue;
-        };
-        if page.page_type != crate::gist::PAGE_GIST_INTERIOR {
-            continue;
-        }
-        let (item_count, payload) = (page.item_count, page.payload.to_vec());
-        let read = |p: PageRef| -> Result<(u8, u32, Vec<u8>)> {
-            if p.page != pg {
-                named.borrow_mut().insert(p.page);
-                // Stop descent with one dummy leaf entry (two zero-length fields).
-                return Ok((crate::gist::PAGE_GIST_LEAF, 1, vec![0; 4]));
-            }
-            Ok((crate::gist::PAGE_GIST_INTERIOR, item_count, payload.clone()))
-        };
-        let mut keys = Vec::new();
-        read_gist_leaf_keys(
-            &read,
-            PageRef { page: pg, tag },
-            cap,
-            &mut keys,
-            &mut HashSet::new(),
-            1,
-        )?;
-    }
-    let named = named.into_inner();
+    // The explicit simulation walk inventoried the GiST pages. Distinguish
+    // roots from children using the root references bound to the snapshot.
+    let gist_roots: HashSet<u32> = snap
+        .index_stores_iter()
+        .filter_map(|store| store.disk_gist.as_ref().map(|tree| tree.root.page))
+        .collect();
     for &pg in &gist {
         add(
-            if named.contains(&pg) {
+            if !gist_roots.contains(&pg) {
                 "gist_child"
             } else {
                 "root"

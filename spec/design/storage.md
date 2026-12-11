@@ -381,7 +381,9 @@ sits so the options stay open (CLAUDE.md §9).
   constraint matches its GiST index's columns with fitting operators, and a row count fits the
   file. A row count that disagrees with its tree is caught when a commit writes it, as is a GiST
   node rebuilt from corrupt keys that no longer fits its page; an index entry that disagrees with
-  its table's rows is caught where the executor meets it. The shared regression is the Ruby-forged
+  its table's rows is caught where the executor meets it. Opening retains GiST roots without
+  reading the index. An invalid GiST page reports `XX001` on access, so a probe of a disjoint
+  branch can still succeed. The shared regression is the Ruby-forged
   `malformed_*` fixture family ([../fileformat/verify.rb](../fileformat/verify.rb),
   `suites/storage/malformed_*.test`; the open-time cases use the `# fixture: <path> error XX001`
   form, conformance.md); per-core resealed-corruption fuzzers mutate every body page of every

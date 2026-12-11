@@ -21,6 +21,26 @@ is the permanent blocking-sort top-k lane: one million fixed
 rows, K=100, cross-engine checksum equality, and the scan-dominated timing/memory payoff. This document is the
 canonical record for the `bench/` subsystem.
 
+**GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
+[one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with
+2,000 distinct integer keys and an empty recovery manifest. Every timed open starts
+from a fresh local copy with locking and fsync disabled and the OS cache warm. Timings
+exclude setup, copying, closing and process startup. Three warmups precede eleven
+samples. The driver checks the point result on every iteration and compares hashes
+of the files across cores. Raw samples and medians go to `bench/results/gist-<stamp>`
+or `JED_GIST_RESULTS`. To compare older cores, copy the workers and workload into that
+checkout, set `JED_GIST_ROOT` to its path, and run the same task. Compare the two
+result directories with `mise run bench:diff <after> <before>`.
+
+On a Core Ultra 9 285K, the demand-paging change measured the following median
+milliseconds against `1772650c8`. The second measurement includes open.
+
+| Core | Open before | Open after | Open + point probe before | Open + point probe after |
+| --- | ---: | ---: | ---: | ---: |
+| Go | 14.135 | 0.261 | 14.325 | 0.455 |
+| Rust | 12.279 | 0.215 | 12.369 | 0.476 |
+| TypeScript | 22.766 | 0.468 | 23.461 | 1.124 |
+
 **Page-sized AEAD experiment (2026-10-17).** `mise run bench:aead` measures AES-256-GCM and
 ChaCha20-Poly1305 at 4/8/16/64 KiB in isolated benchmark packages across RustCrypto, Go,
 pure-JS Noble, native Node and Node WebCrypto (AES only). It verifies complete ciphertext/tag

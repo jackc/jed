@@ -28,6 +28,8 @@
 //! ordered canonically (`bound_total_cmp`, ties by storage-key / subtree-min-key), so a node's
 //! bytes are a pure function of its entry set; pages are assigned in a canonical post-order walk.
 
+pub(crate) mod disk;
+
 use crate::error::{EngineError, Result};
 use crate::format::{DecodeMode, encode_range_body, read_range_body};
 use crate::host_type::HostGistEntry;
@@ -307,23 +309,15 @@ impl GistTree {
     /// column. Returns `(storage keys, nodes_visited, interior_visited)` — `nodes_visited`
     /// (interior + leaf) is the `page_read` charge, `interior_visited` the `gist_descent` charge
     /// (spec/design/gist.md §9).
+    #[cfg(test)]
     pub fn search(
         &self,
         query: &[GistQuery],
         strats: &[GistStrategy],
     ) -> (Vec<Vec<u8>>, usize, usize) {
-        let mut out = Vec::new();
-        let mut nodes = 0usize;
-        let mut interior = 0usize;
-        search_node(
-            &self.root,
-            query,
-            strats,
-            &mut out,
-            &mut nodes,
-            &mut interior,
-        );
-        (out, nodes, interior)
+        disk::GistIndex::Resident(Arc::new(self.clone()))
+            .search(query, strats, None)
+            .unwrap()
     }
 }
 
@@ -511,7 +505,8 @@ fn descend_comp(union: &GistBoundKey, query: &GistQuery, strat: GistStrategy) ->
             min.as_slice() <= q.as_slice() && q.as_slice() <= max.as_slice()
         }
         (GistBoundKey::Host(g, u), GistQuery::Host { symbol, query }, GistStrategy::Host) => {
-            g.consistent(u, symbol, query)
+            // An unavailable host class can leave an opaque, empty interior bound.
+            u.is_empty() || g.consistent(u, symbol, query)
         }
         _ => panic!("BUG: gist strategy / bound-key / query kind mismatch"),
     }
@@ -560,34 +555,6 @@ fn leaf_matches(bound: &[GistBoundKey], query: &[GistQuery], strats: &[GistStrat
         .all(|((b, q), &s)| leaf_match_comp(b, q, s))
 }
 
-fn search_node(
-    node: &GistNode,
-    query: &[GistQuery],
-    strats: &[GistStrategy],
-    out: &mut Vec<Vec<u8>>,
-    nodes: &mut usize,
-    interior: &mut usize,
-) {
-    *nodes += 1;
-    match node {
-        GistNode::Leaf(entries) => {
-            for e in entries {
-                if leaf_matches(&e.bound, query, strats) {
-                    out.push(e.skey.clone());
-                }
-            }
-        }
-        GistNode::Interior(children) => {
-            *interior += 1;
-            for c in children {
-                if descend(&c.bound, query, strats) {
-                    search_node(&c.node, query, strats, out, nodes, interior);
-                }
-            }
-        }
-    }
-}
-
 // ---- integrity check (spec/design/integrity-check.md §3.2, §3.4) -----------------------------
 
 /// A tuple bound decoded under an index's opclasses, for the integrity check's containment and
@@ -615,11 +582,9 @@ impl DecodedBound {
                 GistBoundKey::Scalar { min: a0, max: a1 },
                 GistBoundKey::Scalar { min: b0, max: b1 },
             ) => a0 <= b0 && b1 <= a1,
-            // A host bound covers another when their union is the outer bound itself (an
-            // unavailable opclass, whose routines are unknown, is not checked).
-            (GistBoundKey::Host(g, a), GistBoundKey::Host(_, b)) => {
-                !g.usable() || a.is_empty() || g.union_bounds(a, b) == *a
-            }
+            // A host has no contains method. Check its actual union against the
+            // child page in covers(), and keep all branches during an exact-key lookup.
+            (GistBoundKey::Host(..), GistBoundKey::Host(..)) => true,
             _ => false,
         })
     }

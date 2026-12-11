@@ -18,6 +18,9 @@ type storedRow []Value
 // column types to weigh each record (recordSize) for the size-driven split (spec/fileformat/format.md).
 type tableStore struct {
 	rows pMap
+	// gist is the canonical tree of the current GiST leaf set, shared immutably on clone.
+	// A change clears it for a statement-end rebuild.
+	gist *gistTree
 	// nextRowid is the next synthetic rowid for a table with no primary key.
 	// Monotonic — never reused, so a DELETE-then-INSERT cannot collide with a freed
 	// key. Unused for tables with a primary key. Reconstructed on load
@@ -89,7 +92,7 @@ func (s *tableStore) clone() *tableStore {
 	if !s.stagedKeys.IsEmpty() {
 		stagedKeys = s.stagedKeys.clone()
 	}
-	return &tableStore{rows: s.rows.clone(), nextRowid: s.nextRowid, cap: s.cap, colTypes: s.colTypes, shape: s.shape, paging: s.paging, staged: s.staged, stagedKeys: stagedKeys, net: s.net, symTrained: s.symTrained, symChain: s.symChain, symChainLen: s.symChainLen}
+	return &tableStore{rows: s.rows.clone(), gist: s.gist, nextRowid: s.nextRowid, cap: s.cap, colTypes: s.colTypes, shape: s.shape, paging: s.paging, staged: s.staged, stagedKeys: stagedKeys, net: s.net, symTrained: s.symTrained, symChain: s.symChain, symChainLen: s.symChainLen}
 }
 
 func (s *tableStore) freezeMutationGeneration() { s.rows.freezeMutationGeneration() }
@@ -314,6 +317,11 @@ func stagedOf(entry storedRow) int64 {
 // (primary-key uniqueness); the caller decides how to surface that. May fault the target leaf through
 // the buffer pool (an I/O error then propagates).
 func (s *tableStore) Insert(key []byte, row storedRow) (bool, error) {
+	if s.gist != nil && s.gist.root.disk != nil {
+		if err := s.restoreCanonicalGistStore(); err != nil {
+			return false, err
+		}
+	}
 	src := s.leafSrc()
 	if _, ok, err := s.rows.Get(key, src); err != nil {
 		return false, err
@@ -330,6 +338,7 @@ func (s *tableStore) Insert(key []byte, row storedRow) (bool, error) {
 	if err := s.maybeTrainColumns(); err != nil {
 		return false, err
 	}
+	s.gist = nil
 	return true, nil
 }
 
@@ -359,12 +368,18 @@ func (s *tableStore) Replace(key []byte, row storedRow) error {
 	if _, err := s.rows.Put(key, row, weight, s.cap, s.writeShape(), s.leafSrc()); err != nil {
 		return err
 	}
+	s.gist = nil
 	return nil
 }
 
 // Remove deletes the row at key (DELETE). Returns whether a row was present. May fault leaves the
 // delete descends into / rebalances against.
 func (s *tableStore) Remove(key []byte) (bool, error) {
+	if s.gist != nil && s.gist.root.disk != nil {
+		if err := s.restoreCanonicalGistStore(); err != nil {
+			return false, err
+		}
+	}
 	ok, err := s.rows.Delete(key, s.cap, s.writeShape(), s.leafSrc())
 	if err != nil || !ok {
 		return ok, err
@@ -372,6 +387,7 @@ func (s *tableStore) Remove(key []byte) (bool, error) {
 	if err := s.unstage(key); err != nil {
 		return false, err
 	}
+	s.gist = nil
 	return true, nil
 }
 
@@ -837,6 +853,15 @@ func (s *tableStore) resolveAll(row storedRow) (storedRow, error) {
 // (without faulting further leaves) the moment visit returns a false `continue` — the genuine LIMIT
 // short-circuit (spec/design/cost.md §3 "LIMIT short-circuit").
 func (s *tableStore) ScanRange(b keyBound, visit func(key []byte, row storedRow) (bool, error)) error {
+	if s.gist != nil && !s.gist.isEmpty() && s.rows.rootNode() == nil {
+		// Administrative copy/rekey requires key order. Isolate the materialized
+		// keys from the published snapshot that readers may still be using.
+		copy := s.clone()
+		if err := copy.restoreCanonicalGistStore(); err != nil {
+			return err
+		}
+		return copy.rows.scanRange(b, nil, visit)
+	}
 	return s.rows.scanRange(b, s.leafSrc(), visit)
 }
 
@@ -966,7 +991,12 @@ func (s *tableStore) setSkeleton(root *pnode, rowCount int64, known bool) {
 
 // Count returns the exact nonnegative row count and whether this store knows it. Table stores are
 // always known; a loaded index skeleton is the only unknown case.
-func (s *tableStore) Count() (int64, bool) { return s.rows.Count() }
+func (s *tableStore) Count() (int64, bool) {
+	if s.gist != nil {
+		return int64(s.gist.len), s.gist.len >= 0
+	}
+	return s.rows.Count()
+}
 
 // storedBytes is the total on-disk record bytes this store holds — the deterministic,
 // cross-core-identical footprint measure the temp-table budget sums (spec/design/temp-tables.md §7).

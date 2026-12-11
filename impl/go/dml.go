@@ -3350,7 +3350,10 @@ func (db *engine) exclusionConflictKey(dbScope *string, chk *exclusionCheck, key
 		return nil, false, nil
 	}
 	if tree := snap.gistTreeFor(chk.rindex.Name); tree != nil {
-		hits, _, _ := tree.search(key.query, key.strats)
+		hits, _, _, err := tree.search(key.query, key.strats, nil)
+		if err != nil {
+			return nil, false, err
+		}
 		if chk.recheck == nil {
 			hit, found := leastKey(hits, rewritten)
 			return hit, found, nil

@@ -286,7 +286,7 @@ func simPointerKinds(image []byte, cred *Credential) (map[string][]uint32, map[u
 			walk(root, "root")
 		}
 	}
-	// A GiST R-tree is read whole at load (gist.md §4.1): its pages are the ones the load visited. Each
+	// The simulation asks the loader to enumerate every GiST page (gist.md §4.1). Each
 	// interior's children come from the loader's own parser, reading only that page; whatever no
 	// interior names is a root.
 	named := map[uint32]bool{}
@@ -303,21 +303,16 @@ func simPointerKinds(image []byte, cred *Credential) (map[string][]uint32, map[u
 		if err != nil {
 			return nil, nil, err
 		}
-		if parsed, err := parsePage(block); err != nil || parsed.pageType != pageGistInterior {
+		parsed, err := parsePage(block)
+		if err != nil || parsed.pageType != pageGistInterior {
 			continue
 		}
-		var keys [][]byte
-		read := func(p pageRef) (byte, uint32, []byte, error) {
-			if p.page != pg {
-				named[p.page] = true
-				// Stop descent with one dummy leaf entry (two zero-length fields).
-				return pageGistLeaf, 1, make([]byte, 4), nil
-			}
-			parsed, err := parsePage(block)
-			return parsed.pageType, parsed.itemCount, parsed.payload, err
-		}
-		if err := readGistLeafKeys(read, pageRef{page: pg}, pcap, &keys, map[uint32]bool{}, 1); err != nil {
+		items, _, err := parseIntegrityGist(parsed, pcap, nil)
+		if err != nil {
 			return nil, nil, err
+		}
+		for _, item := range items {
+			named[item.child.page] = true
 		}
 	}
 	for _, pg := range gist {

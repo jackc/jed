@@ -1266,15 +1266,13 @@ verdict is per object ([extensibility.md §11](extensibility.md)):
 - A **write** to a table with such a column (`INSERT`, `UPDATE`, `DELETE`, `MERGE`) is `XX002`, as
   are `CREATE INDEX` on the table, `REINDEX` of it, and every `ALTER TABLE` of it except one whose
   every action is `DROP COLUMN` of an unavailable column.
-- A **commit** that rewrites the file's GiST trees (any commit) keeps such an index's leaves and
-  writes its interior bounds empty, since `union` is unknown. The index stays unused while the type
-  is unavailable; the integrity check skips its agreement with reason `missing_host_type`
-  ([integrity-check.md](integrity-check.md)) and treats an empty interior bound as covering. A
-  later handle with the type registered rebuilds the resident tree from the leaves.
+- Copying a GiST tree preserves opaque bounds without invoking unavailable routines.
+  The integrity check skips agreement with reason `missing_host_type`
+  ([integrity-check.md](integrity-check.md)). An empty interior host bound cannot prune
+  a subtree, including on a later handle with the type registered.
 - Statements that touch neither — other tables, `SELECT count(*)`, other columns by name — work.
 - `DROP TABLE` and `ALTER TABLE … DROP COLUMN` of the unavailable column work.
-- A GiST index over the column is not loaded into a resident tree (its routines are unknown) and is
-  never used.
+- A GiST index over the column remains unavailable to the planner.
 - A view, composite or domain over the type fails the same way when used.
 - Persisted `ANALYZE` facts over a custom-key column are read without their keys: the open does
   not derive or order-check them, and the estimator ignores them, as it does a skewed collation's

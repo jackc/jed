@@ -552,10 +552,7 @@ impl Engine {
         debug_assert_eq!(self.committed.stores_iter().count(), 0);
         let first_body = crate::format::Cap::of(self.page_size, codec.is_some()).first_body();
         let body = self.page_count - first_body;
-        self.live = crate::format::LiveCount {
-            live: body,
-            gist: 0,
-        };
+        self.live = crate::format::LiveCount { live: body };
         self.incr = Some(crate::incr_reclaim::IncrState::fresh());
         Ok(bytes[..self.page_size as usize].to_vec())
     }
@@ -582,7 +579,6 @@ impl Engine {
             snap.incremental_image(self.page_size, self.page_count, &free, true, Some(&*paging))?;
         // A bare engine plans a commit once, so the fact is spent (`Snapshot::cat_grew`).
         snap.cat_grew = false;
-        let snap = &*snap;
         // The live-page count this commit publishes (spec/design/memory.md §8.7): `self.committed`
         // is still the previous snapshot here. A file commit reclaims incrementally
         // (incremental-reclaim.md): it lists the B-tree and overflow pages it orphans, and a bare
@@ -594,7 +590,9 @@ impl Engine {
         let live = match self.incr.as_mut().filter(|_| incr_on) {
             Some(incr) => {
                 incr.merge(snap.txid, &mut self.free_gen_txid);
-                let (live, tree) = self.live.after_ids(&write, &self.committed, &paging)?;
+                let (live, tree) =
+                    self.live
+                        .after_ids(&write, &self.committed, &paging, incr.known)?;
                 incr.tree = tree;
                 live
             }
@@ -696,7 +694,6 @@ impl Engine {
                 .expect("an incremental plan has its state");
             incr.after(
                 snap.txid,
-                &write,
                 &plan,
                 incr_plan.listed,
                 Vec::new(),
@@ -704,6 +701,7 @@ impl Engine {
                 self.page_count,
             );
         }
+        snap.publish_gist_roots(&paging, write.gist_roots, plan.page_count);
         self.page_count = plan.page_count;
         self.free_pages = plan.persisted;
         self.free_chain = plan.chain;

@@ -125,7 +125,7 @@ a different order yields a *different* (still valid, still byte-identical-cross-
 correct) tree. This is acceptable and documented; the determinism that the agent loop and §8
 depend on — a fixed `(statement sequence) → bytes` function — is fully preserved.
 
-**GX1 in fact clears the stronger bar.** GX1 rebuilds the persisted tree at commit from the index
+**GX1 in fact clears the stronger bar.** GX1 builds a changed tree from the index
 store's leaf *set* in **canonical** order (`range_total_cmp`, ties by storage key — §4.1), not in
 mutation order, so its tree is a pure function of the row *set* — **content-deterministic**, like the
 ordered B-tree and GIN (insertion order cannot change the bytes). Operation-determinism above is the
@@ -192,7 +192,7 @@ budget never binds before the fan-out; a bound that would exceed the page payloa
 (unreachable at GX1's element set).
 
 **The canonical build (persisted pin, [spec-tiers.md](spec-tiers.md) §4).** Every tree jed builds —
-the persisted tree at commit and the resident tree the planner descends — is the one obtained by
+the persisted tree and a private writer's resident tree — is the one obtained by
 starting from an empty root leaf and inserting the index's leaf entries **one at a time**, in
 ascending (bound total order, storage key) order, where the bound total order compares a
 multi-column bound component by component (`range_total_cmp` for a range component, raw key bytes
@@ -211,16 +211,35 @@ rule.
 each node's children in entry order before the node itself, the root last — so page numbers are a
 deterministic function of the tree, identical cross-core.
 
-**GX1 simplifications (documented narrowings, none foreclosed — §11).** (a) The tree is **eagerly
-loaded** on open, not demand-paged (the pager seam stays open, [pager.md](pager.md); fine for the
-RAM-sized target, CLAUDE.md §9). (b) A commit **rewrites the whole GiST tree** (fresh pages for all
-nodes, the old pages reclaimed by the free-list) rather than writing only dirty nodes — the pre-P6.1
-whole-image flavor, scoped to GiST. The **in-memory** companion of (b): the planner descends a
-**resident** R-tree, and that tree is **rebuilt canonically and whole** (`build_from_leaf_keys` over
-the leaf store) after each mutating statement that touched the index — so a read always descends a
-fresh, content-deterministic tree (the `gist_descent` cost is then a pure function of the row set,
-sound for the untrusted SELECT-only surface, which never triggers a rebuild — CLAUDE.md §13). Both
-rewrites are O(rows); incremental GiST COW (and demand-paging) are follow-ons (§11).
+**Demand-paged GiST.** Opening a database or adopting a new snapshot records each
+nonempty GiST root, its pager and its operator classes. The catalog still validates
+key definitions. Opening does no GiST traversal. Recovery independently verifies the
+latest commit manifest, which can include GiST pages ([validated-cow.md](validated-cow.md)).
+The root and its descendants belong to the pinned version, including the tags of
+encrypted references. Neither opening nor a selective probe constructs a flat copy
+of the index.
+
+A probe descends in slot order, testing a child's covering bound before reading it.
+This includes join and exclusion probes. Each visited page passes the normal page
+read, authentication or checksum, depth and reference checks and the GiST node
+decoder. Reject duplicate visits, malformed counts, bounds and entries with
+`XX001` on access. An unvisited branch can be corrupt without affecting a successful
+probe. An empty opaque host cover cannot exclude a subtree. Full validation of
+the index, including pruned branches, is available through
+[IntegrityCheck](integrity-check.md). Page images need only live along the active
+path. Each metered descent owns a visited set ([memory.md §5](memory.md)).
+The logical visits and candidate order stay independent of residency (§9).
+
+The first edit of a committed tree restores its canonical flat leaf store in the
+private writer. Restoring committed keys stages no writes. A mutating statement
+rebuilds the affected tree in canonical order so later statements see the new
+bounds. Previous snapshots and savepoints retain their own roots. This still
+costs O(rows) on an edited index. Full-image copies traverse the tree in post-order
+and remap references and authentication tags for the destination without calling
+unavailable host routines.
+
+A commit currently rewrites every GiST tree. The previous page inventory for
+reclamation is collected at commit when needed, never by an ordinary open.
 
 ### 4.2 GiST on a temporary table ✅ LANDED
 
@@ -659,8 +678,8 @@ Each is its own vertical slice with a NoREC/oracle obligation ([conformance.md �
   CONSTRAINT … EXCLUDE`, partial GiST indexes serving reads (§5.1), multi-column GiST serving reads
   (§5.2), and GiST/EXCLUDE on temporary tables (§4.2). This one needs GiST **expression keys** first
   (`CREATE INDEX … USING gist ((expr))` is `0A000` today), and those need a decision: a column's opclass
-  is chosen from its type (`opclass_for`), and the resident tree is rebuilt at snapshot level — after
-  each mutating statement and when a file is opened — where no expression resolver exists. Options:
+  is chosen from its type (`opclass_for`), which the snapshot needs to interpret persisted bounds
+  even when no expression resolver is available. Options include
   (a) persist each GiST key's resolved type in the index entry (a format change), so a load needs no
   resolver; (b) resolve with a builtins-only resolver at load (a host function in the key then fails
   the open); (c) build expression-keyed trees lazily at the engine level on first use. Beyond that:
@@ -701,8 +720,7 @@ Each is its own vertical slice with a NoREC/oracle obligation ([conformance.md �
   bulk-load packing for `CREATE INDEX`; node-level skip during descent. GX1's resident tree is
   rebuilt **canonically and whole** at each mutating statement (§4.1) — content-deterministic and
   simple, but O(rows) per mutation; **incremental copy-on-write GiST maintenance** is the perf
-  follow-on (the COW table B-tree's precedent), as is **demand-paging** the tree rather than
-  eager-loading it on open (the pager seam stays open, [pager.md](pager.md)).
+  follow-on (the COW table B-tree's precedent).
 
 ## 12. Slice delivery
 
@@ -714,9 +732,8 @@ byte-identical (`rust == go == ts == ruby`). GX1's implementation realizes §3/�
 index's **in-memory** form is the flat leaf-key store (the GIN `term ‖ skey` precedent, so all
 insert/update/delete maintenance is reused), with a **resident R-tree** rebuilt **canonically**
 (`build_from_leaf_keys`, content-deterministic) at each mutating statement; the planner gather descends
-that resident tree (`page_read` per node + `gist_descent` per interior). The **on-disk** form is the
-persisted R-tree (pages 5/6, `format_version` 20), serialized from the canonical leaf set at commit and
-parsed back into the leaf store + resident tree on open — so the in-memory and on-disk trees are the
+the resident or demand-paged tree (`page_read` per node + `gist_descent` per interior). The **on-disk**
+form is the persisted R-tree (pages 5/6, `format_version` 20). The in-memory and on-disk trees are the
 *same* pure function of the row set, and the cross-core round-trip holds. **GX2** generalized the tree
 core to an opclass seam (the only type-specific part) and added the **scalar `=` opclass** over the
 fixed-width keyables — bounds are `[min, max]` over the order-preserving key encoding, compared as raw

@@ -1737,13 +1737,41 @@ impl Snapshot {
         self.store_paging.as_ref()
     }
 
-    /// The resident GiST R-tree of the named index (exact key), or `None` if the index is not
-    /// GiST / not present (spec/design/gist.md §4.1). The planner descends it for a `&&`/`@>` bound.
-    pub(crate) fn gist_tree(
-        &self,
-        name_key: &str,
-    ) -> Option<&std::sync::Arc<crate::gist::GistTree>> {
+    /// The statement-visible tree, if this GiST index has a current opclass.
+    pub(crate) fn gist_tree(&self, name_key: &str) -> Option<&crate::gist::disk::GistIndex> {
         self.gist_trees.get(name_key)
+    }
+
+    /// Install the roots only after the new pages have been written. Pinned
+    /// readers keep their own stores and old, authenticated root references.
+    pub(crate) fn publish_gist_roots(
+        &mut self,
+        paging: &std::sync::Arc<crate::paging::SharedPaging>,
+        roots: Vec<(
+            String,
+            crate::format::PageRef,
+            Vec<crate::gist::GistOpclass>,
+        )>,
+        page_count: u32,
+    ) {
+        for (name, root, ops) in roots {
+            let usable = ops
+                .iter()
+                .all(|op| !matches!(op, crate::gist::GistOpclass::Host(g) if !g.usable()));
+            let store = self.index_store_mut(&name);
+            let tree = crate::gist::disk::DiskGist::new(
+                paging.clone(),
+                root,
+                page_count,
+                ops,
+                store.stored_bytes(),
+            );
+            store.publish_gist(tree.clone());
+            if usable {
+                std::sync::Arc::make_mut(&mut self.gist_trees)
+                    .insert(name, crate::gist::disk::GistIndex::Paged(tree));
+            }
+        }
     }
 
     /// This snapshot's catalog over empty stores of capacity `cap` in `paging`: the start of a
@@ -1800,6 +1828,12 @@ impl Snapshot {
             names.sort();
             for name in names {
                 let source = &map[name];
+                if let Some(tree) = &source.disk_gist {
+                    // The scratch writer streams the original tree, rebinding
+                    // all pointers under the target layout, even for opaque keys.
+                    target.index_store_mut(name).publish_gist(tree.clone());
+                    continue;
+                }
                 source.scan_range(&crate::pmap::KeyBound::unbounded(), &mut |key, row| {
                     let mut row = row.clone();
                     source.resolve_all(&mut row)?;
@@ -1823,16 +1857,8 @@ impl Snapshot {
         stage(target)
     }
 
-    /// Rebuild **every** GiST index's resident R-tree from its leaf-key store (spec/design/gist.md
-    /// §3/§4.1). Called after any statement that may have changed a GiST index's leaf set (the
-    /// mutating-statement hook), so the working snapshot always carries a fresh tree a subsequent
-    /// read descends — and after publish, the committed snapshot does too. Each tree is built in
-    /// **canonical** order (`build_from_leaf_keys`: `range_total_cmp`, ties by storage key), making
-    /// it a pure function of the leaf SET — content-deterministic, cross-core identical, and
-    /// identical to the on-disk persisted R-tree. Trees whose index has been dropped are removed.
-    /// A whole-tree rewrite, the §4.1(b) commit-rewrite narrowing extended to in-memory writes; the
-    /// O(rows)-per-mutation cost is unmetered structure maintenance on the (trusted) write path —
-    /// the untrusted surface is SELECT-only and never triggers it (gist.md §9, CLAUDE.md §13).
+    /// Retain pristine disk roots. Rebuild only the resident (new or edited)
+    /// trees in canonical leaf-set order for the next statement.
     pub(crate) fn rebuild_gist_trees(&mut self) -> Result<()> {
         // Collect (index name key, opclass) for every GiST index, dropping the borrow on
         // `self.tables` before mutating `self.gist_trees`.
@@ -1842,14 +1868,7 @@ impl Snapshot {
                 if idx.kind != IndexKind::Gist {
                     continue;
                 }
-                // One opclass per indexed column (gist.md §7): a single-column GX1/GX2 index has
-                // one; an EXCLUDE backing index has one per `WITH` column.
-                let ops: Vec<crate::gist::GistOpclass> = idx
-                    .column_ordinals()
-                    .expect("a GiST index is plain-column")
-                    .iter()
-                    .map(|&ci| crate::gist::opclass_for(&table.columns[ci].ty))
-                    .collect();
+                let ops = crate::gist::disk::gist_ops(table, idx);
                 // A host opclass whose routines are unknown: no resident tree (host-types.md §9).
                 if ops
                     .iter()
@@ -1865,12 +1884,26 @@ impl Snapshot {
         let gist_trees = std::sync::Arc::make_mut(&mut self.gist_trees);
         gist_trees.retain(|k, _| live.contains(k.as_str()));
         for (name_key, ops) in &specs {
+            if let Some(tree) = self
+                .index_stores
+                .get(name_key)
+                .and_then(|store| store.disk_gist.as_ref())
+            {
+                gist_trees.insert(
+                    name_key.clone(),
+                    crate::gist::disk::GistIndex::Paged(tree.clone()),
+                );
+                continue;
+            }
             let keys: Vec<Vec<u8>> = match self.index_stores.get(name_key) {
                 Some(store) => store.iter_entries()?.into_iter().map(|(k, _)| k).collect(),
                 None => Vec::new(),
             };
             let tree = crate::gist::build_from_leaf_keys(ops, keys.iter().map(|k| k.as_slice()))?;
-            gist_trees.insert(name_key.clone(), std::sync::Arc::new(tree));
+            gist_trees.insert(
+                name_key.clone(),
+                crate::gist::disk::GistIndex::Resident(std::sync::Arc::new(tree)),
+            );
         }
         Ok(())
     }

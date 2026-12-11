@@ -95,27 +95,16 @@ func openIntegrityCopy(t *testing.T, src string, cred *Credential) (*Database, e
 	return Open(path, OpenOptions{ReadOnly: true, Environment: goldenEnv(), Credential: cred, Locking: LockingExclusive})
 }
 
-// Open rejects these images, so install each under a live handle to exercise both walks.
+// Both integrity levels walk every GiST node, even on a fresh handle
+// whose queries have never visited a page of the damaged tree.
 func TestIntegrityGistFanout(t *testing.T) {
 	dir := specPath(t, "fileformat/fixtures")
-	path := filepath.Join(t.TempDir(), "gist.jed")
-	install := func(name string) {
-		image, err := os.ReadFile(filepath.Join(dir, name))
+	for _, name := range []string{"malformed_gist_empty.jed", "malformed_gist_overfull.jed"} {
+		db, err := openIntegrityCopy(t, filepath.Join(dir, name), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, image, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	install("gist_range_table.jed")
-	db, err := Open(path, OpenOptions{ReadOnly: true, Locking: LockingExclusive})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	for _, name := range []string{"malformed_gist_empty.jed", "malformed_gist_overfull.jed"} {
-		install(name)
+		defer db.Close()
 		for _, level := range []IntegrityLevel{IntegrityQuick, IntegrityFull} {
 			r, err := db.IntegrityCheck(context.Background(), "main", IntegrityCheckOptions{Level: level})
 			if err != nil || !slices.Equal(integrityKinds(r), []IntegrityKind{IntegrityPageCorrupt}) || r.Findings[0].Object != "t_r_gist" {

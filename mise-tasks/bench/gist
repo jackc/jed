@@ -1,0 +1,57 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Compare GiST open and selective lookup across the three cores"
+
+require_relative "../../scripts/lib/tasks"
+require_relative "../../scripts/lib/bundle_setup"
+require "toml-rb"
+require "json"
+require "tmpdir"
+include Tasks
+
+# For a baseline, use the same workload and workers in a checkout of the older cores.
+Dir.chdir(ENV.fetch("JED_GIST_ROOT", ROOT))
+
+workload = TomlRB.load_file("bench/corpus/gist.toml")
+out = ENV.fetch("JED_GIST_RESULTS") { "bench/results/gist-#{stamp}" }
+FileUtils.mkdir_p([out, "bench/rust/target/release"])
+sh("go", "build", "-buildvcs=false", "-o", "bin/gist", "./cmd/gist", chdir: "bench/go")
+sh("cargo", "build", "--locked", "--release", "--quiet", "--manifest-path", "impl/rust/Cargo.toml", "--lib")
+sh("rustc", "--edition=2024", "-O", "bench/rust/src/bin/gist.rs",
+   "--extern", "jed=impl/rust/target/release/libjed.rlib",
+   "-L", "dependency=impl/rust/target/release/deps", "-o", "bench/rust/target/release/gist")
+
+workers = {
+  "go" => ["bench/go/bin/gist"], "rust" => ["bench/rust/target/release/gist"],
+  "ts" => %w[node bench/ts/src/gist.ts]
+}
+warmup, samples = workload.values_at("warmup", "samples")
+rounds = warmup + samples
+lanes = %w[gist_open gist_open_probe]
+fingerprint = Digest::SHA256.file("bench/corpus/gist.toml").hexdigest
+image = nil
+Dir.mktmpdir("jed-gist-") do |tmp|
+  File.open("#{out}/gist.jsonl", "w") do |file|
+    workers.each do |core, command|
+      path = "#{tmp}/#{core}.jed"
+      records = IO.popen([*command, path, rounds.to_s, workload.fetch("probe"), *workload.fetch("setup")], &:readlines)
+      abort "#{core} worker failed" unless $?.success? && records.size == rounds
+      bytes = Digest::SHA256.file(path).hexdigest
+      image ||= bytes
+      abort "#{core} produced a different image" unless bytes == image
+      measurements = records.map do |line|
+        fields = line.split
+        abort "#{core} unexpected result: #{line}" unless fields.pop == workload.fetch("answer") && fields.size == lanes.length
+        fields.map { |number| Integer(number) }
+      end
+      lanes.zip(measurements.drop(warmup).transpose).each do |name, times|
+        ns = times.sort.fetch(samples / 2)
+        puts "#{core} #{name} #{(ns / 1e6).round(3)} ms"
+        file.puts JSON.generate(bench: name, dataset: "gist", engine: "jed", lang: core, variant: "core",
+                                fingerprint: fingerprint, checksum: workload.fetch("answer"), ns_per_op: ns,
+                                samples_ns: times, image_sha256: image)
+      end
+    end
+  end
+end
+puts "Results in #{out}"
