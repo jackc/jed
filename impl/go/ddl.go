@@ -1837,6 +1837,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		// (23P01, gist.md §7.2), so it is no FOREIGN KEY target and no ON CONFLICT column-list
 		// arbiter. Plain-column keys; only a partial predicate can carry a dependency.
 		def := indexDef{Name: name, Keys: columnKeys(indices), Unique: false, Kind: method, Predicate: predicate, HostDeps: hostDeps, TimezoneDeps: timezoneDeps}
+		def.OpclassDeps = gistOpclassDeps(table.Columns, &def)
 		nameKey := name
 		pos := len(table.Indexes)
 		for i, ix := range table.Indexes {
@@ -2079,6 +2080,10 @@ func (db *engine) resolveIndexWithParams(table *catTable, def indexDef, ptypes *
 	}
 	ptypes.uncacheable = ptypes.uncacheable || def.TimezoneDeps.Dynamic
 	if err := verifyIndexTimezoneDeps(def.TimezoneDeps, db.session.env); err != nil {
+		return resolvedIndex{}, err
+	}
+	// A GiST index's host opclasses must still be the ones that built its bounds (§7 step 7c).
+	if err := verifyOpclassDeps(table, &def); err != nil {
 		return resolvedIndex{}, err
 	}
 	keys := make([]resolvedKey, 0, len(def.Keys))
@@ -4994,6 +4999,7 @@ func (db *engine) executeCreateIndex(ci *createIndex) (outcome, error) {
 		}
 	}
 	def := indexDef{Name: name, Keys: ciKeys, Unique: ci.Unique, Kind: kind, Predicate: predicate, HostDeps: hostDeps, TimezoneDeps: timezoneDeps, Orders: canonicalKeyOrders(effOrders)}
+	def.OpclassDeps = gistOpclassDeps(table.Columns, &def)
 	// The build scan (cost.md §3): page_read per table-tree node + storage_row_read per row. The
 	// touched set is the columns the key elements read — an index column for a column key, or every
 	// column an expression key references (which may be variable-width, so a spilled value adds its
@@ -5168,6 +5174,17 @@ func (db *engine) readmitIndexDef(table *catTable, old *indexDef) (indexDef, err
 	def := *old
 	def.HostDeps = hostDeps
 	def.TimezoneDeps = timezoneDeps
+	// The opclasses are re-recorded from the current registrations; one now missing is 42704 as at
+	// CREATE INDEX (builtin-registration.md §7 step 7c).
+	def.OpclassDeps = gistOpclassDeps(table.Columns, &def)
+	if len(def.OpclassDeps) != len(old.OpclassDeps) {
+		for _, dep := range old.OpclassDeps {
+			if !slices.ContainsFunc(def.OpclassDeps, func(d hostOpclassDep) bool { return d.Type.equal(dep.Type) }) {
+				return indexDef{}, newError(UndefinedObject, "data type "+dep.Type.CanonicalName()+
+					" has no default operator class for access method gist")
+			}
+		}
+	}
 	return def, nil
 }
 

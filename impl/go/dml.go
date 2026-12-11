@@ -371,7 +371,7 @@ func gistEntries(columns []catColumn, cols []int, storageKey []byte, row storedR
 				return nil, missingGistErr(col.Type.Host)
 			}
 			ops[i] = gistOpclass{host: g}
-			hb := g.leafBound(v.str())
+			hb := g.leafBound(hostGistBody(col.Type, v))
 			if len(hb) > maxHostGistBound {
 				return nil, newError(ProgramLimitExceeded, fmt.Sprintf("index row size %d exceeds maximum %d for index", len(hb), maxHostGistBound))
 			}
@@ -512,6 +512,20 @@ func ginElementAdmitted(elem colType) bool {
 // interval — layout-classes.md §3), so the bound is [min,max] over the key bytes compared raw (no
 // decode, no collation). Each such key is an equality key: equal values share it (-0 and +0, every
 // NaN, '1 month' and '30 days'), so a bracket over key bytes finds every equal row.
+// hostGistBody is the bytes a host GiST opclass's LeafKey sees for a value of ty (host-types.md §7.1;
+// builtin-registration.md §7 step 7c): a bytes-class type's stored body, an integer- or bool-class
+// type's key bytes (the order-preserving key encoding of its class, as a B-tree keys it).
+func hostGistBody(ty dataType, v Value) string {
+	if c := hostClassOfCode[ty.Host.ClassCode]; c == layoutBytes || c == layoutVarbytes {
+		return v.str()
+	}
+	k, err := encodeKeyValue(ty.ScalarTy(), v, nil)
+	if err != nil {
+		panic("an integer or bool key is infallible (no collation)")
+	}
+	return string(k)
+}
+
 func isGistScalarType(ty dataType) bool {
 	if ty.hostPath() {
 		return ty.Host.gistScalar()

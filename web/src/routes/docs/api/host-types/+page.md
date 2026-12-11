@@ -64,7 +64,11 @@ On the same environment builder, a host also registers:
 - **A GiST operator class** that lets `CREATE INDEX … USING gist` accelerate some of those
   operators. The host supplies a leaf key, a `union` of two bounds and a `consistent` test; the
   tree, its splits and its pages are jed's. Every candidate row is rechecked with the operator, so
-  a lossy `consistent` costs work, never a wrong row.
+  a lossy `consistent` costs work, never a wrong row. A `varbytes` or `bytes(n)` type's routines
+  see its body; an integer- or `bool`-class type's see its key bytes (big-endian with the sign bit
+  flipped; one byte `0`/`1`). The opclass carries a component identity and version (by default the
+  type's), recorded with each GiST index that uses it: reopen with another one and the index is
+  skipped by reads and refuses writes (`XX002`) until `REINDEX` rebuilds it.
 
 Like functions, types are part of the immutable `Environment`, never written to the file. The file
 records each type's name, component identity, version and layout class where it is used.
@@ -89,7 +93,7 @@ storage rule, plan and cost of the built-in type of that class:
 An integer-class type orders numerically, and a primary-key lookup, range scan or `ORDER BY … LIMIT`
 on it plans and costs as it would on an `i64` key. A `bool`-class type orders false before true and
 stores one byte per value, as `boolean` does. A type of class `int*`, `bool` or `bytes(n)` without a
-GiST operator class of its own can still be indexed `USING gist` for `=` and used in
+GiST operator class of its own (Go so far: an `int*` or `bool` type may register one) can still be indexed `USING gist` for `=` and used in
 `EXCLUDE (col WITH =)`, as the built-in integers, `boolean` and `uuid` can. An array of any host type takes a
 GIN index (`array_ops`), as an array of the built-in type of its class does.
 

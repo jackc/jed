@@ -2156,6 +2156,10 @@ func (db *engine) buildGistBoundForIndex(filter *rExpr, idx indexDef, rel scopeR
 	if cols == nil {
 		return nil
 	}
+	if verifyOpclassDeps(rel.table, &idx) != nil {
+		// A host opclass no longer the one that built the bounds: never read (§7 step 7c).
+		return nil
+	}
 	comps := make([]gistComp, 0, len(cols))
 	for _, ci := range cols {
 		colGlobal := rel.offset + ci
@@ -3740,8 +3744,9 @@ func (db *engine) gistBoundRows(tableName string, gb *gistBoundPlan, queries []*
 		qv := values[i]
 		strats[i] = c.strategy
 		if c.strategy == gistHost {
-			// A host opclass (host-types.md §7.2): a NULL query is never TRUE.
-			if qv.kind != ValHost {
+			// A host opclass (host-types.md §7.2): a NULL query is never TRUE. The query is of the
+			// operator's right type, a host or a built-in one (band64 ~= i64).
+			if qv.kind == ValNull {
 				return nil, 0, 0, 0, nil
 			}
 			gq[i] = gistQuery{hostSym: c.hostSym, hostQ: qv}

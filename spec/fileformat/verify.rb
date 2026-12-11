@@ -28,7 +28,12 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 85 # v85: generic host functions in persisted expressions — an argument or result of the v31
+VERSION = 86 # v86: host GiST opclass dependencies — index_flags bit6 has_opclass_deps (GiST only): after
+# the key options, u16 count ‖ per host-opclass key column a type reference ‖ u16 opclass name ‖ u16
+# component ‖ u32 version; and a type directory entry of the bool or an integer class may carry flags
+# bit6 own_gist (format.md; ../design/builtin-registration.md §7 step 7c). The writer derives the
+# list from the index's key columns (HOST_GIST_OPCLASSES).
+# v85: generic host functions in persisted expressions — an argument or result of the v31
 # host-function dependency list may be code 27 ‖ u16 len ‖ spelling (a generic signature's family,
 # polymorphic or container slot, or its result rule), sorted with the type names by spelling
 # (format.md; ../design/builtin-registration.md §7 step 7b). A fixture writes one as `{ spelling: }`.
@@ -1221,7 +1226,8 @@ def decode_type_dir_entry(name, body)
     [HOST_CLASS_VARBYTES, HOST_CLASS_BOOL, HOST_CLASS_BYTES, *HOST_INT_CLASSES.keys, *HOST_CARRIED_CLASSES.keys].include?(cls)
   raise "host type #{name}: kind #{kind}" unless kind.zero? ||
     ([HOST_KIND_CUSTOM_KEY, HOST_KIND_NOT_COMPARABLE].include?(kind) && cls == HOST_CLASS_VARBYTES)
-  raise "host type #{name}: a GiST opclass on a class but varbytes and bytes(n)" if gist && ![HOST_CLASS_VARBYTES, HOST_CLASS_BYTES].include?(cls)
+  raise "host type #{name}: a GiST opclass on a class but varbytes, bytes(n), bool and the integers (v86)" if gist &&
+    ![HOST_CLASS_VARBYTES, HOST_CLASS_BYTES, HOST_CLASS_BOOL, *HOST_INT_CLASSES.keys].include?(cls)
   raise "host type #{name}: class-rule pairs on a custom-key, non-comparable or GiST type" if !pairs.empty? && (kind != 0 || gist)
 
   slot.merge(preloaded: false, gist: gist, kind: kind)
@@ -4717,9 +4723,10 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
     has_timezone_deps = timezone_deps && (timezone_deps[:dynamic] || !timezone_deps[:zones].empty?)
     orders = index_orders(ix)
     has_key_options = orders.any? { |o| o != [false, false] }
+    opclass_deps = index_opclass_deps(table, ix)
     # bit5 is_constraint (v50 — the unique index backs a UNIQUE constraint, constraints.md §5.5).
     out << [(ix[:unique] ? 1 : 0) | (ix[:predicate] ? 2 : 0) | (host_deps.empty? ? 0 : 4) | (has_timezone_deps ? 8 : 0) |
-            (has_key_options ? 16 : 0) | (ix[:constraint] ? 32 : 0)].pack("C")
+            (has_key_options ? 16 : 0) | (ix[:constraint] ? 32 : 0) | (opclass_deps.empty? ? 0 : 64)].pack("C")
 
     # v13: index_kind byte (0 = btree, 1 = GIN); v20: 2 = GiST (gist.md §8).
     out << [{ "gin" => 1, "gist" => 2 }.fetch(ix[:kind], 0)].pack("C")
@@ -4739,6 +4746,16 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
     end
     # v46: one key-option byte per element (bit0 desc, bit1 nulls_first) — only when bit4 is set.
     orders.each { |desc, nf| out << [(desc ? 1 : 0) | (nf ? 2 : 0)].pack("C") } if has_key_options
+    # v86: the host opclass dependencies (bit6), last.
+    unless opclass_deps.empty?
+      out << u16(opclass_deps.size)
+      opclass_deps.each do |d|
+        out << host_ref(d[:type].merge(typmod: nil))
+        out << u16(d[:opclass].bytesize) << d[:opclass].b
+        out << u16(d[:component].bytesize) << d[:component].b
+        out << u32(d[:version])
+      end
+    end
   end
   # Foreign keys (v11): count, then per FK the name, the local-column ordinals (into THIS table,
   # list order), the referenced table name, the referenced-column ordinals (into the PARENT
@@ -5779,6 +5796,23 @@ end
 # The per-column opclasses of a GiST index (gist.md §7): one per indexed column — `range_ops` for a
 # range column, the scalar `=` opclass otherwise. A single-column GX1/GX2 index has one; an EXCLUDE
 # backing index one per WITH column.
+# A GiST index's host opclass dependencies (v86, ../design/builtin-registration.md §7 step 7c): one
+# per key column whose host type registers its own opclass, in key order — the type, the opclass's
+# name, and its component and version (the type's unless HOST_GIST_OPCLASSES gives its own).
+def index_opclass_deps(table, ix)
+  return [] unless ix[:kind] == "gist"
+
+  ix[:cols].filter_map do |ci|
+    next if ci.is_a?(Hash)
+
+    h = table[:columns][ci][:host]
+    next unless h && h[:gist]
+
+    op = HOST_GIST_OPCLASSES[h[:name]] or raise "host type #{h[:name]} has no GiST opclass"
+    { type: h, opclass: op[:name], component: op[:component] || h[:component], version: op[:version] || h[:version] }
+  end
+end
+
 def gist_opclasses_for(table, ix)
   ix[:cols].map do |ci|
     ct = table[:columns][ci][:type]
@@ -8363,11 +8397,12 @@ def decode_table_entry(buf, pos, state: true)
     end
     fb, pos = take(buf, pos, 1)
     # bit0 unique (v6), bit1 has_predicate (v27), bit2 has_host_deps (v31 — extensibility.md §8.1).
-    raise "reserved index flag set" if (fb.getbyte(0) & ~0b11_1111) != 0
+    raise "reserved index flag set" if (fb.getbyte(0) & ~0b111_1111) != 0
     # v50: bit5 is_constraint — only a unique index backs a UNIQUE constraint.
     raise "a constraint index must be unique (v50)" if (fb.getbyte(0) & 32) != 0 && (fb.getbyte(0) & 1).zero?
     kb, pos = take(buf, pos, 1) # v13: index_kind byte (0 = btree, 1 = GIN); v20: 2 = GiST
     raise "reserved index kind (only 0=btree, 1=gin, 2=gist defined — v20)" if kb.getbyte(0) > 2
+    raise "a non-GiST index with host opclass dependencies (v86)" if (fb.getbyte(0) & 64) != 0 && kb.getbyte(0) != 2
     has_predicate = (fb.getbyte(0) & 0b10) != 0
     # v45: a GiST index may be partial (the backing index of EXCLUDE … WHERE, gist.md §7.1).
     raise "a gin index cannot be partial (v27)" if has_predicate && kb.getbyte(0) == 1
@@ -8415,7 +8450,25 @@ def decode_table_entry(buf, pos, state: true)
       end
       raise "index key options are all default" if orders.all? { |o| o == :asc }
     end
-    indexes << { name: iname, cols: cols, unique: (fb.getbyte(0) & 1) != 0, constraint: (fb.getbyte(0) & 32) != 0, orders: orders,
+    # v86: bit6 has_opclass_deps — u16 count (1 … key count) ‖ per dependency a host type reference ‖
+    # opclass name ‖ component ‖ u32 version.
+    opclass_deps = []
+    if (fb.getbyte(0) & 64) != 0
+      oc, pos = take(buf, pos, 2)
+      raise "invalid host opclass dependency count" if oc.unpack1("n").zero? || oc.unpack1("n") > cols.size
+      oc.unpack1("n").times do
+        _type, h, pos = read_plain_type_ref(buf, pos, "a host opclass dependency")
+        raise "a host opclass dependency on a type that is not a host type with an opclass" unless h && h[:gist]
+
+        opclass, pos = take_str(buf, pos)
+        component, pos = take_str(buf, pos)
+        vb, pos = take(buf, pos, 4)
+        raise "an empty host opclass dependency name or component" if opclass.empty? || component.empty?
+
+        opclass_deps << { type: h, opclass: opclass.force_encoding("UTF-8"), component: component.force_encoding("UTF-8"), version: vb.unpack1("N") }
+      end
+    end
+    indexes << { name: iname, cols: cols, unique: (fb.getbyte(0) & 1) != 0, constraint: (fb.getbyte(0) & 32) != 0, orders: orders, opclass_deps: opclass_deps,
                  kind: { 1 => "gin", 2 => "gist" }.fetch(kb.getbyte(0), "btree"),
                  root_page: index_root, predicate: predicate, host_deps: host_deps, timezone_deps: timezone_deps }
   end

@@ -578,7 +578,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     (v85; **built in Go 2026-12-11**, Rust and TS to port: verify.rb's v85, the golden
     `hostfunc_generic_index_table.jed`, the `host.persisted_generic_deps` capability, the sim's
     `host_persisted_generic` knob on in `ddl-churn`); **7c** host opclass dependencies on an index, integer/`bool`-class GiST opclasses
-    (v86); **7d** `EXCLUDE` with a host operator, `=` in a host GiST opclass (v87); **7e** host GIN
+    (v86; **built in Go 2026-12-11**, Rust and TS to port: verify.rb's v86, the `host_inet_table`
+    golden's `t_a` list, the `host.int_gist_opclass` capability, layouts' `band64`/`band_ops`); **7d** `EXCLUDE` with a host operator, `=` in a host GiST opclass (v87); **7e** host GIN
     opclasses (v88); **7f** a fixed-width slot for a `decimal`-class host column (v89, the 6d
     follow-on); **7g** collatable host types — deferred (decided 2026-12-11, §8 item 21) until nondeterministic collations and collation-aware `LIKE` land. _(size: L)_
   - [ ] _follow-on:_ GIN over a `jsonb`-class host type (`jsonb_ops` for a host type; `0A000`

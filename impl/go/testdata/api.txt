@@ -297,11 +297,13 @@ field EngineKernelSlot.Polymorphic string
 field EngineKernelSlot.Types []string
 field HostColumn.Name string
 field HostColumn.Type string
+field HostGistOpclass.ComponentID string
 field HostGistOpclass.Consistent func(bound []byte, symbol string, query Value) bool
 field HostGistOpclass.LeafKey func(body []byte) []byte
 field HostGistOpclass.Name string
 field HostGistOpclass.Operators []HostGistOperator
 field HostGistOpclass.Union func(a, b []byte) []byte
+field HostGistOpclass.Version uint32
 field HostGistOperator.Right string
 field HostGistOperator.Symbol string
 field IntegrityCheckOptions.Constraints bool

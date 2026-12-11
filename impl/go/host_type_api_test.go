@@ -410,7 +410,8 @@ func TestHostTypeClassRegistration(t *testing.T) {
 			t.Errorf("bytes(%d): %v, want 22023", n, err)
 		}
 	}
-	// A GiST opclass on an integer-class type is a follow-on.
+	// An integer-class type may register a GiST opclass, whose routines see its key bytes
+	// (builtin-registration.md §7 step 7c).
 	b := jed.NewEnvironmentBuilder()
 	if err := b.RegisterType(jed.NewHostIntType("num", "test/num", jed.HostInt16, in, out)); err != nil {
 		t.Fatal(err)
@@ -419,8 +420,8 @@ func TestHostTypeClassRegistration(t *testing.T) {
 		Name: "num_ops", LeafKey: func(b []byte) []byte { return b },
 		Union: func(a, b []byte) []byte { return a }, Consistent: func([]byte, string, jed.Value) bool { return true },
 	}
-	if err := b.RegisterGistOpclass("num", op); state(err) != "0A000" {
-		t.Errorf("RegisterGistOpclass on int16: %v, want 0A000", err)
+	if err := b.RegisterGistOpclass("num", op); err != nil {
+		t.Errorf("RegisterGistOpclass on int16: %v", err)
 	}
 	// Values the class cannot hold.
 	ty := jed.NewHostIntType("n16", "test/n16", jed.HostInt16, in, out)
@@ -880,14 +881,13 @@ func TestHostTypeBoolClass(t *testing.T) {
 	if err := b.RegisterType(jed.NewHostIntType("ti", "test/ti", jed.HostInt64, intIn, intOut)); err != nil {
 		t.Fatal(err)
 	}
-	// A GiST opclass on a bool-class type is a follow-on, as on an integer class: it takes the scalar
-	// `=` opclass.
+	// A bool-class type may register a GiST opclass, as an integer-class one may (§7 step 7c).
 	op := &jed.HostGistOpclass{
 		Name: "tb_ops", LeafKey: func(b []byte) []byte { return b },
 		Union: func(a, b []byte) []byte { return a }, Consistent: func([]byte, string, jed.Value) bool { return true },
 	}
-	if err := b.RegisterGistOpclass("tb", op); stateOf(err) != "0A000" {
-		t.Errorf("RegisterGistOpclass on bool: %v, want 0A000", err)
+	if err := b.RegisterGistOpclass("tb", op); err != nil {
+		t.Errorf("RegisterGistOpclass on bool: %v", err)
 	}
 	db := jed.NewInMemoryWithPageSizeForTest(256, b.Build())
 	defer db.Close()

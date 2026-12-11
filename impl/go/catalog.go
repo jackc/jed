@@ -351,6 +351,18 @@ type hostFuncDep struct {
 	SemanticVersion uint32
 }
 
+// hostOpclassDep is one GiST key column's host opclass dependency (builtin-registration.md §7 step 7c,
+// D5): a host opclass is a registration outside the reserved component, so an index over it records
+// which routines built its bounds.
+type hostOpclassDep struct {
+	// Type is the keyed column's host type (a type reference, no typmod).
+	Type hostSigType
+	// Opclass is the opclass's name; ComponentID and Version its identity at CREATE INDEX or REINDEX.
+	Opclass     string
+	ComponentID string
+	Version     uint32
+}
+
 // IndexKey is one index key element (spec/design/indexes.md §1): a bare column (by ordinal into
 // the table's columns) or an expression over the table's columns (`lower(email)`), carrying its
 // persisted canonical text and the re-parsed (unresolved) AST — the write/plan paths re-resolve it
@@ -421,6 +433,11 @@ type indexDef struct {
 	// registry; a mismatch makes the index unusable. Sorted by (Name, ArgTypes).
 	HostDeps     []hostFuncDep
 	TimezoneDeps timeZoneDeps
+	// OpclassDeps are a GiST index's host opclass dependencies (format_version 86,
+	// builtin-registration.md §7 step 7c): one per key column whose type's own opclass it keys, in
+	// key order, pinning the opclass's name, component identity and version. nil for every other
+	// index. A reopen whose registry supplies another makes the index unusable until REINDEX.
+	OpclassDeps []hostOpclassDep
 	// Orders is the per-key-element sort order (spec/design/indexes.md §11, format_version 46),
 	// parallel to Keys. EMPTY when every element is the default ASC NULLS LAST — the common index,
 	// written with no option bytes (byte-identical to v45); otherwise exactly len(Keys) entries.

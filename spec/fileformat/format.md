@@ -17,12 +17,30 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 85)
+## Version scope (`format_version` 86)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **86** — **host GiST opclass dependencies**
+([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7c, D5;
+[../design/host-types.md](../design/host-types.md) §7). The per-index `index_flags` byte gains
+**bit6 `has_opclass_deps`**, legal only on a GiST index (`index_kind` 2, else `XX001`). When set, after
+everything else in the index entry (the key options last before it): `u16 count` (`1 …` the key count,
+else `XX001`), then per key column whose host type registers its own GiST opclass, in key order, a
+type reference (code `26` ‖ directory index ‖ typmod `−1`; the entry must carry `flags` bit 6, else
+`XX001`) ‖ `u16 len` opclass name ‖ `u16 len` component identity ‖ `u32` version (the name and
+component non-empty, else `XX001`). A writer sets the bit exactly when the index keys such a column. A
+reopen compares the list with the registry: another opclass name, component or version (by default the
+type's) makes the index unusable as a stale host-function index is — reads skip it, a write that
+maintains it is `XX002`, `REINDEX` rebuilds it and re-records the list. A type directory entry of class
+`bool` or an integer class may now carry `flags` bit 6 (`own_gist`, through v85 `XX001`); its GiST
+component bound is then the host's `u16 bound_len ‖ bound bytes`, the host's routines having read the
+class's key bytes (the order-preserving key image), not its lane body. A file with no host-opclass
+GiST index is byte-identical to v85 apart from the version byte and the meta CRC; the
+`host_inet_table` golden's `t_a` gains the list (`inet`, `inet_ops`, `jed.example/inet`, version 0).
 
 `format_version` **85** — **generic host functions in persisted expressions**
 ([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7b;
@@ -68,7 +86,7 @@ non-empty component may name class `float32` (5), `float64` (6), `interval` (8),
 type of that class (`f32`, `f64`, `interval`, `decimal` by its variable-width codec — a host
 `decimal`-class column takes no fixed slot — and `jsonb`), so no other byte rule changes. `flags`
 bit 6 (`own_gist`) is valid only on `varbytes` and `bytes` (through v82, invalid on an integer or
-`bool` class). An integer-class host type may carry a stored range (`time_io`'s 0 … 24:00:00, or a
+`bool` class; from v86 valid on those too). An integer-class host type may carry a stored range (`time_io`'s 0 … 24:00:00, or a
 host's own): a decoded value outside it is `XX001`. No other byte changes: a file with no such type
 is byte-identical to v82 apart from the version byte and the meta CRC. The new goldens are
 `host_class_lanes_table.jed` (the layouts extension's `celsius`, `kelvin`, `money2`, `lapse(1)`,
@@ -266,7 +284,8 @@ present only for `bytes`, is `1 … 255`; `flags` bit 6 (`0x40`) marks a type th
 GiST opclass, so a GiST component bound over it is the host's `u16 bound_len ‖ bound bytes` (v67's
 form); without it, a GiST index over an `int*` or `bytes(n)` host column takes the scalar `=`
 opclass's `[min, max]` key-blob bound, as over the built-in type of its class. Every other bit is
-`0`, and bit 6 on an integer class is invalid. Anything else is `XX001`. **The class
+`0`, and bit 6 on an integer class is invalid (through v85; valid from v86, when the host's routines
+read the class's key bytes). Anything else is `XX001`. **The class
 decides every other byte rule of a code-25 value**, exactly as for the built-in type of that
 class: `varbytes` is a `bytea` (code 7) as in v67; `int16`/`int32`/`int64` are `i16`/`i32`/`i64`
 (codes 1/2/3) — the `int-be-signflip` body and key, the fixed leaf slot, base plus offsets (kinds 1
@@ -1546,13 +1565,14 @@ after the checks, and retires column-flag bit0; **v56** drops the name, and move
 | &nbsp;&nbsp;`index_name` | UTF-8 (original case) |
 | &nbsp;&nbsp;`key_col_count` | u16 — ≥ 1; per index key **element** (a column or, **v26**, an expression): |
 | &nbsp;&nbsp;`key_element` ×`key_col_count` | per element a `u16` in **index-key order**: a **column ordinal** (`< col_count`; duplicates allowed — indexes.md §1; an out-of-range non-sentinel ordinal is `XX001`), **or** the sentinel **`0xFFFF`** (**new in v26**) marking an **expression key**, immediately followed by a `u16 expr_len` + `expr_len` UTF-8 bytes of the expression's canonical text (*Check-expression text* below). An expression element re-parses at load (kept unparsed on failure — [unparsable-definitions.md](../design/unparsable-definitions.md)) and re-resolves against this table's columns to recover its result type; a plain column index writes no `0xFFFF` and is byte-identical to v6 |
-| &nbsp;&nbsp;`index_flags` | u8 — bit0 `unique` (**new in v6** — indexes.md §8); **bit1 `has_predicate`** (**new in v27** — a partial index, indexes.md §9; the predicate text follows `index_kind`); bit2 `has_host_deps` (v31), bit3 `has_timezone_deps` (v32), **bit4 `has_key_options`** (**new in v46** — indexes.md §11; B-tree only); **bit5 `is_constraint`** (**new in v50** — the index backs a `UNIQUE` constraint, constraints.md §5.5; only with bit0); bits 6–7 reserved, written 0 (a set reserved bit is `XX001`) |
+| &nbsp;&nbsp;`index_flags` | u8 — bit0 `unique` (**new in v6** — indexes.md §8); **bit1 `has_predicate`** (**new in v27** — a partial index, indexes.md §9; the predicate text follows `index_kind`); bit2 `has_host_deps` (v31), bit3 `has_timezone_deps` (v32), **bit4 `has_key_options`** (**new in v46** — indexes.md §11; B-tree only); **bit5 `is_constraint`** (**new in v50** — the index backs a `UNIQUE` constraint, constraints.md §5.5; only with bit0); **bit6 `has_opclass_deps`** (**new in v86** — GiST only); bit7 reserved, written 0 (a set reserved bit is `XX001`) |
 | &nbsp;&nbsp;`index_kind` | u8 — **new in v13**: `0` = ordered B-tree, `1` = GIN ([../design/gin.md](../design/gin.md)); `2` = GiST (**new in v20** — a persisted R-tree, `index_root_page` points at its root, pages 5/6 above, [../design/gist.md](../design/gist.md)); `3…` reserved. At v20 a value `> 2` is `XX001`. A GIN/GiST index always has `index_flags` bit0 (`unique`) clear. A partial index (`index_flags` bit1) is B-tree, or (**v45**) the GiST index backing a partial exclusion constraint, or (**v65**) any GiST index — `has_predicate` set on a GIN index is `XX001` |
 | &nbsp;&nbsp;`index_pred_len` | u16 — **only present when `index_flags` bit1 (`has_predicate`)** (**new in v27**); written *after* `index_kind` |
 | &nbsp;&nbsp;`index_pred` | UTF-8 — the partial index's predicate text (*Check-expression text* below), `index_pred_len` bytes; re-parses at load (kept unparsed on failure) and re-resolves against this table's columns (indexes.md §9) |
 | &nbsp;&nbsp;`host_deps` | only when bit2 is set: the v31 dependency list described in Version scope above; follows the optional predicate |
 | &nbsp;&nbsp;`timezone_deps` | only when bit3 is set: `u8 dynamic`, `u16 count`, then `(name, version, checksum)` entries as specified for v32 above; follows the optional host list |
 | &nbsp;&nbsp;`key_option` ×`key_col_count` | only when bit4 is set (**new in v46**): per key element in index-key order, bit0 `desc`, bit1 `nulls_first`, bits 2–7 reserved; follows the optional timezone dependencies. Never all zero (a writer omits the list then) |
+| &nbsp;&nbsp;`opclass_deps` | only when bit6 is set (**new in v86**): `u16 count`, then per host-opclass key column a type reference ‖ `u16` opclass name ‖ `u16` component ‖ `u32` version, as specified for v86 above; last |
 | `fk_count` | u16 — the table's `FOREIGN KEY` constraints (**new in v11**; `0` for a table with none) |
 | per foreign key (×`fk_count`): | |
 | &nbsp;&nbsp;`fk_name_len` | u16 |

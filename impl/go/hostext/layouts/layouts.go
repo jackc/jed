@@ -1152,7 +1152,82 @@ func register(b *jed.EnvironmentBuilder) error {
 			return err
 		}
 	}
-	return registerOrderedSet(b)
+	if err := registerOrderedSet(b); err != nil {
+		return err
+	}
+	return registerBand(b)
+}
+
+// band64 is an int64-class type ("#n", as ord64) with a GiST operator class of its own
+// (builtin-registration.md §7 step 7c): `v ~= q` holds when v lies in band q, floor(v / 10) = q, and
+// band_ops bounds a subtree by the [min, max] of its values, whose routines read the class's key
+// bytes (big-endian, sign bit flipped).
+var band64 = jed.NewHostIntType("band64", ComponentID, jed.HostInt64, ordInput, ordOutput)
+
+// bandOf is floor(v / 10): monotonic, so a [min, max] bound holds every band between its ends'.
+func bandOf(v int64) int64 {
+	q := v / 10
+	if v%10 < 0 {
+		q--
+	}
+	return q
+}
+
+// bandKey decodes an int64 key image (big-endian, sign bit flipped) back to its value.
+func bandKey(k []byte) int64 {
+	var u uint64
+	for _, c := range k[:8] {
+		u = u<<8 | uint64(c)
+	}
+	return int64(u ^ (1 << 63))
+}
+
+func registerBand(b *jed.EnvironmentBuilder) error {
+	if err := b.RegisterType(band64); err != nil {
+		return err
+	}
+	inBand := jed.NewHostFunction("band_has", []string{"band64", "i64"}, "boolean",
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			v, _ := args[0].HostInt()
+			return jed.BoolValue(bandOf(v) == intArg(args[1])), nil
+		}).WithVolatility(jed.VolatilityImmutable).WithComponentID(componentOf("band_has", []string{"band64", "i64"}))
+	if err := b.RegisterFunction(inBand); err != nil {
+		return err
+	}
+	toBand := jed.NewHostFunction("band64", []string{"i64"}, "band64",
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			return band64.IntValue(intArg(args[0])), nil
+		}).
+		WithVolatility(jed.VolatilityImmutable).WithComponentID(componentOf("band64", []string{"i64"}))
+	if err := b.RegisterFunction(toBand); err != nil {
+		return err
+	}
+	if err := b.RegisterCast(jed.NewHostCast("i64", "band64", "band64", jed.CastAssignment)); err != nil {
+		return err
+	}
+	if err := b.RegisterOperator(jed.NewHostOperator("~=", "band_has", "band64", "i64")); err != nil {
+		return err
+	}
+	return b.RegisterGistOpclass("band64", &jed.HostGistOpclass{
+		Name:      "band_ops",
+		Operators: []jed.HostGistOperator{{Symbol: "~=", Right: "i64"}},
+		// A leaf's bound is [v, v]: its key twice.
+		LeafKey: func(key []byte) []byte { return append(append([]byte(nil), key...), key...) },
+		Union: func(a, c []byte) []byte {
+			lo, hi := a[:8], a[8:]
+			if string(c[:8]) < string(lo) {
+				lo = c[:8]
+			}
+			if string(c[8:]) > string(hi) {
+				hi = c[8:]
+			}
+			return append(append([]byte(nil), lo...), hi...)
+		},
+		Consistent: func(bound []byte, _ string, q jed.Value) bool {
+			band := intArg(q)
+			return bandOf(bandKey(bound[:8])) <= band && band <= bandOf(bandKey(bound[8:]))
+		},
+	})
 }
 
 // registerAggregateExtras registers the aggregate extras (builtin-registration.md §3.4 item 3),

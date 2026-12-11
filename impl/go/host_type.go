@@ -458,6 +458,11 @@ type HostGistOpclass struct {
 	// `value SYMBOL query`. It may answer true too often (the row is rechecked), never false
 	// wrongly.
 	Consistent func(bound []byte, symbol string, query Value) bool
+	// ComponentID and Version identify the opclass's routines, which a GiST index over it records
+	// (builtin-registration.md §7 step 7c): a reopen under another identity or version makes the
+	// index unusable until REINDEX. Empty and 0 take the type's own.
+	ComponentID string
+	Version     uint32
 }
 
 // CastContext says where a registered host cast applies (spec/design/host-types.md §5.2).
@@ -1136,11 +1141,15 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 
 // hostGistEntry is a resolved host GiST opclass.
 type hostGistEntry struct {
-	name       string
-	ops        []hostGistOp
-	leafKey    func(body []byte) []byte
-	union      func(a, b []byte) []byte
-	consistent func(bound []byte, symbol string, query Value) bool
+	name string
+	// componentID and version are the opclass's identity, recorded by a GiST index over it
+	// (builtin-registration.md §7 step 7c).
+	componentID string
+	version     uint32
+	ops         []hostGistOp
+	leafKey     func(body []byte) []byte
+	union       func(a, b []byte) []byte
+	consistent  func(bound []byte, symbol string, query Value) bool
 }
 
 // hostGistOp is one (symbol, right type) pair a host opclass accelerates.
@@ -2665,9 +2674,9 @@ func (b *EnvironmentBuilder) RegisterGistOpclass(typeName string, op *HostGistOp
 		// any (layout-classes.md §13.7 7i item 1).
 		return newError(InvalidParameterValue, "host type "+typeName+": a type with a class rule takes no GiST operator class")
 	}
-	if c := e.class(); c != layoutVarbytes && c != layoutBytes {
-		// A type of any class but the bytes classes has the scalar `=` opclass of its class, if any,
-		// instead (host-types.md §7, a follow-on): its bound bytes are its class's key.
+	if !hostGistClass(e.class()) {
+		// A type of another class has the scalar `=` opclass of its class, if any, instead
+		// (host-types.md §7): only the bytes, integer and bool classes take an opclass of their own.
 		return newError(FeatureNotSupported, fmt.Sprintf("a GiST operator class on host type %q of class %s is not supported yet", typeName, hostLayoutName(e.classCode, e.width, false, e.kind)))
 	}
 	g, err := b.resolveGist(e, op)
@@ -2681,6 +2690,13 @@ func (b *EnvironmentBuilder) RegisterGistOpclass(typeName string, op *HostGistOp
 	return nil
 }
 
+// hostGistClass reports a layout class whose host type may register its own GiST opclass
+// (host-types.md §7; builtin-registration.md §7 step 7c): the bytes classes, whose routines see the
+// stored body, and the integer and bool classes, whose routines see the class's key bytes.
+func hostGistClass(c layoutClass) bool {
+	return c == layoutVarbytes || c == layoutBytes || c == layoutBool || layoutClasses[c].integer
+}
+
 // resolveGist validates a host GiST opclass against the registered operators.
 func (b *EnvironmentBuilder) resolveGist(e *hostTypeEntry, op *HostGistOpclass) (*hostGistEntry, error) {
 	if op.Name == "" {
@@ -2689,7 +2705,13 @@ func (b *EnvironmentBuilder) resolveGist(e *hostTypeEntry, op *HostGistOpclass) 
 	if op.Union == nil || op.Consistent == nil {
 		return nil, newError(InvalidParameterValue, "host type "+e.name+": GiST opclass needs Union and Consistent")
 	}
-	g := &hostGistEntry{name: op.Name, leafKey: op.LeafKey, union: op.Union, consistent: op.Consistent}
+	g := &hostGistEntry{name: op.Name, componentID: op.ComponentID, version: op.Version, leafKey: op.LeafKey, union: op.Union, consistent: op.Consistent}
+	if g.componentID == "" {
+		g.componentID = e.componentID
+	}
+	if g.version == 0 {
+		g.version = e.version
+	}
 	for _, o := range op.Operators {
 		right, err := b.sigType(o.Right)
 		if err != nil {
@@ -3428,6 +3450,50 @@ func missingGistErr(h *hostTypeRef) error {
 		return h.entry.unavailableErr()
 	}
 	return newError(CollationVersionMismatch, fmt.Sprintf("type %q is not available: it registers no GiST operator class", h.Name))
+}
+
+// gistOpclassDeps collects a GiST index's host opclass dependencies (builtin-registration.md §7 step
+// 7c): one per key column whose type keys its own opclass, in key order. nil for any other index, or
+// a GiST index of none.
+func gistOpclassDeps(columns []catColumn, def *indexDef) []hostOpclassDep {
+	if def.Kind != indexGist {
+		return nil
+	}
+	var deps []hostOpclassDep
+	for _, k := range def.Keys {
+		ci, ok := k.asColumn()
+		if !ok {
+			continue
+		}
+		ty := columns[ci].Type
+		if !ty.hostPath() || ty.Host.gistScalar() || ty.Host.entry == nil || !ty.Host.entry.gist.usable() {
+			continue
+		}
+		g := ty.Host.entry.gist
+		deps = append(deps, hostOpclassDep{Type: hostSig(ty.Host.entry), Opclass: g.name, ComponentID: g.componentID, Version: g.version})
+	}
+	return deps
+}
+
+// verifyOpclassDeps checks a GiST index's recorded host opclasses against the ones its key columns'
+// types now register (builtin-registration.md §7 step 7c): another name, component identity or
+// version, or none, is XX002 — the read path skips the index, a write that maintains it is refused,
+// and REINDEX re-records them. Nil for an index that records none.
+func verifyOpclassDeps(table *catTable, def *indexDef) error {
+	if len(def.OpclassDeps) == 0 {
+		return nil
+	}
+	cur := gistOpclassDeps(table.Columns, def)
+	for i, dep := range def.OpclassDeps {
+		if i < len(cur) && cur[i].Type.equal(dep.Type) && cur[i].Opclass == dep.Opclass &&
+			cur[i].ComponentID == dep.ComponentID && cur[i].Version == dep.Version {
+			continue
+		}
+		return newError(CollationVersionMismatch, fmt.Sprintf("index %s depends on GiST operator class %s of type %s "+
+			"whose registered component/version no longer matches the file; the index is unusable until it is rebuilt",
+			def.Name, dep.Opclass, dep.Type.CanonicalName()))
+	}
+	return nil
 }
 
 // opclassIsDefault reports whether a CREATE INDEX key's written opclass name is the default opclass

@@ -509,7 +509,7 @@ func decodeTypeDirEntry(name string, body []byte) (*typeDirSlot, error) {
 	}
 	kind := flags & hostKindMask
 	if flags&0x80 != 0 || !hostKindOK(kind, code) ||
-		(flags&hostFlagGist != 0 && hostClassOfCode[code] != layoutBytes && hostClassOfCode[code] != layoutVarbytes) {
+		(flags&hostFlagGist != 0 && !hostGistClass(hostClassOfCode[code])) {
 		return bad("invalid flags")
 	}
 	if flags&typeDirFlagPairs != 0 {

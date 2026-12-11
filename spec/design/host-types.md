@@ -997,12 +997,13 @@ gist_opclass {
   leaf_key(body)            -> bytes     -- optional; the identity by default
   union(a: bytes, b: bytes) -> bytes     -- a bound covering both
   consistent(bound: bytes, symbol, query: Value) -> bool
+  component_id, version                  -- the routines' identity; default the type's (format v86)
 }
 ```
 
 | | Go | Rust | TS |
 |---|---|---|---|
-| opclass | `HostGistOpclass{Name, Operators, LeafKey, Union, Consistent}` | `HostGistOpclass { name, operators, leaf_key, union, consistent }` | `{ name, operators, leafKey?, union, consistent }` |
+| opclass | `HostGistOpclass{Name, Operators, LeafKey, Union, Consistent, ComponentID, Version}` | `HostGistOpclass { name, operators, leaf_key, union, consistent, component_id, version }` | `{ name, operators, leafKey?, union, consistent, componentId?, version? }` |
 | register | `EnvironmentBuilder.RegisterGistOpclass(typeName, op)` | `register_gist_opclass(type_name, op)` | `registerGistOpclass(typeName, op)` |
 
 - **`consistent(bound, symbol, query)`** answers *could a row whose value lies under `bound`
@@ -1019,10 +1020,21 @@ gist_opclass {
   ([gist.md §3/§4.1](gist.md)), both computed through the host `union`. So the tree's shape — and
   its pages — is a pure function of the leaf set and the host routines, and is cross-core identical
   when they are.
-- **The routines see bodies.** `leaf_key`'s argument is the value's lane bytes (§2.1), so an
-  opclass may be registered on a `varbytes` or `bytes(n)` type. On a type of any other class it
-  is `0A000` (a follow-on, §12); an integer-, `bool`-, float- or `interval`-class type has the
-  scalar `=` opclass instead (§4).
+- **The routines see bodies or key bytes.** `leaf_key`'s argument is the value's lane bytes (§2.1)
+  for a `varbytes` or `bytes(n)` type, and the value's **key bytes** — its class's order-preserving
+  key image, the bytes a B-tree keys it by ([encoding.md](encoding.md)): big-endian with the sign
+  bit flipped for an integer class, one byte `0`/`1` for `bool` — for an integer- or `bool`-class
+  type ([builtin-registration.md](builtin-registration.md) §7 step 7c). Such a type without an
+  opclass of its own keeps the scalar `=` opclass (§4); with one, its own is the default and the
+  scalar `=` opclass no longer serves it. On a type of any other class an opclass is `0A000` (a
+  follow-on, §12); a float- or `interval`-class type has the scalar `=` opclass instead.
+- **The opclass is a recorded dependency** (format v86, builtin-registration.md §7 step 7c, D5): a
+  GiST index keying it records, per such key column, the type, the opclass name and its
+  `component_id` and `version` (by default the type's). A reopen whose registry gives another name,
+  identity or version — or none — makes the index unusable as a stale host-function index is
+  (extensibility.md §8.1): reads skip it, a write that maintains it is `XX002`, `integrityCheck`
+  skips it (`missing_host_type`), and `REINDEX` rebuilds it with the current routines and records
+  them.
 - **Registration errors:** an unknown type is `42704`; a type that already has an opclass `42710`;
   an empty name `42602`; a missing `union` or `consistent` `22023`; an operator `(symbol, type,
   right)` that is not a registered host operator `42883`.
@@ -1322,6 +1334,15 @@ ties (`42725`) while a family slot admits neither cast (`42883`; arg-coercion.md
 `^ (ord64, ord64)` (a ranked symbol with no built-in meaning), both via `ord_distance` — a symbol jed has no built-in for ([grammar.md §4](grammar.md);
 corpus `types/host_generic_operator_jed.test`).
 
+**An integer-class GiST opclass** ([builtin-registration.md](builtin-registration.md) §7 step 7c),
+registered last, after the ordered-set aggregates: the type `band64` (class `int64`, `ord64`'s text
+form), the function `band64(i64)` → `band64`, `band_has(band64, i64)` → `boolean` (`floor(v / 10) =
+q`), the assignment cast `i64 → band64` (via `band64`), the operator `~= (band64, i64)` via
+`band_has`, and the GiST opclass `band_ops` listing `(~=, i64)`: a leaf bound is the value's 8 key
+bytes twice (`[v, v]`), `union` the bytewise least first half and greatest second half, and
+`consistent(bound, ~=, q)` holds when `floor(min / 10) ≤ q ≤ floor(max / 10)` (corpus
+`types/host_int_gist_opclass_jed.test`).
+
 Two `varbytes` types exercise §2.3's kinds:
 
 | Type | Kind | Text form |
@@ -1540,7 +1561,6 @@ is built (§2.1: host types of class `int*` and `bytes(n)`), and its step 7d (cl
 default instead of the rule and sets the goal that a built-in scalar type is a preloaded host
 type. This doc describes what is built and is edited as each step of that design lands.
 
-- An integer- or `bool`-class type with a GiST opclass of its own (§7).
 - A float-, decimal-, interval- or jsonb-class type with a GiST opclass of its own; GIN
   (`jsonb_ops`) over a `jsonb`-class type; a `decimal`-class column in `numeric(p,s)`'s fixed slot,
   its typmod packing recorded in the type directory (§2.1, a format change).

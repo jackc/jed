@@ -495,7 +495,9 @@ func (db *engine) addAlterConstraint(t *catTable, def *alterConstraintDef, snap 
 			return relationTaken(n) || constraintNameTaken(t, n) || schemaConstraintNameTaken(snap, t.Name, n)
 		})
 	}
-	t.Indexes = append(t.Indexes, indexDef{Name: name, Keys: columnKeys(cols), Kind: method, Predicate: predicate, HostDeps: hostDeps, TimezoneDeps: timezoneDeps})
+	xdef := indexDef{Name: name, Keys: columnKeys(cols), Kind: method, Predicate: predicate, HostDeps: hostDeps, TimezoneDeps: timezoneDeps}
+	xdef.OpclassDeps = gistOpclassDeps(t.Columns, &xdef)
+	t.Indexes = append(t.Indexes, xdef)
 	sort.SliceStable(t.Indexes, func(i, j int) bool { return t.Indexes[i].Name < t.Indexes[j].Name })
 	t.Exclusions = append(t.Exclusions, exclusionConstraint{Name: name, Index: name, Elements: elements})
 	sort.SliceStable(t.Exclusions, func(i, j int) bool {

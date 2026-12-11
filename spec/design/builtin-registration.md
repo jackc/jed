@@ -44,7 +44,7 @@
 > element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
 > (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
 > input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
-> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`), and 7b (format v85) is built in Go (2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`), and 7b (format v85) and 7c (format v86) are built in Go (2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -3554,6 +3554,21 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    `0A000`; the type directory's `own_gist` bit becomes valid on those classes. Tests: per-core
    reopen tests, corpus over a layouts integer-class opclass, the `inet` golden's index bytes;
    port.
+   - **Built in Go (2026-12-11).** As planned. The key bytes an integer- or `bool`-class opclass
+     sees are the class's order-preserving key image (big-endian with the sign bit flipped; one byte
+     `0`/`1`). The type directory already records `own_gist` in a type's layout, so a type that gains
+     or loses an opclass is unavailable on reopen (host-types.md §9); the recorded list catches what
+     the layout does not, another opclass name, component or version. The list is one entry per key
+     column of a host type with its own opclass, in key order, written last in the index entry
+     (format.md v86); a stale index is skipped by reads, refuses maintaining writes (`XX002`), is an
+     `integrityCheck` `missing_host_type` skip, and is rebuilt and re-recorded by `REINDEX`. A host
+     GiST query may be of a built-in right type (`band64 ~= i64`), which the gather had wrongly
+     treated as NULL. The layouts extension gains `band64` (int64 class) with `band_ops` for its
+     `~=` (in band `q`, `floor(v / 10) = q`). Corpus `types/host_int_gist_opclass_jed.test` under
+     its own capability `host.int_gist_opclass`; `host_type_api_test.go`'s two `0A000`
+     registrations now succeed; unit tests `host_opclass_deps_test.go` (reopen matching; stale by
+     version, component and name; `REINDEX`; a `bool`-class opclass's key byte). The sim is unchanged:
+     `host_inet`'s `inet_ops` indexes carry the list under faults. Rust and TypeScript not yet built.
 
    **7d. `EXCLUDE` with a host operator; `=` in a host GiST opclass** (§3.7 item 2, §3.4 item 7;
    format v87). An exclusion element over a column whose type has its own GiST opclass may name
