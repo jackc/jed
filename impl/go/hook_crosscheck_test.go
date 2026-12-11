@@ -249,7 +249,7 @@ func TestHookCrossCheck(t *testing.T) {
 	if names == "" {
 		t.Skip("JED_HOOK_CROSSCHECK names no hooked function")
 	}
-	crossCheckHook(t, hookCrossCheckCase{names: strings.Split(names, ","), arities: []int{1, 2, 3, 4}, taken: noneTaken})
+	crossCheckHook(t, hookCrossCheckCase{names: strings.Split(names, ","), arities: []int{1, 2, 3, 4, 5, 6, 7}, taken: noneTaken})
 }
 
 // diffClass names the kind of a difference between the hook's and the matcher's resolution: the

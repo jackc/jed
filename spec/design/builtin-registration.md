@@ -35,9 +35,8 @@
 > the catalog aggregate path deleted), the operator matcher's memo and host operators ranked with
 > the reserved ones by D1 are built (2026-12-10, all cores); §8 item 19 (integer and `decimal` → float implicit, as
 > PostgreSQL; interval scaling as PostgreSQL's single `interval * float8`) is built (2026-12-10,
-> all cores); item 4 (the class A hooks retire) is being built Go first (2026-12-10): `resolve_div`,
-> `resolve_lower_upper`, `resolve_range`, `resolve_enum_support`, `resolve_array` (but `array_positions`) and `resolve_array_text` (but `string_to_array`) retired in Go, `resolve_gcd_lcm`, `resolve_mod` and
-> `resolve_width_bucket` kept, the rest not yet reached.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> all cores); item 4 (the class A hooks retire) is being built Go first (2026-12-10; §7 step 6c item 4
+> lists the hooks retired in Go and those kept).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1569,9 +1568,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
        `resolve_mod` (family and fixed slots, a `promoted` result); and in `FROM`
        `resolve_regexp_set`, `resolve_json_each`, `resolve_json_elements` and `resolve_jsonpath_set`
        (§3.4 item 1's set functions with 3b's and 3c's features). Step 6c item 4 retires them
-       (in Go so far `resolve_div`, `resolve_lower_upper`, `resolve_range`, `resolve_enum_support`, `resolve_array` and `resolve_array_text`) or keeps one whose
-       conversion would move an observable: `resolve_gcd_lcm`, `resolve_mod` and
-       `resolve_width_bucket` stay, with the reasons item 4 gives.
+       (item 4 lists those retired in Go so far) or keeps one whose conversion would move an
+       observable or that needs a capability the signature language lacks yet, with the reasons
+       item 4 gives.
      - **B, argument-sensitive volatility and dependency classes (§3.3 item 9):** the json builders
        of `resolve_variadic_any` and `resolve_json_image`'s `to_json`, `to_jsonb`, `array_to_json`,
        `row_to_json` (not immutable over a `timestamptz`, index-dependencies.md); `make_timestamptz`;
@@ -2120,8 +2119,22 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           `array_to_string_null`. 2,298 calls (2,595 with host types) differ only where an untyped
           `NULL` array beside a non-text delimiter is PostgreSQL's `42883` (oracle:
           `array_to_string(unknown, smallint)` does not exist) where the hook gave `42804` (330).
-        - **Not yet reached (Go):** `resolve_range_constructor`,
-          `resolve_jsonb_set`, `resolve_json_object`, `resolve_jsonpath`, `resolve_make_datetime`,
+        - **`resolve_range_constructor` keeps its hook.** A constructor's result is a range type
+          (`i32range(lo, hi)` → `i32range`), and a reserved registration states a scalar or
+          polymorphic result only: a fixed container result (also `array_positions`'s `i32[]` and
+          `string_to_array`'s `text[]`) is the capability it waits for; the aliases
+          (`int4range`) would register under each name as well.
+        - **`resolve_make_datetime` retired (Go)** but for `make_timestamptz` (dependency
+          classes, a Go-only hook row `resolve_make_timestamptz`). `make_date`, `make_time` and
+          `make_timestamp` register through kernels of the same names, their registrations
+          declaring the catalog rows' parameter names (`gen_kernels.rb` emits `WithParamNames`); a
+          call in named notation of a reserved function whose registration declares names is
+          placed by name and resolved positionally, with the errors `normalizeNamedArgs` gave
+          (`42883` for an unknown name or a parameter left out, `42601` for a positional argument
+          after a named one). 7,029 calls (7,929 with host types) differ only where an integer
+          value in the float `sec` slot takes its implicit cast to `f64`, as PostgreSQL's
+          `make_time(int, int, float8)` does, where the hook gave `42883` (8 calls).
+        - **Not yet reached (Go):** `resolve_jsonb_set`, `resolve_json_object`, `resolve_jsonpath`,
           `resolve_variadic_any`, `resolve_regexp` and the `FROM` hooks. Rust and TypeScript keep
           every hook.
      5. **Non-role `scalarType` members retire** (§3.6 item 5), one type at a time once no row

@@ -233,6 +233,8 @@ var rowScalarKernels = map[string]scalarFunc{
 	"decimal_min_scale": sfMinScale, "decimal_trim_scale": sfTrimScale, "integer_factorial": sfFactorial,
 	// div (builtin-registration.md §7 step 6c item 4): an integer argument converts inside the arm.
 	"decimal_div_trunc": sfDiv,
+	// make_date / make_time / make_timestamp (§7 step 6c item 4).
+	"make_date": sfMakeDate, "make_time": sfMakeTime, "make_timestamp": sfMakeTimestamp,
 	// float
 	"float_abs": sfFloatAbs, "float_ceil": sfCeil, "float_floor": sfFloor, "float_trunc": sfTrunc,
 	"float_round": sfFloatRound, "float_round_to": sfFloatRound, "float_sqrt": sfSqrt, "float_exp": sfExp,

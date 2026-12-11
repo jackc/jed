@@ -265,16 +265,19 @@ def reserved_functions
             args = b[:args]
             result = row["result"] == "promoted" ? args.max_by { |t| rank.fetch(t) } : row["result"]
           end
-          [row["name"], args, result, k[:name]]
+          [row["name"], args, result, k[:name], row["arg_names"]]
         end
       end
     end
   end
 end
 
+# A registration of a row with parameter names (make_date(year, month, day)) declares them, so named
+# notation reaches it (builtin-registration.md §7 step 6c item 4).
 def go_reserved_functions
-  reserved_functions.map do |name, args, result, kernel|
-    "\t\tNewEngineKernelFunction(\"#{name}\", []string{#{str_list(args)}}, \"#{result}\", \"#{kernel}\"),"
+  reserved_functions.map do |name, args, result, kernel, names|
+    named = names ? ".WithParamNames(#{str_list(names)})" : ""
+    "\t\tNewEngineKernelFunction(\"#{name}\", []string{#{str_list(args)}}, \"#{result}\", \"#{kernel}\")#{named},"
   end.join("\n")
 end
 

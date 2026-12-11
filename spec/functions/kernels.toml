@@ -4940,6 +4940,51 @@ cost = "operator_eval"
 builtin = [{ name = "array_to_string", families = ["anyarray", "text", "text"] }]
 cores = ["go"]
 
+# make_date: make_date(year, month, day) (datetime.md): the date; 22008 when a field is out of range. Its parameters are
+# named, as PostgreSQL's (catalog.toml arg_names).
+[[kernel]]
+name = "make_date"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["date"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+builtin = [{ name = "make_date", families = ["integer", "integer", "integer"] }]
+cores = ["go"]
+
+# make_time: make_time(hour, min, sec) (datetime.md): the time of day; 22008 when a field is out of range. Its parameters are
+# named, as PostgreSQL's (catalog.toml arg_names).
+[[kernel]]
+name = "make_time"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }, { types = ["f32", "f64"] }]
+result = { types = ["time"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+builtin = [{ name = "make_time", families = ["integer", "integer", "float"] }]
+cores = ["go"]
+
+# make_timestamp: make_timestamp(year, month, mday, hour, min, sec) (datetime.md): the timestamp; 22008 when a field is out of range. Its parameters are
+# named, as PostgreSQL's (catalog.toml arg_names).
+[[kernel]]
+name = "make_timestamp"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }, { types = ["f32", "f64"] }]
+result = { types = ["timestamp"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22008"]
+cost = "operator_eval"
+builtin = [{ name = "make_timestamp", families = ["integer", "integer", "integer", "integer", "integer", "float"] }]
+cores = ["go"]
+
 # bytea_concat: bytea || bytea: the bytes appended; a growth kernel (cost.md §8.1).
 [[kernel]]
 name = "bytea_concat"
@@ -6682,6 +6727,14 @@ name = "resolve_make_datetime"
 call = "scalar"
 functions = ["make_date", "make_time", "make_timestamp", "make_timestamptz"]
 retires = "catalog rows resolved as signatures (named parameters, step 3b); make_timestamptz's zone argument also needs dependency classes (§3.3 item 9)"
+cores = ["rust", "ts"]
+
+[[resolver_hook]]
+name = "resolve_make_timestamptz"
+call = "scalar"
+functions = ["make_timestamptz"]
+retires = "dependency classes (§3.3 item 9): an index records make_timestamptz's zone argument; make_date, make_time and make_timestamp are signatures in Go (builtin-registration.md §7 step 6c item 4)"
+cores = ["go"]
 
 [[resolver_hook]]
 name = "resolve_lower_upper"

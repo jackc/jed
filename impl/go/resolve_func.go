@@ -3267,9 +3267,25 @@ var errGenericFuncCall = errors.New("no dedicated resolver")
 func resolveGenericFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	name := fc.Name
 	if reservedOf(s).isScalarFunc(name) || hostRegistryOf(s).hasFunction(name) {
-		// A built-in scalar row has no parameter names (those that do have dedicated resolvers), so
-		// a call in named notation reaches the host functions of the name alone (extensibility.md
-		// §4.2.7).
+		// A built-in registration with parameter names (make_date(year, month, day)) takes a call in
+		// named notation as its catalog row always has: the arguments placed by name, then resolved
+		// as a positional call (builtin-registration.md §7 step 6c item 4).
+		if namedCall(fc.ArgNames) {
+			if names := reservedOf(s).functionParamNames(name); names != nil {
+				positional, err := placeNamedArgs(name, names, fc.Args, fc.ArgNames)
+				if err != nil {
+					return nil, resolvedType{}, err
+				}
+				if slices.Contains(positional, nil) {
+					return nil, resolvedType{}, noFuncOverload(name) // a parameter left out
+				}
+				call := *fc
+				call.Args, call.ArgNames = positional, nil
+				return resolveScalarFunc(s, &call, ag, params)
+			}
+		}
+		// Another built-in scalar row has no parameter names, so a call in named notation reaches the
+		// host functions of the name alone (extensibility.md §4.2.7).
 		if namedCall(fc.ArgNames) && hostRegistryOf(s).hasFunction(name) {
 			return resolveHostOnlyCall(s, fc, ag, params)
 		}

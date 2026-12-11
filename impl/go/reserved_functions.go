@@ -31,6 +31,18 @@ func (t *reservedTier) functionForms(name string, nargs int) []hostCallForm {
 	return byArity[nargs]
 }
 
+// functionParamNames is the parameter names of the reserved scalar function name's registration
+// that declares them (make_date's year, month, day), nil when none does.
+func (t *reservedTier) functionParamNames(name string) []string {
+	t.scalarRegistrations()
+	for _, id := range t.fnEntriesNamed[name] {
+		if names := t.fnEntries[id].paramNames; names != nil {
+			return names
+		}
+	}
+	return nil
+}
+
 // reservedExactForm is the first reserved form whose every slot is its argument's type as written,
 // a family slot any member's: the exact step of the matcher over the reserved tier, which precedes
 // every host form's (a tie goes to the earliest tier, D1 item 2). -1 when none.
