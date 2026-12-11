@@ -744,6 +744,21 @@ impl Engine {
                 if ty.is_jsonb() {
                     return Ok(());
                 }
+                if let Type::Host(h) = ty
+                    && h.entry.as_ref().is_some_and(|e| e.carries_class())
+                    && h.layout.class() == crate::layout_gen::LayoutClass::Jsonb
+                {
+                    // A jsonb-class host type: jsonb_ops is jsonb's, bound to jsonb's operators,
+                    // which no host type shares (builtin-registration.md §7 step 6c item 6d) — not
+                    // yet a GIN column.
+                    return Err(EngineError::new(
+                        SqlState::FeatureNotSupported,
+                        format!(
+                            "a gin index on {} is not supported yet",
+                            ty.canonical_name()
+                        ),
+                    ));
+                }
                 match ty.array_element() {
                     None => {
                         return Err(EngineError::new(
@@ -797,6 +812,17 @@ impl Engine {
                         // Without one, a type whose class has a constant key width takes the
                         // scalar `=` opclass (host-types.md §4, gist.md §6).
                         _ if h.gist_scalar() => return Ok(()),
+                        // A decimal-class type is deferred as decimal is (builtin-registration.md
+                        // §7 step 6c item 6d).
+                        _ if is_gist_deferred_scalar_type(ty) => {
+                            return Err(EngineError::new(
+                                SqlState::FeatureNotSupported,
+                                format!(
+                                    "a gist index on {} is not supported yet",
+                                    ty.canonical_name()
+                                ),
+                            ));
+                        }
                         _ => {
                             return Err(EngineError::new(
                                 SqlState::UndefinedObject,

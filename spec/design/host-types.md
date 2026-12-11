@@ -115,7 +115,7 @@ every value of the class, and its type modifier and session input are expressibl
 fields (§2.5's typmod and typmod input, §5.1's session-reading input; builtin-registration.md §7
 step 6c item 6c): `int16_io`, `int32_io`, `int64_io`, `bool_io`, `date_io`, `bytea_io`, `uuid_io`,
 `timestamp_io` and `timestamptz_io` (*the last two built 2026-12-11 in every core*), and `float32_io`, `float64_io`, `decimal_io`, `interval_io`, `jsonb_io` and `time_io`
-(*`format_version` 83, built 2026-12-11, Go; Rust and TypeScript following*; builtin-registration.md
+(*`format_version` 83, built 2026-12-11 in every core*; builtin-registration.md
 §7 step 6c item 6d). A codec with a typmod brings it: the host type takes the codec's `typmod_in`,
 `typmod_out` and `typmod_apply` (`precision`: `(p)`, `0 … 6`, rounding), and registering a typmod
 of its own beside a codec that has one, or a typmod or session input beside any codec, is `22023`. A codec with a session input brings that too: a
@@ -129,8 +129,8 @@ never folded into a cached plan but made when the statement runs, in its session
 (`date_io`), `rawbytes` (`bytea_io`), `isots` (`timestamp_io`) and `isotstz` (`timestamptz_io`)
 exercise it (§11.1; corpus `types/host_codec_jed.test`, `types/host_codec_timestamp_jed.test`).
 
-**A stored range** (A-3, *built 2026-12-11, Go*): an integer-class type may register Go
-`WithStoredRange(func(v int64) bool)` (Rust `with_stored_range`, TS `storedRange`), a pure
+**A stored range** (A-3, *built 2026-12-11 in every core*): an integer-class type may register Go
+`WithStoredRange(func(v int64) bool)` (Rust `.with_stored_range(|v: i64| -> bool)`, TS `storedRange: (v: bigint) => boolean`), a pure
 predicate every value its input and kernels produce satisfies; a value decoded from storage that it
 rejects is `XX001` (a corrupt file), never a value. `time_io` brings its own (0 … 24:00:00), so
 registering one beside it, or on a class other than an integer one, is `22023`.
@@ -156,7 +156,7 @@ is no range over a host type.
 
 A type registered as above has class `varbytes`. A host may instead register a type of class
 `int16`, `int32`, `int64`, `bool` or `bytes(n)` with `1 ≤ n ≤ 255`, or (`format_version` 83,
-*built 2026-12-11, Go; Rust and TypeScript following*) `float32`, `float64`, `decimal`, `interval`
+*built 2026-12-11 in every core*) `float32`, `float64`, `decimal`, `interval`
 or `jsonb` ([layout-classes.md §14](layout-classes.md) items 5 and 6, §13.7 7d;
 [builtin-registration.md §7](builtin-registration.md) step 6c item 6d; the classes a host may claim
 are the `host = true` rows of [../types/layout_classes.toml](../types/layout_classes.toml)). The class
@@ -168,7 +168,7 @@ fixes the type's bytes (§8) and what its input, output and kernels see: a **lan
 | `varbytes`, `bytes(n)` | `[]byte` | `Vec<u8>` / `&[u8]` | `Uint8Array` |
 | `int16`, `int32`, `int64` | `int64` | `i64` | `bigint` |
 | `bool` | `bool` | `bool` | `boolean` |
-| `float32`, `float64` | `float64` (a `float32` type's values round to binary32 on entry) | `f32` / `f64` | `number` |
+| `float32`, `float64` | `float64` (a `float32` type's values round to binary32 on entry) | `f64` (likewise) | `number` (likewise) |
 | `decimal` | `Decimal` | `Decimal` | `Decimal` |
 | `interval` | `Interval` | `Interval` | `Interval` |
 | `jsonb` | `JSONNode` | `JsonNode` | `JsonNode` |
@@ -182,9 +182,9 @@ fixes the type's bytes (§8) and what its input, output and kernels see: a **lan
 | bool type | `NewHostBoolType(name, componentID, input, output)` | `HostType::new_bool(name, component_id, input, output)` | `{ …, class: "bool" }` |
 | bool input | `func(text string) (bool, error)` | `Fn(&str) -> Result<bool>` | `(text: string) => boolean` |
 | bool output | `func(v bool) string` | `Fn(bool) -> String` | `(v: boolean) => string` |
-| float type | `NewHostFloatType(name, componentID, class, input, output)`, `class` one of `HostFloat64`, `HostFloat32`; input `func(string) (float64, error)`, output `func(float64) string` | `HostType::new_float(…)` | `{ …, class: "float32" \| "float64" }` |
-| decimal, interval, jsonb type | `NewHostDecimalType` / `NewHostIntervalType` / `NewHostJSONBType(name, componentID, input, output)`, input `func(string) (Decimal, error)` (… `Interval`, `JSONNode`), output `func(Decimal) string` (…) | `HostType::new_decimal(…)`, … | `{ …, class: "decimal" }`, … |
-| values and readers | `t.FloatValue(f)`, `DecimalValue(d)`, `IntervalValue(iv)`, `JSONBValue(n)`, or `HostFloatValue(typeName, f)`, … by name; `v.HostFloat()`, `HostDecimal()`, `HostInterval()`, `HostJSONB()` | the same per class | the same per class |
+| float type | `NewHostFloatType(name, componentID, class, input, output)`, `class` one of `HostFloat64`, `HostFloat32`; input `func(string) (float64, error)`, output `func(float64) string` | `HostType::new_float(name, component_id, class, input, output)`, `class` one of `HostFloatClass::{Float64, Float32}`; input `Fn(&str) -> Result<f64>`, output `Fn(f64) -> String` | `{ …, class: "float32" \| "float64", input, output }`, input `(text: string) => number`, output `(v: number) => string` |
+| decimal, interval, jsonb type | `NewHostDecimalType` / `NewHostIntervalType` / `NewHostJSONBType(name, componentID, input, output)`, input `func(string) (Decimal, error)` (… `Interval`, `JSONNode`), output `func(Decimal) string` (…) | `HostType::new_decimal` / `new_interval` / `new_jsonb(name, component_id, input, output)`, input `Fn(&str) -> Result<Decimal>` (… `Interval`, `JsonNode`), output `Fn(&Decimal) -> String` (…) | `{ …, class: "decimal" \| "interval" \| "jsonb", input, output }`, input `(text: string) => Decimal` (… `Interval`, `JsonNode`), output `(v: Decimal) => string` (…) |
+| values and readers | `t.FloatValue(f)`, `DecimalValue(d)`, `IntervalValue(iv)`, `JSONBValue(n)`, or `HostFloatValue(typeName, f)`, … by name; `v.HostFloat()`, `HostDecimal()`, `HostInterval()`, `HostJSONB()` | `t.handle()`'s `float_value(f)`, `decimal_value(d)`, `interval_value(iv)`, `jsonb_value(n)`, or `Value::host_float(type_name, f)`, … by name; `v.as_host_float()`, `as_host_decimal()`, `as_host_interval()`, `as_host_jsonb()` (`None` for any other value) | `hostFloatValue(typeName, v)`, `hostDecimalValue`, `hostIntervalValue`, `hostJsonbValue` by name; `hostFloat(v)`, `hostDecimal(v)`, `hostInterval(v)`, `hostJsonb(v)` (`null` for any other value) |
 
 A `bytes(n)` type's input and output are those of a `varbytes` type. The TS `class` field is
 optional and `"varbytes"` by default.
@@ -224,7 +224,9 @@ months; json.md §5's order), hashing, memory and comparison charges, leaf regio
 the scalar `=` GiST opclass; a `decimal` class GiST index is `0A000` as `decimal`'s is, and a GIN
 index over a `jsonb` class is `0A000` (`jsonb_ops`'s strategies are the built-in's operator rows;
 a follow-on). Such a type takes a typmod (§2.5) in its lane form (`WithFloatTypmod`,
-`WithDecimalTypmod`, `WithIntervalTypmod`, `WithJSONBTypmod`), but no class rule, typmod input or
+`WithDecimalTypmod`, `WithIntervalTypmod`, `WithJSONBTypmod`; Rust `with_float_typmod`,
+`with_decimal_typmod`, `with_interval_typmod`, `with_jsonb_typmod`; TS the registration's `typmod`, its
+`apply` over the lane form), but no class rule, typmod input or
 session input of its own, and no GiST opclass of its own (`22023`, `22023`, `22023`, `0A000`). A
 type naming `decimal_io` or `interval_io` (§2) takes the codec's typmod: `numeric`'s `(p,s)` with
 its rounding and `22003`, interval's precision `(p)` (a host type name takes no field qualifier).
@@ -1361,7 +1363,7 @@ and two `int64` types name the precision codecs (§2): `isots` (`timestamp_io`) 
 (`timestamptz_io`).
 
 One type per class §2.1 opens in `format_version` 83 (corpus `types/host_class_lanes_jed.test`,
-capability `host.class_lanes`; *Go; Rust and TypeScript following*):
+capability `host.class_lanes`; *every core*):
 
 | Type | Class | Text form |
 |---|---|---|

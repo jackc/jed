@@ -992,7 +992,7 @@ as 7b, and every rule of 7b applies with these particulars:
    type-level only (7b item 6). `f32` is never `f64`'s carrier, nor the other way.
 4. **Not yet a host class.** `float32` and `float64` stay `host = false` (§14 item 5: they open
    when a host type needs one). A host type compared with or stored into a float stays `42804`.
-   *Superseded 2026-12-11 (§14 item 5, builtin-registration.md §7 step 6c item 6d, built in Go):*
+   *Superseded 2026-12-11 (§14 item 5, builtin-registration.md §7 step 6c item 6d, built in every core):*
    both classes are `host = true`; a host type of either is still not `f32` or `f64`.
 5. **Benchmarks.** `json_float_render` and the two `any_array_f32_on_f64_pk` lanes join the reduced
    suite, with the whole suite as the gate.
@@ -1068,7 +1068,7 @@ change). The same kind of change as 7b; every rule of 7b applies, with these par
    `Value::Interval`, TypeScript's decimal and interval values) and the host API its native
    bindings; the entries are type-level only. `decimal` and `interval` stay `host = false` (§14
    item 5): a host type compared with or stored into either stays `42804`. *Superseded 2026-12-11
-   (§14 item 5, built in Go):* both classes are `host = true`; a host type of either is still not
+   (§14 item 5, built in every core):* both classes are `host = true`; a host type of either is still not
    `decimal` or `interval`.
 6. **Benchmarks.** The five `decimal_*` lanes already in the reduced suite; `decimal_sum_scan`,
    `decimal_filter_scan`, `decimal_wide_sum_scan` and `interval_set_pk` join it. The whole suite is
@@ -1404,8 +1404,8 @@ Taken with the approval of 2026-12-06. Items 2 and 4 are still open.
    (CLAUDE.md §13, §14).
 5. **Which classes a host may claim first — decided.** `varbytes`, `bytes(n)`, `int*`, `bool`.
    `float*`, `decimal` and `interval` follow when a host type needs one. *Revised 2026-12-11 (C1,
-   [builtin-registration.md §7](builtin-registration.md) step 6c item 6, sub-step 6d; built in Go
-   2026-12-11, format v83, Rust and TypeScript following):* they open now, with `jsonb`, each with
+   [builtin-registration.md §7](builtin-registration.md) step 6c item 6, sub-step 6d; built in every
+   core 2026-12-11, format v83):* they open now, with `jsonb`, each with
    its host value form in all three host APIs (Go `float64`, `Decimal`, `Interval`, `JSONNode`) and
    its codec offered; a format change. A host value of these classes carries the class's built-in
    value, so every byte rule, comparison and estimate is the built-in's

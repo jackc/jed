@@ -958,6 +958,11 @@ pub(crate) fn decimal_cmp_work(a: &Value, b: &Value) -> u64 {
         (Value::Decimal(x), Value::Decimal(y)) => decimal::work_linear(x, y),
         (Value::Decimal(x), Value::Int(y)) => decimal::work_linear(x, &Decimal::from_i64(*y)),
         (Value::Int(x), Value::Decimal(y)) => decimal::work_linear(&Decimal::from_i64(*x), y),
+        // Two values of a decimal-class host type compare as decimals do (host-types.md §10).
+        (Value::Host(x), Value::Host(y)) => match (x.as_decimal(), y.as_decimal()) {
+            (Some(x), Some(y)) => decimal::work_linear(x, y),
+            _ => 1,
+        },
         _ => 1,
     }
 }

@@ -121,7 +121,7 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         numeric: false,
         string: false,
         code: 5,
-        host: false,
+        host: true,
     },
     LayoutClassInfo {
         class: LayoutClass::Float64,
@@ -135,7 +135,7 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         numeric: false,
         string: false,
         code: 6,
-        host: false,
+        host: true,
     },
     LayoutClassInfo {
         class: LayoutClass::Bytes,
@@ -163,7 +163,7 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         numeric: false,
         string: false,
         code: 8,
-        host: false,
+        host: true,
     },
     LayoutClassInfo {
         class: LayoutClass::Decimal,
@@ -177,7 +177,7 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         numeric: true,
         string: false,
         code: 9,
-        host: false,
+        host: true,
     },
     LayoutClassInfo {
         class: LayoutClass::Varbytes,
@@ -205,7 +205,7 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         numeric: false,
         string: false,
         code: 10,
-        host: false,
+        host: true,
     },
 ];
 

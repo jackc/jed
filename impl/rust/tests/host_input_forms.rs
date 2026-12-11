@@ -171,15 +171,21 @@ fn host_input_form_registration() {
             panic!("register: {} {}", e.code(), e.message);
         }
     }
-    // The codecs a host may name now include the precision codecs; time_io waits for its
-    // stored-range check (§7 step 6c item 6d).
+    // The codecs a host may name include the precision codecs, and from 6d time_io (with its stored
+    // range) and interval_io (§7 step 6c item 6d); the length codecs and json_io stay unoffered.
     let codecs = jed::engine_codecs();
-    for want in ["timestamp_io", "timestamptz_io", "date_io"] {
+    for want in [
+        "timestamp_io",
+        "timestamptz_io",
+        "date_io",
+        "time_io",
+        "interval_io",
+    ] {
         assert!(codecs.iter().any(|c| c == want), "{codecs:?} lacks {want}");
     }
     assert!(
-        !codecs.iter().any(|c| c == "time_io" || c == "interval_io"),
-        "{codecs:?} offers a codec 6c does not"
+        !codecs.iter().any(|c| c == "text_io" || c == "json_io"),
+        "{codecs:?} offers a codec 6d does not"
     );
 }
 

@@ -66,20 +66,6 @@ def code_field(c, id)
   v
 end
 
-# The cores that let a host claim a class so far (layout_classes.toml `host_cores`, default every
-# core), while a step lands Go first and Rust and TypeScript follow; a core not listed generates
-# host = false. The port deletes the field.
-CORES = %w[go rust ts].freeze
-
-def host_cores_field(c, id)
-  v = c.fetch("host_cores", CORES)
-  fail!("#{CLASSES}: class #{id}: host_cores must list cores") unless v.is_a?(Array) && (v - CORES).empty?
-  v
-end
-
-# The class's host flag as core generates it.
-def host_in(c, core) = c[:host] && c[:host_cores].include?(core)
-
 def classes
   @classes ||= begin
     cs = TomlRB.load_file(CLASSES).fetch("class")
@@ -105,7 +91,7 @@ def classes
         id: id, body: body, key_body: key == "body", key_width: keyw,
         eq_bytes: c["equality"] == "bytes", ord_bytes: c["order"] == "bytes",
         integer: bool_field(c, "integer"), numeric: bool_field(c, "numeric"), string: bool_field(c, "string"),
-        code: code_field(c, id), host: bool_field(c, "host"), host_cores: host_cores_field(c, id),
+        code: code_field(c, id), host: bool_field(c, "host"),
       }
     end
   end
@@ -184,7 +170,7 @@ def rust_file
               numeric: #{c[:numeric]},
               string: #{c[:string]},
               code: #{c[:code]},
-              host: #{host_in(c, 'rust')},
+              host: #{c[:host]},
           },
     RS
   end.map { |t| indent(t, 4) }.join("\n")
@@ -286,7 +272,7 @@ def go_file
   infos = classes.map do |c|
     "\t{class: layout#{pascal(c[:id])}, name: \"#{c[:id]}\", bodyWidth: #{c[:body]}, keyIsBody: #{c[:key_body]}, " \
       "keyWidth: #{c[:key_width]}, equalityBytes: #{c[:eq_bytes]}, orderBytes: #{c[:ord_bytes]}, " \
-      "integer: #{c[:integer]}, numeric: #{c[:numeric]}, stringClass: #{c[:string]}, code: #{c[:code]}, host: #{host_in(c, 'go')}},"
+      "integer: #{c[:integer]}, numeric: #{c[:numeric]}, stringClass: #{c[:string]}, code: #{c[:code]}, host: #{c[:host]}},"
   end.join("\n")
   rows = scalars.map do |s|
     "\t{id: \"#{s[:id]}\", class: layout#{pascal(s[:cls])}, param: #{s[:param]}, equality: #{s[:eq]}, " \
@@ -388,7 +374,7 @@ def ts_file
           numeric: #{c[:numeric]},
           string: #{c[:string]},
           code: #{c[:code]},
-          host: #{host_in(c, 'ts')},
+          host: #{c[:host]},
         },
     TS
   end.map { |t| indent(t, 2) }.join("\n")

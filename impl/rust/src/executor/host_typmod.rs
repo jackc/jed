@@ -124,6 +124,12 @@ pub(crate) fn apply_host_typmod(e: &HostEntry, v: Value, tm: i32, explicit: bool
             e.check_bytes(body.len())?;
             Ok(crate::host_type::host_value_of(e, body))
         }
+        // A float, decimal, interval or jsonb class's typmod_apply, over its class's built-in value
+        // (builtin-registration.md §7 step 6c item 6d); a decimal result is checked against its
+        // class's limits.
+        HostTypmodApplyFn::Class(_, apply) => {
+            crate::host_class_lanes::apply_class_typmod(e, apply, h, tm, explicit)
+        }
     }
 }
 

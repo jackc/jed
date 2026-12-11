@@ -1339,8 +1339,22 @@ impl HostFunction {
             C::Int16 => i64::from(o.i16s[i]),
             C::Int32 => i64::from(o.i32s[i]),
             C::Int64 => o.i64s[i],
-            C::Float32 => return Ok(Value::Float32(o.f32s[i])),
-            C::Float64 => return Ok(Value::Float64(o.f64s[i])),
+            // A float-class host result carries its class's built-in value (builtin-registration.md
+            // §7 step 6c item 6d).
+            C::Float32 => {
+                let v = Value::Float32(o.f32s[i]);
+                return Ok(match entry {
+                    Some(e) => crate::host_class_lanes::host_class_value_of(e, v),
+                    None => v,
+                });
+            }
+            C::Float64 => {
+                let v = Value::Float64(o.f64s[i]);
+                return Ok(match entry {
+                    Some(e) => crate::host_class_lanes::host_class_value_of(e, v),
+                    None => v,
+                });
+            }
             C::Bytes => {
                 let s = sig.result.stride;
                 let body = &o.bytes[i * s..(i + 1) * s];
@@ -1574,8 +1588,13 @@ impl LaneCols {
             }
             C::Float32 => {
                 self.f32s.clear();
+                // A float32-class host value is read as its f32 (§7 step 6c item 6d).
                 self.f32s.extend(col.iter().map(|v| match v {
                     Value::Float32(f) => *f,
+                    Value::Host(h) => match h.repr {
+                        crate::host_type::HostRepr::F32(f) => f,
+                        _ => 0.0,
+                    },
                     _ => 0.0,
                 }));
             }
@@ -1584,6 +1603,7 @@ impl LaneCols {
                 self.f64s.extend(col.iter().map(|v| match v {
                     Value::Float64(f) => *f,
                     Value::Float32(f) => f64::from(*f),
+                    Value::Host(h) => h.as_float().unwrap_or(0.0),
                     _ => 0.0,
                 }));
             }

@@ -81,10 +81,10 @@ storage rule, plan and cost of the built-in type of that class:
 | `int16`, `int32`, `int64` | `i16`, `i32`, `i64` | `int64` / `i64` / `bigint` |
 | `bool` | `boolean` | `bool` / `bool` / `boolean` |
 | `bytes(n)`, `1 ≤ n ≤ 255` | `n` raw bytes (`bytes(16)` is byte-for-byte a `uuid`) | `[]byte` / `Vec<u8>` / `Uint8Array` |
-| `float32`, `float64` (Go so far) | `f32`, `f64` | `float64` |
-| `decimal` (Go so far) | `decimal` | `jed.Decimal` |
-| `interval` (Go so far) | `interval` | `jed.Interval` |
-| `jsonb` (Go so far) | `jsonb` | `jed.JSONNode` |
+| `float32`, `float64` | `f32`, `f64` | `float64` / `f64` / `number` |
+| `decimal` | `decimal` | `jed.Decimal` / `Decimal` / `Decimal` |
+| `interval` | `interval` | `jed.Interval` / `Interval` / `Interval` |
+| `jsonb` | `jsonb` | `jed.JSONNode` / `JsonNode` / `JsonNode` |
 
 An integer-class type orders numerically, and a primary-key lookup, range scan or `ORDER BY … LIMIT`
 on it plans and costs as it would on an `i64` key. A `bool`-class type orders false before true and
@@ -111,7 +111,7 @@ its `bytea` casts, and the API still reads and binds it as a uuid, not as a host
 
 <CodeTabs topic="host-type-classes" />
 
-**Float, decimal, interval and jsonb classes (Go so far).** A type of one of these classes holds
+**Float, decimal, interval and jsonb classes.** A type of one of these classes holds
 the built-in value of its class and takes everything that value's storage gives the built-in type:
 its bytes, keys, equality and order by value (`1.5 = 1.50`, `-0.0 = 0.0`, `NaN` greatest, an
 interval's 30-day months), hashing, statistics and estimates. It is still its own type: no float,
@@ -120,22 +120,23 @@ the host registers. A float or interval class can be indexed `USING gist` for `=
 class cannot (as `numeric` cannot), and a `jsonb` class takes no key, B-tree or GIN index (`0A000`).
 It may take a typmod in its own form, but no class rule, typmod input or session input.
 
-| | Go |
-|---|---|
-| float type | `jed.NewHostFloatType(name, component, jed.HostFloat64, input, output)` (or `jed.HostFloat32`, whose values round to binary32), input `func(string) (float64, error)`, output `func(float64) string` |
-| decimal, interval, jsonb type | `jed.NewHostDecimalType(name, component, input, output)` (in `jed.Decimal`), `jed.NewHostIntervalType` (`jed.Interval`), `jed.NewHostJSONBType` (`jed.JSONNode`) |
-| a typmod | `t.WithFloatTypmod(in, out, apply)`, `WithDecimalTypmod`, `WithIntervalTypmod`, `WithJSONBTypmod` |
-| build a value | `t.FloatValue(f)`, `t.DecimalValue(d)`, `t.IntervalValue(iv)`, `t.JSONBValue(n)`, or `jed.HostFloatValue(name, f)`, … |
-| read a value | `v.HostFloat()`, `v.HostDecimal()`, `v.HostInterval()`, `v.HostJSONB()` |
+| | Go | Rust | TypeScript |
+|---|---|---|---|
+| float type | `jed.NewHostFloatType(name, component, jed.HostFloat64, input, output)` (or `jed.HostFloat32`, whose values round to binary32), input `func(string) (float64, error)`, output `func(float64) string` | `HostType::new_float(name, component, HostFloatClass::Float64, input, output)` (or `HostFloatClass::Float32`), input `Fn(&str) -> Result<f64>`, output `Fn(f64) -> String` | `{ …, class: "float64", input, output }` (or `"float32"`), input `(text: string) => number`, output `(v: number) => string` |
+| decimal, interval, jsonb type | `jed.NewHostDecimalType(name, component, input, output)` (in `jed.Decimal`), `jed.NewHostIntervalType` (`jed.Interval`), `jed.NewHostJSONBType` (`jed.JSONNode`) | `HostType::new_decimal(name, component, input, output)` (in `Decimal`), `HostType::new_interval` (`Interval`), `HostType::new_jsonb` (`JsonNode`) | `{ …, class: "decimal", input, output }` (in `Decimal`), `class: "interval"` (`Interval`), `class: "jsonb"` (`JsonNode`) |
+| a typmod | `t.WithFloatTypmod(in, out, apply)`, `WithDecimalTypmod`, `WithIntervalTypmod`, `WithJSONBTypmod` | `t.with_float_typmod(in, out, apply)`, `with_decimal_typmod`, `with_interval_typmod`, `with_jsonb_typmod` | `typmod: { in, out, apply }`, `apply` over the class's value |
+| build a value | `t.FloatValue(f)`, `t.DecimalValue(d)`, `t.IntervalValue(iv)`, `t.JSONBValue(n)`, or `jed.HostFloatValue(name, f)`, … | `t.handle()`'s `float_value(f)`, `decimal_value(d)`, `interval_value(iv)`, `jsonb_value(n)`, or `Value::host_float(name, f)`, … | `hostFloatValue(name, f)`, `hostDecimalValue`, `hostIntervalValue`, `hostJsonbValue` |
+| read a value | `v.HostFloat()`, `v.HostDecimal()`, `v.HostInterval()`, `v.HostJSONB()` | `v.as_host_float()`, `as_host_decimal()`, `as_host_interval()`, `as_host_jsonb()` (`None` for another value) | `hostFloat(v)`, `hostDecimal(v)`, `hostInterval(v)`, `hostJsonb(v)` (`null` for another value) |
 
-An integer-class type may also register `t.WithStoredRange(func(v int64) bool)`: a value read from
-the file that it rejects is a corrupt file (`XX001`), as a `time` past `24:00:00` is.
+An integer-class type may also register `t.WithStoredRange(func(v int64) bool)` (Rust
+`.with_stored_range(|v: i64| …)`, TypeScript `storedRange: (v: bigint) => boolean`): a value read
+from the file that it rejects is a corrupt file (`XX001`), as a `time` past `24:00:00` is.
 
 <CodeTabs topic="host-class-lanes" />
 
 **A type codec instead of input and output.** A type may take its text input and output from one of
 the named codecs jed's own types register with — `int16_io`, `int32_io`, `int64_io`, `bool_io`,
-`date_io`, `bytea_io`, `uuid_io`, `timestamp_io` and `timestamptz_io` are offered to a host, and in Go also
+`date_io`, `bytea_io`, `uuid_io`, `timestamp_io` and `timestamptz_io` are offered to a host, and also
 `time_io`, `float32_io`, `float64_io`, `decimal_io`, `interval_io` and `jsonb_io`. Its class is the codec's (`date_io` is
 `int32`), and it reads and writes text exactly as that built-in type does, errors included, but it
 is still its own type: no function, operator or cast of `date` applies to it. An unknown codec is

@@ -7634,9 +7634,6 @@ builtin = [{ name = "jsonb_path_query_tz", families = ["jsonb", "jsonpath", "jso
 #                time_io is offered with its stored-range check (A-3, 6d). The others (the "length"
 #                codecs, json_io and jsonpath_io, whose output is not total over varbytes) stay the
 #                built-in type's own (0A000 at registration, Go RegisterType).
-# host_cores     OPTIONAL (default every core): the cores that offer the codec to a host so far, while
-#                a step lands Go first and Rust and TypeScript follow; a core not listed generates
-#                host = false. The port deletes the field.
 
 [[codec]]
 name = "int16_io"
@@ -7679,7 +7676,6 @@ name = "decimal_io"
 type = "decimal"
 typmod = "decimal"
 host = true
-host_cores = ["go"]
 
 [[codec]]
 name = "bytea_io"
@@ -7711,21 +7707,18 @@ name = "interval_io"
 type = "interval"
 typmod = "interval"
 host = true
-host_cores = ["go"]
 
 [[codec]]
 name = "float32_io"
 type = "f32"
 typmod = "none"
 host = true
-host_cores = ["go"]
 
 [[codec]]
 name = "float64_io"
 type = "f64"
 typmod = "none"
 host = true
-host_cores = ["go"]
 
 [[codec]]
 name = "date_io"
@@ -7738,7 +7731,6 @@ name = "time_io"
 type = "time"
 typmod = "precision"
 host = true
-host_cores = ["go"]
 
 [[codec]]
 name = "json_io"
@@ -7751,7 +7743,6 @@ name = "jsonb_io"
 type = "jsonb"
 typmod = "none"
 host = true
-host_cores = ["go"]
 
 [[codec]]
 name = "jsonpath_io"

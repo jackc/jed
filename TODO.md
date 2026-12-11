@@ -569,20 +569,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] _follow-on:_ retire the non-role `scalarType` members → builtin-registration.md §7 step 6c
     item 5: complete in every core (2026-12-11); only the nine role types and four class carriers
     keep a member.
-  - [ ] _follow-on:_ the 5b exceptions revisited (builtin-registration.md §7 step 6c item 6,
-    **decided 2026-12-11**, C1–C3 in §4). Sub-steps, each alone, Go first: **6a** every missing
-    cast is `42846` as PostgreSQL (retires `castRefusal` and the strict-matrix `42804`; **done in
-    every core** 2026-12-11); **6b** the family binding dissolves for non-role types (A-1; **done
-    in every core** 2026-12-11); **6c** a host input with a typmod (A-2) and
-    a session-reading `stable` input (C2), offering `timestamp_io` and `timestamptz_io` (**done
-    in every core** 2026-12-11); **6d**
-    host types of the `float32`, `float64`, `decimal`, `interval` and `jsonb` classes (C1) and a
-    stored-range check offering `time_io` (A-3), format v83 (**Go done** 2026-12-11, Rust and TS
-    remain: they fail verify.rb's v83 and the goldens `host_class_lanes_table.jed` /
-    `malformed_host_time_value.jed`, and skip the `host.class_lanes` files, until they register the
-    layouts types `celsius`, `kelvin`, `money2`, `lapse`, `doc` and `tod`; the `host_cores` gates
-    in layout_classes.toml and kernels.toml go with the port, and the sim's `host_class_lanes` knob
-    turns on in `ddl-churn`). _(size: L)_
+  - [x] _follow-on:_ the 5b exceptions revisited → builtin-registration.md §7 step 6c item 6
+    (sub-steps 6a–6d; 6d format v83): complete in every core (2026-12-11); the sim's
+    `host_class_lanes` knob is on in `ddl-churn`.
   - [ ] _follow-on:_ GIN over a `jsonb`-class host type (`jsonb_ops` for a host type; `0A000`
     today, builtin-registration.md §7 step 6c item 6d), and a fixed-width slot for a
     `decimal`-class host column (its typmod packing recorded in the type directory; a format

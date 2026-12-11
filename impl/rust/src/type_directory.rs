@@ -610,11 +610,13 @@ fn decode_type_dir_entry(name: String, body: &[u8]) -> Result<(DirIdent, Vec<Dir
         ));
     }
     let kind = flags & HOST_KIND_MASK;
-    let class_bool = crate::layout::class_of_code(code) == Some(LayoutClass::Bool);
-    if flags & 0x80 != 0
-        || !kind_ok(kind, code)
-        || (flags & HOST_FLAG_GIST != 0 && (class_integer(code) || class_bool))
-    {
+    // The own-GiST flag is valid only on the bytes classes (format v83): every other class has its
+    // scalar `=` opclass, if any (host-types.md §7).
+    let bytes_class = matches!(
+        crate::layout::class_of_code(code),
+        Some(LayoutClass::Bytes | LayoutClass::Varbytes)
+    );
+    if flags & 0x80 != 0 || !kind_ok(kind, code) || (flags & HOST_FLAG_GIST != 0 && !bytes_class) {
         return Err(bad("invalid flags"));
     }
     let mut pairs: Vec<DirPair> = Vec::new();

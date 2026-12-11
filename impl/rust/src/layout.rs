@@ -300,7 +300,15 @@ const HOST_FIXED_WIDTH_BY_CODE: [i32; 256] = {
             let info = &LAYOUT_CLASSES[class as usize];
             if matches!(class, LayoutClass::Bytes) {
                 table[code] = WIDTH_PARAM;
-            } else if info.integer || matches!(class, LayoutClass::Bool | LayoutClass::Interval) {
+            } else if info.integer
+                || matches!(
+                    class,
+                    LayoutClass::Bool
+                        | LayoutClass::Interval
+                        | LayoutClass::Float32
+                        | LayoutClass::Float64
+                )
+            {
                 table[code] = info.body_width;
             }
         }

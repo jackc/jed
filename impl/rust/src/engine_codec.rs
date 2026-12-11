@@ -102,6 +102,14 @@ pub(crate) struct EngineCodec {
     /// larger one taken as 6), `(p)`, and the rounding of an integer-class value to `p` fractional
     /// digits (timestamp.md §8). `None` for a codec with another typmod or none.
     pub(crate) host_typmod: Option<crate::host_type::HostTypmod>,
+    /// A float, decimal, interval or jsonb codec's input and output as a host type naming it takes
+    /// them (builtin-registration.md §7 step 6c item 6d): over the class's built-in carrier value, a
+    /// `float32_io` value rounded to binary32 as `f32`'s is. `None` for every other codec.
+    pub(crate) host_class_input: Option<crate::host_class_lanes::ClassInput>,
+    pub(crate) host_class_output: Option<crate::host_class_lanes::ClassOutput>,
+    /// `interval_io`'s typmod input as a host type naming it takes it: text read under the
+    /// precision (interval.md §6.1). `None` for every other codec.
+    pub(crate) host_class_typmod_input: Option<crate::host_class_lanes::ClassTypmodInput>,
 }
 
 impl EngineCodec {
@@ -190,6 +198,9 @@ fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
         width_of_typmod: None,
         packing: None,
         host_typmod: None,
+        host_class_input: None,
+        host_class_output: None,
+        host_class_typmod_input: None,
     };
     bind_codec_code(&mut c);
     match row.typmod {
@@ -197,30 +208,178 @@ fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
         "decimal" => {
             c.packing = Some(DECIMAL_TYPMOD);
             c.width_of_typmod = Some(crate::host_type::decimal_width_of_typmod);
+            // numeric(p,s) as a host type naming decimal_io takes it (§7 step 6c item 6d).
+            c.host_typmod = Some(crate::host_type::HostTypmod {
+                input: Arc::new(decimal_host_typmod_in),
+                output: Arc::new(decimal_host_typmod_out),
+                apply: crate::host_type::HostTypmodApplyFn::Class(
+                    crate::host_class_lanes::ClassLane::Decimal,
+                    Arc::new(decimal_host_typmod_apply),
+                ),
+            });
         }
         "precision" => {
             c.packing = Some(PRECISION_TYPMOD);
             c.decl_typmod = Some(decl_precision_typmod);
-            if row.name != "time_io" {
-                // time_io's offer waits for its stored-range check (§7 step 6c item 6d).
-                c.host_typmod = Some(crate::host_type::HostTypmod {
-                    input: Arc::new(precision_typmod_in),
-                    output: Arc::new(|tm: i32| format!("({tm})")),
-                    apply: crate::host_type::HostTypmodApplyFn::Int(Arc::new(
-                        precision_typmod_apply,
-                    )),
-                });
-            }
+            // time(p) rounds a time of day (time.md §4); its stored range is the codec's (A-3, §7
+            // step 6c item 6d).
+            let apply: crate::host_type::HostIntTypmodApply = if row.name == "time_io" {
+                Arc::new(time_precision_typmod_apply)
+            } else {
+                Arc::new(precision_typmod_apply)
+            };
+            c.host_typmod = Some(crate::host_type::HostTypmod {
+                input: Arc::new(precision_typmod_in),
+                output: Arc::new(|tm: i32| format!("({tm})")),
+                apply: crate::host_type::HostTypmodApplyFn::Int(apply),
+            });
         }
         // The interval rule: its qualifier and precision (interval.md §6.1), validated as the
-        // precision rule's.
+        // precision rule's. A host type name takes no field qualifier, so a type naming
+        // interval_io takes the precision alone (§7 step 6c item 6d).
         "interval" => {
             c.packing = Some(INTERVAL_TYPMOD);
             c.decl_typmod = Some(decl_precision_typmod);
+            c.host_typmod = Some(crate::host_type::HostTypmod {
+                input: Arc::new(precision_typmod_in),
+                output: Arc::new(|tm: i32| format!("({tm})")),
+                apply: crate::host_type::HostTypmodApplyFn::Class(
+                    crate::host_class_lanes::ClassLane::Interval,
+                    Arc::new(interval_host_typmod_apply),
+                ),
+            });
+            c.host_class_typmod_input = Some(Arc::new(interval_host_typmod_input));
         }
         _ => {}
     }
+    bind_host_class_codec(&mut c);
     c
+}
+
+/// Give a float, decimal, interval or jsonb codec its input and output as a host type naming it
+/// takes them (builtin-registration.md §7 step 6c item 6d): over the class's built-in carrier value,
+/// a `float32_io` value rounded to binary32 as `f32`'s is.
+fn bind_host_class_codec(c: &mut EngineCodec) {
+    use crate::value::Value;
+    if let (Some(input), Some(output)) = (c.float_input.clone(), c.float_output.clone()) {
+        let f32 = c.row.class == crate::layout_gen::LayoutClass::Float32;
+        c.host_class_input = Some(Arc::new(move |text: &str| {
+            let f = input(text)?;
+            Ok(if f32 {
+                Value::Float32(f as f32)
+            } else {
+                Value::Float64(f)
+            })
+        }));
+        c.host_class_output = Some(Arc::new(move |v: &Value| match v {
+            Value::Float32(f) => output(f64::from(*f)),
+            Value::Float64(f) => output(*f),
+            _ => String::new(),
+        }));
+    } else if let (Some(input), Some(output)) = (c.decimal_input.clone(), c.decimal_output.clone())
+    {
+        c.host_class_input = Some(Arc::new(move |text: &str| Ok(Value::Decimal(input(text)?))));
+        c.host_class_output = Some(Arc::new(move |v: &Value| match v {
+            Value::Decimal(d) => output(d),
+            _ => String::new(),
+        }));
+    } else if let (Some(input), Some(output)) =
+        (c.interval_input.clone(), c.interval_output.clone())
+    {
+        c.host_class_input = Some(Arc::new(move |text: &str| {
+            Ok(Value::Interval(input(text)?))
+        }));
+        c.host_class_output = Some(Arc::new(move |v: &Value| match v {
+            Value::Interval(iv) => output(iv),
+            _ => String::new(),
+        }));
+    } else if let (Some(input), Some(output)) = (c.jsonb_input.clone(), c.jsonb_output.clone()) {
+        c.host_class_input = Some(Arc::new(move |text: &str| Ok(Value::Jsonb(input(text)?))));
+        c.host_class_output = Some(Arc::new(move |v: &Value| match v {
+            Value::Jsonb(n) => output(n),
+            _ => String::new(),
+        }));
+    }
+}
+
+/// `numeric(p,s)`'s rule as a host `typmod_in` (decimal.md §2): the written modifiers as
+/// [`crate::executor::validate_decimal_typmod`] reads them (`1 … 1000`, a scale of `−1000 … 1000`),
+/// packed as a type reference packs `decimal`'s (`p << 16 | s` as an `i16`), never negative.
+fn decimal_host_typmod_in(mods: &[i64]) -> Result<i32> {
+    if mods.len() > 2 {
+        return Err(EngineError::new(
+            SqlState::SyntaxError,
+            "a numeric type takes at most a precision and a scale",
+        ));
+    }
+    let tm = crate::ast::TypeMod {
+        precision: mods.first().copied(),
+        scale: mods.get(1).copied(),
+        interval_fields: 0,
+        host_typmod: None,
+    };
+    let d = crate::executor::validate_decimal_typmod(&tm)?;
+    Ok((DECIMAL_TYPMOD.pack)((Some(d), None, None)))
+}
+
+/// A packed `numeric(p,s)` typmod rendered, `(p,s)`.
+fn decimal_host_typmod_out(tm: i32) -> String {
+    match (DECIMAL_TYPMOD.unpack)(tm) {
+        Some((Some(d), _, _)) => format!("({},{})", d.precision, d.scale),
+        _ => format!("({tm})"),
+    }
+}
+
+/// A decimal rounded to a packed `numeric(p,s)` typmod's scale with its precision checked (`22003`),
+/// as a `numeric(p,s)` store or cast does, in every context.
+fn decimal_host_typmod_apply(
+    c: crate::value::Value,
+    tm: i32,
+    _explicit: bool,
+) -> Result<crate::value::Value> {
+    match (c, (DECIMAL_TYPMOD.unpack)(tm)) {
+        (crate::value::Value::Decimal(d), Some((t @ Some(_), _, _))) => Ok(
+            crate::value::Value::Decimal(crate::executor::coerce_decimal(d, t)?),
+        ),
+        (c, _) => Ok(c),
+    }
+}
+
+/// An interval rounded to `tm` fractional digits (interval.md §6.1), in every context.
+fn interval_host_typmod_apply(
+    c: crate::value::Value,
+    tm: i32,
+    _explicit: bool,
+) -> Result<crate::value::Value> {
+    match c {
+        crate::value::Value::Interval(iv) => Ok(crate::value::Value::Interval(
+            crate::executor::adjust_interval_typmod(iv, Some(precision_temporal(tm)))?,
+        )),
+        c => Ok(c),
+    }
+}
+
+/// Interval text read under precision `tm` (interval.md §6.1).
+fn interval_host_typmod_input(text: &str, tm: i32) -> Result<crate::value::Value> {
+    Ok(crate::value::Value::Interval(
+        crate::interval::parse_interval_typmod(text, Some(precision_temporal(tm)))?,
+    ))
+}
+
+/// The temporal typmod of precision `tm` with no field qualifier.
+fn precision_temporal(tm: i32) -> crate::types::TemporalTypmod {
+    crate::types::TemporalTypmod {
+        fields: 0,
+        precision: Some(tm as u8),
+    }
+}
+
+/// A time of day's microseconds rounded to `tm` fractional digits (time.md §4), in every context.
+fn time_precision_typmod_apply(v: i64, tm: i32, _explicit: bool) -> Result<i64> {
+    Ok(crate::executor::adjust_time_typmod(
+        v,
+        Some(precision_temporal(tm)),
+    ))
 }
 
 /// Set `c`'s code from its name. The inputs and outputs are PostgreSQL's typinput and typoutput as
@@ -506,11 +665,17 @@ mod tests {
                 "int32_io",
                 "int64_io",
                 "bool_io",
+                "decimal_io",
                 "bytea_io",
                 "uuid_io",
                 "timestamp_io",
                 "timestamptz_io",
-                "date_io"
+                "interval_io",
+                "float32_io",
+                "float64_io",
+                "date_io",
+                "time_io",
+                "jsonb_io"
             ]
         );
     }

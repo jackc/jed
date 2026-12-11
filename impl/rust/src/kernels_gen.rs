@@ -23467,7 +23467,7 @@ pub const ENGINE_CODEC_ROWS: &[EngineCodecRow] = &[
         param: 0,
         typmod: "decimal",
         session_input: false,
-        host: false,
+        host: true,
     },
     EngineCodecRow {
         name: "bytea_io",
@@ -23512,7 +23512,7 @@ pub const ENGINE_CODEC_ROWS: &[EngineCodecRow] = &[
         param: 0,
         typmod: "interval",
         session_input: false,
-        host: false,
+        host: true,
     },
     EngineCodecRow {
         name: "float32_io",
@@ -23521,7 +23521,7 @@ pub const ENGINE_CODEC_ROWS: &[EngineCodecRow] = &[
         param: 0,
         typmod: "none",
         session_input: false,
-        host: false,
+        host: true,
     },
     EngineCodecRow {
         name: "float64_io",
@@ -23530,7 +23530,7 @@ pub const ENGINE_CODEC_ROWS: &[EngineCodecRow] = &[
         param: 0,
         typmod: "none",
         session_input: false,
-        host: false,
+        host: true,
     },
     EngineCodecRow {
         name: "date_io",
@@ -23548,7 +23548,7 @@ pub const ENGINE_CODEC_ROWS: &[EngineCodecRow] = &[
         param: 0,
         typmod: "precision",
         session_input: false,
-        host: false,
+        host: true,
     },
     EngineCodecRow {
         name: "json_io",
@@ -23566,7 +23566,7 @@ pub const ENGINE_CODEC_ROWS: &[EngineCodecRow] = &[
         param: 0,
         typmod: "none",
         session_input: false,
-        host: false,
+        host: true,
     },
     EngineCodecRow {
         name: "jsonpath_io",

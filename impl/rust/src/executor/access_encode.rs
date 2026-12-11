@@ -6135,7 +6135,13 @@ pub(crate) fn is_gist_deferred_scalar_type(ty: &Type) -> bool {
         // A preloaded type with no scalar member (bytea) answers as the built-in type it was
         // (layout-classes.md §13.7), by its class's carrier (builtin-registration.md §3.6 item 5),
         // when it has an equality (json has none).
-        Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.scalarless_builtin()) => {
+        // A host type of a decimal class as decimal does (builtin-registration.md §7 step 6c item
+        // 6d).
+        Type::Host(h)
+            if h.entry
+                .as_ref()
+                .is_some_and(|e| e.scalarless_builtin() || e.carries_class()) =>
+        {
             ty.equatable().then(|| h.layout.carrier())
         }
         _ => ty.builtin_scalar(),
@@ -6225,6 +6231,13 @@ pub(crate) fn gin_value_terms(
 /// [`GIN_MAX_TERM_BYTES`]: crate::encoding::GIN_MAX_TERM_BYTES
 pub(crate) fn gin_element_term(elem: &ColType, v: &Value) -> Result<Vec<u8>> {
     const MAX: usize = crate::encoding::GIN_MAX_TERM_BYTES;
+    if let Value::Host(h) = v
+        && let Some(c) = h.carried()
+    {
+        // A float, decimal, interval or jsonb class's element: its class's built-in term
+        // (builtin-registration.md §7 step 6c item 6d).
+        return gin_element_term(&ColType::Scalar(h.ty.carrier()), &c);
+    }
     let mut key = match (elem, v) {
         // A bpchar element keys its value with the trailing spaces stripped (gin.md §4.2), and so
         // does a text query value against one: equal under either comparison, equal stripped.

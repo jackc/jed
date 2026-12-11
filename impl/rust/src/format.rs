@@ -272,7 +272,14 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // (CREATE AGGREGATE … (KERNEL = 'k')): sfunc, stype and finalfunc empty, no other bit, and a u16
 // kernel name after the flags; no other byte changes (spec/fileformat/format.md v82;
 // builtin-registration.md §8 item 12 (a)).
-pub(crate) const FORMAT_VERSION: u16 = 82;
+// v83: host types of every layout class — a type directory entry (group 10) of a host type (a
+// non-empty component id) may name class float32 (5), float64 (6), interval (8), decimal (9) or
+// jsonb (10), whose values take every byte rule of the built-in type of the class (a decimal-class
+// column the variable-width decimal codec, no numeric(p,s) slot); the flags bit 6 (own GiST
+// opclass) is valid only on varbytes and bytes(n); an integer-class type may carry a stored range
+// (time_io's), a decoded value outside it XX001; no other byte changes (spec/fileformat/format.md
+// v83; builtin-registration.md §7 step 6c item 6d).
+pub(crate) const FORMAT_VERSION: u16 = 83;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -917,6 +924,9 @@ pub(crate) fn slot_buf<'a>(
 /// its `n` bytes with no length prefix (as a `uuid`'s 16 are), a `varbytes` body as a `bytea`.
 fn encode_host(e: &crate::host_type::HostUse, v: &Value) -> Vec<u8> {
     match v {
+        // A float, decimal, interval or jsonb class's value: the built-in value of its class
+        // (builtin-registration.md §7 step 6c item 6d).
+        Value::Host(h) if let Some(c) = h.carried() => encode_scalar(e.carrier(), &c),
         Value::Host(h) => match h.as_int() {
             Some(n) => encode_scalar(e.carrier(), &Value::Int(n)),
             None if h.as_bool().is_some() => {
@@ -939,6 +949,7 @@ fn encode_host(e: &crate::host_type::HostUse, v: &Value) -> Vec<u8> {
 /// recorded layout, so an unbound type encodes the same bytes.
 fn encode_host_default(layout: crate::host_type::HostLayout, v: &Value) -> Vec<u8> {
     match v {
+        Value::Host(h) if let Some(c) = h.carried() => encode_scalar(layout.carrier(), &c),
         Value::Host(h) => match h.as_int() {
             Some(n) => encode_scalar(layout.carrier(), &Value::Int(n)),
             None if h.as_bool().is_some() => {
@@ -1553,7 +1564,9 @@ pub(crate) fn is_spillable(ty: &ColType) -> bool {
         // path; the fixed-width classes never leave the leaf (host-types.md §8).
         ColType::Host(e) => matches!(
             e.class(),
-            crate::layout_gen::LayoutClass::Varbytes | crate::layout_gen::LayoutClass::Jsonb
+            crate::layout_gen::LayoutClass::Varbytes
+                | crate::layout_gen::LayoutClass::Jsonb
+                | crate::layout_gen::LayoutClass::Decimal
         ),
     }
 }
@@ -2115,6 +2128,10 @@ fn value_payload(ty: &ColType, v: &Value) -> Vec<u8> {
         (ColType::Scalar(_), Value::Text(s) | Value::Bpchar(s)) => s.as_bytes().to_vec(),
         // bytea (the preloaded type, and the catalog tree's internal carrier column).
         (ColType::Host(_) | ColType::Scalar(_), Value::Bytea(b)) => b.clone(),
+        // A decimal or jsonb class's value: its built-in value's payload (§7 step 6c item 6d).
+        (ColType::Host(u), Value::Host(h)) if let Some(c) = h.carried() => {
+            value_payload(&ColType::Scalar(u.carrier()), &c)
+        }
         (ColType::Host(_), Value::Host(h)) => h.body().to_vec(),
         // json's payload is the verbatim UTF-8 (no length prefix — the chain tracks its own length,
         // exactly like text), jsonpath's its canonical text; jsonb's payload is the tagged-node tree body
@@ -2155,7 +2172,7 @@ fn payload_bytes<'v>(ty: &ColType, v: &'v Value) -> Cow<'v, [u8]> {
         // §3.6 item 5).
         (ColType::Host(_), Value::Json(s)) => Cow::Borrowed(s.as_bytes()),
         (ColType::Host(_) | ColType::Scalar(_), Value::Bytea(b)) => Cow::Borrowed(b),
-        (ColType::Host(_), Value::Host(h)) => Cow::Borrowed(h.body()),
+        (ColType::Host(_), Value::Host(h)) if h.bytes().is_some() => Cow::Borrowed(h.body()),
         _ => Cow::Owned(value_payload(ty, v)),
     }
 }
@@ -2177,6 +2194,14 @@ fn value_from_payload(ty: &ColType, payload: Vec<u8>) -> Result<Value> {
         ColType::Scalar(s) if s.is_varbytes_carrier() => Ok(Value::Bytea(payload)),
         // A host value's body is a bytea's (host-types.md §8); bytea's own is held inline, and
         // json's is its inline value, UTF-8 checked.
+        // A decimal or jsonb class's host value: its class's built-in value, carrying the type
+        // (§7 step 6c item 6d).
+        ColType::Host(u) if u.entry.carries_class() => {
+            Ok(crate::host_class_lanes::host_class_value_of(
+                &u.entry,
+                value_from_payload(&ColType::Scalar(u.carrier()), payload)?,
+            ))
+        }
         ColType::Host(e) => crate::host_type::stored_host_value(&e.entry, payload),
         ColType::Scalar(s) if s.is_jsonb_carrier() => jsonb_from_payload(&payload),
         ColType::Scalar(s) if s.is_decimal() => {
@@ -9300,6 +9325,17 @@ fn read_host_default(
 /// A built-in's integer must hold its codec's stored range (`time`'s, `XX001`).
 fn bind_host_default(e: &crate::host_type::HostEntry, v: Value) -> Result<Value> {
     Ok(match v {
+        // A float, decimal, interval or jsonb class's value, carrying a host type (§7 step 6c item
+        // 6d).
+        v @ (Value::Float32(_)
+        | Value::Float64(_)
+        | Value::Decimal(_)
+        | Value::Interval(_)
+        | Value::Jsonb(_))
+            if e.carries_class() =>
+        {
+            crate::host_class_lanes::host_class_value_of(e, v)
+        }
         Value::Int(n) => crate::host_type::stored_int_value_of(e, n)?,
         Value::Bool(b) => crate::host_type::host_bool_value_of(e, b),
         Value::Bytea(b) => crate::host_type::host_value_of(e, b),
@@ -10005,6 +10041,16 @@ fn read_host_inline(
         // The preloaded bytea: its length-prefixed body held inline (layout-classes.md §13.7), the
         // varbytes carrier's raw form.
         return read_inline_scalar(ScalarType::CarrierVarbytes, buf, pos, mode);
+    }
+    if e.carries_class() {
+        // A float's bits, a decimal's body, the interval class's three fields or the jsonb class's
+        // tagged-node tree: the built-in's inline value, as the class's carrier reads it, carrying
+        // the type (builtin-registration.md §7 step 6c item 6d).
+        let v = read_inline_scalar(u.carrier(), buf, pos, mode)?;
+        if !mode.constructs() {
+            return Ok(v);
+        }
+        return Ok(crate::host_class_lanes::host_class_value_of(e, v));
     }
     if let Some(k) = e.inline_scalarless() {
         if k == crate::host_type::InlineKind::Jsonb {

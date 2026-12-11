@@ -145,6 +145,8 @@ mod host_aggregate;
 mod host_batch_sites;
 #[path = "../tests/host_call_notation.rs"]
 mod host_call_notation;
+#[path = "../tests/host_class_lanes.rs"]
+mod host_class_lanes;
 #[path = "../tests/host_context.rs"]
 mod host_context;
 #[path = "../tests/host_engine_aggregates.rs"]

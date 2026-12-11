@@ -24,7 +24,10 @@
 //! and typed kernels, a prepare hook and VARIADIC "any" (§3.2 items 3–4, extensibility.md §4.2.8) —
 //! and eight named kernels a `CREATE FUNCTION … LANGUAGE internal` binds (D12 item 1) — and
 //! `isots` and `isotstz` (the codecs `timestamp_io` and `timestamptz_io`), `ticks` (a typmod input)
-//! and `zstamp` (a session-reading input) (builtin-registration.md §7 step 6c item 6c).
+//! and `zstamp` (a session-reading input) (builtin-registration.md §7 step 6c item 6c) — and
+//! `celsius` (float64, its own input and output), `kelvin` (`float32_io`), `money2` (`decimal_io`),
+//! `lapse` (`interval_io`), `doc` (`jsonb_io`) and `tod` (`time_io`, its stored range)
+//! (builtin-registration.md §7 step 6c item 6d).
 //! It has no PostgreSQL counterpart.
 //!
 //! ```
@@ -34,9 +37,9 @@
 
 use crate::{
     CastContext, EngineError, EnvironmentBuilder, HostAggregate, HostBatchKernel, HostCast,
-    HostClass, HostContext, HostFunction, HostIntClass, HostKernel, HostLaneKernel, HostOperator,
-    HostType, HostTypeHandle, Kernel, KernelField, KernelSlot, Lane, LaneError, LaneOut,
-    PreparedState, Result, Selectivity, SqlState, TypeInfo, TypeKind, Value, Volatility,
+    HostClass, HostContext, HostFloatClass, HostFunction, HostIntClass, HostKernel, HostLaneKernel,
+    HostOperator, HostType, HostTypeHandle, Kernel, KernelField, KernelSlot, Lane, LaneError,
+    LaneOut, PreparedState, Result, Selectivity, SqlState, TypeInfo, TypeKind, Value, Volatility,
 };
 use crate::{HostColumn, HostRows, HostSetKernel, HostWindow, HostWindowKernel, WindowSeek};
 
@@ -161,6 +164,30 @@ fn out_of_range_err(type_name: &str) -> EngineError {
         SqlState::NumericValueOutOfRange,
         format!("value out of range for type {type_name}"),
     )
+}
+
+/// `celsius`' input: an optional `-`, one or more ASCII digits, an optional `.` and digits, and an
+/// optional `C` — a temperature in degrees Celsius. Any other text is `22P02`; one beyond `f64`'s
+/// range `22003`.
+fn celsius_input(text: &str) -> Result<f64> {
+    let num = text.strip_suffix('C').unwrap_or(text);
+    let mut ok = !num.is_empty() && num != "-";
+    let mut dot = false;
+    for (i, c) in num.char_indices() {
+        match c {
+            '0'..='9' => {}
+            '-' if i == 0 => {}
+            '.' if !dot && i > 0 => dot = true,
+            _ => ok = false,
+        }
+    }
+    if !ok || num.ends_with('.') {
+        return Err(input_err("celsius", text));
+    }
+    match num.parse::<f64>() {
+        Ok(f) if f.is_finite() => Ok(f),
+        _ => Err(out_of_range_err("celsius")),
+    }
 }
 
 /// `ticks`' typmod: its unit, 1 … 86400 seconds.
@@ -1164,6 +1191,26 @@ fn register_all(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         )
         .with_int_session_input(zstamp_input),
     );
+    // Host types of the float, decimal, interval and jsonb classes (builtin-registration.md §7 step
+    // 6c item 6d): celsius is a float64 type with its own input and output (a decimal number with an
+    // optional C suffix, rendered with one), kelvin a float32 type naming float32_io, money2 a
+    // decimal type naming decimal_io (and so its (p,s) typmod), lapse an interval type naming
+    // interval_io (and so its precision typmod), doc a jsonb type naming jsonb_io, and tod an int64
+    // type naming time_io, whose stored range (0 … 24:00:00) a decoded value must meet (XX001). None
+    // is the built-in type of its class: each has its own name, no function and no cast but the I/O
+    // casts to text.
+    types.push(HostType::new_float(
+        "celsius",
+        COMPONENT_ID,
+        HostFloatClass::Float64,
+        celsius_input,
+        |v: f64| format!("{v}C"),
+    ));
+    types.push(HostType::new_codec("kelvin", COMPONENT_ID, "float32_io"));
+    types.push(HostType::new_codec("money2", COMPONENT_ID, "decimal_io"));
+    types.push(HostType::new_codec("lapse", COMPONENT_ID, "interval_io"));
+    types.push(HostType::new_codec("doc", COMPONENT_ID, "jsonb_io"));
+    types.push(HostType::new_codec("tod", COMPONENT_ID, "time_io"));
     // twin16 casts implicitly to two built-in integer types, i32 and i64, at one cost (below).
     types.push(HostType::new_int(
         "twin16",

@@ -254,6 +254,9 @@ pub(crate) enum HostTypmodRead {
     Int(HostIntTypmodInput),
     SessionBytes(HostSessionTypmodInput),
     SessionInt(HostIntSessionTypmodInput),
+    /// A carried class's codec typmod input over its class's built-in value (interval_io's,
+    /// builtin-registration.md §7 step 6c item 6d); only a codec gives one.
+    Class(crate::host_class_lanes::ClassTypmodInput),
 }
 
 impl HostTypmodRead {
@@ -291,6 +294,12 @@ pub(crate) struct HostTypmod {
 pub(crate) enum HostTypmodApplyFn {
     Bytes(HostTypmodApply),
     Int(HostIntTypmodApply),
+    /// A float, decimal, interval or jsonb class's, over its class's built-in carrier value
+    /// (builtin-registration.md §7 step 6c item 6d), registered in `lane`'s form.
+    Class(
+        crate::host_class_lanes::ClassLane,
+        crate::host_class_lanes::ClassTypmodApply,
+    ),
 }
 
 /// The layout class of an integer host type: the width its values are stored in
@@ -417,6 +426,14 @@ pub struct HostType {
     /// A built-in type's one process-wide entry (§3.6 item 2): `register_type` registers it in every
     /// environment, so a built-in's entry is the same object everywhere.
     pub(crate) interned: Option<HostEntry>,
+    /// The input and output of a type of the float32, float64, decimal, interval or jsonb class
+    /// ([`HostType::new_float`], …; builtin-registration.md §7 step 6c item 6d), over its class's
+    /// built-in carrier value.
+    pub(crate) class_input: Option<crate::host_class_lanes::ClassInput>,
+    pub(crate) class_output: Option<crate::host_class_lanes::ClassOutput>,
+    /// An integer-class type's stored-range check ([`HostType::with_stored_range`], A-3): a value
+    /// decoded from storage it rejects is `XX001`.
+    pub(crate) stored_range: Option<crate::host_class_lanes::HostStoredRange>,
 }
 
 impl HostType {
@@ -453,6 +470,9 @@ impl HostType {
             codec: None,
             builtin: None,
             interned: None,
+            class_input: None,
+            class_output: None,
+            stored_range: None,
         }
     }
 
@@ -510,6 +530,9 @@ impl HostType {
             codec: None,
             builtin: None,
             interned: None,
+            class_input: None,
+            class_output: None,
+            stored_range: None,
         }
     }
 
@@ -547,6 +570,9 @@ impl HostType {
             codec: None,
             builtin: None,
             interned: None,
+            class_input: None,
+            class_output: None,
+            stored_range: None,
         }
     }
 
@@ -590,6 +616,9 @@ impl HostType {
             codec: Some(codec),
             builtin: None,
             interned: None,
+            class_input: None,
+            class_output: None,
+            stored_range: None,
         }
     }
 
@@ -773,7 +802,7 @@ impl HostType {
 /// [`HostType::handle`]. Cheap to clone and `Send + Sync`, so a kernel can capture one.
 #[derive(Clone)]
 pub struct HostTypeHandle {
-    entry: HostEntry,
+    pub(crate) entry: HostEntry,
 }
 
 impl HostTypeHandle {
@@ -1009,6 +1038,15 @@ pub struct HostTypeEntry {
     /// session output is `timestamptz_out` (§7 step 6c item 6c). Its output renders in UTC where no
     /// session is in scope.
     pub(crate) zone_output: bool,
+    /// A host-registered type's input and output of the float32, float64, decimal, interval or jsonb
+    /// class (builtin-registration.md §7 step 6c item 6d), each over its class's built-in carrier
+    /// value; `None` for every other entry.
+    pub(crate) class_input: Option<crate::host_class_lanes::ClassInput>,
+    pub(crate) class_output: Option<crate::host_class_lanes::ClassOutput>,
+    /// A host-registered integer-class type's stored-range check (A-3,
+    /// [`HostType::with_stored_range`]); `None` for every other entry (a codec's own range is
+    /// `stored_valid`).
+    pub(crate) stored_range: Option<crate::host_class_lanes::HostStoredRange>,
     /// The process-local id a spilled value carries (assigned on first spill).
     spill_id: OnceLock<u32>,
 }
@@ -1068,6 +1106,9 @@ impl HostTypeEntry {
             host_typmod_read: None,
             host_session_read: None,
             zone_output: false,
+            class_input: None,
+            class_output: None,
+            stored_range: None,
             spill_id: OnceLock::new(),
         }))
     }
@@ -1301,6 +1342,8 @@ impl HostTypeEntry {
             "a boolean"
         } else if self.is_int() {
             "an integer"
+        } else if crate::host_class_lanes::carried_class(self.class()) {
+            crate::host_class_lanes::class_form(self.class())
         } else {
             "bytes"
         }
@@ -1489,6 +1532,9 @@ impl HostTypeEntry {
             host_typmod_read: self.host_typmod_read.clone(),
             host_session_read: self.host_session_read.clone(),
             zone_output: self.zone_output,
+            class_input: self.class_input.clone(),
+            class_output: self.class_output.clone(),
+            stored_range: self.stored_range.clone(),
             spill_id: OnceLock::new(),
         }
     }
@@ -1733,6 +1779,9 @@ fn builtin_type(row: &'static crate::layout_gen::ScalarLayoutRow) -> HostType {
         codec,
         builtin: Some(row),
         interned: None,
+        class_input: None,
+        class_output: None,
+        stored_range: None,
     }
 }
 
@@ -1830,6 +1879,9 @@ impl HostType {
             host_typmod_read: self.typmod_read.clone(),
             host_session_read: self.session_read.clone(),
             zone_output: false,
+            class_input: self.class_input.clone(),
+            class_output: self.class_output.clone(),
+            stored_range: self.stored_range.clone(),
             spill_id: OnceLock::new(),
         };
         let Some(c) = self
@@ -1847,15 +1899,24 @@ impl HostType {
         e.bool_output.clone_from(&c.bool_output);
         let Some(row) = self.builtin else {
             // A host type naming a codec takes its typmod rules and session input as the host
-            // fields express them (builtin-registration.md §7 step 6c item 6c): timestamp_io's and
-            // timestamptz_io's precision as typmod_in / typmod_out / typmod_apply, timestamptz_io's
-            // zone input, and its session output, rendering in the session zone.
+            // fields express them (builtin-registration.md §7 step 6c items 6c, 6d):
+            // timestamp_io's, timestamptz_io's and time_io's precision as typmod_in / typmod_out /
+            // typmod_apply, timestamptz_io's zone input, and its session output, rendering in the
+            // session zone; time_io's stored range (A-3); a float, decimal, interval or jsonb
+            // codec's input and output in its class's lane, with decimal_io's numeric(p,s) and
+            // interval_io's precision (and its typmod input).
             if let Some(tm) = &c.host_typmod {
                 e.typmod = Some(tm.clone());
             }
             if c.row.session_input {
                 e.zone_input = c.zone_input;
                 e.zone_output = true;
+            }
+            e.stored_valid = c.stored_valid;
+            e.class_input.clone_from(&c.host_class_input);
+            e.class_output.clone_from(&c.host_class_output);
+            if let Some(read) = &c.host_class_typmod_input {
+                e.host_typmod_read = Some(HostTypmodRead::Class(read.clone()));
             }
             return e;
         };
@@ -2248,6 +2309,11 @@ impl HostLayout {
             LayoutClass::Bytes => ScalarType::CarrierBytes,
             LayoutClass::Jsonb => ScalarType::CarrierJsonb,
             LayoutClass::Interval => ScalarType::CarrierInterval,
+            // The float and decimal classes' carriers are their built-in types
+            // (builtin-registration.md §7 step 6c item 6d).
+            LayoutClass::Float32 => ScalarType::Float32,
+            LayoutClass::Float64 => ScalarType::Float64,
+            LayoutClass::Decimal => ScalarType::Decimal,
             _ => ScalarType::CarrierVarbytes,
         }
     }
@@ -2273,7 +2339,11 @@ impl HostLayout {
             && (self.is_int()
                 || matches!(
                     self.class(),
-                    LayoutClass::Bool | LayoutClass::Bytes | LayoutClass::Interval
+                    LayoutClass::Bool
+                        | LayoutClass::Bytes
+                        | LayoutClass::Interval
+                        | LayoutClass::Float32
+                        | LayoutClass::Float64
                 ))
     }
 
@@ -2284,7 +2354,13 @@ impl HostLayout {
         match self.bytes_width() {
             Some(n) => n,
             None if self.is_int()
-                || matches!(self.class(), LayoutClass::Bool | LayoutClass::Interval) =>
+                || matches!(
+                    self.class(),
+                    LayoutClass::Bool
+                        | LayoutClass::Interval
+                        | LayoutClass::Float32
+                        | LayoutClass::Float64
+                ) =>
             {
                 self.carrier().class_key_width()
             }
@@ -2302,8 +2378,13 @@ impl HostLayout {
                 self.carrier()
             }
             LayoutClass::Bytes if self.width == 16 => ScalarType::CarrierBytes,
-            // The interval class's carrier: its one type's key (no host type claims the class).
-            LayoutClass::Interval => ScalarType::CarrierInterval,
+            // A float, decimal, interval or jsonb class's carrier: the key of the built-in type of
+            // the class (builtin-registration.md §7 step 6c item 6d).
+            LayoutClass::Interval
+            | LayoutClass::Float32
+            | LayoutClass::Float64
+            | LayoutClass::Decimal
+            | LayoutClass::Jsonb => self.carrier(),
             _ => ScalarType::CarrierVarbytes,
         }
     }
@@ -2660,13 +2741,22 @@ impl std::fmt::Debug for HostTypeRef {
 /// A host value's representation (host-types.md §3): the canonical body of a bytes class
 /// (`varbytes`, `bytes(n)`), the integer of an integer class, or the boolean of the `bool` class —
 /// the last two held inline, as an `i64`'s and a `boolean`'s are, so building one allocates nothing
-/// (layout-classes.md §6). Every form fits the `Vec`'s three words. The form is the value's own:
-/// a value built by name ([`Value::host_bool`]) carries no class until it is bound.
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// (layout-classes.md §6) — or the built-in value of a float, interval, decimal or jsonb class
+/// (its carrier, builtin-registration.md §7 step 6c item 6d): a float32 class's binary32 and a
+/// float64 class's binary64 and an interval held inline, a decimal or a jsonb tree boxed as the
+/// built-in [`Value`]. Every form fits the `Vec`'s three words. The form is the value's own: a value
+/// built by name ([`Value::host_bool`], [`Value::host_float`]) carries no class until it is bound
+/// (a float built by name holds a binary64 until then).
+#[derive(Clone)]
 pub(crate) enum HostRepr {
     Body(Vec<u8>),
     Int(i64),
     Bool(bool),
+    F32(f32),
+    F64(f64),
+    Interval(Interval),
+    /// A decimal class's [`Value::Decimal`] or a jsonb class's [`Value::Jsonb`].
+    Boxed(Box<Value>),
 }
 
 impl HostRepr {
@@ -2676,6 +2766,57 @@ impl HostRepr {
             HostRepr::Int(_) => 0,
             HostRepr::Bool(_) => 1,
             HostRepr::Body(_) => 2,
+            HostRepr::F32(_) | HostRepr::F64(_) => 3,
+            HostRepr::Interval(_) => 4,
+            HostRepr::Boxed(_) => 5,
+        }
+    }
+
+    /// The built-in value of a float, interval, decimal or jsonb class's form (its carrier,
+    /// builtin-registration.md §7 step 6c item 6d), which every byte rule reads as it reads the
+    /// built-in type's; `None` for a body, an integer or a boolean. A boxed carrier is borrowed.
+    pub(crate) fn carried(&self) -> Option<std::borrow::Cow<'_, Value>> {
+        use std::borrow::Cow;
+        match self {
+            HostRepr::F32(f) => Some(Cow::Owned(Value::Float32(*f))),
+            HostRepr::F64(f) => Some(Cow::Owned(Value::Float64(*f))),
+            HostRepr::Interval(iv) => Some(Cow::Owned(Value::Interval(*iv))),
+            HostRepr::Boxed(v) => Some(Cow::Borrowed(v)),
+            HostRepr::Body(_) | HostRepr::Int(_) | HostRepr::Bool(_) => None,
+        }
+    }
+}
+
+impl PartialEq for HostRepr {
+    /// By form: a body, integer or boolean by its value; a carried form by its carrier's value
+    /// equality (`-0` equals `0`, `1.5` equals `1.50`, `'1 day'` equals `'24 hours'`).
+    fn eq(&self, other: &HostRepr) -> bool {
+        match (self, other) {
+            (HostRepr::Body(a), HostRepr::Body(b)) => a == b,
+            (HostRepr::Int(a), HostRepr::Int(b)) => a == b,
+            (HostRepr::Bool(a), HostRepr::Bool(b)) => a == b,
+            (a, b) => match (a.carried(), b.carried()) {
+                (Some(x), Some(y)) => x == y,
+                _ => false,
+            },
+        }
+    }
+}
+
+impl Eq for HostRepr {}
+
+impl std::hash::Hash for HostRepr {
+    /// Consistent with [`PartialEq`]: a carried form hashes its carrier.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            HostRepr::Body(b) => b.hash(state),
+            HostRepr::Int(n) => n.hash(state),
+            HostRepr::Bool(b) => b.hash(state),
+            r => {
+                if let Some(c) = r.carried() {
+                    c.hash(state);
+                }
+            }
         }
     }
 }
@@ -2698,7 +2839,7 @@ impl HostValue {
     pub fn body(&self) -> &[u8] {
         match &self.repr {
             HostRepr::Body(b) => b,
-            HostRepr::Int(_) | HostRepr::Bool(_) => &[],
+            _ => &[],
         }
     }
 
@@ -2706,7 +2847,7 @@ impl HostValue {
     pub fn as_int(&self) -> Option<i64> {
         match self.repr {
             HostRepr::Int(n) => Some(n),
-            HostRepr::Body(_) | HostRepr::Bool(_) => None,
+            _ => None,
         }
     }
 
@@ -2714,8 +2855,54 @@ impl HostValue {
     pub fn as_bool(&self) -> Option<bool> {
         match self.repr {
             HostRepr::Bool(b) => Some(b),
-            HostRepr::Body(_) | HostRepr::Int(_) => None,
+            _ => None,
         }
+    }
+
+    /// The value of a float-class value (a float32 class's widened); `None` for a value of any
+    /// other class (builtin-registration.md §7 step 6c item 6d).
+    pub fn as_float(&self) -> Option<f64> {
+        match self.repr {
+            HostRepr::F32(f) => Some(f64::from(f)),
+            HostRepr::F64(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// The value of a decimal-class value; `None` for a value of any other class.
+    pub fn as_decimal(&self) -> Option<&Decimal> {
+        match &self.repr {
+            HostRepr::Boxed(v) => match &**v {
+                Value::Decimal(d) => Some(d),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The value of an interval-class value; `None` for a value of any other class.
+    pub fn as_interval(&self) -> Option<Interval> {
+        match self.repr {
+            HostRepr::Interval(iv) => Some(iv),
+            _ => None,
+        }
+    }
+
+    /// The value of a jsonb-class value; `None` for a value of any other class.
+    pub fn as_jsonb(&self) -> Option<&JsonNode> {
+        match &self.repr {
+            HostRepr::Boxed(v) => match &**v {
+                Value::Jsonb(n) => Some(n),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The built-in value of a float, interval, decimal or jsonb class's value (its carrier,
+    /// [`HostRepr::carried`]); `None` for a value of a bytes, integer or bool class.
+    pub(crate) fn carried(&self) -> Option<std::borrow::Cow<'_, Value>> {
+        self.repr.carried()
     }
 
     /// The value's inline lane integer (host-types.md §8): an integer-class value's integer, a
@@ -2724,7 +2911,7 @@ impl HostValue {
         match self.repr {
             HostRepr::Int(n) => Some(n),
             HostRepr::Bool(b) => Some(i64::from(b)),
-            HostRepr::Body(_) => None,
+            _ => None,
         }
     }
 
@@ -2732,7 +2919,7 @@ impl HostValue {
     pub(crate) fn bytes(&self) -> Option<&[u8]> {
         match &self.repr {
             HostRepr::Body(b) => Some(b),
-            HostRepr::Int(_) | HostRepr::Bool(_) => None,
+            _ => None,
         }
     }
 
@@ -2769,6 +2956,12 @@ impl HostValue {
                 None if self.ty.custom_key() => return Err(self.ty.unavailable_err()),
                 None => crate::encoding::encode_terminated(b),
             },
+            // A float, interval, decimal or jsonb class's value keys as the built-in value of its
+            // class (builtin-registration.md §7 step 6c item 6d).
+            r => {
+                let c = r.carried().expect("a carried form");
+                crate::executor::encode_key_value(layout.carrier(), &c, None)?
+            }
         })
     }
 
@@ -2812,6 +3005,14 @@ impl HostValue {
                 Some(k) => k(a).cmp(&k(b)),
                 None => a.cmp(b),
             },
+            // A float, interval, decimal or jsonb class's values order as the built-in type of the
+            // class does (builtin-registration.md §7 step 6c item 6d).
+            (a, b) if a.form_rank() == b.form_rank() && a.form_rank() >= 3 => {
+                match (a.carried(), b.carried()) {
+                    (Some(x), Some(y)) => crate::executor::value_cmp(&x, &y),
+                    _ => std::cmp::Ordering::Equal,
+                }
+            }
             // Values of one type share a form; a fixed order keeps the comparator total.
             (a, b) => a.form_rank().cmp(&b.form_rank()),
         }
@@ -2840,6 +3041,14 @@ impl HostValue {
                     s
                 }
             },
+            r => {
+                let c = r.carried().expect("a carried form");
+                match &self.ty.class_output {
+                    Some(out) => out(&c),
+                    // An unchecked or unavailable value renders in its class's built-in form (§9).
+                    None => format!("{}:{}", self.ty.name, c.render()),
+                }
+            }
         }
     }
 }
@@ -2850,6 +3059,7 @@ impl std::fmt::Debug for HostValue {
             HostRepr::Body(b) => write!(f, "Host({}, {:?})", self.ty.name, b),
             HostRepr::Int(n) => write!(f, "Host({}, {n})", self.ty.name),
             HostRepr::Bool(b) => write!(f, "Host({}, {b})", self.ty.name),
+            r => write!(f, "Host({}, {:?})", self.ty.name, r.carried()),
         }
     }
 }
@@ -2908,6 +3118,9 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         host_typmod_read: None,
         host_session_read: None,
         zone_output: false,
+        class_input: None,
+        class_output: None,
+        stored_range: None,
         spill_id: OnceLock::new(),
     }));
     all.push(e.clone());
@@ -3008,6 +3221,12 @@ pub(crate) fn stored_int_value_of(e: &HostEntry, n: i64) -> Result<Value> {
     {
         return Err(stored_out_of_range(e));
     }
+    if let Some(valid) = &e.stored_range
+        && !valid(n)
+    {
+        // A host's own stored range (A-3, builtin-registration.md §7 step 6c item 6d).
+        return Err(stored_out_of_range(e));
+    }
     Ok(host_int_value_of(e, n))
 }
 
@@ -3088,7 +3307,19 @@ pub(crate) fn bind_host(v: Value, e: &HostEntry) -> Result<Value> {
                 HostRepr::Int(n) if e.is_int() => e.check_int(*n)?,
                 // Every boolean is a value of the class.
                 HostRepr::Bool(_) if e.is_bool() => {}
-                HostRepr::Body(b) if !e.is_int() && !e.is_bool() => e.check_bytes(b.len())?,
+                HostRepr::Body(b)
+                    if !e.is_int()
+                        && !e.is_bool()
+                        && !crate::host_class_lanes::carried_class(e.class()) =>
+                {
+                    e.check_bytes(b.len())?
+                }
+                // A float, decimal, interval or jsonb class's form: a float32 class rounds to
+                // binary32, and a decimal is checked against its class's limits (§7 step 6c item
+                // 6d).
+                r if crate::host_class_lanes::repr_fits_class(r, e.class()) => {
+                    return crate::host_class_lanes::bind_carried(h, e);
+                }
                 _ => {
                     return Err(EngineError::new(
                         SqlState::DataException,
@@ -3254,6 +3485,10 @@ pub(crate) fn read_typmod_input(
             e.check_int(n)?;
             host_int_value_of(e, n)
         }
+        // A carried class's codec typmod input (interval_io's, §7 step 6c item 6d).
+        HostTypmodRead::Class(input) => {
+            crate::host_class_lanes::host_class_value_of(e, input(text, tm)?)
+        }
         HostTypmodRead::SessionBytes(input) => {
             let mut ctx = crate::HostContext::for_input(&e.name, iz, meter);
             let r = input(&mut ctx, text, tm);
@@ -3342,6 +3577,16 @@ pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
     }
     if e.unavailable.is_some() {
         return Err(e.unavailable_err());
+    }
+    if let Some(input) = &e.class_input {
+        // A host type of a float, decimal, interval or jsonb class (§7 step 6c item 6d): its
+        // input's value in its class's built-in form, carried with the type (a decimal checked
+        // against its class's limits, 22003).
+        let c = match input(text)? {
+            Value::Decimal(d) => Value::Decimal(d.check_cap()?),
+            c => c,
+        };
+        return Ok(crate::host_class_lanes::host_class_value_of(e, c));
     }
     if e.is_bool() {
         let input = e
@@ -3946,6 +4191,22 @@ impl HostTypeRegistry {
                     ),
                 ));
             }
+            if crate::engine_codec::engine_codec_named(codec)
+                .is_some_and(|c| c.stored_valid.is_some())
+                && t.stored_range.is_some()
+            {
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    format!(
+                        "host type {}: type codec {codec} brings its own stored range",
+                        t.name
+                    ),
+                ));
+            }
+        } else if !reserved && crate::host_class_lanes::carried_class(t.class) {
+            // A float, decimal, interval or jsonb class (builtin-registration.md §7 step 6c item
+            // 6d).
+            t.check_class_lanes()?;
         }
         t.check_input_forms()?;
         let mut width = 0u8;
@@ -3978,28 +4239,21 @@ impl HostTypeRegistry {
                     format!("host type {}: a bool class takes no type modifier", t.name),
                 ));
             }
-            let integer = crate::layout::class_info(t.class).integer;
-            match tm.apply {
-                HostTypmodApplyFn::Bytes(_) if integer => {
-                    return Err(EngineError::new(
-                        SqlState::InvalidParameterValue,
-                        format!(
-                            "host type {}: an integer class takes its typmod with with_int_typmod",
-                            t.name
-                        ),
-                    ));
-                }
-                HostTypmodApplyFn::Int(_) if !integer => {
-                    return Err(EngineError::new(
-                        SqlState::InvalidParameterValue,
-                        format!(
-                            "host type {}: a bytes class takes its typmod with with_typmod",
-                            t.name
-                        ),
-                    ));
-                }
-                _ => {}
+            let lane = crate::host_class_lanes::lane_of_class(t.class);
+            if crate::host_class_lanes::lane_of_apply(&tm.apply) != lane {
+                return Err(crate::host_class_lanes::wrong_lane_typmod(&t.name, lane));
             }
+        }
+        if t.stored_range.is_some() && !crate::layout::class_info(t.class).integer {
+            // A stored range is an integer class's (A-3, builtin-registration.md §7 step 6c item
+            // 6d).
+            return Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                format!(
+                    "host type {}: a stored range needs an integer class",
+                    t.name
+                ),
+            ));
         }
         if t.class_rule.is_some() {
             // A class rule maps a typmod to a class, over the class's own equality, order and key
@@ -4125,9 +4379,9 @@ impl HostTypeRegistry {
                 ),
             ));
         }
-        if e.is_int() || e.is_bool() {
-            // An integer- or bool-class type has the scalar `=` opclass instead (host-types.md §7,
-            // a follow-on).
+        if !matches!(e.class(), LayoutClass::Varbytes | LayoutClass::Bytes) {
+            // A type of any class but the bytes classes has the scalar `=` opclass of its class, if
+            // any, instead (host-types.md §7, a follow-on): its bound bytes are its class's key.
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
                 format!(
@@ -4606,10 +4860,13 @@ mod tests {
             assert_eq!(e.scalar, Some(s), "{name}");
             assert_eq!(e.dir_flags, preloaded_dir_flags(s.layout()), "{name}");
             // The entry's class is its own (class_of_code answers every class), and a host may
-            // not claim it (7f item 4).
+            // claim it (builtin-registration.md §7 step 6c item 6d).
             assert_eq!(e.class(), class, "{name}");
-            assert!(!crate::layout::class_info(class).host, "{name}");
-            assert_eq!(crate::layout::host_class_of_code(e.layout.code), None);
+            assert!(crate::layout::class_info(class).host, "{name}");
+            assert_eq!(
+                crate::layout::host_class_of_code(e.layout.code),
+                Some(class)
+            );
             assert!(!e.is_int() && !e.is_bool() && !e.is_uuid() && !e.is_bytea());
             assert!(
                 Arc::ptr_eq(&preloaded_of_scalar(s).unwrap().0, &e.0),
@@ -4813,11 +5070,14 @@ mod tests {
             assert_eq!(e.family_scalar(), Some(s), "{name}");
             assert_eq!(e.scalar, Some(s), "{name}");
             assert_eq!(e.dir_flags, preloaded_dir_flags(s.layout()), "{name}");
-            // The entry's class is its own, and a host may not claim it (7h item 5).
+            // The entry's class is its own, and a host may claim it (§7 step 6c item 6d).
             assert_eq!(e.class(), class, "{name}");
             assert!(s.is_class(class), "{name}");
-            assert!(!crate::layout::class_info(class).host, "{name}");
-            assert_eq!(crate::layout::host_class_of_code(e.layout.code), None);
+            assert!(crate::layout::class_info(class).host, "{name}");
+            assert_eq!(
+                crate::layout::host_class_of_code(e.layout.code),
+                Some(class)
+            );
             assert!(!e.is_int() && !e.is_bool() && !e.is_uuid() && !e.is_bytea());
             assert!(
                 e.input.is_none() && e.output.is_none(),
@@ -4943,15 +5203,18 @@ mod tests {
             );
         }
         // interval has no scalar member (builtin-registration.md §3.6 item 5): its entry alone, its
-        // value its codec's inline kind, its stored form its class's carrier; the class is closed
-        // to hosts.
+        // value its codec's inline kind, its stored form its class's carrier; the class is open to
+        // hosts (§7 step 6c item 6d).
         let ie = interval_entry();
         assert!(ie.preloaded() && ie.unavailable.is_none() && ie.scalar.is_none());
         assert!(ie.scalarless_builtin() && ie.is_interval());
         assert_eq!(ie.inline_scalarless(), Some(InlineKind::Interval));
         assert_eq!(ie.class(), LayoutClass::Interval);
-        assert!(!crate::layout::class_info(LayoutClass::Interval).host);
-        assert_eq!(crate::layout::host_class_of_code(ie.layout.code), None);
+        assert!(crate::layout::class_info(LayoutClass::Interval).host);
+        assert_eq!(
+            crate::layout::host_class_of_code(ie.layout.code),
+            Some(LayoutClass::Interval)
+        );
         assert_eq!((ie.category, ie.preferred), (b'T', true));
         assert!(Arc::ptr_eq(&preloaded_named("interval").unwrap().0, &ie.0));
         assert!(ScalarType::from_name("interval").is_none());
@@ -5118,11 +5381,11 @@ mod tests {
         let err = stored_host_value(jpe, vec![0xff]).unwrap_err();
         assert_eq!(err.code(), "XX001");
         assert_eq!(err.message, "non-UTF-8 jsonpath value");
-        // No host may claim jsonb's class; varbytes is open (7j item 5).
-        assert!(!crate::layout::class_info(LayoutClass::Jsonb).host);
+        // A host may claim jsonb's class (§7 step 6c item 6d), and varbytes.
+        assert!(crate::layout::class_info(LayoutClass::Jsonb).host);
         assert_eq!(
             crate::layout::host_class_of_code(jsonb_entry().layout.code),
-            None
+            Some(LayoutClass::Jsonb)
         );
         assert_eq!(
             crate::layout::host_class_of_code(json_entry().layout.code),
@@ -5340,11 +5603,11 @@ mod tests {
             "42883"
         );
         assert_eq!(
-            reg(HostType::new_codec("myfloat", "test/x", "float64_io")),
+            reg(HostType::new_codec("mytext", "test/x", "text_io")),
             "0A000"
         );
         assert_eq!(
-            reg(HostType::new_codec("mytime", "test/x", "time_io")),
+            reg(HostType::new_codec("myjson", "test/x", "json_io")),
             "0A000"
         );
         assert_eq!(

@@ -21,6 +21,8 @@ pub(crate) fn value_bytes(v: &Value) -> i64 {
         Value::Bytea(b) => MEMORY_VALUE + b.len() as i64,
         // A host value counts as its class (memory.md §3): a fixed-width class as a fixed scalar,
         // varbytes by body length.
+        // A float, decimal, interval or jsonb class's value counts as the built-in value of its class.
+        Value::Host(h) if let Some(c) = h.carried() => value_bytes(&c),
         Value::Host(h) => match h.ty.class() {
             crate::layout_gen::LayoutClass::Varbytes => MEMORY_VALUE + h.body().len() as i64,
             _ => MEMORY_VALUE,

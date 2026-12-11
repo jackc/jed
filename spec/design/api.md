@@ -1832,9 +1832,21 @@ built by `HostType.FloatValue` / `DecimalValue` / `IntervalValue` / `JSONBValue`
 (`HostFloatValue`, `HostDecimalValue`, `HostIntervalValue`, `HostJSONBValue`) and read by
 `Value.HostFloat` / `HostDecimal` / `HostInterval` / `HostJSONB`, a typmod by `.WithFloatTypmod` /
 `.WithDecimalTypmod` / `.WithIntervalTypmod` / `.WithJSONBTypmod`; an integer-class type may declare a
-stored range (`.WithStoredRange(valid)`, a decoded value it rejects XX001). Rust and TypeScript name
-these when they port 6d (Rust `HostType::new_float` / `new_decimal` / `new_interval` / `new_jsonb`,
-`Value::host_float` …; TS `class: "float64"` … with `hostFloatValue` …).
+stored range (`.WithStoredRange(valid)`, a decoded value it rejects XX001). TypeScript registers them
+with `registerType({ name, componentId, class: "float32" | "float64" | "decimal" | "interval" |
+"jsonb", input, output })` over `number`, `Decimal`, `Interval` and `JsonNode`, builds values with
+`hostFloatValue` / `hostDecimalValue` / `hostIntervalValue` / `hostJsonbValue(typeName, v)`, reads
+them with `hostFloat` / `hostDecimal` / `hostInterval` / `hostJsonb(v)` (`null` for another value),
+takes a typmod as the registration's `typmod: { in, out, apply }` (the apply over the lane form) and
+a stored range as `storedRange: (v: bigint) => boolean`. Rust has `HostType::new_float(name,
+component_id, HostFloatClass::Float64 | HostFloatClass::Float32, input, output)`, `new_decimal`,
+`new_interval` and `new_jsonb` (inputs and outputs over `f64`, `Decimal`, `Interval` and
+`JsonNode`, each exported from the crate root), values built by `HostTypeHandle::float_value` /
+`decimal_value` / `interval_value` / `jsonb_value` or by name (`Value::host_float`, `host_decimal`,
+`host_interval`, `host_jsonb`) and read by `Value::as_host_float` / `as_host_decimal` /
+`as_host_interval` / `as_host_jsonb` (`None` for another value), a typmod by `.with_float_typmod` /
+`.with_decimal_typmod` / `.with_interval_typmod` / `.with_jsonb_typmod` and a stored range by
+`.with_stored_range(|v: i64| -> bool)`.
 A type may take its input and output from a named engine type codec instead of callbacks
 ([host-types.md §2](host-types.md), [builtin-registration.md §3.6](builtin-registration.md) item 1):
 Go `NewHostCodecType(name, componentID, codec)`, the class being the codec's, and `EngineCodecs()`

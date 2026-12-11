@@ -334,7 +334,9 @@ fn statistics_interpolates(ty: &Type) -> bool {
     // type's included (host-types.md §8).
     match ty {
         Type::Scalar(s) => s.class_numeric(),
-        Type::Host(h) => h.layout.is_int(),
+        // A host type of a numeric class (an integer class, decimal) interpolates as the built-in
+        // of its class (host-types.md §8).
+        Type::Host(h) => crate::layout::class_info(h.layout.class()).numeric,
         _ => false,
     }
 }
@@ -353,6 +355,21 @@ fn statistics_bucket_offset(lo: &Value, v: &Value, hi: &Value) -> Option<i64> {
         }
     }
     let scale = STATISTICS_INTERPOLATION_SCALE;
+    // A decimal-class host value measures as a decimal (host-types.md §8).
+    let carrier = |x: &Value| match x {
+        Value::Host(h) => h.as_decimal().cloned(),
+        Value::Decimal(d) => Some(d.clone()),
+        _ => None,
+    };
+    if let (Value::Host(_), Value::Host(_), Value::Host(_)) = (lo, v, hi)
+        && let (Some(lo), Some(v), Some(hi)) = (carrier(lo), carrier(v), carrier(hi))
+    {
+        return statistics_bucket_offset(
+            &Value::Decimal(lo),
+            &Value::Decimal(v),
+            &Value::Decimal(hi),
+        );
+    }
     if let (Value::Decimal(lo), Value::Decimal(v), Value::Decimal(hi)) = (lo, v, hi) {
         let offset = v.add_uncapped(&lo.neg());
         let width = hi.add_uncapped(&lo.neg());

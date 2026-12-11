@@ -44,7 +44,7 @@
 > element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
 > (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
 > input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
-> opened to hosts (6d)); 6a, 6b and 6c are built in every core and 6d (format v83) in Go (2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -3370,6 +3370,69 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         until Rust and TypeScript port) adds these columns in `main`. Probes against `92fc0bba1`
         are byte-identical for the built-ins (29 376 corpus records, 879 of them EXPLAIN; datetime,
         range and json files differ only in the version byte and the meta CRCs).
+
+        *Built (TypeScript)* (2026-12-11, format v83). A value of these classes is a host value
+        whose `carried` field holds its class's built-in value (`{kind: "f32" | "f64", value}`, a
+        `Decimal`, an `Interval` or a `JsonNode`; a `float32` class's number rounded by
+        `Math.fround`, so a lane kernel reads it as `f32`'s), and `carrierOf` gives it to every byte
+        rule, as Go's `hostCarried`: the codec, the key, comparison, `DISTINCT` / grouping keys,
+        hashing, memory, spill (tag 28), statistics and the plan memo, and the async transports
+        (the wire datum's and the packed form's carried variant). The lane's comparison, key and
+        decimal-typmod rules reach host_type.ts through registered hooks (value.ts, executor.ts,
+        kernels.ts), so no import cycle forms. The host API is the registration's `class` field
+        (`"float32"`, `"float64"`, `"decimal"`, `"interval"`, `"jsonb"`) with `input` / `output` over
+        `number`, `Decimal`, `Interval` and `JsonNode` (`HostFloatTypeSpec` …), a `typmod: { in, out,
+        apply }` whose `apply` takes the lane value, `storedRange: (v: bigint) => boolean` on an
+        integer-class or codec registration, the builders `hostFloatValue` / `hostDecimalValue` /
+        `hostIntervalValue` / `hostJsonbValue(typeName, v)` and the readers `hostFloat` /
+        `hostDecimal` / `hostInterval` / `hostJsonb(v)` (`null` for another value), exported from
+        the Node, browser-worker and internal entries; the registration errors are Go's. The
+        `layouts` extension registers the six corpus types. Unit tests mirror Go's
+        (`host_class_lanes.test.ts`, `host_class_lanes_golden.test.ts`: the golden written
+        byte-identically and read back, `XX002` without the extension). Probes against
+        `1defa1e84` (its `FORMAT_VERSION` set to 83) are identical for the built-ins: 25 825
+        corpus records (751 EXPLAIN) in memory and on file, every file byte-identical but the two
+        holding random `uuidv4` / `uuidv7` values, and the datetime, range, json, interval and
+        array probe files identical in output and bytes, reopened included. Six simulation
+        `ddl-churn` traces with the knob on replayed identically in Go and TypeScript.
+
+        *Built (Rust)* (2026-12-11, format v83). The last core: the `host_cores` gates go from
+        layout_classes.toml and kernels.toml (and gen_layout.rb's support for them), and the
+        simulation's `host_class_lanes` knob is on in `ddl-churn` (40 seeds with it replay
+        identically in Go and Rust, 16 in all three cores). A value of these classes is a
+        `Value::Host` whose representation (`HostRepr`) holds its class's built-in value: `F32` /
+        `F64` and `Interval` inline, a `decimal` or `jsonb` boxed (`Boxed(Box<Value>)`), so
+        `Value` keeps its size and a carrier is borrowed (`HostValue::carried`, a `Cow`) without
+        cloning a tree; `HostRepr`'s equality and hash are the carrier's, so `DISTINCT`, grouping
+        and set operations need no change. The carrier reaches every byte rule as Go's
+        `hostCarried` does: the codec (`encode_host`, `read_host_inline`, the spilled-payload
+        path), the key (`key_in` through `encode_key_value`), comparison (`value_cmp`), the GIN
+        element term, memory, spill (tag 28), statistics (a `decimal` class interpolates within a
+        bucket) and the decimal comparison charge; the plan memo's `Debug` key renders it. On the
+        storage read path the one added test is `HostTypeEntry::carries_class` (two field loads
+        and a class match) before a carried read. The engine codecs bind the class I/O
+        (`EngineCodec::host_class_input` / `host_class_output`, a `float32_io` value rounded by
+        `as f32`), `decimal_io`'s typmod (`validate_decimal_typmod`, the `DECIMAL_TYPMOD` packing,
+        `coerce_decimal`; more than two modifiers `42601`), `interval_io`'s precision (and its
+        typmod input, `parse_interval_typmod`) and `time_io`'s precision with `adjust_time_typmod`.
+        The host API, exported from the crate root with `Interval` and `JsonNode`, is
+        `HostType::new_float(name, component_id, HostFloatClass::Float64 | Float32, input,
+        output)`, `new_decimal`, `new_interval`, `new_jsonb`, the builders
+        `HostTypeHandle::float_value` / `decimal_value` / `interval_value` / `jsonb_value` and
+        `Value::host_float` / … by name, the readers `Value::as_host_float` / `as_host_decimal` /
+        `as_host_interval` / `as_host_jsonb`, the typmods `with_float_typmod` /
+        `with_decimal_typmod` / `with_interval_typmod` / `with_jsonb_typmod` (the wrong-lane
+        message names the Rust method) and `with_stored_range`; the registration errors are Go's.
+        Unit tests mirror Go's (`tests/host_class_lanes.rs`; `host_class_lanes_golden_write` /
+        `_read` in `tests/fileformat_golden.rs`: the golden written byte-identically, read back
+        through its keys and indexes, checked clean, `XX002` without the extension). Probes
+        against `1defa1e84` (its `FORMAT_VERSION` set to 83) are identical for the built-ins: a
+        fresh extract of every extension-free, non-resource corpus file (35 863 statements, 10 789
+        of them EXPLAIN) in memory and on file differs only in random `uuidv4` / `uuidv7` values,
+        its file byte-identical; the datetime, range, interval, time-zone, json and
+        float/decimal/interval probe files are identical in output and bytes, reopened included.
+        Five alternating runs (JSON, datetime, range, float/decimal/interval, planning and
+        `CreateMemory` lanes) are all within ±2.1% of the base, none a loss above noise.
 7. **Persistence** (§3.7 items 1–2, §3.4 item 7, §3.6 item 4): the format changes, each with its
    format bump.
 

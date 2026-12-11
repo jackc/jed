@@ -117,6 +117,8 @@ impl<'a> ProverConst<'a> {
             // (indexes.md §9.1 has no bytea family; layout-classes.md §13.7 item 4).
             Value::Bytea(_) => return None,
             // An integer- or bool-class host constant: its lane integer under its type's name.
+            // A float, decimal, interval or jsonb class's value is no prover constant (a follow-on).
+            Value::Host(h) if h.carried().is_some() => return None,
             Value::Host(h) => match h.inline_num() {
                 Some(n) => ProverConst::HostInt(Cow::Borrowed(h.type_name()), n),
                 // A custom-key value's bytes are not its order, and a non-comparable value has

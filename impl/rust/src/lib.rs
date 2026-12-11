@@ -57,6 +57,7 @@ mod gin_jsonpath;
 mod gin_runs;
 mod gist;
 mod host_aggregate;
+mod host_class_lanes;
 mod host_type;
 pub mod hostext;
 mod idle_flush;
@@ -163,6 +164,12 @@ pub use host_aggregate::{
     HostAggregate, HostAggregateFinal, HostAggregateLaneStep, HostAggregateStep,
     HostOrderedSetFinal,
 };
+// The lane forms of host types of the float, decimal, interval and jsonb classes
+// (builtin-registration.md §7 step 6c item 6d): a float class's width, and the interval and jsonb
+// values a host builds and reads.
+pub use host_class_lanes::HostFloatClass;
+pub use interval::Interval;
+pub use json::JsonNode;
 // Host types, casts, operators and GiST opclasses (spec/design/host-types.md).
 pub use host_type::{
     CastContext, DEFAULT_COERCION_COST, DeclaredType, HostBoolInput, HostBoolOutput, HostCast,
@@ -1106,6 +1113,9 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // Host typmod-aware and session-reading inputs (builtin-registration.md §7 step 6c item 6c).
     "host.typmod_input",
     "host.session_input",
+    // Host types of the float, decimal, interval and jsonb classes, and time_io's stored range
+    // (builtin-registration.md §7 step 6c item 6d).
+    "host.class_lanes",
     // Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
     "host.lane_kernels",
     // Host aggregates (extensibility.md §4.2.3).
