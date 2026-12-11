@@ -4985,6 +4985,276 @@ cost = "operator_eval"
 builtin = [{ name = "make_timestamp", families = ["integer", "integer", "integer", "integer", "integer", "float"] }]
 cores = ["go"]
 
+# regexp_replace: regexp_replace(text, text, text): the first match replaced (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_replace"
+args = [{ types = ["text"] }, { types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_replace", families = ["text", "text", "text"] }]
+cores = ["go"]
+
+# regexp_replace_flags: regexp_replace(text, text, text, text): the matches replaced under the flags (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_replace_flags"
+args = [{ types = ["text"] }, { types = ["text"] }, { types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_replace", families = ["text", "text", "text", "text"] }]
+cores = ["go"]
+
+# regexp_like: regexp_like(text, text): whether the pattern matches (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_like"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_like", families = ["text", "text"] }]
+cores = ["go"]
+
+# regexp_like_flags: regexp_like(text, text, text): whether the pattern matches under the flags (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_like_flags"
+args = [{ types = ["text"] }, { types = ["text"] }, { types = ["text"] }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_like", families = ["text", "text", "text"] }]
+cores = ["go"]
+
+# regexp_count: regexp_count(text, text): the number of matches (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_count"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_count", families = ["text", "text"] }]
+cores = ["go"]
+
+# regexp_count_start: regexp_count(text, text, integer): the number of matches from start (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_count_start"
+args = [{ types = ["text"] }, { types = ["text"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_count", families = ["text", "text", "integer"] }]
+cores = ["go"]
+
+# regexp_count_flags: regexp_count(text, text, integer, text): the number of matches from start under the flags (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_count_flags"
+args = [{ types = ["text"] }, { types = ["text"] }, { classes = ["int16", "int32", "int64"] }, { types = ["text"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_count", families = ["text", "text", "integer", "text"] }]
+cores = ["go"]
+
+# regexp_substr: regexp_substr(text, text): the first match (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_substr"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_substr", families = ["text", "text"] }]
+cores = ["go"]
+
+# regexp_substr_start: regexp_substr(text, text, integer): the first match from start (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_substr_start"
+args = [{ types = ["text"] }, { types = ["text"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_substr", families = ["text", "text", "integer"] }]
+cores = ["go"]
+
+# regexp_substr_n: regexp_substr(text, text, integer, integer): the Nth match from start (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_substr_n"
+args = [{ types = ["text"] }, { types = ["text"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_substr", families = ["text", "text", "integer", "integer"] }]
+cores = ["go"]
+
+# regexp_substr_flags: regexp_substr(text, text, integer, integer, text): the Nth match from start under the flags (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_substr_flags"
+args = [{ types = ["text"] }, { types = ["text"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }, { types = ["text"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_substr", families = ["text", "text", "integer", "integer", "text"] }]
+cores = ["go"]
+
+# regexp_substr_subexpr: regexp_substr(text, text, integer, integer, text, integer): the Nth match's subexpression (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_substr_subexpr"
+args = [{ types = ["text"] }, { types = ["text"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }, { types = ["text"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_substr", families = ["text", "text", "integer", "integer", "text", "integer"] }]
+cores = ["go"]
+
+# regexp_instr: regexp_instr(text, text): the first match's position (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_instr"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_instr", families = ["text", "text"] }]
+cores = ["go"]
+
+# regexp_instr_start: regexp_instr(text, text, integer): the first match's position from start (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_instr_start"
+args = [{ types = ["text"] }, { types = ["text"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_instr", families = ["text", "text", "integer"] }]
+cores = ["go"]
+
+# regexp_instr_n: regexp_instr(text, text, integer, integer): the Nth match's position from start (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_instr_n"
+args = [{ types = ["text"] }, { types = ["text"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_instr", families = ["text", "text", "integer", "integer"] }]
+cores = ["go"]
+
+# regexp_instr_endoption: regexp_instr(text, text, integer, integer, integer): the Nth match's start or end position (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_instr_endoption"
+args = [{ types = ["text"] }, { types = ["text"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_instr", families = ["text", "text", "integer", "integer", "integer"] }]
+cores = ["go"]
+
+# regexp_instr_flags: regexp_instr(text, text, integer, integer, integer, text): the position under the flags (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_instr_flags"
+args = [{ types = ["text"] }, { types = ["text"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }, { types = ["text"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_instr", families = ["text", "text", "integer", "integer", "integer", "text"] }]
+cores = ["go"]
+
+# regexp_instr_subexpr: regexp_instr(text, text, integer, integer, integer, text, integer): the subexpression's position (regex.md §8). A constant pattern compiles once at resolve.
+[[kernel]]
+name = "regexp_instr_subexpr"
+args = [{ types = ["text"] }, { types = ["text"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }, { types = ["text"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_instr", families = ["text", "text", "integer", "integer", "integer", "text", "integer"] }]
+cores = ["go"]
+
 # bytea_concat: bytea || bytea: the bytes appended; a growth kernel (cost.md §8.1).
 [[kernel]]
 name = "bytea_concat"
@@ -6833,6 +7103,14 @@ name = "resolve_regexp"
 call = "scalar"
 functions = ["regexp_count", "regexp_instr", "regexp_like", "regexp_match", "regexp_replace", "regexp_split_to_array", "regexp_substr"]
 retires = "catalog rows resolved as signatures (a prepare hook compiling a constant pattern, step 3c)"
+cores = ["rust", "ts"]
+
+[[resolver_hook]]
+name = "resolve_regexp_array"
+call = "scalar"
+functions = ["regexp_match", "regexp_split_to_array"]
+retires = "a reserved registration with a fixed container result (text[]); resolve_regexp's other names are signatures in Go (builtin-registration.md §7 step 6c item 4)"
+cores = ["go"]
 
 [[resolver_hook]]
 name = "resolve_div"

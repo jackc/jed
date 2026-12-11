@@ -311,7 +311,33 @@ var engineKernelBinders = func() map[string]kernelBinder {
 			return node, err
 		}
 	}
+	// regexFn binds a regexp_* function kernel to its reRegexFunc node, the flags at argument
+	// flagsIdx (-1 for none): a constant pattern compiles once (regex.md §5).
+	regexFn := func(fn regexFunc, flagsIdx int) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			node, _, err := regexFuncNode(c.s, fn, flagsIdx, c.args, c.params)
+			return node, err
+		}
+	}
 	m := map[string]kernelBinder{
+		"regexp_replace":         regexFn(rxReplace, -1),
+		"regexp_replace_flags":   regexFn(rxReplace, 3),
+		"regexp_like":            regexFn(rxLike, -1),
+		"regexp_like_flags":      regexFn(rxLike, 2),
+		"regexp_count":           regexFn(rxCount, -1),
+		"regexp_count_start":     regexFn(rxCount, -1),
+		"regexp_count_flags":     regexFn(rxCount, 3),
+		"regexp_substr":          regexFn(rxSubstr, -1),
+		"regexp_substr_start":    regexFn(rxSubstr, -1),
+		"regexp_substr_n":        regexFn(rxSubstr, -1),
+		"regexp_substr_flags":    regexFn(rxSubstr, 4),
+		"regexp_substr_subexpr":  regexFn(rxSubstr, 4),
+		"regexp_instr":           regexFn(rxInstr, -1),
+		"regexp_instr_start":     regexFn(rxInstr, -1),
+		"regexp_instr_n":         regexFn(rxInstr, -1),
+		"regexp_instr_endoption": regexFn(rxInstr, -1),
+		"regexp_instr_flags":     regexFn(rxInstr, 5),
+		"regexp_instr_subexpr":   regexFn(rxInstr, 5),
 		"text_lower":             casing(false),
 		"text_upper":             casing(true),
 		"text_length":            sfKernel(sfLength, scalarInt32),

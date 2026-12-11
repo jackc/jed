@@ -69,7 +69,7 @@ var resolverHookIDs = map[string]resolverHookID{
 	"resolve_string_to_array":   hookIDArrayText,
 	"resolve_array_positions":   hookIDArray,
 	"resolve_range_constructor": hookIDRangeConstructor,
-	"resolve_regexp":            hookIDRegexp,
+	"resolve_regexp_array":      hookIDRegexp,
 	"resolve_gcd_lcm":           hookIDGcdLcm,
 	"resolve_width_bucket":      hookIDWidthBucket,
 	"resolve_mod":               hookIDMod,

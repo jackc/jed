@@ -2134,8 +2134,16 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           after a named one). 7,029 calls (7,929 with host types) differ only where an integer
           value in the float `sec` slot takes its implicit cast to `f64`, as PostgreSQL's
           `make_time(int, int, float8)` does, where the hook gave `42883` (8 calls).
+        - **`resolve_regexp` retired (Go)** but for `regexp_match` and `regexp_split_to_array`
+          (their `text[]` result; a Go-only hook row `resolve_regexp_array` keeps them).
+          `regexp_replace`, `regexp_like`, `regexp_count`, `regexp_substr` and `regexp_instr`
+          register one kernel per catalog row (`host = false`), whose binder builds the hook's node:
+          a constant pattern compiles once at resolve, a bad one left to the first row (the step 3c
+          rule unchanged). 13,524 calls (15,144 with host types) differ only where a non-text
+          argument in a text slot is PostgreSQL's `42883` (oracle: `regexp_replace(smallint,
+          unknown, unknown)` does not exist) where the hook gave `42804` (9,009).
         - **Not yet reached (Go):** `resolve_jsonb_set`, `resolve_json_object`, `resolve_jsonpath`,
-          `resolve_variadic_any`, `resolve_regexp` and the `FROM` hooks. Rust and TypeScript keep
+          `resolve_variadic_any` and the `FROM` hooks. Rust and TypeScript keep
           every hook.
      5. **Non-role `scalarType` members retire** (§3.6 item 5), one type at a time once no row
         names it as a token: `uuid` and `bytea` first (their `bytes(n)` and `varbytes` carrier jobs
