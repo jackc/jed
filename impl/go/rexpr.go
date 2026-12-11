@@ -146,9 +146,6 @@ func resolvedOfColumn(ty scalarType) resolvedType {
 		return resolvedType{kind: rtBpchar}
 	case ty.IsDecimal():
 		return resolvedType{kind: rtDecimal}
-	case ty.IsBytea():
-		// The scalar the bytea family names is the preloaded bytea type (layout-classes.md §13.7).
-		return byteaRT
 	case ty.IsTimestamp():
 		return resolvedType{kind: rtTimestamp}
 	case ty.IsTimestamptz():
@@ -196,9 +193,6 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 	case rtText, rtBpchar:
 		// text and bpchar assign to each other (the implicit casts, bpchar.md §6).
 		return colTy.IsTextLike()
-	case rtHost:
-		// bytea (the preloaded type) assigns to a bytea column.
-		return t.isBytea() && colTy.IsBytea()
 	case rtJson:
 		return colTy.IsJson()
 	case rtJsonb:
@@ -233,7 +227,7 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 // is analyzed (22P02/22007/22008 on malformed input, before the source runs). PostgreSQL leaves such a literal `unknown` until it meets
 // the target column (spec/design/grammar.md §24); a numeric or boolean target still rejects it (42804).
 func stringLiteralAdaptsTo(colTy scalarType) bool {
-	return colTy.IsBytea() || colTy.IsTimestamp() || colTy.IsTimestamptz() ||
+	return colTy.IsTimestamp() || colTy.IsTimestamptz() ||
 		colTy.IsInterval() || colTy.IsDate() || colTy.IsTime()
 }
 

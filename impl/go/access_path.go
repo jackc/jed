@@ -4525,7 +4525,7 @@ func encodeValueKey(pkType scalarType, v Value, coll *compiledCollation) (key []
 	case pkType.IsBpchar():
 		// A bpchar key holds the stripped value (encoding.md §2.18).
 		return encodeTextBound(v.stringView(), coll)
-	case pkType.IsBytea():
+	case pkType.isVarbytesCarrier():
 		return encodeTerminated([]byte(v.str())), false, true
 	case pkType.IsDecimal():
 		if v.kind != ValDecimal {

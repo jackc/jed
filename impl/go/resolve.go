@@ -1491,9 +1491,6 @@ func resolvedTypeOf(ty scalarType) resolvedType {
 		return resolvedType{kind: rtBool}
 	case ty.IsDecimal():
 		return resolvedType{kind: rtDecimal}
-	case ty.IsBytea():
-		// The scalar the bytea family names is the preloaded bytea type (layout-classes.md §13.7).
-		return byteaRT
 
 	case ty.IsTimestamp():
 		return resolvedType{kind: rtTimestamp}
@@ -2835,14 +2832,28 @@ func resolvedOfParamType(ct colType) resolvedType {
 // type is adopted by a bare string literal or $N (adoptUnknownTo), as a host type's sibling is, and
 // anything else resolves with no hint.
 func resolveUnder(s *scope, e exprNode, t resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	return reResolveUnder(s, e, t, firstPass{}, ag, params)
+}
+
+// reResolveUnder is resolveUnder given e's resolveFirst result, as reResolve (first.node nil: none):
+// a scalar type is reResolve's hint; for a type with no scalar member (uuid, bytea) only a bare
+// string literal or $N is resolved again, adopting the type, and anything else keeps its first
+// resolution.
+func reResolveUnder(s *scope, e exprNode, t resolvedType, first firstPass, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	if st, ok := scalarOfResolved(t); ok {
-		return resolve(s, e, &st, ag, params)
+		if first.node == nil {
+			return resolve(s, e, &st, ag, params)
+		}
+		return reResolve(s, e, &st, first, ag, params)
 	}
 	literal := e.Kind == exprLiteral && e.Literal != nil && e.Literal.Kind == literalText
 	if literal || e.Kind == exprParam {
 		var r *rExpr
 		rt, err := adoptUnknownTo(s, e, literal, t, &r, ag, params)
 		return r, rt, err
+	}
+	if first.node != nil {
+		return first.node, first.ty, nil
 	}
 	return resolve(s, e, nil, ag, params)
 }
@@ -3281,15 +3292,6 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			// escape input, 22P02), a UUID context (PG-flexible input, 22P02 — types.md §6/§13/§14), or a
 			// TIMESTAMP/TIMESTAMPTZ context (parse the datetime, 22007/22008 — spec/design/timestamp.md).
 			switch {
-			case ctx != nil && bodyPreloadedOfScalar(*ctx) != nil:
-				// A preloaded type's context (the bytea and uuid families): its input (host-types.md
-				// §2.2) — byteain's hex or escape form, uuid_in's PG-flexible form.
-				pt := bodyPreloadedOfScalar(*ctx)
-				v, err := parseHost(pt, e.Literal.Str)
-				if err != nil {
-					return nil, resolvedType{}, err
-				}
-				return &rExpr{kind: reConstHost, cHost: v}, resolvedType{kind: rtHost, host: pt}, nil
 			case ctx != nil && ctx.IsTimestamp():
 				m, err := parseTimestamp(e.Literal.Str)
 				if err != nil {
@@ -3693,15 +3695,25 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 					params.nonimmutable = true
 					return arrayCast(rinner), resultRT, nil
 				}
+				// A bytea element has no scalar member (builtin-registration.md §3.6 item 5): its
+				// signature is its entry's, and of the scalar element casts it takes those every type
+				// takes, to text and bpchar.
 				srcS, srcScalar := resolvedToScalar(*ity.elem)
+				srcSig, srcOK := sigOfResolved(*ity.elem)
+				srcOK = srcOK && (srcScalar || ity.elem.isBytea())
 				tgtScalar := !elemCol.Composite && elemCol.Elem == nil && elemCol.RangeElem == nil
-				if srcScalar && tgtScalar {
+				if srcOK && tgtScalar {
 					// The element pair's entry in the cast registry (layout-classes.md §13.9): a
 					// preloaded one casts each element by the scalar element cast (the pairs
 					// scalarPairCastable admits), a registered one by its function.
 					reg := hostRegistryOf(s)
-					if ce, ok := reg.lookupCast(scalarSig(srcS), scalarSig(elemCol.Scalar)); ok {
-						if ce.preloaded() && scalarPairCastable(srcS, elemCol.Scalar) {
+					tgtSig := scalarSig(elemCol.Scalar)
+					if elemCol.Host != nil {
+						tgtSig = hostSig(elemCol.Host)
+					}
+					castable := elemCol.Host == nil && (elemCol.Scalar.IsTextLike() || srcScalar && scalarPairCastable(srcS, elemCol.Scalar))
+					if ce, ok := reg.lookupCast(srcSig, tgtSig); ok {
+						if ce.preloaded() && castable {
 							// timestamptz elements render in the session zone (STABLE).
 							params.nonimmutable = params.nonimmutable || (srcS == scalarTimestamptz && elemCol.Scalar.IsText())
 							return arrayCast(rinner), resultRT, nil
@@ -3715,7 +3727,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 					}
 				}
 				// A composite element on either side is the deferred composite cast surface (0A000).
-				if !srcScalar || elemCol.Composite {
+				if !srcOK || elemCol.Composite {
 					return nil, resolvedType{}, newError(FeatureNotSupported,
 						"casting between composite-element arrays is not supported yet")
 				}
@@ -3977,37 +3989,6 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// A boolean target (`CAST(x AS boolean)`, `x::boolean`) is the boolean cast slice
 		// (spec/types/casts.toml, types.md §9). It needs the inner type to decide (only an i32 /
 		// NULL / bool source is castable), so it is handled AFTER the inner is resolved, below.
-		// A bytea TARGET: runtime text → bytea decodes the per-row string with the literal's own bytea
-		// input (types.md §5/§13 — immutable, like PG's byteain), and the uuid cast slice admits uuid →
-		// bytea (the 16 raw bytes — a jed cast PG lacks; casts.toml, types.md §14). A string LITERAL
-		// was coerced above; a NULL adapts; a bytea operand is the identity. Any other source is a
-		// forbidden pair (42804).
-		if target.IsBytea() {
-			if e.Cast.Inner.Kind == exprParam {
-				t := scalarBytea
-				pinner, _, err := resolve(s, e.Cast.Inner, &t, ag, params)
-				if err != nil {
-					return nil, resolvedType{}, err
-				}
-				return pinner, byteaRT, nil
-			}
-			rinner, ity, err := resolve(s, e.Cast.Inner, nil, ag, params)
-			if err != nil {
-				return nil, resolvedType{}, err
-			}
-			switch {
-			case ity.kind == rtNull, ity.isBytea():
-				return rinner, byteaRT, nil
-			case ity.kind == rtText, ity.kind == rtBpchar, ity.kind == rtHost && ity.host == uuidHostType:
-				// The I/O cast text → bytea, and uuid → bytea, are the intrinsic casts bound to the
-				// preloaded types (layout-classes.md §13.7, host-types.md §2.2).
-				return &rExpr{kind: reCast, operand: rinner, result: target}, byteaRT, nil
-			case ity.kind == rtEnum:
-				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
-			default:
-				return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to bytea")
-			}
-		}
 		// A jsonpath TARGET (casts.toml, jsonpath.md §1): a runtime text expression compiles per row
 		// through the literal's own parser (42601 malformed; jsonpath_compile charged per byte, §7) and
 		// yields the canonical path text, as PostgreSQL's jsonpath_in. A string LITERAL was coerced

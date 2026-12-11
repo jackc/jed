@@ -258,8 +258,6 @@ func familyParamScalar(family string) (scalarType, bool) {
 		return scalarText, true
 	case "boolean":
 		return scalarBool, true
-	case "bytea":
-		return scalarBytea, true
 	case "date":
 		return scalarDate, true
 	case "time":
@@ -1980,12 +1978,11 @@ func resolveJSONbConcat(s *scope, lhs, rhs exprNode, fl, fr firstPass, ag *aggCt
 // with a bytea hint, so a bare string literal decodes as bytea input and an untyped NULL stays NULL
 // (the strict kernel then yields NULL). Any other operand type is 42883.
 func resolveByteaConcat(s *scope, lhs, rhs exprNode, fl, fr firstPass, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	byteaHint := scalarBytea
-	a, at, err := reResolve(s, lhs, &byteaHint, fl, ag, params)
+	a, at, err := reResolveUnder(s, lhs, byteaRT, fl, ag, params)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	b, bt, err := reResolve(s, rhs, &byteaHint, fr, ag, params)
+	b, bt, err := reResolveUnder(s, rhs, byteaRT, fr, ag, params)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}

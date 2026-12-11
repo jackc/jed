@@ -311,7 +311,7 @@ func (t *reservedTier) functionEntries(name string) []int {
 type rowKernel struct {
 	kernel *engineKernelRow
 	bind   kernelBinder
-	types  []scalarType
+	types  []hostSigType
 	whole  bool
 }
 
@@ -347,15 +347,15 @@ func (t *reservedTier) attachRowKernels() {
 					}
 					continue
 				}
-				types := make([]scalarType, len(b.types))
+				types := make([]hostSigType, len(b.types))
 				match := true
 				for j, name := range b.types {
-					st, ok := scalarTypeFromName(name)
+					sig, ok := builtinSigNamed(name)
 					if !ok {
 						panic("BUG: kernels.toml " + k.name + " names unknown type " + name)
 					}
-					types[j] = st
-					match = match && familyMatches(o.ArgFamilies[j], resolvedTypeOf(st))
+					types[j] = sig
+					match = match && familyMatches(o.ArgFamilies[j], sig.resolved())
 				}
 				// A row narrowed to exact argument types (catalog.toml arg_types) runs at those alone.
 				if match && (o.ArgTypes == nil || slices.Equal(o.ArgTypes, b.types)) {
@@ -376,11 +376,11 @@ func (t *reservedTier) attachWindowKernel(k *engineKernelRow) {
 	}
 	wk := windowKernel{kernel: k, arity: len(k.args), plan: plan, poly: k.result.polymorphic != ""}
 	if !wk.poly {
-		st, ok := scalarTypeFromName(k.result.builtins[0])
+		sig, ok := builtinSigNamed(k.result.builtins[0])
 		if !ok {
 			panic("BUG: window kernel " + k.name + " returns unknown type " + k.result.builtins[0])
 		}
-		wk.result = resolvedTypeOf(st)
+		wk.result = sig.resolved()
 	}
 	for _, b := range k.builtin {
 		for _, w := range t.windows {
@@ -411,15 +411,15 @@ func (t *reservedTier) attachAggregateKernel(k *engineKernelRow) {
 			t.handAggregates[b.name] = append(t.handAggregates[b.name], hk)
 			continue
 		}
-		var types []scalarType
+		var types []hostSigType
 		if !b.families {
-			types = make([]scalarType, len(b.types))
+			types = make([]hostSigType, len(b.types))
 			for j, name := range b.types {
-				st, ok := scalarTypeFromName(name)
+				sig, ok := builtinSigNamed(name)
 				if !ok {
 					panic("BUG: kernels.toml " + k.name + " names unknown type " + name)
 				}
-				types[j] = st
+				types[j] = sig
 			}
 		}
 		for _, a := range t.aggregates {
@@ -428,7 +428,7 @@ func (t *reservedTier) attachAggregateKernel(k *engineKernelRow) {
 			}
 			if b.families && slices.Equal(a.ArgFamilies, b.types) {
 				a.kernels = append(a.kernels, ak)
-			} else if !b.families && familyMatches(a.ArgFamilies[0], resolvedTypeOf(types[0])) {
+			} else if !b.families && familyMatches(a.ArgFamilies[0], types[0].resolved()) {
 				exact := ak
 				exact.types = types
 				a.kernels = append(a.kernels, exact)
@@ -441,11 +441,11 @@ func (t *reservedTier) attachAggregateKernel(k *engineKernelRow) {
 // of one ("f64[]").
 func kernelSlotTypeNamed(kernel, name string) resolvedType {
 	elemName, array := strings.CutSuffix(name, "[]")
-	st, ok := scalarTypeFromName(elemName)
+	sig, ok := builtinSigNamed(elemName)
 	if !ok {
 		panic("BUG: kernels.toml " + kernel + " names unknown type " + name)
 	}
-	t := resolvedTypeOf(st)
+	t := sig.resolved()
 	if array {
 		elem := t
 		t = resolvedType{kind: rtArray, elem: &elem}
@@ -460,17 +460,9 @@ func (a *aggregateDesc) kernelAt(t resolvedType) *aggregateKernel {
 	if len(a.kernels) == 1 && a.kernels[0].types == nil {
 		return &a.kernels[0]
 	}
-	var st scalarType
-	switch t.kind {
-	case rtInt:
-		st = t.intTy
-	case rtFloat32:
-		st = scalarFloat32
-	case rtFloat64:
-		st = scalarFloat64
-	}
+	sig, _ := sigOfResolved(t)
 	for i := range a.kernels {
-		if k := &a.kernels[i]; k.types != nil && k.types[0] == st {
+		if k := &a.kernels[i]; k.types != nil && k.types[0].equal(sig) {
 			return k
 		}
 	}
@@ -535,8 +527,8 @@ func (o *operatorDesc) kernelAt(tys []resolvedType) *rowKernel {
 		}
 		match := len(rk.types) == len(tys)
 		for j := 0; match && j < len(tys); j++ {
-			st, ok := resolvedToScalar(tys[j])
-			match = ok && st == rk.types[j]
+			sig, ok := sigOfResolved(tys[j])
+			match = ok && sig.equal(rk.types[j])
 		}
 		if match {
 			return rk

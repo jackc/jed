@@ -419,7 +419,7 @@ func expVariable(r *paxRegion, n int, ty colType) expSizes {
 		}
 		return r.body[lo:paxDirEnd(r.ends, j, expDW)]
 	}
-	lenPrefixed := !ty.Composite && ty.Elem == nil && ty.RangeElem == nil && (ty.Scalar == scalarText || ty.Scalar == scalarBytea)
+	lenPrefixed := !ty.Composite && ty.Elem == nil && ty.RangeElem == nil && (ty.Scalar == scalarText || ty.Scalar == carrierVarbytes)
 	isDecimal := !ty.Composite && ty.Elem == nil && ty.RangeElem == nil && ty.Scalar == scalarDecimal
 	spans := make([][]byte, n)
 	nulls, allPlain, content := 0, true, 0

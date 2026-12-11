@@ -425,7 +425,8 @@ type hostTypeEntry struct {
 	// casts name ("" for a host-registered type, which the catalog never names).
 	isPreloaded bool
 	family      string
-	// scalar is a preloaded type's family scalar (scalarBytea for bytea); scalarNone otherwise, uuid's included (builtin-registration.md §3.6 item 5).
+	// scalar is an inline preloaded type's own scalar; scalarNone for a host-registered type and for
+	// the body-held preloaded types, uuid and bytea (builtin-registration.md §3.6 item 5).
 	scalar scalarType
 	// inline marks a preloaded type whose values keep their built-in inline form (every preloaded
 	// type but uuid and bytea, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4, 7f item 3,
@@ -644,7 +645,7 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 	if ok {
 		e.scalar = st
 	}
-	e.inline = ok && row.id != "bytea"
+	e.inline = ok
 	e.dirFlags = preloadedFlags(*row)
 	return e
 }
@@ -671,15 +672,13 @@ func decimalWidthOfTypmod(tm typmod) uint8 {
 	return 0
 }
 
-// preloadedOfScalar is the preloaded type the catalog family of scalar st names (byteaHostType for
-// scalarBytea, and every other built-in scalar's inline entry for its own), or nil. uuid has no
-// scalar (builtin-registration.md §3.6 item 5).
+// preloadedOfScalar is the preloaded type the catalog family of scalar st names (every built-in
+// scalar's inline entry for its own), or nil. uuid and bytea have no scalar (builtin-registration.md
+// §3.6 item 5).
 func preloadedOfScalar(st scalarType) *hostTypeEntry {
 	switch st {
 	case scalarBool:
 		return boolHostType
-	case scalarBytea:
-		return byteaHostType
 	case scalarInt16:
 		return i16HostType
 	case scalarInt32:
@@ -712,18 +711,6 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 		return jsonbHostType
 	case scalarJsonPath:
 		return jsonpathHostType
-	}
-	return nil
-}
-
-// bodyPreloadedOfScalar is preloadedOfScalar for a preloaded type whose values are host values
-// (uuid, bytea), or nil: the scalar its family names runs on the host path. An inline preloaded
-// type (every other built-in scalar) keeps its scalar on every value path; text, bpchar, json and
-// jsonpath share bytea's class but are never bodies (7g item 5, 7j item 6).
-func bodyPreloadedOfScalar(st scalarType) *hostTypeEntry {
-	switch st {
-	case scalarBytea:
-		return byteaHostType
 	}
 	return nil
 }
@@ -967,14 +954,12 @@ type hostSigType struct {
 	host   *hostTypeEntry
 }
 
-// scalarSig is a built-in scalar's signature type; the scalar a body-held preloaded type's family
-// names (scalarBytea) is that type. An inline preloaded type's signature (every other
+// scalarSig is a built-in scalar's signature type: an inline preloaded type's signature (every
 // built-in scalar's: an integer's, a temporal type's, boolean's, a float's, a string type's,
-// decimal's, interval's, a json type's) is its scalar, which names its preloaded entry (preloadedOfScalar): its values reach a host function inline.
+// decimal's, interval's, a json type's) is its scalar, which names its preloaded entry
+// (preloadedOfScalar): its values reach a host function inline. A body-held preloaded type (uuid,
+// bytea) has no scalar (builtin-registration.md §3.6 item 5); its signature is hostSig's.
 func scalarSig(s scalarType) hostSigType {
-	if e := bodyPreloadedOfScalar(s); e != nil {
-		return hostSig(e)
-	}
 	return hostSigType{scalar: s}
 }
 
@@ -1803,7 +1788,7 @@ func hostClassCarrier(c layoutClass) scalarType {
 	case layoutBytes:
 		return carrierBytes
 	}
-	return scalarBytea
+	return carrierVarbytes
 }
 
 // sameLayout reports whether two entries record the same class, width and GiST flag (§9).

@@ -24,9 +24,6 @@ const (
 	// width and non-integer; the per-column typmod (precision/scale) lives on the Column, not
 	// here. (Named DecimalType, not Decimal, because Decimal is the value struct.)
 	scalarDecimal
-	// Bytea is a variable-width binary string (raw bytes), compared by unsigned byte
-	// order — spec/design/types.md §13.
-	scalarBytea
 	// Timestamp is the zoneless wall clock, i64 microseconds since the Unix epoch
 	// (spec/design/timestamp.md).
 	scalarTimestamp
@@ -79,6 +76,12 @@ const (
 	// is of it, and no name resolves to it: its layout row is the class's own (layout.go), answering
 	// bytes(16)'s widths, and a use of another width takes n from colType.hostWidth.
 	carrierBytes
+	// carrierVarbytes is no type: it is the storage carrier of the varbytes layout class
+	// (host-types.md §8: variable-width raw bytes, compared by unsigned byte order), the Scalar of a
+	// colType whose use stores in that class — the preloaded bytea's (byteaHostType) or a host
+	// type's (builtin-registration.md §3.6 item 5). As carrierBytes, it names no type and no name
+	// resolves to it; its layout row is the class's own (layout.go).
+	carrierVarbytes
 )
 
 // carrierBytesWidth is the width carrierBytes's layout row answers (bytes(16)): a bytes(n) use of
@@ -118,8 +121,7 @@ func (t scalarType) BtreeOpclass() string {
 		return "bool_ops"
 	case scalarDecimal:
 		return "numeric_ops"
-	case scalarBytea:
-		return "bytea_ops"
+
 	case scalarTimestamp:
 		return "timestamp_ops"
 	case scalarTimestamptz:
@@ -182,8 +184,9 @@ func (t scalarType) CanonicalName() string {
 		return "boolean"
 	case scalarDecimal:
 		return "decimal"
-	case scalarBytea:
-		return "bytea"
+	case carrierVarbytes:
+		// The varbytes class carrier is no type; its name is its class's.
+		return "varbytes"
 	case scalarTimestamp:
 		return "timestamp"
 	case scalarTimestamptz:
@@ -237,8 +240,7 @@ func scalarTypeFromName(name string) (scalarType, bool) {
 		return scalarBool, true
 	case "decimal", "numeric", "dec":
 		return scalarDecimal, true
-	case "bytea":
-		return scalarBytea, true
+
 	case "timestamp", "timestamp without time zone":
 		return scalarTimestamp, true
 	case "timestamptz", "timestamp with time zone":
@@ -305,8 +307,9 @@ func (t scalarType) outputIsUTF8Text() bool {
 	return false
 }
 
-// IsBytea reports whether this is the variable-width bytea type (raw bytes).
-func (t scalarType) IsBytea() bool { return t == scalarBytea }
+// isVarbytesCarrier reports the varbytes class's storage carrier: a bytea or varbytes host
+// column's Scalar.
+func (t scalarType) isVarbytesCarrier() bool { return t == carrierVarbytes }
 
 // IsTimestamp reports whether this is the zoneless timestamp type.
 func (t scalarType) IsTimestamp() bool { return t == scalarTimestamp }
@@ -425,7 +428,7 @@ func (t scalarType) InRange(v int64) bool {
 
 // AllScalarTypes returns every type, for exhaustive iteration in tests.
 func allScalarTypes() []scalarType {
-	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarBytea, scalarTimestamp, scalarTimestamptz, scalarInterval, scalarFloat32, scalarFloat64, scalarDate, scalarJson, scalarJsonb, scalarJsonPath, scalarBpchar, scalarTime}
+	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarTimestamp, scalarTimestamptz, scalarInterval, scalarFloat32, scalarFloat64, scalarDate, scalarJson, scalarJsonb, scalarJsonPath, scalarBpchar, scalarTime}
 }
 
 // Type is a column / value type: either a built-in ScalarType or a reference to a user-defined
@@ -523,15 +526,13 @@ type compositeRef struct {
 }
 
 // ScalarT wraps a ScalarType as a (scalar) Type. The scalar a preloaded type's catalog family names
-// (scalarBytea) is that type (host-types.md §2.2); uuid has no scalar (uuidT). Every other built-in scalar (an
+// bytea and uuid have no scalar (byteaT, uuidT; builtin-registration.md §3.6 item 5). Every other built-in scalar (an
 // integer, a temporal type, boolean, a float, a string type (text, bpchar), decimal, interval, json,
 // jsonb, jsonpath) is bound to its preloaded entry and keeps its own scalar beside it
 // (layout-classes.md §13.7 7b, 7c, 7d, 7f, 7g, 7h, 7j): its values stay inline, so it answers every
 // scalar accessor as the scalar it is (isScalar).
 func scalarT(s scalarType) dataType {
 	switch s {
-	case scalarBytea:
-		return dataType{Host: byteaHostRef, Scalar: scalarNone}
 	case scalarInt16:
 		return dataType{Host: i16HostRef, Scalar: s}
 	case scalarInt32:
@@ -573,6 +574,10 @@ func scalarT(s scalarType) dataType {
 // uuidT is the preloaded uuid type (host-types.md §2.2), which has no scalar member: it is its
 // registered entry (builtin-registration.md §3.6 item 5).
 func uuidT() dataType { return dataType{Host: uuidHostRef, Scalar: scalarNone} }
+
+// byteaT is the bytea type: its preloaded entry, with no scalar (builtin-registration.md §3.6
+// item 5).
+func byteaT() dataType { return dataType{Host: byteaHostRef, Scalar: scalarNone} }
 
 // CompositeT builds a composite Type referencing the named catalog type. Unused in S1 (no
 // composite is constructed yet); present so the wrapper is complete for later slices.

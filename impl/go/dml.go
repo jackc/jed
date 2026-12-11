@@ -532,8 +532,9 @@ func isGistScalarType(ty dataType) bool {
 func isGistDeferredScalarType(ty dataType) bool {
 	s, ok := ty.AsScalar()
 	if !ok && ty.Host.preloaded() && ty.Array == nil {
-		// A preloaded type (bytea) answers as the built-in type it was (layout-classes.md §13.7).
-		s, ok = ty.Host.entry.familyScalar()
+		// A preloaded type (bytea) answers as the built-in type it was (layout-classes.md §13.7), by
+		// its class's carrier (it has no scalar member, builtin-registration.md §3.6 item 5).
+		s, ok = hostClassCarrier(ty.Host.entry.class()), true
 	}
 	return ok && s.hasEquality() && (s.isClass(layoutVarbytes) || s.isClass(layoutDecimal))
 }
@@ -711,7 +712,7 @@ func ginElementTerm(elem colType, v Value) ([]byte, error) {
 		if k, ok := hostKeyBytes(v); ok {
 			return encodeTerminated(cut(k)), nil
 		}
-		if !v.hostInline() && elem.Scalar == scalarBytea {
+		if !v.hostInline() && elem.Scalar == carrierVarbytes {
 			// A varbytes element: its use's class (layout-classes.md §13.7 7i), whatever its type's.
 			return encodeTerminated(cut([]byte(v.str()))), nil
 		}

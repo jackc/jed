@@ -38,8 +38,8 @@
 > all cores); item 4 (the class A hooks retire) is built in every core, the `FROM` hooks through
 > set-returning registrations included (2026-12-11; §7 step 6c item 4 lists the hooks retired and
 > those kept); item 5 (the non-role `scalarType` members retire, no format change) is built in Go
-> for `uuid` (2026-12-11; §7 step 6c item 5 inventories each member's uses and what replaced
-> them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> for `uuid` and `bytea` (2026-12-11; §7 step 6c item 5 inventories each member's uses and what
+> replaced them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -732,8 +732,9 @@ so.
    class's storage carrier (`uuid`'s for `bytes(n)`), the class takes that job. On-disk type
    codes are unchanged: they belong to the registered entry, not the enum. Mechanical but wide:
    every core. The role types' hot paths are untouched; the json, jsonb and datetime paths are what the
-   benches watch. L. *Built (Go) for `uuid`* (2026-12-11): the type is its entry alone, and the
-   `bytes(n)` class's carrier is a carrier constant that names no type (§7 step 6c item 5).
+   benches watch. L. *Built (Go) for `uuid` and `bytea`* (2026-12-11): each type is its entry
+   alone, and the `bytes(n)` and `varbytes` classes' carriers are carrier constants that name no
+   type (§7 step 6c item 5).
 
 ### 3.7 Persistence
 
@@ -2337,19 +2338,28 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           from the use.
 
         `bytea`:
-        - (a) type name lookups and the `bytea` family's parameter type: the entry, as for `uuid`.
-        - (a) the hints a `bytea` context passes: `||` over a `bytea` operand, a cast target's
-          parameter, an array element's literal, `bytea_concat`'s result: the entry, through the
-          host path's adoption.
-        - (a) the casts to `bytea` (from `text`, `uuid`, an array element): a cast to the entry.
-        - (c) the `varbytes` carrier: column, leaf and key codecs, the catalog tree's own column,
-          the span filter, the hash-join key test and the store's literal adaptation: a
-          `carrierVarbytes` constant of the class, as for `bytes(n)`.
+        - (a) type name lookups, the `bytea` family's parameter type and the kernels.toml slots
+          and by-type kernel entries naming `bytea`: the entry (a kernel entry's types are
+          signature types).
+        - (a) the hints a `bytea` context passed: `||` over a `bytea` operand and a cast target's
+          `$N` adopt the entry through the host path; an array column's element hint is not
+          needed, the host element path reading a literal element by the entry's input.
+        - (a) the casts to `bytea`: `text → bytea` is the entry's I/O cast and `uuid ⇄ bytea` a
+          preloaded registry cast between the `bytes(n)` and `varbytes` classes (the raw bytes,
+          the `bytes(n)` width checked); a `bytea[] → text[]` element cast keeps the scalar
+          element path, which a source with no scalar takes to `text` and `bpchar` only.
+        - other: the GiST deferral (`0A000`) reads the class's carrier, as for a scalar.
+        - dead once the type is its entry: the scalar store's literal decode and identity, and
+          the scalar `bytea` cases of the literal coercion and the cast evaluator.
+        - (c) the `varbytes` carrier (column, leaf and key codecs, the catalog tree's own column,
+          the span filter's element length test, a key bound's seek scalar): `carrierVarbytes`,
+          a carrier constant of the class, as for `bytes(n)`.
 
-        *Built (Go) for `uuid`* (2026-12-11, no format change). `scalarUuid` is gone; the type is
-        its entry everywhere (`builtinTypeNamed` resolves a built-in name to a scalar or a
-        scalarless entry), and every corpus record, cost, EXPLAIN text, parameter type and file
-        byte is unchanged. The lanes are `BenchmarkCarrier*` (insert, scan, filtered scan and index
+        *Built (Go) for `uuid` and `bytea`* (2026-12-11, no format change). `scalarUuid` and
+        `scalarBytea` are gone; each type is its entry everywhere (`builtinTypeNamed` resolves a
+        built-in name to a scalar or a scalarless entry), and every corpus record, cost, EXPLAIN
+        text, parameter type and file byte is unchanged. The json, jsonb, jsonpath and datetime
+        members remain. The lanes are `BenchmarkCarrier*` (insert, scan, filtered scan and index
         probe over a `uuid` and a `bytea` column, `carrier_lanes_bench_test.go`).
      6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
         whether a type's family binding and inline value form can become registration fields a

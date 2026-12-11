@@ -519,7 +519,7 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 		// A host column's stored bytes are a varbytes body only when its use stores in varbytes, and
 		// its comparison is metered as varbytes only when its type is of that class (layout-classes.md
 		// §13.7 7i items 3, 4): a class rule may make the two differ, and then there is no atom.
-		hostVarbytes := t.Host != nil && t.Scalar == scalarBytea && t.Host.class() == layoutVarbytes && !t.Host.customKey()
+		hostVarbytes := t.Host != nil && t.Scalar == carrierVarbytes && t.Host.class() == layoutVarbytes && !t.Host.customKey()
 		if !builtinVarbytes && !hostVarbytes {
 			return nil
 		}
@@ -598,7 +598,7 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 			case v.IsNull():
 				a.kHasNull = true
 				continue
-			case es.IsText() && v.kind == ValText, es.IsBytea() && v.isBytea():
+			case es.IsText() && v.kind == ValText, es.isVarbytesCarrier() && v.isBytea():
 				fits = len(v.str()) <= 0xFFFF
 			case es.IsInteger() && v.kind == ValInt:
 				fits = es.InRange(v.num)

@@ -1877,7 +1877,7 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 		{timestamptzHostType, scalarTimestamptz, 10, layoutInt64, timestamptzHostRef, false, "timestamp with time zone", "2026-12-07 04:05:06-02", "2026-12-07 06:05:06+00"},
 	} {
 		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.class() != p.class ||
-			preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil {
+			preloadedOfScalar(p.st) != p.e {
 			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
 		}
 		if st, ok := scalarTypeFromName(p.lookup); !ok || st != p.st {
@@ -2051,7 +2051,7 @@ func TestBooleanIsAPreloadedType(t *testing.T) {
 	// receives the inline value, and a host type of the bool class is not boolean.
 	e := boolHostType
 	if !e.preloaded() || !e.inline || e.scalar != scalarBool ||
-		e.class() != layoutBool || preloadedOfScalar(scalarBool) != e || bodyPreloadedOfScalar(scalarBool) != nil || e.internID() != boolHostID {
+		e.class() != layoutBool || preloadedOfScalar(scalarBool) != e || e.internID() != boolHostID {
 		t.Fatalf("entry %+v", e)
 	}
 	if c, pref := e.categoryPair(); c != 'B' || !pref {
@@ -2169,7 +2169,7 @@ func TestFloatsArePreloadedTypes(t *testing.T) {
 		{f64HostType, scalarFloat64, 12, layoutFloat64, f64HostRef, f64HostID, false, []string{"double precision", "float", "float8"}, ValFloat64, 64},
 	} {
 		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.class() != p.class ||
-			preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil ||
+			preloadedOfScalar(p.st) != p.e ||
 			p.e.internID() != p.id || p.e.name != p.st.CanonicalName() {
 			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
 		}
@@ -2364,7 +2364,7 @@ func TestStringTypesArePreloadedTypes(t *testing.T) {
 		{bpcharHostType, scalarBpchar, 23, bpcharHostRef, bpcharHostID, false, nil, ValBpchar},
 	} {
 		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.class() != layoutVarbytes ||
-			preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil ||
+			preloadedOfScalar(p.st) != p.e ||
 			p.e.internID() != p.id || p.e.name != p.st.CanonicalName() || preloadedNamed(p.e.name) != nil {
 			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
 		}
@@ -2417,12 +2417,12 @@ func TestStringTypesArePreloadedTypes(t *testing.T) {
 	}
 	// text is never bpchar, bytea or json, though all four are of class varbytes; only bytea is held
 	// as a body.
-	for _, other := range []scalarType{scalarBpchar, scalarBytea, scalarJson, scalarJsonPath} {
+	for _, other := range []scalarType{scalarBpchar, scalarJson, scalarJsonPath} {
 		if scalarT(scalarText) == scalarT(other) || scalarSig(scalarText) == scalarSig(other) || !scalarT(other).ScalarTy().isClass(layoutVarbytes) {
 			t.Fatalf("text shares an identity with %s", other.CanonicalName())
 		}
 	}
-	if textHostType == bpcharHostType || textHostType == byteaHostType || bodyPreloadedOfScalar(scalarBytea) != byteaHostType ||
+	if textHostType == bpcharHostType || textHostType == byteaHostType || byteaHostType.scalar != scalarNone ||
 		textHostType.class() != byteaHostType.class() || lastBodyPreloadedID >= textHostID {
 		t.Fatal("text, bpchar and bytea share an entry or a value form")
 	}
@@ -2578,7 +2578,7 @@ func TestDecimalIntervalArePreloadedTypes(t *testing.T) {
 		{intervalHostType, scalarInterval, 11, layoutInterval, intervalHostRef, intervalHostID, 'T', true, nil, ValInterval},
 	} {
 		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.class() != p.class ||
-			preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil ||
+			preloadedOfScalar(p.st) != p.e ||
 			p.e.internID() != p.id || p.e.name != p.st.CanonicalName() || preloadedNamed(p.e.name) != nil {
 			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
 		}
@@ -2838,7 +2838,7 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 		{jsonpathHostType, scalarJsonPath, 20, layoutVarbytes, jsonpathHostRef, jsonpathHostID, false, ValJSONPath},
 	} {
 		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.class() != p.class ||
-			preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil ||
+			preloadedOfScalar(p.st) != p.e ||
 			p.e.internID() != p.id || p.e.name != p.st.CanonicalName() || preloadedNamed(p.e.name) != nil || p.e.family != p.e.name {
 			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
 		}
@@ -2927,7 +2927,7 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	}
 	// json is never jsonb, text or bytea, nor jsonpath json, though json, jsonpath, text and bytea
 	// share a class; only bytea is held as a body.
-	for _, pair := range [][2]scalarType{{scalarJson, scalarJsonb}, {scalarJson, scalarText}, {scalarJson, scalarBytea}, {scalarJson, scalarJsonPath}, {scalarJsonPath, scalarText}} {
+	for _, pair := range [][2]scalarType{{scalarJson, scalarJsonb}, {scalarJson, scalarText}, {scalarJson, carrierVarbytes}, {scalarJson, scalarJsonPath}, {scalarJsonPath, scalarText}} {
 		if scalarT(pair[0]) == scalarT(pair[1]) || scalarSig(pair[0]) == scalarSig(pair[1]) || preloadedOfScalar(pair[0]) == preloadedOfScalar(pair[1]) {
 			t.Fatalf("%s shares an identity with %s", pair[0].CanonicalName(), pair[1].CanonicalName())
 		}

@@ -10,9 +10,9 @@ package jed
 // resolved once (built from scalarLayouts by canonical name; spec_constants_test.go checks every
 // scalar has a row). Flat arrays: the value codec reads these widths per value.
 var (
-	scalarLayoutOf  [carrierBytes + 1]scalarLayoutRow
-	scalarBodyWidth [carrierBytes + 1]uint8
-	scalarKeyWidth  [carrierBytes + 1]uint8
+	scalarLayoutOf  [carrierVarbytes + 1]scalarLayoutRow
+	scalarBodyWidth [carrierVarbytes + 1]uint8
+	scalarKeyWidth  [carrierVarbytes + 1]uint8
 	// hostClassOfCode maps a class byte to its class (every class: a preloaded type's entry records
 	// its class's code even where no host may claim it, the floats', layout-classes.md §13.7 7f), and
 	// hostClassCodeOK says whether a host may claim it (layout_classes.toml `code`, `host`;
@@ -40,7 +40,7 @@ func init() {
 	for _, row := range scalarLayouts {
 		st, ok := scalarTypeFromName(row.id)
 		if !ok {
-			// A built-in type with no scalar member (uuid): its registered entry is the type
+			// A built-in type with no scalar member (uuid, bytea): its registered entry is the type
 			// (builtin-registration.md §3.6 item 5), and its uses store through its class's carrier.
 			continue
 		}
@@ -51,6 +51,7 @@ func init() {
 	}
 	// The class carriers' rows are their classes' own, with the class's rules and no type.
 	set(carrierBytes, scalarLayoutRow{class: layoutBytes, param: carrierBytesWidth, category: 'U'})
+	set(carrierVarbytes, scalarLayoutRow{class: layoutVarbytes, category: 'U'})
 }
 
 // layout returns this scalar's layout row; ok is false for scalarNone (a composite, array, range,
@@ -227,7 +228,7 @@ func (h *hostTypeRef) keyScalar() scalarType {
 	case c == layoutBytes && h.Width == carrierBytesWidth:
 		return carrierBytes
 	}
-	return scalarBytea
+	return carrierVarbytes
 }
 
 // typeCategory is a type's PostgreSQL category and preferred flag (spec/design/host-types.md §2.4):

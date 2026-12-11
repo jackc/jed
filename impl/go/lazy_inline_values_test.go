@@ -327,7 +327,7 @@ func TestLazyInlineFaultedLeafSharesPageBlock(t *testing.T) {
 	colTypes := []colType{
 		i32,
 		scalarColType(scalarText),
-		scalarColType(scalarBytea),
+		scalarColType(carrierVarbytes),
 		scalarColType(scalarDecimal),
 		{Elem: &i32}, // i32[]
 	}

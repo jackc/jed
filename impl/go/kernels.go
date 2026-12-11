@@ -1754,12 +1754,6 @@ func resolveContainerAssignWith(s *scope, colTy dataType, colName string, e expr
 	if colTy.IsArray() {
 		if es, ok := colTy.Array.AsScalar(); ok {
 			hint = &es
-		} else if colTy.Array.IsBytea() {
-			// A bytea element keeps the hint it had as a scalar element before bytea was a
-			// preloaded type (layout-classes.md §13.7 item 7): a bare literal element reads by
-			// byteain. A uuid[] column passes none, as before.
-			es := scalarBytea
-			hint = &es
 		}
 	}
 	node, ty, err := resolve(s, e, hint, ag, params)
@@ -1883,13 +1877,6 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 	decTypmod := tm.Decimal
 	varcharLen := tm.VarcharLen
 	switch target {
-	case scalarBytea:
-		b, err := decodeByteaLiteral(s)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		return byteaConst(b), byteaRT, nil
-
 	// A timestamp(p) target rounds the parsed value (timestamp.md §8); a qualified interval target
 	// reads the text under its qualifier and cuts it (interval.md §6.1).
 	case scalarTimestamp:

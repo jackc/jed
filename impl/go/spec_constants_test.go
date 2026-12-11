@@ -722,7 +722,7 @@ func TestIsFixedWidthPartitionsWidthBytes(t *testing.T) {
 	}
 	// The concrete partition, spelled out so the intent is legible and all 14 types are accounted
 	// for (3 variable-width + 11 fixed-width).
-	for _, st := range []scalarType{scalarText, scalarDecimal, scalarBytea} {
+	for _, st := range []scalarType{scalarText, scalarDecimal, carrierVarbytes} {
 		if st.IsFixedWidth() {
 			t.Errorf("%v should be variable-width", st)
 		}

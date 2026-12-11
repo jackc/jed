@@ -1740,8 +1740,8 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			}
 			out = TextValue(s)
 		} else if e.castElem != nil && e.castElem.Host != nil {
-			// A cast into a preloaded type with no scalar (bytea → uuid): its target is the entry.
-			out, err = castByteaToBytes(v, e.castElem.Host)
+			// A cast into a preloaded type with no scalar (uuid ⇄ bytea): its target is the entry.
+			out, err = castBetweenByteClasses(v, e.castElem.Host)
 			if err != nil {
 				return Value{}, err
 			}
@@ -5201,11 +5201,12 @@ func scalarToText(v Value, env *evalEnv, m *costMeter) (string, error) {
 // evalCast evaluates a (non-NULL) CAST to target. int→int range-checks (22003); int→decimal
 // widens then coerces to the typmod; decimal→int rounds half-away to scale 0 then range-checks
 // (22003); decimal→decimal re-scales to the typmod (spec/design/decimal.md §6).
-// castByteaToBytes is the intrinsic bytea → uuid cast (a jed cast PG lacks; casts.toml, types.md
-// §14), whose target h is the preloaded uuid, a bytes(n) type: exactly n raw bytes; any other length
-// traps 22P02 (the wrong-width body — no PG code to match).
-func castByteaToBytes(v Value, h *hostTypeEntry) (Value, error) {
-	if len(v.str()) != int(h.width) {
+// castBetweenByteClasses is an intrinsic cast between the bytes(n) and varbytes classes' preloaded
+// types (uuid ⇄ bytea, jed casts PG lacks; casts.toml, types.md §14) into target h: the source's raw
+// bytes, exactly n of them into bytes(n); any other length traps 22P02 (the wrong-width body — no
+// PG code to match).
+func castBetweenByteClasses(v Value, h *hostTypeEntry) (Value, error) {
+	if h.class() == layoutBytes && len(v.str()) != int(h.width) {
 		return Value{}, newError(InvalidTextRepresentation,
 			fmt.Sprintf("invalid length for type %s: %d bytes (expected %d)", h.name, len(v.str()), h.width))
 	}
@@ -5229,8 +5230,8 @@ func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *tempo
 			}
 			return JSONBValue(n), nil
 		}
-		// text → interval / bytea (types.md §5): the literal's own input per row — parseInterval
-		// (22007/22008) and the bytea input — `\x` hex or escape format (22P02). A runtime text is
+		// text → interval (types.md §5): the literal's own input per row — parseInterval
+		// (22007/22008). A runtime text is
 		// read WITHOUT the qualifier and then cut to it, as PostgreSQL's CoerceViaIO + interval_scale
 		// does (interval.md §6.1) — only a literal or an assigned/record string is read under the
 		// qualifier.
@@ -5243,13 +5244,6 @@ func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *tempo
 				return Value{}, err
 			}
 			return IntervalValue(iv), nil
-		}
-		if target.IsBytea() {
-			b, err := decodeByteaLiteral(v.str())
-			if err != nil {
-				return Value{}, err
-			}
-			return ByteaValue(b), nil
 		}
 		// text → numeric/boolean (the runtime-text-cast slice, grammar.md §36): the same per-row
 		// coercion the `type 'string'` literal folds at resolve, run here over the runtime string.
@@ -5321,17 +5315,9 @@ func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *tempo
 	if v.kind == ValTime && target.IsTime() {
 		return TimeValue(adjustTimeTypmod(v.num, temporal)), nil
 	}
-	// uuid → bytea (the 16 raw bytes) — jed's intrinsic cast bound to the preloaded uuid type
-	// (host-types.md §2.2, types.md §14). uuid → text is scalarToText.
-	if v.isUUID() {
-		if target.IsBytea() {
-			return ByteaValue([]byte(v.str())), nil
-		}
-		panic("BUG: resolver rejects this uuid cast target")
-	}
-	// bytea → uuid is castByteaToBytes (its target is uuid's entry, which has no scalar).
-	if v.isBytea() {
-		panic("BUG: resolver rejects this bytea cast target")
+	// uuid ⇄ bytea is castBetweenByteClasses (each target is its entry, which has no scalar).
+	if v.isUUID() || v.isBytea() {
+		panic("BUG: resolver rejects this uuid or bytea cast target")
 	}
 	// json → jsonb re-parses + canonicalizes; json → json is the identity (json → text is
 	// scalarToText: the identity on the verbatim bytes).
@@ -5838,7 +5824,7 @@ func (e *rExpr) evalArrayCastValue(v Value, env *evalEnv, m *costMeter) (Value, 
 		var err error
 		if h := e.castElem.Host; h != nil && h.scalar == scalarNone {
 			// A scalarless built-in element target (bytea[] → uuid[]): its entry is the target.
-			ce, err = castByteaToBytes(el, h)
+			ce, err = castBetweenByteClasses(el, h)
 		} else {
 			ce, err = evalCast(el, scalar, nil, nil)
 		}

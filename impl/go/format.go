@@ -3587,7 +3587,7 @@ func valuePayload(ty colType, v Value) []byte {
 		return encodeCompositeBody(ty.Fields, *v.composite())
 	}
 	switch {
-	case ty.Scalar.IsTextLike(), ty.Scalar.IsBytea():
+	case ty.Scalar.IsTextLike(), ty.Scalar.isVarbytesCarrier():
 		return []byte(v.str())
 	// json's payload is the verbatim UTF-8 (no length prefix — the chain tracks its own length,
 	// exactly like text), jsonpath's its canonical text; jsonb's payload is the tagged-node tree body
@@ -3624,7 +3624,7 @@ func valueFromStringPayload(ty colType, payload string) (Value, error) {
 			return Value{}, newError(DataCorrupted, "non-UTF-8 text value")
 		}
 		return bpcharValue(payload), nil
-	case ty.Scalar.IsBytea():
+	case ty.Scalar.isVarbytesCarrier():
 		return byteaOf(payload), nil
 	case ty.Scalar.IsJsonPath():
 		// A stored jsonpath is its canonical text, UTF-8 checked and not compiled (jsonpath.md §1).
@@ -3676,7 +3676,7 @@ func valueFromPayload(ty colType, payload []byte) (Value, error) {
 			return Value{}, newError(DataCorrupted, "non-UTF-8 text value")
 		}
 		return bpcharValue(string(payload)), nil
-	case ty.Scalar.IsBytea():
+	case ty.Scalar.isVarbytesCarrier():
 		return ByteaValue(payload), nil
 	case ty.Scalar.IsJson():
 		if !utf8.Valid(payload) {
@@ -8115,7 +8115,7 @@ func readHostUse(e *hostTypeEntry, carrier scalarType, width uint8, buf []byte, 
 		return hostIntValueOf(e, v.num), nil
 	}
 	// varbytes: a bytea body (readInlineScalar builds the preloaded bytea's value), under e.
-	v, err := readInlineScalar(scalarBytea, buf, pos, mode)
+	v, err := readInlineScalar(carrierVarbytes, buf, pos, mode)
 	if err != nil || v.kind != ValHost || e == byteaHostType {
 		return v, err
 	}
@@ -8414,7 +8414,7 @@ func readInlineScalar(ty scalarType, buf []byte, pos *int, mode decodeMode) (Val
 		}
 	case ty.IsDecimal():
 		return decodeDecimalBody(buf, pos, mode)
-	case ty.IsBytea():
+	case ty.isVarbytesCarrier():
 		return readByteaBody(buf, pos, mode)
 	case ty.IsJson(), ty.IsJsonPath():
 		// json: verbatim text, length-prefixed exactly like text (spec/design/json.md §4); jsonpath:

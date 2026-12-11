@@ -850,10 +850,6 @@ type colField struct {
 
 // ScalarColType wraps a scalar type as a (scalar) ColType.
 func scalarColType(s scalarType) colType {
-	if e := bodyPreloadedOfScalar(s); e != nil {
-		// The scalar a preloaded type's family names is that type (host-types.md §2.2).
-		return hostColType(e)
-	}
 	return colType{Scalar: s}
 }
 

@@ -553,7 +553,7 @@ func operatorRowBinders(arith func(binaryOp) kernelBinder, neg kernelBinder) map
 		"text_regex_imatch":       regex(true),
 		"any_is_null":             isNull(false),
 		"any_is_not_null":         isNull(true),
-		"bytea_concat":            sfKernel(sfByteaConcat, scalarBytea),
+		"bytea_concat":            sfKernel(sfByteaConcat, scalarNone),
 		"array_cat":               arrayFn(afCat),
 		"array_append":            arrayFn(afAppend),
 		"array_prepend":           arrayFn(afPrepend),
@@ -779,7 +779,7 @@ var aggregateKernelPlans = map[string]aggPlan{
 // (resultPoly, its pseudo-type), the result type it fixes. Its state is the engine's (§8 item 12 (a)).
 type aggregateKernel struct {
 	kernel     *engineKernelRow
-	types      []scalarType // nil for a whole-row kernel
+	types      []hostSigType // nil for a whole-row kernel
 	plan       aggPlan
 	result     resolvedType
 	resultPoly string
@@ -793,7 +793,7 @@ type aggregateKernel struct {
 // type when array.
 type kernelArgSlot struct {
 	poly  string
-	types []scalarType
+	types []hostSigType
 	array bool
 }
 
@@ -803,11 +803,11 @@ func newKernelArgSlot(kernel string, s *engineKernelSlot) kernelArgSlot {
 	slot := kernelArgSlot{poly: s.polymorphic}
 	for _, b := range s.builtins {
 		name, array := strings.CutSuffix(b, "[]")
-		st, ok := scalarTypeFromName(name)
+		sig, ok := builtinSigNamed(name)
 		if !ok {
 			panic("BUG: kernels.toml " + kernel + " names unknown type " + b)
 		}
-		slot.types, slot.array = append(slot.types, st), array
+		slot.types, slot.array = append(slot.types, sig), array
 	}
 	return slot
 }
@@ -844,7 +844,12 @@ func (s *kernelArgSlot) admits(t resolvedType) bool {
 	default:
 		return false
 	}
-	return slices.Contains(s.types, st)
+	for _, sig := range s.types {
+		if sig.equal(scalarSig(st)) {
+			return true
+		}
+	}
+	return false
 }
 
 // admits reports whether a hand-resolved aggregate's kernel takes a call of argument types args

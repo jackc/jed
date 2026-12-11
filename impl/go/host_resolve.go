@@ -881,9 +881,7 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 	reg := hostRegistryOf(s)
 	c := e.Cast
 	in := c.Inner
-	if h := hostTypeNamed(reg, c.TypeName); h != nil && h != byteaHostType {
-		// A bytea target keeps its intrinsic casts (the text ⇄ bytea I/O casts and uuid → bytea,
-		// layout-classes.md §13.7): the built-in cast resolution takes it.
+	if h := hostTypeNamed(reg, c.TypeName); h != nil {
 		if c.TypeMod == nil {
 			return resolveCastToHost(s, reg, h, in, ag, params)
 		}
@@ -985,12 +983,15 @@ func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNod
 		to := hostColType(h)
 		return &rExpr{kind: reCompositeCast, operand: rinner, castElem: &to}, target, true, nil
 	}
-	if ity.isBytea() && h == uuidHostType {
-		// bytea → uuid, jed's intrinsic cast bound to the preloaded type (host-types.md §2.2,
-		// types.md §14): the 16 raw bytes, 22P02 on another length.
-		// The target is uuid's entry (it has no scalar member): the node carries it as castElem.
-		to := hostColType(h)
-		return &rExpr{kind: reCast, operand: rinner, result: scalarNone, castElem: &to}, target, true, nil
+	if src, ok := sigOfResolved(ity); ok && ity.kind == rtHost && h.preloaded() {
+		if ce, ok := reg.lookupCast(src, hostSig(h)); ok && ce.preloaded() {
+			// A preloaded cast between the bytes(n) and varbytes classes' preloaded types (uuid ⇄
+			// bytea, jed's intrinsic casts, host-types.md §2.2, types.md §14): the raw bytes,
+			// 22P02 on another length into bytes(n) (castBetweenByteClasses). The target is its
+			// entry (it has no scalar member): the node carries it as castElem.
+			to := hostColType(h)
+			return &rExpr{kind: reCast, operand: rinner, result: scalarNone, castElem: &to}, target, true, nil
+		}
 	}
 	if ity.kind == rtEnum {
 		return nil, resolvedType{}, true, enumCastError(ity, h.name)

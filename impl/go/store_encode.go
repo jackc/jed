@@ -161,15 +161,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			}
 			return bpcharValue(s), nil
 		}
-		if colTy.IsBytea() {
-			// A string literal adapts to a bytea column, decoding its hex or escape
-			// input form (types.md §6/§13); malformed input traps 22P02.
-			b, err := decodeByteaLiteral(v.str())
-			if err != nil {
-				return Value{}, err
-			}
-			return ByteaValue(b), nil
-		}
 		if colTy.IsTimestamp() {
 			// A string literal adapts to a timestamp column (spec/design/timestamp.md);
 			// malformed input traps 22007, an out-of-range field 22008. A timestamp(p) column
@@ -357,10 +348,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 		// An enum never assigns to a scalar column: enum → text is an explicit cast (enum.md §2).
 		return Value{}, typeError("cannot store an enum value in " + colTy.CanonicalName() + " column " + colName)
 	case ValHost:
-		// A bytea value (the preloaded type) stores into its own family's carrier as is.
-		if colTy.IsBytea() && v.isBytea() {
-			return v, nil
-		}
 		// A host value assigns only through a registered assignment cast, applied at resolve.
 		return Value{}, typeError("cannot store a " + v.hostType().name + " value in " + colTy.CanonicalName() + " column " + colName)
 	default: // ValBool
@@ -1333,7 +1320,7 @@ func encodeKeyValue(ty scalarType, value Value, coll *compiledCollation) ([]byte
 			}
 			return encodeInt(value.hostType().carrier(), value.num), nil
 		}
-		if ty == carrierBytes || (ty != scalarBytea && value.hostType().class() == layoutBytes) {
+		if ty == carrierBytes || (ty != carrierVarbytes && value.hostType().class() == layoutBytes) {
 			return []byte(value.str()), nil
 		}
 		// A custom-key type keys by its key, under the same framing (host-types.md §2.3); without

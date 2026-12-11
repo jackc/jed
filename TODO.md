@@ -566,6 +566,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     (name, argument types) as the operator matcher does, or run the literal retry first when
     every untyped argument is a literal the exact step could not place (`jsonb_set(j, '{a}',
     '1')`, `jsonb_each('{"a":1}')`). _(size: S)_
+  - [ ] _follow-on:_ retire the non-role `scalarType` members (builtin-registration.md §7 step 6c
+    item 5). **Go done for `uuid` and `bytea`** (2026-12-11; the `bytes(n)` and `varbytes`
+    carriers are class constants). **Rust and TS remain** for those two; then `json`, `jsonb`,
+    `jsonpath`, `date`, `time`, `timestamp`, `timestamptz` and `interval` in every core, benched on
+    the json and datetime lanes. _(size: L)_
 - [x] **Runtime function registry.** → [extensibility.md §5](spec/design/extensibility.md)
   - [ ] _follow-on:_ built-in type-vtable dogfood (Fork A).
 - [x] **Batched host scalar functions.** → [extensibility.md §4.2/§5.1](spec/design/extensibility.md)

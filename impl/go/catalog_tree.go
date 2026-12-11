@@ -32,7 +32,7 @@ var catTreeVerify = os.Getenv("JED_CATALOG_TREE_VERIFY") != ""
 // identifier never holds a NUL byte.
 const catStoreKey = "\x00catalog"
 
-var catColTypes = []colType{scalarColType(scalarBytea)}
+var catColTypes = []colType{scalarColType(carrierVarbytes)}
 
 const (
 	// catGroupDatabase is the group of the database entry: one entry, key the group byte alone, body
