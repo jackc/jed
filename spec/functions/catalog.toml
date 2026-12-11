@@ -1441,14 +1441,13 @@ errors         = []
 # The float-family OVERLOAD of the comparisons (`=` < > <= >=, IS [NOT] DISTINCT FROM) over
 # each float type pair (f32 = f32, f32 = f64, f64 = f32, f64 = f64 — PostgreSQL's float4eq,
 # float48eq, float84eq, float8eq), a mixed pair compared at f64 with no cast node. A numeric
-# literal beside a float operand enters the float island as f64 (the cheaper literal row,
-# compare.toml), so `f32col = 1.1` compares the f32 value widened to f64 with 1.1, false as in
-# PostgreSQL.
+# literal beside a float operand is an f64 constant (float.md §4), so `f32col = 1.1` compares the
+# f32 value widened to f64 with 1.1, false as in PostgreSQL.
 # Operands compare by the TOTAL order (compare.toml `float = "float-total-order"`): -0 = +0,
 # NaN = NaN, NaN largest — NOT raw IEEE (where NaN is unordered). So `NaN = NaN` is TRUE.
-# f64 vs ANY other family (incl. integer/decimal) is NOT comparable (compare.toml lists only
-# float × float) → 42883 (no operator): float is strict, requiring an explicit cast
-# (../design/float.md §3/§6).
+# An integer or decimal VALUE beside a float takes its implicit cast to f64 (a cast node,
+# PostgreSQL's int -> float8 / numeric -> float8) and compares by these rows, beside f32 too
+# (float84eq); f64 vs any non-numeric family has no operator, 42883 (../design/float.md §3/§6).
 # Same precedence (35) and NULL discipline as the other comparisons; no failure, errors = [].
 
 [[operator]]
@@ -2201,8 +2200,9 @@ errors         = ["22008"]
 # ../design/float.md §5). One registration per float type pair, as PostgreSQL has float4pl,
 # float48pl, float84pl and float8pl; result = "promoted" (the pair's higher-ranked type: f32 ⊕ f32
 # is f32, any f64 operand f64), a mixed pair computed at f64 with no cast node. `%` (fmod, a jed
-# extension PostgreSQL lacks) takes the same four pairs. NO cross-family promotion: int/decimal ×
-# f64 is 42883, though a numeric LITERAL enters the float island as f64 (compare.toml). The PG TRAP
+# extension PostgreSQL lacks) takes the same four pairs. An int/decimal operand beside a float takes
+# its implicit cast to f64 (float.md §6; `f64 % i32` included), and a numeric LITERAL is an f64
+# constant (float.md §4). The PG TRAP
 # model: a FINITE result that overflows binary64 traps 22003; x/0 traps 22012 — finite arithmetic
 # never PRODUCES Inf/NaN (they are input-only and propagate by IEEE once present, §3). unary neg
 # only flips the sign bit (no overflow), but a NaN/Inf operand passes through, so errors = [].

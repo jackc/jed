@@ -237,8 +237,8 @@ false `<` true; §9). The comparison operators (`= < > <= >=` and `IS [NOT] DIST
 So `(a = b) = (c = d)` (two booleans) now compares fine, but `(a = b) = 1` (boolean vs integer)
 is a `42883`. Every operator type mismatch is this `42883`, arithmetic and pattern matching as
 well as comparison; a value of the wrong type for its column, a cast with no conversion and a set
-of expressions with no common type stay `42804`. This table is where the remaining cross-family rules (integer ↔ decimal, text ↔
-other) will be added deliberately, rather than falling out of implicit coercions.
+of expressions with no common type stay `42804`. This table is where the cross-family rules (integer ↔ decimal, integer/decimal ↔
+float through PostgreSQL's implicit cast, text ↔ other) are added deliberately, rather than falling out of implicit coercions.
 
 **Three-valued NULL logic** (CLAUDE.md §4). Any comparison with a NULL operand is
 `UNKNOWN`, never TRUE/FALSE. Notably `NULL = NULL` is `UNKNOWN`: equality is **not**
@@ -272,7 +272,9 @@ grammar.md §25) must reconcile each output column's type across its operands in
 type. This is the **result-type** analogue of the comparability matrix above (and of `CASE`'s
 arm unification), folded over all operands of a column position: two integer types give the
 **max-rank** integer (`promote`); integer with `decimal` gives `decimal` (`promote-to-decimal`,
-the integer's values converted scale-0 before row matching); a `NULL` type takes the other
+the integer's values converted scale-0 before row matching); integer or `decimal` with a float
+gives the float (`promote-to-float`, PostgreSQL's implicit cast: beside `f64` it is `f64`, beside `f32`
+alone `f32`; float.md §6); a `NULL` type takes the other
 operand's type; a column that is `NULL`-typed in **every** operand resolves to **`text`** (the
 PostgreSQL unknown-literal rule); a same-family non-integer pair (`text`/`boolean`/`bytea`/
 `uuid`/`timestamp`/`timestamptz`) gives that type; anything else is `42804`. The *set* of
@@ -302,6 +304,12 @@ every environment.
 
 - **Widening** (`i16→i32`, `i16→i64`, `i32→i64`) is lossless, so it is
   **implicit** — inserted automatically wherever a wider integer is wanted.
+- **Into float** (`i16`/`i32`/`i64`/`decimal` → `f32`/`f64`) is **implicit**, as in PostgreSQL
+  (builtin-registration.md §8 item 19): the nearest binary32/binary64, `22003` where a decimal
+  overflows or underflows the width. It is lossy for an `i64` beyond 2^53 or a long decimal, and
+  PostgreSQL makes it implicit anyway; jed follows. A mixed integer/decimal × float comparison or
+  arithmetic, a common type, a function argument and an assignment all take it
+  ([float.md](float.md) §6). The reverse (float → integer/decimal) stays explicit.
 - **Narrowing** (`i64→i32`, `i64→i16`, `i32→i16`) is lossy in general, so it is never
   implicit: it happens through an explicit `CAST(...)` or on **assignment** — storing a value
   into a narrower integer column (`UPDATE t SET i32_col = i64_col`, `INSERT ... SELECT`, an
@@ -397,10 +405,11 @@ narrowings above, of `f64 → f32` (nearest binary32, `22003` out of range — P
 `float84`, [float.md](float.md) §6, [builtin-registration.md](builtin-registration.md) §8 item
 16), and of `jsonb → json` ([json.md](json.md) §6.1). The storage gate is the
 family-level assignability check ([grammar.md](grammar.md) §24) plus the per-value store
-coercion ([constraints.md](constraints.md) §2). Every other lossy numeric cast — `decimal → int`,
-int/decimal → float, float → int — stays explicit-only on storage, because it can
-round rather than store the exact value or trap ([decimal.md](decimal.md) §6,
-[float.md](float.md) §6).
+coercion ([constraints.md](constraints.md) §2). Integer/decimal → float is implicit, so it applies
+on storage too. The lossy casts out of a wider family — `decimal → int`, float → int, float →
+decimal — stay explicit-only on storage, because they can round rather than store the exact value
+or trap ([decimal.md](decimal.md) §6, [float.md](float.md) §6); PostgreSQL makes them assignment
+casts, a documented divergence.
 
 **Two spellings, one cast.** An explicit cast is written either `CAST(expr AS type)` or, with
 PostgreSQL's postfix operator, `expr :: type` ([grammar.md](grammar.md) §37). The two are
@@ -443,7 +452,7 @@ PostgreSQL's implicit or assignment cast of the constant would:
   `1000 + 1` is `i32 + i32`, and `2147483647 + 1` overflows `i32` (`22003`), all as in
   PostgreSQL. A *computed* result outside the result type traps `22003` at run time (`small +
   small` over `i16`). Beside a float operand a numeric literal (integer or decimal) is `f64`
-  (float.md §4). A `NULL`, string literal or parameter operand is PostgreSQL's unknown and
+  (float.md §4), as an integer or decimal value is cast to `f64` there (float.md §6). A `NULL`, string literal or parameter operand is PostgreSQL's unknown and
   assumes the other operand's type; a parameter beside an integer literal takes the literal's
   type, beside a decimal literal `decimal` ([api.md](api.md) §5). An arithmetic operator whose
   every operand is a bare string literal or `NULL` (`NULL + NULL`, `-'1'`) is PostgreSQL's

@@ -157,7 +157,7 @@ treated as a comparable value (always definite).
 There is **no** cross-family rule: `date × timestamp`, `date × timestamptz`, `date × int`, and
 `date × {text,…}` have no operator, `42883`. **Documented divergence:** PostgreSQL implicitly casts
 `date → timestamp` so `date < timestamp` is well-typed; jed keeps `date` a **strict island**
-this slice (the float-island and timestamp×timestamptz precedents), deferring the date↔timestamp
+this slice (the timestamp×timestamptz precedent), deferring the date↔timestamp
 coercion to the cast follow-on (§6).
 
 ## 5. Literals, casts, keys, cost

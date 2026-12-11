@@ -69,8 +69,9 @@ SELECT * FROM t WHERE xs = ARRAY[40, 50]
   arbitrary expressions, unified to one element type by the rule every common-type site uses,
   `COALESCE`'s included ([types.md §4](types.md)): integers promote to the widest, an integer beside a
   `decimal` gives `decimal` (`ARRAY[1, 1.5]` is a `decimal[]`, each integer converted scale-0), `f32`
-  beside `f64` gives `f64`, and a pair that rule rejects — a float beside an integer or a `decimal`
-  (float's strict island, [float.md §6](float.md)), `i32` beside `text` — is `42804`; in the nested form `ARRAY[ARRAY[…], …]` the
+  beside `f64` gives `f64`, an integer or `decimal` beside a float gives the float (each converted by
+  its implicit cast, [float.md §6](float.md): `ARRAY[1.5::f64, 2]` is `{1.5,2}`), and a pair that
+  rule rejects — `i32` beside `text` — is `42804`; in the nested form `ARRAY[ARRAY[…], …]` the
   sub-arrays unify as two array types do at any common-type site, [types.md §4](types.md), so
   `ARRAY[ARRAY[1::i32], ARRAY[2::i64]]` is an `i64[]` and `ARRAY[ARRAY[1], ARRAY['a'::text]]` is
   `42846` *ARRAY could not convert type text[] to i64[]*) and the `'{…}'` text literal coerced by a

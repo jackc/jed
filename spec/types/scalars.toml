@@ -457,9 +457,12 @@ encoding = { method = "interval-span-i128" }
 # `float(p)` precision typmod is NOT accepted. WIDENING f32 -> f64 is LOSSLESS (every binary32 is an
 # exact binary64), so
 # it is IMPLICIT, exactly like i16 -> i64 (casts.toml); f64 -> f32 is lossy -> explicit.
-# Cross-family int/decimal <-> float stays EXPLICIT either way (float is a strict island — the only
-# implicit edge is within-family widening). Mixed-width float arithmetic/comparison is PG's per-pair
-# operator (float48pl, float84eq, …), computed at the higher rank (compare.toml `max-rank`).
+# int/decimal -> float is IMPLICIT, as PostgreSQL's int -> float8/float4 and numeric -> float8/float4
+# (casts.toml; builtin-registration.md §8 item 19); float -> int/decimal stays EXPLICIT (PG's are
+# assignment casts). f64 stays NOT preferred in the numeric category (PG's float8 is), so an unknown
+# beside only floats is not pulled to f64 (`abs($1)` stays 42725). Mixed-width float
+# arithmetic/comparison is PG's per-pair operator (float48pl, float84eq, …), computed at the higher
+# rank (compare.toml `max-rank`); an int/decimal operand reaches it through its cast to f64.
 # TOTAL ORDER (PG float8 btree): -0 = +0, NaN = NaN, NaN is the LARGEST value (above
 # +Infinity) — see compare.toml `ordering` and ../design/float.md §3. NaN/±Infinity are
 # FIRST-CLASS values (unlike decimal, which excludes them): they enter only via literals/

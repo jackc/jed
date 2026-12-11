@@ -150,6 +150,18 @@ hard-fenced inputs retain their staged policies ([estimator.md §9–§10](estim
   comparison, arithmetic, `CASE` / `COALESCE` / `GREATEST` / `LEAST` or `ARRAY[…]` node (no cast,
   nothing charged); a promoted *column* source of a key bound
   is converted to the key's type as § "Bounded scan / index-nested-loop" states.
+- **Integer / decimal into float.** An integer or `decimal` value that meets a float — an operand
+  of a comparison or arithmetic beside a float, a function argument in a float slot, a `CASE` /
+  `COALESCE` / `GREATEST` / `LEAST` arm or a flat `ARRAY[…]` element whose common type is a float,
+  an assignment to a float column — is wrapped in its implicit **`cast` node** to `f64` (or `f32`),
+  as PostgreSQL places one ([float.md](float.md) §6, [builtin-registration.md](builtin-registration.md)
+  §8 item 19). The cast charges one `operator_eval` each time it is evaluated, and `EXPLAIN` shows
+  it as the explicit cast would; a constant's cast folds at resolve time, so it charges nothing
+  and, against a float key, bounds the scan like a float literal
+  (`expr/float_implicit_cast_index.test`). Conversions made **inside one node** — the set-operation
+  and `VALUES` unifications, a row or record comparison, `= ANY` / `ALL` and `IN (subquery)` over
+  the other operand's values, the element-wise array unification — charge nothing extra, as for
+  the mixed-width floats above.
 - **Eager operands, except the sanctioned short-circuits.** Both operands of every other binary
   node (`compare`, `arith`, `distinct`, …) are **always** evaluated, and so is every argument of a
   function call: a strict call evaluates all its arguments before a NULL one makes the result NULL

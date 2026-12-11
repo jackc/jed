@@ -1475,8 +1475,8 @@ export function eq3(a: Value, b: Value): ThreeValued {
   const c = numericCmp(a, b);
   if (c !== undefined) return bool3(c === 0);
   // Floats compare by the TOTAL order (NaN == NaN TRUE, -0 == +0). A mixed-width float pair never
-  // reaches here — the resolver promotes both to f64 first. float is a strict island, so a
-  // float never compares with int/decimal (resolver rejects 42804).
+  // reaches here — the resolver promotes both to f64 first. A float beside an int/decimal is
+  // handled by numericCmp above (the implicit cast to f64, float.md §6).
   if (a.kind === "f32" && b.kind === "f32") return bool3(floatTotalCmp(a.value, b.value) === 0);
   if (a.kind === "f64" && b.kind === "f64") return bool3(floatTotalCmp(a.value, b.value) === 0);
   if (a.kind === "text" && b.kind === "text") return bool3(a.text === b.text);

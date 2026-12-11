@@ -1648,9 +1648,9 @@ export function requireNumericOperand(t: ResolvedType): void {
     t.kind === "composite" ||
     t.kind === "array" ||
     t.kind === "host" ||
-    // float is a strict island — it never mixes with int/decimal arithmetic (the both-float case
-    // is handled before this; reaching here with a float means a cross-family int/decimal ⊕ float
-    // pair → 42804, float.md §6).
+    // A float operand is handled before this (the both-float case, and an int/decimal ⊕ float pair
+    // whose int/decimal side the resolver casts to f64, float.md §6); reject it here too so any
+    // other caller treats it as a non-(int/decimal) operand.
     t.kind === "float"
   ) {
     throw typeError("arithmetic operators require numeric operands");

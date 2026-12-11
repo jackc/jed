@@ -2732,6 +2732,17 @@ every median within ±3% in every core (the minima within +3.6%, TS `text_distin
 `setop_pushdown_pk`); the retry runs only when a call as written declines, behind the same
 registered-cast check.
 
+Integer and decimal reaching float by PostgreSQL's implicit casts (builtin-registration.md §8 item
+19), against `e32d3dcae`, on two new scratch lanes, five alternating runs each: `float_mixed_filter_scan`
+(a 100k-row scan comparing a double precision, a real and an integer column against integer and
+decimal literals) and `float_mixed_in_list_plan` (planning and probing an indexed double precision
+`IN` of 100 integer literals). Median of the five run medians, base → after: Go 13.52 → 13.59 ms
+(+0.5%) and 285 → 285 µs (+0.2%; both sides bimodal, about 200 or 285 µs per run); Rust 11.98 →
+11.75 ms (−1.9%) and 228 → 229 µs (+0.4%); TS 43.4 → 44.5 ms (+2.7%) and 710 → 729 µs (+2.7%,
+ranges overlapping). Every checksum agrees. The literal folds to a float constant either way; the
+lane setup casts its inserted values so the base build, which rejects decimal → float on insert, can
+load it.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)

@@ -2151,8 +2151,9 @@ flat `ARRAY[…]` constructor ([array.md](array.md) §1), so the constructs cann
   **`decimal`** (oracle: `int2 ∪ int4` → `integer`, `int4 ∪ int8` → `bigint`, `int ∪ numeric` →
   `numeric`);
 - float widths **promoted** to the widest: `f32 ∪ f64` → **`f64`** (oracle: `float4 ∪ float8` →
-  `double precision`). Float never meets integer/`decimal` — that pair stays `42804`, the float
-  island ([float.md](float.md) §6; PostgreSQL would promote to `double precision`);
+  `double precision`). An integer or `decimal` beside a float gives the float — beside `f64`
+  `f64`, beside `f32` alone `f32` — its values converted by the implicit cast ([float.md](float.md)
+  §6; oracle: `int4 ∪ float8` → `double precision`, `numeric ∪ float4` → `real`);
 - two **arrays** by their element types under this same rule, each input converted element-wise
   (`i32[] ∪ i64[]` → `i64[]`, a value no-op; `i32[] ∪ decimal[]` → `decimal[]`; `f32[] ∪ f64[]` →
   `f64[]`; [types.md](types.md) §4); two arrays whose element types do not unify are **`42846`**
@@ -2176,8 +2177,8 @@ resolves it to `text` — the type is not observed in output, see `setops/types.
 `CASE`/`COALESCE`/`GREATEST`/`LEAST` is `text`.
 
 **Deliberate narrowing — record field widening that rewrites fields.** PostgreSQL unifies array
-element types by its full coercion lattice, and jed by this rule (the float island aside: `decimal[]
-∪ f64[]` is jed's `42846`, ledgered). A record is narrower: an anonymous `ROW(…)` unifies only with
+element types by its full coercion lattice, and jed by this rule (the two agree over the numeric
+types: `decimal[] ∪ f64[]` is `f64[]`). A record is narrower: an anonymous `ROW(…)` unifies only with
 an anonymous `ROW(…)` of the same arity whose fields differ at most in integer width — a pair whose
 unification would convert a field (int → `decimal`, `f32` → `f64`) is `42804`, deferred, not
 foreclosed (recorded in the override ledger), and so is an array of such records (`42804`, the
@@ -3919,7 +3920,7 @@ SELECT GREATEST(low, NULL, high)                 -- NULLs are skipped; = GREATES
   `composite`). Because the fold compares its winner, the common type must additionally be
   **orderable**, so the resolved type is gated through the comparability matrix — a **non-orderable** type (`json`/`jsonpath`, which ship
   no ordering operator) is **`42883`**, and a cross-family or structurally-mismatched pair
-  (including `i32range` × `i64range`, or `float` × `int`/`decimal` — the float island) is
+  (including `i32range` × `i64range`; `float` × `int`/`decimal` unifies at the float, §25) is
   **`42804`** (`GREATEST/LEAST types must be compatible`). The winner is the max (`GREATEST`) or
   min (`LEAST`) under the unified type's **total order** — the same order `ORDER BY` and `MIN`/`MAX`
   use, so the three never disagree.

@@ -400,7 +400,7 @@ func (t scalarType) Max() int64 {
 
 // Rank is the promotion-tower rank within a family: i16 < i32 < i64, and (a SEPARATE
 // tower) f32 < f64 (spec/types/compare.toml). Ranks are only compared within one family
-// (the integer promote path and the float promote path never mix — float is a strict island).
+// (an integer or decimal meets a float through its implicit cast to f64 instead, float.md §6).
 func (t scalarType) Rank() int {
 	switch t {
 	case scalarInt16, scalarFloat32:

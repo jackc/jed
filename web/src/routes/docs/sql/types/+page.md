@@ -34,6 +34,13 @@
   ('1.0000000596046447753906250000000000001'::text)::f32::text
     AS rounded_to_real;`;
 
+	const floatImplicitDemo = `SELECT
+  2::i32 = 2.0::f64                 AS int_equals_float,
+  7::i32 / 2.0::f64                 AS mixed_division,
+  COALESCE(NULL, 1.5::f64, 2::i32)  AS common_type,
+  ARRAY[1::i64, 2.5::f64]           AS float_array,
+  sin(1::i32)                       AS int_into_float;`;
+
 	const floatRoundDemo = `SELECT
   round(1e308::f64, 1)::text AS large_value,
   round(123::f64, -1000)::text AS coarse_rounding;`;
@@ -289,6 +296,12 @@ FROM (VALUES (date '2024-01-15'), (date '2024-02-15')) AS v(d);`;
   justify_days(interval '45 days')              AS days_to_months,
   justify_interval(interval '1 mon -1 hour')    AS same_sign;`;
 
+	const intervalScaleDemo = `SELECT
+  interval '2 hours' * 3                AS tripled,
+  interval '1 year' / 7                 AS seventh_of_a_year,
+  interval '1 month 1 day' * 0.75       AS fractional_cascade,
+  interval '1 day' * 1.5::f64           AS float_factor;`;
+
 	const ageDemo = `SELECT
   age(timestamp '2001-04-10', timestamp '1957-06-13')  AS years_months_days,
   age(timestamp '2024-03-01', timestamp '2024-01-31')  AS month_end,
@@ -387,9 +400,20 @@ An integer argument takes a function's `numeric` overload when it has one: `powe
 `log(2, 8.0)`, `round(5)`, `sqrt(2)` and `power(2, 3)` all return `numeric`. This is a deliberate
 difference from PostgreSQL, which resolves an integer through `double precision`: `sqrt(2)` is
 `1.414213562373095` in jed and `1.4142135623730951` in PostgreSQL. Write `sqrt(x::f64)` for the
-float version. A float-only function takes a number literal, so `sin(1)` works and `power(x, 3)` on
-an `f64` column returns `f64`, but an integer or `numeric` column next to a float still needs a cast
-(`42883`).
+float version. A float-only function takes an integer or `numeric` argument through its implicit
+cast to `f64`, so `sin(1)` and `sin(int_col)` work, and `power(f64_col, int_col)` returns `f64`.
+
+An integer or `numeric` value meets a float the way it does in PostgreSQL, through an implicit cast
+to `double precision`: `int_col = f64_col` compares the two as `f64`, `int_col + f64_col` is an
+`f64` (an `f32` beside an integer gives `f64` too, as PostgreSQL's `float84pl` does), and
+`COALESCE`, `CASE`, `UNION`, `VALUES` and `ARRAY[…]` choose the float as the common type. An
+`INSERT … SELECT` of an integer or `numeric` column into a float column converts it. The cast rounds
+to the nearest `f64` (an `i64` beyond 2⁵³ loses its low digits), and a `numeric` too large or too
+small for the float is an error (`22003`). The reverse direction, float to integer or `numeric`,
+still needs an explicit cast. An integer constant compared with an indexed float column is converted
+once, so the index is still used:
+
+<LiveSql demo="floatImplicitDemo" query={floatImplicitDemo} rows={1} />
 
 `double precision` is an alias for `f64` in column declarations, casts, arrays, and typed
 string literals such as `DOUBLE PRECISION '1.5'`. Both words are bare SQL keywords.
@@ -672,11 +696,10 @@ never silently lands in a `text` column.
 Concatenation and the array builders and search functions (`||`, `array_append`, `array_prepend`,
 `array_cat`, `array_remove`, `array_replace`, `array_position`, `array_positions`) widen on their
 own, as in PostgreSQL: the result's element type is the common type of the arguments. So
-`ARRAY[1::i32] || 9000000000::i64` is an `i64[]` and `ARRAY[1, 2] || 2.5` a `numeric[]`. A float
-never meets an integer or `numeric` implicitly, so mixing those is still an error (`42883`). The
-`ARRAY[…]` constructor's elements unify the same way, as `COALESCE`'s arguments do: `ARRAY[1, 2.5]` is
-a `numeric[]` (`{1,2.5}`) and `ARRAY[1::f32, 2::f64]` an `f64[]`, while `ARRAY[1.5::f64, 2]` is an
-error (`42804`).
+`ARRAY[1::i32] || 9000000000::i64` is an `i64[]`, `ARRAY[1, 2] || 2.5` a `numeric[]`, and an integer
+array beside an `f64` an `f64[]`. The `ARRAY[…]` constructor's elements unify the same way, as
+`COALESCE`'s arguments do: `ARRAY[1, 2.5]` is a `numeric[]` (`{1,2.5}`), and `ARRAY[1::f32, 2::f64]`
+and `ARRAY[1.5::f64, 2]` are `f64[]`.
 
 An array type may carry its element's modifier — `numeric(6,2)[]`, `varchar(4)[]`, `timestamp(3)[]`,
 `interval day to second(2)[]` — and every element follows it, as in PostgreSQL: numbers are rounded to
@@ -1064,6 +1087,14 @@ whole 30-day chunks into months, and `justify_interval` does both and gives ever
 sign:
 
 <LiveSql demo="justifyDemo" query={justifyDemo} rows={1} />
+
+Multiplying or dividing an `interval` by a number is PostgreSQL's `interval * double precision` and
+`interval / double precision`: an integer or `numeric` factor is converted to `f64`, each field is
+scaled and truncated, and the fractional months and days carry down into days and time, computed in
+double precision exactly as PostgreSQL does, so the results match it to the microsecond. Dividing by
+zero is `22012`; a `NaN` factor, an infinite multiplier, or a result out of range is `22008`:
+
+<LiveSql demo="intervalScaleDemo" query={intervalScaleDemo} rows={1} />
 
 `age(a, b)` subtracts two `timestamp`s (or two `timestamptz`s) **field by field**, so the answer
 keeps calendar years and months where `a - b` counts days; a short day field borrows the length of

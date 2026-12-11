@@ -103,9 +103,9 @@ anchor's typmod.
 
 > A bare integer literal has PostgreSQL's type ([types.md](types.md) §6), so `SELECT 1` seeds an
 > `i32` column as in PostgreSQL, and a bare integer literal in the recursive term beside an `i32`
-> anchor column fits it. Beside an `f64` anchor column the literal is `i32`, which has no common
-> type with `f64` (the float island, [float.md](float.md) §6), so the union is `42804` where
-> PostgreSQL's `int4` widens to `float8` (ledgered; write `2.0` or `2::f64`).
+> anchor column fits it. Beside an `f64` anchor column the literal is `i32`, whose common type with
+> `f64` is `f64` (the integer's implicit cast, [float.md](float.md) §6), so the column is `f64` as
+> in PostgreSQL.
 
 ## 3. Visibility — self, not forward
 

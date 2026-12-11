@@ -250,7 +250,7 @@ Beyond `count`, `sum`, `avg`, `min`, and `max`, the aggregates include `bool_and
 `regr_avgx`, `regr_avgy`, `regr_sxx`, `regr_syy`, `regr_sxy`, `regr_slope`, `regr_intercept`, and
 `regr_r2`. As in PostgreSQL, the variance and standard-deviation aggregates are exact over integers
 and `numeric` (a `numeric` result) and use `double precision` over floats, and the two-argument ones
-return `double precision` for any numeric arguments.
+take `double precision`, an integer or `numeric` argument converted to it, and return `double precision`.
 An aggregate's argument list may end in its own `ORDER BY` — the order it folds its input in — which
 is what fixes the element order of `jsonb_agg` / `json_agg` and the last-wins key of
 `jsonb_object_agg` (`jsonb_agg(name ORDER BY price DESC)`, `jsonb_object_agg(k, v ORDER BY ts)`).
@@ -596,9 +596,9 @@ simple form `CASE x WHEN v THEN r … END` compares an operand for equality per 
 way to substitute a default (`coalesce(nickname, name)`) or make an empty aggregate count as zero
 (`coalesce(sum(x), 0)`). `CASE` and `COALESCE` both evaluate lazily, left to right, exactly as far
 as needed — a `1/0` in an unreached branch or argument never runs — and the branch/argument types
-must unify to one common type (numerics promote, `f32` with `f64` is `f64`, and identical types of
-any kind — `jsonb`, ranges, arrays, composites — always unify; mixing, say, an integer and a text
-branch is an error). A bare string literal takes its type from the other branches, as in PostgreSQL,
+must unify to one common type (numerics promote, an integer or `numeric` with a float is the float,
+`f32` with `f64` is `f64`, and identical types of any kind — `jsonb`, ranges, arrays, composites —
+always unify; mixing, say, an integer and a text branch is an error). A bare string literal takes its type from the other branches, as in PostgreSQL,
 when that type is a date/time type, `interval`, `uuid`, `bytea`, a JSON type, an enum, an array or a
 range — `coalesce(due_date, '2025-01-01')` is a `date`, `ARRAY['…'::uuid, '…']` a `uuid[]` — but
 never a number or a boolean (`coalesce(n, '0')` is still `42804`). `UNION`/`INTERSECT`/`EXCEPT` and

@@ -163,8 +163,9 @@ contract are shared. Only term extraction and the accelerated operator shapes di
   (`2.0` → `2`), and otherwise equals no element, so `= ANY` is provably empty. An integer outside a
   narrower integer element's range (`5000000000` against `i32[]` from a sibling column) likewise
   equals no element. Only `= ANY` reaches this: array `@>`, `&&`, and `=` across integer and decimal
-  element types do not resolve (`42883` / `42804`), and floats do not compare with integers or
-  decimals at all.
+  element types do not resolve (`42883` / `42804`), and an integer or decimal meeting a float is
+  the float comparison of [float.md §6](float.md) (the integer or decimal cast to `f64`), not this
+  conversion.
 - `consistent` is **the residual operator itself** — see §6: this slice always re-applies
   the original `@>`/`&&` predicate to each candidate row as the residual `WHERE` filter
   (the standard bounded-scan contract — [indexes.md §5](indexes.md)), rather than trusting

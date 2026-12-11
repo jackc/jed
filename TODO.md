@@ -49,8 +49,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     function in `FROM` (`FROM lower('a')`) is unsupported (42883); PG accepts both.
 - [ ] **Literal and cast follow-ons after PG-typed integer literals** (builtin-registration.md §8
   items 16–17). Each differs from PostgreSQL and was outside those decisions:
-  - int → f32/f64 and decimal → f32/f64 are implicit casts in PG and explicit in jed; an integer
-    literal beside an f64 in `COALESCE` / `CASE` / `UNION` is 42804 (float strictness).
   - integer widths stay interchangeable in an `unnest(record[])` column-definition list
     (composite.md §13), whose reason (the i64 literal) is gone.
   - `INSERT … SELECT 100000 WHERE false` into an i16 column succeeds (PG 22003 at plan);

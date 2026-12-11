@@ -505,17 +505,18 @@ implicitly to `numeric`. jed reaches the same overload through the argument-coer
 ([arg-coercion.md](arg-coercion.md)), which replaced the per-row `arg_resolution = "promote"` this
 section used to describe. An integer facing a decimal takes the `decimal × decimal` row (`power(2.0,
 3)`, `power(int_col, 0.5)`, `log(2, 8.0)` → `numeric`); an integer or decimal *constant* facing a
-float takes the float row (`pow(f, 3)`, `atan2(1.0::f64, 1)` → `f64`). A float *value* never meets
-an integer or decimal *value* — float is a strict island ([float.md](float.md) §6) — so
-`power(f, i)` stays `42883` where PostgreSQL casts `i` to `float8` (an oracle override). Two
+float takes the float row (`pow(f, 3)`, `atan2(1.0::f64, 1)` → `f64`). An integer or decimal
+*value* facing a float value takes the float row through its implicit cast to `f64`, a cast node
+(`power(f, i)` → `f64`, as PostgreSQL casts `i` to `float8`; [float.md](float.md) §6). Two
 integers take the `decimal` row too (`power(2, 10)` → `numeric`; PostgreSQL returns `float8`,
 arg-coercion.md §6).
 
-The integer is converted at scale 0 inside the call, as the arithmetic promotions do, and nothing
-is charged: `power(2.0, 3)` costs one less than the spelling with an explicit `::numeric`. The
+An integer bound for a `decimal` slot is converted at scale 0 inside the call, as the arithmetic
+promotions do, and nothing is charged (a value bound for a float slot is the charged cast above): `power(2.0, 3)` costs one less than the spelling with an explicit `::numeric`. The
 resolver-routed functions with numeric pairs reconcile by the same rules in their own resolvers:
 `mod`/`div`/`gcd`/`lcm` promote an integer beside a decimal, and `width_bucket`'s float form adapts
-its literal operands to `f64`, so `width_bucket(f, 0, 10, 5)` resolves as in PostgreSQL.
+its literal operands to `f64` and casts an integer or decimal value to `f64`, so
+`width_bucket(f, 0, 10, 5)` and `width_bucket(f, i, 10, 5)` resolve as in PostgreSQL.
 
 Numeric `width_bucket` keeps its internal differences and scaled numerator exact without
 applying the numeric value-format cap to them. Valid operands near the digit limit can still
@@ -752,7 +753,7 @@ duplicate / collision `42601`); every still-empty trailing slot is filled from `
 and a still-empty *non*-defaulted slot means no overload matches (`42883`). Each resolved
 argument is then resolved **with its declared family as the expected-type hint** — this is what
 lets a bare numeric literal adapt to the `f64` `secs` slot (reusing the existing float
-literal-adaptation path; float is otherwise a strict island), so `make_interval(secs => 1.5)`
+literal-adaptation path, [float.md](float.md) §4), so `make_interval(secs => 1.5)`
 and `make_interval(secs => 2)` work like PG instead of erroring as a family mismatch. Fully
 positional calls take a fast path identical to before (no names, no behavior change). The
 feature is **resolution-only**: the executor, the type system, and the **cost** are untouched —

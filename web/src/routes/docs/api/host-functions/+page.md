@@ -611,7 +611,8 @@ use. jed picks the host function (or built-in) whose arguments need the cheapest
 
 - an integer widens to a wider integer (`i16 → i32 → i64`), the nearest width first;
 - an integer becomes `numeric` (cost more than any integer widening);
-- a number literal can become a float; an integer or `numeric` *column* never does;
+- an integer or `numeric` becomes a float, as PostgreSQL casts it to `double precision` (costlier
+  than becoming `numeric`, so a `numeric` overload wins over a float one);
 - an `f32` widens to `f64`.
 
 So a host `discount(i64, i64)` also takes `i32` columns, and a host `scale_by(numeric)` takes

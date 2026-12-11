@@ -932,9 +932,10 @@ variable first, as in PostgreSQL — and fold only the pairs whose arguments are
 no such pair the result is NULL (`regr_count`: 0). PostgreSQL defines them only over `float8` and
 casts other numeric arguments to it, and jed matches that: the catalog row is
 `(numeric, numeric) → f64` (`regr_count → i64`), where the `numeric` pseudo-family is any integer,
-decimal, or float type, in any mix, and each argument is widened to `f64` before the fold as a cast to
-`float8` would (an integer to the nearest `f64`, a decimal by its correctly rounded conversion — the
-`percentile_cont` rule, §13). The fold is PostgreSQL's `float8_regr_accum`, the two-variable
+decimal, or float type, in any mix. An integer or decimal argument takes its implicit cast to `f64`
+(a cast node, as PostgreSQL places one: an integer to the nearest `f64`, a decimal by its correctly
+rounded conversion — [float.md](float.md) §6), which charges one `operator_eval` per row beside the
+aggregate's own costs (a constant's cast folds); an `f32` widens to `f64` inside the fold. The fold is PostgreSQL's `float8_regr_accum`, the two-variable
 Youngs-Cramer update of `(N, Σx, Sxx, Σy, Syy, Sxy)`:
 
 ```

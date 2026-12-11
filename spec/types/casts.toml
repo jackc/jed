@@ -105,7 +105,7 @@
 #   builtin-registration.md D9) — the value rows of the argument-coercion cost table. A host's
 #   implicit cast declares its own (default 10). Three bands, checked by ../functions/verify.rb with
 #   compare.toml's literal rows: staying in a family (1-2) < leaving it (3: integer -> decimal,
-#   bpchar <-> text) < a literal entering the float island (4-5). compare.toml's [[promotion]] and
+#   bpchar <-> text) < entering the float family (4-5: integer or decimal -> f64 at 4, -> f32 at 5). compare.toml's [[promotion]] and
 #   [[comparable]] rows are derived from these rows and scalars.toml's categories (verify.rb).
 # on_overflow:
 #   trap        raise the named error when the value does not fit `to` (CLAUDE.md §8)

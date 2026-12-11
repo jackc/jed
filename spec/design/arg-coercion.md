@@ -12,6 +12,10 @@
 > the `coercion_cost` of casts.toml's implicit casts, and a host's implicit cast carries its own
 > (default 10, `HostCast.WithCost`); compare.toml keeps only the literal rows. The table the cores
 > read (`ARG_COERCIONS`) is the two concatenated, value rows first (§3).
+>
+> **builtin-registration.md §8 item 19, built 2026-12-10:** integer and decimal → `f32`/`f64` are
+> implicit casts (value rows at 4 / 5), so an integer or decimal value fills a float slot through a
+> cast node; the literal → float rows are gone (§3, §4.1, §6.1).
 
 ## 1. Problem
 
@@ -50,11 +54,12 @@ conversion has a cost, the candidate with the lowest total wins, and a tie is an
 **Non-goals.**
 
 - **No new conversions.** The pass uses only conversions jed already performs implicitly
-  elsewhere: widening within the integer and float towers and the `integer → decimal` promotion
-  ([casts.toml](../types/casts.toml) `mode = "implicit"`, [compare.toml](../types/compare.toml)),
-  and a numeric literal's adaptation to its context ([types.md](types.md) §6, [float.md](float.md)
-  §6). A float *value* still never meets an integer or decimal value (the float island), and text
-  never becomes a number or date.
+  elsewhere: widening within the integer and float towers, the `integer → decimal` promotion and
+  the integer/decimal → float casts ([casts.toml](../types/casts.toml) `mode = "implicit"`,
+  [compare.toml](../types/compare.toml)), and a numeric literal's adaptation to its context
+  ([types.md](types.md) §6, [float.md](float.md) §4). An integer or decimal *value* reaches a float
+  slot through its implicit cast, as in PostgreSQL ([float.md](float.md) §6; builtin-registration.md
+  §8 item 19); text never becomes a number or date.
 - **No PostgreSQL preferred-type heuristics.** PostgreSQL ends overload resolution with category
   preferences (`float8` among numerics, `text` among strings). [functions.md §9.1](functions.md)
   already declines them for unknown-typed arguments. This pass declines them too: a tie is `42725`.
@@ -117,27 +122,21 @@ from = "i64"
 to   = "decimal"
 cost = 3
 
-# a numeric constant into the float island (literal only)
+# integer / decimal -> float (value; builtin-registration.md §8 item 19)
 [[arg_coercion]]
-from = "integer_literal"
+from = "i16"          # and i32, i64, decimal
 to   = "f64"
 cost = 4
 
 [[arg_coercion]]
-from = "integer_literal"
-to   = "f32"
-cost = 5
-
-[[arg_coercion]]
-from = "decimal_literal"
-to   = "f64"
-cost = 4
-
-[[arg_coercion]]
-from = "decimal_literal"
+from = "i16"          # and i32, i64, decimal
 to   = "f32"
 cost = 5
 ```
+
+(Before item 19 the float rows were literal rows only, `integer_literal` / `decimal_literal` →
+`f64` / `f32` at 4 / 5, and a value never entered a float slot. A literal now reaches a float slot
+through its own type's value row, at the same costs.)
 
 That is the whole table. A literal source also takes the value rows of its **own type**: an integer
 constant is `i32` if it fits, else `i64` ([types.md](types.md) §6), so `f(5)` reaches a host
@@ -148,7 +147,7 @@ the `i32` slot now matching a fitting constant exactly.)
 
 **Cost bands.** The costs form three bands, and verify.rb checks the ordering between them:
 staying in the tower (1–2) is cheaper than leaving it for `decimal` (3), which is cheaper than
-entering the float island (4–5). Within a band, a nearer type is cheaper. The bands are what make
+entering the float family (4–5). Within a band, a nearer type is cheaper. The bands are what make
 a host's `f(i64)` beat a host's `f(decimal)` for an `i16` argument, and `decimal` beat `float` for
 an integer.
 
@@ -159,13 +158,14 @@ argument adopts that member: an integer constant in a `float` slot costs 4 and b
 
 **Checks** ([../functions/verify.rb](../functions/verify.rb) check 18). Every implicit cast carries a
 positive `coercion_cost` and no other cast does; a literal row's source is a literal kind and its
-target a role type; only a literal row enters the float family from outside it. Costs are positive integers, each pair appears once, and
+target a role type; every row into the float family costs more than every other row. Costs are positive integers, each pair appears once, and
 the band ordering holds. `scripts/gen_catalog.rb` emits the table into each core's operators module
 beside `OPERATORS` (`ARG_COERCIONS` / `argCoercions`).
 
 **Why two files.** A value row is an implicit cast's cost, so it lives on the cast (D9: one
-algorithm reads registered casts, jed's and a host's alike). Five rows are literal adaptations, which
-are not casts and so stay compare.toml rules of the role types.
+algorithm reads registered casts, jed's and a host's alike). The remaining literal rows (an integer
+constant into `i16`) are adaptations, which are not casts and so stay compare.toml rules of the role
+types.
 
 **Why `decimal` is cheaper than `float`.** This one ordering is the design's main value judgment.
 It makes an integer argument prefer a `decimal` overload over a binary `float` overload, where
@@ -210,6 +210,9 @@ Resolution of a generic-path call `f(a₁ … aₙ)` becomes:
   `i16` slot when the value fits, else `22003`), as PostgreSQL folds the cast of a constant.
   This applies to a host function's literal retry too (§9.1), so `jsonb_col + 1` reaches a host
   `jsonb + i64` operator.
+- An integer or decimal *value* bound for a float slot is wrapped in its implicit cast to the
+  slot's type (`f64` in a `float` slot), a cast node, as PostgreSQL places a cast on a function
+  argument ([float.md](float.md) §6).
 - Everything else — a value, or an integer constant bound for a `decimal` slot — keeps its resolved
   expression and converts inside the call: an integer to a wider integer or to `decimal` at scale 0,
   an `f32` to `f64`, as the per-pair arithmetic and comparison operators widen a narrower operand. The built-in kernels with a
@@ -217,14 +220,16 @@ Resolution of a generic-path call `f(a₁ … aₙ)` becomes:
   types before it runs, on the row and batch paths alike, so the batch ABI
   ([extensibility.md](extensibility.md) §4.2.1) is unchanged.
 
-**Cost.** Coercion charges nothing. This matches [cost.md](cost.md) ("the integer → `decimal`
-promotion [is a] value conversion inside the … node (no cast, nothing charged)"): `sqrt(int_col)`
-costs one `operator_eval` less per row than `sqrt(int_col::numeric)` (`expr/arg_coercion.test`). An
-explicit cast still charges its own evaluation, and a host function still charges its declared
-cost. One existing charge is unchanged and not part of the pass: a built-in float function whose
-result is `f64` widens an `f32` argument through the implicit cast node cost.md "Mixed-width
-floats" describes, which charges one `operator_eval`; that argument matched its `float` slot
-exactly.
+**Cost.** A conversion inside the call charges nothing. This matches [cost.md](cost.md) ("the
+integer → `decimal` promotion [is a] value conversion inside the … node (no cast, nothing
+charged)"): `sqrt(int_col)` costs one `operator_eval` less per row than `sqrt(int_col::numeric)`
+(`expr/arg_coercion.test`). An integer or decimal value entering a float slot is the exception: its
+cast node charges one `operator_eval` per evaluation, the same as the explicit cast
+(`sin(int_col)` costs what `sin(int_col::f64)` does), and a constant's cast folds. An explicit cast
+still charges its own evaluation, and a host function still charges its declared cost. One existing
+charge is unchanged and not part of the pass: a built-in float function whose result is `f64` widens
+an `f32` argument through the implicit cast node cost.md "Mixed-width floats" describes, which
+charges one `operator_eval`; that argument matched its `float` slot exactly.
 
 **Result type.** It comes from the selected row's `result`, computed over the *coerced* argument
 types. So `abs`'s `"promoted"` sees the post-coercion family.
@@ -234,11 +239,12 @@ types. So `abs`'s `"promoted"` sees the post-coercion family.
 | Call | Candidates (score) | Selected |
 |---|---|---|
 | `sqrt(2)` | `sqrt(decimal)` 3, `sqrt(float)` 4 | `sqrt(decimal)` → `1.414213562373095` |
-| `sqrt(int_col)` | `sqrt(decimal)` 3; `sqrt(float)` not admitted (a value) | `sqrt(decimal)` |
+| `sqrt(int_col)` | `sqrt(decimal)` 3, `sqrt(float)` 4 | `sqrt(decimal)` (§6.3) |
 | `sin(1)` | `sin(float)` 4 | `sin(float)` → `0.8414709848078965` |
-| `sin(int_col)` | none | `42883` (the float island; unchanged) |
+| `sin(int_col)` | `sin(float)` 4 | `sin(float)`, `int_col` cast to `f64` |
 | `power(2.0, 3)` | `(decimal, decimal)` 3, `(float, float)` 8 | decimal, as §9.2 today |
 | `pow(f64_col, 3)` | `(float, float)` 4; decimal not admitted | float, as §9.2 today |
+| `power(f64_col, int_col)` | `(float, float)` 4 | float, `int_col` cast to `f64` |
 | `power(2, 10)` | `(decimal, decimal)` 6, `(float, float)` 8 | decimal → `1024.0000000000000` |
 | `round(5)` (stand-in row removed) | `round(decimal)` 3, `round(float)` 4 | decimal → `5`, as today |
 | `round(5, 2)` | `round(decimal, integer)` 3, `round(float, integer)` 4 | decimal |
@@ -248,7 +254,7 @@ types. So `abs`'s `"promoted"` sees the post-coercion family.
 | host `f(i32)`, `f(i64)`; `f(i16_col)` | `f(i32)` 1, `f(i64)` 2 | `f(i32)` |
 | host `f(i16)`, `f(i32)`; `f(5)` | `f(i32)` 1, `f(i16)` 2 | `f(i32)`; `f(100000)` admits neither, `42883` |
 | host `f(i64)`, `f(decimal)`; `f(i16_col)` | `f(i64)` 2, `f(decimal)` 3 | `f(i64)` |
-| host `g(f64)`; `g(2)` | `g(f64)` 4 | `g(f64)`; `g(int_col)` stays `42883` |
+| host `g(f64)`; `g(2)` | `g(f64)` 4 | `g(f64)`; `g(int_col)` too, `int_col` cast to `f64` |
 | host `sqrt(i64)`; `sqrt(int_col)` | exact host match in step 2 | `sqrt(i64)`; the pass never runs |
 | host `sqrt(i32)`; `sqrt(i16_col)` | built-in `sqrt(decimal)` 3, host `sqrt(i32)` 1 | host `sqrt(i32)`: lower score |
 
@@ -332,7 +338,8 @@ column was `42883`; the pass gives them the same implicit conversions built-ins 
 - **Four oracle overrides** that recorded `42883` for an integer call (`sqrt(4)`, `sqrt(2)`,
   `ln(2)`, `power(2, 10)`) became value overrides (§6), as did the corpus's `sign(2)`. Float-only
   calls like `sin(1)` match PostgreSQL outright. The two float-island overrides (`power(f, i)`,
-  `width_bucket(f, i, …)`) stay.
+  `width_bucket(f, i, …)`) stayed until integer and decimal values reached float by implicit cast
+  (builtin-registration.md §8 item 19), which closed them.
 
 ## 6. Integer arguments: `decimal` over `float8`
 
@@ -350,8 +357,10 @@ returns `numeric` instead:
 - **Different rendered value:** the transcendentals, `sqrt(2)` (`1.414213562373095` vs
   `1.4142135623730951`), `ln(2)`, `exp(1)`, `power(2, 10)` (`1024.0000000000000` vs `1024`). These
   changed from error overrides to value overrides in the ledger.
-- **Still an error where PostgreSQL resolves:** an integer or decimal *value* in a float-only
-  function (`sin(int_col)`, `power(f64_col, int_col)`). This is the float island, unchanged.
+- **No longer an error:** an integer or decimal *value* in a float-only function (`sin(int_col)`,
+  `power(f64_col, int_col)`) was `42883` under the float island; since builtin-registration.md §8
+  item 19 it takes its implicit cast to `f64` and matches PostgreSQL. Only where a `decimal` row
+  also exists does the integer still prefer it.
 
 Seen from the user's side, the first group is invisible except to a typed host API. The second is
 the real cost of the design: a query copied from PostgreSQL returns a correctly rounded answer
@@ -362,13 +371,13 @@ with different digits, where it used to fail loudly.
 **For `decimal`:**
 
 - **It is the only lossless target.** Every `i64` is an exact `decimal`; an `i64` above 2⁵³ loses
-  digits as an `f64`. That is why casts.toml makes `int → f64` explicit-only and why
-  [float.md](float.md) §6 forbids an integer *value* from silently becoming a float.
-- **Literals and columns resolve alike.** Under the float island, `float8` is reachable only from a
-  literal. Choosing it would make `sqrt(2)` an `f64` call while `sqrt(int_col)` takes the `decimal`
-  row (or fails), so the result type would depend on whether the argument is a literal. With
-  `decimal`, both select the same row and type. Giving columns `float8` too would mean relaxing the
-  float island, a larger change than this design.
+  digits as an `f64`. (`int → f64` is an implicit cast since builtin-registration.md §8 item 19,
+  but at cost 4, above `decimal`'s 3.)
+- **Literals and columns resolve alike.** When this was decided, under the float island, `float8`
+  was reachable only from a literal: choosing it would have made `sqrt(2)` an `f64` call while
+  `sqrt(int_col)` took the `decimal` row, so the result type would depend on how the argument is
+  spelled. With `decimal`, both select the same row and type. Item 19 later let columns reach
+  `float8` too, so either choice is now consistent; the cost order keeps `decimal`.
 - **Byte-identical results.** The `decimal` transcendentals are a byte-exact port of PostgreSQL's
   `numeric.c` and agree across cores by construction ([decimal.md](decimal.md) §8). The float
   transcendentals sit on the determinism ledger and are compared within a tolerance (`R` tag,
@@ -395,9 +404,11 @@ with different digits, where it used to fail loudly.
 ### 6.3 Decision
 
 ✅ **Decided (2026-10-24): `decimal`.** The deciding reasons are the first two: `decimal` is the only
-lossless target, and choosing `float8` for literals while the float island keeps columns out would
-make a call's type depend on how its argument is spelled. Determinism and consistency with the
-existing jed behavior support it.
+lossless target, and choosing `float8` for literals while the float island kept columns out would
+have made a call's type depend on how its argument is spelled. Determinism and consistency with the
+existing jed behavior support it. builtin-registration.md §8 item 19 (2026-12-10) removed the float
+island but kept this preference: an integer argument still takes a `decimal` row where one exists
+(cost 3 < 4), and a float-only function takes it by the implicit cast.
 
 The speed and cost penalties are real but have a workaround: a caller who wants the float kernel
 writes the cast, `sqrt(x::f64)`. `expr/arg_coercion.test` carries a cost entry for an integer
@@ -453,8 +464,11 @@ function's slot by a retry after the resolution as written declines it
 integer promotes to `decimal`, and a numeric literal adapts to a float operand. They now read
 conversion admissibility and literal float targets from the shared table. Dedicated resolution
 keeps operand-pair contextual typing, NULL handling, integer result-width promotion, and the
-three-operand float-family choice unchanged. Value promotion remains inside the kernel, without
-new cast nodes or evaluation charges. This is refactoring with no observable change. The
+three-operand float-family choice unchanged. Integer → `decimal` promotion remains inside the
+kernel, without new cast nodes or evaluation charges. Since builtin-registration.md §8 item 19,
+`width_bucket` (both forms) also takes an integer or decimal *value* beside a float operand or
+float thresholds through its implicit cast to `f64`, a cast node; `div` and `gcd`/`lcm` have no
+float form, as in PostgreSQL (float → numeric is not implicit), so a float argument is `42883`. The
 polymorphic, regex and VARIADIC resolvers
 share nothing with the table.
 
@@ -472,5 +486,5 @@ share nothing with the table.
    updated.
 4. ✅ **Capture check** (§7): coercion_snapshot.rb / .toml, run by `mise run verify`.
 5. ✅ **Resolver consistency cleanup** (§8). `div`, `gcd`/`lcm` and `width_bucket`
-   read their numeric reconciliation from the table. Existing numeric, float-island, NULL, and
+   read their numeric reconciliation from the table. Existing numeric, float-family, NULL, and
    cost corpus entries remain unchanged.

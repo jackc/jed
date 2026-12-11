@@ -29,9 +29,12 @@
 > meeting a kernel contract, the every-row cross-check, and the switch of scalar function calls to
 > the host matcher with the catalog function path deleted, the scalar function kernels offered;
 > no format change) are built (2026-12-10); its operator registrations, the operator matcher and
-> the every-row operator cross-check are built in Go (2026-12-10), the switch stopped on §8 item 18;
+> the every-row operator cross-check are built in Go (2026-12-10), the switch stopped on §8 item 18
+> (decided 2026-12-10, not built);
 > host aggregates take family slots (Go); the aggregate registrations are not built (§8 item 15
-> stopped).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> stopped, then superseded by item 19); §8 item 19 (integer and `decimal` → float implicit, as
+> PostgreSQL; interval scaling as PostgreSQL's single `interval * float8`) is built (2026-12-10,
+> all cores).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -1895,9 +1898,11 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         constants, typed NULLs, `ARRAY[…]`) and unary minus over each — through both paths and
         compares node, type, parameter types, statement flags and error. They agree everywhere
         except 24 calls, each an unknown-typed operand (a bare `NULL`, an untyped `$N`) beside a
-        symbol with several operators, pinned in the test and stopped for a decision (§8 item 18).
-        The corpus passes on the matcher path except `expr/interval_scale.test`'s
-        `INTERVAL '1 day' * NULL`. **Not built:** the switch (deleting the hand-written dispatch and
+        symbol with several operators, pinned in the test and stopped for a decision (§8 item 18);
+        §8 item 19's single `interval * f64` removed the three interval pins (21 remain), and the
+        matcher casts an integer or `decimal` operand into a float slot as the hand path does.
+        The corpus passed on the matcher path except `expr/interval_scale.test`'s
+        `INTERVAL '1 day' * NULL`, which item 19 resolves. **Not built:** the switch (deleting the hand-written dispatch and
         `binaryOpKernel` / `polyKernel` / `operatorKernel`), joining host operators into the
         matcher's candidates (they are still tried after the reserved ones, D1), and offering the
         operator kernels.
@@ -1908,7 +1913,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         **Not built:** the reserved aggregate registrations (`sum`, `avg`, `bit_*` per type;
         `count`, `min`, `max`, `array_agg`, the JSON aggregates over `"any"` / `anyelement`), their
         cross-check and switch — stopped on §8 item 15, whose decided `(f64, f64)` would reject
-        the integer and `decimal` statistics calls the corpus makes.
+        the integer and `decimal` statistics calls the corpus makes; item 19 made those casts
+        implicit, so the `(f64, f64)` registrations are unblocked.
      4. **Class A hooks retire**, name by name, each name's rows registering as signatures with
         steps 3a–3c's features and keeping every error, unknown-argument outcome and implicit-cast
         node its resolver gives: first the family and `promoted` names (`resolve_div`,
@@ -2196,6 +2202,13 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     the kernel converting to `f64` itself, as today), now that host aggregates take family slots
     (§7 step 6c item 3) — no new implicit cast and no per-name rule; (c1) is worth deciding on its
     own merits later.
+
+    *Superseded by item 19 (2026-12-10).* (c1) was decided there: integer and `decimal` → `f64`
+    are implicit, so (c) stands with no extra rule. Until item 3's aggregate registrations are
+    built, the 11 rows keep their `numeric` pseudo-family registration and resolve as `(f64, f64)`
+    would: an integer or `decimal` argument takes a cast node to `f64` (same results; each corpus
+    cost line rises by the per-row cast, `aggregates/corr.test` 20 → 32). Registering them
+    `(f64, f64)` is then item 3's mechanical step.
 16. **`f64 → f32` under assignment** (found after item 14). Item 14 made `f32col * 0.5` an `f64`
     (`float48mul`), so `UPDATE t SET f = f * 0.5` on an `f32` column became `42804`: jed kept
     `f64 → f32` explicit-only (a ledgered divergence), where PostgreSQL's `float84` is an
@@ -2215,8 +2228,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     column did; item 17 made numeric arrays assign element by element, so both now store (`22003`
     per element out of range), as in PostgreSQL. The ledger entry for `UPDATE scalar_assignment SET r = d` is closed;
     `mutation/update_scalar_assignment.test` gains the moved and new records, oracle-checked. Not
-    covered, and left as PostgreSQL divergences: `int → f32`/`f64` and `decimal → f32`/`f64`
-    are implicit casts in PostgreSQL and stay explicit in jed (float.md §6).
+    covered here: `int → f32`/`f64` and `decimal → f32`/`f64`, implicit casts in PostgreSQL, were
+    made implicit by item 19.
 17. **Integer literals everywhere** (found after item 14). Item 14 typed an operator's integer
     literal as PostgreSQL does, but a literal with no context (`SELECT 1`, `ARRAY[3]`, `VALUES (1)`,
     a `CASE` arm, an untyped function argument) kept jed's `i64` default and adapted to any integer
@@ -2256,7 +2269,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     nothing where PostgreSQL's planner raises `22003`, and a `DEFAULT 100000` on an `i16` column is
     `22003` at `CREATE` where PostgreSQL raises it at insert; (3) `5000000000::boolean` is `42804`
     where PostgreSQL says `42846` (the standing cast-code divergence); (4) an integer literal beside
-    an `f64` in a common-type site (`COALESCE`, `CASE`, `UNION`) stays `42804`, the float island;
+    an `f64` in a common-type site (`COALESCE`, `CASE`, `UNION`) stayed `42804`, the float island
+    (closed by item 19: the common type is `f64`, as in PostgreSQL);
     (5) `to_hex` renders a negative `i32` at 64 bits (string-functions.md); (6) a range's element
     slot admits any integer width (`i64range @> 2` is TRUE), where PostgreSQL's `anyelement` needs
     the exact subtype and an `int4` constant is `42883`.
@@ -2283,3 +2297,74 @@ cost unless it says so. Benchmarks per layout-classes' bar.
 
     Recommended: (b) — every other difference moves toward PostgreSQL, and an `interval * NULL`
     that stops working is a regression a user would notice.
+
+    *Decided 2026-12-10: the matcher, with interval scaling following PostgreSQL's single
+    `interval * float8` so no rule is needed.* Item 19 registered interval scaling at `(interval,
+    f64)`, `(f64, interval)` and `(interval, f64)` only, so the matcher answers `interval * NULL`,
+    `NULL * interval` and `interval / NULL` through the single candidate (NULL), as PostgreSQL and
+    the hand-written path do; those three pins left the cross-check, 21 remain. The switch itself
+    is not built.
+19. **Integer and `decimal` into float** (found stopping item 15). jed's float was a strict island:
+    an integer or `decimal` value reached `f32`/`f64` only by an explicit cast, a numeric literal
+    adapting to a float operand being the one exception, where PostgreSQL's `int2`/`int4`/`int8`/
+    `numeric` → `float4`/`float8` are implicit casts. Item 15's `(f64, f64)` statistics aggregates,
+    item 17's open (4) and item 18's `interval * NULL` all rest on it. Options:
+    - (a) **Implicit, as PostgreSQL**: the four sources → `f32`/`f64` become `mode = "implicit"`,
+      with PostgreSQL's conversion (the nearest binary64 / binary32, a `decimal` rounded as
+      `numeric_float8`, `22003` where PostgreSQL overflows), and everything implicit coercion
+      reaches moves to PostgreSQL's behavior.
+    - (b) **Keep strict, with a `family:numeric`** signature family for item 15 and the island
+      ledgered as before.
+
+    *Decided 2026-12-10: implicit, as PostgreSQL (a).* Interval scaling becomes PostgreSQL's single
+    `interval * float8`, `float8 * interval` and `interval / float8` (the integer and `decimal`
+    scaling operators removed), with PostgreSQL's results, rounding included.
+    *Built 2026-12-10 (all cores).* casts.toml makes `i16`/`i32`/`i64`/`decimal` → `f64` implicit at
+    coercion cost 4 and → `f32` at 5, above every other implicit row, so an integer still prefers a
+    `decimal` overload (arg-coercion.md §6.3); compare.toml's literal-only float rows are gone and
+    integer/`decimal` × float compare by `promote-to-float`. The resolver casts at resolve time, a
+    `reCast` node charged one `operator_eval` that folds for a constant (cost.md, float.md §6):
+    - a mixed comparison or arithmetic pair, `IS [NOT] DISTINCT FROM`, `NULLIF` and `BETWEEN`
+      resolve to the float operator with the integer or `decimal` operand cast to `f64`, beside an
+      `f32` too (PostgreSQL's `float84eq`, `float84pl`), so mixed arithmetic is `f64`; jed's float
+      `%` (a jed extension) takes the same pair;
+    - `CASE`, `COALESCE`, `GREATEST`/`LEAST` and `ARRAY[…]` take select_common_type's answer (an
+      integer or `decimal` beside `f64` is `f64`, beside `f32` is `f32`); `UNION`/`INTERSECT`/
+      `EXCEPT`, `VALUES` and a recursive CTE's columns convert inside their node, uncharged, as the
+      integer widenings do; two array types unify element-wise the same way;
+    - a function argument takes a float slot by its implicit cast (`sin(int_col)`, `power(f, i)`,
+      both `width_bucket` forms, a host `g(f64)`), `x = ANY(array)` and `x IN (subquery)` convert the
+      element side, and `INSERT … SELECT` stores an integer or `decimal` into a float column;
+    - a row or record field pair compares through the same conversion at run time.
+    Indexes: an integer or `decimal` constant beside an indexed float column folds to a float
+    constant and bounds the index (`f64col = 5::i32`, `IN`, `= ANY(ARRAY[7, 8])`, `BETWEEN`), the
+    bound the converted value so no matching row is dropped; an integer column beside a float has
+    the cast on the column, so no integer index applies, as in PostgreSQL's plan. No optimization
+    was added, so no NoREC relation. Interval scaling (interval.md §5): catalog.toml's new
+    `arg_types` narrows the three rows to `(interval, f64)`, `(f64, interval)` and `(interval, f64)`,
+    registered at those types only; the kernels `interval_mul`, `mul_d_interval` and `interval_div`
+    port `interval_mul` / `interval_div` step for step in IEEE double (`TSROUND`, `rint` ties to
+    even, the `(int32)` truncations, the 24 h carry), replacing the exact rational cascade and its
+    factor digit caps; an integer, `decimal` or `f32` factor is cast to `f64`, and `INTERVAL '1 day'
+    * NULL` resolves through the single candidate. A zero divisor is `22012`; a NaN factor, an
+    infinite multiplier, a field beyond `i32`/`i64` and PostgreSQL's `-infinity` result are `22008`.
+    The statistics aggregates keep their `numeric` pseudo-family registration (item 15) and resolve
+    as `(f64, f64)` would: an integer or `decimal` argument takes a cast node to `f64` (same results;
+    the twelve `aggregates/corr`, `covar_*` and `regr_*` corpus files' cost lines rise by the
+    per-row cast). The operator matcher path (§7 step 6c item 3, off) casts an integer or `decimal`
+    operand into its operator's float slot the same way, and the every-row cross-check agrees;
+    its three interval pins are gone. Corpus: 16 records that were `42883`/`42804`/`42846` now
+    return PostgreSQL's rows (`types/float`, `float_mixed_width`, `array_unify`,
+    `expr/arg_coercion`, `array_compatible`, `greatest_least`, `mixed_numeric_args`,
+    `width_bucket_array`, `cte/recursive_errors`), and `types/float_implicit_cast`,
+    `expr/interval_scale_float` and `query/float_implicit_cast_index` are new, all oracle-checked
+    (`query/float_implicit_cast_index_explain` is jed-owned EXPLAIN). Ledger: 15 island entries
+    closed, the integer → `decimal` preference entries reworded, the two float foreign-key entries
+    reworded (an integer or `decimal` → float FK stays `42804`: jed pairs FK columns only by an
+    exact equality, constraints.md §6.7), and one entry added (an infinite multiplier is `22008`,
+    jed having no infinite interval). Still different from PostgreSQL: `f64` is not a preferred
+    type (scalars.toml), so an unknown beside several numeric candidates stays `42725`
+    (`abs($1)`); an integer argument prefers a `decimal` overload (`sqrt(int_col)` is `decimal`,
+    arg-coercion.md §6.3); float → integer and float → `decimal` stay explicit where PostgreSQL has
+    assignment casts; and a row or record `decimal` field beyond the `f64` range compares as ±∞
+    instead of raising `22003`.

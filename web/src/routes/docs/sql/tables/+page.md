@@ -69,7 +69,8 @@ integer types pair in either direction, an integer column may reference a `decim
 `f64` pair either way. A referencing value matches a parent key it equals, so an `i64` value too
 large for a referenced `i16` matches nothing (`23503`), and `ON UPDATE CASCADE` converts the new
 key as an assignment would (an out-of-range value is error `22003`). Other pairs are error `42804`;
-unlike PostgreSQL, that includes an integer referencing a float and the `date`/`timestamp`/`timestamptz`
+unlike PostgreSQL, that includes an integer or `decimal` referencing a float (they compare only through a
+lossy cast to `f64`, under which many values equal one key) and the `date`/`timestamp`/`timestamptz`
 pairs, which jed never compares with each other.
 
 ```sql

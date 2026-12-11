@@ -1,7 +1,7 @@
 # Dedicated numeric resolvers use the shared argument-coercion table without
 # inserting charged casts. A literal beside f32 enters the cheapest admitted
 # float type (f64), so bounds retain precision beyond the f32 integer range.
-# div/gcd/lcm reject the float island during resolution, including under EXPLAIN.
+# div/gcd/lcm have no float form and reject a float during resolution, including under EXPLAIN.
 # NULL pairs use jed's integer-width promotion; PostgreSQL reports ambiguous
 # gcd overloads for all-NULL and i16/NULL pairs (documented in oracle_overrides.toml).
 # requires: query.constant_folding, query.select, query.select_no_from, query.explain, cast.operator, types.i16, types.i32, types.i64, types.decimal, types.f32, types.f64, types.boolean, types.text, null.three_valued, func.arg_coercion, resource.cost_metering

@@ -271,7 +271,7 @@ surface):
 |---|---|---|---|
 | interval | `+` / `-` | interval | interval (field-wise; **no** justification — PG keeps fields independent; overflow `22008`) |
 | `-` (unary) | | interval | interval (negate all three fields) |
-| interval | `*` / `/` | integer/decimal | interval (and `number * interval` commutes) |
+| interval | `*` / `/` | f64 (an integer, decimal or f32 by its implicit cast) | interval (and `f64 * interval` commutes; PG `interval_mul` / `interval_div` in double) |
 | timestamp | `+` / `-` | interval | timestamp (months with day-clamping, then days as 24 h, then micros; overflow `22008`) |
 | timestamptz | `+` / `-` | interval | timestamptz (**in the session zone**, PG `timestamptz_pl_interval`: months with day-clamping and days are added on the zone's wall clock, each step re-resolving the wall clock through the zone as input does at a DST gap/overlap; then micros on the instant; overflow `22008`. One `timezone` cost unit per calendar step performed — §6) |
 | interval | `+` | timestamp[tz] | timestamp[tz] (commutes) |
@@ -307,31 +307,38 @@ nonimmutable (`42P17`) unless the interval is a constant with zero months and da
 microsecond shift ([index-dependencies.md](index-dependencies.md)). `uuidv7(shift)` takes the same
 zoned shift ([entropy.md §4](entropy.md)).
 
-**`interval × / number` is PostgreSQL's cascade in exact arithmetic.** PostgreSQL's `interval_mul` /
-`interval_div` truncate the whole months and days (`(int32)` casts), then cascade the fractional
-months into days and the fractional days into the time — with two **TSROUND** quantizations: the
-fractional-month days are rounded to **1e-6 day** and the seconds remainder to **1 µs**, both ties to
-even (C `rint`); a seconds remainder of **24 h or more** moves its whole days up into the days field;
-the final time is `rint(time × factor + remainder)`. jed reproduces every step **in exact rational
-arithmetic** (no float in the value path — CLAUDE.md §8; `i128` / big integers) with the same
-quantization points and the same half-to-even rounding, so `interval '1 year' / 7` is PG's
-`1 mon 21 days 10:17:08.5344` (the quantized `0.428571 day`, not the exact `10:17:08.571429`) and
-`interval '1 month 1 day' * 0.75` is `23 days 06:00:00`. The one residual divergence is PG's
-`double`: where its rounding error lands the value on the other side of a quantum boundary (an exact
-tie such as `1 month * 1.00000005` = 1.5 micro-days, which jed rounds to even and PG's double may
-not), the two differ by one quantum. Such ties are kept out of the oracle corpus; nothing else
-diverges.
+**`interval × / number` is PostgreSQL's `interval * float8`, `float8 * interval` and
+`interval / float8`, in IEEE double.** These three are the only scaling operators, as in PostgreSQL
+(builtin-registration.md §8 item 19; catalog.toml narrows the rows to `f64` with `arg_types`). An
+integer or decimal factor reaches them by its implicit cast to `f64` (a cast node, folded for a
+constant; [float.md](float.md) §6), an `f32` by widening, and `INTERVAL '1 day' * NULL` resolves
+through the single candidate to a NULL interval. The computation is PostgreSQL's `interval_mul` /
+`interval_div` step for step: the months and days are scaled and truncated (`(int32)` casts), then
+the fractional months cascade into days and the fractional days into the time — with two
+**TSROUND** quantizations (`rint(x × 1e6) / 1e6`, ties to even: the fractional-month days to
+**1e-6 day**, the seconds remainder to **1 µs**); a seconds remainder of **24 h or more** moves its
+whole days up into the days field; the final time is `rint(time × factor + remainder)`, range-checked
+as `FLOAT8_FITS_IN_INT64`. Each step is one correctly rounded IEEE operation in PostgreSQL's order
+(`/` divides, never multiplies by a reciprocal), so every core computes the same bits and the result
+equals PostgreSQL's, rounding included: `interval '1 year' / 7` is `1 mon 21 days 10:17:08.5344`,
+`interval '1 month 1 day' * 0.75` is `23 days 06:00:00`, and the tie `interval '1 month' *
+1.00000005` is PostgreSQL's `1 mon 00:00:00.0864`. Errors: a zero divisor is `22012`; a NaN factor,
+any field beyond `i32`/`i64`, and a result equal to PostgreSQL's `-infinity` sentinel are `22008`
+"interval out of range". PostgreSQL returns an infinite interval for a nonzero interval times an
+infinity; jed has no infinite interval (§1), so that is `22008` (ledgered). Dividing by an infinity
+is a zero interval, as in PostgreSQL. Pinned by `expr/interval_scale_float.test` and
+`expr/interval_scale_cascade.test`.
 
 **Construction — `make_interval(years, months, weeks, days, hours, mins, secs)`.** The interval
 *constructor* is jed's first **named + defaulted** function (every parameter named, DEFAULT 0;
 [functions.md](functions.md) §11). `years/months` fold into the `months` field (×12), `weeks/days`
 into `days` (×7), `hours/mins/secs` into `micros`. The integer-field math stays exact (this module's
 `make_interval` helper, checked `i32`/`i64` → `22008`); the **one** float step — PG's `secs`
-(`double precision`) `× 10⁶`, rounded half away from zero to a µs integer — lives in the *executor*
-so the interval module stays float-free, and because it is a single correctly-rounded multiply the
-resulting interval is **in-contract** (byte-identical cross-core, not an `R`-exempt float). It shares
-the `× / number` half-away-vs-half-even sub-µs tie divergence above (avoided in the corpus by using
-exactly-representable `secs`).
+(`double precision`) `× 10⁶`, rounded half away from zero to a µs integer — lives in the *executor*,
+and because it is a single correctly-rounded multiply the
+resulting interval is **in-contract** (byte-identical cross-core, not an `R`-exempt float). Its
+half-away rounding differs from PostgreSQL's half-to-even only on a sub-µs tie (avoided in the
+corpus by using exactly-representable `secs`).
 
 ### 5.1 Justification — `justify_hours` / `justify_days` / `justify_interval`
 
@@ -444,17 +451,12 @@ one-argument form one for the current day and, for `timestamptz`, one for its mi
   charges one **`timezone`** unit (the AT TIME ZONE unit) per calendar step a finite operand
   performs — one for a nonzero months field, one for a nonzero days field — before the shift runs; a
   pure time-of-day interval, an ±infinity operand, or a zoneless `timestamp`/`date` charges none. The
-  cascade is **bounded fixed-width work** (the factor is digit-capped, the math is `i128` / a fixed
-  bignum, not unbounded decimal limbs), so no size-scaled `decimal_work` is needed; an untrusted
-  query's cascade is already bounded. No new cost unit.
-- **The factor digit cap.** An `interval × / number` factor is read as an exact fraction from the
-  decimal's canonical text: at most **18 integer digits** and **18 significant fractional digits**
-  (trailing fractional zeros stripped first, so a `numeric(p, 10)` column value such as
-  `1.0000000000` is the factor `1`); beyond either bound is `22008` "interval factor has too many
-  digits". The cascade must remain exact within this bound: a large common numerator does not
-  imply a field overflow. Fixed-width implementations use bounded quotient/remainder arithmetic
-  for rounded scaled fractions, rejecting only actual field overflow, so all three cores agree.
-  The bound lies far past the ~16 significant digits PostgreSQL's `double` factor carries.
+  cascade is **bounded fixed-width work** (a fixed sequence of IEEE double operations), so no
+  size-scaled `decimal_work` is needed. An integer or decimal factor that is not a constant adds
+  its cast node's `operator_eval`. No new cost unit.
+- **No factor digit cap.** The factor is an `f64`; a decimal factor is converted to the nearest
+  binary64 by its cast (`22003` beyond the `f64` range), as in PostgreSQL. The earlier exact-fraction
+  cascade and its 18-digit cap are gone.
 
 ### 6.1 Field qualifiers and precision — the interval typmod
 
@@ -539,10 +541,11 @@ suites/introspection/temporal_typmod.test.
 
 ## 7. Determinism traps (the cross-core checklist)
 
-1. **The fractional-unit cascade** (parse AND `× / number`) — exact integer/decimal math: the
-   parser rounds µs half away from zero (a year fraction's months half to even, as PG's `rint`);
-   the `× / number` cascade is PG's step for step with its two TSROUND quantizations and half-to-even
-   rounding (§5). Identical months/days/micros and identical render across cores. The #1 divergence
+1. **The fractional-unit cascade** (parse AND `× / number`) — the parser is exact integer/decimal
+   math and rounds µs half away from zero (a year fraction's months half to even, as PG's `rint`);
+   the `× / number` cascade is PG's IEEE double sequence step for step, its two TSROUND
+   quantizations and `rint` ties to even (§5), each operation in PG's order (no fused multiply-add,
+   no reciprocal, a correct ties-to-even `rint` in TypeScript). Identical months/days/micros and identical render across cores. The #1 divergence
    risk; pinned by [intervals.toml](../encoding/intervals.toml) and oracle-diffed vs PG.
 2. **The parser is a port, not a grammar.** PG's field splitting, right-to-left positional reading,
    field masks, and ISO fallback (§3) are mirrored step for step in every core — including PG's

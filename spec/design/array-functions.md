@@ -144,23 +144,26 @@ step 5: for a compatible slot, `unify(elem, X)` widens `elem` to the **common ty
 - integer widths widen to the widest (`i32[] || i64` → `i64[]`);
 - an integer meets `decimal` as `decimal` (`i32[] || 2.5` → `decimal[]`);
 - `f32` meets `f64` as `f64`;
+- an integer or `decimal` meets a float as the float (`i32[] || f64` → `f64[]`; beside `f32` alone,
+  `f32`), PostgreSQL's implicit cast ([float.md](float.md) §6);
 - two anonymous records of the same arity widen their integer fields
   ([composite.md](composite.md) §13) — `record(i64)[] || ROW(i32_col)`, the shape a recursive
   CTE's path column takes;
 - anything else must be identical, so `i32[] || text` stays `42883`.
 
 **Applying the widening.** An argument whose *values* must change to reach the common element type
-is cast: an integer element to `decimal` or an `f32` element to `f64` through the scalar `Cast`
-node, an integer or `f32` array through the element-wise `ArrayCast` node (array.md §7). Each
+is cast: an integer element to `decimal`, an integer or `decimal` element to a float, or an `f32`
+element to `f64` through the scalar `Cast` node, an integer, `decimal` or `f32` array through the element-wise `ArrayCast` node (array.md §7). Each
 charges the cast's usual cost. The other widenings — integer widths and a record's integer fields —
 leave every value unchanged (every integer is one `i64`), so no cast is inserted and the cost of a
 call whose arguments already agreed is unchanged. The literal-adaptation pass still runs first, so
 `i32[] || 40` adapts `40` to `i32` (and `i32[] || 5000000000` is still its `22003`).
 
-**Deliberate divergence — the float island.** PostgreSQL's `anycompatible` widens an integer or
-`numeric` with a float to `float8`; jed's common-type rule never lets float meet an integer or
-`decimal` implicitly ([float.md](float.md) §6), so `i32[] || f64` and `array_append(decimal[], f64)`
-stay `42883` — ledgered in [../conformance/oracle_overrides.toml](../conformance/oracle_overrides.toml).
+**Integers and decimals beside a float.** PostgreSQL's `anycompatible` widens an integer or
+`numeric` with a float to `float8`, and so does jed's common-type rule, through the implicit cast
+([float.md](float.md) §6): `i32[] || f64` is `{1,2,2.25}` (an `f64[]`, each element cast) and
+`array_append(decimal[], f64)` is an `f64[]`, as in PostgreSQL. The array argument converts element
+by element and charges the cast's usual cost.
 
 ## 3. AF1 functions — the scalar-function-shaped surface
 
@@ -274,8 +277,8 @@ corpus lands, in [../conformance/oracle_overrides.toml](../conformance/oracle_ov
 1. **Polymorphic resolution by unification** — jed binds one type variable `ELEM` by structural
    equality for the strict `anyarray`/`anyelement` slots, as PostgreSQL does, and rejects conflicts
    as `42883`. For PostgreSQL's widening `anycompatible*` slots it binds the common type by jed's
-   set-operation rule rather than reproducing PG's full `select_common_type` lattice (§2.1); the one
-   observable difference is the float island.
+   set-operation rule rather than reproducing PG's full `select_common_type` lattice (§2.1); over
+   the numeric types the two agree, the integer/decimal → float pair included.
 2. **`anyarray`/`anyelement` are catalog tokens, not scalars** — absent from scalars.toml; the
    resolver interprets them. (Contrast a real family, which the generic `family_matches` handles.)
 3. **The dimension argument is the `integer` family, not strict `int4`** — `array_length(xs,
@@ -1055,11 +1058,10 @@ cross-core-identical, asserted with `# cost:` in the corpus.
 
 25. **The operand/element pairing is jed's comparison matrix, not PG's coercion lattice.** Where PG
     finds a common type by implicit casts, jed requires the two to be comparable: an integer and a
-    decimal pair (by value, as PG's numeric cast would), but float and date stay strict islands
-    ([float.md §6](float.md), [date.md §4](date.md)), so a **typed** integer operand against `f64[]`
-    thresholds (`width_bucket(5::i64, ARRAY[1.5]::f64[])`) is `42883` where PG returns a bucket
-    (ledgered in `oracle_overrides.toml`); a bare literal adapts and agrees with PG. Likewise a
-    `date` operand against `timestamp[]` thresholds is `42883`.
+    decimal pair (by value, as PG's numeric cast would), and an integer or decimal beside a float
+    meets it at `f64` by the implicit cast ([float.md §6](float.md)), so
+    `width_bucket(5::i64, ARRAY[1.5]::f64[])` returns PG's bucket. `date` stays a strict island
+    ([date.md §4](date.md)): a `date` operand against `timestamp[]` thresholds is `42883`.
 26. **`json` thresholds are a resolve-time `42883`.** PG raises the same code at execution (*"could
     not identify a comparison function for type json"*), so jed differs only when the operand is NULL
     (PG then returns NULL without looking for a comparator).
