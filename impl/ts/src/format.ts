@@ -45,6 +45,7 @@ import {
   colTypeKeyable,
   indexColumnOrdinals,
   pkIndices,
+  hostColType,
   scalarColType,
 } from "./catalog.ts";
 import { parseExpression, parseViewDefinition } from "./parser.ts";
@@ -187,7 +188,6 @@ import {
   MISSING_HOST_GIST,
   NO_TYPMOD_PARTS,
   type TypmodParts,
-  uuidHostValue,
   type CastContext,
   type OperatorSelectivity,
 } from "./host_type.ts";
@@ -256,7 +256,7 @@ import {
   enumRefName,
   enumT,
   isBool,
-  isBytea,
+  isVarbytesCarrier,
   isTextLike,
   isBpchar,
   isTimestamp,
@@ -264,7 +264,7 @@ import {
   isInterval,
   isDate,
   isTime,
-  isUuid,
+  isBytesCarrier,
   isJson,
   isJsonb,
   isJsonPath,
@@ -1022,7 +1022,7 @@ function encodeScalar(ty: ScalarType, v: Value): Uint8Array {
   if (v.kind === "host") {
     const body = v.body;
     if (body !== undefined) {
-      if (ty === "uuid") {
+      if (ty === "bytes") {
         const out = new Uint8Array(1 + body.length);
         out[0] = 0x00; // present
         out.set(body, 1);
@@ -1399,7 +1399,7 @@ export function fixedValueWidth(ty: ColType): number | null {
   if (ty.fixedDec !== undefined) return ty.fixedDec.width;
   // A bytes(n) host column's body is its n bytes (host-types.md §8): n of its use's class
   // (layout-classes.md §13.7 7i), never the entry's.
-  if (ty.host !== undefined && ty.scalar === "uuid") return ty.hostWidth!;
+  if (ty.host !== undefined && ty.scalar === "bytes") return ty.hostWidth!;
   // Every type whose layout class has a constant body width (layout-classes.md §3); a varbytes,
   // decimal (without a slot) or jsonb body is variable. A host column takes its class's carrier.
   const w = classBodyWidth(ty.scalar);
@@ -1463,7 +1463,7 @@ export function tableKeyLen(colTypes: ColType[], pk: number[]): number {
     if (ty === undefined || ty.kind !== "scalar") return 0;
     // A bytes(n) host column's key is its n bytes, unframed (host-types.md §8).
     const w =
-      ty.host !== undefined && ty.scalar === "uuid" ? ty.hostWidth! : classKeyWidth(ty.scalar);
+      ty.host !== undefined && ty.scalar === "bytes" ? ty.hostWidth! : classKeyWidth(ty.scalar);
     if (w === 0) return 0;
     total += w;
   }
@@ -1478,7 +1478,7 @@ function forEligible(ty: ColType): boolean {
   // The 16-byte slot (format v61) is always a plain region.
   if (ty.fixedDec !== undefined) return ty.fixedDec.width !== 16;
   // A bytes(2|4|8) host type, read as the integer its body would encode (host-types.md §8).
-  if (ty.host !== undefined && ty.scalar === "uuid") {
+  if (ty.host !== undefined && ty.scalar === "bytes") {
     const w = ty.hostWidth!;
     return w === 2 || w === 4 || w === 8;
   }
@@ -3769,7 +3769,7 @@ function valueFromPayload(ty: ColType, payload: Uint8Array): Value {
     }
     return isBpchar(s) ? bpcharValue(str) : textValue(str);
   }
-  if (isBytea(s)) return byteaValue(payload.slice());
+  if (isVarbytesCarrier(s)) return byteaValue(payload.slice());
   if (isJson(s)) {
     try {
       return jsonValue(UTF8_DECODE.decode(payload));
@@ -9742,7 +9742,7 @@ function paxForValue(ty: ColType, r: FixedRegion, payload: Uint8Array, i: number
   const x = paxForNum(r, payload, i);
   if (Number.isNaN(x)) return null;
   if (ty.kind === "scalar" && ty.host !== undefined) {
-    return hostForValue(ty.host, ty.scalar === "uuid", r.width, x);
+    return hostForValue(ty.host, ty.scalar === "bytes", r.width, x);
   }
   if (ty.kind === "scalar" && ty.fixedDec !== undefined) {
     return decimalValue(Decimal.fromUnscaledNumber(x, ty.fixedDec.scale));
@@ -10927,7 +10927,14 @@ function decodeTableEntry(buf: Uint8Array, cur: Cursor, ld: TypeDirLoad): Table 
       colDefault =
         ty.kind === "host" && !typePreloaded(ty)
           ? readHostDefault(ty.layout, buf, cur)
-          : readValue(scalarColType(typeScalar(ty)), buf, cur, null, []);
+          : // A preloaded type's default is in its entry's codec (uuid's 16 raw bytes).
+            readValue(
+              ty.kind === "host" ? hostColType(typeHostEntry(ty)) : scalarColType(typeScalar(ty)),
+              buf,
+              cur,
+              null,
+              [],
+            );
     }
     let colDefaultExpr: DefaultExpr | null = null;
     if ((flags & 0b1000) !== 0) {
@@ -11567,7 +11574,7 @@ function readHostInline(
     const v = readInlineScalar("boolean", buf, cur, mode);
     return v.kind === "bool" ? hostBoolValueOf(e, v.value) : v;
   }
-  if (carrier === "uuid") {
+  if (carrier === "bytes") {
     const b = take(buf, cur, width);
     if (mode === "skip") return nullValue();
     return hostValueOf(e, b.slice());
@@ -11742,7 +11749,7 @@ function readInlineScalar(ty: ScalarType, buf: Uint8Array, cur: Cursor, mode: De
     throw engineError("data_corrupted", "invalid boolean value byte");
   }
   if (ty === "decimal") return decodeDecimalBody(buf, cur, mode);
-  if (isBytea(ty)) return readByteaBody(buf, cur, mode);
+  if (isVarbytesCarrier(ty)) return readByteaBody(buf, cur, mode);
   if (isJson(ty) || isJsonPath(ty)) {
     // json: verbatim text, length-prefixed exactly like text (spec/design/json.md §4); jsonpath: its
     // canonical text in the same form, UTF-8 checked and not compiled (jsonpath.md §1).
@@ -11767,11 +11774,10 @@ function readInlineScalar(ty: ScalarType, buf: Uint8Array, cur: Cursor, mode: De
     if (mode === "skip") return nullValue(); // skip: tree walked, not built
     return jsonbValue(node);
   }
-  if (isUuid(ty)) {
-    // The uuid family's scalar: a uuid value (the preloaded type, host-types.md §2.2), fixed 16 raw
-    // bytes, no length prefix. Must branch before the integer path — decodeInt would sign-flip and
-    // widthBytes is 16 there too. .slice() copies out.
-    return uuidHostValue(take(buf, cur, 16).slice());
+  if (isBytesCarrier(ty)) {
+    // A bytes(n) use decodes through readHostInline (its entry and width are the ColType's). Must
+    // branch before the integer path — decodeInt would sign-flip.
+    throw new Error("BUG: a bytes(n) use decodes through readHostInline");
   }
   if (ty === "f64") {
     // 8 IEEE bytes, big-endian; bits preserved verbatim (a stored -0/NaN round-trips). DataView

@@ -623,6 +623,11 @@ pub enum DeclaredType {
 
 impl From<ScalarType> for DeclaredType {
     fn from(s: ScalarType) -> Self {
+        // A class carrier names no type (builtin-registration.md §3.6 item 5): declared by its
+        // carrier name, which no type has, so registering it is 42704.
+        if s.is_carrier() {
+            return DeclaredType::Named(s.canonical_name().to_string());
+        }
         DeclaredType::Scalar(s)
     }
 }
@@ -695,9 +700,12 @@ pub struct HostTypeEntry {
     pub(crate) key: Option<HostTypeKey>,
     /// The reason the type cannot be used (`None` for a registered type).
     pub(crate) unavailable: Option<String>,
-    /// A preloaded type's own scalar (host-types.md §2.2: the scalar its catalog family names —
-    /// `uuid` for `uuid`, `bytea` for `bytea`); `None` for a host-registered type or a placeholder.
+    /// An inline preloaded type's own scalar member (the integers', the temporal types', ...);
+    /// `None` for a host-registered type, a placeholder, and the body-held preloaded types `uuid`
+    /// and `bytea`, which have no scalar member (builtin-registration.md §3.6 item 5).
     pub(crate) scalar: Option<ScalarType>,
+    /// Whether this is one of jed's preloaded types (host-types.md §2.2), the built-in types.
+    pub(crate) is_preloaded: bool,
     /// A preloaded type's type-directory flags, its scalars.toml rules (layout-classes.md §13.8
     /// item 3; format.md *Type directory entry*); 0 for any other entry.
     pub(crate) dir_flags: u8,
@@ -754,6 +762,7 @@ impl HostTypeEntry {
             key: None,
             unavailable: Some(reason.into()),
             scalar: None,
+            is_preloaded: false,
             dir_flags: 0,
             packing: None,
             category: b'U',
@@ -772,25 +781,31 @@ impl HostTypeEntry {
     /// Whether this is one of jed's preloaded types (host-types.md §2.2): a built-in name, persisted
     /// in the type directory with the reserved empty component, never a host value at the API.
     pub(crate) fn preloaded(&self) -> bool {
-        self.scalar.is_some()
+        self.is_preloaded
     }
 
     /// Whether this is the preloaded `uuid` (host-types.md §2.2), whose values are held inline as
     /// [`Value::Uuid`].
     pub(crate) fn is_uuid(&self) -> bool {
-        self.scalar == Some(ScalarType::Uuid)
+        self.is_preloaded && self.scalar.is_none() && self.layout.class() == LayoutClass::Bytes
     }
 
     /// Whether this is the preloaded `bytea` (layout-classes.md §13.7), whose values are held
     /// inline as [`Value::Bytea`].
     pub(crate) fn is_bytea(&self) -> bool {
-        self.scalar == Some(ScalarType::Bytea)
+        self.is_preloaded && self.scalar.is_none() && self.layout.class() == LayoutClass::Varbytes
     }
 
-    /// The scalar a preloaded type's catalog family names (uuid: `ScalarType::Uuid`, bytea:
-    /// `ScalarType::Bytea`, every other built-in scalar its own),
-    /// the context a sibling literal adapts to as to a built-in type (host-types.md §2.2); `None`
-    /// for a host-registered type.
+    /// Whether this is a built-in type with no scalar member (`uuid`, `bytea`:
+    /// builtin-registration.md §3.6 item 5): it is its registered entry alone.
+    pub(crate) fn scalarless_builtin(&self) -> bool {
+        self.is_preloaded && self.scalar.is_none()
+    }
+
+    /// The scalar member a preloaded type's family binds (an inline type's own), the context a
+    /// sibling literal adapts to as to a built-in type (host-types.md §2.2); `None` for a
+    /// host-registered type and for a built-in with no scalar member (`uuid`, `bytea`), which is
+    /// its entry alone (builtin-registration.md §3.6 item 5).
     pub(crate) fn family_scalar(&self) -> Option<ScalarType> {
         self.scalar
     }
@@ -808,7 +823,6 @@ impl HostTypeEntry {
     /// a body.
     pub(crate) fn inline_scalar(&self) -> Option<ScalarType> {
         self.scalar
-            .filter(|s| !matches!(s, ScalarType::Uuid | ScalarType::Bytea))
     }
 
     /// The entry's layout class.
@@ -1002,6 +1016,7 @@ impl HostTypeEntry {
             key: self.key.clone(),
             unavailable: self.unavailable.clone(),
             scalar: self.scalar,
+            is_preloaded: self.is_preloaded,
             dir_flags: self.dir_flags,
             packing: self.packing,
             category: self.category,
@@ -1289,6 +1304,7 @@ impl HostType {
             key: self.key.clone(),
             unavailable: None,
             scalar: None,
+            is_preloaded: false,
             dir_flags: 0,
             packing: None,
             category: self.category as u8,
@@ -1325,11 +1341,12 @@ impl HostType {
         e.interval_output.clone_from(&c.interval_output);
         e.width_of_typmod = c.width_of_typmod;
         e.packing = c.packing;
-        let Some(s) = ScalarType::from_name(row.id) else {
-            panic!("BUG: built-in type {} has no scalar", row.id);
-        };
-        e.scalar = Some(s);
-        e.dir_flags = preloaded_dir_flags(s);
+        // A built-in type with a scalar member keeps its inline value form and its scalar; one with
+        // none (uuid, bytea) is its entry alone, its values host bodies (builtin-registration.md
+        // §3.6 item 5).
+        e.is_preloaded = true;
+        e.scalar = ScalarType::from_name(row.id);
+        e.dir_flags = preloaded_dir_flags(row);
         e
     }
 }
@@ -1497,8 +1514,6 @@ pub(crate) fn jsonpath_entry() -> &'static HostEntry {
 /// type's) is its own scalar, bound to this entry.
 pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
     match s {
-        ScalarType::Uuid => Some(uuid_entry()),
-        ScalarType::Bytea => Some(bytea_entry()),
         ScalarType::Int16 => Some(i16_entry()),
         ScalarType::Int32 => Some(i32_entry()),
         ScalarType::Int64 => Some(i64_entry()),
@@ -1516,6 +1531,8 @@ pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
         ScalarType::Json => Some(json_entry()),
         ScalarType::Jsonb => Some(jsonb_entry()),
         ScalarType::JsonPath => Some(jsonpath_entry()),
+        // A class carrier names no type (builtin-registration.md §3.6 item 5).
+        ScalarType::CarrierBytes | ScalarType::CarrierVarbytes => None,
     }
 }
 
@@ -1532,12 +1549,30 @@ pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
     }
 }
 
+/// The built-in type with no scalar member whose catalog family is `family` (`uuid`, `bytea`:
+/// builtin-registration.md §3.6 item 5), if any: the type a slot of that family names is the entry
+/// alone.
+pub(crate) fn scalarless_builtin_of_family(family: &str) -> Option<&'static HostEntry> {
+    builtin_types()
+        .iter()
+        .filter(|t| t.builtin.is_some_and(|r| r.family == family))
+        .filter_map(|t| t.interned.as_ref())
+        .find(|e| e.scalarless_builtin())
+}
+
+/// The built-in type named `name` that has no scalar member (`uuid`, `bytea`:
+/// builtin-registration.md §3.6 item 5), if any: such a type is its registered entry alone, and
+/// every place a built-in type name resolves reads it as that entry ([`Type::builtin_named`],
+/// [`SigType::builtin_named`]).
+pub(crate) fn scalarless_builtin_named(name: &str) -> Option<&'static HostEntry> {
+    preloaded_named(name).filter(|e| e.scalarless_builtin())
+}
+
 /// A preloaded type's type-directory flags (layout-classes.md §13.8 item 3; format.md *Type directory
 /// entry*): its scalars.toml rules, `equality`/`order`/`key` `custom` setting bits 0–2 and
 /// `equality`/`order` `none` bits 3–4 (`bpchar` `0x07`, `json` and `jsonpath` `0x18`, every other 0).
-pub(crate) fn preloaded_dir_flags(s: ScalarType) -> u8 {
+pub(crate) fn preloaded_dir_flags(row: &crate::layout_gen::ScalarLayoutRow) -> u8 {
     use crate::layout_gen::{RULE_CUSTOM, RULE_NONE};
-    let row = s.layout();
     let mut f = 0u8;
     if row.equality == RULE_CUSTOM {
         f |= 0x01;
@@ -1560,11 +1595,9 @@ pub(crate) fn preloaded_dir_flags(s: ScalarType) -> u8 {
 /// The preloaded type named `name` by its scalars.toml id (the type directory's key, layout-classes.md
 /// §13.8 item 1), if any: every built-in scalar's entry.
 pub(crate) fn preloaded_by_id(name: &str) -> Option<&'static HostEntry> {
-    crate::layout_gen::SCALAR_LAYOUTS
-        .iter()
-        .find(|r| r.id == name)
-        .and_then(|r| ScalarType::from_name(r.id))
+    ScalarType::from_name(name)
         .and_then(preloaded_of_scalar)
+        .or_else(|| scalarless_builtin_named(name))
         .filter(|e| e.name == name)
 }
 
@@ -1655,8 +1688,8 @@ impl HostLayout {
             LayoutClass::Int16 => ScalarType::Int16,
             LayoutClass::Int32 => ScalarType::Int32,
             LayoutClass::Int64 => ScalarType::Int64,
-            LayoutClass::Bytes => ScalarType::Uuid,
-            _ => ScalarType::Bytea,
+            LayoutClass::Bytes => ScalarType::CarrierBytes,
+            _ => ScalarType::CarrierVarbytes,
         }
     }
 
@@ -1703,8 +1736,8 @@ impl HostLayout {
             LayoutClass::Bool | LayoutClass::Int16 | LayoutClass::Int32 | LayoutClass::Int64 => {
                 self.carrier()
             }
-            LayoutClass::Bytes if self.width == 16 => ScalarType::Uuid,
-            _ => ScalarType::Bytea,
+            LayoutClass::Bytes if self.width == 16 => ScalarType::CarrierBytes,
+            _ => ScalarType::CarrierVarbytes,
         }
     }
 
@@ -1820,6 +1853,10 @@ pub struct HostIdent {
     pub(crate) component_id: String,
     pub(crate) version: u32,
     pub(crate) layout: HostLayout,
+    /// Whether this is a preloaded type's identity: a built-in type with no scalar member (`uuid`,
+    /// `bytea`), whose signature type is its entry (builtin-registration.md §3.6 item 5) and which
+    /// is no host type ([`SigType::is_host`]).
+    pub(crate) preloaded: bool,
 }
 
 /// One declared type of a host function, cast or operator: a built-in scalar, or a host type. Two
@@ -1859,6 +1896,15 @@ impl std::hash::Hash for SigType {
 }
 
 impl SigType {
+    /// [`Type::builtin_named`] as a signature type: a scalar member's, or a scalarless built-in's
+    /// entry (builtin-registration.md §3.6 item 5).
+    pub(crate) fn builtin_named(name: &str) -> Option<SigType> {
+        if let Some(s) = ScalarType::from_name(name) {
+            return Some(SigType::Scalar(s));
+        }
+        scalarless_builtin_named(name).map(|e| SigType::of_entry(e))
+    }
+
     /// The signature type of a type entry. A preloaded type is the built-in scalar its catalog
     /// family names (`uuid`, `bytea`, the integers, the temporal types, `boolean`, the floats, the
     /// string types, `decimal`, `interval`), as a host function declares it by name (host-types.md §2.2), so a persisted
@@ -1872,11 +1918,23 @@ impl SigType {
             component_id: e.component_id.clone(),
             version: e.version,
             layout: e.recorded_layout(),
+            preloaded: e.preloaded(),
         }))
     }
 
+    /// Whether this is a host-registered type: a built-in type, the scalarless ones (`uuid`,
+    /// `bytea`) whose signature is their entry included, is none.
     pub(crate) fn is_host(&self) -> bool {
-        matches!(self, SigType::Host(_))
+        matches!(self, SigType::Host(h) if !h.preloaded)
+    }
+
+    /// The preloaded entry of a built-in type with no scalar member (`uuid`, `bytea`), if this is
+    /// one's signature (builtin-registration.md §3.6 item 5).
+    pub(crate) fn scalarless_builtin(&self) -> Option<&'static HostEntry> {
+        match self {
+            SigType::Host(h) if h.preloaded => scalarless_builtin_named(&h.name),
+            _ => None,
+        }
     }
 
     /// Whether a value of this type carries a collation (`text` or `bpchar`, collation.md §1); a
@@ -2252,6 +2310,7 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         key: None,
         unavailable: Some("a value built by name".to_string()),
         scalar: None,
+        is_preloaded: false,
         dir_flags: 0,
         packing: None,
         category: b'U',
@@ -2513,7 +2572,7 @@ pub(crate) fn is_host_type_name(name: &str) -> bool {
 
 /// Whether `name` is a built-in type name or alias.
 pub(crate) fn builtin_type_name(name: &str) -> bool {
-    if ScalarType::from_name(name).is_some() {
+    if SigType::builtin_named(name).is_some() {
         return true;
     }
     matches!(
@@ -2945,6 +3004,15 @@ impl HostTypeRegistry {
         self.types.iter().find(|e| e.name == name)
     }
 
+    /// The entry a host signature type's identity `h` names: a scalarless built-in's preloaded
+    /// entry (builtin-registration.md §3.6 item 5), else the registered host type of its name.
+    pub(crate) fn sig_host(&self, h: &HostIdent) -> Option<&HostEntry> {
+        if h.preloaded {
+            return scalarless_builtin_named(&h.name);
+        }
+        self.host_type(&h.name)
+    }
+
     /// The type entry SQL finds by name on the host-type path: a preloaded type, else a registered
     /// host type (host-types.md §2.2).
     pub(crate) fn named(&self, name: &str) -> Option<&HostEntry> {
@@ -3157,9 +3225,9 @@ impl HostTypeRegistry {
     /// Resolve a declared type name of a host function, cast or operator: a built-in scalar name or
     /// a registered host type (`42704` otherwise).
     pub(crate) fn sig_type(&self, name: &str) -> Result<SigType> {
-        if let Some(s) = ScalarType::from_name(name) {
+        if let Some(sig) = SigType::builtin_named(name) {
             // A built-in name, or a preloaded type's (its aliases included): the type's signature.
-            return Ok(preloaded_of_scalar(s).map_or(SigType::Scalar(s), |e| SigType::of_entry(e)));
+            return Ok(sig);
         }
         if let Some(e) = self.host_type(&name.to_lowercase()) {
             return Ok(SigType::of_entry(e));
@@ -3426,7 +3494,7 @@ mod tests {
             assert_eq!(e.inline_scalar(), Some(s), "{name}");
             assert_eq!(e.family_scalar(), Some(s), "{name}");
             assert_eq!(e.scalar, Some(s), "{name}");
-            assert_eq!(e.dir_flags, preloaded_dir_flags(s), "{name}");
+            assert_eq!(e.dir_flags, preloaded_dir_flags(s.layout()), "{name}");
             assert_eq!(e.class(), class, "{name}");
             assert!(e.is_int() && !e.is_uuid() && !e.is_bytea(), "{name}");
             assert!(
@@ -3526,7 +3594,7 @@ mod tests {
             assert_eq!(e.inline_scalar(), Some(s), "{name}");
             assert_eq!(e.family_scalar(), Some(s), "{name}");
             assert_eq!(e.scalar, Some(s), "{name}");
-            assert_eq!(e.dir_flags, preloaded_dir_flags(s), "{name}");
+            assert_eq!(e.dir_flags, preloaded_dir_flags(s.layout()), "{name}");
             assert_eq!(e.class(), class, "{name}");
             assert!(e.is_int() && !e.is_uuid() && !e.is_bytea(), "{name}");
             assert!(
@@ -3664,7 +3732,7 @@ mod tests {
             assert_eq!(e.inline_scalar(), Some(s), "{name}");
             assert_eq!(e.family_scalar(), Some(s), "{name}");
             assert_eq!(e.scalar, Some(s), "{name}");
-            assert_eq!(e.dir_flags, preloaded_dir_flags(s), "{name}");
+            assert_eq!(e.dir_flags, preloaded_dir_flags(s.layout()), "{name}");
             // The entry's class is its own (class_of_code answers every class), and a host may
             // not claim it (7f item 4).
             assert_eq!(e.class(), class, "{name}");
@@ -3763,7 +3831,7 @@ mod tests {
             assert_eq!(e.inline_scalar(), Some(s), "{name}");
             assert_eq!(e.family_scalar(), Some(s), "{name}");
             assert_eq!(e.scalar, Some(s), "{name}");
-            assert_eq!(e.dir_flags, preloaded_dir_flags(s), "{name}");
+            assert_eq!(e.dir_flags, preloaded_dir_flags(s.layout()), "{name}");
             // bytea's class, but never its body form: not bytea, not the body-held set.
             assert_eq!(e.class(), LayoutClass::Varbytes, "{name}");
             assert!(s.is_class(LayoutClass::Varbytes), "{name}");
@@ -3822,28 +3890,30 @@ mod tests {
         }
         // text is never bpchar, bytea or json, though all four are of class varbytes; only bytea
         // is held as a body.
-        for other in [
-            ScalarType::Bpchar,
-            ScalarType::Bytea,
-            ScalarType::Json,
-            ScalarType::JsonPath,
-        ] {
-            assert_ne!(Type::of_scalar(ScalarType::Text), Type::of_scalar(other));
+        for other in ["bpchar", "bytea", "json", "jsonpath"] {
+            assert_ne!(
+                Type::builtin_named("text"),
+                Type::builtin_named(other),
+                "{other}"
+            );
             assert_ne!(
                 registry.sig_type("text").unwrap(),
-                registry.sig_type(other.canonical_name()).unwrap(),
-                "{other:?}"
+                registry.sig_type(other).unwrap(),
+                "{other}"
             );
-            assert!(other.is_class(LayoutClass::Varbytes), "{other:?}");
+            let e = preloaded_named(other)
+                .or_else(|| ScalarType::from_name(other).and_then(preloaded_of_scalar))
+                .unwrap_or_else(|| panic!("{other} has no entry"));
+            assert_eq!(e.class(), LayoutClass::Varbytes, "{other}");
         }
         assert!(!Arc::ptr_eq(&text_entry().0, &bpchar_entry().0));
         assert!(!Arc::ptr_eq(&text_entry().0, &bytea_entry().0));
         assert_eq!(text_entry().class(), bytea_entry().class());
-        assert_eq!(
-            preloaded_named("bytea").and_then(|e| e.scalar),
-            Some(ScalarType::Bytea)
-        );
-        assert!(Type::of_scalar(ScalarType::Bytea).is_host());
+        // bytea has no scalar member (builtin-registration.md §3.6 item 5): its name resolves to its
+        // entry, stored through the varbytes class carrier.
+        assert_eq!(preloaded_named("bytea").and_then(|e| e.scalar), None);
+        assert_eq!(bytea_entry().carrier(), ScalarType::CarrierVarbytes);
+        assert!(Type::builtin_named("bytea").is_some_and(|t| t.is_host()));
     }
 
     /// decimal and interval are the preloaded types of classes decimal and interval
@@ -3880,7 +3950,7 @@ mod tests {
             assert_eq!(e.inline_scalar(), Some(s), "{name}");
             assert_eq!(e.family_scalar(), Some(s), "{name}");
             assert_eq!(e.scalar, Some(s), "{name}");
-            assert_eq!(e.dir_flags, preloaded_dir_flags(s), "{name}");
+            assert_eq!(e.dir_flags, preloaded_dir_flags(s.layout()), "{name}");
             // The entry's class is its own, and a host may not claim it (7h item 5).
             assert_eq!(e.class(), class, "{name}");
             assert!(s.is_class(class), "{name}");
@@ -4061,7 +4131,7 @@ mod tests {
             assert_eq!(e.inline_scalar(), Some(s), "{name}");
             assert_eq!(e.family_scalar(), Some(s), "{name}");
             assert_eq!(e.scalar, Some(s), "{name}");
-            assert_eq!(e.dir_flags, preloaded_dir_flags(s), "{name}");
+            assert_eq!(e.dir_flags, preloaded_dir_flags(s.layout()), "{name}");
             assert_eq!(e.class(), class, "{name}");
             assert!(s.is_class(class), "{name}");
             assert!(!e.is_int() && !e.is_bool() && !e.is_uuid() && !e.is_bytea());
@@ -4188,38 +4258,33 @@ mod tests {
         assert_eq!(err.message, r#"invalid input syntax for type jsonpath: """#);
         // json is never jsonb, text or bytea, nor jsonpath json, though json, jsonpath, text and
         // bytea share a class; only bytea is held as a body.
+        let entry = |n: &str| {
+            preloaded_named(n)
+                .or_else(|| ScalarType::from_name(n).and_then(preloaded_of_scalar))
+                .unwrap_or_else(|| panic!("{n} has no entry"))
+        };
         for (a, b) in [
-            (ScalarType::Json, ScalarType::Jsonb),
-            (ScalarType::Json, ScalarType::Text),
-            (ScalarType::Json, ScalarType::Bytea),
-            (ScalarType::Json, ScalarType::JsonPath),
-            (ScalarType::JsonPath, ScalarType::Text),
+            ("json", "jsonb"),
+            ("json", "text"),
+            ("json", "bytea"),
+            ("json", "jsonpath"),
+            ("jsonpath", "text"),
         ] {
-            assert_ne!(Type::of_scalar(a), Type::of_scalar(b), "{a:?} {b:?}");
+            assert_ne!(Type::builtin_named(a), Type::builtin_named(b), "{a} {b}");
             assert_ne!(
-                registry.sig_type(a.canonical_name()).unwrap(),
-                registry.sig_type(b.canonical_name()).unwrap(),
-                "{a:?} {b:?}"
+                registry.sig_type(a).unwrap(),
+                registry.sig_type(b).unwrap(),
+                "{a} {b}"
             );
-            assert!(
-                !Arc::ptr_eq(
-                    &preloaded_of_scalar(a).unwrap().0,
-                    &preloaded_of_scalar(b).unwrap().0
-                ),
-                "{a:?} {b:?}"
-            );
+            assert!(!Arc::ptr_eq(&entry(a).0, &entry(b).0), "{a} {b}");
         }
-        // After 7j every built-in scalar is a preloaded type, each its own entry, and only uuid
-        // and bytea are held as bodies.
+        // After 7j every built-in scalar is a preloaded type, each its own entry held inline; only
+        // uuid and bytea, which have no scalar member, are held as bodies.
         for s in ScalarType::all() {
             let e = preloaded_of_scalar(s).unwrap_or_else(|| panic!("{s:?} has no entry"));
             assert_eq!(e.family_scalar(), Some(s), "{s:?}");
             assert_eq!(e.name, s.canonical_name(), "{s:?}");
-            assert_eq!(
-                e.inline_scalar().is_none(),
-                matches!(s, ScalarType::Uuid | ScalarType::Bytea),
-                "{s:?}"
-            );
+            assert_eq!(e.inline_scalar(), Some(s), "{s:?}");
             assert_eq!(e.comparable(), s.has_equality(), "{s:?}");
         }
     }
@@ -4243,12 +4308,13 @@ mod tests {
             assert!(e.name == t.name && e.preloaded() && e.component_id.is_empty());
             assert_eq!((c.row.class, usize::from(c.row.param)), (t.class, t.width));
             assert_eq!(e.class(), c.row.class, "{}", t.name);
-            let s = ScalarType::from_name(&t.name).unwrap();
-            assert!(
-                Arc::ptr_eq(&preloaded_of_scalar(s).unwrap().0, &e.0),
-                "{}",
-                t.name
-            );
+            // A built-in with no scalar member (uuid, bytea) is found by its name alone
+            // (builtin-registration.md §3.6 item 5).
+            let found = match ScalarType::from_name(&t.name) {
+                Some(s) => preloaded_of_scalar(s).unwrap(),
+                None => scalarless_builtin_named(&t.name).unwrap(),
+            };
+            assert!(Arc::ptr_eq(&found.0, &e.0), "{}", t.name);
         }
     }
 

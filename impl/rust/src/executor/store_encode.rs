@@ -127,10 +127,6 @@ pub(crate) fn store_value(
                     varchar_len,
                     col_name,
                 )?))
-            } else if col_ty.is_bytea() {
-                // A string literal adapts to a bytea column, decoding its hex or escape
-                // input form (types.md §6/§13); malformed input traps 22P02.
-                Ok(Value::Bytea(decode_bytea_literal(&s)?))
             } else if col_ty.is_timestamp() {
                 // A string literal adapts to a timestamp column (spec/design/timestamp.md);
                 // malformed input traps 22007, an out-of-range field 22008. A `timestamp(p)`
@@ -193,7 +189,9 @@ pub(crate) fn store_value(
             }
         }
         Value::Bytea(b) => {
-            if col_ty.is_bytea() {
+            // A raw body stores into the varbytes class's carrier as is (a bytea column is its
+            // entry's, stored on the host path).
+            if col_ty.is_varbytes_carrier() {
                 Ok(Value::Bytea(b))
             } else {
                 Err(type_error(format!(
@@ -1084,6 +1082,34 @@ pub(crate) fn materialize_insert_value(
 /// every decimal target is the unconstrained form. Overflow traps `22003`, a malformed text element
 /// `22P02` — per element, exactly like the scalar cast. The resolver gate guarantees only the
 /// admitted `(source, target)` pairs reach here, so the value/target combinations are exhaustive.
+/// An intrinsic cast between the `bytes(n)` and `varbytes` classes' preloaded types (`uuid` ⇄
+/// `bytea`, jed casts PostgreSQL lacks; casts.toml, types.md §14) into target `h`: the source's raw
+/// bytes, exactly `n` of them into `bytes(n)`; any other length traps `22P02` (the wrong-width
+/// body — no PG code to match).
+pub(crate) fn cast_between_byte_classes(
+    v: Value,
+    h: &crate::host_type::HostEntry,
+) -> Result<Value> {
+    let body = match v {
+        Value::Bytea(b) => b,
+        Value::Uuid(u) => u.to_vec(),
+        _ => unreachable!("a byte-class cast operand is a uuid or bytea (resolver-gated)"),
+    };
+    if let Some(n) = h.layout.bytes_width()
+        && body.len() != n
+    {
+        return Err(EngineError::new(
+            SqlState::InvalidTextRepresentation,
+            format!(
+                "invalid length for type {}: {} bytes (expected {n})",
+                h.name,
+                body.len()
+            ),
+        ));
+    }
+    Ok(crate::host_type::host_value_of(h, body))
+}
+
 pub(crate) fn cast_array_element(
     v: Value,
     target: ScalarType,
@@ -1143,19 +1169,6 @@ pub(crate) fn cast_array_element(
         }
         Value::Text(s) if target.is_float() => Ok(Value::Float64(parse_f64_literal(&s)?)),
         Value::Text(s) => Ok(Value::Int(parse_int_literal(&s, target)?)),
-        // bytea ⇄ uuid: jed's intrinsic casts bound to the preloaded uuid type (host-types.md §2.2);
-        // `target` is the uuid family's scalar for a uuid element.
-        Value::Uuid(u) if target.is_bytea() => Ok(Value::Bytea(u.to_vec())),
-        Value::Bytea(b) if target == ScalarType::Uuid => {
-            let len = b.len();
-            let arr: [u8; 16] = b.try_into().map_err(|_| {
-                EngineError::new(
-                    SqlState::InvalidTextRepresentation,
-                    format!("invalid length for type uuid: {len} bytes (expected 16)"),
-                )
-            })?;
-            Ok(Value::Uuid(arr))
-        }
         _ => unreachable!("resolver admits only the scalar_pair_castable element pairs (§7)"),
     }
 }

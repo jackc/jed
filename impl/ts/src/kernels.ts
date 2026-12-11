@@ -51,7 +51,7 @@ import {
   typeCanonicalName,
   typeHostEntry,
 } from "./types.ts";
-import { BYTEA_HOST, BYTEA_RT, parseHost, rtIsBytea, UUID_HOST, UUID_RT } from "./host_type.ts";
+import { parseHost, rtIsBytea } from "./host_type.ts";
 import {
   setBoolInputHook,
   setDecimalIntervalHooks,
@@ -985,13 +985,10 @@ export function resolveContainerAssignTy(
   // adaptation `col = ARRAY[…]` uses — without it, bare int literals would type as i64 and miss a
   // narrower i32[]/i16[] column). A range gets no scalar hint (its bare-literal form was handled
   // above; other forms self-describe their element).
-  // A bytea element (the preloaded type, layout-classes.md §13.7) hints its family scalar, as it did
-  // before it was preloaded.
+  // A uuid or bytea element (no scalar member, builtin-registration.md §3.6 item 5) passes none: the
+  // host element path reads a literal element by the entry's input.
   let hint: ScalarType | null = null;
-  if (colType.kind === "array") {
-    if (colType.elem.kind === "scalar") hint = colType.elem.scalar;
-    else if (colType.elem.kind === "host" && colType.elem.entry === BYTEA_HOST) hint = "bytea";
-  }
+  if (colType.kind === "array" && colType.elem.kind === "scalar") hint = colType.elem.scalar;
   const { node, type } = resolve(scope, e, hint, ag, params);
   if (type.kind === "null") return node; // a NULL-typed expression (e.g. a CASE that may be NULL)
   // An anonymous record that is not a ROW(…) constructor (a CASE over rows, a scalar subquery, a
@@ -1104,18 +1101,6 @@ export function coerceStringLiteral(
   iz: InputZone,
 ): { node: RExpr; type: ResolvedType } {
   switch (target) {
-    case "bytea":
-      // The preloaded type the bytea family names: its input, byteain (layout-classes.md §13.7).
-      return {
-        node: { kind: "constHost", value: parseHost(BYTEA_HOST, s) },
-        type: BYTEA_RT,
-      };
-    case "uuid":
-      // The preloaded type the uuid family names: its input (host-types.md §2.2).
-      return {
-        node: { kind: "constHost", value: parseHost(UUID_HOST, s) },
-        type: UUID_RT,
-      };
     case "timestamp":
       return {
         node: { kind: "constTimestamp", value: adjustTimestampTypmod(parseTimestamp(s), temporal) },

@@ -5,7 +5,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { rowKernelAt } from "../src/engine_kernel.ts";
-import { type ResolvedType, scalarResultType } from "../src/executor.ts";
+import { type ResolvedType, resolvedTypeEqual, scalarResultType } from "../src/executor.ts";
+import { preloadedNamed } from "../src/host_type.ts";
 import { familyMembers } from "../src/host_signature.ts";
 import {
   entryAdmitsExactly,
@@ -54,7 +55,11 @@ test("the reserved function registrations cover every kernel-implemented functio
         assert.equal(rtName(rule.fixed.ctype), o.result, `${at}: result`);
         continue;
       }
-      assert.equal(reservedResult(e, tys), scalarResultType(o.result, tys), `${at}: result`);
+      // A scalarless built-in result (uuid, bytea: builtin-registration.md §3.6 item 5) is its entry.
+      const be = preloadedNamed(o.result);
+      const want: ResolvedType =
+        be !== null ? { kind: "host", t: be } : resolvedTypeOf(scalarResultType(o.result, tys));
+      assert.ok(resolvedTypeEqual(reservedResult(e, tys), want), `${at}: result`);
     }
   }
   assert.ok(tuples > 0, "no function row tuples checked");

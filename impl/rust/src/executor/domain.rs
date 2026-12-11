@@ -65,7 +65,7 @@ pub(crate) fn type_target(
 /// Whether a type name is a built-in (scalar, range, or serial pseudo-type) — a name that resolves
 /// before any user-defined type does (domain.md §1).
 fn is_builtin_type_name(name: &str) -> bool {
-    ScalarType::from_name(name).is_some() || crate::range::range_by_name(name).is_some()
+    Type::builtin_named(name).is_some() || crate::range::range_by_name(name).is_some()
 }
 
 impl Snapshot {

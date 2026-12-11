@@ -1005,7 +1005,7 @@ fn gin_value_fits(ct: &ColType, v: &Value) -> bool {
             Value::Bpchar(_) => *s == ScalarType::Bpchar,
             Value::Bool(_) => *s == ScalarType::Bool,
             Value::Decimal(_) => *s == ScalarType::Decimal,
-            Value::Bytea(_) => *s == ScalarType::Bytea,
+            Value::Bytea(_) => *s == ScalarType::CarrierVarbytes,
             Value::Timestamp(_) => *s == ScalarType::Timestamp,
             Value::Timestamptz(_) => *s == ScalarType::Timestamptz,
             Value::Date(_) => *s == ScalarType::Date,

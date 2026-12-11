@@ -234,7 +234,7 @@ export function hostProbe(h: HostKeyUse, v: Value & { kind: "host" }, op: Binary
     return { key: null, inc, empty: !above, drop: above };
   }
   const b = v.body ?? new Uint8Array(0);
-  if (c === "uuid") {
+  if (c === "bytes") {
     const m = b.length;
     if (m === h.width) return { key: b.slice(), inc, empty: false, drop: false };
     if (op === "eq") return { key: null, inc, empty: true, drop: false };
@@ -254,6 +254,6 @@ export function hostProbe(h: HostKeyUse, v: Value & { kind: "host" }, op: Binary
 export function hostFits(h: HostKeyUse, v: Value & { kind: "host" }): boolean {
   const c = h.carrier;
   if (c === "i16" || c === "i32" || c === "i64") return v.int === undefined || inRange(c, v.int);
-  if (c === "uuid") return (v.body?.length ?? 0) === h.width;
+  if (c === "bytes") return (v.body?.length ?? 0) === h.width;
   return true;
 }

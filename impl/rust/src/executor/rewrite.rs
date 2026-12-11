@@ -544,6 +544,7 @@ pub(crate) fn substitute_body_columns(
                 trap: TrapClass::None,
                 temporal: None,
                 kreg: None,
+                to_entry: None,
             },
         })
     })
@@ -827,6 +828,7 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
             trap,
             temporal,
             kreg,
+            to_entry,
         } => RExpr::Cast {
             inner: boxed(inner)?,
             target: *target,
@@ -835,6 +837,7 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
             trap: *trap,
             temporal: *temporal,
             kreg: kreg.clone(),
+            to_entry: to_entry.clone(),
         },
         RExpr::ScalarFunc {
             func,

@@ -611,8 +611,18 @@ pub(crate) fn literal_adapts(slot: &str) -> bool {
 
 /// The concrete type an unknown-typed bind parameter adopts in a function slot of `family`
 /// (functions.md §9.1): the integer family's default `i64`, the float family's `f64`, and each
-/// single-type family its own scalar. `None` for `any` (and the polymorphic pseudo-families).
-pub(crate) fn family_param_type(family: &str) -> Option<ScalarType> {
+/// single-type family its own type — its scalar member's, or, for a built-in type with no scalar
+/// member (`uuid`, `bytea`: builtin-registration.md §3.6 item 5), its registered entry. `None` for
+/// `any` (and the polymorphic pseudo-families).
+pub(crate) fn family_param_type(family: &str) -> Option<ResolvedType> {
+    if let Some(s) = family_param_scalar(family) {
+        return Some(resolved_type_of(s));
+    }
+    crate::host_type::scalarless_builtin_of_family(family).map(|e| ResolvedType::Host(e.clone()))
+}
+
+/// [`family_param_type`] for a family whose type is a scalar member.
+pub(crate) fn family_param_scalar(family: &str) -> Option<ScalarType> {
     Some(match family {
         "numeric" => ScalarType::Float64,
         "integer" => ScalarType::Int64,
@@ -620,8 +630,6 @@ pub(crate) fn family_param_type(family: &str) -> Option<ScalarType> {
         "decimal" => ScalarType::Decimal,
         "text" => ScalarType::Text,
         "boolean" => ScalarType::Bool,
-        "bytea" => ScalarType::Bytea,
-        "uuid" => ScalarType::Uuid,
         "date" => ScalarType::Date,
         "time" => ScalarType::Time,
         "timestamp" => ScalarType::Timestamp,
@@ -665,6 +673,15 @@ pub(crate) fn scalar_result_type(code: &str, arg_tys: &[ResolvedType]) -> Scalar
     }
     ScalarType::from_name(code)
         .unwrap_or_else(|| unreachable!("scalar_result_type: unknown result code {code}"))
+}
+
+/// The resolved type of the built-in type `name` names (a scalar member's, or a scalarless
+/// built-in's entry: builtin-registration.md §3.6 item 5), if any.
+pub(crate) fn builtin_resolved_named(name: &str) -> Option<ResolvedType> {
+    if let Some(s) = ScalarType::from_name(name) {
+        return Some(resolved_type_of(s));
+    }
+    crate::host_type::scalarless_builtin_named(name).map(|e| ResolvedType::Host(e.clone()))
 }
 
 /// The concrete `ScalarType` carried by a numeric resolved type (for the "promoted" /
@@ -871,14 +888,12 @@ pub(crate) fn poly_result_type(code: &str, elem: &Option<ResolvedType>) -> Resul
         // fixed (independent of ELEM), so the result is `Array(scalar)` (array-functions.md §8).
         c if c.ends_with("[]") => {
             let base = &c[..c.len() - 2];
-            let st = ScalarType::from_name(base)
+            let et = builtin_resolved_named(base)
                 .unwrap_or_else(|| unreachable!("poly_result_type: unknown array element {base}"));
-            Ok(ResolvedType::Array(Box::new(resolved_type_of(st))))
+            Ok(ResolvedType::Array(Box::new(et)))
         }
-        _ => Ok(resolved_type_of(
-            ScalarType::from_name(code)
-                .unwrap_or_else(|| unreachable!("poly_result_type: unknown result code {code}")),
-        )),
+        _ => Ok(builtin_resolved_named(code)
+            .unwrap_or_else(|| unreachable!("poly_result_type: unknown result code {code}"))),
     }
 }
 
@@ -915,6 +930,7 @@ pub(crate) fn coerce_compatible_arg(
             trap: TrapClass::May,
             temporal: None,
             kreg: None,
+            to_entry: None,
         }
     } else {
         RExpr::ArrayCast {

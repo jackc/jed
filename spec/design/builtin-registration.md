@@ -37,8 +37,8 @@
 > PostgreSQL; interval scaling as PostgreSQL's single `interval * float8`) is built (2026-12-10,
 > all cores); item 4 (the class A hooks retire) is built in every core, the `FROM` hooks through
 > set-returning registrations included (2026-12-11; §7 step 6c item 4 lists the hooks retired and
-> those kept); item 5 (the non-role `scalarType` members retire, no format change) is built in Go
-> for `uuid` and `bytea` (2026-12-11; §7 step 6c item 5 inventories each member's uses and what
+> those kept); item 5 (the non-role `scalarType` members retire, no format change) is built in every
+> core for `uuid` and `bytea` (2026-12-11; §7 step 6c item 5 inventories each member's uses and what
 > replaced them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
@@ -732,7 +732,7 @@ so.
    class's storage carrier (`uuid`'s for `bytes(n)`), the class takes that job. On-disk type
    codes are unchanged: they belong to the registered entry, not the enum. Mechanical but wide:
    every core. The role types' hot paths are untouched; the json, jsonb and datetime paths are what the
-   benches watch. L. *Built (Go) for `uuid` and `bytea`* (2026-12-11): each type is its entry
+   benches watch. L. *Built (every core) for `uuid` and `bytea`* (2026-12-11): each type is its entry
    alone, and the `bytes(n)` and `varbytes` classes' carriers are carrier constants that name no
    type (§7 step 6c item 5).
 
@@ -2355,12 +2355,22 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           the span filter's element length test, a key bound's seek scalar): `carrierVarbytes`,
           a carrier constant of the class, as for `bytes(n)`.
 
-        *Built (Go) for `uuid` and `bytea`* (2026-12-11, no format change). `scalarUuid` and
+        *Built (every core) for `uuid` and `bytea`* (2026-12-11, no format change). `scalarUuid` and
         `scalarBytea` are gone; each type is its entry everywhere (`builtinTypeNamed` resolves a
         built-in name to a scalar or a scalarless entry), and every corpus record, cost, EXPLAIN
         text, parameter type and file byte is unchanged. The json, jsonb, jsonpath and datetime
         members remain. The lanes are `BenchmarkCarrier*` (insert, scan, filtered scan and index
-        probe over a `uuid` and a `bytea` column, `carrier_lanes_bench_test.go`).
+        probe over a `uuid` and a `bytea` column, `carrier_lanes_bench_test.go`). In TS the
+        `ScalarType` union drops `"uuid"` and `"bytea"` and gains the carriers `"bytes"` and
+        `"varbytes"`; a signature type names the entry itself, so Go's `isHost` (a host type that
+        is no built-in) is `sigIsRegistered` beside the plain `sigIsHost` guard, and a SQL/JSON
+        `RETURNING` or `JSON_TABLE` column type is a `Type` rather than a scalar. In Rust the
+        `ScalarType` enum drops `Uuid` and `Bytea` for the hidden carriers `CarrierBytes` and
+        `CarrierVarbytes`; a preloaded `SigType::Host` marks itself `preloaded`, so
+        `SigType::is_host` is Go's `isHost` and a kernel node over a `uuid` or `bytea` result
+        carries the class carrier. The reserved operator memo, keyed by built-in scalar before,
+        gives each scalarless built-in a row of its own: without it a `uuid` comparison re-ran
+        the matcher on every plan, an 11% loss on the index-probe lane.
      6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
         whether a type's family binding and inline value form can become registration fields a
         host type may set, or stay the built-ins' with a stated reason.

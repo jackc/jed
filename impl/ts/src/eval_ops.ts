@@ -48,9 +48,9 @@ import { scalarLayout } from "./layout.ts";
 import { CAST_ROWS } from "./operators.ts";
 import { resolvedTypeOf } from "./scope.ts";
 import { classifyComparable } from "./kernels.ts";
-import { BYTEA_HOST } from "./host_type.ts";
+import { preloadedNamed } from "./host_type.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
-import { typeCanonicalName } from "./types.ts";
+import { hostT, scalarT, typeCanonicalName } from "./types.ts";
 import { MAX_TIMESTAMP_PRECISION } from "./timestamp.ts";
 import {
   finalizeRange,
@@ -79,7 +79,6 @@ import { runSync, type Steps } from "./execution.ts";
 import {
   canonicalName,
   isBool,
-  isBytea,
   isDate,
   isTime,
   isDecimal,
@@ -1434,7 +1433,6 @@ export function astDeepEqual(a: unknown, b: unknown): boolean {
 // the target column (spec/design/grammar.md §24); a numeric or boolean target still rejects it (42804).
 export function stringLiteralAdaptsTo(colTy: ScalarType): boolean {
   return (
-    isBytea(colTy) ||
     isTimestamp(colTy) ||
     isTimestamptz(colTy) ||
     isInterval(colTy) ||
@@ -1457,10 +1455,9 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
     // An enum assigns only to a column of its own type (handled at the enum-target site).
     case "enum":
       return false;
-    // A host value assigns only through a registered assignment cast (host-types.md §5.2); bytea (the
-    // preloaded type) assigns to a bytea column.
+    // A host value assigns only through a registered assignment cast (host-types.md §5.2).
     case "host":
-      return t.t === BYTEA_HOST && isBytea(colTy);
+      return false;
     // An integer or decimal also assigns to a float column through its implicit cast (float.md §6).
     case "int":
       return isInteger(colTy) || isDecimal(colTy) || isFloat(colTy);
@@ -1541,6 +1538,27 @@ export function resolveTypeAndTypmod(
     "feature_not_supported",
     "a type modifier is not supported for type " + canonicalName(ty),
   );
+}
+
+// resolveBuiltinDecl is resolveTypeAndTypmod over builtinTypeNamed: the declared type and typmods of
+// a built-in type name. A scalarless built-in (uuid, bytea: builtin-registration.md §3.6 item 5)
+// takes no type modifier (0A000, as a scalar taking none).
+export function resolveBuiltinDecl(
+  name: string,
+  typeMod: TypeMod | null,
+): [Type, DecimalTypmod | null, number | null, TemporalTypmod | null] {
+  const e = preloadedNamed(name);
+  if (e !== null) {
+    if (typeMod !== null) {
+      throw engineError(
+        "feature_not_supported",
+        "a type modifier is not supported for type " + e.name,
+      );
+    }
+    return [hostT(e), null, null, null];
+  }
+  const [st, decimal, varcharLen, temporal] = resolveTypeAndTypmod(name, typeMod);
+  return [scalarT(st), decimal, varcharLen, temporal];
 }
 
 // arrayElementTypmod is the element typmod of an array declaration `elem[]` written with typeMod

@@ -9,7 +9,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import type { KeyOrder } from "../src/encoding.ts";
 import { type KeySlot, keySlotForScalar, keySlotLen, keySlotWithOrder } from "../src/executor.ts";
-import { scalarTypeFromName } from "../src/types.ts";
+import { hostColType } from "../src/catalog.ts";
+import { builtinTypeNamed } from "../src/host_type.ts";
+import { typeScalar } from "../src/types.ts";
 import { specPath } from "./tomlmini.ts";
 
 const ORDERS: Record<string, KeyOrder> = {
@@ -32,9 +34,15 @@ test("keySlotLen skips every ordered vector", () => {
       if (name.startsWith("collated text")) slot = { kind: "collated" };
       else if (name.includes("range") || name.includes("[]") || name.includes("(")) slot = null;
       else {
-        const ty = scalarTypeFromName(name);
-        assert.ok(ty !== undefined, `unknown type ${name}`);
-        slot = keySlotForScalar(ty, false);
+        // A built-in with no scalar member (uuid) keys by its column's class carrier
+        // (builtin-registration.md §3.6 item 5).
+        const bt = builtinTypeNamed(name);
+        assert.ok(bt !== undefined, `unknown type ${name}`);
+        const ct = bt.kind === "host" ? hostColType(bt.entry!) : null;
+        slot = keySlotForScalar(
+          ct !== null && ct.kind === "scalar" ? ct.scalar : typeScalar(bt),
+          false,
+        );
       }
       continue;
     }

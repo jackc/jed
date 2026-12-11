@@ -27,13 +27,6 @@ pub enum ScalarType {
     /// Exact base-10 `decimal` / `numeric` (spec/design/decimal.md). Variable-width and
     /// non-integer; the per-column typmod (precision/scale) lives on the `Column`, not here.
     Decimal,
-    /// Variable-width binary string (raw bytes), compared by unsigned byte order — types.md §13.
-    Bytea,
-    /// The storage carrier of the `bytes(n)` layout class (host-types.md §8: n raw bytes, compared
-    /// by unsigned byte order; `width_bytes` 16) and the scalar the catalog's `uuid` family names.
-    /// No column or resolved expression is of this scalar: `uuid` itself is the preloaded host type
-    /// (host-types.md §2.2), and [`Type::of_scalar`] / `resolved_type_of` map this scalar to it.
-    Uuid,
     /// Zoneless wall clock, i64 microseconds since the Unix epoch (spec/design/timestamp.md).
     Timestamp,
     /// UTC instant, i64 microseconds since the Unix epoch (spec/design/timestamp.md).
@@ -75,7 +68,26 @@ pub enum ScalarType {
     /// `timestamp` for every byte rule (on-disk type code 24, the 8-byte body, the precision typmod
     /// slot, the i64 key encoding), but its own family.
     Time,
+    /// No type: the storage carrier of the `bytes(n)` layout class (host-types.md §8: n raw bytes,
+    /// compared by unsigned byte order), the scalar a use stores through when it stores in that
+    /// class — the preloaded `uuid`'s or a host type's (builtin-registration.md §3.6 item 5). It
+    /// names no type, family or catalog token, no value is of it, and no name resolves to it: its
+    /// layout row is the class's own (layout.rs), answering `bytes(16)`'s widths
+    /// ([`CARRIER_BYTES_WIDTH`]); a use of another width takes `n` from its host layout.
+    #[doc(hidden)]
+    CarrierBytes,
+    /// No type: the storage carrier of the `varbytes` layout class (host-types.md §8:
+    /// variable-width raw bytes, compared by unsigned byte order) — the preloaded `bytea`'s or a
+    /// host type's. As [`ScalarType::CarrierBytes`], it names no type and no name resolves to it;
+    /// its layout row is the class's own (layout.rs).
+    #[doc(hidden)]
+    CarrierVarbytes,
 }
+
+/// The width [`ScalarType::CarrierBytes`]'s layout row answers (`bytes(16)`): a `bytes(n)` use of
+/// any other width reads its `n` from its host layout, and a key bound seeks a `bytes(n)` host type
+/// by the carrier only at this width ([`crate::host_type::HostLayout::key_scalar`]).
+pub(crate) const CARRIER_BYTES_WIDTH: usize = 16;
 
 impl ScalarType {
     /// The single canonical name used in all output (determinism — CLAUDE.md §10).
@@ -87,8 +99,6 @@ impl ScalarType {
             ScalarType::Text => "text",
             ScalarType::Bool => "boolean",
             ScalarType::Decimal => "decimal",
-            ScalarType::Bytea => "bytea",
-            ScalarType::Uuid => "uuid",
             ScalarType::Timestamp => "timestamp",
             ScalarType::Timestamptz => "timestamptz",
             ScalarType::Interval => "interval",
@@ -100,6 +110,9 @@ impl ScalarType {
             ScalarType::JsonPath => "jsonpath",
             ScalarType::Bpchar => "bpchar",
             ScalarType::Time => "time",
+            // A class carrier is no type; its name is its class's.
+            ScalarType::CarrierBytes => "bytes",
+            ScalarType::CarrierVarbytes => "varbytes",
         }
     }
 
@@ -115,8 +128,6 @@ impl ScalarType {
             ScalarType::Text => "text_ops",
             ScalarType::Bool => "bool_ops",
             ScalarType::Decimal => "numeric_ops",
-            ScalarType::Bytea => "bytea_ops",
-            ScalarType::Uuid => "uuid_ops",
             ScalarType::Timestamp => "timestamp_ops",
             ScalarType::Timestamptz => "timestamptz_ops",
             ScalarType::Interval => "interval_ops",
@@ -126,7 +137,12 @@ impl ScalarType {
             ScalarType::Jsonb => "jsonb_ops",
             ScalarType::Bpchar => "bpchar_ops",
             ScalarType::Time => "time_ops",
-            ScalarType::Json | ScalarType::JsonPath => return None,
+            // A class carrier names no type and so no class; `uuid_ops` and `bytea_ops` are named
+            // by the scalarless types themselves (builtin-registration.md §3.6 item 5).
+            ScalarType::Json
+            | ScalarType::JsonPath
+            | ScalarType::CarrierBytes
+            | ScalarType::CarrierVarbytes => return None,
         })
     }
 
@@ -148,8 +164,6 @@ impl ScalarType {
             "text" | "varchar" | "string" | "character varying" => Some(ScalarType::Text),
             "boolean" | "bool" => Some(ScalarType::Bool),
             "decimal" | "numeric" | "dec" => Some(ScalarType::Decimal),
-            "bytea" => Some(ScalarType::Bytea),
-            "uuid" => Some(ScalarType::Uuid),
             "timestamp" | "timestamp without time zone" => Some(ScalarType::Timestamp),
             "timestamptz" | "timestamp with time zone" => Some(ScalarType::Timestamptz),
             "interval" => Some(ScalarType::Interval),
@@ -211,9 +225,16 @@ impl ScalarType {
         )
     }
 
-    /// Whether this is the variable-width `bytea` type (raw bytes).
-    pub fn is_bytea(self) -> bool {
-        matches!(self, ScalarType::Bytea)
+    /// Whether this is the `varbytes` class's storage carrier: a `bytea` or `varbytes` host use's
+    /// scalar (builtin-registration.md §3.6 item 5).
+    pub(crate) fn is_varbytes_carrier(self) -> bool {
+        matches!(self, ScalarType::CarrierVarbytes)
+    }
+
+    /// Whether this is a layout class's storage carrier, which names no type (builtin-registration.md
+    /// §3.6 item 5).
+    pub(crate) fn is_carrier(self) -> bool {
+        matches!(self, ScalarType::CarrierBytes | ScalarType::CarrierVarbytes)
     }
 
     /// Whether this is the zoneless `timestamp` type.
@@ -330,8 +351,8 @@ impl ScalarType {
             | ScalarType::Bpchar
             | ScalarType::Bool
             | ScalarType::Decimal
-            | ScalarType::Bytea
-            | ScalarType::Uuid
+            | ScalarType::CarrierVarbytes
+            | ScalarType::CarrierBytes
             | ScalarType::Timestamp
             | ScalarType::Timestamptz
             | ScalarType::Interval
@@ -359,8 +380,8 @@ impl ScalarType {
             | ScalarType::Bpchar
             | ScalarType::Bool
             | ScalarType::Decimal
-            | ScalarType::Bytea
-            | ScalarType::Uuid
+            | ScalarType::CarrierVarbytes
+            | ScalarType::CarrierBytes
             | ScalarType::Timestamp
             | ScalarType::Timestamptz
             | ScalarType::Interval
@@ -395,8 +416,8 @@ impl ScalarType {
             | ScalarType::Bpchar
             | ScalarType::Bool
             | ScalarType::Decimal
-            | ScalarType::Bytea
-            | ScalarType::Uuid
+            | ScalarType::CarrierVarbytes
+            | ScalarType::CarrierBytes
             | ScalarType::Timestamp
             | ScalarType::Timestamptz
             | ScalarType::Interval
@@ -417,8 +438,8 @@ impl ScalarType {
         v >= self.min() && v <= self.max()
     }
 
-    /// All types, for exhaustive iteration in tests.
-    pub const fn all() -> [ScalarType; 19] {
+    /// Every scalar member (no class carrier), for exhaustive iteration.
+    pub const fn all() -> [ScalarType; 17] {
         [
             ScalarType::Int16,
             ScalarType::Int32,
@@ -426,8 +447,6 @@ impl ScalarType {
             ScalarType::Text,
             ScalarType::Bool,
             ScalarType::Decimal,
-            ScalarType::Bytea,
-            ScalarType::Uuid,
             ScalarType::Timestamp,
             ScalarType::Timestamptz,
             ScalarType::Interval,
@@ -441,6 +460,10 @@ impl ScalarType {
             ScalarType::Time,
         ]
     }
+
+    /// How many scalars there are, the class carriers included: the size of a table indexed by
+    /// discriminant (the carriers are last).
+    pub(crate) const COUNT: usize = ScalarType::all().len() + 2;
 }
 
 /// A decimal column's type modifier — `numeric(precision, scale)`. `precision >= 1`; an
@@ -640,11 +663,18 @@ impl Type {
     /// host path (§13.7 7b–7j). `text`, `bpchar`, `json` and `jsonpath` share `bytea`'s class but
     /// not its body form.
     pub(crate) fn of_scalar(s: ScalarType) -> Type {
-        match s {
-            ScalarType::Uuid => Type::uuid(),
-            ScalarType::Bytea => Type::bytea(),
-            s => Type::Scalar(s),
+        Type::Scalar(s)
+    }
+
+    /// The built-in type `name` (canonical or alias) names: a scalar member's, or a scalarless
+    /// built-in's entry (`uuid`, `bytea`: builtin-registration.md §3.6 item 5). `None` for any other
+    /// name.
+    pub(crate) fn builtin_named(name: &str) -> Option<Type> {
+        if let Some(s) = ScalarType::from_name(name) {
+            return Some(Type::Scalar(s));
         }
+        crate::host_type::scalarless_builtin_named(name)
+            .map(|e| Type::Host(crate::host_type::HostTypeRef::of_entry(e)))
     }
 
     /// The catalog type of host type entry `e`: the host path, except that an inline preloaded

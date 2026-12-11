@@ -17,7 +17,7 @@ import { Meter } from "./cost.ts";
 import { Environment } from "./environment.ts";
 import { EngineError, atPosition, engineError } from "./errors.ts";
 import { exprLocation, resolveTypeAndTypmod } from "./eval_ops.ts";
-import { applyFloatConv, evalCast, evalExpr } from "./eval.ts";
+import { applyFloatConv, evalExpr } from "./eval.ts";
 import {
   bareStringLiterals,
   EMPTY_CTE_CTX,
@@ -36,7 +36,7 @@ import {
   resolvedToScalar,
   rexprIsConstant,
 } from "./executor.ts";
-import { type HostFuncEntry, type HostFunctions, sigCollatable } from "./extension.ts";
+import { type HostFuncEntry, type HostFunctions, lookupCast, sigCollatable } from "./extension.ts";
 import { HostValueRun } from "./host_batch.ts";
 import {
   type HostCastEntry,
@@ -51,6 +51,8 @@ import {
   setBuiltinOperatorAcceptsHook,
   sigEqual,
   sigIsHost,
+  sigIsRegistered,
+  sigName,
   UUID_HOST,
   BYTEA_HOST,
 } from "./host_type.ts";
@@ -293,10 +295,11 @@ function engineKernelNode(
   // The kernel computes at its result type: a built-in one, or a host type's class carrier.
   let carrier: ScalarType | null = null;
   let hostResult: HostTypeEntry | null = null;
-  if (sigIsHost(result)) {
+  if (sigIsRegistered(result)) {
     hostResult = result;
     carrier = classCarrier(result.cls);
-  } else if (result !== NO_SIG) {
+  } else if (result !== NO_SIG && !sigIsHost(result)) {
+    // A scalarless built-in result (uuid, bytea: builtin-registration.md §3.6 item 5) has no scalar.
     carrier = result;
   }
   // Only an unoffered kernel's binder may throw, and no registration names one.
@@ -1264,15 +1267,16 @@ let probeEngine: Engine | null = null;
 // builtinOperatorAccepts (registered with host_type.ts) runs the built-in resolution of a symbol
 // over two typed NULLs of built-in types (extensibility.md §4.2.2: a registration it would always
 // shadow is 42723).
-setBuiltinOperatorAcceptsHook((symbol: string, left: ScalarType, right: ScalarType): boolean => {
+setBuiltinOperatorAcceptsHook((symbol: string, left: HostSig, right: HostSig): boolean => {
   const op = OVERLOADABLE_BINARY_OPS.find((o) => binaryOpSymbol(o) === symbol);
   if (op === undefined) return false;
   probeEngine ??= new Engine(new Environment());
   const scope = new Scope([], probeEngine, null, true);
-  const typed = (st: ScalarType): Expr => ({
+  // A built-in with no scalar member (uuid, bytea) is named by its own name.
+  const typed = (st: HostSig): Expr => ({
     kind: "cast",
     inner: { kind: "literal", literal: { kind: "null" } },
-    typeName: st,
+    typeName: sigName(st),
     typeMod: null,
   });
   const ag: AggCtx = { collecting: false, groupKeys: [], specs: [] };
@@ -1357,20 +1361,26 @@ function resolveCastToHost(
   if (ity.kind === "text" || ity.kind === "bpchar") {
     return { node: { kind: "compositeCast", to: hostColType(h), operand: r.node }, type: target };
   }
-  if (ity.kind === "host" && ity.t === BYTEA_HOST && h === UUID_HOST) {
-    // bytea → uuid, jed's intrinsic cast bound to the preloaded type (host-types.md §2.2,
-    // types.md §14): the 16 raw bytes, 22P02 on another length.
-    return {
-      node: {
-        kind: "cast",
-        target: "uuid",
-        typmod: null,
-        varcharLen: null,
-        temporal: null,
-        operand: r.node,
-      },
-      type: target,
-    };
+  if (src !== null && ity.kind === "host" && h.preloaded()) {
+    const ce = lookupCast(reg, src, h);
+    if (ce !== null && ce.host === null) {
+      // A preloaded cast between the bytes(n) and varbytes classes' preloaded types (uuid ⇄ bytea,
+      // jed's intrinsic casts, host-types.md §2.2, types.md §14): the raw bytes, 22P02 on another
+      // length into bytes(n) (castBetweenByteClasses). The target is its entry (it has no scalar
+      // member, builtin-registration.md §3.6 item 5): the node carries it as `to`.
+      return {
+        node: {
+          kind: "cast",
+          target: h.carrier,
+          typmod: null,
+          varcharLen: null,
+          temporal: null,
+          operand: r.node,
+          to: h,
+        },
+        type: target,
+      };
+    }
   }
   if (ity.kind === "enum") throw enumCastError(ity, h.name);
   // No cast to the host type: jed's forbidden-cast 42804, as for a built-in target
@@ -1393,9 +1403,7 @@ export function resolveHostCast(
   const reg = hostRegistryOf(scope);
   const inner = e.inner;
   const h = hostTypeNamed(reg, e.typeName);
-  // A bytea target keeps its intrinsic casts (the text ⇄ bytea I/O casts and uuid → bytea,
-  // layout-classes.md §13.7): the built-in cast resolution takes it.
-  if (h !== null && h !== BYTEA_HOST) {
+  if (h !== null) {
     if (e.typeMod === null) return resolveCastToHost(scope, reg, h, inner, ag, params);
     if (h.preloaded() || !h.hasTypmod()) {
       throw engineError(

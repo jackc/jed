@@ -40,6 +40,27 @@ pub(crate) fn sig_resolved(registry: &ExtensionRegistry, t: &SigType) -> Resolve
     }
 }
 
+/// A built-in type's signature type (a scalar member's, or a scalarless built-in's entry:
+/// builtin-registration.md §3.6 item 5) as a resolved type. Any other signature type (a host type's,
+/// a generic slot's placeholder) reads as its class carrier's, which names no family.
+pub(crate) fn builtin_sig_resolved(t: &SigType) -> ResolvedType {
+    match t.scalarless_builtin() {
+        Some(e) => ResolvedType::Host(e.clone()),
+        None if t.scalar().is_carrier() => ResolvedType::Null,
+        None => resolved_type_of(t.scalar()),
+    }
+}
+
+/// The scalar a kernel node over result type `rt` carries: its scalar member, or a scalarless
+/// built-in's class carrier (the node's raw result, builtin-registration.md §3.6 item 5); `None` for
+/// any other type.
+pub(crate) fn kernel_result_scalar(rt: &ResolvedType) -> Option<ScalarType> {
+    match rt {
+        ResolvedType::Host(e) if e.scalarless_builtin() => Some(e.layout.carrier()),
+        _ => super::host_signature::scalar_of_resolved(rt),
+    }
+}
+
 /// A signature type as a storage type.
 pub(crate) fn sig_col_type(registry: &ExtensionRegistry, t: &SigType) -> ColType {
     match t {
@@ -237,7 +258,8 @@ pub(crate) fn adopt_host_slot(
 ) -> Result<ResolvedType> {
     let registry = host_registry(scope);
     if literal {
-        if slot.is_host() {
+        // A host type's, or a built-in with no scalar member's (uuid, bytea), input.
+        if matches!(slot, SigType::Host(_)) {
             let e = registry.sig_entry(slot).expect("a host type");
             *r = host_literal_const(&e, arg)?;
             return Ok(ResolvedType::Host(e));
@@ -1249,10 +1271,8 @@ pub(crate) fn resolve_host_cast(
         return Ok(Some(r));
     }
     let registry = host_registry(scope);
-    // The preloaded types first, then the registered ones (host-types.md §2.2). A bytea target keeps
-    // its intrinsic casts (the text ⇄ bytea I/O casts and uuid → bytea, layout-classes.md §13.7):
-    // the built-in cast resolution takes it.
-    if let Some(h) = registry.hosts.named(type_name).filter(|h| !h.is_bytea()) {
+    // The preloaded types first, then the registered ones (host-types.md §2.2).
+    if let Some(h) = registry.hosts.named(type_name) {
         if type_mod.is_none() {
             return resolve_cast_to_host(scope, registry, h, inner, agg, params).map(Some);
         }
@@ -1339,6 +1359,7 @@ pub(crate) fn registered_cast_typmod(
             trap: cast_trap_class(&resolved_type_of(target), target, tm.decimal.as_ref()),
             temporal: None,
             kreg: None,
+            to_entry: None,
         });
     }
     if tm.temporal.is_some() {
@@ -1352,6 +1373,7 @@ pub(crate) fn registered_cast_typmod(
             trap: TrapClass::May,
             temporal: tm.temporal,
             kreg: None,
+            to_entry: None,
         });
     }
     Ok(node)
@@ -1401,18 +1423,27 @@ fn resolve_cast_to_host(
             target,
         ));
     }
-    if ity.is_bytea() && h.is_uuid() {
-        // bytea → uuid, jed's intrinsic cast bound to the preloaded type (host-types.md §2.2,
-        // types.md §14): the 16 raw bytes, 22P02 on another length.
+    if let (ResolvedType::Host(_), Some(src)) = (&ity, sig_of_resolved(&ity))
+        && h.preloaded()
+        && registry
+            .hosts
+            .lookup_cast(&src, &SigType::of_entry(h))
+            .is_some_and(|c| c.preloaded())
+    {
+        // A preloaded cast between the bytes(n) and varbytes classes' preloaded types (uuid ⇄
+        // bytea, jed's intrinsic casts, host-types.md §2.2, types.md §14): the raw bytes, 22P02 on
+        // another length into bytes(n) (cast_between_byte_classes). The target is its entry (it
+        // has no scalar member): the node carries it as `to_entry`, over the class carrier.
         return Ok((
             RExpr::Cast {
                 inner: Box::new(rinner),
-                target: ScalarType::Uuid,
+                target: h.layout.carrier(),
                 typmod: None,
                 varchar_len: None,
                 trap: TrapClass::May,
                 temporal: None,
                 kreg: None,
+                to_entry: Some(h.clone()),
             },
             target,
         ));

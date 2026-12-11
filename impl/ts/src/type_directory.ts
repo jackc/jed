@@ -25,6 +25,7 @@ import {
   NO_TYPMOD_PARTS,
   placeholderEntry,
   preloadedOfScalar,
+  scalarlessBuiltins,
   type TypmodParts,
 } from "./host_type.ts";
 import { ALL_SCALAR_TYPES, hostT, type ScalarType, type Type } from "./types.ts";
@@ -388,6 +389,8 @@ function preloadedNamed(name: string): HostTypeEntry | null {
       const e = preloadedOfScalar(s);
       if (e !== null) preloadedByName.set(e.name, e);
     }
+    // The built-ins with no scalar member (uuid, bytea: builtin-registration.md §3.6 item 5).
+    for (const e of scalarlessBuiltins()) preloadedByName.set(e.name, e);
   }
   return preloadedByName.get(name) ?? null;
 }
@@ -649,7 +652,8 @@ export class TypeDirLoad {
     if (rdU8(buf, cur) !== TYPE_REF_SCALAR) throw corrupt("invalid host-dep type reference");
     const { s, tm } = this.readSlot(buf, cur);
     if (tm !== -1) throw corrupt("a type modifier in a function signature");
-    if (s.preloaded) return s.entry.scalar!;
+    // A scalarless built-in (uuid, bytea) is its entry (builtin-registration.md §3.6 item 5).
+    if (s.preloaded) return s.entry.scalar ?? s.entry;
     return placeholderEntry(
       s.name,
       s.componentId,

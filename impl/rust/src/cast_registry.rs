@@ -50,10 +50,8 @@ fn preloaded_casts() -> &'static HashMap<(&'static str, &'static str), CastConte
     PRELOADED.get_or_init(|| {
         let mut m = HashMap::with_capacity(CAST_ROWS.len());
         for row in CAST_ROWS {
-            let (Some(from), Some(to)) = (
-                ScalarType::from_name(row.from),
-                ScalarType::from_name(row.to),
-            ) else {
+            let (Some(from), Some(to)) = (builtin_cast_name(row.from), builtin_cast_name(row.to))
+            else {
                 panic!(
                     "casts.toml names an unknown type: {} -> {}",
                     row.from, row.to
@@ -65,30 +63,48 @@ fn preloaded_casts() -> &'static HashMap<(&'static str, &'static str), CastConte
                 "implicit" => CastContext::Implicit,
                 other => panic!("casts.toml names an unknown context: {other}"),
             };
-            m.insert((from.canonical_name(), to.canonical_name()), context);
+            m.insert((from, to), context);
         }
         m
     })
 }
 
+/// The canonical name of the built-in type `name` names (a scalar member's, or a scalarless
+/// built-in's: builtin-registration.md §3.6 item 5), the key of its casts.toml entries.
+fn builtin_cast_name(name: &str) -> Option<&'static str> {
+    if let Some(s) = ScalarType::from_name(name) {
+        return Some(s.canonical_name());
+    }
+    crate::host_type::scalarless_builtin_named(name).map(|e| e.name.as_str())
+}
+
+/// A signature type's casts.toml key: a scalar member's canonical name, or a scalarless built-in's
+/// name; `None` for a host-registered type.
+fn sig_cast_name(t: &SigType) -> Option<&str> {
+    match t {
+        SigType::Scalar(s) => Some(s.canonical_name()),
+        SigType::Host(h) => crate::host_type::scalarless_builtin_named(&h.name)
+            .is_some()
+            .then_some(h.name.as_str()),
+    }
+}
+
 /// The preloaded entry for the pair (`source`, `target`), if casts.toml lists one: the registry of
 /// an environment that registers no casts.
 pub(crate) fn preloaded_cast(source: &SigType, target: &SigType) -> Option<CastEntry<'static>> {
-    let (SigType::Scalar(s), SigType::Scalar(t)) = (source, target) else {
+    let (Some(s), Some(t)) = (sig_cast_name(source), sig_cast_name(target)) else {
         return None;
     };
-    preloaded_casts()
-        .get(&(s.canonical_name(), t.canonical_name()))
-        .map(|&context| CastEntry {
-            context,
-            host: None,
-        })
+    preloaded_casts().get(&(s, t)).map(|&context| CastEntry {
+        context,
+        host: None,
+    })
 }
 
-/// Whether `t` is a built-in scalar type, the preloaded ones (`uuid`, `bytea`) included: every
-/// preloaded type's signature is its family scalar (host-types.md §2.2).
+/// Whether `t` is a built-in type, the scalarless ones (`uuid`, `bytea`, whose signature is their
+/// entry: builtin-registration.md §3.6 item 5) included.
 pub(crate) fn is_builtin_cast_sig(t: &SigType) -> bool {
-    !t.is_host()
+    sig_cast_name(t).is_some()
 }
 
 impl HostTypeRegistry {

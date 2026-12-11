@@ -42,7 +42,7 @@ import {
   polymorphicSlotKind,
   slotName,
 } from "./host_signature.ts";
-import type { HostSig } from "./host_type.ts";
+import { builtinTypeNamed, type HostSig, preloadedNamed } from "./host_type.ts";
 import {
   contractAdmits,
   describeContractSlot,
@@ -219,6 +219,8 @@ export function funcTypeSpelling(snap: Snapshot, name: string, array: boolean): 
   if (snap.domains.has(name)) return name + suffix;
   const st = scalarTypeFromName(name);
   if (st !== undefined) return rtName(resolvedTypeOf(st)) + suffix;
+  const be = preloadedNamed(name);
+  if (be !== null) return be.name + suffix;
   if (rangeByName(name) !== undefined) return name + suffix;
   if (snap.userType(name) !== null) return name + suffix;
   if (snap.table(name) !== undefined) {
@@ -261,7 +263,7 @@ export function funcType(snap: Snapshot, text: string): FuncBoundType {
   const [base, array] = cutArraySuffix(text);
   let dt: Type;
   const d = snap.domains.get(base);
-  const st = scalarTypeFromName(base);
+  const bt = builtinTypeNamed(base);
   const r = rangeByName(base);
   const ut = snap.userType(base);
   const t = snap.table(base);
@@ -269,8 +271,8 @@ export function funcType(snap: Snapshot, text: string): FuncBoundType {
     out.domain = base;
     out.domainArray = array;
     dt = d.type;
-  } else if (st !== undefined) {
-    dt = scalarT(st);
+  } else if (bt !== undefined) {
+    dt = bt;
   } else if (r !== undefined) {
     dt = rangeT(scalarT(scalarTypeFromName(r.element)!));
   } else if (ut !== null) {

@@ -535,7 +535,7 @@ impl Engine {
                     }
                     ordinality_found = true;
                     let idx = out_columns.len();
-                    out_columns.push(jt_column(name, ScalarType::Int32, None));
+                    out_columns.push(jt_column(name, Type::Scalar(ScalarType::Int32), None));
                     resolved.push(JtCol::Ordinality { idx });
                 }
                 JtColumn::Regular {
@@ -561,7 +561,7 @@ impl Engine {
                             "JSON_TABLE OMIT QUOTES is not supported yet",
                         ));
                     }
-                    let query = matches!(st, ScalarType::Json | ScalarType::Jsonb);
+                    let query = st.is_json() || st.is_jsonb();
                     if !query && !matches!(wrapper, JsonWrapper::Without) {
                         return Err(EngineError::new(
                             SqlState::FeatureNotSupported,
@@ -571,13 +571,13 @@ impl Engine {
                     let compiled =
                         jt_compile_path(path.as_deref(), name, self.session.env.property())?;
                     let idx = out_columns.len();
-                    out_columns.push(jt_column(name, st, None));
+                    out_columns.push(jt_column(name, st.clone(), None));
                     let mut behavior = |clause: &Option<JsonBehavior>| -> Result<_> {
                         let (b, default) = resolve_json_behavior(
                             arg_scope,
                             clause.as_ref(),
                             JsonOnBehavior::Null,
-                            st,
+                            &st,
                             ptypes,
                         )?;
                         let at = default.map(|d| {
@@ -611,7 +611,7 @@ impl Engine {
                     let compiled =
                         jt_compile_path(path.as_deref(), name, self.session.env.property())?;
                     let idx = out_columns.len();
-                    out_columns.push(jt_column(name, st, None));
+                    out_columns.push(jt_column(name, st.clone(), None));
                     resolved.push(JtCol::Exists {
                         idx,
                         returning: st,
@@ -897,9 +897,9 @@ impl Engine {
             )
         };
         let named = |n: &str| -> Result<Type> {
-            if ScalarType::from_name(n).is_some() {
-                let (s, _) = resolve_type_and_typmod(n, &None)?;
-                return Ok(Type::of_scalar(s));
+            if Type::builtin_named(n).is_some() {
+                let (t, _) = resolve_builtin_decl(n, &None)?;
+                return Ok(t);
             }
             if let Some(rdesc) = crate::range::range_by_name(n) {
                 return Ok(Type::Range(Box::new(Type::Scalar(
@@ -934,9 +934,9 @@ impl Engine {
         match d.type_name.strip_suffix("[]") {
             Some(base) => Ok(Type::Array(Box::new(named(base)?))),
             None => {
-                if ScalarType::from_name(&d.type_name).is_some() {
+                if Type::builtin_named(&d.type_name).is_some() {
                     // Validate the modifier as a column's would be, then drop it.
-                    resolve_type_and_typmod(&d.type_name, &d.type_mod)?;
+                    resolve_builtin_decl(&d.type_name, &d.type_mod)?;
                 }
                 named(&d.type_name)
             }

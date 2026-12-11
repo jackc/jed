@@ -720,7 +720,9 @@ fn operator_row_binder(name: &str) -> Option<Binder> {
         "text_regex_imatch" => Binder::RegexMatch(true),
         "any_is_null" => Binder::IsNull(false),
         "any_is_not_null" => Binder::IsNull(true),
-        "bytea_concat" => Binder::Scalar(ScalarFunc::ByteaConcat, Some(ScalarType::Bytea)),
+        "bytea_concat" => {
+            Binder::Scalar(ScalarFunc::ByteaConcat, Some(ScalarType::CarrierVarbytes))
+        }
         "array_cat" => Binder::ArrayOp(ArrayFunc::ArrayCat),
         "array_append" => Binder::ArrayOp(ArrayFunc::ArrayAppend),
         "array_prepend" => Binder::ArrayOp(ArrayFunc::ArrayPrepend),
@@ -869,6 +871,7 @@ fn bind(
             trap: TrapClass::May,
             temporal: None,
             kreg,
+            to_entry: None,
         },
         Binder::Regex(_) | Binder::RegexFn(..) => {
             unreachable!("a regex kernel is bound only by its catalog rows")
@@ -1126,8 +1129,24 @@ pub(crate) fn bind_reserved_kernel(
 pub(crate) struct RowKernel {
     pub(crate) kernel: &'static EngineKernelRow,
     pub(crate) bind: Binder,
-    pub(crate) types: Box<[ScalarType]>,
+    /// The argument types, each a built-in type's signature type (a scalar member's, or a
+    /// scalarless built-in's entry: builtin-registration.md §3.6 item 5).
+    pub(crate) types: Box<[SigType]>,
     pub(crate) whole: bool,
+}
+
+/// The signature type of the built-in type kernels.toml's kernel `kernel` names by `name`.
+pub(crate) fn kernel_type_named(kernel: &str, name: &str) -> SigType {
+    SigType::builtin_named(name)
+        .unwrap_or_else(|| panic!("BUG: kernels.toml {kernel} names unknown type {name}"))
+}
+
+/// Whether an argument of resolved type `t` is of built-in signature type `st`.
+pub(crate) fn kernel_type_is(st: &SigType, t: &ResolvedType) -> bool {
+    match st {
+        SigType::Scalar(s) => resolved_to_scalar(t) == Some(*s),
+        SigType::Host(_) => sig_of_resolved(t).as_ref() == Some(st),
+    }
 }
 
 impl RowKernel {
@@ -1139,7 +1158,7 @@ impl RowKernel {
                     .types
                     .iter()
                     .zip(tys)
-                    .all(|(st, t)| resolved_to_scalar(t) == Some(*st)))
+                    .all(|(st, t)| kernel_type_is(st, t)))
     }
 }
 
@@ -1318,7 +1337,7 @@ pub(crate) struct AggregateKernel {
     pub(crate) kernel: &'static EngineKernelRow,
     /// The exact argument types an `args` builtin entry names; `None` for a whole-row kernel (and a
     /// hand-resolved aggregate's).
-    pub(crate) types: Option<Box<[ScalarType]>>,
+    pub(crate) types: Option<Box<[SigType]>>,
     pub(crate) plan: AggPlan,
     /// The fixed result type; `None` when the result is polymorphic (the kernel's pseudo-type).
     pub(crate) result: Option<ResolvedType>,
@@ -1331,7 +1350,7 @@ pub(crate) struct AggregateKernel {
 /// pseudo-type (`poly`), or the built-in types it lists, each an array of the type when `array`.
 pub(crate) struct KernelArgSlot {
     poly: &'static str,
-    types: Box<[ScalarType]>,
+    types: Box<[SigType]>,
     array: bool,
 }
 
@@ -1351,8 +1370,7 @@ impl KernelArgSlot {
                     }
                     None => b,
                 };
-                ScalarType::from_name(name)
-                    .unwrap_or_else(|| panic!("BUG: kernels.toml {kernel} names unknown type {b}"))
+                kernel_type_named(kernel, name)
             })
             .collect();
         KernelArgSlot {
@@ -1381,7 +1399,7 @@ impl KernelArgSlot {
             ResolvedType::Interval => ScalarType::Interval,
             _ => return false,
         };
-        self.types.contains(&st)
+        self.types.contains(&SigType::Scalar(st))
     }
 }
 
@@ -1392,9 +1410,7 @@ fn kernel_slot_type_named(kernel: &str, name: &str) -> ResolvedType {
         Some(elem) => (elem, true),
         None => (name, false),
     };
-    let st = ScalarType::from_name(elem)
-        .unwrap_or_else(|| panic!("BUG: kernels.toml {kernel} names unknown type {name}"));
-    let t = resolved_type_of(st);
+    let t = builtin_sig_resolved(&kernel_type_named(kernel, elem));
     if array {
         ResolvedType::Array(Box::new(t))
     } else {
@@ -1476,14 +1492,16 @@ pub(crate) fn engine_kernel_call_node(
 ) -> (RExpr, ResolvedType) {
     let f = registry.function(id);
     let k = f.ekernel.expect("a function naming an engine kernel");
-    let host_result = match &f.result {
-        SigType::Host(_) => registry.sig_entry(&f.result),
-        SigType::Scalar(_) => None,
+    // A host-registered result binds the kernel's value to its entry; a built-in one (a scalarless
+    // built-in's included: uuid, bytea) is the kernel's own value, computed at its class carrier.
+    let host_result = if f.result.is_host() {
+        registry.sig_entry(&f.result)
+    } else {
+        None
     };
-    let carrier = match (&host_result, &f.result) {
-        (Some(e), _) => e.carrier(),
-        (None, SigType::Scalar(s)) => *s,
-        (None, SigType::Host(_)) => unreachable!("a host result has its entry"),
+    let carrier = match &host_result {
+        Some(e) => e.carrier(),
+        None => f.result.scalar(),
     };
     let kreg = Box::new(KernelBinding {
         func: id,
@@ -1517,7 +1535,7 @@ pub(crate) fn generic_engine_kernel_node(
         ResolvedType::Host(h) if !h.preloaded() => (Some(h.clone()), h.carrier()),
         t => (
             None,
-            resolved_to_scalar(t).expect("an engine kernel's result is a scalar type"),
+            kernel_result_scalar(t).expect("an engine kernel's result is a scalar type"),
         ),
     };
     let kreg = Box::new(KernelBinding {
@@ -1778,10 +1796,9 @@ pub(crate) fn engine_kernel_values(
     m: &mut Meter,
 ) -> Result<Value> {
     let k = f.ekernel.expect("a function naming an engine kernel");
-    let carrier = match (&host_result, &f.result) {
-        (Some(e), _) => e.carrier(),
-        (None, SigType::Scalar(s)) => *s,
-        (None, SigType::Host(_)) => unreachable!("a host result has its entry"),
+    let carrier = match &host_result {
+        Some(e) => e.carrier(),
+        None => f.result.scalar(),
     };
     let kb = KernelBinding {
         func: id,

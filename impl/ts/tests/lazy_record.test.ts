@@ -9,8 +9,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type ColField, type ColType, scalarColType } from "../src/catalog.ts";
-import { uuidHostValue } from "../src/host_type.ts";
+import { type ColField, type ColType, hostColType } from "../src/catalog.ts";
+import { UUID_HOST, uuidHostValue } from "../src/host_type.ts";
 import { Decimal } from "../src/decimal.ts";
 import { encodeValue, inlineBodySpan, readInlineBody } from "../src/format.ts";
 import type { JsonNode } from "../src/json.ts";
@@ -92,9 +92,9 @@ test("inlineBodySpan matches the construct decode advance", () => {
     { ty: sc("boolean"), v: boolValue(true) },
     { ty: sc("boolean"), v: boolValue(false) },
     { ty: sc("decimal"), v: decimalValue(Decimal.fromDigitsScale(true, "9876543210", 4)) },
-    { ty: sc("bytea"), v: byteaValue(new Uint8Array([0, 1, 2, 255, 254])) },
+    { ty: sc("varbytes"), v: byteaValue(new Uint8Array([0, 1, 2, 255, 254])) },
     // uuid is the preloaded host type (host-types.md §2.2): its column type and value forms.
-    { ty: scalarColType("uuid"), v: uuidHostValue(new Uint8Array(16).fill(7)) },
+    { ty: hostColType(UUID_HOST), v: uuidHostValue(new Uint8Array(16).fill(7)) },
     { ty: sc("timestamp"), v: timestampValue(1700000000000000n) },
     { ty: sc("timestamptz"), v: timestamptzValue(-42n) },
     { ty: sc("date"), v: dateValue(-19000n) },

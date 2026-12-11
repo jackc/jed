@@ -6,9 +6,13 @@
 // registered host function. Lookups happen when a statement is resolved, never per value. Mirrors
 // impl/go/cast_registry.go.
 
-import type { CastContext, HostCastEntry, HostSig } from "./host_type.ts";
+import {
+  builtinSigNamed,
+  type CastContext,
+  type HostCastEntry,
+  type HostSig,
+} from "./host_type.ts";
 import { CAST_ROWS } from "./operators.ts";
-import { ALL_SCALAR_TYPES } from "./types.ts";
 
 // CastEntry is one entry of the cast registry: the context it applies in and, for a registered cast,
 // the host cast (null for a preloaded entry, whose function is jed's intrinsic for the pair).
@@ -50,13 +54,16 @@ function preloadedCasts(): ReadonlyMap<string, CastEntry> {
 }
 
 function buildPreloadedCasts(): Map<string, CastEntry> {
-  const known = new Set<string>(ALL_SCALAR_TYPES);
   const m = new Map<string, CastEntry>();
   for (const row of CAST_ROWS) {
-    if (!known.has(row.from) || !known.has(row.to)) {
+    // A built-in type name: a scalar member's, or a scalarless built-in's entry (uuid, bytea:
+    // builtin-registration.md §3.6 item 5).
+    const from = builtinSigNamed(row.from);
+    const to = builtinSigNamed(row.to);
+    if (from === undefined || to === undefined) {
       throw new Error(`casts.toml names an unknown type: ${row.from} -> ${row.to}`);
     }
-    m.set(`${row.from}\0${row.to}`, { context: row.context, host: null });
+    m.set(castKeyOf(from, to), { context: row.context, host: null });
   }
   return m;
 }

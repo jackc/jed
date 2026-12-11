@@ -432,7 +432,7 @@ pub(crate) fn key_body_len(ct: &ColType, collated: bool, body: &[u8], m: u8) -> 
         // A host value keys as the built-in value of its class (host-types.md §8): a constant key
         // width unframed, a varbytes body as a bytea.
         ColType::Host(e) => match e.layout.key_width() {
-            0 => KeySlot::for_scalar(ScalarType::Bytea, false)?
+            0 => KeySlot::for_scalar(ScalarType::CarrierVarbytes, false)?
                 .kind
                 .body_len(body, m),
             w => KeySlotKind::Fixed(w).body_len(body, m),
@@ -6131,7 +6131,15 @@ pub(crate) fn is_gist_scalar_type(ty: &Type) -> bool {
 /// one is `0A000` ("not supported yet"), not `42704` (it is on the roadmap, like each GIN element
 /// type before it).
 pub(crate) fn is_gist_deferred_scalar_type(ty: &Type) -> bool {
-    matches!(ty.builtin_scalar(), Some(s) if s.has_equality()
+    let s = match ty {
+        // A preloaded type with no scalar member (bytea) answers as the built-in type it was
+        // (layout-classes.md §13.7), by its class's carrier (builtin-registration.md §3.6 item 5).
+        Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.scalarless_builtin()) => {
+            Some(h.layout.carrier())
+        }
+        _ => ty.builtin_scalar(),
+    };
+    matches!(s, Some(s) if s.has_equality()
         && (s.is_class(LayoutClass::Varbytes) || s.is_class(LayoutClass::Decimal)))
 }
 
@@ -6511,7 +6519,7 @@ pub(crate) fn encode_key_value(
             (ScalarType::Int16 | ScalarType::Int32 | ScalarType::Int64, Some(n), _) => {
                 encode_int(ty, n)
             }
-            (ScalarType::Uuid, _, Some(b)) => b.to_vec(),
+            (ScalarType::CarrierBytes, _, Some(b)) => b.to_vec(),
             _ => h.key()?,
         },
         Value::Decimal(d) => d.encode_key(),
@@ -6611,7 +6619,7 @@ pub(crate) fn encode_typed_key(
             // A host value keys by the class of the use it keys into (layout-classes.md §13.7 7i).
             Type::Host(h) => match value {
                 Value::Host(hv) => hv.key_in(&h.layout),
-                _ => encode_key_value(ScalarType::Bytea, value, coll),
+                _ => encode_key_value(ScalarType::CarrierVarbytes, value, coll),
             },
             _ => Err(key_kind_mismatch()),
         },
@@ -6657,7 +6665,7 @@ pub(crate) fn encode_key_ct(
         (ColType::Enum(_), Value::Enum(e)) => Ok(encode_enum_key(e)),
         // A host value keys by the class of the use it keys into (layout-classes.md §13.7 7i).
         (ColType::Host(u), Value::Host(h)) => h.key_in(&u.layout),
-        (ColType::Host(_), _) => encode_key_value(ScalarType::Bytea, value, coll),
+        (ColType::Host(_), _) => encode_key_value(ScalarType::CarrierVarbytes, value, coll),
         (ColType::Scalar(_) | ColType::FixedDecimal { .. }, _) => {
             encode_key_value(ct.scalar(), value, coll)
         }
@@ -6748,7 +6756,7 @@ fn encode_host_array_key(
 ) -> Result<Vec<u8>> {
     encode_array_key_by(a, |v| match v {
         Value::Host(h) => h.key_in(layout),
-        v => encode_key_value(ScalarType::Bytea, v, coll),
+        v => encode_key_value(ScalarType::CarrierVarbytes, v, coll),
     })
 }
 
@@ -7316,6 +7324,7 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
                 typmod: None,
                 varchar_len: None,
                 temporal: None,
+                to_entry: ea,
                 ..
             },
             Cast {
@@ -7324,9 +7333,14 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
                 typmod: None,
                 varchar_len: None,
                 temporal: None,
+                to_entry: eb,
                 ..
             },
-        ) => ta == tb && rexpr_eq_shifted(ia, ib, offset),
+        ) => {
+            ta == tb
+                && ea.as_ref().map(|e| &e.name) == eb.as_ref().map(|e| &e.name)
+                && rexpr_eq_shifted(ia, ib, offset)
+        }
         (Neg { operand: x, .. }, Neg { operand: y, .. }) => rexpr_eq_shifted(x, y, offset),
         (Not(x, _), Not(y, _)) => rexpr_eq_shifted(x, y, offset),
         // A comparison (`status = 'active'`, `amt > 0`) is the canonical partial-index predicate
@@ -9339,6 +9353,13 @@ mod key_slot_ordered_vector_tests {
                 KeySlot::asc(KeySlotKind::Collated)
             } else if name.contains("range") || name.contains("[]") || name.contains('(') {
                 continue; // a container group: its slot is not skippable by KeySlot (§5.1)
+            } else if let Some(e) = crate::host_type::scalarless_builtin_named(name) {
+                // A built-in with no scalar member (builtin-registration.md §3.6 item 5): its
+                // class's key slot, through the class carrier.
+                match e.layout.bytes_width() {
+                    Some(w) => KeySlot::asc(KeySlotKind::Fixed(w)),
+                    None => KeySlot::for_scalar(e.layout.carrier(), false).unwrap(),
+                }
             } else {
                 KeySlot::for_scalar(ScalarType::from_name(name).unwrap(), false).unwrap()
             };

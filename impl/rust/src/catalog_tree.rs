@@ -37,7 +37,9 @@ pub(crate) const CAT_STORE_KEY: &str = "\0catalog";
 /// The catalog tree's leaf shape: one `bytea` value column and no key facts, so never `fixed_key`.
 pub(crate) fn cat_shape() -> &'static Arc<LeafShape> {
     static SHAPE: std::sync::LazyLock<Arc<LeafShape>> = std::sync::LazyLock::new(|| {
-        Arc::new(LeafShape::plain(vec![ColType::Scalar(ScalarType::Bytea)]))
+        Arc::new(LeafShape::plain(vec![ColType::Scalar(
+            ScalarType::CarrierVarbytes,
+        )]))
     });
     &SHAPE
 }

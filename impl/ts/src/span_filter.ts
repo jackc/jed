@@ -30,7 +30,7 @@ import { encodeValue, fixedValueWidth, resolveUnfetchedSelfSteps } from "./forma
 import { colAt, colAtNow, type PNode, type Span, storedIndex, storedLeaf } from "./pmap.ts";
 import type { Row } from "./storage.ts";
 import { classBodyWidth, classInteger, isClass, usesClassEquality } from "./layout.ts";
-import { inRange, isBytea, isInteger, isText } from "./types.ts";
+import { inRange, isVarbytesCarrier, isInteger, isText } from "./types.ts";
 import { isByteaValue } from "./host_type.ts";
 import { isTrue, nullValue, type Value } from "./value.ts";
 import { Decimal, safeDigitCount } from "./decimal.ts";
@@ -710,7 +710,7 @@ function compileSpanAtom(
       // §13.7 7i items 3, 4): a class rule may make the two differ, and then there is no atom.
       const hostVarbytes =
         t.host !== undefined &&
-        t.scalar === "bytea" &&
+        t.scalar === "varbytes" &&
         t.host.cls === "varbytes" &&
         !t.host.customKey;
       if (!bytesEq && !hostVarbytes) return null;
@@ -789,7 +789,7 @@ function compileSpanAtom(
         }
         let fits: boolean;
         if (isText(es) && v.kind === "text") fits = UTF8.encode(v.text).length <= 0xffff;
-        else if (isBytea(es) && isByteaValue(v)) fits = v.body.length <= 0xffff;
+        else if (isVarbytesCarrier(es) && isByteaValue(v)) fits = v.body.length <= 0xffff;
         else if (isInteger(es) && v.kind === "int") fits = inRange(es, v.int);
         // A temporal element of the column's own type: every value of it has a body.
         else if (!isInteger(es) && t.elem.host === undefined && v.kind === es) fits = true;

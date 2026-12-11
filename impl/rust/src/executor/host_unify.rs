@@ -81,7 +81,7 @@ pub(crate) fn sig_category(registry: &ExtensionRegistry, t: &SigType) -> (u8, bo
         SigType::Scalar(s) => scalar_category(*s),
         SigType::Host(h) => registry
             .hosts
-            .host_type(&h.name)
+            .sig_host(h)
             .map_or((b'U', false), |e| (e.category, e.preferred)),
     }
 }
@@ -741,7 +741,7 @@ pub(crate) fn host_slot_cast<'r>(
         if c.context != CastContext::Implicit
             || c.source != src
             || c.target.is_host()
-            || !family_matches(slot, &resolved_type_of(c.target.scalar()))
+            || !family_matches(slot, &builtin_sig_resolved(&c.target))
         {
             continue;
         }

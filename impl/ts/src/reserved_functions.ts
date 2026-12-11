@@ -16,6 +16,7 @@ import {
   coerceCompatibleArg,
   elemScalarHint,
   familyMatches,
+  familyParamScalar,
   familyParamType,
   materializeLiterals,
   matchPoly,
@@ -645,8 +646,21 @@ export function settleReservedCall(
       continue;
     }
     const fam = slotFamilyName(e, i);
-    const st = fam === null ? null : familyParamType(fam);
-    if (st === null) continue;
+    if (fam === null) continue;
+    const st = familyParamScalar(fam);
+    if (st === null) {
+      // A family bound to a built-in type with no scalar member (uuid, bytea): the argument adopts
+      // the entry, as an unknown argument adopts a host type (builtin-registration.md §3.6 item 5).
+      const ft = familyParamType(fam);
+      if (ft === null) continue;
+      const r =
+        literal || args[i]!.kind === "param"
+          ? adoptContainerParam(scope, args[i]!, ft, params)
+          : null;
+      if (r !== null) rargs[i] = r.node;
+      tys[i] = r?.type ?? ft;
+      continue;
+    }
     if (literal || args[i]!.kind === "param") {
       const r = resolve(scope, args[i]!, st, ag, params);
       rargs[i] = r.node;
@@ -678,8 +692,10 @@ export function settleReservedCall(
     rt = rule.fixed.ctype;
     result = null;
   } else {
-    result = reservedResult(e, tys);
-    rt = resolvedTypeOf(result);
+    rt = reservedResult(e, tys);
+    // A scalarless built-in result (uuid, bytea: builtin-registration.md §3.6 item 5) has no scalar:
+    // the node's type is its entry, rt.
+    result = resolvedToScalar(rt);
   }
   let kargs = rargs;
   let ktys: readonly ResolvedType[] = tys;
@@ -704,20 +720,21 @@ export function settleReservedCall(
 }
 
 // reservedResult is the result type reserved function e decides over argument types tys: its fixed
-// type, or its rule's (promoted, same_as_input) over the arguments.
-export function reservedResult(e: HostFuncEntry, tys: readonly ResolvedType[]): ScalarType {
+// type (a scalar member's, or a scalarless built-in's entry), or its rule's (promoted,
+// same_as_input) over the arguments.
+export function reservedResult(e: HostFuncEntry, tys: readonly ResolvedType[]): ResolvedType {
   const rule = e.rule;
-  if (rule === null) return e.result as ScalarType;
+  if (rule === null) return sigResolved(e.result!);
   switch (rule.kind) {
     case "promoted":
       for (let i = 0; i < e.slots!.length; i++) {
-        if (e.slots![i]!.kind === "family") return resolvedToScalar(tys[i]!)!;
+        if (e.slots![i]!.kind === "family") return resolvedTypeOf(resolvedToScalar(tys[i]!)!);
       }
       break;
     case "sameAs":
-      return resolvedToScalar(tys[rule.arg]!)!;
+      return resolvedTypeOf(resolvedToScalar(tys[rule.arg]!)!);
     case "fixed":
-      return rule.fixed.sig as ScalarType;
+      return sigResolved(rule.fixed.sig!);
   }
-  return e.result as ScalarType;
+  return sigResolved(e.result!);
 }

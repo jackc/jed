@@ -1180,7 +1180,7 @@ pub(crate) fn match_host_literal<'r>(
             if literals[i] {
                 // A literal is read by a host type's input, or a scalar family's.
                 slot.is_host()
-                    || arg_family(&resolved_type_of(slot.scalar())).is_some_and(literal_adapts)
+                    || arg_family(&builtin_sig_resolved(slot)).is_some_and(literal_adapts)
             } else if unknown[i] || is_exact(i, slot) {
                 true
             } else {
@@ -1374,7 +1374,7 @@ pub(crate) fn family_category(fam: &str) -> (u8, bool) {
     if fam.starts_with("any") {
         return (b'P', false);
     }
-    family_param_type(fam).map_or((b'U', false), scalar_category)
+    family_param_type(fam).map_or((b'U', false), |t| type_category(&t))
 }
 
 /// Whether `e` is a bare integer or decimal constant argument.
@@ -3595,7 +3595,7 @@ fn render_explain_json_sql(
     path: &RExpr,
     passing: &[RExpr],
     passing_names: &[String],
-    returning: ScalarType,
+    returning: &Type,
     decimal: Option<&DecimalTypmod>,
     wrapper: JsonWrapper,
     on_empty: JsonOnBehavior,
@@ -3639,13 +3639,13 @@ fn render_explain_json_sql(
     out
 }
 
-fn explain_json_returning(returning: ScalarType, decimal: Option<&DecimalTypmod>) -> String {
-    if returning == ScalarType::Decimal
+fn explain_json_returning(returning: &Type, decimal: Option<&DecimalTypmod>) -> String {
+    if returning.is_decimal()
         && let Some(decimal) = decimal
     {
         return format!("decimal({},{})", decimal.precision, decimal.scale);
     }
-    returning.canonical_name().to_string()
+    returning.canonical_name()
 }
 
 fn explain_json_wrapper(wrapper: JsonWrapper) -> &'static str {
@@ -3782,12 +3782,18 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
                 .collect::<String>();
             format!("{}{suffix}", render_rexpr(base))
         }
-        RExpr::Cast { inner, target, .. } => {
-            format!(
-                "cast({} as {})",
-                render_rexpr(inner),
-                target.canonical_name()
-            )
+        RExpr::Cast {
+            inner,
+            target,
+            to_entry,
+            ..
+        } => {
+            // A cast into a preloaded type with no scalar member (uuid ⇄ bytea) names its entry.
+            let name = match to_entry {
+                Some(h) => h.name.as_str(),
+                None => target.canonical_name(),
+            };
+            format!("cast({} as {name})", render_rexpr(inner))
         }
         RExpr::ArrayCast { inner, .. } => format!("array_cast({})", render_rexpr(inner)),
         // A conversion inside the comparison, shown as its operand.
@@ -3893,7 +3899,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             path,
             passing,
             passing_names,
-            *returning,
+            returning,
             decimal.as_ref(),
             *wrapper,
             *on_empty,
@@ -5449,12 +5455,9 @@ pub(crate) fn resolved_type_of(ty: ScalarType) -> ResolvedType {
         ResolvedType::Bool
     } else if ty.is_decimal() {
         ResolvedType::Decimal
-    } else if ty.is_bytea() {
-        // The scalar the bytea family names is the preloaded bytea type (layout-classes.md §13.7).
-        ResolvedType::bytea()
-    } else if ty == ScalarType::Uuid {
-        // The scalar the uuid family names is the preloaded uuid type (host-types.md §2.2).
-        ResolvedType::uuid()
+    } else if matches!(ty, ScalarType::CarrierBytes | ScalarType::CarrierVarbytes) {
+        // A class carrier names no type (builtin-registration.md §3.6 item 5).
+        unreachable!("a class carrier has no resolved type")
     } else if ty.is_timestamp() {
         ResolvedType::Timestamp
     } else if ty.is_timestamptz() {
@@ -6021,6 +6024,65 @@ fn resolve_first_node(
     }
 }
 
+/// Resolve `e` with type `t` as its context (resolve's hint): a type with a scalar member gives it as
+/// the hint; a type with none — a scalarless built-in (`uuid`, `bytea`: builtin-registration.md §3.6
+/// item 5) or a host type — is adopted by a bare string literal or `$N` (`adopt_unknown_to`), as a
+/// host type's sibling is, and anything else resolves with no hint.
+pub(crate) fn resolve_under(
+    scope: &Scope,
+    e: &Expr,
+    t: &ResolvedType,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    if let Some(st) = super::host_signature::scalar_of_resolved(t) {
+        return resolve(scope, e, Some(st), agg, params);
+    }
+    match adopt_under(scope, e, t, agg, params)? {
+        Some(r) => Ok(r),
+        None => resolve(scope, e, None, agg, params),
+    }
+}
+
+/// [`resolve_under`] given `e`'s [`resolve_first`] result, as [`re_resolve`]: a type with a scalar
+/// member is `re_resolve`'s hint; for a type with none only a bare string literal or `$N` is resolved
+/// again, adopting the type, and anything else keeps its first resolution.
+pub(crate) fn re_resolve_under(
+    scope: &Scope,
+    e: &Expr,
+    t: &ResolvedType,
+    first: FirstPass,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    if let Some(st) = super::host_signature::scalar_of_resolved(t) {
+        return re_resolve(scope, e, Some(st), first, agg, params);
+    }
+    match adopt_under(scope, e, t, agg, params)? {
+        Some(r) => Ok(r),
+        None => Ok(first.into_pair()),
+    }
+}
+
+/// A bare string literal or `$N` adopting type `t` (`adopt_unknown_to`); `None` for any other
+/// expression.
+fn adopt_under(
+    scope: &Scope,
+    e: &Expr,
+    t: &ResolvedType,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Option<(RExpr, ResolvedType)>> {
+    let literal = matches!(e, Expr::Literal(Literal::Text(_), _));
+    if !literal && !matches!(e, Expr::Param(..)) {
+        return Ok(None);
+    }
+    let mut r = RExpr::ConstNull;
+    let rt = super::host_signature::adopt_unknown_to(scope, e, literal, t, &mut r, agg, params)
+        .map_err(|err| locate_node_error(err, e))?;
+    Ok(Some((r, rt)))
+}
+
 /// Resolve `e` under the hint `ctx`, as `resolve(scope, e, ctx, …)`, given its [`resolve_first`]
 /// result. Only the literals and parameters the hint reaches are resolved again; every other
 /// subexpression keeps its first resolution, so each is resolved once however deeply two-pass
@@ -6252,11 +6314,11 @@ fn resolve_array_cast_target(
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
     let (elem_col, elem_rt, elem_ty): (ColType, ResolvedType, Type) =
-        match ScalarType::from_name(base) {
-            Some(s) => (
-                ColType::of_scalar(s),
-                resolved_type_of(s),
-                Type::of_scalar(s),
+        match Type::builtin_named(base) {
+            Some(t) => (
+                scope.catalog.read_snap().resolve_col_type(&t),
+                resolved_type_of_col(&t, scope.catalog),
+                t,
             ),
             None => match scope.catalog.read_snap().user_type(base) {
                 Some(cty) => {
@@ -6392,10 +6454,19 @@ fn resolve_array_cast_target(
             // §13.9): a preloaded one casts each element by the scalar element
             // cast (the pairs scalar_pair_castable admits), a registered one by
             // its function.
-            let entry = match (resolved_to_scalar(src_elem), &elem_col) {
-                (Some(src_s), ColType::Scalar(tgt_s)) => host_registry(scope)
+            // A bytea element has no scalar member (builtin-registration.md §3.6 item 5): its
+            // signature is its entry's, and of the scalar element casts it takes those every type
+            // takes, to text and bpchar.
+            let src_scalar = resolved_to_scalar(src_elem);
+            let src_sig = match src_scalar {
+                Some(s) => Some(SigType::Scalar(s)),
+                None if src_elem.is_bytea() => sig_of_resolved(src_elem),
+                None => None,
+            };
+            let entry = match (&src_sig, &elem_col) {
+                (Some(src), ColType::Scalar(tgt_s)) => host_registry(scope)
                     .hosts
-                    .lookup_cast(&SigType::Scalar(src_s), &SigType::Scalar(*tgt_s)),
+                    .lookup_cast(src, &SigType::Scalar(*tgt_s)),
                 _ => None,
             };
             if let Some(e) = entry
@@ -6415,12 +6486,15 @@ fn resolve_array_cast_target(
                     result_rt,
                 ));
             }
-            match (resolved_to_scalar(src_elem), &elem_col) {
-                (Some(src_s), ColType::Scalar(tgt_s))
-                    if entry.is_some() && scalar_pair_castable(src_s, *tgt_s) =>
+            match (&src_sig, &elem_col) {
+                (Some(_), ColType::Scalar(tgt_s))
+                    if entry.is_some()
+                        && (tgt_s.is_text_like()
+                            || src_scalar.is_some_and(|s| scalar_pair_castable(s, *tgt_s))) =>
                 {
                     // timestamptz elements render in the session zone (STABLE).
-                    params.nonimmutable |= src_s.is_timestamptz() && tgt_s.is_text();
+                    params.nonimmutable |=
+                        src_scalar.is_some_and(|s| s.is_timestamptz()) && tgt_s.is_text();
                     Ok((
                         RExpr::ArrayCast {
                             inner: Box::new(rinner),
@@ -7254,21 +7328,10 @@ fn resolve_node(
             Ok((RExpr::ConstInt(*n), ResolvedType::Int(ty)))
         }),
         Expr::Literal(Literal::Text(s), _) => outline(|| {
-            // A string literal is text by default (collation `C`). It adapts to a BYTEA context
-            // (decode the hex or escape input, 22P02), a UUID context (PG-flexible uuid input,
-            // 22P02 — types.md §6/§13/§14), or a TIMESTAMP/TIMESTAMPTZ context (parse the datetime,
+            // A string literal is text by default (collation `C`). It adapts to a TIMESTAMP/
+            // TIMESTAMPTZ context (parse the datetime,
             // 22007/22008 — spec/design/timestamp.md). Any other context keeps it text.
             match ctx {
-                // A preloaded type's context (the bytea and uuid families): its input (host-types.md
-                // §2.2) — byteain's hex or escape form, uuid_in's PG-flexible form.
-                Some(ScalarType::Bytea) => Ok((
-                    RExpr::ConstHost(Value::Bytea(crate::host_type::byteain(s)?)),
-                    ResolvedType::bytea(),
-                )),
-                Some(ScalarType::Uuid) => Ok((
-                    RExpr::ConstHost(Value::Uuid(crate::host_type::uuid_in(s)?)),
-                    ResolvedType::uuid(),
-                )),
                 Some(t) if t.is_timestamp() => Ok((
                     RExpr::ConstTimestamp(parse_timestamp(s)?),
                     ResolvedType::Timestamp,
@@ -7700,6 +7763,7 @@ fn resolve_node(
                             trap: TrapClass::May,
                             temporal: Some(t),
                             kreg: None,
+                            to_entry: None,
                         },
                         None => node,
                     };
@@ -7813,6 +7877,7 @@ fn resolve_node(
                                     trap: TrapClass::May,
                                     temporal: None,
                                     kreg: None,
+                                    to_entry: None,
                                 },
                                 to_rt,
                             )),
@@ -7858,58 +7923,6 @@ fn resolve_node(
                     // (spec/types/casts.toml, types.md §9). It needs the inner type to decide (only an i32
                     // / NULL / bool source is castable), so it is handled AFTER the inner is resolved, below
                     // — not guarded here.
-                    // A bytea TARGET: runtime text → bytea decodes the per-row string with the literal's own
-                    // bytea input (types.md §5/§13 — immutable, like PG's byteain), and the uuid cast slice
-                    // admits uuid → bytea (the 16 raw bytes — a jed cast PG lacks; casts.toml, types.md §14).
-                    // A string LITERAL was coerced above; a NULL adapts; a bytea operand is the identity. Any
-                    // other source is a forbidden pair (42804).
-                    if target.is_bytea() {
-                        if matches!(inner.as_ref(), Expr::Param(_, _)) {
-                            let (rinner, _) =
-                                resolve(scope, inner, Some(ScalarType::Bytea), agg, params)?;
-                            return Ok((rinner, ResolvedType::bytea()));
-                        }
-                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                        return match ity {
-                            ResolvedType::Null => Ok((rinner, ResolvedType::bytea())),
-                            ResolvedType::Host(ref h) if h.is_bytea() => {
-                                Ok((rinner, ResolvedType::bytea()))
-                            }
-                            ResolvedType::Text | ResolvedType::Bpchar => Ok((
-                                RExpr::Cast {
-                                    inner: Box::new(rinner),
-                                    target,
-                                    typmod: None,
-                                    varchar_len: None,
-                                    trap: TrapClass::May,
-                                    temporal: None,
-                                    kreg: None,
-                                },
-                                ResolvedType::bytea(),
-                            )),
-                            // uuid → bytea is jed's intrinsic cast bound to the preloaded type
-                            // (host-types.md §2.2).
-                            ResolvedType::Host(ref h) if h.is_uuid() => Ok((
-                                RExpr::Cast {
-                                    inner: Box::new(rinner),
-                                    target,
-                                    typmod: None,
-                                    varchar_len: None,
-                                    trap: TrapClass::May,
-                                    temporal: None,
-                                    kreg: None,
-                                },
-                                ResolvedType::bytea(),
-                            )),
-                            ResolvedType::Enum(_) => {
-                                Err(enum_cast_error(&ity, target.canonical_name()))
-                            }
-                            _ => Err(type_error(format!(
-                                "cannot cast {} to bytea",
-                                ity.type_name()
-                            ))),
-                        };
-                    }
                     // A jsonpath TARGET (casts.toml, jsonpath.md §1): a runtime text expression compiles per
                     // row through the literal's own parser (42601 malformed; `jsonpath_compile` charged per
                     // byte, §7) and yields the canonical path text, as PostgreSQL's jsonpath_in. A string
@@ -7936,6 +7949,7 @@ fn resolve_node(
                                     trap: TrapClass::May,
                                     temporal: None,
                                     kreg: None,
+                                    to_entry: None,
                                 },
                                 ResolvedType::JsonPath,
                             )),
@@ -8025,6 +8039,7 @@ fn resolve_node(
                                         trap: TrapClass::May,
                                         temporal: tm.temporal,
                                         kreg: None,
+                                        to_entry: None,
                                     },
                                     ResolvedType::Interval,
                                 ))
@@ -8083,6 +8098,7 @@ fn resolve_node(
                                     varchar_len: None,
                                     temporal: None,
                                     kreg: None,
+                                    to_entry: None,
                                 },
                                 ResolvedType::Bool,
                             )),
@@ -8106,6 +8122,7 @@ fn resolve_node(
                                     varchar_len: None,
                                     temporal: None,
                                     kreg: None,
+                                    to_entry: None,
                                 },
                                 ResolvedType::Int(ScalarType::Int32),
                             ));
@@ -8230,6 +8247,7 @@ fn resolve_node(
                             varchar_len: None,
                             temporal: None,
                             kreg: None,
+                            to_entry: None,
                         },
                         result_ty,
                     ))
@@ -9537,7 +9555,7 @@ fn function_result_collatable(tier: &ReservedTier, name: &str) -> bool {
 /// Whether a cast target names a domain or an array of one (spec/design/domain.md §4).
 fn is_domain_cast_target(scope: &Scope, type_name: &str) -> bool {
     let base = type_name.strip_suffix("[]").unwrap_or(type_name);
-    ScalarType::from_name(base).is_none() && scope.catalog.read_snap().domain(base).is_some()
+    Type::builtin_named(base).is_none() && scope.catalog.read_snap().domain(base).is_some()
 }
 
 /// A cast to a domain (spec/design/domain.md §4): the cast to its erased base, wrapped in the
@@ -9594,7 +9612,7 @@ fn composite_cast_domain_plan(
         Some(b) => (b, true),
         None => (type_name, false),
     };
-    if ScalarType::from_name(base).is_some() || scope.catalog.composite_type(base).is_none() {
+    if Type::builtin_named(base).is_some() || scope.catalog.composite_type(base).is_none() {
         return Ok(None);
     }
     let ty = Type::Composite(crate::types::CompositeRef {
@@ -9848,6 +9866,7 @@ pub(crate) fn cast_to_text(
         trap,
         temporal: None,
         kreg: None,
+        to_entry: None,
     };
     match ity {
         // A NULL adapts (NULL → NULL, no truncation needed).
@@ -9952,6 +9971,7 @@ pub(crate) fn cast_to_bpchar(
         trap: cast_trap_class(from, ScalarType::Bpchar, None),
         temporal: None,
         kreg: None,
+        to_entry: None,
     };
     match ity {
         ResolvedType::Null => Ok(rinner),

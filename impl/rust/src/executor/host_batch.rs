@@ -531,9 +531,10 @@ impl<'r> HostValueRun<'r> {
     #[inline(never)]
     fn call_engine_kernel(&self, v: Value) -> Result<Value> {
         let hf = self.registry.function(self.id);
-        let host_result = match &hf.result {
-            crate::host_type::SigType::Host(_) => self.registry.sig_entry(&hf.result),
-            crate::host_type::SigType::Scalar(_) => None,
+        let host_result = if hf.result.is_host() {
+            self.registry.sig_entry(&hf.result)
+        } else {
+            None
         };
         let mut scratch = self.exec.session.scratch_meter();
         crate::executor::engine_kernel_values(

@@ -27,6 +27,8 @@
 //! is registered into every builder, so building an environment does not grow with the catalog. It
 //! is immutable once built.
 
+use crate::executor::{builtin_sig_resolved, kernel_type_named};
+use crate::host_type::SigType;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -35,7 +37,7 @@ use crate::executor::{
     AggregateKernel, FuncKind, KernelArgSlot, ResolvedType, ResolverHook, RowKernel, WindowKernel,
     family_matches, is_array_slot, is_element_slot, is_ordered_set_aggregate_name,
     is_range_ctor_name, kernel_binder, polymorphic_slot_kind, register_resolver_hooks,
-    resolved_type_of, window_kernel_plan,
+    window_kernel_plan,
 };
 use crate::extension::{ExtensionRegistry, HostFunction};
 use crate::host_aggregate::HostAggregate;
@@ -44,7 +46,6 @@ use crate::kernels_gen::{
     RESERVED_SET_FUNCTION_ROWS,
 };
 use crate::operators::{AggregateDesc, OperatorDesc, SetReturningDesc, WindowDesc};
-use crate::types::ScalarType;
 
 /// The reserved component's registrations in registration (catalog) order and the indexes
 /// resolution reads them through. A registration is held by reference to the generated static rows.
@@ -273,20 +274,16 @@ impl ReservedTier {
                         }
                         continue;
                     }
-                    let types: Box<[ScalarType]> = b
+                    let types: Box<[SigType]> = b
                         .types
                         .iter()
-                        .map(|t| {
-                            ScalarType::from_name(t).unwrap_or_else(|| {
-                                panic!("BUG: kernels.toml {} names unknown type {t}", k.name)
-                            })
-                        })
+                        .map(|t| kernel_type_named(k.name, t))
                         .collect();
                     let admits = o
                         .arg_families
                         .iter()
                         .zip(types.iter())
-                        .all(|(f, st)| family_matches(f, &resolved_type_of(*st)));
+                        .all(|(f, st)| family_matches(f, &builtin_sig_resolved(st)));
                     // A row narrowed to exact argument types (catalog.toml arg_types) runs at those
                     // alone.
                     if admits && (o.arg_types.is_empty() || o.arg_types == b.types) {
@@ -314,13 +311,10 @@ impl ReservedTier {
         let plan = window_kernel_plan(k.name)
             .unwrap_or_else(|| panic!("BUG: window kernel {} has no window plan", k.name));
         let result = if k.result.polymorphic.is_empty() {
-            let st = ScalarType::from_name(k.result.builtins[0]).unwrap_or_else(|| {
-                panic!(
-                    "BUG: window kernel {} returns unknown type {}",
-                    k.name, k.result.builtins[0]
-                )
-            });
-            Some(resolved_type_of(st))
+            Some(builtin_sig_resolved(&kernel_type_named(
+                k.name,
+                k.result.builtins[0],
+            )))
         } else {
             None
         };
@@ -359,14 +353,13 @@ impl ReservedTier {
     /// by the kernel's slots at the call.
     fn attach_aggregate_kernel(&mut self, k: &'static EngineKernelRow) {
         let whole = AggregateKernel::new(k);
-        let kernel =
-            |types: Option<Box<[ScalarType]>>, slots: Box<[KernelArgSlot]>| AggregateKernel {
-                kernel: k,
-                types,
-                plan: whole.plan,
-                result: whole.result.clone(),
-                slots,
-            };
+        let kernel = |types: Option<Box<[SigType]>>, slots: Box<[KernelArgSlot]>| AggregateKernel {
+            kernel: k,
+            types,
+            plan: whole.plan,
+            result: whole.result.clone(),
+            slots,
+        };
         for b in k.builtin {
             if !b.families && b.types.is_empty() {
                 // A hand-resolved aggregate's kernel ({ name } alone): matched by its slots at the
@@ -383,14 +376,10 @@ impl ReservedTier {
                 }
                 continue;
             }
-            let types: Option<Box<[ScalarType]>> = (!b.families).then(|| {
+            let types: Option<Box<[SigType]>> = (!b.families).then(|| {
                 b.types
                     .iter()
-                    .map(|t| {
-                        ScalarType::from_name(t).unwrap_or_else(|| {
-                            panic!("BUG: kernels.toml {} names unknown type {t}", k.name)
-                        })
-                    })
+                    .map(|t| kernel_type_named(k.name, t))
                     .collect()
             });
             for (i, a) in self.aggregates.iter().enumerate() {
@@ -399,7 +388,9 @@ impl ReservedTier {
                 }
                 let attach = match &types {
                     None => a.arg_families == b.types,
-                    Some(types) => family_matches(a.arg_families[0], &resolved_type_of(types[0])),
+                    Some(types) => {
+                        family_matches(a.arg_families[0], &builtin_sig_resolved(&types[0]))
+                    }
                 };
                 if attach {
                     self.aggregate_kernels[i].push(kernel(types.clone(), Box::new([])));
@@ -430,7 +421,13 @@ impl ReservedTier {
             _ => None,
         };
         ks.iter()
-            .find(|k| st.is_some() && k.types.as_deref().map(|ts| ts[0]) == st)
+            .find(|k| {
+                st.is_some_and(|s| {
+                    k.types
+                        .as_deref()
+                        .is_some_and(|ts| ts[0] == SigType::Scalar(s))
+                })
+            })
             .unwrap_or_else(|| {
                 panic!(
                     "BUG: catalog aggregate {} has no kernel at {}",
@@ -1056,6 +1053,8 @@ pub(crate) fn builtin_tier() -> &'static ReservedTier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::resolved_type_of;
+    use crate::types::ScalarType;
 
     // Every catalog window row binds a kernel at each of its call forms (builtin-registration.md §7
     // step 6c item 1 (c)), which gives the plan the window stage runs and the result type.

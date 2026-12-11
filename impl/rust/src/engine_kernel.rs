@@ -129,8 +129,9 @@ pub(crate) fn admits(s: &SlotRow, t: &SigType) -> bool {
         return false;
     }
     match t {
-        SigType::Host(h) => s.classes.contains(&h.layout.class()),
-        SigType::Scalar(_) => {
+        // A scalarless built-in (uuid, bytea) is no host type: it is one of the built-in types.
+        SigType::Host(h) if t.is_host() => s.classes.contains(&h.layout.class()),
+        _ => {
             let name = t.canonical_name();
             s.builtins.contains(&name.as_str())
         }

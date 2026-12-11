@@ -235,8 +235,7 @@ impl ResolvedType {
 /// (22P02/22007/22008 on malformed input, before the source runs). PostgreSQL leaves such a literal `unknown` until it meets the target column
 /// (spec/design/grammar.md §24); a numeric or boolean target still rejects it (42804).
 pub(crate) fn string_literal_adapts_to(col_ty: ScalarType) -> bool {
-    col_ty.is_bytea()
-        || col_ty.is_timestamp()
+    col_ty.is_timestamp()
         || col_ty.is_timestamptz()
         || col_ty.is_interval()
         || col_ty.is_date()
@@ -1109,6 +1108,10 @@ pub(crate) enum RExpr {
         /// directly by the kernel, engine_kernel.rs): the node converts the source's lane value,
         /// range-checked at `target` (the result class's carrier) and bound to the declared result.
         kreg: Option<Box<KernelBinding>>,
+        /// A cast into a built-in type with no scalar member (`uuid` ⇄ `bytea`, jed's intrinsic casts
+        /// between the `bytes(n)` and `varbytes` classes: builtin-registration.md §3.6 item 5): the
+        /// target entry, `target` then its class's carrier. `None` for every other cast.
+        to_entry: Option<crate::host_type::HostEntry>,
     },
     /// A cast that *involves* an array type (spec/design/array.md §7) — the three follow-on array
     /// casts, none expressible by the scalar [`RExpr::Cast`] node (whose `target` is a `ScalarType`):
@@ -1295,9 +1298,10 @@ pub(crate) enum RExpr {
         /// resolve/eval frame carries (the depth budget, cost.md §7.1).
         passing: Box<[RExpr]>,
         passing_names: Box<[String]>,
-        /// The RETURNING scalar type (`Bool` for JSON_EXISTS; the JSON_VALUE scalar target;
-        /// `Jsonb`/`Json` for JSON_QUERY) — drives the result coercion.
-        returning: ScalarType,
+        /// The RETURNING type (`bool` for JSON_EXISTS; the JSON_VALUE scalar target, a built-in
+        /// with no scalar member such as `uuid` its entry; `jsonb`/`json` for JSON_QUERY) — drives
+        /// the result coercion. Boxed: see `passing`.
+        returning: Box<Type>,
         decimal: Option<DecimalTypmod>,
         wrapper: JsonWrapper,
         on_empty: JsonOnBehavior,

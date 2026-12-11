@@ -231,7 +231,7 @@ fn bare_string_literal_reads_as_host_slot_input() {
     // No overload takes 'x' as text, so the literal is unknown-typed and becomes bytea input.
     let host_len = HostFunction::new(
         "host_len",
-        vec![ScalarType::Bytea],
+        vec!["bytea"],
         ScalarType::Int64,
         Box::new(
             |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {

@@ -14,7 +14,6 @@ import {
   bpcharValue,
   boolNot,
   boolValue,
-  byteaValue,
   compositeValue,
   dateValue,
   timeValue,
@@ -39,7 +38,6 @@ import {
   canonicalName,
   inRange,
   isBool,
-  isBytea,
   isDate,
   isTime,
   isDecimal,
@@ -58,13 +56,7 @@ import { Decimal } from "./decimal.ts";
 import { float32FromText } from "./float_input.ts";
 import { decimalCmpWork, makeFloat, makeFloatCast } from "./eval.ts";
 import { parseFloatLiteral } from "./kernels.ts";
-import {
-  arraySubscriptErr,
-  buildNestedArray,
-  coerceStringLiteral,
-  coerceStringToRange,
-  decodeByteaLiteral,
-} from "./executor.ts";
+import { buildNestedArray, coerceStringLiteral, coerceStringToRange } from "./executor.ts";
 import {
   NEG_INFINITY,
   POS_INFINITY,
@@ -80,7 +72,7 @@ import { compile as compileJsonPath, render as renderJsonPath } from "./jsonpath
 import type { BinaryOp, InsertValue, Literal } from "./ast.ts";
 import { checkHostUse, type ColField, type ColType } from "./catalog.ts";
 import type { EnumType } from "./enum_type.ts";
-import { BYTEA_HOST, bindHost, type HostTypeEntry, parseHost } from "./host_type.ts";
+import { bindHost, type HostTypeEntry, parseHost } from "./host_type.ts";
 import { storeHostTypmod } from "./host_typmod.ts";
 import { rangeForElement } from "./range.ts";
 import type { Engine, EvalEnv, RExpr } from "./executor.ts";
@@ -167,10 +159,7 @@ export function storeValue(
       }
       // text → bpchar keeps the value; a char(n) column pads it (bpchar.md §3).
       if (isBpchar(colTy)) return bpcharValue(coerceBpcharStore(v.text, varcharLen, colName));
-      // A string literal adapts to a bytea column, decoding its hex or escape input
-      // (types.md §6/§13); malformed input traps 22P02.
-      if (isBytea(colTy)) return byteaValue(decodeByteaLiteral(v.text));
-      // ... or to a timestamp column (spec/design/timestamp.md); bad input traps 22007/22008. A
+      // A string literal adapts to a timestamp column (spec/design/timestamp.md); bad input traps 22007/22008. A
       // timestamp(p) column rounds it (§8).
       if (isTimestamp(colTy)) {
         return timestampValue(adjustTimestampTypmod(parseTimestamp(v.text), temporal));
@@ -257,8 +246,6 @@ export function storeValue(
         "cannot store an enum value in " + canonicalName(colTy) + " column " + colName,
       );
     case "host":
-      // A bytea value (the preloaded type) stores into its own family's carrier as is.
-      if (v.entry === BYTEA_HOST && isBytea(colTy)) return v;
       // A host value assigns only through a registered assignment cast, applied at resolve.
       throw typeError(
         "cannot store a " + v.type + " value in " + canonicalName(colTy) + " column " + colName,

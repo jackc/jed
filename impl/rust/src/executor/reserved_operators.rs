@@ -34,6 +34,11 @@ pub(crate) struct ReservedOperators {
     /// [`MEMO_BASE`] in the low 16 bits and the choice's coercion cost above them. Deterministic and
     /// never iterated: a cache of what the matcher answers.
     memo: Box<[AtomicU32]>,
+    /// The memo's operand-type dimension ([`memo_type`](Self::memo_type)).
+    memo_types: usize,
+    /// The built-in types with no scalar member (`uuid`, `bytea`: builtin-registration.md §3.6
+    /// item 5), each a memo operand type after the scalars and the unknown type.
+    scalarless: Vec<&'static str>,
 }
 
 /// What binding a reserved operator needs.
@@ -51,27 +56,8 @@ const MEMO_NONE: u32 = 1;
 const MEMO_AMBIGUOUS: u32 = 2;
 const MEMO_BASE: u32 = 3;
 
-/// The memo's operand-type dimension: every built-in scalar type, and the unknown type.
-const MEMO_TYPES: usize = ScalarType::all().len() + 1;
-
-/// The memo index of an operand type the matcher's outcome depends on by name alone: a built-in
-/// scalar type (a preloaded one included), or the unknown type; `None` for any other.
-fn memo_type(t: &ResolvedType) -> Option<usize> {
-    match sig_of_resolved(t) {
-        Some(SigType::Scalar(s)) => Some(s as usize),
-        Some(SigType::Host(h)) => {
-            let ResolvedType::Host(e) = t else {
-                return None;
-            };
-            if !e.preloaded() {
-                return None;
-            }
-            ScalarType::from_name(&h.name).map(|s| s as usize)
-        }
-        None if matches!(t, ResolvedType::Null) => Some(MEMO_TYPES - 1),
-        None => None,
-    }
-}
+/// The memo index of the unknown type: after every built-in scalar type.
+const MEMO_UNKNOWN: usize = ScalarType::all().len();
 
 /// The matcher's choice for a binary call: the reserved operator's id and the operand types it runs
 /// at — its operand types, a polymorphic operand's bound type.
@@ -151,7 +137,14 @@ impl ReservedOperators {
                 result,
             });
         }
-        let memo = (0..by_symbol.len() * MEMO_TYPES * MEMO_TYPES)
+        let scalarless: Vec<&'static str> = crate::host_type::builtin_types()
+            .iter()
+            .filter_map(|t| t.interned.as_ref())
+            .filter(|e| e.scalarless_builtin())
+            .map(|e| e.name.as_str())
+            .collect();
+        let memo_types = MEMO_UNKNOWN + 1 + scalarless.len();
+        let memo = (0..by_symbol.len() * memo_types * memo_types)
             .map(|_| AtomicU32::new(0))
             .collect();
         ReservedOperators {
@@ -159,6 +152,29 @@ impl ReservedOperators {
             info,
             by_symbol,
             memo,
+            memo_types,
+            scalarless,
+        }
+    }
+
+    /// The memo index of an operand type the matcher's outcome depends on by name alone: a
+    /// built-in scalar type (a preloaded one included), the unknown type, or a built-in type with
+    /// no scalar member; `None` for any other.
+    fn memo_type(&self, t: &ResolvedType) -> Option<usize> {
+        match t {
+            ResolvedType::Null => Some(MEMO_UNKNOWN),
+            ResolvedType::Host(e) if e.preloaded() => match e.family_scalar() {
+                Some(_) => ScalarType::from_name(&e.name).map(|s| s as usize),
+                None => self
+                    .scalarless
+                    .iter()
+                    .position(|n| *n == e.name)
+                    .map(|i| MEMO_UNKNOWN + 1 + i),
+            },
+            _ => match sig_of_resolved(t) {
+                Some(SigType::Scalar(s)) => Some(s as usize),
+                _ => None,
+            },
         }
     }
 
@@ -194,7 +210,7 @@ impl ReservedOperators {
             (None, Some(r)) => r.clone(),
             (None, None) => ch.at[0].clone(),
         };
-        let result = resolved_to_scalar(&ty);
+        let result = kernel_result_scalar(&ty);
         let node = match rr {
             Some(rr) => bind_binary_binder(info.bind, info.kernel, rl, rr, result, elem, None),
             None => bind_unary_binder(info.bind, info.kernel, rl, result, None),
@@ -205,8 +221,9 @@ impl ReservedOperators {
     /// The memo cell of `symbol`'s place `sym` over operand types `lt`, `rt`, when both are
     /// memoizable.
     fn memo_slot(&self, sym: usize, lt: &ResolvedType, rt: &ResolvedType) -> Option<&AtomicU32> {
-        let (a, b) = (memo_type(lt)?, memo_type(rt)?);
-        self.memo.get((sym * MEMO_TYPES + a) * MEMO_TYPES + b)
+        let (a, b) = (self.memo_type(lt)?, self.memo_type(rt)?);
+        self.memo
+            .get((sym * self.memo_types + a) * self.memo_types + b)
     }
 
     /// The operator matcher ([`ReservedTier::match_binary_operator`]), memoized per symbol and pair
@@ -309,18 +326,6 @@ impl ReservedOperators {
                 cost,
             }),
         }
-    }
-}
-
-/// A built-in type's signature type (a scalar, or a preloaded type) as a resolved type.
-fn builtin_sig_resolved(t: &SigType) -> ResolvedType {
-    match t {
-        SigType::Scalar(s) => resolved_type_of(*s),
-        SigType::Host(h) => ResolvedType::Host(
-            crate::host_type::preloaded_named(&h.name)
-                .expect("a reserved operator's type is built in")
-                .clone(),
-        ),
     }
 }
 
@@ -501,6 +506,10 @@ mod tests {
             .map(|&s| resolved_type_of(s))
             .collect();
         types.push(ResolvedType::Null);
+        for e in ["uuid", "bytea"] {
+            let e = crate::host_type::scalarless_builtin_named(e).expect("a scalarless built-in");
+            types.push(ResolvedType::Host(e.clone()));
+        }
         let key = |m: &OperatorMatch| match m {
             OperatorMatch::Matched(ch) => format!(
                 "{} {} {} {}",

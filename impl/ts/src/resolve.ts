@@ -142,11 +142,12 @@ import {
 import {
   BYTEA_HOST,
   BYTEA_RT,
+  type HostSig,
   type HostTypeEntry,
   parseHost,
+  builtinTypeNamed,
+  preloadedNamed,
   rtIsBytea,
-  bodyPreloadedOfScalar,
-  UUID_HOST,
 } from "./host_type.ts";
 import { starHiddenCount } from "./search_cycle.ts";
 import { castTrapClass } from "./trap_class.ts";
@@ -188,7 +189,6 @@ import {
   canonicalName,
   inRange,
   isBool,
-  isBytea,
   isDate,
   isTime,
   isDecimal,
@@ -204,8 +204,10 @@ import {
   isTextLike,
   isTimestamp,
   isTimestamptz,
+  hostT,
   scalarT,
   scalarTypeFromName,
+  typeCanonicalName,
   typeIsCollatable,
   hostTypmodOf,
 } from "./types.ts";
@@ -1121,6 +1123,33 @@ function resolveFirstNode(scope: Scope, e: Expr, ag: AggCtx, params: ParamTypes)
   }
 }
 
+// reResolveUnder resolves e with type t as its context, given its resolveFirst result (first; null
+// for none): a type with a scalar member gives it as reResolve's hint; for a type with none (uuid,
+// bytea: builtin-registration.md §3.6 item 5) or a host type, only a bare string literal or $N is
+// resolved again, adopting the type by its input (adoptContainerParam), and anything else keeps its
+// first resolution.
+export function reResolveUnder(
+  scope: Scope,
+  e: Expr,
+  t: ResolvedType,
+  first: FirstPass | null,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const st = elemScalarHint(t);
+  if (st !== null) {
+    return first === null
+      ? resolve(scope, e, st, ag, params)
+      : reResolve(scope, e, st, first, ag, params);
+  }
+  if ((e.kind === "literal" && e.literal.kind === "text") || e.kind === "param") {
+    const r = adoptContainerParam(scope, e, t, params);
+    if (r !== null) return r;
+  }
+  if (first !== null) return { node: first.node, type: first.type };
+  return resolve(scope, e, null, ag, params);
+}
+
 // reResolve resolves e under the hint ctx, as resolve(scope, e, ctx, …), given its resolveFirst
 // result. Only the literals and parameters the hint reaches are resolved again; every other
 // subexpression keeps its first resolution, so each is resolved once however deeply two-pass operands
@@ -2013,20 +2042,10 @@ function resolveLiteralExpr(
         type: { kind: "bool" },
       };
     case "text": {
-      // A string literal is text by default (collation C). A preloaded type's context (the bytea and
-      // uuid families) reads it by the type's input (host-types.md §2.2) — byteain's hex or escape
-      // form, uuid_in's PG-flexible form, 22P02 on malformed; a TIMESTAMP/TIMESTAMPTZ context parses
-      // the datetime (22007/22008 — spec/design/timestamp.md). Any other context keeps it text.
-      const preloaded = ctx === null ? null : bodyPreloadedOfScalar(ctx);
-      if (preloaded !== null) {
-        return {
-          node: {
-            kind: "constHost",
-            value: parseHost(preloaded, e.literal.text),
-          },
-          type: { kind: "host", t: preloaded },
-        };
-      }
+      // A string literal is text by default (collation C). A TIMESTAMP/TIMESTAMPTZ context parses
+      // the datetime (22007/22008 — spec/design/timestamp.md). Any other context keeps it text; a
+      // uuid or bytea beside it (no scalar member, builtin-registration.md §3.6 item 5) adopts it
+      // on the host path, by the type's input.
       if (ctx !== null && isTimestamp(ctx)) {
         return {
           node: {
@@ -2487,7 +2506,7 @@ function compositeCastDomainPlan(
 ): DomainPlan | null {
   const array = typeName.endsWith("[]");
   const base = array ? typeName.slice(0, -2) : typeName;
-  if (scalarTypeFromName(base) !== undefined || scope.catalog.compositeType(base) === undefined) {
+  if (builtinTypeNamed(base) !== undefined || scope.catalog.compositeType(base) === undefined) {
     return null;
   }
   const ty: Type = { kind: "composite", name: base };
@@ -2520,6 +2539,7 @@ function resolveCastExpr(
       };
     }
     const elemScalar = scalarTypeFromName(base);
+    const elemEntry = elemScalar === undefined ? preloadedNamed(base) : null;
     const baseUser = scope.catalog.userType(base);
     let elemCol: ColType;
     let elemRt: ResolvedType;
@@ -2528,6 +2548,12 @@ function resolveCastExpr(
       elemCol = scalarColType(elemScalar);
       elemRt = resolvedTypeOf(elemScalar);
       elemTy = scalarT(elemScalar);
+    } else if (elemEntry !== null) {
+      // A scalarless built-in element (uuid[], bytea[]): its entry (builtin-registration.md §3.6
+      // item 5).
+      elemCol = hostColType(elemEntry);
+      elemRt = { kind: "host", t: elemEntry };
+      elemTy = hostT(elemEntry);
     } else if (baseUser !== null) {
       scope.catalog.traceType(base);
       elemCol = scope.catalog.colTypeOf(baseUser);
@@ -2639,13 +2665,22 @@ function resolveCastExpr(
           type: resultType,
         };
       }
+      // A bytea element has no scalar member (builtin-registration.md §3.6 item 5): its signature
+      // is its entry's, and of the scalar element casts it takes those every type takes, to text
+      // and bpchar.
       const srcS = resolvedToScalar(inner.type.elem);
-      if (srcS !== null && elemCol.kind === "scalar") {
+      const srcSig: HostSig | null = srcS ?? (rtIsBytea(inner.type.elem) ? BYTEA_HOST : null);
+      if (srcSig !== null && elemCol.kind === "scalar") {
         // The element pair's entry in the cast registry (layout-classes.md §13.9): a preloaded one
         // casts each element by the scalar element cast (the pairs scalarPairCastable admits), a
         // registered one by its function.
-        const ce = lookupCast(hostRegistryOf(scope), srcS, elemCol.scalar);
-        if (ce !== null && ce.host === null && scalarPairCastable(srcS, elemCol.scalar)) {
+        const tgtHost = colTypeHost(elemCol);
+        const castable =
+          tgtHost === null &&
+          (isTextLike(elemCol.scalar) ||
+            (srcS !== null && scalarPairCastable(srcS, elemCol.scalar)));
+        const ce = lookupCast(hostRegistryOf(scope), srcSig, tgtHost ?? elemCol.scalar);
+        if (ce !== null && ce.host === null && castable) {
           // timestamptz elements render in the session zone (STABLE).
           params.nonimmutable ||= srcS === "timestamptz" && isText(elemCol.scalar);
           return {
@@ -2667,7 +2702,7 @@ function resolveCastExpr(
         }
       }
       // A composite element on either side is the deferred composite cast surface (0A000).
-      if (srcS === null || elemCol.kind === "composite") {
+      if (srcSig === null || elemCol.kind === "composite") {
         throw engineError(
           "feature_not_supported",
           "casting between composite-element arrays is not supported yet",
@@ -2892,41 +2927,6 @@ function resolveCastExpr(
   // A boolean target (`CAST(x AS boolean)`, `x::boolean`) is the boolean cast slice
   // (spec/types/casts.toml, types.md §9). It needs the inner type to decide (only an i32 / NULL
   // / bool source is castable), so it is handled AFTER the inner is resolved, below.
-  // A bytea TARGET: runtime text → bytea decodes the per-row string with the literal's own bytea
-  // input (types.md §5/§13 — immutable, like PG's byteain), and uuid → bytea (the 16 raw bytes — a
-  // jed cast PG lacks; casts.toml, types.md §14) is jed's intrinsic cast bound to the preloaded uuid
-  // type (host-types.md §2.2). A string LITERAL was coerced above; a NULL adapts; a bytea operand is
-  // the identity. Any other source is a forbidden pair (42804).
-  if (isBytea(target)) {
-    if (e.inner.kind === "param") {
-      const pinner = resolve(scope, e.inner, "bytea", ag, params);
-      return { node: pinner.node, type: BYTEA_RT };
-    }
-    const inner = resolve(scope, e.inner, null, ag, params);
-    const ik = inner.type.kind;
-    if (ik === "null" || (inner.type.kind === "host" && inner.type.t === BYTEA_HOST)) {
-      return { node: inner.node, type: BYTEA_RT };
-    }
-    if (
-      ik === "text" ||
-      ik === "bpchar" ||
-      (inner.type.kind === "host" && inner.type.t === UUID_HOST)
-    ) {
-      return {
-        node: {
-          kind: "cast",
-          target,
-          typmod,
-          varcharLen: null,
-          temporal: null,
-          operand: inner.node,
-        },
-        type: BYTEA_RT,
-      };
-    }
-    if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
-    throw typeError("cannot cast " + rtName(inner.type) + " to bytea");
-  }
   // A jsonpath TARGET (casts.toml, jsonpath.md §1): a runtime text expression compiles per row
   // through the literal's own parser (42601 malformed; jsonpath_compile charged per byte, §7) and
   // yields the canonical path text, as PostgreSQL's jsonpath_in. A string LITERAL was coerced above;
@@ -5331,8 +5331,9 @@ export function resolveJsonbConcat(
 }
 
 // resolveByteaConcat resolves `bytea || bytea` (string-functions.md §4): each operand is re-resolved
-// with a bytea hint, so a bare string literal decodes as bytea input and an untyped NULL stays NULL
-// (the strict kernel then yields NULL). Any other operand type is 42883.
+// under bytea (reResolveUnder), so a bare string literal decodes as bytea input, a bare $N adopts
+// bytea and an untyped NULL stays NULL (the strict kernel then yields NULL). Any other operand type
+// is 42883.
 export function resolveByteaConcat(
   scope: Scope,
   lhs: Expr,
@@ -5342,8 +5343,8 @@ export function resolveByteaConcat(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
-  const a = reResolve(scope, lhs, "bytea", fl, ag, params);
-  const b = reResolve(scope, rhs, "bytea", fr, ag, params);
+  const a = reResolveUnder(scope, lhs, BYTEA_RT, fl, ag, params);
+  const b = reResolveUnder(scope, rhs, BYTEA_RT, fr, ag, params);
   const ok = (t: ResolvedType): boolean => rtIsBytea(t) || t.kind === "null";
   if (!ok(a.type) || !ok(b.type)) {
     throw engineError(
@@ -5595,34 +5596,41 @@ export function resolveJsonSqlFn(
   if (!keepQuotes) {
     throw engineError("feature_not_supported", "JSON_QUERY OMIT QUOTES is not supported yet");
   }
-  // The fixed RETURNING scalar type.
-  let returningSt: ScalarType;
+  // The fixed RETURNING type: a built-in type (a scalar member's, or a scalarless built-in's entry,
+  // builtin-registration.md §3.6 item 5).
+  let returningT: Type;
   if (kind === "exists") {
-    returningSt = "boolean";
+    returningT = scalarT("boolean");
   } else if (returning === null) {
-    returningSt = kind === "value" ? "text" : "jsonb";
+    returningT = scalarT(kind === "value" ? "text" : "jsonb");
   } else {
-    const st = scalarTypeFromName(returning);
-    if (st === undefined) {
+    const bt = builtinTypeNamed(returning);
+    if (bt === undefined) {
       throw engineError("undefined_object", `type "${returning}" does not exist`);
     }
-    returningSt = st;
+    returningT = bt;
   }
   // JSON_QUERY's result must be a JSON type (json/jsonb); JSON_VALUE's must be a scalar — a
   // composite/array RETURNING is a deferred 0A000 (it cannot hold an extracted scalar).
-  if (kind === "query" && returningSt !== "json" && returningSt !== "jsonb") {
+  if (
+    kind === "query" &&
+    !(
+      returningT.kind === "scalar" &&
+      (returningT.scalar === "json" || returningT.scalar === "jsonb")
+    )
+  ) {
     throw engineError(
       "feature_not_supported",
       "JSON_QUERY RETURNING a non-json type is not supported yet",
     );
   }
   const rpassing = resolveJsonPassing(scope, passing, ag, params);
-  const empty = resolveJsonBehavior(scope, onEmpty, "null", returningSt, params);
+  const empty = resolveJsonBehavior(scope, onEmpty, "null", returningT, params);
   const error = resolveJsonBehavior(
     scope,
     onError,
     kind === "exists" ? "false" : "null",
-    returningSt,
+    returningT,
     params,
   );
   // The args: the context, the path, the PASSING values, then the DEFAULT expressions.
@@ -5643,7 +5651,7 @@ export function resolveJsonSqlFn(
       sqlKind: kind,
       args,
       passingNames: rpassing.names,
-      returning: returningSt,
+      returning: returningT,
       decimal: null,
       wrapper,
       keepQuotes,
@@ -5652,8 +5660,16 @@ export function resolveJsonSqlFn(
       onEmptyDefault,
       onErrorDefault,
     },
-    type: resolvedTypeOf(returningSt),
+    type: builtinResolved(returningT),
   };
+}
+
+// builtinResolved is built-in type t (a scalar member's, or a scalarless built-in's entry) as a
+// resolved expression type.
+function builtinResolved(t: Type): ResolvedType {
+  if (t.kind === "scalar") return resolvedTypeOf(t.scalar);
+  if (t.kind === "host" && t.entry !== null) return { kind: "host", t: t.entry };
+  throw new Error("BUG: builtinResolved over a non-built-in type");
 }
 
 // resolveJsonBehavior resolves an ON EMPTY / ON ERROR clause → its behavior (fallback when the clause
@@ -5669,7 +5685,7 @@ export function resolveJsonBehavior(
   scope: Scope,
   clause: JsonBehavior | null,
   fallback: JsonOnBehavior,
-  returning: ScalarType,
+  returning: Type,
   params: ParamTypes,
 ): { behavior: JsonOnBehavior; default: RExpr | null } {
   if (clause === null) return { behavior: fallback, default: null };
@@ -5697,16 +5713,13 @@ export function resolveJsonBehavior(
     throw e;
   }
   const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
-  const r = resolve(scope, expr, returning, forbidden, params);
+  const retRT = builtinResolved(returning);
+  const r = reResolveUnder(scope, expr, retRT, null, forbidden, params);
   const ty = r.type;
-  if (
-    ty.kind === "null" ||
-    ty.kind === "jsonb" ||
-    resolvedTypeEqual(ty, resolvedTypeOf(returning))
-  ) {
+  if (ty.kind === "null" || ty.kind === "jsonb" || resolvedTypeEqual(ty, retRT)) {
     return { behavior: "default", default: r.node };
   }
-  if (ty.kind === "bool" && returning !== "i32") {
+  if (ty.kind === "bool" && !(returning.kind === "scalar" && returning.scalar === "i32")) {
     return {
       behavior: "default",
       default: { kind: "jsonImage", func: "to_jsonb", args: [r.node], valueType: ty },
@@ -5715,7 +5728,7 @@ export function resolveJsonBehavior(
   try {
     const cast = resolve(
       scope,
-      { kind: "cast", inner: expr, typeName: canonicalName(returning), typeMod: null },
+      { kind: "cast", inner: expr, typeName: typeCanonicalName(returning), typeMod: null },
       null,
       forbidden,
       params,
@@ -5725,7 +5738,7 @@ export function resolveJsonBehavior(
     if (e instanceof EngineError && (e.code() === "42804" || e.code() === "0A000")) {
       throw engineError(
         "cannot_coerce",
-        `cannot cast behavior expression of type ${rtName(ty)} to ${canonicalName(returning)}`,
+        `cannot cast behavior expression of type ${rtName(ty)} to ${typeCanonicalName(returning)}`,
       );
     }
     throw e;

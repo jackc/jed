@@ -177,9 +177,18 @@ impl RExpr {
                 varchar_len,
                 temporal,
                 kreg,
+                to_entry,
                 ..
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
+                if let Some(h) = to_entry {
+                    // A cast into a built-in type with no scalar member (uuid ⇄ bytea): its target
+                    // is the entry (builtin-registration.md §3.6 item 5).
+                    return match inner.eval(row, env, m)? {
+                        Value::Null => Ok(Value::Null),
+                        v => cast_between_byte_classes(v, h),
+                    };
+                }
                 if let Some(k) = kreg {
                     // An integer conversion kernel (engine_kernel.rs): the lane value, converted.
                     return match inner.eval(row, env, m)? {
@@ -293,17 +302,14 @@ impl RExpr {
                         Ok(Value::Json(s))
                     }
                     Value::Text(s) if target.is_jsonb() => Ok(Value::Jsonb(json::jsonb_in(&s)?)),
-                    // text → interval / bytea (types.md §5): the literal's own input per row —
-                    // parse_interval (22007/22008) and the bytea input — `\x` hex or escape format (22P02).
+                    // text → interval (types.md §5): the literal's own input per row —
+                    // parse_interval (22007/22008).
                     // A runtime text is read WITHOUT the qualifier and then cut to it, as
                     // PostgreSQL's CoerceViaIO + interval_scale does (interval.md §6.1) — only a
                     // literal or an assigned/record string is read under the qualifier.
                     Value::Text(s) if target.is_interval() => Ok(Value::Interval(
                         adjust_interval_typmod(crate::interval::parse_interval(&s)?, *temporal)?,
                     )),
-                    Value::Text(s) if target.is_bytea() => {
-                        Ok(Value::Bytea(decode_bytea_literal(&s)?))
-                    }
                     // text → numeric/boolean (the runtime-text-cast slice, grammar.md §36): the same
                     // per-row coercion the `type 'string'` literal folds at resolve, run here over
                     // the runtime string. The resolver admits only int/decimal/float/bool targets
@@ -321,24 +327,9 @@ impl RExpr {
                         Ok(Value::Float64(parse_f64_literal(&s)?))
                     }
                     Value::Text(s) => Ok(Value::Int(parse_int_literal(&s, *target)?)),
-                    // bytea → uuid (the intrinsic cast bound to the preloaded uuid — a jed cast PG
-                    // lacks; target is the uuid family's scalar, host-types.md §2.2): exactly 16 raw
-                    // bytes; any other length traps 22P02 (the wrong-width body — no PG code to match).
-                    Value::Bytea(b) if *target == ScalarType::Uuid => {
-                        let len = b.len();
-                        let arr: [u8; 16] = b.try_into().map_err(|_| {
-                            EngineError::new(
-                                SqlState::InvalidTextRepresentation,
-                                format!("invalid length for type uuid: {len} bytes (expected 16)"),
-                            )
-                        })?;
-                        Ok(Value::Uuid(arr))
-                    }
+                    // uuid ⇄ bytea is cast_between_byte_classes (each target is its entry, which has
+                    // no scalar), above.
                     Value::Bytea(_) => unreachable!("resolver rejects a bytea cast operand"),
-                    // uuid → bytea (the 16 raw bytes) — jed's intrinsic cast bound to the preloaded
-                    // uuid type (host-types.md §2.2, types.md §14). uuid → text is the any-scalar →
-                    // text arm above.
-                    Value::Uuid(u) if target.is_bytea() => Ok(Value::Bytea(u.to_vec())),
                     Value::Uuid(_) => unreachable!("resolver rejects a uuid cast operand"),
                     // timestamp(p) / timestamptz(p) / a qualified interval over a value already of
                     // the type (the typmod scaling Cast — timestamp.md §8, interval.md §6.1).
@@ -502,15 +493,29 @@ impl RExpr {
                             elements,
                         }))
                     }
+                    // A scalarless built-in target element (bytea[] ⇄ uuid[]): its entry is each
+                    // element's target (builtin-registration.md §3.6 item 5).
+                    Value::Array(a) if matches!(to_elem, Some(ColType::Host(h)) if h.entry.scalarless_builtin()) =>
+                    {
+                        let Some(ColType::Host(h)) = to_elem else {
+                            unreachable!()
+                        };
+                        let mut elements = Vec::with_capacity(a.elements.len());
+                        for e in a.elements {
+                            elements.push(match e {
+                                Value::Null => Value::Null,
+                                v => cast_between_byte_classes(v, &h.entry)?,
+                            });
+                        }
+                        Ok(Value::Array(ArrayVal {
+                            dims: a.dims,
+                            lbounds: a.lbounds,
+                            elements,
+                        }))
+                    }
                     Value::Array(a) => {
-                        // A uuid target element is the uuid family's scalar: the intrinsic
-                        // bytea → uuid element cast (host-types.md §2.2).
                         let scalar = match to_elem.as_ref().unwrap() {
                             ColType::Scalar(s) => s,
-                            ColType::Host(h) if h.entry.is_uuid() => &ScalarType::Uuid,
-                            // A bytea target element is the bytea family's scalar: the scalar
-                            // element casts (layout-classes.md §13.7).
-                            ColType::Host(h) if h.entry.is_bytea() => &ScalarType::Bytea,
                             _ => unreachable!(
                                 "an array→array element cast has a scalar target element"
                             ),
@@ -1404,7 +1409,7 @@ impl RExpr {
                             JsonClause::Error,
                             defaults,
                             e,
-                            *returning,
+                            returning,
                             env,
                             m,
                         );
@@ -1417,7 +1422,7 @@ impl RExpr {
                     && rexpr_is_constant(path)
                     && passing.iter().all(rexpr_is_constant);
                 eval_json_sql_result(
-                    *kind, seq, *returning, *decimal, *wrapper, *on_empty, *on_error, defaults,
+                    *kind, seq, returning, *decimal, *wrapper, *on_empty, *on_error, defaults,
                     constant, env, m,
                 )
             }),

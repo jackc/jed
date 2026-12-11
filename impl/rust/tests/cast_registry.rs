@@ -51,8 +51,10 @@ fn session(environment: Environment, stmts: &[&str]) -> Session {
     s
 }
 
-fn scalar(name: &str) -> ScalarType {
-    ScalarType::from_name(name).unwrap_or_else(|| panic!("unknown type {name}"))
+/// The signature type of built-in type `name`: a scalar member's, or a scalarless built-in's entry
+/// (builtin-registration.md §3.6 item 5).
+fn sig(name: &str) -> SigType {
+    SigType::builtin_named(name).unwrap_or_else(|| panic!("unknown type {name}"))
 }
 
 /// §13.9 item 3: over every ordered pair of built-in scalar types, the cast the engine admits in each
@@ -88,7 +90,7 @@ fn cast_registry_matches_the_engine() {
             if a == b {
                 continue;
             }
-            let (from, to) = (SigType::Scalar(scalar(a)), SigType::Scalar(scalar(b)));
+            let (from, to) = (sig(a), sig(b));
             let entry = hosts.lookup_cast(&from, &to);
             if entry.is_some_and(|e| !e.preloaded()) {
                 panic!("{a} -> {b}: a registered entry in an environment that registers none");
@@ -140,7 +142,7 @@ fn cast_registry_matches_the_engine() {
                 ),
             ] {
                 if let Ok(out) = s.query_outcome(&q, &[])
-                    && out.column_types()[0] == scalar(b).canonical_name()
+                    && out.column_types()[0] == sig(b).canonical_name()
                 {
                     implicit = true;
                 }

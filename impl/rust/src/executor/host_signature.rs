@@ -195,6 +195,7 @@ static NO_SIG: LazyLock<std::sync::Arc<HostIdent>> = LazyLock::new(|| {
         component_id: String::new(),
         version: 0,
         layout: crate::host_type::HostLayout::of_class(crate::layout_gen::LayoutClass::Int64, 0),
+        preloaded: false,
     })
 });
 
@@ -209,12 +210,9 @@ pub(crate) fn no_sig() -> SigType {
 pub(crate) fn hosts_resolved(hosts: &HostTypeRegistry, t: &SigType) -> ResolvedType {
     match t {
         SigType::Scalar(s) => resolved_type_of(*s),
-        SigType::Host(h) => ResolvedType::Host(
-            hosts
-                .host_type(&h.name)
-                .cloned()
-                .expect("a registered host type"),
-        ),
+        SigType::Host(h) => {
+            ResolvedType::Host(hosts.sig_host(h).cloned().expect("a registered host type"))
+        }
     }
 }
 
@@ -780,7 +778,7 @@ fn literal_fits(sl: &GenSlot) -> bool {
     if sl.sig.is_host() {
         return true;
     }
-    arg_family(&resolved_type_of(sl.sig.scalar())).is_some_and(literal_adapts)
+    arg_family(&builtin_sig_resolved(&sl.sig)).is_some_and(literal_adapts)
 }
 
 /// Price a typed argument into a concrete, container or family slot: the cost, the type it takes,
@@ -1113,7 +1111,7 @@ pub(crate) fn slot_pairs(reg: &ExtensionRegistry, slots: &[GenSlot]) -> Vec<(u8,
             if sl.polymorphic() {
                 (b'P', false)
             } else if sl.kind == GenSlotKind::Family {
-                family_param_type(sl.family).map_or((b'U', false), scalar_category)
+                family_param_type(sl.family).map_or((b'U', false), |t| type_category(&t))
             } else if let Some(ct) = &sl.ctype {
                 type_category(ct)
             } else {
@@ -1203,7 +1201,7 @@ pub(crate) fn adopt_generic(
                 // An unknown argument in a concrete or family slot takes the slot's type, a family
                 // its parameter type (functions.md §9.1).
                 GenSlotKind::Family => {
-                    resolved_type_of(family_param_type(sl.family).expect("a family slot"))
+                    family_param_type(sl.family).expect("a family slot")
                 }
                 GenSlotKind::Exact => match &sl.ctype {
                     Some(ct) => fresh_type(reg, ct),
@@ -1380,7 +1378,7 @@ pub(crate) fn exact_generic_result(reg: &ExtensionRegistry, f: &HostFunction) ->
 /// a bare string literal (`literal`) is read by `t`'s input — a scalar's, a host type's, an array's,
 /// a range's or an enum's — a bare `$N` records the type, and a bare NULL becomes the NULL of `t`. A
 /// literal no input reads (an anonymous record) is 42804.
-fn adopt_unknown_to(
+pub(crate) fn adopt_unknown_to(
     scope: &Scope,
     arg: &Expr,
     literal: bool,
@@ -1433,7 +1431,7 @@ fn adopt_unknown_to(
 
 /// The built-in scalar of a resolved type, the json types included; `None` for a host-registered
 /// type, a container, an enum or NULL.
-fn scalar_of_resolved(t: &ResolvedType) -> Option<ScalarType> {
+pub(crate) fn scalar_of_resolved(t: &ResolvedType) -> Option<ScalarType> {
     match t {
         ResolvedType::Json => Some(ScalarType::Json),
         ResolvedType::Jsonb => Some(ScalarType::Jsonb),

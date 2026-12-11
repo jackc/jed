@@ -301,14 +301,17 @@ test("untouched deferred column rides a spilling sort", () => {
 // `.slice()` copy would own a fresh ArrayBuffer of exactly its own length). Mirrors the Rust
 // faulted_leaf_shares_one_block_across_deferred_values and the Go equivalent.
 test("a faulted leaf shares one page block across its deferred values", () => {
-  const sc = (s: "i32" | "text" | "bytea" | "decimal"): ColType => ({ kind: "scalar", scalar: s });
+  const sc = (s: "i32" | "text" | "varbytes" | "decimal"): ColType => ({
+    kind: "scalar",
+    scalar: s,
+  });
   const i32 = sc("i32");
   // Variable-length / structured columns so every present value defers (§6); the i32 column stays
   // eagerly decoded (deferring a fixed-width scalar buys nothing).
   const colTypes: ColType[] = [
     i32,
     sc("text"),
-    sc("bytea"),
+    sc("varbytes"),
     sc("decimal"),
     { kind: "array", elem: i32 }, // i32[]
   ];

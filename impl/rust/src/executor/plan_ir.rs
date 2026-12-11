@@ -430,7 +430,7 @@ pub(crate) enum JtCol {
     /// (json/jsonb) semantics, coerce to `returning`.
     Regular {
         idx: usize,
-        returning: ScalarType,
+        returning: Type,
         decimal: Option<DecimalTypmod>,
         path: String,
         /// JSON_QUERY semantics (json/jsonb returning) vs JSON_VALUE (scalar).
@@ -447,7 +447,7 @@ pub(crate) enum JtCol {
     /// An `EXISTS` column: JSON_EXISTS of `path`, coerced to `returning` (bool/int).
     Exists {
         idx: usize,
-        returning: ScalarType,
+        returning: Type,
         path: String,
         on_error: JsonOnBehavior,
     },

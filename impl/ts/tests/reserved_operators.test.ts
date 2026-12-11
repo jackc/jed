@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CLOSED_OPERATORS } from "../src/host_type.ts";
+import { BYTEA_RT, CLOSED_OPERATORS, UUID_RT } from "../src/host_type.ts";
 import { RESERVED_OPERATOR_ROWS } from "../src/kernels_gen.ts";
 import {
   matchBinaryOperator,
@@ -16,6 +16,7 @@ import {
 } from "../src/reserved_operators.ts";
 import { builtinTier } from "../src/reserved_tier.ts";
 import { resolvedTypeOf, rtName } from "../src/scope.ts";
+import type { ResolvedType } from "../src/executor.ts";
 import type { ScalarType } from "../src/types.ts";
 
 test("every reserved operator row registers through the public path, naming its kernel", () => {
@@ -55,8 +56,6 @@ test("the operator memo agrees with the matcher", () => {
     "boolean",
     "text",
     "bpchar",
-    "bytea",
-    "uuid",
     "timestamp",
     "timestamptz",
     "date",
@@ -66,15 +65,15 @@ test("the operator memo agrees with the matcher", () => {
     "jsonb",
     "jsonpath",
   ];
+  // uuid and bytea have no scalar member (builtin-registration.md §3.6 item 5): their entries.
+  const types: ResolvedType[] = [...scalars.map((s) => resolvedTypeOf(s)), UUID_RT, BYTEA_RT];
   const seen = new Set<string>();
   let asked = 0;
   for (const o of operatorRegistrations(tier)) {
     if (o.prefix === true || seen.has(o.symbol)) continue;
     seen.add(o.symbol);
-    for (const l of scalars) {
-      for (const r of scalars) {
-        const lt = resolvedTypeOf(l);
-        const rt = resolvedTypeOf(r);
+    for (const lt of types) {
+      for (const rt of types) {
         const want = matchBinaryOperatorUncached(tier, o.symbol, lt, rt);
         for (let pass = 0; pass < 2; pass++) {
           const got = matchBinaryOperator(tier, o.symbol, lt, rt);

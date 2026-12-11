@@ -13,6 +13,7 @@ import {
   type HostRegistration,
   type HostTypeEntry,
   JSONPATH_HOST,
+  preloadedNamed,
   preloadedOfScalar,
   UUID_HOST,
 } from "../src/host_type.ts";
@@ -24,7 +25,7 @@ import {
   type EnvironmentBuilder,
   hostIntValue,
 } from "../src/lib.ts";
-import type { ScalarType } from "../src/types.ts";
+import { scalarTypeFromName } from "../src/types.ts";
 
 function typesOf(b: EnvironmentBuilder): HostTypeEntry[] {
   return (b as unknown as { contents: { hosts: HostRegistration } }).contents.hosts.types;
@@ -54,7 +55,10 @@ test("every engine codec is bound and every built-in names its own", () => {
     const c = codecs[0]!;
     assert.equal(c.row.class, row.class, `codec ${c.row.name}'s class differs from ${row.id}'s`);
     assert.equal(c.row.param, row.param, `codec ${c.row.name}'s width differs from ${row.id}'s`);
-    const e = preloadedOfScalar(row.id as ScalarType);
+    // A built-in with no scalar member (uuid, bytea) is found by name (builtin-registration.md §3.6
+    // item 5).
+    const st = scalarTypeFromName(row.id);
+    const e = st !== undefined ? preloadedOfScalar(st) : preloadedNamed(row.id);
     assert.ok(e !== null, `${row.id} has no entry`);
     assert.ok(e.preloaded() && e.name === row.id, `${row.id}'s entry is not its own`);
     assert.equal(e.componentId, "", `${row.id}'s component is the reserved empty one`);

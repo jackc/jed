@@ -1739,13 +1739,13 @@ mod registry_tests {
                 let concrete_array = o
                     .result
                     .strip_suffix("[]")
-                    .is_some_and(|base| ScalarType::from_name(base).is_some());
+                    .is_some_and(|base| crate::host_type::SigType::builtin_named(base).is_some());
                 assert!(
                     o.result == "anyarray"
                         || o.result == "anycompatiblearray"
                         || o.result == "anyelement"
                         || concrete_array
-                        || ScalarType::from_name(o.result).is_some(),
+                        || crate::host_type::SigType::builtin_named(o.result).is_some(),
                     "array function {} has unhandled result code {}",
                     o.name,
                     o.result
@@ -1764,7 +1764,8 @@ mod registry_tests {
                 // range_<name> (kernels.toml; verify.rb check 27) and its result is `anyelement`
                 // (the bound value) or `boolean`.
                 assert!(
-                    o.result == "anyelement" || ScalarType::from_name(o.result).is_some(),
+                    o.result == "anyelement"
+                        || crate::host_type::SigType::builtin_named(o.result).is_some(),
                     "range function {} has unhandled result code {}",
                     o.name,
                     o.result
@@ -1775,7 +1776,7 @@ mod registry_tests {
                 // A json builder (json[b]_build_array/_object, array-functions.md §12), typed by its
                 // resolver hook (resolve_json_build): its result is a concrete scalar id.
                 assert!(
-                    ScalarType::from_name(o.result).is_some(),
+                    crate::host_type::SigType::builtin_named(o.result).is_some(),
                     "variadic function {} has unhandled result code {}",
                     o.name,
                     o.result
@@ -1798,9 +1799,9 @@ mod registry_tests {
                 let concrete_array = o
                     .result
                     .strip_suffix("[]")
-                    .is_some_and(|b| ScalarType::from_name(b).is_some());
+                    .is_some_and(|b| crate::host_type::SigType::builtin_named(b).is_some());
                 assert!(
-                    ScalarType::from_name(o.result).is_some() || concrete_array,
+                    crate::host_type::SigType::builtin_named(o.result).is_some() || concrete_array,
                     "regex function {} has unhandled result code {}",
                     o.name,
                     o.result
@@ -1840,7 +1841,7 @@ mod registry_tests {
             // scalar-type id, or a range constructor's range id (range-functions.md §2).
             assert!(
                 o.result == "promoted"
-                    || ScalarType::from_name(o.result).is_some()
+                    || crate::host_type::SigType::builtin_named(o.result).is_some()
                     || (is_range_ctor_name(o.name)
                         && crate::range::range_by_name(o.result).is_some()),
                 "function {} has unhandled result code {}",

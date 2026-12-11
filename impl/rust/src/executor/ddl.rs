@@ -1269,8 +1269,8 @@ impl Engine {
                     // previously-defined composite (array-of-composite, §12 AC1 — `element_type_code`
                     // 14 + name); a nested-array element stays deferred (0A000). The declaration's
                     // typmod is the element's (`numeric(p,s)[]`, array.md §13).
-                    let elem = match ScalarType::from_name(base) {
-                        Some(s) => Type::of_scalar(s),
+                    let elem = match Type::builtin_named(base) {
+                        Some(t) => t,
                         None => {
                             // A composite or enum element (composite.md §12, enum.md §1).
                             if let Some(ut) = self.read_snap().user_type(base) {
@@ -1299,10 +1299,10 @@ impl Engine {
                     }
                     let elem = crate::range::element_scalar(rdesc);
                     (Type::Range(Box::new(Type::Scalar(elem))), None, None)
-                } else if ScalarType::from_name(&def.type_name).is_some() {
-                    let (s, tm) = resolve_type_and_typmod(&def.type_name, &def.type_mod)?;
+                } else if Type::builtin_named(&def.type_name).is_some() {
+                    let (t, tm) = resolve_builtin_decl(&def.type_name, &def.type_mod)?;
                     temporal = tm.temporal;
-                    (Type::of_scalar(s), tm.decimal, tm.varchar_len)
+                    (t, tm.decimal, tm.varchar_len)
                 } else if let Some(ut) = self.read_snap().user_type(&def.type_name) {
                     // A composite or enum column (composite.md §3, enum.md §1); no typmod. A host
                     // type's typmod is its typmod_in's (host-types.md §2.5).
@@ -5480,8 +5480,8 @@ impl Engine {
                 }
                 (Type::Scalar(sk), None, None)
             } else if let Some(base) = def.type_name.strip_suffix("[]") {
-                let elem = match ScalarType::from_name(base) {
-                    Some(s) => Type::of_scalar(s),
+                let elem = match Type::builtin_named(base) {
+                    Some(t) => t,
                     None => match self.read_snap().user_type(base) {
                         Some(ut) => ut,
                         None => {
@@ -5509,10 +5509,10 @@ impl Engine {
                     None,
                     None,
                 )
-            } else if ScalarType::from_name(&def.type_name).is_some() {
-                let (s, tm) = resolve_type_and_typmod(&def.type_name, &def.type_mod)?;
+            } else if Type::builtin_named(&def.type_name).is_some() {
+                let (t, tm) = resolve_builtin_decl(&def.type_name, &def.type_mod)?;
                 temporal = tm.temporal;
-                (Type::of_scalar(s), tm.decimal, tm.varchar_len)
+                (t, tm.decimal, tm.varchar_len)
             } else if let Some(ut) = self.read_snap().user_type(&def.type_name) {
                 if let Some(ht) = host_decl_type(&ut, &def.type_mod)? {
                     (ht, None, None)
@@ -7411,8 +7411,8 @@ impl Engine {
                     // composite (`element_type_code` 14 + name on disk); a nested-array element
                     // stays deferred (0A000), exactly as for an array column. The declaration's
                     // typmod is the element's (array.md §13).
-                    let elem = if let Some(s) = ScalarType::from_name(base) {
-                        Type::of_scalar(s)
+                    let elem = if let Some(t) = Type::builtin_named(base) {
+                        t
                     } else if let Some(ut) = self.read_snap().user_type(base) {
                         ut
                     } else {
@@ -7424,10 +7424,10 @@ impl Engine {
                     let (elem, tm) = decl_array_elem(elem, &f.type_mod)?;
                     ftemporal = tm.temporal;
                     (Type::Array(Box::new(elem)), tm.decimal, tm.varchar_len)
-                } else if ScalarType::from_name(&f.type_name).is_some() {
-                    let (s, tm) = resolve_type_and_typmod(&f.type_name, &f.type_mod)?;
+                } else if Type::builtin_named(&f.type_name).is_some() {
+                    let (t, tm) = resolve_builtin_decl(&f.type_name, &f.type_mod)?;
                     ftemporal = tm.temporal;
-                    (Type::of_scalar(s), tm.decimal, tm.varchar_len)
+                    (t, tm.decimal, tm.varchar_len)
                 } else if let Some(rdesc) = crate::range::range_by_name(&f.type_name) {
                     // A range-typed field (spec/design/composite.md §3, format_version 41): the
                     // element is carried inline like a range column's, and a range takes no typmod.

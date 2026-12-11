@@ -16,8 +16,12 @@ import {
   minOf,
   rank,
   scalarTypeFromName,
+  typeCanonicalName,
   widthBytes,
 } from "../src/types.ts";
+import { hostColType } from "../src/catalog.ts";
+import { canonicalBtreeOpclass } from "../src/executor.ts";
+import { builtinTypeNamed, preloadedNamed, UUID_HOST } from "../src/host_type.ts";
 import { MAX_INT_DIGITS, MAX_PRECISION, MAX_SCALE } from "../src/decimal.ts";
 import { builtinTier } from "../src/reserved_tier.ts";
 import { ENGINE_KERNEL_BINDERS, rowKernelAt } from "../src/engine_kernel.ts";
@@ -37,10 +41,18 @@ import { readTomlTables, specPath } from "./tomlmini.ts";
 test("btree operator classes match spec/types/scalars.toml", () => {
   for (const row of readTomlTables(specPath("types/scalars.toml"), "type")) {
     const id = row.str("id");
-    const st = scalarTypeFromName(id);
-    assert.notEqual(st, undefined, `unknown type id ${id}`);
     const want = row.has("btree_opclass") ? row.str("btree_opclass") : null;
-    assert.equal(btreeOpclass(st as ScalarType), want, `${id}: btree_opclass`);
+    const st = scalarTypeFromName(id);
+    if (st === undefined) {
+      // A built-in with no scalar member (builtin-registration.md §3.6 item 5): its column's class,
+      // named for the type, which an inference decoration names.
+      const e = preloadedNamed(id);
+      assert.notEqual(e, null, `unknown type id ${id}`);
+      assert.equal(`${e!.name}_ops`, want, `${id}: btree_opclass`);
+      assert.equal(canonicalBtreeOpclass(want!), want, `${id}: canonical btree_opclass`);
+      continue;
+    }
+    assert.equal(btreeOpclass(st), want, `${id}: btree_opclass`);
   }
 });
 
@@ -112,9 +124,20 @@ test("scalar types match spec/types/scalars.toml", () => {
   assert.notEqual(uuid, undefined, "uuid type present");
   assert.equal(uuid!.str("family"), "uuid", "uuid family");
   assert.equal(uuid!.bool("storable"), true, "uuid storable");
-  assert.equal(scalarTypeFromName("uuid"), "uuid", "uuid resolves");
-  assert.equal(canonicalName("uuid"), "uuid", "uuid canonical name");
-  assert.equal(widthBytes("uuid"), 16, "uuid is fixed 16 bytes");
+  // uuid has no scalar member (builtin-registration.md §3.6 item 5): the name resolves to its entry,
+  // which stores in bytes(16) through the class carrier.
+  assert.equal(scalarTypeFromName("uuid"), undefined, "uuid names no scalar member");
+  const bt = builtinTypeNamed("uuid");
+  assert.ok(bt !== undefined && bt.kind === "host" && bt.entry === UUID_HOST, "uuid resolves");
+  assert.equal(typeCanonicalName(bt), "uuid", "uuid canonical name");
+  const ct = hostColType(UUID_HOST);
+  assert.ok(
+    ct.kind === "scalar" &&
+      ct.scalar === "bytes" &&
+      ct.hostWidth === 16 &&
+      widthBytes(ct.scalar) === 16,
+    "uuid stores as bytes(16)",
+  );
 });
 
 test("error codes are registered in spec/errors/registry.toml", () => {
@@ -353,14 +376,14 @@ test("function registry covers the catalog (extensibility.md §5)", () => {
       continue;
     }
     const concreteArray =
-      o.result.endsWith("[]") && scalarTypeFromName(o.result.slice(0, -2)) !== undefined;
+      o.result.endsWith("[]") && builtinTypeNamed(o.result.slice(0, -2)) !== undefined;
     const ok =
       o.result === "promoted" ||
       o.result === "anyarray" ||
       o.result === "anycompatiblearray" ||
       o.result === "anyelement" ||
       concreteArray ||
-      scalarTypeFromName(o.result) !== undefined;
+      builtinTypeNamed(o.result) !== undefined;
     assert.ok(ok, `function ${o.name} has unhandled result code ${o.result}`);
     // Every tuple of the row's member types binds an engine kernel (kernels.toml builtin,
     // builtin-registration.md §7 step 6c item 1), unless a resolver hook types the row's name.
@@ -428,7 +451,7 @@ test("isFixedWidth partitions the widthBytes domain", () => {
   }
   // The concrete partition, spelled out so the intent is legible and all 14 types are accounted
   // for (3 variable-width + 11 fixed-width).
-  for (const t of ["text", "decimal", "bytea"] as const) {
+  for (const t of ["text", "decimal", "varbytes"] as const) {
     assert.equal(isFixedWidth(t), false, `${t} is variable-width`);
   }
   for (const t of [
@@ -436,7 +459,7 @@ test("isFixedWidth partitions the widthBytes domain", () => {
     "i32",
     "i64",
     "boolean",
-    "uuid",
+    "bytes",
     "timestamp",
     "timestamptz",
     "f32",
@@ -457,8 +480,16 @@ test("layout classes match spec/types/scalars.toml", () => {
   for (const row of readTomlTables(specPath("types/scalars.toml"), "type")) {
     const id = row.str("id");
     const st = scalarTypeFromName(id);
-    assert.notEqual(st, undefined, `unknown type id ${id}`);
-    const t = st as ScalarType;
+    if (st === undefined) {
+      // A built-in with no scalar member (builtin-registration.md §3.6 item 5): its entry records
+      // its class.
+      const e = preloadedNamed(id);
+      assert.notEqual(e, null, `unknown type id ${id}`);
+      const cls = e!.cls === "bytes" ? `bytes(${e!.width})` : e!.cls;
+      assert.equal(cls, row.str("class"), `${id}: class`);
+      continue;
+    }
+    const t = st;
     seen.add(t);
     const lr = scalarLayout(t);
     assert.ok(lr !== undefined && lr.id === id, `${id}: no layout row`);

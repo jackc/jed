@@ -769,9 +769,10 @@ fn agg_function_call(
 ) -> AggFnCall {
     let f = Arc::clone(r.function_arc(id));
     if f.ekernel.is_some() {
-        let host_result = match &f.result {
-            SigType::Host(_) => r.sig_entry(&f.result),
-            SigType::Scalar(_) => None,
+        let host_result = if f.result.is_host() {
+            r.sig_entry(&f.result)
+        } else {
+            None
         };
         let env = env.clone();
         return Arc::new(move |actx: &mut HostContext<'_>, vals: Vec<Value>| {

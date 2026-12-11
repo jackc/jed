@@ -48,6 +48,7 @@ import {
   POLYMORPHIC_TYPE_NAMES,
   sigEqual,
   sigIsHost,
+  sigIsRegistered,
   sigName,
   sigType,
 } from "./host_type.ts";
@@ -58,7 +59,6 @@ import {
   hostSlotCast,
   hostUnifyApplies,
   isHostRegistered,
-  scalarCategory,
   selectHostCommonType,
   sigCategory,
   typeCategory,
@@ -665,7 +665,7 @@ function slotConversion(
     if (cc !== null) return { cost: cc.cost, target: to, cast: cc, exact: false };
     return null;
   }
-  if (sigIsHost(sl.sig) || (own !== null && sigIsHost(own))) {
+  if (sigIsRegistered(sl.sig) || (own !== null && sigIsRegistered(own))) {
     if (own === null || reg === null) return null;
     const hc = reg.implicitCast(own, sl.sig);
     if (hc === null) return null;
@@ -925,7 +925,7 @@ export function adoptGeneric(
         default:
           // An unknown argument in a concrete or family slot takes the slot's type, a family its
           // parameter type (functions.md §9.1).
-          if (sl.kind === "family") target = resolvedTypeOf(familyParamType(sl.family)!);
+          if (sl.kind === "family") target = familyParamType(sl.family)!;
           else if (sl.ctype !== null) target = sl.ctype;
           else target = sigResolved(sl.sig);
       }
@@ -1106,7 +1106,7 @@ function scalarOfResolved(t: ResolvedType): ScalarType | null {
 export function slotPairs(slots: readonly HostSlot[]): CatPair[] {
   return slots.map((sl) => {
     if (slotPolymorphic(sl)) return { cat: "P", pref: false };
-    if (sl.kind === "family") return scalarCategory(familyParamType(sl.family)!);
+    if (sl.kind === "family") return typeCategory(familyParamType(sl.family)!);
     if (sl.ctype !== null) return typeCategory(sl.ctype);
     return sigCategory(sl.sig);
   });

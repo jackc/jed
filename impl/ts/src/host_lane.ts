@@ -23,7 +23,6 @@ import type { LayoutClass } from "./layout_gen.ts";
 import {
   boolValue,
   bpcharValue,
-  byteaValue,
   dateValue,
   float32Value,
   float64Value,
@@ -579,18 +578,15 @@ export function laneResultValue(
     case "bytes": {
       const s = form.stride;
       const body = (out as FixedLane).bytes.slice(i * s, (i + 1) * s);
-      // uuid (the preloaded type) is declared by its scalar name: the API's uuid form, which
-      // checkHostResult turns into the engine's.
-      if (host === null) return { kind: "uuid", bytes: body };
-      return hostValueOf(host, body);
+      // A bytes(n) result is a host type's, uuid's (no scalar member, builtin-registration.md §3.6
+      // item 5) among them.
+      return hostValueOf(host!, body);
     }
     default: {
       const v = (out as Uint8Array[])[i];
       if (!(v instanceof Uint8Array)) return null;
       if (host !== null) return hostValueOf(host, v.slice());
       switch (result) {
-        case "bytea":
-          return byteaValue(v.slice());
         case "bpchar":
           return bpcharValue(decodeUtf8Text(v));
         case "json":

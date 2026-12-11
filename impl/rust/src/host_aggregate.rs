@@ -892,7 +892,7 @@ impl crate::extension::ExtensionRegistry {
         check_engine_aggregate_args(&subject, k, &slots, &names)?;
         let rsl = crate::executor::parse_host_slot(&self.hosts, &a.declared_result)
             .map_err(|_| unknown("result", &a.declared_result))?;
-        if rsl.concrete_scalar() && matches!(rsl.sig, SigType::Host(_)) {
+        if rsl.concrete_scalar() && rsl.sig.is_host() {
             // The engine's accumulator returns the class's carrier; binding it to a host type's own
             // values is not built (a kernel whose result slot names a class: bit_and).
             return Err(EngineError::new(

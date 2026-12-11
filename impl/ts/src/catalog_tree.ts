@@ -77,8 +77,8 @@ export const catTreeVerify = { enabled: false };
 // identifier never holds a NUL byte.
 export const CAT_STORE_KEY = "\0catalog";
 
-// CAT_COL_TYPES is the catalog tree's value columns: one bytea body.
-export const CAT_COL_TYPES: ColType[] = [{ kind: "scalar", scalar: "bytea" }];
+// CAT_COL_TYPES is the catalog tree's value columns: one varbytes body (the class carrier, builtin-registration.md §3.6 item 5).
+export const CAT_COL_TYPES: ColType[] = [{ kind: "scalar", scalar: "varbytes" }];
 
 // CAT_GROUP_DATABASE is the group of the database entry: one entry, key the group byte alone, body
 // empty. It is always present, so the tree is never empty and its root is always a page

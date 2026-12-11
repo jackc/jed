@@ -125,12 +125,12 @@ pub(crate) fn resolve_json_sql_fn(
             "JSON_QUERY OMIT QUOTES is not supported yet",
         ));
     }
-    // The fixed RETURNING scalar type.
+    // The fixed RETURNING type: a scalar, or a built-in with no scalar member (uuid) as its entry.
     let returning_st = match (kind, returning) {
-        (JsonSqlKind::Exists, _) => ScalarType::Bool,
-        (JsonSqlKind::Value, None) => ScalarType::Text,
-        (JsonSqlKind::Query, None) => ScalarType::Jsonb,
-        (_, Some(name)) => ScalarType::from_name(name).ok_or_else(|| {
+        (JsonSqlKind::Exists, _) => Type::Scalar(ScalarType::Bool),
+        (JsonSqlKind::Value, None) => Type::Scalar(ScalarType::Text),
+        (JsonSqlKind::Query, None) => Type::Scalar(ScalarType::Jsonb),
+        (_, Some(name)) => Type::builtin_named(name).ok_or_else(|| {
             EngineError::new(
                 SqlState::UndefinedObject,
                 format!("type \"{name}\" does not exist"),
@@ -139,9 +139,7 @@ pub(crate) fn resolve_json_sql_fn(
     };
     // JSON_QUERY's result must be a JSON type (json/jsonb); JSON_VALUE's must be a scalar — a
     // composite/array RETURNING is a deferred 0A000 (it cannot hold an extracted scalar).
-    if matches!(kind, JsonSqlKind::Query)
-        && !matches!(returning_st, ScalarType::Json | ScalarType::Jsonb)
-    {
+    if matches!(kind, JsonSqlKind::Query) && !(returning_st.is_json() || returning_st.is_jsonb()) {
         return Err(EngineError::new(
             SqlState::FeatureNotSupported,
             "JSON_QUERY RETURNING a non-json type is not supported yet",
@@ -149,13 +147,14 @@ pub(crate) fn resolve_json_sql_fn(
     }
     let (passing, passing_names) = resolve_json_passing(scope, passing, agg, params)?;
     let (on_empty, on_empty_default) =
-        resolve_json_behavior(scope, on_empty, JsonOnBehavior::Null, returning_st, params)?;
+        resolve_json_behavior(scope, on_empty, JsonOnBehavior::Null, &returning_st, params)?;
     let on_error_fallback = match kind {
         JsonSqlKind::Exists => JsonOnBehavior::False,
         _ => JsonOnBehavior::Null,
     };
     let (on_error, on_error_default) =
-        resolve_json_behavior(scope, on_error, on_error_fallback, returning_st, params)?;
+        resolve_json_behavior(scope, on_error, on_error_fallback, &returning_st, params)?;
+    let rt = json_returning_resolved(&returning_st);
     Ok((
         RExpr::JsonSqlFn {
             kind,
@@ -163,7 +162,7 @@ pub(crate) fn resolve_json_sql_fn(
             path: Box::new(rpath),
             passing: passing.into_boxed_slice(),
             passing_names: passing_names.into_boxed_slice(),
-            returning: returning_st,
+            returning: Box::new(returning_st),
             decimal: None,
             wrapper,
             on_empty,
@@ -171,8 +170,22 @@ pub(crate) fn resolve_json_sql_fn(
             on_empty_default: on_empty_default.map(Box::new),
             on_error_default: on_error_default.map(Box::new),
         },
-        resolved_type_of(returning_st),
+        rt,
     ))
+}
+
+/// A SQL/JSON RETURNING type as a resolved type: a scalar's, or a scalarless built-in's entry
+/// (builtin-registration.md §3.6 item 5).
+pub(crate) fn json_returning_resolved(t: &Type) -> ResolvedType {
+    match t {
+        Type::Scalar(s) => resolved_type_of(*s),
+        Type::Host(h) => ResolvedType::Host(
+            h.entry
+                .clone()
+                .expect("a RETURNING type names a built-in type"),
+        ),
+        _ => unreachable!("a RETURNING type is a built-in scalar or scalarless type"),
+    }
 }
 
 /// Resolve an `ON EMPTY` / `ON ERROR` clause → its behavior (`fallback` when the clause is absent)
@@ -188,7 +201,7 @@ pub(crate) fn resolve_json_behavior(
     scope: &Scope,
     clause: Option<&JsonBehavior>,
     fallback: JsonOnBehavior,
-    returning: ScalarType,
+    returning: &Type,
     params: &mut ParamTypes,
 ) -> Result<(JsonOnBehavior, Option<RExpr>)> {
     let Some(clause) = clause else {
@@ -213,12 +226,12 @@ pub(crate) fn resolve_json_behavior(
             e
         }
     })?;
-    let (r, ty) = resolve(scope, expr, Some(returning), &mut AggCtx::Forbidden, params)?;
-    let target = resolved_type_of(returning);
+    let target = json_returning_resolved(returning);
+    let (r, ty) = resolve_under(scope, expr, &target, &mut AggCtx::Forbidden, params)?;
     let r = match ty {
         ResolvedType::Null | ResolvedType::Jsonb => r,
         _ if ty == target => r,
-        ResolvedType::Bool if returning != ScalarType::Int32 => RExpr::JsonImage {
+        ResolvedType::Bool if *returning != Type::Scalar(ScalarType::Int32) => RExpr::JsonImage {
             func: JsonImageFunc::ToJsonb,
             args: vec![r],
             ty: ResolvedType::Bool,
@@ -226,7 +239,7 @@ pub(crate) fn resolve_json_behavior(
         _ => {
             let cast = Expr::Cast {
                 inner: Box::new(expr.clone()),
-                type_name: returning.canonical_name().to_string(),
+                type_name: returning.canonical_name(),
                 type_mod: None,
                 pos: SrcPos::NONE,
                 cast_pos: SrcPos::NONE,
@@ -324,6 +337,7 @@ pub(crate) fn resolve_json_passing(
             trap: TrapClass::May,
             temporal: None,
             kreg: None,
+            to_entry: None,
         };
         if let Some(enc) = &p.encoding {
             if !ty.is_bytea() {
@@ -481,7 +495,7 @@ pub(crate) fn apply_json_behavior(
     clause: JsonClause,
     defaults: JsonDefaults<'_>,
     underlying: EngineError,
-    returning: ScalarType,
+    returning: &Type,
     env: &EvalEnv,
     meter: &mut Meter,
 ) -> Result<Value> {
@@ -494,19 +508,18 @@ pub(crate) fn apply_json_behavior(
             let expr = expr.expect("a DEFAULT behavior carries its expression");
             match expr.eval(defaults.row, env, meter)? {
                 Value::Jsonb(node) if !returning.is_jsonb() => {
-                    coerce_json_member(&node, &Type::Scalar(returning), Typmod::NONE, env, meter)
-                        .map_err(|e| {
-                            if !is_sqljson_error(&e) {
-                                return e;
-                            }
-                            EngineError::new(
+                    coerce_json_member(&node, returning, Typmod::NONE, env, meter).map_err(|e| {
+                        if !is_sqljson_error(&e) {
+                            return e;
+                        }
+                        EngineError::new(
                         SqlState::DatatypeMismatch,
                         format!(
                             "could not coerce ON {name} expression (DEFAULT) to the RETURNING type"
                         ),
                     )
                     .with_detail(Some(e.message.clone()))
-                        })
+                    })
                 }
                 v => Ok(v),
             }
@@ -529,11 +542,11 @@ pub(crate) fn apply_json_behavior(
 /// other scalar coerces the node's `->>`-style text through the cast machinery.
 pub(crate) fn json_node_as_returning(
     node: JsonNode,
-    returning: ScalarType,
+    returning: &Type,
     env: &EvalEnv,
     meter: &mut Meter,
 ) -> Result<Value> {
-    coerce_json_member(&node, &Type::Scalar(returning), Typmod::NONE, env, meter)
+    coerce_json_member(&node, returning, Typmod::NONE, env, meter)
 }
 
 /// Apply the SQL/JSON query-function semantics (JSON_VALUE / JSON_QUERY) to an evaluated sequence.
@@ -542,7 +555,7 @@ pub(crate) fn json_node_as_returning(
 pub(crate) fn eval_json_sql_result(
     kind: JsonSqlKind,
     seq: Vec<Cow<'_, JsonNode>>,
-    returning: ScalarType,
+    returning: &Type,
     decimal: Option<DecimalTypmod>,
     wrapper: JsonWrapper,
     on_empty: JsonOnBehavior,
@@ -602,7 +615,7 @@ pub(crate) fn eval_json_sql_result(
                 decimal,
                 ..Typmod::NONE
             };
-            match coerce_json_member(item, &Type::Scalar(returning), tm, env, meter) {
+            match coerce_json_member(item, returning, tm, env, meter) {
                 Ok(v) => Ok(v),
                 Err(e) if is_sqljson_error(&e) => apply_json_behavior(
                     on_error,
@@ -729,6 +742,16 @@ pub(crate) fn coerce_json_member(
                 rexpr.eval(&[], env, meter)
             }
         },
+        // A built-in type with no scalar member (uuid) reads the text by its input
+        // (builtin-registration.md §3.6 item 5).
+        Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.scalarless_builtin()) => {
+            match json::node_to_text(node) {
+                None => Ok(Value::Null),
+                Some(text) => {
+                    crate::host_type::parse_host(h.entry.as_ref().expect("a bound built-in"), &text)
+                }
+            }
+        }
         _ => Err(EngineError::new(
             SqlState::FeatureNotSupported,
             "a composite/array record column is not supported yet",
@@ -745,10 +768,10 @@ pub(crate) fn coerce_json_member(
 pub(crate) type JtAssign = Vec<(usize, Value)>;
 
 /// Build a synthetic `JSON_TABLE` output column.
-pub(crate) fn jt_column(name: &str, ty: ScalarType, decimal: Option<DecimalTypmod>) -> Column {
+pub(crate) fn jt_column(name: &str, ty: Type, decimal: Option<DecimalTypmod>) -> Column {
     Column {
         name: name.to_string(),
-        ty: Type::Scalar(ty),
+        ty,
         decimal,
         varchar_len: None,
         temporal: None,
@@ -766,11 +789,11 @@ pub(crate) fn jt_column(name: &str, ty: ScalarType, decimal: Option<DecimalTypmo
     }
 }
 
-/// Resolve a `JSON_TABLE` column type name → its scalar type (a composite → `0A000`, an unknown
-/// name → `42704`).
-pub(crate) fn jt_scalar_type(db: &Engine, type_name: &str) -> Result<ScalarType> {
-    if let Some(st) = ScalarType::from_name(type_name) {
-        Ok(st)
+/// Resolve a `JSON_TABLE` column type name → its built-in type (a scalar, or a scalarless
+/// built-in's entry; a composite → `0A000`, an unknown name → `42704`).
+pub(crate) fn jt_scalar_type(db: &Engine, type_name: &str) -> Result<Type> {
+    if let Some(t) = Type::builtin_named(type_name) {
+        Ok(t)
     } else if db.composite_type(type_name).is_some() || db.enum_type(type_name).is_some() {
         Err(EngineError::new(
             SqlState::FeatureNotSupported,
@@ -855,7 +878,7 @@ pub(crate) fn expand_jt_level(
                         row: &[],
                     };
                     let v = eval_jt_regular(
-                        item, path, vars, *query, *returning, *decimal, *wrapper, *on_empty,
+                        item, path, vars, *query, returning, *decimal, *wrapper, *on_empty,
                         *on_error, jd, env, meter,
                     )?;
                     local.push((*idx, v));
@@ -867,7 +890,7 @@ pub(crate) fn expand_jt_level(
                     on_error,
                 } => {
                     let casing = env.exec.session.env.property();
-                    let v = eval_jt_exists(item, path, vars, casing, *returning, *on_error, meter)?;
+                    let v = eval_jt_exists(item, path, vars, casing, returning, *on_error, meter)?;
                     local.push((*idx, v));
                 }
                 JtCol::Nested { .. } => {}
@@ -932,7 +955,7 @@ pub(crate) fn eval_jt_regular(
     path: &str,
     vars: crate::jsonpath::Vars<'_>,
     query: bool,
-    returning: ScalarType,
+    returning: &Type,
     decimal: Option<DecimalTypmod>,
     wrapper: JsonWrapper,
     on_empty: JsonOnBehavior,
@@ -976,7 +999,7 @@ pub(crate) fn eval_jt_exists(
     path: &str,
     vars: crate::jsonpath::Vars<'_>,
     casing: Option<&crate::collation::PropertyTable>,
-    returning: ScalarType,
+    returning: &Type,
     on_error: JsonOnBehavior,
     meter: &mut Meter,
 ) -> Result<Value> {

@@ -37,7 +37,7 @@ function layoutWidth(w: number, param: number): number {
   return 0;
 }
 
-for (const row of SCALAR_LAYOUTS) {
+function setLayoutRow(row: ScalarLayoutRow): void {
   const info = LAYOUT_CLASSES.find((c) => c.name === row.class);
   if (info === undefined) throw new Error(`layout_gen.ts names an unknown class ${row.class}`);
   LAYOUT_ROW.set(row.id, row);
@@ -46,6 +46,28 @@ for (const row of SCALAR_LAYOUTS) {
   const key = layoutWidth(info.keyWidth, row.param);
   BODY_WIDTH.set(row.id, body);
   KEY_WIDTH.set(row.id, key);
+}
+
+// A built-in type with no scalar member (uuid, bytea) keeps its row here under its own name, read
+// only by its entry; its uses store through its class's carrier (builtin-registration.md §3.6
+// item 5), whose rows below are the classes' own, with the class's rules and no type.
+for (const row of SCALAR_LAYOUTS) setLayoutRow(row);
+for (const [id, cls, param] of [
+  ["bytes", "bytes", 16],
+  ["varbytes", "varbytes", 0],
+] as const) {
+  setLayoutRow({
+    id,
+    class: cls,
+    param,
+    equality: RULE_CLASS,
+    order: RULE_CLASS,
+    key: RULE_CLASS,
+    category: "U",
+    preferred: false,
+    family: "",
+    role: false,
+  });
 }
 
 // scalarLayout returns this scalar's layout row, or undefined for a name with none.

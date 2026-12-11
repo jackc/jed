@@ -56,8 +56,8 @@ impl Engine {
             .with_position(pos.0)
         };
         if let Some(base) = name.strip_suffix("[]") {
-            let elem = match ScalarType::from_name(base) {
-                Some(s) => Type::of_scalar(s),
+            let elem = match Type::builtin_named(base) {
+                Some(t) => t,
                 None => self
                     .read_snap()
                     .user_type(base)
@@ -77,9 +77,8 @@ impl Engine {
             let elem = crate::range::element_scalar(rdesc);
             return Ok((Type::Range(Box::new(Type::Scalar(elem))), Typmod::NONE));
         }
-        if ScalarType::from_name(name).is_some() {
-            let (s, tm) = resolve_type_and_typmod(name, type_mod)?;
-            return Ok((Type::of_scalar(s), tm));
+        if Type::builtin_named(name).is_some() {
+            return resolve_builtin_decl(name, type_mod);
         }
         match self.read_snap().user_type(name) {
             Some(ut) => {

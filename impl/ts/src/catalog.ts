@@ -20,7 +20,6 @@ import {
   type HostSig,
   type HostTypeEntry,
   placeholderEntry,
-  bodyPreloadedOfScalar,
 } from "./host_type.ts";
 import { engineError } from "./errors.ts";
 
@@ -631,7 +630,7 @@ export type ColType =
   // `host`, when set, says this is a HOST type (spec/design/host-types.md §8): `scalar` is the carrier
   // of the class this use stores in (hostUseColType) — the codec, leaf regions, keys and statistics
   // treat the value as that built-in type's — and the decode entry points wrap each value in a host
-  // value of this entry (its registered form). `hostWidth` is a bytes(n) use's n (scalar "uuid"), 0
+  // value of this entry (its registered form). `hostWidth` is a bytes(n) use's n (scalar "bytes"), 0
   // otherwise. The use's class may differ from the entry's under a class rule (layout-classes.md
   // §13.7 7i): every byte rule reads the use's class here, never the entry's.
   | {
@@ -660,8 +659,9 @@ export type ColType =
   | { kind: "enum"; t: EnumType };
 
 // hostColType is a host type's storage type: its class's carrier scalar for every byte rule
-// (host-types.md §8) — i16/i32/i64, uuid for bytes(n) (its width read from the entry wherever a width
-// is taken, hostBytesWidth), bytea for varbytes — with the entry the codec wraps decoded values in.
+// (host-types.md §8) — i16/i32/i64, the bytes carrier for bytes(n) (its width read from the entry
+// wherever a width is taken, hostBytesWidth), the varbytes carrier for varbytes — with the entry the
+// codec wraps decoded values in.
 export function hostColType(e: HostTypeEntry): ColType {
   // An inline preloaded type (every built-in scalar but uuid and bytea) stores as its own scalar
   // (layout-classes.md §13.7).
@@ -687,7 +687,7 @@ export function hostUseColType(e: HostTypeEntry, l: { classCode: number; width: 
     scalar,
     fixedDec: undefined,
     host: e,
-    hostWidth: scalar === "uuid" ? l.width : 0,
+    hostWidth: scalar === "bytes" ? l.width : 0,
   };
 }
 
@@ -695,7 +695,7 @@ export function hostUseColType(e: HostTypeEntry, l: { classCode: number; width: 
 // type registers no opclass of its own and the use's class has a constant key width (int*, bool,
 // bytes(n); host-types.md §8 "A use's class").
 export function colTypeGistScalar(ct: ColType & { kind: "scalar" }, e: HostTypeEntry): boolean {
-  return !e.ownGist() && ct.scalar !== "bytea";
+  return !e.ownGist() && ct.scalar !== "varbytes";
 }
 
 // checkHostUse is the class error of a value of ct's host type that the class its use stores in
@@ -712,7 +712,7 @@ export function checkHostUse(ct: ColType, v: Value): void {
         `value out of range for type ${ct.host.name}`,
       );
     }
-  } else if (s === "uuid") {
+  } else if (s === "bytes") {
     const m = v.body?.length ?? 0;
     if (m !== ct.hostWidth) {
       throw engineError(
@@ -731,7 +731,7 @@ export function hostUseFits(ct: ColType, v: Value): boolean {
   const s = ct.scalar;
   if (s === "i16" || s === "i32" || s === "i64")
     return v.int === undefined || scalarInRange(s, v.int);
-  if (s === "uuid") return (v.body?.length ?? 0) === ct.hostWidth;
+  if (s === "bytes") return (v.body?.length ?? 0) === ct.hostWidth;
   return true;
 }
 
@@ -747,11 +747,9 @@ function scalarInRange(s: "i16" | "i32" | "i64", n: bigint): boolean {
   }
 }
 
-// scalarColType is a built-in scalar's storage type; the scalar a body-held preloaded type's catalog
-// family names ("uuid", "bytea") is that type's host storage type (host-types.md §2.2).
+// scalarColType is a built-in scalar's storage type (a class carrier's, "bytes" or "varbytes", with
+// no entry: builtin-registration.md §3.6 item 5).
 export function scalarColType(s: ScalarType): ColType {
-  const p = bodyPreloadedOfScalar(s);
-  if (p !== null) return hostColType(p);
   return { kind: "scalar", scalar: s, fixedDec: undefined };
 }
 
@@ -762,7 +760,7 @@ export function colTypeHost(ct: ColType): HostTypeEntry | null {
 
 // hostBytesWidth is a bytes(n) host column's n, 0 for every other column type.
 export function hostBytesWidth(ct: ColType): number {
-  return ct.kind === "scalar" && ct.host !== undefined && ct.scalar === "uuid"
+  return ct.kind === "scalar" && ct.host !== undefined && ct.scalar === "bytes"
     ? (ct.hostWidth ?? 0)
     : 0;
 }

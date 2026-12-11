@@ -139,7 +139,7 @@ fn slot_family_name(v: ReservedView, i: usize) -> Option<&'static str> {
             _ => return None,
         }
     }
-    arg_family(&resolved_type_of(v.arg_types[i].scalar()))
+    arg_family(&builtin_sig_resolved(&v.arg_types[i]))
 }
 
 /// Bind registration view `v`'s polymorphic slots over the call's arguments (`args`, resolved to
@@ -304,10 +304,11 @@ fn adapt_poly_constants(
 }
 
 /// The result type registration view `v` decides over argument types `tys` (in its call order): its
-/// fixed type, or its rule's (promoted, same_as_input) over the arguments.
-pub(crate) fn reserved_result(v: ReservedView, tys: &[ResolvedType]) -> ScalarType {
+/// fixed type (a scalar member's, or a scalarless built-in's entry: builtin-registration.md §3.6
+/// item 5), or its rule's (promoted, same_as_input) over the arguments.
+pub(crate) fn reserved_result(v: ReservedView, tys: &[ResolvedType]) -> ResolvedType {
     let Some(g) = v.generic else {
-        return v.decl.result.scalar();
+        return builtin_sig_resolved(&v.decl.result);
     };
     match &g.rule {
         GenResultRule::Promoted => {
@@ -316,10 +317,10 @@ pub(crate) fn reserved_result(v: ReservedView, tys: &[ResolvedType]) -> ScalarTy
                 .iter()
                 .position(|sl| sl.kind == GenSlotKind::Family)
                 .expect("a promoted result has a family slot");
-            resolved_scalar_type(&tys[i])
+            resolved_type_of(resolved_scalar_type(&tys[i]))
         }
-        GenResultRule::SameAs(i) => resolved_scalar_type(&tys[*i]),
-        GenResultRule::Fixed(sl) => sl.sig.scalar(),
+        GenResultRule::SameAs(i) => resolved_type_of(resolved_scalar_type(&tys[*i])),
+        GenResultRule::Fixed(sl) => builtin_sig_resolved(&sl.sig),
         GenResultRule::Poly(_) => unreachable!("a polymorphic result is bind_reserved_call's"),
     }
 }
@@ -424,11 +425,11 @@ pub(crate) fn settle_reserved_call(
             continue;
         };
         if literal || matches!(args[i], Expr::Param(_, _)) {
-            let (r, rt) = resolve(scope, &args[i], Some(st), agg, params)?;
+            let (r, rt) = resolve_under(scope, &args[i], &st, agg, params)?;
             rargs[i] = r;
             tys[i] = rt;
         } else {
-            tys[i] = resolved_type_of(st);
+            tys[i] = st;
         }
     }
     // A bare literal no slot read by its own input above is the constant it is as written
@@ -449,14 +450,16 @@ pub(crate) fn settle_reserved_call(
     let (result, rt) = match v.generic.map(|g| &g.rule) {
         Some(GenResultRule::Poly(kind)) => {
             let rt = poly_result_type(polymorphic_slot_name(*kind), &elem)?;
-            (resolved_to_scalar(&rt), rt)
+            (kernel_result_scalar(&rt), rt)
         }
         Some(GenResultRule::Fixed(sl)) if sl.ctype.is_some() => {
             (None, sl.ctype.clone().expect("a container result"))
         }
         _ => {
-            let result = reserved_result(v, &tys);
-            (Some(result), resolved_type_of(result))
+            // A scalarless built-in result (uuid, bytea) is its entry; the kernel node carries its
+            // class carrier (builtin-registration.md §3.6 item 5).
+            let rt = reserved_result(v, &tys);
+            (kernel_result_scalar(&rt), rt)
         }
     };
     if !form.identity() {
@@ -508,7 +511,7 @@ fn layout_reserved_args(
                 let sl = &slots[p];
                 otys[p] = match &sl.ctype {
                     Some(ct) => ct.clone(),
-                    None => resolved_type_of(sl.sig.scalar()),
+                    None => builtin_sig_resolved(&sl.sig),
                 };
                 value_to_rexpr(&decl.defaults[p - first])
             })
@@ -699,12 +702,19 @@ mod tests {
                     assert_eq!(sl.name(), o.result, "{}({}): result", o.name, names());
                     continue;
                 }
-                assert_eq!(
-                    reserved_result(ReservedView::decl(e), &tys),
-                    scalar_result_type(o.result, &tys),
-                    "{}({}): result",
+                // A scalarless built-in result (uuid) is its entry.
+                let want = match crate::host_type::scalarless_builtin_named(o.result) {
+                    Some(be) => ResolvedType::Host(be.clone()),
+                    None => resolved_type_of(scalar_result_type(o.result, &tys)),
+                };
+                let got = reserved_result(ReservedView::decl(e), &tys);
+                assert!(
+                    got == want,
+                    "{}({}): result {} want {}",
                     o.name,
-                    names()
+                    names(),
+                    got.type_name(),
+                    want.type_name()
                 );
             }
         }

@@ -95,7 +95,6 @@ import {
   collatedArrayCmp,
   collatedCmp,
   countNulls,
-  decodeByteaLiteral,
   decodeText,
   encodeBytea,
   dateClockValue,
@@ -167,7 +166,6 @@ import {
 import {
   inRange,
   isBool,
-  isBytea,
   isDecimal,
   isFloat,
   isInteger,
@@ -179,7 +177,6 @@ import {
   isBpchar,
   isTimestamp,
   isTimestamptz,
-  isUuid,
 } from "./types.ts";
 import {
   age,
@@ -211,6 +208,7 @@ import { checkGenericResult } from "./host_signature.ts";
 import { convertMembershipValues, evalHostArrayCast } from "./host_resolve.ts";
 import {
   BYTEA_HOST,
+  type HostTypeEntry,
   UUID_HOST,
   hostOutput,
   isByteaValue,
@@ -245,7 +243,6 @@ import {
   badNullValueTreatment as jsonBadNullValueTreatment,
   nullValueRaised as jsonNullValueRaised,
   getField,
-  getIndex,
   getRootIndex,
   getPath,
   pathStepIndex,
@@ -923,6 +920,9 @@ function applyCast(e: Of<"cast">, v0: Value, env: EvalEnv, m: Meter): Value {
   }
   // Any scalar → text (casts.toml, types.md §5): the type's own output form, timestamptz in the
   // session zone.
+  // A cast into a preloaded type with no scalar member (uuid ⇄ bytea): its target is the entry
+  // (builtin-registration.md §3.6 item 5).
+  if (e.to !== undefined) return castBetweenByteClasses(v, e.to);
   const out = isText(e.target)
     ? textValue(scalarToText(v, env, m))
     : e.temporal !== null
@@ -1062,6 +1062,7 @@ function convertArrayCast(e: Of<"arrayCast">, v: Value, env: EvalEnv, m: Meter):
     throw new Error("an array→array element cast has a scalar target element");
   }
   const scalar = e.toElem.scalar;
+  const toHost = e.toElem.host ?? null;
   const elements = v.elements.map((el0) => {
     if (el0.kind === "null") return nullValue();
     // A bpchar element (bpchar.md §6): to text strips, to bpchar keeps, to any other type reads its
@@ -1073,6 +1074,9 @@ function convertArrayCast(e: Of<"arrayCast">, v: Value, env: EvalEnv, m: Meter):
     }
     if (isText(scalar)) return textValue(scalarToText(el, env, m));
     if (isBpchar(scalar)) return bpcharValue(scalarToText(el, env, m));
+    // A scalarless built-in element target (bytea[] ⇄ uuid[]): its entry is the target
+    // (builtin-registration.md §3.6 item 5).
+    if (toHost !== null) return castBetweenByteClasses(el, toHost);
     return evalCast(el, scalar, null);
   });
   const out: Value = { kind: "array", dims: v.dims, lbounds: v.lbounds, elements };
@@ -3059,7 +3063,7 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     const b0 = vals[1]!;
     if (a0.kind === "int" && b0.kind === "int") {
       const g = gcdBigint(a0.int, b0.int);
-      if (!inRange(e.result, g)) throw overflow(e.result);
+      if (!inRange(e.result!, g)) throw overflow(e.result!);
       return intValue(g);
     }
     const toDec = (v: Value): Decimal =>
@@ -3073,7 +3077,7 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     const b0 = vals[1]!;
     if (a0.kind === "int" && b0.kind === "int") {
       const l = lcmBigint(a0.int, b0.int);
-      if (!inRange(e.result, l)) throw overflow(e.result);
+      if (!inRange(e.result!, l)) throw overflow(e.result!);
       return intValue(l);
     }
     const toDec = (v: Value): Decimal =>
@@ -3147,7 +3151,7 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     if (e.func === "pow") {
       // pow(x, y): both operands are float (promoted to one width at resolve); result f64.
       const v1 = vals[1] as { value: number };
-      return evalFloatPow(v0.value, v1.value, e.result);
+      return evalFloatPow(v0.value, v1.value, e.result!);
     }
     if (e.func === "atan2") {
       // atan2(y, x): y is vals[0], x is vals[1] (both widened to f64). Quadrant-aware; no trap.
@@ -3156,7 +3160,7 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     }
     // round(x, n): n is an int operand; the unary funcs ignore it.
     const places = vals.length > 1 ? Number((vals[1] as { int: bigint }).int) : 0;
-    return evalFloatFunc(e.func, v0.value, places, e.result);
+    return evalFloatFunc(e.func, v0.value, places, e.result!);
   }
   if (e.func === "abs") {
     if (v0.kind === "int" || v0.kind === "host") {
@@ -3167,10 +3171,10 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
       if (n < 0n) n = -n;
       const hostResult = e.kreg?.hostResult ?? null;
       if (hostResult !== null) {
-        if (!inRange(e.result, n)) throw hostResult.outOfRange();
+        if (!inRange(e.result!, n)) throw hostResult.outOfRange();
         return kernelHostInt(e.kreg!, n);
       }
-      if (!inRange(e.result, n)) throw overflow(e.result);
+      if (!inRange(e.result!, n)) throw overflow(e.result!);
       return intValue(n);
     }
     return decimalValue((v0 as { dec: Decimal }).dec.abs());
@@ -4550,6 +4554,24 @@ export function applyFloatConv(c: FloatConv, v: Value): Value {
   };
 }
 
+// castBetweenByteClasses is an intrinsic cast between the bytes(n) and varbytes classes' preloaded
+// types (uuid ⇄ bytea, jed casts PG lacks; casts.toml, types.md §14) into target h: the source's raw
+// bytes, exactly n of them into bytes(n); any other length traps 22P02 (the wrong-width body — no
+// PG code to match).
+export function castBetweenByteClasses(v: Value, h: HostTypeEntry): Value {
+  if (v.kind !== "host" || v.body === undefined) {
+    throw new Error("BUG: a byte-class cast over a value with no body");
+  }
+  const body = v.body;
+  if (h.cls === "bytes" && body.length !== h.width) {
+    throw engineError(
+      "invalid_text_representation",
+      `invalid length for type ${h.name}: ${body.length} bytes (expected ${h.width})`,
+    );
+  }
+  return { kind: "host", type: h.name, body, entry: h };
+}
+
 export function evalCast(v: Value, target: ScalarType, typmod: DecimalTypmod | null): Value {
   // The JSON cast matrix (spec/design/json.md §6.1): text → json validates + stores verbatim
   // (22P02 on malformed); text → jsonb parses + canonicalizes.
@@ -4559,10 +4581,9 @@ export function evalCast(v: Value, target: ScalarType, typmod: DecimalTypmod | n
       return jsonValue(v.text);
     }
     if (isJsonb(target)) return jsonbValue(jsonbIn(v.text));
-    // text → interval / bytea (types.md §5): the literal's own input per row — parseInterval
-    // (22007/22008) and the bytea input — `\x` hex or escape format (22P02).
+    // text → interval (types.md §5): the literal's own input per row — parseInterval
+    // (22007/22008). text → bytea is the entry's I/O cast (a compositeCast node).
     if (isInterval(target)) return intervalValue(parseInterval(v.text));
-    if (isBytea(target)) return byteaValue(decodeByteaLiteral(v.text));
     // text → numeric/boolean (the runtime-text-cast slice, grammar.md §36): the same per-row
     // coercion the `type 'string'` literal folds at resolve, run here over the runtime string. The
     // resolver admits only int/decimal/float/bool targets for a text source
@@ -4576,26 +4597,9 @@ export function evalCast(v: Value, target: ScalarType, typmod: DecimalTypmod | n
     // An int target (i16/i32/i64): parseIntLiteral range-checks against target (22003).
     return intValue(parseIntLiteral(v.text, target));
   }
-  // uuid → bytea (the 16 raw bytes) — jed's intrinsic cast bound to the preloaded uuid type
-  // (host-types.md §2.2, types.md §14). uuid → text is scalarToText.
-  if (v.kind === "host" && v.body !== undefined && v.entry === UUID_HOST) {
-    if (isBytea(target)) return byteaValue(v.body);
-    throw new Error("BUG: resolver rejects this uuid cast target");
-  }
-  // bytea → uuid (the uuid cast slice — a jed cast PG lacks): exactly 16 raw bytes; any other length
-  // traps 22P02 (the wrong-width body — no PG code to match).
-  if (v.kind === "host" && v.body !== undefined && v.entry === BYTEA_HOST) {
-    if (isUuid(target)) {
-      const body = v.body;
-      if (body.length !== 16) {
-        throw engineError(
-          "invalid_text_representation",
-          `invalid length for type uuid: ${body.length} bytes (expected 16)`,
-        );
-      }
-      return uuidHostValue(body);
-    }
-    throw new Error("BUG: resolver rejects this bytea cast target");
+  // uuid ⇄ bytea is castBetweenByteClasses (each target is its entry, which has no scalar member).
+  if (v.kind === "host" && (v.entry === UUID_HOST || v.entry === BYTEA_HOST)) {
+    throw new Error("BUG: resolver rejects this uuid or bytea cast target");
   }
   // json → jsonb re-parses + canonicalizes; json → json is the identity (json → text is
   // scalarToText: the identity on the verbatim bytes).

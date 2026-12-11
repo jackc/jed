@@ -25,7 +25,6 @@ import {
   type RExpr,
   type ResolvedType,
   regexFuncNode,
-  resolvedToScalar,
   type JsonAggFlags,
   type JsonPathFnKind,
   type ScalarFuncName,
@@ -37,12 +36,15 @@ import type { PathSetMode } from "./json.ts";
 import { elementScalar, rangeByName } from "./range.ts";
 import type { HostFunctionSpec, Volatility } from "./extension.ts";
 import {
+  builtinSigNamed,
   type HostSig,
   type HostTypeEntry,
   hostIntValueOf,
-  sigIsHost,
+  sigEqual,
+  sigIsRegistered,
   sigName,
 } from "./host_type.ts";
+import { sigOfResolved, sigResolved } from "./host_resolve.ts";
 import {
   ENGINE_KERNEL_ROWS,
   type EngineKernelColumn,
@@ -61,8 +63,8 @@ import type { LayoutClass } from "./layout_gen.ts";
 import type { AggregateDesc, OperatorDesc, WindowDesc } from "./operators.ts";
 import type { ReservedTier } from "./reserved_tier.ts";
 import { regexMatchNode } from "./resolve.ts";
-import { type ParamTypes, resolvedTypeOf, rtName, type Scope } from "./scope.ts";
-import { promoteFloat, type ScalarType, scalarTypeFromName } from "./types.ts";
+import { type ParamTypes, rtName, type Scope } from "./scope.ts";
+import { promoteFloat, type ScalarType } from "./types.ts";
 import type { Value } from "./value.ts";
 
 export type { EngineKernelRow } from "./kernels_gen.ts";
@@ -140,8 +142,8 @@ export function describeSlot(s: KernelSlotRow): string {
 // one of its built-in types. A polymorphic slot admits no signature type (its kernel is not offered).
 export function slotAdmits(s: KernelSlotRow, t: HostSig): boolean {
   if (s.polymorphic !== undefined) return false;
-  if (sigIsHost(t)) return s.classes.includes(t.cls);
-  return s.builtins.includes(t);
+  if (sigIsRegistered(t)) return s.classes.includes(t.cls);
+  return s.builtins.includes(sigName(t));
 }
 
 // kernelNotOffered is the 0A000 for a registration (what) naming engine kernel k, which kernels.toml
@@ -213,7 +215,9 @@ function callArgList(c: KernelCall): RExpr[] {
 // to_char takes its operand's width too (formatting.md §6).
 function sfKernel(func: ScalarFuncName, fixed: ScalarType | null): KernelBinder {
   return (c) => {
-    const result = fixed ?? c.result!;
+    // A result with no scalar member (bytea's, uuid's: builtin-registration.md §3.6 item 5) leaves
+    // the node's result null.
+    const result = fixed ?? c.result;
     const args = callArgList(c);
     const tys = c.tys;
     let argWidth: ScalarType | undefined;
@@ -662,7 +666,7 @@ function operatorRowBinders(
     ["text_regex_imatch", regex(true)],
     ["any_is_null", isNull(false)],
     ["any_is_not_null", isNull(true)],
-    ["bytea_concat", sfKernel("bytea_concat", "bytea")],
+    ["bytea_concat", sfKernel("bytea_concat", null)],
     ["array_cat", arrayFn("array_cat")],
     ["array_append", arrayFn("array_append")],
     ["array_prepend", arrayFn("array_prepend")],
@@ -793,7 +797,7 @@ function operatorRowBinders(
 export interface RowKernel {
   readonly kernel: EngineKernelRow;
   readonly bind: KernelBinder;
-  readonly types: readonly ScalarType[] | null;
+  readonly types: readonly HostSig[] | null;
 }
 
 // attachRowKernels attaches each kernel's builtin entries to the rows of tier t they name, once per
@@ -837,15 +841,15 @@ function attachRowKernels(t: ReservedTier): Map<OperatorDesc, RowKernel[]> {
             attach(o, { kernel: k, bind, types: null });
           continue;
         }
-        const types: ScalarType[] = [];
+        const types: HostSig[] = [];
         let match = true;
         for (let j = 0; j < b.types.length; j++) {
-          const st = scalarTypeFromName(b.types[j]!);
-          if (st === undefined) {
+          const sig = builtinSigNamed(b.types[j]!);
+          if (sig === undefined) {
             throw new Error(`BUG: kernels.toml ${k.name} names unknown type ${b.types[j]}`);
           }
-          types.push(st);
-          match &&= familyMatches(o.argFamilies[j]!, resolvedTypeOf(st));
+          types.push(sig);
+          match &&= familyMatches(o.argFamilies[j]!, sigResolved(sig));
         }
         // A row narrowed to exact argument types (catalog.toml arg_types) runs at those alone.
         if (match && (o.argTypes === undefined || sameStrings(o.argTypes, b.types))) {
@@ -911,11 +915,11 @@ function attachWindowKernel(
   if (plan === undefined) throw new Error(`BUG: window kernel ${k.name} has no window plan`);
   let result: ResolvedType | null = null;
   if (k.result.polymorphic === undefined) {
-    const st = scalarTypeFromName(k.result.builtins[0]!);
-    if (st === undefined) {
+    const sig = builtinSigNamed(k.result.builtins[0]!);
+    if (sig === undefined) {
       throw new Error(`BUG: window kernel ${k.name} returns unknown type ${k.result.builtins[0]}`);
     }
-    result = resolvedTypeOf(st);
+    result = sigResolved(sig);
   }
   const wk: WindowKernel = { kernel: k, arity: k.args.length, plan, result };
   for (const b of k.builtin) {
@@ -1042,7 +1046,7 @@ export const AGGREGATE_KERNEL_PLANS: ReadonlyMap<string, AggregateKernelPlan> = 
 // type when array.
 export interface KernelArgSlot {
   readonly poly: string | undefined;
-  readonly types: readonly ScalarType[];
+  readonly types: readonly HostSig[];
   readonly array: boolean;
 }
 
@@ -1053,7 +1057,7 @@ export interface KernelArgSlot {
 // (resultPoly, its pseudo-type), the result type it fixes. Its state is the engine's (§8 item 12 (a)).
 export interface AggregateKernel {
   readonly kernel: EngineKernelRow;
-  readonly types: readonly ScalarType[] | null;
+  readonly types: readonly HostSig[] | null;
   readonly acc: AggregateKernelPlan;
   readonly result: ResolvedType | null;
   readonly resultPoly: string | undefined;
@@ -1065,22 +1069,22 @@ export interface AggregateKernel {
 // of one.
 function kernelTypeOf(kernel: string, name: string): ResolvedType {
   const array = name.endsWith("[]");
-  const st = scalarTypeFromName(array ? name.slice(0, -2) : name);
-  if (st === undefined) throw new Error(`BUG: kernels.toml ${kernel} names unknown type ${name}`);
-  const t = resolvedTypeOf(st);
+  const sig = builtinSigNamed(array ? name.slice(0, -2) : name);
+  if (sig === undefined) throw new Error(`BUG: kernels.toml ${kernel} names unknown type ${name}`);
+  const t = sigResolved(sig);
   return array ? { kind: "array", elem: t } : t;
 }
 
 // newKernelArgSlot is kernel's argument slot s (kernels.toml: a pseudo-type, or types each a scalar
 // id or, all of them, an array of one, "f64[]").
 function newKernelArgSlot(kernel: string, s: KernelSlotRow): KernelArgSlot {
-  const types: ScalarType[] = [];
+  const types: HostSig[] = [];
   let array = false;
   for (const b of s.builtins) {
     array = b.endsWith("[]");
-    const st = scalarTypeFromName(array ? b.slice(0, -2) : b);
-    if (st === undefined) throw new Error(`BUG: kernels.toml ${kernel} names unknown type ${b}`);
-    types.push(st);
+    const sig = builtinSigNamed(array ? b.slice(0, -2) : b);
+    if (sig === undefined) throw new Error(`BUG: kernels.toml ${kernel} names unknown type ${b}`);
+    types.push(sig);
   }
   return { poly: s.polymorphic, types, array };
 }
@@ -1120,13 +1124,13 @@ function attachAggregateKernel(
       push(hand, b.name, { kernel: k, types: null, acc, result, resultPoly, slots });
       continue;
     }
-    let types: ScalarType[] | null = null;
+    let types: HostSig[] | null = null;
     if (!b.families) {
       types = b.types.map((name) => {
-        const st = scalarTypeFromName(name);
-        if (st === undefined)
+        const sig = builtinSigNamed(name);
+        if (sig === undefined)
           throw new Error(`BUG: kernels.toml ${k.name} names unknown type ${name}`);
-        return st;
+        return sig;
       });
     }
     for (const a of t.aggregates) {
@@ -1134,7 +1138,7 @@ function attachAggregateKernel(
       if (types === null) {
         if (a.argFamilies.every((f, j) => f === b.types[j]))
           push(aggregates, a, { kernel: k, types: null, acc, result, resultPoly, slots: null });
-      } else if (familyMatches(a.argFamilies[0]!, resolvedTypeOf(types[0]!))) {
+      } else if (familyMatches(a.argFamilies[0]!, sigResolved(types[0]!))) {
         push(aggregates, a, { kernel: k, types, acc, result, resultPoly, slots: null });
       }
     }
@@ -1154,8 +1158,10 @@ export function aggregateKernelAt(
   if (t.aggregateKernels === null) attachRowKernels(t);
   const kernels = t.aggregateKernels!.get(a) ?? NO_AGGREGATE_KERNELS;
   if (kernels.length === 1 && kernels[0]!.types === null) return kernels[0]!;
-  const st = ty.kind === "int" || ty.kind === "float" ? ty.ty : undefined;
-  for (const ak of kernels) if (ak.types !== null && ak.types[0] === st) return ak;
+  const sig = sigOfResolved(ty);
+  for (const ak of kernels) {
+    if (ak.types !== null && sig !== null && sigEqual(ak.types[0]!, sig)) return ak;
+  }
   throw new Error(`BUG: catalog aggregate ${a.name} has no kernel at ${JSON.stringify(ty)}`);
 }
 
@@ -1210,7 +1216,7 @@ function argSlotAdmits(s: KernelArgSlot, ty: ResolvedType): boolean {
     default:
       return false;
   }
-  return s.types.includes(st);
+  return s.types.some((t) => t === st);
 }
 
 // aggregateKernelAdmits reports whether a hand-resolved aggregate's kernel ak takes a call of
@@ -1273,7 +1279,10 @@ export function rowKernelAt(
     const types = rk.types;
     if (types === null) return rk;
     let match = types.length === tys.length;
-    for (let j = 0; match && j < tys.length; j++) match = resolvedToScalar(tys[j]!) === types[j];
+    for (let j = 0; match && j < tys.length; j++) {
+      const sig = sigOfResolved(tys[j]!);
+      match = sig !== null && sigEqual(sig, types[j]!);
+    }
     if (match) return rk;
   }
   return null;

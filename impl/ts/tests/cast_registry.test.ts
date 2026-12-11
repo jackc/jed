@@ -6,9 +6,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { castAppliesIn } from "../src/cast_registry.ts";
 import { lookupCast } from "../src/extension.ts";
-import type { HostSig } from "../src/host_type.ts";
+import { builtinSigNamed, type HostSig } from "../src/host_type.ts";
 import { createMemoryDatabase, Environment, EngineError } from "../src/lib.ts";
-import { scalarTypeFromName } from "../src/types.ts";
 import { decimalValue } from "../src/value.ts";
 import { Decimal } from "../src/decimal.ts";
 import { queryOutcome } from "./util.ts";
@@ -38,7 +37,8 @@ const BUILTIN_CAST_TYPES = [
 ];
 
 function sig(name: string): HostSig {
-  const s = scalarTypeFromName(name);
+  // A built-in with no scalar member (uuid, bytea) is its entry (builtin-registration.md §3.6 item 5).
+  const s = builtinSigNamed(name);
   if (s === undefined) throw new Error(`unknown type ${name}`);
   return s;
 }

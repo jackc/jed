@@ -411,6 +411,12 @@ impl DirWriter<'_> {
     pub(crate) fn sig_ref(self, out: &mut Vec<u8>, t: &SigType) {
         match t {
             SigType::Scalar(s) => self.type_ref(out, &Type::Scalar(*s), (None, None, None)),
+            // A scalarless built-in's signature is its preloaded entry (builtin-registration.md
+            // §3.6 item 5), referenced as its column type is.
+            SigType::Host(_) if t.scalarless_builtin().is_some() => {
+                let e = t.scalarless_builtin().expect("a scalarless built-in");
+                self.host_ref(out, &crate::host_type::HostTypeRef::of_entry(e));
+            }
             SigType::Host(h) => self.reference(
                 out,
                 &h.name,
@@ -885,10 +891,10 @@ impl TypeDirLoad {
             return Err(corrupt("a type modifier in a function signature"));
         }
         let s = &self.slots[i];
-        if s.preloaded
-            && let Some(sc) = s.entry.family_scalar()
-        {
-            return Ok(SigType::Scalar(sc));
+        if s.preloaded {
+            // A preloaded type's signature: its scalar member's, or a scalarless built-in's entry
+            // (builtin-registration.md §3.6 item 5).
+            return Ok(SigType::of_entry(&s.entry));
         }
         Ok(SigType::Host(Arc::new(HostIdent {
             name: s.ident.name.clone(),
@@ -900,6 +906,7 @@ impl TypeDirLoad {
                 gist: s.ident.flags & HOST_FLAG_GIST != 0,
                 kind: s.ident.flags & HOST_KIND_MASK,
             },
+            preloaded: false,
         })))
     }
 

@@ -1485,7 +1485,7 @@ pub(crate) struct LaneSig {
 pub(crate) fn lane_form_of(t: &SigType, hosts: &HostTypeRegistry) -> Option<LaneForm> {
     use crate::layout_gen::LayoutClass as C;
     let (class, stride) = match t {
-        SigType::Host(h) => match hosts.host_type(&h.name) {
+        SigType::Host(h) => match hosts.sig_host(h) {
             Some(e) => (e.class(), e.bytes_width().unwrap_or(0)),
             None => (h.layout.class(), h.layout.bytes_width().unwrap_or(0)),
         },
@@ -2077,7 +2077,7 @@ impl ExtensionRegistry {
     /// The registered entry of a host result type (`None` for a built-in one).
     pub(crate) fn result_entry(&self, result: &SigType) -> Option<crate::host_type::HostEntry> {
         match result {
-            SigType::Host(h) => self.hosts.host_type(&h.name).cloned(),
+            SigType::Host(h) => self.hosts.sig_host(h).cloned(),
             SigType::Scalar(_) => None,
         }
     }
@@ -2220,6 +2220,9 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
             return match v {
                 Value::Null => true,
                 Value::Host(hv) => hv.type_name() == h.name,
+                // The body-held preloaded types hold their values inline (uuid, bytea).
+                Value::Uuid(_) => h.name == crate::host_type::uuid_entry().name,
+                Value::Bytea(_) => h.name == crate::host_type::bytea_entry().name,
                 _ => false,
             };
         }
@@ -2237,8 +2240,6 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
         Value::Text(_) => ty == ScalarType::Text,
         Value::Bpchar(_) => ty == ScalarType::Bpchar,
         Value::Decimal(_) => ty == ScalarType::Decimal,
-        Value::Bytea(_) => ty == ScalarType::Bytea,
-        Value::Uuid(_) => ty == ScalarType::Uuid,
         Value::Timestamp(_) => ty == ScalarType::Timestamp,
         Value::Timestamptz(_) => ty == ScalarType::Timestamptz,
         Value::Date(_) => ty == ScalarType::Date,
@@ -2253,6 +2254,8 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
         | Value::Range(_)
         | Value::Enum(_)
         | Value::Host(_)
+        | Value::Uuid(_)
+        | Value::Bytea(_)
         | Value::Unfetched(_) => false,
     }
 }
@@ -2852,7 +2855,7 @@ impl ExtensionRegistry {
     /// registered (host-types.md §7, §8).
     pub(crate) fn persisted_sig(&self, t: &SigType) -> SigType {
         match t {
-            SigType::Host(h) => match self.hosts.host_type(&h.name) {
+            SigType::Host(h) => match self.hosts.sig_host(h) {
                 Some(e) => SigType::of_entry(e),
                 None => t.clone(),
             },
@@ -2863,7 +2866,7 @@ impl ExtensionRegistry {
     /// The registered entry of a host signature type (a placeholder when not registered).
     pub(crate) fn sig_entry(&self, t: &SigType) -> Option<crate::host_type::HostEntry> {
         match t {
-            SigType::Host(h) => Some(match self.hosts.host_type(&h.name) {
+            SigType::Host(h) => Some(match self.hosts.sig_host(h) {
                 Some(e) => e.clone(),
                 None => crate::host_type::HostTypeEntry::placeholder(
                     &h.name,

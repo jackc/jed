@@ -7,12 +7,12 @@ import type { DomainType, DomainUse, Table } from "./catalog.ts";
 import type { RExpr } from "./executor.ts";
 import type { Snapshot } from "./snapshot.ts";
 import { type EngineError, engineError } from "./errors.ts";
+import { builtinTypeNamed } from "./host_type.ts";
 import { rangeByName } from "./range.ts";
 import {
   type DecimalTypmod,
   type TemporalTypmod,
   type Type,
-  scalarTypeFromName,
   typeCanonicalName,
   hostTypmodOf,
   typeIsCollatable,
@@ -76,7 +76,7 @@ export function typeTarget(
 // isBuiltinTypeName reports whether a type name is a built-in (scalar or range) — a name that
 // resolves before any user-defined type does (domain.md §1).
 function isBuiltinTypeName(name: string): boolean {
-  return scalarTypeFromName(name) !== undefined || rangeByName(name) !== undefined;
+  return builtinTypeNamed(name) !== undefined || rangeByName(name) !== undefined;
 }
 
 // eraseDecl erases a declared type name naming a domain, or an array of one (domain.md §2). null
@@ -126,7 +126,7 @@ export function eraseDecl(
 // isDomainCastTarget reports whether a cast target names a domain or an array of one (domain.md §4).
 export function isDomainCastTarget(snap: Snapshot, typeName: string): boolean {
   const base = typeName.endsWith("[]") ? typeName.slice(0, -2) : typeName;
-  return scalarTypeFromName(base) === undefined && snap.domain(base) !== undefined;
+  return builtinTypeNamed(base) === undefined && snap.domain(base) !== undefined;
 }
 
 // domainReaches reports whether the domain `name` is `target` or has `target` in its chain of domain

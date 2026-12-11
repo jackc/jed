@@ -974,6 +974,7 @@ pub(crate) fn adapt_bpchar_arms(
                 trap: cast_trap_class(&ResolvedType::Text, ScalarType::Bpchar, None),
                 temporal: None,
                 kreg: None,
+                to_entry: None,
             },
             (_, node) => bpchar_to_text(node),
         };
@@ -1547,6 +1548,29 @@ pub(crate) fn resolve_type_and_typmod(
             }
         }
     }
+}
+
+/// [`resolve_type_and_typmod`] over [`Type::builtin_named`]: the declared type and typmod of a
+/// built-in type name. A scalarless built-in (`uuid`, `bytea`: builtin-registration.md §3.6 item 5)
+/// takes no type modifier (`0A000`, as a scalar taking none).
+pub(crate) fn resolve_builtin_decl(
+    name: &str,
+    type_mod: &Option<TypeMod>,
+) -> Result<(Type, Typmod)> {
+    if let Some(e) = crate::host_type::scalarless_builtin_named(name) {
+        if type_mod.is_some() {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!("a type modifier is not supported for type {}", e.name),
+            ));
+        }
+        return Ok((
+            Type::Host(crate::host_type::HostTypeRef::of_entry(e)),
+            Typmod::NONE,
+        ));
+    }
+    let (s, t) = resolve_type_and_typmod(name, type_mod)?;
+    Ok((Type::Scalar(s), t))
 }
 
 /// The element typmod of an array declaration `elem[]` written with `type_mod` (spec/design/
@@ -2250,16 +2274,6 @@ pub(crate) fn coerce_string_literal(
     let typmod = tm.decimal;
     let varchar_len = tm.varchar_len;
     Ok(match target {
-        // The preloaded types the bytea and uuid families name: their input (host-types.md §2.2,
-        // layout-classes.md §13.7).
-        ScalarType::Bytea => (
-            RExpr::ConstHost(Value::Bytea(crate::host_type::byteain(s)?)),
-            ResolvedType::bytea(),
-        ),
-        ScalarType::Uuid => (
-            RExpr::ConstHost(Value::Uuid(crate::host_type::uuid_in(s)?)),
-            ResolvedType::uuid(),
-        ),
         // A `timestamp(p)` target rounds the parsed value (timestamp.md §8); a qualified interval
         // target reads the text under its qualifier and cuts it (interval.md §6.1).
         ScalarType::Timestamp => (
@@ -2344,6 +2358,9 @@ pub(crate) fn coerce_string_literal(
             RExpr::ConstFloat32(parse_f32_literal(s)?),
             ResolvedType::Float(ScalarType::Float32),
         ),
+        ScalarType::CarrierBytes | ScalarType::CarrierVarbytes => {
+            unreachable!("a class carrier names no type a literal coerces to")
+        }
     })
 }
 
@@ -2777,15 +2794,13 @@ pub(crate) fn check_conflict_names(catalog: &Engine, c: &ConflictColumn) -> Resu
 }
 
 /// Every scalar type, for the operator-class name set.
-const ALL_SCALARS: [ScalarType; 18] = [
+const ALL_SCALARS: [ScalarType; 16] = [
     ScalarType::Int16,
     ScalarType::Int32,
     ScalarType::Int64,
     ScalarType::Text,
     ScalarType::Bool,
     ScalarType::Decimal,
-    ScalarType::Bytea,
-    ScalarType::Uuid,
     ScalarType::Timestamp,
     ScalarType::Timestamptz,
     ScalarType::Interval,
@@ -2801,18 +2816,26 @@ const ALL_SCALARS: [ScalarType; 18] = [
 /// A B-tree operator-class name resolved to the class jed keys with (spec/design/upsert.md §2):
 /// a scalar's default class, a container's polymorphic class, or `varchar_ops` — PostgreSQL's
 /// alias of `text_ops` (same family and input type). `None` names no jed class.
-pub(crate) fn canonical_btree_opclass(name: &str) -> Option<&'static str> {
+pub(crate) fn canonical_btree_opclass(name: &str) -> Option<Cow<'static, str>> {
     if name == "varchar_ops" {
-        return Some("text_ops");
+        return Some(Cow::Borrowed("text_ops"));
     }
-    ["array_ops", "range_ops", "record_ops", "enum_ops"]
+    if let Some(o) = ["array_ops", "range_ops", "record_ops", "enum_ops"]
         .into_iter()
         .chain(ALL_SCALARS.iter().filter_map(|s| s.btree_opclass()))
         .find(|o| *o == name)
+    {
+        return Some(Cow::Borrowed(o));
+    }
+    // A built-in with no scalar member (uuid, bytea) keys by its column's class, named for the type
+    // (column_btree_opclass; builtin-registration.md §3.6 item 5).
+    name.strip_suffix("_ops")
+        .and_then(crate::host_type::scalarless_builtin_named)
+        .map(|e| Cow::Owned(format!("{}_ops", e.name)))
 }
 
 /// The B-tree operator class a column's keys use: its type's default class (upsert.md §2).
-fn column_btree_opclass(ty: &Type) -> Option<Cow<'static, str>> {
+pub(crate) fn column_btree_opclass(ty: &Type) -> Option<Cow<'static, str>> {
     match ty {
         Type::Scalar(s) => s.btree_opclass().map(Cow::Borrowed),
         Type::Array(_) => Some(Cow::Borrowed("array_ops")),
@@ -2841,7 +2864,7 @@ fn key_decorations_hold(ty: &Type, key_collation: Option<&str>, c: &ConflictColu
         }
     }
     if let Some(op) = &c.opclass
-        && canonical_btree_opclass(op).map(Cow::Borrowed) != column_btree_opclass(ty)
+        && canonical_btree_opclass(op) != column_btree_opclass(ty)
     {
         return false;
     }

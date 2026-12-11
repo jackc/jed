@@ -116,8 +116,8 @@ export function sigCategory(t: HostSig): CatPair {
 // pseudo-type (PostgreSQL's category P), any other family its default member type's pair.
 export function familyCategory(fam: string): CatPair {
   if (fam.startsWith("any")) return { cat: "P", pref: false };
-  const st = familyParamType(fam);
-  return st === null ? { cat: "U", pref: false } : scalarCategory(st);
+  const t = familyParamType(fam);
+  return t === null ? { cat: "U", pref: false } : typeCategory(t);
 }
 
 // ---- unknown arguments among host candidates (host-types.md §6.2) ----------------------------

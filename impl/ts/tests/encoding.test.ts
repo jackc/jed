@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { EnumType, keyBetween, validSortKey } from "../src/enum_type.ts";
 import { encodeKeyValue } from "../src/executor.ts";
 import { decodeInt, encodeBool, encodeInt, encodeNullable } from "../src/encoding.ts";
+import { builtinTypeNamed } from "../src/host_type.ts";
 import { scalarTypeFromName } from "../src/types.ts";
 import { parseUuid, render, uuidValue } from "../src/value.ts";
 import { type EncCase, readEncodingCases, specPath } from "./tomlmini.ts";
@@ -49,7 +50,9 @@ test("encoding vectors match spec/encoding/integers.toml", () => {
   let checked = 0;
   for (const c of cases) {
     const st = scalarTypeFromName(c.typ);
-    assert.notEqual(st, undefined, `unknown type ${c.typ}`);
+    // uuid has no scalar member (builtin-registration.md §3.6 item 5): it names its entry.
+    assert.notEqual(builtinTypeNamed(c.typ), undefined, `unknown type ${c.typ}`);
+    assert.ok(st !== undefined || c.typ === "uuid", `type ${c.typ} has no key vectors here`);
     let got: Uint8Array;
     if (c.typ === "uuid") {
       // uuid is the first non-integer key: the bare 16 bytes parseUuid produces (encoding.md

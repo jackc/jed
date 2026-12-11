@@ -154,11 +154,23 @@ fn scalar_types_match_spec() {
         .expect("uuid type present");
     assert_eq!(uuid["family"].as_str(), Some("uuid"), "uuid family");
     assert_eq!(uuid["storable"].as_bool(), Some(true), "uuid storable");
-    assert_eq!(ScalarType::from_name("uuid"), Some(ScalarType::Uuid));
-    assert_eq!(ScalarType::Uuid.canonical_name(), "uuid");
-    assert_eq!(ScalarType::Uuid.width_bytes(), 16, "uuid is fixed 16 bytes");
+    // uuid has no scalar member (builtin-registration.md §3.6 item 5): the name resolves to its
+    // entry, which stores in bytes(16) through the class carrier.
     assert_eq!(
-        ScalarType::Uuid.width_bytes() as i64,
+        ScalarType::from_name("uuid"),
+        None,
+        "uuid names no scalar member"
+    );
+    let e = jed::host_type::uuid_entry();
+    assert!(
+        jed::types::Type::builtin_named("uuid")
+            .is_some_and(|t| t.canonical_name() == "uuid" && matches!(t, jed::types::Type::Host(_))),
+        "uuid resolves to its preloaded entry"
+    );
+    assert_eq!(e.layout.carrier(), ScalarType::CarrierBytes);
+    assert_eq!(e.layout.width as i64, 16, "uuid is bytes(16)");
+    assert_eq!(
+        ScalarType::CarrierBytes.width_bytes() as i64,
         uuid["encoding"]["width_bytes"].as_integer().unwrap(),
         "uuid encoding width matches the spec"
     );
@@ -171,8 +183,23 @@ fn btree_opclasses_match_spec() {
     let v: toml::Value = toml::from_str(&spec("types/scalars.toml")).unwrap();
     for t in v["type"].as_array().expect("[[type]] array") {
         let id = t["id"].as_str().unwrap();
-        let st = ScalarType::from_name(id).unwrap_or_else(|| panic!("unknown type id {id}"));
         let want = t.get("btree_opclass").map(|o| o.as_str().unwrap());
+        let Some(st) = ScalarType::from_name(id) else {
+            // A built-in with no scalar member (builtin-registration.md §3.6 item 5): its column's
+            // class, which an inference decoration names.
+            let e = jed::host_type::scalarless_builtin_named(id)
+                .unwrap_or_else(|| panic!("unknown type id {id}"));
+            let col = jed::types::Type::Host(jed::host_type::HostTypeRef::of_entry(e));
+            let got = jed::executor::column_btree_opclass(&col);
+            assert_eq!(got.as_deref(), want, "{id} btree_opclass");
+            let w = want.expect("a scalarless built-in has a class");
+            assert_eq!(
+                jed::executor::canonical_btree_opclass(w).as_deref(),
+                Some(w),
+                "{id} btree_opclass is canonical"
+            );
+            continue;
+        };
         assert_eq!(st.btree_opclass(), want, "{id} btree_opclass");
     }
 }
@@ -204,7 +231,11 @@ fn is_fixed_width_partitions_width_bytes_domain() {
 
     // The concrete partition, spelled out so the intent is legible and all 14 types are accounted
     // for (3 variable-width + 11 fixed-width).
-    for st in [ScalarType::Text, ScalarType::Decimal, ScalarType::Bytea] {
+    for st in [
+        ScalarType::Text,
+        ScalarType::Decimal,
+        ScalarType::CarrierVarbytes,
+    ] {
         assert!(!st.is_fixed_width(), "{st:?} is variable-width");
     }
     for st in [
@@ -212,7 +243,7 @@ fn is_fixed_width_partitions_width_bytes_domain() {
         ScalarType::Int32,
         ScalarType::Int64,
         ScalarType::Bool,
-        ScalarType::Uuid,
+        ScalarType::CarrierBytes,
         ScalarType::Timestamp,
         ScalarType::Timestamptz,
         ScalarType::Float32,
@@ -565,7 +596,18 @@ fn layout_classes_match_spec() {
     let mut seen = Vec::new();
     for t in types {
         let id = t["id"].as_str().unwrap();
-        let st = ScalarType::from_name(id).unwrap_or_else(|| panic!("unknown type id {id}"));
+        let Some(st) = ScalarType::from_name(id) else {
+            // A built-in with no scalar member (builtin-registration.md §3.6 item 5): its entry
+            // records its class.
+            let e = jed::host_type::scalarless_builtin_named(id)
+                .unwrap_or_else(|| panic!("unknown type id {id}"));
+            let mut class = LAYOUT_CLASSES[e.layout.class() as usize].name.to_string();
+            if e.layout.class() == LayoutClass::Bytes {
+                class = format!("{class}({})", e.layout.width);
+            }
+            assert_eq!(Some(class.as_str()), t["class"].as_str(), "{id} class");
+            continue;
+        };
         seen.push(st);
         let row = st.layout();
         assert_eq!(row.id, id, "{id}: layout row");

@@ -46,8 +46,6 @@ export type ScalarType =
   | "text"
   | "boolean"
   | "decimal"
-  | "bytea"
-  | "uuid"
   | "timestamp"
   | "timestamptz"
   | "interval"
@@ -63,7 +61,18 @@ export type ScalarType =
   // A time of day — i64 microseconds since midnight, 0 ..= 24:00:00 (spec/design/time.md). A
   // timestamp for every byte rule (on-disk type code 24, the 8-byte body, the precision typmod slot,
   // the i64 key encoding), but its own family.
-  | "time";
+  | "time"
+  // The storage carrier of the bytes(n) layout class (host-types.md §8: n raw bytes, compared by
+  // unsigned byte order), the scalar of a column whose use stores in that class — the preloaded
+  // uuid's or a host type's (builtin-registration.md §3.6 item 5). It is no type: it names no
+  // family or catalog token, no value is of it, and no name resolves to it. Its layout row is the
+  // class's own (layout.ts), answering bytes(16)'s widths; a use of another width reads its n from
+  // the layout.
+  | "bytes"
+  // The storage carrier of the varbytes layout class (variable-width raw bytes, compared by unsigned
+  // byte order): the preloaded bytea's or a host type's, as "bytes" (builtin-registration.md §3.6
+  // item 5). No type, and no name resolves to it.
+  | "varbytes";
 
 export const ALL_SCALAR_TYPES: readonly ScalarType[] = [
   "i16",
@@ -74,8 +83,6 @@ export const ALL_SCALAR_TYPES: readonly ScalarType[] = [
   "text",
   "boolean",
   "decimal",
-  "bytea",
-  "uuid",
   "timestamp",
   "timestamptz",
   "interval",
@@ -86,6 +93,11 @@ export const ALL_SCALAR_TYPES: readonly ScalarType[] = [
   "bpchar",
   "time",
 ];
+
+// CARRIER_BYTES_WIDTH is the width the "bytes" carrier's layout row answers (bytes(16)): a bytes(n)
+// use of another width reads its n from the layout, and a key bound seeks a bytes(n) host type by
+// the carrier only at this width (hostKeyScalar).
+export const CARRIER_BYTES_WIDTH = 16;
 
 // DecimalTypmod is a decimal column's numeric(precision, scale) type modifier. precision >= 1;
 // an unconstrained numeric column carries no typmod (spec/design/decimal.md §2). Validated at
@@ -142,16 +154,16 @@ export function isDecimal(t: ScalarType): boolean {
   return t === "decimal";
 }
 
-// isBytea reports whether this is the variable-width bytea type (raw bytes), compared by
-// unsigned byte order — spec/design/types.md §13.
-export function isBytea(t: ScalarType): boolean {
-  return t === "bytea";
+// isVarbytesCarrier reports the varbytes class's storage carrier: the scalar of a bytea or varbytes
+// host column (builtin-registration.md §3.6 item 5).
+export function isVarbytesCarrier(t: ScalarType): boolean {
+  return t === "varbytes";
 }
 
-// isUuid reports whether this is the fixed 16-byte uuid type (compared by unsigned byte
-// order — spec/design/types.md §14). The first non-integer type usable as a key.
-export function isUuid(t: ScalarType): boolean {
-  return t === "uuid";
+// isBytesCarrier reports the bytes(n) class's storage carrier: the scalar of a uuid or bytes(n)
+// host column (builtin-registration.md §3.6 item 5).
+export function isBytesCarrier(t: ScalarType): boolean {
+  return t === "bytes";
 }
 
 // isTimestamp reports whether this is the zoneless timestamp type (spec/design/timestamp.md).
@@ -225,10 +237,11 @@ export function btreeOpclass(t: ScalarType): string | null {
       return "bool_ops";
     case "decimal":
       return "numeric_ops";
-    case "bytea":
-      return "bytea_ops";
-    case "uuid":
-      return "uuid_ops";
+    // The class carriers are no type, so name no class; a uuid or bytea column's class is named for
+    // its type (columnBtreeOpclass).
+    case "bytes":
+    case "varbytes":
+      return null;
     case "timestamp":
       return "timestamp_ops";
     case "timestamptz":
@@ -308,10 +321,6 @@ export function scalarTypeFromName(name: string): ScalarType | undefined {
     case "numeric":
     case "dec":
       return "decimal";
-    case "bytea":
-      return "bytea";
-    case "uuid":
-      return "uuid";
     case "timestamp":
     case "timestamp without time zone":
       return "timestamp";
@@ -386,10 +395,9 @@ export function minOf(t: ScalarType): bigint {
       throw new Error("boolean has no integer range");
     case "decimal":
       throw new Error("decimal has no integer range");
-    case "bytea":
-      throw new Error("bytea has no integer range");
-    case "uuid":
-      throw new Error("uuid has no integer range");
+    case "bytes":
+    case "varbytes":
+      throw new Error("a bytes class carrier has no integer range");
     case "timestamp":
     case "timestamptz":
       throw new Error("timestamp has no integer range");
@@ -427,10 +435,9 @@ export function maxOf(t: ScalarType): bigint {
       throw new Error("boolean has no integer range");
     case "decimal":
       throw new Error("decimal has no integer range");
-    case "bytea":
-      throw new Error("bytea has no integer range");
-    case "uuid":
-      throw new Error("uuid has no integer range");
+    case "bytes":
+    case "varbytes":
+      throw new Error("a bytes class carrier has no integer range");
     case "timestamp":
     case "timestamptz":
       throw new Error("timestamp has no integer range");
@@ -469,10 +476,9 @@ export function rank(t: ScalarType): number {
       throw new Error("boolean has no promotion rank");
     case "decimal":
       throw new Error("decimal has no integer promotion rank");
-    case "bytea":
-      throw new Error("bytea has no promotion rank");
-    case "uuid":
-      throw new Error("uuid has no promotion rank");
+    case "bytes":
+    case "varbytes":
+      throw new Error("a bytes class carrier has no promotion rank");
     case "timestamp":
     case "timestamptz":
       throw new Error("timestamp has no promotion rank");
@@ -571,7 +577,9 @@ export type Type =
 // (host-types.md §2.2), persisted by its stable type code 8. Built on first use (the host_type.ts ↔
 // types.ts import cycle), then shared — a bound host Type is never mutated.
 let uuidType: Type | null = null;
-function uuidT(): Type {
+// uuidT is the preloaded uuid type, which has no scalar member: its registered entry
+// (builtin-registration.md §3.6 item 5).
+export function uuidT(): Type {
   if (uuidType === null) {
     uuidType = {
       kind: "host",
@@ -588,7 +596,9 @@ function uuidT(): Type {
 // BYTEA_TYPE is the catalog type of a bytea column, field or element: the preloaded bytea host type
 // (layout-classes.md §13.7), persisted by its stable type code 7. Built on first use, as uuidT.
 let byteaType: Type | null = null;
-function byteaT(): Type {
+// byteaT is the preloaded bytea type: its entry, with no scalar member (builtin-registration.md §3.6
+// item 5).
+export function byteaT(): Type {
   if (byteaType === null) {
     byteaType = {
       kind: "host",
@@ -607,7 +617,7 @@ function byteaT(): Type {
 // json types (layout-classes.md §13.7 7b–7j): a scalar Type bound to its entry. Built on first use (the import cycle, as uuidT), then shared; never
 // mutated. A varchar(n) or char(n), a numeric(p,s) and an interval qualifier or precision keep their
 // typmods in the column's, as before: the Type is the type's alone.
-type InlineScalar = Exclude<ScalarType, "uuid" | "bytea">;
+type InlineScalar = Exclude<ScalarType, "bytes" | "varbytes">;
 let inlineTypes: Record<InlineScalar, Type> | null = null;
 function inlineT(s: InlineScalar): Type {
   if (inlineTypes === null) {
@@ -727,22 +737,18 @@ export function recordT(fields: RecordField[]): Type {
 }
 
 // scalarT wraps a ScalarType as a Type.
-// The scalar a preloaded type's catalog family names ("uuid", "bytea") is that type (host-types.md
-// §2.2). Every other built-in scalar (an integer, a temporal type, boolean, a float, a string type,
-// decimal, interval, json, jsonb, jsonpath) is bound to its preloaded entry and keeps its own scalar
-// beside it (layout-classes.md §13.7 7b–7j): its values stay inline, so it is a scalar Type to every
-// reader, and its identity is its own scalar, never its class's carrier (date is never i32; f32 is
-// never f64; text is never bpchar, nor either bytea; decimal is never interval; json and jsonpath
-// are never text or bytea, and json is never jsonb).
+// Every built-in scalar (an integer, a temporal type, boolean, a float, a string type, decimal,
+// interval, json, jsonb, jsonpath) is bound to its preloaded entry and keeps its own scalar beside it
+// (layout-classes.md §13.7 7b–7j): its values stay inline, so it is a scalar Type to every reader,
+// and its identity is its own scalar, never its class's carrier (date is never i32; f32 is never
+// f64; text is never bpchar; decimal is never interval; json and jsonpath are never text, and json
+// is never jsonb). uuid and bytea have no scalar member (uuidT, byteaT; builtin-registration.md §3.6
+// item 5), and a class carrier ("bytes", "varbytes") is no type: a carrier here is a bug.
 export function scalarT(s: ScalarType): Type {
-  switch (s) {
-    case "uuid":
-      return uuidT();
-    case "bytea":
-      return byteaT();
-    default:
-      return inlineT(s);
+  if (s === "bytes" || s === "varbytes") {
+    throw new Error(`BUG: the ${s} class carrier is no type (builtin-registration.md §3.6 item 5)`);
   }
+  return inlineT(s);
 }
 
 // compositeT makes a by-name reference to a composite type in the database's type catalog. The
@@ -804,9 +810,9 @@ export function typeScalar(t: Type): ScalarType {
       `enum type ${t.name} used where a scalar was expected; the enum path must branch before this point (spec/design/enum.md)`,
     );
   }
-  // A host type takes every byte rule of its class's carrier scalar (host-types.md §8): bytea for
-  // varbytes, the integer of an integer class, boolean for bool, uuid for bytes(n) — the preloaded uuid's own scalar
-  // (§2.2).
+  // A host type takes every byte rule of its class's carrier scalar (host-types.md §8): the varbytes
+  // carrier for varbytes, the integer of an integer class, boolean for bool, the bytes carrier for
+  // bytes(n) (builtin-registration.md §3.6 item 5).
   if (t.kind === "host") return hostLayoutCarrier(t.layout);
   throw new Error(
     `composite type ${t.name} used where a scalar was expected; the composite path must branch before this point (spec/design/composite.md)`,
@@ -819,17 +825,17 @@ export function typeAsScalar(t: Type): ScalarType | undefined {
 }
 
 // typeKeyScalar is the scalar key form a bound detector seeks the type by (indexes.md §5.1): the
-// type's own scalar, or bytea for a host type, whose key is its body's bytea key (host-types.md §8).
+// type's own scalar, or a host type's class carrier (hostKeyScalar), whose key is its body's (host-types.md §8).
 // undefined for a type no bound seeks (composite, array, range, record, enum). A host key never
-// meets a bytea operand: a comparison pairs a host type only with itself (host-types.md §3).
+// meets another type's operand: a comparison pairs a host type only with itself (host-types.md §3).
 export function typeKeyScalar(t: Type): ScalarType | undefined {
   if (t.kind === "host") return hostKeyScalar(t.layout);
   return typeAsScalar(t);
 }
 
 // hostLayoutCarrier is the carrier scalar of a recorded host type's class (HostTypeEntry.carrier):
-// i16/i32/i64 for the integer classes, boolean for bool, uuid for bytes(n) (its width read from the
-// layout wherever a width is taken), bytea for varbytes.
+// i16/i32/i64 for the integer classes, boolean for bool, the bytes carrier for bytes(n) (its width
+// read from the layout wherever a width is taken), the varbytes carrier for varbytes.
 export function hostLayoutCarrier(l: HostLayout): ScalarType {
   switch (HOST_CLASS_OF_CODE.get(l.classCode)) {
     case "int16":
@@ -841,15 +847,15 @@ export function hostLayoutCarrier(l: HostLayout): ScalarType {
     case "bool":
       return "boolean";
     case "bytes":
-      return "uuid";
+      return "bytes";
     default:
-      return "bytea";
+      return "varbytes";
   }
 }
 
-// hostKeyScalar is the built-in scalar a recorded host type's key bounds seek by: its class's carrier
-// for an integer class, bool and bytes(16), bytea (the terminated key form, which no fixed-width rule
-// reads) otherwise. The bound encoders key a host value by its class whatever this is (host-types.md
+// hostKeyScalar is the scalar a recorded host type's key bounds seek by: its class's carrier for an
+// integer class, bool and bytes(16), the varbytes carrier (the terminated key form, which no
+// fixed-width rule reads) otherwise. The bound encoders key a host value by its class whatever this is (host-types.md
 // §8).
 export function hostKeyScalar(l: HostLayout): ScalarType {
   switch (HOST_CLASS_OF_CODE.get(l.classCode)) {
@@ -862,9 +868,9 @@ export function hostKeyScalar(l: HostLayout): ScalarType {
     case "bool":
       return "boolean";
     case "bytes":
-      return l.width === 16 ? "uuid" : "bytea";
+      return l.width === CARRIER_BYTES_WIDTH ? "bytes" : "varbytes";
     default:
-      return "bytea";
+      return "varbytes";
   }
 }
 

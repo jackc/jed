@@ -926,7 +926,7 @@ fn encode_host(e: &crate::host_type::HostUse, v: &Value) -> Vec<u8> {
                 out.extend_from_slice(h.body());
                 out
             }
-            None => encode_scalar(ScalarType::Bytea, v),
+            None => encode_scalar(ScalarType::CarrierVarbytes, v),
         },
         _ => encode_scalar(e.carrier(), v),
     }
@@ -948,7 +948,10 @@ fn encode_host_default(layout: crate::host_type::HostLayout, v: &Value) -> Vec<u
                 out.extend_from_slice(h.body());
                 out
             }
-            None => encode_scalar(ScalarType::Bytea, &Value::Bytea(h.body().to_vec())),
+            None => encode_scalar(
+                ScalarType::CarrierVarbytes,
+                &Value::Bytea(h.body().to_vec()),
+            ),
         },
         Value::Bytea(b) if layout.bytes_width().is_some() => {
             // A default read back while its type was unbound keeps the class's carrier value.
@@ -957,7 +960,7 @@ fn encode_host_default(layout: crate::host_type::HostLayout, v: &Value) -> Vec<u
             out.extend_from_slice(b);
             out
         }
-        Value::Bytea(_) => encode_scalar(ScalarType::Bytea, v),
+        Value::Bytea(_) => encode_scalar(ScalarType::CarrierVarbytes, v),
         _ => encode_scalar(layout.carrier(), v),
     }
 }
@@ -2149,8 +2152,8 @@ fn value_from_payload(ty: &ColType, payload: Vec<u8>) -> Result<Value> {
             let str = String::from_utf8(payload).map_err(|_| corrupt("non-UTF-8 text value"))?;
             Ok(Value::Bpchar(str))
         }
-        // The catalog tree's internal bytea carrier column.
-        ColType::Scalar(s) if s.is_bytea() => Ok(Value::Bytea(payload)),
+        // The catalog tree's internal varbytes carrier column.
+        ColType::Scalar(s) if s.is_varbytes_carrier() => Ok(Value::Bytea(payload)),
         // A host value's body is a bytea's (host-types.md §8); bytea's own is held inline.
         ColType::Host(e) => Ok(crate::host_type::host_value_of(&e.entry, payload)),
         ColType::Scalar(s) if s.is_json() => {
@@ -9950,12 +9953,16 @@ fn read_host_inline(
     let e = &u.entry;
     if e.is_uuid() {
         // The preloaded uuid, the most-read host value: its 16 bytes held inline (host-types.md
-        // §2.2), as the uuid family's scalar reads them.
-        return read_inline_scalar(ScalarType::Uuid, buf, pos, mode);
+        // §2.2), fixed 16 raw bytes, no length prefix.
+        let b: [u8; 16] = take(buf, pos, 16)?
+            .try_into()
+            .map_err(|_| corrupt("invalid uuid length"))?;
+        return Ok(Value::Uuid(b));
     }
     if e.is_bytea() {
-        // The preloaded bytea: its length-prefixed body held inline (layout-classes.md §13.7).
-        return read_inline_scalar(ScalarType::Bytea, buf, pos, mode);
+        // The preloaded bytea: its length-prefixed body held inline (layout-classes.md §13.7), the
+        // varbytes carrier's raw form.
+        return read_inline_scalar(ScalarType::CarrierVarbytes, buf, pos, mode);
     }
     if u.is_int() {
         return match read_inline_scalar(u.carrier(), buf, pos, mode)? {
@@ -9976,7 +9983,7 @@ fn read_host_inline(
         }
         return Ok(crate::host_type::host_value_of(e, b.to_vec()));
     }
-    match read_inline_scalar(ScalarType::Bytea, buf, pos, mode)? {
+    match read_inline_scalar(ScalarType::CarrierVarbytes, buf, pos, mode)? {
         Value::Bytea(b) => Ok(crate::host_type::host_value_of(e, b)),
         v => Ok(v),
     }
@@ -10227,7 +10234,7 @@ fn read_inline_scalar(
             }
         }
         ScalarType::Decimal => decode_decimal_body(buf, pos, mode),
-        ScalarType::Bytea => {
+        ScalarType::CarrierVarbytes => {
             let len = read_u16(buf, pos)? as usize;
             let bytes = take(buf, pos, len)?;
             if !mode.constructs() {
@@ -10266,13 +10273,8 @@ fn read_inline_scalar(
             }
             Ok(Value::Jsonb(node))
         }
-        ScalarType::Uuid => {
-            // Fixed 16 raw bytes, no length prefix.
-            let b: [u8; 16] = take(buf, pos, 16)?
-                .try_into()
-                .map_err(|_| corrupt("invalid uuid length"))?;
-            Ok(Value::Uuid(b))
-        }
+        // A bytes(n) use decodes through read_host_inline (its entry and width are the use's).
+        ScalarType::CarrierBytes => unreachable!("a bytes(n) use decodes through read_host_inline"),
         ScalarType::Float64 => {
             // 8 IEEE bytes, big-endian; the stored bits are preserved verbatim (spec/design/float.md
             // §10).
@@ -12358,10 +12360,15 @@ mod tests {
                 Value::Decimal(Decimal::from_digits_scale(true, "9876543210", 4)),
             ),
             (
-                ColType::Scalar(ScalarType::Bytea),
+                ColType::Scalar(ScalarType::CarrierVarbytes),
                 Value::Bytea(vec![0, 1, 2, 255, 254]),
             ),
-            (ColType::Scalar(ScalarType::Uuid), Value::Uuid([7u8; 16])),
+            (
+                ColType::Host(crate::host_type::HostUse::of(
+                    crate::host_type::uuid_entry().clone(),
+                )),
+                Value::Uuid([7u8; 16]),
+            ),
             (
                 ColType::Scalar(ScalarType::Timestamp),
                 Value::Timestamp(1_700_000_000_000_000),
@@ -12487,7 +12494,7 @@ mod tests {
         let col_types = vec![
             ColType::Scalar(ScalarType::Int32),
             ColType::Scalar(ScalarType::Text),
-            ColType::Scalar(ScalarType::Bytea),
+            ColType::Scalar(ScalarType::CarrierVarbytes),
             ColType::Scalar(ScalarType::Decimal),
             ColType::Array(Box::new(ColType::Scalar(ScalarType::Int32))),
         ];

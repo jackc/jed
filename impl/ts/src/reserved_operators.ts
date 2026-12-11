@@ -37,6 +37,7 @@ import {
   registerHostOperator,
   sigEqual,
   sigIsHost,
+  sigIsRegistered,
 } from "./host_type.ts";
 import { RESERVED_OPERATOR_ROWS } from "./kernels_gen.ts";
 import { isOperatorSymbol, operatorToken } from "./lexer.ts";
@@ -51,13 +52,7 @@ import {
   noSetOpOverload,
   operandOrSibling,
 } from "./resolve.ts";
-import {
-  type ParamTypes,
-  resolvedRangeElementScalar,
-  resolvedTypeOf,
-  rtName,
-  type Scope,
-} from "./scope.ts";
+import { type ParamTypes, resolvedRangeElementScalar, rtName, type Scope } from "./scope.ts";
 import type { ScalarType } from "./types.ts";
 import { zonelessIntervalShift } from "./kernels.ts";
 
@@ -343,7 +338,7 @@ function operandCoercion(ty: ResolvedType, to: HostSig): number {
   const own = sigOfResolved(ty);
   if (own === null) return -1;
   if (sigEqual(own, to)) return 1;
-  if (sigIsHost(own) || sigIsHost(to)) return -1;
+  if (sigIsRegistered(own) || sigIsRegistered(to)) return -1;
   const c = cheapestCoercion({ kind: "typed", ty: resolvedToScalar(ty), rt: ty }, (s) => s === to);
   return c === null ? -1 : c.cost * 2;
 }
@@ -421,8 +416,10 @@ export function bindReservedOperator(
     }
   }
   if (!fn.generic()) {
-    result = fn.result as ScalarType;
-    type = resolvedTypeOf(result);
+    // A scalarless built-in result (bytea, builtin-registration.md §3.6 item 5) has no scalar: the
+    // node's type is its entry.
+    result = sigIsHost(fn.result) ? null : fn.result;
+    type = sigResolved(fn.result);
   } else if (fn.rule !== null && fn.rule.kind === "fixed") {
     type = sigResolved(fn.rule.fixed.sig);
   }

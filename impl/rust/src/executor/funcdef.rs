@@ -252,6 +252,9 @@ impl Snapshot {
         if let Some(st) = ScalarType::from_name(name) {
             return Ok(format!("{}{suffix}", resolved_type_of(st).type_name()));
         }
+        if let Some(e) = crate::host_type::scalarless_builtin_named(name) {
+            return Ok(format!("{}{suffix}", e.name));
+        }
         if crate::range::range_by_name(name).is_some() {
             return Ok(format!("{name}{suffix}"));
         }
@@ -305,8 +308,8 @@ impl Snapshot {
             out.domain = Some(base.to_string());
             out.domain_array = array;
             d.ty.clone()
-        } else if let Some(st) = ScalarType::from_name(base) {
-            Type::Scalar(st)
+        } else if let Some(t) = Type::builtin_named(base) {
+            t
         } else if let Some(r) = crate::range::range_by_name(base) {
             Type::Range(Box::new(Type::Scalar(crate::range::element_scalar(r))))
         } else if let Some(ut) = self.user_type(base) {

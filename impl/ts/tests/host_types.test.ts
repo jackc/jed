@@ -45,7 +45,6 @@ import {
 import {
   BOOL_HOST,
   BPCHAR_HOST,
-  bodyPreloadedOfScalar,
   builtinTypeName,
   BYTEA_HOST,
   DATE_HOST,
@@ -63,6 +62,8 @@ import {
   JSONB_HOST,
   JSONPATH_HOST,
   parseTypeInput,
+  builtinSigNamed,
+  builtinTypeNamed,
   preloadedNamed,
   preloadedOfScalar,
   sigType,
@@ -712,7 +713,7 @@ test("the temporal types are preloaded types", () => {
   ] as const) {
     assert.ok(e.preloaded() && e.inline && e.scalar === st && e.cls === cls, `${st}: entry`);
     assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
-    assert.equal(bodyPreloadedOfScalar(st), null, `${st}: not body-held`);
+    assert.ok(preloadedOfScalar(st)!.inline, `${st}: not body-held`);
     assert.equal(e.category, "D", `${st}: category`);
     assert.equal(e.preferred, preferred, `${st}: preferred`);
     assert.equal(scalarTypeFromName(lookup), st, `${st}: ${lookup}`);
@@ -2011,7 +2012,7 @@ test("boolean is a preloaded type", () => {
   const e = BOOL_HOST;
   assert.ok(e.preloaded() && e.inline && e.scalar === "boolean" && e.cls === "bool", "entry");
   assert.equal(preloadedOfScalar("boolean"), e, "preloadedOfScalar");
-  assert.equal(bodyPreloadedOfScalar("boolean"), null, "not body-held");
+  assert.ok(preloadedOfScalar("boolean")!.inline, "not body-held");
   assert.equal(e.category, "B", "category");
   assert.equal(e.preferred, true, "preferred");
   assert.equal(scalarTypeFromName("bool"), "boolean", "bool");
@@ -2150,7 +2151,7 @@ test("the floats are preloaded types", () => {
       `${st}: entry`,
     );
     assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
-    assert.equal(bodyPreloadedOfScalar(st), null, `${st}: not body-held`);
+    assert.ok(preloadedOfScalar(st)!.inline, `${st}: not body-held`);
     assert.ok(e.cls !== intSibling.cls, `${st}: not an integer class`);
     // The float classes stay closed to host types (7f item 4).
     assert.ok(
@@ -2374,7 +2375,7 @@ test("the string types are preloaded types", () => {
       `${st}: entry`,
     );
     assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
-    assert.equal(bodyPreloadedOfScalar(st), null, `${st}: not body-held`);
+    assert.ok(preloadedOfScalar(st)!.inline, `${st}: not body-held`);
     assert.equal(preloadedNamed(st), null, `${st}: not named as a body-held type`);
     for (const alias of aliases) assert.equal(scalarTypeFromName(alias), st, `${st}: ${alias}`);
     assert.equal(e.category, "S", `${st}: category`);
@@ -2421,14 +2422,15 @@ test("the string types are preloaded types", () => {
   // text is never bpchar, bytea or json, though all four are of class varbytes; only bytea is held as
   // a body.
   for (const other of ["bpchar", "bytea", "json", "jsonpath"] as const) {
-    assert.notEqual(scalarT("text"), scalarT(other), `text is not ${other}`);
+    assert.notEqual(scalarT("text"), builtinTypeNamed(other), `text is not ${other}`);
     assert.notEqual(sigType([], "text"), sigType([], other), `text's signature is not ${other}'s`);
   }
   assert.ok(
     TEXT_HOST !== BPCHAR_HOST &&
       TEXT_HOST !== BYTEA_HOST &&
       TEXT_HOST.cls === BYTEA_HOST.cls &&
-      bodyPreloadedOfScalar("bytea") === BYTEA_HOST,
+      preloadedNamed("bytea") === BYTEA_HOST &&
+      BYTEA_HOST.scalar === null,
     "text, bpchar and bytea share an entry or a value form",
   );
   const input = (s: string): Uint8Array => UTF8.encode(s);
@@ -2607,7 +2609,7 @@ test("decimal and interval are preloaded types", () => {
       `${st}: entry`,
     );
     assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
-    assert.equal(bodyPreloadedOfScalar(st), null, `${st}: not body-held`);
+    assert.ok(preloadedOfScalar(st)!.inline, `${st}: not body-held`);
     assert.equal(preloadedNamed(st), null, `${st}: not named as a body-held type`);
     // Neither class is open to host types (7h item 5).
     assert.ok(
@@ -2966,7 +2968,7 @@ test("json, jsonb and jsonpath are preloaded types", () => {
       `${st}: entry`,
     );
     assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
-    assert.equal(bodyPreloadedOfScalar(st), null, `${st}: not body-held`);
+    assert.ok(preloadedOfScalar(st)!.inline, `${st}: not body-held`);
     assert.equal(preloadedNamed(st), null, `${st}: not named as a body-held type`);
     assert.ok(e.category === "U" && !e.preferred, `${st}: category`);
     // Comparability is the entry's rule, read from the type's scalars.toml row (7j item 3).
@@ -3106,9 +3108,9 @@ test("json, jsonb and jsonpath are preloaded types", () => {
     ["jsonpath", "text"],
   ] as const) {
     assert.ok(
-      scalarT(x) !== scalarT(y) &&
+      builtinTypeNamed(x) !== builtinTypeNamed(y) &&
         sigType([], x) !== sigType([], y) &&
-        preloadedOfScalar(x) !== preloadedOfScalar(y),
+        builtinSigNamed(x) !== builtinSigNamed(y),
       `${x} shares an identity with ${y}`,
     );
   }

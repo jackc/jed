@@ -937,19 +937,9 @@ pub fn resolve_col_type(
 static DECIMAL_VALUE: ColType = ColType::Scalar(ScalarType::Decimal);
 
 impl ColType {
-    /// The `ColType` of scalar `s`: the scalar, except that the scalars the `uuid` and `bytea`
-    /// catalog families name are the preloaded `uuid` and `bytea` types (host-types.md §2.2,
-    /// layout-classes.md §13.7).
+    /// The `ColType` of scalar `s` (a scalar member, or a class carrier: a raw use of its class).
     pub(crate) fn of_scalar(s: ScalarType) -> ColType {
-        match s {
-            ScalarType::Uuid => ColType::Host(crate::host_type::HostUse::of(
-                crate::host_type::uuid_entry().clone(),
-            )),
-            ScalarType::Bytea => ColType::Host(crate::host_type::HostUse::of(
-                crate::host_type::bytea_entry().clone(),
-            )),
-            s => ColType::Scalar(s),
-        }
+        ColType::Scalar(s)
     }
 
     /// The type of this column's values **outside a leaf slot** — the self-describing value codec

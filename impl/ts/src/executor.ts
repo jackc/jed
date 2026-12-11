@@ -601,6 +601,12 @@ import {
   BYTEA_HOST,
   BYTEA_RT,
   byteaHostValue,
+  builtinSigNamed,
+  builtinTypeNamed,
+  familyEntryOf,
+  parseHost,
+  preloadedNamed,
+  scalarlessBuiltins,
   isByteaValue,
   encodeHostKey,
   hostCarrier,
@@ -611,6 +617,7 @@ import {
   sameSig,
   sigEqual,
   sigIsHost,
+  sigIsRegistered,
   CLOSED_OPERATORS,
   type OperatorSelectivity,
 } from "./host_type.ts";
@@ -806,7 +813,7 @@ import {
   enumT,
   inRange,
   isBool,
-  isBytea,
+  isVarbytesCarrier,
   isDecimal,
   isFloat,
   isInteger,
@@ -827,6 +834,7 @@ import {
   hostTypmodOf,
   withHostTypmod,
   typeHostEntry,
+  hostLayoutCarrier,
   typeIsBoolean,
   typeIsBytea,
   typeIsDecimal,
@@ -1064,6 +1072,7 @@ import {
   outputColumnParam,
   requireAssignable,
   resolveSetopOrderKey,
+  resolveBuiltinDecl,
   resolveTypeAndTypmod,
   arrayElementTypmod,
   scalarForParamHint,
@@ -8695,12 +8704,12 @@ export class Engine {
         // a nested-array element stays deferred (0A000). The declaration's typmod is the element's
         // (numeric(p,s)[], array.md §13).
         const base = def.typeName.slice(0, -2);
-        const elemScalar = scalarTypeFromName(base);
+        const builtinElem = builtinTypeNamed(base);
         // A composite or enum element (composite.md §12, enum.md §1).
         const baseUser = this.readSnap().userType(base);
         let elem: Type;
-        if (elemScalar !== undefined) {
-          elem = scalarT(elemScalar);
+        if (builtinElem !== undefined) {
+          elem = builtinElem;
         } else if (baseUser !== null) {
           elem = baseUser;
         } else {
@@ -8726,9 +8735,9 @@ export class Engine {
         const rdesc = rangeByName(def.typeName)!;
         colType = rangeT(scalarT(elementScalar(rdesc)));
         decimal = null;
-      } else if (scalarTypeFromName(def.typeName) !== undefined) {
-        const [s, d, vl, tm] = resolveTypeAndTypmod(def.typeName, def.typeMod);
-        colType = scalarT(s);
+      } else if (builtinTypeNamed(def.typeName) !== undefined) {
+        const [bt, d, vl, tm] = resolveBuiltinDecl(def.typeName, def.typeMod);
+        colType = bt;
         decimal = d;
         varcharLen = vl;
         temporal = tm;
@@ -12910,10 +12919,10 @@ export class Engine {
       type = scalarT(serialKind);
     } else if (def.typeName.endsWith("[]")) {
       const base = def.typeName.slice(0, -2);
-      const scalar = scalarTypeFromName(base),
+      const builtinElem = builtinTypeNamed(base),
         userElem = this.readSnap().userType(base);
       let elem: Type;
-      if (scalar !== undefined) elem = scalarT(scalar);
+      if (builtinElem !== undefined) elem = builtinElem;
       else if (userElem !== null) elem = userElem;
       else
         throw engineError("undefined_object", `type does not exist: ${base}`).withPosition(
@@ -12932,9 +12941,9 @@ export class Engine {
           "a type modifier on a range type is not supported",
         );
       type = rangeT(scalarT(elementScalar(rangeByName(def.typeName)!)));
-    } else if (scalarTypeFromName(def.typeName) !== undefined) {
-      const [scalar, d, vl, tm] = resolveTypeAndTypmod(def.typeName, def.typeMod);
-      type = scalarT(scalar);
+    } else if (builtinTypeNamed(def.typeName) !== undefined) {
+      const [bt, d, vl, tm] = resolveBuiltinDecl(def.typeName, def.typeMod);
+      type = bt;
       decimal = d;
       varcharLen = vl;
       temporal = tm;
@@ -14097,11 +14106,11 @@ export class Engine {
         // 14 + name on disk); a nested-array element stays deferred (0A000), exactly as for an
         // array column. The declaration's typmod is the element's (array.md §13).
         const base = f.typeName.slice(0, -2);
-        const elemScalar = scalarTypeFromName(base);
+        const builtinElem = builtinTypeNamed(base);
         const baseUser = this.readSnap().userType(base);
         let elem: Type;
-        if (elemScalar !== undefined) {
-          elem = scalarT(elemScalar);
+        if (builtinElem !== undefined) {
+          elem = builtinElem;
         } else if (baseUser !== null) {
           elem = baseUser;
         } else {
@@ -14112,9 +14121,9 @@ export class Engine {
         fdecimal = etm.decimal;
         fvarchar = etm.varcharLen;
         ftemporal = etm.temporal;
-      } else if (scalarTypeFromName(f.typeName) !== undefined) {
-        const [s, d, vl, tm] = resolveTypeAndTypmod(f.typeName, f.typeMod);
-        fty = scalarT(s);
+      } else if (builtinTypeNamed(f.typeName) !== undefined) {
+        const [bt, d, vl, tm] = resolveBuiltinDecl(f.typeName, f.typeMod);
+        fty = bt;
         fdecimal = d;
         fvarchar = vl;
         ftemporal = tm;
@@ -16005,9 +16014,9 @@ export class Engine {
     const none = { decimal: null, varcharLen: null, temporal: null };
     if (name.endsWith("[]")) {
       const base = name.slice(0, -2);
-      const sc = scalarTypeFromName(base);
+      const bt = builtinTypeNamed(base);
       let elem: Type;
-      if (sc !== undefined) elem = scalarT(sc);
+      if (bt !== undefined) elem = bt;
       else {
         const u = this.readSnap().userType(base);
         if (u === null) throw missing(name);
@@ -16029,9 +16038,9 @@ export class Engine {
       }
       return { type: rangeT(scalarT(elementScalar(rd))), ...none };
     }
-    if (scalarTypeFromName(name) !== undefined) {
-      const [sc, d, vl, tm] = resolveTypeAndTypmod(name, typeMod);
-      return { type: scalarT(sc), decimal: d, varcharLen: vl, temporal: tm };
+    if (builtinTypeNamed(name) !== undefined) {
+      const [bt, d, vl, tm] = resolveBuiltinDecl(name, typeMod);
+      return { type: bt, decimal: d, varcharLen: vl, temporal: tm };
     }
     const u = this.readSnap().userType(name);
     if (u === null) throw missing(name);
@@ -29036,10 +29045,10 @@ export class Engine {
           "a composite/array column in a record column-definition list is not supported yet",
         );
       }
-      const [st, decimal, varcharLen, temporal] = resolveTypeAndTypmod(d.typeName, d.typeMod);
+      const [bt, decimal, varcharLen, temporal] = resolveBuiltinDecl(d.typeName, d.typeMod);
       columns.push({
         name: d.name,
-        type: scalarT(st),
+        type: bt,
         decimal,
         varcharLen,
         temporal,
@@ -29238,7 +29247,7 @@ export class Engine {
           }
           ordinalityFound = true;
           const idx = outColumns.length;
-          outColumns.push(jtColumn(col.name, "i32", null));
+          outColumns.push(jtColumn(col.name, scalarT("i32"), null));
           resolved.push({ kind: "ordinality", idx });
           break;
         }
@@ -29256,7 +29265,7 @@ export class Engine {
               "JSON_TABLE OMIT QUOTES is not supported yet",
             );
           }
-          const query = st === "json" || st === "jsonb";
+          const query = st.kind === "scalar" && (st.scalar === "json" || st.scalar === "jsonb");
           if (!query && col.wrapper !== "without") {
             throw engineError(
               "feature_not_supported",
@@ -29528,9 +29537,9 @@ export class Engine {
   // unknown name is 42704.
   private resolveColdefType(d: TypeFieldDef): Type {
     const named = (n: string): Type => {
-      if (scalarTypeFromName(n) !== undefined) {
-        const [s] = resolveTypeAndTypmod(n, null);
-        return scalarT(s);
+      if (builtinTypeNamed(n) !== undefined) {
+        const [bt] = resolveBuiltinDecl(n, null);
+        return bt;
       }
       const rdesc = rangeByName(n);
       if (rdesc !== undefined) return { kind: "range", elem: scalarT(elementScalar(rdesc)) };
@@ -29554,7 +29563,7 @@ export class Engine {
     };
     if (d.typeName.endsWith("[]")) return { kind: "array", elem: named(d.typeName.slice(0, -2)) };
     // Validate a scalar's modifier as a column's would be, then drop it.
-    if (scalarTypeFromName(d.typeName) !== undefined) resolveTypeAndTypmod(d.typeName, d.typeMod);
+    if (builtinTypeNamed(d.typeName) !== undefined) resolveBuiltinDecl(d.typeName, d.typeMod);
     return named(d.typeName);
   }
 
@@ -43010,8 +43019,8 @@ function ginValueFits(ct: ColType, v: Value): boolean {
         case "decimal":
           return s === "decimal";
         case "host":
-          // A bytea in a ColType that names its scalar only (no host entry).
-          return s === "bytea" && v.entry === BYTEA_HOST;
+          // A bytea in a ColType that names its class carrier only (no host entry).
+          return s === "varbytes" && v.entry === BYTEA_HOST;
         case "timestamp":
           return s === "timestamp";
         case "timestamptz":
@@ -43057,7 +43066,7 @@ export function ginElementTerm(elem: ColType, v: Value): Uint8Array {
       const k = hostKeyBytes(v);
       if (k !== null) return encodeTerminated(cut(k));
       // A varbytes element: its use's class (layout-classes.md §13.7 7i), whatever its type's.
-      if (e === undefined || (elem.kind === "scalar" && elem.scalar === "bytea")) {
+      if (e === undefined || (elem.kind === "scalar" && elem.scalar === "varbytes")) {
         return encodeTerminated(cut(v.body));
       }
       // A bytes(n) element: its n raw bytes, uncut, the key of the use's class (gin.md §1).
@@ -43177,8 +43186,14 @@ export function isGistScalarType(ty: Type): boolean {
 // (text, bpchar, bytea, decimal), whose key is variable-width or collation-sensitive. A column of one
 // is 0A000 ("not supported yet"), not 42704.
 export function isGistDeferredScalarType(ty: Type): boolean {
-  // A preloaded type (bytea) answers as the built-in type it was (layout-classes.md §13.7).
-  const s = ty.kind === "scalar" ? ty.scalar : ty.kind === "host" ? typeHostEntry(ty).scalar : null;
+  // A preloaded type (bytea) answers as the built-in type it was (layout-classes.md §13.7), by its
+  // class's carrier (it has no scalar member, builtin-registration.md §3.6 item 5).
+  const s =
+    ty.kind === "scalar"
+      ? ty.scalar
+      : ty.kind === "host" && typeHostEntry(ty).preloaded()
+        ? hostLayoutCarrier(ty.layout)
+        : null;
   if (s === null || !hasEquality(s)) return false;
   return isClass(s, "varbytes") || isClass(s, "decimal");
 }
@@ -43703,6 +43718,9 @@ export function canonicalBtreeOpclass(name: string): string | null {
   for (const s of ALL_SCALAR_TYPES) {
     if (btreeOpclass(s) === name) return name;
   }
+  // A built-in with no scalar member (uuid, bytea) keys by its column's class, named for the type
+  // (columnBtreeOpclass; builtin-registration.md §3.6 item 5).
+  for (const e of scalarlessBuiltins()) if (name === e.name + "_ops") return name;
   return null;
 }
 
@@ -44214,8 +44232,8 @@ function encodeHostKeyAs(ty: ScalarType, v: Value & { kind: "host" }): Uint8Arra
   if (v.body === undefined) {
     return ty === "i16" || ty === "i32" || ty === "i64" ? encodeInt(ty, v.int) : encodeHostKey(v);
   }
-  if (ty === "uuid") return v.body.slice();
-  if (ty === "bytea") {
+  if (ty === "bytes") return v.body.slice();
+  if (ty === "varbytes") {
     const k = hostKeyBytes(v);
     return encodeTerminated(k ?? v.body);
   }
@@ -44951,6 +44969,7 @@ export function rexprEqShifted(a: RExpr, b: RExpr, offset: number): boolean {
       return (
         b.kind === "cast" &&
         a.target === b.target &&
+        a.to === b.to &&
         a.typmod === null &&
         b.typmod === null &&
         a.varcharLen === null &&
@@ -48076,6 +48095,9 @@ export type RExpr =
       // An integer conversion kernel's binding (engine_kernel.ts): the node is then a lane-value
       // conversion to `target`, the kernel's carrier (kernelIntConvert).
       kreg?: KernelBinding;
+      // A cast into a preloaded type with no scalar member (uuid ⇄ bytea, builtin-registration.md
+      // §3.6 item 5): its target is this entry, and `target` is its class's carrier.
+      to?: HostTypeEntry;
     }
   // A cast that INVOLVES an array type (spec/design/array.md §7), none expressible by the scalar
   // `cast` node (whose `target` is a ScalarType): runtime text → T[] (array_in per row), array →
@@ -48292,7 +48314,7 @@ export type RExpr =
       kind: "scalarFunc";
       func: ScalarFuncName;
       args: RExpr[];
-      result: ScalarType;
+      result: ScalarType | null;
       argWidth?: ScalarType;
       // immutableCall marks a built-in call whose registration is immutable — its catalog row's
       // volatility, or PostgreSQL's for a hand-resolved name with no row (div, gcd, lcm,
@@ -48492,7 +48514,7 @@ export type RExpr =
       passingNames: string[];
       // The RETURNING scalar type ("boolean" for JSON_EXISTS; the JSON_VALUE scalar target;
       // "jsonb"/"json" for JSON_QUERY) — drives the result coercion.
-      returning: ScalarType;
+      returning: Type;
       decimal: DecimalTypmod | null;
       wrapper: JsonWrapper;
       keepQuotes: boolean;
@@ -49487,7 +49509,7 @@ export type JtCol =
   | {
       kind: "regular";
       idx: number;
-      returning: ScalarType;
+      returning: Type;
       decimal: DecimalTypmod | null;
       path: string;
       // JSON_QUERY semantics (json/jsonb returning) vs JSON_VALUE (scalar).
@@ -49501,7 +49523,7 @@ export type JtCol =
       onErrorDefault: RExpr | null;
     }
   // An `EXISTS` column: JSON_EXISTS of `path`, coerced to `returning` (bool/int).
-  | { kind: "exists"; idx: number; returning: ScalarType; path: string; onError: JsonOnBehavior }
+  | { kind: "exists"; idx: number; returning: Type; path: string; onError: JsonOnBehavior }
   // A `NESTED PATH` subtree: expanded over the row item (the default-plan LEFT OUTER / sibling UNION).
   | { kind: "nested"; path: string; columns: JtCol[] };
 
@@ -49688,6 +49710,10 @@ function coerceJsonMemberVerbatim(
       "a composite/array record column is not supported yet",
     );
   }
+  // A scalarless built-in (uuid, bytea) reads the text by its input (builtin-registration.md §3.6
+  // item 5).
+  const h = scalarlessEntry(colTy);
+  if (h !== null) return parseHost(h, text);
   const st = typeScalar(colTy);
   if (st === "jsonb") return jsonbValue(jsonbIn(sub));
   if (st === "json") {
@@ -49727,6 +49753,10 @@ export function coerceJsonMember(
   if (st === "json") return jsonValue(jsonbOut(node));
   const text = nodeToText(node);
   if (text === null) return nullValue();
+  // A scalarless built-in (uuid, bytea) reads the text by its input (builtin-registration.md §3.6
+  // item 5).
+  const h = scalarlessEntry(colTy);
+  if (h !== null) return parseHost(h, text);
   const { node: rexpr } = coerceStringLiteral(
     text,
     st,
@@ -49736,6 +49766,14 @@ export function coerceJsonMember(
     env.exec.inputZone(),
   );
   return evalExpr(rexpr, [], env, meter);
+}
+
+// scalarlessEntry is the entry of a scalarless built-in type t (uuid, bytea), which reads a text by
+// its input (builtin-registration.md §3.6 item 5); null for any other type.
+function scalarlessEntry(t: Type): HostTypeEntry | null {
+  if (t.kind !== "host") return null;
+  const h = t.entry;
+  return h !== null && h.preloaded() && h.scalar === null ? h : null;
 }
 
 // isSqljsonError reports whether an error is a SQL/JSON error the query functions' `ON ERROR` clause
@@ -49760,7 +49798,7 @@ export function applyJsonBehavior(
   clause: "empty" | "error",
   defaults: JsonDefaults,
   underlying: EngineError,
-  returning: ScalarType,
+  returning: Type,
   env: EvalEnv,
   meter: Meter,
 ): Value {
@@ -49774,7 +49812,7 @@ export function* applyJsonBehaviorSteps(
   clause: "empty" | "error",
   defaults: JsonDefaults,
   underlying: EngineError,
-  returning: ScalarType,
+  returning: Type,
   env: EvalEnv,
   meter: Meter,
 ): Steps<Value> {
@@ -49783,9 +49821,11 @@ export function* applyJsonBehaviorSteps(
       const expr = clause === "empty" ? defaults.onEmpty : defaults.onError;
       if (expr === null) throw new Error("a DEFAULT behavior carries its expression");
       const v = yield* evalExprSteps(expr, defaults.row, env, meter);
-      if (v.kind !== "jsonb" || returning === "jsonb") return v;
+      if (v.kind !== "jsonb" || (returning.kind === "scalar" && returning.scalar === "jsonb")) {
+        return v;
+      }
       try {
-        return coerceJsonMember(v.node, scalarT(returning), TYPMOD_NONE, env, meter);
+        return coerceJsonMember(v.node, returning, TYPMOD_NONE, env, meter);
       } catch (e) {
         if (!isSqljsonError(e)) throw e;
         throw engineError(
@@ -49816,11 +49856,11 @@ export function* applyJsonBehaviorSteps(
 // Port of impl/rust/src/executor.rs `json_node_as_returning`.
 export function jsonNodeAsReturning(
   node: JsonNode,
-  returning: ScalarType,
+  returning: Type,
   env: EvalEnv,
   meter: Meter,
 ): Value {
-  return coerceJsonMember(node, scalarT(returning), TYPMOD_NONE, env, meter);
+  return coerceJsonMember(node, returning, TYPMOD_NONE, env, meter);
 }
 
 // evalJsonSqlResult applies the SQL/JSON query-function semantics (JSON_VALUE / JSON_QUERY) to an
@@ -49829,7 +49869,7 @@ export function jsonNodeAsReturning(
 export function evalJsonSqlResult(
   kind: JsonSqlKind,
   seq: JsonNode[],
-  returning: ScalarType,
+  returning: Type,
   decimal: DecimalTypmod | null,
   wrapper: JsonWrapper,
   onEmpty: JsonOnBehavior,
@@ -49859,7 +49899,7 @@ export function evalJsonSqlResult(
 export function* evalJsonSqlResultSteps(
   kind: JsonSqlKind,
   seq: JsonNode[],
-  returning: ScalarType,
+  returning: Type,
   decimal: DecimalTypmod | null,
   wrapper: JsonWrapper,
   onEmpty: JsonOnBehavior,
@@ -49917,7 +49957,7 @@ export function* evalJsonSqlResultSteps(
       // Coerce the scalar to the RETURNING type (a JSON null → SQL NULL). A coercion failure is a
       // SQL/JSON error honored by ON ERROR.
       try {
-        return coerceJsonMember(item, scalarT(returning), { ...TYPMOD_NONE, decimal }, env, meter);
+        return coerceJsonMember(item, returning, { ...TYPMOD_NONE, decimal }, env, meter);
       } catch (e) {
         if (isSqljsonError(e)) {
           return yield* applyJsonBehaviorSteps(
@@ -49996,10 +50036,10 @@ export type JtAssign = [number, Value][];
 
 // jtColumn builds a synthetic `JSON_TABLE` output column. Port of impl/rust/src/executor.rs
 // `jt_column`.
-export function jtColumn(name: string, ty: ScalarType, decimal: DecimalTypmod | null): Column {
+export function jtColumn(name: string, ty: Type, decimal: DecimalTypmod | null): Column {
   return {
     name,
-    type: scalarT(ty),
+    type: ty,
     decimal,
     varcharLen: null,
     temporal: null,
@@ -50012,11 +50052,12 @@ export function jtColumn(name: string, ty: ScalarType, decimal: DecimalTypmod | 
   };
 }
 
-// jtScalarType resolves a `JSON_TABLE` column type name → its scalar type (a composite → 0A000, an
-// unknown name → 42704). Port of impl/rust/src/executor.rs `jt_scalar_type`.
-export function jtScalarType(db: Engine, typeName: string): ScalarType {
-  const st = scalarTypeFromName(typeName);
-  if (st !== undefined) return st;
+// jtScalarType resolves a `JSON_TABLE` column type name → its built-in type (a scalar member's, or a
+// scalarless built-in's entry, builtin-registration.md §3.6 item 5; a composite → 0A000, an unknown
+// name → 42704). Port of impl/rust/src/executor.rs `jt_scalar_type`.
+export function jtScalarType(db: Engine, typeName: string): Type {
+  const bt = builtinTypeNamed(typeName);
+  if (bt !== undefined) return bt;
   if (db.compositeType(typeName) !== undefined || db.enumType(typeName) !== undefined) {
     throw engineError(
       "feature_not_supported",
@@ -50185,7 +50226,7 @@ export function evalJtRegular(
   path: string,
   vars: JsonPathVars,
   query: boolean,
-  returning: ScalarType,
+  returning: Type,
   decimal: DecimalTypmod | null,
   wrapper: JsonWrapper,
   onEmpty: JsonOnBehavior,
@@ -50217,7 +50258,7 @@ export function* evalJtRegularSteps(
   path: string,
   vars: JsonPathVars,
   query: boolean,
-  returning: ScalarType,
+  returning: Type,
   decimal: DecimalTypmod | null,
   wrapper: JsonWrapper,
   onEmpty: JsonOnBehavior,
@@ -50260,7 +50301,7 @@ export function evalJtExists(
   item: JsonNode,
   path: string,
   vars: JsonPathVars,
-  returning: ScalarType,
+  returning: Type,
   onError: JsonOnBehavior,
   env: EvalEnv,
   meter: Meter,
@@ -50288,10 +50329,10 @@ export function evalJtExists(
     }
   }
   // Coerce the boolean to the column type (a `boolean` column → bool; an integer column → 1/0).
-  if (isBool(returning)) {
+  if (returning.kind === "scalar" && isBool(returning.scalar)) {
     return boolValue(exists);
   }
-  if (isInteger(returning)) {
+  if (returning.kind === "scalar" && isInteger(returning.scalar)) {
     return intValue(BigInt(exists ? 1 : 0));
   }
   throw engineError(
@@ -55623,8 +55664,18 @@ export function literalAdapts(family: string): boolean {
 
 // familyParamType is the concrete type an unknown-typed bind parameter adopts in a function slot of
 // family (functions.md §9.1): the integer family's default i64, the float family's f64, and each
-// single-type family its own scalar. null for "any" (and the polymorphic pseudo-families).
-export function familyParamType(family: string): ScalarType | null {
+// single-type family its own type — its scalar member's, or, for a built-in type with no scalar
+// member (uuid, bytea: builtin-registration.md §3.6 item 5), its registered entry. null for "any"
+// (and the polymorphic pseudo-families).
+export function familyParamType(family: string): ResolvedType | null {
+  const st = familyParamScalar(family);
+  if (st !== null) return resolvedTypeOf(st);
+  const e = familyEntryOf(family);
+  return e === null ? null : { kind: "host", t: e };
+}
+
+// familyParamScalar is familyParamType for a family whose type is a scalar member.
+export function familyParamScalar(family: string): ScalarType | null {
   switch (family) {
     case "numeric":
       return "f64";
@@ -55635,8 +55686,6 @@ export function familyParamType(family: string): ScalarType | null {
     case "decimal":
     case "text":
     case "boolean":
-    case "bytea":
-    case "uuid":
     case "date":
     case "time":
     case "timestamp":
@@ -56721,7 +56770,7 @@ function scoreHost(
       casts[i] = hc;
       continue;
     }
-    if (sigIsHost(slot) || (src.kind === "typed" && src.host !== undefined)) {
+    if (sigIsRegistered(slot) || (src.kind === "typed" && src.host !== undefined)) {
       const hc = own === null || registry === null ? null : registry.implicitCast(own, slot);
       if (hc === null) return null;
       score += hc.cost;
@@ -57135,8 +57184,8 @@ function matchHostLiteral(
     const match = argTypes.every((slot, i) => {
       if (literals[i]) {
         // A literal is read by a host type's input, or a scalar family's.
-        if (sigIsHost(slot)) return true;
-        const family = argFamily(resolvedTypeOf(slot));
+        if (sigIsHost(slot) && !slot.preloaded()) return true;
+        const family = argFamily(sigResolved(slot));
         return family !== null && LITERAL_FAMILIES.has(family);
       }
       if (unknown[i]) return true;
@@ -57630,13 +57679,13 @@ export function polyResultType(code: string, elem: ResolvedType | null): Resolve
   // (independent of ELEM), so the result is Array(scalar) (array-functions.md §8).
   if (code.endsWith("[]")) {
     const base = code.slice(0, -2);
-    const bty = scalarTypeFromName(base);
+    const bty = builtinSigNamed(base);
     if (bty === undefined) throw new Error("polyResultType: unknown array element " + base);
-    return { kind: "array", elem: resolvedTypeOf(bty) };
+    return { kind: "array", elem: sigResolved(bty) };
   }
-  const ty = scalarTypeFromName(code);
+  const ty = builtinSigNamed(code);
   if (ty === undefined) throw new Error("polyResultType: unknown result code " + code);
-  return resolvedTypeOf(ty);
+  return sigResolved(ty);
 }
 
 // indeterminatePoly is the 42P18 raised when an array function's polymorphic type cannot be

@@ -10,8 +10,8 @@ use crate::layout_gen::{
 };
 use crate::types::ScalarType;
 
-/// How many built-in scalar types there are.
-const N: usize = ScalarType::all().len();
+/// How many scalars there are, the class carriers included (a table indexed by discriminant).
+const N: usize = ScalarType::COUNT;
 
 /// Whether two strings are equal (a `const fn`, for building the tables below at compile time).
 const fn str_eq(a: &str, b: &str) -> bool {
@@ -29,39 +29,63 @@ const fn str_eq(a: &str, b: &str) -> bool {
     true
 }
 
-/// Each scalar's index into `SCALAR_LAYOUTS`, by the scalar's discriminant, matched by canonical
-/// name. A scalar without a row, or a row naming no scalar, fails the build.
-const fn row_index() -> [usize; N] {
+/// The class carriers' layout rows (builtin-registration.md §3.6 item 5): each is its class's own,
+/// with the class's rules and no type, family or catalog token. `bytes(n)`'s answers
+/// `bytes(16)`'s widths ([`crate::types::CARRIER_BYTES_WIDTH`]); a use of another width reads its
+/// own.
+const CARRIER_ROWS: &[ScalarLayoutRow] = &[
+    ScalarLayoutRow {
+        id: "bytes",
+        class: LayoutClass::Bytes,
+        param: crate::types::CARRIER_BYTES_WIDTH as u8,
+        equality: RULE_CLASS,
+        order: RULE_CLASS,
+        key: RULE_CLASS,
+        category: b'U',
+        preferred: false,
+        family: "",
+        role: false,
+    },
+    ScalarLayoutRow {
+        id: "varbytes",
+        class: LayoutClass::Varbytes,
+        param: 0,
+        equality: RULE_CLASS,
+        order: RULE_CLASS,
+        key: RULE_CLASS,
+        category: b'U',
+        preferred: false,
+        family: "",
+        role: false,
+    },
+];
+
+/// Each scalar's layout row, by the scalar's discriminant: a scalar member's scalars.toml row,
+/// matched by canonical name, and a class carrier's [`CARRIER_ROWS`] row. A scalar member without
+/// a row fails the build; a row naming no scalar member is a built-in type with no scalar member
+/// (`uuid`, `bytea`), its registered entry the type (builtin-registration.md §3.6 item 5).
+const fn rows_of() -> [&'static ScalarLayoutRow; N] {
     let all = ScalarType::all();
-    let mut out = [usize::MAX; N];
+    let mut out = [&CARRIER_ROWS[0]; N];
+    let mut found = [false; N];
     let mut i = 0;
-    while i < N {
+    while i < all.len() {
         let name = all[i].canonical_name();
         let mut j = 0;
         while j < SCALAR_LAYOUTS.len() {
             if str_eq(SCALAR_LAYOUTS[j].id, name) {
-                out[all[i] as usize] = j;
+                out[all[i] as usize] = &SCALAR_LAYOUTS[j];
+                found[all[i] as usize] = true;
             }
             j += 1;
         }
-        if out[all[i] as usize] == usize::MAX {
+        if !found[all[i] as usize] {
             panic!("a built-in scalar has no layout row in layout_gen.rs");
         }
         i += 1;
     }
-    let mut j = 0;
-    while j < SCALAR_LAYOUTS.len() {
-        let mut found = false;
-        let mut i = 0;
-        while i < N {
-            found = found || str_eq(SCALAR_LAYOUTS[j].id, all[i].canonical_name());
-            i += 1;
-        }
-        if !found {
-            panic!("layout_gen.rs names an unknown scalar");
-        }
-        j += 1;
-    }
+    out[ScalarType::CarrierBytes as usize] = &CARRIER_ROWS[0];
+    out[ScalarType::CarrierVarbytes as usize] = &CARRIER_ROWS[1];
     out
 }
 
@@ -89,7 +113,7 @@ const fn widths(which: Which) -> [u8; N] {
     let mut out = [0u8; N];
     let mut i = 0;
     while i < N {
-        let row = &SCALAR_LAYOUTS[ROW_OF[i]];
+        let row = ROW_OF[i];
         let class = &LAYOUT_CLASSES[row.class as usize];
         out[i] = match which {
             Which::Body => layout_width(class.body_width, row.param),
@@ -102,14 +126,14 @@ const fn widths(which: Which) -> [u8; N] {
 
 /// Each built-in scalar's layout row index, and the widths, by discriminant. Flat arrays: the value
 /// codec reads these widths per value.
-const ROW_OF: [usize; N] = row_index();
+const ROW_OF: [&ScalarLayoutRow; N] = rows_of();
 static BODY_WIDTH: [u8; N] = widths(Which::Body);
 static KEY_WIDTH: [u8; N] = widths(Which::Key);
 
 impl ScalarType {
     /// This scalar's layout row (spec/types/scalars.toml).
     pub(crate) fn layout(self) -> &'static ScalarLayoutRow {
-        &SCALAR_LAYOUTS[ROW_OF[self as usize]]
+        ROW_OF[self as usize]
     }
 
     /// The properties of this scalar's layout class.

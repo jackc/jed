@@ -26,7 +26,7 @@ import {
   slotName,
   slotPolymorphic,
 } from "./host_signature.ts";
-import { type HostSig, type HostTypeEntry, sigIsHost, sigType } from "./host_type.ts";
+import { type HostSig, type HostTypeEntry, sigIsRegistered, sigType } from "./host_type.ts";
 import type { EngineKernelSlot as KernelSlotRow } from "./kernels_gen.ts";
 
 // engineAggregateKernel is the aggregate kernel named kname, as the aggregate subject names it ("host
@@ -165,7 +165,7 @@ export function resolveEngineAggregate(
       `host aggregate ${name}: unknown result type ${spec.result}`,
     );
   }
-  if (concreteScalar(rsl) && sigIsHost(rsl.sig)) {
+  if (concreteScalar(rsl) && sigIsRegistered(rsl.sig)) {
     // The engine's accumulator returns the class's carrier; binding it to a host type's own values
     // is not built (a kernel whose result slot names a class: bit_and).
     throw engineError(

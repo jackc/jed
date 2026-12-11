@@ -71,11 +71,12 @@ import {
   arrayT,
   rangeT,
   canonicalName,
+  typeCanonicalName,
   compositeT,
   enumT,
   recordT,
   isBool,
-  isBytea,
+  isVarbytesCarrier,
   isDate,
   isTime,
   isDecimal,
@@ -89,7 +90,7 @@ import {
   isBpchar,
   isTimestamp,
   isTimestamptz,
-  isUuid,
+  isBytesCarrier,
   hostT,
   withHostTypmod,
   rank,
@@ -141,7 +142,7 @@ import { coerceStringToRange } from "./kernels.ts";
 import { finalizeRange, rangeForElement } from "./range.ts";
 import type { RangeDesc } from "./ranges_gen.ts";
 import { type ColType, colTypeScalar } from "./catalog.ts";
-import { BYTEA_RT, hostOutput, UUID_RT } from "./host_type.ts";
+import { hostOutput } from "./host_type.ts";
 import { parseViewDefinition, quoteIdentifier } from "./parser.ts";
 import { checkTextEncoding } from "./lexer.ts";
 import type { Privilege } from "./privileges.ts";
@@ -1088,9 +1089,11 @@ export function resolvedTypeOf(ty: ScalarType): ResolvedType {
   if (isBool(ty)) return { kind: "bool" };
   if (isDecimal(ty)) return { kind: "decimal" };
   if (isFloat(ty)) return { kind: "float", ty };
-  // The scalar the bytea and uuid families name is the preloaded type (host-types.md §2.2).
-  if (isBytea(ty)) return BYTEA_RT;
-  if (isUuid(ty)) return UUID_RT;
+  // A class carrier is no type (builtin-registration.md §3.6 item 5): uuid's and bytea's resolved
+  // types are their entries (UUID_RT, BYTEA_RT), never a scalar's.
+  if (isBytesCarrier(ty) || isVarbytesCarrier(ty)) {
+    throw new Error(`BUG: the ${ty} class carrier has no resolved type`);
+  }
   if (isTimestamp(ty)) return { kind: "timestamp" };
   if (isTimestamptz(ty)) return { kind: "timestamptz" };
   if (isDate(ty)) return { kind: "date" };
@@ -3809,7 +3812,8 @@ export function renderRExpr(e: RExpr): string {
       return renderRExpr(e.base) + subs.map((s) => `[${s}]`).join("");
     }
     case "cast":
-      return `cast(${renderRExpr(e.operand)} as ${canonicalName(e.target)})`;
+      // A cast into a preloaded type with no scalar member (bytea → uuid) names its entry.
+      return `cast(${renderRExpr(e.operand)} as ${e.to?.name ?? canonicalName(e.target)})`;
     case "arrayCast":
       return `array_cast(${renderRExpr(e.operand)})`;
     case "assignCoerce":
@@ -4003,11 +4007,11 @@ function renderExplainJsonSql(e: Extract<RExpr, { kind: "jsonSqlFn" }>): string 
   return out + ")";
 }
 
-function explainJsonReturning(returning: ScalarType, decimal: DecimalTypmod | null): string {
-  if (returning === "decimal" && decimal !== null) {
+function explainJsonReturning(returning: Type, decimal: DecimalTypmod | null): string {
+  if (returning.kind === "scalar" && returning.scalar === "decimal" && decimal !== null) {
     return `decimal(${decimal.precision},${decimal.scale})`;
   }
-  return canonicalName(returning);
+  return typeCanonicalName(returning);
 }
 
 function explainJsonWrapper(wrapper: JsonWrapper): string {

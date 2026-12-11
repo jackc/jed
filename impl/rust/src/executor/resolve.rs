@@ -906,8 +906,9 @@ pub(crate) fn resolve_bytea_concat(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
-    let (a, at) = re_resolve(scope, lhs, Some(ScalarType::Bytea), fl, agg, params)?;
-    let (b, bt) = re_resolve(scope, rhs, Some(ScalarType::Bytea), fr, agg, params)?;
+    let bytea = ResolvedType::bytea();
+    let (a, at) = re_resolve_under(scope, lhs, &bytea, fl, agg, params)?;
+    let (b, bt) = re_resolve_under(scope, rhs, &bytea, fr, agg, params)?;
     let ok = |t: &ResolvedType| t.is_bytea() || matches!(t, ResolvedType::Null);
     if !ok(&at) || !ok(&bt) {
         return Err(EngineError::new(
@@ -920,7 +921,6 @@ pub(crate) fn resolve_bytea_concat(
         ));
     }
     // The reserved bytea || bytea operator (builtin-registration.md §7 step 6c item 3).
-    let bytea = ResolvedType::bytea();
     Ok((concat_operator_node(scope, &bytea, a, b), bytea))
 }
 
@@ -2494,6 +2494,7 @@ pub(crate) fn promote_bpchar_text(
         trap: cast_trap_class(&ResolvedType::Bpchar, ScalarType::Text, None),
         temporal: None,
         kreg: None,
+        to_entry: None,
     };
     match (lt, rt) {
         (ResolvedType::Bpchar, ResolvedType::Text) => (to_text(rl), rr),
@@ -2513,6 +2514,7 @@ pub(crate) fn bpchar_to_text(e: RExpr) -> RExpr {
         trap: cast_trap_class(&ResolvedType::Bpchar, ScalarType::Text, None),
         temporal: None,
         kreg: None,
+        to_entry: None,
     }
 }
 
@@ -2542,6 +2544,7 @@ pub(crate) fn match_subject((e, t): (RExpr, ResolvedType)) -> (RExpr, ResolvedTy
         trap: TrapClass::NoneLossy,
         temporal: None,
         kreg: None,
+        to_entry: None,
     };
     (node, ResolvedType::Text)
 }
@@ -2568,6 +2571,7 @@ pub(crate) fn widen_float_to_f64(node: RExpr, ty: &ResolvedType) -> RExpr {
             trap: TrapClass::May,
             temporal: None,
             kreg: None,
+            to_entry: None,
         }
     } else {
         node
@@ -2589,6 +2593,7 @@ pub(crate) fn cast_to_float(node: RExpr, ty: &ResolvedType, to: ScalarType) -> R
             trap: TrapClass::May,
             temporal: None,
             kreg: None,
+            to_entry: None,
         },
         _ if to == ScalarType::Float64 => widen_float_to_f64(node, ty),
         _ => node,

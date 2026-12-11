@@ -28,9 +28,12 @@ import {
   isFloat,
   isInteger,
   isInterval,
+  hostT,
   type ScalarType,
+  scalarT,
   scalarTypeFromName,
   type TemporalTypmod,
+  type Type,
 } from "./types.ts";
 import {
   type EngineCodec,
@@ -360,7 +363,9 @@ export type OperatorSelectivity = "opaque" | "match" | "matching";
 // packing into a type reference's i32 (§13.8 item 5; format.md *Type reference*).
 export type Preload = {
   family: string;
-  scalar: ScalarType;
+  // The type's own scalar member; null for a built-in with none (uuid, bytea), which is its entry
+  // alone (builtin-registration.md §3.6 item 5).
+  scalar: ScalarType | null;
   inline?: boolean;
   typmod?: PreloadedTypmod;
 };
@@ -388,8 +393,8 @@ export type PreloadedTypmod = {
 // preloadedDirFlags is a preloaded type's type-directory flags from its scalars.toml rules
 // (layout-classes.md §13.8 item 3): bits 0–2 for a custom equality, order and key, bits 3–4 for no
 // equality and no order.
-function preloadedDirFlags(s: ScalarType): number {
-  const row = SCALAR_LAYOUTS.find((r) => r.id === s)!;
+function preloadedDirFlags(id: string): number {
+  const row = SCALAR_LAYOUTS.find((r) => r.id === id)!;
   let f = 0;
   if (row.equality === RULE_CUSTOM) f |= 0x01;
   if (row.order === RULE_CUSTOM) f |= 0x02;
@@ -554,11 +559,11 @@ export class HostTypeEntry {
     this.cls = HOST_CLASS_OF_CODE.get(layout.classCode) ?? "varbytes";
     this.isInt = this.cls === "int16" || this.cls === "int32" || this.cls === "int64";
     this.isBool = this.cls === "bool";
-    this.carrier = CARRIER[this.cls] ?? "bytea";
+    this.carrier = CARRIER[this.cls] ?? "varbytes";
     this.isPreloaded = preload !== null;
     this.family = preload?.family ?? "";
     this.scalar = preload?.scalar ?? null;
-    this.dirFlags = preload === null ? 0 : preloadedDirFlags(preload.scalar);
+    this.dirFlags = preload === null ? 0 : preloadedDirFlags(name);
     this.typmodPacking = preload?.typmod ?? null;
     this.inline = preload?.inline === true;
     this.kind = layout.kind;
@@ -800,8 +805,8 @@ const CARRIER: Partial<Record<LayoutClass, ScalarType>> = {
   int32: "i32",
   int64: "i64",
   bool: "boolean",
-  bytes: "uuid",
-  varbytes: "bytea",
+  bytes: "bytes",
+  varbytes: "varbytes",
 };
 
 // WidthOfTypmod is a type's rule from a declared typmod to a table column's stored slot width
@@ -976,17 +981,13 @@ function registerReservedTier(reg: HostRegistration, t: ReservedTier): void {
   reg.reserved = t;
 }
 
-// preloadedOfScalar is the preloaded type the catalog family of scalar s names (UUID_HOST for
-// "uuid", BYTEA_HOST for "bytea", and every other built-in scalar's inline entry for its own), or
-// null.
+// preloadedOfScalar is the preloaded type the catalog family of scalar s names (every built-in
+// scalar's inline entry for its own), or null. uuid and bytea have no scalar member
+// (builtin-registration.md §3.6 item 5).
 export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   switch (s) {
     case "boolean":
       return BOOL_HOST;
-    case "uuid":
-      return UUID_HOST;
-    case "bytea":
-      return BYTEA_HOST;
     case "i16":
       return I16_HOST;
     case "i32":
@@ -1024,20 +1025,55 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   }
 }
 
-// bodyPreloadedOfScalar is preloadedOfScalar for a preloaded type whose values are host values
-// (uuid, bytea), or null: the scalar its family names runs on the host-type path. An inline preloaded
-// type (every other built-in scalar) keeps its scalar on every value path; text, bpchar, json and
-// jsonpath share bytea's class but are never bodies (layout-classes.md §13.7 7g item 5, 7j item 6).
-export function bodyPreloadedOfScalar(s: ScalarType): HostTypeEntry | null {
-  return s === "uuid" ? UUID_HOST : s === "bytea" ? BYTEA_HOST : null;
+// preloadedNamed is the built-in type named name that has no scalar member (uuid, bytea:
+// builtin-registration.md §3.6 item 5; its canonical name, neither has an alias), or null: such a
+// type is its registered entry alone, its values host bodies, and every place a built-in type name
+// resolves reads it as that entry. Every other built-in type (the integers, the temporal types,
+// boolean, the floats, the string types, decimal, interval and the json types) is named through
+// scalarTypeFromName (its aliases included) and answers as the built-in scalar there.
+export function preloadedNamed(name: string): HostTypeEntry | null {
+  for (const b of BUILTIN_TYPES) {
+    const e = b.entry;
+    if (e !== null && e.scalar === null && e.name === name) return e;
+  }
+  return null;
 }
 
-// preloadedNamed is the body-held preloaded type named name (its canonical name; neither has an
-// alias), or null. Every other built-in scalar (the integers, the temporal types, boolean, the floats,
-// the string types, decimal, interval and the json types) is named through scalarTypeFromName (its
-// aliases included) and answers as the built-in scalar there.
-export function preloadedNamed(name: string): HostTypeEntry | null {
-  return name === "uuid" ? UUID_HOST : name === "bytea" ? BYTEA_HOST : null;
+// scalarlessBuiltins is every built-in type with no scalar member (uuid, bytea), in scalars.toml
+// order (builtin-registration.md §3.6 item 5).
+export function scalarlessBuiltins(): HostTypeEntry[] {
+  const out: HostTypeEntry[] = [];
+  for (const b of BUILTIN_TYPES) if (b.entry !== null && b.entry.scalar === null) out.push(b.entry);
+  return out;
+}
+
+// builtinTypeNamed is the built-in type name (canonical or alias) names: a scalar member's
+// (scalarTypeFromName), or a scalarless built-in's entry (preloadedNamed); undefined for any other
+// name (builtin-registration.md §3.6 item 5).
+export function builtinTypeNamed(name: string): Type | undefined {
+  const st = scalarTypeFromName(name);
+  if (st !== undefined) return scalarT(st);
+  const e = preloadedNamed(name);
+  return e === null ? undefined : hostT(e);
+}
+
+// builtinSigNamed is builtinTypeNamed as a signature type: a scalar member's canonical name, or a
+// scalarless built-in's entry.
+export function builtinSigNamed(name: string): HostSig | undefined {
+  const st = scalarTypeFromName(name);
+  if (st !== undefined) return st;
+  return preloadedNamed(name) ?? undefined;
+}
+
+// familyEntryOf is the entry of the built-in type with no scalar member whose catalog family is
+// family (uuid's, bytea's), or null: the type a slot of that family names is the entry alone
+// (builtin-registration.md §3.6 item 5).
+export function familyEntryOf(family: string): HostTypeEntry | null {
+  for (const b of BUILTIN_TYPES) {
+    const e = b.entry;
+    if (e !== null && e.scalar === null && e.family === family) return e;
+  }
+  return null;
 }
 
 // byteaHostValue is a value of the preloaded bytea type over body (taken, not copied): the engine's
@@ -1086,11 +1122,18 @@ export function placeholderEntry(
 }
 
 // HostSig is one declared type of a host function, cast or operator: a built-in scalar (its
-// canonical name) or a host type.
+// canonical name) or a host type — a registered one, or a built-in with no scalar member (uuid,
+// bytea: builtin-registration.md §3.6 item 5).
 export type HostSig = ScalarType | HostTypeEntry;
 
 export function sigIsHost(t: HostSig): t is HostTypeEntry {
   return typeof t !== "string";
+}
+
+// sigIsRegistered reports a host-registered type: a host signature type that is no built-in (a
+// scalarless built-in's entry answers as the built-in type it is).
+export function sigIsRegistered(t: HostSig): t is HostTypeEntry {
+  return typeof t !== "string" && !t.preloaded();
 }
 
 export function sigEqual(a: HostSig, b: HostSig): boolean {
@@ -1262,14 +1305,15 @@ export const POLYMORPHIC_TYPE_NAMES: readonly string[] = [
 
 // builtinTypeName reports whether name is a built-in type name or alias.
 export function builtinTypeName(name: string): boolean {
-  return scalarTypeFromName(name) !== undefined || BUILTIN_TYPE_ALIASES.has(name);
+  return builtinTypeNamed(name) !== undefined || BUILTIN_TYPE_ALIASES.has(name);
 }
 
 // scalarSigOf resolves a declared built-in type name of a host function, cast or operator: a
-// canonical scalar name or an alias; undefined otherwise.
-export function scalarSigOf(name: string): ScalarType | undefined {
+// canonical scalar name or an alias, or a scalarless built-in's entry (builtinSigNamed); undefined
+// otherwise.
+export function scalarSigOf(name: string): HostSig | undefined {
   if ((ALL_SCALAR_TYPES as readonly string[]).includes(name)) return name as ScalarType;
-  return scalarTypeFromName(name);
+  return builtinSigNamed(name);
 }
 
 // ---- values ----------------------------------------------------------------------------------
@@ -1705,11 +1749,11 @@ export type HostRegistration = {
 // builtinOperatorAcceptsHook runs the built-in resolution of a binary symbol over two typed NULLs of
 // built-in types (set by host_resolve.ts, which owns the resolver).
 let builtinOperatorAcceptsHook:
-  | ((symbol: string, left: ScalarType, right: ScalarType) => boolean)
+  | ((symbol: string, left: HostSig, right: HostSig) => boolean)
   | null = null;
 
 export function setBuiltinOperatorAcceptsHook(
-  f: (symbol: string, left: ScalarType, right: ScalarType) => boolean,
+  f: (symbol: string, left: HostSig, right: HostSig) => boolean,
 ): void {
   builtinOperatorAcceptsHook = f;
 }
@@ -1717,10 +1761,10 @@ export function setBuiltinOperatorAcceptsHook(
 // builtinOperatorAccepts reports whether the built-in resolution of symbol accepts operands of types
 // left and right (extensibility.md §4.2.2: a registration it would always shadow is 42723).
 export function builtinOperatorAccepts(symbol: string, left: HostSig, right: HostSig): boolean {
-  if (sigIsHost(left) || sigIsHost(right)) {
+  if (sigIsRegistered(left) || sigIsRegistered(right)) {
     // The built-ins accept a host operand only in `||` beside text (host-types.md §3).
     if (symbol !== "||") return false;
-    const other = sigIsHost(left) ? right : left;
+    const other = sigIsRegistered(left) ? right : left;
     return !sigIsHost(other) && (other === "text" || other === "bpchar");
   }
   if (builtinOperatorAcceptsHook === null) return false;
@@ -1945,7 +1989,7 @@ function newEntry(
       boolIO,
     );
   }
-  const scalar = row.id as ScalarType;
+  const scalar = scalarTypeFromName(row.id) ?? null;
   return new HostTypeEntry(
     t.name,
     t.componentId,
@@ -1960,7 +2004,9 @@ function newEntry(
     {
       family: row.family,
       scalar,
-      inline: scalar !== "uuid" && scalar !== "bytea",
+      // A built-in type with a scalar member keeps its inline value form and its scalar; one with
+      // none (uuid, bytea) is its entry alone, its values host bodies (§3.6 item 5).
+      inline: scalar !== null,
       ...(codec.typmod !== null ? { typmod: codec.typmod } : {}),
     },
     key,
