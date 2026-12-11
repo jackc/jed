@@ -296,3 +296,54 @@ fn host_session_typmod_input() {
         assert_eq!(state_of(s.query_outcome(sql, &[])), want, "{sql}");
     }
 }
+
+/// A host type naming timestamptz_io renders in the session zone, and that render is STABLE as
+/// timestamptz_out is: a prepared statement's cached plan renders a constant of it again under the
+/// session's new zone, as it does a timestamptz constant (the corpus has no prepared statement).
+#[test]
+fn host_zone_output_prepared() {
+    let env = Environment::builder()
+        .register_type(HostType::new_codec(
+            "isotstz",
+            "test/isotstz",
+            "timestamptz_io",
+        ))
+        .unwrap()
+        .build();
+    let db = jed::Database::create_memory(MemoryOptions {
+        environment: env,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut s = db.session(SessionOptions::default());
+    for ty in ["isotstz", "timestamptz"] {
+        let c = format!("{ty} '2024-07-01 12:00:00+00'");
+        let sql = format!(
+            "SELECT CAST({c} AS text) || ' ' || ('at ' || {c}) || ' ' || CAST(ARRAY[{c}] AS text) || ' ' || CAST(ROW({c}, 1) AS text)"
+        );
+        let stmt = s.prepare(&sql).unwrap();
+        for (zone, want) in [
+            (
+                "UTC",
+                r#"2024-07-01 12:00:00+00 at 2024-07-01 12:00:00+00 {"2024-07-01 12:00:00+00"} ("2024-07-01 12:00:00+00",1)"#,
+            ),
+            (
+                "-02:00",
+                r#"2024-07-01 14:00:00+02 at 2024-07-01 14:00:00+02 {"2024-07-01 14:00:00+02"} ("2024-07-01 14:00:00+02",1)"#,
+            ),
+            (
+                "UTC",
+                r#"2024-07-01 12:00:00+00 at 2024-07-01 12:00:00+00 {"2024-07-01 12:00:00+00"} ("2024-07-01 12:00:00+00",1)"#,
+            ),
+        ] {
+            s.set_time_zone(zone).unwrap();
+            let mut rows = s.query_prepared(&stmt, &[]).unwrap();
+            let row = rows.next().unwrap().unwrap();
+            assert_eq!(
+                row[0],
+                Value::Text(want.to_string()),
+                "{ty} prepared under {zone}"
+            );
+        }
+    }
+}

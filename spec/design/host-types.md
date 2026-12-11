@@ -119,7 +119,11 @@ step 6c item 6c): `int16_io`, `int32_io`, `int64_io`, `bool_io`, `date_io`, `byt
 of its own beside a codec that has one, or a typmod or session input beside any codec, is `22023`. A codec with a session input brings that too: a
 type naming `timestamptz_io` reads an offset-less text in the session zone (a STABLE input, §5.1)
 and renders in the session zone, as `timestamptz` does, so its cast to text is STABLE and its value
-renders in the zone at any depth (an array, a record, json). The layouts extension's `isodate`
+renders in the zone at any depth (an array, a record, json). That output is STABLE, as
+`timestamptz_out` is: every render of the type (its cast to text, `||`, `format`, an array, a
+record, json) is `42P17` where an immutable expression is required, and a value of it is outside
+the plan-time fold domain as a `timestamptz` value is (planner.md §3.7), so a constant's render is
+never folded into a cached plan but made when the statement runs, in its session's zone. The layouts extension's `isodate`
 (`date_io`), `rawbytes` (`bytea_io`), `isots` (`timestamp_io`) and `isotstz` (`timestamptz_io`)
 exercise it (§11.1; corpus `types/host_codec_jed.test`, `types/host_codec_timestamp_jed.test`).
 

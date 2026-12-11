@@ -3175,7 +3175,14 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           literal that consulted nothing stays immutable; the I/O cast text → `H` is STABLE
           (host-types §5.1). The output stays pure: a host's own output takes no context (only a
           named codec's session output, `timestamptz_out`, renders in the zone, which makes
-          `H` → text STABLE as it is for `timestamptz`).
+          `H` → text STABLE as it is for `timestamptz`). That session output is STABLE wherever
+          it renders (a cast to text, `||`, `format`, an array, a record, json): a value of `H`
+          is outside the plan-time fold domain as a `timestamptz` value is (planner.md §3.7), so a
+          constant's render is never folded into a prepared statement's cached plan, and every
+          render is `42P17` where an immutable expression is required (fixed 2026-12-11 in every
+          core: the three cores had folded a constant's cast to text and `||`; corpus
+          `types/host_codec_timestamp_jed.test`'s `# cost:` and two-zone records, unit tests
+          `host_input_forms` for the prepared statement).
         - **Codecs offered.** §3.6 item 1's offer rule widens: a codec is offered when its class is
           host-claimable, its output is total over the class, and its typmod rules and session
           input are expressible by these fields. 6c offers `timestamp_io` (`precision`) and

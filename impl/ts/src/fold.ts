@@ -406,8 +406,10 @@ function foldConstant(e: RExpr): boolean {
     case "constDate":
     case "constTimestamp":
     case "constInterval":
-    case "constHost":
       return true;
+    case "constHost":
+      // A constant of a host type naming timestamptz_io is out, as a timestamptz constant is.
+      return e.value.entry?.zoneOutput !== true;
     case "constArray":
       return foldValueInDomain(e.value);
     default:
@@ -418,7 +420,9 @@ function foldConstant(e: RExpr): boolean {
 // foldValueInDomain is the fold value domain (planner.md §3.7): NULL, the integers, decimal,
 // f32/f64, boolean, text, bytea, date, timestamp, interval, a host value (uuid's and bytea's among them), and
 // arrays of those.
-// timestamptz is out: nearly every operation over it reads the session time zone.
+// timestamptz is out: nearly every operation over it reads the session time zone. So is a value of a
+// host type naming timestamptz_io, whose render reads the zone as timestamptz's does (STABLE;
+// builtin-registration.md §7 step 6c item 6c).
 function foldValueInDomain(v: Value): boolean {
   switch (v.kind) {
     case "null":
@@ -431,8 +435,9 @@ function foldValueInDomain(v: Value): boolean {
     case "date":
     case "timestamp":
     case "interval":
-    case "host":
       return true;
+    case "host":
+      return v.entry?.zoneOutput !== true;
     case "array":
       return v.elements.every((el) => el.kind !== "array" && foldValueInDomain(el));
     default:

@@ -252,3 +252,37 @@ test("a session typmod input reads the context", () => {
     assert.equal(codeOf(() => s.execute(sql))[0], state, sql);
   }
 });
+
+// A host type naming timestamptz_io renders in the session zone, and that render is STABLE as
+// timestamptz_out is: a prepared statement's cached plan renders a constant of it again under the
+// session's new zone, as it does a timestamptz constant (the corpus has no prepared statement).
+test("a timestamptz_io host type's render is not folded into a cached plan", () => {
+  const b = Environment.builder();
+  b.registerType({ name: "isotstz", componentId: "test/isotstz", codec: "timestamptz_io" });
+  const db = createMemoryDatabase({ environment: b.build() });
+  const s = db.session();
+  for (const ty of ["isotstz", "timestamptz"]) {
+    const c = `${ty} '2024-07-01 12:00:00+00'`;
+    const stmt = s.prepareStatement(
+      `SELECT CAST(${c} AS text) || ' ' || ('at ' || ${c}) || ' ' || CAST(ARRAY[${c}] AS text) || ' ' || CAST(ROW(${c}, 1) AS text)`,
+    );
+    for (const [zone, want] of [
+      [
+        "UTC",
+        '2024-07-01 12:00:00+00 at 2024-07-01 12:00:00+00 {"2024-07-01 12:00:00+00"} ("2024-07-01 12:00:00+00",1)',
+      ],
+      [
+        "-02:00",
+        '2024-07-01 14:00:00+02 at 2024-07-01 14:00:00+02 {"2024-07-01 14:00:00+02"} ("2024-07-01 14:00:00+02",1)',
+      ],
+      [
+        "UTC",
+        '2024-07-01 12:00:00+00 at 2024-07-01 12:00:00+00 {"2024-07-01 12:00:00+00"} ("2024-07-01 12:00:00+00",1)',
+      ],
+    ] as const) {
+      s.setTimeZone(zone);
+      const rows: Value[][] = [...s.queryPrepared(stmt, [])];
+      assert.equal(render(rows[0]![0]!), want, `${ty} prepared under ${zone}`);
+    }
+  }
+});

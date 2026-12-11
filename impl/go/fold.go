@@ -295,8 +295,11 @@ func foldOperandsConstant(e *rExpr) bool {
 func foldConstant(e *rExpr) bool {
 	switch e.kind {
 	case reConstNull, reConstInt, reConstBool, reConstText, reConstBpchar, reConstDecimal,
-		reConstFloat32, reConstFloat64, reConstDate, reConstTimestamp, reConstInterval, reConstHost:
+		reConstFloat32, reConstFloat64, reConstDate, reConstTimestamp, reConstInterval:
 		return true
+	case reConstHost:
+		// A constant of a host type naming timestamptz_io is out, as a timestamptz constant is.
+		return !e.cHost.zoneRendered()
 	case reConstArray:
 		return foldArrayInDomain(e.cArray)
 	}
@@ -305,12 +308,16 @@ func foldConstant(e *rExpr) bool {
 
 // foldValueInDomain is the fold value domain (planner.md §3.7): NULL, the integers, decimal,
 // f32/f64, boolean, text, bytea, uuid, date, timestamp, interval, a host value, and arrays of those.
-// timestamptz is out: nearly every operation over it reads the session time zone.
+// timestamptz is out: nearly every operation over it reads the session time zone. So is a value of a
+// host type naming timestamptz_io, whose render reads the zone as timestamptz's does (STABLE;
+// builtin-registration.md §7 step 6c item 6c).
 func foldValueInDomain(v Value) bool {
 	switch v.kind {
 	case ValNull, ValInt, ValBool, ValText, ValDecimal, ValFloat32, ValFloat64,
-		ValDate, ValTimestamp, ValInterval, ValHost:
+		ValDate, ValTimestamp, ValInterval:
 		return true
+	case ValHost:
+		return !v.zoneRendered()
 	case ValArray:
 		return foldArrayInDomain(v.arrayVal())
 	}

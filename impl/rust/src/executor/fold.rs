@@ -512,8 +512,9 @@ fn fold_constant(e: &RExpr) -> bool {
         | RExpr::ConstFloat64(_)
         | RExpr::ConstDate(_)
         | RExpr::ConstTimestamp(_)
-        | RExpr::ConstInterval(_)
-        | RExpr::ConstHost(_) => true,
+        | RExpr::ConstInterval(_) => true,
+        // A constant of a host type naming timestamptz_io is out, as a timestamptz constant is.
+        RExpr::ConstHost(v) => !matches!(v, Value::Host(h) if h.ty.zone_output),
         RExpr::ConstArray(a) => fold_array_in_domain(&a.elements),
         _ => false,
     }
@@ -521,7 +522,9 @@ fn fold_constant(e: &RExpr) -> bool {
 
 /// The fold value domain (planner.md §3.7): NULL, the integers, decimal, f32/f64, boolean, text,
 /// bytea, uuid, date, timestamp, interval, a host value, and arrays of those. `timestamptz` is out: nearly every
-/// operation over it reads the session time zone.
+/// operation over it reads the session time zone. So is a value of a host type naming
+/// `timestamptz_io`, whose render reads the zone as timestamptz's does (STABLE;
+/// builtin-registration.md §7 step 6c item 6c).
 fn fold_value_in_domain(v: &Value) -> bool {
     match v {
         Value::Null
@@ -535,8 +538,8 @@ fn fold_value_in_domain(v: &Value) -> bool {
         | Value::Float64(_)
         | Value::Date(_)
         | Value::Timestamp(_)
-        | Value::Interval(_)
-        | Value::Host(_) => true,
+        | Value::Interval(_) => true,
+        Value::Host(h) => !h.ty.zone_output,
         Value::Array(a) => fold_array_in_domain(&a.elements),
         _ => false,
     }

@@ -8,7 +8,7 @@
 # any depth (a result, a cast to text, an array, a record, json), its cast to text STABLE. Neither is
 # the built-in type whose codec it names. jed-only (the extension has no PostgreSQL counterpart);
 # cross-core-checked. host_codec_jed.test holds the codecs offered before (date_io, bytea_io).
-# requires: host.types, host.type_codecs, host.typmods, host.session_input, session.timezone, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, dml.insert, query.select, query.select_no_from, query.order_by, query.where_eq, cast.explicit, cast.string_literal, types.i32, types.text, types.array, types.composite, types.json, func.to_jsonb
+# requires: host.types, host.type_codecs, host.typmods, host.session_input, session.timezone, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, dml.insert, query.select, query.select_no_from, query.order_by, query.where_eq, cast.explicit, cast.string_literal, types.i32, types.text, types.array, types.composite, types.json, func.to_jsonb, expr.text_concat, expr.text_build, ddl.generated_column, ddl.index_partial, harness.params, resource.cost_metering, types.timestamptz
 # load-extension: layouts
 # load-timezone: America/New_York
 
@@ -57,6 +57,60 @@ SELECT ARRAY[isotstz '2024-07-01 12:00:00+00'], to_json(isotstz '2024-07-01 12:0
 "2024-07-01 08:00:00-04"
 ("2024-07-01 08:00:00-04",1)
 
+# A constant renders when the statement runs, never folded into a cached plan: the same statement
+# under two zones renders in each, as a timestamptz constant does (its output is STABLE, as
+# timestamptz_out) — the cast to text, an array, a record, json, `||` and format().
+query TTTTTT nosort
+SELECT CAST(isotstz '2024-07-01 12:00:00+00' AS text), CAST(ARRAY[isotstz '2024-07-01 12:00:00+00'] AS text), CAST(ROW(isotstz '2024-07-01 12:00:00+00', 1) AS text), CAST(to_json(isotstz '2024-07-01 12:00:00+00') AS text), 'at ' || isotstz '2024-07-01 12:00:00+00', format('%s', isotstz '2024-07-01 12:00:00+00')
+----
+2024-07-01 12:00:00+00
+{"2024-07-01 12:00:00+00"}
+("2024-07-01 12:00:00+00",1)
+"2024-07-01 12:00:00+00"
+at 2024-07-01 12:00:00+00
+2024-07-01 12:00:00+00
+
+# timezone: America/New_York
+query TTTTTT nosort
+SELECT CAST(isotstz '2024-07-01 12:00:00+00' AS text), CAST(ARRAY[isotstz '2024-07-01 12:00:00+00'] AS text), CAST(ROW(isotstz '2024-07-01 12:00:00+00', 1) AS text), CAST(to_json(isotstz '2024-07-01 12:00:00+00') AS text), 'at ' || isotstz '2024-07-01 12:00:00+00', format('%s', isotstz '2024-07-01 12:00:00+00')
+----
+2024-07-01 08:00:00-04
+{"2024-07-01 08:00:00-04"}
+("2024-07-01 08:00:00-04",1)
+"2024-07-01 08:00:00-04"
+at 2024-07-01 08:00:00-04
+2024-07-01 08:00:00-04
+
+# The cast of a constant is charged when it runs, as a timestamptz constant's is: one operator_eval
+# and one timezone unit each.
+# cost: 6
+query TT nosort
+SELECT CAST(isotstz '2024-07-01 12:00:00+00' AS text), 'at ' || isotstz '2024-07-01 12:00:00+00'
+----
+2024-07-01 12:00:00+00
+at 2024-07-01 12:00:00+00
+
+# cost: 6
+query TT nosort
+SELECT CAST(timestamptz '2024-07-01 12:00:00+00' AS text), 'at ' || timestamptz '2024-07-01 12:00:00+00'
+----
+2024-07-01 12:00:00+00
+at 2024-07-01 12:00:00+00
+
+# The same for a bound parameter's value.
+# params: '2024-07-01 12:00:00+00'
+query T nosort
+SELECT CAST(CAST($1 AS isotstz) AS text) || '|' || CAST(isotstz '2024-07-01 12:00:00+00' AS text)
+----
+2024-07-01 12:00:00+00|2024-07-01 12:00:00+00
+
+# timezone: America/New_York
+# params: '2024-07-01 12:00:00+00'
+query T nosort
+SELECT CAST(CAST($1 AS isotstz) AS text) || '|' || CAST(isotstz '2024-07-01 12:00:00+00' AS text)
+----
+2024-07-01 08:00:00-04|2024-07-01 08:00:00-04
+
 # ---- stored and keyed as the int64 class --------------------------------------------------------
 
 statement ok
@@ -100,6 +154,32 @@ CREATE INDEX ev_text ON ev ((CAST(at AS text)))
 
 statement error 42P17
 CREATE INDEX ev_in ON ev ((t::isotstz))
+
+# Every render of it reads the session zone, so none is admitted where an immutable expression is
+# required (42P17), as timestamptz's is not.
+statement error 42P17
+CREATE INDEX ev_cat ON ev (('at ' || at))
+
+statement error 42P17
+CREATE INDEX ev_arr ON ev ((CAST(ARRAY[at] AS text)))
+
+statement error 42P17
+CREATE INDEX ev_row ON ev ((CAST(ROW(at, 1) AS text)))
+
+statement error 42P17
+CREATE INDEX ev_json ON ev ((CAST(to_json(at) AS text)))
+
+statement error 42P17
+CREATE INDEX ev_pred ON ev (id) WHERE CAST(at AS text) = ''
+
+statement error 42P17
+CREATE INDEX ev_const ON ev ((t = CAST(isotstz '2024-07-01 12:00:00+00' AS text)))
+
+statement error 42P17
+CREATE TABLE evg (id i32 PRIMARY KEY, at isotstz, t text GENERATED ALWAYS AS (CAST(at AS text)) STORED)
+
+statement error 42P17
+CREATE TABLE evg (id i32 PRIMARY KEY, t text GENERATED ALWAYS AS (CAST(isotstz '2024-07-01 12:00:00+00' AS text)) STORED)
 
 statement error 42883
 SELECT isotstz '2024-01-02 03:04:05+00' = timestamptz '2024-01-02 03:04:05+00'

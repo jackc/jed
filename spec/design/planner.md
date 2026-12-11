@@ -697,7 +697,9 @@ kinds** and every operand is a **constant of the fold domain**:
   timestamp (without time zone), interval, a value of a registered, available host type, and a
   one-level array whose elements are all of those.
   The session-free datetime types are in the domain; `timestamptz` is not, since nearly every
-  operation over it reads the session time zone. A cast admitted for folding moves between domain
+  operation over it reads the session time zone, and neither is a value of a host type naming the
+  `timestamptz_io` codec, whose render reads the zone as `timestamptz`'s does (its output is
+  STABLE, [builtin-registration.md](builtin-registration.md) §7 step 6c item 6c). A cast admitted for folding moves between domain
   types only, and never from text to date, timestamp, or interval: those parse the clock-relative
   specials (`'now'`, `'today'`, …, [date.md](date.md) §6), so they read the transaction clock.
 

@@ -201,3 +201,47 @@ func TestHostSessionTypmodInput(t *testing.T) {
 		}
 	}
 }
+
+// A host type naming timestamptz_io renders in the session zone, and that render is STABLE as
+// timestamptz_out is: a prepared statement's cached plan renders a constant of it again under the
+// session's new zone, as it does a timestamptz constant (the corpus has no prepared statement).
+func TestHostZoneOutputPrepared(t *testing.T) {
+	t.Parallel()
+	b := jed.NewEnvironmentBuilder()
+	if err := b.RegisterType(jed.NewHostCodecType("isotstz", "test/isotstz", "timestamptz_io")); err != nil {
+		t.Fatal(err)
+	}
+	db, err := jed.CreateMemory(jed.MemoryOptions{Environment: b.Build()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	s, err := db.Session(jed.SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const lit = "'2024-07-01 12:00:00+00'"
+	for _, ty := range []string{"isotstz", "timestamptz"} {
+		c := ty + " " + lit
+		sql := "SELECT CAST(" + c + " AS text) || ' ' || ('at ' || " + c + ") || ' ' || CAST(ARRAY[" + c + "] AS text) || ' ' || CAST(ROW(" + c + ", 1) AS text)"
+		stmt, err := s.Prepare(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, z := range []struct{ zone, want string }{
+			{"UTC", `2024-07-01 12:00:00+00 at 2024-07-01 12:00:00+00 {"2024-07-01 12:00:00+00"} ("2024-07-01 12:00:00+00",1)`},
+			{"-02:00", `2024-07-01 14:00:00+02 at 2024-07-01 14:00:00+02 {"2024-07-01 14:00:00+02"} ("2024-07-01 14:00:00+02",1)`},
+			{"UTC", `2024-07-01 12:00:00+00 at 2024-07-01 12:00:00+00 {"2024-07-01 12:00:00+00"} ("2024-07-01 12:00:00+00",1)`},
+		} {
+			if err := s.SetTimeZone(z.zone); err != nil {
+				t.Fatal(err)
+			}
+			var got string
+			if err := s.QueryRowPrepared(ctx, stmt).Scan(&got); err != nil || got != z.want {
+				t.Errorf("%s prepared under %s: got %q %v, want %q", ty, z.zone, got, err, z.want)
+			}
+		}
+	}
+}
