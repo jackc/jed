@@ -1142,7 +1142,13 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 		// get the plan + result type; applyWindowStage folds it over the default frame (running
 		// with a window ORDER BY, whole-partition without — spec/design/window.md §6).
 		// A built-in aggregate's reserved registrations and the host aggregates of its name, through
-		// the aggregate matcher, as resolveAggregate's.
+		// the aggregate matcher, as resolveAggregate's. A window function in its argument is
+		// PostgreSQL's 42P20 here, checked before the matcher's plain-aggregate 42803.
+		for _, a := range fc.Args {
+			if exprHasWindow(*a) {
+				return nil, resolvedType{}, newError(WindowingError, "window function calls cannot be nested")
+			}
+		}
 		operand, _, rt, h, err := resolveAggregateCall(s, fc, sub, params, nil, nil, reservedOf(s).isAggregateName(name))
 		if err != nil {
 			return nil, resolvedType{}, err

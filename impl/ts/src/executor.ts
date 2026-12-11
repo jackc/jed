@@ -55229,7 +55229,13 @@ function resolveWindowCallWith(
     // A host window aggregate's entry (extensibility.md §4.2.3).
     let aggHost: HostAggEntry | undefined;
     // A built-in aggregate's reserved registrations and the host aggregates of its name, through the
-    // aggregate matcher, as resolveAggregate's.
+    // aggregate matcher, as resolveAggregate's. A window function in its argument is PostgreSQL's
+    // 42P20 here, checked before the matcher's plain-aggregate 42803.
+    for (const a of e.args) {
+      if (exprHasWindow(a)) {
+        throw engineError("windowing_error", "window function calls cannot be nested");
+      }
+    }
     const h = resolveAggregateCall(
       scope,
       { name: lname, args: e.args, distinct: false, star: e.star },

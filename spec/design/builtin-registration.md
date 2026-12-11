@@ -30,11 +30,10 @@
 > the host matcher with the catalog function path deleted, the scalar function kernels offered;
 > no format change) are built (2026-12-10); its operator registrations, the operator matcher, the
 > every-row operator cross-check and the switch of every built-in operator to the matcher (§8 item
-> 18 as decided; the operator kernels offered) are built in Go (2026-12-10), Rust and TS not yet;
-> host aggregates take family slots (Go); item 3's aggregate registrations, the aggregate matcher
-> and the aggregate switch (§8 item 20 decided (a), the catalog aggregate path deleted), the
-> operator matcher's memo and host operators ranked with the reserved ones by D1 are built in Go
-> (2026-12-10), Rust and TS not yet; §8 item 19 (integer and `decimal` → float implicit, as
+> 18 as decided; the operator kernels offered), host aggregates taking family slots, item 3's
+> aggregate registrations, the aggregate matcher and the aggregate switch (§8 item 20 decided (a),
+> the catalog aggregate path deleted), the operator matcher's memo and host operators ranked with
+> the reserved ones by D1 are built (2026-12-10, all cores); §8 item 19 (integer and `decimal` → float implicit, as
 > PostgreSQL; interval scaling as PostgreSQL's single `interval * float8`) is built (2026-12-10,
 > all cores).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
@@ -1370,10 +1369,10 @@ preloaded tier (item 4).
    rows an engine kernel implements (6c item 3, all cores):* they register
    through `RegisterFunction` and their calls resolve through the host matcher; their catalog rows
    stay data that the resolver hooks, collation derivation and a host argument's slot conversion
-   read. *Retired for the operator rows (Go):* they register through `RegisterOperator` and every
-   built-in operator call resolves through the operator matcher. The aggregate rows also register
-   through `RegisterAggregate` (Go), but their calls still resolve by the catalog rows until §8
-   item 20 is decided; the window rows still register by the internal call. `registerBuiltins` registers
+   read. *Retired for the operator and aggregate rows (all cores):* they register through
+   `RegisterOperator` and `RegisterAggregate`, and every built-in operator and aggregate call
+   resolves through the operator or aggregate matcher (§8 item 20 (a)); the window rows and the
+   hand-resolved aggregates still register by the internal call. `registerBuiltins` registers
    each catalog.toml row into the reserved component's tier through an internal registration, not
    `RegisterFunction`, `RegisterOperator` or `RegisterAggregate`. A row names no kernel: its
    evaluation arm is the engine code its name and slots select, which no public registration can
@@ -1908,7 +1907,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         matcher casts an integer or `decimal` operand into a float slot as the hand path does.
         The corpus passed on the matcher path except `expr/interval_scale.test`'s
         `INTERVAL '1 day' * NULL`, which item 19 resolves.
-        *Operator switch built, Go (2026-12-10).* Re-run before the switch (extended to
+        *Operator switch built, Go (2026-12-10); Rust and TypeScript a89c0045e.* Re-run before the switch (extended to
         `IS [NOT] DISTINCT FROM` over every operand pair: 48,645 calls by default, 55,344 with host
         types), the cross-check differed only on the 21 pinned unknown-operand calls, whose matcher
         outcome §8 item 18 decided. Every operator the matcher covered resolves through it alone:
@@ -1927,14 +1926,14 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         operator's resolver supplies), which verify.rb holds unoffered with the sequence and
         regex substring kernels. No existing corpus record moved; `expr/unknown_operator_operand.test`
         records the newly PostgreSQL outcomes (oracle-checked).
-        *Operator memo, Go (2026-12-10).* The matcher's answer for two built-in scalar operand
+        *Operator memo, Go (2026-12-10); Rust and TypeScript ported (a89c0045e), each with its own memo shape.* The matcher's answer for two built-in scalar operand
         types is a pure function of (symbol, left type, right type) over the immutable reserved
         operators, so the reserved tier memoizes it process-wide (a lazily filled `sync.Map`,
         never iterated); an unknown, host, enum, array, range or composite operand bypasses it,
         and host operators are ranked outside it (below), so one memo serves every environment.
         PlanOperators fell from +15% to +3.8% of the pre-switch base (`TestOperatorMemoAgrees`
         checks every symbol over every scalar pair against the uncached matcher).
-        *Host operators ranked with the reserved ones, Go (2026-12-10; D1 items 2–3).* A
+        *Host operators ranked with the reserved ones, all cores (2026-12-10; D1 items 2–3).* A
         symbol's reserved operators — over a host operand, through its implicit cast
         (extensibility.md §4.2.2 step 3), the cast's cost added — and its host operators are
         ranked together: an exact match first (reserved, then host); then the coercion pass's
@@ -1949,7 +1948,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         covers a host type converting to `i64` beside a host `+(dual, f64)`: `d + 2.5` is the
         reserved `i64 + decimal` on a tie (cast 1 + 3 = 4) and the host operator when the cast
         costs 2; `d + CAST(2 AS i32)` is reserved; `d + 2.5::f64` is the exact host match.
-        *Host aggregates take family slots, Go (2026-12-10).* A host aggregate's argument may be a
+        *Host aggregates take family slots, all cores (2026-12-10).* A host aggregate's argument may be a
         family (`family:integer`), as a host function's may: every member at no cost, a type that
         converts into the family at its coercion cost; an aggregate naming an engine kernel meets the
         kernel's slot when the kernel admits every member (`integer_avg` over `family:integer`).
@@ -1986,7 +1985,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         `count-empty` (2), `host-two-step` (722) and `host-ambiguous` (33). On the matcher path the
         whole corpus passes unchanged (memory 972, disk 859) and one unit test moves
         (`TestHostOperandConversion`'s `sum(twin)`, `42883` → `42725`).
-        *The aggregate switch, Go (2026-12-10; §8 item 20 (a)).* Every built-in aggregate, plain
+        *The aggregate switch, all cores (2026-12-10; §8 item 20 (a); Rust and TypeScript a013abe8c).* Every built-in aggregate, plain
         and as a window aggregate, resolves through `resolveAggregateCall`; the catalog aggregate
         path (`lookupAggregateOverload`, `selectAggregateOverload`, `resolveAggArgs`,
         `convertAggregateArgs`, `convertedAggArgs`, `convertedAggOverload`, `adoptAggUnknowns`,
@@ -2385,7 +2384,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     f64)`, `(f64, interval)` and `(interval, f64)` only, so the matcher answers `interval * NULL`,
     `NULL * interval` and `interval / NULL` through the single candidate (NULL), as PostgreSQL and
     the hand-written path do; those three pins left the cross-check, 21 remain.
-    *Built, Go (2026-12-10):* the switch (§7 step 6c item 3) takes the matcher's outcome for all 21.
+    *Built, all cores (2026-12-10):* the switch (§7 step 6c item 3) takes the matcher's outcome for all 21.
     No corpus record moved; `expr/unknown_operator_operand.test` records them, oracle-checked. One
     differs from PostgreSQL after all, which the list above got wrong: `time + NULL` (and
     `NULL + time`) returns a `time` NULL in PostgreSQL, whose last `oper_select_candidate` step
@@ -2394,7 +2393,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     cast explicit (time.md §9), so no candidate accepts a `time` there and the call is `42725`,
     ledgered in `oracle_overrides.toml` with the cast divergence as its cause. (Making `time →
     interval` implicit, as PostgreSQL, would also need that last step in the matcher; neither is
-    taken here.) Built (Go).
+    taken here.) Built (all cores).
 19. **Integer and `decimal` into float** (found stopping item 15). jed's float was a strict island:
     an integer or `decimal` value reached `f32`/`f64` only by an explicit cast, a numeric literal
     adapting to a float operand being the one exception, where PostgreSQL's `int2`/`int4`/`int8`/
@@ -2493,7 +2492,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     the shims of (b) would be a second aggregate-only coercion rule.
 
     *Decided 2026-12-10 (a), by the lead agent under the maintainer's standing brief; consistent
-    with the abs rule and scalar host conversion.* *Built (Go), 2026-12-10:* the aggregate switch
+    with the abs rule and scalar host conversion.* *Built (all cores), 2026-12-10:* the aggregate switch
     (§7 step 6c item 3) — no corpus record moved; `aggregates/unknown_argument.test` adds
     `count()` `42809` and the unknown-argument outcomes, and host-types.md §5.2's aggregate
     paragraph states the function rule.

@@ -3354,6 +3354,14 @@ fn resolve_window_spec(
         // with a window ORDER BY, whole-partition without — spec/design/window.md §6).
         // A built-in aggregate's reserved registrations and the host aggregates of its name, through
         // the aggregate matcher, as resolve_aggregate's.
+        // A window function in its argument is PostgreSQL's 42P20 here, checked before the
+        // matcher's plain-aggregate 42803.
+        if args.iter().any(expr_has_window) {
+            return Err(EngineError::new(
+                SqlState::WindowingError,
+                "window function calls cannot be nested",
+            ));
+        }
         let reserved = reserved_of(scope).is_aggregate_name(&lname);
         let call = resolve_aggregate_call(scope, &lname, args, star, false, reserved, sub, params)?;
         let (aggplan, result, host, json_tys) =

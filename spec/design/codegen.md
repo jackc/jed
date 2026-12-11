@@ -164,9 +164,10 @@ eval *logic* they dispatch to stays hand-written (§2).
   Go's `registerReservedFunctions`, the `RegisterFunction` calls themselves, and Rust's and
   TypeScript's `RESERVED_FUNCTION_ROWS`, the rows each core's reserved tier registers through its
   public registration's validation — and its operator registrations (Go's `reservedOperatorRows`,
-  so far Go only): one per type tuple of every operator row with a symbol, naming its kernel, which
+  Rust's and TypeScript's `RESERVED_OPERATOR_ROWS`): one per type tuple of every operator row with a symbol, naming its kernel, which
   the reserved tier registers through `RegisterFunction` and `RegisterOperator` — and its
-  aggregate registrations (Go's `registerReservedAggregates`, so far Go only): one
+  aggregate registrations (Go's `registerReservedAggregates`, Rust's and TypeScript's
+  `RESERVED_AGGREGATE_ROWS`): one
   `NewEngineKernelAggregate` per argument type tuple of every catalog aggregate row a plain
   aggregate kernel implements (a row named by exact types at those types, a family row at each
   member type, a polymorphic family once at the kernel's pseudo-type, the statistics aggregates'

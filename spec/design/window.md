@@ -160,7 +160,8 @@ Two consequences are load-bearing:
   function's `PARTITION BY`/`ORDER BY`/frame bound (those run *before* the window stage) — that is
   `42P20` (§7), the windowing analog of the aggregate's `42803` ([aggregates.md](aggregates.md) §6);
   a window function nested in an *aggregate's* argument is `42803` (an aggregate cannot fold a window
-  result, since the window stage runs after aggregation).
+  result, since the window stage runs after aggregation), and in a *window aggregate's* argument
+  (`sum(row_number() OVER ()) OVER ()`) PostgreSQL's `42P20` "window function calls cannot be nested".
 - **`DISTINCT`/`ORDER BY`/`LIMIT` see post-window rows**, so a query may `ORDER BY` or filter on
   a `row_number()` (via a wrapping subquery; a window function in the *same* query's `WHERE` is
   still `42P20` — push it down a level, exactly as PostgreSQL requires).
