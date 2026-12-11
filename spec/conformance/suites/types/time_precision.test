@@ -4,7 +4,7 @@
 # shift, unlike timestamp), and the rounding may land on 24:00:00. A literal rounds at resolve; a
 # runtime value rounds through the cast's typmod, on INSERT/UPDATE assignment, and through a composite
 # field. jed_columns shows time(p). All rows oracle-checked against PostgreSQL.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, cast.explicit, cast.string_literal, types.i32, types.text, types.time, types.composite, types.array, harness.params
+# requires: ddl.create_table, ddl.primary_key, ddl.alter_table, ddl.column_default, dml.insert, dml.insert_multi_row, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, cast.explicit, cast.string_literal, types.i32, types.text, types.time, types.composite, types.array, harness.params
 
 query TTTT nosort
 SELECT '12:34:56.789567'::time(3), '12:34:56.5'::time(0), '12:34:56.789567'::time(6), CAST('12:34:56.04' AS time(1))
@@ -121,3 +121,38 @@ SELECT '10:00:00.1234567'::time(6)
 
 statement error 42601
 SELECT '10:00'::time(-1)
+
+# A constant DEFAULT on a time(p) column rounds to the column's precision when it is stored, and an
+# ALTER … TYPE time(q) converts the stored default as it converts the rows (PostgreSQL re-coerces the
+# default expression), so a row inserted afterwards takes the converted default; an ADD COLUMN default
+# fills the existing rows rounded. (These records are not yet oracle-checked.)
+statement ok
+CREATE TABLE tdef (id i32 PRIMARY KEY, e time(1) DEFAULT '01:02:03.456')
+
+statement ok
+INSERT INTO tdef (id) VALUES (1)
+
+query IT nosort
+SELECT id, e FROM tdef ORDER BY id
+----
+1
+01:02:03.5
+
+statement ok
+ALTER TABLE tdef ALTER COLUMN e TYPE time(0)
+
+statement ok
+INSERT INTO tdef (id) VALUES (2)
+
+statement ok
+ALTER TABLE tdef ADD COLUMN f time(2) DEFAULT '05:06:07.891'
+
+query ITT nosort
+SELECT id, e, f FROM tdef ORDER BY id
+----
+1
+01:02:04
+05:06:07.89
+2
+01:02:04
+05:06:07.89
