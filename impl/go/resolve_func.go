@@ -3616,23 +3616,43 @@ func cheapestCoercion(src argSource, accept func(scalarType) bool) (int, scalarT
 	case argDecimalLiteral:
 		literal = "decimal_literal"
 	}
+	ownName := own.CanonicalName()
 	bestCost, bestTo, found := 0, scalarType(0), false
-	for _, row := range argCoercions {
-		if row.From != own.CanonicalName() && (literal == "" || row.From != literal) {
+	for _, row := range argCoercionRows {
+		if row.from != ownName && (literal == "" || row.from != literal) {
 			continue
 		}
-		to, ok := scalarTypeFromName(row.To)
-		if !ok || !accept(to) {
+		to := row.to
+		if !row.toOK || !accept(to) {
 			continue
 		}
 		if src.kind == argIntLiteral && to == scalarInt16 && !to.InRange(src.lit) {
 			continue
 		}
-		if !found || row.Cost < bestCost {
-			bestCost, bestTo, found = row.Cost, to, true
+		if !found || row.cost < bestCost {
+			bestCost, bestTo, found = row.cost, to, true
 		}
 	}
 	return bestCost, bestTo, found
+}
+
+// argCoercionRows is argCoercions with each target type read once (scalarTypeFromName), in table
+// order.
+var argCoercionRows = func() []argCoercionRow {
+	out := make([]argCoercionRow, len(argCoercions))
+	for i, row := range argCoercions {
+		to, ok := scalarTypeFromName(row.To)
+		out[i] = argCoercionRow{from: row.From, to: to, toOK: ok, cost: row.Cost}
+	}
+	return out
+}()
+
+// argCoercionRow is one argCoercions row with its target type read.
+type argCoercionRow struct {
+	from string
+	to   scalarType
+	toOK bool
+	cost int
 }
 
 // decimalArgument keeps the dedicated numeric resolvers' NULL and result-width rules.
