@@ -945,9 +945,10 @@ func canonicalBtreeOpclass(name string) string {
 		}
 	}
 	// A built-in with no scalar member (uuid) keys by its column's class, named for the type
-	// (columnBtreeOpclass; builtin-registration.md §3.6 item 5).
+	// (columnBtreeOpclass; builtin-registration.md §3.6 item 5) — one with an equality: json and
+	// jsonpath have no B-tree class (42704), as when their scalars named none.
 	for _, t := range builtinTypes {
-		if e := t.interned; e.scalar == scalarNone && name == e.name+"_ops" {
+		if e := t.interned; e.scalar == scalarNone && e.comparable() && name == e.name+"_ops" {
 			return name
 		}
 	}

@@ -2525,7 +2525,12 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         not stored (grammar.md §24: an inline entry takes no select-list literal; PostgreSQL stores
         it, ledgered, `dml/text_storage_assign.test`), and `ANALYZE` over an array of `json` or
         `jsonpath` has no element terms where it gave `XX001` (an inline entry with no equality is
-        no GIN element, `query/statistics_p9.test`).
+        no GIN element, `query/statistics_p9.test`). A third: an `ON CONFLICT` element decorated
+        `json_ops` or `jsonpath_ops` is `42704` (no B-tree class, as PostgreSQL), where the `json`
+        retirement made it `42P10` — a scalarless entry names a B-tree class only when it has an
+        equality (`dml/insert_on_conflict_decorations.test`). A `uuid` or `bytea` column in a
+        `json_to_record` definition list is read by its input, as before and as in PostgreSQL
+        (`json/json_record.test`).
      6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
         whether a type's family binding and inline value form can become registration fields a
         host type may set, or stay the built-ins' with a stated reason.

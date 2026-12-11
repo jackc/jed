@@ -3,7 +3,7 @@
 # member of its name, coerced to the declared type; a missing member / JSON null → SQL NULL. _record →
 # one row, _recordset → one row per array element. A non-object/non-array → 22023; a col-def list is
 # required (else 42601). Output matches the postgres:18 oracle. Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.order_by, query.aggregates, query.cross_join, types.jsonb, types.json, types.jsonpath, types.array, func.coldeflist, func.json_record, func.json_srf, func.json_each, func.jsonb_path, func.regexp_matches, func.regexp_split_to_table, func.string_to_array, func.array
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.order_by, query.aggregates, query.cross_join, types.jsonb, types.json, types.jsonpath, types.array, types.uuid, types.bytea, func.coldeflist, func.json_record, func.json_srf, func.json_each, func.jsonb_path, func.regexp_matches, func.regexp_split_to_table, func.string_to_array, func.array
 
 # jsonb_to_record: members → columns by name, coerced to the declared types.
 query ITB nosort
@@ -156,3 +156,31 @@ a
 2
 20
 b
+
+# A uuid or bytea column in the definition list reads the member's text through the type's input
+# (22P02 when malformed, at the row).
+query TT nosort
+SELECT * FROM json_to_record('{"u": "00000000-0000-0000-0000-000000000002", "b": "\\x0102"}') AS r(u uuid, b bytea)
+----
+00000000-0000-0000-0000-000000000002
+\x0102
+
+query TT nosort
+SELECT * FROM jsonb_to_record('{"u": "00000000-0000-0000-0000-000000000002", "b": "\\x0102"}') AS r(u uuid, b bytea)
+----
+00000000-0000-0000-0000-000000000002
+\x0102
+
+query T nosort
+SELECT * FROM json_to_recordset('[{"u": "00000000-0000-0000-0000-000000000003"}, {"u": null}]') AS r(u uuid)
+----
+00000000-0000-0000-0000-000000000003
+NULL
+
+query T nosort
+SELECT * FROM jsonb_to_recordset('[{"b": "\\xff"}]') AS r(b bytea)
+----
+\xff
+
+statement error 22P02
+SELECT * FROM json_to_record('{"u": "nope"}') AS r(u uuid)
