@@ -906,9 +906,9 @@ impl Engine {
                 return Ok(t);
             }
             if let Some(rdesc) = crate::range::range_by_name(n) {
-                return Ok(Type::Range(Box::new(Type::Scalar(
-                    crate::range::element_scalar(rdesc),
-                ))));
+                return Ok(Type::Range(Box::new(
+                    crate::range::RangeElem::of(rdesc).ty().clone(),
+                )));
             }
             // A domain in a column-definition list is a follow-on (spec/design/domain.md §4).
             if self.read_snap().domain(n).is_some() {

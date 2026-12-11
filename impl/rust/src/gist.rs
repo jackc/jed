@@ -28,13 +28,12 @@
 //! ordered canonically (`bound_total_cmp`, ties by storage-key / subtree-min-key), so a node's
 //! bytes are a pure function of its entry set; pages are assigned in a canonical post-order walk.
 
-use crate::catalog::ColType;
 use crate::error::{EngineError, Result};
 use crate::format::{DecodeMode, encode_range_body, read_range_body};
 use crate::host_type::HostGistEntry;
 use crate::range::{range_contains, range_overlaps, range_total_cmp, range_union};
 use crate::sqlstate::SqlState;
-use crate::types::{ScalarType, Type};
+use crate::types::Type;
 use crate::value::{RangeVal, Value};
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -67,14 +66,14 @@ pub enum GistStrategy {
 }
 
 /// The operator class of one indexed column — the only type-specific part of a GiST index
-/// (gist.md §2). `Range` is `range_ops` over a range column whose element subtype is `ScalarType`;
+/// (gist.md §2). `Range` is `range_ops` over a range column whose element is the `RangeElem`;
 /// `Scalar` is the `=` opclass over a fixed-width keyable scalar column (whose bound is opaque key
 /// bytes the executor produces, so the variant carries no type — the tree never encodes a value,
 /// only compares bytes). A multi-column index threads one opclass per column.
 #[derive(Clone, Debug)]
 pub enum GistOpclass {
-    /// `range_ops` — the component bound is the range value codec over this element subtype.
-    Range(ScalarType),
+    /// `range_ops` — the component bound is the range value codec over this range's element.
+    Range(crate::range::RangeElem),
     /// scalar `=` — the component bound is `[min, max]` over the order-preserving key encoding.
     Scalar,
     /// A host type's opclass (host-types.md §7): the component bound is `u16 len ‖ bytes`, the
@@ -113,10 +112,10 @@ pub enum GistQuery {
 
 /// One column's leaf-bound input, the executor → tree hand-off when building a row's leaf key
 /// (gist.md §4.1). The executor knows the value; the tree owns the byte layout. A `Range` carries
-/// its element subtype (for `encode_range_body`); a `Scalar` carries the value's already-encoded
+/// its range's element (for `encode_range_body`); a `Scalar` carries the value's already-encoded
 /// order-preserving KEY bytes (gist.rs never encodes a value).
 pub enum GistLeafComp<'a> {
-    Range(ScalarType, &'a RangeVal),
+    Range(crate::range::RangeElem, &'a RangeVal),
     Scalar(&'a [u8]),
     /// A host opclass's leaf bound (its `leaf_key` of the row body).
     Host(&'a [u8]),
@@ -136,8 +135,11 @@ pub fn opclass_for(ty: &Type) -> GistOpclass {
         let g = h.entry.as_ref().and_then(|e| e.gist.clone());
         return GistOpclass::Host(g.unwrap_or_else(crate::host_type::missing_host_gist));
     }
-    match ty.range_element() {
-        Some(elem) => GistOpclass::Range(elem.scalar()),
+    match ty
+        .range_element()
+        .and_then(crate::range::RangeElem::of_type)
+    {
+        Some(elem) => GistOpclass::Range(elem),
         None => GistOpclass::Scalar,
     }
 }
@@ -147,9 +149,7 @@ impl GistOpclass {
     /// node codec adds the `bound_len` framing over the whole tuple, gist.md §4.1).
     fn encode_comp(&self, b: &GistBoundKey) -> Vec<u8> {
         match (self, b) {
-            (GistOpclass::Range(s), GistBoundKey::Range(rv)) => {
-                encode_range_body(&ColType::Scalar(*s), rv)
-            }
+            (GistOpclass::Range(e), GistBoundKey::Range(rv)) => encode_range_body(e.col(), rv),
             (GistOpclass::Scalar, GistBoundKey::Scalar { min, max }) => {
                 // `[min, max]`, each a length-prefixed key blob — self-delimiting and width-agnostic
                 // (so the deferred variable-width keyables slot in unchanged, gist.md §11).
@@ -168,9 +168,8 @@ impl GistOpclass {
     /// Read one self-delimiting component bound starting at `pos`, advancing it past the bound.
     fn read_comp(&self, buf: &[u8], pos: &mut usize) -> Result<GistBoundKey> {
         match self {
-            GistOpclass::Range(s) => {
-                let elem = ColType::Scalar(*s);
-                match read_range_body(&elem, buf, pos, DecodeMode::Construct)? {
+            GistOpclass::Range(e) => {
+                match read_range_body(e.col(), buf, pos, DecodeMode::Construct)? {
                     Value::Range(rv) => Ok(GistBoundKey::Range(rv)),
                     _ => Err(corrupt("gist: bound is not a range")),
                 }
@@ -811,7 +810,7 @@ pub fn leaf_key_multi(comps: &[GistLeafComp], skey: &[u8]) -> Vec<u8> {
 }
 
 /// Build a single-column `range_ops` leaf-store key (the GX1 convenience over `leaf_key_multi`).
-pub fn range_leaf_key(elem: ScalarType, rv: &RangeVal, skey: &[u8]) -> Vec<u8> {
+pub fn range_leaf_key(elem: crate::range::RangeElem, rv: &RangeVal, skey: &[u8]) -> Vec<u8> {
     leaf_key_multi(&[GistLeafComp::Range(elem, rv)], skey)
 }
 
@@ -934,11 +933,15 @@ const _: fn() -> Ordering = || Ordering::Equal;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ScalarType;
+
+    /// The `i32range` element.
+    fn i32_elem() -> crate::range::RangeElem {
+        crate::range::RangeElem::named("i32").expect("i32 has a range")
+    }
     use std::collections::HashMap;
 
     fn i32_range_ops() -> Vec<GistOpclass> {
-        vec![GistOpclass::Range(ScalarType::Int32)]
+        vec![GistOpclass::Range(i32_elem())]
     }
 
     /// A canonical discrete `[lo, hi)` i32 range value.
@@ -1131,7 +1134,7 @@ mod tests {
     fn leaf_key_round_trips() {
         let ops = i32_range_ops();
         for (b, id) in [(r(1, 5), 1u32), (r(-3, 100), 7), (RangeVal::empty(), 9)] {
-            let k = range_leaf_key(ScalarType::Int32, &b, &skey(id));
+            let k = range_leaf_key(i32_elem(), &b, &skey(id));
             let (b2, sk2) = decode_leaf_key(&ops, &k).unwrap();
             assert_eq!(b2, vec![GistBoundKey::Range(b)]);
             assert_eq!(sk2, skey(id));
@@ -1148,7 +1151,7 @@ mod tests {
             .collect();
         let keys_fwd: Vec<Vec<u8>> = rows
             .iter()
-            .map(|&(lo, hi, id)| range_leaf_key(ScalarType::Int32, &r(lo, hi), &skey(id)))
+            .map(|&(lo, hi, id)| range_leaf_key(i32_elem(), &r(lo, hi), &skey(id)))
             .collect();
         let mut keys_rev = keys_fwd.clone();
         keys_rev.reverse();
@@ -1274,14 +1277,14 @@ mod tests {
     /// A two-column `(scalar =, range &&)` index — the canonical `EXCLUDE (a WITH =, r WITH &&)`
     /// shape (gist.md §7). Each row is `(scalar a, range [lo,hi), id)`.
     fn multi_ops() -> Vec<GistOpclass> {
-        vec![GistOpclass::Scalar, GistOpclass::Range(ScalarType::Int32)]
+        vec![GistOpclass::Scalar, GistOpclass::Range(i32_elem())]
     }
 
     fn multi_leaf(a: i32, lo: i32, hi: i32, id: u32) -> Vec<u8> {
         leaf_key_multi(
             &[
                 GistLeafComp::Scalar(&i32_key(a)),
-                GistLeafComp::Range(ScalarType::Int32, &r(lo, hi)),
+                GistLeafComp::Range(i32_elem(), &r(lo, hi)),
             ],
             &skey(id),
         )

@@ -3090,8 +3090,7 @@ impl Engine {
                     // a bijection), and it is safe to discard, since a run that evaluates it is
                     // always an attempt (cost.md §6.1).
                     if ord != store.col_types().len()
-                        || !resolved_range_element_scalar(&plan.group_expr_types[0])
-                            .is_some_and(|s| s.class_integer())
+                        || !integer_lane_result(&plan.group_expr_types[0])
                         || !discard_safe(key_expr)
                     {
                         return false;

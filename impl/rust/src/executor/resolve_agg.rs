@@ -560,7 +560,7 @@ pub(crate) fn arg_family(t: &ResolvedType) -> Option<&'static str> {
         ResolvedType::Timestamptz => Some("timestamptz"),
         ResolvedType::Date => Some("date"),
         ResolvedType::Host(h) if h.is_time() => Some("time"),
-        ResolvedType::Interval => Some("interval"),
+        ResolvedType::Host(h) if h.is_interval() => Some("interval"),
         ResolvedType::Host(h) if h.is_json() => Some("json"),
         ResolvedType::Host(h) if h.is_jsonb() => Some("jsonb"),
         ResolvedType::Host(h) if h.is_jsonpath() => Some("jsonpath"),
@@ -634,7 +634,6 @@ pub(crate) fn family_param_scalar(family: &str) -> Option<ScalarType> {
         "date" => ScalarType::Date,
         "timestamp" => ScalarType::Timestamp,
         "timestamptz" => ScalarType::Timestamptz,
-        "interval" => ScalarType::Interval,
         _ => return None,
     })
 }
@@ -708,7 +707,6 @@ pub(crate) fn resolved_to_scalar(t: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Timestamp => ScalarType::Timestamp,
         ResolvedType::Timestamptz => ScalarType::Timestamptz,
         ResolvedType::Date => ScalarType::Date,
-        ResolvedType::Interval => ScalarType::Interval,
         ResolvedType::Composite(_)
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
@@ -961,7 +959,6 @@ pub(crate) fn elem_scalar_hint(t: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Timestamp => Some(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
         ResolvedType::Date => Some(ScalarType::Date),
-        ResolvedType::Interval => Some(ScalarType::Interval),
         ResolvedType::Null
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
@@ -1091,7 +1088,8 @@ pub(crate) fn resolve_date_trunc(
         return Err(no_func_overload("date_trunc"));
     }
     let result = match value_t {
-        ResolvedType::Timestamp | ResolvedType::Timestamptz | ResolvedType::Interval => value_t,
+        ResolvedType::Timestamp | ResolvedType::Timestamptz => value_t,
+        ref t if t.is_interval() => value_t,
         _ => return Err(no_func_overload("date_trunc")),
     };
     let zone = if args.len() == 3 {
@@ -1145,15 +1143,17 @@ pub(crate) fn is_range_ctor_name(name: &str) -> bool {
 /// bound (always ok); an integer adapts to an integer (range-checked) or decimal element; a decimal
 /// to a decimal element; an already-temporal value to its own element; and a string literal/text to
 /// a temporal element (parsed at eval). Anything else is no overload (42883).
-pub(crate) fn range_bound_assignable(t: &ResolvedType, elem: ScalarType) -> bool {
+pub(crate) fn range_bound_assignable(t: &ResolvedType, elem: crate::range::RangeElem) -> bool {
+    let e = elem.resolved();
     match t {
         ResolvedType::Null => true,
-        ResolvedType::Int(_) => elem.is_integer() || elem.is_decimal(),
-        ResolvedType::Decimal => elem.is_decimal(),
-        ResolvedType::Timestamp => elem.is_timestamp(),
-        ResolvedType::Timestamptz => elem.is_timestamptz(),
-        ResolvedType::Date => elem.is_date(),
-        ResolvedType::Text => elem.is_timestamp() || elem.is_timestamptz() || elem.is_date(),
+        ResolvedType::Int(_) => matches!(e, ResolvedType::Int(_) | ResolvedType::Decimal),
+        ResolvedType::Decimal => matches!(e, ResolvedType::Decimal),
+        ResolvedType::Timestamp | ResolvedType::Timestamptz | ResolvedType::Date => e == t,
+        ResolvedType::Text => matches!(
+            e,
+            ResolvedType::Timestamp | ResolvedType::Timestamptz | ResolvedType::Date
+        ),
         _ => false,
     }
 }
@@ -1173,7 +1173,8 @@ pub(crate) fn resolve_range_ctor(
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
     let desc = crate::range::range_by_name(name).expect("is_range_ctor_name gated the call");
-    let elem = crate::range::element_scalar(desc);
+    let elem = crate::range::RangeElem::of(desc);
+    let hint = elem.hint();
     // Only the 2-arg (lo, hi) and 3-arg (lo, hi, bounds) overloads exist.
     if args.len() != 2 && args.len() != 3 {
         return Err(no_func_overload(name));
@@ -1183,7 +1184,7 @@ pub(crate) fn resolve_range_ctor(
         if i < 2 {
             // A bound: offer the element scalar as the literal-adaptation hint, then check the
             // resolved type is assignable to the element (else no overload).
-            let (r, t) = resolve_arg(scope, a, Some(elem), agg, params)?;
+            let (r, t) = resolve_arg(scope, a, hint, agg, params)?;
             if !range_bound_assignable(&t, elem) {
                 return Err(no_func_overload(name));
             }
@@ -1200,7 +1201,7 @@ pub(crate) fn resolve_range_ctor(
     }
     Ok((
         RExpr::RangeCtor { elem, args: rargs },
-        ResolvedType::Range(Box::new(resolved_type_of(elem))),
+        ResolvedType::Range(Box::new(elem.resolved().clone())),
     ))
 }
 
@@ -2678,7 +2679,6 @@ pub(crate) fn hypo_arg_compatible(arg: &ResolvedType, key: &ResolvedType) -> boo
             | (Timestamp, Timestamp)
             | (Timestamptz, Timestamptz)
             | (Date, Date)
-            | (Interval, Interval)
     )
 }
 

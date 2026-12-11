@@ -74,8 +74,8 @@ impl Engine {
                     "a type modifier on a range type is not supported",
                 ));
             }
-            let elem = crate::range::element_scalar(rdesc);
-            return Ok((Type::Range(Box::new(Type::Scalar(elem))), Typmod::NONE));
+            let elem = crate::range::RangeElem::of(rdesc);
+            return Ok((Type::Range(Box::new(elem.ty().clone())), Typmod::NONE));
         }
         if Type::builtin_named(name).is_some() {
             return resolve_builtin_decl(name, type_mod);

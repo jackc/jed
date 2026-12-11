@@ -190,9 +190,12 @@ pub(crate) fn eval_range_func(func: &RangeFunc, vals: &[Value]) -> Result<Value>
 /// adapts), the bounds flags are read (default `[)`; a NULL 3-arg flags → 22000; an invalid flags
 /// string → 42601), and `finalize` produces the canonical value (order-check 22000, canonicalize,
 /// empty-normalize).
-pub(crate) fn eval_range_ctor(elem: ScalarType, vals: &[Value], iz: &InputZone) -> Result<Value> {
-    let desc =
-        crate::range::range_for_element(elem).expect("a range constructor's elem has a range");
+pub(crate) fn eval_range_ctor(
+    elem: crate::range::RangeElem,
+    vals: &[Value],
+    iz: &InputZone,
+) -> Result<Value> {
+    let desc = elem.desc();
     let lower = coerce_range_bound(vals[0].clone(), elem, iz)?;
     let upper = coerce_range_bound(vals[1].clone(), elem, iz)?;
     let (lower_inc, upper_inc) = match vals.get(2) {
@@ -212,15 +215,16 @@ pub(crate) fn eval_range_ctor(elem: ScalarType, vals: &[Value], iz: &InputZone) 
 }
 
 /// Coerce one constructor bound value to the range element `elem`, returning `None` for a NULL bound
-/// (an infinite bound). Reuses [`store_value`] (the INSERT/UPDATE assignment coercion): an integer
-/// range-checks into the element (22003), an int→decimal widens, a text→temporal parses, and a
-/// non-assignable value is 42804 (the resolver already screened the common 42883 cases).
+/// (an infinite bound). Reuses the INSERT/UPDATE assignment coercion through the element's column
+/// type: an integer range-checks into the element (22003), an int→decimal widens, a text→temporal
+/// parses, and a non-assignable value is 42804 (the resolver already screened the common 42883
+/// cases).
 pub(crate) fn coerce_range_bound(
     v: Value,
-    elem: ScalarType,
+    elem: crate::range::RangeElem,
     iz: &InputZone,
 ) -> Result<Option<Value>> {
-    match store_value(v, elem, Typmod::NONE, false, "range bound", iz)? {
+    match elem.coerce(v, "range bound", iz)? {
         Value::Null => Ok(None),
         other => Ok(Some(other)),
     }
@@ -235,7 +239,7 @@ pub(crate) fn eval_range_op(
     op: RangeOp,
     l: &Value,
     r: &Value,
-    elem: ScalarType,
+    elem: crate::range::RangeElem,
     iz: &InputZone,
 ) -> Result<Value> {
     if matches!(l, Value::Null) || matches!(r, Value::Null) {
@@ -244,12 +248,12 @@ pub(crate) fn eval_range_op(
     let result = match op {
         // `range @> element`: l is the range, r the element (coerced to the range's element type).
         RangeOp::ContainsElem => {
-            let e = store_value(r.clone(), elem, Typmod::NONE, false, "range element", iz)?;
+            let e = elem.coerce(r.clone(), "range element", iz)?;
             crate::range::range_contains_elem(expect_range(l), &e)
         }
         // `element <@ range`: l is the element, r the range.
         RangeOp::ElemContainedBy => {
-            let e = store_value(l.clone(), elem, Typmod::NONE, false, "range element", iz)?;
+            let e = elem.coerce(l.clone(), "range element", iz)?;
             crate::range::range_contains_elem(expect_range(r), &e)
         }
         _ => {
@@ -1052,7 +1056,6 @@ pub(crate) fn scalar_for_param_hint(rt: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Timestamp => Some(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
         ResolvedType::Date => Some(ScalarType::Date),
-        ResolvedType::Interval => Some(ScalarType::Interval),
         ResolvedType::Null
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
@@ -1367,7 +1370,6 @@ pub(crate) fn require_bool(ty: &ResolvedType, msg: &str) -> Result<()> {
         | ResolvedType::Timestamp
         | ResolvedType::Timestamptz
         | ResolvedType::Date
-        | ResolvedType::Interval
         | ResolvedType::Float(_)
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
@@ -1787,8 +1789,9 @@ pub(crate) fn coerce_string_to_composite(
                     // A range-typed field: the token is a range text literal, coerced through
                     // `range_in` — the same path a bare `'[1,5)'::i32range` cast uses.
                     Type::Range(elem_ty) => {
-                        let desc = crate::range::range_for_element(elem_ty.scalar())
-                            .expect("a range field's element always has a range type");
+                        let desc = crate::range::RangeElem::of_type(elem_ty)
+                            .expect("a range field's element always has a range type")
+                            .desc();
                         coerce_string_to_range_expr(&s, desc, iz)?
                     }
                     // An enum field reads its token by `enum_in` (spec/design/enum.md §2).
@@ -1802,10 +1805,16 @@ pub(crate) fn coerce_string_to_composite(
                         )
                     }
                     // A host-typed field reads its token by the type's input (host-types.md §3); a
-                    // `time(p)` field rounds it (its codec's typmod rule).
+                    // built-in's under the field's typmod (an interval's qualifier, interval.md
+                    // §6.1); a `time(p)` field rounds it (its codec's typmod rule).
                     Type::Host(h) => {
                         let e = h.entry_or_placeholder();
-                        let v = crate::host_type::parse_host_in(&e, &s, iz.casing())?;
+                        let v = crate::host_type::read_under_typmod(
+                            &e,
+                            &s,
+                            &Typmod::of_field(f),
+                            iz.casing(),
+                        )?;
                         let v = e.apply_inline_typmod(v, &Typmod::of_field(f))?;
                         (
                             super::host_resolve::host_const_node(v),
@@ -2076,8 +2085,9 @@ fn resolve_container_assign_with(
         let iz = scope.catalog.input_zone();
         match col_ty {
             Type::Range(elem) => {
-                let desc = crate::range::range_for_element(elem.scalar())
-                    .expect("a range column's element always has a range type");
+                let desc = crate::range::RangeElem::of_type(elem)
+                    .expect("a range column's element always has a range type")
+                    .desc();
                 let (node, _) = coerce_string_to_range_expr(s, desc, &iz)
                     .map_err(|e| e.with_position(pos.0))?;
                 params.note_input_zone(&iz);
@@ -2237,7 +2247,7 @@ pub(crate) fn coerce_string_to_range_expr(
     iz: &InputZone,
 ) -> Result<(RExpr, ResolvedType)> {
     let val = coerce_string_to_range(text, desc, iz)?;
-    let elem_rt = resolved_type_of(crate::range::element_scalar(desc));
+    let elem_rt = crate::range::RangeElem::of(desc).resolved().clone();
     Ok((
         RExpr::ConstRange(Box::new(val)),
         ResolvedType::Range(Box::new(elem_rt)),
@@ -2255,14 +2265,11 @@ pub(crate) fn coerce_string_to_range(
     if parsed.empty {
         return Ok(RangeVal::empty());
     }
-    let elem = crate::range::element_scalar(desc);
+    let elem = crate::range::RangeElem::of(desc);
     let coerce_bound = |b: &Option<String>| -> Result<Option<Value>> {
         match b {
             None => Ok(None),
-            Some(s) => {
-                let (node, _) = coerce_string_literal(s, elem, Typmod::NONE, iz)?;
-                Ok(Some(rexpr_const_to_value(&node)?))
-            }
+            Some(s) => Ok(Some(elem.read_text(s, iz)?)),
         }
     };
     let lower = coerce_bound(&parsed.lower)?;
@@ -2279,8 +2286,7 @@ pub(crate) fn coerce_string_literal(
     let typmod = tm.decimal;
     let varchar_len = tm.varchar_len;
     Ok(match target {
-        // A `timestamp(p)` target rounds the parsed value (timestamp.md §8); a qualified interval
-        // target reads the text under its qualifier and cuts it (interval.md §6.1).
+        // A `timestamp(p)` target rounds the parsed value (timestamp.md §8).
         ScalarType::Timestamp => (
             RExpr::ConstTimestamp(adjust_timestamp_typmod(parse_timestamp(s)?, tm.temporal)?),
             ResolvedType::Timestamp,
@@ -2291,10 +2297,6 @@ pub(crate) fn coerce_string_literal(
                 tm.temporal,
             )?),
             ResolvedType::Timestamptz,
-        ),
-        ScalarType::Interval => (
-            RExpr::ConstInterval(interval::parse_interval_typmod(s, tm.temporal)?),
-            ResolvedType::Interval,
         ),
         ScalarType::Date => (RExpr::ConstDate(parse_date(s)?), ResolvedType::Date),
         // `text 'x'` is identity — the string IS the value. A `varchar(n) 'x'` typed literal /
@@ -2340,7 +2342,12 @@ pub(crate) fn coerce_string_literal(
             RExpr::ConstFloat32(parse_f32_literal(s)?),
             ResolvedType::Float(ScalarType::Float32),
         ),
-        ScalarType::CarrierBytes | ScalarType::CarrierVarbytes | ScalarType::CarrierJsonb => {
+        // A built-in with no scalar member (interval) reads its literal by its entry
+        // (builtin-registration.md §3.6 item 5).
+        ScalarType::CarrierBytes
+        | ScalarType::CarrierVarbytes
+        | ScalarType::CarrierJsonb
+        | ScalarType::CarrierInterval => {
             unreachable!("a class carrier names no type a literal coerces to")
         }
     })
@@ -2776,7 +2783,7 @@ pub(crate) fn check_conflict_names(catalog: &Engine, c: &ConflictColumn) -> Resu
 }
 
 /// Every scalar type, for the operator-class name set.
-const ALL_SCALARS: [ScalarType; 12] = [
+const ALL_SCALARS: [ScalarType; 11] = [
     ScalarType::Int16,
     ScalarType::Int32,
     ScalarType::Int64,
@@ -2785,7 +2792,6 @@ const ALL_SCALARS: [ScalarType; 12] = [
     ScalarType::Decimal,
     ScalarType::Timestamp,
     ScalarType::Timestamptz,
-    ScalarType::Interval,
     ScalarType::Float32,
     ScalarType::Float64,
     ScalarType::Date,

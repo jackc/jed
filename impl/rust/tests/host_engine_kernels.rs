@@ -560,9 +560,11 @@ fn engine_kernel_binds_builtin_node() {
         assert_eq!((k.func, k.label.as_str()), (0, "f"), "{kernel}");
         let host = result == "money";
         assert_eq!(k.host_result.is_some(), host, "{kernel}");
+        // interval has no scalar member: its type is its entry (builtin-registration.md §3.6 item
+        // 5), the node computing at its class's carrier with no host result to bind.
         assert_eq!(
             matches!(ty, crate::executor::ResolvedType::Host(_)),
-            host,
+            host || result == "interval",
             "{kernel}"
         );
     }

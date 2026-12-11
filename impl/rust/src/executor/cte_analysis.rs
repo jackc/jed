@@ -982,7 +982,6 @@ pub(crate) fn type_from_resolved(rt: &ResolvedType) -> Result<Type> {
         ResolvedType::Timestamp => Type::Scalar(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Type::Scalar(ScalarType::Timestamptz),
         ResolvedType::Date => Type::Scalar(ScalarType::Date),
-        ResolvedType::Interval => Type::Scalar(ScalarType::Interval),
         ResolvedType::Composite(r) => match &r.name {
             Some(n) => Type::Composite(crate::types::CompositeRef { name: n.clone() }),
             // An anonymous `ROW(…)` column carries its shape inline (composite.md §1).
@@ -1002,16 +1001,12 @@ pub(crate) fn type_from_resolved(rt: &ResolvedType) -> Result<Type> {
     })
 }
 
-/// The scalar element type of a resolved range element (`ResolvedType::Range(elem)`'s `elem`). A
-/// range's element is always one of the six scalar subtypes; `None` for anything else (which never
-/// occurs for a valid range). Used to name a range (`i32` → `i32range`) and to build its codec.
-pub(crate) fn resolved_range_element_scalar(elem: &ResolvedType) -> Option<ScalarType> {
-    match elem {
-        ResolvedType::Int(s) => Some(*s),
-        ResolvedType::Decimal => Some(ScalarType::Decimal),
-        ResolvedType::Timestamp => Some(ScalarType::Timestamp),
-        ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
-        ResolvedType::Date => Some(ScalarType::Date),
-        _ => None,
+/// Whether an expression key's result is of an integer layout class with a scalar member (an
+/// integer, date, timestamp or timestamptz), whose i64 bucket the integer GROUP BY lane keys by.
+pub(crate) fn integer_lane_result(t: &ResolvedType) -> bool {
+    match t {
+        ResolvedType::Int(s) => s.class_integer(),
+        ResolvedType::Date | ResolvedType::Timestamp | ResolvedType::Timestamptz => true,
+        _ => false,
     }
 }

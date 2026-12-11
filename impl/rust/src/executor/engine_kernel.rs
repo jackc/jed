@@ -930,7 +930,7 @@ pub(crate) fn bind_binary_operator(
     lhs: RExpr,
     rhs: RExpr,
     result: Option<ScalarType>,
-    elem: Option<ScalarType>,
+    elem: Option<crate::range::RangeElem>,
 ) -> RExpr {
     bind_binary_binder(rk.bind, rk.kernel, lhs, rhs, result, elem, None)
 }
@@ -944,7 +944,7 @@ pub(crate) fn bind_binary_binder(
     lhs: RExpr,
     rhs: RExpr,
     result: Option<ScalarType>,
-    elem: Option<ScalarType>,
+    elem: Option<crate::range::RangeElem>,
     kreg: Option<Box<KernelBinding>>,
 ) -> RExpr {
     match bind {
@@ -1098,7 +1098,7 @@ pub(crate) fn bind_reserved_kernel(
         Binder::RangeCtor(id) => {
             let desc = crate::range::range_by_name(id).expect("a range constructor's range type");
             Ok(RExpr::RangeCtor {
-                elem: crate::range::element_scalar(desc),
+                elem: crate::range::RangeElem::of(desc),
                 args: rargs,
             })
         }
@@ -1390,13 +1390,15 @@ impl KernelArgSlot {
             (true, _) | (false, ResolvedType::Array(_)) => return false,
             (false, t) => t,
         };
-        let st = match t {
-            ResolvedType::Int(s) | ResolvedType::Float(s) => *s,
-            ResolvedType::Decimal => ScalarType::Decimal,
-            ResolvedType::Interval => ScalarType::Interval,
+        let want = match t {
+            ResolvedType::Int(s) | ResolvedType::Float(s) => SigType::Scalar(*s),
+            ResolvedType::Decimal => SigType::Scalar(ScalarType::Decimal),
+            // A built-in with no scalar member (interval): its entry (builtin-registration.md §3.6
+            // item 5).
+            ResolvedType::Host(h) if h.preloaded() => SigType::of_entry(h),
             _ => return false,
         };
-        self.types.contains(&SigType::Scalar(st))
+        self.types.contains(&want)
     }
 }
 

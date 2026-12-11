@@ -1016,7 +1016,7 @@ impl ColType {
             // A host type keys by its class or its custom key; a non-comparable one has no key
             // (host-types.md §2.3), nor yet does the jsonb class.
             ColType::Host(h) => h.entry.keyable(),
-            // A range's element is always a keyable scalar subtype (spec/design/ranges.md §2).
+            // A range's element is always a keyable range subtype (spec/design/ranges.md §2).
             ColType::Range(_) => true,
             // A scalar-element array is keyable (`float` included); an array-of-composite is not
             // (the array key admits only scalar elements, §2.14).

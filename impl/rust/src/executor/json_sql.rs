@@ -728,7 +728,13 @@ fn coerce_json_member_verbatim(
         // input (builtin-registration.md §3.6 item 5); a `time(p)` column rounds the value (its codec's typmod rule).
         Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.scalarless_builtin()) => {
             let e = h.entry.as_ref().expect("a bound built-in");
-            let v = crate::host_type::parse_host_in(e, &text, env.exec.session.env.property())?;
+            // Read under the column's typmod (an interval's qualifier, interval.md §6.1).
+            let v = crate::host_type::read_under_typmod(
+                e,
+                &text,
+                &tm,
+                env.exec.session.env.property(),
+            )?;
             e.apply_inline_typmod(v, &tm)
         }
         _ => Err(EngineError::new(
@@ -762,8 +768,13 @@ pub(crate) fn coerce_json_member(
                 None => Ok(Value::Null),
                 Some(text) => {
                     let e = h.entry.as_ref().expect("a bound built-in");
-                    let v =
-                        crate::host_type::parse_host_in(e, &text, env.exec.session.env.property())?;
+                    // Read under the column's typmod (an interval's qualifier, interval.md §6.1).
+                    let v = crate::host_type::read_under_typmod(
+                        e,
+                        &text,
+                        &tm,
+                        env.exec.session.env.property(),
+                    )?;
                     e.apply_inline_typmod(v, &tm)
                 }
             }

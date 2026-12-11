@@ -1297,8 +1297,8 @@ impl Engine {
                             "a type modifier on a range type is not supported".to_string(),
                         ));
                     }
-                    let elem = crate::range::element_scalar(rdesc);
-                    (Type::Range(Box::new(Type::Scalar(elem))), None, None)
+                    let elem = crate::range::RangeElem::of(rdesc);
+                    (Type::Range(Box::new(elem.ty().clone())), None, None)
                 } else if Type::builtin_named(&def.type_name).is_some() {
                     let (t, tm) = resolve_builtin_decl(&def.type_name, &def.type_mod)?;
                     temporal = tm.temporal;
@@ -1802,7 +1802,6 @@ impl Engine {
                 | ResolvedType::Timestamp
                 | ResolvedType::Timestamptz
                 | ResolvedType::Date
-                | ResolvedType::Interval
                 | ResolvedType::Float(_)
                 | ResolvedType::Composite(_)
                 | ResolvedType::Array(_)
@@ -5512,7 +5511,7 @@ impl Engine {
                     ));
                 }
                 (
-                    Type::Range(Box::new(Type::Scalar(crate::range::element_scalar(rdesc)))),
+                    Type::Range(Box::new(crate::range::RangeElem::of(rdesc).ty().clone())),
                     None,
                     None,
                 )
@@ -7444,8 +7443,8 @@ impl Engine {
                             "a type modifier on a range type is not supported".to_string(),
                         ));
                     }
-                    let elem = crate::range::element_scalar(rdesc);
-                    (Type::Range(Box::new(Type::Scalar(elem))), None, None)
+                    let elem = crate::range::RangeElem::of(rdesc);
+                    (Type::Range(Box::new(elem.ty().clone())), None, None)
                 } else if let Some(ut) = self.read_snap().user_type(&f.type_name) {
                     // A composite or enum field (composite.md §3, enum.md §1); a host field's
                     // typmod is its typmod_in's (host-types.md §2.5).

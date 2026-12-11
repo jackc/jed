@@ -18,7 +18,7 @@ use crate::host_type::{
     DecimalInput, DecimalOutput, DeclTypmod, FloatInput, FloatOutput, HostBoolInput,
     HostBoolOutput, HostIntInput, HostIntOutput, HostTypeInput, HostTypeOutput, InlineKind,
     InlineTypmod, IntervalInput, IntervalOutput, JsonbInput, JsonbOutput, SessionInput,
-    StoredValid, StringInput, StringOutput, WidthOfTypmod,
+    StoredValid, StringInput, StringOutput, TypmodInput, WidthOfTypmod,
 };
 use crate::kernels_gen::{ENGINE_CODEC_ROWS, EngineCodecRow};
 use crate::sqlstate::SqlState;
@@ -68,8 +68,13 @@ pub(crate) struct EngineCodec {
     /// (`XX001`): `time`'s `0 ..= 24:00:00` (time.md §5); `None` for every other codec.
     pub(crate) stored_valid: Option<StoredValid>,
     /// Applies a declared typmod to a built-in's inline value: `time(p)` rounds to the precision
-    /// (time.md §4); `None` for every other codec.
+    /// (time.md §4), a qualified interval is cut to its qualifier and precision (interval.md §6.1);
+    /// `None` for every other codec.
     pub(crate) inline_typmod: Option<InlineTypmod>,
+    /// Reads text under a declared typmod, where that is not reading it and then applying the
+    /// typmod: an interval literal or stored string is read under its qualifier (`'5'` is 5 hours
+    /// under `HOUR`, interval.md §6.1). `None` for a codec whose typmod applies after the input.
+    pub(crate) typmod_input: Option<TypmodInput>,
     /// Validates a declared typmod of a built-in with no scalar member (`time(p)`) by the codec's
     /// typmod rule; `None` for a codec whose types read theirs elsewhere.
     pub(crate) decl_typmod: Option<DeclTypmod>,
@@ -161,6 +166,7 @@ fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
         select_literal: false,
         stored_valid: None,
         inline_typmod: None,
+        typmod_input: None,
         decl_typmod: None,
         jsonb_input: None,
         jsonb_output: None,
@@ -182,7 +188,12 @@ fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
             c.packing = Some(PRECISION_TYPMOD);
             c.decl_typmod = Some(decl_precision_typmod);
         }
-        "interval" => c.packing = Some(INTERVAL_TYPMOD),
+        // The interval rule: its qualifier and precision (interval.md §6.1), validated as the
+        // precision rule's.
+        "interval" => {
+            c.packing = Some(INTERVAL_TYPMOD);
+            c.decl_typmod = Some(decl_precision_typmod);
+        }
         _ => {}
     }
     c
@@ -252,9 +263,15 @@ fn bind_codec_code(c: &mut EngineCodec) {
             c.select_literal = true;
         }
         "interval_io" => {
+            // A built-in interval's values keep their inline kind (`Value::Interval`), stored in the
+            // interval class; a declared qualifier or precision cuts a value (`inline_typmod`) and
+            // reads a string under the qualifier (`typmod_input`, interval.md §6.1).
             c.interval_input = Some(Arc::new(crate::interval::parse_interval));
             c.interval_output = Some(Arc::new(crate::interval::render_interval));
+            c.value_kind = Some(InlineKind::Interval);
             c.select_literal = true;
+            c.inline_typmod = Some(interval_inline_typmod);
+            c.typmod_input = Some(interval_typmod_input);
         }
         "float32_io" => {
             // float4in carried widened; float4out narrows it back (float.md §4, §9).
@@ -338,6 +355,30 @@ fn time_inline_typmod(
         )),
         v => Ok(v),
     }
+}
+
+/// A qualified or precise interval over an interval value: cut to the qualifier and precision
+/// (interval.md §6.1).
+fn interval_inline_typmod(
+    v: crate::value::Value,
+    tm: &crate::executor::Typmod,
+) -> Result<crate::value::Value> {
+    match v {
+        crate::value::Value::Interval(iv) if tm.temporal.is_some() => {
+            Ok(crate::value::Value::Interval(
+                crate::executor::adjust_interval_typmod(iv, tm.temporal)?,
+            ))
+        }
+        v => Ok(v),
+    }
+}
+
+/// Interval text read under a declared qualifier and precision (interval.md §6.1): a bare field
+/// reads as the qualifier's last field, then the value is cut to it.
+fn interval_typmod_input(text: &str, tm: &crate::executor::Typmod) -> Result<crate::value::Value> {
+    Ok(crate::value::Value::Interval(
+        crate::interval::parse_interval_typmod(text, tm.temporal)?,
+    ))
 }
 
 /// Bind an integer's int2in/int4in/int8in (the integer text input: types.md §5's 22P02 and 22003)

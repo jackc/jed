@@ -97,7 +97,8 @@ also structural:
 
 A `Type::Range(elem)` resolves its element-derived facts — canonical name, discreteness,
 codec, comparator — from the `RANGES` descriptor keyed by the element type's canonical name
-(the descriptor's own index once resolved), never by re-deriving per call.
+(the descriptor's own index once resolved — Go's `rangeElem`, TS's and Rust's `RangeElem` — which range
+nodes and kernel calls carry), never by re-deriving per call.
 
 ## 3. Catalog & on-disk format (`format_version` 15)
 

@@ -251,6 +251,7 @@ pub(crate) fn host_const_node(v: Value) -> RExpr {
     match v {
         Value::JsonPath(s) => RExpr::ConstJsonPath(s),
         Value::Time(t) => RExpr::ConstTime(t),
+        Value::Interval(iv) => RExpr::ConstInterval(iv),
         v => RExpr::ConstHost(v),
     }
 }
@@ -1325,6 +1326,11 @@ pub(crate) fn resolve_host_cast(
             return resolve_cast_to_time(scope, registry, h, inner, type_mod, agg, params)
                 .map(Some);
         }
+        if h.is_interval() {
+            // A cast into interval (interval.md §6), its typmod the codec's.
+            return resolve_cast_to_interval(scope, registry, h, inner, type_mod, agg, params)
+                .map(Some);
+        }
         if type_mod.is_none() {
             return resolve_cast_to_host(scope, registry, h, inner, agg, params).map(Some);
         }
@@ -1494,11 +1500,14 @@ fn resolve_cast_to_time(
     match &ity {
         ResolvedType::Null => Ok((rinner, target)),
         t if t.is_time() => Ok((scale(rinner), target)),
-        ResolvedType::Text
-        | ResolvedType::Bpchar
-        | ResolvedType::Timestamp
-        | ResolvedType::Timestamptz
-        | ResolvedType::Interval => {
+        t if matches!(
+            t,
+            ResolvedType::Text
+                | ResolvedType::Bpchar
+                | ResolvedType::Timestamp
+                | ResolvedType::Timestamptz
+        ) || t.is_interval() =>
+        {
             params.nonimmutable |= matches!(
                 ity,
                 ResolvedType::Text | ResolvedType::Bpchar | ResolvedType::Timestamptz
@@ -1508,6 +1517,108 @@ fn resolve_cast_to_time(
                     inner: Box::new(rinner),
                     to: DateTarget::Time,
                 }),
+                target,
+            ))
+        }
+        ResolvedType::Enum(_) => Err(enum_cast_error(&ity, &h.name)),
+        _ => Err(type_error(format!(
+            "cannot cast {} to {}",
+            ity.type_name(),
+            h.name
+        ))),
+    }
+}
+
+/// Resolve a cast into `interval` (`h`), a built-in with no scalar member (builtin-registration.md
+/// §3.6 item 5; interval.md §6, types.md §5): a string literal is read under the target's qualifier
+/// (interval.md §6.1); runtime text / bpchar parses the per-row string with the literal's own
+/// `parse_interval` (22007/22008 per row), then cuts it to the qualifier — STABLE, like PostgreSQL's
+/// interval_in, so it flags the plan non-immutable (42P17 in an index expression); a time is the span
+/// since midnight (time.md §7). An interval operand is the identity (a qualified target cuts it);
+/// `$1::interval` declares the parameter as interval; a NULL adapts. A host type's registered cast
+/// into interval applies, then the typmod (host-types.md §5.2). Any other source is a forbidden pair
+/// (42804).
+fn resolve_cast_to_interval(
+    scope: &Scope,
+    registry: &ExtensionRegistry,
+    h: &HostEntry,
+    inner: &Expr,
+    type_mod: &Option<TypeMod>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let tm = match type_mod {
+        Some(tm) => h.decl_typmod_of(tm)?,
+        None => Typmod::NONE,
+    };
+    let target = ResolvedType::Host(h.clone());
+    let carrier = h.layout.carrier();
+    // A qualified or precise target cuts the converted value — PostgreSQL's interval_scale
+    // (interval.md §6.1): a non-literal operand gets a scaling Cast over its conversion, at the
+    // class carrier, as the evaluator's interval arms read it.
+    let scale = |node: RExpr| match tm.temporal {
+        Some(t) => RExpr::Cast {
+            inner: Box::new(node),
+            target: carrier,
+            typmod: None,
+            varchar_len: None,
+            trap: TrapClass::May,
+            temporal: Some(t),
+            kreg: None,
+            to_entry: None,
+        },
+        None => node,
+    };
+    match inner {
+        Expr::Literal(Literal::Text(s), pos) => {
+            // Read under the qualifier (interval.md §6.1); the literal's input error points at the
+            // literal (error-fields.md §10.2).
+            let v = crate::host_type::read_under_typmod(h, s, &tm, None)
+                .map_err(|e| e.with_position(pos.0))?;
+            return Ok((value_to_rexpr(&v), target));
+        }
+        Expr::Param(n1, _) => {
+            let ct = ColType::Host(HostUse::of(h.clone()));
+            let (node, t) = resolve_param_node(scope, *n1, Some(ct), target, params)?;
+            return Ok((scale(node), t));
+        }
+        _ => {}
+    }
+    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+    if let ResolvedType::Host(src) = &ity
+        && src.name != h.name
+        && let Some(sig) = sig_of_resolved(&ity)
+        && let Some(hc) = registry.hosts.cast(&sig, &SigType::of_entry(h))
+    {
+        note_host_call(params, registry, hc.func);
+        return Ok((scale(host_cast_node(registry, hc, rinner)), target));
+    }
+    match &ity {
+        ResolvedType::Null => Ok((rinner, target)),
+        t if t.is_interval() => Ok((scale(rinner), target)),
+        // time → interval: the span since midnight (time.md §7), then any qualifier/precision cut.
+        t if t.is_time() => Ok((
+            scale(RExpr::DateConvert {
+                inner: Box::new(rinner),
+                to: DateTarget::Interval,
+            }),
+            target,
+        )),
+        // A qualified target cuts the parsed text (interval.md §6.1), so the one Cast both parses
+        // and scales.
+        ResolvedType::Text | ResolvedType::Bpchar => {
+            params.nonimmutable = true;
+            Ok((
+                RExpr::Cast {
+                    inner: Box::new(rinner),
+                    target: carrier,
+                    typmod: None,
+                    varchar_len: None,
+                    trap: TrapClass::May,
+                    temporal: tm.temporal,
+                    kreg: None,
+                    to_entry: None,
+                },
                 target,
             ))
         }

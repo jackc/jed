@@ -2397,8 +2397,10 @@ fn decimal_interval_are_preloaded_types() {
             "42710",
             "register_type({name})"
         );
-        assert!(
+        // interval has no scalar member (builtin-registration.md §3.6 item 5).
+        assert_eq!(
             jed::types::ScalarType::from_name(name).is_some(),
+            name != "interval",
             "{name} is a scalar name"
         );
         assert!(
@@ -2563,11 +2565,15 @@ fn decimal_interval_are_preloaded_types() {
             (3, ScalarType::Decimal),
             (4, ScalarType::Decimal),
             (5, ScalarType::Decimal),
-            (6, ScalarType::Interval),
-            (7, ScalarType::Interval),
         ] {
             assert_eq!(c[i].ty, Type::Scalar(s), "column {i}");
             assert!(!c[i].ty.is_host() && !c[i].ty.is_integer(), "column {i}");
+        }
+        // interval has no scalar member: its column is its entry (builtin-registration.md §3.6
+        // item 5).
+        for i in [6, 7] {
+            assert!(c[i].ty.is_interval() && c[i].ty.is_host(), "column {i}");
+            assert!(!c[i].ty.is_integer(), "column {i}");
         }
         let slot = |i: usize| store_col_type(&c[i], &Default::default(), &EnumMap::new());
         for (i, precision, scale, width) in [

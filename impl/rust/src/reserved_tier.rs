@@ -1325,7 +1325,7 @@ mod tests {
         let f64t = resolved_type_of(ScalarType::Float64);
         let (text, iv, dec) = (
             ResolvedType::Text,
-            ResolvedType::Interval,
+            ResolvedType::interval(),
             ResolvedType::Decimal,
         );
         let arr = |e: &ResolvedType| ResolvedType::Array(Box::new(e.clone()));
@@ -1498,10 +1498,10 @@ mod tests {
             ("=", uuid.clone(), uuid.clone(), "uuid_eq"),
             ("-", ResolvedType::time(), null.clone(), "time_sub"),
             ("+", null.clone(), ResolvedType::time(), "ambiguous"),
-            ("+", rt(S::Interval), null.clone(), "interval_add"),
-            ("*", rt(S::Interval), null.clone(), "interval_mul"),
+            ("+", ResolvedType::interval(), null.clone(), "interval_add"),
+            ("*", ResolvedType::interval(), null.clone(), "interval_mul"),
             // The i32 factor's implicit cast to f64.
-            ("*", rt(S::Interval), rt(S::Int32), "interval_mul"),
+            ("*", ResolvedType::interval(), rt(S::Int32), "interval_mul"),
             ("-", rt(S::Timestamp), null.clone(), "timestamp_sub"),
             ("-", rt(S::Date), null.clone(), "date_sub"),
             ("+", rt(S::Date), null.clone(), "ambiguous"),

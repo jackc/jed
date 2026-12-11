@@ -754,16 +754,18 @@ pub(crate) fn resolve_make_interval(
         }
         rargs.push(r);
     }
+    // interval has no scalar member: the node computes at its class's carrier, its type the entry
+    // (builtin-registration.md §3.6 item 5).
     Ok((
         RExpr::ScalarFunc {
             func: ScalarFunc::MakeInterval,
             args: rargs,
-            result: ScalarType::Interval,
+            result: ScalarType::CarrierInterval,
             immutable: desc.volatility == "immutable",
             volatile: desc.volatility == "volatile",
             kreg: None,
         },
-        ResolvedType::Interval,
+        ResolvedType::interval(),
     ))
 }
 
@@ -2437,7 +2439,6 @@ pub(crate) fn resolve_boolean_filter_unfolded(
         | ResolvedType::Timestamp
         | ResolvedType::Timestamptz
         | ResolvedType::Date
-        | ResolvedType::Interval
         | ResolvedType::Float(_)
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
@@ -2862,9 +2863,7 @@ pub(crate) fn adapt_string_literal_to_container(
             Ok(Some((value_to_rexpr(&val), other.clone())))
         }
         ResolvedType::Range(elem) => {
-            let Some(desc) =
-                resolved_range_element_scalar(elem).and_then(crate::range::range_for_element)
-            else {
+            let Some(desc) = crate::range::RangeElem::of_resolved(elem).map(|e| e.desc()) else {
                 return Ok(None);
             };
             fold_in_session_zone(scope, params, |iz| coerce_string_to_range_expr(s, desc, iz))
@@ -2907,9 +2906,9 @@ fn unified_param_type(unified: &ResolvedType) -> Option<ColType> {
 pub(crate) fn container_param_type(scope: &Scope, rt: &ResolvedType) -> Option<ColType> {
     match rt {
         ResolvedType::Array(elem) => Some(ColType::Array(Box::new(array_param_elem(scope, elem)?))),
-        ResolvedType::Range(elem) => Some(ColType::Range(Box::new(ColType::Scalar(
-            resolved_range_element_scalar(elem)?,
-        )))),
+        ResolvedType::Range(elem) => Some(ColType::Range(Box::new(
+            crate::range::RangeElem::of_resolved(elem)?.col().clone(),
+        ))),
         ResolvedType::Composite(c) => {
             let name = c.name.clone()?;
             Some(
@@ -3047,25 +3046,21 @@ fn bind_container_param(v: Value, ty: &ColType, label: &str, iz: &InputZone) -> 
     match (v, ty) {
         (Value::Text(s), ColType::Array(elem)) => coerce_string_to_array(&s, elem, iz),
         (Value::Text(s), ColType::Range(elem)) => {
-            let desc = range_for_col_elem(elem);
+            let desc = range_elem_of_col(elem).desc();
             Ok(Value::Range(coerce_string_to_range(&s, desc, iz)?))
         }
         (Value::Text(s), ColType::Composite { name, fields }) => {
             coerce_record_text(&s, name, fields, iz)
         }
         (Value::Range(rv), ColType::Range(elem)) if !rv.empty => {
-            let ColType::Scalar(es) = elem.as_ref() else {
-                unreachable!("a range element is a scalar")
-            };
+            let elem = range_elem_of_col(elem);
             let bound = |b: Option<Box<Value>>| -> Result<Option<Value>> {
-                b.map(|b| store_value(*b, *es, Typmod::NONE, false, label, iz))
-                    .transpose()
+                b.map(|b| elem.coerce(*b, label, iz)).transpose()
             };
             let lower = bound(rv.lower)?;
             let upper = bound(rv.upper)?;
-            let desc = range_for_col_elem(elem);
             Ok(Value::Range(crate::range::finalize(
-                desc,
+                elem.desc(),
                 lower,
                 upper,
                 rv.lower_inc,
@@ -3076,12 +3071,9 @@ fn bind_container_param(v: Value, ty: &ColType, label: &str, iz: &InputZone) -> 
     }
 }
 
-/// The range descriptor of a range parameter's element type.
-fn range_for_col_elem(elem: &ColType) -> &'static crate::ranges_gen::RangeDesc {
-    let ColType::Scalar(es) = elem else {
-        unreachable!("a range element is a scalar")
-    };
-    crate::range::range_for_element(*es).expect("a range parameter's element has a range type")
+/// The range element of a range parameter's element type.
+fn range_elem_of_col(elem: &ColType) -> crate::range::RangeElem {
+    crate::range::RangeElem::of_col(elem).expect("a range parameter's element has a range type")
 }
 
 /// A DDL statement (CREATE/DROP TABLE) has no expressions and so takes no bind parameters;
@@ -4067,10 +4059,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         RExpr::ArrayFunc { func, args, .. } => explain_call(explain_array_func(func), args),
         RExpr::RangeFunc { func, args } => explain_call(explain_range_func(*func), args),
         RExpr::RegexFunc { func, args, .. } => explain_call(explain_regex_func(*func), args),
-        RExpr::RangeCtor { elem, args } => explain_call(
-            crate::range::range_name_for_element(*elem).unwrap_or("range"),
-            args,
-        ),
+        RExpr::RangeCtor { elem, args } => explain_call(elem.range_name(), args),
         RExpr::RangeOp { op, args, .. } => {
             explain_call(&format!("range_{}", explain_range_op(*op)), args)
         }
@@ -5461,7 +5450,8 @@ pub(crate) fn resolved_type_of_col(ty: &Type, db: &Engine) -> ResolvedType {
 
 /// The refusal of a cast from a value of kind `k` to `target` with no cast: the JSON value kinds
 /// (json, jsonb, jsonpath) share one `0A000` wording (json.md §6), whichever type carries them; a
-/// time casts only to text/bpchar, interval and time (`42804`, time.md §7).
+/// time casts only to text/bpchar, interval and time (`42804`, time.md §7); a cast from an interval
+/// to anything else is deferred (`0A000`).
 pub(crate) fn cast_from_refusal(
     k: Option<crate::host_type::InlineKind>,
     target: &str,
@@ -5473,6 +5463,11 @@ pub(crate) fn cast_from_refusal(
             "casting a json value is not supported yet",
         ),
         Some(InlineKind::Time) => type_error(format!("cannot cast time to {target}")),
+        // A cast from an interval to anything but text, bpchar, time and interval is deferred.
+        Some(InlineKind::Interval) => EngineError::new(
+            SqlState::FeatureNotSupported,
+            "casting from an interval type is not supported yet",
+        ),
         _ => unreachable!("no cast refusal for this value kind"),
     }
 }
@@ -5487,6 +5482,10 @@ pub(crate) fn resolved_type_of(ty: ScalarType) -> ResolvedType {
         ResolvedType::Bool
     } else if ty.is_decimal() {
         ResolvedType::Decimal
+    } else if ty.is_interval() {
+        // The interval class's carrier (a node computing an interval) is its one type's
+        // (builtin-registration.md §3.6 item 5).
+        ResolvedType::interval()
     } else if ty.is_carrier() {
         // A class carrier names no type (builtin-registration.md §3.6 item 5).
         unreachable!("a class carrier has no resolved type")
@@ -5494,8 +5493,6 @@ pub(crate) fn resolved_type_of(ty: ScalarType) -> ResolvedType {
         ResolvedType::Timestamp
     } else if ty.is_timestamptz() {
         ResolvedType::Timestamptz
-    } else if ty.is_interval() {
-        ResolvedType::Interval
     } else if ty.is_date() {
         ResolvedType::Date
     } else if ty.is_float() {
@@ -6579,7 +6576,7 @@ fn resolve_range_cast_target(
             "a type modifier on a range type is not supported".to_string(),
         ));
     }
-    let elem_rt = resolved_type_of(crate::range::element_scalar(desc));
+    let elem_rt = crate::range::RangeElem::of(desc).resolved().clone();
     if let Expr::Literal(Literal::Text(s), pos) = inner {
         return fold_in_session_zone(scope, params, |iz| coerce_string_to_range_expr(s, desc, iz))
             .map_err(|e| e.with_position(pos.0));
@@ -6589,7 +6586,7 @@ fn resolve_range_cast_target(
     }
     // A bind parameter cast to a range type takes that type (api.md §5).
     if let Expr::Param(n1, _) = inner {
-        let elem = ColType::Scalar(crate::range::element_scalar(desc));
+        let elem = crate::range::RangeElem::of(desc).col().clone();
         return resolve_param_node(
             scope,
             *n1,
@@ -7393,7 +7390,7 @@ fn resolve_node(
                 // 22007/22008 — spec/design/interval.md), exactly like timestamp adaptation.
                 Some(t) if t.is_interval() => Ok((
                     RExpr::ConstInterval(parse_interval(s)?),
-                    ResolvedType::Interval,
+                    ResolvedType::interval(),
                 )),
                 // A json, jsonb or jsonpath context is its entry, adopted on the host path
                 // (builtin-registration.md §3.6 item 5; a jsonpath literal compiles under the
@@ -7636,7 +7633,7 @@ fn resolve_node(
                     },
                     ResolvedType::Date => ExtractSrc::Date(0),
                     ref t if t.is_time() => ExtractSrc::Time(0),
-                    ResolvedType::Interval => ExtractSrc::Interval(crate::interval::Interval {
+                    ref t if t.is_interval() => ExtractSrc::Interval(crate::interval::Interval {
                         months: 0,
                         days: 0,
                         micros: 0,
@@ -7897,57 +7894,6 @@ fn resolve_node(
                     // (spec/types/casts.toml, types.md §9). It needs the inner type to decide (only an i32
                     // / NULL / bool source is castable), so it is handled AFTER the inner is resolved, below
                     // — not guarded here.
-                    // An interval TARGET (interval.md §6, types.md §5): runtime text → interval parses the
-                    // per-row string with the literal's own `parse_interval` (22007/22008 per row) — STABLE,
-                    // like PostgreSQL's interval_in, so it flags the plan non-immutable (42P17 in an index
-                    // expression). An interval operand is the identity; `$1::interval` declares the param as
-                    // interval; a NULL adapts. Any other source is a forbidden pair (42804).
-                    if target.is_interval() {
-                        if matches!(inner.as_ref(), Expr::Param(_, _)) {
-                            let (rinner, _) =
-                                resolve(scope, inner, Some(ScalarType::Interval), agg, params)?;
-                            return Ok((scale(rinner), ResolvedType::Interval));
-                        }
-                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                        return match ity {
-                            ResolvedType::Null => Ok((rinner, ResolvedType::Interval)),
-                            ResolvedType::Interval => Ok((scale(rinner), ResolvedType::Interval)),
-                            // time → interval: the span since midnight (time.md §7), then any
-                            // qualifier/precision cut.
-                            ref t if t.is_time() => Ok((
-                                scale(RExpr::DateConvert {
-                                    inner: Box::new(rinner),
-                                    to: DateTarget::Interval,
-                                }),
-                                ResolvedType::Interval,
-                            )),
-                            // A qualified target cuts the parsed text (interval.md §6.1), so the one Cast
-                            // both parses and scales.
-                            ResolvedType::Text | ResolvedType::Bpchar => {
-                                params.nonimmutable = true;
-                                Ok((
-                                    RExpr::Cast {
-                                        inner: Box::new(rinner),
-                                        target,
-                                        typmod: None,
-                                        varchar_len: None,
-                                        trap: TrapClass::May,
-                                        temporal: tm.temporal,
-                                        kreg: None,
-                                        to_entry: None,
-                                    },
-                                    ResolvedType::Interval,
-                                ))
-                            }
-                            ResolvedType::Enum(_) => {
-                                Err(enum_cast_error(&ity, target.canonical_name()))
-                            }
-                            _ => Err(type_error(format!(
-                                "cannot cast {} to interval",
-                                ity.type_name()
-                            ))),
-                        };
-                    }
                     // A bind-parameter operand takes the cast TARGET as its inferred type — `$1::int`
                     // (and `CAST($1 AS int)`) declares `$1` as int, the cast-target parameter-typing case
                     // (spec/design/api.md §5, grammar.md §37). Every other operand resolves with NO literal
@@ -8052,13 +7998,6 @@ fn resolve_node(
                             return Err(EngineError::new(
                                 SqlState::FeatureNotSupported,
                                 "casting from a timestamp type is not supported yet",
-                            ));
-                        }
-                        // Casting FROM an interval is likewise deferred (0A000).
-                        ResolvedType::Interval => {
-                            return Err(EngineError::new(
-                                SqlState::FeatureNotSupported,
-                                "casting from an interval type is not supported yet",
                             ));
                         }
                         // Casting FROM a date is likewise deferred (0A000; date↔timestamp unblocks the
@@ -9779,8 +9718,7 @@ pub(crate) fn cast_to_text(
         | ResolvedType::Float(_)
         | ResolvedType::Bool
         | ResolvedType::Timestamp
-        | ResolvedType::Date
-        | ResolvedType::Interval => Ok(cast(rinner)),
+        | ResolvedType::Date => Ok(cast(rinner)),
         // host → text / varchar(n) runs the type's output (host-types.md §5.1; the preloaded
         // uuid's is uuid_out, §2.2): immutable, and trap-free with equal results for equal values
         // (layout-classes.md §13.1, [`cast_trap_class`]).

@@ -38,8 +38,8 @@
 > all cores); item 4 (the class A hooks retire) is built in every core, the `FROM` hooks through
 > set-returning registrations included (2026-12-11; §7 step 6c item 4 lists the hooks retired and
 > those kept); item 5 (the non-role `scalarType` members retire, no format change) is built in every
-> core for `uuid`, `bytea`, `json`, `jsonb`, `jsonpath` and `time` and in Go for `interval` (2026-12-11; §7 step 6c
-> item 5 inventories each member's uses and what replaced them), and in Go a range's element is a type, not a scalar
+> core for `uuid`, `bytea`, `json`, `jsonb`, `jsonpath`, `time` and `interval` (2026-12-11; §7 step 6c
+> item 5 inventories each member's uses and what replaced them), and in every core a range's element is a type, not a scalar
 > (2026-12-11), the move `date`, `timestamp` and `timestamptz` wait on.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
@@ -738,7 +738,7 @@ so.
    `jsonb` classes' carriers are carrier constants that name no type; `json`'s, `jsonb`'s and
    `jsonpath`'s values keep their inline kinds, which their codecs name, and `jsonpath`'s cast rules
    are its codec's; *built in every core for `time`* (2026-12-11), its values its codec's kind over an
-   `i64` column; *built (Go) for `interval`* (2026-12-11), its values `ValInterval` over its class's
+   `i64` column; *built in every core for `interval`* (2026-12-11), its values `ValInterval` over its class's
    carrier constant, read under a declared qualifier by its codec's typmod input (§7 step 6c item 5).
 
 ### 3.7 Persistence
@@ -2648,6 +2648,21 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         generated column, keys, B-tree, GiST, GIN and expression indexes, `EXCLUDE`, `ANALYZE`,
         aggregates, window `RANGE` offsets, casts and `$N` contexts — against 1e3ecac04).
 
+        *Built (TS) for `interval`* (2026-12-11, no format change): `"interval"` leaves
+        `ScalarType` and `ResolvedType`; `interval` is `{kind: "host"}` over its entry
+        (`INTERVAL_RT`), its values `{kind: "interval"}` through the codec's kind, and its class
+        stores through the carrier constant `"intervalcarrier"` (as `"jsonbcarrier"`). The same
+        four codec-bound properties, the typmod input (`typmodInput`, read through the entry's
+        `readUnderTypmod` at a store, a composite field from a literal or a record text, and the
+        JSON record and `JSON_VALUE`/`JSON_TABLE` paths), the cast block (`resolveCastToInterval`,
+        reached from `resolveHostCast`) and the `0A000` cast-from refusal, a kernel node computing
+        at the carrier (`sigNodeScalar`, in `bindReservedOperator` and `engineKernelNode`), the
+        literal pre-resolve beside an `interval` operand, and `classifyComparable`'s order. The
+        inline-scalar reader admits the carrier. Every corpus record, cost, EXPLAIN text,
+        parameter type, error and file byte is unchanged against 1e3ecac04's TS sources (the
+        24,000-statement corpus probe, the 217-statement datetime and 143-statement `interval`
+        probes, memory and file, the file reopened).
+
         *Built (Go): a range's element is a type, not a scalar* (2026-12-11, no format change),
         the move `date`, `timestamp` and `timestamptz` wait on. A range's element is named by its
         range — `rangeElem`, the index of its descriptor in `ranges` — and is the built-in type
@@ -2671,6 +2686,57 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         `ANALYZE`, casts, domains, composite fields, `json_populate_record`, hash joins, the
         file reopened — against 1e3ecac04). The lanes are `BenchmarkRange*`
         (`range_bench_test.go`).
+
+        *Built (TS): a range's element is a type, not a scalar* (2026-12-11, no format change):
+        `RangeElem`, the descriptor's index in `RANGES`, resolved once by name to its `Type`,
+        `ColType` and `ResolvedType` (`rangeElemType`, `rangeElemCol`, `rangeElemResolved`);
+        `rangeElemOfType` / `rangeElemOfCol` / `rangeElemOfResolved` replace the scalar-keyed
+        lookups. The `rangeCtor` and `rangeOp` nodes, a kernel call and a bound operator carry it;
+        a bound or element operand is coerced through the element's column type
+        (`rangeElemCoerce`), a bound text read by its input, a key bound encoded at its carrier's
+        width; canonicalization reads the bound's value kind. The type directory names a range's
+        element by its slot's entry (both corrupt-file messages kept), the GiST opclass and the
+        hash-join gate read the element, the integer `GROUP BY` lane has its own
+        `integerLaneResult`, and the `@>`/`<@` element operand is `reResolveUnder` the element's
+        resolved type. Every corpus record, cost, EXPLAIN text, parameter type, error and file
+        byte is unchanged against 1e3ecac04's TS sources (the corpus probe and a 132-statement
+        probe over all six range types, memory and file, the file reopened).
+
+        *Built (Rust) for `interval`* (2026-12-11, no format change; the last core):
+        `ScalarType::Interval` and `ResolvedType::Interval` are gone; `interval` is `Type::Host`
+        over its entry (`ResolvedType::interval()`), its values `Value::Interval` through the
+        codec's kind (`InlineKind::Interval`), and its class stores through the carrier constant
+        `ScalarType::CarrierInterval` (as `CarrierJsonb`): its body is fixed-width (16 bytes) in a
+        leaf, its key the class's lossy span, never derived back into a body. The same four
+        codec-bound properties, the typmod input (`typmod_input`, read through
+        `read_under_typmod` at a store, a composite field from a literal or a record text, and
+        the JSON record and `JSON_VALUE`/`JSON_TABLE` paths), the cast block
+        (`resolve_cast_to_interval`, reached from `resolve_host_cast`) and the `0A000` cast-from
+        refusal by value kind, a kernel node computing at the carrier (`SigType::scalar`), the
+        literal pre-resolve beside an `interval` operand, and `classify_comparable`'s order. The
+        inline-value reader admits the carrier. Every corpus record, cost, EXPLAIN text,
+        parameter type, error and file byte is unchanged against 15c220b9c's Rust sources (the
+        24,800-statement corpus probe, the 221-statement datetime probe, the 144-statement
+        `interval` probe and a 32-statement typmod-input probe, memory and file, the file
+        reopened).
+
+        *Built (Rust): a range's element is a type, not a scalar* (2026-12-11, no format change;
+        the last core): `range::RangeElem`, the descriptor's index in `RANGES`, resolved once by
+        name to its `Type`, `ColType` and `ResolvedType` (`ty`, `col`, `resolved`), with
+        `of_type` / `of_col` / `of_resolved` replacing `range_for_element`, `element_scalar`,
+        `range_name_for_element` and `resolved_range_element_scalar` (a scalar member's element is
+        a table lookup, built once from the names, as the key paths ask it per value). The
+        `RangeCtor` and `RangeOp` nodes, a kernel call and a bound operator carry it; a bound or
+        element operand is coerced through the element's column type (`RangeElem::coerce`), a
+        bound text read by its input (`read_text`), a key bound encoded at its carrier's width;
+        canonicalization reads the bound's value kind. The type directory names a range's element
+        by its slot's entry (both corrupt-file messages kept) and writes an entry element's
+        reference; the GiST opclass and the hash-join gate read the element, the integer
+        `GROUP BY` lane has its own `integer_lane_result`, and the `@>`/`<@` element operand is
+        `re_resolve_under` the element's resolved type. Every corpus record, cost, EXPLAIN text,
+        parameter type, error and file byte is unchanged against 15c220b9c's Rust sources (the
+        corpus probe, a 133-statement probe over all six range types and a 33-statement
+        canonicalization, hash-join and `GROUP BY` probe, memory and file, the file reopened).
      6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
         whether a type's family binding and inline value form can become registration fields a
         host type may set, or stay the built-ins' with a stated reason.

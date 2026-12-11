@@ -874,16 +874,18 @@ impl TypeDirLoad {
             }
             return Err(corrupt("a range element that is not a range subtype"));
         }
-        let elem = s.entry.inline_scalar();
-        let Some(elem) = elem.filter(|_| tm == -1) else {
+        // The element is the range's element type, named by its entry (a scalar or a scalarless
+        // built-in, builtin-registration.md §7 step 6c item 5).
+        let elem = crate::range::RangeElem::named(&s.entry.name);
+        if tm != -1 || (elem.is_none() && s.entry.inline_scalar().is_none()) {
             return Err(corrupt(
                 "a range element with a type modifier or of no range subtype",
             ));
-        };
-        if crate::range::range_for_element(elem).is_none() {
-            return Err(corrupt("type code is not a valid range element subtype"));
         }
-        Ok(Type::Scalar(elem))
+        let Some(elem) = elem else {
+            return Err(corrupt("type code is not a valid range element subtype"));
+        };
+        Ok(elem.ty().clone())
     }
 
     /// Read a persisted function signature's type reference (code 26 included): no typmod. A host

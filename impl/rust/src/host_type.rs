@@ -85,6 +85,10 @@ pub(crate) type InlineTypmod = fn(Value, &crate::executor::Typmod) -> Result<Val
 /// (`time(p)`: the precision rule, `0..6`).
 pub(crate) type DeclTypmod = fn(&crate::ast::TypeMod) -> Result<crate::executor::Typmod>;
 
+/// A codec's input under a declared typmod (an interval read under its qualifier, interval.md
+/// §6.1), where reading the text and then applying the typmod would differ.
+pub(crate) type TypmodInput = fn(&str, &crate::executor::Typmod) -> Result<Value>;
+
 /// A preloaded string-valued type's text output: `textout`/`bpcharout`/`json_out`/`jsonpath_out`,
 /// the text itself.
 pub(crate) type StringOutput = Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -102,6 +106,7 @@ pub(crate) enum InlineKind {
     JsonPath,
     Jsonb,
     Time,
+    Interval,
 }
 
 impl InlineKind {
@@ -112,8 +117,8 @@ impl InlineKind {
             InlineKind::Json => Value::Json(s),
             InlineKind::JsonPath => Value::JsonPath(s),
             InlineKind::Text => Value::Text(s),
-            InlineKind::Jsonb | InlineKind::Time => {
-                unreachable!("jsonb's and time's values are not strings")
+            InlineKind::Jsonb | InlineKind::Time | InlineKind::Interval => {
+                unreachable!("jsonb's, time's and interval's values are not strings")
             }
         }
     }
@@ -128,6 +133,7 @@ impl InlineKind {
                 | (InlineKind::JsonPath, Value::JsonPath(_))
                 | (InlineKind::Jsonb, Value::Jsonb(_))
                 | (InlineKind::Time, Value::Time(_))
+                | (InlineKind::Interval, Value::Interval(_))
         )
     }
 }
@@ -763,6 +769,9 @@ pub struct HostTypeEntry {
     pub(crate) stored_valid: Option<StoredValid>,
     pub(crate) inline_typmod: Option<InlineTypmod>,
     pub(crate) decl_typmod: Option<DeclTypmod>,
+    /// Its codec's input under a declared typmod (an interval read under its qualifier,
+    /// interval.md §6.1); `None` where the typmod applies after the input.
+    pub(crate) typmod_input: Option<TypmodInput>,
     /// The preloaded `decimal`'s and `interval`'s input and output (layout-classes.md §13.7 7h):
     /// their values stay inline ([`Value::Decimal`], [`Value::Interval`]), and no host type claims
     /// either class, so they have no API type.
@@ -843,6 +852,7 @@ impl HostTypeEntry {
             stored_valid: None,
             inline_typmod: None,
             decl_typmod: None,
+            typmod_input: None,
             decimal_input: None,
             decimal_output: None,
             interval_input: None,
@@ -913,6 +923,12 @@ impl HostTypeEntry {
     /// held inline as [`Value::Time`].
     pub(crate) fn is_time(&self) -> bool {
         self.is_preloaded && self.scalar.is_none() && self.value_kind == Some(InlineKind::Time)
+    }
+
+    /// Whether this is the preloaded `interval` (builtin-registration.md §3.6 item 5), whose values
+    /// are held inline as [`Value::Interval`].
+    pub(crate) fn is_interval(&self) -> bool {
+        self.is_preloaded && self.scalar.is_none() && self.value_kind == Some(InlineKind::Interval)
     }
 
     /// Whether a bare string literal in an `INSERT ... SELECT` list adapts to the type (grammar.md
@@ -1186,6 +1202,7 @@ impl HostTypeEntry {
             stored_valid: self.stored_valid,
             inline_typmod: self.inline_typmod,
             decl_typmod: self.decl_typmod,
+            typmod_input: self.typmod_input,
             decimal_input: self.decimal_input.clone(),
             decimal_output: self.decimal_output.clone(),
             interval_input: self.interval_input.clone(),
@@ -1482,6 +1499,7 @@ impl HostType {
             stored_valid: None,
             inline_typmod: None,
             decl_typmod: None,
+            typmod_input: None,
             decimal_input: None,
             decimal_output: None,
             interval_input: None,
@@ -1530,6 +1548,7 @@ impl HostType {
         e.stored_valid = c.stored_valid;
         e.inline_typmod = c.inline_typmod;
         e.decl_typmod = c.decl_typmod;
+        e.typmod_input = c.typmod_input;
         e.jsonb_input.clone_from(&c.jsonb_input);
         e.jsonb_output.clone_from(&c.jsonb_output);
         e.decimal_input.clone_from(&c.decimal_input);
@@ -1724,9 +1743,11 @@ pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
         ScalarType::Text => Some(text_entry()),
         ScalarType::Bpchar => Some(bpchar_entry()),
         ScalarType::Decimal => Some(decimal_entry()),
-        ScalarType::Interval => Some(interval_entry()),
         // A class carrier names no type (builtin-registration.md §3.6 item 5).
-        ScalarType::CarrierBytes | ScalarType::CarrierVarbytes | ScalarType::CarrierJsonb => None,
+        ScalarType::CarrierBytes
+        | ScalarType::CarrierVarbytes
+        | ScalarType::CarrierJsonb
+        | ScalarType::CarrierInterval => None,
     }
 }
 
@@ -1909,6 +1930,7 @@ impl HostLayout {
             LayoutClass::Int64 => ScalarType::Int64,
             LayoutClass::Bytes => ScalarType::CarrierBytes,
             LayoutClass::Jsonb => ScalarType::CarrierJsonb,
+            LayoutClass::Interval => ScalarType::CarrierInterval,
             _ => ScalarType::CarrierVarbytes,
         }
     }
@@ -1927,20 +1949,26 @@ impl HostLayout {
     }
 
     /// Whether the scalar `=` GiST opclass serves a column of this layout: the type registers no
-    /// opclass of its own and its class has a constant key width (`int*`, `bool`, `bytes(n)`;
-    /// host-types.md §4, gist.md §6).
+    /// opclass of its own and its class has a constant key width (`int*`, `bool`, `bytes(n)`, and
+    /// `interval`, whose one type is the preloaded interval; host-types.md §4, gist.md §6).
     pub(crate) fn gist_scalar(&self) -> bool {
         !self.gist
-            && (self.is_int() || matches!(self.class(), LayoutClass::Bool | LayoutClass::Bytes))
+            && (self.is_int()
+                || matches!(
+                    self.class(),
+                    LayoutClass::Bool | LayoutClass::Bytes | LayoutClass::Interval
+                ))
     }
 
     /// The class's constant key width: 2/4/8 for an integer class, 1 for `bool`, `n` for
-    /// `bytes(n)`, 0 for `varbytes` — the width the planner's fixed-width key paths take
-    /// (`peel_width`).
+    /// `bytes(n)`, 16 for `interval`, 0 for `varbytes` — the width the planner's fixed-width key
+    /// paths take (`peel_width`).
     pub(crate) fn key_width(&self) -> usize {
         match self.bytes_width() {
             Some(n) => n,
-            None if self.is_int() || self.class() == LayoutClass::Bool => {
+            None if self.is_int()
+                || matches!(self.class(), LayoutClass::Bool | LayoutClass::Interval) =>
+            {
                 self.carrier().class_key_width()
             }
             None => 0,
@@ -1957,6 +1985,8 @@ impl HostLayout {
                 self.carrier()
             }
             LayoutClass::Bytes if self.width == 16 => ScalarType::CarrierBytes,
+            // The interval class's carrier: its one type's key (no host type claims the class).
+            LayoutClass::Interval => ScalarType::CarrierInterval,
             _ => ScalarType::CarrierVarbytes,
         }
     }
@@ -2538,6 +2568,7 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         stored_valid: None,
         inline_typmod: None,
         decl_typmod: None,
+        typmod_input: None,
         decimal_input: None,
         decimal_output: None,
         interval_input: None,
@@ -2761,6 +2792,21 @@ pub(crate) fn parse_host_in(
     match (e.session_input, e.value_kind) {
         (Some(input), Some(k)) => Ok(k.string_value(input(text, casing, None)?)),
         _ => parse_host(e, text),
+    }
+}
+
+/// Read `text` as a value of type `e` under declared typmod `tm`: its codec's typmod input where it
+/// has one (an interval under its qualifier, interval.md §6.1), else [`parse_host_in`]. The typmod
+/// is not otherwise applied here (a `time(p)` composite field is read, not rounded, by this).
+pub(crate) fn read_under_typmod(
+    e: &HostEntry,
+    text: &str,
+    tm: &crate::executor::Typmod,
+    casing: Option<&crate::collation::PropertyTable>,
+) -> Result<Value> {
+    match e.typmod_input {
+        Some(input) if *tm != crate::executor::Typmod::NONE => input(text, tm),
+        _ => parse_host_in(e, text, casing),
     }
 }
 
@@ -4252,24 +4298,14 @@ mod tests {
     #[test]
     fn decimal_interval_are_preloaded_entries() {
         let registry = HostTypeRegistry::default();
-        for (e, s, class, category, preferred, aliases) in [
-            (
-                decimal_entry(),
-                ScalarType::Decimal,
-                LayoutClass::Decimal,
-                b'N',
-                false,
-                &["numeric", "dec"][..],
-            ),
-            (
-                interval_entry(),
-                ScalarType::Interval,
-                LayoutClass::Interval,
-                b'T',
-                true,
-                &[][..],
-            ),
-        ] {
+        for (e, s, class, category, preferred, aliases) in [(
+            decimal_entry(),
+            ScalarType::Decimal,
+            LayoutClass::Decimal,
+            b'N',
+            false,
+            &["numeric", "dec"][..],
+        )] {
             let name = s.canonical_name();
             assert!(e.preloaded() && e.unavailable.is_none(), "{name}");
             assert_eq!(e.name, name);
@@ -4303,7 +4339,7 @@ mod tests {
                 "{name}"
             );
             assert_eq!(t.is_decimal(), s == ScalarType::Decimal, "{name}");
-            assert_eq!(t.is_interval(), s == ScalarType::Interval, "{name}");
+            assert!(!t.is_interval(), "{name}");
             assert!(!Type::Array(Box::new(t.clone())).has_host(), "{name}");
             assert_eq!(SigType::of_entry(e), SigType::Scalar(s), "{name}");
             for n in std::iter::once(name).chain(aliases.iter().copied()) {
@@ -4406,6 +4442,54 @@ mod tests {
                 e.name
             );
         }
+        // interval has no scalar member (builtin-registration.md §3.6 item 5): its entry alone, its
+        // value its codec's inline kind, its stored form its class's carrier; the class is closed
+        // to hosts.
+        let ie = interval_entry();
+        assert!(ie.preloaded() && ie.unavailable.is_none() && ie.scalar.is_none());
+        assert!(ie.scalarless_builtin() && ie.is_interval());
+        assert_eq!(ie.inline_scalarless(), Some(InlineKind::Interval));
+        assert_eq!(ie.class(), LayoutClass::Interval);
+        assert!(!crate::layout::class_info(LayoutClass::Interval).host);
+        assert_eq!(crate::layout::host_class_of_code(ie.layout.code), None);
+        assert_eq!((ie.category, ie.preferred), (b'T', true));
+        assert!(Arc::ptr_eq(&preloaded_named("interval").unwrap().0, &ie.0));
+        assert!(ScalarType::from_name("interval").is_none());
+        let it = Type::of_entry(ie);
+        assert_eq!(it, Type::Host(HostTypeRef::of_entry(ie)));
+        assert!(it.is_interval() && it.is_host());
+        assert_eq!(Type::builtin_named("interval"), Some(it));
+        assert_eq!(ie.carrier(), ScalarType::CarrierInterval);
+        assert_eq!(
+            HostUse::of(ie.clone()).carrier(),
+            ScalarType::CarrierInterval
+        );
+        assert_eq!(ie.layout.key_scalar(), ScalarType::CarrierInterval);
+        assert_eq!(
+            registry.sig_type("interval").unwrap(),
+            SigType::of_entry(ie)
+        );
+        // Its typmod input reads under the qualifier: '5' under HOUR is five hours (interval.md
+        // §6.1), where the type-level input reads five seconds.
+        let hour = Typmod {
+            temporal: Some(crate::types::TemporalTypmod {
+                fields: 4,
+                precision: None,
+            }),
+            ..Typmod::NONE
+        };
+        let five = |v: Value| match v {
+            Value::Interval(iv) => iv.micros,
+            v => panic!("interval input: {v:?}"),
+        };
+        assert_eq!(
+            five(read_under_typmod(ie, "5", &hour, None).unwrap()),
+            18_000_000_000
+        );
+        assert_eq!(
+            five(read_under_typmod(ie, "5", &Typmod::NONE, None).unwrap()),
+            5_000_000
+        );
         // decimal is never interval, nor either an integer or a float.
         assert!(!Arc::ptr_eq(&decimal_entry().0, &interval_entry().0));
         assert_ne!(decimal_entry().class(), i64_entry().class());
@@ -4419,7 +4503,6 @@ mod tests {
             ScalarType::Int32,
             ScalarType::Int64,
             ScalarType::Float64,
-            ScalarType::Interval,
         ] {
             assert_ne!(Type::of_scalar(ScalarType::Decimal), Type::of_scalar(other));
             assert_ne!(

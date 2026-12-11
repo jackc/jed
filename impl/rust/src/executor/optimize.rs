@@ -1573,9 +1573,11 @@ pub(crate) fn hash_join_keyable_type(ty: &Type) -> bool {
         Type::Scalar(s) => hash_join_keyable_scalar(*s),
         // A bytea element keys as before it was a preloaded type (layout-classes.md §13.7); a
         // uuid or other host element stays on the nested loop.
-        Type::Array(elem) | Type::Range(elem) => {
+        Type::Array(elem) => {
             matches!(&**elem, Type::Scalar(s) if hash_join_keyable_scalar(*s)) || elem.is_bytea()
         }
+        // Every range element has an equality, so its range keys a hash join.
+        Type::Range(elem) => crate::range::RangeElem::of_type(elem).is_some(),
         // An enum join key stays on the nested loop, like a composite (spec/design/enum.md §5).
         Type::Composite(_) | Type::Record(_) | Type::Enum(_) => false,
         // A host key hashes its body (host-types.md §8); not the jsonb class, which has an

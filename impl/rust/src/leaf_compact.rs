@@ -113,8 +113,11 @@ pub(crate) fn arr_elem_width(ty: &ColType) -> usize {
 fn key_derivable(ty: &ColType) -> bool {
     match ty {
         ColType::Scalar(s) => s.key_is_body_fixed(),
-        // An integer or `bytes(n)` host type keys as its body (host-types.md §8).
-        ColType::Host(e) => e.layout.key_width() > 0,
+        // An integer or `bytes(n)` host type keys as its body (host-types.md §8); interval's
+        // constant-width key is its lossy span, not its body.
+        ColType::Host(e) => {
+            e.layout.key_width() > 0 && crate::layout::class_info(e.layout.class()).key_is_body
+        }
         _ => false,
     }
 }

@@ -180,7 +180,13 @@ fn resolve_arith_peeked(
         if !is_adaptable_operand(other) {
             let (ro, ot) = resolve(scope, other, None, agg, params)?;
             if matches!(ot, ResolvedType::Timestamp | ResolvedType::Timestamptz) || ot.is_time() {
-                let (rlit, lit_t) = resolve(scope, lit, Some(ScalarType::Interval), agg, params)?;
+                let (rlit, lit_t) = super::resolve_func::resolve_under(
+                    scope,
+                    lit,
+                    &ResolvedType::interval(),
+                    agg,
+                    params,
+                )?;
                 pre = Some(if lit_is_lhs {
                     (rlit, lit_t, ro, ot)
                 } else {
@@ -188,6 +194,15 @@ fn resolve_arith_peeked(
                 });
             } else if !lit_is_lhs {
                 peeked = Some((ro, ot));
+            } else if let ResolvedType::Host(h) = &ot
+                && h.inline_scalarless().is_some()
+                && h.select_literal
+            {
+                // A string-native built-in with no scalar member (interval) reads the literal by its
+                // input, as its scalar's context did (builtin-registration.md §3.6 item 5).
+                let (rlit, lit_t) =
+                    super::resolve_func::resolve_under(scope, lit, &ot, agg, params)?;
+                pre = Some((rlit, lit_t, ro, ot));
             } else {
                 let (rlit, lit_t) = resolve(scope, lit, ctx_of(&ot), agg, params)?;
                 pre = Some((rlit, lit_t, ro, ot));
@@ -1226,9 +1241,9 @@ fn range_op_node(
     fams: &[&str; 2],
     rl: RExpr,
     rr: RExpr,
-    elem: ScalarType,
+    elem: crate::range::RangeElem,
 ) -> RExpr {
-    let er = resolved_type_of(elem);
+    let er = elem.resolved().clone();
     let rng = ResolvedType::Range(Box::new(er.clone()));
     let at = |f: &str| {
         if f == "anyelement" {
@@ -1240,6 +1255,11 @@ fn range_op_node(
     let tier = reserved_of(scope);
     let ch = tier.polymorphic_operator(binary_op_symbol(op), *fams, at(fams[0]), at(fams[1]));
     tier.operator_registrations().bind(&ch, rl, Some(rr)).0
+}
+
+/// The element of a resolved range's element type (every resolved range's element has one).
+fn range_elem_of(elem: &ResolvedType) -> crate::range::RangeElem {
+    crate::range::RangeElem::of_resolved(elem).expect("a range element names its range")
 }
 
 /// Resolve the RANGE axis of a containment/positional operator (range-functions.md §3), with both
@@ -1266,24 +1286,24 @@ pub(crate) fn resolve_range_op(
     match (&lt, &rt) {
         // range × range (or a bare NULL on one side, taken as a NULL range): the elements must match.
         (ResolvedType::Range(le), ResolvedType::Range(re)) => {
-            if resolved_range_element_scalar(le) != resolved_range_element_scalar(re) {
+            let elem = range_elem_of(le);
+            if elem != range_elem_of(re) {
                 return Err(no_set_op_overload());
             }
-            let elem = resolved_range_element_scalar(le).expect("a range element is scalar");
             Ok((
                 range_op_node(scope, op, &RANGE_RANGE, fl.node, fr.node, elem),
                 ResolvedType::Bool,
             ))
         }
         (ResolvedType::Range(le), ResolvedType::Null) => {
-            let elem = resolved_range_element_scalar(le).expect("a range element is scalar");
+            let elem = range_elem_of(le);
             Ok((
                 range_op_node(scope, op, &RANGE_RANGE, fl.node, fr.node, elem),
                 ResolvedType::Bool,
             ))
         }
         (ResolvedType::Null, ResolvedType::Range(re)) => {
-            let elem = resolved_range_element_scalar(re).expect("a range element is scalar");
+            let elem = range_elem_of(re);
             Ok((
                 range_op_node(scope, op, &RANGE_RANGE, fl.node, fr.node, elem),
                 ResolvedType::Bool,
@@ -1292,8 +1312,8 @@ pub(crate) fn resolve_range_op(
         // `range @> element` — the element overload of `@>` (the only operator with one). Re-resolve
         // the right operand with the range's element as the hint, then check it is assignable.
         (ResolvedType::Range(le), _) if op == BinaryOp::Contains => {
-            let elem = resolved_range_element_scalar(le).expect("a range element is scalar");
-            let (re_node, re_ty) = re_resolve(scope, rhs, Some(elem), fr, agg, params)?;
+            let elem = range_elem_of(le);
+            let (re_node, re_ty) = re_resolve_under(scope, rhs, elem.resolved(), fr, agg, params)?;
             if !range_bound_assignable(&re_ty, elem) {
                 return Err(no_set_op_overload());
             }
@@ -1311,8 +1331,8 @@ pub(crate) fn resolve_range_op(
         }
         // `element <@ range` — the element overload of `<@`.
         (_, ResolvedType::Range(re)) if op == BinaryOp::ContainedBy => {
-            let elem = resolved_range_element_scalar(re).expect("a range element is scalar");
-            let (le_node, le_ty) = re_resolve(scope, lhs, Some(elem), fl, agg, params)?;
+            let elem = range_elem_of(re);
+            let (le_node, le_ty) = re_resolve_under(scope, lhs, elem.resolved(), fl, agg, params)?;
             if !range_bound_assignable(&le_ty, elem) {
                 return Err(no_set_op_overload());
             }
@@ -2256,8 +2276,6 @@ pub(crate) fn ctx_of(ty: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
         // A date sibling offers its type so a string literal parses as a date.
         ResolvedType::Date => Some(ScalarType::Date),
-        // An interval sibling offers its type so a string literal parses as an interval.
-        ResolvedType::Interval => Some(ScalarType::Interval),
         // A float sibling offers its width so an integer/decimal literal ADAPTS to a float
         // context (decimal/int → float at the sibling's width — spec/design/float.md §4). A bare
         // string literal does NOT adapt to a float sibling (its Literal::Text arm keeps it text),
@@ -2284,7 +2302,7 @@ pub(crate) fn zoneless_interval_shift(rl: &RExpr, rr: &RExpr) -> bool {
 /// across these families but never compares across them.
 pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Result<()> {
     use ResolvedType::{
-        Array, Bool, Composite, Date, Decimal, Float, Int, Interval, Null, Range, Text, Timestamp,
+        Array, Bool, Composite, Date, Decimal, Float, Int, Null, Range, Text, Timestamp,
         Timestamptz,
     };
     match (lt, rt) {
@@ -2396,12 +2414,18 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
             "cannot compare a float value with a value of a different type",
         )),
         // interval compares only within its own family (or with a bare NULL), by the canonical
-        // span (spec/design/interval.md §2). interval vs any other family is a 42804.
-        (Interval, Interval) => Ok(()),
-        (Interval, Null) | (Null, Interval) => Ok(()),
-        (Interval, _) | (_, Interval) => Err(type_error(
-            "cannot compare an interval value with a value of a different type",
-        )),
+        // span (spec/design/interval.md §2). interval vs any other family is a 42804. It is its
+        // preloaded entry (builtin-registration.md §3.6 item 5), reporting its own family's message
+        // ahead of the host arms below.
+        (a, b) if a.is_interval() || b.is_interval() => {
+            if (a.is_interval() || *a == Null) && (b.is_interval() || *b == Null) {
+                Ok(())
+            } else {
+                Err(type_error(
+                    "cannot compare an interval value with a value of a different type",
+                ))
+            }
+        }
         // timestamp / timestamptz compare only within their own family (or with a bare NULL).
         // A mixed timestamp × timestamptz pair — or a datetime vs any other family — would need
         // a zone, so it is a 42804 type error (spec/design/timestamp.md §5).

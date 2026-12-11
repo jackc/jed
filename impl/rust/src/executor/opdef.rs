@@ -1379,10 +1379,7 @@ impl Snapshot {
         }
         let dt = t.b.dt.as_ref().expect("a concrete definition type");
         if let crate::types::Type::Range(elem) = dt {
-            let crate::types::Type::Scalar(es) = elem.as_ref() else {
-                unreachable!("a range's element is a scalar")
-            };
-            let Some(desc) = crate::range::range_for_element(*es) else {
+            let Some(desc) = crate::range::RangeElem::of_type(elem).map(|e| e.desc()) else {
                 return Err(EngineError::new(
                     SqlState::FeatureNotSupported,
                     format!("an initial condition of type {} is not supported", t.sp),

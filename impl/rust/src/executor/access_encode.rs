@@ -5710,7 +5710,6 @@ pub(crate) fn resolved_to_key_type(rt: &ResolvedType) -> Option<Type> {
         ResolvedType::Decimal => Type::Scalar(ScalarType::Decimal),
         ResolvedType::Timestamp => Type::Scalar(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Type::Scalar(ScalarType::Timestamptz),
-        ResolvedType::Interval => Type::Scalar(ScalarType::Interval),
         ResolvedType::Date => Type::Scalar(ScalarType::Date),
         ResolvedType::Array(elem) => {
             let et = resolved_to_key_type(elem)?;
@@ -5960,9 +5959,13 @@ pub(crate) fn gist_entries(
             next_scalar += 1;
             continue;
         }
-        match col.ty.range_element() {
+        match col
+            .ty
+            .range_element()
+            .and_then(crate::range::RangeElem::of_type)
+        {
             Some(elem) => match &**v {
-                Value::Range(rv) => comps.push(crate::gist::GistLeafComp::Range(elem.scalar(), rv)),
+                Value::Range(rv) => comps.push(crate::gist::GistLeafComp::Range(elem, rv)),
                 _ => unreachable!("a GiST range index column holds a range or NULL"),
             },
             None => {
@@ -6586,8 +6589,8 @@ pub(crate) fn encode_f32_key(f: f32) -> Vec<u8> {
 
 /// The order-preserving key bytes for one keyable value given its column **`Type`** — the
 /// range-aware encoder threaded through every key path (PK, index entry/prefix, FK probe). A range
-/// recurses into the `range-bounds` container codec (encoding.md §2.11), pulling its element scalar
-/// from the column type; every other keyable value ignores the wrapper and dispatches on its scalar
+/// recurses into the `range-bounds` container codec (encoding.md §2.11), naming its element by the
+/// column type's element; every other keyable value ignores the wrapper and dispatches on its scalar
 /// via [`encode_key_value`]. `value` is non-NULL (callers handle the NULL slot tag separately), and
 /// a range column always holds a `Value::Range`, so the scalar arm never sees a range type. `coll`
 /// selects a `text` column's key form (encoding.md §2.12); it never applies to a range element (no
@@ -6601,9 +6604,12 @@ pub(crate) fn encode_typed_key(
         Value::Unfetched(u) => {
             encode_typed_key(ty, &crate::format::resolve_unfetched_self(u)?, coll)
         }
-        Value::Range(rv) => match ty.range_element() {
-            Some(Type::Scalar(elem)) => crate::range::encode_range_key(*elem, rv),
-            _ => Err(key_kind_mismatch()),
+        Value::Range(rv) => match ty
+            .range_element()
+            .and_then(crate::range::RangeElem::of_type)
+        {
+            Some(elem) => crate::range::encode_range_key(elem, rv),
+            None => Err(key_kind_mismatch()),
         },
         Value::Array(a) => match ty.array_element() {
             Some(Type::Scalar(elem)) => encode_array_key(*elem, a, coll),
@@ -6652,9 +6658,9 @@ pub(crate) fn encode_key_ct(
         (ColType::Composite { fields, .. }, Value::Composite(vals)) => {
             encode_composite_key(fields, vals)
         }
-        (ColType::Range(elem), Value::Range(rv)) => match &**elem {
-            ColType::Scalar(s) => crate::range::encode_range_key(*s, rv),
-            _ => Err(key_kind_mismatch()),
+        (ColType::Range(elem), Value::Range(rv)) => match crate::range::RangeElem::of_col(elem) {
+            Some(elem) => crate::range::encode_range_key(elem, rv),
+            None => Err(key_kind_mismatch()),
         },
         (ColType::Array(elem), Value::Array(a)) => match &**elem {
             ColType::Scalar(s) => encode_array_key(*s, a, coll),

@@ -766,8 +766,10 @@ fn read_array_element_type(
 /// the six ranges the column is.
 fn push_range_element_type(out: &mut Vec<u8>, w: DirWriter<'_>, elem: &Type) {
     match elem {
-        Type::Scalar(_) => w.type_ref(out, elem, (None, None, None)),
-        _ => unreachable!("a range element is always a scalar subtype (ranges.md §2)"),
+        // A range subtype: a scalar, or a built-in's entry (builtin-registration.md §7 step 6c
+        // item 5).
+        Type::Scalar(_) | Type::Host(_) => w.type_ref(out, elem, (None, None, None)),
+        _ => unreachable!("a range element is always a range subtype (ranges.md §2)"),
     }
 }
 
@@ -9991,6 +9993,11 @@ fn read_host_inline(
             // carrier reads it (builtin-registration.md §3.6 item 5).
             return read_inline_scalar(ScalarType::CarrierJsonb, buf, pos, mode);
         }
+        if k == crate::host_type::InlineKind::Interval {
+            // The interval class's three fields: its inline value (Value::Interval), as the class's
+            // carrier reads it (builtin-registration.md §3.6 item 5).
+            return read_inline_scalar(ScalarType::CarrierInterval, buf, pos, mode);
+        }
         // A string-valued inline type's body (json's: verbatim text, length-prefixed exactly like
         // text, spec/design/json.md §4): its inline value, UTF-8 checked (builtin-registration.md
         // §3.6 item 5).
@@ -10313,8 +10320,9 @@ fn read_inline_scalar(
             let vb = take(buf, pos, ty.width_bytes())?;
             Ok(Value::Date(decode_int(ty, vb) as i32))
         }
-        ScalarType::Interval => {
-            // Fixed 16-byte body: i32 months + i32 days + i64 micros, big-endian (no sign-flip).
+        ScalarType::CarrierInterval => {
+            // The interval class's fixed 16-byte body: i32 months + i32 days + i64 micros,
+            // big-endian (no sign-flip).
             let months = i32::from_be_bytes(
                 take(buf, pos, 4)?
                     .try_into()
@@ -12372,7 +12380,9 @@ mod tests {
             ),
             (ColType::Scalar(ScalarType::Date), Value::Date(-19000)),
             (
-                ColType::Scalar(ScalarType::Interval),
+                ColType::Host(crate::host_type::HostUse::of(
+                    crate::host_type::interval_entry().clone(),
+                )),
                 Value::Interval(Interval {
                     months: 14,
                     days: -3,

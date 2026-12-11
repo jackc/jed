@@ -311,7 +311,7 @@ impl Snapshot {
         } else if let Some(t) = Type::builtin_named(base) {
             t
         } else if let Some(r) = crate::range::range_by_name(base) {
-            Type::Range(Box::new(Type::Scalar(crate::range::element_scalar(r))))
+            Type::Range(Box::new(crate::range::RangeElem::of(r).ty().clone()))
         } else if let Some(ut) = self.user_type(base) {
             ut
         } else if let Some(t) = self.table(base).filter(|_| !array) {

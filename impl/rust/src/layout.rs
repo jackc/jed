@@ -73,6 +73,19 @@ const CARRIER_ROWS: &[ScalarLayoutRow] = &[
         role: false,
         aliases: &[],
     },
+    ScalarLayoutRow {
+        id: "interval",
+        class: LayoutClass::Interval,
+        param: 0,
+        equality: RULE_CLASS,
+        order: RULE_CLASS,
+        key: RULE_CLASS,
+        category: b'T',
+        preferred: false,
+        family: "",
+        role: false,
+        aliases: &[],
+    },
 ];
 
 /// Each scalar's layout row, by the scalar's discriminant: a scalar member's scalars.toml row,
@@ -102,6 +115,7 @@ const fn rows_of() -> [&'static ScalarLayoutRow; N] {
     out[ScalarType::CarrierBytes as usize] = &CARRIER_ROWS[0];
     out[ScalarType::CarrierVarbytes as usize] = &CARRIER_ROWS[1];
     out[ScalarType::CarrierJsonb as usize] = &CARRIER_ROWS[2];
+    out[ScalarType::CarrierInterval as usize] = &CARRIER_ROWS[3];
     out
 }
 
@@ -263,8 +277,9 @@ const HOST_CLASS_BY_CODE: [Option<LayoutClass>; 256] = {
 };
 
 /// The stored body width of a host column whose descriptor names class `code` with parameter
-/// `width` (host-types.md §8): a `bytes(n)` class's `n`, an integer class's or `bool`'s constant
-/// width, `None` (variable) for every other class. A column's width is asked per stored value (a
+/// `width` (host-types.md §8): a `bytes(n)` class's `n`, an integer class's, `bool`'s or (its one
+/// type the preloaded interval's) `interval`'s constant width, `None` (variable) for every other
+/// class. A column's width is asked per stored value (a
 /// leaf's slot or span), so it is one load from a table built from [`LAYOUT_CLASSES`].
 pub(crate) fn host_fixed_width(code: u8, width: u8) -> Option<usize> {
     match HOST_FIXED_WIDTH_BY_CODE[code as usize] {
@@ -274,18 +289,18 @@ pub(crate) fn host_fixed_width(code: u8, width: u8) -> Option<usize> {
     }
 }
 
-/// [`host_fixed_width`]'s table: per code, its class's (the [`HOST_CLASS_BY_CODE`] one)
-/// [`WIDTH_PARAM`] for `bytes(n)`, its body width for an integer class or `bool`, else
+/// [`host_fixed_width`]'s table: per code, its class's (the [`CLASS_BY_CODE`] one)
+/// [`WIDTH_PARAM`] for `bytes(n)`, its body width for an integer class, `bool` or `interval`, else
 /// [`WIDTH_VARIABLE`].
 const HOST_FIXED_WIDTH_BY_CODE: [i32; 256] = {
     let mut table = [WIDTH_VARIABLE; 256];
     let mut code = 0;
     while code < 256 {
-        if let Some(class) = HOST_CLASS_BY_CODE[code] {
+        if let Some(class) = CLASS_BY_CODE[code] {
             let info = &LAYOUT_CLASSES[class as usize];
             if matches!(class, LayoutClass::Bytes) {
                 table[code] = WIDTH_PARAM;
-            } else if info.integer || matches!(class, LayoutClass::Bool) {
+            } else if info.integer || matches!(class, LayoutClass::Bool | LayoutClass::Interval) {
                 table[code] = info.body_width;
             }
         }

@@ -48,7 +48,6 @@ fn resolved_scalar_name(t: &ResolvedType) -> Option<&'static str> {
         }
         ResolvedType::Timestamp => "timestamp",
         ResolvedType::Date => "date",
-        ResolvedType::Interval => "interval",
         _ => return None,
     })
 }

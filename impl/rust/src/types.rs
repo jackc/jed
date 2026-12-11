@@ -31,10 +31,6 @@ pub enum ScalarType {
     Timestamp,
     /// UTC instant, i64 microseconds since the Unix epoch (spec/design/timestamp.md).
     Timestamptz,
-    /// A span of time — three independent fields (months/days/micros), compared by the canonical
-    /// 128-bit span (spec/design/interval.md). Not a key this slice; not fixed-width through the
-    /// integer codec.
-    Interval,
     /// IEEE 754 binary32 (single precision), `real` (spec/design/float.md). Rank 1 of the float
     /// promotion tower; stored as 4 big-endian IEEE bytes (type code 13). Not a key this slice.
     Float32,
@@ -73,6 +69,14 @@ pub enum ScalarType {
     /// is the class's own (layout.rs).
     #[doc(hidden)]
     CarrierJsonb,
+    /// No type: the storage carrier of the `interval` layout class (interval.md: three independent
+    /// fields, months/days/micros, compared by the canonical 128-bit span), the scalar of a use that
+    /// stores in that class — the preloaded `interval`'s, whose values keep their inline kind
+    /// ([`crate::Value::Interval`]; builtin-registration.md §3.6 item 5) — and the computing type of
+    /// a node whose result is an interval. As [`ScalarType::CarrierJsonb`], it names no type and no
+    /// name resolves to it; its layout row is the class's own (layout.rs).
+    #[doc(hidden)]
+    CarrierInterval,
 }
 
 /// The width [`ScalarType::CarrierBytes`]'s layout row answers (`bytes(16)`): a `bytes(n)` use of
@@ -92,7 +96,6 @@ impl ScalarType {
             ScalarType::Decimal => "decimal",
             ScalarType::Timestamp => "timestamp",
             ScalarType::Timestamptz => "timestamptz",
-            ScalarType::Interval => "interval",
             ScalarType::Float32 => "f32",
             ScalarType::Float64 => "f64",
             ScalarType::Date => "date",
@@ -101,6 +104,7 @@ impl ScalarType {
             ScalarType::CarrierBytes => "bytes",
             ScalarType::CarrierVarbytes => "varbytes",
             ScalarType::CarrierJsonb => "jsonb",
+            ScalarType::CarrierInterval => "interval",
         }
     }
 
@@ -118,7 +122,8 @@ impl ScalarType {
             ScalarType::Decimal => "numeric_ops",
             ScalarType::Timestamp => "timestamp_ops",
             ScalarType::Timestamptz => "timestamptz_ops",
-            ScalarType::Interval => "interval_ops",
+            // The interval class's carrier: its one type's class (no host type claims the class).
+            ScalarType::CarrierInterval => "interval_ops",
             ScalarType::Float32 => "float4_ops",
             ScalarType::Float64 => "float8_ops",
             ScalarType::Date => "date_ops",
@@ -151,7 +156,6 @@ impl ScalarType {
             "decimal" | "numeric" | "dec" => Some(ScalarType::Decimal),
             "timestamp" | "timestamp without time zone" => Some(ScalarType::Timestamp),
             "timestamptz" | "timestamp with time zone" => Some(ScalarType::Timestamptz),
-            "interval" => Some(ScalarType::Interval),
             // Float promotion tower (spec/design/float.md §2). Canonical ids state width in bits
             // (f32/f64); the SQL-standard names (real, double precision, float) and PG's
             // byte-shorthand (float4/float8) are aliases. A bare `float` (no precision) is double
@@ -205,7 +209,10 @@ impl ScalarType {
     pub(crate) fn is_carrier(self) -> bool {
         matches!(
             self,
-            ScalarType::CarrierBytes | ScalarType::CarrierVarbytes | ScalarType::CarrierJsonb
+            ScalarType::CarrierBytes
+                | ScalarType::CarrierVarbytes
+                | ScalarType::CarrierJsonb
+                | ScalarType::CarrierInterval
         )
     }
 
@@ -224,9 +231,10 @@ impl ScalarType {
         matches!(self, ScalarType::Timestamptz)
     }
 
-    /// Whether this is the `interval` (span) type.
+    /// Whether this is the `interval` class's storage carrier: an interval column's scalar, and the
+    /// computing type of a node whose result is an interval (builtin-registration.md §3.6 item 5).
     pub fn is_interval(self) -> bool {
-        matches!(self, ScalarType::Interval)
+        matches!(self, ScalarType::CarrierInterval)
     }
 
     /// Whether this is the `date` (calendar date) type.
@@ -313,7 +321,7 @@ impl ScalarType {
             | ScalarType::CarrierJsonb
             | ScalarType::Timestamp
             | ScalarType::Timestamptz
-            | ScalarType::Interval
+            | ScalarType::CarrierInterval
             | ScalarType::Float32
             | ScalarType::Float64
             | ScalarType::Date => {
@@ -339,7 +347,7 @@ impl ScalarType {
             | ScalarType::CarrierJsonb
             | ScalarType::Timestamp
             | ScalarType::Timestamptz
-            | ScalarType::Interval
+            | ScalarType::CarrierInterval
             | ScalarType::Float32
             | ScalarType::Float64
             | ScalarType::Date => {
@@ -372,7 +380,7 @@ impl ScalarType {
             | ScalarType::CarrierJsonb
             | ScalarType::Timestamp
             | ScalarType::Timestamptz
-            | ScalarType::Interval
+            | ScalarType::CarrierInterval
             | ScalarType::Date => {
                 unreachable!(
                     "text/boolean/decimal/bytea/uuid/timestamp/interval/date/json/jsonb have no promotion rank"
@@ -387,7 +395,7 @@ impl ScalarType {
     }
 
     /// Every scalar member (no class carrier), for exhaustive iteration.
-    pub const fn all() -> [ScalarType; 13] {
+    pub const fn all() -> [ScalarType; 12] {
         [
             ScalarType::Int16,
             ScalarType::Int32,
@@ -397,7 +405,6 @@ impl ScalarType {
             ScalarType::Decimal,
             ScalarType::Timestamp,
             ScalarType::Timestamptz,
-            ScalarType::Interval,
             ScalarType::Float32,
             ScalarType::Float64,
             ScalarType::Date,
@@ -407,7 +414,7 @@ impl ScalarType {
 
     /// How many scalars there are, the class carriers included: the size of a table indexed by
     /// discriminant (the carriers are last).
-    pub(crate) const COUNT: usize = ScalarType::all().len() + 3;
+    pub(crate) const COUNT: usize = ScalarType::all().len() + 4;
 }
 
 /// A decimal column's type modifier — `numeric(precision, scale)`. `precision >= 1`; an
@@ -697,7 +704,7 @@ impl Type {
         match self {
             Type::Composite(r) => Some(r),
             Type::Array(elem) => elem.composite_ref(),
-            // A range's element is always a scalar subtype (never a composite), so a range never
+            // A range's element is always a range subtype (never a composite), so a range never
             // carries a composite reference (spec/design/ranges.md §2).
             Type::Scalar(_) | Type::Range(_) | Type::Enum(_) | Type::Host(_) => None,
             // A record's fields come from a query, never from the catalog's dependency graph, so
@@ -731,8 +738,8 @@ impl Type {
             Type::Record(_) => "record".to_string(),
             Type::Array(elem) => format!("{}[]", elem.canonical_name()),
             // A range's canonical name comes from ranges.toml keyed by the element (i32 → i32range).
-            Type::Range(elem) => crate::range::range_name_for_element(elem.scalar())
-                .map(|n| n.to_string())
+            Type::Range(elem) => crate::range::RangeElem::of_type(elem)
+                .map(|e| e.range_name().to_string())
                 .unwrap_or_else(|| format!("range<{}>", elem.canonical_name())),
         }
     }
@@ -784,8 +791,10 @@ impl Type {
     pub fn is_time(&self) -> bool {
         matches!(self, Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.is_time()))
     }
+    /// Whether this is the `interval` type, its preloaded entry (builtin-registration.md §3.6 item
+    /// 5).
     pub fn is_interval(&self) -> bool {
-        matches!(self, Type::Scalar(s) if s.is_interval())
+        matches!(self, Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.is_interval()))
     }
     /// Whether this is the `json` type, its preloaded entry (builtin-registration.md §3.6 item 5).
     pub fn is_json(&self) -> bool {

@@ -338,6 +338,15 @@ pub(crate) fn coerce_for_store(
         ColType::Range(elem) => store_range(v, elem, not_null, col_name, iz),
         ColType::Enum(t) => store_enum(v, t, not_null, col_name),
         ColType::Host(u) => {
+            if let Value::Text(s) = &v
+                && let Some(input) = u.entry.typmod_input
+                && tm != Typmod::NONE
+                && u.entry.unavailable.is_none()
+            {
+                // A string read under the declared typmod (an interval under its qualifier,
+                // interval.md §6.1), not read and then cut.
+                return input(s, &tm);
+            }
             let v = store_host(v, &u.entry, not_null, col_name, iz.casing())?;
             // A declared typmod (host-types.md §2.5): the store's typmod_apply, explicit false; a
             // built-in's is its codec's rule (`time(p)` rounds, time.md §4).
@@ -1050,13 +1059,11 @@ pub(crate) fn materialize_insert_value(
             }
         },
         ColType::Range(elem) => {
-            // A range column's element is always a scalar; the descriptor (for canonicalization)
-            // is re-derived from it (spec/design/ranges.md §3/§4).
-            let ColType::Scalar(es) = elem.as_ref() else {
-                unreachable!("a range element is always a scalar (ranges.md §2)")
-            };
-            let desc = crate::range::range_for_element(*es)
-                .expect("a range column's element always has a range type");
+            // The descriptor (for canonicalization) is re-derived from the column's element type
+            // (spec/design/ranges.md §3/§4).
+            let desc = crate::range::RangeElem::of_col(elem)
+                .expect("a range column's element always has a range type")
+                .desc();
             match iv {
                 // A bare string literal adapts to the range context via `range_in` (the same
                 // string-adapts-to-context rule array/bytea/uuid use — spec/design/ranges.md §5).
@@ -1361,7 +1368,14 @@ pub(crate) fn coerce_record_text(
                     fields: f2,
                 } => coerce_record_text(&s, n2, f2, iz)?,
                 ColType::Enum(t) => Value::Enum(t.parse(&s)?),
-                ColType::Host(e) => crate::host_type::parse_host_in(&e.entry, &s, iz.casing())?,
+                // A built-in's token is read under the field's typmod (an interval's qualifier,
+                // interval.md §6.1), as its scalar's was.
+                ColType::Host(e) => crate::host_type::read_under_typmod(
+                    &e.entry,
+                    &s,
+                    &Typmod::of_col_field(f),
+                    iz.casing(),
+                )?,
                 ColType::Array(inner) => cast_array_typmod(
                     coerce_string_to_array(&s, inner, iz)?,
                     Typmod::of_col_field(f),
@@ -1373,11 +1387,9 @@ pub(crate) fn coerce_record_text(
                 }
                 // A range-typed field: the token is a range text literal (`range_in`).
                 ColType::Range(elem) => {
-                    let ColType::Scalar(es) = elem.as_ref() else {
-                        unreachable!("a range element is always a scalar (ranges.md §2)")
-                    };
-                    let desc = crate::range::range_for_element(*es)
-                        .expect("a range field's element always has a range type");
+                    let desc = crate::range::RangeElem::of_col(elem)
+                        .expect("a range field's element always has a range type")
+                        .desc();
                     Value::Range(coerce_string_to_range(&s, desc, iz)?)
                 }
             }),

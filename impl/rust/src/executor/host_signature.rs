@@ -270,7 +270,7 @@ pub(crate) fn container_type(hosts: &HostTypeRegistry, name: &str) -> Result<Opt
         base = b;
     }
     if let Some(r) = crate::range::range_by_name(base) {
-        let rt = ResolvedType::Range(Box::new(resolved_type_of(crate::range::element_scalar(r))));
+        let rt = ResolvedType::Range(Box::new(crate::range::RangeElem::of(r).resolved().clone()));
         return Ok(Some(if array {
             ResolvedType::Array(Box::new(rt))
         } else {

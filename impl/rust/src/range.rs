@@ -25,27 +25,225 @@ pub fn range_by_name(name: &str) -> Option<&'static RangeDesc> {
         .find(|r| r.id == lname || r.aliases.iter().any(|a| *a == lname))
 }
 
-/// The canonical range type name for an element scalar type (`i32` → `i32range`), or `None` if the
-/// element has no built-in range type. The inverse of [`element_scalar`], used to name a
-/// `Type::Range(elem)` for output / `# types:` tags.
-pub fn range_name_for_element(elem: ScalarType) -> Option<&'static str> {
-    let ename = elem.canonical_name();
-    RANGES.iter().find(|r| r.element == ename).map(|r| r.id)
+/// A range's element, named by its range: the index of the range's descriptor in [`RANGES`]
+/// (ranges.toml order). The element is the built-in type its descriptor names — a scalar, or the
+/// entry of a built-in with no scalar member — so no path keys a range by an element scalar
+/// (builtin-registration.md §7 step 6c item 5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RangeElem(u8);
+
+/// The range element of each scalar member (by [`ScalarType`] index), resolved once by the element
+/// types' names: the key paths ask it per value.
+fn scalar_range_elems() -> &'static [Option<RangeElem>; ScalarType::COUNT] {
+    static TABLE: std::sync::OnceLock<[Option<RangeElem>; ScalarType::COUNT]> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut out = [None; ScalarType::COUNT];
+        for (i, info) in range_elem_table().iter().enumerate() {
+            if let crate::types::Type::Scalar(s) = info.ty {
+                out[s as usize] = Some(RangeElem(i as u8));
+            }
+        }
+        out
+    })
 }
 
-/// The element scalar type of a range descriptor (`i32range` → `i32`). The descriptor's `element`
-/// is always one of the six scalar ids, so `from_name` never fails here.
-pub fn element_scalar(desc: &RangeDesc) -> ScalarType {
-    ScalarType::from_name(desc.element).expect("ranges.toml element is a valid scalar id")
+/// A range element's type in each of its forms.
+struct RangeElemInfo {
+    ty: crate::types::Type,
+    col: crate::catalog::ColType,
+    rt: crate::executor::ResolvedType,
 }
 
-/// The range descriptor whose element is `elem` (`i32` → the `i32range` descriptor), or `None` if
-/// the scalar has no built-in range type. Used by the storage/codec paths that hold a resolved
-/// element `ScalarType` (a range column's `ColType::Range(Scalar(elem))`) and need the descriptor's
-/// discreteness / canonicalization rule.
-pub fn range_for_element(elem: ScalarType) -> Option<&'static RangeDesc> {
-    let ename = elem.canonical_name();
-    RANGES.iter().find(|r| r.element == ename)
+/// Each range's element type, resolved once by its descriptor's name.
+fn range_elem_table() -> &'static [RangeElemInfo] {
+    static TABLE: std::sync::OnceLock<Vec<RangeElemInfo>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        use crate::catalog::ColType;
+        use crate::executor::ResolvedType;
+        use crate::types::Type;
+        RANGES
+            .iter()
+            .map(|r| {
+                let ty = Type::builtin_named(r.element).unwrap_or_else(|| {
+                    panic!("BUG: a range element that names no built-in: {}", r.element)
+                });
+                let (col, rt) = match &ty {
+                    Type::Scalar(s) => (ColType::Scalar(*s), crate::executor::resolved_type_of(*s)),
+                    Type::Host(h) => {
+                        let e = h.entry.clone().expect("a built-in's entry is bound");
+                        (
+                            ColType::Host(crate::host_type::HostUse::of(e.clone())),
+                            ResolvedType::Host(e),
+                        )
+                    }
+                    _ => unreachable!("a range element is a built-in scalar or entry"),
+                };
+                RangeElemInfo { ty, col, rt }
+            })
+            .collect()
+    })
+}
+
+impl RangeElem {
+    /// The element of the range `desc` describes.
+    pub fn of(desc: &RangeDesc) -> RangeElem {
+        // Every descriptor a caller holds is an entry of `RANGES`: its index is its offset in the
+        // table (a keyed lookup, asked per constructed range), else a search by id.
+        let offset = (desc as *const RangeDesc as usize).wrapping_sub(RANGES.as_ptr() as usize)
+            / std::mem::size_of::<RangeDesc>();
+        if RANGES.get(offset).is_some_and(|r| std::ptr::eq(r, desc)) {
+            return RangeElem(offset as u8);
+        }
+        let i = RANGES
+            .iter()
+            .position(|r| r.id == desc.id)
+            .unwrap_or_else(|| panic!("BUG: a range descriptor not in RANGES: {}", desc.id));
+        RangeElem(i as u8)
+    }
+
+    /// The range element of scalar member `s`, `None` when `s` has no range.
+    fn of_scalar(s: ScalarType) -> Option<RangeElem> {
+        scalar_range_elems()[s as usize]
+    }
+
+    /// The range element whose type's canonical name is `name` (`i32` → `i32range`'s), `None` when
+    /// no range has that element.
+    pub fn named(name: &str) -> Option<RangeElem> {
+        RANGES
+            .iter()
+            .position(|r| r.element == name)
+            .map(|i| RangeElem(i as u8))
+    }
+
+    /// The range element of type `t`, `None` when `t` has no range.
+    pub(crate) fn of_type(t: &crate::types::Type) -> Option<RangeElem> {
+        use crate::types::Type;
+        match t {
+            Type::Scalar(s) => RangeElem::of_scalar(*s),
+            Type::Host(h) => RangeElem::named(&h.entry.as_ref()?.name),
+            _ => None,
+        }
+    }
+
+    /// The range element of column type `ct`, `None` when `ct` has no range.
+    pub(crate) fn of_col(ct: &crate::catalog::ColType) -> Option<RangeElem> {
+        use crate::catalog::ColType;
+        match ct {
+            ColType::Scalar(s) => RangeElem::of_scalar(*s),
+            ColType::Host(u) => RangeElem::named(&u.entry.name),
+            _ => None,
+        }
+    }
+
+    /// The range element of resolved type `t`, `None` when `t` has no range.
+    pub(crate) fn of_resolved(t: &crate::executor::ResolvedType) -> Option<RangeElem> {
+        use crate::executor::ResolvedType;
+        match t {
+            ResolvedType::Host(h) => RangeElem::named(&h.name),
+            ResolvedType::Int(s) => RangeElem::of_scalar(*s),
+            ResolvedType::Decimal => RangeElem::of_scalar(ScalarType::Decimal),
+            ResolvedType::Timestamp => RangeElem::of_scalar(ScalarType::Timestamp),
+            ResolvedType::Timestamptz => RangeElem::of_scalar(ScalarType::Timestamptz),
+            ResolvedType::Date => RangeElem::of_scalar(ScalarType::Date),
+            _ => None,
+        }
+    }
+
+    /// The element's range descriptor.
+    pub fn desc(self) -> &'static RangeDesc {
+        &RANGES[self.0 as usize]
+    }
+
+    /// The element type's canonical name (`i32range` → `i32`).
+    pub fn name(self) -> &'static str {
+        self.desc().element
+    }
+
+    /// The range type's canonical name (`i32` → `i32range`).
+    pub fn range_name(self) -> &'static str {
+        self.desc().id
+    }
+
+    /// The element's type (`i32range` → `i32`).
+    pub(crate) fn ty(self) -> &'static crate::types::Type {
+        &range_elem_table()[self.0 as usize].ty
+    }
+
+    /// The element's column type: the type each bound is coerced to, stored and decoded as.
+    pub(crate) fn col(self) -> &'static crate::catalog::ColType {
+        &range_elem_table()[self.0 as usize].col
+    }
+
+    /// The element's resolved type.
+    pub(crate) fn resolved(self) -> &'static crate::executor::ResolvedType {
+        &range_elem_table()[self.0 as usize].rt
+    }
+
+    /// The scalar context the element offers a bound or element operand (a literal or `$N` adapts
+    /// to it); `None` for an element with no scalar member.
+    pub(crate) fn hint(self) -> Option<ScalarType> {
+        match self.col() {
+            crate::catalog::ColType::Scalar(s) => Some(*s),
+            _ => None,
+        }
+    }
+
+    /// The scalar the element's class computes and keys at: its scalar member, or its class's
+    /// carrier.
+    fn carrier(self) -> ScalarType {
+        match self.col() {
+            crate::catalog::ColType::Scalar(s) => *s,
+            crate::catalog::ColType::Host(u) => u.layout.carrier(),
+            _ => unreachable!("a range element is a built-in scalar or entry"),
+        }
+    }
+
+    /// Coerce `v` to the element assignment-style (the store's coercions: an integer range-checks,
+    /// an int→decimal widens, a text→temporal parses; `label` names the value in an error).
+    pub(crate) fn coerce(
+        self,
+        v: Value,
+        label: &str,
+        iz: &crate::timestamp::InputZone,
+    ) -> Result<Value> {
+        match self.col() {
+            crate::catalog::ColType::Scalar(s) => {
+                crate::executor::store_value(v, *s, crate::executor::Typmod::NONE, false, label, iz)
+            }
+            c => crate::executor::coerce_for_store(
+                v,
+                c,
+                crate::executor::Typmod::NONE,
+                false,
+                label,
+                iz,
+            ),
+        }
+    }
+
+    /// Read a range literal's bound text as an element value.
+    pub(crate) fn read_text(self, text: &str, iz: &crate::timestamp::InputZone) -> Result<Value> {
+        match self.col() {
+            crate::catalog::ColType::Scalar(s) => {
+                let (node, _) = crate::executor::coerce_string_literal(
+                    text,
+                    *s,
+                    crate::executor::Typmod::NONE,
+                    iz,
+                )?;
+                crate::executor::rexpr_const_to_value(&node)
+            }
+            crate::catalog::ColType::Host(u) => crate::executor::store_host(
+                Value::Text(text.to_string()),
+                &u.entry,
+                false,
+                "range bound",
+                iz.casing(),
+            ),
+            _ => unreachable!("a range element is a built-in scalar or entry"),
+        }
+    }
 }
 
 // --- text input ------------------------------------------------------------
@@ -209,25 +407,26 @@ pub fn elem_cmp(a: &Value, b: &Value) -> Ordering {
 }
 
 /// Step a discrete bound value up by one unit (the canonicalization `+1`): an integer +1 (bounded
-/// by the element type's max), or a date +1 day (bounded by the finite date max). A step past the
-/// element domain traps `22003` (PG "integer out of range" → jed "value out of range"). Only called
-/// for the discrete element types (`Int16`/`Int32`/`Int64`/`Date`).
-fn increment(v: &Value, elem: ScalarType) -> Result<Value> {
+/// by its element class's integer maximum, read from the element carrier's width), or a date +1 day
+/// (bounded by the finite date max), by the bound's value kind. A step past the element domain
+/// traps `22003` (PG "integer out of range" → jed "value out of range"). Only called for the
+/// discrete elements (the integers and `date`).
+fn increment(v: &Value, elem: RangeElem) -> Result<Value> {
     let oor = || {
         EngineError::new(
             SqlState::NumericValueOutOfRange,
-            format!("value out of range for type {}", elem.canonical_name()),
+            format!("value out of range for type {}", elem.name()),
         )
-        .with_data_type(elem.canonical_name())
+        .with_data_type(elem.name())
     };
-    match (v, elem) {
-        (Value::Int(n), ScalarType::Int16 | ScalarType::Int32 | ScalarType::Int64) => n
+    match v {
+        Value::Int(n) => n
             .checked_add(1)
-            .filter(|m| *m <= elem.max())
+            .filter(|m| *m <= elem.carrier().max())
             .map(Value::Int)
             .ok_or_else(oor),
         // A date is i32 days; the finite max is `i32::MAX - 1` (`i32::MAX` is the +infinity sentinel).
-        (Value::Date(d), ScalarType::Date) => d
+        Value::Date(d) => d
             .checked_add(1)
             .filter(|m| *m < i32::MAX)
             .map(Value::Date)
@@ -236,13 +435,13 @@ fn increment(v: &Value, elem: ScalarType) -> Result<Value> {
     }
 }
 
-/// Whether a discrete bound value is the date ±infinity sentinel. PG's `daterange_canonical` skips
-/// such a bound: it keeps the inclusivity it was given rather than stepping the sentinel
-/// (ranges.md §4).
-fn is_infinite_date_bound(v: &Value, elem: ScalarType) -> bool {
+/// Whether a discrete bound value is the date ±infinity sentinel, by its value kind. PG's
+/// `daterange_canonical` skips such a bound: it keeps the inclusivity it was given rather than
+/// stepping the sentinel (ranges.md §4).
+fn is_infinite_date_bound(v: &Value) -> bool {
     matches!(
-        (v, elem),
-        (Value::Date(d), ScalarType::Date) if *d == crate::date::NEG_INFINITY || *d == crate::date::POS_INFINITY
+        v,
+        Value::Date(d) if *d == crate::date::NEG_INFINITY || *d == crate::date::POS_INFINITY
     )
 }
 
@@ -257,7 +456,7 @@ pub fn finalize(
     mut lower_inc: bool,
     mut upper_inc: bool,
 ) -> Result<RangeVal> {
-    let elem = element_scalar(desc);
+    let elem = RangeElem::of(desc);
     // Order check: two finite bounds must be lower ≤ upper.
     if let (Some(lo), Some(hi)) = (&lower, &upper)
         && elem_cmp(lo, hi) == Ordering::Greater
@@ -273,7 +472,7 @@ pub fn finalize(
         // Canonical `[)`: an exclusive finite lower steps up to inclusive; an inclusive finite upper
         // steps up to exclusive. Infinite bounds stay exclusive (their inclusivity is meaningless).
         match &lower {
-            Some(lo) if !lower_inc && !is_infinite_date_bound(lo, elem) => {
+            Some(lo) if !lower_inc && !is_infinite_date_bound(lo) => {
                 lower = Some(increment(lo, elem)?);
                 lower_inc = true;
             }
@@ -281,7 +480,7 @@ pub fn finalize(
             _ => {}
         }
         match &upper {
-            Some(hi) if upper_inc && !is_infinite_date_bound(hi, elem) => {
+            Some(hi) if upper_inc && !is_infinite_date_bound(hi) => {
                 upper = Some(increment(hi, elem)?);
                 upper_inc = false;
             }
@@ -475,12 +674,12 @@ fn cmp_bounds(
 /// empty/non-empty discriminator (`0x00` empty sorts first, `0x01` non-empty), then the lower
 /// bound, then the upper bound. Each bound is either a single infinity marker (`0x00` = −∞ on the
 /// lower side, `0x02` = +∞ on the upper side — ordered −∞ < finite < +∞) or `0x01` ‖ the element's
-/// own order-preserving key ‖ an inclusivity byte. `elem` names the element scalar (the integer
-/// codec needs the width). Keys never round-trip — the row body holds the full range value — so this
+/// own order-preserving key ‖ an inclusivity byte. `elem` names the element (the integer codec
+/// needs its carrier's width). Keys never round-trip — the row body holds the full range value — so this
 /// need only *sort*.
 /// A bound value of another kind than `elem` came from a page that disagrees with its column type
 /// (`XX001`).
-pub fn encode_range_key(elem: ScalarType, rv: &RangeVal) -> Result<Vec<u8>> {
+pub fn encode_range_key(elem: RangeElem, rv: &RangeVal) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     if rv.empty {
         out.push(0x00); // the empty range sorts below every non-empty one; this is its whole key
@@ -500,7 +699,7 @@ pub fn encode_range_key(elem: ScalarType, rv: &RangeVal) -> Result<Vec<u8>> {
 /// `inclusive == is_lower`, else `0x01`.
 fn push_bound(
     out: &mut Vec<u8>,
-    elem: ScalarType,
+    elem: RangeElem,
     v: Option<&Value>,
     inc: bool,
     is_lower: bool,
@@ -516,20 +715,15 @@ fn push_bound(
     Ok(())
 }
 
-/// One range bound value's element key bytes. A range element is one of the six scalar subtypes
-/// (i32/i64/decimal/date/timestamp/timestamptz), each using the same order-preserving scalar key as
-/// a column of that type: `int-be-signflip` for the integers (encoding.md §2.1), the i32 day codec
-/// for `date`, the i64 instant codec for the timestamps, and `decimal-order-preserving` for
-/// `decimal` (§2.5). No text/bytea/bool/uuid/interval element exists for a range.
-fn encode_range_elem(elem: ScalarType, v: &Value) -> Result<Vec<u8>> {
-    let int_coded = matches!(
-        elem,
-        ScalarType::Int32
-            | ScalarType::Int64
-            | ScalarType::Date
-            | ScalarType::Timestamp
-            | ScalarType::Timestamptz
-    );
+/// One range bound value's element key bytes. A range element is one of the six subtypes
+/// (i32/i64/decimal/date/timestamp/timestamptz), each using the same order-preserving key as a
+/// column of that type: `int-be-signflip` for the integers (encoding.md §2.1), the i32 day codec
+/// for `date`, the i64 instant codec for the timestamps — each at the element carrier's width —
+/// and `decimal-order-preserving` for `decimal` (§2.5). No text/bytea/bool/uuid/interval element
+/// exists for a range.
+fn encode_range_elem(elem: RangeElem, v: &Value) -> Result<Vec<u8>> {
+    let elem = elem.carrier();
+    let int_coded = elem.class_integer();
     Ok(match v {
         Value::Int(n) if int_coded => encode_int(elem, *n),
         Value::Decimal(d) => d.encode_key(),

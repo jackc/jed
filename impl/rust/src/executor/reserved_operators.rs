@@ -203,7 +203,7 @@ impl ReservedOperators {
         let info = &self.info[ch.id];
         let range = ch.at.iter().find(|a| matches!(a, ResolvedType::Range(_)));
         let elem = range.and_then(|r| match r {
-            ResolvedType::Range(e) => resolved_range_element_scalar(e),
+            ResolvedType::Range(e) => crate::range::RangeElem::of_resolved(e),
             _ => None,
         });
         let ty = match (&info.result, range) {

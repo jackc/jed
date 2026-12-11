@@ -29,8 +29,6 @@ pub(crate) enum ResolvedType {
     Timestamp,
     /// The `timestamptz` family (UTC instant). Does not compare/cast to `Timestamp`.
     Timestamptz,
-    /// The `interval` family (a span). Compares only with itself (by the canonical span).
-    Interval,
     /// The `date` family (calendar date). A strict island — compares only with itself (by the
     /// i32 day count); no implicit cast to `timestamp` this slice (spec/design/date.md §4).
     Date,
@@ -86,7 +84,8 @@ impl DateTarget {
             ScalarType::Date => DateTarget::Date,
             ScalarType::Timestamp => DateTarget::Timestamp,
             ScalarType::Timestamptz => DateTarget::Timestamptz,
-            ScalarType::Interval => DateTarget::Interval,
+            // The interval class's carrier (builtin-registration.md §3.6 item 5).
+            ScalarType::CarrierInterval => DateTarget::Interval,
             _ => unreachable!("a date conversion to a non-datetime type"),
         }
     }
@@ -97,7 +96,7 @@ impl DateTarget {
             DateTarget::Date => "date",
             DateTarget::Timestamp => "timestamp",
             DateTarget::Timestamptz => "timestamptz",
-            DateTarget::Interval => "interval",
+            DateTarget::Interval => crate::host_type::interval_entry().name.as_str(),
             DateTarget::Time => crate::host_type::time_entry().name.as_str(),
         }
     }
@@ -185,6 +184,17 @@ impl ResolvedType {
         matches!(self, ResolvedType::Host(h) if h.is_time())
     }
 
+    /// The `interval` type, its preloaded entry (builtin-registration.md §3.6 item 5): a span
+    /// (interval.md) that compares only with itself, by the canonical span.
+    pub(crate) fn interval() -> ResolvedType {
+        ResolvedType::Host(crate::host_type::interval_entry().clone())
+    }
+
+    /// Whether this is the `interval` type ([`ResolvedType::interval`]).
+    pub(crate) fn is_interval(&self) -> bool {
+        matches!(self, ResolvedType::Host(h) if h.is_interval())
+    }
+
     /// Whether this is a type on the host path whose entry's layout class is `c` (a property no type
     /// name states: no host type may claim the `jsonb` class, layout-classes.md §13.7 7j item 5).
     pub(crate) fn in_class(&self, c: crate::layout_gen::LayoutClass) -> bool {
@@ -234,7 +244,6 @@ impl ResolvedType {
             ResolvedType::Decimal => "decimal".to_string(),
             ResolvedType::Timestamp => "timestamp".to_string(),
             ResolvedType::Timestamptz => "timestamptz".to_string(),
-            ResolvedType::Interval => "interval".to_string(),
             ResolvedType::Date => "date".to_string(),
             ResolvedType::Float(st) => st.canonical_name().to_string(),
             ResolvedType::Null => "unknown".to_string(),
@@ -243,9 +252,8 @@ impl ResolvedType {
             ResolvedType::Enum(e) => e.name.clone(),
             ResolvedType::Host(h) => h.name.clone(),
             // A range names itself by its element subtype (i32 → i32range — spec/design/ranges.md).
-            ResolvedType::Range(elem) => resolved_range_element_scalar(elem)
-                .and_then(crate::range::range_name_for_element)
-                .map(|n| n.to_string())
+            ResolvedType::Range(elem) => crate::range::RangeElem::of_resolved(elem)
+                .map(|e| e.range_name().to_string())
                 .unwrap_or_else(|| format!("range<{}>", elem.type_name())),
         }
     }
@@ -288,7 +296,6 @@ impl ResolvedType {
             ResolvedType::Text | ResolvedType::Bpchar => col_ty.is_text_like(),
             ResolvedType::Timestamp => col_ty.is_timestamp(),
             ResolvedType::Timestamptz => col_ty.is_timestamptz(),
-            ResolvedType::Interval => col_ty.is_interval(),
             ResolvedType::Date => col_ty.is_date(),
             // A float assigns to either float column: f32 → f64 is the implicit widening cast and
             // f64 → f32 PostgreSQL's assignment cast (nearest binary32, 22003 out of range —
@@ -1663,24 +1670,24 @@ pub(crate) enum RExpr {
         compile_charged: std::cell::Cell<bool>,
     },
     /// A range CONSTRUCTOR call (spec/design/range-functions.md §2 — `i32range(lo, hi[, bounds])` and
-    /// the five siblings). `elem` is the range's element scalar (the result range type is recovered
-    /// from it, a bijection); `args` are the 2 bounds plus an optional bounds-flags TEXT. Non-strict
+    /// the five siblings). `elem` is the range's element, named by its range (the result range type
+    /// is recovered from it, a bijection); `args` are the 2 bounds plus an optional bounds-flags TEXT. Non-strict
     /// (`null = "none"`): a NULL bound is an infinite bound, handled in the kernel. The kernel coerces
     /// each bound to `elem` (assignment-style), reads the bounds flags, and finalizes (canonicalize /
     /// order-check / empty-normalize).
     RangeCtor {
-        elem: ScalarType,
+        elem: crate::range::RangeElem,
         args: Vec<RExpr>,
     },
     /// A range BOOLEAN operator (spec/design/range-functions.md §3 — `@> <@ && << >> &< &> -|-`).
     /// `args` are the two operands. STRICT: a NULL operand → NULL (handled in the eval arm). `elem`
-    /// is the range's element scalar — used only by the `ContainsElem`/`ElemContainedBy` element
+    /// is the range's element — used only by the `ContainsElem`/`ElemContainedBy` element
     /// overloads to coerce the bare-element operand to the range's element type at eval; unused (but
     /// carried) for the range-against-range operators.
     RangeOp {
         op: RangeOp,
         args: Vec<RExpr>,
-        elem: ScalarType,
+        elem: crate::range::RangeElem,
     },
     /// A range SET operator (spec/design/range-functions.md §4 — `+` union, `-` difference, `*`
     /// intersection, and `range_merge`). `args` are the two range operands. STRICT: a NULL operand →
