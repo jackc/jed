@@ -397,8 +397,12 @@ fn clean_goldens_check_clean() {
             continue;
         }
         // host_inet_table needs the inet extension; fileformat_golden's host_inet_golden_read
-        // checks it clean under that environment.
-        if name == "host_inet_table.jed" {
+        // checks it clean under that environment, host_exclude_golden_read host_exclude_table
+        // likewise, and host_gin_golden_read host_gin_table (under the layouts extension).
+        if matches!(
+            name.as_str(),
+            "host_inet_table.jed" | "host_exclude_table.jed" | "host_gin_table.jed"
+        ) {
             continue;
         }
         let image = std::fs::read(dir.join(name)).unwrap();

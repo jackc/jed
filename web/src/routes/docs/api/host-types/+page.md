@@ -69,11 +69,16 @@ On the same environment builder, a host also registers:
   flipped; one byte `0`/`1`). The opclass carries a component identity and version (by default the
   type's), recorded with each GiST index that uses it: reopen with another one and the index is
   skipped by reads and refuses writes (`XX002`) until `REINDEX` rebuilds it. The opclass may also
-  list the type's own `=` (`{Symbol: "=", Right: <the type>}`; Go so far), which then serves
+  list the type's own `=` (Go `{Symbol: "=", Right: <the type>}`, Rust `HostGistOperator { symbol:
+  "=", right: <the type> }`, TypeScript `{ symbol: "=", right: <the type> }`), which then serves
   `col = q` and `EXCLUDE (col WITH =)`.
-- **A GIN operator class** (Go so far: `RegisterGinOpclass`) that lets `CREATE INDEX … USING gin`
-  index a type that is not an array: `ExtractValue` returns a value's terms and `ExtractQuery` the
-  terms a row must hold for `col SYMBOL query`, with a search mode — any of them, all of them, or
+- **A GIN operator class** (Go `RegisterGinOpclass`, Rust `register_gin_opclass`, TypeScript
+  `registerGinOpclass`) that lets `CREATE INDEX … USING gin` index a type that is not an array:
+  `ExtractValue` (Rust `extract_value`, TypeScript `extractValue`) returns a value's terms and
+  `ExtractQuery` (Rust `extract_query`, returning `(terms, GinSearchMode)`; TypeScript
+  `extractQuery`, returning `{ terms, mode }`) the terms a row must hold for `col SYMBOL query`,
+  with a search mode (Rust `GinSearchMode::Any` / `All` / `Everything`; `"any"`, `"all"` or
+  `"everything"` in TypeScript) — any of them, all of them, or
   everything (the index cannot narrow the query). jed sorts and deduplicates the terms and rechecks
   every candidate with the operator. The opclass is recorded with the index like a GiST one.
 
@@ -215,7 +220,7 @@ The operator class name after the key is optional: a host type's registered GiST
 default. jed accepts the name so PostgreSQL's spelling works; any other name is `42704`.
 
 An `EXCLUDE` constraint may name any operator of the type's GiST opclass that is its own
-commutator (Go so far):
+commutator:
 
 ```sql
 CREATE TABLE lease (id i32 PRIMARY KEY, net inet, EXCLUDE USING gist (net inet_ops WITH &&));

@@ -1476,7 +1476,93 @@ fn register_all(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         b = b.register_kernel(k)?;
     }
     b = register_ordered_set(b)?;
-    register_band(b)
+    b = register_band(b)?;
+    register_wordset(b)
+}
+
+/// A `wordset` body's words: its comma-separated parts, empty parts dropped.
+fn words_of(body: &[u8]) -> Vec<Vec<u8>> {
+    body.split(|&c| c == b',')
+        .filter(|w| !w.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// `wordset` is a varbytes type whose value is a set of words, written comma-separated
+/// (`'red,blue'`), with a GIN operator class of its own (builtin-registration.md §7 step 7e):
+/// `a @> b` holds when every word of b is in a, `a && b` when they share a word, and `wordset_ops`
+/// indexes each word as a term. The body is the text as written (no canonical order), so two
+/// spellings of one set are distinct values.
+fn register_wordset(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
+    b = b.register_type(HostType::new(
+        "wordset",
+        COMPONENT_ID,
+        text_input,
+        text_output,
+    ))?;
+    let words = |v: &Value| words_of(v.host_body().unwrap_or_default());
+    b = b.register_function(
+        HostFunction::new(
+            "wordset_contains",
+            vec!["wordset", "wordset"],
+            "boolean",
+            Box::new(move |_ctx, args| {
+                let a = words(&args[0]);
+                Ok(Value::Bool(words(&args[1]).iter().all(|w| a.contains(w))))
+            }),
+        )
+        .volatility(Volatility::Immutable)
+        .component_id(component_of("wordset_contains", &["wordset", "wordset"])),
+    )?;
+    b = b.register_function(
+        HostFunction::new(
+            "wordset_overlaps",
+            vec!["wordset", "wordset"],
+            "boolean",
+            Box::new(move |_ctx, args| {
+                let a = words(&args[0]);
+                Ok(Value::Bool(words(&args[1]).iter().any(|w| a.contains(w))))
+            }),
+        )
+        .volatility(Volatility::Immutable)
+        .component_id(component_of("wordset_overlaps", &["wordset", "wordset"])),
+    )?;
+    b = b.register_operator(HostOperator::new(
+        "@>",
+        "wordset_contains",
+        "wordset",
+        "wordset",
+    ))?;
+    b = b.register_operator(
+        HostOperator::new("&&", "wordset_overlaps", "wordset", "wordset").commutator("&&"),
+    )?;
+    b.register_gin_opclass(
+        "wordset",
+        crate::HostGinOpclass {
+            name: "wordset_ops".to_string(),
+            operators: vec![
+                crate::HostGistOperator {
+                    symbol: "@>".to_string(),
+                    right: "wordset".to_string(),
+                },
+                crate::HostGistOperator {
+                    symbol: "&&".to_string(),
+                    right: "wordset".to_string(),
+                },
+            ],
+            extract_value: Some(std::sync::Arc::new(words_of)),
+            extract_query: Some(std::sync::Arc::new(|symbol: &str, q: &Value| {
+                let terms = words_of(q.host_body().unwrap_or_default());
+                if symbol == "@>" {
+                    (terms, crate::GinSearchMode::All)
+                } else {
+                    (terms, crate::GinSearchMode::Any)
+                }
+            })),
+            component_id: String::new(),
+            version: 0,
+        },
+    )
 }
 
 /// `floor(v / 10)`: monotonic, so a `[min, max]` bound holds every band between its ends'.
@@ -1494,7 +1580,8 @@ fn band_key(k: &[u8]) -> i64 {
 /// Register `band64`, an int64-class type (`#n`, as ord64) with a GiST operator class of its own
 /// (builtin-registration.md §7 step 7c), last: `v ~= q` holds when v lies in band q,
 /// `floor(v / 10) = q`, and `band_ops` bounds a subtree by the `[min, max]` of its values, whose
-/// routines read the class's key bytes (big-endian, sign bit flipped). Then `band_has(band64, i64)`,
+/// routines read the class's key bytes (big-endian, sign bit flipped); it also lists the type's `=`
+/// (§7 step 7d). Then `band_has(band64, i64)`,
 /// `band64(i64)`, the assignment cast `i64 → band64`, the operator `band64 ~= i64` and the opclass.
 fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let band64 = HostType::new_int(
@@ -1540,10 +1627,18 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         "band64",
         crate::HostGistOpclass {
             name: "band_ops".to_string(),
-            operators: vec![crate::HostGistOperator {
-                symbol: "~=".to_string(),
-                right: "i64".to_string(),
-            }],
+            // `=` is the type's own equality (builtin-registration.md §7 step 7d), so `b = q` and
+            // EXCLUDE … (b WITH =) take the opclass.
+            operators: vec![
+                crate::HostGistOperator {
+                    symbol: "~=".to_string(),
+                    right: "i64".to_string(),
+                },
+                crate::HostGistOperator {
+                    symbol: "=".to_string(),
+                    right: "band64".to_string(),
+                },
+            ],
             // A leaf's bound is [v, v]: its key twice.
             leaf_key: Some(std::sync::Arc::new(|key: &[u8]| [key, key].concat())),
             union: Some(std::sync::Arc::new(|a: &[u8], c: &[u8]| {
@@ -1551,10 +1646,16 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
                 let hi = (&a[8..]).max(&c[8..]);
                 [lo, hi].concat()
             })),
-            consistent: Some(std::sync::Arc::new(|bound: &[u8], _: &str, q: &Value| {
-                let band = int_arg(q);
-                band_of(band_key(&bound[..8])) <= band && band <= band_of(band_key(&bound[8..]))
-            })),
+            consistent: Some(std::sync::Arc::new(
+                |bound: &[u8], symbol: &str, q: &Value| {
+                    if symbol == "=" {
+                        let v = q.as_host_int().unwrap_or_default();
+                        return band_key(&bound[..8]) <= v && v <= band_key(&bound[8..]);
+                    }
+                    let band = int_arg(q);
+                    band_of(band_key(&bound[..8])) <= band && band <= band_of(band_key(&bound[8..]))
+                },
+            )),
             component_id: String::new(),
             version: 0,
         },

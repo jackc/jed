@@ -153,10 +153,14 @@ mod host_context;
 mod host_engine_aggregates;
 #[path = "../tests/host_engine_kernels.rs"]
 mod host_engine_kernels;
+#[path = "../tests/host_exclude.rs"]
+mod host_exclude;
 #[path = "../tests/host_functions.rs"]
 pub(crate) mod host_functions;
 #[path = "../tests/host_generic_deps.rs"]
 pub(crate) mod host_generic_deps;
+#[path = "../tests/host_gin.rs"]
+mod host_gin;
 #[path = "../tests/host_input_forms.rs"]
 mod host_input_forms;
 #[path = "../tests/host_json_input.rs"]

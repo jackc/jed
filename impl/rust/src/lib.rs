@@ -172,13 +172,13 @@ pub use interval::Interval;
 pub use json::JsonNode;
 // Host types, casts, operators and GiST opclasses (spec/design/host-types.md).
 pub use host_type::{
-    CastContext, DEFAULT_COERCION_COST, DeclaredType, HostBoolInput, HostBoolOutput, HostCast,
-    HostClass, HostClassRule, HostGistConsistent, HostGistLeafKey, HostGistOpclass,
-    HostGistOperator, HostGistUnion, HostIntClass, HostIntInput, HostIntOutput,
-    HostIntSessionInput, HostIntSessionTypmodInput, HostIntTypmodApply, HostIntTypmodInput,
-    HostOperator, HostSessionInput, HostSessionTypmodInput, HostType, HostTypeHandle,
-    HostTypeInput, HostTypeKey, HostTypeOutput, HostTypmodApply, HostTypmodIn, HostTypmodInput,
-    HostTypmodOut, HostValue, Selectivity,
+    CastContext, DEFAULT_COERCION_COST, DeclaredType, GinSearchMode, HostBoolInput, HostBoolOutput,
+    HostCast, HostClass, HostClassRule, HostGinExtractQuery, HostGinExtractValue, HostGinOpclass,
+    HostGistConsistent, HostGistLeafKey, HostGistOpclass, HostGistOperator, HostGistUnion,
+    HostIntClass, HostIntInput, HostIntOutput, HostIntSessionInput, HostIntSessionTypmodInput,
+    HostIntTypmodApply, HostIntTypmodInput, HostOperator, HostSessionInput, HostSessionTypmodInput,
+    HostType, HostTypeHandle, HostTypeInput, HostTypeKey, HostTypeOutput, HostTypmodApply,
+    HostTypmodIn, HostTypmodInput, HostTypmodOut, HostValue, Selectivity,
 };
 // The integrity check (spec/design/integrity-check.md): `Database::integrity_check`'s options and report.
 pub use integrity::{
@@ -1124,6 +1124,10 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // Integer- and bool-class host GiST opclasses, recorded with the index (builtin-registration.md
     // §7 step 7c).
     "host.int_gist_opclass",
+    // EXCLUDE with a host operator; `=` in a host GiST opclass (builtin-registration.md §7 step 7d).
+    "host.gist_exclude",
+    // A host type's own GIN opclass (builtin-registration.md §7 step 7e).
+    "host.gin_opclass",
     // Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
     "host.lane_kernels",
     // Host aggregates (extensibility.md §4.2.3).

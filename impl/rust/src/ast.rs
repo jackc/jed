@@ -359,11 +359,23 @@ pub struct UniqueDef {
 pub struct ExcludeDef {
     pub name: Option<String>,
     pub using: Option<String>,
-    /// `(column name, operator source text)` per element, in declaration order.
-    pub elements: Vec<(String, String)>,
+    /// The elements, in declaration order.
+    pub elements: Vec<ExcludeElementDef>,
     /// The partial form's `WHERE (predicate)` (gist.md §7.1): the inner expression and its
     /// canonical text, stored like a partial index's predicate (indexes.md §9).
     pub predicate: Option<IndexPredicate>,
+}
+
+/// One parsed `(column [opclass] WITH operator)` element of an `EXCLUDE` constraint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExcludeElementDef {
+    pub column: String,
+    /// The element's written operator-class name, PostgreSQL's exclude_element index_elem
+    /// opt_qualified_name — accepted only when it names the default opclass the column already
+    /// gets, as in CREATE INDEX (host-types.md §7.3).
+    pub opclass: Option<String>,
+    /// The operator's source text.
+    pub op: String,
 }
 
 /// One parsed `CHECK` constraint (spec/design/grammar.md §29): the optional explicit

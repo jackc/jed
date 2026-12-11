@@ -547,21 +547,45 @@ pub struct ForeignKeyConstraint {
 /// of a `(column WITH op)` pair. `Overlaps` is `&&` (a range column, `range_ops`); `Equal` is `=` (a
 /// fixed-width keyable scalar, the in-core `btree_gist`). Both are **symmetric**, the property an
 /// exclusion operator must have. Persisted as the v21 per-element strategy byte (format.md).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ExclusionOp {
     /// `&&` — range overlap.
     Overlaps,
     /// `=` — scalar equality.
     Equal,
+    /// An operator of a host type's own GiST opclass (builtin-registration.md §7 step 7d): a
+    /// registered host operator that is its own commutator, or the type's `=` when the opclass lists
+    /// it; on-disk code 2, then the symbol and the right operand's type (the column's own, as
+    /// PostgreSQL resolves an exclusion operator over (type, type)).
+    Host {
+        symbol: String,
+        right: crate::host_type::SigType,
+    },
 }
 
 /// One `(column, operator)` element of an `EXCLUDE` constraint — a member column ordinal into the
 /// owning table and its `WITH` operator. The element order matches the backing GiST index's column
 /// order (spec/design/gist.md §7/§8).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ExclusionElement {
     pub column: usize,
     pub op: ExclusionOp,
+}
+
+impl ExclusionElement {
+    /// The element's `WITH` operator as written.
+    pub fn symbol(&self) -> &str {
+        match &self.op {
+            ExclusionOp::Overlaps => "&&",
+            ExclusionOp::Equal => "=",
+            ExclusionOp::Host { symbol, .. } => symbol,
+        }
+    }
+
+    /// Whether the element's operator is a host opclass's (§7 step 7d).
+    pub fn is_host(&self) -> bool {
+        matches!(self.op, ExclusionOp::Host { .. })
+    }
 }
 
 /// One `EXCLUDE` constraint (spec/design/gist.md §7): its (relation-namespace) name, the backing

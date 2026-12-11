@@ -158,32 +158,61 @@ fn collect_host_deps(
             // expression records no dependency on it.
             return Ok(());
         }
-        let Some(component_id) = hf.component_id.clone() else {
-            return Err(EngineError::new(
-                SqlState::InvalidObjectDefinition,
-                format!("host function {name} used in {site} must declare a component identity"),
-            ));
+        push_host_dep(reg, hf, name, site, out)
+    })
+}
+
+/// Append `hf`'s dependency to `out` unless one of its signature is there already: a function
+/// without a component identity cannot be recorded (`42P17`, naming it `name` in `site`).
+fn push_host_dep(
+    reg: &crate::extension::ExtensionRegistry,
+    hf: &crate::extension::HostFunction,
+    name: &str,
+    site: &str,
+    out: &mut Vec<HostFuncDep>,
+) -> Result<()> {
+    let Some(component_id) = hf.component_id.clone() else {
+        return Err(EngineError::new(
+            SqlState::InvalidObjectDefinition,
+            format!("host function {name} used in {site} must declare a component identity"),
+        ));
+    };
+    if !out.iter().any(|d| dep_sig_matches(d, hf)) {
+        // A generic function's family, polymorphic and container slots are recorded by their
+        // spellings (format v85, builtin-registration.md §7 step 7b); the call's bound types are
+        // re-resolved from the stored text, so nothing else is recorded.
+        let (arg_spellings, result_spelling) = match &hf.generic {
+            Some(g) => g.dep_spellings(),
+            None => (Vec::new(), String::new()),
         };
-        if !out.iter().any(|d| dep_sig_matches(d, hf)) {
-            // A generic function's family, polymorphic and container slots are recorded by their
-            // spellings (format v85, builtin-registration.md §7 step 7b); the call's bound types are
-            // re-resolved from the stored text, so nothing else is recorded.
-            let (arg_spellings, result_spelling) = match &hf.generic {
-                Some(g) => g.dep_spellings(),
-                None => (Vec::new(), String::new()),
-            };
-            out.push(HostFuncDep {
-                name: hf.name.clone(),
-                arg_types: hf.arg_types.iter().map(|t| reg.persisted_sig(t)).collect(),
-                arg_spellings,
-                result: reg.persisted_sig(&hf.result),
-                result_spelling,
-                component_id,
-                semantic_version: hf.semantic_version,
-            });
+        out.push(HostFuncDep {
+            name: hf.name.clone(),
+            arg_types: hf.arg_types.iter().map(|t| reg.persisted_sig(t)).collect(),
+            arg_spellings,
+            result: reg.persisted_sig(&hf.result),
+            result_spelling,
+            component_id,
+            semantic_version: hf.semantic_version,
+        });
+    }
+    Ok(())
+}
+
+/// The text of the first host call in `node` whose current registration matches none of `deps`.
+pub(crate) fn first_stale_host_call(
+    node: &RExpr,
+    reg: &crate::extension::ExtensionRegistry,
+    deps: &[HostFuncDep],
+) -> Option<String> {
+    let mut stale = None;
+    let _ = walk_host_calls(node, &mut |n, id| {
+        let hf = reg.function(id);
+        if stale.is_none() && !host_dep_matches(hf, deps) {
+            stale = Some(host_call_text(n, hf).to_string());
         }
         Ok(())
-    })
+    });
+    stale
 }
 
 /// Verify a resolved index key / predicate expression's host-function references still match the
@@ -318,6 +347,9 @@ pub(crate) fn gist_opclass_deps(
     columns: &[Column],
     def: &IndexDef,
 ) -> Vec<crate::catalog::HostOpclassDep> {
+    if def.kind == IndexKind::Gin {
+        return gin_opclass_deps(columns, def);
+    }
     if def.kind != IndexKind::Gist {
         return Vec::new();
     }
@@ -348,32 +380,80 @@ pub(crate) fn gist_opclass_deps(
     deps
 }
 
+/// A GIN index's host opclass dependencies (builtin-registration.md §7 step 7e): one per key column
+/// of a host type that is not an array and registers a GIN opclass, in key order.
+fn gin_opclass_deps(columns: &[Column], def: &IndexDef) -> Vec<crate::catalog::HostOpclassDep> {
+    let mut deps = Vec::new();
+    for k in &def.keys {
+        let Some(ci) = k.as_column() else {
+            continue;
+        };
+        let Type::Host(h) = &columns[ci].ty else {
+            continue;
+        };
+        let Some(e) = h.entry.as_ref().filter(|e| e.unavailable.is_none()) else {
+            continue;
+        };
+        let Some(g) = e.gin.as_ref() else {
+            continue;
+        };
+        deps.push(crate::catalog::HostOpclassDep {
+            ty: SigType::of_entry(e),
+            opclass: g.name.clone(),
+            component_id: g.component_id.clone(),
+            version: g.version,
+        });
+    }
+    deps
+}
+
+/// The first of an index's recorded host opclasses that is no longer the one its key column's
+/// type registers, if any.
+fn stale_opclass_dep<'a>(
+    columns: &[Column],
+    def: &'a IndexDef,
+) -> Option<&'a crate::catalog::HostOpclassDep> {
+    if def.opclass_deps.is_empty() {
+        return None;
+    }
+    let cur = gist_opclass_deps(columns, def);
+    def.opclass_deps
+        .iter()
+        .enumerate()
+        .find(|(i, dep)| cur.get(*i) != Some(dep))
+        .map(|(_, dep)| dep)
+}
+
+/// Whether an index's recorded host opclasses are still the ones its key columns' types register
+/// ([`verify_opclass_deps`] without the error).
+pub(crate) fn opclass_deps_current(columns: &[Column], def: &IndexDef) -> bool {
+    stale_opclass_dep(columns, def).is_none()
+}
+
 /// Check a GiST index's recorded host opclasses against the ones its key columns' types now register
 /// (builtin-registration.md §7 step 7c): another name, component identity or version, or none, is
 /// `XX002` — the read path skips the index, a write that maintains it is refused, and REINDEX
 /// re-records them. A no-op for an index that records none.
 pub(crate) fn verify_opclass_deps(table: &Table, def: &IndexDef) -> Result<()> {
-    if def.opclass_deps.is_empty() {
+    let Some(dep) = stale_opclass_dep(&table.columns, def) else {
         return Ok(());
-    }
-    let cur = gist_opclass_deps(&table.columns, def);
-    for (i, dep) in def.opclass_deps.iter().enumerate() {
-        if cur.get(i).is_some_and(|c| c == dep) {
-            continue;
-        }
-        return Err(EngineError::new(
-            SqlState::CollationVersionMismatch,
-            format!(
-                "index {} depends on GiST operator class {} of type {} whose registered \
-                 component/version no longer matches the file; the index is unusable until it is \
-                 rebuilt",
-                def.name,
-                dep.opclass,
-                dep.ty.canonical_name()
-            ),
-        ));
-    }
-    Ok(())
+    };
+    Err(EngineError::new(
+        SqlState::CollationVersionMismatch,
+        format!(
+            "index {} depends on {} operator class {} of type {} whose registered \
+             component/version no longer matches the file; the index is unusable until it is \
+             rebuilt",
+            def.name,
+            if def.kind == IndexKind::Gin {
+                "GIN"
+            } else {
+                "GiST"
+            },
+            dep.opclass,
+            dep.ty.canonical_name()
+        ),
+    ))
 }
 
 /// Whether a resolved host function's current registration matches one of `deps` by signature,
@@ -541,12 +621,13 @@ impl Engine {
         &self,
         table: &Table,
         using: Option<&str>,
-        elements: &[(String, String)],
+        elements: &[crate::ast::ExcludeElementDef],
     ) -> Result<(IndexKind, Vec<usize>, Vec<ExclusionElement>)> {
         let method = exclusion_method(using)?;
         let mut columns = Vec::with_capacity(elements.len());
         let mut resolved = Vec::with_capacity(elements.len());
-        for (column_name, operator) in elements {
+        for el in elements {
+            let (column_name, operator) = (&el.column, &el.op);
             let column = table
                 .columns
                 .iter()
@@ -567,6 +648,23 @@ impl Engine {
                 ));
             }
             let ty = &table.columns[column].ty;
+            // A written operator-class name must be the one the column already gets, as in CREATE
+            // INDEX (host-types.md §7.3); PostgreSQL resolves the opclass before the operator.
+            if let Some(opclass) = &el.opclass
+                && !crate::host_type::opclass_is_default(method, Some(ty), opclass)
+            {
+                return Err(EngineError::new(
+                    SqlState::UndefinedObject,
+                    format!(
+                        "operator class \"{opclass}\" does not exist for access method \"{}\"",
+                        if method == IndexKind::Gist {
+                            "gist"
+                        } else {
+                            "btree"
+                        }
+                    ),
+                ));
+            }
             let op = if method == IndexKind::Btree {
                 // The opclass first (PostgreSQL's ComputeIndexAttrs order), then the operator.
                 self.check_index_column_type(IndexKind::Btree, ty)?;
@@ -580,6 +678,12 @@ impl Engine {
                     ));
                 }
                 ExclusionOp::Equal
+            } else if let Type::Host(h) = ty
+                && h.layout.gist
+            {
+                // A type with a GiST opclass of its own: any operator the opclass lists that is
+                // its own commutator (builtin-registration.md §7 step 7d).
+                self.host_exclusion_op(ty, operator)?
             } else {
                 gist_exclusion_op(ty, operator)?
             };
@@ -587,6 +691,182 @@ impl Engine {
             resolved.push(ExclusionElement { column, op });
         }
         Ok((method, columns, resolved))
+    }
+
+    /// The WITH operator of an EXCLUDE element over a column whose host type has a GiST opclass of
+    /// its own (builtin-registration.md §7 step 7d), in PostgreSQL's ComputeIndexAttrs order: the
+    /// operator over (type, type) — a registered host operator, or the type's own `=` (D8) — else
+    /// `42883`; it must be its own commutator, else `42809`; and the opclass must list it, else
+    /// `42809`.
+    pub(crate) fn host_exclusion_op(&self, ty: &Type, operator: &str) -> Result<ExclusionOp> {
+        let Type::Host(h) = ty else {
+            unreachable!("a host exclusion element is over a host type")
+        };
+        let Some(e) = h.entry.as_ref() else {
+            return Err(EngineError::new(
+                SqlState::UndefinedObject,
+                format!("type {} does not exist", ty.canonical_name()),
+            ));
+        };
+        if e.unavailable.is_some() {
+            return Err(e.unavailable_err());
+        }
+        let sig = SigType::of_entry(e);
+        let name = ty.canonical_name();
+        let not_found = || {
+            EngineError::new(
+                SqlState::UndefinedFunction,
+                format!("operator does not exist: {name} {operator} {name}"),
+            )
+        };
+        if operator == "=" {
+            if !e.comparable() {
+                return Err(not_found());
+            }
+        } else {
+            let Some(o) = self.host_exclusion_operator(&sig, operator) else {
+                return Err(not_found());
+            };
+            if o.commutator.as_deref() != Some(operator) {
+                return Err(EngineError::new(
+                    SqlState::WrongObjectType,
+                    format!("operator {operator}({name},{name}) is not commutative"),
+                )
+                .with_detail(Some(
+                    "Only commutative operators can be used in exclusion constraints.".to_string(),
+                )));
+            }
+        }
+        let g = e.gist.as_ref();
+        if !g.is_some_and(|g| g.accelerates(operator, &sig)) {
+            let family = g.map(|g| g.name.as_str()).unwrap_or("");
+            return Err(EngineError::new(
+                SqlState::WrongObjectType,
+                format!(
+                    "operator {operator}({name},{name}) is not a member of operator family \"{family}\""
+                ),
+            )
+            .with_detail(Some(
+                "The exclusion operator must be related to the index operator class for the constraint."
+                    .to_string(),
+            )));
+        }
+        Ok(ExclusionOp::Host {
+            symbol: operator.to_string(),
+            right: sig,
+        })
+    }
+
+    /// Re-resolve, after `ALTER COLUMN … TYPE`, each GiST exclusion element over a retyped column
+    /// (its operator under the new type: a host opclass's own, or a built-in strategy) and the
+    /// host-operator dependencies its backing index records, and re-record the host opclasses of
+    /// every GiST index keying a retyped column.
+    fn retype_gist_definitions(&self, table: &mut Table, retyped: &[bool]) -> Result<()> {
+        let is_retyped = |ci: usize| retyped.get(ci).copied().unwrap_or(false);
+        for xi in 0..table.exclusions.len() {
+            let Some(pos) = table
+                .indexes
+                .iter()
+                .position(|ix| ix.name == table.exclusions[xi].index)
+            else {
+                continue;
+            };
+            if table.indexes[pos].kind != IndexKind::Gist {
+                continue;
+            }
+            let mut changed = false;
+            for j in 0..table.exclusions[xi].elements.len() {
+                let el = &table.exclusions[xi].elements[j];
+                if !is_retyped(el.column) {
+                    continue;
+                }
+                let column = el.column;
+                let ty = &table.columns[column].ty;
+                let op = match ty {
+                    Type::Host(h) if h.layout.gist => self.host_exclusion_op(ty, el.symbol())?,
+                    _ => gist_exclusion_op(ty, el.symbol())?,
+                };
+                table.exclusions[xi].elements[j] = ExclusionElement { column, op };
+                changed = true;
+            }
+            if !changed {
+                continue;
+            }
+            // An exclusion's keys are plain columns, so its predicate's functions and its
+            // operators' are the whole list.
+            let mut host_deps = Vec::new();
+            let mut timezone_deps = TimeZoneDeps::default();
+            if let Some(p) = &table.indexes[pos].predicate {
+                if p.unparsed {
+                    return Err(crate::catalog::unparsable_index_error(
+                        &table.name,
+                        &table.indexes[pos].name,
+                    ));
+                }
+                let expr = p.expr.clone();
+                self.admit_index_expr(table, &expr, true, &mut host_deps, &mut timezone_deps)?;
+            }
+            self.exclusion_host_deps(table, &table.exclusions[xi].elements, &mut host_deps)?;
+            sort_host_deps(&mut host_deps);
+            table.indexes[pos].host_deps = host_deps;
+        }
+        for i in 0..table.indexes.len() {
+            let def = &table.indexes[i];
+            if !matches!(def.kind, IndexKind::Gist | IndexKind::Gin)
+                || !def
+                    .keys
+                    .iter()
+                    .any(|k| k.as_column().is_some_and(is_retyped))
+            {
+                continue;
+            }
+            let deps = gist_opclass_deps(&table.columns, def);
+            table.indexes[i].opclass_deps = deps;
+        }
+        Ok(())
+    }
+
+    /// The registered binary host operator `symbol` over (`sig`, `sig`), if any.
+    fn host_exclusion_operator<'a>(
+        &'a self,
+        sig: &SigType,
+        symbol: &'a str,
+    ) -> Option<&'a crate::host_type::HostOperatorEntry> {
+        self.host_registry()
+            .hosts
+            .operators_for(symbol)
+            .find(|o| o.left == *sig && o.right == *sig)
+    }
+
+    /// Collect the host-function dependencies of an exclusion's host operators
+    /// (builtin-registration.md §7 step 7d), which its backing index records beside its
+    /// predicate's (the v31 list): one per distinct function, under the CHECK rule — a component
+    /// identity (`42P17`), no volatility gate. The type's own `=` records nothing.
+    pub(crate) fn exclusion_host_deps(
+        &self,
+        table: &Table,
+        elements: &[ExclusionElement],
+        out: &mut Vec<HostFuncDep>,
+    ) -> Result<()> {
+        let reg = self.host_registry();
+        for el in elements {
+            let ExclusionOp::Host { symbol, right } = &el.op else {
+                continue;
+            };
+            if symbol == "=" {
+                continue;
+            }
+            let Some(o) = self.host_exclusion_operator(right, symbol) else {
+                let name = table.columns[el.column].ty.canonical_name();
+                return Err(EngineError::new(
+                    SqlState::UndefinedFunction,
+                    format!("operator does not exist: {name} {symbol} {name}"),
+                ));
+            };
+            let hf = reg.function(o.func);
+            push_host_dep(reg, hf, &hf.name, "an exclusion constraint", out)?;
+        }
+        Ok(())
     }
 }
 
@@ -602,12 +882,13 @@ fn user_type_typmod_err(name: &str) -> EngineError {
 /// The GiST `WITH` operator of one EXCLUDE element over a column of type `ty` (gist.md §7): `&&`
 /// needs a range column (`range_ops`), `=` a fixed-width keyable scalar (the in-core `btree_gist`).
 fn gist_exclusion_op(ty: &Type, operator: &str) -> Result<ExclusionOp> {
-    if let Type::Host(h) = ty
-        && (h.layout.gist || (operator != "&&" && operator != "="))
+    if let Type::Host(_) = ty
+        && operator != "&&"
+        && operator != "="
     {
-        // EXCLUDE with a host operator (a type with its own GiST opclass) is a follow-on
-        // (host-types.md §4). Without one, = takes the scalar = opclass of the class and && is a
-        // non-range's 42704, as over the built-in type of the class (layout-classes.md §13.1).
+        // A type with its own GiST opclass takes `host_exclusion_op`. Without one, = takes the
+        // scalar = opclass of the class and && is a non-range's 42704, as over the built-in type of
+        // the class (layout-classes.md §13.1); another operator is not supported.
         return Err(EngineError::new(
             SqlState::FeatureNotSupported,
             format!(
@@ -866,6 +1147,17 @@ impl Engine {
                 }
                 match ty.array_element() {
                     None => {
+                        // A host type's own GIN opclass (builtin-registration.md §7 step 7e).
+                        if let Type::Host(h) = ty
+                            && let Some(e) = h.entry.as_ref()
+                        {
+                            if e.unavailable.is_some() {
+                                return Err(e.unavailable_err());
+                            }
+                            if e.gin.is_some() {
+                                return Ok(());
+                            }
+                        }
                         return Err(EngineError::new(
                             SqlState::UndefinedObject,
                             format!(
@@ -2284,6 +2576,8 @@ impl Engine {
                 )?),
                 None => None,
             };
+            // The functions of its host operators (builtin-registration.md §7 step 7d).
+            self.exclusion_host_deps(&table, &elements, &mut host_deps)?;
             sort_host_deps(&mut host_deps);
             timezone_deps.validate()?;
             // Name the constraint (= its backing index name). An explicit name checks the relation
@@ -2345,7 +2639,8 @@ impl Engine {
                 constraint: false,
                 kind: method,
                 predicate,
-                // Plain-column keys; only a partial predicate can carry a dependency.
+                // Plain-column keys: a partial predicate and the host operators carry the
+                // dependencies.
                 host_deps,
                 timezone_deps,
                 opclass_deps: Vec::new(),
@@ -3761,6 +4056,8 @@ impl Engine {
                                     )?),
                                     None => None,
                                 };
+                                // The functions of its host operators (§7 step 7d).
+                                self.exclusion_host_deps(&table, &els, &mut host_deps)?;
                                 sort_host_deps(&mut host_deps);
                                 timezone_deps.validate()?;
                                 let name = if let Some(name) = d.name {
@@ -4681,6 +4978,10 @@ impl Engine {
                 }
             }
         }
+        // A GiST exclusion over a retyped column re-resolves its operators under the new type, as
+        // PostgreSQL re-creates the constraint, and a GiST index re-records its host opclasses
+        // (builtin-registration.md §7 steps 7c–7d).
+        self.retype_gist_definitions(&mut table, &type_changed_columns)?;
         let page_size = at
             .db
             .as_deref()
@@ -5178,10 +5479,8 @@ impl Engine {
                     .iter()
                     .find(|i| i.name == ex.index)
                     .expect("an exclusion constraint has its backing index");
-                let chk = ExclusionCheck {
-                    exc: ex.clone(),
-                    rindex: self.resolve_index(&table, def)?,
-                };
+                let chk =
+                    self.new_exclusion_check(&table, ex, def, self.resolve_index(&table, def)?)?;
                 let mut members: Vec<(Row, Option<ExclusionKey>)> = Vec::new();
                 for (_, r) in &rows {
                     let mut a = r.clone();
@@ -5199,7 +5498,7 @@ impl Engine {
                         let ((a, ka), (b, kb)) = (&members[i], &members[j]);
                         let conflict = match (ka, kb) {
                             (Some(ka), Some(kb)) => {
-                                exclusion_keys_conflict(&table.columns, ex, ka, a, kb, b)?
+                                exclusion_keys_conflict(self, &table.columns, &chk, ka, a, kb, b)?
                             }
                             _ => false,
                         };
@@ -6112,6 +6411,11 @@ impl Engine {
                 host = true;
             }
         }
+        // Every recorded function — an exclusion's host operators' too (builtin-registration.md §7
+        // step 7d) — must still be registered at its component and version.
+        if stale_host_dep(reg, &def.host_deps).is_some() {
+            host = true;
+        }
         if verify_index_timezone_deps(&def.timezone_deps, &self.session.env).is_err() {
             loaded = true;
         }
@@ -6778,7 +7082,7 @@ impl Engine {
                 };
                 let is_expr = matches!(elem, IndexKeyElem::Expr { .. });
                 let default = crate::host_type::opclass_is_default(
-                    kind == IndexKind::Gist,
+                    kind,
                     ci_col.map(|i| &columns[i].ty),
                     opclass,
                 );
@@ -7136,6 +7440,13 @@ impl Engine {
         }
         if let Some(pred) = &old.predicate {
             self.admit_index_expr(table, &pred.expr, true, &mut host_deps, &mut timezone_deps)?;
+        }
+        // The backing index of an exclusion also records its host operators' functions (§7 step
+        // 7d).
+        for ex in &table.exclusions {
+            if ex.index == old.name {
+                self.exclusion_host_deps(table, &ex.elements, &mut host_deps)?;
+            }
         }
         sort_host_deps(&mut host_deps);
         timezone_deps.validate()?;

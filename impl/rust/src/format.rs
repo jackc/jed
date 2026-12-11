@@ -293,7 +293,15 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // in the index entry, u16 count, then per host-opclass key column a type reference (typmod −1), the
 // opclass name, the component and a u32 version; the type directory's own-GiST flag is valid on the
 // integer and bool classes too (spec/fileformat/format.md v86; builtin-registration.md §7 step 7c).
-pub(crate) const FORMAT_VERSION: u16 = 86;
+// v87: EXCLUDE with a host operator — an exclusion element's excl_op takes 2, an operator of the
+// column's host GiST opclass, followed by u16 symbol ‖ the right operand's type reference; the
+// backing GiST index records the operator's function in its v31 host-function list
+// (spec/fileformat/format.md v87; builtin-registration.md §7 step 7d).
+// v88: host GIN opclasses — a GIN index may key a column of a host type that is not an array
+// through the type's own GIN opclass, recorded as a v86 opclass dependency (index_flags bit6 now
+// legal on GIN); its posting prefix is [column tag] ‖ the terminated escape of a term's first 128
+// bytes, with no category byte (spec/fileformat/format.md v88; builtin-registration.md §7 step 7e).
+pub(crate) const FORMAT_VERSION: u16 = 88;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -6168,26 +6176,44 @@ fn table_entry_bytes(table: &Table, w: DirWriter<'_>) -> Vec<u8> {
         out.extend_from_slice(&(exc.elements.len() as u16).to_be_bytes());
         for el in &exc.elements {
             out.extend_from_slice(&(el.column as u16).to_be_bytes());
-            out.push(exclusion_op_code(el.op));
+            out.push(exclusion_op_code(&el.op));
+            if let ExclusionOp::Host { symbol, right } = &el.op {
+                // v87: a host operator's symbol and right operand type (builtin-registration.md §7
+                // step 7d).
+                push_string(&mut out, symbol);
+                w.sig_ref(&mut out, right);
+            }
         }
     }
     out
 }
 
-/// The 1-byte on-disk code for an `EXCLUDE` element operator (format.md): `&&` = 0, `=` = 1.
-fn exclusion_op_code(op: ExclusionOp) -> u8 {
+/// The 1-byte on-disk code for an `EXCLUDE` element operator (format.md): `&&` = 0, `=` = 1, a host
+/// opclass's operator = 2 (v87).
+fn exclusion_op_code(op: &ExclusionOp) -> u8 {
     match op {
         ExclusionOp::Overlaps => 0,
         ExclusionOp::Equal => 1,
+        ExclusionOp::Host { .. } => 2,
     }
 }
 
-/// Decode an `EXCLUDE` element operator code; an unsupported code in an otherwise-valid file is
-/// `XX001` (reserved for future GiST exclusion operators).
-fn exclusion_op_from_code(c: u8) -> Result<ExclusionOp> {
-    match c {
+/// Decode an `EXCLUDE` element operator (its code, and for code 2 (v87) u16 symbol ‖ the right
+/// operand's type reference); an unsupported code in an otherwise-valid file is `XX001`.
+fn read_exclusion_op(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Result<ExclusionOp> {
+    match read_u8(buf, pos)? {
         0 => Ok(ExclusionOp::Overlaps),
         1 => Ok(ExclusionOp::Equal),
+        2 => {
+            let symbol = read_string(buf, pos)?;
+            if symbol.is_empty() {
+                return Err(corrupt(
+                    "an exclusion-constraint host operator with no symbol",
+                ));
+            }
+            let right = ld.read_sig(buf, pos)?;
+            Ok(ExclusionOp::Host { symbol, right })
+        }
         _ => Err(corrupt("unsupported exclusion-constraint operator code")),
     }
 }
@@ -8816,16 +8842,48 @@ fn validate_loaded_references(snap: &Snapshot) -> Result<()> {
                             idx.keys.len()
                         )));
                     }
+                    let mut host_cols = 0;
                     for key in &idx.keys {
                         let IndexKey::Column(c) = *key else {
                             return Err(corrupt("a non-btree index cannot have an expression key"));
                         };
+                        if let Type::Host(h) = &t.columns[c].ty
+                            && !t.columns[c].ty.is_jsonb()
+                        {
+                            // A host type's own GIN opclass (v88): recorded as an opclass
+                            // dependency, which names the column's type; the class must be one an
+                            // opclass may key.
+                            if !crate::host_type::host_gist_class(h.layout.class()) {
+                                return Err(corrupt(&format!(
+                                    "GIN index {} column has no operator class",
+                                    idx.name
+                                )));
+                            }
+                            if idx
+                                .opclass_deps
+                                .get(host_cols)
+                                .is_none_or(|d| d.ty.host_name() != Some(h.name.as_str()))
+                            {
+                                return Err(corrupt(&format!(
+                                    "GIN index {} host column has no opclass dependency",
+                                    idx.name
+                                )));
+                            }
+                            host_cols += 1;
+                            continue;
+                        }
                         if !crate::executor::term_eligible(&col_types[c]) {
                             return Err(corrupt(&format!(
                                 "GIN index {} column has no operator class",
                                 idx.name
                             )));
                         }
+                    }
+                    if host_cols != idx.opclass_deps.len() {
+                        return Err(corrupt(&format!(
+                            "GIN index {} has an opclass dependency for no column",
+                            idx.name
+                        )));
                     }
                 }
                 IndexKind::Gist => {
@@ -8882,6 +8940,22 @@ fn validate_loaded_references(snap: &Snapshot) -> Result<()> {
                 )));
             }
         }
+        // v87: a whole GiST index records host functions only for the host operators of the
+        // exclusion it backs.
+        for idx in &t.indexes {
+            if idx.kind != IndexKind::Gist || idx.predicate.is_some() || idx.host_deps.is_empty() {
+                continue;
+            }
+            if !t
+                .exclusions
+                .iter()
+                .any(|ex| ex.index == idx.name && ex.elements.iter().any(|el| el.is_host()))
+            {
+                return Err(corrupt(
+                    "a non-btree index cannot have host-function dependencies",
+                ));
+            }
+        }
         for ex in &t.exclusions {
             // The backing index is a GiST index (gist.md §7) or, for `EXCLUDE USING btree`
             // (v45, §7.2), a NON-unique ordered index whose every operator is `=`.
@@ -8898,11 +8972,19 @@ fn validate_loaded_references(snap: &Snapshot) -> Result<()> {
             // operator, so the two lists must agree and each operator must fit its column.
             let element_columns: Vec<usize> = ex.elements.iter().map(|e| e.column).collect();
             let btree = index.kind == IndexKind::Btree;
-            let fits = |e: &ExclusionElement| match e.op {
+            let fits = |e: &ExclusionElement| match &e.op {
                 ExclusionOp::Overlaps => !btree && t.columns[e.column].ty.is_range(),
                 ExclusionOp::Equal => {
                     btree || crate::executor::is_gist_scalar_type(&t.columns[e.column].ty)
                 }
+                // v87: a host operator needs a column whose type keys its own GiST opclass, over
+                // (type, type).
+                ExclusionOp::Host { right, .. } => match &t.columns[e.column].ty {
+                    Type::Host(h) => {
+                        !btree && h.layout.gist && right.host_name() == Some(h.name.as_str())
+                    }
+                    _ => false,
+                },
             };
             if index.column_ordinals() != Some(element_columns) || !ex.elements.iter().all(fits) {
                 return Err(corrupt(&format!(
@@ -9810,8 +9892,8 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
             2 => IndexKind::Gist,
             _ => return Err(corrupt("unsupported index kind")),
         };
-        // bit6 has_opclass_deps (v86): only a GiST index keys a host opclass.
-        if iflags & 0b100_0000 != 0 && kind != IndexKind::Gist {
+        // bit6 has_opclass_deps (v86): only a GiST index (v88: or a GIN index) keys a host opclass.
+        if iflags & 0b100_0000 != 0 && !matches!(kind, IndexKind::Gist | IndexKind::Gin) {
             return Err(corrupt("a non-GiST index with host opclass dependencies"));
         }
         // A GIN/GiST index is single-column plain (this slice): an expression key on either is
@@ -9839,10 +9921,10 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
             None
         };
         // v31: the host-function dependency list follows the predicate (bit2 set) —
-        // extensibility.md §8.1. Only a btree index or a partial GiST index carries one.
+        // extensibility.md §8.1. Only a btree index or a GiST index carries one: a partial one's
+        // predicate, or (v87) the host operators of the exclusion it backs, checked with the table.
         let has_host_deps = iflags & 0b100 != 0;
-        if has_host_deps && kind != IndexKind::Btree && !(kind == IndexKind::Gist && has_predicate)
-        {
+        if has_host_deps && kind == IndexKind::Gin {
             return Err(corrupt(
                 "a non-btree index cannot have host-function dependencies",
             ));
@@ -10006,7 +10088,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
             if ord >= columns.len() {
                 return Err(corrupt("invalid exclusion-constraint column ordinal"));
             }
-            let op = exclusion_op_from_code(read_u8(buf, pos)?)?;
+            let op = read_exclusion_op(buf, pos, ld)?;
             elements.push(ExclusionElement { column: ord, op });
         }
         exclusions.push(ExclusionConstraint {

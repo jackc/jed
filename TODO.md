@@ -577,13 +577,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     and domain checks/defaults (v84; **built in every core 2026-12-11**; the sim's `host_persisted` knob on in `ddl-churn`); **7b** generic host functions in persisted expressions
     (v85; **built in every core 2026-12-11**; the sim's `host_persisted_generic` knob on in
     `ddl-churn`); **7c** host opclass dependencies on an index, integer/`bool`-class GiST opclasses
-    (v86; **built in every core 2026-12-11**; the sim's `host_int_gist` knob on in `ddl-churn`); **7d** `EXCLUDE` with a host operator, `=` in a host GiST opclass (v87; **built in Go 2026-12-11**,
-    Rust and TS to port: verify.rb's v87, the golden `host_exclude_table.jed`, the
-    `host.gist_exclude` capability, layouts' `band_ops` listing `=`, the sim's `host_gist_exclude`
-    knob on in `ddl-churn`); **7e** host GIN
-    opclasses (v88; **built in Go 2026-12-11**, Rust and TS to port: verify.rb's v88, the golden
-    `host_gin_table.jed`, the `host.gin_opclass` capability, layouts' `wordset`/`wordset_ops`, the
-    sim's `host_gin` knob on in `ddl-churn`); **7f** a fixed-width slot for a `decimal`-class host column (v89, the 6d
+    (v86; **built in every core 2026-12-11**; the sim's `host_int_gist` knob on in `ddl-churn`); **7d** `EXCLUDE` with a host operator, `=` in a host GiST opclass (v87; **built in every core 2026-12-11**; the sim's `host_gist_exclude` knob on in
+    `ddl-churn`); **7e** host GIN
+    opclasses (v88; **built in every core 2026-12-11**; the sim's `host_gin` knob on in `ddl-churn`); **7f** a fixed-width slot for a `decimal`-class host column (v89, the 6d
     follow-on); **7g** collatable host types — deferred (decided 2026-12-11, §8 item 21) until nondeterministic collations and collation-aware `LIKE` land. _(size: L)_
   - [ ] _follow-on:_ GIN over a `jsonb`-class host type (`jsonb_ops` for a host type; `0A000`
     today, builtin-registration.md §7 step 6c item 6d; not in step 7e, whose `jsonb`-class

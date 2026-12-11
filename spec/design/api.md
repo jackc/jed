@@ -1810,7 +1810,7 @@ its coercion cost with `WithCost` (default `DefaultCoercionCost`, 10); Rust `Hos
 function | engineKernel, context, cost }`, `DEFAULT_COERCION_COST`), operators over existing binary symbols
 (`RegisterOperator`; in Go it takes a `*HostOperator` built by `NewHostOperator`, or by
 `NewHostPrefixOperator` for a prefix operator — Rust `HostOperator::prefix`, TypeScript `prefix: true` — and declaring its
-commutator, negator and `Selectivity` class) and a GiST operator class per type (`RegisterGistOpclass`) — and, Go so far, a GIN one (`RegisterGinOpclass` with `HostGinOpclass` and `GinSearchMode`; builtin-registration.md §7 step 7e) — and the value API
+commutator, negator and `Selectivity` class) and a GiST operator class per type (`RegisterGistOpclass`) — and a GIN one (`RegisterGinOpclass` with `HostGinOpclass` and `GinSearchMode`; Rust `register_gin_opclass` with `HostGinOpclass` and `GinSearchMode`; TypeScript `registerGinOpclass` with `HostGinOpclassSpec` and `GinSearchMode`; builtin-registration.md §7 step 7e) — and the value API
 gains a host kind (`ValHost` / `Value::Host` / `{ kind: "host" }`). A cast is registered by the component
 owning its source or target type: a cast between two built-in types is `42501` in every context
 (cast ownership, [builtin-registration.md](builtin-registration.md) D1; in Go, Rust and TypeScript

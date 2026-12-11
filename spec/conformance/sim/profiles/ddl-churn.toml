@@ -19,7 +19,10 @@
 # 24:00:00 (format v83), and stored generated columns over i64_plus / shout and hpos columns, whose
 # domain check calls i64_plus, record their host-function dependency lists (format v84), those over
 # the generic fam_double / first_elem / fam_max and hgen columns naming slots by spelling (format
-# v85), and band64 columns GiST-indexed with band_ops record the opclass (format v86). Boolean and
+# v85), and band64 columns GiST-indexed with band_ops record the opclass (format v86); inet / cidr /
+# band64 columns gain EXCLUDE (id WITH =, col WITH && / =) constraints whose host operator and
+# backing index's function ride the table entry (format v87), and wordset columns GIN-indexed with
+# wordset_ops record the opclass beside their framed terms (format v88). Boolean and
 # flag columns, and
 # now and then a table of nothing else, store one bit per value (format v72, kind 7). Columns are
 # added and dropped, so types enter and leave the file's type directory (format v74) and the types
@@ -43,6 +46,8 @@ host_class_lanes = 1
 host_persisted = 1
 host_persisted_generic = 1
 host_int_gist = 1
+host_gist_exclude = 1
+host_gin = 1
 jsonpath = 1
 bool = 250
 generated = 1

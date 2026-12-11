@@ -10,13 +10,14 @@ use crate::ast::{
     AlterView, AlterViewAction, Analyze, Assignment, BinaryOp, CheckDef, ColumnDef, ConflictAction,
     ConflictColumn, ConflictTarget, CreateDomain, CreateIndex, CreateSequence, CreateTable,
     CreateTableAs, CreateType, CreateView, Cte, CteBody, DefaultDef, Delete, DropDomain, DropIndex,
-    DropSequence, DropTable, DropType, DropView, ExcludeDef, Expr, ForeignKeyDef, GroupItem,
-    IdentitySpec, IndexKeyElem, IndexKeyOrderSpec, IndexPredicate, Insert, InsertSource,
-    InsertValue, JoinClause, JoinKind, JsonBehavior, JsonOnBehavior, JsonPassing,
-    JsonPredicateKind, JsonTable, JsonWrapper, JtColumn, Literal, OnConflict, OrderKey, Overriding,
-    QueryExpr, RefAction, Reindex, ReindexKind, ReturningClause, SavepointOp, Select, SelectItem,
-    SelectItems, SeqOptions, SetOp, SetOpKind, SrcPos, StarPos, Statement, SubscriptSpec, TableRef,
-    TableRefPos, TypeFieldDef, TypeMod, UnaryOp, UniqueDef, Update, WindowDef, WithExpr, WithQuery,
+    DropSequence, DropTable, DropType, DropView, ExcludeDef, ExcludeElementDef, Expr,
+    ForeignKeyDef, GroupItem, IdentitySpec, IndexKeyElem, IndexKeyOrderSpec, IndexPredicate,
+    Insert, InsertSource, InsertValue, JoinClause, JoinKind, JsonBehavior, JsonOnBehavior,
+    JsonPassing, JsonPredicateKind, JsonTable, JsonWrapper, JtColumn, Literal, OnConflict,
+    OrderKey, Overriding, QueryExpr, RefAction, Reindex, ReindexKind, ReturningClause, SavepointOp,
+    Select, SelectItem, SelectItems, SeqOptions, SetOp, SetOpKind, SrcPos, StarPos, Statement,
+    SubscriptSpec, TableRef, TableRefPos, TypeFieldDef, TypeMod, UnaryOp, UniqueDef, Update,
+    WindowDef, WithExpr, WithQuery,
 };
 use crate::ast::{CheckOption, FrameBound, FrameExclusion, FrameMode, WindowFrame, WindowOrderKey};
 use crate::ast::{CycleClause, RefreshMatView, RowCount, SearchClause, ViewEdit, ViewOption};
@@ -1638,12 +1639,25 @@ impl Parser {
         let mut elements = Vec::new();
         loop {
             let col = self.expect_identifier()?;
+            // An optional operator-class name before WITH (PostgreSQL's index_elem
+            // opt_qualified_name, builtin-registration.md §7 step 7d): any word but WITH,
+            // positional so non-reserved.
+            let opclass = match self.peek() {
+                Token::Word(w) if w != "with" => Some(self.expect_identifier()?),
+                Token::QuotedIdent(_) => Some(self.expect_identifier()?),
+                _ => None,
+            };
             self.expect_keyword("with")?;
-            // The operator is a single token (`=` / `&&`); render it to source text for execution.
+            // The operator is a single token (`=`, `&&` or a host operator's symbol); render it to
+            // source text for execution.
             let start = self.pos;
             self.bump();
             let op = render_tokens(&self.tokens[start..self.pos]);
-            elements.push((col, op));
+            elements.push(ExcludeElementDef {
+                column: col,
+                opclass,
+                op,
+            });
             match self.advance() {
                 Token::Comma => continue,
                 Token::RParen => break,

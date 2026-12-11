@@ -1487,7 +1487,8 @@ impl Engine {
                 let ops: Vec<String> = exc
                     .elements
                     .iter()
-                    .map(|el| exclusion_op_symbol(el.op).to_string())
+                    // The `WITH` operator as written (introspection.md §5.1).
+                    .map(|el| el.symbol().to_string())
                     .collect();
                 out.push(vec![
                     Value::Text(exc.name.clone()),

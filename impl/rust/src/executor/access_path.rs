@@ -282,11 +282,11 @@ impl Engine {
         if !gb.and_cols.is_empty() {
             let mut trees: Vec<GinTree> = Vec::with_capacity(gb.and_cols.len());
             for col in &gb.and_cols {
-                let (strategy, operand) = gin_match(query, col.col_global, col.opclass)
+                let (strategy, operand) = gin_match(query, col.col_global, &col.opclass)
                     .expect("a combined GIN bound's columns each match (plan-time detection)");
                 let qv = operand.eval_unmetered(query_row, env, meter)?;
                 let ct = self.gin_key_col_type(store, table_name, &col.name_key, col.tag);
-                match gin_query_terms(col.opclass, ct, strategy, &qv)? {
+                match gin_query_terms(&col.opclass, ct, strategy, &qv)? {
                     // One provably-empty column empties the whole conjunction.
                     GinQuery::Empty => return Ok((Vec::new(), (0, 0, 0))),
                     // Rows the index cannot enumerate: this column bounds nothing (the residual
@@ -294,18 +294,18 @@ impl Engine {
                     GinQuery::FullScan => {}
                     GinQuery::Terms(terms) => trees.push(
                         GinTree::from_terms(strategy.is_any(), terms)
-                            .map_terms(&|term| gin_posting_prefix(col.tag, col.opclass, &term)),
+                            .map_terms(&|term| gin_posting_prefix(col.tag, &col.opclass, &term)),
                     ),
                     GinQuery::WithEmpty(terms) => {
                         let mut prefixes: Vec<Vec<u8>> = terms
                             .iter()
-                            .map(|term| gin_posting_prefix(col.tag, col.opclass, term))
+                            .map(|term| gin_posting_prefix(col.tag, &col.opclass, term))
                             .collect();
                         prefixes.push(gin_empty_item_prefix(col.tag));
                         trees.push(GinTree::from_terms(true, prefixes));
                     }
                     GinQuery::Tree(tree) => trees.push(
-                        tree.map_terms(&|term| gin_posting_prefix(col.tag, col.opclass, &term)),
+                        tree.map_terms(&|term| gin_posting_prefix(col.tag, &col.opclass, &term)),
                     ),
                 }
             }
@@ -325,7 +325,7 @@ impl Engine {
             single = [GinArm {
                 strategy: gb.strategy,
                 name_key: gb.name_key.clone(),
-                opclass: gb.opclass,
+                opclass: gb.opclass.clone(),
                 col_global: gb.col_global,
                 tag: gb.tag,
             }];
@@ -340,7 +340,7 @@ impl Engine {
                 .into_iter()
                 .zip(arm_defs)
                 .map(|(d, arm)| {
-                    let (_, operand) = gin_match(d, arm.col_global, arm.opclass)
+                    let (_, operand) = gin_match(d, arm.col_global, &arm.opclass)
                         .expect("a disjunctive GIN bound's arms each match (plan-time detection)");
                     (arm, operand)
                 })
@@ -351,7 +351,7 @@ impl Engine {
             let strategy = arm.strategy;
             let qv = operand.eval_unmetered(query_row, env, meter)?;
             let ct = self.gin_key_col_type(store, table_name, &arm.name_key, arm.tag);
-            match gin_query_terms(arm.opclass, ct, strategy, &qv)? {
+            match gin_query_terms(&arm.opclass, ct, strategy, &qv)? {
                 GinQuery::Empty => {}
                 // Rows the index cannot enumerate (they carry no terms) may match: scan them all and
                 // let the residual filter keep the right ones (gin.md §6 / §2.1). One such arm makes
@@ -363,21 +363,21 @@ impl Engine {
                 GinQuery::Terms(terms) => queries.push((
                     arm.name_key.as_str(),
                     GinTree::from_terms(strategy.is_any(), terms)
-                        .map_terms(&|term| gin_posting_prefix(arm.tag, arm.opclass, &term)),
+                        .map_terms(&|term| gin_posting_prefix(arm.tag, &arm.opclass, &term)),
                 )),
                 // `<@` / `= '{}'`: the element terms (if any) and then the empty item, one union
                 // (gin.md §2/§6). The empty item's prefix sorts after every element's.
                 GinQuery::WithEmpty(terms) => {
                     let mut prefixes: Vec<Vec<u8>> = terms
                         .iter()
-                        .map(|term| gin_posting_prefix(arm.tag, arm.opclass, term))
+                        .map(|term| gin_posting_prefix(arm.tag, &arm.opclass, term))
                         .collect();
                     prefixes.push(gin_empty_item_prefix(arm.tag));
                     queries.push((arm.name_key.as_str(), GinTree::from_terms(true, prefixes)));
                 }
                 GinQuery::Tree(tree) => queries.push((
                     arm.name_key.as_str(),
-                    tree.map_terms(&|term| gin_posting_prefix(arm.tag, arm.opclass, &term)),
+                    tree.map_terms(&|term| gin_posting_prefix(arm.tag, &arm.opclass, &term)),
                 )),
             }
         }
@@ -880,7 +880,7 @@ pub(crate) enum GinQuery {
 /// `col` is the indexed column's resolved type (an array's element type keys its terms). Fails only
 /// on a query value whose kind disagrees with it, which resolution rules out.
 pub(crate) fn gin_query_terms(
-    opclass: GinOpclass,
+    opclass: &GinOpclass,
     col: &ColType,
     strategy: GinStrategy,
     qv: &Value,
@@ -889,7 +889,33 @@ pub(crate) fn gin_query_terms(
         (GinOpclass::Array, ColType::Array(elem)) => array_query_terms(strategy, elem, qv)?,
         (GinOpclass::Array, _) => unreachable!("an array_ops column is an array"),
         (GinOpclass::Jsonb, _) => jsonb_query_terms(strategy, qv),
+        (GinOpclass::Host(g), _) => host_query_terms(g, strategy, qv),
     })
+}
+
+/// A host GIN opclass's query terms (builtin-registration.md §7 step 7e): `extract_query`'s terms,
+/// framed, under its mode. A NULL query is never TRUE (the operators are strict); `any` with no
+/// terms matches nothing; `all` with no terms and `everything` read every row.
+fn host_query_terms(
+    g: &crate::host_type::HostGinEntry,
+    strategy: GinStrategy,
+    qv: &Value,
+) -> GinQuery {
+    use crate::host_type::GinSearchMode;
+    let GinStrategy::Host(i) = strategy else {
+        return GinQuery::Empty;
+    };
+    if matches!(qv, Value::Null) || i >= g.ops.len() {
+        return GinQuery::Empty;
+    }
+    let (raw, mode) = (g.extract_query)(&g.ops[i].0, qv);
+    let terms = super::access_encode::gin_host_terms(raw);
+    match mode {
+        GinSearchMode::Everything => GinQuery::FullScan,
+        GinSearchMode::All if terms.is_empty() => GinQuery::FullScan,
+        _ if terms.is_empty() => GinQuery::Empty,
+        _ => GinQuery::Tree(GinTree::from_terms(mode == GinSearchMode::Any, terms)),
+    }
 }
 
 /// `array_ops` query terms (gin.md §2/§6). Each term is the element's order-preserving key encoding

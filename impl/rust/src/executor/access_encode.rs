@@ -117,6 +117,9 @@ pub(crate) enum GinStrategy {
     JsonPathExists,
     /// `jsonb_ops` `col @@ P`: the term tree of the jsonpath predicate (gin.md §2.2).
     JsonPathMatch,
+    /// A host GIN opclass's i-th operator, `col SYM q` (builtin-registration.md §7 step 7e): its
+    /// query terms and their mode are the opclass's `extract_query` for that operator's symbol.
+    Host(usize),
 }
 
 impl GinStrategy {
@@ -143,6 +146,8 @@ impl GinStrategy {
             GinStrategy::JsonHasAllKeys => ACCESS_GIN_JSONB_EXISTS_ALL,
             GinStrategy::JsonPathExists => ACCESS_GIN_JSONB_PATH_EXISTS,
             GinStrategy::JsonPathMatch => ACCESS_GIN_JSONB_PATH_MATCH,
+            // No term statistics: the access class prices a host opclass's operator (§7 step 7e).
+            GinStrategy::Host(_) => ACCESS_GIN_EQUAL,
         }
     }
 }
@@ -150,10 +155,13 @@ impl GinStrategy {
 /// A GIN index's operator class, implied by its column's type (gin.md §2): `array_ops` over an array
 /// of an admitted element (whose key encoding is each term — the term functions take the column's
 /// resolved [`ColType`] for it), or `jsonb_ops` over a `jsonb` column (§2.1).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum GinOpclass {
     Array,
     Jsonb,
+    /// A host type's own GIN opclass (builtin-registration.md §7 step 7e), whose terms are its
+    /// routines' bytes, each framed by [`gin_host_terms`].
+    Host(std::sync::Arc<crate::host_type::HostGinEntry>),
 }
 
 impl GinOpclass {
@@ -162,8 +170,51 @@ impl GinOpclass {
         if ty.is_jsonb() {
             return Some(GinOpclass::Jsonb);
         }
+        if let Type::Host(h) = ty {
+            return h
+                .entry
+                .as_ref()
+                .filter(|e| e.unavailable.is_none())
+                .and_then(|e| e.gin.clone())
+                .map(GinOpclass::Host);
+        }
         ty.array_element().map(|_| GinOpclass::Array)
     }
+}
+
+/// Frame a host GIN opclass's terms (builtin-registration.md §7 step 7e): each its first
+/// [`GIN_MAX_TERM_BYTES`](crate::encoding::GIN_MAX_TERM_BYTES) bytes under the terminated escape
+/// (encoding.md §2.6), so a term is self-delimiting before the storage key; deduplicated and in
+/// ascending byte order. A cut term may stand for several (the recheck decides).
+pub(crate) fn gin_host_terms(raw: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    const MAX: usize = crate::encoding::GIN_MAX_TERM_BYTES;
+    let mut terms: Vec<Vec<u8>> = raw
+        .iter()
+        .map(|t| crate::encoding::encode_terminated(&t[..t.len().min(MAX)]))
+        .collect();
+    terms.sort_unstable();
+    terms.dedup();
+    terms
+}
+
+/// The bytes a host opclass's routines see for a non-NULL value of host column type `ty`: a bytes
+/// class's stored body, an integer or bool class's key bytes (builtin-registration.md §7 steps
+/// 7c, 7e).
+pub(crate) fn host_opclass_body(ty: &Type, v: &Value) -> Vec<u8> {
+    let Type::Host(h) = ty else {
+        unreachable!("a host opclass column is of a host type")
+    };
+    if matches!(
+        h.layout.class(),
+        crate::layout_gen::LayoutClass::Bytes | crate::layout_gen::LayoutClass::Varbytes
+    ) {
+        return v
+            .host_body()
+            .expect("a host opclass column holds a host value or NULL")
+            .to_vec();
+    }
+    encode_key_value(ty.scalar(), v, None)
+        .expect("an integer or bool key is infallible (no collation)")
 }
 
 /// The plan-time result for one eligible GIN index (spec/design/gin.md §6): its operator class (for
@@ -2948,14 +2999,14 @@ fn gin_candidate_term_estimate(
     }
     // A single-conjunct bound is one arm on its own index and column.
     let arms: Vec<(GinArm, &RExpr)> = if bound.or_arms.is_empty() {
-        let (strategy, operand) = gin_match(residual?, bound.col_global, bound.opclass)?;
+        let (strategy, operand) = gin_match(residual?, bound.col_global, &bound.opclass)?;
         if strategy != bound.strategy {
             return None;
         }
         let arm = GinArm {
             strategy,
             name_key: bound.name_key.clone(),
-            opclass: bound.opclass,
+            opclass: bound.opclass.clone(),
             col_global: bound.col_global,
             tag: bound.tag,
         };
@@ -2969,7 +3020,7 @@ fn gin_candidate_term_estimate(
             .into_iter()
             .zip(&bound.or_arms)
             .map(|(d, arm)| {
-                let (_, operand) = gin_match(d, arm.col_global, arm.opclass)?;
+                let (_, operand) = gin_match(d, arm.col_global, &arm.opclass)?;
                 Some((arm.clone(), operand))
             })
             .collect::<Option<_>>()?
@@ -2980,7 +3031,7 @@ fn gin_candidate_term_estimate(
     let mut columns: Vec<usize> = Vec::new();
     for (arm, operand) in &arms {
         let column = arm.col_global.checked_sub(rel.offset)?;
-        let e = statistics_gin_estimate(rel, column, arm.opclass, arm.strategy, operand, catalog)?;
+        let e = statistics_gin_estimate(rel, column, &arm.opclass, arm.strategy, operand, catalog)?;
         rows = rows.saturating_add(e.rows);
         if !columns.contains(&column) {
             columns.push(column);
@@ -3058,12 +3109,12 @@ fn gin_combined_term_estimate(
     let mut folded: Option<(i64, i64)> = None;
 
     for col in &bound.and_cols {
-        let (strategy, operand) = gin_match(filter, col.col_global, col.opclass)?;
+        let (strategy, operand) = gin_match(filter, col.col_global, &col.opclass)?;
         if strategy != col.strategy {
             return None;
         }
         let column = col.col_global.checked_sub(rel.offset)?;
-        let e = statistics_gin_estimate(rel, column, col.opclass, strategy, operand, catalog)?;
+        let e = statistics_gin_estimate(rel, column, &col.opclass, strategy, operand, catalog)?;
         let n = current_column_statistics(rel, column, catalog)?.rows;
         folded = Some(match folded {
             None => (e.rows, e.entries),
@@ -4510,7 +4561,9 @@ pub(crate) fn inventory_inl_candidates<'a>(
         }
     }
     for idx in &rel.table.indexes {
-        if idx.kind != IndexKind::Gin {
+        if idx.kind != IndexKind::Gin
+            || !crate::executor::ddl::opclass_deps_current(&rel.table.columns, idx)
+        {
             continue;
         }
         let Some(cols) = idx.column_ordinals() else {
@@ -4524,7 +4577,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
             };
             for filter in &filters {
                 if let Some((strategy, _)) =
-                    gin_sibling_match(filter, col_global, opclass, sibling_columns)
+                    gin_sibling_match(filter, col_global, &opclass, sibling_columns)
                 {
                     let name_key = idx.name.to_string();
                     candidates.push(storage_order_candidate(
@@ -4532,7 +4585,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
                         name_key.clone(),
                         Some(ScanBound::Gin(GinBound {
                             name_key,
-                            opclass,
+                            opclass: opclass.clone(),
                             strategy,
                             col_global,
                             or_arms: Vec::new(),
@@ -4839,7 +4892,8 @@ pub(crate) fn build_gin_bound_for_index(
     columns: &[Column],
     offset: usize,
 ) -> Option<GinBound> {
-    if idx.kind != IndexKind::Gin {
+    if idx.kind != IndexKind::Gin || !crate::executor::ddl::opclass_deps_current(columns, idx) {
+        // A host opclass no longer the one that built the terms: never read (§7 step 7e).
         return None;
     }
     let cols = idx.column_ordinals()?;
@@ -4858,20 +4912,20 @@ pub(crate) fn build_gin_bound_for_index(
     // more one combined gather (gin.md §4.4).
     let matched: Vec<GinArm> = keyed
         .iter()
-        .filter_map(|&(tag, col_global, opclass)| {
-            gin_match(filter, col_global, opclass).map(|(strategy, _)| GinArm {
+        .filter_map(|(tag, col_global, opclass)| {
+            gin_match(filter, *col_global, opclass).map(|(strategy, _)| GinArm {
                 strategy,
                 name_key: idx.name.to_string(),
-                opclass,
-                col_global,
-                tag,
+                opclass: opclass.clone(),
+                col_global: *col_global,
+                tag: *tag,
             })
         })
         .collect();
     if let Some(first) = matched.first() {
         return Some(GinBound {
             name_key: idx.name.to_string(),
-            opclass: first.opclass,
+            opclass: first.opclass.clone(),
             strategy: first.strategy,
             col_global: first.col_global,
             or_arms: Vec::new(),
@@ -4885,17 +4939,17 @@ pub(crate) fn build_gin_bound_for_index(
     }
     // No single accelerable conjunct: an `OR` conjunct whose every arm is one (an `IN` list over the
     // column) bounds the scan by the union of the arms' gathers (gin.md §6.3).
-    for &(tag, col_global, opclass) in &keyed {
-        let Some(or) = gin_or_match(filter, col_global, opclass) else {
+    for (tag, col_global, opclass) in keyed {
+        let Some(or) = gin_or_match(filter, col_global, &opclass) else {
             continue;
         };
         let or_arms: Vec<GinArm> = gin_or_arms(or)
             .into_iter()
             .map(|arm| {
-                gin_match(arm, col_global, opclass).map(|(strategy, _)| GinArm {
+                gin_match(arm, col_global, &opclass).map(|(strategy, _)| GinArm {
                     strategy,
                     name_key: idx.name.to_string(),
-                    opclass,
+                    opclass: opclass.clone(),
                     col_global,
                     tag,
                 })
@@ -4935,7 +4989,7 @@ pub(crate) const GIN_CAT_EMPTY_ITEM: u8 = 0x02;
 /// An opclass `term`'s posting prefix in an index (gin.md §4/§4.4): a multi-column index's column
 /// `tag`, then — for `array_ops` — the element category byte, then the term. A `jsonb_ops` term is
 /// its own prefix.
-pub(crate) fn gin_posting_prefix(tag: Option<u8>, opclass: GinOpclass, term: &[u8]) -> Vec<u8> {
+pub(crate) fn gin_posting_prefix(tag: Option<u8>, opclass: &GinOpclass, term: &[u8]) -> Vec<u8> {
     let mut prefix = Vec::with_capacity(term.len() + 2);
     prefix.extend(tag);
     if let GinOpclass::Array = opclass {
@@ -4957,11 +5011,11 @@ pub(crate) fn gin_empty_item_prefix(tag: Option<u8>) -> Vec<u8> {
 /// `OR` (an `IN` list over the column desugars to one) every one of whose disjuncts — flattened left
 /// to right — holds a constant accelerable conjunct on the indexed column (`gin_match`). Returns the
 /// `OR` node; [`gin_or_arms`] lists its disjuncts.
-pub(crate) fn gin_or_match(
-    filter: &RExpr,
+pub(crate) fn gin_or_match<'a>(
+    filter: &'a RExpr,
     col_global: usize,
-    opclass: GinOpclass,
-) -> Option<&RExpr> {
+    opclass: &GinOpclass,
+) -> Option<&'a RExpr> {
     match filter {
         RExpr::And(l, r, _) => {
             gin_or_match(l, col_global, opclass).or_else(|| gin_or_match(r, col_global, opclass))
@@ -4990,11 +5044,11 @@ pub(crate) fn gin_bound_query<'a>(filter: &'a RExpr, gb: &GinBound) -> Option<&'
         return gb
             .and_cols
             .iter()
-            .all(|col| gin_match(filter, col.col_global, col.opclass).is_some())
+            .all(|col| gin_match(filter, col.col_global, &col.opclass).is_some())
             .then_some(filter);
     }
     if gb.or_arms.is_empty() {
-        gin_match(filter, gb.col_global, gb.opclass).map(|(_, q)| q)
+        gin_match(filter, gb.col_global, &gb.opclass).map(|(_, q)| q)
     } else {
         gin_or_match_arms(filter, &gb.or_arms)
     }
@@ -5011,7 +5065,7 @@ pub(crate) fn gin_or_match_arms<'a>(filter: &'a RExpr, arms: &[GinArm]) -> Optio
             let disjuncts = gin_or_arms(filter);
             (disjuncts.len() == arms.len()
                 && disjuncts.iter().zip(arms).all(|(d, arm)| {
-                    gin_match(d, arm.col_global, arm.opclass)
+                    gin_match(d, arm.col_global, &arm.opclass)
                         .is_some_and(|(strategy, _)| strategy == arm.strategy)
                 }))
             .then_some(filter)
@@ -5027,7 +5081,9 @@ pub(crate) fn gin_or_match_arms<'a>(filter: &'a RExpr, arms: &[GinArm]) -> Optio
 pub(crate) fn build_gin_multi_arm_bound(filter: &RExpr, rel: &ScopeRel) -> Option<GinBound> {
     let mut serving: Vec<(&IndexDef, Vec<(Option<u8>, usize, GinOpclass)>)> = Vec::new();
     for idx in &rel.table.indexes {
-        if idx.kind != IndexKind::Gin {
+        if idx.kind != IndexKind::Gin
+            || !crate::executor::ddl::opclass_deps_current(&rel.table.columns, idx)
+        {
             continue;
         }
         let Some(cols) = idx.column_ordinals() else {
@@ -5046,13 +5102,13 @@ pub(crate) fn build_gin_multi_arm_bound(filter: &RExpr, rel: &ScopeRel) -> Optio
     serving.sort_by(|a, b| a.0.name.as_bytes().cmp(b.0.name.as_bytes()));
     let resolve = |arm: &RExpr| -> Option<GinArm> {
         serving.iter().find_map(|(idx, keyed)| {
-            keyed.iter().find_map(|&(tag, col_global, opclass)| {
-                gin_match(arm, col_global, opclass).map(|(strategy, _)| GinArm {
+            keyed.iter().find_map(|(tag, col_global, opclass)| {
+                gin_match(arm, *col_global, opclass).map(|(strategy, _)| GinArm {
                     strategy,
                     name_key: idx.name.to_string(),
-                    opclass,
-                    col_global,
-                    tag,
+                    opclass: opclass.clone(),
+                    col_global: *col_global,
+                    tag: *tag,
                 })
             })
         })
@@ -5073,7 +5129,7 @@ pub(crate) fn build_gin_multi_arm_bound(filter: &RExpr, rel: &ScopeRel) -> Optio
         let first = &or_arms[0];
         let mut bound = GinBound {
             name_key: String::new(),
-            opclass: first.opclass,
+            opclass: first.opclass.clone(),
             strategy: first.strategy,
             col_global: first.col_global,
             or_arms: Vec::new(),
@@ -5338,16 +5394,19 @@ pub(crate) fn gist_query_operands<'a>(filter: &'a RExpr, gb: &GistBound) -> Vec<
 /// strategy and a reference to the constant query operand. Used both at plan time (for the
 /// strategy) and exec time (to recover the operand from `plan.filter`), so the two agree on the
 /// same conjunct by construction.
-pub(crate) fn gin_match(
-    filter: &RExpr,
+pub(crate) fn gin_match<'a>(
+    filter: &'a RExpr,
     col_global: usize,
-    opclass: GinOpclass,
-) -> Option<(GinStrategy, &RExpr)> {
+    opclass: &GinOpclass,
+) -> Option<(GinStrategy, &'a RExpr)> {
     match opclass {
         // A correlated subquery's outer columns are fixed for one execution (gin.md §6).
         GinOpclass::Array => gin_match_operand(filter, col_global, rexpr_is_correlated_constant),
         GinOpclass::Jsonb => {
             gin_jsonb_match_operand(filter, col_global, rexpr_is_correlated_constant)
+        }
+        GinOpclass::Host(g) => {
+            gin_host_match_operand(filter, col_global, g, rexpr_is_correlated_constant)
         }
     }
 }
@@ -5355,7 +5414,7 @@ pub(crate) fn gin_match(
 pub(crate) fn gin_sibling_match<'a>(
     filter: &'a RExpr,
     col_global: usize,
-    opclass: GinOpclass,
+    opclass: &GinOpclass,
     sibling_columns: &[(usize, usize)],
 ) -> Option<(GinStrategy, &'a RExpr)> {
     // An expression over earlier-sibling columns (and outer columns, params, literals) reading at
@@ -5369,6 +5428,46 @@ pub(crate) fn gin_sibling_match<'a>(
     match opclass {
         GinOpclass::Array => gin_match_operand(filter, col_global, sibling),
         GinOpclass::Jsonb => gin_jsonb_match_operand(filter, col_global, sibling),
+        GinOpclass::Host(g) => gin_host_match_operand(filter, col_global, g, sibling),
+    }
+}
+
+/// A host GIN opclass's conjunct shapes (builtin-registration.md §7 step 7e): `col SYM q` over an
+/// operator it lists, or `q SYM' col` for the commutator SYM' of one. The strategy is the
+/// operator's position in the opclass.
+fn gin_host_match_operand<'a, F>(
+    filter: &'a RExpr,
+    col_global: usize,
+    g: &crate::host_type::HostGinEntry,
+    query_ok: F,
+) -> Option<(GinStrategy, &'a RExpr)>
+where
+    F: Fn(&RExpr) -> bool + Copy,
+{
+    match filter {
+        RExpr::And(l, r, _) => gin_host_match_operand(l, col_global, g, query_ok)
+            .or_else(|| gin_host_match_operand(r, col_global, g, query_ok)),
+        RExpr::HostFunc {
+            name,
+            args,
+            op: Some(op),
+            ..
+        } if args.len() == 2 => {
+            if is_column(&args[0], col_global)
+                && query_ok(&args[1])
+                && let Some(i) = g.op_index(name, &op.right)
+            {
+                return Some((GinStrategy::Host(i), &args[1]));
+            }
+            // The commutator of `q SYM col` is registered over (col's type, q's type).
+            match &op.commutator {
+                Some(c) if is_column(&args[1], col_global) && query_ok(&args[0]) => g
+                    .op_index(c, &op.left)
+                    .map(|i| (GinStrategy::Host(i), &args[0])),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -6008,8 +6107,17 @@ pub(crate) fn exclusion_probe_query(
     for el in &exc.elements {
         let ci = el.column;
         let v = resident(&row[ci])?; // an UPDATE's carried-over spilled range may be deferred
-        match (&*v, el.op) {
+        match (&*v, &el.op) {
             (Value::Null, _) => return Ok(None), // NULL rule: exempt
+            (v, ExclusionOp::Host { symbol, .. }) => {
+                // A host opclass's operator (builtin-registration.md §7 step 7d): descend by its
+                // consistent; every candidate is rechecked by evaluating the operator.
+                q.push(GistQuery::Host {
+                    symbol: symbol.clone(),
+                    query: v.clone(),
+                });
+                strats.push(GistStrategy::Host);
+            }
             (Value::Range(rv), ExclusionOp::Overlaps) => {
                 if rv.empty {
                     return Ok(None); // empty && anything is FALSE → exempt
@@ -6040,22 +6148,33 @@ pub(crate) fn exclusion_probe_query(
 pub(crate) struct ExclusionCheck {
     pub(crate) exc: ExclusionConstraint,
     pub(crate) rindex: ResolvedIndex,
+    /// The constrained table's name and column count; `recheck[i]` is element i's host operator
+    /// (builtin-registration.md §7 step 7d) resolved over (its column, the synthetic column
+    /// `ncols`), `None` for a built-in element — empty when no element is a host operator.
+    pub(crate) table: String,
+    pub(crate) ncols: usize,
+    pub(crate) recheck: Vec<Option<RExpr>>,
 }
 
 /// A participating row's exclusion probe key (gist.md §7): the backing ordered index's slot prefix
 /// for a btree exclusion (§7.2 — two rows conflict iff the prefixes are equal), or the GiST
-/// conjunction query.
+/// conjunction query — with the probing row when a host operator's recheck needs it.
 pub(crate) enum ExclusionKey {
     Btree(Vec<u8>),
-    Gist(Vec<crate::gist::GistQuery>, Vec<crate::gist::GistStrategy>),
+    Gist(
+        Vec<crate::gist::GistQuery>,
+        Vec<crate::gist::GistStrategy>,
+        Option<Row>,
+    ),
 }
 
 /// Whether two participating rows conflict under one exclusion constraint, given their probe keys
 /// (gist.md §7): equal prefixes for a btree exclusion, the full `(expr_i op_i)` conjunction for a
 /// GiST one.
 pub(crate) fn exclusion_keys_conflict(
+    exec: &Engine,
     columns: &[Column],
-    exc: &ExclusionConstraint,
+    chk: &ExclusionCheck,
     ka: &ExclusionKey,
     a: &Row,
     kb: &ExclusionKey,
@@ -6063,24 +6182,79 @@ pub(crate) fn exclusion_keys_conflict(
 ) -> Result<bool> {
     match (ka, kb) {
         (ExclusionKey::Btree(pa), ExclusionKey::Btree(pb)) => Ok(pa == pb),
-        _ => exclusion_pair_conflicts(columns, exc, a, b),
+        _ => exclusion_pair_conflicts(exec, columns, chk, a, b),
     }
 }
 
+/// Evaluate element `i`'s host operator between two non-NULL values (builtin-registration.md §7
+/// step 7d): true only when it yields TRUE. Maintenance eval, unmetered (cost.md §3).
+pub(crate) fn exclusion_host_holds(
+    exec: &Engine,
+    chk: &ExclusionCheck,
+    i: usize,
+    a: &Value,
+    b: &Value,
+) -> Result<bool> {
+    let Some(Some(r)) = chk.recheck.get(i) else {
+        unreachable!("a host exclusion element has its recheck");
+    };
+    let mut row: Row = vec![Value::Null; chk.ncols + 1];
+    row[chk.exc.elements[i].column] = a.clone();
+    row[chk.ncols] = b.clone();
+    let rng = exec.session.statement_rng();
+    let env = EvalEnv {
+        exec,
+        params: &[],
+        outer: &[],
+        rng: &rng,
+        ctes: CteCtx::empty(),
+        host_batch: None,
+    };
+    let mut m = exec.session.scratch_meter();
+    r.eval_filter(&row, &env, &mut m)
+}
+
+/// Whether a candidate stored row the GiST probe found conflicts with the probing row on every host
+/// element: the recheck a host opclass's lossy consistent needs (the built-in elements' leaf match
+/// is exact).
+pub(crate) fn exclusion_row_conflicts(
+    exec: &Engine,
+    chk: &ExclusionCheck,
+    other: &Row,
+    row: &Row,
+) -> Result<bool> {
+    for (i, r) in chk.recheck.iter().enumerate() {
+        if r.is_none() {
+            continue;
+        }
+        let ci = chk.exc.elements[i].column;
+        let (a, b) = (resident(&other[ci])?, resident(&row[ci])?);
+        if matches!(&*a, Value::Null) || matches!(&*b, Value::Null) {
+            return Ok(false);
+        }
+        if !exclusion_host_holds(exec, chk, i, &a, &b)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn exclusion_pair_conflicts(
+    exec: &Engine,
     columns: &[Column],
-    exc: &ExclusionConstraint,
+    chk: &ExclusionCheck,
     a: &Row,
     b: &Row,
 ) -> Result<bool> {
-    for el in &exc.elements {
+    for (i, el) in chk.exc.elements.iter().enumerate() {
         let ci = el.column;
         let (va, vb) = (resident(&a[ci])?, resident(&b[ci])?);
         let (va, vb) = (&*va, &*vb);
         if matches!(va, Value::Null) || matches!(vb, Value::Null) {
             return Ok(false);
         }
-        let ok = match el.op {
+        let ok = match &el.op {
+            ExclusionOp::Host { .. } => exclusion_host_holds(exec, chk, i, va, vb)?,
             ExclusionOp::Overlaps => match (va, vb) {
                 (Value::Range(ra), Value::Range(rb)) => crate::range::range_overlaps(ra, rb),
                 _ => unreachable!("an && exclusion column holds a range or NULL"),
@@ -6190,12 +6364,26 @@ pub(crate) fn gin_entries(
         let value = resident(&row[ci])?;
         // An array with no element at all carries the empty item (gin.md §4, format v64); an array
         // of only NULL elements and a NULL value carry nothing.
-        let terms = if matches!(&*value, Value::Array(arr) if arr.elements.is_empty()) {
+        let terms = if let GinOpclass::Host(g) = &opclass {
+            // A host GIN opclass (builtin-registration.md §7 step 7e): extract_value's terms,
+            // framed, with no category byte.
+            if matches!(&*value, Value::Null) {
+                Vec::new()
+            } else {
+                gin_host_terms((g.extract_value)(&host_opclass_body(
+                    &columns[ci].ty,
+                    &value,
+                )))
+                .iter()
+                .map(|term| gin_posting_prefix(tag, &opclass, term))
+                .collect()
+            }
+        } else if matches!(&*value, Value::Array(arr) if arr.elements.is_empty()) {
             vec![gin_empty_item_prefix(tag)]
         } else {
-            gin_value_terms(opclass, &col_types[ci], &value)?
+            gin_value_terms(&opclass, &col_types[ci], &value)?
                 .iter()
-                .map(|term| gin_posting_prefix(tag, opclass, term))
+                .map(|term| gin_posting_prefix(tag, &opclass, term))
                 .collect()
         };
         entries.extend(gin_entry_keys(terms, storage_key));
@@ -6209,7 +6397,7 @@ pub(crate) fn gin_entries(
 /// non-NULL element terms, or a `jsonb` document's `jsonb_ops` terms. A NULL value has none. The
 /// entries of a GIN index and ANALYZE's term counts (statistics.md §4.5) share this one extraction.
 pub(crate) fn gin_value_terms(
-    opclass: GinOpclass,
+    opclass: &GinOpclass,
     col: &ColType,
     value: &Value,
 ) -> Result<Vec<Vec<u8>>> {

@@ -2116,6 +2116,23 @@ impl ExtensionRegistry {
         Ok(())
     }
 
+    /// Give a registered host type its GIN opclass (builtin-registration.md §7 step 7e), rebinding
+    /// the result entries as [`register_gist_opclass`](Self::register_gist_opclass) does.
+    pub(crate) fn register_gin_opclass(
+        &mut self,
+        type_name: &str,
+        op: crate::host_type::HostGinOpclass,
+    ) -> Result<()> {
+        self.hosts.register_gin_opclass(type_name, op)?;
+        let entries: Vec<_> = self
+            .functions
+            .iter()
+            .map(|f| self.result_entry(&f.result))
+            .collect();
+        self.result_entries = entries;
+        Ok(())
+    }
+
     /// Whether any registered host function has this (exact) name — the resolve-time routing
     /// gate (a host-only name is still routed to scalar-function resolution).
     #[inline]

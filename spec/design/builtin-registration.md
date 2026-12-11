@@ -44,7 +44,7 @@
 > element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
 > (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
 > input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
-> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`), and 7b (format v85) and 7c (format v86) are built in every core (2026-12-11; the sim's `host_persisted_generic` and `host_int_gist` knobs are on in `ddl-churn`), and 7d (format v87) and 7e (format v88) are built in Go (2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`), and 7b (format v85) and 7c (format v86) are built in every core (2026-12-11; the sim's `host_persisted_generic` and `host_int_gist` knobs are on in `ddl-churn`), and 7d (format v87) and 7e (format v88) are built in every core (2026-12-11; the sim's `host_gist_exclude` and `host_gin` knobs are on in `ddl-churn`).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -3642,8 +3642,32 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      registration and resolution errors, reopen stale by version, `REINDEX`, the retype) and the
      golden's write and read tests. The sim's `host_gist_exclude` knob (off until Rust and TypeScript
      port) adds `EXCLUDE USING gist (id WITH =, col WITH &&)` (or `=` over `band64`). The inet
-     extension's `inet_ops` does not list `=` (PostgreSQL's does), unchanged. Rust and TypeScript
-     not yet built.
+     extension's `inet_ops` does not list `=` (PostgreSQL's does), unchanged.
+   - **Built (TypeScript) (2026-12-11).** As Go. An `EXCLUDE` element parses an opclass name before
+     `WITH`; `ExclusionElement` gains op `"host"` with `symbol` and `right` (`exclusionElementSymbol`
+     renders every element's symbol), resolved in PostgreSQL's order by `hostExclusionOperator`;
+     `exclusionHostDeps` records the function under the `CHECK` rule at `CREATE TABLE`, `ADD
+     CONSTRAINT` and `REINDEX`. A write's `newExclusionCheck` resolves `col SYM col`, compares it with
+     the recorded function (`XX002`) and rechecks the probe's candidates in storage-key order;
+     `integrityCheck` builds its probes the same way. `registerGistOpclass` takes `{ symbol: "=",
+     right: <the type> }` (`42883` on a type without equality), the GiST matcher takes `col = q`, and
+     layouts' `band_ops` lists `=`. `ALTER COLUMN … TYPE` re-resolves the elements and refreshes GiST
+     opclass lists (`retypeGistDefinitions`; TypeScript had 7c's gap too). `host_exclude_table.jed`
+     is byte-identical on write and checks clean on read; unit tests `host_exclude.test.ts` mirror
+     Go's. Probes and bench: 7e's TypeScript entry.
+   - **Built (Rust) (2026-12-11; the last core).** As Go. `ExclusionOp` gains `Host { symbol, right }`
+     and an exclusion element its parsed opclass name (`ExcludeElementDef`); `host_exclusion_op`
+     resolves it in PostgreSQL's order and `exclusion_host_deps` records the function under the
+     `CHECK` rule at `CREATE TABLE`, `ADD CONSTRAINT` and `REINDEX`. `new_exclusion_check` resolves
+     `col SYM "right"` against the table plus a synthetic column, compares it with the recorded
+     function (`XX002`) and rechecks the probe's candidates in storage-key order; `integrity_check`
+     builds its probes the same way and, as Go's agreement check does, treats a stale recorded
+     function of any index as `missing_host_function`. `register_gist_opclass` takes `=` over the
+     type itself, `gist_host_match` takes `col = q`, layouts' `band_ops` lists `=`, and `ALTER
+     COLUMN … TYPE` re-resolves the elements and refreshes GiST and GIN opclass lists
+     (`retype_gist_definitions`; Rust had 7c's gap too). `host_exclude_table.jed` is byte-identical
+     on write and checks clean on read; unit tests `tests/host_exclude.rs` mirror Go's. Probes and
+     bench: 7e's Rust entry.
 
    **7e. Host GIN opclasses** (§3.4 item 7; format v88). `RegisterGinOpclass(type,
    HostGinOpclass{Name, ComponentID, Version, Operators, ExtractValue, ExtractQuery})`,
@@ -3671,7 +3695,43 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      (registration errors, a parameter query, the everything mode, a cut term, reopen stale and
      without the opclass, `REINDEX`) and the golden's write and read tests; the sim's `host_gin` knob
      (off until Rust and TypeScript port) adds `wordset` columns to main, GIN-indexed by the `gin`
-     knob's path. Rust and TypeScript not yet built.
+     knob's path.
+   - **Built (TypeScript) (2026-12-11).** As Go. `registerGinOpclass(typeName,
+     HostGinOpclassSpec { name, operators?, extractValue, extractQuery, componentId?, version? })`,
+     `extractQuery` returning `{ terms, mode }` with `GinSearchMode` `"any"` / `"all"` /
+     `"everything"`; the type entry holds a `HostGinEntry`. A strategy is `host<i>`, the operator's
+     position; `GinBound` and `GinArm` carry the opclass; `ginHostTerms` frames, sorts and
+     deduplicates the terms; `opclassDepsCurrent` skips a stale index in every GIN planner path (one
+     bound, OR arms, nested-loop inner). The corpus passes in memory and on disk;
+     `host_gin_table.jed` is byte-identical on write and reads and checks clean under layouts (the
+     integrity golden walk, which loads no layouts, skips its index as `missing_host_type`); unit
+     tests `host_gin.test.ts` mirror Go's. Probes against the prior tree (its version set to 88):
+     built-in exclusions (GiST and B-tree), GiST over `inet` and ranges, GIN over arrays and `jsonb`
+     (multi-column, OR arms), writes, `REINDEX` and a reopen give identical results and plans and
+     byte-identical files (v87 and v88 change only host exclusions and host GIN indexes). Bench (×5
+     alternating, medians): range `EXCLUDE` insert +0.3%, GIN array insert −0.8%, GIN `@>` −1.7%, GiST
+     `inet` select −0.6%, `CreateMemory` −1.4%, noise; an `inet_ops` `EXCLUDE` insert (new) costs
+     half the range one.
+   - **Built (Rust) (2026-12-11; the last core).** As Go. `EnvironmentBuilder::register_gin_opclass(
+     type_name, HostGinOpclass { name, operators, extract_value, extract_query, component_id, version
+     })`, `extract_query` returning `(Vec<Vec<u8>>, GinSearchMode)` with `GinSearchMode::Any` /
+     `All` / `Everything`; the type entry holds a `HostGinEntry`. `GinOpclass` gains
+     `Host(Arc<HostGinEntry>)` (no longer `Copy`) and `GinStrategy` `Host(i)`, the operator's
+     position (access class `gin_equal`, never `any`); `gin_host_terms` frames, sorts and
+     deduplicates the terms and `host_opclass_body` hands the routines a bytes-class body or an
+     integer/`bool` key. `gist_opclass_deps` collects a GIN index's host opclasses too, and
+     `opclass_deps_current` skips a stale index in every GIN planner path (one bound, OR arms,
+     nested-loop inner). The corpus passes in memory and on disk; `host_gin_table.jed` is
+     byte-identical on write and reads and checks clean under layouts; unit tests `tests/host_gin.rs`
+     mirror Go's. Probes against the prior tree (its version set to 88): built-in exclusions (GiST
+     and B-tree, `ADD CONSTRAINT`, a retype), GiST over `inet` and ranges, GIN over arrays and
+     `jsonb` (multi-column, OR arms, a nested-loop inner), writes, `REINDEX`, `integrity_check` and a
+     reopen give identical results and plans and byte-identical files (v87 and v88 change only host
+     exclusions and host GIN indexes). Bench (×5 alternating, medians): range `EXCLUDE` insert
+     −3.5%, GIN array insert +3.6% (both trees bimodal at the same two levels; seven more pairs
+     alike), GIN `@>` −2.8%, GiST `inet` select −1.5%, `CreateMemory` −3.6%, noise; an `inet_ops`
+     `EXCLUDE` insert (new) costs what the range one does. The sim's `host_gist_exclude` and
+     `host_gin` knobs are on in `ddl-churn` (sweep 1..60 agrees across Go, Rust and TypeScript).
 
    **7f. A fixed-width slot for a `decimal`-class host column** (TODO.md's follow-on of 6d; format
    v89). The type directory records that a host type names `decimal_io`'s typmod packing (flags bit

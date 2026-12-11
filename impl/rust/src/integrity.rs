@@ -29,8 +29,8 @@ use crate::collation::Collation;
 use crate::encoding::KeyOrder;
 use crate::error::{EngineError, Result};
 use crate::executor::{
-    DomainPlan, Engine, ExclusionCheck, IndexDeriveSkip, ResolvedIndex, ResolvedKey, Snapshot,
-    Typmod, encode_pk_key, fk_match_full_violated, fk_probe, key_body_len, store_value,
+    DomainPlan, Engine, IndexDeriveSkip, ResolvedIndex, ResolvedKey, Snapshot, Typmod,
+    encode_pk_key, fk_match_full_violated, fk_probe, key_body_len, store_value,
 };
 use crate::format::{Cap, IntegrityFree, IntegrityGeneration, PageRef, TreeRead};
 use crate::gist::{DecodedBound, GistOpclass};
@@ -1552,9 +1552,14 @@ impl Checker<'_> {
             self.skip(&exc.name, kinds::SKIP_INDEX_UNREADABLE);
             return Ok(());
         }
-        let chk = ExclusionCheck {
-            exc: exc.clone(),
-            rindex,
+        let chk = match self.engine.new_exclusion_check(ctx.table, exc, def, rindex) {
+            Ok(chk) => chk,
+            Err(e) if e.state == SqlState::QueryCanceled => return Err(Halt::Error(e)),
+            // A host operator now missing or stale: the constraint cannot be checked.
+            Err(_) => {
+                self.skip(&exc.name, kinds::SKIP_MISSING_HOST_FUNCTION);
+                return Ok(());
+            }
         };
         let object = Some(exc.name.as_str());
         self.for_each_row(ctx, &mut |c, key, row| {

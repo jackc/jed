@@ -289,6 +289,23 @@ impl EnvironmentBuilder {
         Ok(self)
     }
 
+    /// Give the registered host type `type_name`, which is not an array, a GIN operator class — its
+    /// default one for `USING gin` (builtin-registration.md §7 step 7e). The type must be of a bytes,
+    /// integer or bool class (else `0A000`); each listed operator must already be registered with
+    /// [`register_operator`](Self::register_operator), with `type_name` on the left. Fails with
+    /// `42704` for an unknown type, `42501` for a type another [`component`](Self::component) (or
+    /// jed) registered, `42710` when the type already has a GIN opclass, `22023` for a missing
+    /// `extract_value` or `extract_query` (or a type with a class rule), `42602` for an empty name,
+    /// and `42883` for an operator that is not registered.
+    pub fn register_gin_opclass(
+        mut self,
+        type_name: &str,
+        op: crate::host_type::HostGinOpclass,
+    ) -> Result<Self> {
+        Arc::make_mut(&mut self.contents.functions).register_gin_opclass(type_name, op)?;
+        Ok(self)
+    }
+
     /// Use `source` for the uuid generators' randomness (spec/design/entropy.md §6). Replaces the
     /// current one; the default is [`os_random_source`](crate::os_random_source).
     pub fn random_source(mut self, source: Arc<dyn RandomSource>) -> Self {

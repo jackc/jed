@@ -2446,8 +2446,9 @@ pub(crate) fn resolve_host_array_cast(
 /// The first WHERE AND-chain conjunct a host GiST opclass on `col_global` accelerates
 /// (host-types.md §7.2): a host operator call `col SYMBOL Q` whose (symbol, right type) the opclass
 /// lists, with `Q` a constant; or `Q SYMBOL col` when the operator declares a commutator `C` the
-/// opclass lists for `Q`'s type, read as `col C Q` (builtin-registration.md §3.3 item 6). Returns
-/// `Q` and the symbol the opclass serves.
+/// opclass lists for `Q`'s type, read as `col C Q` (builtin-registration.md §3.3 item 6); or the
+/// type's own `col = Q` when the opclass lists `=` (§7 step 7d). Returns `Q` and the symbol the
+/// opclass serves.
 pub(crate) fn gist_host_match<'e>(
     filter: Option<&'e RExpr>,
     col_global: usize,
@@ -2456,6 +2457,23 @@ pub(crate) fn gist_host_match<'e>(
     match filter? {
         RExpr::And(l, r, _) => gist_host_match(Some(l), col_global, g)
             .or_else(|| gist_host_match(Some(r), col_global, g)),
+        // The type's own `=`, when the opclass lists it (builtin-registration.md §7 step 7d): a
+        // comparison of the bare column with a constant, which the comparison resolved to the
+        // type's.
+        RExpr::Compare {
+            op: CmpOp::Eq,
+            lhs,
+            rhs,
+            ..
+        } if g.lists_equal() => {
+            if is_column(lhs, col_global) && rexpr_is_constant(rhs) {
+                return Some((rhs, "="));
+            }
+            if is_column(rhs, col_global) && rexpr_is_constant(lhs) {
+                return Some((lhs, "="));
+            }
+            None
+        }
         RExpr::HostFunc {
             name,
             args,

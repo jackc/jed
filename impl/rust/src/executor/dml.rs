@@ -2922,12 +2922,83 @@ impl Engine {
                 .ok_or_else(|| {
                     EngineError::data_corrupted("an exclusion constraint has its backing index")
                 })?;
-            out.push(ExclusionCheck {
-                exc: exc.clone(),
-                rindex: self.resolve_index(table, def)?,
-            });
+            let rindex = self.resolve_index(table, def)?;
+            out.push(self.new_exclusion_check(table, exc, def, rindex)?);
         }
         Ok(out)
+    }
+
+    /// Resolve one exclusion constraint for a statement over its resolved backing index (gist.md
+    /// §7). A host operator element resolves its operator over (type, type) from the current
+    /// registry (a missing one is resolution's `42883`) and verifies its function against the
+    /// backing index's recorded dependency (`XX002` when its component or version changed: the
+    /// constraint refuses writes until REINDEX re-records it; builtin-registration.md §7 step 7d).
+    pub(crate) fn new_exclusion_check(
+        &self,
+        table: &Table,
+        exc: &ExclusionConstraint,
+        def: &IndexDef,
+        rindex: ResolvedIndex,
+    ) -> Result<ExclusionCheck> {
+        let mut recheck: Vec<Option<RExpr>> = Vec::new();
+        if exc.elements.iter().any(|el| el.is_host()) {
+            // The operator resolves as `col SYMBOL right` against the table plus one synthetic
+            // column of the element's type (`right`, at ordinal ncols), so one evaluation compares
+            // two rows' values.
+            for el in &exc.elements {
+                recheck.push(if el.is_host() {
+                    Some(self.exclusion_recheck(table, def, &exc.name, el)?)
+                } else {
+                    None
+                });
+            }
+        }
+        Ok(ExclusionCheck {
+            exc: exc.clone(),
+            rindex,
+            table: table.name.clone(),
+            ncols: table.columns.len(),
+            recheck,
+        })
+    }
+
+    /// Resolve a host exclusion element's operator as `col SYMBOL right` over `table`'s columns and
+    /// a synthetic `right` column (ordinal `ncols`) of the column's type.
+    fn exclusion_recheck(
+        &self,
+        table: &Table,
+        def: &IndexDef,
+        name: &str,
+        el: &ExclusionElement,
+    ) -> Result<RExpr> {
+        let mut wide = table.clone();
+        let mut right = table.columns[el.column].clone();
+        right.name = "right".to_string();
+        while wide.columns.iter().any(|c| c.name == right.name) {
+            right.name.push('_');
+        }
+        let text = format!(
+            "{} {} {}",
+            crate::parser::quote_identifier(&table.columns[el.column].name),
+            el.symbol(),
+            crate::parser::quote_identifier(&right.name)
+        );
+        wide.columns.push(right);
+        let ast = crate::parser::parse_expression(&text)?;
+        let scope = Scope::index(self, &wide);
+        let node = resolve_boolean_filter_unfolded(&scope, &ast, &mut ParamTypes::default())?;
+        let reg = self.host_registry();
+        if let Some(stale) = super::ddl::first_stale_host_call(&node, reg, &def.host_deps) {
+            return Err(EngineError::new(
+                SqlState::CollationVersionMismatch,
+                format!(
+                    "exclusion constraint {name} depends on host function {stale} whose registered \
+                     component/version no longer matches the file; the constraint refuses writes \
+                     until its index is rebuilt"
+                ),
+            ));
+        }
+        Ok(node)
     }
 
     /// Whether `row` participates in an exclusion constraint at all: always, unless the constraint
@@ -2968,7 +3039,10 @@ impl Engine {
         if !self.exclusion_participates(chk, row)? {
             return Ok(None);
         }
-        Ok(exclusion_probe_query(columns, &chk.exc, row)?.map(|(q, s)| ExclusionKey::Gist(q, s)))
+        // A host operator's recheck needs the probing row (builtin-registration.md §7 step 7d).
+        let probe_row = (!chk.recheck.is_empty()).then(|| row.clone());
+        Ok(exclusion_probe_query(columns, &chk.exc, row)?
+            .map(|(q, s)| ExclusionKey::Gist(q, s, probe_row)))
     }
 
     /// The stored row a participating new row conflicts with under one exclusion constraint
@@ -3013,14 +3087,36 @@ impl Engine {
                     .map(|(ekey, _)| ekey[prefix.len()..].to_vec())
                     .find(|suffix| !rewritten.contains(suffix.as_slice()))
             }
-            ExclusionKey::Gist(query, strats) => {
-                self.gist_tree(&chk.rindex.name).and_then(|tree| {
-                    tree.search(query, strats)
-                        .0
+            ExclusionKey::Gist(query, strats, probe_row) => {
+                let Some(tree) = self.gist_tree(&chk.rindex.name) else {
+                    return Ok(None);
+                };
+                let hits = tree.search(query, strats).0;
+                let Some(probe_row) = probe_row.as_ref().filter(|_| !chk.recheck.is_empty()) else {
+                    return Ok(hits
                         .into_iter()
                         .filter(|h| !rewritten.contains(h.as_slice()))
-                        .min()
-                })
+                        .min());
+                };
+                // A host operator's consistent may admit too much: the least candidate the
+                // operator confirms is the conflict (builtin-registration.md §7 step 7d).
+                let mut hits: Vec<Vec<u8>> = hits
+                    .into_iter()
+                    .filter(|h| !rewritten.contains(h.as_slice()))
+                    .collect();
+                hits.sort();
+                let store = self.store(&chk.table);
+                for hit in hits {
+                    let other = store.get(&hit)?.ok_or_else(|| {
+                        EngineError::data_corrupted(
+                            "an exclusion index entry references a stored row",
+                        )
+                    })?;
+                    if exclusion_row_conflicts(self, chk, &other, probe_row)? {
+                        return Ok(Some(hit));
+                    }
+                }
+                None
             }
         })
     }
@@ -3050,7 +3146,7 @@ impl Engine {
         }
         for p in planned {
             if let Some(pk) = self.exclusion_key(chk, columns, col_types, colls, p)?
-                && exclusion_keys_conflict(columns, &chk.exc, &key, row, &pk, p)?
+                && exclusion_keys_conflict(self, columns, chk, &key, row, &pk, p)?
             {
                 return Ok(true);
             }
@@ -3098,7 +3194,7 @@ impl Engine {
                 let Some(ki) = &keys[i] else { continue };
                 for j in 0..i {
                     let Some(kj) = &keys[j] else { continue };
-                    if exclusion_keys_conflict(&tcols, &chk.exc, ki, rows[i], kj, rows[j])? {
+                    if exclusion_keys_conflict(self, &tcols, chk, ki, rows[i], kj, rows[j])? {
                         return Err(EngineError::exclusion_violation(relation, &chk.exc.name)
                             .with_detail(self.exclusion_detail(
                                 relation, &tcols, &chk.exc, rows[i], rows[j], true,

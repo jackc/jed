@@ -2421,7 +2421,7 @@ impl Engine {
                             .copied()
                             .chain(plan.filter.get())
                             .find_map(|f| {
-                                gin_sibling_match(f, gb.col_global, gb.opclass, &sibling_columns)
+                                gin_sibling_match(f, gb.col_global, &gb.opclass, &sibling_columns)
                                     .map(|(_, q)| q)
                             })
                     } else {

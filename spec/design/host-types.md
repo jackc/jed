@@ -1100,7 +1100,7 @@ accepts it with or without.) For `gin`, a host type's registered GIN opclass nam
 
 ### 7.4 GIN operator classes
 
-Format v88, [builtin-registration.md](builtin-registration.md) §7 step 7e (Go so far). A type that is
+Format v88, [builtin-registration.md](builtin-registration.md) §7 step 7e. A type that is
 not an array, of a bytes, integer or `bool` class, may register one GIN opclass:
 
 ```
@@ -1127,6 +1127,12 @@ parameter, reads the index. Such a column has no GIN term statistics (statistics
 estimate is the access class's. `jsonb_ops` over a `jsonb`-class type stays `0A000`; `array_ops`
 over an array of a host type is unchanged. Registration errors: as a GiST opclass's (§7), a missing
 routine `22023`, a second GIN opclass `42710`, a class other than bytes, integer or `bool` `0A000`.
+
+| | Go | Rust | TS |
+|---|---|---|---|
+| opclass | `HostGinOpclass{Name, Operators, ExtractValue, ExtractQuery, ComponentID, Version}` | `HostGinOpclass { name, operators, extract_value, extract_query, component_id, version }` | `HostGinOpclassSpec { name, operators?, extractValue, extractQuery, componentId?, version? }` |
+| `extract_query` result | `([][]byte, GinSearchMode)`, `GinSearchAny` / `GinSearchAll` / `GinSearchEverything` | `(Vec<Vec<u8>>, GinSearchMode)`, `GinSearchMode::Any` / `All` / `Everything` | `{ terms: Uint8Array[], mode: GinSearchMode }`, `"any"` / `"all"` / `"everything"` |
+| register | `EnvironmentBuilder.RegisterGinOpclass(typeName, op)` | `EnvironmentBuilder::register_gin_opclass(type_name, op)` | `registerGinOpclass(typeName, op)` |
 
 ## 8. Format (`format_version` 74)
 

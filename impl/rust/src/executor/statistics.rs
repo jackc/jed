@@ -544,7 +544,7 @@ pub(crate) struct GinTermEstimate {
 pub(crate) fn statistics_gin_estimate(
     rel: &ScopeRel<'_>,
     column: usize,
-    opclass: GinOpclass,
+    opclass: &GinOpclass,
     strategy: GinStrategy,
     operand: &RExpr,
     catalog: &Engine,
@@ -722,13 +722,13 @@ fn statistics_gin_leaf_selectivity(
             continue;
         }
         let opclass = GinOpclass::for_type(&declared.ty)?;
-        let Some((strategy, operand)) = gin_match(expr, rel.offset + column, opclass) else {
+        let Some((strategy, operand)) = gin_match(expr, rel.offset + column, &opclass) else {
             continue;
         };
         if strategy == GinStrategy::Equal {
             return None;
         }
-        let estimate = statistics_gin_estimate(rel, column, opclass, strategy, operand, catalog)?;
+        let estimate = statistics_gin_estimate(rel, column, &opclass, strategy, operand, catalog)?;
         let current = current_column_statistics(rel, column, catalog)?;
         return Some(statistics_fraction(estimate.rows, current.rows));
     }
@@ -1660,7 +1660,7 @@ impl Engine {
                 if let Some(key) = &key {
                     kmv_overflow |= retain_kmv(&mut kmv, &mut kmv_seen, stats_hash(key));
                 }
-                if let Some(opclass) = term_opclass {
+                if let Some(opclass) = &term_opclass {
                     for term in gin_value_terms(opclass, store.column_type(column), value)? {
                         meter.charge(
                             COSTS.statistics_value

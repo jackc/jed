@@ -363,6 +363,27 @@ pub type HostGistUnion = Arc<dyn Fn(&[u8], &[u8]) -> Vec<u8> + Send + Sync>;
 /// `value SYMBOL query`? It may answer true too often (the row is rechecked), never false wrongly.
 pub type HostGistConsistent = Arc<dyn Fn(&[u8], &str, &Value) -> bool + Send + Sync>;
 
+/// A host GIN opclass's value extraction (builtin-registration.md §7 step 7e): the terms of one
+/// stored value, in any order (duplicates are dropped).
+pub type HostGinExtractValue = Arc<dyn Fn(&[u8]) -> Vec<Vec<u8>> + Send + Sync>;
+
+/// A host GIN opclass's query extraction: the terms a row must hold to satisfy
+/// `value SYMBOL query`, and how they combine.
+pub type HostGinExtractQuery =
+    Arc<dyn Fn(&str, &Value) -> (Vec<Vec<u8>>, GinSearchMode) + Send + Sync>;
+
+/// How a host GIN opclass's query terms combine (builtin-registration.md §7 step 7e; PostgreSQL's
+/// GIN search modes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GinSearchMode {
+    /// A row holding any of the terms is a candidate; no terms match nothing.
+    Any,
+    /// A row holding every term is a candidate; no terms make every row one.
+    All,
+    /// Every row is a candidate (the index cannot narrow the query).
+    Everything,
+}
+
 /// A scalar type written by the host that SQL can store, compare, index and cast
 /// (spec/design/host-types.md §2). Create one with [`HostType::new`] and register it with
 /// [`EnvironmentBuilder::register_type`](crate::EnvironmentBuilder::register_type) before the
@@ -886,6 +907,31 @@ pub struct HostGistOpclass {
     pub version: u32,
 }
 
+/// A GIN operator class for a host type that is not an array (builtin-registration.md §7 step 7e):
+/// the index holds, for every row, the terms `extract_value` yields from its value, and answers
+/// `col SYMBOL query` from the terms `extract_query` yields. jed sorts and deduplicates terms by
+/// their bytes and rechecks every candidate row with the operator, so a term set that is too wide
+/// costs work, never a wrong row. A bytes-class type's routines see its body; an integer- or
+/// bool-class type's its key bytes, as a GiST opclass's do.
+#[derive(Clone, Default)]
+pub struct HostGinOpclass {
+    /// The opclass name, accepted after the column in `CREATE INDEX … USING gin (col name)`.
+    pub name: String,
+    /// The operators the index can accelerate: each a registered host operator (symbol, the type,
+    /// right).
+    pub operators: Vec<HostGistOperator>,
+    /// The terms of one stored value. Required.
+    pub extract_value: Option<HostGinExtractValue>,
+    /// The terms a row must hold to satisfy `value SYMBOL query`, and how they combine. Required.
+    pub extract_query: Option<HostGinExtractQuery>,
+    /// The identity of the opclass's routines, which a GIN index over it records: a reopen under
+    /// another identity or version makes the index unusable until REINDEX. Empty takes the type's
+    /// own component.
+    pub component_id: String,
+    /// The routines' version; 0 takes the type's own.
+    pub version: u32,
+}
+
 /// Where a registered host cast applies (spec/design/host-types.md §5.2). Ordered by reach: an
 /// implicit cast also applies in an assignment, an assignment cast also explicitly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1005,6 +1051,8 @@ pub struct HostTypeEntry {
     /// `decimal` has one; `None` for every other type.
     pub(crate) width_of_typmod: Option<WidthOfTypmod>,
     pub(crate) gist: Option<Arc<HostGistEntry>>,
+    /// The type's own GIN opclass (builtin-registration.md §7 step 7e), `None` when none.
+    pub(crate) gin: Option<Arc<HostGinEntry>>,
     /// A registered custom-key type's key (host-types.md §2.3); `None` for every other type and for
     /// a placeholder, which never compares (its kind is in `layout`).
     pub(crate) key: Option<HostTypeKey>,
@@ -1099,6 +1147,7 @@ impl HostTypeEntry {
             jsonb_output: None,
             width_of_typmod: None,
             gist: None,
+            gin: None,
             key: None,
             unavailable: Some(reason.into()),
             scalar: None,
@@ -1525,6 +1574,7 @@ impl HostTypeEntry {
             jsonb_output: self.jsonb_output.clone(),
             width_of_typmod: self.width_of_typmod,
             gist: self.gist.clone(),
+            gin: self.gin.clone(),
             key: self.key.clone(),
             unavailable: self.unavailable.clone(),
             scalar: self.scalar,
@@ -1601,6 +1651,12 @@ pub struct HostGistEntry {
 }
 
 impl HostGistEntry {
+    /// Whether the opclass lists its type's own `=` (builtin-registration.md §7 step 7d), which
+    /// serves `col = q` and `EXCLUDE … WITH =`.
+    pub(crate) fn lists_equal(&self) -> bool {
+        self.ops.iter().any(|(s, _)| s == "=")
+    }
+
     /// Whether the opclass serves `col symbol right`.
     pub(crate) fn accelerates(&self, symbol: &str, right: &SigType) -> bool {
         self.ops.iter().any(|(s, r)| s == symbol && r == right)
@@ -1648,6 +1704,39 @@ impl PartialEq for HostGistEntry {
 }
 
 impl Eq for HostGistEntry {}
+
+/// A resolved host GIN opclass (builtin-registration.md §7 step 7e).
+pub struct HostGinEntry {
+    pub(crate) name: String,
+    /// The opclass's identity, recorded by a GIN index over it.
+    pub(crate) component_id: String,
+    pub(crate) version: u32,
+    pub(crate) ops: Vec<(String, SigType)>,
+    pub(crate) extract_value: HostGinExtractValue,
+    pub(crate) extract_query: HostGinExtractQuery,
+}
+
+impl HostGinEntry {
+    /// The position of (`symbol`, `right`) in the opclass's operator list.
+    pub(crate) fn op_index(&self, symbol: &str, right: &SigType) -> Option<usize> {
+        self.ops.iter().position(|(s, r)| s == symbol && r == right)
+    }
+}
+
+impl std::fmt::Debug for HostGinEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HostGinEntry({})", self.name)
+    }
+}
+
+/// Two opclass entries are the same opclass only when they are the same registration.
+impl PartialEq for HostGinEntry {
+    fn eq(&self, other: &HostGinEntry) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for HostGinEntry {}
 
 /// The opclass of a GiST index over a host type whose opclass this environment does not provide (an
 /// unavailable type, or one registered without an opclass): its bounds decode, but it has no
@@ -1887,6 +1976,7 @@ impl HostType {
             jsonb_output: None,
             width_of_typmod: None,
             gist: None,
+            gin: None,
             key: self.key.clone(),
             unavailable: None,
             scalar: None,
@@ -3126,6 +3216,7 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         jsonb_output: None,
         width_of_typmod: None,
         gist: None,
+        gin: None,
         key: None,
         unavailable: Some("a value built by name".to_string()),
         scalar: None,
@@ -4430,6 +4521,22 @@ impl HostTypeRegistry {
         let mut ops = Vec::with_capacity(op.operators.len());
         for o in &op.operators {
             let right = self.sig_type(&o.right)?;
+            if o.symbol == "=" {
+                // The type's own equality (D8, not an overload): listed over (type, type), on a
+                // type that has one (builtin-registration.md §7 step 7d).
+                if right.host_name() != Some(e.name.as_str()) || !e.comparable() {
+                    return Err(EngineError::new(
+                        SqlState::UndefinedFunction,
+                        format!(
+                            "operator does not exist: {} = {}",
+                            e.name,
+                            right.canonical_name()
+                        ),
+                    ));
+                }
+                ops.push((o.symbol.clone(), right));
+                continue;
+            }
             let found = self.operators.iter().any(|ho| {
                 ho.symbol == o.symbol && ho.left.host_name() == Some(&e.name) && ho.right == right
             });
@@ -4465,6 +4572,114 @@ impl HostTypeRegistry {
             leaf_key: op.leaf_key,
             union,
             consistent: Some(consistent),
+        }));
+        self.types[pos] = HostEntry(Arc::new(copy));
+        self.note_component();
+        Ok(())
+    }
+
+    /// Give a registered host type that is not an array its GIN opclass (the checks of
+    /// `register_gin_opclass`; builtin-registration.md §7 step 7e). The type must be of a bytes,
+    /// integer or bool class, as for a GiST opclass.
+    pub(crate) fn register_gin_opclass(
+        &mut self,
+        type_name: &str,
+        op: HostGinOpclass,
+    ) -> Result<()> {
+        let Some(pos) = self.types.iter().position(|e| e.name == type_name) else {
+            if self.builtins.iter().any(|e| e.name == type_name) {
+                // jed's own types are the reserved component's (builtin-registration.md D1).
+                return Err(EngineError::new(
+                    SqlState::InsufficientPrivilege,
+                    format!("must be owner of type {type_name}"),
+                ));
+            }
+            return Err(EngineError::new(
+                SqlState::UndefinedObject,
+                format!("type \"{type_name}\" does not exist"),
+            ));
+        };
+        let e = self.types[pos].clone();
+        if !self.owns_type(&e) {
+            return Err(EngineError::new(
+                SqlState::InsufficientPrivilege,
+                format!("must be owner of type {type_name}"),
+            ));
+        }
+        if e.gin.is_some() {
+            return Err(EngineError::new(
+                SqlState::DuplicateObject,
+                format!("type \"{type_name}\" already has a GIN operator class"),
+            ));
+        }
+        if e.class_rule.is_some() {
+            return Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                format!(
+                    "host type {type_name}: a type with a class rule takes no GIN operator class"
+                ),
+            ));
+        }
+        if !host_gist_class(e.class()) {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!(
+                    "a GIN operator class on host type \"{type_name}\" of class {} is not supported yet",
+                    e.layout.name()
+                ),
+            ));
+        }
+        if op.name.is_empty() {
+            return Err(EngineError::new(
+                SqlState::InvalidName,
+                format!("host type {}: GIN opclass name must not be empty", e.name),
+            ));
+        }
+        let (Some(extract_value), Some(extract_query)) = (op.extract_value, op.extract_query)
+        else {
+            return Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                format!(
+                    "host type {}: GIN opclass needs extract_value and extract_query",
+                    e.name
+                ),
+            ));
+        };
+        let mut ops = Vec::with_capacity(op.operators.len());
+        for o in &op.operators {
+            let right = self.sig_type(&o.right)?;
+            let found = self.operators.iter().any(|ho| {
+                ho.symbol == o.symbol && ho.left.host_name() == Some(&e.name) && ho.right == right
+            });
+            if !found {
+                return Err(EngineError::new(
+                    SqlState::UndefinedFunction,
+                    format!(
+                        "operator does not exist: {} {} {}",
+                        e.name,
+                        o.symbol,
+                        right.canonical_name()
+                    ),
+                ));
+            }
+            ops.push((o.symbol.clone(), right));
+        }
+        let mut copy = e.copy();
+        copy.gin = Some(Arc::new(HostGinEntry {
+            name: op.name,
+            component_id: if op.component_id.is_empty() {
+                e.component_id.clone()
+            } else {
+                op.component_id
+            },
+            version: if op.version == 0 {
+                e.version
+            } else {
+                op.version
+            },
+            ops,
+            extract_value,
+            extract_query,
         }));
         self.types[pos] = HostEntry(Arc::new(copy));
         self.note_component();
@@ -4568,8 +4783,20 @@ impl HostTypeRegistry {
 
 /// Whether a CREATE INDEX key's written opclass name is the default opclass the key already gets:
 /// only a host type's registered GiST opclass is accepted this slice (host-types.md §7.3).
-pub(crate) fn opclass_is_default(gist: bool, ty: Option<&crate::types::Type>, name: &str) -> bool {
-    if !gist {
+pub(crate) fn opclass_is_default(
+    kind: crate::catalog::IndexKind,
+    ty: Option<&crate::types::Type>,
+    name: &str,
+) -> bool {
+    if kind == crate::catalog::IndexKind::Gin {
+        // A host type's own GIN opclass (builtin-registration.md §7 step 7e).
+        return matches!(ty, Some(crate::types::Type::Host(h)) if h
+            .entry
+            .as_ref()
+            .and_then(|e| e.gin.as_ref())
+            .is_some_and(|g| g.name == name));
+    }
+    if kind != crate::catalog::IndexKind::Gist {
         return false;
     }
     match ty {

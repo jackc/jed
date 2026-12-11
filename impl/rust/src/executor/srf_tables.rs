@@ -47,15 +47,6 @@ pub(crate) fn index_method_name(kind: IndexKind) -> &'static str {
     }
 }
 
-/// The operator symbol rendered by `jed_constraints.operators` (introspection.md §5.1): the `WITH`
-/// operator of an `EXCLUDE` element as written.
-pub(crate) fn exclusion_op_symbol(op: ExclusionOp) -> &'static str {
-    match op {
-        ExclusionOp::Overlaps => "&&",
-        ExclusionOp::Equal => "=",
-    }
-}
-
 /// Reject a mutation target (INSERT / UPDATE / DELETE / CREATE INDEX ON) naming a built-in catalog
 /// relation: `42809` wrong_object_type, `cannot modify system relation` (introspection.md §5 — the
 /// relations are read-only computed views of the catalog). Checked by NAME, before qualifier

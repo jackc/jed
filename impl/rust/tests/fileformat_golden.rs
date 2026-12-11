@@ -4168,6 +4168,165 @@ fn host_inet_golden_read() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// The statements that build host_exclude_table.jed (format v87, spec/design/builtin-registration.md
+/// §7 step 7d): an EXCLUDE over inet with inet_ops' `&&`, whose element persists the host operator
+/// and whose backing GiST index records its function. Must match spec/fileformat/verify.rb's
+/// HOST_EXCLUDE_TABLE. Mirrors impl/go/host_exclude_golden_test.go; the page size is
+/// host_inet_table.jed's.
+const HOST_EXCLUDE_GOLDEN_SQL: &[&str] = &[
+    "CREATE TABLE t (id i32 PRIMARY KEY, net inet, EXCLUDE USING gist (net inet_ops WITH &&))",
+    "INSERT INTO t VALUES (1, '10.0.0.0/16'), (2, '192.168.1.0/24'), (3, '2001:db8::/48'), \
+     (4, NULL), (5, '10.1.0.0/16'), (6, '172.16.0.0/12'), (7, '::1')",
+];
+
+/// The Rust core writes host_exclude_table.jed byte-identically.
+#[test]
+fn host_exclude_golden_write() {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: inet_env(),
+        page_size: HOST_INET_GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    for sql in HOST_EXCLUDE_GOLDEN_SQL {
+        run(&mut db, sql);
+    }
+    let image = db.to_image(HOST_INET_GOLDEN_PAGE_SIZE, 1).unwrap();
+    let want = fixture("host_exclude_table.jed");
+    assert!(
+        image == want,
+        "host_exclude_table.jed: Rust's image differs from the golden ({} vs {} bytes)",
+        image.len(),
+        want.len()
+    );
+}
+
+/// The golden opens with the extension, enforces its constraint, and checks clean.
+#[test]
+fn host_exclude_golden_read() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("host_exclude_golden_{}.jed", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, fixture("host_exclude_table.jed")).unwrap();
+    let db = Database::open_with_options(
+        &path,
+        jed::OpenOptions {
+            environment: inet_env(),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("open: {}", e.message));
+    let mut s = db.session(SessionOptions::default());
+    match s.query_outcome("INSERT INTO t VALUES (8, '10.0.3.0/24')", &[]) {
+        Ok(_) => panic!("overlapping insert: Ok, want 23P01"),
+        Err(e) => assert_eq!(e.code(), "23P01", "overlapping insert: {}", e.message),
+    }
+    run(&mut s, "INSERT INTO t VALUES (8, '10.2.0.0/16')");
+    for level in [jed::IntegrityLevel::Quick, jed::IntegrityLevel::Full] {
+        let report = db
+            .integrity_check(
+                "main",
+                &jed::IntegrityCheckOptions {
+                    level,
+                    max_findings: 0,
+                    constraints: level == jed::IntegrityLevel::Full,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            report.ok() && report.skipped.is_empty(),
+            "{level:?}: {:#?} skipped {:#?}",
+            report.findings,
+            report.skipped
+        );
+    }
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The statements that build host_gin_table.jed (format v88, spec/design/builtin-registration.md
+/// §7 step 7e): a GIN index over the layouts extension's wordset through its own wordset_ops, which
+/// the index records. Must match spec/fileformat/verify.rb's HOST_GIN_TABLE. Its page size is
+/// host_inet_table.jed's.
+const HOST_GIN_GOLDEN_SQL: &[&str] = &[
+    "CREATE TABLE t (id i32 PRIMARY KEY, s wordset)",
+    "INSERT INTO t VALUES (1, 'red,green'), (2, 'blue'), (3, 'red,blue,red'), (4, ''), (5, NULL), \
+     (6, 'green,,yellow')",
+    "CREATE INDEX t_s ON t USING gin (s)",
+];
+
+/// The Rust core writes host_gin_table.jed byte-identically.
+#[test]
+fn host_gin_golden_write() {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: layouts_env(),
+        page_size: HOST_INET_GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    for sql in HOST_GIN_GOLDEN_SQL {
+        run(&mut db, sql);
+    }
+    let image = db.to_image(HOST_INET_GOLDEN_PAGE_SIZE, 1).unwrap();
+    let want = fixture("host_gin_table.jed");
+    assert!(
+        image == want,
+        "host_gin_table.jed: Rust's image differs from the golden ({} vs {} bytes)",
+        image.len(),
+        want.len()
+    );
+}
+
+/// The golden opens with the extension, reads through its index, and checks clean.
+#[test]
+fn host_gin_golden_read() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("host_gin_golden_{}.jed", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, fixture("host_gin_table.jed")).unwrap();
+    let db = Database::open_with_options(
+        &path,
+        jed::OpenOptions {
+            environment: layouts_env(),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("open: {}", e.message));
+    let mut s = db.session(SessionOptions::default());
+    let ids: Vec<Value> = s
+        .query("SELECT id FROM t WHERE s && 'yellow,blue' ORDER BY id", &[])
+        .unwrap()
+        .map(|r| r.unwrap().into_iter().next().unwrap())
+        .collect();
+    assert_eq!(ids, [Value::Int(2), Value::Int(3), Value::Int(6)]);
+    for level in [jed::IntegrityLevel::Quick, jed::IntegrityLevel::Full] {
+        let report = db
+            .integrity_check(
+                "main",
+                &jed::IntegrityCheckOptions {
+                    level,
+                    max_findings: 0,
+                    constraints: level == jed::IntegrityLevel::Full,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            report.ok() && report.skipped.is_empty(),
+            "{level:?}: {:#?} skipped {:#?}",
+            report.findings,
+            report.skipped
+        );
+    }
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// host_layouts_table.jed's page size.
 const HOST_LAYOUTS_GOLDEN_PAGE_SIZE: u32 = 1024;
 

@@ -30,8 +30,8 @@ generated = 0                    # 1: stored and virtual generated columns over 
 host_persisted = 0               # 1: stored generated columns over the layouts extension's `i64_plus` / `shout` and an `hpos` domain checked through `i64_plus`, in main (format v84), also via ADD COLUMN; on in ddl-churn
 host_int_gist = 0                # 1: `band64` columns of the layouts extension in main, GiST-indexed with its own `band_ops` (format v86), whose indexes record the opclass; on in ddl-churn
 host_persisted_generic = 0       # 1: stored generated columns over the layouts extension's generic `fam_double` / `first_elem` / `fam_max` and an `hgen` domain checked through `fam_max`, in main (format v85), also via ADD COLUMN; on in ddl-churn
-host_gist_exclude = 0            # 1: an `inet` / `cidr` / `band64` column of main sometimes gains an EXCLUDE over inet_ops' `&&` or band_ops' `=` beside the key's `=` (format v87), whose element records the host operator and whose backing index its function; Go only until Rust and TS port step 7d — enable in ddl-churn then
-host_gin = 0                     # 1: `wordset` columns of the layouts extension in main, GIN-indexed with its own `wordset_ops` (format v88), whose indexes record the opclass; Go only until Rust and TS port step 7e — enable in ddl-churn then
+host_gist_exclude = 0            # 1: an `inet` / `cidr` / `band64` column of main sometimes gains an EXCLUDE over inet_ops' `&&` or band_ops' `=` beside the key's `=` (format v87), whose element records the host operator and whose backing index its function; on in ddl-churn
+host_gin = 0                     # 1: `wordset` columns of the layouts extension in main, GIN-indexed with its own `wordset_ops` (format v88), whose indexes record the opclass; on in ddl-churn
 
 # Relative weights of generator actions (scripts/sim_gen.rb). An action that is impossible in the
 # current state (e.g. a statement with no write session open) is skipped for that draw.
