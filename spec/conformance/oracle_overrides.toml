@@ -1589,11 +1589,6 @@ sql = "SELECT abs($1) FROM t WHERE n = $1"
 reason = "jed: the select list resolves before WHERE, so abs($1) meets an untyped parameter and its integer, decimal, and float overloads cannot decide: 42725 (functions.md §9.1). PostgreSQL also types $1 there first, but its preferred-type step picks float8, and n = $1 then compares integer with float8."
 
 [[override]]
-file = "params/binding.test"
-sql = "SELECT 5::interval"
-reason = "jed reports a forbidden cast pair as 42804 datatype_mismatch (types.md §9, the cast matrix); PostgreSQL reports integer to interval as 42846 cannot_coerce. Both reject; only the SQLSTATE differs."
-
-[[override]]
 file = "params/containers.test"
 sql = "SELECT id FROM t WHERE id = ANY($1)"
 params = "ARRAY[]"
@@ -2081,26 +2076,6 @@ reason = "jed: no implicit datetime casts (time.md §9) — timestamp + time has
 file = "expr/time_arithmetic.test"
 sql = "SELECT DATE '2024-01-15' - TIME '01:00'"
 reason = "jed: no implicit datetime casts (time.md §9) — date − time has no operator, 42883. PostgreSQL implicitly casts the time to interval and returns the timestamp 2024-01-14 23:00:00. Write d - t::interval."
-
-[[override]]
-file = "cast/time_casts.test"
-sql = "SELECT DATE '2024-01-15'::time"
-reason = "jed: a forbidden cast pair is 42804 (jed's datatype-mismatch code for every forbidden cast, types.md §5). PostgreSQL has no date → time cast and reports 42846 (cannot coerce)."
-
-[[override]]
-file = "cast/time_casts.test"
-sql = "SELECT TIME '10:00'::date"
-reason = "jed: a forbidden cast pair is 42804 (types.md §5). PostgreSQL has no time → date cast and reports 42846."
-
-[[override]]
-file = "cast/time_casts.test"
-sql = "SELECT TIME '10:00'::timestamp"
-reason = "jed: a forbidden cast pair is 42804 (types.md §5). PostgreSQL has no time → timestamp cast and reports 42846; date + time builds a timestamp in both."
-
-[[override]]
-file = "cast/time_casts.test"
-sql = "SELECT 3600::time"
-reason = "jed: a forbidden cast pair is 42804 (types.md §5). PostgreSQL has no integer → time cast and reports 42846."
 
 [[override]]
 file = "types/uuid.test"

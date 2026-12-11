@@ -402,10 +402,10 @@ bytea/uuid/composite; [conformance.md §1](conformance.md)) — **no new tag**.
     pairs (numeric↔numeric, `text`→numeric/boolean/uuid, boolean⇄`i32`, any scalar→`text`,
     `uuid`⇄`bytea`); an array of the **same** element type is the identity. A `→ text[]` cast renders
     each element exactly as the scalar `→ text` cast does (a `timestamptz` element in the session zone,
-    making the cast STABLE — [types.md](types.md) §5). A scalar element pair with no cast is `42804`
-    (jed's strict-matrix convention — PG reports `42846`); a composite-element — or `json`/`jsonb`/
-    `jsonpath`-element — array cast is `0A000` (the container cast surface stays deferred). Overflow
-    traps `22003` per element.
+    making the cast STABLE — [types.md](types.md) §5). An element pair with no cast is `42846`, as
+    PostgreSQL (a pair PostgreSQL casts that jed has not built — `jsonb[]` → `i32[]`, `date[]` →
+    `timestamp[]` — is `0A000`); a composite-element array cast is `0A000` (the container cast
+    surface stays deferred). A non-array source is `42846`. Overflow traps `22003` per element.
 
   A bind parameter cast to an array type (`$1::i32[]`) takes that type ([api.md](api.md) §5).
   No on-disk format change. The numeric/text element pairs agree with PostgreSQL and are oracle-checked
@@ -518,10 +518,10 @@ corpus lands.
     one (`text_col = arr`) stays `42804`, *stricter* than PG (which assignment-casts any type to text
     via I/O). This is the strict-matrix convention `uuid`/`json`/`jsonb` → text already follow (the
     overriding reason is the strict type system, CLAUDE.md §4): jed admits only the named, explicit
-    coercion. The element-wise `array → array` cast follows the scalar matrix exactly — a forbidden
-    scalar element pair is `42804` (jed's convention; PG `42846`) and the jed-only `uuid`⇄`bytea`
-    element casts succeed where PG errors (the same divergences the scalar `uuid`/`bytea` casts carry).
-    These cannot live in the PG-clean corpus, so they are per-core unit tests (`cast_array_runtime`);
+    coercion. The element-wise `array → array` cast follows the scalar matrix exactly — an element
+    pair with no cast is `42846`, as PostgreSQL (`suites/cast/missing_cast.test`), and the jed-only
+    `uuid`⇄`bytea` element casts succeed where PG errors (the divergence the scalar `uuid`/`bytea`
+    casts carry). These cannot live in the PG-clean corpus, so they are per-core unit tests (`cast_array_runtime`);
     the agreeing numeric/text pairs are oracle-clean (`suites/cast/array_casts.test`), no override
     needed.
 12. **`ALTER COLUMN … TYPE T(m)[]` without `USING` converts with the explicit cast (§13)**, as
@@ -543,7 +543,7 @@ corpus lands.
 | Bad element value inside a literal | that element's own parse error (e.g. `22P02`) |
 | Non-rectangular multidim construction `ARRAY[…]` (mismatched sub-array dims, incl. a NULL sub-array); a `'[l:u]'` literal bound with `u < l` | `2202E` array_subscript_error |
 | Malformed string / out-of-range element on the runtime `text → T[]` cast (§7) | `22P02` / `22003` (per row) |
-| Element-wise `array → array` cast (§7) between scalar element types with no cast between them (PG reports `42846`) | `42804` datatype_mismatch |
+| Element-wise `array → array` cast (§7) between element types with no cast between them; a non-array source cast to an array | `42846` cannot_coerce |
 | A **composite-element** array `PRIMARY KEY`/index/`UNIQUE`/FK (a key-encodable-*scalar*-element array — `float` included — IS a valid key, §8; the array key admits only scalar elements, so array-of-composite stays deferred even though the bare `composite` container is keyable, encoding.md §2.15); nested array (array-of-array); a composite-element `array → array` cast (the composite cast surface stays deferred, §7); a bind parameter into an array type (`$1::T[]`, §4) | `0A000` feature_not_supported |
 | An element outside the array's typmod (§13): `numeric(p,s)` overflow / `varchar(n)` too long on assignment | `22003` / `22001` |
 | An invalid element typmod (`numeric(0)[]`, `varchar(0)[]`, scale > precision) | `22023` invalid_parameter_value |

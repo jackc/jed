@@ -1800,23 +1800,20 @@ position: 28
 # --- casts with no conversion (42846) -----------------------------------------------------------------
 # A cast between types with no conversion points at the `::` or the CAST keyword.
 
-# jed: jed reports 42804; PostgreSQL 42846 at the same token.
 case: no conversion in a :: cast
 run: SELECT 1::int::uuid
-code: 42804
+code: 42846
 position: 14
 
-# jed: jed reports 42804; PostgreSQL 42846 at the same token.
 case: no conversion in CAST of a literal
 run: SELECT CAST(1 AS uuid)
-code: 42804
+code: 42846
 position: 8
 
-# jed: jed reports 42804; PostgreSQL 42846 at the same token.
 case: no conversion in CAST of a column
 setup: CREATE TABLE t (a int, b int)
 run: SELECT CAST(a AS uuid) FROM t
-code: 42804
+code: 42846
 position: 8
 
 # --- CAST(x AS t) location (error-fields.md §10.2) -----------------------------------------------

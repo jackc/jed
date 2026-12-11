@@ -85,7 +85,7 @@ SELECT k::text FROM d WHERE k > '2000-01-01' ORDER BY k
 statement error 42883
 SELECT '2024-01-01'::isodate = '2024-01-01'::date
 
-statement error 42804
+statement error 42846
 SELECT '2024-01-01'::isodate::date
 
 statement error 42883

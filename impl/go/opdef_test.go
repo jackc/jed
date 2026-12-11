@@ -179,7 +179,7 @@ func TestDefinitionWithoutItsFunction(t *testing.T) {
 	if got := queryJoinedInternal(t, e, "SELECT 1 ### 2, (SELECT s2(n) FROM t), (SELECT count(*) FROM jed_casts)"); got != "3|-12|1" {
 		t.Fatalf("got %s", got)
 	}
-	if code := paramErrCode(t, e, "SELECT CAST('3'::cents AS i64)"); code != "0A000" {
-		t.Fatalf("a cast whose function is missing: got %s, want 0A000", code)
+	if code := paramErrCode(t, e, "SELECT CAST('3'::cents AS i64)"); code != "42846" {
+		t.Fatalf("a cast whose function is missing: got %s, want 42846", code)
 	}
 }

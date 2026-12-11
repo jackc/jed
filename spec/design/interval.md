@@ -427,7 +427,7 @@ one-argument form one for the current day and, for `timestamptz`, one for its mi
   parses the per-row string with the same §3 parser, raising `22007`/`22008` per row; it is STABLE,
   like PostgreSQL's `interval_in`, so an index expression containing it is `42P17`.
   `CAST(interval AS interval)` is the identity and `$1::interval` types the parameter. Every other
-  cast into or out of interval is a forbidden pair (`42804`; PG `42846`).
+  cast into or out of interval has no cast (`42846`, as PostgreSQL).
 - **Keys.** interval **is** a key (method `interval-span-i128`, [encoding.md §2.10](encoding.md)):
   the 16-byte order-preserving encoding of the canonical 128-bit **span** (§2) — `int-be-signflip`
   at i128 width (bias `2^127`, big-endian). It is a valid `PRIMARY KEY` / ordered secondary index /

@@ -34,36 +34,36 @@ SELECT id FROM hu WHERE h < 'a'::text
 statement error 42883
 SELECT id FROM hu WHERE u < 'a'::text
 
-# ---- 2. casts: to the type 42804, from it 0A000 -------------------------------------------------
+# ---- 2. casts with no cast either way: 42846 ---------------------------------------------------------
 
-statement error 42804
+statement error 42846
 SELECT 1::hex16
 
-statement error 42804
+statement error 42846
 SELECT 1::uuid
 
-statement error 42804
+statement error 42846
 SELECT true::hex16
 
-statement error 42804
+statement error 42846
 SELECT true::uuid
 
-statement error 0A000
+statement error 42846
 SELECT h::i32 FROM hu
 
-statement error 0A000
+statement error 42846
 SELECT u::i32 FROM hu
 
-statement error 42804
+statement error 42846
 SELECT h::boolean FROM hu
 
-statement error 42804
+statement error 42846
 SELECT u::boolean FROM hu
 
-statement error 42804
+statement error 42846
 SELECT ARRAY[1]::hex16[]
 
-statement error 42804
+statement error 42846
 SELECT ARRAY[1]::uuid[]
 
 query TT nosort

@@ -5,8 +5,9 @@ package jed
 // AGREE with PostgreSQL and are oracle-checked in suites/cast/array_casts.test (run on every core);
 // this file covers only what that corpus cannot: (a) array → text is EXPLICIT-only (an assignment /
 // implicit context stays 42804); (b) the jed-only element casts uuid⇄bytea (succeeding where PG
-// errors); (c) the forbidden scalar element pair → 42804 and a composite-element array cast → 0A000;
-// (d) runtime text → f32[]/f64[] (the float renderer is in the determinism-exception ledger).
+// errors); (c) a composite-element array cast → 0A000 (an element pair with no cast is 42846, in
+// suites/cast/missing_cast.test); (d) runtime text → f32[]/f64[] (the float renderer is in the
+// determinism-exception ledger).
 // Mirrors impl/rust/tests/cast_array_runtime.rs.
 
 import "testing"
@@ -63,15 +64,12 @@ func TestUuidArrayToByteaArrayAndBack(t *testing.T) {
 	}
 }
 
-// --- (c) forbidden scalar element pair (42804) + composite-element array cast (0A000) -------------
+// --- (c) a composite-element array cast (0A000) --------------------------------------------------
 
 func TestArrayForbiddenElementPairs(t *testing.T) {
 	t.Parallel()
 	db := mustSession(memDB(), SessionOptions{})
-	// A scalar element pair with no cast → 42804 (PG reports 42846). i32 → timestamp has no cast.
-	if got := castErr(t, db, "SELECT (ARRAY[1,2,3]::i32[])::timestamp[]"); got != "42804" {
-		t.Fatalf("i32[] → timestamp[]: want 42804, got %s", got)
-	}
+	// (A scalar element pair with no cast is 42846, as PostgreSQL: suites/cast/missing_cast.test.)
 	// A composite-element array cast is the deferred composite cast surface → 0A000.
 	if _, err := queryOutcome(db, "CREATE TYPE addr AS (street text, zip i32)", nil); err != nil {
 		t.Fatal(err)

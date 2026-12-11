@@ -160,8 +160,8 @@ overflow the answer is identical. A NULL operand propagates. Any other combinati
 
 All are **explicit** (PostgreSQL makes `timestamp → time` assignment and `time → interval` implicit;
 jed keeps cross-family datetime casts explicit, [date.md](date.md) §4, so `INSERT INTO time_col
-SELECT ts` is `42804`). Every other source or target (`date ↔ time`, numbers, `boolean`) is a
-forbidden pair (`42804`; PostgreSQL `42846`). NULL casts to NULL. The cast of a string literal
+SELECT ts` is `42804`). Every other source or target (`date ↔ time`, numbers, `boolean`) has no
+cast (`42846`, as PostgreSQL). NULL casts to NULL. The cast of a string literal
 folds at resolve; the runtime casts charge the cast node's `operator_eval` (plus the `timezone`
 unit above).
 

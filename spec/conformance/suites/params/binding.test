@@ -227,9 +227,9 @@ SELECT CAST($1 AS int)
 statement error 22003
 SELECT $1::smallint
 
-# `::` desugars to CAST, so integer to interval is the same forbidden pair, and a lone `:` is not
-# part of the surface.
-statement error 42804
+# `::` desugars to CAST: integer to interval has no cast (42846, as PostgreSQL), and a lone `:` is
+# not part of the surface.
+statement error 42846
 SELECT 5::interval
 
 statement error 42601

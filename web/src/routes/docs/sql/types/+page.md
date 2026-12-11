@@ -456,7 +456,7 @@ Following PostgreSQL, `boolean` casts to and from `int` (`i32`) only, and always
 
 <LiveSql demo="boolCastDemo" query={boolCastDemo} rows={3} />
 
-Only `i32` is involved: a `boolean ⇄ i16` or `boolean ⇄ i64` cast is rejected (`42804`), matching
+Only `i32` is involved: a `boolean ⇄ i16` or `boolean ⇄ i64` cast is rejected (`42846`), matching
 PostgreSQL's choice of `int4` as the sole boolean-integer cast.
 
 ## Parsing text into numbers and booleans
@@ -690,7 +690,7 @@ different element type casts **each element** through the scalar cast, preservin
 
 The element cast follows the scalar matrix exactly — so widening (`i32[] → i64[]`), `numeric[] → i32[]`
 (rounding half away from zero), and `text[] → i32[]` all work, while an element pair with no scalar
-cast is a type error (`42804`). Like every cast to `text`, `array → text` is explicit-only: an array
+cast is rejected (`42846`). Like every cast to `text`, `array → text` is explicit-only: an array
 never silently lands in a `text` column.
 
 Concatenation and the array builders and search functions (`||`, `array_append`, `array_prepend`,

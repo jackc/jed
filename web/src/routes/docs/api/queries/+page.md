@@ -192,7 +192,7 @@ parser raises, except the `54xxx` limits), on an unknown or ambiguous column ref
 operator with no implementation for its operand types (`42883`, at the operator), on a
 non-boolean `WHERE` / `HAVING` / `ON` / `AND` / `OR` / `NOT` / `CASE WHEN` argument and a value of the
 wrong type for its column or for its `CASE` / `COALESCE` / `ARRAY` / `VALUES` / `UNION` siblings
-(`42804`, at that expression), on an unknown type name (`42704`), on a cast with no conversion (at
+(`42804`, at that expression), on an unknown type name (`42704`), on a cast with no conversion (`42846`, at
 the `::` or `CAST`), on two conflicting collations (`42P21`, at the expression that brought the
 second, or at the second `COLLATE`), on a simple `CASE`'s comparison (at its `WHEN`), on a sort, grouping, or
 `DISTINCT` key with no ordering or equality operator, on a recursive query's column type, and on a

@@ -56,13 +56,3 @@ func TestExtractTimezoneFromInfiniteTimestampIsUnsupported(t *testing.T) {
 		}
 	}
 }
-
-func TestNonDatetimeSourceToDatetimeIsForbidden(t *testing.T) {
-	t.Parallel()
-	// No integer → timestamp cast exists: jed's strict-matrix 42804 (PG 42846). (Runtime text →
-	// datetime has landed — cast_text_string_native_test.go.)
-	db := mustSession(memDB(), SessionOptions{})
-	if c := dtErrCode(t, db, "SELECT CAST(1 + 1 AS timestamp)"); c != "42804" {
-		t.Fatalf("int->timestamp: got %s, want 42804", c)
-	}
-}

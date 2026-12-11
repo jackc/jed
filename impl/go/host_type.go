@@ -400,11 +400,10 @@ type hostTypeEntry struct {
 	// valueKind is an inline-only preloaded type's value kind, its codec's (ValText, ValBpchar,
 	// ValJSON, ValJSONPath, ValJSONB); 0 for every other entry.
 	valueKind ValueKind
-	// sessionInput, castIdentityBare and castRefusal are its codec's cast rules (engineCodec):
-	// jsonpath's session-aware, metered compile, its node-free identity cast and its 42846 refusal.
+	// sessionInput and castIdentityBare are its codec's cast rules (engineCodec): jsonpath's
+	// session-aware, metered compile and its node-free identity cast.
 	sessionInput     func(text string, prop *propertyTable, m *costMeter) (string, error)
 	castIdentityBare bool
-	castRefusal      SQLState
 	// zoneInput is its codec's input under the session's time zone (timestamptz's, engineCodec); nil
 	// for every other entry.
 	zoneInput func(text string, zone zoneRef) (n int64, consulted bool, err error)
@@ -680,7 +679,7 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 	e.floatInput, e.floatOutput = c.floatInput, c.floatOutput
 	e.stringInput, e.stringOutput, e.valueKind = c.stringInput, c.stringOutput, c.valueKind
 	e.jsonbInput, e.jsonbOutput = c.jsonbInput, c.jsonbOutput
-	e.sessionInput, e.castIdentityBare, e.castRefusal = c.sessionInput, c.castIdentityBare, c.castRefusal
+	e.sessionInput, e.castIdentityBare = c.sessionInput, c.castIdentityBare
 	e.zoneInput = c.zoneInput
 	e.selectLiteral, e.storedValid, e.inlineTypmod = c.selectLiteral, c.storedValid, c.inlineTypmod
 	e.declTypmodIn, e.typmodInput, e.clockLiteral = c.declTypmod, c.typmodInput, c.clockLiteral
@@ -967,7 +966,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, kind: e.kind, key: e.key, intInput: e.intInput, intOutput: e.intOutput,
 		boolInput: e.boolInput, boolOutput: e.boolOutput, floatInput: e.floatInput, floatOutput: e.floatOutput,
 		stringInput: e.stringInput, stringOutput: e.stringOutput, valueKind: e.valueKind, jsonbInput: e.jsonbInput, jsonbOutput: e.jsonbOutput,
-		sessionInput: e.sessionInput, castIdentityBare: e.castIdentityBare, castRefusal: e.castRefusal,
+		sessionInput: e.sessionInput, castIdentityBare: e.castIdentityBare,
 		zoneInput:     e.zoneInput,
 		selectLiteral: e.selectLiteral, storedValid: e.storedValid, inlineTypmod: e.inlineTypmod,
 		declTypmodIn: e.declTypmodIn, typmodInput: e.typmodInput, clockLiteral: e.clockLiteral,

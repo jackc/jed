@@ -295,7 +295,14 @@ conversion charges nothing, as the scalar conversions to a common type charge no
 ## 5. Coercion / casts
 
 See [../types/casts.toml](../types/casts.toml). The matrix is **strict**: any `(from, to)`
-not listed is forbidden. Identity casts are implicit and always succeed (implied, not
+not listed is forbidden. **An explicit cast of a forbidden pair is `42846`** *cannot cast type S to
+T*, as PostgreSQL's (the pair has no cast there either), wherever it is refused — a built-in pair,
+an array or range pair, an enum, a composite, a json type or a host type
+([builtin-registration.md §7](builtin-registration.md) step 6c item 6, 6a; built in Go, Rust and
+TypeScript following). A pair PostgreSQL casts and jed has not built yet (`jsonb` → `boolean` or a
+number, PostgreSQL 18's `bytea` ⇄ `i16`/`i32`/`i64`, a runtime text to a range) is `0A000` *… is not
+supported yet* instead. An assignment or a common-type site that cannot convert keeps `42804`, as
+PostgreSQL's do. Identity casts are implicit and always succeed (implied, not
 listed). The rows are every scalar cast jed performs, and they are the preloaded entries of each
 environment's cast registry ([layout-classes.md §13.9](layout-classes.md)): a host may add an
 `explicit` or `assignment` cast for a pair the file does not list, never an `implicit` one and never
@@ -345,8 +352,7 @@ every environment.
   `interval_in` (`42P17` in an index expression); `text → bytea` is immutable (`byteain`) and
   indexable. The jed-stricter grammars (`'now'`/`'epoch'` for timestamps, ISO-8601 and SQL-standard
   interval input) are identical to the literal path. `CAST(interval AS
-  interval)` is the identity, and every other source to these four targets is a forbidden pair
-  (`42804`). The `text → text` identity is implicit, like any identity cast.
+  interval)` is the identity, and every other source to these four targets has no cast (`42846`). The `text → text` identity is implicit, like any identity cast.
 - **Casting *to* text** (`CAST(x AS text)`, `x::text`, `x::varchar(n)`) is admitted from **every
   built-in scalar**, each rendered in its **own output form** — exactly the text a result cell of
   that type shows: integers and decimals in base 10 (decimal keeps its display scale), `true` /
@@ -445,8 +451,8 @@ PostgreSQL's implicit or assignment cast of the constant would:
   that does not fit is `22003` when the statement is resolved, even if no row is stored, as
   PostgreSQL folds the assignment cast of a constant at plan time.
 - **Cast context** (`CAST(lit AS T)`): the literal's own type casts to `T` (range-checked, else
-  `22003`). `5000000000::boolean` is the `i64 → boolean` pair, which is no cast (`42804`;
-  PostgreSQL's `42846`, the standing cast-code divergence of cast/bool_int.test).
+  `22003`). `5000000000::boolean` is the `i64 → boolean` pair, which is no cast (`42846`, as
+  PostgreSQL's `int8 → boolean`).
 - **Operators** (the comparisons, `IS [NOT] DISTINCT FROM`, `+ - * / %`): the operator is the
   type pair's own (§4): `id = 5000000000` is `int4 = int8`, `small + 1` is `i32` arithmetic,
   `1000 + 1` is `i32 + i32`, and `2147483647 + 1` overflows `i32` (`22003`), all as in
@@ -583,9 +589,8 @@ narrowing remains, relaxable and mirroring text:
   so jed admits exactly `boolean → i32` (`CAST(true AS int)` → `1`, `false` → `0`) and `i32 → boolean`
   (`0` → `false`, any **nonzero** including negative → `true`); `NULL` → `NULL` either way. There is no
   `bool⇄i16` / `bool⇄i64` cast (PG has none — `true::smallint`, `1::bigint::boolean` error), so those
-  pairs are forbidden: jed reports `42804` (`cannot cast boolean to i16` / `cannot cast i64 to
-  boolean`) where PG reports `42846` — a documented divergence, jed's standing convention for a
-  forbidden cast pair. The cast is **explicit-only** (neither implicit nor assignment): `INSERT INTO
+  pairs have no cast: `42846` (`cannot cast type boolean to i16` / `cannot cast type i64 to
+  boolean`), as PostgreSQL. The cast is **explicit-only** (neither implicit nor assignment): `INSERT INTO
   int_col VALUES (true)` stays `42804` and `int_col = true` has no operator (`42883`). A string-literal `'t'::boolean` /
   `BOOLEAN 'true'` is the separate string-literal coercion (§5), unaffected.
 
@@ -622,8 +627,8 @@ NULL = false`, `true OR NULL = true` — so `AND`/`OR` are `kleene`, not plain p
   landed (§9): the `bool-byte` key encoding is exercised (the second non-integer key after uuid),
   with boolean key byte-fixtures (`encoding/integers.toml`) and the `bool_pk_table.jed` golden.
   **boolean⇄i32 casts** — ✅ has since landed (§9): `boolean → i32` and `i32 → boolean`, both
-  explicit, the only widths PG ships (a `bool⇄i16`/`bool⇄i64` pair is `42804`, a documented PG-`42846`
-  divergence — §5, casts.toml).
+  explicit, the only widths PG ships (a `bool⇄i16`/`bool⇄i64` pair has no cast, `42846` as
+  PostgreSQL — §5, casts.toml).
 - **`IS [NOT] DISTINCT FROM`** — ✅ authored (NULL-safe equality; functions.md §3), now
   overloaded over the integer, text, and boolean families (§4).
 - **`boolean × boolean` comparability** — ✅ landed (§4, §9): comparing two booleans
@@ -876,7 +881,8 @@ over-`RECORD_MAX` bytea key is rejected `0A000` (the same node-fit limit as text
 / `sha224` / `sha256` / `sha384` / `sha512` ([string-functions.md](string-functions.md) §4). A bare
 string literal argument is read as bytea input where no text overload applies
 ([functions.md](functions.md) §9.1). (The `text ⇄ bytea` casts and `uuid ⇄ bytea` have landed — §5,
-§14; every other bytea cast is a forbidden pair, `42804`.)
+§14; every other bytea cast has no cast, `42846`, except PostgreSQL 18's `bytea` ⇄ integer casts,
+which are not built yet, `0A000`.)
 
 **Practical size note.** As for text (§11), a single stored bytea value (or row) larger than one
 page trips the whole-image `0A000` oversized-item narrowing until overflow pages land.
@@ -971,12 +977,13 @@ narrowing the deferred note below originally recorded):
   lossless. **Explicit**; `bytea → uuid` requires exactly 16 bytes and traps **`22P02`** on any other
   length (the wrong-width body reuses `invalid_text_representation` — there is no PG code to match).
   Because these two pairs **succeed where PG errors**, they cannot live in the PG-clean oracle corpus
-  and are covered by **per-core unit tests** (jed's standing convention for a cast divergence, like
-  the forbidden `boolean ⇄ i16`/`i64` pairs of §9).
+  and are covered by **per-core unit tests** (jed's standing convention for a cast that succeeds
+  where PostgreSQL errors).
 
 `text → uuid` / `uuid → text` agree with PostgreSQL and are oracle-checked in the conformance corpus.
 The runtime `text → bytea` cast (the `\x` hex input per row, §5) and `bytea → text` have since landed;
-every other bytea cast is a forbidden pair (`42804`).
+every other bytea cast has no cast (`42846`; PostgreSQL 18's `bytea` ⇄ integer casts are not built
+yet, `0A000`).
 
 **Deferred uuid sub-features** (relaxable narrowings, each its own follow-up):
 

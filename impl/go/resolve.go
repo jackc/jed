@@ -2665,11 +2665,11 @@ func locateNodeError(err error, e exprNode) error {
 		}
 	case exprCast:
 		// A cast's unknown target type points at the type name; a cast with no conversion for its
-		// operand type at the `::` / CAST token (PostgreSQL's 42846, jed's 42804).
+		// operand type at the `::` / CAST token (42846, as PostgreSQL; a 42804 of the operand's).
 		switch ee.State {
 		case UndefinedObject:
 			pos = e.Cast.TypePos
-		case DatatypeMismatch:
+		case DatatypeMismatch, CannotCoerce:
 			pos = e.Cast.CastPos
 		}
 	case exprTypedLiteral:
@@ -3590,7 +3590,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			// A text expression coerces per row via array_in (runtime text→T[]); an array of the SAME
 			// element type is the identity (no node); an array of a DIFFERENT element type is an
 			// element-wise array→array cast (each element through the scalar cast, when the element
-			// pair is castable); a non-literal NULL adapts. Any other source is a 42804.
+			// pair is castable); a non-literal NULL adapts. Any other source has no cast (42846).
 			rinner, ity, err := resolve(s, e.Cast.Inner, nil, ag, params)
 			if err != nil {
 				return nil, resolvedType{}, err
@@ -3631,7 +3631,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 						(ity.elem.kind == rtEnum && elemCol.Enum == nil && !elemCol.Composite &&
 							elemCol.Elem == nil && elemCol.RangeElem == nil && elemCol.Scalar == scalarText)
 					if !ok {
-						return nil, resolvedType{}, enumCastError(ity, base+"[]")
+						return nil, resolvedType{}, castMissingError(ity, base+"[]")
 					}
 					params.nonimmutable = true
 					return arrayCast(rinner), resultRT, nil
@@ -3655,6 +3655,12 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 					}
 					castable := elemCol.Host == nil && (elemCol.Scalar.IsTextLike() || srcScalar && scalarPairCastable(srcS, elemCol.Scalar))
 					if ce, ok := reg.lookupCast(srcSig, tgtSig); ok {
+						if ce.preloaded() && !castable {
+							// The element pair has a cast (casts.toml) the element-wise cast does
+							// not run yet (date[] → timestamp[]): a deferral, not a missing cast.
+							return nil, resolvedType{}, newError(FeatureNotSupported,
+								"casting "+rtName(ity)+" to "+base+"[] is not supported yet")
+						}
 						if ce.preloaded() && castable {
 							// timestamptz elements render in the session zone (STABLE).
 							params.nonimmutable = params.nonimmutable || (ity.elem.isTimestamptz() && elemCol.Scalar.IsText())
@@ -3669,15 +3675,17 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 					}
 				}
 				// A composite element on either side is the deferred composite cast surface (0A000).
-				if !srcOK || elemCol.Composite {
+				if ity.elem.kind == rtComposite || elemCol.Composite {
 					return nil, resolvedType{}, newError(FeatureNotSupported,
 						"casting between composite-element arrays is not supported yet")
 				}
-				// Both elements are scalars but no cast exists between them — forbidden (42804;
-				// jed's strict-matrix convention, PG reports 42846).
-				return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to " + base + "[]")
+				// No cast exists between the elements: PostgreSQL's 42846 (or a deferral of a cast
+				// PostgreSQL has, jsonb[] → i32[]).
+				return nil, resolvedType{}, castMissingError(ity, base+"[]")
 			default:
-				return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to " + base + "[]")
+				// A non-array source: no cast to an array, as PostgreSQL (bpchar's I/O cast is a
+				// deferral).
+				return nil, resolvedType{}, castMissingError(ity, base+"[]")
 			}
 		}
 		// A range cast target (`'[1,5)'::i32range`, `…::int4range`). Like array, v1 supports the
@@ -3706,7 +3714,8 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			}
 			// A runtime operand: a range of the SAME element type is the identity (no node — the array
 			// branch's rule, so `ROW(int4range(1,3), 1)::rr` casts its field), and a non-literal NULL
-			// adapts; every other source stays the documented 0A000 narrowing.
+			// adapts; a runtime text is the documented 0A000 narrowing (PostgreSQL's I/O cast), and
+			// every other source has no cast (42846, a range of another element type included).
 			rinner, ity, err := resolve(s, e.Cast.Inner, nil, ag, params)
 			if err != nil {
 				return nil, resolvedType{}, err
@@ -3714,6 +3723,9 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			resultRT := resolvedType{kind: rtRange, elem: &elemRT}
 			if ity.kind == rtNull || (ity.kind == rtRange && resolvedTypeEqual(*ity.elem, elemRT)) {
 				return rinner, resultRT, nil
+			}
+			if ity.kind != rtText && ity.kind != rtBpchar {
+				return nil, resolvedType{}, castMissingError(ity, rtName(resultRT))
 			}
 			return nil, resolvedType{}, newError(FeatureNotSupported,
 				"casting to a range type is only supported from a string literal this slice")
@@ -3758,7 +3770,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				to := colType{Enum: et, Name: et.Name, Scalar: scalarNone}
 				return &rExpr{kind: reCompositeCast, operand: rinner, castElem: &to}, targetRT, nil
 			default:
-				return nil, resolvedType{}, enumCastError(ity, et.Name)
+				return nil, resolvedType{}, castMissingError(ity, et.Name)
 			}
 		}
 		// A composite cast target (`'(…)'::addr`) — a CREATE TYPE name, not a built-in scalar
@@ -3891,11 +3903,11 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if e.Cast.Inner.Kind == exprParam {
 			t := target
 			innerCtx = &t
-		} else if target.IsBool() {
+		} else if target.IsBool() && !intLiteralBeyondInt32(e.Cast.Inner) {
 			// A boolean target accepts only an i32 source (the boolean cast slice): an untyped
 			// integer literal operand adapts to i32 (CAST(5 AS boolean) / 5::boolean), matching PG.
-			// A column/expression keeps its own type; a literal beyond i32 range then traps 22003
-			// (PG 42846 — a documented divergence).
+			// A column/expression keeps its own type, and so does a literal beyond i32 range, which
+			// is i64 (PostgreSQL's int8) and has no cast to boolean (42846, as PostgreSQL).
 			t := scalarInt32
 			innerCtx = &t
 		}
@@ -3918,18 +3930,16 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				return &rExpr{kind: reCast, operand: inner, result: target, typmod: decTypmod, trap: castTrapClass(ity, target, decTypmod)},
 					resolvedType{kind: rtBool}, nil
 			}
-			if ity.kind == rtEnum {
-				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
-			}
-			return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to boolean")
+			// Any other source has no cast to boolean (42846, as PostgreSQL; jsonb's is a deferral).
+			return nil, resolvedType{}, castMissingError(ity, "boolean")
 		}
 		if ity.kind == rtBool {
-			// boolean → i32 is the one boolean-source cast; any other target is forbidden (42804).
+			// boolean → i32 is the one boolean-source cast; any other target has none (42846).
 			if target == scalarInt32 {
 				return &rExpr{kind: reCast, operand: inner, result: target, typmod: decTypmod, trap: castTrapClass(ity, target, decTypmod)},
 					resolvedType{kind: rtInt, intTy: scalarInt32}, nil
 			}
-			return nil, resolvedType{}, typeError("cannot cast boolean to " + target.CanonicalName())
+			return nil, resolvedType{}, castMissingError(ity, target.CanonicalName())
 		}
 		// A runtime `text` source to a numeric target is the runtime-text-cast slice (grammar.md
 		// §36): the only targets reaching this generic path are int / decimal / float (text /
@@ -3938,28 +3948,14 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// the same parse functions the literal form uses (22P02 / 22003 per row). A string LITERAL
 		// operand was already folded above, so this text is non-literal — fall through to the
 		// numeric cast node below.
-		// An enum casts only to text / varchar / itself (enum.md §2): 42846.
-		if ity.kind == rtEnum {
-			return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
-		}
-		// So is casting FROM a host type (bytea and uuid among them) with no registered cast to the target
-		// (layout-classes.md §13.1; resolveHostCast resolved every cast that exists).
-		if ity.kind == rtHost {
-			if ity.host.inline && !ity.host.scalarMember() {
-				// An inline built-in with no scalar member (json, jsonb, time) words its refusal as its
-				// scalar did (json.md §6, time.md §7), by its values' kind.
-				return nil, resolvedType{}, castFromRefusal(ity.host.valueKind, target.CanonicalName())
-			}
-			return nil, resolvedType{}, newError(FeatureNotSupported, "casting from "+ity.host.name+" is not supported yet")
-		}
-		// A composite casts only to text or a composite (composite.md §8): a numeric target is a
-		// forbidden pair (42846 cannot_coerce, as PostgreSQL).
-		if ity.kind == rtComposite {
-			return nil, resolvedType{}, newError(CannotCoerce, "cannot cast type "+rtName(ity)+" to "+target.CanonicalName())
-		}
-		// Casting FROM an array (array→text, element-wise array→array) is deferred (array.md §7/§12).
-		if ity.kind == rtArray {
-			return nil, resolvedType{}, newError(FeatureNotSupported, "casting an array value is not supported yet")
+		// A source of any other kind has no cast to a numeric target (42846, as PostgreSQL;
+		// builtin-registration.md §7 step 6c item 6, 6a): an enum (enum.md §2), a composite
+		// (composite.md §8), an array, a range, or a host type with no registered cast
+		// (resolveHostCast resolved every cast that exists). bytea's and jsonb's PostgreSQL casts to
+		// the numeric types are deferrals (0A000, pgCastUnbuilt).
+		switch ity.kind {
+		case rtEnum, rtHost, rtComposite, rtArray, rtRange:
+			return nil, resolvedType{}, castMissingError(ity, target.CanonicalName())
 		}
 		// Casting FROM json/jsonb (json↔jsonb, json[b]→text, text→json[b]) lands in J3
 		// (spec/design/json.md §6); deferred this slice.
@@ -6370,10 +6366,42 @@ func argNodePtrs(args []*rExpr) []**rExpr {
 	return out
 }
 
-// enumCastError is the 42846 cannot_coerce of a cast between an enum and a type it has no cast to —
-// every type but text, varchar, and itself (spec/design/enum.md §2), as in PostgreSQL.
-func enumCastError(from resolvedType, to string) *EngineError {
-	return newError(CannotCoerce, "cannot cast type "+rtName(from)+" to "+to)
+// castMissingError is the refusal of an explicit cast whose source has no cast to its target (named
+// to): 42846 cannot_coerce "cannot cast type S to T", as PostgreSQL's coerce_type
+// (builtin-registration.md §7 step 6c item 6, 6a; types.md §5). A cast PostgreSQL has that jed has
+// not built (pgCastUnbuilt) is 0A000 instead.
+func castMissingError(from resolvedType, to string) *EngineError {
+	src := rtName(from)
+	if pgCastUnbuilt(src, to) {
+		return newError(FeatureNotSupported, "casting "+src+" to "+to+" is not supported yet")
+	}
+	return newError(CannotCoerce, "cannot cast type "+src+" to "+to)
+}
+
+// pgCastUnbuilt reports whether PostgreSQL has an explicit cast from the type named src to the type
+// named to that jed has not built, so its refusal is a deferral, not a missing cast: the I/O casts
+// from and to a string type, PostgreSQL 18's bytea ⇄ integer casts, and jsonb's casts to boolean and
+// the numeric types — one array level down too, as PostgreSQL casts an array element-wise.
+func pgCastUnbuilt(src, to string) bool {
+	if s, ok := strings.CutSuffix(src, "[]"); ok {
+		if t, ok := strings.CutSuffix(to, "[]"); ok {
+			src, to = s, t
+		}
+	}
+	switch {
+	case src == "text" || src == "bpchar" || to == "text" || to == "bpchar":
+		return true
+	case src == "bytea":
+		return to == "i16" || to == "i32" || to == "i64"
+	case to == "bytea":
+		return src == "i16" || src == "i32" || src == "i64"
+	case src == "jsonb":
+		switch to {
+		case "boolean", "decimal", "i16", "i32", "i64", "f32", "f64":
+			return true
+		}
+	}
+	return false
 }
 
 // resolveNullIf resolves NULLIF(a, b) (grammar.md §58) — PostgreSQL's
@@ -6597,10 +6625,8 @@ func resolveCastToDate(s *scope, h *hostTypeEntry, e exprNode, ag *aggCtx, param
 			ity.kind == rtText || ity.kind == rtBpchar || ity.isTimestamptz()
 		to := hostColType(h)
 		return &rExpr{kind: reDateConvert, operand: rinner, result: scalarNone, castElem: &to}, target, nil
-	case ity.kind == rtEnum:
-		return nil, resolvedType{}, enumCastError(ity, h.name)
 	default:
-		return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to " + h.name)
+		return nil, resolvedType{}, castMissingError(ity, h.name)
 	}
 }
 
@@ -6673,10 +6699,8 @@ func resolveCastToTimestamp(s *scope, h *hostTypeEntry, e exprNode, ag *aggCtx, 
 		params.nonimmutable = params.nonimmutable || ity.kind == rtText || ity.kind == rtBpchar || ity.isTimestamptz()
 		to := hostColType(h)
 		return scale(&rExpr{kind: reDateConvert, operand: rinner, result: scalarNone, castElem: &to}), target, nil
-	case ity.kind == rtEnum:
-		return nil, resolvedType{}, enumCastError(ity, h.name)
 	default:
-		return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to " + h.name)
+		return nil, resolvedType{}, castMissingError(ity, h.name)
 	}
 }
 
@@ -6752,10 +6776,8 @@ func resolveCastToTimestamptz(s *scope, h *hostTypeEntry, e exprNode, ag *aggCtx
 		params.nonimmutable = true
 		to := hostColType(h)
 		return scale(&rExpr{kind: reDateConvert, operand: rinner, result: scalarNone, castElem: &to}), target, nil
-	case ity.kind == rtEnum:
-		return nil, resolvedType{}, enumCastError(ity, h.name)
 	default:
-		return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to " + h.name)
+		return nil, resolvedType{}, castMissingError(ity, h.name)
 	}
 }
 
@@ -6826,10 +6848,8 @@ func resolveCastToTime(s *scope, h *hostTypeEntry, e exprNode, ag *aggCtx, param
 			ity.kind == rtText || ity.kind == rtBpchar || ity.isTimestamptz()
 		to := hostColType(h)
 		return scale(&rExpr{kind: reDateConvert, operand: rinner, result: scalarNone, castElem: &to}), target, nil
-	case ity.kind == rtEnum:
-		return nil, resolvedType{}, enumCastError(ity, h.name)
 	default:
-		return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to " + h.name)
+		return nil, resolvedType{}, castMissingError(ity, h.name)
 	}
 }
 
@@ -6902,9 +6922,14 @@ func resolveCastToInterval(s *scope, h *hostTypeEntry, e exprNode, ag *aggCtx, p
 		// and scales.
 		params.nonimmutable = true
 		return &rExpr{kind: reCast, operand: rinner, result: carrier, temporal: tm.Temporal}, target, nil
-	case ity.kind == rtEnum:
-		return nil, resolvedType{}, enumCastError(ity, h.name)
 	default:
-		return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to " + h.name)
+		return nil, resolvedType{}, castMissingError(ity, h.name)
 	}
+}
+
+// intLiteralBeyondInt32 reports whether e is an integer literal outside i32's range, which keeps its
+// own type (i64) where an i32 context would trap it (types.md §6).
+func intLiteralBeyondInt32(e exprNode) bool {
+	return e.Kind == exprLiteral && e.Literal != nil && e.Literal.Kind == literalInt &&
+		(e.Literal.Int < math.MinInt32 || e.Literal.Int > math.MaxInt32)
 }

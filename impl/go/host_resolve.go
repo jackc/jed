@@ -1089,21 +1089,14 @@ func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNod
 	if h.inline {
 		// A built-in type with no scalar member whose values are inline (json, jsonb, jsonpath):
 		// casts.toml's casts into it (text, bpchar, jsonb → json) are I/O casts (castIntoEntry, json.md
-		// §6.1; a codec's session input compiles a jsonpath per row, metered); any other source is
-		// jed's forbidden-cast 42804 (PG reports 42846 — a documented divergence), or the codec's own
-		// refusal (jsonpath's 42846, as PostgreSQL).
+		// §6.1; a codec's session input compiles a jsonpath per row, metered); any other source has
+		// no cast (42846, as PostgreSQL).
 		if src, ok := sigOfResolved(ity); ok {
 			if _, ok := preloadedCasts[castKeyOf(src, hostSig(h))]; ok {
 				return inlineCastNode(h, rinner), target, true, nil
 			}
 		}
-		if ity.kind == rtEnum {
-			return nil, resolvedType{}, true, enumCastError(ity, h.name)
-		}
-		if h.castRefusal != 0 {
-			return nil, resolvedType{}, true, newError(h.castRefusal, "cannot cast type "+rtName(ity)+" to "+h.name)
-		}
-		return nil, resolvedType{}, true, typeError("cannot cast type " + rtName(ity) + " to " + h.name)
+		return nil, resolvedType{}, true, castMissingError(ity, h.name)
 	}
 	if ity.kind == rtText || ity.kind == rtBpchar {
 		to := hostColType(h)
@@ -1119,12 +1112,10 @@ func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNod
 			return &rExpr{kind: reCast, operand: rinner, result: scalarNone, castElem: &to}, target, true, nil
 		}
 	}
-	if ity.kind == rtEnum {
-		return nil, resolvedType{}, true, enumCastError(ity, h.name)
-	}
-	// No cast to the host type: jed's forbidden-cast 42804, as for a built-in target
-	// (layout-classes.md §13.1).
-	return nil, resolvedType{}, true, typeError("cannot cast " + rtName(ity) + " to " + h.name)
+	// No cast to the host type: 42846, as PostgreSQL and as for a built-in target
+	// (builtin-registration.md §7 step 6c item 6, 6a; an integer to bytea is PostgreSQL 18's cast,
+	// a deferral).
+	return nil, resolvedType{}, true, castMissingError(ity, h.name)
 }
 
 // resolveCastFromHost resolves a cast of a host operand to a non-host target; done=false leaves the
@@ -1134,7 +1125,7 @@ func resolveCastFromHost(s *scope, reg *hostRegistry, e exprNode, ag *aggCtx, pa
 	in := c.Inner
 	// A host operand to a non-host target: a registered cast, else the I/O cast to text, else the
 	// built-in cast resolution reports it exactly as for a built-in island source (layout-classes.md
-	// §13.1): a target that names its accepted sources is 42804, any other 0A000.
+	// §13.1): no cast, 42846.
 	if reg == nil || len(reg.types) == 0 || isAdaptableOperand(in) || in.Kind == exprParam {
 		return nil, resolvedType{}, false, nil
 	}
@@ -1319,30 +1310,6 @@ type hostStoreCastAt struct {
 	cast *hostCastEntry
 }
 
-// castFromDeferral is the 0A000 text of a deferred cast from a value of kind k: the JSON value kinds
-// (json, jsonb, jsonpath) share one wording (json.md §6), whichever type carries them.
-func castFromRefusal(k ValueKind, target string) error {
-	switch k {
-	case ValJSON, ValJSONB, ValJSONPath:
-		return newError(FeatureNotSupported, "casting a json value is not supported yet")
-	case ValTime:
-		// A time casts only to text/bpchar, interval and time (time.md §7).
-		return typeError("cannot cast time to " + target)
-	case ValInterval:
-		// A cast from an interval to anything but text, bpchar, time and interval is deferred.
-		return newError(FeatureNotSupported, "casting from an interval type is not supported yet")
-	case ValDate:
-		// A cast from a date to anything but text, bpchar, timestamp, timestamptz and date is
-		// deferred (date.md §6).
-		return newError(FeatureNotSupported, "casting from a date type is not supported yet")
-	case ValTimestamp, ValTimestamptz:
-		// A cast from a timestamp or a timestamptz to anything but text, bpchar, the datetime types
-		// and itself is deferred (timestamp.md §3).
-		return newError(FeatureNotSupported, "casting from a timestamp type is not supported yet")
-	}
-	panic("BUG: no cast refusal for this value kind")
-}
-
 // inlineCastNode is a cast of operand into h, a built-in type with no scalar member whose values are
 // inline (json, jsonb; builtin-registration.md §3.6 item 5): the reCast node castIntoEntry evaluates.
 func inlineCastNode(h *hostTypeEntry, operand *rExpr) *rExpr {
@@ -1468,7 +1435,7 @@ const (
 
 // resolveHostArrayCast completes an element-wise array cast with a host element on either side:
 // a registered cast of the element pair (any context — this is an explicit cast), else
-// text[] → H[] by the input or H[] → text[] by the output, else 42804 (host-types.md §5).
+// text[] → H[] by the input or H[] → text[] by the output, else no cast, 42846 (host-types.md §5).
 func resolveHostArrayCast(s *scope, from resolvedType, elemCol colType, to resolvedType, node *rExpr, params *paramTypes) (*rExpr, error) {
 	reg := hostRegistryOf(s)
 	src, ok1 := sigOfResolved(from)
@@ -1496,7 +1463,7 @@ func resolveHostArrayCast(s *scope, from resolvedType, elemCol colType, to resol
 		// scalar element cast.
 		return node, nil
 	}
-	return nil, typeError(fmt.Sprintf("cannot cast %s[] to %s[]", rtName(from), rtName(to)))
+	return nil, castMissingError(resolvedType{kind: rtArray, elem: &from}, rtName(to)+"[]")
 }
 
 // setHostElemCall makes the element-wise array cast node convert each element by the registered

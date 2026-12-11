@@ -33,19 +33,26 @@ func TestRuntimeTextToStringNativeGrammarDivergences(t *testing.T) {
 	}
 }
 
-func TestForbiddenSourceToStringNativeIs42804(t *testing.T) {
+func TestUnbuiltPostgreSQLCastIs0A000(t *testing.T) {
 	t.Parallel()
-	// No integer → interval / timestamp / bytea cast exists: jed's strict-matrix 42804 (PG 42846).
-	db := dbWith(t, "CREATE TABLE t (id i32 PRIMARY KEY)")
+	// A cast PostgreSQL has and jed has not built is a deferral (0A000), not a missing cast (42846,
+	// suites/cast/missing_cast.test): PostgreSQL 18's integer ⇄ bytea, jsonb → boolean / a number,
+	// runtime text → a range, and an element pair with a cast the element-wise cast does not run.
+	db := dbWith(t, "CREATE TABLE t (id i32 PRIMARY KEY, s text, jb jsonb, by bytea)",
+		`INSERT INTO t VALUES (1, '[1,2)', '1', '\x01')`)
 	for _, sql := range []string{
-		"SELECT 1::interval",
-		"SELECT CAST(1 + 1 AS timestamp)",
-		"SELECT 1::timestamptz",
 		"SELECT 1::bytea",
-		"SELECT (DATE '2024-01-01')::interval",
+		"SELECT id::i64::bytea FROM t",
+		"SELECT by::i32 FROM t",
+		"SELECT jb::boolean FROM t",
+		"SELECT jb::i32 FROM t",
+		"SELECT jb::decimal FROM t",
+		"SELECT s::int4range FROM t",
+		"SELECT ARRAY[by]::i64[] FROM t",
+		"SELECT ARRAY[DATE '2024-01-01']::timestamp[]",
 	} {
-		if code := paramErrCode(t, db, sql); code != "42804" {
-			t.Fatalf("%s: got %s, want 42804", sql, code)
+		if code := paramErrCode(t, db, sql); code != "0A000" {
+			t.Fatalf("%s: got %s, want 0A000", sql, code)
 		}
 	}
 }

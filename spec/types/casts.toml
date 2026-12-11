@@ -22,10 +22,10 @@
 # `<nonzero>::int::boolean` -> true (any nonzero, including negative). There is NO bool<->int2
 # and NO bool<->int8 cast in PG (`true::smallint` / `1::bigint::boolean` are errors), so jed
 # admits ONLY (boolean, i32) and (i32, boolean). Every other boolean<->integer pair (boolean
-# <-> i16, boolean <-> i64) is NOT in the matrix, so it is FORBIDDEN: jed reports a 42804
-# datatype mismatch (`cannot cast boolean to i16` / `cannot cast i64 to boolean`), where PG
-# reports 42846 (cannot_coerce) — a documented divergence, jed's standing convention for a
-# forbidden cast pair (per-core unit tests, not the oracle corpus). boolean is NOT implicitly
+# <-> i16, boolean <-> i64) is NOT in the matrix, so it has no cast: 42846 cannot_coerce
+# (`cannot cast type boolean to i16` / `cannot cast type i64 to boolean`), as PostgreSQL — every
+# explicit cast of a pair not in this file is 42846 (../design/types.md §5; a pair PostgreSQL casts
+# that jed has not built is 0A000; cast/missing_cast.test). boolean is NOT implicitly
 # or assignment-castable to/from any integer (PG's contexts are `e` explicit): `INSERT INTO
 # int_col VALUES (true)` stays 42804 and `int_col = true` has no operator (42883).
 #
@@ -45,7 +45,8 @@
 #                  live in the PG-clean oracle corpus and are covered by per-core unit tests.
 # bytea's other casts: the runtime text -> bytea cast (the `\x` hex input per row) is in the runtime
 # text -> string-native section below and bytea -> text in the any-scalar -> text section; every other
-# source or target is a forbidden pair (42804).
+# source or target has no cast (42846), except PostgreSQL 18's bytea <-> i16/i32/i64, not built yet
+# (0A000).
 #
 # timestamp / timestamptz / date (scalars.toml) — the CROSS-FAMILY datetime cast matrix LANDED with
 # the tz conversion slice (../design/timezones.md §9.3): the six explicit (timestamp, timestamptz,
@@ -61,14 +62,14 @@
 # text -> timestamptz reads an offset-less string in the SESSION zone), and datetime -> text is part
 # of the any-scalar -> text section at the end of this file (timestamptz renders in the SESSION zone).
 # timestamp/timestamptz/date <-> interval does not exist (interval is a span, not an instant; PG has
-# no such cast either) — a forbidden pair (42804).
+# no such cast either) — no cast (42846).
 #
 # interval (scalars.toml): a single-quoted string lands in an interval column by LITERAL ADAPTATION
 # (parsed in an interval context), and the `INTERVAL '...'` keyword literal names the type directly.
 # The RUNTIME text -> interval cast is the (text, interval) row in the runtime text -> string-native
 # section below; interval -> interval is the identity (implied, like every identity pair); interval
 # -> text is in the any-scalar -> text section at the end of this file. Every other cast into or out
-# of interval is a forbidden pair (42804) (../design/interval.md §6).
+# of interval has no cast (42846) (../design/interval.md §6).
 #
 # STRING-LITERAL coercion is the one (text -> T) cast admitted ahead of the general cast slice,
 # and it is NOT a (from, to) pair in this matrix because its source is a string LITERAL, not the
@@ -89,8 +90,8 @@
 # as the scalar -> text casts below — INSERT INTO text_col VALUES (arr) stays 42804). (3) element-wise
 # array -> other-element-array: each element through the SCALAR cast defined HERE (so the admitted
 # element pairs are exactly numeric<->numeric, text->numeric/boolean/uuid, boolean<->i32,
-# any scalar->text, uuid<->bytea — this file is the source of truth); a forbidden scalar element pair
-# is 42804 (PG 42846), a composite-element array cast 0A000. The element cast reuses each scalar pair's
+# any scalar->text, uuid<->bytea — this file is the source of truth); a scalar element pair with no
+# cast is 42846 (as PG), a composite-element array cast 0A000. The element cast reuses each scalar pair's
 # rule below (typmod-free — an array type takes no modifier), so it inherits their 22003/22P02 traps.
 #
 # mode:
@@ -416,7 +417,7 @@ overflow_error = "22003"
 # bool -> i32: true -> 1, false -> 0. Never overflows (1/0 always fit i32). i32 -> bool: 0 ->
 # false, any NONZERO (including negative) -> true. Never traps. NULL -> NULL either way. PG ties
 # both casts to int4 alone, so there is deliberately no bool<->i16 / bool<->i64 row (those pairs
-# are a forbidden 42804 — the header block). Matches PostgreSQL `pg_cast`: bool->int4 `e`,
+# have no cast, 42846 — the header block). Matches PostgreSQL `pg_cast`: bool->int4 `e`,
 # int4->bool `e`.
 [[cast]]
 from = "boolean"
@@ -738,7 +739,7 @@ mode = "explicit"
 # through the same parser the '…'::jsonpath literal uses (jsonpath.md §1) and yields the canonical
 # path text, as PostgreSQL's jsonpath_in; a malformed path traps 42601 per row (PG's syntax-error
 # class for a bad path, as for the literal). The compile is metered per byte (jsonpath.md §7).
-# Any other source -> jsonpath is a forbidden pair, reported as 42846 (cannot_coerce) like PG.
+# Any other source -> jsonpath has no cast (42846 cannot_coerce, as for every type).
 [[cast]]
 from = "text"
 to = "jsonpath"
@@ -1029,7 +1030,7 @@ overflow_error = "42601"
 # unit). interval -> time keeps the micros field modulo a day (floor modulo; months and days ignored);
 # time -> interval is the span since midnight. PostgreSQL makes timestamp/timestamptz/interval ->
 # time ASSIGNMENT casts and time -> interval IMPLICIT; jed keeps every cross-family datetime cast
-# explicit (time.md §9). date <-> time and every other pair are forbidden (42804).
+# explicit (time.md §9). date <-> time and every other pair have no cast (42846).
 [[cast]]
 from = "text"
 to = "time"

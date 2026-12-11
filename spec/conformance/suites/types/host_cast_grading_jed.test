@@ -82,8 +82,8 @@ SELECT a FROM w ORDER BY id
 #-3
 NULL
 
-# Only the implicit and assignment casts exist: wide32 → wide16 has none (42804).
-statement error 42804
+# Only the implicit and assignment casts exist: wide32 → wide16 has none (42846).
+statement error 42846
 SELECT CAST(b AS wide16) FROM w
 
 # The cast is the kernel's built-in node, rendered by the kernel's name.

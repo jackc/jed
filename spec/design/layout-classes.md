@@ -1359,7 +1359,7 @@ leaves open:
    `UPDATE … SET`, `ON CONFLICT DO UPDATE`, `MERGE … UPDATE` and an `INSERT … SELECT` list it is an
    expression (an integer literal is `i32` if it fits, else `i64`, [types.md](types.md) §6), so it
    stores through a registered cast from its type as a typed value of that type does. On reopen without the cast, an index expression containing it no longer resolves:
-   a read that would use the index skips it, and a write that would maintain it is the cast's `42804`
+   a read that would use the index skips it, and a write that would maintain it is the cast's `42846`
    (the function at another version or component is `XX002`, as for a call). One gap is shared
    with every registered cast: an element-wise array cast's function is neither recorded nor
    volatility-checked in an index expression or `CHECK` (the walk sees only call nodes), a
@@ -1368,8 +1368,8 @@ leaves open:
    results, errors, plans, `EXPLAIN` and cost are those of today for every statement over built-in
    types, with or without host casts registered, apart from the statements a new cast makes
    succeed. A built-in pair with no entry stays the error it is today until a host registers one:
-   `42804`, `42846` for a `jsonpath` target, and `0A000` (*casting from T is not supported yet*) for
-   a numeric target from `bytea`, `uuid`, a timestamp, `date`, `interval` or a json type.
+   `42846`, as PostgreSQL (`0A000` for a pair PostgreSQL casts and jed has not built,
+   [types.md](types.md) §5; builtin-registration.md §7 step 6c item 6, 6a).
 7. **Coverage.** A corpus file over the test extension's casts between built-in types (an
    `explicit` one and an `assignment` one: `CAST`, `::`, `INSERT`/`UPDATE` stores, an array of the
    pair, a typmod'd target, an index expression that persists the dependency, and the statements

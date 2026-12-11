@@ -3,8 +3,8 @@
 # admits exactly two pairs: boolean → i32 (true → 1, false → 0) and i32 → boolean (0 → false, any
 # NONZERO incl. negative → true). NULL → NULL either way; boolean → boolean is the identity. An
 # integer LITERAL operand of a boolean target is an i32 (CAST(5 AS boolean) / 5::boolean), as in
-# PG (types.md §6). The forbidden bool⇄i16 / bool⇄i64 pairs (jed 42804, PG 42846) are a documented
-# divergence and live in the per-core unit tests, not this oracle corpus.
+# PG (types.md §6). The bool⇄i16 / bool⇄i64 pairs have no cast (42846, as PG):
+# cast/missing_cast.test.
 # Format + the `requires` gate: ../../../design/conformance.md.
 # requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, types.i32, types.boolean, types.boolean_storable, cast.explicit, cast.operator, cast.bool_int, expr.arithmetic, error.overflow_trap
 

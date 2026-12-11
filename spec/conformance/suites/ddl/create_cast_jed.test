@@ -20,12 +20,12 @@ CREATE CAST (json AS i64) WITH FUNCTION json_size(json)
 statement error 42501
 CREATE CAST (jsonb AS i64) WITH FUNCTION jsonb_count(jsonb) AS IMPLICIT
 
-statement error 0A000
+statement error 42846
 SELECT CAST('[1, 2, 3]'::json AS i64)
 
 # ---- an explicit cast ---------------------------------------------------------------------------------
 
-statement error 0A000
+statement error 42846
 SELECT CAST('#5'::ord32 AS i64)
 
 statement ok
@@ -277,5 +277,5 @@ DROP CAST (ord16 AS i16)
 statement ok
 DROP CAST (ord32 AS i64)
 
-statement error 0A000
+statement error 42846
 SELECT CAST('#5'::ord32 AS i64)

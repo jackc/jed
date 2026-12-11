@@ -37,7 +37,7 @@ type engineCodec struct {
 	// values keep, a string-valued one's held and stored as the varbytes class's body
 	// (layout-classes.md §13.7 7g, 7j; builtin-registration.md §3.6 item 5).
 	valueKind ValueKind
-	// sessionInput, castIdentityBare and castRefusal are a codec's cast rules (builtin-registration.md
+	// sessionInput and castIdentityBare are a codec's cast rules (builtin-registration.md
 	// §3.6 item 5), its entry's, which the host cast branch and every literal read take.
 	// sessionInput is the input a cast or a literal reads under the session: jsonpath_in compiles
 	// under the session's casing table (jsonpath.md §2.3), and a per-row cast passes its meter, which
@@ -53,9 +53,6 @@ type engineCodec struct {
 	// castIdentityBare: a cast of a value of the type into the type is its operand, with no cast node
 	// (PostgreSQL's), where an inline built-in's otherwise keeps its node (its cost).
 	castIdentityBare bool
-	// castRefusal is the SQLSTATE of a cast into the type from a source with no cast: 0 for jed's
-	// forbidden-cast 42804, or PostgreSQL's 42846 (jsonpath.md §1).
-	castRefusal SQLState
 	// selectLiteral: a bare string literal an INSERT ... SELECT list projects adapts to a column of
 	// the type, read by its input when the statement is analyzed (grammar.md §24) — the datetime
 	// codecs'. A built-in type whose codec does not say so takes the literal as text (42804) when
@@ -322,9 +319,9 @@ func bindEngineCodec(c *engineCodec) {
 		c.valueKind = ValJSONPath
 		// A cast or a literal compiles under the session's casing table (its like_regex `i` flag
 		// folds the pattern), and a cast's per-row compile is metered as jsonpath_compile (jsonpath.md
-		// §7). As PostgreSQL's: an identity cast is its operand, and a source with no cast is 42846.
+		// §7). As PostgreSQL's, an identity cast is its operand.
 		c.sessionInput = jsonpathSessionInput
-		c.castIdentityBare, c.castRefusal = true, CannotCoerce
+		c.castIdentityBare = true
 	}
 }
 

@@ -45,7 +45,7 @@ SELECT 1 ### 2
 statement error 42883
 SELECT s1(x) FROM t
 
-statement error 0A000
+statement error 42846
 SELECT CAST(ord16(7::i64) AS i64)
 
 statement ok

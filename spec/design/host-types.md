@@ -592,14 +592,13 @@ registers ([layout-classes.md §2](layout-classes.md); `types/host_env_aggregate
 The I/O casts are **immutable** (the host's input and output must be pure, §10). As for every
 cast to text in jed, `H → text` is explicit only ([types.md §5](types.md)). One level down,
 `text[] → H[]` and `H[] → text[]` cast element-wise. Any other cast to or from `H` is `42846`
-unless one is registered (§5.2): a cast to `H` from a type with neither is `42804` *cannot cast X
-to H*, and a cast from `H` to one is `0A000` *casting from H is not supported yet*, the built-in
-`bytea` and `uuid` answers (PostgreSQL says `42846`).
+*cannot cast type X to H* / *… H to T*, as PostgreSQL, unless one is registered (§5.2) — the
+answer for a built-in pair with no cast too (*built in Go 2026-12-11, Rust and TypeScript
+following*; through then a cast to `H` was `42804` and one from `H` `0A000`).
 
-*Decided 2026-12-11, not built* ([builtin-registration.md §7](builtin-registration.md) step 6c item
-6): **C3** — every missing cast is `42846` *cannot cast type S to H* / *… H to T*, as PostgreSQL, in
-both directions and for the built-in types alike (sub-step 6a), retiring the `42804` and `0A000`
-answers above. **C2** — the I/O casts' purity rule relaxes for a type that registers a
+*Decided 2026-12-11* ([builtin-registration.md §7](builtin-registration.md) step 6c item 6):
+**C3** — every missing cast is `42846`, as PostgreSQL, in both directions and for the built-in
+types alike (sub-step 6a, above). **C2** — the I/O casts' purity rule relaxes for a type that registers a
 **session-reading input** (sub-step 6c): its input reads the time zone, casing table or transaction
 clock through the kernel context, the type declares it `stable`, and text → `H` and a literal of `H`
 that consulted the session are then STABLE exactly as `timestamptz`'s are (no plan-cache folding,

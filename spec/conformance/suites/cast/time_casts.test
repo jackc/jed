@@ -5,7 +5,7 @@
 #   timestamptz → time     the session-zone wall clock's time of day; ±infinity → NULL
 #   interval → time        the interval's µs part modulo a day (floor); months and days ignored
 #   time → interval        the time as a span of hours/minutes/seconds
-# date ↔ time is a forbidden pair (42804; PostgreSQL 42846).
+# date ↔ time has no cast (42846, as PostgreSQL).
 # requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.order_by, cast.explicit, cast.string_literal, cast.operator, types.i32, types.text, types.date, types.time, types.interval, types.timestamp, types.timestamptz, types.bpchar, session.timezone
 
 # load-timezone: Asia/Kolkata
@@ -79,14 +79,14 @@ UPDATE bad SET s = 'noon'
 statement error 22007
 SELECT s::time FROM bad
 
-statement error 42804
+statement error 42846
 SELECT DATE '2024-01-15'::time
 
-statement error 42804
+statement error 42846
 SELECT TIME '10:00'::date
 
-statement error 42804
+statement error 42846
 SELECT TIME '10:00'::timestamp
 
-statement error 42804
+statement error 42846
 SELECT 3600::time

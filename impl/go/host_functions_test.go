@@ -2937,16 +2937,16 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	}
 	// jsonpath has no scalar member either: its values stay inline (ValJSONPath), held and stored as
 	// the varbytes class's body, it is not comparable, and its codec gives its cast rules (a session
-	// input, a bare identity cast, the 42846 refusal).
+	// input and a bare identity cast).
 	jpe := jsonpathHostType
 	if !jpe.preloaded() || !jpe.inline || jpe.scalar != scalarNone || jpe.class() != layoutVarbytes ||
 		jpe.internID() != jsonpathHostID || jpe.name != "jsonpath" || preloadedNamed("jsonpath") != jpe || jpe.family != "jsonpath" ||
 		jpe.valueKind != ValJSONPath || jpe.comparable() || jpe.customKey() || jpe.scalarMember() ||
-		jpe.sessionInput == nil || !jpe.castIdentityBare || jpe.castRefusal != CannotCoerce {
+		jpe.sessionInput == nil || !jpe.castIdentityBare {
 		t.Fatalf("jsonpath: entry %+v", jpe)
 	}
-	if jsonHostType.sessionInput != nil || jsonHostType.castIdentityBare || jsonHostType.castRefusal != 0 ||
-		jsonbHostType.sessionInput != nil || jsonbHostType.castIdentityBare || jsonbHostType.castRefusal != 0 {
+	if jsonHostType.sessionInput != nil || jsonHostType.castIdentityBare ||
+		jsonbHostType.sessionInput != nil || jsonbHostType.castIdentityBare {
 		t.Fatal("json or jsonb has jsonpath's cast rules")
 	}
 	if c, pref := jpe.categoryPair(); c != 'U' || pref {
@@ -3138,7 +3138,7 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 		"SELECT DISTINCT a FROM t": "42883", "SELECT '$.a'::jsonpath = '$.a'::jsonpath": "42883",
 		"SELECT h = b FROM t": "42883", "SELECT b = h FROM t": "42883",
 		"UPDATE t SET a = h": "42804", "UPDATE t SET b = h": "42804", "UPDATE t SET h = a": "42804", "UPDATE t SET h = b": "42804",
-		"SELECT h::json FROM t": "42804", "SELECT b::hv FROM t": "42804",
+		"SELECT h::json FROM t": "42846", "SELECT b::hv FROM t": "42846",
 	} {
 		wantErr(t, s, q, code)
 	}

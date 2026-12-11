@@ -3191,8 +3191,8 @@ error (jed has no `:name` host parameters, array slices, or `psql` meta-syntax �
 a colon). See [grammar.ebnf](../grammar/grammar.ebnf) `double_colon`.
 
 **No divergence of its own.** `::` adds no behavior; it only adds the spelling. Any divergence
-of a cast from PostgreSQL (a forbidden pair is `42804` where PG says `42846`, the to-text casts are
-explicit-only, [types.md](types.md) §5) is the same for both spellings.
+of a cast from PostgreSQL (the to-text casts are explicit-only, [types.md](types.md) §5) is the same
+for both spellings.
 
 ## 38. Composite field selection (`(expr).field` / `(expr).*`)
 
