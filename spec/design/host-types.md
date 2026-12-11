@@ -738,8 +738,9 @@ a call where it is evaluated. `mod(a, b)` is the `%` operator's resolution, so i
 operand does. When the name has host functions, they are tried between the two resolutions, as a
 built-in operator's host operators are (extensibility.md §4.2 *A name a dedicated resolver owns*):
 a host `date_trunc(label, timestamp)` would take `date_trunc(label_col, ts)` before the conversion.
-The same order holds for a name whose dedicated resolver has catalog rows (`lower`, `upper`, the
-array, range and regex functions): with no host function of the call's name and arity, a host
+The same order holds for a name whose dedicated resolver has catalog rows (`lower`, `upper` until
+their resolver retires — in Go they are signatures, [builtin-registration.md](builtin-registration.md)
+§7 step 6c item 4 — the array, range and regex functions): with no host function of the call's name and arity, a host
 argument converts into the rows' slots before the resolver runs (*A built-in function's slot*,
 above); with one, the resolver runs over the arguments as written, then the host functions, then
 the resolver over the converted arguments, so a host `lower(icase)` leaves `lower(label_col)` the

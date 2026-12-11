@@ -24,7 +24,6 @@ const (
 	hookIDVariadicAny
 	hookIDMakeInterval
 	hookIDMakeDatetime
-	hookIDLowerUpper
 	hookIDTimezone
 	hookIDDateTrunc
 	hookIDJSONbSet
@@ -63,7 +62,6 @@ var resolverHookIDs = map[string]resolverHookID{
 	"resolve_variadic_any":      hookIDVariadicAny,
 	"resolve_make_interval":     hookIDMakeInterval,
 	"resolve_make_datetime":     hookIDMakeDatetime,
-	"resolve_lower_upper":       hookIDLowerUpper,
 	"resolve_timezone":          hookIDTimezone,
 	"resolve_date_trunc":        hookIDDateTrunc,
 	"resolve_jsonb_set":         hookIDJSONbSet,
@@ -153,8 +151,6 @@ func runScalarHook(id resolverHookID, s *scope, fc *funcCallExpr, ag *aggCtx, pa
 		return resolveMakeInterval(s, fc, ag, params)
 	case hookIDMakeDatetime:
 		return resolveMakeTimestamp(s, fc.Name, fc, ag, params)
-	case hookIDLowerUpper:
-		return hookLowerUpper(s, fc, ag, params)
 	case hookIDTimezone:
 		return hookTimezone(s, fc, ag, params)
 	case hookIDDateTrunc:
@@ -239,16 +235,6 @@ func hookVariadicAny(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 		return nil, resolvedType{}, err
 	}
 	return resolveVariadicFunc(s, fc, ag, params)
-}
-
-// hookLowerUpper types lower / upper, overloaded across the range accessors (range → element) and
-// the text casing functions (text → text, collation.md §16): the one argument resolves once and its
-// type picks the overload (functions.md §9).
-func hookLowerUpper(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	if err := noNamedNoStar(fc); err != nil {
-		return nil, resolvedType{}, err
-	}
-	return resolveLowerUpper(s, fc.Name, fc, ag, params)
 }
 
 // hookTimezone types timezone(zone, value), the desugar of `value AT TIME ZONE zone` (grammar.md

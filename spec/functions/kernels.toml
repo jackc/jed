@@ -4595,6 +4595,36 @@ errors = []
 cost = "operator_eval"
 builtin = [{ name = "range_intersect", families = ["anyrange", "anyrange"] }]
 
+# range_lower: lower(anyrange): the lower bound at the range's element type, NULL when the range is empty
+# or unbounded there (range-functions.md §1).
+[[kernel]]
+name = "range_lower"
+args = [{ polymorphic = "anyrange" }]
+result = { polymorphic = "anyelement" }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "lower", families = ["anyrange"] }]
+cores = ["go"]
+
+# range_upper: upper(anyrange): the upper bound at the range's element type, NULL when the range is empty
+# or unbounded there (range-functions.md §1).
+[[kernel]]
+name = "range_upper"
+args = [{ polymorphic = "anyrange" }]
+result = { polymorphic = "anyelement" }
+volatility = "immutable"
+strict = true
+traps = false
+preserves_equality = true
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "upper", families = ["anyrange"] }]
+cores = ["go"]
+
 # bytea_concat: bytea || bytea: the bytes appended; a growth kernel (cost.md §8.1).
 [[kernel]]
 name = "bytea_concat"
@@ -6343,6 +6373,7 @@ name = "resolve_lower_upper"
 call = "scalar"
 functions = ["lower", "upper"]
 retires = "catalog rows resolved as signatures (an anyrange slot beside the text overload, step 3a)"
+cores = ["rust", "ts"]
 
 [[resolver_hook]]
 name = "resolve_timezone"

@@ -401,6 +401,11 @@ func operatorRowBinders(arith func(binaryOp) kernelBinder, neg kernelBinder) map
 			return &rExpr{kind: reRangeSetOp, rsop: op, sargs: []*rExpr{c.arg(0), c.arg(1)}}, nil
 		}
 	}
+	rangeFn := func(f rangeFunc) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reRangeFunc, rfunc: f, sargs: []*rExpr{c.arg(0)}}, nil
+		}
+	}
 	m := map[string]kernelBinder{
 		"boolean_and": connective(reAnd),
 		"boolean_or":  connective(reOr),
@@ -433,6 +438,9 @@ func operatorRowBinders(arith func(binaryOp) kernelBinder, neg kernelBinder) map
 		"range_union":             rangeSetOp(rsoUnion),
 		"range_difference":        rangeSetOp(rsoDifference),
 		"range_intersect":         rangeSetOp(rsoIntersect),
+		// The range accessors (builtin-registration.md §7 step 6c item 4).
+		"range_lower": rangeFn(rfLower),
+		"range_upper": rangeFn(rfUpper),
 	}
 	// The comparisons, one kernel per family and operator.
 	cmps := []struct {

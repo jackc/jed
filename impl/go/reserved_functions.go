@@ -44,7 +44,8 @@ func reservedExactForm(forms []hostCallForm, tys []resolvedType) int {
 }
 
 // entryAdmitsExactly reports whether function e's slots each admit the type of tys at no conversion:
-// a family slot any of its members, an exact slot its own type.
+// a family slot any of its members, an exact slot its own type, a polymorphic slot a typed argument
+// of its kind, the slots binding one type variable (matchPoly; lower(anyrange), §7 step 6c item 4).
 func entryAdmitsExactly(e *hostFuncEntry, tys []resolvedType) bool {
 	if len(e.argTypes) != len(tys) {
 		return false
@@ -57,16 +58,55 @@ func entryAdmitsExactly(e *hostFuncEntry, tys []resolvedType) bool {
 		}
 		return true
 	}
+	poly := 0
 	for i, sl := range e.slots {
-		if sl.kind == slotFamily {
+		switch {
+		case sl.kind == slotFamily:
 			if !familyMatches(sl.family, tys[i]) {
 				return false
 			}
-		} else if !sigMatchesExactly(sl.sig, tys[i]) {
+		case sl.polymorphic():
+			if !polySlotAdmits(sl.kind, tys[i]) {
+				return false
+			}
+			poly++
+		case !sigMatchesExactly(sl.sig, tys[i]):
 			return false
 		}
 	}
+	if poly > 1 {
+		_, ok := matchPoly(entryFamilies(e), tys)
+		return ok
+	}
 	return true
+}
+
+// polySlotAdmits reports a typed argument of type t of a polymorphic slot's kind: a range for
+// anyrange, an array for anyarray, an enum for anyenum, any type for anyelement.
+func polySlotAdmits(k hostSlotKind, t resolvedType) bool {
+	switch k {
+	case slotAnyRange:
+		return t.kind == rtRange
+	case slotAnyArray, slotAnyCompatibleArray:
+		return t.kind == rtArray
+	case slotAnyEnum:
+		return t.kind == rtEnum
+	}
+	return t.kind != rtNull
+}
+
+// entryFamilies is reserved function e's slots as catalog families (matchPoly's spelling): a
+// polymorphic slot's pseudo-type, another slot's family.
+func entryFamilies(e *hostFuncEntry) []string {
+	fams := make([]string, len(e.slots))
+	for i, sl := range e.slots {
+		if sl.polymorphic() {
+			fams[i] = polymorphicSlotName(sl.kind)
+		} else {
+			fams[i] = slotFamilyName(e, i)
+		}
+	}
+	return fams
 }
 
 // sigMatchesExactly reports an argument of type t filling a slot of type sig as written.
@@ -94,10 +134,14 @@ func reservedCoercions(c coercedCandidate, tys []resolvedType) coercedCandidate 
 }
 
 // slotFamilyName is the catalog family reserved function e's slot i stands for: a family slot's
-// family, an exact slot's type's.
+// family, an exact slot's type's; "" for a polymorphic slot, which an unknown argument does not
+// adopt a family of.
 func slotFamilyName(e *hostFuncEntry, i int) string {
 	if e.slots != nil && e.slots[i].kind == slotFamily {
 		return e.slots[i].family
+	}
+	if e.slots != nil && e.slots[i].polymorphic() {
+		return ""
 	}
 	if e.slots != nil {
 		return argFamily(e.slots[i].sig.resolved())
@@ -136,6 +180,20 @@ func bindReservedCall(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*rEx
 	epoch := fc.Name == "date_part" && len(rargs) > 0 && rargs[0].kind == reConstText && strings.EqualFold(rargs[0].cText, "epoch")
 	params.nonimmutable = params.nonimmutable || (e.volatility != VolatilityImmutable && !epoch)
 	params.attemptUnsafe = params.attemptUnsafe || e.volatility == VolatilityVolatile
+	if e.generic() && e.rule.kind == resultPoly {
+		// A polymorphic result is the type its slots bind (lower(anyrange) → the element type).
+		elem, _ := matchPoly(entryFamilies(e), tys)
+		rt, err := polyResultType(polymorphicSlotName(e.rule.poly), elem)
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		st, _ := resolvedToScalar(rt)
+		node, err := engineKernelBinders[e.ekernel.name](kernelCall{k: e.ekernel, args: rargs, tys: tys, result: st, s: s, params: params})
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		return node, rt, nil
+	}
 	result := reservedResult(e, tys)
 	node, err := engineKernelBinders[e.ekernel.name](kernelCall{k: e.ekernel, args: rargs, tys: tys, result: result, s: s, params: params})
 	if err != nil {

@@ -2055,6 +2055,20 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           with implicit casts to two integer types beside an integer (`mod(i16_col, twin_col)`)
           resolves by the coercion pass's cheaper cast where PostgreSQL's `func_select_candidate`
           finds it ambiguous (`42725`) and the hook's `%` finds no operator (`42883`).
+        - **`resolve_width_bucket` keeps its hook.** Registered as PostgreSQL's
+          `width_bucket(numeric, numeric, numeric, int4)` and `width_bucket(float8, float8, float8,
+          int4)` (jed's integer count of any width), the four-argument form differs from the hook
+          only in a `$N` beside a typed bound taking the slot's type (8 of 2,524 calls), but
+          `width_bucket(NULL, NULL, NULL, NULL)` ties the two rows (`42725`) where the corpus
+          (`expr/numeric_resolver_coercion.test`) and PostgreSQL (`float8`, the numeric category's
+          preferred type) resolve it; and the array-threshold form's element comparison and
+          collation are resolve-time state.
+        - **`resolve_lower_upper` retired (Go).** `lower(anyrange)` / `upper(anyrange)` → the
+          element type register beside `lower(text)` through the new kernels `range_lower` and
+          `range_upper`; the reserved function path now takes a polymorphic slot and result (an
+          exact match binds the slots' type variable as `matchPoly` does, the result is the bound
+          `anyelement` / `anyarray` / `anyrange`, an unknown argument in a polymorphic slot adopts
+          no family). The cross-check finds no difference in 4,324 calls (4,900 with host types).
      5. **Non-role `scalarType` members retire** (§3.6 item 5), one type at a time once no row
         names it as a token: `uuid` and `bytea` first (their `bytes(n)` and `varbytes` carrier jobs
         move to the class), then `json`, `jsonb`, `jsonpath`, `date`, `time`, `timestamp`,

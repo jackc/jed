@@ -224,7 +224,8 @@ end
 # per catalog.toml kind = "function" row a scalar kernel names, in catalog order, as the public
 # registration naming that kernel spells it — [name, argument types, result, kernel]. A row the
 # kernel names by its families is one registration over the row's slots (a family of several
-# members as a family slot, family:integer; a one-member family as its type); a row whose kernels
+# members as a family slot, family:integer; a one-member family as its type; a pseudo-type,
+# lower(anyrange), as itself); a row whose kernels
 # name exact argument types (abs(integer), to_char(integer, text)) is one registration per type
 # tuple, as PostgreSQL has abs(int2), abs(int4) and abs(int8). A promoted result is the family
 # slot's type (promoted), or with none the tuple's higher-ranked member (gcd(i16, i32) is i32, as the
@@ -236,7 +237,11 @@ def reserved_functions
     scalars.each { |t| members[t["family"]] << t["id"] }
     family_of = scalars.to_h { |t| [t["id"], t["family"]] }
     rank = scalars.each_with_index.to_h { |t, i| [t["id"], i] }
-    slot = ->(fam) { members[fam].length > 1 ? "family:#{fam}" : members[fam].fetch(0) }
+    slot = lambda do |fam|
+      next fam if fam.start_with?("any") # a polymorphic pseudo-type (lower(anyrange))
+
+      members[fam].length > 1 ? "family:#{fam}" : members[fam].fetch(0)
+    end
     rows = catalog_rows.select { |o| o["kind"] == "function" }
     rows.flat_map do |row|
       fams = row["arg_families"]
