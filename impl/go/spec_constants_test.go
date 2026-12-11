@@ -595,18 +595,18 @@ func TestRegistryCoversCatalog(t *testing.T) {
 			continue
 		}
 		if builtinTier().isRangeFunc(o.Name) {
-			// range_merge is the SET range function (range-functions.md §4): result `anyrange`, and NO
-			// scalar accessor kernel (the resolver emits a reRangeSetOp node, evaluated by
-			// evalRangeSetOp), so it skips rangeFuncID and the accessor result check.
+			// range_merge is the SET range function (range-functions.md §4): result `anyrange`, its
+			// kernel binding a reRangeSetOp node, evaluated by evalRangeSetOp, so it skips the accessor
+			// result check.
 			if o.Name == "range_merge" {
 				if o.Result != "anyrange" {
 					t.Fatalf("range_merge result code %s", o.Result)
 				}
 				continue
 			}
-			// A polymorphic range accessor (range-functions.md §1): its kernel id comes from
-			// rangeFuncID and its result is a reserved poly code (anyelement) or a scalar id (boolean).
-			_ = rangeFuncID(o.Name) // panics if the name has no kernel id
+			// A polymorphic range accessor (range-functions.md §1): its kernel is range_<name>
+			// (kernels.toml; verify.rb check 27) and its result is a reserved poly code (anyelement) or
+			// a scalar id (boolean).
 			if _, ok := scalarTypeFromName(o.Result); o.Result != "anyelement" && !ok {
 				t.Fatalf("range function %s has unhandled result code %s", o.Name, o.Result)
 			}

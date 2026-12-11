@@ -33,7 +33,6 @@ const (
 	hookIDEnumSupport
 	hookIDArrayText
 	hookIDArray
-	hookIDRange
 	hookIDRangeConstructor
 	hookIDRegexp
 	hookIDGcdLcm
@@ -71,7 +70,6 @@ var resolverHookIDs = map[string]resolverHookID{
 	"resolve_enum_support":      hookIDEnumSupport,
 	"resolve_array_text":        hookIDArrayText,
 	"resolve_array":             hookIDArray,
-	"resolve_range":             hookIDRange,
 	"resolve_range_constructor": hookIDRangeConstructor,
 	"resolve_regexp":            hookIDRegexp,
 	"resolve_gcd_lcm":           hookIDGcdLcm,
@@ -169,8 +167,6 @@ func runScalarHook(id resolverHookID, s *scope, fc *funcCallExpr, ag *aggCtx, pa
 		return hookArrayText(s, fc, ag, params)
 	case hookIDArray:
 		return hookArray(s, fc, ag, params)
-	case hookIDRange:
-		return hookRange(s, fc, ag, params)
 	case hookIDRangeConstructor:
 		return hookRangeConstructor(s, fc, ag, params)
 	case hookIDRegexp:
@@ -337,14 +333,6 @@ func hookArray(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rEx
 		return nil, resolvedType{}, err
 	}
 	return resolveArrayFunc(s, fc, ag, params)
-}
-
-// hookRange types the polymorphic range functions (range-functions.md §1, §4).
-func hookRange(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	if err := rejectNamed(fc.Name, fc.ArgNames); err != nil {
-		return nil, resolvedType{}, err
-	}
-	return resolveRangeFunc(s, fc, ag, params)
 }
 
 // hookRangeConstructor types a range constructor (range-functions.md §2): a call whose name is a

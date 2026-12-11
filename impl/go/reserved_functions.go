@@ -81,6 +81,68 @@ func entryAdmitsExactly(e *hostFuncEntry, tys []resolvedType) bool {
 	return true
 }
 
+// hasPolySlot reports a reserved function with a polymorphic slot.
+func hasPolySlot(e *hostFuncEntry) bool {
+	for _, sl := range e.slots {
+		if sl.polymorphic() {
+			return true
+		}
+	}
+	return false
+}
+
+// settleReservedPoly binds reserved function e's polymorphic slots over the call's arguments (types
+// tys, nodes rargs, both rewritten) as the polymorphic built-ins always have (functions.md §9.1): the
+// typed arguments bind the type variable (matchPoly); an unknown one — a bare NULL, an untyped $N or
+// a bare string literal a slot does not take as text (range_merge(r, '[1,2)')) — then adopts the
+// bound type, and with none bound the call is 42804 (polyUnknownElem). It returns the element type.
+func settleReservedPoly(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*rExpr, tys []resolvedType, params *paramTypes) (*resolvedType, error) {
+	fams := entryFamilies(e)
+	var literal []bool
+	for i, sl := range e.slots {
+		if !sl.polymorphic() || tys[i].kind == rtNull || polySlotAdmits(sl.kind, tys[i]) {
+			continue
+		}
+		if a := fc.Args[i]; a.Kind == exprLiteral && a.Literal != nil && a.Literal.Kind == literalText {
+			if literal == nil {
+				literal = make([]bool, len(tys))
+			}
+			literal[i], tys[i] = true, resolvedType{kind: rtNull}
+		}
+	}
+	elem, ok := matchPoly(fams, tys)
+	if !ok {
+		return nil, noFuncOverload(fc.Name)
+	}
+	elem, err := polyUnknownElem(s, fc, fams, elem, rargs, tys, params)
+	if err != nil {
+		return nil, err
+	}
+	for i := range literal {
+		if !literal[i] {
+			continue
+		}
+		var bound resolvedType
+		switch e.slots[i].kind {
+		case slotAnyRange:
+			bound = resolvedType{kind: rtRange, elem: elem}
+		case slotAnyArray, slotAnyCompatibleArray:
+			bound = resolvedType{kind: rtArray, elem: elem}
+		default:
+			return nil, noFuncOverload(fc.Name)
+		}
+		r, t, ok, err := adoptContainerParam(s, *fc.Args[i], bound, params)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, noFuncOverload(fc.Name)
+		}
+		rargs[i], tys[i] = r, t
+	}
+	return elem, nil
+}
+
 // polySlotAdmits reports a typed argument of type t of a polymorphic slot's kind: a range for
 // anyrange, an array for anyarray, an enum for anyenum, any type for anyelement.
 func polySlotAdmits(k hostSlotKind, t resolvedType) bool {
@@ -157,6 +219,14 @@ func slotFamilyName(e *hostFuncEntry, i int) string {
 // the argument types and the result type e's rule decides, as the registration's kernel computes it
 // (builtin-registration.md §7 step 6c item 3).
 func bindReservedCall(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*rExpr, tys []resolvedType, literals []bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	var elem *resolvedType
+	poly := hasPolySlot(e)
+	if poly {
+		var err error
+		if elem, err = settleReservedPoly(s, fc, e, rargs, tys, params); err != nil {
+			return nil, resolvedType{}, err
+		}
+	}
 	for i := range tys {
 		literal := literals != nil && literals[i]
 		if tys[i].kind != rtNull && !literal {
@@ -182,7 +252,6 @@ func bindReservedCall(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*rEx
 	params.attemptUnsafe = params.attemptUnsafe || e.volatility == VolatilityVolatile
 	if e.generic() && e.rule.kind == resultPoly {
 		// A polymorphic result is the type its slots bind (lower(anyrange) → the element type).
-		elem, _ := matchPoly(entryFamilies(e), tys)
 		rt, err := polyResultType(polymorphicSlotName(e.rule.poly), elem)
 		if err != nil {
 			return nil, resolvedType{}, err

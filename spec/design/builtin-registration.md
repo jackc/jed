@@ -2067,8 +2067,21 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           element type register beside `lower(text)` through the new kernels `range_lower` and
           `range_upper`; the reserved function path now takes a polymorphic slot and result (an
           exact match binds the slots' type variable as `matchPoly` does, the result is the bound
-          `anyelement` / `anyarray` / `anyrange`, an unknown argument in a polymorphic slot adopts
-          no family). The cross-check finds no difference in 4,324 calls (4,900 with host types).
+          `anyelement` / `anyarray` / `anyrange`). The cross-check finds no difference in 4,324
+          calls (4,900 with host types).
+        - **`resolve_range` retired (Go).** `isempty`, `lower_inc`, `upper_inc`, `lower_inf`,
+          `upper_inf` (`anyrange` → `boolean`) and `range_merge(anyrange, anyrange)` register
+          through new `range_<name>` kernels. A reserved call with a polymorphic slot settles its
+          unknown arguments as the polymorphic built-ins always have (functions.md §9.1): the typed
+          arguments bind the type variable, a bare `NULL` or `$N` adopts the bound type, and with
+          none bound the call is `42804`; a bare string literal a polymorphic slot does not take as
+          text (an `anyrange` or `anyarray` slot) is unknown too, adopting the bound range or array
+          type through its input function. 17,296 calls (19,600 with host types, `lower` and
+          `upper` included) differ only where PostgreSQL's outcome is taken, no corpus record
+          moving: `isempty('abc')` is PostgreSQL's `42804` (the hook's `42883`, 136 calls), and a
+          string literal beside a typed range in `range_merge` is read as that range type
+          (`range_merge(r, '[1,5)')` resolves; a malformed one is `22P02` / `22007`; 32 calls)
+          where the hook gave `42883`.
      5. **Non-role `scalarType` members retire** (§3.6 item 5), one type at a time once no row
         names it as a token: `uuid` and `bytea` first (their `bytes(n)` and `varbytes` carrier jobs
         move to the class), then `json`, `jsonb`, `jsonpath`, `date`, `time`, `timestamp`,

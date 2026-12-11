@@ -439,8 +439,14 @@ func operatorRowBinders(arith func(binaryOp) kernelBinder, neg kernelBinder) map
 		"range_difference":        rangeSetOp(rsoDifference),
 		"range_intersect":         rangeSetOp(rsoIntersect),
 		// The range accessors (builtin-registration.md §7 step 6c item 4).
-		"range_lower": rangeFn(rfLower),
-		"range_upper": rangeFn(rfUpper),
+		"range_lower":     rangeFn(rfLower),
+		"range_upper":     rangeFn(rfUpper),
+		"range_isempty":   rangeFn(rfIsEmpty),
+		"range_lower_inc": rangeFn(rfLowerInc),
+		"range_upper_inc": rangeFn(rfUpperInc),
+		"range_lower_inf": rangeFn(rfLowerInf),
+		"range_upper_inf": rangeFn(rfUpperInf),
+		"range_merge":     rangeSetOp(rsoMerge),
 	}
 	// The comparisons, one kernel per family and operator.
 	cmps := []struct {

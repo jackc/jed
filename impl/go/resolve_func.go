@@ -968,55 +968,6 @@ func regexFuncNode(s *scope, rfn regexFunc, flagsIdx int, rargs []*rExpr, params
 	return &rExpr{kind: reRegexFunc, rxFunc: rfn, sargs: rargs, rxProgram: prog}, result, nil
 }
 
-// rangeFuncID is the kernel id for range accessor name (each is single-arity, so the name selects the
-// kernel). Total over the catalog's range-function names (reservedTier.isRangeFunc gates the call).
-func rangeFuncID(name string) rangeFunc {
-	switch name {
-	case "lower":
-		return rfLower
-	case "upper":
-		return rfUpper
-	case "isempty":
-		return rfIsEmpty
-	case "lower_inc":
-		return rfLowerInc
-	case "upper_inc":
-		return rfUpperInc
-	case "lower_inf":
-		return rfLowerInf
-	case "upper_inf":
-		return rfUpperInf
-	default:
-		panic("rangeFuncID: " + name + " is not a catalog range function")
-	}
-}
-
-// resolveLowerUpper resolves lower/upper, overloaded across the range accessors and the text casing
-// functions (functions.md §9, collation.md §16). The single argument resolves once (offering text as
-// the literal-adaptation hint, so a bare NULL / untyped $1 adapts to text — the common case; a typed
-// range keeps its range type and ignores the scalar hint). A text/NULL argument folds case (reCasing,
-// result text); a range argument is the bound accessor (reRangeFunc, result the element type);
-// anything else is 42883 (no overload).
-func resolveLowerUpper(s *scope, name string, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	if len(fc.Args) != 1 {
-		return nil, resolvedType{}, noFuncOverload(name)
-	}
-	textHint := scalarText
-	r, t, err := resolveArg(s, *fc.Args[0], &textHint, ag, params)
-	if err != nil {
-		return nil, resolvedType{}, err
-	}
-	r, t = textOperand(r, t)
-	switch t.kind {
-	case rtText, rtNull:
-		return &rExpr{kind: reCasing, operand: r, casingUpper: name == "upper"}, resolvedType{kind: rtText}, nil
-	case rtRange:
-		return &rExpr{kind: reRangeFunc, rfunc: rangeFuncID(name), sargs: []*rExpr{r}}, *t.elem, nil
-	default:
-		return nil, resolvedType{}, noFuncOverload(name)
-	}
-}
-
 // resolveTimezone resolves timezone(zone, value) — the desugar of `value AT TIME ZONE zone`
 // (timezones.md §6). zone must be text (else 42804); the result family is the OTHER timestamp family
 // of value: timestamptz → timestamp (render the instant locally) and timestamp → timestamptz
@@ -1188,52 +1139,6 @@ func polyUnknownElem(s *scope, fc *funcCallExpr, slots []string, elem *resolvedT
 		tys[i] = t
 	}
 	return elem, nil
-}
-
-// resolveRangeFunc resolves a polymorphic range accessor over the anyrange pseudo-family
-// (range-functions.md §1). Simpler than resolveArrayFunc — the accessors take a single anyrange arg
-// with no anyelement arg, so there is no element-hint literal adaptation. lower/upper resolve to ELEM
-// (the bound type), the rest to boolean.
-func resolveRangeFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	if fc.Star {
-		return nil, resolvedType{}, newError(SyntaxError, "* is only valid as the argument of COUNT")
-	}
-	name := fc.Name
-	desc := reservedOf(s).functionRow(name, len(fc.Args))
-	if desc == nil {
-		return nil, resolvedType{}, noFuncOverload(name)
-	}
-	slots := desc.ArgFamilies
-
-	rargs := make([]*rExpr, len(fc.Args))
-	tys := make([]resolvedType, len(fc.Args))
-	for i := range fc.Args {
-		r, t, err := resolveArg(s, *fc.Args[i], nil, ag, params)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		rargs[i] = r
-		tys[i] = t
-	}
-	elem, matched := matchPoly(slots, tys)
-	if !matched {
-		return nil, resolvedType{}, noFuncOverload(name)
-	}
-	elem, err := polyUnknownElem(s, fc, slots, elem, rargs, tys, params)
-	if err != nil {
-		return nil, resolvedType{}, err
-	}
-	result, err := polyResultType(desc.Result, elem)
-	if err != nil {
-		return nil, resolvedType{}, err
-	}
-	// range_merge(anyrange, anyrange) → anyrange is a SET operation (= union, non-strict), not a scalar
-	// accessor: emit the shared reRangeSetOp node (range-functions.md §4). An element no argument
-	// determines was already 42804 (both args untyped NULL), so the element is bound here.
-	if name == "range_merge" {
-		return &rExpr{kind: reRangeSetOp, rsop: rsoMerge, sargs: rargs}, result, nil
-	}
-	return &rExpr{kind: reRangeFunc, rfunc: rangeFuncID(name), sargs: rargs}, result, nil
 }
 
 // isRangeCtorName reports whether name (exact) is a range CONSTRUCTOR call (range-functions.md

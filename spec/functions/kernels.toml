@@ -4625,6 +4625,91 @@ cost = "operator_eval"
 builtin = [{ name = "upper", families = ["anyrange"] }]
 cores = ["go"]
 
+# range_isempty: isempty(anyrange): whether the range is empty (range-functions.md §1).
+[[kernel]]
+name = "range_isempty"
+args = [{ polymorphic = "anyrange" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "isempty", families = ["anyrange"] }]
+cores = ["go"]
+
+# range_lower_inc: lower_inc(anyrange): whether the lower bound is inclusive (range-functions.md §1).
+[[kernel]]
+name = "range_lower_inc"
+args = [{ polymorphic = "anyrange" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "lower_inc", families = ["anyrange"] }]
+cores = ["go"]
+
+# range_upper_inc: upper_inc(anyrange): whether the upper bound is inclusive (range-functions.md §1).
+[[kernel]]
+name = "range_upper_inc"
+args = [{ polymorphic = "anyrange" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "upper_inc", families = ["anyrange"] }]
+cores = ["go"]
+
+# range_lower_inf: lower_inf(anyrange): whether the lower bound is infinite (range-functions.md §1).
+[[kernel]]
+name = "range_lower_inf"
+args = [{ polymorphic = "anyrange" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "lower_inf", families = ["anyrange"] }]
+cores = ["go"]
+
+# range_upper_inf: upper_inf(anyrange): whether the upper bound is infinite (range-functions.md §1).
+[[kernel]]
+name = "range_upper_inf"
+args = [{ polymorphic = "anyrange" }]
+result = { types = ["boolean"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "upper_inf", families = ["anyrange"] }]
+cores = ["go"]
+
+# range_merge: range_merge(anyrange, anyrange): the smallest range including both, the gap between
+# them included (range-functions.md §4).
+[[kernel]]
+name = "range_merge"
+args = [{ polymorphic = "anyrange" }, { polymorphic = "anyrange" }]
+result = { polymorphic = "anyrange" }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "range_merge", families = ["anyrange", "anyrange"] }]
+cores = ["go"]
+
 # bytea_concat: bytea || bytea: the bytes appended; a growth kernel (cost.md §8.1).
 [[kernel]]
 name = "bytea_concat"
@@ -6434,6 +6519,7 @@ name = "resolve_range"
 call = "scalar"
 functions = ["isempty", "lower_inc", "lower_inf", "range_merge", "upper_inc", "upper_inf"]
 retires = "catalog rows resolved as signatures (anyrange slots, step 3a)"
+cores = ["rust", "ts"]
 
 [[resolver_hook]]
 name = "resolve_range_constructor"
