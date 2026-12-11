@@ -1346,6 +1346,11 @@ func statisticsDistributionEligible(ty dataType) bool {
 	if ty.IsComposite() || ty.IsRecord() || ty.IsArray() || ty.isScalar() && ty.Scalar.equalityNone() || ty.IsJsonb() {
 		return false
 	}
+	if e := ty.hostEntry(); e != nil && e.inline && !e.comparable() {
+		// A built-in with no scalar member whose inline values have no equality (json,
+		// builtin-registration.md §3.6 item 5) has no key, as its scalar had none.
+		return false
+	}
 	return true // every remaining scalar plus range has a canonical comparison key
 }
 
