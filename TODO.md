@@ -582,10 +582,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     stored-range check offering `time_io` (A-3), a format change. _(size: L)_
   - [ ] _follow-on:_ a constant `DEFAULT` on a `time(p)` (and any typmod'd) column keeps its
     unrounded constant, so `ALTER … TYPE` rounds it once as PostgreSQL does (today jed rounds at
-    store and again on the type change; ledgered in `types/time_precision.test`). Also a
-    `time(p)` value read from text into a composite field, `json_to_record` or
-    `json_populate_record` is not rounded (`'("10:00:00.555",1)'::tc` keeps `.555`; PostgreSQL
-    gives `10:00:00.6`, checked 2026-12-11; no corpus record yet). Every core. _(size: S)_
+    store and again on the type change; ledgered in `types/time_precision.test`). A `time(p)` value
+    read from record text into a composite field now rounds in every core (`'("10:00:00.555",1)'::tc`
+    gives `10:00:00.6`, as PostgreSQL; pinned in `types/time_precision.test`); whether
+    `json_to_record` / `json_populate_record` round it too is unchecked. Every core. _(size: S)_
   - [ ] _follow-on:_ pre-existing gaps found while retiring the members: TS
     `integrityCheck(…, {constraints: true})` fails `42704` on any domain-typed column; ANALYZE over a
     `time` column has no corpus record (TS and Rust each needed a key-encoder fix only a probe caught).
