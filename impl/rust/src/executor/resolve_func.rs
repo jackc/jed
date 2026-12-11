@@ -226,9 +226,16 @@ pub(crate) fn resolve_host_overloaded_call(
     );
     if generic.get() {
         // No dedicated resolver owns the call: the built-in scalar rows, then the host functions. A
-        // built-in scalar row has no parameter names (those that do have dedicated resolvers), so a
-        // call in named notation reaches the host functions of the name alone (extensibility.md
-        // §4.2.7).
+        // built-in registration with parameter names takes a call in named notation
+        // ([`resolve_named_reserved_call`]); another built-in scalar row has none, so a call in named
+        // notation reaches the host functions of the name alone (extensibility.md §4.2.7).
+        if named_call(arg_names)
+            && let Some(names) = reserved_of(scope).function_param_names(name)
+        {
+            return resolve_named_reserved_call(
+                scope, name, names, args, arg_names, star, agg, params,
+            );
+        }
         if named_call(arg_names) {
             return resolve_host_only_call(
                 scope, name, args, arg_names, star, variadic, agg, params,
@@ -260,32 +267,6 @@ pub(crate) fn resolve_host_overloaded_call(
         rewind_probe(agg, params, &m);
     }
     Err(err)
-}
-
-/// `div(a, b)` past [`resolve_func_call_dispatch`]'s checks, in its own frame off the recursive path
-/// (cost.md §7.1).
-#[inline(never)]
-pub(crate) fn resolve_div(
-    scope: &Scope,
-    args: &[Expr],
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
-    let (rl, lt, rr, rt) = resolve_operand_pair(scope, &args[0], &args[1], agg, params)?;
-    if !decimal_argument(&lt) || !decimal_argument(&rt) {
-        return Err(no_func_overload("div"));
-    }
-    Ok((
-        RExpr::ScalarFunc {
-            func: ScalarFunc::Div,
-            args: vec![rl, rr],
-            result: ScalarType::Decimal,
-            immutable: true,
-            volatile: false,
-            kreg: None,
-        },
-        resolved_type_of(ScalarType::Decimal),
-    ))
 }
 
 /// `gcd(a, b)` / `lcm(a, b)` past [`resolve_func_call_dispatch`]'s checks, in its own frame.
@@ -466,11 +447,19 @@ fn resolve_func_call_dispatch(
     }
     // A built-in scalar function OR a host-registered one (extensibility.md §4.2 — a host-only name
     // routes here too; `resolve_scalar_func` tries the built-in catalog first, then the host
-    // registry). A built-in scalar row has no parameter names, so a call in named notation reaches
-    // the host functions of the name alone (extensibility.md §4.2.7).
+    // registry). A built-in registration with parameter names takes a call in named notation
+    // ([`resolve_named_reserved_call`]); another built-in scalar row has none, so a call in named
+    // notation reaches the host functions of the name alone (extensibility.md §4.2.7).
     if reserved_of(scope).is_scalar_func(&lname)
         || scope.catalog.host_registry().has_function(&lname)
     {
+        if named_call(arg_names)
+            && let Some(names) = reserved_of(scope).function_param_names(&lname)
+        {
+            return resolve_named_reserved_call(
+                scope, &lname, names, args, arg_names, star, agg, params,
+            );
+        }
         if named_call(arg_names) && scope.catalog.host_registry().has_function(&lname) {
             return resolve_host_only_call(
                 scope, &lname, args, arg_names, star, variadic, agg, params,
@@ -484,6 +473,30 @@ fn resolve_func_call_dispatch(
         format!("function does not exist: {name}"),
     )
     .hinted(error_hint::FUNCTION_NO_MATCH))
+}
+
+/// A call in named notation of a reserved function whose registration declares parameter names
+/// `names` (make_date(year, month, day)), as its catalog row always took one: the arguments placed by
+/// name ([`place_named_args`]: 42883 for an unknown name, 42601 for a positional argument after a
+/// named one), a parameter left out 42883, then resolved as a positional call
+/// (builtin-registration.md §7 step 6c item 4). Its own never-inlined frame, off the recursive path.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn resolve_named_reserved_call(
+    scope: &Scope,
+    name: &str,
+    names: &[&str],
+    args: &[Expr],
+    arg_names: Option<&[Option<String>]>,
+    star: bool,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let placed = place_named_args(name, names, args, arg_names)?;
+    let Some(positional) = placed.into_iter().collect::<Option<Vec<Expr>>>() else {
+        return Err(no_func_overload(name)); // a parameter left out
+    };
+    resolve_scalar_func(scope, name, &positional, star, agg, params)
 }
 
 /// Resolve `regexp_replace`/`regexp_match` (regex.md §8) and the Oracle-compat `regexp_like`/
@@ -626,75 +639,6 @@ pub(crate) fn regex_func_node(
     ))
 }
 
-/// The 42804 PostgreSQL raises when array_to_string's anyarray operand is untyped.
-fn untyped_array_operand() -> EngineError {
-    EngineError::new(
-        SqlState::DatatypeMismatch,
-        "could not determine polymorphic type because input has type unknown",
-    )
-}
-
-/// Resolve `array_to_string(anyarray, text [, text])` / `string_to_array(text, text [, text])`
-/// (array-functions.md §15). The text slots take a `text` hint, so a bare string literal, an untyped
-/// NULL, or a bare `$N` adapts to text; any other type is 42883. array_to_string's first argument
-/// must be an array: an untyped operand there leaves the polymorphic type undetermined (42804,
-/// PostgreSQL), and a non-array is 42883.
-pub(crate) fn resolve_array_text_func(
-    scope: &Scope,
-    name: &str,
-    args: &[Expr],
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
-    if args.len() != 2 && args.len() != 3 {
-        return Err(no_func_overload(name));
-    }
-    let to_string = name == "array_to_string";
-    let mut rargs = Vec::with_capacity(args.len());
-    for (i, a) in args.iter().enumerate() {
-        if i == 0 && to_string {
-            // An untyped operand (a bare string literal or `$N`) cannot bind the polymorphic type.
-            if matches!(a, Expr::Literal(Literal::Text(_), _) | Expr::Param(_, _)) {
-                return Err(untyped_array_operand());
-            }
-            let (r, t) = resolve(scope, a, None, agg, params)?;
-            match t {
-                ResolvedType::Array(_) => {}
-                ResolvedType::Null => return Err(untyped_array_operand()),
-                _ => return Err(no_func_overload(name)),
-            }
-            rargs.push(r);
-            continue;
-        }
-        let (r, t) = text_operand(resolve(scope, a, Some(ScalarType::Text), agg, params)?);
-        if !matches!(t, ResolvedType::Text | ResolvedType::Null) {
-            return Err(no_func_overload(name));
-        }
-        rargs.push(r);
-    }
-    let result = if to_string {
-        ResolvedType::Text
-    } else {
-        ResolvedType::Array(Box::new(ResolvedType::Text))
-    };
-    // The overload's catalog volatility: array_to_string is stable (a timestamptz element renders
-    // in the session zone, as in PostgreSQL), so it neither folds nor enters an index;
-    // string_to_array is immutable.
-    let immutable = reserved_of(scope)
-        .scalar_func_desc_arity(name, args.len())
-        .is_some_and(|d| d.volatility == "immutable");
-    params.nonimmutable |= !immutable;
-    Ok((
-        RExpr::ArrayFunc {
-            func: array_func_id(name),
-            args: rargs,
-            immutable,
-            kreg: None,
-        },
-        result,
-    ))
-}
-
 /// A numeric regexp_* argument (start/N/endoption/subexpr, regex.md §8b) must be an integer type, or
 /// a bare NULL literal (which short-circuits the whole call to NULL at eval). A non-integer operand
 /// is 42883 — jed's strict-typing stance rather than PG's implicit text→int cast.
@@ -707,65 +651,6 @@ pub(crate) fn require_int_or_null(ty: &ResolvedType, name: &str) -> Result<()> {
 
 /// Named notation is only valid for a function that declares parameter names. Reject it on any
 /// other function — PG's "function ... has no parameter named X" (42883).
-/// Resolve `enum_first` / `enum_last` / `enum_range` (spec/design/enum.md §6, the catalog's
-/// `anyenum` rows). Every argument must be of one enum type — an untyped NULL leaves its slot to the
-/// other argument, and a bare string literal beside an enum argument reads as that enum (PostgreSQL's
-/// unknown); an argument of no enum type at all (an untyped literal alone included) is `42883`. The
-/// node is stable and never folded: it reads the label table of the statement's catalog.
-pub(crate) fn resolve_enum_func(
-    scope: &Scope,
-    name: &str,
-    args: &[Expr],
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
-    let func = match (name, args.len()) {
-        ("enum_first", 1) => EnumFunc::First,
-        ("enum_last", 1) => EnumFunc::Last,
-        ("enum_range", 1) => EnumFunc::Range,
-        ("enum_range", 2) => EnumFunc::RangeBetween,
-        _ => return Err(no_func_overload(name)),
-    };
-    let mut nodes = Vec::with_capacity(args.len());
-    let mut types = Vec::with_capacity(args.len());
-    for a in args {
-        let (n, t) = resolve(scope, a, None, agg, params)?;
-        nodes.push(n);
-        types.push(t);
-    }
-    let Some(et) = types.iter().find_map(|t| match t {
-        ResolvedType::Enum(e) => Some(e.clone()),
-        _ => None,
-    }) else {
-        return Err(no_func_overload(name));
-    };
-    for (i, a) in args.iter().enumerate() {
-        match (&types[i], a) {
-            (ResolvedType::Enum(e), _) if e.name == et.name => {}
-            (ResolvedType::Null, _) => {}
-            (ResolvedType::Text, Expr::Literal(Literal::Text(s), pos)) => {
-                nodes[i] = RExpr::ConstEnum(et.parse(s).map_err(|e| e.with_position(pos.0))?);
-            }
-            _ => return Err(no_func_overload(name)),
-        }
-    }
-    let result = match func {
-        EnumFunc::First | EnumFunc::Last => ResolvedType::Enum(et.clone()),
-        EnumFunc::Range | EnumFunc::RangeBetween => {
-            ResolvedType::Array(Box::new(ResolvedType::Enum(et.clone())))
-        }
-    };
-    params.nonimmutable = true;
-    Ok((
-        RExpr::EnumFunc {
-            func,
-            ty: et,
-            args: nodes,
-        },
-        result,
-    ))
-}
-
 pub(crate) fn reject_named(name: &str, arg_names: Option<&[Option<String>]>) -> Result<()> {
     if let Some(names) = arg_names
         && let Some(Some(pn)) = names.iter().find(|n| n.is_some())

@@ -8448,7 +8448,7 @@ type resolverHookRow struct {
 var resolverHookRows = [...]resolverHookRow{
 	{name: "resolve_variadic_any", from: false, functions: []string{"concat", "concat_ws", "format", "json_build_array", "json_build_object", "jsonb_build_array", "jsonb_build_object", "num_nonnulls", "num_nulls"}, rangeConstructors: false},
 	{name: "resolve_make_interval", from: false, functions: []string{"make_interval"}, rangeConstructors: false},
-	{name: "resolve_make_timestamptz", from: false, functions: []string{"make_timestamptz"}, rangeConstructors: false},
+	{name: "resolve_make_datetime", from: false, functions: []string{"make_timestamptz"}, rangeConstructors: false},
 	{name: "resolve_timezone", from: false, functions: []string{"timezone"}, rangeConstructors: false},
 	{name: "resolve_date_trunc", from: false, functions: []string{"date_trunc"}, rangeConstructors: false},
 	{name: "resolve_jsonb_set", from: false, functions: []string{"jsonb_insert", "jsonb_set", "jsonb_set_lax"}, rangeConstructors: false},

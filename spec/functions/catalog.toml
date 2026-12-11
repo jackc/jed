@@ -3004,8 +3004,7 @@ errors         = ["22003"]
 
 # div(a, b) — the truncated (toward zero) integer quotient at scale 0, PostgreSQL's div(numeric,
 # numeric). An integer argument converts inside the call (arg-coercion.md §4); 22012 on a zero
-# divisor. `cores`: Go first (builtin-registration.md §7 step 6c item 4); Rust and TypeScript keep
-# the resolve_div hook.
+# divisor. It retired the resolve_div hook (builtin-registration.md §7 step 6c item 4).
 [[operator]]
 volatility     = "immutable"
 name           = "div"
@@ -3016,7 +3015,6 @@ arg_resolution = "none"
 result         = "decimal"
 null           = "propagates"
 errors         = ["22003", "22012"]
-cores          = ["go"]
 
 # scale / min_scale / trim_scale — decimal introspection (decimal.md), EXACT/in-contract.
 #   scale(numeric) → int — the DISPLAY scale (fractional-digit count): scale(1.50) = 2, scale(5) = 0.

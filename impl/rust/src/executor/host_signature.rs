@@ -499,13 +499,17 @@ pub(crate) enum FixedKernel {
 /// and a concrete scalar, promoted or same_as_input result. While jed's own registrations seed
 /// (`reserved`: the polymorphic operator rows' functions, `array_cat`, `range_union`, …), a
 /// polymorphic slot and result are also taken, each meeting only the contract slot of the same
-/// pseudo-type (`resolve_engine_kernel`); a host's function naming a kernel may not take one yet.
+/// pseudo-type, and a fixed container result (`string_to_array` → `text[]`), meeting the contract
+/// result naming that type (`resolve_engine_kernel`); a host's function naming a kernel may not take
+/// one yet.
 fn engine_kernel_signature(slots: &[GenSlot], rule: &GenResultRule, reserved: bool) -> bool {
     slots.iter().all(|sl| {
         sl.concrete_scalar() || sl.kind == GenSlotKind::Family || (reserved && sl.polymorphic())
     }) && match rule {
         GenResultRule::Promoted | GenResultRule::SameAs(_) => true,
-        GenResultRule::Fixed(sl) => sl.concrete_scalar(),
+        GenResultRule::Fixed(sl) => {
+            sl.concrete_scalar() || (reserved && sl.kind == GenSlotKind::Exact)
+        }
         GenResultRule::Poly(_) => reserved,
     }
 }

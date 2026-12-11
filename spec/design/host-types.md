@@ -721,7 +721,7 @@ keeps its own rule.
 **A resolver-routed function's argument.** A built-in function typed by a dedicated resolver
 instead of a catalog row (the names [catalog.toml](../functions/catalog.toml) lists in
 `hand_resolved_functions` that are not aggregates or window functions: `gcd`, `lcm`, `div`
-(until its resolver retires: in Go `div(decimal, decimal)` is a signature and takes a host argument
+(until its resolver retires: `div(decimal, decimal)` is a signature and takes a host argument
 as any function does, [builtin-registration.md](builtin-registration.md) §7 step 6c item 4),
 `width_bucket`, `date_trunc`, `timezone`, `jsonb_set` and the jsonpath functions, and the
 set-returning functions in `FROM`) takes a host argument as a built-in operator takes a host
@@ -739,7 +739,7 @@ operand does. When the name has host functions, they are tried between the two r
 built-in operator's host operators are (extensibility.md §4.2 *A name a dedicated resolver owns*):
 a host `date_trunc(label, timestamp)` would take `date_trunc(label_col, ts)` before the conversion.
 The same order holds for a name whose dedicated resolver has catalog rows (`lower`, `upper` until
-their resolver retires — in Go they are signatures, [builtin-registration.md](builtin-registration.md)
+their resolver retires — they are signatures, [builtin-registration.md](builtin-registration.md)
 §7 step 6c item 4 — the array functions, the range functions until theirs retires as
 `lower`'s has, and the regex functions): with no host function of the call's name and arity, a host
 argument converts into the rows' slots before the resolver runs (*A built-in function's slot*,

@@ -56,7 +56,7 @@ var _ = [len(resolverHookRows)]struct{}([int(hookIDCount) - 1]struct{}{})
 var resolverHookIDs = map[string]resolverHookID{
 	"resolve_variadic_any":      hookIDVariadicAny,
 	"resolve_make_interval":     hookIDMakeInterval,
-	"resolve_make_timestamptz":  hookIDMakeDatetime,
+	"resolve_make_datetime":     hookIDMakeDatetime,
 	"resolve_timezone":          hookIDTimezone,
 	"resolve_date_trunc":        hookIDDateTrunc,
 	"resolve_jsonb_set":         hookIDJSONbSet,

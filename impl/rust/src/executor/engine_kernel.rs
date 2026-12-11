@@ -79,6 +79,20 @@ pub(crate) enum Binder {
     RangeOp(RangeOp),
     /// A range set operator (`+ - *` over ranges): `RExpr::RangeSetOp`.
     RangeSetOp(RangeSetOp),
+    // The binders below are the kernels of the function rows whose resolver hooks retired
+    // (builtin-registration.md §7 step 6c item 4), each the node its hook built; bound only by the
+    // reserved registrations of their rows (a polymorphic slot or a container result, which no host
+    // registration takes).
+    /// A range accessor (`lower(anyrange)`, `isempty`, …): `RExpr::RangeFunc`.
+    RangeFunc(RangeFunc),
+    /// An enum support function: `RExpr::EnumFunc` at the call's bound enum (enum.md §6).
+    EnumFn(EnumFunc),
+    /// An array function's call (`array_length(xs, 1)`): `RExpr::ArrayFunc` over every argument,
+    /// an immutable call when the kernel is.
+    ArrayCall(ArrayFunc),
+    /// A `regexp_*` function: `RExpr::RegexFunc`, its flags at the argument given (none: no flags
+    /// argument); a constant pattern compiles once at resolve (regex.md §5).
+    RegexFn(RegexFunc, Option<usize>),
 }
 
 /// Every kernel of kernels.toml, bound by name. A test checks the two agree. The entries after
@@ -144,6 +158,72 @@ const ENGINE_KERNEL_BINDERS: &[(&str, Binder)] = &[
         "text_substring_similar",
         Binder::Regex(RegexFunc::SimilarSubstring),
     ),
+    // The regexp_* functions (builtin-registration.md §7 step 6c item 4), one kernel per catalog
+    // row.
+    ("regexp_replace", Binder::RegexFn(RegexFunc::Replace, None)),
+    (
+        "regexp_replace_flags",
+        Binder::RegexFn(RegexFunc::Replace, Some(3)),
+    ),
+    ("regexp_like", Binder::RegexFn(RegexFunc::Like, None)),
+    (
+        "regexp_like_flags",
+        Binder::RegexFn(RegexFunc::Like, Some(2)),
+    ),
+    ("regexp_count", Binder::RegexFn(RegexFunc::Count, None)),
+    (
+        "regexp_count_start",
+        Binder::RegexFn(RegexFunc::Count, None),
+    ),
+    (
+        "regexp_count_flags",
+        Binder::RegexFn(RegexFunc::Count, Some(3)),
+    ),
+    ("regexp_substr", Binder::RegexFn(RegexFunc::Substr, None)),
+    (
+        "regexp_substr_start",
+        Binder::RegexFn(RegexFunc::Substr, None),
+    ),
+    ("regexp_substr_n", Binder::RegexFn(RegexFunc::Substr, None)),
+    (
+        "regexp_substr_flags",
+        Binder::RegexFn(RegexFunc::Substr, Some(4)),
+    ),
+    (
+        "regexp_substr_subexpr",
+        Binder::RegexFn(RegexFunc::Substr, Some(4)),
+    ),
+    ("regexp_instr", Binder::RegexFn(RegexFunc::Instr, None)),
+    (
+        "regexp_instr_start",
+        Binder::RegexFn(RegexFunc::Instr, None),
+    ),
+    ("regexp_instr_n", Binder::RegexFn(RegexFunc::Instr, None)),
+    (
+        "regexp_instr_endoption",
+        Binder::RegexFn(RegexFunc::Instr, None),
+    ),
+    (
+        "regexp_instr_flags",
+        Binder::RegexFn(RegexFunc::Instr, Some(5)),
+    ),
+    (
+        "regexp_instr_subexpr",
+        Binder::RegexFn(RegexFunc::Instr, Some(5)),
+    ),
+    ("regexp_match", Binder::RegexFn(RegexFunc::Match, None)),
+    (
+        "regexp_match_flags",
+        Binder::RegexFn(RegexFunc::Match, Some(2)),
+    ),
+    (
+        "regexp_split_to_array",
+        Binder::RegexFn(RegexFunc::SplitToArray, None),
+    ),
+    (
+        "regexp_split_to_array_flags",
+        Binder::RegexFn(RegexFunc::SplitToArray, Some(2)),
+    ),
     ("decimal_abs", Binder::Scalar(ScalarFunc::Abs, None)),
     ("decimal_round", Binder::Scalar(ScalarFunc::Round, None)),
     ("decimal_round_to", Binder::Scalar(ScalarFunc::Round, None)),
@@ -171,6 +251,78 @@ const ENGINE_KERNEL_BINDERS: &[(&str, Binder)] = &[
     (
         "integer_factorial",
         Binder::Scalar(ScalarFunc::Factorial, None),
+    ),
+    // div (builtin-registration.md §7 step 6c item 4): an integer argument converts inside the arm.
+    (
+        "decimal_div_trunc",
+        Binder::Scalar(ScalarFunc::Div, Some(ScalarType::Decimal)),
+    ),
+    // make_date / make_time / make_timestamp (§7 step 6c item 4).
+    (
+        "make_date",
+        Binder::Scalar(ScalarFunc::MakeDate, Some(ScalarType::Date)),
+    ),
+    (
+        "make_time",
+        Binder::Scalar(ScalarFunc::MakeTime, Some(ScalarType::Time)),
+    ),
+    (
+        "make_timestamp",
+        Binder::Scalar(ScalarFunc::MakeTimestamp, Some(ScalarType::Timestamp)),
+    ),
+    // The range accessors (§7 step 6c item 4).
+    ("range_lower", Binder::RangeFunc(RangeFunc::Lower)),
+    ("range_upper", Binder::RangeFunc(RangeFunc::Upper)),
+    ("range_isempty", Binder::RangeFunc(RangeFunc::IsEmpty)),
+    ("range_lower_inc", Binder::RangeFunc(RangeFunc::LowerInc)),
+    ("range_upper_inc", Binder::RangeFunc(RangeFunc::UpperInc)),
+    ("range_lower_inf", Binder::RangeFunc(RangeFunc::LowerInf)),
+    ("range_upper_inf", Binder::RangeFunc(RangeFunc::UpperInf)),
+    ("range_merge", Binder::RangeSetOp(RangeSetOp::Merge)),
+    // The enum support functions (enum.md §6), at the call's bound enum.
+    ("enum_first_label", Binder::EnumFn(EnumFunc::First)),
+    ("enum_last_label", Binder::EnumFn(EnumFunc::Last)),
+    ("enum_range_all", Binder::EnumFn(EnumFunc::Range)),
+    ("enum_range_between", Binder::EnumFn(EnumFunc::RangeBetween)),
+    // The array functions (array-functions.md), each the node of its function.
+    ("array_ndims", Binder::ArrayCall(ArrayFunc::ArrayNdims)),
+    ("array_length", Binder::ArrayCall(ArrayFunc::ArrayLength)),
+    ("array_lower", Binder::ArrayCall(ArrayFunc::ArrayLower)),
+    ("array_upper", Binder::ArrayCall(ArrayFunc::ArrayUpper)),
+    (
+        "array_cardinality",
+        Binder::ArrayCall(ArrayFunc::Cardinality),
+    ),
+    ("array_dims", Binder::ArrayCall(ArrayFunc::ArrayDims)),
+    ("array_remove", Binder::ArrayCall(ArrayFunc::ArrayRemove)),
+    ("array_replace", Binder::ArrayCall(ArrayFunc::ArrayReplace)),
+    (
+        "array_position",
+        Binder::ArrayCall(ArrayFunc::ArrayPosition),
+    ),
+    (
+        "array_position_from",
+        Binder::ArrayCall(ArrayFunc::ArrayPosition),
+    ),
+    (
+        "array_positions",
+        Binder::ArrayCall(ArrayFunc::ArrayPositions),
+    ),
+    (
+        "array_to_string",
+        Binder::ArrayCall(ArrayFunc::ArrayToString),
+    ),
+    (
+        "array_to_string_null",
+        Binder::ArrayCall(ArrayFunc::ArrayToString),
+    ),
+    (
+        "string_to_array",
+        Binder::ArrayCall(ArrayFunc::StringToArray),
+    ),
+    (
+        "string_to_array_null",
+        Binder::ArrayCall(ArrayFunc::StringToArray),
     ),
     ("float_abs", Binder::Scalar(ScalarFunc::Abs, None)),
     ("float_ceil", Binder::Scalar(ScalarFunc::Ceil, None)),
@@ -575,7 +727,8 @@ fn family_operator_binder(name: &str) -> Option<Binder> {
 /// Build the built-in node that runs kernel `k` (bound by `binder`) over the resolved arguments.
 /// `result` is the call's result type: the integer scalar an integer kernel computes and
 /// range-checks at (its class's carrier), or a catalog row's result type; a kernel whose result is
-/// a built-in type of its own ignores it. `tys` are the arguments' types for a catalog row's call
+/// a built-in type of its own ignores it (`None` for a polymorphic or container result, which no
+/// binder reading it has). `tys` are the arguments' types for a catalog row's call
 /// (`None` for a registration's, whose arguments are already its slots' types): a scalar function
 /// computing at f64 then takes an f32 argument through the implicit f32 → f64 cast (float.md §2,
 /// cost.md "Mixed-width floats"); abs keeps its operand's width. `kreg` is a registration's binding.
@@ -584,7 +737,7 @@ fn bind(
     k: &EngineKernelRow,
     args: Vec<RExpr>,
     tys: Option<&[ResolvedType]>,
-    result: ScalarType,
+    result: Option<ScalarType>,
     kreg: Option<Box<KernelBinding>>,
 ) -> RExpr {
     let mut args = args.into_iter();
@@ -594,12 +747,12 @@ fn bind(
             op,
             lhs: next(),
             rhs: next(),
-            result,
+            result: result.expect("an arithmetic kernel's result type"),
             kreg,
         },
         Binder::Neg => RExpr::Neg {
             operand: next(),
-            result,
+            result: result.expect("a negation's result type"),
             kreg,
         },
         Binder::Casing(upper) => RExpr::Casing {
@@ -608,7 +761,7 @@ fn bind(
             kreg,
         },
         Binder::Scalar(func, fixed) => {
-            let result = fixed.unwrap_or(result);
+            let result = fixed.or(result).expect("a scalar kernel's result type");
             let args: Vec<RExpr> = match tys {
                 Some(tys) if result == ScalarType::Float64 && func != ScalarFunc::Abs => args
                     .zip(tys)
@@ -627,25 +780,50 @@ fn bind(
         }
         Binder::IntConvert => RExpr::Cast {
             inner: next(),
-            target: result,
+            target: result.expect("a conversion's result type"),
             typmod: None,
             varchar_len: None,
             trap: TrapClass::May,
             temporal: None,
             kreg,
         },
-        Binder::Regex(_) => unreachable!("a regex kernel is bound only by its catalog rows"),
+        Binder::Regex(_) | Binder::RegexFn(..) => {
+            unreachable!("a regex kernel is bound only by its catalog rows")
+        }
+        Binder::RangeFunc(func) => RExpr::RangeFunc {
+            func,
+            args: args.collect(),
+        },
+        Binder::EnumFn(func) => {
+            let ty = tys
+                .and_then(|tys| {
+                    tys.iter().find_map(|t| match t {
+                        ResolvedType::Enum(e) => Some(e.clone()),
+                        _ => None,
+                    })
+                })
+                .expect("an enum support function's call binds an enum");
+            RExpr::EnumFunc {
+                func,
+                ty,
+                args: args.collect(),
+            }
+        }
+        Binder::ArrayCall(func) => RExpr::ArrayFunc {
+            func,
+            args: args.collect(),
+            immutable: k.volatility == "immutable",
+            kreg,
+        },
         // An operator row's kernel named by a registration (offered once its rows resolve through
         // the public path, builtin-registration.md §7 step 6c item 3): the operator's own node. The
         // node kinds below carry no registration binding, so the call renders and records as the
         // operator does.
-        Binder::Not | Binder::IsNull(_) => {
-            bind_unary_binder(binder, k, *next(), Some(result), kreg)
-        }
+        Binder::Not | Binder::IsNull(_) => bind_unary_binder(binder, k, *next(), result, kreg),
         _ => {
             let lhs = *next();
             let rhs = *next();
-            bind_binary_binder(binder, k, lhs, rhs, Some(result), None, kreg)
+            bind_binary_binder(binder, k, lhs, rhs, result, None, kreg)
         }
     }
 }
@@ -795,19 +973,33 @@ pub(crate) fn bind_regex_operator(
 
 /// Bind a call of one of jed's own scalar function registrations, which names engine kernel `k`
 /// (builtin-registration.md §7 step 6c item 3), at the call's argument types `tys` and result type
-/// `result` (the registration's rule over `tys`): the node the kernel's catalog row has always
-/// built, with no registration's binding. Its own never-inlined frame, off the resolver's recursion.
+/// `result` (the registration's rule over `tys`; `None` for a polymorphic or container result,
+/// whose node does not read it): the node the kernel's catalog row has always built, with no
+/// registration's binding. Its own never-inlined frame, off the resolver's recursion.
 #[inline(never)]
 pub(crate) fn bind_reserved_kernel(
     scope: &Scope,
     k: &'static EngineKernelRow,
     rargs: Vec<RExpr>,
     tys: &[ResolvedType],
-    result: ScalarType,
+    result: Option<ScalarType>,
     params: &mut ParamTypes,
 ) -> Result<RExpr> {
     match kernel_binder(k.name).expect("every catalog kernel has a binder") {
         Binder::Regex(func) => regex_func_node(scope, func, None, rargs, params).map(|(n, _)| n),
+        Binder::RegexFn(func, flags) => {
+            regex_func_node(scope, func, flags, rargs, params).map(|(n, _)| n)
+        }
+        // array_append / array_prepend / array_cat reached as a function call: an immutable call
+        // (the `||` operator's node is as it was).
+        Binder::ArrayOp(func) => Ok(bind(
+            Binder::ArrayCall(func),
+            k,
+            rargs,
+            Some(tys),
+            result,
+            None,
+        )),
         b => Ok(bind(b, k, rargs, Some(tys), result, None)),
     }
 }
@@ -1186,7 +1378,7 @@ pub(crate) fn engine_kernel_call_node(
     });
     let binder = kernel_binder(k.name).expect("every catalog kernel has a binder");
     (
-        bind(binder, k, args, None, carrier, Some(kreg)),
+        bind(binder, k, args, None, Some(carrier), Some(kreg)),
         sig_resolved(registry, &f.result),
     )
 }
@@ -1221,7 +1413,7 @@ pub(crate) fn generic_engine_kernel_node(
     });
     let binder = kernel_binder(k.name).expect("every catalog kernel has a binder");
     (
-        bind(binder, k, args, Some(&call.ctys), carrier, Some(kreg)),
+        bind(binder, k, args, Some(&call.ctys), Some(carrier), Some(kreg)),
         call.result,
     )
 }
@@ -1508,7 +1700,12 @@ pub(crate) fn engine_kernel_values(
             }
             eval_kernel_int_convert(&kb, &vals[0], carrier)
         }
-        Binder::Regex(_) => unreachable!("a regex kernel is bound only by its catalog rows"),
+        Binder::Regex(_) | Binder::RegexFn(..) => {
+            unreachable!("a regex kernel is bound only by its catalog rows")
+        }
+        Binder::RangeFunc(_) | Binder::EnumFn(_) | Binder::ArrayCall(_) => {
+            unreachable!("a polymorphic function row's kernel takes no host registration")
+        }
         Binder::Compare(_)
         | Binder::Distinct(_)
         | Binder::And

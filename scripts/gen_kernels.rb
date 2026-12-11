@@ -582,13 +582,39 @@ def rust_slot(s, indent)
    "#{pad}}"].join("\n")
 end
 
+# rust_str_slice is a struct field `field: &[...]` of string literals as rustfmt prints it at indent:
+# on one line when the list fits rustfmt's array width (60 columns); else, when every literal is
+# short (rustfmt's 10-column element threshold), packed onto lines of at most 100 columns; else one
+# literal per line.
+def rust_str_slice(field, list, indent)
+  pad = " " * indent
+  text = "[#{str_list(list)}]"
+  return ["#{pad}#{field}: &#{text},"] if text.length <= 60
+
+  items = list.map { |a| "\"#{a}\"," }
+  inner = "#{pad}    "
+  body = if items.all? { |i| i.length - 1 <= 10 }
+           items.each_with_object([]) do |item, rows|
+             if rows.empty? || "#{rows.last} #{item}".length > 100
+               rows << "#{inner}#{item}"
+             else
+               rows[-1] = "#{rows.last} #{item}"
+             end
+           end
+         else
+           items.map { |i| "#{inner}#{i}" }
+         end
+  ["#{pad}#{field}: &[", *body, "#{pad}],"]
+end
+
 def rust_builtin_lit(b, indent)
   pad = " " * indent
   list = b[:families] || b[:args]
   ["EngineKernelBuiltin {",
    "#{pad}    name: \"#{b[:name]}\",",
-   "#{pad}    types: &[#{str_list(list)}],",
+   *rust_str_slice("types", list, indent + 4),
    "#{pad}    families: #{!b[:families].nil?},",
+   "#{pad}    function: #{b[:kind] == 'function'},",
    "#{pad}}"].join("\n")
 end
 
@@ -633,23 +659,15 @@ def rust_hook_rows
   end.join("\n")
 end
 
-# rust_reserved_functions is reserved_functions as rustfmt prints its rows: an argument list on one
-# line when it fits rustfmt's array width (60 columns), else one type per line.
+# rust_reserved_functions is reserved_functions as rustfmt prints its rows (rust_str_slice's lists).
 def rust_reserved_functions
-  reserved_functions.map do |name, args, result, kernel|
-    list = "[#{str_list(args)}]"
-    arg_lines = if args.empty?
-                  ["        args: &[],"]
-                elsif list.length <= 60
-                  ["        args: &#{list},"]
-                else
-                  ["        args: &[", *args.map { |a| "            \"#{a}\"," }, "        ],"]
-                end
+  reserved_functions.map do |name, args, result, kernel, names|
     ["    ReservedFunctionRow {",
      "        name: \"#{name}\",",
-     *arg_lines,
+     *rust_str_slice("args", args, 8),
      "        result: \"#{result}\",",
      "        kernel: \"#{kernel}\",",
+     *rust_str_slice("param_names", Array(names), 8),
      "    },"].join("\n")
   end.join("\n")
 end
@@ -778,12 +796,14 @@ def rust_file
 
     /// One catalog row an engine kernel implements (kernels.toml `builtin`): the row named `name` at
     /// the argument types `types`, or, when `families`, the whole row whose argument families are
-    /// `types`.
+    /// `types`. `function`: the entry names the function row of a name an operator row shares
+    /// (kernels.toml kind = "function", `div`).
     #[derive(Clone, Copy, Debug)]
     pub struct EngineKernelBuiltin {
         pub name: &'static str,
         pub types: &'static [&'static str],
         pub families: bool,
+        pub function: bool,
     }
 
     /// Every engine kernel, in kernels.toml order.
@@ -832,13 +852,15 @@ def rust_file
     /// One of jed's scalar function registrations (builtin-registration.md §7 step 6c item 3): a
     /// catalog.toml function row an engine kernel implements, as the public registration naming
     /// that kernel spells it — its name, argument types (a family slot `family:integer`), result
-    /// (`promoted` its family) and kernel.
+    /// (`promoted` its family), kernel and the row's parameter names (`make_date(year, month,
+    /// day)`; empty for none), which the registration declares so named notation reaches it.
     #[derive(Clone, Copy, Debug)]
     pub struct ReservedFunctionRow {
         pub name: &'static str,
         pub args: &'static [&'static str],
         pub result: &'static str,
         pub kernel: &'static str,
+        pub param_names: &'static [&'static str],
     }
 
     /// jed's scalar functions — every catalog.toml function row an engine kernel implements, in
@@ -898,7 +920,8 @@ end
 
 def ts_builtin_lit(b)
   list = b[:families] || b[:args]
-  "{ name: \"#{b[:name]}\", types: [#{str_list(list)}], families: #{!b[:families].nil?} }"
+  function = b[:kind] == "function" ? ", function: true" : ""
+  "{ name: \"#{b[:name]}\", types: [#{str_list(list)}], families: #{!b[:families].nil?}#{function} }"
 end
 
 # ts_builtin is a kernel's builtin list as biome prints it: one line for a single entry that fits.
@@ -906,7 +929,19 @@ def ts_builtin(list)
   one = "    builtin: [#{list.map { |b| ts_builtin_lit(b) }.join(', ')}],"
   return one if list.length <= 1 && one.length <= 100
 
-  (["    builtin: ["] + list.map { |b| "      #{ts_builtin_lit(b)}," } + ["    ],"]).join("\n")
+  (["    builtin: ["] + list.map { |b| ts_builtin_entry(b) } + ["    ],"]).join("\n")
+end
+
+# ts_builtin_entry is one entry of a multi-line builtin list, as biome prints it: one line when it
+# fits, else one field per line.
+def ts_builtin_entry(b)
+  one = "      #{ts_builtin_lit(b)},"
+  return one if one.length <= 100
+
+  list = b[:families] || b[:args]
+  ["      {", "        name: \"#{b[:name]}\",", "        types: [#{str_list(list)}],",
+   "        families: #{!b[:families].nil?},", *(b[:kind] == "function" ? ["        function: true,"] : []),
+   "      },"].join("\n")
 end
 
 def ts_codec_rows
@@ -940,13 +975,24 @@ end
 # ts_reserved_functions is reserved_functions as TypeScript rows, as biome prints them: one line
 # when it fits, else one field per line.
 def ts_reserved_functions
-  reserved_functions.map do |name, args, result, kernel|
-    one = "  { name: \"#{name}\", args: [#{str_list(args)}], result: \"#{result}\", kernel: \"#{kernel}\" },"
+  reserved_functions.map do |name, args, result, kernel, names|
+    # A row with parameter names declares them (paramNames), so named notation reaches it.
+    named = names ? ", paramNames: [#{str_list(names)}]" : ""
+    one = "  { name: \"#{name}\", args: [#{str_list(args)}], result: \"#{result}\", kernel: \"#{kernel}\"#{named} },"
     next one if one.length <= 100
 
-    ["  {", "    name: \"#{name}\",", "    args: [#{str_list(args)}],", "    result: \"#{result}\",",
-     "    kernel: \"#{kernel}\",", "  },"].join("\n")
+    ["  {", "    name: \"#{name}\",", ts_wrapped_list("args", args), "    result: \"#{result}\",",
+     "    kernel: \"#{kernel}\",", *(names ? [ts_wrapped_list("paramNames", names)] : []), "  },"].join("\n")
   end.join("\n")
+end
+
+# ts_wrapped_list is a row's field holding a list of strings, as biome prints it inside a row broken
+# one field per line: on one line when it fits, else one entry per line.
+def ts_wrapped_list(field, list)
+  one = "    #{field}: [#{str_list(list)}],"
+  return one if one.length <= 100
+
+  (["    #{field}: ["] + list.map { |x| "      \"#{x}\"," } + ["    ],"]).join("\n")
 end
 
 # ts_reserved_operators is reserved_operators as TypeScript rows, as biome prints them: one line
@@ -1067,6 +1113,9 @@ def ts_file
       readonly name: string;
       readonly types: readonly string[];
       readonly families: boolean;
+      // The entry names the function row of a name an operator row shares (kernels.toml kind =
+      // "function"); absent otherwise.
+      readonly function?: boolean;
     }
 
     // Every engine kernel, in kernels.toml order.
@@ -1116,6 +1165,9 @@ def ts_file
       readonly args: readonly string[];
       readonly result: string;
       readonly kernel: string;
+      // The row's parameter names (catalog.toml arg_names), which the registration declares so named
+      // notation reaches it; absent when it has none.
+      readonly paramNames?: readonly string[];
     }
 
     // The reserved component's scalar function registrations, in catalog order (registered once per

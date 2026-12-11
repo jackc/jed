@@ -18,20 +18,13 @@ pub(crate) enum ResolverHook {
     VariadicAny,
     MakeInterval,
     MakeDatetime,
-    LowerUpper,
     Timezone,
     DateTrunc,
     JsonbSet,
     JsonImage,
     JsonObject,
     Jsonpath,
-    EnumSupport,
-    ArrayText,
-    Array,
-    Range,
     RangeConstructor,
-    Regexp,
-    Div,
     GcdLcm,
     WidthBucket,
     Mod,
@@ -48,24 +41,17 @@ pub(crate) enum ResolverHook {
 
 impl ResolverHook {
     /// Every hook, in kernels.toml order.
-    const ALL: [ResolverHook; 28] = [
+    const ALL: [ResolverHook; 21] = [
         Self::VariadicAny,
         Self::MakeInterval,
         Self::MakeDatetime,
-        Self::LowerUpper,
         Self::Timezone,
         Self::DateTrunc,
         Self::JsonbSet,
         Self::JsonImage,
         Self::JsonObject,
         Self::Jsonpath,
-        Self::EnumSupport,
-        Self::ArrayText,
-        Self::Array,
-        Self::Range,
         Self::RangeConstructor,
-        Self::Regexp,
-        Self::Div,
         Self::GcdLcm,
         Self::WidthBucket,
         Self::Mod,
@@ -85,20 +71,13 @@ impl ResolverHook {
             Self::VariadicAny => "resolve_variadic_any",
             Self::MakeInterval => "resolve_make_interval",
             Self::MakeDatetime => "resolve_make_datetime",
-            Self::LowerUpper => "resolve_lower_upper",
             Self::Timezone => "resolve_timezone",
             Self::DateTrunc => "resolve_date_trunc",
             Self::JsonbSet => "resolve_jsonb_set",
             Self::JsonImage => "resolve_json_image",
             Self::JsonObject => "resolve_json_object",
             Self::Jsonpath => "resolve_jsonpath",
-            Self::EnumSupport => "resolve_enum_support",
-            Self::ArrayText => "resolve_array_text",
-            Self::Array => "resolve_array",
-            Self::Range => "resolve_range",
             Self::RangeConstructor => "resolve_range_constructor",
-            Self::Regexp => "resolve_regexp",
-            Self::Div => "resolve_div",
             Self::GcdLcm => "resolve_gcd_lcm",
             Self::WidthBucket => "resolve_width_bucket",
             Self::Mod => "resolve_mod",
@@ -214,18 +193,13 @@ pub(crate) fn run_scalar_hook(
         ResolverHook::MakeInterval => {
             resolve_make_interval(scope, args, arg_names, star, agg, params)
         }
-        // make_timestamp / make_timestamptz / make_date / make_time are its named (un-defaulted)
-        // siblings (§11); make_timestamptz is overloaded on arity (a session-zone 6-argument form
-        // and an explicit-zone 7-argument form). Their resolver picks the overload and normalizes
-        // named notation.
+        // make_timestamptz, a named (un-defaulted) make_interval sibling (§11) overloaded on arity (a
+        // session-zone 6-argument form and an explicit-zone 7-argument form): its resolver picks the
+        // overload and normalizes named notation. Its siblings make_date, make_time and
+        // make_timestamp are signatures (builtin-registration.md §7 step 6c item 4).
         ResolverHook::MakeDatetime => {
             resolve_make_timestamp(scope, name, args, arg_names, star, agg, params)
         }
-        // lower / upper, overloaded across the range accessors (range → element) and the text
-        // casing functions (text → text, collation.md §16): the one argument resolves once and its
-        // type picks the overload (functions.md §9).
-        ResolverHook::LowerUpper => no_named_no_star(name, arg_names, star)
-            .and_then(|()| resolve_lower_upper(scope, name, args, agg, params)),
         // timezone(zone, value), the desugar of `value AT TIME ZONE zone` (grammar.md §49,
         // timezones.md §6) and a callable function, overloaded on the value's family.
         ResolverHook::Timezone => no_named_no_star(name, arg_names, star)
@@ -242,37 +216,10 @@ pub(crate) fn run_scalar_hook(
             resolve_json_object(scope, name, name == "json_object", args, agg, params)
         }),
         ResolverHook::Jsonpath => hook_jsonpath(scope, name, args, arg_names, star, agg, params),
-        // The enum support functions (enum.md §6): anyenum slots, the argument supplying only its
-        // enum type.
-        ResolverHook::EnumSupport => no_named_no_star(name, arg_names, star)
-            .and_then(|()| resolve_enum_func(scope, name, args, agg, params)),
-        // The array <-> text conversions (array-functions.md §15): array_to_string's anyarray slot
-        // binds no result type and string_to_array's text[] result is not scalar.
-        ResolverHook::ArrayText => no_named_no_star(name, arg_names, star)
-            .and_then(|()| resolve_array_text_func(scope, name, args, agg, params)),
-        // The polymorphic array functions (array-functions.md §2), whose anyarray / anyelement
-        // slots need §2's unification.
-        ResolverHook::Array => no_named_no_star(name, arg_names, star)
-            .and_then(|()| resolve_array_func(scope, name, args, agg, params)),
-        // The polymorphic range functions (range-functions.md §1, §4).
-        ResolverHook::Range => no_named_no_star(name, arg_names, star)
-            .and_then(|()| resolve_range_func(scope, name, args, agg, params)),
         // A range constructor (range-functions.md §2): a call whose name is a range type's name or
         // alias, with a concrete range result and its bounds coerced to the element.
         ResolverHook::RangeConstructor => no_named_no_star(name, arg_names, star)
             .and_then(|()| resolve_range_ctor(scope, name, args, agg, params)),
-        // The regex scalar functions (regex.md §8, §8b), which run on the RegexFunc node.
-        ResolverHook::Regexp => no_named_no_star(name, arg_names, star)
-            .and_then(|()| resolve_regex_func(scope, name, args, agg, params)),
-        // `div(a, b)`, the truncated (toward zero) integer quotient of two numerics at scale 0
-        // (PostgreSQL's div(numeric, numeric)). Two arguments only.
-        ResolverHook::Div => {
-            if args.len() != 2 {
-                return None;
-            }
-            no_named_no_star(name, arg_names, star)
-                .and_then(|()| resolve_div(scope, args, agg, params))
-        }
         // `gcd(a, b)` / `lcm(a, b)` with the integer promotion the arithmetic operators do (an
         // integer pair → the promoted integer, a decimal operand → numeric). Two arguments only.
         ResolverHook::GcdLcm => {

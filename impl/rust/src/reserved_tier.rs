@@ -245,8 +245,12 @@ impl ReservedTier {
             let bind = kernel_binder(k.name).expect("every catalog kernel has a binder");
             for b in k.builtin {
                 let rows = self.by_name.get(b.name).map_or(&[][..], Vec::as_slice);
+                // An entry names a function row when it says so (kind = "function"), or when no
+                // operator row shares its name (an operator's internal name, div or mod, is the
+                // operator's otherwise).
+                let function = b.function || rows.iter().all(|o| o.kind == "function");
                 for &o in rows {
-                    if o.arg_families.len() != b.types.len() {
+                    if o.arg_families.len() != b.types.len() || (o.kind == "function") != function {
                         continue;
                     }
                     let i = self.row_index(o).expect("a registered row");
@@ -275,7 +279,9 @@ impl ReservedTier {
                         .iter()
                         .zip(types.iter())
                         .all(|(f, st)| family_matches(f, &resolved_type_of(*st)));
-                    if admits {
+                    // A row narrowed to exact argument types (catalog.toml arg_types) runs at those
+                    // alone.
+                    if admits && (o.arg_types.is_empty() || o.arg_types == b.types) {
                         self.row_kernels[i].push(RowKernel {
                             kernel: k,
                             bind,
@@ -516,9 +522,26 @@ impl ReservedTier {
         self.name(name).range_func
     }
 
-    /// Whether catalog.toml lists `name` in `hand_resolved_functions`.
+    /// Whether catalog.toml lists `name` in `hand_resolved_functions` and its calls are hand-routed
+    /// here (a name whose resolver hook has retired is not, [`retire_hand_resolved`](Self::retire_hand_resolved)).
     pub(crate) fn is_hand_resolved(&self, name: &str) -> bool {
         self.name(name).hand_resolved
+    }
+
+    /// Clear the hand-resolved flag of a name whose resolver hook has retired here: it has function
+    /// rows and no hook, so its calls resolve through its rows' registrations, as any function row's
+    /// do, not the hand-routed host-argument retry (builtin-registration.md §7 step 6c item 4).
+    fn retire_hand_resolved(&mut self) {
+        for name in &self.hand_resolved {
+            if self.scalar_hooks.contains_key(name) || self.set_hooks.contains_key(name) {
+                continue;
+            }
+            if let Some(n) = self.names.get_mut(name)
+                && n.scalar
+            {
+                n.hand_resolved = false;
+            }
+        }
     }
 
     /// Whether `name` (exact) is a built-in aggregate: a catalog aggregate's surface, a
@@ -634,18 +657,32 @@ impl ReservedTier {
         self.fn_entries.get_or_init(|| {
             let mut r = ExtensionRegistry::seeding_reserved(self);
             for row in RESERVED_FUNCTION_ROWS {
-                let f = HostFunction::engine_kernel(
+                let mut f = HostFunction::engine_kernel(
                     row.name,
                     row.args.to_vec(),
                     row.result,
                     row.kernel,
                 );
+                // A row with parameter names (make_date(year, month, day)) declares them, so named
+                // notation reaches it (builtin-registration.md §7 step 6c item 4).
+                if !row.param_names.is_empty() {
+                    f = f.param_names(row.param_names);
+                }
                 if let Err(e) = r.register_function(f) {
                     panic!("BUG: registering the reserved function {}: {e}", row.name);
                 }
             }
             r.functions
         })
+    }
+
+    /// The parameter names of the reserved scalar function `name`'s registration that declares them
+    /// (make_date's year, month, day), `None` when none does.
+    pub(crate) fn function_param_names(&self, name: &str) -> Option<&'static [&'static str]> {
+        RESERVED_FUNCTION_ROWS
+            .iter()
+            .find(|r| r.name == name && !r.param_names.is_empty())
+            .map(|r| r.param_names)
     }
 
     /// The call forms of the reserved scalar functions of `name` that take `nargs` arguments
@@ -757,6 +794,7 @@ pub(crate) fn builtin_tier() -> &'static ReservedTier {
         crate::operators::register_catalog_rows(&mut t);
         register_resolver_hooks(&mut t);
         t.index();
+        t.retire_hand_resolved();
         t.attach_row_kernels();
         t
     })

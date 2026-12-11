@@ -206,6 +206,19 @@ export class ReservedTier {
     this.setReturningNamed = groupRows(this.setReturning, (r) => r.name);
   }
 
+  // retireHandResolved clears the hand-resolved flag of a name whose resolver hook has retired: it
+  // has function rows and no hook, so its calls resolve through its rows' registrations, as any
+  // function row's do, not the hand-routed host-argument retry (builtin-registration.md §7 step 6c
+  // item 4).
+  retireHandResolved(): void {
+    for (const name of this.handResolved) {
+      const n = this.names.get(name)!;
+      if (n.handResolved && n.scalar && !this.scalarHooks.has(name) && !this.setHooks.has(name)) {
+        n.handResolved = false;
+      }
+    }
+  }
+
   // --- the name questions ------------------------------------------------------------------------
 
   // scalarHook is the resolver hook registered for name in an expression, or HOOK_NONE.
@@ -320,6 +333,7 @@ export function builtinTier(): ReservedTier {
     registerCatalogRows(t);
     registerResolverHooks(t.scalarHooks, t.setHooks);
     t.index();
+    t.retireHandResolved();
     builtin = t;
   }
   return builtin;

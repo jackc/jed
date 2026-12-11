@@ -14,7 +14,7 @@ import {
   scalarRegistrations,
 } from "../src/reserved_functions.ts";
 import { builtinTier } from "../src/reserved_tier.ts";
-import { resolvedTypeOf } from "../src/scope.ts";
+import { resolvedTypeOf, rtName } from "../src/scope.ts";
 
 // Every argument type tuple of every function row an engine kernel implements is admitted by exactly
 // one registration of the row's name and arity, which names the row's kernel at that tuple and has
@@ -48,6 +48,12 @@ test("the reserved function registrations cover every kernel-implemented functio
       assert.equal(e.ekernel, rk?.kernel, `${at}: the registration names another kernel`);
       assert.equal(e.volatility, o.volatility, `${at}: volatility`);
       assert.equal(e.strict, o.null === "propagates", `${at}: strictness`);
+      const rule = e.rule;
+      if (rule !== null && rule.kind === "fixed" && rule.fixed.ctype !== null) {
+        // A fixed container result (string_to_array → text[]) is the row's.
+        assert.equal(rtName(rule.fixed.ctype), o.result, `${at}: result`);
+        continue;
+      }
       assert.equal(reservedResult(e, tys), scalarResultType(o.result, tys), `${at}: result`);
     }
   }

@@ -22,32 +22,25 @@ export const HOOK_NONE = 0;
 export const HOOK_VARIADIC_ANY = 1;
 export const HOOK_MAKE_INTERVAL = 2;
 export const HOOK_MAKE_DATETIME = 3;
-export const HOOK_LOWER_UPPER = 4;
-export const HOOK_TIMEZONE = 5;
-export const HOOK_DATE_TRUNC = 6;
-export const HOOK_JSONB_SET = 7;
-export const HOOK_JSON_IMAGE = 8;
-export const HOOK_JSON_OBJECT = 9;
-export const HOOK_JSONPATH = 10;
-export const HOOK_ENUM_SUPPORT = 11;
-export const HOOK_ARRAY_TEXT = 12;
-export const HOOK_ARRAY = 13;
-export const HOOK_RANGE = 14;
-export const HOOK_RANGE_CONSTRUCTOR = 15;
-export const HOOK_REGEXP = 16;
-export const HOOK_DIV = 17;
-export const HOOK_GCD_LCM = 18;
-export const HOOK_WIDTH_BUCKET = 19;
-export const HOOK_MOD = 20;
+export const HOOK_TIMEZONE = 4;
+export const HOOK_DATE_TRUNC = 5;
+export const HOOK_JSONB_SET = 6;
+export const HOOK_JSON_IMAGE = 7;
+export const HOOK_JSON_OBJECT = 8;
+export const HOOK_JSONPATH = 9;
+export const HOOK_RANGE_CONSTRUCTOR = 10;
+export const HOOK_GCD_LCM = 11;
+export const HOOK_WIDTH_BUCKET = 12;
+export const HOOK_MOD = 13;
 // The FROM hooks follow; FIRST_SET_HOOK marks them.
-export const HOOK_JSON_TO_RECORD = 21;
-export const HOOK_JSON_POPULATE = 22;
-export const HOOK_UNNEST = 23;
-export const HOOK_GENERATE_SERIES = 24;
-export const HOOK_REGEXP_SET = 25;
-export const HOOK_JSON_EACH = 26;
-export const HOOK_JSON_ELEMENTS = 27;
-export const HOOK_JSONPATH_SET = 28;
+export const HOOK_JSON_TO_RECORD = 14;
+export const HOOK_JSON_POPULATE = 15;
+export const HOOK_UNNEST = 16;
+export const HOOK_GENERATE_SERIES = 17;
+export const HOOK_REGEXP_SET = 18;
+export const HOOK_JSON_EACH = 19;
+export const HOOK_JSON_ELEMENTS = 20;
+export const HOOK_JSONPATH_SET = 21;
 
 // FIRST_SET_HOOK is the first FROM hook's id: an id below it types a call in an expression.
 const FIRST_SET_HOOK = HOOK_JSON_TO_RECORD;
@@ -57,20 +50,13 @@ const RESOLVER_HOOK_IDS: ReadonlyMap<string, ResolverHookId> = new Map([
   ["resolve_variadic_any", HOOK_VARIADIC_ANY],
   ["resolve_make_interval", HOOK_MAKE_INTERVAL],
   ["resolve_make_datetime", HOOK_MAKE_DATETIME],
-  ["resolve_lower_upper", HOOK_LOWER_UPPER],
   ["resolve_timezone", HOOK_TIMEZONE],
   ["resolve_date_trunc", HOOK_DATE_TRUNC],
   ["resolve_jsonb_set", HOOK_JSONB_SET],
   ["resolve_json_image", HOOK_JSON_IMAGE],
   ["resolve_json_object", HOOK_JSON_OBJECT],
   ["resolve_jsonpath", HOOK_JSONPATH],
-  ["resolve_enum_support", HOOK_ENUM_SUPPORT],
-  ["resolve_array_text", HOOK_ARRAY_TEXT],
-  ["resolve_array", HOOK_ARRAY],
-  ["resolve_range", HOOK_RANGE],
   ["resolve_range_constructor", HOOK_RANGE_CONSTRUCTOR],
-  ["resolve_regexp", HOOK_REGEXP],
-  ["resolve_div", HOOK_DIV],
   ["resolve_gcd_lcm", HOOK_GCD_LCM],
   ["resolve_width_bucket", HOOK_WIDTH_BUCKET],
   ["resolve_mod", HOOK_MOD],

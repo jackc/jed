@@ -569,6 +569,7 @@ import {
 import { aggregateTiers, earliestTier, formTiers, type TierOf } from "./component_order.ts";
 import {
   bindReservedCall,
+  functionParamNames,
   functionForms as reservedFunctionForms,
   RESERVED_TIER_RANK,
   reservedExactForm,
@@ -888,11 +889,7 @@ import {
 } from "./operators.ts";
 import type { ReservedTier } from "./reserved_tier.ts";
 import {
-  HOOK_ARRAY,
-  HOOK_ARRAY_TEXT,
   HOOK_DATE_TRUNC,
-  HOOK_DIV,
-  HOOK_ENUM_SUPPORT,
   HOOK_GCD_LCM,
   HOOK_GENERATE_SERIES,
   HOOK_JSON_EACH,
@@ -904,14 +901,11 @@ import {
   HOOK_JSONB_SET,
   HOOK_JSONPATH,
   HOOK_JSONPATH_SET,
-  HOOK_LOWER_UPPER,
   HOOK_MAKE_DATETIME,
   HOOK_MAKE_INTERVAL,
   HOOK_MOD,
   HOOK_NONE,
-  HOOK_RANGE,
   HOOK_RANGE_CONSTRUCTOR,
-  HOOK_REGEXP,
   HOOK_REGEXP_SET,
   HOOK_TIMEZONE,
   HOOK_UNNEST,
@@ -1089,7 +1083,6 @@ import {
   resolveContainerUpdate,
   integerLiteralType,
   narrowAssignedConst,
-  resolveOperandPair,
   resolveParamNode,
   rtEquatable,
 } from "./kernels.ts";
@@ -1114,12 +1107,9 @@ import {
   orderAliasMatch,
   orderKeyDeriv,
   rejectIndeterminateTarget,
-  type FirstPass,
   adoptUnknownArg,
   castToFloat,
   isIntOrDecimalKind,
-  opaqueFirstPass,
-  reResolve,
   resolve,
   resolveArg,
   resolveBinary,
@@ -1127,7 +1117,6 @@ import {
   resolveBooleanFilterUnfolded,
   resolveCollationName,
   resolveDeriv,
-  resolveFirst,
   resolveIntOrDecimalPair,
   resolveJsonObject,
   resolveJsonImage,
@@ -56071,18 +56060,11 @@ export function resolveFuncCall(
       // make_interval, the one named and defaulted function (functions.md §11).
       case HOOK_MAKE_INTERVAL:
         return resolveMakeInterval(scope, e, ag, params);
-      // make_date / make_time / make_timestamp / make_timestamptz, its named siblings (§11);
-      // make_timestamptz is overloaded on arity (a session-zone 6-argument form and an
-      // explicit-zone 7-argument form). The resolver picks the overload and normalizes named
-      // notation.
+      // make_timestamptz, make_interval's named sibling (§11), overloaded on arity (a session-zone
+      // 6-argument form and an explicit-zone 7-argument form). The resolver picks the overload and
+      // normalizes named notation.
       case HOOK_MAKE_DATETIME:
         return resolveMakeTimestamp(scope, lname, e, ag, params);
-      // lower / upper, overloaded across the range accessors (range → element) and the text casing
-      // functions (text → text, collation.md §16): the one argument resolves once and its type
-      // picks the overload (functions.md §9).
-      case HOOK_LOWER_UPPER:
-        noNamedNoStar(e);
-        return resolveLowerUpper(scope, lname, e, ag, params);
       // timezone(zone, value), the desugar of `value AT TIME ZONE zone` (grammar.md §49,
       // timezones.md §6) and a callable function, overloaded on the value's family.
       case HOOK_TIMEZONE:
@@ -56139,45 +56121,11 @@ export function resolveFuncCall(
                 : "queryArray";
         return resolveJsonpathFn(scope, lname, kind, tz, e.args, e.argNames, ag, params);
       }
-      // The enum support functions (enum.md §6): anyenum slots, the argument supplying only its
-      // enum type.
-      case HOOK_ENUM_SUPPORT:
-        noNamedNoStar(e);
-        return resolveEnumFunc(scope, lname, e.args, ag, params);
-      // The array <-> text conversions (array-functions.md §15): array_to_string's anyarray slot
-      // binds no result type and string_to_array's text[] result is not scalar.
-      case HOOK_ARRAY_TEXT:
-        rejectNamed(lname, e.argNames);
-        return resolveArrayTextFunc(scope, e, ag, params);
-      // The polymorphic array functions (array-functions.md §2), whose anyarray / anyelement slots
-      // need §2's unification.
-      case HOOK_ARRAY:
-        rejectNamed(lname, e.argNames);
-        return resolveArrayFunc(scope, e, ag, params);
-      // The polymorphic range functions (range-functions.md §1, §4).
-      case HOOK_RANGE:
-        rejectNamed(lname, e.argNames);
-        return resolveRangeFunc(scope, e, ag, params);
       // A range constructor (range-functions.md §2): a call whose name is a range type's name or
       // alias, with a concrete range result and its bounds coerced to the element.
       case HOOK_RANGE_CONSTRUCTOR:
         rejectNamed(lname, e.argNames);
         return resolveRangeCtor(scope, e, ag, params);
-      // The regex scalar functions (regex.md §8, §8b), which run on the regexFunc node.
-      case HOOK_REGEXP:
-        rejectNamed(lname, e.argNames);
-        return resolveRegexFunc(scope, e, ag, params);
-      // `div(a, b)`, the truncated (toward zero) integer quotient of two numerics at scale 0
-      // (PostgreSQL's div(numeric, numeric)). Integer and decimal operands are accepted (integers
-      // promote, as PostgreSQL's implicit casts do); a float or other operand is 42883. Two
-      // arguments only.
-      case HOOK_DIV: {
-        if (e.args.length !== 2) break;
-        noNamedNoStar(e);
-        const p = resolveOperandPair(scope, e.args[0]!, e.args[1]!, ag, params);
-        if (!decimalArgument(p.lt) || !decimalArgument(p.rt)) throw noFuncOverload("div");
-        return scalarFuncNode("div", [p.rl, p.rr], "decimal", undefined, true);
-      }
       // `gcd(a, b)` / `lcm(a, b)` with the integer promotion the arithmetic operators do (an
       // integer pair → the promoted integer, a decimal operand → numeric). Two arguments only.
       case HOOK_GCD_LCM: {
@@ -56276,9 +56224,23 @@ export function resolveFuncCall(
   // routes here too; resolveScalarFunc tries the built-in catalog first, then the host registry).
   const hostFns = hostRegistryOf(scope);
   if (reservedOf(scope).isScalarFunc(lname) || (hostFns?.hasFunction(lname) ?? false)) {
-    // A built-in scalar row has no parameter names (those that do have dedicated resolvers), so a
-    // call in named notation reaches the host functions of the name alone (extensibility.md
-    // §4.2.7).
+    // A built-in registration with parameter names (make_date(year, month, day)) takes a call in
+    // named notation as its catalog row always has: the arguments placed by name, then resolved as
+    // a positional call (builtin-registration.md §7 step 6c item 4).
+    if (namedCall(e.argNames)) {
+      const names = functionParamNames(reservedOf(scope), lname);
+      if (names !== null) {
+        const placed = placeNamedArgs(lname, names, e.args, e.argNames);
+        const positional: Expr[] = [];
+        for (const a of placed) {
+          if (a === null) throw noFuncOverload(lname); // a parameter left out
+          positional.push(a);
+        }
+        return resolveScalarFunc(scope, { name: e.name, args: positional, star: e.star }, ag, params);
+      }
+    }
+    // Another built-in scalar row has no parameter names, so a call in named notation reaches the
+    // host functions of the name alone (extensibility.md §4.2.7).
     if (namedCall(e.argNames) && (hostFns?.hasFunction(lname) ?? false)) {
       return resolveHostOnlyCall(scope, e, ag, params);
     }
@@ -56484,54 +56446,6 @@ export function regexFuncNode(
 
 // rejectNamed throws 42883 if any argument is named — named notation is valid only for a function
 // that declares parameter names (PG's "function ... has no parameter named X").
-// resolveEnumFunc resolves enum_first / enum_last / enum_range (spec/design/enum.md §6, the catalog's
-// anyenum rows). Every argument must be of one enum type — an untyped NULL leaves its slot to the
-// other argument, and a bare string literal beside an enum argument reads as that enum (PostgreSQL's
-// unknown); an argument of no enum type at all (an untyped literal alone included) is 42883. The node
-// is stable and never folded: it reads the label table of the statement's catalog.
-function resolveEnumFunc(
-  scope: Scope,
-  name: string,
-  args: Expr[],
-  ag: AggCtx,
-  params: ParamTypes,
-): { node: RExpr; type: ResolvedType } {
-  let func: EnumFunc;
-  if (name === "enum_first" && args.length === 1) func = "first";
-  else if (name === "enum_last" && args.length === 1) func = "last";
-  else if (name === "enum_range" && args.length === 1) func = "range";
-  else if (name === "enum_range" && args.length === 2) func = "rangeBetween";
-  else throw noFuncOverload(name);
-  const nodes: RExpr[] = [];
-  const types: ResolvedType[] = [];
-  for (const a of args) {
-    const r = resolve(scope, a, null, ag, params);
-    nodes.push(r.node);
-    types.push(r.type);
-  }
-  const found = types.find((t) => t.kind === "enum");
-  if (found === undefined || found.kind !== "enum") throw noFuncOverload(name);
-  const et = found.t;
-  for (let i = 0; i < args.length; i++) {
-    const t = types[i]!;
-    const a = args[i]!;
-    if (t.kind === "enum" && t.t.name === et.name) continue;
-    if (t.kind === "null") continue;
-    if (t.kind === "text" && a.kind === "literal" && a.literal.kind === "text") {
-      const text = a.literal.text;
-      nodes[i] = { kind: "constEnum", value: atPosition(a.loc, () => et.parse(text)) };
-      continue;
-    }
-    throw noFuncOverload(name);
-  }
-  const result: ResolvedType =
-    func === "first" || func === "last"
-      ? { kind: "enum", t: et }
-      : { kind: "array", elem: { kind: "enum", t: et } };
-  params.nonimmutable = true;
-  return { node: { kind: "enumFunc", func, ty: et, args: nodes }, type: result };
-}
-
 export function rejectNamed(name: string, argNames: (string | null)[]): void {
   for (const n of argNames) {
     if (n !== null) {
@@ -57785,6 +57699,17 @@ export function matchPoly(
       }
     }
   }
+  // anyenum binds ELEM := an enum argument's type (enum.md §6).
+  for (let j = 0; j < slots.length; j++) {
+    if (slots[j] === "anyenum") {
+      const t = tys[j]!;
+      if (t.kind === "enum") {
+        if (!unify(t)) return { elem: null, matched: false };
+      } else if (t.kind !== "null") {
+        return { elem: null, matched: false }; // a non-enum where anyenum is required
+      }
+    }
+  }
   for (let j = 0; j < slots.length; j++) {
     if (isElementSlot(slots[j]!) && tys[j]!.kind !== "null") {
       if (!unify(tys[j]!, slots[j] === "anycompatible")) return { elem: null, matched: false };
@@ -57794,6 +57719,7 @@ export function matchPoly(
     if (
       !isArraySlot(slots[j]!) &&
       slots[j] !== "anyrange" &&
+      slots[j] !== "anyenum" &&
       !isElementSlot(slots[j]!) &&
       !familyMatches(slots[j]!, tys[j]!)
     ) {
@@ -57815,7 +57741,7 @@ export function polyResultType(code: string, elem: ResolvedType | null): Resolve
     if (elem === null) throw indeterminatePoly();
     return { kind: "range", elem };
   }
-  if (code === "anyelement") {
+  if (code === "anyelement" || code === "anyenum") {
     if (elem === null) throw indeterminatePoly();
     return elem;
   }
@@ -57882,165 +57808,12 @@ export function elemScalarHint(t: ResolvedType): ScalarType | null {
   }
 }
 
-// resolveArrayTextFunc resolves array_to_string(anyarray, text [, text]) and
-// string_to_array(text, text [, text]) (array-functions.md §15). The text slots take a text hint, so
-// a bare string literal, an untyped NULL, or a bare $N adapts to text; any other type is 42883.
-// array_to_string's first argument must be an array: an untyped operand there leaves the polymorphic
-// type undetermined (42804, PostgreSQL), and a non-array is 42883.
-function resolveArrayTextFunc(
-  scope: Scope,
-  e: { name: string; args: Expr[]; star: boolean },
-  ag: AggCtx,
-  params: ParamTypes,
-): { node: RExpr; type: ResolvedType } {
-  if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-  const name = e.name as ArrayFuncName;
-  if (e.args.length !== 2 && e.args.length !== 3) throw noFuncOverload(name);
-  const toString = name === "array_to_string";
-  const untyped = () =>
-    engineError(
-      "datatype_mismatch",
-      "could not determine polymorphic type because input has type unknown",
-    );
-  const rargs: RExpr[] = [];
-  e.args.forEach((a, i) => {
-    if (i === 0 && toString) {
-      // An untyped operand (a bare string literal or $N) cannot bind the polymorphic type.
-      if ((a.kind === "literal" && a.literal.kind === "text") || a.kind === "param")
-        throw untyped();
-      const r = resolve(scope, a, null, ag, params);
-      if (r.type.kind === "null") throw untyped();
-      if (r.type.kind !== "array") throw noFuncOverload(name);
-      rargs.push(r.node);
-      return;
-    }
-    const r = textOperand(resolve(scope, a, "text", ag, params));
-    if (r.type.kind !== "text" && r.type.kind !== "null") throw noFuncOverload(name);
-    rargs.push(r.node);
-  });
-  const type: ResolvedType = toString
-    ? { kind: "text" }
-    : { kind: "array", elem: { kind: "text" } };
-  // The overload's catalog volatility: array_to_string is stable (a timestamptz element renders in
-  // the session zone, as in PostgreSQL), so it neither folds nor enters an index; string_to_array
-  // is immutable.
-  const desc = scalarFuncDescArity(reservedOf(scope), name, e.args.length)!;
-  params.nonimmutable ||= desc.volatility !== "immutable";
-  const immutableCall = desc.volatility === "immutable";
-  return { node: { kind: "arrayFunc", func: name, args: rargs, immutableCall }, type };
-}
-
-// resolveArrayFunc resolves a polymorphic array function call (array-functions.md §3): resolve the
-// arguments, unify ELEM across the anyarray/anyelement slots to pick the overload (42883 on no match),
-// and compute the result type from the matched result code. Two passes (§2): pass 1 resolves the
-// arguments with no hint to discover the array's element type; if that element is a scalar, pass 2
-// re-resolves the polymorphic-slot arguments with it as the ctx, so an untyped literal element (or an
-// ARRAY[…] constructor argument) adapts to the array's element type, with a range check. The kernel id
-// is the name; NULL handling lives in the eval kernel.
-export function resolveArrayFunc(
-  scope: Scope,
-  e: { name: string; args: Expr[]; star: boolean },
-  ag: AggCtx,
-  params: ParamTypes,
-): { node: RExpr; type: ResolvedType } {
-  if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-  const name = e.name as ArrayFuncName;
-  // Each array-function name is single-overload; find its row by (name, arity). A wrong argument count
-  // matches no overload (42883), exactly as a missing scalar overload does.
-  const desc = reservedOf(scope).functionRow(name, e.args.length);
-  if (!desc) throw noFuncOverload(name);
-  const slots = desc.argFamilies;
-
-  const firsts: FirstPass[] = [];
-  for (const a of e.args) {
-    // A bare $N an earlier occurrence typed is typed here (functions.md §9.1).
-    if (a.kind === "param") firsts.push(opaqueFirstPass(resolveArg(scope, a, null, ag, params)));
-    else firsts.push(resolveFirst(scope, a, ag, params));
-  }
-  // Pass 2: adapt the polymorphic args to the array's element type, if it is a scalar. The hint is the
-  // element type of the first anyarray argument. Only an argument's hint-sensitive parts resolve again
-  // (reResolve), so nested array functions resolve each subexpression once. A bare untyped $N in an
-  // array slot is not an element: it adopts the array type below.
-  let hint: ScalarType | null = null;
-  for (let j = 0; j < slots.length; j++) {
-    const t = firsts[j]!.type;
-    if (isArraySlot(slots[j]!) && t.kind === "array") {
-      hint = elemScalarHint(t.elem);
-      break;
-    }
-  }
-  const rargs: RExpr[] = [];
-  const tys: ResolvedType[] = [];
-  for (let j = 0; j < e.args.length; j++) {
-    const first = firsts[j]!;
-    const slot = slots[j]!;
-    const bareParam = e.args[j]!.kind === "param";
-    const typedParam = bareParam && first.type.kind !== "null";
-    const r0 =
-      hint !== null &&
-      !typedParam &&
-      (isElementSlot(slot) || (isArraySlot(slot) && !bareParam))
-        ? reResolve(scope, e.args[j]!, hint, first, ag, params)
-        : first;
-    // A text slot reads a bpchar argument stripped (bpchar.md §7).
-    const r = slot === "text" ? textOperand(r0) : r0;
-    rargs.push(r.node);
-    tys.push(r.type);
-  }
-  resolvePolyUnknowns(scope, e.args, slots, rargs, tys, params);
-  const matchedPoly = matchPoly(slots, tys);
-  if (!matchedPoly.matched) throw noFuncOverload(name);
-  const elem = polyUnknownElem(scope, e.args, slots, matchedPoly.elem, rargs, tys, params);
-  const type = polyResultType(desc.result, elem);
-  if (elem !== null) {
-    for (let j = 0; j < slots.length; j++) {
-      rargs[j] = coerceCompatibleArg(rargs[j]!, tys[j]!, slots[j]!, elem);
-    }
-  }
-  return {
-    node: {
-      kind: "arrayFunc",
-      func: name,
-      args: rargs,
-      immutableCall: desc.volatility === "immutable",
-    },
-    type,
-  };
-}
-
-// resolvePolyUnknowns types the unknown-typed arguments in the concrete slots of a polymorphic
-// function (functions.md §9.1): an untyped NULL or $N there takes the slot's family, as in the generic
-// path (array_length(xs, $1) types $1 i64).
-function resolvePolyUnknowns(
-  scope: Scope,
-  args: Expr[],
-  slots: readonly string[],
-  rargs: RExpr[],
-  tys: ResolvedType[],
-  params: ParamTypes,
-): void {
-  for (let i = 0; i < slots.length; i++) {
-    const slot = slots[i]!;
-    if (tys[i]!.kind !== "null" || isPolySlot(slot)) continue;
-    const st = familyParamType(slot);
-    if (st === null) continue;
-    const r = adoptUnknownArg(scope, args[i]!, scalarColType(st), rargs[i]!, params);
-    rargs[i] = r.node;
-    tys[i] = r.type;
-  }
-}
-
-// isPolySlot reports whether a catalog slot is one of the polymorphic pseudo-families.
-function isPolySlot(slot: string): boolean {
-  return isArraySlot(slot) || isElementSlot(slot) || slot === "anyrange";
-}
-
 // polyUnknownElem settles the polymorphic slots' unknown-typed arguments once the overload matched
 // (functions.md §9.1). When every polymorphic argument is unknown, an anycompatible family takes text,
 // as PostgreSQL's common-type rule does (array_append(NULL, NULL) is a text[]), and a strict one
 // cannot determine its type: 42804. Then each untyped $N in a polymorphic slot adopts the bound type:
 // the element, its array, or its range. It returns the (possibly defaulted) element type.
-function polyUnknownElem(
+export function polyUnknownElem(
   scope: Scope,
   args: Expr[],
   slots: readonly string[],
@@ -58065,7 +57838,7 @@ function polyUnknownElem(
     let ty: ResolvedType;
     if (isArraySlot(slot)) ty = { kind: "array", elem };
     else if (slot === "anyrange") ty = { kind: "range", elem };
-    else if (isElementSlot(slot)) ty = elem;
+    else if (isElementSlot(slot) || slot === "anyenum") ty = elem;
     else continue;
     const st = elemScalarHint(ty);
     const ct: ColType | null =
@@ -58076,54 +57849,6 @@ function polyUnknownElem(
     tys[i] = r.type;
   }
   return elem;
-}
-
-// rangeFuncId is the kernel id for range accessor name (each is single-arity, so the name selects
-// the kernel). Total over the catalog's range-function names (ReservedTier.isRangeFunc gates the
-// call).
-export function rangeFuncId(name: string): RangeFuncName {
-  switch (name) {
-    case "lower":
-    case "upper":
-    case "isempty":
-    case "lower_inc":
-    case "upper_inc":
-    case "lower_inf":
-    case "upper_inf":
-      return name;
-    default:
-      throw new Error("rangeFuncId: " + name + " is not a catalog range function");
-  }
-}
-
-// resolveLowerUpper resolves lower/upper, overloaded across the range accessors and the text casing
-// functions (functions.md §9, collation.md §16). The single argument resolves once (offering "text" as
-// the literal-adaptation hint, so a bare NULL / untyped $1 adapts to text — the common case; a typed
-// range keeps its range type and ignores the scalar hint). A text/NULL argument folds case ("casing",
-// result text); a range argument is the bound accessor ("rangeFunc", result the element type);
-// anything else is 42883 (no overload).
-export function resolveLowerUpper(
-  scope: Scope,
-  name: string,
-  e: { name: string; args: Expr[] },
-  ag: AggCtx,
-  params: ParamTypes,
-): { node: RExpr; type: ResolvedType } {
-  if (e.args.length !== 1) throw noFuncOverload(name);
-  const r = textOperand(resolveArg(scope, e.args[0]!, "text", ag, params));
-  if (r.type.kind === "text" || r.type.kind === "null") {
-    return {
-      node: { kind: "casing", upper: name === "upper", arg: r.node },
-      type: { kind: "text" },
-    };
-  }
-  if (r.type.kind === "range") {
-    return {
-      node: { kind: "rangeFunc", func: rangeFuncId(name), args: [r.node] },
-      type: r.type.elem,
-    };
-  }
-  throw noFuncOverload(name);
 }
 
 // resolveTimezone resolves timezone(zone, value) — the desugar of `value AT TIME ZONE zone`
@@ -58200,46 +57925,6 @@ export function resolveDateTrunc(
       immutableCall: vk !== "timestamptz",
     },
     type: value.type,
-  };
-}
-
-// resolveRangeFunc resolves a polymorphic range accessor over the anyrange pseudo-family
-// (range-functions.md §1). Simpler than resolveArrayFunc — the accessors take a single anyrange arg
-// with no anyelement arg, so there is no element-hint literal adaptation. lower/upper resolve to ELEM
-// (the bound type), the rest to boolean. The kernel id is the name; NULL handling lives in the eval
-// kernel.
-export function resolveRangeFunc(
-  scope: Scope,
-  e: { name: string; args: Expr[]; star: boolean },
-  ag: AggCtx,
-  params: ParamTypes,
-): { node: RExpr; type: ResolvedType } {
-  if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-  const name = e.name;
-  const desc = reservedOf(scope).functionRow(name, e.args.length);
-  if (!desc) throw noFuncOverload(name);
-  const slots = desc.argFamilies;
-
-  const rargs: RExpr[] = [];
-  const tys: ResolvedType[] = [];
-  for (const a of e.args) {
-    const r = resolveArg(scope, a, null, ag, params);
-    rargs.push(r.node);
-    tys.push(r.type);
-  }
-  const matchedPoly = matchPoly(slots, tys);
-  if (!matchedPoly.matched) throw noFuncOverload(name);
-  const elem = polyUnknownElem(scope, e.args, slots, matchedPoly.elem, rargs, tys, params);
-  const type = polyResultType(desc.result, elem);
-  // range_merge(anyrange, anyrange) → anyrange is a SET operation (= union, non-strict), not a scalar
-  // accessor: emit the shared "rangeSetOp" node (range-functions.md §4). An element no argument
-  // determines was already 42804 (both args untyped NULL), so the result type is bound here.
-  if (name === "range_merge") {
-    return { node: { kind: "rangeSetOp", op: "merge", args: rargs }, type };
-  }
-  return {
-    node: { kind: "rangeFunc", func: rangeFuncId(name), args: rargs },
-    type,
   };
 }
 

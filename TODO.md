@@ -552,6 +552,13 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   generic operator lexing built in all three cores on branch `claude/layout-classes-spec-e1e48c`;
   D12 — kernels in the environment, `CREATE FUNCTION … LANGUAGE internal` definitions in SQL —
   decided 2026-12-09, not built). _(size: L)_
+  - [ ] _follow-on:_ the reserved coercion pass's per-call cost. A built-in call whose argument
+    needs an implicit cast (`div(d, 2)`, `make_timestamp(…, 5)`, `corr(i, i)`) now goes through
+    the generic coercion pass where a hand resolver typed it directly: about 0.2–0.4 µs a call in
+    Rust (+5–8% planning a statement of such calls), +5% TS, +2–3% Go (step 6c items 3–4).
+    Candidates: cut `bind_generic`/`gen_call_args` allocations, resolve the converted call once
+    (TS resolves `make_timestamp`'s integer `sec` twice), memoize per (name, argument types) as the
+    operator matcher does. _(size: S)_
 - [x] **Runtime function registry.** → [extensibility.md §5](spec/design/extensibility.md)
   - [ ] _follow-on:_ built-in type-vtable dogfood (Fork A).
 - [x] **Batched host scalar functions.** → [extensibility.md §4.2/§5.1](spec/design/extensibility.md)

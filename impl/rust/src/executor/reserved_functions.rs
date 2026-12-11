@@ -21,7 +21,9 @@ pub(crate) fn reserved_exact_form(forms: &[HostCallForm], tys: &[ResolvedType]) 
 }
 
 /// Whether function `e`'s slots each admit the type of `tys` at no conversion: a family slot any of
-/// its members, an exact slot its own type.
+/// its members, an exact slot its own type, a polymorphic slot a typed argument of its kind, the
+/// slots binding one type variable ([`match_poly`]; `lower(anyrange)`, builtin-registration.md §7
+/// step 6c item 4).
 pub(crate) fn entry_admits_exactly(e: &HostFunction, tys: &[ResolvedType]) -> bool {
     if e.arg_types.len() != tys.len() {
         return false;
@@ -29,27 +31,242 @@ pub(crate) fn entry_admits_exactly(e: &HostFunction, tys: &[ResolvedType]) -> bo
     let exactly = |sig: &SigType, t: &ResolvedType| {
         !matches!(t, ResolvedType::Null) && sig_of_resolved(t).as_ref() == Some(sig)
     };
-    match &e.generic {
-        None => std::iter::zip(&e.arg_types, tys).all(|(sig, t)| exactly(sig, t)),
-        Some(g) => std::iter::zip(&g.slots, tys).all(|(sl, t)| {
-            if sl.kind == GenSlotKind::Family {
-                family_matches(sl.family, t)
-            } else {
-                exactly(&sl.sig, t)
-            }
-        }),
+    let Some(g) = &e.generic else {
+        return std::iter::zip(&e.arg_types, tys).all(|(sig, t)| exactly(sig, t));
+    };
+    let mut poly = 0;
+    for (sl, t) in std::iter::zip(&g.slots, tys) {
+        let admits = if sl.kind == GenSlotKind::Family {
+            family_matches(sl.family, t)
+        } else if sl.polymorphic() {
+            poly += 1;
+            poly_slot_admits(sl.kind, t)
+        } else {
+            exactly(&sl.sig, t)
+        };
+        if !admits {
+            return false;
+        }
+    }
+    poly < 2 || match_poly(&entry_families(e), tys).is_some()
+}
+
+/// Whether reserved function `e` has a polymorphic slot.
+fn has_poly_slot(e: &HostFunction) -> bool {
+    e.generic
+        .as_ref()
+        .is_some_and(|g| g.slots.iter().any(GenSlot::polymorphic))
+}
+
+/// Whether a typed argument of type `t` is of a polymorphic slot's kind: a range for anyrange, an
+/// array for anyarray, an enum for anyenum, any type for anyelement.
+fn poly_slot_admits(k: GenSlotKind, t: &ResolvedType) -> bool {
+    match k {
+        GenSlotKind::AnyRange => matches!(t, ResolvedType::Range(_)),
+        GenSlotKind::AnyArray | GenSlotKind::AnyCompatibleArray => {
+            matches!(t, ResolvedType::Array(_))
+        }
+        GenSlotKind::AnyEnum => matches!(t, ResolvedType::Enum(_)),
+        _ => !matches!(t, ResolvedType::Null),
     }
 }
 
+/// Reserved function `e`'s slots as catalog families ([`match_poly`]'s spelling): a polymorphic
+/// slot's pseudo-type, another slot's family ("" for none).
+fn entry_families(e: &HostFunction) -> Vec<&'static str> {
+    let g = e
+        .generic
+        .as_ref()
+        .expect("a polymorphic registration is generic");
+    g.slots
+        .iter()
+        .enumerate()
+        .map(|(i, sl)| {
+            if sl.polymorphic() {
+                polymorphic_slot_name(sl.kind)
+            } else {
+                slot_family_name(e, i).unwrap_or("")
+            }
+        })
+        .collect()
+}
+
 /// The catalog family reserved function `e`'s slot `i` stands for: a family slot's family, an exact
-/// slot's type's.
+/// slot's type's; `None` for a polymorphic slot, which an unknown argument does not adopt a family
+/// of.
 fn slot_family_name(e: &HostFunction, i: usize) -> Option<&'static str> {
-    if let Some(g) = &e.generic
-        && g.slots[i].kind == GenSlotKind::Family
-    {
-        return Some(g.slots[i].family);
+    if let Some(g) = &e.generic {
+        match g.slots[i].kind {
+            GenSlotKind::Family => return Some(g.slots[i].family),
+            GenSlotKind::Exact => {}
+            _ => return None,
+        }
     }
     arg_family(&resolved_type_of(e.arg_types[i].scalar()))
+}
+
+/// Bind reserved function `e`'s polymorphic slots over the call's arguments (`args`, resolved to
+/// `rargs` of types `tys`, both rewritten) as the polymorphic built-ins always have (functions.md
+/// §9.1): the typed arguments bind the type variable ([`match_poly`]); an unknown one — a bare NULL,
+/// an untyped `$N` or a bare string literal a slot does not take as text (`range_merge(r,
+/// '[1,2)')`) — then adopts the bound type, and with none bound the call is 42804
+/// ([`poly_unknown_elem`]); an anyenum slot with nothing bound is 42883, as PostgreSQL's
+/// `enum_first(unknown)`. An anycompatible argument converts to the common type. Returns the
+/// element type (builtin-registration.md §7 step 6c item 4).
+#[allow(clippy::too_many_arguments)]
+fn settle_reserved_poly(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    e: &HostFunction,
+    rargs: &mut [RExpr],
+    tys: &mut [ResolvedType],
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<ResolvedType> {
+    let g = e
+        .generic
+        .as_ref()
+        .expect("a polymorphic registration is generic");
+    if let Some(elem) = single_poly_elem(g, tys) {
+        return Ok(elem);
+    }
+    adapt_poly_constants(scope, args, g, rargs, tys, agg, params)?;
+    let fams = entry_families(e);
+    let mut literal = vec![false; tys.len()];
+    for (i, sl) in g.slots.iter().enumerate() {
+        if !sl.polymorphic()
+            || matches!(tys[i], ResolvedType::Null)
+            || poly_slot_admits(sl.kind, &tys[i])
+        {
+            continue;
+        }
+        if matches!(args[i], Expr::Literal(Literal::Text(_), _)) {
+            literal[i] = true;
+            tys[i] = ResolvedType::Null;
+        }
+    }
+    // The polymorphic slots alone bind the type variable; a family slot's unknown argument adopts
+    // its family afterwards (bind_reserved_call).
+    let (pfams, ptys): (Vec<&str>, Vec<ResolvedType>) = std::iter::zip(&g.slots, &fams)
+        .zip(tys.iter())
+        .filter(|((sl, _), _)| sl.polymorphic())
+        .map(|((_, f), t)| (*f, t.clone()))
+        .unzip();
+    let elem = match_poly(&pfams, &ptys).ok_or_else(|| no_func_overload(name))?;
+    if elem.is_none() && g.slots.iter().any(|sl| sl.kind == GenSlotKind::AnyEnum) {
+        // No argument names an enum: as PostgreSQL's enum_first(unknown), no function matches.
+        return Err(no_func_overload(name));
+    }
+    let elem = poly_unknown_elem(scope, args, &fams, elem, rargs, tys, params)?
+        .expect("an element type once the unknowns are settled");
+    for (i, sl) in g.slots.iter().enumerate() {
+        if !literal[i] {
+            continue;
+        }
+        let Expr::Literal(Literal::Text(text), pos) = &args[i] else {
+            unreachable!("a marked argument is a bare string literal")
+        };
+        if sl.kind == GenSlotKind::AnyEnum {
+            // A label beside an enum argument reads as that enum (enum.md §6).
+            let ResolvedType::Enum(et) = &elem else {
+                unreachable!("an anyenum slot binds an enum")
+            };
+            rargs[i] = RExpr::ConstEnum(et.parse(text).map_err(|e| e.with_position(pos.0))?);
+            tys[i] = elem.clone();
+            continue;
+        }
+        let bound = match sl.kind {
+            GenSlotKind::AnyRange => ResolvedType::Range(Box::new(elem.clone())),
+            GenSlotKind::AnyArray | GenSlotKind::AnyCompatibleArray => {
+                ResolvedType::Array(Box::new(elem.clone()))
+            }
+            _ => return Err(no_func_overload(name)),
+        };
+        let Some((r, t)) = adopt_container_param(scope, &args[i], &bound, params)? else {
+            return Err(no_func_overload(name));
+        };
+        rargs[i] = r;
+        tys[i] = t;
+    }
+    // An anycompatible argument converts to the common type (array_append(i64[], 2.5) is a
+    // decimal[]), as the polymorphic built-ins always have (array-functions.md §2.1).
+    for (i, slot) in fams.iter().enumerate() {
+        let r = std::mem::replace(&mut rargs[i], RExpr::ConstNull);
+        rargs[i] = coerce_compatible_arg(r, &tys[i], slot, &elem);
+    }
+    Ok(elem)
+}
+
+/// The element type of a call whose one polymorphic slot's argument is typed and of the slot's
+/// kind (`lower(r)`, `array_length(a, 1)`): what [`settle_reserved_poly`] binds, with no unknown to
+/// settle, no other constant to adapt and no common type to convert to. `None` otherwise.
+fn single_poly_elem(g: &GenericSig, tys: &[ResolvedType]) -> Option<ResolvedType> {
+    let mut slots = g
+        .slots
+        .iter()
+        .enumerate()
+        .filter(|(_, sl)| sl.polymorphic());
+    let (i, sl) = slots.next()?;
+    if slots.next().is_some() || !poly_slot_admits(sl.kind, &tys[i]) {
+        return None;
+    }
+    Some(match (sl.kind, &tys[i]) {
+        (GenSlotKind::AnyRange, ResolvedType::Range(e))
+        | (GenSlotKind::AnyArray | GenSlotKind::AnyCompatibleArray, ResolvedType::Array(e)) => {
+            (**e).clone()
+        }
+        (_, t) => t.clone(),
+    })
+}
+
+/// Re-resolve the constants in reserved function `g`'s element and array slots (a numeric literal,
+/// an `ARRAY[…]` of them) at the element type of its first array argument, as the polymorphic
+/// built-ins always have (array-functions.md §2.1): `array_append(f64[], 2)` appends a float,
+/// `array_cat(f64[], ARRAY[1, 2])` concatenates floats. A bare `$N` or string literal keeps its own
+/// adoption ([`settle_reserved_poly`]).
+fn adapt_poly_constants(
+    scope: &Scope,
+    args: &[Expr],
+    g: &GenericSig,
+    rargs: &mut [RExpr],
+    tys: &mut [ResolvedType],
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<()> {
+    let array =
+        |k: GenSlotKind| matches!(k, GenSlotKind::AnyArray | GenSlotKind::AnyCompatibleArray);
+    let Some(i) = g
+        .slots
+        .iter()
+        .zip(tys.iter())
+        .position(|(sl, t)| array(sl.kind) && matches!(t, ResolvedType::Array(_)))
+    else {
+        return Ok(());
+    };
+    let ResolvedType::Array(e) = &tys[i] else {
+        unreachable!()
+    };
+    let Some(hint) = elem_scalar_hint(e) else {
+        return Ok(());
+    };
+    for (i, sl) in g.slots.iter().enumerate() {
+        let element = matches!(
+            sl.kind,
+            GenSlotKind::AnyElement | GenSlotKind::AnyCompatible
+        );
+        let a = &args[i];
+        if !(element || array(sl.kind))
+            || matches!(a, Expr::Param(_, _) | Expr::Literal(Literal::Text(_), _))
+            || !hint_sensitive(a)
+        {
+            continue;
+        }
+        let (r, t) = resolve(scope, a, Some(hint), agg, params)?;
+        rargs[i] = r;
+        tys[i] = t;
+    }
+    Ok(())
 }
 
 /// The result type reserved function `e` decides over argument types `tys`: its fixed type, or its
@@ -69,7 +286,7 @@ pub(crate) fn reserved_result(e: &HostFunction, tys: &[ResolvedType]) -> ScalarT
         }
         GenResultRule::SameAs(i) => resolved_scalar_type(&tys[*i]),
         GenResultRule::Fixed(sl) => sl.sig.scalar(),
-        GenResultRule::Poly(_) => unreachable!("no reserved registration is polymorphic"),
+        GenResultRule::Poly(_) => unreachable!("a polymorphic result is bind_reserved_call's"),
     }
 }
 
@@ -93,6 +310,13 @@ pub(crate) fn bind_reserved_call(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
+    let elem = if has_poly_slot(e) {
+        Some(settle_reserved_poly(
+            scope, name, args, e, &mut rargs, &mut tys, agg, params,
+        )?)
+    } else {
+        None
+    };
     for i in 0..tys.len() {
         let literal = literals.is_some_and(|l| l[i]);
         if !matches!(tys[i], ResolvedType::Null) && !literal {
@@ -115,12 +339,29 @@ pub(crate) fn bind_reserved_call(
         && matches!(rargs.first(), Some(RExpr::ConstText(f)) if f.eq_ignore_ascii_case("epoch"));
     params.nonimmutable |= e.volatility != Volatility::Immutable && !epoch;
     params.attempt_unsafe |= e.volatility == Volatility::Volatile;
-    let result = reserved_result(e, &tys);
     let k = e
         .ekernel
         .expect("a reserved function names an engine kernel");
-    let node = bind_reserved_kernel(scope, k, rargs, &tys, result, params)?;
-    Ok((node, resolved_type_of(result)))
+    match e.generic.as_ref().map(|g| &g.rule) {
+        // A polymorphic result is the type its slots bind (lower(anyrange) → the element type).
+        Some(GenResultRule::Poly(kind)) => {
+            let rt = poly_result_type(polymorphic_slot_name(*kind), &elem)?;
+            let st = resolved_to_scalar(&rt);
+            let node = bind_reserved_kernel(scope, k, rargs, &tys, st, params)?;
+            Ok((node, rt))
+        }
+        // A fixed container result (string_to_array → text[]) is the registration's own type.
+        Some(GenResultRule::Fixed(sl)) if sl.ctype.is_some() => {
+            let rt = sl.ctype.clone().expect("a container result");
+            let node = bind_reserved_kernel(scope, k, rargs, &tys, None, params)?;
+            Ok((node, rt))
+        }
+        _ => {
+            let result = reserved_result(e, &tys);
+            let node = bind_reserved_kernel(scope, k, rargs, &tys, Some(result), params)?;
+            Ok((node, resolved_type_of(result)))
+        }
+    }
 }
 
 /// Resolve a scalar function call of resolved arguments `rargs`, of types `tys`, through the host
@@ -153,7 +394,9 @@ pub(crate) fn match_scalar_call(
     // gives it (extensibility.md §4.2.7).
     let mut forms = call_forms(registry, name, tys.len(), None, false);
     let sig_of = |k: usize| forms[k].arg_types.as_ref();
-    if let Some(k) = host_exact_sig_match(&sig_of, &form_indexes(&forms), &tys) {
+    if !forms.is_empty()
+        && let Some(k) = host_exact_sig_match(&sig_of, &form_indexes(&forms), &tys)
+    {
         return finish_host_call(scope, name, &forms[k], rargs, None, false, params);
     }
     if !reserved.is_empty() {
@@ -274,6 +517,13 @@ mod tests {
                     o.volatility,
                     o.null
                 );
+                if let Some(GenResultRule::Fixed(sl)) = e.generic.as_ref().map(|g| &g.rule)
+                    && sl.ctype.is_some()
+                {
+                    // A fixed container result (string_to_array → text[]) is the row's.
+                    assert_eq!(sl.name(), o.result, "{}({}): result", o.name, names());
+                    continue;
+                }
                 assert_eq!(
                     reserved_result(e, &tys),
                     scalar_result_type(o.result, &tys),

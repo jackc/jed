@@ -137,19 +137,23 @@ test("error codes are registered in spec/errors/registry.toml", () => {
 test("operators match spec/functions/catalog.toml", () => {
   // The generated operator descriptor table (codegen middle path, CLAUDE.md §5) must
   // match the canonical catalog field-for-field.
-  // A row only another core has so far is not this core's (catalog.toml `cores`, a Go-first step
-  // of builtin-registration.md §7 step 6c item 4).
-  const rows = readTomlTables(specPath("functions/catalog.toml"), "operator").filter(
-    (row) => row.strs("cores").length === 0 || row.strs("cores").includes("ts"),
-  );
+  const rows = readTomlTables(specPath("functions/catalog.toml"), "operator");
   assert.equal(rows.length, builtinTier().operators.length, "operator count");
   // Operators are overloaded across operand families (one row per (name, arg_families) —
-  // e.g. `eq` for integer and for text), so match on the full signature, not the name.
+  // e.g. `eq` for integer and for text), so match on the full signature, not the name: the kind (a
+  // function row may share an operator row's internal name, div) and a row's exact argument types
+  // (arg_types) too.
   for (const row of rows) {
     const name = row.str("name");
     const fams = row.strs("arg_families");
+    const fn = row.str("kind") === "function";
+    const types = row.strs("arg_types").join(",");
     const desc = builtinTier().operators.find(
-      (d) => d.name === name && [...d.argFamilies].join(",") === fams.join(","),
+      (d) =>
+        d.name === name &&
+        (d.kind === "function") === fn &&
+        [...d.argFamilies].join(",") === fams.join(",") &&
+        [...(d.argTypes ?? [])].join(",") === types,
     );
     assert.notEqual(desc, undefined, `generated table missing operator ${name} ${fams.join(",")}`);
     const d = desc!;
@@ -332,15 +336,15 @@ test("function registry covers the catalog (extensibility.md §5)", () => {
       );
       continue;
     }
-    // range_merge is the SET range function (range-functions.md §4): result `anyrange`, and NO scalar
-    // accessor kernel (the resolver emits a "rangeSetOp" node, evaluated by evalRangeSetOp), so it
-    // skips rangeFuncId and the accessor result check.
+    // range_merge is the SET range function (range-functions.md §4): result `anyrange`, its kernel
+    // binding a "rangeSetOp" node, evaluated by evalRangeSetOp, so it skips the accessor result
+    // check.
     if (o.name === "range_merge") {
       assert.equal(o.result, "anyrange", "range_merge result code");
       continue;
     }
-    // An enum support function (enum.md §6): no scalar kernel id — the kernel is the "enumFunc"
-    // eval, reached from resolveEnumFunc.
+    // An enum support function (enum.md §6): its kernels (enum_first_label, …) bind the "enumFunc"
+    // node at the bound enum.
     if (o.name === "enum_first" || o.name === "enum_last" || o.name === "enum_range") {
       assert.ok(
         o.result === "anyenum" || o.result === "anyarray",

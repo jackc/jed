@@ -479,7 +479,7 @@ and VARIADIC functions, aggregates) keep their own argument typing. Each name a 
 types is registered with a provisional **resolver hook** (kernels.toml `[[resolver_hook]]`,
 [builtin-registration.md §7](builtin-registration.md) step 6b), which the registry returns for the name; the hook runs the resolver, so the typing rules
 above are unchanged. Step 6c item 4 retires the hooks whose names the signature language states,
-their rows registering as signatures (in Go so far `div`, `lower`/`upper`, the range functions, the
+their rows registering as signatures (so far `div`, `lower`/`upper`, the range functions, the
 enum support functions, the array functions, `array_to_string`/`string_to_array`, `make_date`/
 `make_time`/`make_timestamp` and the `regexp_*` scalar functions; a polymorphic slot settles its
 unknown arguments as §9.1 does, and a registration declaring parameter names takes named notation).
@@ -518,7 +518,7 @@ arg-coercion.md §6).
 An integer bound for a `decimal` slot is converted at scale 0 inside the call, as the arithmetic
 promotions do, and nothing is charged (a value bound for a float slot is the charged cast above): `power(2.0, 3)` costs one less than the spelling with an explicit `::numeric`. The
 resolver-routed functions with numeric pairs reconcile by the same rules in their own resolvers:
-`mod`/`div`/`gcd`/`lcm` promote an integer beside a decimal (in Go `div` is the signature
+`mod`/`div`/`gcd`/`lcm` promote an integer beside a decimal (`div` is the signature
 `div(decimal, decimal)`, its integer argument converting inside the call; builtin-registration.md
 §7 step 6c item 4), and `width_bucket`'s float form adapts
 its literal operands to `f64` and casts an integer or decimal value to `f64`, so

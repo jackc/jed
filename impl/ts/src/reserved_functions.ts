@@ -9,11 +9,18 @@
 
 import type { Expr } from "./ast.ts";
 import { ENGINE_KERNEL_BINDERS } from "./engine_kernel.ts";
+import { atPosition } from "./errors.ts";
 import {
   type AggCtx,
   argFamily,
+  coerceCompatibleArg,
+  elemScalarHint,
   familyMatches,
   familyParamType,
+  matchPoly,
+  noFuncOverload,
+  polyResultType,
+  polyUnknownElem,
   type RExpr,
   type ResolvedType,
   resolvedToScalar,
@@ -21,10 +28,12 @@ import {
 import { type HostFuncEntry, newHostFunction } from "./extension.ts";
 import type { HostCallForm } from "./host_call_form.ts";
 import { sigOfResolved, sigResolved } from "./host_resolve.ts";
+import { type HostSlotKind, slotPolymorphic } from "./host_signature.ts";
 import { type HostSig, sigEqual } from "./host_type.ts";
+import { adoptContainerParam } from "./kernels.ts";
 import { RESERVED_FUNCTION_ROWS } from "./kernels_gen.ts";
 import type { ReservedTier } from "./reserved_tier.ts";
-import { resolve } from "./resolve.ts";
+import { hintSensitive, resolve } from "./resolve.ts";
 import { type ParamTypes, resolvedTypeOf, type Scope } from "./scope.ts";
 import type { ScalarType } from "./types.ts";
 
@@ -44,7 +53,13 @@ function registerReservedFunctions(t: ReservedTier): void {
       newHostFunction(
         entries,
         [],
-        { name: r.name, argTypes: [...r.args], result: r.result, engineKernel: r.kernel },
+        {
+          name: r.name,
+          argTypes: [...r.args],
+          result: r.result,
+          engineKernel: r.kernel,
+          paramNames: r.paramNames === undefined ? undefined : [...r.paramNames],
+        },
         [],
         t,
         true,
@@ -100,6 +115,17 @@ export function functionEntries(t: ReservedTier, name: string): readonly number[
 const NO_IDS: readonly number[] = [];
 const NO_FORMS: readonly HostCallForm[] = [];
 
+// functionParamNames is the parameter names of tier t's reserved scalar function name's registration
+// that declares them (make_date's year, month, day), null when none does.
+export function functionParamNames(t: ReservedTier, name: string): readonly string[] | null {
+  const entries = scalarRegistrations(t);
+  for (const id of t.fnEntriesNamed!.get(name) ?? NO_IDS) {
+    const names = entries[id]!.paramNames;
+    if (names !== null) return names;
+  }
+  return null;
+}
+
 // functionForms is the call forms of tier t's reserved scalar functions of name that take nargs
 // arguments positionally, in registration order, each of the reserved tier: shared, built once with
 // the registrations (the caller must not modify the list).
@@ -129,7 +155,8 @@ export function reservedExactForm(
 }
 
 // entryAdmitsExactly reports whether function e's slots each admit the type of tys at no conversion:
-// a family slot any of its members, an exact slot its own type.
+// a family slot any of its members, an exact slot its own type, a polymorphic slot a typed argument
+// of its kind, the slots binding one type variable (matchPoly; lower(anyrange), §7 step 6c item 4).
 export function entryAdmitsExactly(e: HostFuncEntry, tys: readonly ResolvedType[]): boolean {
   return admitsExactly(e, tys, ownSigs(tys));
 }
@@ -147,24 +174,182 @@ function admitsExactly(
   own: readonly (HostSig | null)[],
 ): boolean {
   if (e.argTypes.length !== tys.length) return false;
+  let poly = 0;
   for (let i = 0; i < tys.length; i++) {
     const sl = e.slots === null ? null : e.slots[i]!;
     if (sl !== null && sl.kind === "family") {
       if (!familyMatches(sl.family, tys[i]!)) return false;
       continue;
     }
+    if (sl !== null && slotPolymorphic(sl)) {
+      if (!polySlotAdmits(sl.kind, tys[i]!)) return false;
+      poly++;
+      continue;
+    }
     const o = own[i] ?? null;
     if (o === null || !sigEqual(o, sl === null ? e.argTypes[i]! : sl.sig)) return false;
   }
+  if (poly > 1) return matchPoly(entryFamilies(e), tys as ResolvedType[]).matched;
   return true;
 }
 
+// hasPolySlot reports a reserved function with a polymorphic slot.
+function hasPolySlot(e: HostFuncEntry): boolean {
+  return e.slots?.some(slotPolymorphic) === true;
+}
+
+// polySlotAdmits reports a typed argument of type t of a polymorphic slot's kind: a range for
+// anyrange, an array for anyarray, an enum for anyenum, any type for anyelement.
+function polySlotAdmits(k: HostSlotKind, t: ResolvedType): boolean {
+  switch (k) {
+    case "anyrange":
+      return t.kind === "range";
+    case "anyarray":
+    case "anycompatiblearray":
+      return t.kind === "array";
+    case "anyenum":
+      return t.kind === "enum";
+    default:
+      return t.kind !== "null";
+  }
+}
+
+// entryFamilies is reserved function e's slots as catalog families (matchPoly's spelling): a
+// polymorphic slot's pseudo-type, another slot's family.
+function entryFamilies(e: HostFuncEntry): string[] {
+  return e.slots!.map((sl, i) => (slotPolymorphic(sl) ? sl.kind : (slotFamilyName(e, i) ?? "")));
+}
+
+// settleReservedPoly binds reserved function e's polymorphic slots over the call's arguments (args,
+// resolved as rargs of types tys, both rewritten) as the polymorphic built-ins always have
+// (functions.md §9.1): the typed arguments bind the type variable (matchPoly); an unknown one — a bare
+// NULL, an untyped $N or a bare string literal a slot does not take as text (range_merge(r,
+// '[1,2)')) — then adopts the bound type, and with none bound the call is 42804 (polyUnknownElem). It
+// returns the element type.
+function settleReservedPoly(
+  scope: Scope,
+  name: string,
+  e: HostFuncEntry,
+  args: Expr[],
+  rargs: RExpr[],
+  tys: ResolvedType[],
+  ag: AggCtx,
+  params: ParamTypes,
+): ResolvedType {
+  adaptPolyConstants(scope, e, args, rargs, tys, ag, params);
+  const slots = e.slots!;
+  const fams = entryFamilies(e);
+  let literal: boolean[] | null = null;
+  for (let i = 0; i < slots.length; i++) {
+    const sl = slots[i]!;
+    if (!slotPolymorphic(sl) || tys[i]!.kind === "null" || polySlotAdmits(sl.kind, tys[i]!)) {
+      continue;
+    }
+    const a = args[i]!;
+    if (a.kind === "literal" && a.literal.kind === "text") {
+      literal ??= new Array<boolean>(tys.length).fill(false);
+      literal[i] = true;
+      tys[i] = { kind: "null" };
+    }
+  }
+  // The polymorphic slots alone bind the type variable; a family slot's unknown argument adopts its
+  // family afterwards (bindReservedCall).
+  const pfams: string[] = [];
+  const ptys: ResolvedType[] = [];
+  for (let i = 0; i < slots.length; i++) {
+    if (slotPolymorphic(slots[i]!)) {
+      pfams.push(fams[i]!);
+      ptys.push(tys[i]!);
+    }
+  }
+  const m = matchPoly(pfams, ptys);
+  if (!m.matched) throw noFuncOverload(name);
+  // No argument names an enum: as PostgreSQL's enum_first(unknown), no function matches.
+  if (m.elem === null && slots.some((sl) => sl.kind === "anyenum")) throw noFuncOverload(name);
+  const elem = polyUnknownElem(scope, args, fams, m.elem, rargs, tys, params);
+  if (literal !== null) {
+    for (let i = 0; i < literal.length; i++) {
+      if (!literal[i]) continue;
+      const a = args[i]!;
+      const kind = slots[i]!.kind;
+      if (kind === "anyenum" && elem.kind === "enum" && a.kind === "literal") {
+        // A label beside an enum argument reads as that enum (enum.md §6).
+        const text = a.literal.kind === "text" ? a.literal.text : "";
+        rargs[i] = { kind: "constEnum", value: atPosition(a.loc, () => elem.t.parse(text)) };
+        tys[i] = elem;
+        continue;
+      }
+      let bound: ResolvedType;
+      if (kind === "anyrange") bound = { kind: "range", elem };
+      else if (kind === "anyarray" || kind === "anycompatiblearray")
+        bound = { kind: "array", elem };
+      else throw noFuncOverload(name);
+      const r = adoptContainerParam(scope, a, bound, params);
+      if (r === null) throw noFuncOverload(name);
+      rargs[i] = r.node;
+      tys[i] = r.type;
+    }
+  }
+  // An anycompatible argument converts to the common type (array_append(i64[], 2.5) is a decimal[]),
+  // as the polymorphic built-ins always have (array-functions.md §2.1).
+  for (let i = 0; i < rargs.length; i++) {
+    rargs[i] = coerceCompatibleArg(rargs[i]!, tys[i]!, fams[i]!, elem);
+  }
+  return elem;
+}
+
+// adaptPolyConstants re-resolves the constants in reserved function e's element and array slots (a
+// numeric literal, an ARRAY[…] of them) at the element type of its first array argument, as the
+// polymorphic built-ins always have (array-functions.md §2.1): array_append(f64[], 2) appends a float,
+// array_cat(f64[], ARRAY[1, 2]) concatenates floats. A bare $N or string literal keeps its own
+// adoption (settleReservedPoly).
+function adaptPolyConstants(
+  scope: Scope,
+  e: HostFuncEntry,
+  args: Expr[],
+  rargs: RExpr[],
+  tys: ResolvedType[],
+  ag: AggCtx,
+  params: ParamTypes,
+): void {
+  const slots = e.slots!;
+  let hint: ScalarType | null = null;
+  for (let i = 0; i < slots.length; i++) {
+    const k = slots[i]!.kind;
+    const t = tys[i]!;
+    if ((k === "anyarray" || k === "anycompatiblearray") && t.kind === "array") {
+      hint = elemScalarHint(t.elem);
+      break;
+    }
+  }
+  if (hint === null) return;
+  for (let i = 0; i < slots.length; i++) {
+    const k = slots[i]!.kind;
+    const a = args[i]!;
+    const element = k === "anyelement" || k === "anycompatible";
+    const array = k === "anyarray" || k === "anycompatiblearray";
+    if (
+      !(element || array) ||
+      a.kind === "param" ||
+      !hintSensitive(a) ||
+      (a.kind === "literal" && a.literal.kind === "text")
+    ) {
+      continue;
+    }
+    const r = resolve(scope, a, hint, ag, params);
+    rargs[i] = r.node;
+    tys[i] = r.type;
+  }
+}
+
 // slotFamilyName is the catalog family reserved function e's slot i stands for: a family slot's
-// family, an exact slot's type's.
+// family, an exact slot's type's; null for a polymorphic slot, which an unknown argument does not
+// adopt a family of.
 function slotFamilyName(e: HostFuncEntry, i: number): string | null {
   if (e.slots !== null) {
     const sl = e.slots[i]!;
     if (sl.kind === "family") return sl.family;
+    if (slotPolymorphic(sl)) return null;
     return argFamily(sigResolved(sl.sig));
   }
   return argFamily(sigResolved(e.argTypes[i]!));
@@ -188,6 +373,9 @@ export function bindReservedCall(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
+  const elem = hasPolySlot(e)
+    ? settleReservedPoly(scope, name, e, args, rargs, tys, ag, params)
+    : null;
   for (let i = 0; i < tys.length; i++) {
     const literal = literals !== null && literals[i]!;
     if (tys[i]!.kind !== "null" && !literal) continue;
@@ -209,9 +397,42 @@ export function bindReservedCall(
     rargs[0].value.toLowerCase() === "epoch";
   params.nonimmutable ||= e.volatility !== "immutable" && !epoch;
   params.attemptUnsafe ||= e.volatility === "volatile";
-  const result = reservedResult(e, tys);
   const k = e.ekernel!;
-  const node = ENGINE_KERNEL_BINDERS.get(k.name)!({
+  const bind = ENGINE_KERNEL_BINDERS.get(k.name)!;
+  const rule = e.rule;
+  if (rule !== null && rule.kind === "poly") {
+    // A polymorphic result is the type its slots bind (lower(anyrange) → the element type).
+    const rt = polyResultType(rule.poly, elem);
+    const node = bind({
+      k,
+      args: rargs,
+      tys,
+      lhs: null,
+      rhs: null,
+      elem: null,
+      result: resolvedToScalar(rt),
+      scope,
+      params,
+    });
+    return { node, type: rt };
+  }
+  if (rule !== null && rule.kind === "fixed" && rule.fixed.ctype !== null) {
+    // A fixed container result (string_to_array → text[]) is the registration's own type.
+    const node = bind({
+      k,
+      args: rargs,
+      tys,
+      lhs: null,
+      rhs: null,
+      elem: null,
+      result: null,
+      scope,
+      params,
+    });
+    return { node, type: rule.fixed.ctype };
+  }
+  const result = reservedResult(e, tys);
+  const node = bind({
     k,
     args: rargs,
     tys,

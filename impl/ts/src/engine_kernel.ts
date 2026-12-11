@@ -16,9 +16,12 @@ import { EngineError, engineError } from "./errors.ts";
 import {
   type AggPlan,
   type ArrayFuncName,
+  type EnumFunc,
   familyMatches,
+  type RangeFuncName,
   type RangeOpName,
   type RangeSetOpName,
+  type RegexFuncName,
   type RExpr,
   type ResolvedType,
   regexFuncNode,
@@ -27,6 +30,7 @@ import {
   type ScalarFuncName,
   type WindowPlan,
 } from "./executor.ts";
+import type { EnumType } from "./enum_type.ts";
 import type { HostFunctionSpec, Volatility } from "./extension.ts";
 import {
   type HostSig,
@@ -52,7 +56,7 @@ import type { LayoutClass } from "./layout_gen.ts";
 import type { AggregateDesc, OperatorDesc, WindowDesc } from "./operators.ts";
 import type { ReservedTier } from "./reserved_tier.ts";
 import { regexMatchNode } from "./resolve.ts";
-import { type ParamTypes, resolvedTypeOf, type Scope } from "./scope.ts";
+import { type ParamTypes, resolvedTypeOf, rtName, type Scope } from "./scope.ts";
 import { promoteFloat, type ScalarType, scalarTypeFromName } from "./types.ts";
 import type { Value } from "./value.ts";
 
@@ -263,6 +267,12 @@ const ROW_SCALAR_KERNELS: readonly (readonly [string, ScalarFuncName])[] = [
   ["decimal_min_scale", "min_scale"],
   ["decimal_trim_scale", "trim_scale"],
   ["integer_factorial", "factorial"],
+  // div (builtin-registration.md §7 step 6c item 4): an integer argument converts inside the arm.
+  ["decimal_div_trunc", "div"],
+  // make_date / make_time / make_timestamp (§7 step 6c item 4).
+  ["make_date", "make_date"],
+  ["make_time", "make_time"],
+  ["make_timestamp", "make_timestamp"],
   // float
   ["float_abs", "abs"],
   ["float_ceil", "ceil"],
@@ -423,7 +433,35 @@ export const ENGINE_KERNEL_BINDERS: ReadonlyMap<string, KernelBinder> = (() => {
     (func: "substring" | "similar_substring"): KernelBinder =>
     (c) =>
       regexFuncNode(c.scope!, func, -1, c.args!, c.params!).node;
+  // regexFn binds a regexp_* function kernel to its "regexFunc" node, the flags at argument flagsIdx
+  // (-1 for none): a constant pattern compiles once (regex.md §5).
+  const regexFn =
+    (func: RegexFuncName, flagsIdx: number): KernelBinder =>
+    (c) =>
+      regexFuncNode(c.scope!, func, flagsIdx, c.args!, c.params!).node;
   const m = new Map<string, KernelBinder>([
+    ["regexp_match", regexFn("match", -1)],
+    ["regexp_match_flags", regexFn("match", 2)],
+    ["regexp_split_to_array", regexFn("split_to_array", -1)],
+    ["regexp_split_to_array_flags", regexFn("split_to_array", 2)],
+    ["regexp_replace", regexFn("replace", -1)],
+    ["regexp_replace_flags", regexFn("replace", 3)],
+    ["regexp_like", regexFn("like", -1)],
+    ["regexp_like_flags", regexFn("like", 2)],
+    ["regexp_count", regexFn("count", -1)],
+    ["regexp_count_start", regexFn("count", -1)],
+    ["regexp_count_flags", regexFn("count", 3)],
+    ["regexp_substr", regexFn("substr", -1)],
+    ["regexp_substr_start", regexFn("substr", -1)],
+    ["regexp_substr_n", regexFn("substr", -1)],
+    ["regexp_substr_flags", regexFn("substr", 4)],
+    ["regexp_substr_subexpr", regexFn("substr", 4)],
+    ["regexp_instr", regexFn("instr", -1)],
+    ["regexp_instr_start", regexFn("instr", -1)],
+    ["regexp_instr_n", regexFn("instr", -1)],
+    ["regexp_instr_endoption", regexFn("instr", -1)],
+    ["regexp_instr_flags", regexFn("instr", 5)],
+    ["regexp_instr_subexpr", regexFn("instr", 5)],
     ["text_lower", casing(false)],
     ["text_upper", casing(true)],
     ["text_length", sfKernel("length", "i32")],
@@ -493,15 +531,46 @@ function operatorRowBinders(
     (insensitive: boolean): KernelBinder =>
     (c) =>
       regexMatchNode(c.scope!, callArg(c, 0), callArg(c, 1), insensitive, false, c.params!);
+  // A function's call (array_append(xs, x)) is an immutable call; the operator's (xs || x) node is
+  // as it was.
   const arrayFn =
     (func: ArrayFuncName): KernelBinder =>
-    (c) => ({ kind: "arrayFunc", func, args: [callArg(c, 0), callArg(c, 1)] });
+    (c) =>
+      c.args !== null
+        ? { kind: "arrayFunc", func, args: [c.args[0]!, c.args[1]!], immutableCall: true }
+        : { kind: "arrayFunc", func, args: [callArg(c, 0), callArg(c, 1)] };
   const rangeOp =
     (op: RangeOpName): KernelBinder =>
     (c) => ({ kind: "rangeOp", op, args: [callArg(c, 0), callArg(c, 1)], elem: c.elem! });
   const rangeSetOp =
     (op: RangeSetOpName): KernelBinder =>
     (c) => ({ kind: "rangeSetOp", op, args: [callArg(c, 0), callArg(c, 1)] });
+  const rangeFn =
+    (func: RangeFuncName): KernelBinder =>
+    (c) => ({ kind: "rangeFunc", func, args: [callArg(c, 0)] });
+  // arrayCall is an array function's call (array_length(xs, 1)), every argument its operand, an
+  // immutable call when the kernel is.
+  const arrayCall =
+    (func: ArrayFuncName): KernelBinder =>
+    (c) => ({
+      kind: "arrayFunc",
+      func,
+      args: c.args!,
+      immutableCall: c.k.volatility === "immutable",
+    });
+  // enumFn is an enum support function's call (enum.md §6), at the call's bound enum.
+  const enumFn =
+    (func: EnumFunc): KernelBinder =>
+    (c) => {
+      let ty: EnumType | null = null;
+      for (const t of c.tys!) {
+        if (t.kind === "enum") {
+          ty = t.t;
+          break;
+        }
+      }
+      return { kind: "enumFunc", func, ty: ty!, args: c.args! };
+    };
   const m = new Map<string, KernelBinder>([
     ["boolean_and", connective("and")],
     ["boolean_or", connective("or")],
@@ -532,6 +601,36 @@ function operatorRowBinders(
     ["range_union", rangeSetOp("union")],
     ["range_difference", rangeSetOp("difference")],
     ["range_intersect", rangeSetOp("intersect")],
+    // The range accessors (builtin-registration.md §7 step 6c item 4).
+    ["range_lower", rangeFn("lower")],
+    ["range_upper", rangeFn("upper")],
+    ["range_isempty", rangeFn("isempty")],
+    ["range_lower_inc", rangeFn("lower_inc")],
+    ["range_upper_inc", rangeFn("upper_inc")],
+    ["range_lower_inf", rangeFn("lower_inf")],
+    ["range_upper_inf", rangeFn("upper_inf")],
+    ["range_merge", rangeSetOp("merge")],
+    // The enum support functions (enum.md §6), at the call's bound enum.
+    ["enum_first_label", enumFn("first")],
+    ["enum_last_label", enumFn("last")],
+    ["enum_range_all", enumFn("range")],
+    ["enum_range_between", enumFn("rangeBetween")],
+    // The array functions (array-functions.md), each the node of its function.
+    ["array_ndims", arrayCall("array_ndims")],
+    ["array_length", arrayCall("array_length")],
+    ["array_lower", arrayCall("array_lower")],
+    ["array_upper", arrayCall("array_upper")],
+    ["array_cardinality", arrayCall("cardinality")],
+    ["array_dims", arrayCall("array_dims")],
+    ["array_remove", arrayCall("array_remove")],
+    ["array_replace", arrayCall("array_replace")],
+    ["array_position", arrayCall("array_position")],
+    ["array_position_from", arrayCall("array_position")],
+    ["array_to_string", arrayCall("array_to_string")],
+    ["array_to_string_null", arrayCall("array_to_string")],
+    ["array_positions", arrayCall("array_positions")],
+    ["string_to_array", arrayCall("string_to_array")],
+    ["string_to_array_null", arrayCall("string_to_array")],
   ]);
   // The comparisons, one kernel per family and operator.
   const cmps: [string, KernelBinder][] = [
@@ -643,8 +742,12 @@ function attachRowKernels(t: ReservedTier): Map<OperatorDesc, RowKernel[]> {
     }
     const bind = ENGINE_KERNEL_BINDERS.get(k.name)!;
     for (const b of k.builtin) {
-      for (const o of t.namedRows(b.name)) {
-        if (o.argFamilies.length !== b.types.length) continue;
+      const rows = t.namedRows(b.name);
+      // An entry names a function row when it says so (kind = "function"), or when no operator row
+      // shares its name (an operator's internal name, div or mod, is the operator's otherwise).
+      const fn = b.function === true || rows.every((o) => o.kind === "function");
+      for (const o of rows) {
+        if (o.argFamilies.length !== b.types.length || (o.kind === "function") !== fn) continue;
         if (b.families) {
           if (o.argFamilies.every((f, j) => f === b.types[j]))
             attach(o, { kernel: k, bind, types: null });
@@ -660,7 +763,10 @@ function attachRowKernels(t: ReservedTier): Map<OperatorDesc, RowKernel[]> {
           types.push(st);
           match &&= familyMatches(o.argFamilies[j]!, resolvedTypeOf(st));
         }
-        if (match) attach(o, { kernel: k, bind, types });
+        // A row narrowed to exact argument types (catalog.toml arg_types) runs at those alone.
+        if (match && (o.argTypes === undefined || sameStrings(o.argTypes, b.types))) {
+          attach(o, { kernel: k, bind, types });
+        }
       }
     }
   }
@@ -669,6 +775,11 @@ function attachRowKernels(t: ReservedTier): Map<OperatorDesc, RowKernel[]> {
   t.handAggregates = hand;
   t.rowKernels = out;
   return out;
+}
+
+// sameStrings reports two lists of the same strings in the same order.
+function sameStrings(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
 }
 
 // WINDOW_KERNEL_PLANS binds each window kernel (kernels.toml window = true, the arms of the
@@ -1294,6 +1405,13 @@ export function resolveEngineKernel(
   if (sig.rule !== null && sig.rule.kind === "poly") {
     if (k.result.polymorphic !== sig.rule.poly) {
       throw fail(`does not return ${sig.rule.poly} (it returns ${describeSlot(k.result)})`);
+    }
+  } else if (sig.rule !== null && sig.rule.kind === "fixed" && sig.rule.fixed.ctype !== null) {
+    // A fixed container result (jed's own registrations only, engineKernelSignature) meets the
+    // contract result naming that type.
+    const name = rtName(sig.rule.fixed.ctype);
+    if (!k.result.builtins.includes(name)) {
+      throw fail(`does not return ${name} (it returns ${describeSlot(k.result)})`);
     }
   } else {
     for (const t of resultSigTypes(sig, slots)) {

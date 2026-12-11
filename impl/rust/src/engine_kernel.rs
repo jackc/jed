@@ -251,14 +251,28 @@ pub(crate) fn resolve_engine_kernel(
             }
         }
     }
-    if let Some(crate::executor::GenResultRule::Poly(kind)) = f.generic.as_ref().map(|g| &g.rule) {
-        let name = crate::executor::polymorphic_slot_name(*kind);
-        if k.result.polymorphic != name {
-            return Err(fail(format!(
-                "does not return {name} (it returns {})",
-                describe(&k.result)
-            )));
+    match f.generic.as_ref().map(|g| &g.rule) {
+        Some(crate::executor::GenResultRule::Poly(kind)) => {
+            let name = crate::executor::polymorphic_slot_name(*kind);
+            if k.result.polymorphic != name {
+                return Err(fail(format!(
+                    "does not return {name} (it returns {})",
+                    describe(&k.result)
+                )));
+            }
         }
+        // A fixed container result (jed's own registrations only, engine_kernel_signature) meets
+        // the contract result naming that type.
+        Some(crate::executor::GenResultRule::Fixed(sl)) if sl.ctype.is_some() => {
+            let name = sl.name();
+            if !k.result.builtins.contains(&name.as_str()) {
+                return Err(fail(format!(
+                    "does not return {name} (it returns {})",
+                    describe(&k.result)
+                )));
+            }
+        }
+        _ => {}
     }
     for t in &results {
         if !admits(&k.result, t) {
@@ -343,6 +357,8 @@ fn contract_types(f: &HostFunction) -> (Vec<Vec<SigType>>, Vec<SigType>) {
             .iter()
             .position(|sl| sl.kind == GenSlotKind::Family)
             .map_or_else(Vec::new, |i| args[i].clone()),
+        // A container result is checked by its name (resolve_engine_kernel).
+        GenResultRule::Fixed(sl) if sl.ctype.is_some() => Vec::new(),
         GenResultRule::Fixed(sl) => vec![sl.sig.clone()],
         GenResultRule::Poly(_) => Vec::new(),
     };

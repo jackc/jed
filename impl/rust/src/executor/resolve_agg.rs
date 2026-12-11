@@ -811,6 +811,20 @@ pub(crate) fn match_poly(slots: &[&str], tys: &[ResolvedType]) -> Option<Option<
             }
         }
     }
+    // `anyenum` binds ELEM := an enum argument's type (enum.md §6).
+    for (slot, t) in std::iter::zip(slots, tys) {
+        if *slot == "anyenum" {
+            match t {
+                ResolvedType::Enum(_) => {
+                    if !unify_elem(&mut elem, t, false) {
+                        return None;
+                    }
+                }
+                ResolvedType::Null => {} // untyped NULL — defer
+                _ => return None,
+            }
+        }
+    }
     for (slot, t) in std::iter::zip(slots, tys) {
         if is_element_slot(slot) {
             match t {
@@ -826,6 +840,7 @@ pub(crate) fn match_poly(slots: &[&str], tys: &[ResolvedType]) -> Option<Option<
     for (slot, t) in std::iter::zip(slots, tys) {
         if !is_array_slot(slot)
             && *slot != "anyrange"
+            && *slot != "anyenum"
             && !is_element_slot(slot)
             && !family_matches(slot, t)
         {
@@ -848,7 +863,7 @@ pub(crate) fn poly_result_type(code: &str, elem: &Option<ResolvedType>) -> Resul
             Some(e) => Ok(ResolvedType::Range(Box::new(e.clone()))),
             None => Err(indeterminate_poly()),
         },
-        "anyelement" => match elem {
+        "anyelement" | "anyenum" => match elem {
             Some(e) => Ok(e.clone()),
             None => Err(indeterminate_poly()),
         },
@@ -951,172 +966,12 @@ pub(crate) fn elem_scalar_hint(t: &ResolvedType) -> Option<ScalarType> {
     }
 }
 
-/// Resolve a polymorphic array function call (array-functions.md §3): resolve the arguments, unify
-/// ELEM across the `anyarray`/`anyelement` slots to pick the overload (42883 on no match), and
-/// compute the result type from the matched `result` code. The kernel id is the name; NULL handling
-/// (the introspectors propagate, the builders are non-strict) lives in the eval kernel.
-///
-/// Two passes (§2): pass 1 resolves the arguments with no hint to discover the array's element
-/// type; if that element is a scalar, pass 2 re-resolves the polymorphic-slot arguments with it as
-/// the `ctx`, so an untyped literal element (or an `ARRAY[…]` constructor argument) adapts to the
-/// array's element type — `array_append(i32[], 40)` and `array_cat(i32[], ARRAY[7,8])` both
-/// land on `i32`, with a range check on the literal. (The concrete `integer` dimension slot of
-/// `array_length`/`lower`/`upper` keeps its pass-1 resolution.)
-pub(crate) fn resolve_array_func(
-    scope: &Scope,
-    name: &str, // the exact (folded) name
-    args: &[Expr],
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
-    // Each array-function name is single-overload; find its row by (name, arity). A wrong argument
-    // count matches no overload (42883), exactly as a missing scalar overload does.
-    let desc = reserved_of(scope)
-        .function_row(name, Some(args.len()))
-        .ok_or_else(|| no_func_overload(name))?;
-    let firsts = array_func_firsts(scope, args, agg, params)?;
-    array_func_pass2(scope, name, desc, args, firsts, agg, params)
-}
-
-/// [`resolve_array_func`]'s pass 1, in a small frame: it is on the recursive path of nested array
-/// function calls (cost.md §7.1).
-#[inline(never)]
-fn array_func_firsts(
-    scope: &Scope,
-    args: &[Expr],
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<Vec<FirstPass>> {
-    let mut firsts = Vec::with_capacity(args.len());
-    for a in args {
-        // A bare `$N` an earlier occurrence typed is typed here (functions.md §9.1).
-        firsts.push(match a {
-            Expr::Param(_, _) => FirstPass::opaque(resolve_arg(scope, a, None, agg, params)?),
-            _ => resolve_first(scope, a, agg, params)?,
-        });
-    }
-    Ok(firsts)
-}
-
-/// [`resolve_array_func`]'s pass 2 over pass 1's arguments, and the node.
-#[inline(never)]
-fn array_func_pass2(
-    scope: &Scope,
-    name: &str,
-    desc: &'static OperatorDesc,
-    args: &[Expr],
-    firsts: Vec<FirstPass>,
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
-    let slots = desc.arg_families;
-    // Pass 2: adapt the polymorphic args to the array's element type, if it is a scalar. A bare
-    // untyped `$N` in an array slot is not an element: it adopts the array type below.
-    let hint = slots
-        .iter()
-        .zip(firsts.iter())
-        .find_map(|(slot, f)| match &f.ty {
-            ResolvedType::Array(e) if is_array_slot(slot) => elem_scalar_hint(e),
-            _ => None,
-        });
-    let mut rargs = Vec::with_capacity(args.len());
-    let mut tys = Vec::with_capacity(args.len());
-    for ((a, slot), first) in args.iter().zip(slots.iter()).zip(firsts) {
-        let bare_param = matches!(a, Expr::Param(_, _));
-        let typed_param = bare_param && !matches!(first.ty, ResolvedType::Null);
-        let (r, t) = match hint {
-            Some(s)
-                if !typed_param
-                    && (is_element_slot(slot) || (is_array_slot(slot) && !bare_param)) =>
-            {
-                re_resolve(scope, a, Some(s), first, agg, params)?
-            }
-            _ => first.into_pair(),
-        };
-        // A text slot reads a bpchar argument stripped (bpchar.md §7).
-        let (r, t) = if *slot == "text" {
-            text_operand((r, t))
-        } else {
-            (r, t)
-        };
-        rargs.push(r);
-        tys.push(t);
-    }
-    array_func_node(scope, name, desc, args, rargs, tys, params)
-}
-
-/// [`resolve_array_func`] past its resolved arguments: the overload, the result type and the node,
-/// in its own frame off the recursive path (cost.md §7.1).
-#[inline(never)]
-fn array_func_node(
-    scope: &Scope,
-    name: &str,
-    desc: &OperatorDesc,
-    args: &[Expr],
-    mut rargs: Vec<RExpr>,
-    mut tys: Vec<ResolvedType>,
-    params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
-    let slots = desc.arg_families;
-    resolve_poly_unknowns(scope, args, slots, &mut rargs, &mut tys, params)?;
-    let elem = match_poly(slots, &tys).ok_or_else(|| no_func_overload(name))?;
-    let elem = poly_unknown_elem(scope, args, slots, elem, &mut rargs, &mut tys, params)?;
-    let result = poly_result_type(desc.result, &elem)?;
-    if let Some(e) = &elem {
-        rargs = std::iter::zip(rargs, std::iter::zip(slots, &tys))
-            .map(|(r, (slot, t))| coerce_compatible_arg(r, t, slot, e))
-            .collect();
-    }
-    Ok((
-        RExpr::ArrayFunc {
-            func: array_func_id(name),
-            args: rargs,
-            immutable: desc.volatility == "immutable",
-            kreg: None,
-        },
-        result,
-    ))
-}
-
-/// Type the unknown-typed arguments in the concrete slots of a polymorphic function (functions.md
-/// §9.1): an untyped `NULL` or `$N` there takes the slot's family, as in the generic path
-/// (`array_length(xs, $1)` types `$1` i64).
-fn resolve_poly_unknowns(
-    scope: &Scope,
-    args: &[Expr],
-    slots: &[&str],
-    rargs: &mut [RExpr],
-    tys: &mut [ResolvedType],
-    params: &mut ParamTypes,
-) -> Result<()> {
-    for (i, slot) in slots.iter().enumerate() {
-        if !matches!(tys[i], ResolvedType::Null) || is_poly_slot(slot) {
-            continue;
-        }
-        if let Some(st) = family_param_type(slot) {
-            tys[i] = adopt_unknown_arg(
-                scope,
-                &args[i],
-                ColType::of_scalar(st),
-                &mut rargs[i],
-                params,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// Whether a catalog slot is one of the polymorphic pseudo-families.
-fn is_poly_slot(slot: &str) -> bool {
-    is_array_slot(slot) || is_element_slot(slot) || slot == "anyrange"
-}
-
 /// Settle the polymorphic slots' unknown-typed arguments once the overload matched (functions.md
 /// §9.1). When every polymorphic argument is unknown, an `anycompatible` family takes `text`, as
 /// PostgreSQL's common-type rule does (`array_append(NULL, NULL)` is a `text[]`), and a strict one
 /// cannot determine its type: 42804. Then each untyped `$N` in a polymorphic slot adopts the bound
 /// type: the element, its array, or its range. Returns the (possibly defaulted) element type.
-fn poly_unknown_elem(
+pub(crate) fn poly_unknown_elem(
     scope: &Scope,
     args: &[Expr],
     slots: &[&str],
@@ -1143,7 +998,7 @@ fn poly_unknown_elem(
             ResolvedType::Array(Box::new(elem.clone()))
         } else if *slot == "anyrange" {
             ResolvedType::Range(Box::new(elem.clone()))
-        } else if is_element_slot(slot) {
+        } else if is_element_slot(slot) || *slot == "anyenum" {
             elem.clone()
         } else {
             continue;
@@ -1157,112 +1012,6 @@ fn poly_unknown_elem(
         }
     }
     Ok(Some(elem))
-}
-
-/// The kernel id for range accessor `name` (each is single-arity, so the name selects the kernel).
-/// Total over the catalog's range-function names (`ReservedTier::is_range_func` gates the call).
-pub(crate) fn range_func_id(name: &str) -> RangeFunc {
-    match name {
-        "lower" => RangeFunc::Lower,
-        "upper" => RangeFunc::Upper,
-        "isempty" => RangeFunc::IsEmpty,
-        "lower_inc" => RangeFunc::LowerInc,
-        "upper_inc" => RangeFunc::UpperInc,
-        "lower_inf" => RangeFunc::LowerInf,
-        "upper_inf" => RangeFunc::UpperInf,
-        _ => unreachable!("range_func_id: {name} is not a catalog range function"),
-    }
-}
-
-/// Resolve a polymorphic range accessor over the `anyrange` pseudo-family (range-functions.md §1).
-/// Simpler than [`resolve_array_func`] — the accessors take a single `anyrange` arg with no
-/// `anyelement` arg, so there is no element-hint literal adaptation. `lower`/`upper` resolve to ELEM
-/// (the bound type), the rest to boolean.
-pub(crate) fn resolve_range_func(
-    scope: &Scope,
-    name: &str, // the exact (folded) name
-    args: &[Expr],
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
-    let desc = reserved_of(scope)
-        .function_row(name, Some(args.len()))
-        .ok_or_else(|| no_func_overload(name))?;
-    let slots = desc.arg_families;
-
-    let mut rargs = Vec::with_capacity(args.len());
-    let mut tys = Vec::with_capacity(args.len());
-    for a in args {
-        let (r, t) = resolve_arg(scope, a, None, agg, params)?;
-        rargs.push(r);
-        tys.push(t);
-    }
-    let elem = match_poly(slots, &tys).ok_or_else(|| no_func_overload(name))?;
-    let elem = poly_unknown_elem(scope, args, slots, elem, &mut rargs, &mut tys, params)?;
-    let result = poly_result_type(desc.result, &elem)?;
-    // `range_merge(anyrange, anyrange) → anyrange` is a SET operation (= union, non-strict), not a
-    // scalar accessor: emit the shared `RangeSetOp` node (range-functions.md §4). An element no
-    // argument determines was already 42804 (both args untyped NULL), so `elem` is bound here.
-    if name == "range_merge" {
-        return Ok((
-            RExpr::RangeSetOp {
-                op: RangeSetOp::Merge,
-                args: rargs,
-                kreg: None,
-            },
-            result,
-        ));
-    }
-    Ok((
-        RExpr::RangeFunc {
-            func: range_func_id(name),
-            args: rargs,
-        },
-        result,
-    ))
-}
-
-/// Resolve `lower`/`upper`, overloaded across the range accessors and the text casing functions
-/// (functions.md §9, collation.md §16). The single argument resolves once (offering `text` as the
-/// literal-adaptation hint, so a bare NULL / untyped `$1` adapts to text — the common case; a typed
-/// range expression keeps its range type and ignores the scalar hint). A **text/NULL** argument folds
-/// case (`RExpr::Casing`, result `text`); a **range** argument is the bound accessor (`RExpr::RangeFunc`,
-/// result the range's element type); anything else is `42883` (no overload).
-pub(crate) fn resolve_lower_upper(
-    scope: &Scope,
-    name: &str, // "lower" | "upper", the exact (folded) name
-    args: &[Expr],
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
-    if args.len() != 1 {
-        return Err(no_func_overload(name));
-    }
-    let (r, t) = text_operand(resolve_arg(
-        scope,
-        &args[0],
-        Some(ScalarType::Text),
-        agg,
-        params,
-    )?);
-    match t {
-        ResolvedType::Text | ResolvedType::Null => Ok((
-            RExpr::Casing {
-                upper: name == "upper",
-                arg: Box::new(r),
-                kreg: None,
-            },
-            ResolvedType::Text,
-        )),
-        ResolvedType::Range(elem) => Ok((
-            RExpr::RangeFunc {
-                func: range_func_id(name),
-                args: vec![r],
-            },
-            *elem, // lower(anyrange)/upper(anyrange) return the element type
-        )),
-        _ => Err(no_func_overload(name)),
-    }
 }
 
 /// Resolve `timezone(zone, value)` — the desugar of `value AT TIME ZONE zone` (timezones.md §6).

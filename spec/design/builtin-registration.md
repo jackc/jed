@@ -2017,7 +2017,11 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         `[[kernel]]` and `[[resolver_hook]]`, catalog.toml rows): the new rows and kernels list
         `["go"]`, the retired hook the cores that still run it, and each core's generated files are
         its view (gen_kernels.rb, gen_catalog.rb; verify.rb checks 27 and 28 hold in every core's
-        view). The port deletes the field. A function row may share an operator row's internal
+        view). The port deletes the field: the Rust and TypeScript ports of the retirements below
+        (2026-12-10, no corpus record moving) deleted every `cores` value they had; planning a
+        statement of retired names is about 2–3% slower in Go, 5% in TypeScript and 5–8% in Rust
+        (0.2–0.4 µs a call through the shared coercion pass, accepted; TODO.md lists the
+        follow-up). A function row may share an operator row's internal
         name (`div` is `/`'s): a kernel's `builtin` entry naming it says `kind = "function"`. A row
         may narrow to exact argument types (`arg_types`) beside a sibling of the same families, as
         PostgreSQL's `mod(int2, int2)` and `mod(int4, int4)` are two signatures (verify.rb's
@@ -2127,7 +2131,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           PostgreSQL's outcome), `string_to_array` none, the regexp pair 4,092 of 4,596 (a non-text
           argument `42883`, PostgreSQL's).
         - **`resolve_make_datetime` retired (Go)** but for `make_timestamptz` (dependency
-          classes, a Go-only hook row `resolve_make_timestamptz`). `make_date`, `make_time` and
+          classes: the `resolve_make_datetime` row now lists `make_timestamptz` alone). `make_date`, `make_time` and
           `make_timestamp` register through kernels of the same names, their registrations
           declaring the catalog rows' parameter names (`gen_kernels.rb` emits `WithParamNames`); a
           call in named notation of a reserved function whose registration declares names is
@@ -2146,8 +2150,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           `int8range` have no catalog rows, and the hook reads a text value as a temporal bound and
           an integer as a `numeric` bound without a cast node, which the coercion pass would not:
           rows for the aliases and a cross-check are its next step), `resolve_jsonb_set`,
-          `resolve_json_object`, `resolve_jsonpath`, `resolve_variadic_any` and the `FROM` hooks. Rust and TypeScript keep
-          every hook.
+          `resolve_json_object`, `resolve_jsonpath`, `resolve_variadic_any` and the `FROM` hooks. Rust has retired
+          every hook retired in Go above (the kernels' binders, the reserved polymorphic slots and
+          results, a fixed container result and named notation, as Go's).
      5. **Non-role `scalarType` members retire** (§3.6 item 5), one type at a time once no row
         names it as a token: `uuid` and `bytea` first (their `bytes(n)` and `varbytes` carrier jobs
         move to the class), then `json`, `jsonb`, `jsonpath`, `date`, `time`, `timestamp`,

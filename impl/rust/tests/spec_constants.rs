@@ -289,10 +289,23 @@ fn operators_match_spec() {
             .collect();
         // Operators are overloaded across operand families (one row per (name,
         // arg_families) — e.g. `eq` for integer and for text), so match on the full
-        // signature, not the name alone.
+        // signature, not the name alone: the kind (a function row may share an operator row's
+        // internal name, div) and a row's exact argument types (arg_types) too.
+        let kind = row["kind"].as_str().unwrap();
+        let types: Vec<&str> = row
+            .get("arg_types")
+            .and_then(|t| t.as_array())
+            .map_or_else(Vec::new, |t| {
+                t.iter().map(|x| x.as_str().unwrap()).collect()
+            });
         let desc = operators
             .iter()
-            .find(|d| d.name == name && d.arg_families == fams.as_slice())
+            .find(|d| {
+                d.name == name
+                    && (d.kind == "function") == (kind == "function")
+                    && d.arg_families == fams.as_slice()
+                    && d.arg_types == types.as_slice()
+            })
             .unwrap_or_else(|| panic!("generated table missing operator {name} {fams:?}"));
 
         assert_eq!(desc.kind, row["kind"].as_str().unwrap(), "{name} kind");

@@ -964,7 +964,6 @@ preserves_equality = false
 errors = ["22003", "22012"]
 cost = "operator_eval"
 builtin = [{ name = "div", kind = "function", families = ["decimal", "decimal"] }]
-cores = ["go"]
 
 # float_abs: abs(float): the absolute value, at the argument's own width.
 [[kernel]]
@@ -4608,7 +4607,6 @@ preserves_equality = true
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "lower", families = ["anyrange"] }]
-cores = ["go"]
 
 # range_upper: upper(anyrange): the upper bound at the range's element type, NULL when the range is empty
 # or unbounded there (range-functions.md §1).
@@ -4623,7 +4621,6 @@ preserves_equality = true
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "upper", families = ["anyrange"] }]
-cores = ["go"]
 
 # range_isempty: isempty(anyrange): whether the range is empty (range-functions.md §1).
 [[kernel]]
@@ -4637,7 +4634,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "isempty", families = ["anyrange"] }]
-cores = ["go"]
 
 # range_lower_inc: lower_inc(anyrange): whether the lower bound is inclusive (range-functions.md §1).
 [[kernel]]
@@ -4651,7 +4647,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "lower_inc", families = ["anyrange"] }]
-cores = ["go"]
 
 # range_upper_inc: upper_inc(anyrange): whether the upper bound is inclusive (range-functions.md §1).
 [[kernel]]
@@ -4665,7 +4660,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "upper_inc", families = ["anyrange"] }]
-cores = ["go"]
 
 # range_lower_inf: lower_inf(anyrange): whether the lower bound is infinite (range-functions.md §1).
 [[kernel]]
@@ -4679,7 +4673,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "lower_inf", families = ["anyrange"] }]
-cores = ["go"]
 
 # range_upper_inf: upper_inf(anyrange): whether the upper bound is infinite (range-functions.md §1).
 [[kernel]]
@@ -4693,7 +4686,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "upper_inf", families = ["anyrange"] }]
-cores = ["go"]
 
 # range_merge: range_merge(anyrange, anyrange): the smallest range including both, the gap between
 # them included (range-functions.md §4).
@@ -4708,7 +4700,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "range_merge", families = ["anyrange", "anyrange"] }]
-cores = ["go"]
 
 # enum_first_label: enum_first(anyenum): the enum's first label; 55000 for an empty enum (enum.md §6). Non-strict (a NULL argument is the usual call: it supplies only its
 # type) and stable (ALTER TYPE … ADD VALUE changes the answer); the node reads the bound enum's labels.
@@ -4723,7 +4714,6 @@ preserves_equality = false
 errors = ["55000"]
 cost = "operator_eval"
 builtin = [{ name = "enum_first", families = ["anyenum"] }]
-cores = ["go"]
 
 # enum_last_label: enum_last(anyenum): the enum's last label; 55000 for an empty enum (enum.md §6). Non-strict (a NULL argument is the usual call: it supplies only its
 # type) and stable (ALTER TYPE … ADD VALUE changes the answer); the node reads the bound enum's labels.
@@ -4738,7 +4728,6 @@ preserves_equality = false
 errors = ["55000"]
 cost = "operator_eval"
 builtin = [{ name = "enum_last", families = ["anyenum"] }]
-cores = ["go"]
 
 # enum_range_all: enum_range(anyenum): every label, in order (enum.md §6). Non-strict (a NULL argument is the usual call: it supplies only its
 # type) and stable (ALTER TYPE … ADD VALUE changes the answer); the node reads the bound enum's labels.
@@ -4753,7 +4742,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "enum_range", families = ["anyenum"] }]
-cores = ["go"]
 
 # enum_range_between: enum_range(anyenum, anyenum): the labels from the first bound to the second, a NULL bound open (enum.md §6). Non-strict (a NULL argument is the usual call: it supplies only its
 # type) and stable (ALTER TYPE … ADD VALUE changes the answer); the node reads the bound enum's labels.
@@ -4768,7 +4756,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "enum_range", families = ["anyenum", "anyenum"] }]
-cores = ["go"]
 
 # array_ndims: array_ndims(anyarray): the number of dimensions (array-functions.md).
 [[kernel]]
@@ -4782,7 +4769,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "array_ndims", families = ["anyarray"] }]
-cores = ["go"]
 
 # array_length: array_length(anyarray, integer): a dimension's length (array-functions.md).
 [[kernel]]
@@ -4796,7 +4782,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "array_length", families = ["anyarray", "integer"] }]
-cores = ["go"]
 
 # array_lower: array_lower(anyarray, integer): a dimension's lower bound (array-functions.md).
 [[kernel]]
@@ -4810,7 +4795,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "array_lower", families = ["anyarray", "integer"] }]
-cores = ["go"]
 
 # array_upper: array_upper(anyarray, integer): a dimension's upper bound (array-functions.md).
 [[kernel]]
@@ -4824,7 +4808,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "array_upper", families = ["anyarray", "integer"] }]
-cores = ["go"]
 
 # array_cardinality: cardinality(anyarray): the element count (array-functions.md).
 [[kernel]]
@@ -4838,7 +4821,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "cardinality", families = ["anyarray"] }]
-cores = ["go"]
 
 # array_dims: array_dims(anyarray): the dimensions as text (array-functions.md).
 [[kernel]]
@@ -4852,7 +4834,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "array_dims", families = ["anyarray"] }]
-cores = ["go"]
 
 # array_remove: array_remove(anycompatiblearray, anycompatible): the array without the value (array-functions.md).
 [[kernel]]
@@ -4866,7 +4847,6 @@ preserves_equality = false
 errors = ["0A000"]
 cost = "operator_eval"
 builtin = [{ name = "array_remove", families = ["anycompatiblearray", "anycompatible"] }]
-cores = ["go"]
 
 # array_replace: array_replace(anycompatiblearray, anycompatible, anycompatible): each match replaced (array-functions.md).
 [[kernel]]
@@ -4880,7 +4860,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "array_replace", families = ["anycompatiblearray", "anycompatible", "anycompatible"] }]
-cores = ["go"]
 
 # array_position: array_position(anycompatiblearray, anycompatible): the first match's subscript (array-functions.md).
 [[kernel]]
@@ -4894,7 +4873,6 @@ preserves_equality = false
 errors = ["0A000"]
 cost = "operator_eval"
 builtin = [{ name = "array_position", families = ["anycompatiblearray", "anycompatible"] }]
-cores = ["go"]
 
 # array_position_from: array_position(anycompatiblearray, anycompatible, integer): the first match from a subscript (array-functions.md).
 [[kernel]]
@@ -4908,7 +4886,6 @@ preserves_equality = false
 errors = ["0A000", "22004"]
 cost = "operator_eval"
 builtin = [{ name = "array_position", families = ["anycompatiblearray", "anycompatible", "integer"] }]
-cores = ["go"]
 
 # array_positions: array_positions(anycompatiblearray, anycompatible): every 1-based subscript whose
 # element is not distinct from the value, as an i32[] (array-functions.md §3); 0A000 over a
@@ -4924,7 +4901,6 @@ preserves_equality = false
 errors = ["0A000"]
 cost = "operator_eval"
 builtin = [{ name = "array_positions", families = ["anycompatiblearray", "anycompatible"] }]
-cores = ["go"]
 
 # string_to_array: string_to_array(text, delimiter): the text split at the delimiter, as a text[]
 # (array-functions.md §15); a NULL delimiter splits into characters. A fixed container result.
@@ -4939,7 +4915,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "string_to_array", families = ["text", "text"] }]
-cores = ["go"]
 
 # string_to_array_null: string_to_array(text, delimiter, null_string): string_to_array with the
 # fields equal to null_string read as NULL.
@@ -4954,7 +4929,6 @@ preserves_equality = false
 errors = []
 cost = "operator_eval"
 builtin = [{ name = "string_to_array", families = ["text", "text", "text"] }]
-cores = ["go"]
 
 # array_to_string: array_to_string(anyarray, text): the elements as text joined by the delimiter (array-functions.md §15).
 # Stable: a timestamptz element renders in the session zone.
@@ -4969,7 +4943,6 @@ preserves_equality = false
 errors = ["42804", "54000"]
 cost = "operator_eval"
 builtin = [{ name = "array_to_string", families = ["anyarray", "text"] }]
-cores = ["go"]
 
 # array_to_string_null: array_to_string(anyarray, text, text): the elements as text joined by the delimiter, a NULL element as the third argument (array-functions.md §15).
 # Stable: a timestamptz element renders in the session zone.
@@ -4984,7 +4957,6 @@ preserves_equality = false
 errors = ["42804", "54000"]
 cost = "operator_eval"
 builtin = [{ name = "array_to_string", families = ["anyarray", "text", "text"] }]
-cores = ["go"]
 
 # make_date: make_date(year, month, day) (datetime.md): the date; 22008 when a field is out of range. Its parameters are
 # named, as PostgreSQL's (catalog.toml arg_names).
@@ -4999,7 +4971,6 @@ preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
 builtin = [{ name = "make_date", families = ["integer", "integer", "integer"] }]
-cores = ["go"]
 
 # make_time: make_time(hour, min, sec) (datetime.md): the time of day; 22008 when a field is out of range. Its parameters are
 # named, as PostgreSQL's (catalog.toml arg_names).
@@ -5014,7 +4985,6 @@ preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
 builtin = [{ name = "make_time", families = ["integer", "integer", "float"] }]
-cores = ["go"]
 
 # make_timestamp: make_timestamp(year, month, mday, hour, min, sec) (datetime.md): the timestamp; 22008 when a field is out of range. Its parameters are
 # named, as PostgreSQL's (catalog.toml arg_names).
@@ -5029,7 +4999,6 @@ preserves_equality = false
 errors = ["22008"]
 cost = "operator_eval"
 builtin = [{ name = "make_timestamp", families = ["integer", "integer", "integer", "integer", "integer", "float"] }]
-cores = ["go"]
 
 # regexp_replace: regexp_replace(text, text, text): the first match replaced (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5044,7 +5013,6 @@ errors = ["2201B"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_replace", families = ["text", "text", "text"] }]
-cores = ["go"]
 
 # regexp_replace_flags: regexp_replace(text, text, text, text): the matches replaced under the flags (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5059,7 +5027,6 @@ errors = ["2201B"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_replace", families = ["text", "text", "text", "text"] }]
-cores = ["go"]
 
 # regexp_like: regexp_like(text, text): whether the pattern matches (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5074,7 +5041,6 @@ errors = ["2201B"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_like", families = ["text", "text"] }]
-cores = ["go"]
 
 # regexp_like_flags: regexp_like(text, text, text): whether the pattern matches under the flags (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5089,7 +5055,6 @@ errors = ["2201B", "22023"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_like", families = ["text", "text", "text"] }]
-cores = ["go"]
 
 # regexp_count: regexp_count(text, text): the number of matches (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5104,7 +5069,6 @@ errors = ["2201B"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_count", families = ["text", "text"] }]
-cores = ["go"]
 
 # regexp_count_start: regexp_count(text, text, integer): the number of matches from start (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5119,7 +5083,6 @@ errors = ["2201B", "22023"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_count", families = ["text", "text", "integer"] }]
-cores = ["go"]
 
 # regexp_count_flags: regexp_count(text, text, integer, text): the number of matches from start under the flags (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5134,7 +5097,6 @@ errors = ["2201B", "22023"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_count", families = ["text", "text", "integer", "text"] }]
-cores = ["go"]
 
 # regexp_substr: regexp_substr(text, text): the first match (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5149,7 +5111,6 @@ errors = ["2201B"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_substr", families = ["text", "text"] }]
-cores = ["go"]
 
 # regexp_substr_start: regexp_substr(text, text, integer): the first match from start (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5164,7 +5125,6 @@ errors = ["2201B", "22023"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_substr", families = ["text", "text", "integer"] }]
-cores = ["go"]
 
 # regexp_substr_n: regexp_substr(text, text, integer, integer): the Nth match from start (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5179,7 +5139,6 @@ errors = ["2201B", "22023"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_substr", families = ["text", "text", "integer", "integer"] }]
-cores = ["go"]
 
 # regexp_substr_flags: regexp_substr(text, text, integer, integer, text): the Nth match from start under the flags (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5194,7 +5153,6 @@ errors = ["2201B", "22023"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_substr", families = ["text", "text", "integer", "integer", "text"] }]
-cores = ["go"]
 
 # regexp_substr_subexpr: regexp_substr(text, text, integer, integer, text, integer): the Nth match's subexpression (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5209,7 +5167,6 @@ errors = ["2201B", "22023"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_substr", families = ["text", "text", "integer", "integer", "text", "integer"] }]
-cores = ["go"]
 
 # regexp_instr: regexp_instr(text, text): the first match's position (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5224,7 +5181,6 @@ errors = ["2201B"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_instr", families = ["text", "text"] }]
-cores = ["go"]
 
 # regexp_instr_start: regexp_instr(text, text, integer): the first match's position from start (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5239,7 +5195,6 @@ errors = ["2201B", "22023"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_instr", families = ["text", "text", "integer"] }]
-cores = ["go"]
 
 # regexp_instr_n: regexp_instr(text, text, integer, integer): the Nth match's position from start (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5254,7 +5209,6 @@ errors = ["2201B", "22023"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_instr", families = ["text", "text", "integer", "integer"] }]
-cores = ["go"]
 
 # regexp_instr_endoption: regexp_instr(text, text, integer, integer, integer): the Nth match's start or end position (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5269,7 +5223,6 @@ errors = ["2201B", "22023"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_instr", families = ["text", "text", "integer", "integer", "integer"] }]
-cores = ["go"]
 
 # regexp_instr_flags: regexp_instr(text, text, integer, integer, integer, text): the position under the flags (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5284,7 +5237,6 @@ errors = ["2201B", "22023"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_instr", families = ["text", "text", "integer", "integer", "integer", "text"] }]
-cores = ["go"]
 
 # regexp_instr_subexpr: regexp_instr(text, text, integer, integer, integer, text, integer): the subexpression's position (regex.md §8). A constant pattern compiles once at resolve.
 [[kernel]]
@@ -5299,7 +5251,6 @@ errors = ["2201B", "22023"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_instr", families = ["text", "text", "integer", "integer", "integer", "text", "integer"] }]
-cores = ["go"]
 
 # regexp_match: regexp_match(text, text): the first match's capture groups, as a text[] (regex.md §8). A constant pattern compiles
 # once at resolve; a fixed container result.
@@ -5315,7 +5266,6 @@ errors = ["2201B"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_match", families = ["text", "text"] }]
-cores = ["go"]
 
 # regexp_match_flags: regexp_match(text, text, text): the first match's capture groups under the flags, as a text[] (regex.md §8). A constant pattern compiles
 # once at resolve; a fixed container result.
@@ -5331,7 +5281,6 @@ errors = ["2201B", "22023"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_match", families = ["text", "text", "text"] }]
-cores = ["go"]
 
 # regexp_split_to_array: regexp_split_to_array(text, text): the text split at each match, as a text[] (regex.md §8). A constant pattern compiles
 # once at resolve; a fixed container result.
@@ -5347,7 +5296,6 @@ errors = ["2201B"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_split_to_array", families = ["text", "text"] }]
-cores = ["go"]
 
 # regexp_split_to_array_flags: regexp_split_to_array(text, text, text): the text split at each match under the flags, as a text[] (regex.md §8). A constant pattern compiles
 # once at resolve; a fixed container result.
@@ -5363,7 +5311,6 @@ errors = ["2201B", "22023"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_split_to_array", families = ["text", "text", "text"] }]
-cores = ["go"]
 
 # bytea_concat: bytea || bytea: the bytes appended; a growth kernel (cost.md §8.1).
 [[kernel]]
@@ -5394,7 +5341,7 @@ errors = ["2202E"]
 cost = "operator_eval"
 result_byte_cost = "scalar_byte"
 host = false
-builtin = [{ name = "concat", families = ["anycompatiblearray", "anycompatiblearray"] }, { name = "array_cat", families = ["anycompatiblearray", "anycompatiblearray"], cores = ["go"] }]
+builtin = [{ name = "concat", families = ["anycompatiblearray", "anycompatiblearray"] }, { name = "array_cat", families = ["anycompatiblearray", "anycompatiblearray"] }]
 
 # array_append: array || element: the element appended (array-functions.md §5); 22000 for a
 # multidimensional array.
@@ -5410,7 +5357,7 @@ errors = ["22000"]
 cost = "operator_eval"
 result_byte_cost = "scalar_byte"
 host = false
-builtin = [{ name = "concat", families = ["anycompatiblearray", "anycompatible"] }, { name = "array_append", families = ["anycompatiblearray", "anycompatible"], cores = ["go"] }]
+builtin = [{ name = "concat", families = ["anycompatiblearray", "anycompatible"] }, { name = "array_append", families = ["anycompatiblearray", "anycompatible"] }]
 
 # array_prepend: element || array: the element prepended; 22000 for a multidimensional array.
 [[kernel]]
@@ -5425,7 +5372,7 @@ errors = ["22000"]
 cost = "operator_eval"
 result_byte_cost = "scalar_byte"
 host = false
-builtin = [{ name = "concat", families = ["anycompatible", "anycompatiblearray"] }, { name = "array_prepend", families = ["anycompatible", "anycompatiblearray"], cores = ["go"] }]
+builtin = [{ name = "concat", families = ["anycompatible", "anycompatiblearray"] }, { name = "array_prepend", families = ["anycompatible", "anycompatiblearray"] }]
 
 # array_contains: array @> array: whether every element of the second is in the first
 # (array-functions.md §10).
@@ -7105,23 +7052,8 @@ retires = "catalog rows resolved as signatures, with a default on a family slot 
 [[resolver_hook]]
 name = "resolve_make_datetime"
 call = "scalar"
-functions = ["make_date", "make_time", "make_timestamp", "make_timestamptz"]
-retires = "catalog rows resolved as signatures (named parameters, step 3b); make_timestamptz's zone argument also needs dependency classes (§3.3 item 9)"
-cores = ["rust", "ts"]
-
-[[resolver_hook]]
-name = "resolve_make_timestamptz"
-call = "scalar"
 functions = ["make_timestamptz"]
-retires = "dependency classes (§3.3 item 9): an index records make_timestamptz's zone argument; make_date, make_time and make_timestamp are signatures in Go (builtin-registration.md §7 step 6c item 4)"
-cores = ["go"]
-
-[[resolver_hook]]
-name = "resolve_lower_upper"
-call = "scalar"
-functions = ["lower", "upper"]
-retires = "catalog rows resolved as signatures (an anyrange slot beside the text overload, step 3a)"
-cores = ["rust", "ts"]
+retires = "dependency classes (§3.3 item 9): an index records make_timestamptz's zone argument; make_date, make_time and make_timestamp are signatures (builtin-registration.md §7 step 6c item 4)"
 
 [[resolver_hook]]
 name = "resolve_timezone"
@@ -7160,53 +7092,11 @@ functions = ["jsonb_path_exists", "jsonb_path_exists_tz", "jsonb_path_match", "j
 retires = "catalog rows resolved as signatures (named parameters, constant defaults, step 3b; a jsonpath literal adapts as a value)"
 
 [[resolver_hook]]
-name = "resolve_enum_support"
-call = "scalar"
-functions = ["enum_first", "enum_last", "enum_range"]
-retires = "catalog rows resolved as signatures (anyenum slots, step 3a; typed kernels reading an enum's labels, step 3c)"
-cores = ["rust", "ts"]
-
-[[resolver_hook]]
-name = "resolve_array_text"
-call = "scalar"
-functions = ["array_to_string", "string_to_array"]
-retires = "catalog rows resolved as signatures (an anyarray slot, a fixed text[] result, step 3a)"
-cores = ["rust", "ts"]
-
-[[resolver_hook]]
-name = "resolve_array"
-call = "scalar"
-functions = ["array_append", "array_cat", "array_dims", "array_length", "array_lower", "array_ndims", "array_position", "array_positions", "array_prepend", "array_remove", "array_replace", "array_upper", "cardinality"]
-retires = "catalog rows resolved as signatures (anyarray, anyelement and anycompatible slots, step 3a)"
-cores = ["rust", "ts"]
-
-[[resolver_hook]]
-name = "resolve_range"
-call = "scalar"
-functions = ["isempty", "lower_inc", "lower_inf", "range_merge", "upper_inc", "upper_inf"]
-retires = "catalog rows resolved as signatures (anyrange slots, step 3a)"
-cores = ["rust", "ts"]
-
-[[resolver_hook]]
 name = "resolve_range_constructor"
 call = "scalar"
 functions = []
 range_constructors = true
 retires = "catalog rows resolved as signatures (a fixed range result over family bound slots, step 3a)"
-
-[[resolver_hook]]
-name = "resolve_regexp"
-call = "scalar"
-functions = ["regexp_count", "regexp_instr", "regexp_like", "regexp_match", "regexp_replace", "regexp_split_to_array", "regexp_substr"]
-retires = "catalog rows resolved as signatures (a prepare hook compiling a constant pattern, step 3c)"
-cores = ["rust", "ts"]
-
-[[resolver_hook]]
-name = "resolve_div"
-call = "scalar"
-functions = ["div"]
-retires = "catalog rows resolved as signatures (fixed numeric slots, step 3a); the row needs an identity apart from the / operator's internal name div"
-cores = ["rust", "ts"]
 
 [[resolver_hook]]
 name = "resolve_gcd_lcm"

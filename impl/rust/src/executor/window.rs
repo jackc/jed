@@ -1701,8 +1701,8 @@ mod registry_tests {
         let tier = builtin_tier();
         for o in tier.operators.iter().filter(|o| o.kind == "function") {
             if matches!(o.name, "enum_first" | "enum_last" | "enum_range") {
-                // An enum support function (enum.md §6): no scalar kernel id — the kernel is the
-                // `RExpr::EnumFunc` eval, reached from `resolve_enum_func`.
+                // An enum support function (enum.md §6): its kernels (enum_first_label, …) bind the
+                // `RExpr::EnumFunc` node at the bound enum.
                 assert!(
                     o.result == "anyenum" || o.result == "anyarray",
                     "enum function {} has unhandled result code {}",
@@ -1754,15 +1754,15 @@ mod registry_tests {
             }
             if tier.is_range_func(o.name) {
                 // range_merge is the SET range function (range-functions.md §4): result `anyrange`,
-                // and NO scalar accessor kernel (the resolver emits a RangeSetOp node, evaluated by
-                // `eval_range_set_op`), so it skips `range_func_id` and the accessor result check.
+                // its kernel binding a RangeSetOp node, evaluated by `eval_range_set_op`, so it
+                // skips the accessor result check.
                 if o.name == "range_merge" {
                     assert_eq!(o.result, "anyrange", "range_merge result code");
                     continue;
                 }
-                // A polymorphic range accessor (range-functions.md §1): its kernel id comes from
-                // `range_func_id` and its result is `anyelement` (the bound value) or `boolean`.
-                let _ = range_func_id(o.name);
+                // A polymorphic range accessor (range-functions.md §1): its kernel is
+                // range_<name> (kernels.toml; verify.rb check 27) and its result is `anyelement`
+                // (the bound value) or `boolean`.
                 assert!(
                     o.result == "anyelement" || ScalarType::from_name(o.result).is_some(),
                     "range function {} has unhandled result code {}",
@@ -1808,9 +1808,9 @@ mod registry_tests {
                     | "regexp_instr"
                     | "regexp_split_to_array"
             ) {
-                // A regex scalar function (regex.md §8 / §8b): no scalar kernel id — the kernel is the
-                // `RExpr::RegexFunc` eval, reached from `resolve_regex_func`. Its result is a scalar
-                // (text / boolean / i32) or a concrete text[] code.
+                // A regex scalar function (regex.md §8 / §8b): its kernels (regexp_replace, …) bind
+                // the `RExpr::RegexFunc` node. Its result is a scalar (text / boolean / i32) or a
+                // concrete text[] code.
                 let concrete_array = o
                     .result
                     .strip_suffix("[]")
