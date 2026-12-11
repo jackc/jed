@@ -28,7 +28,11 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 84 # v84: host functions in stored generated columns and domain checks — a generated column
+VERSION = 85 # v85: generic host functions in persisted expressions — an argument or result of the v31
+# host-function dependency list may be code 27 ‖ u16 len ‖ spelling (a generic signature's family,
+# polymorphic or container slot, or its result rule), sorted with the type names by spelling
+# (format.md; ../design/builtin-registration.md §7 step 7b). A fixture writes one as `{ spelling: }`.
+# v84: host functions in stored generated columns and domain checks — a generated column
 # (flags bit7), in every column layout, gains a u8 generated_flags after its expression text: bit0
 # has_host_deps, then the v31 dependency list (invalid on a virtual column); a domain check's
 # check_flags gains bit1 has_host_deps, the v31 list after its text (format.md;
@@ -2788,6 +2792,31 @@ HOSTFUNC_GENERATED_TABLE = {
              rows: [[1, 3, 30, 4, 4]] }]
 }.freeze
 
+# Generic host functions in an index (v85 — ../design/builtin-registration.md §7 step 7b): a dependency
+# names a family, polymorphic or container slot, and a result rule, by its spelling (code 27 ‖ u16 len ‖
+# spelling) beside a concrete slot's code-26 reference. The cores build this with
+#   gen_hash(family:integer) -> same_as_input, gen_first(anyarray) -> anyelement,
+#   gen_mix(family:integer, i64) -> i64, each component "com.example/gen" at semantic version 1:
+#   CREATE TABLE t (id i64 PRIMARY KEY, a i32, xs i64[])
+#   CREATE INDEX t_gen_idx ON t (gen_hash(a), gen_first(xs))
+#   CREATE INDEX t_mix_idx ON t (gen_mix(a, id))
+# t_gen_idx's list sorts by name (gen_first before gen_hash). Empty, isolating the catalog change.
+def gen_dep(name, args, result)
+  { name: name, arg_types: args, result: result, component_id: "com.example/gen", semantic_version: 1 }
+end
+HOSTFUNC_GENERIC_INDEX_TABLE = {
+  name: "t",
+  columns: [col("id", "i64", pk: true), col("a", "i32"), col("xs", "i64[]")],
+  indexes: [
+    { name: "t_gen_idx", cols: [{ expr: "gen_hash ( a )" }, { expr: "gen_first ( xs )" }],
+      host_deps: [gen_dep("gen_first", [{ spelling: "anyarray" }], { spelling: "anyelement" }),
+                  gen_dep("gen_hash", [{ spelling: "family:integer" }], { spelling: "same_as_input" })] },
+    { name: "t_mix_idx", cols: [{ expr: "gen_mix ( a , id )" }],
+      host_deps: [gen_dep("gen_mix", [{ spelling: "family:integer" }, "i64"], "i64")] }
+  ],
+  rows: []
+}.freeze
+
 HOSTFUNC_INDEX_TABLE = {
   name: "t",
   columns: [col("id", "i64", pk: true), col("a", "i64")],
@@ -3865,6 +3894,7 @@ FIXTURES = ([
   { file: "hostfunc_check_table.jed", page_size: 256, tables: [HOSTFUNC_CHECK_TABLE] },
   { file: "hostfunc_generated_table.jed", page_size: 256, types: HOSTFUNC_GENERATED_TABLE[:types],
     tables: HOSTFUNC_GENERATED_TABLE[:tables] },
+  { file: "hostfunc_generic_index_table.jed", page_size: 256, tables: [HOSTFUNC_GENERIC_INDEX_TABLE] },
   { file: "gin_array_table.jed", page_size: 256, tables: [GIN_ARRAY_TABLE] },
   { file: "gin_uuid_table.jed", page_size: 256, tables: [GIN_UUID_TABLE] },
   { file: "gin_float_table.jed", page_size: 256, tables: [GIN_FLOAT_TABLE] },
@@ -7574,7 +7604,15 @@ end
 # type code ‖ component_id ‖ u32 semantic_version, in ascending (name, arg-type codes) order.
 # A host-function dependency's argument or result type: its type reference with no typmod (v74). A
 # fixture writes a preloaded type as its name, a host type as its htype hash.
-def host_dep_type_bytes(t) = t.is_a?(Hash) ? host_ref(t) : scalar_ref(t)
+# A dependency's argument or result: a slot spelling (code 27, v85), a host type's reference, or a
+# preloaded type's.
+SLOT_SPELLING_REF = 27
+
+def host_dep_type_bytes(t)
+  return [SLOT_SPELLING_REF].pack("C") + u16(t[:spelling].bytesize) + t[:spelling].b if t.is_a?(Hash) && t[:spelling]
+
+  t.is_a?(Hash) ? host_ref(t) : scalar_ref(t)
+end
 
 def write_host_deps(out, deps)
   out << u16(deps.size)
@@ -7589,12 +7627,23 @@ def write_host_deps(out, deps)
 end
 
 def read_host_dep_type(buf, pos)
+  if buf.getbyte(pos) == SLOT_SPELLING_REF
+    spelling, pos = take_str(buf, pos + 1)
+    raise "an empty slot spelling in a host-function dependency" if spelling.empty?
+
+    return [{ spelling: spelling.force_encoding("UTF-8") }, pos]
+  end
   type, h, pos = read_plain_type_ref(buf, pos, "a host-function dependency")
   [h || type, pos]
 end
 
-# A dependency type's name, the key the list sorts by.
-def dep_type_name(t) = t.is_a?(Hash) ? t[:name] : t
+# A dependency type's name, the key the list sorts by: a slot's spelling, a host type's name, or a
+# preloaded type's id.
+def dep_type_name(t)
+  return t unless t.is_a?(Hash)
+
+  t[:spelling] || t[:name]
+end
 
 def read_host_deps(buf, pos)
   deps = []

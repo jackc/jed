@@ -355,7 +355,7 @@ func (k *integrityChecker) resolveCheck(table *catTable, c *checkConstraint) (*r
 	}
 	env := k.snap.env
 	for _, dep := range c.HostDeps {
-		id, ok := env.hosts.resolveHost(dep.Name, dep.ArgTypes)
+		id, ok := env.hosts.resolveDep(dep)
 		if !ok || !hostDepMatches(env.hosts.function(id), []hostFuncDep{dep}) {
 			return nil, IntegritySkipMissingHostFunction, nil
 		}

@@ -575,7 +575,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] Step 7 — persistence (builtin-registration.md §7 step 7, **planned 2026-12-11**), each
     sub-step its own format version, Go first: **7a** host functions in stored generated columns
     and domain checks/defaults (v84; **built in every core 2026-12-11**; the sim's `host_persisted` knob on in `ddl-churn`); **7b** generic host functions in persisted expressions
-    (v85); **7c** host opclass dependencies on an index, integer/`bool`-class GiST opclasses
+    (v85; **built in Go 2026-12-11**, Rust and TS to port: verify.rb's v85, the golden
+    `hostfunc_generic_index_table.jed`, the `host.persisted_generic_deps` capability, the sim's
+    `host_persisted_generic` knob on in `ddl-churn`); **7c** host opclass dependencies on an index, integer/`bool`-class GiST opclasses
     (v86); **7d** `EXCLUDE` with a host operator, `=` in a host GiST opclass (v87); **7e** host GIN
     opclasses (v88); **7f** a fixed-width slot for a `decimal`-class host column (v89, the 6d
     follow-on); **7g** collatable host types — deferred (decided 2026-12-11, §8 item 21) until nondeterministic collations and collation-aware `LIKE` land. _(size: L)_
@@ -803,6 +805,9 @@ Not backlog: doors nearer-term work must not quietly close.
 - **Graph and vector workloads**, e.g. a vector index as another physical layout.
 - **More collation** — curated tailorings, nondeterministic collations, `LIKE` under non-`C`, CLDR
   `shifted`, CJK tier-3 ([collation.md §14](spec/design/collation.md)).
+  - _follow-on:_ collatable host types (builtin-registration.md §7 step 7g, §8 item 21; deferred
+    2026-12-11): designed with nondeterministic collations and collation-aware `LIKE` when they
+    land — a `citext`-like host type's case-insensitivity from a collation (§3.6 item 4).
 - **Full-text search** — a type pair, a tokenizer/stemmer bundle loaded through the `Environment`,
   and a GIN opclass.
 - **A logical changeset stream**, beside block-shipping replication.

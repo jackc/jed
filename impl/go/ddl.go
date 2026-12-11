@@ -133,7 +133,7 @@ func sortHostDeps(deps []hostFuncDep) {
 			return c
 		}
 		for i := 0; i < len(a.ArgTypes) && i < len(b.ArgTypes); i++ {
-			if c := strings.Compare(a.ArgTypes[i].CanonicalName(), b.ArgTypes[i].CanonicalName()); c != 0 {
+			if c := strings.Compare(a.depArgName(i), b.depArgName(i)); c != 0 {
 				return c
 			}
 		}
@@ -160,21 +160,21 @@ func collectHostDeps(node *rExpr, reg *hostRegistry, requireImmutable bool, site
 			return newError(InvalidObjectDefinition,
 				"host function "+hostCallText(n, hf)+" used in "+site+" must declare a component identity")
 		}
-		if hf.generic() {
-			// A dependency records the function's exact signature by type codes (format.md v31), which
-			// a family, polymorphic or container slot has none of (extensibility.md §4.2.6).
-			return newError(FeatureNotSupported,
-				"host function "+hostCallText(n, hf)+" has a family, polymorphic or container signature and cannot be used in "+site)
-		}
 		for _, d := range *out {
-			if d.Name == hf.name && sameSig(d.ArgTypes, hf.argTypes) {
+			if depSigMatches(d, hf) {
 				return nil // already recorded this signature
 			}
 		}
+		// A generic function's family, polymorphic and container slots are recorded by their
+		// spellings (format v85, builtin-registration.md §7 step 7b); the call's bound types are
+		// re-resolved from the stored text, so nothing else is recorded.
+		argSpell, resultSpell := hf.depSpellings()
 		*out = append(*out, hostFuncDep{
 			Name:            hf.name,
 			ArgTypes:        append([]hostSigType(nil), hf.argTypes...),
+			ArgSpellings:    argSpell,
 			Result:          hf.result,
+			ResultSpelling:  resultSpell,
 			ComponentID:     *hf.componentID,
 			SemanticVersion: hf.semanticVersion,
 		})
@@ -239,7 +239,7 @@ var errStopWalk = errors.New("stop")
 // never stamps stale values as current.
 func staleHostDep(reg *hostRegistry, deps []hostFuncDep) string {
 	for _, dep := range deps {
-		id, ok := reg.resolveHost(dep.Name, dep.ArgTypes)
+		id, ok := reg.resolveDep(dep)
 		if !ok || !hostDepMatches(reg.function(id), []hostFuncDep{dep}) {
 			return dep.Name
 		}
@@ -254,7 +254,7 @@ func hostDepMatches(hf *hostFuncEntry, deps []hostFuncDep) bool {
 		return true // a kernel cast records no dependency (collectHostDeps)
 	}
 	for _, d := range deps {
-		if d.Name == hf.name && sameSig(d.ArgTypes, hf.argTypes) &&
+		if depSigMatches(d, hf) &&
 			hf.componentID != nil && *hf.componentID == d.ComponentID &&
 			hf.semanticVersion == d.SemanticVersion {
 			return true

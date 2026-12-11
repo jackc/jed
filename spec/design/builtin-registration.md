@@ -44,7 +44,7 @@
 > element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
 > (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
 > input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
-> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`), and 7b (format v85) is built in Go (2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -763,7 +763,7 @@ so.
 4. **Generic host functions in an index or `CHECK`.** A recorded dependency names the function's
    exact signature by type codes (format v31), which a family, polymorphic or container slot has
    none of, so step 3a makes such a call `0A000` there. Recording the slot spellings lifts it. S–M,
-   a format change.
+   a format change. *§7 step 7b, format v85; built in Go.*
 
 ### 3.8 Consistency fixes, independent of everything else
 
@@ -3527,6 +3527,21 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    generic host function may back an index, a `CHECK` and 7a's sites. Its bound types are the call's
    own, re-resolved from the stored text, so nothing else is stored. Unit tests per core, corpus
    records indexing a layouts generic function, golden `hostfunc_generic_index_table.jed`; port.
+   - **Built in Go (2026-12-11).** As planned. The spellings are the canonical slot names the
+     duplicate-signature check compares (`T[][]` is `T[]`, `int8range` is `i64range`, a one-member
+     family its type's code-26 reference); a result rule spells `promoted`, `same_as_input` (argument
+     1) or `same_as_input:N`, a pseudo-type or a container; a concrete slot or result of a generic
+     function keeps code 26 (format.md v85). A registration matches a dependency by name and its
+     slots' spellings, so the same name re-registered with other slots (`gen_hash(i64)` for
+     `gen_hash(family:integer)`) is stale (`XX002`), as another version is. Corpus
+     `types/host_persisted_generic_jed.test` under its own capability `host.persisted_generic_deps`
+     (index keys, a partial and a `UNIQUE` index, table checks, stored generated columns, domain
+     checks over the layouts generic functions); `types/host_signature_jed.test` drops its two
+     `0A000` records, so Rust and TypeScript, which lack the capability, skip the new file and pass
+     the old one until they port. Unit tests `host_generic_deps_test.go` (reopen matching, stale by
+     version, component and slots, missing, the rebuilds, `integrityCheck`) and the golden's
+     integrity skips. The sim's `host_persisted_generic` knob (off until Rust and TypeScript port).
+     Rust and TypeScript not yet built.
 
    **7c. Opclass dependencies; integer- and `bool`-class GiST opclasses** (§3.4 item 7, first part;
    format v86). A host GiST opclass is a registration outside the reserved component, so by D5 an
@@ -3568,8 +3583,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    7), so its `numeric(p,s)`-shaped uses take the 2/4/8/16-byte slot and a file opened without the
    registration still decodes. Golden `host_class_lanes_table.jed` changes; port.
 
-   **7g. Collatable host types** (§3.6 item 4). *Open*, §8 item 21; nothing here is built until it
-   is decided.
+   **7g. Collatable host types** (§3.6 item 4). **Deferred (decided 2026-12-11**, §8 item 21, option
+   (a)): nothing here is built until collation.md's nondeterministic collations and collation-aware
+   `LIKE` land; the host property is designed with them then. No format change now.
 
 ## 8. Open questions
 
@@ -4054,7 +4070,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     `count()` `42809` and the unknown-argument outcomes, and host-types.md §5.2's aggregate
     paragraph states the function rule.
 21. **What a collatable host type is, and whether to build it now** (§3.6 item 4, §7 step 7g; found
-    planning step 7). §3.6 item 4 proposes a `collatable` property of the `varbytes` class so a
+    planning step 7). *Decided 2026-12-11: (a), defer* — 7g waits for collation.md's
+    nondeterministic collations and collation-aware `LIKE` and is designed with them; no format
+    change now. The options are kept for the record. §3.6 item 4 proposes a `collatable` property of the `varbytes` class so a
     `citext`-like type gets its case-insensitivity from a collation (D8), and leaves open "whether
     jed's `LIKE` honors a collation's case rules". Planning step 7 found the premise does not hold
     today: every jed collation is **deterministic** (collation.md §6: equality is byte identity;

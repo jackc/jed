@@ -334,8 +334,15 @@ type hostFuncDep struct {
 	// ArgTypes is the exact argument signature — with Name, identifies which overload this pins. A
 	// host-type argument is persisted with its type's identity (host-types.md §8).
 	ArgTypes []hostSigType
+	// ArgSpellings is a generic function's signature (format_version 85, builtin-registration.md §7
+	// step 7b): per argument, "" where ArgTypes names the slot's type, else the slot's spelling
+	// (family:integer, anyelement, i64[]) with ArgTypes noSig. nil for a concrete signature.
+	ArgSpellings []string
 	// Result is the declared result type at CREATE INDEX (recorded for completeness).
 	Result hostSigType
+	// ResultSpelling is a generic function's result rule or container result (promoted,
+	// same_as_input, anyelement, text[]) with Result noSig; "" when Result names the type.
+	ResultSpelling string
 	// ComponentID is the host's stable component identity at CREATE INDEX. Required for an
 	// index-backing function; a reopen whose registry supplies a different one makes the index unusable.
 	ComponentID string

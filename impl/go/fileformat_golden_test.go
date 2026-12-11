@@ -261,6 +261,26 @@ func hostfuncGeneratedTableDB(t *testing.T) *Session {
 	return s
 }
 
+// hostfuncGenericIndexTableDB pins v85 (builtin-registration.md §7 step 7b): generic host functions
+// recorded by their slot spellings — code 27 for gen_hash's family:integer argument and same_as_input
+// result, gen_first's anyarray argument and anyelement result, and gen_mix's family:integer argument
+// beside its code-26 i64 argument and i64 result — each at component "com.example/gen", semantic
+// version 1. Index t_gen_idx keys gen_hash(a) and gen_first(xs) (its list sorted by name: gen_first,
+// then gen_hash), t_mix_idx gen_mix(a, id). EMPTY table, so the fixture isolates the v85 catalog
+// change. Must match verify.rb's HOSTFUNC_GENERIC_INDEX_TABLE.
+func hostfuncGenericIndexTableDB(t *testing.T) *Session {
+	env := envWith(t, genHash(genComponent, 1), genFirst(genComponent, 1), genMix(1))
+	db, err := CreateMemory(MemoryOptions{PageSize: goldenPageSize, Environment: env})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	s := mustSession(db, SessionOptions{})
+	run(t, s, "CREATE TABLE t (id i64 PRIMARY KEY, a i32, xs i64[])")
+	run(t, s, "CREATE INDEX t_gen_idx ON t (gen_hash(a), gen_first(xs))")
+	run(t, s, "CREATE INDEX t_mix_idx ON t (gen_mix(a, id))")
+	return s
+}
+
 // uniqueTableDB has UNIQUE indexes (v6 — the per-index flags byte, indexes.md §8):
 // t_v_key (a UNIQUE constraint's auto-name) over a nullable column holding two NULLs
 // (NULLS DISTINCT — both stored), the named two-column constraint wv, a CREATE UNIQUE
@@ -1563,6 +1583,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"hostfunc_index_table.jed", hostfuncIndexTableDB},
 		{"hostfunc_check_table.jed", hostfuncCheckTableDB},
 		{"hostfunc_generated_table.jed", hostfuncGeneratedTableDB},
+		{"hostfunc_generic_index_table.jed", hostfuncGenericIndexTableDB},
 		{"gin_array_table.jed", ginArrayTableDB},
 		{"gin_uuid_table.jed", ginUuidTableDB},
 		{"gin_float_table.jed", ginFloatTableDB},

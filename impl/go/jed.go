@@ -813,6 +813,8 @@ var supportedCapabilities = []string{
 	"host.class_lanes",
 	// Host functions in stored generated columns and domain checks (builtin-registration.md §7 step 7a).
 	"host.persisted_deps",
+	// Generic host functions in persisted expressions (builtin-registration.md §7 step 7b).
+	"host.persisted_generic_deps",
 	// Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
 	"host.lane_kernels",
 	"host.aggregates",

@@ -279,12 +279,5 @@ SELECT words('a bc  d')
 ----
 {a,bc,d}
 
-# ---- generic functions are not persisted --------------------------------------------------------------
-
-# An index or CHECK records a host dependency by exact type codes, which a generic signature has none
-# of.
-statement error 0A000
-CREATE INDEX n_fam ON n (fam_double(a))
-
-statement error 0A000
-CREATE TABLE chk (x i64 CHECK (fam_double(x) > 0))
+# A generic function in an index, a CHECK, a stored generated column or a domain check is
+# host_persisted_generic_jed.test's (builtin-registration.md §7 step 7b).

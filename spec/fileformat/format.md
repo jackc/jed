@@ -17,12 +17,33 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 84)
+## Version scope (`format_version` 85)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **85** — **generic host functions in persisted expressions**
+([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7b;
+[../design/extensibility.md](../design/extensibility.md) §4.2.6, §8.1). An argument or the result of
+a dependency in the v31 host-function dependency list (an index, a `CHECK`, a stored generated column,
+a domain check) takes a second form beside the code-`26` type reference: **code `27` ‖ `u16 len` ‖
+spelling** (UTF-8, non-empty, else `XX001`), the canonical spelling of a generic signature's family,
+polymorphic or container slot — `family:F` for a multi-member family, a pseudo-type name
+(`anyelement`, `anyarray`, `anycompatible`, `anycompatiblearray`, `anyrange`, `anyenum`), an array as
+its element type's name (a preloaded type's scalars.toml `id`, a host type's name) and `[]` (`i64[]`,
+`boolean[]`, `inet[]`; `T[][]` is `T[]`), a range as its ranges.toml `id` (`i64range`, never the alias
+`int8range`) — and
+of a result that is a rule or a container: `promoted`, `same_as_input` (argument 1),
+`same_as_input:N` (argument N > 1), a pseudo-type name, or a container's spelling. A concrete slot or
+result of a generic function keeps the code-`26` reference, and a one-member family is its type's. The
+list sorts as before by name, then argument by argument by the type's name or the slot's spelling,
+compared as bytes. A spelling uses no type directory entry. A reopen matches a dependency against the
+registration of that name whose slots spell the same (a concrete slot by its type), at the recorded
+component identity and semantic version; the call's bound types are re-resolved from the stored text,
+so nothing else is stored. A file whose dependencies name only concrete signatures is byte-identical to
+v84 apart from the version byte and the meta CRC. The new golden is `hostfunc_generic_index_table.jed`.
 
 `format_version` **84** — **host functions in stored generated columns and domain checks**
 ([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7a;
@@ -166,7 +187,8 @@ in ascending order of the name, then of the argument types' **names** compared o
 order of a preloaded type's `id` or a host type's name), a list before every list it is a prefix
 of — not of the encoded references, whose indices depend on the file's directory. Through v73 an
 argument or result was a `u8` scalar code or `25` and the descriptor, and the list sorted by the
-encoded bytes.
+encoded bytes. **v85** adds a generic signature's slot spelling (code `27`) as a second form of an
+argument or result, sorted by the spelling (above).
 
 `format_version` **73** — **a host type's class follows its typmod**
 ([../design/layout-classes.md](../design/layout-classes.md) §13.7 7i;
@@ -3362,6 +3384,7 @@ the interior-node format and the split contract.
 | `view_table.jed` | **views** (v38) — a table `t(a, b)` with two rows and three views: `v` = `SELECT * FROM t WHERE a > 0` (its stored text shows the frozen `"t" . "a" , "t" . "b"` expansion; dependency on `t` columns `a`, `b`), `w (x) AS SELECT a FROM v` (a column-list rename, a view dependency with no column list), and `n AS SELECT count(*) AS c FROM t` (a table dependency with zero columns); entries emitted after the table entry in name order `n`, `v`, `w` ([../design/views.md](../design/views.md)) |
 | `check_table.jed` | **`CHECK` constraints** (v4) — the catalog check list: an auto-named single-column check, an explicitly-named multi-column check, and a check whose text exercises the token rendering (string + decimal literals, `<=`); stored in name order |
 | `hostfunc_generated_table.jed` | **host functions in stored generated columns and domain checks** (v84) — `g i64 GENERATED ALWAYS AS (geo_hash(a)) STORED` with `generated_flags` 1 + the dependency list (`geo_hash(i64) -> i64`, component `com.example/geo_hash`, semantic version 1), `h` (`a + 1`) with `generated_flags` 0, and a column of the domain `small`, whose check `small_check` (`geo_hash(VALUE) < 100`) carries `check_flags` bit1 + the list; one row |
+| `hostfunc_generic_index_table.jed` | **generic host functions in an index** (v85) — `t_gen_idx` on `(gen_hash(a), gen_first(xs))` lists `gen_first` (code 27 `anyarray` → code 27 `anyelement`) then `gen_hash` (code 27 `family:integer` → code 27 `same_as_input`); `t_mix_idx` on `gen_mix(a, id)` lists `gen_mix` (code 27 `family:integer`, code 26 `i64` → code 26 `i64`); each component `com.example/gen`, semantic version 1; `a` is `i32`, `xs` `i64[]` (empty table) |
 | `hostfunc_check_table.jed` | **host-function check dependencies** (v35) — `t_a_check` with `check_flags` 0 beside `t_a_check1`, which calls the host function `geo_hash(i64) -> i64` (component `com.example/geo_hash`, semantic version 1) and so carries flags 1 + the dependency list (empty table) |
 | `tall_tree.jed` | 18 rows with a distinct 54-byte text each: an **interior root over six leaves** (three rows a leaf) — interior child pointers, copy-up separators, and post-order page allocation |
 | `torn_meta_slot0.jed` | slot 0 checksum corrupted → loader falls back to slot 1 |

@@ -1404,14 +1404,15 @@ func (r *hostRegistry) hasWindowFunction(name string) bool {
 	return false
 }
 
-// resolveHost resolves (name, arg types) to a host-function id (a stable index) by exact scalar
-// signature. Reports false ⇒ no host overload (the caller falls through to 42883). nil-safe.
-func (r *hostRegistry) resolveHost(name string, argTypes []hostSigType) (int, bool) {
+// resolveDep finds the registered function a persisted dependency names: its name and signature, a
+// generic function's slots by spelling (builtin-registration.md §7 step 7b). Reports false when none
+// is registered. nil-safe.
+func (r *hostRegistry) resolveDep(dep hostFuncDep) (int, bool) {
 	if r == nil {
 		return 0, false
 	}
-	for _, id := range r.functionsNamed(name) {
-		if r.functions[id].scalar() && sameSig(r.functions[id].argTypes, argTypes) {
+	for _, id := range r.functionsNamed(dep.Name) {
+		if r.functions[id].scalar() && depSigMatches(dep, &r.functions[id]) {
 			return id, true
 		}
 	}

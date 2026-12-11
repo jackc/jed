@@ -171,6 +171,11 @@ var integrityGoldenSkips = map[string][]IntegritySkip{
 	// The column stage: the domain small's check calls the unregistered geo_hash (builtin-registration.md
 	// §7 step 7a); the stored generated column g is read as stored.
 	"hostfunc_generated_table.jed": {{Object: "t.b", Reason: IntegritySkipMissingHostFunction}},
+	// Generic host functions recorded by their slots (§7 step 7b), none registered.
+	"hostfunc_generic_index_table.jed": {
+		{Object: "t_gen_idx", Reason: IntegritySkipMissingHostFunction},
+		{Object: "t_mix_idx", Reason: IntegritySkipMissingHostFunction},
+	},
 	"unparsable_definitions.jed": {
 		{Object: "e_r_excl", Reason: IntegritySkipUnparsableDefinition},
 		{Object: "p_future_idx", Reason: IntegritySkipUnparsableDefinition},
@@ -636,6 +641,16 @@ func TestIntegrityEnvironmentSkips(t *testing.T) {
 	}
 	if got := skips(check("hostfunc_index_table.jed", envWith(t, geoHash("com.example/geo_hash", 2)))); !slices.Equal(got, []IntegritySkip{{Object: "t_geo_idx", Reason: IntegritySkipMissingHostFunction}}) {
 		t.Errorf("hostfunc with geo_hash at another version: skipped %+v", got)
+	}
+	// A generic function's dependency matches by its slots (builtin-registration.md §7 step 7b).
+	gens := func(mixVersion uint32) *Environment {
+		return envWith(t, genHash(genComponent, 1), genFirst(genComponent, 1), genMix(mixVersion))
+	}
+	if got := skips(check("hostfunc_generic_index_table.jed", gens(1))); len(got) != 0 {
+		t.Errorf("generic hostfunc registered: skipped %+v", got)
+	}
+	if got := skips(check("hostfunc_generic_index_table.jed", gens(2))); !slices.Equal(got, []IntegritySkip{{Object: "t_mix_idx", Reason: IntegritySkipMissingHostFunction}}) {
+		t.Errorf("generic hostfunc with gen_mix at another version: skipped %+v", got)
 	}
 	if got := skips(check("timezone_index_table.jed", testEnv("unicode"))); !slices.Equal(got, []IntegritySkip{{Object: "t_zone_idx", Reason: IntegritySkipMissingLoadedData}}) {
 		t.Errorf("timezone without tz data: skipped %+v", got)

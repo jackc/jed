@@ -1222,9 +1222,12 @@ converted. **The result is checked** against the type the rule decided for the c
 against the bound enum type's labels, an integer against the decided width (`fam_double(i16_col)`
 returning 40000 is `22003`).
 
-**Not yet:** a generic function cannot back an index or `CHECK` (`0A000`): a persisted dependency
-records the function's exact signature by type codes (format v31), which a generic slot has none of.
-A `DEFAULT` or view, resolved again by name, may call one. Named parameters, defaults, `VARIADIC`
+**Persisted** (builtin-registration.md §7 step 7b, format v85): a generic function backs an index,
+a `CHECK`, a stored generated column and a domain check under the rules a concrete one meets (§7.1,
+§8.1). Its recorded dependency names each family, polymorphic or container slot, and a result rule,
+by its canonical spelling beside the concrete slots' type references, so a reopen matches it only
+against a registration whose slots spell the same; the call's bound types are re-resolved from the
+stored text, so nothing else is recorded. A `DEFAULT` or view, resolved again by name, may call one. Named parameters, defaults, `VARIADIC`
 and a bare literal adapting into a container slot are §4.2.7 (step 3b); typed kernels and prepare
 hooks are §4.2.8 (step 3c). Exercised by the `layouts` extension's generic functions
 (`types/host_signature_jed.test`; the built-ins they mirror, oracle-checked, in
@@ -2065,7 +2068,12 @@ first is cheap and high-value; the second is the frontier.
 > registry and re-records each dependency ([indexes.md](indexes.md) §10) — never a silent stale-key read. This also **closed a latent bug**: a
 > host function (even a `volatile` one) previously leaked into an index expression, because the
 > immutability gate was a purely syntactic walk that never saw host functions; now a non-immutable or
-> unversioned host function in an index is `42P17`.
+> unversioned host function in an index is `42P17`. **Generic functions (format v85,
+> [builtin-registration.md](builtin-registration.md) §7 step 7b):** a function with a family,
+> polymorphic or container slot or a result rule (§4.2.6) is recorded with each such slot, and its
+> result, as its canonical spelling (`family:integer`, `anyarray`, `i64[]`, `same_as_input`) where
+> a concrete slot records its type; a reopen matches the dependency against a registration whose
+> name and slot spellings are the same.
 
 jed already lets an index key or a partial-index predicate be an **immutable** expression
 ([indexes.md §1](indexes.md)), and pushes down `WHERE f(col) = $1` by **syntactic structural match**

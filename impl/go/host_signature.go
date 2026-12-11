@@ -361,6 +361,77 @@ func (f *hostFuncEntry) signatureSlots() []hostSlot {
 // result rule (the slots of this file).
 func (f *hostFuncEntry) generic() bool { return f.slots != nil }
 
+// spelling is a result rule's canonical spelling, the form a persisted dependency records
+// (builtin-registration.md §7 step 7b): promoted, same_as_input (argument 1) or same_as_input:N, a
+// polymorphic pseudo-type, or a fixed slot's name.
+func (r hostResultRule) spelling() string {
+	switch r.kind {
+	case resultPromoted:
+		return "promoted"
+	case resultSameAs:
+		if r.arg == 0 {
+			return sameAsInputRule
+		}
+		return sameAsInputRule + ":" + strconv.Itoa(r.arg+1)
+	case resultPoly:
+		return polymorphicSlotName(r.poly)
+	}
+	return r.fixed.name()
+}
+
+// depSpellings are a generic function's persisted signature spellings (format v85): per argument
+// "" for a concrete scalar slot (recorded as a type reference), else the slot's canonical name; and
+// the result rule's spelling, "" for a concrete scalar result. nil and "" for a concrete function.
+func (f *hostFuncEntry) depSpellings() ([]string, string) {
+	if f.slots == nil {
+		return nil, ""
+	}
+	args := make([]string, len(f.slots))
+	for i, sl := range f.slots {
+		if !sl.concreteScalar() {
+			args[i] = sl.name()
+		}
+	}
+	result := ""
+	if f.rule.kind != resultFixed || !f.rule.fixed.concreteScalar() {
+		result = f.rule.spelling()
+	}
+	return args, result
+}
+
+// depArgName is a dependency's argument i as the list sorts it (format.md v31, v74, v85): a type
+// reference's type name, or a slot's spelling.
+func (d hostFuncDep) depArgName(i int) string {
+	if d.ArgSpellings != nil && d.ArgSpellings[i] != "" {
+		return d.ArgSpellings[i]
+	}
+	return d.ArgTypes[i].CanonicalName()
+}
+
+// depSigMatches reports whether a dependency names f's signature: its name, and per argument the same
+// type (a concrete slot) or the same slot spelling (builtin-registration.md §7 step 7b).
+func depSigMatches(d hostFuncDep, f *hostFuncEntry) bool {
+	if d.Name != f.name || len(d.ArgTypes) != len(f.argTypes) {
+		return false
+	}
+	for i := range d.ArgTypes {
+		want, have := "", ""
+		if f.slots != nil && !f.slots[i].concreteScalar() {
+			want = f.slots[i].name()
+		}
+		if d.ArgSpellings != nil {
+			have = d.ArgSpellings[i]
+		}
+		if want != have {
+			return false
+		}
+		if want == "" && !d.ArgTypes[i].equal(f.argTypes[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // noSig is the placeholder argument or result type of a generic function's non-scalar position: no
 // argument's type equals it (so the exact-signature match never selects a generic function), and a
 // value is never converted for it.

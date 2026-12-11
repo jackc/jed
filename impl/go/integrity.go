@@ -893,7 +893,7 @@ func (k *integrityChecker) resolveForAgreement(table *catTable, def indexDef) (r
 	}
 	env := k.snap.env
 	for _, dep := range def.HostDeps {
-		id, ok := env.hosts.resolveHost(dep.Name, dep.ArgTypes)
+		id, ok := env.hosts.resolveDep(dep)
 		if !ok || !hostDepMatches(env.hosts.function(id), []hostFuncDep{dep}) {
 			return resolvedIndex{}, IntegritySkipMissingHostFunction, nil
 		}
