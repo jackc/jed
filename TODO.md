@@ -569,6 +569,16 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] _follow-on:_ retire the non-role `scalarType` members → builtin-registration.md §7 step 6c
     item 5: complete in every core (2026-12-11); only the nine role types and four class carriers
     keep a member.
+  - [ ] _follow-on:_ the 5b exceptions revisited (builtin-registration.md §7 step 6c item 6,
+    **decided 2026-12-11**, C1–C3 in §4). Sub-steps, each alone, Go first: **6a** every missing
+    cast is `42846` as PostgreSQL (retires `castRefusal` and the strict-matrix `42804`; **Go done**
+    2026-12-11, Rust and TS remain: `cast/missing_cast.test`, 21 moved records and
+    `spec/errors/position_cases.txt` fail there until ported); **6b** the
+    family binding dissolves for non-role types (A-1; **Go done** 2026-12-11, Rust and TS remain:
+    the three `time` records in `ddl/create_function_jed.test` fail there until ported); **6c** a host input with a typmod (A-2) and
+    a session-reading `stable` input (C2), offering `timestamp_io` and `timestamptz_io`; **6d**
+    host types of the `float32`, `float64`, `decimal`, `interval` and `jsonb` classes (C1) and a
+    stored-range check offering `time_io` (A-3), a format change. _(size: L)_
   - [ ] _follow-on:_ a constant `DEFAULT` on a `time(p)` (and any typmod'd) column keeps its
     unrounded constant, so `ALTER … TYPE` rounds it once as PostgreSQL does (today jed rounds at
     store and again on the type change; ledgered in `types/time_precision.test`). Also a

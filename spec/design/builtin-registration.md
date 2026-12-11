@@ -41,7 +41,10 @@
 > core for `uuid`, `bytea`, `json`, `jsonb`, `jsonpath`, `time`, `interval`, `date`, `timestamp`
 > and `timestamptz` (2026-12-11; §7 step 6c item 5 inventories each member's uses and what replaced them), so it is
 > complete in every core, whose only `scalarType` members are the nine role types' and four class carriers; in every core a range's
-> element is a type, not a scalar (2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
+> (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
+> input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
+> opened to hosts (6d)); 6a and 6b are built in Go (2026-12-11), the rest not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -703,7 +706,8 @@ so.
    defined for every value of the class — `int16_io`, `int32_io`, `int64_io`, `bool_io`, `date_io`,
    `bytea_io`, `uuid_io`; an unknown codec is `42883`, one not offered `0A000`. The float, decimal,
    interval and jsonb codecs therefore stay the built-ins' until §8 item 3 lets a host claim those
-   classes. **Choice:** the family binding and the inline value form are fields of a built-in's
+   classes (decided 2026-12-11; §7 step 6c item 6 widens the offer rule in 6c and opens the
+   classes in 6d). **Choice:** the family binding and the inline value form are fields of a built-in's
    registration (its scalars.toml row) that a host type does not set: a family's catalog rows run
    the engine's arms over the family's own inline values, which a host type's class host form is
    not, so they stay §5's bootstrap exceptions; GiST opclasses on a built-in are `42501` (D1's
@@ -1368,13 +1372,36 @@ weakens the first and third.
 **Decided 2026-12-09**, with sub-questions (a)–(f) as settled above. Model B survives as the
 preloaded tier (item 4).
 
+**Later decisions (2026-12-11), from §7 step 6c item 6** (the 5b exceptions revisited):
+- **C1.** A host type may claim the `float32`, `float64`, `decimal`, `interval` and `jsonb` classes
+  now and name their codecs, with host value forms in all three host APIs (§8 item 3; layout-classes
+  §14 item 5). Built as sub-step 6d.
+- **C2.** A host type's input may read the session (time zone, casing table, transaction clock)
+  through D4's context, declared `stable` and treated exactly as `timestamptz`'s literals and casts
+  are: no plan-cache folding of a literal that consulted it, `42P17` in an index expression or
+  predicate, the `nonimmutable` flags. Every declared volatility stays honest: jed does not copy
+  PostgreSQL's few deliberate mis-statements (an IMMUTABLE declaration on what reads the session),
+  and each found is recorded for the user's decision (6c). Built as sub-step 6c. host-types §5.1's
+  pure-input rule changes to allow it.
+- **C3.** Every missing cast is `42846` *cannot cast type S to T*, as PostgreSQL: the strict-matrix
+  `42804`, the `0A000` deferral of a cast PostgreSQL lacks too, and the `castRefusal` pin retire in
+  every core. Built as sub-step 6a.
+- The analysis's set A is taken: A-1 dissolves the family binding for non-role types (6b), A-2 adds a
+  host typmod-aware input (6c), A-3 a stored-range check, with `time_io`'s offer (6d).
+
 ## 5. What stays different by nature
 
 1. **The bootstrap core** (D6): the role types, listed in shared data and bound by role to fixed
    ids. They are registered through the public API, first, but no registration may rebind them.
    The rest of today's `scalarType` enum is not part of it. Two fields of a built-in type's
    registration are its scalars.toml row's and no host type's (§3.6 item 1, step 5b): its family
-   binding and its inline value form.
+   binding and its inline value form. *Revisited 2026-12-11 (§7 step 6c item 6, decided):* the
+   family binding stays only for the role groups (`integer`, `float`, `numeric`), the one-member
+   families dissolving into exact slots (6b); the inline value form stays, since a core's value
+   representation is unspecified and a host class form already meets the bar; every other
+   built-in-only codec property (typmod input, session and clock inputs, the stored-range check, the
+   float, decimal, interval and jsonb classes' I/O) is opened to hosts (6c, 6d), and the cast-refusal
+   pin retires (6a).
 2. **Grammar forms** (§3.1 item 6) and the parameterized-type machinery of arrays, ranges and
    composites, as the maintainer's goal allows. The precedence of the operator symbols the grammar
    places is a grammar form too; any other symbol, built-in or host, takes the "any other operator"
@@ -2928,9 +2955,213 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         `"intervalcarrier"`; Rust's `ScalarType::CarrierBytes`, `CarrierVarbytes`, `CarrierJsonb`,
         `CarrierInterval`); the `int32` and `int64` classes' carriers are the role integers' own
         members. Every other built-in is its preloaded entry alone.
-     6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
-        whether a type's family binding and inline value form can become registration fields a
-        host type may set, or stay the built-ins' with a stated reason.
+     6. **The 5b exceptions revisited** (§5 item 1). *Decided 2026-12-11.* Each field a built-in
+        type's registration carries that a host type's cannot (`HostType.newEntry`'s built-in-only
+        fields) is classified below as opened to hosts, dissolved, or kept the built-ins' with a
+        stated reason; four sub-steps build what is opened, each alone, Go first with Rust and
+        TypeScript following.
+
+        | Exception | Verdict |
+        |---|---|
+        | the family binding of the role types (`integer`, `float`, the `numeric` pseudo-family) | **kept** (D6's role core): a host member would change promotion and literal typing in statements that never name it (layout-classes §13.7 7b item 5, D1, layout-classes §14 item 12) |
+        | the family binding of every other type (`bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, `interval`, `json`, `jsonb`, `jsonpath`; each family has one member) | **dissolved** (6b): a slot naming the family is an exact slot of its one entry, so nothing is left for a host to set |
+        | the inline value form (`valueKind`, `inline`, `scalar`) | **kept**: how a core holds a value is unspecified (spec-tiers §1, layout-classes §6); a host type of a fixed-width class is already held unboxed in its class's host form; an inline kind carries no type reference, so a host naming one would alias the built-in's identity (host-types §2.2) |
+        | the inline I/O of the `float32`, `float64`, `decimal`, `interval` and `jsonb` classes | **opened** (6d, decision C1) |
+        | typmod packing, `inlineTypmod`, `widthOfTypmod` | already a host's: `typmod_in`/`typmod_out`/`typmod_apply` and the class rule (host-types §2.5) |
+        | `typmodInput` (text read under a declared typmod: interval's `'5'` under `HOUR`) | **opened** (6c, A-2): PostgreSQL's `typinput(text, typioparam, typmod)` |
+        | the session and clock inputs (`timestamptz`'s zone input, `jsonpath`'s casing table, `date`'s clock literal) | **opened** (6c, decision C2) |
+        | `storedValid` (`time`'s 0 … 24:00 check on decode) | **opened** with `time_io`'s offer (6d, A-3) |
+        | `selectLiteral`, `castIdentityBare` | **kept** as per-type compatibility pins: a host type already has PostgreSQL's behavior (a select-list literal adapts, an identity cast is its operand) |
+        | `castRefusal` (`jsonpath`'s `42846` beside every other type's `42804`) | **retired** (6a, decision C3): every missing cast is `42846`, as PostgreSQL |
+        | `role`, `aliases` | out of scope: D6 settles the role, §5 item 2 the grammar forms |
+
+        After 6a–6d, §5 item 1's bootstrap exceptions are D6's role core (the role types' ids and
+        family groups) and the inline value form. No sub-step changes what a statement over
+        built-in types computes; 6a changes SQLSTATEs only.
+
+        **6a. Every missing cast is `42846` (C3).** An explicit cast (`CAST(x AS T)`, `x::T`) whose
+        source has no cast to its target is `42846` *cannot cast type S to T* (PostgreSQL's
+        `coerce_type` refusal; jed names the types its own way, `i32`), raised at resolve as every
+        resolve-time error is. "No cast" means none in PostgreSQL either: no casts.toml row, no
+        registered cast, no I/O cast to or from a string type, and no `pg_cast` row. It replaces
+        jed's two other answers for such a pair: the strict-matrix `42804` (types.md §5: `boolean` ⇄
+        `i16`/`i64`/`decimal`/float, `date` ⇄ `time`, an integer to `interval`, `time`, `uuid`,
+        `json`, `jsonb` or a host type, `X[]` → `Y[]` over an element pair with no cast, a non-array
+        to an array) and the `0A000` *casting from T is not supported yet* deferral where
+        PostgreSQL has no cast either (a `date`, `time`, `timestamp`, `timestamptz`, `interval`,
+        `uuid`, `json`, `jsonpath`, array or host source to a numeric or boolean target; a range to
+        a range of another element type). `castRefusal` and its codec field retire: the inline
+        built-ins (`json`, `jsonb`, `jsonpath`) and host types refuse through the one rule. Enums
+        and composites already answer `42846`.
+        - **Kept:** a cast PostgreSQL has and jed has not built stays `0A000` *… is not supported
+          yet*: `jsonb` → `boolean`/`decimal`/`i16`/`i32`/`i64`/`f32`/`f64`, `bytea` ⇄
+          `i16`/`i32`/`i64` (PostgreSQL 18's `pg_cast.dat`; so `1::bytea` moves from `42804` to
+          `0A000`), a runtime text to a range, a composite-element array cast, the deferred casts
+          to text. jed's deliberate extra casts (`uuid` ⇄ `bytea`) stay. Assignment and
+          unification keep `42804`, as PostgreSQL's do (*column … is of type T but expression is of
+          type S*, *UNION types … cannot be matched*); the ledgered unification pairs PostgreSQL
+          reports as `42846` *could not convert type* are another path and stay ledgered.
+        - **Corpus and tests.** Every record that pinned the old code moves to `42846`; the
+          ledger entries for `cast/time_casts.test`'s four forbidden pairs and
+          `params/binding.test`'s `5::interval` are removed; a new `cast/missing_cast.test`
+          (PostgreSQL-comparable) covers the built-in pairs per-core unit tests held as a
+          divergence, and the unit tests that pinned `42804` for a cast drop or move to it
+          (CLAUDE.md §7).
+        - No format, cost, plan or estimate change (a refused cast never plans), and no host API
+          change. Docs: types.md, casts.toml's comments, host-types §5.1, layout-classes §13.9 item
+          6, array.md, interval.md, time.md, error-fields.md, grammar.md and the web docs that name
+          the code.
+
+        *6a built (Go, 2026-12-11).* One refusal, `castMissingError` (the former
+        `enumCastError`), serves every cast site: the boolean target and source, the numeric
+        target from an enum, composite, array, range or host source (`castFromRefusal`'s per-kind
+        deferrals are gone), the host and inline-built-in targets (`castRefusal` retired from
+        `engineCodec` and `hostTypeEntry`), the `date`/`time`/`timestamp`/`timestamptz`/`interval`
+        targets, the array cast (a non-array source; an element pair with no cast, including the
+        host element path) and the range cast (any source but runtime text). `pgCastUnbuilt` names
+        the pairs PostgreSQL casts that jed has not built — to or from a string type, PostgreSQL
+        18's `bytea` ⇄ `i16`/`i32`/`i64`, `jsonb` → `boolean`/`decimal`/an integer/a float, one
+        array level down too — which stay `0A000`, as does an element pair whose casts.toml row
+        the element-wise cast does not run (`date[]` → `timestamp[]`, `42804` before). A
+        boolean target no longer gives an integer literal beyond `i32` an `i32` context, so
+        `5000000000::boolean` is the `i64` pair's `42846` (it was `42804`). A `42846` at a cast
+        node is positioned at the `::` or `CAST` as `42804` was (`spec/errors/position_cases.txt`'s
+        three no-conversion cases now `42846`). Corpus: 21 records moved to `42846`
+        (`cast/time_casts.test` 4, `params/binding.test` 1, `ddl/create_cast_jed.test` 3,
+        `ddl/create_operator_tx_jed.test` 1, `types/host_cast_grading_jed.test` 1,
+        `types/host_codec_jed.test` 1, `types/host_conventions_jed.test` 10); 5 ledger entries
+        removed; `cast/missing_cast.test` adds 40; the Go unit tests that pinned the old codes
+        moved there (`TestBoolToNonI32Forbidden`, `TestNonI32ToBoolForbidden`,
+        `TestLiteralBeyondI32ToBoolIsI64`, `TestInvalidJSONCastSourceIs42804`,
+        `TestNonDatetimeSourceToDatetimeIsForbidden`, the element pair of
+        `TestArrayForbiddenElementPairs`), and `TestUnbuiltPostgreSQLCastIs0A000` holds the
+        deferrals. Oracle not reachable when built: the changed and added records are unchecked.
+        Rust and TypeScript follow.
+
+        **6b. The family binding dissolves for non-role types (A-1).** A family other than the
+        role groups has one member (verify.rb checks it over catalog.toml `arg_families` and
+        kernels.toml `families`); a slot naming it is an exact slot of that member's entry
+        (`familyEntries`' mapping becomes the definition), and `argFamily`, `familyMatches` and
+        `familyParamType` serve the role groups only. `literalAdapts`' type-name list becomes the
+        rule host slots already follow (host-types §6.2): a string literal adapts into a slot of
+        any non-role entry, and of the role types into `text`'s. No corpus result, cost, plan,
+        error, host API or format change; resolve benchmarks, base and after alternating. Nothing
+        becomes settable by a host: joining a one-member family would claim to be that built-in
+        type (its rows' engine arms read the built-in's inline kind, and `$1` in the slot would
+        name two types).
+
+        *6b built (Go, 2026-12-11).* The `family` field of a type's entry is gone. A catalog slot
+        naming a non-role type is that type's exact slot, spelled by its name (`typeSlotEntries`,
+        the former `familyEntries`, keyed by name over the non-role built-ins): `slotMatches`
+        matches a catalog slot (`arg_families`, a kernel's `families`) — a non-role built-in by its
+        name, any other by `familyMatches` — and `slotParamType` and `catalogSlotOf` are its
+        unknown-argument type and its inverse (`slotCatalogName`, the former `slotFamilyName`,
+        reads a reserved registration's slot through it). `argFamily`, `familyMatches`,
+        `familyParamType` and `familyMembers` serve the role groups and the `numeric`
+        pseudo-family only, and `slotAdmitsBound`'s family slot is a role group's. A host
+        signature's `family:date` is the date entry's exact slot directly (`typeSlotEntries`), as
+        `family:text` is text's through its one member. trap_class names a non-role built-in by its
+        name and tells a host-registered type by `preloaded()`. verify.rb check 29: a family with a
+        non-role member is that one type, named for it, a family of several members holds role
+        types only, and every catalog and kernel slot names a family, a pseudo-family or a
+        container. `literalAdapts` is the rule. **One observable change:** the list it replaced
+        omitted `time` (it predates the type), so a bare string literal into an exact `time` slot
+        of a host function or a database definition was `42883` and is now read by time's input,
+        as PostgreSQL coerces an unknown literal to the parameter type (`time_diff('03:04:05',
+        '01:00:00')` over `time_sub` is `02:04:05`; malformed text `22007`); no built-in row
+        reaches it (every built-in `time` slot is an operator's, or `date_part`'s beside four other
+        overloads). Corpus: `ddl/create_function_jed.test` adds 3 records. Probes against the
+        parent commit are byte-identical otherwise: the whole corpus extract (memory and file mode,
+        with every query's EXPLAIN), every catalog row over typed columns, typed literals, bare
+        literals, `NULL`, `$1` (parameter types read at resolve), mismatched unknowns and integer
+        constants (7,748 calls), and host functions over every `family:` slot, overloaded,
+        mixed and promoted. Rust and TypeScript follow; their `literal_adapts` lists omit `time`
+        too.
+
+        **6c. Host input with a typmod and with the session (A-2, C2).** Two optional registration
+        fields on a host type, each in its class's lane form (host-types §2.1):
+        - **A typmod-aware input** (A-2), PostgreSQL's `typinput(…, typmod)`: Go
+          `WithTypmodInput(func(text string, typmod int32) ([]byte, error))` and
+          `WithIntTypmodInput(func(string, int32) (int64, error))`, Rust `with_typmod_input` /
+          `with_int_typmod_input`, TS `typmod.input?: (text, typmod) => …`. It reads text under a
+          declared typmod — a typed or cast literal `H(3) '…'`, a cast of runtime text to `H(3)`,
+          a store of text into an `H(3)` use, the record, array and range text readers under a
+          typmod (`readUnderTypmod`) — in place of the input followed by `typmod_apply`; a value
+          that is not text still takes `typmod_apply`. Registering it on a type with no typmod is
+          `22023` *host type NAME: a typmod input needs a type modifier*. Its errors are the
+          input's (`22P02` and the host error mapping, §2). It is pure, as the input is.
+        - **A session-reading input** (C2): the input takes the kernel context (D4's
+          `*HostContext`) and the type declares its input `stable`: Go `WithSessionInput(func(ctx
+          *HostContext, text string) ([]byte, error))` (with the integer and typmod forms), Rust
+          `with_session_input`, TS `input` with `inputVolatility: "stable"` and the context first.
+          Through the context it may read the time zone, the casing table (`Collation`) and the
+          transaction clock (`TransactionTime`), the reads `timestamptz`'s, `jsonpath`'s and
+          `date`'s inputs make; an undeclared read stays `38004`. Each read is recorded: a literal
+          whose read consulted the session leaves its plan uncacheable and non-immutable exactly as
+          an offset-less `timestamptz` literal does (no plan-cache folding, `42P17` in an index
+          expression or predicate and a generated column, the `nonimmutable` flags), and a
+          literal that consulted nothing stays immutable; the I/O cast text → `H` is STABLE
+          (host-types §5.1). The output stays pure: a host's own output takes no context (only a
+          named codec's session output, `timestamptz_out`, renders in the zone, which makes
+          `H` → text STABLE as it is for `timestamptz`).
+        - **Codecs offered.** §3.6 item 1's offer rule widens: a codec is offered when its class is
+          host-claimable, its output is total over the class, and its typmod rules and session
+          input are expressible by these fields. 6c offers `timestamp_io` (`precision`) and
+          `timestamptz_io` (`precision`, zone input); `interval_io` waits for 6d's class, and
+          `json_io` and `jsonpath_io` stay unoffered (their output is not total over `varbytes`).
+        - **Volatility stays honest.** jed declares every cast, function and type input with its
+          true volatility and never marks IMMUTABLE what reads the session so that it can be
+          indexed. Where PostgreSQL does, and C2's stable inputs make a statement `42P17` that
+          PostgreSQL accepts, the PostgreSQL object and its declared volatility are recorded here
+          as a decision for the user, not copied. Known so far: `jsonpath_in` is IMMUTABLE in
+          PostgreSQL (`pg_proc.dat` gives no `provolatile`), while jed's `jsonpath` input reads
+          the session's casing table; a host input reading the casing table to parse a
+          `jsonpath`-like text is STABLE in jed. `date_in`, `timestamp_in` and `timestamptz_in` are
+          STABLE in both.
+        - **Persistence and determinism.** No format change: a use already persists its typmod,
+          and a host type's input is not on disk; changing either field is a host-version bump
+          (host-types §9). The host owns its cross-core identity (host-types §10). CLAUDE.md §13:
+          the zone, casing table and clock come from the session and the host-injected seams,
+          never the process.
+        - **Tests.** `layouts` extension types with a typmod input and with a session input
+          (corpus capabilities `host.typmod_input`, `host.session_input`: literals under several
+          `timezone` settings, `42P17` in an index expression, a plan re-read after `SET
+          timezone`); `host_codec_jed.test` grows a `timestamptz_io` type; registration errors are
+          per-core host-API tests; the web host-API docs and examples.
+
+        **6d. Host types of the `float32`, `float64`, `decimal`, `interval` and `jsonb` classes
+        (C1, with A-3).** layout_classes.toml marks these classes `host = true`, and their codecs
+        (`float32_io`, `float64_io`, `decimal_io`, `interval_io`, `jsonb_io`) and `time_io` are
+        offered.
+        - **Lane forms**, each the core's public value type: Go `float64` (a `float32` type's
+          values round to `float32` on entry), `Decimal`, `Interval`, `JSONNode`; Rust `f32`/`f64`,
+          `Decimal`, `Interval`, `JsonNode`; TS `number`, `Decimal`, `Interval`, `JsonNode`.
+          Constructors per class (Go `NewHostFloatType`, `NewHostDecimalType`,
+          `NewHostIntervalType`, `NewHostJSONBType`, input and output in the lane form; Rust
+          `HostType::new_float`, …; TS `class: "float64"`, …), value builders and readers
+          (`HostFloatValue` / `HostFloat()`, …), checked where a value enters as host-types §2.1's
+          other classes are (`22000` for another class's form).
+        - **Class behavior** is the class's, as for every host class: the value codec, the key
+          image, equality and order (by value), hashing, memory and comparison charges, leaf
+          regions and statistics are those of the built-in type of that class. GIN over a
+          `jsonb`-class type is not offered (`jsonb`'s opclass strategies are the built-in's
+          operator rows): `0A000`, a follow-on.
+        - **Typmod.** A host type of these classes may register a typmod as any class does
+          (host-types §2.5, the apply in the lane form); the class rule stays the integer and bytes
+          lanes'. Naming `decimal_io` or `interval_io` brings the codec's typmod rules
+          (`numeric(p,s)` packing and slot width, interval's qualifier and typmod input).
+        - **A-3, a stored-range check** for integer classes: Go `WithStoredRange(func(int64) bool)`,
+          Rust `with_stored_range`, TS `storedRange`; a decoded value outside it is `XX001`, which
+          `time_io` names (0 … 24:00). Per-core byte-level unit tests (it is observable only on a
+          corrupt file, CLAUDE.md §7).
+        - **Format.** A host directory entry of these classes is `XX001` today (host-types §8):
+          accepting them is a format change, `format_version` bumped with format.md, the goldens
+          and every core. §9's `XX002` for a preloaded entry of a class no host could claim then
+          covers no class.
+        - **Tests.** A `layouts` type per class (`celsius` over `float64`, `money2` over `decimal`
+          with a typmod, `span` over `interval`, `doc` over `jsonb`) in a corpus file: columns,
+          keys, indexes, `ORDER BY`, casts, arrays, composite fields, `ANALYZE`, a reopened file
+          and §9's verdicts; the web host-API docs and examples.
 7. **Persistence** (§3.7 items 1–2, §3.4 item 7, §3.6 item 4): the format changes, each with its
    format bump.
 
@@ -2941,7 +3172,10 @@ cost unless it says so. Benchmarks per layout-classes' bar.
 2. Whether the web function reference, generated from catalog.toml, should also list an
    environment's host registrations (the CLI's `\df` equivalent).
 3. Whether a host may claim the `float*`, `decimal` and `interval` layout classes before §3.6 item 1
-   gives them registrable codecs (layout-classes §14 item 5 defers them).
+   gives them registrable codecs (layout-classes §14 item 5 defers them). *Decided 2026-12-11
+   (C1): yes, now, with `jsonb`* — a host type may claim the `float32`, `float64`, `decimal`,
+   `interval` and `jsonb` classes and name their codecs, with host value forms in all three host
+   APIs (§7 step 6c item 6, sub-step 6d; a format change).
 4. Whether to take PostgreSQL's preferred types in more categories after D9 (`timestamptz` in `D`,
    and `decimal` rather than `f64` in `N`, keeping arg-coercion.md §6's stance), so `abs(NULL)` and
    `date_trunc('day', $1)` resolve instead of `42725`. A behavior change, decided on its own.
@@ -3265,8 +3499,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
     (1) composite.md §13's interchangeable integer widths in a column-definition list, whose
     original reason is gone; (2) `INSERT … SELECT 100000 WHERE false` into an `i16` column stores
     nothing where PostgreSQL's planner raises `22003`, and a `DEFAULT 100000` on an `i16` column is
-    `22003` at `CREATE` where PostgreSQL raises it at insert; (3) `5000000000::boolean` is `42804`
-    where PostgreSQL says `42846` (the standing cast-code divergence); (4) an integer literal beside
+    `22003` at `CREATE` where PostgreSQL raises it at insert; (3) `5000000000::boolean` was `42804`
+    where PostgreSQL says `42846` (closed by step 6c item 6, 6a: `42846`); (4) an integer literal beside
     an `f64` in a common-type site (`COALESCE`, `CASE`, `UNION`) stayed `42804`, the float island
     (closed by item 19: the common type is `f64`, as in PostgreSQL);
     (5) `to_hex` renders a negative `i32` at 64 bits (string-functions.md); (6) a range's element
