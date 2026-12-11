@@ -1,6 +1,7 @@
 import type { TimeZoneDep } from "./catalog.ts";
 import type { Environment } from "./environment.ts";
 import type { Meter } from "./cost.ts";
+import type { Engine } from "./executor.ts";
 import type { PropertyTable } from "./collation.ts";
 import { compareTextC } from "./value.ts";
 // Time zones: the JTZ bundle codec + an RFC 8536 TZif reader + zone resolution against an
@@ -799,6 +800,9 @@ export class InputZone {
   // meter is the statement's cost meter a store charges a host typmod_apply call to (host-types.md
   // §2.5); null where the store is not metered (a DDL default's plan-time check).
   meter: Meter | null = null;
+  // exec is the handle whose session a host type's session-reading input reads the transaction clock
+  // of (HostContext.transactionTime); null where no session is in scope.
+  exec: Engine | null = null;
 
   constructor(zone: ZoneRef, prop?: PropertyTable) {
     this.zone = zone;

@@ -782,6 +782,13 @@ function renderZoned(v: Value, zone: ZoneRef | null): string {
   switch (v.kind) {
     case "timestamptz":
       return zone === null ? renderTimestamptz(v.micros) : renderTimestamptzIn(zone, v.micros);
+    case "host":
+      // A host type naming timestamptz_io renders in the zone as timestamptz does
+      // (builtin-registration.md §7 step 6c item 6c).
+      if (zone !== null && v.int !== undefined && v.entry?.zoneOutput === true) {
+        return renderTimestamptzIn(zone, v.int);
+      }
+      return render(v);
     case "composite":
       return recordOutZoned(v.fields, zone);
     case "array":
@@ -800,6 +807,13 @@ export function zoneRenderCount(v: Value): number {
   switch (v.kind) {
     case "timestamptz":
       return v.micros !== NEG_INFINITY && v.micros !== POS_INFINITY ? 1 : 0;
+    case "host":
+      return v.entry?.zoneOutput === true &&
+        v.int !== undefined &&
+        v.int !== NEG_INFINITY &&
+        v.int !== POS_INFINITY
+        ? 1
+        : 0;
     case "composite":
       return v.fields.reduce((n, f) => n + zoneRenderCount(f), 0);
     case "array":

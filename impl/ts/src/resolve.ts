@@ -164,12 +164,20 @@ import {
   rtIsDate,
   rtIsTimestamp,
   rtIsTimestamptz,
+  rtRendersInZone,
+  type HostValue,
   rtIsInterval,
   INTERVAL_RT,
 } from "./host_type.ts";
 import { starHiddenCount } from "./search_cycle.ts";
 import { castTrapClass } from "./trap_class.ts";
-import { castArrayTypmod, coerceStringToArray, overflow, typeError } from "./store.ts";
+import {
+  castArrayTypmod,
+  coerceStringToArray,
+  coerceStringToArrayUnder,
+  overflow,
+  typeError,
+} from "./store.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
 import { foldConstants } from "./fold.ts";
 import { followLayer } from "./view_write.ts";
@@ -1465,6 +1473,14 @@ function resolveNode(
         noteSessionZone(params, iz);
         return { node: valueToRExpr(v), type: { kind: "host", t: h } };
       }
+      if (h?.readsSession()) {
+        // A host type whose input reads the session (host-types.md §5.1): read in it, its consult
+        // noted.
+        const iz = scope.catalog.inputZone();
+        const v = atPosition(e.loc, () => parseTypeInputIn(h, e.text, iz));
+        noteSessionZone(params, iz);
+        return { node: { kind: "constHost", value: v as HostValue }, type: { kind: "host", t: h } };
+      }
       if (h !== null) {
         const v = atPosition(e.loc, () => parseHost(h, e.text));
         return { node: { kind: "constHost", value: v }, type: { kind: "host", t: h } };
@@ -2558,6 +2574,26 @@ function resolveCastExpr(
     const hostElem = hostTypeNamed(hostRegistryOf(scope), base);
     if (e.typeMod !== null && hostElem !== null && !hostElem.preloaded() && hostElem.hasTypmod()) {
       const htm = hostTypmodIn(hostElem, e.typeMod);
+      const inner = e.inner;
+      if (
+        hostElem.hasTypmodInput() &&
+        inner.kind === "literal" &&
+        inner.literal.kind === "text" &&
+        htm !== null
+      ) {
+        // A type with a typmod input reads each element under the typmod, in place of its input
+        // and typmod_apply (host-types.md §2.5).
+        const iz = scope.catalog.inputZone();
+        const text = inner.literal.text;
+        const val = atPosition(exprLocation(inner), () =>
+          coerceStringToArrayUnder(text, hostColType(hostElem), htm, iz),
+        );
+        params.noteInputZone(iz);
+        return {
+          node: valueToRExpr(val),
+          type: { kind: "array", elem: { kind: "host", t: hostElem } },
+        };
+      }
       const r = resolveCastExpr(scope, { ...e, typeMod: null }, ag, params);
       return {
         node: hostTypmodNode(r.node, hostElem, htm, deriveTypmod(scope, e.inner), true),
@@ -6379,8 +6415,8 @@ export function castToText(
     // trap-free with equal results for equal values (castTrapClass, layout-classes.md §13.1).
     case "host":
       // timestamptz → text reads the session zone, so it is STABLE (42P17 in an index expression),
-      // as PG's timestamptz_out is.
-      params.nonimmutable ||= rtIsTimestamptz(t);
+      // as PG's timestamptz_out is; so does a host type naming timestamptz_io.
+      params.nonimmutable ||= rtRendersInZone(t);
       return cast;
     // array → text (spec/design/array.md §7): array_out renders {…} per row. Explicit only, like the
     // scalar casts above. Handled by arrayCast (toElem null). A timestamptz anywhere in the element

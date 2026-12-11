@@ -198,7 +198,7 @@ import {
   type HostFuncEntry,
 } from "./extension.ts";
 import { checkGenericResult } from "./host_signature.ts";
-import { convertMembershipValues, evalHostArrayCast } from "./host_resolve.ts";
+import { convertMembershipValues, evalHostArrayCast, hostTextIn } from "./host_resolve.ts";
 import {
   BYTEA_HOST,
   type HostTypeEntry,
@@ -209,7 +209,7 @@ import {
   parseTypeInputIn,
   uuidHostValue,
 } from "./host_type.ts";
-import { evalHostTypmod } from "./host_typmod.ts";
+import { evalHostTypmod, evalHostTypmodInput } from "./host_typmod.ts";
 import { kernelHostInt, kernelRangeError } from "./engine_kernel.ts";
 import {
   NO_VARS,
@@ -1089,7 +1089,13 @@ function applyAssignCoerce(e: Of<"assignCoerce">, v: Value, env: EvalEnv, m: Met
   );
 }
 
-function applyHostTypmod(e: Of<"hostTypmod">, v: Value, _env: EvalEnv, m: Meter): Value {
+function applyHostTypmod(e: Of<"hostTypmod">, v: Value, env: EvalEnv, m: Meter): Value {
+  if (v.kind === "text" || v.kind === "bpchar") {
+    // A cast of runtime text to a type with a typmod input (host-types.md §2.5): the text read under
+    // the typmod, charged as the I/O cast and the typmod call it replaces.
+    const iz = e.entry.typmodReadsSession ? env.exec.meteredInputZone(m) : undefined;
+    return evalHostTypmodInput(e, v.text, iz, m);
+  }
   return evalHostTypmod(e, v, m);
 }
 
@@ -1152,7 +1158,14 @@ function applyCompositeCast(e: Of<"compositeCast">, v: Value, env: EvalEnv, m: M
   // The host I/O casts (host-types.md §5.1): host → text runs the output; text → host the input.
   if (v.kind === "host" && e.to === null) return textValue(hostOutput(v));
   if (e.to !== null && e.to.kind === "scalar" && e.to.host !== undefined) {
-    if (v.kind === "text" || v.kind === "bpchar") return parseTypeInput(e.to.host, v.text);
+    if (v.kind === "text" || v.kind === "bpchar") {
+      // A STABLE input reads the session (host-types.md §5.1).
+      const h = e.to.host;
+      if (!h.isPreloaded && h.readsSession()) {
+        return parseTypeInputIn(h, v.text, env.exec.meteredInputZone(m));
+      }
+      return parseTypeInput(h, v.text);
+    }
   }
   if (v.kind === "text" && e.to !== null && e.to.kind === "enum") {
     return { kind: "enum", e: e.to.t.parse(v.text) };
@@ -4527,6 +4540,10 @@ function scalarToText(v: Value, env: EvalEnv, m: Meter): string {
       m.guard();
       return renderTimestamptzIn(env.exec.session.timeZone, v.micros);
     }
+    case "host":
+      // A host type naming timestamptz_io renders as timestamptz does (builtin-registration.md §7
+      // step 6c item 6c).
+      return v.entry?.zoneOutput === true ? hostTextIn(v, env.exec, m) : renderValue(v);
     default:
       return renderValue(v);
   }

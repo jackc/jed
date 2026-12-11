@@ -73,9 +73,10 @@ export function datumToJson(v: Value, ty: ResolvedType, zone: ZoneRef, out: stri
     case "enum":
       writeJsonString(v.e.label, out);
       return;
-    // A host value is a JSON string of its output (host-types.md §3).
+    // A host value is a JSON string of its output (host-types.md §3), a type naming timestamptz_io's
+    // in the session zone.
     case "host":
-      writeJsonString(hostOutput(v), out);
+      writeJsonString(renderIn(v, zone), out);
       return;
     // json embeds its text verbatim; jsonb its canonical (spaced) output.
     case "json":

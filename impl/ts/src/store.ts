@@ -70,9 +70,9 @@ import {
   type HostTypeEntry,
   inlineEntryOf,
   inlineValueText,
-  parseHost,
   parseTypeInput,
   parseTypeInputIn,
+  readTypmodInput,
 } from "./host_type.ts";
 import { castAppliesIn, lookupPreloadedCast } from "./cast_registry.ts";
 import { storeHostTypmod } from "./host_typmod.ts";
@@ -392,6 +392,12 @@ export function coerceForStore(
         // §6.1), not read and then cut.
         return ty.host.typmodInput(v.text, { decimal: typmod, varcharLen, temporal });
       }
+      if (v.kind === "text" && hostTypmod !== null && ty.host.hasTypmodInput()) {
+        // A host type's typmod input reads the string under the declared typmod, in place of its
+        // input and the store's typmod_apply (host-types.md §2.5), charged as that call.
+        if (iz.meter !== null) iz.meter.charge(COSTS.operatorEval);
+        return readTypmodInput(ty.host, v.text, hostTypmod, iz);
+      }
       const hv = storeHost(v, ty.host, notNull, colName, iz);
       if (ty.host.inlineTypmod !== null && hv.kind !== "null") {
         // A built-in's own typmod (time(p)), its codec's rule.
@@ -407,6 +413,17 @@ export function coerceForStore(
     return storeValue(v, ty.scalar, typmod, varcharLen, temporal, notNull, colName, iz);
   }
   if (ty.kind === "array") {
+    const e = colTypeHostEntry(ty.elem);
+    if (v.kind === "text" && e !== null && e.hasTypmodInput()) {
+      // An array literal of a host element with a typmod input (materializeInsertValue): each
+      // element read under the declared typmod, in place of its input and typmod_apply
+      // (host-types.md §2.5); with no typmod declared, read and stored as any array literal.
+      if (hostTypmod === null) {
+        const a = coerceStringToArray(v.text, ty.elem, iz);
+        return storeArray(a, ty.elem, typmod, varcharLen, temporal, null, notNull, colName, iz);
+      }
+      return coerceStringToArrayUnder(v.text, ty.elem, hostTypmod, iz);
+    }
     return storeArray(v, ty.elem, typmod, varcharLen, temporal, hostTypmod, notNull, colName, iz);
   }
   if (ty.kind === "range") return storeRange(v, ty.elem, notNull, colName, iz);
@@ -439,7 +456,8 @@ export function storeHost(
       }
       return bindHost(v, e);
     case "text":
-      return parseHost(e, v.text);
+      // A STABLE input reads the store's session (host-types.md §5.1).
+      return parseTypeInputIn(e, v.text, iz ?? undefined);
     default:
       throw typeError(`cannot store ${storedValueNoun(v)} value in ${e.name} column ${colName}`);
   }
@@ -683,8 +701,12 @@ export function materializeInsertValue(
         throw typeError("cannot assign a record value to an array column");
       case "lit":
         // A bare string literal adapts to the array context via array_in (the same
-        // string-adapts-to-context rule bytea/uuid use — spec/design/array.md §7).
-        if (iv.lit.kind === "text") return coerceStringToArray(iv.lit.text, ty.elem, iz);
+        // string-adapts-to-context rule bytea/uuid use — spec/design/array.md §7). A host element
+        // with a typmod input is read under the column's typmod, by coerceForStore, which has it.
+        if (iv.lit.kind === "text") {
+          if (colTypeHostEntry(ty.elem)?.hasTypmodInput() === true) return textValue(iv.lit.text);
+          return coerceStringToArray(iv.lit.text, ty.elem, iz);
+        }
         if (iv.lit.kind === "null") return nullValue();
         throw typeError("cannot assign a scalar value to an array column");
       case "expr":
@@ -801,8 +823,23 @@ export function materializeInsertValue(
 // (an unquoted NULL token → NULL element), so its own error precedes a later structural one. A
 // malformed literal is 22P02 with PostgreSQL's Detail (error-fields.md §9.9.2).
 export function coerceStringToArray(s: string, elem: ColType, iz: InputZone): Value {
+  return coerceStringToArrayUnder(s, elem, null, iz);
+}
+
+// coerceStringToArrayUnder is coerceStringToArray with a host element read under the host typmod tm
+// (null: none) by its type's typmod input, when it has one (host-types.md §2.5), in place of its input
+// and typmod_apply.
+export function coerceStringToArrayUnder(
+  s: string,
+  elem: ColType,
+  tm: number | null,
+  iz: InputZone,
+): Value {
+  const he = tm !== null ? colTypeHostEntry(elem) : null;
+  const under = he?.hasTypmodInput() === true;
   const parsed = parseArrayLiteral(s, (tok): Value => {
     if (tok === null) return nullValue();
+    if (under) return readTypmodInput(he!, tok, tm!, iz);
     // Coerce the token to the element type (a scalar via the string-literal coercion, a composite
     // via record_in — array-of-composite, spec/design/array.md §12 AC1 / §7).
     return coerceArrayElementText(tok, elem, iz);
@@ -813,6 +850,11 @@ export function coerceStringToArray(s: string, elem: ColType, iz: InputZone): Va
     lbounds: parsed.lbounds,
     elements: parsed.elements,
   };
+}
+
+// colTypeHostEntry is a scalar ColType's host entry, or null.
+function colTypeHostEntry(ct: ColType): HostTypeEntry | null {
+  return ct.kind === "scalar" && ct.host !== undefined ? ct.host : null;
 }
 
 // coerceArrayElementText coerces one array-element token to a Value against the element ColType (the
@@ -864,6 +906,7 @@ export function coerceRecordTextToValue(
         tok,
         { decimal: f.typmod, varcharLen: f.varcharLen, temporal: f.temporal },
         iz,
+        f.hostTypmod,
       );
     }
     // An array field applies its element typmod under the explicit-cast rule (array.md §13).

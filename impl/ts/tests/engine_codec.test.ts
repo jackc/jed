@@ -87,6 +87,8 @@ test("engineCodecs lists the codecs offered to a host", () => {
     "bool_io",
     "bytea_io",
     "uuid_io",
+    "timestamp_io",
+    "timestamptz_io",
     "date_io",
   ]);
   const list = engineCodecs();

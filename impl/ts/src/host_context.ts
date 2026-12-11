@@ -20,8 +20,9 @@ import type { HostFuncEntry, Volatility } from "./extension.ts";
 import type { HostAggEntry } from "./host_aggregate.ts";
 import type { HostPrepareCall } from "./host_prepare.ts";
 import { type HostCallInfo, type TypeInfo, UNKNOWN_TYPE_INFO } from "./host_typeinfo.ts";
+import type { HostTypeEntry } from "./host_type.ts";
 import type { StmtRng } from "./seam.ts";
-import { floorDivBig, offsetAtRef } from "./timezone.ts";
+import { floorDivBig, offsetAtRef, type ZoneRef } from "./timezone.ts";
 import type { Value } from "./value.ts";
 import { payloadBytes } from "./memsize.ts";
 
@@ -41,6 +42,9 @@ function readsFor(v: Volatility): number {
   if (v === "volatile") return READS_VOLATILE;
   return READS_NONE;
 }
+
+// INPUT_COLLATION is a type's session-reading input's input collation: "C" (host-types.md §5.1).
+const INPUT_COLLATION: HostInputColl = { name: "C", indeterminate: false };
 
 // HOST_SPECULATION is what a speculative call's metering method throws: the engine discards the
 // prefetch, whatever the kernel does with it. One shared instance, so abandoning allocates nothing.
@@ -66,6 +70,13 @@ export class HostContext {
   // messages and give the session inputs it may read.
   private fn: HostFuncEntry | null = null;
   private agg: HostAggEntry | null = null;
+  // input is the host type whose session-reading input is called (builtin-registration.md §7 step 6c
+  // item 6c, C2): a STABLE registration reading the session time zone inputZone (UTC with no
+  // session), every read of which sets read, which the caller copies to its InputZone's consulted
+  // flag (a value, so the InputZone itself is never reachable from the host).
+  private input: HostTypeEntry | null = null;
+  private inputZone: ZoneRef | null = null;
+  private read = false;
   // The call's input collation, recorded on the call node at resolve; null for none.
   private coll: HostInputColl | null = null;
   // The call's types, VARIADIC-keyword flag and prepared state (host_typeinfo.ts), from the call node
@@ -102,6 +113,7 @@ export class HostContext {
     this.rng = rng;
     this.fn = fn;
     this.agg = null;
+    this.input = null;
     this.coll = coll;
     this.info = info;
     this.prep = null;
@@ -120,6 +132,7 @@ export class HostContext {
     this.rng = rng;
     this.fn = null;
     this.agg = agg;
+    this.input = null;
     this.coll = agg.coll;
     this.info = agg.info;
     this.prep = null;
@@ -144,6 +157,33 @@ export class HostContext {
     this.prep = call;
   }
 
+  // bindInput readies a fresh context for host type input's session-reading input (host-types.md
+  // §5.1): reading zone, charging m (null: unmetered, a literal read at resolve), in session exec
+  // (null: none, where the transaction clock is not available); its input collation is "C"
+  // (engine-internal).
+  bindInput(input: HostTypeEntry, zone: ZoneRef, m: Meter | null, exec: Engine | null): void {
+    this.meter = m;
+    this.exec = exec;
+    this.rng = null;
+    this.fn = null;
+    this.agg = null;
+    this.input = input;
+    this.inputZone = zone;
+    this.read = false;
+    this.coll = INPUT_COLLATION;
+    this.info = null;
+    this.prep = null;
+    this.speculative = false;
+    this.abandoned = false;
+    this.failed = null;
+    this.hasFailed = false;
+  }
+
+  // inputRead reports a session read by a type's input since bindInput (engine-internal).
+  inputRead(): boolean {
+    return this.read;
+  }
+
   // throwUnreported raises the failure a one-row call raises although its kernel returned: a
   // context method failed and the kernel did not let the error propagate. Nothing for a speculative
   // call, whose abandonment its caller handles (engine-internal).
@@ -161,6 +201,8 @@ export class HostContext {
   // too). An aggregate's context reaches the session only where its accumulator was bound to one.
   private level(): number {
     if (this.fn !== null) return readsFor(this.fn.volatility);
+    // A type's session-reading input is STABLE (host-types.md §5.1).
+    if (this.input !== null) return READS_STABLE;
     if (this.agg !== null && this.exec !== null) return readsFor(this.agg.volatility);
     return READS_NONE;
   }
@@ -184,6 +226,7 @@ export class HostContext {
   private who(): string {
     if (this.fn !== null) return `host function ${this.fn.name}`;
     if (this.agg !== null) return `host aggregate ${this.agg.name}`;
+    if (this.input !== null) return `the input of host type ${this.input.name}`;
     return "host kernel";
   }
 
@@ -280,20 +323,28 @@ export class HostContext {
   // timeZoneOffset is the session time zone's offset from UTC, in seconds east, at the instant
   // micros (microseconds since 1970-01-01 00:00:00 UTC, a timestamptz's value), as jed reads it to
   // render a timestamptz. It charges one timezone unit, as a built-in's session-zone lookup does.
-  // Only a stable or volatile function may read it: from any other registration it throws SQLSTATE
-  // 38004.
+  // Only a stable or volatile function, or a type's session-reading input, may read it: from any
+  // other registration it throws SQLSTATE 38004.
   timeZoneOffset(micros: bigint): number {
     this.needs(READS_STABLE, "the session time zone");
     this.charge(COSTS.timezone);
-    return offsetAtRef(this.exec!.session.timeZone, floorDivBig(micros, 1_000_000n)).utoff;
+    const secs = floorDivBig(micros, 1_000_000n);
+    if (this.input !== null) {
+      // A type's input reads the zone of the session it reads in (UTC with none).
+      this.read = true;
+      return offsetAtRef(this.inputZone!, secs).utoff;
+    }
+    return offsetAtRef(this.exec!.session.timeZone, secs).utoff;
   }
 
   // collation is the name of the call's input collation: the collation its collatable (text)
-  // arguments derive, "C" when they derive none, and "" when no argument is collatable. Arguments of
-  // two different implicit collations throw SQLSTATE 42P22, as a comparison of them does. Only a
-  // stable or volatile function may read it: from any other registration it throws SQLSTATE 38004.
+  // arguments derive, "C" when they derive none, and "" when no argument is collatable; a type's
+  // session-reading input reads "C". Arguments of two different implicit collations throw SQLSTATE
+  // 42P22, as a comparison of them does. Only a stable or volatile function, or a type's
+  // session-reading input, may read it: from any other registration it throws SQLSTATE 38004.
   collation(): string {
     this.needs(READS_STABLE, "the input collation");
+    this.read = true;
     const c = this.coll;
     if (c === null) return "";
     if (c.indeterminate) {
@@ -309,10 +360,24 @@ export class HostContext {
 
   // transactionTime is the transaction clock, in microseconds since 1970-01-01 00:00:00 UTC: the
   // instant now() returns, read from the environment's clock source once per transaction. Only a
-  // stable or volatile function may read it: from any other registration it throws SQLSTATE 38004.
+  // stable or volatile function, or a type's session-reading input, may read it: from any other
+  // registration it throws SQLSTATE 38004. A session-reading input read where no transaction runs
+  // (an aggregate's INITCOND) throws SQLSTATE 0A000.
   transactionTime(): bigint {
     this.needs(READS_STABLE, "the transaction clock");
     if (this.prep !== null) this.fail(this.notInPrepare("read the transaction clock"));
+    if (this.input !== null) {
+      this.read = true;
+      if (this.exec === null) {
+        // A read with no session in scope (an aggregate's INITCOND, read once for every session).
+        this.fail(
+          engineError(
+            "feature_not_supported",
+            `${this.who()} reads the transaction clock, which is not available here`,
+          ),
+        );
+      }
+    }
     const exec = this.exec!;
     const rng = this.rng ?? exec.session.statementRng();
     if (this.speculative && !rng.tx.resolved) this.abandon();

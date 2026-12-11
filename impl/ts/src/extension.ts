@@ -89,6 +89,7 @@ import {
   retagHost,
   sameSig,
   sigIsHost,
+  setNewHostContextHook,
   sigName,
   uuidHostValue,
 } from "./host_type.ts";
@@ -110,6 +111,9 @@ import {
   resultMayCollate,
   sameSignature,
 } from "./host_signature.ts";
+
+// A host type's session-reading input runs with a HostContext (host_type.ts readSessionInput).
+setNewHostContextHook(() => new HostContext());
 
 // A host function's planning volatility (PostgreSQL's notion). Recorded on registration; only
 // "immutable" admits plan-time constant folding (planner.md §3.7) and an index-backing expression.

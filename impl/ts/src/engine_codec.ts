@@ -28,6 +28,7 @@ import {
 } from "./timestamp.ts";
 import type {
   HostBoolIO,
+  HostEntryTypmod,
   HostIntInput,
   HostIntOutput,
   HostTypeInput,
@@ -370,7 +371,32 @@ export interface EngineCodec {
   // typmod is the codec's typmod packing into a type reference's i32 and back (format.md *Type
   // reference*, the row's typmod); null for a codec with none.
   typmod: PreloadedTypmod | null;
+  // hostTypmod is the codec's typmod rules as a host type naming it takes them (host-types.md §2.5,
+  // builtin-registration.md §7 step 6c item 6c): the precision rule's typmod_in (0 … 6, a larger one
+  // taken as 6), `(p)`, and the rounding of an integer-class value to p fractional digits
+  // (timestamp.md §8). null for a codec with another typmod or none.
+  hostTypmod: HostEntryTypmod | null;
 }
+
+// precisionTypmodIn is the precision rule as a host typmod_in: the written modifiers as the declared
+// precision rule reads them (declPrecisionHook), its precision the typmod.
+function precisionTypmodIn(mods: bigint[]): number {
+  const tm = declPrecisionHook!({
+    precision: mods.length > 0 ? mods[0]! : null,
+    scale: mods.length > 1 ? mods[1]! : null,
+    intervalFields: 0,
+  });
+  return tm.temporal?.precision ?? MAX_TIMESTAMP_PRECISION;
+}
+
+// PRECISION_HOST_TYPMOD is the precision rule as a host type's typmod: typmod_in, `(p)`, and the
+// rounding of a timestamp's or timestamptz's microseconds to p fractional digits in every context.
+const PRECISION_HOST_TYPMOD: HostEntryTypmod = {
+  in: precisionTypmodIn,
+  out: (tm: number): string => `(${tm})`,
+  apply: null,
+  intApply: (v: bigint, tm: number): bigint => adjustTimestampForTypmod(v, tm),
+};
 
 // ENGINE_CODECS is every bound codec, indexed like ENGINE_CODEC_ROWS.
 export const ENGINE_CODECS: readonly EngineCodec[] = ENGINE_CODEC_ROWS.map(bindEngineCodec);
@@ -432,6 +458,7 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
     clockLiteral: null,
     widthOfTypmod: null,
     typmod: null,
+    hostTypmod: null,
   };
   switch (row.typmod) {
     case "length":
@@ -444,6 +471,8 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
     case "precision":
       c.typmod = PRECISION_TYPMOD;
       c.declTypmod = (tm: TypeMod): TypmodParts => declPrecisionHook!(tm);
+      // time_io's offer waits for its stored-range check (§7 step 6c item 6d).
+      if (row.name !== "time_io") c.hostTypmod = PRECISION_HOST_TYPMOD;
       break;
     case "interval":
       c.typmod = INTERVAL_TYPMOD;

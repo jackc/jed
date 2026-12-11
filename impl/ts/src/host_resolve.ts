@@ -39,7 +39,7 @@ import {
 } from "./executor.ts";
 import { type HostFuncEntry, type HostFunctions, lookupCast, sigCollatable } from "./extension.ts";
 import { HostValueRun } from "./host_batch.ts";
-import type { InputZone } from "./timezone.ts";
+import { type InputZone, renderTimestamptzIn } from "./timezone.ts";
 import { castAppliesIn, lookupPreloadedCast } from "./cast_registry.ts";
 import {
   type HostCastEntry,
@@ -71,9 +71,13 @@ import {
   rtIsTimestamptz,
   rtIsInterval,
   parseTypeInput,
+  readTypmodInput,
+  rtRendersInZone,
   type TypmodParts,
 } from "./host_type.ts";
-import { hostTypmodIn, hostTypmodNode } from "./host_typmod.ts";
+import { hostTypmodIn, hostTypmodInputNode, hostTypmodNode } from "./host_typmod.ts";
+import { COSTS } from "./costs.ts";
+import { NEG_INFINITY, POS_INFINITY } from "./timestamp.ts";
 import { prepareHostCall } from "./host_prepare.ts";
 import { callInfoOf } from "./host_typeinfo.ts";
 import { genericResult, NO_SIG } from "./host_signature.ts";
@@ -521,6 +525,13 @@ export function hostLiteralConst(
     const v = atPosition(exprLocation(arg), () => parseTypeInputIn(e, text, iz));
     noteSessionZone(params, iz);
     return valueToRExpr(v);
+  }
+  if (e.readsSession()) {
+    // A host type whose input reads the session (host-types.md §5.1): read in it, its consult noted.
+    const iz = scope.catalog.inputZone();
+    const v = atPosition(exprLocation(arg), () => parseTypeInputIn(e, text, iz));
+    noteSessionZone(params, iz);
+    return { kind: "constHost", value: v as HostValue };
   }
   return { kind: "constHost", value: atPosition(exprLocation(arg), () => parseHost(e, text)) };
 }
@@ -1794,6 +1805,38 @@ function resolveCastToInterval(
   throw castMissingError(ity, h.name);
 }
 
+// resolveTypmodInputCast resolves a cast of text to host type h written with typmod tm, h having a
+// typmod input (host-types.md §2.5): a string literal is read under the typmod at resolve — a
+// constant, in the session when the input reads one, its consult noted — and runtime text (text or
+// bpchar) is a hostTypmod node reading it under the typmod at evaluation, STABLE when the input reads
+// the session. null for any other operand, which takes the I/O cast and typmod_apply.
+function resolveTypmodInputCast(
+  scope: Scope,
+  h: HostTypeEntry,
+  tm: number,
+  inner: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } | null {
+  const target: ResolvedType = { kind: "host", t: h };
+  if (inner.kind === "literal" && inner.literal.kind === "text") {
+    const text = inner.literal.text;
+    const iz = h.typmodReadsSession ? scope.catalog.inputZone() : undefined;
+    const v = atPosition(exprLocation(inner), () => readTypmodInput(h, text, tm, iz));
+    noteSessionZone(params, iz);
+    return { node: { kind: "constHost", value: v }, type: target };
+  }
+  if (inner.kind === "literal" || inner.kind === "param" || isAdaptableOperand(inner)) return null;
+  const m = markProbe(ag, params);
+  const r = resolve(scope, inner, null, ag, params);
+  if (r.type.kind !== "text" && r.type.kind !== "bpchar") {
+    rewindProbe(ag, params, m);
+    return null;
+  }
+  params.nonimmutable ||= h.typmodReadsSession;
+  return { node: hostTypmodInputNode(r.node, h, tm), type: target };
+}
+
 // resolveCastToHost resolves a cast of inner to host type h (host-types.md §5): a registered cast of
 // the pair wins over the I/O casts.
 function resolveCastToHost(
@@ -1843,6 +1886,8 @@ function resolveCastToHost(
     throw castMissingError(ity, h.name);
   }
   if (ity.kind === "text" || ity.kind === "bpchar") {
+    // The I/O cast runs the input, STABLE when it reads the session (host-types.md §5.1).
+    params.nonimmutable ||= h.stableInput();
     return { node: { kind: "compositeCast", to: hostColType(h), operand: r.node }, type: target };
   }
   if (src !== null && ity.kind === "host" && h.preloaded()) {
@@ -1923,6 +1968,12 @@ export function resolveHostCast(
     // A target written with a typmod (host-types.md §2.5): the cast, then typmod_apply under the
     // explicit rule — unless the operand already has that typmod.
     const htm = hostTypmodIn(h, e.typeMod);
+    if (htm !== null && h.hasTypmodInput()) {
+      // A type with a typmod input reads text under the typmod in place of the I/O cast and
+      // typmod_apply (host-types.md §2.5, builtin-registration.md §7 step 6c item 6c).
+      const t = resolveTypmodInputCast(scope, h, htm, inner, ag, params);
+      if (t !== null) return t;
+    }
     const r = resolveCastToHost(scope, reg, h, inner, ag, params);
     return {
       node: hostTypmodNode(r.node, h, htm, deriveTypmod(scope, inner), false),
@@ -2306,10 +2357,16 @@ export function resolveHostArrayCast(
   // text / bpchar → host: the type's input per element (a bpchar element read padded, as by every
   // built-in input cast — bpchar.md §6).
   if ((from.kind === "text" || from.kind === "bpchar") && elemHost !== null) {
+    // A STABLE input reads the session (host-types.md §5.1).
+    params.nonimmutable ||= elemHost.stableInput();
     return { ...node, hostElem: "input" };
   }
-  // host → text / bpchar: the type's output per element, as the scalar element cast renders.
-  if (from.kind === "host" && toTextLike) return { ...node, hostElem: "output" };
+  // host → text / bpchar: the type's output per element, as the scalar element cast renders — in
+  // the session zone for a type naming timestamptz_io, STABLE then.
+  if (from.kind === "host" && toTextLike) {
+    params.nonimmutable ||= rtRendersInZone(from);
+    return { ...node, hostElem: "output" };
+  }
   // bytea ⇄ uuid, jed's intrinsic casts bound to the preloaded type (host-types.md §2.2): the
   // scalar element cast.
   if (
@@ -2349,6 +2406,18 @@ export function hostCallElements(
   return { kind: "array", dims: v.dims.slice(), lbounds: v.lbounds.slice(), elements: out };
 }
 
+// hostTextIn is a host value's text as a cast to text renders it: its type's output, but a type
+// naming timestamptz_io's in the session zone, one timezone unit per finite instant
+// (builtin-registration.md §7 step 6c item 6c).
+export function hostTextIn(v: HostValue, exec: Engine, m: Meter): string {
+  if (v.entry?.zoneOutput !== true || v.int === undefined) return hostOutput(v);
+  if (v.int !== NEG_INFINITY && v.int !== POS_INFINITY) {
+    m.charge(COSTS.timezone);
+    m.guard();
+  }
+  return renderTimestamptzIn(exec.session.timeZone, v.int);
+}
+
 // evalHostArrayCast converts every present element of an array by the node's host element mode.
 export function evalHostArrayCast(
   e: RExpr & { kind: "arrayCast" },
@@ -2366,16 +2435,25 @@ export function evalHostArrayCast(
       out.push(el);
     } else if (e.hostElem === "input") {
       const h = colTypeHost(e.toElem!)!;
-      out.push(parseHost(h, (el as Value & { kind: "text" }).text));
-    } else if (
-      e.toElem !== undefined &&
-      e.toElem !== null &&
-      e.toElem.kind === "scalar" &&
-      e.toElem.scalar === "bpchar"
-    ) {
-      out.push(bpcharValue(hostOutput(el as HostValue)));
+      const text = (el as Value & { kind: "text" }).text;
+      // A STABLE input reads the session (host-types.md §5.1).
+      out.push(
+        !h.isPreloaded && h.readsSession()
+          ? parseTypeInputIn(h, text, exec.meteredInputZone(m))
+          : parseHost(h, text),
+      );
     } else {
-      out.push(textValue(hostOutput(el as HostValue)));
+      const text = hostTextIn(el as HostValue, exec, m);
+      if (
+        e.toElem !== undefined &&
+        e.toElem !== null &&
+        e.toElem.kind === "scalar" &&
+        e.toElem.scalar === "bpchar"
+      ) {
+        out.push(bpcharValue(text));
+      } else {
+        out.push(textValue(text));
+      }
     }
   }
   return { kind: "array", dims: v.dims.slice(), lbounds: v.lbounds.slice(), elements: out };

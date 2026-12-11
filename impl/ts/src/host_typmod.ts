@@ -14,7 +14,7 @@ import { COSTS } from "./costs.ts";
 import { arrayElementTypmod } from "./eval_ops.ts";
 import { EngineError, engineError } from "./errors.ts";
 import type { RExpr } from "./executor.ts";
-import { type HostTypeEntry, hostIntValueOf, hostValueOf } from "./host_type.ts";
+import { type HostTypeEntry, hostIntValueOf, hostValueOf, readTypmodInput } from "./host_type.ts";
 import type { Typmod } from "./resolve.ts";
 import type { InputZone } from "./timezone.ts";
 import {
@@ -175,6 +175,26 @@ export function evalHostTypmod(e: RExpr & { kind: "hostTypmod" }, v: Value, m: M
     out[i] = applyTypmod(e.entry, el, e.typmod, e.explicit);
   }
   return { kind: "array", dims: v.dims, lbounds: v.lbounds, elements: out };
+}
+
+// hostTypmodInputNode is the cast of text node to host type e written with typmod tm when e has a
+// typmod input (host-types.md §2.5): one hostTypmod node over the text, which its typmod input reads
+// (evalHostTypmodInput), in place of the I/O cast and typmod_apply.
+export function hostTypmodInputNode(node: RExpr, e: HostTypeEntry, tm: number): RExpr {
+  return { kind: "hostTypmod", operand: node, entry: e, typmod: tm, array: false, explicit: true };
+}
+
+// evalHostTypmodInput evaluates a hostTypmod node over text (hostTypmodInputNode): its type's typmod
+// input reads the text under the node's typmod, in session iz when the input reads one — one
+// operator_eval for the I/O cast and one for the typmod call (host-types.md §2.5).
+export function evalHostTypmodInput(
+  e: RExpr & { kind: "hostTypmod" },
+  text: string,
+  iz: InputZone | undefined,
+  m: Meter,
+): Value {
+  m.charge(2n * COSTS.operatorEval);
+  return readTypmodInput(e.entry, text, e.typmod, iz);
 }
 
 // storeHostTypmod applies a declared typmod to a value stored into a host column, field, domain base

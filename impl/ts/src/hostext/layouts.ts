@@ -165,6 +165,90 @@ function step64TypmodIn(mods: bigint[]): number {
   return oneModifier(mods, 1n, 1000000n, "step for type step64 must be between 1 and 1000000");
 }
 
+// ticksInput reads an optional `-` and one or more ASCII digits as a count of seconds; past i64 it is
+// 22003.
+function ticksInput(text: string): bigint {
+  const digits = text.startsWith("-") ? text.slice(1) : text;
+  if (digits === "") throw inputError();
+  for (let i = 0; i < digits.length; i++) {
+    const c = digits.charCodeAt(i);
+    if (c < 0x30 || c > 0x39) throw inputError();
+  }
+  const n = BigInt(text);
+  if (n < I64_MIN || n > I64_MAX) {
+    throw new EngineError("numeric_value_out_of_range", "value out of range for type ticks");
+  }
+  return n;
+}
+
+function ticksOutput(v: bigint): string {
+  return `${v}s`;
+}
+
+function ticksTypmodIn(mods: bigint[]): number {
+  return oneModifier(mods, 1n, 86400n, "unit for type ticks must be between 1 and 86400");
+}
+
+// ticksApply cuts v toward zero to a multiple of u, which cannot overflow.
+function ticksApply(v: bigint, u: number): bigint {
+  return v - (v % BigInt(u));
+}
+
+// ticksTypmodInput reads a count of units of u seconds.
+function ticksTypmodInput(text: string, u: number): bigint {
+  const n = ticksInput(text) * BigInt(u);
+  if (n < I64_MIN || n > I64_MAX) {
+    throw new EngineError("numeric_value_out_of_range", "value out of range for type ticks");
+  }
+  return n;
+}
+
+// zstampInput reads `N`, `N local`, `N coll` or `now` (zstamp's comment in register).
+function zstampInput(ctx: HostContext, text: string): bigint {
+  if (text === "now") {
+    const us = ctx.transactionTime();
+    return floorDiv(us, 1_000_000n);
+  }
+  const sp = text.indexOf(" ");
+  const num = sp < 0 ? text : text.slice(0, sp);
+  const suffix = sp < 0 ? "" : text.slice(sp + 1);
+  let n: bigint;
+  try {
+    n = ticksInput(num);
+  } catch {
+    throw inputError();
+  }
+  switch (suffix) {
+    case "":
+      return n;
+    case "coll":
+      ctx.collation();
+      return n;
+    case "local": {
+      // The instant whose wall clock in the session zone is n: n less the zone's offset there, read
+      // again at the shifted instant across an offset change.
+      if (n > I64_MAX / 1_000_000n - 86400n || n < I64_MIN / 1_000_000n + 86400n) {
+        throw new EngineError("numeric_value_out_of_range", "value out of range for type zstamp");
+      }
+      const off = BigInt(ctx.timeZoneOffset(n * 1_000_000n));
+      const inst = n - off;
+      const off2 = BigInt(ctx.timeZoneOffset(inst * 1_000_000n));
+      return n - off2;
+    }
+  }
+  throw inputError();
+}
+
+function zstampOutput(v: bigint): string {
+  return `@${v}`;
+}
+
+// floorDiv is a / b rounded toward negative infinity, b > 0.
+function floorDiv(a: bigint, b: bigint): bigint {
+  const q = a / b;
+  return a % b !== 0n && a < 0n ? q - 1n : q;
+}
+
 // parenTypmodOut renders a one-modifier typmod, `(n)`.
 function parenTypmodOut(typmod: number): string {
   return `(${typmod})`;
@@ -1149,7 +1233,7 @@ function componentOf(name: string, args: string[]): string {
   return `${LAYOUTS_COMPONENT_ID}/${name}(${args.join(",")})`;
 }
 
-// registerLayouts adds the twenty types (two naming engine type codecs), their functions,
+// registerLayouts adds the twenty-four types (four naming engine type codecs), their functions,
 // json_size, jsonb_count, path_size,
 // lower(icase), mod(ord64, ord64), twice(text), widest and rung, the i64/ord64, i64/step64 and
 // boolean/flag casts, the implicit label → text cast, the wide chain's and twin16's kernel casts,
@@ -1294,6 +1378,35 @@ function register(b: EnvironmentBuilder): void {
     class: "int16",
     input: ordInput,
     output: ordOutput,
+  });
+  // isots and isotstz name the codecs with a typmod and a session input (builtin-registration.md §7
+  // step 6c item 6c): isots is an int64 type whose input, output and precision typmod are
+  // timestamp's (timestamp_io), isotstz one whose are timestamptz's (timestamptz_io): its input reads
+  // an offset-less text in the session zone, and it renders in the session zone.
+  b.registerType({ name: "isots", componentId: LAYOUTS_COMPONENT_ID, codec: "timestamp_io" });
+  b.registerType({ name: "isotstz", componentId: LAYOUTS_COMPONENT_ID, codec: "timestamptz_io" });
+  // ticks is an int64 count of seconds whose typmod u (1 … 86400) is a unit (host-types.md §2.5):
+  // typmod_apply cuts a value toward zero to a multiple of u, and its typmod input reads a count of
+  // units, so '5'::ticks(60) is 300s where the input and typmod_apply would make it 0s — as
+  // PostgreSQL's interval reads '5' under HOUR.
+  b.registerType({
+    name: "ticks",
+    componentId: LAYOUTS_COMPONENT_ID,
+    class: "int64",
+    input: ticksInput,
+    output: ticksOutput,
+    typmod: { in: ticksTypmodIn, out: parenTypmodOut, apply: ticksApply, input: ticksTypmodInput },
+  });
+  // zstamp is an int64 count of seconds since 1970-01-01 00:00:00 UTC whose input reads the session
+  // (host-types.md §5.1): `N` is that instant, `N local` a wall clock of N seconds in the session
+  // time zone, `now` the transaction clock (to the second) and `N coll` N after reading the input
+  // collation. Its output, `@N`, is pure.
+  b.registerType({
+    name: "zstamp",
+    componentId: LAYOUTS_COMPONENT_ID,
+    class: "int64",
+    sessionInput: zstampInput,
+    output: zstampOutput,
   });
   for (const f of functions()) {
     b.registerFunction({

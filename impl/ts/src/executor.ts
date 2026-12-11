@@ -3134,7 +3134,9 @@ export class Engine {
   // offset-less timestamptz string — literal, assignment, bound parameter, container text — reads
   // it.
   inputZone(): InputZone {
-    return new InputZone(this.session.timeZone, this.session.environment.property());
+    const iz = new InputZone(this.session.timeZone, this.session.environment.property());
+    iz.exec = this;
+    return iz;
   }
 
   // meteredInputZone is inputZone for a store under meter m: a host typmod_apply call it makes
@@ -12782,7 +12784,9 @@ export class Engine {
       return undefined;
     }
     const lit = literalToValue(def.expr.literal);
-    // A built-in's own typmod (time(p)) applies as its scalar's did; a host use's is its reference's.
+    // A built-in's own typmod (time(p)) applies as its scalar's did; a host use's is its reference's,
+    // but a type with a typmod input reads the literal under it (host-types.md §2.5).
+    const htm = entry.hasTypmodInput() ? (ty.typmod ?? null) : null;
     const v = withAssignmentHint(() =>
       coerceForStore(
         lit,
@@ -12790,7 +12794,7 @@ export class Engine {
         null,
         null,
         temporal,
-        null,
+        htm,
         false,
         name,
         this.inputZone(),
@@ -57627,7 +57631,9 @@ export function scalarPairCastable(from: ScalarType, to: ScalarType): boolean {
 export function containsTimestamptz(t: ResolvedType): boolean {
   switch (t.kind) {
     case "host":
-      return t.t === TIMESTAMPTZ_HOST;
+      // A host type naming timestamptz_io renders in the zone too (builtin-registration.md §7 step
+      // 6c item 6c).
+      return t.t === TIMESTAMPTZ_HOST || t.t.zoneOutput;
     case "array":
     case "range":
       return containsTimestamptz(t.elem);

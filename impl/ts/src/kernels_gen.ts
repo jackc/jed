@@ -10871,7 +10871,7 @@ export const ENGINE_CODEC_ROWS: readonly EngineCodecRow[] = [
     param: 0,
     typmod: "precision",
     sessionInput: false,
-    host: false,
+    host: true,
   },
   {
     name: "timestamptz_io",
@@ -10880,7 +10880,7 @@ export const ENGINE_CODEC_ROWS: readonly EngineCodecRow[] = [
     param: 0,
     typmod: "precision",
     sessionInput: true,
-    host: false,
+    host: true,
   },
   {
     name: "interval_io",

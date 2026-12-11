@@ -288,8 +288,9 @@ function foldAdmitted(e: RExpr): boolean {
     case "compositeCast":
       return hostIOCast(e);
     case "hostTypmod":
-      // A host type's typmod coercion: typmod_apply is pure (host-types.md §2.5).
-      return true;
+      // A host type's typmod coercion: typmod_apply is pure (host-types.md §2.5), and so is a typmod
+      // input unless it reads the session (§5.1).
+      return !e.entry.typmodReadsSession;
     default:
       return false;
   }
@@ -298,7 +299,10 @@ function foldAdmitted(e: RExpr): boolean {
 // hostIOCast reports whether e is a host type's I/O cast (host-types.md §5.1): text → host runs the
 // type's input, host → text its output; both immutable.
 function hostIOCast(e: RExpr & { kind: "compositeCast" }): boolean {
-  if (e.to !== null) return e.to.kind === "scalar" && e.to.host !== undefined;
+  // text → host runs the input, STABLE when it reads the session (host-types.md §5.1).
+  if (e.to !== null) {
+    return e.to.kind === "scalar" && e.to.host !== undefined && !e.to.host.stableInput();
+  }
   return e.operand.kind === "constHost";
 }
 

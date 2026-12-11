@@ -1127,6 +1127,9 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "ddl.create_aggregate_keeps_inputs",
   "host.comparison_casts",
   "host.typmods",
+  // Host typmod-aware and session-reading inputs (builtin-registration.md §7 step 6c item 6c).
+  "host.typmod_input",
+  "host.session_input",
   // Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
   "host.lane_kernels",
   // Host aggregates (extensibility.md §4.2.3).
@@ -1377,6 +1380,12 @@ export type {
   HostTypmodOut,
   HostTypmodSpec,
   HostClassOf,
+  HostTypmodInput,
+  HostIntTypmodInput,
+  HostSessionInput,
+  HostIntSessionInput,
+  HostSessionTypmodInput,
+  HostIntSessionTypmodInput,
 } from "./host_type.ts";
 export {
   AdvancingClock,

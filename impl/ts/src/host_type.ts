@@ -59,7 +59,8 @@ import type { Decimal } from "./decimal.ts";
 import type { Interval } from "./interval.ts";
 import type { Typmod } from "./resolve.ts";
 import type { JsonNode } from "./json.ts";
-import type { InputZone } from "./timezone.ts";
+import type { InputZone, ZoneRef } from "./timezone.ts";
+import type { HostContext } from "./host_context.ts";
 import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
 
 // HostTypeInput parses a host type's text form into its canonical body; it throws to fail. A thrown
@@ -104,6 +105,33 @@ export type HostTypmodApply = (body: Uint8Array, typmod: number, explicit: boole
 // HostIntTypmodApply is HostTypmodApply for an integer-class type: it takes and returns the value.
 export type HostIntTypmodApply = (v: bigint, typmod: number, explicit: boolean) => bigint;
 
+// HostTypmodInput reads a bytes-class type's text under a declared typmod (spec/design/host-types.md
+// §2.5), PostgreSQL's typinput(text, typioparam, typmod): it replaces the input followed by
+// typmod_apply wherever text is read into a use declared with a typmod. It throws to fail, as
+// HostTypeInput does, and must be a pure function of its arguments.
+export type HostTypmodInput = (text: string, typmod: number) => Uint8Array;
+
+// HostIntTypmodInput is HostTypmodInput for an integer-class type: it returns the value.
+export type HostIntTypmodInput = (text: string, typmod: number) => bigint;
+
+// HostSessionInput is a bytes-class type's session-reading input (spec/design/host-types.md §5.1): it
+// reads text as HostTypeInput does, and may read the session time zone, the input collation and the
+// transaction clock through ctx (HostContext.timeZoneOffset, collation, transactionTime), which makes
+// the type's input STABLE, as timestamptz's is. It must be a pure function of its arguments and what
+// it reads through ctx; the random source is not readable (SQLSTATE 38004). ctx is valid only during
+// the call.
+export type HostSessionInput = (ctx: HostContext, text: string) => Uint8Array;
+
+// HostIntSessionInput is HostSessionInput for an integer-class type: it returns the value.
+export type HostIntSessionInput = (ctx: HostContext, text: string) => bigint;
+
+// HostSessionTypmodInput is a bytes-class type's typmod-aware input that reads the session: a
+// HostTypmodInput taking the context of a HostSessionInput.
+export type HostSessionTypmodInput = (ctx: HostContext, text: string, typmod: number) => Uint8Array;
+
+// HostIntSessionTypmodInput is HostSessionTypmodInput for an integer-class type.
+export type HostIntSessionTypmodInput = (ctx: HostContext, text: string, typmod: number) => bigint;
+
 // HostClassOf is a type's class rule (spec/design/host-types.md §2.5; layout-classes.md §13.7 7i): the
 // layout class a use declared with typmod stores in, as a `class` string of HostTypeSpec ("int16",
 // "bytes(3)", "varbytes", …). It must be a pure function of typmod and may name only a class of the
@@ -120,11 +148,20 @@ export type HostClassOf = (typmod: number) => string;
 // values keep the registered class's form, equality and order everywhere else. registerType rejects
 // it without in/out/apply, with a custom key or not comparable (22023), and registerGistOpclass a
 // type that has one.
-export interface HostTypmodSpec<A> {
+//
+// `input`, optional, is the type's typmod-aware input (§2.5, builtin-registration.md §7 step 6c item
+// 6c): a typed or cast literal `t(3) '…'`, a cast of text to `t(3)`, a store of text into a `t(3)` use
+// and a record or array text read under a declared typmod read the text with it, in place of the
+// input followed by `apply`; a value that is not text still takes `apply`. `sessionInput` is the same
+// input reading the session through its context, as the registration's sessionInput does; it makes
+// the type's input STABLE. Not both (22023).
+export interface HostTypmodSpec<A, I = never, S = never> {
   in: HostTypmodIn;
   out: HostTypmodOut;
   apply: A;
   classOf?: HostClassOf;
+  input?: I;
+  sessionInput?: S;
 }
 
 // HostTypeSpec is the registration a host passes to EnvironmentBuilder.registerType
@@ -167,34 +204,44 @@ export type HostTypeKey = (body: Uint8Array) => Uint8Array;
 // HostBytesTypeSpec registers a type of a bytes class: varbytes or bytes(n). A varbytes type may
 // compare by a custom `key` instead of its body, or set `comparable: false` to have no equality or
 // order at all, as json has none (host-types.md §2.3); not both, and neither on bytes(n) (22023).
+//
+// `sessionInput`, optional, is a session-reading input (host-types.md §5.1, builtin-registration.md
+// §4 C2) in place of `input`, which may then be omitted: every cast, literal, store and bound
+// parameter reads text with it, passing the session context. Its input is STABLE, as timestamptz's
+// is: a literal whose read consulted the session (a context read of the time zone, the input
+// collation or the transaction clock) is not folded into a cached plan and is not admitted in an
+// index expression or predicate or a generated column (SQLSTATE 42P17), and a cast of text to the
+// type is STABLE; a literal that read nothing stays immutable. The output stays pure.
 export interface HostBytesTypeSpec {
   name: string;
   componentId: string;
   version?: number;
   class?: "varbytes" | `bytes(${number})`;
-  input: HostTypeInput;
+  input?: HostTypeInput;
+  sessionInput?: HostSessionInput;
   output: HostTypeOutput;
   key?: HostTypeKey;
   comparable?: boolean;
   category?: string;
   preferred?: boolean;
-  typmod?: HostTypmodSpec<HostTypmodApply>;
+  typmod?: HostTypmodSpec<HostTypmodApply, HostTypmodInput, HostSessionTypmodInput>;
 }
 
 // HostIntTypeSpec registers a type of an integer class. `key` and `comparable: false` are varbytes
-// only (22023 here, host-types.md §2.3).
+// only (22023 here, host-types.md §2.3). `sessionInput` is HostBytesTypeSpec's, returning the value.
 export interface HostIntTypeSpec {
   name: string;
   componentId: string;
   version?: number;
   class: "int16" | "int32" | "int64";
-  input: HostIntInput;
+  input?: HostIntInput;
+  sessionInput?: HostIntSessionInput;
   output: HostIntOutput;
   key?: HostTypeKey;
   comparable?: boolean;
   category?: string;
   preferred?: boolean;
-  typmod?: HostTypmodSpec<HostIntTypmodApply>;
+  typmod?: HostTypmodSpec<HostIntTypmodApply, HostIntTypmodInput, HostIntSessionTypmodInput>;
 }
 
 // HostBoolTypeSpec registers a type of the bool class (layout-classes.md §13.7 7d): stored, keyed and
@@ -577,6 +624,21 @@ export class HostTypeEntry {
   // a use with a typmod stores in. null when every use takes the registered class (and on a
   // placeholder, which carries the class its descriptor records).
   readonly classRule: HostClassOf | null;
+  // hostTypmodInput or hostIntTypmodInput is a registered type's typmod-aware input (host-types.md
+  // §2.5, builtin-registration.md §7 step 6c item 6c, A-2), in its class's lane form; it takes the
+  // session context when typmodReadsSession (null otherwise). null for none.
+  readonly hostTypmodInput: EntrySessionTypmodInput | null;
+  readonly hostIntTypmodInput: EntryIntSessionTypmodInput | null;
+  readonly typmodReadsSession: boolean;
+  // hostSessionInput or hostIntSessionInput is a registered type's session-reading input
+  // (host-types.md §5.1, C2), which replaces input / intInput wherever text is read; null for none.
+  readonly hostSessionInput: HostSessionInput | null;
+  readonly hostIntSessionInput: HostIntSessionInput | null;
+  // zoneOutput marks a type whose value renders in the session time zone wherever the engine renders
+  // a timestamptz in it (timezones.md §9.5): a host type naming timestamptz_io, whose codec's session
+  // output is timestamptz_out (§7 step 6c item 6c). Its output (hostOutput) renders in UTC where no
+  // session is in scope.
+  readonly zoneOutput: boolean;
 
   constructor(
     name: string,
@@ -601,6 +663,7 @@ export class HostTypeEntry {
     intervalIO: PreloadedIntervalIO | null = null,
     widthOfTypmod: WidthOfTypmod | null = null,
     jsonbIO: PreloadedJsonbIO | null = null,
+    forms: HostInputForms | null = null,
   ) {
     this.name = name;
     this.componentId = componentId;
@@ -645,7 +708,13 @@ export class HostTypeEntry {
     this.declTypmodIn = preload?.declTypmod ?? null;
     this.typmodInput = preload?.typmodInput ?? null;
     this.clockLiteral = preload?.clockLiteral ?? null;
-    this.zoneInput = preload?.zoneInput ?? null;
+    this.zoneInput = preload?.zoneInput ?? forms?.zoneInput ?? null;
+    this.hostTypmodInput = forms?.typmodInput ?? null;
+    this.hostIntTypmodInput = forms?.intTypmodInput ?? null;
+    this.typmodReadsSession = forms?.typmodReadsSession === true;
+    this.hostSessionInput = forms?.sessionInput ?? null;
+    this.hostIntSessionInput = forms?.intSessionInput ?? null;
+    this.zoneOutput = forms?.zoneOutput === true;
     this.kind = layout.kind;
     this.key = key;
     this.customKey = layout.kind === HOST_KIND_CUSTOM_KEY;
@@ -760,21 +829,70 @@ export class HostTypeEntry {
     return this.clockLiteral !== null && this.clockLiteral(text) !== null;
   }
 
-  // readUnderTypmod reads text as a value of the type under declared typmod tm: its codec's typmod
-  // input where it has one (an interval under its qualifier, interval.md §6.1), else its input in a
-  // session iz (parseTypeInputIn), with the typmod then applied (timestamp(p) and time(p) round,
-  // timestamp.md §8).
-  readUnderTypmod(text: string, tm: TypmodParts | null, iz: InputZone | undefined): Value {
+  // readUnderTypmod reads text as a value of the type under declared typmod tm (and host typmod
+  // hostTm, null for none): its codec's typmod input where it has one (an interval under its
+  // qualifier, interval.md §6.1), a host type's typmod input under hostTm (host-types.md §2.5), else
+  // its input in a session iz (parseTypeInputIn), with the typmod then applied (timestamp(p) and
+  // time(p) round, timestamp.md §8).
+  readUnderTypmod(
+    text: string,
+    tm: TypmodParts | null,
+    iz: InputZone | undefined,
+    hostTm: number | null = null,
+  ): Value {
     if (this.typmodInput !== null && tm !== null && !typmodPartsEmpty(tm)) {
       return this.typmodInput(text, tm);
     }
+    if (hostTm !== null && this.hasTypmodInput()) return readTypmodInput(this, text, hostTm, iz);
     return this.applyInlineTypmod(parseTypeInputIn(this, text, iz), tm);
   }
 
   // readsSession reports a type whose input reads the session (its casing table or its time zone): a
-  // codec with a session input or a zone input.
+  // codec with a session input or a zone input, or a host type with a session-reading input or typmod
+  // input (host-types.md §5.1, C2).
   readsSession(): boolean {
-    return this.sessionInput !== null || this.zoneInput !== null;
+    return this.sessionInput !== null || this.zoneInput !== null || this.stableInput();
+  }
+
+  // stableInput reports a type whose input is STABLE (host-types.md §5.1, builtin-registration.md §4
+  // C2): a host type with a session-reading input or typmod input, or one naming timestamptz_io (its
+  // zone input). A cast of runtime text to it is then STABLE, never folded and not admitted where an
+  // immutable expression is required. jsonpath's codec reads the casing table but stays immutable,
+  // as PostgreSQL declares jsonpath_in (§7 step 6c item 6c records it for a decision).
+  stableInput(): boolean {
+    return (
+      this.hostSessionInput !== null ||
+      this.hostIntSessionInput !== null ||
+      this.typmodReadsSession ||
+      (this.zoneInput !== null && !this.isPreloaded)
+    );
+  }
+
+  // hasTypmodInput reports a host type with a typmod-aware input (host-types.md §2.5, A-2).
+  hasTypmodInput(): boolean {
+    return this.hostTypmodInput !== null || this.hostIntTypmodInput !== null;
+  }
+
+  // inputForms is the registration's input forms as the constructor takes them, or null.
+  inputForms(): HostInputForms | null {
+    if (
+      !this.hasTypmodInput() &&
+      this.hostSessionInput === null &&
+      this.hostIntSessionInput === null &&
+      !this.zoneOutput &&
+      (this.zoneInput === null || this.isPreloaded)
+    ) {
+      return null;
+    }
+    return {
+      typmodInput: this.hostTypmodInput,
+      intTypmodInput: this.hostIntTypmodInput,
+      typmodReadsSession: this.typmodReadsSession,
+      sessionInput: this.hostSessionInput,
+      intSessionInput: this.hostIntSessionInput,
+      zoneInput: this.isPreloaded ? null : this.zoneInput,
+      zoneOutput: this.zoneOutput,
+    };
   }
 
   // applyInlineTypmod applies a declared typmod tm to a built-in's inline value v by its codec's rule
@@ -857,6 +975,7 @@ export class HostTypeEntry {
       this.jsonbInput === null || this.jsonbOutput === null
         ? null
         : { input: this.jsonbInput, output: this.jsonbOutput },
+      this.inputForms(),
     );
   }
 
@@ -947,6 +1066,32 @@ export class HostTypeEntry {
     );
   }
 }
+
+// EntrySessionTypmodInput and EntryIntSessionTypmodInput are a typmod input as an entry holds it: in
+// its session form, the context null for one that reads no session (a pure typmod input, wrapped).
+export type EntrySessionTypmodInput = (
+  ctx: HostContext | null,
+  text: string,
+  typmod: number,
+) => Uint8Array;
+export type EntryIntSessionTypmodInput = (
+  ctx: HostContext | null,
+  text: string,
+  typmod: number,
+) => bigint;
+
+// HostInputForms is a registered type's typmod-aware and session-reading inputs as an entry holds
+// them (builtin-registration.md §7 step 6c item 6c), and a type naming a codec with a session input
+// its codec's zone input and session output (timestamptz_io's).
+export type HostInputForms = {
+  typmodInput: EntrySessionTypmodInput | null;
+  intTypmodInput: EntryIntSessionTypmodInput | null;
+  typmodReadsSession: boolean;
+  sessionInput: HostSessionInput | null;
+  intSessionInput: HostIntSessionInput | null;
+  zoneInput?: ZoneInput | null;
+  zoneOutput?: boolean;
+};
 
 // HostBoolIO is a bool-class type's input and output as an entry holds them.
 export type HostBoolIO = { input: HostBoolInput; output: HostBoolOutput };
@@ -1126,6 +1271,13 @@ export const TIMESTAMPTZ_RT: ResolvedType = { kind: "host", t: TIMESTAMPTZ_HOST 
 // rtIsTimestamptz reports the resolved timestamptz type: its preloaded entry.
 export function rtIsTimestamptz(t: ResolvedType): boolean {
   return t.kind === "host" && t.t === TIMESTAMPTZ_HOST;
+}
+
+// rtRendersInZone reports a type whose text render reads the session zone: timestamptz, or a host
+// type naming timestamptz_io (builtin-registration.md §7 step 6c item 6c), whose cast to text is then
+// STABLE.
+export function rtRendersInZone(t: ResolvedType): boolean {
+  return t.kind === "host" && (t.t === TIMESTAMPTZ_HOST || t.t.zoneOutput);
 }
 
 // BOOL_HOST is the preloaded `boolean` (layout-classes.md §13.7 7d, host-types.md §2.2): class bool,
@@ -1862,14 +2014,157 @@ function hostInputErr(e: HostTypeEntry, text: string, err: unknown): unknown {
   );
 }
 
+// newHostContextHook makes a HostContext (set by extension.ts, which imports host_context.ts: importing
+// it here would close an import cycle).
+let newHostContextHook: (() => HostContext) | null = null;
+
+export function setNewHostContextHook(f: () => HostContext): void {
+  newHostContextHook = f;
+}
+
+// UTC_ZONE is the zone a session-reading input reads where no session is in scope.
+const UTC_ZONE: ZoneRef = { fixed: true, off: 0 };
+
+// inputContext is the call context of host type e's input read in session iz (undefined: none — the
+// input reads UTC and the C collation, and the transaction clock is not available): the reads its
+// stable input may make, each recorded on the context (noteInputRead copies it to iz).
+function inputContext(e: HostTypeEntry, iz: InputZone | undefined): HostContext {
+  const c = newHostContextHook!();
+  if (iz === undefined) c.bindInput(e, UTC_ZONE, null, null);
+  else c.bindInput(e, iz.zone, iz.meter, iz.exec);
+  return c;
+}
+
+// noteInputRead records an input call's session reads in its session iz (inputZone.consulted: the
+// literal it read then consulted the session — not folded into a cached plan, not admitted where an
+// immutable expression is required).
+function noteInputRead(c: HostContext | null, iz: InputZone | undefined): void {
+  if (c !== null && iz !== undefined && c.inputRead()) iz.consulted = true;
+}
+
+// readSessionInput runs host type e's session-reading input over text in session iz (undefined:
+// none): a host EngineError passes through, any other error is 22P02, and the result is checked
+// against the class.
+function readSessionInput(e: HostTypeEntry, text: string, iz: InputZone | undefined): HostValue {
+  if (e.unavailable !== "") throw e.unavailableErr();
+  const c = inputContext(e, iz);
+  if (e.hostIntSessionInput !== null) {
+    let n: bigint;
+    try {
+      n = e.hostIntSessionInput(c, text);
+    } catch (err) {
+      throw hostInputErr(e, text, err);
+    } finally {
+      noteInputRead(c, iz);
+    }
+    const u = c.unreported();
+    if (u !== null) throw hostInputErr(e, text, u.error);
+    if (typeof n !== "bigint") throw hostInputErr(e, text, null);
+    e.checkInt(n);
+    return hostIntValueOf(e, n);
+  }
+  let body: Uint8Array;
+  try {
+    body = e.hostSessionInput!(c, text);
+  } catch (err) {
+    throw hostInputErr(e, text, err);
+  } finally {
+    noteInputRead(c, iz);
+  }
+  const u = c.unreported();
+  if (u !== null) throw hostInputErr(e, text, u.error);
+  if (!(body instanceof Uint8Array)) throw hostInputErr(e, text, null);
+  e.checkBytes(body.length);
+  return hostValueOf(e, body);
+}
+
+// readTypmodInput runs host type e's typmod input over text under typmod tm in session iz
+// (undefined: none), in place of the input followed by typmod_apply (host-types.md §2.5, A-2): its
+// errors are the input's, and its result is checked as typmod_apply's is, against the class the use
+// declared with tm stores in (layout-classes.md §13.7 7i item 5).
+export function readTypmodInput(
+  e: HostTypeEntry,
+  text: string,
+  tm: number,
+  iz: InputZone | undefined,
+): HostValue {
+  if (e.unavailable !== "") throw e.unavailableErr();
+  const c = e.typmodReadsSession ? inputContext(e, iz) : null;
+  let v: HostValue;
+  if (e.hostIntTypmodInput !== null) {
+    let n: bigint;
+    try {
+      n = e.hostIntTypmodInput(c, text, tm);
+    } catch (err) {
+      throw hostInputErr(e, text, err);
+    } finally {
+      noteInputRead(c, iz);
+    }
+    const u = c?.unreported() ?? null;
+    if (u !== null) throw hostInputErr(e, text, u.error);
+    if (typeof n !== "bigint") throw hostInputErr(e, text, null);
+    e.checkInt(n);
+    v = hostIntValueOf(e, n);
+  } else {
+    let body: Uint8Array;
+    try {
+      body = e.hostTypmodInput!(c, text, tm);
+    } catch (err) {
+      throw hostInputErr(e, text, err);
+    } finally {
+      noteInputRead(c, iz);
+    }
+    const u = c?.unreported() ?? null;
+    if (u !== null) throw hostInputErr(e, text, u.error);
+    if (!(body instanceof Uint8Array)) throw hostInputErr(e, text, null);
+    e.checkBytes(body.length);
+    v = hostValueOf(e, body);
+  }
+  if (e.classRule !== null) checkUseClass(e, tm, v);
+  return v;
+}
+
+// checkUseClass is the class error of v, a value of e, that the class e's use declared with typmod tm
+// stores in cannot hold (layout-classes.md §13.7 7i item 5): 22003 outside an integer class's range,
+// 22000 for a bytes(n) body of another width (catalog.ts checkHostUse over the use's class).
+function checkUseClass(e: HostTypeEntry, tm: number, v: HostValue): void {
+  const u = e.useClass(tm);
+  if (u === null) return;
+  const cls = HOST_CLASS_OF_CODE.get(u.classCode);
+  if (cls === "int16" || cls === "int32" || cls === "int64") {
+    const n = v.int;
+    if (n === undefined) return;
+    const ok =
+      cls === "int16"
+        ? n >= -32768n && n <= 32767n
+        : cls === "int32"
+          ? n >= -2147483648n && n <= 2147483647n
+          : n >= -9223372036854775808n && n <= 9223372036854775807n;
+    if (!ok) throw e.outOfRange();
+  } else if (cls === "bytes") {
+    const m = v.body?.length ?? 0;
+    if (m !== u.width) {
+      throw engineError(
+        "data_exception",
+        `a value of host type ${e.name} must be ${u.width} bytes, not ${m}`,
+      );
+    }
+  }
+}
+
 // parseHost runs a host type's input over text (the I/O cast, a literal, a text parameter): a host
-// EngineError passes through; any other error is 22P02. The result is checked against the class.
+// EngineError passes through; any other error is 22P02. The result is checked against the class. A
+// session-reading input reads here with no session in scope (an aggregate's INITCOND): UTC, the C
+// collation and no transaction clock.
 export function parseHost(e: HostTypeEntry, text: string): HostValue {
   if (e.unavailable !== "") throw e.unavailableErr();
   if (e.inline) {
     throw new Error(
       `BUG: the preloaded ${e.name} type's value is inline, never a host value (layout-classes.md §13.7)`,
     );
+  }
+  if (e.hostSessionInput !== null || e.hostIntSessionInput !== null) {
+    return readSessionInput(e, text, undefined);
   }
   if (e.isBool) {
     if (e.boolInput === null) throw e.unavailableErr();
@@ -1911,6 +2206,10 @@ export function parseHost(e: HostTypeEntry, text: string): HostValue {
 // table, unmetered; timestamptz's offset-less wall clock in iz's zone, the consult recorded in iz
 // (timezones.md §9.3); any other type is parseTypeInput.
 export function parseTypeInputIn(e: HostTypeEntry, text: string, iz: InputZone | undefined): Value {
+  if (e.hostSessionInput !== null || e.hostIntSessionInput !== null) {
+    // A host type's session-reading input (host-types.md §5.1, C2).
+    return readSessionInput(e, text, iz);
+  }
   if (e.zoneInput !== null && iz !== undefined) {
     let r: ZoneReading;
     try {
@@ -2153,7 +2452,9 @@ function addHostType(
   let layout: HostLayout;
   if (codec !== null) {
     // The codec supplies the class and the input and output (bound for every row: the engine_codec
-    // unit test).
+    // unit test), and its typmod rules and session input (builtin-registration.md §7 step 6c item
+    // 6c).
+    if (builtin === null) checkCodecForms(t.name, spec, codec);
     layout = {
       classCode: HOST_CLASS_CODE.get(codec.row.class)!,
       width: codec.row.class === "bytes" ? codec.row.param : 0,
@@ -2162,12 +2463,17 @@ function addHostType(
     };
   } else {
     layout = parseHostClass(t.name, spec.class);
-    if (typeof spec.input !== "function" || typeof spec.output !== "function") {
+    const session = layout.classCode !== HOST_CLASS_CODE.get("bool") && "sessionInput" in spec;
+    if (
+      (typeof spec.input !== "function" && !(session && typeof spec.sessionInput === "function")) ||
+      typeof spec.output !== "function"
+    ) {
       throw engineError(
         "invalid_parameter_value",
         `host type ${t.name}: input and output are required`,
       );
     }
+    checkInputForms(t.name, spec, layout);
   }
   const version = t.version ?? 0;
   if (!Number.isInteger(version) || version < 0 || version > 0xffffffff) {
@@ -2267,23 +2573,44 @@ function newEntry(
   let intInput: HostIntInput | null = null;
   let intOutput: HostIntOutput | null = null;
   let boolIO: HostBoolIO | null = null;
+  let forms: HostInputForms | null = null;
   if (codec !== null) {
     input = codec.input;
     output = codec.output;
     intInput = codec.intInput;
     intOutput = codec.intOutput;
     boolIO = codec.boolIO;
+    if (row === null) {
+      // A host type naming a codec takes its typmod rules and session input as the host fields
+      // express them (builtin-registration.md §7 step 6c item 6c): timestamp_io's and
+      // timestamptz_io's precision as typmod_in / typmod_out / typmod_apply, timestamptz_io's zone
+      // input, and its session output, rendering in the session zone.
+      typmod = codec.hostTypmod;
+      if (codec.row.sessionInput && codec.zoneInput !== null) {
+        forms = {
+          typmodInput: null,
+          intTypmodInput: null,
+          typmodReadsSession: false,
+          sessionInput: null,
+          intSessionInput: null,
+          zoneInput: codec.zoneInput,
+          zoneOutput: true,
+        };
+      }
+    }
   } else if (cls === "bool") {
     const bt = t as HostBoolTypeSpec;
     boolIO = { input: bt.input, output: bt.output };
   } else if (cls === "int16" || cls === "int32" || cls === "int64") {
     const it = t as HostIntTypeSpec;
-    intInput = it.input;
+    intInput = it.input ?? null;
     intOutput = it.output;
+    forms = registrationForms(it, true);
   } else {
     const bt = t as HostBytesTypeSpec;
-    input = bt.input;
+    input = bt.input ?? null;
     output = bt.output;
+    forms = registrationForms(bt, false);
   }
   if (codec === null || row === null) {
     return new HostTypeEntry(
@@ -2303,6 +2630,13 @@ function newEntry(
       preferred,
       typmod,
       boolIO,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      forms,
     );
   }
   const scalar = scalarTypeFromName(row.id) ?? null;
@@ -2347,6 +2681,101 @@ function newEntry(
     codec.widthOfTypmod,
     codec.jsonbIO,
   );
+}
+
+// checkCodecForms is registerType's check of a type naming codec (builtin-registration.md §7 step 6c
+// item 6c): the codec brings its input, so no input of the registration's own beside it, and a codec
+// with a type modifier brings that too (SQLSTATE 22023). The fields are not HostCodecTypeSpec's: a
+// JavaScript caller may still pass them.
+function checkCodecForms(
+  name: string,
+  spec: HostBytesTypeSpec | HostIntTypeSpec | HostBoolTypeSpec,
+  codec: EngineCodec,
+): void {
+  const tm = spec.typmod as HostTypmodSpec<unknown, unknown, unknown> | undefined | null;
+  if (
+    spec.input !== undefined ||
+    ("sessionInput" in spec && spec.sessionInput !== undefined) ||
+    (tm !== undefined && tm !== null && (tm.input !== undefined || tm.sessionInput !== undefined))
+  ) {
+    throw engineError(
+      "invalid_parameter_value",
+      `host type ${name}: a type naming a codec takes its input from the codec`,
+    );
+  }
+  if (codec.row.typmod !== "none" && tm !== undefined && tm !== null) {
+    throw engineError(
+      "invalid_parameter_value",
+      `host type ${name}: type codec ${codec.row.name} brings its own type modifier`,
+    );
+  }
+}
+
+// checkInputForms is registerType's check of a type's typmod-aware and session-reading inputs
+// (builtin-registration.md §7 step 6c item 6c): functions where given, a bool class taking neither,
+// a typmod input only on a type with a type modifier, and one form of typmod input (SQLSTATE 22023).
+function checkInputForms(
+  name: string,
+  spec: HostBytesTypeSpec | HostIntTypeSpec | HostBoolTypeSpec,
+  layout: HostLayout,
+): void {
+  const bad = (msg: string): never => {
+    throw engineError("invalid_parameter_value", `host type ${name}: ${msg}`);
+  };
+  const bool = layout.classCode === HOST_CLASS_CODE.get("bool");
+  if ("sessionInput" in spec && spec.sessionInput !== undefined) {
+    if (bool) bad("a bool class takes no session input");
+    if (typeof spec.sessionInput !== "function") bad("a session input must be a function");
+  }
+  const tm = spec.typmod as HostTypmodSpec<unknown, unknown, unknown> | undefined | null;
+  if (tm === undefined || tm === null || bool) return;
+  if (tm.input === undefined && tm.sessionInput === undefined) return;
+  if (tm.in === undefined) bad("a typmod input needs a type modifier");
+  if (tm.input !== undefined && tm.sessionInput !== undefined) {
+    bad("a typmod input and a session typmod input cannot be combined");
+  }
+  if (typeof (tm.input ?? tm.sessionInput) !== "function") bad("a typmod input must be a function");
+}
+
+// registrationForms is a registration's input forms as an entry holds them: its typmod input (a pure
+// one wrapped in the session form, the context unused) and its session input; null for neither.
+function registrationForms(
+  spec: HostBytesTypeSpec | HostIntTypeSpec,
+  isInt: boolean,
+): HostInputForms | null {
+  const tm = spec.typmod;
+  const pure = tm?.input;
+  const session = tm?.sessionInput;
+  let typmodInput: EntrySessionTypmodInput | null = null;
+  let intTypmodInput: EntryIntSessionTypmodInput | null = null;
+  if (isInt) {
+    const ip = pure as HostIntTypmodInput | undefined;
+    const is = session as HostIntSessionTypmodInput | undefined;
+    if (ip !== undefined) intTypmodInput = (_c, text, t) => ip(text, t);
+    else if (is !== undefined) intTypmodInput = (c, text, t) => is(c!, text, t);
+  } else {
+    const bp = pure as HostTypmodInput | undefined;
+    const bs = session as HostSessionTypmodInput | undefined;
+    if (bp !== undefined) typmodInput = (_c, text, t) => bp(text, t);
+    else if (bs !== undefined) typmodInput = (c, text, t) => bs(c!, text, t);
+  }
+  const sessionInput = isInt ? null : ((spec as HostBytesTypeSpec).sessionInput ?? null);
+  const intSessionInput = isInt ? ((spec as HostIntTypeSpec).sessionInput ?? null) : null;
+  if (
+    typmodInput === null &&
+    intTypmodInput === null &&
+    sessionInput === null &&
+    intSessionInput === null
+  ) {
+    return null;
+  }
+  return {
+    typmodInput,
+    intTypmodInput,
+    typmodReadsSession: session !== undefined,
+    sessionInput,
+    intSessionInput,
+  };
 }
 
 // registrationTypmod reads a registration's `typmod` (host-types.md §2.5): absent, or `in`, `out` and

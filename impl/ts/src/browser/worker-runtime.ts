@@ -58,6 +58,12 @@ export type {
   HostTypeKey,
   HostTypeOutput,
   HostTypeSpec,
+  HostTypmodInput,
+  HostIntTypmodInput,
+  HostSessionInput,
+  HostIntSessionInput,
+  HostSessionTypmodInput,
+  HostIntSessionTypmodInput,
 } from "../host_type.ts";
 export { EngineError } from "../errors.ts";
 export { Decimal } from "../decimal.ts";

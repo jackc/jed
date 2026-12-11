@@ -20,6 +20,7 @@ import {
   assignmentError,
   castArrayTypmod,
   coerceStringToArray,
+  coerceStringToArrayUnder,
   floatUnderflow,
   overflow,
   rexprConstToValue,
@@ -59,6 +60,9 @@ import {
   rtIsTimestamp,
   rtIsTimestamptz,
   rtIsInterval,
+  type HostTypeEntry,
+  type HostValue,
+  readTypmodInput,
 } from "./host_type.ts";
 import {
   setBoolInputHook,
@@ -285,6 +289,14 @@ export function adaptStringLiteralToContainer(
       const v = atPosition(loc, () => parseTypeInputIn(h, text, iz));
       noteSessionZone(params, iz);
       return { node: valueToRExpr(v), type: other };
+    }
+    if (h.readsSession()) {
+      // A host type whose input reads the session (host-types.md §5.1): read in it, its consult
+      // noted.
+      const iz = scope.catalog.inputZone();
+      const v = atPosition(loc, () => parseTypeInputIn(h, text, iz));
+      noteSessionZone(params, iz);
+      return { node: { kind: "constHost", value: v as HostValue }, type: other };
     }
     return {
       node: { kind: "constHost", value: atPosition(loc, () => parseHost(h, text)) },
@@ -965,6 +977,20 @@ export function resolveContainerDefault(
   return resolveContainerAssignTy(scope, colType, colName, e, ag, params, "default");
 }
 
+// typmodInputUse is the host type with a typmod input (host-types.md §2.5) and the typmod of a column
+// type declared with one — the type itself or an array's element (colRT its resolved type); null for
+// any other type.
+function typmodInputUse(
+  colType: Type,
+  colRT: ResolvedType,
+): { h: HostTypeEntry; tm: number } | null {
+  const tm = hostTypmodOf(colType);
+  if (tm === null) return null;
+  const rt = colRT.kind === "array" ? colRT.elem : colRT;
+  if (rt.kind !== "host" || !rt.t.hasTypmodInput()) return null;
+  return { h: rt.t, tm };
+}
+
 // resolveContainerAssignTy is resolveContainerAssign over a bare container type and the name its
 // errors cite — shared by a column (UPDATE / DO UPDATE / an INSERT expression slot) and a composite
 // field one ROW(…) level down (resolveRowToComposite).
@@ -999,6 +1025,19 @@ export function resolveContainerAssignTy(
       ).node;
       params.noteInputZone(iz);
       return node;
+    }
+    const use = typmodInputUse(colType, colRT);
+    if (use !== null) {
+      // A host column or array column whose type has a typmod input, declared with a typmod: the
+      // store reads the literal under the typmod (coerceForStore), in place of the input and
+      // typmod_apply (host-types.md §2.5). Read here too, so a malformed literal fails at resolve as
+      // any literal does.
+      atPosition(e.loc, () =>
+        colType.kind === "array"
+          ? coerceStringToArrayUnder(text, hostColType(use.h), use.tm, iz)
+          : readTypmodInput(use.h, text, use.tm, iz),
+      );
+      return { kind: "constText", value: text };
     }
     // A host column reads the literal by the type's input (host-types.md §3).
     if (colType.kind === "host" && colRT.kind === "host") {
@@ -1291,7 +1330,14 @@ export function coerceStringToComposite(
                 iz,
               ),
             )
-          : { kind: "constHost", value: parseHost(he, tok) },
+          : {
+              kind: "constHost",
+              // A host field reads under its typmod by its typmod input (host-types.md §2.5), and
+              // in the session when its input reads one (§5.1).
+              value: (he.hasTypmodInput() || he.readsSession()
+                ? he.readUnderTypmod(tok, null, iz, hostTypmodOf(f.type))
+                : parseHost(he, tok)) as HostValue,
+            },
       );
       fieldTypes.push({ name: f.name, type: { kind: "host", t: he } });
     } else {
