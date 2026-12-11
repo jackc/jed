@@ -147,18 +147,25 @@ pub(crate) fn is_polymorphic_type_name(name: &str) -> bool {
     polymorphic_slot_kind(name).is_some()
 }
 
-/// The built-in scalar types of a scalars.toml family, in scalar order, with the family's name;
-/// empty for a name that is no family.
-pub(crate) fn family_members(family: &str) -> (Vec<ScalarType>, &'static str) {
+/// The built-in types of a scalars.toml family, the scalar members in scalar order and then the
+/// built-in with no scalar member (time: its entry, builtin-registration.md §3.6 item 5), with the
+/// family's name; empty for a name that is no family.
+pub(crate) fn family_members(family: &str) -> (Vec<SigType>, &'static str) {
     let mut out = Vec::new();
     let mut name = "";
     for st in ScalarType::all() {
         if let Some(f) = arg_family(&resolved_type_of(st))
             && f == family
         {
-            out.push(st);
+            out.push(SigType::Scalar(st));
             name = f;
         }
+    }
+    if let Some(e) = crate::host_type::scalarless_builtin_of_family(family)
+        && let Some(f) = arg_family(&ResolvedType::Host(e.clone()))
+    {
+        out.push(SigType::of_entry(e));
+        name = f;
     }
     (out, name)
 }
@@ -232,7 +239,7 @@ pub(crate) fn parse_host_slot(hosts: &HostTypeRegistry, d: &DeclaredType) -> Res
                 format!("type family {fam:?} does not exist"),
             )),
             // A one-member family admits exactly its type: the slot is that type's.
-            1 => Ok(GenSlot::exact(hosts.sig_type(members[0].canonical_name())?)),
+            1 => Ok(GenSlot::exact(members[0].clone())),
             _ => Ok(GenSlot {
                 family: fname,
                 ..GenSlot::of_kind(GenSlotKind::Family)
@@ -518,11 +525,7 @@ fn engine_kernel_signature(slots: &[GenSlot], rule: &GenResultRule, reserved: bo
 /// or every member of its family.
 pub(crate) fn slot_sig_types(sl: &GenSlot) -> Vec<SigType> {
     if sl.kind == GenSlotKind::Family {
-        return family_members(sl.family)
-            .0
-            .into_iter()
-            .map(SigType::Scalar)
-            .collect();
+        return family_members(sl.family).0;
     }
     vec![sl.sig.clone()]
 }

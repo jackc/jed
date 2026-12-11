@@ -189,7 +189,19 @@ impl RExpr {
                         Value::Null => Ok(Value::Null),
                         v if h.inline_scalarless().is_some() => {
                             let casing = env.exec.session.env.property();
-                            cast_into_entry(v, h, rexpr_is_constant(inner), casing, m)
+                            let v = cast_into_entry(v, h, rexpr_is_constant(inner), casing, m)?;
+                            // A typmod'd target applies its codec's rule (`time(p)` rounds, time.md
+                            // §4).
+                            match temporal {
+                                Some(t) => h.apply_inline_typmod(
+                                    v,
+                                    &Typmod {
+                                        temporal: Some(*t),
+                                        ..Typmod::NONE
+                                    },
+                                ),
+                                None => Ok(v),
+                            }
                         }
                         v => cast_between_byte_classes(v, h),
                     };
@@ -331,10 +343,6 @@ impl RExpr {
                     }
                     Value::Interval(iv) if target.is_interval() => {
                         Ok(Value::Interval(adjust_interval_typmod(iv, *temporal)?))
-                    }
-                    // time(p) over a time (spec/design/time.md §4): round to the precision.
-                    Value::Time(t) if target.is_time() => {
-                        Ok(Value::Time(adjust_time_typmod(t, *temporal)))
                     }
                     Value::Time(_) => unreachable!("resolver rejects a time cast operand"),
                     Value::Timestamp(_) | Value::Timestamptz(_) => {
@@ -713,7 +721,7 @@ impl RExpr {
                 // Time arithmetic (spec/design/time.md §6) — checked first: `date + time` has a
                 // Date operand but is time arithmetic.
                 if matches!(a, Value::Time(_)) || matches!(b, Value::Time(_)) {
-                    return eval_time_arith(*op, a, b, *result);
+                    return eval_time_arith(*op, a, b);
                 }
                 if matches!(a, Value::Date(_)) || matches!(b, Value::Date(_)) {
                     return eval_date_arith(*op, a, b, *result);
@@ -4254,6 +4262,16 @@ fn call_host_one(
 /// cast — the identity cast to a typmod'd target (`decimal[]` → `decimal(5,2)[]`, array.md §13),
 /// whose elements need only the typmod. Only the typmod-bearing element types qualify.
 fn array_has_scalar_elems(a: &ArrayVal, to_elem: &Option<ColType>) -> bool {
+    // A `time(p)[]` target: time has no scalar member, so its entry names it (builtin-registration.md
+    // §3.6 item 5).
+    if let Some(ColType::Host(h)) = to_elem
+        && h.entry.is_time()
+    {
+        return a
+            .elements
+            .iter()
+            .all(|e| matches!(e, Value::Null | Value::Time(_)));
+    }
     let Some(ColType::Scalar(s)) = to_elem else {
         return false;
     };
@@ -4264,7 +4282,6 @@ fn array_has_scalar_elems(a: &ArrayVal, to_elem: &Option<ColType>) -> bool {
         Value::Bpchar(_) => s.is_bpchar(),
         Value::Timestamp(_) => s.is_timestamp(),
         Value::Timestamptz(_) => s.is_timestamptz(),
-        Value::Time(_) => s.is_time(),
         Value::Interval(_) => s.is_interval(),
         _ => false,
     })

@@ -71,14 +71,29 @@ pub(crate) type SessionInput = fn(
     Option<&mut crate::cost::Meter>,
 ) -> Result<String>;
 
+/// A codec's stored range (builtin-registration.md §3.6 item 5): the inclusive bounds an
+/// integer-class body of the type's inline values must hold, checked where one is read from storage
+/// (`time`'s `0 ..= 24:00:00`, `XX001` otherwise — time.md §5). Data, not a callback: it is asked
+/// per stored value.
+pub(crate) type StoredValid = (i64, i64);
+
+/// A codec's rule applying a declared typmod to an inline value of the type (`time(p)` rounds,
+/// time.md §4).
+pub(crate) type InlineTypmod = fn(Value, &crate::executor::Typmod) -> Result<Value>;
+
+/// A codec's declared-typmod rule: validates a typmod declared on a built-in with no scalar member
+/// (`time(p)`: the precision rule, `0..6`).
+pub(crate) type DeclTypmod = fn(&crate::ast::TypeMod) -> Result<crate::executor::Typmod>;
+
 /// A preloaded string-valued type's text output: `textout`/`bpcharout`/`json_out`/`jsonpath_out`,
 /// the text itself.
 pub(crate) type StringOutput = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 /// The inline value form an inline-only codec's values take, which the type's values keep (its
 /// codec names it): [`Value::Text`], [`Value::Bpchar`], [`Value::Json`] and [`Value::JsonPath`] for
-/// the string-valued ones, held and stored as the varbytes class's body, and [`Value::Jsonb`]
-/// (layout-classes.md §13.7 7g, 7j; builtin-registration.md §3.6 item 5).
+/// the string-valued ones, held and stored as the varbytes class's body, [`Value::Jsonb`], and
+/// [`Value::Time`], held and stored as the int64 class's body (layout-classes.md §13.7 7g, 7j;
+/// builtin-registration.md §3.6 item 5).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum InlineKind {
     Text,
@@ -86,6 +101,7 @@ pub(crate) enum InlineKind {
     Json,
     JsonPath,
     Jsonb,
+    Time,
 }
 
 impl InlineKind {
@@ -96,7 +112,9 @@ impl InlineKind {
             InlineKind::Json => Value::Json(s),
             InlineKind::JsonPath => Value::JsonPath(s),
             InlineKind::Text => Value::Text(s),
-            InlineKind::Jsonb => unreachable!("jsonb's values are not strings"),
+            InlineKind::Jsonb | InlineKind::Time => {
+                unreachable!("jsonb's and time's values are not strings")
+            }
         }
     }
 
@@ -109,6 +127,7 @@ impl InlineKind {
                 | (InlineKind::Json, Value::Json(_))
                 | (InlineKind::JsonPath, Value::JsonPath(_))
                 | (InlineKind::Jsonb, Value::Jsonb(_))
+                | (InlineKind::Time, Value::Time(_))
         )
     }
 }
@@ -736,6 +755,14 @@ pub struct HostTypeEntry {
     pub(crate) session_input: Option<SessionInput>,
     pub(crate) cast_identity_bare: bool,
     pub(crate) cast_refusal: Option<SqlState>,
+    /// Its codec's literal and typmod rules ([`crate::engine_codec::EngineCodec`]): a bare string
+    /// literal an `INSERT ... SELECT` list projects adapts to it, the range its stored integer-class
+    /// body must hold, the rule applying a declared typmod to an inline value, and the rule
+    /// validating one declared on it (`time`'s: builtin-registration.md §3.6 item 5).
+    pub(crate) select_literal: bool,
+    pub(crate) stored_valid: Option<StoredValid>,
+    pub(crate) inline_typmod: Option<InlineTypmod>,
+    pub(crate) decl_typmod: Option<DeclTypmod>,
     /// The preloaded `decimal`'s and `interval`'s input and output (layout-classes.md §13.7 7h):
     /// their values stay inline ([`Value::Decimal`], [`Value::Interval`]), and no host type claims
     /// either class, so they have no API type.
@@ -812,6 +839,10 @@ impl HostTypeEntry {
             session_input: None,
             cast_identity_bare: false,
             cast_refusal: None,
+            select_literal: false,
+            stored_valid: None,
+            inline_typmod: None,
+            decl_typmod: None,
             decimal_input: None,
             decimal_output: None,
             interval_input: None,
@@ -878,12 +909,46 @@ impl HostTypeEntry {
         self.is_preloaded && self.scalar.is_none() && self.value_kind == Some(InlineKind::JsonPath)
     }
 
+    /// Whether this is the preloaded `time` (builtin-registration.md §3.6 item 5), whose values are
+    /// held inline as [`Value::Time`].
+    pub(crate) fn is_time(&self) -> bool {
+        self.is_preloaded && self.scalar.is_none() && self.value_kind == Some(InlineKind::Time)
+    }
+
     /// Whether a bare string literal in an `INSERT ... SELECT` list adapts to the type (grammar.md
-    /// §24): every host type and every built-in entry with a class codec, but not an inline one
-    /// (`json`, `jsonb`, `jsonpath`: builtin-registration.md §3.6 item 5), which takes it as `text`
-    /// and is 42804, as its scalar was.
+    /// §24): every host type and every built-in entry with a class codec, and an inline one whose
+    /// codec says so (`time`'s); any other inline one (`json`, `jsonb`, `jsonpath`:
+    /// builtin-registration.md §3.6 item 5) takes it as `text` and is 42804, as its scalar was.
     pub(crate) fn select_literal_adapts(&self) -> bool {
-        self.inline_scalarless().is_none()
+        self.inline_scalarless().is_none() || self.select_literal
+    }
+
+    /// Validate a typmod declared on a built-in with no scalar member by its codec's rule (`time(p)`:
+    /// `0..6`, `22023` otherwise); `0A000` for a type that takes none.
+    pub(crate) fn decl_typmod_of(
+        &self,
+        tm: &crate::ast::TypeMod,
+    ) -> Result<crate::executor::Typmod> {
+        match (self.decl_typmod, self.inline_typmod) {
+            (Some(rule), Some(_)) => rule(tm),
+            _ => Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!("a type modifier is not supported for type {}", self.name),
+            )),
+        }
+    }
+
+    /// Apply a declared typmod `tm` to a built-in's inline value `v` by its codec's rule (`time(p)`
+    /// rounds, time.md §4); `v` unchanged when the type has none or `tm` is empty.
+    pub(crate) fn apply_inline_typmod(
+        &self,
+        v: Value,
+        tm: &crate::executor::Typmod,
+    ) -> Result<Value> {
+        match self.inline_typmod {
+            Some(rule) if *tm != crate::executor::Typmod::NONE => rule(v, tm),
+            _ => Ok(v),
+        }
     }
 
     /// Whether the type has a key encoding: a comparable one, but not one of the `jsonb` class, which
@@ -1117,6 +1182,10 @@ impl HostTypeEntry {
             session_input: self.session_input,
             cast_identity_bare: self.cast_identity_bare,
             cast_refusal: self.cast_refusal,
+            select_literal: self.select_literal,
+            stored_valid: self.stored_valid,
+            inline_typmod: self.inline_typmod,
+            decl_typmod: self.decl_typmod,
             decimal_input: self.decimal_input.clone(),
             decimal_output: self.decimal_output.clone(),
             interval_input: self.interval_input.clone(),
@@ -1409,6 +1478,10 @@ impl HostType {
             session_input: None,
             cast_identity_bare: false,
             cast_refusal: None,
+            select_literal: false,
+            stored_valid: None,
+            inline_typmod: None,
+            decl_typmod: None,
             decimal_input: None,
             decimal_output: None,
             interval_input: None,
@@ -1453,6 +1526,10 @@ impl HostType {
         e.session_input = c.session_input;
         e.cast_identity_bare = c.cast_identity_bare;
         e.cast_refusal = c.cast_refusal;
+        e.select_literal = c.select_literal;
+        e.stored_valid = c.stored_valid;
+        e.inline_typmod = c.inline_typmod;
+        e.decl_typmod = c.decl_typmod;
         e.jsonb_input.clone_from(&c.jsonb_input);
         e.jsonb_output.clone_from(&c.jsonb_output);
         e.decimal_input.clone_from(&c.decimal_input);
@@ -1639,7 +1716,6 @@ pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
         ScalarType::Int32 => Some(i32_entry()),
         ScalarType::Int64 => Some(i64_entry()),
         ScalarType::Date => Some(date_entry()),
-        ScalarType::Time => Some(time_entry()),
         ScalarType::Timestamp => Some(timestamp_entry()),
         ScalarType::Timestamptz => Some(timestamptz_entry()),
         ScalarType::Bool => Some(bool_entry()),
@@ -1654,20 +1730,34 @@ pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
     }
 }
 
-/// The built-in type named `name` that has no scalar member (`uuid`, `bytea`, `json`, `jsonb`; the
-/// canonical name, as none has an alias), if any. Every other built-in scalar (the integers, the
-/// temporal types, `boolean`, the floats, the string types, `decimal`, `interval` and `jsonpath`)
-/// is named through [`ScalarType::from_name`] (its aliases included; `char`/`character` through the
-/// type grammar's `bpchar`) and answers there as the built-in scalar it is bound to.
+/// The built-in type named `name` that has no scalar member (`uuid`, `bytea`, `json`, `jsonb`,
+/// `jsonpath`, `time`: builtin-registration.md §3.6 item 5), by its id or one of its scalars.toml
+/// aliases (`time without time zone`), if any. Every other built-in scalar (the integers, the
+/// temporal types with a scalar member, `boolean`, the floats, the string types, `decimal`,
+/// `interval`) is named through [`ScalarType::from_name`] (its aliases included; `char`/`character`
+/// through the type grammar's `bpchar`) and answers there as the built-in scalar it is bound to.
 pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
-    match name {
-        "uuid" => Some(uuid_entry()),
-        "bytea" => Some(bytea_entry()),
-        "json" => Some(json_entry()),
-        "jsonb" => Some(jsonb_entry()),
-        "jsonpath" => Some(jsonpath_entry()),
-        _ => None,
-    }
+    // Each spelling of a scalarless row, to its entry's place in [`BUILTIN_ID_ORDER`]: read from the
+    // layout rows alone, so a lookup touches the entries only for such a name.
+    static NAMES: OnceLock<std::collections::HashMap<&'static str, usize>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        let mut m = std::collections::HashMap::new();
+        for row in crate::layout_gen::SCALAR_LAYOUTS {
+            if ScalarType::from_name(row.id).is_some() {
+                continue;
+            }
+            let i = BUILTIN_ID_ORDER
+                .iter()
+                .position(|n| *n == row.id)
+                .expect("every built-in type has an entry");
+            m.insert(row.id, i);
+            for a in row.aliases {
+                m.insert(*a, i);
+            }
+        }
+        m
+    });
+    names.get(name).map(|&i| &builtins().entries[i])
 }
 
 /// The built-in type with no scalar member whose catalog family is `family` (`uuid`, `bytea`, `json`,
@@ -2444,6 +2534,10 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         session_input: None,
         cast_identity_bare: false,
         cast_refusal: None,
+        select_literal: false,
+        stored_valid: None,
+        inline_typmod: None,
+        decl_typmod: None,
         decimal_input: None,
         decimal_output: None,
         interval_input: None,
@@ -2536,11 +2630,39 @@ pub(crate) fn stored_host_value(e: &HostEntry, body: Vec<u8>) -> Result<Value> {
 
 /// A host value of a registered (or placeholder) integer-class type: the integer held inline, as
 /// an `i64`'s is (layout-classes.md §6: no allocation per value).
+#[inline]
 pub(crate) fn host_int_value_of(e: &HostEntry, n: i64) -> Value {
+    if e.value_kind == Some(InlineKind::Time) {
+        // A built-in's inline value (time's): its kind, the integer held as it
+        // (builtin-registration.md §3.6 item 5).
+        return Value::Time(n);
+    }
     Value::Host(HostValue {
         ty: e.clone(),
         repr: HostRepr::Int(n),
     })
+}
+
+/// [`host_int_value_of`] over an integer read from storage: a built-in's stored body must hold its
+/// codec's range (`time`'s, `XX001` — time.md §5).
+#[inline]
+pub(crate) fn stored_int_value_of(e: &HostEntry, n: i64) -> Result<Value> {
+    if let Some((lo, hi)) = e.stored_valid
+        && !(lo..=hi).contains(&n)
+    {
+        return Err(stored_out_of_range(e));
+    }
+    Ok(host_int_value_of(e, n))
+}
+
+/// [`stored_int_value_of`]'s `XX001`, out of line: the decode it guards is asked per stored value.
+#[cold]
+#[inline(never)]
+fn stored_out_of_range(e: &HostEntry) -> EngineError {
+    EngineError::new(
+        SqlState::DataCorrupted,
+        format!("{} value out of range", e.name),
+    )
 }
 
 /// A host value of a registered (or placeholder) bool-class type: the boolean held inline, as a
@@ -2735,7 +2857,6 @@ pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
 fn inline_value(s: ScalarType, n: i64) -> Value {
     match s {
         ScalarType::Date => Value::Date(n as i32),
-        ScalarType::Time => Value::Time(n),
         ScalarType::Timestamp => Value::Timestamp(n),
         ScalarType::Timestamptz => Value::Timestamptz(n),
         _ => Value::Int(n),
@@ -3740,16 +3861,6 @@ mod tests {
                 "2026-12-07",
             ),
             (
-                time_entry(),
-                ScalarType::Time,
-                LayoutClass::Int64,
-                false,
-                "time without time zone",
-                "04:05:06.5",
-                Value::Time(crate::time::parse_time("04:05:06.5").unwrap()),
-                "04:05:06.5",
-            ),
-            (
                 timestamp_entry(),
                 ScalarType::Timestamp,
                 LayoutClass::Int64,
@@ -3807,7 +3918,7 @@ mod tests {
             assert_eq!(v, value, "{name} input {input:?}");
             let n = match v {
                 Value::Date(d) => i64::from(d),
-                Value::Time(n) | Value::Timestamp(n) | Value::Timestamptz(n) => n,
+                Value::Timestamp(n) | Value::Timestamptz(n) => n,
                 ref v => panic!("{name} input: {v:?}"),
             };
             assert_eq!((e.int_output.as_ref().unwrap())(n), output, "{name}");
@@ -3822,6 +3933,37 @@ mod tests {
                 );
             }
         }
+        // time has no scalar member (builtin-registration.md §3.6 item 5): its entry alone, its
+        // value its codec's inline kind, its stored form its class's carrier.
+        let te = time_entry();
+        assert!(te.preloaded() && te.scalar.is_none() && te.scalarless_builtin());
+        assert_eq!(te.class(), LayoutClass::Int64);
+        assert_eq!(te.inline_scalarless(), Some(InlineKind::Time));
+        assert!(te.is_time());
+        assert!(Arc::ptr_eq(
+            &preloaded_named("time without time zone").unwrap().0,
+            &te.0
+        ));
+        assert!(ScalarType::from_name("time").is_none());
+        assert_eq!(
+            Type::of_entry(te),
+            Type::Host(HostTypeRef::of_entry(te)),
+            "time's catalog type is its entry"
+        );
+        assert_eq!(HostUse::of(te.clone()).carrier(), ScalarType::Int64);
+        let v = parse_host(te, "04:05:06.5").unwrap();
+        let Value::Time(n) = v else {
+            panic!("time input: {v:?}")
+        };
+        assert_eq!((te.int_output.as_ref().unwrap())(n), "04:05:06.5");
+        assert_eq!(parse_host(te, "x").unwrap_err().code(), "22007");
+        // A stored body outside 0..=24:00:00 is corrupt (time.md §5).
+        assert_eq!(
+            stored_int_value_of(te, crate::time::MICROS_PER_DAY + 1)
+                .unwrap_err()
+                .code(),
+            "XX001"
+        );
         assert_eq!(
             parse_host(date_entry(), "2026-13-01").unwrap_err().code(),
             "22008"

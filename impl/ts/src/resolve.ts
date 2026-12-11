@@ -76,6 +76,7 @@ import type {
   JsonImageFunc,
   JsonPathFnKind,
   JsonSqlKind,
+  DateConvertTo,
   QueryPlan,
   RExpr,
   RSubscript,
@@ -139,7 +140,7 @@ import {
   starColumnAvailable,
   unavailableHost,
   resolveAdopting,
-  castFromDeferral,
+  castFromRefusal,
   inlineCastNode,
   sessionProp,
 } from "./host_resolve.ts";
@@ -160,11 +161,11 @@ import {
   builtinTypeNamed,
   preloadedNamed,
   rtIsBytea,
+  rtIsTime,
 } from "./host_type.ts";
 import { starHiddenCount } from "./search_cycle.ts";
 import { castTrapClass } from "./trap_class.ts";
 import { castArrayTypmod, coerceStringToArray, overflow, typeError } from "./store.ts";
-import { parseTime } from "./time.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
 import { foldConstants } from "./fold.ts";
 import { followLayer } from "./view_write.ts";
@@ -202,7 +203,6 @@ import {
   inRange,
   isBool,
   isDate,
-  isTime,
   isDecimal,
   isFloat,
   isInteger,
@@ -2100,13 +2100,6 @@ function resolveLiteralExpr(
           type: { kind: "date" },
         };
       }
-      if (ctx !== null && isTime(ctx)) {
-        // A string adapts to a TIME context (spec/design/time.md §2).
-        return {
-          node: { kind: "constTime", value: parseTime(e.literal.text) },
-          type: { kind: "time" },
-        };
-      }
       if (ctx !== null && isInterval(ctx)) {
         // A string adapts to an INTERVAL context (PostgreSQL's interval input,
         // 22007/22008 — spec/design/interval.md), like timestamp adaptation.
@@ -2437,7 +2430,7 @@ function resolveExtractExpr(
   // not validated — a documented narrow edge vs. PG).
   if (src.type.kind !== "null") {
     let probe: ExtractSrc;
-    switch (src.type.kind) {
+    switch (rtIsTime(src.type) ? "time" : src.type.kind) {
       case "timestamp":
         probe = { kind: "ts", micros: 0n };
         break;
@@ -2951,7 +2944,10 @@ function resolveCastExpr(
     }
     if (ik === "timestamp" || ik === "timestamptz" || ik === "date") {
       params.nonimmutable ||= ik === "timestamptz" || isTimestamptz(target);
-      return { node: scale({ kind: "dateConvert", inner: inner.node, to: target }), type: toRt };
+      return {
+        node: scale({ kind: "dateConvert", inner: inner.node, to: target as DateConvertTo }),
+        type: toRt,
+      };
     }
     // A bpchar source reads its padded string the same way (bpchar.md §6).
     if (ik === "text" || ik === "bpchar") {
@@ -2962,40 +2958,13 @@ function resolveCastExpr(
       // not immutable — like PostgreSQL's date_in / timestamp_in / timestamptz_in — so it flags
       // the plan non-immutable (42P17 in an index expression).
       params.nonimmutable = true;
-      return { node: scale({ kind: "dateConvert", inner: inner.node, to: target }), type: toRt };
-    }
-    if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
-    throw typeError(`cannot cast ${rtName(inner.type)} to ${canonicalName(target)}`);
-  }
-  // A time TARGET (time.md §7): runtime text / bpchar parses per row (STABLE — 42P17 in an index
-  // expression, like PostgreSQL's time_in); timestamp / interval take their time of day
-  // (immutable); timestamptz does so in the session zone (stable); a time operand is the identity
-  // (a time(p) target rounds it). `$1::time` declares the parameter as time; a NULL adapts. Any
-  // other source is a forbidden pair (42804).
-  if (isTime(target)) {
-    if (e.inner.kind === "param") {
-      const pinner = resolve(scope, e.inner, "time", ag, params);
-      return { node: scale(pinner.node), type: { kind: "time" } };
-    }
-    const inner = resolve(scope, e.inner, null, ag, params);
-    const ik = inner.type.kind;
-    if (ik === "null") return { node: inner.node, type: { kind: "time" } };
-    if (ik === "time") return { node: scale(inner.node), type: { kind: "time" } };
-    if (
-      ik === "text" ||
-      ik === "bpchar" ||
-      ik === "timestamp" ||
-      ik === "timestamptz" ||
-      ik === "interval"
-    ) {
-      params.nonimmutable ||= ik === "text" || ik === "bpchar" || ik === "timestamptz";
       return {
-        node: scale({ kind: "dateConvert", inner: inner.node, to: target }),
-        type: { kind: "time" },
+        node: scale({ kind: "dateConvert", inner: inner.node, to: target as DateConvertTo }),
+        type: toRt,
       };
     }
     if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
-    throw typeError("cannot cast " + rtName(inner.type) + " to time");
+    throw typeError(`cannot cast ${rtName(inner.type)} to ${canonicalName(target)}`);
   }
   // An interval TARGET (interval.md §6, types.md §5): runtime text → interval parses the per-row
   // string with the literal's own parseInterval (22007/22008 per row) — STABLE, like PostgreSQL's
@@ -3012,9 +2981,9 @@ function resolveCastExpr(
     if (ik === "null") return { node: inner.node, type: { kind: "interval" } };
     if (ik === "interval") return { node: scale(inner.node), type: { kind: "interval" } };
     // time → interval: the span since midnight (time.md §7), then any qualifier/precision cut.
-    if (ik === "time") {
+    if (rtIsTime(inner.type)) {
       return {
-        node: scale({ kind: "dateConvert", inner: inner.node, to: target }),
+        node: scale({ kind: "dateConvert", inner: inner.node, to: "interval" }),
         type: { kind: "interval" },
       };
     }
@@ -3105,9 +3074,9 @@ function resolveCastExpr(
   // (layout-classes.md §13.1; resolveHostCast resolved every cast that exists).
   if (inner.type.kind === "host") {
     if (inner.type.t.inline && !inner.type.t.scalarMember()) {
-      // An inline built-in with no scalar member (json, jsonb, jsonpath) words its deferral as its
-      // scalar did (json.md §6), by its values' kind.
-      throw engineError("feature_not_supported", castFromDeferral(inner.type.t.valueKind!));
+      // An inline built-in with no scalar member (json, jsonb, jsonpath, time) words its refusal as
+      // its scalar did (json.md §6, time.md §7), by its values' kind.
+      throw castFromRefusal(inner.type.t.valueKind!, canonicalName(target));
     }
     throw engineError(
       "feature_not_supported",
@@ -3131,10 +3100,6 @@ function resolveCastExpr(
   // Casting FROM a date is likewise deferred (0A000; date↔timestamp unblocks the cross-family comparison — date.md §4/§6).
   if (inner.type.kind === "date") {
     throw engineError("feature_not_supported", "casting from a date type is not supported yet");
-  }
-  // A time casts only to text/bpchar, interval, and time (time.md §7).
-  if (inner.type.kind === "time") {
-    throw typeError("cannot cast time to " + canonicalName(target));
   }
   // An enum casts only to text / varchar / itself (enum.md §2): 42846.
   if (inner.type.kind === "enum") throw enumCastError(inner.type, canonicalName(target));
@@ -4133,8 +4098,16 @@ export function deriveTypmod(scope: Scope, e: Expr): Typmod {
       const base = e.typeName.endsWith("[]") ? e.typeName.slice(0, -2) : e.typeName;
       const h = hostTypeNamed(hostRegistryOf(scope), base);
       if (h !== null) {
-        // A host type's typmod is its typmod_in's (host-types.md §2.5).
-        if (h.preloaded() || !h.hasTypmod()) return TYPMOD_NONE;
+        // A host type's typmod is its typmod_in's (host-types.md §2.5); a built-in with no scalar
+        // member's, its codec's (time(p)).
+        if (h.preloaded()) {
+          try {
+            return { ...h.declTypmod(e.typeMod), host: null };
+          } catch {
+            return TYPMOD_NONE;
+          }
+        }
+        if (!h.hasTypmod()) return TYPMOD_NONE;
         try {
           return { ...TYPMOD_NONE, host: hostTypmodIn(h, e.typeMod) };
         } catch {
@@ -4562,11 +4535,7 @@ export function resolveBuiltinBinary(
         const other = litIsLhs ? rhs : lhs;
         if (!isAdaptableOperand(other)) {
           const o = resolve(scope, other, null, ag, params);
-          if (
-            o.type.kind === "timestamp" ||
-            o.type.kind === "timestamptz" ||
-            o.type.kind === "time"
-          ) {
+          if (o.type.kind === "timestamp" || o.type.kind === "timestamptz" || rtIsTime(o.type)) {
             const l = resolve(scope, lit, "interval", ag, params);
             pre = litIsLhs
               ? { rl: l.node, lt: l.type, rr: o.node, rt: o.type }
@@ -5765,7 +5734,7 @@ export function resolveJsonPassing(
       value = r.node;
     } else if (
       ty.kind === "date" ||
-      ty.kind === "time" ||
+      rtIsTime(ty) ||
       ty.kind === "timestamp" ||
       ty.kind === "timestamptz"
     ) {
@@ -6489,7 +6458,6 @@ export function castToText(
     case "host":
     case "timestamp":
     case "date":
-    case "time":
     case "interval":
       return cast;
     // array → text (spec/design/array.md §7): array_out renders {…} per row. Explicit only, like the

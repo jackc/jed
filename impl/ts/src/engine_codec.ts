@@ -18,7 +18,7 @@ import type { ScalarType } from "./types.ts";
 import { parseUuid, renderUuid } from "./uuid.ts";
 import { decodeByteaLiteral, renderByteaHex } from "./bytea.ts";
 import { parseDate, renderDate } from "./date.ts";
-import { parseTime, renderTime } from "./time.ts";
+import { adjustTimeForTypmod, isValidTime, parseTime, renderTime } from "./time.ts";
 import {
   MAX_TIMESTAMP_PRECISION,
   parseTimestamp,
@@ -32,6 +32,7 @@ import type {
   HostTypeInput,
   HostTypeOutput,
   PreloadedTypmod,
+  TypmodParts,
   WidthOfTypmod,
 } from "./host_type.ts";
 import type { Decimal } from "./decimal.ts";
@@ -41,6 +42,8 @@ import type { JsonNode } from "./json.ts";
 import type { PropertyTable } from "./collation.ts";
 import type { Meter } from "./cost.ts";
 import type { SqlState } from "./sqlstate.ts";
+import type { TypeMod } from "./ast.ts";
+import type { Value } from "./value.ts";
 
 // ---- hooks: the inputs and outputs owned by modules that import host_type.ts ------------------
 
@@ -103,6 +106,15 @@ export function setDecimalIntervalHooks(
   decimalInputHook = decimalInput;
   intervalInputHook = intervalInput;
   intervalOutputHook = intervalOutput;
+}
+
+// declPrecisionHook is the precision rule's declared typmod (time(p), timestamp(p): 0..6, a precision
+// above 6 reduced to 6, 42601 on a second modifier), validateTemporalTypmod (set by eval_ops.ts, which
+// owns it).
+let declPrecisionHook: ((tm: TypeMod) => TypmodParts) | null = null;
+
+export function setDeclPrecisionHook(f: (tm: TypeMod) => TypmodParts): void {
+  declPrecisionHook = f;
 }
 
 // SessionInput is a codec's session input (EngineCodec.sessionInput): its input as a cast or a
@@ -242,7 +254,7 @@ function decimalWidthOfTypmod(tm: Typmod): 0 | 2 | 4 | 8 | 16 {
 // ---- the codecs -------------------------------------------------------------------------------
 
 // InlineValueKind is the value kind of an inline-only codec's values (EngineCodec.valueKind).
-export type InlineValueKind = "text" | "bpchar" | "json" | "jsonb" | "jsonpath";
+export type InlineValueKind = "text" | "bpchar" | "json" | "jsonb" | "jsonpath" | "time";
 
 // EngineCodec is a codec's bound code: the input and output of every value form it serves.
 export interface EngineCodec {
@@ -276,6 +288,20 @@ export interface EngineCodec {
   sessionInput: SessionInput | null;
   castIdentityBare: boolean;
   castRefusal: SqlState | null;
+  // selectLiteral: a bare string literal an INSERT ... SELECT list projects adapts to a column of the
+  // type, read by its input when the statement is analyzed (grammar.md §24) — the datetime codecs'. A
+  // built-in type whose codec does not say so takes the literal as text (42804) when its values are
+  // inline (a number, a boolean, json), as PostgreSQL's unknown literal does not.
+  selectLiteral: boolean;
+  // storedValid is the range a stored integer-class body of a built-in's inline values must hold,
+  // checked on read (XX001): time's 0 ..= 24:00:00 (time.md §5); null for every other codec.
+  storedValid: ((v: bigint) => boolean) | null;
+  // inlineTypmod applies a declared typmod to a built-in's inline value: time(p) rounds to the
+  // precision (time.md §4); null for every other codec. declTypmod validates a typmod declared on a
+  // built-in with no scalar member (time(p)) by the codec's typmod rule; null for a codec whose types
+  // read theirs elsewhere.
+  inlineTypmod: ((v: Value, tm: TypmodParts) => Value) | null;
+  declTypmod: ((tm: TypeMod) => TypmodParts) | null;
   // widthOfTypmod is the codec's rule from a typmod to a table column's slot width (decimal's,
   // layout-classes.md §14 item 11); null for every other codec.
   widthOfTypmod: WidthOfTypmod | null;
@@ -336,6 +362,10 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
     sessionInput: null,
     castIdentityBare: false,
     castRefusal: null,
+    selectLiteral: false,
+    storedValid: null,
+    inlineTypmod: null,
+    declTypmod: null,
     widthOfTypmod: null,
     typmod: null,
   };
@@ -349,6 +379,7 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
       break;
     case "precision":
       c.typmod = PRECISION_TYPMOD;
+      c.declTypmod = (tm: TypeMod): TypmodParts => declPrecisionHook!(tm);
       break;
     case "interval":
       c.typmod = INTERVAL_TYPMOD;
@@ -413,6 +444,7 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
     case "timestamp_io":
       c.intInput = parseTimestamp;
       c.intOutput = renderTimestamp;
+      c.selectLiteral = true;
       break;
     case "timestamptz_io":
       // timestamptz_in / timestamptz_out at the type level read no environment, so they take the
@@ -420,6 +452,7 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
       // zone (the row's session_input, timestamp.md §3).
       c.intInput = (text: string): bigint => timestamptzInputHook!(text);
       c.intOutput = renderTimestamptz;
+      c.selectLiteral = true;
       break;
     case "interval_io":
       // interval_in (interval.md §3's PostgreSQL subset) and interval_out (IntervalStyle postgres).
@@ -427,6 +460,7 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
         input: (text: string): Interval => intervalInputHook!(text),
         output: (v: Interval): string => intervalOutputHook!(v),
       };
+      c.selectLiteral = true;
       break;
     case "float32_io":
       bindFloatCodec(c, "f32");
@@ -437,10 +471,20 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
     case "date_io":
       c.intInput = parseDate;
       c.intOutput = renderDate;
+      c.selectLiteral = true;
       break;
     case "time_io":
+      // A built-in time's values keep their inline kind ({kind: "time"}), stored as the int64 class's
+      // body, which must hold a time of day (time.md §5).
       c.intInput = parseTime;
       c.intOutput = renderTime;
+      c.valueKind = "time";
+      c.storedValid = isValidTime;
+      c.selectLiteral = true;
+      c.inlineTypmod = (v: Value, tm: TypmodParts): Value => {
+        if (v.kind !== "time" || tm.temporal === null || tm.temporal.precision === null) return v;
+        return { kind: "time", micros: adjustTimeForTypmod(v.micros, tm.temporal.precision) };
+      };
       break;
     case "json_io":
       // json_in keeps the text verbatim once it is well formed (json.md §4).

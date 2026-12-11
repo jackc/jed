@@ -1052,7 +1052,6 @@ pub(crate) fn scalar_for_param_hint(rt: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Timestamp => Some(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
         ResolvedType::Date => Some(ScalarType::Date),
-        ResolvedType::Time => Some(ScalarType::Time),
         ResolvedType::Interval => Some(ScalarType::Interval),
         ResolvedType::Null
         | ResolvedType::Composite(_)
@@ -1368,7 +1367,6 @@ pub(crate) fn require_bool(ty: &ResolvedType, msg: &str) -> Result<()> {
         | ResolvedType::Timestamp
         | ResolvedType::Timestamptz
         | ResolvedType::Date
-        | ResolvedType::Time
         | ResolvedType::Interval
         | ResolvedType::Float(_)
         | ResolvedType::Composite(_)
@@ -1525,7 +1523,7 @@ pub(crate) fn resolve_type_and_typmod(
                         ..Typmod::NONE
                     },
                 ))
-            } else if ty.is_timestamp() || ty.is_timestamptz() || ty.is_time() || ty.is_interval() {
+            } else if ty.is_timestamp() || ty.is_timestamptz() || ty.is_interval() {
                 Ok((
                     ty,
                     Typmod {
@@ -1554,16 +1552,12 @@ pub(crate) fn resolve_builtin_decl(
     type_mod: &Option<TypeMod>,
 ) -> Result<(Type, Typmod)> {
     if let Some(e) = crate::host_type::scalarless_builtin_named(name) {
-        if type_mod.is_some() {
-            return Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                format!("a type modifier is not supported for type {}", e.name),
-            ));
-        }
-        return Ok((
-            Type::Host(crate::host_type::HostTypeRef::of_entry(e)),
-            Typmod::NONE,
-        ));
+        // A typmod is its codec's rule's (`time(p)`), 0A000 for a type that takes none.
+        let tm = match type_mod {
+            Some(tm) => e.decl_typmod_of(tm)?,
+            None => Typmod::NONE,
+        };
+        return Ok((Type::Host(crate::host_type::HostTypeRef::of_entry(e)), tm));
     }
     let (s, t) = resolve_type_and_typmod(name, type_mod)?;
     Ok((Type::Scalar(s), t))
@@ -1576,6 +1570,12 @@ pub(crate) fn array_element_typmod(elem: &Type, type_mod: &Option<TypeMod>) -> R
     match (elem, type_mod) {
         (_, None) => Ok(Typmod::NONE),
         (Type::Scalar(s), Some(_)) => Ok(resolve_type_and_typmod(&s.canonical_name(), type_mod)?.1),
+        // A built-in with no scalar member (`time(p)[]`): its codec's rule.
+        (Type::Host(h), Some(tm)) if h.preloaded() => h
+            .entry
+            .as_ref()
+            .expect("a preloaded type is bound")
+            .decl_typmod_of(tm),
         (other, Some(_)) => Err(EngineError::new(
             SqlState::FeatureNotSupported,
             format!(
@@ -1801,10 +1801,12 @@ pub(crate) fn coerce_string_to_composite(
                             ResolvedType::Enum(et.clone()),
                         )
                     }
-                    // A host-typed field reads its token by the type's input (host-types.md §3).
+                    // A host-typed field reads its token by the type's input (host-types.md §3); a
+                    // `time(p)` field rounds it (its codec's typmod rule).
                     Type::Host(h) => {
                         let e = h.entry_or_placeholder();
                         let v = crate::host_type::parse_host_in(&e, &s, iz.casing())?;
+                        let v = e.apply_inline_typmod(v, &Typmod::of_field(f))?;
                         (
                             super::host_resolve::host_const_node(v),
                             resolved_type_of_col(&f.ty, catalog),
@@ -2295,11 +2297,6 @@ pub(crate) fn coerce_string_literal(
             ResolvedType::Interval,
         ),
         ScalarType::Date => (RExpr::ConstDate(parse_date(s)?), ResolvedType::Date),
-        // A `time(p)` target rounds the parsed value (time.md §4).
-        ScalarType::Time => (
-            RExpr::ConstTime(adjust_time_typmod(crate::time::parse_time(s)?, tm.temporal)),
-            ResolvedType::Time,
-        ),
         // `text 'x'` is identity — the string IS the value. A `varchar(n) 'x'` typed literal /
         // `CAST('x' AS varchar(n))` silently truncates to n code points (the explicit-cast rule,
         // spec/design/types.md §15) — no 22001 at resolve.
@@ -2779,7 +2776,7 @@ pub(crate) fn check_conflict_names(catalog: &Engine, c: &ConflictColumn) -> Resu
 }
 
 /// Every scalar type, for the operator-class name set.
-const ALL_SCALARS: [ScalarType; 13] = [
+const ALL_SCALARS: [ScalarType; 12] = [
     ScalarType::Int16,
     ScalarType::Int32,
     ScalarType::Int64,
@@ -2792,7 +2789,6 @@ const ALL_SCALARS: [ScalarType; 13] = [
     ScalarType::Float32,
     ScalarType::Float64,
     ScalarType::Date,
-    ScalarType::Time,
 ];
 
 /// A B-tree operator-class name resolved to the class jed keys with (spec/design/upsert.md §2):

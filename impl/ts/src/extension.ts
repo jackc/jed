@@ -1600,8 +1600,6 @@ export function valueMatchesResult(v: Value, sig: HostSig): boolean {
       return ty === "timestamptz";
     case "date":
       return ty === "date";
-    case "time":
-      return ty === "time";
     case "interval":
       return ty === "interval";
     default:

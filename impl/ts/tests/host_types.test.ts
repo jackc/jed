@@ -694,17 +694,6 @@ test("the temporal types are preloaded types", () => {
   for (const [e, st, _code, cls, preferred, lookup, input, kind, output] of [
     [DATE_HOST, "date", 16, "int32", false, "date", " 2026-12-07 ", "date", "2026-12-07"],
     [
-      TIME_HOST,
-      "time",
-      24,
-      "int64",
-      false,
-      "time without time zone",
-      "04:05:06.5",
-      "time",
-      "04:05:06.5",
-    ],
-    [
       TIMESTAMP_HOST,
       "timestamp",
       9,
@@ -760,6 +749,31 @@ test("the temporal types are preloaded types", () => {
       `${st}: input now`,
     );
   }
+  // time has no scalar member (builtin-registration.md §3.6 item 5): its entry alone, its value its
+  // codec's inline kind, its stored form its class's carrier.
+  assert.ok(
+    TIME_HOST.preloaded() &&
+      TIME_HOST.inline &&
+      TIME_HOST.scalar === null &&
+      TIME_HOST.cls === "int64" &&
+      TIME_HOST.valueKind === "time" &&
+      preloadedNamed("time without time zone") === TIME_HOST,
+    "time: entry",
+  );
+  const tdt = hostT(TIME_HOST);
+  assert.ok(tdt.kind === "host" && tdt.entry === TIME_HOST, "time: Type");
+  const tct = hostColType(TIME_HOST);
+  assert.ok(
+    tct.kind === "scalar" && tct.scalar === "i64" && tct.host === TIME_HOST,
+    "time: ColType",
+  );
+  const tv = parseTypeInput(TIME_HOST, "04:05:06.5");
+  assert.ok(tv.kind === "time" && TIME_HOST.intOutput!(tv.micros) === "04:05:06.5", "time: input");
+  assert.equal(
+    stateOf(() => parseTypeInput(TIME_HOST, "x")),
+    "22007",
+    "time: input x",
+  );
   assert.equal(
     stateOf(() => parseTypeInput(DATE_HOST, "2026-13-01")),
     "22008",

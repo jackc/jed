@@ -1513,7 +1513,7 @@ impl Engine {
                 // as no default (PostgreSQL stores none for it), so it records nothing. A host
                 // column's bare literal DEFAULT is a constant default (host_const_default).
                 let host_const = match &def.default {
-                    Some(d) => self.host_const_default(&ty, &def.name, d)?,
+                    Some(d) => self.host_const_default(&ty, temporal, &def.name, d)?,
                     None => None,
                 };
                 match &def.default {
@@ -1802,7 +1802,6 @@ impl Engine {
                 | ResolvedType::Timestamp
                 | ResolvedType::Timestamptz
                 | ResolvedType::Date
-                | ResolvedType::Time
                 | ResolvedType::Interval
                 | ResolvedType::Float(_)
                 | ResolvedType::Composite(_)
@@ -5333,7 +5332,15 @@ impl Engine {
     /// literal DEFAULT (NULL included) converts now by the column's store rule and persists as a
     /// value, as a built-in scalar column's does. `None` leaves any other default, and any other
     /// column, to its own path.
-    fn host_const_default(&self, ty: &Type, name: &str, def: &DefaultDef) -> Result<Option<Value>> {
+    /// A built-in's own typmod (`time(p)`'s `temporal`) applies as its scalar's did; a host use's
+    /// is its reference's.
+    fn host_const_default(
+        &self,
+        ty: &Type,
+        temporal: Option<TemporalTypmod>,
+        name: &str,
+        def: &DefaultDef,
+    ) -> Result<Option<Value>> {
         let Type::Host(h) = ty else {
             return Ok(None);
         };
@@ -5345,7 +5352,10 @@ impl Engine {
         let v = coerce_for_store(
             literal_to_value(lit),
             &ColType::Host(HostUse::of(entry)),
-            Typmod::NONE,
+            Typmod {
+                temporal,
+                ..Typmod::NONE
+            },
             false,
             name,
             &self.input_zone(),
@@ -5372,7 +5382,7 @@ impl Engine {
             // A bare `DEFAULT NULL` on a container column is the same as no default (PostgreSQL
             // stores none for it); a composite column takes an expression default (composite.md
             // §12); any other container DEFAULT is not supported yet.
-            if let Some(v) = self.host_const_default(&col.ty, &col.name, def)? {
+            if let Some(v) = self.host_const_default(&col.ty, col.temporal, &col.name, def)? {
                 return Ok((Some(v), None));
             }
             if is_bare_null_default(def) {

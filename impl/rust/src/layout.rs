@@ -30,7 +30,7 @@ const fn str_eq(a: &str, b: &str) -> bool {
 }
 
 /// The class carriers' layout rows (builtin-registration.md §3.6 item 5): each is its class's own,
-/// with the class's rules and no type, family or catalog token. `bytes(n)`'s answers
+/// with the class's rules and no type, family, alias or catalog token. `bytes(n)`'s answers
 /// `bytes(16)`'s widths ([`crate::types::CARRIER_BYTES_WIDTH`]); a use of another width reads its
 /// own.
 const CARRIER_ROWS: &[ScalarLayoutRow] = &[
@@ -45,6 +45,7 @@ const CARRIER_ROWS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "",
         role: false,
+        aliases: &[],
     },
     ScalarLayoutRow {
         id: "varbytes",
@@ -57,6 +58,7 @@ const CARRIER_ROWS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "",
         role: false,
+        aliases: &[],
     },
     ScalarLayoutRow {
         id: "jsonb",
@@ -69,6 +71,7 @@ const CARRIER_ROWS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "",
         role: false,
+        aliases: &[],
     },
 ];
 

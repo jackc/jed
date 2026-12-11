@@ -55,10 +55,6 @@ export type ScalarType =
   // code 23) whose trailing spaces are insignificant to comparison, hashing and keys. The `char(n)`
   // length lives in the column's varcharLen, as varchar(n)'s does.
   | "bpchar"
-  // A time of day — i64 microseconds since midnight, 0 ..= 24:00:00 (spec/design/time.md). A
-  // timestamp for every byte rule (on-disk type code 24, the 8-byte body, the precision typmod slot,
-  // the i64 key encoding), but its own family.
-  | "time"
   // The storage carrier of the bytes(n) layout class (host-types.md §8: n raw bytes, compared by
   // unsigned byte order), the scalar of a column whose use stores in that class — the preloaded
   // uuid's or a host type's (builtin-registration.md §3.6 item 5). It is no type: it names no
@@ -90,7 +86,6 @@ export const ALL_SCALAR_TYPES: readonly ScalarType[] = [
   "interval",
   "date",
   "bpchar",
-  "time",
 ];
 
 // CARRIER_BYTES_WIDTH is the width the "bytes" carrier's layout row answers (bytes(16)): a bytes(n)
@@ -185,11 +180,6 @@ export function isDate(t: ScalarType): boolean {
   return t === "date";
 }
 
-// isTime reports whether this is the time (time of day) type (spec/design/time.md).
-export function isTime(t: ScalarType): boolean {
-  return t === "time";
-}
-
 // isJsonbCarrier reports the jsonb class's storage carrier: a jsonb column's scalar
 // (builtin-registration.md §3.6 item 5).
 export function isJsonbCarrier(t: ScalarType): boolean {
@@ -243,8 +233,6 @@ export function btreeOpclass(t: ScalarType): string | null {
       return "float8_ops";
     case "date":
       return "date_ops";
-    case "time":
-      return "time_ops";
     case "bpchar":
       return "bpchar_ops";
   }
@@ -315,11 +303,6 @@ export function scalarTypeFromName(name: string): ScalarType | undefined {
       return "interval";
     case "date":
       return "date";
-    // The time-of-day type (time.md). `time with time zone` / `timetz` are not implemented (a
-    // maintainer decision) — the parser reports them 0A000.
-    case "time":
-    case "time without time zone":
-      return "time";
     // The unbounded blank-padded type (bpchar.md §1). The `char` / `character` / `nchar` spellings
     // are type-grammar keywords the parser turns into `bpchar` with a length, so a quoted "char"
     // reaches here as an unknown name.
@@ -383,8 +366,6 @@ export function minOf(t: ScalarType): bigint {
       throw new Error("interval has no integer range");
     case "date":
       throw new Error("date has no integer range");
-    case "time":
-      throw new Error("time has no integer range");
     case "jsonbcarrier":
       throw new Error("the jsonb class carrier has no integer range");
   }
@@ -419,8 +400,6 @@ export function maxOf(t: ScalarType): bigint {
       throw new Error("interval has no integer range");
     case "date":
       throw new Error("date has no integer range");
-    case "time":
-      throw new Error("time has no integer range");
     case "jsonbcarrier":
       throw new Error("the jsonb class carrier has no integer range");
   }
@@ -456,8 +435,6 @@ export function rank(t: ScalarType): number {
       throw new Error("interval has no promotion rank");
     case "date":
       throw new Error("date has no promotion rank");
-    case "time":
-      throw new Error("time has no promotion rank");
     case "jsonbcarrier":
       throw new Error("the jsonb class carrier has no promotion rank");
   }
@@ -632,8 +609,26 @@ export function jsonpathT(): Type {
   return jsonpathType;
 }
 
+// timeT is the preloaded time type: its entry, with no scalar member (builtin-registration.md §3.6
+// item 5). Its values stay inline ({kind: "time"}, the value kind its codec names), stored as the
+// int64 class's body through that class's carrier. Built on first use, as uuidT.
+let timeType: Type | null = null;
+export function timeT(): Type {
+  if (timeType === null) {
+    timeType = {
+      kind: "host",
+      name: TIME_HOST.name,
+      componentId: TIME_HOST.componentId,
+      version: TIME_HOST.version,
+      layout: TIME_HOST.layout(),
+      entry: TIME_HOST,
+    };
+  }
+  return timeType;
+}
+
 // The catalog types of the built-in types with a scalar member, every built-in but uuid, bytea, json,
-// jsonb and jsonpath: the integers, the temporal types, boolean, the floats, the string types,
+// jsonb, jsonpath and time: the integers, date, timestamp, timestamptz, boolean, the floats, the string types,
 // decimal and interval (layout-classes.md §13.7 7b–7j): a scalar Type bound to its entry. Built on first use (the import cycle, as uuidT), then shared; never
 // mutated. A varchar(n) or char(n), a numeric(p,s) and an interval qualifier or precision keep their
 // typmods in the column's, as before: the Type is the type's alone.
@@ -646,7 +641,6 @@ function inlineT(s: InlineScalar): Type {
       i32: { kind: "scalar", scalar: "i32", entry: I32_HOST },
       i64: { kind: "scalar", scalar: "i64", entry: I64_HOST },
       date: { kind: "scalar", scalar: "date", entry: DATE_HOST },
-      time: { kind: "scalar", scalar: "time", entry: TIME_HOST },
       timestamp: { kind: "scalar", scalar: "timestamp", entry: TIMESTAMP_HOST },
       timestamptz: { kind: "scalar", scalar: "timestamptz", entry: TIMESTAMPTZ_HOST },
       boolean: { kind: "scalar", scalar: "boolean", entry: BOOL_HOST },
@@ -670,6 +664,7 @@ export function hostT(e: HostTypeEntry): Type {
   if (e === JSON_HOST) return jsonT();
   if (e === JSONB_HOST) return jsonbT();
   if (e === JSONPATH_HOST) return jsonpathT();
+  if (e === TIME_HOST) return timeT();
   return {
     kind: "host",
     name: e.name,
@@ -990,8 +985,10 @@ export function typeIsTimestamptz(t: Type): boolean {
 export function typeIsDate(t: Type): boolean {
   return t.kind === "scalar" && isDate(t.scalar);
 }
+// typeIsTime reports the time type, its preloaded entry (builtin-registration.md §3.6 item 5; false
+// for a composite or array).
 export function typeIsTime(t: Type): boolean {
-  return t.kind === "scalar" && isTime(t.scalar);
+  return t.kind === "host" && t.entry === TIME_HOST;
 }
 export function typeIsInterval(t: Type): boolean {
   return t.kind === "scalar" && isInterval(t.scalar);

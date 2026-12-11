@@ -34,9 +34,6 @@ pub(crate) enum ResolvedType {
     /// The `date` family (calendar date). A strict island — compares only with itself (by the
     /// i32 day count); no implicit cast to `timestamp` this slice (spec/design/date.md §4).
     Date,
-    /// The `time` family (time of day, spec/design/time.md). A strict island — compares only with
-    /// itself; no implicit `time → interval` (time.md §9).
-    Time,
     /// The float family, carrying its width (spec/design/float.md §2). The two widths form a
     /// promotion tower: `f32 → f64` is the one implicit float cast; mixed-width arithmetic
     /// and comparison promote to `f64` first. An integer or decimal reaches a float by its
@@ -68,6 +65,42 @@ pub(crate) enum ResolvedType {
     /// A host type (spec/design/host-types.md), carrying its registered entry. Comparable only with
     /// the same host type, by canonical body (§3).
     Host(crate::host_type::HostEntry),
+}
+
+/// A [`RExpr::DateConvert`]'s target: the value kind the conversion produces — a datetime scalar's,
+/// or `time`'s, a built-in with no scalar member (builtin-registration.md §3.6 item 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DateTarget {
+    Date,
+    Timestamp,
+    Timestamptz,
+    Interval,
+    Time,
+}
+
+impl DateTarget {
+    /// The target of a conversion to datetime scalar `s` (`date`, `timestamp`, `timestamptz`,
+    /// `interval`).
+    pub(crate) fn of_scalar(s: ScalarType) -> DateTarget {
+        match s {
+            ScalarType::Date => DateTarget::Date,
+            ScalarType::Timestamp => DateTarget::Timestamp,
+            ScalarType::Timestamptz => DateTarget::Timestamptz,
+            ScalarType::Interval => DateTarget::Interval,
+            _ => unreachable!("a date conversion to a non-datetime type"),
+        }
+    }
+
+    /// The target type's name, as EXPLAIN shows the conversion (`time` names its entry).
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            DateTarget::Date => "date",
+            DateTarget::Timestamp => "timestamp",
+            DateTarget::Timestamptz => "timestamptz",
+            DateTarget::Interval => "interval",
+            DateTarget::Time => crate::host_type::time_entry().name.as_str(),
+        }
+    }
 }
 
 /// The element conversion of an array cast with a host element on either side (host-types.md §5).
@@ -140,6 +173,18 @@ impl ResolvedType {
         matches!(self, ResolvedType::Host(h) if h.is_jsonpath())
     }
 
+    /// The `time` type, its preloaded entry (builtin-registration.md §3.6 item 5): a time of day
+    /// (time.md), a strict island — it compares only with itself, and has no implicit `time →
+    /// interval` (§9).
+    pub(crate) fn time() -> ResolvedType {
+        ResolvedType::Host(crate::host_type::time_entry().clone())
+    }
+
+    /// Whether this is the `time` type ([`ResolvedType::time`]).
+    pub(crate) fn is_time(&self) -> bool {
+        matches!(self, ResolvedType::Host(h) if h.is_time())
+    }
+
     /// Whether this is a type on the host path whose entry's layout class is `c` (a property no type
     /// name states: no host type may claim the `jsonb` class, layout-classes.md §13.7 7j item 5).
     pub(crate) fn in_class(&self, c: crate::layout_gen::LayoutClass) -> bool {
@@ -191,7 +236,6 @@ impl ResolvedType {
             ResolvedType::Timestamptz => "timestamptz".to_string(),
             ResolvedType::Interval => "interval".to_string(),
             ResolvedType::Date => "date".to_string(),
-            ResolvedType::Time => "time".to_string(),
             ResolvedType::Float(st) => st.canonical_name().to_string(),
             ResolvedType::Null => "unknown".to_string(),
             ResolvedType::Composite(c) => c.name.clone().unwrap_or_else(|| "record".to_string()),
@@ -246,7 +290,6 @@ impl ResolvedType {
             ResolvedType::Timestamptz => col_ty.is_timestamptz(),
             ResolvedType::Interval => col_ty.is_interval(),
             ResolvedType::Date => col_ty.is_date(),
-            ResolvedType::Time => col_ty.is_time(),
             // A float assigns to either float column: f32 → f64 is the implicit widening cast and
             // f64 → f32 PostgreSQL's assignment cast (nearest binary32, 22003 out of range —
             // float.md §6). store_value converts per row (spec/types/casts.toml).
@@ -260,11 +303,7 @@ impl ResolvedType {
 /// (22P02/22007/22008 on malformed input, before the source runs). PostgreSQL leaves such a literal `unknown` until it meets the target column
 /// (spec/design/grammar.md §24); a numeric or boolean target still rejects it (42804).
 pub(crate) fn string_literal_adapts_to(col_ty: ScalarType) -> bool {
-    col_ty.is_timestamp()
-        || col_ty.is_timestamptz()
-        || col_ty.is_interval()
-        || col_ty.is_date()
-        || col_ty.is_time()
+    crate::host_type::preloaded_of_scalar(col_ty).is_some_and(|e| e.select_literal)
 }
 
 /// Render a projection's resolved types as their canonical names for the public `Outcome::Query`
@@ -1445,14 +1484,13 @@ pub(crate) enum RExpr {
         field: String,
         value: Box<RExpr>,
     },
-    /// A cross-family datetime cast (timezones.md §9.3) to `to` (`timestamp`/`timestamptz`/`date`)
-    /// from another datetime family — the runtime `Value` carries the source family — or the
-    /// runtime text → date cast (date.md §6). Casts crossing the `timestamptz` boundary consult
-    /// the session zone (charging `timezone`); `±infinity` and NULL pass through. `to` is one of
-    /// `Timestamp` / `Timestamptz` / `Date`.
+    /// A cross-family datetime cast (timezones.md §9.3) to `to` from another datetime family — the
+    /// runtime `Value` carries the source family — or a runtime text → datetime cast (date.md §6,
+    /// time.md §7). Casts crossing the `timestamptz` boundary consult the session zone (charging
+    /// `timezone`); `±infinity` and NULL pass through.
     DateConvert {
         inner: Box<RExpr>,
-        to: ScalarType,
+        to: DateTarget,
     },
     /// A clock-relative date literal — `'today'` / `'now'` (0), `'tomorrow'` (+1), `'yesterday'`
     /// (−1) — resolved to a STABLE node, never folded (date.md §6): at eval it reads the

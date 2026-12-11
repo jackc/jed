@@ -15,6 +15,7 @@ import {
   scalarRegistrations,
 } from "../src/reserved_functions.ts";
 import { builtinTier } from "../src/reserved_tier.ts";
+import { sigResolved } from "../src/host_resolve.ts";
 import { resolvedTypeOf, rtName } from "../src/scope.ts";
 
 // Every argument type tuple of every function row an engine kernel implements is admitted by exactly
@@ -34,7 +35,7 @@ test("the reserved function registrations cover every kernel-implemented functio
     let rowTuples: ResolvedType[][] = [[]];
     for (const fam of o.argFamilies) {
       rowTuples = rowTuples.flatMap((tu) =>
-        familyMembers(fam).map((st) => [...tu, resolvedTypeOf(st)]),
+        familyMembers(fam).map((st) => [...tu, sigResolved(st)]),
       );
     }
     for (const tys of rowTuples) {

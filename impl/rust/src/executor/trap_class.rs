@@ -41,12 +41,13 @@ fn resolved_scalar_name(t: &ResolvedType) -> Option<&'static str> {
         ResolvedType::Bool => "boolean",
         ResolvedType::Text => "text",
         ResolvedType::Bpchar => "bpchar",
-        // A preloaded type's catalog name (uuid — host-types.md §2.2); a host-registered type has
-        // no casts.toml row.
-        ResolvedType::Host(h) if h.is_uuid() => "uuid",
+        // A preloaded type's catalog name (uuid, time — host-types.md §2.2); a host-registered type
+        // has no casts.toml row.
+        ResolvedType::Host(h) if h.preloaded() => {
+            return crate::host_type::preloaded_named(&h.name).map(|e| e.name.as_str());
+        }
         ResolvedType::Timestamp => "timestamp",
         ResolvedType::Date => "date",
-        ResolvedType::Time => "time",
         ResolvedType::Interval => "interval",
         _ => return None,
     })

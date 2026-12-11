@@ -51,8 +51,6 @@ function resolvedScalarName(t: ResolvedType): string | null {
       return "timestamp";
     case "date":
       return "date";
-    case "time":
-      return "time";
     case "interval":
       return "interval";
     default:

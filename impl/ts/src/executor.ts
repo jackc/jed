@@ -607,6 +607,8 @@ import {
   JSONB_HOST,
   JSONB_RT,
   JSONPATH_RT,
+  TIME_HOST,
+  TIME_RT,
   rtIsJsonPath,
   rtIsJson,
   rtIsJsonb,
@@ -622,7 +624,7 @@ import {
   hostCarrier,
   hostCmp,
   hostKeyBytes,
-  hostIntValueOf,
+  intEntryValue,
   layoutGistScalar,
   layoutKeyable,
   sameSig,
@@ -835,7 +837,6 @@ import {
   isTimestamptz,
   isInterval,
   isDate,
-  isTime,
   rangeT,
   rank,
   scalarT,
@@ -8904,7 +8905,7 @@ export class Engine {
         // (PostgreSQL stores none for it), so it records nothing. An enum column's DEFAULT is
         // likewise always an expression default (enum.md §4). A host column's bare literal DEFAULT
         // is a constant default (hostConstDefault).
-        const hostDefault = this.hostConstDefault(colType, def.name, def.default);
+        const hostDefault = this.hostConstDefault(colType, temporal, def.name, def.default);
         if (hostDefault !== undefined) {
           def_default = hostDefault;
         } else if (def.default !== null && !isBareNullDefault(def.default)) {
@@ -12756,12 +12757,28 @@ export class Engine {
   // §8): a bare literal DEFAULT (NULL included) converts now by the column's store rule and persists
   // as a value, as a built-in scalar column's does. undefined leaves any other default, and any other
   // column, to its own path.
-  private hostConstDefault(ty: Type, name: string, def: DefaultDef | null): Value | undefined {
+  private hostConstDefault(
+    ty: Type,
+    temporal: TemporalTypmod | null,
+    name: string,
+    def: DefaultDef | null,
+  ): Value | undefined {
     if (ty.kind !== "host" || def === null || def.expr.kind !== "literal") return undefined;
     const lit = literalToValue(def.expr.literal);
     const entry = typeHostEntry(ty);
+    // A built-in's own typmod (time(p)) applies as its scalar's did; a host use's is its reference's.
     const v = withAssignmentHint(() =>
-      coerceForStore(lit, hostColType(entry), null, null, null, null, false, name, this.inputZone()),
+      coerceForStore(
+        lit,
+        hostColType(entry),
+        null,
+        null,
+        temporal,
+        null,
+        false,
+        name,
+        this.inputZone(),
+      ),
     );
     if (v.kind !== "null" && ty.typmod != null && entry.classRule !== null) {
       // A use whose class follows its typmod (layout-classes.md §13.7 7i) need not hold the unapplied
@@ -12848,7 +12865,7 @@ export class Engine {
     // A bare DEFAULT NULL on a container column is the same as no default (PostgreSQL stores none
     // for it); a composite column takes an expression default (composite.md §12); any other
     // container DEFAULT is not supported yet.
-    const hostDefault = this.hostConstDefault(col.type, col.name, def);
+    const hostDefault = this.hostConstDefault(col.type, col.temporal, col.name, def);
     if (hostDefault !== undefined) return { ...col, default: hostDefault, defaultExpr: null };
     if (sty === undefined && isBareNullDefault(def))
       return { ...col, default: null, defaultExpr: null };
@@ -33089,7 +33106,7 @@ export class Engine {
     const keyType = grouped && keyExpr === null ? store.columnTypes()[keyCol] : undefined;
     const keyHost = keyType !== undefined && keyType.kind === "scalar" ? keyType.host : undefined;
     const keyValue = (x: bigint): Value =>
-      keyHost === undefined ? intValue(x) : hostIntValueOf(keyHost, x);
+      keyHost === undefined ? intValue(x) : intEntryValue(keyHost, x);
 
     // Fold each scanned row's touched columns straight into its accumulator during ONE tree walk — no
     // per-column lane is materialized, so a whole-table / single-int-key aggregate is O(1) memory
@@ -37857,7 +37874,6 @@ function statisticsKeyValue(value: Value, ty: Type): Value | null {
     (ty.scalar === "timestamp" && value.kind === "timestamp") ||
     (ty.scalar === "timestamptz" && value.kind === "timestamptz") ||
     (ty.scalar === "date" && value.kind === "date") ||
-    (ty.scalar === "time" && value.kind === "time") ||
     (ty.scalar === "interval" && value.kind === "interval") ||
     (ty.scalar === "f32" && value.kind === "f32") ||
     (ty.scalar === "f64" && value.kind === "f64");
@@ -42362,8 +42378,6 @@ export function resolvedToKeyType(rt: ResolvedType): Type | null {
       return scalarT("interval");
     case "date":
       return scalarT("date");
-    case "time":
-      return scalarT("time");
     case "array": {
       const et = resolvedToKeyType(rt.elem);
       if (et === null || (!typeIsKeyableScalar(et) && et.kind !== "enum" && et.kind !== "host"))
@@ -43012,6 +43026,8 @@ function ginQueryTerm(elemType: ColType, v: Value): Uint8Array | null {
 function ginValueFits(ct: ColType, v: Value): boolean {
   if (v.kind === "null") return true;
   if (ct.kind === "scalar" && ct.host !== undefined) {
+    // A built-in's inline value (time's): its kind (builtin-registration.md §3.6 item 5).
+    if (ct.host.valueKind !== null) return v.kind === ct.host.valueKind;
     return v.kind === "host" && v.type === ct.host.name;
   }
   switch (ct.kind) {
@@ -43055,8 +43071,6 @@ function ginValueFits(ct: ColType, v: Value): boolean {
           return s === "timestamptz";
         case "date":
           return s === "date";
-        case "time":
-          return s === "time";
         case "interval":
           return s === "interval";
         case "f32":
@@ -44297,6 +44311,10 @@ export function encodeTypedKey(ty: Type, value: Value, coll: Collation | null): 
   }
   if (value.kind === "enum" && ty.kind === "enum") return encodeEnumKey(value.e);
   if (value.kind === "host" && ty.kind === "host") return encodeHostKeyAs(typeScalar(ty), value);
+  // A built-in with no scalar member whose values are inline (time) keys as its class's carrier.
+  if (ty.kind === "host" && ty.entry?.inline === true) {
+    return encodeKeyValue(typeScalar(ty), value, coll);
+  }
   if (ty.kind !== "scalar")
     throw engineError("data_corrupted", "a key value does not match its column type");
   return encodeKeyValue(ty.scalar, value, coll);
@@ -45153,7 +45171,8 @@ export function isConstSource(e: RExpr, pkType: ScalarType, siblingRange: Column
     case "constDate":
       return isDate(pkType);
     case "constTime":
-      return isTime(pkType);
+      // A time constant pairs only with a time key, which seeks by its class's carrier.
+      return pkType === TIME_HOST.carrier;
     case "constText":
       return isText(pkType);
     case "constBpchar":
@@ -47662,6 +47681,9 @@ export function rebasePlaceholderCols(e: RExpr, from: number, target: number): v
 
 // valueToRExpr builds the constant rExpr for a folded subquery value (§26). The static type is
 // carried separately (the node's type), so a NULL value here is just constNull.
+// DateConvertTo is a datetime conversion's target value kind (a dateConvert node's).
+export type DateConvertTo = "date" | "timestamp" | "timestamptz" | "interval" | "time";
+
 export function valueToRExpr(v: Value): RExpr {
   switch (v.kind) {
     case "int":
@@ -47938,7 +47960,6 @@ export type ResolvedType =
   | { kind: "timestamp" } // zoneless instant; does not compare/cast to timestamptz
   | { kind: "timestamptz" } // UTC instant; does not compare/cast to timestamp
   | { kind: "date" } // calendar date (i32 days); strict island, no compare/cast to timestamp
-  | { kind: "time" } // time of day (i64 µs since midnight); strict island (spec/design/time.md)
   | { kind: "interval" } // a span; compares only with itself, by the canonical span
   // A composite (row) type (spec/design/composite.md §5). `name` is non-null for a named catalog
   // type — rendered in the `# types:` output and the basis for cross-comparability — or null for an
@@ -48297,7 +48318,9 @@ export type RExpr =
   // A cross-family datetime cast (timezones.md §9.3) to `to` (timestamp/timestamptz/date) from
   // another datetime family — or the runtime text → date cast (date.md §6). The casts crossing
   // the timestamptz boundary consult the session zone.
-  | { kind: "dateConvert"; inner: RExpr; to: ScalarType }
+  // A datetime conversion (timezones.md §9.3, time.md §7) into its target's value kind: a scalar
+  // (date, the two timestamps, interval) or time, which has no scalar member.
+  | { kind: "dateConvert"; inner: RExpr; to: DateConvertTo }
   // A clock-relative date literal — 'today'/'now' (0), 'tomorrow' (+1), 'yesterday' (−1) —
   // resolved to a STABLE node, never folded (date.md §6): at eval it reads the STATEMENT clock
   // (once per statement, like now()) and takes its day in the SESSION zone (charging timezone),
@@ -49486,8 +49509,12 @@ export function catalogTypeText(
   temporal: TemporalTypmod | null,
 ): string {
   if (ty.kind === "array") return catalogTypeText(ty.elem, dec, vlen, temporal) + "[]";
-  // A host use's typmod renders by typmod_out (`bounded(3)`, host-types.md §2.5).
-  if (ty.kind === "host") return hostRefName(ty);
+  if (ty.kind === "host") {
+    // A built-in with no scalar member's precision (time(3)), as its scalar's rendered.
+    if (temporal !== null) return hostRefName(ty) + temporalTypmodText(temporal);
+    // A host use's typmod renders by typmod_out (`bounded(3)`, host-types.md §2.5).
+    return hostRefName(ty);
+  }
   // `timestamp(3)`, `timestamptz(0)`, `interval day to second(3)`, `interval(2)` — the canonical
   // name with PostgreSQL's format_type modifier spelling.
   if (ty.kind === "scalar" && temporal !== null) {
@@ -55628,8 +55655,6 @@ export function argFamily(t: ResolvedType): string | null {
       return "timestamptz";
     case "date":
       return "date";
-    case "time":
-      return "time";
     case "interval":
       return "interval";
     case "composite":
@@ -55711,7 +55736,6 @@ export function familyParamScalar(family: string): ScalarType | null {
     case "text":
     case "boolean":
     case "date":
-    case "time":
     case "timestamp":
     case "timestamptz":
     case "interval":
@@ -56387,7 +56411,13 @@ export function resolveMakeTimestamp(
   }
   const immutable = !isTz && desc.volatility === "immutable";
   if (name === "make_date") return scalarFuncNode("make_date", rargs, "date", undefined, immutable);
-  if (name === "make_time") return scalarFuncNode("make_time", rargs, "time", undefined, immutable);
+  if (name === "make_time") {
+    // time has no scalar member: its result is the entry (builtin-registration.md §3.6 item 5).
+    return {
+      node: { kind: "scalarFunc", func: "make_time", args: rargs, result: null, immutableCall: immutable },
+      type: TIME_RT,
+    };
+  }
   return isTz
     ? scalarFuncNode("make_timestamptz", rargs, "timestamptz", undefined, false)
     : scalarFuncNode("make_timestamp", rargs, "timestamp", undefined, immutable);
@@ -57532,8 +57562,6 @@ export function resolvedToScalar(t: ResolvedType): ScalarType | null {
       return "timestamptz";
     case "date":
       return "date";
-    case "time":
-      return "time";
     case "interval":
       return "interval";
     default:
@@ -57759,8 +57787,6 @@ export function elemScalarHint(t: ResolvedType): ScalarType | null {
       return "timestamptz";
     case "date":
       return "date";
-    case "time":
-      return "time";
     case "interval":
       return "interval";
     default:

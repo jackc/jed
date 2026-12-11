@@ -39,7 +39,6 @@ import {
   inRange,
   isBool,
   isDate,
-  isTime,
   isDecimal,
   isFloat,
   isInteger,
@@ -81,7 +80,7 @@ import {
 import { castAppliesIn, lookupPreloadedCast } from "./cast_registry.ts";
 import { storeHostTypmod } from "./host_typmod.ts";
 import { rangeForElement } from "./range.ts";
-import type { Engine, EvalEnv, RExpr } from "./executor.ts";
+import type { DateConvertTo, Engine, EvalEnv, RExpr } from "./executor.ts";
 import type { Environment } from "./environment.ts";
 import type { StmtRng } from "./seam.ts";
 import type { Meter } from "./cost.ts";
@@ -175,8 +174,6 @@ export function storeValue(
         return timestamptzValue(adjustTimestampTypmod(iz.parseTimestamptz(v.text), temporal));
       }
       if (isDate(colTy)) return dateValue(parseDate(v.text));
-      // ... or to a time column (spec/design/time.md §2); a time(p) column rounds it (§4).
-      if (isTime(colTy)) return timeValue(adjustTimeTypmod(parseTime(v.text), temporal));
       // ... or to an interval column (spec/design/interval.md); bad input traps 22007/22008. A
       // qualified column reads it under its qualifier and cuts it (§6.1).
       if (isInterval(colTy)) return intervalValue(parseIntervalTypmod(v.text, temporal));
@@ -206,7 +203,6 @@ export function storeValue(
         "cannot store a date value in " + canonicalName(colTy) + " column " + colName,
       );
     case "time":
-      if (isTime(colTy)) return timeValue(adjustTimeTypmod(v.micros, temporal));
       throw typeError(
         "cannot store a time value in " + canonicalName(colTy) + " column " + colName,
       );
@@ -403,6 +399,10 @@ export function coerceForStore(
   if (ty.kind === "scalar") {
     if (ty.host !== undefined) {
       const hv = storeHost(v, ty.host, notNull, colName, iz);
+      if (ty.host.inlineTypmod !== null && hv.kind !== "null") {
+        // A built-in's own typmod (time(p)), its codec's rule.
+        return ty.host.applyInlineTypmod(hv, { decimal: typmod, varcharLen, temporal });
+      }
       // A declared typmod (host-types.md §2.5): the store's typmod_apply, explicit false.
       if (hostTypmod === null) return hv;
       const av = storeHostTypmod(hv, ty.host, hostTypmod, iz);
@@ -1111,7 +1111,7 @@ export function evalTimeArith(op: BinaryOp, a: Value, b: Value): Value {
 // (timestamp/timestamptz/date). The casts crossing the timestamptz boundary consult the session
 // zone (charging timezone); the others are zone-free. ±infinity maps to the target's own sentinel.
 // The (source, to) pair is guaranteed by the resolver: cross-family datetime, or text → datetime.
-export function evalDateConvert(v: Value, to: ScalarType, env: EvalEnv, m: Meter): Value {
+export function evalDateConvert(v: Value, to: DateConvertTo, env: EvalEnv, m: Meter): Value {
   // A bpchar source reads its padded string, as a text one (bpchar.md §6).
   if (v.kind === "bpchar") v = textValue(v.text);
   const MICROS_PER_DAY = 86_400n * 1_000_000n;

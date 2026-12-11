@@ -184,10 +184,16 @@ impl Engine {
         let mut columns = Vec::with_capacity(types.len());
         for (i, rt) in types.iter().enumerate() {
             let ty = ctas_column_type(&names[i], rt)?;
-            // A scalar's typmod, or an array's element typmod (array.md §13).
+            // A scalar's typmod, or an array's element typmod (array.md §13); a built-in with no
+            // scalar member keeps its codec's (`time(p)`).
+            let builtin_leaf = |t: &Type| match t {
+                Type::Scalar(_) => true,
+                Type::Host(h) => h.preloaded(),
+                _ => false,
+            };
             let typmod = match &ty {
-                Type::Scalar(_) => typmods[i],
-                Type::Array(elem) if matches!(**elem, Type::Scalar(_)) => typmods[i],
+                t if builtin_leaf(t) => typmods[i],
+                Type::Array(elem) if builtin_leaf(elem) => typmods[i],
                 _ => Typmod::NONE,
             };
             // A host column keeps its typmod in its type (host-types.md §2.5).

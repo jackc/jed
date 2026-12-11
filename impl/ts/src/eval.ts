@@ -70,7 +70,6 @@ import { parseNameText } from "./parser.ts";
 import {
   adjustIntervalTypmod,
   adjustTimestampTypmod,
-  adjustTimeTypmod,
   castArrayTypmod,
   bpcharCastToLen,
   coerceForStore,
@@ -911,7 +910,11 @@ function applyCast(e: Of<"cast">, v0: Value, env: EvalEnv, m: Meter): Value {
   // rendering jsonb into json a growth kernel (cost.md §8.1); uuid ⇄ bytea moves the raw bytes.
   if (e.to !== undefined) {
     if (!e.to.inline) return castBetweenByteClasses(v, e.to);
-    const out = castIntoEntry(v, e.to, env, m);
+    let out = castIntoEntry(v, e.to, env, m);
+    if (e.temporal !== null) {
+      // A target written with its typmod (time(p)): the entry's typmod rule.
+      out = e.to.applyInlineTypmod(out, { decimal: null, varcharLen: null, temporal: e.temporal });
+    }
     if (v.kind === "jsonb" && out.kind === "json" && !rexprIsConstant(e.operand)) {
       chargeOutput(m, out);
     }
@@ -953,8 +956,6 @@ function evalTemporalCast(v: Value, target: ScalarType, tm: TemporalTypmod): Val
   if (v.kind === "interval" && target === "interval") {
     return intervalValue(adjustIntervalTypmod(v.iv, tm));
   }
-  // time(p) over a time (spec/design/time.md §4): round to the precision.
-  if (v.kind === "time" && target === "time") return timeValue(adjustTimeTypmod(v.micros, tm));
   const out = evalCast(v, target, null);
   if (out.kind === "interval") return intervalValue(adjustIntervalTypmod(out.iv, tm));
   return out;
@@ -1003,7 +1004,7 @@ function arrayHasScalarElems(a: Value[], toElem: ColType | null): boolean {
       case "timestamptz":
         return s === "timestamptz";
       case "time":
-        return s === "time";
+        return toElem.host?.valueKind === "time";
       case "interval":
         return s === "interval";
       default:

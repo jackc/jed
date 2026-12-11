@@ -67,11 +67,11 @@ export function ctasColumns(
   return types.map((rt, i) => {
     // A host column keeps its typmod in its type (host-types.md §2.5).
     const ty = withHostTypmod(ctasColumnType(names[i]!, rt), typmods[i]!.host);
-    // A scalar's typmod, or an array's element typmod (array.md §13).
-    const typmod =
-      ty.kind === "scalar" || (ty.kind === "array" && ty.elem.kind === "scalar")
-        ? typmods[i]!
-        : TYPMOD_NONE;
+    // A scalar's typmod, or an array's element typmod (array.md §13); a built-in with no scalar
+    // member keeps its codec's (time(p)).
+    const leaf = (t: Type): boolean =>
+      t.kind === "scalar" || (t.kind === "host" && t.entry?.preloaded() === true);
+    const typmod = leaf(ty) || (ty.kind === "array" && leaf(ty.elem)) ? typmods[i]! : TYPMOD_NONE;
     let collation: string | null = null;
     if (typeIsCollatable(ty)) {
       const d = derivs[i]!;

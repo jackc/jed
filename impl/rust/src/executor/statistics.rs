@@ -815,7 +815,6 @@ fn statistics_key_value(value: Value, ty: &Type) -> Option<Value> {
                     | (ScalarType::Timestamp, Value::Timestamp(_))
                     | (ScalarType::Timestamptz, Value::Timestamptz(_))
                     | (ScalarType::Date, Value::Date(_))
-                    | (ScalarType::Time, Value::Time(_))
                     | (ScalarType::Interval, Value::Interval(_))
                     | (ScalarType::Float32, Value::Float32(_))
                     | (ScalarType::Float64, Value::Float64(_))

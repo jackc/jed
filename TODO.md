@@ -569,16 +569,22 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ retire the non-role `scalarType` members (builtin-registration.md §7 step 6c
     item 5). **Done in every core for `uuid`, `bytea`, `json`, `jsonb` and `jsonpath`** (2026-12-11;
     the `bytes(n)`, `varbytes` and `jsonb` carriers are class constants, `json`, `jsonb` and
-    `jsonpath` keep their inline value kinds, and `jsonpath`'s cast rules are its codec's). **Go
-    done for `time`** (2026-12-11; codec-bound entry properties replace `stringLiteralAdaptsTo`);
-    **Rust and TS remain** for `time`. Then `interval` (a class carrier, a qualifier-aware store
+    `jsonpath` keep their inline value kinds, and `jsonpath`'s cast rules are its codec's). **Done
+    in every core for `time`** (2026-12-11; codec-bound entry properties replace
+    `stringLiteralAdaptsTo`). Then `interval` (a class carrier, a qualifier-aware store
     input), and `date`, `timestamp` and `timestamptz`, which wait for a range's element to be an
     entry (`daterange`/`tsrange`/`tstzrange` key their element by scalar), in every core, benched on
     the json (`BenchmarkJSON*`) and datetime (`BenchmarkDatetime*`) lanes.
     _(size: L)_
   - [ ] _follow-on:_ a constant `DEFAULT` on a `time(p)` (and any typmod'd) column keeps its
     unrounded constant, so `ALTER … TYPE` rounds it once as PostgreSQL does (today jed rounds at
-    store and again on the type change; ledgered in `types/time_precision.test`). Every core.
+    store and again on the type change; ledgered in `types/time_precision.test`). Also a
+    `time(p)` value read from text into a composite field, `json_to_record` or
+    `json_populate_record` is not rounded (`'("10:00:00.555",1)'::tc` keeps `.555`; PostgreSQL
+    gives `10:00:00.6`, checked 2026-12-11; no corpus record yet). Every core. _(size: S)_
+  - [ ] _follow-on:_ pre-existing gaps found while retiring the members: TS
+    `integrityCheck(…, {constraints: true})` fails `42704` on any domain-typed column; ANALYZE over a
+    `time` column has no corpus record (TS and Rust each needed a key-encoder fix only a probe caught).
     _(size: S)_
 - [x] **Runtime function registry.** → [extensibility.md §5](spec/design/extensibility.md)
   - [ ] _follow-on:_ built-in type-vtable dogfood (Fork A).

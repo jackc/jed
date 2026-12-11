@@ -39,7 +39,7 @@ import {
   builtinSigNamed,
   type HostSig,
   type HostTypeEntry,
-  hostIntValueOf,
+  intEntryValue,
   sigEqual,
   sigIsRegistered,
   sigName,
@@ -1400,7 +1400,7 @@ export function classCarrier(cls: LayoutClass): ScalarType | null {
 
 // kernelHostInt is an integer kernel's computed result n bound to the host result type of k.
 export function kernelHostInt(k: KernelBinding, n: bigint): Value {
-  return hostIntValueOf(k.hostResult!, n);
+  return intEntryValue(k.hostResult!, n);
 }
 
 // kernelRangeError maps an integer kernel's error over a host result type: the carrier's

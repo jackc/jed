@@ -209,6 +209,9 @@ export interface ScalarLayoutRow {
   family: string;
   // A role type (builtin-registration.md D6): registered first, bound by role.
   role: boolean;
+  // The type's other SQL spellings (scalars.toml aliases), which name it as its id does where its
+  // type name resolves to its registered entry (builtin-registration.md §3.6 item 5).
+  aliases: readonly string[];
 }
 
 // Every built-in scalar, in scalars.toml order.
@@ -224,6 +227,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: false,
     family: "integer",
     role: true,
+    aliases: ["smallint", "int2"],
   },
   {
     id: "i32",
@@ -236,6 +240,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: false,
     family: "integer",
     role: true,
+    aliases: ["int", "integer", "int4"],
   },
   {
     id: "i64",
@@ -248,6 +253,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: false,
     family: "integer",
     role: true,
+    aliases: ["bigint", "int8"],
   },
   {
     id: "boolean",
@@ -260,6 +266,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: true,
     family: "boolean",
     role: true,
+    aliases: ["bool"],
   },
   {
     id: "text",
@@ -272,6 +279,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: true,
     family: "text",
     role: true,
+    aliases: ["varchar", "character varying", "string"],
   },
   {
     id: "bpchar",
@@ -284,6 +292,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: false,
     family: "bpchar",
     role: true,
+    aliases: [],
   },
   {
     id: "decimal",
@@ -296,6 +305,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: false,
     family: "decimal",
     role: true,
+    aliases: ["numeric", "dec"],
   },
   {
     id: "bytea",
@@ -308,6 +318,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: false,
     family: "bytea",
     role: false,
+    aliases: [],
   },
   {
     id: "uuid",
@@ -320,6 +331,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: false,
     family: "uuid",
     role: false,
+    aliases: [],
   },
   {
     id: "timestamp",
@@ -332,6 +344,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: false,
     family: "timestamp",
     role: false,
+    aliases: ["timestamp without time zone"],
   },
   {
     id: "timestamptz",
@@ -344,6 +357,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: false,
     family: "timestamptz",
     role: false,
+    aliases: ["timestamp with time zone"],
   },
   {
     id: "interval",
@@ -356,6 +370,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: true,
     family: "interval",
     role: false,
+    aliases: [],
   },
   {
     id: "f32",
@@ -368,6 +383,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: false,
     family: "float",
     role: true,
+    aliases: ["real", "float4"],
   },
   {
     id: "f64",
@@ -380,6 +396,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: false,
     family: "float",
     role: true,
+    aliases: ["double precision", "float", "float8"],
   },
   {
     id: "date",
@@ -392,6 +409,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: false,
     family: "date",
     role: false,
+    aliases: [],
   },
   {
     id: "time",
@@ -404,6 +422,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: false,
     family: "time",
     role: false,
+    aliases: ["time without time zone"],
   },
   {
     id: "json",
@@ -416,6 +435,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: false,
     family: "json",
     role: false,
+    aliases: [],
   },
   {
     id: "jsonb",
@@ -428,6 +448,7 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: false,
     family: "jsonb",
     role: false,
+    aliases: [],
   },
   {
     id: "jsonpath",
@@ -440,5 +461,6 @@ export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
     preferred: false,
     family: "jsonpath",
     role: false,
+    aliases: [],
   },
 ];

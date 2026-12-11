@@ -153,13 +153,6 @@ pub(crate) fn store_value(
                 // A string literal adapts to a date column (spec/design/date.md); malformed
                 // input traps 22007, an out-of-range field 22008.
                 Ok(Value::Date(parse_date(&s)?))
-            } else if col_ty.is_time() {
-                // A string literal adapts to a time column (spec/design/time.md §2); a `time(p)`
-                // column rounds it (§4).
-                Ok(Value::Time(adjust_time_typmod(
-                    crate::time::parse_time(&s)?,
-                    tm.temporal,
-                )))
             } else if col_ty.is_float32() {
                 // A string literal adapts to a float column via float's input parse (the float8in
                 // spellings — sign/digits/e-notation/Infinity/NaN; spec/design/float.md §4).
@@ -217,16 +210,10 @@ pub(crate) fn store_value(
                 )))
             }
         }
-        Value::Time(t) => {
-            if col_ty.is_time() {
-                Ok(Value::Time(adjust_time_typmod(t, tm.temporal)))
-            } else {
-                Err(type_error(format!(
-                    "cannot store a time value in {} column {col_name}",
-                    col_ty.canonical_name()
-                )))
-            }
-        }
+        Value::Time(_) => Err(type_error(format!(
+            "cannot store a time value in {} column {col_name}",
+            col_ty.canonical_name()
+        ))),
         Value::Interval(iv) => {
             if col_ty.is_interval() {
                 Ok(Value::Interval(adjust_interval_typmod(iv, tm.temporal)?))
@@ -352,8 +339,10 @@ pub(crate) fn coerce_for_store(
         ColType::Enum(t) => store_enum(v, t, not_null, col_name),
         ColType::Host(u) => {
             let v = store_host(v, &u.entry, not_null, col_name, iz.casing())?;
-            // A declared typmod (host-types.md §2.5): the store's typmod_apply, explicit false.
+            // A declared typmod (host-types.md §2.5): the store's typmod_apply, explicit false; a
+            // built-in's is its codec's rule (`time(p)` rounds, time.md §4).
             let v = store_host_typmod(v, &u.entry, tm.host, iz)?;
+            let v = u.entry.apply_inline_typmod(v, &tm)?;
             if u.entry.class_rule.is_some() {
                 // Its result must fit the class the use stores in (layout-classes.md §13.7 7i
                 // item 5).

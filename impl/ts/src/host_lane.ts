@@ -12,7 +12,7 @@ import {
   type HostSig,
   type HostTypeEntry,
   hostBoolValueOf,
-  hostIntValueOf,
+  intEntryValue,
   hostValueOf,
   sigIsHost,
   sigName,
@@ -32,7 +32,6 @@ import {
   textValue,
   timestampValue,
   timestamptzValue,
-  timeValue,
   type Value,
 } from "./value.ts";
 
@@ -601,7 +600,8 @@ export function laneResultValue(
     }
   }
   // An integer class.
-  if (host !== null) return hostIntValueOf(host, n);
+  // A host type's, or an integer-class built-in's with no scalar member (time's inline value).
+  if (host !== null) return intEntryValue(host, n);
   switch (result) {
     case "date":
       return dateValue(n);
@@ -609,8 +609,6 @@ export function laneResultValue(
       return timestampValue(n);
     case "timestamptz":
       return timestamptzValue(n);
-    case "time":
-      return timeValue(n);
     default:
       return intValue(n);
   }

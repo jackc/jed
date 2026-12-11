@@ -138,10 +138,9 @@ eval *logic* they dispatch to stays hand-written (§2).
   a known class, a `bytes(n)` parameter in 1..255, and that a class whose key is its body has equal
   key and body widths. Each core maps its hand-written scalar enum onto the rows by canonical id and
   answers every layout question from the class ([layout-classes.md](layout-classes.md) §3); the
-  questions themselves stay hand-written. The Go rows also carry each type's `aliases`, from which
-  a built-in with no scalar member resolves its other spellings (`time without time zone`;
-  [builtin-registration.md §7](builtin-registration.md) step 6c item 5; Go only until the other
-  cores retire their members).
+  questions themselves stay hand-written. Every core's rows also carry each type's `aliases`, from
+  which a built-in with no scalar member resolves its other spellings (`time without time zone`;
+  [builtin-registration.md §7](builtin-registration.md) step 6c item 5).
 - **Engine kernels — done** ([../../scripts/gen_kernels.rb](../../scripts/gen_kernels.rb)). The
   public kernel catalog [../functions/kernels.toml](../functions/kernels.toml)
   ([extensibility.md](extensibility.md) §4.2.5) is generated per core as `kernels_gen.{rs,go,ts}`

@@ -227,8 +227,9 @@ export class TypeDirWriter {
     }
     if (t.kind !== "host") throw new Error("BUG: a type reference to a non-scalar type");
     if (t.entry?.preloaded()) {
+      // A built-in with no scalar member: its declared typmod (time(p)) as its scalar's was.
       const e = t.entry;
-      this.refRest(w, preloadedDirIdent(e), -1, e.classCode, e.width);
+      this.refRest(w, preloadedDirIdent(e), e.typmodOf(tm), e.classCode, e.width);
       return;
     }
     const l = t.layout;

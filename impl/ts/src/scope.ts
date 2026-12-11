@@ -78,7 +78,6 @@ import {
   isBool,
   isVarbytesCarrier,
   isDate,
-  isTime,
   isDecimal,
   isFloat,
   isInteger,
@@ -1096,7 +1095,6 @@ export function resolvedTypeOf(ty: ScalarType): ResolvedType {
   if (isTimestamp(ty)) return { kind: "timestamp" };
   if (isTimestamptz(ty)) return { kind: "timestamptz" };
   if (isDate(ty)) return { kind: "date" };
-  if (isTime(ty)) return { kind: "time" };
   if (isInterval(ty)) return { kind: "interval" };
   return { kind: "int", ty };
 }
@@ -1180,8 +1178,6 @@ export function rtName(t: ResolvedType): string {
       return "timestamptz";
     case "date":
       return "date";
-    case "time":
-      return "time";
     case "interval":
       return "interval";
     case "composite":
@@ -1222,8 +1218,6 @@ export function resolvedRangeElementScalar(elem: ResolvedType): ScalarType | und
       return "timestamptz";
     case "date":
       return "date";
-    case "time":
-      return "time";
     default:
       return undefined;
   }
@@ -2098,8 +2092,6 @@ export function typeFromResolved(rt: ResolvedType): Type {
       return scalarT("timestamptz");
     case "date":
       return scalarT("date");
-    case "time":
-      return scalarT("time");
     case "interval":
       return scalarT("interval");
     case "composite":
@@ -3876,7 +3868,8 @@ export function renderRExpr(e: RExpr): string {
     case "extract":
       return `extract(${e.field} from ${renderRExpr(e.value)})`;
     case "dateConvert":
-      return `cast(${renderRExpr(e.inner)} as ${canonicalName(e.to)})`;
+      // Into time, which has no scalar member: its entry's name, its value kind.
+      return `cast(${renderRExpr(e.inner)} as ${e.to === "time" ? "time" : canonicalName(e.to)})`;
     case "dateClock":
       return `date_clock(${e.offsetDays})`;
     case "coalesce":

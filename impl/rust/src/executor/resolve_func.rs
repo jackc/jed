@@ -846,7 +846,12 @@ pub(crate) fn resolve_make_timestamp(
     let (func, result) = if name == "make_date" {
         (ScalarFunc::MakeDate, ScalarType::Date)
     } else if name == "make_time" {
-        (ScalarFunc::MakeTime, ScalarType::Time)
+        // time has no scalar member: the node computes over its class's carrier, and its result is
+        // the entry (builtin-registration.md §3.6 item 5).
+        (
+            ScalarFunc::MakeTime,
+            crate::host_type::time_entry().carrier(),
+        )
     } else if is_tz {
         (ScalarFunc::MakeTimestamptz, ScalarType::Timestamptz)
     } else {
@@ -861,7 +866,11 @@ pub(crate) fn resolve_make_timestamp(
             volatile: false,
             kreg: None,
         },
-        resolved_type_of(result),
+        if func == ScalarFunc::MakeTime {
+            ResolvedType::time()
+        } else {
+            resolved_type_of(result)
+        },
     ))
 }
 
@@ -2428,7 +2437,6 @@ pub(crate) fn resolve_boolean_filter_unfolded(
         | ResolvedType::Timestamp
         | ResolvedType::Timestamptz
         | ResolvedType::Date
-        | ResolvedType::Time
         | ResolvedType::Interval
         | ResolvedType::Float(_)
         | ResolvedType::Composite(_)
@@ -4016,7 +4024,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         }
         RExpr::Extract { field, value } => format!("extract({field} from {})", render_rexpr(value)),
         RExpr::DateConvert { inner, to } => {
-            format!("cast({} as {})", render_rexpr(inner), to.canonical_name())
+            format!("cast({} as {})", render_rexpr(inner), to.name())
         }
         RExpr::DateClock { offset_days } => format!("date_clock({offset_days})"),
         RExpr::Case { arms, els, .. } => {
@@ -5451,15 +5459,21 @@ pub(crate) fn resolved_type_of_col(ty: &Type, db: &Engine) -> ResolvedType {
     }
 }
 
-/// The `0A000` text of a deferred cast from a value of kind `k`: the JSON value kinds (json, jsonb,
-/// jsonpath) share one wording (json.md §6), whichever type carries them.
-pub(crate) fn cast_from_deferral(k: Option<crate::host_type::InlineKind>) -> &'static str {
+/// The refusal of a cast from a value of kind `k` to `target` with no cast: the JSON value kinds
+/// (json, jsonb, jsonpath) share one `0A000` wording (json.md §6), whichever type carries them; a
+/// time casts only to text/bpchar, interval and time (`42804`, time.md §7).
+pub(crate) fn cast_from_refusal(
+    k: Option<crate::host_type::InlineKind>,
+    target: &str,
+) -> EngineError {
     use crate::host_type::InlineKind;
     match k {
-        Some(InlineKind::Json | InlineKind::Jsonb | InlineKind::JsonPath) => {
-            "casting a json value is not supported yet"
-        }
-        _ => unreachable!("no cast deferral for this value kind"),
+        Some(InlineKind::Json | InlineKind::Jsonb | InlineKind::JsonPath) => EngineError::new(
+            SqlState::FeatureNotSupported,
+            "casting a json value is not supported yet",
+        ),
+        Some(InlineKind::Time) => type_error(format!("cannot cast time to {target}")),
+        _ => unreachable!("no cast refusal for this value kind"),
     }
 }
 
@@ -5484,8 +5498,6 @@ pub(crate) fn resolved_type_of(ty: ScalarType) -> ResolvedType {
         ResolvedType::Interval
     } else if ty.is_date() {
         ResolvedType::Date
-    } else if ty.is_time() {
-        ResolvedType::Time
     } else if ty.is_float() {
         ResolvedType::Float(ty)
     } else {
@@ -7377,11 +7389,6 @@ fn resolve_node(
                     }
                     Ok((RExpr::ConstDate(parse_date(s)?), ResolvedType::Date))
                 }
-                // A string adapts to a TIME context (spec/design/time.md §2).
-                Some(t) if t.is_time() => Ok((
-                    RExpr::ConstTime(crate::time::parse_time(s)?),
-                    ResolvedType::Time,
-                )),
                 // A string adapts to an INTERVAL context (PostgreSQL's interval input,
                 // 22007/22008 — spec/design/interval.md), exactly like timestamp adaptation.
                 Some(t) if t.is_interval() => Ok((
@@ -7628,7 +7635,7 @@ fn resolve_node(
                         offset_secs: 0,
                     },
                     ResolvedType::Date => ExtractSrc::Date(0),
-                    ResolvedType::Time => ExtractSrc::Time(0),
+                    ref t if t.is_time() => ExtractSrc::Time(0),
                     ResolvedType::Interval => ExtractSrc::Interval(crate::interval::Interval {
                         months: 0,
                         days: 0,
@@ -7826,7 +7833,7 @@ fn resolve_node(
                                 Ok((
                                     scale(RExpr::DateConvert {
                                         inner: Box::new(rinner),
-                                        to: target,
+                                        to: DateTarget::of_scalar(target),
                                     }),
                                     to_rt,
                                 ))
@@ -7843,7 +7850,7 @@ fn resolve_node(
                                 Ok((
                                     scale(RExpr::DateConvert {
                                         inner: Box::new(rinner),
-                                        to: target,
+                                        to: DateTarget::of_scalar(target),
                                     }),
                                     to_rt,
                                 ))
@@ -7895,49 +7902,6 @@ fn resolve_node(
                     // like PostgreSQL's interval_in, so it flags the plan non-immutable (42P17 in an index
                     // expression). An interval operand is the identity; `$1::interval` declares the param as
                     // interval; a NULL adapts. Any other source is a forbidden pair (42804).
-                    // A time TARGET (time.md §7): runtime text / bpchar parses per row (STABLE — 42P17 in
-                    // an index expression, like PostgreSQL's time_in); timestamp / interval take their
-                    // time of day (immutable); timestamptz does so in the session zone (stable); a time
-                    // operand is the identity (a `time(p)` target rounds it). `$1::time` declares the
-                    // parameter as time; a NULL adapts. Any other source is a forbidden pair (42804).
-                    if target.is_time() {
-                        if matches!(inner.as_ref(), Expr::Param(_, _)) {
-                            let (rinner, _) =
-                                resolve(scope, inner, Some(ScalarType::Time), agg, params)?;
-                            return Ok((scale(rinner), ResolvedType::Time));
-                        }
-                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                        return match ity {
-                            ResolvedType::Null => Ok((rinner, ResolvedType::Time)),
-                            ResolvedType::Time => Ok((scale(rinner), ResolvedType::Time)),
-                            ResolvedType::Text
-                            | ResolvedType::Bpchar
-                            | ResolvedType::Timestamp
-                            | ResolvedType::Timestamptz
-                            | ResolvedType::Interval => {
-                                params.nonimmutable |= matches!(
-                                    ity,
-                                    ResolvedType::Text
-                                        | ResolvedType::Bpchar
-                                        | ResolvedType::Timestamptz
-                                );
-                                Ok((
-                                    scale(RExpr::DateConvert {
-                                        inner: Box::new(rinner),
-                                        to: ScalarType::Time,
-                                    }),
-                                    ResolvedType::Time,
-                                ))
-                            }
-                            ResolvedType::Enum(_) => {
-                                Err(enum_cast_error(&ity, target.canonical_name()))
-                            }
-                            _ => Err(type_error(format!(
-                                "cannot cast {} to time",
-                                ity.type_name()
-                            ))),
-                        };
-                    }
                     if target.is_interval() {
                         if matches!(inner.as_ref(), Expr::Param(_, _)) {
                             let (rinner, _) =
@@ -7950,10 +7914,10 @@ fn resolve_node(
                             ResolvedType::Interval => Ok((scale(rinner), ResolvedType::Interval)),
                             // time → interval: the span since midnight (time.md §7), then any
                             // qualifier/precision cut.
-                            ResolvedType::Time => Ok((
+                            ref t if t.is_time() => Ok((
                                 scale(RExpr::DateConvert {
                                     inner: Box::new(rinner),
-                                    to: ScalarType::Interval,
+                                    to: DateTarget::Interval,
                                 }),
                                 ResolvedType::Interval,
                             )),
@@ -8105,13 +8069,6 @@ fn resolve_node(
                                 "casting from a date type is not supported yet",
                             ));
                         }
-                        // A time casts only to text/bpchar, interval, and time (time.md §7).
-                        ResolvedType::Time => {
-                            return Err(type_error(format!(
-                                "cannot cast time to {}",
-                                target.canonical_name()
-                            )));
-                        }
                         // An enum casts only to text / varchar / itself (enum.md §2): 42846.
                         ResolvedType::Enum(_) => {
                             return Err(enum_cast_error(&ity, target.canonical_name()));
@@ -8119,13 +8076,10 @@ fn resolve_node(
                         // So is casting FROM a host type (bytea and uuid among them, the preloaded ones —
                         // host-types.md §2.2) with no registered cast to the target
                         // (layout-classes.md §13.1; resolve_host_cast resolved every cast that exists).
-                        // An inline built-in with no scalar member (json, jsonb, jsonpath) words its
-                        // deferral as its scalar did (json.md §6), by its values' kind.
+                        // An inline built-in with no scalar member (json, jsonb, jsonpath, time) words
+                        // its refusal as its scalar did (json.md §6, time.md §7), by its values' kind.
                         ResolvedType::Host(ref h) if h.inline_scalarless().is_some() => {
-                            return Err(EngineError::new(
-                                SqlState::FeatureNotSupported,
-                                cast_from_deferral(h.value_kind),
-                            ));
+                            return Err(cast_from_refusal(h.value_kind, target.canonical_name()));
                         }
                         ResolvedType::Host(ref h) => {
                             return Err(EngineError::new(
@@ -9274,8 +9228,15 @@ pub(crate) fn derive_typmod(scope: &Scope, e: &Expr) -> Typmod {
         } if type_mod.is_some() => {
             let base = type_name.strip_suffix("[]").unwrap_or(type_name);
             if let Some(h) = host_registry(scope).hosts.named(base) {
-                // A host type's typmod is its typmod_in's (host-types.md §2.5).
-                if h.preloaded() || !h.has_typmod() {
+                // A host type's typmod is its typmod_in's (host-types.md §2.5); a built-in with no
+                // scalar member's, its codec's (`time(p)`).
+                if h.preloaded() {
+                    return type_mod
+                        .as_ref()
+                        .and_then(|tm| h.decl_typmod_of(tm).ok())
+                        .unwrap_or(Typmod::NONE);
+                }
+                if !h.has_typmod() {
                     return Typmod::NONE;
                 }
                 return match host_typmod_in(h, type_mod) {
@@ -9819,7 +9780,6 @@ pub(crate) fn cast_to_text(
         | ResolvedType::Bool
         | ResolvedType::Timestamp
         | ResolvedType::Date
-        | ResolvedType::Time
         | ResolvedType::Interval => Ok(cast(rinner)),
         // host → text / varchar(n) runs the type's output (host-types.md §5.1; the preloaded
         // uuid's is uuid_out, §2.2): immutable, and trap-free with equal results for equal values

@@ -27,7 +27,7 @@ import {
   type WindowPlan,
 } from "../src/executor.ts";
 import { hostCallNode } from "../src/host_resolve.ts";
-import { BYTEA_RT, JSON_RT, JSONB_RT, UUID_RT } from "../src/host_type.ts";
+import { BYTEA_RT, JSON_RT, JSONB_RT, TIME_RT, UUID_RT } from "../src/host_type.ts";
 import { ENGINE_KERNEL_ROWS } from "../src/kernels_gen.ts";
 import {
   createMemoryDatabase,
@@ -643,8 +643,8 @@ test("every operator row names its kernels, and the operator lookup picks the ro
     ["+", rt("f32"), rt("f32"), "float_add"],
     ["=", rt("i16"), nul, "integer_eq"],
     ["=", UUID_RT, UUID_RT, "uuid_eq"],
-    ["-", rt("time"), nul, "time_sub"],
-    ["+", nul, rt("time"), "ambiguous"],
+    ["-", TIME_RT, nul, "time_sub"],
+    ["+", nul, TIME_RT, "ambiguous"],
     ["+", rt("interval"), nul, "interval_add"],
     ["*", rt("interval"), nul, "interval_mul"],
     ["*", rt("interval"), rt("i32"), "interval_mul"], // the i32 factor's implicit cast to f64

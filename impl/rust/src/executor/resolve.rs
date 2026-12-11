@@ -179,10 +179,7 @@ fn resolve_arith_peeked(
         let (lit, other) = if lit_is_lhs { (lhs, rhs) } else { (rhs, lhs) };
         if !is_adaptable_operand(other) {
             let (ro, ot) = resolve(scope, other, None, agg, params)?;
-            if matches!(
-                ot,
-                ResolvedType::Timestamp | ResolvedType::Timestamptz | ResolvedType::Time
-            ) {
+            if matches!(ot, ResolvedType::Timestamp | ResolvedType::Timestamptz) || ot.is_time() {
                 let (rlit, lit_t) = resolve(scope, lit, Some(ScalarType::Interval), agg, params)?;
                 pre = Some(if lit_is_lhs {
                     (rlit, lit_t, ro, ot)
@@ -2259,8 +2256,6 @@ pub(crate) fn ctx_of(ty: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
         // A date sibling offers its type so a string literal parses as a date.
         ResolvedType::Date => Some(ScalarType::Date),
-        // A time sibling offers its type so a string literal parses as a time (time.md §5).
-        ResolvedType::Time => Some(ScalarType::Time),
         // An interval sibling offers its type so a string literal parses as an interval.
         ResolvedType::Interval => Some(ScalarType::Interval),
         // A float sibling offers its width so an integer/decimal literal ADAPTS to a float
@@ -2424,11 +2419,17 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
             "cannot compare a date value with a value of a different type",
         )),
         // time compares only within its own family (or with a bare NULL), by the µs count
-        // (spec/design/time.md §5). time vs any other family is a 42804.
-        (ResolvedType::Time, ResolvedType::Time | Null) | (Null, ResolvedType::Time) => Ok(()),
-        (ResolvedType::Time, _) | (_, ResolvedType::Time) => Err(type_error(
-            "cannot compare a time value with a value of a different type",
-        )),
+        // (spec/design/time.md §5). time vs any other family is a 42804, after the families above
+        // report their own.
+        (a, b) if a.is_time() || b.is_time() => {
+            if (a.is_time() || *a == Null) && (b.is_time() || *b == Null) {
+                Ok(())
+            } else {
+                Err(type_error(
+                    "cannot compare a time value with a value of a different type",
+                ))
+            }
+        }
         // bpchar compares with bpchar (trailing spaces stripped) and with text (the bpchar side
         // promoted to text — compare.toml `promote-to-text`, bpchar.md §5), or a bare NULL. Any
         // other family is a 42804.

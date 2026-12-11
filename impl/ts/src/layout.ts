@@ -68,6 +68,7 @@ for (const [id, cls, param] of [
     preferred: false,
     family: "",
     role: false,
+    aliases: [],
   });
 }
 

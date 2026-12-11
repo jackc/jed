@@ -29,7 +29,7 @@ import { aggregateEntries } from "../src/reserved_aggregates.ts";
 import type { ResolvedType } from "../src/executor.ts";
 import { familyMembers } from "../src/host_signature.ts";
 import { HOOK_NONE } from "../src/resolver_hooks.ts";
-import { resolvedTypeOf } from "../src/scope.ts";
+import { sigResolved } from "../src/host_resolve.ts";
 import { rangeByName } from "../src/range.ts";
 import { COSTS } from "../src/costs.ts";
 import { classBodyWidth, classKeyWidth, isClass, scalarLayout } from "../src/layout.ts";
@@ -393,7 +393,7 @@ test("function registry covers the catalog (extensibility.md §5)", () => {
     if (builtinTier().scalarHook(o.name) !== HOOK_NONE) continue;
     let tuples: ResolvedType[][] = [[]];
     for (const fam of o.argFamilies) {
-      tuples = tuples.flatMap((tu) => familyMembers(fam).map((st) => [...tu, resolvedTypeOf(st)]));
+      tuples = tuples.flatMap((tu) => familyMembers(fam).map((st) => [...tu, sigResolved(st)]));
     }
     for (const tu of tuples) {
       const rk = rowKernelAt(builtinTier(), o, tu);

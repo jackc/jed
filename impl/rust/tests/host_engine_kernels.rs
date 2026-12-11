@@ -701,6 +701,66 @@ fn engine_kernel_casts() {
     let _ = err_of(&mut s, r#"SELECT ""(p) FROM t"#);
 }
 
+/// A host type's registered cast into time, a built-in with no scalar member
+/// (builtin-registration.md §7 step 6c item 5): the cast's function runs, and a `time(p)` target
+/// then rounds its result, as the built-in cast to that modifier does (host-types.md §5.2); the
+/// assignment cast stores into a `time(p)` column under the column's typmod. Mirrors impl/go
+/// TestHostCastIntoTime.
+#[test]
+fn host_cast_into_time() {
+    let b = register(
+        kernel_types_builder(),
+        vec![
+            HostFunction::new(
+                "small_time",
+                vec!["small"],
+                "time",
+                Box::new(|_ctx: &mut jed::HostContext<'_>, a: &[Value]| {
+                    let n = match &a[0] {
+                        Value::Host(h) => h.as_int().expect("an integer-class value"),
+                        v => panic!("small_time over {v:?}"),
+                    };
+                    Ok(Value::Time(n * 1_000_000 + 123_456))
+                }),
+            )
+            .volatility(Volatility::Immutable),
+        ],
+    )
+    .register_cast(HostCast::new(
+        "small",
+        "time",
+        "small_time",
+        CastContext::Assignment,
+    ))
+    .unwrap_or_else(|e| panic!("register cast: {}", e.message));
+    let mut s = db_ext(
+        b.build(),
+        &[
+            "CREATE TABLE t (id i64 PRIMARY KEY, v small, w time(2))",
+            "INSERT INTO t VALUES (1, '$3', NULL), (2, NULL, NULL)",
+        ],
+    );
+    let render = |rows: Vec<Vec<Value>>| -> Vec<Vec<String>> {
+        rows.into_iter()
+            .map(|r| r.into_iter().map(|v| v.render()).collect())
+            .collect()
+    };
+    let cast = render(rows_of(
+        &mut s,
+        "SELECT CAST(v AS time), v::time(1), v::time(0) FROM t ORDER BY id",
+    ));
+    assert_eq!(
+        cast,
+        vec![
+            vec!["00:00:03.123456", "00:00:03.1", "00:00:03"],
+            vec!["NULL", "NULL", "NULL"],
+        ]
+    );
+    // The assignment cast, then the column's typmod.
+    let assigned = render(rows_of(&mut s, "UPDATE t SET w = v RETURNING w"));
+    assert_eq!(assigned, vec![vec!["00:00:03.12"], vec!["NULL"]]);
+}
+
 /// `register_cast`'s errors (builtin-registration.md D1, D9, §3.5): ownership (42501, before the
 /// same-type check), a coercion cost on a non-implicit cast or below 1 (22023), an unknown kernel
 /// (42883), a kernel whose contract does not admit the pair (22023), and a duplicate pair (42710).

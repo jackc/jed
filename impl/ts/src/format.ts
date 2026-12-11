@@ -183,7 +183,7 @@ import {
   BYTEA_HOST,
   hostBoolValueOf,
   hostCarrier,
-  hostIntValueOf,
+  storedIntValueOf,
   hostValueOf,
   storedHostValue,
   layoutInClass,
@@ -265,7 +265,6 @@ import {
   isTimestamptz,
   isInterval,
   isDate,
-  isTime,
   isBytesCarrier,
   isJsonbCarrier,
   rangeT,
@@ -310,11 +309,9 @@ import {
   bpcharValue,
   timestampValue,
   timestamptzValue,
-  timeValue,
   jsonbValue,
 } from "./value.ts";
 import { type JsonNode, MAX_JSON_DEPTH } from "./json.ts";
-import { isValidTime } from "./time.ts";
 import { type ColumnStatistics, type StatisticsValue, termEligible } from "./statistics.ts";
 import {
   STATISTICS_HISTOGRAM_BOUNDS,
@@ -1510,10 +1507,9 @@ function packedArrayElemWidth(s: ScalarType): number {
 }
 
 // intClassValue is the value of an integer-class scalar s whose body decodes to n: the value kind is
-// the type's, the payload the integer itself (a time outside 0..=24:00:00 is corrupt, time.md §5).
+// the type's, the payload the integer itself.
 function intClassValue(s: ScalarType, n: bigint): Value {
   if (isDate(s)) return dateValue(n);
-  if (isTime(s)) return checkedTimeValue(n);
   if (isTimestamp(s)) return timestampValue(n);
   if (isTimestamptz(s)) return timestamptzValue(n);
   return intValue(n);
@@ -9745,7 +9741,6 @@ function paxForValue(ty: ColType, r: FixedRegion, payload: Uint8Array, i: number
   if (ty.kind === "scalar" && isDate(ty.scalar)) return dateValue(BigInt(x));
   if (ty.kind === "scalar" && isTimestamp(ty.scalar)) return timestampValue(BigInt(x));
   if (ty.kind === "scalar" && isTimestamptz(ty.scalar)) return timestamptzValue(BigInt(x));
-  if (ty.kind === "scalar" && isTime(ty.scalar)) return checkedTimeValue(BigInt(x));
   return intValue(BigInt(x));
 }
 
@@ -9754,7 +9749,8 @@ function paxForValue(ty: ColType, r: FixedRegion, payload: Uint8Array, i: number
 // §13.7 7i) as the big-endian bytes of the slot's unsigned image (x plus the sign-flip bias —
 // host-types.md §8).
 function hostForValue(e: HostTypeEntry, bytes: boolean, w: number, x: number): Value {
-  if (!bytes) return hostIntValueOf(e, BigInt(x));
+  // An integer class's value; a built-in's stored range checked (time's, XX001).
+  if (!bytes) return storedIntValueOf(e, BigInt(x));
   const body = new Uint8Array(w);
   let u = BigInt(x) + (1n << BigInt(8 * w - 1));
   for (let k = w - 1; k >= 0; k--) {
@@ -9935,7 +9931,7 @@ function paxArrValue(payload: Uint8Array, r: ArrRegion, i: number, ty: ColType):
   const host = elem?.host;
   if (host !== undefined) {
     for (let e = 0; e < cnt; e++)
-      elements[e] = hostIntValueOf(host, (elements[e] as { int: bigint }).int);
+      elements[e] = storedIntValueOf(host, (elements[e] as { int: bigint }).int);
   } else if (elem !== undefined && !isInteger(elem.scalar)) {
     for (let e = 0; e < cnt; e++)
       elements[e] = intClassValue(elem.scalar, (elements[e] as { int: bigint }).int);
@@ -10725,7 +10721,7 @@ function readHostDefault(layout: HostLayout, buf: Uint8Array, cur: Cursor): Valu
 
 // bindHostDefault tags readHostDefault's carrier value with the column's bound host type.
 function bindHostDefault(e: HostTypeEntry, v: Value): Value {
-  if (v.kind === "int") return hostIntValueOf(e, v.int);
+  if (v.kind === "int") return storedIntValueOf(e, v.int);
   if (v.kind === "bool") return hostBoolValueOf(e, v.value);
   // The body as read (a bytea value), under the bound type.
   if (v.kind === "host" && v.body !== undefined) return hostValueOf(e, v.body);
@@ -11562,7 +11558,8 @@ function readHostInline(
   // The preloaded bytea (layout-classes.md §13.7): its length-prefixed body under its entry.
   if (e === BYTEA_HOST) return readByteaBody(buf, cur, mode);
   if (carrier === "i16" || carrier === "i32" || carrier === "i64") {
-    return hostIntValueOf(e, readIntBody(carrier, buf, cur));
+    // An integer class's value, a built-in's stored range checked (time's, XX001).
+    return storedIntValueOf(e, readIntBody(carrier, buf, cur));
   }
   if (carrier === "boolean") {
     // A bool class's one-byte body, as a boolean's (host-types.md §8).
@@ -11782,9 +11779,6 @@ function readInlineScalar(ty: ScalarType, buf: Uint8Array, cur: Cursor, mode: De
   if (isTimestamptz(ty)) return timestamptzValue(readIntBody(ty, buf, cur));
   // A date is a 4-byte i32 day count, same order-preserving codec as i32 (spec/design/date.md).
   if (isDate(ty)) return dateValue(readIntBody(ty, buf, cur));
-  // A time is an 8-byte µs since midnight, a timestamp's codec; outside 0..=24:00:00 is corrupt
-  // (spec/design/time.md §5).
-  if (isTime(ty)) return checkedTimeValue(readIntBody(ty, buf, cur));
   if (isInterval(ty)) {
     // Fixed 16-byte body: i32 months + i32 days + i64 micros, big-endian (no sign-flip).
     const b = take(buf, cur, 16);
@@ -11800,12 +11794,6 @@ function readInlineScalar(ty: ScalarType, buf: Uint8Array, cur: Cursor, mode: De
 
 // readIntBody decodes a fixed-width integer body in place (decodeIntAt — no subarray view per
 // value; the leaf-fault hot path).
-// checkedTimeValue is a decoded time body as a value, XX001 when it is no time at all (outside
-// 0 ..= 24:00:00 — spec/design/time.md §5).
-function checkedTimeValue(micros: bigint): Value {
-  if (!isValidTime(micros)) throw engineError("data_corrupted", "time value out of range");
-  return timeValue(micros);
-}
 
 function readIntBody(ty: ScalarType, buf: Uint8Array, cur: Cursor): bigint {
   const w = widthBytes(ty);

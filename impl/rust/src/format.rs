@@ -3800,7 +3800,7 @@ impl Engine {
                 if let (Type::Host(h), Some(d)) = (&c.ty, &mut c.default)
                     && let Some(e) = &h.entry
                 {
-                    *d = bind_host_default(e, std::mem::replace(d, Value::Null));
+                    *d = bind_host_default(e, std::mem::replace(d, Value::Null))?;
                 }
             }
             erase_loaded_columns(&snap, &mut table)?;
@@ -7305,7 +7305,7 @@ impl PaxDirs {
             let u = base.wrapping_add(get_bits(data, bit, bits));
             let n = u.wrapping_sub(half) as i64;
             elements.push(match &**elem {
-                ColType::Host(h) => crate::host_type::host_int_value_of(&h.entry, n),
+                ColType::Host(h) => crate::host_type::stored_int_value_of(&h.entry, n)?,
                 ColType::Scalar(s) => int_class_value(*s, n)?,
                 _ => unreachable!("a packed-array element is of an integer class"),
             });
@@ -9294,13 +9294,14 @@ fn read_host_default(
 }
 
 /// [`read_host_default`]'s carrier value tagged with the column's bound host type.
-fn bind_host_default(e: &crate::host_type::HostEntry, v: Value) -> Value {
-    match v {
-        Value::Int(n) => crate::host_type::host_int_value_of(e, n),
+/// A built-in's integer must hold its codec's stored range (`time`'s, `XX001`).
+fn bind_host_default(e: &crate::host_type::HostEntry, v: Value) -> Result<Value> {
+    Ok(match v {
+        Value::Int(n) => crate::host_type::stored_int_value_of(e, n)?,
         Value::Bool(b) => crate::host_type::host_bool_value_of(e, b),
         Value::Bytea(b) => crate::host_type::host_value_of(e, b),
         v => v,
-    }
+    })
 }
 
 fn container_generated_flag(flags: u8) -> Result<bool> {
@@ -9937,13 +9938,30 @@ fn read_inline_body(ty: &ColType, buf: &[u8], pos: &mut usize, mode: DecodeMode)
         ColType::Array(elem) => read_array_body(elem, buf, pos, mode),
         ColType::Range(elem) => read_range_body(elem, buf, pos, mode),
         ColType::Enum(t) => read_enum_body(t, buf, pos, mode),
-        ColType::Host(e) => read_host_inline(e, buf, pos, mode),
+        ColType::Host(u) => {
+            // An integer class's body is read here, before the other classes' out-of-line reader:
+            // the integer of the use's width, as the type's value (a built-in's stored range checked:
+            // time's, XX001). It is asked per stored value, so each arm names its width.
+            let n = match u.class() {
+                crate::layout_gen::LayoutClass::Int16 => {
+                    decode_int(ScalarType::Int16, take(buf, pos, 2)?)
+                }
+                crate::layout_gen::LayoutClass::Int32 => {
+                    decode_int(ScalarType::Int32, take(buf, pos, 4)?)
+                }
+                crate::layout_gen::LayoutClass::Int64 => {
+                    decode_int(ScalarType::Int64, take(buf, pos, 8)?)
+                }
+                _ => return read_host_inline(u, buf, pos, mode),
+            };
+            crate::host_type::stored_int_value_of(&u.entry, n)
+        }
     }
 }
 
-/// A host value's present inline body, by its type's class (host-types.md §8): an integer class's
-/// as the integer of its width, a `bool` class's as a `boolean`'s byte, a `bytes(n)` class's as its
-/// `n` raw bytes, a `varbytes` class's as a `bytea` body; each carrying the type.
+/// A host value's present inline body, by its type's class (host-types.md §8): a `bool` class's as a
+/// `boolean`'s byte, a `bytes(n)` class's as its `n` raw bytes, a `varbytes` class's as a `bytea`
+/// body; each carrying the type. An integer class's is read by [`read_inline_body`].
 fn read_host_inline(
     u: &crate::host_type::HostUse,
     buf: &[u8],
@@ -9984,12 +10002,6 @@ fn read_host_inline(
         let s = String::from_utf8(bytes.to_vec())
             .map_err(|_| corrupt(&format!("non-UTF-8 {} value", e.name)))?;
         return Ok(k.string_value(s));
-    }
-    if u.is_int() {
-        return match read_inline_scalar(u.carrier(), buf, pos, mode)? {
-            Value::Int(n) => Ok(crate::host_type::host_int_value_of(e, n)),
-            v => Ok(v),
-        };
     }
     if u.is_bool() {
         return match read_inline_scalar(ScalarType::Bool, buf, pos, mode)? {
@@ -10301,16 +10313,6 @@ fn read_inline_scalar(
             let vb = take(buf, pos, ty.width_bytes())?;
             Ok(Value::Date(decode_int(ty, vb) as i32))
         }
-        ScalarType::Time => {
-            // 8-byte µs since midnight, a timestamp's codec; outside 0..=24:00:00 is corrupt
-            // (spec/design/time.md §5).
-            let vb = take(buf, pos, ty.width_bytes())?;
-            let t = decode_int(ty, vb);
-            if !crate::time::is_valid_time(t) {
-                return Err(corrupt("time value out of range"));
-            }
-            Ok(Value::Time(t))
-        }
         ScalarType::Interval => {
             // Fixed 16-byte body: i32 months + i32 days + i64 micros, big-endian (no sign-flip).
             let months = i32::from_be_bytes(
@@ -10343,17 +10345,10 @@ fn read_inline_scalar(
 }
 
 /// The value of an integer-class scalar `s` whose body decodes to `n` (layout-classes.md §3): the
-/// value kind is the type's, the payload the integer itself. A `time` outside 0..=24:00:00 is
-/// corrupt, as the scalar value codec rejects it (spec/design/time.md §5).
+/// value kind is the type's, the payload the integer itself.
 fn int_class_value(s: ScalarType, n: i64) -> Result<Value> {
     Ok(match s {
         ScalarType::Date => Value::Date(n as i32),
-        ScalarType::Time => {
-            if !crate::time::is_valid_time(n) {
-                return Err(corrupt("time value out of range"));
-            }
-            Value::Time(n)
-        }
         ScalarType::Timestamp => Value::Timestamp(n),
         ScalarType::Timestamptz => Value::Timestamptz(n),
         _ => Value::Int(n),
@@ -12836,7 +12831,9 @@ mod tests {
         use crate::time::MICROS_PER_DAY;
         let col_types = vec![
             ColType::Scalar(ScalarType::Int32),
-            ColType::Array(Box::new(ColType::Scalar(ScalarType::Time))),
+            ColType::Array(Box::new(ColType::Host(crate::host_type::HostUse::of(
+                crate::host_type::time_entry().clone(),
+            )))),
         ];
         let shape = Arc::new(LeafShape::table(col_types.clone(), &[0]));
         let hour = 3_600_000_000i64;

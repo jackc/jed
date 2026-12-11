@@ -49,6 +49,7 @@ import {
 } from "./engine_codec.ts";
 import { ENGINE_CODEC_ROWS } from "./kernels_gen.ts";
 import type { Value } from "./value.ts";
+import type { TypeMod } from "./ast.ts";
 import type { ResolvedType } from "./executor.ts";
 import type { OperDef } from "./opdef.ts";
 import type { Decimal } from "./decimal.ts";
@@ -389,6 +390,12 @@ export type Preload = {
   sessionInput?: SessionInput;
   castIdentityBare?: boolean;
   castRefusal?: SqlState;
+  // Its codec's literal, stored-range and typmod rules (EngineCodec.selectLiteral, storedValid,
+  // inlineTypmod, declTypmod).
+  selectLiteral?: boolean;
+  storedValid?: (v: bigint) => boolean;
+  inlineTypmod?: (v: Value, tm: TypmodParts) => Value;
+  declTypmod?: (tm: TypeMod) => TypmodParts;
   typmod?: PreloadedTypmod;
 };
 
@@ -476,6 +483,15 @@ export class HostTypeEntry {
   readonly sessionInput: SessionInput | null;
   readonly castIdentityBare: boolean;
   readonly castRefusal: SqlState | null;
+  // selectLiteral and storedValid are its codec's (EngineCodec): a bare string literal an INSERT ...
+  // SELECT list projects adapts to it, and the range its stored integer-class body must hold.
+  readonly selectLiteral: boolean;
+  readonly storedValid: ((v: bigint) => boolean) | null;
+  // inlineTypmod is its codec's rule applying a declared typmod to an inline value (time(p)'s
+  // rounding), and declTypmodIn its declared-typmod rule; null for a type whose typmod is applied
+  // elsewhere or that takes none.
+  readonly inlineTypmod: ((v: Value, tm: TypmodParts) => Value) | null;
+  readonly declTypmodIn: ((tm: TypeMod) => TypmodParts) | null;
   // The preloaded jsonb's input and output (layout-classes.md §13.7 7j; null otherwise): its values
   // stay inline ({kind: "jsonb"}), and no host type claims the class, so they have no API type.
   readonly jsonbInput: ((text: string) => JsonNode) | null;
@@ -601,6 +617,10 @@ export class HostTypeEntry {
     this.sessionInput = preload?.sessionInput ?? null;
     this.castIdentityBare = preload?.castIdentityBare === true;
     this.castRefusal = preload?.castRefusal ?? null;
+    this.selectLiteral = preload?.selectLiteral === true;
+    this.storedValid = preload?.storedValid ?? null;
+    this.inlineTypmod = preload?.inlineTypmod ?? null;
+    this.declTypmodIn = preload?.declTypmod ?? null;
     this.kind = layout.kind;
     this.key = key;
     this.customKey = layout.kind === HOST_KIND_CUSTOM_KEY;
@@ -682,11 +702,31 @@ export class HostTypeEntry {
   }
 
   // selectLiteralAdapts reports a type a bare string literal in an INSERT ... SELECT list adapts to
-  // (grammar.md §24): every host type and every built-in entry with a class codec, but not an inline
-  // one (json, jsonb, jsonpath: builtin-registration.md §3.6 item 5), which takes it as text and is
-  // 42804, as its scalar was.
+  // (grammar.md §24): every host type and every built-in entry with a class codec, and an inline one
+  // whose codec says so (the datetime types); any other inline one (json, jsonb, jsonpath:
+  // builtin-registration.md §3.6 item 5) takes it as text and is 42804, as its scalar was.
   selectLiteralAdapts(): boolean {
-    return !this.inline;
+    return !this.inline || this.selectLiteral;
+  }
+
+  // declTypmod validates a typmod declared on a built-in with no scalar member by its codec's rule
+  // (time(p): 0..6, reduced to 6 above); 0A000 for a type that takes none.
+  declTypmod(tm: TypeMod): TypmodParts {
+    if (this.declTypmodIn === null || this.inlineTypmod === null) {
+      throw engineError(
+        "feature_not_supported",
+        "a type modifier is not supported for type " + this.name,
+      );
+    }
+    return this.declTypmodIn(tm);
+  }
+
+  // applyInlineTypmod applies a declared typmod tm to a built-in's inline value v by its codec's rule
+  // (time(p) rounds, time.md §4); v unchanged when the type has none or tm is empty.
+  applyInlineTypmod(v: Value, tm: TypmodParts | null): Value {
+    if (this.inlineTypmod === null || tm === null) return v;
+    if (tm.decimal === null && tm.varcharLen === null && tm.temporal === null) return v;
+    return this.inlineTypmod(v, tm);
   }
 
   // keyable reports a type with a key encoding: a comparable one, but not one of the jsonb class,
@@ -730,6 +770,10 @@ export class HostTypeEntry {
             ...(this.sessionInput !== null ? { sessionInput: this.sessionInput } : {}),
             ...(this.castIdentityBare ? { castIdentityBare: true } : {}),
             ...(this.castRefusal !== null ? { castRefusal: this.castRefusal } : {}),
+            ...(this.selectLiteral ? { selectLiteral: true } : {}),
+            ...(this.storedValid !== null ? { storedValid: this.storedValid } : {}),
+            ...(this.inlineTypmod !== null ? { inlineTypmod: this.inlineTypmod } : {}),
+            ...(this.declTypmodIn !== null ? { declTypmod: this.declTypmodIn } : {}),
             ...(this.typmodPacking !== null ? { typmod: this.typmodPacking } : {}),
           }
         : null,
@@ -982,11 +1026,22 @@ export const I64_HOST: HostTypeEntry = builtinEntry("i64");
 // DATE_HOST, TIME_HOST, TIMESTAMP_HOST and TIMESTAMPTZ_HOST are the preloaded temporal types
 // (layout-classes.md §13.7 7c, host-types.md §2.2): date of class int32, time, timestamp and
 // timestamptz of class int64, persisted as stable type codes 16, 24, 9 and 10. Their values stay
-// inline ({kind: "date"}, {kind: "time"}, {kind: "timestamp"}, {kind: "timestamptz"}).
+// inline ({kind: "date"}, {kind: "time"}, {kind: "timestamp"}, {kind: "timestamptz"}); time has no
+// scalar member (builtin-registration.md §3.6 item 5): its entry alone, its values of its codec's
+// inline kind, its column the int64 class's carrier with the entry.
 export const DATE_HOST: HostTypeEntry = builtinEntry("date");
 export const TIME_HOST: HostTypeEntry = builtinEntry("time");
 export const TIMESTAMP_HOST: HostTypeEntry = builtinEntry("timestamp");
 export const TIMESTAMPTZ_HOST: HostTypeEntry = builtinEntry("timestamptz");
+
+// TIME_RT is time's resolved type: its preloaded entry, as json's is (builtin-registration.md §3.6
+// item 5).
+export const TIME_RT: ResolvedType = { kind: "host", t: TIME_HOST };
+
+// rtIsTime reports the resolved time type: its preloaded entry.
+export function rtIsTime(t: ResolvedType): boolean {
+  return t.kind === "host" && t.t === TIME_HOST;
+}
 
 // BOOL_HOST is the preloaded `boolean` (layout-classes.md §13.7 7d, host-types.md §2.2): class bool,
 // persisted as stable type code 5. Its values stay inline ({kind: "bool"}).
@@ -1090,8 +1145,6 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
       return I64_HOST;
     case "date":
       return DATE_HOST;
-    case "time":
-      return TIME_HOST;
     case "timestamp":
       return TIMESTAMP_HOST;
     case "timestamptz":
@@ -1122,7 +1175,9 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
 export function preloadedNamed(name: string): HostTypeEntry | null {
   for (const b of BUILTIN_TYPES) {
     const e = b.entry;
-    if (e !== null && e.scalar === null && e.name === name) return e;
+    if (e !== null && e.scalar === null && (e.name === name || b.row.aliases.includes(name))) {
+      return e;
+    }
   }
   return null;
 }
@@ -1472,6 +1527,31 @@ export function storedHostValue(e: HostTypeEntry, body: Uint8Array): Value {
   return { kind: e.valueKind, text } as Value;
 }
 
+// storedIntValueOf is the value of an integer read from storage for a column of e, an integer-class
+// type with no scalar member: a built-in's inline value of its codec's kind (time's {kind: "time"}),
+// its stored body checked against its codec's range (XX001, time.md §5), or a host value
+// (hostIntValueOf).
+export function storedIntValueOf(e: HostTypeEntry, n: bigint): Value {
+  if (e.valueKind === null) return hostIntValueOf(e, n);
+  if (e.storedValid !== null && !e.storedValid(n)) {
+    throw engineError("data_corrupted", `${e.name} value out of range`);
+  }
+  return inlineIntValue(e, n);
+}
+
+// intEntryValue is the value of n under e, an integer-class type on the host path: a built-in's
+// inline value of its codec's kind (time's), or a host value (hostIntValueOf).
+export function intEntryValue(e: HostTypeEntry, n: bigint): Value {
+  return e.valueKind === null ? hostIntValueOf(e, n) : inlineIntValue(e, n);
+}
+
+// inlineIntValue is the inline value of an integer-class built-in with no scalar member: its codec's
+// kind over n (time's {kind: "time"}; builtin-registration.md §3.6 item 5).
+export function inlineIntValue(e: HostTypeEntry, n: bigint): Value {
+  if (e.valueKind === "time") return { kind: "time", micros: n };
+  throw new Error(`BUG: no integer inline value kind for ${e.name}`);
+}
+
 // hostIntValueOf builds a value of an integer-class host type: the integer, as an i64's is, and the
 // entry.
 export function hostIntValueOf(e: HostTypeEntry, n: bigint): HostValue {
@@ -1779,11 +1859,11 @@ export function parseTypeInput(e: HostTypeEntry, text: string): Value {
   if (e.intervalInput !== null) return { kind: "interval", iv: e.intervalInput(text) };
   const n = e.intInput!(text);
   e.checkInt(n);
+  // An integer-class built-in with no scalar member (time) keeps its codec's inline kind.
+  if (e.valueKind !== null) return inlineIntValue(e, n);
   switch (e.scalar) {
     case "date":
       return { kind: "date", days: n };
-    case "time":
-      return { kind: "time", micros: n };
     case "timestamp":
       return { kind: "timestamp", micros: n };
     case "timestamptz":
@@ -2149,6 +2229,10 @@ function newEntry(
       ...(codec.sessionInput !== null ? { sessionInput: codec.sessionInput } : {}),
       ...(codec.castIdentityBare ? { castIdentityBare: true } : {}),
       ...(codec.castRefusal !== null ? { castRefusal: codec.castRefusal } : {}),
+      ...(codec.selectLiteral ? { selectLiteral: true } : {}),
+      ...(codec.storedValid !== null ? { storedValid: codec.storedValid } : {}),
+      ...(codec.inlineTypmod !== null ? { inlineTypmod: codec.inlineTypmod } : {}),
+      ...(codec.declTypmod !== null ? { declTypmod: codec.declTypmod } : {}),
       ...(codec.typmod !== null ? { typmod: codec.typmod } : {}),
     },
     key,

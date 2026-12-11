@@ -589,7 +589,9 @@ fn compile_atom<'a>(
                     }
                     // A temporal element of the column's own type: every value of it has a body.
                     (ElemCodec::Fixed(_), Value::Date(_)) => scalar == ScalarType::Date,
-                    (ElemCodec::Fixed(_), Value::Time(_)) => scalar == ScalarType::Time,
+                    (ElemCodec::Fixed(_), Value::Time(_)) => {
+                        matches!(&**elem_ty, ColType::Host(h) if h.entry.is_time())
+                    }
                     (ElemCodec::Fixed(_), Value::Timestamp(_)) => scalar == ScalarType::Timestamp,
                     (ElemCodec::Fixed(_), Value::Timestamptz(_)) => {
                         scalar == ScalarType::Timestamptz

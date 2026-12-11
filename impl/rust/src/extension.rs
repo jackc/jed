@@ -1396,7 +1396,6 @@ impl HostFunction {
             ScalarType::Date => Value::Date(n as i32),
             ScalarType::Timestamp => Value::Timestamp(n),
             ScalarType::Timestamptz => Value::Timestamptz(n),
-            ScalarType::Time => Value::Time(n),
             _ => Value::Int(n),
         })
     }
@@ -2233,6 +2232,7 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
                 Value::JsonPath(_) => {
                     h.preloaded && h.name == crate::host_type::jsonpath_entry().name
                 }
+                Value::Time(_) => h.preloaded && h.name == crate::host_type::time_entry().name,
                 _ => false,
             };
         }
@@ -2253,7 +2253,6 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
         Value::Timestamp(_) => ty == ScalarType::Timestamp,
         Value::Timestamptz(_) => ty == ScalarType::Timestamptz,
         Value::Date(_) => ty == ScalarType::Date,
-        Value::Time(_) => ty == ScalarType::Time,
         Value::Interval(_) => ty == ScalarType::Interval,
         // Host scalar functions declare a scalar result; a container/unfetched value never matches.
         Value::Composite(_)
@@ -2266,6 +2265,7 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
         | Value::Json(_)
         | Value::Jsonb(_)
         | Value::JsonPath(_)
+        | Value::Time(_)
         | Value::Unfetched(_) => false,
     }
 }

@@ -1496,8 +1496,8 @@ mod tests {
             ("+", rt(S::Float32), rt(S::Float32), "float_add"),
             ("=", rt(S::Int16), null.clone(), "integer_eq"),
             ("=", uuid.clone(), uuid.clone(), "uuid_eq"),
-            ("-", rt(S::Time), null.clone(), "time_sub"),
-            ("+", null.clone(), rt(S::Time), "ambiguous"),
+            ("-", ResolvedType::time(), null.clone(), "time_sub"),
+            ("+", null.clone(), ResolvedType::time(), "ambiguous"),
             ("+", rt(S::Interval), null.clone(), "interval_add"),
             ("*", rt(S::Interval), null.clone(), "interval_mul"),
             // The i32 factor's implicit cast to f64.

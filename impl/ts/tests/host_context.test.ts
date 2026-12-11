@@ -377,6 +377,49 @@ test("a registered cast stays strict", () => {
   assert.equal(renderRows(rowsOf(s, "SELECT nz_bool(v) FROM t WHERE id = 1")), '[["true"]]');
 });
 
+// A host type's registered cast into time, a built-in with no scalar member (builtin-registration.md
+// §7 step 6c item 5): the cast's function runs, and a time(p) target then rounds its result, as the
+// built-in cast to that modifier does (host-types.md §5.2). Mirrors Go's TestHostCastIntoTime.
+test("a registered cast into time applies, then the typmod", () => {
+  const b = new EnvironmentBuilder();
+  b.registerType({
+    name: "small",
+    componentId: "test/small",
+    class: "int16",
+    input: (text: string): bigint => BigInt(text.replace(/^\$/, "")),
+    output: (v: bigint): string => `$${v}`,
+  });
+  b.registerFunction({
+    name: "small_time",
+    argTypes: ["small"],
+    result: "time",
+    volatility: "immutable",
+    kernel: (_ctx, a) => ({
+      kind: "time",
+      micros: (a[0] as { int: bigint }).int * 1_000_000n + 123_456n,
+    }),
+  });
+  b.registerCast({
+    source: "small",
+    target: "time",
+    function: "small_time",
+    context: "assignment",
+  });
+  const s = dbExt(b.build(), [
+    "CREATE TABLE t (id i64 PRIMARY KEY, v small, w time(2))",
+    "INSERT INTO t VALUES (1, '$3', NULL), (2, NULL, NULL)",
+  ]);
+  assert.equal(
+    renderRows(rowsOf(s, "SELECT CAST(v AS time), v::time(1), v::time(0) FROM t ORDER BY id")),
+    '[["00:00:03.123456","00:00:03.1","00:00:03"],["NULL","NULL","NULL"]]',
+  );
+  // The assignment cast, then the column's typmod.
+  assert.equal(
+    renderRows(rowsOf(s, "UPDATE t SET w = v RETURNING w")),
+    '[["00:00:03.12"],["NULL"]]',
+  );
+});
+
 // batchRun is a statement's rows (or affected count) + cost, or its error code + message.
 function batchRun(s: Session, sql: string): string {
   try {

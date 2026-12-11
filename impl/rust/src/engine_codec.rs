@@ -15,10 +15,10 @@ use crate::format::type_directory::{
     DECIMAL_TYPMOD, INTERVAL_TYPMOD, LENGTH_TYPMOD, PRECISION_TYPMOD, TypmodPacking,
 };
 use crate::host_type::{
-    DecimalInput, DecimalOutput, FloatInput, FloatOutput, HostBoolInput, HostBoolOutput,
-    HostIntInput, HostIntOutput, HostTypeInput, HostTypeOutput, InlineKind, IntervalInput,
-    IntervalOutput, JsonbInput, JsonbOutput, SessionInput, StringInput, StringOutput,
-    WidthOfTypmod,
+    DecimalInput, DecimalOutput, DeclTypmod, FloatInput, FloatOutput, HostBoolInput,
+    HostBoolOutput, HostIntInput, HostIntOutput, HostTypeInput, HostTypeOutput, InlineKind,
+    InlineTypmod, IntervalInput, IntervalOutput, JsonbInput, JsonbOutput, SessionInput,
+    StoredValid, StringInput, StringOutput, WidthOfTypmod,
 };
 use crate::kernels_gen::{ENGINE_CODEC_ROWS, EngineCodecRow};
 use crate::sqlstate::SqlState;
@@ -59,6 +59,20 @@ pub(crate) struct EngineCodec {
     /// The SQLSTATE of a cast into the type from a source with no cast: `None` for jed's
     /// forbidden-cast 42804, or PostgreSQL's 42846 (jsonpath.md §1).
     pub(crate) cast_refusal: Option<SqlState>,
+    /// A bare string literal an `INSERT ... SELECT` list projects adapts to a column of the type,
+    /// read by its input when the statement is analyzed (grammar.md §24) — the datetime codecs'. A
+    /// built-in type whose codec does not say so takes the literal as text (42804) when its values
+    /// are inline (`json`, `jsonb`, `jsonpath`), as PostgreSQL's unknown literal does not.
+    pub(crate) select_literal: bool,
+    /// The range a stored integer-class body of a built-in's inline values must hold, checked on read
+    /// (`XX001`): `time`'s `0 ..= 24:00:00` (time.md §5); `None` for every other codec.
+    pub(crate) stored_valid: Option<StoredValid>,
+    /// Applies a declared typmod to a built-in's inline value: `time(p)` rounds to the precision
+    /// (time.md §4); `None` for every other codec.
+    pub(crate) inline_typmod: Option<InlineTypmod>,
+    /// Validates a declared typmod of a built-in with no scalar member (`time(p)`) by the codec's
+    /// typmod rule; `None` for a codec whose types read theirs elsewhere.
+    pub(crate) decl_typmod: Option<DeclTypmod>,
     pub(crate) jsonb_input: Option<JsonbInput>,
     pub(crate) jsonb_output: Option<JsonbOutput>,
     pub(crate) decimal_input: Option<DecimalInput>,
@@ -144,6 +158,10 @@ fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
         session_input: None,
         cast_identity_bare: false,
         cast_refusal: None,
+        select_literal: false,
+        stored_valid: None,
+        inline_typmod: None,
+        decl_typmod: None,
         jsonb_input: None,
         jsonb_output: None,
         decimal_input: None,
@@ -160,7 +178,10 @@ fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
             c.packing = Some(DECIMAL_TYPMOD);
             c.width_of_typmod = Some(crate::host_type::decimal_width_of_typmod);
         }
-        "precision" => c.packing = Some(PRECISION_TYPMOD),
+        "precision" => {
+            c.packing = Some(PRECISION_TYPMOD);
+            c.decl_typmod = Some(decl_precision_typmod);
+        }
         "interval" => c.packing = Some(INTERVAL_TYPMOD),
         _ => {}
     }
@@ -218,6 +239,7 @@ fn bind_codec_code(c: &mut EngineCodec) {
         "timestamp_io" => {
             c.int_input = Some(Arc::new(crate::timestamp::parse_timestamp));
             c.int_output = Some(Arc::new(crate::timestamp::render_timestamp));
+            c.select_literal = true;
         }
         "timestamptz_io" => {
             // timestamptz_in / timestamptz_out at the type level read no environment, so they take
@@ -227,10 +249,12 @@ fn bind_codec_code(c: &mut EngineCodec) {
                 crate::timestamp::parse_timestamptz(text, &crate::timezone::ZoneRef::Fixed(0))
             }));
             c.int_output = Some(Arc::new(crate::timestamp::render_timestamptz));
+            c.select_literal = true;
         }
         "interval_io" => {
             c.interval_input = Some(Arc::new(crate::interval::parse_interval));
             c.interval_output = Some(Arc::new(crate::interval::render_interval));
+            c.select_literal = true;
         }
         "float32_io" => {
             // float4in carried widened; float4out narrows it back (float.md §4, §9).
@@ -249,10 +273,17 @@ fn bind_codec_code(c: &mut EngineCodec) {
             }));
             // A date value is an i32 day count; the output takes it widened.
             c.int_output = Some(Arc::new(|v: i64| crate::date::render_date(v as i32)));
+            c.select_literal = true;
         }
         "time_io" => {
+            // A built-in time's values keep their inline kind (`Value::Time`), stored as the int64
+            // class's body, which must hold a time of day (time.md §5).
             c.int_input = Some(Arc::new(crate::time::parse_time));
             c.int_output = Some(Arc::new(crate::time::render_time));
+            c.value_kind = Some(InlineKind::Time);
+            c.stored_valid = Some((0, crate::time::MICROS_PER_DAY));
+            c.select_literal = true;
+            c.inline_typmod = Some(time_inline_typmod);
         }
         "json_io" => {
             // json_in keeps the text verbatim once it is well formed (json.md §4).
@@ -285,6 +316,27 @@ fn bind_codec_code(c: &mut EngineCodec) {
             c.cast_refusal = Some(SqlState::CannotCoerce);
         }
         _ => {}
+    }
+}
+
+/// The precision rule's declared typmod (`time(p)`, `timestamp(p)`): `0..6`.
+fn decl_precision_typmod(tm: &crate::ast::TypeMod) -> Result<crate::executor::Typmod> {
+    Ok(crate::executor::Typmod {
+        temporal: Some(crate::executor::validate_temporal_typmod(tm)?),
+        ..crate::executor::Typmod::NONE
+    })
+}
+
+/// `time(p)` over a time value: round to the precision (time.md §4).
+fn time_inline_typmod(
+    v: crate::value::Value,
+    tm: &crate::executor::Typmod,
+) -> Result<crate::value::Value> {
+    match v {
+        crate::value::Value::Time(t) if tm.temporal.is_some() => Ok(crate::value::Value::Time(
+            crate::executor::adjust_time_typmod(t, tm.temporal),
+        )),
+        v => Ok(v),
     }
 }
 

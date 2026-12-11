@@ -2076,6 +2076,19 @@ fn value_typmod_holds(
             .iter()
             .zip(vals.iter())
             .all(|(f, fv)| value_typmod_holds(&f.ty, Typmod::of_col_field(f), fv, &f.name, iz)),
+        // A built-in with no scalar member whose codec applies its own typmod (`time(p)`): as a
+        // scalar's, the store's rounding must leave the value's bytes as they are.
+        (ColType::Host(e), _) if e.entry.inline_typmod.is_some() => {
+            if tm == Typmod::NONE {
+                return true;
+            }
+            match e.entry.apply_inline_typmod(v.clone(), &tm) {
+                Ok(stored) => {
+                    crate::format::encode_value(ct, v) == crate::format::encode_value(ct, &stored)
+                }
+                Err(_) => false,
+            }
+        }
         // A host typmod (host-types.md §2.5): the store's typmod_apply (explicit false) must succeed
         // and leave the value as it is. An unavailable type is the column's skip, not this check's.
         (ColType::Host(e), Value::Host(_)) => {

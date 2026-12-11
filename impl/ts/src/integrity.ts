@@ -118,7 +118,6 @@ import { indexUnparsed } from "./unparsed.ts";
 import {
   adjustIntervalTypmod,
   adjustTimestampTypmod,
-  adjustTimeTypmod,
   coerceDecimal,
   coerceVarcharStore,
   coerceBpcharStore,
@@ -2040,6 +2039,20 @@ function valueTypmodHolds(
     });
   }
   if (ct.kind !== "scalar") return true;
+  if (ct.host !== undefined && ct.host.inlineTypmod !== null) {
+    // A built-in with no scalar member whose codec applies its own typmod (time(p)): as a scalar's,
+    // the store's rounding must leave the value's bytes as they are.
+    const tm = { decimal, varcharLen, temporal };
+    if (decimal === null && varcharLen === null && temporal === null) return true;
+    let stored: Value;
+    try {
+      stored = ct.host.applyInlineTypmod(v, tm);
+    } catch (e) {
+      if (evalFatal(e)) throw e;
+      return false;
+    }
+    return compareBytes(encodeValue(ct, v), encodeValue(ct, stored)) === 0;
+  }
   if (ct.host !== undefined) {
     // A host typmod (host-types.md §2.5): the store's typmod_apply (explicit false) must succeed
     // and leave the value as it is. An unavailable type is the column's skip, not this check's.
@@ -2077,11 +2090,6 @@ function valueTypmodHolds(
       case "interval":
         if (temporal === null) return true;
         out = intervalValue(adjustIntervalTypmod(v.iv, temporal));
-        break;
-      // A time(p) value is rounded to p digits (time.md §4).
-      case "time":
-        if (temporal === null) return true;
-        out = { kind: "time", micros: adjustTimeTypmod(v.micros, temporal) };
         break;
       default:
         return true;

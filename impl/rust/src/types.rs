@@ -51,10 +51,6 @@ pub enum ScalarType {
     /// type code 23) whose trailing spaces are insignificant to comparison, hashing and keys. The
     /// `char(n)` length lives in the column's `varchar_len`, as `varchar(n)`'s does.
     Bpchar,
-    /// A time of day — i64 microseconds since midnight, `0 ..= 24:00:00` (spec/design/time.md). A
-    /// `timestamp` for every byte rule (on-disk type code 24, the 8-byte body, the precision typmod
-    /// slot, the i64 key encoding), but its own family.
-    Time,
     /// No type: the storage carrier of the `bytes(n)` layout class (host-types.md §8: n raw bytes,
     /// compared by unsigned byte order), the scalar a use stores through when it stores in that
     /// class — the preloaded `uuid`'s or a host type's (builtin-registration.md §3.6 item 5). It
@@ -101,7 +97,6 @@ impl ScalarType {
             ScalarType::Float64 => "f64",
             ScalarType::Date => "date",
             ScalarType::Bpchar => "bpchar",
-            ScalarType::Time => "time",
             // A class carrier is no type; its name is its class's.
             ScalarType::CarrierBytes => "bytes",
             ScalarType::CarrierVarbytes => "varbytes",
@@ -128,7 +123,6 @@ impl ScalarType {
             ScalarType::Float64 => "float8_ops",
             ScalarType::Date => "date_ops",
             ScalarType::Bpchar => "bpchar_ops",
-            ScalarType::Time => "time_ops",
             // A class carrier names no type and so no class; `uuid_ops` and `bytea_ops` are named
             // by the scalarless types themselves (builtin-registration.md §3.6 item 5).
             ScalarType::CarrierBytes | ScalarType::CarrierVarbytes | ScalarType::CarrierJsonb => {
@@ -169,9 +163,6 @@ impl ScalarType {
             // spellings are type-grammar keywords the parser turns into `bpchar` with a length, so
             // a quoted "char" reaches here as an unknown name.
             "bpchar" => Some(ScalarType::Bpchar),
-            // The time-of-day type (time.md). `time with time zone` / `timetz` are not implemented
-            // (a maintainer decision) — the type-name resolver reports them 0A000.
-            "time" | "time without time zone" => Some(ScalarType::Time),
             _ => None,
         }
     }
@@ -241,11 +232,6 @@ impl ScalarType {
     /// Whether this is the `date` (calendar date) type.
     pub fn is_date(self) -> bool {
         matches!(self, ScalarType::Date)
-    }
-
-    /// Whether this is the `time` (time of day) type.
-    pub fn is_time(self) -> bool {
-        matches!(self, ScalarType::Time)
     }
 
     /// Whether this scalar has an order-preserving **key** encoding (spec/design/encoding.md §2): a
@@ -330,8 +316,7 @@ impl ScalarType {
             | ScalarType::Interval
             | ScalarType::Float32
             | ScalarType::Float64
-            | ScalarType::Date
-            | ScalarType::Time => {
+            | ScalarType::Date => {
                 unreachable!(
                     "text/boolean/decimal/bytea/uuid/timestamp/interval/float/date/json/jsonb have no integer range"
                 )
@@ -357,8 +342,7 @@ impl ScalarType {
             | ScalarType::Interval
             | ScalarType::Float32
             | ScalarType::Float64
-            | ScalarType::Date
-            | ScalarType::Time => {
+            | ScalarType::Date => {
                 unreachable!(
                     "text/boolean/decimal/bytea/uuid/timestamp/interval/float/date/json/jsonb have no integer range"
                 )
@@ -389,8 +373,7 @@ impl ScalarType {
             | ScalarType::Timestamp
             | ScalarType::Timestamptz
             | ScalarType::Interval
-            | ScalarType::Date
-            | ScalarType::Time => {
+            | ScalarType::Date => {
                 unreachable!(
                     "text/boolean/decimal/bytea/uuid/timestamp/interval/date/json/jsonb have no promotion rank"
                 )
@@ -404,7 +387,7 @@ impl ScalarType {
     }
 
     /// Every scalar member (no class carrier), for exhaustive iteration.
-    pub const fn all() -> [ScalarType; 14] {
+    pub const fn all() -> [ScalarType; 13] {
         [
             ScalarType::Int16,
             ScalarType::Int32,
@@ -419,7 +402,6 @@ impl ScalarType {
             ScalarType::Float64,
             ScalarType::Date,
             ScalarType::Bpchar,
-            ScalarType::Time,
         ]
     }
 
@@ -798,8 +780,9 @@ impl Type {
     pub fn is_date(&self) -> bool {
         matches!(self, Type::Scalar(s) if s.is_date())
     }
+    /// Whether this is the `time` type, its preloaded entry (builtin-registration.md §3.6 item 5).
     pub fn is_time(&self) -> bool {
-        matches!(self, Type::Scalar(s) if s.is_time())
+        matches!(self, Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.is_time()))
     }
     pub fn is_interval(&self) -> bool {
         matches!(self, Type::Scalar(s) if s.is_interval())

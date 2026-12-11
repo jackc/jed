@@ -5712,7 +5712,6 @@ pub(crate) fn resolved_to_key_type(rt: &ResolvedType) -> Option<Type> {
         ResolvedType::Timestamptz => Type::Scalar(ScalarType::Timestamptz),
         ResolvedType::Interval => Type::Scalar(ScalarType::Interval),
         ResolvedType::Date => Type::Scalar(ScalarType::Date),
-        ResolvedType::Time => Type::Scalar(ScalarType::Time),
         ResolvedType::Array(elem) => {
             let et = resolved_to_key_type(elem)?;
             if !is_keyable_scalar(&et) && !et.is_enum() && !et.is_host() {
@@ -6489,8 +6488,7 @@ pub(crate) fn encode_key_value(
         | ScalarType::Int64
         | ScalarType::Timestamp
         | ScalarType::Timestamptz
-        | ScalarType::Date
-        | ScalarType::Time => Ok(encode_int(ty, n)),
+        | ScalarType::Date => Ok(encode_int(ty, n)),
         _ => Err(key_kind_mismatch()),
     };
     Ok(match value {
@@ -6619,9 +6617,10 @@ pub(crate) fn encode_typed_key(
         _ => match ty {
             Type::Scalar(s) => encode_key_value(*s, value, coll),
             // A host value keys by the class of the use it keys into (layout-classes.md §13.7 7i).
+            // A built-in's inline value (uuid's, bytea's, time's) keys by its class's key scalar.
             Type::Host(h) => match value {
                 Value::Host(hv) => hv.key_in(&h.layout),
-                _ => encode_key_value(ScalarType::CarrierVarbytes, value, coll),
+                _ => encode_key_value(h.layout.key_scalar(), value, coll),
             },
             _ => Err(key_kind_mismatch()),
         },
@@ -6667,7 +6666,8 @@ pub(crate) fn encode_key_ct(
         (ColType::Enum(_), Value::Enum(e)) => Ok(encode_enum_key(e)),
         // A host value keys by the class of the use it keys into (layout-classes.md §13.7 7i).
         (ColType::Host(u), Value::Host(h)) => h.key_in(&u.layout),
-        (ColType::Host(_), _) => encode_key_value(ScalarType::CarrierVarbytes, value, coll),
+        // A built-in's inline value (uuid's, bytea's, time's) keys by its class's key scalar.
+        (ColType::Host(u), _) => encode_key_value(u.layout.key_scalar(), value, coll),
         (ColType::Scalar(_) | ColType::FixedDecimal { .. }, _) => {
             encode_key_value(ct.scalar(), value, coll)
         }
@@ -6764,7 +6764,7 @@ fn encode_host_array_key(
 ) -> Result<Vec<u8>> {
     encode_array_key_by(a, |v| match v {
         Value::Host(h) => h.key_in(layout),
-        v => encode_key_value(ScalarType::CarrierVarbytes, v, coll),
+        v => encode_key_value(layout.key_scalar(), v, coll),
     })
 }
 
@@ -7531,7 +7531,11 @@ pub(crate) fn const_source(
         RExpr::ConstTimestamp(m) if pk_type.is_timestamp() => Some(BoundSrc::Timestamp(*m)),
         RExpr::ConstTimestamptz(m) if pk_type.is_timestamptz() => Some(BoundSrc::Timestamp(*m)),
         RExpr::ConstDate(d) if pk_type.is_date() => Some(BoundSrc::Date(*d)),
-        RExpr::ConstTime(t) if pk_type.is_time() => Some(BoundSrc::Time(*t)),
+        // A time constant pairs only with a time key, which seeks by its class's carrier
+        // (builtin-registration.md §3.6 item 5).
+        RExpr::ConstTime(t) if pk_type == crate::host_type::time_entry().carrier() => {
+            Some(BoundSrc::Time(*t))
+        }
         RExpr::ConstText(s) if pk_type.is_text() => Some(BoundSrc::Text(s.clone())),
         // A bpchar key holds the stripped value, so the probe is the stripped string (§2.18).
         RExpr::ConstBpchar(s) if pk_type.is_bpchar() => {

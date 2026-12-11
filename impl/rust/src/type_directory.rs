@@ -362,19 +362,21 @@ impl DirWriter<'_> {
                     e.layout.width,
                 );
             }
-            Type::Host(h) => self.host_ref(out, h),
+            Type::Host(h) => self.host_ref(out, h, tm),
             _ => unreachable!("a type reference to a non-scalar type"),
         }
     }
 
     /// Append a host type reference (a preloaded body-held type, a registered type or a placeholder).
-    fn host_ref(self, out: &mut Vec<u8>, h: &HostTypeRef) {
+    /// A preloaded type with no scalar member writes its declared typmod `tm` packed as a scalar's
+    /// (`time(p)`); a registered type its reference's.
+    fn host_ref(self, out: &mut Vec<u8>, h: &HostTypeRef, tm: TypmodParts) {
         if let Some(e) = h.entry.as_ref().filter(|e| e.preloaded()) {
             self.reference(
                 out,
                 &e.name,
                 || preloaded_ident(e),
-                -1,
+                e.typmod_of(tm),
                 e.layout.code,
                 e.layout.width,
             );
@@ -415,7 +417,11 @@ impl DirWriter<'_> {
             // §3.6 item 5), referenced as its column type is.
             SigType::Host(_) if t.scalarless_builtin().is_some() => {
                 let e = t.scalarless_builtin().expect("a scalarless built-in");
-                self.host_ref(out, &crate::host_type::HostTypeRef::of_entry(e));
+                self.host_ref(
+                    out,
+                    &crate::host_type::HostTypeRef::of_entry(e),
+                    (None, None, None),
+                );
             }
             SigType::Host(h) => self.reference(
                 out,

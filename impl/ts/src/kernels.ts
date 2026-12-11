@@ -2,7 +2,6 @@
 // 0 below low / count+1 at-or-above high, and the reversed (low > high) range. The bucket is an EXACT
 // truncated decimal quotient (all-positive in range, so trunc == floor). Returns the raw index (the
 // caller range-checks it to int4). count > 0 is checked by the caller.
-import { parseTime } from "./time.ts";
 import { Decimal, EXP_LIMIT, decimalFromParts } from "./decimal.ts";
 import { float32FromText } from "./float_input.ts";
 import {
@@ -19,7 +18,6 @@ import {
 } from "./executor.ts";
 import {
   adjustTimestampTypmod,
-  adjustTimeTypmod,
   assignmentError,
   castArrayTypmod,
   coerceStringToArray,
@@ -51,7 +49,7 @@ import {
   typeCanonicalName,
   typeHostEntry,
 } from "./types.ts";
-import { parseHost, parseTypeInputIn, rtInClass, rtIsBytea } from "./host_type.ts";
+import { parseHost, parseTypeInputIn, rtInClass, rtIsBytea, rtIsTime } from "./host_type.ts";
 import {
   setBoolInputHook,
   setDecimalIntervalHooks,
@@ -589,23 +587,31 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
       other.kind !== "timestamp" &&
       other.kind !== "timestamptz" &&
       other.kind !== "date" &&
-      other.kind !== "time"
+      !rtIsTime(other)
     )
       throw typeError("cannot compare a bpchar value with a value of a different type");
   }
   // time compares only within its own family (or with a bare NULL), by the µs count
   // (spec/design/time.md §5). A float / interval / timestamp / date partner reports its own family's
-  // message below (the Rust arm order); any other family is a time 42804 here.
-  if ((lt.kind === "time") !== (rt.kind === "time") && lt.kind !== "null" && rt.kind !== "null") {
-    const other = lt.kind === "time" ? rt : lt;
-    if (
-      other.kind !== "float" &&
-      other.kind !== "interval" &&
-      other.kind !== "timestamp" &&
-      other.kind !== "timestamptz" &&
-      other.kind !== "date"
-    )
-      throw typeError("cannot compare a time value with a value of a different type");
+  // message (the Rust arm order), named here because time is on the host path, whose arm below would
+  // name time; any other family is a time 42804.
+  const timeL = rtIsTime(lt);
+  const timeR = rtIsTime(rt);
+  if (timeL !== timeR && lt.kind !== "null" && rt.kind !== "null") {
+    const other = timeL ? rt : lt;
+    switch (other.kind) {
+      case "float":
+        throw typeError("cannot compare a float value with a value of a different type");
+      case "timestamp":
+      case "timestamptz":
+        throw typeError("cannot compare a timestamp value with a value of a different type");
+      case "date":
+        throw typeError("cannot compare a date value with a value of a different type");
+      case "interval":
+        throw typeError("cannot compare an interval value with a value of a different type");
+      default:
+        throw typeError("cannot compare a time value with a value of a different type");
+    }
   }
   // Boolean compares only with boolean (or NULL); boolean with a number/text is a mismatch.
   const boolL = lt.kind === "bool";
@@ -667,11 +673,6 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   if (ivL !== ivR && lt.kind !== "null" && rt.kind !== "null") {
     throw typeError("cannot compare an interval value with a value of a different type");
   }
-  const timeL = lt.kind === "time";
-  const timeR = rt.kind === "time";
-  if (timeL !== timeR && lt.kind !== "null" && rt.kind !== "null") {
-    throw typeError("cannot compare a time value with a value of a different type");
-  }
 }
 
 // isAdaptableOperand reports whether e is an adaptable operand — one that takes its type from its
@@ -708,11 +709,9 @@ export function ctxOf(t: ResolvedType): ScalarType | null {
   if (t.kind === "timestamptz") return "timestamptz";
   if (t.kind === "interval") return "interval";
   if (t.kind === "date") return "date";
-  // A time sibling offers its type so a string literal parses as a time (time.md §5).
-  if (t.kind === "time") return "time";
   // A preloaded type offers its scalar member, so a sibling literal or ARRAY[…] adapts to it as to a
-  // built-in type (host-types.md §2.2); a scalarless one (uuid, bytea, json, jsonb, jsonpath) and a
-  // registered host type offer none, a sibling adopting it through the host path.
+  // built-in type (host-types.md §2.2); a scalarless one (uuid, bytea, json, jsonb, jsonpath, time)
+  // and a registered host type offer none, a sibling adopting it through the host path.
   if (t.kind === "host") return t.t.preloaded() ? t.t.scalar : null;
   return null;
 }
@@ -1139,12 +1138,6 @@ export function coerceStringLiteral(
       return {
         node: { kind: "constDate", value: parseDate(s) },
         type: { kind: "date" },
-      };
-    // A time(p) target rounds the parsed value (time.md §4).
-    case "time":
-      return {
-        node: { kind: "constTime", value: adjustTimeTypmod(parseTime(s), temporal) },
-        type: { kind: "time" },
       };
     case "interval":
       return {
@@ -1649,7 +1642,6 @@ export function requireBool(t: ResolvedType, msg: string): void {
     t.kind === "timestamptz" ||
     t.kind === "interval" ||
     t.kind === "date" ||
-    t.kind === "time" ||
     t.kind === "range" ||
     t.kind === "host"
   ) {

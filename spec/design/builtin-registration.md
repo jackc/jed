@@ -38,7 +38,7 @@
 > all cores); item 4 (the class A hooks retire) is built in every core, the `FROM` hooks through
 > set-returning registrations included (2026-12-11; §7 step 6c item 4 lists the hooks retired and
 > those kept); item 5 (the non-role `scalarType` members retire, no format change) is built in every
-> core for `uuid`, `bytea`, `json`, `jsonb` and `jsonpath` and in Go for `time` (2026-12-11; §7 step 6c
+> core for `uuid`, `bytea`, `json`, `jsonb`, `jsonpath` and `time` (2026-12-11; §7 step 6c
 > item 5 inventories each member's uses and what replaced them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
@@ -736,7 +736,7 @@ so.
    (2026-12-11): each type is its entry alone, and the `bytes(n)`, `varbytes` and
    `jsonb` classes' carriers are carrier constants that name no type; `json`'s, `jsonb`'s and
    `jsonpath`'s values keep their inline kinds, which their codecs name, and `jsonpath`'s cast rules
-   are its codec's; *built (Go) for `time`* (2026-12-11), its values `ValTime` over an
+   are its codec's; *built in every core for `time`* (2026-12-11), its values its codec's kind over an
    `i64` column (§7 step 6c item 5).
 
 ### 3.7 Persistence
@@ -2591,6 +2591,36 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         field, a generated column, GIN and expression indexes, `ANALYZE`, `VALUES`/`ARRAY[$N]`/
         `CASE` parameters, casts and the file reopened — against 3f2ffa85b). The lanes are
         `BenchmarkDatetime*` (`datetime_bench_test.go`).
+
+        *Built (TS) for `time`* (2026-12-11, no format change): `"time"` leaves `ScalarType` and
+        `ResolvedType`; `time` is `{kind: "host"}` over its entry (`TIME_RT`), its values
+        `{kind: "time"}` through the codec's kind, its column the `i64` carrier with the entry. The
+        same four codec-bound properties, the cast block (`resolveCastToTime`, reached from
+        `resolveHostCast`, a host type's registered cast into `time` included), the type directory's
+        typmod, and the `CREATE TABLE AS`, default, integrity-check and `jed_columns` paths; a
+        `dateConvert` node names its target's value kind, `time` included. The TS layout rows carry
+        the `aliases` too. A scalarless inline entry's expression key (`encodeTypedKey`, `ANALYZE`'s
+        statistics) keys by its carrier. Every corpus record, cost, EXPLAIN text, parameter type,
+        error and file byte is unchanged against 1e3ecac04's TS sources (the same corpus, datetime,
+        `time` and record probes, a typmod and integrity-check probe and a 50-statement
+        operator/aggregate probe, memory and file, the file reopened).
+
+        *Built (Rust) for `time`* (2026-12-11, no format change; the last core): `ScalarType::Time`
+        and `ResolvedType::Time` are gone; `time` is `Type::Host` over its entry, its values
+        `Value::Time` through the codec's kind, its column `ColType::Host` over the `i64` carrier.
+        The same four codec-bound entry properties (`select_literal`, `stored_valid` — a range, read
+        wherever an integer-class body is decoded — `inline_typmod`, `decl_typmod`); the cast block
+        (`resolve_cast_to_time`, reached from `resolve_host_cast`, a host type's registered cast
+        into `time` included); `RExpr::DateConvert` names a `DateTarget` rather than a scalar; the
+        type directory's typmod; the `CREATE TABLE AS`, default, integrity-check, JSON-record and
+        `jed_columns` paths. A scalarless inline entry keys (primary, index and `ANALYZE`
+        statistics keys) and GIN-fits by its carrier. The Rust layout rows carry the `aliases`, and
+        `preloaded_named` resolves a scalarless built-in from them. Every corpus record, cost,
+        EXPLAIN text, parameter type, error and file byte is unchanged against 1e3ecac04's Rust
+        sources (about 12,500 corpus statements, and a `time` file probe — keys, `time[]`,
+        `time(p)[]`, a domain, a composite field, a generated column, GIN, expression and partial
+        indexes, `ANALYZE` over each, parameters, casts both ways, `CREATE TABLE AS`, views, `MERGE`,
+        `ALTER … TYPE`, defaults, a host cast into `time` and the file reopened).
      6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
         whether a type's family binding and inline value form can become registration fields a
         host type may set, or stay the built-ins' with a stated reason.

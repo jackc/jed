@@ -345,10 +345,7 @@ const ENGINE_KERNEL_BINDERS: &[(&str, Binder)] = &[
         "make_date",
         Binder::Scalar(ScalarFunc::MakeDate, Some(ScalarType::Date)),
     ),
-    (
-        "make_time",
-        Binder::Scalar(ScalarFunc::MakeTime, Some(ScalarType::Time)),
-    ),
+    ("make_time", Binder::Scalar(ScalarFunc::MakeTime, None)),
     (
         "make_timestamp",
         Binder::Scalar(ScalarFunc::MakeTimestamp, Some(ScalarType::Timestamp)),

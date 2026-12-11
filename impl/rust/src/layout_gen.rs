@@ -225,6 +225,9 @@ pub struct ScalarLayoutRow {
     pub family: &'static str,
     /// A role type (builtin-registration.md D6): registered first, bound by role.
     pub role: bool,
+    /// The type's other SQL spellings (scalars.toml aliases), which name it as its id does where
+    /// its type name resolves to its registered entry (builtin-registration.md §3.6 item 5).
+    pub aliases: &'static [&'static str],
 }
 
 /// Every built-in scalar, in scalars.toml order.
@@ -240,6 +243,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "integer",
         role: true,
+        aliases: &["smallint", "int2"],
     },
     ScalarLayoutRow {
         id: "i32",
@@ -252,6 +256,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "integer",
         role: true,
+        aliases: &["int", "integer", "int4"],
     },
     ScalarLayoutRow {
         id: "i64",
@@ -264,6 +269,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "integer",
         role: true,
+        aliases: &["bigint", "int8"],
     },
     ScalarLayoutRow {
         id: "boolean",
@@ -276,6 +282,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: true,
         family: "boolean",
         role: true,
+        aliases: &["bool"],
     },
     ScalarLayoutRow {
         id: "text",
@@ -288,6 +295,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: true,
         family: "text",
         role: true,
+        aliases: &["varchar", "character varying", "string"],
     },
     ScalarLayoutRow {
         id: "bpchar",
@@ -300,6 +308,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "bpchar",
         role: true,
+        aliases: &[],
     },
     ScalarLayoutRow {
         id: "decimal",
@@ -312,6 +321,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "decimal",
         role: true,
+        aliases: &["numeric", "dec"],
     },
     ScalarLayoutRow {
         id: "bytea",
@@ -324,6 +334,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "bytea",
         role: false,
+        aliases: &[],
     },
     ScalarLayoutRow {
         id: "uuid",
@@ -336,6 +347,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "uuid",
         role: false,
+        aliases: &[],
     },
     ScalarLayoutRow {
         id: "timestamp",
@@ -348,6 +360,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "timestamp",
         role: false,
+        aliases: &["timestamp without time zone"],
     },
     ScalarLayoutRow {
         id: "timestamptz",
@@ -360,6 +373,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "timestamptz",
         role: false,
+        aliases: &["timestamp with time zone"],
     },
     ScalarLayoutRow {
         id: "interval",
@@ -372,6 +386,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: true,
         family: "interval",
         role: false,
+        aliases: &[],
     },
     ScalarLayoutRow {
         id: "f32",
@@ -384,6 +399,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "float",
         role: true,
+        aliases: &["real", "float4"],
     },
     ScalarLayoutRow {
         id: "f64",
@@ -396,6 +412,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "float",
         role: true,
+        aliases: &["double precision", "float", "float8"],
     },
     ScalarLayoutRow {
         id: "date",
@@ -408,6 +425,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "date",
         role: false,
+        aliases: &[],
     },
     ScalarLayoutRow {
         id: "time",
@@ -420,6 +438,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "time",
         role: false,
+        aliases: &["time without time zone"],
     },
     ScalarLayoutRow {
         id: "json",
@@ -432,6 +451,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "json",
         role: false,
+        aliases: &[],
     },
     ScalarLayoutRow {
         id: "jsonb",
@@ -444,6 +464,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "jsonb",
         role: false,
+        aliases: &[],
     },
     ScalarLayoutRow {
         id: "jsonpath",
@@ -456,5 +477,6 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         preferred: false,
         family: "jsonpath",
         role: false,
+        aliases: &[],
     },
 ];

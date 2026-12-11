@@ -213,6 +213,12 @@ pub(crate) fn catalog_type_text(
             let d = dec.unwrap();
             format!("decimal({},{})", d.precision, d.scale)
         }
+        // A built-in with no scalar member's precision (`time(3)`), as its scalar's rendered.
+        Type::Host(h) if temporal.is_some() => format!(
+            "{}{}",
+            crate::host_type::host_ref_name(h),
+            temporal_typmod_text(temporal.unwrap())
+        ),
         // A host use's typmod renders by typmod_out (`bounded(3)`, host-types.md §2.5).
         Type::Host(h) => crate::host_type::host_ref_name(h),
         // The scalar / composite / range canonical rendering is shared with error messages

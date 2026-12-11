@@ -615,7 +615,7 @@ mod tests {
             for prefix in &out {
                 for st in family_members(fam).0 {
                     let mut t = prefix.clone();
-                    t.push(resolved_type_of(st));
+                    t.push(builtin_sig_resolved(&st));
                     next.push(t);
                 }
             }

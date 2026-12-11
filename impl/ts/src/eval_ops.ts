@@ -48,10 +48,11 @@ import { scalarLayout } from "./layout.ts";
 import { CAST_ROWS } from "./operators.ts";
 import { resolvedTypeOf } from "./scope.ts";
 import { classifyComparable } from "./kernels.ts";
-import { preloadedNamed } from "./host_type.ts";
+import { preloadedNamed, preloadedOfScalar } from "./host_type.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
 import { hostT, scalarT, typeCanonicalName } from "./types.ts";
 import { MAX_TIMESTAMP_PRECISION } from "./timestamp.ts";
+import { setDeclPrecisionHook } from "./engine_codec.ts";
 import {
   finalizeRange,
   parseBoundFlags,
@@ -80,7 +81,6 @@ import {
   canonicalName,
   isBool,
   isDate,
-  isTime,
   isDecimal,
   isFloat,
   isInteger,
@@ -1011,8 +1011,6 @@ export function scalarForParamHint(rt: ResolvedType): ScalarType | null {
       return "timestamptz";
     case "date":
       return "date";
-    case "time":
-      return "time";
     case "interval":
       return "interval";
     default:
@@ -1409,13 +1407,7 @@ export function astDeepEqual(a: unknown, b: unknown): boolean {
 // is analyzed (22P02/22007/22008 on malformed input, before the source runs). PostgreSQL leaves such a literal `unknown` until it meets
 // the target column (spec/design/grammar.md §24); a numeric or boolean target still rejects it (42804).
 export function stringLiteralAdaptsTo(colTy: ScalarType): boolean {
-  return (
-    isTimestamp(colTy) ||
-    isTimestamptz(colTy) ||
-    isInterval(colTy) ||
-    isDate(colTy) ||
-    isTime(colTy)
-  );
+  return preloadedOfScalar(colTy)?.selectLiteral === true;
 }
 
 // assignableTo is the authoritative scalar storage-assignment predicate used by INSERT ...
@@ -1458,8 +1450,6 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
       return isTimestamptz(colTy);
     case "date":
       return isDate(colTy);
-    case "time":
-      return isTime(colTy);
     case "interval":
       return isInterval(colTy);
   }
@@ -1501,7 +1491,7 @@ export function resolveTypeAndTypmod(
   // varchar(n) and char(n) share the length typmod (types.md §15, bpchar.md §1).
   if (isText(ty)) return [ty, null, validateVarcharTypmod(typeMod), null];
   if (isBpchar(ty)) return [ty, null, validateLengthTypmod(typeMod, "char"), null];
-  if (ty === "timestamp" || ty === "timestamptz" || ty === "time" || ty === "interval") {
+  if (ty === "timestamp" || ty === "timestamptz" || ty === "interval") {
     return [ty, null, null, validateTemporalTypmod(typeMod)];
   }
   throw engineError(
@@ -1512,19 +1502,15 @@ export function resolveTypeAndTypmod(
 
 // resolveBuiltinDecl is resolveTypeAndTypmod over builtinTypeNamed: the declared type and typmods of
 // a built-in type name. A scalarless built-in (uuid, bytea: builtin-registration.md §3.6 item 5)
-// takes no type modifier (0A000, as a scalar taking none).
+// takes no type modifier (0A000, as a scalar taking none), but one whose codec has a typmod rule
+// (time(p)) validates it by that rule.
 export function resolveBuiltinDecl(
   name: string,
   typeMod: TypeMod | null,
 ): [Type, DecimalTypmod | null, number | null, TemporalTypmod | null] {
   const e = preloadedNamed(name);
   if (e !== null) {
-    if (typeMod !== null) {
-      throw engineError(
-        "feature_not_supported",
-        "a type modifier is not supported for type " + e.name,
-      );
-    }
+    if (typeMod !== null) return [hostT(e), null, null, e.declTypmod(typeMod).temporal];
     return [hostT(e), null, null, null];
   }
   const [st, decimal, varcharLen, temporal] = resolveTypeAndTypmod(name, typeMod);
@@ -1545,6 +1531,10 @@ export function arrayElementTypmod(
       typeMod,
     );
     return { decimal, varcharLen, temporal };
+  }
+  if (elem.kind === "host" && elem.entry?.preloaded()) {
+    // A built-in with no scalar member (time(p)[]): its codec's rule.
+    return elem.entry.declTypmod(typeMod);
   }
   throw engineError(
     "feature_not_supported",
@@ -1596,6 +1586,14 @@ export function validateTemporalTypmod(tm: TypeMod): TemporalTypmod {
     precision: tm.precision === null ? null : Number(tm.precision < max ? tm.precision : max),
   };
 }
+
+// The precision codec's declared-typmod rule (time(p), a built-in with no scalar member) is
+// validateTemporalTypmod's (builtin-registration.md §3.6 item 5).
+setDeclPrecisionHook((tm) => ({
+  decimal: null,
+  varcharLen: null,
+  temporal: validateTemporalTypmod(tm),
+}));
 
 // rejectNegativeTypmod: a negative modifier is the numeric typmod's alone (grammar.md §14); on any
 // other type it is the syntax error PostgreSQL's unsigned Iconst productions raise.

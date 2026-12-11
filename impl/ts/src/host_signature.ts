@@ -45,6 +45,7 @@ import {
   type HostCastEntry,
   type HostSig,
   type HostTypeEntry,
+  familyEntryOf,
   POLYMORPHIC_TYPE_NAMES,
   sigEqual,
   sigIsHost,
@@ -165,10 +166,14 @@ export function polymorphicSlotKind(name: string): HostSlotKind | null {
   return POLYMORPHIC_TYPE_NAMES.includes(name) ? (name as HostSlotKind) : null;
 }
 
-// familyMembers lists the built-in scalar types of a scalars.toml family, in scalar order; empty for
-// a name that is no family.
-export function familyMembers(family: string): ScalarType[] {
-  return ALL_SCALAR_TYPES.filter((st) => argFamily(resolvedTypeOf(st)) === family);
+// familyMembers lists the built-in types of a scalars.toml family, the scalar members in scalar order
+// and then the built-in with no scalar member (time: its entry, builtin-registration.md §3.6 item 5);
+// empty for a name that is no family.
+export function familyMembers(family: string): HostSig[] {
+  const out: HostSig[] = ALL_SCALAR_TYPES.filter((st) => argFamily(resolvedTypeOf(st)) === family);
+  const e = familyEntryOf(family);
+  if (e !== null) out.push(e);
+  return out;
 }
 
 function exactSlot(sig: HostSig): HostSlot {

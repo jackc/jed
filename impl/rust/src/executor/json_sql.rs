@@ -375,13 +375,10 @@ pub(crate) fn resolve_json_passing(
                 | ResolvedType::Text,
                 false,
             ) => r,
-            (
-                ResolvedType::Date
-                | ResolvedType::Time
-                | ResolvedType::Timestamp
-                | ResolvedType::Timestamptz,
-                false,
-            ) => {
+            (ResolvedType::Date | ResolvedType::Timestamp | ResolvedType::Timestamptz, false) => {
+                return unsupported("date/time");
+            }
+            (ResolvedType::Host(h), false) if h.is_time() => {
                 return unsupported("date/time");
             }
             (_, false) => to_jsonb(r, ty, params),
@@ -727,14 +724,12 @@ fn coerce_json_member_verbatim(
             let (rexpr, _) = coerce_string_literal(&text, *st, tm, &env.exec.input_zone())?;
             rexpr.eval(&[], env, meter)
         }
-        // A built-in type with no scalar member (uuid, bytea, jsonpath) reads the text by its input
-        // (builtin-registration.md §3.6 item 5).
+        // A built-in type with no scalar member (uuid, bytea, jsonpath, time) reads the text by its
+        // input (builtin-registration.md §3.6 item 5); a `time(p)` column rounds the value (its codec's typmod rule).
         Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.scalarless_builtin()) => {
-            crate::host_type::parse_host_in(
-                h.entry.as_ref().expect("a bound built-in"),
-                &text,
-                env.exec.session.env.property(),
-            )
+            let e = h.entry.as_ref().expect("a bound built-in");
+            let v = crate::host_type::parse_host_in(e, &text, env.exec.session.env.property())?;
+            e.apply_inline_typmod(v, &tm)
         }
         _ => Err(EngineError::new(
             SqlState::FeatureNotSupported,
@@ -765,11 +760,12 @@ pub(crate) fn coerce_json_member(
         Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.scalarless_builtin()) => {
             match json::node_to_text(node) {
                 None => Ok(Value::Null),
-                Some(text) => crate::host_type::parse_host_in(
-                    h.entry.as_ref().expect("a bound built-in"),
-                    &text,
-                    env.exec.session.env.property(),
-                ),
+                Some(text) => {
+                    let e = h.entry.as_ref().expect("a bound built-in");
+                    let v =
+                        crate::host_type::parse_host_in(e, &text, env.exec.session.env.property())?;
+                    e.apply_inline_typmod(v, &tm)
+                }
             }
         }
         _ => Err(EngineError::new(

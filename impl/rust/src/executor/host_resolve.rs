@@ -250,6 +250,7 @@ pub(crate) fn host_literal_const(scope: &Scope, e: &HostEntry, arg: &Expr) -> Re
 pub(crate) fn host_const_node(v: Value) -> RExpr {
     match v {
         Value::JsonPath(s) => RExpr::ConstJsonPath(s),
+        Value::Time(t) => RExpr::ConstTime(t),
         v => RExpr::ConstHost(v),
     }
 }
@@ -1320,6 +1321,10 @@ pub(crate) fn resolve_host_cast(
     let registry = host_registry(scope);
     // The preloaded types first, then the registered ones (host-types.md §2.2).
     if let Some(h) = registry.hosts.named(type_name) {
+        if h.is_time() {
+            return resolve_cast_to_time(scope, registry, h, inner, type_mod, agg, params)
+                .map(Some);
+        }
         if type_mod.is_none() {
             return resolve_cast_to_host(scope, registry, h, inner, agg, params).map(Some);
         }
@@ -1424,6 +1429,95 @@ pub(crate) fn registered_cast_typmod(
         });
     }
     Ok(node)
+}
+
+/// Resolve a cast into `time` (`h`), a built-in with no scalar member (builtin-registration.md §3.6
+/// item 5; time.md §7): a string literal is read by its input (a `time(p)` target rounds the
+/// constant); runtime text / bpchar parses per row (STABLE — 42P17 in an index expression, like
+/// PostgreSQL's time_in); timestamp / interval take their time of day (immutable); timestamptz does
+/// so in the session zone (stable); a time operand is the identity (a `time(p)` target rounds it).
+/// `$1::time` declares the parameter as time; a NULL adapts. A host type's registered cast into time
+/// applies, then the typmod (host-types.md §5.2). Any other source is a forbidden pair (42804).
+fn resolve_cast_to_time(
+    scope: &Scope,
+    registry: &ExtensionRegistry,
+    h: &HostEntry,
+    inner: &Expr,
+    type_mod: &Option<TypeMod>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let tm = match type_mod {
+        Some(tm) => h.decl_typmod_of(tm)?,
+        None => Typmod::NONE,
+    };
+    let target = ResolvedType::Host(h.clone());
+    // A `time(p)` target rounds the converted value: a scaling cast into the entry, over its class
+    // carrier.
+    let scale = |node: RExpr| match tm.temporal {
+        Some(t) => RExpr::Cast {
+            inner: Box::new(node),
+            target: h.layout.carrier(),
+            typmod: None,
+            varchar_len: None,
+            trap: TrapClass::May,
+            temporal: Some(t),
+            kreg: None,
+            to_entry: Some(h.clone()),
+        },
+        None => node,
+    };
+    match inner {
+        Expr::Literal(Literal::Text(s), pos) => {
+            // The literal's input error points at the literal (error-fields.md §10.2).
+            let v = crate::host_type::parse_host_in(h, s, None)
+                .and_then(|v| h.apply_inline_typmod(v, &tm))
+                .map_err(|e| e.with_position(pos.0))?;
+            return Ok((value_to_rexpr(&v), target));
+        }
+        Expr::Param(n1, _) => {
+            let ct = ColType::Host(HostUse::of(h.clone()));
+            let (node, t) = resolve_param_node(scope, *n1, Some(ct), target, params)?;
+            return Ok((scale(node), t));
+        }
+        _ => {}
+    }
+    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+    if let ResolvedType::Host(src) = &ity
+        && src.name != h.name
+        && let Some(sig) = sig_of_resolved(&ity)
+        && let Some(hc) = registry.hosts.cast(&sig, &SigType::of_entry(h))
+    {
+        note_host_call(params, registry, hc.func);
+        return Ok((scale(host_cast_node(registry, hc, rinner)), target));
+    }
+    match &ity {
+        ResolvedType::Null => Ok((rinner, target)),
+        t if t.is_time() => Ok((scale(rinner), target)),
+        ResolvedType::Text
+        | ResolvedType::Bpchar
+        | ResolvedType::Timestamp
+        | ResolvedType::Timestamptz
+        | ResolvedType::Interval => {
+            params.nonimmutable |= matches!(
+                ity,
+                ResolvedType::Text | ResolvedType::Bpchar | ResolvedType::Timestamptz
+            );
+            Ok((
+                scale(RExpr::DateConvert {
+                    inner: Box::new(rinner),
+                    to: DateTarget::Time,
+                }),
+                target,
+            ))
+        }
+        ResolvedType::Enum(_) => Err(enum_cast_error(&ity, &h.name)),
+        _ => Err(type_error(format!(
+            "cannot cast {} to {}",
+            ity.type_name(),
+            h.name
+        ))),
+    }
 }
 
 /// Resolve a cast of `inner` to host type `h` (host-types.md §5): a registered cast of the pair

@@ -60,6 +60,9 @@ import {
   sigName,
   UUID_HOST,
   BYTEA_HOST,
+  TIME_HOST,
+  parseTypeInput,
+  type TypmodParts,
 } from "./host_type.ts";
 import { hostTypmodIn, hostTypmodNode } from "./host_typmod.ts";
 import { prepareHostCall } from "./host_prepare.ts";
@@ -1360,6 +1363,83 @@ function registeredCastTypmod(
   return node;
 }
 
+// resolveCastToTime resolves a cast into time, a built-in with no scalar member
+// (builtin-registration.md §3.6 item 5; time.md §7): a string literal is read by its input (a
+// time(p) target rounds the constant); runtime text / bpchar parses per row (STABLE — 42P17 in an
+// index expression, like PostgreSQL's time_in); timestamp / interval take their time of day
+// (immutable); timestamptz does so in the session zone (stable); a time operand is the identity (a
+// time(p) target rounds it). `$1::time` declares the parameter as time; a NULL adapts. A host
+// type's registered cast into time applies, then the typmod. Any other source is a forbidden pair
+// (42804).
+function resolveCastToTime(
+  scope: Scope,
+  h: HostTypeEntry,
+  e: Expr & { kind: "cast" },
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const tm: TypmodParts =
+    e.typeMod === null
+      ? { decimal: null, varcharLen: null, temporal: null }
+      : h.declTypmod(e.typeMod);
+  const target: ResolvedType = { kind: "host", t: h };
+  const temporal = tm.temporal;
+  const scale = (operand: RExpr): RExpr =>
+    temporal === null
+      ? operand
+      : {
+          kind: "cast",
+          target: h.carrier,
+          typmod: null,
+          varcharLen: null,
+          temporal,
+          operand,
+          to: h,
+        };
+  const inner = e.inner;
+  if (inner.kind === "literal" && inner.literal.kind === "text") {
+    const text = inner.literal.text;
+    const v = atPosition(exprLocation(inner), () =>
+      h.applyInlineTypmod(parseTypeInput(h, text), tm),
+    );
+    return { node: valueToRExpr(v), type: target };
+  }
+  if (inner.kind === "param") {
+    const p = resolveParamNode(scope, inner, hostColType(h), target, params);
+    return { node: scale(p.node), type: target };
+  }
+  const r = resolve(scope, inner, null, ag, params);
+  const ity = r.type;
+  if (ity.kind === "host" && ity.t !== h) {
+    // A host type's registered cast into time, then the target's typmod (host-types.md §5.2).
+    const reg = hostRegistryOf(scope);
+    const src = sigOfResolved(ity);
+    const hc = reg !== null && src !== null ? reg.cast(src, h) : null;
+    if (hc !== null) {
+      noteHostCall(params, reg!, hc.fn);
+      return { node: scale(hostCastNode(reg!, hc, r.node)), type: target };
+    }
+  }
+  switch (ity.kind) {
+    case "null":
+      return { node: r.node, type: target };
+    case "host":
+      if (ity.t === h) return { node: scale(r.node), type: target };
+      break;
+    case "text":
+    case "bpchar":
+    case "timestamp":
+    case "timestamptz":
+    case "interval":
+      params.nonimmutable ||=
+        ity.kind === "text" || ity.kind === "bpchar" || ity.kind === "timestamptz";
+      return { node: scale({ kind: "dateConvert", inner: r.node, to: "time" }), type: target };
+    case "enum":
+      throw enumCastError(ity, h.name);
+  }
+  throw typeError(`cannot cast ${rtName(ity)} to ${h.name}`);
+}
+
 // resolveCastToHost resolves a cast of inner to host type h (host-types.md §5): a registered cast of
 // the pair wins over the I/O casts.
 function resolveCastToHost(
@@ -1443,16 +1523,19 @@ function resolveCastToHost(
   throw typeError(`cannot cast ${rtName(ity)} to ${h.name}`);
 }
 
-// castFromDeferral is the 0A000 text of a deferred cast from a value of kind k: the JSON value kinds
-// (json, jsonb, jsonpath) share one wording (json.md §6), whichever type carries them.
-export function castFromDeferral(k: InlineValueKind): string {
+// castFromRefusal is the error of a refused cast from a value of kind k to target: the JSON value
+// kinds (json, jsonb, jsonpath) share one 0A000 wording (json.md §6), whichever type carries them; a
+// time casts only to text/bpchar, interval and time (time.md §7), else 42804.
+export function castFromRefusal(k: InlineValueKind, target: string): EngineError {
   switch (k) {
     case "json":
     case "jsonb":
     case "jsonpath":
-      return "casting a json value is not supported yet";
+      return engineError("feature_not_supported", "casting a json value is not supported yet");
+    case "time":
+      return typeError("cannot cast time to " + target);
   }
-  throw new Error("BUG: no cast deferral for this value kind");
+  throw new Error("BUG: no cast refusal for this value kind");
 }
 
 // inlineCastNode is a cast of operand into h, a built-in type with no scalar member whose values are
@@ -1486,6 +1569,8 @@ export function resolveHostCast(
   const inner = e.inner;
   const h = hostTypeNamed(reg, e.typeName);
   if (h !== null) {
+    // A cast into time is a datetime conversion (time.md §7), its typmod the codec's.
+    if (h === TIME_HOST) return resolveCastToTime(scope, h, e, ag, params);
     if (e.typeMod === null) return resolveCastToHost(scope, reg, h, inner, ag, params);
     if (h.preloaded() || !h.hasTypmod()) {
       throw engineError(

@@ -1810,7 +1810,7 @@ mod registry_tests {
             }
             // Every tuple of the row's member types binds an engine kernel (kernels.toml builtin),
             // unless a resolver hook types the row's name.
-            let mut tuples: Vec<Vec<ScalarType>> = if tier.scalar_hook(o.name).is_some() {
+            let mut tuples: Vec<Vec<SigType>> = if tier.scalar_hook(o.name).is_some() {
                 Vec::new()
             } else {
                 vec![Vec::new()]
@@ -1822,14 +1822,14 @@ mod registry_tests {
                     .flat_map(|tu| {
                         members.iter().map(move |st| {
                             let mut next = tu.clone();
-                            next.push(*st);
+                            next.push(st.clone());
                             next
                         })
                     })
                     .collect();
             }
             for tu in &tuples {
-                let tys: Vec<ResolvedType> = tu.iter().map(|st| resolved_type_of(*st)).collect();
+                let tys: Vec<ResolvedType> = tu.iter().map(builtin_sig_resolved).collect();
                 assert!(
                     tier.kernel_at(o, &tys).is_some(),
                     "function {} {:?} has no engine kernel at {tu:?}",

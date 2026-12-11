@@ -11,7 +11,7 @@ use super::*;
 /// is guaranteed by the resolver: cross-family datetime, or text → datetime.
 pub(crate) fn eval_date_convert(
     v: Value,
-    to: ScalarType,
+    to: DateTarget,
     env: &EvalEnv,
     m: &mut Meter,
 ) -> Result<Value> {
@@ -39,7 +39,7 @@ pub(crate) fn eval_date_convert(
         // range, per row. Zone-free (the node's operator_eval meters it) — EXCEPT a
         // clock-relative special ('today'/'now'/…), which names the statement-clock day in the
         // session zone (a zone consult, charging timezone) — the reason this cast is STABLE.
-        (Value::Text(s), ScalarType::Date) => {
+        (Value::Text(s), DateTarget::Date) => {
             if let Some((offset_days, epoch)) = crate::date::date_clock_special(&s) {
                 if epoch {
                     return Ok(Value::Date(0));
@@ -50,13 +50,13 @@ pub(crate) fn eval_date_convert(
         }
         // text -> timestamp (types.md §5): the literal's parse_timestamp per row — an offset is
         // validated and ignored; 22007 malformed / 22008 out of range. Zone-free.
-        (Value::Text(s), ScalarType::Timestamp) => {
+        (Value::Text(s), DateTarget::Timestamp) => {
             Ok(Value::Timestamp(crate::timestamp::parse_timestamp(&s)?))
         }
         // text -> timestamptz (types.md §5): an explicit offset (or ±infinity) fixes the instant;
         // an offset-less wall clock is read in the SESSION zone, as PostgreSQL's timestamptz_in
         // does (charging timezone; DST gap/overlap as the timestamp -> timestamptz cast).
-        (Value::Text(s), ScalarType::Timestamptz) => {
+        (Value::Text(s), DateTarget::Timestamptz) => {
             use crate::timestamp::TimestamptzInput;
             match crate::timestamp::parse_timestamptz_input(&s)? {
                 TimestamptzInput::Instant(mc) => Ok(Value::Timestamptz(mc)),
@@ -71,11 +71,11 @@ pub(crate) fn eval_date_convert(
             }
         }
         // timestamp -> date (zone-free): the date part.
-        (Value::Timestamp(mc), ScalarType::Date) => Ok(micros_to_date(mc)),
+        (Value::Timestamp(mc), DateTarget::Date) => Ok(micros_to_date(mc)),
         // date -> timestamp (zone-free): midnight; a date past the timestamp range traps 22008.
-        (Value::Date(d), ScalarType::Timestamp) => Ok(Value::Timestamp(date_midnight_micros(d)?)),
+        (Value::Date(d), DateTarget::Timestamp) => Ok(Value::Timestamp(date_midnight_micros(d)?)),
         // timestamptz -> timestamp: render the instant in the session zone.
-        (Value::Timestamptz(mc), ScalarType::Timestamp) => {
+        (Value::Timestamptz(mc), DateTarget::Timestamp) => {
             if is_inf(mc) {
                 return Ok(Value::Timestamp(mc));
             }
@@ -87,7 +87,7 @@ pub(crate) fn eval_date_convert(
             Ok(Value::Timestamp(local))
         }
         // timestamp -> timestamptz: interpret the wall clock in the session zone.
-        (Value::Timestamp(mc), ScalarType::Timestamptz) => {
+        (Value::Timestamp(mc), DateTarget::Timestamptz) => {
             if is_inf(mc) {
                 return Ok(Value::Timestamptz(mc));
             }
@@ -99,7 +99,7 @@ pub(crate) fn eval_date_convert(
             Ok(Value::Timestamptz(instant))
         }
         // timestamptz -> date: the date of the session-zone wall clock.
-        (Value::Timestamptz(mc), ScalarType::Date) => {
+        (Value::Timestamptz(mc), DateTarget::Date) => {
             if is_inf(mc) {
                 return Ok(micros_to_date(mc));
             }
@@ -111,7 +111,7 @@ pub(crate) fn eval_date_convert(
             Ok(micros_to_date(local))
         }
         // date -> timestamptz: midnight in the session zone -> the instant.
-        (Value::Date(d), ScalarType::Timestamptz) => {
+        (Value::Date(d), DateTarget::Timestamptz) => {
             let mid = date_midnight_micros(d)?;
             if is_inf(mid) {
                 return Ok(Value::Timestamptz(mid));
@@ -124,15 +124,15 @@ pub(crate) fn eval_date_convert(
             Ok(Value::Timestamptz(instant))
         }
         // text -> time (time.md §7): the literal's parse_time per row (22007/22008). Zone-free.
-        (Value::Text(s), ScalarType::Time) => Ok(Value::Time(crate::time::parse_time(&s)?)),
+        (Value::Text(s), DateTarget::Time) => Ok(Value::Time(crate::time::parse_time(&s)?)),
         // timestamp -> time: the wall clock's time of day; ±infinity is NULL (PG timestamp_time).
-        (Value::Timestamp(mc), ScalarType::Time) => Ok(if is_inf(mc) {
+        (Value::Timestamp(mc), DateTarget::Time) => Ok(if is_inf(mc) {
             Value::Null
         } else {
             Value::Time(crate::time::time_of_day(mc))
         }),
         // timestamptz -> time: the session-zone wall clock's time of day; ±infinity is NULL.
-        (Value::Timestamptz(mc), ScalarType::Time) => {
+        (Value::Timestamptz(mc), DateTarget::Time) => {
             if is_inf(mc) {
                 return Ok(Value::Null);
             }
@@ -144,11 +144,11 @@ pub(crate) fn eval_date_convert(
             Ok(Value::Time(crate::time::time_of_day(local)))
         }
         // interval -> time: the micros field modulo a day (floor); months and days ignored.
-        (Value::Interval(iv), ScalarType::Time) => Ok(Value::Time(
+        (Value::Interval(iv), DateTarget::Time) => Ok(Value::Time(
             iv.micros.rem_euclid(crate::time::MICROS_PER_DAY),
         )),
         // time -> interval: the span since midnight.
-        (Value::Time(t), ScalarType::Interval) => Ok(Value::Interval(Interval {
+        (Value::Time(t), DateTarget::Interval) => Ok(Value::Interval(Interval {
             months: 0,
             days: 0,
             micros: t,
@@ -275,13 +275,8 @@ pub(crate) fn eval_date_arith(
 /// µs part only, wrapped into one day by a floor modulo — its months and days are ignored, as
 /// PostgreSQL's `time_pl_interval`), and `date + time` / `time + date → timestamp` (the date's
 /// midnight plus the time of day; a ±infinity date stays ±infinity; a result past the timestamp
-/// range traps `22008`). The resolver guarantees a Time operand is present and settled `result`.
-pub(crate) fn eval_time_arith(
-    op: ArithOp,
-    a: Value,
-    b: Value,
-    result: ScalarType,
-) -> Result<Value> {
+/// range traps `22008`). The resolver guarantees a Time operand is present.
+pub(crate) fn eval_time_arith(op: ArithOp, a: Value, b: Value) -> Result<Value> {
     use crate::time::{time_add_micros, time_sub_micros};
     match (a, b) {
         (Value::Time(x), Value::Time(y)) => Ok(Value::Interval(crate::interval::Interval {
@@ -290,7 +285,6 @@ pub(crate) fn eval_time_arith(
             micros: x - y,
         })),
         (Value::Time(t), Value::Interval(iv)) | (Value::Interval(iv), Value::Time(t)) => {
-            debug_assert!(result.is_time());
             if matches!(op, ArithOp::Sub) {
                 Ok(Value::Time(time_sub_micros(t, iv.micros)))
             } else {
