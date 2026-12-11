@@ -754,7 +754,7 @@ functions `ord_neg(ord64) → ord64` (`22003` for the most negative value), `hex
 selectivity `match`), in that order (corpus `types/host_prefix_operator_jed.test`).
 
 **Resolution: the reserved and host operators ranked by tier** ([builtin-registration.md](builtin-registration.md)
-D1 items 2–3, as functions are; built 2026-12-10 in Go, §7 step 6c item 3). With both operands
+D1 items 2–3, as functions are; built 2026-12-10, §7 step 6c item 3). With both operands
 resolved, the symbol's candidates are the reserved (built-in) operators — over an operand of a
 host-registered type, reached through the registered implicit cast into its operand's family
 ([host-types.md §5.2](host-types.md) *A built-in operator's operand*), the cast's coercion cost
@@ -814,7 +814,7 @@ column as an extra argument).
 
 | Part | PostgreSQL | Meaning |
 |---|---|---|
-| name and argument types | `name(arg, …)`, `name(*)` | argument types as a host function's: fixed, a family (`family:integer`, every member at no cost; Go so far, Rust and TypeScript `22023` until ported), polymorphic or `"any"`; none declares an aggregate called `name(*)` |
+| name and argument types | `name(arg, …)`, `name(*)` | argument types as a host function's: fixed, a family (`family:integer`, every member at no cost), polymorphic or `"any"`; none declares an aggregate called `name(*)` |
 | state type | `STYPE` | any type a host function may take or return, or a polymorphic pseudo-type bound by the arguments (`42P13` when none binds it, PostgreSQL's "cannot determine transition data type"); the state is a SQL value of it |
 | initial state | `INITCOND` | a non-NULL value of the state type, or none (a NULL state) |
 | step | `SFUNC` | `(state, row) → state`; for a strict aggregate a row's arguments are never NULL |
@@ -889,7 +889,7 @@ argument types; jed restricts the host API, not SQL. A host aggregate may overlo
 (`sum(ord64)`), and the built-in wins an exact signature, as for functions.
 
 **Resolution** is a host function's (§4.2), with the built-in aggregate's reserved registrations as
-the first tier ([builtin-registration.md](builtin-registration.md) §8 item 20 (a), built in Go
+the first tier ([builtin-registration.md](builtin-registration.md) §8 item 20 (a), built
 2026-12-10): an exact match (reserved, then host), the coercion pass over both tiers (the cheapest,
 a tie to the reserved tier), then unknown arguments tier by tier. `count()` (no argument, no `*`)
 is `42809` as for a host aggregate. A polymorphic aggregate binds its slots per call as a

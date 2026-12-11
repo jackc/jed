@@ -228,9 +228,21 @@ func resolveAggregateCall(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 		// PostgreSQL's 42809: a parameterless aggregate is called name(*).
 		return nil, nil, resolvedType{}, nil, newError(WrongObjectType, name+"(*) must be used to call a parameterless aggregate function")
 	}
+	ownTys := rargs == nil
 	if rargs == nil {
-		rargs = make([]*rExpr, len(fc.Args))
-		tys = make([]resolvedType, len(fc.Args))
+		if n := len(fc.Args); n == 0 {
+			// count(*): nothing to resolve.
+		} else if n <= 2 {
+			// One allocation for the common one- and two-argument calls.
+			buf := &struct {
+				r [2]*rExpr
+				t [2]resolvedType
+			}{}
+			rargs, tys = buf.r[:n:n], buf.t[:n:n]
+		} else {
+			rargs = make([]*rExpr, n)
+			tys = make([]resolvedType, n)
+		}
 		for i, a := range fc.Args {
 			if reserved && exprHasWindow(*a) {
 				return nil, nil, resolvedType{}, nil, newError(GroupingError, "aggregate function calls cannot contain window function calls")
@@ -257,54 +269,45 @@ func resolveAggregateCall(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 			}
 		}
 	}
-	ids := make([]int, len(cands))
-	for k := range ids {
-		ids[k] = k
-	}
-	sigOf := func(k int) []hostSigType { return cands[k].argTypes }
-	genOf := func(k int) *hostFuncEntry { return cands[k].gen }
-	tierOf := func(k int) int {
-		if k < nres {
-			return reservedTierRank
+	// The arguments' signature types, for the exact matches (none when an argument has none).
+	var sigBuf [4]hostSigType
+	sigs, sigsOK := sigBuf[:0], true
+	for _, t := range tys {
+		sig, ok := sigOfResolved(t)
+		if !ok {
+			sigsOK = false
+			break
 		}
-		return reg.aggregateTier(hostIDs[k-nres])
+		sigs = append(sigs, sig)
 	}
-	if nres == 0 {
-		hostTiers := aggregateTiers(reg, hostIDs)
-		tierOf = nil
-		if hostTiers != nil {
-			tierOf = func(k int) int { return hostTiers(hostIDs[k]) }
-		}
-	}
-	concrete := func(from, to int) []int {
-		var out []int
-		for _, k := range ids[from:to] {
-			if cands[k].gen == nil {
-				out = append(out, k)
+	exact := func(from, to int) (int, bool) {
+		for k := from; sigsOK && k < to; k++ {
+			if cands[k].gen == nil && sameSig(cands[k].argTypes, sigs) {
+				return k, true
 			}
 		}
-		return out
+		return 0, false
 	}
 	var call *genericCall
 	// A reserved registration matching exactly: each argument its slot's type, or a polymorphic
 	// registration (count, min, array_agg, json_agg), which takes its argument as resolved — an
 	// unknown one too, as the built-in aggregates always have (min(NULL), json_agg('a')).
-	id, ok := hostExactSigMatch(sigOf, concrete(0, nres), tys)
+	id, ok := exact(0, nres)
 	asResolved := false
-	for _, k := range ids[:nres] {
-		if !ok && cands[k].gen != nil {
+	for k := 0; !ok && k < nres; k++ {
+		if cands[k].gen != nil {
 			id, ok, asResolved = k, true, true
 		}
 	}
 	if !ok {
 		// A host signature matching exactly; a generic entry (a container state or result) binds
 		// through the coercion pass.
-		id, ok = hostExactSigMatch(sigOf, concrete(nres, len(ids)), tys)
+		id, ok = exact(nres, len(cands))
 	}
 	if !ok {
 		// A database aggregate over a database type, an array or a range matches its arguments'
 		// types exactly (builtin-registration.md D12b).
-		for _, k := range ids[nres:] {
+		for k := nres; k < len(cands); k++ {
 			if a := cands[k]; a.argRTs != nil && resolvedTypesEqual(a.argRTs, tys) {
 				id, ok = k, true
 				break
@@ -312,15 +315,33 @@ func resolveAggregateCall(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 		}
 	}
 	if !ok {
+		// The coercion pass, then the bare string literals as unknown, ranking every candidate by
+		// tier.
+		ids := make([]int, len(cands))
+		for k := range ids {
+			ids[k] = k
+		}
+		sigOf := func(k int) []hostSigType { return cands[k].argTypes }
+		genOf := func(k int) *hostFuncEntry { return cands[k].gen }
+		tierOf := func(k int) int {
+			if k < nres {
+				return reservedTierRank
+			}
+			return reg.aggregateTier(hostIDs[k-nres])
+		}
+		if nres == 0 {
+			hostTiers := aggregateTiers(reg, hostIDs)
+			tierOf = nil
+			if hostTiers != nil {
+				tierOf = func(k int) int { return hostTiers(hostIDs[k]) }
+			}
+		}
 		chosen, _, matched, err := matchCoerced(s, fc, ids, sigOf, genOf, nil, false, rargs, tys, sub, params, tierOf)
 		if err != nil {
 			return nil, nil, resolvedType{}, nil, err
 		}
 		id, ok, call = chosen.host, matched, chosen.call
-	}
-	if !ok {
-		if literals != nil {
-			var err error
+		if !ok && literals != nil {
 			if id, call, ok, err = matchHostLiteral(s, fc, ids, sigOf, genOf, nil, rargs, tys, literals, false, sub, params, tierOf); err != nil {
 				return nil, nil, resolvedType{}, nil, err
 			}
@@ -346,10 +367,16 @@ func resolveAggregateCall(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 	}
 	if asResolved {
 		// The kernel decides the result over the arguments as resolved (hostAggregatePlan).
-		c := *h
-		_, rt := c.eagg.bind(tys[0])
-		c.argRTs, c.resultRT = slices.Clone(tys), &rt
-		h = &c
+		b := &struct {
+			e  hostAggEntry
+			rt resolvedType
+		}{e: *h}
+		_, b.rt = b.e.eagg.bind(tys[0])
+		b.e.argRTs, b.e.resultRT = tys, &b.rt
+		if !ownTys {
+			b.e.argRTs = slices.Clone(tys)
+		}
+		h = &b.e
 	} else if h.gen != nil {
 		if call == nil {
 			return nil, nil, resolvedType{}, nil, noAggOverload(name)
@@ -359,7 +386,9 @@ func resolveAggregateCall(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 			return nil, nil, resolvedType{}, nil, err
 		}
 		h = bound
-	} else {
+	} else if !isReserved {
+		// The call's own copy, for its context below. (A reserved entry is shared and read only:
+		// its plan is the engine's, hostAggregatePlan, and keeps no entry.)
 		c := *h
 		h = &c
 	}

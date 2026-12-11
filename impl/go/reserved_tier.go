@@ -82,11 +82,17 @@ type reservedTier struct {
 	// aggEntries are the reserved component's aggregates — every catalog aggregate row at each
 	// argument type tuple, registered through RegisterAggregate naming its kernel
 	// (registerReservedAggregates, builtin-registration.md §7 step 6c item 3) — in registration
-	// order, and aggEntriesNamed indexes them by name. Built once per process, on first use
+	// order, and aggByArity indexes them by name and arity. Built once per process, on first use
 	// (aggregateEntries; aggOnce).
-	aggOnce         sync.Once
-	aggEntries      []hostAggEntry
-	aggEntriesNamed map[string][]int
+	aggOnce    sync.Once
+	aggEntries []hostAggEntry
+	aggByArity map[aggregateArity][]*hostAggEntry
+}
+
+// aggregateArity keys the reserved aggregates by name and argument count.
+type aggregateArity struct {
+	name  string
+	arity int
 }
 
 // reservedName is what the reserved tier registers under one name.
@@ -213,19 +219,26 @@ func (t *reservedTier) registerAggregates() {
 	b := &EnvironmentBuilder{reserved: t, seeding: true}
 	registerReservedAggregates(b)
 	t.aggEntries = b.aggregates
-	t.aggEntriesNamed = indexByKey(len(t.aggEntries), func(i int) string { return t.aggEntries[i].name })
+	t.aggByArity = map[aggregateArity][]*hostAggEntry{}
+	for i := range t.aggEntries {
+		e := &t.aggEntries[i]
+		if e.gen == nil && e.argRTs == nil {
+			// Resolved once: the matcher reads a concrete entry's argument types per call.
+			e.argRTs = e.argResolved()
+		}
+		k := aggregateArity{e.name, len(e.argTypes)}
+		t.aggByArity[k] = append(t.aggByArity[k], e)
+	}
+	for k, es := range t.aggByArity {
+		t.aggByArity[k] = slices.Clip(es) // a caller's append copies, never writes the shared index
+	}
 }
 
 // aggregateEntries is the reserved aggregates of name taking arity arguments, in registration order.
+// The slice is shared and clipped: append to it only to copy it.
 func (t *reservedTier) aggregateEntries(name string, arity int) []*hostAggEntry {
 	t.aggOnce.Do(t.registerAggregates)
-	var out []*hostAggEntry
-	for _, id := range t.aggEntriesNamed[name] {
-		if e := &t.aggEntries[id]; len(e.argTypes) == arity {
-			out = append(out, e)
-		}
-	}
-	return out
+	return t.aggByArity[aggregateArity{name, arity}]
 }
 
 // scalarRegistrations is the reserved scalar function registrations, in registration order, and

@@ -982,7 +982,9 @@ func missingFromEntry(qualifier string) error {
 type paramTypes struct {
 	// operatorCost is the coercion cost of the operator or host call last chosen by a coercion pass
 	// (0 for an exact match), read by resolveBinary to rank a symbol's reserved and host operators
-	// together (builtin-registration.md D1 item 2).
+	// together (builtin-registration.md D1 item 2). Every path choosing an operator sets it once its
+	// operands are resolved — one that skips the matcher (jsonb `-`) to 0 — so a nested operator's
+	// cost never stands for the enclosing one.
 	operatorCost int
 	// hostCastCost is the coercion cost of the implicit casts converting a host operand of the
 	// built-in operator last resolved by extensibility.md §4.2.2 step 3 (retryWithHostOperands).
@@ -5669,7 +5671,11 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 				return nil, resolvedType{}, err
 			}
 			if lt.kind == rtJsonb {
-				return resolveJSONbDelete(s, false, b.Rhs, rl, ag, params)
+				r, t, err := resolveJSONbDelete(s, false, b.Rhs, rl, ag, params)
+				// Chosen by the operand type alone, at no coercion cost: the cost a nested operator
+				// left while the right operand resolved is not this operator's (resolveBinary).
+				params.operatorCost = 0
+				return r, t, err
 			}
 			if !isAdaptableOperand(b.Lhs) {
 				peekL, peekT = rl, lt

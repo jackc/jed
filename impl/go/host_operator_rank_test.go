@@ -66,3 +66,40 @@ func TestHostOperatorRankedWithReserved(t *testing.T) {
 		}
 	}
 }
+
+// TestJSONbDeleteRanksAtNoCost holds the cost a built-in operator chosen without the operator matcher
+// reports (resolveBinary's ranking, D1 item 2): jsonb `-` is the delete operator, chosen by its
+// left operand's type alone, so it costs 0 — a host `-(jsonb, decimal)` reaching `jsonb - i32` by
+// coercion never takes the call. Before the fix the cost the nested `1.5::decimal + 1.0::f64` left behind
+// (decimal → f64, 4) outranked the host operator's i32 → decimal.
+func TestJSONbDeleteRanksAtNoCost(t *testing.T) {
+	ctx := context.Background()
+	b := NewEnvironmentBuilder()
+	if err := b.RegisterFunction(NewHostFunction("jb_minus_dec", []string{"jsonb", "decimal"}, "text", func(_ *HostContext, _ []Value) (Value, error) {
+		return TextValue("host"), nil
+	}).WithVolatility(VolatilityImmutable)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RegisterOperator(NewHostOperator("-", "jb_minus_dec", "jsonb", "decimal")); err != nil {
+		t.Fatal(err)
+	}
+	db := NewInMemoryWithPageSizeForTest(4096, b.Build())
+	for _, c := range []struct{ sql, want string }{
+		{"SELECT '[1, 2, 3, 4]'::jsonb - CAST(1.5::decimal + 1.0::f64 AS i32)", "[1, 2, 3]"},
+		{"SELECT '[1, 2, 3, 4]'::jsonb - 2", "[1, 2, 4]"},
+		{"SELECT '[1, 2, 3, 4]'::jsonb - 2.5", "host"},
+	} {
+		rows, err := db.Query(ctx, c.sql)
+		if err != nil {
+			t.Fatalf("%s: %v", c.sql, err)
+		}
+		var got []string
+		for rows.Next() {
+			got = append(got, rows.Row()[0].String())
+		}
+		rows.Close()
+		if strings.Join(got, ",") != c.want {
+			t.Errorf("%s = %v, want %s", c.sql, got, c.want)
+		}
+	}
+}

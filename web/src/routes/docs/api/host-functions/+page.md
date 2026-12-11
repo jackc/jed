@@ -391,8 +391,7 @@ cost, `DISTINCT`, `FILTER`, `ORDER BY` and window forms. The aggregate kernels a
 aggregates' (`star_count`, `any_count`, `int64_sum`, `integer_avg`, `float_var_pop`, `any_min`,
 `any_array_agg`, `text_string_agg`, …; `EngineKernels()` marks them `Aggregate`). A slot either
 names a type the kernel's slot accepts, a **family** whose every member it accepts
-(`family:integer` for `integer_avg`, as the built-in `avg` takes every integer width; Go only so
-far), or the kernel's own pseudo-type (`anyelement` for `any_min`, whose result is the argument's
+(`family:integer` for `integer_avg`, as the built-in `avg` takes every integer width), or the kernel's own pseudo-type (`anyelement` for `any_min`, whose result is the argument's
 type). An aggregate naming a kernel declares no step, initial
 state, final function or cost (`22023`), and may not return a host type (`0A000`). A database
 defines the same aggregate in SQL with

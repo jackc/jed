@@ -1940,7 +1940,10 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         ranked together: an exact match first (reserved, then host); then the coercion pass's
         cheapest, a tie going to the reserved tier; then the unknown-argument pass tier by tier.
         The matcher reports its choice's coercion cost (`operatorChoice.cost`); a host operator's
-        is its coercion pass score. Since a host operator the built-in resolution accepts is
+        is its coercion pass score. Every path choosing an operator sets the cost once its operands
+        are resolved — jsonb `-` (the delete operator, chosen by its operand type without the
+        matcher) to 0, and the conversion cost to 0 when the operands as written are taken — so a
+        nested operator's cost never ranks the enclosing one (`TestJSONbDeleteRanksAtNoCost`). Since a host operator the built-in resolution accepts is
         refused (`42723`), only a host operand reaches both tiers; before, a host operator matched
         by coercion always beat the converted reserved one. `TestHostOperatorRankedWithReserved`
         covers a host type converting to `i64` beside a host `+(dual, f64)`: `d + 2.5` is the

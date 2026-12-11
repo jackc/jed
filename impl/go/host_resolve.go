@@ -516,14 +516,19 @@ func resolveGenericOperator(s *scope, sym string, lhs *exprNode, rhs exprNode, a
 // §5.2's own rule.
 func resolveBuiltinBinaryStep(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	if !overloadableOperator(b.Op) {
-		return resolveBuiltinBinary(s, b, ag, params)
+		r, t, err := resolveBuiltinBinary(s, b, ag, params)
+		params.hostCastCost = 0
+		return r, t, err
 	}
 	sym := binaryOpSymbol(b.Op)
 	return hostOperandStep(s, b, []*exprNode{&b.Lhs, &b.Rhs},
 		rowFamilies(reservedOf(s).symbolRows(sym), func(o *operatorDesc) bool { return o.Kind != "function" && o.Arity == 2 }),
 		func(ops []exprNode) (*rExpr, resolvedType, error) {
 			if ops == nil {
-				return resolveBuiltinBinary(s, b, ag, params)
+				// The operands as written: no conversion, whatever a nested operator's left.
+				r, t, err := resolveBuiltinBinary(s, b, ag, params)
+				params.hostCastCost = 0
+				return r, t, err
 			}
 			return resolveBuiltinBinary(s, &binaryExpr{Op: b.Op, Lhs: ops[0], Rhs: ops[1]}, ag, params)
 		}, ag, params)
