@@ -1466,8 +1466,8 @@ func classifyComparable(lt, rt resolvedType) error {
 		return typeError("cannot compare a date value with a value of a different type")
 	}
 	// float compares with float (either width promotes — §2), with an integer or decimal (its
-	// implicit cast to f64 — spec/design/float.md §6; a resolved operator casts first, a row or
-	// record field compares by value), or NULL; float vs any other family is a 42804.
+	// implicit cast to f64 — spec/design/float.md §6; a resolved operator casts first, as does a row
+	// or record field, rowFloatConvs), or NULL; float vs any other family is a 42804.
 	flL, flR := isFloatKind(lt.kind), isFloatKind(rt.kind)
 	if (flL && isIntOrDecimalKind(rt.kind)) || (isIntOrDecimalKind(lt.kind) && flR) {
 		return nil

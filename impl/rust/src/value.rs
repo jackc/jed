@@ -724,9 +724,9 @@ fn float_as_f64(v: &Value) -> f64 {
 }
 
 /// An integer or decimal value converted to f64 for a comparison with a float inside a row or record
-/// (float.md §6: the integer or decimal side takes its implicit cast to f64). A decimal beyond the
-/// binary64 range compares as ±Infinity and one too small for it as zero, where a resolved cast node
-/// would raise 22003.
+/// (float.md §6: the integer or decimal side takes its implicit cast to f64). The value-order
+/// fallback only: a resolved comparison converts such a field first (`RExpr::RowFloat`,
+/// `row_float_convs`), raising 22003 for a decimal outside the f64 range, so none reaches here.
 fn numeric_as_f64(v: &Value) -> f64 {
     match v {
         Value::Int(n) => *n as f64,

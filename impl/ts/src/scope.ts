@@ -3812,6 +3812,9 @@ export function renderRExpr(e: RExpr): string {
         : renderRExpr(e.operand);
     case "compositeCast":
       return `cast(${renderRExpr(e.operand)} as ${compositeCastTargetName(e.to)})`;
+    case "rowFloat":
+      // A conversion inside the comparison, shown as its operand.
+      return renderRExpr(e.operand);
     case "neg":
       return `(-${renderRExpr(e.operand)})`;
     case "not":

@@ -1561,22 +1561,21 @@ pub(crate) fn reconcile_host_membership(
 /// error, charging nothing (host-types.md §5.2). No conversion costs nothing.
 pub(crate) fn convert_membership_values(
     exec: &Engine,
-    elem_cast: Option<ElemCast>,
+    elem_cast: Option<&ElemCast>,
     vals: &mut [Value],
 ) -> Result<i64> {
     let id = match elem_cast {
         None => return Ok(0),
-        Some(ElemCast::Float) => {
-            // An integer or decimal value beside a float left operand, by its implicit cast to f64
-            // (float.md §6), inside the node, charged nothing.
+        Some(ElemCast::Float(conv)) => {
+            // An integer or decimal value (or row field) beside a float, by its implicit cast to
+            // f64 (float.md §6), inside the node, charged nothing.
             for v in vals.iter_mut() {
-                if !matches!(v, Value::Null) {
-                    *v = crate::executor::arith::numeric_to_float(v, ScalarType::Float64)?;
-                }
+                let x = std::mem::replace(v, Value::Null);
+                *v = conv.apply(x)?;
             }
             return Ok(0);
         }
-        Some(ElemCast::Host(id)) => id,
+        Some(ElemCast::Host(id)) => *id,
     };
     let hf = exec.host_registry().function(id);
     let mut run = HostValueRun::new(exec, id);

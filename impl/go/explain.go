@@ -1554,6 +1554,9 @@ func renderRExpr(e *rExpr) string {
 			target += "[]"
 		}
 		return "cast(" + renderRExpr(e.operand) + " as " + target + ")"
+	case reRowFloat:
+		// A conversion inside the comparison, shown as its operand.
+		return renderRExpr(e.operand)
 	case reDomainCoerce:
 		if e.domLabeled {
 			return "cast(" + renderRExpr(e.operand) + " as " + e.domLabel + ")"

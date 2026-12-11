@@ -1960,6 +1960,11 @@ func resolveQuantified(s *scope, q *quantifiedExpr, ag *aggCtx, params *paramTyp
 	// (host-types.md §5.2).
 	rl, lt, ra, at = reconcileHostArrayComparison(s, rl, lt, ra, at, params)
 	rl, lt, ra, at = floatArrayOperands(rl, lt, ra, at)
+	// A row against an array of rows compares as records, which PostgreSQL's record comparison
+	// rejects when a field pairs an integer or decimal with a float (no field cast there).
+	if err := dissimilarFloatFields(lt, *at.elem); err != nil {
+		return nil, resolvedType{}, err
+	}
 	// `x` and the element type must be comparable; PG reports operator-not-found (42883) here, NOT
 	// the bare 42804 a plain `int = text` raises — matching AF4's element-mismatch posture (§10.2).
 	if err := classifyComparable(lt, *at.elem); err != nil {
@@ -2009,11 +2014,10 @@ func resolveQuantifiedSubquery(s *scope, q *quantifiedSubqueryExpr, ag *aggCtx, 
 	attemptSafe := params.lastSubqueryAttemptSafe
 	// Different host types are reconciled by an implicit cast, as for `=` (host-types.md §5.2).
 	elemFn := -1
-	elemFloat := false
 	if !rowValued {
 		rlhs, lt, elem, elemFn = reconcileHostMembership(s, rlhs, lt, elem, params)
-		rlhs, lt, elem, elemFloat = floatMembershipOperands(rlhs, lt, elem)
 	}
+	rlhs, lt, elem, elemConv := floatMembershipOperands(rlhs, lt, elem)
 	if err := classifyComparable(lt, elem); err != nil {
 		return nil, resolvedType{}, newError(UndefinedFunction,
 			fmt.Sprintf("operator does not exist: %s %s %s", rtName(lt), binaryOpSymbol(q.Op), rtName(elem)))
@@ -2025,7 +2029,7 @@ func resolveQuantifiedSubquery(s *scope, q *quantifiedSubqueryExpr, ag *aggCtx, 
 		return nil, resolvedType{}, err
 	}
 	exact, promoted := subqueryElemPoints(lt, elem, rowValued)
-	node := &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqQuantified, op: q.Op, quantAll: q.All, lhs: rlhs, rowValued: rowValued, collation: coll, elemExact: exact, elemPromoted: promoted, attemptSafe: attemptSafe, elemFloat: elemFloat}
+	node := &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqQuantified, op: q.Op, quantAll: q.All, lhs: rlhs, rowValued: rowValued, collation: coll, elemExact: exact, elemPromoted: promoted, attemptSafe: attemptSafe, floatConv: elemConv}
 	setMembershipElemCast(node, elemFn)
 	return node, resolvedType{kind: rtBool}, nil
 }
@@ -2049,19 +2053,42 @@ func floatArrayOperands(rl *rExpr, lt resolvedType, ra *rExpr, at resolvedType) 
 	return rl, lt, ra, at
 }
 
+// dissimilarFloatFields is PostgreSQL's 42804 for two record types compared field by field without
+// a cast (record_eq / record_lt): a field pairing an integer or decimal with a float, at the top
+// level or nested, has no comparison there. nil for any other pair.
+func dissimilarFloatFields(lt, rt resolvedType) error {
+	if lt.kind != rtComposite || rt.kind != rtComposite || len(lt.comp.fields) != len(rt.comp.fields) {
+		return nil
+	}
+	for i := range lt.comp.fields {
+		a, b := lt.comp.fields[i].ty, rt.comp.fields[i].ty
+		if (isIntOrDecimalKind(a.kind) && isFloatKind(b.kind)) || (isFloatKind(a.kind) && isIntOrDecimalKind(b.kind)) {
+			return typeError(fmt.Sprintf("cannot compare dissimilar column types %s and %s at record column %d", rtName(a), rtName(b), i+1))
+		}
+		if err := dissimilarFloatFields(a, b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // floatMembershipOperands is floatOperands for a membership subquery whose body column is elem: an
 // integer or decimal left operand beside a float column is cast to f64; beside an integer or decimal
-// column, a float left operand compares with each value the body produces converted to f64
-// (elemFloat, inside the node, charged nothing — as the f32 / f64 widening there).
-func floatMembershipOperands(rl *rExpr, lt, elem resolvedType) (*rExpr, resolvedType, resolvedType, bool) {
+// column, a float left operand compares with each value the body produces converted to f64 (the
+// returned conversion, inside the node, charged nothing — as the f32 / f64 widening there). A row
+// left operand and a row-valued body pair their fields so (rowFloatConvs).
+func floatMembershipOperands(rl *rExpr, lt, elem resolvedType) (*rExpr, resolvedType, resolvedType, *floatConv) {
 	f64 := resolvedType{kind: rtFloat64}
 	switch {
 	case isIntOrDecimalKind(lt.kind) && isFloatKind(elem.kind):
-		return castToFloat(rl, lt, scalarFloat64), f64, elem, false
+		return castToFloat(rl, lt, scalarFloat64), f64, elem, nil
 	case isFloatKind(lt.kind) && isIntOrDecimalKind(elem.kind):
-		return rl, lt, f64, true
+		return rl, lt, f64, &floatConv{toF64: true}
+	case lt.kind == rtComposite && elem.kind == rtComposite:
+		lc, rc, lt2, elem2 := rowFloatConvs(lt, elem)
+		return withFloatConv(rl, lc), lt2, elem2, rc
 	}
-	return rl, lt, elem, false
+	return rl, lt, elem, nil
 }
 
 // setMembershipElemCast records on a membership subquery node the host cast function (elemFn ≥ 0)

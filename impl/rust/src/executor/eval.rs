@@ -540,6 +540,9 @@ impl RExpr {
                 }?;
                 cast_array_typmod(converted, tm)
             }),
+            // A composite compared with floats: its integer and decimal fields beside a float take
+            // the implicit cast to f64 (float.md §6) — 22003 as the cast node, charged nothing.
+            RExpr::RowFloat { inner, conv } => conv.apply(inner.eval(row, env, m)?),
             // The two runtime composite casts (spec/design/composite.md §8): composite → text
             // renders `record_out`, and runtime text → composite parses `record_in` against the
             // target composite's field types (22P02 malformed / a field's own input error — the same
@@ -3781,7 +3784,7 @@ impl RExpr {
                             .collect();
                         // The summed conversion cost is charged once every value converted; a
                         // conversion error is raised without it (host-types.md §5.2).
-                        match convert_membership_values(env.exec, *elem_cast, &mut list) {
+                        match convert_membership_values(env.exec, elem_cast.as_ref(), &mut list) {
                             Ok(c) => m.charge(c),
                             Err(e) => {
                                 m.release_query(held);
@@ -3804,7 +3807,8 @@ impl RExpr {
                             .collect();
                         // The summed conversion cost is charged once every value converted; a
                         // conversion error is raised without it (host-types.md §5.2).
-                        match convert_membership_values(env.exec, *elem_cast, &mut elements) {
+                        match convert_membership_values(env.exec, elem_cast.as_ref(), &mut elements)
+                        {
                             Ok(c) => m.charge(c),
                             Err(e) => {
                                 m.release_query(held);

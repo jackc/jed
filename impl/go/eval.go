@@ -1780,6 +1780,14 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			return Value{}, err
 		}
 		return e.evalHostTypmod(v, m)
+	case reRowFloat:
+		// A composite compared with floats: its integer and decimal fields beside a float take the
+		// implicit cast to f64 (float.md §6) — 22003 as the cast node, charged nothing.
+		v, err := e.operand.eval(row, env, m)
+		if err != nil {
+			return Value{}, err
+		}
+		return e.floatConv.apply(v)
 	case reDomainCoerce:
 		// A cast to a domain (spec/design/domain.md §4): the base conversion, then the domain's check
 		// plan. A domain cast is one operator_eval; the plan charges only its checks.

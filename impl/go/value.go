@@ -901,9 +901,9 @@ func numericCmp(a, b Value) (int, bool) {
 }
 
 // numericAsF64 is an integer or decimal value converted to f64 for a comparison with a float inside
-// a row or record (float.md §6: the integer or decimal side takes its implicit cast to f64). A
-// decimal beyond the binary64 range compares as ±Infinity and one too small for it as zero, where
-// a resolved cast node would raise 22003.
+// a row or record (float.md §6: the integer or decimal side takes its implicit cast to f64). The
+// value-order fallback only: a resolved comparison converts such a field first (reRowFloat,
+// rowFloatConvs), raising 22003 for a decimal outside the f64 range, so none reaches here.
 func numericAsF64(v Value) float64 {
 	if v.kind == ValInt {
 		return float64(v.num)

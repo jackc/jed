@@ -599,8 +599,8 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
     throw typeError("cannot compare a text value with a numeric value");
   }
   // float compares with float (either width promotes — §2), with an integer or decimal (its
-  // implicit cast to f64 — spec/design/float.md §6; a resolved operator casts first, a row or
-  // record field compares by value), or NULL; float vs any other family is a 42804.
+  // implicit cast to f64 — spec/design/float.md §6; a resolved operator casts first, as does a row
+  // or record field, rowFloatConvs), or NULL; float vs any other family is a 42804.
   const floatL = lt.kind === "float";
   const floatR = rt.kind === "float";
   if ((floatL && rNum) || (lNum && floatR)) return;

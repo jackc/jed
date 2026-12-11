@@ -1628,7 +1628,7 @@ impl Engine {
         // A host implicit cast reconciling the body's column with the left operand converts each
         // value (host-types.md §5.2).
         let mut converted = |mut vals: Vec<Value>| -> Result<Vec<Value>> {
-            cost += convert_membership_values(self, slot.elem_cast, &mut vals)?;
+            cost += convert_membership_values(self, slot.elem_cast.as_ref(), &mut vals)?;
             Ok(vals)
         };
         let result = match slot.kind {
@@ -2018,7 +2018,7 @@ impl Engine {
             return Ok(());
         }
         match e {
-            RExpr::Cast { inner, .. } | RExpr::ArrayCast { inner, .. } | RExpr::CompositeCast { inner, .. } | RExpr::DomainCoerce { inner, .. } | RExpr::AssignCoerce { inner, .. } | RExpr::HostTypmod { inner, .. } => {
+            RExpr::Cast { inner, .. } | RExpr::ArrayCast { inner, .. } | RExpr::CompositeCast { inner, .. } | RExpr::RowFloat { inner, .. } | RExpr::DomainCoerce { inner, .. } | RExpr::AssignCoerce { inner, .. } | RExpr::HostTypmod { inner, .. } => {
                 self.fold_uncorrelated_in_rexpr(inner, bound, ctes, cost)
             }
             RExpr::Neg { operand, .. } => {

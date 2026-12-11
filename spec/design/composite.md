@@ -206,6 +206,10 @@ resolve time (a row comparison of unequal sizes is `42804`, PostgreSQL's `42601`
   with NULLs-last per field (`null_ordering = "nulls-last-ascending"`, [compare.toml](../types/compare.toml)),
   so DISTINCT/GROUP BY/ORDER BY are well-defined. The recursion bottoms out in the per-field
   scalar comparators (so e.g. the TS UTF-8 text-ordering trap recurses correctly).
+- **A float field beside an integer or decimal field** (`ROW(d) = ROW(f)`, a row subquery or row
+  membership): the integer or decimal field takes its implicit cast to `f64` before the comparison,
+  as PostgreSQL's field-wise row comparison casts it, `22003` for a `decimal` outside the `f64`
+  range ([float.md](float.md) §6). A row against an array of rows has no such cast (`42804`).
 - **`IS NULL` / `IS NOT NULL` — PG's all-fields gotcha (they are NOT negations), and ONE LEVEL
   DEEP, NOT recursive:**
   - `row IS NULL` is TRUE iff the value is SQL-NULL **or every immediate field is SQL-NULL**.

@@ -70,6 +70,7 @@ import type {
   AggCtx,
   AggMark,
   DeleteKind,
+  FloatConv,
   FoldedPoints,
   HasKeyKind,
   JsonGetOp,
@@ -2240,9 +2241,7 @@ function resolveInSubqueryExpr(
   } = rowValued
     ? { rl: r.node, lt: r.type, elem: bodyElem, elemFn: -1 }
     : reconcileHostMembership(scope, r.node, r.type, bodyElem, params);
-  const fm = rowValued
-    ? { rl: lhs, lt, elem, elemFloat: false }
-    : floatMembershipOperands(lhs, lt, elem);
+  const fm = floatMembershipOperands(lhs, lt, elem);
   comparableOrNoOperator(fm.lt, "=", fm.elem);
   // = ignores the collation at eval (byte identity, collation.md §7), but a conflict between
   // the operand and the body column is still 42P22 (PostgreSQL's texteq demands one).
@@ -2257,7 +2256,7 @@ function resolveInSubqueryExpr(
     negated: e.negated,
     rowValued,
     ...(points !== null ? { points } : {}),
-    ...(fm.elemFloat ? { elemFloat: true } : {}),
+    ...(fm.elemConv !== null ? { elemConv: fm.elemConv } : {}),
   };
   setMembershipElemCast(node, elemFn);
   return { node, type: { kind: "bool" } };
@@ -2289,9 +2288,7 @@ function resolveQuantifiedSubqueryExpr(
   } = rowValued
     ? { rl: r.node, lt: r.type, elem: bodyElem, elemFn: -1 }
     : reconcileHostMembership(scope, r.node, r.type, bodyElem, params);
-  const fm = rowValued
-    ? { rl: lhs, lt, elem, elemFloat: false }
-    : floatMembershipOperands(lhs, lt, elem);
+  const fm = floatMembershipOperands(lhs, lt, elem);
   try {
     classifyComparable(fm.lt, fm.elem);
   } catch {
@@ -2308,7 +2305,7 @@ function resolveQuantifiedSubqueryExpr(
     attemptSafe,
     subKind: "quantified",
     lhs: fm.rl,
-    ...(fm.elemFloat ? { elemFloat: true } : {}),
+    ...(fm.elemConv !== null ? { elemConv: fm.elemConv } : {}),
     negated: false,
     rowValued,
     op: e.op,
@@ -2349,20 +2346,25 @@ function floatArrayOperands(p: { rl: RExpr; lt: ResolvedType; ra: RExpr; at: Res
 
 // floatMembershipOperands is floatOperands for a membership subquery whose body column is elem: an
 // integer or decimal left operand beside a float column is cast to f64; beside an integer or decimal
-// column, a float left operand compares with each value the body produces converted to f64
-// (elemFloat, inside the node, charged nothing — as the f32 / f64 widening there).
+// column, a float left operand compares with each value the body produces converted to f64 (the
+// returned elemConv, inside the node, charged nothing — as the f32 / f64 widening there). A row left
+// operand and a row-valued body pair their fields so (rowFloatConvs).
 function floatMembershipOperands(
   rl: RExpr,
   lt: ResolvedType,
   elem: ResolvedType,
-): { rl: RExpr; lt: ResolvedType; elem: ResolvedType; elemFloat: boolean } {
+): { rl: RExpr; lt: ResolvedType; elem: ResolvedType; elemConv: FloatConv | null } {
   const f64: ResolvedType = { kind: "float", ty: "f64" };
   if (isIntOrDecimalKind(lt) && elem.kind === "float") {
-    return { rl: castToFloat(rl, lt, "f64"), lt: f64, elem, elemFloat: false };
+    return { rl: castToFloat(rl, lt, "f64"), lt: f64, elem, elemConv: null };
   }
   if (lt.kind === "float" && isIntOrDecimalKind(elem))
-    return { rl, lt, elem: f64, elemFloat: true };
-  return { rl, lt, elem, elemFloat: false };
+    return { rl, lt, elem: f64, elemConv: { toF64: true } };
+  if (lt.kind === "composite" && elem.kind === "composite") {
+    const c = rowFloatConvs(lt, elem);
+    return { rl: withFloatConv(rl, c.lc), lt: c.lt, elem: c.rt, elemConv: c.rc };
+  }
+  return { rl, lt, elem, elemConv: null };
 }
 
 // setMembershipElemCast records on a membership subquery node the host cast function (elemFn ≥ 0)
@@ -4836,7 +4838,7 @@ export function resolveBuiltinBinary(
           negated: false,
           rowValued: true,
         };
-        p = { rl: l.node, lt: l.type, rr, rt: r.type };
+        p = floatOperands({ rl: l.node, lt: l.type, rr, rt: r.type });
       } else {
         p = floatOperands(
           reconcileHostComparison(
@@ -6500,6 +6502,9 @@ export function resolveQuantified(
   const rl = { node: fa.rl, type: fa.lt };
   const ra = { node: fa.ra, type: fa.at };
   const elem = (fa.at as ResolvedType & { kind: "array" }).elem;
+  // A row against an array of rows compares as records, which PostgreSQL's record comparison rejects
+  // when a field pairs an integer or decimal with a float (no field cast there).
+  dissimilarFloatFields(rl.type, elem);
   // `x` and the element type must be comparable; PG reports operator-not-found (42883) here, NOT the
   // bare 42804 a plain `int = text` raises — matching AF4's element-mismatch posture (§10.2).
   try {
@@ -6825,7 +6830,8 @@ function floatFactor(node: RExpr, t: ResolvedType): { node: RExpr; type: Resolve
 // floatOperands is PostgreSQL's operator choice for an integer or decimal operand beside a float
 // (builtin-registration.md §8 item 19): the float8 operator, the integer or decimal operand cast to
 // f64 — beside an f32 too, PostgreSQL's float84eq / float84pl, the cast reaching its preferred float8
-// — and the float operand as it is. Any other pair is returned unchanged.
+// — and the float operand as it is. Two composites whose fields pair an integer or decimal with a
+// float convert those fields (rowFloatConvs). Any other pair is returned unchanged.
 export function floatOperands(p: { rl: RExpr; lt: ResolvedType; rr: RExpr; rt: ResolvedType }): {
   rl: RExpr;
   lt: ResolvedType;
@@ -6839,7 +6845,90 @@ export function floatOperands(p: { rl: RExpr; lt: ResolvedType; rr: RExpr; rt: R
   if (isIntOrDecimalKind(p.lt) && p.rt.kind === "float") {
     return { rl: castToFloat(p.rl, p.lt, "f64"), lt: f64, rr: p.rr, rt: p.rt };
   }
+  if (p.lt.kind === "composite" && p.rt.kind === "composite") {
+    const c = rowFloatConvs(p.lt, p.rt);
+    return { rl: withFloatConv(p.rl, c.lc), lt: c.lt, rr: withFloatConv(p.rr, c.rc), rt: c.rt };
+  }
   return p;
+}
+
+// rowFloatConvs pairs the fields of two composite types for a comparison (composite.md §5): a field
+// pair of an integer or decimal and a float converts the integer or decimal side to f64, as
+// PostgreSQL's row comparison casts it for the float8 operator; nested composites recurse. It returns
+// each side's conversion (null for none) and its type after it (an anonymous row with those fields
+// f64). Any other pair is returned unchanged.
+export function rowFloatConvs(
+  lt: ResolvedType,
+  rt: ResolvedType,
+): { lc: FloatConv | null; rc: FloatConv | null; lt: ResolvedType; rt: ResolvedType } {
+  if (lt.kind !== "composite" || rt.kind !== "composite" || lt.fields.length !== rt.fields.length) {
+    return { lc: null, rc: null, lt, rt };
+  }
+  const n = lt.fields.length;
+  const lconvs: (FloatConv | null)[] = new Array<FloatConv | null>(n).fill(null);
+  const rconvs: (FloatConv | null)[] = new Array<FloatConv | null>(n).fill(null);
+  const ltys = lt.fields.map((f) => ({ ...f }));
+  const rtys = rt.fields.map((f) => ({ ...f }));
+  const f64: ResolvedType = { kind: "float", ty: "f64" };
+  for (let i = 0; i < n; i++) {
+    const a = ltys[i]!.type;
+    const b = rtys[i]!.type;
+    if (isIntOrDecimalKind(a) && b.kind === "float") {
+      lconvs[i] = { toF64: true };
+      ltys[i]!.type = f64;
+    } else if (a.kind === "float" && isIntOrDecimalKind(b)) {
+      rconvs[i] = { toF64: true };
+      rtys[i]!.type = f64;
+    } else if (a.kind === "composite" && b.kind === "composite") {
+      const c = rowFloatConvs(a, b);
+      if (c.lc !== null) {
+        lconvs[i] = c.lc;
+        ltys[i]!.type = c.lt;
+      }
+      if (c.rc !== null) {
+        rconvs[i] = c.rc;
+        rtys[i]!.type = c.rt;
+      }
+    }
+  }
+  const side = (
+    convs: (FloatConv | null)[],
+    fields: { name: string; type: ResolvedType }[],
+    ty: ResolvedType,
+  ): { c: FloatConv | null; ty: ResolvedType } =>
+    convs.every((c) => c === null)
+      ? { c: null, ty }
+      : { c: { toF64: false, fields: convs }, ty: { kind: "composite", name: null, fields } };
+  const l = side(lconvs, ltys, lt);
+  const r = side(rconvs, rtys, rt);
+  return { lc: l.c, rc: r.c, lt: l.ty, rt: r.ty };
+}
+
+// withFloatConv wraps node in its composite field conversion ("rowFloat"); node itself for none.
+function withFloatConv(node: RExpr, conv: FloatConv | null): RExpr {
+  return conv === null ? node : { kind: "rowFloat", operand: node, conv };
+}
+
+// dissimilarFloatFields is PostgreSQL's 42804 for two record types compared field by field without
+// a cast (record_eq / record_lt): a field pairing an integer or decimal with a float, at the top
+// level or nested, has no comparison there. Returns normally for any other pair.
+function dissimilarFloatFields(lt: ResolvedType, rt: ResolvedType): void {
+  if (lt.kind !== "composite" || rt.kind !== "composite" || lt.fields.length !== rt.fields.length) {
+    return;
+  }
+  for (let i = 0; i < lt.fields.length; i++) {
+    const a = lt.fields[i]!.type;
+    const b = rt.fields[i]!.type;
+    if (
+      (isIntOrDecimalKind(a) && b.kind === "float") ||
+      (a.kind === "float" && isIntOrDecimalKind(b))
+    ) {
+      throw typeError(
+        `cannot compare dissimilar column types ${rtName(a)} and ${rtName(b)} at record column ${i + 1}`,
+      );
+    }
+    dissimilarFloatFields(a, b);
+  }
 }
 
 // castToText converts a resolved operand of type t to text (casts.toml, types.md §5) — the explicit

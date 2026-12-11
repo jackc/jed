@@ -745,6 +745,10 @@ const (
 	// sargs) supply only their type (and, for the two-argument enum_range, the bounds). Stable,
 	// non-strict, never folded.
 	reEnumFunc
+	// reRowFloat is a composite operand of a comparison with its integer and decimal fields converted
+	// to f64 where the other side's field is a float (floatConv, rowFloatConvs; float.md §6): 22003 as
+	// the cast node, charged nothing — a conversion inside the comparison.
+	reRowFloat
 )
 
 // enumFunc selects the enum support function of a reEnumFunc node (spec/design/enum.md §6).
@@ -1552,9 +1556,10 @@ type rExpr struct {
 	hostElemMode uint8
 	hostElemFn   int
 	// reSubquery IN / quantified membership: a float left operand beside an integer or decimal body
-	// column, each value the body produces converted to f64 by the implicit cast
-	// (floatMembershipOperands) — inside the node, charged nothing.
-	elemFloat bool
+	// column (or a row's float field beside one), each value the body produces converted to f64 by
+	// the implicit cast (floatMembershipOperands, rowFloatConvs) — inside the node, charged nothing.
+	// reRowFloat: the operand's conversion.
+	floatConv *floatConv
 	// reArrayCast: an array converted to a common type (host-types.md §5.3 "Arrays of host types"),
 	// charged only its non-NULL elements' calls — no operator_eval of its own, nothing for a NULL
 	// array.

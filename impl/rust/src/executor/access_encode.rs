@@ -2669,6 +2669,7 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
         RExpr::Cast { inner, .. }
         | RExpr::ArrayCast { inner, .. }
         | RExpr::CompositeCast { inner, .. }
+        | RExpr::RowFloat { inner, .. }
         | RExpr::DomainCoerce { inner, .. }
         | RExpr::AssignCoerce { inner, .. }
         | RExpr::HostTypmod { inner, .. }
@@ -2812,6 +2813,7 @@ pub(crate) fn estimator_expression_children(expr: &RExpr) -> Vec<&RExpr> {
         RExpr::Cast { inner, .. }
         | RExpr::ArrayCast { inner, .. }
         | RExpr::CompositeCast { inner, .. }
+        | RExpr::RowFloat { inner, .. }
         | RExpr::DomainCoerce { inner, .. }
         | RExpr::AssignCoerce { inner, .. }
         | RExpr::HostTypmod { inner, .. }
@@ -5565,6 +5567,7 @@ pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: 
         RExpr::Cast { inner, .. }
         | RExpr::ArrayCast { inner, .. }
         | RExpr::CompositeCast { inner, .. }
+        | RExpr::RowFloat { inner, .. }
         | RExpr::HostTypmod { inner, .. } => rexpr_available(inner, col_ok, outer),
         RExpr::Neg { operand, .. } => rexpr_available(operand, col_ok, outer),
         RExpr::Not(x) => rexpr_available(x, col_ok, outer),

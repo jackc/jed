@@ -215,7 +215,7 @@ pub(crate) fn rebase_placeholder_cols(e: &mut RExpr, from: usize, target: usize)
             rebase_placeholder_cols(lhs, from, target);
             rebase_placeholder_cols(array, from, target);
         }
-        RExpr::Cast { inner, .. } | RExpr::ArrayCast { inner, .. } | RExpr::CompositeCast { inner, .. } | RExpr::DomainCoerce { inner, .. } | RExpr::AssignCoerce { inner, .. } | RExpr::HostTypmod { inner, .. } => {
+        RExpr::Cast { inner, .. } | RExpr::ArrayCast { inner, .. } | RExpr::CompositeCast { inner, .. } | RExpr::RowFloat { inner, .. } | RExpr::DomainCoerce { inner, .. } | RExpr::AssignCoerce { inner, .. } | RExpr::HostTypmod { inner, .. } => {
             rebase_placeholder_cols(inner, from, target)
         }
         RExpr::Neg { operand, .. } => rebase_placeholder_cols(operand, from, target),
@@ -4394,6 +4394,7 @@ pub(crate) fn moving_safe(e: &RExpr) -> bool {
         RExpr::Cast { inner, .. }
         | RExpr::ArrayCast { inner, .. }
         | RExpr::CompositeCast { inner, .. }
+        | RExpr::RowFloat { inner, .. }
         | RExpr::DomainCoerce { inner, .. }
         | RExpr::AssignCoerce { inner, .. }
         | RExpr::HostTypmod { inner, .. }

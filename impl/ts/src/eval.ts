@@ -4,6 +4,7 @@ import { decodeUtf8Text } from "./utf8_text.ts";
 import { evalSubscriptSteps } from "./eval_ops.ts";
 import type {
   EvalEnv,
+  FloatConv,
   InitResult,
   JsonDefaults,
   JsonGetOp,
@@ -702,6 +703,10 @@ export function evalExprMaybeSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): 
       return evalCastNode(e, row, env, m);
     case "arrayCast":
       return evalArrayCastNode(e, row, env, m);
+    case "rowFloat":
+      // A composite compared with floats: its integer and decimal fields beside a float take the
+      // implicit cast to f64 (float.md §6) — 22003 as the cast node, charged nothing.
+      return applyFloatConv(e.conv, evalExpr(e.operand, row, env, m));
     case "compositeCast":
       return evalCompositeCastNode(e, row, env, m);
     // A cast to a domain (spec/design/domain.md §4): the base conversion, then the domain's check
@@ -3770,7 +3775,7 @@ function* evalSubqueryNodeSteps(e: Of<"subquery">, row: Row, env: EvalEnv, m: Me
     const lv = yield* evalExprSteps(e.lhs!, row, env, m);
     const elements = r.rows.map((rr) => subqueryRowValue(rr, e.rowValued));
     // A host implicit cast reconciling the body's column converts each value (host-types.md §5.2).
-    m.charge(convertMembershipValues(env.exec, e.hostFn, elements, e.elemFloat === true));
+    m.charge(convertMembershipValues(env.exec, e.hostFn, elements, e.elemConv));
     out = quantifiedMembership(
       e.op!,
       e.all!,
@@ -3784,7 +3789,7 @@ function* evalSubqueryNodeSteps(e: Of<"subquery">, row: Row, env: EvalEnv, m: Me
     // in
     const lv = yield* evalExprSteps(e.lhs!, row, env, m);
     const list = r.rows.map((rr) => subqueryRowValue(rr, e.rowValued));
-    m.charge(convertMembershipValues(env.exec, e.hostFn, list, e.elemFloat === true));
+    m.charge(convertMembershipValues(env.exec, e.hostFn, list, e.elemConv));
     out = inMembership(lv, list, e.negated, m);
   }
   m.releaseQuery(held);
@@ -4528,6 +4533,21 @@ function scalarToText(v: Value, env: EvalEnv, m: Meter): string {
     default:
       return renderValue(v);
   }
+}
+
+// applyFloatConv converts v by c: 22003 where a decimal overflows or underflows f64, exactly as the
+// cast node (castToFloat). A NULL value or field stays NULL.
+export function applyFloatConv(c: FloatConv, v: Value): Value {
+  if (v.kind === "null") return v;
+  if (c.toF64) return evalCast(v, "f64", null);
+  if (v.kind !== "composite") return v;
+  return {
+    kind: "composite",
+    fields: v.fields.map((f, i) => {
+      const fc = c.fields[i];
+      return fc === undefined || fc === null ? f : applyFloatConv(fc, f);
+    }),
+  };
 }
 
 export function evalCast(v: Value, target: ScalarType, typmod: DecimalTypmod | null): Value {

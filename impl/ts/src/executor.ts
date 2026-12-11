@@ -5875,6 +5875,7 @@ export class Engine {
       case "cast":
       case "arrayCast":
       case "compositeCast":
+      case "rowFloat":
       case "domainCoerce":
       case "assignCoerce":
       case "hostTypmod":
@@ -36028,7 +36029,7 @@ export class Engine {
       const out = r.rows.map((row) => subqueryRowValue(row, slot.rowValued));
       // A host implicit cast reconciling the body's column with the left operand converts each
       // value (host-types.md §5.2).
-      cost += convertMembershipValues(this, slot.hostFn, out, slot.elemFloat === true);
+      cost += convertMembershipValues(this, slot.hostFn, out, slot.elemConv);
       return out;
     };
     let result: InitResult;
@@ -36420,12 +36421,13 @@ export class Engine {
         if (e.collation !== undefined) slot.collation = e.collation;
         if (e.points !== undefined) slot.points = e.points;
         if (e.hostFn !== undefined) slot.hostFn = e.hostFn;
-        if (e.elemFloat === true) slot.elemFloat = true;
+        if (e.elemConv !== undefined) slot.elemConv = e.elemConv;
         return { kind: "initPlan", slot, lhs: e.lhs };
       }
       case "cast":
       case "arrayCast":
       case "compositeCast":
+      case "rowFloat":
       case "domainCoerce":
       case "assignCoerce":
       case "hostTypmod":
@@ -40234,6 +40236,7 @@ function estimatorOperatorNodes(expr: RExpr | null): bigint {
     case "cast":
     case "arrayCast":
     case "compositeCast":
+    case "rowFloat":
     case "domainCoerce":
     case "assignCoerce":
     case "hostTypmod":
@@ -40369,6 +40372,7 @@ export function estimatorExpressionChildren(expr: RExpr): RExpr[] {
     case "cast":
     case "arrayCast":
     case "compositeCast":
+    case "rowFloat":
     case "domainCoerce":
     case "assignCoerce":
     case "hostTypmod":
@@ -42404,6 +42408,7 @@ export function rexprAvailable(
     case "cast":
     case "arrayCast":
     case "compositeCast":
+    case "rowFloat":
     case "hostTypmod":
     case "neg":
     case "not":
@@ -46276,6 +46281,7 @@ export function rexprReferencesOuter(e: RExpr, depth: number): boolean {
     case "cast":
     case "arrayCast":
     case "compositeCast":
+    case "rowFloat":
     case "domainCoerce":
     case "assignCoerce":
     case "hostTypmod":
@@ -46946,6 +46952,7 @@ function collectHostFuncNodes(e: RExpr, out: HostCall[]): void {
       return;
     case "cast":
     case "compositeCast":
+    case "rowFloat":
     case "domainCoerce":
     case "assignCoerce":
     case "hostTypmod":
@@ -47251,6 +47258,7 @@ export function collectTouched(e: RExpr, depth: number, touched: boolean[]): voi
     case "cast":
     case "arrayCast":
     case "compositeCast":
+    case "rowFloat":
     case "domainCoerce":
     case "assignCoerce":
     case "hostTypmod":
@@ -47724,6 +47732,7 @@ export function rebasePlaceholderCols(e: RExpr, from: number, target: number): v
     case "cast":
     case "arrayCast":
     case "compositeCast":
+    case "rowFloat":
     case "domainCoerce":
     case "assignCoerce":
     case "hostTypmod":
@@ -48175,8 +48184,8 @@ export type InitPlanSlot = {
   attemptSafe: boolean;
   // The host cast converting each value the body produces (the subquery node's hostFn).
   hostFn?: number;
-  // Each value the body produces converted to f64 (the subquery node's elemFloat).
-  elemFloat?: boolean;
+  // Each value the body produces converted to f64 (the subquery node's elemConv).
+  elemConv?: FloatConv;
   result: InitResult | null;
 };
 
@@ -48189,6 +48198,11 @@ export type InitResult =
   | { kind: "exists"; value: boolean }
   | { kind: "list"; list: Value[] }
   | { kind: "array"; value: Value };
+
+// FloatConv is the implicit cast to f64 (float.md §6) applied to the integer or decimal parts of a
+// value compared with floats: the value itself (toF64), or the fields of a composite (a null entry
+// leaves its field as it is), recursing through a nested composite.
+export type FloatConv = { toF64: true } | { toF64: false; fields: (FloatConv | null)[] };
 
 export type RExpr =
   | { kind: "column"; index: number }
@@ -48317,6 +48331,10 @@ export type RExpr =
   // needs no node — its fields are cast individually.
   // `trap` is set ("none") only for host → text (resolve.ts castToText); every other one may trap.
   | { kind: "compositeCast"; to: ColType | null; operand: RExpr; trap?: TrapClass }
+  // A composite operand of a comparison with its integer and decimal fields converted to f64 where
+  // the other side's field is a float (rowFloatConvs; float.md §6): 22003 as the cast node, charged
+  // nothing — a conversion inside the comparison. Rendered as its operand.
+  | { kind: "rowFloat"; operand: RExpr; conv: FloatConv }
   // A value assigned to a domain-typed target by a cast (spec/design/domain.md §4): `operand` is the
   // conversion to the domain's erased base, then the check `plan` runs on its value. `label` is the
   // domain's declared type text (`posint`, `posint[]`) for a domain cast — one operator_eval,
@@ -48741,10 +48759,10 @@ export type RExpr =
       // reconciles to by an implicit cast (host-types.md §5.2): the cast function converting each
       // value the body produces, before any comparison.
       hostFn?: number;
-      // A non-row-valued "in" / "quantified" with a float left operand beside an integer or
-      // decimal body column: each value the body produces converted to f64 by the implicit cast
-      // (floatMembershipOperands) — inside the node, charged nothing.
-      elemFloat?: boolean;
+      // An "in" / "quantified" with a float left operand beside an integer or decimal body column
+      // (or a row's float field beside one): each value the body produces converted to f64 by the
+      // implicit cast (floatMembershipOperands, rowFloatConvs) — inside the node, charged nothing.
+      elemConv?: FloatConv;
     }
   // An UNCORRELATED subquery (grammar.md §26) after the uncorrelated pass: its shared `slot` runs
   // once, on first use, and every evaluation reads the slot's result. A scalar / EXISTS one is then

@@ -3497,11 +3497,10 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		attemptSafe := params.lastSubqueryAttemptSafe
 		// Different host types are reconciled by an implicit cast, as for `=` (host-types.md §5.2).
 		elemFn := -1
-		elemFloat := false
 		if !rowValued {
 			rlhs, lt, elem, elemFn = reconcileHostMembership(s, rlhs, lt, elem, params)
-			rlhs, lt, elem, elemFloat = floatMembershipOperands(rlhs, lt, elem)
 		}
+		rlhs, lt, elem, elemConv := floatMembershipOperands(rlhs, lt, elem)
 		if err := classifyComparable(lt, elem); err != nil {
 			return nil, resolvedType{}, comparisonOperatorError(err, "=", lt, elem)
 		}
@@ -3511,7 +3510,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return nil, resolvedType{}, err
 		}
 		exact, promoted := subqueryElemPoints(lt, elem, rowValued)
-		node := &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqIn, lhs: rlhs, negated: is.Negated, rowValued: rowValued, elemExact: exact, elemPromoted: promoted, attemptSafe: attemptSafe, elemFloat: elemFloat}
+		node := &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqIn, lhs: rlhs, negated: is.Negated, rowValued: rowValued, elemExact: exact, elemPromoted: promoted, attemptSafe: attemptSafe, floatConv: elemConv}
 		setMembershipElemCast(node, elemFn)
 		return node, resolvedType{kind: rtBool}, nil
 	case exprCollate:
@@ -5874,6 +5873,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 			}
 			rr = &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqScalar, rowValued: true, attemptSafe: params.lastSubqueryAttemptSafe}
 			rt = ty
+			rl, lt, rr, rt = floatOperands(rl, lt, rr, rt)
 		} else {
 			rl, lt, rr, rt, err = resolveOperatorOperands(s, b.Lhs, b.Rhs, ag, params)
 			if err != nil {
@@ -6405,7 +6405,8 @@ func isIntOrDecimalKind(k rtKind) bool { return k == rtInt || k == rtDecimal }
 // floatOperands is PostgreSQL's operator choice for an integer or decimal operand beside a float
 // (builtin-registration.md §8 item 19): the float8 operator, the integer or decimal operand cast to
 // f64 — beside an f32 too, PostgreSQL's float84eq / float84pl, the cast reaching its preferred float8
-// — and the float operand as it is. Any other pair is returned unchanged.
+// — and the float operand as it is. Two composites whose fields pair an integer or decimal with a
+// float convert those fields (rowFloatConvs). Any other pair is returned unchanged.
 func floatOperands(rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType) (*rExpr, resolvedType, *rExpr, resolvedType) {
 	f64 := resolvedType{kind: rtFloat64}
 	switch {
@@ -6413,8 +6414,98 @@ func floatOperands(rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType) (*rEx
 		return rl, lt, castToFloat(rr, rt, scalarFloat64), f64
 	case isIntOrDecimalKind(lt.kind) && isFloatKind(rt.kind):
 		return castToFloat(rl, lt, scalarFloat64), f64, rr, rt
+	case lt.kind == rtComposite && rt.kind == rtComposite:
+		lc, rc, lt2, rt2 := rowFloatConvs(lt, rt)
+		return withFloatConv(rl, lc), lt2, withFloatConv(rr, rc), rt2
 	}
 	return rl, lt, rr, rt
+}
+
+// floatConv is the implicit cast to f64 (float.md §6) applied to the integer or decimal parts of a
+// value compared with floats: the value itself (toF64), or the fields of a composite (fields[i] nil
+// leaves field i as it is), recursing through a nested composite.
+type floatConv struct {
+	toF64  bool
+	fields []*floatConv
+}
+
+// apply converts v: 22003 where a decimal overflows or underflows f64, exactly as the cast node
+// (castToFloat). A NULL value or field stays NULL.
+func (c *floatConv) apply(v Value) (Value, error) {
+	if c == nil || v.kind == ValNull {
+		return v, nil
+	}
+	if c.toF64 {
+		return evalCast(v, scalarFloat64, nil, nil)
+	}
+	if v.kind != ValComposite {
+		return v, nil
+	}
+	src := *v.composite()
+	out := make([]Value, len(src))
+	for i, f := range src {
+		if i < len(c.fields) && c.fields[i] != nil {
+			w, err := c.fields[i].apply(f)
+			if err != nil {
+				return Value{}, err
+			}
+			out[i] = w
+			continue
+		}
+		out[i] = f
+	}
+	return CompositeValue(out), nil
+}
+
+// rowFloatConvs pairs the fields of two composite types for a comparison (composite.md §5): a field
+// pair of an integer or decimal and a float converts the integer or decimal side to f64, as
+// PostgreSQL's row comparison casts it for the float8 operator; nested composites recurse. It returns
+// each side's conversion (nil for none) and its type after it (an anonymous row with those fields
+// f64). Any other pair is returned unchanged.
+func rowFloatConvs(lt, rt resolvedType) (*floatConv, *floatConv, resolvedType, resolvedType) {
+	if lt.kind != rtComposite || rt.kind != rtComposite || len(lt.comp.fields) != len(rt.comp.fields) {
+		return nil, nil, lt, rt
+	}
+	n := len(lt.comp.fields)
+	lfields, rfields := make([]*floatConv, n), make([]*floatConv, n)
+	ltys := slices.Clone(lt.comp.fields)
+	rtys := slices.Clone(rt.comp.fields)
+	lAny, rAny := false, false
+	f64 := resolvedType{kind: rtFloat64}
+	for i := range n {
+		a, b := ltys[i].ty, rtys[i].ty
+		switch {
+		case isIntOrDecimalKind(a.kind) && isFloatKind(b.kind):
+			lfields[i], ltys[i].ty, lAny = &floatConv{toF64: true}, f64, true
+		case isFloatKind(a.kind) && isIntOrDecimalKind(b.kind):
+			rfields[i], rtys[i].ty, rAny = &floatConv{toF64: true}, f64, true
+		case a.kind == rtComposite && b.kind == rtComposite:
+			lc, rc, a2, b2 := rowFloatConvs(a, b)
+			if lc != nil {
+				lfields[i], ltys[i].ty, lAny = lc, a2, true
+			}
+			if rc != nil {
+				rfields[i], rtys[i].ty, rAny = rc, b2, true
+			}
+		}
+	}
+	var lc, rc *floatConv
+	if lAny {
+		lc, lt = &floatConv{fields: lfields}, resolvedType{kind: rtComposite, comp: &compositeRType{fields: ltys}}
+	}
+	if rAny {
+		rc, rt = &floatConv{fields: rfields}, resolvedType{kind: rtComposite, comp: &compositeRType{fields: rtys}}
+	}
+	return lc, rc, lt, rt
+}
+
+// withFloatConv wraps node in its composite field conversion (reRowFloat), node itself when conv is
+// nil.
+func withFloatConv(node *rExpr, conv *floatConv) *rExpr {
+	if conv == nil {
+		return node
+	}
+	return &rExpr{kind: reRowFloat, operand: node, floatConv: conv}
 }
 
 // narrowExactFloatConstant rewrites a comparison of an f32 operand with an f64 constant that is

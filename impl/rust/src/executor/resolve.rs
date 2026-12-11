@@ -460,7 +460,7 @@ fn resolve_comparison(
                 attempt_safe: params.last_subquery_attempt_safe,
                 elem_cast: None,
             };
-            Ok((rl, lt, rr, rt))
+            Ok(float_operands(rl, lt, rr, rt))
         })?,
         _ => {
             let (rl, lt, rr, rt) = resolve_operator_operands(scope, lhs, rhs, agg, params)?;
@@ -1800,6 +1800,9 @@ pub(crate) fn resolve_quantified(
             ));
         }
     };
+    // A row against an array of rows compares as records, which PostgreSQL's record comparison
+    // rejects when a field pairs an integer or decimal with a float (no field cast there).
+    dissimilar_float_fields(&lt, &elem)?;
     // `x` and the element type must be comparable; PG reports operator-not-found (42883) here, NOT
     // the bare 42804 a plain `int = text` raises — matching AF4's element-mismatch posture (§10.2).
     classify_comparable(&lt, &elem).map_err(|_| {
@@ -3083,7 +3086,8 @@ pub(crate) fn is_int_or_decimal(t: &ResolvedType) -> bool {
 /// PostgreSQL's operator choice for an integer or decimal operand beside a float
 /// (builtin-registration.md §8 item 19): the float8 operator, the integer or decimal operand cast
 /// to f64 — beside an f32 too, PostgreSQL's float84eq / float84pl, the cast reaching its preferred
-/// float8 — and the float operand as it is. Any other pair is returned unchanged.
+/// float8 — and the float operand as it is. Two composites whose fields pair an integer or decimal
+/// with a float convert those fields ([`row_float_convs`]). Any other pair is returned unchanged.
 pub(crate) fn float_operands(
     rl: RExpr,
     lt: ResolvedType,
@@ -3099,7 +3103,113 @@ pub(crate) fn float_operands(
         let rl = cast_to_float(rl, &lt, ScalarType::Float64);
         return (rl, f64t, rr, rt);
     }
+    if matches!(lt, ResolvedType::Composite(_)) && matches!(rt, ResolvedType::Composite(_)) {
+        let (lc, rc, lt, rt) = row_float_convs(lt, rt);
+        return (with_float_conv(rl, lc), lt, with_float_conv(rr, rc), rt);
+    }
     (rl, lt, rr, rt)
+}
+
+/// Pair the fields of two composite types for a comparison (composite.md §5): a field pair of an
+/// integer or decimal and a float converts the integer or decimal side to f64, as PostgreSQL's row
+/// comparison casts it for the float8 operator; nested composites recurse. Returns each side's
+/// conversion (`None` for none) and its type after it (an anonymous row with those fields f64). Any
+/// other pair is returned unchanged.
+pub(crate) fn row_float_convs(
+    lt: ResolvedType,
+    rt: ResolvedType,
+) -> (
+    Option<FloatConv>,
+    Option<FloatConv>,
+    ResolvedType,
+    ResolvedType,
+) {
+    let (ResolvedType::Composite(lc), ResolvedType::Composite(rc)) = (&lt, &rt) else {
+        return (None, None, lt, rt);
+    };
+    if lc.fields.len() != rc.fields.len() {
+        return (None, None, lt, rt);
+    }
+    let n = lc.fields.len();
+    let mut lconvs: Vec<Option<FloatConv>> = vec![None; n];
+    let mut rconvs: Vec<Option<FloatConv>> = vec![None; n];
+    let mut ltys = lc.fields.clone();
+    let mut rtys = rc.fields.clone();
+    let f64t = ResolvedType::Float(ScalarType::Float64);
+    for i in 0..n {
+        let (a, b) = (ltys[i].1.clone(), rtys[i].1.clone());
+        if is_int_or_decimal(&a) && matches!(b, ResolvedType::Float(_)) {
+            lconvs[i] = Some(FloatConv::ToF64);
+            ltys[i].1 = f64t.clone();
+        } else if matches!(a, ResolvedType::Float(_)) && is_int_or_decimal(&b) {
+            rconvs[i] = Some(FloatConv::ToF64);
+            rtys[i].1 = f64t.clone();
+        } else if matches!(a, ResolvedType::Composite(_)) && matches!(b, ResolvedType::Composite(_))
+        {
+            let (lc, rc, a2, b2) = row_float_convs(a, b);
+            if lc.is_some() {
+                lconvs[i] = lc;
+                ltys[i].1 = a2;
+            }
+            if rc.is_some() {
+                rconvs[i] = rc;
+                rtys[i].1 = b2;
+            }
+        }
+    }
+    let side = |convs: Vec<Option<FloatConv>>, fields, ty: ResolvedType| {
+        if convs.iter().all(Option::is_none) {
+            (None, ty)
+        } else {
+            (
+                Some(FloatConv::Fields(convs)),
+                ResolvedType::Composite(Box::new(CompositeRType { name: None, fields })),
+            )
+        }
+    };
+    let (lconv, lt) = side(lconvs, ltys, lt);
+    let (rconv, rt) = side(rconvs, rtys, rt);
+    (lconv, rconv, lt, rt)
+}
+
+/// Wrap `node` in its composite field conversion ([`RExpr::RowFloat`]); `node` itself for none.
+pub(crate) fn with_float_conv(node: RExpr, conv: Option<FloatConv>) -> RExpr {
+    match conv {
+        None => node,
+        Some(conv) => RExpr::RowFloat {
+            inner: Box::new(node),
+            conv: Box::new(conv),
+        },
+    }
+}
+
+/// PostgreSQL's 42804 for two record types compared field by field without a cast (record_eq /
+/// record_lt): a field pairing an integer or decimal with a float, at the top level or nested, has no
+/// comparison there. `Ok` for any other pair.
+pub(crate) fn dissimilar_float_fields(lt: &ResolvedType, rt: &ResolvedType) -> Result<()> {
+    let (ResolvedType::Composite(lc), ResolvedType::Composite(rc)) = (lt, rt) else {
+        return Ok(());
+    };
+    if lc.fields.len() != rc.fields.len() {
+        return Ok(());
+    }
+    for (i, ((_, a), (_, b))) in lc.fields.iter().zip(rc.fields.iter()).enumerate() {
+        if (is_int_or_decimal(a) && matches!(b, ResolvedType::Float(_)))
+            || (matches!(a, ResolvedType::Float(_)) && is_int_or_decimal(b))
+        {
+            return Err(EngineError::new(
+                SqlState::DatatypeMismatch,
+                format!(
+                    "cannot compare dissimilar column types {} and {} at record column {}",
+                    a.type_name(),
+                    b.type_name(),
+                    i + 1
+                ),
+            ));
+        }
+        dissimilar_float_fields(a, b)?;
+    }
+    Ok(())
 }
 
 /// [`float_operands`] for `x op ANY/ALL (array)` (builtin-registration.md §8 item 19): an integer or
@@ -3129,26 +3239,31 @@ pub(crate) fn float_array_operands(
 
 /// [`float_operands`] for a membership subquery whose body column is `elem`: an integer or decimal
 /// left operand beside a float column is cast to f64; beside an integer or decimal column, a float
-/// left operand compares with each value the body produces converted to f64 (`ElemCast::Float`,
-/// inside the node, charged nothing — as the f32 / f64 widening there).
+/// left operand compares with each value the body produces converted to f64 (the returned
+/// conversion, `ElemCast::Float`, inside the node, charged nothing — as the f32 / f64 widening
+/// there). A row left operand and a row-valued body pair their fields so ([`row_float_convs`]).
 pub(crate) fn float_membership_operands(
     rl: RExpr,
     lt: ResolvedType,
     elem: ResolvedType,
-) -> (RExpr, ResolvedType, ResolvedType, bool) {
+) -> (RExpr, ResolvedType, ResolvedType, Option<FloatConv>) {
     let f64t = ResolvedType::Float(ScalarType::Float64);
     if is_int_or_decimal(&lt) && matches!(elem, ResolvedType::Float(_)) {
         return (
             cast_to_float(rl, &lt, ScalarType::Float64),
             f64t,
             elem,
-            false,
+            None,
         );
     }
     if matches!(lt, ResolvedType::Float(_)) && is_int_or_decimal(&elem) {
-        return (rl, lt, f64t, true);
+        return (rl, lt, f64t, Some(FloatConv::ToF64));
     }
-    (rl, lt, elem, false)
+    if matches!(lt, ResolvedType::Composite(_)) && matches!(elem, ResolvedType::Composite(_)) {
+        let (lc, rc, lt, elem) = row_float_convs(lt, elem);
+        return (with_float_conv(rl, lc), lt, elem, rc);
+    }
+    (rl, lt, elem, None)
 }
 
 /// The comparisons' (and IS [NOT] DISTINCT FROM's) rewrite of an f32 operand compared with an f64

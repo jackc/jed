@@ -3848,6 +3848,8 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             )
         }
         RExpr::ArrayCast { inner, .. } => format!("array_cast({})", render_rexpr(inner)),
+        // A conversion inside the comparison, shown as its operand.
+        RExpr::RowFloat { inner, .. } => render_rexpr(inner),
         RExpr::CompositeCast { inner, to, .. } => {
             let target = match to {
                 Some(ColType::Composite { name, .. }) => name.as_str(),
@@ -7579,18 +7581,15 @@ fn resolve_node(
                 plan_membership_subquery(scope, lhs, query, agg, params)?;
             // Different host types are reconciled by an implicit cast, as for `=` (host-types.md
             // §5.2).
-            let (rlhs, lt, elem, elem_cast) = if row_valued {
+            let (rlhs, lt, elem, cast) = if row_valued {
                 (rlhs, lt, elem, None)
             } else {
-                let (rlhs, lt, elem, cast) =
-                    reconcile_host_membership(scope, rlhs, lt, elem, params);
-                let (rlhs, lt, elem, float) = float_membership_operands(rlhs, lt, elem);
-                (
-                    rlhs,
-                    lt,
-                    elem,
-                    if float { Some(ElemCast::Float) } else { cast },
-                )
+                reconcile_host_membership(scope, rlhs, lt, elem, params)
+            };
+            let (rlhs, lt, elem, float) = float_membership_operands(rlhs, lt, elem);
+            let elem_cast = match float {
+                Some(conv) => Some(ElemCast::Float(Box::new(conv))),
+                None => cast,
             };
             classify_comparable(&lt, &elem)
                 .map_err(|e| comparison_operator_error(e, "=", &lt, &elem))?;
@@ -8579,18 +8578,15 @@ fn resolve_node(
                 plan_membership_subquery(scope, lhs, query, agg, params)?;
             // Different host types are reconciled by an implicit cast, as for `=` (host-types.md
             // §5.2).
-            let (rlhs, lt, elem, elem_cast) = if row_valued {
+            let (rlhs, lt, elem, cast) = if row_valued {
                 (rlhs, lt, elem, None)
             } else {
-                let (rlhs, lt, elem, cast) =
-                    reconcile_host_membership(scope, rlhs, lt, elem, params);
-                let (rlhs, lt, elem, float) = float_membership_operands(rlhs, lt, elem);
-                (
-                    rlhs,
-                    lt,
-                    elem,
-                    if float { Some(ElemCast::Float) } else { cast },
-                )
+                reconcile_host_membership(scope, rlhs, lt, elem, params)
+            };
+            let (rlhs, lt, elem, float) = float_membership_operands(rlhs, lt, elem);
+            let elem_cast = match float {
+                Some(conv) => Some(ElemCast::Float(Box::new(conv))),
+                None => cast,
             };
             classify_comparable(&lt, &elem).map_err(|_| {
                 EngineError::new(

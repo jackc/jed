@@ -302,11 +302,21 @@ The cast is an ordinary cast node, charged one `operator_eval` per evaluation an
 a float constant is cast, so no integer index applies (PostgreSQL's plan too). A literal still
 adapts without a cast node (§4). Inside one node (set operations, `VALUES` rows, membership
 subqueries, array unification) the values convert without a charge, as the `f32 → f64` widening
-does. A row or record *field* comparison converts at the value level; there a `decimal` beyond the
-`f64` range compares as `±Infinity` rather than raising `22003` (the one place jed's conversion
-saturates). A foreign key never pairs an integer or decimal with a float column (constraints.md
-§6.2 step 5): the comparison is many-to-one, not the exact equality a key probe needs.
-Pinned by `suites/types/float_implicit_cast.test`.
+does. A row or record comparison (`=`, `<`, `IS DISTINCT FROM`, `IN`, a row subquery or row
+membership) converts each integer or decimal field paired with a float field the same way, before
+comparing and whatever the other field holds, NULL included. Every one of these conversions raises
+`22003` for a `decimal` outside the `f64` range, as the cast node does: jed's conversion never
+saturates. A row against an *array* of rows compares as PostgreSQL's records do, without a field
+cast, so such a pair is `42804` there (PostgreSQL's "cannot compare dissimilar column types").
+Two divergences remain, both from PostgreSQL's evaluation order rather than its casts:
+- PostgreSQL expands `ROW(a, b) = ROW(c, d)` into `a = c AND b = d`, so a false earlier field can
+  skip a later field's cast (`ROW(3, 1e400) = ROW(2::float8, 1)` is false there). jed converts
+  every paired field first, so that comparison is `22003`.
+- `NULLIF` and simple `CASE` over rows are `42804` in PostgreSQL. jed compares them as `=` does.
+
+A foreign key never pairs an integer or decimal with a float column (constraints.md §6.2 step 5):
+the comparison is many-to-one, not the exact equality a key probe needs. Pinned by
+`suites/types/float_implicit_cast.test` and `suites/types/float_implicit_cast_overflow.test`.
 
 Casts ([../types/casts.toml](../types/casts.toml)):
 

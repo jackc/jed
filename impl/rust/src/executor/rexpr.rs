@@ -917,14 +917,48 @@ pub(crate) struct HostCallSigs {
 
 /// A membership subquery's conversion of each value its body produces (`RExpr::Subquery`'s
 /// `elem_cast`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ElemCast {
     /// The host cast function converting each value to the left operand's type, the implicit cast
     /// reconciling two host types (host-types.md §5.2, `reconcile_host_membership`).
     Host(usize),
-    /// A float left operand beside an integer or decimal body column: each value by its implicit
-    /// cast to f64 (float.md §6, `float_membership_operands`), inside the node, charged nothing.
-    Float,
+    /// A float left operand beside an integer or decimal body column (or a row's float field beside
+    /// one): each value by its implicit cast to f64 (float.md §6, `float_membership_operands`),
+    /// inside the node, charged nothing.
+    Float(Box<FloatConv>),
+}
+
+/// The implicit cast to f64 (float.md §6) applied to the integer or decimal parts of a value
+/// compared with floats: the value itself, or the fields of a composite (`None` leaves a field as it
+/// is), recursing through a nested composite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FloatConv {
+    ToF64,
+    Fields(Vec<Option<FloatConv>>),
+}
+
+impl FloatConv {
+    /// Convert `v`: 22003 where a decimal overflows or underflows f64, exactly as the cast node
+    /// (`cast_to_float`). A NULL value or field stays NULL.
+    pub(crate) fn apply(&self, v: Value) -> crate::Result<Value> {
+        match (self, v) {
+            (_, Value::Null) => Ok(Value::Null),
+            (FloatConv::ToF64, v) => {
+                crate::executor::arith::numeric_to_float(&v, crate::types::ScalarType::Float64)
+            }
+            (FloatConv::Fields(convs), Value::Composite(fields)) => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (i, f) in fields.into_iter().enumerate() {
+                    match convs.get(i).and_then(Option::as_ref) {
+                        Some(c) => out.push(c.apply(f)?),
+                        None => out.push(f),
+                    }
+                }
+                Ok(Value::Composite(out))
+            }
+            (FloatConv::Fields(_), v) => Ok(v),
+        }
+    }
 }
 
 pub(crate) enum RExpr {
@@ -1102,6 +1136,13 @@ pub(crate) enum RExpr {
     /// the domain's declared type text (`posint`, `posint[]`) for a domain cast — one
     /// `operator_eval`, rendered `cast(inner as label)` — or `None` for the plan a cast to a
     /// composite type with domain-typed fields runs, which renders and charges as `inner` alone.
+    /// A composite operand of a comparison with its integer and decimal fields converted to f64
+    /// where the other side's field is a float (`row_float_convs`; float.md §6): 22003 as the cast
+    /// node, charged nothing — a conversion inside the comparison. Rendered as `inner`.
+    RowFloat {
+        inner: Box<RExpr>,
+        conv: Box<FloatConv>,
+    },
     DomainCoerce {
         inner: Box<RExpr>,
         plan: std::sync::Arc<DomainPlan>,

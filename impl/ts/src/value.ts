@@ -633,9 +633,9 @@ function numericCmp(a: Value, b: Value): number | undefined {
 }
 
 // numericAsF64 is an integer or decimal value converted to f64 for a comparison with a float inside
-// a row or record (float.md §6: the integer or decimal side takes its implicit cast to f64). A
-// decimal beyond the binary64 range compares as ±Infinity and one too small for it as zero, where
-// a resolved cast node would raise 22003.
+// a row or record (float.md §6: the integer or decimal side takes its implicit cast to f64). The
+// value-order fallback only: a resolved comparison converts such a field first ("rowFloat",
+// rowFloatConvs), raising 22003 for a decimal outside the f64 range, so none reaches here.
 function numericAsF64(v: Value & { kind: "int" | "decimal" }): number {
   return v.kind === "int" ? Number(v.int) : Number(v.dec.render());
 }

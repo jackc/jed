@@ -2359,6 +2359,12 @@ file = "types/create_function_window_jed.test"
 sql = "CREATE OPERATOR ### (LEFTARG = i64, RIGHTARG = i64, FUNCTION = my_lag)"
 reason = "jed: an operator, aggregate or cast calls a scalar function, so a window function's name does not resolve there (42883), as a set-returning function's does not. PostgreSQL accepts a window function as an operator's function and fails when the operator is used."
 
+# --- row comparison with a float field (float.md §6): jed converts every paired field first.
+[[override]]
+file = "types/float_implicit_cast_overflow.test"
+sql = "SELECT ROW(3, 1e400::numeric) = ROW(2::f64, 1::f64)"
+reason = "PostgreSQL expands a row = into an AND of per-field comparisons and stops at the first false one (3 = 2), so the decimal field's cast to float8 never runs and the result is false. jed converts every integer or decimal field paired with a float field before comparing the rows, so the out-of-range decimal raises 22003: the conversion is a property of the field pair, not of evaluation order."
+
 # --- interval * float8 (interval.md §5): jed has no infinite interval.
 [[override]]
 file = "expr/interval_scale_float.test"
