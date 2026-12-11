@@ -243,7 +243,7 @@ func TestOperatorsMatchSpec(t *testing.T) {
 	// A row another core has and Go does not yet is not Go's (catalog.toml cores).
 	var rows []tomlRow
 	for _, row := range readTomlTables(t, specPath(t, "functions/catalog.toml"), "operator") {
-		if !row.has("cores") || slices.Contains(row.strs("cores"), "go") {
+		if cores := row.strs("cores"); len(cores) == 0 || slices.Contains(cores, "go") {
 			rows = append(rows, row)
 		}
 	}
@@ -364,7 +364,13 @@ func TestSetReturningMatchSpec(t *testing.T) {
 	// The generated set-returning descriptor table must match the canonical catalog's
 	// [[set_returning]] rows field-for-field (codegen middle path, CLAUDE.md §5). SRFs are
 	// overloaded across ARITY and argument family (one row per (name, arity, arg_families)) — functions.md §10.
-	rows := readTomlTables(t, specPath(t, "functions/catalog.toml"), "set_returning")
+	// A row another core has and Go does not is not Go's (catalog.toml cores).
+	var rows []tomlRow
+	for _, row := range readTomlTables(t, specPath(t, "functions/catalog.toml"), "set_returning") {
+		if cores := row.strs("cores"); len(cores) == 0 || slices.Contains(cores, "go") {
+			rows = append(rows, row)
+		}
+	}
 	if len(rows) != len(builtinTier().setReturning) {
 		t.Fatalf("set_returning count: spec %d, generated %d", len(rows), len(builtinTier().setReturning))
 	}
@@ -631,7 +637,7 @@ func TestRegistryCoversCatalog(t *testing.T) {
 		case "regexp_replace", "regexp_match", "regexp_like", "regexp_count", "regexp_substr", "regexp_instr",
 			"regexp_split_to_array":
 			// A regex scalar function (regex.md §8 / §8b): no scalar kernel id — the kernel is the
-			// reRegexFunc eval, reached from resolveRegexFunc. Its result is a scalar (text / boolean /
+			// reRegexFunc eval, reached from the regexp kernels' binders. Its result is a scalar (text / boolean /
 			// i32) or a concrete text[] code.
 			concreteArray := false
 			if base, ok := strings.CutSuffix(o.Result, "[]"); ok {

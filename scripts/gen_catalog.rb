@@ -151,14 +151,15 @@ def hand_resolved_functions
 end
 
 # The hand-resolved names that return a set (catalog.toml hand_resolved_set_returning): sorted, each
-# one of hand_resolved_functions and none a [[set_returning]] row's.
+# one of hand_resolved_functions and none a [[set_returning]] row's but a row some cores do not have
+# yet (`cores`, jsonb_path_query_tz while it lands Go first).
 def hand_resolved_set_returning
   names = TomlRB.load_file(CATALOG)["hand_resolved_set_returning"] || []
   fail!("#{CATALOG}: hand_resolved_set_returning is empty") if names.empty?
   fail!("#{CATALOG}: hand_resolved_set_returning is not sorted and unique") if names != names.uniq.sort
   stray = names - hand_resolved_functions
   fail!("#{CATALOG}: hand_resolved_set_returning names outside hand_resolved_functions: #{stray.join(', ')}") unless stray.empty?
-  rows = names & set_returning.map { |r| r["name"] }
+  rows = names & set_returning.reject { |r| r.key?("cores") }.map { |r| r["name"] }
   fail!("#{CATALOG}: hand_resolved_set_returning names with a [[set_returning]] row: #{rows.join(', ')}") unless rows.empty?
   names
 end
@@ -1163,7 +1164,8 @@ def main
   TARGETS.each do |rel, builder, core|
     path = File.join(REPO, rel)
     core_ops = ops.select { |o| Array(o.fetch("cores", CORES)).include?(core) }
-    content = send(builder, core_ops, aggs, srfs, wins)
+    core_srfs = srfs.select { |s| Array(s.fetch("cores", CORES)).include?(core) }
+    content = send(builder, core_ops, aggs, core_srfs, wins)
     if check
       current = File.exist?(path) ? File.read(path) : nil
       stale << rel unless current == content

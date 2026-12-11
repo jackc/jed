@@ -42,7 +42,9 @@
 #      reserved set id (set_of_promoted);
 #      null is "empty_on_null"; column is a non-empty string. "promote" requires each
 #      operand family to have a promotion rule (NOT a comparable pair — an SRF widens its
-#      own args among themselves, it never compares two families). (name, arity) is unique.
+#      own args among themselves, it never compares two families). (name, arity) is unique. A row
+#      may declare PostgreSQL's parameter names (arg_names, one per argument), trailing defaults
+#      (arg_defaults, SQL literal text, at most arity), a volatility (absent: immutable) and cores.
 #      column_source is out_param|function; a "function" column equals the surface; every
 #      overload of one name agrees on column + column_source (the cores look it up by name).
 #  13. OPTIONAL named/default args (scalar functions — functions.md §11): if present,
@@ -110,7 +112,7 @@
 #      one: every VARIADIC row, every row with a polymorphic slot and every hand_resolved_functions
 #      name that is not an aggregate, a window function, a grammar form (grouping, merge_action) or
 #      reserved with no resolver (generate_subscripts, string_to_table) has a scalar or FROM hook,
-#      and every [[set_returning]] row a FROM hook.
+#      and every [[set_returning]] row of the core's view a FROM hook or set kernels (28).
 #  28. The row kernels (builtin-registration.md §7 step 6c item 1): every catalog.toml operator row
 #      and scalar function row no scalar resolver hook types (the range constructors included in the
 #      hooked names) has each tuple of its families' member types implemented by exactly one
@@ -122,8 +124,12 @@
 #      (HAND_RESOLVED_AGGREGATES: the ordered-set and hypothetical-set ones, which are
 #      HOOKLESS_AGGREGATES, and json[b]_object_agg[_unique]) has at least one aggregate kernel
 #      naming it alone ({ name }), of its kind (direct_args for an ordered-set one, hypothetical for
-#      a hypothetical-set one), no two of one name with the same contract. The [[set_returning]]
-#      rows are all hooked (27).
+#      a hypothetical-set one), no two of one name with the same contract. Every [[set_returning]]
+#      row no FROM hook types has each tuple of its families' member types implemented by exactly
+#      one set kernel's `builtin` entry (set_returning = true; its facts the row's errors,
+#      volatility, strict, cost generated_row; its result the row's, or its columns the function's
+#      OUT parameters, the last the row's column and result; builtin-registration.md §7 step 6c
+#      item 4).
 #
 # Exit 0 = catalog is internally coherent and cross-references resolve; nonzero =
 # the offending problem.
@@ -201,6 +207,9 @@ AGG_REQUIRED_FIELDS  = %w[name kind surface arg result null errors].freeze
 RESERVED_SRF_RESULTS = %w[set_of_promoted set_of_element].to_set
 SRF_NULL_BEHAVIORS   = %w[empty_on_null].to_set
 SRF_REQUIRED_FIELDS  = %w[name kind surface arity arg_families arg_resolution result column column_source null errors].freeze
+# PostgreSQL's parameter names and trailing defaults, the volatility (absent: immutable) and the
+# cores whose view has the row (a Go-first step's, builtin-registration.md §7 step 6c item 4).
+SRF_OPTIONAL_FIELDS  = %w[arg_names arg_defaults volatility cores].freeze
 # Where an SRF's output column name comes from (functions.md §10): a named OUT parameter (a table
 # alias does not rename it) or the function name (a table alias replaces it).
 SRF_COLUMN_SOURCES   = %w[out_param function].to_set
@@ -530,6 +539,23 @@ def main
       fail!("set_returning #{id}: error code #{code.inspect} is not in registry.toml") unless error_codes.include?(code)
     end
 
+    check_cores(sf, "set_returning #{id}")
+    if sf.key?("arg_names")
+      an = sf["arg_names"]
+      ok = an.is_a?(Array) && an.length == sf["arity"] && an.all? { |n| n.is_a?(String) && n.match?(/\A[a-z_][a-z0-9_]*\z/) } && an.uniq == an
+      fail!("set_returning #{id}: arg_names must be one unique lowercase name per argument") unless ok
+    end
+    if sf.key?("arg_defaults")
+      ad = sf["arg_defaults"]
+      ok = ad.is_a?(Array) && !ad.empty? && ad.length <= sf["arity"] && ad.all? { |d| d.is_a?(String) && !d.empty? }
+      fail!("set_returning #{id}: arg_defaults must be 1..arity non-empty SQL literal texts") unless ok
+    end
+    if sf.key?("volatility") && !VOLATILITIES.include?(sf["volatility"])
+      fail!("set_returning #{id}: volatility must be immutable|stable|volatile")
+    end
+    extra = sf.keys - SRF_REQUIRED_FIELDS - SRF_OPTIONAL_FIELDS
+    fail!("set_returning #{id}: unknown field(s) #{extra.join(', ')}") unless extra.empty?
+
     srf_sigs << [sf["name"], sf["arity"], args]
   end
   dup_srfs = srf_sigs.tally.select { |_, n| n > 1 }.keys
@@ -585,7 +611,7 @@ def main
   coercions = check_arg_coercion(compare, scalars, casts)
 
   # (22) the engine-kernel catalog and its cross-check against the built-in rows
-  kernels = check_kernels(operators, windows, aggregates, scalars, error_codes)
+  kernels = check_kernels(operators, windows, aggregates, scalars, error_codes, set_returning)
 
   # (26) the type codecs
   codecs = check_codecs(scalars, kernels)
@@ -605,8 +631,9 @@ def main
         (b["kind"] == "function" && !fn_names.include?(b["name"])) || !Array(b.fetch("cores", CORES)).include?(core)
       end)
     end
-    core_hooks = check_resolver_hooks(catalog, core_ops, set_returning, core_kernels, codecs, core)
-    covered = check_row_kernels(core_ops, windows, aggregates, scalars["type"] || [], core_kernels, core_hooks, ranges["range"] || [])
+    core_srfs = set_returning.select(&in_core)
+    core_hooks = check_resolver_hooks(catalog, core_ops, core_srfs, core_kernels, codecs, core)
+    covered = check_row_kernels(core_ops, windows, aggregates, scalars["type"] || [], core_kernels, core_hooks, ranges["range"] || [], core_srfs)
     hooks ||= core_hooks
     row_kernels ||= covered
   end
@@ -987,14 +1014,19 @@ def check_resolver_hooks(catalog, operators, set_returning, kernels, codecs, cor
     next if registered.include?([o["name"], o["arg_families"]])
     fail!("catalog.toml: function #{o['name']} (#{o['variadic'] ? 'VARIADIC' : 'a polymorphic slot'}) has no scalar resolver hook (#{core})")
   end
+  # A set-returning name a FROM hook does not type resolves through its rows' set kernels (28).
+  set_kernel_names = kernels.select { |k| k.fetch("set_returning", false) }.flat_map { |k| k["builtin"].map { |b| b["name"] } }.to_set
   srf_names.each do |n|
-    fail!("catalog.toml: set-returning function #{n} has no FROM resolver hook") unless hooked["from"][n]
+    next if hooked["from"][n] || set_kernel_names.include?(n)
+
+    fail!("catalog.toml: set-returning function #{n} has no FROM resolver hook or set kernel (#{core})")
   end
   hand.each do |n|
     next if HOOKLESS_GRAMMAR.include?(n) || HOOKLESS_RESERVED.include?(n) || HOOKLESS_AGGREGATES.include?(n)
     next if hooked["scalar"][n] || hooked["from"][n]
     # A name whose hook has retired in this core resolves through its rows' registrations.
     next if fn_names.include?(n)
+    next if srf_names.include?(n) && set_kernel_names.include?(n)
 
     fail!("catalog.toml: hand-resolved function #{n} has no resolver hook (#{core})")
   end
@@ -1039,8 +1071,10 @@ def check_codecs(scalars, kernels)
 end
 
 # (22) the engine-kernel catalog (kernels.toml).
-KERNEL_FIELDS = %w[name args result volatility strict traps preserves_equality errors cost builtin].freeze
-KERNEL_OPTIONAL = %w[result_byte_cost keeps_inputs builtin_cast host window frame_sensitive aggregate direct_args hypothetical variadic cores].freeze
+# A set kernel (set_returning = true, PostgreSQL's proretset) declares its result or, returning
+# TABLE(...), its columns (OUT parameters) in its place.
+KERNEL_FIELDS = %w[name args volatility strict traps preserves_equality errors cost builtin].freeze
+KERNEL_OPTIONAL = %w[result columns set_returning result_byte_cost keeps_inputs builtin_cast host window frame_sensitive aggregate direct_args hypothetical variadic cores].freeze
 # The aggregate-only fields: an ordered-set kernel's direct-argument count, and the hypothetical-set
 # and VARIADIC "any" flags (PostgreSQL's aggkind, aggnumdirectargs, provariadic).
 AGGREGATE_ONLY_FIELDS = %w[direct_args hypothetical variadic].freeze
@@ -1104,7 +1138,7 @@ def check_kernel_slot(id, what, slot, scalar_ids, class_by_id)
   end
 end
 
-def check_kernels(operators, windows, aggregates, scalars, error_codes)
+def check_kernels(operators, windows, aggregates, scalars, error_codes, set_returning)
   doc = TomlRB.load_file(File.join(FUNC_DIR, "kernels.toml"))
   fail!("kernels.toml: schema_version must be 1") unless doc["schema_version"] == 1
   kernels = doc["kernel"] || []
@@ -1130,7 +1164,19 @@ def check_kernels(operators, windows, aggregates, scalars, error_codes)
     fail!("kernel #{id}: name must be lowercase snake_case") unless id.match?(/\A[a-z][a-z0-9]*(_[a-z0-9]+)+\z/)
     fail!("kernel #{id}: args must be an array") unless k["args"].is_a?(Array)
     k["args"].each_with_index { |s, i| check_kernel_slot(id, "argument #{i + 1}", s, scalar_ids, class_by_id) }
-    check_kernel_slot(id, "result", k["result"], result_ids, class_by_id)
+    set = k.fetch("set_returning", false)
+    fail!("kernel #{id}: set_returning must be a boolean") unless [true, false].include?(set)
+    if k.key?("columns")
+      cols = k["columns"]
+      fail!("kernel #{id}: columns only on a set kernel, in place of result") unless set && !k.key?("result")
+      ok = cols.is_a?(Array) && cols.length >= 2 && cols.all? { |c| c.is_a?(Hash) && c["name"].is_a?(String) && !c["name"].empty? }
+      fail!("kernel #{id}: columns must be two or more { name, <slot> } tables") unless ok
+      fail!("kernel #{id}: column names must be unique") unless cols.map { |c| c["name"] }.uniq.length == cols.length
+      cols.each { |c| check_kernel_slot(id, "column #{c['name']}", c.reject { |key, _| key == "name" }, result_ids, class_by_id) }
+    else
+      fail!("kernel #{id}: missing field `result`") unless k.key?("result")
+      check_kernel_slot(id, "result", k["result"], result_ids, class_by_id)
+    end
     fail!("kernel #{id}: volatility must be immutable|stable|volatile") unless VOLATILITIES.include?(k["volatility"])
     %w[strict traps preserves_equality].each do |f|
       fail!("kernel #{id}: #{f} must be a boolean") unless [true, false].include?(k[f])
@@ -1184,10 +1230,57 @@ def check_kernels(operators, windows, aggregates, scalars, error_codes)
     end
     fail!("kernel #{id}: only a window kernel declares frame_sensitive") if k.key?("frame_sensitive")
     AGGREGATE_ONLY_FIELDS.each { |f| fail!("kernel #{id}: only an aggregate kernel declares #{f}") if k.key?(f) }
+    if set
+      fail!("kernel #{id}: a set kernel is not offered to a registration yet (host = false)") unless k["host"] == false
+      fail!("kernel #{id}: a set kernel takes no builtin_cast") if k.key?("builtin_cast")
+      k["builtin"].each { |b| check_set_kernel_builtin(k, b, set_returning, scalar_by_id, class_by_id) }
+      next
+    end
     k["builtin"].each { |b| check_kernel_builtin(k, b, operators, scalar_by_id, class_by_id) }
     Array(k["builtin_cast"]).each { |c| check_kernel_cast(k, c, casts, scalar_by_id, class_by_id) }
   end
   kernels
+end
+
+# One `builtin` entry of set kernel k against the [[set_returning]] row it names ({ name, families }):
+# the row exists in a core of the kernel's, its member type tuples meet the kernel's argument slots,
+# its result the kernel's result (or the last of its columns, the row's column), and its facts are the
+# kernel's: errors, volatility (absent: immutable), strict (empty_on_null), cost generated_row.
+def check_set_kernel_builtin(k, b, set_returning, scalar_by_id, class_by_id)
+  id = k["name"]
+  ok = b.is_a?(Hash) && b.keys.sort == %w[families name]
+  fail!("kernel #{id}: builtin #{b.inspect} needs exactly name and families") unless ok
+  sig = "#{b['name']}(#{b['families'].join(', ')})"
+  cores = Array(k.fetch("cores", CORES))
+  row = set_returning.find do |r|
+    r["name"] == b["name"] && r["arg_families"] == b["families"] && (Array(r.fetch("cores", CORES)) & cores).any?
+  end
+  fail!("kernel #{id}: builtin #{sig}: no [[set_returning]] row of that name has those families") unless row
+  fail!("kernel #{id}: builtin #{sig}: arity #{b['families'].length} != the kernel's #{k['args'].length}") unless b["families"].length == k["args"].length
+  builtin_tuples(b, scalar_by_id).each do |args|
+    args.each_with_index do |t, i|
+      fail!("kernel #{id}: builtin #{sig}: argument #{i + 1} (#{t}) does not meet the kernel's contract") unless slot_admits?(k["args"][i], t, scalar_by_id, class_by_id)
+    end
+  end
+  result = row["result"]
+  slot = k["result"]
+  if k.key?("columns")
+    last = k["columns"].last
+    fail!("kernel #{id}: builtin #{sig}: the last column #{last['name']} is not the row's column #{row['column']}") unless last["name"] == row["column"]
+    slot = last.reject { |key, _| key == "name" }
+  end
+  container = result.end_with?("[]") && scalar_by_id.key?(result.delete_suffix("[]"))
+  result_ok = container ? slot.fetch("types", []).include?(result) : scalar_by_id.key?(result) && slot_admits?(slot, result, scalar_by_id, class_by_id)
+  fail!("kernel #{id}: builtin #{sig}: result #{result} does not meet the kernel's contract") unless result_ok
+  facts = {
+    "volatility" => row.fetch("volatility", "immutable"),
+    "strict" => true,
+    "errors" => row["errors"].sort,
+    "cost" => "generated_row",
+  }
+  facts.each do |f, v|
+    fail!("kernel #{id}: builtin #{sig}: #{f} #{k[f].inspect} differs from the set-returning row's #{v.inspect}") unless k[f] == v
+  end
 end
 
 # One `builtin_cast` of kernel k against the casts.toml row it names: the row exists, its types meet
@@ -1470,9 +1563,9 @@ end
 # implemented by exactly one kernel's `builtin` entry, and every [[window]] row each of its call
 # forms (window_forms) by exactly one window kernel's, and every [[aggregate]] row each of its
 # argument type tuples (aggregate_tuples) by exactly one aggregate kernel's (§8 item 12 (a)). The
-# [[set_returning]] rows are all typed by FROM resolver hooks (check 27). Returns the number of rows
-# covered.
-def check_row_kernels(operators, windows, aggregates, scalars, kernels, hooks, ranges)
+# Every [[set_returning]] row no FROM hook types has its set kernels (check 27). Returns the number of
+# rows covered.
+def check_row_kernels(operators, windows, aggregates, scalars, kernels, hooks, ranges, set_returning)
   scalar_by_id = scalars.to_h { |t| [t["id"], t] }
   agg_covered = Hash.new { |h, key| h[key] = [] }
   hand_forms = Hash.new { |h, key| h[key] = [] }
@@ -1510,7 +1603,23 @@ def check_row_kernels(operators, windows, aggregates, scalars, kernels, hooks, r
       fail!("catalog.toml: window #{sig} has more than one kernel: #{ks.join(', ')}") if ks.length > 1
     end
   end
-  kernels = kernels.reject { |k| k.fetch("window", false) || k.fetch("aggregate", false) }
+  from_hooked = hooks.select { |h| h["call"] == "from" }.flat_map { |h| h["functions"] }.to_set
+  set_covered = Hash.new { |h, key| h[key] = [] }
+  kernels.select { |k| k.fetch("set_returning", false) }.each do |k|
+    k["builtin"].each do |b|
+      builtin_tuples(b, scalar_by_id).each { |args| set_covered[[b["name"], b["families"], args]] << k["name"] }
+    end
+  end
+  set_rows = set_returning.reject { |s| from_hooked.include?(s["name"]) }
+  set_rows.each do |s|
+    sig = "#{s['name']}(#{s['arg_families'].join(', ')})"
+    builtin_tuples({ "families" => s["arg_families"] }, scalar_by_id).each do |args|
+      ks = set_covered[[s["name"], s["arg_families"], args]]
+      fail!("catalog.toml: set_returning #{sig} has no set kernel at (#{args.join(', ')}) (kernels.toml builtin)") if ks.empty?
+      fail!("catalog.toml: set_returning #{sig} has more than one set kernel at (#{args.join(', ')}): #{ks.join(', ')}") if ks.length > 1
+    end
+  end
+  kernels = kernels.reject { |k| k.fetch("window", false) || k.fetch("aggregate", false) || k.fetch("set_returning", false) }
   hooked = hooks.select { |h| h["call"] == "scalar" }.flat_map { |h| h["functions"] }.to_set
   if hooks.any? { |h| h.fetch("range_constructors", false) }
     ranges.each { |r| hooked << r["id"]; Array(r["aliases"]).each { |a| hooked << a } }
@@ -1550,7 +1659,7 @@ def check_row_kernels(operators, windows, aggregates, scalars, kernels, hooks, r
   end
   ordered = HAND_RESOLVED_AGGREGATES.reject { |_, kind| kind == :plain }.keys.to_set
   fail!("verify.rb: the ordered-set and hypothetical-set HAND_RESOLVED_AGGREGATES are not HOOKLESS_AGGREGATES") unless ordered == HOOKLESS_AGGREGATES
-  rows.length + windows.length + aggregates.length + HAND_RESOLVED_AGGREGATES.length
+  rows.length + windows.length + aggregates.length + HAND_RESOLVED_AGGREGATES.length + set_rows.length
 end
 
 main

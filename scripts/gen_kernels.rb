@@ -104,7 +104,7 @@ def kernels
     {
       name: k.fetch("name"),
       args: k.fetch("args").map(&slot),
-      result: slot.(k.fetch("result")),
+      result: k.key?("columns") ? { classes: [], builtins: [], polymorphic: "" } : slot.(k.fetch("result")),
       volatility: k.fetch("volatility"),
       strict: k.fetch("strict"),
       traps: k.fetch("traps"),
@@ -124,6 +124,10 @@ def kernels
       direct_args: k.fetch("direct_args", -1),
       hypothetical: k.fetch("hypothetical", false),
       variadic: k.fetch("variadic", false),
+      # A set-returning kernel (PostgreSQL's proretset) and its output columns (its OUT
+      # parameters, RETURNS TABLE), each [name, slot]; a kernel with columns has no one result.
+      set_returning: k.fetch("set_returning", false),
+      columns: k.fetch("columns", []).map { |c| [c.fetch("name"), slot.(c)] },
       # The catalog rows the kernel implements: { name, args } (exact types) or { name, families }
       # (a whole row by its argument families), or { name } alone (a hand-resolved aggregate); kind
       # "function" names the function row of a name an operator row shares. An entry naming a
@@ -247,7 +251,7 @@ def reserved_functions
     rows = catalog_rows.select { |o| o["kind"] == "function" }
     rows.flat_map do |row|
       fams = row["arg_families"]
-      kernels.reject { |k| k[:window] || k[:aggregate] }.flat_map do |k|
+      kernels.reject { |k| k[:window] || k[:aggregate] || k[:set_returning] }.flat_map do |k|
         k[:builtin].filter_map do |b|
           next unless b[:name] == row["name"] && names_function?(b)
 
@@ -293,6 +297,52 @@ def go_reserved_functions
   end.join("\n")
 end
 
+# The reserved component's set-returning registrations (builtin-registration.md §7 step 6c item 4):
+# one per catalog.toml [[set_returning]] row a set kernel names by its families, in catalog order —
+# [name, argument types, result, columns, kernel, parameter names, defaults]. A row's slots are its
+# families (a one-member family as its type); its result is the row's SETOF type, or, for a kernel
+# with columns (json_each), none: the registration returns the kernel's columns, RETURNS TABLE.
+def reserved_set_functions
+  @reserved_set_functions ||= {}
+  @reserved_set_functions[core] ||= begin
+    members = Hash.new { |h, f| h[f] = [] }
+    scalars.each { |t| members[t["family"]] << t["id"] }
+    rows = (TomlRB.load_file(CATALOG)["set_returning"] || []).select { |r| in_core?(r) }
+    rows.flat_map do |row|
+      fams = row["arg_families"]
+      kernels.select { |k| k[:set_returning] }.flat_map do |k|
+        k[:builtin].filter_map do |b|
+          next unless b[:name] == row["name"] && b[:families] == fams
+
+          args = fams.map { |f| members[f].length > 1 ? "family:#{f}" : members[f].fetch(0) }
+          [row["name"], args, row["result"], k[:columns], k[:name], row["arg_names"], row["arg_defaults"]]
+        end
+      end
+    end
+  end
+end
+
+# A set-returning registration as the public SETOF and TABLE registrations spell it, naming its
+# kernel; parameter names and defaults as go_reserved_functions declares them.
+def go_reserved_set_functions
+  reserved_set_functions.map do |name, args, result, columns, kernel, names, defaults|
+    named = names ? ".WithParamNames(#{str_list(names)})" : ""
+    if defaults
+      first = args.length - defaults.length
+      values = defaults.each_with_index.map do |d, i|
+        "reservedDefault(\"#{args.fetch(first + i)}\", #{d.dump})"
+      end
+      named += ".WithDefaults(#{values.join(', ')})"
+    end
+    if columns.empty?
+      "\t\tnewEngineKernelSetFunction(\"#{name}\", []string{#{str_list(args)}}, \"#{result}\", \"#{kernel}\")#{named},"
+    else
+      cols = columns.map { |cn, s| "{Name: \"#{cn}\", Type: \"#{s[:builtins].fetch(0)}\"}" }.join(", ")
+      "\t\tnewEngineKernelTableFunction(\"#{name}\", []string{#{str_list(args)}}, []HostColumn{#{cols}}, \"#{kernel}\")#{named},"
+    end
+  end.join("\n")
+end
+
 # The reserved component's operator registrations (builtin-registration.md §7 step 6c item 3): one
 # per type tuple of every catalog.toml operator row with a symbol, in catalog order, as the public
 # registration spells it — [symbol, kernel, left, right, result], left "" for a prefix operator. A
@@ -311,7 +361,7 @@ def reserved_operators
     rows = catalog_rows.select { |o| o["kind"] != "function" && o["symbol"] }
     rows.flat_map do |row|
       fams = row["arg_families"]
-      kernels.reject { |k| k[:window] || k[:aggregate] }.flat_map do |k|
+      kernels.reject { |k| k[:window] || k[:aggregate] || k[:set_returning] }.flat_map do |k|
         k[:builtin].flat_map do |b|
           next [] unless b[:name] == row["name"] && b[:kind] != "function"
 
@@ -432,6 +482,8 @@ def go_file
       *(k[:aggregate] ? ["\t\taggregate:         true,", "\t\tdirectArgs:        #{k[:direct_args]},"] : []),
       *(k[:hypothetical] ? ["\t\thypothetical:      true,"] : []),
       *(k[:variadic] ? ["\t\tvariadic:          true,"] : []),
+      *(k[:set_returning] ? ["\t\tsetReturning:      true,"] : []),
+      *(k[:columns].empty? ? [] : ["\t\tcolumns:           []engineKernelColumn{#{k[:columns].map { |cn, s| "{name: \"#{cn}\", slot: engineKernelSlot#{go_slot(s)}}" }.join(', ')}},"]),
       "\t\tbuiltin:           []engineKernelBuiltin{#{k[:builtin].map { |b| go_builtin(b) }.join(', ')}},",
       "\t},",
     ].join("\n")
@@ -488,8 +540,20 @@ def go_file
     	directArgs   int
     	hypothetical bool
     	variadic     bool
+    	// setReturning: a set-returning kernel (kernels.toml set_returning, PostgreSQL's proretset),
+    	// a FROM-clause row source whose rows are of its result type, or, with columns, of its
+    	// output columns (OUT parameters; result is then empty).
+    	setReturning bool
+    	columns      []engineKernelColumn
     	// builtin is the catalog rows the kernel implements, in kernels.toml order.
     	builtin []engineKernelBuiltin
+    }
+
+    // engineKernelColumn is one output column of a set-returning kernel (kernels.toml columns): its
+    // name and the slot its values meet.
+    type engineKernelColumn struct {
+    	name string
+    	slot engineKernelSlot
     }
 
     // engineKernelBuiltin is one catalog row an engine kernel implements (kernels.toml builtin): the
@@ -554,6 +618,21 @@ def go_file
     	} {
     		if err := b.RegisterFunction(f); err != nil {
     			panic("BUG: registering a reserved function: " + err.Error())
+    		}
+    	}
+    }
+
+    // registerReservedSetFunctions registers jed's set-returning functions — every catalog.toml
+    // [[set_returning]] row a set kernel implements, in catalog order — through the registration a
+    // host's SETOF or TABLE function makes, each naming its row's set kernel
+    // (builtin-registration.md §7 step 6c item 4). It runs once per process, while the reserved tier
+    // is built and its builder seeds (reservedTier.registerSetFunctions).
+    func registerReservedSetFunctions(b *EnvironmentBuilder) {
+    	for _, f := range []*HostFunction{
+    #{go_reserved_set_functions}
+    	} {
+    		if err := b.RegisterFunction(f); err != nil {
+    			panic("BUG: registering a reserved set-returning function: " + err.Error())
     		}
     	}
     }

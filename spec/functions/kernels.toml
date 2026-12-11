@@ -125,6 +125,18 @@ schema_version = 1
 # every such function has a kernel, no two of one name with the same slots). A types slot may name
 # an array of a scalar, "f64[]", as a host signature's container slot spells it (extensibility.md
 # §4.2.6); only such an aggregate kernel takes one today.
+# set_returning   OPTIONAL (default false): true makes the kernel a SET-RETURNING kernel,
+#                 PostgreSQL's proretset: a call expands its arguments into a row set, a FROM-clause
+#                 row source, never a scalar. Its builtin entries name [[set_returning]] rows by
+#                 their arg_families; its result is the SETOF type (one column), or, with columns,
+#                 none: the rows are the columns. A set-returning registration names one (jed's own
+#                 only so far: every set kernel is host = false), and its facts are the row's
+#                 (errors; strict, as empty_on_null; the row's volatility; cost generated_row). Go
+#                 first (builtin-registration.md §7 step 6c item 4).
+# columns         OPTIONAL, only on a set kernel, in place of result: its output columns,
+#                 PostgreSQL's OUT parameters (RETURNS TABLE), each { name, types } (a types slot):
+#                 json_each's key text and value json. The row's column is the last one's name and
+#                 its result the last one's type.
 # host            OPTIONAL (default true): false withholds the kernel from a registration — it is
 #                 not listed (EngineKernels), and a host function, a cast or a CREATE FUNCTION
 #                 naming it is 0A000 — while its rows still bind it. A row kernel is offered once
@@ -7344,6 +7356,270 @@ cost = "aggregate_accumulate"
 host = false
 builtin = [{ name = "jsonb_object_agg_unique" }]
 
+# --- the set-returning rows (builtin-registration.md §7 step 6c item 4, Go first) -------------
+# One set kernel per [[set_returning]] call form no FROM resolver hook types, named as PostgreSQL's
+# prosrc (the flags form _flags, as regexp_match's): each expands its arguments into the rows the
+# engine's own producer emits — the json[b] array elements, object keys and members, the regular
+# expression matches and split pieces, and a jsonpath's items. Its binder builds the call's row
+# source; a regular expression kernel compiles a constant pattern at resolve, so every one is
+# unoffered (host = false).
+
+# regexp_matches(string, pattern): one text[] row per match (the first only, without g).
+[[kernel]]
+name = "regexp_matches"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["text[]"] }
+set_returning = true
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B"]
+cost = "generated_row"
+host = false
+builtin = [{ name = "regexp_matches", families = ["text", "text"] }]
+cores = ["go"]
+
+# regexp_matches(string, pattern, flags).
+[[kernel]]
+name = "regexp_matches_flags"
+args = [{ types = ["text"] }, { types = ["text"] }, { types = ["text"] }]
+result = { types = ["text[]"] }
+set_returning = true
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B"]
+cost = "generated_row"
+host = false
+builtin = [{ name = "regexp_matches", families = ["text", "text", "text"] }]
+cores = ["go"]
+
+# regexp_split_to_table(string, pattern): one text row per piece.
+[[kernel]]
+name = "regexp_split_to_table"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+set_returning = true
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B"]
+cost = "generated_row"
+host = false
+builtin = [{ name = "regexp_split_to_table", families = ["text", "text"] }]
+cores = ["go"]
+
+# regexp_split_to_table(string, pattern, flags): g is 22023.
+[[kernel]]
+name = "regexp_split_to_table_flags"
+args = [{ types = ["text"] }, { types = ["text"] }, { types = ["text"] }]
+result = { types = ["text"] }
+set_returning = true
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B", "22023"]
+cost = "generated_row"
+host = false
+builtin = [{ name = "regexp_split_to_table", families = ["text", "text", "text"] }]
+cores = ["go"]
+
+# jsonb_array_elements(jsonb): one jsonb row per array element (OUT value).
+[[kernel]]
+name = "jsonb_array_elements"
+args = [{ types = ["jsonb"] }]
+result = { types = ["jsonb"] }
+set_returning = true
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023"]
+cost = "generated_row"
+host = false
+builtin = [{ name = "jsonb_array_elements", families = ["jsonb"] }]
+cores = ["go"]
+
+# jsonb_array_elements_text(jsonb): one text row per array element (OUT value).
+[[kernel]]
+name = "jsonb_array_elements_text"
+args = [{ types = ["jsonb"] }]
+result = { types = ["text"] }
+set_returning = true
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023"]
+cost = "generated_row"
+host = false
+builtin = [{ name = "jsonb_array_elements_text", families = ["jsonb"] }]
+cores = ["go"]
+
+# json_array_elements(json): one json row per array element (OUT value).
+[[kernel]]
+name = "json_array_elements"
+args = [{ types = ["json"] }]
+result = { types = ["json"] }
+set_returning = true
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023"]
+cost = "generated_row"
+host = false
+builtin = [{ name = "json_array_elements", families = ["json"] }]
+cores = ["go"]
+
+# json_array_elements_text(json): one text row per array element (OUT value).
+[[kernel]]
+name = "json_array_elements_text"
+args = [{ types = ["json"] }]
+result = { types = ["text"] }
+set_returning = true
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023"]
+cost = "generated_row"
+host = false
+builtin = [{ name = "json_array_elements_text", families = ["json"] }]
+cores = ["go"]
+
+# jsonb_object_keys(jsonb): one text row per object key.
+[[kernel]]
+name = "jsonb_object_keys"
+args = [{ types = ["jsonb"] }]
+result = { types = ["text"] }
+set_returning = true
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023"]
+cost = "generated_row"
+host = false
+builtin = [{ name = "jsonb_object_keys", families = ["jsonb"] }]
+cores = ["go"]
+
+# json_object_keys(json): one text row per object key.
+[[kernel]]
+name = "json_object_keys"
+args = [{ types = ["json"] }]
+result = { types = ["text"] }
+set_returning = true
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023"]
+cost = "generated_row"
+host = false
+builtin = [{ name = "json_object_keys", families = ["json"] }]
+cores = ["go"]
+
+# jsonb_each(jsonb): one (key text, value jsonb) row per object member.
+[[kernel]]
+name = "jsonb_each"
+args = [{ types = ["jsonb"] }]
+columns = [{ name = "key", types = ["text"] }, { name = "value", types = ["jsonb"] }]
+set_returning = true
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023"]
+cost = "generated_row"
+host = false
+builtin = [{ name = "jsonb_each", families = ["jsonb"] }]
+cores = ["go"]
+
+# jsonb_each_text(jsonb): one (key text, value text) row per object member.
+[[kernel]]
+name = "jsonb_each_text"
+args = [{ types = ["jsonb"] }]
+columns = [{ name = "key", types = ["text"] }, { name = "value", types = ["text"] }]
+set_returning = true
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023"]
+cost = "generated_row"
+host = false
+builtin = [{ name = "jsonb_each_text", families = ["jsonb"] }]
+cores = ["go"]
+
+# json_each(json): one (key text, value json) row per object member.
+[[kernel]]
+name = "json_each"
+args = [{ types = ["json"] }]
+columns = [{ name = "key", types = ["text"] }, { name = "value", types = ["json"] }]
+set_returning = true
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023"]
+cost = "generated_row"
+host = false
+builtin = [{ name = "json_each", families = ["json"] }]
+cores = ["go"]
+
+# json_each_text(json): one (key text, value text) row per object member.
+[[kernel]]
+name = "json_each_text"
+args = [{ types = ["json"] }]
+columns = [{ name = "key", types = ["text"] }, { name = "value", types = ["text"] }]
+set_returning = true
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["22023"]
+cost = "generated_row"
+host = false
+builtin = [{ name = "json_each_text", families = ["json"] }]
+cores = ["go"]
+
+# jsonb_path_query(target, path, vars, silent): one jsonb row per item of the path's sequence.
+[[kernel]]
+name = "jsonb_path_query"
+args = [{ types = ["jsonb"] }, { types = ["jsonpath"] }, { types = ["jsonb"] }, { types = ["boolean"] }]
+result = { types = ["jsonb"] }
+set_returning = true
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+cost = "generated_row"
+host = false
+builtin = [{ name = "jsonb_path_query", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
+cores = ["go"]
+
+# jsonb_path_query_tz: jsonb_path_query's stable twin (jsonpath.md §5.1).
+[[kernel]]
+name = "jsonb_path_query_tz"
+args = [{ types = ["jsonb"] }, { types = ["jsonpath"] }, { types = ["jsonb"] }, { types = ["boolean"] }]
+result = { types = ["jsonb"] }
+set_returning = true
+volatility = "stable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+cost = "generated_row"
+host = false
+builtin = [{ name = "jsonb_path_query_tz", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
+cores = ["go"]
+
 # --- type codecs -----------------------------------------------------------------------------
 # A CODEC is the engine kernel that supplies a scalar type's text input and output — PostgreSQL's
 # typinput / typoutput (int4in, date_out, …) — and, for a type that takes one, its type modifier's
@@ -7611,22 +7887,26 @@ retires = "a cardinality computed from constant arguments (a declared ROWS is a 
 name = "resolve_regexp_set"
 call = "from"
 functions = ["regexp_matches", "regexp_split_to_table"]
+cores = ["rust", "ts"]
 retires = "catalog rows resolved as set-returning signatures (a prepare hook compiling a constant pattern, step 3c)"
 
 [[resolver_hook]]
 name = "resolve_json_each"
 call = "from"
 functions = ["json_each", "json_each_text", "jsonb_each", "jsonb_each_text"]
+cores = ["rust", "ts"]
 retires = "catalog rows resolved as set-returning signatures (RETURNS TABLE, a literal adapting to json or jsonb)"
 
 [[resolver_hook]]
 name = "resolve_json_elements"
 call = "from"
 functions = ["json_array_elements", "json_array_elements_text", "json_object_keys", "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_object_keys"]
+cores = ["rust", "ts"]
 retires = "catalog rows resolved as set-returning signatures (SETOF a fixed type, a literal adapting to json or jsonb)"
 
 [[resolver_hook]]
 name = "resolve_jsonpath_set"
 call = "from"
 functions = ["jsonb_path_query", "jsonb_path_query_tz"]
+cores = ["rust", "ts"]
 retires = "catalog rows resolved as set-returning signatures (named parameters, constant defaults, step 3b)"

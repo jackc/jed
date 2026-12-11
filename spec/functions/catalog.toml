@@ -7511,6 +7511,18 @@ errors         = ["22016"]
 #               zero — ../errors/registry.toml). NULL→empty and i64-overflow→clean-stop are NOT
 #               errors. unnest carries none (a bare untyped NULL arg → 42P18 is a resolver posture,
 #               not a registered SRF error).
+# arg_names     OPTIONAL: PostgreSQL's parameter names (proargnames), so a call in named notation
+#               reaches the row's registration (jsonb_path_query's target, path, vars, silent).
+# arg_defaults  OPTIONAL: the trailing parameters' defaults, each a literal read by its parameter's
+#               type as a function row's (jsonb_path_query's vars '{}' and silent false).
+# volatility    OPTIONAL (default "immutable"): the row's provolatile (jsonb_path_query_tz is stable).
+# cores         OPTIONAL (transitional): the cores that have the row so far, while a step lands Go
+#               first (builtin-registration.md §7 step 6c item 4; an [[operator]] row's field).
+#
+# A row no FROM resolver hook types registers as a set-returning function naming its set kernel
+# (kernels.toml set_returning, builtin-registration.md §7 step 6c item 4): one registration per row,
+# its arg_families its slots (a one-member family its type), its result the SETOF type, or the
+# kernel's columns (json_each's key and value).
 # -----------------------------------------------------------------------------
 
 [[set_returning]]
@@ -7767,6 +7779,44 @@ column         = "jsonb_path_query"
 column_source  = "function"
 null           = "empty_on_null"
 errors         = ["22033", "22038", "2203A", "2203C"]
+cores          = ["rust", "ts"]
+
+# jsonb_path_query(target, path, vars DEFAULT '{}', silent DEFAULT false) and its stable _tz twin as
+# PostgreSQL declares them (Go first, builtin-registration.md §7 step 6c item 4): the rows a
+# set-returning registration is generated from, with PostgreSQL's parameter names and defaults, so a
+# call may omit the trailing two or name any. Each is implemented by a set kernel (kernels.toml).
+[[set_returning]]
+name           = "jsonb_path_query"
+kind           = "set_returning"
+surface        = "jsonb_path_query"
+arity          = 4
+arg_families   = ["jsonb", "jsonpath", "jsonb", "boolean"]
+arg_resolution = "none"
+result         = "jsonb"
+column         = "jsonb_path_query"
+column_source  = "function"
+null           = "empty_on_null"
+errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+arg_names      = ["target", "path", "vars", "silent"]
+arg_defaults   = ["'{}'", "false"]
+cores          = ["go"]
+
+[[set_returning]]
+name           = "jsonb_path_query_tz"
+kind           = "set_returning"
+surface        = "jsonb_path_query_tz"
+arity          = 4
+arg_families   = ["jsonb", "jsonpath", "jsonb", "boolean"]
+arg_resolution = "none"
+result         = "jsonb"
+column         = "jsonb_path_query_tz"
+column_source  = "function"
+null           = "empty_on_null"
+errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
+arg_names      = ["target", "path", "vars", "silent"]
+arg_defaults   = ["'{}'", "false"]
+volatility     = "stable"
+cores          = ["go"]
 
 [[set_returning]]
 name           = "regexp_matches"

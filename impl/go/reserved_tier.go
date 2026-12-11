@@ -56,23 +56,14 @@ type reservedTier struct {
 	// Each maps a name to its hook.
 	scalarHooks map[string]resolverHookID
 	setHooks    map[string]resolverHookID
-	// fnEntries are the reserved component's scalar function registrations — every function row an
-	// engine kernel implements, registered through RegisterFunction naming its kernel
-	// (registerReservedFunctions, builtin-registration.md §7 step 6c item 3) — in registration
-	// order, and fnEntriesNamed indexes them by name. Built once per process, on first use
-	// (scalarRegistrations; fnOnce), and shared by every environment, never copied.
-	fnOnce         sync.Once
-	fnEntries      []hostFuncEntry
-	fnEntriesNamed map[string][]int
-	// fnForms is the registrations' call forms by name and then argument count
-	// (reservedTier.functionForms), built with them.
-	fnForms map[string][][]hostCallForm
-	// fnNotation marks a name with a registration taking a call beyond its parameter count as
-	// written — a VARIADIC parameter or defaults (extensibility.md §4.2.7) — whose call forms are
-	// built per call shape (reservedTier.callForms) and memoized in fnFormMemo (reservedFormKey →
-	// []hostCallForm: a pure function of the key, filled lazily, never iterated).
-	fnNotation map[string]bool
-	fnFormMemo sync.Map
+	// fns are the reserved component's scalar function registrations — every function row an engine
+	// kernel implements, registered through RegisterFunction naming its kernel
+	// (registerReservedFunctions, builtin-registration.md §7 step 6c item 3) — and sets its
+	// set-returning ones — every [[set_returning]] row a set kernel implements
+	// (registerReservedSetFunctions, §7 step 6c item 4). Each is built once per process, on first
+	// use, and shared by every environment, never copied.
+	fns  reservedFuncs
+	sets reservedFuncs
 	// ops are the reserved component's operators — every catalog operator row with a symbol at each
 	// type tuple, registered through RegisterOperator (registerReservedOperators,
 	// builtin-registration.md §7 step 6c item 3) — and opFns the functions they name, which no call
@@ -205,39 +196,71 @@ var builtinTier = sync.OnceValue(func() *reservedTier {
 	return t
 })
 
-// registerFunctions registers the reserved component's scalar functions (registerReservedFunctions,
-// generated from catalog.toml and kernels.toml) through the public RegisterFunction of a builder
-// that seeds with this tier as its reserved one, and keeps the entries in the tier: the process-wide
-// registrations every environment shares (builtin-registration.md §7 step 6c items 2 and 3).
-func (t *reservedTier) registerFunctions() {
-	b := &EnvironmentBuilder{reserved: t, seeding: true}
-	registerReservedFunctions(b)
-	t.fnEntries = b.functions
-	t.fnEntriesNamed = indexByKey(len(t.fnEntries), func(i int) string { return t.fnEntries[i].name })
-	t.fnForms = make(map[string][][]hostCallForm, len(t.fnEntriesNamed))
-	for name, ids := range t.fnEntriesNamed {
-		var byArity [][]hostCallForm
-		for _, id := range ids {
-			e := &t.fnEntries[id]
-			n := len(e.argTypes)
-			for len(byArity) <= n {
-				byArity = append(byArity, nil)
-			}
-			f := hostCallForm{id: id, argTypes: e.argTypes, tier: reservedTierRank, entry: e}
-			if e.generic() {
-				f.gen = e
-			}
-			byArity[n] = append(byArity[n], f)
-		}
-		t.fnForms[name] = byArity
-	}
-	t.fnNotation = map[string]bool{}
-	for i := range t.fnEntries {
-		if e := &t.fnEntries[i]; e.variadic || len(e.defaults) > 0 {
-			t.fnNotation[e.name] = true
-		}
-	}
+// reservedFuncs is one kind of the reserved component's function registrations — the scalar ones or
+// the set-returning ones (D10: a name has one kind) — in registration order, with the indexes a
+// call's resolution reads. Built once per process, on first use (load), and shared by every
+// environment, never copied.
+type reservedFuncs struct {
+	once sync.Once
+	// entries are the registrations and named indexes them by name.
+	entries []hostFuncEntry
+	named   map[string][]int
+	// forms is the registrations' call forms by name and then argument count (functionForms),
+	// built with them.
+	forms map[string][][]hostCallForm
+	// notation marks a name with a registration taking a call beyond its parameter count as
+	// written — a VARIADIC parameter or defaults (extensibility.md §4.2.7) — whose call forms are
+	// built per call shape (callForms) and memoized in memo (reservedFormKey → []hostCallForm: a
+	// pure function of the key, filled lazily, never iterated).
+	notation map[string]bool
+	memo     sync.Map
 }
+
+// load registers the functions register adds (registerReservedFunctions or
+// registerReservedSetFunctions, generated from catalog.toml and kernels.toml) through the public
+// RegisterFunction of a builder that seeds with tier t as its reserved one, once, and keeps the
+// entries: the process-wide registrations every environment shares (builtin-registration.md §7 step
+// 6c items 2–4).
+func (r *reservedFuncs) load(t *reservedTier, register func(*EnvironmentBuilder)) *reservedFuncs {
+	r.once.Do(func() {
+		b := &EnvironmentBuilder{reserved: t, seeding: true}
+		register(b)
+		r.entries = b.functions
+		r.named = indexByKey(len(r.entries), func(i int) string { return r.entries[i].name })
+		r.forms = make(map[string][][]hostCallForm, len(r.named))
+		for name, ids := range r.named {
+			var byArity [][]hostCallForm
+			for _, id := range ids {
+				e := &r.entries[id]
+				n := len(e.argTypes)
+				for len(byArity) <= n {
+					byArity = append(byArity, nil)
+				}
+				f := hostCallForm{id: id, argTypes: e.argTypes, tier: reservedTierRank, entry: e}
+				if e.generic() {
+					f.gen = e
+				}
+				byArity[n] = append(byArity[n], f)
+			}
+			r.forms[name] = byArity
+		}
+		r.notation = map[string]bool{}
+		for i := range r.entries {
+			if e := &r.entries[i]; e.variadic || len(e.defaults) > 0 {
+				r.notation[e.name] = true
+			}
+		}
+	})
+	return r
+}
+
+// scalarFns is the reserved scalar function registrations, registered on first use: they are live
+// for the rest of the process (about 115 KB in Go), so a process that never resolves through them
+// does not keep them.
+func (t *reservedTier) scalarFns() *reservedFuncs { return t.fns.load(t, registerReservedFunctions) }
+
+// setFns is the reserved set-returning function registrations, registered on first use.
+func (t *reservedTier) setFns() *reservedFuncs { return t.sets.load(t, registerReservedSetFunctions) }
 
 // registerAggregates registers the reserved component's aggregates (registerReservedAggregates)
 // through a builder that seeds with this tier as its reserved one, and keeps the entries in the
@@ -269,11 +292,10 @@ func (t *reservedTier) aggregateEntries(name string, arity int) []*hostAggEntry 
 }
 
 // scalarRegistrations is the reserved scalar function registrations, in registration order, and
-// their ids by name, registered on first use: they are live for the rest of the process (about
-// 115 KB in Go), so a process that never resolves through them does not keep them.
+// their ids by name (scalarFns).
 func (t *reservedTier) scalarRegistrations() ([]hostFuncEntry, map[string][]int) {
-	t.fnOnce.Do(t.registerFunctions)
-	return t.fnEntries, t.fnEntriesNamed
+	r := t.scalarFns()
+	return r.entries, r.named
 }
 
 // functionEntries is the ids (indexes into scalarRegistrations' entries) of the reserved scalar

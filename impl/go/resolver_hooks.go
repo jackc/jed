@@ -36,10 +36,6 @@ const (
 	hookIDJSONPopulate
 	hookIDUnnest
 	hookIDGenerateSeries
-	hookIDRegexpSet
-	hookIDJSONEach
-	hookIDJSONElements
-	hookIDJsonpathSet
 	hookIDCount
 )
 
@@ -65,10 +61,6 @@ var resolverHookIDs = map[string]resolverHookID{
 	"resolve_json_populate":   hookIDJSONPopulate,
 	"resolve_unnest":          hookIDUnnest,
 	"resolve_generate_series": hookIDGenerateSeries,
-	"resolve_regexp_set":      hookIDRegexpSet,
-	"resolve_json_each":       hookIDJSONEach,
-	"resolve_json_elements":   hookIDJSONElements,
-	"resolve_jsonpath_set":    hookIDJsonpathSet,
 }
 
 // registerResolverHooks registers every resolver hook of kernels.toml under the reserved component:
@@ -165,14 +157,6 @@ func runSetHook(id resolverHookID, db *engine, name string, args []*exprNode, ar
 		return hookUnnest(db, name, args, argNames, alias, columnDefs, argScope, ptypes)
 	case hookIDGenerateSeries:
 		return hookGenerateSeries(db, name, args, argNames, alias, columnDefs, argScope, ptypes)
-	case hookIDRegexpSet:
-		return hookRegexpSet(db, name, args, argNames, alias, columnDefs, argScope, ptypes)
-	case hookIDJSONEach:
-		return hookJSONEach(db, name, args, argNames, alias, columnDefs, argScope, ptypes)
-	case hookIDJSONElements:
-		return hookJSONElements(db, name, args, argNames, alias, columnDefs, argScope, ptypes)
-	case hookIDJsonpathSet:
-		return hookJsonpathSet(db, name, args, argNames, alias, columnDefs, argScope, ptypes)
 	}
 	panic(fmt.Sprintf("BUG: no FROM resolver hook %d", id))
 }
@@ -404,77 +388,4 @@ func hookGenerateSeries(db *engine, name string, args []*exprNode, argNames []*s
 		return nil, nil, err
 	}
 	return db.resolveGenerateSeries(args, alias, argScope, ptypes)
-}
-
-// hookRegexpSet types regexp_matches and regexp_split_to_table (regex.md §8c).
-func hookRegexpSet(db *engine, name string, args []*exprNode, argNames []*string, alias *string, columnDefs []typeFieldDef, argScope *scope, ptypes *paramTypes) (*catTable, *srfPlan, error) {
-	if err := noNamedNoColumnDefinitions(name, argNames, columnDefs); err != nil {
-		return nil, nil, err
-	}
-	return db.resolveRegexSRF(name, args, alias, argScope, ptypes)
-}
-
-// hookJSONEach types the json / jsonb two-column set-returning functions (json-sql-functions.md §3):
-// json[b]_each → (key text, value json[b]), json[b]_each_text → (key text, value text). The json
-// variants return each member's verbatim sub-text (json.md §4).
-func hookJSONEach(db *engine, name string, args []*exprNode, argNames []*string, alias *string, columnDefs []typeFieldDef, argScope *scope, ptypes *paramTypes) (*catTable, *srfPlan, error) {
-	if err := noNamedNoColumnDefinitions(name, argNames, columnDefs); err != nil {
-		return nil, nil, err
-	}
-	switch name {
-	case "jsonb_each":
-		return db.resolveJSONEach(name, srfJsonbEach, scalarT(scalarJsonb), true, args, alias, argScope, ptypes)
-	case "jsonb_each_text":
-		return db.resolveJSONEach(name, srfJsonbEachText, scalarT(scalarText), true, args, alias, argScope, ptypes)
-	case "json_each":
-		return db.resolveJSONEach(name, srfJsonEach, scalarT(scalarJson), false, args, alias, argScope, ptypes)
-	case "json_each_text":
-		return db.resolveJSONEach(name, srfJsonEachText, scalarT(scalarText), false, args, alias, argScope, ptypes)
-	}
-	panic(fmt.Sprintf("BUG: resolve_json_each registered for %s", name))
-}
-
-// hookJSONElements types the json / jsonb single-column set-returning functions
-// (json-sql-functions.md §3). The json array_elements variants return each element's verbatim
-// sub-text (json.md §4).
-func hookJSONElements(db *engine, name string, args []*exprNode, argNames []*string, alias *string, columnDefs []typeFieldDef, argScope *scope, ptypes *paramTypes) (*catTable, *srfPlan, error) {
-	if err := noNamedNoColumnDefinitions(name, argNames, columnDefs); err != nil {
-		return nil, nil, err
-	}
-	switch name {
-	case "jsonb_array_elements":
-		return db.resolveJSONSrf(name, srfJsonbArrayElements, scalarT(scalarJsonb), true, args, alias, argScope, ptypes)
-	case "jsonb_array_elements_text":
-		return db.resolveJSONSrf(name, srfJsonbArrayElementsText, scalarT(scalarText), true, args, alias, argScope, ptypes)
-	case "jsonb_object_keys":
-		return db.resolveJSONSrf(name, srfJsonbObjectKeys, scalarT(scalarText), true, args, alias, argScope, ptypes)
-	case "json_object_keys":
-		return db.resolveJSONSrf(name, srfJsonObjectKeys, scalarT(scalarText), false, args, alias, argScope, ptypes)
-	case "json_array_elements":
-		return db.resolveJSONSrf(name, srfJsonArrayElements, scalarT(scalarJson), false, args, alias, argScope, ptypes)
-	case "json_array_elements_text":
-		return db.resolveJSONSrf(name, srfJsonArrayElementsText, scalarT(scalarText), false, args, alias, argScope, ptypes)
-	}
-	panic(fmt.Sprintf("BUG: resolve_json_elements registered for %s", name))
-}
-
-// hookJsonpathSet types jsonb_path_query(target jsonb, path jsonpath [, vars jsonb [, silent
-// boolean]]) (jsonpath.md §5.2): one jsonb row per item of the path's evaluation sequence over the
-// context document, a bare string literal adapting (the context to jsonb, the path to a compiled
-// jsonpath). Its parameters are PostgreSQL's names, so named notation works. Strict in its
-// arguments: a NULL argument gives no rows. jsonb_path_query_tz is PostgreSQL's stable twin
-// (jsonpath.md §5.1); it reads no time zone, since jed has no datetime items (§3.1).
-func hookJsonpathSet(db *engine, name string, args []*exprNode, argNames []*string, alias *string, columnDefs []typeFieldDef, argScope *scope, ptypes *paramTypes) (*catTable, *srfPlan, error) {
-	if err := noColumnDefinitions(name, columnDefs); err != nil {
-		return nil, nil, err
-	}
-	forbidden := &aggCtx{}
-	rargs, err := resolveJsonpathArgs(argScope, name, args, argNames, forbidden, ptypes)
-	if err != nil {
-		return nil, nil, err
-	}
-	if name == "jsonb_path_query_tz" {
-		ptypes.nonimmutable = true
-	}
-	return db.srfTable(name, alias, scalarT(scalarJsonb)), &srfPlan{kind: srfJsonbPathQuery, args: rargs}, nil
 }

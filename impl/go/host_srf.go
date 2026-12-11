@@ -87,6 +87,29 @@ func NewHostTableFunction(name string, argTypes []string, columns []HostColumn, 
 	return f
 }
 
+// newEngineKernelSetFunction is [NewHostSetFunction] whose rows the set-returning engine kernel
+// named kernel produces (kernels.toml set_returning), as [NewEngineKernelFunction] is
+// [NewHostFunction] naming a scalar kernel: its facts are the kernel's, checked as that
+// registration's are (resolveEngineKernel). jed's own registrations only
+// (registerReservedSetFunctions, builtin-registration.md §7 step 6c item 4): no set kernel is offered
+// to a host yet, since the regular expression ones compile their pattern at resolve.
+func newEngineKernelSetFunction(name string, argTypes []string, resultType string, kernel string) *HostFunction {
+	f := NewEngineKernelFunction(name, argTypes, resultType, kernel)
+	f.engineSet, f.rows = true, defaultSRFRows
+	return f
+}
+
+// newEngineKernelTableFunction is [NewHostTableFunction] over a set-returning engine kernel with
+// output columns (json_each's key and value), as newEngineKernelSetFunction.
+func newEngineKernelTableFunction(name string, argTypes []string, columns []HostColumn, kernel string) *HostFunction {
+	f := newEngineKernelSetFunction(name, argTypes, "record", kernel)
+	f.setColumns = append(make([]HostColumn, 0, len(columns)), columns...)
+	return f
+}
+
+// returnsSet reports a set-returning registration: a host kernel's or an engine kernel's.
+func (f *HostFunction) returnsSet() bool { return f.setKernel != nil || f.engineSet }
+
 // WithRows sets a set-returning function's row estimate, PostgreSQL's ROWS n (default 1000), and
 // returns f: the number of rows the planner assumes a call returns. It must be positive (SQLSTATE
 // 22023 at registration); declaring it on a function that does not return a set fails with 22023.
@@ -121,7 +144,7 @@ type hostSetInfo struct {
 // one result type, so its arguments resolve against a placeholder result (resolveHostSet then
 // clears it).
 func setSignatureFunction(f *HostFunction) *HostFunction {
-	if f.setKernel == nil || (f.setColumns == nil && f.resultName != "record") {
+	if !f.returnsSet() || (f.setColumns == nil && f.resultName != "record") {
 		return f
 	}
 	cp := *f
@@ -137,7 +160,7 @@ func (b *EnvironmentBuilder) resolveHostSet(f *HostFunction, entry *hostFuncEntr
 	fail := func(state SQLState, msg string) error {
 		return newError(state, "host function "+f.name+": "+msg)
 	}
-	if f.setKernel == nil {
+	if !f.returnsSet() {
 		if f.rowsDeclared {
 			return fail(InvalidParameterValue, "ROWS is not applicable when function does not return a set")
 		}
@@ -270,17 +293,17 @@ func (db *engine) resolveHostSRF(name string, args []*exprNode, argNames []*stri
 		}
 		argScope.srfRow = &resolvedType{kind: rtComposite, comp: comp}
 	}
-	r, t, ok, err := resolveHostSetCall(argScope, fc, ptypes)
+	m, ok, err := resolveSetCall(argScope, fc, ptypes)
 	if err != nil {
 		return nil, nil, err
 	}
 	if !ok {
 		if namedCall(argNames) {
-			return nil, nil, reg.namedCallNoMatch(fc)
+			return nil, nil, namedSetCallNoMatch(reg, fc)
 		}
 		return nil, nil, noFuncOverload(name)
 	}
-	fn := r.hostEntry(reg)
+	fn, t := m.fn, m.t
 	notRecord := func() error {
 		return newError(SyntaxError, `a column definition list is only allowed for functions returning "record"`)
 	}
@@ -297,8 +320,10 @@ func (db *engine) resolveHostSRF(name string, args []*exprNode, argNames []*stri
 		}
 		table = db.srfTable(name, alias, colTy)
 		// The column carries the call's input collation as an implicit one, as a built-in
-		// set-returning function's does (collation.md §1).
-		if t.collatable() {
+		// set-returning function's does (collation.md §1); with no collatable argument it is a
+		// catalog column's, the default, as PostgreSQL's function with no collatable input
+		// (jsonb_array_elements_text).
+		if t.collatable() && collatableParam(fn) {
 			d, err := combineDerivPtrs(argScope, args)
 			if err != nil {
 				return nil, nil, err
@@ -340,37 +365,11 @@ func (db *engine) resolveHostSRF(name string, args []*exprNode, argNames []*stri
 			cols = append(cols, f.ty)
 		}
 	}
-	return table, &srfPlan{kind: srfHost, args: []*rExpr{r}, hostCols: cols, hostRows: fn.set.rows}, nil
-}
-
-// resolveHostSetCall is resolveHostFunctionCall over the set-returning functions of the call's name.
-func resolveHostSetCall(s *scope, fc *funcCallExpr, params *paramTypes) (*rExpr, resolvedType, bool, error) {
-	reg := hostRegistryOf(s)
-	forms := reg.callFormsOf(fc.Name, len(fc.Args), fc.ArgNames, false, funcKindSetReturning)
-	if len(forms) == 0 {
-		return nil, resolvedType{}, false, nil
+	if m.host == nil {
+		// A reserved registration's row source: the engine's own producer over its arguments.
+		return table, &srfPlan{kind: m.kind, args: m.args}, nil
 	}
-	ag := &aggCtx{}
-	rargs := make([]*rExpr, len(fc.Args))
-	tys := make([]resolvedType, len(fc.Args))
-	for i, a := range fc.Args {
-		r, t, err := resolveArg(s, *a, nil, ag, params)
-		if err != nil {
-			return nil, resolvedType{}, false, err
-		}
-		rargs[i], tys[i] = r, t
-	}
-	if k, ok := hostExactSigMatch(formSigs(forms), formIndexes(forms), tys); ok {
-		r, t, err := finishHostCall(s, fc, &forms[k], rargs, nil, false, params)
-		return r, t, err == nil, err
-	}
-	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, false, rargs, tys, ag, params); err != nil || ok {
-		return r, t, ok, err
-	}
-	if literals := bareStringLiterals(fc.Args); literals != nil {
-		return resolveHostLiteralCall(s, fc, forms, rargs, tys, literals, false, ag, params)
-	}
-	return nil, resolvedType{}, false, nil
+	return table, &srfPlan{kind: srfHost, args: []*rExpr{m.host}, hostCols: cols, hostRows: fn.set.rows}, nil
 }
 
 // ---- execution: the row stream ---------------------------------------------------------------

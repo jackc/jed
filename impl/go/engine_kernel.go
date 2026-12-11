@@ -1056,6 +1056,14 @@ func resolveEngineKernel(f *HostFunction, entry *hostFuncEntry, seeding bool) er
 	if k.aggregate {
 		return fail("is an aggregate kernel; an aggregate names it (NewEngineKernelAggregate)")
 	}
+	// A set-returning kernel backs a set-returning registration, and only it (PostgreSQL's
+	// proretset is the function's).
+	if k.setReturning != f.engineSet {
+		if k.setReturning {
+			return fail("returns a set; a set-returning function names it")
+		}
+		return fail("does not return a set")
+	}
 	if len(entry.argTypes) != len(k.args) {
 		return fail("takes %d arguments, not %d", len(k.args), len(entry.argTypes))
 	}
@@ -1083,7 +1091,19 @@ func resolveEngineKernel(f *HostFunction, entry *hostFuncEntry, seeding bool) er
 			}
 		}
 	}
-	if entry.generic() && entry.rule.kind == resultPoly {
+	if f.setColumns != nil || len(k.columns) > 0 {
+		// A TABLE registration's columns are the kernel's output columns, name for name and each
+		// type meeting its column's slot.
+		if len(f.setColumns) != len(k.columns) {
+			return fail("returns %d columns, not %d", len(k.columns), len(f.setColumns))
+		}
+		for i, c := range f.setColumns {
+			kc := k.columns[i]
+			if c.Name != kc.name || !slices.Contains(kc.slot.builtins, c.Type) {
+				return fail("does not return column %s %s (column %d is %s %s)", c.Name, c.Type, i+1, kc.name, kc.slot.describe())
+			}
+		}
+	} else if entry.generic() && entry.rule.kind == resultPoly {
 		if k.result.polymorphic != polymorphicSlotName(entry.rule.poly) {
 			return fail("does not return %s (it returns %s)", polymorphicSlotName(entry.rule.poly), k.result.describe())
 		}

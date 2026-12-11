@@ -244,6 +244,10 @@ type HostFunction struct {
 	setColumns   []HostColumn
 	rows         int64
 	rowsDeclared bool
+	// engineSet marks a set-returning function whose rows a set-returning engine kernel produces
+	// (newEngineKernelSetFunction; jed's own registrations only, builtin-registration.md §7 step 6c
+	// item 4): engineKernel names it and setKernel is nil.
+	engineSet bool
 	// windowKernel is a window function's kernel (NewHostWindowFunction; host_window.go), nil
 	// otherwise; frameSensitive is WithFrameSensitive (frameDeclared when set).
 	windowKernel   HostWindowKernel

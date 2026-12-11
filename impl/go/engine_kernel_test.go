@@ -33,7 +33,8 @@ func kernelTypesBuilder(t *testing.T) *EnvironmentBuilder {
 }
 
 // The hand-written binders bind exactly the kernels the shared catalog lists: a window kernel by its
-// window plan, an aggregate kernel by its accumulator plan, every other kernel by a node binder.
+// window plan, an aggregate kernel by its accumulator plan, a set-returning kernel by its row
+// source, every other kernel by a node binder.
 func TestEngineKernelBindersMatchCatalog(t *testing.T) {
 	t.Parallel()
 	var catalog, bound []string
@@ -42,14 +43,15 @@ func TestEngineKernelBindersMatchCatalog(t *testing.T) {
 		_, node := engineKernelBinders[k.name]
 		_, window := windowKernelPlans[k.name]
 		_, agg := aggregateKernelPlans[k.name]
+		_, set := setKernelBinders[k.name]
 		n := 0
-		for _, b := range []bool{node, window, agg} {
+		for _, b := range []bool{node, window, agg, set} {
 			if b {
 				n++
 			}
 		}
-		if n != 1 || window != k.window || agg != k.aggregate {
-			t.Errorf("kernel %s: node binder %v, window plan %v, accumulator plan %v, window kernel %v, aggregate kernel %v", k.name, node, window, agg, k.window, k.aggregate)
+		if n != 1 || window != k.window || agg != k.aggregate || set != k.setReturning {
+			t.Errorf("kernel %s: node binder %v, window plan %v, accumulator plan %v, row source %v, window kernel %v, aggregate kernel %v, set kernel %v", k.name, node, window, agg, set, k.window, k.aggregate, k.setReturning)
 		}
 	}
 	for name := range engineKernelBinders {
@@ -59,6 +61,9 @@ func TestEngineKernelBindersMatchCatalog(t *testing.T) {
 		bound = append(bound, name)
 	}
 	for name := range aggregateKernelPlans {
+		bound = append(bound, name)
+	}
+	for name := range setKernelBinders {
 		bound = append(bound, name)
 	}
 	slices.Sort(catalog)

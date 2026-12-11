@@ -41,6 +41,12 @@ func (db *engine) resolveSRF(name string, args []*exprNode, argNames []*string, 
 	if reg.hasWindowFunction(name) && !reg.reservedTier().isSetReturningName(name) {
 		return nil, nil, windowRequiresOver(name)
 	}
+	// A built-in set-returning name no resolver hook types registers its rows as set-returning
+	// functions naming their set kernels (builtin-registration.md §7 step 6c item 4): its calls are
+	// matched with the host set-returning functions of the name, as a scalar call is.
+	if t := reg.reservedTier(); (t.setHook(name) == hookNone || hookBypassed(name)) && t.hasSetRegistrations(name) {
+		return hostSet()
+	}
 	probe := &scope{rels: nil, parent: parent, catalog: db, allowSubquery: true, ctes: ctes, hints: scopeHints{lateralActive: true}}
 	var tbl *catTable
 	var sp *srfPlan
@@ -108,53 +114,6 @@ func (db *engine) resolveSRFAsWritten(name string, args []*exprNode, argNames []
 		return nil, nil, err
 	}
 	return nil, nil, newError(UndefinedFunction, "function does not exist: "+name).hinted(hintFunctionNoMatch)
-}
-
-// resolveJSONSrf resolves a json/jsonb single-column SRF (B2, json-sql-functions.md §3): the one
-// argument is a json/jsonb value (a bare string literal adapts to the expected document type). The
-// synthetic column's type is fixed (`jsonb`/`text`). A NULL argument yields zero rows at exec.
-func (db *engine) resolveJSONSrf(name string, kind srfKind, colTy dataType, jsonb bool, args []*exprNode, alias *string, argScope *scope, ptypes *paramTypes) (*catTable, *srfPlan, error) {
-	if len(args) != 1 {
-		return nil, nil, noFuncOverload(name)
-	}
-	want := scalarJson
-	if jsonb {
-		want = scalarJsonb
-	}
-	forbidden := &aggCtx{}
-	r, t, err := resolve(argScope, *args[0], &want, forbidden, ptypes)
-	if err != nil {
-		return nil, nil, err
-	}
-	ok := t.kind == rtNull || (jsonb && t.kind == rtJsonb) || (!jsonb && t.kind == rtJson)
-	if !ok {
-		return nil, nil, noFuncOverload(name)
-	}
-	return db.srfTable(name, alias, colTy), &srfPlan{kind: kind, args: []*rExpr{r}}, nil
-}
-
-// resolveJSONEach resolves a json/jsonb TWO-column SRF (B3 — jsonb_each / jsonb_each_text,
-// json-sql-functions.md §3): the one argument is a jsonb value (a bare string literal adapts). The
-// synthetic relation has the fixed columns `key text` and `value <valueTy>` (the C0 multi-column
-// synthetic table). A non-object argument → 22023 at exec; a NULL → zero rows.
-func (db *engine) resolveJSONEach(name string, kind srfKind, valueTy dataType, jsonb bool, args []*exprNode, alias *string, argScope *scope, ptypes *paramTypes) (*catTable, *srfPlan, error) {
-	if len(args) != 1 {
-		return nil, nil, noFuncOverload(name)
-	}
-	want, docKind := scalarJsonb, rtJsonb
-	if !jsonb {
-		want, docKind = scalarJson, rtJson
-	}
-	forbidden := &aggCtx{}
-	r, t, err := resolve(argScope, *args[0], &want, forbidden, ptypes)
-	if err != nil {
-		return nil, nil, err
-	}
-	if t.kind != docKind && t.kind != rtNull {
-		return nil, nil, noFuncOverload(name)
-	}
-	table := srfTableCols(name, alias, []srfCol{{"key", scalarT(scalarText)}, {"value", valueTy}})
-	return table, &srfPlan{kind: kind, args: []*rExpr{r}}, nil
 }
 
 // resolveJSONRecord resolves a json/jsonb RECORD-returning SRF (R1 — json[b]_to_record /
@@ -690,31 +649,6 @@ func checkRecordFieldValue(v Value, decl dataType) error {
 		}
 	}
 	return nil
-}
-
-// resolveRegexSRF resolves regexp_matches / regexp_split_to_table (regex.md §8c). The call resolves
-// exactly like the scalar regexp functions (text args, a constant pattern precompiled once per
-// statement) into ONE reRegexFunc node — the relation's single arg — whose eval does the whole match
-// and charges its operator_eval / regex_compile / regex_step; the producer then emits one row per
-// match (a `text[]` column) or per split piece (a `text` column). Like any function returning a
-// collatable type, the column takes the combined collation of the args.
-func (db *engine) resolveRegexSRF(name string, args []*exprNode, alias *string, argScope *scope, ptypes *paramTypes) (*catTable, *srfPlan, error) {
-	forbidden := &aggCtx{}
-	call, _, err := resolveRegexFunc(argScope, &funcCallExpr{Name: name, Args: args}, forbidden, ptypes)
-	if err != nil {
-		return nil, nil, err
-	}
-	kind, colTy := srfRegexpSplitToTable, scalarT(scalarText)
-	if name == "regexp_matches" {
-		kind, colTy = srfRegexpMatches, arrayT(scalarT(scalarText))
-	}
-	table := db.srfTable(name, alias, colTy)
-	d, err := combineDerivPtrs(argScope, args)
-	if err != nil {
-		return nil, nil, err
-	}
-	setSyntheticCollation(&table.Columns[0], d)
-	return table, &srfPlan{kind: kind, args: []*rExpr{call}}, nil
 }
 
 // srfTable builds a set-returning function's SYNTHETIC one-column relation (spec/design/functions.md
