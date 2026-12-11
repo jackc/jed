@@ -92,7 +92,6 @@ export function typeCategory(t: ResolvedType): CatPair {
       return { cat: "E", pref: false };
     case "range":
       return { cat: "R", pref: false };
-    case "jsonb":
     case "jsonpath":
       return scalarCategory(t.kind);
   }

@@ -7,12 +7,13 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { ColType } from "../src/catalog.ts";
+import { type ColType, hostColType } from "../src/catalog.ts";
+import { JSONB_HOST } from "../src/host_type.ts";
 import { EngineError } from "../src/errors.ts";
 import { inlineBodySpan, readInlineBody } from "../src/format.ts";
 import { MAX_JSON_DEPTH } from "../src/json.ts";
 
-const JSONB: ColType = { kind: "scalar", scalar: "jsonb" };
+const JSONB: ColType = hostColType(JSONB_HOST);
 
 // nestedBody is a jsonb body of `depth` nested one-element arrays around a JSON null: `06 01`
 // (NTAG_ARRAY, count 1) per level, then `00` (NTAG_NULL) — spec/fileformat/format.md.

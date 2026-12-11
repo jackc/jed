@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type ColField, type ColType, hostColType } from "../src/catalog.ts";
-import { JSON_HOST, UUID_HOST, uuidHostValue } from "../src/host_type.ts";
+import { JSON_HOST, JSONB_HOST, UUID_HOST, uuidHostValue } from "../src/host_type.ts";
 import { Decimal } from "../src/decimal.ts";
 import { encodeValue, inlineBodySpan, readInlineBody } from "../src/format.ts";
 import type { JsonNode } from "../src/json.ts";
@@ -102,7 +102,7 @@ test("inlineBodySpan matches the construct decode advance", () => {
     { ty: sc("f64"), v: float64Value(Math.PI) },
     { ty: sc("f32"), v: float32Value(-2.5) },
     { ty: hostColType(JSON_HOST), v: jsonValue('{"k": 1}') },
-    { ty: sc("jsonb"), v: jsonbValue(doc) },
+    { ty: hostColType(JSONB_HOST), v: jsonbValue(doc) },
     // Array of i32 with a NULL element (exercises the has-nulls bitmap branch).
     { ty: arrI32, v: arrayValue([intValue(1n), nullValue(), intValue(3n)]) },
     // Array of text (variable-length elements recurse through readInlineBody).

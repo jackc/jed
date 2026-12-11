@@ -25,7 +25,6 @@ pub(crate) fn reserved_of(scope: &Scope) -> &'static ReservedTier {
 pub(crate) fn sig_of_resolved(t: &ResolvedType) -> Option<SigType> {
     match t {
         ResolvedType::Host(h) => Some(SigType::of_entry(h)),
-        ResolvedType::Jsonb => Some(SigType::Scalar(ScalarType::Jsonb)),
         ResolvedType::JsonPath => Some(SigType::Scalar(ScalarType::JsonPath)),
         _ => resolved_to_scalar(t).map(SigType::Scalar),
     }

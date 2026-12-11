@@ -847,14 +847,28 @@ impl HostTypeEntry {
         self.is_preloaded && self.scalar.is_none() && self.value_kind == Some(InlineKind::Json)
     }
 
-    /// Whether this is a built-in type with no scalar member (`uuid`, `bytea`, `json`:
+    /// Whether this is the preloaded `jsonb` (builtin-registration.md §3.6 item 5), whose values are
+    /// held inline as [`Value::Jsonb`].
+    pub(crate) fn is_jsonb(&self) -> bool {
+        self.is_preloaded && self.scalar.is_none() && self.value_kind == Some(InlineKind::Jsonb)
+    }
+
+    /// Whether the type has a key encoding: a comparable one, but not one of the `jsonb` class, which
+    /// has an equality and no key yet — kept by name of the class (layout-classes.md §13.7 7j item
+    /// 3; no host type may claim the class).
+    pub(crate) fn keyable(&self) -> bool {
+        self.comparable() && self.class() != LayoutClass::Jsonb
+    }
+
+    /// Whether this is a built-in type with no scalar member (`uuid`, `bytea`, `json`, `jsonb`:
     /// builtin-registration.md §3.6 item 5): it is its registered entry alone.
     pub(crate) fn scalarless_builtin(&self) -> bool {
         self.is_preloaded && self.scalar.is_none()
     }
 
     /// The value kind of a built-in type with no scalar member whose values are inline (`json`'s
-    /// [`InlineKind::Json`], builtin-registration.md §3.6 item 5), `None` for every other entry.
+    /// [`InlineKind::Json`], `jsonb`'s [`InlineKind::Jsonb`]: builtin-registration.md §3.6 item 5),
+    /// `None` for every other entry.
     pub(crate) fn inline_scalarless(&self) -> Option<InlineKind> {
         if self.is_preloaded && self.scalar.is_none() {
             self.value_kind
@@ -1593,16 +1607,15 @@ pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
         ScalarType::Bpchar => Some(bpchar_entry()),
         ScalarType::Decimal => Some(decimal_entry()),
         ScalarType::Interval => Some(interval_entry()),
-        ScalarType::Jsonb => Some(jsonb_entry()),
         ScalarType::JsonPath => Some(jsonpath_entry()),
         // A class carrier names no type (builtin-registration.md §3.6 item 5).
-        ScalarType::CarrierBytes | ScalarType::CarrierVarbytes => None,
+        ScalarType::CarrierBytes | ScalarType::CarrierVarbytes | ScalarType::CarrierJsonb => None,
     }
 }
 
-/// The built-in type named `name` that has no scalar member (`uuid`, `bytea`, `json`; the canonical
-/// name, as none has an alias), if any. Every other built-in scalar (the integers, the temporal
-/// types, `boolean`, the floats, the string types, `decimal`, `interval`, `jsonb` and `jsonpath`)
+/// The built-in type named `name` that has no scalar member (`uuid`, `bytea`, `json`, `jsonb`; the
+/// canonical name, as none has an alias), if any. Every other built-in scalar (the integers, the
+/// temporal types, `boolean`, the floats, the string types, `decimal`, `interval` and `jsonpath`)
 /// is named through [`ScalarType::from_name`] (its aliases included; `char`/`character` through the
 /// type grammar's `bpchar`) and answers there as the built-in scalar it is bound to.
 pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
@@ -1610,11 +1623,13 @@ pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
         "uuid" => Some(uuid_entry()),
         "bytea" => Some(bytea_entry()),
         "json" => Some(json_entry()),
+        "jsonb" => Some(jsonb_entry()),
         _ => None,
     }
 }
 
-/// The built-in type with no scalar member whose catalog family is `family` (`uuid`, `bytea`, `json`:
+/// The built-in type with no scalar member whose catalog family is `family` (`uuid`, `bytea`, `json`,
+/// `jsonb`:
 /// builtin-registration.md §3.6 item 5), if any: the type a slot of that family names is the entry
 /// alone.
 pub(crate) fn scalarless_builtin_of_family(family: &str) -> Option<&'static HostEntry> {
@@ -1625,7 +1640,7 @@ pub(crate) fn scalarless_builtin_of_family(family: &str) -> Option<&'static Host
         .find(|e| e.scalarless_builtin())
 }
 
-/// The built-in type named `name` that has no scalar member (`uuid`, `bytea`, `json`:
+/// The built-in type named `name` that has no scalar member (`uuid`, `bytea`, `json`, `jsonb`:
 /// builtin-registration.md §3.6 item 5), if any: such a type is its registered entry alone, and
 /// every place a built-in type name resolves reads it as that entry ([`Type::builtin_named`],
 /// [`SigType::builtin_named`]).
@@ -1724,6 +1739,13 @@ impl HostLayout {
         self.kind != HOST_KIND_NOT_COMPARABLE
     }
 
+    /// Whether a use of this layout has a key encoding: a comparable type's, but not the `jsonb`
+    /// class's, which has an equality and no key yet — kept by name of the class (layout-classes.md
+    /// §13.7 7j item 3; no host type may claim the class).
+    pub(crate) fn keyable(&self) -> bool {
+        self.comparable() && self.class() != LayoutClass::Jsonb
+    }
+
     /// The class. The code is one a host may claim (registration and the descriptor reader check
     /// it), or a preloaded type's own class (the floats', layout-classes.md §13.7 7f).
     pub(crate) fn class(&self) -> LayoutClass {
@@ -1754,6 +1776,7 @@ impl HostLayout {
             LayoutClass::Int32 => ScalarType::Int32,
             LayoutClass::Int64 => ScalarType::Int64,
             LayoutClass::Bytes => ScalarType::CarrierBytes,
+            LayoutClass::Jsonb => ScalarType::CarrierJsonb,
             _ => ScalarType::CarrierVarbytes,
         }
     }
@@ -2421,9 +2444,11 @@ pub(crate) fn spill_entry(id: u32) -> Option<HostEntry> {
 /// A host value of a registered (or placeholder) type of a bytes class (`varbytes`, `bytes(n)`). A
 /// string-valued built-in's body (`json`'s) is its value of its inline kind
 /// (builtin-registration.md §3.6 item 5); a body read from storage goes through
-/// [`stored_host_value`], which checks its UTF-8.
+/// [`stored_host_value`], which checks its UTF-8 (and decodes a `jsonb` body).
 pub(crate) fn host_value_of(e: &HostEntry, body: Vec<u8>) -> Value {
-    if let Some(k) = e.inline_scalarless() {
+    if let Some(k) = e.inline_scalarless()
+        && k != InlineKind::Jsonb
+    {
         return k.string_value(
             String::from_utf8(body)
                 .unwrap_or_else(|b| String::from_utf8_lossy(b.as_bytes()).into_owned()),
@@ -2449,6 +2474,10 @@ pub(crate) fn host_value_of(e: &HostEntry, body: Vec<u8>) -> Value {
 /// must be UTF-8, as the scalar codec checked it (`XX001`, format.md *Value codec*).
 pub(crate) fn stored_host_value(e: &HostEntry, body: Vec<u8>) -> Result<Value> {
     if let Some(k) = e.inline_scalarless() {
+        if k == InlineKind::Jsonb {
+            // The jsonb class's tagged-node tree (json.md §2), as its carrier reads it.
+            return crate::format::jsonb_from_payload(&body);
+        }
         let s = String::from_utf8(body).map_err(|_| {
             EngineError::new(
                 SqlState::DataCorrupted,
@@ -4211,15 +4240,12 @@ mod tests {
     #[test]
     fn json_types_are_preloaded_entries() {
         let registry = HostTypeRegistry::default();
-        for (e, s, class, comparable) in [
-            (jsonb_entry(), ScalarType::Jsonb, LayoutClass::Jsonb, true),
-            (
-                jsonpath_entry(),
-                ScalarType::JsonPath,
-                LayoutClass::Varbytes,
-                false,
-            ),
-        ] {
+        for (e, s, class, comparable) in [(
+            jsonpath_entry(),
+            ScalarType::JsonPath,
+            LayoutClass::Varbytes,
+            false,
+        )] {
             let name = s.canonical_name();
             assert!(e.preloaded() && e.unavailable.is_none(), "{name}");
             assert_eq!(e.name, name);
@@ -4254,8 +4280,7 @@ mod tests {
                 "{name}"
             );
             assert!(!t.is_collatable(), "{name}");
-            assert!(!t.is_json(), "{name}");
-            assert_eq!(t.is_jsonb(), s == ScalarType::Jsonb, "{name}");
+            assert!(!t.is_json() && !t.is_jsonb(), "{name}");
             assert_eq!(t.as_scalar(), Some(s), "{name}");
             assert_eq!(t.equatable(), comparable, "{name}");
             assert!(!Type::Array(Box::new(t.clone())).has_host(), "{name}");
@@ -4297,6 +4322,31 @@ mod tests {
         let err = stored_host_value(je, vec![0xff]).unwrap_err();
         assert_eq!(err.code(), "XX001");
         assert!(builtin_type_name("json") && registry.named("json").is_some());
+        // jsonb has no scalar member either: its values stay inline (Value::Jsonb), held and stored
+        // as the jsonb class's tree through that class's carrier, and it is comparable by its
+        // entry's rule but has no key yet (the jsonb class's deferral).
+        let jbe = jsonb_entry();
+        assert!(jbe.preloaded() && jbe.unavailable.is_none() && jbe.scalar.is_none());
+        assert!(jbe.is_jsonb() && !jbe.is_json() && jbe.scalarless_builtin());
+        assert_eq!(jbe.inline_scalarless(), Some(InlineKind::Jsonb));
+        assert_eq!(jbe.class(), LayoutClass::Jsonb);
+        assert!(jbe.comparable() && !jbe.keyable() && !jbe.custom_key());
+        assert_eq!((jbe.category, jbe.preferred), (b'U', false));
+        assert!(Arc::ptr_eq(&preloaded_named("jsonb").unwrap().0, &jbe.0));
+        assert!(ScalarType::from_name("jsonb").is_none());
+        assert_eq!(jbe.carrier(), ScalarType::CarrierJsonb);
+        assert!(ScalarType::CarrierJsonb.is_class(LayoutClass::Jsonb));
+        assert!(ScalarType::CarrierJsonb.is_carrier() && !ScalarType::CarrierJsonb.is_keyable());
+        let jbt = Type::of_entry(jbe);
+        assert!(jbt.is_host() && jbt.is_jsonb() && !jbt.is_json() && jbt.equatable());
+        assert!(!jbt.is_text_like() && !jbt.is_bytea() && !jbt.is_collatable());
+        assert_eq!(Type::builtin_named("jsonb"), Some(jbt));
+        let jbsig = registry.sig_type("jsonb").unwrap();
+        assert_eq!(jbsig, SigType::of_entry(jbe));
+        assert!(!jbsig.is_host() && !jbsig.output_is_utf8_text());
+        assert!(jbsig.scalarless_builtin().is_some_and(|e| e.is_jsonb()));
+        assert_ne!(Type::of_entry(je), Type::of_entry(jbe));
+        assert_ne!(SigType::of_entry(je), SigType::of_entry(jbe));
         // No host may claim jsonb's class; varbytes is open (7j item 5).
         assert!(!crate::layout::class_info(LayoutClass::Jsonb).host);
         assert_eq!(

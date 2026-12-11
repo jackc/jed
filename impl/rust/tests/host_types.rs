@@ -2916,19 +2916,23 @@ fn json_types_are_preloaded_types() {
         run(&db, "SELECT (c).j FROM pc ORDER BY id"),
         r#"NULL; $."a""#
     );
-    // The column types after the reopen: jsonb is its own scalar; json, which has no scalar member
-    // (builtin-registration.md §3.6 item 5), is its preloaded entry.
+    // The column types after the reopen: json and jsonb, which have no scalar member
+    // (builtin-registration.md §3.6 item 5), are their preloaded entries.
     {
-        use jed::types::{ScalarType, Type};
         let t = db.table("t").expect("table t");
         let c = &t.columns;
-        for (i, ty) in [
-            (2, Type::Scalar(ScalarType::Jsonb)),
-            (4, Type::Array(Box::new(Type::Scalar(ScalarType::Jsonb)))),
-        ] {
-            assert_eq!(c[i].ty, ty, "column {}", c[i].name);
-            assert!(!c[i].ty.is_host(), "column {}", c[i].name);
-        }
+        assert!(
+            c[2].ty.is_host() && c[2].ty.is_jsonb(),
+            "column {}",
+            c[2].name
+        );
+        assert!(
+            c[4].ty
+                .array_element()
+                .is_some_and(|e| e.is_host() && e.is_jsonb()),
+            "column {}",
+            c[4].name
+        );
         assert!(c[1].ty.is_json(), "column {}", c[1].name);
         assert!(
             c[3].ty.array_element().is_some_and(|e| e.is_json()),

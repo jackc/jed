@@ -139,12 +139,17 @@ import {
   starColumnAvailable,
   unavailableHost,
   resolveAdopting,
+  castFromDeferral,
+  inlineCastNode,
 } from "./host_resolve.ts";
 import {
   BYTEA_HOST,
   BYTEA_RT,
   JSON_RT,
+  JSONB_HOST,
+  JSONB_RT,
   rtIsJson,
+  rtIsJsonb,
   type HostSig,
   type HostTypeEntry,
   parseHost,
@@ -201,7 +206,6 @@ import {
   rank,
   isInterval,
   isJsonPath,
-  isJsonb,
   isText,
   isBpchar,
   isTextLike,
@@ -214,6 +218,8 @@ import {
   typeIsCollatable,
   hostTypmodOf,
   typeIsJson,
+  typeIsJsonb,
+  jsonbT,
 } from "./types.ts";
 import { hostTypmodIn, hostTypmodNode } from "./host_typmod.ts";
 import { parseTimestamp } from "./timestamp.ts";
@@ -2111,13 +2117,6 @@ function resolveLiteralExpr(
           type: { kind: "interval" },
         };
       }
-      if (ctx !== null && isJsonb(ctx)) {
-        // A string adapts to a JSONB context (parse + canonicalize — §2); malformed → 22P02.
-        return {
-          node: { kind: "constJsonb", value: jsonbIn(e.literal.text) },
-          type: { kind: "jsonb" },
-        };
-      }
       if (ctx !== null && isJsonPath(ctx)) {
         // A string adapts to a jsonpath context (a jsonpath function argument) — it is compiled
         // to a path at resolve (jsonpath.md §1); malformed → 42601 / unsupported → 0A000.
@@ -3072,37 +3071,6 @@ function resolveCastExpr(
     if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
     throw typeError("cannot cast " + rtName(inner.type) + " to interval");
   }
-  // The JSON cast matrix (spec/design/json.md §6.1): casting TO jsonb from a runtime
-  // text/json/jsonb expression (a string LITERAL operand was already coerced above by
-  // coerceStringLiteral). text → jsonb parses + canonicalizes; json → jsonb re-parses +
-  // canonicalizes; same-type is the identity. Any other source is a 42804 cast error (jed's
-  // invalid-cast convention; PG reports 42846 — a documented divergence). A json target is its
-  // entry, cast by resolveCastToHost (builtin-registration.md §3.6 item 5).
-  if (isJsonb(target)) {
-    if (e.inner.kind === "param") {
-      const pinner = resolve(scope, e.inner, target, ag, params);
-      return { node: pinner.node, type: resolvedTypeOf(target) };
-    }
-    const inner = resolve(scope, e.inner, null, ag, params);
-    const toRt = resolvedTypeOf(target);
-    const ik = inner.type.kind;
-    if (ik === "null") return { node: inner.node, type: toRt };
-    if (ik === "text" || ik === "bpchar" || ik === "jsonb" || rtIsJson(inner.type)) {
-      return {
-        node: {
-          kind: "cast",
-          target,
-          typmod,
-          varcharLen: null,
-          temporal: null,
-          operand: inner.node,
-        },
-        type: toRt,
-      };
-    }
-    if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
-    throw typeError("cannot cast type " + rtName(inner.type) + " to " + canonicalName(target));
-  }
   // A bind-parameter operand takes the cast TARGET as its inferred type — `$1::int` (and
   // `CAST($1 AS int)`) declares `$1` as int, the cast-target parameter-typing case
   // (spec/design/api.md §5, grammar.md §37). Every other operand resolves with NO literal
@@ -3178,12 +3146,9 @@ function resolveCastExpr(
   // (layout-classes.md §13.1; resolveHostCast resolved every cast that exists).
   if (inner.type.kind === "host") {
     if (inner.type.t.inline && !inner.type.t.scalarMember()) {
-      // An inline built-in with no scalar member (json) words its deferral by its family, as its
-      // scalar did (json.md §6).
-      throw engineError(
-        "feature_not_supported",
-        `casting a ${inner.type.t.family} value is not supported yet`,
-      );
+      // An inline built-in with no scalar member (json, jsonb) words its deferral as its scalar
+      // did (json.md §6), by its values' kind.
+      throw engineError("feature_not_supported", castFromDeferral(inner.type.t.valueKind!));
     }
     throw engineError(
       "feature_not_supported",
@@ -3226,10 +3191,9 @@ function resolveCastExpr(
   if (inner.type.kind === "array") {
     throw engineError("feature_not_supported", "casting an array value is not supported yet");
   }
-  // Casting FROM json/jsonb (json↔jsonb, json[b]→text) lands in J3 (spec/design/json.md §6);
-  // deferred this slice. Casting FROM jsonpath is likewise deferred.
-  if (inner.type.kind === "jsonb" || inner.type.kind === "jsonpath") {
-    throw engineError("feature_not_supported", "casting a json value is not supported yet");
+  // Casting FROM jsonpath (to a target no cast reaches) is deferred (spec/design/json.md §6).
+  if (inner.type.kind === "jsonpath") {
+    throw engineError("feature_not_supported", castFromDeferral("jsonpath"));
   }
   // int→int (range check), int→decimal (widen), decimal→int (explicit, round),
   // decimal→decimal (re-scale), the float casts (int↔float, decimal↔float, float↔float — all
@@ -3340,11 +3304,10 @@ function resolveIsJsonExpr(
   const { node, type } = resolve(scope, e.operand, null, ag, params);
   switch (type.kind) {
     case "text":
-    case "jsonb":
     case "null":
       break;
     default:
-      if (rtIsJson(type)) break;
+      if (rtIsJson(type) || rtIsJsonb(type)) break;
       throw engineError(
         "datatype_mismatch",
         "cannot use type " + rtName(type) + " in IS JSON predicate",
@@ -4622,7 +4585,7 @@ export function resolveBuiltinBinary(
       let peeked: { node: RExpr; type: ResolvedType } | null = null;
       if (op === "sub") {
         const peek = resolve(scope, lhs, null, ag, params);
-        if (peek.type.kind === "jsonb") {
+        if (rtIsJsonb(peek.type)) {
           const r = resolveJsonbDelete(scope, false, rhs, peek.node, ag, params);
           // Chosen by the operand type alone, at no coercion cost: the cost a nested operator left
           // while the right operand resolved is not this operator's (resolveBinaryWithHosts).
@@ -4770,8 +4733,8 @@ export function resolveBuiltinBinary(
     // The jsonb delete-at-path operator `#-` (spec/design/json-sql-functions.md §1, J6). `||` and
     // `-` (delete) are dispatched by operand type in resolveConcat / the arithmetic arm.
     case "jsonDeletePath": {
-      const rbase = resolve(scope, lhs, "jsonb", ag, params);
-      if (rbase.type.kind !== "jsonb" && rbase.type.kind !== "null") {
+      const rbase = reResolveUnder(scope, lhs, JSONB_RT, null, ag, params);
+      if (!rtIsJsonb(rbase.type) && rbase.type.kind !== "null") {
         throw engineError(
           "undefined_function",
           `operator does not exist: ${rtName(rbase.type)} #- text[]`,
@@ -4785,8 +4748,8 @@ export function resolveBuiltinBinary(
     case "jsonPathMatch": {
       const [sym, kind]: [string, JsonPathFnKind] =
         op === "jsonPathExists" ? ["@?", "existsSilent"] : ["@@", "matchSilent"];
-      const ctx = resolve(scope, lhs, "jsonb", ag, params);
-      if (ctx.type.kind !== "jsonb" && ctx.type.kind !== "null") {
+      const ctx = reResolveUnder(scope, lhs, JSONB_RT, null, ag, params);
+      if (!rtIsJsonb(ctx.type) && ctx.type.kind !== "null") {
         throw engineError(
           "undefined_function",
           `operator does not exist: ${rtName(ctx.type)} ${sym} jsonpath`,
@@ -4865,7 +4828,7 @@ export function resolveConcat(
   const typedText = (t: ResolvedType, e: Expr): boolean => t.kind === "text" && !isStringLiteral(e);
   const anyTypedText = typedText(lt0, lhs) || typedText(rt0, rhs);
   // JSONB axis: a jsonb operand routes `||` to jsonb concat/merge (json-sql-functions.md §1, J6).
-  if ((lt0.kind === "jsonb" || rt0.kind === "jsonb") && !anyTypedText) {
+  if ((rtIsJsonb(lt0) || rtIsJsonb(rt0)) && !anyTypedText) {
     return resolveJsonbConcat(scope, lhs, rhs, fl, fr, ag, params);
   }
   // BYTEA axis: a bytea operand with no array operand routes `||` to bytea concatenation
@@ -4969,10 +4932,7 @@ export function resolveSetOp(
   // JSONB axis: only @>/<@ have a jsonb overload (json-sql-functions.md §1, J5). A jsonb operand
   // (or a string literal adapting to one) routes here; `&&`/the positional operators have no jsonb
   // overload and fall through to the array branch (42883). A json operand has no @> opclass (42883).
-  if (
-    (op === "contains" || op === "containedBy") &&
-    (lt0.kind === "jsonb" || rt0.kind === "jsonb")
-  ) {
+  if ((op === "contains" || op === "containedBy") && (rtIsJsonb(lt0) || rtIsJsonb(rt0))) {
     return resolveJsonbContains(scope, op, lhs, rhs, fl, fr, ag, params);
   }
 
@@ -5040,13 +5000,12 @@ export function resolveJsonAccess(
   const rbase = resolve(scope, lhs, null, ag, params);
   // The base must be jsonb or json (a json base returns verbatim sub-text — json.md §4); any other
   // base type has no such operator (42883). The document result keeps the base's type.
-  let docTy: ResolvedType = { kind: "jsonb" };
+  let docTy: ResolvedType = JSONB_RT;
   switch (rbase.type.kind) {
-    case "jsonb":
-      break;
     case "null":
       break; // a NULL base propagates (the access is NULL)
     default:
+      if (rtIsJsonb(rbase.type)) break;
       if (rtIsJson(rbase.type)) {
         docTy = JSON_RT;
         break;
@@ -5247,10 +5206,10 @@ export function resolveJsonbContains(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
-  // Resolve each operand with a jsonb context, so a bare `'{"a":1}'` string literal adapts.
+  // Resolve each operand under jsonb, so a bare `'{"a":1}'` string literal adapts.
   const resolveJsonb = (e: Expr, first: FirstPass): RExpr => {
-    const { node, type } = reResolve(scope, e, "jsonb", first, ag, params);
-    if (type.kind === "jsonb" || type.kind === "null") return node;
+    const { node, type } = reResolveUnder(scope, e, JSONB_RT, first, ag, params);
+    if (rtIsJsonb(type) || type.kind === "null") return node;
     throw engineError(
       "undefined_function",
       `operator does not exist: ${rtName(type)} ${binaryOpSymbol(op)} jsonb`,
@@ -5275,8 +5234,8 @@ export function resolveJsonHasKey(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
-  const rbase = resolve(scope, lhs, "jsonb", ag, params);
-  if (rbase.type.kind !== "jsonb" && rbase.type.kind !== "null") {
+  const rbase = reResolveUnder(scope, lhs, JSONB_RT, null, ag, params);
+  if (!rtIsJsonb(rbase.type) && rbase.type.kind !== "null") {
     throw engineError(
       "undefined_function",
       `operator does not exist: ${rtName(rbase.type)} ${hasKeySymbol(kind)}`,
@@ -5341,13 +5300,13 @@ export function resolveJsonbConcat(
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
   const resolveJsonb = (e: Expr, first: FirstPass): RExpr => {
-    const { node, type } = reResolve(scope, e, "jsonb", first, ag, params);
-    if (type.kind === "jsonb" || type.kind === "null") return node;
+    const { node, type } = reResolveUnder(scope, e, JSONB_RT, first, ag, params);
+    if (rtIsJsonb(type) || type.kind === "null") return node;
     throw engineError("undefined_function", `operator does not exist: ${rtName(type)} || jsonb`);
   };
   const a = resolveJsonb(lhs, fl);
   const b = resolveJsonb(rhs, fr);
-  return { node: { kind: "jsonConcat", a, b }, type: { kind: "jsonb" } };
+  return { node: { kind: "jsonConcat", a, b }, type: JSONB_RT };
 }
 
 // resolveByteaConcat resolves `bytea || bytea` (string-functions.md §4): each operand is re-resolved
@@ -5487,7 +5446,7 @@ export function resolveJsonbDelete(
   }
   return {
     node: { kind: "jsonDelete", deleteKind: kind, base: rbase, arg: rarg },
-    type: { kind: "jsonb" },
+    type: JSONB_RT,
   };
 }
 
@@ -5567,7 +5526,7 @@ export function resolveJsonImage(
   params.nonimmutable ||= containsTimestamptz(value.type);
   return {
     node: { kind: "jsonImage", func, args: rargs, valueType: value.type },
-    type: func === "to_jsonb" ? { kind: "jsonb" } : JSON_RT,
+    type: func === "to_jsonb" ? JSONB_RT : JSON_RT,
   };
 }
 
@@ -5590,14 +5549,13 @@ export function resolveJsonSqlFn(
 ): { node: RExpr; type: ResolvedType } {
   // The context item — json / jsonb / text, coerced to a jsonb document at eval; a bare string
   // literal adapts to jsonb.
-  const rctx = resolve(scope, ctx, "jsonb", ag, params);
+  const rctx = reResolveUnder(scope, ctx, JSONB_RT, null, ag, params);
   switch (rctx.type.kind) {
-    case "jsonb":
     case "text":
     case "null":
       break;
     default:
-      if (rtIsJson(rctx.type)) break;
+      if (rtIsJson(rctx.type) || rtIsJsonb(rctx.type)) break;
       throw engineError(
         "datatype_mismatch",
         "the context item of a SQL/JSON query function must be json/jsonb/text, not " +
@@ -5622,7 +5580,7 @@ export function resolveJsonSqlFn(
   if (kind === "exists") {
     returningT = scalarT("boolean");
   } else if (returning === null) {
-    returningT = scalarT(kind === "value" ? "text" : "jsonb");
+    returningT = kind === "value" ? scalarT("text") : jsonbT();
   } else {
     const bt = builtinTypeNamed(returning);
     if (bt === undefined) {
@@ -5632,10 +5590,7 @@ export function resolveJsonSqlFn(
   }
   // JSON_QUERY's result must be a JSON type (json/jsonb); JSON_VALUE's must be a scalar — a
   // composite/array RETURNING is a deferred 0A000 (it cannot hold an extracted scalar).
-  if (
-    kind === "query" &&
-    !(typeIsJson(returningT) || (returningT.kind === "scalar" && returningT.scalar === "jsonb"))
-  ) {
+  if (kind === "query" && !(typeIsJson(returningT) || typeIsJsonb(returningT))) {
     throw engineError(
       "feature_not_supported",
       "JSON_QUERY RETURNING a non-json type is not supported yet",
@@ -5733,7 +5688,7 @@ export function resolveJsonBehavior(
   const retRT = builtinResolved(returning);
   const r = reResolveUnder(scope, expr, retRT, null, forbidden, params);
   const ty = r.type;
-  if (ty.kind === "null" || ty.kind === "jsonb" || resolvedTypeEqual(ty, retRT)) {
+  if (ty.kind === "null" || rtIsJsonb(ty) || resolvedTypeEqual(ty, retRT)) {
     return { behavior: "default", default: r.node };
   }
   if (ty.kind === "bool" && !(returning.kind === "scalar" && returning.scalar === "i32")) {
@@ -5821,14 +5776,7 @@ export function resolveJsonPassing(
       params.nonimmutable ||= containsTimestamptz(ty);
       return { kind: "jsonImage", func: "to_jsonb", args: [r.node], valueType: ty };
     };
-    const castJsonb = (): RExpr => ({
-      kind: "cast",
-      target: "jsonb",
-      typmod: null,
-      varcharLen: null,
-      temporal: null,
-      operand: r.node,
-    });
+    const castJsonb = (): RExpr => inlineCastNode(JSONB_HOST, r.node);
     if (p.encoding !== null) {
       if (!rtIsBytea(ty)) {
         throw engineError(
@@ -5846,7 +5794,7 @@ export function resolveJsonPassing(
     let value: RExpr;
     if (rtIsBytea(ty) && p.formatJson) {
       value = r.node;
-    } else if (ty.kind === "null" || ty.kind === "jsonb") {
+    } else if (ty.kind === "null" || rtIsJsonb(ty)) {
       value = r.node;
     } else if (rtIsJson(ty) || (ty.kind === "text" && p.formatJson)) {
       value = castJsonb();
@@ -6588,7 +6536,6 @@ export function castToText(
     case "date":
     case "time":
     case "interval":
-    case "jsonb":
     case "jsonpath":
       return cast;
     // array → text (spec/design/array.md §7): array_out renders {…} per row. Explicit only, like the

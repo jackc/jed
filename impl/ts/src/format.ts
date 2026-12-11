@@ -186,6 +186,7 @@ import {
   hostIntValueOf,
   hostValueOf,
   storedHostValue,
+  layoutInClass,
   MISSING_HOST_GIST,
   NO_TYPMOD_PARTS,
   type TypmodParts,
@@ -266,7 +267,7 @@ import {
   isDate,
   isTime,
   isBytesCarrier,
-  isJsonb,
+  isJsonbCarrier,
   isJsonPath,
   rangeT,
   scalarT,
@@ -3756,6 +3757,10 @@ function valueFromPayload(ty: ColType, payload: Uint8Array): Value {
   }
   // An enum is never spillable (enum.md §4), so it is never stored external.
   if (ty.kind === "enum") throw engineError("data_corrupted", "an enum value was stored external");
+  // The jsonb class's payload is its tagged-node tree body (json.md §2).
+  if (isJsonbCarrier(ty.scalar)) {
+    return jsonbValue(decodeJsonbBody(payload, { pos: 0 }, "construct"));
+  }
   // A host value's body is a bytea's (host-types.md §8).
   if (ty.host !== undefined) {
     // A string-valued inline type's body (json's) decodes in place; any other is copied.
@@ -3782,7 +3787,6 @@ function valueFromPayload(ty: ColType, payload: Uint8Array): Value {
       throw engineError("data_corrupted", "non-UTF-8 jsonpath value");
     }
   }
-  if (isJsonb(s)) return jsonbValue(decodeJsonbBody(payload, { pos: 0 }, "construct"));
   if (s === "decimal") return decodeDecimalBody(payload, { pos: 0 }, "construct");
   throw engineError("data_corrupted", "a non-spillable type was stored external");
 }
@@ -4720,11 +4724,13 @@ function statisticsDistributionEligible(type: Type): boolean {
     type.kind === "enum" ||
     // A host type's facts are its bodies' bytea facts (host-types.md §8), except a built-in with no
     // scalar member whose inline values have no equality (json, builtin-registration.md §3.6 item
-    // 5), which has no key, as its scalar had none.
-    (type.kind === "host" && !(type.entry?.inline && !type.entry.comparable)) ||
-    // Not a scalar without an equality (json, jsonpath: layout-classes.md §13.3 item 4), and not
-    // jsonb, which has an equality and no distribution form yet — kept by name (§13.7 7j item 3).
-    (type.kind === "scalar" && hasEquality(type.scalar) && type.scalar !== "jsonb")
+    // 5), which has no key, as its scalar had none, and the jsonb class, which has an equality and
+    // no distribution form yet — kept by name of the class (layout-classes.md §13.7 7j item 3).
+    (type.kind === "host" &&
+      !(type.entry?.inline && !type.entry.comparable) &&
+      !layoutInClass(type.layout, "jsonb")) ||
+    // Not a scalar without an equality (json, jsonpath: layout-classes.md §13.3 item 4).
+    (type.kind === "scalar" && hasEquality(type.scalar))
   );
 }
 
@@ -11578,6 +11584,9 @@ function readHostInline(
     if (mode === "skip") return nullValue();
     return hostValueOf(e, b.slice());
   }
+  // The jsonb class's tagged-node tree: its inline value ({kind: "jsonb"}), as the class's carrier
+  // reads it (builtin-registration.md §3.6 item 5).
+  if (isJsonbCarrier(carrier)) return readInlineScalar(carrier, buf, cur, mode);
   // A string-valued inline type's body (json's): its inline value, UTF-8 checked, read in place.
   if (e.stringInput !== null) {
     const n = readU16(buf, cur);
@@ -11770,7 +11779,7 @@ function readInlineScalar(ty: ScalarType, buf: Uint8Array, cur: Cursor, mode: De
     }
     return jsonPathValue(str);
   }
-  if (isJsonb(ty)) {
+  if (isJsonbCarrier(ty)) {
     // jsonb: the self-delimiting tagged-node tree (spec/design/json.md §2).
     const node = decodeJsonbBody(buf, cur, mode);
     if (mode === "skip") return nullValue(); // skip: tree walked, not built

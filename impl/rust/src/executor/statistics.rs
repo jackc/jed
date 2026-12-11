@@ -47,11 +47,11 @@ pub(crate) struct TermStatistics {
     pub(crate) entries: Vec<(Vec<u8>, i64)>,
 }
 
-/// Does this resolved column type have a GIN operator class (statistics.md §4.5)? `jsonb`, or an
-/// array whose element type a GIN index admits.
+/// Does this resolved column type have a GIN operator class (statistics.md §4.5)? `jsonb` (its
+/// entry's `jsonb_ops`, gin.md §2.1), or an array whose element type a GIN index admits.
 pub(crate) fn term_eligible(ct: &ColType) -> bool {
     match ct {
-        ColType::Scalar(ScalarType::Jsonb) => true,
+        ColType::Host(h) => h.entry.is_jsonb(),
         ColType::Array(elem) => gin_element_admitted(elem),
         _ => false,
     }
@@ -159,11 +159,13 @@ fn stats_hash(bytes: &[u8]) -> u64 {
 }
 
 /// Whether a column type has a distribution (statistics.md §4): not a container, not a scalar
-/// without an equality (`json`, `jsonpath`: layout-classes.md §13.3 item 4), and not `jsonb`, which
-/// has an equality and no distribution form yet — kept by name (§13.7 7j item 3).
+/// without an equality (`json`, `jsonpath`: layout-classes.md §13.3 item 4), and not the `jsonb`
+/// class, which has an equality and no distribution form yet — kept by name of the class (§13.7 7j
+/// item 3).
 pub(crate) fn distribution_eligible(ty: &Type) -> bool {
     match ty {
-        Type::Scalar(s) if !s.has_equality() || *s == ScalarType::Jsonb => false,
+        Type::Scalar(s) if !s.has_equality() => false,
+        Type::Host(h) if h.layout.class() == crate::layout_gen::LayoutClass::Jsonb => false,
         // A built-in with no scalar member whose inline values have no equality (json,
         // builtin-registration.md §3.6 item 5) has no key, as its scalar had none.
         Type::Host(h)
@@ -817,7 +819,6 @@ fn statistics_key_value(value: Value, ty: &Type) -> Option<Value> {
                     | (ScalarType::Interval, Value::Interval(_))
                     | (ScalarType::Float32, Value::Float32(_))
                     | (ScalarType::Float64, Value::Float64(_))
-                    | (ScalarType::Jsonb, Value::Jsonb(_))
                     | (ScalarType::JsonPath, Value::JsonPath(_))
             ) =>
         {
@@ -829,6 +830,15 @@ fn statistics_key_value(value: Value, ty: &Type) -> Option<Value> {
         // A host column's probe is the host value (the preloaded uuid's and bytea's inline forms
         // among them, host-types.md §2.2).
         (Type::Host(_), value @ (Value::Host(_) | Value::Uuid(_) | Value::Bytea(_))) => Some(value),
+        // An inline built-in's value of its own kind (json's, jsonb's).
+        (Type::Host(h), value)
+            if h.entry
+                .as_ref()
+                .and_then(|e| e.inline_scalarless())
+                .is_some_and(|k| k.holds(&value)) =>
+        {
+            Some(value)
+        }
         _ => None,
     }
 }

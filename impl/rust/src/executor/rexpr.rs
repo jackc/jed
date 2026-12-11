@@ -58,9 +58,6 @@ pub(crate) enum ResolvedType {
     /// of the same element. The element is always one of the six scalar subtypes. Boxed to keep the
     /// scalar `ResolvedType` small.
     Range(Box<ResolvedType>),
-    /// The `jsonb` family (canonical binary — spec/design/json.md §2). Comparable with itself by
-    /// PG's total btree order (§5).
-    Jsonb,
     /// The `jsonpath` type (spec/design/jsonpath.md, P1a). NOT comparable (42883); storable (v75).
     JsonPath,
     /// A user-defined enum type (spec/design/enum.md), carrying its label table as of the
@@ -123,6 +120,23 @@ impl ResolvedType {
         matches!(self, ResolvedType::Host(h) if h.is_json())
     }
 
+    /// The `jsonb` type, its preloaded entry (builtin-registration.md §3.6 item 5): canonical binary
+    /// (json.md §2), comparable with itself by PostgreSQL's total btree order (§5).
+    pub(crate) fn jsonb() -> ResolvedType {
+        ResolvedType::Host(crate::host_type::jsonb_entry().clone())
+    }
+
+    /// Whether this is the `jsonb` type ([`ResolvedType::jsonb`]).
+    pub(crate) fn is_jsonb(&self) -> bool {
+        matches!(self, ResolvedType::Host(h) if h.is_jsonb())
+    }
+
+    /// Whether this is a type on the host path whose entry's layout class is `c` (a property no type
+    /// name states: no host type may claim the `jsonb` class, layout-classes.md §13.7 7j item 5).
+    pub(crate) fn in_class(&self, c: crate::layout_gen::LayoutClass) -> bool {
+        matches!(self, ResolvedType::Host(h) if h.class() == c)
+    }
+
     /// Whether a `timestamptz` occurs anywhere in this type — itself, an array element, a composite
     /// field, or a range subtype, at any depth. Rendering such a value to text reads the session zone
     /// (timezones.md §9.5).
@@ -174,7 +188,6 @@ impl ResolvedType {
             ResolvedType::Composite(c) => c.name.clone().unwrap_or_else(|| "record".to_string()),
             ResolvedType::Array(elem) => format!("{}[]", elem.type_name()),
             ResolvedType::JsonPath => "jsonpath".to_string(),
-            ResolvedType::Jsonb => "jsonb".to_string(),
             ResolvedType::Enum(e) => e.name.clone(),
             ResolvedType::Host(h) => h.name.clone(),
             // A range names itself by its element subtype (i32 → i32range — spec/design/ranges.md).
@@ -193,8 +206,8 @@ impl ResolvedType {
     /// (decimal→int is explicit-CAST only), text only to text (a text-typed expression never
     /// becomes a bytea/datetime value without a CAST, as in PostgreSQL; a bare string literal
     /// adapts before this gate — at resolve, or via [`string_literal_adapts_to`] for an
-    /// `INSERT ... SELECT` projection), boolean→boolean, bytea→bytea, the jsonb and jsonpath
-    /// identities (a json column is its entry's: `inline_assignable`), a timestamp only to a timestamp
+    /// `INSERT ... SELECT` projection), boolean→boolean, bytea→bytea, the jsonpath identity (a json
+    /// or jsonb column is its entry's: `inline_assignable`), a timestamp only to a timestamp
     /// column and a timestamptz only to a timestamptz column (the two never cross — they do not
     /// even compare, timestamp.md), and a NULL-typed projection to any column (a NOT NULL target
     /// then traps 23502 per row). A non-assignable pair is a 42804.
@@ -221,7 +234,6 @@ impl ResolvedType {
             ResolvedType::Bool => col_ty.is_bool(),
             // text and bpchar assign to each other (the implicit casts, bpchar.md §6).
             ResolvedType::Text | ResolvedType::Bpchar => col_ty.is_text_like(),
-            ResolvedType::Jsonb => col_ty.is_jsonb(),
             // A jsonpath assigns only to a jsonpath column (jsonpath.md §1, format v75).
             ResolvedType::JsonPath => col_ty.is_jsonpath(),
             ResolvedType::Timestamp => col_ty.is_timestamp(),

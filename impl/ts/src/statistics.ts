@@ -15,6 +15,7 @@ import {
   STATISTICS_TERM_ENTRIES,
 } from "./estimator_constants.ts";
 import { encodeValue } from "./format.ts";
+import { JSONB_HOST, layoutInClass } from "./host_type.ts";
 import { compareBytes, unboundedBound } from "./pmap.ts";
 import type { TableStore } from "./storage.ts";
 import type { Type } from "./types.ts";
@@ -49,7 +50,8 @@ export type TermStatistics = {
 // termEligible reports whether a resolved column type has a GIN operator class (statistics.md §4.5):
 // jsonb, or an array whose element type a GIN index admits.
 export function termEligible(ct: ColType): boolean {
-  if (ct.kind === "scalar") return ct.scalar === "jsonb";
+  // jsonb_ops (gin.md §2.1), the jsonb entry's opclass.
+  if (ct.kind === "scalar") return ct.host === JSONB_HOST;
   return ct.kind === "array" && ginElementAdmitted(ct.elem);
 }
 
@@ -86,9 +88,12 @@ function distributionEligible(type: Type): boolean {
     type.kind === "enum" ||
     // A host type's facts are its bodies' bytea facts (host-types.md §8), except a built-in with no
     // scalar member whose inline values have no equality (json, builtin-registration.md §3.6 item
-    // 5), which has no key, as its scalar had none.
-    (type.kind === "host" && !(type.entry?.inline && !type.entry.comparable)) ||
-    (type.kind === "scalar" && type.scalar !== "jsonb" && type.scalar !== "jsonpath")
+    // 5), which has no key, as its scalar had none, and the jsonb class, which has an equality and
+    // no distribution form yet — kept by name of the class (layout-classes.md §13.7 7j item 3).
+    (type.kind === "host" &&
+      !(type.entry?.inline && !type.entry.comparable) &&
+      !layoutInClass(type.layout, "jsonb")) ||
+    (type.kind === "scalar" && type.scalar !== "jsonpath")
   );
 }
 

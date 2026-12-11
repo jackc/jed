@@ -604,7 +604,10 @@ import {
   BYTEA_RT,
   JSON_HOST,
   JSON_RT,
+  JSONB_HOST,
+  JSONB_RT,
   rtIsJson,
+  rtIsJsonb,
   byteaHostValue,
   builtinSigNamed,
   builtinTypeNamed,
@@ -619,6 +622,7 @@ import {
   hostKeyBytes,
   hostIntValueOf,
   layoutGistScalar,
+  layoutKeyable,
   sameSig,
   sigEqual,
   sigIsHost,
@@ -1126,6 +1130,7 @@ import {
   castToFloat,
   isIntOrDecimalKind,
   resolve,
+  reResolveUnder,
   resolveArg,
   resolveBinary,
   resolveBooleanFilter,
@@ -4255,9 +4260,9 @@ export class Engine {
     if (ty.kind === "range") return true;
     // An enum keys by its label's sort key (enum-sortkey-terminated, encoding.md §2.17); a host type
     // keys as its body's bytea key (host-types.md §1) or its custom key, and a non-comparable one has
-    // none (§2.3).
+    // none (§2.3), nor yet does the jsonb class.
     if (ty.kind === "enum") return true;
-    if (ty.kind === "host") return typeEquatable(ty);
+    if (ty.kind === "host") return layoutKeyable(ty.layout);
     return typeIsKeyableScalar(ty);
   }
 
@@ -29031,12 +29036,12 @@ export class Engine {
     const { node, type } = resolveAdopting(
       argScope,
       args[0]!,
-      jsonb ? "jsonb" : JSON_HOST,
+      jsonb ? JSONB_HOST : JSON_HOST,
       forbidden,
       ptypes,
     );
     const ok =
-      type.kind === "null" || (jsonb && type.kind === "jsonb") || (!jsonb && rtIsJson(type));
+      type.kind === "null" || (jsonb && rtIsJsonb(type)) || (!jsonb && rtIsJson(type));
     if (!ok) throw noFuncOverload(name);
     if (columnDefs === null) {
       throw engineError(
@@ -29148,12 +29153,12 @@ export class Engine {
     const { node: doc, type } = resolveAdopting(
       argScope,
       args[1]!,
-      jsonb ? "jsonb" : JSON_HOST,
+      jsonb ? JSONB_HOST : JSON_HOST,
       forbidden,
       ptypes,
     );
     const ok =
-      type.kind === "null" || (jsonb && type.kind === "jsonb") || (!jsonb && rtIsJson(type));
+      type.kind === "null" || (jsonb && rtIsJsonb(type)) || (!jsonb && rtIsJson(type));
     if (!ok) throw noFuncOverload(name);
     // The relation's columns are copies: an alias list `AS x(a, b)` renames them, while the row
     // generator still maps the document's members to the composite's own field names.
@@ -29192,14 +29197,13 @@ export class Engine {
     argScope.hints = { unseen: [], onClause: false, lateralActive: true };
     const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
     // The context item (json / jsonb / text, coerced to a jsonb document at eval).
-    const rctx = resolve(argScope, jt.ctx, "jsonb", forbidden, ptypes);
+    const rctx = reResolveUnder(argScope, jt.ctx, JSONB_RT, null, forbidden, ptypes);
     switch (rctx.type.kind) {
-      case "jsonb":
       case "text":
       case "null":
         break;
       default:
-        if (rtIsJson(rctx.type)) break;
+        if (rtIsJson(rctx.type) || rtIsJsonb(rctx.type)) break;
         throw engineError(
           "datatype_mismatch",
           "the context item of JSON_TABLE must be json/jsonb/text, not " + rtName(rctx.type),
@@ -29278,7 +29282,7 @@ export class Engine {
               "JSON_TABLE OMIT QUOTES is not supported yet",
             );
           }
-          const query = typeIsJson(st) || (st.kind === "scalar" && st.scalar === "jsonb");
+          const query = typeIsJson(st) || typeIsJsonb(st);
           if (!query && col.wrapper !== "without") {
             throw engineError(
               "feature_not_supported",
@@ -37825,7 +37829,11 @@ function statisticsKeyValue(value: Value, ty: Type): Value | null {
   if (ty.kind === "range") return value.kind === "range" ? value : null;
   // An enum literal probe is the literal's enum value (statistics.md §4.1).
   if (ty.kind === "enum") return value.kind === "enum" ? value : null;
-  if (ty.kind === "host") return value.kind === "host" ? value : null;
+  if (ty.kind === "host") {
+    // A host value, or an inline built-in's of its own kind (json's, jsonb's).
+    const vk = ty.entry?.valueKind ?? null;
+    return value.kind === "host" || (vk !== null && value.kind === vk) ? value : null;
+  }
   if (ty.kind !== "scalar") return null;
   if (ty.scalar === "decimal" && value.kind === "int") {
     return decimalValue(Decimal.fromBigInt(value.int));
@@ -37847,7 +37855,6 @@ function statisticsKeyValue(value: Value, ty: Type): Value | null {
     (ty.scalar === "interval" && value.kind === "interval") ||
     (ty.scalar === "f32" && value.kind === "f32") ||
     (ty.scalar === "f64" && value.kind === "f64") ||
-    (ty.scalar === "jsonb" && value.kind === "jsonb") ||
     (ty.scalar === "jsonpath" && value.kind === "jsonpath");
   return compatible ? value : null;
 }
@@ -42361,10 +42368,10 @@ export function resolvedToKeyType(rt: ResolvedType): Type | null {
     // An enum keys by its label's sort key (encoding.md §2.17).
     case "enum":
       return enumT(rt.t.name);
-    // A built-in with no scalar member whose inline values have no equality (json,
-    // builtin-registration.md §3.6 item 5) has no key, as its scalar had none.
+    // A type with no key encoding (json, jsonb, or a host type with no equality) has no key, as
+    // json's and jsonb's scalars had none.
     case "host":
-      return rt.t.inline && !rt.t.comparable ? null : hostT(rt.t);
+      return rt.t.keyable() ? hostT(rt.t) : null;
     case "range": {
       const et = resolvedToKeyType(rt.elem);
       if (et === null) return null;
@@ -43331,8 +43338,9 @@ export function ginEmptyItemPrefix(tag: number | null): Uint8Array {
 // value has none. The entries of a GIN index and ANALYZE's term counts (statistics.md §4.5) share
 // this one extraction.
 export function ginValueTerms(colType: ColType, value: Value): Uint8Array[] {
-  // jsonb_ops: the document's term set, already deduplicated and byte-sorted.
-  if (colType.kind === "scalar" && colType.scalar === "jsonb")
+  // jsonb_ops (the jsonb entry's opclass): the document's term set, already deduplicated and
+  // byte-sorted.
+  if (colType.kind === "scalar" && colType.host === JSONB_HOST)
     return value.kind === "jsonb" ? ginJsonbIndexTerms(value.node) : [];
   if (colType.kind !== "array" || value.kind !== "array") return [];
   const elemTy = colType.elem;
@@ -44570,7 +44578,7 @@ export function typeIsArrayKeyable(t: Type): boolean {
     t.kind === "array" &&
     (typeIsKeyableScalar(t.elem) ||
       t.elem.kind === "enum" ||
-      (t.elem.kind === "host" && typeEquatable(t.elem)))
+      (t.elem.kind === "host" && layoutKeyable(t.elem.layout)))
   );
 }
 
@@ -47924,9 +47932,6 @@ export type ResolvedType =
   | { kind: "date" } // calendar date (i32 days); strict island, no compare/cast to timestamp
   | { kind: "time" } // time of day (i64 µs since midnight); strict island (spec/design/time.md)
   | { kind: "interval" } // a span; compares only with itself, by the canonical span
-  // The jsonb family (canonical binary — spec/design/json.md §2). Comparable with itself by PG's
-  // total btree order (§5).
-  | { kind: "jsonb" }
   // The jsonpath type (spec/design/jsonpath.md, P1a). NOT comparable (42883).
   | { kind: "jsonpath" }
   // A composite (row) type (spec/design/composite.md §5). `name` is non-null for a named catalog
@@ -47949,9 +47954,10 @@ export type ResolvedType =
   // catalog. Comparable only with the same enum type (42883 otherwise, §6).
   | { kind: "enum"; t: EnumType }
   // A host type (spec/design/host-types.md), carrying its registered (or placeholder) entry.
-  // Comparable only with the same host type, by canonical body (§3). uuid, bytea and json are the
-  // preloaded types UUID_HOST, BYTEA_HOST and JSON_HOST with no scalar member (host-types.md §2.2,
-  // builtin-registration.md §3.6 item 5; UUID_RT, BYTEA_RT, JSON_RT); json is not comparable.
+  // Comparable only with the same host type, by canonical body (§3). uuid, bytea, json and jsonb are
+  // the preloaded types UUID_HOST, BYTEA_HOST, JSON_HOST and JSONB_HOST with no scalar member
+  // (host-types.md §2.2, builtin-registration.md §3.6 item 5; UUID_RT, BYTEA_RT, JSON_RT, JSONB_RT);
+  // json is not comparable, and jsonb compares only with itself by PG's total order (json.md §5).
   | { kind: "host"; t: HostTypeEntry }
   | { kind: "null" };
 
@@ -49730,12 +49736,12 @@ function coerceJsonMemberVerbatim(
   if (typeIsJson(colTy)) {
     return jsonValue(sub.startsWith('"') ? jsonbOut({ kind: "string", value: text }) : sub);
   }
+  if (typeIsJsonb(colTy)) return jsonbValue(jsonbIn(sub));
   // A scalarless built-in (uuid, bytea) reads the text by its input (builtin-registration.md §3.6
   // item 5).
   const h = scalarlessEntry(colTy);
   if (h !== null) return parseHost(h, text);
   const st = typeScalar(colTy);
-  if (st === "jsonb") return jsonbValue(jsonbIn(sub));
   const { node: rexpr } = coerceStringLiteral(
     text,
     st,
@@ -49766,8 +49772,8 @@ export function coerceJsonMember(
     );
   }
   if (typeIsJson(colTy)) return jsonValue(jsonbOut(node));
+  if (typeIsJsonb(colTy)) return jsonbValue(node);
   const st = typeScalar(colTy);
-  if (st === "jsonb") return jsonbValue(node);
   const text = nodeToText(node);
   if (text === null) return nullValue();
   // A scalarless built-in (uuid, bytea) reads the text by its input (builtin-registration.md §3.6
@@ -49838,7 +49844,7 @@ export function* applyJsonBehaviorSteps(
       const expr = clause === "empty" ? defaults.onEmpty : defaults.onError;
       if (expr === null) throw new Error("a DEFAULT behavior carries its expression");
       const v = yield* evalExprSteps(expr, defaults.row, env, meter);
-      if (v.kind !== "jsonb" || (returning.kind === "scalar" && returning.scalar === "jsonb")) {
+      if (v.kind !== "jsonb" || typeIsJsonb(returning)) {
         return v;
       }
       try {
@@ -55619,8 +55625,6 @@ export function argFamily(t: ResolvedType): string | null {
       return "time";
     case "interval":
       return "interval";
-    case "jsonb":
-      return "jsonb";
     case "jsonpath":
       return "jsonpath";
     case "composite":
@@ -55680,7 +55684,7 @@ export function literalAdapts(family: string): boolean {
 // familyParamType is the concrete type an unknown-typed bind parameter adopts in a function slot of
 // family (functions.md §9.1): the integer family's default i64, the float family's f64, and each
 // single-type family its own type — its scalar member's, or, for a built-in type with no scalar
-// member (uuid, bytea, json: builtin-registration.md §3.6 item 5), its registered entry. null for "any"
+// member (uuid, bytea, json, jsonb: builtin-registration.md §3.6 item 5), its registered entry. null for "any"
 // (and the polymorphic pseudo-families).
 export function familyParamType(family: string): ResolvedType | null {
   const st = familyParamScalar(family);
@@ -55706,7 +55710,6 @@ export function familyParamScalar(family: string): ScalarType | null {
     case "timestamp":
     case "timestamptz":
     case "interval":
-    case "jsonb":
     case "jsonpath":
       return family;
     default:
@@ -57756,8 +57759,6 @@ export function elemScalarHint(t: ResolvedType): ScalarType | null {
       return "time";
     case "interval":
       return "interval";
-    case "jsonb":
-      return "jsonb";
     case "jsonpath":
       return "jsonpath";
     default:
@@ -59034,6 +59035,10 @@ function recordFieldFits(field: Type, decl: Type): boolean {
   }
   if (field.kind === "composite" || decl.kind === "composite") {
     return field.kind === "composite" && decl.kind === "composite" && field.name === decl.name;
+  }
+  // A built-in with no scalar member (uuid, bytea, json, jsonb) or a host type fits only itself.
+  if (field.kind === "host" || decl.kind === "host") {
+    return field.kind === "host" && decl.kind === "host" && field.entry === decl.entry;
   }
   if (field.kind !== "scalar" || decl.kind !== "scalar") return false;
   return field.scalar === decl.scalar || (isInteger(field.scalar) && isInteger(decl.scalar));

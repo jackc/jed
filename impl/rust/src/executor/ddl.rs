@@ -690,8 +690,8 @@ impl Engine {
             || ty.is_range()
             || ty.is_enum()
             // A host type keys as its body's bytea key (host-types.md §1) or its custom key; a
-            // non-comparable one has none (§2.3).
-            || (ty.is_host() && ty.equatable())
+            // non-comparable one has none (§2.3), nor yet does the jsonb class.
+            || host_type_keyable(ty)
             || is_array_keyable(ty)
             || (ty.is_composite() && self.read_snap().resolve_col_type(ty).keyable())
     }
@@ -1805,7 +1805,6 @@ impl Engine {
                 | ResolvedType::Time
                 | ResolvedType::Interval
                 | ResolvedType::Float(_)
-                | ResolvedType::Jsonb
                 | ResolvedType::JsonPath
                 | ResolvedType::Composite(_)
                 | ResolvedType::Array(_)

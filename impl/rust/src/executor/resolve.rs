@@ -53,15 +53,12 @@ pub(crate) fn resolve_builtin_binary(
         // The jsonb delete-at-path operator `#-` (spec/design/json-sql-functions.md §1, J6). `||`
         // and `-` (delete) are dispatched by operand type in resolve_concat / the arithmetic arm.
         BinaryOp::JsonDeletePath => outline(|| {
-            let (rbase, base_ty) = resolve(scope, lhs, Some(ScalarType::Jsonb), agg, params)?;
-            match base_ty {
-                ResolvedType::Jsonb | ResolvedType::Null => {}
-                _ => {
-                    return Err(EngineError::new(
-                        SqlState::UndefinedFunction,
-                        format!("operator does not exist: {} #- text[]", base_ty.type_name()),
-                    ));
-                }
+            let (rbase, base_ty) = resolve_under(scope, lhs, &ResolvedType::jsonb(), agg, params)?;
+            if !base_ty.is_jsonb() && base_ty != ResolvedType::Null {
+                return Err(EngineError::new(
+                    SqlState::UndefinedFunction,
+                    format!("operator does not exist: {} #- text[]", base_ty.type_name()),
+                ));
             }
             resolve_jsonb_delete(scope, true, lhs, rhs, rbase, agg, params)
         }),
@@ -73,8 +70,8 @@ pub(crate) fn resolve_builtin_binary(
             } else {
                 ("@@", JsonPathFnKind::MatchSilent)
             };
-            let (ctx, ct) = resolve(scope, lhs, Some(ScalarType::Jsonb), agg, params)?;
-            if !matches!(ct, ResolvedType::Jsonb | ResolvedType::Null) {
+            let (ctx, ct) = resolve_under(scope, lhs, &ResolvedType::jsonb(), agg, params)?;
+            if !ct.is_jsonb() && ct != ResolvedType::Null {
                 return Err(EngineError::new(
                     SqlState::UndefinedFunction,
                     format!("operator does not exist: {} {sym} jsonpath", ct.type_name()),
@@ -159,7 +156,7 @@ fn resolve_arith_peeked(
     let mut peeked = None;
     if matches!(op, BinaryOp::Sub) {
         let (rl, lt) = resolve(scope, lhs, None, agg, params)?;
-        if matches!(lt, ResolvedType::Jsonb) {
+        if lt.is_jsonb() {
             let r = resolve_jsonb_delete(scope, false, lhs, rhs, rl, agg, params);
             // Chosen by the operand type alone, at no coercion cost: the cost a nested operator
             // left while the right operand resolved is not this operator's (resolve_binary).
@@ -488,9 +485,9 @@ pub(crate) fn resolve_json_access(
     // The base must be jsonb or json (a json base returns verbatim sub-text — json.md §4); any
     // other base type has no such operator (42883). The document result keeps the base's type.
     let doc_ty = match base_ty {
-        ResolvedType::Jsonb => ResolvedType::Jsonb,
+        ref t if t.is_jsonb() => ResolvedType::jsonb(),
         ref t if t.is_json() => ResolvedType::json(),
-        ResolvedType::Null => ResolvedType::Jsonb, // a NULL base propagates (the access is NULL)
+        ResolvedType::Null => ResolvedType::jsonb(), // a NULL base propagates (the access is NULL)
         _ => {
             return Err(EngineError::new(
                 SqlState::UndefinedFunction,
@@ -667,7 +664,7 @@ pub(crate) fn resolve_set_op(
     // (or a string literal adapting to one) routes here; `&&`/the positional operators have no jsonb
     // overload and fall through to the array branch (42883). A json operand has no @> opclass (42883).
     if (matches!(op, BinaryOp::Contains | BinaryOp::ContainedBy))
-        && (matches!(lt, ResolvedType::Jsonb) || matches!(rt, ResolvedType::Jsonb))
+        && (lt.is_jsonb() || rt.is_jsonb())
     {
         return resolve_jsonb_contains(scope, op, lhs, rhs, fl, fr, agg, params);
     }
@@ -744,9 +741,10 @@ pub(crate) fn resolve_jsonb_contains(
     // Resolve each operand with a jsonb context, so a bare `'{"a":1}'` string literal adapts.
     let resolve_jsonb =
         |e: &Expr, first, agg: &mut AggCtx, params: &mut ParamTypes| -> Result<RExpr> {
-            let (r, t) = re_resolve(scope, e, Some(ScalarType::Jsonb), first, agg, params)?;
+            let (r, t) = re_resolve_under(scope, e, &ResolvedType::jsonb(), first, agg, params)?;
             match t {
-                ResolvedType::Jsonb | ResolvedType::Null => Ok(r),
+                ref t if t.is_jsonb() => Ok(r),
+                ResolvedType::Null => Ok(r),
                 _ => Err(EngineError::new(
                     SqlState::UndefinedFunction,
                     format!(
@@ -786,19 +784,16 @@ pub(crate) fn resolve_json_has_key(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
-    let (rbase, base_ty) = resolve(scope, lhs, Some(ScalarType::Jsonb), agg, params)?;
-    match base_ty {
-        ResolvedType::Jsonb | ResolvedType::Null => {}
-        _ => {
-            return Err(EngineError::new(
-                SqlState::UndefinedFunction,
-                format!(
-                    "operator does not exist: {} {}",
-                    base_ty.type_name(),
-                    has_key_symbol(kind)
-                ),
-            ));
-        }
+    let (rbase, base_ty) = resolve_under(scope, lhs, &ResolvedType::jsonb(), agg, params)?;
+    if !base_ty.is_jsonb() && base_ty != ResolvedType::Null {
+        return Err(EngineError::new(
+            SqlState::UndefinedFunction,
+            format!(
+                "operator does not exist: {} {}",
+                base_ty.type_name(),
+                has_key_symbol(kind)
+            ),
+        ));
     }
     let rarg = match kind {
         HasKeyKind::One => {
@@ -870,9 +865,10 @@ pub(crate) fn resolve_jsonb_concat(
 ) -> Result<(RExpr, ResolvedType)> {
     let resolve_jsonb =
         |e: &Expr, first, agg: &mut AggCtx, params: &mut ParamTypes| -> Result<RExpr> {
-            let (r, t) = re_resolve(scope, e, Some(ScalarType::Jsonb), first, agg, params)?;
+            let (r, t) = re_resolve_under(scope, e, &ResolvedType::jsonb(), first, agg, params)?;
             match t {
-                ResolvedType::Jsonb | ResolvedType::Null => Ok(r),
+                ref t if t.is_jsonb() => Ok(r),
+                ResolvedType::Null => Ok(r),
                 _ => Err(EngineError::new(
                     SqlState::UndefinedFunction,
                     format!("operator does not exist: {} || jsonb", t.type_name()),
@@ -886,7 +882,7 @@ pub(crate) fn resolve_jsonb_concat(
             a: Box::new(a),
             b: Box::new(b),
         },
-        ResolvedType::Jsonb,
+        ResolvedType::jsonb(),
     ))
 }
 
@@ -1036,7 +1032,7 @@ pub(crate) fn resolve_jsonb_delete(
             base: Box::new(rbase),
             arg: Box::new(rarg),
         },
-        ResolvedType::Jsonb,
+        ResolvedType::jsonb(),
     ))
 }
 
@@ -1136,7 +1132,7 @@ pub(crate) fn resolve_json_image(
     }
     params.nonimmutable |= ty.contains_timestamptz();
     let result = if func == JsonImageFunc::ToJsonb {
-        ResolvedType::Jsonb
+        ResolvedType::jsonb()
     } else {
         ResolvedType::json()
     };
@@ -1729,7 +1725,7 @@ pub(crate) fn resolve_concat(
         |t: &ResolvedType, e: &Expr| matches!(t, ResolvedType::Text) && !is_string_literal(e);
     let any_typed_text = typed_text(&lt, lhs) || typed_text(&rt, rhs);
     // JSONB axis: a jsonb operand routes `||` to jsonb concat/merge (json-sql-functions.md §1, J6).
-    if (matches!(lt, ResolvedType::Jsonb) || matches!(rt, ResolvedType::Jsonb)) && !any_typed_text {
+    if (lt.is_jsonb() || rt.is_jsonb()) && !any_typed_text {
         return resolve_jsonb_concat(scope, lhs, rhs, fl, fr, agg, params);
     }
     // BYTEA axis: a bytea operand with no array operand routes `||` to bytea concatenation
@@ -2246,10 +2242,9 @@ pub(crate) fn ctx_of(ty: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Bpchar => Some(ScalarType::Bpchar),
         ResolvedType::Bool => Some(ScalarType::Bool),
         ResolvedType::Decimal => Some(ScalarType::Decimal),
-        // A jsonb sibling offers its type so a string literal parses as that type (json is its
-        // entry, adopted on the host path).
+        // A jsonpath sibling offers its type so a string literal parses as that type (json and
+        // jsonb are their entries, adopted on the host path).
         ResolvedType::JsonPath => Some(ScalarType::JsonPath),
-        ResolvedType::Jsonb => Some(ScalarType::Jsonb),
         ResolvedType::Null => None,
         // A composite/array/range sibling offers no scalar adaptation context.
         // An enum sibling adapts a string literal through `adopt_container_param` instead.
@@ -2296,8 +2291,8 @@ pub(crate) fn zoneless_interval_shift(rl: &RExpr, rr: &RExpr) -> bool {
 /// across these families but never compares across them.
 pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Result<()> {
     use ResolvedType::{
-        Array, Bool, Composite, Date, Decimal, Float, Int, Interval, Jsonb, Null, Range, Text,
-        Timestamp, Timestamptz,
+        Array, Bool, Composite, Date, Decimal, Float, Int, Interval, Null, Range, Text, Timestamp,
+        Timestamptz,
     };
     match (lt, rt) {
         // json is NOT comparable: PostgreSQL ships no btree/hash operator class for `json`, so jed
@@ -2332,10 +2327,24 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
         // jsonb IS comparable — PostgreSQL's total btree order (spec/design/json.md §5) — but only
         // with another jsonb (or a bare NULL). jsonb vs any other family is `42804` (jed's
         // cross-family convention, like uuid/bytea/range; a documented divergence from PG's 42883).
-        (Jsonb, Jsonb) | (Jsonb, Null) | (Null, Jsonb) => Ok(()),
-        (Jsonb, _) | (_, Jsonb) => Err(type_error(
-            "cannot compare a jsonb value with a value of a different type",
-        )),
+        // The rule is the jsonb class's, which no host type may claim (layout-classes.md §13.7 7j
+        // item 5).
+        (a, b)
+            if a.in_class(crate::layout_gen::LayoutClass::Jsonb)
+                || b.in_class(crate::layout_gen::LayoutClass::Jsonb) =>
+        {
+            let (ja, jb) = (
+                a.in_class(crate::layout_gen::LayoutClass::Jsonb),
+                b.in_class(crate::layout_gen::LayoutClass::Jsonb),
+            );
+            if (ja && jb) || (ja && *b == Null) || (*a == Null && jb) {
+                Ok(())
+            } else {
+                Err(type_error(
+                    "cannot compare a jsonb value with a value of a different type",
+                ))
+            }
+        }
         // Range comparison is the PG `range_cmp` total order (spec/design/ranges.md §6). Two ranges
         // are comparable iff they are over the **same element type** — `i32range × i32range` only,
         // never `i32range × i64range` or `i32range × i32` (no implicit cross-element range

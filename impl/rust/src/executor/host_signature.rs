@@ -1433,7 +1433,6 @@ pub(crate) fn adopt_unknown_to(
 /// type, a container, an enum or NULL.
 pub(crate) fn scalar_of_resolved(t: &ResolvedType) -> Option<ScalarType> {
     match t {
-        ResolvedType::Jsonb => Some(ScalarType::Jsonb),
         ResolvedType::JsonPath => Some(ScalarType::JsonPath),
         _ => resolved_to_scalar(t),
     }

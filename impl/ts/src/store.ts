@@ -44,7 +44,6 @@ import {
   isFloat,
   isInteger,
   isInterval,
-  isJsonb,
   isJsonPath,
   isText,
   isBpchar,
@@ -188,8 +187,6 @@ export function storeValue(
         const n = parseFloatLiteral(v.text, colTy);
         return colTy === "f32" ? float32Value(n) : float64Value(n);
       }
-      // ... or to a jsonb column (§2): parse + canonicalize; malformed → 22P02.
-      if (isJsonb(colTy)) return jsonbValue(jsonbIn(v.text));
       // ... or to a jsonpath column through jsonpath_in: compiled, kept as its canonical text;
       // malformed → 42601 (jsonpath.md §1). A host's text value takes the same path.
       if (isJsonPath(colTy)) return jsonpathIn(v.text, iz);
@@ -226,8 +223,8 @@ export function storeValue(
       throw typeError(
         "cannot store a json value in " + canonicalName(colTy) + " column " + colName,
       );
+    // A jsonb value stores into a jsonb column (storeInline).
     case "jsonb":
-      if (isJsonb(colTy)) return v;
       throw typeError(
         "cannot store a jsonb value in " + canonicalName(colTy) + " column " + colName,
       );

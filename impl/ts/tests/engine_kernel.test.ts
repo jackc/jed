@@ -27,7 +27,7 @@ import {
   type WindowPlan,
 } from "../src/executor.ts";
 import { hostCallNode } from "../src/host_resolve.ts";
-import { BYTEA_RT, JSON_RT, UUID_RT } from "../src/host_type.ts";
+import { BYTEA_RT, JSON_RT, JSONB_RT, UUID_RT } from "../src/host_type.ts";
 import { ENGINE_KERNEL_ROWS } from "../src/kernels_gen.ts";
 import {
   createMemoryDatabase,
@@ -823,7 +823,7 @@ test("every hand-resolved aggregate binds the aggregate kernel its call's types 
     ["rank", [i32, text, i32, text], none, "hypoRank", resolvedTypeOf("i64")],
     ["cume_dist", [i32, i32], none, "hypoCumeDist", f64],
     ["json_object_agg", [text, i32], text, "jsonObjectAgg", JSON_RT],
-    ["jsonb_object_agg_unique", [text, i32], text, "jsonObjectAgg", { kind: "jsonb" }],
+    ["jsonb_object_agg_unique", [text, i32], text, "jsonObjectAgg", JSONB_RT],
   ];
   for (const [name, args, at, plan, res] of cases) {
     const k = handAggregateKernel(tier, name, args);

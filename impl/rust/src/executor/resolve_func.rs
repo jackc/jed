@@ -2431,7 +2431,6 @@ pub(crate) fn resolve_boolean_filter_unfolded(
         | ResolvedType::Time
         | ResolvedType::Interval
         | ResolvedType::Float(_)
-        | ResolvedType::Jsonb
         | ResolvedType::JsonPath
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
@@ -5448,6 +5447,18 @@ pub(crate) fn resolved_type_of_col(ty: &Type, db: &Engine) -> ResolvedType {
     }
 }
 
+/// The `0A000` text of a deferred cast from a value of kind `k`: the JSON value kinds (json, jsonb,
+/// jsonpath) share one wording (json.md §6), whichever type carries them.
+pub(crate) fn cast_from_deferral(k: Option<crate::host_type::InlineKind>) -> &'static str {
+    use crate::host_type::InlineKind;
+    match k {
+        Some(InlineKind::Json | InlineKind::Jsonb | InlineKind::JsonPath) => {
+            "casting a json value is not supported yet"
+        }
+        _ => unreachable!("no cast deferral for this value kind"),
+    }
+}
+
 /// The resolved (static) type of a column of scalar type `ty`.
 pub(crate) fn resolved_type_of(ty: ScalarType) -> ResolvedType {
     if ty.is_text() {
@@ -5458,7 +5469,7 @@ pub(crate) fn resolved_type_of(ty: ScalarType) -> ResolvedType {
         ResolvedType::Bool
     } else if ty.is_decimal() {
         ResolvedType::Decimal
-    } else if matches!(ty, ScalarType::CarrierBytes | ScalarType::CarrierVarbytes) {
+    } else if ty.is_carrier() {
         // A class carrier names no type (builtin-registration.md §3.6 item 5).
         unreachable!("a class carrier has no resolved type")
     } else if ty.is_timestamp() {
@@ -5471,8 +5482,6 @@ pub(crate) fn resolved_type_of(ty: ScalarType) -> ResolvedType {
         ResolvedType::Date
     } else if ty.is_time() {
         ResolvedType::Time
-    } else if ty.is_jsonb() {
-        ResolvedType::Jsonb
     } else if ty == ScalarType::JsonPath {
         ResolvedType::JsonPath
     } else if ty.is_float() {
@@ -6182,6 +6191,14 @@ pub(crate) fn host_array_ctor(
                 if matches!(it, Expr::Literal(Literal::Text(_), _)) {
                     nodes.push(super::host_resolve::host_literal_const(e, it)?);
                     elem_types.push(ResolvedType::Host(e.clone()));
+                } else if matches!(it, Expr::Param(..)) && e.preloaded() {
+                    // A bare $N takes a built-in's type, as its scalar context gave it
+                    // (builtin-registration.md §3.6 item 5); a host-registered type's $N stays
+                    // unknown, as before.
+                    let (n, t) =
+                        resolve_under(scope, it, &ResolvedType::Host(e.clone()), agg, params)?;
+                    nodes.push(n);
+                    elem_types.push(t);
                 } else {
                     nodes.push(node);
                     elem_types.push(ty);
@@ -7369,13 +7386,8 @@ fn resolve_node(
                     RExpr::ConstInterval(parse_interval(s)?),
                     ResolvedType::Interval,
                 )),
-                // A string literal adapts to a jsonb context (the sibling of a jsonb column / a
-                // jsonb cast), so `jsonbcol = '{"a":1}'` compares jsonb × jsonb; malformed → 22P02
-                // (spec/design/json.md §2/§4). A json context is its entry, adopted on the host path.
-                Some(t) if t.is_jsonb() => Ok((
-                    RExpr::ConstJsonb(Box::new(json::jsonb_in(s)?)),
-                    ResolvedType::Jsonb,
-                )),
+                // A json or jsonb context is its entry, adopted on the host path
+                // (builtin-registration.md §3.6 item 5).
                 // A string literal adapts to a jsonpath context (a jsonpath function argument) — it is
                 // compiled to a path at resolve (jsonpath.md §1); malformed → 42601.
                 Some(ScalarType::JsonPath) => Ok((
@@ -7851,59 +7863,6 @@ fn resolve_node(
                             ))),
                         };
                     }
-                    // The JSON cast matrix (spec/design/json.md §6.1): casting TO jsonb from a runtime
-                    // text/json/jsonb expression (a string LITERAL operand was already coerced above by
-                    // `coerce_string_literal`). text → jsonb parses + canonicalizes; json → jsonb
-                    // re-parses + canonicalizes; same-type is the identity. Any other source is a 42846
-                    // cast error. A json target is its entry, cast by `resolve_cast_to_host`
-                    // (builtin-registration.md §3.6 item 5).
-                    if target.is_jsonb() {
-                        if matches!(inner.as_ref(), Expr::Param(_, _)) {
-                            let (rinner, _) = resolve(scope, inner, Some(target), agg, params)?;
-                            return Ok((rinner, resolved_type_of(target)));
-                        }
-                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                        let to_rt = resolved_type_of(target);
-                        return match ity {
-                            ResolvedType::Null => Ok((rinner, to_rt)),
-                            ref t if t.is_json() => Ok((
-                                RExpr::Cast {
-                                    inner: Box::new(rinner),
-                                    target,
-                                    typmod: None,
-                                    varchar_len: None,
-                                    trap: TrapClass::May,
-                                    temporal: None,
-                                    kreg: None,
-                                    to_entry: None,
-                                },
-                                to_rt,
-                            )),
-                            ResolvedType::Text | ResolvedType::Bpchar | ResolvedType::Jsonb => {
-                                Ok((
-                                    RExpr::Cast {
-                                        inner: Box::new(rinner),
-                                        target,
-                                        typmod: None,
-                                        varchar_len: None,
-                                        trap: TrapClass::May,
-                                        temporal: None,
-                                        kreg: None,
-                                        to_entry: None,
-                                    },
-                                    to_rt,
-                                ))
-                            }
-                            ResolvedType::Enum(_) => {
-                                Err(enum_cast_error(&ity, target.canonical_name()))
-                            }
-                            _ => Err(type_error(format!(
-                                "cannot cast type {} to {}",
-                                ity.type_name(),
-                                target.canonical_name()
-                            ))),
-                        };
-                    }
                     // Casting TO text (casts.toml, types.md §5): every built-in scalar renders its own output
                     // form, the text a result cell shows — json verbatim, jsonb canonical, uuid lowercase,
                     // bytea `\x` hex, timestamptz in the SESSION zone (timezones.md §9.5). Explicit only —
@@ -8201,12 +8160,12 @@ fn resolve_node(
                         // So is casting FROM a host type (bytea and uuid among them, the preloaded ones —
                         // host-types.md §2.2) with no registered cast to the target
                         // (layout-classes.md §13.1; resolve_host_cast resolved every cast that exists).
-                        // An inline built-in with no scalar member (json) words its deferral as
-                        // its scalar did (json.md §6).
+                        // An inline built-in with no scalar member (json, jsonb) words its deferral
+                        // as its scalar did (json.md §6), by its values' kind.
                         ResolvedType::Host(ref h) if h.inline_scalarless().is_some() => {
                             return Err(EngineError::new(
                                 SqlState::FeatureNotSupported,
-                                "casting a json value is not supported yet",
+                                cast_from_deferral(h.value_kind),
                             ));
                         }
                         ResolvedType::Host(ref h) => {
@@ -8243,12 +8202,11 @@ fn resolve_node(
                                 "casting a range value is not supported yet",
                             ));
                         }
-                        // Casting FROM json/jsonb (json↔jsonb, json[b]→text, text→json[b]) lands in J3
-                        // (spec/design/json.md §6); deferred this slice.
-                        ResolvedType::Jsonb | ResolvedType::JsonPath => {
+                        // Casting FROM jsonpath (to a numeric target) is deferred (json.md §6).
+                        ResolvedType::JsonPath => {
                             return Err(EngineError::new(
                                 SqlState::FeatureNotSupported,
-                                "casting a json value is not supported yet",
+                                cast_from_deferral(Some(crate::host_type::InlineKind::JsonPath)),
                             ));
                         }
                     }
@@ -8355,11 +8313,8 @@ fn resolve_node(
             // NULL at eval).
             let (rop, ty) = resolve(scope, operand, None, agg, params)?;
             match ty {
-                ResolvedType::Text
-                | ResolvedType::Jsonb
-                | ResolvedType::JsonPath
-                | ResolvedType::Null => {}
-                ref t if t.is_json() => {}
+                ResolvedType::Text | ResolvedType::JsonPath | ResolvedType::Null => {}
+                ref t if t.is_json() || t.is_jsonb() => {}
                 _ => {
                     return Err(EngineError::new(
                         SqlState::DatatypeMismatch,
@@ -9914,7 +9869,6 @@ pub(crate) fn cast_to_text(
         | ResolvedType::Date
         | ResolvedType::Time
         | ResolvedType::Interval
-        | ResolvedType::Jsonb
         | ResolvedType::JsonPath => Ok(cast(rinner)),
         // host → text / varchar(n) runs the type's output (host-types.md §5.1; the preloaded
         // uuid's is uuid_out, §2.2): immutable, and trap-free with equal results for equal values

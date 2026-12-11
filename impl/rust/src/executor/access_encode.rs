@@ -5720,20 +5720,17 @@ pub(crate) fn resolved_to_key_type(rt: &ResolvedType) -> Option<Type> {
             }
             Type::Array(Box::new(et))
         }
-        // A host value keys by its body as a bytea (host-types.md §8).
-        // A built-in with no scalar member whose inline values have no equality (json,
-        // builtin-registration.md §3.6 item 5) has no key, as its scalar had none.
-        ResolvedType::Host(h) if h.inline_scalarless().is_some() && !h.comparable() => return None,
+        // A host value keys by its class or custom key (host-types.md §8); a non-comparable one
+        // (json) has none, nor yet does the jsonb class (host-types.md §2.3; layout-classes.md
+        // §13.7 7j item 3).
+        ResolvedType::Host(h) if !h.keyable() => return None,
         ResolvedType::Host(h) => Type::of_entry(h),
         // An enum keys by its label's sort key (encoding.md §2.17).
         ResolvedType::Enum(e) => Type::Enum(crate::types::EnumRef {
             name: e.name.clone(),
         }),
         ResolvedType::Range(elem) => Type::Range(Box::new(resolved_to_key_type(elem)?)),
-        ResolvedType::Null
-        | ResolvedType::Composite(_)
-        | ResolvedType::Jsonb
-        | ResolvedType::JsonPath => return None,
+        ResolvedType::Null | ResolvedType::Composite(_) | ResolvedType::JsonPath => return None,
     })
 }
 
@@ -6710,7 +6707,13 @@ pub(crate) fn encode_composite_key(fields: &[ColField], vals: &[Value]) -> Resul
 /// itself keyable (§2.15).
 pub(crate) fn is_array_keyable(ty: &Type) -> bool {
     ty.array_element()
-        .is_some_and(|e| is_keyable_scalar(e) || e.is_enum() || (e.is_host() && e.equatable()))
+        .is_some_and(|e| is_keyable_scalar(e) || e.is_enum() || host_type_keyable(e))
+}
+
+/// Whether `ty` is a host type with a key: a comparable one, but not the `jsonb` class's (its
+/// recorded layout; host-types.md §2.3, layout-classes.md §13.7 7j item 3).
+pub(crate) fn host_type_keyable(ty: &Type) -> bool {
+    matches!(ty, Type::Host(h) if h.layout.keyable())
 }
 
 /// Whether `ty` is a key-encodable **scalar** — the element-type gate for [`is_array_keyable`].

@@ -171,7 +171,6 @@ import {
   isInteger,
   isInterval,
   isJsonPath,
-  isJsonb,
   isText,
   isBpchar,
   isTimestamp,
@@ -919,12 +918,14 @@ function applyCast(e: Of<"cast">, v0: Value, env: EvalEnv, m: Meter): Value {
   // Any scalar → text (casts.toml, types.md §5): the type's own output form, timestamptz in the
   // session zone.
   // A cast into a preloaded type with no scalar member: its target is the entry
-  // (builtin-registration.md §3.6 item 5). An inline one's (json's) is an I/O cast, rendering jsonb
-  // a growth kernel (cost.md §8.1); uuid ⇄ bytea moves the raw bytes.
+  // (builtin-registration.md §3.6 item 5). An inline one's (json's, jsonb's) is an I/O cast,
+  // rendering jsonb into json a growth kernel (cost.md §8.1); uuid ⇄ bytea moves the raw bytes.
   if (e.to !== undefined) {
     if (!e.to.inline) return castBetweenByteClasses(v, e.to);
     const out = castIntoEntry(v, e.to, env, m);
-    if (v.kind === "jsonb" && !rexprIsConstant(e.operand)) chargeOutput(m, out);
+    if (v.kind === "jsonb" && out.kind === "json" && !rexprIsConstant(e.operand)) {
+      chargeOutput(m, out);
+    }
     return out;
   }
   const out = isText(e.target)
@@ -4577,10 +4578,11 @@ export function castBetweenByteClasses(v: Value, h: HostTypeEntry): Value {
 }
 
 // castIntoEntry is a cast into a built-in type with no scalar member whose values are inline (json,
-// builtin-registration.md §3.6 item 5): casts.toml's casts into it (text, bpchar, jsonb → json) are
-// PostgreSQL's I/O casts (json.md §6.1), the source's text read by the type's input (22P02 on
-// malformed text): text validates and keeps its bytes, jsonb renders its canonical form. A value of
-// the type itself is the identity.
+// jsonb; builtin-registration.md §3.6 item 5): casts.toml's casts into it (text, bpchar, jsonb → json;
+// text, bpchar, json → jsonb) are PostgreSQL's I/O casts (json.md §6.1), the source's text read by
+// the type's input (22P02 on malformed text): into json, text validates and keeps its bytes and jsonb
+// renders its canonical form; into jsonb, the text parses and canonicalizes. A value of the type
+// itself is the identity.
 function castIntoEntry(v: Value, h: HostTypeEntry, env: EvalEnv, m: Meter): Value {
   if (v.kind === h.valueKind) return v;
   // jsonb_out's canonical text is well-formed json, so the input's check is skipped.
@@ -4589,10 +4591,8 @@ function castIntoEntry(v: Value, h: HostTypeEntry, env: EvalEnv, m: Meter): Valu
 }
 
 export function evalCast(v: Value, target: ScalarType, typmod: DecimalTypmod | null): Value {
-  // The JSON cast matrix (spec/design/json.md §6.1): text → jsonb parses + canonicalizes (a cast
-  // into json is castIntoEntry's).
+  // The JSON cast matrix (spec/design/json.md §6.1): a cast into json or jsonb is castIntoEntry's.
   if (v.kind === "text") {
-    if (isJsonb(target)) return jsonbValue(jsonbIn(v.text));
     // text → interval (types.md §5): the literal's own input per row — parseInterval
     // (22007/22008). text → bytea is the entry's I/O cast (a compositeCast node).
     if (isInterval(target)) return intervalValue(parseInterval(v.text));
@@ -4613,16 +4613,10 @@ export function evalCast(v: Value, target: ScalarType, typmod: DecimalTypmod | n
   if (v.kind === "host" && (v.entry === UUID_HOST || v.entry === BYTEA_HOST)) {
     throw new Error("BUG: resolver rejects this uuid or bytea cast target");
   }
-  // json → jsonb re-parses + canonicalizes (json → text is scalarToText: the identity on the
-  // verbatim bytes).
-  if (v.kind === "json") {
-    if (isJsonb(target)) return jsonbValue(jsonbIn(v.text));
+  // json ⇄ jsonb and their identities are castIntoEntry's (json → text and jsonb → text are
+  // scalarToText's).
+  if (v.kind === "json" || v.kind === "jsonb") {
     throw new Error("BUG: resolver rejects this json cast target");
-  }
-  // jsonb → jsonb is the identity (jsonb → text is scalarToText; jsonb → json is castIntoEntry's).
-  if (v.kind === "jsonb") {
-    if (isJsonb(target)) return v;
-    throw new Error("BUG: resolver rejects this jsonb cast target");
   }
   if (v.kind === "bool") {
     // boolean → boolean is the identity cast (`x::boolean` on a boolean). boolean → i32 (the

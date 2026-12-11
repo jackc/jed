@@ -39,6 +39,7 @@ import {
 } from "./executor.ts";
 import { type HostFuncEntry, type HostFunctions, lookupCast, sigCollatable } from "./extension.ts";
 import { HostValueRun } from "./host_batch.ts";
+import type { InlineValueKind } from "./engine_codec.ts";
 import { castAppliesIn, lookupPreloadedCast } from "./cast_registry.ts";
 import {
   type HostCastEntry,
@@ -155,8 +156,6 @@ export function sigOfResolved(t: ResolvedType): HostSig | null {
   switch (t.kind) {
     case "host":
       return t.t.scalar ?? t.t;
-    case "jsonb":
-      return "jsonb";
     case "jsonpath":
       return "jsonpath";
     default:
@@ -1428,9 +1427,21 @@ function resolveCastToHost(
   throw typeError(`cannot cast ${rtName(ity)} to ${h.name}`);
 }
 
+// castFromDeferral is the 0A000 text of a deferred cast from a value of kind k: the JSON value kinds
+// (json, jsonb, jsonpath) share one wording (json.md §6), whichever type carries them.
+export function castFromDeferral(k: InlineValueKind): string {
+  switch (k) {
+    case "json":
+    case "jsonb":
+    case "jsonpath":
+      return "casting a json value is not supported yet";
+  }
+  throw new Error("BUG: no cast deferral for this value kind");
+}
+
 // inlineCastNode is a cast of operand into h, a built-in type with no scalar member whose values are
-// inline (json): its target is the entry (castIntoEntry), and `target` its class's carrier.
-function inlineCastNode(h: HostTypeEntry, operand: RExpr): RExpr {
+// inline (json, jsonb): its target is the entry (castIntoEntry), and `target` its class's carrier.
+export function inlineCastNode(h: HostTypeEntry, operand: RExpr): RExpr {
   return {
     kind: "cast",
     target: h.carrier,

@@ -97,11 +97,10 @@ pub(crate) fn resolve_json_sql_fn(
 ) -> Result<(RExpr, ResolvedType)> {
     // The context item — json / jsonb / text, coerced to a jsonb document at eval; a bare string
     // literal adapts to jsonb.
-    let (rctx, ctx_ty) = resolve(scope, ctx, Some(ScalarType::Jsonb), agg, params)?;
-    if !matches!(
-        ctx_ty,
-        ResolvedType::Jsonb | ResolvedType::Text | ResolvedType::Null
-    ) && !ctx_ty.is_json()
+    let (rctx, ctx_ty) = resolve_under(scope, ctx, &ResolvedType::jsonb(), agg, params)?;
+    if !matches!(ctx_ty, ResolvedType::Text | ResolvedType::Null)
+        && !ctx_ty.is_json()
+        && !ctx_ty.is_jsonb()
     {
         return Err(EngineError::new(
             SqlState::DatatypeMismatch,
@@ -130,7 +129,9 @@ pub(crate) fn resolve_json_sql_fn(
     let returning_st = match (kind, returning) {
         (JsonSqlKind::Exists, _) => Type::Scalar(ScalarType::Bool),
         (JsonSqlKind::Value, None) => Type::Scalar(ScalarType::Text),
-        (JsonSqlKind::Query, None) => Type::Scalar(ScalarType::Jsonb),
+        (JsonSqlKind::Query, None) => Type::Host(crate::host_type::HostTypeRef::of_entry(
+            crate::host_type::jsonb_entry(),
+        )),
         (_, Some(name)) => Type::builtin_named(name).ok_or_else(|| {
             EngineError::new(
                 SqlState::UndefinedObject,
@@ -230,7 +231,8 @@ pub(crate) fn resolve_json_behavior(
     let target = json_returning_resolved(returning);
     let (r, ty) = resolve_under(scope, expr, &target, &mut AggCtx::Forbidden, params)?;
     let r = match ty {
-        ResolvedType::Null | ResolvedType::Jsonb => r,
+        ResolvedType::Null => r,
+        ref t if t.is_jsonb() => r,
         _ if ty == target => r,
         ResolvedType::Bool if *returning != Type::Scalar(ScalarType::Int32) => RExpr::JsonImage {
             func: JsonImageFunc::ToJsonb,
@@ -330,15 +332,19 @@ pub(crate) fn resolve_json_passing(
                 ty,
             }
         };
-        let cast_jsonb = |r: RExpr| RExpr::Cast {
-            inner: Box::new(r),
-            target: ScalarType::Jsonb,
-            typmod: None,
-            varchar_len: None,
-            trap: TrapClass::May,
-            temporal: None,
-            kreg: None,
-            to_entry: None,
+        // An I/O cast into jsonb, its entry's inline cast node (cast_into_entry).
+        let cast_jsonb = |r: RExpr| {
+            let h = crate::host_type::jsonb_entry();
+            RExpr::Cast {
+                inner: Box::new(r),
+                target: h.layout.carrier(),
+                typmod: None,
+                varchar_len: None,
+                trap: TrapClass::May,
+                temporal: None,
+                kreg: None,
+                to_entry: Some(h.clone()),
+            }
         };
         if let Some(enc) = &p.encoding {
             if !ty.is_bytea() {
@@ -356,7 +362,8 @@ pub(crate) fn resolve_json_passing(
         }
         let value = match (&ty, p.format_json) {
             (ResolvedType::Host(h), true) if h.is_bytea() => r,
-            (ResolvedType::Null | ResolvedType::Jsonb, _) => r,
+            (ResolvedType::Null, _) => r,
+            (t, _) if t.is_jsonb() => r,
             (t, _) if t.is_json() => cast_jsonb(r),
             (ResolvedType::Text, true) => cast_jsonb(r),
             (_, true) => to_jsonb(r, ty, params),
@@ -708,7 +715,7 @@ fn coerce_json_member_verbatim(
         Some(t) => t,
     };
     match col_ty {
-        Type::Scalar(ScalarType::Jsonb) => Ok(Value::Jsonb(json::jsonb_in(sub)?)),
+        t if t.is_jsonb() => Ok(Value::Jsonb(json::jsonb_in(sub)?)),
         t if t.is_json() => {
             if sub.starts_with('"') {
                 Ok(Value::Json(json::jsonb_out(&JsonNode::String(text))))
@@ -735,7 +742,7 @@ pub(crate) fn coerce_json_member(
     meter: &mut Meter,
 ) -> Result<Value> {
     match col_ty {
-        Type::Scalar(ScalarType::Jsonb) => Ok(Value::Jsonb(node.clone())),
+        t if t.is_jsonb() => Ok(Value::Jsonb(node.clone())),
         t if t.is_json() => Ok(Value::Json(json::jsonb_out(node))),
         Type::Scalar(st) => match json::node_to_text(node) {
             None => Ok(Value::Null),

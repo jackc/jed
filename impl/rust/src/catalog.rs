@@ -1001,14 +1001,15 @@ impl ColType {
     /// (`MAX_COMPOSITE_DEPTH`) at `CREATE TYPE` (spec/design/composite.md §3).
     pub fn keyable(&self) -> bool {
         match self {
-            // A scalar is keyable unless it is `json`/`jsonb`/`jsonpath` (non-keyable, §2.13).
+            // A scalar is keyable unless it is `jsonpath` or the jsonb class's carrier (non-keyable,
+            // §2.13).
             ColType::Scalar(s) => s.is_keyable(),
             ColType::FixedDecimal { .. } => true,
             // An enum keys by its label's sort key (`enum-sortkey-terminated`, encoding.md §2.17).
             ColType::Enum(_) => true,
             // A host type keys by its class or its custom key; a non-comparable one has no key
-            // (host-types.md §2.3).
-            ColType::Host(h) => h.entry.comparable(),
+            // (host-types.md §2.3), nor yet does the jsonb class.
+            ColType::Host(h) => h.entry.keyable(),
             // A range's element is always a keyable scalar subtype (spec/design/ranges.md §2).
             ColType::Range(_) => true,
             // A scalar-element array is keyable (`float` included); an array-of-composite is not
@@ -1016,7 +1017,7 @@ impl ColType {
             ColType::Array(elem) => match &**elem {
                 ColType::Scalar(s) => s.is_keyable(),
                 ColType::Enum(_) => true,
-                ColType::Host(h) => h.entry.comparable(),
+                ColType::Host(h) => h.entry.keyable(),
                 _ => false,
             },
             ColType::Composite { fields, .. } => fields.iter().all(|f| f.ty.keyable()),

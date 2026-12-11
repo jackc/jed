@@ -1578,14 +1578,15 @@ pub(crate) fn hash_join_keyable_type(ty: &Type) -> bool {
         }
         // An enum join key stays on the nested loop, like a composite (spec/design/enum.md §5).
         Type::Composite(_) | Type::Record(_) | Type::Enum(_) => false,
-        // A host key hashes its body (host-types.md §8).
-        Type::Host(_) => true,
+        // A host key hashes its body (host-types.md §8); not the jsonb class, which has an
+        // equality and no hash form yet — kept by name of the class (layout-classes.md §13.7 7j
+        // item 3).
+        Type::Host(h) => h.layout.class() != crate::layout_gen::LayoutClass::Jsonb,
     }
 }
 
 /// A scalar a hash join may key on: one with an equality (layout-classes.md §13.3 item 4: `json`
-/// and `jsonpath` have none), but not `jsonb`, which has an equality and no hash form yet — kept by
-/// name (§13.7 7j item 3).
+/// and `jsonpath` have none). A host type (jsonb's entry among them) is keyed by its class.
 fn hash_join_keyable_scalar(ty: ScalarType) -> bool {
-    ty.has_equality() && ty != ScalarType::Jsonb
+    ty.has_equality()
 }

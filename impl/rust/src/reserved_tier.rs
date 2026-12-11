@@ -1427,7 +1427,7 @@ mod tests {
                     json: false,
                     unique: true,
                 },
-                ResolvedType::Jsonb,
+                ResolvedType::jsonb(),
             ),
         ];
         for (name, args, key, plan, res) in &cases {

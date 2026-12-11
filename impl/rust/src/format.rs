@@ -1205,6 +1205,17 @@ fn encode_jsonb_body(node: &JsonNode, out: &mut Vec<u8>) {
     }
 }
 
+/// A `jsonb` value from its stored content payload, the tagged-node tree body (spec/design/json.md
+/// §2; large-values.md §12).
+pub(crate) fn jsonb_from_payload(payload: &[u8]) -> Result<Value> {
+    let mut pos = 0usize;
+    Ok(Value::Jsonb(decode_jsonb_body(
+        payload,
+        &mut pos,
+        DecodeMode::Construct,
+    )?))
+}
+
 /// Deserialize a `jsonb` node from `buf` at `pos` (inverse of [`encode_jsonb_body`]). A nonzero
 /// flag nibble, the reserved `NTAG_STRING_DICT` (no dictionary slice yet), or an unknown kind is
 /// `XX001` data_corrupted (spec/design/json.md §3.1/§6.3). In [`DecodeMode::Skip`] the tree is
@@ -1536,9 +1547,12 @@ pub(crate) fn is_spillable(ty: &ColType) -> bool {
         ColType::Range(_) => true,
         // An enum body is at most 256 bytes: it always stays inline (enum.md §4).
         ColType::Enum(_) => false,
-        // A varbytes host body is a bytea's; the fixed-width classes never leave the leaf
-        // (host-types.md §8).
-        ColType::Host(e) => e.class() == crate::layout_gen::LayoutClass::Varbytes,
+        // A varbytes host body is a bytea's, and the jsonb class's tree (jsonb's) rides the same
+        // path; the fixed-width classes never leave the leaf (host-types.md §8).
+        ColType::Host(e) => matches!(
+            e.class(),
+            crate::layout_gen::LayoutClass::Varbytes | crate::layout_gen::LayoutClass::Jsonb
+        ),
     }
 }
 
@@ -2106,7 +2120,7 @@ fn value_payload(ty: &ColType, v: &Value) -> Vec<u8> {
         (ColType::Scalar(_) | ColType::Host(_), Value::Json(s) | Value::JsonPath(s)) => {
             s.as_bytes().to_vec()
         }
-        (ColType::Scalar(_), Value::Jsonb(n)) => {
+        (ColType::Scalar(_) | ColType::Host(_), Value::Jsonb(n)) => {
             let mut out = Vec::new();
             encode_jsonb_body(n, &mut out);
             out
@@ -2168,14 +2182,7 @@ fn value_from_payload(ty: &ColType, payload: Vec<u8>) -> Result<Value> {
                 String::from_utf8(payload).map_err(|_| corrupt("non-UTF-8 jsonpath value"))?;
             Ok(Value::JsonPath(str))
         }
-        ColType::Scalar(s) if s.is_jsonb() => {
-            let mut pos = 0usize;
-            Ok(Value::Jsonb(decode_jsonb_body(
-                &payload,
-                &mut pos,
-                DecodeMode::Construct,
-            )?))
-        }
+        ColType::Scalar(s) if s.is_jsonb_carrier() => jsonb_from_payload(&payload),
         ColType::Scalar(s) if s.is_decimal() => {
             let mut pos = 0usize;
             decode_decimal_body(&payload, &mut pos, DecodeMode::Construct)
@@ -9967,6 +9974,11 @@ fn read_host_inline(
         return read_inline_scalar(ScalarType::CarrierVarbytes, buf, pos, mode);
     }
     if let Some(k) = e.inline_scalarless() {
+        if k == crate::host_type::InlineKind::Jsonb {
+            // The jsonb class's tagged-node tree: its inline value (Value::Jsonb), as the class's
+            // carrier reads it (builtin-registration.md §3.6 item 5).
+            return read_inline_scalar(ScalarType::CarrierJsonb, buf, pos, mode);
+        }
         // A string-valued inline type's body (json's: verbatim text, length-prefixed exactly like
         // text, spec/design/json.md §4): its inline value, UTF-8 checked (builtin-registration.md
         // §3.6 item 5).
@@ -10269,7 +10281,7 @@ fn read_inline_scalar(
                 .map_err(|_| corrupt("non-UTF-8 jsonpath value"))?;
             Ok(Value::JsonPath(s))
         }
-        ScalarType::Jsonb => {
+        ScalarType::CarrierJsonb => {
             // jsonb: the self-delimiting tagged-node tree (spec/design/json.md §2).
             let node = decode_jsonb_body(buf, pos, mode)?;
             if !mode.constructs() {
@@ -12401,7 +12413,12 @@ mod tests {
                 )),
                 Value::Json("{\"k\": 1}".to_string()),
             ),
-            (ColType::Scalar(ScalarType::Jsonb), Value::Jsonb(doc)),
+            (
+                ColType::Host(crate::host_type::HostUse::of(
+                    crate::host_type::jsonb_entry().clone(),
+                )),
+                Value::Jsonb(doc),
+            ),
             // Array of i32 with a NULL element (exercises the has-nulls bitmap branch).
             (
                 ColType::Array(Box::new(i32c())),

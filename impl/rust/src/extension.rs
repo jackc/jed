@@ -2228,6 +2228,7 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
                 Value::Uuid(_) => h.name == crate::host_type::uuid_entry().name,
                 Value::Bytea(_) => h.name == crate::host_type::bytea_entry().name,
                 Value::Json(_) => h.preloaded && h.name == crate::host_type::json_entry().name,
+                Value::Jsonb(_) => h.preloaded && h.name == crate::host_type::jsonb_entry().name,
                 _ => false,
             };
         }
@@ -2250,7 +2251,6 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
         Value::Date(_) => ty == ScalarType::Date,
         Value::Time(_) => ty == ScalarType::Time,
         Value::Interval(_) => ty == ScalarType::Interval,
-        Value::Jsonb(_) => ty == ScalarType::Jsonb,
         Value::JsonPath(_) => ty == ScalarType::JsonPath,
         // Host scalar functions declare a scalar result; a container/unfetched value never matches.
         Value::Composite(_)
@@ -2261,6 +2261,7 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
         | Value::Uuid(_)
         | Value::Bytea(_)
         | Value::Json(_)
+        | Value::Jsonb(_)
         | Value::Unfetched(_) => false,
     }
 }

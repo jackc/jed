@@ -1570,7 +1570,7 @@ export function valueMatchesResult(v: Value, sig: HostSig): boolean {
   if (v.kind === "uuid") return sig === UUID_HOST;
   if (v.kind === "bytea") return sig === BYTEA_HOST;
   if (sigIsHost(sig) && sig.inline && sig.scalar === null) {
-    // A scalarless string-valued built-in (json): a value of its inline kind.
+    // A scalarless inline built-in (json, jsonb): a value of its inline kind.
     return v.kind === "null" || v.kind === sig.valueKind;
   }
   if (sigIsHost(sig) || v.kind === "host") {
@@ -1604,8 +1604,6 @@ export function valueMatchesResult(v: Value, sig: HostSig): boolean {
       return ty === "time";
     case "interval":
       return ty === "interval";
-    case "jsonb":
-      return ty === "jsonb";
     case "jsonpath":
       return ty === "jsonpath";
     default:

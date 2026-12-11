@@ -60,7 +60,10 @@ import {
   HOST_KIND_NOT_COMPARABLE,
   JSON_HOST,
   JSON_RT,
+  JSONB_RT,
+  rtInClass,
   rtIsJson,
+  rtIsJsonb,
   storedHostValue,
   JSONB_HOST,
   JSONPATH_HOST,
@@ -77,12 +80,19 @@ import {
   type TypmodParts,
   NO_TYPMOD_PARTS,
 } from "../src/host_type.ts";
-import { colTypeHost, hostColType, scalarColType, storeColType } from "../src/catalog.ts";
+import {
+  colTypeHost,
+  colTypeKeyable,
+  hostColType,
+  scalarColType,
+  storeColType,
+} from "../src/catalog.ts";
 import {
   ALL_SCALAR_TYPES,
   arrayT,
   hostT,
   jsonT,
+  jsonbT,
   scalarT,
   scalarTypeFromName,
   typeAsScalar,
@@ -119,7 +129,7 @@ import {
   timestampValue,
 } from "../src/value.ts";
 import { LAYOUT_CLASSES } from "../src/layout_gen.ts";
-import { hasEquality } from "../src/layout.ts";
+import { hasEquality, isClass } from "../src/layout.ts";
 import { ginElementAdmitted } from "../src/executor.ts";
 import { specPath } from "./tomlmini.ts";
 import { bytesEqual } from "./util.ts";
@@ -2958,7 +2968,6 @@ test("decimal and interval are preloaded types", () => {
 // staged not-storable limitation (7j item 2). Mirrors Go's TestJSONTypesArePreloadedTypes.
 test("json, jsonb and jsonpath are preloaded types", () => {
   for (const [e, st, _code, cls, comparable] of [
-    [JSONB_HOST, "jsonb", 19, "jsonb", true],
     [JSONPATH_HOST, "jsonpath", 20, "varbytes", false],
   ] as const) {
     assert.ok(
@@ -2992,7 +3001,7 @@ test("json, jsonb and jsonpath are preloaded types", () => {
         !typeIsBytea(dt) &&
         !typeIsCollatable(dt) &&
         !typeIsJson(dt) &&
-        typeIsJsonb(dt) === (st === "jsonb") &&
+        !typeIsJsonb(dt) &&
         typeIsJsonPath(dt) === (st === "jsonpath") &&
         typeEquatable(dt) === comparable,
       `${st}: scalar predicates`,
@@ -3051,6 +3060,56 @@ test("json, jsonb and jsonpath are preloaded types", () => {
     "XX001",
     "json: non-UTF-8",
   );
+  // jsonb has no scalar member either: its values stay inline (kind "jsonb"), held and stored as the
+  // jsonb class's tree through that class's carrier, and it is comparable by its entry's rule.
+  const jbe = JSONB_HOST;
+  assert.ok(
+    jbe.preloaded() &&
+      jbe.inline &&
+      jbe.scalar === null &&
+      !jbe.scalarMember() &&
+      jbe.cls === "jsonb" &&
+      jbe.name === "jsonb" &&
+      jbe.family === "jsonb" &&
+      preloadedNamed("jsonb") === jbe &&
+      jbe.valueKind === "jsonb" &&
+      jbe.comparable &&
+      !jbe.customKey &&
+      !jbe.keyable(),
+    "jsonb: entry",
+  );
+  const jbdt = hostT(jbe);
+  assert.ok(
+    jbdt.kind === "host" &&
+      jbdt.entry === jbe &&
+      jbdt === jsonbT() &&
+      !typeIsJson(jbdt) &&
+      typeIsJsonb(jbdt) &&
+      !typeIsJsonPath(jbdt) &&
+      typeEquatable(jbdt) &&
+      typeCanonicalName(jbdt) === "jsonb",
+    "jsonb: Type",
+  );
+  const jbct = hostColType(jbe);
+  assert.ok(
+    jbct.kind === "scalar" &&
+      jbct.host === jbe &&
+      jbct.scalar === "jsonbcarrier" &&
+      isClass(jbct.scalar, "jsonb") &&
+      !colTypeKeyable(jbct),
+    "jsonb: column",
+  );
+  assert.ok(ginElementAdmitted(jbct), "jsonb: GIN element");
+  assert.ok(sigType([], "jsonb") === jbe && builtinSigNamed("jsonb") === jbe, "jsonb: signature");
+  assert.ok(
+    rtIsJsonb(JSONB_RT) &&
+      JSONB_RT.kind === "host" &&
+      JSONB_RT.t === jbe &&
+      rtInClass(JSONB_RT, "jsonb") &&
+      !rtIsJson(JSONB_RT) &&
+      !rtIsJsonb(JSON_RT),
+    "jsonb: resolved",
+  );
   // No host may claim jsonb's class, varbytes is open (7j item 5).
   assert.ok(
     !LAYOUT_CLASSES.find((c) => c.name === "jsonb")!.host &&
@@ -3058,11 +3117,10 @@ test("json, jsonb and jsonpath are preloaded types", () => {
       HOST_CLASS_CODE_OK.has(JSON_HOST.classCode),
     "jsonb's class is open to host types, or varbytes is not",
   );
-  // The gates over the equality rule (7j item 3): the key scalars are those with an equality but
-  // jsonb, and a GIN element is admitted by having an equality (jsonb included).
+  // The gates over the equality rule (7j item 3): the key scalars are those with an equality, and a
+  // GIN element is admitted by having an equality (jsonb, above, included).
   for (const st of ALL_SCALAR_TYPES) {
-    const json = st === "jsonb" || st === "jsonpath";
-    assert.equal(scalarIsKeyable(st), !json, `${st}: keyable`);
+    assert.equal(scalarIsKeyable(st), st !== "jsonpath", `${st}: keyable`);
     assert.equal(ginElementAdmitted(scalarColType(st)), st !== "jsonpath", `${st}: GIN element`);
   }
   // json's input is json_in: well-formedness checked, the text kept verbatim (json.md §4).
@@ -3374,10 +3432,12 @@ test("json, jsonb and jsonpath are preloaded types", () => {
     const ja = cols[3]!.type;
     assert.ok(ja.kind === "array" && typeIsJson(ja.elem), "json[] column: type");
     const bc = cols[2]!.type;
-    assert.equal(bc, scalarT("jsonb"), "jsonb column: type");
-    assert.ok(bc.kind === "scalar" && bc.entry === JSONB_HOST, "jsonb column: entry");
+    assert.ok(
+      bc.kind === "host" && bc.entry === JSONB_HOST && typeIsJsonb(bc),
+      "jsonb column: type",
+    );
     const ba = cols[4]!.type;
-    assert.ok(ba.kind === "array" && ba.elem === scalarT("jsonb"), "jsonb[] column: type");
+    assert.ok(ba.kind === "array" && typeIsJsonb(ba.elem), "jsonb[] column: type");
     assert.ok(cols[5]!.type.kind === "host" && cols[5]!.type.name === "hv", "h");
   }
 });

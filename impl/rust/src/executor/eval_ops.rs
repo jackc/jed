@@ -836,7 +836,6 @@ pub(crate) fn common_type(a: &ResolvedType, b: &ResolvedType) -> Option<Resolved
 /// `t`'s built-in scalar type: a role type's, or a preloaded type's scalar.
 fn builtin_scalar_of(t: &ResolvedType) -> Option<ScalarType> {
     match t {
-        ResolvedType::Jsonb => Some(ScalarType::Jsonb),
         ResolvedType::JsonPath => Some(ScalarType::JsonPath),
         _ => resolved_to_scalar(t),
     }
@@ -1064,7 +1063,6 @@ pub(crate) fn scalar_for_param_hint(rt: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Time => Some(ScalarType::Time),
         ResolvedType::Interval => Some(ScalarType::Interval),
         ResolvedType::JsonPath => Some(ScalarType::JsonPath),
-        ResolvedType::Jsonb => Some(ScalarType::Jsonb),
         ResolvedType::Null
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
@@ -1072,6 +1070,18 @@ pub(crate) fn scalar_for_param_hint(rt: &ResolvedType) -> Option<ScalarType> {
         | ResolvedType::Enum(_)
         | ResolvedType::Host(_) => None,
     }
+}
+
+/// The type a VALUES column's bind parameters take: the column's scalar type, or a built-in's entry
+/// when it has no scalar member (`uuid`, `bytea`, `json`, `jsonb`: builtin-registration.md §3.6 item
+/// 5), as its scalar was. A host-registered type gives none, as before its retirements.
+pub(crate) fn values_param_type(rt: &ResolvedType) -> Option<ColType> {
+    if let ResolvedType::Host(h) = rt
+        && h.scalarless_builtin()
+    {
+        return Some(ColType::Host(HostUse::of(h.clone())));
+    }
+    scalar_for_param_hint(rt).map(ColType::of_scalar)
 }
 
 /// Unify one output column's type across the two operands of a set operation (spec/design/grammar.md
@@ -1370,7 +1380,6 @@ pub(crate) fn require_bool(ty: &ResolvedType, msg: &str) -> Result<()> {
         | ResolvedType::Time
         | ResolvedType::Interval
         | ResolvedType::Float(_)
-        | ResolvedType::Jsonb
         | ResolvedType::JsonPath
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
@@ -2298,12 +2307,6 @@ pub(crate) fn coerce_string_literal(
             RExpr::ConstTime(adjust_time_typmod(crate::time::parse_time(s)?, tm.temporal)),
             ResolvedType::Time,
         ),
-        // `jsonb '…'` / CAST('…' AS jsonb) — parse + canonicalize (numbers→decimal, keys deduped +
-        // sorted — §2); malformed → 22P02.
-        ScalarType::Jsonb => (
-            RExpr::ConstJsonb(Box::new(json::jsonb_in(s)?)),
-            ResolvedType::Jsonb,
-        ),
         // `'…'::jsonpath` / `jsonpath '…'` — compile (P1a structural subset) + store the canonical
         // normalized text. Malformed → 42601; an unsupported (valid-PG) construct → 0A000.
         ScalarType::JsonPath => (
@@ -2353,7 +2356,7 @@ pub(crate) fn coerce_string_literal(
             RExpr::ConstFloat32(parse_f32_literal(s)?),
             ResolvedType::Float(ScalarType::Float32),
         ),
-        ScalarType::CarrierBytes | ScalarType::CarrierVarbytes => {
+        ScalarType::CarrierBytes | ScalarType::CarrierVarbytes | ScalarType::CarrierJsonb => {
             unreachable!("a class carrier names no type a literal coerces to")
         }
     })
@@ -2789,7 +2792,7 @@ pub(crate) fn check_conflict_names(catalog: &Engine, c: &ConflictColumn) -> Resu
 }
 
 /// Every scalar type, for the operator-class name set.
-const ALL_SCALARS: [ScalarType; 15] = [
+const ALL_SCALARS: [ScalarType; 14] = [
     ScalarType::Int16,
     ScalarType::Int32,
     ScalarType::Int64,
@@ -2803,7 +2806,6 @@ const ALL_SCALARS: [ScalarType; 15] = [
     ScalarType::Float64,
     ScalarType::Date,
     ScalarType::Time,
-    ScalarType::Jsonb,
     ScalarType::JsonPath,
 ];
 

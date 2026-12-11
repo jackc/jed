@@ -58,6 +58,18 @@ const CARRIER_ROWS: &[ScalarLayoutRow] = &[
         family: "",
         role: false,
     },
+    ScalarLayoutRow {
+        id: "jsonb",
+        class: LayoutClass::Jsonb,
+        param: 0,
+        equality: RULE_CLASS,
+        order: RULE_CLASS,
+        key: RULE_CLASS,
+        category: b'U',
+        preferred: false,
+        family: "",
+        role: false,
+    },
 ];
 
 /// Each scalar's layout row, by the scalar's discriminant: a scalar member's scalars.toml row,
@@ -86,6 +98,7 @@ const fn rows_of() -> [&'static ScalarLayoutRow; N] {
     }
     out[ScalarType::CarrierBytes as usize] = &CARRIER_ROWS[0];
     out[ScalarType::CarrierVarbytes as usize] = &CARRIER_ROWS[1];
+    out[ScalarType::CarrierJsonb as usize] = &CARRIER_ROWS[2];
     out
 }
 

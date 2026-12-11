@@ -43,7 +43,7 @@ import {
   selectLegacyScanCandidate,
 } from "./executor.ts";
 import { JOIN_DP_LIMIT } from "./estimator_constants.ts";
-import { BYTEA_HOST } from "./host_type.ts";
+import { BYTEA_HOST, layoutInClass } from "./host_type.ts";
 import { hasEquality } from "./layout.ts";
 import { accessPredicate, pushdownSafe } from "./rewrite.ts";
 import type { Snapshot } from "./snapshot.ts";
@@ -273,8 +273,9 @@ function hashJoinColumnType(rels: ScopeRel[], index: number): Type | null {
 function hashJoinKeyableType(type: Type): boolean {
   // An enum join key stays on the nested loop, like a composite (spec/design/enum.md §5).
   if (type.kind === "composite" || type.kind === "record" || type.kind === "enum") return false;
-  // A host join key hashes its body like a bytea (host-types.md §1).
-  if (type.kind === "host") return true;
+  // A host join key hashes its body like a bytea (host-types.md §1); not the jsonb class, which has
+  // an equality and no hash form yet — kept by name of the class (layout-classes.md §13.7 7j item 3).
+  if (type.kind === "host") return !layoutInClass(type.layout, "jsonb");
   if (type.kind === "array" || type.kind === "range") {
     // A bytea element (the preloaded type, layout-classes.md §13.7) keys as it did before it was
     // preloaded.
@@ -285,10 +286,9 @@ function hashJoinKeyableType(type: Type): boolean {
 }
 
 // hashJoinKeyableScalar reports a scalar a hash join may key on: one with an equality
-// (layout-classes.md §13.3 item 4: json and jsonpath have none), but not jsonb, which has an equality
-// and no hash form yet — kept by name (§13.7 7j item 3).
+// (layout-classes.md §13.3 item 4: json and jsonpath have none). A host type is keyed by its class.
 function hashJoinKeyableScalar(type: ScalarType): boolean {
-  return hasEquality(type) && type !== "jsonb";
+  return hasEquality(type);
 }
 
 // ruleScanBounds — primary-key / index predicate pushdown, per base relation: detect WHERE

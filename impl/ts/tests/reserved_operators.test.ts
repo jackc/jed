@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BYTEA_RT, CLOSED_OPERATORS, JSON_RT, UUID_RT } from "../src/host_type.ts";
+import { BYTEA_RT, CLOSED_OPERATORS, JSON_RT, JSONB_RT, UUID_RT } from "../src/host_type.ts";
 import { RESERVED_OPERATOR_ROWS } from "../src/kernels_gen.ts";
 import {
   matchBinaryOperator,
@@ -61,15 +61,15 @@ test("the operator memo agrees with the matcher", () => {
     "date",
     "time",
     "interval",
-    "jsonb",
     "jsonpath",
   ];
-  // uuid, bytea and json have no scalar member (builtin-registration.md §3.6 item 5): their entries.
+  // uuid, bytea, json and jsonb have no scalar member (builtin-registration.md §3.6 item 5): their entries.
   const types: ResolvedType[] = [
     ...scalars.map((s) => resolvedTypeOf(s)),
     UUID_RT,
     BYTEA_RT,
     JSON_RT,
+    JSONB_RT,
   ];
   const seen = new Set<string>();
   let asked = 0;

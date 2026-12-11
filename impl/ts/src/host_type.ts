@@ -249,6 +249,18 @@ export function layoutGistScalar(l: HostLayout): boolean {
   return c === "int16" || c === "int32" || c === "int64" || c === "bool" || c === "bytes";
 }
 
+// layoutKeyable is HostTypeEntry.keyable for a recorded host type use: its kind and class are the
+// descriptor's.
+export function layoutKeyable(l: HostLayout): boolean {
+  return l.kind !== HOST_KIND_NOT_COMPARABLE && HOST_CLASS_OF_CODE.get(l.classCode) !== "jsonb";
+}
+
+// layoutInClass reports a recorded host type use of class c (layout-classes.md §13.7 7j item 5: no
+// host type may claim the jsonb class, so a rule stated on it is jsonb's alone).
+export function layoutInClass(l: HostLayout, c: LayoutClass): boolean {
+  return HOST_CLASS_OF_CODE.get(l.classCode) === c;
+}
+
 // VARBYTES_LAYOUT is the layout of a type registered with no class and no opclass.
 export const VARBYTES_LAYOUT: HostLayout = { classCode: 0, width: 0, gist: false, kind: 0 };
 
@@ -653,6 +665,13 @@ export class HostTypeEntry {
     return this.isPreloaded && this.scalar !== null;
   }
 
+  // keyable reports a type with a key encoding: a comparable one, but not one of the jsonb class,
+  // which has an equality and no key yet — kept by name of the class (layout-classes.md §13.7 7j
+  // item 3).
+  keyable(): boolean {
+    return this.comparable && this.cls !== "jsonb";
+  }
+
   // typmodOf is the reference typmod of a preloaded type's use declared with tm (layout-classes.md
   // §13.8 item 5): −1 for a type that takes none.
   typmodOf(tm: TypmodParts): number {
@@ -821,6 +840,7 @@ const CARRIER: Partial<Record<LayoutClass, ScalarType>> = {
   bool: "boolean",
   bytes: "bytes",
   varbytes: "varbytes",
+  jsonb: "jsonbcarrier",
 };
 
 // WidthOfTypmod is a type's rule from a declared typmod to a table column's stored slot width
@@ -977,6 +997,21 @@ export const JSONPATH_HOST: HostTypeEntry = builtinEntry("jsonpath");
 // member, builtin-registration.md §3.6 item 5).
 export const JSON_RT: ResolvedType = { kind: "host", t: JSON_HOST };
 
+// JSONB_RT is jsonb's resolved type: its preloaded entry, as json's is (builtin-registration.md §3.6
+// item 5).
+export const JSONB_RT: ResolvedType = { kind: "host", t: JSONB_HOST };
+
+// rtIsJsonb reports the resolved jsonb type: its preloaded entry.
+export function rtIsJsonb(t: ResolvedType): boolean {
+  return t.kind === "host" && t.t === JSONB_HOST;
+}
+
+// rtInClass reports a type on the host path whose entry's layout class is c (a property no type
+// name states: no host type may claim the jsonb class, layout-classes.md §13.7 7j item 5).
+export function rtInClass(t: ResolvedType, c: LayoutClass): boolean {
+  return t.kind === "host" && t.t.cls === c;
+}
+
 // registerBuiltins registers jed's own scalar types through the host-type registration path, as a
 // host registers its own (builtin-registration.md §2, §3.6, D6): the role types first, then every
 // other built-in type, each group in scalars.toml order, under the reserved empty component, which
@@ -1005,7 +1040,7 @@ function registerReservedTier(reg: HostRegistration, t: ReservedTier): void {
 }
 
 // preloadedOfScalar is the preloaded type the catalog family of scalar s names (every built-in
-// scalar's inline entry for its own), or null. uuid, bytea and json have no scalar member
+// scalar's inline entry for its own), or null. uuid, bytea, json and jsonb have no scalar member
 // (builtin-registration.md §3.6 item 5).
 export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   switch (s) {
@@ -1037,8 +1072,6 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
       return DECIMAL_HOST;
     case "interval":
       return INTERVAL_HOST;
-    case "jsonb":
-      return JSONB_HOST;
     case "jsonpath":
       return JSONPATH_HOST;
     default:
@@ -1046,11 +1079,11 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   }
 }
 
-// preloadedNamed is the built-in type named name that has no scalar member (uuid, bytea, json:
+// preloadedNamed is the built-in type named name that has no scalar member (uuid, bytea, json, jsonb:
 // builtin-registration.md §3.6 item 5; its canonical name, none has an alias), or null: such a type
 // is its registered entry alone, and every place a built-in type name resolves reads it as that
 // entry. Every other built-in type (the integers, the temporal types, boolean, the floats, the
-// string types, decimal, interval, jsonb and jsonpath) is named through scalarTypeFromName (its
+// string types, decimal, interval and jsonpath) is named through scalarTypeFromName (its
 // aliases included) and answers as the built-in scalar there.
 export function preloadedNamed(name: string): HostTypeEntry | null {
   for (const b of BUILTIN_TYPES) {
@@ -1060,7 +1093,7 @@ export function preloadedNamed(name: string): HostTypeEntry | null {
   return null;
 }
 
-// scalarlessBuiltins is every built-in type with no scalar member (uuid, bytea, json), in scalars.toml
+// scalarlessBuiltins is every built-in type with no scalar member (uuid, bytea, json, jsonb), in scalars.toml
 // order (builtin-registration.md §3.6 item 5).
 export function scalarlessBuiltins(): HostTypeEntry[] {
   const out: HostTypeEntry[] = [];
@@ -1087,7 +1120,7 @@ export function builtinSigNamed(name: string): HostSig | undefined {
 }
 
 // familyEntryOf is the entry of the built-in type with no scalar member whose catalog family is
-// family (uuid's, bytea's, json's), or null: the type a slot of that family names is the entry alone
+// family (uuid's, bytea's, json's, jsonb's), or null: the type a slot of that family names is the entry alone
 // (builtin-registration.md §3.6 item 5).
 export function familyEntryOf(family: string): HostTypeEntry | null {
   for (const b of BUILTIN_TYPES) {
@@ -1684,8 +1717,8 @@ export function parseTypeInput(e: HostTypeEntry, text: string): Value {
       text: e.stringInput(text),
     };
   }
-  // The preloaded jsonb's value is its own scalar's, never a host value (layout-classes.md §13.7
-  // 7j); no host type claims the class.
+  // The preloaded jsonb's value is its inline value of its codec's kind, never a host value
+  // (layout-classes.md §13.7 7j); no host type claims the class.
   if (e.jsonbInput !== null) return { kind: "jsonb", node: e.jsonbInput(text) };
   // The preloaded decimal's and interval's values are their own scalars' (layout-classes.md §13.7
   // 7h); no host type claims either class.

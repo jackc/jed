@@ -38,8 +38,8 @@
 > all cores); item 4 (the class A hooks retire) is built in every core, the `FROM` hooks through
 > set-returning registrations included (2026-12-11; §7 step 6c item 4 lists the hooks retired and
 > those kept); item 5 (the non-role `scalarType` members retire, no format change) is built in every
-> core for `uuid`, `bytea` and `json` and in Go for `jsonb` (2026-12-11; §7 step 6c item 5 inventories
-> each member's uses and what replaced them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> core for `uuid`, `bytea`, `json` and `jsonb` (2026-12-11; §7 step 6c item 5 inventories each
+> member's uses and what replaced them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -732,7 +732,7 @@ so.
    class's storage carrier (`uuid`'s for `bytes(n)`), the class takes that job. On-disk type
    codes are unchanged: they belong to the registered entry, not the enum. Mechanical but wide:
    every core. The role types' hot paths are untouched; the json, jsonb and datetime paths are what the
-   benches watch. L. *Built (every core) for `uuid`, `bytea` and `json`, (Go) for `jsonb`*
+   benches watch. L. *Built (every core) for `uuid`, `bytea`, `json` and `jsonb`*
    (2026-12-11): each type is its entry alone, and the `bytes(n)`, `varbytes` and `jsonb` classes'
    carriers are carrier constants that name no type; `json`'s and `jsonb`'s values keep their inline
    kinds, which their codecs name (§7 step 6c item 5).
@@ -2414,7 +2414,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         its files are unchanged against 0efba215d.
 
         Two parameter contexts the retired scalars' hints supplied were lost by the `uuid`,
-        `bytea` and `json` retirements and are restored (Go, 2026-12-11): a `VALUES` column typed
+        `bytea` and `json` retirements and are restored (every core, 2026-12-11; Rust with its
+        `jsonb` retirement): a `VALUES` column typed
         by a built-in row types its `$N` rows by the entry, and a bare `$N` element of the
         `ARRAY[…]` operand beside a built-in (`u = ANY(ARRAY[$1])`) takes the entry, as a
         string-literal element does (array-functions.md §11.3); a host-registered type's `$N`
@@ -2442,8 +2443,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         - dead: the scalar store's and cast evaluator's `jsonb` targets (the store takes
           `ValJSONB` by the entry's kind), `coerceStringLiteral`'s `jsonb` case.
 
-        *Built (Go) for `jsonb`* (2026-12-11, no format change): `scalarJsonb` and `rtJsonb` are
-        gone. The class rules are stated on the class (`layoutJsonb`): a host type's key,
+        *Built (every core) for `jsonb`* (2026-12-11, no format change). Go as built:
+        `scalarJsonb` and `rtJsonb` are gone. The class rules are stated on the class (`layoutJsonb`): a host type's key,
         expression-index result, hash-join key and distribution all refuse it, which no host type
         can reach (the class is closed) and so is the `jsonb` type's rule alone. The deferral
         text for a cast from an inline entry reads its value kind (`ValJSON`, `ValJSONB`,
@@ -2451,6 +2452,28 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         EXPLAIN text, parameter type, error and file byte is unchanged (probes of about 400
         statements over `jsonb`, `jsonb[]`, a domain, a composite field, spilled values, GIN and
         expression indexes, parameters and the file they build, against 7a739dc43).
+
+        TypeScript as built (2026-12-11): as in Go, the `jsonb` member of
+        `ScalarType` and the `{kind: "jsonb"}` resolved type are gone; `JSONB_HOST` is the type,
+        `JSONB_RT` its resolved type and `jsonbcarrier` the class carrier. The class rules read the
+        class (`HostTypeEntry.keyable`, `layoutKeyable`, `layoutInClass`, `rtInClass`). One fix fell
+        out: a column-definition list of `unnest(record[])` now matches a field of a type with no
+        scalar member by its entry, so a `uuid`, `bytea` or `json` field fits its own type (TS
+        reported `42804` "Returned type uuid …, but query expects uuid"; Go and Rust accepted
+        it). Otherwise every corpus record, cost, EXPLAIN text, parameter type, error and file
+        byte is unchanged (probes of about 1,100 statements, their reopened files and bytes,
+        against 4bb8901b3).
+
+        Rust as built (2026-12-11): `ScalarType::Jsonb` and `ResolvedType::Jsonb` are gone;
+        `ScalarType::CarrierJsonb` is the class carrier and `ResolvedType::jsonb()` the entry's
+        resolved type. The class rules read the class (`HostLayout::keyable`,
+        `HostTypeEntry::keyable`, `ResolvedType::in_class`), and `JSON(…)` and `RETURNING jsonb`
+        cast through a `Cast` node naming the entry. Rust took 7a739dc43's parameter contexts in
+        the same change. Every corpus record, cost, EXPLAIN text, error and file byte is unchanged
+        (probes of about 740 statements and their files, against 4bb8901b3), except the
+        parameter-context records (`params/builtin_contexts.test`), which now type their `$N` as
+        Go's and TypeScript's do. The json lanes, a `jsonb` hash join and the planning lanes
+        bench within 3% of 4bb8901b3.
 
         `jsonpath` (inventory; not built). It keeps (b), `ValJSONPath`, which `jsonpath_io` names;
         its class is `varbytes` and it is not comparable, so it follows `json` nearly line for

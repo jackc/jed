@@ -168,9 +168,6 @@ pub(crate) fn store_value(
                 Ok(Value::Float32(parse_f32_literal(&s)?))
             } else if col_ty.is_float64() {
                 Ok(Value::Float64(parse_f64_literal(&s)?))
-            } else if col_ty.is_jsonb() {
-                // A string literal adapts to a jsonb column (§2): parse + canonicalize; → 22P02.
-                Ok(Value::Jsonb(json::jsonb_in(&s)?))
             } else if col_ty.is_jsonpath() {
                 // A string literal (or a host's text value) adapts to a jsonpath column through
                 // jsonpath_in: compiled, kept as its canonical text; malformed → 42601
@@ -331,16 +328,11 @@ pub(crate) fn store_value(
             "cannot store a json value in {} column {col_name}",
             col_ty.canonical_name()
         ))),
-        Value::Jsonb(n) => {
-            if col_ty.is_jsonb() {
-                Ok(Value::Jsonb(n))
-            } else {
-                Err(type_error(format!(
-                    "cannot store a jsonb value in {} column {col_name}",
-                    col_ty.canonical_name()
-                )))
-            }
-        }
+        // A jsonb value stores into a jsonb column (store_inline).
+        Value::Jsonb(_) => Err(type_error(format!(
+            "cannot store a jsonb value in {} column {col_name}",
+            col_ty.canonical_name()
+        ))),
         // Poisoned (large-values.md §14): a stored value is an evaluated expression result.
         Value::Unfetched(_) => panic!("BUG: unfetched large value escaped the storage layer"),
     }
@@ -416,7 +408,7 @@ pub(crate) fn store_host(v: Value, e: &HostEntry, not_null: bool, col_name: &str
     }
 }
 
-/// [`store_host`] for a built-in type with no scalar member whose values are inline (`json`,
+/// [`store_host`] for a built-in type with no scalar member whose values are inline (`json`, `jsonb`:
 /// builtin-registration.md §3.6 item 5): NULL honours NOT NULL (23502); a value of its inline kind is
 /// taken; a text value (a bound parameter, an adapted literal) is read by its input (22P02); a value
 /// of a type with a casts.toml assignment cast into it (`jsonb → json`, json.md §6.1, admitted at
@@ -440,13 +432,13 @@ fn store_inline(
             return Ok(Value::Null);
         }
         Value::Text(s) => return crate::host_type::parse_host(e, s),
-        Value::Jsonb(_) => Some(ScalarType::Jsonb),
-        Value::Bpchar(_) => Some(ScalarType::Bpchar),
-        Value::JsonPath(_) => Some(ScalarType::JsonPath),
+        Value::Jsonb(_) => Some(SigType::of_entry(crate::host_type::jsonb_entry())),
+        Value::Bpchar(_) => Some(SigType::Scalar(ScalarType::Bpchar)),
+        Value::JsonPath(_) => Some(SigType::Scalar(ScalarType::JsonPath)),
         _ => None,
     };
     if let Some(src) = source
-        && crate::cast_registry::preloaded_cast(&SigType::Scalar(src), &SigType::of_entry(e))
+        && crate::cast_registry::preloaded_cast(&src, &SigType::of_entry(e))
             .is_some_and(|c| c.applies_in(crate::host_type::CastContext::Assignment))
     {
         let text = match &v {
@@ -1166,7 +1158,9 @@ pub(crate) fn cast_into_entry(
         return Ok(v);
     }
     match v {
-        Value::Text(s) | Value::Bpchar(s) => crate::host_type::parse_host(h, &s),
+        // text, bpchar or json into jsonb (or text, bpchar into json): the entry's input, unmetered
+        // (json.md §6.1).
+        Value::Text(s) | Value::Bpchar(s) | Value::Json(s) => crate::host_type::parse_host(h, &s),
         Value::Jsonb(n) => {
             // jsonb_out's canonical text is well-formed json, so the input's check is skipped.
             let out = crate::host_type::InlineKind::Json.string_value(json::jsonb_out(&n));

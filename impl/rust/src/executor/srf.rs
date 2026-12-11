@@ -205,28 +205,20 @@ impl Engine {
         if args.len() != 1 {
             return Err(no_func_overload(name));
         }
-        let (rarg, t) = if jsonb {
-            resolve(
-                arg_scope,
-                &args[0],
-                Some(ScalarType::Jsonb),
-                &mut AggCtx::Forbidden,
-                ptypes,
-            )?
-        } else {
-            // json is its entry (builtin-registration.md §3.6 item 5): adopted on the host path.
-            resolve_adopting_entry(
-                arg_scope,
-                &args[0],
-                crate::host_type::json_entry(),
-                &mut AggCtx::Forbidden,
-                ptypes,
-            )?
-        };
-        let ok = matches!(
-            (&t, jsonb),
-            (ResolvedType::Jsonb, true) | (ResolvedType::Null, _)
-        ) || (!jsonb && t.is_json());
+        // json and jsonb are their entries (builtin-registration.md §3.6 item 5): adopted on the
+        // host path.
+        let (rarg, t) = resolve_adopting_entry(
+            arg_scope,
+            &args[0],
+            if jsonb {
+                crate::host_type::jsonb_entry()
+            } else {
+                crate::host_type::json_entry()
+            },
+            &mut AggCtx::Forbidden,
+            ptypes,
+        )?;
+        let ok = t == ResolvedType::Null || (jsonb && t.is_jsonb()) || (!jsonb && t.is_json());
         if !ok {
             return Err(no_func_overload(name));
         }
@@ -249,8 +241,8 @@ impl Engine {
                     "a composite/array column in a record column-definition list is not supported yet",
                 ));
             }
-            // json, a built-in with no scalar member (builtin-registration.md §3.6 item 5), is its
-            // entry.
+            // json and jsonb, built-ins with no scalar member (builtin-registration.md §3.6 item 5),
+            // are their entries.
             let (ty, tm) = match crate::host_type::scalarless_builtin_named(&d.type_name) {
                 Some(e) if e.inline_scalarless().is_some() => {
                     resolve_builtin_decl(&d.type_name, &d.type_mod)?
@@ -368,29 +360,20 @@ impl Engine {
                 generated_virtual: false,
             })
             .collect();
-        let (doc, dt) = if jsonb {
-            resolve(
-                arg_scope,
-                &args[1],
-                Some(ScalarType::Jsonb),
-                &mut AggCtx::Forbidden,
-                ptypes,
-            )?
-        } else {
-            // json is its entry (builtin-registration.md §3.6 item 5): adopted on the host path.
-            resolve_adopting_entry(
-                arg_scope,
-                &args[1],
-                crate::host_type::json_entry(),
-                &mut AggCtx::Forbidden,
-                ptypes,
-            )?
-        };
-        if !(matches!(
-            (&dt, jsonb),
-            (ResolvedType::Jsonb, true) | (ResolvedType::Null, _)
-        ) || (!jsonb && dt.is_json()))
-        {
+        // json and jsonb are their entries (builtin-registration.md §3.6 item 5): adopted on the
+        // host path.
+        let (doc, dt) = resolve_adopting_entry(
+            arg_scope,
+            &args[1],
+            if jsonb {
+                crate::host_type::jsonb_entry()
+            } else {
+                crate::host_type::json_entry()
+            },
+            &mut AggCtx::Forbidden,
+            ptypes,
+        )?;
+        if !(dt == ResolvedType::Null || (jsonb && dt.is_jsonb()) || (!jsonb && dt.is_json())) {
             return Err(no_func_overload(name));
         }
         let table = Box::new(Table {
@@ -448,17 +431,16 @@ impl Engine {
             },
         };
         // The context item (json / jsonb / text, coerced to a jsonb document at eval).
-        let (rctx, ctx_ty) = resolve(
+        let (rctx, ctx_ty) = resolve_under(
             &arg_scope,
             &jt.ctx,
-            Some(ScalarType::Jsonb),
+            &ResolvedType::jsonb(),
             &mut AggCtx::Forbidden,
             ptypes,
         )?;
-        if !matches!(
-            ctx_ty,
-            ResolvedType::Jsonb | ResolvedType::Text | ResolvedType::Null
-        ) && !ctx_ty.is_json()
+        if !matches!(ctx_ty, ResolvedType::Text | ResolvedType::Null)
+            && !ctx_ty.is_json()
+            && !ctx_ty.is_jsonb()
         {
             return Err(EngineError::new(
                 SqlState::DatatypeMismatch,

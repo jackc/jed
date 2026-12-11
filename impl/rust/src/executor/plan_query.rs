@@ -1678,9 +1678,9 @@ impl Engine {
         // Second pass: note each column's bind parameters at the unified column type. A column with
         // no scalar type (all NULL/param) passes `None` — the parameter stays untyped (42P18).
         for (ci, params_here) in col_params.iter().enumerate() {
-            let hint = scalar_for_param_hint(&col_types[ci]);
+            let hint = values_param_type(&col_types[ci]);
             for &idx0 in params_here {
-                ptypes.note(idx0, hint)?;
+                ptypes.note_col(idx0, hint.clone())?;
             }
         }
         // PostgreSQL names a VALUES relation's columns column1, column2, … ; the derived table's

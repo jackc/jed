@@ -51,7 +51,7 @@ import {
   typeCanonicalName,
   typeHostEntry,
 } from "./types.ts";
-import { parseHost, parseTypeInput, rtIsBytea } from "./host_type.ts";
+import { parseHost, parseTypeInput, rtInClass, rtIsBytea } from "./host_type.ts";
 import {
   setBoolInputHook,
   setDecimalIntervalHooks,
@@ -500,9 +500,10 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   }
   // jsonb IS comparable — PostgreSQL's total btree order (spec/design/json.md §5) — but only with
   // another jsonb (or a bare NULL). jsonb vs any other family is 42804 (jed's cross-family
-  // convention, like uuid/bytea/range; a documented divergence from PG's 42883).
-  const jsonbL = lt.kind === "jsonb";
-  const jsonbR = rt.kind === "jsonb";
+  // convention, like uuid/bytea/range; a documented divergence from PG's 42883). The rule is the
+  // jsonb class's, which no host type may claim (layout-classes.md §13.7 7j item 5).
+  const jsonbL = rtInClass(lt, "jsonb");
+  const jsonbR = rtInClass(rt, "jsonb");
   if (jsonbL || jsonbR) {
     if ((jsonbL && jsonbR) || (jsonbL && rt.kind === "null") || (lt.kind === "null" && jsonbR)) {
       return;
@@ -699,11 +700,10 @@ export function ctxOf(t: ResolvedType): ScalarType | null {
   if (t.kind === "date") return "date";
   // A time sibling offers its type so a string literal parses as a time (time.md §5).
   if (t.kind === "time") return "time";
-  // A jsonb/jsonpath sibling offers its type so a string literal parses as that type.
-  if (t.kind === "jsonb") return "jsonb";
+  // A jsonpath sibling offers its type so a string literal parses as that type.
   if (t.kind === "jsonpath") return "jsonpath";
   // A preloaded type offers its scalar member, so a sibling literal or ARRAY[…] adapts to it as to a
-  // built-in type (host-types.md §2.2); a scalarless one (uuid, bytea, json) and a registered host
+  // built-in type (host-types.md §2.2); a scalarless one (uuid, bytea, json, jsonb) and a registered host
   // type offer none, a sibling adopting it through the host path.
   if (t.kind === "host") return t.t.preloaded() ? t.t.scalar : null;
   return null;
@@ -1141,10 +1141,6 @@ export function coerceStringLiteral(
         node: { kind: "constInterval", value: parseIntervalTypmod(s, temporal) },
         type: { kind: "interval" },
       };
-    case "jsonb":
-      // `jsonb '…'` / CAST('…' AS jsonb) — parse + canonicalize (numbers→decimal, keys deduped +
-      // sorted — §2); malformed → 22P02.
-      return { node: { kind: "constJsonb", value: jsonbIn(s) }, type: { kind: "jsonb" } };
     case "jsonpath":
       // `'…'::jsonpath` / `jsonpath '…'` — compile (P1a structural subset) + store the canonical
       // normalized text. Malformed → 42601; an unsupported (valid-PG) construct → 0A000.
@@ -1647,7 +1643,6 @@ export function requireBool(t: ResolvedType, msg: string): void {
     t.kind === "interval" ||
     t.kind === "date" ||
     t.kind === "time" ||
-    t.kind === "jsonb" ||
     t.kind === "jsonpath" ||
     t.kind === "range" ||
     t.kind === "host"

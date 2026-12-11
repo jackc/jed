@@ -46,10 +46,6 @@ pub enum ScalarType {
     /// Reuses timestamp's calendar core; stored as a 4-byte order-preserving i32 body (type
     /// code 16). A key this slice (the i32 key encoding is exercised, like timestamp).
     Date,
-    /// Canonicalized binary JSON (spec/design/json.md §2): parsed to a tagged-node tree (numbers
-    /// exact `Decimal`, object keys deduped last-wins + sorted), stored compactly. On-disk type
-    /// code 19. Variable-width; comparable by PG's total btree order (§5); not a key this slice.
-    Jsonb,
     /// A compiled SQL/JSON path (spec/design/jsonpath.md, slice P1a): a first-class scalar
     /// (reserved type code 20), built from a `'…'::jsonpath` literal. NOT comparable (PG ships no
     /// opclass — `42883`), and storable from format v75 (jsonpath.md §1): the value, held and stored,
@@ -78,6 +74,14 @@ pub enum ScalarType {
     /// its layout row is the class's own (layout.rs).
     #[doc(hidden)]
     CarrierVarbytes,
+    /// No type: the storage carrier of the `jsonb` layout class (json.md §2: the canonical
+    /// tagged-node tree, compared by PostgreSQL's total jsonb order), the scalar a use stores through
+    /// when it stores in that class — the preloaded `jsonb`'s, whose values keep their inline kind
+    /// ([`crate::Value::Jsonb`]; builtin-registration.md §3.6 item 5). As
+    /// [`ScalarType::CarrierVarbytes`], it names no type and no name resolves to it; its layout row
+    /// is the class's own (layout.rs).
+    #[doc(hidden)]
+    CarrierJsonb,
 }
 
 /// The width [`ScalarType::CarrierBytes`]'s layout row answers (`bytes(16)`): a `bytes(n)` use of
@@ -101,13 +105,13 @@ impl ScalarType {
             ScalarType::Float32 => "f32",
             ScalarType::Float64 => "f64",
             ScalarType::Date => "date",
-            ScalarType::Jsonb => "jsonb",
             ScalarType::JsonPath => "jsonpath",
             ScalarType::Bpchar => "bpchar",
             ScalarType::Time => "time",
             // A class carrier is no type; its name is its class's.
             ScalarType::CarrierBytes => "bytes",
             ScalarType::CarrierVarbytes => "varbytes",
+            ScalarType::CarrierJsonb => "jsonb",
         }
     }
 
@@ -129,14 +133,14 @@ impl ScalarType {
             ScalarType::Float32 => "float4_ops",
             ScalarType::Float64 => "float8_ops",
             ScalarType::Date => "date_ops",
-            ScalarType::Jsonb => "jsonb_ops",
             ScalarType::Bpchar => "bpchar_ops",
             ScalarType::Time => "time_ops",
             // A class carrier names no type and so no class; `uuid_ops` and `bytea_ops` are named
             // by the scalarless types themselves (builtin-registration.md §3.6 item 5).
-            ScalarType::JsonPath | ScalarType::CarrierBytes | ScalarType::CarrierVarbytes => {
-                return None;
-            }
+            ScalarType::JsonPath
+            | ScalarType::CarrierBytes
+            | ScalarType::CarrierVarbytes
+            | ScalarType::CarrierJsonb => return None,
         })
     }
 
@@ -168,7 +172,6 @@ impl ScalarType {
             "f32" | "real" | "float4" => Some(ScalarType::Float32),
             "f64" | "double precision" | "float" | "float8" => Some(ScalarType::Float64),
             "date" => Some(ScalarType::Date),
-            "jsonb" => Some(ScalarType::Jsonb),
             "jsonpath" => Some(ScalarType::JsonPath),
             // The unbounded blank-padded type (bpchar.md §1). The `char` / `character` / `nchar`
             // spellings are type-grammar keywords the parser turns into `bpchar` with a length, so
@@ -217,7 +220,15 @@ impl ScalarType {
     /// Whether this is a layout class's storage carrier, which names no type (builtin-registration.md
     /// §3.6 item 5).
     pub(crate) fn is_carrier(self) -> bool {
-        matches!(self, ScalarType::CarrierBytes | ScalarType::CarrierVarbytes)
+        matches!(
+            self,
+            ScalarType::CarrierBytes | ScalarType::CarrierVarbytes | ScalarType::CarrierJsonb
+        )
+    }
+
+    /// Whether this is the `jsonb` class's storage carrier: a `jsonb` column's scalar.
+    pub(crate) fn is_jsonb_carrier(self) -> bool {
+        matches!(self, ScalarType::CarrierJsonb)
     }
 
     /// Whether this is the zoneless `timestamp` type.
@@ -245,11 +256,6 @@ impl ScalarType {
         matches!(self, ScalarType::Time)
     }
 
-    /// Whether this is the canonicalized-binary `jsonb` type.
-    pub fn is_jsonb(self) -> bool {
-        matches!(self, ScalarType::Jsonb)
-    }
-
     /// Whether this is the compiled SQL/JSON path type `jsonpath`.
     pub fn is_jsonpath(self) -> bool {
         matches!(self, ScalarType::JsonPath)
@@ -257,13 +263,13 @@ impl ScalarType {
 
     /// Whether this scalar has an order-preserving **key** encoding (spec/design/encoding.md §2): a
     /// scalar with an equality (`json` and `jsonpath` have none and so no key, layout-classes.md
-    /// §13.3 item 4), except `jsonb`, whose key is authored but deferred (§2.13) — kept by name
-    /// (layout-classes.md §13.7 7j item 3). Used by the composite key gate (§2.15) and the
+    /// §13.3 item 4), except the `jsonb` class's, whose key is authored but deferred (§2.13) — kept
+    /// by name of the class (layout-classes.md §13.7 7j item 3). Used by the composite key gate (§2.15) and the
     /// container-element gates — a composite field or an array element of a non-keyable scalar
     /// makes the whole key `0A000`. Mirrors the `Type`-level
     /// [`is_keyable_scalar`](crate::executor::is_keyable_scalar).
     pub fn is_keyable(self) -> bool {
-        self.has_equality() && self != ScalarType::Jsonb
+        self.has_equality() && !self.is_class(crate::layout_gen::LayoutClass::Jsonb)
     }
 
     /// Whether this is the `f32` (binary32) type.
@@ -331,6 +337,7 @@ impl ScalarType {
             | ScalarType::Decimal
             | ScalarType::CarrierVarbytes
             | ScalarType::CarrierBytes
+            | ScalarType::CarrierJsonb
             | ScalarType::Timestamp
             | ScalarType::Timestamptz
             | ScalarType::Interval
@@ -338,7 +345,6 @@ impl ScalarType {
             | ScalarType::Float64
             | ScalarType::Date
             | ScalarType::Time
-            | ScalarType::Jsonb
             | ScalarType::JsonPath => {
                 unreachable!(
                     "text/boolean/decimal/bytea/uuid/timestamp/interval/float/date/json/jsonb have no integer range"
@@ -359,6 +365,7 @@ impl ScalarType {
             | ScalarType::Decimal
             | ScalarType::CarrierVarbytes
             | ScalarType::CarrierBytes
+            | ScalarType::CarrierJsonb
             | ScalarType::Timestamp
             | ScalarType::Timestamptz
             | ScalarType::Interval
@@ -366,7 +373,6 @@ impl ScalarType {
             | ScalarType::Float64
             | ScalarType::Date
             | ScalarType::Time
-            | ScalarType::Jsonb
             | ScalarType::JsonPath => {
                 unreachable!(
                     "text/boolean/decimal/bytea/uuid/timestamp/interval/float/date/json/jsonb have no integer range"
@@ -394,12 +400,12 @@ impl ScalarType {
             | ScalarType::Decimal
             | ScalarType::CarrierVarbytes
             | ScalarType::CarrierBytes
+            | ScalarType::CarrierJsonb
             | ScalarType::Timestamp
             | ScalarType::Timestamptz
             | ScalarType::Interval
             | ScalarType::Date
             | ScalarType::Time
-            | ScalarType::Jsonb
             | ScalarType::JsonPath => {
                 unreachable!(
                     "text/boolean/decimal/bytea/uuid/timestamp/interval/date/json/jsonb have no promotion rank"
@@ -414,7 +420,7 @@ impl ScalarType {
     }
 
     /// Every scalar member (no class carrier), for exhaustive iteration.
-    pub const fn all() -> [ScalarType; 16] {
+    pub const fn all() -> [ScalarType; 15] {
         [
             ScalarType::Int16,
             ScalarType::Int32,
@@ -428,7 +434,6 @@ impl ScalarType {
             ScalarType::Float32,
             ScalarType::Float64,
             ScalarType::Date,
-            ScalarType::Jsonb,
             ScalarType::JsonPath,
             ScalarType::Bpchar,
             ScalarType::Time,
@@ -437,7 +442,7 @@ impl ScalarType {
 
     /// How many scalars there are, the class carriers included: the size of a table indexed by
     /// discriminant (the carriers are last).
-    pub(crate) const COUNT: usize = ScalarType::all().len() + 2;
+    pub(crate) const COUNT: usize = ScalarType::all().len() + 3;
 }
 
 /// A decimal column's type modifier — `numeric(precision, scale)`. `precision >= 1`; an
@@ -843,7 +848,8 @@ impl Type {
         };
         h.layout.custom_key() && h.entry.as_ref().is_none_or(|e| e.key.is_none())
     }
+    /// Whether this is the `jsonb` type, its preloaded entry (builtin-registration.md §3.6 item 5).
     pub fn is_jsonb(&self) -> bool {
-        matches!(self, Type::Scalar(s) if s.is_jsonb())
+        matches!(self, Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.is_jsonb()))
     }
 }
