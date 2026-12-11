@@ -230,9 +230,14 @@ a follow-on). Such a type takes a typmod (§2.5) in its lane form (`WithFloatTyp
 session input of its own, and no GiST opclass of its own (`22023`, `22023`, `22023`, `0A000`). A
 type naming `decimal_io` or `interval_io` (§2) takes the codec's typmod: `numeric`'s `(p,s)` with
 its rounding and `22003`, interval's precision `(p)` (a host type name takes no field qualifier).
-A `decimal`-class column stores by the class's variable-width codec, never `numeric(p,s)`'s fixed
-slot (decimal.md §6a), so its bytes follow from the directory entry alone (§9). It is not the
-built-in type of its class (§2.2's last item).
+A `decimal`-class column stores by the class's variable-width codec, except that a type naming
+`decimal_io` — whose typmod is `numeric(p,s)`'s packing — takes `numeric(p,s)`'s fixed-width slot
+(decimal.md §6a) for a table column declared `(p,s)` with `p ≤ 38`, by `numeric(p,s)`'s rule
+(`format_version` 89, [builtin-registration.md §7](builtin-registration.md) step 7f). The type
+directory records which packing a type uses (§8, `flags` bit 7), so a column's bytes still follow from
+its directory entry and its typmod alone, and a file opened without the registration decodes them
+(§9); a type with a typmod of its own keeps the variable-width codec. It is not the built-in type of
+its class (§2.2's last item).
 
 ### 2.2 Preloaded types
 
@@ -1164,9 +1169,12 @@ bits 0, 1 and 2 (`0x07`: custom equality, order and key), a non-comparable type 
 (`0x18`: not equatable, not orderable); a class type sets none of them. Bit 5 is set when pairs follow:
 the class of each typmod the file's references use whose class differs from the entry's (the class
 rule, §2.5 and below). A reference's typmod is what `typmod_in` returned (§2.5), never below `−1`.
-Bit 7 is `0`. A class a host may not
+Bit 7 (`format_version` 89) is set when a `decimal`-class type names `decimal_io`: its typmod is
+`numeric(p,s)`'s packing, and a table column declared with one stores in `numeric(p,s)`'s fixed-width
+slot (§2.1); a registration that differs in it is a different layout (§9). A class a host may not
 claim, a width outside `1 … 255`, a set of bits 0–4 other than those three, either kind on a class
-other than `varbytes`, bit 7, bit 6 on a class other than `varbytes` and `bytes` (through v82, on an integer or `bool`
+other than `varbytes`, bit 7 on a class other than `decimal` (or a reference to such a type whose
+typmod is not a `numeric(p,s)` packing), bit 6 on a class other than `varbytes` and `bytes` (through v82, on an integer or `bool`
 class), pairs on a custom-key,
 non-comparable or GiST type, a negative typmod, or a bad name or component is `XX001`.
 
@@ -1181,8 +1189,8 @@ codec, a fixed `n`-byte leaf slot, and the `n` bytes as its key with no framing,
 from the leaf as a `uuid` key is (`bytes(16)` is exactly `uuid`). `bytes(2)`, `bytes(4)`
 and `bytes(8)` also take the base-plus-offset regions (kinds 1 and 6), reading the body as the
 `i16`, `i32` or `i64` it would encode. `float32`, `float64`, `decimal`, `interval` and `jsonb`
-(`format_version` 83) are `f32`, `f64`, `decimal` (its variable-width codec: a host type has no
-`numeric(p,s)` slot), `interval` and `jsonb`; a decoded value outside a stored range (a type
+(`format_version` 83) are `f32`, `f64`, `decimal` (its variable-width codec, or from `format_version`
+89 `numeric(p,s)`'s slot for a bit-7 type's table column declared `(p,s)`), `interval` and `jsonb`; a decoded value outside a stored range (a type
 naming `time_io`, or registered `WithStoredRange`, §2) is `XX001`. A GiST component bound over a host column is §7.1's when
 the type registers an opclass, and the scalar `=` opclass's bound of its class otherwise. The
 `host_inet_table`, `host_layouts_table`, `host_bool_table`, `bool_bits_table`,

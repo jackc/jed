@@ -533,7 +533,13 @@ type hostTypeEntry struct {
 	width     uint8
 	// gistFlag is a placeholder's recorded descriptor bit 6 (the type registers its own GiST
 	// opclass); a registered entry answers from gist (ownGist).
-	gistFlag   bool
+	gistFlag bool
+	// decPack is the type directory's flags bit 7 (builtin-registration.md §7 step 7f): a decimal-class
+	// host type that names decimal_io, so its typmod is numeric(p,s)'s packing and a table column
+	// declared with one takes numeric(p,s)'s fixed-width slot (storeColType). A registered entry sets
+	// it from its codec, a placeholder from its recorded descriptor, so the slot decodes without the
+	// registration (host-types.md §9).
+	decPack    bool
 	intInput   HostIntInput
 	intOutput  HostIntOutput
 	boolInput  HostBoolInput
@@ -860,7 +866,7 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 		// timestamptz_io's zone input, and its session output, rendering in the session zone;
 		// time_io's stored range (A-3); a float, decimal, interval or jsonb codec's input and output
 		// in its class's lane, with decimal_io's numeric(p,s) and interval_io's precision (and its
-		// typmod input, and decimal_io's slot width by typmod).
+		// typmod input, and decimal_io's slot width by typmod, decPack).
 		e.typmodIn, e.typmodOut, e.intTypmodApply = c.hostTypmodIn, c.hostTypmodOut, c.hostIntTypmodApply
 		if c.row.sessionInput {
 			e.zoneInput, e.zoneOutput = c.zoneInput, true
@@ -870,6 +876,9 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 		}
 		e.classInput, e.classOutput = c.hostClassInput, c.hostClassOutput
 		e.classTypmodApply, e.classTypmodInput = c.hostClassTypmodApply, c.hostClassTypmodInput
+		// decimal_io's typmod is numeric(p,s)'s packing, recorded in the type directory (flags bit 7),
+		// so a column declared with one takes numeric(p,s)'s fixed-width slot (§7 step 7f).
+		e.decPack = c.row.typmod == "decimal"
 		return e
 	}
 	e.floatInput, e.floatOutput = c.floatInput, c.floatOutput
@@ -1159,7 +1168,7 @@ var (
 func (e *hostTypeEntry) clone() *hostTypeEntry {
 	return &hostTypeEntry{
 		name: e.name, componentID: e.componentID, component: e.component, version: e.version, input: e.input,
-		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, kind: e.kind, key: e.key, intInput: e.intInput, intOutput: e.intOutput,
+		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, decPack: e.decPack, kind: e.kind, key: e.key, intInput: e.intInput, intOutput: e.intOutput,
 		boolInput: e.boolInput, boolOutput: e.boolOutput, floatInput: e.floatInput, floatOutput: e.floatOutput,
 		stringInput: e.stringInput, stringOutput: e.stringOutput, valueKind: e.valueKind, jsonbInput: e.jsonbInput, jsonbOutput: e.jsonbOutput,
 		sessionInput: e.sessionInput, castIdentityBare: e.castIdentityBare,
@@ -1394,6 +1403,9 @@ type hostTypeRef struct {
 	// Gist is the descriptor's flags bit 6 (hostFlagGist): the type registers its own GiST opclass, so a GiST index
 	// over it keeps the host bound codec rather than the scalar `=` opclass's (§7, §8).
 	Gist bool
+	// DecPack is the descriptor's flags bit 7 (hostFlagDecPack): a decimal-class type naming
+	// decimal_io, whose typmod is numeric(p,s)'s packing (builtin-registration.md §7 step 7f).
+	DecPack bool
 	// Kind is the descriptor's flags bits 0–4 (hostKindClass, hostKindCustomKey or
 	// hostKindNotComparable; host-types.md §2.3).
 	Kind uint8
@@ -1429,7 +1441,7 @@ func hostT(e *hostTypeEntry) dataType {
 	if r := scalarlessRef(e); r != nil {
 		return dataType{Host: r, Scalar: scalarNone}
 	}
-	return dataType{Host: &hostTypeRef{Name: e.name, ComponentID: e.componentID, Version: e.version, ClassCode: e.classCode, Width: e.width, Gist: e.ownGist(), Kind: e.kind, entry: e}, Scalar: scalarNone}
+	return dataType{Host: &hostTypeRef{Name: e.name, ComponentID: e.componentID, Version: e.version, ClassCode: e.classCode, Width: e.width, Gist: e.ownGist(), DecPack: e.decPack, Kind: e.kind, entry: e}, Scalar: scalarNone}
 }
 
 // hostColType is a host type's storage type: its class's carrier scalar for every byte rule
@@ -1510,7 +1522,7 @@ func (t dataType) unavailableHost(comp func(string) *compositeType) *hostTypeEnt
 	case t.Host != nil:
 		if t.Host.entry == nil || t.Host.entry.unavailable != "" {
 			if t.Host.entry == nil {
-				return &hostTypeEntry{name: t.Host.Name, classCode: t.Host.ClassCode, width: t.Host.Width, gistFlag: t.Host.Gist, kind: t.Host.Kind, unavailable: "it is not registered"}
+				return &hostTypeEntry{name: t.Host.Name, classCode: t.Host.ClassCode, width: t.Host.Width, gistFlag: t.Host.Gist, decPack: t.Host.DecPack, kind: t.Host.Kind, unavailable: "it is not registered"}
 			}
 			return t.Host.entry
 		}
@@ -2471,7 +2483,7 @@ func hostClassCarrier(c layoutClass) scalarType {
 
 // sameLayout reports whether two entries record the same class, width and GiST flag (§9).
 func (e *hostTypeEntry) sameLayout(o *hostTypeEntry) bool {
-	return e.classCode == o.classCode && e.width == o.width && e.ownGist() == o.ownGist()
+	return e.classCode == o.classCode && e.width == o.width && e.ownGist() == o.ownGist() && e.decPack == o.decPack
 }
 
 // ownGist reports whether the type registers its own GiST opclass: the descriptor's flags bit 6.
@@ -3339,7 +3351,7 @@ func (r *hostRegistry) hostType(name string) *hostTypeEntry {
 // (host-types.md §9). Placeholders are cached so every reference to one identity shares one entry.
 func (r *hostRegistry) bindType(ref *hostTypeRef) *hostTypeEntry {
 	if r == nil {
-		return &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, kind: ref.Kind, unavailable: "it is not registered"}
+		return &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, decPack: ref.DecPack, kind: ref.Kind, unavailable: "it is not registered"}
 	}
 	e := r.hostType(ref.Name)
 	// The class a use records is its typmod's under the type's class rule, else the registered class
@@ -3354,11 +3366,11 @@ func (r *hostRegistry) bindType(ref *hostTypeRef) *hostTypeEntry {
 		}
 		useCode, useWidth, useOK = e.useClass(tm)
 	}
-	identical := e != nil && e.componentID == ref.ComponentID && e.version == ref.Version && useOK && useCode == ref.ClassCode && useWidth == ref.Width && e.ownGist() == ref.Gist && e.kind == ref.Kind
+	identical := e != nil && e.componentID == ref.ComponentID && e.version == ref.Version && useOK && useCode == ref.ClassCode && useWidth == ref.Width && e.ownGist() == ref.Gist && e.decPack == ref.DecPack && e.kind == ref.Kind
 	if identical && (ref.Typmod == nil || e.hasTypmod()) {
 		return e
 	}
-	key := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%t\x00%d\x00%t", ref.Name, ref.ComponentID, ref.Version, ref.ClassCode, ref.Width, ref.Gist, ref.Kind, ref.Typmod != nil)
+	key := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%t\x00%t\x00%d\x00%t", ref.Name, ref.ComponentID, ref.Version, ref.ClassCode, ref.Width, ref.Gist, ref.DecPack, ref.Kind, ref.Typmod != nil)
 	r.ph.mu.Lock()
 	defer r.ph.mu.Unlock()
 	if p := r.ph.m[key]; p != nil {
@@ -3374,12 +3386,12 @@ func (r *hostRegistry) bindType(ref *hostTypeRef) *hostTypeEntry {
 			useCode, useWidth = e.classCode, e.width
 		}
 		reason = fmt.Sprintf("the database was written with layout %s, but layout %s is registered",
-			hostLayoutName(ref.ClassCode, ref.Width, ref.Gist, ref.Kind), hostLayoutName(useCode, useWidth, e.ownGist(), e.kind))
+			hostLayoutName(ref.ClassCode, ref.Width, ref.Gist, ref.Kind)+decPackName(ref.DecPack), hostLayoutName(useCode, useWidth, e.ownGist(), e.kind)+decPackName(e.decPack))
 	} else if e != nil {
 		reason = fmt.Sprintf("the database was written with component %q version %d, but component %q version %d is registered",
 			ref.ComponentID, ref.Version, e.componentID, e.version)
 	}
-	p := &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, kind: ref.Kind, unavailable: reason}
+	p := &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, decPack: ref.DecPack, kind: ref.Kind, unavailable: reason}
 	if r.ph.m == nil {
 		r.ph.m = map[string]*hostTypeEntry{}
 	}
@@ -3470,9 +3482,23 @@ func (r *hostRegistry) typeNames() []string {
 
 // hostFlagGist is a type directory entry's flags bit 6: the type registers its own GiST opclass, so a
 // GiST index over it uses the host bound codec, not the scalar `=` opclass's (layout-classes.md §9,
-// host-types.md §8). Bits 0–4 are the kind (hostKindMask, §2.3), bit 5 the class-rule pairs; bit 7
-// reads as XX001.
+// host-types.md §8). Bits 0–4 are the kind (hostKindMask, §2.3), bit 5 the class-rule pairs, bit 7
+// hostFlagDecPack.
 const hostFlagGist = 0x40
+
+// hostFlagDecPack is a type directory entry's flags bit 7 (format v89; builtin-registration.md §7 step
+// 7f): a decimal-class host type naming decimal_io, so its typmod is numeric(p,s)'s packing and a table
+// column declared with one stores in numeric(p,s)'s 2-, 4-, 8- or 16-byte slot. XX001 on any other
+// class or on a preloaded entry.
+const hostFlagDecPack = 0x80
+
+// decPackName is the part of a recorded layout's message name bit 7 adds.
+func decPackName(decPack bool) string {
+	if decPack {
+		return " with numeric(p,s) slots"
+	}
+	return ""
+}
 
 // hostKindOK reports a recorded kind legal on class code: class on any class, a custom key or not
 // comparable on varbytes only (host-types.md §8).

@@ -28,7 +28,13 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 88 # v88: host GIN opclasses — a GIN index may key a column of a host type that is not an
+VERSION = 89 # v89: a fixed-width slot for a decimal-class host column — a type directory entry's flags
+# bit 7 marks a decimal-class host type naming decimal_io, whose typmod is numeric(p,s)'s packing
+# (p << 16 | s), and a table column declared with one stores in numeric(p,s)'s 2-, 4-, 8- or 16-byte
+# slot, exactly as numeric(p,s) does; bit 7 on another class or a preloaded entry, or such a use's
+# typmod that is not a numeric(p,s) packing, is invalid (format.md; ../design/builtin-registration.md
+# §7 step 7f). A fixture marks the type `dec_pack: true` and declares the use `money2(8,2)`.
+# v88: host GIN opclasses — a GIN index may key a column of a host type that is not an
 # array through the type's own GIN opclass (builtin-registration.md §7 step 7e), recorded as a v86
 # opclass dependency (index_flags bit6, now legal on GIN); its posting prefix is [column tag] ‖ the
 # terminated escape of each term's first 128 bytes, no category byte.
@@ -797,13 +803,16 @@ end
 # §2.5): typmod → [cls, width], the class a use with that typmod records and stores in; `cls`/`width`
 # are then the class of a use without one. A use's hash (host_type_of) carries the use's class and no
 # rule.
-def htype(name, component, version = 0, cls: 0, width: nil, gist: false, kind: 0, typmod: nil, rule: nil)
+#
+# `dec_pack` (v89) marks a decimal-class type naming decimal_io: its typmod is numeric(p,s)'s packing, and
+# a table column declared with one takes numeric(p,s)'s fixed-width slot (directory flags bit 7).
+def htype(name, component, version = 0, cls: 0, width: nil, gist: false, kind: 0, typmod: nil, rule: nil, dec_pack: false)
   { name: name, component: component, version: version, cls: cls, width: width, gist: gist, kind: kind,
-    typmod: typmod }.merge(rule ? { rule: rule } : {})
+    typmod: typmod, dec_pack: dec_pack }.merge(rule ? { rule: rule } : {})
 end
 
 # The fields of a use's descriptor (htype's, without a rule).
-HTYPE_FIELDS = %i[name component version cls width gist kind typmod].freeze
+HTYPE_FIELDS = %i[name component version cls width gist kind typmod dec_pack].freeze
 
 HOST_KIND_CUSTOM_KEY = 0x07
 HOST_KIND_NOT_COMPARABLE = 0x18
@@ -814,8 +823,9 @@ HOST_CLASS_BYTES = 7
 HOST_INT_CLASSES = { 2 => "i16", 3 => "i32", 4 => "i64" }.freeze
 # v83: the classes whose host values are the built-in value of the class (f32, f64, interval, decimal,
 # jsonb) — a host type of one takes every byte rule of that built-in type (decimal's variable-width
-# codec: a host column never has a fixed slot), and none takes a class rule or its own GiST opclass
-# (builtin-registration.md §7 step 6c item 6d).
+# codec; from v89 a table column of a type naming decimal_io declared with a typmod takes numeric(p,s)'s
+# fixed slot, `dec_pack`), and none takes a class rule or its own GiST opclass (builtin-registration.md
+# §7 step 6c item 6d, step 7f).
 HOST_CARRIED_CLASSES = { 5 => "f32", 6 => "f64", 8 => "interval", 9 => "decimal", 10 => "jsonb" }.freeze
 
 HOST_TYPES = { "inet" => htype("inet", "jed.example/inet", gist: true),
@@ -836,7 +846,7 @@ HOST_TYPES = { "inet" => htype("inet", "jed.example/inet", gist: true),
                # lapse (interval_io), doc (jsonb_io) — and tod (time_io, int64).
                "celsius" => htype("celsius", "jed.example/layouts", cls: 6),
                "kelvin" => htype("kelvin", "jed.example/layouts", cls: 5),
-               "money2" => htype("money2", "jed.example/layouts", cls: 9),
+               "money2" => htype("money2", "jed.example/layouts", cls: 9, dec_pack: true),
                "lapse" => htype("lapse", "jed.example/layouts", cls: 8),
                "doc" => htype("doc", "jed.example/layouts", cls: 10),
                "tod" => htype("tod", "jed.example/layouts", cls: 4),
@@ -855,6 +865,13 @@ HOST_TYPES = { "inet" => htype("inet", "jed.example/inet", gist: true),
 # bounded, step64, tag and scaled, host-types.md §11.1); nil for any other string. A use with a typmod
 # takes its type's class rule's class (a decoded type's: the class its uses with that typmod record).
 def host_type_of(type, htypes = HOST_TYPES)
+  if type =~ /\A([a-z_][a-z0-9_]*)\((\d+),(-?\d+)\)\z/
+    # A type naming decimal_io (v89): `name(p,s)`, numeric's packing p << 16 | s.
+    h = htypes[Regexp.last_match(1)] or return nil
+    raise "host type #{h[:name]} takes no (p,s) typmod" unless h[:dec_pack]
+
+    return h.slice(*HTYPE_FIELDS).merge(typmod: (Regexp.last_match(2).to_i << 16) | (Regexp.last_match(3).to_i & 0xFFFF))
+  end
   if type =~ /\A([a-z_][a-z0-9_]*)\((\d+)\)\z/
     h = htypes[Regexp.last_match(1)] or return nil
     n = Regexp.last_match(2).to_i
@@ -872,13 +889,19 @@ def host_type_of(type, htypes = HOST_TYPES)
 end
 
 # A decoded host use's type string: the name, with `(typmod)` when the use carries one (v70).
-def host_use_name(h) = h[:typmod] ? "#{h[:name]}(#{h[:typmod]})" : h[:name]
+def host_use_name(h)
+  return h[:name] unless h[:typmod]
+  return "#{h[:name]}(#{h[:typmod] >> 16},#{[h[:typmod] & 0xFFFF].pack('n').unpack1('s>')})" if h[:dec_pack]
+
+  "#{h[:name]}(#{h[:typmod]})"
+end
 
 # A custom-key host type's key (host-types.md §2.3), by name: the layouts extension's icase lowers ASCII
 # letters. Its B-tree key image is the key under bytea-terminated-escape.
 HOST_KEYS = { "icase" => ->(body) { body.b.tr("A-Z", "a-z") } }.freeze
 
 HOST_FLAG_GIST = 0x40
+HOST_FLAG_DEC_PACK = 0x80
 
 # The built-in type a host type's bytes are, by its class (host-types.md §8): bytea for varbytes, the
 # integer of an integer class, boolean for bool (v71); for bytes(n), uuid at n = 16, the integer of that width at n = 2, 4 or 8
@@ -932,7 +955,7 @@ end
 
 def register_read_host_type(h)
   name = h[:name]
-  ident = h.slice(:name, :component, :version, :gist, :kind)
+  ident = h.slice(:name, :component, :version, :gist, :kind, :dec_pack)
   prev = $read_htypes[name]
   raise "host type #{name} is recorded with two identities" if prev && prev.slice(*ident.keys) != ident
   raise "host type #{name} is recorded with classes of two lane values" if prev && host_lane_value(prev[:cls]) != host_lane_value(h[:cls])
@@ -1102,7 +1125,7 @@ def host_ident(h)
   t = HOST_TYPES[h[:name]] || h
   cls, width = dir_class(t[:cls], t[:width])
   { name: h[:name], component: h[:component], version: h[:version], cls: cls, width: width,
-    flags: (h[:gist] ? HOST_FLAG_GIST : 0) | h[:kind] }
+    flags: (h[:gist] ? HOST_FLAG_GIST : 0) | (t[:dec_pack] ? HOST_FLAG_DEC_PACK : 0) | h[:kind] }
 end
 
 # The directory of a catalog being encoded. A collecting directory records each reference's identity
@@ -1184,7 +1207,9 @@ def decode_type_dir_entry(name, body)
   end
   fb, pos = take(body, pos, 1)
   flags = fb.getbyte(0)
-  raise "type #{name}: reserved flag bit 7" if flags.anybits?(0x80)
+  # Bit 7 (v89): a decimal-class host type naming decimal_io.
+  raise "type #{name}: flag bit 7 on a class but decimal or a preloaded type" if
+    flags.anybits?(HOST_FLAG_DEC_PACK) && (cls != 9 || component.empty?)
 
   pairs = {}
   if flags.anybits?(TYPE_DIR_FLAG_PAIRS)
@@ -1241,7 +1266,7 @@ def decode_type_dir_entry(name, body)
     ![HOST_CLASS_VARBYTES, HOST_CLASS_BYTES, HOST_CLASS_BOOL, *HOST_INT_CLASSES.keys].include?(cls)
   raise "host type #{name}: class-rule pairs on a custom-key, non-comparable or GiST type" if !pairs.empty? && (kind != 0 || gist)
 
-  slot.merge(preloaded: false, gist: gist, kind: kind)
+  slot.merge(preloaded: false, gist: gist, kind: kind, dec_pack: flags.anybits?(HOST_FLAG_DEC_PACK))
 end
 
 # The directory a catalog read is decoding against (decode_catalog reads group 10 first).
@@ -1263,9 +1288,11 @@ def read_type_ref(buf, pos)
   end
 
   slot[:typmods] << typmod if typmod >= 0
+  # A use of a type naming decimal_io records numeric(p,s)'s packing (v89).
+  unpack_typmod("decimal", typmod) if slot[:dec_pack] && typmod >= 0
   cls, width = slot[:pairs].fetch(typmod, [slot[:cls], slot[:width]])
   h = htype(slot[:name], slot[:component], slot[:version], cls: cls, width: width, gist: slot[:gist], kind: slot[:kind],
-                                                           typmod: typmod >= 0 ? typmod : nil)
+                                                           typmod: typmod >= 0 ? typmod : nil, dec_pack: slot[:dec_pack])
   register_read_host_type(h)
   [host_use_name(h), { precision: nil, scale: nil, varchar_len: nil, temporal: nil }, h, pos]
 end
@@ -2466,15 +2493,19 @@ end
 # Host types of the float, decimal, interval and jsonb classes (v83, builtin-registration.md §7 step 6c
 # item 6d; host-types.md §2.1, §8), through the layouts example extension: celsius (float64) as a leading
 # primary-key member (a float key, not elided), kelvin (float32), money2 (decimal: the variable-width
-# codec, never a fixed slot), lapse(1) (interval with a precision typmod, recorded in the reference's
-# i32), doc (jsonb), tod (time_io: int64), a celsius[] element, composite fields and constant defaults,
-# with B-tree indexes on money2 and lapse. Each value is the built-in value of its class for every byte
+# codec without a typmod; v89, step 7f: money2(8,2) and money2(20,4) take numeric(p,s)'s 4- and 16-byte
+# slots, its directory entry flags bit 7), lapse(1) (interval with a precision typmod, recorded in the
+# reference's i32), doc (jsonb), tod (time_io: int64), a celsius[] element, composite fields and constant
+# defaults, with B-tree indexes on money2, money2(8,2) and lapse. Each value is the built-in value of its class for every byte
 # rule. The cores build this via
 #   CREATE TYPE lreading AS (t celsius, s lapse)
-#   CREATE TABLE t (c celsius PRIMARY KEY, k kelvin, m money2, s lapse(1), d doc, w tod, xs celsius[], r lreading)
+#   CREATE TABLE t (c celsius PRIMARY KEY, k kelvin, m money2, s lapse(1), d doc, w tod, xs celsius[], r lreading,
+#     p money2(8,2), pw money2(20,4))
 #   INSERT INTO t VALUES ('21.5', '300.25', '19.99', '1 day 1.26 seconds', '{"a": 1}', '08:00', '{1.5,NULL}',
-#     ROW('-3', '2 hours')), ('-40', NULL, '-0.004', NULL, NULL, '24:00:00', '{}', NULL)
+#     ROW('-3', '2 hours'), '12.345', '1.23456'), ('-40', NULL, '-0.004', NULL, NULL, '24:00:00', '{}', NULL,
+#     '-999999.99', NULL)
 #   CREATE INDEX t_m ON t (m)
+#   CREATE INDEX t_p ON t (p)
 #   CREATE INDEX t_s ON t (s)
 #   CREATE TABLE d (id i32 PRIMARY KEY, c celsius DEFAULT '1.5', m money2 DEFAULT '2.50',
 #     s lapse DEFAULT '1 day', j doc DEFAULT '[]')
@@ -2484,11 +2515,12 @@ HOST_CLASS_LANES_TABLE = {
   types: [ctype("lreading", [field("t", "celsius"), field("s", "lapse")])],
   tables: [{ name: "t",
              columns: [col("c", "celsius", pk: true), col("k", "kelvin"), col("m", "money2"), col("s", "lapse(1)"),
-                       col("d", "doc"), col("w", "tod"), col("xs", "celsius[]"), col("r", "lreading")],
-             indexes: [{ name: "t_m", cols: [2] }, { name: "t_s", cols: [3] }],
+                       col("d", "doc"), col("w", "tod"), col("xs", "celsius[]"), col("r", "lreading"),
+                       col("p", "money2(8,2)"), col("pw", "money2(20,4)")],
+             indexes: [{ name: "t_m", cols: [2] }, { name: "t_p", cols: [8] }, { name: "t_s", cols: [3] }],
              rows: [[21.5, 300.25, "19.99", [0, 1, 1_300_000], [:obj, [["a", [:num, "1"]]]], 28_800_000_000,
-                     [1.5, nil], [-3.0, [0, 0, 7_200_000_000]]],
-                    [-40.0, nil, "-0.004", nil, nil, 86_400_000_000, [], nil]] },
+                     [1.5, nil], [-3.0, [0, 0, 7_200_000_000]], "12.35", "1.2346"],
+                    [-40.0, nil, "-0.004", nil, nil, 86_400_000_000, [], nil, "-999999.99", nil]] },
            { name: "d", columns: [col("id", "i32", pk: true), col("c", "celsius", default: 1.5),
                                   col("m", "money2", default: "2.50"), col("s", "lapse", default: [0, 1, 0]),
                                   col("j", "doc", default: [:arr, []])],
@@ -6192,8 +6224,11 @@ end
 # The slot width of a `numeric(p,s)` column with p <= 38 (format.md v51/v61 "Fixed-width column
 # slot"): 2 bytes for p <= 4, 4 for p <= 9, 8 for p <= 18, 16 for p <= 38. nil for every other
 # column — an unconstrained `numeric`, or p >= 39, keeps the variable-width decimal codec.
+#
+# A table column of a host type naming decimal_io (v89, `dec_pack`) declared with a typmod takes the same
+# slot by the same rule over the typmod it packs (decimal_typmod).
 def fixed_decimal_width(col)
-  p = col[:precision]
+  p, = decimal_typmod(col)
   return nil unless col[:type] == "decimal" && p && p.between?(1, 38)
 
   if p <= 4 then 2
@@ -6203,13 +6238,21 @@ def fixed_decimal_width(col)
   end
 end
 
+# A decimal column's [precision, scale]: its own, or a decimal_io host use's packed typmod (v89).
+def decimal_typmod(col)
+  h = col[:host]
+  return [col[:precision], col[:scale]] unless h && h[:dec_pack] && h[:typmod]
+
+  [h[:typmod] >> 16, [h[:typmod] & 0xFFFF].pack("n").unpack1("s>")]
+end
+
 # A fixed-width decimal slot: the value's unscaled integer `value * 10^s` in the integer body of
 # the slot's width (big-endian, sign bit flipped; 16 bytes = a 128-bit integer). The value must
 # already be coerced to the column's scale: at most s fractional digits, and for a negative scale an
 # integer multiple of 10^-s (a constrained column stores only coerced values).
 def encode_fixed_decimal(col, s)
   d = parse_decimal(s)
-  scale = col[:scale] || 0
+  scale = decimal_typmod(col)[1] || 0
   raise "decimal #{s} has more than #{[scale, 0].max} fractional digits" if d[:scale] > [scale, 0].max
 
   u = if scale >= d[:scale]
@@ -6234,7 +6277,7 @@ end
 def decode_fixed_decimal(col, bytes)
   w = fixed_decimal_width(col)
   u = be_uint(bytes) - (1 << (8 * w - 1))
-  scale = col[:scale] || 0
+  scale = decimal_typmod(col)[1] || 0
   return render_decimal(u.negative?, scale, u.abs) if scale >= 0
 
   render_decimal(u.negative?, 0, u.abs * 10**-scale)

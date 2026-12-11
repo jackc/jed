@@ -288,7 +288,9 @@ negative scale or one above the precision (§2, v61) takes the slot its precisio
 contract is [../fileformat/format.md](../fileformat/format.md) *Fixed-width column slot*. This slot
 rule is the preloaded `decimal` entry's rule from typmod to stored width, which the cores read
 where they choose a column's slot ([layout-classes.md](layout-classes.md) §13.7 7h item 2, §14
-item 11).
+item 11). A host type naming the `decimal_io` codec takes the same slot by the same rule for a table
+column declared `(p,s)` (format v89, [host-types.md §2.1](host-types.md),
+[builtin-registration.md §7](builtin-registration.md) step 7f).
 
 - *Lossless:* a constrained column coerces every stored value to `(p,s)` before it is written (§2),
   so the unscaled integer and the declared scale are the whole value. `|u| < 10^p ≤ 10^38 < 2^127`

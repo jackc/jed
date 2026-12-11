@@ -793,7 +793,8 @@ type colType struct {
 	// instead of the variable-width decimal codec. Scalar stays scalarDecimal, so it is a decimal
 	// everywhere but the leaf slot — keys, comparison, coercion, and rendering are the scalar's. Set
 	// only by storeColType for a top-level column; a decimal field, element, or range bound never
-	// carries it.
+	// carries it. A decimal-class host column naming decimal_io (Host set) carries it too (v89): its
+	// slot's decoders wrap the decimal in a host value of the type (hostClassValueOf).
 	DecSlot uint8
 	// DecScale is the column scale (-1000..1000) a DecSlot column's slot is read at (meaningful only
 	// then).
@@ -873,11 +874,22 @@ func (t colType) valueType() colType {
 // (hostTypeEntry.widthOfTypmod, layout-classes.md §13.7 7h item 2), read here once per column, never
 // per value. This is the type a table's store and leaf codec hold; a type resolved for a cast, an
 // element, or a field goes through resolveColType, which never yields the fixed form.
+//
+// A decimal-class host type naming decimal_io (its directory entry's flags bit 7, hostTypeRef.DecPack;
+// builtin-registration.md §7 step 7f) takes the same slot by the same rule over its packed typmod, so
+// a host column declared money2(8,2) stores as numeric(8,2) does. Its values stay host values: the
+// slot's encoders read the carried decimal and its decoders wrap the decimal in the column's type.
 func storeColType(c *catColumn, types map[string]*compositeType, enums map[string]*enumType) colType {
 	ct := resolveColType(c.Type, types, enums)
 	if c.Decimal != nil && c.Type.IsDecimal() {
 		if w := c.Type.Host.entry.widthOfTypmod(columnTypmod(c)); w != 0 {
 			ct.DecSlot, ct.DecScale = w, c.Decimal.Scale
+		}
+	} else if h := c.Type.Host; ct.Host != nil && h != nil && h.DecPack && h.Typmod != nil {
+		if tm, ok := unpackDecimalTypmod(*h.Typmod); ok {
+			if w := decimalWidthOfTypmod(tm); w != 0 {
+				ct.DecSlot, ct.DecScale = w, tm.Decimal.Scale
+			}
 		}
 	}
 	return ct

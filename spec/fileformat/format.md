@@ -17,12 +17,30 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 88)
+## Version scope (`format_version` 89)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **89** — **a fixed-width slot for a `decimal`-class host column**
+([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7f;
+[../design/host-types.md](../design/host-types.md) §2.1, §8). A *Type directory entry*'s `flags`
+take **bit 7 `decimal_typmod`** (through v88 `XX001`): set on the entry of a `decimal`-class (`9`)
+host type that names the `decimal_io` codec, whose typmod is then `numeric(p,s)`'s packing (*Type
+reference*: `p << 16 | s`, scale as an i16), and on no other entry (bit 7 on another class or on a
+preloaded entry is `XX001`). A reference to such a type with a typmod must carry a valid packing
+(`1 ≤ p ≤ 1000`, `−1000 ≤ s ≤ 1000`; else `XX001`). A **table column** of such a type declared with a
+typmod stores exactly as `numeric(p,s)` does: the *Fixed-width column slot* of `p` (2, 4, 8 or 16
+bytes, the unscaled integer at scale `s`; `p ≥ 39` keeps the variable-width codec), with every region
+kind a `numeric(p,s)` column takes (a column of a domain over such a use too); a composite field, an
+array element and a use without a typmod keep the variable-width codec, as a `numeric(p,s)` one
+does. Since the bit is in the file, the slot decodes when the type is unregistered (host-types.md
+§9); a registration that differs in the bit (a `decimal`-class type with its own typmod) is a changed
+layout. A file with no such column differs from v88 only in that bit, the version byte and the meta
+CRC; the golden `host_class_lanes_table.jed` gains `money2(8,2)` (a 4-byte slot, B-tree-indexed) and
+`money2(20,4)` (a 16-byte slot) columns, and its `money2` entry sets bit 7.
 
 `format_version` **88** — **host GIN opclasses**
 ([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7e;
@@ -112,7 +130,7 @@ clear, and a domain check over `geo_hash`).
 non-empty component may name class `float32` (5), `float64` (6), `interval` (8), `decimal` (9) or
 `jsonb` (10), through v82 `XX001`; its values are stored, keyed and indexed exactly as the built-in
 type of that class (`f32`, `f64`, `interval`, `decimal` by its variable-width codec — a host
-`decimal`-class column takes no fixed slot — and `jsonb`), so no other byte rule changes. `flags`
+`decimal`-class column takes no fixed slot (from v89, one naming `decimal_io` does) — and `jsonb`), so no other byte rule changes. `flags`
 bit 6 (`own_gist`) is valid only on `varbytes` and `bytes` (through v82, invalid on an integer or
 `bool` class; from v86 valid on those too). An integer-class host type may carry a stored range (`time_io`'s 0 … 24:00:00, or a
 host's own): a decoded value outside it is `XX001`. No other byte changes: a file with no such type
@@ -2037,7 +2055,7 @@ and the per-use typmod:
 | `version` | u32 — the type's version; `1` for a preloaded type |
 | `class` | u8 — its layout class's `code` in [layout_classes.toml](../types/layout_classes.toml) (`varbytes` 0, `bool` 1, `int16` 2, `int32` 3, `int64` 4, `float32` 5, `float64` 6, `bytes` 7, `interval` 8, `decimal` 9, `jsonb` 10): a preloaded type's class, or a host type's registered class (the class of its uses without a typmod) |
 | `n` | u8 — **only when `class` is `7` (`bytes`)**: the width, `1 … 255` (`0` is `XX001`); `uuid`'s is `16` |
-| `flags` | u8 — bits 0–4 the kind: `0`, `0x07` (custom equality, order and key) or `0x18` (no equality, no order), on class `varbytes` only (host-types.md §2.3); bit 5 `has_pairs`; bit 6 `own_gist` (the type registers its own GiST opclass; only on `varbytes` and `bytes`, v83); bit 7 reserved, written 0 |
+| `flags` | u8 — bits 0–4 the kind: `0`, `0x07` (custom equality, order and key) or `0x18` (no equality, no order), on class `varbytes` only (host-types.md §2.3); bit 5 `has_pairs`; bit 6 `own_gist` (the type registers its own GiST opclass; only on `varbytes` and `bytes`, v83; from v86 also `bool` and the integer classes); bit 7 `decimal_typmod` (v89: a `decimal`-class host type naming `decimal_io`, whose typmod is `numeric(p,s)`'s packing and whose table columns declared with one take `numeric(p,s)`'s fixed-width slot; never on a preloaded entry) |
 | `pair_count` | u16 — **only when bit 5**: ≥ 1 |
 | per pair (×`pair_count`), ascending by `typmod`: | |
 | &nbsp;&nbsp;`typmod` | i32 — ≥ 0, strictly ascending |
@@ -2062,7 +2080,9 @@ of the catalog alone: adding the first use of a type, or removing the last, adds
 entry and renumbers the types after it, and a commit puts every entry whose bytes that changes
 (*Commit*). A catalog naming more than 65 535 scalar types is `0A000` at commit.
 
-A reader rejects as `XX001`: an unknown class code; `n` of `0`; a set bit 7; a kind other than `0`,
+A reader rejects as `XX001`: an unknown class code; `n` of `0`; bit 7 on a class other than `decimal`
+or on a preloaded entry, or a reference to a bit-7 type whose typmod is not a valid `numeric(p,s)`
+packing; a kind other than `0`,
 `0x07` or `0x18`, or a non-zero kind on a class other than `varbytes`; bit 6 on a class other than
 `varbytes` and `bytes`; pairs on a type with a non-zero kind or bit 6; bit 5 with a zero count; pair typmods negative
 or not strictly ascending; a pair whose class is the entry's class, is not a class a class rule may
@@ -2943,7 +2963,8 @@ The present-**inline-plain** body depends on the type:
   `flags=0, scale=s, ndigits=0`.
 
   **Fixed-width column slot (v51, widened in v61).** A table column declared `numeric(p,s)` with
-  `p ≤ 38` does not use that codec in its leaf region. Its slot is the value's **unscaled integer**
+  `p ≤ 38` — or (**v89**) declared `(p,s)` of a host type whose *Type directory entry* sets bit 7
+  (`decimal_io`'s packing) — does not use that codec in its leaf region. Its slot is the value's **unscaled integer**
   `u = value × 10^s` (so `|u| < 10^p`) in the **integer body** of the slot's width — 2 bytes for
   `p ≤ 4`, 4 for `p ≤ 9`, 8 for `p ≤ 18`, 16 for `19 ≤ p ≤ 38` (**v61**) — big-endian, sign-bit
   flipped, exactly the `i16`/`i32`/`i64` bytes and, at 16 bytes, the same body of a 128-bit

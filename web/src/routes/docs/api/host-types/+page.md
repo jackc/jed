@@ -158,7 +158,9 @@ the named codecs jed's own types register with — `int16_io`, `int32_io`, `int6
 is still its own type: no function, operator or cast of `date` applies to it. An unknown codec is
 `42883` at registration; a codec not offered (`text_io` or `json_io`, whose output is not defined
 for every byte string) is `0A000`. A codec with a typmod brings it: a type naming `timestamp_io`
-takes `(p)` as `timestamp` does, one naming `decimal_io` `(p,s)` as `numeric` does, and one naming
+takes `(p)` as `timestamp` does, one naming `decimal_io` `(p,s)` as `numeric` does (a table column
+declared `(p,s)` with `p` up to 38 is then stored in `numeric(p,s)`'s fixed-width slot, taking the
+same space and costs, and the file records it, so it still opens without the registration), and one naming
 `interval_io` a precision `(p)` (a host type name takes no `DAY TO SECOND` qualifier). A type
 naming `time_io` holds `time`'s values up to `24:00:00`, and a stored value past that range is
 read as a corrupt file (`XX001`). A

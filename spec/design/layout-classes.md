@@ -1410,7 +1410,9 @@ Taken with the approval of 2026-12-06. Items 2 and 4 are still open.
    its codec offered; a format change. A host value of these classes carries the class's built-in
    value, so every byte rule, comparison and estimate is the built-in's
    ([host-types.md §2.1](host-types.md)); a `decimal`-class column takes the variable-width codec,
-   not `numeric(p,s)`'s fixed slot.
+   except that one of a type naming `decimal_io` declared `(p,s)` takes `numeric(p,s)`'s fixed slot
+   (builtin-registration.md §7 step 7f, format v89, built in Go 2026-12-11; the type directory
+   records the packing).
 6. **`bytes(n)` details — decided.** `1 ≤ n ≤ 255`, and `bytes(2|4|8)` takes the
    base-plus-offset regions. No built-in type is affected by either.
 7. **On-disk byte order of lane classes — decided.** Big-endian sign-flipped bodies stay: they

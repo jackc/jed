@@ -44,7 +44,7 @@
 > element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
 > (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
 > input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
-> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`), and 7b (format v85) and 7c (format v86) are built in every core (2026-12-11; the sim's `host_persisted_generic` and `host_int_gist` knobs are on in `ddl-churn`), and 7d (format v87) and 7e (format v88) are built in every core (2026-12-11; the sim's `host_gist_exclude` and `host_gin` knobs are on in `ddl-churn`).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`), and 7b (format v85) and 7c (format v86) are built in every core (2026-12-11; the sim's `host_persisted_generic` and `host_int_gist` knobs are on in `ddl-churn`), and 7d (format v87) and 7e (format v88) are built in every core (2026-12-11; the sim's `host_gist_exclude` and `host_gin` knobs are on in `ddl-churn`), and 7f (format v89) is built in Go (2026-12-11), so step 7 is complete in Go apart from the deferred 7g.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -3334,7 +3334,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         and no class rule (`22023`), and no GiST opclass of their own (`0A000`, as the integer and
         bool classes): the float and interval classes take the scalar `=` opclass, a `decimal`
         class is `0A000` as `decimal` is. Decisions settled building it:
-          - **No fixed-width slot for a `decimal`-class column.** A `numeric(p,s)` table column's
+          - **No fixed-width slot for a `decimal`-class column** (*superseded by step 7f*, format
+            v89: the directory now records `decimal_io`'s packing, so such a column takes the slot). A `numeric(p,s)` table column's
             2/4/8/16-byte slot (format v51) is not taken by a host type naming `decimal_io`: its
             column stores by the `decimal` class's variable-width codec. The bytes of a column
             must follow from its directory entry (class, width, class-rule pairs) and its typmod
@@ -3737,6 +3738,26 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    v89). The type directory records that a host type names `decimal_io`'s typmod packing (flags bit
    7), so its `numeric(p,s)`-shaped uses take the 2/4/8/16-byte slot and a file opened without the
    registration still decodes. Golden `host_class_lanes_table.jed` changes; port.
+   - **Built in Go (2026-12-11).** As planned ([host-types.md §2.1, §8](host-types.md); format.md
+     v89). Bit 7 (`decimal_typmod`) is set on exactly the entry of a `decimal`-class host type naming
+     `decimal_io`; a type with a typmod of its own (`WithDecimalTypmod`) keeps the variable-width
+     codec, and a registration that differs from the file in the bit is a changed layout (*… written
+     with layout decimal with numeric(p,s) slots, but layout decimal is registered*). Bit 7 on another
+     class or a preloaded entry, or a reference to a bit-7 type whose typmod is not a `numeric(p,s)`
+     packing, is `XX001`. A table column (a column of a domain over such a use included) declared
+     `(p,s)` takes the slot `numeric(p,s)` takes, by `decimal_io`'s width rule; a composite field, an
+     array element and a use without a typmod do not, as for `numeric`. The values stay host values:
+     every slot encoder reads the carried decimal (a host decimal value holds the `*Decimal` a
+     `decimal` value does, so base-plus-offsets images and `storedSame` need no change), and the three
+     slot decoders (a slot body, a base-plus-offsets value, an inline body) wrap the decimal in the
+     column's type. Results, errors, plans and estimates are those of the `numeric(p,s)` column
+     beside it; only the bytes and the `page_read` cost of a scan change. The golden gains
+     `money2(8,2)` (indexed) and `money2(20,4)` columns; corpus `types/host_class_lanes_jed.test`
+     gains a section whose scan cost matches a `numeric(p,s)` table's (2-, 4-, 8- and 16-byte slots
+     and a negative scale); unit tests `host_decimal_slot_test.go` (the column class against
+     `numeric(p,s)`'s, the flag and its `XX001`s, reopen with, without and under a changed
+     registration). The sim's `host_class_lanes` knob already declares `money2(8,2)` columns, which
+     now take the slot. Rust and TypeScript not yet built (they port 6d first).
 
    **7g. Collatable host types** (§3.6 item 4). **Deferred (decided 2026-12-11**, §8 item 21, option
    (a)): nothing here is built until collation.md's nondeterministic collations and collation-aware

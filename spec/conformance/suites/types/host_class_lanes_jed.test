@@ -408,3 +408,113 @@ Scan sb
 Full scan; touched=2
 4000
 4012
+
+# ---- numeric(p,s)'s fixed-width slot -------------------------------------------------------------
+
+# A money2(p,s) table column takes numeric(p,s)'s 2-, 4-, 8- or 16-byte leaf slot (step 7f; the type
+# directory records that money2 names decimal_io), so a table of them reads the same pages, and costs
+# the same, as one of numeric(p,s) columns; a negative scale and the 16-byte slot included.
+statement ok
+CREATE TABLE fs (id i32 PRIMARY KEY, a money2(4,2), b money2(20,4), c money2(3,-2), d money2(12,3))
+
+statement ok
+INSERT INTO fs SELECT i, ((i % 9999) / 100.0)::text::money2, (i * 12345.6789)::text::money2, ((i % 999) * 100)::text::money2, (100 + i % 5)::text::money2 FROM generate_series(1, 3000) AS s(i)
+
+statement ok
+CREATE TABLE fb (id i32 PRIMARY KEY, a numeric(4,2), b numeric(20,4), c numeric(3,-2), d numeric(12,3))
+
+statement ok
+INSERT INTO fb SELECT i, (i % 9999) / 100.0, i * 12345.6789, (i % 999) * 100, 100 + i % 5 FROM generate_series(1, 3000) AS s(i)
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM fs WHERE d > money2 '103'
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+7012
+1
+Filter
+conjuncts=1
+1000
+6011
+2
+Scan fs
+Full scan; touched=1
+3000
+3011
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM fb WHERE d > 103
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+7012
+1
+Filter
+conjuncts=1
+1000
+6011
+2
+Scan fb
+Full scan; touched=1
+3000
+3011
+
+query ITTTT nosort
+SELECT count(*), max(a), min(b), max(c), max(d) FROM fs
+----
+3000
+30.00
+12345.6789
+99800
+104.000
+
+query ITTTT nosort
+SELECT count(*), max(a), min(b), max(c), max(d) FROM fb
+----
+3000
+30.00
+12345.6789
+99800
+104.000
+
+query ITTT nosort
+SELECT id, a, b, c FROM fs WHERE c = money2 '99800' ORDER BY b DESC LIMIT 3
+----
+2996
+29.96
+36987653.9844
+99800
+1997
+19.97
+24654320.7633
+99800
+998
+9.98
+12320987.5422
+99800
+
+query ITTT nosort
+SELECT id, a, b, c FROM fb WHERE c = 99800 ORDER BY b DESC LIMIT 3
+----
+2996
+29.96
+36987653.9844
+99800
+1997
+19.97
+24654320.7633
+99800
+998
+9.98
+12320987.5422
+99800
+
+query I nosort
+SELECT count(*) FROM fs JOIN fb USING (id) WHERE fs.a::text = fb.a::text AND fs.b::text = fb.b::text AND fs.c::text = fb.c::text AND fs.d::text = fb.d::text
+----
+3000

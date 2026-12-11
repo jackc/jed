@@ -30,7 +30,7 @@ type typeDirIdent struct {
 	version     uint32
 	classCode   uint8
 	width       uint8 // bytes(n)'s n; 0 for every other class
-	flags       uint8 // bits 0–4 the kind (host-types.md §2.3), bit 6 the type's own GiST opclass
+	flags       uint8 // bits 0–4 the kind (host-types.md §2.3), bit 6 the type's own GiST opclass, bit 7 decimal_io's typmod packing
 }
 
 // typeDirPair is one class-rule pair: a typmod the file's references use whose class is not the
@@ -64,6 +64,9 @@ func entryDirIdent(e *hostTypeEntry) typeDirIdent {
 	flags := e.kind
 	if e.ownGist() {
 		flags |= hostFlagGist
+	}
+	if e.decPack {
+		flags |= hostFlagDecPack
 	}
 	return typeDirIdent{name: e.name, componentID: e.componentID, version: e.version, classCode: e.classCode, width: dirWidth(e.classCode, e.width), flags: flags}
 }
@@ -277,6 +280,9 @@ func (w *typeDirWriter) typeRef(out []byte, t dataType, tm typmod) []byte {
 		flags := h.Kind
 		if h.Gist {
 			flags |= hostFlagGist
+		}
+		if h.DecPack {
+			flags |= hostFlagDecPack
 		}
 		id = typeDirIdent{name: h.Name, componentID: h.ComponentID, version: h.Version, classCode: h.ClassCode, width: dirWidth(h.ClassCode, h.Width), flags: flags}
 	}
@@ -508,8 +514,9 @@ func decodeTypeDirEntry(name string, body []byte) (*typeDirSlot, error) {
 		return bad("a host type with a built-in name or a class a host may not claim")
 	}
 	kind := flags & hostKindMask
-	if flags&0x80 != 0 || !hostKindOK(kind, code) ||
-		(flags&hostFlagGist != 0 && !hostGistClass(hostClassOfCode[code])) {
+	if !hostKindOK(kind, code) || (flags&hostFlagGist != 0 && !hostGistClass(hostClassOfCode[code])) ||
+		// Bit 7 (v89): a decimal-class host type naming decimal_io (builtin-registration.md §7 step 7f).
+		(flags&hostFlagDecPack != 0 && (comp == "" || hostClassOfCode[code] != layoutDecimal)) {
 		return bad("invalid flags")
 	}
 	if flags&typeDirFlagPairs != 0 {
@@ -582,7 +589,7 @@ func (ld *typeDirLoad) resolve(s *typeDirSlot) error {
 			reason = fmt.Sprintf("the database was written with version %d, but version %d is preloaded", s.version, preloadedTypeVersion)
 		} else if e != nil {
 			reason = fmt.Sprintf("the database was written with layout %s, but layout %s is preloaded",
-				hostLayoutName(s.classCode, s.width, s.flags&hostFlagGist != 0, s.flags&hostKindMask), hostLayoutName(e.classCode, e.width, false, e.dirFlags&hostKindMask))
+				hostLayoutName(s.classCode, s.width, s.flags&hostFlagGist != 0, s.flags&hostKindMask)+decPackName(s.flags&hostFlagDecPack != 0), hostLayoutName(e.classCode, e.width, false, e.dirFlags&hostKindMask))
 		}
 		if !hostClassCodeOK[s.classCode] {
 			// A placeholder holds a value form a host may claim (format.md *Load*); from format 83
@@ -601,7 +608,7 @@ func (ld *typeDirLoad) resolve(s *typeDirSlot) error {
 			s.componentID, s.version, e.componentID, e.version))
 	case entryDirIdent(e) != s.typeDirIdent:
 		s.entry = ld.placeholder(s, fmt.Sprintf("the database was written with layout %s, but layout %s is registered",
-			hostLayoutName(s.classCode, s.width, s.flags&hostFlagGist != 0, s.flags&hostKindMask), hostLayoutName(e.classCode, e.width, e.ownGist(), e.kind)))
+			hostLayoutName(s.classCode, s.width, s.flags&hostFlagGist != 0, s.flags&hostKindMask)+decPackName(s.flags&hostFlagDecPack != 0), hostLayoutName(e.classCode, e.width, e.ownGist(), e.kind)+decPackName(e.decPack)))
 	default:
 		for _, p := range s.pairs {
 			if r := ld.useMismatch(e, p.typmod, p.classCode, p.width); r != "" {
@@ -636,7 +643,7 @@ func (ld *typeDirLoad) placeholder(s *typeDirSlot, reason string) *hostTypeEntry
 	mk := func() *hostTypeEntry {
 		return &hostTypeEntry{
 			name: s.name, componentID: s.componentID, version: s.version, classCode: s.classCode, width: s.width,
-			gistFlag: s.flags&hostFlagGist != 0, kind: s.flags & hostKindMask, unavailable: reason,
+			gistFlag: s.flags&hostFlagGist != 0, decPack: s.flags&hostFlagDecPack != 0, kind: s.flags & hostKindMask, unavailable: reason,
 		}
 	}
 	r := ld.reg
@@ -700,7 +707,13 @@ func (ld *typeDirLoad) readType(buf []byte, pos *int) (dataType, typmod, error) 
 		return hostT(e), t, nil
 	}
 	code, width := s.classCode, s.width
-	ref := &hostTypeRef{Name: s.name, ComponentID: s.componentID, Version: s.version, Gist: s.flags&hostFlagGist != 0, Kind: s.flags & hostKindMask}
+	ref := &hostTypeRef{Name: s.name, ComponentID: s.componentID, Version: s.version, Gist: s.flags&hostFlagGist != 0, DecPack: s.flags&hostFlagDecPack != 0, Kind: s.flags & hostKindMask}
+	if tm >= 0 && ref.DecPack {
+		// A use of a decimal_io type records numeric(p,s)'s packing, which decides its slot (v89).
+		if _, ok := unpackDecimalTypmod(tm); !ok {
+			return dataType{}, typmod{}, newError(DataCorrupted, "invalid type modifier for type "+s.name)
+		}
+	}
 	if tm >= 0 {
 		v := tm
 		ref.Typmod = &v
@@ -764,7 +777,7 @@ func (ld *typeDirLoad) readSig(buf []byte, pos *int) (hostSigType, error) {
 	}
 	return hostSig(&hostTypeEntry{
 		name: s.name, componentID: s.componentID, version: s.version, classCode: s.classCode, width: s.width,
-		gistFlag: s.flags&hostFlagGist != 0, kind: s.flags & hostKindMask, unavailable: "a persisted signature",
+		gistFlag: s.flags&hostFlagGist != 0, decPack: s.flags&hostFlagDecPack != 0, kind: s.flags & hostKindMask, unavailable: "a persisted signature",
 	}), nil
 }
 
