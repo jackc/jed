@@ -4,6 +4,16 @@
 
 use super::*;
 
+/// ALTER may change an expression's result type. Apply the CREATE INDEX gate on re-resolution too.
+fn index_expr_key_type(rt: &ResolvedType) -> Result<Type> {
+    resolved_to_key_type(rt).ok_or_else(|| {
+        EngineError::new(
+            SqlState::FeatureNotSupported,
+            "an index on an expression of this result type is not supported yet".to_string(),
+        )
+    })
+}
+
 /// Walk a resolved index key / predicate expression and collect the **host-function dependencies**
 /// it references (spec/design/extensibility.md §8.1, delivery step 4), enforcing the two admission
 /// rules a host function must meet to back a **persisted** index:
@@ -4982,6 +4992,17 @@ impl Engine {
         // PostgreSQL re-creates the constraint, and a GiST index re-records its host opclasses
         // (builtin-registration.md §7 steps 7c–7d).
         self.retype_gist_definitions(&mut table, &type_changed_columns)?;
+        // A new overload can change the key type, volatility or dependencies.
+        // Admit the rebuilt definitions even when there are no rows to visit.
+        if type_changed {
+            for i in 0..table.indexes.len() {
+                let ix = &table.indexes[i];
+                if ix.predicate.is_some() || ix.keys.iter().any(|k| matches!(k, IndexKey::Expr(_)))
+                {
+                    table.indexes[i] = self.readmit_index_def(&table, ix)?;
+                }
+            }
+        }
         let page_size = at
             .db
             .as_deref()
@@ -6241,10 +6262,8 @@ impl Engine {
     /// Resolve an index's key elements for one statement's maintenance (spec/design/indexes.md §4),
     /// modeled on [`resolve_checks`](Self::resolve_checks): a column key keeps its ordinal; an
     /// expression key resolves against the table's columns to an `RExpr` + its encoding `Type` +
-    /// collation. The expression was validated (immutable, indexable result) at CREATE INDEX, so
-    /// resolution here cannot newly fail (an aggregate/window/subquery/param was rejected then, and
-    /// re-resolving with `AggCtx::Forbidden` is inert). Returns an owned [`ResolvedIndex`], so the
-    /// write paths can hold it while mutating stores.
+    /// collation. Returns an owned [`ResolvedIndex`], so the write paths can hold it while
+    /// mutating stores.
     pub(crate) fn resolve_index(&self, table: &Table, def: &IndexDef) -> Result<ResolvedIndex> {
         self.resolve_index_with_params(table, def, &mut ParamTypes::default())
     }
@@ -6269,9 +6288,7 @@ impl Engine {
         for k in &def.keys {
             keys.push(self.resolve_index_key(table, k, params)?);
         }
-        // A partial index's predicate (indexes.md §9), re-resolved against the table's columns — it
-        // was validated boolean + immutable at CREATE INDEX, so this cannot newly fail (a
-        // `Forbidden` re-resolve of an aggregate/window/param/subquery-free boolean is inert).
+        // Re-resolve a partial index's predicate against the table's current columns (indexes.md §9).
         let predicate = match &def.predicate {
             None => None,
             Some(p) => {
@@ -6343,8 +6360,7 @@ impl Engine {
                 // ([`fold_index_exprs`](Self::fold_index_exprs), planner.md §3.7).
                 let (rexpr, rtype) =
                     resolve(&scope, &e.expr, None, &mut AggCtx::Forbidden, params)?;
-                let ty = resolved_to_key_type(&rtype)
-                    .expect("index expression result type validated indexable at CREATE INDEX");
+                let ty = index_expr_key_type(&rtype)?;
                 let coll = resolve_deriv(scope.catalog, derive_collation(&scope, &e.expr)?)?;
                 Ok(ResolvedKey::Expr(rexpr, ty, coll))
             }
@@ -7624,14 +7640,7 @@ impl Engine {
                     "functions in index expression must be marked IMMUTABLE".to_string(),
                 ));
             }
-            // The result type must be key-encodable (a composite result is 0A000).
-            if resolved_to_key_type(&rtype).is_none() {
-                return Err(EngineError::new(
-                    SqlState::FeatureNotSupported,
-                    "an index on an expression of this result type is not supported yet"
-                        .to_string(),
-                ));
-            }
+            index_expr_key_type(&rtype)?;
             node
         };
         // Collect + admit any host functions the expression calls (§8.1, step 4): each must be

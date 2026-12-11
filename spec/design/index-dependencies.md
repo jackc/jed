@@ -90,6 +90,11 @@ Either way the existing DDL transaction machinery makes replacement, dependency 
 uniqueness validation atomic. A failed build leaves the old committed index and its pins intact
 after rollback. DROP INDEX remains possible with missing or mismatched dependencies.
 
+`ALTER COLUMN … TYPE` rebuilds all surviving indexes ([alter.md §3.3](alter.md)). It also
+rechecks expression keys and predicates against the final column types and records the host
+function and timezone dependencies of the overloads they now use, even on an empty table.
+The new dependencies become visible only if the entire statement succeeds.
+
 ## Verification
 
 Shared SQL conformance covers positive compositions, unsafe casts and constructors, partial

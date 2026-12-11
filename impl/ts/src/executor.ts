@@ -9870,10 +9870,6 @@ export class Engine {
   // resolveIndex resolves an index's key elements for one statement's maintenance
   // (spec/design/indexes.md §4), modeled on resolveChecks: a column key keeps its ordinal; an
   // expression key resolves against the table's columns to an RExpr + its encoding Type + collation.
-  // The expression was validated (immutable, indexable result) at CREATE INDEX, so resolution here
-  // cannot newly fail (an aggregate/window/subquery/param was rejected then, and re-resolving under
-  // the Forbidden agg mode is inert). Returns an owned ResolvedIndex, so the write paths can hold it
-  // while mutating stores.
   resolveIndex(table: Table, def: IndexDef, ptypes: ParamTypes = new ParamTypes()): ResolvedIndex {
     // An index whose stored expression did not parse can neither be maintained nor used: the read
     // path swallows this error and skips the index, a write propagates it
@@ -9894,15 +9890,11 @@ export class Engine {
         { collecting: false, groupKeys: [], specs: [] },
         ptypes,
       );
-      const ty = resolvedToKeyType(type);
-      if (ty === null) {
-        throw new Error("index expression result type validated indexable at CREATE INDEX");
-      }
+      const ty = indexExprKeyType(type);
       const coll = resolveDeriv(scope.catalog, deriveCollation(scope, k.expr));
       return { kind: "expr", expr: node, type: ty, coll };
     });
-    // A partial index's predicate (indexes.md §9), re-resolved against the table's columns — it was
-    // validated boolean + immutable at CREATE INDEX, so this cannot newly fail.
+    // Re-resolve a partial index's predicate against the table's current columns (indexes.md §9).
     let predicate: RExpr | undefined;
     if (def.predicate) {
       predicate = resolveBooleanFilterUnfolded(Scope.index(this, table), def.predicate.expr, ptypes);
@@ -12525,6 +12517,13 @@ export class Engine {
           });
         }
       }
+      // A new overload can change the key type, volatility or dependencies.
+      // Admit the rebuilt definitions even when there are no rows to visit.
+      for (const [i, ix] of table.indexes.entries()) {
+        if (ix.predicate || ix.keys.some((k) => k.kind === "expr")) {
+          table.indexes[i] = this.readmitIndexDef(table, ix);
+        }
+      }
     }
 
     const alterPageSize = attachmentScope ? this.attachPageSize(at.db!) : this.pageSize;
@@ -14172,13 +14171,7 @@ export class Engine {
           "functions in index expression must be marked IMMUTABLE",
         );
       }
-      // The result type must be key-encodable (a composite result is 0A000).
-      if (resolvedToKeyType(r.type) === null) {
-        throw engineError(
-          "feature_not_supported",
-          "an index on an expression of this result type is not supported yet",
-        );
-      }
+      indexExprKeyType(r.type);
       node = r.node;
     }
     // Collect + admit any host functions the expression calls (§8.1, step 4): each must be IMMUTABLE
@@ -42806,6 +42799,18 @@ export function resolvedIndexColumnOrdinals(rindex: ResolvedIndex): number[] {
     if (k.kind !== "column") throw new Error("GIN/GiST index keys are plain columns");
     return k.column;
   });
+}
+
+// ALTER may change an expression's result type. Apply the CREATE INDEX gate on re-resolution too.
+function indexExprKeyType(rt: ResolvedType): Type {
+  const ty = resolvedToKeyType(rt);
+  if (ty === null) {
+    throw engineError(
+      "feature_not_supported",
+      "an index on an expression of this result type is not supported yet",
+    );
+  }
+  return ty;
 }
 
 // resolvedToKeyType is the order-preserving key Type an index-expression result encodes under, or

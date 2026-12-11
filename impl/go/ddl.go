@@ -2249,12 +2249,18 @@ func (db *engine) resolveDefaultExprsFor(table *catTable, need []bool, ptypes *p
 	return out, nil
 }
 
+// ALTER may change an expression's result type. Apply the CREATE INDEX gate on re-resolution too.
+func indexExprKeyType(rt resolvedType) (dataType, error) {
+	ty, ok := resolvedToKeyType(rt)
+	if !ok {
+		return dataType{}, newError(FeatureNotSupported, "an index on an expression of this result type is not supported yet")
+	}
+	return ty, nil
+}
+
 // resolveIndex resolves an index's key elements for one statement's maintenance
 // (spec/design/indexes.md §4), modeled on resolveChecks: a column key keeps its ordinal; an
 // expression key resolves against the table's columns to an rExpr + its encoding Type + collation.
-// The expression was validated (immutable, indexable result) at CREATE INDEX, so resolution here
-// cannot newly fail (an aggregate/window/subquery/param was rejected then, and re-resolving with a
-// non-collecting aggCtx is inert). Returns an owned resolvedIndex.
 func (db *engine) resolveIndex(table *catTable, def indexDef) (resolvedIndex, error) {
 	return db.resolveIndexWithParams(table, def, &paramTypes{})
 }
@@ -2284,9 +2290,9 @@ func (db *engine) resolveIndexWithParams(table *catTable, def indexDef, ptypes *
 		if err != nil {
 			return resolvedIndex{}, err
 		}
-		ty, ok := resolvedToKeyType(rtype)
-		if !ok {
-			panic("index expression result type validated indexable at CREATE INDEX")
+		ty, err := indexExprKeyType(rtype)
+		if err != nil {
+			return resolvedIndex{}, err
 		}
 		d, err := deriveCollation(s, k.Expr.Expr)
 		if err != nil {
@@ -2298,8 +2304,7 @@ func (db *engine) resolveIndexWithParams(table *catTable, def indexDef, ptypes *
 		}
 		keys = append(keys, resolvedKey{Expr: node, Ty: ty, Coll: coll})
 	}
-	// A partial index's predicate (indexes.md §9), re-resolved against the table's columns — it was
-	// validated boolean + immutable at CREATE INDEX, so this cannot newly fail.
+	// Re-resolve a partial index's predicate against the table's current columns (indexes.md §9).
 	var predicate *rExpr
 	if def.Predicate != nil {
 		s := indexScope(db, table)
@@ -3668,6 +3673,17 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 						return outcome{}, typeError(fmt.Sprintf("foreign key constraint %s cannot be implemented: key columns %s and %s are of incompatible types: %s and %s", fk.Name, child.Columns[local].Name, table.Columns[newRef].Name, child.Columns[local].Type.CanonicalName(), table.Columns[newRef].Type.CanonicalName()))
 					}
 				}
+			}
+		}
+		// A new overload can change the key type, volatility or dependencies.
+		// Admit the rebuilt definitions even when there are no rows to visit.
+		for i, ix := range table.Indexes {
+			if ix.Predicate != nil || slices.ContainsFunc(ix.Keys, func(k indexKey) bool { return k.Expr != nil }) {
+				def, err := db.readmitIndexDef(&table, &ix)
+				if err != nil {
+					return outcome{}, err
+				}
+				table.Indexes[i] = def
 			}
 		}
 	}
@@ -5516,9 +5532,8 @@ func (db *engine) admitIndexExpr(table *catTable, expr exprNode, predicate bool,
 		if pt.nonimmutable {
 			return newError(InvalidObjectDefinition, "functions in index expression must be marked IMMUTABLE")
 		}
-		// The result type must be key-encodable (a composite result is 0A000).
-		if _, ok := resolvedToKeyType(rtype); !ok {
-			return newError(FeatureNotSupported, "an index on an expression of this result type is not supported yet")
+		if _, err := indexExprKeyType(rtype); err != nil {
+			return err
 		}
 		node = knode
 	}

@@ -1455,6 +1455,11 @@ file = "ddl/alter_column_type_index_gate.test"
 sql = "ALTER TABLE t ALTER COLUMN n TYPE json USING NULL"
 reason = "jed: an ordered index over a non-key-encodable type reports 0A000 (a json index column is not supported yet), as at CREATE INDEX (indexes.md §1). PostgreSQL reports 42704 (no default btree operator class for json). Same rejection, different code — the existing CREATE INDEX divergence reached through a retype."
 
+[[override]]
+file = "ddl/alter_column_type_index_gate.test"
+sql = "ALTER TABLE exprs ALTER COLUMN v TYPE json USING NULL"
+reason = "jed: the re-resolved expression would produce json, which has no ordered key encoding (indexes.md §1, alter.md §3.3). As at CREATE INDEX, jed reports 0A000 and PostgreSQL reports 42704 for the missing btree operator class."
+
 # --- an expression index over a key-less result (indexes.md §1): json has no equality and jsonb no
 # ordered key yet, 0A000 as for a json or jsonb index column.
 [[override]]

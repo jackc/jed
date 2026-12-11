@@ -1,0 +1,35 @@
+# A type change can switch lower() between the built-in and host overload.
+# Rebuild with the new result key and dependencies in either direction.
+# requires: host.types, host.registration_consistency, ddl.create_table, ddl.primary_key, ddl.alter_table, ddl.index_expr, ddl.secondary_index, ddl.unique, dml.insert, query.select, query.where_eq, func.casing, cast.operator, types.i32, types.text
+# load-extension: layouts
+
+statement ok
+CREATE TABLE names (id i32 PRIMARY KEY, v text)
+
+statement ok
+INSERT INTO names VALUES (1, 'One')
+
+statement ok
+CREATE UNIQUE INDEX names_lower ON names (lower(v))
+
+statement ok
+ALTER TABLE names ALTER COLUMN v TYPE icase USING v::icase
+
+statement error 23505
+INSERT INTO names VALUES (2, 'ONE')
+
+query I nosort
+SELECT id FROM names WHERE lower(v) = 'ONE'
+----
+1
+
+statement ok
+ALTER TABLE names ALTER COLUMN v TYPE text USING v::text
+
+statement error 23505
+INSERT INTO names VALUES (2, 'one')
+
+query I nosort
+SELECT id FROM names WHERE lower(v) = 'one'
+----
+1

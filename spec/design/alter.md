@@ -359,7 +359,10 @@ type: an ordered index needs a key-encodable type (`0A000`), a GIN index a GIN o
 operator class ([gist.md §6](gist.md)). The gate runs once every action of the statement has passed
 its own validation and before any row is rewritten, so a later action's error (an unknown column,
 `42703`) is reported first and a row-level `USING` error never is. PostgreSQL re-creates the index
-under the new type at that point and fails the same way.
+under the new type at that point. Apply the same admission rules to every surviving expression
+key and partial predicate before the rewrite. Each must still be immutable (`42P17`), and each
+expression key must still be key-encodable. As at `CREATE INDEX`, jed reports `0A000` for an ordered key
+of type `json`, where PostgreSQL reports `42704` for the missing operator class.
 
 A column a **view** references cannot change type: `0A000` (*cannot alter type of a column used by
 a view*), as in PostgreSQL ([views.md](views.md) §6). A **generated** column keeps its expression,
@@ -379,8 +382,8 @@ A default that does not take the new type as it is becomes `cast ( old as type )
 canonical token rendering every expression text uses ([format.md](../fileformat/format.md)
 "Check-expression text"), so it reads as the same `DEFAULT` written by hand would.
 Every surviving CHECK, UNIQUE, FK, EXCLUDE, expression index, and partial predicate is re-resolved
-and validated against the end state, and all secondary indexes are rebuilt because an expression
-may reference the changed column indirectly.
+and validated against the end state, even when the table is empty. All secondary indexes are
+rebuilt because an expression may reference the changed column indirectly.
 
 An IDENTITY column's owned sequence changes integer type atomically with the column, including a
 sequence pending from an earlier `ADD COLUMN` action in the same statement. Matching PostgreSQL,
