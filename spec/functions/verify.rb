@@ -1246,11 +1246,15 @@ def check_kernel_builtin(k, b, operators, scalar_by_id, class_by_id)
   builtin_tuples(b, scalar_by_id).each do |args|
     result = row["result"]
     result = promoted_result(args, scalar_by_id) if result == "promoted"
-    fail!("kernel #{id}: builtin #{sig}: result #{result.inspect} is not a scalar id") unless scalar_by_id.key?(result) || POLYMORPHIC.include?(result)
+    # A fixed container result (string_to_array → text[]) is an array of a scalar id, which the
+    # kernel's result names (builtin-registration.md §7 step 6c item 4).
+    container = result.end_with?("[]") && scalar_by_id.key?(result.delete_suffix("[]"))
+    fail!("kernel #{id}: builtin #{sig}: result #{result.inspect} is not a scalar id") unless scalar_by_id.key?(result) || POLYMORPHIC.include?(result) || container
     args.each_with_index do |t, i|
       fail!("kernel #{id}: builtin #{sig}: argument #{i + 1} (#{t}) does not meet the kernel's contract") unless slot_admits?(k["args"][i], t, scalar_by_id, class_by_id)
     end
-    fail!("kernel #{id}: builtin #{sig}: result #{result} does not meet the kernel's contract") unless slot_admits?(k["result"], result, scalar_by_id, class_by_id)
+    result_ok = container ? k["result"].fetch("types", []).include?(result) : slot_admits?(k["result"], result, scalar_by_id, class_by_id)
+    fail!("kernel #{id}: builtin #{sig}: result #{result} does not meet the kernel's contract") unless result_ok
   end
   facts = {
     "volatility" => row["volatility"],

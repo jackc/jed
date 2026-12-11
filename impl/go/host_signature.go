@@ -419,14 +419,16 @@ func (b *EnvironmentBuilder) resolveGenericSignature(f *HostFunction, entry *hos
 // family slots, and a concrete scalar, promoted or same_as_input result. While jed's own
 // registrations seed (reserved: the polymorphic operator rows' functions, array_cat, range_union,
 // …), a polymorphic slot and result are also taken, each meeting only the contract slot of the same
-// pseudo-type (resolveEngineKernel); a host's function naming a kernel may not take one yet.
+// pseudo-type, and a fixed container result (string_to_array → text[], i32range(lo, hi)), meeting
+// the contract result naming that type (resolveEngineKernel); a host's function naming a kernel may
+// not take one yet.
 func engineKernelSignature(slots []hostSlot, rule hostResultRule, reserved bool) bool {
 	for _, sl := range slots {
 		if !sl.concreteScalar() && sl.kind != slotFamily && !(reserved && sl.polymorphic()) {
 			return false
 		}
 	}
-	if reserved && rule.kind == resultPoly {
+	if reserved && (rule.kind == resultPoly || (rule.kind == resultFixed && rule.fixed.ctype != nil)) {
 		return true
 	}
 	return rule.kind == resultPromoted || rule.kind == resultSameAs || (rule.kind == resultFixed && rule.fixed.concreteScalar())

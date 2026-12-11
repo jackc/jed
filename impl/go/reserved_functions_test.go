@@ -48,6 +48,13 @@ func TestReservedFunctionEntries(t *testing.T) {
 				t.Errorf("%s at %v: registration facts (%s, strict %v) differ from the row's (%s, %s)", o.Name, tys,
 					volatilityName(e.volatility), e.strict, o.Volatility, o.Null)
 			}
+			if e.generic() && e.rule.kind == resultFixed && e.rule.fixed.ctype != nil {
+				// A fixed container result (string_to_array → text[]) is the row's.
+				if got := e.rule.fixed.name(); got != o.Result {
+					t.Errorf("%s at %v: registration returns %s, the row %s", o.Name, tys, got, o.Result)
+				}
+				continue
+			}
 			if got, want := reservedResult(e, tys), scalarResultType(o.Result, tys); got != want {
 				t.Errorf("%s at %v: registration returns %s, the row %s", o.Name, tys, got.CanonicalName(), want.CanonicalName())
 			}

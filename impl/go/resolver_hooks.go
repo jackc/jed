@@ -30,10 +30,7 @@ const (
 	hookIDJSONImage
 	hookIDJSONObject
 	hookIDJsonpath
-	hookIDArrayText
-	hookIDArray
 	hookIDRangeConstructor
-	hookIDRegexp
 	hookIDGcdLcm
 	hookIDWidthBucket
 	hookIDMod
@@ -66,10 +63,7 @@ var resolverHookIDs = map[string]resolverHookID{
 	"resolve_json_image":        hookIDJSONImage,
 	"resolve_json_object":       hookIDJSONObject,
 	"resolve_jsonpath":          hookIDJsonpath,
-	"resolve_string_to_array":   hookIDArrayText,
-	"resolve_array_positions":   hookIDArray,
 	"resolve_range_constructor": hookIDRangeConstructor,
-	"resolve_regexp_array":      hookIDRegexp,
 	"resolve_gcd_lcm":           hookIDGcdLcm,
 	"resolve_width_bucket":      hookIDWidthBucket,
 	"resolve_mod":               hookIDMod,
@@ -159,14 +153,8 @@ func runScalarHook(id resolverHookID, s *scope, fc *funcCallExpr, ag *aggCtx, pa
 		return hookJSONObject(s, fc, ag, params)
 	case hookIDJsonpath:
 		return hookJsonpath(s, fc, ag, params)
-	case hookIDArrayText:
-		return hookArrayText(s, fc, ag, params)
-	case hookIDArray:
-		return hookArray(s, fc, ag, params)
 	case hookIDRangeConstructor:
 		return hookRangeConstructor(s, fc, ag, params)
-	case hookIDRegexp:
-		return hookRegexp(s, fc, ag, params)
 	case hookIDGcdLcm:
 		return hookGcdLcm(s, fc, ag, params)
 	case hookIDWidthBucket:
@@ -304,24 +292,6 @@ func hookJsonpath(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*
 	return resolveJsonpathFn(s, fc.Name, kind, base != fc.Name, fc, ag, params)
 }
 
-// hookArrayText types the array <-> text conversions (array-functions.md §15): array_to_string's
-// anyarray slot binds no result type and string_to_array's text[] result is not scalar.
-func hookArrayText(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	if err := rejectNamed(fc.Name, fc.ArgNames); err != nil {
-		return nil, resolvedType{}, err
-	}
-	return resolveArrayTextFunc(s, fc, ag, params)
-}
-
-// hookArray types the polymorphic array functions (array-functions.md §2), whose anyarray /
-// anyelement slots need §2's unification.
-func hookArray(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	if err := rejectNamed(fc.Name, fc.ArgNames); err != nil {
-		return nil, resolvedType{}, err
-	}
-	return resolveArrayFunc(s, fc, ag, params)
-}
-
 // hookRangeConstructor types a range constructor (range-functions.md §2): a call whose name is a
 // range type's name or alias, with a concrete range result and its bounds coerced to the element.
 func hookRangeConstructor(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
@@ -329,14 +299,6 @@ func hookRangeConstructor(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramT
 		return nil, resolvedType{}, err
 	}
 	return resolveRangeCtor(s, fc, ag, params)
-}
-
-// hookRegexp types the regex scalar functions (regex.md §8, §8b), which run on the reRegexFunc node.
-func hookRegexp(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	if err := rejectNamed(fc.Name, fc.ArgNames); err != nil {
-		return nil, resolvedType{}, err
-	}
-	return resolveRegexFunc(s, fc, ag, params)
 }
 
 // hookGcdLcm types `gcd(a, b)` / `lcm(a, b)` with the integer promotion the arithmetic operators do

@@ -686,7 +686,6 @@ builtin = [
   { name = "substring", families = ["text", "integer", "integer"] },
 ]
 
-
 # --- the scalar function rows (builtin-registration.md §7 step 6c item 1 (a)) ----------------
 # The engine arm of every catalog.toml scalar function row no resolver hook types, one kernel per
 # arm, each naming its rows (several when the rows are aliases of one arm, as ceil and ceiling are).
@@ -4910,6 +4909,52 @@ cost = "operator_eval"
 builtin = [{ name = "array_position", families = ["anycompatiblearray", "anycompatible", "integer"] }]
 cores = ["go"]
 
+# array_positions: array_positions(anycompatiblearray, anycompatible): every 1-based subscript whose
+# element is not distinct from the value, as an i32[] (array-functions.md §3); 0A000 over a
+# multidimensional array. A reserved registration's fixed container result.
+[[kernel]]
+name = "array_positions"
+args = [{ polymorphic = "anycompatiblearray" }, { polymorphic = "anycompatible" }]
+result = { types = ["i32[]"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["0A000"]
+cost = "operator_eval"
+builtin = [{ name = "array_positions", families = ["anycompatiblearray", "anycompatible"] }]
+cores = ["go"]
+
+# string_to_array: string_to_array(text, delimiter): the text split at the delimiter, as a text[]
+# (array-functions.md §15); a NULL delimiter splits into characters. A fixed container result.
+[[kernel]]
+name = "string_to_array"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["text[]"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "string_to_array", families = ["text", "text"] }]
+cores = ["go"]
+
+# string_to_array_null: string_to_array(text, delimiter, null_string): string_to_array with the
+# fields equal to null_string read as NULL.
+[[kernel]]
+name = "string_to_array_null"
+args = [{ types = ["text"] }, { types = ["text"] }, { types = ["text"] }]
+result = { types = ["text[]"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "string_to_array", families = ["text", "text", "text"] }]
+cores = ["go"]
+
 # array_to_string: array_to_string(anyarray, text): the elements as text joined by the delimiter (array-functions.md §15).
 # Stable: a timestamptz element renders in the session zone.
 [[kernel]]
@@ -5253,6 +5298,70 @@ errors = ["2201B", "22023"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "regexp_instr", families = ["text", "text", "integer", "integer", "integer", "text", "integer"] }]
+cores = ["go"]
+
+# regexp_match: regexp_match(text, text): the first match's capture groups, as a text[] (regex.md §8). A constant pattern compiles
+# once at resolve; a fixed container result.
+[[kernel]]
+name = "regexp_match"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["text[]"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_match", families = ["text", "text"] }]
+cores = ["go"]
+
+# regexp_match_flags: regexp_match(text, text, text): the first match's capture groups under the flags, as a text[] (regex.md §8). A constant pattern compiles
+# once at resolve; a fixed container result.
+[[kernel]]
+name = "regexp_match_flags"
+args = [{ types = ["text"] }, { types = ["text"] }, { types = ["text"] }]
+result = { types = ["text[]"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_match", families = ["text", "text", "text"] }]
+cores = ["go"]
+
+# regexp_split_to_array: regexp_split_to_array(text, text): the text split at each match, as a text[] (regex.md §8). A constant pattern compiles
+# once at resolve; a fixed container result.
+[[kernel]]
+name = "regexp_split_to_array"
+args = [{ types = ["text"] }, { types = ["text"] }]
+result = { types = ["text[]"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_split_to_array", families = ["text", "text"] }]
+cores = ["go"]
+
+# regexp_split_to_array_flags: regexp_split_to_array(text, text, text): the text split at each match under the flags, as a text[] (regex.md §8). A constant pattern compiles
+# once at resolve; a fixed container result.
+[[kernel]]
+name = "regexp_split_to_array_flags"
+args = [{ types = ["text"] }, { types = ["text"] }, { types = ["text"] }]
+result = { types = ["text[]"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = ["2201B", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "regexp_split_to_array", families = ["text", "text", "text"] }]
 cores = ["go"]
 
 # bytea_concat: bytea || bytea: the bytes appended; a growth kernel (cost.md §8.1).
@@ -7064,25 +7173,11 @@ retires = "catalog rows resolved as signatures (an anyarray slot, a fixed text[]
 cores = ["rust", "ts"]
 
 [[resolver_hook]]
-name = "resolve_string_to_array"
-call = "scalar"
-functions = ["string_to_array"]
-retires = "a reserved registration with a fixed container result (string_to_array → text[]); array_to_string is a signature in Go (builtin-registration.md §7 step 6c item 4)"
-cores = ["go"]
-
-[[resolver_hook]]
 name = "resolve_array"
 call = "scalar"
 functions = ["array_append", "array_cat", "array_dims", "array_length", "array_lower", "array_ndims", "array_position", "array_positions", "array_prepend", "array_remove", "array_replace", "array_upper", "cardinality"]
 retires = "catalog rows resolved as signatures (anyarray, anyelement and anycompatible slots, step 3a)"
 cores = ["rust", "ts"]
-
-[[resolver_hook]]
-name = "resolve_array_positions"
-call = "scalar"
-functions = ["array_positions"]
-retires = "a reserved registration with a fixed container result (array_positions → i32[]); resolve_array's other names are signatures in Go (builtin-registration.md §7 step 6c item 4)"
-cores = ["go"]
 
 [[resolver_hook]]
 name = "resolve_range"
@@ -7104,13 +7199,6 @@ call = "scalar"
 functions = ["regexp_count", "regexp_instr", "regexp_like", "regexp_match", "regexp_replace", "regexp_split_to_array", "regexp_substr"]
 retires = "catalog rows resolved as signatures (a prepare hook compiling a constant pattern, step 3c)"
 cores = ["rust", "ts"]
-
-[[resolver_hook]]
-name = "resolve_regexp_array"
-call = "scalar"
-functions = ["regexp_match", "regexp_split_to_array"]
-retires = "a reserved registration with a fixed container result (text[]); resolve_regexp's other names are signatures in Go (builtin-registration.md §7 step 6c item 4)"
-cores = ["go"]
 
 [[resolver_hook]]
 name = "resolve_div"

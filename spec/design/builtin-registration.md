@@ -2097,9 +2097,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           literal beside an enum reads as it (`22P02` for a bad label); with no enum argument the
           call is `42883`, as PostgreSQL's `enum_first(unknown)` (oracle). 6,486 calls (7,350 with
           host types) differ only in a `$N` beside an enum taking the enum type (2 calls).
-        - **`resolve_array` retired (Go)** but for `array_positions`, whose `i32[]` result a
-          reserved registration cannot state yet: a Go-only hook row `resolve_array_positions`
-          keeps it. `array_ndims`, `array_length`, `array_lower`, `array_upper`, `cardinality`,
+        - **`resolve_array` retired (Go).** `array_ndims`, `array_length`, `array_lower`, `array_upper`, `cardinality`,
           `array_dims`, `array_remove`, `array_replace` and `array_position` (both forms) register
           through new kernels; `array_append`, `array_prepend` and `array_cat` through the `||`
           kernels (a `builtin` entry may carry its own `cores`), whose node is an immutable call when
@@ -2113,17 +2111,21 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           `array_append('{1}', 2::int2)` is `{1,2}`, `array_position('{1}', 1::int2)` is `1`, a
           malformed one `22P02` / `22007` — and a lone one is `42804` (`array_dims('abc')`), where
           the hook gave `42883` (1,608 calls).
-        - **`resolve_array_text` retired (Go)** but for `string_to_array` (its `text[]` result,
-          as `array_positions`; a Go-only hook row `resolve_string_to_array` keeps it).
-          `array_to_string`'s two forms register through `array_to_string` and
+        - **`resolve_array_text` retired (Go).** `array_to_string`'s two forms register through `array_to_string` and
           `array_to_string_null`. 2,298 calls (2,595 with host types) differ only where an untyped
           `NULL` array beside a non-text delimiter is PostgreSQL's `42883` (oracle:
           `array_to_string(unknown, smallint)` does not exist) where the hook gave `42804` (330).
-        - **`resolve_range_constructor` keeps its hook.** A constructor's result is a range type
-          (`i32range(lo, hi)` → `i32range`), and a reserved registration states a scalar or
-          polymorphic result only: a fixed container result (also `array_positions`'s `i32[]` and
-          `string_to_array`'s `text[]`) is the capability it waits for; the aliases
-          (`int4range`) would register under each name as well.
+        - **A fixed container result** (Go): a reserved registration may now return a fixed
+          array type, meeting the kernel contract result naming it (`types = ["text[]"]`;
+          `engineKernelSignature`, `resolveEngineKernel`, `bindReservedCall`; verify.rb accepts an
+          array of a scalar id as a builtin entry's result). `array_positions` (`i32[]`),
+          `string_to_array` (both forms), `regexp_match` and `regexp_split_to_array` (both forms,
+          `text[]`) register through it, and the Go-only narrowed hook rows that kept them
+          (`resolve_array_positions`, `resolve_string_to_array`, `resolve_regexp_array`) are gone.
+          Their cross-checks differ only in the classes the rest of their hooks' names did:
+          `array_positions` 288 of 4,460 calls (a string literal read as the bound array type,
+          PostgreSQL's outcome), `string_to_array` none, the regexp pair 4,092 of 4,596 (a non-text
+          argument `42883`, PostgreSQL's).
         - **`resolve_make_datetime` retired (Go)** but for `make_timestamptz` (dependency
           classes, a Go-only hook row `resolve_make_timestamptz`). `make_date`, `make_time` and
           `make_timestamp` register through kernels of the same names, their registrations
@@ -2134,16 +2136,17 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           after a named one). 7,029 calls (7,929 with host types) differ only where an integer
           value in the float `sec` slot takes its implicit cast to `f64`, as PostgreSQL's
           `make_time(int, int, float8)` does, where the hook gave `42883` (8 calls).
-        - **`resolve_regexp` retired (Go)** but for `regexp_match` and `regexp_split_to_array`
-          (their `text[]` result; a Go-only hook row `resolve_regexp_array` keeps them).
-          `regexp_replace`, `regexp_like`, `regexp_count`, `regexp_substr` and `regexp_instr`
+        - **`resolve_regexp` retired (Go).** `regexp_replace`, `regexp_like`, `regexp_count`, `regexp_substr` and `regexp_instr`
           register one kernel per catalog row (`host = false`), whose binder builds the hook's node:
           a constant pattern compiles once at resolve, a bad one left to the first row (the step 3c
           rule unchanged). 13,524 calls (15,144 with host types) differ only where a non-text
           argument in a text slot is PostgreSQL's `42883` (oracle: `regexp_replace(smallint,
           unknown, unknown)` does not exist) where the hook gave `42804` (9,009).
-        - **Not yet reached (Go):** `resolve_jsonb_set`, `resolve_json_object`, `resolve_jsonpath`,
-          `resolve_variadic_any` and the `FROM` hooks. Rust and TypeScript keep
+        - **Not yet reached (Go):** `resolve_range_constructor` (its aliases `int4range` and
+          `int8range` have no catalog rows, and the hook reads a text value as a temporal bound and
+          an integer as a `numeric` bound without a cast node, which the coercion pass would not:
+          rows for the aliases and a cross-check are its next step), `resolve_jsonb_set`,
+          `resolve_json_object`, `resolve_jsonpath`, `resolve_variadic_any` and the `FROM` hooks. Rust and TypeScript keep
           every hook.
      5. **Non-role `scalarType` members retire** (§3.6 item 5), one type at a time once no row
         names it as a token: `uuid` and `bytea` first (their `bytes(n)` and `varbytes` carrier jobs

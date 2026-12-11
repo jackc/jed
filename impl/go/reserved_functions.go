@@ -347,6 +347,14 @@ func bindReservedCall(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*rEx
 		}
 		return node, rt, nil
 	}
+	if e.generic() && e.rule.kind == resultFixed && e.rule.fixed.ctype != nil {
+		// A fixed container result (string_to_array → text[]) is the registration's own type.
+		node, err := engineKernelBinders[e.ekernel.name](kernelCall{k: e.ekernel, args: rargs, tys: tys, result: scalarNone, s: s, params: params})
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		return node, *e.rule.fixed.ctype, nil
+	}
 	result := reservedResult(e, tys)
 	node, err := engineKernelBinders[e.ekernel.name](kernelCall{k: e.ekernel, args: rargs, tys: tys, result: result, s: s, params: params})
 	if err != nil {

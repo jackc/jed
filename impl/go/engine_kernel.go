@@ -320,34 +320,38 @@ var engineKernelBinders = func() map[string]kernelBinder {
 		}
 	}
 	m := map[string]kernelBinder{
-		"regexp_replace":         regexFn(rxReplace, -1),
-		"regexp_replace_flags":   regexFn(rxReplace, 3),
-		"regexp_like":            regexFn(rxLike, -1),
-		"regexp_like_flags":      regexFn(rxLike, 2),
-		"regexp_count":           regexFn(rxCount, -1),
-		"regexp_count_start":     regexFn(rxCount, -1),
-		"regexp_count_flags":     regexFn(rxCount, 3),
-		"regexp_substr":          regexFn(rxSubstr, -1),
-		"regexp_substr_start":    regexFn(rxSubstr, -1),
-		"regexp_substr_n":        regexFn(rxSubstr, -1),
-		"regexp_substr_flags":    regexFn(rxSubstr, 4),
-		"regexp_substr_subexpr":  regexFn(rxSubstr, 4),
-		"regexp_instr":           regexFn(rxInstr, -1),
-		"regexp_instr_start":     regexFn(rxInstr, -1),
-		"regexp_instr_n":         regexFn(rxInstr, -1),
-		"regexp_instr_endoption": regexFn(rxInstr, -1),
-		"regexp_instr_flags":     regexFn(rxInstr, 5),
-		"regexp_instr_subexpr":   regexFn(rxInstr, 5),
-		"text_lower":             casing(false),
-		"text_upper":             casing(true),
-		"text_length":            sfKernel(sfLength, scalarInt32),
-		"text_concat":            sfKernel(sfTextConcat, scalarText),
-		"text_btrim":             sfKernel(sfBtrim, scalarText),
-		"text_ltrim":             sfKernel(sfLtrim, scalarText),
-		"text_rtrim":             sfKernel(sfRtrim, scalarText),
-		"text_substr":            sfKernel(sfSubstr, scalarText),
-		"text_substring_regex":   regex(rxSubstring),
-		"text_substring_similar": regex(rxSimilarSubstring),
+		"regexp_match":                regexFn(rxMatch, -1),
+		"regexp_match_flags":          regexFn(rxMatch, 2),
+		"regexp_split_to_array":       regexFn(rxSplitToArray, -1),
+		"regexp_split_to_array_flags": regexFn(rxSplitToArray, 2),
+		"regexp_replace":              regexFn(rxReplace, -1),
+		"regexp_replace_flags":        regexFn(rxReplace, 3),
+		"regexp_like":                 regexFn(rxLike, -1),
+		"regexp_like_flags":           regexFn(rxLike, 2),
+		"regexp_count":                regexFn(rxCount, -1),
+		"regexp_count_start":          regexFn(rxCount, -1),
+		"regexp_count_flags":          regexFn(rxCount, 3),
+		"regexp_substr":               regexFn(rxSubstr, -1),
+		"regexp_substr_start":         regexFn(rxSubstr, -1),
+		"regexp_substr_n":             regexFn(rxSubstr, -1),
+		"regexp_substr_flags":         regexFn(rxSubstr, 4),
+		"regexp_substr_subexpr":       regexFn(rxSubstr, 4),
+		"regexp_instr":                regexFn(rxInstr, -1),
+		"regexp_instr_start":          regexFn(rxInstr, -1),
+		"regexp_instr_n":              regexFn(rxInstr, -1),
+		"regexp_instr_endoption":      regexFn(rxInstr, -1),
+		"regexp_instr_flags":          regexFn(rxInstr, 5),
+		"regexp_instr_subexpr":        regexFn(rxInstr, 5),
+		"text_lower":                  casing(false),
+		"text_upper":                  casing(true),
+		"text_length":                 sfKernel(sfLength, scalarInt32),
+		"text_concat":                 sfKernel(sfTextConcat, scalarText),
+		"text_btrim":                  sfKernel(sfBtrim, scalarText),
+		"text_ltrim":                  sfKernel(sfLtrim, scalarText),
+		"text_rtrim":                  sfKernel(sfRtrim, scalarText),
+		"text_substr":                 sfKernel(sfSubstr, scalarText),
+		"text_substring_regex":        regex(rxSubstring),
+		"text_substring_similar":      regex(rxSimilarSubstring),
 	}
 	for name, sf := range rowScalarKernels {
 		m[name] = sfKernel(sf, scalarNone)
@@ -521,6 +525,9 @@ func operatorRowBinders(arith func(binaryOp) kernelBinder, neg kernelBinder) map
 		"array_position":       arrayCall(afPosition),
 		"array_position_from":  arrayCall(afPosition),
 		"array_to_string":      arrayCall(afToString),
+		"array_positions":      arrayCall(afPositions),
+		"string_to_array":      arrayCall(afStringToArray),
+		"string_to_array_null": arrayCall(afStringToArray),
 		"array_to_string_null": arrayCall(afToString),
 	}
 	// The comparisons, one kernel per family and operator.
@@ -997,6 +1004,12 @@ func resolveEngineKernel(f *HostFunction, entry *hostFuncEntry, seeding bool) er
 	if entry.generic() && entry.rule.kind == resultPoly {
 		if k.result.polymorphic != polymorphicSlotName(entry.rule.poly) {
 			return fail("does not return %s (it returns %s)", polymorphicSlotName(entry.rule.poly), k.result.describe())
+		}
+	} else if entry.generic() && entry.rule.kind == resultFixed && entry.rule.fixed.ctype != nil {
+		// A fixed container result (jed's own registrations only, engineKernelSignature) meets the
+		// contract result naming that type.
+		if name := entry.rule.fixed.name(); !slices.Contains(k.result.builtins, name) {
+			return fail("does not return %s (it returns %s)", name, k.result.describe())
 		}
 	} else {
 		for _, t := range resultSigTypes(entry, slots) {
