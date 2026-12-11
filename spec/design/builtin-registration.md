@@ -35,9 +35,9 @@
 > the catalog aggregate path deleted), the operator matcher's memo and host operators ranked with
 > the reserved ones by D1 are built (2026-12-10, all cores); §8 item 19 (integer and `decimal` → float implicit, as
 > PostgreSQL; interval scaling as PostgreSQL's single `interval * float8`) is built (2026-12-10,
-> all cores); item 4 (the class A hooks retire) is built in Go, the `FROM` hooks through
-> set-returning registrations included (2026-12-10; §7 step 6c item 4 lists the hooks retired in Go
-> and those kept), its later retirements to be ported to Rust and TypeScript.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> all cores); item 4 (the class A hooks retire) is built in every core, the `FROM` hooks through
+> set-returning registrations included (2026-12-11; §7 step 6c item 4 lists the hooks retired and
+> those kept).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -2260,8 +2260,12 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           for a `char(n)` or host argument (no operator reads it in `FROM`). **The other `FROM`
           hooks are class B** (`resolve_generate_series`, `resolve_unnest`,
           `resolve_json_to_record`, `resolve_json_populate`; §7 step 6b) and stay.
-        - The set-returning registrations and the four retired `FROM` hooks are Go-only until
-          ported.
+        - The set-returning registrations and the four retired `FROM` hooks are built in every
+          core (TypeScript: `RESERVED_SET_FUNCTION_ROWS`, `reserved_set_functions.ts`
+          `SET_KERNEL_BINDERS`, `executor.ts` `resolveSetCall`; Rust: `RESERVED_SET_FUNCTION_ROWS`,
+          `ReservedTier::set_registrations`, `executor/reserved_set_functions.rs`
+          `SET_KERNEL_BINDERS` and `resolve_set_call`; neither has a cross-check harness of its
+          own: Go's counts stand).
      5. **Non-role `scalarType` members retire** (§3.6 item 5), one type at a time once no row
         names it as a token: `uuid` and `bytea` first (their `bytes(n)` and `varbytes` carrier jobs
         move to the class), then `json`, `jsonb`, `jsonpath`, `date`, `time`, `timestamp`,

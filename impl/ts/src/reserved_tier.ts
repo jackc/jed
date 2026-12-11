@@ -32,7 +32,7 @@ import type { HostFuncEntry } from "./extension.ts";
 import type { HostAggEntry } from "./host_aggregate.ts";
 import type { HostOperatorEntry } from "./host_type.ts";
 import type { OperatorMemo } from "./reserved_operators.ts";
-import type { HostCallForm } from "./host_call_form.ts";
+import type { ReservedFuncs } from "./reserved_functions.ts";
 
 // ReservedName is what the reserved tier registers under one name. scalar: a kind = "function" row;
 // variadic: one of them VARIADIC; arrayFunc / rangeFunc: one of them has an anyarray / anyelement or
@@ -100,23 +100,14 @@ export class ReservedTier {
   // both attached with rowKernels.
   aggregateKernels: Map<AggregateDesc, AggregateKernel[]> | null = null;
   handAggregates: Map<string, AggregateKernel[]> | null = null;
-  // fnEntries are the reserved component's scalar function registrations — every function row an
-  // engine kernel implements, registered through registerFunction's validation naming its kernel
-  // (reserved_functions.ts, builtin-registration.md §7 step 6c item 3) — in registration order, and
-  // fnEntriesNamed indexes them by name; fnForms holds their call forms by name and then argument
-  // count. Built once per process, on first use (scalarRegistrations), and shared by every
-  // environment, never copied.
-  fnEntries: HostFuncEntry[] | null = null;
-  fnEntriesNamed: Map<string, number[]> | null = null;
-  fnForms: Map<string, HostCallForm[][]> | null = null;
-  // fnNotation holds each name with a registration taking a call beyond its parameter count as
-  // written — a VARIADIC parameter or defaults (extensibility.md §4.2.7) — whose call forms are
-  // built per call shape (reserved_functions.ts callForms) and memoized in fnFormMemo (positional
-  // calls) and fnFormMemoKw (the VARIADIC keyword on the last argument), by name and then argument
-  // count: a pure function of the key, filled lazily, never iterated.
-  fnNotation: Set<string> | null = null;
-  readonly fnFormMemo = new Map<string, (readonly HostCallForm[] | undefined)[]>();
-  readonly fnFormMemoKw = new Map<string, (readonly HostCallForm[] | undefined)[]>();
+  // fns are the reserved component's scalar function registrations — every function row an engine
+  // kernel implements, registered through registerFunction's validation naming its kernel
+  // (reserved_functions.ts, builtin-registration.md §7 step 6c item 3) — and sets its set-returning
+  // ones — every [[set_returning]] row a set kernel implements (reserved_set_functions.ts, §7 step 6c
+  // item 4). Each is built once per process, on first use (reserved_functions.ts scalarFns, setFns),
+  // and shared by every environment, never copied.
+  fns: ReservedFuncs | null = null;
+  sets: ReservedFuncs | null = null;
   // ops are the reserved component's operators — every catalog operator row with a symbol at each
   // type tuple, registered through registerHostOperator (reserved_operators.ts
   // registerReservedOperators, builtin-registration.md §7 step 6c item 3) — and opFns the functions

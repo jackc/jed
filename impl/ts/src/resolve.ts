@@ -26,7 +26,6 @@ import {
   matchPoly,
   noAggOverload,
   noFuncOverload,
-  placeNamedArgs,
   polyResultType,
   queryPlanColumnDerivs,
   queryPlanColumnTypmods,
@@ -5549,53 +5548,6 @@ export function resolveJsonImage(
     node: { kind: "jsonImage", func, args: rargs, valueType: value.type },
     type: { kind: func === "to_jsonb" ? "jsonb" : "json" },
   };
-}
-
-// JSONPATH_PARAMS is PostgreSQL's parameter names of the jsonpath query functions.
-const JSONPATH_PARAMS = ["target", "path", "vars", "silent"] as const;
-
-// resolveJsonpathArgs resolves the `(target jsonb, path jsonpath [, vars jsonb [, silent boolean]])`
-// arguments shared by the jsonpath query functions (the SRF and the scalar forms) → the four argument
-// expressions, an omitted `vars` the empty object and an omitted `silent` false (PostgreSQL's
-// DEFAULTs). Named notation uses PostgreSQL's parameter names. A bare string literal adapts: the
-// target and vars to jsonb, the path to a compiled `jsonpath`, silent to a boolean.
-export function resolveJsonpathArgs(
-  scope: Scope,
-  name: string,
-  args: Expr[],
-  argNames: (string | null)[],
-  ag: AggCtx,
-  params: ParamTypes,
-): RExpr[] {
-  const slots = placeNamedArgs(name, JSONPATH_PARAMS, args, argNames);
-  const required = (i: number): Expr => {
-    const a = slots[i];
-    if (a === null || a === undefined) throw noFuncOverload(name);
-    return a;
-  };
-  const ctx = resolve(scope, required(0), "jsonb", ag, params);
-  if (ctx.type.kind !== "jsonb" && ctx.type.kind !== "null") throw noFuncOverload(name);
-  const path = resolve(scope, required(1), "jsonpath", ag, params);
-  if (path.type.kind !== "jsonpath" && path.type.kind !== "null") throw noFuncOverload(name);
-  let vars: RExpr;
-  const varsArg = slots[2];
-  if (varsArg !== null && varsArg !== undefined) {
-    const v = resolve(scope, varsArg, "jsonb", ag, params);
-    if (v.type.kind !== "jsonb" && v.type.kind !== "null") throw noFuncOverload(name);
-    vars = v.node;
-  } else {
-    vars = { kind: "constJsonb", value: { kind: "object", members: [] } };
-  }
-  let silent: RExpr;
-  const silentArg = slots[3];
-  if (silentArg !== null && silentArg !== undefined) {
-    const v = resolve(scope, silentArg, "boolean", ag, params);
-    if (v.type.kind !== "bool" && v.type.kind !== "null") throw noFuncOverload(name);
-    silent = v.node;
-  } else {
-    silent = { kind: "constBool", value: false };
-  }
-  return [ctx.node, path.node, vars, silent];
 }
 
 // resolveJsonSqlFn resolves a SQL/JSON query function JSON_EXISTS / JSON_VALUE / JSON_QUERY

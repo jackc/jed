@@ -10080,14 +10080,26 @@ const CATALOG_SET_RETURNING_ROWS: readonly SetReturningDesc[] = [
   {
     name: "jsonb_path_query",
     surface: "jsonb_path_query",
-    arity: 2,
-    argFamilies: ["jsonb", "jsonpath"],
+    arity: 4,
+    argFamilies: ["jsonb", "jsonpath", "jsonb", "boolean"],
     argResolution: "none",
     result: "jsonb",
     column: "jsonb_path_query",
     columnSource: "function",
     null: "empty_on_null",
-    errors: ["22033", "22038", "2203A", "2203C"],
+    errors: ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"],
+  },
+  {
+    name: "jsonb_path_query_tz",
+    surface: "jsonb_path_query_tz",
+    arity: 4,
+    argFamilies: ["jsonb", "jsonpath", "jsonb", "boolean"],
+    argResolution: "none",
+    result: "jsonb",
+    column: "jsonb_path_query_tz",
+    columnSource: "function",
+    null: "empty_on_null",
+    errors: ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"],
   },
   {
     name: "regexp_matches",
@@ -10307,7 +10319,7 @@ export function registerCatalogRows(t: ReservedTier): void {
   t.registerHandResolved("jsonb_path_query_array_tz", false);
   t.registerHandResolved("jsonb_path_query_first", false);
   t.registerHandResolved("jsonb_path_query_first_tz", false);
-  t.registerHandResolved("jsonb_path_query_tz", true);
+  t.registerHandResolved("jsonb_path_query_tz", false);
   t.registerHandResolved("jsonb_populate_record", false);
   t.registerHandResolved("jsonb_populate_recordset", true);
   t.registerHandResolved("jsonb_set", false);

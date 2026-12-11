@@ -55,8 +55,8 @@ hand_resolved_functions = [
 # §10): 0A000 in a generation expression, and a name no host scalar function or aggregate may take.
 # Sorted; each is in hand_resolved_functions. Codegen'd per core (HAND_RESOLVED_SET_RETURNING).
 hand_resolved_set_returning = [
-  "generate_subscripts", "json_populate_recordset", "json_to_recordset", "jsonb_path_query_tz",
-  "jsonb_populate_recordset", "jsonb_to_recordset", "string_to_table",
+  "generate_subscripts", "json_populate_recordset", "json_to_recordset", "jsonb_populate_recordset",
+  "jsonb_to_recordset", "string_to_table",
 ]
 
 # field doc -------------------------------------------------------------------
@@ -7517,7 +7517,7 @@ errors         = ["22016"]
 #               type as a function row's (jsonb_path_query's vars '{}' and silent false).
 # volatility    OPTIONAL (default "immutable"): the row's provolatile (jsonb_path_query_tz is stable).
 # cores         OPTIONAL (transitional): the cores that have the row so far, while a step lands Go
-#               first (builtin-registration.md §7 step 6c item 4; an [[operator]] row's field).
+#               first (an [[operator]] row's field).
 #
 # A row no FROM resolver hook types registers as a set-returning function naming its set kernel
 # (kernels.toml set_returning, builtin-registration.md §7 step 6c item 4): one registration per row,
@@ -7760,31 +7760,13 @@ errors         = ["22023"]
 # 22023, PG). Each produced row charges one generated_row on top of the call's regex work (the
 # operator_eval + regex_compile + regex_step regexp_match charges). `result = "text[]"` is a concrete
 # array id (the operator precedent). FROM-clause only, implicitly lateral, like every SRF.
-# jsonb_path_query(jsonb, jsonpath) → setof jsonb (P2, jsonpath.md §5.2): one jsonb row per item of
-# the path's evaluation sequence over the context document. A NULL argument yields zero rows; each
-# produced row charges one generated_row on top of the path evaluation. PG declares no OUT parameter
-# (its parameters are target/path/vars/silent, all IN), so the column is named after the function.
-# The optional vars (DEFAULT '{}') / silent (DEFAULT false) arguments, named notation, and the STABLE
-# jsonb_path_query_tz twin are hand-resolved (jsonpath.md §5, §5.2), so this row records the
-# required arguments only. The errors are the strict-mode evaluation errors.
-[[set_returning]]
-name           = "jsonb_path_query"
-kind           = "set_returning"
-surface        = "jsonb_path_query"
-arity          = 2
-arg_families   = ["jsonb", "jsonpath"]
-arg_resolution = "none"
-result         = "jsonb"
-column         = "jsonb_path_query"
-column_source  = "function"
-null           = "empty_on_null"
-errors         = ["22033", "22038", "2203A", "2203C"]
-cores          = ["rust", "ts"]
-
-# jsonb_path_query(target, path, vars DEFAULT '{}', silent DEFAULT false) and its stable _tz twin as
-# PostgreSQL declares them (Go first, builtin-registration.md §7 step 6c item 4): the rows a
-# set-returning registration is generated from, with PostgreSQL's parameter names and defaults, so a
-# call may omit the trailing two or name any. Each is implemented by a set kernel (kernels.toml).
+# jsonb_path_query(target jsonb, path jsonpath, vars jsonb DEFAULT '{}', silent boolean DEFAULT
+# false) → setof jsonb (P2, jsonpath.md §5.2) and its stable _tz twin as PostgreSQL declares them
+# (builtin-registration.md §7 step 6c item 4): one jsonb row per item of the path's evaluation
+# sequence over the context document, a call omitting the trailing two or naming any. A NULL argument
+# yields zero rows; each produced row charges one generated_row on top of the path evaluation. PG
+# declares no OUT parameter, so the column is named after the function. Each is implemented by a set
+# kernel (kernels.toml).
 [[set_returning]]
 name           = "jsonb_path_query"
 kind           = "set_returning"
@@ -7799,7 +7781,6 @@ null           = "empty_on_null"
 errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
 arg_names      = ["target", "path", "vars", "silent"]
 arg_defaults   = ["'{}'", "false"]
-cores          = ["go"]
 
 [[set_returning]]
 name           = "jsonb_path_query_tz"
@@ -7816,7 +7797,6 @@ errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039",
 arg_names      = ["target", "path", "vars", "silent"]
 arg_defaults   = ["'{}'", "false"]
 volatility     = "stable"
-cores          = ["go"]
 
 [[set_returning]]
 name           = "regexp_matches"

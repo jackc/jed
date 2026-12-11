@@ -43,6 +43,7 @@ import {
   matchBinaryOperator,
   prefixOperatorFor,
 } from "../src/reserved_operators.ts";
+import { SET_KERNEL_BINDERS } from "../src/reserved_set_functions.ts";
 import { builtinTier } from "../src/reserved_tier.ts";
 import { resolvedTypeOf, rtName } from "../src/scope.ts";
 import type { ScalarType } from "../src/types.ts";
@@ -112,17 +113,20 @@ function explainText(s: Session, sql: string): string {
 }
 
 // The hand-written binders bind exactly the kernels the catalog lists: a window kernel by its window
-// plan, an aggregate kernel by its accumulator plan, every other kernel by a node binder.
+// plan, an aggregate kernel by its accumulator plan, a set-returning kernel by its row source, every
+// other kernel by a node binder.
 test("the hand-written binders bind exactly the kernels the catalog lists", () => {
   for (const k of ENGINE_KERNEL_ROWS) {
     const node = ENGINE_KERNEL_BINDERS.has(k.name);
     const window = WINDOW_KERNEL_PLANS.has(k.name);
     const agg = AGGREGATE_KERNEL_PLANS.has(k.name);
+    const set = SET_KERNEL_BINDERS.has(k.name);
     assert.ok(
-      [node, window, agg].filter((b) => b).length === 1 &&
+      [node, window, agg, set].filter((b) => b).length === 1 &&
         window === (k.window === true) &&
-        agg === (k.aggregate === true),
-      `kernel ${k.name}: node binder ${node}, window plan ${window}, accumulator plan ${agg}, window kernel ${k.window === true}, aggregate kernel ${k.aggregate === true}`,
+        agg === (k.aggregate === true) &&
+        set === (k.setReturning === true),
+      `kernel ${k.name}: node binder ${node}, window plan ${window}, accumulator plan ${agg}, row source ${set}, window kernel ${k.window === true}, aggregate kernel ${k.aggregate === true}, set kernel ${k.setReturning === true}`,
     );
   }
   const catalog = ENGINE_KERNEL_ROWS.map((k) => k.name).sort();
@@ -130,6 +134,7 @@ test("the hand-written binders bind exactly the kernels the catalog lists", () =
     ...ENGINE_KERNEL_BINDERS.keys(),
     ...WINDOW_KERNEL_PLANS.keys(),
     ...AGGREGATE_KERNEL_PLANS.keys(),
+    ...SET_KERNEL_BINDERS.keys(),
   ].sort();
   assert.deepEqual(bound, catalog);
 });

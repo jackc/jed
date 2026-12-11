@@ -152,7 +152,7 @@ end
 
 # The hand-resolved names that return a set (catalog.toml hand_resolved_set_returning): sorted, each
 # one of hand_resolved_functions and none a [[set_returning]] row's but a row some cores do not have
-# yet (`cores`, jsonb_path_query_tz while it lands Go first).
+# yet (`cores`, while a step lands Go first).
 def hand_resolved_set_returning
   names = TomlRB.load_file(CATALOG)["hand_resolved_set_returning"] || []
   fail!("#{CATALOG}: hand_resolved_set_returning is empty") if names.empty?

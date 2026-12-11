@@ -502,69 +502,6 @@ fn resolve_named_reserved_call(
     resolve_scalar_func(scope, name, &positional, None, false, star, agg, params)
 }
 
-/// Resolve `regexp_replace`/`regexp_match` (regex.md §8) and the Oracle-compat `regexp_like`/
-/// `regexp_count`/`regexp_substr`/`regexp_instr` (regex.md §8b) → a [`RExpr::RegexFunc`] whose result
-/// type lives in the surrounding [`ResolvedType`]. All are STRICT (NULL arg propagates). The text
-/// slots (source, pattern, flags) require text-or-null; the numeric slots (start/N/endoption/subexpr)
-/// require integer-or-null (a non-integer is 42883, jed's strict-typing stance). A constant pattern
-/// is precompiled once here (the precompilation contract, regex.md §5) — but only when the
-/// case-insensitive `i` flag is statically known (the flags arg absent or a constant), and only when
-/// it compiles: a malformed one raises at its first evaluation.
-pub(crate) fn resolve_regex_func(
-    scope: &Scope,
-    name: &str, // the exact (folded) name
-    args: &[Expr],
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
-    // (func, flags arg index, the integer-typed argument positions) per name + arity. Source(0) and
-    // pattern(1) are always text; everything else is an integer except the flags slot (regex.md §8b).
-    let (func, flags_idx, int_positions): (RegexFunc, Option<usize>, &[usize]) =
-        match (name, args.len()) {
-            ("regexp_replace", 3) => (RegexFunc::Replace, None, &[]),
-            ("regexp_replace", 4) => (RegexFunc::Replace, Some(3), &[]),
-            ("regexp_match", 2) => (RegexFunc::Match, None, &[]),
-            ("regexp_match", 3) => (RegexFunc::Match, Some(2), &[]),
-            ("regexp_like", 2) => (RegexFunc::Like, None, &[]),
-            ("regexp_like", 3) => (RegexFunc::Like, Some(2), &[]),
-            ("regexp_count", 2) => (RegexFunc::Count, None, &[]),
-            ("regexp_count", 3) => (RegexFunc::Count, None, &[2]),
-            ("regexp_count", 4) => (RegexFunc::Count, Some(3), &[2]),
-            ("regexp_substr", 2) => (RegexFunc::Substr, None, &[]),
-            ("regexp_substr", 3) => (RegexFunc::Substr, None, &[2]),
-            ("regexp_substr", 4) => (RegexFunc::Substr, None, &[2, 3]),
-            ("regexp_substr", 5) => (RegexFunc::Substr, Some(4), &[2, 3]),
-            ("regexp_substr", 6) => (RegexFunc::Substr, Some(4), &[2, 3, 5]),
-            ("regexp_instr", 2) => (RegexFunc::Instr, None, &[]),
-            ("regexp_instr", 3) => (RegexFunc::Instr, None, &[2]),
-            ("regexp_instr", 4) => (RegexFunc::Instr, None, &[2, 3]),
-            ("regexp_instr", 5) => (RegexFunc::Instr, None, &[2, 3, 4]),
-            ("regexp_instr", 6) => (RegexFunc::Instr, Some(5), &[2, 3, 4]),
-            ("regexp_instr", 7) => (RegexFunc::Instr, Some(5), &[2, 3, 4, 6]),
-            ("regexp_split_to_array", 2) => (RegexFunc::SplitToArray, None, &[]),
-            ("regexp_split_to_array", 3) => (RegexFunc::SplitToArray, Some(2), &[]),
-            // The set-returning forms (regex.md §8c), reached from `resolve_srf` only.
-            ("regexp_matches", 2) => (RegexFunc::Matches, None, &[]),
-            ("regexp_matches", 3) => (RegexFunc::Matches, Some(2), &[]),
-            ("regexp_split_to_table", 2) => (RegexFunc::SplitToTable, None, &[]),
-            ("regexp_split_to_table", 3) => (RegexFunc::SplitToTable, Some(2), &[]),
-            _ => return Err(no_func_overload(name)),
-        };
-    let mut rargs = Vec::with_capacity(args.len());
-    for (i, a) in args.iter().enumerate() {
-        if int_positions.contains(&i) {
-            let (r, t) = resolve(scope, a, Some(ScalarType::Int64), agg, params)?;
-            require_int_or_null(&t, name)?;
-            rargs.push(r);
-        } else {
-            let (r, t) = text_operand(resolve(scope, a, Some(ScalarType::Text), agg, params)?);
-            require_text_or_null(&t)?;
-            rargs.push(r);
-        }
-    }
-    regex_func_node(scope, func, flags_idx, rargs, params)
-}
-
 /// Build the [`RExpr::RegexFunc`] node over resolved arguments (source and pattern at 0 and 1, the
 /// flags at `flags_idx`): precompile a constant pattern and pick the result type. Shared by the
 /// regexp_* functions and the regex `substring(text, text)` overload (regex.md §8d).
@@ -640,16 +577,6 @@ pub(crate) fn regex_func_node(
         },
         result,
     ))
-}
-
-/// A numeric regexp_* argument (start/N/endoption/subexpr, regex.md §8b) must be an integer type, or
-/// a bare NULL literal (which short-circuits the whole call to NULL at eval). A non-integer operand
-/// is 42883 — jed's strict-typing stance rather than PG's implicit text→int cast.
-pub(crate) fn require_int_or_null(ty: &ResolvedType, name: &str) -> Result<()> {
-    match ty {
-        ResolvedType::Int(_) | ResolvedType::Null => Ok(()),
-        _ => Err(no_func_overload(name)),
-    }
 }
 
 /// Named notation is only valid for a function that declares parameter names. Reject it on any
@@ -1076,7 +1003,7 @@ pub(crate) fn resolve_host_literal_call(
 }
 
 /// Reads candidate `id`'s reserved registration (a reserved function's form,
-/// `ReservedTier::function_forms`), `None` for a host candidate.
+/// `ReservedTier::call_forms`), `None` for a host candidate.
 pub(crate) type ReservedOf<'r> = dyn Fn(usize) -> Option<&'r crate::extension::HostFunction> + 'r;
 
 /// Whether any of `forms` is a reserved function's.
@@ -1448,7 +1375,7 @@ pub(crate) fn decimal_argument(t: &ResolvedType) -> bool {
 /// position converts to.
 pub(crate) struct CoercedCandidate {
     pub(crate) host: usize,
-    score: u32,
+    pub(crate) score: u32,
     targets: Vec<Option<ScalarType>>,
     /// Per position, the registered implicit host cast that converts it (host-types.md §6.2).
     casts: Vec<Option<crate::host_type::HostCastEntry>>,

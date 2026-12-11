@@ -131,8 +131,8 @@ schema_version = 1
 #                 their arg_families; its result is the SETOF type (one column), or, with columns,
 #                 none: the rows are the columns. A set-returning registration names one (jed's own
 #                 only so far: every set kernel is host = false), and its facts are the row's
-#                 (errors; strict, as empty_on_null; the row's volatility; cost generated_row). Go
-#                 first (builtin-registration.md §7 step 6c item 4).
+#                 (errors; strict, as empty_on_null; the row's volatility; cost generated_row)
+#                 (builtin-registration.md §7 step 6c item 4).
 # columns         OPTIONAL, only on a set kernel, in place of result: its output columns,
 #                 PostgreSQL's OUT parameters (RETURNS TABLE), each { name, types } (a types slot):
 #                 json_each's key text and value json. The row's column is the last one's name and
@@ -7356,7 +7356,7 @@ cost = "aggregate_accumulate"
 host = false
 builtin = [{ name = "jsonb_object_agg_unique" }]
 
-# --- the set-returning rows (builtin-registration.md §7 step 6c item 4, Go first) -------------
+# --- the set-returning rows (builtin-registration.md §7 step 6c item 4) -----------------------
 # One set kernel per [[set_returning]] call form no FROM resolver hook types, named as PostgreSQL's
 # prosrc (the flags form _flags, as regexp_match's): each expands its arguments into the rows the
 # engine's own producer emits — the json[b] array elements, object keys and members, the regular
@@ -7378,7 +7378,6 @@ errors = ["2201B"]
 cost = "generated_row"
 host = false
 builtin = [{ name = "regexp_matches", families = ["text", "text"] }]
-cores = ["go"]
 
 # regexp_matches(string, pattern, flags).
 [[kernel]]
@@ -7394,7 +7393,6 @@ errors = ["2201B"]
 cost = "generated_row"
 host = false
 builtin = [{ name = "regexp_matches", families = ["text", "text", "text"] }]
-cores = ["go"]
 
 # regexp_split_to_table(string, pattern): one text row per piece.
 [[kernel]]
@@ -7410,7 +7408,6 @@ errors = ["2201B"]
 cost = "generated_row"
 host = false
 builtin = [{ name = "regexp_split_to_table", families = ["text", "text"] }]
-cores = ["go"]
 
 # regexp_split_to_table(string, pattern, flags): g is 22023.
 [[kernel]]
@@ -7426,7 +7423,6 @@ errors = ["2201B", "22023"]
 cost = "generated_row"
 host = false
 builtin = [{ name = "regexp_split_to_table", families = ["text", "text", "text"] }]
-cores = ["go"]
 
 # jsonb_array_elements(jsonb): one jsonb row per array element (OUT value).
 [[kernel]]
@@ -7442,7 +7438,6 @@ errors = ["22023"]
 cost = "generated_row"
 host = false
 builtin = [{ name = "jsonb_array_elements", families = ["jsonb"] }]
-cores = ["go"]
 
 # jsonb_array_elements_text(jsonb): one text row per array element (OUT value).
 [[kernel]]
@@ -7458,7 +7453,6 @@ errors = ["22023"]
 cost = "generated_row"
 host = false
 builtin = [{ name = "jsonb_array_elements_text", families = ["jsonb"] }]
-cores = ["go"]
 
 # json_array_elements(json): one json row per array element (OUT value).
 [[kernel]]
@@ -7474,7 +7468,6 @@ errors = ["22023"]
 cost = "generated_row"
 host = false
 builtin = [{ name = "json_array_elements", families = ["json"] }]
-cores = ["go"]
 
 # json_array_elements_text(json): one text row per array element (OUT value).
 [[kernel]]
@@ -7490,7 +7483,6 @@ errors = ["22023"]
 cost = "generated_row"
 host = false
 builtin = [{ name = "json_array_elements_text", families = ["json"] }]
-cores = ["go"]
 
 # jsonb_object_keys(jsonb): one text row per object key.
 [[kernel]]
@@ -7506,7 +7498,6 @@ errors = ["22023"]
 cost = "generated_row"
 host = false
 builtin = [{ name = "jsonb_object_keys", families = ["jsonb"] }]
-cores = ["go"]
 
 # json_object_keys(json): one text row per object key.
 [[kernel]]
@@ -7522,7 +7513,6 @@ errors = ["22023"]
 cost = "generated_row"
 host = false
 builtin = [{ name = "json_object_keys", families = ["json"] }]
-cores = ["go"]
 
 # jsonb_each(jsonb): one (key text, value jsonb) row per object member.
 [[kernel]]
@@ -7538,7 +7528,6 @@ errors = ["22023"]
 cost = "generated_row"
 host = false
 builtin = [{ name = "jsonb_each", families = ["jsonb"] }]
-cores = ["go"]
 
 # jsonb_each_text(jsonb): one (key text, value text) row per object member.
 [[kernel]]
@@ -7554,7 +7543,6 @@ errors = ["22023"]
 cost = "generated_row"
 host = false
 builtin = [{ name = "jsonb_each_text", families = ["jsonb"] }]
-cores = ["go"]
 
 # json_each(json): one (key text, value json) row per object member.
 [[kernel]]
@@ -7570,7 +7558,6 @@ errors = ["22023"]
 cost = "generated_row"
 host = false
 builtin = [{ name = "json_each", families = ["json"] }]
-cores = ["go"]
 
 # json_each_text(json): one (key text, value text) row per object member.
 [[kernel]]
@@ -7586,7 +7573,6 @@ errors = ["22023"]
 cost = "generated_row"
 host = false
 builtin = [{ name = "json_each_text", families = ["json"] }]
-cores = ["go"]
 
 # jsonb_path_query(target, path, vars, silent): one jsonb row per item of the path's sequence.
 [[kernel]]
@@ -7602,7 +7588,6 @@ errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A"
 cost = "generated_row"
 host = false
 builtin = [{ name = "jsonb_path_query", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
-cores = ["go"]
 
 # jsonb_path_query_tz: jsonb_path_query's stable twin (jsonpath.md §5.1).
 [[kernel]]
@@ -7618,7 +7603,6 @@ errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A"
 cost = "generated_row"
 host = false
 builtin = [{ name = "jsonb_path_query_tz", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
-cores = ["go"]
 
 # --- type codecs -----------------------------------------------------------------------------
 # A CODEC is the engine kernel that supplies a scalar type's text input and output — PostgreSQL's
@@ -7882,31 +7866,3 @@ name = "resolve_generate_series"
 call = "from"
 functions = ["generate_series"]
 retires = "a cardinality computed from constant arguments (a declared ROWS is a constant, §3.4 item 1) and dependency classes (§3.3 item 9) for the timestamptz forms"
-
-[[resolver_hook]]
-name = "resolve_regexp_set"
-call = "from"
-functions = ["regexp_matches", "regexp_split_to_table"]
-cores = ["rust", "ts"]
-retires = "catalog rows resolved as set-returning signatures (a prepare hook compiling a constant pattern, step 3c)"
-
-[[resolver_hook]]
-name = "resolve_json_each"
-call = "from"
-functions = ["json_each", "json_each_text", "jsonb_each", "jsonb_each_text"]
-cores = ["rust", "ts"]
-retires = "catalog rows resolved as set-returning signatures (RETURNS TABLE, a literal adapting to json or jsonb)"
-
-[[resolver_hook]]
-name = "resolve_json_elements"
-call = "from"
-functions = ["json_array_elements", "json_array_elements_text", "json_object_keys", "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_object_keys"]
-cores = ["rust", "ts"]
-retires = "catalog rows resolved as set-returning signatures (SETOF a fixed type, a literal adapting to json or jsonb)"
-
-[[resolver_hook]]
-name = "resolve_jsonpath_set"
-call = "from"
-functions = ["jsonb_path_query", "jsonb_path_query_tz"]
-cores = ["rust", "ts"]
-retires = "catalog rows resolved as set-returning signatures (named parameters, constant defaults, step 3b)"

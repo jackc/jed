@@ -1715,8 +1715,8 @@ mod tests {
     use super::*;
 
     // The hand-written binders bind exactly the kernels the shared catalog lists: the listed ones
-    // and the operator rows' by name, a window kernel by its window plan and an aggregate kernel by
-    // its accumulator plan, all disjoint.
+    // and the operator rows' by name, a window kernel by its window plan, an aggregate kernel by
+    // its accumulator plan and a set-returning kernel by its row source, all disjoint.
     #[test]
     fn engine_kernel_binders_match_catalog() {
         let mut catalog: Vec<&str> = crate::kernels_gen::ENGINE_KERNEL_ROWS
@@ -1727,15 +1727,18 @@ mod tests {
             let node = kernel_binder(k.name).is_some();
             let window = window_kernel_plan(k.name).is_some();
             let agg = aggregate_kernel_plan(k.name).is_some();
+            let set = set_kernel_binder(k.name).is_some();
             assert!(
-                [node, window, agg].iter().filter(|b| **b).count() == 1
+                [node, window, agg, set].iter().filter(|b| **b).count() == 1
                     && window == k.window
-                    && agg == k.aggregate,
+                    && agg == k.aggregate
+                    && set == k.set_returning,
                 "kernel {}: node binder {node}, window plan {window}, accumulator plan {agg}, \
-                 window kernel {}, aggregate kernel {}",
+                 row source {set}, window kernel {}, aggregate kernel {}, set kernel {}",
                 k.name,
                 k.window,
-                k.aggregate
+                k.aggregate,
+                k.set_returning
             );
         }
         let mut bound: Vec<&str> = ENGINE_KERNEL_BINDERS.iter().map(|(n, _)| *n).collect();
@@ -1753,6 +1756,7 @@ mod tests {
         );
         bound.extend(WINDOW_KERNEL_PLANS.iter().map(|(n, _)| *n));
         bound.extend(AGGREGATE_KERNEL_PLANS.iter().map(|(n, _)| *n));
+        bound.extend(SET_KERNEL_BINDERS.iter().map(|(n, _)| *n));
         catalog.sort_unstable();
         bound.sort_unstable();
         assert_eq!(bound, catalog);

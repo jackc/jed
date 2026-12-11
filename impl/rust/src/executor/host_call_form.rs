@@ -179,7 +179,7 @@ pub(crate) struct HostCallForm<'a> {
     /// [`FILE_TIER`](crate::extension::FILE_TIER) for a database's function definition
     /// (executor/funcdef.rs); for an operator's form, the operator's own component.
     pub(crate) tier: usize,
-    /// A reserved function's registration (`ReservedTier::function_forms`), whose `id` indexes the
+    /// A reserved function's registration (`ReservedTier::call_forms`), whose `id` indexes the
     /// reserved tier's registrations rather than the host registry's; `None` for a host function.
     pub(crate) entry: Option<&'a HostFunction>,
 }

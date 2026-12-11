@@ -183,10 +183,11 @@ eval *logic* they dispatch to stays hand-written (§2).
   VARIADIC row (`variadic = true`) its VARIADIC last parameter (`WithVariadic`), so a spread or the
   keyword's array reaches it, and a row with `arg_defaults` its defaults (`WithDefaults(reservedDefault(type, literal))`,
   each literal read by its parameter's type); a `"text[]"` family in a function row's `arg_families` is a fixed
-  container slot ([builtin-registration.md §7](builtin-registration.md) step 6c item 4). Go's files also
-  carry its set-returning registrations (`registerReservedSetFunctions`): one per `[[set_returning]]`
+  container slot ([builtin-registration.md §7](builtin-registration.md) step 6c item 4). The same files carry
+  the set-returning registrations (Go's `registerReservedSetFunctions`, Rust's and TypeScript's
+  `RESERVED_SET_FUNCTION_ROWS`): one per `[[set_returning]]`
   row no `FROM` hook types and set kernel naming it, a `TABLE(...)` kernel's `columns` its OUT
-  parameters, with the row's names, defaults and volatility (step 6c item 4, Go first). The same files carry the
+  parameters, with the row's names, defaults and volatility (step 6c item 4). The same files carry the
   **type codecs** (`[[codec]]`, `ENGINE_CODEC_ROWS` / `engineCodecRows`;
   [builtin-registration.md §3.6](builtin-registration.md) item 1): each codec's name, its type, that
   type's class and `bytes(n)` width (derived from `scalars.toml`), its typmod packing, session input

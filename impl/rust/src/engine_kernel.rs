@@ -216,6 +216,15 @@ pub(crate) fn resolve_engine_kernel(
                 .to_string(),
         ));
     }
+    // A set-returning kernel backs a set-returning registration, and only it (PostgreSQL's
+    // proretset is the function's).
+    if k.set_returning != f.engine_set {
+        return Err(fail(if k.set_returning {
+            "returns a set; a set-returning function names it".to_string()
+        } else {
+            "does not return a set".to_string()
+        }));
+    }
     if f.arg_types.len() != k.args.len() {
         return Err(fail(format!(
             "takes {} arguments, not {}",
@@ -266,37 +275,31 @@ pub(crate) fn resolve_engine_kernel(
             }
         }
     }
-    match f.generic.as_ref().map(|g| &g.rule) {
-        Some(crate::executor::GenResultRule::Poly(kind)) => {
-            let name = crate::executor::polymorphic_slot_name(*kind);
-            if k.result.polymorphic != name {
-                return Err(fail(format!(
-                    "does not return {name} (it returns {})",
-                    describe(&k.result)
-                )));
-            }
-        }
-        // A fixed container result (jed's own registrations only, engine_kernel_signature) meets
-        // the contract result naming that type.
-        Some(crate::executor::GenResultRule::Fixed(sl)) if sl.ctype.is_some() => {
-            let name = sl.name();
-            if !k.result.builtins.contains(&name.as_str()) {
-                return Err(fail(format!(
-                    "does not return {name} (it returns {})",
-                    describe(&k.result)
-                )));
-            }
-        }
-        _ => {}
-    }
-    for t in &results {
-        if !admits(&k.result, t) {
+    if f.set_columns.is_some() || !k.columns.is_empty() {
+        // A TABLE registration's columns are the kernel's output columns, name for name and each
+        // type meeting its column's slot.
+        let cols = f.set_columns.as_deref().unwrap_or(&[]);
+        if cols.len() != k.columns.len() {
             return Err(fail(format!(
-                "does not return {} (it returns {})",
-                t.canonical_name(),
-                describe(&k.result)
+                "returns {} columns, not {}",
+                k.columns.len(),
+                cols.len()
             )));
         }
+        for (i, (c, kc)) in cols.iter().zip(k.columns).enumerate() {
+            let ty = crate::executor::declared_name(&c.type_name);
+            if c.name != kc.name || !kc.slot.builtins.contains(&ty.as_str()) {
+                return Err(fail(format!(
+                    "does not return column {} {ty} (column {} is {} {})",
+                    c.name,
+                    i + 1,
+                    kc.name,
+                    describe(&kc.slot)
+                )));
+            }
+        }
+    } else {
+        check_kernel_result(f, k, &results, &fail)?;
     }
     if f.declared & (DECL_COST | DECL_SIZE_COST) != 0 {
         return Err(fail(
@@ -352,6 +355,50 @@ pub(crate) fn resolve_engine_kernel(
     f.cost = k.cost;
     f.per_byte = 0;
     Ok(k)
+}
+
+/// The check of [`resolve_engine_kernel`] that a registration's result meets kernel `k`'s result
+/// slot: a polymorphic result the slot of its pseudo-type, a fixed container result the slot naming
+/// its type, and every other result type it may return (`results`) the slot.
+fn check_kernel_result(
+    f: &HostFunction,
+    k: &EngineKernelRow,
+    results: &[SigType],
+    fail: &dyn Fn(String) -> EngineError,
+) -> Result<()> {
+    match f.generic.as_ref().map(|g| &g.rule) {
+        Some(crate::executor::GenResultRule::Poly(kind)) => {
+            let name = crate::executor::polymorphic_slot_name(*kind);
+            if k.result.polymorphic != name {
+                return Err(fail(format!(
+                    "does not return {name} (it returns {})",
+                    describe(&k.result)
+                )));
+            }
+        }
+        // A fixed container result (jed's own registrations only, engine_kernel_signature) meets
+        // the contract result naming that type.
+        Some(crate::executor::GenResultRule::Fixed(sl)) if sl.ctype.is_some() => {
+            let name = sl.name();
+            if !k.result.builtins.contains(&name.as_str()) {
+                return Err(fail(format!(
+                    "does not return {name} (it returns {})",
+                    describe(&k.result)
+                )));
+            }
+        }
+        _ => {}
+    }
+    for t in results {
+        if !admits(&k.result, t) {
+            return Err(fail(format!(
+                "does not return {} (it returns {})",
+                t.canonical_name(),
+                describe(&k.result)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The types each argument of function `f` may have at no conversion and the result types it may

@@ -57,8 +57,21 @@ pub struct EngineKernelRow {
     #[allow(dead_code)] // a hypothetical-set call is told by its WITHIN GROUP syntax
     pub hypothetical: bool,
     pub variadic: bool,
+    /// A set-returning kernel (kernels.toml `set_returning`, PostgreSQL's proretset): a
+    /// FROM-clause row source whose rows are of its result type, or, with `columns`, of its
+    /// output columns (OUT parameters; `result` is then empty).
+    pub set_returning: bool,
+    pub columns: &'static [EngineKernelColumn],
     /// The catalog rows the kernel implements, in kernels.toml order.
     pub builtin: &'static [EngineKernelBuiltin],
+}
+
+/// One output column of a set-returning kernel (kernels.toml `columns`): its name and the slot
+/// its values meet.
+#[derive(Clone, Copy, Debug)]
+pub struct EngineKernelColumn {
+    pub name: &'static str,
+    pub slot: EngineKernelSlot,
 }
 
 /// One catalog row an engine kernel implements (kernels.toml `builtin`): the row named `name` at
@@ -111,6 +124,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["i16", "i16"],
@@ -154,6 +169,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["i16", "i16"],
@@ -197,6 +214,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "mul",
             types: &["i16", "i16"],
@@ -240,6 +259,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "div",
             types: &["i16", "i16"],
@@ -283,6 +304,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "mod",
             types: &["i16", "i16"],
@@ -319,6 +342,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "neg",
             types: &["i16"],
@@ -355,6 +380,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "abs",
             types: &["i16"],
@@ -398,6 +425,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "add",
@@ -455,6 +484,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "sub",
@@ -512,6 +543,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "mul",
@@ -569,6 +602,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "div",
@@ -626,6 +661,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "mod",
@@ -676,6 +713,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "neg",
             types: &["i32"],
@@ -712,6 +751,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "abs",
             types: &["i32"],
@@ -755,6 +796,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "add",
@@ -824,6 +867,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "sub",
@@ -893,6 +938,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "mul",
@@ -962,6 +1009,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "div",
@@ -1031,6 +1080,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "mod",
@@ -1093,6 +1144,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "neg",
             types: &["i64"],
@@ -1129,6 +1182,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "abs",
             types: &["i64"],
@@ -1165,6 +1220,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[],
     },
     EngineKernelRow {
@@ -1196,6 +1253,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[],
     },
     EngineKernelRow {
@@ -1227,6 +1286,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[],
     },
     EngineKernelRow {
@@ -1258,6 +1319,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[],
     },
     EngineKernelRow {
@@ -1289,6 +1352,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[],
     },
     EngineKernelRow {
@@ -1320,6 +1385,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[],
     },
     EngineKernelRow {
@@ -1351,6 +1418,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lower",
             types: &["text"],
@@ -1387,6 +1456,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "upper",
             types: &["text"],
@@ -1423,6 +1494,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "length",
@@ -1480,6 +1553,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "concat",
             types: &["text", "text"],
@@ -1516,6 +1591,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "btrim",
             types: &["text"],
@@ -1552,6 +1629,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ltrim",
             types: &["text"],
@@ -1588,6 +1667,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "rtrim",
             types: &["text"],
@@ -1636,6 +1717,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "substr",
@@ -1680,6 +1763,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "abs",
             types: &["decimal"],
@@ -1716,6 +1801,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "round",
             types: &["decimal"],
@@ -1759,6 +1846,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "round",
             types: &["decimal", "integer"],
@@ -1795,6 +1884,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "ceil",
@@ -1839,6 +1930,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "floor",
             types: &["decimal"],
@@ -1875,6 +1968,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "trunc",
             types: &["decimal"],
@@ -1918,6 +2013,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "trunc",
             types: &["decimal", "integer"],
@@ -1954,6 +2051,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sqrt",
             types: &["decimal"],
@@ -1990,6 +2089,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "exp",
             types: &["decimal"],
@@ -2026,6 +2127,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ln",
             types: &["decimal"],
@@ -2062,6 +2165,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "log",
             types: &["decimal"],
@@ -2098,6 +2203,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "log10",
             types: &["decimal"],
@@ -2141,6 +2248,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "log",
             types: &["decimal", "decimal"],
@@ -2184,6 +2293,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "power",
@@ -2228,6 +2339,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sign",
             types: &["decimal"],
@@ -2264,6 +2377,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "scale",
             types: &["decimal"],
@@ -2300,6 +2415,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "min_scale",
             types: &["decimal"],
@@ -2336,6 +2453,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "trim_scale",
             types: &["decimal"],
@@ -2372,6 +2491,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "factorial",
             types: &["integer"],
@@ -2415,6 +2536,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "div",
             types: &["decimal", "decimal"],
@@ -2451,6 +2574,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "abs",
             types: &["float"],
@@ -2487,6 +2612,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "ceil",
@@ -2531,6 +2658,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "floor",
             types: &["float"],
@@ -2567,6 +2696,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "trunc",
             types: &["float"],
@@ -2603,6 +2734,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "round",
             types: &["float"],
@@ -2639,6 +2772,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sqrt",
             types: &["float"],
@@ -2675,6 +2810,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "exp",
             types: &["float"],
@@ -2711,6 +2848,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ln",
             types: &["float"],
@@ -2747,6 +2886,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "log10",
             types: &["float"],
@@ -2783,6 +2924,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sin",
             types: &["float"],
@@ -2819,6 +2962,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "cos",
             types: &["float"],
@@ -2855,6 +3000,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "tan",
             types: &["float"],
@@ -2891,6 +3038,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "cbrt",
             types: &["float"],
@@ -2927,6 +3076,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "radians",
             types: &["float"],
@@ -2963,6 +3114,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "degrees",
             types: &["float"],
@@ -2999,6 +3152,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "asin",
             types: &["float"],
@@ -3035,6 +3190,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "acos",
             types: &["float"],
@@ -3071,6 +3228,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "atan",
             types: &["float"],
@@ -3107,6 +3266,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "cot",
             types: &["float"],
@@ -3143,6 +3304,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sinh",
             types: &["float"],
@@ -3179,6 +3342,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "cosh",
             types: &["float"],
@@ -3215,6 +3380,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "tanh",
             types: &["float"],
@@ -3251,6 +3418,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "asinh",
             types: &["float"],
@@ -3287,6 +3456,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "acosh",
             types: &["float"],
@@ -3323,6 +3494,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "atanh",
             types: &["float"],
@@ -3359,6 +3532,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sign",
             types: &["float"],
@@ -3402,6 +3577,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "round",
             types: &["float", "integer"],
@@ -3445,6 +3622,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "power",
@@ -3496,6 +3675,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "atan2",
             types: &["float", "float"],
@@ -3528,6 +3709,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "pi",
             types: &[],
@@ -3564,6 +3747,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "justify_hours",
             types: &["interval"],
@@ -3600,6 +3785,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "justify_days",
             types: &["interval"],
@@ -3636,6 +3823,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "justify_interval",
             types: &["interval"],
@@ -3679,6 +3868,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "age",
             types: &["timestamp", "timestamp"],
@@ -3722,6 +3913,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "age",
             types: &["timestamptz", "timestamptz"],
@@ -3758,6 +3951,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "age",
             types: &["timestamp"],
@@ -3794,6 +3989,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "age",
             types: &["timestamptz"],
@@ -3826,6 +4023,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "current_date",
             types: &[],
@@ -3858,6 +4057,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "localtime",
             types: &[],
@@ -3890,6 +4091,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "localtimestamp",
             types: &[],
@@ -3922,6 +4125,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "now",
             types: &[],
@@ -3954,6 +4159,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "clock_timestamp",
             types: &[],
@@ -3997,6 +4204,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "date_part",
             types: &["text", "date"],
@@ -4040,6 +4249,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "date_part",
             types: &["text", "timestamp"],
@@ -4083,6 +4294,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "date_part",
             types: &["text", "timestamptz"],
@@ -4126,6 +4339,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "date_part",
             types: &["text", "interval"],
@@ -4169,6 +4384,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "date_part",
             types: &["text", "time"],
@@ -4212,6 +4429,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "to_char",
             types: &["timestamp", "text"],
@@ -4255,6 +4474,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "to_char",
             types: &["timestamptz", "text"],
@@ -4298,6 +4519,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "to_char",
             types: &["interval", "text"],
@@ -4341,6 +4564,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "to_char",
@@ -4392,6 +4617,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "to_char",
             types: &["i64", "text"],
@@ -4435,6 +4662,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "to_char",
             types: &["decimal", "text"],
@@ -4478,6 +4707,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "to_char",
             types: &["f32", "text"],
@@ -4521,6 +4752,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "to_char",
             types: &["f64", "text"],
@@ -4564,6 +4797,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "to_timestamp",
             types: &["text", "text"],
@@ -4607,6 +4842,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "to_date",
             types: &["text", "text"],
@@ -4650,6 +4887,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "to_number",
             types: &["text", "text"],
@@ -4686,6 +4925,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "to_timestamp",
             types: &["float"],
@@ -4722,6 +4963,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "uuid_extract_version",
             types: &["uuid"],
@@ -4758,6 +5001,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "uuid_extract_timestamp",
             types: &["uuid"],
@@ -4790,6 +5035,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "uuidv4",
@@ -4830,6 +5077,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "uuidv7",
             types: &[],
@@ -4866,6 +5115,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "uuidv7",
             types: &["interval"],
@@ -4902,6 +5153,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "nextval",
             types: &["text"],
@@ -4938,6 +5191,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "currval",
             types: &["text"],
@@ -4981,6 +5236,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "setval",
             types: &["text", "integer"],
@@ -5029,6 +5286,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "setval",
             types: &["text", "integer", "boolean"],
@@ -5061,6 +5320,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lastval",
             types: &[],
@@ -5097,6 +5358,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "current_setting",
             types: &["text"],
@@ -5140,6 +5403,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "current_setting",
             types: &["text", "boolean"],
@@ -5176,6 +5441,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "length",
             types: &["bytea"],
@@ -5212,6 +5479,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "length",
@@ -5262,6 +5531,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "octet_length",
             types: &["text"],
@@ -5298,6 +5569,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "octet_length",
             types: &["bytea"],
@@ -5334,6 +5607,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "octet_length",
             types: &["bpchar"],
@@ -5370,6 +5645,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "bit_length",
             types: &["text"],
@@ -5406,6 +5683,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "bit_length",
             types: &["bytea"],
@@ -5449,6 +5728,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "substr",
@@ -5500,6 +5781,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "substr",
@@ -5556,6 +5839,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "substr",
@@ -5607,6 +5892,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "substring",
             types: &["text", "text"],
@@ -5655,6 +5942,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "substring",
             types: &["text", "text", "text"],
@@ -5703,6 +5992,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "overlay",
             types: &["text", "text", "integer"],
@@ -5756,6 +6047,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "overlay",
             types: &["text", "text", "integer", "integer"],
@@ -5804,6 +6097,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "overlay",
             types: &["bytea", "bytea", "integer"],
@@ -5857,6 +6152,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "overlay",
             types: &["bytea", "bytea", "integer", "integer"],
@@ -5900,6 +6197,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "left",
             types: &["text", "integer"],
@@ -5943,6 +6242,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "right",
             types: &["text", "integer"],
@@ -5986,6 +6287,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lpad",
             types: &["text", "integer"],
@@ -6034,6 +6337,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lpad",
             types: &["text", "integer", "text"],
@@ -6077,6 +6382,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "rpad",
             types: &["text", "integer"],
@@ -6125,6 +6432,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "rpad",
             types: &["text", "integer", "text"],
@@ -6168,6 +6477,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "btrim",
             types: &["text", "text"],
@@ -6211,6 +6522,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ltrim",
             types: &["text", "text"],
@@ -6254,6 +6567,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "rtrim",
             types: &["text", "text"],
@@ -6297,6 +6612,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "btrim",
             types: &["bytea", "bytea"],
@@ -6340,6 +6657,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ltrim",
             types: &["bytea", "bytea"],
@@ -6383,6 +6702,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "rtrim",
             types: &["bytea", "bytea"],
@@ -6431,6 +6752,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "replace",
             types: &["text", "text", "text"],
@@ -6479,6 +6802,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "translate",
             types: &["text", "text", "text"],
@@ -6522,6 +6847,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "repeat",
             types: &["text", "integer"],
@@ -6558,6 +6885,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "reverse",
             types: &["text"],
@@ -6601,6 +6930,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "strpos",
@@ -6652,6 +6983,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "position",
             types: &["bytea", "bytea"],
@@ -6700,6 +7033,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "split_part",
             types: &["text", "text", "integer"],
@@ -6743,6 +7078,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "starts_with",
             types: &["text", "text"],
@@ -6779,6 +7116,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ascii",
             types: &["text"],
@@ -6815,6 +7154,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "chr",
             types: &["integer"],
@@ -6851,6 +7192,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "initcap",
             types: &["text"],
@@ -6887,6 +7230,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "to_hex",
             types: &["integer"],
@@ -6930,6 +7275,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "encode",
             types: &["bytea", "text"],
@@ -6973,6 +7320,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "decode",
             types: &["text", "text"],
@@ -7016,6 +7365,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "get_byte",
             types: &["bytea", "integer"],
@@ -7064,6 +7415,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "set_byte",
             types: &["bytea", "integer", "integer"],
@@ -7107,6 +7460,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "get_bit",
             types: &["bytea", "integer"],
@@ -7155,6 +7510,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "set_bit",
             types: &["bytea", "integer", "integer"],
@@ -7191,6 +7548,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "md5",
             types: &["text"],
@@ -7227,6 +7586,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "md5",
             types: &["bytea"],
@@ -7263,6 +7624,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sha224",
             types: &["bytea"],
@@ -7299,6 +7662,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sha256",
             types: &["bytea"],
@@ -7335,6 +7700,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sha384",
             types: &["bytea"],
@@ -7371,6 +7738,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sha512",
             types: &["bytea"],
@@ -7407,6 +7776,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "quote_literal",
             types: &["text"],
@@ -7443,6 +7814,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "quote_ident",
             types: &["text"],
@@ -7479,6 +7852,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "quote_nullable",
             types: &["text"],
@@ -7522,6 +7897,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "like_escape",
             types: &["text", "text"],
@@ -7558,6 +7935,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "similar_to_escape",
             types: &["text"],
@@ -7601,6 +7980,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "similar_to_escape",
             types: &["text", "text"],
@@ -7637,6 +8018,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_typeof",
             types: &["jsonb"],
@@ -7673,6 +8056,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "json_typeof",
             types: &["json"],
@@ -7709,6 +8094,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_array_length",
             types: &["jsonb"],
@@ -7745,6 +8132,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "json_array_length",
             types: &["json"],
@@ -7781,6 +8170,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_strip_nulls",
             types: &["jsonb"],
@@ -7817,6 +8208,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "json_strip_nulls",
             types: &["json"],
@@ -7853,6 +8246,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_pretty",
             types: &["jsonb"],
@@ -7889,6 +8284,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "json_serialize",
             types: &["json"],
@@ -7925,6 +8322,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "json_serialize",
             types: &["jsonb"],
@@ -7968,6 +8367,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "and",
             types: &["boolean", "boolean"],
@@ -8011,6 +8412,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "or",
             types: &["boolean", "boolean"],
@@ -8047,6 +8450,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "not",
             types: &["boolean"],
@@ -8090,6 +8495,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["integer", "integer"],
@@ -8133,6 +8540,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["integer", "integer"],
@@ -8176,6 +8585,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["integer", "integer"],
@@ -8219,6 +8630,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["integer", "integer"],
@@ -8262,6 +8675,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["integer", "integer"],
@@ -8305,6 +8720,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["integer", "integer"],
@@ -8348,6 +8765,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["integer", "integer"],
@@ -8391,6 +8810,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["integer", "integer"],
@@ -8434,6 +8855,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["text", "text"],
@@ -8477,6 +8900,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["text", "text"],
@@ -8520,6 +8945,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["text", "text"],
@@ -8563,6 +8990,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["text", "text"],
@@ -8606,6 +9035,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["text", "text"],
@@ -8649,6 +9080,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["text", "text"],
@@ -8692,6 +9125,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["text", "text"],
@@ -8735,6 +9170,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["text", "text"],
@@ -8778,6 +9215,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["boolean", "boolean"],
@@ -8821,6 +9260,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["boolean", "boolean"],
@@ -8864,6 +9305,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["boolean", "boolean"],
@@ -8907,6 +9350,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["boolean", "boolean"],
@@ -8950,6 +9395,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["boolean", "boolean"],
@@ -8993,6 +9440,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["boolean", "boolean"],
@@ -9036,6 +9485,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["boolean", "boolean"],
@@ -9079,6 +9530,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["boolean", "boolean"],
@@ -9122,6 +9575,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["decimal", "decimal"],
@@ -9165,6 +9620,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["decimal", "decimal"],
@@ -9208,6 +9665,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["decimal", "decimal"],
@@ -9251,6 +9710,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["decimal", "decimal"],
@@ -9294,6 +9755,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["decimal", "decimal"],
@@ -9337,6 +9800,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["decimal", "decimal"],
@@ -9380,6 +9845,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["decimal", "decimal"],
@@ -9423,6 +9890,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["decimal", "decimal"],
@@ -9466,6 +9935,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["bytea", "bytea"],
@@ -9509,6 +9980,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["bytea", "bytea"],
@@ -9552,6 +10025,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["bytea", "bytea"],
@@ -9595,6 +10070,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["bytea", "bytea"],
@@ -9638,6 +10115,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["bytea", "bytea"],
@@ -9681,6 +10160,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["bytea", "bytea"],
@@ -9724,6 +10205,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["bytea", "bytea"],
@@ -9767,6 +10250,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["bytea", "bytea"],
@@ -9810,6 +10295,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["uuid", "uuid"],
@@ -9853,6 +10340,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["uuid", "uuid"],
@@ -9896,6 +10385,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["uuid", "uuid"],
@@ -9939,6 +10430,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["uuid", "uuid"],
@@ -9982,6 +10475,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["uuid", "uuid"],
@@ -10025,6 +10520,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["uuid", "uuid"],
@@ -10068,6 +10565,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["uuid", "uuid"],
@@ -10111,6 +10610,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["uuid", "uuid"],
@@ -10154,6 +10655,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["timestamp", "timestamp"],
@@ -10197,6 +10700,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["timestamp", "timestamp"],
@@ -10240,6 +10745,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["timestamp", "timestamp"],
@@ -10283,6 +10790,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["timestamp", "timestamp"],
@@ -10326,6 +10835,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["timestamp", "timestamp"],
@@ -10369,6 +10880,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["timestamp", "timestamp"],
@@ -10412,6 +10925,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["timestamp", "timestamp"],
@@ -10455,6 +10970,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["timestamp", "timestamp"],
@@ -10498,6 +11015,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["timestamptz", "timestamptz"],
@@ -10541,6 +11060,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["timestamptz", "timestamptz"],
@@ -10584,6 +11105,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["timestamptz", "timestamptz"],
@@ -10627,6 +11150,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["timestamptz", "timestamptz"],
@@ -10670,6 +11195,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["timestamptz", "timestamptz"],
@@ -10713,6 +11240,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["timestamptz", "timestamptz"],
@@ -10756,6 +11285,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["timestamptz", "timestamptz"],
@@ -10799,6 +11330,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["timestamptz", "timestamptz"],
@@ -10842,6 +11375,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["interval", "interval"],
@@ -10885,6 +11420,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["interval", "interval"],
@@ -10928,6 +11465,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["interval", "interval"],
@@ -10971,6 +11510,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["interval", "interval"],
@@ -11014,6 +11555,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["interval", "interval"],
@@ -11057,6 +11600,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["interval", "interval"],
@@ -11100,6 +11645,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["interval", "interval"],
@@ -11143,6 +11690,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["interval", "interval"],
@@ -11186,6 +11735,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "eq",
             types: &["float", "float"],
@@ -11229,6 +11780,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ne",
             types: &["float", "float"],
@@ -11272,6 +11825,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lt",
             types: &["float", "float"],
@@ -11315,6 +11870,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "gt",
             types: &["float", "float"],
@@ -11358,6 +11915,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "le",
             types: &["float", "float"],
@@ -11401,6 +11960,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ge",
             types: &["float", "float"],
@@ -11444,6 +12005,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_distinct_from",
             types: &["float", "float"],
@@ -11487,6 +12050,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_not_distinct_from",
             types: &["float", "float"],
@@ -11530,6 +12095,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "like",
             types: &["text", "text"],
@@ -11573,6 +12140,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ilike",
             types: &["text", "text"],
@@ -11616,6 +12185,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regex_match",
             types: &["text", "text"],
@@ -11659,6 +12230,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regex_imatch",
             types: &["text", "text"],
@@ -11695,6 +12268,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_null",
             types: &["any"],
@@ -11731,6 +12306,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "is_not_null",
             types: &["any"],
@@ -11774,6 +12351,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["decimal", "decimal"],
@@ -11817,6 +12396,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["decimal", "decimal"],
@@ -11860,6 +12441,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "mul",
             types: &["decimal", "decimal"],
@@ -11903,6 +12486,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "div",
             types: &["decimal", "decimal"],
@@ -11946,6 +12531,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "mod",
             types: &["decimal", "decimal"],
@@ -11982,6 +12569,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "neg",
             types: &["decimal"],
@@ -12025,6 +12614,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["float", "float"],
@@ -12068,6 +12659,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["float", "float"],
@@ -12111,6 +12704,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "mul",
             types: &["float", "float"],
@@ -12154,6 +12749,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "div",
             types: &["float", "float"],
@@ -12197,6 +12794,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "mod",
             types: &["float", "float"],
@@ -12233,6 +12832,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "neg",
             types: &["float"],
@@ -12276,6 +12877,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["interval", "interval"],
@@ -12319,6 +12922,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["interval", "interval"],
@@ -12355,6 +12960,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "neg",
             types: &["interval"],
@@ -12398,6 +13005,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["timestamp", "interval"],
@@ -12441,6 +13050,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["interval", "timestamp"],
@@ -12484,6 +13095,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["timestamp", "interval"],
@@ -12527,6 +13140,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["timestamptz", "interval"],
@@ -12570,6 +13185,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["interval", "timestamptz"],
@@ -12613,6 +13230,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["timestamptz", "interval"],
@@ -12656,6 +13275,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["timestamp", "timestamp"],
@@ -12699,6 +13320,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["timestamptz", "timestamptz"],
@@ -12742,6 +13365,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "mul",
             types: &["interval", "f64"],
@@ -12785,6 +13410,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "mul",
             types: &["f64", "interval"],
@@ -12828,6 +13455,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "div",
             types: &["interval", "f64"],
@@ -12871,6 +13500,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["date", "integer"],
@@ -12914,6 +13545,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["integer", "date"],
@@ -12957,6 +13590,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["date", "integer"],
@@ -13000,6 +13635,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["date", "date"],
@@ -13043,6 +13680,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["date", "interval"],
@@ -13086,6 +13725,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["interval", "date"],
@@ -13129,6 +13770,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["date", "interval"],
@@ -13172,6 +13815,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["time", "time"],
@@ -13215,6 +13860,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["time", "interval"],
@@ -13258,6 +13905,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["interval", "time"],
@@ -13301,6 +13950,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sub",
             types: &["time", "interval"],
@@ -13344,6 +13995,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["date", "time"],
@@ -13387,6 +14040,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "add",
             types: &["time", "date"],
@@ -13430,6 +14085,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "range_union",
             types: &["anyrange", "anyrange"],
@@ -13473,6 +14130,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "range_difference",
             types: &["anyrange", "anyrange"],
@@ -13516,6 +14175,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "range_intersect",
             types: &["anyrange", "anyrange"],
@@ -13552,6 +14213,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lower",
             types: &["anyrange"],
@@ -13588,6 +14251,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "upper",
             types: &["anyrange"],
@@ -13624,6 +14289,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "isempty",
             types: &["anyrange"],
@@ -13660,6 +14327,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lower_inc",
             types: &["anyrange"],
@@ -13696,6 +14365,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "upper_inc",
             types: &["anyrange"],
@@ -13732,6 +14403,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lower_inf",
             types: &["anyrange"],
@@ -13768,6 +14441,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "upper_inf",
             types: &["anyrange"],
@@ -13811,6 +14486,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "range_merge",
             types: &["anyrange", "anyrange"],
@@ -13847,6 +14524,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "enum_first",
             types: &["anyenum"],
@@ -13883,6 +14562,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "enum_last",
             types: &["anyenum"],
@@ -13919,6 +14600,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "enum_range",
             types: &["anyenum"],
@@ -13962,6 +14645,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "enum_range",
             types: &["anyenum", "anyenum"],
@@ -13998,6 +14683,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "array_ndims",
             types: &["anyarray"],
@@ -14041,6 +14728,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "array_length",
             types: &["anyarray", "integer"],
@@ -14084,6 +14773,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "array_lower",
             types: &["anyarray", "integer"],
@@ -14127,6 +14818,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "array_upper",
             types: &["anyarray", "integer"],
@@ -14163,6 +14856,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "cardinality",
             types: &["anyarray"],
@@ -14199,6 +14894,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "array_dims",
             types: &["anyarray"],
@@ -14242,6 +14939,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "array_remove",
             types: &["anycompatiblearray", "anycompatible"],
@@ -14290,6 +14989,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "array_replace",
             types: &["anycompatiblearray", "anycompatible", "anycompatible"],
@@ -14333,6 +15034,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "array_position",
             types: &["anycompatiblearray", "anycompatible"],
@@ -14381,6 +15084,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "array_position",
             types: &["anycompatiblearray", "anycompatible", "integer"],
@@ -14424,6 +15129,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "array_positions",
             types: &["anycompatiblearray", "anycompatible"],
@@ -14467,6 +15174,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "string_to_array",
             types: &["text", "text"],
@@ -14515,6 +15224,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "string_to_array",
             types: &["text", "text", "text"],
@@ -14558,6 +15269,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "array_to_string",
             types: &["anyarray", "text"],
@@ -14606,6 +15319,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "array_to_string",
             types: &["anyarray", "text", "text"],
@@ -14654,6 +15369,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "make_date",
             types: &["integer", "integer", "integer"],
@@ -14702,6 +15419,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "make_time",
             types: &["integer", "integer", "float"],
@@ -14765,6 +15484,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "make_timestamp",
             types: &[
@@ -14815,6 +15536,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_replace",
             types: &["text", "text", "text"],
@@ -14868,6 +15591,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_replace",
             types: &["text", "text", "text", "text"],
@@ -14911,6 +15636,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_like",
             types: &["text", "text"],
@@ -14959,6 +15686,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_like",
             types: &["text", "text", "text"],
@@ -15002,6 +15731,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_count",
             types: &["text", "text"],
@@ -15050,6 +15781,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_count",
             types: &["text", "text", "integer"],
@@ -15103,6 +15836,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_count",
             types: &["text", "text", "integer", "text"],
@@ -15146,6 +15881,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_substr",
             types: &["text", "text"],
@@ -15194,6 +15931,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_substr",
             types: &["text", "text", "integer"],
@@ -15247,6 +15986,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_substr",
             types: &["text", "text", "integer", "integer"],
@@ -15305,6 +16046,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_substr",
             types: &["text", "text", "integer", "integer", "text"],
@@ -15368,6 +16111,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_substr",
             types: &["text", "text", "integer", "integer", "text", "integer"],
@@ -15411,6 +16156,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_instr",
             types: &["text", "text"],
@@ -15459,6 +16206,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_instr",
             types: &["text", "text", "integer"],
@@ -15512,6 +16261,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_instr",
             types: &["text", "text", "integer", "integer"],
@@ -15570,6 +16321,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_instr",
             types: &["text", "text", "integer", "integer", "integer"],
@@ -15633,6 +16386,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_instr",
             types: &["text", "text", "integer", "integer", "integer", "text"],
@@ -15701,6 +16456,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_instr",
             types: &[
@@ -15746,6 +16503,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_match",
             types: &["text", "text"],
@@ -15794,6 +16553,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_match",
             types: &["text", "text", "text"],
@@ -15837,6 +16598,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_split_to_array",
             types: &["text", "text"],
@@ -15885,6 +16648,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regexp_split_to_array",
             types: &["text", "text", "text"],
@@ -15928,6 +16693,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "concat",
             types: &["bytea", "bytea"],
@@ -15971,6 +16738,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "concat",
@@ -16022,6 +16791,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "concat",
@@ -16073,6 +16844,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "concat",
@@ -16124,6 +16897,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "contains",
             types: &["anyarray", "anyarray"],
@@ -16167,6 +16942,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "contained_by",
             types: &["anyarray", "anyarray"],
@@ -16210,6 +16987,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "overlaps",
             types: &["anyarray", "anyarray"],
@@ -16253,6 +17032,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "contains",
             types: &["anyrange", "anyrange"],
@@ -16296,6 +17077,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "contains",
             types: &["anyrange", "anyelement"],
@@ -16339,6 +17122,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "contained_by",
             types: &["anyrange", "anyrange"],
@@ -16382,6 +17167,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "contained_by",
             types: &["anyelement", "anyrange"],
@@ -16425,6 +17212,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "overlaps",
             types: &["anyrange", "anyrange"],
@@ -16468,6 +17257,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "strictly_left",
             types: &["anyrange", "anyrange"],
@@ -16511,6 +17302,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "strictly_right",
             types: &["anyrange", "anyrange"],
@@ -16554,6 +17347,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "not_extend_right",
             types: &["anyrange", "anyrange"],
@@ -16597,6 +17392,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "not_extend_left",
             types: &["anyrange", "anyrange"],
@@ -16640,6 +17437,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "adjacent",
             types: &["anyrange", "anyrange"],
@@ -16676,6 +17475,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "concat",
             types: &["any"],
@@ -16719,6 +17520,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "concat_ws",
             types: &["text", "any"],
@@ -16762,6 +17565,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "format",
             types: &["text", "any"],
@@ -16798,6 +17603,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "format",
             types: &["text"],
@@ -16834,6 +17641,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "num_nulls",
             types: &["any"],
@@ -16870,6 +17679,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "num_nonnulls",
             types: &["any"],
@@ -16923,6 +17734,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_set",
             types: &["jsonb", "text[]", "jsonb", "boolean"],
@@ -16981,6 +17794,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_set_lax",
             types: &["jsonb", "text[]", "jsonb", "boolean", "text"],
@@ -17034,6 +17849,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_insert",
             types: &["jsonb", "text[]", "jsonb", "boolean"],
@@ -17070,6 +17887,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "json_object",
             types: &["text[]"],
@@ -17113,6 +17932,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "json_object",
             types: &["text[]", "text[]"],
@@ -17149,6 +17970,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_object",
             types: &["text[]"],
@@ -17192,6 +18015,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_object",
             types: &["text[]", "text[]"],
@@ -17248,6 +18073,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_path_exists",
             types: &["jsonb", "jsonpath", "jsonb", "boolean"],
@@ -17304,6 +18131,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_path_exists_tz",
             types: &["jsonb", "jsonpath", "jsonb", "boolean"],
@@ -17360,6 +18189,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_path_match",
             types: &["jsonb", "jsonpath", "jsonb", "boolean"],
@@ -17416,6 +18247,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_path_match_tz",
             types: &["jsonb", "jsonpath", "jsonb", "boolean"],
@@ -17472,6 +18305,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_path_query_array",
             types: &["jsonb", "jsonpath", "jsonb", "boolean"],
@@ -17528,6 +18363,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_path_query_array_tz",
             types: &["jsonb", "jsonpath", "jsonb", "boolean"],
@@ -17584,6 +18421,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_path_query_first",
             types: &["jsonb", "jsonpath", "jsonb", "boolean"],
@@ -17640,6 +18479,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_path_query_first_tz",
             types: &["jsonb", "jsonpath", "jsonb", "boolean"],
@@ -17683,6 +18524,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "i32range",
@@ -17739,6 +18582,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "i32range",
@@ -17790,6 +18635,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "i64range",
@@ -17846,6 +18693,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "i64range",
@@ -17897,6 +18746,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "numrange",
             types: &["decimal", "decimal"],
@@ -17945,6 +18796,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "numrange",
             types: &["decimal", "decimal", "text"],
@@ -17988,6 +18841,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "tsrange",
             types: &["timestamp", "timestamp"],
@@ -18036,6 +18891,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "tsrange",
             types: &["timestamp", "timestamp", "text"],
@@ -18079,6 +18936,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "tstzrange",
             types: &["timestamptz", "timestamptz"],
@@ -18127,6 +18986,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "tstzrange",
             types: &["timestamptz", "timestamptz", "text"],
@@ -18170,6 +19031,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "daterange",
             types: &["date", "date"],
@@ -18218,6 +19081,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "daterange",
             types: &["date", "date", "text"],
@@ -18250,6 +19115,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "row_number",
             types: &[],
@@ -18282,6 +19149,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "rank",
             types: &[],
@@ -18314,6 +19183,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "dense_rank",
             types: &[],
@@ -18346,6 +19217,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "percent_rank",
             types: &[],
@@ -18378,6 +19251,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "cume_dist",
             types: &[],
@@ -18414,6 +19289,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "ntile",
             types: &["integer"],
@@ -18450,6 +19327,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lag",
             types: &["any"],
@@ -18493,6 +19372,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lag",
             types: &["any", "integer"],
@@ -18541,6 +19422,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lag",
             types: &["any", "integer", "any"],
@@ -18577,6 +19460,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lead",
             types: &["any"],
@@ -18620,6 +19505,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lead",
             types: &["any", "integer"],
@@ -18668,6 +19555,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "lead",
             types: &["any", "integer", "any"],
@@ -18704,6 +19593,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "first_value",
             types: &["any"],
@@ -18740,6 +19631,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "last_value",
             types: &["any"],
@@ -18783,6 +19676,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "nth_value",
             types: &["any", "integer"],
@@ -18815,6 +19710,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "count_star",
             types: &[],
@@ -18851,6 +19748,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "count",
             types: &["any"],
@@ -18887,6 +19786,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sum",
             types: &["i16"],
@@ -18923,6 +19824,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sum",
             types: &["i32"],
@@ -18959,6 +19862,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sum",
             types: &["i64"],
@@ -18995,6 +19900,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sum",
             types: &["decimal"],
@@ -19031,6 +19938,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sum",
             types: &["f32"],
@@ -19067,6 +19976,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "sum",
             types: &["f64"],
@@ -19103,6 +20014,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "avg",
             types: &["integer"],
@@ -19139,6 +20052,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "avg",
             types: &["decimal"],
@@ -19175,6 +20090,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "avg",
             types: &["f32"],
@@ -19211,6 +20128,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "avg",
             types: &["f64"],
@@ -19247,6 +20166,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "min",
             types: &["any"],
@@ -19283,6 +20204,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "max",
             types: &["any"],
@@ -19319,6 +20242,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "bool_and",
@@ -19363,6 +20288,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "bool_or",
             types: &["boolean"],
@@ -19399,6 +20326,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "bit_and",
             types: &["i16"],
@@ -19435,6 +20364,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "bit_and",
             types: &["i32"],
@@ -19471,6 +20402,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "bit_and",
             types: &["i64"],
@@ -19507,6 +20440,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "bit_or",
             types: &["i16"],
@@ -19543,6 +20478,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "bit_or",
             types: &["i32"],
@@ -19579,6 +20516,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "bit_or",
             types: &["i64"],
@@ -19615,6 +20554,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "bit_xor",
             types: &["i16"],
@@ -19651,6 +20592,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "bit_xor",
             types: &["i32"],
@@ -19687,6 +20630,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "bit_xor",
             types: &["i64"],
@@ -19730,6 +20675,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "string_agg",
             types: &["text", "text"],
@@ -19773,6 +20720,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "string_agg",
             types: &["bytea", "bytea"],
@@ -19809,6 +20758,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "var_pop",
             types: &["integer"],
@@ -19845,6 +20796,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "var_pop",
             types: &["decimal"],
@@ -19881,6 +20834,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "var_pop",
             types: &["float"],
@@ -19917,6 +20872,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "var_samp",
@@ -19961,6 +20918,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "var_samp",
@@ -20005,6 +20964,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "var_samp",
@@ -20049,6 +21010,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "stddev_pop",
             types: &["integer"],
@@ -20085,6 +21048,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "stddev_pop",
             types: &["decimal"],
@@ -20121,6 +21086,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "stddev_pop",
             types: &["float"],
@@ -20157,6 +21124,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "stddev_samp",
@@ -20201,6 +21170,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "stddev_samp",
@@ -20245,6 +21216,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[
             EngineKernelBuiltin {
                 name: "stddev_samp",
@@ -20296,6 +21269,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "covar_pop",
             types: &["numeric", "numeric"],
@@ -20339,6 +21314,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "covar_samp",
             types: &["numeric", "numeric"],
@@ -20382,6 +21359,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "corr",
             types: &["numeric", "numeric"],
@@ -20425,6 +21404,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regr_count",
             types: &["numeric", "numeric"],
@@ -20468,6 +21449,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regr_avgx",
             types: &["numeric", "numeric"],
@@ -20511,6 +21494,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regr_avgy",
             types: &["numeric", "numeric"],
@@ -20554,6 +21539,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regr_sxx",
             types: &["numeric", "numeric"],
@@ -20597,6 +21584,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regr_syy",
             types: &["numeric", "numeric"],
@@ -20640,6 +21629,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regr_sxy",
             types: &["numeric", "numeric"],
@@ -20683,6 +21674,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regr_slope",
             types: &["numeric", "numeric"],
@@ -20726,6 +21719,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regr_intercept",
             types: &["numeric", "numeric"],
@@ -20769,6 +21764,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "regr_r2",
             types: &["numeric", "numeric"],
@@ -20805,6 +21802,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "array_agg",
             types: &["any"],
@@ -20841,6 +21840,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_agg",
             types: &["any"],
@@ -20877,6 +21878,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "json_agg",
             types: &["any"],
@@ -20913,6 +21916,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_agg_strict",
             types: &["any"],
@@ -20949,6 +21954,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "json_agg_strict",
             types: &["any"],
@@ -20985,6 +21992,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: 0,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "mode",
             types: &[],
@@ -21028,6 +22037,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: 1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "percentile_disc",
             types: &[],
@@ -21071,6 +22082,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: 1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "percentile_disc",
             types: &[],
@@ -21114,6 +22127,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: 1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "percentile_cont",
             types: &[],
@@ -21157,6 +22172,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: 1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "percentile_cont",
             types: &[],
@@ -21200,6 +22217,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: 1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "percentile_cont",
             types: &[],
@@ -21243,6 +22262,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: 1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "percentile_cont",
             types: &[],
@@ -21286,6 +22307,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: 1,
         hypothetical: true,
         variadic: true,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "rank",
             types: &[],
@@ -21329,6 +22352,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: 1,
         hypothetical: true,
         variadic: true,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "dense_rank",
             types: &[],
@@ -21372,6 +22397,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: 1,
         hypothetical: true,
         variadic: true,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "percent_rank",
             types: &[],
@@ -21415,6 +22442,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: 1,
         hypothetical: true,
         variadic: true,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "cume_dist",
             types: &[],
@@ -21458,6 +22487,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "json_object_agg",
             types: &[],
@@ -21501,6 +22532,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_object_agg",
             types: &[],
@@ -21544,6 +22577,8 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "json_object_agg_unique",
             types: &[],
@@ -21587,10 +22622,766 @@ pub const ENGINE_KERNEL_ROWS: &[EngineKernelRow] = &[
         direct_args: -1,
         hypothetical: false,
         variadic: false,
+        set_returning: false,
+        columns: &[],
         builtin: &[EngineKernelBuiltin {
             name: "jsonb_object_agg_unique",
             types: &[],
             families: false,
+            function: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "regexp_matches",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["text"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["text"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["text[]"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: true,
+        traps: true,
+        preserves_equality: false,
+        errors: &["2201B"],
+        cost_unit: "generated_row",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: false,
+        direct_args: -1,
+        hypothetical: false,
+        variadic: false,
+        set_returning: true,
+        columns: &[],
+        builtin: &[EngineKernelBuiltin {
+            name: "regexp_matches",
+            types: &["text", "text"],
+            families: true,
+            function: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "regexp_matches_flags",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["text"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["text"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["text"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["text[]"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: true,
+        traps: true,
+        preserves_equality: false,
+        errors: &["2201B"],
+        cost_unit: "generated_row",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: false,
+        direct_args: -1,
+        hypothetical: false,
+        variadic: false,
+        set_returning: true,
+        columns: &[],
+        builtin: &[EngineKernelBuiltin {
+            name: "regexp_matches",
+            types: &["text", "text", "text"],
+            families: true,
+            function: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "regexp_split_to_table",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["text"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["text"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["text"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: true,
+        traps: true,
+        preserves_equality: false,
+        errors: &["2201B"],
+        cost_unit: "generated_row",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: false,
+        direct_args: -1,
+        hypothetical: false,
+        variadic: false,
+        set_returning: true,
+        columns: &[],
+        builtin: &[EngineKernelBuiltin {
+            name: "regexp_split_to_table",
+            types: &["text", "text"],
+            families: true,
+            function: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "regexp_split_to_table_flags",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["text"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["text"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["text"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["text"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: true,
+        traps: true,
+        preserves_equality: false,
+        errors: &["2201B", "22023"],
+        cost_unit: "generated_row",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: false,
+        direct_args: -1,
+        hypothetical: false,
+        variadic: false,
+        set_returning: true,
+        columns: &[],
+        builtin: &[EngineKernelBuiltin {
+            name: "regexp_split_to_table",
+            types: &["text", "text", "text"],
+            families: true,
+            function: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "jsonb_array_elements",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["jsonb"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["jsonb"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: true,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22023"],
+        cost_unit: "generated_row",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: false,
+        direct_args: -1,
+        hypothetical: false,
+        variadic: false,
+        set_returning: true,
+        columns: &[],
+        builtin: &[EngineKernelBuiltin {
+            name: "jsonb_array_elements",
+            types: &["jsonb"],
+            families: true,
+            function: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "jsonb_array_elements_text",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["jsonb"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["text"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: true,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22023"],
+        cost_unit: "generated_row",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: false,
+        direct_args: -1,
+        hypothetical: false,
+        variadic: false,
+        set_returning: true,
+        columns: &[],
+        builtin: &[EngineKernelBuiltin {
+            name: "jsonb_array_elements_text",
+            types: &["jsonb"],
+            families: true,
+            function: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "json_array_elements",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["json"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["json"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: true,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22023"],
+        cost_unit: "generated_row",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: false,
+        direct_args: -1,
+        hypothetical: false,
+        variadic: false,
+        set_returning: true,
+        columns: &[],
+        builtin: &[EngineKernelBuiltin {
+            name: "json_array_elements",
+            types: &["json"],
+            families: true,
+            function: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "json_array_elements_text",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["json"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["text"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: true,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22023"],
+        cost_unit: "generated_row",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: false,
+        direct_args: -1,
+        hypothetical: false,
+        variadic: false,
+        set_returning: true,
+        columns: &[],
+        builtin: &[EngineKernelBuiltin {
+            name: "json_array_elements_text",
+            types: &["json"],
+            families: true,
+            function: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "jsonb_object_keys",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["jsonb"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["text"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: true,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22023"],
+        cost_unit: "generated_row",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: false,
+        direct_args: -1,
+        hypothetical: false,
+        variadic: false,
+        set_returning: true,
+        columns: &[],
+        builtin: &[EngineKernelBuiltin {
+            name: "jsonb_object_keys",
+            types: &["jsonb"],
+            families: true,
+            function: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "json_object_keys",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["json"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["text"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: true,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22023"],
+        cost_unit: "generated_row",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: false,
+        direct_args: -1,
+        hypothetical: false,
+        variadic: false,
+        set_returning: true,
+        columns: &[],
+        builtin: &[EngineKernelBuiltin {
+            name: "json_object_keys",
+            types: &["json"],
+            families: true,
+            function: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "jsonb_each",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["jsonb"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &[],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: true,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22023"],
+        cost_unit: "generated_row",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: false,
+        direct_args: -1,
+        hypothetical: false,
+        variadic: false,
+        set_returning: true,
+        columns: &[
+            EngineKernelColumn {
+                name: "key",
+                slot: EngineKernelSlot {
+                    classes: &[],
+                    builtins: &["text"],
+                    polymorphic: "",
+                },
+            },
+            EngineKernelColumn {
+                name: "value",
+                slot: EngineKernelSlot {
+                    classes: &[],
+                    builtins: &["jsonb"],
+                    polymorphic: "",
+                },
+            },
+        ],
+        builtin: &[EngineKernelBuiltin {
+            name: "jsonb_each",
+            types: &["jsonb"],
+            families: true,
+            function: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "jsonb_each_text",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["jsonb"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &[],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: true,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22023"],
+        cost_unit: "generated_row",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: false,
+        direct_args: -1,
+        hypothetical: false,
+        variadic: false,
+        set_returning: true,
+        columns: &[
+            EngineKernelColumn {
+                name: "key",
+                slot: EngineKernelSlot {
+                    classes: &[],
+                    builtins: &["text"],
+                    polymorphic: "",
+                },
+            },
+            EngineKernelColumn {
+                name: "value",
+                slot: EngineKernelSlot {
+                    classes: &[],
+                    builtins: &["text"],
+                    polymorphic: "",
+                },
+            },
+        ],
+        builtin: &[EngineKernelBuiltin {
+            name: "jsonb_each_text",
+            types: &["jsonb"],
+            families: true,
+            function: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "json_each",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["json"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &[],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: true,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22023"],
+        cost_unit: "generated_row",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: false,
+        direct_args: -1,
+        hypothetical: false,
+        variadic: false,
+        set_returning: true,
+        columns: &[
+            EngineKernelColumn {
+                name: "key",
+                slot: EngineKernelSlot {
+                    classes: &[],
+                    builtins: &["text"],
+                    polymorphic: "",
+                },
+            },
+            EngineKernelColumn {
+                name: "value",
+                slot: EngineKernelSlot {
+                    classes: &[],
+                    builtins: &["json"],
+                    polymorphic: "",
+                },
+            },
+        ],
+        builtin: &[EngineKernelBuiltin {
+            name: "json_each",
+            types: &["json"],
+            families: true,
+            function: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "json_each_text",
+        args: &[EngineKernelSlot {
+            classes: &[],
+            builtins: &["json"],
+            polymorphic: "",
+        }],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &[],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: true,
+        traps: true,
+        preserves_equality: false,
+        errors: &["22023"],
+        cost_unit: "generated_row",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: false,
+        direct_args: -1,
+        hypothetical: false,
+        variadic: false,
+        set_returning: true,
+        columns: &[
+            EngineKernelColumn {
+                name: "key",
+                slot: EngineKernelSlot {
+                    classes: &[],
+                    builtins: &["text"],
+                    polymorphic: "",
+                },
+            },
+            EngineKernelColumn {
+                name: "value",
+                slot: EngineKernelSlot {
+                    classes: &[],
+                    builtins: &["text"],
+                    polymorphic: "",
+                },
+            },
+        ],
+        builtin: &[EngineKernelBuiltin {
+            name: "json_each_text",
+            types: &["json"],
+            families: true,
+            function: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "jsonb_path_query",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["jsonb"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["jsonpath"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["jsonb"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["boolean"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["jsonb"],
+            polymorphic: "",
+        },
+        volatility: "immutable",
+        strict: true,
+        traps: true,
+        preserves_equality: false,
+        errors: &[
+            "0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B",
+            "2203C", "22P02", "42601", "42704", "54001",
+        ],
+        cost_unit: "generated_row",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: false,
+        direct_args: -1,
+        hypothetical: false,
+        variadic: false,
+        set_returning: true,
+        columns: &[],
+        builtin: &[EngineKernelBuiltin {
+            name: "jsonb_path_query",
+            types: &["jsonb", "jsonpath", "jsonb", "boolean"],
+            families: true,
+            function: false,
+        }],
+    },
+    EngineKernelRow {
+        name: "jsonb_path_query_tz",
+        args: &[
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["jsonb"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["jsonpath"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["jsonb"],
+                polymorphic: "",
+            },
+            EngineKernelSlot {
+                classes: &[],
+                builtins: &["boolean"],
+                polymorphic: "",
+            },
+        ],
+        result: EngineKernelSlot {
+            classes: &[],
+            builtins: &["jsonb"],
+            polymorphic: "",
+        },
+        volatility: "stable",
+        strict: true,
+        traps: true,
+        preserves_equality: false,
+        errors: &[
+            "0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B",
+            "2203C", "22P02", "42601", "42704", "54001",
+        ],
+        cost_unit: "generated_row",
+        cost: 1,
+        result_byte_unit: "",
+        result_byte_cost: 0,
+        keeps_inputs: false,
+        host: false,
+        window: false,
+        frame_sensitive: false,
+        aggregate: false,
+        direct_args: -1,
+        hypothetical: false,
+        variadic: false,
+        set_returning: true,
+        columns: &[],
+        builtin: &[EngineKernelBuiltin {
+            name: "jsonb_path_query_tz",
+            types: &["jsonb", "jsonpath", "jsonb", "boolean"],
+            families: true,
             function: false,
         }],
     },
@@ -21904,42 +23695,6 @@ pub const RESOLVER_HOOK_ROWS: &[ResolverHookRow] = &[
         name: "resolve_generate_series",
         from: true,
         functions: &["generate_series"],
-        range_constructors: false,
-    },
-    ResolverHookRow {
-        name: "resolve_regexp_set",
-        from: true,
-        functions: &["regexp_matches", "regexp_split_to_table"],
-        range_constructors: false,
-    },
-    ResolverHookRow {
-        name: "resolve_json_each",
-        from: true,
-        functions: &[
-            "json_each",
-            "json_each_text",
-            "jsonb_each",
-            "jsonb_each_text",
-        ],
-        range_constructors: false,
-    },
-    ResolverHookRow {
-        name: "resolve_json_elements",
-        from: true,
-        functions: &[
-            "json_array_elements",
-            "json_array_elements_text",
-            "json_object_keys",
-            "jsonb_array_elements",
-            "jsonb_array_elements_text",
-            "jsonb_object_keys",
-        ],
-        range_constructors: false,
-    },
-    ResolverHookRow {
-        name: "resolve_jsonpath_set",
-        from: true,
-        functions: &["jsonb_path_query", "jsonb_path_query_tz"],
         range_constructors: false,
     },
 ];
@@ -24483,6 +26238,175 @@ pub const RESERVED_FUNCTION_ROWS: &[ReservedFunctionRow] = &[
         param_names: &["target", "path", "vars", "silent"],
         variadic: false,
         defaults: &["'{}'", "false"],
+    },
+];
+
+/// One of jed's set-returning function registrations (builtin-registration.md §7 step 6c item 4):
+/// a catalog.toml `[[set_returning]]` row a set kernel implements, as the public SETOF or TABLE
+/// registration naming that kernel spells it — its name, argument types (a row's families, a
+/// one-member family its type), result (the SETOF type, or "record" for a TABLE registration),
+/// output columns (a TABLE registration's (name, type) pairs, the kernel's; empty for SETOF),
+/// kernel, and the row's parameter names and defaults (catalog.toml `arg_names`,
+/// `arg_defaults`; empty for none).
+#[derive(Clone, Copy, Debug)]
+pub struct ReservedSetFunctionRow {
+    pub name: &'static str,
+    pub args: &'static [&'static str],
+    pub result: &'static str,
+    pub columns: &'static [(&'static str, &'static str)],
+    pub kernel: &'static str,
+    pub param_names: &'static [&'static str],
+    pub defaults: &'static [&'static str],
+}
+
+/// jed's set-returning functions — every catalog.toml `[[set_returning]]` row a set kernel
+/// implements, in catalog order — which the reserved tier registers once per process through
+/// the registration a host's SETOF or TABLE function makes, each naming its row's set kernel
+/// (reserved_tier.rs, `ReservedTier::set_registrations`).
+pub const RESERVED_SET_FUNCTION_ROWS: &[ReservedSetFunctionRow] = &[
+    ReservedSetFunctionRow {
+        name: "jsonb_array_elements",
+        args: &["jsonb"],
+        result: "jsonb",
+        columns: &[],
+        kernel: "jsonb_array_elements",
+        param_names: &[],
+        defaults: &[],
+    },
+    ReservedSetFunctionRow {
+        name: "jsonb_array_elements_text",
+        args: &["jsonb"],
+        result: "text",
+        columns: &[],
+        kernel: "jsonb_array_elements_text",
+        param_names: &[],
+        defaults: &[],
+    },
+    ReservedSetFunctionRow {
+        name: "json_array_elements",
+        args: &["json"],
+        result: "json",
+        columns: &[],
+        kernel: "json_array_elements",
+        param_names: &[],
+        defaults: &[],
+    },
+    ReservedSetFunctionRow {
+        name: "json_array_elements_text",
+        args: &["json"],
+        result: "text",
+        columns: &[],
+        kernel: "json_array_elements_text",
+        param_names: &[],
+        defaults: &[],
+    },
+    ReservedSetFunctionRow {
+        name: "jsonb_object_keys",
+        args: &["jsonb"],
+        result: "text",
+        columns: &[],
+        kernel: "jsonb_object_keys",
+        param_names: &[],
+        defaults: &[],
+    },
+    ReservedSetFunctionRow {
+        name: "json_object_keys",
+        args: &["json"],
+        result: "text",
+        columns: &[],
+        kernel: "json_object_keys",
+        param_names: &[],
+        defaults: &[],
+    },
+    ReservedSetFunctionRow {
+        name: "jsonb_each",
+        args: &["jsonb"],
+        result: "record",
+        columns: &[("key", "text"), ("value", "jsonb")],
+        kernel: "jsonb_each",
+        param_names: &[],
+        defaults: &[],
+    },
+    ReservedSetFunctionRow {
+        name: "jsonb_each_text",
+        args: &["jsonb"],
+        result: "record",
+        columns: &[("key", "text"), ("value", "text")],
+        kernel: "jsonb_each_text",
+        param_names: &[],
+        defaults: &[],
+    },
+    ReservedSetFunctionRow {
+        name: "json_each",
+        args: &["json"],
+        result: "record",
+        columns: &[("key", "text"), ("value", "json")],
+        kernel: "json_each",
+        param_names: &[],
+        defaults: &[],
+    },
+    ReservedSetFunctionRow {
+        name: "json_each_text",
+        args: &["json"],
+        result: "record",
+        columns: &[("key", "text"), ("value", "text")],
+        kernel: "json_each_text",
+        param_names: &[],
+        defaults: &[],
+    },
+    ReservedSetFunctionRow {
+        name: "jsonb_path_query",
+        args: &["jsonb", "jsonpath", "jsonb", "boolean"],
+        result: "jsonb",
+        columns: &[],
+        kernel: "jsonb_path_query",
+        param_names: &["target", "path", "vars", "silent"],
+        defaults: &["'{}'", "false"],
+    },
+    ReservedSetFunctionRow {
+        name: "jsonb_path_query_tz",
+        args: &["jsonb", "jsonpath", "jsonb", "boolean"],
+        result: "jsonb",
+        columns: &[],
+        kernel: "jsonb_path_query_tz",
+        param_names: &["target", "path", "vars", "silent"],
+        defaults: &["'{}'", "false"],
+    },
+    ReservedSetFunctionRow {
+        name: "regexp_matches",
+        args: &["text", "text"],
+        result: "text[]",
+        columns: &[],
+        kernel: "regexp_matches",
+        param_names: &[],
+        defaults: &[],
+    },
+    ReservedSetFunctionRow {
+        name: "regexp_matches",
+        args: &["text", "text", "text"],
+        result: "text[]",
+        columns: &[],
+        kernel: "regexp_matches_flags",
+        param_names: &[],
+        defaults: &[],
+    },
+    ReservedSetFunctionRow {
+        name: "regexp_split_to_table",
+        args: &["text", "text"],
+        result: "text",
+        columns: &[],
+        kernel: "regexp_split_to_table",
+        param_names: &[],
+        defaults: &[],
+    },
+    ReservedSetFunctionRow {
+        name: "regexp_split_to_table",
+        args: &["text", "text", "text"],
+        result: "text",
+        columns: &[],
+        kernel: "regexp_split_to_table_flags",
+        param_names: &[],
+        defaults: &[],
     },
 ];
 

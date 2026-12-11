@@ -30,15 +30,11 @@ pub(crate) enum ResolverHook {
     JsonPopulate,
     Unnest,
     GenerateSeries,
-    RegexpSet,
-    JsonEach,
-    JsonElements,
-    JsonpathSet,
 }
 
 impl ResolverHook {
     /// Every hook, in kernels.toml order.
-    const ALL: [ResolverHook; 18] = [
+    const ALL: [ResolverHook; 14] = [
         Self::JsonBuild,
         Self::MakeInterval,
         Self::MakeDatetime,
@@ -53,10 +49,6 @@ impl ResolverHook {
         Self::JsonPopulate,
         Self::Unnest,
         Self::GenerateSeries,
-        Self::RegexpSet,
-        Self::JsonEach,
-        Self::JsonElements,
-        Self::JsonpathSet,
     ];
 
     /// The hook's kernels.toml name.
@@ -76,10 +68,6 @@ impl ResolverHook {
             Self::JsonPopulate => "resolve_json_populate",
             Self::Unnest => "resolve_unnest",
             Self::GenerateSeries => "resolve_generate_series",
-            Self::RegexpSet => "resolve_regexp_set",
-            Self::JsonEach => "resolve_json_each",
-            Self::JsonElements => "resolve_json_elements",
-            Self::JsonpathSet => "resolve_jsonpath_set",
         }
     }
 
@@ -87,14 +75,7 @@ impl ResolverHook {
     fn is_set(self) -> bool {
         matches!(
             self,
-            Self::JsonToRecord
-                | Self::JsonPopulate
-                | Self::Unnest
-                | Self::GenerateSeries
-                | Self::RegexpSet
-                | Self::JsonEach
-                | Self::JsonElements
-                | Self::JsonpathSet
+            Self::JsonToRecord | Self::JsonPopulate | Self::Unnest | Self::GenerateSeries
         )
     }
 }
@@ -239,11 +220,7 @@ pub(crate) fn run_scalar_hook(
         ResolverHook::JsonToRecord
         | ResolverHook::JsonPopulate
         | ResolverHook::Unnest
-        | ResolverHook::GenerateSeries
-        | ResolverHook::RegexpSet
-        | ResolverHook::JsonEach
-        | ResolverHook::JsonElements
-        | ResolverHook::JsonpathSet => unreachable!("BUG: no scalar resolver hook {hook:?}"),
+        | ResolverHook::GenerateSeries => unreachable!("BUG: no scalar resolver hook {hook:?}"),
     })
 }
 
@@ -354,86 +331,6 @@ impl Engine {
             ResolverHook::GenerateSeries => {
                 no_named_no_column_definitions(name, arg_names, column_defs)?;
                 self.resolve_generate_series(args, alias, arg_scope, ptypes)
-            }
-            // regexp_matches and regexp_split_to_table (regex.md §8c).
-            ResolverHook::RegexpSet => {
-                no_named_no_column_definitions(name, arg_names, column_defs)?;
-                self.resolve_regex_srf(name, args, alias, arg_scope, ptypes)
-            }
-            // The json / jsonb two-column set-returning functions (json-sql-functions.md §3):
-            // json[b]_each → (key text, value json[b]), json[b]_each_text → (key text, value text).
-            // The json variants return each member's verbatim sub-text (json.md §4).
-            ResolverHook::JsonEach => {
-                no_named_no_column_definitions(name, arg_names, column_defs)?;
-                let (kind, col_ty, jsonb) = match name {
-                    "jsonb_each" => (SrfKind::JsonbEach, ScalarType::Jsonb, true),
-                    "jsonb_each_text" => (SrfKind::JsonbEachText, ScalarType::Text, true),
-                    "json_each" => (SrfKind::JsonEach, ScalarType::Json, false),
-                    "json_each_text" => (SrfKind::JsonEachText, ScalarType::Text, false),
-                    _ => unreachable!("BUG: resolve_json_each registered for {name}"),
-                };
-                self.resolve_json_each(
-                    name,
-                    kind,
-                    Type::Scalar(col_ty),
-                    jsonb,
-                    args,
-                    alias,
-                    arg_scope,
-                    ptypes,
-                )
-            }
-            // The json / jsonb single-column set-returning functions (json-sql-functions.md §3). The
-            // json array_elements variants return each element's verbatim sub-text (json.md §4).
-            ResolverHook::JsonElements => {
-                no_named_no_column_definitions(name, arg_names, column_defs)?;
-                let (kind, col_ty, jsonb) = match name {
-                    "jsonb_array_elements" => {
-                        (SrfKind::JsonbArrayElements, ScalarType::Jsonb, true)
-                    }
-                    "jsonb_array_elements_text" => {
-                        (SrfKind::JsonbArrayElementsText, ScalarType::Text, true)
-                    }
-                    "jsonb_object_keys" => (SrfKind::JsonbObjectKeys, ScalarType::Text, true),
-                    "json_object_keys" => (SrfKind::JsonObjectKeys, ScalarType::Text, false),
-                    "json_array_elements" => (SrfKind::JsonArrayElements, ScalarType::Json, false),
-                    "json_array_elements_text" => {
-                        (SrfKind::JsonArrayElementsText, ScalarType::Text, false)
-                    }
-                    _ => unreachable!("BUG: resolve_json_elements registered for {name}"),
-                };
-                self.resolve_json_srf(
-                    name,
-                    kind,
-                    Type::Scalar(col_ty),
-                    jsonb,
-                    args,
-                    alias,
-                    arg_scope,
-                    ptypes,
-                )
-            }
-            // jsonb_path_query(target jsonb, path jsonpath [, vars jsonb [, silent boolean]])
-            // (jsonpath.md §5.2): one jsonb row per item of the path's evaluation sequence over the
-            // context document, a bare string literal adapting (the context to jsonb, the path to a
-            // compiled jsonpath). Its parameters are PostgreSQL's names, so named notation works.
-            // jsonb_path_query_tz is PostgreSQL's stable twin (jsonpath.md §5.1); it reads no time
-            // zone, since jed has no datetime items (§3.1).
-            ResolverHook::JsonpathSet => {
-                no_column_definitions(name, column_defs)?;
-                let rargs = resolve_jsonpath_args(
-                    arg_scope,
-                    name,
-                    args,
-                    arg_names,
-                    &mut AggCtx::Forbidden,
-                    ptypes,
-                )?;
-                if name == "jsonb_path_query_tz" {
-                    ptypes.nonimmutable = true;
-                }
-                let table = self.srf_table(name, alias, Type::Scalar(ScalarType::Jsonb));
-                Ok((table, rargs, SrfKind::JsonbPathQuery))
             }
             _ => unreachable!("BUG: no FROM resolver hook {hook:?}"),
         }

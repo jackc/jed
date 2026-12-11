@@ -166,7 +166,7 @@ SELECT 'ä' < 'z' COLLATE "de"                      -- per-expression collation 
   argument derives nothing). A set-returning function's text column follows the rule as an
   implicit collation, and one whose parameters include no collatable type (`jsonb_array_elements_text`,
   a host set function over `jsonb`) is a catalog column's, implicitly the default, as PostgreSQL's
-  (Go; builtin-registration.md §7 step 6c item 4). **Persisted index expressions keep the earlier rule**:
+  (builtin-registration.md §7 step 6c item 4). **Persisted index expressions keep the earlier rule**:
   an expression key's collation and a partial-index predicate's comparisons derive with the function
   rule — and every expression rule below — off (only a column, `COLLATE`, and `||` derive), so an
   index over `lower(name)` stays `C`-keyed and its stored bytes and membership never change meaning.

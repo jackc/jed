@@ -65,9 +65,11 @@ export interface HostColumn {
 // column-definition list declares).
 export type HostSetForm = "of" | "table" | "record";
 
-// HostSetInfo is a set-returning function's row producer and declared output.
+// HostSetInfo is a set-returning function's row producer and declared output. kernel is null for a
+// registration whose rows a set-returning engine kernel produces (jed's own, engineSet), whose call
+// binds the engine's own row source (reserved_set_functions.ts).
 export type HostSetInfo = {
-  kernel: HostSetKernel;
+  kernel: HostSetKernel | null;
   form: HostSetForm;
   // rows is the declared row estimate (ROWS).
   rows: bigint;
@@ -81,13 +83,17 @@ export const DEFAULT_SRF_ROWS = 1000n;
 
 // setSignatureResult is the result name a host function's signature resolves against: a TABLE or
 // record function has no one result type, so its arguments resolve against a placeholder result
-// (resolveHostSet then clears it).
-export function setSignatureResult(spec: {
-  setKernel?: HostSetKernel;
-  columns?: HostColumn[];
-  result: string;
-}): string {
-  if (spec.setKernel === undefined) return spec.result;
+// (resolveHostSet then clears it). engineSet marks a set-returning registration over a set engine
+// kernel (newHostFunction).
+export function setSignatureResult(
+  spec: {
+    setKernel?: HostSetKernel;
+    columns?: HostColumn[];
+    result: string;
+  },
+  engineSet = false,
+): string {
+  if (spec.setKernel === undefined && !engineSet) return spec.result;
   if (spec.columns === undefined && spec.result !== "record") return spec.result;
   return "boolean";
 }
@@ -95,7 +101,8 @@ export function setSignatureResult(spec: {
 // resolveHostSet resolves a host function's set-returning output (newHostFunction's last step):
 // null for a scalar function (where ROWS is 22023); ROWS below 1 is 22023, a TABLE column list 42P13
 // when empty or with an empty or repeated name, 42704 for an unknown column type and 0A000 for a
-// column of a family or polymorphic type.
+// column of a family or polymorphic type. engineSet marks a set-returning registration whose rows a
+// set engine kernel produces (newHostFunction; jed's own only).
 export function resolveHostSet(
   types: readonly HostTypeEntry[],
   spec: {
@@ -105,10 +112,11 @@ export function resolveHostSet(
     result: string;
     rows?: bigint;
   },
+  engineSet = false,
 ): HostSetInfo | null {
   const fail = (state: Parameters<typeof engineError>[0], msg: string) =>
     engineError(state, `host function ${spec.name}: ${msg}`);
-  if (spec.setKernel === undefined) {
+  if (spec.setKernel === undefined && !engineSet) {
     if (spec.rows !== undefined) {
       throw fail(
         "invalid_parameter_value",
@@ -119,7 +127,7 @@ export function resolveHostSet(
   }
   const rows = spec.rows ?? DEFAULT_SRF_ROWS;
   if (rows < 1n) throw fail("invalid_parameter_value", "ROWS must be positive");
-  const info: HostSetInfo = { kernel: spec.setKernel, form: "of", rows, row: null };
+  const info: HostSetInfo = { kernel: spec.setKernel ?? null, form: "of", rows, row: null };
   if (spec.columns !== undefined) {
     const cols = spec.columns;
     if (cols.length === 0) {
@@ -234,7 +242,7 @@ export class HostSetRun {
     const kargs = args.map((v, i) => coerceSigArg(e.argTypes[i] ?? NO_SIG, v));
     let rows: HostRows | null = null;
     try {
-      rows = fn.set!.kernel(this.ctx, kargs);
+      rows = fn.set!.kernel!(this.ctx, kargs);
       this.ctx.throwUnreported();
     } catch (err) {
       rows?.close?.();

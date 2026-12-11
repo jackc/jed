@@ -858,7 +858,9 @@ export function coerceSigArg(t: HostSig, v: Value): Value {
 // function's (42723 — signature-level otherwise: a host may overload a name across argument types, a
 // built-in function's name included, §4.2). A signature that shadows a built-in is accepted but never
 // reached (built-ins win). seeding marks jed's own registrations (reserved_functions.ts), which may
-// name a kernel not offered to a host.
+// name a kernel not offered to a host; engineSet one of them returning a set whose rows the
+// set-returning engine kernel spec names produces (reserved_set_functions.ts, builtin-registration.md
+// §7 step 6c item 4): a SETOF registration, or, with columns, a TABLE one, as a host's setKernel is.
 export function newHostFunction(
   existing: readonly HostFuncEntry[],
   types: readonly HostTypeEntry[],
@@ -866,6 +868,7 @@ export function newHostFunction(
   aggregates: readonly KindedFunction[],
   reserved: ReservedTier,
   seeding = false,
+  engineSet = false,
 ): HostFuncEntry {
   const name = spec.name; // exact — host-API names are verbatim (grammar.md §3)
   const cost = spec.cost ?? 1n;
@@ -905,14 +908,14 @@ export function newHostFunction(
     types,
     name,
     spec.argTypes,
-    setSignatureResult(spec),
+    setSignatureResult(spec, engineSet),
     laneKernel !== null ? "lane" : namesKernel ? "engine" : null,
     seeding,
   );
   const { argTypes } = sig;
   let result = sig.result;
   const laneForms = laneKernel === null ? null : resolveLaneForms(name, argTypes, result);
-  const kfacts = namesKernel ? resolveEngineKernel(spec, sig, seeding) : null;
+  const kfacts = namesKernel ? resolveEngineKernel(spec, sig, seeding, engineSet) : null;
   if (namesKernel && spec.prepare !== undefined) {
     throw engineError(
       "invalid_parameter_value",
@@ -923,7 +926,7 @@ export function newHostFunction(
   const notation = resolveCallNotation(spec, { slots: sig.slots, argTypes, rule: sig.rule });
   // A set-returning function's output (host_srf.ts): a TABLE or record function has no one result
   // type, so the placeholder result is cleared.
-  const set = resolveHostSet(types, spec);
+  const set = resolveHostSet(types, spec, engineSet);
   let rule = sig.rule;
   if (set !== null && set.form !== "of") {
     result = NO_SIG;

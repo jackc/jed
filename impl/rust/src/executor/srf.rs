@@ -108,6 +108,13 @@ impl Engine {
         if reg.has_window_function(name) && !reg.reserved_tier().is_set_returning_name(name) {
             return Err(window_requires_over(name));
         }
+        // A built-in set-returning name no resolver hook types registers its rows as set-returning
+        // functions naming their set kernels (builtin-registration.md §7 step 6c item 4): its calls
+        // are matched with the host set-returning functions of the name, as a scalar call is.
+        let tier = reg.reserved_tier();
+        if tier.set_hook(name).is_none() && tier.has_set_registrations(name) {
+            return host_set(ptypes);
+        }
         let arg_scope = arg_scope();
         // A host argument converts by a retry once the resolution as written declines it, into the
         // family of the function's [[set_returning]] rows (host-types.md §5.2 "A resolver-routed
@@ -177,125 +184,6 @@ impl Engine {
             format!("function does not exist: {name}"),
         )
         .hinted(error_hint::FUNCTION_NO_MATCH))
-    }
-
-    /// Resolve `regexp_matches` / `regexp_split_to_table` (regex.md §8c). The call resolves exactly
-    /// like the scalar regexp functions (text args, a constant pattern precompiled once per
-    /// statement) into ONE [`RExpr::RegexFunc`] node — the relation's single arg — whose eval does
-    /// the whole match and charges its operator_eval / regex_compile / regex_step; the producer then
-    /// emits one row per match (a `text[]` column) or per split piece (a `text` column). Like any
-    /// function returning a collatable type, the column takes the combined collation of the args.
-    pub(crate) fn resolve_regex_srf(
-        &self,
-        name: &str,
-        args: &[Expr],
-        alias: Option<&str>,
-        arg_scope: &Scope,
-        ptypes: &mut ParamTypes,
-    ) -> Result<(Box<Table>, Vec<RExpr>, SrfKind)> {
-        let (call, _) = resolve_regex_func(arg_scope, name, args, &mut AggCtx::Forbidden, ptypes)?;
-        let (kind, col_ty) = if name == "regexp_matches" {
-            (
-                SrfKind::RegexpMatches,
-                Type::Array(Box::new(Type::Scalar(ScalarType::Text))),
-            )
-        } else {
-            (SrfKind::RegexpSplitToTable, Type::Scalar(ScalarType::Text))
-        };
-        let mut table = self.srf_table(name, alias, col_ty);
-        let d = combine_derivs(arg_scope, args)?;
-        set_synthetic_collation(&mut table.columns[0], &d);
-        Ok((table, vec![call], kind))
-    }
-
-    /// Resolve a json/jsonb single-column SRF (B2, json-sql-functions.md §3): the one argument is a
-    /// json/jsonb value (a bare string literal adapts to the expected document type). The synthetic
-    /// column's type is fixed (`jsonb`/`text`). A NULL argument yields zero rows at exec.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resolve_json_srf(
-        &self,
-        name: &str,
-        kind: SrfKind,
-        col_ty: Type,
-        jsonb: bool,
-        args: &[Expr],
-        alias: Option<&str>,
-        arg_scope: &Scope,
-        ptypes: &mut ParamTypes,
-    ) -> Result<(Box<Table>, Vec<RExpr>, SrfKind)> {
-        if args.len() != 1 {
-            return Err(no_func_overload(name));
-        }
-        let want = if jsonb {
-            ScalarType::Jsonb
-        } else {
-            ScalarType::Json
-        };
-        let (rarg, t) = resolve(
-            arg_scope,
-            &args[0],
-            Some(want),
-            &mut AggCtx::Forbidden,
-            ptypes,
-        )?;
-        let ok = match (&t, jsonb) {
-            (ResolvedType::Jsonb, true) | (ResolvedType::Json, false) | (ResolvedType::Null, _) => {
-                true
-            }
-            _ => false,
-        };
-        if !ok {
-            return Err(no_func_overload(name));
-        }
-        let table = self.srf_table(name, alias, col_ty);
-        Ok((table, vec![rarg], kind))
-    }
-
-    /// Resolve a json/jsonb TWO-column SRF (B3 — `json[b]_each` / `json[b]_each_text`,
-    /// json-sql-functions.md §3): the one argument is a jsonb (`jsonb` = true) or json value (a bare
-    /// string literal adapts). The synthetic relation has the fixed columns `key text` and
-    /// `value <value_ty>` (the C0 multi-column synthetic table). A non-object argument → `22023` at
-    /// exec; a NULL → zero rows.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resolve_json_each(
-        &self,
-        name: &str,
-        kind: SrfKind,
-        value_ty: Type,
-        jsonb: bool,
-        args: &[Expr],
-        alias: Option<&str>,
-        arg_scope: &Scope,
-        ptypes: &mut ParamTypes,
-    ) -> Result<(Box<Table>, Vec<RExpr>, SrfKind)> {
-        if args.len() != 1 {
-            return Err(no_func_overload(name));
-        }
-        let want = if jsonb {
-            ScalarType::Jsonb
-        } else {
-            ScalarType::Json
-        };
-        let (rarg, t) = resolve(
-            arg_scope,
-            &args[0],
-            Some(want),
-            &mut AggCtx::Forbidden,
-            ptypes,
-        )?;
-        let ok = matches!(
-            (&t, jsonb),
-            (ResolvedType::Jsonb, true) | (ResolvedType::Json, false) | (ResolvedType::Null, _)
-        );
-        if !ok {
-            return Err(no_func_overload(name));
-        }
-        let table = srf_table_cols(
-            name,
-            alias,
-            vec![("key", Type::Scalar(ScalarType::Text)), ("value", value_ty)],
-        );
-        Ok((table, vec![rarg], kind))
     }
 
     /// Resolve a json/jsonb RECORD-returning SRF (R1 — `json[b]_to_record` / `json[b]_to_recordset`,

@@ -8,7 +8,7 @@
 // always have (bindReservedCall). Mirrors impl/go/reserved_functions.go.
 
 import type { Expr } from "./ast.ts";
-import { ENGINE_KERNEL_BINDERS } from "./engine_kernel.ts";
+import { ENGINE_KERNEL_BINDERS, type KernelCall } from "./engine_kernel.ts";
 import { atPosition, engineError } from "./errors.ts";
 import {
   type AggCtx,
@@ -42,7 +42,7 @@ import { type HostSlotKind, signatureSlots, slotPolymorphic } from "./host_signa
 import { jsonbIn } from "./json.ts";
 import { type HostSig, sigEqual } from "./host_type.ts";
 import { adoptContainerParam } from "./kernels.ts";
-import { RESERVED_FUNCTION_ROWS } from "./kernels_gen.ts";
+import { RESERVED_FUNCTION_ROWS, RESERVED_SET_FUNCTION_ROWS } from "./kernels_gen.ts";
 import type { ReservedTier } from "./reserved_tier.ts";
 import { hintSensitive, resolve } from "./resolve.ts";
 import { type ParamTypes, resolvedTypeOf, type Scope } from "./scope.ts";
@@ -53,14 +53,49 @@ import type { Value } from "./value.ts";
 // component (rank 0 and up) and a database's definitions (D1 item 1).
 export const RESERVED_TIER_RANK = Number.MIN_SAFE_INTEGER;
 
-// registerReservedFunctions registers the reserved component's scalar functions (RESERVED_FUNCTION_ROWS,
-// generated from catalog.toml and kernels.toml) through registerFunction's own validation, seeding
-// (so a kernel not offered to a host may be named), and keeps the entries in tier t with their call
-// forms by name and argument count: the process-wide registrations every environment shares
-// (builtin-registration.md §7 step 6c items 2 and 3).
-function registerReservedFunctions(t: ReservedTier): void {
+// ReservedFuncs is one kind of the reserved component's function registrations — the scalar ones or
+// the set-returning ones (D10: a name has one kind) — in registration order, with the indexes a
+// call's resolution reads: named indexes them by name, forms holds their call forms by name and then
+// argument count. notation holds each name with a registration taking a call beyond its parameter
+// count as written — a VARIADIC parameter or defaults (extensibility.md §4.2.7) — whose call forms
+// are built per call shape (callForms) and memoized in memo (positional calls) and memoKw (the
+// VARIADIC keyword on the last argument), by name and then argument count: a pure function of the
+// key, filled lazily, never iterated. Built once per process, on first use (scalarFns, setFns), and
+// shared by every environment, never copied.
+export interface ReservedFuncs {
+  readonly entries: HostFuncEntry[];
+  readonly named: Map<string, number[]>;
+  readonly forms: Map<string, HostCallForm[][]>;
+  readonly notation: Set<string>;
+  readonly memo: Map<string, (readonly HostCallForm[] | undefined)[]>;
+  readonly memoKw: Map<string, (readonly HostCallForm[] | undefined)[]>;
+}
+
+// ReservedRow is a generated reserved registration (RESERVED_FUNCTION_ROWS,
+// RESERVED_SET_FUNCTION_ROWS) as loadReservedFuncs reads it.
+interface ReservedRow {
+  readonly name: string;
+  readonly args: readonly string[];
+  readonly result: string;
+  readonly kernel: string;
+  readonly paramNames?: readonly string[];
+  readonly variadic?: boolean;
+  readonly defaults?: readonly string[];
+  readonly columns?: readonly { readonly name: string; readonly type: string }[];
+}
+
+// loadReservedFuncs registers the generated rows (RESERVED_FUNCTION_ROWS, or with engineSet the
+// set-returning RESERVED_SET_FUNCTION_ROWS) through registerFunction's own validation, seeding (so a
+// kernel not offered to a host may be named), and indexes the entries with their call forms by name
+// and argument count: the process-wide registrations every environment shares
+// (builtin-registration.md §7 step 6c items 2–4).
+function loadReservedFuncs(
+  t: ReservedTier,
+  rows: readonly ReservedRow[],
+  engineSet: boolean,
+): ReservedFuncs {
   const entries: HostFuncEntry[] = [];
-  for (const r of RESERVED_FUNCTION_ROWS) {
+  for (const r of rows) {
     entries.push(
       newHostFunction(
         entries,
@@ -75,10 +110,12 @@ function registerReservedFunctions(t: ReservedTier): void {
           defaults: r.defaults?.map((lit, i) =>
             reservedDefault(r.args[r.args.length - r.defaults!.length + i]!, lit),
           ),
+          columns: r.columns?.map((c) => ({ name: c.name, type: c.type })),
         },
         [],
         t,
         true,
+        engineSet,
       ),
     );
   }
@@ -112,10 +149,21 @@ function registerReservedFunctions(t: ReservedTier): void {
   for (const e of entries) {
     if (e.variadic || e.defaults.length > 0) notation.add(e.name);
   }
-  t.fnEntries = entries;
-  t.fnEntriesNamed = named;
-  t.fnForms = forms;
-  t.fnNotation = notation;
+  return { entries, named, forms, notation, memo: new Map(), memoKw: new Map() };
+}
+
+// scalarFns is tier t's reserved scalar function registrations, registered on first use: they are
+// live for the rest of the process, so a process that never resolves through them does not keep
+// them.
+export function scalarFns(t: ReservedTier): ReservedFuncs {
+  t.fns ??= loadReservedFuncs(t, RESERVED_FUNCTION_ROWS, false);
+  return t.fns;
+}
+
+// setFns is tier t's reserved set-returning function registrations, registered on first use.
+export function setFns(t: ReservedTier): ReservedFuncs {
+  t.sets ??= loadReservedFuncs(t, RESERVED_SET_FUNCTION_ROWS, true);
+  return t.sets;
 }
 
 // reservedDefault is a reserved registration's default (catalog.toml arg_defaults, generated): the
@@ -138,19 +186,16 @@ function reservedDefault(typ: string, lit: string): Value {
   throw new Error(`BUG: reserved default ${lit} of type ${typ} is not read`);
 }
 
-// scalarRegistrations is tier t's reserved scalar function registrations, in registration order,
-// registered on first use: they are live for the rest of the process, so a process that never
-// resolves through them does not keep them.
+// scalarRegistrations is tier t's reserved scalar function registrations, in registration order
+// (scalarFns).
 export function scalarRegistrations(t: ReservedTier): readonly HostFuncEntry[] {
-  if (t.fnEntries === null) registerReservedFunctions(t);
-  return t.fnEntries!;
+  return scalarFns(t).entries;
 }
 
 // functionEntries is the ids (indexes into scalarRegistrations) of tier t's reserved scalar functions
 // of name, in registration order.
 export function functionEntries(t: ReservedTier, name: string): readonly number[] {
-  scalarRegistrations(t);
-  return t.fnEntriesNamed!.get(name) ?? NO_IDS;
+  return scalarFns(t).named.get(name) ?? NO_IDS;
 }
 
 const NO_IDS: readonly number[] = [];
@@ -159,9 +204,9 @@ const NO_FORMS: readonly HostCallForm[] = [];
 // functionParamNames is the parameter names of tier t's reserved scalar function name's registration
 // that declares them (make_date's year, month, day), null when none does.
 export function functionParamNames(t: ReservedTier, name: string): readonly string[] | null {
-  const entries = scalarRegistrations(t);
-  for (const id of t.fnEntriesNamed!.get(name) ?? NO_IDS) {
-    const names = entries[id]!.paramNames;
+  const r = scalarFns(t);
+  for (const id of r.named.get(name) ?? NO_IDS) {
+    const names = r.entries[id]!.paramNames;
     if (names !== null) return names;
   }
   return null;
@@ -175,18 +220,11 @@ export function functionForms(
   name: string,
   nargs: number,
 ): readonly HostCallForm[] {
-  scalarRegistrations(t);
-  return t.fnForms!.get(name)?.[nargs] ?? NO_FORMS;
+  return scalarFns(t).forms.get(name)?.[nargs] ?? NO_FORMS;
 }
 
-// callForms is the call forms in which tier t's reserved scalar functions of name take a call of
-// nargs arguments (names[k] the k-th argument's name, null when positional, names null for a
-// positional call; variadicKw the VARIADIC keyword on the last), as callForms expands a host
-// function's (extensibility.md §4.2.7): a VARIADIC registration's spread or keyword form, a
-// registration's defaults, its named notation. A form that is not its registration's parameters as
-// written carries a call-order copy of the registration (entry), whose id is the registration's;
-// bindReservedCall lays its arguments back out. Each form is of the reserved tier. Shared when
-// positional (the caller must not modify the list).
+// callForms is the call forms in which tier t's reserved scalar functions of name take a call
+// (reservedCallForms over scalarFns).
 export function callForms(
   t: ReservedTier,
   name: string,
@@ -194,11 +232,30 @@ export function callForms(
   names: readonly (string | null)[] | null,
   variadicKw: boolean,
 ): readonly HostCallForm[] {
-  scalarRegistrations(t);
+  return reservedCallForms(scalarFns(t), name, nargs, names, variadicKw);
+}
+
+// reservedCallForms is the call forms in which the reserved functions r of name take a call of nargs
+// arguments (names[k] the k-th argument's name, null when positional, names null for a positional
+// call; variadicKw the VARIADIC keyword on the last), as callForms expands a host function's
+// (extensibility.md §4.2.7): a VARIADIC registration's spread or keyword form, a registration's
+// defaults, its named notation. A form that is not its registration's parameters as written carries a
+// call-order copy of the registration (entry), whose id is the registration's; bindReservedCall lays
+// its arguments back out. Each form is of the reserved tier. Shared when positional (the caller must
+// not modify the list).
+export function reservedCallForms(
+  r: ReservedFuncs,
+  name: string,
+  nargs: number,
+  names: readonly (string | null)[] | null,
+  variadicKw: boolean,
+): readonly HostCallForm[] {
   const named = names !== null && namedCall(names);
-  if (!named && !variadicKw && !t.fnNotation!.has(name)) return functionForms(t, name, nargs);
-  if (named) return buildCallForms(t, name, nargs, names, true, variadicKw);
-  const memo = variadicKw ? t.fnFormMemoKw : t.fnFormMemo;
+  if (!named && !variadicKw && !r.notation.has(name)) {
+    return r.forms.get(name)?.[nargs] ?? NO_FORMS;
+  }
+  if (named) return buildCallForms(r, name, nargs, names, true, variadicKw);
+  const memo = variadicKw ? r.memoKw : r.memo;
   let byArity = memo.get(name);
   if (byArity === undefined) {
     byArity = [];
@@ -206,15 +263,15 @@ export function callForms(
   }
   let forms = byArity[nargs];
   if (forms === undefined) {
-    forms = buildCallForms(t, name, nargs, null, false, variadicKw);
+    forms = buildCallForms(r, name, nargs, null, false, variadicKw);
     byArity[nargs] = forms;
   }
   return forms;
 }
 
-// buildCallForms is callForms over the registrations of name.
+// buildCallForms is reservedCallForms over the registrations of name.
 function buildCallForms(
-  t: ReservedTier,
+  r: ReservedFuncs,
   name: string,
   nargs: number,
   names: readonly (string | null)[] | null,
@@ -222,9 +279,8 @@ function buildCallForms(
   variadicKw: boolean,
 ): HostCallForm[] {
   const out: HostCallForm[] = [];
-  const entries = t.fnEntries!;
-  for (const id of t.fnEntriesNamed!.get(name) ?? NO_IDS) {
-    const e = entries[id]!;
+  for (const id of r.named.get(name) ?? NO_IDS) {
+    const e = r.entries[id]!;
     const form = callForm(e, id, nargs, names, named, variadicKw);
     if (form === null) continue;
     form.tier = RESERVED_TIER_RANK;
@@ -522,6 +578,41 @@ export function bindReservedCall(
   params: ParamTypes,
   variadic: boolean,
 ): { node: RExpr; type: ResolvedType } {
+  const fns = scalarFns(reservedOf(scope));
+  const s = settleReservedCall(
+    scope,
+    name,
+    form,
+    fns,
+    args,
+    rargs,
+    tys,
+    literals,
+    ag,
+    params,
+    variadic,
+  );
+  return { node: ENGINE_KERNEL_BINDERS.get(s.call.k.name)!(s.call), type: s.type };
+}
+
+// settleReservedCall is bindReservedCall up to its kernel's binder, for a registration of fns: the
+// unknown arguments adopted, the statement's flags noted from the registration's volatility, the
+// result type decided and the arguments laid out in declared order — the kernel call to bind and the
+// call's result type. A set-returning registration's call binds its set kernel from it
+// (reserved_set_functions.ts bindReservedSet).
+export function settleReservedCall(
+  scope: Scope,
+  name: string,
+  form: HostCallForm,
+  fns: ReservedFuncs,
+  args: Expr[],
+  rargs: RExpr[],
+  tys: ResolvedType[],
+  literals: boolean[] | null,
+  ag: AggCtx,
+  params: ParamTypes,
+  variadic: boolean,
+): { call: KernelCall; type: ResolvedType } {
   const e = form.entry!;
   if (variadic && e.variadicAny && (tys.length === 0 || tys[tys.length - 1]!.kind !== "array")) {
     throw engineError("datatype_mismatch", "VARIADIC argument must be an array");
@@ -584,18 +675,12 @@ export function bindReservedCall(
   let kargs = rargs;
   let ktys: readonly ResolvedType[] = tys;
   if (!formIdentity(form)) {
-    const laid = layoutReservedArgs(
-      scalarRegistrations(reservedOf(scope))[form.id]!,
-      form,
-      rargs,
-      tys,
-    );
+    const laid = layoutReservedArgs(fns.entries[form.id]!, form, rargs, tys);
     kargs = laid.rargs;
     ktys = laid.tys;
   }
-  const k = e.ekernel!;
-  const node = ENGINE_KERNEL_BINDERS.get(k.name)!({
-    k,
+  const call: KernelCall = {
+    k: e.ekernel!,
     args: kargs,
     tys: ktys,
     lhs: null,
@@ -605,8 +690,8 @@ export function bindReservedCall(
     scope,
     params,
     variadic,
-  });
-  return { node, type: rt };
+  };
+  return { call, type: rt };
 }
 
 // reservedResult is the result type reserved function e decides over argument types tys: its fixed

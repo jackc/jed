@@ -10647,7 +10647,7 @@ func registerCatalogRows(t *reservedTier) {
 	t.registerHandResolved("jsonb_path_query_array_tz", false)
 	t.registerHandResolved("jsonb_path_query_first", false)
 	t.registerHandResolved("jsonb_path_query_first_tz", false)
-	t.registerHandResolved("jsonb_path_query_tz", true)
+	t.registerHandResolved("jsonb_path_query_tz", false)
 	t.registerHandResolved("jsonb_populate_record", false)
 	t.registerHandResolved("jsonb_populate_recordset", true)
 	t.registerHandResolved("jsonb_set", false)

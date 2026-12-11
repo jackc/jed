@@ -45,6 +45,7 @@ import {
 } from "./host_type.ts";
 import {
   ENGINE_KERNEL_ROWS,
+  type EngineKernelColumn,
   type EngineKernelRow,
   type EngineKernelSlot as KernelSlotRow,
 } from "./kernels_gen.ts";
@@ -820,6 +821,9 @@ function attachRowKernels(t: ReservedTier): Map<OperatorDesc, RowKernel[]> {
       attachAggregateKernel(t, k, aggregates, hand);
       continue;
     }
+    // A set-returning kernel backs a set-returning registration (reserved_set_functions.ts), never
+    // a row.
+    if (k.setReturning === true) continue;
     const bind = ENGINE_KERNEL_BINDERS.get(k.name)!;
     for (const b of k.builtin) {
       const rows = t.namedRows(b.name);
@@ -1437,11 +1441,14 @@ export interface EngineKernelFacts {
 // a generic one's family slots meet a contract slot when every member does, and its result rule when
 // the contract's result admits every type the rule can give (builtin-registration.md §7 step 6c item
 // 3). While seeding, jed's own registrations (registerReservedFunctions) may name a kernel not offered
-// to a host.
+// to a host. engineSet marks a set-returning registration (registerReservedSetFunctions), which a
+// set-returning kernel backs, and only it (PostgreSQL's proretset is the function's): a TABLE one's
+// columns are the kernel's output columns, name for name, each type meeting its column's slot.
 export function resolveEngineKernel(
   spec: HostFunctionSpec,
   sig: GenericSignature,
   seeding: boolean,
+  engineSet = false,
 ): EngineKernelFacts {
   const name = spec.name;
   const kname = spec.engineKernel!;
@@ -1457,6 +1464,13 @@ export function resolveEngineKernel(
     engineError("invalid_parameter_value", `host function ${name}: engine kernel ${k.name} ${msg}`);
   if (k.aggregate === true) {
     throw fail("is an aggregate kernel; an aggregate names it (registerAggregate's engineKernel)");
+  }
+  if ((k.setReturning === true) !== engineSet) {
+    throw fail(
+      k.setReturning === true
+        ? "returns a set; a set-returning function names it"
+        : "does not return a set",
+    );
   }
   const slots = signatureSlots(sig);
   if (slots.length !== k.args.length) {
@@ -1493,7 +1507,22 @@ export function resolveEngineKernel(
       }
     }
   }
-  if (sig.rule !== null && sig.rule.kind === "poly") {
+  const kcols = k.columns ?? NO_KERNEL_COLUMNS;
+  if (spec.columns !== undefined || kcols.length > 0) {
+    const cols = spec.columns ?? [];
+    if (cols.length !== kcols.length) {
+      throw fail(`returns ${kcols.length} columns, not ${cols.length}`);
+    }
+    for (let i = 0; i < cols.length; i++) {
+      const c = cols[i]!;
+      const kc = kcols[i]!;
+      if (c.name !== kc.name || !kc.slot.builtins.includes(c.type)) {
+        throw fail(
+          `does not return column ${c.name} ${c.type} (column ${i + 1} is ${kc.name} ${describeSlot(kc.slot)})`,
+        );
+      }
+    }
+  } else if (sig.rule !== null && sig.rule.kind === "poly") {
     if (k.result.polymorphic !== sig.rule.poly) {
       throw fail(`does not return ${sig.rule.poly} (it returns ${describeSlot(k.result)})`);
     }
@@ -1544,6 +1573,8 @@ export function resolveEngineKernel(
     keepsInputs: k.keepsInputs,
   };
 }
+
+const NO_KERNEL_COLUMNS: readonly EngineKernelColumn[] = [];
 
 // slotSigTypes is the types a concrete scalar or family slot admits: its one type, or every member of
 // its family.

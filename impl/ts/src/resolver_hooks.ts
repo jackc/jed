@@ -34,10 +34,6 @@ export const HOOK_JSON_TO_RECORD = 11;
 export const HOOK_JSON_POPULATE = 12;
 export const HOOK_UNNEST = 13;
 export const HOOK_GENERATE_SERIES = 14;
-export const HOOK_REGEXP_SET = 15;
-export const HOOK_JSON_EACH = 16;
-export const HOOK_JSON_ELEMENTS = 17;
-export const HOOK_JSONPATH_SET = 18;
 
 // FIRST_SET_HOOK is the first FROM hook's id: an id below it types a call in an expression.
 const FIRST_SET_HOOK = HOOK_JSON_TO_RECORD;
@@ -58,10 +54,6 @@ const RESOLVER_HOOK_IDS: ReadonlyMap<string, ResolverHookId> = new Map([
   ["resolve_json_populate", HOOK_JSON_POPULATE],
   ["resolve_unnest", HOOK_UNNEST],
   ["resolve_generate_series", HOOK_GENERATE_SERIES],
-  ["resolve_regexp_set", HOOK_REGEXP_SET],
-  ["resolve_json_each", HOOK_JSON_EACH],
-  ["resolve_json_elements", HOOK_JSON_ELEMENTS],
-  ["resolve_jsonpath_set", HOOK_JSONPATH_SET],
 ]);
 
 // registerResolverHooks registers every resolver hook of kernels.toml under the reserved component:

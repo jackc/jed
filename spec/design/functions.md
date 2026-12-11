@@ -550,15 +550,15 @@ fixed output `column` name with its `column_source`, and `null = "empty_on_null"
 the `anyarray` argument" — `unnest`, the polymorphic SRF, [array-functions.md §9](array-functions.md)).
 A row a `FROM` resolver hook types (`resolve_generate_series`, `resolve_unnest`; kernels.toml
 `[[resolver_hook]]`, [builtin-registration.md §7](builtin-registration.md) step 6b) resolves by
-hand per core; in Go every other row registers in the reserved tier as a set-returning
+hand per core; every other row registers in the reserved tier as a set-returning
 registration over a set kernel (kernels.toml `set_returning = true`; `columns` for a
 `TABLE(...)` result such as `jsonb_each`'s `key`, `value`) and resolves through the host
-signature matcher, its kernel building the engine's own row producer (step 6c item 4; Rust and
-TypeScript keep the hooks until they port it). The catalog row is the shared registry data
+signature matcher, its kernel building the engine's own row producer (step 6c item 4). The
+catalog row is the shared registry data
 (CLAUDE.md §5); a row may declare PostgreSQL's `arg_names`, `arg_defaults` and `volatility`
 (`jsonb_path_query(target, path, vars DEFAULT '{}', silent DEFAULT false)`, its stable `_tz`
 twin). The set-returning functions resolved by hand with no row of their own
-(`json[b]_to_recordset`, `json[b]_populate_recordset`, `jsonb_path_query_tz`, …) are listed in
+(`json[b]_to_recordset`, `json[b]_populate_recordset`, `string_to_table`, …) are listed in
 catalog.toml's `hand_resolved_set_returning`; with the `[[set_returning]]` names they are every
 built-in set-returning name, read from data wherever a core asks (a generation expression's
 `0A000`, the one-kind-per-name rule of [extensibility.md §4.2](extensibility.md)). The codegen

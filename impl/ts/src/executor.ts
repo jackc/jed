@@ -572,8 +572,17 @@ import {
   callForms as reservedCallForms,
   functionParamNames,
   RESERVED_TIER_RANK,
+  reservedCallForms as reservedFnsCallForms,
   reservedExactForm,
+  setFns,
 } from "./reserved_functions.ts";
+import {
+  bindReservedSet,
+  collatableParam,
+  hasSetRegistrations,
+  namedSetCallNoMatch,
+  type SetCall,
+} from "./reserved_set_functions.ts";
 import { aggregateEntries } from "./reserved_aggregates.ts";
 import {
   HostSetStream,
@@ -892,19 +901,15 @@ import {
   HOOK_DATE_TRUNC,
   HOOK_GCD_LCM,
   HOOK_GENERATE_SERIES,
-  HOOK_JSON_EACH,
-  HOOK_JSON_ELEMENTS,
   HOOK_I32RANGE,
   HOOK_JSON_BUILD,
   HOOK_JSON_IMAGE,
   HOOK_JSON_POPULATE,
   HOOK_JSON_TO_RECORD,
-  HOOK_JSONPATH_SET,
   HOOK_MAKE_DATETIME,
   HOOK_MAKE_INTERVAL,
   HOOK_MOD,
   HOOK_NONE,
-  HOOK_REGEXP_SET,
   HOOK_TIMEZONE,
   HOOK_UNNEST,
   HOOK_WIDTH_BUCKET,
@@ -1072,7 +1077,6 @@ import {
   coerceStringLiteral,
   containerAssignable,
   containerParamType,
-  requireTextOrNull,
   recordCastError,
   resolveContainerAssign,
   resolveContainerAssignTy,
@@ -1118,7 +1122,6 @@ import {
   resolveJsonImage,
   resolveJsonBehavior,
   resolveJsonPassing,
-  resolveJsonpathArgs,
   resolveColumnRef,
   resolveProjections,
   resolveWidthBucketArray,
@@ -28759,6 +28762,12 @@ export class Engine {
     if ((reg?.hasWindowFunction(name) ?? false) && !builtins.isSetReturningName(name)) {
       throw windowRequiresOver(name);
     }
+    // A built-in set-returning name no resolver hook types registers its rows as set-returning
+    // functions naming their set kernels (builtin-registration.md §7 step 6c item 4): its calls are
+    // matched with the host set-returning functions of the name, as a scalar call is.
+    if (builtins.setHook(name) === HOOK_NONE && hasSetRegistrations(builtins, name)) {
+      return hostSet();
+    }
     // A host argument converts by a retry once the resolution as written declines it, into the
     // family of the function's [[set_returning]] rows (host-types.md §5.2 "A resolver-routed
     // function's argument"). The probe scope is the arguments' own, fresh per call.
@@ -28831,13 +28840,12 @@ export class Engine {
       argScope.srfRow = { kind: "composite", name: null, fields };
     }
     const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
-    const r = resolveHostFunctionCall(argScope, fc, forbidden, ptypes, "setReturning");
-    if (r === null) {
-      if (namedCall(argNames)) throw namedCallNoMatch(reg, fc);
+    const m = resolveSetCall(argScope, fc, forbidden, ptypes);
+    if (m === null) {
+      if (namedCall(argNames)) throw namedSetCallNoMatch(reg, fc);
       throw noFuncOverload(name);
     }
-    const node = r.node as Extract<RExpr, { kind: "hostFunc" }>;
-    const fn = node.fn;
+    const fn = m.fn;
     const set = fn.set!;
     const notRecord = (): Error =>
       engineError(
@@ -28845,7 +28853,6 @@ export class Engine {
         'a column definition list is only allowed for functions returning "record"',
       );
     let table: Table;
-    let cols: ResolvedType[];
     switch (set.form) {
       case "of": {
         if (columnDefs !== null) throw notRecord();
@@ -28853,21 +28860,21 @@ export class Engine {
           reservedTierOf(this.hostRegistry()),
           name,
           alias,
-          typeFromResolved(r.type),
+          typeFromResolved(m.type),
         );
         // The column carries the call's input collation as an implicit one, as a built-in
-        // set-returning function's does (collation.md §1).
-        if (rtCollatable(r.type)) {
+        // set-returning function's does (collation.md §1); with no collatable argument it is a
+        // catalog column's, the default, as PostgreSQL's function with no collatable input
+        // (jsonb_array_elements_text).
+        if (rtCollatable(m.type) && collatableParam(fn)) {
           setSyntheticCollation(table.columns[0]!, combineDerivs(argScope, args));
         }
-        cols = [r.type];
         break;
       }
       case "table": {
         if (columnDefs !== null) throw notRecord();
         const fields = (set.row as Extract<ResolvedType, { kind: "composite" }>).fields;
         const sc: [string, Type][] = fields.map((f) => [f.name, typeFromResolved(f.type)]);
-        cols = fields.map((f) => f.type);
         if (sc.length === 1) {
           // PostgreSQL's one-column TABLE: an OUT parameter's name, kept under an alias, and a
           // scalar function's relation (its label is a whole-row reference to the column).
@@ -28888,15 +28895,29 @@ export class Engine {
         table = srfTableCols(alias ?? name, null, []);
         table.columns = defCols;
         defCols = [];
+        break;
+      }
+    }
+    // A reserved registration's row source: the engine's own producer over its arguments.
+    if (m.host === null) return { table, srf: { kind: m.srf!.kind, args: m.srf!.args } };
+    // A host function's: its kernel's stream, each row read at the declared column types.
+    let cols: ResolvedType[];
+    switch (set.form) {
+      case "of":
+        cols = [m.type];
+        break;
+      case "table":
+        cols = (set.row as Extract<ResolvedType, { kind: "composite" }>).fields.map((f) => f.type);
+        break;
+      case "record":
         cols = (argScope.srfRow as Extract<ResolvedType, { kind: "composite" }>).fields.map(
           (f) => f.type,
         );
         break;
-      }
     }
     return {
       table,
-      srf: { kind: "host", args: [node], hostCols: cols, hostRows: set.rows },
+      srf: { kind: "host", args: [m.host], hostCols: cols, hostRows: set.rows },
     };
   }
 
@@ -28964,158 +28985,6 @@ export class Engine {
           rejectNamed(name, argNames);
           noColumnDefinitions(name, columnDefs);
           return this.resolveGenerateSeries(args, alias, argScope, ptypes);
-        // regexp_matches and regexp_split_to_table (regex.md §8c).
-        case HOOK_REGEXP_SET:
-          rejectNamed(name, argNames);
-          noColumnDefinitions(name, columnDefs);
-          return this.resolveRegexSrf(
-            name as "regexp_matches" | "regexp_split_to_table",
-            args,
-            alias,
-            argScope,
-            ptypes,
-          );
-        // The json / jsonb two-column set-returning functions (json-sql-functions.md §3):
-        // json[b]_each → (key text, value json[b]), json[b]_each_text → (key text, value text). The
-        // json variants return each member's verbatim sub-text (json.md §4).
-        case HOOK_JSON_EACH:
-          rejectNamed(name, argNames);
-          noColumnDefinitions(name, columnDefs);
-          switch (name) {
-            case "jsonb_each":
-              return this.resolveJsonEach(
-                name,
-                "jsonb_each",
-                scalarT("jsonb"),
-                true,
-                args,
-                alias,
-                argScope,
-                ptypes,
-              );
-            case "jsonb_each_text":
-              return this.resolveJsonEach(
-                name,
-                "jsonb_each_text",
-                scalarT("text"),
-                true,
-                args,
-                alias,
-                argScope,
-                ptypes,
-              );
-            case "json_each":
-              return this.resolveJsonEach(
-                name,
-                "json_each",
-                scalarT("json"),
-                false,
-                args,
-                alias,
-                argScope,
-                ptypes,
-              );
-            case "json_each_text":
-              return this.resolveJsonEach(
-                name,
-                "json_each_text",
-                scalarT("text"),
-                false,
-                args,
-                alias,
-                argScope,
-                ptypes,
-              );
-          }
-          throw new Error(`BUG: resolve_json_each registered for ${name}`);
-        // The json / jsonb single-column set-returning functions (json-sql-functions.md §3). The
-        // json array_elements variants return each element's verbatim sub-text (json.md §4).
-        case HOOK_JSON_ELEMENTS:
-          rejectNamed(name, argNames);
-          noColumnDefinitions(name, columnDefs);
-          switch (name) {
-            case "jsonb_array_elements":
-              return this.resolveJsonSrf(
-                name,
-                "jsonb_array_elements",
-                scalarT("jsonb"),
-                true,
-                args,
-                alias,
-                argScope,
-                ptypes,
-              );
-            case "jsonb_array_elements_text":
-              return this.resolveJsonSrf(
-                name,
-                "jsonb_array_elements_text",
-                scalarT("text"),
-                true,
-                args,
-                alias,
-                argScope,
-                ptypes,
-              );
-            case "jsonb_object_keys":
-              return this.resolveJsonSrf(
-                name,
-                "jsonb_object_keys",
-                scalarT("text"),
-                true,
-                args,
-                alias,
-                argScope,
-                ptypes,
-              );
-            case "json_object_keys":
-              return this.resolveJsonSrf(
-                name,
-                "json_object_keys",
-                scalarT("text"),
-                false,
-                args,
-                alias,
-                argScope,
-                ptypes,
-              );
-            case "json_array_elements":
-              return this.resolveJsonSrf(
-                name,
-                "json_array_elements",
-                scalarT("json"),
-                false,
-                args,
-                alias,
-                argScope,
-                ptypes,
-              );
-            case "json_array_elements_text":
-              return this.resolveJsonSrf(
-                name,
-                "json_array_elements_text",
-                scalarT("text"),
-                false,
-                args,
-                alias,
-                argScope,
-                ptypes,
-              );
-          }
-          throw new Error(`BUG: resolve_json_elements registered for ${name}`);
-        // jsonb_path_query(target jsonb, path jsonpath [, vars jsonb [, silent boolean]])
-        // (jsonpath.md §5.2): one jsonb row per item of the path's evaluation sequence over the
-        // context document, a bare string literal adapting. Its parameters are PostgreSQL's names,
-        // so named notation works. jsonb_path_query_tz is PostgreSQL's stable twin (jsonpath.md
-        // §5.1); it reads no time zone, since jed has no datetime items (§3.1).
-        case HOOK_JSONPATH_SET: {
-          noColumnDefinitions(name, columnDefs);
-          const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
-          const rargs = resolveJsonpathArgs(argScope, name, args, argNames, forbidden, ptypes);
-          if (name === "jsonb_path_query_tz") ptypes.nonimmutable = true;
-          const tier = reservedTierOf(this.hostRegistry());
-          const table = srfTable(tier, name, alias, scalarT("jsonb"));
-          return { table, srf: { kind: "jsonb_path_query", args: rargs } };
-        }
         default:
           throw new Error(`BUG: no FROM resolver hook ${hook}`);
       }
@@ -29125,57 +28994,6 @@ export class Engine {
     throw engineError("undefined_function", "function does not exist: " + name).hinted(
       FUNCTION_NO_MATCH,
     );
-  }
-
-  // resolveJsonSrf resolves a json/jsonb single-column SRF (B2, json-sql-functions.md §3): the one
-  // argument is a json/jsonb value (a bare string literal adapts to the expected document type). The
-  // synthetic column's type is fixed (`jsonb`/`text`). A NULL argument yields zero rows at exec.
-  private resolveJsonSrf(
-    name: string,
-    kind: SrfKind,
-    colTy: Type,
-    jsonb: boolean,
-    args: Expr[],
-    alias: string | null,
-    argScope: Scope,
-    ptypes: ParamTypes,
-  ): { table: Table; srf: SrfPlan } {
-    if (args.length !== 1) throw noFuncOverload(name);
-    const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
-    const { node, type } = resolve(argScope, args[0]!, jsonb ? "jsonb" : "json", forbidden, ptypes);
-    const ok =
-      type.kind === "null" || (jsonb && type.kind === "jsonb") || (!jsonb && type.kind === "json");
-    if (!ok) throw noFuncOverload(name);
-    const table = srfTable(reservedTierOf(this.hostRegistry()), name, alias, colTy);
-    return { table, srf: { kind, args: [node] } };
-  }
-
-  // resolveJsonEach resolves a json/jsonb TWO-column SRF (B3 — json[b]_each / json[b]_each_text,
-  // json-sql-functions.md §3): the one argument is a jsonb (`jsonb` = true) or json value (a bare
-  // string literal adapts). The synthetic relation has the fixed columns `key text` and
-  // `value <valueTy>` (the C0 multi-column synthetic table). A non-object argument → 22023 at exec;
-  // a NULL → zero rows.
-  private resolveJsonEach(
-    name: string,
-    kind: SrfKind,
-    valueTy: Type,
-    jsonb: boolean,
-    args: Expr[],
-    alias: string | null,
-    argScope: Scope,
-    ptypes: ParamTypes,
-  ): { table: Table; srf: SrfPlan } {
-    if (args.length !== 1) throw noFuncOverload(name);
-    const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
-    const { node, type } = resolve(argScope, args[0]!, jsonb ? "jsonb" : "json", forbidden, ptypes);
-    const ok =
-      type.kind === "null" || (jsonb && type.kind === "jsonb") || (!jsonb && type.kind === "json");
-    if (!ok) throw noFuncOverload(name);
-    const table = srfTableCols(name, alias, [
-      ["key", scalarT("text")],
-      ["value", valueTy],
-    ]);
-    return { table, srf: { kind, args: [node] } };
   }
 
   // resolveJsonRecord resolves a json/jsonb RECORD-returning SRF (R1 — `json[b]_to_record` /
@@ -29738,27 +29556,6 @@ export class Engine {
     // Validate a scalar's modifier as a column's would be, then drop it.
     if (scalarTypeFromName(d.typeName) !== undefined) resolveTypeAndTypmod(d.typeName, d.typeMod);
     return named(d.typeName);
-  }
-
-  // resolveRegexSrf resolves regexp_matches / regexp_split_to_table (regex.md §8c). The call resolves
-  // exactly like the scalar regexp functions (text args, a constant pattern precompiled once per
-  // statement) into ONE regexFunc node — the relation's single arg — whose eval does the whole match
-  // and charges its operator_eval / regex_compile / regex_step; the producer then emits one row per
-  // match (a `text[]` column) or per split piece (a `text` column). Like any function returning a
-  // collatable type, the column takes the combined collation of the args.
-  private resolveRegexSrf(
-    name: "regexp_matches" | "regexp_split_to_table",
-    args: Expr[],
-    alias: string | null,
-    argScope: Scope,
-    ptypes: ParamTypes,
-  ): { table: Table; srf: SrfPlan } {
-    const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
-    const { node } = resolveRegexFunc(argScope, { name, args, star: false }, forbidden, ptypes);
-    const colTy = name === "regexp_matches" ? arrayT(scalarT("text")) : scalarT("text");
-    const table = srfTable(reservedTierOf(this.hostRegistry()), name, alias, colTy);
-    setSyntheticCollation(table.columns[0]!, combineDerivs(argScope, args));
-    return { table, srf: { kind: name, args: [node] } };
   }
 
   // generateSeriesRows generates the rows of a generate_series(start, stop[, step]) FROM-clause
@@ -49275,8 +49072,9 @@ export type SrfKind =
   | "json_each"
   | "json_each_text"
   | "json_record"
-  // jsonb_path_query(jsonb, jsonpath) (P2, jsonpath.md §5.2): one `jsonb` row per item of the path's
-  // evaluation sequence over the context document. `args` is `[ctx, path]`.
+  // jsonb_path_query(target, path, vars, silent) and its _tz twin (P2, jsonpath.md §5.2): one `jsonb`
+  // row per item of the path's evaluation sequence over the context document. `args` is the four
+  // arguments, an omitted one its default (reserved_set_functions.ts).
   | "jsonb_path_query"
   // regexp_matches(string, pattern [, flags]) (regex.md §8c): one `text[]` row per match (at most one
   // without the `g` flag). `args` is the single regexFunc call node.
@@ -56237,106 +56035,6 @@ function noNamedNoStar(e: FuncCallArgs): void {
   if (e.star) throw starArgument();
 }
 
-// resolveRegexFunc resolves regexp_replace/regexp_match (regex.md §8) → a regexFunc node whose result
-// type (text / text[]) lives in the surrounding ResolvedType. Both are STRICT (text args, NULL
-// propagates). A constant pattern is precompiled once here (regex.md §5) — but only when the
-// case-insensitive `i` flag is statically known (the flags arg absent or a constant).
-export function resolveRegexFunc(
-  scope: Scope,
-  e: { name: string; args: Expr[]; star: boolean },
-  ag: AggCtx,
-  params: ParamTypes,
-): { node: RExpr; type: ResolvedType } {
-  if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
-  const name = e.name;
-  let func: RegexFuncName;
-  let flagsIdx = -1;
-  // intPositions are the integer-typed argument indices; source(0) and pattern(1) are always text.
-  let intPositions: number[] = [];
-  const n = e.args.length;
-  if (name === "regexp_replace" && n === 3) func = "replace";
-  else if (name === "regexp_replace" && n === 4) {
-    func = "replace";
-    flagsIdx = 3;
-  } else if (name === "regexp_match" && n === 2) func = "match";
-  else if (name === "regexp_match" && n === 3) {
-    func = "match";
-    flagsIdx = 2;
-  } else if (name === "regexp_like" && n === 2) func = "like";
-  else if (name === "regexp_like" && n === 3) {
-    func = "like";
-    flagsIdx = 2;
-  } else if (name === "regexp_count" && n === 2) func = "count";
-  else if (name === "regexp_count" && n === 3) {
-    func = "count";
-    intPositions = [2];
-  } else if (name === "regexp_count" && n === 4) {
-    func = "count";
-    flagsIdx = 3;
-    intPositions = [2];
-  } else if (name === "regexp_substr" && n === 2) func = "substr";
-  else if (name === "regexp_substr" && n === 3) {
-    func = "substr";
-    intPositions = [2];
-  } else if (name === "regexp_substr" && n === 4) {
-    func = "substr";
-    intPositions = [2, 3];
-  } else if (name === "regexp_substr" && n === 5) {
-    func = "substr";
-    flagsIdx = 4;
-    intPositions = [2, 3];
-  } else if (name === "regexp_substr" && n === 6) {
-    func = "substr";
-    flagsIdx = 4;
-    intPositions = [2, 3, 5];
-  } else if (name === "regexp_instr" && n === 2) func = "instr";
-  else if (name === "regexp_instr" && n === 3) {
-    func = "instr";
-    intPositions = [2];
-  } else if (name === "regexp_instr" && n === 4) {
-    func = "instr";
-    intPositions = [2, 3];
-  } else if (name === "regexp_instr" && n === 5) {
-    func = "instr";
-    intPositions = [2, 3, 4];
-  } else if (name === "regexp_instr" && n === 6) {
-    func = "instr";
-    flagsIdx = 5;
-    intPositions = [2, 3, 4];
-  } else if (name === "regexp_instr" && n === 7) {
-    func = "instr";
-    flagsIdx = 5;
-    intPositions = [2, 3, 4, 6];
-  } else if (name === "regexp_split_to_array" && n === 2) func = "split_to_array";
-  else if (name === "regexp_split_to_array" && n === 3) {
-    func = "split_to_array";
-    flagsIdx = 2;
-    // The set-returning forms (regex.md §8c), reached from resolveSRF only.
-  } else if (name === "regexp_matches" && n === 2) func = "matches";
-  else if (name === "regexp_matches" && n === 3) {
-    func = "matches";
-    flagsIdx = 2;
-  } else if (name === "regexp_split_to_table" && n === 2) func = "split_to_table";
-  else if (name === "regexp_split_to_table" && n === 3) {
-    func = "split_to_table";
-    flagsIdx = 2;
-  } else throw noFuncOverload(name);
-
-  const rargs: RExpr[] = [];
-  for (let i = 0; i < e.args.length; i++) {
-    if (intPositions.includes(i)) {
-      const r = resolve(scope, e.args[i], "i64", ag, params);
-      if (r.type.kind !== "int" && r.type.kind !== "null") throw noFuncOverload(name);
-      rargs.push(r.node);
-    } else {
-      const r = textOperand(resolve(scope, e.args[i], "text", ag, params));
-      requireTextOrNull(r.type);
-      rargs.push(r.node);
-    }
-  }
-  return regexFuncNode(scope, func, flagsIdx, rargs, params);
-}
-
 // regexFuncNode builds the regexFunc node over resolved arguments (source and pattern at 0 and 1,
 // the flags at flagsIdx, -1 for none): precompile a constant pattern and pick the result type.
 // Shared by the regexp_* functions and the regex substring kernels (regex.md §8e, engine_kernel.ts).
@@ -56749,6 +56447,96 @@ function matchScalarCall(
     if (r !== null) return r;
   }
   throw noFuncOverload(name);
+}
+
+// resolveSetCall resolves a FROM-clause set-returning call through the host signature matcher over
+// the reserved set-returning registrations of its name and the host ones (builtin-registration.md §7
+// step 6c item 4), with matchScalarCall's passes: a reserved registration matching exactly, then a
+// host signature matching exactly, then the argument-coercion pass over every candidate (a tie going
+// to the earliest tier, D1 item 2), then the retry with the bare string literals unknown-typed. null
+// when no candidate takes the call. A set-returning call is a row source, which takes no VARIADIC
+// keyword.
+export function resolveSetCall(
+  scope: Scope,
+  e: FuncCallArgs,
+  ag: AggCtx,
+  params: ParamTypes,
+): SetCall | null {
+  const reg = hostRegistryOf(scope);
+  const fns = setFns(reservedTierOf(reg));
+  const name = e.name;
+  const nargs = e.args.length;
+  const reserved = reservedFnsCallForms(fns, name, nargs, e.argNames, false);
+  let forms = callForms(reg, name, nargs, e.argNames, false, "setReturning");
+  if (reserved.length === 0 && forms.length === 0) return null;
+  const rargs: RExpr[] = [];
+  const tys: ResolvedType[] = [];
+  for (const a of e.args) {
+    const r = resolveArg(scope, a, null, ag, params);
+    rargs.push(r.node);
+    tys.push(r.type);
+  }
+  const k = reservedExactForm(reserved, tys);
+  if (k >= 0) {
+    return bindReservedSet(scope, name, reserved[k]!, fns, e.args, rargs, tys, null, ag, params);
+  }
+  const host = (form: HostCallForm, call: GenericCall | null): SetCall => {
+    const r = finishHostCall(scope, name, form, rargs, call, false, params, e.args);
+    const node = r.node as Extract<RExpr, { kind: "hostFunc" }>;
+    return { fn: node.fn, type: r.type, host: node, srf: null };
+  };
+  const exact = hostExactSigMatch(formSigs(forms), formIndexes(forms), tys);
+  if (exact !== null) return host(forms[exact]!, null);
+  if (reserved.length > 0) forms = [...reserved, ...forms];
+  const entries = formEntries(forms);
+  const tiers = formTiers(forms);
+  const chosen = matchCoerced(
+    scope,
+    name,
+    formIndexes(forms),
+    formSigs(forms),
+    formGens(forms),
+    entries,
+    false,
+    e.args,
+    rargs,
+    tys,
+    ag,
+    params,
+    tiers,
+  );
+  if (chosen !== null) {
+    params.operatorCost = chosen.score;
+    const form = forms[chosen.host]!;
+    if (form.entry !== undefined) {
+      return bindReservedSet(scope, name, form, fns, e.args, rargs, tys, null, ag, params);
+    }
+    return host(form, chosen.call);
+  }
+  const literals = bareStringLiterals(e.args);
+  if (literals === null) return null;
+  const m = matchHostLiteral(
+    scope,
+    name,
+    formIndexes(forms),
+    formSigs(forms),
+    formGens(forms),
+    entries,
+    false,
+    e.args,
+    rargs,
+    tys,
+    literals,
+    ag,
+    params,
+    tiers,
+  );
+  if (m === null) return null;
+  const form = forms[m.id]!;
+  if (form.entry !== undefined) {
+    return bindReservedSet(scope, name, form, fns, e.args, rargs, tys, literals, ag, params);
+  }
+  return host(form, m.call);
 }
 
 // An argument's source for the argument-coercion pass (arg-coercion.md §4): a typed value (ty null

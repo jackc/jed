@@ -507,6 +507,10 @@ pub struct HostFunction {
     pub(crate) set_columns: Option<Vec<crate::executor::HostColumn>>,
     pub(crate) rows: i64,
     pub(crate) rows_declared: bool,
+    /// A set-returning function whose rows a set-returning engine kernel produces
+    /// ([`engine_kernel_set`](Self::engine_kernel_set); jed's own registrations only,
+    /// builtin-registration.md §7 step 6c item 4): its kernel is a [`Kernel::Engine`] naming it.
+    pub(crate) engine_set: bool,
     /// A window function's declared frame sensitivity (executor/host_window.rs), `None` for any
     /// other: a window function is called only with OVER, never as a value. Its kernel is a
     /// [`Kernel::Window`]. `frame_sensitive` / `frame_declared` are the builder's
@@ -769,6 +773,7 @@ impl HostFunction {
             set_columns: None,
             rows: crate::estimator_constants::DEFAULT_SRF_ROWS,
             rows_declared: false,
+            engine_set: false,
             window: None,
             frame_sensitive: false,
             frame_declared: false,
@@ -816,6 +821,41 @@ impl HostFunction {
         let mut f = HostFunction::set_returning(name, arg_types, "record", kernel);
         f.set_columns = Some(columns);
         f
+    }
+
+    /// [`set_returning`](Self::set_returning) whose rows the set-returning engine kernel named
+    /// `kernel` produces (kernels.toml `set_returning`), as [`engine_kernel`](Self::engine_kernel) is
+    /// [`new`](Self::new) naming a scalar kernel: its facts are the kernel's, checked as that
+    /// registration's are. jed's own registrations only (`ReservedTier::set_registrations`,
+    /// builtin-registration.md §7 step 6c item 4): no set kernel is offered to a host yet, since the
+    /// regular expression ones compile their pattern at resolve.
+    pub(crate) fn engine_kernel_set(
+        name: &str,
+        arg_types: Vec<&str>,
+        result: &str,
+        kernel: &str,
+    ) -> Self {
+        let mut f = HostFunction::engine_kernel(name, arg_types, result, kernel);
+        f.engine_set = true;
+        f
+    }
+
+    /// [`table_returning`](Self::table_returning) over a set-returning engine kernel with output
+    /// columns (json_each's key and value), as [`engine_kernel_set`](Self::engine_kernel_set).
+    pub(crate) fn engine_kernel_table(
+        name: &str,
+        arg_types: Vec<&str>,
+        columns: Vec<crate::executor::HostColumn>,
+        kernel: &str,
+    ) -> Self {
+        let mut f = HostFunction::engine_kernel_set(name, arg_types, "record", kernel);
+        f.set_columns = Some(columns);
+        f
+    }
+
+    /// Whether the function returns a set: a host set kernel's or a set-returning engine kernel's.
+    pub(crate) fn returns_set(&self) -> bool {
+        matches!(self.kernel, Kernel::Set(_)) || self.engine_set
     }
 
     /// Declare a set-returning function's row estimate, PostgreSQL's `ROWS n` (default 1000): the

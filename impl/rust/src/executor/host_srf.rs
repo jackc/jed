@@ -88,9 +88,7 @@ fn is_record(d: &DeclaredType) -> bool {
 /// type, so its arguments resolve against a placeholder result ([`resolve_host_set`] then clears
 /// it).
 pub(crate) fn set_signature_result(f: &HostFunction) -> DeclaredType {
-    if matches!(f.kernel, Kernel::Set(_))
-        && (f.set_columns.is_some() || is_record(&f.declared_result))
-    {
+    if f.returns_set() && (f.set_columns.is_some() || is_record(&f.declared_result)) {
         return DeclaredType::Scalar(ScalarType::Bool);
     }
     f.declared_result.clone()
@@ -117,7 +115,7 @@ pub(crate) fn resolve_host_set(hosts: &HostTypeRegistry, f: &mut HostFunction) -
     let fail = |state: SqlState, msg: String| {
         EngineError::new(state, format!("host function {name}: {msg}"))
     };
-    if !matches!(f.kernel, Kernel::Set(_)) {
+    if !f.returns_set() {
         if f.rows_declared {
             return Err(fail(
                 SqlState::InvalidParameterValue,
@@ -327,19 +325,21 @@ impl Engine {
             })));
         }
         let reg = host_registry(arg_scope);
-        let Some((mut r, t)) = resolve_host_set_call(arg_scope, name, args, arg_names, ptypes)?
+        let Some(SetCall { f, rt: t, mut row }) =
+            resolve_set_call(arg_scope, name, args, arg_names, ptypes)?
         else {
             if named_call(arg_names) {
-                return Err(named_call_no_match(reg, name, arg_names));
+                return Err(named_set_call_no_match(reg, name, arg_names));
             }
             return Err(no_func_overload(name));
         };
-        let f = Arc::clone(host_func_arc(reg, &r));
-        note_set_result(&f, &mut r, record_row.as_ref());
-        // The call's input collation, then its prepare hook (extensibility.md §4.2.8).
-        complete_host_call(arg_scope, ptypes, &mut r, args.iter())?;
+        if let SetRow::Host(r) = &mut row {
+            note_set_result(&f, r, record_row.as_ref());
+            // The call's input collation, then its prepare hook (extensibility.md §4.2.8).
+            complete_host_call(arg_scope, ptypes, r, args.iter())?;
+        }
         let set = f.set.as_ref().expect("a set-returning function");
-        let (table, cols) = match set.form {
+        let table = match set.form {
             HostSetForm::SetOf => {
                 if column_defs.is_some() {
                     return Err(not_record());
@@ -347,12 +347,14 @@ impl Engine {
                 let col_ty = type_from_resolved(&t)?;
                 let mut table = self.srf_table(name, alias, col_ty);
                 // The column carries the call's input collation as an implicit one, as a built-in
-                // set-returning function's does (collation.md §1).
-                if t.collatable() {
+                // set-returning function's does (collation.md §1); with no collatable argument it
+                // is a catalog column's, the default, as PostgreSQL's function with no collatable
+                // input (jsonb_array_elements_text).
+                if t.collatable() && collatable_param(&f) {
                     let d = combine_derivs(arg_scope, args)?;
                     set_synthetic_collation(&mut table.columns[0], &d);
                 }
-                (table, vec![t])
+                table
             }
             HostSetForm::Table => {
                 if column_defs.is_some() {
@@ -361,32 +363,46 @@ impl Engine {
                 let Some(ResolvedType::Composite(row)) = &set.row else {
                     unreachable!("a TABLE function's row is a composite")
                 };
-                let mut cols = Vec::with_capacity(row.fields.len());
                 let mut columns = Vec::with_capacity(row.fields.len());
                 for (n, ty) in &row.fields {
                     columns.push(srf_column(n, type_from_resolved(ty)?));
-                    cols.push(ty.clone());
                 }
-                let table = if columns.len() == 1 {
+                if columns.len() == 1 {
                     // PostgreSQL's one-column TABLE: an OUT parameter's name, kept under an alias,
                     // and a scalar function's relation (its label is a whole-row reference to the
                     // column).
                     srf_relation(name, columns, true)
                 } else {
                     srf_relation(alias.unwrap_or(name), columns, false)
-                };
-                (table, cols)
+                }
             }
             HostSetForm::Record => {
-                let Some(ResolvedType::Composite(row)) = &record_row else {
+                if record_row.is_none() {
                     return Err(EngineError::new(
                         SqlState::SyntaxError,
                         "a column definition list is required for functions returning \"record\"",
                     ));
-                };
-                let cols = row.fields.iter().map(|(_, ty)| ty.clone()).collect();
-                (srf_relation(alias.unwrap_or(name), def_cols, false), cols)
+                }
+                srf_relation(alias.unwrap_or(name), def_cols, false)
             }
+        };
+        let r = match row {
+            // A reserved registration's row source: the engine's own producer over its arguments.
+            SetRow::Reserved(kind, rargs) => return Ok((table, rargs, kind, None)),
+            SetRow::Host(r) => r,
+        };
+        // A host function's: its kernel's stream, each row read at the declared column types.
+        let row_cols = match set.form {
+            HostSetForm::SetOf => None,
+            HostSetForm::Table => set.row.as_ref(),
+            HostSetForm::Record => record_row.as_ref(),
+        };
+        let cols = match row_cols {
+            None => vec![t],
+            Some(ResolvedType::Composite(row)) => {
+                row.fields.iter().map(|(_, ty)| ty.clone()).collect()
+            }
+            Some(_) => unreachable!("a set function's row is a composite"),
         };
         let host = HostSrf {
             cols,
@@ -610,59 +626,12 @@ pub(crate) fn window_left(remaining: usize, emitted: usize) -> i64 {
 }
 
 /// The function a host call node calls, as its shared entry: a definition's own, or the registry's.
-fn host_func_arc<'a>(reg: &'a ExtensionRegistry, e: &'a RExpr) -> &'a Arc<HostFunction> {
+pub(crate) fn host_func_arc<'a>(reg: &'a ExtensionRegistry, e: &'a RExpr) -> &'a Arc<HostFunction> {
     match e {
         RExpr::HostFunc { def: Some(d), .. } => d,
         RExpr::HostFunc { id, .. } => reg.function_arc(*id),
         _ => unreachable!("a host call node"),
     }
-}
-
-/// [`resolve_host_function_call`] over the set-returning functions of the call's name; `None` when
-/// none takes the call.
-#[inline(never)]
-fn resolve_host_set_call(
-    scope: &Scope,
-    name: &str,
-    args: &[Expr],
-    arg_names: Option<&[Option<String>]>,
-    params: &mut ParamTypes,
-) -> Result<Option<(RExpr, ResolvedType)>> {
-    let registry = host_registry(scope);
-    let forms = call_forms_of(
-        registry,
-        name,
-        args.len(),
-        arg_names,
-        false,
-        FuncKind::SetReturning,
-    );
-    if forms.is_empty() {
-        return Ok(None);
-    }
-    let agg = &mut AggCtx::Forbidden;
-    let mut rargs = Vec::with_capacity(args.len());
-    let mut tys = Vec::with_capacity(args.len());
-    for a in args {
-        let (r, t) = resolve_arg(scope, a, None, agg, params)?;
-        rargs.push(r);
-        tys.push(t);
-    }
-    let sig_of = |k: usize| forms[k].arg_types.as_ref();
-    if let Some(k) = host_exact_sig_match(&sig_of, &form_indexes(&forms), &tys) {
-        return finish_host_call(scope, name, &forms[k], rargs, None, false, params).map(Some);
-    }
-    if let Some(r) = resolve_coerced_call_with(
-        scope, name, args, &forms, false, &mut rargs, &tys, agg, params,
-    )? {
-        return Ok(Some(r));
-    }
-    if let Some(literals) = bare_string_literals(args) {
-        return resolve_host_literal_call(
-            scope, name, args, &forms, rargs, &tys, &literals, false, agg, params,
-        );
-    }
-    Ok(None)
 }
 
 /// One call of a set-returning host function: its kernel's row stream, pulled a row at a time under

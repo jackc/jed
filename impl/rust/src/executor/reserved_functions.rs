@@ -343,12 +343,49 @@ pub(crate) fn bind_reserved_call(
     name: &str,
     args: &[Expr],
     form: &HostCallForm,
+    rargs: Vec<RExpr>,
+    tys: Vec<ResolvedType>,
+    literals: Option<&[bool]>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let c = settle_reserved_call(scope, name, args, form, rargs, tys, literals, agg, params)?;
+    let node = bind_reserved_kernel(
+        scope, c.kernel, c.args, &c.tys, c.result, c.variadic, params,
+    )?;
+    Ok((node, c.rt))
+}
+
+/// A reserved registration's call settled for its kernel ([`settle_reserved_call`]): the kernel,
+/// the arguments in declared order and their types, the result scalar the binder reads (`None` for a
+/// polymorphic or container result), whether the VARIADIC keyword passed the array, and the call's
+/// result type.
+pub(crate) struct SettledCall {
+    pub(crate) kernel: &'static crate::kernels_gen::EngineKernelRow,
+    pub(crate) args: Vec<RExpr>,
+    pub(crate) tys: Vec<ResolvedType>,
+    pub(crate) result: Option<ScalarType>,
+    pub(crate) variadic: bool,
+    pub(crate) rt: ResolvedType,
+}
+
+/// [`bind_reserved_call`] up to its kernel's binder: the unknown arguments adopted, the statement's
+/// flags noted from the registration's volatility, the result type decided and the arguments laid
+/// out in declared order — the kernel call to bind. A set-returning registration's call binds its
+/// set kernel from it (host_srf.rs, `bind_reserved_set`).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn settle_reserved_call(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    form: &HostCallForm,
     mut rargs: Vec<RExpr>,
     mut tys: Vec<ResolvedType>,
     literals: Option<&[bool]>,
     agg: &mut AggCtx,
     params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
+) -> Result<SettledCall> {
     let v = ReservedView::of(form).expect("a reserved form");
     let e = v.decl;
     let variadic = form.keyword;
@@ -419,8 +456,14 @@ pub(crate) fn bind_reserved_call(
     if !form.identity() {
         (rargs, tys) = layout_reserved_args(e, form, rargs, tys);
     }
-    let node = bind_reserved_kernel(scope, k, rargs, &tys, result, variadic, params)?;
-    Ok((node, rt))
+    Ok(SettledCall {
+        kernel: k,
+        args: rargs,
+        tys,
+        result,
+        variadic,
+        rt,
+    })
 }
 
 /// Lay a non-identity form's call-order arguments (`rargs`, of types `tys`) back out in its

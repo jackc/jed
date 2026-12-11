@@ -765,6 +765,42 @@ def rust_reserved_functions
   end.join("\n")
 end
 
+# rust_columns is a set kernel's output columns as rustfmt prints them: one per line.
+def rust_columns(columns)
+  return "        columns: &[]," if columns.empty?
+
+  (["        columns: &["] + columns.map do |cn, s|
+    ["            EngineKernelColumn {",
+     "                name: \"#{cn}\",",
+     "                slot: #{rust_slot(s, 16)},",
+     "            },"].join("\n")
+  end + ["        ],"]).join("\n")
+end
+
+# rust_reserved_set_functions is reserved_set_functions as rustfmt prints its rows (rust_str_slice's
+# lists); a TABLE registration's columns as (name, type) pairs, its result "record".
+def rust_reserved_set_functions
+  reserved_set_functions.map do |name, args, result, columns, kernel, names, defaults|
+    result = "record" unless columns.empty?
+    pairs = columns.map { |cn, s| "(\"#{cn}\", \"#{s[:builtins].fetch(0)}\")" }
+    # rustfmt keeps the list on one line within its array width (60 columns).
+    cols = if "[#{pairs.join(', ')}]".length <= 60
+             ["        columns: &[#{pairs.join(', ')}],"]
+           else
+             ["        columns: &["] + pairs.map { |pr| "            #{pr}," } + ["        ],"]
+           end
+    ["    ReservedSetFunctionRow {",
+     "        name: \"#{name}\",",
+     *rust_str_slice("args", args, 8),
+     "        result: \"#{result}\",",
+     *cols,
+     "        kernel: \"#{kernel}\",",
+     *rust_str_slice("param_names", Array(names), 8),
+     *rust_str_slice("defaults", Array(defaults), 8),
+     "    },"].join("\n")
+  end.join("\n")
+end
+
 # rust_reserved_operators is reserved_operators as rustfmt prints its rows, one field per line.
 def rust_reserved_operators
   reserved_operators.map do |symbol, kernel, left, right, result|
@@ -822,6 +858,8 @@ def rust_file
       "        direct_args: #{k[:direct_args]},",
       "        hypothetical: #{k[:hypothetical]},",
       "        variadic: #{k[:variadic]},",
+      "        set_returning: #{k[:set_returning]},",
+      rust_columns(k[:columns]),
       rust_builtin(k[:builtin]),
       "    },",
     ]
@@ -883,8 +921,21 @@ def rust_file
         #[allow(dead_code)] // a hypothetical-set call is told by its WITHIN GROUP syntax
         pub hypothetical: bool,
         pub variadic: bool,
+        /// A set-returning kernel (kernels.toml `set_returning`, PostgreSQL's proretset): a
+        /// FROM-clause row source whose rows are of its result type, or, with `columns`, of its
+        /// output columns (OUT parameters; `result` is then empty).
+        pub set_returning: bool,
+        pub columns: &'static [EngineKernelColumn],
         /// The catalog rows the kernel implements, in kernels.toml order.
         pub builtin: &'static [EngineKernelBuiltin],
+    }
+
+    /// One output column of a set-returning kernel (kernels.toml `columns`): its name and the slot
+    /// its values meet.
+    #[derive(Clone, Copy, Debug)]
+    pub struct EngineKernelColumn {
+        pub name: &'static str,
+        pub slot: EngineKernelSlot,
     }
 
     /// One catalog row an engine kernel implements (kernels.toml `builtin`): the row named `name` at
@@ -967,6 +1018,32 @@ def rust_file
     /// (reserved_tier.rs, `ReservedTier::function_registrations`).
     pub const RESERVED_FUNCTION_ROWS: &[ReservedFunctionRow] = &[
     #{rust_reserved_functions}
+    ];
+
+    /// One of jed's set-returning function registrations (builtin-registration.md §7 step 6c item 4):
+    /// a catalog.toml `[[set_returning]]` row a set kernel implements, as the public SETOF or TABLE
+    /// registration naming that kernel spells it — its name, argument types (a row's families, a
+    /// one-member family its type), result (the SETOF type, or "record" for a TABLE registration),
+    /// output columns (a TABLE registration's (name, type) pairs, the kernel's; empty for SETOF),
+    /// kernel, and the row's parameter names and defaults (catalog.toml `arg_names`,
+    /// `arg_defaults`; empty for none).
+    #[derive(Clone, Copy, Debug)]
+    pub struct ReservedSetFunctionRow {
+        pub name: &'static str,
+        pub args: &'static [&'static str],
+        pub result: &'static str,
+        pub columns: &'static [(&'static str, &'static str)],
+        pub kernel: &'static str,
+        pub param_names: &'static [&'static str],
+        pub defaults: &'static [&'static str],
+    }
+
+    /// jed's set-returning functions — every catalog.toml `[[set_returning]]` row a set kernel
+    /// implements, in catalog order — which the reserved tier registers once per process through
+    /// the registration a host's SETOF or TABLE function makes, each naming its row's set kernel
+    /// (reserved_tier.rs, `ReservedTier::set_registrations`).
+    pub const RESERVED_SET_FUNCTION_ROWS: &[ReservedSetFunctionRow] = &[
+    #{rust_reserved_set_functions}
     ];
 
     /// One of jed's operator registrations (builtin-registration.md §7 step 6c item 3): `symbol` over
@@ -1091,6 +1168,36 @@ def ts_reserved_functions
   end.join("\n")
 end
 
+# ts_columns is a set kernel's output columns as biome prints them: one per line (an array of several
+# objects breaks).
+def ts_columns(columns)
+  (["    columns: ["] + columns.map { |cn, s| "      { name: \"#{cn}\", slot: #{ts_slot(s)} }," } +
+    ["    ],"]).join("\n")
+end
+
+# ts_reserved_set_functions is reserved_set_functions as TypeScript rows, as biome prints them: one
+# line when it fits, else one field per line; a TABLE registration's columns one per line.
+def ts_reserved_set_functions
+  reserved_set_functions.map do |name, args, result, columns, kernel, names, defaults|
+    result = "record" unless columns.empty?
+    extra = ""
+    extra += ", paramNames: [#{str_list(names)}]" if names
+    extra += ", defaults: [#{defaults.map(&:dump).join(', ')}]" if defaults
+    one = "  { name: \"#{name}\", args: [#{str_list(args)}], result: \"#{result}\", kernel: \"#{kernel}\"#{extra} },"
+    next one if one.length <= 100 && columns.empty?
+
+    cols = if columns.empty?
+             []
+           else
+             ["    columns: ["] + columns.map { |cn, s| "      { name: \"#{cn}\", type: \"#{s[:builtins].fetch(0)}\" }," } +
+               ["    ],"]
+           end
+    ["  {", "    name: \"#{name}\",", ts_wrapped_list("args", args), "    result: \"#{result}\",",
+     "    kernel: \"#{kernel}\",", *cols, *(names ? [ts_wrapped_list("paramNames", names)] : []),
+     *(defaults ? ["    defaults: [#{defaults.map(&:dump).join(', ')}],"] : []), "  },"].join("\n")
+  end.join("\n")
+end
+
 # ts_wrapped_list is a row's field holding a list of strings, as biome prints it inside a row broken
 # one field per line: on one line when it fits, else one entry per line.
 def ts_wrapped_list(field, list)
@@ -1153,6 +1260,8 @@ def ts_file
       *(k[:aggregate] ? ["    aggregate: true,", "    directArgs: #{k[:direct_args]},"] : []),
       *(k[:hypothetical] ? ["    hypothetical: true,"] : []),
       *(k[:variadic] ? ["    variadic: true,"] : []),
+      *(k[:set_returning] ? ["    setReturning: true,"] : []),
+      *(k[:columns].empty? ? [] : [ts_columns(k[:columns])]),
       ts_builtin(k[:builtin]),
       "  },",
     ]
@@ -1208,8 +1317,20 @@ def ts_file
       readonly directArgs?: number;
       readonly hypothetical?: boolean;
       readonly variadic?: boolean;
+      // A set-returning kernel (kernels.toml set_returning, PostgreSQL's proretset): a FROM-clause
+      // row source whose rows are of its result type, or, with columns, of its output columns (OUT
+      // parameters; result is then empty); absent on any other kernel.
+      readonly setReturning?: boolean;
+      readonly columns?: readonly EngineKernelColumn[];
       // The catalog rows the kernel implements, in kernels.toml order.
       readonly builtin: readonly EngineKernelBuiltin[];
+    }
+
+    // One output column of a set-returning kernel (kernels.toml columns): its name and the slot its
+    // values meet.
+    export interface EngineKernelColumn {
+      readonly name: string;
+      readonly slot: EngineKernelSlot;
     }
 
     // One catalog row an engine kernel implements (kernels.toml builtin): the row named name at the
@@ -1285,6 +1406,32 @@ def ts_file
     // process by reserved_functions.ts registerReservedFunctions).
     export const RESERVED_FUNCTION_ROWS: readonly ReservedFunctionRow[] = [
     #{ts_reserved_functions}
+    ];
+
+    // One of the reserved component's set-returning registrations (builtin-registration.md §7 step 6c
+    // item 4): a catalog.toml [[set_returning]] row a set kernel implements, as the public SETOF or
+    // TABLE registration naming that kernel spells it — its name, argument types (a family slot
+    // family:F), result (the SETOF type, or record for a TABLE registration) and kernel.
+    export interface ReservedSetFunctionRow {
+      readonly name: string;
+      readonly args: readonly string[];
+      readonly result: string;
+      readonly kernel: string;
+      // A TABLE registration's output columns (the kernel's columns: json_each's key and value),
+      // each a name and a type; absent for a SETOF one.
+      readonly columns?: readonly { readonly name: string; readonly type: string }[];
+      // The row's parameter names (catalog.toml arg_names); absent when it has none.
+      readonly paramNames?: readonly string[];
+      // The trailing parameters' DEFAULT literals (catalog.toml arg_defaults), each read by its
+      // parameter's type; absent when it has none.
+      readonly defaults?: readonly string[];
+    }
+
+    // The reserved component's set-returning registrations, one per catalog.toml [[set_returning]]
+    // row a set kernel implements, in catalog order (registered once per process by
+    // reserved_set_functions.ts registerReservedSetFunctions).
+    export const RESERVED_SET_FUNCTION_ROWS: readonly ReservedSetFunctionRow[] = [
+    #{ts_reserved_set_functions}
     ];
 
     // One of the reserved component's operator registrations (builtin-registration.md §7 step 6c

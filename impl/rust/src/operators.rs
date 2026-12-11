@@ -10812,14 +10812,26 @@ static CATALOG_SET_RETURNING_ROWS: &[SetReturningDesc] = &[
     SetReturningDesc {
         name: "jsonb_path_query",
         surface: "jsonb_path_query",
-        arity: 2,
-        arg_families: &["jsonb", "jsonpath"],
+        arity: 4,
+        arg_families: &["jsonb", "jsonpath", "jsonb", "boolean"],
         arg_resolution: "none",
         result: "jsonb",
         column: "jsonb_path_query",
         column_source: "function",
         null: "empty_on_null",
-        errors: &["22033", "22038", "2203A", "2203C"],
+        errors: &["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"],
+    },
+    SetReturningDesc {
+        name: "jsonb_path_query_tz",
+        surface: "jsonb_path_query_tz",
+        arity: 4,
+        arg_families: &["jsonb", "jsonpath", "jsonb", "boolean"],
+        arg_resolution: "none",
+        result: "jsonb",
+        column: "jsonb_path_query_tz",
+        column_source: "function",
+        null: "empty_on_null",
+        errors: &["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"],
     },
     SetReturningDesc {
         name: "regexp_matches",
@@ -11070,7 +11082,7 @@ pub(crate) fn register_catalog_rows(t: &mut crate::reserved_tier::ReservedTier) 
     t.register_hand_resolved("jsonb_path_query_array_tz", false);
     t.register_hand_resolved("jsonb_path_query_first", false);
     t.register_hand_resolved("jsonb_path_query_first_tz", false);
-    t.register_hand_resolved("jsonb_path_query_tz", true);
+    t.register_hand_resolved("jsonb_path_query_tz", false);
     t.register_hand_resolved("jsonb_populate_record", false);
     t.register_hand_resolved("jsonb_populate_recordset", true);
     t.register_hand_resolved("jsonb_set", false);

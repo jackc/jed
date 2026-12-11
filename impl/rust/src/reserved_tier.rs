@@ -41,6 +41,7 @@ use crate::extension::{ExtensionRegistry, HostFunction};
 use crate::host_aggregate::HostAggregate;
 use crate::kernels_gen::{
     ENGINE_KERNEL_ROWS, EngineKernelRow, RESERVED_AGGREGATE_ROWS, RESERVED_FUNCTION_ROWS,
+    RESERVED_SET_FUNCTION_ROWS,
 };
 use crate::operators::{AggregateDesc, OperatorDesc, SetReturningDesc, WindowDesc};
 use crate::types::ScalarType;
@@ -98,12 +99,14 @@ pub(crate) struct ReservedTier {
     plain_hand_aggregates: Vec<&'static str>,
     /// The reserved component's scalar function registrations — every function row an engine
     /// kernel implements, registered through `register_function` naming its kernel
-    /// (`RESERVED_FUNCTION_ROWS`, builtin-registration.md §7 step 6c item 3) — in registration
-    /// order, with their call forms by name and then argument count. Built once per process, on
-    /// first use ([`function_registrations`](Self::function_registrations)), and shared by every
-    /// environment, never copied.
-    fn_entries: OnceLock<Vec<Arc<HostFunction>>>,
-    fn_forms: OnceLock<HashMap<&'static str, NameForms>>,
+    /// (`RESERVED_FUNCTION_ROWS`, builtin-registration.md §7 step 6c item 3) — and `sets` its
+    /// set-returning ones — every `[[set_returning]]` row a set kernel implements
+    /// (`RESERVED_SET_FUNCTION_ROWS`, §7 step 6c item 4). Each is built once per process, on first
+    /// use ([`function_registrations`](Self::function_registrations),
+    /// [`set_registrations`](Self::set_registrations)), and shared by every environment, never
+    /// copied; they are apart (D10: a name has one kind), so an expression never resolves a set name.
+    fns: ReservedFuncs,
+    sets: ReservedFuncs,
     /// The reserved component's operators — every catalog operator row with a symbol at each type
     /// tuple, registered through `register_operator` (`RESERVED_OPERATOR_ROWS`,
     /// builtin-registration.md §7 step 6c item 3) — and the functions they name, which no call by
@@ -240,6 +243,11 @@ impl ReservedTier {
             }
             if k.aggregate {
                 self.attach_aggregate_kernel(k);
+                continue;
+            }
+            // A set kernel binds its row source through its set-returning registration
+            // (`set_registrations`, builtin-registration.md §7 step 6c item 4).
+            if k.set_returning {
                 continue;
             }
             let bind = kernel_binder(k.name).expect("every catalog kernel has a binder");
@@ -654,7 +662,7 @@ impl ReservedTier {
     /// the reserved component: they are live for the rest of the process, so a process that never
     /// resolves through them does not keep them (builtin-registration.md §7 step 6c item 3).
     pub(crate) fn function_registrations(&'static self) -> &'static [Arc<HostFunction>] {
-        self.fn_entries.get_or_init(|| {
+        self.fns.entries.get_or_init(|| {
             let mut r = ExtensionRegistry::seeding_reserved(self);
             for row in RESERVED_FUNCTION_ROWS {
                 let mut f = HostFunction::engine_kernel(
@@ -701,49 +709,63 @@ impl ReservedTier {
             .map(|r| r.param_names)
     }
 
-    /// The reserved scalar function registrations of each name, with their call forms by argument
-    /// count, built once with the registrations.
-    fn name_forms(&'static self) -> &'static HashMap<&'static str, NameForms> {
-        self.fn_forms.get_or_init(|| {
-            let mut m: HashMap<&'static str, NameForms> = HashMap::new();
-            for (id, f) in self.function_registrations().iter().enumerate() {
-                let f: &'static HostFunction = f;
-                let nf = m.entry(f.name.as_str()).or_default();
-                nf.ids.push(id);
-                nf.notation |= f.variadic || !f.defaults.is_empty();
-                let n = f.arg_types.len();
-                if nf.by_arity.len() <= n {
-                    nf.by_arity.resize_with(n + 1, Vec::new);
+    /// The reserved set-returning function registrations, in registration order (an index is a
+    /// reserved form's `id`), registered on first use through the registration a host's SETOF or
+    /// TABLE function makes, each naming its row's set kernel, with the row's parameter names and
+    /// defaults (builtin-registration.md §7 step 6c item 4).
+    pub(crate) fn set_registrations(&'static self) -> &'static [Arc<HostFunction>] {
+        self.sets.entries.get_or_init(|| {
+            let mut r = ExtensionRegistry::seeding_reserved(self);
+            for row in RESERVED_SET_FUNCTION_ROWS {
+                let mut f = if row.columns.is_empty() {
+                    HostFunction::engine_kernel_set(
+                        row.name,
+                        row.args.to_vec(),
+                        row.result,
+                        row.kernel,
+                    )
+                } else {
+                    let cols = row
+                        .columns
+                        .iter()
+                        .map(|&(n, t)| crate::executor::HostColumn::new(n, t))
+                        .collect();
+                    HostFunction::engine_kernel_table(row.name, row.args.to_vec(), cols, row.kernel)
+                };
+                if !row.param_names.is_empty() {
+                    f = f.param_names(row.param_names);
                 }
-                nf.by_arity[n].push(HostCallForm::reserved(id, f));
+                if !row.defaults.is_empty() {
+                    let first = row.args.len() - row.defaults.len();
+                    f = f.defaults(
+                        row.defaults
+                            .iter()
+                            .enumerate()
+                            .map(|(i, lit)| reserved_default(row.args[first + i], lit))
+                            .collect(),
+                    );
+                }
+                if let Err(e) = r.register_function(f) {
+                    panic!(
+                        "BUG: registering the reserved set-returning function {}: {e}",
+                        row.name
+                    );
+                }
             }
-            m
+            r.functions
         })
     }
 
-    /// The call forms of the reserved scalar functions of `name` that take `nargs` arguments
-    /// positionally as declared, in registration order, each of the reserved tier
-    /// ([`RESERVED_TIER`](crate::extension::RESERVED_TIER)): shared, built once with the
-    /// registrations.
-    pub(crate) fn function_forms(
-        &'static self,
-        name: &str,
-        nargs: usize,
-    ) -> &'static [HostCallForm<'static>] {
-        self.name_forms()
-            .get(name)
-            .and_then(|nf| nf.by_arity.get(nargs))
-            .map_or(&[], Vec::as_slice)
+    /// Whether `name` has reserved set-returning registrations (a `[[set_returning]]` row's name no
+    /// FROM resolver hook types).
+    pub(crate) fn has_set_registrations(&'static self, name: &str) -> bool {
+        self.sets
+            .name_forms(self.set_registrations())
+            .contains_key(name)
     }
 
-    /// The call forms in which the reserved scalar functions of `name` take a call of `nargs`
-    /// arguments (`names` each argument's name, `None` when positional; `variadic_kw` the VARIADIC
-    /// keyword on the last), as [`call_forms`](crate::executor::call_forms) expands a host
-    /// function's (extensibility.md §4.2.7): a VARIADIC registration's spread or keyword form, a
-    /// registration's defaults, its named notation. A form's `id` and `entry` are its
-    /// registration's, its slots and argument types in call order; `bind_reserved_call` lays a
-    /// form that is not its registration's parameters as written back out. Each form is of the
-    /// reserved tier.
+    /// The call forms in which the reserved scalar functions of `name` take a call
+    /// ([`ReservedFuncs::call_forms`]).
     pub(crate) fn call_forms(
         &'static self,
         name: &str,
@@ -751,66 +773,25 @@ impl ReservedTier {
         names: Option<&[Option<String>]>,
         variadic_kw: bool,
     ) -> ReservedForms {
-        let Some(nf) = self.name_forms().get(name) else {
-            return ReservedForms::Shared(&[]);
-        };
-        let named = crate::executor::named_call(names);
-        if !named && !variadic_kw && !nf.notation {
-            return ReservedForms::Shared(nf.by_arity.get(nargs).map_or(&[], Vec::as_slice));
-        }
-        let ids = &nf.ids;
-        if named || nargs > FORM_MEMO_ARGS {
-            return ReservedForms::Owned(self.build_call_forms(
-                ids,
-                nargs,
-                names,
-                named,
-                variadic_kw,
-            ));
-        }
-        let kw = usize::from(variadic_kw);
-        if let Some(v) = nf
-            .memo
-            .read()
-            .expect("the reserved form memo")
-            .get(nargs)
-            .and_then(|b| b[kw].clone())
-        {
-            return ReservedForms::Memo(v);
-        }
-        let forms: Arc<[HostCallForm<'static>]> = self
-            .build_call_forms(ids, nargs, None, false, variadic_kw)
-            .into();
-        let mut by = nf.memo.write().expect("the reserved form memo");
-        if by.len() <= nargs {
-            by.resize_with(nargs + 1, || [None, None]);
-        }
-        ReservedForms::Memo(by[nargs][kw].get_or_insert(forms).clone())
+        self.fns.call_forms(
+            self.function_registrations(),
+            name,
+            nargs,
+            names,
+            variadic_kw,
+        )
     }
 
-    /// [`call_forms`](Self::call_forms) over the registrations `ids` of one name.
-    fn build_call_forms(
+    /// The call forms in which the reserved set-returning functions of `name` take a call
+    /// ([`ReservedFuncs::call_forms`] over [`set_registrations`](Self::set_registrations)).
+    pub(crate) fn set_call_forms(
         &'static self,
-        ids: &[usize],
+        name: &str,
         nargs: usize,
         names: Option<&[Option<String>]>,
-        named: bool,
-        variadic_kw: bool,
-    ) -> Vec<HostCallForm<'static>> {
-        let entries = self.function_registrations();
-        let mut out: Vec<HostCallForm<'static>> = Vec::new();
-        for &id in ids {
-            let f: &'static HostFunction = &entries[id];
-            let Some(mut form) =
-                crate::executor::call_form(f, id, nargs, names, named, variadic_kw)
-            else {
-                continue;
-            };
-            form.tier = crate::extension::RESERVED_TIER;
-            form.entry = Some(f);
-            crate::executor::add_call_form(&mut out, form);
-        }
-        out
+    ) -> ReservedForms {
+        self.sets
+            .call_forms(self.set_registrations(), name, nargs, names, false)
     }
 
     // --- the aggregate registrations ----------------------------------------------------------
@@ -875,19 +856,130 @@ impl ReservedTier {
 }
 
 /// The argument counts past which a reserved name's positional call forms are built per call rather
-/// than memoized ([`ReservedTier::call_forms`]).
+/// than memoized ([`ReservedFuncs::call_forms`]).
 const FORM_MEMO_ARGS: usize = 32;
 
-/// One name's reserved scalar function registrations ([`ReservedTier::function_registrations`]):
+/// One kind of the reserved component's function registrations — the scalar ones or the
+/// set-returning ones (D10: a name has one kind) — in registration order, with their call forms by
+/// name and then argument count (`forms`), built with them. Built once per process, on first use,
+/// and shared by every environment, never copied.
+#[derive(Default)]
+struct ReservedFuncs {
+    entries: OnceLock<Vec<Arc<HostFunction>>>,
+    forms: OnceLock<HashMap<&'static str, NameForms>>,
+}
+
+impl ReservedFuncs {
+    /// The registrations (`entries`, this kind's) of each name, with their call forms by argument
+    /// count, built once with the registrations.
+    fn name_forms(
+        &'static self,
+        entries: &'static [Arc<HostFunction>],
+    ) -> &'static HashMap<&'static str, NameForms> {
+        self.forms.get_or_init(|| {
+            let mut m: HashMap<&'static str, NameForms> = HashMap::new();
+            for (id, f) in entries.iter().enumerate() {
+                let f: &'static HostFunction = f;
+                let nf = m.entry(f.name.as_str()).or_default();
+                nf.ids.push(id);
+                nf.notation |= f.variadic || !f.defaults.is_empty();
+                let n = f.arg_types.len();
+                if nf.by_arity.len() <= n {
+                    nf.by_arity.resize_with(n + 1, Vec::new);
+                }
+                nf.by_arity[n].push(HostCallForm::reserved(id, f));
+            }
+            m
+        })
+    }
+
+    /// The call forms in which the reserved functions of `name` (of `entries`, this kind's
+    /// registrations) take a call of `nargs` arguments (`names` each argument's name, `None` when positional; `variadic_kw` the VARIADIC
+    /// keyword on the last), as [`call_forms`](crate::executor::call_forms) expands a host
+    /// function's (extensibility.md §4.2.7): a VARIADIC registration's spread or keyword form, a
+    /// registration's defaults, its named notation. A form's `id` and `entry` are its
+    /// registration's, its slots and argument types in call order; `bind_reserved_call` lays a
+    /// form that is not its registration's parameters as written back out. Each form is of the
+    /// reserved tier.
+    fn call_forms(
+        &'static self,
+        entries: &'static [Arc<HostFunction>],
+        name: &str,
+        nargs: usize,
+        names: Option<&[Option<String>]>,
+        variadic_kw: bool,
+    ) -> ReservedForms {
+        let Some(nf) = self.name_forms(entries).get(name) else {
+            return ReservedForms::Shared(&[]);
+        };
+        let named = crate::executor::named_call(names);
+        if !named && !variadic_kw && !nf.notation {
+            return ReservedForms::Shared(nf.by_arity.get(nargs).map_or(&[], Vec::as_slice));
+        }
+        let ids = &nf.ids;
+        if named || nargs > FORM_MEMO_ARGS {
+            return ReservedForms::Owned(build_call_forms(
+                entries,
+                ids,
+                nargs,
+                names,
+                named,
+                variadic_kw,
+            ));
+        }
+        let kw = usize::from(variadic_kw);
+        if let Some(v) = nf
+            .memo
+            .read()
+            .expect("the reserved form memo")
+            .get(nargs)
+            .and_then(|b| b[kw].clone())
+        {
+            return ReservedForms::Memo(v);
+        }
+        let forms: Arc<[HostCallForm<'static>]> =
+            build_call_forms(entries, ids, nargs, None, false, variadic_kw).into();
+        let mut by = nf.memo.write().expect("the reserved form memo");
+        if by.len() <= nargs {
+            by.resize_with(nargs + 1, || [None, None]);
+        }
+        ReservedForms::Memo(by[nargs][kw].get_or_insert(forms).clone())
+    }
+}
+
+/// [`ReservedFuncs::call_forms`] over the registrations `ids` (of `entries`) of one name.
+fn build_call_forms(
+    entries: &'static [Arc<HostFunction>],
+    ids: &[usize],
+    nargs: usize,
+    names: Option<&[Option<String>]>,
+    named: bool,
+    variadic_kw: bool,
+) -> Vec<HostCallForm<'static>> {
+    let mut out: Vec<HostCallForm<'static>> = Vec::new();
+    for &id in ids {
+        let f: &'static HostFunction = &entries[id];
+        let Some(mut form) = crate::executor::call_form(f, id, nargs, names, named, variadic_kw)
+        else {
+            continue;
+        };
+        form.tier = crate::extension::RESERVED_TIER;
+        form.entry = Some(f);
+        crate::executor::add_call_form(&mut out, form);
+    }
+    out
+}
+
+/// One name's reserved function registrations of one kind ([`ReservedFuncs`]):
 /// their ids, their call forms as declared by argument count, and whether one takes a call beyond its
 /// parameter count as written — a VARIADIC parameter or defaults (extensibility.md §4.2.7) — whose
-/// forms [`ReservedTier::call_forms`] builds per call shape.
+/// forms [`ReservedFuncs::call_forms`] builds per call shape.
 #[derive(Default)]
 struct NameForms {
     ids: Vec<usize>,
     by_arity: Vec<Vec<HostCallForm<'static>>>,
     notation: bool,
-    /// With `notation`, the name's positional call forms ([`ReservedTier::call_forms`]) memoized by
+    /// With `notation`, the name's positional call forms ([`ReservedFuncs::call_forms`]) memoized by
     /// argument count and the VARIADIC keyword: a pure function of the key, filled lazily, never
     /// iterated; argument counts past [`FORM_MEMO_ARGS`] are built per call, so it stays bounded.
     memo: RwLock<Vec<[Option<Arc<[HostCallForm<'static>]>>; 2]>>,

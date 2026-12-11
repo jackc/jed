@@ -145,6 +145,8 @@ mod host_signature;
 pub(crate) use host_signature::*;
 mod reserved_functions;
 pub(crate) use reserved_functions::*;
+mod reserved_set_functions;
+pub(crate) use reserved_set_functions::*;
 mod operator_facts;
 pub(crate) use operator_facts::*;
 mod host_typmod;
@@ -176,8 +178,9 @@ pub(crate) use host_prepare::*;
 mod host_srf;
 pub use host_srf::{HostColumn, HostRows};
 pub(crate) use host_srf::{
-    HostSetForm, HostSetInfo, HostSetStream, HostSrf, HostSrfResolved, host_set_stream_eligible,
-    resolve_host_set, set_signature_result, set_static_result, window_left,
+    HostSetForm, HostSetInfo, HostSetStream, HostSrf, HostSrfResolved, host_func_arc,
+    host_set_stream_eligible, resolve_host_set, set_signature_result, set_static_result,
+    window_left,
 };
 mod host_window;
 pub use host_window::{HostWindow, WindowSeek};
