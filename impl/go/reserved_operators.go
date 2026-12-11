@@ -246,7 +246,7 @@ func (t *reservedTier) polymorphicOperator(symbol, f0, f1 string, a, b resolvedT
 	ops, fns := t.operatorRegistrations()
 	for _, id := range t.operatorsSpelled(symbol) {
 		if o := &ops[id]; !o.prefix && o.slots == [2]string{f0, f1} {
-			return operatorChoice{op: o, fn: &fns[o.fn], at: [2]resolvedType{a, b}}
+			return operatorChoice{id: id, op: o, fn: &fns[o.fn], at: [2]resolvedType{a, b}}
 		}
 	}
 	panic("BUG: no reserved operator " + symbol + "(" + f0 + ", " + f1 + ")")
@@ -289,6 +289,7 @@ func (t *reservedTier) prefixOperatorFor(symbol string, ty resolvedType) (operat
 // function (naming the kernel) and the operand types the operator runs at — its operand types, a
 // polymorphic operand's bound type.
 type operatorChoice struct {
+	id int // op's index in operatorRegistrations
 	op *hostOperatorEntry
 	fn *hostFuncEntry
 	at [2]resolvedType
@@ -312,11 +313,75 @@ const (
 // among equally cheap ones, the one with the most operands taken as written. A polymorphic operator
 // binds its pseudo-types (two ranges of one element type for anyrange × anyrange).
 func (t *reservedTier) matchBinaryOperator(symbol string, lt, rt resolvedType) (operatorChoice, operatorMatch) {
+	key, ok := operatorMemoKeyOf(symbol, lt, rt)
+	if !ok {
+		return t.matchBinaryOperatorUncached(symbol, lt, rt)
+	}
+	if v, hit := t.opMemo.Load(key); hit {
+		return v.(operatorMemo).choice(t, lt, rt)
+	}
+	ch, m := t.matchBinaryOperatorUncached(symbol, lt, rt)
+	memo := operatorMemo{match: m, id: -1}
+	if m == operatorMatched {
+		memo.id = ch.id
+		memo.asWritten = resolvedTypeEqual(ch.at[0], lt) && resolvedTypeEqual(ch.at[1], rt)
+		if !memo.asWritten && (!resolvedTypeEqual(ch.at[0], ch.op.left.resolved()) || !resolvedTypeEqual(ch.at[1], ch.op.right.resolved())) {
+			// An answer the memo cannot restate: not memoized.
+			return ch, m
+		}
+	}
+	t.opMemo.Store(key, memo)
+	return ch, m
+}
+
+// operatorMemoKey is a memoized operator question: a symbol over two built-in operand types (a
+// typmod aside, which an operator's choice never reads: the answer runs the operands as written or
+// at the operator's own types).
+type operatorMemoKey struct {
+	symbol string
+	l, r   scalarType
+}
+
+// operatorMemo is a memoized answer: the operator's id in operatorRegistrations (-1 for none) and
+// whether it runs the operands as written or at its own operand types.
+type operatorMemo struct {
+	match     operatorMatch
+	id        int
+	asWritten bool
+}
+
+// operatorMemoKeyOf is the memo key of symbol over operands of types lt and rt, when both are
+// built-in scalar types (a typed operand of a scalar or preloaded type): an unknown operand, a host
+// type, an enum, an array, a range or a composite (whose answer reads more than its scalar) is not
+// memoized. The reserved operators are process-wide and immutable, so the answer is a pure function
+// of the key; a host operator of the symbol is matched after them, outside the memo.
+func operatorMemoKeyOf(symbol string, lt, rt resolvedType) (operatorMemoKey, bool) {
+	l, lok := resolvedToScalar(lt)
+	r, rok := resolvedToScalar(rt)
+	return operatorMemoKey{symbol: symbol, l: l, r: r}, lok && rok
+}
+
+// choice restates a memoized answer over the operands lt and rt.
+func (m operatorMemo) choice(t *reservedTier, lt, rt resolvedType) (operatorChoice, operatorMatch) {
+	if m.match != operatorMatched {
+		return operatorChoice{}, m.match
+	}
+	ops, fns := t.operatorRegistrations()
+	o := &ops[m.id]
+	at := [2]resolvedType{lt, rt}
+	if !m.asWritten {
+		at = [2]resolvedType{o.left.resolved(), o.right.resolved()}
+	}
+	return operatorChoice{id: m.id, op: o, fn: &fns[o.fn], at: at}, operatorMatched
+}
+
+// matchBinaryOperatorUncached is matchBinaryOperator without the memo.
+func (t *reservedTier) matchBinaryOperatorUncached(symbol string, lt, rt resolvedType) (operatorChoice, operatorMatch) {
 	ops, fns := t.operatorRegistrations()
 	ids := t.operatorsSpelled(symbol)
 	choice := func(id int, a, b resolvedType) operatorChoice {
 		o := &ops[id]
-		return operatorChoice{op: o, fn: &fns[o.fn], at: [2]resolvedType{a, b}}
+		return operatorChoice{id: id, op: o, fn: &fns[o.fn], at: [2]resolvedType{a, b}}
 	}
 	exact := func(a, b resolvedType) (int, resolvedType, resolvedType, bool) {
 		for _, id := range ids {

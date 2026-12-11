@@ -76,6 +76,9 @@ type reservedTier struct {
 	ops         []hostOperatorEntry
 	opFns       []hostFuncEntry
 	opsBySymbol map[string][]int
+	// opMemo memoizes matchBinaryOperator's answer for a pair of built-in operand types
+	// (operatorMemoKey → operatorMemo): a pure function of the key, filled lazily, never iterated.
+	opMemo sync.Map
 	// aggEntries are the reserved component's aggregates — every catalog aggregate row at each
 	// argument type tuple, registered through RegisterAggregate naming its kernel
 	// (registerReservedAggregates, builtin-registration.md §7 step 6c item 3) — in registration
