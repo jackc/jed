@@ -1588,6 +1588,24 @@ file = "params/limit_offset.test"
 sql = "SELECT id FROM t LIMIT $1"
 reason = "jed: the LIMIT count types $1 as i64, so the statement expects one parameter; the record binds none -> 42601 (wrong parameter count). PostgreSQL reports 42P02 (no parameter $1). Both reject; the codes differ."
 
+[[override]]
+file = "params/builtin_contexts.test"
+sql = "SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid = ANY(ARRAY[$1])"
+params = "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'"
+reason = "jed re-resolves an ARRAY[…] constructor beside a concrete operand with that operand's type as the element type, so a bare parameter element takes it (array-functions.md §11.3, §11.5 item 15), as a string-literal element does (the types/uuid.test override). PostgreSQL types the constructor text[] and reports 42883 operator does not exist."
+
+[[override]]
+file = "params/builtin_contexts.test"
+sql = "SELECT '\\x0102'::bytea = ANY(ARRAY['\\x03', $1])"
+params = "'\\x0102'"
+reason = "jed re-resolves an ARRAY[…] constructor beside a concrete operand with that operand's type as the element type, so a bare parameter element takes it (array-functions.md §11.3, §11.5 item 15), as a string-literal element does (the types/uuid.test override). PostgreSQL types the constructor text[] and reports 42883 operator does not exist."
+
+[[override]]
+file = "params/builtin_contexts.test"
+sql = "SELECT '{\"a\": 1, \"b\": 2}'::jsonb = ANY(ARRAY[$1])"
+params = "'{\"b\":2, \"a\":1}'"
+reason = "jed re-resolves an ARRAY[…] constructor beside a concrete operand with that operand's type as the element type, so a bare parameter element takes it (array-functions.md §11.3, §11.5 item 15), as a string-literal element does (the types/uuid.test override). PostgreSQL types the constructor text[] and reports 42883 operator does not exist."
+
 # --- unnest(record[]) AS u(c type, …) (spec/design/composite.md §13): jed's anonymous record has a
 # static field list, so the column-definition list is checked against it at plan time and matched
 # with integer widths interchangeable; PostgreSQL's `record` is dynamic, checked at the first

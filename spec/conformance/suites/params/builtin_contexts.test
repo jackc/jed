@@ -1,0 +1,73 @@
+# A bare parameter beside a built-in type takes that type, whether the type has a scalar member or
+# not (builtin-registration.md §3.6 item 5): a VALUES column's other rows type it, and so does the
+# array a quantified comparison's operand adapts (api.md §5, array-functions.md §11.3). Each
+# `# params:` record binds a text value read by the type's input (conformance.md §1.2).
+# Format + the `requires` directive: ../../../design/conformance.md.
+# requires: harness.params, query.select, query.values, query.derived_table, func.array_quantified, types.array, types.uuid, types.bytea, types.json, types.jsonb, types.jsonpath, resource.cost_metering
+
+# A VALUES column typed by a built-in row types the parameter rows.
+# params: 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'
+# types: uuid
+# cost: 4
+query T nosort
+SELECT x FROM (VALUES ('b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid), ($1)) v(x)
+----
+b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+
+# params: '\x0102'
+# types: bytea
+query T nosort
+SELECT x FROM (VALUES ($1), ('\x03'::bytea)) v(x)
+----
+\x0102
+\x03
+
+# params: '{"a": 1}'
+# types: json
+query T nosort
+SELECT x FROM (VALUES ('[]'::json), ($1)) v(x)
+----
+[]
+{"a": 1}
+
+# params: '{"b":2, "a":1}'
+# types: jsonb
+query T nosort
+SELECT x FROM (VALUES ('[]'::jsonb), ($1)) v(x)
+----
+[]
+{"a": 1, "b": 2}
+
+# params: '$.b'
+# types: jsonpath
+query T nosort
+SELECT x FROM (VALUES ('$.a'::jsonpath), ($1)) v(x)
+----
+$."a"
+$."b"
+
+# The parameter element of an ARRAY[...] operand takes the comparison's other operand's type.
+# params: 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'
+# cost: 4
+query B nosort
+SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid = ANY(ARRAY[$1])
+----
+true
+
+# params: '\x0102'
+query B nosort
+SELECT '\x0102'::bytea = ANY(ARRAY['\x03', $1])
+----
+true
+
+# params: '{"b":2, "a":1}'
+query B nosort
+SELECT '{"a": 1, "b": 2}'::jsonb = ANY(ARRAY[$1])
+----
+true
+
+# A json operand has no equality, whatever its array's element.
+# params: '{}'
+statement error 42883
+SELECT '{}'::json = ANY(ARRAY[$1])

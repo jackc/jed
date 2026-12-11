@@ -2764,9 +2764,9 @@ func (db *engine) planValues(rows [][]*exprNode, parent *scope, ctes []*cteBindi
 	// Second pass: note each column's bind parameters at the unified column type. A column with no
 	// scalar type (all NULL/param) passes nil — the parameter stays untyped (42P18).
 	for ci := range colParams {
-		hint := scalarForParamHint(colTypes[ci])
+		hint := valuesParamType(colTypes[ci])
 		for _, idx0 := range colParams[ci] {
-			if err := ptypes.note(idx0, hint); err != nil {
+			if err := ptypes.noteCol(idx0, hint); err != nil {
 				return nil, err
 			}
 		}
@@ -3043,6 +3043,21 @@ func scalarForParamHint(rt resolvedType) *scalarType {
 	default:
 		return nil
 	}
+}
+
+// valuesParamType is the type a VALUES column's bind parameters take: the column's scalar type, or a
+// built-in's entry when it has no scalar member (uuid, bytea, json, jsonb: builtin-registration.md
+// §3.6 item 5), as its scalar was. A host-registered type gives none, as before its retirements.
+func valuesParamType(rt resolvedType) *colType {
+	if rt.kind == rtHost && rt.host.isPreloaded && !rt.host.scalarMember() {
+		ct := hostColType(rt.host)
+		return &ct
+	}
+	if h := scalarForParamHint(rt); h != nil {
+		ct := scalarColType(*h)
+		return &ct
+	}
+	return nil
 }
 
 // coerceSetopRows converts each row's values in place to the unified set-operation column types

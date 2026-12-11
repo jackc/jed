@@ -1519,6 +1519,16 @@ func hostArrayCtor(s *scope, array exprNode, t resolvedType, ag *aggCtx, params 
 			nodes[i], elemTypes[i] = node, t
 			continue
 		}
+		if item.Kind == exprParam && t.host.isPreloaded {
+			// A bare $N takes a built-in's type, as its scalar context gave it (builtin-registration.md
+			// §3.6 item 5); a host-registered type's $N stays unknown, as before.
+			node, ty, err := resolveUnder(s, item, t, ag, params)
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			nodes[i], elemTypes[i] = node, ty
+			continue
+		}
 		node, ty, err := resolve(s, item, nil, ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
