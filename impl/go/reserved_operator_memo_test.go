@@ -13,11 +13,11 @@ func TestOperatorMemoAgrees(t *testing.T) {
 	var types []resolvedType
 	for _, st := range []scalarType{
 		scalarInt16, scalarInt32, scalarInt64, scalarDecimal, scalarFloat32, scalarFloat64, scalarBool,
-		scalarText, scalarBpchar, scalarTimestamp, scalarTimestamptz, scalarDate,
+		scalarText, scalarBpchar, scalarTimestamp, scalarTimestamptz,
 	} {
 		types = append(types, resolvedTypeOf(st))
 	}
-	types = append(types, intervalRT, timeRT, uuidRT, byteaRT, jsonRT, jsonbRT, jsonpathRT)
+	types = append(types, dateRT, intervalRT, timeRT, uuidRT, byteaRT, jsonRT, jsonbRT, jsonpathRT)
 	ops, _ := tier.operatorRegistrations()
 	seen := map[string]bool{}
 	asked := 0

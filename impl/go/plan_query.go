@@ -2074,8 +2074,6 @@ func typeFromResolved(rt resolvedType) (dataType, error) {
 		return scalarT(scalarTimestamp), nil
 	case rtTimestamptz:
 		return scalarT(scalarTimestamptz), nil
-	case rtDate:
-		return scalarT(scalarDate), nil
 	case rtComposite:
 		if rt.comp != nil && rt.comp.named {
 			return compositeT(rt.comp.name), nil
@@ -2451,7 +2449,7 @@ func (db *engine) unifyHostSetopColumn(op setOpKind, lhs, rhs queryExpr, i int, 
 		case literal[k] && common.kind == rtHost:
 			// The literal is read at execution; a malformed one is reported here, at the literal.
 			if item := outputColumnUnknownItem(arms[k], i); item != nil {
-				if _, err := hostLiteralConst(&scope{parent: parent, catalog: db}, common.host, item.Expr); err != nil {
+				if _, err := hostLiteralConst(&scope{parent: parent, catalog: db}, common.host, item.Expr, ptypes); err != nil {
 					return resolvedType{}, setopConvert{}, setopConvert{}, true, err
 				}
 			}
@@ -3016,9 +3014,6 @@ func scalarForParamHint(rt resolvedType) *scalarType {
 		return &t
 	case rtTimestamptz:
 		t := scalarTimestamptz
-		return &t
-	case rtDate:
-		t := scalarDate
 		return &t
 	default:
 		return nil

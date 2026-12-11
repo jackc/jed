@@ -304,6 +304,12 @@ SELECT (ARRAY[1, NULL, 3]::text[])::text, (ARRAY[true, false]::text[])::text, (A
 {1.50,2.0}
 {2024-01-02}
 
+query TT nosort
+SELECT (ARRAY[time '01:00', NULL]::text[])::text, (ARRAY[interval '1 day']::text[])::text
+----
+{01:00:00,NULL}
+{"1 day"}
+
 # a rendered element that needs quoting is quoted by the outer array_out
 query TT nosort
 SELECT (ARRAY['\x01'::bytea]::text[])::text, (ARRAY[timestamp '2024-01-02 03:04:05']::text[])::text

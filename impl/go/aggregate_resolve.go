@@ -854,7 +854,7 @@ func resolveHypotheticalSetAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, par
 		case ktype.kind == rtHost && arg.Kind == exprLiteral && arg.Literal != nil && arg.Literal.Kind == literalText:
 			// A bare string literal beside a host key is read by the key type's input, as a
 			// built-in key's literal adapts to it (layout-classes.md §13.1).
-			anode, err = hostLiteralConst(s, ktype.host, *arg)
+			anode, err = hostLiteralConst(s, ktype.host, *arg, params)
 			atype = ktype
 		case ktype.kind == rtHost && arg.Kind == exprParam:
 			// An untyped $N takes the host key's type.
@@ -915,7 +915,6 @@ func hypoArgCompatible(arg, key resolvedType) bool {
 		arg.kind == rtBool && key.kind == rtBool,
 		arg.kind == rtTimestamp && key.kind == rtTimestamp,
 		arg.kind == rtTimestamptz && key.kind == rtTimestamptz,
-		arg.kind == rtDate && key.kind == rtDate,
 		arg.kind == rtHost && key.kind == rtHost && arg.host.name == key.host.name:
 		return true
 	}

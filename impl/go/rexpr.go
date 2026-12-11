@@ -28,7 +28,6 @@ const (
 	rtDecimal     // decimal (one family; the per-column typmod is carried separately)
 	rtTimestamp   // timestamp (zoneless instant); does not compare/cast to timestamptz
 	rtTimestamptz // timestamptz (UTC instant); does not compare/cast to timestamp
-	rtDate        // date (calendar date, i32 days); strict island, no compare/cast to timestamp
 	rtFloat32     // f32 / real (binary32); promotes to f64; a strict island vs int/decimal
 	rtFloat64     // f64 / double precision (binary64)
 	// rtComposite is a composite (row) type (spec/design/composite.md §5): comp carries the
@@ -137,8 +136,6 @@ func resolvedOfColumn(ty scalarType) resolvedType {
 		return resolvedType{kind: rtTimestamp}
 	case ty.IsTimestamptz():
 		return resolvedType{kind: rtTimestamptz}
-	case ty.IsDate():
-		return resolvedType{kind: rtDate}
 	case ty.IsInterval():
 		// The interval class's carrier is its one type's (builtin-registration.md §3.6 item 5).
 		return intervalRT
@@ -183,8 +180,6 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 		return colTy.IsTimestamp()
 	case rtTimestamptz:
 		return colTy.IsTimestamptz()
-	case rtDate:
-		return colTy.IsDate()
 	case rtFloat32:
 		// f32 assigns to a f32 OR a f64 column (the implicit, lossless widen — §2).
 		return colTy.IsFloat32() || colTy.IsFloat64()
@@ -235,8 +230,6 @@ func rtName(t resolvedType) string {
 		return "timestamp"
 	case rtTimestamptz:
 		return "timestamptz"
-	case rtDate:
-		return "date"
 	case rtFloat32:
 		return "f32"
 	case rtFloat64:
@@ -299,9 +292,6 @@ func ctxOf(t resolvedType) *scalarType {
 	case rtTimestamptz:
 		ty := scalarTimestamptz
 		return &ty
-	case rtDate:
-		ty := scalarDate
-		return &ty
 	case rtFloat32:
 		ty := scalarFloat32
 		return &ty
@@ -356,8 +346,6 @@ func (e *rExpr) dateConvertTo() ValueKind {
 		return ValTimestamp
 	case scalarTimestamptz:
 		return ValTimestamptz
-	case scalarDate:
-		return ValDate
 	case carrierInterval:
 		return ValInterval
 	}
@@ -365,6 +353,17 @@ func (e *rExpr) dateConvertTo() ValueKind {
 }
 
 func (t resolvedType) isTime() bool { return t.kind == rtHost && t.host == timeHostType }
+
+// isDate reports the date type, its preloaded entry (builtin-registration.md §3.6 item 5).
+func (t resolvedType) isDate() bool { return t.kind == rtHost && t.host == dateHostType }
+
+// ownCompareMessage reports a built-in with no scalar member whose cross-family comparison keeps
+// its family's own 42804 text (interval's, date's: classifyComparable), as its scalar's did, rather
+// than a host type's.
+func (t resolvedType) ownCompareMessage() bool { return t.isInterval() || t.isDate() }
+
+// dateRT is date's resolved type.
+var dateRT = resolvedType{kind: rtHost, host: dateHostType}
 
 // isInterval reports the interval type, its preloaded entry (builtin-registration.md §3.6 item 5).
 func (t resolvedType) isInterval() bool { return t.kind == rtHost && t.host == intervalHostType }

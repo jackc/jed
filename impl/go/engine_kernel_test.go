@@ -697,8 +697,8 @@ func TestOperatorRowKernels(t *testing.T) {
 		{"*", intervalRT, null, "interval_mul"},
 		{"*", intervalRT, rt(scalarInt32), "interval_mul"}, // the i32 factor's implicit cast to f64
 		{"-", rt(scalarTimestamp), null, "timestamp_sub"},
-		{"-", rt(scalarDate), null, "date_sub"},
-		{"+", rt(scalarDate), null, "ambiguous"},
+		{"-", dateRT, null, "date_sub"},
+		{"+", dateRT, null, "ambiguous"},
 		{"=", null, null, "ambiguous"},
 		{"+", rt(scalarBool), rt(scalarInt32), ""},
 		{"+", rt(scalarInt16), rt(scalarInt64), "int64_add"}, // a per-pair operator (int28pl) runs at its pair

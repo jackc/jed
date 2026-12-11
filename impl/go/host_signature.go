@@ -214,8 +214,7 @@ func (b *EnvironmentBuilder) containerType(name string) (*resolvedType, error) {
 		}
 	}
 	if r, ok := rangeByName(base); ok {
-		st, _ := scalarTypeFromName(r.Element)
-		elem := resolvedTypeOf(st)
+		elem := rangeElemOf(r).resolved()
 		rt := resolvedType{kind: rtRange, elem: &elem}
 		if !array {
 			return &rt, nil

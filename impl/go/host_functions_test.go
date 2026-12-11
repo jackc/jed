@@ -1829,7 +1829,7 @@ func TestIntegersArePreloadedTypes(t *testing.T) {
 	if ty := tab.Columns[2].Type; !ty.hostPath() || ty.Host.Name != "n64" {
 		t.Fatalf("column n type %+v, want the host type n64", ty)
 	}
-	if ty := tab.Columns[3].Type; ty.Host.entry != dateHostType || ty.hostPath() || !ty.IsDate() || ty.ScalarTy() != scalarDate || ty.CanonicalName() != "date" {
+	if ty := tab.Columns[3].Type; ty.Host.entry != dateHostType || !ty.hostPath() || !ty.IsDate() || ty.ScalarTy() != scalarInt32 || ty.CanonicalName() != "date" {
 		t.Fatalf("column d type %+v, want date", ty)
 	}
 	if v := oneVal(t, s, "SELECT d FROM t"); v.Kind() != ValDate {
@@ -1896,7 +1896,6 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 		lookup    string
 		in, out   string
 	}{
-		{dateHostType, scalarDate, 16, layoutInt32, dateHostRef, false, "date", " 2026-12-07 ", "2026-12-07"},
 		{timestampHostType, scalarTimestamp, 9, layoutInt64, timestampHostRef, false, "timestamp without time zone", "2026-12-07 04:05:06", "2026-12-07 04:05:06"},
 		{timestamptzHostType, scalarTimestamptz, 10, layoutInt64, timestamptzHostRef, false, "timestamp with time zone", "2026-12-07 04:05:06-02", "2026-12-07 06:05:06+00"},
 	} {
@@ -1958,6 +1957,22 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 	}
 	if _, err := parseHost(timeHostType, "x"); err == nil || err.(*EngineError).Code() != "22007" {
 		t.Fatalf("time input x: %v, want 22007", err)
+	}
+	// date has no scalar member either: its entry alone, its value ValDate, its stored form the
+	// int32 class's carrier; a literal naming the transaction clock is its codec's property.
+	if dateHostType.scalarMember() || !dateHostType.inline || dateHostType.class() != layoutInt32 ||
+		dateHostType.valueKind != ValDate || preloadedNamed("date") != dateHostType || dateHostType.internID() != dateHostID ||
+		!dateHostType.clockRelative("today") || dateHostType.clockRelative("epoch") || !dateHostType.clockSpecial("epoch") {
+		t.Fatalf("date entry %+v", dateHostType)
+	}
+	if dt := hostT(dateHostType); dt != dateT() || dt.Host != scalarlessRef(dateHostType) || dt.Scalar != scalarNone || !dt.IsDate() {
+		t.Fatalf("date dataType %+v", dt)
+	}
+	if ct := hostColType(dateHostType); ct.Host != dateHostType || ct.Scalar != scalarInt32 {
+		t.Fatalf("date colType %+v", ct)
+	}
+	if v, err := parseHost(dateHostType, " 2026-12-07 "); err != nil || v.kind != ValDate || dateHostType.intOutput(v.num) != "2026-12-07" {
+		t.Fatalf("date input: %v, %v", v, err)
 	}
 	if _, err := parseHost(dateHostType, "2026-13-01"); err == nil || err.(*EngineError).Code() != "22008" {
 		t.Fatalf("date input 2026-13-01: %v, want 22008", err)
@@ -2045,12 +2060,16 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 	// The column types after the reopen: each is bound to its own preloaded entry (date is never
 	// i32), and timestamp(3) and timestamp(2)[] keep their typmods.
 	tab, _ := db.table("t")
-	for i, want := range []dataType{scalarT(scalarDate), scalarT(scalarTimestamp), scalarT(scalarTimestamptz)} {
-		if ty := tab.Columns[i+1].Type; ty != want || ty.Host.entry != preloadedOfScalar(want.Scalar) || ty.Host.entry == i32HostType || ty.Host.entry == i64HostType {
+	for i, want := range []dataType{dateT(), scalarT(scalarTimestamp), scalarT(scalarTimestamptz)} {
+		entry := preloadedOfScalar(want.Scalar)
+		if want.Scalar == scalarNone {
+			entry = want.Host.entry
+		}
+		if ty := tab.Columns[i+1].Type; ty != want || ty.Host.entry != entry || ty.Host.entry == i32HostType || ty.Host.entry == i64HostType {
 			t.Fatalf("column %d type %+v, want %+v", i+1, ty, want)
 		}
 	}
-	if ty := tab.Columns[1].Type; !ty.IsDate() || ty.ScalarTy() != scalarDate || ty.CanonicalName() != "date" {
+	if ty := tab.Columns[1].Type; !ty.IsDate() || ty.ScalarTy() != scalarInt32 || ty.CanonicalName() != "date" {
 		t.Fatalf("column d type %+v, want date", ty)
 	}
 	if tm := tab.Columns[2].Temporal; tm == nil || tm.Precision != 3 {

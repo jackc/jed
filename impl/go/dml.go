@@ -203,8 +203,6 @@ func resolvedToKeyType(rt resolvedType) (dataType, bool) {
 		return scalarT(scalarTimestamp), true
 	case rtTimestamptz:
 		return scalarT(scalarTimestamptz), true
-	case rtDate:
-		return scalarT(scalarDate), true
 	case rtEnum:
 		// An enum keys by its label's sort key (encoding.md §2.17).
 		return enumT(rt.enum.Name), true
@@ -1990,8 +1988,8 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 					}
 					rv[p] = ev
 				} else if ct := store.colTypes[i]; ct.Elem == nil && ct.RangeElem == nil && !ct.Composite &&
-					ct.Scalar == scalarDate && !iv.IsParam && !iv.IsArray && !iv.IsRow &&
-					iv.Lit.Kind == literalText && dateClockIsSpecial(iv.Lit.Str) {
+					!iv.IsParam && !iv.IsArray && !iv.IsRow &&
+					iv.Lit.Kind == literalText && ct.Host.clockSpecial(iv.Lit.Str) {
 					// A date-special string in a VALUES slot is LITERAL adaptation (date.md §6):
 					// 'epoch' is the constant 1970-01-01, and a clock-relative word
 					// ('today'/'now'/…) names the statement-clock day in the session zone,
@@ -2445,8 +2443,8 @@ func (db *engine) executeInsertValuesPlan(ins *insert, bound []Value, ctx cteCtx
 					}
 					rv[p] = ev
 				} else if ct := plan.colTypes[i]; ct.Elem == nil && ct.RangeElem == nil && !ct.Composite &&
-					ct.Scalar == scalarDate && !iv.IsParam && !iv.IsArray && !iv.IsRow &&
-					iv.Lit.Kind == literalText && dateClockIsSpecial(iv.Lit.Str) {
+					!iv.IsParam && !iv.IsArray && !iv.IsRow &&
+					iv.Lit.Kind == literalText && ct.Host.clockSpecial(iv.Lit.Str) {
 					off, epoch, _ := dateClockSpecial(iv.Lit.Str)
 					if epoch {
 						rv[p] = DateValue(0)

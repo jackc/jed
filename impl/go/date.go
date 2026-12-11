@@ -83,20 +83,6 @@ func makeDate(year, month, day int64) (int32, error) {
 	return int32(days), nil
 }
 
-// dateClockIsRelative reports whether input names a CLOCK-RELATIVE special — 'today' / 'now' /
-// 'tomorrow' / 'yesterday', but not 'epoch' (a foldable constant).
-func dateClockIsRelative(input string) bool {
-	_, epoch, ok := dateClockSpecial(input)
-	return ok && !epoch
-}
-
-// dateClockIsSpecial reports whether input names ANY date special beyond ±infinity —
-// clock-relative or the constant 'epoch'.
-func dateClockIsSpecial(input string) bool {
-	_, _, ok := dateClockSpecial(input)
-	return ok
-}
-
 // ParseDate parses a date literal to its i32 day count since 1970-01-01. The grammar is the
 // full timestamp literal grammar (spec/design/timestamp.md §3), but only the date portion is
 // kept: a trailing time and/or offset is validated then discarded, and 24:00:00 does not advance

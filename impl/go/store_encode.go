@@ -185,15 +185,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			}
 			return TimestamptzValue(m), nil
 		}
-		if colTy.IsDate() {
-			// A string literal adapts to a date column (spec/design/date.md); malformed input
-			// traps 22007, an out-of-range field 22008.
-			d, err := parseDate(v.str())
-			if err != nil {
-				return Value{}, err
-			}
-			return DateValue(d), nil
-		}
 		if colTy.IsFloat() {
 			// A string literal adapts to a float column via float's input parse (the float8in
 			// spellings — sign/digits/e-notation/Infinity/NaN; spec/design/float.md §4). Malformed
@@ -244,9 +235,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 		}
 		return Value{}, typeError("cannot store a timestamptz value in " + colTy.CanonicalName() + " column " + colName)
 	case ValDate:
-		if colTy.IsDate() {
-			return v, nil
-		}
 		return Value{}, typeError("cannot store a date value in " + colTy.CanonicalName() + " column " + colName)
 	case ValTime:
 		return Value{}, typeError("cannot store a time value in " + colTy.CanonicalName() + " column " + colName)

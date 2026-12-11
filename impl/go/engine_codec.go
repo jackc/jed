@@ -65,7 +65,12 @@ type engineCodec struct {
 	// typmodInput reads text under a declared typmod, where that is not reading it and then applying
 	// the typmod: an interval literal or stored string is read under its qualifier (`'5'` is 5 hours
 	// under HOUR, interval.md §6.1). nil for a codec whose typmod applies after the input.
-	typmodInput    func(text string, tm typmod) (Value, error)
+	typmodInput func(text string, tm typmod) (Value, error)
+	// clockLiteral classifies a literal of the type that names the transaction clock rather than a
+	// value: date's 'today', 'now', 'tomorrow' and 'yesterday' (offsetDays from the clock's day in
+	// the session zone) and its constant 'epoch' (date.md §6), which a literal read takes ahead of
+	// the input (a STABLE node, never a folded constant); nil for every other codec.
+	clockLiteral   func(text string) (offsetDays int32, epoch, ok bool)
 	jsonbInput     func(text string) (JSONNode, error)
 	jsonbOutput    func(v *JSONNode) string
 	decimalInput   func(text string) (Decimal, error)
@@ -245,7 +250,9 @@ func bindEngineCodec(c *engineCodec) {
 			return int64(d), err
 		}
 		c.intOutput = func(v int64) string { return renderDate(int32(v)) }
-		c.selectLiteral = true
+		// A built-in date's values keep their inline kind (ValDate), stored as the int32 class's
+		// body; a literal may name the transaction clock's day (date.md §6).
+		c.valueKind, c.selectLiteral, c.clockLiteral = ValDate, true, dateClockSpecial
 	case "time_io":
 		// A built-in time's values keep their inline kind (ValTime), stored as the int64 class's
 		// body, which must hold a time of day (time.md §5).

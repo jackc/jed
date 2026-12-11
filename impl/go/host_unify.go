@@ -267,7 +267,7 @@ func unifyWidens(from, to resolvedType) bool {
 // enum's, array's or range's input, or the literal resolved in that type's context.
 func adaptLiteralToCommon(s *scope, e exprNode, to resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	if to.kind == rtHost {
-		node, err := hostLiteralConst(s, to.host, e)
+		node, err := hostLiteralConst(s, to.host, e, params)
 		return node, to, err
 	}
 	if to.kind == rtText {

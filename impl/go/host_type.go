@@ -417,6 +417,9 @@ type hostTypeEntry struct {
 	// typmodInput is its codec's input under a declared typmod (an interval read under its
 	// qualifier); nil where the typmod applies after the input.
 	typmodInput func(text string, tm typmod) (Value, error)
+	// clockLiteral is its codec's classification of a literal naming the transaction clock (date's
+	// 'today'); nil for none.
+	clockLiteral func(text string) (offsetDays int32, epoch, ok bool)
 	// jsonbInput and jsonbOutput are the preloaded jsonb's input and output (layout-classes.md §13.7
 	// 7j): its values stay inline (ValJSONB), and no host type claims the class, so they have no API
 	// type.
@@ -676,7 +679,7 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 	e.jsonbInput, e.jsonbOutput = c.jsonbInput, c.jsonbOutput
 	e.sessionInput, e.castIdentityBare, e.castRefusal = c.sessionInput, c.castIdentityBare, c.castRefusal
 	e.selectLiteral, e.storedValid, e.inlineTypmod = c.selectLiteral, c.storedValid, c.inlineTypmod
-	e.declTypmodIn, e.typmodInput = c.declTypmod, c.typmodInput
+	e.declTypmodIn, e.typmodInput, e.clockLiteral = c.declTypmod, c.typmodInput, c.clockLiteral
 	e.decimalInput, e.decimalOutput = c.decimalInput, c.decimalOutput
 	e.intervalInput, e.intervalOutput = c.intervalInput, c.intervalOutput
 	e.widthOfTypmod, e.packTypmod, e.unpackTypmod = c.widthOfTypmod, c.packTypmod, c.unpackTypmod
@@ -729,8 +732,6 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 		return i32HostType
 	case scalarInt64:
 		return i64HostType
-	case scalarDate:
-		return dateHostType
 	case scalarTimestamp:
 		return timestampHostType
 	case scalarTimestamptz:
@@ -891,6 +892,9 @@ var byteaHostRef = scalarlessRefs[byteaHostType]
 // intervalHostRef is the one persisted reference of an interval column, field or element type.
 var intervalHostRef = scalarlessRefs[intervalHostType]
 
+// dateHostRef is the one persisted reference of a date column, field or element type.
+var dateHostRef = scalarlessRefs[dateHostType]
+
 // byteaRT is bytea's resolved type.
 var byteaRT = resolvedType{kind: rtHost, host: byteaHostType}
 
@@ -943,7 +947,6 @@ var (
 	i16HostRef         = &hostTypeRef{Name: "i16", ClassCode: i16HostType.classCode, entry: i16HostType}
 	i32HostRef         = &hostTypeRef{Name: "i32", ClassCode: i32HostType.classCode, entry: i32HostType}
 	i64HostRef         = &hostTypeRef{Name: "i64", ClassCode: i64HostType.classCode, entry: i64HostType}
-	dateHostRef        = &hostTypeRef{Name: "date", ClassCode: dateHostType.classCode, entry: dateHostType}
 	timestampHostRef   = &hostTypeRef{Name: "timestamp", ClassCode: timestampHostType.classCode, entry: timestampHostType}
 	timestamptzHostRef = &hostTypeRef{Name: "timestamptz", ClassCode: timestamptzHostType.classCode, entry: timestamptzHostType}
 	boolHostRef        = &hostTypeRef{Name: "boolean", ClassCode: boolHostType.classCode, entry: boolHostType}
@@ -963,7 +966,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		stringInput: e.stringInput, stringOutput: e.stringOutput, valueKind: e.valueKind, jsonbInput: e.jsonbInput, jsonbOutput: e.jsonbOutput,
 		sessionInput: e.sessionInput, castIdentityBare: e.castIdentityBare, castRefusal: e.castRefusal,
 		selectLiteral: e.selectLiteral, storedValid: e.storedValid, inlineTypmod: e.inlineTypmod,
-		declTypmodIn: e.declTypmodIn, typmodInput: e.typmodInput,
+		declTypmodIn: e.declTypmodIn, typmodInput: e.typmodInput, clockLiteral: e.clockLiteral,
 		decimalInput: e.decimalInput, decimalOutput: e.decimalOutput, intervalInput: e.intervalInput, intervalOutput: e.intervalOutput,
 		widthOfTypmod: e.widthOfTypmod, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, isPreloaded: e.isPreloaded,
 		family: e.family, scalar: e.scalar, inline: e.inline,
@@ -1424,6 +1427,26 @@ func (e *hostTypeEntry) declTypmod(tm *typeMod) (typmod, error) {
 		return typmod{}, newError(FeatureNotSupported, "a type modifier is not supported for type "+e.name)
 	}
 	return e.declTypmodIn(tm)
+}
+
+// clockRelative reports a literal of the type naming a moment of the transaction clock (date's
+// 'today', 'now', 'tomorrow', 'yesterday'; not 'epoch', a constant — date.md §6).
+func (e *hostTypeEntry) clockRelative(text string) bool {
+	if e == nil || e.clockLiteral == nil {
+		return false
+	}
+	_, epoch, ok := e.clockLiteral(text)
+	return ok && !epoch
+}
+
+// clockSpecial reports a literal of the type naming the transaction clock or its constant 'epoch'
+// (date.md §6).
+func (e *hostTypeEntry) clockSpecial(text string) bool {
+	if e == nil || e.clockLiteral == nil {
+		return false
+	}
+	_, _, ok := e.clockLiteral(text)
+	return ok
 }
 
 // readUnderTypmod reads text as a value of the type under declared typmod tm: its codec's typmod input

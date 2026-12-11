@@ -55,8 +55,6 @@ func argFamily(t resolvedType) string {
 		return "timestamp"
 	case rtTimestamptz:
 		return "timestamptz"
-	case rtDate:
-		return "date"
 	default: // rtNull
 		return ""
 	}
@@ -248,8 +246,6 @@ func familyParamScalar(family string) (scalarType, bool) {
 		return scalarText, true
 	case "boolean":
 		return scalarBool, true
-	case "date":
-		return scalarDate, true
 	case "timestamp":
 		return scalarTimestamp, true
 	case "timestamptz":
@@ -398,8 +394,6 @@ func resolvedToScalar(t resolvedType) (scalarType, bool) {
 		return scalarTimestamp, true
 	case rtTimestamptz:
 		return scalarTimestamptz, true
-	case rtDate:
-		return scalarDate, true
 	case rtFloat32:
 		return scalarFloat32, true
 	case rtFloat64:
@@ -637,8 +631,6 @@ func elemScalarHint(t resolvedType) (scalarType, bool) {
 		return scalarTimestamp, true
 	case rtTimestamptz:
 		return scalarTimestamptz, true
-	case rtDate:
-		return scalarDate, true
 	default:
 		return 0, false
 	}
@@ -911,10 +903,13 @@ func rangeBoundAssignable(t resolvedType, elem rangeElem) bool {
 		return e.kind == rtInt || e.kind == rtDecimal
 	case rtDecimal:
 		return e.kind == rtDecimal
-	case rtTimestamp, rtTimestamptz, rtDate:
+	case rtTimestamp, rtTimestamptz:
 		return e.kind == t.kind
+	case rtHost:
+		// A built-in element with no scalar member (date): its own type.
+		return e.kind == rtHost && e.host == t.host
 	case rtText:
-		return e.kind == rtTimestamp || e.kind == rtTimestamptz || e.kind == rtDate
+		return e.kind == rtTimestamp || e.kind == rtTimestamptz || e.isDate()
 	default:
 		return false
 	}
@@ -937,7 +932,6 @@ func resolveRangeCtor(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		panic("resolveRangeCtor: isRangeCtorName gated the call")
 	}
 	elem := rangeElemOf(desc)
-	hint, _ := elem.hint()
 	// Only the 2-arg (lo, hi) and 3-arg (lo, hi, bounds) overloads exist.
 	if len(fc.Args) != 2 && len(fc.Args) != 3 {
 		return nil, resolvedType{}, noFuncOverload(name)
@@ -947,7 +941,7 @@ func resolveRangeCtor(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		if i < 2 {
 			// A bound: offer the element scalar as the literal-adaptation hint, then check the
 			// resolved type is assignable to the element (else no overload).
-			r, t, err := resolveArg(s, *fc.Args[i], &hint, ag, params)
+			r, t, err := resolveArgAdopting(s, *fc.Args[i], elem.resolved(), ag, params)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
@@ -2325,7 +2319,7 @@ func resolveJSONPassing(s *scope, passing []jsonPassing, ag *aggCtx, params *par
 		case ty.kind == rtBool || ty.kind == rtInt || ty.kind == rtDecimal || ty.kind == rtText ||
 			ty.kind == rtFloat32 || ty.kind == rtFloat64:
 			value = r
-		case ty.kind == rtDate || ty.isTime() || ty.kind == rtTimestamp || ty.kind == rtTimestamptz:
+		case ty.isDate() || ty.isTime() || ty.kind == rtTimestamp || ty.kind == rtTimestamptz:
 			return nil, nil, unsupported("date/time")
 		default:
 			value = toJsonb()
@@ -3133,10 +3127,11 @@ func resolveMakeTimestamp(s *scope, name string, fc *funcCallExpr, ag *aggCtx, p
 	if isTz {
 		sf, result = sfMakeTimestamptz, scalarTimestamptz
 	}
-	if name == "make_date" {
-		sf, result = sfMakeDate, scalarDate
-	}
 	rt := resolvedTypeOf(result)
+	if name == "make_date" {
+		// date has no scalar member: its result is the entry (builtin-registration.md §3.6 item 5).
+		sf, result, rt = sfMakeDate, scalarNone, dateRT
+	}
 	if name == "make_time" {
 		// time has no scalar member: its result is the entry (builtin-registration.md §3.6 item 5).
 		sf, result, rt = sfMakeTime, scalarNone, timeRT

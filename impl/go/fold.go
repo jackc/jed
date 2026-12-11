@@ -268,7 +268,7 @@ func foldSizeOK(e *rExpr, v Value) bool {
 func foldOperandsConstant(e *rExpr) bool {
 	// Text → date / timestamp / interval parses the clock-relative specials (date.md §6).
 	if e.kind == reCast && (e.operand.kind == reConstText || e.operand.kind == reConstBpchar) &&
-		(e.result.IsDate() || e.result.IsTimestamp() || e.result.IsInterval()) {
+		(e.result.IsTimestamp() || e.result.IsInterval()) {
 		return false
 	}
 	for _, c := range []*rExpr{e.operand, e.lhs, e.rhs, e.caseEls} {

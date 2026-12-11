@@ -218,8 +218,12 @@ func hostExactSigMatch(sigOf hostSigsOf, ids []int, tys []resolvedType) (int, bo
 
 // hostLiteralConst reads a bare string literal as a host type's input (a host-type constant), in
 // scope s's session (parseHostIn). A scalarless inline built-in's value (json's) is the constant of
-// its inline kind.
-func hostLiteralConst(s *scope, e *hostTypeEntry, arg exprNode) (*rExpr, error) {
+// its inline kind; a literal naming the transaction clock (date's 'today') is its STABLE clock node
+// (hostClockLiteral).
+func hostLiteralConst(s *scope, e *hostTypeEntry, arg exprNode, params *paramTypes) (*rExpr, error) {
+	if node, ok := hostClockLiteral(e, arg.Literal.Str, params); ok {
+		return node, nil
+	}
 	v, err := parseHostIn(e, arg.Literal.Str, sessionProp(s, e))
 	if err != nil {
 		return nil, positionError(err, exprLocation(arg))
@@ -232,13 +236,35 @@ func hostLiteralConst(s *scope, e *hostTypeEntry, arg exprNode) (*rExpr, error) 
 
 // hostConstNode is the constant node of a typed literal, a sibling's literal or a composite
 // literal's field a host type's input read: its value held as read (reConstHost), but a jsonpath's,
-// which is the compiled path's constant (reConstJsonPath) every path argument reads, and a time's or
-// an interval's, its own constant (reConstTime, reConstInterval) as its scalar's was.
+// which is the compiled path's constant (reConstJsonPath) every path argument reads, and a date's, a
+// time's or an interval's, its own constant (reConstDate, reConstTime, reConstInterval) as its
+// scalar's was.
 func hostConstNode(v Value) *rExpr {
-	if v.kind == ValJSONPath || v.kind == ValTime || v.kind == ValInterval {
+	if v.kind == ValJSONPath || v.kind == ValTime || v.kind == ValInterval || v.kind == ValDate {
 		return valueToRExpr(v)
 	}
 	return &rExpr{kind: reConstHost, cHost: v}
+}
+
+// hostClockLiteral is the node of a literal of e that names the transaction clock (its codec's
+// clockLiteral: date's 'today', 'now', 'tomorrow', 'yesterday', date.md §6) — the STABLE reDateClock
+// node, computed at evaluation and never folded, which flags the plan non-immutable (42P17 in an
+// index expression) — or the constant of 'epoch'; ok=false for any other literal or type.
+func hostClockLiteral(e *hostTypeEntry, text string, params *paramTypes) (*rExpr, bool) {
+	if e.clockLiteral == nil {
+		return nil, false
+	}
+	off, epoch, ok := e.clockLiteral(text)
+	if !ok {
+		return nil, false
+	}
+	if epoch {
+		return &rExpr{kind: reConstDate, cInt: 0}, true
+	}
+	if params != nil {
+		params.nonimmutable = true
+	}
+	return &rExpr{kind: reDateClock, cInt: int64(off)}, true
 }
 
 // izProp is the casing table of input zone iz, nil (the ASCII table) for none.
@@ -260,7 +286,7 @@ func resolveAdopting(s *scope, e exprNode, t hostSigType, ag *aggCtx, params *pa
 	}
 	switch {
 	case isBareStringLiteral(&e):
-		node, err := hostLiteralConst(s, t.host, e)
+		node, err := hostLiteralConst(s, t.host, e, params)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -278,7 +304,7 @@ func resolveAdopting(s *scope, e exprNode, t hostSigType, ag *aggCtx, params *pa
 func adoptHostSlot(s *scope, arg exprNode, literal bool, slot hostSigType, r **rExpr, ag *aggCtx, params *paramTypes) (resolvedType, error) {
 	if literal {
 		if slot.host != nil {
-			node, err := hostLiteralConst(s, slot.host, arg)
+			node, err := hostLiteralConst(s, slot.host, arg, params)
 			if err != nil {
 				return resolvedType{}, err
 			}
@@ -935,6 +961,11 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 			r, t, err := resolveCastToTime(s, h, e, ag, params)
 			return r, t, true, err
 		}
+		if h == dateHostType {
+			// A cast into date (date.md §6).
+			r, t, err := resolveCastToDate(s, h, e, ag, params)
+			return r, t, true, err
+		}
 		if h == intervalHostType {
 			// A cast into interval (interval.md §6), its typmod the codec's.
 			r, t, err := resolveCastToInterval(s, h, e, ag, params)
@@ -1015,7 +1046,7 @@ func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNod
 	target := resolvedType{kind: rtHost, host: h}
 	switch {
 	case in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalText:
-		node, err := hostLiteralConst(s, h, in)
+		node, err := hostLiteralConst(s, h, in, params)
 		return node, target, true, err
 	case in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalNull:
 		return &rExpr{kind: reConstNull}, target, true, nil
@@ -1287,6 +1318,10 @@ func castFromRefusal(k ValueKind, target string) error {
 	case ValInterval:
 		// A cast from an interval to anything but text, bpchar, time and interval is deferred.
 		return newError(FeatureNotSupported, "casting from an interval type is not supported yet")
+	case ValDate:
+		// A cast from a date to anything but text, bpchar, timestamp, timestamptz and date is
+		// deferred (date.md §6).
+		return newError(FeatureNotSupported, "casting from a date type is not supported yet")
 	}
 	panic("BUG: no cast refusal for this value kind")
 }
@@ -1569,7 +1604,7 @@ func hostArrayCtor(s *scope, array exprNode, t resolvedType, ag *aggCtx, params 
 	elemTypes := make([]resolvedType, len(array.RowItems))
 	for i, item := range array.RowItems {
 		if item.Kind == exprLiteral && item.Literal != nil && item.Literal.Kind == literalText {
-			node, err := hostLiteralConst(s, t.host, item)
+			node, err := hostLiteralConst(s, t.host, item, params)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}

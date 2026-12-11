@@ -87,13 +87,6 @@ func (r rangeElem) readText(text string, iz *inputZone) (Value, error) {
 	return storeHost(TextValue(text), c.Host, false, "range bound", iz)
 }
 
-// hint is the scalar context a range's element offers a bound or element operand (a literal or $N
-// adapts to it); ok=false for an element with no scalar member.
-func (r rangeElem) hint() (scalarType, bool) {
-	c := r.col()
-	return c.Scalar, c.Host == nil
-}
-
 // desc is the element's range descriptor.
 func (r rangeElem) desc() rangeDesc { return ranges[r] }
 
@@ -171,8 +164,6 @@ func rangeElemOfResolved(t *resolvedType) (rangeElem, bool) {
 		return rangeElemNamed(scalarTimestamp.CanonicalName())
 	case rtTimestamptz:
 		return rangeElemNamed(scalarTimestamptz.CanonicalName())
-	case rtDate:
-		return rangeElemNamed(scalarDate.CanonicalName())
 	}
 	return 0, false
 }

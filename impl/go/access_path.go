@@ -3505,7 +3505,7 @@ func ginValueFits(ct colType, v Value) bool {
 		return v.kind == ValEnum
 	case ct.Host != nil:
 		if ct.Host.valueKind != 0 {
-			// A built-in's inline value (time's): its kind (builtin-registration.md §3.6 item 5).
+			// A built-in's inline value (date's, time's): its kind (builtin-registration.md §3.6 item 5).
 			return v.kind == ct.Host.valueKind
 		}
 		return v.kind == ValHost && v.hostType().name == ct.Host.name
@@ -3526,8 +3526,6 @@ func ginValueFits(ct colType, v Value) bool {
 		return s == scalarTimestamp
 	case ValTimestamptz:
 		return s == scalarTimestamptz
-	case ValDate:
-		return s == scalarDate
 	case ValFloat32:
 		return s == scalarFloat32
 	case ValFloat64:
@@ -4211,7 +4209,8 @@ func isConstSource(e *rExpr, pkType scalarType, siblingColumns columnRanges) boo
 	case reConstTimestamptz:
 		return pkType.IsTimestamptz()
 	case reConstDate:
-		return pkType.IsDate()
+		// A date constant pairs only with a date key, which seeks by its class's carrier.
+		return pkType == hostClassCarrier(dateHostType.class())
 	case reConstTime:
 		// A time constant pairs only with a time key, which seeks by its class's carrier.
 		return pkType == hostClassCarrier(timeHostType.class())

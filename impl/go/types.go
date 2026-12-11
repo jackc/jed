@@ -36,10 +36,6 @@ const (
 	// Float64 is IEEE 754 binary64 / double precision / float (rank 2, 8 bytes). Same family as
 	// f32; a mixed-width float op promotes to f64 (the only implicit float edge).
 	scalarFloat64
-	// Date is a calendar date — i32 days since the Unix epoch, no time/zone
-	// (spec/design/date.md). Reuses timestamp's calendar core; stored as a 4-byte order-preserving
-	// i32 body (type code 16). A key this slice (the i32 key encoding is exercised).
-	scalarDate
 	// Bpchar is the blank-padded character type `bpchar` — `char(n)` / `character(n)`
 	// (spec/design/bpchar.md). A text-shaped value (the same codec, leaf layout and length typmod
 	// slot as Text, on-disk type code 23) whose trailing spaces are insignificant to comparison,
@@ -127,8 +123,6 @@ func (t scalarType) BtreeOpclass() string {
 		return "float4_ops"
 	case scalarFloat64:
 		return "float8_ops"
-	case scalarDate:
-		return "date_ops"
 	case scalarBpchar:
 		return "bpchar_ops"
 	}
@@ -186,8 +180,6 @@ func (t scalarType) CanonicalName() string {
 		return "f32"
 	case scalarFloat64:
 		return "f64"
-	case scalarDate:
-		return "date"
 	case scalarBpchar:
 		return "bpchar"
 	case carrierBytes:
@@ -242,8 +234,6 @@ func scalarTypeFromName(name string) (scalarType, bool) {
 		// "double precision" is a two-word alias; this slice's parser only emits single-word type
 		// names, so it is reachable only via a future multi-word parse (a documented narrowing).
 		return scalarFloat64, true
-	case "date":
-		return scalarDate, true
 	case "bpchar":
 		// The unbounded blank-padded type (bpchar.md §1). The `char` / `character` / `nchar`
 		// spellings are type-grammar keywords the parser turns into `bpchar` with a length, so a
@@ -284,9 +274,6 @@ func (t scalarType) IsTimestamptz() bool { return t == scalarTimestamptz }
 // IsInterval reports the interval class's storage carrier: an interval column's Scalar, and the
 // computing type of a node whose result is an interval (builtin-registration.md §3.6 item 5).
 func (t scalarType) IsInterval() bool { return t == carrierInterval }
-
-// IsDate reports whether this is the date (calendar date) type.
-func (t scalarType) IsDate() bool { return t == scalarDate }
 
 // isJsonbCarrier reports the jsonb class's storage carrier: a jsonb column's Scalar.
 func (t scalarType) isJsonbCarrier() bool { return t == carrierJsonb }
@@ -384,7 +371,7 @@ func (t scalarType) InRange(v int64) bool {
 
 // AllScalarTypes returns every type, for exhaustive iteration in tests.
 func allScalarTypes() []scalarType {
-	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarTimestamp, scalarTimestamptz, scalarFloat32, scalarFloat64, scalarDate, scalarBpchar}
+	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarTimestamp, scalarTimestamptz, scalarFloat32, scalarFloat64, scalarBpchar}
 }
 
 // Type is a column / value type: either a built-in ScalarType or a reference to a user-defined
@@ -495,8 +482,6 @@ func scalarT(s scalarType) dataType {
 		return dataType{Host: i32HostRef, Scalar: s}
 	case scalarInt64:
 		return dataType{Host: i64HostRef, Scalar: s}
-	case scalarDate:
-		return dataType{Host: dateHostRef, Scalar: s}
 	case scalarTimestamp:
 		return dataType{Host: timestampHostRef, Scalar: s}
 	case scalarTimestamptz:
@@ -713,8 +698,14 @@ func (t dataType) IsTimestamp() bool { return t.isScalar() && t.Scalar.IsTimesta
 // IsTimestamptz reports whether this is the scalar timestamptz type (false for a composite/array).
 func (t dataType) IsTimestamptz() bool { return t.isScalar() && t.Scalar.IsTimestamptz() }
 
-// IsDate reports whether this is the scalar date type (false for a composite/array).
-func (t dataType) IsDate() bool { return t.isScalar() && t.Scalar.IsDate() }
+// IsDate reports whether this is the date type, its preloaded entry (builtin-registration.md §3.6
+// item 5; false for a composite/array).
+func (t dataType) IsDate() bool {
+	return t.Host != nil && t.Host.entry == dateHostType && t.Comp == nil && t.Array == nil && t.Range == nil
+}
+
+// dateT is the date type: its preloaded entry, with no scalar (builtin-registration.md §3.6 item 5).
+func dateT() dataType { return dataType{Host: dateHostRef, Scalar: scalarNone} }
 
 // IsTime reports whether this is the time type, its preloaded entry (builtin-registration.md §3.6
 // item 5; false for a composite/array).

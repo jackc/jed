@@ -1197,15 +1197,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 			}
 		} else if def.Default != nil {
 			ty := colType.Scalar
-			// A clock-relative date string DEFAULT ('today'/'now'/…) must NOT fold at CREATE
-			// TABLE: it routes to the EXPRESSION path below, re-resolved to the STABLE
-			// reDateClock node and evaluated per INSERT — where PostgreSQL folds the literal to
-			// the table-creation day, the documented fold-footgun divergence (date.md §6).
-			// 'epoch' and every ordinary date string stay foldable constants.
-			clockDefault := ty == scalarDate && def.Default.Expr.Kind == exprLiteral &&
-				def.Default.Expr.Literal.Kind == literalText &&
-				dateClockIsRelative(def.Default.Expr.Literal.Str)
-			if def.Default.Expr.Kind == exprLiteral && !clockDefault {
+			if def.Default.Expr.Kind == exprLiteral {
 				dv, err := storeValue(literalToValue(*def.Default.Expr.Literal), ty, typmod{Decimal: decimal, VarcharLen: varcharLen, Temporal: temporal}, false, def.Name, db.inputZone())
 				if err != nil {
 					return outcome{}, assignmentHint(err)
@@ -3954,12 +3946,21 @@ func (db *engine) buildDomainDefault(ty dataType, name string, def *defaultDef) 
 	}
 	switch {
 	case ty.IsComposite() || ty.IsEnum() || ty.IsHost():
+		// A bare literal over a built-in's entry converts now, as a constant default does (the
+		// scalar arm below): its conversion error is the DDL's; the text is still what persists.
+		// A literal naming the transaction clock (date's 'today') stays an expression (date.md §6).
+		if e := ty.hostEntry(); e != nil && e.preloaded() && e.inline && def.Expr.Kind == exprLiteral &&
+			!(def.Expr.Literal.Kind == literalText && e.clockSpecial(def.Expr.Literal.Str)) {
+			if _, err := coerceForStore(literalToValue(*def.Expr.Literal), hostColType(e), typmod{}, false, name, db.inputZone()); err != nil {
+				return nil, assignmentHint(err)
+			}
+		}
 		return db.buildContainerDefault(ty, name, def)
 	case ty.isScalar():
 		sty := ty.Scalar
 		// A bare literal converts now, as a constant default does — its conversion error is the
 		// DDL's; the text is still what persists.
-		if def.Expr.Kind == exprLiteral && !(sty == scalarDate && def.Expr.Literal.Kind == literalText && dateClockIsRelative(def.Expr.Literal.Str)) {
+		if def.Expr.Kind == exprLiteral {
 			if _, err := storeValue(literalToValue(*def.Expr.Literal), sty, typmod{}, false, name, db.inputZone()); err != nil {
 				return nil, assignmentHint(err)
 			}
@@ -3989,6 +3990,13 @@ func (db *engine) buildDomainDefault(ty dataType, name string, def *defaultDef) 
 // any other column, to its own path.
 func (db *engine) hostConstDefault(ty dataType, tm typmod, name string, def *defaultDef) (*Value, bool, error) {
 	if !ty.hostPath() || def == nil || def.Expr.Kind != exprLiteral {
+		return nil, false, nil
+	}
+	if def.Expr.Literal.Kind == literalText && ty.Host.entry.clockRelative(def.Expr.Literal.Str) {
+		// A literal naming the transaction clock (date's 'today'/'now'/…) must NOT fold at CREATE
+		// TABLE: it is an EXPRESSION default, re-resolved to the STABLE clock node and evaluated per
+		// INSERT — where PostgreSQL folds the literal to the table-creation day, the documented
+		// fold-footgun divergence (date.md §6). 'epoch' and every ordinary string stay constants.
 		return nil, false, nil
 	}
 	// A built-in's own typmod (time(p)) applies as its scalar's did; a host use's is its reference's.
@@ -4037,8 +4045,7 @@ func (db *engine) buildAlterDefault(col catColumn, def *defaultDef) (*Value, *de
 		return nil, nil, newError(FeatureNotSupported, "a DEFAULT on this container type is not supported yet")
 	}
 	ty := col.Type.Scalar
-	clockDefault := ty == scalarDate && def.Expr.Kind == exprLiteral && def.Expr.Literal.Kind == literalText && dateClockIsRelative(def.Expr.Literal.Str)
-	if def.Expr.Kind == exprLiteral && !clockDefault {
+	if def.Expr.Kind == exprLiteral {
 		v, err := storeValue(literalToValue(*def.Expr.Literal), ty, columnTypmod(&col), false, col.Name, db.inputZone())
 		if err != nil {
 			return nil, nil, assignmentHint(err)

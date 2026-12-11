@@ -50,8 +50,6 @@ func resolvedScalarName(t resolvedType) string {
 		return t.host.family
 	case rtTimestamp:
 		return "timestamp"
-	case rtDate:
-		return "date"
 	default:
 		return ""
 	}

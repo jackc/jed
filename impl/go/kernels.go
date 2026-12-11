@@ -1259,7 +1259,7 @@ func classifyComparable(lt, rt resolvedType) error {
 			return typeError("cannot compare a timestamp value with a value of a different type")
 		case other.isInterval():
 			return typeError("cannot compare an interval value with a value of a different type")
-		case other.kind == rtDate:
+		case other.isDate():
 			return typeError("cannot compare a date value with a value of a different type")
 		case isFloatKind(other.kind):
 			return typeError("cannot compare a float value with a value of a different type")
@@ -1280,8 +1280,8 @@ func classifyComparable(lt, rt resolvedType) error {
 		case other.kind == rtBpchar, other.kind == rtText, other.kind == rtNull:
 			return nil
 		case other.kind == rtBool, other.kind == rtInt, other.kind == rtDecimal,
-			other.kind == rtHost && !other.isInterval():
-			// interval reports its own family's message below.
+			other.kind == rtHost && !other.ownCompareMessage():
+			// interval and date report their own family's message below.
 			return typeError("cannot compare a bpchar value with a value of a different type")
 		}
 	}
@@ -1305,8 +1305,9 @@ func classifyComparable(lt, rt resolvedType) error {
 	// (layout-classes.md §13.1): it compares only with its own type (an implicit cast reconciles two
 	// host types before this check, host-types.md §5.2) or a bare NULL; anything else is jed's
 	// cross-family 42804, naming the preloaded operand of a pair if there is one, else the left.
-	// interval reports its own family's message below (builtin-registration.md §3.6 item 5).
-	hostL, hostR := lt.kind == rtHost && !lt.isInterval(), rt.kind == rtHost && !rt.isInterval()
+	// interval and date report their own family's message below (builtin-registration.md §3.6
+	// item 5).
+	hostL, hostR := lt.kind == rtHost && !lt.ownCompareMessage(), rt.kind == rtHost && !rt.ownCompareMessage()
 	if hostL || hostR {
 		if hostL && hostR && lt.host.name == rt.host.name {
 			return nil
@@ -1336,7 +1337,7 @@ func classifyComparable(lt, rt resolvedType) error {
 	// date compares only within its own family (or with NULL); date vs any other family —
 	// including timestamp, which would need a cast — is a 42804 (date is a strict island,
 	// spec/design/date.md §4, a documented PG divergence).
-	dateL, dateR := lt.kind == rtDate, rt.kind == rtDate
+	dateL, dateR := lt.isDate(), rt.isDate()
 	if dateL != dateR && lt.kind != rtNull && rt.kind != rtNull {
 		return typeError("cannot compare a date value with a value of a different type")
 	}
@@ -1709,7 +1710,7 @@ func resolveContainerAssignWith(s *scope, colTy dataType, colName string, e expr
 		}
 		if colTy.IsHost() {
 			// A host column reads the literal by the type's input (host-types.md §3).
-			return hostLiteralConst(s, colRT.host, e)
+			return hostLiteralConst(s, colRT.host, e, params)
 		}
 		if colTy.IsEnum() {
 			// An enum column reads the literal by enum_in (spec/design/enum.md §2).
@@ -1916,12 +1917,6 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 			return nil, resolvedType{}, err
 		}
 		return &rExpr{kind: reConstTimestamptz, cInt: m}, resolvedType{kind: rtTimestamptz}, nil
-	case scalarDate:
-		d, err := parseDate(s)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		return &rExpr{kind: reConstDate, cInt: int64(d)}, resolvedType{kind: rtDate}, nil
 	case scalarText:
 		// text 'x' is identity — the string IS the value. A varchar(n) 'x' typed literal /
 		// CAST('x' AS varchar(n)) silently truncates to n code points (the explicit-cast rule,
@@ -2380,7 +2375,7 @@ func promote(a, b resolvedType) scalarType {
 
 func requireBool(t resolvedType, msg string) error {
 	if t.kind == rtInt || t.kind == rtText || t.kind == rtBpchar || t.kind == rtDecimal ||
-		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtDate ||
+		t.kind == rtTimestamp || t.kind == rtTimestamptz ||
 		t.kind == rtRange || t.kind == rtEnum || t.kind == rtHost {
 		return typeError(msg)
 	}

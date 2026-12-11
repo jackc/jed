@@ -980,22 +980,22 @@ func isInfiniteTemporal(v Value) bool {
 // the time's calendar fields in its own Location — what a text literal of the time formatted without
 // a zone would read as — so a date built at UTC midnight binds as that date whatever the session
 // time zone. The result is a clean Value (no ref), and any other target keeps the timestamptz value,
-// whose family mismatch the binder then reports as a literal's (42804). A nil ty is "no inferred
-// scalar" (a container target): the value stays timestamptz.
-func hostTimeParam(v Value, ty *scalarType) (Value, error) {
+// whose family mismatch the binder then reports as a literal's (42804). The target is named by the
+// value kind it takes (hostTimeKind; 0 for any other type).
+func hostTimeParam(v Value, to ValueKind) (Value, error) {
 	t, ok := v.ref.(time.Time)
 	if !ok {
 		return v, nil
 	}
-	if ty != nil {
-		switch {
-		case ty.IsTimestamp():
+	{
+		switch to {
+		case ValTimestamp:
 			y, mo, d := t.Date()
 			h, mi, sec := t.Clock()
 			local := time.Date(y, mo, d, h, mi, sec, t.Nanosecond(), time.UTC)
 			micros, err := checkedHostTimeMicros(local)
 			return TimestampValue(micros), err
-		case ty.IsDate():
+		case ValDate:
 			y, mo, d := t.Date()
 			// Bound the year before calendar arithmetic, then check the finite
 			// day range before narrowing to the stored i32 representation.
@@ -1007,12 +1007,35 @@ func hostTimeParam(v Value, ty *scalarType) (Value, error) {
 				return Value{}, datetimeFieldOverflow("date out of range")
 			}
 			return DateValue(int32(days)), nil
-		case ty.IsTimestamptz():
+		case ValTimestamptz:
 			micros, err := checkedHostTimeMicros(t)
 			return TimestamptzValue(micros), err
 		}
 	}
 	return TimestamptzValue(v.num), nil
+}
+
+// hostTimeKind is the datetime value kind a host time.Time bound to a parameter of type ct takes
+// (hostTimeParam): a timestamp's, a timestamptz's or a date's, by its scalar or its built-in entry's
+// inline kind (builtin-registration.md §3.6 item 5); 0 for any other type, a container's included.
+func hostTimeKind(ct colType) ValueKind {
+	if !ct.Composite && ct.Elem == nil && ct.RangeElem == nil && ct.Enum == nil && ct.Host != nil {
+		switch k := ct.Host.valueKind; k {
+		case ValDate, ValTimestamp, ValTimestamptz:
+			return k
+		}
+		return 0
+	}
+	if !ct.isScalar() {
+		return 0
+	}
+	switch {
+	case ct.Scalar.IsTimestamp():
+		return ValTimestamp
+	case ct.Scalar.IsTimestamptz():
+		return ValTimestamptz
+	}
+	return 0
 }
 
 // UnixMicro wraps outside the i64 microsecond range. Verify the conversion

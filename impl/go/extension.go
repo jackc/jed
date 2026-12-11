@@ -1070,8 +1070,6 @@ func (f *hostFuncEntry) laneResultValue(o *LaneOut, i int) Value {
 		return hostIntValueOf(r.host, n)
 	}
 	switch r.scalar {
-	case scalarDate:
-		return DateValue(int32(n))
 	case scalarTimestamp:
 		return TimestampValue(n)
 	case scalarTimestamptz:
@@ -1535,8 +1533,6 @@ func valueMatchesResult(v Value, sig hostSigType) bool {
 		return ty == scalarTimestamp
 	case ValTimestamptz:
 		return ty == scalarTimestamptz
-	case ValDate:
-		return ty == scalarDate
 	default:
 		// ValComposite / ValArray / ValRange / ValUnfetched: a host scalar function declares a
 		// scalar result; a container/unfetched value never matches.

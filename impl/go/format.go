@@ -6843,8 +6843,6 @@ func forValue(ty *colType, w int, u uint64) (Value, error) {
 		return TimestampValue(x), nil
 	case scalarTimestamptz:
 		return TimestamptzValue(x), nil
-	case scalarDate:
-		return DateValue(int32(x)), nil
 	}
 	return IntValue(x), nil
 }
@@ -8444,13 +8442,6 @@ func readInlineScalar(ty scalarType, buf []byte, pos *int, mode decodeMode) (Val
 		}
 		bits := uint32(vb[0])<<24 | uint32(vb[1])<<16 | uint32(vb[2])<<8 | uint32(vb[3])
 		return Value{kind: ValFloat32, num: int64(bits)}, nil
-	case ty.IsDate():
-		// 4-byte i32 day count, same order-preserving codec as i32 (spec/design/date.md).
-		vb, err := take(buf, pos, ty.WidthBytes())
-		if err != nil {
-			return Value{}, err
-		}
-		return DateValue(int32(decodeInt(ty, vb))), nil
 	case ty.IsInterval():
 		// Fixed 16-byte body: i32 months + i32 days + i64 micros, big-endian (no sign-flip).
 		mb, err := take(buf, pos, 4)

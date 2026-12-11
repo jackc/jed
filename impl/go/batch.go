@@ -1697,15 +1697,17 @@ func (db *engine) laneGroupFinish(spill *laneGroupSpill, specs []aggSpec, own *b
 	return output, nil
 }
 
-// integerLaneResult reports whether an expression key's result is of an integer layout class with a
-// scalar member (an integer, date, timestamp or timestamptz), whose int64 bucket the integer GROUP BY
-// lane keys by.
+// integerLaneResult reports whether an expression key's result is of an integer layout class with an
+// inline value (an integer, or a built-in of an integer class: date, time, timestamp, timestamptz),
+// whose int64 bucket the integer GROUP BY lane keys by.
 func integerLaneResult(t resolvedType) bool {
 	switch t.kind {
 	case rtInt:
 		return t.intTy.classInteger()
-	case rtDate, rtTimestamp, rtTimestamptz:
+	case rtTimestamp, rtTimestamptz:
 		return true
+	case rtHost:
+		return t.host.inline && t.host.valueKind != 0 && layoutClasses[t.host.class()].integer
 	}
 	return false
 }
