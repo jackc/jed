@@ -5556,7 +5556,7 @@ cost = "operator_eval"
 host = false
 builtin = [{ name = "adjacent", families = ["anyrange", "anyrange"] }]
 
-# --- the VARIADIC functions (builtin-registration.md §7 step 6c item 4, Go first) -------------
+# --- the VARIADIC functions (builtin-registration.md §7 step 6c item 4) -----------------------
 # The VARIADIC "any" scalar functions (array-functions.md §12): each kernel takes its fixed
 # parameters and then the spread arguments, each its own argument of its own type, or the one array
 # the VARIADIC keyword passes; its node renders or counts them as the function always has.
@@ -5575,7 +5575,6 @@ errors = ["42804"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "concat", families = ["any"], kind = "function" }]
-cores = ["go"]
 
 # any_concat_ws: concat_ws(text, VARIADIC "any"): the non-NULL arguments joined by the separator; a
 # NULL separator gives NULL.
@@ -5591,7 +5590,6 @@ errors = ["42804", "54000"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "concat_ws", families = ["text", "any"] }]
-cores = ["go"]
 
 # any_format: format(text, VARIADIC "any"): the format string's specifiers filled from the arguments;
 # a NULL format string gives NULL.
@@ -5607,7 +5605,6 @@ errors = ["22003", "22004", "22023", "22P02", "42804", "54000"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "format", families = ["text", "any"] }]
-cores = ["go"]
 
 # text_format: format(text): the format string with no arguments, PostgreSQL's one-argument row (a
 # specifier reading an argument is 22023).
@@ -5623,7 +5620,6 @@ errors = ["22003", "22023"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "format", families = ["text"] }]
-cores = ["go"]
 
 # any_num_nulls: num_nulls(VARIADIC "any"): the count of NULL arguments (of the VARIADIC array's NULL
 # elements; a NULL array gives NULL).
@@ -5639,7 +5635,6 @@ errors = ["42804"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "num_nulls", families = ["any"] }]
-cores = ["go"]
 
 # any_num_nonnulls: num_nonnulls(VARIADIC "any"): the count of non-NULL arguments.
 [[kernel]]
@@ -5654,9 +5649,8 @@ errors = ["42804"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "num_nonnulls", families = ["any"] }]
-cores = ["go"]
 
-# --- the json functions with a text[] slot or defaults (§7 step 6c item 4, Go first) ----------
+# --- the json functions with a text[] slot or defaults (§7 step 6c item 4) ---------------------
 # Each kernel is its function's node over the declared parameters, the call's omitted ones filled
 # from the registration's defaults (json-sql-functions.md §2, jsonpath.md §5).
 
@@ -5673,7 +5667,6 @@ errors = ["22023", "22P02"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "jsonb_set", families = ["jsonb", "text[]", "jsonb", "boolean"] }]
-cores = ["go"]
 
 # jsonb_set_lax: jsonb_set_lax(jsonb, text[], jsonb, boolean, text): jsonb_set, a NULL replacement
 # treated as the text argument says.
@@ -5689,7 +5682,6 @@ errors = ["22004", "22023", "22P02"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "jsonb_set_lax", families = ["jsonb", "text[]", "jsonb", "boolean", "text"] }]
-cores = ["go"]
 
 # jsonb_insert: jsonb_insert(jsonb, text[], jsonb, boolean): the value inserted at the path.
 [[kernel]]
@@ -5704,7 +5696,6 @@ errors = ["22023", "22P02"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "jsonb_insert", families = ["jsonb", "text[]", "jsonb", "boolean"] }]
-cores = ["go"]
 
 # json_object: json_object(text[]): an object from alternating keys and values.
 [[kernel]]
@@ -5719,7 +5710,6 @@ errors = ["22004", "22023", "2202E"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "json_object", families = ["text[]"] }]
-cores = ["go"]
 
 # json_object_pairs: json_object(text[], text[]): an object from a keys array and a values array.
 [[kernel]]
@@ -5734,7 +5724,6 @@ errors = ["22004", "22023", "2202E"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "json_object", families = ["text[]", "text[]"] }]
-cores = ["go"]
 
 # jsonb_object: jsonb_object(text[]): json_object's jsonb form.
 [[kernel]]
@@ -5749,7 +5738,6 @@ errors = ["22004", "22023", "2202E"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "jsonb_object", families = ["text[]"] }]
-cores = ["go"]
 
 # jsonb_object_pairs: jsonb_object(text[], text[]): json_object's two-array jsonb form.
 [[kernel]]
@@ -5764,7 +5752,6 @@ errors = ["22004", "22023", "2202E"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "jsonb_object", families = ["text[]", "text[]"] }]
-cores = ["go"]
 
 # jsonb_path_exists: jsonb_path_exists(jsonb, jsonpath, jsonb, boolean): whether the path yields an item.
 [[kernel]]
@@ -5779,7 +5766,6 @@ errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A"
 cost = "operator_eval"
 host = false
 builtin = [{ name = "jsonb_path_exists", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
-cores = ["go"]
 
 # jsonb_path_exists_tz: jsonb_path_exists's stable twin (jsonpath.md §5.1).
 [[kernel]]
@@ -5794,7 +5780,6 @@ errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A"
 cost = "operator_eval"
 host = false
 builtin = [{ name = "jsonb_path_exists_tz", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
-cores = ["go"]
 
 # jsonb_path_match: jsonb_path_match(jsonb, jsonpath, jsonb, boolean): the path's one boolean result.
 [[kernel]]
@@ -5809,7 +5794,6 @@ errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A"
 cost = "operator_eval"
 host = false
 builtin = [{ name = "jsonb_path_match", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
-cores = ["go"]
 
 # jsonb_path_match_tz: jsonb_path_match's stable twin.
 [[kernel]]
@@ -5824,7 +5808,6 @@ errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A"
 cost = "operator_eval"
 host = false
 builtin = [{ name = "jsonb_path_match_tz", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
-cores = ["go"]
 
 # jsonb_path_query_array: jsonb_path_query_array(jsonb, jsonpath, jsonb, boolean): the path's items as
 # a jsonb array.
@@ -5840,7 +5823,6 @@ errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A"
 cost = "operator_eval"
 host = false
 builtin = [{ name = "jsonb_path_query_array", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
-cores = ["go"]
 
 # jsonb_path_query_array_tz: jsonb_path_query_array's stable twin.
 [[kernel]]
@@ -5855,7 +5837,6 @@ errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A"
 cost = "operator_eval"
 host = false
 builtin = [{ name = "jsonb_path_query_array_tz", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
-cores = ["go"]
 
 # jsonb_path_query_first: jsonb_path_query_first(jsonb, jsonpath, jsonb, boolean): the path's first item.
 [[kernel]]
@@ -5870,7 +5851,6 @@ errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A"
 cost = "operator_eval"
 host = false
 builtin = [{ name = "jsonb_path_query_first", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
-cores = ["go"]
 
 # jsonb_path_query_first_tz: jsonb_path_query_first's stable twin.
 [[kernel]]
@@ -5885,9 +5865,8 @@ errors = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A"
 cost = "operator_eval"
 host = false
 builtin = [{ name = "jsonb_path_query_first_tz", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
-cores = ["go"]
 
-# --- the range constructors (§7 step 6c item 4, Go first) ---------------------------------------
+# --- the range constructors (§7 step 6c item 4) --------------------------------------------------
 # Each kernel builds its range from the bounds, coerced to the element assignment-style (an integer
 # bound range-checked, 22003), and the optional bounds flags (range-functions.md §2); PostgreSQL's
 # int4range / int8range spellings register to the i32range / i64range kernels.
@@ -5905,7 +5884,6 @@ errors = ["22000", "22003"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "i32range", families = ["integer", "integer"] }, { name = "int4range", families = ["integer", "integer"] }]
-cores = ["go"]
 
 # i32range_ctor_flags: i32range(lo, hi, bounds): the range with the bounds flags given.
 [[kernel]]
@@ -5920,7 +5898,6 @@ errors = ["22000", "22003", "42601"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "i32range", families = ["integer", "integer", "text"] }, { name = "int4range", families = ["integer", "integer", "text"] }]
-cores = ["go"]
 
 # i64range_ctor: i64range(lo, hi): the range [lo, hi).
 [[kernel]]
@@ -5935,7 +5912,6 @@ errors = ["22000", "22003"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "i64range", families = ["integer", "integer"] }, { name = "int8range", families = ["integer", "integer"] }]
-cores = ["go"]
 
 # i64range_ctor_flags: i64range(lo, hi, bounds): the range with the bounds flags given.
 [[kernel]]
@@ -5950,7 +5926,6 @@ errors = ["22000", "22003", "42601"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "i64range", families = ["integer", "integer", "text"] }, { name = "int8range", families = ["integer", "integer", "text"] }]
-cores = ["go"]
 
 # numrange_ctor: numrange(lo, hi): the range [lo, hi).
 [[kernel]]
@@ -5965,7 +5940,6 @@ errors = ["22000", "22003"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "numrange", families = ["decimal", "decimal"] }]
-cores = ["go"]
 
 # numrange_ctor_flags: numrange(lo, hi, bounds): the range with the bounds flags given.
 [[kernel]]
@@ -5980,7 +5954,6 @@ errors = ["22000", "22003", "42601"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "numrange", families = ["decimal", "decimal", "text"] }]
-cores = ["go"]
 
 # tsrange_ctor: tsrange(lo, hi): the range [lo, hi).
 [[kernel]]
@@ -5995,7 +5968,6 @@ errors = ["22000"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "tsrange", families = ["timestamp", "timestamp"] }]
-cores = ["go"]
 
 # tsrange_ctor_flags: tsrange(lo, hi, bounds): the range with the bounds flags given.
 [[kernel]]
@@ -6010,7 +5982,6 @@ errors = ["22000", "42601"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "tsrange", families = ["timestamp", "timestamp", "text"] }]
-cores = ["go"]
 
 # tstzrange_ctor: tstzrange(lo, hi): the range [lo, hi).
 [[kernel]]
@@ -6025,7 +5996,6 @@ errors = ["22000"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "tstzrange", families = ["timestamptz", "timestamptz"] }]
-cores = ["go"]
 
 # tstzrange_ctor_flags: tstzrange(lo, hi, bounds): the range with the bounds flags given.
 [[kernel]]
@@ -6040,7 +6010,6 @@ errors = ["22000", "42601"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "tstzrange", families = ["timestamptz", "timestamptz", "text"] }]
-cores = ["go"]
 
 # daterange_ctor: daterange(lo, hi): the range [lo, hi).
 [[kernel]]
@@ -6055,7 +6024,6 @@ errors = ["22000", "22003"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "daterange", families = ["date", "date"] }]
-cores = ["go"]
 
 # daterange_ctor_flags: daterange(lo, hi, bounds): the range with the bounds flags given.
 [[kernel]]
@@ -6070,7 +6038,6 @@ errors = ["22000", "22003", "42601"]
 cost = "operator_eval"
 host = false
 builtin = [{ name = "daterange", families = ["date", "date", "text"] }]
-cores = ["go"]
 
 # --- the window function rows (builtin-registration.md §7 step 6c item 1 (c)) ----------------
 # The engine arm of every catalog.toml [[window]] row, one kernel per call form, as PostgreSQL's
@@ -7554,18 +7521,10 @@ host = false
 #                     checks 27 and 28 hold in every core's. The port deletes the field.
 
 [[resolver_hook]]
-name = "resolve_variadic_any"
-call = "scalar"
-functions = ["concat", "concat_ws", "format", "json_build_array", "json_build_object", "jsonb_build_array", "jsonb_build_object", "num_nonnulls", "num_nulls"]
-retires = "catalog rows resolved as signatures (VARIADIC \"any\" and typed kernels, step 3c); the json builders also need argument-sensitive volatility (§3.3 item 9)"
-cores = ["rust", "ts"]
-
-[[resolver_hook]]
 name = "resolve_json_build"
 call = "scalar"
 functions = ["json_build_array", "json_build_object", "jsonb_build_array", "jsonb_build_object"]
-retires = "argument-sensitive volatility (§3.3 item 9: a timestamptz argument renders in the session zone) and a kernel reading its arguments' types; concat, concat_ws, format, num_nulls and num_nonnulls are signatures in Go (builtin-registration.md §7 step 6c item 4)"
-cores = ["go"]
+retires = "argument-sensitive volatility (§3.3 item 9: a timestamptz argument renders in the session zone) and a kernel reading its arguments' types; concat, concat_ws, format, num_nulls and num_nonnulls are signatures (builtin-registration.md §7 step 6c item 4)"
 
 [[resolver_hook]]
 name = "resolve_make_interval"
@@ -7592,49 +7551,19 @@ functions = ["date_trunc"]
 retires = "dependency classes (§3.3 item 9: the zone argument's index dependency) and catalog rows resolved as signatures"
 
 [[resolver_hook]]
-name = "resolve_jsonb_set"
-call = "scalar"
-functions = ["jsonb_insert", "jsonb_set", "jsonb_set_lax"]
-retires = "catalog rows resolved as signatures (named parameters, constant defaults, a text[] slot adapting a literal, step 3b)"
-cores = ["rust", "ts"]
-
-[[resolver_hook]]
 name = "resolve_json_image"
 call = "scalar"
 functions = ["array_to_json", "json_scalar", "row_to_json", "to_json", "to_jsonb"]
 retires = "catalog rows resolved as signatures (typed kernels, step 3c) and argument-sensitive volatility (§3.3 item 9: a timestamptz in the argument's type)"
 
-[[resolver_hook]]
-name = "resolve_json_object"
-call = "scalar"
-functions = ["json_object", "jsonb_object"]
-retires = "catalog rows resolved as signatures (text[] slots adapting a literal, step 3b)"
-cores = ["rust", "ts"]
-
-[[resolver_hook]]
-name = "resolve_jsonpath"
-call = "scalar"
-functions = ["jsonb_path_exists", "jsonb_path_exists_tz", "jsonb_path_match", "jsonb_path_match_tz", "jsonb_path_query_array", "jsonb_path_query_array_tz", "jsonb_path_query_first", "jsonb_path_query_first_tz"]
-retires = "catalog rows resolved as signatures (named parameters, constant defaults, step 3b; a jsonpath literal adapts as a value)"
-cores = ["rust", "ts"]
-
-[[resolver_hook]]
-name = "resolve_range_constructor"
-call = "scalar"
-functions = []
-range_constructors = true
-retires = "catalog rows resolved as signatures (a fixed range result over family bound slots, step 3a)"
-cores = ["rust", "ts"]
-
-# Go's range constructor hook, i32range's and int4range's alone: the rows' integer family slot types
-# a bare $N i64 where PostgreSQL's int4range(int4, int4) and the hook type it i32, and an exact i32
-# slot needs the shared rows narrowed and turns an i64 bound's value (or 22003) into 42883.
+# The range constructor hook, i32range's and int4range's alone: the rows' integer family slot types a
+# bare $N i64 where PostgreSQL's int4range(int4, int4) and the hook type it i32, and an exact i32 slot
+# needs the shared rows narrowed and turns an i64 bound's value (or 22003) into 42883.
 [[resolver_hook]]
 name = "resolve_i32range"
 call = "scalar"
 functions = ["i32range", "int4range"]
 retires = "catalog rows resolved as signatures (exact i32 bound slots, the rows' arg_types narrowed)"
-cores = ["go"]
 
 [[resolver_hook]]
 name = "resolve_gcd_lcm"

@@ -5598,9 +5598,8 @@ errors         = ["22025", "2200C"]
 #    `n$`, the `-` flag, a width, and a `*` / `*n$` width argument. A NULL format string → NULL; a NULL
 #    VARIADIC array is no arguments. Malformed specifiers are 22023, an over-long number 22003, %I of a
 #    NULL 22004; a `*` width argument that is not an integer is that text's integer-input error (22P02 /
-#    22003). PostgreSQL's separate one-argument format(text) is the row below (Go; Rust's and
-#    TypeScript's hook still folds it in, a zero-argument spread allowed). An amplifier (widths, and
-#    positional reuse).
+#    22003). PostgreSQL's separate one-argument format(text) is the row below. An amplifier
+#    (widths, and positional reuse).
 # volatility = "stable", as PostgreSQL declares all three (an argument's output text can depend on a
 # session setting), so none may appear in an index expression (42P17). No parameter names.
 [[operator]]
@@ -5652,7 +5651,6 @@ arg_resolution = "none"
 result         = "text"
 null           = "none"
 errors         = ["22003", "22023"]
-cores          = ["go"]
 
 # Regular-expression scalar functions (../design/regex.md §8). jed's RE2-able flavor (not PG-flavor-
 # compatible) over the hand-written Pike VM. STRICT (null = "propagates" — a NULL arg → NULL).
@@ -5998,11 +5996,9 @@ errors         = []
 # an integer bound range-checks (22003), an int→decimal / string→temporal bound adapts, a wrong family
 # is 42883. The result is finalized — `lower > upper` traps 22000, a discrete bound is canonicalized to
 # `[)` (22003 if the +1 step overflows the element domain), and an empty range normalizes. The 3-arg
-# form's invalid bounds flags trap 42601. Oracle-pinned vs postgres:18. Resolved by the hand-written
-# `resolve_range_ctor` (gated by `is_range_ctor_name`: a call whose name is a range type name/alias),
-# parallel to the array/range resolvers — NOT the generic family-matched scalar path.
-# (Go: the rows register over the *_ctor kernels, int4range / int8range as rows of their own below,
-# and only i32range / int4range keep the hook — ../design/builtin-registration.md §7 step 6c item 4.)
+# form's invalid bounds flags trap 42601. Oracle-pinned vs postgres:18. The rows register over the
+# *_ctor kernels, int4range / int8range as rows of their own below, and only i32range / int4range keep
+# a resolver hook (../design/builtin-registration.md §7 step 6c item 4).
 
 [[operator]]
 volatility     = "immutable"
@@ -6148,7 +6144,6 @@ arg_resolution = "none"
 result         = "i32range"
 null           = "none"
 errors         = ["22000", "22003"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "immutable"
@@ -6160,7 +6155,6 @@ arg_resolution = "none"
 result         = "i32range"
 null           = "none"
 errors         = ["22000", "22003", "42601"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "immutable"
@@ -6172,7 +6166,6 @@ arg_resolution = "none"
 result         = "i64range"
 null           = "none"
 errors         = ["22000", "22003"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "immutable"
@@ -6184,7 +6177,6 @@ arg_resolution = "none"
 result         = "i64range"
 null           = "none"
 errors         = ["22000", "22003", "42601"]
-cores          = ["go"]
 
 # --- the range set operators + range_merge (../design/range-functions.md §4, RF4) -------------
 # The three set operators `+` (union), `*` (intersection), `-` (difference) over two ranges of a
@@ -6470,9 +6462,9 @@ errors         = ["22023", "22004", "0A000"]
 
 # The json functions with a fixed text[] slot or constant defaults (json-sql-functions.md §2,
 # jsonpath.md §5), PostgreSQL's signatures, parameter names and DEFAULTs: rows of their own once a
-# registration takes a container slot and typed defaults (builtin-registration.md §7 step 6c item 4;
-# Go first, Rust and TypeScript type them by their resolver hooks). An arg_defaults entry is a
-# literal read by its parameter's type: an integer, true / false, or a quoted string.
+# registration takes a container slot and typed defaults (builtin-registration.md §7 step 6c item 4).
+# An arg_defaults entry is a literal read by its parameter's type: an integer, true / false, or a
+# quoted string.
 [[operator]]
 volatility     = "immutable"
 name           = "jsonb_set"
@@ -6485,7 +6477,6 @@ null           = "propagates"
 errors         = ["22023", "22P02"]
 arg_names      = ["jsonb_in", "path", "replacement", "create_if_missing"]
 arg_defaults   = ["true"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "immutable"
@@ -6499,7 +6490,6 @@ null           = "none"
 errors         = ["22004", "22023", "22P02"]
 arg_names      = ["jsonb_in", "path", "replacement", "create_if_missing", "null_value_treatment"]
 arg_defaults   = ["true", "'use_json_null'"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "immutable"
@@ -6513,7 +6503,6 @@ null           = "propagates"
 errors         = ["22023", "22P02"]
 arg_names      = ["jsonb_in", "path", "replacement", "insert_after"]
 arg_defaults   = ["false"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "immutable"
@@ -6525,7 +6514,6 @@ arg_resolution = "none"
 result         = "json"
 null           = "propagates"
 errors         = ["2202E", "22004", "22023"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "immutable"
@@ -6537,7 +6525,6 @@ arg_resolution = "none"
 result         = "json"
 null           = "propagates"
 errors         = ["2202E", "22004", "22023"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "immutable"
@@ -6549,7 +6536,6 @@ arg_resolution = "none"
 result         = "jsonb"
 null           = "propagates"
 errors         = ["2202E", "22004", "22023"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "immutable"
@@ -6561,7 +6547,6 @@ arg_resolution = "none"
 result         = "jsonb"
 null           = "propagates"
 errors         = ["2202E", "22004", "22023"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "immutable"
@@ -6575,7 +6560,6 @@ null           = "propagates"
 errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
 arg_names      = ["target", "path", "vars", "silent"]
 arg_defaults   = ["'{}'", "false"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "stable"
@@ -6589,7 +6573,6 @@ null           = "propagates"
 errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
 arg_names      = ["target", "path", "vars", "silent"]
 arg_defaults   = ["'{}'", "false"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "immutable"
@@ -6603,7 +6586,6 @@ null           = "propagates"
 errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
 arg_names      = ["target", "path", "vars", "silent"]
 arg_defaults   = ["'{}'", "false"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "stable"
@@ -6617,7 +6599,6 @@ null           = "propagates"
 errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
 arg_names      = ["target", "path", "vars", "silent"]
 arg_defaults   = ["'{}'", "false"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "immutable"
@@ -6631,7 +6612,6 @@ null           = "propagates"
 errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
 arg_names      = ["target", "path", "vars", "silent"]
 arg_defaults   = ["'{}'", "false"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "stable"
@@ -6645,7 +6625,6 @@ null           = "propagates"
 errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
 arg_names      = ["target", "path", "vars", "silent"]
 arg_defaults   = ["'{}'", "false"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "immutable"
@@ -6659,7 +6638,6 @@ null           = "propagates"
 errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
 arg_names      = ["target", "path", "vars", "silent"]
 arg_defaults   = ["'{}'", "false"]
-cores          = ["go"]
 
 [[operator]]
 volatility     = "stable"
@@ -6673,7 +6651,6 @@ null           = "propagates"
 errors         = ["0A000", "22003", "22023", "22033", "22036", "22038", "22039", "2203A", "2203B", "2203C", "22P02", "42601", "42704", "54001"]
 arg_names      = ["target", "path", "vars", "silent"]
 arg_defaults   = ["'{}'", "false"]
-cores          = ["go"]
 
 # === aggregate functions =====================================================
 # Aggregates collapse the rows of a group (or, with no GROUP BY, the whole table) into a

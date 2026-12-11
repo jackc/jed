@@ -198,7 +198,7 @@ export type HostCallForm = {
 };
 
 // formIdentity reports a form that passes the call's arguments to the parameters as written.
-function formIdentity(c: HostCallForm): boolean {
+export function formIdentity(c: HostCallForm): boolean {
   return c.params === null && c.nvargs === 0 && c.ndargs === 0;
 }
 
@@ -281,7 +281,7 @@ export function callForms(
 }
 
 // callForm is callForms for one function: its form for the call, null when it cannot take it.
-function callForm(
+export function callForm(
   f: HostFuncEntry,
   id: number,
   nargs: number,
@@ -381,7 +381,7 @@ function callRule(c: HostCallForm, f: HostFuncEntry, nargs: number): HostResultR
 }
 
 // paramOf is the parameter call argument k reaches.
-function paramOf(c: HostCallForm, k: number): number {
+export function paramOf(c: HostCallForm, k: number): number {
   return c.params !== null ? c.params[k]! : k;
 }
 
@@ -399,7 +399,7 @@ function formKeyOf(c: HostCallForm): string {
 // addCallForm appends form to forms, or, when an earlier form has the same call-order slots, keeps
 // the one that passes the call as declared over a variadic spread, or else marks the earlier form
 // ambiguous and drops form (PostgreSQL's FuncnameGetCandidates).
-function addCallForm(forms: HostCallForm[], form: HostCallForm): void {
+export function addCallForm(forms: HostCallForm[], form: HostCallForm): void {
   const key = formKeyOf(form);
   for (let k = 0; k < forms.length; k++) {
     if (formKeyOf(forms[k]!) !== key) continue;

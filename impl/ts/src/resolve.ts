@@ -250,7 +250,7 @@ import type { ArrayShape, Value } from "./value.ts";
 import { arrayShapeCmp, bpcharTrim, stringPair } from "./value.ts";
 import { COSTS } from "./costs.ts";
 import { valueCmp } from "./window.ts";
-import type { JsonNode, PathSetMode } from "./json.ts";
+import type { JsonNode } from "./json.ts";
 import { Decimal } from "./decimal.ts";
 // Projections is a resolved select list: the evaluable projections and, per output column, its
 // name, type, collation derivation, and typmod.
@@ -5499,107 +5499,6 @@ function textArrayOperand(r: { node: RExpr; type: ResolvedType }, sym: string): 
   throw engineError("undefined_function", `the ${sym} operator's right argument must be text[]`);
 }
 
-// resolveTextArrayFnArg is resolveTextArrayArg for a function's text[] argument (functions.md §9.1):
-// a bare $N an earlier occurrence typed keeps that type, and an untyped one is a text[].
-function resolveTextArrayFnArg(
-  scope: Scope,
-  e: Expr,
-  name: string,
-  ag: AggCtx,
-  params: ParamTypes,
-): RExpr {
-  if (e.kind !== "param") return resolveTextArrayArg(scope, e, name, ag, params);
-  let r = resolveArg(scope, e, null, ag, params);
-  if (r.type.kind === "null") {
-    const ct: ColType = { kind: "array", elem: { kind: "scalar", scalar: "text" } };
-    r = adoptUnknownArg(scope, e, ct, r.node, params);
-  }
-  return textArrayOperand(r, name);
-}
-
-// resolveJsonbSetInsert resolves jsonb_set / jsonb_set_lax / jsonb_insert (json-sql-functions.md
-// §2): `(jsonb_in jsonb, path text[], replacement jsonb [, flag boolean [, null_value_treatment
-// text]])` → jsonb, in positional or named notation (PostgreSQL's parameter names, functions.md
-// §11). A bare `'{a,b}'` path literal adapts to text[] and a bare string `replacement` literal adapts
-// to jsonb. The flag defaults to `true` for jsonb_set / jsonb_set_lax (create_if_missing) and
-// `false` for jsonb_insert (insert_after); jsonb_set_lax's null_value_treatment defaults to
-// 'use_json_null'.
-export function resolveJsonbSetInsert(
-  scope: Scope,
-  name: string,
-  mode: PathSetMode,
-  lax: boolean,
-  args: Expr[],
-  argNames: (string | null)[],
-  ag: AggCtx,
-  params: ParamTypes,
-): { node: RExpr; type: ResolvedType } {
-  const paramNames = [
-    "jsonb_in",
-    "path",
-    "replacement",
-    mode === "set" ? "create_if_missing" : "insert_after",
-  ];
-  if (lax) paramNames.push("null_value_treatment");
-  const slots = placeNamedArgs(name, paramNames, args, argNames);
-  // The first three parameters have no DEFAULT.
-  const required = (i: number): Expr => {
-    const a = slots[i];
-    if (a === null || a === undefined) throw noFuncOverload(name);
-    return a;
-  };
-  const target = resolveArg(scope, required(0), "jsonb", ag, params);
-  if (target.type.kind !== "jsonb" && target.type.kind !== "null") throw noFuncOverload(name);
-  const path = resolveTextArrayFnArg(scope, required(1), name, ag, params);
-  const value = resolveArg(scope, required(2), "jsonb", ag, params);
-  if (value.type.kind !== "jsonb" && value.type.kind !== "null") throw noFuncOverload(name);
-  let flag: RExpr;
-  const flagArg = slots[3];
-  if (flagArg !== null && flagArg !== undefined) {
-    const f = resolveArg(scope, flagArg, "boolean", ag, params);
-    if (f.type.kind !== "bool" && f.type.kind !== "null") throw noFuncOverload(name);
-    flag = f.node;
-  } else {
-    // Default: create_if_missing = true; insert_after = false.
-    flag = { kind: "constBool", value: mode === "set" };
-  }
-  const rargs: RExpr[] = [target.node, path, value.node, flag];
-  if (lax) {
-    const treatmentArg = slots[4];
-    if (treatmentArg !== null && treatmentArg !== undefined) {
-      const t = textOperand(resolveArg(scope, treatmentArg, "text", ag, params));
-      if (t.type.kind !== "text" && t.type.kind !== "null") throw noFuncOverload(name);
-      rargs.push(t.node);
-    } else {
-      rargs.push({ kind: "constText", value: "use_json_null" });
-    }
-  }
-  return {
-    node: { kind: "jsonSetInsert", mode, lax, args: rargs },
-    type: { kind: "jsonb" },
-  };
-}
-
-// resolveJsonObject resolves `json_object` / `jsonb_object` (json-sql-functions.md §2): one `text[]`
-// of alternating keys/values, or two `text[]` (keys, values). A bare `'{…}'` literal adapts to text[].
-// STRICT (the eval propagates a NULL whole-array argument). Wrong arity (not 1 or 2 args) → 42883.
-export function resolveJsonObject(
-  scope: Scope,
-  name: string,
-  json: boolean,
-  args: Expr[],
-  ag: AggCtx,
-  params: ParamTypes,
-): { node: RExpr; type: ResolvedType } {
-  if (args.length === 0 || args.length > 2) throw noFuncOverload(name);
-  const rargs: RExpr[] = [];
-  for (const a of args) rargs.push(resolveTextArrayFnArg(scope, a, name, ag, params));
-  return {
-    node: { kind: "jsonObjectFromArrays", json, args: rargs },
-    type: { kind: json ? "json" : "jsonb" },
-  };
-}
-
 // resolveJsonImage resolves a JSON-image function (json-sql-functions.md §2.2) → json (to_jsonb:
 // jsonb): to_json(anyelement) / to_jsonb(anyelement) / JSON_SCALAR(expr) take any value (JSON_SCALAR
 // reads a bare string literal as text, PG's coerce_to_specific_type); array_to_json(anyarray [, pretty])
@@ -5650,30 +5549,6 @@ export function resolveJsonImage(
     node: { kind: "jsonImage", func, args: rargs, valueType: value.type },
     type: { kind: func === "to_jsonb" ? "jsonb" : "json" },
   };
-}
-
-// resolveJsonpathFn resolves a scalar jsonpath query function (P2, jsonpath.md §5): `(target jsonb,
-// path jsonpath [, vars jsonb [, silent boolean]])`, positionally or in named notation, the omitted
-// trailing arguments filled with PostgreSQL's DEFAULTs (`'{}'`, `false`). A bare string literal
-// adapts. STRICT. A `_tz` form (`tz`) is PostgreSQL's STABLE twin, so it is nonimmutable (42P17 in an
-// index expression).
-export function resolveJsonpathFn(
-  scope: Scope,
-  name: string,
-  kind: JsonPathFnKind,
-  tz: boolean,
-  args: Expr[],
-  argNames: (string | null)[],
-  ag: AggCtx,
-  params: ParamTypes,
-): { node: RExpr; type: ResolvedType } {
-  const rargs = resolveJsonpathArgs(scope, name, args, argNames, ag, params);
-  if (tz) params.nonimmutable = true;
-  const type: ResolvedType =
-    kind === "exists" || kind === "existsSilent" || kind === "match" || kind === "matchSilent"
-      ? { kind: "bool" }
-      : { kind: "jsonb" };
-  return { node: { kind: "jsonPathFn", pathFnKind: kind, tz, args: rargs }, type };
 }
 
 // JSONPATH_PARAMS is PostgreSQL's parameter names of the jsonpath query functions.

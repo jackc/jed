@@ -109,6 +109,14 @@ export class ReservedTier {
   fnEntries: HostFuncEntry[] | null = null;
   fnEntriesNamed: Map<string, number[]> | null = null;
   fnForms: Map<string, HostCallForm[][]> | null = null;
+  // fnNotation holds each name with a registration taking a call beyond its parameter count as
+  // written — a VARIADIC parameter or defaults (extensibility.md §4.2.7) — whose call forms are
+  // built per call shape (reserved_functions.ts callForms) and memoized in fnFormMemo (positional
+  // calls) and fnFormMemoKw (the VARIADIC keyword on the last argument), by name and then argument
+  // count: a pure function of the key, filled lazily, never iterated.
+  fnNotation: Set<string> | null = null;
+  readonly fnFormMemo = new Map<string, (readonly HostCallForm[] | undefined)[]>();
+  readonly fnFormMemoKw = new Map<string, (readonly HostCallForm[] | undefined)[]>();
   // ops are the reserved component's operators — every catalog operator row with a symbol at each
   // type tuple, registered through registerHostOperator (reserved_operators.ts
   // registerReservedOperators, builtin-registration.md §7 step 6c item 3) — and opFns the functions

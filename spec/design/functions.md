@@ -805,15 +805,11 @@ microseconds exactly as `make_timestamp`'s does; an hour outside `0 … 24`, a m
 a second outside `0 … 60`, or a total past `24:00:00` traps `22008` ([time.md §8](time.md));
 `immutable`.
 
-**The jsonb path mutators.** In Go, `jsonb_set`, `jsonb_set_lax` and `jsonb_insert` are catalog
+**The jsonb path mutators.** In Go, TypeScript and Rust, `jsonb_set`, `jsonb_set_lax` and `jsonb_insert` are catalog
 rows: a `"text[]"` container slot, PostgreSQL's parameter names and typed defaults (`true`, `false`,
 `'use_json_null'`), as are `json_object` / `jsonb_object` and the scalar jsonpath functions (`'{}'`,
-`false`) ([builtin-registration.md §7](builtin-registration.md) step 6c item 4). In Rust and
-TypeScript the rows are not yet theirs (`cores = ["go"]`) and the functions are hand-resolved
-([json-sql-functions.md §2](json-sql-functions.md)): the resolver supplies PostgreSQL's parameter names and defaults itself and places the
-arguments through the same slot-placement step `normalize_named_args` uses, so their named notation
-has the same errors and rules. Every other hand-resolved function still rejects named notation
-(`42883`).
+`false`) ([builtin-registration.md §7](builtin-registration.md) step 6c item 4). Every other
+hand-resolved function still rejects named notation (`42883`).
 
 **Deferred (sequenced follow-ons).** General DEFAULT values for *arbitrary* (non-integer)
 literals and user-defined functions are not built (jed has no UDFs; built-ins use overloads or

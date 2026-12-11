@@ -9,7 +9,7 @@
 
 import type { Expr } from "./ast.ts";
 import { ENGINE_KERNEL_BINDERS } from "./engine_kernel.ts";
-import { atPosition } from "./errors.ts";
+import { atPosition, engineError } from "./errors.ts";
 import {
   type AggCtx,
   argFamily,
@@ -24,11 +24,22 @@ import {
   type RExpr,
   type ResolvedType,
   resolvedToScalar,
+  resolvedTypeEqual,
+  valueToRExpr,
 } from "./executor.ts";
 import { type HostFuncEntry, newHostFunction } from "./extension.ts";
-import type { HostCallForm } from "./host_call_form.ts";
-import { sigOfResolved, sigResolved } from "./host_resolve.ts";
-import { type HostSlotKind, slotPolymorphic } from "./host_signature.ts";
+import {
+  addCallForm,
+  callForm,
+  formIdentity,
+  type HostCallForm,
+  namedCall,
+  paramOf,
+  slotType,
+} from "./host_call_form.ts";
+import { reservedOf, sigOfResolved, sigResolved } from "./host_resolve.ts";
+import { type HostSlotKind, signatureSlots, slotPolymorphic } from "./host_signature.ts";
+import { jsonbIn } from "./json.ts";
 import { type HostSig, sigEqual } from "./host_type.ts";
 import { adoptContainerParam } from "./kernels.ts";
 import { RESERVED_FUNCTION_ROWS } from "./kernels_gen.ts";
@@ -36,6 +47,7 @@ import type { ReservedTier } from "./reserved_tier.ts";
 import { hintSensitive, resolve } from "./resolve.ts";
 import { type ParamTypes, resolvedTypeOf, type Scope } from "./scope.ts";
 import type { ScalarType } from "./types.ts";
+import type { Value } from "./value.ts";
 
 // RESERVED_TIER_RANK is the reserved tier's rank among a call's candidates: before every host
 // component (rank 0 and up) and a database's definitions (D1 item 1).
@@ -59,6 +71,10 @@ function registerReservedFunctions(t: ReservedTier): void {
           result: r.result,
           engineKernel: r.kernel,
           paramNames: r.paramNames === undefined ? undefined : [...r.paramNames],
+          variadic: r.variadic,
+          defaults: r.defaults?.map((lit, i) =>
+            reservedDefault(r.args[r.args.length - r.defaults!.length + i]!, lit),
+          ),
         },
         [],
         t,
@@ -92,9 +108,34 @@ function registerReservedFunctions(t: ReservedTier): void {
       entry: e,
     });
   });
+  const notation = new Set<string>();
+  for (const e of entries) {
+    if (e.variadic || e.defaults.length > 0) notation.add(e.name);
+  }
   t.fnEntries = entries;
   t.fnEntriesNamed = named;
   t.fnForms = forms;
+  t.fnNotation = notation;
+}
+
+// reservedDefault is a reserved registration's default (catalog.toml arg_defaults, generated): the
+// literal lit read as a value of its parameter's type typ — true / false for a boolean, a quoted
+// string by the type's input (text, jsonb). Registering the default checks it against the type
+// (resolveCallNotation); a literal no rule here reads is a bug.
+function reservedDefault(typ: string, lit: string): Value {
+  if (typ === "boolean" && (lit === "true" || lit === "false")) {
+    return { kind: "bool", value: lit === "true" };
+  }
+  if (lit.length >= 2 && lit.startsWith("'") && lit.endsWith("'")) {
+    const str = lit.slice(1, -1).replaceAll("''", "'");
+    switch (typ) {
+      case "text":
+        return { kind: "text", text: str };
+      case "jsonb":
+        return { kind: "jsonb", node: jsonbIn(str) };
+    }
+  }
+  throw new Error(`BUG: reserved default ${lit} of type ${typ} is not read`);
 }
 
 // scalarRegistrations is tier t's reserved scalar function registrations, in registration order,
@@ -136,6 +177,104 @@ export function functionForms(
 ): readonly HostCallForm[] {
   scalarRegistrations(t);
   return t.fnForms!.get(name)?.[nargs] ?? NO_FORMS;
+}
+
+// callForms is the call forms in which tier t's reserved scalar functions of name take a call of
+// nargs arguments (names[k] the k-th argument's name, null when positional, names null for a
+// positional call; variadicKw the VARIADIC keyword on the last), as callForms expands a host
+// function's (extensibility.md §4.2.7): a VARIADIC registration's spread or keyword form, a
+// registration's defaults, its named notation. A form that is not its registration's parameters as
+// written carries a call-order copy of the registration (entry), whose id is the registration's;
+// bindReservedCall lays its arguments back out. Each form is of the reserved tier. Shared when
+// positional (the caller must not modify the list).
+export function callForms(
+  t: ReservedTier,
+  name: string,
+  nargs: number,
+  names: readonly (string | null)[] | null,
+  variadicKw: boolean,
+): readonly HostCallForm[] {
+  scalarRegistrations(t);
+  const named = names !== null && namedCall(names);
+  if (!named && !variadicKw && !t.fnNotation!.has(name)) return functionForms(t, name, nargs);
+  if (named) return buildCallForms(t, name, nargs, names, true, variadicKw);
+  const memo = variadicKw ? t.fnFormMemoKw : t.fnFormMemo;
+  let byArity = memo.get(name);
+  if (byArity === undefined) {
+    byArity = [];
+    memo.set(name, byArity);
+  }
+  let forms = byArity[nargs];
+  if (forms === undefined) {
+    forms = buildCallForms(t, name, nargs, null, false, variadicKw);
+    byArity[nargs] = forms;
+  }
+  return forms;
+}
+
+// buildCallForms is callForms over the registrations of name.
+function buildCallForms(
+  t: ReservedTier,
+  name: string,
+  nargs: number,
+  names: readonly (string | null)[] | null,
+  named: boolean,
+  variadicKw: boolean,
+): HostCallForm[] {
+  const out: HostCallForm[] = [];
+  const entries = t.fnEntries!;
+  for (const id of t.fnEntriesNamed!.get(name) ?? NO_IDS) {
+    const e = entries[id]!;
+    const form = callForm(e, id, nargs, names, named, variadicKw);
+    if (form === null) continue;
+    form.tier = RESERVED_TIER_RANK;
+    if (formIdentity(form)) {
+      form.entry = e;
+    } else {
+      // The registration in call order: its slots (a generic form's) and argument types as the
+      // call's arguments reach them.
+      const g = form.gen ?? e;
+      const copy = g.withSigs([...form.argTypes], g.result, g.slots, g.rule);
+      form.entry = copy;
+      if (form.gen !== null) form.gen = copy;
+    }
+    addCallForm(out, form);
+  }
+  return out;
+}
+
+// layoutReservedArgs lays a non-identity form's call-order arguments (rargs, of types tys) back out
+// in its registration decl's declared parameter order: a named argument at its parameter, an omitted
+// parameter's default as a constant of its type. A VARIADIC "any" spread is already its parameters'
+// order, each spread argument its own (extensibility.md §4.2.8).
+function layoutReservedArgs(
+  decl: HostFuncEntry,
+  form: HostCallForm,
+  rargs: RExpr[],
+  tys: ResolvedType[],
+): { rargs: RExpr[]; tys: ResolvedType[] } {
+  if (form.nvargs > 0) {
+    if (!decl.variadicAny) {
+      throw new Error(`BUG: reserved function ${decl.name} spreads into a VARIADIC array`);
+    }
+    return { rargs, tys };
+  }
+  const arity = decl.argTypes.length;
+  const out = new Array<RExpr | null>(arity).fill(null);
+  const otys = new Array<ResolvedType>(arity);
+  for (let k = 0; k < rargs.length; k++) {
+    const p = paramOf(form, k);
+    out[p] = rargs[k]!;
+    otys[p] = tys[k]!;
+  }
+  const slots = signatureSlots(decl);
+  const first = arity - decl.defaults.length;
+  for (let p = 0; p < arity; p++) {
+    if (out[p] !== null) continue;
+    out[p] = valueToRExpr(decl.defaults[p - first]!);
+    otys[p] = slotType(slots[p]!);
+  }
+  return { rargs: out as RExpr[], tys: otys };
 }
 
 // reservedExactForm is the first reserved form whose every slot is its argument's type as written, a
@@ -183,7 +322,12 @@ function admitsExactly(
     }
     if (sl !== null && slotPolymorphic(sl)) {
       if (!polySlotAdmits(sl.kind, tys[i]!)) return false;
-      poly++;
+      if (sl.kind !== "any") poly++;
+      continue;
+    }
+    if (sl !== null && sl.ctype !== null) {
+      // A fixed container slot (jsonb_set's text[] path): its own type.
+      if (!resolvedTypeEqual(sl.ctype, tys[i]!)) return false;
       continue;
     }
     const o = own[i] ?? null;
@@ -193,9 +337,10 @@ function admitsExactly(
   return true;
 }
 
-// hasPolySlot reports a reserved function with a polymorphic slot.
+// hasPolySlot reports a reserved function with a polymorphic slot binding a type variable ("any"
+// binds none: each of its arguments is of its own type).
 function hasPolySlot(e: HostFuncEntry): boolean {
-  return e.slots?.some(slotPolymorphic) === true;
+  return e.slots?.some((sl) => slotPolymorphic(sl) && sl.kind !== "any") === true;
 }
 
 // polySlotAdmits reports a typed argument of type t of a polymorphic slot's kind: a range for
@@ -355,30 +500,53 @@ function slotFamilyName(e: HostFuncEntry, i: number): string | null {
   return argFamily(sigResolved(e.argTypes[i]!));
 }
 
-// bindReservedCall binds a call of reserved function e to its kernel's built-in node, over the
+// bindReservedCall binds a call of a reserved function's form to its kernel's built-in node, over the
 // resolved arguments rargs of types tys (after the matcher's conversions). An unknown-typed argument
 // first adopts its slot's family (functions.md §9.1): a bare $N, or a bare string literal marked in
 // literals, is resolved again with that family's type (recording a $N's type, input-converting a
 // literal); a bare NULL stays a NULL node of that type. The kernel's binder then builds the node at
-// the argument types and the result type e's rule decides, as the registration's kernel computes it
-// (builtin-registration.md §7 step 6c item 3).
+// the argument types and the result type the registration's rule decides, as its kernel computes it
+// (builtin-registration.md §7 step 6c item 3). A form that is not its registration's parameters as
+// written (a VARIADIC spread, a default, named notation) is bound over its call-order copy and its
+// arguments laid back out in declared order for the kernel (layoutReservedArgs); a VARIADIC "any"
+// parameter given the VARIADIC keyword (variadic) must be passed an array (42804).
 export function bindReservedCall(
   scope: Scope,
   name: string,
-  e: HostFuncEntry,
+  form: HostCallForm,
   args: Expr[],
   rargs: RExpr[],
   tys: ResolvedType[],
   literals: boolean[] | null,
   ag: AggCtx,
   params: ParamTypes,
+  variadic: boolean,
 ): { node: RExpr; type: ResolvedType } {
+  const e = form.entry!;
+  if (variadic && e.variadicAny && (tys.length === 0 || tys[tys.length - 1]!.kind !== "array")) {
+    throw engineError("datatype_mismatch", "VARIADIC argument must be an array");
+  }
   const elem = hasPolySlot(e)
     ? settleReservedPoly(scope, name, e, args, rargs, tys, ag, params)
     : null;
   for (let i = 0; i < tys.length; i++) {
     const literal = literals !== null && literals[i]!;
     if (tys[i]!.kind !== "null" && !literal) continue;
+    const ct = e.slots === null ? null : e.slots[i]!.ctype;
+    if (ct !== null) {
+      // A fixed container slot (jsonb_set's text[] path): a bare $N or string literal adopts its
+      // type through the container's input, a bare NULL is a NULL of it.
+      if (args[i]!.kind === "param" || literal) {
+        const r = adoptContainerParam(scope, args[i]!, ct, params);
+        if (r !== null) {
+          rargs[i] = r.node;
+          tys[i] = r.type;
+          continue;
+        }
+      }
+      tys[i] = ct;
+      continue;
+    }
     const fam = slotFamilyName(e, i);
     const st = fam === null ? null : familyParamType(fam);
     if (st === null) continue;
@@ -397,53 +565,48 @@ export function bindReservedCall(
     rargs[0].value.toLowerCase() === "epoch";
   params.nonimmutable ||= e.volatility !== "immutable" && !epoch;
   params.attemptUnsafe ||= e.volatility === "volatile";
-  const k = e.ekernel!;
-  const bind = ENGINE_KERNEL_BINDERS.get(k.name)!;
+  // The result: a polymorphic one is the type its slots bind (lower(anyrange) → the element type), a
+  // fixed container one the registration's own type (string_to_array → text[], i64range(lo, hi)),
+  // another its type or its rule's over the call-order arguments.
   const rule = e.rule;
+  let rt: ResolvedType;
+  let result: ScalarType | null;
   if (rule !== null && rule.kind === "poly") {
-    // A polymorphic result is the type its slots bind (lower(anyrange) → the element type).
-    const rt = polyResultType(rule.poly, elem);
-    const node = bind({
-      k,
-      args: rargs,
-      tys,
-      lhs: null,
-      rhs: null,
-      elem: null,
-      result: resolvedToScalar(rt),
-      scope,
-      params,
-    });
-    return { node, type: rt };
+    rt = polyResultType(rule.poly, elem);
+    result = resolvedToScalar(rt);
+  } else if (rule !== null && rule.kind === "fixed" && rule.fixed.ctype !== null) {
+    rt = rule.fixed.ctype;
+    result = null;
+  } else {
+    result = reservedResult(e, tys);
+    rt = resolvedTypeOf(result);
   }
-  if (rule !== null && rule.kind === "fixed" && rule.fixed.ctype !== null) {
-    // A fixed container result (string_to_array → text[]) is the registration's own type.
-    const node = bind({
-      k,
-      args: rargs,
+  let kargs = rargs;
+  let ktys: readonly ResolvedType[] = tys;
+  if (!formIdentity(form)) {
+    const laid = layoutReservedArgs(
+      scalarRegistrations(reservedOf(scope))[form.id]!,
+      form,
+      rargs,
       tys,
-      lhs: null,
-      rhs: null,
-      elem: null,
-      result: null,
-      scope,
-      params,
-    });
-    return { node, type: rule.fixed.ctype };
+    );
+    kargs = laid.rargs;
+    ktys = laid.tys;
   }
-  const result = reservedResult(e, tys);
-  const node = bind({
+  const k = e.ekernel!;
+  const node = ENGINE_KERNEL_BINDERS.get(k.name)!({
     k,
-    args: rargs,
-    tys,
+    args: kargs,
+    tys: ktys,
     lhs: null,
     rhs: null,
     elem: null,
     result,
     scope,
     params,
+    variadic,
   });
-  return { node, type: resolvedTypeOf(result) };
+  return { node, type: rt };
 }
 
 // reservedResult is the result type reserved function e decides over argument types tys: its fixed

@@ -558,7 +558,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     Rust (+5–8% planning a statement of such calls), +5% TS, +2–3% Go (step 6c items 3–4).
     Candidates: cut `bind_generic`/`gen_call_args` allocations, resolve the converted call once
     (TS resolves `make_timestamp`'s integer `sec` twice), memoize per (name, argument types) as the
-    operator matcher does. _(size: S)_
+    operator matcher does. A call whose string literals fail the coercion pass and then take the
+    literal retry (`jsonb_set(j, '{a}', '1')`) pays both: +0.5–0.7 µs a call in Rust (a planning
+    lane of such calls +13%); the retry could run first when every untyped argument is a literal
+    the exact step could not place. _(size: S)_
 - [x] **Runtime function registry.** → [extensibility.md §5](spec/design/extensibility.md)
   - [ ] _follow-on:_ built-in type-vtable dogfood (Fork A).
 - [x] **Batched host scalar functions.** → [extensibility.md §4.2/§5.1](spec/design/extensibility.md)

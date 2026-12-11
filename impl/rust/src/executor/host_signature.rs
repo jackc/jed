@@ -499,12 +499,14 @@ pub(crate) enum FixedKernel {
 /// and a concrete scalar, promoted or same_as_input result. While jed's own registrations seed
 /// (`reserved`: the polymorphic operator rows' functions, `array_cat`, `range_union`, …), a
 /// polymorphic slot and result are also taken, each meeting only the contract slot of the same
-/// pseudo-type, and a fixed container result (`string_to_array` → `text[]`), meeting the contract
-/// result naming that type (`resolve_engine_kernel`); a host's function naming a kernel may not take
-/// one yet.
+/// pseudo-type, and a fixed container slot or result (`jsonb_set`'s `text[]` path,
+/// `string_to_array` → `text[]`), meeting the contract slot naming that type
+/// (`resolve_engine_kernel`); a host's function naming a kernel may not take one yet.
 fn engine_kernel_signature(slots: &[GenSlot], rule: &GenResultRule, reserved: bool) -> bool {
     slots.iter().all(|sl| {
-        sl.concrete_scalar() || sl.kind == GenSlotKind::Family || (reserved && sl.polymorphic())
+        sl.concrete_scalar()
+            || sl.kind == GenSlotKind::Family
+            || (reserved && (sl.polymorphic() || sl.ctype.is_some()))
     }) && match rule {
         GenResultRule::Promoted | GenResultRule::SameAs(_) => true,
         GenResultRule::Fixed(sl) => {
@@ -765,6 +767,11 @@ fn slot_conversion(
         return Some((0, sig_resolved(reg, &sl.sig), None, true));
     }
     if own.is_none() && matches!(a.src, ArgSource::Typed(None)) {
+        // A built-in type with no scalar (json, jsonb, jsonpath) fills its own slot exactly, as in
+        // the concrete coercion pass.
+        if sig_of_resolved(&a.ty).as_ref() == Some(&sl.sig) {
+            return Some((0, sig_resolved(reg, &sl.sig), None, true));
+        }
         // A catalog type's value reaches a slot only through a database's implicit catalog cast
         // (builtin-registration.md D12b).
         let to = sig_resolved(reg, &sl.sig);

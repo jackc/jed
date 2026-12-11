@@ -240,6 +240,21 @@ pub(crate) fn resolve_engine_kernel(
             }
             continue;
         }
+        if let Some(sl) = f.generic.as_ref().map(|g| &g.slots[i])
+            && sl.ctype.is_some()
+        {
+            // A fixed container slot (jed's own registrations only: jsonb_set's text[] path) meets
+            // the contract slot naming that type.
+            let name = sl.name();
+            if !k.args[i].builtins.contains(&name.as_str()) {
+                return Err(fail(format!(
+                    "does not accept {name} as argument {} (it takes {})",
+                    i + 1,
+                    describe(&k.args[i])
+                )));
+            }
+            continue;
+        }
         for t in types {
             if !admits(&k.args[i], t) {
                 return Err(fail(format!(

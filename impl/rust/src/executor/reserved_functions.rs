@@ -11,36 +11,72 @@
 use super::*;
 use crate::extension::{HostFunction, Volatility};
 
+/// A reserved registration as one of its call forms reaches it (builtin-registration.md §7 step 6c
+/// item 4): the registration (`decl`), with its argument types and generic signature in the call's
+/// argument order — the registration's own for a form passing the arguments as declared, else the
+/// form's (a VARIADIC spread, a default, named notation).
+#[derive(Clone, Copy)]
+pub(crate) struct ReservedView<'a> {
+    pub(crate) decl: &'a HostFunction,
+    pub(crate) arg_types: &'a [SigType],
+    pub(crate) generic: Option<&'a GenericSig>,
+}
+
+impl<'a> ReservedView<'a> {
+    /// The view of reserved form `form`; `None` for a host function's form.
+    pub(crate) fn of(form: &'a HostCallForm) -> Option<Self> {
+        form.entry.map(|decl| ReservedView {
+            decl,
+            arg_types: &form.arg_types,
+            generic: form.generic.as_deref(),
+        })
+    }
+
+    /// The view of registration `decl` as declared.
+    pub(crate) fn decl(decl: &'a HostFunction) -> Self {
+        ReservedView {
+            decl,
+            arg_types: &decl.arg_types,
+            generic: decl.generic.as_deref(),
+        }
+    }
+}
+
 /// The first reserved form whose every slot is its argument's type as written, a family slot any
 /// member's: the exact step of the matcher over the reserved tier, which precedes every host form's
 /// (a tie goes to the earliest tier, D1 item 2).
 pub(crate) fn reserved_exact_form(forms: &[HostCallForm], tys: &[ResolvedType]) -> Option<usize> {
     forms
         .iter()
-        .position(|f| f.entry.is_some_and(|e| entry_admits_exactly(e, tys)))
+        .position(|f| ReservedView::of(f).is_some_and(|v| entry_admits_exactly(v, tys)))
 }
 
-/// Whether function `e`'s slots each admit the type of `tys` at no conversion: a family slot any of
-/// its members, an exact slot its own type, a polymorphic slot a typed argument of its kind, the
-/// slots binding one type variable ([`match_poly`]; `lower(anyrange)`, builtin-registration.md §7
-/// step 6c item 4).
-pub(crate) fn entry_admits_exactly(e: &HostFunction, tys: &[ResolvedType]) -> bool {
-    if e.arg_types.len() != tys.len() {
+/// Whether registration view `v`'s slots each admit the type of `tys` at no conversion: a family
+/// slot any of its members, an exact slot its own type, a fixed container slot (`jsonb_set`'s
+/// `text[]` path) its own type, a polymorphic slot a typed argument of its kind, the slots binding
+/// one type variable ([`match_poly`]; `lower(anyrange)`, builtin-registration.md §7 step 6c item
+/// 4). An `"any"` slot binds no type variable: each of its arguments is of its own type.
+pub(crate) fn entry_admits_exactly(v: ReservedView, tys: &[ResolvedType]) -> bool {
+    if v.arg_types.len() != tys.len() {
         return false;
     }
     let exactly = |sig: &SigType, t: &ResolvedType| {
         !matches!(t, ResolvedType::Null) && sig_of_resolved(t).as_ref() == Some(sig)
     };
-    let Some(g) = &e.generic else {
-        return std::iter::zip(&e.arg_types, tys).all(|(sig, t)| exactly(sig, t));
+    let Some(g) = v.generic else {
+        return std::iter::zip(v.arg_types, tys).all(|(sig, t)| exactly(sig, t));
     };
     let mut poly = 0;
     for (sl, t) in std::iter::zip(&g.slots, tys) {
         let admits = if sl.kind == GenSlotKind::Family {
             family_matches(sl.family, t)
         } else if sl.polymorphic() {
-            poly += 1;
+            if sl.kind != GenSlotKind::Any {
+                poly += 1;
+            }
             poly_slot_admits(sl.kind, t)
+        } else if let Some(ct) = &sl.ctype {
+            ct == t
         } else {
             exactly(&sl.sig, t)
         };
@@ -48,14 +84,17 @@ pub(crate) fn entry_admits_exactly(e: &HostFunction, tys: &[ResolvedType]) -> bo
             return false;
         }
     }
-    poly < 2 || match_poly(&entry_families(e), tys).is_some()
+    poly < 2 || match_poly(&entry_families(v), tys).is_some()
 }
 
-/// Whether reserved function `e` has a polymorphic slot.
-fn has_poly_slot(e: &HostFunction) -> bool {
-    e.generic
-        .as_ref()
-        .is_some_and(|g| g.slots.iter().any(GenSlot::polymorphic))
+/// Whether registration view `v` has a polymorphic slot binding a type variable (`"any"` binds
+/// none: each of its arguments is of its own type).
+fn has_poly_slot(v: ReservedView) -> bool {
+    v.generic.is_some_and(|g| {
+        g.slots
+            .iter()
+            .any(|sl| sl.polymorphic() && sl.kind != GenSlotKind::Any)
+    })
 }
 
 /// Whether a typed argument of type `t` is of a polymorphic slot's kind: a range for anyrange, an
@@ -71,13 +110,10 @@ fn poly_slot_admits(k: GenSlotKind, t: &ResolvedType) -> bool {
     }
 }
 
-/// Reserved function `e`'s slots as catalog families ([`match_poly`]'s spelling): a polymorphic
+/// Registration view `v`'s slots as catalog families ([`match_poly`]'s spelling): a polymorphic
 /// slot's pseudo-type, another slot's family ("" for none).
-fn entry_families(e: &HostFunction) -> Vec<&'static str> {
-    let g = e
-        .generic
-        .as_ref()
-        .expect("a polymorphic registration is generic");
+fn entry_families(v: ReservedView) -> Vec<&'static str> {
+    let g = v.generic.expect("a polymorphic registration is generic");
     g.slots
         .iter()
         .enumerate()
@@ -85,27 +121,28 @@ fn entry_families(e: &HostFunction) -> Vec<&'static str> {
             if sl.polymorphic() {
                 polymorphic_slot_name(sl.kind)
             } else {
-                slot_family_name(e, i).unwrap_or("")
+                slot_family_name(v, i).unwrap_or("")
             }
         })
         .collect()
 }
 
-/// The catalog family reserved function `e`'s slot `i` stands for: a family slot's family, an exact
-/// slot's type's; `None` for a polymorphic slot, which an unknown argument does not adopt a family
-/// of.
-fn slot_family_name(e: &HostFunction, i: usize) -> Option<&'static str> {
-    if let Some(g) = &e.generic {
-        match g.slots[i].kind {
-            GenSlotKind::Family => return Some(g.slots[i].family),
-            GenSlotKind::Exact => {}
+/// The catalog family registration view `v`'s slot `i` stands for: a family slot's family, an exact
+/// scalar slot's type's; `None` for a polymorphic or container slot, which an unknown argument does
+/// not adopt a family of.
+fn slot_family_name(v: ReservedView, i: usize) -> Option<&'static str> {
+    if let Some(g) = v.generic {
+        let sl = &g.slots[i];
+        match sl.kind {
+            GenSlotKind::Family => return Some(sl.family),
+            GenSlotKind::Exact if sl.ctype.is_none() => {}
             _ => return None,
         }
     }
-    arg_family(&resolved_type_of(e.arg_types[i].scalar()))
+    arg_family(&resolved_type_of(v.arg_types[i].scalar()))
 }
 
-/// Bind reserved function `e`'s polymorphic slots over the call's arguments (`args`, resolved to
+/// Bind registration view `v`'s polymorphic slots over the call's arguments (`args`, resolved to
 /// `rargs` of types `tys`, both rewritten) as the polymorphic built-ins always have (functions.md
 /// §9.1): the typed arguments bind the type variable ([`match_poly`]); an unknown one — a bare NULL,
 /// an untyped `$N` or a bare string literal a slot does not take as text (`range_merge(r,
@@ -118,21 +155,18 @@ fn settle_reserved_poly(
     scope: &Scope,
     name: &str,
     args: &[Expr],
-    e: &HostFunction,
+    v: ReservedView,
     rargs: &mut [RExpr],
     tys: &mut [ResolvedType],
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<ResolvedType> {
-    let g = e
-        .generic
-        .as_ref()
-        .expect("a polymorphic registration is generic");
+    let g = v.generic.expect("a polymorphic registration is generic");
     if let Some(elem) = single_poly_elem(g, tys) {
         return Ok(elem);
     }
     adapt_poly_constants(scope, args, g, rargs, tys, agg, params)?;
-    let fams = entry_families(e);
+    let fams = entry_families(v);
     let mut literal = vec![false; tys.len()];
     for (i, sl) in g.slots.iter().enumerate() {
         if !sl.polymorphic()
@@ -269,11 +303,11 @@ fn adapt_poly_constants(
     Ok(())
 }
 
-/// The result type reserved function `e` decides over argument types `tys`: its fixed type, or its
-/// rule's (promoted, same_as_input) over the arguments.
-pub(crate) fn reserved_result(e: &HostFunction, tys: &[ResolvedType]) -> ScalarType {
-    let Some(g) = &e.generic else {
-        return e.result.scalar();
+/// The result type registration view `v` decides over argument types `tys` (in its call order): its
+/// fixed type, or its rule's (promoted, same_as_input) over the arguments.
+pub(crate) fn reserved_result(v: ReservedView, tys: &[ResolvedType]) -> ScalarType {
+    let Some(g) = v.generic else {
+        return v.decl.result.scalar();
     };
     match &g.rule {
         GenResultRule::Promoted => {
@@ -290,29 +324,40 @@ pub(crate) fn reserved_result(e: &HostFunction, tys: &[ResolvedType]) -> ScalarT
     }
 }
 
-/// Bind a call of reserved function `e` to its kernel's built-in node, over the resolved arguments
-/// `rargs` of types `tys` (after the matcher's conversions). An unknown-typed argument first adopts
-/// its slot's family (functions.md §9.1): a bare `$N`, or a bare string literal marked in
-/// `literals`, is resolved again with that family's type (recording a `$N`'s type,
-/// input-converting a literal); a bare NULL stays a NULL node of that type. The kernel's binder then
-/// builds the node at the argument types and the result type `e`'s rule decides, as the
-/// registration's kernel computes it (builtin-registration.md §7 step 6c item 3).
+/// Bind a call through reserved form `form` to its registration's kernel's built-in node, over the
+/// resolved arguments `rargs` of types `tys` (in the call's order, after the matcher's
+/// conversions). An unknown-typed argument first adopts its slot's family (functions.md §9.1): a
+/// bare `$N`, or a bare string literal marked in `literals`, is resolved again with that family's
+/// type (recording a `$N`'s type, input-converting a literal); a bare NULL stays a NULL node of that
+/// type. A fixed container slot (`jsonb_set`'s `text[]` path) is adopted through the container's
+/// input, a bare NULL a NULL of it. The kernel's binder then builds the node at the argument types
+/// and the result type the registration's rule decides, as the registration's kernel computes it
+/// (builtin-registration.md §7 step 6c item 3). A form that is not its registration's parameters as
+/// written (a VARIADIC spread, a default, named notation) has its arguments laid back out in
+/// declared order for the kernel ([`layout_reserved_args`]); a VARIADIC `"any"` parameter given the
+/// VARIADIC keyword (the form's) must be passed an array (42804).
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(crate) fn bind_reserved_call(
     scope: &Scope,
     name: &str,
     args: &[Expr],
-    e: &HostFunction,
+    form: &HostCallForm,
     mut rargs: Vec<RExpr>,
     mut tys: Vec<ResolvedType>,
     literals: Option<&[bool]>,
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
-    let elem = if has_poly_slot(e) {
+    let v = ReservedView::of(form).expect("a reserved form");
+    let e = v.decl;
+    let variadic = form.keyword;
+    if variadic && e.variadic_any && !matches!(tys.last(), Some(ResolvedType::Array(_))) {
+        return Err(variadic_not_array());
+    }
+    let elem = if has_poly_slot(v) {
         Some(settle_reserved_poly(
-            scope, name, args, e, &mut rargs, &mut tys, agg, params,
+            scope, name, args, v, &mut rargs, &mut tys, agg, params,
         )?)
     } else {
         None
@@ -322,7 +367,20 @@ pub(crate) fn bind_reserved_call(
         if !matches!(tys[i], ResolvedType::Null) && !literal {
             continue;
         }
-        let Some(st) = slot_family_name(e, i).and_then(family_param_type) else {
+        if let Some(ct) = v.generic.and_then(|g| g.slots[i].ctype.as_ref()) {
+            // A fixed container slot: a bare $N or string literal adopts its type through the
+            // container's input, a bare NULL is a NULL of it.
+            if (literal || matches!(args[i], Expr::Param(_, _)))
+                && let Some((r, t)) = adopt_container_param(scope, &args[i], ct, params)?
+            {
+                rargs[i] = r;
+                tys[i] = t;
+                continue;
+            }
+            tys[i] = ct.clone();
+            continue;
+        }
+        let Some(st) = slot_family_name(v, i).and_then(family_param_type) else {
             continue;
         };
         if literal || matches!(args[i], Expr::Param(_, _)) {
@@ -342,74 +400,139 @@ pub(crate) fn bind_reserved_call(
     let k = e
         .ekernel
         .expect("a reserved function names an engine kernel");
-    match e.generic.as_ref().map(|g| &g.rule) {
-        // A polymorphic result is the type its slots bind (lower(anyrange) → the element type).
+    // The result: a polymorphic one is the type its slots bind (lower(anyrange) → the element
+    // type), a fixed container one the registration's own type (string_to_array → text[],
+    // i32range(lo, hi) → i32range), another its type or its rule's over the call-order arguments.
+    let (result, rt) = match v.generic.map(|g| &g.rule) {
         Some(GenResultRule::Poly(kind)) => {
             let rt = poly_result_type(polymorphic_slot_name(*kind), &elem)?;
-            let st = resolved_to_scalar(&rt);
-            let node = bind_reserved_kernel(scope, k, rargs, &tys, st, params)?;
-            Ok((node, rt))
+            (resolved_to_scalar(&rt), rt)
         }
-        // A fixed container result (string_to_array → text[]) is the registration's own type.
         Some(GenResultRule::Fixed(sl)) if sl.ctype.is_some() => {
-            let rt = sl.ctype.clone().expect("a container result");
-            let node = bind_reserved_kernel(scope, k, rargs, &tys, None, params)?;
-            Ok((node, rt))
+            (None, sl.ctype.clone().expect("a container result"))
         }
         _ => {
-            let result = reserved_result(e, &tys);
-            let node = bind_reserved_kernel(scope, k, rargs, &tys, Some(result), params)?;
-            Ok((node, resolved_type_of(result)))
+            let result = reserved_result(v, &tys);
+            (Some(result), resolved_type_of(result))
         }
+    };
+    if !form.identity() {
+        (rargs, tys) = layout_reserved_args(e, form, rargs, tys);
     }
+    let node = bind_reserved_kernel(scope, k, rargs, &tys, result, variadic, params)?;
+    Ok((node, rt))
+}
+
+/// Lay a non-identity form's call-order arguments (`rargs`, of types `tys`) back out in its
+/// registration `decl`'s declared parameter order: a named argument at its parameter, an omitted
+/// parameter's default as a constant of its type. A VARIADIC `"any"` spread is already its
+/// parameters' order, each spread argument its own (extensibility.md §4.2.8).
+fn layout_reserved_args(
+    decl: &HostFunction,
+    form: &HostCallForm,
+    rargs: Vec<RExpr>,
+    tys: Vec<ResolvedType>,
+) -> (Vec<RExpr>, Vec<ResolvedType>) {
+    if form.nvargs > 0 {
+        assert!(
+            decl.variadic_any,
+            "BUG: reserved function {} spreads into a VARIADIC array",
+            decl.name
+        );
+        return (rargs, tys);
+    }
+    let arity = decl.arg_types.len();
+    let mut out: Vec<Option<RExpr>> = (0..arity).map(|_| None).collect();
+    let mut otys: Vec<ResolvedType> = vec![ResolvedType::Null; arity];
+    for (k, (r, t)) in rargs.into_iter().zip(tys).enumerate() {
+        let p = form.param_of(k);
+        out[p] = Some(r);
+        otys[p] = t;
+    }
+    let slots = signature_slots(decl);
+    let first = arity - decl.defaults.len();
+    let out = out
+        .into_iter()
+        .enumerate()
+        .map(|(p, a)| {
+            a.unwrap_or_else(|| {
+                let sl = &slots[p];
+                otys[p] = match &sl.ctype {
+                    Some(ct) => ct.clone(),
+                    None => resolved_type_of(sl.sig.scalar()),
+                };
+                value_to_rexpr(&decl.defaults[p - first])
+            })
+        })
+        .collect();
+    (out, otys)
 }
 
 /// Resolve a scalar function call of resolved arguments `rargs`, of types `tys`, through the host
 /// signature matcher over the reserved registrations of its name and the host functions' forms
-/// (builtin-registration.md §7 step 6c item 3; extensibility.md §4.2): a reserved registration
-/// matching exactly — every argument its slot's type, a family slot's member — then a host signature
-/// matching exactly; then the argument-coercion pass over every candidate, a tie going to the
-/// earliest tier (D1 item 2), the reserved registrations first; then, with no candidate, the retry
-/// with the bare string literals unknown-typed, the earliest tier with a candidate deciding (D1 item
-/// 3). No candidate is 42883. Its own never-inlined frame: it is reached on the recursive path of
-/// nested function calls (spec/design/cost.md §7.1).
+/// (builtin-registration.md §7 step 6c item 3; extensibility.md §4.2), in the call's notation
+/// (`arg_names` each argument's name, `None` when positional; `variadic` the VARIADIC keyword on
+/// the last; §4.2.7): a reserved registration matching exactly — every argument its slot's type, a
+/// family slot's member — then a host signature matching exactly; then the argument-coercion pass
+/// over every candidate, a tie going to the earliest tier (D1 item 2), the reserved registrations
+/// first; then, with no candidate, the retry with the bare string literals unknown-typed, the
+/// earliest tier with a candidate deciding (D1 item 3). No candidate is 42883. Its own
+/// never-inlined frame: it is reached on the recursive path of nested function calls
+/// (spec/design/cost.md §7.1).
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(crate) fn match_scalar_call(
     scope: &Scope,
     name: &str,
     args: &[Expr],
+    arg_names: Option<&[Option<String>]>,
+    variadic: bool,
     mut rargs: Vec<RExpr>,
     tys: Vec<ResolvedType>,
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
     let registry = scope.catalog.host_registry();
-    let reserved = registry.reserved_tier().function_forms(name, tys.len());
-    if let Some(k) = reserved_exact_form(reserved, &tys) {
-        let e = reserved[k].entry.expect("a reserved form");
-        return bind_reserved_call(scope, name, args, e, rargs, tys, None, agg, params);
+    let reserved = registry
+        .reserved_tier()
+        .call_forms(name, tys.len(), arg_names, variadic);
+    if let Some(k) = reserved_exact_form(&reserved, &tys) {
+        return bind_reserved_call(
+            scope,
+            name,
+            args,
+            &reserved[k],
+            rargs,
+            tys,
+            None,
+            agg,
+            params,
+        );
     }
     // A host function with defaults or a variadic parameter takes the call in the form its notation
     // gives it (extensibility.md §4.2.7).
-    let mut forms = call_forms(registry, name, tys.len(), None, false);
-    let sig_of = |k: usize| forms[k].arg_types.as_ref();
-    if !forms.is_empty()
-        && let Some(k) = host_exact_sig_match(&sig_of, &form_indexes(&forms), &tys)
+    let host = call_forms(registry, name, tys.len(), arg_names, variadic);
+    let sig_of = |k: usize| host[k].arg_types.as_ref();
+    if !host.is_empty()
+        && let Some(k) = host_exact_sig_match(&sig_of, &form_indexes(&host), &tys)
     {
-        return finish_host_call(scope, name, &forms[k], rargs, None, false, params);
+        return finish_host_call(scope, name, &host[k], rargs, None, false, params);
     }
-    if !reserved.is_empty() {
-        let host = std::mem::take(&mut forms);
-        forms.reserve(reserved.len() + host.len());
-        forms.extend(reserved.iter().cloned());
-        forms.extend(host);
-    }
+    // The candidates, the reserved forms first: either list alone as it is, with no copy.
+    let both: Vec<HostCallForm>;
+    let forms: &[HostCallForm] = if host.is_empty() {
+        &reserved
+    } else if reserved.is_empty() {
+        &host
+    } else {
+        both = reserved.iter().cloned().chain(host).collect();
+        &both
+    };
     // No signature matches as written: the cheapest implicit argument coercions select among the
     // reserved and host overloads (arg-coercion.md §4) — sqrt(2) takes sqrt(decimal), sin(1)
     // sin(float), a host f(i64) an i32 argument.
     if let Some(r) = resolve_coerced_call_with(
-        scope, name, args, &forms, false, &mut rargs, &tys, agg, params,
+        scope, name, args, forms, false, &mut rargs, &tys, agg, params,
     )? {
         return Ok(r);
     }
@@ -417,7 +540,7 @@ pub(crate) fn match_scalar_call(
     // PostgreSQL types them (functions.md §9.1): sha256('abc') reads 'abc' as bytea input.
     if let Some(literals) = bare_string_literals(args)
         && let Some(r) = resolve_host_literal_call(
-            scope, name, args, &forms, rargs, &tys, &literals, false, agg, params,
+            scope, name, args, forms, rargs, &tys, &literals, false, agg, params,
         )?
     {
         return Ok(r);
@@ -485,7 +608,9 @@ mod tests {
                     .unwrap_or_else(|| panic!("{}({}): no row kernel", o.name, names()));
                 let found: Vec<&HostFunction> = entries
                     .iter()
-                    .filter(|e| e.name == o.name && entry_admits_exactly(e, &tys))
+                    .filter(|e| {
+                        e.name == o.name && entry_admits_exactly(ReservedView::decl(e), &tys)
+                    })
                     .map(|e| &**e)
                     .collect();
                 assert_eq!(
@@ -525,7 +650,7 @@ mod tests {
                     continue;
                 }
                 assert_eq!(
-                    reserved_result(e, &tys),
+                    reserved_result(ReservedView::decl(e), &tys),
                     scalar_result_type(o.result, &tys),
                     "{}({}): result",
                     o.name,

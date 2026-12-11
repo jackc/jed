@@ -569,8 +569,8 @@ import {
 import { aggregateTiers, earliestTier, formTiers, type TierOf } from "./component_order.ts";
 import {
   bindReservedCall,
+  callForms as reservedCallForms,
   functionParamNames,
-  functionForms as reservedFunctionForms,
   RESERVED_TIER_RANK,
   reservedExactForm,
 } from "./reserved_functions.ts";
@@ -894,22 +894,19 @@ import {
   HOOK_GENERATE_SERIES,
   HOOK_JSON_EACH,
   HOOK_JSON_ELEMENTS,
+  HOOK_I32RANGE,
+  HOOK_JSON_BUILD,
   HOOK_JSON_IMAGE,
-  HOOK_JSON_OBJECT,
   HOOK_JSON_POPULATE,
   HOOK_JSON_TO_RECORD,
-  HOOK_JSONB_SET,
-  HOOK_JSONPATH,
   HOOK_JSONPATH_SET,
   HOOK_MAKE_DATETIME,
   HOOK_MAKE_INTERVAL,
   HOOK_MOD,
   HOOK_NONE,
-  HOOK_RANGE_CONSTRUCTOR,
   HOOK_REGEXP_SET,
   HOOK_TIMEZONE,
   HOOK_UNNEST,
-  HOOK_VARIADIC_ANY,
   HOOK_WIDTH_BUCKET,
 } from "./resolver_hooks.ts";
 import {
@@ -1118,13 +1115,10 @@ import {
   resolveCollationName,
   resolveDeriv,
   resolveIntOrDecimalPair,
-  resolveJsonObject,
   resolveJsonImage,
-  resolveJsonbSetInsert,
   resolveJsonBehavior,
   resolveJsonPassing,
   resolveJsonpathArgs,
-  resolveJsonpathFn,
   resolveColumnRef,
   resolveProjections,
   resolveWidthBucketArray,
@@ -56052,9 +56046,10 @@ export function resolveFuncCall(
   const hook = reservedOf(scope).scalarHook(lname);
   if (hook !== HOOK_NONE) {
     switch (hook) {
-      // The VARIADIC "any" functions (concat, format, num_nulls, the json builders;
-      // array-functions.md §12).
-      case HOOK_VARIADIC_ANY:
+      // The json builders (array-functions.md §12), VARIADIC "any" functions whose node reads their
+      // arguments' types and whose volatility depends on them. concat, concat_ws, format, num_nulls
+      // and num_nonnulls are signatures (builtin-registration.md §7 step 6c item 4).
+      case HOOK_JSON_BUILD:
         rejectNamed(lname, e.argNames);
         return resolveVariadicFunc(scope, e, ag, params);
       // make_interval, the one named and defaulted function (functions.md §11).
@@ -56075,24 +56070,6 @@ export function resolveFuncCall(
       case HOOK_DATE_TRUNC:
         noNamedNoStar(e);
         return resolveDateTrunc(scope, e, ag, params);
-      // jsonb_set / jsonb_set_lax / jsonb_insert (json-sql-functions.md §2): a jsonb target, a
-      // text[] path (a bare `'{a,b}'` literal adapts, like `#>`), a jsonb new value, an optional
-      // boolean flag and (jsonb_set_lax) an optional null_value_treatment text, with PostgreSQL's
-      // parameter names, so named notation works.
-      case HOOK_JSONB_SET: {
-        if (e.star) throw starArgument();
-        const mode: PathSetMode = lname === "jsonb_insert" ? "insert" : "set";
-        return resolveJsonbSetInsert(
-          scope,
-          lname,
-          mode,
-          lname === "jsonb_set_lax",
-          e.args,
-          e.argNames,
-          ag,
-          params,
-        );
-      }
       // The JSON-image functions (json-sql-functions.md §2.2), which carry their argument's static
       // type to evaluation (a composite's field names key its members): row_to_json takes any
       // composite; JSON_SCALAR(expr) is PostgreSQL's JSCTOR_JSON_SCALAR, the same conversion as
@@ -56100,30 +56077,10 @@ export function resolveFuncCall(
       case HOOK_JSON_IMAGE:
         noNamedNoStar(e);
         return resolveJsonImage(scope, lname as JsonImageFunc, e.args, ag, params);
-      // json_object / jsonb_object (json-sql-functions.md §2): an object from one text[] of
-      // alternating keys and values, or two text[] (keys, values).
-      case HOOK_JSON_OBJECT:
-        noNamedNoStar(e);
-        return resolveJsonObject(scope, lname, lname === "json_object", e.args, ag, params);
-      // The scalar jsonpath query functions (jsonpath.md §5): `(target jsonb, path jsonpath [, vars
-      // jsonb [, silent boolean]])` and their _tz forms.
-      case HOOK_JSONPATH: {
-        if (e.star) throw starArgument();
-        const tz = lname.endsWith("_tz");
-        const base = tz ? lname.slice(0, -3) : lname;
-        const kind: JsonPathFnKind =
-          base === "jsonb_path_exists"
-            ? "exists"
-            : base === "jsonb_path_query_first"
-              ? "queryFirst"
-              : base === "jsonb_path_match"
-                ? "match"
-                : "queryArray";
-        return resolveJsonpathFn(scope, lname, kind, tz, e.args, e.argNames, ag, params);
-      }
-      // A range constructor (range-functions.md §2): a call whose name is a range type's name or
-      // alias, with a concrete range result and its bounds coerced to the element.
-      case HOOK_RANGE_CONSTRUCTOR:
+      // i32range / int4range (range-functions.md §2): the other range constructors are
+      // signatures (builtin-registration.md §7 step 6c item 4); the integer family slot would type a
+      // bare $N i64 where PostgreSQL's int4range(int4, int4) types it i32.
+      case HOOK_I32RANGE:
         rejectNamed(lname, e.argNames);
         return resolveRangeCtor(scope, e, ag, params);
       // `gcd(a, b)` / `lcm(a, b)` with the integer promotion the arithmetic operators do (an
@@ -56231,12 +56188,17 @@ export function resolveFuncCall(
       const names = functionParamNames(reservedOf(scope), lname);
       if (names !== null) {
         const placed = placeNamedArgs(lname, names, e.args, e.argNames);
-        const positional: Expr[] = [];
-        for (const a of placed) {
-          if (a === null) throw noFuncOverload(lname); // a parameter left out
-          positional.push(a);
+        if (placed.includes(null)) {
+          // A parameter left out: a registration's default fills it, the call matched in its named
+          // form (callForms); with none it is 42883.
+          return resolveScalarFunc(scope, e, ag, params);
         }
-        return resolveScalarFunc(scope, { name: e.name, args: positional, star: e.star }, ag, params);
+        return resolveScalarFunc(
+          scope,
+          { name: e.name, args: placed as Expr[], star: e.star },
+          ag,
+          params,
+        );
       }
     }
     // Another built-in scalar row has no parameter names, so a call in named notation reaches the
@@ -56683,7 +56645,13 @@ export function f64ToMicros(secs: number): bigint {
 // overload is picked by the argument families; no match is 42883. spec/design/functions.md §9.
 export function resolveScalarFunc(
   scope: Scope,
-  e: { name: string; args: Expr[]; star: boolean },
+  e: {
+    name: string;
+    args: Expr[];
+    star: boolean;
+    argNames?: (string | null)[];
+    variadic?: boolean;
+  },
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
@@ -56706,7 +56674,17 @@ export function resolveScalarFunc(
   // The reserved registrations of the name (every catalog row an engine kernel implements,
   // registered through registerFunction) and the host functions' forms, through the host signature
   // matcher (builtin-registration.md §7 step 6c item 3).
-  return matchScalarCall(scope, e.name, e.args, rargs, tys, ag, params);
+  return matchScalarCall(
+    scope,
+    e.name,
+    e.args,
+    e.argNames ?? null,
+    e.variadic === true,
+    rargs,
+    tys,
+    ag,
+    params,
+  );
 }
 
 // matchScalarCall resolves a scalar function call of resolved arguments rargs, of types tys, through
@@ -56721,28 +56699,53 @@ function matchScalarCall(
   scope: Scope,
   name: string,
   args: Expr[],
+  names: (string | null)[] | null,
+  variadic: boolean,
   rargs: RExpr[],
   tys: ResolvedType[],
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
   const reg = hostRegistryOf(scope);
-  const reserved = reservedFunctionForms(reservedTierOf(reg), name, tys.length);
+  const reserved = reservedCallForms(reservedTierOf(reg), name, tys.length, names, variadic);
   const k = reservedExactForm(reserved, tys);
   if (k >= 0) {
-    return bindReservedCall(scope, name, reserved[k]!.entry!, args, rargs, tys, null, ag, params);
+    return bindReservedCall(scope, name, reserved[k]!, args, rargs, tys, null, ag, params, variadic);
   }
-  let forms = callForms(reg, name, tys.length, null, false);
+  let forms = callForms(reg, name, tys.length, names, variadic);
   const exact = hostExactSigMatch(formSigs(forms), formIndexes(forms), tys);
   if (exact !== null) {
     return finishHostCall(scope, name, forms[exact]!, rargs, null, false, params, args);
   }
   if (reserved.length > 0) forms = [...reserved, ...forms];
-  const coerced = resolveCoercedCallWith(scope, name, forms, false, args, rargs, tys, ag, params);
+  const coerced = resolveCoercedCallWith(
+    scope,
+    name,
+    forms,
+    false,
+    args,
+    rargs,
+    tys,
+    ag,
+    params,
+    variadic,
+  );
   if (coerced !== null) return coerced;
   const literals = bareStringLiterals(args);
   if (literals !== null) {
-    const r = resolveHostLiteralCall(scope, name, forms, false, args, rargs, tys, literals, ag, params);
+    const r = resolveHostLiteralCall(
+      scope,
+      name,
+      forms,
+      false,
+      args,
+      rargs,
+      tys,
+      literals,
+      ag,
+      params,
+      variadic,
+    );
     if (r !== null) return r;
   }
   throw noFuncOverload(name);
@@ -56920,6 +56923,7 @@ function resolveCoercedCallWith(
   tys: ResolvedType[],
   ag: AggCtx,
   params: ParamTypes,
+  variadic = false,
 ): { node: RExpr; type: ResolvedType } | null {
   const chosen = matchCoerced(
     scope,
@@ -56938,8 +56942,10 @@ function resolveCoercedCallWith(
   );
   if (chosen === null) return null;
   params.operatorCost = chosen.score;
-  const e = forms[chosen.host]!.entry;
-  if (e !== undefined) return bindReservedCall(scope, name, e, args, rargs, tys, null, ag, params);
+  const form = forms[chosen.host]!;
+  if (form.entry !== undefined) {
+    return bindReservedCall(scope, name, form, args, rargs, tys, null, ag, params, variadic);
+  }
   return finishHostCall(scope, name, forms[chosen.host]!, rargs, chosen.call, op, params, args);
 }
 
@@ -57156,6 +57162,7 @@ export function resolveHostLiteralCall(
   literals: boolean[],
   ag: AggCtx,
   params: ParamTypes,
+  variadic = false,
 ): { node: RExpr; type: ResolvedType } | null {
   if (forms.length === 0) return null;
   const m = matchHostLiteral(
@@ -57175,8 +57182,10 @@ export function resolveHostLiteralCall(
     formTiers(forms),
   );
   if (m === null) return null;
-  const e = forms[m.id]!.entry;
-  if (e !== undefined) return bindReservedCall(scope, name, e, args, rargs, tys, literals, ag, params);
+  const form = forms[m.id]!;
+  if (form.entry !== undefined) {
+    return bindReservedCall(scope, name, form, args, rargs, tys, literals, ag, params, variadic);
+  }
   return finishHostCall(scope, name, forms[m.id]!, rargs, m.call, op, params, args);
 }
 

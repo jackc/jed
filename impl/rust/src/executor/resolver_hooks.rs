@@ -15,16 +15,13 @@ use crate::kernels_gen::RESOLVER_HOOK_ROWS;
 /// A resolver hook's hand-written resolver: one variant per kernels.toml `[[resolver_hook]]` row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ResolverHook {
-    VariadicAny,
+    JsonBuild,
     MakeInterval,
     MakeDatetime,
     Timezone,
     DateTrunc,
-    JsonbSet,
     JsonImage,
-    JsonObject,
-    Jsonpath,
-    RangeConstructor,
+    I32Range,
     GcdLcm,
     WidthBucket,
     Mod,
@@ -41,17 +38,14 @@ pub(crate) enum ResolverHook {
 
 impl ResolverHook {
     /// Every hook, in kernels.toml order.
-    const ALL: [ResolverHook; 21] = [
-        Self::VariadicAny,
+    const ALL: [ResolverHook; 18] = [
+        Self::JsonBuild,
         Self::MakeInterval,
         Self::MakeDatetime,
         Self::Timezone,
         Self::DateTrunc,
-        Self::JsonbSet,
         Self::JsonImage,
-        Self::JsonObject,
-        Self::Jsonpath,
-        Self::RangeConstructor,
+        Self::I32Range,
         Self::GcdLcm,
         Self::WidthBucket,
         Self::Mod,
@@ -68,16 +62,13 @@ impl ResolverHook {
     /// The hook's kernels.toml name.
     fn name(self) -> &'static str {
         match self {
-            Self::VariadicAny => "resolve_variadic_any",
+            Self::JsonBuild => "resolve_json_build",
             Self::MakeInterval => "resolve_make_interval",
             Self::MakeDatetime => "resolve_make_datetime",
             Self::Timezone => "resolve_timezone",
             Self::DateTrunc => "resolve_date_trunc",
-            Self::JsonbSet => "resolve_jsonb_set",
             Self::JsonImage => "resolve_json_image",
-            Self::JsonObject => "resolve_json_object",
-            Self::Jsonpath => "resolve_jsonpath",
-            Self::RangeConstructor => "resolve_range_constructor",
+            Self::I32Range => "resolve_i32range",
             Self::GcdLcm => "resolve_gcd_lcm",
             Self::WidthBucket => "resolve_width_bucket",
             Self::Mod => "resolve_mod",
@@ -185,9 +176,10 @@ pub(crate) fn run_scalar_hook(
     params: &mut ParamTypes,
 ) -> Option<Result<(RExpr, ResolvedType)>> {
     Some(match hook {
-        // The VARIADIC "any" functions (concat, format, num_nulls, the json builders;
-        // array-functions.md §12).
-        ResolverHook::VariadicAny => reject_named(name, arg_names)
+        // The json builders (array-functions.md §12), VARIADIC "any" functions whose node reads
+        // their arguments' types and whose volatility depends on them. concat, concat_ws, format,
+        // num_nulls and num_nonnulls are signatures (builtin-registration.md §7 step 6c item 4).
+        ResolverHook::JsonBuild => reject_named(name, arg_names)
             .and_then(|()| resolve_variadic_func(scope, name, args, star, variadic, agg, params)),
         // make_interval is the one named/defaulted function (functions.md §11).
         ResolverHook::MakeInterval => {
@@ -208,17 +200,11 @@ pub(crate) fn run_scalar_hook(
         // the zone argument is taken only over a timestamptz.
         ResolverHook::DateTrunc => no_named_no_star(name, arg_names, star)
             .and_then(|()| resolve_date_trunc(scope, args, agg, params)),
-        ResolverHook::JsonbSet => hook_jsonb_set(scope, name, args, arg_names, star, agg, params),
         ResolverHook::JsonImage => hook_json_image(scope, name, args, arg_names, star, agg, params),
-        // json_object / jsonb_object (json-sql-functions.md §2): an object from one text[] of
-        // alternating keys and values, or two text[] (keys, values).
-        ResolverHook::JsonObject => no_named_no_star(name, arg_names, star).and_then(|()| {
-            resolve_json_object(scope, name, name == "json_object", args, agg, params)
-        }),
-        ResolverHook::Jsonpath => hook_jsonpath(scope, name, args, arg_names, star, agg, params),
-        // A range constructor (range-functions.md §2): a call whose name is a range type's name or
-        // alias, with a concrete range result and its bounds coerced to the element.
-        ResolverHook::RangeConstructor => no_named_no_star(name, arg_names, star)
+        // i32range / int4range (range-functions.md §2): the rows' integer family slot types a bare
+        // $N i64 where PostgreSQL's int4range(int4, int4) and this resolver type it i32. The other
+        // range constructors are signatures (builtin-registration.md §7 step 6c item 4).
+        ResolverHook::I32Range => no_named_no_star(name, arg_names, star)
             .and_then(|()| resolve_range_ctor(scope, name, args, agg, params)),
         // `gcd(a, b)` / `lcm(a, b)` with the integer promotion the arithmetic operators do (an
         // integer pair → the promoted integer, a decimal operand → numeric). Two arguments only.
@@ -261,31 +247,6 @@ pub(crate) fn run_scalar_hook(
     })
 }
 
-/// jsonb_set / jsonb_set_lax / jsonb_insert (json-sql-functions.md §2): a jsonb target, a text[]
-/// path (a bare `'{a,b}'` literal adapts, like `#>`), a jsonb new value, an optional boolean flag
-/// and (jsonb_set_lax) an optional null_value_treatment text, with PostgreSQL's parameter names, so
-/// named notation works.
-fn hook_jsonb_set(
-    scope: &Scope,
-    name: &str,
-    args: &[Expr],
-    arg_names: Option<&[Option<String>]>,
-    star: bool,
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
-    if star {
-        return Err(star_argument());
-    }
-    let mode = if name == "jsonb_insert" {
-        json::PathSetMode::Insert
-    } else {
-        json::PathSetMode::Set
-    };
-    let lax = name == "jsonb_set_lax";
-    resolve_jsonb_set_insert(scope, name, mode, lax, args, arg_names, agg, params)
-}
-
 /// The JSON-image functions (json-sql-functions.md §2.2), which carry their argument's static type to
 /// evaluation (a composite's field names key its members): row_to_json takes any composite;
 /// `JSON_SCALAR(expr)` is PostgreSQL's JSCTOR_JSON_SCALAR, the same conversion as to_json.
@@ -308,32 +269,6 @@ fn hook_json_image(
         _ => unreachable!("BUG: resolve_json_image registered for {name}"),
     };
     resolve_json_image(scope, func, args, agg, params)
-}
-
-/// The scalar jsonpath query functions (jsonpath.md §5): `(target jsonb, path jsonpath [, vars jsonb
-/// [, silent boolean]])` and their `_tz` forms.
-fn hook_jsonpath(
-    scope: &Scope,
-    name: &str,
-    args: &[Expr],
-    arg_names: Option<&[Option<String>]>,
-    star: bool,
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
-    if star {
-        return Err(star_argument());
-    }
-    let base = name.strip_suffix("_tz").unwrap_or(name);
-    let kind = match base {
-        "jsonb_path_exists" => JsonPathFnKind::Exists,
-        "jsonb_path_query_first" => JsonPathFnKind::QueryFirst,
-        "jsonb_path_match" => JsonPathFnKind::Match,
-        "jsonb_path_query_array" => JsonPathFnKind::QueryArray,
-        _ => unreachable!("BUG: resolve_jsonpath registered for {name}"),
-    };
-    let tz = base.len() != name.len();
-    resolve_jsonpath_fn(scope, name, kind, tz, args, arg_names, agg, params)
 }
 
 // --- the set-returning hooks ------------------------------------------------------------------

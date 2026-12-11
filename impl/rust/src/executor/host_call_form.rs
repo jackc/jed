@@ -166,7 +166,7 @@ pub(crate) struct HostCallForm<'a> {
     /// The parameter of each call argument, `None` when the k-th argument is the k-th parameter.
     params: Option<Vec<usize>>,
     /// The trailing arguments a spread variadic parameter collects (0: not spread).
-    nvargs: usize,
+    pub(crate) nvargs: usize,
     /// The parameters left to their defaults.
     ndargs: usize,
     /// The form stands for two functions whose forms the call cannot tell apart (PostgreSQL's
@@ -174,7 +174,7 @@ pub(crate) struct HostCallForm<'a> {
     ambiguous: bool,
     /// The call passes the variadic parameter as one array with the VARIADIC keyword
     /// (`HostContext::variadic`, extensibility.md §4.2.8).
-    keyword: bool,
+    pub(crate) keyword: bool,
     /// The form's function's tier (builtin-registration.md D1): its component's place, or
     /// [`FILE_TIER`](crate::extension::FILE_TIER) for a database's function definition
     /// (executor/funcdef.rs); for an operator's form, the operator's own component.
@@ -205,12 +205,12 @@ impl HostCallForm<'static> {
 
 impl<'a> HostCallForm<'a> {
     /// A form that passes the call's arguments to the parameters as written.
-    fn identity(&self) -> bool {
+    pub(crate) fn identity(&self) -> bool {
         self.params.is_none() && self.nvargs == 0 && self.ndargs == 0
     }
 
     /// The parameter call argument `k` reaches.
-    fn param_of(&self, k: usize) -> usize {
+    pub(crate) fn param_of(&self, k: usize) -> usize {
         match &self.params {
             Some(p) => p[k],
             None => k,
@@ -356,7 +356,7 @@ pub(crate) fn call_forms_of<'a>(
 }
 
 /// [`call_forms`] for one function: its form for the call, `None` when it cannot take it.
-fn call_form<'a>(
+pub(crate) fn call_form<'a>(
     f: &'a HostFunction,
     id: usize,
     nargs: usize,
@@ -469,7 +469,7 @@ fn call_form<'a>(
 /// Append `form` to `forms`, or, when an earlier form has the same call-order slots, keep the one
 /// that passes the call as declared over a variadic spread, or else mark the earlier form ambiguous
 /// and drop `form` (PostgreSQL's `FuncnameGetCandidates`).
-fn add_call_form<'a>(forms: &mut Vec<HostCallForm<'a>>, form: HostCallForm<'a>) {
+pub(crate) fn add_call_form<'a>(forms: &mut Vec<HostCallForm<'a>>, form: HostCallForm<'a>) {
     let key = form.key();
     for earlier in forms.iter_mut() {
         if earlier.key() != key {

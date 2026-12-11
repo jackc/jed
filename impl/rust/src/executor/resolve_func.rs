@@ -242,7 +242,7 @@ pub(crate) fn resolve_host_overloaded_call(
             );
         }
         reject_named(name, arg_names)?;
-        return resolve_scalar_func(scope, name, args, star, agg, params);
+        return resolve_scalar_func(scope, name, args, None, variadic, star, agg, params);
     }
     let err = match first {
         Err(err) if is_operator_mismatch(&err) => err,
@@ -466,7 +466,7 @@ fn resolve_func_call_dispatch(
             );
         }
         reject_named(&lname, arg_names)?;
-        return resolve_scalar_func(scope, &lname, args, star, agg, params);
+        return resolve_scalar_func(scope, &lname, args, None, variadic, star, agg, params);
     }
     Err(EngineError::new(
         SqlState::UndefinedFunction,
@@ -478,8 +478,9 @@ fn resolve_func_call_dispatch(
 /// A call in named notation of a reserved function whose registration declares parameter names
 /// `names` (make_date(year, month, day)), as its catalog row always took one: the arguments placed by
 /// name ([`place_named_args`]: 42883 for an unknown name, 42601 for a positional argument after a
-/// named one), a parameter left out 42883, then resolved as a positional call
-/// (builtin-registration.md §7 step 6c item 4). Its own never-inlined frame, off the recursive path.
+/// named one), then resolved as a positional call; a call leaving a parameter out is matched in its
+/// named form, which a registration's defaults fill (42883 with none; builtin-registration.md §7
+/// step 6c item 4). Its own never-inlined frame, off the recursive path.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn resolve_named_reserved_call(
@@ -494,9 +495,11 @@ fn resolve_named_reserved_call(
 ) -> Result<(RExpr, ResolvedType)> {
     let placed = place_named_args(name, names, args, arg_names)?;
     let Some(positional) = placed.into_iter().collect::<Option<Vec<Expr>>>() else {
-        return Err(no_func_overload(name)); // a parameter left out
+        // A parameter left out: a registration's default fills it, the call matched in its named
+        // form (`ReservedTier::call_forms`).
+        return resolve_scalar_func(scope, name, args, arg_names, false, star, agg, params);
     };
-    resolve_scalar_func(scope, name, &positional, star, agg, params)
+    resolve_scalar_func(scope, name, &positional, None, false, star, agg, params)
 }
 
 /// Resolve `regexp_replace`/`regexp_match` (regex.md §8) and the Oracle-compat `regexp_like`/
@@ -954,14 +957,18 @@ pub(crate) fn f64_to_micros(secs: f64) -> Result<i64> {
 /// Resolve a scalar-function call (abs/round) into a per-row `ScalarFunc` node. Unlike an
 /// aggregate it is legal in any context, so its arguments resolve in the SAME `agg` context
 /// (a nested aggregate is still collected in a projection and 42803 in WHERE). The overload is
-/// picked by the argument families; no match is 42883. spec/design/functions.md §9. Its own
-/// never-inlined frame: [`resolve_func_call_dispatch`] is on the recursive path of nested calls
-/// (cost.md §7.1).
+/// picked by the argument families; no match is 42883. spec/design/functions.md §9. The call's
+/// notation (`arg_names`, the VARIADIC keyword `variadic`) selects the call forms it is matched in
+/// (extensibility.md §4.2.7). Its own never-inlined frame: [`resolve_func_call_dispatch`] is on the
+/// recursive path of nested calls (cost.md §7.1).
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(crate) fn resolve_scalar_func(
     scope: &Scope,
     name: &str, // the exact (folded) name
     args: &[Expr],
+    arg_names: Option<&[Option<String>]>,
+    variadic: bool,
     star: bool,
     agg: &mut AggCtx,
     params: &mut ParamTypes,
@@ -983,7 +990,9 @@ pub(crate) fn resolve_scalar_func(
     // The reserved registrations of the name (every catalog row an engine kernel implements,
     // registered through `register_function`) and the host functions' forms, through the host
     // signature matcher (builtin-registration.md §7 step 6c item 3).
-    match_scalar_call(scope, name, args, rargs, tys, agg, params)
+    match_scalar_call(
+        scope, name, args, arg_names, variadic, rargs, tys, agg, params,
+    )
 }
 
 /// Resolve each argument with no hint ([`resolve_arg`]), in a small frame: it is on the recursive
@@ -1049,12 +1058,12 @@ pub(crate) fn resolve_host_literal_call(
     else {
         return Ok(None);
     };
-    if let Some(e) = forms[k].entry {
+    if forms[k].entry.is_some() {
         return bind_reserved_call(
             scope,
             name,
             args,
-            e,
+            &forms[k],
             rargs,
             tys.to_vec(),
             Some(literals),
@@ -1575,8 +1584,9 @@ pub(crate) fn resolve_coerced_call_with(
     let rargs = std::mem::take(rargs);
     let k = chosen.host;
     params.operator_cost = i64::from(chosen.score);
-    if let Some(e) = forms[k].entry {
-        return bind_reserved_call(scope, name, args, e, rargs, tys, None, agg, params).map(Some);
+    if forms[k].entry.is_some() {
+        return bind_reserved_call(scope, name, args, &forms[k], rargs, tys, None, agg, params)
+            .map(Some);
     }
     finish_host_call(scope, name, &forms[k], rargs, chosen.call, op, params).map(Some)
 }
@@ -1826,12 +1836,12 @@ pub(crate) fn variadic_not_array() -> EngineError {
     )
 }
 
-/// Resolve a VARIADIC scalar-function call (num_nulls / num_nonnulls — array-functions.md §12).
-/// The lone catalog row's last parameter is variadic; the call is EITHER a spread of trailing
-/// arguments OR (with the `VARIADIC` keyword) a single array passed directly. Non-strict
-/// (`null = "none"`): the resolved node carries no blanket NULL short-circuit. Builds an
-/// `RExpr::Variadic` node; the result type is the catalog `result` (i32 here), independent of
-/// the arguments.
+/// Resolve a json builder call (json[b]_build_array / json[b]_build_object, the resolve_json_build
+/// hook — array-functions.md §12). The lone catalog row's last parameter is VARIADIC `"any"`; the
+/// call is EITHER a spread of trailing arguments OR (with the `VARIADIC` keyword) a single array
+/// passed directly. Non-strict (`null = "none"`). Builds an `RExpr::JsonBuild` node, which reads its
+/// arguments' types; the result type is the catalog `result` (json / jsonb). concat, concat_ws,
+/// format, num_nulls and num_nonnulls are signatures (builtin-registration.md §7 step 6c item 4).
 pub(crate) fn resolve_variadic_func(
     scope: &Scope,
     name: &str, // the exact (folded) name
@@ -1893,13 +1903,12 @@ pub(crate) fn resolve_variadic_func(
             rtys.push(t);
         }
     } else {
-        // Spread form: at least `k` args (so a variadic function needs ≥1 variadic arg —
-        // num_nulls() is 42883). The json builders and `format` are the exceptions: a ZERO-arg
-        // spread is valid (json_build_array() → [], format('x') — PostgreSQL's one-argument
-        // format(text) row), so their floor is the fixed-param count (k-1). The fixed params match
-        // their concrete families; every argument from the variadic slot onward matches the
-        // variadic element family ("any" ⇒ all).
-        let min_args = if json_build_classify(name).is_some() || name == "format" {
+        // Spread form: at least `k` args (so a variadic function needs ≥1 variadic arg). The json
+        // builders are the exception: a ZERO-arg spread is valid (json_build_array() → []), so
+        // their floor is the fixed-param count (k-1). The fixed params match their concrete
+        // families; every argument from the variadic slot onward matches the variadic element
+        // family ("any" ⇒ all).
+        let min_args = if json_build_classify(name).is_some() {
             k - 1
         } else {
             k
@@ -1938,32 +1947,20 @@ pub(crate) fn resolve_variadic_func(
     }
 
     let result = scalar_result_type(desc.result, &[]);
-    // Catalog volatility is persisted-index admission data (concat / concat_ws / format are STABLE,
-    // as in PostgreSQL — index-dependencies.md).
+    // Catalog volatility is persisted-index admission data (index-dependencies.md).
     params.nonimmutable |= desc.volatility != "immutable";
     params.attempt_unsafe |= desc.volatility == "volatile";
-    // The json/jsonb builders share the spread/array-form validation above but their own eval node
-    // and a json/jsonb result; the count functions (num_nulls/num_nonnulls) keep RExpr::Variadic.
-    if let Some((kind, json)) = json_build_classify(name) {
-        // A timestamptz argument renders in the session zone (json-sql-functions.md §2.2).
-        params.nonimmutable |= rtys.iter().any(ResolvedType::contains_timestamptz);
-        return Ok((
-            RExpr::JsonBuild {
-                kind,
-                json,
-                args: rargs,
-                array_form: variadic,
-                tys: rtys,
-            },
-            resolved_type_of(result),
-        ));
-    }
+    let (kind, json) =
+        json_build_classify(name).expect("resolve_json_build types the json builders");
+    // A timestamptz argument renders in the session zone (json-sql-functions.md §2.2).
+    params.nonimmutable |= rtys.iter().any(ResolvedType::contains_timestamptz);
     Ok((
-        RExpr::Variadic {
-            func: variadic_func_id(name),
+        RExpr::JsonBuild {
+            kind,
+            json,
             args: rargs,
             array_form: variadic,
-            immutable: desc.volatility == "immutable",
+            tys: rtys,
         },
         resolved_type_of(result),
     ))

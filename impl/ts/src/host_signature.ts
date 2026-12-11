@@ -370,16 +370,20 @@ export function resolveGenericSignature(
 // family slots, and a concrete scalar, promoted or same_as_input result. While jed's own
 // registrations seed (reserved: the polymorphic operator rows' functions, array_cat, range_union, …),
 // a polymorphic slot and result are also taken, each meeting only the contract slot of the same
-// pseudo-type, and a fixed container result (string_to_array → text[]), meeting the contract result
-// naming that type (engine_kernel.ts resolveEngineKernel); a host's function naming a kernel may not
-// take one yet.
+// pseudo-type, and a fixed container slot or result (jsonb_set's text[] path, string_to_array →
+// text[]), meeting the contract slot naming that type (engine_kernel.ts resolveEngineKernel); a
+// host's function naming a kernel may not take one yet.
 function engineKernelSignature(
   slots: readonly HostSlot[],
   rule: HostResultRule,
   reserved: boolean,
 ): boolean {
   for (const sl of slots) {
-    if (!concreteScalar(sl) && sl.kind !== "family" && !(reserved && slotPolymorphic(sl))) {
+    if (
+      !concreteScalar(sl) &&
+      sl.kind !== "family" &&
+      !(reserved && (slotPolymorphic(sl) || sl.ctype !== null))
+    ) {
       return false;
     }
   }

@@ -2124,7 +2124,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           `engineKernelSignature`, `resolveEngineKernel`, `bindReservedCall`; verify.rb accepts an
           array of a scalar id as a builtin entry's result). `array_positions` (`i32[]`),
           `string_to_array` (both forms), `regexp_match` and `regexp_split_to_array` (both forms,
-          `text[]`) register through it, and the Go-only narrowed hook rows that kept them
+          `text[]`) register through it, and the narrowed hook rows that kept them
           (`resolve_array_positions`, `resolve_string_to_array`, `resolve_regexp_array`) are gone.
           Their cross-checks differ only in the classes the rest of their hooks' names did:
           `array_positions` 288 of 4,460 calls (a string literal read as the bound array type,
@@ -2146,7 +2146,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           rule unchanged). 13,524 calls (15,144 with host types) differ only where a non-text
           argument in a text slot is PostgreSQL's `42883` (oracle: `regexp_replace(smallint,
           unknown, unknown)` does not exist) where the hook gave `42804` (9,009).
-        - **Call forms in the reserved tier** (Go): a reserved registration now takes a call beyond
+        - **Call forms in the reserved tier** (Go, TypeScript, Rust): a reserved registration now takes a call beyond
           its parameter count as written, as a host function does (extensibility.md §4.2.7):
           `reservedTier.callForms` expands a VARIADIC registration's spread and VARIADIC-keyword
           forms, a registration's defaults and its named notation into call forms (positional ones
@@ -2155,8 +2155,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           for the kernel (`layoutReservedArgs`: a named argument at its parameter, an omitted one's
           default as a constant; a VARIADIC `"any"` spread passes each argument as its own, and the
           keyword's operand must be an array, `42804`). An `"any"` slot binds no type variable.
-        - **`resolve_variadic_any` retired (Go)** but for the json builders (a Go-only hook row
-          `resolve_json_build`: class B, their node reads the arguments' types and a timestamptz
+        - **`resolve_variadic_any` retired (Go, TypeScript, Rust)** but for the json builders (a hook
+          row of their own, `resolve_json_build`: class B, their node reads the arguments' types and a timestamptz
           argument makes the call stable). `concat(VARIADIC "any")`, `concat_ws(text, VARIADIC
           "any")`, `format(text, VARIADIC "any")`, `num_nulls` and `num_nonnulls` register through
           the `any_*` kernels (`gen_kernels.rb` emits `WithVariadic`), and PostgreSQL's one-argument
@@ -2166,7 +2166,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           a host argument whose implicit cast reaches `text` fills the separator or format string
           (`concat_ws(dual_col, 1)` resolves, as PostgreSQL's implicit cast does) where the hook gave
           `42883`.
-        - **Typed defaults and fixed container slots** (Go): a catalog row's `arg_defaults` entry
+        - **Typed defaults and fixed container slots** (Go, TypeScript, Rust): a catalog row's `arg_defaults` entry
           is a literal read by its parameter's type (an integer, `true` / `false`, or a quoted
           string: `'{}'` for a jsonb, `'use_json_null'` for a text), emitted as
           `WithDefaults(reservedDefault(type, literal))`; and a scalar function row's
@@ -2176,7 +2176,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           (`'{a,b}'`, a malformed one `22P02` at its position), a bare NULL is a NULL of it. A
           built-in type with no scalar (`jsonb`, `jsonpath`) fills its own generic slot exactly. A
           named call leaving a defaulted parameter out matches the registration's named form.
-        - **`resolve_jsonb_set`, `resolve_json_object` and `resolve_jsonpath` retired (Go).**
+        - **`resolve_jsonb_set`, `resolve_json_object` and `resolve_jsonpath` retired (Go,
+          TypeScript, Rust).**
           `jsonb_set`, `jsonb_set_lax`, `jsonb_insert`, `json_object` / `jsonb_object` (one and two
           `text[]`) and the eight scalar jsonpath functions are catalog rows with PostgreSQL's
           parameter names and defaults, each over a kernel whose binder builds the hook's node. The
@@ -2188,10 +2189,11 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           message is the matcher's rather than the hook's "right argument must be text[]" (3,536
           (4,070) and 102 (111)). `jsonb_set(*)` is `42883`, as PostgreSQL and every other
           function, where the hook gave `42601`.
-        - **`resolve_range_constructor` retired (Go) but for `i32range` / `int4range`.** The range
+        - **`resolve_range_constructor` retired (Go, TypeScript, Rust) but for `i32range` /
+          `int4range`.** The range
           constructors' rows register over the `*_ctor` / `*_ctor_flags` kernels (a fixed range
           result, which verify.rb now admits as a kernel result), PostgreSQL's `int4range` /
-          `int8range` as Go-only rows of their own. The bounds' family slots take what the hook
+          `int8range` as rows of their own. The bounds' family slots take what the hook
           took with no cast node (an integer bound of any width into `numrange` included, the
           kernel coercing it), so no node, cost or EXPLAIN moves. The cross-check over
           `i64range`, `int8range`, `numrange`, `tsrange`, `tstzrange` and `daterange` differs only
@@ -2201,12 +2203,20 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           where the hook gave its `22007` (939; 1,011 with host types); a `char(n)` bounds-flags
           argument takes its implicit cast to `text` (6; oracle: `int8range(1, 5, '[]'::char(3))`
           is `[1,6)`) where the hook gave `42883`; and `tsrange(*)` is `42883`. **`i32range` /
-          `int4range` keep it** (a Go-only hook row, `resolve_i32range`): the row's integer
+          `int4range` keep it** (a hook row of their own, `resolve_i32range`): the row's integer
           family slot types a bare `$N` bound `i64` where PostgreSQL's `int4range(int4, int4)` and
           the hook type it `i32`, and an exact `i32` slot needs the shared rows narrowed (their
           `arg_types`) and turns an `i64` bound's value (or `22003`) into `42883`.
-        - **Not yet reached (Go):** the `FROM` hooks. Rust and TypeScript have retired every hook Go retired through 68a2ac3d2;
-          later retirements are Go-only until ported.
+        - **Ported (2026-12-11):** TypeScript and Rust have retired every hook above (TypeScript's
+          reserved tier's `callForms` memoized per name and argument count, one table for the
+          VARIADIC keyword; Rust's `ReservedTier::call_forms` memoized per name, argument count and
+          keyword up to 32 arguments, built per call past that, a form reaching its registration in
+          call order through `ReservedView`; each core reads the generated rows' `variadic` and
+          `defaults`). Planning a statement of only this batch's names is about +4% in TypeScript
+          and +13% in Rust, almost all in calls whose string literals fail the coercion pass and
+          then take the literal retry (`jsonb_set(j, '{a}', '1')`, about 0.5–0.7 µs a call);
+          accepted, TODO.md's follow-up names it.
+        - **Not yet reached (Go):** the `FROM` hooks.
      5. **Non-role `scalarType` members retire** (§3.6 item 5), one type at a time once no row
         names it as a token: `uuid` and `bytea` first (their `bytes(n)` and `varbytes` carrier jobs
         move to the class), then `json`, `jsonb`, `jsonpath`, `date`, `time`, `timestamp`,

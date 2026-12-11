@@ -673,13 +673,15 @@ end
 
 # rust_reserved_functions is reserved_functions as rustfmt prints its rows (rust_str_slice's lists).
 def rust_reserved_functions
-  reserved_functions.map do |name, args, result, kernel, names|
+  reserved_functions.map do |name, args, result, kernel, names, variadic, defaults|
     ["    ReservedFunctionRow {",
      "        name: \"#{name}\",",
      *rust_str_slice("args", args, 8),
      "        result: \"#{result}\",",
      "        kernel: \"#{kernel}\",",
      *rust_str_slice("param_names", Array(names), 8),
+     "        variadic: #{variadic ? 'true' : 'false'},",
+     *rust_str_slice("defaults", Array(defaults), 8),
      "    },"].join("\n")
   end.join("\n")
 end
@@ -728,7 +730,7 @@ def rust_file
       "        strict: #{k[:strict]},",
       "        traps: #{k[:traps]},",
       "        preserves_equality: #{k[:preserves_equality]},",
-      "        errors: &[#{str_list(k[:errors])}],",
+      *rust_str_slice("errors", k[:errors], 8),
       "        cost_unit: \"#{k[:cost_unit]}\",",
       "        cost: #{k[:cost]},",
       "        result_byte_unit: \"#{k[:byte_unit]}\",",
@@ -865,7 +867,10 @@ def rust_file
     /// catalog.toml function row an engine kernel implements, as the public registration naming
     /// that kernel spells it — its name, argument types (a family slot `family:integer`), result
     /// (`promoted` its family), kernel and the row's parameter names (`make_date(year, month,
-    /// day)`; empty for none), which the registration declares so named notation reaches it.
+    /// day)`; empty for none), which the registration declares so named notation reaches it; whether
+    /// the row is VARIADIC (its last parameter takes a spread or the VARIADIC keyword's array); and
+    /// the row's defaults (catalog.toml `arg_defaults`: an integer, true / false or a 'quoted'
+    /// literal, each read by its parameter's type), so a call may omit them.
     #[derive(Clone, Copy, Debug)]
     pub struct ReservedFunctionRow {
         pub name: &'static str,
@@ -873,6 +878,8 @@ def rust_file
         pub result: &'static str,
         pub kernel: &'static str,
         pub param_names: &'static [&'static str],
+        pub variadic: bool,
+        pub defaults: &'static [&'static str],
     }
 
     /// jed's scalar functions — every catalog.toml function row an engine kernel implements, in
@@ -987,14 +994,21 @@ end
 # ts_reserved_functions is reserved_functions as TypeScript rows, as biome prints them: one line
 # when it fits, else one field per line.
 def ts_reserved_functions
-  reserved_functions.map do |name, args, result, kernel, names|
-    # A row with parameter names declares them (paramNames), so named notation reaches it.
-    named = names ? ", paramNames: [#{str_list(names)}]" : ""
-    one = "  { name: \"#{name}\", args: [#{str_list(args)}], result: \"#{result}\", kernel: \"#{kernel}\"#{named} },"
+  reserved_functions.map do |name, args, result, kernel, names, variadic, defaults|
+    # A row with parameter names declares them (paramNames), so named notation reaches it; a VARIADIC
+    # row its VARIADIC last parameter (variadic); a row with defaults their literals (defaults), each
+    # read by its parameter's type at registration (reserved_functions.ts reservedDefault).
+    extra = ""
+    extra += ", paramNames: [#{str_list(names)}]" if names
+    extra += ", variadic: true" if variadic
+    extra += ", defaults: [#{defaults.map(&:dump).join(', ')}]" if defaults
+    one = "  { name: \"#{name}\", args: [#{str_list(args)}], result: \"#{result}\", kernel: \"#{kernel}\"#{extra} },"
     next one if one.length <= 100
 
     ["  {", "    name: \"#{name}\",", ts_wrapped_list("args", args), "    result: \"#{result}\",",
-     "    kernel: \"#{kernel}\",", *(names ? [ts_wrapped_list("paramNames", names)] : []), "  },"].join("\n")
+     "    kernel: \"#{kernel}\",", *(names ? [ts_wrapped_list("paramNames", names)] : []),
+     *(variadic ? ["    variadic: true,"] : []),
+     *(defaults ? ["    defaults: [#{defaults.map(&:dump).join(', ')}],"] : []), "  },"].join("\n")
   end.join("\n")
 end
 
@@ -1049,7 +1063,7 @@ def ts_file
       "    strict: #{k[:strict]},",
       "    traps: #{k[:traps]},",
       "    preservesEquality: #{k[:preserves_equality]},",
-      "    errors: [#{str_list(k[:errors])}],",
+      ts_wrapped_list("errors", k[:errors]),
       "    costUnit: \"#{k[:cost_unit]}\",",
       "    cost: #{k[:cost]},",
       "    resultByteUnit: \"#{k[:byte_unit]}\",",
@@ -1180,6 +1194,12 @@ def ts_file
       // The row's parameter names (catalog.toml arg_names), which the registration declares so named
       // notation reaches it; absent when it has none.
       readonly paramNames?: readonly string[];
+      // The row is VARIADIC (catalog.toml variadic): its last parameter takes a spread or the VARIADIC
+      // keyword's array; absent otherwise.
+      readonly variadic?: boolean;
+      // The trailing parameters' DEFAULT literals (catalog.toml arg_defaults: an integer, true / false
+      // or a 'quoted' string), each read by its parameter's type; absent when it has none.
+      readonly defaults?: readonly string[];
     }
 
     // The reserved component's scalar function registrations, in catalog order (registered once per

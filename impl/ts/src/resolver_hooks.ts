@@ -19,44 +19,38 @@ import { RANGES } from "./ranges_gen.ts";
 export type ResolverHookId = number;
 
 export const HOOK_NONE = 0;
-export const HOOK_VARIADIC_ANY = 1;
+export const HOOK_JSON_BUILD = 1;
 export const HOOK_MAKE_INTERVAL = 2;
 export const HOOK_MAKE_DATETIME = 3;
 export const HOOK_TIMEZONE = 4;
 export const HOOK_DATE_TRUNC = 5;
-export const HOOK_JSONB_SET = 6;
-export const HOOK_JSON_IMAGE = 7;
-export const HOOK_JSON_OBJECT = 8;
-export const HOOK_JSONPATH = 9;
-export const HOOK_RANGE_CONSTRUCTOR = 10;
-export const HOOK_GCD_LCM = 11;
-export const HOOK_WIDTH_BUCKET = 12;
-export const HOOK_MOD = 13;
+export const HOOK_JSON_IMAGE = 6;
+export const HOOK_I32RANGE = 7;
+export const HOOK_GCD_LCM = 8;
+export const HOOK_WIDTH_BUCKET = 9;
+export const HOOK_MOD = 10;
 // The FROM hooks follow; FIRST_SET_HOOK marks them.
-export const HOOK_JSON_TO_RECORD = 14;
-export const HOOK_JSON_POPULATE = 15;
-export const HOOK_UNNEST = 16;
-export const HOOK_GENERATE_SERIES = 17;
-export const HOOK_REGEXP_SET = 18;
-export const HOOK_JSON_EACH = 19;
-export const HOOK_JSON_ELEMENTS = 20;
-export const HOOK_JSONPATH_SET = 21;
+export const HOOK_JSON_TO_RECORD = 11;
+export const HOOK_JSON_POPULATE = 12;
+export const HOOK_UNNEST = 13;
+export const HOOK_GENERATE_SERIES = 14;
+export const HOOK_REGEXP_SET = 15;
+export const HOOK_JSON_EACH = 16;
+export const HOOK_JSON_ELEMENTS = 17;
+export const HOOK_JSONPATH_SET = 18;
 
 // FIRST_SET_HOOK is the first FROM hook's id: an id below it types a call in an expression.
 const FIRST_SET_HOOK = HOOK_JSON_TO_RECORD;
 
 // RESOLVER_HOOK_IDS binds every resolver hook of kernels.toml by name to its resolver's id.
 const RESOLVER_HOOK_IDS: ReadonlyMap<string, ResolverHookId> = new Map([
-  ["resolve_variadic_any", HOOK_VARIADIC_ANY],
+  ["resolve_json_build", HOOK_JSON_BUILD],
   ["resolve_make_interval", HOOK_MAKE_INTERVAL],
   ["resolve_make_datetime", HOOK_MAKE_DATETIME],
   ["resolve_timezone", HOOK_TIMEZONE],
   ["resolve_date_trunc", HOOK_DATE_TRUNC],
-  ["resolve_jsonb_set", HOOK_JSONB_SET],
   ["resolve_json_image", HOOK_JSON_IMAGE],
-  ["resolve_json_object", HOOK_JSON_OBJECT],
-  ["resolve_jsonpath", HOOK_JSONPATH],
-  ["resolve_range_constructor", HOOK_RANGE_CONSTRUCTOR],
+  ["resolve_i32range", HOOK_I32RANGE],
   ["resolve_gcd_lcm", HOOK_GCD_LCM],
   ["resolve_width_bucket", HOOK_WIDTH_BUCKET],
   ["resolve_mod", HOOK_MOD],

@@ -797,7 +797,7 @@ pub(crate) enum RangeSetOp {
 /// [`ScalarFunc`] because they are non-strict (`null = "none"`, like [`ArrayFunc`]) and take either
 /// a spread of arguments or a single array via the `VARIADIC` keyword — the call form is carried on
 /// the [`RExpr::Variadic`] node. Both return `i32`.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum VariadicFunc {
     /// num_nulls(VARIADIC "any") → i32 — the count of NULL arguments (spread form), or of NULL
     /// flattened elements (VARIADIC-array form; a NULL whole-array operand → NULL). Never NULL in

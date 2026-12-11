@@ -1771,25 +1771,9 @@ mod registry_tests {
                 );
                 continue;
             }
-            if is_range_ctor_name(o.name) {
-                // A range constructor (range-functions.md §2): no scalar kernel id — the kernel is
-                // `eval_range_ctor`, reached from the resolver. Its result is a concrete range id.
-                assert!(
-                    crate::range::range_by_name(o.result).is_some(),
-                    "range constructor {} has non-range result code {}",
-                    o.name,
-                    o.result
-                );
-                continue;
-            }
-            if tier.is_variadic_func(o.name) {
-                // A VARIADIC function (array-functions.md §12): the count functions (num_nulls/
-                // num_nonnulls) reach their kernel via `variadic_func_id`; the json builders
-                // (json[b]_build_array/_object) reach theirs via `json_build_classify`. Either way
-                // the result is a concrete scalar id (i32 / json / jsonb).
-                if json_build_classify(o.name).is_none() {
-                    let _ = variadic_func_id(o.name);
-                }
+            if tier.is_variadic_func(o.name) && json_build_classify(o.name).is_some() {
+                // A json builder (json[b]_build_array/_object, array-functions.md §12), typed by its
+                // resolver hook (resolve_json_build): its result is a concrete scalar id.
                 assert!(
                     ScalarType::from_name(o.result).is_some(),
                     "variadic function {} has unhandled result code {}",
@@ -1852,10 +1836,13 @@ mod registry_tests {
                     o.arg_families
                 );
             }
-            // Every function result code is one the interpreter understands: "promoted" or a
-            // literal scalar-type id.
+            // Every function result code is one the interpreter understands: "promoted", a literal
+            // scalar-type id, or a range constructor's range id (range-functions.md §2).
             assert!(
-                o.result == "promoted" || ScalarType::from_name(o.result).is_some(),
+                o.result == "promoted"
+                    || ScalarType::from_name(o.result).is_some()
+                    || (is_range_ctor_name(o.name)
+                        && crate::range::range_by_name(o.result).is_some()),
                 "function {} has unhandled result code {}",
                 o.name,
                 o.result

@@ -27,10 +27,14 @@ import {
   regexFuncNode,
   resolvedToScalar,
   type JsonAggFlags,
+  type JsonPathFnKind,
   type ScalarFuncName,
+  type VariadicFuncName,
   type WindowPlan,
 } from "./executor.ts";
 import type { EnumType } from "./enum_type.ts";
+import type { PathSetMode } from "./json.ts";
+import { elementScalar, rangeByName } from "./range.ts";
 import type { HostFunctionSpec, Volatility } from "./extension.ts";
 import {
   type HostSig,
@@ -178,6 +182,9 @@ export interface KernelCall {
   // resolve (a regular expression compiled once); null off a catalog row's call.
   readonly scope: Scope | null;
   readonly params: ParamTypes | null;
+  // variadic reports a call passing its VARIADIC parameter's array with the VARIADIC keyword; absent
+  // (false) off a registration's call.
+  readonly variadic?: boolean;
 }
 
 // A KernelBinder builds the built-in node that runs a kernel over a call's resolved arguments. Only a
@@ -439,7 +446,80 @@ export const ENGINE_KERNEL_BINDERS: ReadonlyMap<string, KernelBinder> = (() => {
     (func: RegexFuncName, flagsIdx: number): KernelBinder =>
     (c) =>
       regexFuncNode(c.scope!, func, flagsIdx, c.args!, c.params!).node;
+  // variadicFn binds a VARIADIC "any" function kernel to its "variadic" node: the fixed arguments and
+  // then each spread argument, or the array the VARIADIC keyword passed (array-functions.md §12;
+  // builtin-registration.md §7 step 6c item 4).
+  const variadicFn =
+    (func: VariadicFuncName): KernelBinder =>
+    (c) => ({
+      kind: "variadic",
+      func,
+      args: c.args!,
+      arrayForm: c.variadic === true,
+      immutableCall: c.k.volatility === "immutable",
+    });
+  // jsonSet binds jsonb_set / jsonb_set_lax / jsonb_insert to the "jsonSetInsert" node over the
+  // declared parameters, the defaults filled (json-sql-functions.md §2).
+  const jsonSet =
+    (mode: PathSetMode, lax: boolean): KernelBinder =>
+    (c) => ({ kind: "jsonSetInsert", mode, lax, args: c.args! });
+  const jsonObject =
+    (json: boolean): KernelBinder =>
+    (c) => ({ kind: "jsonObjectFromArrays", json, args: c.args! });
+  // jsonpathFn binds a scalar jsonpath query function to its "jsonPathFn" node (jsonpath.md §5):
+  // target, path, vars and silent, a _tz form PostgreSQL's stable twin.
+  const jsonpathFn =
+    (pathFnKind: JsonPathFnKind, tz: boolean): KernelBinder =>
+    (c) => ({ kind: "jsonPathFn", pathFnKind, tz, args: c.args! });
+  // rangeCtor binds a range constructor (range-functions.md §2) to the "rangeCtor" node over its
+  // range type's element: the kernel coerces each bound assignment-style and parses the flags. The
+  // element is read on the first bind (this table is built while the module graph initializes).
+  const rangeCtor = (id: string): KernelBinder => {
+    let elem: ScalarType | null = null;
+    return (c) => {
+      if (elem === null) {
+        const desc = rangeByName(id);
+        if (desc === undefined)
+          throw new Error(`BUG: range constructor kernel of no range type ${id}`);
+        elem = elementScalar(desc);
+      }
+      return { kind: "rangeCtor", elem, args: c.args! };
+    };
+  };
   const m = new Map<string, KernelBinder>([
+    ["i32range_ctor", rangeCtor("i32range")],
+    ["i32range_ctor_flags", rangeCtor("i32range")],
+    ["i64range_ctor", rangeCtor("i64range")],
+    ["i64range_ctor_flags", rangeCtor("i64range")],
+    ["numrange_ctor", rangeCtor("numrange")],
+    ["numrange_ctor_flags", rangeCtor("numrange")],
+    ["tsrange_ctor", rangeCtor("tsrange")],
+    ["tsrange_ctor_flags", rangeCtor("tsrange")],
+    ["tstzrange_ctor", rangeCtor("tstzrange")],
+    ["tstzrange_ctor_flags", rangeCtor("tstzrange")],
+    ["daterange_ctor", rangeCtor("daterange")],
+    ["daterange_ctor_flags", rangeCtor("daterange")],
+    ["jsonb_set", jsonSet("set", false)],
+    ["jsonb_set_lax", jsonSet("set", true)],
+    ["jsonb_insert", jsonSet("insert", false)],
+    ["json_object", jsonObject(true)],
+    ["json_object_pairs", jsonObject(true)],
+    ["jsonb_object", jsonObject(false)],
+    ["jsonb_object_pairs", jsonObject(false)],
+    ["jsonb_path_exists", jsonpathFn("exists", false)],
+    ["jsonb_path_exists_tz", jsonpathFn("exists", true)],
+    ["jsonb_path_match", jsonpathFn("match", false)],
+    ["jsonb_path_match_tz", jsonpathFn("match", true)],
+    ["jsonb_path_query_array", jsonpathFn("queryArray", false)],
+    ["jsonb_path_query_array_tz", jsonpathFn("queryArray", true)],
+    ["jsonb_path_query_first", jsonpathFn("queryFirst", false)],
+    ["jsonb_path_query_first_tz", jsonpathFn("queryFirst", true)],
+    ["any_concat", variadicFn("concat")],
+    ["any_concat_ws", variadicFn("concat_ws")],
+    ["any_format", variadicFn("format")],
+    ["text_format", variadicFn("format")],
+    ["any_num_nulls", variadicFn("num_nulls")],
+    ["any_num_nonnulls", variadicFn("num_nonnulls")],
     ["regexp_match", regexFn("match", -1)],
     ["regexp_match_flags", regexFn("match", 2)],
     ["regexp_split_to_array", regexFn("split_to_array", -1)],
@@ -1390,6 +1470,17 @@ export function resolveEngineKernel(
       if (k.args[i]!.polymorphic !== sl.kind) {
         throw fail(
           `does not accept ${sl.kind} as argument ${i + 1} (it takes ${describeSlot(k.args[i]!)})`,
+        );
+      }
+      continue;
+    }
+    if (sl.ctype !== null) {
+      // A fixed container slot (jed's own registrations only: jsonb_set's text[] path) meets the
+      // contract slot naming that type.
+      const name = rtName(sl.ctype);
+      if (!k.args[i]!.builtins.includes(name)) {
+        throw fail(
+          `does not accept ${name} as argument ${i + 1} (it takes ${describeSlot(k.args[i]!)})`,
         );
       }
       continue;

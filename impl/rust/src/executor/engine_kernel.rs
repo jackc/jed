@@ -93,6 +93,21 @@ pub(crate) enum Binder {
     /// A `regexp_*` function: `RExpr::RegexFunc`, its flags at the argument given (none: no flags
     /// argument); a constant pattern compiles once at resolve (regex.md §5).
     RegexFn(RegexFunc, Option<usize>),
+    /// A VARIADIC `"any"` function (concat, concat_ws, format, num_nulls, num_nonnulls;
+    /// array-functions.md §12): `RExpr::Variadic` over the fixed arguments and then each spread
+    /// argument, or the array the VARIADIC keyword passed.
+    Variadic(VariadicFunc),
+    /// `jsonb_set` / `jsonb_set_lax` (`true`) / `jsonb_insert`: `RExpr::JsonSetInsert` over the
+    /// declared parameters, the defaults filled (json-sql-functions.md §2).
+    JsonSet(json::PathSetMode, bool),
+    /// `json_object` (`true`) / `jsonb_object`: `RExpr::JsonObjectFromArrays`.
+    JsonObject(bool),
+    /// A scalar jsonpath query function (jsonpath.md §5): `RExpr::JsonPathFn` over target, path,
+    /// vars and silent, `true` its `_tz` form.
+    JsonPathFn(JsonPathFnKind, bool),
+    /// A range constructor of the range type named (range-functions.md §2): `RExpr::RangeCtor` over
+    /// its element, which coerces each bound assignment-style and parses the flags.
+    RangeCtor(&'static str),
 }
 
 /// Every kernel of kernels.toml, bound by name. A test checks the two agree. The entries after
@@ -224,6 +239,74 @@ const ENGINE_KERNEL_BINDERS: &[(&str, Binder)] = &[
         "regexp_split_to_array_flags",
         Binder::RegexFn(RegexFunc::SplitToArray, Some(2)),
     ),
+    // The VARIADIC "any" functions, the json functions with a text[] slot or defaults, the scalar
+    // jsonpath functions and the range constructors (§7 step 6c item 4).
+    ("any_concat", Binder::Variadic(VariadicFunc::Concat)),
+    ("any_concat_ws", Binder::Variadic(VariadicFunc::ConcatWs)),
+    ("any_format", Binder::Variadic(VariadicFunc::Format)),
+    ("text_format", Binder::Variadic(VariadicFunc::Format)),
+    ("any_num_nulls", Binder::Variadic(VariadicFunc::NumNulls)),
+    (
+        "any_num_nonnulls",
+        Binder::Variadic(VariadicFunc::NumNonnulls),
+    ),
+    ("jsonb_set", Binder::JsonSet(json::PathSetMode::Set, false)),
+    (
+        "jsonb_set_lax",
+        Binder::JsonSet(json::PathSetMode::Set, true),
+    ),
+    (
+        "jsonb_insert",
+        Binder::JsonSet(json::PathSetMode::Insert, false),
+    ),
+    ("json_object", Binder::JsonObject(true)),
+    ("json_object_pairs", Binder::JsonObject(true)),
+    ("jsonb_object", Binder::JsonObject(false)),
+    ("jsonb_object_pairs", Binder::JsonObject(false)),
+    (
+        "jsonb_path_exists",
+        Binder::JsonPathFn(JsonPathFnKind::Exists, false),
+    ),
+    (
+        "jsonb_path_exists_tz",
+        Binder::JsonPathFn(JsonPathFnKind::Exists, true),
+    ),
+    (
+        "jsonb_path_match",
+        Binder::JsonPathFn(JsonPathFnKind::Match, false),
+    ),
+    (
+        "jsonb_path_match_tz",
+        Binder::JsonPathFn(JsonPathFnKind::Match, true),
+    ),
+    (
+        "jsonb_path_query_array",
+        Binder::JsonPathFn(JsonPathFnKind::QueryArray, false),
+    ),
+    (
+        "jsonb_path_query_array_tz",
+        Binder::JsonPathFn(JsonPathFnKind::QueryArray, true),
+    ),
+    (
+        "jsonb_path_query_first",
+        Binder::JsonPathFn(JsonPathFnKind::QueryFirst, false),
+    ),
+    (
+        "jsonb_path_query_first_tz",
+        Binder::JsonPathFn(JsonPathFnKind::QueryFirst, true),
+    ),
+    ("i32range_ctor", Binder::RangeCtor("i32range")),
+    ("i32range_ctor_flags", Binder::RangeCtor("i32range")),
+    ("i64range_ctor", Binder::RangeCtor("i64range")),
+    ("i64range_ctor_flags", Binder::RangeCtor("i64range")),
+    ("numrange_ctor", Binder::RangeCtor("numrange")),
+    ("numrange_ctor_flags", Binder::RangeCtor("numrange")),
+    ("tsrange_ctor", Binder::RangeCtor("tsrange")),
+    ("tsrange_ctor_flags", Binder::RangeCtor("tsrange")),
+    ("tstzrange_ctor", Binder::RangeCtor("tstzrange")),
+    ("tstzrange_ctor_flags", Binder::RangeCtor("tstzrange")),
+    ("daterange_ctor", Binder::RangeCtor("daterange")),
+    ("daterange_ctor_flags", Binder::RangeCtor("daterange")),
     ("decimal_abs", Binder::Scalar(ScalarFunc::Abs, None)),
     ("decimal_round", Binder::Scalar(ScalarFunc::Round, None)),
     ("decimal_round_to", Binder::Scalar(ScalarFunc::Round, None)),
@@ -790,6 +873,13 @@ fn bind(
         Binder::Regex(_) | Binder::RegexFn(..) => {
             unreachable!("a regex kernel is bound only by its catalog rows")
         }
+        Binder::Variadic(_)
+        | Binder::JsonSet(..)
+        | Binder::JsonObject(_)
+        | Binder::JsonPathFn(..)
+        | Binder::RangeCtor(_) => {
+            unreachable!("kernel {} is bound only by its catalog rows", k.name)
+        }
         Binder::RangeFunc(func) => RExpr::RangeFunc {
             func,
             args: args.collect(),
@@ -975,7 +1065,8 @@ pub(crate) fn bind_regex_operator(
 /// (builtin-registration.md §7 step 6c item 3), at the call's argument types `tys` and result type
 /// `result` (the registration's rule over `tys`; `None` for a polymorphic or container result,
 /// whose node does not read it): the node the kernel's catalog row has always built, with no
-/// registration's binding. Its own never-inlined frame, off the resolver's recursion.
+/// registration's binding. `variadic` is a call passing its VARIADIC parameter's array with the
+/// VARIADIC keyword. Its own never-inlined frame, off the resolver's recursion.
 #[inline(never)]
 pub(crate) fn bind_reserved_kernel(
     scope: &Scope,
@@ -983,9 +1074,34 @@ pub(crate) fn bind_reserved_kernel(
     rargs: Vec<RExpr>,
     tys: &[ResolvedType],
     result: Option<ScalarType>,
+    variadic: bool,
     params: &mut ParamTypes,
 ) -> Result<RExpr> {
     match kernel_binder(k.name).expect("every catalog kernel has a binder") {
+        Binder::Variadic(func) => Ok(RExpr::Variadic {
+            func,
+            args: rargs,
+            array_form: variadic,
+            immutable: k.volatility == "immutable",
+        }),
+        Binder::JsonSet(mode, lax) => Ok(RExpr::JsonSetInsert {
+            mode,
+            lax,
+            args: rargs,
+        }),
+        Binder::JsonObject(json) => Ok(RExpr::JsonObjectFromArrays { json, args: rargs }),
+        Binder::JsonPathFn(kind, tz) => Ok(RExpr::JsonPathFn {
+            kind,
+            tz,
+            args: rargs,
+        }),
+        Binder::RangeCtor(id) => {
+            let desc = crate::range::range_by_name(id).expect("a range constructor's range type");
+            Ok(RExpr::RangeCtor {
+                elem: crate::range::element_scalar(desc),
+                args: rargs,
+            })
+        }
         Binder::Regex(func) => regex_func_node(scope, func, None, rargs, params).map(|(n, _)| n),
         Binder::RegexFn(func, flags) => {
             regex_func_node(scope, func, flags, rargs, params).map(|(n, _)| n)
@@ -1702,6 +1818,13 @@ pub(crate) fn engine_kernel_values(
         }
         Binder::Regex(_) | Binder::RegexFn(..) => {
             unreachable!("a regex kernel is bound only by its catalog rows")
+        }
+        Binder::Variadic(_)
+        | Binder::JsonSet(..)
+        | Binder::JsonObject(_)
+        | Binder::JsonPathFn(..)
+        | Binder::RangeCtor(_) => {
+            unreachable!("kernel {} is bound only by its catalog rows", k.name)
         }
         Binder::RangeFunc(_) | Binder::EnumFn(_) | Binder::ArrayCall(_) => {
             unreachable!("a polymorphic function row's kernel takes no host registration")

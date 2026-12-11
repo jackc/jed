@@ -369,49 +369,65 @@ fn resolve_comparison(
             Ok(float_operands(rl, lt, rr, rt))
         })?,
         _ => {
-            let (rl, lt, rr, rt) = resolve_operator_operands(scope, lhs, rhs, agg, params)?;
-            let (rl, lt, rr, rt) = reconcile_host_comparison(scope, rl, lt, rr, rt, params);
-            // An integer or decimal beside a float is cast to f64 (the float8 operator).
-            float_operands(rl, lt, rr, rt)
+            let ops = resolve_operator_operands(scope, lhs, rhs, agg, params)?;
+            return finish_comparison(scope, op, lhs, rhs, ops, params);
         }
     };
-    // The rest of the arm runs in its own frame, off the recursive path (cost.md §7.1).
-    outline(|| {
-        classify_comparable(&lt, &rt)
-            .map_err(|e| comparison_operator_error(e, binary_op_symbol(op), &lt, &rt))?;
-        // A mixed-width float pair is its own registration (float48eq), compared at f64 in one
-        // node; an exactly-f32 constant beside an f32 operand narrows so a key keeps its bounds.
-        let (rl, lt, rr, rt) = narrow_exact_float_constant(rl, lt, rr, rt);
-        let (rl, rr) = promote_bpchar_text(rl, &lt, rr, &rt);
-        let cop = match op {
-            BinaryOp::Eq => CmpOp::Eq,
-            BinaryOp::Ne => CmpOp::Ne,
-            BinaryOp::Lt => CmpOp::Lt,
-            BinaryOp::Gt => CmpOp::Gt,
-            BinaryOp::Le => CmpOp::Le,
-            BinaryOp::Ge => CmpOp::Ge,
-            _ => unreachable!(),
-        };
-        // Derive the comparison's collation (spec/design/collation.md §1/§7). Only a text×text or
-        // text[]×text[] comparison is collatable; for any other operand family collation is
-        // irrelevant (and a COLLATE on a non-collatable operand was already rejected 42804 at the
-        // Collate node). Each
-        // operand's derivation (explicit COLLATE / implicit column collation / none) is combined
-        // per PG's rules: two different EXPLICIT collations conflict (42P21); two different
-        // IMPLICIT collations are indeterminate (42P22 when consumed here). The derivation runs
-        // for ALL comparison ops including `=`/`<>` (PG raises the conflict regardless), even
-        // though `=`/`<>` ignore the collation at eval (byte equality, §7).
-        let collation = if lt.collatable() && rt.collatable() {
-            let d = combine_deriv(derive_collation(scope, lhs)?, derive_collation(scope, rhs)?)?;
-            resolve_deriv(scope.catalog, d)?
-        } else {
-            None
-        };
-        Ok((
-            compare_row_node(cop, (rl, &lt, rr, &rt), collation),
-            ResolvedType::Bool,
-        ))
-    })
+    finish_comparison(scope, op, lhs, rhs, (rl, lt, rr, rt), params)
+}
+
+/// [`resolve_comparison`] over its resolved operands, in its own frame, off the recursive path
+/// (cost.md §7.1): a host operand reconciled, an integer or decimal beside a float cast to f64 (the
+/// float8 operator), then the comparable check, the collation and the node.
+#[inline(never)]
+fn finish_comparison(
+    scope: &Scope,
+    op: BinaryOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    (rl, lt, rr, rt): (RExpr, ResolvedType, RExpr, ResolvedType),
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let (rl, lt, rr, rt) = if matches!((lhs, rhs), (Expr::Row(..), Expr::ScalarSubquery(..))) {
+        (rl, lt, rr, rt)
+    } else {
+        let (rl, lt, rr, rt) = reconcile_host_comparison(scope, rl, lt, rr, rt, params);
+        float_operands(rl, lt, rr, rt)
+    };
+    classify_comparable(&lt, &rt)
+        .map_err(|e| comparison_operator_error(e, binary_op_symbol(op), &lt, &rt))?;
+    // A mixed-width float pair is its own registration (float48eq), compared at f64 in one
+    // node; an exactly-f32 constant beside an f32 operand narrows so a key keeps its bounds.
+    let (rl, lt, rr, rt) = narrow_exact_float_constant(rl, lt, rr, rt);
+    let (rl, rr) = promote_bpchar_text(rl, &lt, rr, &rt);
+    let cop = match op {
+        BinaryOp::Eq => CmpOp::Eq,
+        BinaryOp::Ne => CmpOp::Ne,
+        BinaryOp::Lt => CmpOp::Lt,
+        BinaryOp::Gt => CmpOp::Gt,
+        BinaryOp::Le => CmpOp::Le,
+        BinaryOp::Ge => CmpOp::Ge,
+        _ => unreachable!(),
+    };
+    // Derive the comparison's collation (spec/design/collation.md §1/§7). Only a text×text or
+    // text[]×text[] comparison is collatable; for any other operand family collation is
+    // irrelevant (and a COLLATE on a non-collatable operand was already rejected 42804 at the
+    // Collate node). Each
+    // operand's derivation (explicit COLLATE / implicit column collation / none) is combined
+    // per PG's rules: two different EXPLICIT collations conflict (42P21); two different
+    // IMPLICIT collations are indeterminate (42P22 when consumed here). The derivation runs
+    // for ALL comparison ops including `=`/`<>` (PG raises the conflict regardless), even
+    // though `=`/`<>` ignore the collation at eval (byte equality, §7).
+    let collation = if lt.collatable() && rt.collatable() {
+        let d = combine_deriv(derive_collation(scope, lhs)?, derive_collation(scope, rhs)?)?;
+        resolve_deriv(scope.catalog, d)?
+    } else {
+        None
+    };
+    Ok((
+        compare_row_node(cop, (rl, &lt, rr, &rt), collation),
+        ResolvedType::Bool,
+    ))
 }
 
 /// Resolve `AND` / `OR`. Its own never-inlined frame: it is on the recursive path of an operator chain
@@ -1062,126 +1078,6 @@ fn text_array_operand(r: RExpr, t: ResolvedType, sym: &str) -> Result<RExpr> {
     }
 }
 
-/// [`resolve_text_array_arg`] for a function's text[] argument (functions.md §9.1): a bare `$N` an
-/// earlier occurrence typed keeps that type, and an untyped one is a text[].
-fn resolve_text_array_fn_arg(
-    scope: &Scope,
-    e: &Expr,
-    name: &str,
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<RExpr> {
-    if !matches!(e, Expr::Param(_, _)) {
-        return resolve_text_array_arg(scope, e, name, agg, params);
-    }
-    let (mut r, mut t) = resolve_arg(scope, e, None, agg, params)?;
-    if matches!(t, ResolvedType::Null) {
-        let text_array = ColType::Array(Box::new(ColType::Scalar(ScalarType::Text)));
-        t = adopt_unknown_arg(scope, e, text_array, &mut r, params)?;
-    }
-    text_array_operand(r, t, name)
-}
-
-/// Resolve `jsonb_set` / `jsonb_set_lax` / `jsonb_insert` (json-sql-functions.md §2): `(jsonb_in
-/// jsonb, path text[], replacement jsonb [, flag boolean [, null_value_treatment text]])` → jsonb,
-/// in positional or named notation (PostgreSQL's parameter names, functions.md §11). A bare
-/// `'{a,b}'` path literal adapts to text[] and a bare string `replacement` literal adapts to jsonb.
-/// The flag defaults to `true` for jsonb_set / jsonb_set_lax (create_if_missing) and `false` for
-/// jsonb_insert (insert_after); jsonb_set_lax's null_value_treatment defaults to `'use_json_null'`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_jsonb_set_insert(
-    scope: &Scope,
-    name: &str,
-    mode: json::PathSetMode,
-    lax: bool,
-    args: &[Expr],
-    arg_names: Option<&[Option<String>]>,
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
-    let flag_name = if mode == json::PathSetMode::Set {
-        "create_if_missing"
-    } else {
-        "insert_after"
-    };
-    let mut param_names = vec!["jsonb_in", "path", "replacement", flag_name];
-    if lax {
-        param_names.push("null_value_treatment");
-    }
-    let slots = place_named_args(name, &param_names, args, arg_names)?;
-    // The first three parameters have no DEFAULT.
-    let required = |i: usize| slots[i].as_ref().ok_or_else(|| no_func_overload(name));
-    let (target, t0) = resolve_arg(scope, required(0)?, Some(ScalarType::Jsonb), agg, params)?;
-    if !matches!(t0, ResolvedType::Jsonb | ResolvedType::Null) {
-        return Err(no_func_overload(name));
-    }
-    let path = resolve_text_array_fn_arg(scope, required(1)?, name, agg, params)?;
-    let (value, t2) = resolve_arg(scope, required(2)?, Some(ScalarType::Jsonb), agg, params)?;
-    if !matches!(t2, ResolvedType::Jsonb | ResolvedType::Null) {
-        return Err(no_func_overload(name));
-    }
-    let flag = match &slots[3] {
-        Some(e) => {
-            let (f, tf) = resolve_arg(scope, e, Some(ScalarType::Bool), agg, params)?;
-            if !matches!(tf, ResolvedType::Bool | ResolvedType::Null) {
-                return Err(no_func_overload(name));
-            }
-            f
-        }
-        // Default: create_if_missing = true; insert_after = false.
-        None => value_to_rexpr(&Value::Bool(mode == json::PathSetMode::Set)),
-    };
-    let mut rargs = vec![target, path, value, flag];
-    if lax {
-        let treatment = match &slots[4] {
-            Some(e) => {
-                let (t, tt) =
-                    text_operand(resolve_arg(scope, e, Some(ScalarType::Text), agg, params)?);
-                if !matches!(tt, ResolvedType::Text | ResolvedType::Null) {
-                    return Err(no_func_overload(name));
-                }
-                t
-            }
-            None => value_to_rexpr(&Value::Text("use_json_null".to_string())),
-        };
-        rargs.push(treatment);
-    }
-    Ok((
-        RExpr::JsonSetInsert {
-            mode,
-            lax,
-            args: rargs,
-        },
-        ResolvedType::Jsonb,
-    ))
-}
-
-/// Resolve `json_object` / `jsonb_object` (json-sql-functions.md §2): one `text[]` of alternating
-/// keys/values, or two `text[]` (keys, values). A bare `'{…}'` literal adapts to text[]. STRICT (the
-/// eval propagates a NULL whole-array argument).
-pub(crate) fn resolve_json_object(
-    scope: &Scope,
-    name: &str,
-    json: bool,
-    args: &[Expr],
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
-    if args.is_empty() || args.len() > 2 {
-        return Err(no_func_overload(name));
-    }
-    let mut rargs = Vec::with_capacity(args.len());
-    for a in args {
-        rargs.push(resolve_text_array_fn_arg(scope, a, name, agg, params)?);
-    }
-    let result = if json {
-        ResolvedType::Json
-    } else {
-        ResolvedType::Jsonb
-    };
-    Ok((RExpr::JsonObjectFromArrays { json, args: rargs }, result))
-}
-
 /// Resolve a JSON-image function (json-sql-functions.md §2.2) → json (`to_jsonb`: jsonb):
 /// `to_json(anyelement)` / `to_jsonb(anyelement)` / `JSON_SCALAR(expr)` take any value (JSON_SCALAR
 /// reads a bare string literal as `text`, PG's coerce_to_specific_type); `array_to_json(anyarray [, pretty])`
@@ -1256,36 +1152,6 @@ pub(crate) fn resolve_json_image(
         },
         result,
     ))
-}
-
-/// Resolve a scalar jsonpath query function (P2, jsonpath.md §5): `(target jsonb, path jsonpath
-/// [, vars jsonb [, silent boolean]])`, positionally or in named notation, the omitted trailing
-/// arguments filled with PostgreSQL's DEFAULTs (`'{}'`, `false`). A bare string literal adapts.
-/// STRICT. A `_tz` form (`tz`) is PostgreSQL's STABLE twin, so it is nonimmutable (42P17 in an
-/// index expression).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_jsonpath_fn(
-    scope: &Scope,
-    name: &str,
-    kind: JsonPathFnKind,
-    tz: bool,
-    args: &[Expr],
-    arg_names: Option<&[Option<String>]>,
-    agg: &mut AggCtx,
-    params: &mut ParamTypes,
-) -> Result<(RExpr, ResolvedType)> {
-    let args = resolve_jsonpath_args(scope, name, args, arg_names, agg, params)?;
-    if tz {
-        params.nonimmutable = true;
-    }
-    let result = match kind {
-        JsonPathFnKind::Exists
-        | JsonPathFnKind::ExistsSilent
-        | JsonPathFnKind::Match
-        | JsonPathFnKind::MatchSilent => ResolvedType::Bool,
-        JsonPathFnKind::QueryFirst | JsonPathFnKind::QueryArray => ResolvedType::Jsonb,
-    };
-    Ok((RExpr::JsonPathFn { kind, tz, args }, result))
 }
 
 /// Resolve the `(target jsonb, path jsonpath [, vars jsonb [, silent boolean]])` arguments shared by
@@ -2255,6 +2121,19 @@ pub(crate) fn resolve_operator_operands(
         let l = resolve(scope, lhs, None, agg, params)?;
         return resolve_operator_operands_with_lhs(scope, l, rhs, agg, params);
     }
+    resolve_adaptable_lhs_operands(scope, lhs, rhs, agg, params)
+}
+
+/// [`resolve_operator_operands`] for an adaptable LHS, in its own frame: the non-adaptable LHS's
+/// path, which an operator chain recurses through, then holds one operand alone.
+#[inline(never)]
+fn resolve_adaptable_lhs_operands(
+    scope: &Scope,
+    lhs: &Expr,
+    rhs: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType, RExpr, ResolvedType)> {
     if !is_adaptable_operand(rhs) {
         let (rr, rt) = resolve(scope, rhs, None, agg, params)?;
         let (rl, lt) = resolve_operator_operand(scope, lhs, &rt, agg, params)?;
