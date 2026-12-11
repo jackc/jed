@@ -17,7 +17,8 @@ use crate::format::type_directory::{
 use crate::host_type::{
     DecimalInput, DecimalOutput, FloatInput, FloatOutput, HostBoolInput, HostBoolOutput,
     HostIntInput, HostIntOutput, HostTypeInput, HostTypeOutput, InlineKind, IntervalInput,
-    IntervalOutput, JsonbInput, JsonbOutput, StringInput, StringOutput, WidthOfTypmod,
+    IntervalOutput, JsonbInput, JsonbOutput, SessionInput, StringInput, StringOutput,
+    WidthOfTypmod,
 };
 use crate::kernels_gen::{ENGINE_CODEC_ROWS, EngineCodecRow};
 use crate::sqlstate::SqlState;
@@ -46,6 +47,18 @@ pub(crate) struct EngineCodec {
     /// string-valued one's held and stored as the varbytes class's body (layout-classes.md §13.7 7g,
     /// 7j; builtin-registration.md §3.6 item 5).
     pub(crate) value_kind: Option<InlineKind>,
+    /// The codec's cast rules (builtin-registration.md §3.6 item 5), its entry's, which the host
+    /// cast branch and every literal read take. `session_input` is the input a cast or a literal
+    /// reads under the session: `jsonpath_in` compiles under the session's casing table
+    /// (jsonpath.md §2.3), and a per-row cast passes its meter, which the compile charges (§7);
+    /// `None` reads `string_input`. It reads no time zone.
+    pub(crate) session_input: Option<SessionInput>,
+    /// A cast of a value of the type into the type is its operand, with no cast node
+    /// (PostgreSQL's), where an inline built-in's otherwise keeps its node (its cost).
+    pub(crate) cast_identity_bare: bool,
+    /// The SQLSTATE of a cast into the type from a source with no cast: `None` for jed's
+    /// forbidden-cast 42804, or PostgreSQL's 42846 (jsonpath.md §1).
+    pub(crate) cast_refusal: Option<SqlState>,
     pub(crate) jsonb_input: Option<JsonbInput>,
     pub(crate) jsonb_output: Option<JsonbOutput>,
     pub(crate) decimal_input: Option<DecimalInput>,
@@ -128,6 +141,9 @@ fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
         string_input: None,
         string_output: None,
         value_kind: None,
+        session_input: None,
+        cast_identity_bare: false,
+        cast_refusal: None,
         jsonb_input: None,
         jsonb_output: None,
         decimal_input: None,
@@ -260,6 +276,13 @@ fn bind_codec_code(c: &mut EngineCodec) {
             }));
             c.string_output = Some(Arc::new(|v: &str| v.to_string()));
             c.value_kind = Some(InlineKind::JsonPath);
+            // A cast or a literal compiles under the session's casing table (its like_regex `i`
+            // flag folds the pattern), and a cast's per-row compile is metered as jsonpath_compile
+            // (jsonpath.md §7). As PostgreSQL's: an identity cast is its operand, and a source with
+            // no cast is 42846.
+            c.session_input = Some(crate::jsonpath::jsonpath_session_input);
+            c.cast_identity_bare = true;
+            c.cast_refusal = Some(SqlState::CannotCoerce);
         }
         _ => {}
     }

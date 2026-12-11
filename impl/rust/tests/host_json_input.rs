@@ -181,7 +181,7 @@ fn host_jsonpath_result_is_canonical() {
     let row = HostFunction::new(
         "row_path",
         vec![ScalarType::Text],
-        ScalarType::JsonPath,
+        "jsonpath",
         Box::new(
             |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
                 Ok(Value::JsonPath(text_of(&args[0])))
@@ -191,7 +191,7 @@ fn host_jsonpath_result_is_canonical() {
     let lane = HostFunction::lanes(
         "lane_path",
         vec![ScalarType::Text],
-        ScalarType::JsonPath,
+        "jsonpath",
         Box::new(
             |_ctx: &mut jed::HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
                 for (o, v) in out.as_var().iter_mut().zip(lane_strings(&args[0])) {

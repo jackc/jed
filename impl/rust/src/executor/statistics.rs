@@ -819,7 +819,6 @@ fn statistics_key_value(value: Value, ty: &Type) -> Option<Value> {
                     | (ScalarType::Interval, Value::Interval(_))
                     | (ScalarType::Float32, Value::Float32(_))
                     | (ScalarType::Float64, Value::Float64(_))
-                    | (ScalarType::JsonPath, Value::JsonPath(_))
             ) =>
         {
             Some(value)

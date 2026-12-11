@@ -5730,7 +5730,7 @@ pub(crate) fn resolved_to_key_type(rt: &ResolvedType) -> Option<Type> {
             name: e.name.clone(),
         }),
         ResolvedType::Range(elem) => Type::Range(Box::new(resolved_to_key_type(elem)?)),
-        ResolvedType::Null | ResolvedType::Composite(_) | ResolvedType::JsonPath => return None,
+        ResolvedType::Null | ResolvedType::Composite(_) => return None,
     })
 }
 
@@ -6105,7 +6105,7 @@ pub(crate) fn gin_element_admitted(elem: &ColType) -> bool {
         ColType::Scalar(s) => s.has_equality(),
         ColType::Enum(_) => true,
         // A host element of any class: its terms are its class's (layout-classes.md §13.1). A
-        // built-in with no scalar member whose inline values have no equality (json,
+        // built-in with no scalar member whose inline values have no equality (json, jsonpath;
         // builtin-registration.md §3.6 item 5) has no term, as its scalar had none.
         ColType::Host(h) => h.entry.inline_scalarless().is_none() || h.entry.comparable(),
         ColType::Composite { .. } => elem.keyable(),

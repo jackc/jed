@@ -979,7 +979,6 @@ pub(crate) fn type_from_resolved(rt: &ResolvedType) -> Result<Type> {
         ResolvedType::Text | ResolvedType::Null => Type::Scalar(ScalarType::Text),
         ResolvedType::Bpchar => Type::Scalar(ScalarType::Bpchar),
         ResolvedType::Decimal => Type::Scalar(ScalarType::Decimal),
-        ResolvedType::JsonPath => Type::Scalar(ScalarType::JsonPath),
         ResolvedType::Timestamp => Type::Scalar(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Type::Scalar(ScalarType::Timestamptz),
         ResolvedType::Date => Type::Scalar(ScalarType::Date),

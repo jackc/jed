@@ -563,7 +563,7 @@ pub(crate) fn arg_family(t: &ResolvedType) -> Option<&'static str> {
         ResolvedType::Interval => Some("interval"),
         ResolvedType::Host(h) if h.is_json() => Some("json"),
         ResolvedType::Host(h) if h.is_jsonb() => Some("jsonb"),
-        ResolvedType::JsonPath => Some("jsonpath"),
+        ResolvedType::Host(h) if h.is_jsonpath() => Some("jsonpath"),
         ResolvedType::Null => None,
         // A composite/array/range is no concrete built-in argument family this slice. (A range's
         // polymorphic `anyrange` family is matched separately by the range resolver — RF1.)
@@ -612,7 +612,7 @@ pub(crate) fn literal_adapts(slot: &str) -> bool {
 /// The concrete type an unknown-typed bind parameter adopts in a function slot of `family`
 /// (functions.md §9.1): the integer family's default `i64`, the float family's `f64`, and each
 /// single-type family its own type — its scalar member's, or, for a built-in type with no scalar
-/// member (`uuid`, `bytea`, `json`, `jsonb`: builtin-registration.md §3.6 item 5), its registered
+/// member (`uuid`, `bytea`, `json`, `jsonb`, `jsonpath`: builtin-registration.md §3.6 item 5), its registered
 /// entry. `None` for
 /// `any` (and the polymorphic pseudo-families).
 pub(crate) fn family_param_type(family: &str) -> Option<ResolvedType> {
@@ -636,7 +636,6 @@ pub(crate) fn family_param_scalar(family: &str) -> Option<ScalarType> {
         "timestamp" => ScalarType::Timestamp,
         "timestamptz" => ScalarType::Timestamptz,
         "interval" => ScalarType::Interval,
-        "jsonpath" => ScalarType::JsonPath,
         _ => return None,
     })
 }
@@ -717,7 +716,6 @@ pub(crate) fn resolved_to_scalar(t: &ResolvedType) -> Option<ScalarType> {
         | ResolvedType::Range(_)
         | ResolvedType::Enum(_)
         | ResolvedType::Host(_)
-        | ResolvedType::JsonPath
         | ResolvedType::Null => return None,
     })
 }
@@ -967,7 +965,6 @@ pub(crate) fn elem_scalar_hint(t: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Date => Some(ScalarType::Date),
         ResolvedType::Time => Some(ScalarType::Time),
         ResolvedType::Interval => Some(ScalarType::Interval),
-        ResolvedType::JsonPath => Some(ScalarType::JsonPath),
         ResolvedType::Null
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
@@ -2582,7 +2579,7 @@ pub(crate) fn resolve_hypothetical_set_aggregate(
         // a bare parameter takes the key's type (host-types.md §3, layout-classes.md §13.1 item 9).
         let (anode, atype) = match (&ktype, arg) {
             (ResolvedType::Host(h), Expr::Literal(Literal::Text(_), _)) => {
-                (host_literal_const(h, arg)?, ktype.clone())
+                (host_literal_const(scope, h, arg)?, ktype.clone())
             }
             (ResolvedType::Host(h), Expr::Param(n1, _)) => resolve_param_node(
                 scope,

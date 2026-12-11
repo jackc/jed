@@ -44,7 +44,6 @@ import {
   isFloat,
   isInteger,
   isInterval,
-  isJsonPath,
   isText,
   isBpchar,
   isTimestamp,
@@ -77,6 +76,7 @@ import {
   inlineValueText,
   parseHost,
   parseTypeInput,
+  parseTypeInputIn,
 } from "./host_type.ts";
 import { castAppliesIn, lookupPreloadedCast } from "./cast_registry.ts";
 import { storeHostTypmod } from "./host_typmod.ts";
@@ -187,9 +187,6 @@ export function storeValue(
         const n = parseFloatLiteral(v.text, colTy);
         return colTy === "f32" ? float32Value(n) : float64Value(n);
       }
-      // ... or to a jsonpath column through jsonpath_in: compiled, kept as its canonical text;
-      // malformed → 42601 (jsonpath.md §1). A host's text value takes the same path.
-      if (isJsonPath(colTy)) return jsonpathIn(v.text, iz);
       throw typeError(
         "cannot store a text value in " + canonicalName(colTy) + " column " + colName,
       );
@@ -228,11 +225,8 @@ export function storeValue(
       throw typeError(
         "cannot store a jsonb value in " + canonicalName(colTy) + " column " + colName,
       );
+    // A jsonpath value stores into a jsonpath column (storeInline).
     case "jsonpath":
-      // A jsonpath value is canonical text from the compiler (jsonpath.md §1): it stores into a
-      // jsonpath column as is. A host's value is read through jsonpath_in before it reaches here
-      // (readHostJsonValue).
-      if (isJsonPath(colTy)) return v;
       throw typeError(
         "cannot store a jsonpath value in " + canonicalName(colTy) + " column " + colName,
       );
@@ -408,7 +402,7 @@ export function coerceForStore(
 ): Value {
   if (ty.kind === "scalar") {
     if (ty.host !== undefined) {
-      const hv = storeHost(v, ty.host, notNull, colName);
+      const hv = storeHost(v, ty.host, notNull, colName, iz);
       // A declared typmod (host-types.md §2.5): the store's typmod_apply, explicit false.
       if (hostTypmod === null) return hv;
       const av = storeHostTypmod(hv, ty.host, hostTypmod, iz);
@@ -429,10 +423,17 @@ export function coerceForStore(
 // storeHost coerces a value into a host-type column (spec/design/host-types.md §3): NULL honours
 // NOT NULL (23502); a host value of the column's type is taken; a text value — a bound parameter —
 // is read by the type's input (22P02); any other value, another host type's included, is the
-// built-in store mismatch 42804 (layout-classes.md §13.1). An unavailable type is XX002 (§9).
-export function storeHost(v: Value, e: HostTypeEntry, notNull: boolean, colName: string): Value {
+// built-in store mismatch 42804 (layout-classes.md §13.1). An unavailable type is XX002 (§9). iz is
+// the session a text value is read in (null: none).
+export function storeHost(
+  v: Value,
+  e: HostTypeEntry,
+  notNull: boolean,
+  colName: string,
+  iz: InputZone | null,
+): Value {
   if (e.unavailable !== "") throw e.unavailableErr();
-  if (e.inline) return storeInline(v, e, notNull, colName);
+  if (e.inline) return storeInline(v, e, notNull, colName, iz);
   switch (v.kind) {
     case "null":
       if (notNull) throw notNullViolation(colName);
@@ -451,18 +452,25 @@ export function storeHost(v: Value, e: HostTypeEntry, notNull: boolean, colName:
 }
 
 // storeInline is storeHost for a built-in type with no scalar member whose values are inline (json,
-// builtin-registration.md §3.6 item 5): NULL honours NOT NULL (23502); a value of its inline kind is
-// taken; a text value (a bound parameter, an adapted literal) is read by its input (22P02); a value of
-// a type with a casts.toml assignment cast into it (jsonb → json, json.md §6.1, admitted at resolve by
-// inlineAssignable) is converted by that I/O cast, its text read by the input; any other value is the
-// store mismatch 42804.
-function storeInline(v: Value, e: HostTypeEntry, notNull: boolean, colName: string): Value {
+// jsonb, jsonpath; builtin-registration.md §3.6 item 5): NULL honours NOT NULL (23502); a value of its
+// inline kind is taken; a text value (a bound parameter, an adapted literal) is read by its input
+// (22P02) in session iz (parseTypeInputIn: jsonpath's compile reads its casing table, jsonpath.md
+// §1); a value of a type with a casts.toml assignment cast into it (jsonb → json, json.md §6.1,
+// admitted at resolve by inlineAssignable) is converted by that I/O cast, its text read by the input;
+// any other value is the store mismatch 42804.
+function storeInline(
+  v: Value,
+  e: HostTypeEntry,
+  notNull: boolean,
+  colName: string,
+  iz: InputZone | null,
+): Value {
   if (v.kind === "null") {
     if (notNull) throw notNullViolation(colName);
     return v;
   }
   if (v.kind === e.valueKind) return v;
-  if (v.kind === "text") return parseTypeInput(e, v.text);
+  if (v.kind === "text") return parseTypeInputIn(e, v.text, iz?.prop);
   const src = inlineEntryOf(v);
   if (src !== null) {
     const c = lookupPreloadedCast(src, e);
@@ -823,7 +831,9 @@ export function coerceStringToArray(s: string, elem: ColType, iz: InputZone): Va
 export function coerceArrayElementText(tok: string, elem: ColType, iz: InputZone): Value {
   if (elem.kind === "composite") return coerceRecordTextToValue(tok, elem, iz);
   if (elem.kind === "enum") return { kind: "enum", e: elem.t.parse(tok) };
-  if (elem.kind === "scalar" && elem.host !== undefined) return parseTypeInput(elem.host, tok);
+  if (elem.kind === "scalar" && elem.host !== undefined) {
+    return parseTypeInputIn(elem.host, tok, iz.prop);
+  }
   if (elem.kind === "array") return coerceStringToArray(tok, elem.elem, iz);
   // A range element is unreachable: array-of-range is not a storable jed type (R2), so an array
   // element ColType is never a range.
@@ -856,7 +866,7 @@ export function coerceRecordTextToValue(
     if (f.type.kind === "composite") return coerceRecordTextToValue(tok, f.type, iz);
     if (f.type.kind === "enum") return { kind: "enum", e: f.type.t.parse(tok) } as Value;
     if (f.type.kind === "scalar" && f.type.host !== undefined)
-      return parseTypeInput(f.type.host, tok);
+      return parseTypeInputIn(f.type.host, tok, iz.prop);
     // An array field applies its element typmod under the explicit-cast rule (array.md §13).
     if (f.type.kind === "array") {
       return castArrayTypmod(coerceStringToArray(tok, f.type.elem, iz), {

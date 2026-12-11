@@ -51,7 +51,7 @@ import {
   typeCanonicalName,
   typeHostEntry,
 } from "./types.ts";
-import { parseHost, parseTypeInput, rtInClass, rtIsBytea } from "./host_type.ts";
+import { parseHost, parseTypeInputIn, rtInClass, rtIsBytea } from "./host_type.ts";
 import {
   setBoolInputHook,
   setDecimalIntervalHooks,
@@ -65,6 +65,7 @@ import {
   hostAssignToScalar,
   hostLiteralConst,
   inlineAssignable,
+  sessionProp,
 } from "./host_resolve.ts";
 import { checkTextEncoding, radixDigitValue } from "./lexer.ts";
 import { hasEquality } from "./layout.ts";
@@ -79,7 +80,11 @@ import type { InputZone } from "./timezone.ts";
 import { parseDate } from "./date.ts";
 import { parseInterval, parseIntervalTypmod, renderInterval } from "./interval.ts";
 import { jsonbIn, jsonbOut, validateJson } from "./json.ts";
-import { compile as jsonPathCompile, render as jsonPathRender } from "./jsonpath.ts";
+import {
+  compile as jsonPathCompile,
+  render as jsonPathRender,
+  sessionInput as jsonPathSessionInput,
+} from "./jsonpath.ts";
 export function widthBucketNumeric(
   op: Decimal,
   low: Decimal,
@@ -253,9 +258,14 @@ export function adaptStringLiteralToContainer(
   // A host type reads the literal by its input (host-types.md §3).
   if (other.kind === "host") {
     const h = other.t;
-    // An inline built-in (json) reads it into its inline value (builtin-registration.md §3.6 item 5).
+    // An inline built-in (json, jsonpath) reads it into its inline value under the session
+    // (builtin-registration.md §3.6 item 5).
     if (h.inline) {
-      return { node: valueToRExpr(atPosition(loc, () => parseTypeInput(h, text))), type: other };
+      const prop = sessionProp(scope, h);
+      return {
+        node: valueToRExpr(atPosition(loc, () => parseTypeInputIn(h, text, prop))),
+        type: other,
+      };
     }
     return {
       node: { kind: "constHost", value: atPosition(loc, () => parseHost(h, text)) },
@@ -700,11 +710,9 @@ export function ctxOf(t: ResolvedType): ScalarType | null {
   if (t.kind === "date") return "date";
   // A time sibling offers its type so a string literal parses as a time (time.md §5).
   if (t.kind === "time") return "time";
-  // A jsonpath sibling offers its type so a string literal parses as that type.
-  if (t.kind === "jsonpath") return "jsonpath";
   // A preloaded type offers its scalar member, so a sibling literal or ARRAY[…] adapts to it as to a
-  // built-in type (host-types.md §2.2); a scalarless one (uuid, bytea, json, jsonb) and a registered host
-  // type offer none, a sibling adopting it through the host path.
+  // built-in type (host-types.md §2.2); a scalarless one (uuid, bytea, json, jsonb, jsonpath) and a
+  // registered host type offer none, a sibling adopting it through the host path.
   if (t.kind === "host") return t.t.preloaded() ? t.t.scalar : null;
   return null;
 }
@@ -960,7 +968,9 @@ export function resolveContainerAssignTy(
       return node;
     }
     // A host column reads the literal by the type's input (host-types.md §3).
-    if (colType.kind === "host" && colRT.kind === "host") return hostLiteralConst(colRT.t, e);
+    if (colType.kind === "host" && colRT.kind === "host") {
+      return hostLiteralConst(scope, colRT.t, e);
+    }
     // An enum column reads the literal by enum_in (spec/design/enum.md §2).
     if (colType.kind === "enum") {
       const et = scope.catalog.enumType(colType.name);
@@ -1141,14 +1151,6 @@ export function coerceStringLiteral(
         node: { kind: "constInterval", value: parseIntervalTypmod(s, temporal) },
         type: { kind: "interval" },
       };
-    case "jsonpath":
-      // `'…'::jsonpath` / `jsonpath '…'` — compile (P1a structural subset) + store the canonical
-      // normalized text. Malformed → 42601; an unsupported (valid-PG) construct → 0A000.
-      return {
-        // Canonical text only — a like_regex fold never changes it, so no casing table is needed.
-        node: { kind: "constJsonPath", value: jsonPathRender(jsonPathCompile(s, undefined)) },
-        type: { kind: "jsonpath" },
-      };
     case "text":
       // text 'x' is identity — the string IS the value. A varchar(n) 'x' typed literal /
       // CAST('x' AS varchar(n)) silently truncates to n code points (the explicit-cast rule,
@@ -1271,7 +1273,7 @@ export function coerceStringToComposite(
       const he = typeHostEntry(f.type);
       nodes.push(
         he.inline
-          ? valueToRExpr(parseTypeInput(he, tok))
+          ? valueToRExpr(parseTypeInputIn(he, tok, iz.prop))
           : { kind: "constHost", value: parseHost(he, tok) },
       );
       fieldTypes.push({ name: f.name, type: { kind: "host", t: he } });
@@ -1576,9 +1578,14 @@ setDecimalIntervalHooks(
 
 // The preloaded json types' input and output (layout-classes.md §13.7 7j): json_in is validateJson
 // (the text kept verbatim), jsonb_in and jsonb_out are jsonbIn and jsonbOut, and jsonpath_in is the
-// compiler and its canonical render, as the typed-literal input reads them.
-setJsonHooks(validateJson, jsonbIn, jsonbOut, (s: string): string =>
-  jsonPathRender(jsonPathCompile(s, undefined)),
+// compiler and its canonical render under the ASCII casing table; jsonpath's session input compiles
+// under the session's (a cast's per-row compile metered).
+setJsonHooks(
+  validateJson,
+  jsonbIn,
+  jsonbOut,
+  (s: string): string => jsonPathRender(jsonPathCompile(s, undefined)),
+  jsonPathSessionInput,
 );
 
 // floatTextHasNonzeroDigit reports whether a finite float literal's mantissa (the text before any
@@ -1643,7 +1650,6 @@ export function requireBool(t: ResolvedType, msg: string): void {
     t.kind === "interval" ||
     t.kind === "date" ||
     t.kind === "time" ||
-    t.kind === "jsonpath" ||
     t.kind === "range" ||
     t.kind === "host"
   ) {

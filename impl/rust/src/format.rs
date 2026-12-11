@@ -2176,12 +2176,6 @@ fn value_from_payload(ty: &ColType, payload: Vec<u8>) -> Result<Value> {
         // A host value's body is a bytea's (host-types.md §8); bytea's own is held inline, and
         // json's is its inline value, UTF-8 checked.
         ColType::Host(e) => crate::host_type::stored_host_value(&e.entry, payload),
-        // A stored jsonpath is its canonical text, UTF-8 checked and not compiled (jsonpath.md §1).
-        ColType::Scalar(ScalarType::JsonPath) => {
-            let str =
-                String::from_utf8(payload).map_err(|_| corrupt("non-UTF-8 jsonpath value"))?;
-            Ok(Value::JsonPath(str))
-        }
         ColType::Scalar(s) if s.is_jsonb_carrier() => jsonb_from_payload(&payload),
         ColType::Scalar(s) if s.is_decimal() => {
             let mut pos = 0usize;
@@ -10268,18 +10262,6 @@ fn read_inline_scalar(
                 return Ok(Value::Null); // skip: no alloc
             }
             Ok(Value::Bytea(bytes.to_vec()))
-        }
-        ScalarType::JsonPath => {
-            // jsonpath: its canonical text in json's form, UTF-8 checked and not compiled
-            // (jsonpath.md §1, format v75).
-            let len = read_u16(buf, pos)? as usize;
-            let bytes = take(buf, pos, len)?;
-            if !mode.constructs() {
-                return Ok(Value::Null); // skip: no alloc, no UTF-8 validation
-            }
-            let s = String::from_utf8(bytes.to_vec())
-                .map_err(|_| corrupt("non-UTF-8 jsonpath value"))?;
-            Ok(Value::JsonPath(s))
         }
         ScalarType::CarrierJsonb => {
             // jsonb: the self-delimiting tagged-node tree (spec/design/json.md §2).

@@ -1805,7 +1805,6 @@ impl Engine {
                 | ResolvedType::Time
                 | ResolvedType::Interval
                 | ResolvedType::Float(_)
-                | ResolvedType::JsonPath
                 | ResolvedType::Composite(_)
                 | ResolvedType::Array(_)
                 | ResolvedType::Enum(_)

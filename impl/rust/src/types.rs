@@ -46,11 +46,6 @@ pub enum ScalarType {
     /// Reuses timestamp's calendar core; stored as a 4-byte order-preserving i32 body (type
     /// code 16). A key this slice (the i32 key encoding is exercised, like timestamp).
     Date,
-    /// A compiled SQL/JSON path (spec/design/jsonpath.md, slice P1a): a first-class scalar
-    /// (reserved type code 20), built from a `'…'::jsonpath` literal. NOT comparable (PG ships no
-    /// opclass — `42883`), and storable from format v75 (jsonpath.md §1): the value, held and stored,
-    /// is the canonical normalized source text, compiled per evaluation.
-    JsonPath,
     /// The blank-padded character type `bpchar` — `char(n)` / `character(n)` (spec/design/bpchar.md).
     /// A text-shaped value (the same codec, leaf layout and length typmod slot as `Text`, on-disk
     /// type code 23) whose trailing spaces are insignificant to comparison, hashing and keys. The
@@ -105,7 +100,6 @@ impl ScalarType {
             ScalarType::Float32 => "f32",
             ScalarType::Float64 => "f64",
             ScalarType::Date => "date",
-            ScalarType::JsonPath => "jsonpath",
             ScalarType::Bpchar => "bpchar",
             ScalarType::Time => "time",
             // A class carrier is no type; its name is its class's.
@@ -137,10 +131,9 @@ impl ScalarType {
             ScalarType::Time => "time_ops",
             // A class carrier names no type and so no class; `uuid_ops` and `bytea_ops` are named
             // by the scalarless types themselves (builtin-registration.md §3.6 item 5).
-            ScalarType::JsonPath
-            | ScalarType::CarrierBytes
-            | ScalarType::CarrierVarbytes
-            | ScalarType::CarrierJsonb => return None,
+            ScalarType::CarrierBytes | ScalarType::CarrierVarbytes | ScalarType::CarrierJsonb => {
+                return None;
+            }
         })
     }
 
@@ -172,7 +165,6 @@ impl ScalarType {
             "f32" | "real" | "float4" => Some(ScalarType::Float32),
             "f64" | "double precision" | "float" | "float8" => Some(ScalarType::Float64),
             "date" => Some(ScalarType::Date),
-            "jsonpath" => Some(ScalarType::JsonPath),
             // The unbounded blank-padded type (bpchar.md §1). The `char` / `character` / `nchar`
             // spellings are type-grammar keywords the parser turns into `bpchar` with a length, so
             // a quoted "char" reaches here as an unknown name.
@@ -254,11 +246,6 @@ impl ScalarType {
     /// Whether this is the `time` (time of day) type.
     pub fn is_time(self) -> bool {
         matches!(self, ScalarType::Time)
-    }
-
-    /// Whether this is the compiled SQL/JSON path type `jsonpath`.
-    pub fn is_jsonpath(self) -> bool {
-        matches!(self, ScalarType::JsonPath)
     }
 
     /// Whether this scalar has an order-preserving **key** encoding (spec/design/encoding.md §2): a
@@ -344,8 +331,7 @@ impl ScalarType {
             | ScalarType::Float32
             | ScalarType::Float64
             | ScalarType::Date
-            | ScalarType::Time
-            | ScalarType::JsonPath => {
+            | ScalarType::Time => {
                 unreachable!(
                     "text/boolean/decimal/bytea/uuid/timestamp/interval/float/date/json/jsonb have no integer range"
                 )
@@ -372,8 +358,7 @@ impl ScalarType {
             | ScalarType::Float32
             | ScalarType::Float64
             | ScalarType::Date
-            | ScalarType::Time
-            | ScalarType::JsonPath => {
+            | ScalarType::Time => {
                 unreachable!(
                     "text/boolean/decimal/bytea/uuid/timestamp/interval/float/date/json/jsonb have no integer range"
                 )
@@ -405,8 +390,7 @@ impl ScalarType {
             | ScalarType::Timestamptz
             | ScalarType::Interval
             | ScalarType::Date
-            | ScalarType::Time
-            | ScalarType::JsonPath => {
+            | ScalarType::Time => {
                 unreachable!(
                     "text/boolean/decimal/bytea/uuid/timestamp/interval/date/json/jsonb have no promotion rank"
                 )
@@ -420,7 +404,7 @@ impl ScalarType {
     }
 
     /// Every scalar member (no class carrier), for exhaustive iteration.
-    pub const fn all() -> [ScalarType; 15] {
+    pub const fn all() -> [ScalarType; 14] {
         [
             ScalarType::Int16,
             ScalarType::Int32,
@@ -434,7 +418,6 @@ impl ScalarType {
             ScalarType::Float32,
             ScalarType::Float64,
             ScalarType::Date,
-            ScalarType::JsonPath,
             ScalarType::Bpchar,
             ScalarType::Time,
         ]
@@ -851,5 +834,10 @@ impl Type {
     /// Whether this is the `jsonb` type, its preloaded entry (builtin-registration.md §3.6 item 5).
     pub fn is_jsonb(&self) -> bool {
         matches!(self, Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.is_jsonb()))
+    }
+    /// Whether this is the `jsonpath` type, its preloaded entry (builtin-registration.md §3.6 item
+    /// 5).
+    pub fn is_jsonpath(&self) -> bool {
+        matches!(self, Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.is_jsonpath()))
     }
 }

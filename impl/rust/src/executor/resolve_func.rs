@@ -2431,7 +2431,6 @@ pub(crate) fn resolve_boolean_filter_unfolded(
         | ResolvedType::Time
         | ResolvedType::Interval
         | ResolvedType::Float(_)
-        | ResolvedType::JsonPath
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
@@ -2871,8 +2870,13 @@ pub(crate) fn adapt_string_literal_to_container(
         }
         // A host type reads the literal by its input (host-types.md §3).
         ResolvedType::Host(h) => {
-            let v = crate::host_type::parse_host(h, s).map_err(|e| e.with_position(pos.0))?;
-            Ok(Some((RExpr::ConstHost(v), other.clone())))
+            let casing = super::host_resolve::session_casing(scope, h);
+            let v = crate::host_type::parse_host_in(h, s, casing)
+                .map_err(|e| e.with_position(pos.0))?;
+            Ok(Some((
+                super::host_resolve::host_const_node(v),
+                other.clone(),
+            )))
         }
         _ => Ok(None),
     }
@@ -5482,8 +5486,6 @@ pub(crate) fn resolved_type_of(ty: ScalarType) -> ResolvedType {
         ResolvedType::Date
     } else if ty.is_time() {
         ResolvedType::Time
-    } else if ty == ScalarType::JsonPath {
-        ResolvedType::JsonPath
     } else if ty.is_float() {
         ResolvedType::Float(ty)
     } else {
@@ -6189,7 +6191,7 @@ pub(crate) fn host_array_ctor(
             let mut elem_types = Vec::with_capacity(items.len());
             for ((it, node), (ty, _)) in items.iter().zip(elems).zip(shapes) {
                 if matches!(it, Expr::Literal(Literal::Text(_), _)) {
-                    nodes.push(super::host_resolve::host_literal_const(e, it)?);
+                    nodes.push(super::host_resolve::host_literal_const(scope, e, it)?);
                     elem_types.push(ResolvedType::Host(e.clone()));
                 } else if matches!(it, Expr::Param(..)) && e.preloaded() {
                     // A bare $N takes a built-in's type, as its scalar context gave it
@@ -7386,20 +7388,9 @@ fn resolve_node(
                     RExpr::ConstInterval(parse_interval(s)?),
                     ResolvedType::Interval,
                 )),
-                // A json or jsonb context is its entry, adopted on the host path
-                // (builtin-registration.md §3.6 item 5).
-                // A string literal adapts to a jsonpath context (a jsonpath function argument) — it is
-                // compiled to a path at resolve (jsonpath.md §1); malformed → 42601.
-                Some(ScalarType::JsonPath) => Ok((
-                    RExpr::ConstJsonPath(
-                        crate::jsonpath::JsonPath::compile(
-                            s,
-                            scope.catalog.session.env.property(),
-                        )?
-                        .render(),
-                    ),
-                    ResolvedType::JsonPath,
-                )),
+                // A json, jsonb or jsonpath context is its entry, adopted on the host path
+                // (builtin-registration.md §3.6 item 5; a jsonpath literal compiles under the
+                // session's casing table, jsonpath.md §1).
                 // A string literal adapts to a bpchar context (a bpchar sibling — bpchar.md §5): the
                 // unbounded bpchar of the string, as PostgreSQL's unknown literal becomes bpchar.
                 Some(ScalarType::Bpchar) => {
@@ -7470,9 +7461,13 @@ fn resolve_node(
             // A host type name (`inet '10.0.0.1'`) reads the string by the type's input
             // (host-types.md §3).
             if let Some(h) = host_registry(scope).hosts.named(type_name) {
-                let v =
-                    crate::host_type::parse_host(h, text).map_err(|e| e.with_position(pos.0))?;
-                return Ok((RExpr::ConstHost(v), ResolvedType::Host(h.clone())));
+                let casing = super::host_resolve::session_casing(scope, h);
+                let v = crate::host_type::parse_host_in(h, text, casing)
+                    .map_err(|e| e.with_position(pos.0))?;
+                return Ok((
+                    super::host_resolve::host_const_node(v),
+                    ResolvedType::Host(h.clone()),
+                ));
             }
             // An enum type name (`mood 'ok'`) reads the string by `enum_in` (enum.md §2).
             if let Some(et) = scope.catalog.enum_type(type_name) {
@@ -7895,42 +7890,6 @@ fn resolve_node(
                     // (spec/types/casts.toml, types.md §9). It needs the inner type to decide (only an i32
                     // / NULL / bool source is castable), so it is handled AFTER the inner is resolved, below
                     // — not guarded here.
-                    // A jsonpath TARGET (casts.toml, jsonpath.md §1): a runtime text expression compiles per
-                    // row through the literal's own parser (42601 malformed; `jsonpath_compile` charged per
-                    // byte, §7) and yields the canonical path text, as PostgreSQL's jsonpath_in. A string
-                    // LITERAL was coerced above; `$1::jsonpath` declares the param as jsonpath; a NULL adapts;
-                    // a jsonpath operand is the identity. Any other source is 42846 (cannot_coerce, as
-                    // PostgreSQL).
-                    if target == ScalarType::JsonPath {
-                        if matches!(inner.as_ref(), Expr::Param(_, _)) {
-                            let (rinner, _) =
-                                resolve(scope, inner, Some(ScalarType::JsonPath), agg, params)?;
-                            return Ok((rinner, ResolvedType::JsonPath));
-                        }
-                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                        return match ity {
-                            ResolvedType::Null | ResolvedType::JsonPath => {
-                                Ok((rinner, ResolvedType::JsonPath))
-                            }
-                            ResolvedType::Text | ResolvedType::Bpchar => Ok((
-                                RExpr::Cast {
-                                    inner: Box::new(rinner),
-                                    target,
-                                    typmod: None,
-                                    varchar_len: None,
-                                    trap: TrapClass::May,
-                                    temporal: None,
-                                    kreg: None,
-                                    to_entry: None,
-                                },
-                                ResolvedType::JsonPath,
-                            )),
-                            _ => Err(EngineError::new(
-                                SqlState::CannotCoerce,
-                                format!("cannot cast type {} to jsonpath", ity.type_name()),
-                            )),
-                        };
-                    }
                     // An interval TARGET (interval.md §6, types.md §5): runtime text → interval parses the
                     // per-row string with the literal's own `parse_interval` (22007/22008 per row) — STABLE,
                     // like PostgreSQL's interval_in, so it flags the plan non-immutable (42P17 in an index
@@ -8160,8 +8119,8 @@ fn resolve_node(
                         // So is casting FROM a host type (bytea and uuid among them, the preloaded ones —
                         // host-types.md §2.2) with no registered cast to the target
                         // (layout-classes.md §13.1; resolve_host_cast resolved every cast that exists).
-                        // An inline built-in with no scalar member (json, jsonb) words its deferral
-                        // as its scalar did (json.md §6), by its values' kind.
+                        // An inline built-in with no scalar member (json, jsonb, jsonpath) words its
+                        // deferral as its scalar did (json.md §6), by its values' kind.
                         ResolvedType::Host(ref h) if h.inline_scalarless().is_some() => {
                             return Err(EngineError::new(
                                 SqlState::FeatureNotSupported,
@@ -8200,13 +8159,6 @@ fn resolve_node(
                             return Err(EngineError::new(
                                 SqlState::FeatureNotSupported,
                                 "casting a range value is not supported yet",
-                            ));
-                        }
-                        // Casting FROM jsonpath (to a numeric target) is deferred (json.md §6).
-                        ResolvedType::JsonPath => {
-                            return Err(EngineError::new(
-                                SqlState::FeatureNotSupported,
-                                cast_from_deferral(Some(crate::host_type::InlineKind::JsonPath)),
                             ));
                         }
                     }
@@ -8313,8 +8265,8 @@ fn resolve_node(
             // NULL at eval).
             let (rop, ty) = resolve(scope, operand, None, agg, params)?;
             match ty {
-                ResolvedType::Text | ResolvedType::JsonPath | ResolvedType::Null => {}
-                ref t if t.is_json() || t.is_jsonb() => {}
+                ResolvedType::Text | ResolvedType::Null => {}
+                ref t if t.is_json() || t.is_jsonb() || t.is_jsonpath() => {}
                 _ => {
                     return Err(EngineError::new(
                         SqlState::DatatypeMismatch,
@@ -9868,8 +9820,7 @@ pub(crate) fn cast_to_text(
         | ResolvedType::Timestamp
         | ResolvedType::Date
         | ResolvedType::Time
-        | ResolvedType::Interval
-        | ResolvedType::JsonPath => Ok(cast(rinner)),
+        | ResolvedType::Interval => Ok(cast(rinner)),
         // host → text / varchar(n) runs the type's output (host-types.md §5.1; the preloaded
         // uuid's is uuid_out, §2.2): immutable, and trap-free with equal results for equal values
         // (layout-classes.md §13.1, [`cast_trap_class`]).

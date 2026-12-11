@@ -83,7 +83,6 @@ import {
   isFloat,
   isInteger,
   isInterval,
-  isJsonPath,
   isJsonbCarrier,
   isText,
   isBpchar,
@@ -1088,9 +1087,9 @@ export function resolvedTypeOf(ty: ScalarType): ResolvedType {
   if (isBool(ty)) return { kind: "bool" };
   if (isDecimal(ty)) return { kind: "decimal" };
   if (isFloat(ty)) return { kind: "float", ty };
-  // A class carrier is no type (builtin-registration.md §3.6 item 5): uuid's, bytea's, json's and
-  // jsonb's resolved types are their entries (UUID_RT, BYTEA_RT, JSON_RT, JSONB_RT), never a
-  // scalar's.
+  // A class carrier is no type (builtin-registration.md §3.6 item 5): uuid's, bytea's, json's,
+  // jsonb's and jsonpath's resolved types are their entries (UUID_RT, BYTEA_RT, JSON_RT, JSONB_RT,
+  // JSONPATH_RT), never a scalar's.
   if (isBytesCarrier(ty) || isVarbytesCarrier(ty) || isJsonbCarrier(ty)) {
     throw new Error(`BUG: the ${ty} class carrier has no resolved type`);
   }
@@ -1099,7 +1098,6 @@ export function resolvedTypeOf(ty: ScalarType): ResolvedType {
   if (isDate(ty)) return { kind: "date" };
   if (isTime(ty)) return { kind: "time" };
   if (isInterval(ty)) return { kind: "interval" };
-  if (isJsonPath(ty)) return { kind: "jsonpath" };
   return { kind: "int", ty };
 }
 
@@ -1186,8 +1184,6 @@ export function rtName(t: ResolvedType): string {
       return "time";
     case "interval":
       return "interval";
-    case "jsonpath":
-      return "jsonpath";
     case "composite":
       // A named composite is its type name; an anonymous ROW(...) is `record` (PG).
       return t.name ?? "record";
@@ -2106,8 +2102,6 @@ export function typeFromResolved(rt: ResolvedType): Type {
       return scalarT("time");
     case "interval":
       return scalarT("interval");
-    case "jsonpath":
-      return scalarT("jsonpath");
     case "composite":
       if (rt.name !== null) return compositeT(rt.name);
       return recordT(rt.fields.map((f) => ({ name: f.name, ty: typeFromResolved(f.type) })));
@@ -2324,7 +2318,7 @@ function checkHostParamText(v: Value): void {
 // assigned to the type is; a range value is canonicalized as a range constructor's result is; every
 // other value takes the storage coercion of a column of the type.
 function bindContainerParam(v: Value, ty: ColType, label: string, iz: InputZone): Value {
-  if (ty.kind === "scalar" && ty.host !== undefined) return storeHost(v, ty.host, false, label);
+  if (ty.kind === "scalar" && ty.host !== undefined) return storeHost(v, ty.host, false, label, iz);
   if (v.kind === "text") {
     if (ty.kind === "array") return coerceStringToArray(v.text, ty.elem, iz);
     if (ty.kind === "range") return coerceStringToRange(v.text, rangeParamDesc(ty), iz);

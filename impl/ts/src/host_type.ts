@@ -40,6 +40,7 @@ import {
   engineCodecNamed,
   hostCodecError,
   type InlineValueKind,
+  type SessionInput,
   type PreloadedDecimalIO,
   type PreloadedFloatIO,
   type PreloadedIntervalIO,
@@ -54,6 +55,8 @@ import type { Decimal } from "./decimal.ts";
 import type { Interval } from "./interval.ts";
 import type { Typmod } from "./resolve.ts";
 import type { JsonNode } from "./json.ts";
+import type { SqlState } from "./sqlstate.ts";
+import type { PropertyTable } from "./collation.ts";
 import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
 
 // HostTypeInput parses a host type's text form into its canonical body; it throws to fail. A thrown
@@ -382,6 +385,10 @@ export type Preload = {
   inline?: boolean;
   // The value kind its codec names for an inline-only type (EngineCodec.valueKind).
   valueKind?: InlineValueKind;
+  // Its codec's cast rules (EngineCodec.sessionInput, castIdentityBare, castRefusal).
+  sessionInput?: SessionInput;
+  castIdentityBare?: boolean;
+  castRefusal?: SqlState;
   typmod?: PreloadedTypmod;
 };
 
@@ -463,6 +470,12 @@ export class HostTypeEntry {
   // valueKind is an inline-only preloaded type's value kind, its codec's ("text", "bpchar", "json",
   // "jsonpath", "jsonb"); null for every other entry.
   readonly valueKind: InlineValueKind | null;
+  // sessionInput, castIdentityBare and castRefusal are its codec's cast rules (EngineCodec):
+  // jsonpath's session-aware, metered compile, its node-free identity cast and its 42846 refusal; null,
+  // false and null for every other entry.
+  readonly sessionInput: SessionInput | null;
+  readonly castIdentityBare: boolean;
+  readonly castRefusal: SqlState | null;
   // The preloaded jsonb's input and output (layout-classes.md §13.7 7j; null otherwise): its values
   // stay inline ({kind: "jsonb"}), and no host type claims the class, so they have no API type.
   readonly jsonbInput: ((text: string) => JsonNode) | null;
@@ -585,6 +598,9 @@ export class HostTypeEntry {
     this.typmodPacking = preload?.typmod ?? null;
     this.inline = preload?.inline === true;
     this.valueKind = preload?.valueKind ?? null;
+    this.sessionInput = preload?.sessionInput ?? null;
+    this.castIdentityBare = preload?.castIdentityBare === true;
+    this.castRefusal = preload?.castRefusal ?? null;
     this.kind = layout.kind;
     this.key = key;
     this.customKey = layout.kind === HOST_KIND_CUSTOM_KEY;
@@ -665,6 +681,14 @@ export class HostTypeEntry {
     return this.isPreloaded && this.scalar !== null;
   }
 
+  // selectLiteralAdapts reports a type a bare string literal in an INSERT ... SELECT list adapts to
+  // (grammar.md §24): every host type and every built-in entry with a class codec, but not an inline
+  // one (json, jsonb, jsonpath: builtin-registration.md §3.6 item 5), which takes it as text and is
+  // 42804, as its scalar was.
+  selectLiteralAdapts(): boolean {
+    return !this.inline;
+  }
+
   // keyable reports a type with a key encoding: a comparable one, but not one of the jsonb class,
   // which has an equality and no key yet — kept by name of the class (layout-classes.md §13.7 7j
   // item 3).
@@ -703,6 +727,9 @@ export class HostTypeEntry {
             scalar: this.scalar,
             inline: this.inline,
             ...(this.valueKind !== null ? { valueKind: this.valueKind } : {}),
+            ...(this.sessionInput !== null ? { sessionInput: this.sessionInput } : {}),
+            ...(this.castIdentityBare ? { castIdentityBare: true } : {}),
+            ...(this.castRefusal !== null ? { castRefusal: this.castRefusal } : {}),
             ...(this.typmodPacking !== null ? { typmod: this.typmodPacking } : {}),
           }
         : null,
@@ -1006,6 +1033,15 @@ export function rtIsJsonb(t: ResolvedType): boolean {
   return t.kind === "host" && t.t === JSONB_HOST;
 }
 
+// JSONPATH_RT is jsonpath's resolved type: its preloaded entry, as json's is (builtin-registration.md
+// §3.6 item 5).
+export const JSONPATH_RT: ResolvedType = { kind: "host", t: JSONPATH_HOST };
+
+// rtIsJsonPath reports the resolved jsonpath type: its preloaded entry.
+export function rtIsJsonPath(t: ResolvedType): boolean {
+  return t.kind === "host" && t.t === JSONPATH_HOST;
+}
+
 // rtInClass reports a type on the host path whose entry's layout class is c (a property no type
 // name states: no host type may claim the jsonb class, layout-classes.md §13.7 7j item 5).
 export function rtInClass(t: ResolvedType, c: LayoutClass): boolean {
@@ -1040,8 +1076,8 @@ function registerReservedTier(reg: HostRegistration, t: ReservedTier): void {
 }
 
 // preloadedOfScalar is the preloaded type the catalog family of scalar s names (every built-in
-// scalar's inline entry for its own), or null. uuid, bytea, json and jsonb have no scalar member
-// (builtin-registration.md §3.6 item 5).
+// scalar's inline entry for its own), or null. uuid, bytea, json, jsonb and jsonpath have no scalar
+// member (builtin-registration.md §3.6 item 5).
 export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   switch (s) {
     case "boolean":
@@ -1072,19 +1108,17 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
       return DECIMAL_HOST;
     case "interval":
       return INTERVAL_HOST;
-    case "jsonpath":
-      return JSONPATH_HOST;
     default:
       return null;
   }
 }
 
-// preloadedNamed is the built-in type named name that has no scalar member (uuid, bytea, json, jsonb:
-// builtin-registration.md §3.6 item 5; its canonical name, none has an alias), or null: such a type
-// is its registered entry alone, and every place a built-in type name resolves reads it as that
-// entry. Every other built-in type (the integers, the temporal types, boolean, the floats, the
-// string types, decimal, interval and jsonpath) is named through scalarTypeFromName (its
-// aliases included) and answers as the built-in scalar there.
+// preloadedNamed is the built-in type named name that has no scalar member (uuid, bytea, json, jsonb,
+// jsonpath: builtin-registration.md §3.6 item 5; its canonical name, none has an alias), or null:
+// such a type is its registered entry alone, and every place a built-in type name resolves reads it
+// as that entry. Every other built-in type (the integers, the temporal types, boolean, the floats,
+// the string types, decimal and interval) is named through scalarTypeFromName (its aliases included)
+// and answers as the built-in scalar there.
 export function preloadedNamed(name: string): HostTypeEntry | null {
   for (const b of BUILTIN_TYPES) {
     const e = b.entry;
@@ -1093,8 +1127,8 @@ export function preloadedNamed(name: string): HostTypeEntry | null {
   return null;
 }
 
-// scalarlessBuiltins is every built-in type with no scalar member (uuid, bytea, json, jsonb), in scalars.toml
-// order (builtin-registration.md §3.6 item 5).
+// scalarlessBuiltins is every built-in type with no scalar member (uuid, bytea, json, jsonb, jsonpath),
+// in scalars.toml order (builtin-registration.md §3.6 item 5).
 export function scalarlessBuiltins(): HostTypeEntry[] {
   const out: HostTypeEntry[] = [];
   for (const b of BUILTIN_TYPES) if (b.entry !== null && b.entry.scalar === null) out.push(b.entry);
@@ -1120,8 +1154,8 @@ export function builtinSigNamed(name: string): HostSig | undefined {
 }
 
 // familyEntryOf is the entry of the built-in type with no scalar member whose catalog family is
-// family (uuid's, bytea's, json's, jsonb's), or null: the type a slot of that family names is the entry alone
-// (builtin-registration.md §3.6 item 5).
+// family (uuid's, bytea's, json's, jsonb's, jsonpath's), or null: the type a slot of that family names
+// is the entry alone (builtin-registration.md §3.6 item 5).
 export function familyEntryOf(family: string): HostTypeEntry | null {
   for (const b of BUILTIN_TYPES) {
     const e = b.entry;
@@ -1691,6 +1725,25 @@ export function parseHost(e: HostTypeEntry, text: string): HostValue {
   return hostValueOf(e, body);
 }
 
+// parseTypeInputIn is parseTypeInput for a cast or a literal read in a session whose casing table is
+// prop (undefined: the ASCII table): a type whose codec has a session input (jsonpath's,
+// builtin-registration.md §3.6 item 5) reads text under prop, unmetered; any other type is
+// parseTypeInput.
+export function parseTypeInputIn(
+  e: HostTypeEntry,
+  text: string,
+  prop: PropertyTable | undefined,
+): Value {
+  if (e.sessionInput === null) return parseTypeInput(e, text);
+  let out: string;
+  try {
+    out = e.sessionInput(text, prop, null);
+  } catch (err) {
+    throw hostInputErr(e, text, err);
+  }
+  return { kind: e.valueKind, text: out } as Value;
+}
+
 // parseTypeInput runs a type entry's input over text: a host-path type's (parseHost), or an inline
 // preloaded type's, whose value is its own scalar's inline form (layout-classes.md §13.7 7b–7j): an
 // integer's int2in/int4in/int8in with its 22P02 and 22003 texts, a temporal type's date_in/time_in/
@@ -2093,6 +2146,9 @@ function newEntry(
       // inline value form its codec gives them (json's {kind: "json"}), which no host form shares.
       inline: scalar !== null || codec.valueKind !== null,
       ...(codec.valueKind !== null ? { valueKind: codec.valueKind } : {}),
+      ...(codec.sessionInput !== null ? { sessionInput: codec.sessionInput } : {}),
+      ...(codec.castIdentityBare ? { castIdentityBare: true } : {}),
+      ...(codec.castRefusal !== null ? { castRefusal: codec.castRefusal } : {}),
       ...(codec.typmod !== null ? { typmod: codec.typmod } : {}),
     },
     key,

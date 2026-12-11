@@ -567,11 +567,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     every untyped argument is a literal the exact step could not place (`jsonb_set(j, '{a}',
     '1')`, `jsonb_each('{"a":1}')`). _(size: S)_
   - [ ] _follow-on:_ retire the non-role `scalarType` members (builtin-registration.md §7 step 6c
-    item 5). **Done in every core for `uuid`, `bytea`, `json` and `jsonb`** (2026-12-11; the
-    `bytes(n)`, `varbytes` and `jsonb` carriers are class constants, `json` and `jsonb` keep their
-    inline value kinds). **Go done for `jsonpath`** (2026-12-11; its cast rules are its codec's);
-    **Rust and TS remain** for `jsonpath`. Then `date`, `time`, `timestamp`, `timestamptz` and
-    `interval` in every core, benched on the json (`BenchmarkJSON*`) and datetime lanes.
+    item 5). **Done in every core for `uuid`, `bytea`, `json`, `jsonb` and `jsonpath`** (2026-12-11;
+    the `bytes(n)`, `varbytes` and `jsonb` carriers are class constants, `json`, `jsonb` and
+    `jsonpath` keep their inline value kinds, and `jsonpath`'s cast rules are its codec's). Then
+    `date`, `time`, `timestamp`, `timestamptz` and `interval` in every core, benched on the json
+    (`BenchmarkJSON*`) and datetime lanes.
     _(size: L)_
 - [x] **Runtime function registry.** → [extensibility.md §5](spec/design/extensibility.md)
   - [ ] _follow-on:_ built-in type-vtable dogfood (Fork A).

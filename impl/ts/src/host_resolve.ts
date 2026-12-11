@@ -39,6 +39,7 @@ import {
 } from "./executor.ts";
 import { type HostFuncEntry, type HostFunctions, lookupCast, sigCollatable } from "./extension.ts";
 import { HostValueRun } from "./host_batch.ts";
+import type { PropertyTable } from "./collation.ts";
 import type { InlineValueKind } from "./engine_codec.ts";
 import { castAppliesIn, lookupPreloadedCast } from "./cast_registry.ts";
 import {
@@ -49,7 +50,7 @@ import {
   type HostValue,
   hostOutput,
   parseHost,
-  parseTypeInput,
+  parseTypeInputIn,
   preloadedNamed,
   sameSig,
   setBuiltinOperatorAcceptsHook,
@@ -156,8 +157,6 @@ export function sigOfResolved(t: ResolvedType): HostSig | null {
   switch (t.kind) {
     case "host":
       return t.t.scalar ?? t.t;
-    case "jsonpath":
-      return "jsonpath";
     default:
       return resolvedToScalar(t);
   }
@@ -489,17 +488,26 @@ export function hostExactSigMatch(
   return null;
 }
 
-// hostLiteralConst reads a bare string literal as a host type's input (a host-type constant). A
-// scalarless inline built-in's value (json's) is the constant of its inline kind.
-export function hostLiteralConst(e: HostTypeEntry, arg: Expr): RExpr {
+// hostLiteralConst reads a bare string literal as a host type's input (a host-type constant), in
+// scope's session (parseTypeInputIn). A scalarless inline built-in's value (json's, jsonpath's) is
+// the constant of its inline kind.
+export function hostLiteralConst(scope: Scope, e: HostTypeEntry, arg: Expr): RExpr {
   if (arg.kind !== "literal" || arg.literal.kind !== "text") {
     throw new Error("hostLiteralConst over a non-literal");
   }
   const text = arg.literal.text;
   if (e.inline) {
-    return valueToRExpr(atPosition(exprLocation(arg), () => parseTypeInput(e, text)));
+    const prop = sessionProp(scope, e);
+    return valueToRExpr(atPosition(exprLocation(arg), () => parseTypeInputIn(e, text, prop)));
   }
   return { kind: "constHost", value: atPosition(exprLocation(arg), () => parseHost(e, text)) };
+}
+
+// sessionProp is the session's casing table for a literal read of e in scope, undefined when e's
+// input reads no session (only a codec with a session input reads it, jsonpath's).
+export function sessionProp(scope: Scope, e: HostTypeEntry): PropertyTable | undefined {
+  if (e.sessionInput === null) return undefined;
+  return scope.catalog.environment.property();
 }
 
 // resolveAdopting resolves e with t as its context, a slot's or a sibling's: a scalar's is resolve's
@@ -515,7 +523,7 @@ export function resolveAdopting(
 ): { node: RExpr; type: ResolvedType } {
   if (!sigIsHost(t)) return resolve(scope, e, t, ag, params);
   if (e.kind === "literal" && e.literal.kind === "text") {
-    return { node: hostLiteralConst(t, e), type: sigResolved(t) };
+    return { node: hostLiteralConst(scope, t, e), type: sigResolved(t) };
   }
   if (e.kind === "param") return adoptUnknownArg(scope, e, sigColType(t), NULL_NODE, params);
   return resolve(scope, e, null, ag, params);
@@ -535,7 +543,9 @@ export function adoptHostSlot(
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
   if (literal) {
-    if (sigIsHost(slot)) return { node: hostLiteralConst(slot, arg), type: sigResolved(slot) };
+    if (sigIsHost(slot)) {
+      return { node: hostLiteralConst(scope, slot, arg), type: sigResolved(slot) };
+    }
     return resolve(scope, arg, slot, ag, params);
   }
   return adoptUnknownArg(scope, arg, sigColType(slot), node, params);
@@ -1362,7 +1372,7 @@ function resolveCastToHost(
 ): { node: RExpr; type: ResolvedType } {
   const target: ResolvedType = { kind: "host", t: h };
   if (inner.kind === "literal" && inner.literal.kind === "text") {
-    return { node: hostLiteralConst(h, inner), type: target };
+    return { node: hostLiteralConst(scope, h, inner), type: target };
   }
   if (inner.kind === "literal" && inner.literal.kind === "null") {
     return { node: { kind: "constNull" }, type: target };
@@ -1372,8 +1382,9 @@ function resolveCastToHost(
   }
   const r = resolve(scope, inner, null, ag, params);
   const ity = r.type;
-  if (ity.kind === "host" && ity.t === h && h.inline) {
-    // An inline built-in's identity cast keeps its node, as a scalar's does (its cost).
+  if (ity.kind === "host" && ity.t === h && h.inline && !h.castIdentityBare) {
+    // An inline built-in's identity cast keeps its node, as a scalar's does (its cost), unless its
+    // codec's is bare (jsonpath's, as PostgreSQL's): then it is its operand, below.
     return { node: inlineCastNode(h, r.node), type: target };
   }
   if (ity.kind === "null" || (ity.kind === "host" && ity.t.name === h.name)) {
@@ -1388,13 +1399,18 @@ function resolveCastToHost(
     }
   }
   if (h.inline) {
-    // A built-in type with no scalar member whose values are inline (json): casts.toml's casts into
-    // it (text, bpchar, jsonb → json) are I/O casts (castIntoEntry, json.md §6.1); any other source
-    // is jed's forbidden-cast 42804 (PG reports 42846 — a documented divergence).
+    // A built-in type with no scalar member whose values are inline (json, jsonb, jsonpath):
+    // casts.toml's casts into it (text, bpchar, jsonb → json) are I/O casts (castIntoEntry, json.md
+    // §6.1; a codec's session input compiles a jsonpath per row, metered); any other source is jed's
+    // forbidden-cast 42804 (PG reports 42846 — a documented divergence), or the codec's own refusal
+    // (jsonpath's 42846, as PostgreSQL).
     if (src !== null && lookupPreloadedCast(src, h) !== null) {
       return { node: inlineCastNode(h, r.node), type: target };
     }
     if (ity.kind === "enum") throw enumCastError(ity, h.name);
+    if (h.castRefusal !== null) {
+      throw engineError(h.castRefusal, `cannot cast type ${rtName(ity)} to ${h.name}`);
+    }
     throw typeError(`cannot cast type ${rtName(ity)} to ${h.name}`);
   }
   if (ity.kind === "text" || ity.kind === "bpchar") {
@@ -1440,7 +1456,8 @@ export function castFromDeferral(k: InlineValueKind): string {
 }
 
 // inlineCastNode is a cast of operand into h, a built-in type with no scalar member whose values are
-// inline (json, jsonb): its target is the entry (castIntoEntry), and `target` its class's carrier.
+// inline (json, jsonb, jsonpath): its target is the entry (castIntoEntry), and `target` its class's
+// carrier.
 export function inlineCastNode(h: HostTypeEntry, operand: RExpr): RExpr {
   return {
     kind: "cast",

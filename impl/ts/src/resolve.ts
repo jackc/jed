@@ -141,6 +141,7 @@ import {
   resolveAdopting,
   castFromDeferral,
   inlineCastNode,
+  sessionProp,
 } from "./host_resolve.ts";
 import {
   BYTEA_HOST,
@@ -148,12 +149,14 @@ import {
   JSON_RT,
   JSONB_HOST,
   JSONB_RT,
+  JSONPATH_RT,
+  rtIsJsonPath,
   rtIsJson,
   rtIsJsonb,
   type HostSig,
   type HostTypeEntry,
   parseHost,
-  parseTypeInput,
+  parseTypeInputIn,
   builtinTypeNamed,
   preloadedNamed,
   rtIsBytea,
@@ -205,7 +208,6 @@ import {
   isInteger,
   rank,
   isInterval,
-  isJsonPath,
   isText,
   isBpchar,
   isTextLike,
@@ -228,12 +230,10 @@ import { dateClockSpecial, parseDate } from "./date.ts";
 import { parseInterval } from "./interval.ts";
 import { jsonbIn, parsePreservingJson, parseShapeJson } from "./json.ts";
 import {
-  compile as jsonPathCompile,
   compileMetered as jsonPathCompileMetered,
   type EvalOpts as JsonPathEvalOpts,
   evalPath as jsonPathEval,
   evalPathSilent as jsonPathEvalSilent,
-  render as jsonPathRender,
 } from "./jsonpath.ts";
 import type { ExtractSrc } from "./datetime_fn.ts";
 import { extractField } from "./datetime_fn.ts";
@@ -1468,9 +1468,10 @@ function resolveNode(
       // A host type name (`inet '10.0.0.1'`) reads the string by the type's input (host-types.md §3).
       const h = hostTypeNamed(hostRegistryOf(scope), e.typeName);
       if (h?.inline) {
-        // An inline built-in (json) reads it into its inline value (builtin-registration.md §3.6
-        // item 5).
-        const v = atPosition(e.loc, () => parseTypeInput(h, e.text));
+        // An inline built-in (json, jsonpath) reads it into its inline value under the session
+        // (builtin-registration.md §3.6 item 5).
+        const prop = sessionProp(scope, h);
+        const v = atPosition(e.loc, () => parseTypeInputIn(h, e.text, prop));
         return { node: valueToRExpr(v), type: { kind: "host", t: h } };
       }
       if (h !== null) {
@@ -1672,7 +1673,7 @@ function hostArrayCtor(
   const elemTypes: ResolvedType[] = [];
   for (const el of e.elements) {
     if (el.kind === "literal" && el.literal.kind === "text") {
-      nodes.push(hostLiteralConst(t, el));
+      nodes.push(hostLiteralConst(scope, t, el));
       elemTypes.push({ kind: "host", t });
       continue;
     }
@@ -2115,18 +2116,6 @@ function resolveLiteralExpr(
             value: parseInterval(e.literal.text),
           },
           type: { kind: "interval" },
-        };
-      }
-      if (ctx !== null && isJsonPath(ctx)) {
-        // A string adapts to a jsonpath context (a jsonpath function argument) — it is compiled
-        // to a path at resolve (jsonpath.md §1); malformed → 42601 / unsupported → 0A000.
-        return {
-          node: {
-            kind: "constJsonPath",
-            // Canonical text only — a like_regex fold never changes it (no casing table).
-            value: jsonPathRender(jsonPathCompile(e.literal.text, undefined)),
-          },
-          type: { kind: "jsonpath" },
         };
       }
       // A string literal adapts to a bpchar context (a bpchar sibling — bpchar.md §5): the unbounded
@@ -2937,36 +2926,6 @@ function resolveCastExpr(
   // A boolean target (`CAST(x AS boolean)`, `x::boolean`) is the boolean cast slice
   // (spec/types/casts.toml, types.md §9). It needs the inner type to decide (only an i32 / NULL
   // / bool source is castable), so it is handled AFTER the inner is resolved, below.
-  // A jsonpath TARGET (casts.toml, jsonpath.md §1): a runtime text expression compiles per row
-  // through the literal's own parser (42601 malformed; jsonpath_compile charged per byte, §7) and
-  // yields the canonical path text, as PostgreSQL's jsonpath_in. A string LITERAL was coerced above;
-  // `$1::jsonpath` declares the param as jsonpath; a NULL adapts; a jsonpath operand is the identity.
-  // Any other source is 42846 (cannot_coerce, as PostgreSQL).
-  if (isJsonPath(target)) {
-    if (e.inner.kind === "param") {
-      const pinner = resolve(scope, e.inner, "jsonpath", ag, params);
-      return { node: pinner.node, type: { kind: "jsonpath" } };
-    }
-    const inner = resolve(scope, e.inner, null, ag, params);
-    const ik = inner.type.kind;
-    if (ik === "null" || ik === "jsonpath") {
-      return { node: inner.node, type: { kind: "jsonpath" } };
-    }
-    if (ik === "text" || ik === "bpchar") {
-      return {
-        node: {
-          kind: "cast",
-          target,
-          typmod,
-          varcharLen: null,
-          temporal: null,
-          operand: inner.node,
-        },
-        type: { kind: "jsonpath" },
-      };
-    }
-    throw engineError("cannot_coerce", `cannot cast type ${rtName(inner.type)} to jsonpath`);
-  }
   // Datetime casts (timezones.md §9.3, types.md §5): a timestamp/timestamptz/date TARGET from
   // another datetime family or from runtime text. A same-family cast is the identity; a
   // cross-family or text cast becomes a dateConvert node (the zone-crossing ones read the session
@@ -3146,8 +3105,8 @@ function resolveCastExpr(
   // (layout-classes.md §13.1; resolveHostCast resolved every cast that exists).
   if (inner.type.kind === "host") {
     if (inner.type.t.inline && !inner.type.t.scalarMember()) {
-      // An inline built-in with no scalar member (json, jsonb) words its deferral as its scalar
-      // did (json.md §6), by its values' kind.
+      // An inline built-in with no scalar member (json, jsonb, jsonpath) words its deferral as its
+      // scalar did (json.md §6), by its values' kind.
       throw engineError("feature_not_supported", castFromDeferral(inner.type.t.valueKind!));
     }
     throw engineError(
@@ -3190,10 +3149,6 @@ function resolveCastExpr(
   // Casting FROM an array (array→text, element-wise array→array) is deferred (array.md §7/§12).
   if (inner.type.kind === "array") {
     throw engineError("feature_not_supported", "casting an array value is not supported yet");
-  }
-  // Casting FROM jsonpath (to a target no cast reaches) is deferred (spec/design/json.md §6).
-  if (inner.type.kind === "jsonpath") {
-    throw engineError("feature_not_supported", castFromDeferral("jsonpath"));
   }
   // int→int (range check), int→decimal (widen), decimal→int (explicit, round),
   // decimal→decimal (re-scale), the float casts (int↔float, decimal↔float, float↔float — all
@@ -4755,8 +4710,8 @@ export function resolveBuiltinBinary(
           `operator does not exist: ${rtName(ctx.type)} ${sym} jsonpath`,
         );
       }
-      const path = resolve(scope, rhs, "jsonpath", ag, params);
-      if (path.type.kind !== "jsonpath" && path.type.kind !== "null") {
+      const path = reResolveUnder(scope, rhs, JSONPATH_RT, null, ag, params);
+      if (!rtIsJsonPath(path.type) && path.type.kind !== "null") {
         throw engineError(
           "undefined_function",
           `operator does not exist: jsonb ${sym} (a non-jsonpath)`,
@@ -5562,9 +5517,9 @@ export function resolveJsonSqlFn(
           rtName(rctx.type),
       );
   }
-  // The path — a jsonpath; a bare string literal compiles.
-  const rpath = resolve(scope, path, "jsonpath", ag, params);
-  if (rpath.type.kind !== "jsonpath" && rpath.type.kind !== "null") {
+  // The path — a jsonpath, resolved under its type; a bare string literal compiles.
+  const rpath = reResolveUnder(scope, path, JSONPATH_RT, null, ag, params);
+  if (!rtIsJsonPath(rpath.type) && rpath.type.kind !== "null") {
     throw engineError(
       "datatype_mismatch",
       "the path of a SQL/JSON query function must be a jsonpath",
@@ -6536,7 +6491,6 @@ export function castToText(
     case "date":
     case "time":
     case "interval":
-    case "jsonpath":
       return cast;
     // array → text (spec/design/array.md §7): array_out renders {…} per row. Explicit only, like the
     // scalar casts above. Handled by arrayCast (toElem null). A timestamptz anywhere in the element

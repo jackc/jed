@@ -188,7 +188,8 @@ impl RExpr {
                     return match inner.eval(row, env, m)? {
                         Value::Null => Ok(Value::Null),
                         v if h.inline_scalarless().is_some() => {
-                            cast_into_entry(v, h, rexpr_is_constant(inner), m)
+                            let casing = env.exec.session.env.property();
+                            cast_into_entry(v, h, rexpr_is_constant(inner), casing, m)
                         }
                         v => cast_between_byte_classes(v, h),
                     };
@@ -289,17 +290,8 @@ impl RExpr {
                             Ok(Value::Int(i64::from(b)))
                         }
                     }
-                    // text → jsonpath (casts.toml): the per-row text compiles through the literal's
-                    // own parser (42601 malformed) and yields the canonical path text, as
-                    // PostgreSQL's jsonpath_in; the compile is metered like every evaluation-time
-                    // compile (jsonpath.md §7).
-                    Value::Text(s) if *target == ScalarType::JsonPath => {
-                        let casing = env.exec.session.env.property();
-                        Ok(Value::JsonPath(
-                            crate::jsonpath::compile_cast_metered(&s, casing, m)?.render(),
-                        ))
-                    }
-                    // A cast into json or jsonb is cast_into_entry's (spec/design/json.md §6.1).
+                    // A cast into json, jsonb or jsonpath is cast_into_entry's (spec/design/json.md
+                    // §6.1; jsonpath.md §1).
                     // text → interval (types.md §5): the literal's own input per row —
                     // parse_interval (22007/22008).
                     // A runtime text is read WITHOUT the qualifier and then cut to it, as
@@ -567,7 +559,8 @@ impl RExpr {
                     // A bpchar source is read as its PADDED string, PostgreSQL's I/O cast
                     // (bpchar.md §6), as by every built-in input cast.
                     (Value::Text(s) | Value::Bpchar(s), Some(ColType::Host(e))) => {
-                        crate::host_type::parse_host(&e.entry, &s)
+                        let casing = env.exec.session.env.property();
+                        crate::host_type::parse_host_in(&e.entry, &s, casing)
                     }
                     _ => unreachable!(
                         "a CompositeCast operand is text or composite (resolver-gated)"
@@ -4308,7 +4301,7 @@ fn eval_host_array_cast(
                     Value::Text(s) | Value::Bpchar(s) => s.as_str(),
                     _ => "",
                 };
-                crate::host_type::parse_host(&e.entry, text)?
+                crate::host_type::parse_host_in(&e.entry, text, env.exec.session.env.property())?
             }
             HostElemCast::Output => {
                 let text = match &el {

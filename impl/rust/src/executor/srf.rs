@@ -241,13 +241,11 @@ impl Engine {
                     "a composite/array column in a record column-definition list is not supported yet",
                 ));
             }
-            // json and jsonb, built-ins with no scalar member (builtin-registration.md §3.6 item 5),
-            // are their entries.
+            // A built-in with no scalar member (uuid, bytea, json, jsonb, jsonpath:
+            // builtin-registration.md §3.6 item 5) is its entry.
             let (ty, tm) = match crate::host_type::scalarless_builtin_named(&d.type_name) {
-                Some(e) if e.inline_scalarless().is_some() => {
-                    resolve_builtin_decl(&d.type_name, &d.type_mod)?
-                }
-                _ => {
+                Some(_) => resolve_builtin_decl(&d.type_name, &d.type_mod)?,
+                None => {
                     let (st, tm) = resolve_type_and_typmod(&d.type_name, &d.type_mod)?;
                     (Type::Scalar(st), tm)
                 }
@@ -451,14 +449,14 @@ impl Engine {
             ));
         }
         // The root path — a constant jsonpath (a string literal compiles).
-        let (rpath, pt) = resolve(
+        let (rpath, pt) = resolve_under(
             &arg_scope,
             &jt.path,
-            Some(ScalarType::JsonPath),
+            &ResolvedType::jsonpath(),
             &mut AggCtx::Forbidden,
             ptypes,
         )?;
-        if !matches!(pt, ResolvedType::JsonPath) {
+        if !pt.is_jsonpath() {
             return Err(EngineError::new(
                 SqlState::DatatypeMismatch,
                 "the path of JSON_TABLE must be a constant jsonpath",

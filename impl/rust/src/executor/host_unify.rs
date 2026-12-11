@@ -61,7 +61,6 @@ pub(crate) fn type_category(t: &ResolvedType) -> (u8, bool) {
         ResolvedType::Composite(_) => (b'C', false),
         ResolvedType::Enum(_) => (b'E', false),
         ResolvedType::Range(_) => (b'R', false),
-        ResolvedType::JsonPath => scalar_category(ScalarType::JsonPath),
         _ => resolved_to_scalar(t).map_or((b'U', false), scalar_category),
     }
 }
@@ -421,7 +420,7 @@ pub(crate) fn adapt_literal_to_common(
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
     match to {
-        ResolvedType::Host(h) => Ok((host_literal_const(h, e)?, to.clone())),
+        ResolvedType::Host(h) => Ok((host_literal_const(scope, h, e)?, to.clone())),
         ResolvedType::Text => {
             let Expr::Literal(Literal::Text(s), _) = e else {
                 unreachable!("a literal input is a bare string literal")

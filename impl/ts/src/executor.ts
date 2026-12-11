@@ -606,13 +606,15 @@ import {
   JSON_RT,
   JSONB_HOST,
   JSONB_RT,
+  JSONPATH_RT,
+  rtIsJsonPath,
   rtIsJson,
   rtIsJsonb,
   byteaHostValue,
   builtinSigNamed,
   builtinTypeNamed,
   familyEntryOf,
-  parseHost,
+  parseTypeInputIn,
   preloadedNamed,
   scalarlessBuiltins,
   isByteaValue,
@@ -18270,11 +18272,11 @@ export class Engine {
           // A host column reads the literal by its type's input now, as a built-in string-native
           // column does (layout-classes.md §13.1).
           const e = col.type.entry;
-          if (e === null || e.unavailable !== "") continue;
+          if (e === null || e.unavailable !== "" || !e.selectLiteralAdapts()) continue;
           const lit = outputColumnStringLiteral(ins.source.query, p);
           if (lit === undefined) continue;
           try {
-            storeHost(textValue(lit), e, false, col.name);
+            storeHost(textValue(lit), e, false, col.name, this.inputZone());
           } catch (err) {
             throw positionedAt(err, outputColumnLocation(ins.source.query, p));
           }
@@ -18375,7 +18377,11 @@ export class Engine {
             continue;
           }
           const literal =
-            src.kind === "text" && outputColumnIsStringLiteral(ins.source.query, p);
+            src.kind === "text" &&
+            outputColumnIsStringLiteral(ins.source.query, p) &&
+            (col.type.kind !== "host" ||
+              col.type.entry === null ||
+              col.type.entry.selectLiteralAdapts());
           const colRT = resolvedTypeOfCol(col.type, this);
           if (
             src.kind !== "null" &&
@@ -29209,9 +29215,9 @@ export class Engine {
           "the context item of JSON_TABLE must be json/jsonb/text, not " + rtName(rctx.type),
         );
     }
-    // The root path — a constant jsonpath (a string literal compiles).
-    const rpath = resolve(argScope, jt.path, "jsonpath", forbidden, ptypes);
-    if (rpath.type.kind !== "jsonpath") {
+    // The root path — a constant jsonpath (a string literal compiles), resolved under jsonpath.
+    const rpath = reResolveUnder(argScope, jt.path, JSONPATH_RT, null, forbidden, ptypes);
+    if (!rtIsJsonPath(rpath.type)) {
       throw engineError("datatype_mismatch", "the path of JSON_TABLE must be a constant jsonpath");
     }
     if (rpath.node.kind !== "constJsonPath") {
@@ -37830,7 +37836,7 @@ function statisticsKeyValue(value: Value, ty: Type): Value | null {
   // An enum literal probe is the literal's enum value (statistics.md §4.1).
   if (ty.kind === "enum") return value.kind === "enum" ? value : null;
   if (ty.kind === "host") {
-    // A host value, or an inline built-in's of its own kind (json's, jsonb's).
+    // A host value, or an inline built-in's of its own kind (json's, jsonb's, jsonpath's).
     const vk = ty.entry?.valueKind ?? null;
     return value.kind === "host" || (vk !== null && value.kind === vk) ? value : null;
   }
@@ -37854,8 +37860,7 @@ function statisticsKeyValue(value: Value, ty: Type): Value | null {
     (ty.scalar === "time" && value.kind === "time") ||
     (ty.scalar === "interval" && value.kind === "interval") ||
     (ty.scalar === "f32" && value.kind === "f32") ||
-    (ty.scalar === "f64" && value.kind === "f64") ||
-    (ty.scalar === "jsonpath" && value.kind === "jsonpath");
+    (ty.scalar === "f64" && value.kind === "f64");
   return compatible ? value : null;
 }
 
@@ -43743,9 +43748,12 @@ export function canonicalBtreeOpclass(name: string): string | null {
   for (const s of ALL_SCALAR_TYPES) {
     if (btreeOpclass(s) === name) return name;
   }
-  // A built-in with no scalar member (uuid, bytea) keys by its column's class, named for the type
-  // (columnBtreeOpclass; builtin-registration.md §3.6 item 5).
-  for (const e of scalarlessBuiltins()) if (name === e.name + "_ops") return name;
+  // A built-in with no scalar member (uuid) keys by its column's class, named for the type
+  // (columnBtreeOpclass; builtin-registration.md §3.6 item 5) — one with an equality: json and
+  // jsonpath have no B-tree class (42704), as when their scalars named none.
+  for (const e of scalarlessBuiltins()) {
+    if (e.comparable && name === e.name + "_ops") return name;
+  }
   return null;
 }
 
@@ -43764,7 +43772,7 @@ function columnBtreeOpclass(t: Type): string | null {
     case "enum":
       return "enum_ops";
     case "host":
-      // A type with no equality (json) has no btree class (json.md §5).
+      // A type with no equality (json, jsonpath) has no btree class (json.md §5).
       if (!typeEquatable(t)) return null;
       return `${t.name}_ops`;
     case "record":
@@ -47932,8 +47940,6 @@ export type ResolvedType =
   | { kind: "date" } // calendar date (i32 days); strict island, no compare/cast to timestamp
   | { kind: "time" } // time of day (i64 µs since midnight); strict island (spec/design/time.md)
   | { kind: "interval" } // a span; compares only with itself, by the canonical span
-  // The jsonpath type (spec/design/jsonpath.md, P1a). NOT comparable (42883).
-  | { kind: "jsonpath" }
   // A composite (row) type (spec/design/composite.md §5). `name` is non-null for a named catalog
   // type — rendered in the `# types:` output and the basis for cross-comparability — or null for an
   // anonymous ROW(...) result. `fields` are the resolved (name, type) pairs in declaration order
@@ -47954,10 +47960,11 @@ export type ResolvedType =
   // catalog. Comparable only with the same enum type (42883 otherwise, §6).
   | { kind: "enum"; t: EnumType }
   // A host type (spec/design/host-types.md), carrying its registered (or placeholder) entry.
-  // Comparable only with the same host type, by canonical body (§3). uuid, bytea, json and jsonb are
-  // the preloaded types UUID_HOST, BYTEA_HOST, JSON_HOST and JSONB_HOST with no scalar member
-  // (host-types.md §2.2, builtin-registration.md §3.6 item 5; UUID_RT, BYTEA_RT, JSON_RT, JSONB_RT);
-  // json is not comparable, and jsonb compares only with itself by PG's total order (json.md §5).
+  // Comparable only with the same host type, by canonical body (§3). uuid, bytea, json, jsonb and
+  // jsonpath are the preloaded types UUID_HOST, BYTEA_HOST, JSON_HOST, JSONB_HOST and JSONPATH_HOST
+  // with no scalar member (host-types.md §2.2, builtin-registration.md §3.6 item 5; UUID_RT,
+  // BYTEA_RT, JSON_RT, JSONB_RT, JSONPATH_RT); json and jsonpath are not comparable, and jsonb
+  // compares only with itself by PG's total order (json.md §5).
   | { kind: "host"; t: HostTypeEntry }
   | { kind: "null" };
 
@@ -49737,10 +49744,10 @@ function coerceJsonMemberVerbatim(
     return jsonValue(sub.startsWith('"') ? jsonbOut({ kind: "string", value: text }) : sub);
   }
   if (typeIsJsonb(colTy)) return jsonbValue(jsonbIn(sub));
-  // A scalarless built-in (uuid, bytea) reads the text by its input (builtin-registration.md §3.6
-  // item 5).
+  // A scalarless built-in (uuid, bytea, jsonpath) reads the text by its input, a jsonpath's under the
+  // session (builtin-registration.md §3.6 item 5).
   const h = scalarlessEntry(colTy);
-  if (h !== null) return parseHost(h, text);
+  if (h !== null) return parseTypeInputIn(h, text, env.environment.property());
   const st = typeScalar(colTy);
   const { node: rexpr } = coerceStringLiteral(
     text,
@@ -49776,10 +49783,10 @@ export function coerceJsonMember(
   const st = typeScalar(colTy);
   const text = nodeToText(node);
   if (text === null) return nullValue();
-  // A scalarless built-in (uuid, bytea) reads the text by its input (builtin-registration.md §3.6
-  // item 5).
+  // A scalarless built-in (uuid, bytea, jsonpath) reads the text by its input, a jsonpath's under the
+  // session (builtin-registration.md §3.6 item 5).
   const h = scalarlessEntry(colTy);
-  if (h !== null) return parseHost(h, text);
+  if (h !== null) return parseTypeInputIn(h, text, env.environment.property());
   const { node: rexpr } = coerceStringLiteral(
     text,
     st,
@@ -54738,7 +54745,7 @@ export function resolveHypotheticalSetAggregate(
     if (ktype.kind === "host" && arg.kind === "literal" && arg.literal.kind === "text") {
       // A bare string literal beside a host key is read by the key type's input, as a built-in
       // key's literal adapts to it (layout-classes.md §13.1).
-      ar = { node: hostLiteralConst(ktype.t, arg), type: ktype };
+      ar = { node: hostLiteralConst(scope, ktype.t, arg), type: ktype };
     } else if (ktype.kind === "host" && arg.kind === "param") {
       // An untyped $N takes the host key's type.
       ar = resolveParamNode(scope, arg, hostColType(ktype.t), ktype, params);
@@ -55625,8 +55632,6 @@ export function argFamily(t: ResolvedType): string | null {
       return "time";
     case "interval":
       return "interval";
-    case "jsonpath":
-      return "jsonpath";
     case "composite":
       // No catalog function takes a composite this slice; it matches no concrete family (only the
       // wildcard "any" slot, via familyMatches) — spec/design/composite.md.
@@ -55684,8 +55689,8 @@ export function literalAdapts(family: string): boolean {
 // familyParamType is the concrete type an unknown-typed bind parameter adopts in a function slot of
 // family (functions.md §9.1): the integer family's default i64, the float family's f64, and each
 // single-type family its own type — its scalar member's, or, for a built-in type with no scalar
-// member (uuid, bytea, json, jsonb: builtin-registration.md §3.6 item 5), its registered entry. null for "any"
-// (and the polymorphic pseudo-families).
+// member (uuid, bytea, json, jsonb, jsonpath: builtin-registration.md §3.6 item 5), its registered
+// entry. null for "any" (and the polymorphic pseudo-families).
 export function familyParamType(family: string): ResolvedType | null {
   const st = familyParamScalar(family);
   if (st !== null) return resolvedTypeOf(st);
@@ -55710,7 +55715,6 @@ export function familyParamScalar(family: string): ScalarType | null {
     case "timestamp":
     case "timestamptz":
     case "interval":
-    case "jsonpath":
       return family;
     default:
       return null;
@@ -57759,8 +57763,6 @@ export function elemScalarHint(t: ResolvedType): ScalarType | null {
       return "time";
     case "interval":
       return "interval";
-    case "jsonpath":
-      return "jsonpath";
     default:
       return null;
   }

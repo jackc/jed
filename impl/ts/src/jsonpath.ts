@@ -1613,6 +1613,17 @@ export function compileMetered(src: string, m: Meter, prop: PropertyTable | unde
   return path;
 }
 
+// sessionInput is jsonpath_in as a cast or a literal reads it (its codec's session input,
+// builtin-registration.md §3.6 item 5): text compiled under the session's casing table prop and kept
+// as the path's canonical text; under a meter m (a per-row cast), metered as compileCastMetered.
+export function sessionInput(
+  text: string,
+  prop: PropertyTable | undefined,
+  m: Meter | null,
+): string {
+  return render(m !== null ? compileCastMetered(text, m, prop) : compile(text, prop));
+}
+
 // compileCastMetered compiles the per-row text of a runtime text → jsonpath cast (casts.toml): the
 // full resolve-time compile (the canonical text must compile too — §8), metered as compileMetered.
 export function compileCastMetered(

@@ -696,6 +696,21 @@ pub fn compile_cast_metered(
     Ok(path)
 }
 
+/// `jsonpath_in` as a cast or a literal reads it (its codec's session input, builtin-registration.md
+/// §3.6 item 5): `src` compiled under the session's casing table and kept as the path's canonical
+/// text; under a meter `m` (a per-row cast), metered as [`compile_cast_metered`].
+pub(crate) fn jsonpath_session_input(
+    src: &str,
+    casing: Option<&PropertyTable>,
+    m: Option<&mut Meter>,
+) -> Result<String> {
+    let path = match m {
+        Some(m) => compile_cast_metered(src, casing, m)?,
+        None => JsonPath::compile(src, casing)?,
+    };
+    Ok(path.render())
+}
+
 /// Evaluate a compiled path over a jsonb context item → the ordered SQL/JSON sequence
 /// (jsonpath.md §3). Items borrowed from the document stay borrowed; generated items (method
 /// results, `.keyvalue()` objects, literals) are owned. Any error propagates.

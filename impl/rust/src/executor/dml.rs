@@ -687,11 +687,12 @@ impl Engine {
                         // A host column reads the literal by its type's input now, as a built-in
                         // string-native column does (layout-classes.md §13.1).
                         if let Some(e) = h.entry.as_ref().filter(|e| e.unavailable.is_none())
+                            && e.select_literal_adapts()
                             && let Some((text, loc)) = provided[i].and_then(|p| {
                                 super::plan_query::output_column_string_literal(&source, p)
                             })
                         {
-                            store_host(Value::Text(text.to_string()), e, false, &col.name)
+                            store_host(Value::Text(text.to_string()), e, false, &col.name, None)
                                 .map_err(|e| e.with_position(loc))?;
                         }
                         continue;
@@ -832,7 +833,11 @@ impl Engine {
                                     store_casts.push((p, c));
                                     continue;
                                 }
+                                // An inline built-in (json, jsonb, jsonpath) takes a bare literal
+                                // as text, 42804, as its scalar did (grammar.md §24).
                                 let literal = matches!(src, ResolvedType::Text)
+                                    && !matches!(&col.ty, Type::Host(h)
+                                        if h.entry.as_ref().is_some_and(|e| !e.select_literal_adapts()))
                                     && super::plan_query::output_column_is_string_literal(
                                         &source, p,
                                     );

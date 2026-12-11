@@ -85,7 +85,6 @@ import {
   isFloat,
   isInteger,
   isInterval,
-  isJsonPath,
   isText,
   isTextLike,
   isBpchar,
@@ -859,21 +858,11 @@ export function commonType(a: ResolvedType, b: ResolvedType): ResolvedType | nul
   }
   if (isAnonymousRecord(a) && isAnonymousRecord(b)) return commonRecord(a, b);
   if (resolvedTypeEqual(a, b)) return a;
-  const sa = builtinScalarOf(a);
-  const sb = builtinScalarOf(b);
+  const sa = resolvedToScalar(a);
+  const sb = resolvedToScalar(b);
   if (sa === null || sb === null) return null;
   const st = commonBuiltinScalar(sa, sb);
   return st === null ? null : resolvedTypeOf(st);
-}
-
-// builtinScalarOf is t's built-in scalar type: a role type's kind, or a preloaded type's scalar.
-function builtinScalarOf(t: ResolvedType): ScalarType | null {
-  switch (t.kind) {
-    case "jsonpath":
-      return "jsonpath";
-    default:
-      return resolvedToScalar(t);
-  }
 }
 
 // commonBuiltinScalar is PostgreSQL's select_common_type over two built-in scalar types
@@ -1026,8 +1015,6 @@ export function scalarForParamHint(rt: ResolvedType): ScalarType | null {
       return "time";
     case "interval":
       return "interval";
-    case "jsonpath":
-      return "jsonpath";
     default:
       return null;
   }
@@ -1475,9 +1462,6 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
       return isTime(colTy);
     case "interval":
       return isInterval(colTy);
-    case "jsonpath":
-      // A jsonpath assigns only to a jsonpath column (jsonpath.md §1, format v75).
-      return isJsonPath(colTy);
   }
 }
 

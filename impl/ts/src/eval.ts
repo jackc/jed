@@ -170,7 +170,6 @@ import {
   isFloat,
   isInteger,
   isInterval,
-  isJsonPath,
   isText,
   isBpchar,
   isTimestamp,
@@ -220,10 +219,8 @@ import {
   type PassingVar,
   type Vars as JsonPathVars,
   checkVarsObject,
-  compileCastMetered as jsonPathCompileCastMetered,
   compileMetered as jsonPathCompileMetered,
   evalPath as jsonPathEval,
-  render as jsonPathRender,
   passingVars,
 } from "./jsonpath.ts";
 import { not3, or3, valueCmp } from "./window.ts";
@@ -906,14 +903,6 @@ function applyCast(e: Of<"cast">, v0: Value, env: EvalEnv, m: Meter): Value {
     if (e.varcharLen !== null && out.kind === "bpchar")
       return bpcharValue(bpcharCastToLen(out.text, e.varcharLen));
     return out;
-  }
-  // text → jsonpath (casts.toml): the per-row text compiles through the literal's own parser (42601
-  // malformed) and yields the canonical path text, as PostgreSQL's jsonpath_in; the compile is
-  // metered like every evaluation-time compile (jsonpath.md §7).
-  if (v.kind === "text" && isJsonPath(e.target)) {
-    return jsonPathValue(
-      jsonPathRender(jsonPathCompileCastMetered(v.text, m, env.environment.property())),
-    );
   }
   // Any scalar → text (casts.toml, types.md §5): the type's own output form, timestamptz in the
   // session zone.
@@ -4578,16 +4567,25 @@ export function castBetweenByteClasses(v: Value, h: HostTypeEntry): Value {
 }
 
 // castIntoEntry is a cast into a built-in type with no scalar member whose values are inline (json,
-// jsonb; builtin-registration.md §3.6 item 5): casts.toml's casts into it (text, bpchar, jsonb → json;
-// text, bpchar, json → jsonb) are PostgreSQL's I/O casts (json.md §6.1), the source's text read by
-// the type's input (22P02 on malformed text): into json, text validates and keeps its bytes and jsonb
-// renders its canonical form; into jsonb, the text parses and canonicalizes. A value of the type
-// itself is the identity.
+// jsonb, jsonpath; builtin-registration.md §3.6 item 5): casts.toml's casts into it (text, bpchar,
+// jsonb → json; text, bpchar, json → jsonb; text, bpchar → jsonpath) are PostgreSQL's I/O casts
+// (json.md §6.1), the source's text read by the type's input (22P02 on malformed text): into json,
+// text validates and keeps its bytes and jsonb renders its canonical form; into jsonb, the text parses
+// and canonicalizes. A codec with a session input reads the text by it under the session, metered
+// (text → jsonpath compiles per row under the session's casing table, charged as jsonpath_compile,
+// jsonpath.md §7; 42601 malformed). A value of the type itself is the identity.
 function castIntoEntry(v: Value, h: HostTypeEntry, env: EvalEnv, m: Meter): Value {
   if (v.kind === h.valueKind) return v;
   // jsonb_out's canonical text is well-formed json, so the input's check is skipped.
   if (v.kind === "jsonb" && h.valueKind === "json") return jsonValue(jsonbOut(v.node));
-  return parseTypeInput(h, scalarToText(v, env, m));
+  const text = scalarToText(v, env, m);
+  if (h.sessionInput !== null) {
+    return {
+      kind: h.valueKind,
+      text: h.sessionInput(text, env.environment.property(), m),
+    } as Value;
+  }
+  return parseTypeInput(h, text);
 }
 
 export function evalCast(v: Value, target: ScalarType, typmod: DecimalTypmod | null): Value {

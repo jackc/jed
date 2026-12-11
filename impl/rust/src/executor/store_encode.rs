@@ -168,11 +168,6 @@ pub(crate) fn store_value(
                 Ok(Value::Float32(parse_f32_literal(&s)?))
             } else if col_ty.is_float64() {
                 Ok(Value::Float64(parse_f64_literal(&s)?))
-            } else if col_ty.is_jsonpath() {
-                // A string literal (or a host's text value) adapts to a jsonpath column through
-                // jsonpath_in: compiled, kept as its canonical text; malformed → 42601
-                // (jsonpath.md §1).
-                Ok(Value::JsonPath(jsonpath_in(&s, iz.casing())?))
             } else {
                 Err(type_error(format!(
                     "cannot store a text value in {} column {col_name}",
@@ -297,19 +292,11 @@ pub(crate) fn store_value(
             "cannot store a range value in {} column {col_name}",
             col_ty.canonical_name()
         ))),
-        // A jsonpath value is canonical text from the compiler (jsonpath.md §1): it stores into a
-        // jsonpath column as is. A host's value is read through jsonpath_in before it reaches here
-        // (`read_host_json_value`).
-        Value::JsonPath(s) => {
-            if col_ty.is_jsonpath() {
-                Ok(Value::JsonPath(s))
-            } else {
-                Err(type_error(format!(
-                    "cannot store a jsonpath value in {} column {col_name}",
-                    col_ty.canonical_name()
-                )))
-            }
-        }
+        // A jsonpath value stores into a jsonpath column (store_inline).
+        Value::JsonPath(_) => Err(type_error(format!(
+            "cannot store a jsonpath value in {} column {col_name}",
+            col_ty.canonical_name()
+        ))),
         // An enum never assigns to a scalar column: enum → text is an explicit cast (enum.md §2).
         Value::Enum(_) => Err(type_error(format!(
             "cannot store an enum value in {} column {col_name}",
@@ -364,7 +351,7 @@ pub(crate) fn coerce_for_store(
         ColType::Range(elem) => store_range(v, elem, not_null, col_name, iz),
         ColType::Enum(t) => store_enum(v, t, not_null, col_name),
         ColType::Host(u) => {
-            let v = store_host(v, &u.entry, not_null, col_name)?;
+            let v = store_host(v, &u.entry, not_null, col_name, iz.casing())?;
             // A declared typmod (host-types.md §2.5): the store's typmod_apply, explicit false.
             let v = store_host_typmod(v, &u.entry, tm.host, iz)?;
             if u.entry.class_rule.is_some() {
@@ -380,13 +367,20 @@ pub(crate) fn coerce_for_store(
 /// Coerce a value into a host-type column (spec/design/host-types.md §3): NULL honours NOT NULL
 /// (23502); a host value of the column's type is taken; a text value — a bound parameter — is read
 /// by the type's input (22P02); any other value, another host type's included, is the built-in
-/// store mismatch 42804 (layout-classes.md §13.1). An unavailable type is XX002 (§9).
-pub(crate) fn store_host(v: Value, e: &HostEntry, not_null: bool, col_name: &str) -> Result<Value> {
+/// store mismatch 42804 (layout-classes.md §13.1). An unavailable type is XX002 (§9). `casing` is
+/// the casing table of the session a text value is read in (`None`: the ASCII table).
+pub(crate) fn store_host(
+    v: Value,
+    e: &HostEntry,
+    not_null: bool,
+    col_name: &str,
+    casing: Option<&crate::collation::PropertyTable>,
+) -> Result<Value> {
     if e.unavailable.is_some() {
         return Err(e.unavailable_err());
     }
     if let Some(k) = e.inline_scalarless() {
-        return store_inline(v, e, k, not_null, col_name);
+        return store_inline(v, e, k, not_null, col_name, casing);
     }
     match v {
         Value::Null => {
@@ -408,18 +402,20 @@ pub(crate) fn store_host(v: Value, e: &HostEntry, not_null: bool, col_name: &str
     }
 }
 
-/// [`store_host`] for a built-in type with no scalar member whose values are inline (`json`, `jsonb`:
-/// builtin-registration.md §3.6 item 5): NULL honours NOT NULL (23502); a value of its inline kind is
-/// taken; a text value (a bound parameter, an adapted literal) is read by its input (22P02); a value
-/// of a type with a casts.toml assignment cast into it (`jsonb → json`, json.md §6.1, admitted at
-/// resolve by `inline_assignable`) is converted by that I/O cast, its text read by the input; any
-/// other value is the store mismatch 42804.
+/// [`store_host`] for a built-in type with no scalar member whose values are inline (`json`, `jsonb`,
+/// `jsonpath`: builtin-registration.md §3.6 item 5): NULL honours NOT NULL (23502); a value of its
+/// inline kind is taken; a text value (a bound parameter, an adapted literal) is read by its input
+/// in the session (`parse_host_in`: jsonpath's compile reads its casing table, jsonpath.md §1;
+/// 22P02); a value of a type with a casts.toml assignment cast into it (`jsonb → json`, json.md
+/// §6.1, admitted at resolve by `inline_assignable`) is converted by that I/O cast, its text read by
+/// the input; any other value is the store mismatch 42804.
 fn store_inline(
     v: Value,
     e: &HostEntry,
     k: crate::host_type::InlineKind,
     not_null: bool,
     col_name: &str,
+    casing: Option<&crate::collation::PropertyTable>,
 ) -> Result<Value> {
     if k.holds(&v) {
         return Ok(v);
@@ -431,10 +427,10 @@ fn store_inline(
             }
             return Ok(Value::Null);
         }
-        Value::Text(s) => return crate::host_type::parse_host(e, s),
+        Value::Text(s) => return crate::host_type::parse_host_in(e, s, casing),
         Value::Jsonb(_) => Some(SigType::of_entry(crate::host_type::jsonb_entry())),
         Value::Bpchar(_) => Some(SigType::Scalar(ScalarType::Bpchar)),
-        Value::JsonPath(_) => Some(SigType::Scalar(ScalarType::JsonPath)),
+        Value::JsonPath(_) => Some(SigType::of_entry(crate::host_type::jsonpath_entry())),
         _ => None,
     };
     if let Some(src) = source
@@ -450,7 +446,7 @@ fn store_inline(
             Value::Bpchar(s) | Value::JsonPath(s) => s.clone(),
             _ => unreachable!("an inline source"),
         };
-        return crate::host_type::parse_host(e, &text);
+        return crate::host_type::parse_host_in(e, &text, casing);
     }
     Err(type_error(format!(
         "cannot store {} value in {} column {col_name}",
@@ -1147,15 +1143,25 @@ pub(crate) fn cast_between_byte_classes(
 /// json`) are PostgreSQL's I/O casts (json.md §6.1), the source's text read by the type's input
 /// (22P02 on malformed text): text validates and keeps its bytes, a bpchar is read as its padded
 /// string, jsonb renders its canonical form — a growth kernel, escapes can expand strings (cost.md
-/// §8.1), charged unless the operand is `constant`. A value of the type itself is the identity.
+/// §8.1), charged unless the operand is `constant`. A codec with a session input reads the text by
+/// it under the session's casing table `casing`, metered (text → jsonpath compiles per row, charged
+/// as `jsonpath_compile`, jsonpath.md §7; 42601 malformed). A value of the type itself is the
+/// identity.
 pub(crate) fn cast_into_entry(
     v: Value,
     h: &crate::host_type::HostEntry,
     constant: bool,
+    casing: Option<&crate::collation::PropertyTable>,
     m: &mut Meter,
 ) -> Result<Value> {
     if h.value_kind.is_some_and(|k| k.holds(&v)) {
         return Ok(v);
+    }
+    if let (Some(input), Some(k)) = (h.session_input, h.value_kind) {
+        let (Value::Text(s) | Value::Bpchar(s)) = v else {
+            unreachable!("resolver admits only casts.toml's casts into an inline entry")
+        };
+        return Ok(k.string_value(input(&s, casing, Some(m))?));
     }
     match v {
         // text, bpchar or json into jsonb (or text, bpchar into json): the entry's input, unmetered
@@ -1319,7 +1325,7 @@ pub(crate) fn coerce_array_element_text(
         }
         ColType::Composite { name, fields } => coerce_record_text(tok, name, fields, iz),
         ColType::Enum(t) => Ok(Value::Enum(t.parse(tok)?)),
-        ColType::Host(e) => crate::host_type::parse_host(&e.entry, tok),
+        ColType::Host(e) => crate::host_type::parse_host_in(&e.entry, tok, iz.casing()),
         ColType::Array(inner) => coerce_string_to_array(tok, inner, iz),
         // A range element token is unreachable: array-of-range is not a storable jed type (R2),
         // so an array element ColType is never a range.
@@ -1366,7 +1372,7 @@ pub(crate) fn coerce_record_text(
                     fields: f2,
                 } => coerce_record_text(&s, n2, f2, iz)?,
                 ColType::Enum(t) => Value::Enum(t.parse(&s)?),
-                ColType::Host(e) => crate::host_type::parse_host(&e.entry, &s)?,
+                ColType::Host(e) => crate::host_type::parse_host_in(&e.entry, &s, iz.casing())?,
                 ColType::Array(inner) => cast_array_typmod(
                     coerce_string_to_array(&s, inner, iz)?,
                     Typmod::of_col_field(f),

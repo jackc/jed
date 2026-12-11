@@ -77,8 +77,8 @@ pub(crate) fn resolve_builtin_binary(
                     format!("operator does not exist: {} {sym} jsonpath", ct.type_name()),
                 ));
             }
-            let (path, pt) = resolve(scope, rhs, Some(ScalarType::JsonPath), agg, params)?;
-            if !matches!(pt, ResolvedType::JsonPath | ResolvedType::Null) {
+            let (path, pt) = resolve_under(scope, rhs, &ResolvedType::jsonpath(), agg, params)?;
+            if !pt.is_jsonpath() && pt != ResolvedType::Null {
                 return Err(EngineError::new(
                     SqlState::UndefinedFunction,
                     format!("operator does not exist: jsonb {sym} (a non-jsonpath)"),
@@ -2242,9 +2242,7 @@ pub(crate) fn ctx_of(ty: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Bpchar => Some(ScalarType::Bpchar),
         ResolvedType::Bool => Some(ScalarType::Bool),
         ResolvedType::Decimal => Some(ScalarType::Decimal),
-        // A jsonpath sibling offers its type so a string literal parses as that type (json and
-        // jsonb are their entries, adopted on the host path).
-        ResolvedType::JsonPath => Some(ScalarType::JsonPath),
+        // json, jsonb and jsonpath are their entries, adopted on the host path.
         ResolvedType::Null => None,
         // A composite/array/range sibling offers no scalar adaptation context.
         // An enum sibling adapts a string literal through `adopt_container_param` instead.

@@ -1509,7 +1509,7 @@ impl Engine {
                     // The literal is read at execution; a malformed one is reported here, at the
                     // literal.
                     if let Some(item) = output_column_unknown_item(arms[k], i) {
-                        host_literal_const(h, &item.expr)?;
+                        host_literal_const(&Scope::empty(self), h, &item.expr)?;
                     }
                     conv[k] = SetopConvert::Input(h.clone());
                 }
@@ -1918,7 +1918,8 @@ fn apply_setop_converts(
             SetopConvert::Input(e) => {
                 for row in rows.iter_mut() {
                     if let Value::Text(s) = &row[pos] {
-                        row[pos] = crate::host_type::parse_host(e, s)?;
+                        let casing = env.exec.session.env.property();
+                        row[pos] = crate::host_type::parse_host_in(e, s, casing)?;
                     }
                 }
             }

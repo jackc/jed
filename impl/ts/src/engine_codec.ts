@@ -38,6 +38,9 @@ import type { Decimal } from "./decimal.ts";
 import type { Interval } from "./interval.ts";
 import type { Typmod } from "./resolve.ts";
 import type { JsonNode } from "./json.ts";
+import type { PropertyTable } from "./collation.ts";
+import type { Meter } from "./cost.ts";
+import type { SqlState } from "./sqlstate.ts";
 
 // ---- hooks: the inputs and outputs owned by modules that import host_type.ts ------------------
 
@@ -102,26 +105,39 @@ export function setDecimalIntervalHooks(
   intervalOutputHook = intervalOutput;
 }
 
+// SessionInput is a codec's session input (EngineCodec.sessionInput): its input as a cast or a
+// literal reads it under the session — prop the session's casing table (undefined: the ASCII table),
+// m a per-row cast's meter, which the input charges (null: unmetered, a literal read at resolve).
+export type SessionInput = (
+  text: string,
+  prop: PropertyTable | undefined,
+  m: Meter | null,
+) => string;
+
 // jsonInputHook, jsonbInputHook, jsonbOutputHook and jsonpathInputHook are json_in (validateJson: the
 // well-formedness check, the text kept verbatim), jsonb_in and jsonb_out (jsonbIn, jsonbOut) and
 // jsonpath_in (the jsonpath compiler under the ASCII casing table, as the type-level input reads no
-// environment, and its canonical render), set by kernels.ts, which imports their owners (jsonpath.ts
-// imports kernels.ts, so importing it here would close an import cycle).
+// environment, and its canonical render); jsonpathSessionHook is jsonpath_in as a cast or a literal
+// reads it under the session (jsonpathSessionInput). Set by kernels.ts, which imports their owners
+// (jsonpath.ts imports kernels.ts, so importing it here would close an import cycle).
 let jsonInputHook: ((text: string) => void) | null = null;
 let jsonbInputHook: ((text: string) => JsonNode) | null = null;
 let jsonbOutputHook: ((v: JsonNode) => string) | null = null;
 let jsonpathInputHook: ((text: string) => string) | null = null;
+let jsonpathSessionHook: SessionInput | null = null;
 
 export function setJsonHooks(
   jsonInput: (text: string) => void,
   jsonbInput: (text: string) => JsonNode,
   jsonbOutput: (v: JsonNode) => string,
   jsonpathInput: (text: string) => string,
+  jsonpathSession: SessionInput,
 ): void {
   jsonInputHook = jsonInput;
   jsonbInputHook = jsonbInput;
   jsonbOutputHook = jsonbOutput;
   jsonpathInputHook = jsonpathInput;
+  jsonpathSessionHook = jsonpathSession;
 }
 
 // ---- the inline value forms -------------------------------------------------------------------
@@ -249,6 +265,17 @@ export interface EngineCodec {
   jsonbIO: PreloadedJsonbIO | null;
   decimalIO: PreloadedDecimalIO | null;
   intervalIO: PreloadedIntervalIO | null;
+  // sessionInput, castIdentityBare and castRefusal are a codec's cast rules (builtin-registration.md
+  // §3.6 item 5), its entry's, which the host cast branch and every literal read take. sessionInput
+  // is the input a cast or a literal reads under the session: jsonpath_in compiles under the
+  // session's casing table (jsonpath.md §2.3), and a per-row cast passes its meter, which the compile
+  // charges (§7); null reads the string input. castIdentityBare: a cast of a value of the type into
+  // the type is its operand, with no cast node (PostgreSQL's), where an inline built-in's otherwise
+  // keeps its node (its cost). castRefusal is the SQLSTATE of a cast into the type from a source with
+  // no cast: null for jed's forbidden-cast 42804, or PostgreSQL's 42846 (jsonpath.md §1).
+  sessionInput: SessionInput | null;
+  castIdentityBare: boolean;
+  castRefusal: SqlState | null;
   // widthOfTypmod is the codec's rule from a typmod to a table column's slot width (decimal's,
   // layout-classes.md §14 item 11); null for every other codec.
   widthOfTypmod: WidthOfTypmod | null;
@@ -306,6 +333,9 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
     jsonbIO: null,
     decimalIO: null,
     intervalIO: null,
+    sessionInput: null,
+    castIdentityBare: false,
+    castRefusal: null,
     widthOfTypmod: null,
     typmod: null,
   };
@@ -438,6 +468,12 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
         output: (v: string): string => v,
       };
       c.valueKind = "jsonpath";
+      // A cast or a literal compiles under the session's casing table (its like_regex `i` flag
+      // folds the pattern), and a cast's per-row compile is metered as jsonpath_compile (jsonpath.md
+      // §7). As PostgreSQL's: an identity cast is its operand, and a source with no cast is 42846.
+      c.sessionInput = (text, prop, m): string => jsonpathSessionHook!(text, prop, m);
+      c.castIdentityBare = true;
+      c.castRefusal = "cannot_coerce";
       break;
   }
   return c;

@@ -268,7 +268,6 @@ import {
   isTime,
   isBytesCarrier,
   isJsonbCarrier,
-  isJsonPath,
   rangeT,
   scalarT,
   typePreloaded,
@@ -313,7 +312,6 @@ import {
   timestamptzValue,
   timeValue,
   jsonbValue,
-  jsonPathValue,
 } from "./value.ts";
 import { type JsonNode, MAX_JSON_DEPTH } from "./json.ts";
 import { isValidTime } from "./time.ts";
@@ -3779,14 +3777,6 @@ function valueFromPayload(ty: ColType, payload: Uint8Array): Value {
     return isBpchar(s) ? bpcharValue(str) : textValue(str);
   }
   if (isVarbytesCarrier(s)) return byteaValue(payload.slice());
-  if (isJsonPath(s)) {
-    // A stored jsonpath is its canonical text, UTF-8 checked and not compiled (jsonpath.md §1).
-    try {
-      return jsonPathValue(UTF8_DECODE.decode(payload));
-    } catch {
-      throw engineError("data_corrupted", "non-UTF-8 jsonpath value");
-    }
-  }
   if (s === "decimal") return decodeDecimalBody(payload, { pos: 0 }, "construct");
   throw engineError("data_corrupted", "a non-spillable type was stored external");
 }
@@ -11765,20 +11755,6 @@ function readInlineScalar(ty: ScalarType, buf: Uint8Array, cur: Cursor, mode: De
   }
   if (ty === "decimal") return decodeDecimalBody(buf, cur, mode);
   if (isVarbytesCarrier(ty)) return readByteaBody(buf, cur, mode);
-  if (isJsonPath(ty)) {
-    // jsonpath: its canonical text, length-prefixed exactly like text, UTF-8 checked and not
-    // compiled (jsonpath.md §1).
-    const n = readU16(buf, cur);
-    const bytes = take(buf, cur, n);
-    if (mode === "skip") return nullValue(); // skip: no decode, no UTF-8 validation
-    let str: string;
-    try {
-      str = UTF8_DECODE.decode(bytes);
-    } catch {
-      throw engineError("data_corrupted", "non-UTF-8 jsonpath value");
-    }
-    return jsonPathValue(str);
-  }
   if (isJsonbCarrier(ty)) {
     // jsonb: the self-delimiting tagged-node tree (spec/design/json.md §2).
     const node = decodeJsonbBody(buf, cur, mode);

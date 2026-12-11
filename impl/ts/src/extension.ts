@@ -1604,8 +1604,6 @@ export function valueMatchesResult(v: Value, sig: HostSig): boolean {
       return ty === "time";
     case "interval":
       return ty === "interval";
-    case "jsonpath":
-      return ty === "jsonpath";
     default:
       // composite / array / range / unfetched: a host scalar function declares a scalar result.
       return false;

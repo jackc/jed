@@ -2224,11 +2224,15 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
                 Value::Null => true,
                 Value::Host(hv) => hv.type_name() == h.name,
                 // The body-held preloaded types hold their values inline (uuid, bytea), and a
-                // scalarless string-valued built-in (json) a value of its inline kind.
+                // scalarless string-valued built-in (json, jsonb, jsonpath) a value of its inline
+                // kind.
                 Value::Uuid(_) => h.name == crate::host_type::uuid_entry().name,
                 Value::Bytea(_) => h.name == crate::host_type::bytea_entry().name,
                 Value::Json(_) => h.preloaded && h.name == crate::host_type::json_entry().name,
                 Value::Jsonb(_) => h.preloaded && h.name == crate::host_type::jsonb_entry().name,
+                Value::JsonPath(_) => {
+                    h.preloaded && h.name == crate::host_type::jsonpath_entry().name
+                }
                 _ => false,
             };
         }
@@ -2251,7 +2255,6 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
         Value::Date(_) => ty == ScalarType::Date,
         Value::Time(_) => ty == ScalarType::Time,
         Value::Interval(_) => ty == ScalarType::Interval,
-        Value::JsonPath(_) => ty == ScalarType::JsonPath,
         // Host scalar functions declare a scalar result; a container/unfetched value never matches.
         Value::Composite(_)
         | Value::Array(_)
@@ -2262,6 +2265,7 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
         | Value::Bytea(_)
         | Value::Json(_)
         | Value::Jsonb(_)
+        | Value::JsonPath(_)
         | Value::Unfetched(_) => false,
     }
 }

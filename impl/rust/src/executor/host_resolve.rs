@@ -25,7 +25,6 @@ pub(crate) fn reserved_of(scope: &Scope) -> &'static ReservedTier {
 pub(crate) fn sig_of_resolved(t: &ResolvedType) -> Option<SigType> {
     match t {
         ResolvedType::Host(h) => Some(SigType::of_entry(h)),
-        ResolvedType::JsonPath => Some(SigType::Scalar(ScalarType::JsonPath)),
         _ => resolved_to_scalar(t).map(SigType::Scalar),
     }
 }
@@ -233,15 +232,37 @@ pub(crate) fn host_exact_sig_match<'r>(
         .find(|&id| sig_of(id) == sigs.as_slice())
 }
 
-/// A bare string literal read as a host type's input (a host-type constant).
-pub(crate) fn host_literal_const(e: &HostEntry, arg: &Expr) -> Result<RExpr> {
+/// A bare string literal read as a host type's input (a host-type constant), in `scope`'s session
+/// ([`crate::host_type::parse_host_in`]).
+pub(crate) fn host_literal_const(scope: &Scope, e: &HostEntry, arg: &Expr) -> Result<RExpr> {
     let Expr::Literal(Literal::Text(s), _) = arg else {
         unreachable!("a host literal constant reads a bare string literal")
     };
-    let v =
-        crate::host_type::parse_host(e, s).map_err(|err| err.with_position(arg.location().0))?;
-    // A scalarless inline built-in's value (json's) is the constant of its inline kind.
+    let v = crate::host_type::parse_host_in(e, s, session_casing(scope, e))
+        .map_err(|err| err.with_position(arg.location().0))?;
+    // A scalarless inline built-in's value (json's, jsonpath's) is the constant of its inline kind.
     Ok(value_to_rexpr(&v))
+}
+
+/// The constant node of a typed literal, a sibling's literal or a composite literal's field a host
+/// type's input read: its value held as read ([`RExpr::ConstHost`]), but a jsonpath's, which is the
+/// compiled path's constant ([`RExpr::ConstJsonPath`]) every path argument reads.
+pub(crate) fn host_const_node(v: Value) -> RExpr {
+    match v {
+        Value::JsonPath(s) => RExpr::ConstJsonPath(s),
+        v => RExpr::ConstHost(v),
+    }
+}
+
+/// The session's casing table for a literal read of `e` in `scope`, `None` when `e`'s input reads
+/// no session (only a codec with a session input reads it: jsonpath's, builtin-registration.md
+/// §3.6 item 5).
+pub(crate) fn session_casing<'s>(
+    scope: &'s Scope,
+    e: &HostEntry,
+) -> Option<&'s crate::collation::PropertyTable> {
+    e.session_input?;
+    scope.catalog.session.env.property()
 }
 
 /// Resolve `e` with built-in type entry `h` (one with no scalar member: json, builtin-registration.md
@@ -256,9 +277,10 @@ pub(crate) fn resolve_adopting_entry(
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
     match e {
-        Expr::Literal(Literal::Text(_), _) => {
-            Ok((host_literal_const(h, e)?, ResolvedType::Host(h.clone())))
-        }
+        Expr::Literal(Literal::Text(_), _) => Ok((
+            host_literal_const(scope, h, e)?,
+            ResolvedType::Host(h.clone()),
+        )),
         Expr::Param(n1, _) => resolve_param_node(
             scope,
             *n1,
@@ -286,7 +308,7 @@ pub(crate) fn adopt_host_slot(
         // A host type's, or a built-in with no scalar member's (uuid, bytea), input.
         if matches!(slot, SigType::Host(_)) {
             let e = registry.sig_entry(slot).expect("a host type");
-            *r = host_literal_const(&e, arg)?;
+            *r = host_literal_const(scope, &e, arg)?;
             return Ok(ResolvedType::Host(e));
         }
         let (node, t) = resolve(scope, arg, Some(slot.scalar()), agg, params)?;
@@ -1417,7 +1439,7 @@ fn resolve_cast_to_host(
     let target = ResolvedType::Host(h.clone());
     match inner {
         Expr::Literal(Literal::Text(_), _) => {
-            return Ok((host_literal_const(h, inner)?, target));
+            return Ok((host_literal_const(scope, h, inner)?, target));
         }
         Expr::Literal(Literal::Null, _) => return Ok((RExpr::ConstNull, target)),
         Expr::Param(n1, _) => {
@@ -1489,10 +1511,12 @@ fn resolve_cast_to_host(
 }
 
 /// [`resolve_cast_to_host`] into a built-in type with no scalar member whose values are inline
-/// (`json`, builtin-registration.md §3.6 item 5): casts.toml's casts into it (`text`, `bpchar`,
-/// `jsonb → json`) are I/O casts (`cast_into_entry`, json.md §6.1), and the identity cast keeps its
-/// node (its cost), as a scalar's did; any other source is jed's forbidden-cast 42804 (PG reports
-/// 42846 — a documented divergence).
+/// (`json`, `jsonb`, `jsonpath`: builtin-registration.md §3.6 item 5): casts.toml's casts into it
+/// (`text`, `bpchar`, `jsonb → json`) are I/O casts (`cast_into_entry`, json.md §6.1; a codec's
+/// session input compiles a jsonpath per row, metered), and the identity cast keeps its node (its
+/// cost), as a scalar's did, unless the codec's is bare (jsonpath's, as PostgreSQL's: no node);
+/// any other source is jed's forbidden-cast 42804 (PG reports 42846 — a documented divergence),
+/// or the codec's own refusal (jsonpath's 42846, as PostgreSQL).
 fn resolve_cast_to_inline_entry(
     registry: &ExtensionRegistry,
     h: &HostEntry,
@@ -1512,6 +1536,9 @@ fn resolve_cast_to_inline_entry(
     };
     match &ity {
         ResolvedType::Null => return Ok((rinner, target)),
+        ResolvedType::Host(src) if src.name == h.name && h.cast_identity_bare => {
+            return Ok((rinner, target));
+        }
         ResolvedType::Host(src) if src.name == h.name => return Ok((node(rinner), target)),
         _ => {}
     }
@@ -1525,6 +1552,12 @@ fn resolve_cast_to_inline_entry(
     }
     if matches!(ity, ResolvedType::Enum(_)) {
         return Err(enum_cast_error(&ity, &h.name));
+    }
+    if let Some(code) = h.cast_refusal {
+        return Err(EngineError::new(
+            code,
+            format!("cannot cast type {} to {}", ity.type_name(), h.name),
+        ));
     }
     Err(type_error(format!(
         "cannot cast type {} to {}",

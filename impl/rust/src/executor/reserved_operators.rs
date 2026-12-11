@@ -36,8 +36,9 @@ pub(crate) struct ReservedOperators {
     memo: Box<[AtomicU32]>,
     /// The memo's operand-type dimension ([`memo_type`](Self::memo_type)).
     memo_types: usize,
-    /// The built-in types with no scalar member (`uuid`, `bytea`, `json`: builtin-registration.md §3.6
-    /// item 5), each a memo operand type after the scalars and the unknown type.
+    /// The built-in types with no scalar member (`uuid`, `bytea`, `json`, `jsonb`, `jsonpath`:
+    /// builtin-registration.md §3.6 item 5), each a memo operand type after the scalars and the
+    /// unknown type.
     scalarless: Vec<&'static str>,
 }
 
@@ -506,11 +507,11 @@ mod tests {
             .map(|&s| resolved_type_of(s))
             .collect();
         types.push(ResolvedType::Null);
-        for e in ["uuid", "bytea", "json"] {
+        for e in ["uuid", "bytea", "json", "jsonb", "jsonpath"] {
             let e = crate::host_type::scalarless_builtin_named(e).expect("a scalarless built-in");
             types.push(ResolvedType::Host(e.clone()));
         }
-        // Each has a memo row of its own (json's operators among them).
+        // Each has a memo row of its own (the json types' operators among them).
         for t in &types {
             assert!(regs.memo_type(t).is_some(), "{} memoized", t.type_name());
         }

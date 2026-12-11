@@ -61,6 +61,16 @@ pub(crate) type FloatOutput = Arc<dyn Fn(f64) -> String + Send + Sync>;
 /// [`Value::Json`], [`Value::JsonPath`]), never bodies, so it has no API type.
 pub(crate) type StringInput = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
 
+/// A codec's session input (builtin-registration.md §3.6 item 5): the input a cast or a literal reads
+/// under the session, its casing table given (`None`: the ASCII table) and, for a per-row cast, its
+/// meter, which the read charges — `jsonpath_in` compiling with the session's `like_regex` folding
+/// (jsonpath.md §2.3, §7). Its result is the canonical string of the type's string-valued kind.
+pub(crate) type SessionInput = fn(
+    &str,
+    Option<&crate::collation::PropertyTable>,
+    Option<&mut crate::cost::Meter>,
+) -> Result<String>;
+
 /// A preloaded string-valued type's text output: `textout`/`bpcharout`/`json_out`/`jsonpath_out`,
 /// the text itself.
 pub(crate) type StringOutput = Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -720,6 +730,12 @@ pub struct HostTypeEntry {
     /// An inline-only preloaded type's value kind, its codec's ([`InlineKind`]); `None` for every
     /// other entry.
     pub(crate) value_kind: Option<InlineKind>,
+    /// Its codec's cast rules ([`crate::engine_codec::EngineCodec`]): `jsonpath`'s session-aware,
+    /// metered compile, its node-free identity cast and its 42846 refusal (builtin-registration.md
+    /// §3.6 item 5).
+    pub(crate) session_input: Option<SessionInput>,
+    pub(crate) cast_identity_bare: bool,
+    pub(crate) cast_refusal: Option<SqlState>,
     /// The preloaded `decimal`'s and `interval`'s input and output (layout-classes.md §13.7 7h):
     /// their values stay inline ([`Value::Decimal`], [`Value::Interval`]), and no host type claims
     /// either class, so they have no API type.
@@ -793,6 +809,9 @@ impl HostTypeEntry {
             string_input: None,
             string_output: None,
             value_kind: None,
+            session_input: None,
+            cast_identity_bare: false,
+            cast_refusal: None,
             decimal_input: None,
             decimal_output: None,
             interval_input: None,
@@ -853,6 +872,20 @@ impl HostTypeEntry {
         self.is_preloaded && self.scalar.is_none() && self.value_kind == Some(InlineKind::Jsonb)
     }
 
+    /// Whether this is the preloaded `jsonpath` (builtin-registration.md §3.6 item 5), whose values
+    /// are held inline as [`Value::JsonPath`].
+    pub(crate) fn is_jsonpath(&self) -> bool {
+        self.is_preloaded && self.scalar.is_none() && self.value_kind == Some(InlineKind::JsonPath)
+    }
+
+    /// Whether a bare string literal in an `INSERT ... SELECT` list adapts to the type (grammar.md
+    /// §24): every host type and every built-in entry with a class codec, but not an inline one
+    /// (`json`, `jsonb`, `jsonpath`: builtin-registration.md §3.6 item 5), which takes it as `text`
+    /// and is 42804, as its scalar was.
+    pub(crate) fn select_literal_adapts(&self) -> bool {
+        self.inline_scalarless().is_none()
+    }
+
     /// Whether the type has a key encoding: a comparable one, but not one of the `jsonb` class, which
     /// has an equality and no key yet — kept by name of the class (layout-classes.md §13.7 7j item
     /// 3; no host type may claim the class).
@@ -867,8 +900,8 @@ impl HostTypeEntry {
     }
 
     /// The value kind of a built-in type with no scalar member whose values are inline (`json`'s
-    /// [`InlineKind::Json`], `jsonb`'s [`InlineKind::Jsonb`]: builtin-registration.md §3.6 item 5),
-    /// `None` for every other entry.
+    /// [`InlineKind::Json`], `jsonb`'s [`InlineKind::Jsonb`], `jsonpath`'s [`InlineKind::JsonPath`]:
+    /// builtin-registration.md §3.6 item 5), `None` for every other entry.
     pub(crate) fn inline_scalarless(&self) -> Option<InlineKind> {
         if self.is_preloaded && self.scalar.is_none() {
             self.value_kind
@@ -1081,6 +1114,9 @@ impl HostTypeEntry {
             string_input: self.string_input.clone(),
             string_output: self.string_output.clone(),
             value_kind: self.value_kind,
+            session_input: self.session_input,
+            cast_identity_bare: self.cast_identity_bare,
+            cast_refusal: self.cast_refusal,
             decimal_input: self.decimal_input.clone(),
             decimal_output: self.decimal_output.clone(),
             interval_input: self.interval_input.clone(),
@@ -1370,6 +1406,9 @@ impl HostType {
             string_input: None,
             string_output: None,
             value_kind: None,
+            session_input: None,
+            cast_identity_bare: false,
+            cast_refusal: None,
             decimal_input: None,
             decimal_output: None,
             interval_input: None,
@@ -1411,6 +1450,9 @@ impl HostType {
         e.string_input.clone_from(&c.string_input);
         e.string_output.clone_from(&c.string_output);
         e.value_kind = c.value_kind;
+        e.session_input = c.session_input;
+        e.cast_identity_bare = c.cast_identity_bare;
+        e.cast_refusal = c.cast_refusal;
         e.jsonb_input.clone_from(&c.jsonb_input);
         e.jsonb_output.clone_from(&c.jsonb_output);
         e.decimal_input.clone_from(&c.decimal_input);
@@ -1607,7 +1649,6 @@ pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
         ScalarType::Bpchar => Some(bpchar_entry()),
         ScalarType::Decimal => Some(decimal_entry()),
         ScalarType::Interval => Some(interval_entry()),
-        ScalarType::JsonPath => Some(jsonpath_entry()),
         // A class carrier names no type (builtin-registration.md §3.6 item 5).
         ScalarType::CarrierBytes | ScalarType::CarrierVarbytes | ScalarType::CarrierJsonb => None,
     }
@@ -1624,6 +1665,7 @@ pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
         "bytea" => Some(bytea_entry()),
         "json" => Some(json_entry()),
         "jsonb" => Some(jsonb_entry()),
+        "jsonpath" => Some(jsonpath_entry()),
         _ => None,
     }
 }
@@ -2399,6 +2441,9 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         string_input: None,
         string_output: None,
         value_kind: None,
+        session_input: None,
+        cast_identity_bare: false,
+        cast_refusal: None,
         decimal_input: None,
         decimal_output: None,
         interval_input: None,
@@ -2580,6 +2625,20 @@ pub(crate) fn bind_host(v: Value, e: &HostEntry) -> Result<Value> {
             Ok(retag_host(h, e))
         }
         other => Ok(other),
+    }
+}
+
+/// [`parse_host`] for a cast or a literal read in a session whose casing table is `casing` (`None`:
+/// the ASCII table): a type whose codec has a session input (`jsonpath`'s, builtin-registration.md
+/// §3.6 item 5) reads the text under it, unmetered; any other type is [`parse_host`].
+pub(crate) fn parse_host_in(
+    e: &HostEntry,
+    text: &str,
+    casing: Option<&crate::collation::PropertyTable>,
+) -> Result<Value> {
+    match (e.session_input, e.value_kind) {
+        (Some(input), Some(k)) => Ok(k.string_value(input(text, casing, None)?)),
+        _ => parse_host(e, text),
     }
 }
 
@@ -4230,69 +4289,16 @@ mod tests {
     }
 
     /// json, jsonb and jsonpath are the preloaded types of classes varbytes, jsonb and varbytes
-    /// (layout-classes.md §13.7 7j): their entries are type-level only, their catalog type is their
-    /// own scalar bound to the entry (json is never jsonb, text or bytea), json and jsonpath are not
-    /// comparable by their entries' rule (their scalars.toml rows' `none`), their input is json_in /
-    /// jsonb_in / jsonpath_in and their output json_out / jsonb_out / jsonpath_out, their values stay
-    /// inline, and every one is storable (jsonpath from format v75, jsonpath.md §1). With them
-    /// every built-in scalar is a preloaded type. The SQL and host-API side is tests/host_types.rs
-    /// `json_types_are_preloaded_types`. Mirrors impl/go TestJSONTypesArePreloadedTypes.
+    /// (layout-classes.md §13.7 7j), none with a scalar member (builtin-registration.md §3.6 item
+    /// 5): each entry is its type in the catalog, a signature and a column, its values stay inline,
+    /// json and jsonpath are not comparable by their entries' rule (their scalars.toml rows'
+    /// `none`), their input is json_in / jsonb_in / jsonpath_in and their output json_out /
+    /// jsonb_out / jsonpath_out, and every one is storable (jsonpath from format v75, jsonpath.md
+    /// §1). The SQL and host-API side is tests/host_types.rs `json_types_are_preloaded_types`.
+    /// Mirrors impl/go TestJSONTypesArePreloadedTypes.
     #[test]
     fn json_types_are_preloaded_entries() {
         let registry = HostTypeRegistry::default();
-        for (e, s, class, comparable) in [(
-            jsonpath_entry(),
-            ScalarType::JsonPath,
-            LayoutClass::Varbytes,
-            false,
-        )] {
-            let name = s.canonical_name();
-            assert!(e.preloaded() && e.unavailable.is_none(), "{name}");
-            assert_eq!(e.name, name);
-            assert_eq!(e.inline_scalar(), Some(s), "{name}");
-            assert_eq!(e.family_scalar(), Some(s), "{name}");
-            assert_eq!(e.scalar, Some(s), "{name}");
-            assert_eq!(e.dir_flags, preloaded_dir_flags(s.layout()), "{name}");
-            assert_eq!(e.class(), class, "{name}");
-            assert!(s.is_class(class), "{name}");
-            assert!(!e.is_int() && !e.is_bool() && !e.is_uuid() && !e.is_bytea());
-            assert!(
-                e.input.is_none() && e.output.is_none(),
-                "{name} has no body I/O"
-            );
-            assert!(preloaded_named(name).is_none(), "{name} is not body-held");
-            assert!(
-                Arc::ptr_eq(&preloaded_of_scalar(s).unwrap().0, &e.0),
-                "{name}"
-            );
-            assert_eq!((e.category, e.preferred), (b'U', false), "{name}");
-            // Comparability is the entry's rule, read from the type's scalars.toml row (7j item 3).
-            assert_eq!(e.comparable(), comparable, "{name}");
-            assert!(!e.custom_key(), "{name}");
-            assert_eq!(s.has_equality(), comparable, "{name}");
-            // The catalog type is the scalar, never the host path; the signature type is the
-            // scalar; neither is text, bytea or collatable.
-            assert_eq!(Type::of_entry(e), Type::Scalar(s), "{name}");
-            assert_eq!(Type::of_scalar(s), Type::Scalar(s), "{name}");
-            let t = Type::of_scalar(s);
-            assert!(
-                !t.is_host() && !t.has_host() && !t.is_text_like() && !t.is_bytea(),
-                "{name}"
-            );
-            assert!(!t.is_collatable(), "{name}");
-            assert!(!t.is_json() && !t.is_jsonb(), "{name}");
-            assert_eq!(t.as_scalar(), Some(s), "{name}");
-            assert_eq!(t.equatable(), comparable, "{name}");
-            assert!(!Type::Array(Box::new(t.clone())).has_host(), "{name}");
-            assert_eq!(SigType::of_entry(e), SigType::Scalar(s), "{name}");
-            assert_eq!(ScalarType::from_name(name), Some(s), "{name}");
-            assert_eq!(registry.sig_type(name).unwrap(), SigType::Scalar(s));
-            assert!(builtin_type_name(name), "{name}");
-            assert!(
-                registry.named(name).is_none(),
-                "{name} is not on the host path"
-            );
-        }
         // json has no scalar member (builtin-registration.md §3.6 item 5): its entry is its type in
         // the catalog, a signature and a column, its values stay inline (Value::Json), held and
         // stored as the varbytes class's body, and it is not comparable by its entry's rule.
@@ -4347,6 +4353,48 @@ mod tests {
         assert!(jbsig.scalarless_builtin().is_some_and(|e| e.is_jsonb()));
         assert_ne!(Type::of_entry(je), Type::of_entry(jbe));
         assert_ne!(SigType::of_entry(je), SigType::of_entry(jbe));
+        // jsonpath has no scalar member either: its values stay inline (Value::JsonPath), held and
+        // stored as the varbytes class's body, not comparable by its entry's rule, and its codec
+        // binds its cast rules: a session input (the compile under the session's casing table), a
+        // bare identity and the 42846 refusal (jsonpath.md §1); json and jsonb bind none.
+        let jpe = jsonpath_entry();
+        assert!(jpe.preloaded() && jpe.unavailable.is_none() && jpe.scalar.is_none());
+        assert!(jpe.is_jsonpath() && !jpe.is_json() && !jpe.is_jsonb() && jpe.scalarless_builtin());
+        assert_eq!(jpe.inline_scalarless(), Some(InlineKind::JsonPath));
+        assert_eq!(jpe.class(), LayoutClass::Varbytes);
+        assert!(!jpe.comparable() && !jpe.custom_key());
+        assert_eq!((jpe.category, jpe.preferred), (b'U', false));
+        assert!(Arc::ptr_eq(&preloaded_named("jsonpath").unwrap().0, &jpe.0));
+        assert!(ScalarType::from_name("jsonpath").is_none());
+        assert_eq!(jpe.carrier(), ScalarType::CarrierVarbytes);
+        let jpt = Type::of_entry(jpe);
+        assert!(jpt.is_host() && jpt.is_jsonpath() && !jpt.is_json() && !jpt.equatable());
+        assert!(!jpt.is_text_like() && !jpt.is_bytea() && !jpt.is_collatable());
+        assert_eq!(Type::builtin_named("jsonpath"), Some(jpt));
+        let jpsig = registry.sig_type("jsonpath").unwrap();
+        assert_eq!(jpsig, SigType::of_entry(jpe));
+        assert!(jpsig.scalarless_builtin().is_some_and(|e| e.is_jsonpath()));
+        assert!(jpe.session_input.is_some() && jpe.cast_identity_bare);
+        assert_eq!(jpe.cast_refusal, Some(SqlState::CannotCoerce));
+        for e in [json_entry(), jsonb_entry()] {
+            assert!(
+                e.session_input.is_none() && !e.cast_identity_bare,
+                "{}",
+                e.name
+            );
+            assert_eq!(e.cast_refusal, None, "{}", e.name);
+        }
+        for e in [json_entry(), jsonb_entry(), jsonpath_entry()] {
+            assert!(!e.select_literal_adapts(), "{}", e.name);
+        }
+        assert!(uuid_entry().select_literal_adapts() && bytea_entry().select_literal_adapts());
+        assert_eq!(
+            parse_host_in(jpe, "$.a", None).unwrap(),
+            Value::JsonPath(r#"$."a""#.to_string())
+        );
+        let err = stored_host_value(jpe, vec![0xff]).unwrap_err();
+        assert_eq!(err.code(), "XX001");
+        assert_eq!(err.message, "non-UTF-8 jsonpath value");
         // No host may claim jsonb's class; varbytes is open (7j item 5).
         assert!(!crate::layout::class_info(LayoutClass::Jsonb).host);
         assert_eq!(

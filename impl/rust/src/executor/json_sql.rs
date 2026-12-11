@@ -111,8 +111,8 @@ pub(crate) fn resolve_json_sql_fn(
         ));
     }
     // The path — a jsonpath; a bare string literal compiles.
-    let (rpath, path_ty) = resolve(scope, path, Some(ScalarType::JsonPath), agg, params)?;
-    if !matches!(path_ty, ResolvedType::JsonPath | ResolvedType::Null) {
+    let (rpath, path_ty) = resolve_under(scope, path, &ResolvedType::jsonpath(), agg, params)?;
+    if !path_ty.is_jsonpath() && path_ty != ResolvedType::Null {
         return Err(EngineError::new(
             SqlState::DatatypeMismatch,
             "the path of a SQL/JSON query function must be a jsonpath",
@@ -727,6 +727,15 @@ fn coerce_json_member_verbatim(
             let (rexpr, _) = coerce_string_literal(&text, *st, tm, &env.exec.input_zone())?;
             rexpr.eval(&[], env, meter)
         }
+        // A built-in type with no scalar member (uuid, bytea, jsonpath) reads the text by its input
+        // (builtin-registration.md §3.6 item 5).
+        Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.scalarless_builtin()) => {
+            crate::host_type::parse_host_in(
+                h.entry.as_ref().expect("a bound built-in"),
+                &text,
+                env.exec.session.env.property(),
+            )
+        }
         _ => Err(EngineError::new(
             SqlState::FeatureNotSupported,
             "a composite/array record column is not supported yet",
@@ -751,14 +760,16 @@ pub(crate) fn coerce_json_member(
                 rexpr.eval(&[], env, meter)
             }
         },
-        // A built-in type with no scalar member (uuid) reads the text by its input
+        // A built-in type with no scalar member (uuid, bytea, jsonpath) reads the text by its input
         // (builtin-registration.md §3.6 item 5).
         Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.scalarless_builtin()) => {
             match json::node_to_text(node) {
                 None => Ok(Value::Null),
-                Some(text) => {
-                    crate::host_type::parse_host(h.entry.as_ref().expect("a bound built-in"), &text)
-                }
+                Some(text) => crate::host_type::parse_host_in(
+                    h.entry.as_ref().expect("a bound built-in"),
+                    &text,
+                    env.exec.session.env.property(),
+                ),
             }
         }
         _ => Err(EngineError::new(

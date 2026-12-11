@@ -827,17 +827,9 @@ pub(crate) fn common_type(a: &ResolvedType, b: &ResolvedType) -> Option<Resolved
         }
         _ if a == b => Some(a.clone()),
         _ => {
-            let st = common_builtin_scalar(builtin_scalar_of(a)?, builtin_scalar_of(b)?)?;
+            let st = common_builtin_scalar(resolved_to_scalar(a)?, resolved_to_scalar(b)?)?;
             Some(resolved_type_of(st))
         }
-    }
-}
-
-/// `t`'s built-in scalar type: a role type's, or a preloaded type's scalar.
-fn builtin_scalar_of(t: &ResolvedType) -> Option<ScalarType> {
-    match t {
-        ResolvedType::JsonPath => Some(ScalarType::JsonPath),
-        _ => resolved_to_scalar(t),
     }
 }
 
@@ -1062,7 +1054,6 @@ pub(crate) fn scalar_for_param_hint(rt: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Date => Some(ScalarType::Date),
         ResolvedType::Time => Some(ScalarType::Time),
         ResolvedType::Interval => Some(ScalarType::Interval),
-        ResolvedType::JsonPath => Some(ScalarType::JsonPath),
         ResolvedType::Null
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
@@ -1380,7 +1371,6 @@ pub(crate) fn require_bool(ty: &ResolvedType, msg: &str) -> Result<()> {
         | ResolvedType::Time
         | ResolvedType::Interval
         | ResolvedType::Float(_)
-        | ResolvedType::JsonPath
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
@@ -1814,8 +1804,11 @@ pub(crate) fn coerce_string_to_composite(
                     // A host-typed field reads its token by the type's input (host-types.md §3).
                     Type::Host(h) => {
                         let e = h.entry_or_placeholder();
-                        let v = crate::host_type::parse_host(&e, &s)?;
-                        (RExpr::ConstHost(v), resolved_type_of_col(&f.ty, catalog))
+                        let v = crate::host_type::parse_host_in(&e, &s, iz.casing())?;
+                        (
+                            super::host_resolve::host_const_node(v),
+                            resolved_type_of_col(&f.ty, catalog),
+                        )
                     }
                     // A record is never a catalog composite's field type (composite.md §1).
                     Type::Record(_) => {
@@ -2123,7 +2116,7 @@ fn resolve_container_assign_with(
                 return Ok(RExpr::ConstEnum(e));
             }
             // A host column reads the literal by the type's input (host-types.md §3).
-            Type::Host(h) => return host_literal_const(&h.entry_or_placeholder(), e),
+            Type::Host(h) => return host_literal_const(scope, &h.entry_or_placeholder(), e),
             Type::Scalar(_) => {
                 unreachable!("resolve_container_assign is only called for containers")
             }
@@ -2306,12 +2299,6 @@ pub(crate) fn coerce_string_literal(
         ScalarType::Time => (
             RExpr::ConstTime(adjust_time_typmod(crate::time::parse_time(s)?, tm.temporal)),
             ResolvedType::Time,
-        ),
-        // `'…'::jsonpath` / `jsonpath '…'` — compile (P1a structural subset) + store the canonical
-        // normalized text. Malformed → 42601; an unsupported (valid-PG) construct → 0A000.
-        ScalarType::JsonPath => (
-            RExpr::ConstJsonPath(crate::jsonpath::JsonPath::compile(s, iz.casing())?.render()),
-            ResolvedType::JsonPath,
         ),
         // `text 'x'` is identity — the string IS the value. A `varchar(n) 'x'` typed literal /
         // `CAST('x' AS varchar(n))` silently truncates to n code points (the explicit-cast rule,
@@ -2792,7 +2779,7 @@ pub(crate) fn check_conflict_names(catalog: &Engine, c: &ConflictColumn) -> Resu
 }
 
 /// Every scalar type, for the operator-class name set.
-const ALL_SCALARS: [ScalarType; 14] = [
+const ALL_SCALARS: [ScalarType; 13] = [
     ScalarType::Int16,
     ScalarType::Int32,
     ScalarType::Int64,
@@ -2806,7 +2793,6 @@ const ALL_SCALARS: [ScalarType; 14] = [
     ScalarType::Float64,
     ScalarType::Date,
     ScalarType::Time,
-    ScalarType::JsonPath,
 ];
 
 /// A B-tree operator-class name resolved to the class jed keys with (spec/design/upsert.md §2):

@@ -1432,10 +1432,7 @@ pub(crate) fn adopt_unknown_to(
 /// The built-in scalar of a resolved type, the json types included; `None` for a host-registered
 /// type, a container, an enum or NULL.
 pub(crate) fn scalar_of_resolved(t: &ResolvedType) -> Option<ScalarType> {
-    match t {
-        ResolvedType::JsonPath => Some(ScalarType::JsonPath),
-        _ => resolved_to_scalar(t),
-    }
+    resolved_to_scalar(t)
 }
 
 /// The call node of generic host function `id` (extensibility.md §4.2.6) for one call: `call`
