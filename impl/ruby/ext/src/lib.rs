@@ -77,10 +77,9 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use jed::{
-    AdvancingClock, ClockSource, CreateOptions, Database, EngineError, Environment,
+    AdvancingClock, ClockSource, CreateOptions, Database, DeclaredType, EngineError, Environment,
     EnvironmentBuilder, HostContext, HostFunction, ManualClock, MemoryOptions, OpenOptions,
-    RandomSource, Rows, ScalarType, SeededRandom, Session, SessionOptions, SqlState, Value,
-    Volatility,
+    RandomSource, Rows, SeededRandom, Session, SessionOptions, SqlState, Value, Volatility,
 };
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -543,28 +542,105 @@ unsafe fn free_buf(ptr: *mut u8) {
 /// callable for every handle opened with it, and that it returns rather than unwinding.
 type HostCallback = unsafe extern "C" fn(usize, usize, u64, usize, u64, usize) -> i64;
 
-/// The scalar types a gem host function may take or return: those the gem coerces to a faithful Ruby
-/// class both ways (ruby.md §3 / §5b). The rest need a text→value parse at the boundary (a follow-on).
-const HOST_TYPES: &[ScalarType] = &[
-    ScalarType::Int16,
-    ScalarType::Int32,
-    ScalarType::Int64,
-    ScalarType::Float32,
-    ScalarType::Float64,
-    ScalarType::Bool,
-    ScalarType::Decimal,
-    ScalarType::Text,
-    ScalarType::Date,
-    ScalarType::Timestamp,
-    ScalarType::Timestamptz,
+/// A type a gem host function may take or return: one the gem coerces to a faithful Ruby class both
+/// ways (ruby.md §3 / §5b). The rest need a text→value parse at the boundary (a follow-on). The gem
+/// names its types by type name, as the core's host API does ([`jed::DeclaredType::Named`]); this is
+/// the gem's own marshalling plan for each, so no engine type enum leaks into the binding.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HostTy {
+    Int16,
+    Int32,
+    Int64,
+    Float32,
+    Float64,
+    Bool,
+    Decimal,
+    Text,
+    Date,
+    Timestamp,
+    Timestamptz,
+}
+
+/// The gem's supported type names, each with its aliases as the core accepts them (ruby.md §5b).
+const HOST_TYPES: &[(&str, HostTy)] = &[
+    ("i16", HostTy::Int16),
+    ("smallint", HostTy::Int16),
+    ("int2", HostTy::Int16),
+    ("i32", HostTy::Int32),
+    ("int", HostTy::Int32),
+    ("integer", HostTy::Int32),
+    ("int4", HostTy::Int32),
+    ("i64", HostTy::Int64),
+    ("bigint", HostTy::Int64),
+    ("int8", HostTy::Int64),
+    ("f32", HostTy::Float32),
+    ("real", HostTy::Float32),
+    ("float4", HostTy::Float32),
+    ("f64", HostTy::Float64),
+    ("double precision", HostTy::Float64),
+    ("float", HostTy::Float64),
+    ("float8", HostTy::Float64),
+    ("boolean", HostTy::Bool),
+    ("bool", HostTy::Bool),
+    ("decimal", HostTy::Decimal),
+    ("numeric", HostTy::Decimal),
+    ("dec", HostTy::Decimal),
+    ("text", HostTy::Text),
+    ("varchar", HostTy::Text),
+    ("string", HostTy::Text),
+    ("character varying", HostTy::Text),
+    ("date", HostTy::Date),
+    ("timestamp", HostTy::Timestamp),
+    ("timestamp without time zone", HostTy::Timestamp),
+    ("timestamptz", HostTy::Timestamptz),
+    ("timestamp with time zone", HostTy::Timestamptz),
 ];
+
+impl HostTy {
+    /// The supported type `name` spells (an alias included), if any.
+    fn from_name(name: &str) -> Option<HostTy> {
+        HOST_TYPES.iter().find(|(n, _)| *n == name).map(|&(_, t)| t)
+    }
+
+    /// The type's canonical name: what the gem declares to the core and returns in the TYPES buffer,
+    /// which keys the Ruby side's argument decoders.
+    fn canonical_name(self) -> &'static str {
+        match self {
+            HostTy::Int16 => "i16",
+            HostTy::Int32 => "i32",
+            HostTy::Int64 => "i64",
+            HostTy::Float32 => "f32",
+            HostTy::Float64 => "f64",
+            HostTy::Bool => "boolean",
+            HostTy::Decimal => "decimal",
+            HostTy::Text => "text",
+            HostTy::Date => "date",
+            HostTy::Timestamp => "timestamp",
+            HostTy::Timestamptz => "timestamptz",
+        }
+    }
+
+    /// The core's declaration of this type: by name.
+    fn declared(self) -> DeclaredType {
+        DeclaredType::Named(self.canonical_name().to_string())
+    }
+
+    /// Whether the type crosses the boundary in a fixed-width column encoding (`i64` integers, `f64`,
+    /// `u8` booleans) rather than as an `lstr` rendering.
+    fn is_fixed(self) -> bool {
+        matches!(
+            self,
+            HostTy::Int16 | HostTy::Int32 | HostTy::Int64 | HostTy::Float64 | HostTy::Bool
+        )
+    }
+}
 
 /// One host function being registered, as plain data — everything needed to build its
 /// `HostFunction`.
 struct HostSpec {
     name: String,
-    arg_types: Vec<ScalarType>,
-    result: ScalarType,
+    arg_types: Vec<HostTy>,
+    result: HostTy,
     volatility: Volatility,
     cost: i64,
     batched: bool,
@@ -618,6 +694,7 @@ fn environment(env: *const Env) -> Environment {
 
 impl HostSpec {
     fn host_function(&self) -> HostFunction {
+        let arg_types: Vec<DeclaredType> = self.arg_types.iter().map(|t| t.declared()).collect();
         let up = Arc::new(Upcall {
             name: self.name.clone(),
             arg_types: self.arg_types.clone(),
@@ -632,8 +709,8 @@ impl HostSpec {
             // One upcall per batch (§4.2.1): the engine hands a column-major chunk.
             HostFunction::batched(
                 self.name.clone(),
-                self.arg_types.clone(),
-                self.result,
+                arg_types.clone(),
+                self.result.declared(),
                 Box::new(
                     move |_ctx: &mut HostContext, args: &[Vec<Value>], out: &mut Vec<Value>| {
                         up.call(args[0].len(), |j, i| &args[j][i], out)
@@ -644,8 +721,8 @@ impl HostSpec {
             // One upcall per row: the engine loops a single-row kernel over a batch.
             HostFunction::new(
                 self.name.clone(),
-                self.arg_types.clone(),
-                self.result,
+                arg_types,
+                self.result.declared(),
                 Box::new(move |_ctx: &mut HostContext, args: &[Value]| {
                     let mut out = Vec::with_capacity(1);
                     up.call(1, |j, _| &args[j], &mut out)?;
@@ -666,8 +743,8 @@ impl HostSpec {
 /// results back (ruby.md §5b).
 struct Upcall {
     name: String,
-    arg_types: Vec<ScalarType>,
-    result: ScalarType,
+    arg_types: Vec<HostTy>,
+    result: HostTy,
     callback: HostCallback,
     user_data: usize,
 }
@@ -736,32 +813,13 @@ impl Upcall {
         for (j, ty) in self.arg_types.iter().enumerate() {
             for i in 0..nrows {
                 match (ty, arg(j, i)) {
-                    (ScalarType::Int16 | ScalarType::Int32 | ScalarType::Int64, Value::Int(x)) => {
+                    (HostTy::Int16 | HostTy::Int32 | HostTy::Int64, Value::Int(x)) => {
                         b.extend_from_slice(&x.to_le_bytes())
                     }
-                    (ScalarType::Float64, Value::Float64(f)) => {
-                        b.extend_from_slice(&f.to_le_bytes())
-                    }
-                    (ScalarType::Bool, Value::Bool(x)) => b.push(u8::from(*x)),
-                    (
-                        ScalarType::Int16
-                        | ScalarType::Int32
-                        | ScalarType::Int64
-                        | ScalarType::Float64
-                        | ScalarType::Bool,
-                        _,
-                    )
-                    | (_, Value::Null) => {
-                        return Err(EngineError::new(
-                            SqlState::DataException,
-                            format!(
-                                "host function {}: argument {} is not a {} value",
-                                self.name,
-                                j + 1,
-                                ty.canonical_name()
-                            ),
-                        ));
-                    }
+                    (HostTy::Float64, Value::Float64(f)) => b.extend_from_slice(&f.to_le_bytes()),
+                    (HostTy::Bool, Value::Bool(x)) => b.push(u8::from(*x)),
+                    (_, Value::Null) => return Err(self.not_a(j, *ty)),
+                    (ty, _) if ty.is_fixed() => return Err(self.not_a(j, *ty)),
                     (_, v) => {
                         let text = v.render();
                         b.extend_from_slice(&(text.len() as u32).to_le_bytes());
@@ -771,6 +829,19 @@ impl Upcall {
             }
         }
         Ok(b)
+    }
+
+    /// Argument `j` (0-based) is not a value of its declared type `ty`.
+    fn not_a(&self, j: usize, ty: HostTy) -> EngineError {
+        EngineError::new(
+            SqlState::DataException,
+            format!(
+                "host function {}: argument {} is not a {} value",
+                self.name,
+                j + 1,
+                ty.canonical_name()
+            ),
+        )
     }
 
     /// Decode the result buffer: `u8 form ; u32 n ; n × value ; u8 has_error ; [5] sqlstate ; lstr
@@ -825,11 +896,11 @@ impl Upcall {
     fn read_column_value(&self, r: &mut ParamReader) -> jed::Result<Value> {
         let truncated = || self.malformed("truncated result column");
         Ok(match self.result {
-            ScalarType::Int16 | ScalarType::Int32 | ScalarType::Int64 => {
+            HostTy::Int16 | HostTy::Int32 | HostTy::Int64 => {
                 Value::Int(r.i64().ok_or_else(truncated)?)
             }
-            ScalarType::Float64 => Value::Float64(r.f64().ok_or_else(truncated)?),
-            ScalarType::Bool => Value::Bool(r.u8().ok_or_else(truncated)? != 0),
+            HostTy::Float64 => Value::Float64(r.f64().ok_or_else(truncated)?),
+            HostTy::Bool => Value::Bool(r.u8().ok_or_else(truncated)? != 0),
             _ => return Err(self.malformed("no column form for this result type")),
         })
     }
@@ -851,30 +922,30 @@ impl Upcall {
             )
         };
         Ok(match (v, self.result) {
-            (Value::Int(x), ScalarType::Int16) if i16::try_from(x).is_err() => {
+            (Value::Int(x), HostTy::Int16) if i16::try_from(x).is_err() => {
                 return Err(out_of_range(x.to_string()));
             }
-            (Value::Int(x), ScalarType::Int32) if i32::try_from(x).is_err() => {
+            (Value::Int(x), HostTy::Int32) if i32::try_from(x).is_err() => {
                 return Err(out_of_range(x.to_string()));
             }
-            (Value::Int(x), ScalarType::Decimal) => Value::Decimal(jed::Decimal::from_i64(x)),
-            (Value::Float64(f), ScalarType::Float32) => {
+            (Value::Int(x), HostTy::Decimal) => Value::Decimal(jed::Decimal::from_i64(x)),
+            (Value::Float64(f), HostTy::Float32) => {
                 let narrowed = f as f32;
                 if f.is_finite() && narrowed.is_infinite() {
                     return Err(out_of_range(f.to_string()));
                 }
                 Value::Float32(narrowed)
             }
-            (Value::Float64(f), ScalarType::Date) if f.is_infinite() => {
+            (Value::Float64(f), HostTy::Date) if f.is_infinite() => {
                 Value::Date(if f > 0.0 { i32::MAX } else { i32::MIN })
             }
-            (Value::Float64(f), ScalarType::Timestamp) if f.is_infinite() => {
+            (Value::Float64(f), HostTy::Timestamp) if f.is_infinite() => {
                 Value::Timestamp(if f > 0.0 { i64::MAX } else { i64::MIN })
             }
-            (Value::Float64(f), ScalarType::Timestamptz) if f.is_infinite() => {
+            (Value::Float64(f), HostTy::Timestamptz) if f.is_infinite() => {
                 Value::Timestamptz(if f > 0.0 { i64::MAX } else { i64::MIN })
             }
-            (Value::Timestamptz(us), ScalarType::Timestamp) => Value::Timestamp(us),
+            (Value::Timestamptz(us), HostTy::Timestamp) => Value::Timestamp(us),
             (v, _) => v,
         })
     }
@@ -1172,12 +1243,12 @@ pub extern "C" fn jed_env_builder_register(
         };
         let mut types = Vec::new();
         for ty in arg_list.split(',').filter(|t| !t.trim().is_empty()) {
-            match host_type(ty) {
+            match host_type(&b.inner, name, ty, false) {
                 Ok(t) => types.push(t),
                 Err(b) => return b,
             }
         }
-        let result = match host_type(result) {
+        let result = match host_type(&b.inner, name, result, true) {
             Ok(t) => t,
             Err(b) => return b,
         };
@@ -1209,23 +1280,43 @@ pub extern "C" fn jed_env_builder_register(
     })
 }
 
-/// Resolve a host-function type name, or an ERROR buffer: `42704` for an unknown name, `0A000` for a
-/// type outside [`HOST_TYPES`].
-fn host_type(name: &str) -> Result<ScalarType, *mut u8> {
+/// Resolve a host-function type name (`is_result`: in the result position) to one the gem marshals, or
+/// an ERROR buffer: `0A000` for a real type outside [`HOST_TYPES`], else the core's own error for the
+/// name (`42704` for an unknown one).
+///
+/// The gem tells "real but unsupported" from "unknown" with the core's public API only: it declares
+/// the name in a throwaway registration of function `func` on a copy of the builder (as its one
+/// argument, or its result), so an unknown name fails exactly as the real registration would. The
+/// core resolves the declared types before any other signature check (only a cost and a component
+/// are checked earlier, and the probe passes both), so the probe fails with `42704` exactly when the
+/// core knows no type by that name in this environment; any other outcome means the name is a type,
+/// one the gem does not marshal.
+fn host_type(
+    env: &EnvironmentBuilder,
+    func: &str,
+    name: &str,
+    is_result: bool,
+) -> Result<HostTy, *mut u8> {
     let name = name.trim();
-    let Some(ty) = ScalarType::from_name(name) else {
-        return Err(err_buf("42704", &format!("type \"{name}\" does not exist")));
+    if let Some(ty) = HostTy::from_name(name) {
+        return Ok(ty);
+    }
+    let probe_kernel: jed::HostKernel =
+        Box::new(|_: &mut HostContext, _: &[Value]| Ok(Value::Null));
+    let probe = if is_result {
+        HostFunction::new(func, vec!["i64"], name, probe_kernel)
+    } else {
+        HostFunction::new(func, vec![name], "i64", probe_kernel)
     };
-    if !HOST_TYPES.contains(&ty) {
-        return Err(err_buf(
+    match env.clone().register_function(probe) {
+        Err(e) if e.code() == "42704" => Err(err_buf(e.code(), &e.message)),
+        _ => Err(err_buf(
             "0A000",
             &format!(
-                "feature not supported: a Ruby host function over type {} (spec/design/ruby.md §5b)",
-                ty.canonical_name()
+                "feature not supported: a Ruby host function over type {name} (spec/design/ruby.md §5b)"
             ),
-        ));
+        )),
     }
-    Ok(ty)
 }
 
 /// Deliver a host-function result too large for the callback's scratch buffer (ruby.md §5b): copies

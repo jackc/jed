@@ -301,10 +301,14 @@ jed_host_result(sink uintptr, bytes, len u64)        (the large-result sink, bel
 ```
 
 `arg_types` is a comma-separated list of type names (empty for zero arguments) and `result` a type
-name; the native side resolves them with `ScalarType::from_name` and returns the canonical names
-(a TYPES buffer, §3), which key the gem's argument decoders. The native side builds the
-`HostFunction` at registration and hands it to the engine's own `EnvironmentBuilder::register_function`,
-so registration errors are exactly the core's. A single-row function becomes `HostFunction::new`
+name; the native side resolves each against the gem's own table of supported names (aliases
+included) and returns the canonical names (a TYPES buffer, §3), which key the gem's argument
+decoders. It names types to the core by name (`DeclaredType::Named`), never by an engine type enum,
+as every host does (builtin-registration.md §7). A name outside the table is declared in a
+throwaway registration on a copy of the builder: the core's `42704` there means an unknown name
+(returned as is); anything else means a real type the gem does not marshal (`0A000`). The native
+side builds the `HostFunction` at registration and hands it to the engine's own
+`EnvironmentBuilder::register_function`, so the other registration errors are exactly the core's. A single-row function becomes `HostFunction::new`
 (the engine loops it — one upcall per row); a batch function becomes `HostFunction::batched` (one
 upcall per prefetched chunk).
 
