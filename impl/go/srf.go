@@ -626,6 +626,11 @@ func recordFieldFits(field, decl dataType) bool {
 		return field.Enum != nil && decl.Enum != nil && field.Enum.Name == decl.Enum.Name
 	case field.Record != nil || decl.Record != nil:
 		return false
+	case field.hostPath() || decl.hostPath():
+		// A type with no scalar member (uuid, bytea, json, jsonb, a host type) is its entry: the same
+		// one, not merely one stored the same way (builtin-registration.md §3.6 item 5).
+		return field.hostPath() && decl.hostPath() && field.Host.Name == decl.Host.Name &&
+			field.Host.ComponentID == decl.Host.ComponentID
 	}
 	return field.Scalar == decl.Scalar || (field.Scalar.IsInteger() && decl.Scalar.IsInteger())
 }

@@ -152,6 +152,34 @@ SELECT * FROM unnest(ARRAY[ROW(1, 'a'::text)]) AS u(a i32, b i32)
 statement error 42804
 SELECT * FROM unnest(ARRAY[ROW(1.5, 'a'::text)]) AS u(a i32, b text)
 
+# A uuid, bytea, json or jsonb field matches a column of its own type and no other, even one whose
+# values are stored the same way (bytea and json are both variable-width bytes).
+query TTTT nosort
+SELECT * FROM unnest(ARRAY[ROW('00000000-0000-0000-0000-000000000001'::uuid, '\x01'::bytea, '{"a": 1}'::json, '[1]'::jsonb)]) AS u(a uuid, b bytea, c json, d jsonb)
+----
+00000000-0000-0000-0000-000000000001
+\x01
+{"a": 1}
+[1]
+
+statement error 42804
+SELECT * FROM unnest(ARRAY[ROW('00000000-0000-0000-0000-000000000001'::uuid)]) AS u(a bytea)
+
+statement error 42804
+SELECT * FROM unnest(ARRAY[ROW('\x01'::bytea)]) AS u(a json)
+
+statement error 42804
+SELECT * FROM unnest(ARRAY[ROW('{"a": 1}'::json)]) AS u(a bytea)
+
+statement error 42804
+SELECT * FROM unnest(ARRAY[ROW('{"a": 1}'::json)]) AS u(a jsonb)
+
+statement error 42804
+SELECT * FROM unnest(ARRAY[ROW('[1]'::jsonb)]) AS u(a json)
+
+statement error 42804
+SELECT * FROM unnest(ARRAY[ROW('[1]'::jsonb)]) AS u(a uuid)
+
 # A duplicate column name.
 statement error 42701
 SELECT * FROM unnest(ARRAY[ROW(1, 'a'::text)]) AS u(a i32, a text)
