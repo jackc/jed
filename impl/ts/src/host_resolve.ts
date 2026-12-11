@@ -23,7 +23,7 @@ import {
   EMPTY_CTE_CTX,
   Engine,
   type EvalEnv,
-  familyMatches,
+  slotMatches,
   resolvedTypeEqual,
   type AggCtx,
   type FloatConv,
@@ -40,7 +40,6 @@ import {
 import { type HostFuncEntry, type HostFunctions, lookupCast, sigCollatable } from "./extension.ts";
 import { HostValueRun } from "./host_batch.ts";
 import type { InputZone } from "./timezone.ts";
-import type { InlineValueKind } from "./engine_codec.ts";
 import { castAppliesIn, lookupPreloadedCast } from "./cast_registry.ts";
 import {
   type HostCastEntry,
@@ -107,7 +106,7 @@ import {
   type Deriv,
   deriveCollation,
   deriveTypmod,
-  enumCastError,
+  castMissingError,
   markProbe,
   resolve,
   resolveArg,
@@ -125,7 +124,6 @@ import {
   isTextLike,
   typeHostEntry,
 } from "./types.ts";
-import { typeError } from "./store.ts";
 import { castTrapClass, hostTrapClass } from "./trap_class.ts";
 import {
   classCarrier,
@@ -1299,7 +1297,7 @@ export function hostFamiliesCast(
   let found: HostCastEntry | null = null;
   for (const c of reg.casts) {
     if (c.context !== "implicit" || !sigEqual(c.source, src) || sigIsHost(c.target)) continue;
-    if (known && !fams.some((f) => familyMatches(f, sigResolved(c.target)))) continue;
+    if (known && !fams.some((f) => slotMatches(f, sigResolved(c.target)))) continue;
     if (found !== null) return null;
     found = c;
   }
@@ -1483,10 +1481,8 @@ function resolveCastToTime(
     case "bpchar":
       params.nonimmutable = true;
       return { node: scale({ kind: "dateConvert", inner: r.node, to: "time" }), type: target };
-    case "enum":
-      throw enumCastError(ity, h.name);
   }
-  throw typeError(`cannot cast ${rtName(ity)} to ${h.name}`);
+  throw castMissingError(ity, h.name);
 }
 
 // resolveCastToTimestamp resolves a cast into timestamp, a built-in with no scalar member
@@ -1569,10 +1565,8 @@ function resolveCastToTimestamp(
         node: scale({ kind: "dateConvert", inner: r.node, to: "timestamp" }),
         type: target,
       };
-    case "enum":
-      throw enumCastError(ity, h.name);
   }
-  throw typeError(`cannot cast ${rtName(ity)} to ${h.name}`);
+  throw castMissingError(ity, h.name);
 }
 
 // resolveCastToTimestamptz resolves a cast into timestamptz, a built-in with no scalar member
@@ -1656,10 +1650,8 @@ function resolveCastToTimestamptz(
     case "text":
     case "bpchar":
       return convert();
-    case "enum":
-      throw enumCastError(ity, h.name);
   }
-  throw typeError(`cannot cast ${rtName(ity)} to ${h.name}`);
+  throw castMissingError(ity, h.name);
 }
 
 // resolveCastToDate resolves a cast into date, a built-in with no scalar member
@@ -1715,10 +1707,8 @@ function resolveCastToDate(
     case "bpchar":
       params.nonimmutable = true;
       return { node: { kind: "dateConvert", inner: r.node, to: "date" }, type: target };
-    case "enum":
-      throw enumCastError(ity, h.name);
   }
-  throw typeError(`cannot cast ${rtName(ity)} to ${h.name}`);
+  throw castMissingError(ity, h.name);
 }
 
 // resolveCastToInterval resolves a cast into interval, a built-in with no scalar member
@@ -1800,10 +1790,8 @@ function resolveCastToInterval(
         },
         type: target,
       };
-    case "enum":
-      throw enumCastError(ity, h.name);
   }
-  throw typeError(`cannot cast ${rtName(ity)} to ${h.name}`);
+  throw castMissingError(ity, h.name);
 }
 
 // resolveCastToHost resolves a cast of inner to host type h (host-types.md §5): a registered cast of
@@ -1847,17 +1835,12 @@ function resolveCastToHost(
   if (h.inline) {
     // A built-in type with no scalar member whose values are inline (json, jsonb, jsonpath):
     // casts.toml's casts into it (text, bpchar, jsonb → json) are I/O casts (castIntoEntry, json.md
-    // §6.1; a codec's session input compiles a jsonpath per row, metered); any other source is jed's
-    // forbidden-cast 42804 (PG reports 42846 — a documented divergence), or the codec's own refusal
-    // (jsonpath's 42846, as PostgreSQL).
+    // §6.1; a codec's session input compiles a jsonpath per row, metered); any other source has no
+    // cast (42846, as PostgreSQL).
     if (src !== null && lookupPreloadedCast(src, h) !== null) {
       return { node: inlineCastNode(h, r.node), type: target };
     }
-    if (ity.kind === "enum") throw enumCastError(ity, h.name);
-    if (h.castRefusal !== null) {
-      throw engineError(h.castRefusal, `cannot cast type ${rtName(ity)} to ${h.name}`);
-    }
-    throw typeError(`cannot cast type ${rtName(ity)} to ${h.name}`);
+    throw castMissingError(ity, h.name);
   }
   if (ity.kind === "text" || ity.kind === "bpchar") {
     return { node: { kind: "compositeCast", to: hostColType(h), operand: r.node }, type: target };
@@ -1883,43 +1866,10 @@ function resolveCastToHost(
       };
     }
   }
-  if (ity.kind === "enum") throw enumCastError(ity, h.name);
-  // No cast to the host type: jed's forbidden-cast 42804, as for a built-in target
-  // (layout-classes.md §13.1).
-  throw typeError(`cannot cast ${rtName(ity)} to ${h.name}`);
-}
-
-// castFromRefusal is the error of a refused cast from a value of kind k to target: the JSON value
-// kinds (json, jsonb, jsonpath) share one 0A000 wording (json.md §6), whichever type carries them; a
-// time casts only to text/bpchar, interval and time (time.md §7), else 42804.
-export function castFromRefusal(k: InlineValueKind, target: string): EngineError {
-  switch (k) {
-    case "json":
-    case "jsonb":
-    case "jsonpath":
-      return engineError("feature_not_supported", "casting a json value is not supported yet");
-    case "time":
-      return typeError("cannot cast time to " + target);
-    case "interval":
-      // A cast from an interval to anything but text, bpchar, time and interval is deferred.
-      return engineError(
-        "feature_not_supported",
-        "casting from an interval type is not supported yet",
-      );
-    case "date":
-      // A cast from a date to anything but text, bpchar, timestamp, timestamptz and date is
-      // deferred (date.md §6).
-      return engineError("feature_not_supported", "casting from a date type is not supported yet");
-    case "timestamp":
-    case "timestamptz":
-      // A cast from a timestamp or a timestamptz to anything but text, bpchar, the datetime types
-      // and itself is deferred (timestamp.md §3).
-      return engineError(
-        "feature_not_supported",
-        "casting from a timestamp type is not supported yet",
-      );
-  }
-  throw new Error("BUG: no cast refusal for this value kind");
+  // No cast to the host type: 42846, as PostgreSQL and as for a built-in target
+  // (builtin-registration.md §7 step 6c item 6, 6a; an integer to bytea is PostgreSQL 18's cast,
+  // a deferral).
+  throw castMissingError(ity, h.name);
 }
 
 // inlineCastNode is a cast of operand into h, a built-in type with no scalar member whose values are
@@ -1981,7 +1931,7 @@ export function resolveHostCast(
   }
   // A host operand to a non-host target: a registered cast, else the I/O cast to text, else the
   // built-in cast resolution reports it exactly as for a built-in island source (layout-classes.md
-  // §13.1): a target that names its accepted sources is 42804, any other 0A000.
+  // §13.1): no cast, 42846.
   if (reg === null || reg.types.length === 0 || isAdaptableOperand(inner)) return null;
   if (e.typeName.endsWith("[]")) return null;
   // Only an operand that resolves to a host type takes this path; resolving any other operand here
@@ -2332,7 +2282,7 @@ export function hostElemCall(
 
 // resolveHostArrayCast completes an element-wise array cast with a host element on either side: a
 // registered cast of the element pair (any context — this is an explicit cast), else text[] → H[] by
-// the input or H[] → text[] by the output, else 42804 (host-types.md §5).
+// the input or H[] → text[] by the output, else no cast, 42846 (host-types.md §5).
 export function resolveHostArrayCast(
   scope: Scope,
   from: ResolvedType,
@@ -2368,7 +2318,7 @@ export function resolveHostArrayCast(
   ) {
     return node;
   }
-  throw typeError(`cannot cast ${rtName(from)}[] to ${rtName(to)}[]`);
+  throw castMissingError({ kind: "array", elem: from }, `${rtName(to)}[]`);
 }
 
 // hostCallElements converts every present element of the (non-NULL) array v by the cast function

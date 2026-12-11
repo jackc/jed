@@ -17,6 +17,7 @@ import {
   type ArgSource,
   argFamily,
   argSourceSig,
+  catalogSlotOf,
   cheapestCoercion,
   familyMatches,
   familyParamType,
@@ -45,13 +46,13 @@ import {
   type HostCastEntry,
   type HostSig,
   type HostTypeEntry,
-  familyEntryOf,
   POLYMORPHIC_TYPE_NAMES,
   sigEqual,
   sigIsHost,
   sigIsRegistered,
   sigName,
   sigType,
+  typeSlotEntry,
 } from "./host_type.ts";
 import {
   type CatPair,
@@ -166,14 +167,10 @@ export function polymorphicSlotKind(name: string): HostSlotKind | null {
   return POLYMORPHIC_TYPE_NAMES.includes(name) ? (name as HostSlotKind) : null;
 }
 
-// familyMembers lists the built-in types of a scalars.toml family, the scalar members in scalar order
-// and then the built-in with no scalar member (time: its entry, builtin-registration.md §3.6 item 5);
-// empty for a name that is no family.
+// familyMembers lists the role types of a role group (integer, float, or a role type's own), in
+// scalar order; empty for a name that is no role group.
 export function familyMembers(family: string): HostSig[] {
-  const out: HostSig[] = ALL_SCALAR_TYPES.filter((st) => argFamily(resolvedTypeOf(st)) === family);
-  const e = familyEntryOf(family);
-  if (e !== null) out.push(e);
-  return out;
+  return ALL_SCALAR_TYPES.filter((st) => argFamily(resolvedTypeOf(st)) === family);
 }
 
 function exactSlot(sig: HostSig): HostSlot {
@@ -186,6 +183,10 @@ function exactSlot(sig: HostSig): HostSlot {
 export function parseHostSlot(types: readonly HostTypeEntry[], name: string): HostSlot {
   if (name.startsWith(FAMILY_SLOT_PREFIX)) {
     const fam = name.slice(FAMILY_SLOT_PREFIX.length);
+    // A non-role type's family is the type alone (builtin-registration.md §7 step 6c item 6b): the
+    // slot is that type's.
+    const e = typeSlotEntry(fam);
+    if (e !== null) return exactSlot(e);
     const members = familyMembers(fam);
     if (members.length === 0) {
       throw engineError("undefined_object", `type family ${JSON.stringify(fam)} does not exist`);
@@ -608,15 +609,16 @@ const scratchCasts: (HostCastEntry | null)[] = [];
 const scratchUnknown: boolean[] = [];
 
 // literalFits reports whether a bare string literal may be read as a value of a non-polymorphic slot
-// in the literal retry (functions.md §9.1): a host type's input, a family literalAdapts admits, or an
+// in the literal retry (functions.md §9.1): a host or non-role built-in type's input, text's, or an
 // array or range slot's input — '{a,b}' into text[], '[1,5)' into int8range, as PostgreSQL coerces an
-// unknown literal to its slot's type (builtin-registration.md §3.1 item 5).
+// unknown literal to its slot's type (builtin-registration.md §3.1 item 5). A family slot (integer,
+// float) reads none.
 function literalFits(sl: HostSlot): boolean {
-  if (sl.kind === "family") return literalAdapts(sl.family);
+  if (sl.kind === "family") return false;
   if (sl.ctype !== null) return true;
   if (sigIsHost(sl.sig)) return true;
-  const fam = argFamily(sigResolved(sl.sig));
-  return fam !== null && literalAdapts(fam);
+  const cs = catalogSlotOf(sigResolved(sl.sig));
+  return cs !== null && literalAdapts(cs);
 }
 
 // slotConversion prices a typed argument into a concrete, container or family slot: the cost, the

@@ -8,6 +8,8 @@ import {
   render,
   type Session,
 } from "../src/tooling.ts";
+import { familyMembers } from "../src/host_signature.ts";
+import { type HostSig, typeSlotEntry } from "../src/host_type.ts";
 import { memDb } from "./mem_db.ts";
 
 // Re-export the white-box query-seam drain helpers so a converted test can import them alongside the
@@ -124,4 +126,11 @@ export function fillerBytesHex(n: number): string {
     out += (x % 256).toString(16).padStart(2, "0");
   }
   return out;
+}
+
+// slotMembers is the types a catalog slot admits as written: a role group's members, or the one
+// non-role type the slot names (builtin-registration.md §7 step 6c item 6b).
+export function slotMembers(slot: string): HostSig[] {
+  const e = typeSlotEntry(slot);
+  return e !== null ? [e] : familyMembers(slot);
 }

@@ -17,7 +17,7 @@ import {
   type AggPlan,
   type ArrayFuncName,
   type EnumFunc,
-  familyMatches,
+  slotMatches,
   type RangeFuncName,
   type RangeOpName,
   type RangeSetOpName,
@@ -849,7 +849,7 @@ function attachRowKernels(t: ReservedTier): Map<OperatorDesc, RowKernel[]> {
             throw new Error(`BUG: kernels.toml ${k.name} names unknown type ${b.types[j]}`);
           }
           types.push(sig);
-          match &&= familyMatches(o.argFamilies[j]!, sigResolved(sig));
+          match &&= slotMatches(o.argFamilies[j]!, sigResolved(sig));
         }
         // A row narrowed to exact argument types (catalog.toml arg_types) runs at those alone.
         if (match && (o.argTypes === undefined || sameStrings(o.argTypes, b.types))) {
@@ -1138,7 +1138,7 @@ function attachAggregateKernel(
       if (types === null) {
         if (a.argFamilies.every((f, j) => f === b.types[j]))
           push(aggregates, a, { kernel: k, types: null, acc, result, resultPoly, slots: null });
-      } else if (familyMatches(a.argFamilies[0]!, sigResolved(types[0]!))) {
+      } else if (slotMatches(a.argFamilies[0]!, sigResolved(types[0]!))) {
         push(aggregates, a, { kernel: k, types, acc, result, resultPoly, slots: null });
       }
     }

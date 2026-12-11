@@ -3,8 +3,9 @@
 // AGREE with PostgreSQL and are oracle-checked in suites/cast/array_casts.test (run on every core);
 // this file covers only what that corpus cannot: (a) array → text is EXPLICIT-only (an assignment /
 // implicit context stays 42804); (b) the jed-only element casts uuid⇄bytea (succeeding where PG
-// errors); (c) the forbidden scalar element pair → 42804 and a composite-element array cast → 0A000;
-// (d) runtime text → f32[]/f64[] (the float renderer is in the determinism-exception ledger).
+// errors); (c) a composite-element array cast → 0A000 (an element pair with no cast is 42846, in
+// suites/cast/missing_cast.test); (d) runtime text → f32[]/f64[] (the float renderer is in the
+// determinism-exception ledger).
 // Mirrors impl/rust/tests/cast_array_runtime.rs.
 
 import assert from "node:assert/strict";
@@ -52,15 +53,11 @@ test("uuid[] → bytea[] → uuid[] round-trips; wrong-width bytea[] → uuid[] 
   );
 });
 
-// --- (c) forbidden scalar element pair (42804) + composite-element array cast (0A000) -------------
+// --- (c) a composite-element array cast (0A000) --------------------------------------------------
 
-test("forbidden array element pairs: 42804 (no scalar cast) / 0A000 (composite element / param)", () => {
+test("a composite-element array cast is 0A000", () => {
   const db = dbWith(["CREATE TYPE addr AS (street text, zip i32)"]);
-  // A scalar element pair with no cast → 42804 (PG reports 42846). i32 → timestamp has no cast.
-  assert.equal(
-    errCode(() => db.execute("SELECT (ARRAY[1,2,3]::i32[])::timestamp[]")),
-    "42804",
-  );
+  // (A scalar element pair with no cast is 42846, as PostgreSQL: suites/cast/missing_cast.test.)
   // A composite-element array cast is the deferred composite cast surface → 0A000.
   assert.equal(
     errCode(() => db.execute("SELECT (ARRAY[ROW('Main',90210)::addr]::addr[])::text[]")),

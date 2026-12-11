@@ -2,8 +2,8 @@
 // corpus cannot express (spec/types/casts.toml, spec/design/types.md §5). The accepted grammars
 // AGREE with PostgreSQL and are oracle-checked in suites/cast/text_to_string_native.test (run on
 // every core); this file covers only the DIVERGENCES: the jed-stricter input grammars (identical to
-// the literal path), the SQLSTATE subcodes that differ from PG, the forbidden-pair convention
-// (42804 where PG reports 42846), the i64 guard on the session-zone shift, and $1::interval. Every
+// the literal path), the SQLSTATE subcodes that differ from PG, the casts PostgreSQL has that jed
+// has not built (0A000), the i64 guard on the session-zone shift, and $1::interval. Every
 // cast is on a NON-LITERAL text column, so it exercises the per-row eval path, not the resolve-time
 // literal fold. Mirrors impl/go/cast_text_string_native_test.go.
 
@@ -43,18 +43,28 @@ test("runtime text → string-native casts: jed-stricter grammars and differing 
   }
 });
 
-test("a forbidden source to a string-native target is 42804 (PG 42846)", () => {
-  const db = seeded([]);
+test("a cast PostgreSQL has and jed has not built is 0A000", () => {
+  // A cast PostgreSQL has and jed has not built is a deferral (0A000), not a missing cast (42846,
+  // suites/cast/missing_cast.test): PostgreSQL 18's integer ⇄ bytea, jsonb → boolean / a number,
+  // runtime text → a range, and an element pair with a cast the element-wise cast does not run.
+  const db = dbWith([
+    "CREATE TABLE t (id i32 PRIMARY KEY, s text, jb jsonb, by bytea)",
+    "INSERT INTO t VALUES (1, '[1,2)', '1', '\\x01')",
+  ]);
   for (const sql of [
-    "SELECT 1::interval",
-    "SELECT CAST(1 + 1 AS timestamp)",
-    "SELECT 1::timestamptz",
     "SELECT 1::bytea",
-    "SELECT (DATE '2024-01-01')::interval",
+    "SELECT id::i64::bytea FROM t",
+    "SELECT by::i32 FROM t",
+    "SELECT jb::boolean FROM t",
+    "SELECT jb::i32 FROM t",
+    "SELECT jb::decimal FROM t",
+    "SELECT s::int4range FROM t",
+    "SELECT ARRAY[by]::i64[] FROM t",
+    "SELECT ARRAY[DATE '2024-01-01']::timestamp[]",
   ]) {
     assert.equal(
       errCode(() => db.execute(sql)),
-      "42804",
+      "0A000",
       sql,
     );
   }

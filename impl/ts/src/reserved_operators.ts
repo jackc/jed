@@ -20,7 +20,7 @@ import {
 import { engineError } from "./errors.ts";
 import {
   cheapestCoercion,
-  familyMatches,
+  slotMatches,
   matchPoly,
   type RExpr,
   type ResolvedType,
@@ -538,8 +538,8 @@ export function distinctOperatorNode(
   ) {
     for (const o of t.namedRows(name)) {
       if (o.kind === "function" || o.argFamilies.length !== 2) continue;
-      if (!familyMatches(o.argFamilies[0]!, ch.at[0]!)) continue;
-      if (!familyMatches(o.argFamilies[1]!, ch.at[1]!)) continue;
+      if (!slotMatches(o.argFamilies[0]!, ch.at[0]!)) continue;
+      if (!slotMatches(o.argFamilies[1]!, ch.at[1]!)) continue;
       const rk = rowKernelAt(t, o, ch.at);
       if (rk !== null) return bindOperator(rk, rl, rr, null, null, null, null);
     }

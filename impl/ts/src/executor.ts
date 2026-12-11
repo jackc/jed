@@ -626,7 +626,7 @@ import {
   byteaHostValue,
   builtinSigNamed,
   builtinTypeNamed,
-  familyEntryOf,
+  typeSlotEntry,
   parseTypeInputIn,
   preloadedNamed,
   scalarlessBuiltins,
@@ -55649,9 +55649,11 @@ export function resolveRangeBound(b: FrameBound, kt: Type): ResolvedBound {
 // — §5 forbids codegenning the kernels. The spec_constants test proves the bindings total over the
 // catalog. Host-registered functions would extend these lookups.
 
-// argFamily is the family a resolved type satisfies, for matching a catalog argFamilies slot.
-// null for the NULL family: an untyped NULL matches no *concrete* family (so abs(NULL)/sum(NULL)
-// find no overload — 42883), and only the wildcard "any" slot accepts it.
+// argFamily is the role group a resolved type belongs to, for matching a catalog slot naming a
+// family (D6's role core: integer, float, and each other role type's own). null for every other
+// type: a non-role built-in fills only its own exact slot (slotMatches), a host-registered type none,
+// and an untyped NULL no concrete slot (so abs(NULL)/sum(NULL) find no overload — 42883), only the
+// wildcard "any".
 export function argFamily(t: ResolvedType): string | null {
   switch (t.kind) {
     case "int":
@@ -55680,17 +55682,16 @@ export function argFamily(t: ResolvedType): string | null {
     case "enum":
       // The polymorphic `anyenum` family is matched by the enum resolver (enum.md §6).
       return null;
-    // A preloaded type's catalog family (uuid — host-types.md §2.2); a host-registered type is no
-    // built-in family: host calls match it exactly (host-types.md §6.2).
+    // A non-role built-in fills its own exact slot (slotMatches, catalogSlotOf); a host-registered
+    // type no built-in slot: host calls match it exactly (host-types.md §6.2).
     case "host":
-      return t.t.preloaded() ? t.t.family : null;
     case "null":
       return null;
   }
 }
 
-// familyMatches reports whether a resolved argument satisfies one catalog family slot. "any"
-// accepts everything (NULL included); a concrete family matches only its own type.
+// familyMatches reports whether a resolved argument satisfies a family slot: a role group, the
+// numeric pseudo-family, or the wildcard "any" (which accepts everything, NULL included).
 export function familyMatches(slot: string, t: ResolvedType): boolean {
   // The pseudo-family of the two-argument statistical aggregates (aggregates.md §23): any integer,
   // decimal, or float argument, widened to f64.
@@ -55698,41 +55699,49 @@ export function familyMatches(slot: string, t: ResolvedType): boolean {
   return slot === "any" || argFamily(t) === slot;
 }
 
-// LITERAL_FAMILIES are the slot families a bare string literal can be read as: those whose input
-// the literal resolver converts (resolveNode's text-literal case), plus text itself and the
-// unconstrained any. The numeric and boolean families are not among them.
-const LITERAL_FAMILIES = new Set([
-  "any",
-  "text",
-  "bytea",
-  "uuid",
-  "date",
-  "timestamp",
-  "timestamptz",
-  "interval",
-  "json",
-  "jsonb",
-  "jsonpath",
-]);
-
-// literalAdapts reports a slot family a bare string literal can be read as (LITERAL_FAMILIES).
-export function literalAdapts(family: string): boolean {
-  return LITERAL_FAMILIES.has(family);
+// slotMatches reports whether a resolved argument fills one catalog slot (catalog.toml arg_families,
+// kernels.toml families): a slot naming a non-role built-in type by that type alone — the slot is the
+// type's exact slot, its family having that one member (builtin-registration.md §7 step 6c item 6b;
+// verify.rb) — and any other by familyMatches.
+export function slotMatches(slot: string, t: ResolvedType): boolean {
+  if (t.kind === "host" && t.t.preloaded() && t.t.name === slot) return true;
+  return familyMatches(slot, t);
 }
 
-// familyParamType is the concrete type an unknown-typed bind parameter adopts in a function slot of
-// family (functions.md §9.1): the integer family's default i64, the float family's f64, and each
-// single-type family its own type — its scalar member's, or, for a built-in type with no scalar
-// member (uuid, bytea, json, jsonb, jsonpath: builtin-registration.md §3.6 item 5), its registered
-// entry. null for "any" (and the polymorphic pseudo-families).
-export function familyParamType(family: string): ResolvedType | null {
-  const st = familyParamScalar(family);
-  if (st !== null) return resolvedTypeOf(st);
-  const e = familyEntryOf(family);
+// catalogSlotOf is the catalog slot a resolved type fills exactly: a role type's group (argFamily), a
+// non-role built-in's own name, null for any other type.
+export function catalogSlotOf(t: ResolvedType): string | null {
+  if (t.kind === "host" && t.t.preloaded()) return t.t.name;
+  return argFamily(t);
+}
+
+// literalAdapts reports whether a bare string literal can be read as a value of a catalog slot
+// (catalogSlotOf): a non-role built-in type's, whose input reads it (resolveNode's text-literal case),
+// as a host type's does (host-types.md §6.2); among the role types only text's; and the unconstrained
+// any. The numeric and boolean families are not among them.
+export function literalAdapts(slot: string): boolean {
+  return slot === "any" || slot === "text" || typeSlotEntry(slot) !== null;
+}
+
+// slotParamType is the concrete type an unknown-typed bind parameter adopts in a catalog slot
+// (functions.md §9.1): a family slot's (familyParamType), and a non-role built-in type's slot that
+// type's entry. null for "any" (and the polymorphic pseudo-families).
+export function slotParamType(slot: string): ResolvedType | null {
+  const t = familyParamType(slot);
+  if (t !== null) return t;
+  const e = typeSlotEntry(slot);
   return e === null ? null : { kind: "host", t: e };
 }
 
-// familyParamScalar is familyParamType for a family whose type is a scalar member.
+// familyParamType is the concrete type an unknown-typed bind parameter adopts in a family slot: the
+// integer family's default i64, the float family's and the numeric pseudo-family's f64, and each
+// other role type's own.
+export function familyParamType(family: string): ResolvedType | null {
+  const st = familyParamScalar(family);
+  return st === null ? null : resolvedTypeOf(st);
+}
+
+// familyParamScalar is familyParamType for a role type's scalar.
 export function familyParamScalar(family: string): ScalarType | null {
   switch (family) {
     case "numeric":
@@ -57268,10 +57277,10 @@ function matchHostLiteral(
     let n = 0;
     const match = argTypes.every((slot, i) => {
       if (literals[i]) {
-        // A literal is read by a host type's input, or a scalar family's.
+        // A literal is read by a host type's input, or a catalog slot's literalAdapts admits.
         if (sigIsHost(slot) && !slot.preloaded()) return true;
-        const family = argFamily(sigResolved(slot));
-        return family !== null && LITERAL_FAMILIES.has(family);
+        const cs = catalogSlotOf(sigResolved(slot));
+        return cs !== null && literalAdapts(cs);
       }
       if (unknown[i]) return true;
       const sig = sigOfResolved(tys[i]!);
@@ -57377,7 +57386,7 @@ export function scalarFuncNode(
 // format's format string) admits an argument of type t: its family, or an untyped NULL, which is the
 // NULL of that family (functions.md §9.1).
 function fixedSlotMatches(slot: string, t: ResolvedType): boolean {
-  return t.kind === "null" || familyMatches(slot, t);
+  return t.kind === "null" || slotMatches(slot, t);
 }
 
 // resolveVariadicFunc resolves a VARIADIC scalar-function call (num_nulls/num_nonnulls —
@@ -57419,7 +57428,7 @@ export function resolveVariadicFunc(
           throw engineError("datatype_mismatch", "VARIADIC argument must be an array");
         }
         // "any" accepts any element type; a concrete variadic family must match.
-        if (varFamily !== "any" && !familyMatches(varFamily, r.type.elem))
+        if (varFamily !== "any" && !slotMatches(varFamily, r.type.elem))
           throw noFuncOverload(name);
       } else if (!fixedSlotMatches(desc.argFamilies[i]!, r.type)) {
         throw noFuncOverload(name);
@@ -57444,7 +57453,7 @@ export function resolveVariadicFunc(
       const ok =
         i < k - 1
           ? fixedSlotMatches(desc.argFamilies[i]!, r.type)
-          : familyMatches(varFamily, r.type);
+          : slotMatches(varFamily, r.type);
       if (!ok) throw noFuncOverload(name);
       rargs.push(r.node);
       rtypes.push(r.type);
@@ -57741,7 +57750,7 @@ export function matchPoly(
       slots[j] !== "anyrange" &&
       slots[j] !== "anyenum" &&
       !isElementSlot(slots[j]!) &&
-      !familyMatches(slots[j]!, tys[j]!)
+      !slotMatches(slots[j]!, tys[j]!)
     ) {
       return { elem: null, matched: false };
     }

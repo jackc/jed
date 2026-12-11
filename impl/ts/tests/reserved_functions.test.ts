@@ -7,7 +7,6 @@ import { test } from "node:test";
 import { rowKernelAt } from "../src/engine_kernel.ts";
 import { type ResolvedType, resolvedTypeEqual, scalarResultType } from "../src/executor.ts";
 import { preloadedNamed } from "../src/host_type.ts";
-import { familyMembers } from "../src/host_signature.ts";
 import {
   entryAdmitsExactly,
   functionEntries,
@@ -17,6 +16,7 @@ import {
 import { builtinTier } from "../src/reserved_tier.ts";
 import { sigResolved } from "../src/host_resolve.ts";
 import { resolvedTypeOf, rtName } from "../src/scope.ts";
+import { slotMembers } from "./util.ts";
 
 // Every argument type tuple of every function row an engine kernel implements is admitted by exactly
 // one registration of the row's name and arity, which names the row's kernel at that tuple and has
@@ -34,9 +34,7 @@ test("the reserved function registrations cover every kernel-implemented functio
     if (o.kind !== "function" || (tier.rowKernels!.get(o)?.length ?? 0) === 0) continue;
     let rowTuples: ResolvedType[][] = [[]];
     for (const fam of o.argFamilies) {
-      rowTuples = rowTuples.flatMap((tu) =>
-        familyMembers(fam).map((st) => [...tu, sigResolved(st)]),
-      );
+      rowTuples = rowTuples.flatMap((tu) => slotMembers(fam).map((st) => [...tu, sigResolved(st)]));
     }
     for (const tys of rowTuples) {
       tuples++;

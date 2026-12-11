@@ -15,6 +15,7 @@ import {
   JSONPATH_HOST,
   preloadedNamed,
   preloadedOfScalar,
+  typeSlotEntry,
   UUID_HOST,
 } from "../src/host_type.ts";
 import { SCALAR_LAYOUTS } from "../src/layout_gen.ts";
@@ -70,7 +71,8 @@ test("every engine codec is bound and every built-in names its own", () => {
     assert.ok(e !== null, `${row.id} has no entry`);
     assert.ok(e.preloaded() && e.name === row.id, `${row.id}'s entry is not its own`);
     assert.equal(e.componentId, "", `${row.id}'s component is the reserved empty one`);
-    assert.equal(e.family, row.family);
+    // A non-role type's catalog slot is the type alone (builtin-registration.md §7 step 6c item 6b).
+    assert.equal(typeSlotEntry(row.id), row.role ? null : e);
     assert.equal(e.typmodPacking, c.typmod, `${row.id}'s typmod packing is its codec's`);
   }
   assert.equal(engineCodecNamed("nope_io"), null);

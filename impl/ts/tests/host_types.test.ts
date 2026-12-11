@@ -80,6 +80,7 @@ import {
   TIMESTAMP_HOST,
   TIMESTAMPTZ_HOST,
   type TypmodParts,
+  typeSlotEntry,
   NO_TYPMOD_PARTS,
 } from "../src/host_type.ts";
 import {
@@ -3039,7 +3040,7 @@ test("json, jsonb and jsonpath are preloaded types", () => {
       !je.scalarMember() &&
       je.cls === "varbytes" &&
       je.name === "json" &&
-      je.family === "json" &&
+      typeSlotEntry("json") === je &&
       preloadedNamed("json") === je &&
       je.valueKind === "json" &&
       !je.comparable &&
@@ -3076,7 +3077,7 @@ test("json, jsonb and jsonpath are preloaded types", () => {
   );
   // jsonpath has no scalar member either: its values stay inline (kind "jsonpath"), held and stored
   // as the varbytes class's body, it is not comparable, and its codec gives its cast rules (a session
-  // input, a bare identity cast, the 42846 refusal).
+  // input and a bare identity cast).
   const jpe = JSONPATH_HOST;
   assert.ok(
     jpe.preloaded() &&
@@ -3085,7 +3086,7 @@ test("json, jsonb and jsonpath are preloaded types", () => {
       !jpe.scalarMember() &&
       jpe.cls === "varbytes" &&
       jpe.name === "jsonpath" &&
-      jpe.family === "jsonpath" &&
+      typeSlotEntry("jsonpath") === jpe &&
       preloadedNamed("jsonpath") === jpe &&
       jpe.valueKind === "jsonpath" &&
       !jpe.comparable &&
@@ -3093,13 +3094,12 @@ test("json, jsonb and jsonpath are preloaded types", () => {
       jpe.category === "U" &&
       !jpe.preferred &&
       jpe.sessionInput !== null &&
-      jpe.castIdentityBare &&
-      jpe.castRefusal === "cannot_coerce",
+      jpe.castIdentityBare,
     "jsonpath: entry",
   );
   for (const other of [JSON_HOST, JSONB_HOST]) {
     assert.ok(
-      other.sessionInput === null && !other.castIdentityBare && other.castRefusal === null,
+      other.sessionInput === null && !other.castIdentityBare,
       `${other.name} has jsonpath's cast rules`,
     );
   }
@@ -3148,7 +3148,7 @@ test("json, jsonb and jsonpath are preloaded types", () => {
       !jbe.scalarMember() &&
       jbe.cls === "jsonb" &&
       jbe.name === "jsonb" &&
-      jbe.family === "jsonb" &&
+      typeSlotEntry("jsonb") === jbe &&
       preloadedNamed("jsonb") === jbe &&
       jbe.valueKind === "jsonb" &&
       jbe.comparable &&
@@ -3410,8 +3410,8 @@ test("json, jsonb and jsonpath are preloaded types", () => {
       ["UPDATE t SET b = h", "42804"],
       ["UPDATE t SET h = a", "42804"],
       ["UPDATE t SET h = b", "42804"],
-      ["SELECT h::json FROM t", "42804"],
-      ["SELECT b::hv FROM t", "42804"],
+      ["SELECT h::json FROM t", "42846"],
+      ["SELECT b::hv FROM t", "42846"],
     ] as const) {
       assert.ok(run(db, sql).startsWith(`ERROR ${code}:`), `${sql}: ${run(db, sql)}`);
     }

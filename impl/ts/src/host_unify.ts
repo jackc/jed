@@ -27,8 +27,8 @@ import {
   type AggCtx,
   type EvalEnv,
   evalExpr,
-  familyMatches,
-  familyParamType,
+  slotMatches,
+  slotParamType,
   isAggregateName,
   type RExpr,
   type ResolvedType,
@@ -108,11 +108,12 @@ export function sigCategory(t: HostSig): CatPair {
   return sigIsHost(t) ? { cat: t.category, pref: t.preferred } : scalarCategory(t);
 }
 
-// familyCategory is a catalog family's (category, preferred) pair: a polymorphic family is a
-// pseudo-type (PostgreSQL's category P), any other family its default member type's pair.
+// familyCategory is a catalog slot's (category, preferred) pair: a polymorphic slot is a pseudo-type
+// (PostgreSQL's category P), a family slot its default member type's pair, a non-role type's slot
+// that type's.
 export function familyCategory(fam: string): CatPair {
   if (fam.startsWith("any")) return { cat: "P", pref: false };
-  const t = familyParamType(fam);
+  const t = slotParamType(fam);
   return t === null ? { cat: "U", pref: false } : typeCategory(t);
 }
 
@@ -638,7 +639,7 @@ export function hostSlotCast(
       c.context !== "implicit" ||
       !sigEqual(c.source, src) ||
       sigIsHost(c.target) ||
-      !familyMatches(slot, sigResolved(c.target))
+      !slotMatches(slot, sigResolved(c.target))
     ) {
       continue;
     }
@@ -746,7 +747,7 @@ export function hostSlotConvert(
     let usable = true;
     for (const o of rows) {
       const fam = o.argFamilies[i]!;
-      if (familyMatches(fam, t)) {
+      if (slotMatches(fam, t)) {
         usable = false; // a row takes the host value as it is
         break;
       }

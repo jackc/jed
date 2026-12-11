@@ -59,7 +59,6 @@ import type { Decimal } from "./decimal.ts";
 import type { Interval } from "./interval.ts";
 import type { Typmod } from "./resolve.ts";
 import type { JsonNode } from "./json.ts";
-import type { SqlState } from "./sqlstate.ts";
 import type { InputZone } from "./timezone.ts";
 import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
 
@@ -383,24 +382,22 @@ export interface HostOperatorSpec {
 // as containment or overlap).
 export type OperatorSelectivity = "opaque" | "match" | "matching";
 
-// Preload is what makes an entry one of jed's preloaded types (host-types.md §2.2): the catalog
-// family its intrinsic functions, operators and casts name, the family's scalar (the ScalarType the
-// catalog names), whether its values keep their built-in inline form (every preloaded type but uuid
+// Preload is what makes an entry one of jed's preloaded types (host-types.md §2.2): a role type's
+// scalar (the ScalarType the catalog names; a non-role type's name is the catalog slot its intrinsic
+// functions, operators and casts name, builtin-registration.md §7 step 6c item 6b), whether its values keep their built-in inline form (every preloaded type but uuid
 // and bytea, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4, 7f item 3, 7g item 5, 7h item
 // 5, 7j item 6) rather than being host values (uuid, bytea), and, for a type that takes a typmod, its
 // packing into a type reference's i32 (§13.8 item 5; format.md *Type reference*).
 export type Preload = {
-  family: string;
   // The type's own scalar member; null for a built-in with none (uuid, bytea), which is its entry
   // alone (builtin-registration.md §3.6 item 5).
   scalar: ScalarType | null;
   inline?: boolean;
   // The value kind its codec names for an inline-only type (EngineCodec.valueKind).
   valueKind?: InlineValueKind;
-  // Its codec's cast rules (EngineCodec.sessionInput, castIdentityBare, castRefusal).
+  // Its codec's cast rules (EngineCodec.sessionInput, castIdentityBare).
   sessionInput?: SessionInput;
   castIdentityBare?: boolean;
-  castRefusal?: SqlState;
   // Its codec's literal, stored-range and typmod rules (EngineCodec.selectLiteral, storedValid,
   // inlineTypmod, declTypmod).
   selectLiteral?: boolean;
@@ -496,12 +493,11 @@ export class HostTypeEntry {
   // valueKind is an inline-only preloaded type's value kind, its codec's ("text", "bpchar", "json",
   // "jsonpath", "jsonb"); null for every other entry.
   readonly valueKind: InlineValueKind | null;
-  // sessionInput, castIdentityBare and castRefusal are its codec's cast rules (EngineCodec):
-  // jsonpath's session-aware, metered compile, its node-free identity cast and its 42846 refusal; null,
-  // false and null for every other entry.
+  // sessionInput and castIdentityBare are its codec's cast rules (EngineCodec): jsonpath's
+  // session-aware, metered compile and its node-free identity cast; null and false for every other
+  // entry.
   readonly sessionInput: SessionInput | null;
   readonly castIdentityBare: boolean;
-  readonly castRefusal: SqlState | null;
   // selectLiteral and storedValid are its codec's (EngineCodec): a bare string literal an INSERT ...
   // SELECT list projects adapts to it, and the range its stored integer-class body must hold.
   readonly selectLiteral: boolean;
@@ -545,10 +541,10 @@ export class HostTypeEntry {
   readonly isBool: boolean;
   readonly carrier: ScalarType;
   // Whether this is one of jed's preloaded types (false for a host-registered type or a
-  // placeholder), the catalog family its intrinsics name ("" otherwise, which the catalog never
-  // names), and that family's scalar (null otherwise) — host-types.md §2.2.
+  // placeholder), and a role type's scalar (null otherwise) — host-types.md §2.2. A non-role
+  // preloaded type's name is the catalog slot its intrinsics name (builtin-registration.md §7 step
+  // 6c item 6b).
   readonly isPreloaded: boolean;
-  readonly family: string;
   readonly scalar: ScalarType | null;
   // A preloaded type's type-directory flags, its scalars.toml rules (layout-classes.md §13.8 item 3);
   // 0 for any other entry. typmodPacking is its typmod packing into a type reference's i32 (item 5),
@@ -636,7 +632,6 @@ export class HostTypeEntry {
     this.isBool = this.cls === "bool";
     this.carrier = CARRIER[this.cls] ?? "varbytes";
     this.isPreloaded = preload !== null;
-    this.family = preload?.family ?? "";
     this.scalar = preload?.scalar ?? null;
     this.dirFlags = preload === null ? 0 : preloadedDirFlags(name);
     this.typmodPacking = preload?.typmod ?? null;
@@ -644,7 +639,6 @@ export class HostTypeEntry {
     this.valueKind = preload?.valueKind ?? null;
     this.sessionInput = preload?.sessionInput ?? null;
     this.castIdentityBare = preload?.castIdentityBare === true;
-    this.castRefusal = preload?.castRefusal ?? null;
     this.selectLiteral = preload?.selectLiteral === true;
     this.storedValid = preload?.storedValid ?? null;
     this.inlineTypmod = preload?.inlineTypmod ?? null;
@@ -825,13 +819,11 @@ export class HostTypeEntry {
       this.intOutput,
       this.preloaded()
         ? {
-            family: this.family,
             scalar: this.scalar,
             inline: this.inline,
             ...(this.valueKind !== null ? { valueKind: this.valueKind } : {}),
             ...(this.sessionInput !== null ? { sessionInput: this.sessionInput } : {}),
             ...(this.castIdentityBare ? { castIdentityBare: true } : {}),
-            ...(this.castRefusal !== null ? { castRefusal: this.castRefusal } : {}),
             ...(this.selectLiteral ? { selectLiteral: true } : {}),
             ...(this.storedValid !== null ? { storedValid: this.storedValid } : {}),
             ...(this.inlineTypmod !== null ? { inlineTypmod: this.inlineTypmod } : {}),
@@ -998,9 +990,9 @@ export type WidthOfTypmod = (tm: Typmod) => 0 | 2 | 4 | 8 | 16;
 // "jsonb"}, …: 7b item 6, 7c item 4, 7d item 4, 7f item 3, 7g item 5, 7h item 5, 7j item 6), its
 // catalog binding carrying its own scalar, which every scalar reader reads. The type-level input and
 // output are its codec's; the session-zone input and rendering of timestamptz, the typmods'
-// application and every cast stay the engine's (7c item 3, 7g item 3, 7h item 3). The family binding,
-// the inline value form and the role are fields a host type does not set (builtin-registration.md
-// §5).
+// application and every cast stay the engine's (7c item 3, 7g item 3, 7h item 3). The role (with a
+// role type's family group) and the inline value form are fields a host type does not set
+// (builtin-registration.md §5); a non-role type's family is the type alone (§7 step 6c item 6b).
 
 // BuiltinType is one of jed's own types as a registration: the spec registerBuiltins passes, its
 // scalars.toml row, its codec, and its one process-wide entry (set by builtinEntry).
@@ -1177,6 +1169,19 @@ export const JSON_HOST: HostTypeEntry = builtinEntry("json");
 export const JSONB_HOST: HostTypeEntry = builtinEntry("jsonb");
 export const JSONPATH_HOST: HostTypeEntry = builtinEntry("jsonpath");
 
+// TYPE_SLOT_ENTRIES maps each non-role built-in type's name to its entry: a catalog slot naming it is
+// that entry's exact slot (builtin-registration.md §7 step 6c item 6b), as a host function's
+// "family:uuid" is. The role types (D6) are not in it: a slot naming one of their groups is a family
+// slot. Built after every built-in's entry above.
+const TYPE_SLOT_ENTRIES: ReadonlyMap<string, HostTypeEntry> = new Map(
+  BUILTIN_TYPES.filter((b) => !b.row.role).map((b) => [b.row.id, b.entry!]),
+);
+
+// typeSlotEntry is the entry of the non-role built-in type named name (TYPE_SLOT_ENTRIES), or null.
+export function typeSlotEntry(name: string): HostTypeEntry | null {
+  return TYPE_SLOT_ENTRIES.get(name) ?? null;
+}
+
 // JSON_RT is json's resolved type: its preloaded entry, as uuid's and bytea's are (json has no scalar
 // member, builtin-registration.md §3.6 item 5).
 export const JSON_RT: ResolvedType = { kind: "host", t: JSON_HOST };
@@ -1300,17 +1305,6 @@ export function builtinSigNamed(name: string): HostSig | undefined {
   const st = scalarTypeFromName(name);
   if (st !== undefined) return st;
   return preloadedNamed(name) ?? undefined;
-}
-
-// familyEntryOf is the entry of the built-in type with no scalar member whose catalog family is
-// family (uuid's, bytea's, json's, jsonb's, jsonpath's), or null: the type a slot of that family names
-// is the entry alone (builtin-registration.md §3.6 item 5).
-export function familyEntryOf(family: string): HostTypeEntry | null {
-  for (const b of BUILTIN_TYPES) {
-    const e = b.entry;
-    if (e !== null && e.scalar === null && e.family === family) return e;
-  }
-  return null;
 }
 
 // inlineEntryOf is the built-in type whose inline-only value kind v's is ({kind: "jsonb"}'s jsonb,
@@ -2254,7 +2248,7 @@ function addHostType(
 // newEntry is the entry the registration path registers for t (its layout, version, category,
 // preferred flag, typmod and key validated by it): t's own input and output, or its codec's in its
 // class's value form. A built-in's entry (row set) also takes its codec's inline forms and typmod
-// packing, its family binding, its inline flag and its scalar, whose rules give its directory flags
+// packing, its inline flag and a role type's scalar, whose rules give its directory flags
 // (builtin-registration.md §3.6 item 1).
 function newEntry(
   t: HostTypeSpec | HostCodecTypeSpec,
@@ -2324,7 +2318,6 @@ function newEntry(
     intInput,
     intOutput,
     {
-      family: row.family,
       scalar,
       // A built-in type with a scalar member keeps its inline value form and its scalar. One with
       // none is its entry alone (§3.6 item 5): its values are host bodies (uuid, bytea), or keep the
@@ -2333,7 +2326,6 @@ function newEntry(
       ...(codec.valueKind !== null ? { valueKind: codec.valueKind } : {}),
       ...(codec.sessionInput !== null ? { sessionInput: codec.sessionInput } : {}),
       ...(codec.castIdentityBare ? { castIdentityBare: true } : {}),
-      ...(codec.castRefusal !== null ? { castRefusal: codec.castRefusal } : {}),
       ...(codec.selectLiteral ? { selectLiteral: true } : {}),
       ...(codec.storedValid !== null ? { storedValid: codec.storedValid } : {}),
       ...(codec.inlineTypmod !== null ? { inlineTypmod: codec.inlineTypmod } : {}),

@@ -11,7 +11,6 @@
 //     suites/expr/extract_infinity.test.)
 //   - EXTRACT(timezone* FROM ±infinity timestamp) — jed validates EXTRACT's field at resolve, so it
 //     is 0A000 as for a finite timestamp; PG decides per value and returns NULL.
-//   - a non-datetime, non-text source to a datetime target — jed 42804 (PG 42846).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -110,15 +109,6 @@ test("EXTRACT(timezone* FROM an infinite timestamp) is 0A000 at resolve (PG: NUL
       sql,
     );
   }
-});
-
-test("a non-datetime, non-text source to a datetime target is forbidden (42804; PG 42846)", () => {
-  // Runtime text → datetime has landed (cast_text_string_native.test.ts).
-  const db = dbWith([]);
-  assert.equal(
-    errCode(() => db.execute("SELECT CAST(1 + 1 AS timestamp)")),
-    "42804",
-  );
 });
 
 test("timestamp month shifts preserve the earliest finite second", () => {

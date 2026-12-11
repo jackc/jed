@@ -42,7 +42,6 @@ import type { Typmod } from "./resolve.ts";
 import type { JsonNode } from "./json.ts";
 import type { PropertyTable } from "./collation.ts";
 import type { Meter } from "./cost.ts";
-import type { SqlState } from "./sqlstate.ts";
 import type { TypeMod } from "./ast.ts";
 import type { Value } from "./value.ts";
 import type { ZoneRef } from "./timezone.ts";
@@ -328,17 +327,15 @@ export interface EngineCodec {
   jsonbIO: PreloadedJsonbIO | null;
   decimalIO: PreloadedDecimalIO | null;
   intervalIO: PreloadedIntervalIO | null;
-  // sessionInput, castIdentityBare and castRefusal are a codec's cast rules (builtin-registration.md
+  // sessionInput and castIdentityBare are a codec's cast rules (builtin-registration.md
   // §3.6 item 5), its entry's, which the host cast branch and every literal read take. sessionInput
   // is the input a cast or a literal reads under the session: jsonpath_in compiles under the
   // session's casing table (jsonpath.md §2.3), and a per-row cast passes its meter, which the compile
   // charges (§7); null reads the string input. castIdentityBare: a cast of a value of the type into
   // the type is its operand, with no cast node (PostgreSQL's), where an inline built-in's otherwise
-  // keeps its node (its cost). castRefusal is the SQLSTATE of a cast into the type from a source with
-  // no cast: null for jed's forbidden-cast 42804, or PostgreSQL's 42846 (jsonpath.md §1).
+  // keeps its node (its cost).
   sessionInput: SessionInput | null;
   castIdentityBare: boolean;
-  castRefusal: SqlState | null;
   // selectLiteral: a bare string literal an INSERT ... SELECT list projects adapts to a column of the
   // type, read by its input when the statement is analyzed (grammar.md §24) — the datetime codecs'. A
   // built-in type whose codec does not say so takes the literal as text (42804) when its values are
@@ -426,7 +423,6 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
     intervalIO: null,
     sessionInput: null,
     castIdentityBare: false,
-    castRefusal: null,
     selectLiteral: false,
     storedValid: null,
     inlineTypmod: null,
@@ -629,10 +625,9 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
       c.valueKind = "jsonpath";
       // A cast or a literal compiles under the session's casing table (its like_regex `i` flag
       // folds the pattern), and a cast's per-row compile is metered as jsonpath_compile (jsonpath.md
-      // §7). As PostgreSQL's: an identity cast is its operand, and a source with no cast is 42846.
+      // §7). As PostgreSQL's, an identity cast is its operand.
       c.sessionInput = (text, prop, m): string => jsonpathSessionHook!(text, prop, m);
       c.castIdentityBare = true;
-      c.castRefusal = "cannot_coerce";
       break;
   }
   return c;

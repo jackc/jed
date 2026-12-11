@@ -2786,7 +2786,7 @@ test("definition without its function", () => {
   assert.deepEqual(got, ["3|-12|1"]);
   assert.throws(
     () => rows(e, "SELECT CAST('3'::cents AS i64)"),
-    (err: unknown) => err instanceof Error && err.message.startsWith("0A000"),
+    (err: unknown) => err instanceof Error && err.message.startsWith("42846"),
   );
 });
 

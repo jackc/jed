@@ -8,26 +8,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { dbWith, errCode, query } from "./util.ts";
 
-// Casting a non-text/json/jsonb source to json/jsonb is 42804 (jed's invalid-cast convention, like
-// "cannot cast boolean to X") — a documented divergence from PostgreSQL, which reports 42846
-// (cannot_coerce: cannot cast type integer to jsonb). The supported JSON cast matrix (json↔jsonb,
-// json/jsonb→text, text→json/jsonb) is oracle-clean in suites/json/json_casts.test.
-test("invalid json cast source is 42804", () => {
-  const db = dbWith([]);
-  assert.equal(
-    errCode(() => db.execute("SELECT 5::jsonb")),
-    "42804",
-  );
-  assert.equal(
-    errCode(() => db.execute("SELECT (1.5)::json")),
-    "42804",
-  );
-  assert.equal(
-    errCode(() => db.execute("SELECT true::jsonb")),
-    "42804",
-  );
-});
-
 // jsonb_pretty renders the PG indented multi-line form (4-space indent, one space after `:`, a
 // container ALWAYS multi-lines — an empty `{}` is `{` newline `}`). Pinned against the postgres:18
 // oracle; the multi-line output can't live in the line-based corpus. Mirrors impl/rust/tests/json.rs

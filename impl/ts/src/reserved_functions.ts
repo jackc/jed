@@ -12,12 +12,10 @@ import { ENGINE_KERNEL_BINDERS, type KernelCall } from "./engine_kernel.ts";
 import { atPosition, engineError } from "./errors.ts";
 import {
   type AggCtx,
-  argFamily,
+  catalogSlotOf,
   coerceCompatibleArg,
   elemScalarHint,
-  familyMatches,
   familyParamScalar,
-  familyParamType,
   materializeLiterals,
   matchPoly,
   noFuncOverload,
@@ -27,6 +25,8 @@ import {
   type ResolvedType,
   resolvedToScalar,
   resolvedTypeEqual,
+  slotMatches,
+  slotParamType,
   valueToRExpr,
 } from "./executor.ts";
 import { type HostFuncEntry, newHostFunction } from "./extension.ts";
@@ -375,7 +375,7 @@ function admitsExactly(
   for (let i = 0; i < tys.length; i++) {
     const sl = e.slots === null ? null : e.slots[i]!;
     if (sl !== null && sl.kind === "family") {
-      if (!familyMatches(sl.family, tys[i]!)) return false;
+      if (!slotMatches(sl.family, tys[i]!)) return false;
       continue;
     }
     if (sl !== null && slotPolymorphic(sl)) {
@@ -417,12 +417,12 @@ function polySlotAdmits(k: HostSlotKind, t: ResolvedType): boolean {
   }
 }
 
-// entryFamilies is reserved function e's slots as catalog families (matchPoly's spelling): a
-// polymorphic slot's pseudo-type, another slot's family (a concrete registration's, its argument
-// types' families).
+// entryFamilies is reserved function e's slots as catalog slots (matchPoly's spelling): a
+// polymorphic slot's pseudo-type, another slot's catalog slot (a concrete registration's, its
+// argument types').
 export function entryFamilies(e: HostFuncEntry): string[] {
-  if (e.slots === null) return e.argTypes.map((_, i) => slotFamilyName(e, i) ?? "");
-  return e.slots.map((sl, i) => (slotPolymorphic(sl) ? sl.kind : (slotFamilyName(e, i) ?? "")));
+  if (e.slots === null) return e.argTypes.map((_, i) => slotCatalogName(e, i) ?? "");
+  return e.slots.map((sl, i) => (slotPolymorphic(sl) ? sl.kind : (slotCatalogName(e, i) ?? "")));
 }
 
 // settleReservedPoly binds reserved function e's polymorphic slots over the call's arguments (args,
@@ -547,17 +547,17 @@ function adaptPolyConstants(
   }
 }
 
-// slotFamilyName is the catalog family reserved function e's slot i stands for: a family slot's
-// family, an exact slot's type's; null for a polymorphic slot, which an unknown argument does not
-// adopt a family of.
-function slotFamilyName(e: HostFuncEntry, i: number): string | null {
+// slotCatalogName is the catalog slot reserved function e's slot i stands for: a family slot's
+// family, an exact slot's type's (catalogSlotOf: a role type's group, a non-role type's name); null
+// for a polymorphic slot, which an unknown argument does not adopt a type of.
+function slotCatalogName(e: HostFuncEntry, i: number): string | null {
   if (e.slots !== null) {
     const sl = e.slots[i]!;
     if (sl.kind === "family") return sl.family;
     if (slotPolymorphic(sl)) return null;
-    return argFamily(sigResolved(sl.sig));
+    return catalogSlotOf(sigResolved(sl.sig));
   }
-  return argFamily(sigResolved(e.argTypes[i]!));
+  return catalogSlotOf(sigResolved(e.argTypes[i]!));
 }
 
 // bindReservedCall binds a call of a reserved function's form to its kernel's built-in node, over the
@@ -645,13 +645,13 @@ export function settleReservedCall(
       tys[i] = ct;
       continue;
     }
-    const fam = slotFamilyName(e, i);
+    const fam = slotCatalogName(e, i);
     if (fam === null) continue;
     const st = familyParamScalar(fam);
     if (st === null) {
-      // A family bound to a built-in type with no scalar member (uuid, bytea): the argument adopts
-      // the entry, as an unknown argument adopts a host type (builtin-registration.md §3.6 item 5).
-      const ft = familyParamType(fam);
+      // A non-role built-in type's slot (uuid, bytea): the argument adopts the entry, as an unknown
+      // argument adopts a host type (builtin-registration.md §3.6 item 5, §7 step 6c item 6b).
+      const ft = slotParamType(fam);
       if (ft === null) continue;
       const r =
         literal || args[i]!.kind === "param"
