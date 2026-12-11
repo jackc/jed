@@ -72,14 +72,23 @@ func TestReservedFunctionEntries(t *testing.T) {
 	}
 }
 
-// rowTuples is every argument type tuple of function row o: the cross product of its families'
+// slotMembers is the types a catalog slot admits as written: a role group's members, or the one
+// non-role type the slot names (builtin-registration.md §7 step 6c item 6b).
+func slotMembers(slot string) []hostSigType {
+	if e := typeSlotEntries[slot]; e != nil {
+		return []hostSigType{hostSig(e)}
+	}
+	return familyMembers(slot)
+}
+
+// rowTuples is every argument type tuple of function row o: the cross product of its slots'
 // member types.
 func rowTuples(o *operatorDesc) [][]resolvedType {
 	out := [][]resolvedType{nil}
 	for _, fam := range o.ArgFamilies {
 		var next [][]resolvedType
 		for _, prefix := range out {
-			for _, st := range familyMembers(fam) {
+			for _, st := range slotMembers(fam) {
 				next = append(next, append(append([]resolvedType(nil), prefix...), st.resolved()))
 			}
 		}

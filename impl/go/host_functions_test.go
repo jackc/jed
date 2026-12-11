@@ -2911,7 +2911,7 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	// varbytes class's body, and it is not comparable by its entry's rule.
 	je := jsonHostType
 	if !je.preloaded() || !je.inline || je.scalar != scalarNone || je.class() != layoutVarbytes ||
-		je.internID() != jsonHostID || je.name != "json" || preloadedNamed("json") != je || je.family != "json" ||
+		je.internID() != jsonHostID || je.name != "json" || preloadedNamed("json") != je || typeSlotEntries["json"] != je ||
 		je.valueKind != ValJSON || je.comparable() || je.customKey() || je.scalarMember() {
 		t.Fatalf("json: entry %+v", je)
 	}
@@ -2940,7 +2940,7 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	// input and a bare identity cast).
 	jpe := jsonpathHostType
 	if !jpe.preloaded() || !jpe.inline || jpe.scalar != scalarNone || jpe.class() != layoutVarbytes ||
-		jpe.internID() != jsonpathHostID || jpe.name != "jsonpath" || preloadedNamed("jsonpath") != jpe || jpe.family != "jsonpath" ||
+		jpe.internID() != jsonpathHostID || jpe.name != "jsonpath" || preloadedNamed("jsonpath") != jpe || typeSlotEntries["jsonpath"] != jpe ||
 		jpe.valueKind != ValJSONPath || jpe.comparable() || jpe.customKey() || jpe.scalarMember() ||
 		jpe.sessionInput == nil || !jpe.castIdentityBare {
 		t.Fatalf("jsonpath: entry %+v", jpe)
@@ -2973,7 +2973,7 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	// class's tree through that class's carrier, and it is comparable by its entry's rule.
 	jbe := jsonbHostType
 	if !jbe.preloaded() || !jbe.inline || jbe.scalar != scalarNone || jbe.class() != layoutJsonb ||
-		jbe.internID() != jsonbHostID || jbe.name != "jsonb" || preloadedNamed("jsonb") != jbe || jbe.family != "jsonb" ||
+		jbe.internID() != jsonbHostID || jbe.name != "jsonb" || preloadedNamed("jsonb") != jbe || typeSlotEntries["jsonb"] != jbe ||
 		jbe.valueKind != ValJSONB || !jbe.comparable() || jbe.customKey() || jbe.scalarMember() {
 		t.Fatalf("jsonb: entry %+v", jbe)
 	}

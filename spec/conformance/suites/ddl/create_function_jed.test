@@ -6,7 +6,7 @@
 # routines have other names (int8pl), so the DDL has no oracle; the call blocks marked
 # "oracle-checkable" give PostgreSQL 18's rows for the same definition over int8pl / upper (checked by hand
 # against the jed_oracle cluster, 2026-12-09: each block's rows match).
-# requires: ddl.create_function, ddl.create_table, ddl.check, ddl.secondary_index, ddl.view, dml.insert, query.select, query.select_no_from, types.i32, types.i64, types.text, types.domain
+# requires: ddl.create_function, ddl.create_table, ddl.check, ddl.secondary_index, ddl.view, dml.insert, query.select, query.select_no_from, types.i32, types.i64, types.text, types.domain, types.time, types.interval
 
 statement ok
 CREATE FUNCTION my_add(a i64, b i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
@@ -175,6 +175,28 @@ CREATE FUNCTION bad(a i64, b i64 DEFAULT a) RETURNS i64 LANGUAGE internal AS 'in
 
 statement error 42803
 CREATE FUNCTION bad(a i64, b i64 DEFAULT count(*)) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+# ---- untyped literal arguments --------------------------------------------------------------------
+
+# A bare string literal argument is read by its parameter's type's input, for every built-in type
+# but the numeric and boolean role types (functions.md §9.1, builtin-registration.md §7 step 6c item
+# 6b): time's as date's or interval's, as PostgreSQL coerces an unknown literal to the one
+# candidate's parameter type. Malformed text is the input's 22007.
+statement ok
+CREATE FUNCTION time_diff(time, time) RETURNS interval LANGUAGE internal AS 'time_sub'
+
+# types: interval, interval
+query TT nosort
+SELECT time_diff('03:04:05', '01:00:00'), time_diff('03:04:05'::time, '01:00')
+----
+02:04:05
+02:04:05
+
+statement error 22007
+SELECT time_diff('zz', '01:00')
+
+statement ok
+DROP FUNCTION time_diff
 
 # ---- introspection ----------------------------------------------------------------------------------
 

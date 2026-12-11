@@ -381,7 +381,7 @@ func entryFamilies(e *hostFuncEntry) []string {
 		if sl.polymorphic() {
 			fams[i] = polymorphicSlotName(sl.kind)
 		} else {
-			fams[i] = slotFamilyName(e, i)
+			fams[i] = slotCatalogName(e, i)
 		}
 	}
 	return fams
@@ -417,10 +417,10 @@ func reservedCoercions(c coercedCandidate, tys []resolvedType) coercedCandidate 
 	return out
 }
 
-// slotFamilyName is the catalog family reserved function e's slot i stands for: a family slot's
-// family, an exact slot's type's; "" for a polymorphic slot, which an unknown argument does not
-// adopt a family of.
-func slotFamilyName(e *hostFuncEntry, i int) string {
+// slotCatalogName is the catalog slot reserved function e's slot i stands for: a family slot's
+// family, an exact slot's type's (catalogSlotOf: a role type's group, a non-role type's name); "" for
+// a polymorphic slot, which an unknown argument does not adopt a type of.
+func slotCatalogName(e *hostFuncEntry, i int) string {
 	if e.slots != nil && e.slots[i].kind == slotFamily {
 		return e.slots[i].family
 	}
@@ -428,9 +428,9 @@ func slotFamilyName(e *hostFuncEntry, i int) string {
 		return ""
 	}
 	if e.slots != nil {
-		return argFamily(e.slots[i].sig.resolved())
+		return catalogSlotOf(e.slots[i].sig.resolved())
 	}
-	return argFamily(e.argTypes[i].resolved())
+	return catalogSlotOf(e.argTypes[i].resolved())
 }
 
 // bindReservedCall binds a call of reserved function e to its kernel's built-in node, over the
@@ -497,15 +497,14 @@ func settleReservedCall(s *scope, fc *funcCallExpr, form *hostCallForm, fns *res
 			tys[i] = ct
 			continue
 		}
-		ft, ok := familyParamType(slotFamilyName(e, i))
+		ft, ok := slotParamType(slotCatalogName(e, i))
 		if !ok {
 			continue
 		}
 		st, ok := scalarOfResolved(ft)
 		if !ok {
-			// A family bound to a built-in type with no scalar member (uuid): the argument adopts
-			// the entry, as an unknown argument adopts a host type (builtin-registration.md §3.6
-			// item 5).
+			// A non-role built-in type's slot (uuid): the argument adopts the entry, as an unknown
+			// argument adopts a host type (builtin-registration.md §3.6 item 5, §7 step 6c item 6b).
 			t, err := adoptUnknownTo(s, *fc.Args[i], literal, ft, &rargs[i], ag, params)
 			if err != nil {
 				return kernelCall{}, resolvedType{}, err

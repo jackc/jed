@@ -374,9 +374,11 @@ from the function's signatures (`translate($1, 'a', 'b')` types `$1` text; `tran
    without `text` stays `42725`. verify.rb check 25 simulates both rules over every name, arity
    and unknown-position set and proves them equal.
 4. **Adoption.** An unknown parameter takes the concrete type of its selected slot's family:
-   `integer` → `i64` (the engine's default integer, as for `$1 = 5`), `float` → `f64`, and each
-   other family its own scalar (`decimal`, `text`, `boolean`, `bytea`, `uuid`, `date`, `timestamp`,
-   `timestamptz`, `interval`, `json`, `jsonb`, `jsonpath`). An `any` slot fixes no type, so a
+   `integer` → `i64` (the engine's default integer, as for `$1 = 5`), `float` → `f64`, each
+   other role family its own type (`decimal`, `text`, `boolean`), and a slot naming a non-role
+   type (`bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, `interval`, `json`, `jsonb`,
+   `jsonpath`) that type: its family is the type alone ([builtin-registration.md](builtin-registration.md)
+   §7 step 6c item 6b). An `any` slot fixes no type, so a
    parameter there stays `42P18` (PostgreSQL raises `42804` for its polymorphic `anyelement`); a
    bare `NULL` there resolves as it always has. A bare `NULL` evaluates as the NULL of its slot's
    family, so a strict function returns NULL.

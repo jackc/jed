@@ -46,8 +46,11 @@ func resolvedScalarName(t resolvedType) string {
 	case rtBpchar:
 		return "bpchar"
 	case rtHost:
-		// A preloaded type's catalog name (uuid); "" for a host-registered type (host-types.md §2.2).
-		return t.host.family
+		// A non-role built-in's name (uuid); "" for a host-registered type (host-types.md §2.2).
+		if t.host.preloaded() {
+			return t.host.name
+		}
+		return ""
 	default:
 		return ""
 	}
@@ -59,7 +62,7 @@ func castTrapClass(from resolvedType, target scalarType, typmod *decimalTypmod) 
 	if typmod != nil {
 		return trapMay
 	}
-	if from.kind == rtHost && from.host.family == "" && (target.IsText() || target.IsBpchar()) {
+	if from.kind == rtHost && !from.host.preloaded() && (target.IsText() || target.IsBpchar()) {
 		// A host type's output cannot fail and renders equal values equally (host-types.md §2), so
 		// its text casts classify as a preloaded type's do (layout-classes.md §13.1).
 		return trapNone

@@ -130,6 +130,12 @@
 #      volatility, strict, cost generated_row; its result the row's, or its columns the function's
 #      OUT parameters, the last the row's column and result; builtin-registration.md §7 step 6c
 #      item 4).
+#  29. The family binding (builtin-registration.md §5 item 1, §7 step 6c item 6b): a family with a
+#      non-role member has exactly one member, the type the family is named for (a slot naming it is
+#      that type's exact slot), and a family of several members holds role types only (the role
+#      groups: integer, float). Every catalog.toml arg_families entry and kernels.toml `families`
+#      entry that is not a polymorphic pseudo-family, the numeric pseudo-family or a container
+#      `<scalar>[]` names a scalars.toml family.
 #
 # Exit 0 = catalog is internally coherent and cross-references resolve; nonzero =
 # the offending problem.
@@ -640,6 +646,8 @@ def main
 
   # (23)–(25) the role types and D9's one algorithm against the tables it derives from
   check_roles(compare, scalars)
+  # (29) the family binding: role groups only, every other family its one type
+  check_family_binding(scalars, operators + aggregates + windows + set_returning, kernels)
   pairs = check_derived_comparison(compare, scalars, casts)
   sets = check_unknown_rule(operators, scalars, coercions)
 
@@ -739,6 +747,33 @@ def check_roles(_compare, scalars)
   role = types.to_h { |t| [t["id"], t["role"]] }
   (%w[boolean text] + ArgCoercions::LITERAL_SOURCES.values).each do |id|
     fail!("scalars.toml #{id}: the engine's own rules name it, so it must be a role type (D6)") unless role[id]
+  end
+end
+
+# (29) the family binding (builtin-registration.md §7 step 6c item 6b): a family holding a non-role
+# type is that type alone, named for it, so a slot naming it is the type's exact slot; a family of
+# several members holds role types only. Every slot the catalog and the kernels' `families` name is
+# a family, a polymorphic or the numeric pseudo-family, or a container.
+def check_family_binding(scalars, rows, kernels)
+  types = scalars["type"] || []
+  ids = types.map { |t| t["id"] }
+  types.group_by { |t| t["family"] }.each do |fam, members|
+    nonrole = members.reject { |t| t["role"] }
+    next if nonrole.empty?
+    next if members.length == 1 && members[0]["id"] == fam
+
+    fail!("scalars.toml family #{fam}: a family with a non-role member (#{nonrole.map { |t| t['id'] }.join(', ')}) " \
+          "must be that one type, named for it (builtin-registration.md §7 step 6c item 6b)")
+  end
+  families = types.map { |t| t["family"] }.to_set
+  check = lambda do |where, fam|
+    return if POLYMORPHIC.include?(fam) || fam == "numeric" || container_family?(fam, ids) || families.include?(fam)
+
+    fail!("#{where}: slot #{fam.inspect} names no scalars.toml family")
+  end
+  rows.each { |r| Array(r["arg_families"]).each { |f| check.("#{r['kind'] || 'row'} #{r['name']}", f) } }
+  kernels.each do |k|
+    Array(k["builtin"]).each { |b| Array(b["families"]).each { |f| check.("kernel #{k['name']}", f) } }
   end
 end
 

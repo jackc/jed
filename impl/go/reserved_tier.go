@@ -355,7 +355,7 @@ func (t *reservedTier) attachRowKernels() {
 						panic("BUG: kernels.toml " + k.name + " names unknown type " + name)
 					}
 					types[j] = sig
-					match = match && familyMatches(o.ArgFamilies[j], sig.resolved())
+					match = match && slotMatches(o.ArgFamilies[j], sig.resolved())
 				}
 				// A row narrowed to exact argument types (catalog.toml arg_types) runs at those alone.
 				if match && (o.ArgTypes == nil || slices.Equal(o.ArgTypes, b.types)) {
@@ -428,7 +428,7 @@ func (t *reservedTier) attachAggregateKernel(k *engineKernelRow) {
 			}
 			if b.families && slices.Equal(a.ArgFamilies, b.types) {
 				a.kernels = append(a.kernels, ak)
-			} else if !b.families && familyMatches(a.ArgFamilies[0], types[0].resolved()) {
+			} else if !b.families && slotMatches(a.ArgFamilies[0], types[0].resolved()) {
 				exact := ak
 				exact.types = types
 				a.kernels = append(a.kernels, exact)

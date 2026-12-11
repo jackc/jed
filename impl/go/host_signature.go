@@ -131,18 +131,14 @@ func isPolymorphicTypeName(name string) bool {
 	return ok
 }
 
-// familyMembers lists the built-in types of a scalars.toml family, the scalar members in scalar order
-// and then the built-ins with no scalar member (time: its entry, builtin-registration.md §3.6 item
-// 5); nil for a name that is no family.
+// familyMembers lists the role types of a role group (integer, float, or a role type's own), in
+// scalar order; nil for a name that is no role group.
 func familyMembers(family string) []hostSigType {
 	var out []hostSigType
 	for _, st := range allScalarTypes() {
 		if argFamily(resolvedTypeOf(st)) == family {
 			out = append(out, scalarSig(st))
 		}
-	}
-	if e := familyEntries[family]; e != nil {
-		out = append(out, hostSig(e))
 	}
 	return out
 }
@@ -175,6 +171,11 @@ type hostResultRule struct {
 // polymorphic pseudo-type. An unknown name is 42704.
 func (b *EnvironmentBuilder) parseHostSlot(name string) (hostSlot, error) {
 	if fam, ok := strings.CutPrefix(name, familySlotPrefix); ok {
+		if e := typeSlotEntries[fam]; e != nil {
+			// A non-role type's family is the type alone (builtin-registration.md §7 step 6c item
+			// 6b): the slot is that type's.
+			return hostSlot{kind: slotExact, sig: hostSig(e)}, nil
+		}
 		members := familyMembers(fam)
 		switch len(members) {
 		case 0:
@@ -554,19 +555,20 @@ func (b *genericBinding) bindPositions(reg *hostRegistry, fn *hostFuncEntry, arg
 }
 
 // literalFits reports whether a bare string literal may be read as a value of a non-polymorphic slot
-// in the literal retry (functions.md §9.1): a host type's input, a family literalAdapts admits, or an
+// in the literal retry (functions.md §9.1): a host or non-role built-in type's input, text's, or an
 // array or range slot's input — '{a,b}' into text[], '[1,5)' into int8range, as PostgreSQL coerces an
-// unknown literal to its slot's type (builtin-registration.md §3.1 item 5).
+// unknown literal to its slot's type (builtin-registration.md §3.1 item 5). A family slot (integer,
+// float) reads none.
 func literalFits(sl hostSlot) bool {
 	switch {
 	case sl.kind == slotFamily:
-		return literalAdapts(sl.family)
+		return false
 	case sl.ctype != nil:
 		return true
 	case sl.sig.isHost():
 		return true
 	}
-	return literalAdapts(argFamily(sl.sig.resolved()))
+	return literalAdapts(catalogSlotOf(sl.sig.resolved()))
 }
 
 // slotConversion prices a typed argument into a concrete, container or family slot: the cost, the

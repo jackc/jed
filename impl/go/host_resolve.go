@@ -852,7 +852,7 @@ func hostFamiliesCast(reg *hostRegistry, t resolvedType, fams []string, known bo
 		if c.context != CastImplicit || !c.source.equal(src) || c.target.isHost() {
 			continue
 		}
-		if known && !slices.ContainsFunc(fams, func(f string) bool { return familyMatches(f, c.target.resolved()) }) {
+		if known && !slices.ContainsFunc(fams, func(f string) bool { return slotMatches(f, c.target.resolved()) }) {
 			continue
 		}
 		if found != nil {

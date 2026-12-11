@@ -672,7 +672,7 @@ func TestRegistryCoversCatalog(t *testing.T) {
 		for _, fam := range o.ArgFamilies {
 			var next [][]resolvedType
 			for _, tu := range tuples {
-				for _, st := range familyMembers(fam) {
+				for _, st := range slotMembers(fam) {
 					next = append(next, append(slices.Clone(tu), st.resolved()))
 				}
 			}

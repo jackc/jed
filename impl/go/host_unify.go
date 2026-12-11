@@ -457,7 +457,7 @@ func hostSlotConvert(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 		usable := true
 		for _, o := range rows {
 			fam := o.ArgFamilies[i]
-			if familyMatches(fam, t) {
+			if slotMatches(fam, t) {
 				usable = false // a row takes the host value as it is
 				break
 			}

@@ -31,9 +31,11 @@ import (
 // — §5 forbids codegenning them. TestRegistryCoversCatalog proves the bindings total over the
 // catalog.
 
-// argFamily is the family a resolved type satisfies, for matching a catalog arg_families slot.
-// "" for NULL: an untyped NULL matches no *concrete* family (so abs(NULL)/sum(NULL) find no
-// overload — 42883), and only the wildcard "any" slot accepts it.
+// argFamily is the role group a resolved type belongs to, for matching a catalog slot naming a
+// family (D6's role core: integer, float, and each other role type's own). "" for every other type:
+// a non-role built-in fills only its own exact slot (slotMatches), a host-registered type none, and
+// an untyped NULL no concrete slot (so abs(NULL)/sum(NULL) find no overload — 42883), only the
+// wildcard "any".
 func argFamily(t resolvedType) string {
 	switch t.kind {
 	case rtInt:
@@ -48,16 +50,13 @@ func argFamily(t resolvedType) string {
 		return "text"
 	case rtBpchar:
 		return "bpchar"
-	case rtHost:
-		// A preloaded type's catalog family (bytea, uuid); "" for a host-registered type (host-types.md §2.2).
-		return t.host.family
-	default: // rtNull
+	default: // rtNull, a non-role built-in or host type, a container
 		return ""
 	}
 }
 
-// familyMatches reports whether a resolved argument satisfies one catalog family slot. "any"
-// accepts everything (NULL included); a concrete family matches only its own type.
+// familyMatches reports whether a resolved argument satisfies a family slot: a role group, the
+// numeric pseudo-family, or the wildcard "any" (which accepts everything, NULL included).
 func familyMatches(slot string, t resolvedType) bool {
 	if slot == "numeric" {
 		// The pseudo-family of the two-argument statistical aggregates (aggregates.md §23): any
@@ -65,6 +64,26 @@ func familyMatches(slot string, t resolvedType) bool {
 		return t.kind == rtInt || t.kind == rtDecimal || t.kind == rtFloat32 || t.kind == rtFloat64
 	}
 	return slot == "any" || argFamily(t) == slot
+}
+
+// slotMatches reports whether a resolved argument fills one catalog slot (catalog.toml
+// arg_families, kernels.toml families): a slot naming a non-role built-in type by that type alone —
+// the slot is the type's exact slot, its family having that one member (builtin-registration.md §7
+// step 6c item 6b; verify.rb) — and any other by familyMatches.
+func slotMatches(slot string, t resolvedType) bool {
+	if t.kind == rtHost && t.host.preloaded() && t.host.name == slot {
+		return true
+	}
+	return familyMatches(slot, t)
+}
+
+// catalogSlotOf is the catalog slot a resolved type fills exactly: a role type's group (argFamily),
+// a non-role built-in's own name, "" for any other type.
+func catalogSlotOf(t resolvedType) string {
+	if t.kind == rtHost && t.host.preloaded() {
+		return t.host.name
+	}
+	return argFamily(t)
 }
 
 // variadicFuncID maps a VARIADIC function name to its kernel id (array-functions.md §12). Total
@@ -86,15 +105,16 @@ func variadicFuncID(name string) variadicFunc {
 	}
 }
 
-// literalAdapts reports whether a bare string literal can be read as a value of a slot's family:
-// the families whose input the literal resolver converts (resolveNode's literalText case), plus
-// text itself and the unconstrained any. The numeric and boolean families are not among them.
+// literalAdapts reports whether a bare string literal can be read as a value of a catalog slot
+// (catalogSlotOf): a non-role built-in type's, whose input reads it (resolveNode's literalText case),
+// as a host type's does (host-types.md §6.2); among the role types only text's; and the
+// unconstrained any. The numeric and boolean families are not among them.
 func literalAdapts(slot string) bool {
 	switch slot {
-	case "any", "text", "bytea", "uuid", "date", "timestamp", "timestamptz", "interval", "json", "jsonb", "jsonpath":
+	case "any", "text":
 		return true
 	}
-	return false
+	return typeSlotEntries[slot] != nil
 }
 
 // pickHostUnknownCandidate is PostgreSQL's func_select_candidate unknown-position rule over host
@@ -193,41 +213,50 @@ func familyCategory(fam string) (byte, bool) {
 	if strings.HasPrefix(fam, "any") {
 		return 'P', false
 	}
-	if t, ok := familyParamType(fam); ok {
+	if t, ok := slotParamType(fam); ok {
 		return typeCategory(t)
 	}
 	return 'U', false
 }
 
-// familyParamType is the concrete type an unknown-typed bind parameter adopts in a function slot
-// of family (functions.md §9.1): the integer family's default i64, the float family's f64, and
-// each single-type family its own type — its scalar member's, or, for a built-in type with no
-// scalar member (uuid, builtin-registration.md §3.6 item 5), its registered entry. ok=false for
-// "any" (and the polymorphic pseudo-families).
-func familyParamType(family string) (resolvedType, bool) {
-	if st, ok := familyParamScalar(family); ok {
-		return resolvedTypeOf(st), true
+// slotParamType is the concrete type an unknown-typed bind parameter adopts in a catalog slot
+// (functions.md §9.1): a family slot's (familyParamType), and a non-role built-in type's slot that
+// type's entry. ok=false for "any" (and the polymorphic pseudo-families).
+func slotParamType(slot string) (resolvedType, bool) {
+	if t, ok := familyParamType(slot); ok {
+		return t, true
 	}
-	if e := familyEntries[family]; e != nil {
+	if e := typeSlotEntries[slot]; e != nil {
 		return resolvedType{kind: rtHost, host: e}, true
 	}
 	return resolvedType{}, false
 }
 
-// familyEntries maps the family of each built-in type with no scalar member (uuid) to its entry:
-// the type a slot of that family names is the entry alone (builtin-registration.md §3.6 item 5).
-// Filled by init, after every built-in's entry is interned.
-var familyEntries = map[string]*hostTypeEntry{}
+// familyParamType is the concrete type an unknown-typed bind parameter adopts in a family slot: the
+// integer family's default i64, the float family's and the numeric pseudo-family's f64, and each
+// other role type's own.
+func familyParamType(family string) (resolvedType, bool) {
+	if st, ok := familyParamScalar(family); ok {
+		return resolvedTypeOf(st), true
+	}
+	return resolvedType{}, false
+}
+
+// typeSlotEntries maps each non-role built-in type's name to its entry: a catalog slot naming it is
+// that entry's exact slot (builtin-registration.md §7 step 6c item 6b), as a host function's
+// "family:uuid" is. The role types (D6) are not in it: a slot naming one of their groups is a family
+// slot. Filled by init, after every built-in's entry is interned.
+var typeSlotEntries = map[string]*hostTypeEntry{}
 
 func init() {
 	for _, t := range builtinTypes {
-		if e := t.interned; e.scalar == scalarNone {
-			familyEntries[e.family] = e
+		if !t.builtin.role {
+			typeSlotEntries[t.interned.name] = t.interned
 		}
 	}
 }
 
-// familyParamScalar is familyParamType for a family whose type is a scalar member.
+// familyParamScalar is familyParamType for a role type's scalar.
 func familyParamScalar(family string) (scalarType, bool) {
 	switch family {
 	case "numeric":
@@ -537,7 +566,7 @@ func matchPoly(slots []string, tys []resolvedType) (elem *resolvedType, matched 
 		}
 	}
 	for j, slot := range slots {
-		if !isArraySlot(slot) && slot != "anyrange" && slot != "anyenum" && !isElementSlot(slot) && !familyMatches(slot, tys[j]) {
+		if !isArraySlot(slot) && slot != "anyrange" && slot != "anyenum" && !isElementSlot(slot) && !slotMatches(slot, tys[j]) {
 			return nil, false
 		}
 	}
@@ -792,7 +821,7 @@ func resolvePolyUnknowns(s *scope, fc *funcCallExpr, slots []string, rargs []*rE
 		if tys[i].kind != rtNull || isPolySlot(slot) {
 			continue
 		}
-		ft, ok := familyParamType(slot)
+		ft, ok := slotParamType(slot)
 		if !ok {
 			continue
 		}
@@ -3383,7 +3412,7 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 			switch {
 			case literals[i]:
 				// A literal is read by a host type's input, or a scalar family's.
-				match = slot.isHost() || literalAdapts(argFamily(slot.resolved()))
+				match = slot.isHost() || literalAdapts(catalogSlotOf(slot.resolved()))
 			case unknown[i]:
 			default:
 				sig, ok := sigOfResolved(tys[i])
@@ -3674,7 +3703,7 @@ func hostSlotCast(reg *hostRegistry, h *hostTypeEntry, slot string) *hostCastEnt
 	var found *hostCastEntry
 	for i := range reg.casts {
 		c := &reg.casts[i]
-		if c.context != CastImplicit || !c.source.equal(src) || c.target.isHost() || !familyMatches(slot, c.target.resolved()) {
+		if c.context != CastImplicit || !c.source.equal(src) || c.target.isHost() || !slotMatches(slot, c.target.resolved()) {
 			continue
 		}
 		if found != nil {
@@ -4004,7 +4033,7 @@ func bareStringLiterals(args []*exprNode) []bool {
 // format's format string) admits an argument of type t: its family, or an untyped NULL, which is the
 // NULL of that family (functions.md §9.1).
 func fixedSlotMatches(slot string, t resolvedType) bool {
-	return t.kind == rtNull || familyMatches(slot, t)
+	return t.kind == rtNull || slotMatches(slot, t)
 }
 
 // variadicNotArray is the 42804 raised when a VARIADIC operand is not an array (array-functions.md
@@ -4055,7 +4084,7 @@ func resolveVariadicFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTy
 					return nil, resolvedType{}, variadicNotArray()
 				}
 				// "any" accepts any element type; a concrete variadic family must match.
-				if varFamily != "any" && !familyMatches(varFamily, *t.elem) {
+				if varFamily != "any" && !slotMatches(varFamily, *t.elem) {
 					return nil, resolvedType{}, noFuncOverload(name)
 				}
 			} else if !fixedSlotMatches(desc.ArgFamilies[i], t) {
@@ -4095,7 +4124,7 @@ func resolveVariadicFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTy
 			if slot == "text" {
 				r, t = textOperand(r, t)
 			}
-			ok := familyMatches(varFamily, t)
+			ok := slotMatches(varFamily, t)
 			if i < k-1 {
 				ok = fixedSlotMatches(desc.ArgFamilies[i], t)
 			}

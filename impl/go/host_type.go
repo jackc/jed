@@ -109,8 +109,9 @@ type HostType struct {
 	// item 1); "" for a type with its own callbacks.
 	codec string
 	// builtin is the scalars.toml row of one of jed's own types, registered by registerBuiltins under
-	// the reserved component (builtin-registration.md §3.6, D5, D6); nil for a host type. Its family
-	// binding, its inline value form and its role are fields a host type does not set (§5).
+	// the reserved component (builtin-registration.md §3.6, D5, D6); nil for a host type. Its role
+	// (with a role type's family group) and its inline value form are fields a host type does not
+	// set (§5); a non-role type's family is the type alone (§7 step 6c item 6b).
 	builtin *scalarLayoutRow
 	// interned is a built-in type's one process-wide entry (§3.6 item 2): RegisterType registers it
 	// in every environment, so a built-in's id is constant and interning is process-wide.
@@ -447,10 +448,9 @@ type hostTypeEntry struct {
 	// id is the interned id a Value carries (0 until first used; internID).
 	id atomic.Int64
 	// isPreloaded marks one of jed's own types (host-types.md §2.2), false for a host-registered
-	// type or a placeholder. family is the catalog family its intrinsic functions, operators and
-	// casts name ("" for a host-registered type, which the catalog never names).
+	// type or a placeholder. A non-role one's name is the catalog slot its intrinsic functions,
+	// operators and casts name (builtin-registration.md §7 step 6c item 6b).
 	isPreloaded bool
-	family      string
 	// scalar is an inline preloaded type's own scalar; scalarNone for a host-registered type and for
 	// the body-held preloaded types, uuid and bytea (builtin-registration.md §3.6 item 5).
 	scalar scalarType
@@ -534,9 +534,9 @@ func hostRefKeyable(r *hostTypeRef) bool {
 // the API.
 func (e *hostTypeEntry) preloaded() bool { return e.isPreloaded }
 
-// familyScalar is the scalar member a preloaded type's family binds; ok is false for a
-// host-registered type and for a built-in with no scalar member (uuid, bytea, json:
-// builtin-registration.md §3.6 item 5), which is its entry alone.
+// familyScalar is a role type's scalar member; ok is false for a host-registered type and for a
+// non-role built-in (uuid, bytea, json: builtin-registration.md §3.6 item 5), which is its entry
+// alone.
 func (e *hostTypeEntry) familyScalar() (scalarType, bool) {
 	return e.scalar, e.scalarMember()
 }
@@ -654,7 +654,7 @@ func registerBuiltins(b *EnvironmentBuilder) {
 
 // newEntry is the entry RegisterType registers for t (kind and width validated by it): t's own
 // callbacks, or its codec's input and output in its class's value form. A built-in's entry also
-// takes its codec's inline forms and typmod packing, its family binding, its inline flag and its
+// takes its codec's inline forms and typmod packing, a role type's scalar, its inline flag and its
 // directory flags (builtin-registration.md §3.6 item 1).
 func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 	e := &hostTypeEntry{
@@ -686,7 +686,7 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 	e.decimalInput, e.decimalOutput = c.decimalInput, c.decimalOutput
 	e.intervalInput, e.intervalOutput = c.intervalInput, c.intervalOutput
 	e.widthOfTypmod, e.packTypmod, e.unpackTypmod = c.widthOfTypmod, c.packTypmod, c.unpackTypmod
-	e.isPreloaded, e.family = true, row.family
+	e.isPreloaded = true
 	// A built-in type with a scalar member keeps its inline value form and its scalar. One with
 	// none is its entry alone (§3.6 item 5): its values are host bodies (uuid, bytea), or keep the
 	// inline value form its codec gives them (json's ValJSON), which no host form shares.
@@ -972,7 +972,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		declTypmodIn: e.declTypmodIn, typmodInput: e.typmodInput, clockLiteral: e.clockLiteral,
 		decimalInput: e.decimalInput, decimalOutput: e.decimalOutput, intervalInput: e.intervalInput, intervalOutput: e.intervalOutput,
 		widthOfTypmod: e.widthOfTypmod, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, isPreloaded: e.isPreloaded,
-		family: e.family, scalar: e.scalar, inline: e.inline,
+		scalar: e.scalar, inline: e.inline,
 		outputString: e.outputString, category: e.category, preferred: e.preferred,
 		typmodIn: e.typmodIn, typmodOut: e.typmodOut, typmodApply: e.typmodApply, intTypmodApply: e.intTypmodApply,
 		classRule: e.classRule, dirFlags: e.dirFlags, packTypmod: e.packTypmod, unpackTypmod: e.unpackTypmod,
