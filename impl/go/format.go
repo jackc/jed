@@ -6827,8 +6827,9 @@ func forValue(ty *colType, w int, u uint64) (Value, error) {
 	}
 	if e := ty.Host; e != nil {
 		if ty.Scalar.IsInteger() {
-			// An integer class's value, under the use's class (layout-classes.md §13.7 7i).
-			return hostIntValueOf(e, x), nil
+			// An integer class's value, under the use's class (layout-classes.md §13.7 7i); a
+			// built-in's stored range checked (time's, XX001).
+			return storedIntValueOf(e, x)
 		}
 		// A bytes(2|4|8) body is the stored big-endian integer's own bytes (host-types.md §8).
 		var b [8]byte
@@ -6844,11 +6845,6 @@ func forValue(ty *colType, w int, u uint64) (Value, error) {
 		return TimestamptzValue(x), nil
 	case scalarDate:
 		return DateValue(int32(x)), nil
-	case scalarTime:
-		if !isValidTime(x) {
-			return Value{}, newError(DataCorrupted, "time value out of range")
-		}
-		return TimeValue(x), nil
 	}
 	return IntValue(x), nil
 }
@@ -8090,7 +8086,7 @@ func readHostUse(e *hostTypeEntry, carrier scalarType, width uint8, buf []byte, 
 		if err != nil || v.kind != ValInt {
 			return v, err
 		}
-		return hostIntValueOf(e, v.num), nil
+		return storedIntValueOf(e, v.num)
 	}
 	if c == layoutBool {
 		// A bool class's one-byte body, as a boolean's (host-types.md §8).
@@ -8454,18 +8450,6 @@ func readInlineScalar(ty scalarType, buf []byte, pos *int, mode decodeMode) (Val
 			return Value{}, err
 		}
 		return DateValue(int32(decodeInt(ty, vb))), nil
-	case ty.IsTime():
-		// 8-byte µs since midnight, a timestamp's codec; outside 0..=24:00:00 is corrupt
-		// (spec/design/time.md §5).
-		vb, err := take(buf, pos, ty.WidthBytes())
-		if err != nil {
-			return Value{}, err
-		}
-		t := decodeInt(ty, vb)
-		if !isValidTime(t) {
-			return Value{}, newError(DataCorrupted, "time value out of range")
-		}
-		return TimeValue(t), nil
 	case ty.IsInterval():
 		// Fixed 16-byte body: i32 months + i32 days + i64 micros, big-endian (no sign-flip).
 		mb, err := take(buf, pos, 4)

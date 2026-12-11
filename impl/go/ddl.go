@@ -1175,7 +1175,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 			// ROW(…), a record_in string, a same-typed expression — validated against the column's
 			// type now and evaluated per applied row. A bare DEFAULT NULL is the same as no default
 			// (PostgreSQL stores none for it), so it records nothing.
-			if dv, ok, err := db.hostConstDefault(colType, def.Name, def.Default); ok || err != nil {
+			if dv, ok, err := db.hostConstDefault(colType, typmod{Temporal: temporal}, def.Name, def.Default); ok || err != nil {
 				if err != nil {
 					return outcome{}, err
 				}
@@ -3987,11 +3987,12 @@ func (db *engine) buildDomainDefault(ty dataType, name string, def *defaultDef) 
 // §8): a bare literal DEFAULT (NULL included) converts now by the column's store rule and persists
 // as a value, as a built-in scalar column's does. ok=false (no error) leaves any other default, and
 // any other column, to its own path.
-func (db *engine) hostConstDefault(ty dataType, name string, def *defaultDef) (*Value, bool, error) {
+func (db *engine) hostConstDefault(ty dataType, tm typmod, name string, def *defaultDef) (*Value, bool, error) {
 	if !ty.hostPath() || def == nil || def.Expr.Kind != exprLiteral {
 		return nil, false, nil
 	}
-	v, err := coerceForStore(literalToValue(*def.Expr.Literal), hostColType(ty.Host.entry), typmod{}, false, name, db.inputZone())
+	// A built-in's own typmod (time(p)) applies as its scalar's did; a host use's is its reference's.
+	v, err := coerceForStore(literalToValue(*def.Expr.Literal), hostColType(ty.Host.entry), typmod{Temporal: tm.Temporal}, false, name, db.inputZone())
 	if err != nil {
 		return nil, true, assignmentHint(err)
 	}
@@ -4023,7 +4024,7 @@ func (db *engine) buildAlterDefault(col catColumn, def *defaultDef) (*Value, *de
 		// A bare DEFAULT NULL on a container column is the same as no default (PostgreSQL stores
 		// none for it); a composite column takes an expression default (composite.md §12); any other
 		// container DEFAULT is not supported yet.
-		if dv, ok, err := db.hostConstDefault(col.Type, col.Name, def); ok || err != nil {
+		if dv, ok, err := db.hostConstDefault(col.Type, columnTypmod(&col), col.Name, def); ok || err != nil {
 			return dv, nil, err
 		}
 		if isBareNullDefault(def) {

@@ -49,7 +49,18 @@ type engineCodec struct {
 	castIdentityBare bool
 	// castRefusal is the SQLSTATE of a cast into the type from a source with no cast: 0 for jed's
 	// forbidden-cast 42804, or PostgreSQL's 42846 (jsonpath.md §1).
-	castRefusal    SQLState
+	castRefusal SQLState
+	// selectLiteral: a bare string literal an INSERT ... SELECT list projects adapts to a column of
+	// the type, read by its input when the statement is analyzed (grammar.md §24) — the datetime
+	// codecs'. A built-in type whose codec does not say so takes the literal as text (42804) when
+	// its values are inline (a number, a boolean, json), as PostgreSQL's unknown literal does not.
+	selectLiteral bool
+	// storedValid is the range a stored integer-class body of a built-in's inline values must hold,
+	// checked on read (XX001): time's 0 ..= 24:00:00 (time.md §5); nil for every other codec.
+	storedValid func(v int64) bool
+	// inlineTypmod applies a declared typmod to a built-in's inline value: time(p) rounds to the
+	// precision (time.md §4); nil for every other codec.
+	inlineTypmod   func(v Value, tm typmod) (Value, error)
 	jsonbInput     func(text string) (JSONNode, error)
 	jsonbOutput    func(v *JSONNode) string
 	decimalInput   func(text string) (Decimal, error)
@@ -63,6 +74,18 @@ type engineCodec struct {
 	// back (format.md *Type reference*, the row's typmod); nil for a codec with none.
 	packTypmod   func(tm typmod) int32
 	unpackTypmod func(v int32) (typmod, bool)
+	// declTypmod validates a declared typmod of a built-in with no scalar member (time(p)) by the
+	// codec's typmod rule; nil for a codec whose types read theirs elsewhere.
+	declTypmod func(tm *typeMod) (typmod, error)
+}
+
+// declPrecisionTypmod is the precision rule's declared typmod (time(p), timestamp(p)): 0..6.
+func declPrecisionTypmod(tm *typeMod) (typmod, error) {
+	t, err := validateTemporalTypmod(tm)
+	if err != nil {
+		return typmod{}, err
+	}
+	return typmod{Temporal: t}, nil
 }
 
 // engineCodecs is every bound codec, indexed like engineCodecRows.
@@ -105,6 +128,7 @@ func bindEngineCodecs() []*engineCodec {
 			c.widthOfTypmod = decimalWidthOfTypmod
 		case "precision":
 			c.packTypmod, c.unpackTypmod = packPrecisionTypmod, unpackPrecisionTypmod
+			c.declTypmod = declPrecisionTypmod
 		case "interval":
 			c.packTypmod, c.unpackTypmod = packIntervalTypmod, unpackIntervalTypmod
 		}
@@ -173,14 +197,17 @@ func bindEngineCodec(c *engineCodec) {
 		c.outputString = renderUUIDString
 	case "timestamp_io":
 		c.intInput, c.intOutput = parseTimestamp, renderTimestamp
+		c.selectLiteral = true
 	case "timestamptz_io":
 		// timestamptz_in / timestamptz_out at the type level read no environment, so they take the
 		// instant in UTC (renderTimestamptz's canonical +00); a cast or a literal reads the session
 		// zone (the row's session_input, timestamp.md §3).
 		c.intInput = func(text string) (int64, error) { return parseTimestamptz(text, zoneRef{Fixed: true}) }
 		c.intOutput = renderTimestamptz
+		c.selectLiteral = true
 	case "interval_io":
 		c.intervalInput, c.intervalOutput = parseInterval, renderInterval
+		c.selectLiteral = true
 	case "float32_io":
 		bindFloatCodec(c, scalarFloat32, 32)
 	case "float64_io":
@@ -191,8 +218,18 @@ func bindEngineCodec(c *engineCodec) {
 			return int64(d), err
 		}
 		c.intOutput = func(v int64) string { return renderDate(int32(v)) }
+		c.selectLiteral = true
 	case "time_io":
+		// A built-in time's values keep their inline kind (ValTime), stored as the int64 class's
+		// body, which must hold a time of day (time.md §5).
 		c.intInput, c.intOutput = parseTime, renderTime
+		c.valueKind, c.storedValid, c.selectLiteral = ValTime, isValidTime, true
+		c.inlineTypmod = func(v Value, tm typmod) (Value, error) {
+			if v.kind != ValTime || tm.Temporal == nil {
+				return v, nil
+			}
+			return TimeValue(adjustTimeTypmod(v.num, tm.Temporal)), nil
+		}
 	case "json_io":
 		// json_in keeps the text verbatim once it is well formed (json.md §4).
 		c.stringInput = func(text string) (string, error) {

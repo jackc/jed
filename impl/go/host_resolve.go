@@ -232,9 +232,10 @@ func hostLiteralConst(s *scope, e *hostTypeEntry, arg exprNode) (*rExpr, error) 
 
 // hostConstNode is the constant node of a typed literal, a sibling's literal or a composite
 // literal's field a host type's input read: its value held as read (reConstHost), but a jsonpath's,
-// which is the compiled path's constant (reConstJsonPath) every path argument reads.
+// which is the compiled path's constant (reConstJsonPath) every path argument reads, and a time's,
+// its own constant (reConstTime) as its scalar's was.
 func hostConstNode(v Value) *rExpr {
-	if v.kind == ValJSONPath {
+	if v.kind == ValJSONPath || v.kind == ValTime {
 		return valueToRExpr(v)
 	}
 	return &rExpr{kind: reConstHost, cHost: v}
@@ -929,6 +930,11 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 	c := e.Cast
 	in := c.Inner
 	if h := hostTypeNamed(reg, c.TypeName); h != nil {
+		if h == timeHostType {
+			// A cast into time is a datetime conversion (time.md §7), its typmod the codec's.
+			r, t, err := resolveCastToTime(s, h, e, ag, params)
+			return r, t, true, err
+		}
 		if c.TypeMod == nil {
 			return resolveCastToHost(s, reg, h, in, ag, params)
 		}
@@ -1266,12 +1272,15 @@ type hostStoreCastAt struct {
 
 // castFromDeferral is the 0A000 text of a deferred cast from a value of kind k: the JSON value kinds
 // (json, jsonb, jsonpath) share one wording (json.md §6), whichever type carries them.
-func castFromDeferral(k ValueKind) string {
+func castFromRefusal(k ValueKind, target string) error {
 	switch k {
 	case ValJSON, ValJSONB, ValJSONPath:
-		return "casting a json value is not supported yet"
+		return newError(FeatureNotSupported, "casting a json value is not supported yet")
+	case ValTime:
+		// A time casts only to text/bpchar, interval and time (time.md §7).
+		return typeError("cannot cast time to " + target)
 	}
-	panic("BUG: no cast deferral for this value kind")
+	panic("BUG: no cast refusal for this value kind")
 }
 
 // inlineCastNode is a cast of operand into h, a built-in type with no scalar member whose values are

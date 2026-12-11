@@ -1638,6 +1638,10 @@ func renderRExpr(e *rExpr) string {
 	case reExtract:
 		return "extract(" + e.cText + " from " + renderRExpr(e.operand) + ")"
 	case reDateConvert:
+		if e.castElem != nil && e.castElem.Host != nil {
+			// Into a built-in with no scalar member (time): its entry's name.
+			return "cast(" + renderRExpr(e.operand) + " as " + e.castElem.Name + ")"
+		}
 		return "cast(" + renderRExpr(e.operand) + " as " + e.result.CanonicalName() + ")"
 	case reDateClock:
 		return fmt.Sprintf("date_clock(%d)", e.cInt)

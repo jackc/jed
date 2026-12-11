@@ -1247,15 +1247,22 @@ func classifyComparable(lt, rt resolvedType) error {
 	// time compares only within its own family (or with a bare NULL), by the µs count
 	// (spec/design/time.md §5). time vs any other family is a 42804; a float / interval / timestamp /
 	// date other side reports its own family's message below, the Rust core's arm order.
-	if lt.kind == rtTime || rt.kind == rtTime {
+	if lt.isTime() || rt.isTime() {
 		other := rt
-		if lt.kind != rtTime {
+		if !lt.isTime() {
 			other = lt
 		}
-		switch other.kind {
-		case rtTime, rtNull:
+		switch {
+		case other.isTime(), other.kind == rtNull:
 			return nil
-		case rtFloat32, rtFloat64, rtInterval, rtTimestamp, rtTimestamptz, rtDate:
+		case other.kind == rtTimestamp || other.kind == rtTimestamptz:
+			return typeError("cannot compare a timestamp value with a value of a different type")
+		case other.kind == rtInterval:
+			return typeError("cannot compare an interval value with a value of a different type")
+		case other.kind == rtDate:
+			return typeError("cannot compare a date value with a value of a different type")
+		case isFloatKind(other.kind):
+			return typeError("cannot compare a float value with a value of a different type")
 		default:
 			return typeError("cannot compare a time value with a value of a different type")
 		}
@@ -1915,13 +1922,6 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 			return nil, resolvedType{}, err
 		}
 		return &rExpr{kind: reConstDate, cInt: int64(d)}, resolvedType{kind: rtDate}, nil
-	case scalarTime:
-		// A time(p) target rounds the parsed value (time.md §4).
-		t, err := parseTime(s)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		return &rExpr{kind: reConstTime, cInt: adjustTimeTypmod(t, tm.Temporal)}, resolvedType{kind: rtTime}, nil
 	case scalarText:
 		// text 'x' is identity — the string IS the value. A varchar(n) 'x' typed literal /
 		// CAST('x' AS varchar(n)) silently truncates to n code points (the explicit-cast rule,

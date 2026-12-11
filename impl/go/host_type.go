@@ -405,6 +405,15 @@ type hostTypeEntry struct {
 	sessionInput     func(text string, prop *propertyTable, m *costMeter) (string, error)
 	castIdentityBare bool
 	castRefusal      SQLState
+	// selectLiteral and storedValid are its codec's (engineCodec): a bare string literal an INSERT
+	// ... SELECT list projects adapts to it, and the range its stored integer-class body must hold.
+	selectLiteral bool
+	storedValid   func(v int64) bool
+	// inlineTypmod is its codec's rule applying a declared typmod to an inline value (time(p)'s
+	// rounding); nil for a type whose typmod is applied elsewhere or that takes none.
+	inlineTypmod func(v Value, tm typmod) (Value, error)
+	// declTypmodIn is its codec's declared-typmod rule (time(p)); nil for none.
+	declTypmodIn func(tm *typeMod) (typmod, error)
 	// jsonbInput and jsonbOutput are the preloaded jsonb's input and output (layout-classes.md §13.7
 	// 7j): its values stay inline (ValJSONB), and no host type claims the class, so they have no API
 	// type.
@@ -498,10 +507,10 @@ func (e *hostTypeEntry) customKey() bool { return e.kind == hostKindCustomKey }
 func (e *hostTypeEntry) comparable() bool { return e.kind != hostKindNotComparable }
 
 // selectLiteralAdapts reports a type a bare string literal in an INSERT ... SELECT list adapts to
-// (grammar.md §24): every host type and every built-in entry with a class codec, but not an inline
-// one (json, jsonb, jsonpath: builtin-registration.md §3.6 item 5), which takes it as text and is
-// 42804, as its scalar was.
-func (e *hostTypeEntry) selectLiteralAdapts() bool { return !e.inline }
+// (grammar.md §24): every host type and every built-in entry with a class codec, and an inline one
+// whose codec says so (the datetime types); any other inline one (json, jsonb, jsonpath:
+// builtin-registration.md §3.6 item 5) takes it as text and is 42804, as its scalar was.
+func (e *hostTypeEntry) selectLiteralAdapts() bool { return !e.inline || e.selectLiteral }
 
 // keyable reports a type with a key encoding: a comparable one, but not one of the jsonb class, which
 // has an equality and no key yet — kept by name of the class (layout-classes.md §13.7 7j item 3).
@@ -663,6 +672,8 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 	e.stringInput, e.stringOutput, e.valueKind = c.stringInput, c.stringOutput, c.valueKind
 	e.jsonbInput, e.jsonbOutput = c.jsonbInput, c.jsonbOutput
 	e.sessionInput, e.castIdentityBare, e.castRefusal = c.sessionInput, c.castIdentityBare, c.castRefusal
+	e.selectLiteral, e.storedValid, e.inlineTypmod = c.selectLiteral, c.storedValid, c.inlineTypmod
+	e.declTypmodIn = c.declTypmod
 	e.decimalInput, e.decimalOutput = c.decimalInput, c.decimalOutput
 	e.intervalInput, e.intervalOutput = c.intervalInput, c.intervalOutput
 	e.widthOfTypmod, e.packTypmod, e.unpackTypmod = c.widthOfTypmod, c.packTypmod, c.unpackTypmod
@@ -717,8 +728,6 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 		return i64HostType
 	case scalarDate:
 		return dateHostType
-	case scalarTime:
-		return timeHostType
 	case scalarTimestamp:
 		return timestampHostType
 	case scalarTimestamptz:
@@ -739,18 +748,31 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 	return nil
 }
 
-// preloadedNamed is the built-in type named name that has no scalar member (uuid, bytea, json; the
-// canonical name, as none has an alias), or nil. Every other built-in scalar (the integers, the
-// temporal types, boolean, the floats, the string types, decimal, interval, jsonb and jsonpath) is
+// preloadedNamed is the built-in type that name (its id or one of its scalars.toml aliases: `time
+// without time zone`) names and that has no scalar member (uuid, bytea, json, jsonb, jsonpath,
+// time), or nil. Every other built-in scalar (a role type, and each built-in not yet retired) is
 // named through scalarTypeFromName (its aliases included) and answers as the built-in scalar there.
-func preloadedNamed(name string) *hostTypeEntry {
+func preloadedNamed(name string) *hostTypeEntry { return scalarlessNames[name] }
+
+// scalarlessNames maps each name of a built-in type with no scalar member (its id and its aliases) to
+// its entry (preloadedNamed).
+var scalarlessNames = func() map[string]*hostTypeEntry {
+	m := map[string]*hostTypeEntry{}
 	for _, e := range preloadedEntries {
-		if e.scalar == scalarNone && e.name == name {
-			return e
+		if e.scalar != scalarNone {
+			continue
+		}
+		m[e.name] = e
+		for i := range scalarLayouts {
+			if scalarLayouts[i].id == e.name {
+				for _, a := range scalarLayouts[i].aliases {
+					m[a] = e
+				}
+			}
 		}
 	}
-	return nil
-}
+	return m
+}()
 
 // scalarlessBuiltinNamed is the built-in type named name that has no scalar member (uuid, bytea,
 // json; builtin-registration.md §3.6 item 5), or nil: such a type is its registered entry alone, and
@@ -787,7 +809,11 @@ func builtinSigNamed(name string) (hostSigType, bool) {
 func resolveBuiltinDecl(name string, tm *typeMod) (dataType, typmod, error) {
 	if e := scalarlessBuiltinNamed(name); e != nil {
 		if tm != nil {
-			return dataType{}, typmod{}, newError(FeatureNotSupported, "a type modifier is not supported for type "+e.name)
+			t, err := e.declTypmod(tm)
+			if err != nil {
+				return dataType{}, typmod{}, err
+			}
+			return hostT(e), t, nil
 		}
 		return hostT(e), typmod{}, nil
 	}
@@ -905,7 +931,7 @@ func init() {
 // The inline preloaded types' persisted references: an integer, temporal, boolean, float, string,
 // decimal, interval or json column, field or element type is bound to its entry, its scalar carried
 // beside it (dataType.Scalar), so every scalar accessor reads the entry's own type, never its class's
-// carrier (date is never i32; time, timestamp and timestamptz are never i64; f32 is never f64; text
+// carrier (date is never i32; timestamp and timestamptz are never i64; f32 is never f64; text
 // is never bpchar, nor either bytea; json and jsonpath are never text or bytea, and json is never
 // jsonb). A varchar(n) or char(n), a numeric(p,s) and an interval qualifier or
 // precision keep their typmods in the column's, as before: the reference is the type's alone.
@@ -914,7 +940,6 @@ var (
 	i32HostRef         = &hostTypeRef{Name: "i32", ClassCode: i32HostType.classCode, entry: i32HostType}
 	i64HostRef         = &hostTypeRef{Name: "i64", ClassCode: i64HostType.classCode, entry: i64HostType}
 	dateHostRef        = &hostTypeRef{Name: "date", ClassCode: dateHostType.classCode, entry: dateHostType}
-	timeHostRef        = &hostTypeRef{Name: "time", ClassCode: timeHostType.classCode, entry: timeHostType}
 	timestampHostRef   = &hostTypeRef{Name: "timestamp", ClassCode: timestampHostType.classCode, entry: timestampHostType}
 	timestamptzHostRef = &hostTypeRef{Name: "timestamptz", ClassCode: timestamptzHostType.classCode, entry: timestamptzHostType}
 	boolHostRef        = &hostTypeRef{Name: "boolean", ClassCode: boolHostType.classCode, entry: boolHostType}
@@ -934,6 +959,8 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		boolInput: e.boolInput, boolOutput: e.boolOutput, floatInput: e.floatInput, floatOutput: e.floatOutput,
 		stringInput: e.stringInput, stringOutput: e.stringOutput, valueKind: e.valueKind, jsonbInput: e.jsonbInput, jsonbOutput: e.jsonbOutput,
 		sessionInput: e.sessionInput, castIdentityBare: e.castIdentityBare, castRefusal: e.castRefusal,
+		selectLiteral: e.selectLiteral, storedValid: e.storedValid, inlineTypmod: e.inlineTypmod,
+		declTypmodIn: e.declTypmodIn,
 		decimalInput: e.decimalInput, decimalOutput: e.decimalOutput, intervalInput: e.intervalInput, intervalOutput: e.intervalOutput,
 		widthOfTypmod: e.widthOfTypmod, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, isPreloaded: e.isPreloaded,
 		family: e.family, scalar: e.scalar, inline: e.inline,
@@ -1367,7 +1394,39 @@ func storedHostValue(e *hostTypeEntry, body string) (Value, error) {
 // or 1) in num, as an i64's or a boolean's is (layout-classes.md §6: no allocation per value), and
 // the entry in ref.
 func hostIntValueOf(e *hostTypeEntry, n int64) Value {
+	if e.valueKind != 0 {
+		// A built-in's inline value (time's ValTime): its kind, the integer in num
+		// (builtin-registration.md §3.6 item 5).
+		return Value{kind: e.valueKind, num: n}
+	}
 	return Value{kind: ValHost, num: n, ref: e}
+}
+
+// declTypmod validates a typmod declared on a built-in with no scalar member by its codec's rule
+// (time(p): 0..6, 22023 otherwise); 0A000 for a type that takes none.
+func (e *hostTypeEntry) declTypmod(tm *typeMod) (typmod, error) {
+	if e.declTypmodIn == nil || e.inlineTypmod == nil {
+		return typmod{}, newError(FeatureNotSupported, "a type modifier is not supported for type "+e.name)
+	}
+	return e.declTypmodIn(tm)
+}
+
+// applyInlineTypmod applies a declared typmod tm to a built-in's inline value v by its codec's rule
+// (time(p) rounds, time.md §4); v unchanged when the type has none or tm is empty.
+func (e *hostTypeEntry) applyInlineTypmod(v Value, tm typmod) (Value, error) {
+	if e.inlineTypmod == nil || tm == (typmod{}) {
+		return v, nil
+	}
+	return e.inlineTypmod(v, tm)
+}
+
+// storedIntValueOf is hostIntValueOf over an integer read from storage: a built-in's stored body must
+// hold its codec's range (time's, XX001 — time.md §5).
+func storedIntValueOf(e *hostTypeEntry, n int64) (Value, error) {
+	if e.storedValid != nil && !e.storedValid(n) {
+		return Value{}, newError(DataCorrupted, e.name+" value out of range")
+	}
+	return hostIntValueOf(e, n), nil
 }
 
 // isUUID reports a value of the preloaded uuid type, which the API reports as ValUUID
@@ -1726,11 +1785,12 @@ func parseHost(e *hostTypeEntry, text string) (Value, error) {
 		if err := e.checkInt(n); err != nil {
 			return Value{}, err
 		}
-		if e.inline {
+		if e.inline && e.valueKind == 0 {
 			// An inline preloaded type's value (an integer, a temporal type) is its own scalar's,
 			// never a host value (layout-classes.md §13.7 7b, 7c).
 			return intClassValue(e.scalar, n), nil
 		}
+		// A host value, or a built-in's inline value of its codec's kind (time's ValTime).
 		return hostIntValueOf(e, n), nil
 	}
 	if e.floatInput != nil {

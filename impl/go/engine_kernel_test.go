@@ -689,8 +689,8 @@ func TestOperatorRowKernels(t *testing.T) {
 		{"+", rt(scalarFloat32), rt(scalarFloat32), "float_add"},
 		{"=", rt(scalarInt16), null, "integer_eq"},
 		{"=", uuidRT, uuidRT, "uuid_eq"},
-		{"-", rt(scalarTime), null, "time_sub"},
-		{"+", null, rt(scalarTime), "ambiguous"},
+		{"-", timeRT, null, "time_sub"},
+		{"+", null, timeRT, "ambiguous"},
 		{"+", rt(scalarInterval), null, "interval_add"},
 		{"*", rt(scalarInterval), null, "interval_mul"},
 		{"*", rt(scalarInterval), rt(scalarInt32), "interval_mul"}, // the i32 factor's implicit cast to f64

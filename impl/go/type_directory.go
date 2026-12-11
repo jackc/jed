@@ -268,7 +268,7 @@ func (w *typeDirWriter) typeRef(out []byte, t dataType, tm typmod) []byte {
 	}
 	if h.preloaded() {
 		e := h.entry
-		return w.ref(out, preloadedDirIdent(e), -1, e.classCode, e.width)
+		return w.ref(out, preloadedDirIdent(e), e.typmodOf(tm), e.classCode, e.width)
 	}
 	var id typeDirIdent
 	if h.entry != nil {

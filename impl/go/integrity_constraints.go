@@ -278,6 +278,21 @@ func valueTypmodHolds(ct colType, tm typmod, v Value, name string, iz *inputZone
 		return true, nil
 	case ct.RangeElem != nil || ct.Enum != nil:
 		return true, nil
+	case ct.Host != nil && ct.Host.inlineTypmod != nil:
+		// A built-in with no scalar member whose codec applies its own typmod (time(p)): as a
+		// scalar's, the store's rounding must leave the value's bytes as they are.
+		if tm == (typmod{}) {
+			return true, nil
+		}
+		stored, err := ct.Host.applyInlineTypmod(v, tm)
+		if err != nil {
+			var ee *EngineError
+			if !errors.As(err, &ee) {
+				return false, err
+			}
+			return false, nil
+		}
+		return bytes.Equal(encodeValue(ct, v), encodeValue(ct, stored)), nil
 	case ct.Host != nil:
 		// A host typmod (host-types.md §2.5): the store's typmod_apply (explicit false) must succeed
 		// and leave the value as it is. An unavailable type is the column's skip, not this check's.

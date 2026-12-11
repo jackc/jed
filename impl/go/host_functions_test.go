@@ -1854,6 +1854,31 @@ func TestIntegersArePreloadedTypes(t *testing.T) {
 	}
 }
 
+// TestHostCastIntoTime pins a host type's registered cast into time, a built-in with no scalar
+// member (builtin-registration.md §7 step 6c item 5): the cast's function runs, and a time(p)
+// target then rounds its result, as the built-in cast to that modifier does (host-types.md §5.2).
+func TestHostCastIntoTime(t *testing.T) {
+	t.Parallel()
+	b := kernelTypesBuilder(t)
+	if err := b.RegisterFunction(NewHostFunction("small_time", []string{"small"}, "time", func(_ *HostContext, a []Value) (Value, error) {
+		return TimeValue(a[0].num*1_000_000 + 123456), nil
+	}).WithVolatility(VolatilityImmutable)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RegisterCast(NewHostCast("small", "time", "small_time", CastAssignment)); err != nil {
+		t.Fatal(err)
+	}
+	s := dbExt(t, b.Build(), "CREATE TABLE t (id i64 PRIMARY KEY, v small, w time(2))", "INSERT INTO t VALUES (1, '$3', NULL), (2, NULL, NULL)")
+	rows := hostRows(t, s, "SELECT CAST(v AS time), v::time(1), v::time(0) FROM t ORDER BY id")
+	if got := fmt.Sprint(rows); got != "[[00:00:03.123456 00:00:03.1 00:00:03] [NULL NULL NULL]]" {
+		t.Fatalf("cast rows %s", got)
+	}
+	// The assignment cast, then the column's typmod.
+	if rows := hostRows(t, s, "UPDATE t SET w = v RETURNING w"); fmt.Sprint(rows) != "[[00:00:03.12] [NULL]]" {
+		t.Fatalf("assigned rows %v", rows)
+	}
+}
+
 func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 	t.Parallel()
 	// date, time, timestamp and timestamptz are preloaded types of classes int32 and int64
@@ -1872,7 +1897,6 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 		in, out   string
 	}{
 		{dateHostType, scalarDate, 16, layoutInt32, dateHostRef, false, "date", " 2026-12-07 ", "2026-12-07"},
-		{timeHostType, scalarTime, 24, layoutInt64, timeHostRef, false, "time without time zone", "04:05:06.5", "04:05:06.5"},
 		{timestampHostType, scalarTimestamp, 9, layoutInt64, timestampHostRef, false, "timestamp without time zone", "2026-12-07 04:05:06", "2026-12-07 04:05:06"},
 		{timestamptzHostType, scalarTimestamptz, 10, layoutInt64, timestamptzHostRef, false, "timestamp with time zone", "2026-12-07 04:05:06-02", "2026-12-07 06:05:06+00"},
 	} {
@@ -1917,6 +1941,24 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 			t.Fatalf("%s input x: %v, want 22007", p.e.name, err)
 		}
 	}
+	// time has no scalar member (builtin-registration.md §3.6 item 5): its entry alone, its value
+	// its codec's inline kind, its stored form its class's carrier.
+	if timeHostType.scalarMember() || !timeHostType.inline || timeHostType.class() != layoutInt64 ||
+		timeHostType.valueKind != ValTime || preloadedNamed("time without time zone") != timeHostType {
+		t.Fatalf("time entry %+v", timeHostType)
+	}
+	if dt := hostT(timeHostType); dt.Host != scalarlessRef(timeHostType) || dt.Scalar != scalarNone {
+		t.Fatalf("time dataType %+v", dt)
+	}
+	if ct := hostColType(timeHostType); ct.Host != timeHostType || ct.Scalar != scalarInt64 {
+		t.Fatalf("time colType %+v", ct)
+	}
+	if v, err := parseHost(timeHostType, "04:05:06.5"); err != nil || v.kind != ValTime || timeHostType.intOutput(v.num) != "04:05:06.5" {
+		t.Fatalf("time input: %v, %v", v, err)
+	}
+	if _, err := parseHost(timeHostType, "x"); err == nil || err.(*EngineError).Code() != "22007" {
+		t.Fatalf("time input x: %v, want 22007", err)
+	}
 	if _, err := parseHost(dateHostType, "2026-13-01"); err == nil || err.(*EngineError).Code() != "22008" {
 		t.Fatalf("date input 2026-13-01: %v, want 22008", err)
 	}
@@ -1936,7 +1978,7 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 			// An alias is not a host type name at all (42602 before the built-in check).
 			t.Fatalf("RegisterType(%q) succeeded", name)
 		}
-		if _, ok := scalarTypeFromName(name); !ok || !builtinTypeName(name) {
+		if _, ok := scalarTypeFromName(name); !ok && preloadedNamed(name) == nil || !builtinTypeName(name) {
 			t.Fatalf("%q is not a built-in name", name)
 		}
 	}

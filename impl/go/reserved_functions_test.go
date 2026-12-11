@@ -80,7 +80,7 @@ func rowTuples(o *operatorDesc) [][]resolvedType {
 		var next [][]resolvedType
 		for _, prefix := range out {
 			for _, st := range familyMembers(fam) {
-				next = append(next, append(append([]resolvedType(nil), prefix...), resolvedTypeOf(st)))
+				next = append(next, append(append([]resolvedType(nil), prefix...), st.resolved()))
 			}
 		}
 		out = next

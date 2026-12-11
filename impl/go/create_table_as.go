@@ -179,11 +179,12 @@ func (db *engine) ctasColumns(ct *createTable, plan *queryPlan, targetTemp bool)
 		if err != nil {
 			return nil, err
 		}
-		// A scalar's typmod, or an array's element typmod (array.md §13).
+		// A scalar's typmod, or an array's element typmod (array.md §13); a built-in with no scalar
+		// member keeps its codec's (time(p)).
 		var tm typmod
-		if _, ok := ty.AsScalar(); ok {
+		if _, ok := ty.AsScalar(); ok || ty.builtinLeaf() {
 			tm = typmods[i]
-		} else if ty.Array != nil && ty.Array.isScalar() {
+		} else if ty.Array != nil && (ty.Array.isScalar() || ty.Array.builtinLeaf()) {
 			tm = typmods[i]
 		}
 		// A host column keeps its typmod in its type (host-types.md §2.5).

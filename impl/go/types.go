@@ -51,10 +51,6 @@ const (
 	// hashing and keys. The `char(n)` length lives in the column's varchar length, as `varchar(n)`'s
 	// does.
 	scalarBpchar
-	// Time is a time of day — i64 microseconds since midnight, 0 ..= 24:00:00
-	// (spec/design/time.md). A timestamp for every byte rule (on-disk type code 24, the 8-byte body,
-	// the precision typmod slot, the i64 key encoding), but its own family.
-	scalarTime
 	// carrierBytes is no type: it is the storage carrier of the bytes(n) layout class (host-types.md
 	// §8: n raw bytes, compared by unsigned byte order), the Scalar of a colType whose use stores in
 	// that class — the preloaded uuid's (uuidHostType, whose values are host bodies) or a host type's
@@ -132,8 +128,6 @@ func (t scalarType) BtreeOpclass() string {
 		return "date_ops"
 	case scalarBpchar:
 		return "bpchar_ops"
-	case scalarTime:
-		return "time_ops"
 	}
 	return ""
 }
@@ -195,8 +189,6 @@ func (t scalarType) CanonicalName() string {
 		return "date"
 	case scalarBpchar:
 		return "bpchar"
-	case scalarTime:
-		return "time"
 	case carrierBytes:
 		// The bytes(n) class carrier is no type; its name is its class's.
 		return "bytes"
@@ -255,10 +247,6 @@ func scalarTypeFromName(name string) (scalarType, bool) {
 		// spellings are type-grammar keywords the parser turns into `bpchar` with a length, so a
 		// quoted "char" reaches here as an unknown name.
 		return scalarBpchar, true
-	case "time", "time without time zone":
-		// The time-of-day type (time.md). `time with time zone` / `timetz` are not implemented (a
-		// maintainer decision) — the parser reports them 0A000.
-		return scalarTime, true
 	default:
 		return 0, false
 	}
@@ -296,9 +284,6 @@ func (t scalarType) IsInterval() bool { return t == scalarInterval }
 
 // IsDate reports whether this is the date (calendar date) type.
 func (t scalarType) IsDate() bool { return t == scalarDate }
-
-// IsTime reports whether this is the time (time of day) type.
-func (t scalarType) IsTime() bool { return t == scalarTime }
 
 // isJsonbCarrier reports the jsonb class's storage carrier: a jsonb column's Scalar.
 func (t scalarType) isJsonbCarrier() bool { return t == carrierJsonb }
@@ -396,7 +381,7 @@ func (t scalarType) InRange(v int64) bool {
 
 // AllScalarTypes returns every type, for exhaustive iteration in tests.
 func allScalarTypes() []scalarType {
-	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarTimestamp, scalarTimestamptz, scalarInterval, scalarFloat32, scalarFloat64, scalarDate, scalarBpchar, scalarTime}
+	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarTimestamp, scalarTimestamptz, scalarInterval, scalarFloat32, scalarFloat64, scalarDate, scalarBpchar}
 }
 
 // Type is a column / value type: either a built-in ScalarType or a reference to a user-defined
@@ -509,8 +494,6 @@ func scalarT(s scalarType) dataType {
 		return dataType{Host: i64HostRef, Scalar: s}
 	case scalarDate:
 		return dataType{Host: dateHostRef, Scalar: s}
-	case scalarTime:
-		return dataType{Host: timeHostRef, Scalar: s}
 	case scalarTimestamp:
 		return dataType{Host: timestampHostRef, Scalar: s}
 	case scalarTimestamptz:
@@ -672,6 +655,12 @@ func (t dataType) CanonicalName() string {
 // none of these families — so keyability checks (IsInteger || IsUuid || …) correctly reject them
 // (0A000), and family branches fall through to their composite/array handling.
 
+// builtinLeaf reports a built-in type with no scalar member (time, uuid, json;
+// builtin-registration.md §3.6 item 5): its entry alone, a scalar's leaf in every other respect.
+func (t dataType) builtinLeaf() bool {
+	return t.hostPath() && t.Host.preloaded() && t.Comp == nil && t.Array == nil && t.Range == nil
+}
+
 func (t dataType) isScalar() bool {
 	return t.Comp == nil && t.Array == nil && t.Range == nil && t.Record == nil && t.Enum == nil && (t.Host == nil || t.Scalar != scalarNone)
 }
@@ -726,8 +715,11 @@ func (t dataType) IsTimestamptz() bool { return t.isScalar() && t.Scalar.IsTimes
 // IsDate reports whether this is the scalar date type (false for a composite/array).
 func (t dataType) IsDate() bool { return t.isScalar() && t.Scalar.IsDate() }
 
-// IsTime reports whether this is the scalar time type (false for a composite/array).
-func (t dataType) IsTime() bool { return t.isScalar() && t.Scalar.IsTime() }
+// IsTime reports whether this is the time type, its preloaded entry (builtin-registration.md §3.6
+// item 5; false for a composite/array).
+func (t dataType) IsTime() bool {
+	return t.Host != nil && t.Host.entry == timeHostType && t.Comp == nil && t.Array == nil && t.Range == nil
+}
 
 // IsInterval reports whether this is the scalar interval type (false for a composite/array).
 func (t dataType) IsInterval() bool { return t.isScalar() && t.Scalar.IsInterval() }

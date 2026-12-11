@@ -194,15 +194,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			}
 			return DateValue(d), nil
 		}
-		if colTy.IsTime() {
-			// A string literal adapts to a time column (spec/design/time.md §2); a time(p) column
-			// rounds it (§4).
-			t, err := parseTime(v.str())
-			if err != nil {
-				return Value{}, err
-			}
-			return TimeValue(adjustTimeTypmod(t, tm.Temporal)), nil
-		}
 		if colTy.IsFloat() {
 			// A string literal adapts to a float column via float's input parse (the float8in
 			// spellings — sign/digits/e-notation/Infinity/NaN; spec/design/float.md §4). Malformed
@@ -258,12 +249,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 		}
 		return Value{}, typeError("cannot store a date value in " + colTy.CanonicalName() + " column " + colName)
 	case ValTime:
-		if colTy.IsTime() {
-			if tm.Temporal == nil {
-				return v, nil
-			}
-			return TimeValue(adjustTimeTypmod(v.num, tm.Temporal)), nil
-		}
 		return Value{}, typeError("cannot store a time value in " + colTy.CanonicalName() + " column " + colName)
 	case ValInterval:
 		if colTy.IsInterval() {
@@ -340,6 +325,10 @@ func coerceForStore(v Value, ty colType, tm typmod, notNull bool, colName string
 	}
 	if ty.Host != nil {
 		v, err := storeHost(v, ty.Host, notNull, colName, iz)
+		if err == nil && ty.Host.inlineTypmod != nil && v.kind != ValNull {
+			// A built-in's own typmod (time(p)), its codec's rule.
+			return ty.Host.applyInlineTypmod(v, tm)
+		}
 		if err != nil || tm.Host == nil {
 			return v, err
 		}

@@ -1498,8 +1498,6 @@ func resolvedTypeOf(ty scalarType) resolvedType {
 		return resolvedType{kind: rtTimestamptz}
 	case ty.IsDate():
 		return resolvedType{kind: rtDate}
-	case ty.IsTime():
-		return resolvedType{kind: rtTime}
 	case ty.IsInterval():
 		return resolvedType{kind: rtInterval}
 	case ty.IsFloat32():
@@ -3315,13 +3313,6 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 					return nil, resolvedType{}, err
 				}
 				return &rExpr{kind: reConstDate, cInt: int64(m)}, resolvedType{kind: rtDate}, nil
-			case ctx != nil && ctx.IsTime():
-				// A string adapts to a TIME context (spec/design/time.md §2).
-				t, err := parseTime(e.Literal.Str)
-				if err != nil {
-					return nil, resolvedType{}, err
-				}
-				return &rExpr{kind: reConstTime, cInt: t}, resolvedType{kind: rtTime}, nil
 			case ctx != nil && ctx.IsInterval():
 				// A string adapts to an INTERVAL context (PostgreSQL's interval input,
 				// 22007/22008 — spec/design/interval.md), like timestamp adaptation.
@@ -3508,20 +3499,23 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// not validated — a documented narrow edge vs. PG).
 		if srcT.kind != rtNull {
 			var probe extractSrc
-			switch srcT.kind {
-			case rtTimestamp:
-				probe = extractSrc{kind: srcTs}
-			case rtTimestamptz:
-				probe = extractSrc{kind: srcTstz}
-			case rtDate:
-				probe = extractSrc{kind: srcDate}
-			case rtTime:
+			switch {
+			case srcT.isTime():
 				probe = extractSrc{kind: srcTime}
-			case rtInterval:
-				probe = extractSrc{kind: srcIv}
 			default:
-				return nil, resolvedType{}, newError(UndefinedFunction,
-					"function extract(text, "+rtName(srcT)+") does not exist").hinted(hintFunctionNoMatch)
+				switch srcT.kind {
+				case rtTimestamp:
+					probe = extractSrc{kind: srcTs}
+				case rtTimestamptz:
+					probe = extractSrc{kind: srcTstz}
+				case rtDate:
+					probe = extractSrc{kind: srcDate}
+				case rtInterval:
+					probe = extractSrc{kind: srcIv}
+				default:
+					return nil, resolvedType{}, newError(UndefinedFunction,
+						"function extract(text, "+rtName(srcT)+") does not exist").hinted(hintFunctionNoMatch)
+				}
 			}
 			if _, _, err := extractField(e.Extract.Field, probe); err != nil {
 				return nil, resolvedType{}, err
@@ -3973,39 +3967,6 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to " + target.CanonicalName())
 			}
 		}
-		// A time TARGET (time.md §7): runtime text / bpchar parses per row (STABLE — 42P17 in an index
-		// expression, like PostgreSQL's time_in); timestamp / interval take their time of day
-		// (immutable); timestamptz does so in the session zone (stable); a time operand is the
-		// identity (a time(p) target rounds it). `$1::time` declares the parameter as time; a NULL
-		// adapts. Any other source is a forbidden pair (42804).
-		if target.IsTime() {
-			if e.Cast.Inner.Kind == exprParam {
-				t := scalarTime
-				pinner, _, err := resolve(s, e.Cast.Inner, &t, ag, params)
-				if err != nil {
-					return nil, resolvedType{}, err
-				}
-				return scale(pinner), resolvedType{kind: rtTime}, nil
-			}
-			rinner, ity, err := resolve(s, e.Cast.Inner, nil, ag, params)
-			if err != nil {
-				return nil, resolvedType{}, err
-			}
-			switch ity.kind {
-			case rtNull:
-				return rinner, resolvedType{kind: rtTime}, nil
-			case rtTime:
-				return scale(rinner), resolvedType{kind: rtTime}, nil
-			case rtText, rtBpchar, rtTimestamp, rtTimestamptz, rtInterval:
-				params.nonimmutable = params.nonimmutable ||
-					ity.kind == rtText || ity.kind == rtBpchar || ity.kind == rtTimestamptz
-				return scale(&rExpr{kind: reDateConvert, operand: rinner, result: scalarTime}), resolvedType{kind: rtTime}, nil
-			case rtEnum:
-				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
-			default:
-				return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to time")
-			}
-		}
 		// An interval TARGET (interval.md §6, types.md §5): runtime text → interval parses the per-row
 		// string with the literal's own parseInterval (22007/22008 per row) — STABLE, like
 		// PostgreSQL's interval_in, so it flags the plan non-immutable (42P17 in an index
@@ -4029,7 +3990,10 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				return rinner, resolvedType{kind: rtInterval}, nil
 			case rtInterval:
 				return scale(rinner), resolvedType{kind: rtInterval}, nil
-			case rtTime:
+			case rtHost:
+				if !ity.isTime() {
+					return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to interval")
+				}
 				// time → interval: the span since midnight (time.md §7), then any qualifier/precision
 				// cut.
 				return scale(&rExpr{kind: reDateConvert, operand: rinner, result: scalarInterval}), resolvedType{kind: rtInterval}, nil
@@ -4108,9 +4072,9 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// (layout-classes.md §13.1; resolveHostCast resolved every cast that exists).
 		if ity.kind == rtHost {
 			if ity.host.inline && !ity.host.scalarMember() {
-				// An inline built-in with no scalar member (json, jsonb) words its deferral as its
-				// scalar did (json.md §6), by its values' kind.
-				return nil, resolvedType{}, newError(FeatureNotSupported, castFromDeferral(ity.host.valueKind))
+				// An inline built-in with no scalar member (json, jsonb, time) words its refusal as its
+				// scalar did (json.md §6, time.md §7), by its values' kind.
+				return nil, resolvedType{}, castFromRefusal(ity.host.valueKind, target.CanonicalName())
 			}
 			return nil, resolvedType{}, newError(FeatureNotSupported, "casting from "+ity.host.name+" is not supported yet")
 		}
@@ -4125,10 +4089,6 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// Casting FROM a date is likewise deferred (0A000; date↔timestamp unblocks the cross-family comparison — date.md §4/§6).
 		if ity.kind == rtDate {
 			return nil, resolvedType{}, newError(FeatureNotSupported, "casting from a date type is not supported yet")
-		}
-		// A time casts only to text/bpchar, interval, and time (time.md §7).
-		if ity.kind == rtTime {
-			return nil, resolvedType{}, typeError("cannot cast time to " + target.CanonicalName())
 		}
 		// A composite casts only to text or a composite (composite.md §8): a numeric target is a
 		// forbidden pair (42846 cannot_coerce, as PostgreSQL).
@@ -4994,8 +4954,15 @@ func deriveTypmod(s *scope, e exprNode) typmod {
 		}
 		base := strings.TrimSuffix(e.Cast.TypeName, "[]")
 		if h := hostTypeNamed(hostRegistryOf(s), base); h != nil {
-			// A host type's typmod is its typmod_in's (host-types.md §2.5).
-			if h.preloaded() || !h.hasTypmod() {
+			// A host type's typmod is its typmod_in's (host-types.md §2.5); a built-in with no scalar
+			// member's, its codec's (time(p)).
+			if h.preloaded() {
+				if tm, err := h.declTypmod(e.Cast.TypeMod); err == nil {
+					return tm
+				}
+				return typmod{}
+			}
+			if !h.hasTypmod() {
 				return typmod{}
 			}
 			if htm, err := hostTypmodIn(h, e.Cast.TypeMod); err == nil {
@@ -5616,7 +5583,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 					return nil, resolvedType{}, err
 				}
 				switch {
-				case ot.kind == rtTimestamp || ot.kind == rtTimestamptz || ot.kind == rtTime:
+				case ot.kind == rtTimestamp || ot.kind == rtTimestamptz || ot.isTime():
 					ivT := scalarInterval
 					rlit, litT, err := resolve(s, lit, &ivT, ag, params)
 					if err != nil {
@@ -6359,7 +6326,7 @@ func castToText(rinner *rExpr, ity resolvedType, target scalarType, varcharLen *
 		params.nonimmutable = true
 		return cast, nil
 	case rtInt, rtDecimal, rtFloat32, rtFloat64, rtBool, rtHost, rtTimestamp, rtDate,
-		rtTime, rtInterval:
+		rtInterval:
 		// The planner's trap classification (casts.toml, planner.md §3.5).
 		cast.trap = castTrapClass(ity, scalarText, nil)
 		return cast, nil
@@ -6706,4 +6673,78 @@ func regexMatchNode(s *scope, rl, rr *rExpr, insensitive, similar bool, params *
 // notNode is NOT over a resolved boolean operand: the not row's kernel.
 func notNode(s *scope, operand *rExpr) *rExpr {
 	return mustBindOperator(reservedOf(s).soleKernel("not"), operand, nil, scalarNone, scalarNone)
+}
+
+// resolveCastToTime resolves a cast into time, a built-in with no scalar member
+// (builtin-registration.md §3.6 item 5; time.md §7): a string literal is read by its input (a
+// time(p) target rounds the constant); runtime text / bpchar parses per row (STABLE — 42P17 in an
+// index expression, like PostgreSQL's time_in); timestamp / interval take their time of day
+// (immutable); timestamptz does so in the session zone (stable); a time operand is the identity (a
+// time(p) target rounds it). `$1::time` declares the parameter as time; a NULL adapts. Any other
+// source is a forbidden pair (42804).
+func resolveCastToTime(s *scope, h *hostTypeEntry, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	var tm typmod
+	if e.Cast.TypeMod != nil {
+		var err error
+		if tm, err = h.declTypmod(e.Cast.TypeMod); err != nil {
+			return nil, resolvedType{}, err
+		}
+	}
+	target := resolvedType{kind: rtHost, host: h}
+	scale := func(node *rExpr) *rExpr {
+		if tm.Temporal == nil {
+			return node
+		}
+		c := inlineCastNode(h, node)
+		c.temporal = tm.Temporal
+		return c
+	}
+	in := e.Cast.Inner
+	switch {
+	case in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalText:
+		v, err := parseHostIn(h, in.Literal.Str, nil)
+		if err == nil {
+			v, err = h.applyInlineTypmod(v, tm)
+		}
+		if err != nil {
+			return nil, resolvedType{}, positionError(err, in.Pos)
+		}
+		return valueToRExpr(v), target, nil
+	case in.Kind == exprParam:
+		ct := hostColType(h)
+		pinner, _, err := resolveParamNode(s, in, &ct, target, params)
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		return scale(pinner), target, nil
+	}
+	rinner, ity, err := resolve(s, in, nil, ag, params)
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	if ity.kind == rtHost && ity.host != h {
+		// A host type's registered cast into time, then the target's typmod (host-types.md §5.2).
+		reg := hostRegistryOf(s)
+		if src, ok := sigOfResolved(ity); ok {
+			if hc := reg.cast(src, hostSig(h)); hc != nil {
+				noteHostCall(params, reg, hc.fn)
+				return scale(hostCastNode(reg, hc, rinner)), target, nil
+			}
+		}
+	}
+	switch {
+	case ity.kind == rtNull:
+		return rinner, target, nil
+	case ity.kind == rtHost && ity.host == h:
+		return scale(rinner), target, nil
+	case ity.kind == rtText || ity.kind == rtBpchar || ity.kind == rtTimestamp || ity.kind == rtTimestamptz || ity.kind == rtInterval:
+		params.nonimmutable = params.nonimmutable ||
+			ity.kind == rtText || ity.kind == rtBpchar || ity.kind == rtTimestamptz
+		to := hostColType(h)
+		return scale(&rExpr{kind: reDateConvert, operand: rinner, result: scalarNone, castElem: &to}), target, nil
+	case ity.kind == rtEnum:
+		return nil, resolvedType{}, enumCastError(ity, h.name)
+	default:
+		return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to " + h.name)
+	}
 }

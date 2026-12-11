@@ -87,26 +87,30 @@ type scalarLayoutRow struct {
 	family string
 	// role marks a role type (builtin-registration.md D6): registered first, bound by role.
 	role bool
+	// aliases are the type's other SQL spellings (scalars.toml aliases), which name it as its id
+	// does where its type name resolves to its registered entry (builtin-registration.md §3.6
+	// item 5).
+	aliases []string
 }
 
 // scalarLayouts is every built-in scalar, in scalars.toml order.
 var scalarLayouts = [...]scalarLayoutRow{
-	{id: "i16", class: layoutInt16, param: 0, equality: 0, order: 0, key: 0, category: 'N', preferred: false, family: "integer", role: true},
-	{id: "i32", class: layoutInt32, param: 0, equality: 0, order: 0, key: 0, category: 'N', preferred: false, family: "integer", role: true},
-	{id: "i64", class: layoutInt64, param: 0, equality: 0, order: 0, key: 0, category: 'N', preferred: false, family: "integer", role: true},
-	{id: "boolean", class: layoutBool, param: 0, equality: 0, order: 0, key: 0, category: 'B', preferred: true, family: "boolean", role: true},
-	{id: "text", class: layoutVarbytes, param: 0, equality: 0, order: 0, key: 0, category: 'S', preferred: true, family: "text", role: true},
+	{id: "i16", class: layoutInt16, param: 0, equality: 0, order: 0, key: 0, category: 'N', preferred: false, family: "integer", role: true, aliases: []string{"smallint", "int2"}},
+	{id: "i32", class: layoutInt32, param: 0, equality: 0, order: 0, key: 0, category: 'N', preferred: false, family: "integer", role: true, aliases: []string{"int", "integer", "int4"}},
+	{id: "i64", class: layoutInt64, param: 0, equality: 0, order: 0, key: 0, category: 'N', preferred: false, family: "integer", role: true, aliases: []string{"bigint", "int8"}},
+	{id: "boolean", class: layoutBool, param: 0, equality: 0, order: 0, key: 0, category: 'B', preferred: true, family: "boolean", role: true, aliases: []string{"bool"}},
+	{id: "text", class: layoutVarbytes, param: 0, equality: 0, order: 0, key: 0, category: 'S', preferred: true, family: "text", role: true, aliases: []string{"varchar", "character varying", "string"}},
 	{id: "bpchar", class: layoutVarbytes, param: 0, equality: 1, order: 1, key: 1, category: 'S', preferred: false, family: "bpchar", role: true},
-	{id: "decimal", class: layoutDecimal, param: 0, equality: 0, order: 0, key: 0, category: 'N', preferred: false, family: "decimal", role: true},
+	{id: "decimal", class: layoutDecimal, param: 0, equality: 0, order: 0, key: 0, category: 'N', preferred: false, family: "decimal", role: true, aliases: []string{"numeric", "dec"}},
 	{id: "bytea", class: layoutVarbytes, param: 0, equality: 0, order: 0, key: 0, category: 'U', preferred: false, family: "bytea", role: false},
 	{id: "uuid", class: layoutBytes, param: 16, equality: 0, order: 0, key: 0, category: 'U', preferred: false, family: "uuid", role: false},
-	{id: "timestamp", class: layoutInt64, param: 0, equality: 0, order: 0, key: 0, category: 'D', preferred: false, family: "timestamp", role: false},
-	{id: "timestamptz", class: layoutInt64, param: 0, equality: 0, order: 0, key: 0, category: 'D', preferred: false, family: "timestamptz", role: false},
+	{id: "timestamp", class: layoutInt64, param: 0, equality: 0, order: 0, key: 0, category: 'D', preferred: false, family: "timestamp", role: false, aliases: []string{"timestamp without time zone"}},
+	{id: "timestamptz", class: layoutInt64, param: 0, equality: 0, order: 0, key: 0, category: 'D', preferred: false, family: "timestamptz", role: false, aliases: []string{"timestamp with time zone"}},
 	{id: "interval", class: layoutInterval, param: 0, equality: 0, order: 0, key: 0, category: 'T', preferred: true, family: "interval", role: false},
-	{id: "f32", class: layoutFloat32, param: 0, equality: 0, order: 0, key: 0, category: 'N', preferred: false, family: "float", role: true},
-	{id: "f64", class: layoutFloat64, param: 0, equality: 0, order: 0, key: 0, category: 'N', preferred: false, family: "float", role: true},
+	{id: "f32", class: layoutFloat32, param: 0, equality: 0, order: 0, key: 0, category: 'N', preferred: false, family: "float", role: true, aliases: []string{"real", "float4"}},
+	{id: "f64", class: layoutFloat64, param: 0, equality: 0, order: 0, key: 0, category: 'N', preferred: false, family: "float", role: true, aliases: []string{"double precision", "float", "float8"}},
 	{id: "date", class: layoutInt32, param: 0, equality: 0, order: 0, key: 0, category: 'D', preferred: false, family: "date", role: false},
-	{id: "time", class: layoutInt64, param: 0, equality: 0, order: 0, key: 0, category: 'D', preferred: false, family: "time", role: false},
+	{id: "time", class: layoutInt64, param: 0, equality: 0, order: 0, key: 0, category: 'D', preferred: false, family: "time", role: false, aliases: []string{"time without time zone"}},
 	{id: "json", class: layoutVarbytes, param: 0, equality: 2, order: 2, key: 0, category: 'U', preferred: false, family: "json", role: false},
 	{id: "jsonb", class: layoutJsonb, param: 0, equality: 0, order: 0, key: 0, category: 'U', preferred: false, family: "jsonb", role: false},
 	{id: "jsonpath", class: layoutVarbytes, param: 0, equality: 2, order: 2, key: 0, category: 'U', preferred: false, family: "jsonpath", role: false},

@@ -57,8 +57,6 @@ func argFamily(t resolvedType) string {
 		return "timestamptz"
 	case rtDate:
 		return "date"
-	case rtTime:
-		return "time"
 	case rtInterval:
 		return "interval"
 	default: // rtNull
@@ -254,8 +252,6 @@ func familyParamScalar(family string) (scalarType, bool) {
 		return scalarBool, true
 	case "date":
 		return scalarDate, true
-	case "time":
-		return scalarTime, true
 	case "timestamp":
 		return scalarTimestamp, true
 	case "timestamptz":
@@ -408,8 +404,6 @@ func resolvedToScalar(t resolvedType) (scalarType, bool) {
 		return scalarTimestamptz, true
 	case rtDate:
 		return scalarDate, true
-	case rtTime:
-		return scalarTime, true
 	case rtInterval:
 		return scalarInterval, true
 	case rtFloat32:
@@ -651,8 +645,6 @@ func elemScalarHint(t resolvedType) (scalarType, bool) {
 		return scalarTimestamptz, true
 	case rtDate:
 		return scalarDate, true
-	case rtTime:
-		return scalarTime, true
 	case rtInterval:
 		return scalarInterval, true
 	default:
@@ -2343,7 +2335,7 @@ func resolveJSONPassing(s *scope, passing []jsonPassing, ag *aggCtx, params *par
 		case ty.kind == rtBool || ty.kind == rtInt || ty.kind == rtDecimal || ty.kind == rtText ||
 			ty.kind == rtFloat32 || ty.kind == rtFloat64:
 			value = r
-		case ty.kind == rtDate || ty.kind == rtTime || ty.kind == rtTimestamp || ty.kind == rtTimestamptz:
+		case ty.kind == rtDate || ty.isTime() || ty.kind == rtTimestamp || ty.kind == rtTimestamptz:
 			return nil, nil, unsupported("date/time")
 		default:
 			value = toJsonb()
@@ -3152,11 +3144,13 @@ func resolveMakeTimestamp(s *scope, name string, fc *funcCallExpr, ag *aggCtx, p
 	if name == "make_date" {
 		sf, result = sfMakeDate, scalarDate
 	}
+	rt := resolvedTypeOf(result)
 	if name == "make_time" {
-		sf, result = sfMakeTime, scalarTime
+		// time has no scalar member: its result is the entry (builtin-registration.md §3.6 item 5).
+		sf, result, rt = sfMakeTime, scalarNone, timeRT
 	}
 	return &rExpr{kind: reScalarFunc, sfunc: sf, sargs: rargs, result: result, immutableCall: !isTz && desc.Volatility == "immutable"},
-		resolvedTypeOf(result), nil
+		rt, nil
 }
 
 // f64ToMicros converts make_interval's secs (double precision) to a microsecond count: one

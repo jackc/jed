@@ -959,11 +959,12 @@ func (r *lazyRegion) arrValue(i int) (Value, error) {
 	for e := range elems {
 		n := int64(base + getBits(data, bit, bw) - half)
 		if host != nil {
-			elems[e] = hostIntValueOf(host, n)
-		} else {
-			if es == scalarTime && !isValidTime(n) {
-				return Value{}, newError(DataCorrupted, "time value out of range")
+			v, err := storedIntValueOf(host, n)
+			if err != nil {
+				return Value{}, err
 			}
+			elems[e] = v
+		} else {
 			elems[e] = intClassValue(es, n)
 		}
 		bit += bw
@@ -1207,8 +1208,6 @@ func intClassValue(s scalarType, n int64) Value {
 	switch s {
 	case scalarDate:
 		return DateValue(int32(n))
-	case scalarTime:
-		return TimeValue(n)
 	case scalarTimestamp:
 		return TimestampValue(n)
 	case scalarTimestamptz:

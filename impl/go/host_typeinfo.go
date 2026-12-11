@@ -169,7 +169,7 @@ func describeType(t resolvedType) *typeDesc {
 	}
 	builtinDescsOnce.Do(func() {
 		builtinDescs = make(map[resolvedType]*typeDesc)
-		for st := scalarInt16; st <= scalarTime; st++ {
+		for _, st := range allScalarTypes() {
 			rt := resolvedTypeOf(st)
 			if rt.kind == rtHost || rt.kind == rtNull {
 				continue

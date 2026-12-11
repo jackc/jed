@@ -1159,12 +1159,7 @@ func slotSigTypes(sl hostSlot) []hostSigType {
 	if sl.kind != slotFamily {
 		return []hostSigType{sl.sig}
 	}
-	members := familyMembers(sl.family)
-	out := make([]hostSigType, len(members))
-	for i, st := range members {
-		out[i] = scalarSig(st)
-	}
-	return out
+	return familyMembers(sl.family)
 }
 
 // resultSigTypes is the result types a function naming an engine kernel may have over its slots: its

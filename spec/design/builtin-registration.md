@@ -38,8 +38,8 @@
 > all cores); item 4 (the class A hooks retire) is built in every core, the `FROM` hooks through
 > set-returning registrations included (2026-12-11; §7 step 6c item 4 lists the hooks retired and
 > those kept); item 5 (the non-role `scalarType` members retire, no format change) is built in every
-> core for `uuid`, `bytea`, `json`, `jsonb` and `jsonpath` (2026-12-11; §7 step 6c item 5
-> inventories each member's uses and what replaced them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> core for `uuid`, `bytea`, `json`, `jsonb` and `jsonpath` and in Go for `time` (2026-12-11; §7 step 6c
+> item 5 inventories each member's uses and what replaced them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -736,7 +736,8 @@ so.
    (2026-12-11): each type is its entry alone, and the `bytes(n)`, `varbytes` and
    `jsonb` classes' carriers are carrier constants that name no type; `json`'s, `jsonb`'s and
    `jsonpath`'s values keep their inline kinds, which their codecs name, and `jsonpath`'s cast rules
-   are its codec's (§7 step 6c item 5).
+   are its codec's; *built (Go) for `time`* (2026-12-11), its values `ValTime` over an
+   `i64` column (§7 step 6c item 5).
 
 ### 3.7 Persistence
 
@@ -2536,7 +2537,60 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         retirement made it `42P10` — a scalarless entry names a B-tree class only when it has an
         equality (`dml/insert_on_conflict_decorations.test`). A `uuid` or `bytea` column in a
         `json_to_record` definition list is read by its input, as before and as in PostgreSQL
-        (`json/json_record.test`).
+        (`json/json_record.test`). A fourth, found by review: an `unnest(record[])` column
+        definition list compared a field with its declared column by scalar alone, which every
+        scalarless entry shares, so a `uuid` field declared `bytea` (or `json` declared `jsonb`)
+        was accepted; a host-path field now matches only the same entry (`42804` otherwise, as
+        PostgreSQL; `types/record_unnest_coldef.test`).
+
+        *The datetime members (inventory, Go, 2026-12-11).* `date`, `time`, `timestamp`,
+        `timestamptz` and `interval` keep (b): their values stay `ValDate`, `ValTime`,
+        `ValTimestamp`, `ValTimestamptz` and `ValInterval`, the kinds their codecs name, so each is
+        an inline entry with no scalar member as `json` is. Unlike `json`, each is an **integer
+        class** (date `int32`; time, timestamp, timestamptz `int64`) or its own (`interval`), so
+        (c) is the class's carrier (`scalarInt32`/`scalarInt64`), which an `i32`/`i64` column also
+        uses: every path that reads a stored integer must make the entry's value
+        (`hostIntValueOf` by the codec's kind), never `ValInt`, and any test of the carrier
+        scalar alone must also test that the type has no entry. Shared machinery, in the order it
+        moves:
+        - (a) name lookups, a family's parameter type and the catalog and kernels.toml slots
+          (`familyMembers` lists scalarless entries after the scalars), as for `json`.
+        - (a) the literal hints: `coerceStringLiteral`'s arms and the select-list literal rule
+          (`stringLiteralAdaptsTo`, a list of these five names) become a codec property,
+          `selectLiteral` (a bare select-list literal is stored, grammar.md §24).
+        - (a) the casts into each: one resolver block per target (the `reDateConvert` node, keyed
+          on its `result` scalar), the session-zone `nonimmutable` flags, and the literal fold.
+          They stay the target's own rules, reached from the host cast by the entry; the node's
+          target becomes its value kind and EXPLAIN names the entry.
+        - (a) typmods: `time(p)`, `timestamp(p)`, `timestamptz(p)` and the interval qualifier.
+          A scalarless entry took none (`0A000`); the codec's typmod rule (`precision`,
+          `interval`) now validates a declared one, packs it into the type reference as before,
+          and applies it to an inline value (`inlineTypmod`).
+        - other: `classifyComparable`'s cross-family arms (each family's own message), `extract`'s
+          source kinds, `AT TIME ZONE`, `date_trunc`, `make_*` results, `generate_series` and the
+          window `RANGE` offsets read the resolved kind (`rtDate` …), which becomes the entry test.
+        - other: the stored-range check (`time` outside 0..24:00 is `XX001`) moves from the scalar
+          reader to the codec (`storedValid`), read wherever an integer class value is decoded.
+        - (c) **ranges**: `daterange`, `tsrange` and `tstzrange` name their element by its scalar
+          (`ranges.toml`, `rangeForElement`, `elementScalar`, `RangeElem`, about 140 sites); `time`
+          and `interval` have no range, so they move first and the three others need the range
+          element to become an entry (a range over a host type's element is the same move).
+
+        *Built (Go) for `time`* (2026-12-11, no format change): `scalarTime` and `rtTime` are gone;
+        `time` is `rtHost` over its entry, its values `ValTime` through the codec's kind, its
+        column a `scalarInt64` carrier with the entry. Its codec (`time_io`) binds four entry
+        properties: `selectLiteral`, `storedValid` (`isValidTime`), a declared-typmod rule (the
+        `precision` rule: `0..6`, `22023`) and `inlineTypmod` (rounding, time.md §4). A cast into
+        `time` keeps its resolver block, now reached from the host cast by the entry; the type
+        directory writes a scalarless entry's typmod, as the scalar's; the `CREATE TABLE AS`,
+        column default and `ALTER … TYPE` paths carry it. The Go layout rows gain the types'
+        `aliases` (Go only for now), from which a scalarless entry resolves `time without time
+        zone`. Every corpus record, cost, EXPLAIN text, parameter type, error and file byte is
+        unchanged (probes of about 12,000 corpus statements, a 230-statement datetime file probe
+        and a 180-statement `time` file probe — keys, `time[]`, `time(p)[]`, a domain, a composite
+        field, a generated column, GIN and expression indexes, `ANALYZE`, `VALUES`/`ARRAY[$N]`/
+        `CASE` parameters, casts and the file reopened — against 3f2ffa85b). The lanes are
+        `BenchmarkDatetime*` (`datetime_bench_test.go`).
      6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
         whether a type's family binding and inline value form can become registration fields a
         host type may set, or stay the built-ins' with a stated reason.

@@ -131,14 +131,18 @@ func isPolymorphicTypeName(name string) bool {
 	return ok
 }
 
-// familyMembers lists the built-in scalar types of a scalars.toml family, in scalar order; nil for a
-// name that is no family.
-func familyMembers(family string) []scalarType {
-	var out []scalarType
-	for st := scalarInt16; st <= scalarTime; st++ {
+// familyMembers lists the built-in types of a scalars.toml family, the scalar members in scalar order
+// and then the built-ins with no scalar member (time: its entry, builtin-registration.md §3.6 item
+// 5); nil for a name that is no family.
+func familyMembers(family string) []hostSigType {
+	var out []hostSigType
+	for _, st := range allScalarTypes() {
 		if argFamily(resolvedTypeOf(st)) == family {
-			out = append(out, st)
+			out = append(out, scalarSig(st))
 		}
+	}
+	if e := familyEntries[family]; e != nil {
+		out = append(out, hostSig(e))
 	}
 	return out
 }
@@ -177,7 +181,7 @@ func (b *EnvironmentBuilder) parseHostSlot(name string) (hostSlot, error) {
 			return hostSlot{}, newError(UndefinedObject, fmt.Sprintf("type family %q does not exist", fam))
 		case 1:
 			// A one-member family admits exactly its type: the slot is that type's.
-			return hostSlot{kind: slotExact, sig: scalarSig(members[0])}, nil
+			return hostSlot{kind: slotExact, sig: members[0]}, nil
 		}
 		return hostSlot{kind: slotFamily, family: fam}, nil
 	}

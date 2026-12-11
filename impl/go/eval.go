@@ -1139,7 +1139,7 @@ func resolveTypeAndTypmod(name string, tm *typeMod) (scalarType, typmod, error) 
 		}
 		return ty, typmod{VarcharLen: vl}, nil
 	}
-	if ty.IsTimestamp() || ty.IsTimestamptz() || ty.IsTime() || ty.IsInterval() {
+	if ty.IsTimestamp() || ty.IsTimestamptz() || ty.IsInterval() {
 		t, err := validateTemporalTypmod(tm)
 		if err != nil {
 			return 0, typmod{}, err
@@ -1160,6 +1160,10 @@ func arrayElementTypmod(elem dataType, tm *typeMod) (typmod, error) {
 	if s, ok := elem.AsScalar(); ok {
 		_, etm, err := resolveTypeAndTypmod(s.CanonicalName(), tm)
 		return etm, err
+	}
+	if elem.hostPath() && elem.Host.preloaded() {
+		// A built-in with no scalar member (time(p)[]): its codec's rule.
+		return elem.Host.entry.declTypmod(tm)
 	}
 	return typmod{}, newError(FeatureNotSupported, "a type modifier is not supported for type "+elem.CanonicalName())
 }
@@ -1279,7 +1283,7 @@ func assignmentError(msg string) error {
 // (Timestamp/Timestamptz/Date). The casts crossing the timestamptz boundary consult the session
 // zone (charging timezone); the others are zone-free. ±infinity maps to the target's own sentinel.
 // The (source, to) pair is guaranteed by the resolver: cross-family datetime, or text → datetime.
-func evalDateConvert(v Value, to scalarType, env *evalEnv, m *costMeter) (Value, error) {
+func evalDateConvert(v Value, to ValueKind, env *evalEnv, m *costMeter) (Value, error) {
 	const microsPerDay int64 = 86_400 * 1_000_000
 	microsToDate := func(mc int64) Value {
 		switch mc {
@@ -1305,7 +1309,7 @@ func evalDateConvert(v Value, to scalarType, env *evalEnv, m *costMeter) (Value,
 		return zr, nil
 	}
 	switch {
-	case v.kind == ValText && to == scalarDate:
+	case v.kind == ValText && to == ValDate:
 		// The runtime text → date cast (date.md §6): the per-row string runs the SAME parseDate
 		// the literal form folds at resolve — 22007 malformed / 22008 out of range, per row.
 		// Zone-free (no timezone charge; the node's operator_eval meters it) — EXCEPT a
@@ -1322,7 +1326,7 @@ func evalDateConvert(v Value, to scalarType, env *evalEnv, m *costMeter) (Value,
 			return Value{}, err
 		}
 		return DateValue(d), nil
-	case v.kind == ValText && to == scalarTimestamp:
+	case v.kind == ValText && to == ValTimestamp:
 		// text → timestamp (types.md §5): the literal's parseTimestamp per row — an offset is
 		// validated and ignored; 22007 malformed / 22008 out of range. Zone-free.
 		mc, err := parseTimestamp(v.str())
@@ -1330,7 +1334,7 @@ func evalDateConvert(v Value, to scalarType, env *evalEnv, m *costMeter) (Value,
 			return Value{}, err
 		}
 		return TimestampValue(mc), nil
-	case v.kind == ValText && to == scalarTimestamptz:
+	case v.kind == ValText && to == ValTimestamptz:
 		// text → timestamptz (types.md §5): an explicit offset (or ±infinity) fixes the instant;
 		// an offset-less wall clock is read in the SESSION zone, as PostgreSQL's timestamptz_in
 		// does (charging timezone; DST gap/overlap as the timestamp → timestamptz cast).
@@ -1350,16 +1354,16 @@ func evalDateConvert(v Value, to scalarType, env *evalEnv, m *costMeter) (Value,
 			return Value{}, errZoneShiftOutOfRange()
 		}
 		return TimestamptzValue(inst), nil
-	case v.kind == ValTimestamp && to == scalarDate:
+	case v.kind == ValTimestamp && to == ValDate:
 		return microsToDate(v.num), nil
-	case v.kind == ValDate && to == scalarTimestamp:
+	case v.kind == ValDate && to == ValTimestamp:
 		// Midnight; a date past the timestamp range traps 22008.
 		mid, err := dateMidnightMicros(int32(v.num))
 		if err != nil {
 			return Value{}, err
 		}
 		return TimestampValue(mid), nil
-	case v.kind == ValTimestamptz && to == scalarTimestamp:
+	case v.kind == ValTimestamptz && to == ValTimestamp:
 		if isInf(v.num) {
 			return TimestampValue(v.num), nil
 		}
@@ -1372,7 +1376,7 @@ func evalDateConvert(v Value, to scalarType, env *evalEnv, m *costMeter) (Value,
 			return Value{}, errZoneShiftOutOfRange()
 		}
 		return TimestampValue(local), nil
-	case v.kind == ValTimestamp && to == scalarTimestamptz:
+	case v.kind == ValTimestamp && to == ValTimestamptz:
 		if isInf(v.num) {
 			return TimestamptzValue(v.num), nil
 		}
@@ -1385,7 +1389,7 @@ func evalDateConvert(v Value, to scalarType, env *evalEnv, m *costMeter) (Value,
 			return Value{}, errZoneShiftOutOfRange()
 		}
 		return TimestamptzValue(inst), nil
-	case v.kind == ValTimestamptz && to == scalarDate:
+	case v.kind == ValTimestamptz && to == ValDate:
 		if isInf(v.num) {
 			return microsToDate(v.num), nil
 		}
@@ -1398,7 +1402,7 @@ func evalDateConvert(v Value, to scalarType, env *evalEnv, m *costMeter) (Value,
 			return Value{}, errZoneShiftOutOfRange()
 		}
 		return microsToDate(local), nil
-	case v.kind == ValDate && to == scalarTimestamptz:
+	case v.kind == ValDate && to == ValTimestamptz:
 		mid, err := dateMidnightMicros(int32(v.num))
 		if err != nil {
 			return Value{}, err
@@ -1415,20 +1419,20 @@ func evalDateConvert(v Value, to scalarType, env *evalEnv, m *costMeter) (Value,
 			return Value{}, errZoneShiftOutOfRange()
 		}
 		return TimestamptzValue(inst), nil
-	case v.kind == ValText && to == scalarTime:
+	case v.kind == ValText && to == ValTime:
 		// text → time (time.md §7): the literal's parseTime per row (22007/22008). Zone-free.
 		t, err := parseTime(v.str())
 		if err != nil {
 			return Value{}, err
 		}
 		return TimeValue(t), nil
-	case v.kind == ValTimestamp && to == scalarTime:
+	case v.kind == ValTimestamp && to == ValTime:
 		// timestamp → time: the wall clock's time of day; ±infinity is NULL (PG timestamp_time).
 		if isInf(v.num) {
 			return NullValue(), nil
 		}
 		return TimeValue(timeOfDay(v.num)), nil
-	case v.kind == ValTimestamptz && to == scalarTime:
+	case v.kind == ValTimestamptz && to == ValTime:
 		// timestamptz → time: the session-zone wall clock's time of day; ±infinity is NULL.
 		if isInf(v.num) {
 			return NullValue(), nil
@@ -1442,10 +1446,10 @@ func evalDateConvert(v Value, to scalarType, env *evalEnv, m *costMeter) (Value,
 			return Value{}, errZoneShiftOutOfRange()
 		}
 		return TimeValue(timeOfDay(local)), nil
-	case v.kind == ValInterval && to == scalarTime:
+	case v.kind == ValInterval && to == ValTime:
 		// interval → time: the micros field modulo a day (floor); months and days ignored.
 		return TimeValue(floorMod(v.interval().Micros, microsPerDay)), nil
-	case v.kind == ValTime && to == scalarInterval:
+	case v.kind == ValTime && to == ValInterval:
 		// time → interval: the span since midnight.
 		return IntervalValue(Interval{Micros: v.num}), nil
 	default:
@@ -1721,6 +1725,10 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			// (json's) is an I/O cast; uuid ⇄ bytea moves the raw bytes.
 			if e.castElem.Host.inline {
 				out, err = castIntoEntry(v, e.castElem.Host, env, m)
+				if err == nil && e.temporal != nil {
+					// A target written with its typmod (time(p)): the entry's typmod rule.
+					out, err = e.castElem.Host.applyInlineTypmod(out, typmod{Temporal: e.temporal})
+				}
 			} else {
 				out, err = castBetweenByteClasses(v, e.castElem.Host)
 			}
@@ -2977,7 +2985,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		if v.kind == ValNull {
 			return NullValue(), nil
 		}
-		return evalDateConvert(v, e.result, env, m)
+		return evalDateConvert(v, e.dateConvertTo(), env, m)
 	case reDateClock:
 		// A clock-relative date literal ('today'/'now'/'tomorrow'/'yesterday' — date.md §6): the
 		// transaction clock's day in the session zone + cInt days. STABLE — the clock is read once
@@ -5304,10 +5312,6 @@ func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *tempo
 		}
 		return IntervalValue(iv), nil
 	}
-	// time(p) over a time (spec/design/time.md §4): round to the precision.
-	if v.kind == ValTime && target.IsTime() {
-		return TimeValue(adjustTimeTypmod(v.num, temporal)), nil
-	}
 	// uuid ⇄ bytea is castBetweenByteClasses (each target is its entry, which has no scalar).
 	if v.isUUID() || v.isBytea() {
 		panic("BUG: resolver rejects this uuid or bytea cast target")
@@ -5843,7 +5847,7 @@ func arrayHasScalarElems(a *ArrayVal, to *colType) bool {
 		case ValInterval:
 			ok = sc.IsInterval()
 		case ValTime:
-			ok = sc.IsTime()
+			ok = to.Host != nil && to.Host.valueKind == ValTime
 		}
 		if !ok {
 			return false

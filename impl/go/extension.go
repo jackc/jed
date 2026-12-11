@@ -1076,8 +1076,6 @@ func (f *hostFuncEntry) laneResultValue(o *LaneOut, i int) Value {
 		return TimestampValue(n)
 	case scalarTimestamptz:
 		return TimestamptzValue(n)
-	case scalarTime:
-		return TimeValue(n)
 	}
 	return IntValue(n)
 }
@@ -1539,8 +1537,6 @@ func valueMatchesResult(v Value, sig hostSigType) bool {
 		return ty == scalarTimestamptz
 	case ValDate:
 		return ty == scalarDate
-	case ValTime:
-		return ty == scalarTime
 	case ValInterval:
 		return ty == scalarInterval
 	default:

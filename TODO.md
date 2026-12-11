@@ -569,9 +569,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ retire the non-role `scalarType` members (builtin-registration.md §7 step 6c
     item 5). **Done in every core for `uuid`, `bytea`, `json`, `jsonb` and `jsonpath`** (2026-12-11;
     the `bytes(n)`, `varbytes` and `jsonb` carriers are class constants, `json`, `jsonb` and
-    `jsonpath` keep their inline value kinds, and `jsonpath`'s cast rules are its codec's). Then
-    `date`, `time`, `timestamp`, `timestamptz` and `interval` in every core, benched on the json
-    (`BenchmarkJSON*`) and datetime lanes.
+    `jsonpath` keep their inline value kinds, and `jsonpath`'s cast rules are its codec's). **Go
+    done for `time`** (2026-12-11; codec-bound entry properties replace `stringLiteralAdaptsTo`);
+    **Rust and TS remain** for `time`. Then `interval` (a class carrier, a qualifier-aware store
+    input), and `date`, `timestamp` and `timestamptz`, which wait for a range's element to be an
+    entry (`daterange`/`tsrange`/`tstzrange` key their element by scalar), in every core, benched on
+    the json (`BenchmarkJSON*`) and datetime (`BenchmarkDatetime*`) lanes.
     _(size: L)_
 - [x] **Runtime function registry.** → [extensibility.md §5](spec/design/extensibility.md)
   - [ ] _follow-on:_ built-in type-vtable dogfood (Fork A).

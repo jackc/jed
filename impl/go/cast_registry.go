@@ -88,8 +88,8 @@ func registeredCastTypmod(node *rExpr, target scalarType, tm typmod, params *par
 		// numeric(p,s) rounds and checks the precision (22003), the decimal identity cast.
 		node = &rExpr{kind: reCast, operand: node, result: target, typmod: tm.Decimal, trap: castTrapClass(resolvedTypeOf(target), target, tm.Decimal)}
 	case tm.Temporal != nil:
-		// timestamp(p) / timestamptz(p) / time(p) / a qualified interval rounds or cuts the value,
-		// as the built-in cast's scaling reCast does.
+		// timestamp(p) / timestamptz(p) / a qualified interval rounds or cuts the value, as the
+		// built-in cast's scaling reCast does (time(p) is resolveCastToTime's).
 		node = &rExpr{kind: reCast, operand: node, result: target, temporal: tm.Temporal}
 	}
 	return node, err

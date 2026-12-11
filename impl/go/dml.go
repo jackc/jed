@@ -207,8 +207,6 @@ func resolvedToKeyType(rt resolvedType) (dataType, bool) {
 		return scalarT(scalarInterval), true
 	case rtDate:
 		return scalarT(scalarDate), true
-	case rtTime:
-		return scalarT(scalarTime), true
 	case rtEnum:
 		// An enum keys by its label's sort key (encoding.md §2.17).
 		return enumT(rt.enum.Name), true

@@ -1027,6 +1027,10 @@ func catalogTypeText(ty dataType, dec *decimalTypmod, vlen *uint32, temporal *te
 		return ty.Enum.Name
 	}
 	if ty.hostPath() {
+		if temporal != nil {
+			// A built-in with no scalar member's precision (time(3)), as its scalar's rendered.
+			return hostRefName(ty.Host) + temporalTypmodText(*temporal)
+		}
 		// A host use's typmod renders by typmod_out (`bounded(3)`, host-types.md §2.5).
 		return hostRefName(ty.Host)
 	}

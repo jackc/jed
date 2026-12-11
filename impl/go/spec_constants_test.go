@@ -540,7 +540,7 @@ func TestRegistryCoversCatalog(t *testing.T) {
 		case "timestamptz":
 			return resolvedType{kind: rtTimestamptz}
 		case "time":
-			return resolvedType{kind: rtTime}
+			return timeRT
 		case "text":
 			return resolvedType{kind: rtText}
 		case "bpchar":
@@ -673,7 +673,7 @@ func TestRegistryCoversCatalog(t *testing.T) {
 			var next [][]resolvedType
 			for _, tu := range tuples {
 				for _, st := range familyMembers(fam) {
-					next = append(next, append(slices.Clone(tu), resolvedTypeOf(st)))
+					next = append(next, append(slices.Clone(tu), st.resolved()))
 				}
 			}
 			tuples = next

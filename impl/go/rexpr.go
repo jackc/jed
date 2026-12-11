@@ -51,9 +51,6 @@ const (
 	// spaces stripped; meets rtText by the implicit bpchar → text cast (§5). The `char(n)` length is
 	// a typmod carried beside the type, as `varchar(n)`'s is.
 	rtBpchar
-	// rtTime is the time family (time of day, spec/design/time.md). A strict island — compares only
-	// with itself; no implicit `time → interval` (time.md §9).
-	rtTime
 	// rtHost is a host type (spec/design/host-types.md): host carries its registered entry.
 	// Comparable only with the same host type, by canonical body (§3).
 	rtHost
@@ -143,8 +140,6 @@ func resolvedOfColumn(ty scalarType) resolvedType {
 		return resolvedType{kind: rtTimestamptz}
 	case ty.IsDate():
 		return resolvedType{kind: rtDate}
-	case ty.IsTime():
-		return resolvedType{kind: rtTime}
 	case ty.IsInterval():
 		return resolvedType{kind: rtInterval}
 	case ty.IsFloat32():
@@ -190,8 +185,6 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 		return colTy.IsTimestamptz()
 	case rtDate:
 		return colTy.IsDate()
-	case rtTime:
-		return colTy.IsTime()
 	case rtInterval:
 		return colTy.IsInterval()
 	case rtFloat32:
@@ -211,8 +204,8 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 // is analyzed (22P02/22007/22008 on malformed input, before the source runs). PostgreSQL leaves such a literal `unknown` until it meets
 // the target column (spec/design/grammar.md §24); a numeric or boolean target still rejects it (42804).
 func stringLiteralAdaptsTo(colTy scalarType) bool {
-	return colTy.IsTimestamp() || colTy.IsTimestamptz() ||
-		colTy.IsInterval() || colTy.IsDate() || colTy.IsTime()
+	e := preloadedOfScalar(colTy)
+	return e != nil && e.selectLiteral
 }
 
 // rtName is t's type name, for a 42804 assignability message (the integer width is exact).
@@ -246,8 +239,6 @@ func rtName(t resolvedType) string {
 		return "timestamptz"
 	case rtDate:
 		return "date"
-	case rtTime:
-		return "time"
 	case rtInterval:
 		return "interval"
 	case rtFloat32:
@@ -300,8 +291,6 @@ func resolvedRangeElementScalar(elem *resolvedType) (scalarType, bool) {
 		return scalarTimestamptz, true
 	case rtDate:
 		return scalarDate, true
-	case rtTime:
-		return scalarTime, true
 	default:
 		return 0, false
 	}
@@ -338,10 +327,6 @@ func ctxOf(t resolvedType) *scalarType {
 		return &ty
 	case rtDate:
 		ty := scalarDate
-		return &ty
-	case rtTime:
-		// A time sibling offers its type so a string literal parses as a time (time.md §5).
-		ty := scalarTime
 		return &ty
 	case rtInterval:
 		ty := scalarInterval
@@ -387,6 +372,31 @@ var jsonbRT = resolvedType{kind: rtHost, host: jsonbHostType}
 
 // isJsonPath reports the jsonpath type, its preloaded entry (builtin-registration.md §3.6 item 5).
 func (t resolvedType) isJsonPath() bool { return t.kind == rtHost && t.host == jsonpathHostType }
+
+// isTime reports the time type, its preloaded entry (builtin-registration.md §3.6 item 5).
+// dateConvertTo is a reDateConvert node's target value kind: its entry's (time, carried as
+// castElem) or its scalar's.
+func (e *rExpr) dateConvertTo() ValueKind {
+	if e.castElem != nil && e.castElem.Host != nil {
+		return e.castElem.Host.valueKind
+	}
+	switch e.result {
+	case scalarTimestamp:
+		return ValTimestamp
+	case scalarTimestamptz:
+		return ValTimestamptz
+	case scalarDate:
+		return ValDate
+	case scalarInterval:
+		return ValInterval
+	}
+	panic("BUG: a date conversion to a non-datetime type")
+}
+
+func (t resolvedType) isTime() bool { return t.kind == rtHost && t.host == timeHostType }
+
+// timeRT is time's resolved type.
+var timeRT = resolvedType{kind: rtHost, host: timeHostType}
 
 // jsonpathRT is jsonpath's resolved type.
 var jsonpathRT = resolvedType{kind: rtHost, host: jsonpathHostType}
