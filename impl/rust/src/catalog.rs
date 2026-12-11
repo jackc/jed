@@ -322,8 +322,16 @@ pub struct HostFuncDep {
     /// pins.
     /// A host-type argument is persisted with its type's identity (host-types.md §8).
     pub arg_types: Vec<crate::host_type::SigType>,
+    /// A generic function's signature (format_version 85, builtin-registration.md §7 step 7b): per
+    /// argument, `""` where `arg_types` names the slot's type, else the slot's spelling
+    /// (`family:integer`, `anyelement`, `i64[]`) with `arg_types` the placeholder. Empty for a
+    /// concrete signature.
+    pub arg_spellings: Vec<String>,
     /// The declared result type at CREATE INDEX (recorded for completeness / introspection).
     pub result: crate::host_type::SigType,
+    /// A generic function's result rule or container result (`promoted`, `same_as_input`,
+    /// `anyelement`, `text[]`) with `result` the placeholder; `""` when `result` names the type.
+    pub result_spelling: String,
     /// The host's stable component identity (`HostFunction::component_id`) at CREATE INDEX. Required
     /// for an index-backing function; a reopen whose registry supplies a different `component_id` for
     /// this signature makes the index unusable.
@@ -331,6 +339,19 @@ pub struct HostFuncDep {
     /// The host's semantic version at CREATE INDEX. A reopen whose registry bumped it forces a
     /// rebuild (the index is unusable meanwhile), never a silent stale-key read.
     pub semantic_version: u32,
+}
+
+/// One GiST key column's host opclass dependency (builtin-registration.md §7 step 7c, D5): a host
+/// opclass is a registration outside the reserved component, so an index over it records which
+/// routines built its bounds.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HostOpclassDep {
+    /// The keyed column's host type (a type reference, no typmod).
+    pub ty: crate::host_type::SigType,
+    /// The opclass's name; `component_id` and `version` its identity at CREATE INDEX or REINDEX.
+    pub opclass: String,
+    pub component_id: String,
+    pub version: u32,
 }
 
 /// One index key element (spec/design/indexes.md §1): a bare column (by ordinal into the
@@ -431,6 +452,11 @@ pub struct IndexDef {
     /// `(name, arg_types)`.
     pub host_deps: Vec<HostFuncDep>,
     pub timezone_deps: TimeZoneDeps,
+    /// A GiST index's host opclass dependencies (`format_version` 86, builtin-registration.md §7
+    /// step 7c): one per key column whose type's own opclass it keys, in key order, pinning the
+    /// opclass's name, component identity and version. Empty for every other index. A reopen whose
+    /// registry supplies another makes the index unusable until REINDEX.
+    pub opclass_deps: Vec<HostOpclassDep>,
     /// Per-key-element sort order (spec/design/indexes.md §11, `format_version` 46), parallel to
     /// `keys`. **Empty** when every element is the default `ASC NULLS LAST` — the overwhelmingly
     /// common index, written with no option bytes (byte-identical to v45); otherwise exactly

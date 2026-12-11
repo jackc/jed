@@ -341,6 +341,15 @@ const GOLDEN_SKIPS: &[(&str, &[(&str, &str)])] = &[
         "collation_skew_corrupt.jed",
         &[("t_name_idx", kinds::SKIP_MISSING_LOADED_DATA)],
     ),
+    // Generic host functions recorded by their slots (builtin-registration.md §7 step 7b), none
+    // registered in the golden environment.
+    (
+        "hostfunc_generic_index_table.jed",
+        &[
+            ("t_gen_idx", kinds::SKIP_MISSING_HOST_FUNCTION),
+            ("t_mix_idx", kinds::SKIP_MISSING_HOST_FUNCTION),
+        ],
+    ),
     // Opened without the layouts extension: icase's custom key is unknown (host-types.md §2.3).
     (
         "host_layouts_table.jed",

@@ -57,9 +57,8 @@ fn sort_host_deps(deps: &mut [HostFuncDep]) {
     let dep_sort_key = |d: &HostFuncDep| {
         (
             d.name.clone(),
-            d.arg_types
-                .iter()
-                .map(crate::host_type::SigType::canonical_name)
+            (0..d.arg_types.len())
+                .map(|i| dep_arg_name(d, i))
                 .collect::<Vec<String>>(),
         )
     };
@@ -165,24 +164,20 @@ fn collect_host_deps(
                 format!("host function {name} used in {site} must declare a component identity"),
             ));
         };
-        if hf.generic.is_some() {
-            // A dependency records the function's exact signature by type codes (format.md v31),
-            // which a family, polymorphic or container slot has none of (extensibility.md §4.2.6).
-            return Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                format!(
-                    "host function {name} has a family, polymorphic or container signature and cannot be used in {site}"
-                ),
-            ));
-        }
-        if !out
-            .iter()
-            .any(|d| d.name == hf.name && d.arg_types == hf.arg_types)
-        {
+        if !out.iter().any(|d| dep_sig_matches(d, hf)) {
+            // A generic function's family, polymorphic and container slots are recorded by their
+            // spellings (format v85, builtin-registration.md §7 step 7b); the call's bound types are
+            // re-resolved from the stored text, so nothing else is recorded.
+            let (arg_spellings, result_spelling) = match &hf.generic {
+                Some(g) => g.dep_spellings(),
+                None => (Vec::new(), String::new()),
+            };
             out.push(HostFuncDep {
                 name: hf.name.clone(),
                 arg_types: hf.arg_types.iter().map(|t| reg.persisted_sig(t)).collect(),
+                arg_spellings,
                 result: reg.persisted_sig(&hf.result),
+                result_spelling,
                 component_id,
                 semantic_version: hf.semantic_version,
             });
@@ -311,10 +306,74 @@ pub(crate) fn stale_host_dep<'a>(
 ) -> Option<&'a str> {
     deps.iter()
         .find(|dep| {
-            !reg.resolve(&dep.name, &dep.arg_types)
+            !reg.resolve_dep(dep)
                 .is_some_and(|id| host_dep_matches(reg.function(id), std::slice::from_ref(*dep)))
         })
         .map(|dep| dep.name.as_str())
+}
+
+/// A GiST index's host opclass dependencies (builtin-registration.md §7 step 7c): one per key column
+/// whose type keys its own opclass, in key order. Empty for any other index, or a GiST index of none.
+pub(crate) fn gist_opclass_deps(
+    columns: &[Column],
+    def: &IndexDef,
+) -> Vec<crate::catalog::HostOpclassDep> {
+    if def.kind != IndexKind::Gist {
+        return Vec::new();
+    }
+    let mut deps = Vec::new();
+    for k in &def.keys {
+        let Some(ci) = k.as_column() else {
+            continue;
+        };
+        let Type::Host(h) = &columns[ci].ty else {
+            continue;
+        };
+        if h.gist_scalar() || h.preloaded() {
+            continue;
+        }
+        let Some(e) = h.entry.as_ref() else {
+            continue;
+        };
+        let Some(g) = e.gist.as_ref().filter(|g| g.usable()) else {
+            continue;
+        };
+        deps.push(crate::catalog::HostOpclassDep {
+            ty: SigType::of_entry(e),
+            opclass: g.name.clone(),
+            component_id: g.component_id.clone(),
+            version: g.version,
+        });
+    }
+    deps
+}
+
+/// Check a GiST index's recorded host opclasses against the ones its key columns' types now register
+/// (builtin-registration.md §7 step 7c): another name, component identity or version, or none, is
+/// `XX002` — the read path skips the index, a write that maintains it is refused, and REINDEX
+/// re-records them. A no-op for an index that records none.
+pub(crate) fn verify_opclass_deps(table: &Table, def: &IndexDef) -> Result<()> {
+    if def.opclass_deps.is_empty() {
+        return Ok(());
+    }
+    let cur = gist_opclass_deps(&table.columns, def);
+    for (i, dep) in def.opclass_deps.iter().enumerate() {
+        if cur.get(i).is_some_and(|c| c == dep) {
+            continue;
+        }
+        return Err(EngineError::new(
+            SqlState::CollationVersionMismatch,
+            format!(
+                "index {} depends on GiST operator class {} of type {} whose registered \
+                 component/version no longer matches the file; the index is unusable until it is \
+                 rebuilt",
+                def.name,
+                dep.opclass,
+                dep.ty.canonical_name()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a resolved host function's current registration matches one of `deps` by signature,
@@ -324,8 +383,7 @@ fn host_dep_matches(hf: &crate::extension::HostFunction, deps: &[HostFuncDep]) -
         return true; // a kernel cast records no dependency (collect_host_deps)
     }
     deps.iter().any(|d| {
-        d.name == hf.name
-            && d.arg_types == hf.arg_types
+        dep_sig_matches(d, hf)
             && hf.component_id.as_deref() == Some(d.component_id.as_str())
             && hf.semantic_version == d.semantic_version
     })
@@ -2011,6 +2069,7 @@ impl Engine {
                     // A PK / UNIQUE constraint index is always plain-column — no host dependency.
                     host_deps: Vec::new(),
                     timezone_deps: TimeZoneDeps::default(),
+                    opclass_deps: Vec::new(),
                     orders: Vec::new(),
                 },
             );
@@ -2276,25 +2335,25 @@ impl Engine {
                 .iter()
                 .position(|i| i.name > name_key)
                 .unwrap_or(table.indexes.len());
-            table.indexes.insert(
-                pos,
-                IndexDef {
-                    name: name.clone(),
-                    keys: indices.into_iter().map(IndexKey::Column).collect(),
-                    // A btree exclusion's index is NOT unique (PostgreSQL's indisunique = false):
-                    // the constraint, not the index, enforces it (23P01, gist.md §7.2), so it is no
-                    // FOREIGN KEY target and no ON CONFLICT column-list arbiter.
-                    unique: false,
-                    constraint: false,
-                    kind: method,
-                    predicate,
-                    // Plain-column keys; only a partial predicate can carry a dependency.
-                    host_deps,
-                    timezone_deps,
-                    // An EXCLUDE element takes no ordering option: the backing index is ASC.
-                    orders: Vec::new(),
-                },
-            );
+            let mut xdef = IndexDef {
+                name: name.clone(),
+                keys: indices.into_iter().map(IndexKey::Column).collect(),
+                // A btree exclusion's index is NOT unique (PostgreSQL's indisunique = false):
+                // the constraint, not the index, enforces it (23P01, gist.md §7.2), so it is no
+                // FOREIGN KEY target and no ON CONFLICT column-list arbiter.
+                unique: false,
+                constraint: false,
+                kind: method,
+                predicate,
+                // Plain-column keys; only a partial predicate can carry a dependency.
+                host_deps,
+                timezone_deps,
+                opclass_deps: Vec::new(),
+                // An EXCLUDE element takes no ordering option: the backing index is ASC.
+                orders: Vec::new(),
+            };
+            xdef.opclass_deps = gist_opclass_deps(&table.columns, &xdef);
+            table.indexes.insert(pos, xdef);
             table.exclusions.push(ExclusionConstraint {
                 name: name.clone(),
                 index: name,
@@ -3522,6 +3581,7 @@ impl Engine {
                                     predicate: None,
                                     host_deps: Vec::new(),
                                     timezone_deps: TimeZoneDeps::default(),
+                                    opclass_deps: Vec::new(),
                                     orders: Vec::new(),
                                 });
                                 table.indexes.sort_by_key(|x| x.name.to_string());
@@ -3740,7 +3800,7 @@ impl Engine {
                                             || schema_constraint_name_taken(&snap, &old_key, n)
                                     })
                                 };
-                                table.indexes.push(IndexDef {
+                                let mut xdef = IndexDef {
                                     name: name.clone(),
                                     keys: cols.into_iter().map(IndexKey::Column).collect(),
                                     unique: false,
@@ -3749,9 +3809,12 @@ impl Engine {
                                     predicate,
                                     host_deps,
                                     timezone_deps,
+                                    opclass_deps: Vec::new(),
                                     // An EXCLUDE element takes no ordering option: the backing index is ASC.
                                     orders: Vec::new(),
-                                });
+                                };
+                                xdef.opclass_deps = gist_opclass_deps(&table.columns, &xdef);
+                                table.indexes.push(xdef);
                                 table.exclusions.push(ExclusionConstraint {
                                     name: name.clone(),
                                     index: name.clone(),
@@ -5901,6 +5964,8 @@ impl Engine {
         }
         params.uncacheable |= def.timezone_deps.dynamic;
         verify_index_timezone_deps(&def.timezone_deps, &self.session.env)?;
+        // A GiST index's host opclasses must still be the ones that built its bounds (§7 step 7c).
+        verify_opclass_deps(table, def)?;
         let mut keys = Vec::with_capacity(def.keys.len());
         for k in &def.keys {
             keys.push(self.resolve_index_key(table, k, params)?);
@@ -6076,6 +6141,11 @@ impl Engine {
                 )
             })
         {
+            return Ok(Err(IndexDeriveSkip::HostType));
+        }
+        // Nor from a host opclass other than the one that built them (builtin-registration.md §7
+        // step 7c).
+        if verify_opclass_deps(table, def).is_err() {
             return Ok(Err(IndexDeriveSkip::HostType));
         }
         if let Some(e) = other {
@@ -6923,7 +6993,7 @@ impl Engine {
         };
 
         timezone_deps.validate()?;
-        let def = IndexDef {
+        let mut def = IndexDef {
             name,
             keys: ci_keys,
             unique: ci.unique,
@@ -6932,10 +7002,12 @@ impl Engine {
             predicate,
             host_deps,
             timezone_deps,
+            opclass_deps: Vec::new(),
             orders: IndexDef::canonical_orders(
                 ci.key_orders.iter().map(|o| o.effective()).collect(),
             ),
         };
+        def.opclass_deps = gist_opclass_deps(&table.columns, &def);
         // The build scan (cost.md §3): page_read per table-tree node + storage_row_read per
         // row. The touched set is the columns the key elements read — an index column for a
         // column key, or every column an expression key references (which may be variable-width,
@@ -7070,6 +7142,22 @@ impl Engine {
         let mut def = old.clone();
         def.host_deps = host_deps;
         def.timezone_deps = timezone_deps;
+        // The opclasses are re-recorded from the current registrations; one now missing is 42704 as
+        // at CREATE INDEX (builtin-registration.md §7 step 7c).
+        def.opclass_deps = gist_opclass_deps(&table.columns, &def);
+        if def.opclass_deps.len() != old.opclass_deps.len() {
+            for dep in &old.opclass_deps {
+                if !def.opclass_deps.iter().any(|d| d.ty == dep.ty) {
+                    return Err(EngineError::new(
+                        SqlState::UndefinedObject,
+                        format!(
+                            "data type {} has no default operator class for access method gist",
+                            dep.ty.canonical_name()
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(def)
     }
 

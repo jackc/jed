@@ -93,7 +93,7 @@ storage rule, plan and cost of the built-in type of that class:
 An integer-class type orders numerically, and a primary-key lookup, range scan or `ORDER BY … LIMIT`
 on it plans and costs as it would on an `i64` key. A `bool`-class type orders false before true and
 stores one byte per value, as `boolean` does. A type of class `int*`, `bool` or `bytes(n)` without a
-GiST operator class of its own (Go so far: an `int*` or `bool` type may register one) can still be indexed `USING gist` for `=` and used in
+GiST operator class of its own (an `int*` or `bool` type may register one) can still be indexed `USING gist` for `=` and used in
 `EXCLUDE (col WITH =)`, as the built-in integers, `boolean` and `uuid` can. An array of any host type takes a
 GIN index (`array_ops`), as an array of the built-in type of its class does.
 

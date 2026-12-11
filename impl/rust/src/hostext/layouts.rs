@@ -897,8 +897,9 @@ fn component_of(name: &str, args: &[&str]) -> String {
 /// ([`notation_functions`]) and the five typed functions ([`typed_functions`]) to `b`, then the
 /// kernels, prefix operators, aggregate extras, set functions ([`set_functions`]) and set kernels
 /// ([`set_kernels`]), the eleven window functions ([`window_functions`]) and three window kernels
-/// ([`window_kernels`]), and last the ordered-set aggregates and their kernel
-/// ([`register_ordered_set`]), all under the one component [`COMPONENT_ID`]
+/// ([`window_kernels`]), the ordered-set aggregates and their kernel ([`register_ordered_set`]),
+/// and last `band64` and its GiST opclass ([`register_band`]), all under the one component
+/// [`COMPONENT_ID`]
 /// ([`EnvironmentBuilder::component`]), so the overloads among them are ranked together, ambiguous
 /// on a tie (builtin-registration.md D1).
 pub fn register(b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
@@ -1474,7 +1475,90 @@ fn register_all(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     for k in window_kernels() {
         b = b.register_kernel(k)?;
     }
-    register_ordered_set(b)
+    b = register_ordered_set(b)?;
+    register_band(b)
+}
+
+/// `floor(v / 10)`: monotonic, so a `[min, max]` bound holds every band between its ends'.
+fn band_of(v: i64) -> i64 {
+    v.div_euclid(10)
+}
+
+/// Decode an int64 key image (big-endian, sign bit flipped) back to its value.
+fn band_key(k: &[u8]) -> i64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&k[..8]);
+    (u64::from_be_bytes(b) ^ (1 << 63)) as i64
+}
+
+/// Register `band64`, an int64-class type (`#n`, as ord64) with a GiST operator class of its own
+/// (builtin-registration.md §7 step 7c), last: `v ~= q` holds when v lies in band q,
+/// `floor(v / 10) = q`, and `band_ops` bounds a subtree by the `[min, max]` of its values, whose
+/// routines read the class's key bytes (big-endian, sign bit flipped). Then `band_has(band64, i64)`,
+/// `band64(i64)`, the assignment cast `i64 → band64`, the operator `band64 ~= i64` and the opclass.
+fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
+    let band64 = HostType::new_int(
+        "band64",
+        COMPONENT_ID,
+        HostIntClass::Int64,
+        |text: &str| ord_input("band64", text),
+        ord_output,
+    );
+    let h = band64.handle();
+    b = b.register_type(band64)?;
+    b = b.register_function(
+        HostFunction::new(
+            "band_has",
+            vec!["band64", "i64"],
+            "boolean",
+            Box::new(|_ctx, args| {
+                let v = args[0].as_host_int().unwrap_or_default();
+                Ok(Value::Bool(band_of(v) == int_arg(&args[1])))
+            }),
+        )
+        .volatility(Volatility::Immutable)
+        .component_id(component_of("band_has", &["band64", "i64"])),
+    )?;
+    b = b.register_function(
+        HostFunction::new(
+            "band64",
+            vec!["i64"],
+            "band64",
+            Box::new(move |_ctx, args| Ok(h.int_value(int_arg(&args[0])))),
+        )
+        .volatility(Volatility::Immutable)
+        .component_id(component_of("band64", &["i64"])),
+    )?;
+    b = b.register_cast(HostCast::new(
+        "i64",
+        "band64",
+        "band64",
+        CastContext::Assignment,
+    ))?;
+    b = b.register_operator(HostOperator::new("~=", "band_has", "band64", "i64"))?;
+    b.register_gist_opclass(
+        "band64",
+        crate::HostGistOpclass {
+            name: "band_ops".to_string(),
+            operators: vec![crate::HostGistOperator {
+                symbol: "~=".to_string(),
+                right: "i64".to_string(),
+            }],
+            // A leaf's bound is [v, v]: its key twice.
+            leaf_key: Some(std::sync::Arc::new(|key: &[u8]| [key, key].concat())),
+            union: Some(std::sync::Arc::new(|a: &[u8], c: &[u8]| {
+                let lo = (&a[..8]).min(&c[..8]);
+                let hi = (&a[8..]).max(&c[8..]);
+                [lo, hi].concat()
+            })),
+            consistent: Some(std::sync::Arc::new(|bound: &[u8], _: &str, q: &Value| {
+                let band = int_arg(q);
+                band_of(band_key(&bound[..8])) <= band && band <= band_of(band_key(&bound[8..]))
+            })),
+            component_id: String::new(),
+            version: 0,
+        },
+    )
 }
 
 /// Register the ordered-set aggregates (builtin-registration.md §3.4 item 4; extensibility.md

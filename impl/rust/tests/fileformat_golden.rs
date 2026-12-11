@@ -522,6 +522,39 @@ fn hostfunc_generated_table_db() -> Session {
     db
 }
 
+/// Generic host functions recorded by their slot spellings (v85, builtin-registration.md §7 step 7b):
+/// code 27 for gen_hash's `family:integer` argument and `same_as_input` result, gen_first's
+/// `anyarray` argument and `anyelement` result, and gen_mix's `family:integer` argument beside its
+/// code-26 i64 argument and i64 result — each at component "com.example/gen", semantic version 1.
+/// Index t_gen_idx keys gen_hash(a) and gen_first(xs) (its list sorted by name: gen_first, then
+/// gen_hash), t_mix_idx gen_mix(a, id). EMPTY table, so the fixture isolates the v85 catalog change.
+/// Must match Go's `hostfuncGenericIndexTableDB` and verify.rb's HOSTFUNC_GENERIC_INDEX_TABLE.
+fn hostfunc_generic_index_table_db() -> Session {
+    use super::host_generic_deps::{GEN_COMPONENT, gen_first, gen_hash, gen_mix};
+    let environment = super::host_functions::registry(vec![
+        gen_hash(GEN_COMPONENT, 1),
+        gen_first(GEN_COMPONENT, 1),
+        gen_mix(1),
+    ]);
+    let mut db = Database::create_memory(MemoryOptions {
+        environment,
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(
+        &mut db,
+        "CREATE TABLE t (id i64 PRIMARY KEY, a i32, xs i64[])",
+    );
+    run(
+        &mut db,
+        "CREATE INDEX t_gen_idx ON t (gen_hash(a), gen_first(xs))",
+    );
+    run(&mut db, "CREATE INDEX t_mix_idx ON t (gen_mix(a, id))");
+    db
+}
+
 /// Tables with FOREIGN KEY constraints (v11 — spec/design/constraints.md §6): pins the catalog
 /// foreign-key list. Parent `p` (a PK + two UNIQUE constraints, the FK targets); child `c` with
 /// four FKs covering every shape — a named FK to the UNIQUE column (`c_code_fk`), a self-reference
@@ -3296,6 +3329,10 @@ fn write_matches_goldens() {
         ("hostfunc_index_table.jed", hostfunc_index_table_db),
         ("hostfunc_check_table.jed", hostfunc_check_table_db),
         ("hostfunc_generated_table.jed", hostfunc_generated_table_db),
+        (
+            "hostfunc_generic_index_table.jed",
+            hostfunc_generic_index_table_db,
+        ),
         ("gin_array_table.jed", gin_array_table_db),
         ("gin_uuid_table.jed", gin_uuid_table_db),
         ("gin_float_table.jed", gin_float_table_db),

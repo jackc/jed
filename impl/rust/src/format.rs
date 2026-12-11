@@ -284,7 +284,16 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // has_host_deps, then the v31 dependency list (XX001 on a virtual column), bits 1–7 reserved; a
 // domain check's check_flags gains bit1 has_host_deps, the v31 list after its expression text
 // (spec/fileformat/format.md v84; builtin-registration.md §7 step 7a).
-pub(crate) const FORMAT_VERSION: u16 = 84;
+// v85: generic host functions in persisted expressions — an argument or result of the v31
+// host-function dependency list may be code 27 ‖ u16 len ‖ spelling, a generic signature's family,
+// polymorphic or container slot or result rule (family:integer, anyelement, i64[], same_as_input),
+// sorted with the type names by spelling (spec/fileformat/format.md v85; builtin-registration.md §7
+// step 7b).
+// v86: host GiST opclass dependencies — index_flags bit6 has_opclass_deps (GiST only): written last
+// in the index entry, u16 count, then per host-opclass key column a type reference (typmod −1), the
+// opclass name, the component and a u32 version; the type directory's own-GiST flag is valid on the
+// integer and bool classes too (spec/fileformat/format.md v86; builtin-registration.md §7 step 7c).
+pub(crate) const FORMAT_VERSION: u16 = 86;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -6070,7 +6079,8 @@ fn table_entry_bytes(table: &Table, w: DirWriter<'_>) -> Vec<u8> {
                 | (if idx.host_deps.is_empty() { 0 } else { 4 })
                 | (if idx.timezone_deps.is_empty() { 0 } else { 8 })
                 | (if idx.orders.is_empty() { 0 } else { 16 })
-                | (if idx.constraint { 32 } else { 0 }),
+                | (if idx.constraint { 32 } else { 0 })
+                | (if idx.opclass_deps.is_empty() { 0 } else { 64 }),
         );
         // v13: index_kind byte (0 = ordered B-tree, 1 = GIN — spec/design/gin.md §7).
         out.push(idx.kind as u8);
@@ -6103,6 +6113,17 @@ fn table_entry_bytes(table: &Table, w: DirWriter<'_>) -> Vec<u8> {
         // is not the default ASC NULLS LAST).
         for o in &idx.orders {
             out.push(o.to_byte());
+        }
+        // v86: a GiST index's host opclass dependencies (builtin-registration.md §7 step 7c), last —
+        // only when bit6 is set.
+        if !idx.opclass_deps.is_empty() {
+            out.extend_from_slice(&(idx.opclass_deps.len() as u16).to_be_bytes());
+            for dep in &idx.opclass_deps {
+                w.sig_ref(&mut out, &dep.ty);
+                push_string(&mut out, &dep.opclass);
+                push_string(&mut out, &dep.component_id);
+                out.extend_from_slice(&dep.version.to_be_bytes());
+            }
         }
     }
     // Foreign keys (v11): count, then per FK the name, the local-column ordinals (into THIS
@@ -9774,7 +9795,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
         let iflags = read_u8(buf, pos)?;
         // bit0 unique (v6), bit1 has_predicate (v27 — a partial index, indexes.md §9), bit2
         // has_host_deps (v31 — a host-function index dependency, extensibility.md §8.1); the rest reserved.
-        if iflags & !0b11_1111 != 0 {
+        if iflags & !0b111_1111 != 0 {
             return Err(corrupt("reserved index flag set"));
         }
         // bit5 is_constraint (v50): only a unique index backs a UNIQUE constraint.
@@ -9789,6 +9810,10 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
             2 => IndexKind::Gist,
             _ => return Err(corrupt("unsupported index kind")),
         };
+        // bit6 has_opclass_deps (v86): only a GiST index keys a host opclass.
+        if iflags & 0b100_0000 != 0 && kind != IndexKind::Gist {
+            return Err(corrupt("a non-GiST index with host opclass dependencies"));
+        }
         // A GIN/GiST index is single-column plain (this slice): an expression key on either is
         // structurally impossible in a valid file.
         if kind != IndexKind::Btree && !keys.iter().all(|k| matches!(k, IndexKey::Column(_))) {
@@ -9880,6 +9905,30 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
         } else {
             Vec::new()
         };
+        // v86: bit6 has_opclass_deps — u16 count (≥ 1, ≤ the key count) ‖ per dependency a type
+        // reference (no typmod) ‖ u16 opclass name ‖ u16 component ‖ u32 version.
+        let mut opclass_deps = Vec::new();
+        if iflags & 0b100_0000 != 0 {
+            let n = read_u16(buf, pos)? as usize;
+            if n == 0 || n > keys.len() {
+                return Err(corrupt("invalid host opclass dependency count"));
+            }
+            for _ in 0..n {
+                let ty = ld.read_sig(buf, pos)?;
+                let opclass = read_string(buf, pos)?;
+                let component_id = read_string(buf, pos)?;
+                let version = read_u32(buf, pos)?;
+                if !ty.is_host() || opclass.is_empty() || component_id.is_empty() {
+                    return Err(corrupt("invalid host opclass dependency"));
+                }
+                opclass_deps.push(crate::catalog::HostOpclassDep {
+                    ty,
+                    opclass,
+                    component_id,
+                    version,
+                });
+            }
+        }
         indexes.push(IndexDef {
             name: iname,
             keys,
@@ -9889,6 +9938,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
             predicate,
             host_deps,
             timezone_deps,
+            opclass_deps,
             orders,
         });
     }
@@ -11480,10 +11530,17 @@ fn push_host_deps(out: &mut Vec<u8>, w: DirWriter, deps: &[HostFuncDep]) {
     for dep in deps {
         push_string(out, &dep.name);
         out.extend_from_slice(&(dep.arg_types.len() as u16).to_be_bytes());
-        for a in &dep.arg_types {
-            w.sig_ref(out, a);
+        for (i, a) in dep.arg_types.iter().enumerate() {
+            match dep.arg_spellings.get(i).filter(|sp| !sp.is_empty()) {
+                Some(sp) => push_slot_spelling(out, sp),
+                None => w.sig_ref(out, a),
+            }
         }
-        w.sig_ref(out, &dep.result);
+        if dep.result_spelling.is_empty() {
+            w.sig_ref(out, &dep.result);
+        } else {
+            push_slot_spelling(out, &dep.result_spelling);
+        }
         push_string(out, &dep.component_id);
         out.extend_from_slice(&dep.semantic_version.to_be_bytes());
     }
@@ -11503,21 +11560,62 @@ fn read_host_deps(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Result<V
         let name = read_string(buf, pos)?;
         let ac = read_u16(buf, pos)? as usize;
         let mut arg_types = Vec::with_capacity(ac.min(64));
-        for _ in 0..ac {
-            arg_types.push(ld.read_sig(buf, pos)?);
+        let mut arg_spellings: Vec<String> = Vec::new();
+        for m in 0..ac {
+            let (st, spelling) = read_dep_type(buf, pos, ld)?;
+            if !spelling.is_empty() && arg_spellings.is_empty() {
+                arg_spellings = vec![String::new(); ac];
+            }
+            if !arg_spellings.is_empty() {
+                arg_spellings[m] = spelling;
+            }
+            arg_types.push(st);
         }
-        let result = ld.read_sig(buf, pos)?;
+        let (result, result_spelling) = read_dep_type(buf, pos, ld)?;
         let component_id = read_string(buf, pos)?;
         let semantic_version = read_u32(buf, pos)?;
         deps.push(HostFuncDep {
             name,
             arg_types,
+            arg_spellings,
             result,
+            result_spelling,
             component_id,
             semantic_version,
         });
     }
     Ok(deps)
+}
+
+/// The code of a dependency's argument or result written as a generic signature's slot spelling,
+/// `u16 len ‖ UTF-8` (format v85, builtin-registration.md §7 step 7b), beside code 26's type
+/// reference.
+const SLOT_SPELLING_REF: u8 = 27;
+
+/// Write a code-27 slot spelling.
+fn push_slot_spelling(out: &mut Vec<u8>, spelling: &str) {
+    out.push(SLOT_SPELLING_REF);
+    push_string(out, spelling);
+}
+
+/// Read one argument or result of a persisted dependency: a code-26 type reference (spelling `""`)
+/// or a code-27 slot spelling (the type the placeholder). An empty spelling is `XX001`.
+fn read_dep_type(
+    buf: &[u8],
+    pos: &mut usize,
+    ld: &mut TypeDirLoad,
+) -> Result<(crate::host_type::SigType, String)> {
+    if buf.get(*pos) == Some(&SLOT_SPELLING_REF) {
+        *pos += 1;
+        let spelling = read_string(buf, pos)?;
+        if spelling.is_empty() {
+            return Err(corrupt(
+                "an empty slot spelling in a host-function dependency",
+            ));
+        }
+        return Ok((crate::executor::no_sig(), spelling));
+    }
+    Ok((ld.read_sig(buf, pos)?, String::new()))
 }
 
 /// Write a `u16`-length-prefixed UTF-8 string (the catalog's name/string encoding — the inverse of

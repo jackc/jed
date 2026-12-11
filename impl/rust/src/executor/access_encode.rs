@@ -5105,6 +5105,10 @@ pub(crate) fn build_gist_bound_for_index(
     if idx.kind != IndexKind::Gist {
         return None;
     }
+    if crate::executor::ddl::verify_opclass_deps(rel.table, idx).is_err() {
+        // A host opclass no longer the one that built the bounds: never read (§7 step 7c).
+        return None;
+    }
     let columns = &rel.table.columns;
     let mut comps = Vec::with_capacity(idx.keys.len());
     for key in &idx.keys {
@@ -5922,10 +5926,22 @@ pub(crate) fn gist_entries(
             let Some(g) = h.entry.as_ref().and_then(|e| e.gist.clone()) else {
                 return Err(crate::host_type::missing_gist_err(h));
             };
-            let body = v
-                .host_body()
-                .expect("a host GiST column holds a host value or NULL");
-            let hb = g.leaf_bound(body);
+            // A bytes-class type's routines see its stored body, an integer- or bool-class type's
+            // its class's key bytes (the order-preserving key image a B-tree keys it by —
+            // builtin-registration.md §7 step 7c).
+            let hb = if matches!(
+                h.layout.class(),
+                crate::layout_gen::LayoutClass::Bytes | crate::layout_gen::LayoutClass::Varbytes
+            ) {
+                let body = v
+                    .host_body()
+                    .expect("a host GiST column holds a host value or NULL");
+                g.leaf_bound(body)
+            } else {
+                let k = encode_key_value(col.ty.scalar(), v, None)
+                    .expect("an integer or bool key is infallible (no collation)");
+                g.leaf_bound(&k)
+            };
             if hb.len() > crate::host_type::MAX_HOST_GIST_BOUND {
                 return Err(EngineError::new(
                     SqlState::ProgramLimitExceeded,

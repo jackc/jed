@@ -197,6 +197,80 @@ pub(crate) struct GenericSig {
     pub(crate) aggregate_kernel: Option<&'static crate::kernels_gen::EngineKernelRow>,
 }
 
+impl GenResultRule {
+    /// A result rule's canonical spelling, the form a persisted dependency records
+    /// (builtin-registration.md §7 step 7b): `promoted`, `same_as_input` (argument 1) or
+    /// `same_as_input:N`, a polymorphic pseudo-type, or a fixed slot's name.
+    pub(crate) fn spelling(&self) -> String {
+        match self {
+            GenResultRule::Promoted => "promoted".to_string(),
+            GenResultRule::SameAs(0) => SAME_AS_INPUT_RULE.to_string(),
+            GenResultRule::SameAs(n) => format!("{SAME_AS_INPUT_RULE}:{}", n + 1),
+            GenResultRule::Poly(k) => polymorphic_slot_name(*k).to_string(),
+            GenResultRule::Fixed(sl) => sl.name(),
+        }
+    }
+}
+
+impl GenericSig {
+    /// A generic function's persisted signature spellings (format v85): per argument `""` for a
+    /// concrete scalar slot (recorded as a type reference), else the slot's canonical name; and the
+    /// result rule's spelling, `""` for a concrete scalar result.
+    pub(crate) fn dep_spellings(&self) -> (Vec<String>, String) {
+        let args = self
+            .slots
+            .iter()
+            .map(|sl| {
+                if sl.concrete_scalar() {
+                    String::new()
+                } else {
+                    sl.name()
+                }
+            })
+            .collect();
+        let result = match &self.rule {
+            GenResultRule::Fixed(sl) if sl.concrete_scalar() => String::new(),
+            r => r.spelling(),
+        };
+        (args, result)
+    }
+}
+
+/// A dependency's argument `i` as the list sorts it (format.md v31, v74, v85): a type reference's
+/// type name, or a slot's spelling.
+pub(crate) fn dep_arg_name(d: &crate::catalog::HostFuncDep, i: usize) -> String {
+    match d.arg_spellings.get(i).filter(|sp| !sp.is_empty()) {
+        Some(sp) => sp.clone(),
+        None => d.arg_types[i].canonical_name(),
+    }
+}
+
+/// Whether a dependency names `f`'s signature: its name, and per argument the same type (a concrete
+/// slot) or the same slot spelling (builtin-registration.md §7 step 7b).
+pub(crate) fn dep_sig_matches(d: &crate::catalog::HostFuncDep, f: &HostFunction) -> bool {
+    if d.name != f.name || d.arg_types.len() != f.arg_types.len() {
+        return false;
+    }
+    let slots = f.generic.as_ref().map(|g| &g.slots);
+    for i in 0..d.arg_types.len() {
+        let want = match slots {
+            Some(sl) if !sl[i].concrete_scalar() => Some(sl[i].name()),
+            _ => None,
+        };
+        let have = d.arg_spellings.get(i).filter(|sp| !sp.is_empty());
+        match (want, have) {
+            (None, None) => {
+                if d.arg_types[i] != f.arg_types[i] {
+                    return false;
+                }
+            }
+            (Some(w), Some(h)) if w == *h => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// The placeholder type identity of [`no_sig`]: a host identity no registered type has (a host type
 /// name is never empty).
 static NO_SIG: LazyLock<std::sync::Arc<HostIdent>> = LazyLock::new(|| {

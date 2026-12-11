@@ -1,0 +1,324 @@
+//! Host GiST opclass dependencies (spec/design/builtin-registration.md §7 step 7c, format v86): the
+//! parts the corpus cannot reach (CLAUDE.md §7) — a file reopened under another registry. A GiST
+//! index keying an integer-class type's opclass records the opclass's name, component and version;
+//! the same registration reads and writes through it, while another name, component or version makes
+//! the index stale: reads skip it (same rows, a full scan), a write that maintains it is XX002,
+//! integrityCheck skips it, and REINDEX rebuilds it under the current routines and records them. The
+//! SQL behavior is spec/conformance/suites/types/host_int_gist_opclass_jed.test. Mirrors Go's
+//! host_opclass_deps_test.go one-for-one.
+
+use std::sync::{Arc, Mutex};
+
+use jed::integrity_kinds as kinds;
+use jed::value::Value;
+use jed::{
+    Database, Environment, HostFunction, HostGistOpclass, HostGistOperator, HostIntClass,
+    HostOperator, HostType, IntegrityCheckOptions, IntegrityLevel, Outcome, Volatility,
+};
+
+use super::host_functions::{create_file, ids, open_file, remove_db, want_host_code, want_host_ok};
+
+const BAND_COMPONENT: &str = "com.example/band";
+
+/// A process-unique path for a test database (parallel suites in other worktrees share the temp
+/// directory).
+fn tmp(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{}_{name}", std::process::id()))
+}
+
+fn int_of(v: &Value) -> i64 {
+    match v {
+        Value::Int(n) => *n,
+        other => other
+            .as_host_int()
+            .unwrap_or_else(|| panic!("{other:?} is not an integer")),
+    }
+}
+
+fn band_floor(v: i64) -> i64 {
+    v.div_euclid(10)
+}
+
+/// Register band (an int64-class type, component [`BAND_COMPONENT`] v1) with the operator
+/// `band ~= i64` (floor(v / 10) = q) and its GiST opclass `name` at `op_component`/`op_version`
+/// ("" and 0: the type's own identity).
+fn band_env(name: &str, op_component: &str, op_version: u32) -> Environment {
+    let key = |k: &[u8]| -> i64 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&k[..8]);
+        (u64::from_be_bytes(b) ^ (1 << 63)) as i64
+    };
+    Environment::builder()
+        .register_type(HostType::new_int(
+            "band",
+            BAND_COMPONENT,
+            HostIntClass::Int64,
+            |s: &str| {
+                s.parse::<i64>().map_err(|_| {
+                    jed::EngineError::new(jed::SqlState::InvalidTextRepresentation, "bad band")
+                })
+            },
+            |v: i64| v.to_string(),
+        ))
+        .unwrap()
+        .register_function(
+            HostFunction::new(
+                "band_has",
+                vec!["band", "i64"],
+                "boolean",
+                Box::new(|_ctx, args: &[Value]| {
+                    Ok(Value::Bool(
+                        band_floor(int_of(&args[0])) == int_of(&args[1]),
+                    ))
+                }),
+            )
+            .volatility(Volatility::Immutable)
+            .component_id(BAND_COMPONENT),
+        )
+        .unwrap()
+        .register_operator(HostOperator::new("~=", "band_has", "band", "i64"))
+        .unwrap()
+        .register_gist_opclass(
+            "band",
+            HostGistOpclass {
+                name: name.to_string(),
+                operators: vec![HostGistOperator {
+                    symbol: "~=".to_string(),
+                    right: "i64".to_string(),
+                }],
+                leaf_key: Some(Arc::new(|k: &[u8]| [k, k].concat())),
+                union: Some(Arc::new(|a: &[u8], c: &[u8]| {
+                    [(&a[..8]).min(&c[..8]), (&a[8..]).max(&c[8..])].concat()
+                })),
+                consistent: Some(Arc::new(move |bound: &[u8], _: &str, q: &Value| {
+                    let q = int_of(q);
+                    band_floor(key(&bound[..8])) <= q && q <= band_floor(key(&bound[8..]))
+                })),
+                component_id: op_component.to_string(),
+                version: op_version,
+            },
+        )
+        .unwrap()
+        .build()
+}
+
+/// Write a table b over band with a GiST index b_v, rows 1–3 and filler 100 … 399.
+fn create_band_file(path: &std::path::Path) {
+    create_file(
+        path,
+        band_env("band_ops", "", 0),
+        &[
+            "CREATE TABLE b (id i64 PRIMARY KEY, v band)",
+            "INSERT INTO b VALUES (1, '12'), (2, '-3'), (3, '19')",
+            "INSERT INTO b SELECT i, (i * 7)::text::band FROM generate_series(100, 399) AS s(i)",
+            "CREATE INDEX b_v ON b USING gist (v)",
+        ],
+    );
+}
+
+/// EXPLAIN's text for `sql`.
+fn band_plan(db: &mut Database, sql: &str) -> String {
+    match db
+        .query_outcome(&format!("EXPLAIN {sql}"), &[])
+        .unwrap_or_else(|e| panic!("EXPLAIN {sql:?}: {}", e.message))
+    {
+        Outcome::Query { rows, .. } => rows
+            .iter()
+            .flat_map(|r| r.iter().map(|v| v.render() + " "))
+            .collect(),
+        Outcome::Statement { .. } => panic!("EXPLAIN returned no rows"),
+    }
+}
+
+fn ints(db: &mut Database, sql: &str) -> Vec<i64> {
+    ids(db, sql).iter().map(int_of).collect()
+}
+
+fn full_check(db: &Database) -> jed::IntegrityReport {
+    db.integrity_check(
+        "main",
+        &IntegrityCheckOptions {
+            level: IntegrityLevel::Full,
+            max_findings: 0,
+            constraints: false,
+            cancel: None,
+        },
+    )
+    .unwrap_or_else(|e| panic!("integrity: {}", e.message))
+}
+
+const BAND_QUERY: &str = "SELECT id FROM b WHERE v ~= 1 ORDER BY id";
+
+#[test]
+fn host_opclass_deps_reopen_matching() {
+    let path = tmp("opclass_match.jed");
+    create_band_file(&path);
+    // The type's own identity, spelled out, is the same recorded opclass.
+    let mut db = open_file(&path, band_env("band_ops", BAND_COMPONENT, 0));
+    let plan = band_plan(&mut db, BAND_QUERY);
+    assert!(
+        plan.contains("GiST bound: using b_v"),
+        "plan {plan:?} does not read b_v"
+    );
+    want_host_ok(&mut db, "INSERT INTO b VALUES (4, '15')");
+    assert_eq!(ints(&mut db, BAND_QUERY), [1, 3, 4]);
+    let report = full_check(&db);
+    assert!(
+        report.ok() && report.skipped.is_empty(),
+        "findings {:#?}, skipped {:#?}",
+        report.findings,
+        report.skipped
+    );
+    drop(db);
+    remove_db(&path);
+}
+
+#[test]
+fn host_opclass_deps_reopen_stale() {
+    let cases: [(&str, fn() -> Environment); 3] = [
+        ("version", || band_env("band_ops", "", 2)),
+        ("component", || band_env("band_ops", "org.other/band", 0)),
+        ("name", || band_env("band_ops2", "", 0)),
+    ];
+    for (name, env) in cases {
+        let path = tmp(&format!("opclass_stale_{name}.jed"));
+        create_band_file(&path);
+        let mut db = open_file(&path, env());
+        // Reads skip the stale index and answer the same rows.
+        let plan = band_plan(&mut db, BAND_QUERY);
+        assert!(
+            !plan.contains("GiST"),
+            "{name}: plan {plan:?} reads the stale index"
+        );
+        assert_eq!(ints(&mut db, BAND_QUERY), [1, 3], "{name}");
+        // Every write that maintains it is refused.
+        want_host_code(&mut db, "INSERT INTO b VALUES (4, '15')", "XX002");
+        want_host_code(&mut db, "UPDATE b SET v = '16' WHERE id = 1", "XX002");
+        want_host_code(&mut db, "DELETE FROM b WHERE id = 1", "XX002");
+        let report = full_check(&db);
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.object == "b_v" && s.reason == kinds::SKIP_MISSING_HOST_TYPE),
+            "{name}: integrity skipped {:#?}, want b_v missing_host_type",
+            report.skipped
+        );
+        drop(db);
+        remove_db(&path);
+    }
+}
+
+/// REINDEX rebuilds the index under the current opclass and records it, after which the old
+/// registration is the stale one.
+#[test]
+fn host_opclass_deps_rebuild() {
+    let path = tmp("opclass_rebuild.jed");
+    create_band_file(&path);
+    let mut db = open_file(&path, band_env("band_ops", "", 2));
+    want_host_ok(&mut db, "REINDEX INDEX b_v");
+    want_host_ok(&mut db, "INSERT INTO b VALUES (4, '15')");
+    let plan = band_plan(&mut db, BAND_QUERY);
+    assert!(
+        plan.contains("GiST bound: using b_v"),
+        "plan {plan:?} does not read the rebuilt b_v"
+    );
+    drop(db);
+    let mut db = open_file(&path, band_env("band_ops", "", 2));
+    want_host_ok(&mut db, "INSERT INTO b VALUES (5, '11')");
+    assert_eq!(ints(&mut db, BAND_QUERY), [1, 3, 4, 5]);
+    drop(db);
+    let mut db = open_file(&path, band_env("band_ops", "", 0));
+    want_host_code(&mut db, "INSERT INTO b VALUES (6, '1')", "XX002");
+    drop(db);
+    remove_db(&path);
+}
+
+/// A bool-class type may register an opclass too: its routines see the one key byte.
+#[test]
+fn host_opclass_bool_class() {
+    let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let leaf_seen = seen.clone();
+    let env = Environment::builder()
+        .register_type(HostType::new_bool(
+            "yes",
+            "com.example/yes",
+            |s: &str| {
+                s.parse::<bool>().map_err(|_| {
+                    jed::EngineError::new(jed::SqlState::InvalidTextRepresentation, "bad yes")
+                })
+            },
+            |v: bool| v.to_string(),
+        ))
+        .unwrap()
+        .register_function(
+            HostFunction::new(
+                "yes_is",
+                vec!["yes", "boolean"],
+                "boolean",
+                Box::new(|_ctx, args: &[Value]| {
+                    let host = args[0].as_host_bool().expect("a yes value");
+                    let Value::Bool(b) = args[1] else {
+                        unreachable!("a boolean argument")
+                    };
+                    Ok(Value::Bool(host == b))
+                }),
+            )
+            .volatility(Volatility::Immutable)
+            .component_id("com.example/yes"),
+        )
+        .unwrap()
+        .register_operator(HostOperator::new("~=", "yes_is", "yes", "boolean"))
+        .unwrap()
+        .register_gist_opclass(
+            "yes",
+            HostGistOpclass {
+                name: "yes_ops".to_string(),
+                operators: vec![HostGistOperator {
+                    symbol: "~=".to_string(),
+                    right: "boolean".to_string(),
+                }],
+                // A bound is a bitset of the values under it: bit k for the key byte k (0 false,
+                // 1 true).
+                leaf_key: Some(Arc::new(move |k: &[u8]| {
+                    leaf_seen.lock().unwrap().push(k.to_vec());
+                    vec![1 << (k[0] & 1)]
+                })),
+                union: Some(Arc::new(|a: &[u8], c: &[u8]| vec![a[0] | c[0]])),
+                consistent: Some(Arc::new(|bound: &[u8], _: &str, q: &Value| {
+                    let bit = if matches!(q, Value::Bool(true)) { 2 } else { 1 };
+                    bound[0] & bit != 0
+                })),
+                component_id: String::new(),
+                version: 0,
+            },
+        )
+        .unwrap()
+        .build();
+    let path = tmp("opclass_bool.jed");
+    create_file(
+        &path,
+        env.clone(),
+        &[
+            "CREATE TABLE y (id i64 PRIMARY KEY, v yes)",
+            "INSERT INTO y VALUES (1, 'true'), (2, 'false'), (3, 'true')",
+            "CREATE INDEX y_v ON y USING gist (v)",
+        ],
+    );
+    let mut db = open_file(&path, env);
+    assert_eq!(
+        ints(&mut db, "SELECT id FROM y WHERE v ~= true ORDER BY id"),
+        [1, 3]
+    );
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty(), "leaf_key never called");
+    for k in seen.iter() {
+        assert!(
+            k.len() == 1 && k[0] <= 1,
+            "leaf_key saw {k:x?}, want one key byte 0 or 1"
+        );
+    }
+    drop(db);
+    remove_db(&path);
+}

@@ -44,7 +44,7 @@
 > element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
 > (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
 > input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
-> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`), and 7b (format v85) and 7c (format v86) are built in Go (2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`), and 7b (format v85) and 7c (format v86) are built in every core (2026-12-11; the sim's `host_persisted_generic` and `host_int_gist` knobs are on in `ddl-churn`).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -763,7 +763,7 @@ so.
 4. **Generic host functions in an index or `CHECK`.** A recorded dependency names the function's
    exact signature by type codes (format v31), which a family, polymorphic or container slot has
    none of, so step 3a makes such a call `0A000` there. Recording the slot spellings lifts it. S–M,
-   a format change. *§7 step 7b, format v85; built in Go.*
+   a format change. *§7 step 7b, format v85; built in every core.*
 
 ### 3.8 Consistency fixes, independent of everything else
 
@@ -3541,7 +3541,23 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      the old one until they port. Unit tests `host_generic_deps_test.go` (reopen matching, stale by
      version, component and slots, missing, the rebuilds, `integrityCheck`) and the golden's
      integrity skips. The sim's `host_persisted_generic` knob (off until Rust and TypeScript port).
-     Rust and TypeScript not yet built.
+   - **Built (TypeScript) (2026-12-11).** As Go. `HostFuncDep` gains `argSpellings` and
+     `resultSpelling`; `depSpellings`, `depArgName` and `depSigMatches` (host_signature.ts) are Go's,
+     and every dependency check — `hostDepMatches`, `staleHostDep`, `integrityCheck`'s
+     `hostDepsMissing` — matches a registration by them. The golden is byte-identical to Go's v85
+     bytes on write and reads back; unit tests `host_generic_deps.test.ts` mirror Go's, and the
+     golden's integrity skips are listed.
+     Bench (TypeScript harness, ×5 alternating against the prior tree): the generated-column, domain
+     and index-key lanes and `createMemory` are within ±3.5%, noise.
+   - **Built (Rust) (2026-12-11; the last core).** As Go. `HostFuncDep` gains `arg_spellings` and
+     `result_spelling`; `GenericSig::dep_spellings`, `dep_arg_name` and `dep_sig_matches`
+     (host_signature.rs) are Go's, and every dependency check — `host_dep_matches`, `stale_host_dep`
+     (through `Registry::resolve_dep`), `integrity_check`'s — matches a registration by them. The
+     golden is byte-identical to Go's v85 bytes on write and reads back; unit tests
+     `tests/host_generic_deps.rs` mirror Go's, and the golden's integrity skips are listed. Bench
+     (×5 alternating against the prior tree): the generated-column and index-key lanes and
+     `create_memory` are within ±2.2%, noise. The sim's `host_persisted_generic` knob is on in
+     `ddl-churn`.
 
    **7c. Opclass dependencies; integer- and `bool`-class GiST opclasses** (§3.4 item 7, first part;
    format v86). A host GiST opclass is a registration outside the reserved component, so by D5 an
@@ -3568,7 +3584,29 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      its own capability `host.int_gist_opclass`; `host_type_api_test.go`'s two `0A000`
      registrations now succeed; unit tests `host_opclass_deps_test.go` (reopen matching; stale by
      version, component and name; `REINDEX`; a `bool`-class opclass's key byte). The sim is unchanged:
-     `host_inet`'s `inet_ops` indexes carry the list under faults. Rust and TypeScript not yet built.
+     `host_inet`'s `inet_ops` indexes carry the list under faults.
+   - **Built (TypeScript) (2026-12-11).** As Go. `HostGistOpclassSpec` gains `componentId?` and
+     `version?`, `IndexDef.opclassDeps` is the list (`gistOpclassDeps` collects it at `CREATE INDEX`,
+     an `EXCLUDE`'s backing index and `REINDEX`; `verifyOpclassDeps` checks it in `resolveIndex`, the
+     GiST bound planner and `integrityCheck`), and `hostGistBody` hands an integer- or `bool`-class
+     value's key bytes to `leafKey`. TypeScript had the same gather bug (a non-host query treated as
+     NULL), fixed alike. `host_inet_table.jed` is byte-identical on write; unit tests
+     `host_opclass_deps.test.ts` mirror Go's, and `host_types.test.ts`'s two `0A000` registrations
+     now succeed (a `bool` type-directory entry with `own_gist` now decodes).
+     Bench (×5 alternating): `inet_ops` select +0.9%, `inet` write −2.7%, `range_ops` select +0.3%,
+     noise.
+   - **Built (Rust) (2026-12-11; the last core).** As Go. `HostGistOpclass` gains `component_id`
+     and `version`, `IndexDef::opclass_deps` is the list (`gist_opclass_deps` collects it at
+     `CREATE INDEX`, an `EXCLUDE`'s backing index and `REINDEX`; `verify_opclass_deps` checks it in
+     index resolution, the GiST bound planner and `integrity_check`), and `gist_entries` hands an
+     integer- or `bool`-class value's key bytes (`encode_key_value`) to `leaf_key`. Rust had the same
+     gather bug (a non-host query treated as NULL), fixed alike. `host_inet_table.jed` is
+     byte-identical on write; unit tests `tests/host_opclass_deps.rs` mirror Go's, and
+     `tests/host_types.rs`'s two `0A000` registrations now succeed. Probes against the prior tree
+     (its version set to 86): identical results and plans; the files differ only in the catalog leaf
+     holding a table whose `inet_ops` indexes now record their opclass, and the checksums over it.
+     Bench (×5 alternating): `inet_ops` select 0.0%, `inet` write −2.0%, `range_ops` select −0.7%,
+     noise. The sim's `host_int_gist` knob is on in `ddl-churn`.
 
    **7d. `EXCLUDE` with a host operator; `=` in a host GiST opclass** (§3.7 item 2, §3.4 item 7;
    format v87). An exclusion element over a column whose type has its own GiST opclass may name

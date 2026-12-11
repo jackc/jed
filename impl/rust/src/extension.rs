@@ -2160,6 +2160,16 @@ impl ExtensionRegistry {
         })
     }
 
+    /// The registered function a persisted dependency names: its name and signature, a generic
+    /// function's slots by spelling (builtin-registration.md §7 step 7b). `None` when none is
+    /// registered.
+    pub(crate) fn resolve_dep(&self, dep: &crate::catalog::HostFuncDep) -> Option<usize> {
+        self.functions_named(&dep.name).iter().copied().find(|&id| {
+            let f = &self.functions[id];
+            f.scalar() && crate::executor::dep_sig_matches(dep, f)
+        })
+    }
+
     /// Whether a registered function of this name may take a call of `n` arguments: its parameter
     /// count, or fewer down to its defaults, or more into its variadic parameter (extensibility.md
     /// §4.2.7) — a host candidate of the argument-coercion pass (spec/design/arg-coercion.md §4.2).

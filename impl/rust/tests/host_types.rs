@@ -337,6 +337,8 @@ fn host_type_registration_errors() {
     }
 
     let opclass = |name: &str, with_union: bool, operators: &[(&str, &str)]| HostGistOpclass {
+        component_id: String::new(),
+        version: 0,
         name: name.to_string(),
         operators: operators
             .iter()
@@ -811,22 +813,23 @@ fn host_type_class_registration() {
             "bytes({n})"
         );
     }
-    // A GiST opclass on an integer-class type is a follow-on.
+    // An integer-class type may register a GiST opclass, whose routines see its key bytes
+    // (builtin-registration.md §7 step 7c).
     let b = Environment::builder()
         .register_type(num_type("num", HostIntClass::Int16))
         .unwrap();
     let op = HostGistOpclass {
+        component_id: String::new(),
+        version: 0,
         name: "num_ops".to_string(),
         operators: Vec::new(),
         leaf_key: Some(Arc::new(|b: &[u8]| b.to_vec())),
         union: Some(Arc::new(|a: &[u8], _: &[u8]| a.to_vec())),
         consistent: Some(Arc::new(|_: &[u8], _: &str, _: &Value| true)),
     };
-    assert_eq!(
-        state_of(b.clone().register_gist_opclass("num", op)),
-        "0A000",
-        "register_gist_opclass on int16"
-    );
+    if let Err(e) = b.clone().register_gist_opclass("num", op) {
+        panic!("register_gist_opclass on int16: {}", e.message);
+    }
     // Values the class cannot hold.
     let ty = num_type("n16", HostIntClass::Int16);
     let h = ty.handle();
@@ -1856,20 +1859,19 @@ fn host_type_bool_class() {
         .unwrap()
         .register_type(num_type("ti", HostIntClass::Int64))
         .unwrap();
-    // A GiST opclass on a bool-class type is a follow-on, as on an integer class: it takes the
-    // scalar `=` opclass.
+    // A bool-class type may register a GiST opclass, as an integer-class one may (§7 step 7c).
     let op = HostGistOpclass {
+        component_id: String::new(),
+        version: 0,
         name: "tb_ops".to_string(),
         operators: Vec::new(),
         leaf_key: Some(Arc::new(|b: &[u8]| b.to_vec())),
         union: Some(Arc::new(|a: &[u8], _: &[u8]| a.to_vec())),
         consistent: Some(Arc::new(|_: &[u8], _: &str, _: &Value| true)),
     };
-    assert_eq!(
-        state_of(b.clone().register_gist_opclass("tb", op)),
-        "0A000",
-        "register_gist_opclass on bool"
-    );
+    if let Err(e) = b.clone().register_gist_opclass("tb", op) {
+        panic!("register_gist_opclass on bool: {}", e.message);
+    }
     let db = Database::create_memory(MemoryOptions {
         environment: b.build(),
         page_size: 256,
@@ -3189,6 +3191,8 @@ fn host_type_class_rule() {
         .register_type(cr_type(Some(cr_rule)))
         .unwrap();
     let op = HostGistOpclass {
+        component_id: String::new(),
+        version: 0,
         name: "cr_ops".to_string(),
         operators: Vec::new(),
         leaf_key: None,

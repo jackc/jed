@@ -17,7 +17,9 @@
 # values beside the registered int64, and celsius / money2(8,2) / lapse(1) / doc / tod / celsius[]
 # columns store the built-in values of the float64, decimal, interval and jsonb classes and time_io's
 # 24:00:00 (format v83), and stored generated columns over i64_plus / shout and hpos columns, whose
-# domain check calls i64_plus, record their host-function dependency lists (format v84). Boolean and
+# domain check calls i64_plus, record their host-function dependency lists (format v84), those over
+# the generic fam_double / first_elem / fam_max and hgen columns naming slots by spelling (format
+# v85), and band64 columns GiST-indexed with band_ops record the opclass (format v86). Boolean and
 # flag columns, and
 # now and then a table of nothing else, store one bit per value (format v72, kind 7). Columns are
 # added and dropped, so types enter and leave the file's type directory (format v74) and the types
@@ -39,6 +41,8 @@ host_layouts = 1
 host_class_rule = 1
 host_class_lanes = 1
 host_persisted = 1
+host_persisted_generic = 1
+host_int_gist = 1
 jsonpath = 1
 bool = 250
 generated = 1

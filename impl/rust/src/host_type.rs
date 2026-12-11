@@ -878,6 +878,12 @@ pub struct HostGistOpclass {
     pub union: Option<HostGistUnion>,
     /// Whether a row under a bound could satisfy `value SYMBOL query`. Required.
     pub consistent: Option<HostGistConsistent>,
+    /// The identity of the opclass's routines, which a GiST index over it records
+    /// (builtin-registration.md §7 step 7c): a reopen under another identity or version makes the
+    /// index unusable until REINDEX. Empty takes the type's own component.
+    pub component_id: String,
+    /// The routines' version; 0 takes the type's own.
+    pub version: u32,
 }
 
 /// Where a registered host cast applies (spec/design/host-types.md §5.2). Ordered by reach: an
@@ -1572,9 +1578,22 @@ impl std::fmt::Debug for HostEntry {
     }
 }
 
+/// Whether a host type of layout class `c` may register its own GiST opclass (host-types.md §7;
+/// builtin-registration.md §7 step 7c): the bytes classes, whose routines see the stored body, and
+/// the integer and bool classes, whose routines see the class's key bytes.
+pub(crate) fn host_gist_class(c: LayoutClass) -> bool {
+    matches!(
+        c,
+        LayoutClass::Varbytes | LayoutClass::Bytes | LayoutClass::Bool
+    ) || crate::layout::class_info(c).integer
+}
+
 /// A resolved host GiST opclass.
 pub struct HostGistEntry {
     pub(crate) name: String,
+    /// The opclass's identity, recorded by a GiST index over it (builtin-registration.md §7 step 7c).
+    pub(crate) component_id: String,
+    pub(crate) version: u32,
     pub(crate) ops: Vec<(String, SigType)>,
     pub(crate) leaf_key: Option<HostGistLeafKey>,
     pub(crate) union: HostGistUnion,
@@ -1640,6 +1659,8 @@ pub(crate) fn missing_host_gist() -> Arc<HostGistEntry> {
         .get_or_init(|| {
             Arc::new(HostGistEntry {
                 name: String::new(),
+                component_id: String::new(),
+                version: 0,
                 ops: Vec::new(),
                 leaf_key: None,
                 union: Arc::new(|_: &[u8], _: &[u8]| Vec::new()),
@@ -4379,9 +4400,10 @@ impl HostTypeRegistry {
                 ),
             ));
         }
-        if !matches!(e.class(), LayoutClass::Varbytes | LayoutClass::Bytes) {
-            // A type of any class but the bytes classes has the scalar `=` opclass of its class, if
-            // any, instead (host-types.md §7, a follow-on): its bound bytes are its class's key.
+        if !host_gist_class(e.class()) {
+            // A type of another class has the scalar `=` opclass of its class, if any, instead
+            // (host-types.md §7): only the bytes, integer and bool classes take an opclass of
+            // their own.
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
                 format!(
@@ -4425,8 +4447,20 @@ impl HostTypeRegistry {
             ops.push((o.symbol.clone(), right));
         }
         let mut copy = e.copy();
+        let component_id = if op.component_id.is_empty() {
+            e.component_id.clone()
+        } else {
+            op.component_id
+        };
+        let version = if op.version == 0 {
+            e.version
+        } else {
+            op.version
+        };
         copy.gist = Some(Arc::new(HostGistEntry {
             name: op.name,
+            component_id,
+            version,
             ops,
             leaf_key: op.leaf_key,
             union,
@@ -5620,6 +5654,8 @@ mod tests {
         );
         assert_eq!(reg(HostType::new_codec("isodate", "", "date_io")), "22023");
         let op = HostGistOpclass {
+            component_id: String::new(),
+            version: 0,
             name: "u".into(),
             operators: Vec::new(),
             leaf_key: None,

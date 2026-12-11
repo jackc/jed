@@ -434,6 +434,8 @@ fn component_inet_owns_its_types() {
         code(b.clone().register_gist_opclass(
             "cidr",
             jed::HostGistOpclass {
+                component_id: String::new(),
+                version: 0,
                 name: "x".into(),
                 operators: Vec::new(),
                 leaf_key: None,

@@ -610,13 +610,11 @@ fn decode_type_dir_entry(name: String, body: &[u8]) -> Result<(DirIdent, Vec<Dir
         ));
     }
     let kind = flags & HOST_KIND_MASK;
-    // The own-GiST flag is valid only on the bytes classes (format v83): every other class has its
-    // scalar `=` opclass, if any (host-types.md §7).
-    let bytes_class = matches!(
-        crate::layout::class_of_code(code),
-        Some(LayoutClass::Bytes | LayoutClass::Varbytes)
-    );
-    if flags & 0x80 != 0 || !kind_ok(kind, code) || (flags & HOST_FLAG_GIST != 0 && !bytes_class) {
+    // The own-GiST flag is valid only on the bytes, integer and bool classes (format v86): every
+    // other class has its scalar `=` opclass, if any (host-types.md §7).
+    let gist_class =
+        crate::layout::class_of_code(code).is_some_and(crate::host_type::host_gist_class);
+    if flags & 0x80 != 0 || !kind_ok(kind, code) || (flags & HOST_FLAG_GIST != 0 && !gist_class) {
         return Err(bad("invalid flags"));
     }
     let mut pairs: Vec<DirPair> = Vec::new();
@@ -1066,6 +1064,10 @@ mod tests {
             (ident(bytes, 4, HOST_FLAG_GIST), vec![]),
             (ident(int32, 0, 0), vec![pair(2, int64, 0)]),
             (ident(boolean, 0, 0), vec![]),
+            // An integer or bool class may own a GiST opclass (format v86, §7 step 7c).
+            (ident(int64, 0, HOST_FLAG_GIST), vec![]),
+            (ident(boolean, 0, HOST_FLAG_GIST), vec![]),
+            (ident(6, 0, 0), vec![]),
             (
                 ident(varbytes, 0, 0),
                 vec![pair(4, bytes, 4), pair(16, bytes, 16)],
@@ -1090,17 +1092,19 @@ mod tests {
             bad(flags_at(&vb, &[], flags), &format!("flags {flags:#04x}"));
         }
         for code in [int64, boolean] {
-            for kind in [
-                HOST_KIND_CUSTOM_KEY,
-                HOST_KIND_NOT_COMPARABLE,
-                HOST_FLAG_GIST,
-            ] {
+            for kind in [HOST_KIND_CUSTOM_KEY, HOST_KIND_NOT_COMPARABLE] {
                 bad(
                     flags_at(&ident(code, 0, 0), &[], kind),
                     &format!("class {code} flags {kind:#04x}"),
                 );
             }
         }
+        // A float class has the scalar `=` opclass, never its own.
+        let float64 = 6u8;
+        bad(
+            flags_at(&ident(float64, 0, 0), &[], HOST_FLAG_GIST),
+            "class float64 own GiST",
+        );
         let mut unknown = type_dir_entry_body(&vb, &[]);
         unknown[2 + 6 + 4] = 0xEE;
         bad(unknown, "an unknown class");

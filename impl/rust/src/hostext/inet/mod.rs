@@ -132,6 +132,9 @@ fn register_all(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
                 leaf_key: Some(Arc::new(leaf_key)),
                 union: Some(Arc::new(union)),
                 consistent: Some(Arc::new(consistent)),
+                // The type's own identity (builtin-registration.md §7 step 7c).
+                component_id: String::new(),
+                version: 0,
             },
         )?;
     }

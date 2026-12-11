@@ -60,8 +60,8 @@ module SimGen
     "gin" => 0,          # GIN (format v64): `i32[]` columns holding `{}`, NULL and element arrays, GIN-indexed
     "generated" => 0,    # generated columns (format v55/v62): stored and virtual columns over id, created and added, never written
     "host_persisted" => 0, # host functions in persisted expressions (format v84): stored generated columns over the layouts extension's i64_plus / shout and an `hpos` domain whose check calls i64_plus, in main, created and added
-    "host_persisted_generic" => 0, # generic host functions in persisted expressions (format v85): stored generated columns over the layouts extension's fam_double / first_elem / fam_max (family, polymorphic and container slots) and an `hgen` domain whose check calls fam_max, in main, created and added; Go only until Rust and TS port step 7b
-    "host_int_gist" => 0, # integer-class host GiST opclasses (format v86): `band64` columns of the layouts extension in main, created, added, updated and GiST-indexed with its own `band_ops` (whole, partial and multi-column), so the index's recorded opclass and host bounds over key bytes ride the table entry and the tree; Go only until Rust and TS port step 7c
+    "host_persisted_generic" => 0, # generic host functions in persisted expressions (format v85): stored generated columns over the layouts extension's fam_double / first_elem / fam_max (family, polymorphic and container slots) and an `hgen` domain whose check calls fam_max, in main, created and added; on in ddl-churn
+    "host_int_gist" => 0, # integer-class host GiST opclasses (format v86): `band64` columns of the layouts extension in main, created, added, updated and GiST-indexed with its own `band_ops` (whole, partial and multi-column), so the index's recorded opclass and host bounds over key bytes ride the table entry and the tree; on in ddl-churn
     "replay_after_commit" => 0, # S13: the permille chance an encrypted trace replays right after a commit
     "steps" => 300,
     "max_tables" => 3,

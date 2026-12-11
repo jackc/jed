@@ -479,8 +479,10 @@ impl Engine {
             strats.push(comp.strategy);
             match (comp.strategy, qv) {
                 (_, Value::Null) => matches_nothing = true,
-                // A host opclass (host-types.md §7.2): the operator symbol and the query value.
-                (GistStrategy::Host, v @ Value::Host(_)) => {
+                // A host opclass (host-types.md §7.2): the operator symbol and the query value, of
+                // the operator's right type — a host or a built-in one (`band64 ~= i64`,
+                // builtin-registration.md §7 step 7c).
+                (GistStrategy::Host, v) => {
                     let (_, symbol) = comp
                         .host
                         .as_ref()
@@ -490,7 +492,6 @@ impl Engine {
                         query: v,
                     });
                 }
-                (GistStrategy::Host, _) => matches_nothing = true,
                 // A constant the column use's class cannot hold equals no key (layout-classes.md
                 // §13.7 7i item 6), as a NULL one.
                 (GistStrategy::Equal, Value::Host(h))
