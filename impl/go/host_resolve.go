@@ -1666,6 +1666,11 @@ func gistHostMatch(_ *hostRegistry, filter *rExpr, colGlobal int, g *hostGistEnt
 	if filter.kind != reHostFunc || !filter.hostOp || len(filter.sargs) != 2 || len(filter.hostArgs) != 2 {
 		return nil, "", false
 	}
+	// GiST skips NULL keys and probes, and can skip calls on rejected rows.
+	// Check the actual call even when using its commutator's strategy.
+	if filter.hostFn == nil || !filter.hostFn.strict || filter.hostVolatile {
+		return nil, "", false
+	}
 	if isColumn(filter.sargs[0], colGlobal) && rexprIsConstant(filter.sargs[1]) &&
 		g.accelerates(filter.cText, filter.hostArgs[1]) {
 		return filter.sargs[1], filter.cText, true

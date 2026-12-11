@@ -1,0 +1,43 @@
+# Declaring a strategy does not authorize a host GiST probe for a non-strict or
+# volatile call. Check the actual call even if its commutator is safe.
+# requires: host.types, host.operators, host.operator_facts, host.int_gist_opclass, ddl.create_table, ddl.primary_key, ddl.gist_index, query.gist_scan, query.select, query.explain, query.set_returning, query.order_by, query.aggregates, dml.insert, dml.insert_multi_row, dml.insert_select, cast.explicit, types.i32, types.i64
+# load-extension: layouts
+
+statement ok
+CREATE TABLE b (id i32 PRIMARY KEY, v band64)
+
+statement ok
+INSERT INTO b VALUES (1, NULL), (2, '#15')
+
+statement ok
+INSERT INTO b SELECT g, band64(g * 7) FROM generate_series(100, 400) AS s(g)
+
+statement ok
+CREATE INDEX b_v ON b USING gist(v)
+
+# An omitted NULL key and a NULL query operand can both match.
+query I nosort
+SELECT id FROM b WHERE v ~# 1 ORDER BY id
+----
+1
+2
+
+query I nosort
+SELECT count(*) FROM b WHERE v ~# NULL::i64
+----
+303
+
+# The volatile operator ~% commutes to the immutable strategy ~=.
+query T nosort
+EXPLAIN SELECT id FROM b WHERE 1 ~% v
+----
+0
+Filter
+conjuncts=1
+101
+708
+1
+Scan b
+Full scan; touched=2
+303
+304

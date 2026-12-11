@@ -2518,10 +2518,14 @@ pub(crate) fn gist_host_match<'e>(
             }
             None
         }
+        // GiST skips NULL keys and probes, and can skip calls on rejected rows.
+        // Check the actual call even when using its commutator's strategy.
         RExpr::HostFunc {
             name,
             args,
             op: Some(op),
+            strict: true,
+            volatile: false,
             ..
         } if args.len() == 2 => {
             if is_column(&args[0], col_global)

@@ -1693,12 +1693,44 @@ function registerBand(b: EnvironmentBuilder): void {
   });
   b.registerCast({ source: "i64", target: "band64", function: "band64", context: "assignment" });
   b.registerOperator({ symbol: "~=", function: "band_has", left: "band64", right: "i64" });
+  // A NULL-accepting strategy and a volatile commuted call exercise probe eligibility.
+  b.registerFunction({
+    name: "band_or_null",
+    argTypes: ["band64", "i64"],
+    result: "bool",
+    kernel: (_ctx, args) =>
+      boolValue(
+        args[0]!.kind === "null" ||
+          args[1]!.kind === "null" ||
+          bandOf(hostIntArg(args[0]!)) === intArg(args[1]!),
+      ),
+    strict: false,
+    volatility: "immutable",
+    componentId: componentOf("band_or_null", ["band64", "i64"]),
+  });
+  b.registerOperator({ symbol: "~#", function: "band_or_null", left: "band64", right: "i64" });
+  b.registerFunction({
+    name: "band_volatile",
+    argTypes: ["i64", "band64"],
+    result: "bool",
+    kernel: (_ctx, args) => boolValue(bandOf(hostIntArg(args[1]!)) === intArg(args[0]!)),
+    volatility: "volatile",
+    componentId: componentOf("band_volatile", ["i64", "band64"]),
+  });
+  b.registerOperator({
+    symbol: "~%",
+    function: "band_volatile",
+    left: "i64",
+    right: "band64",
+    commutator: "~=",
+  });
   b.registerGistOpclass("band64", {
     name: "band_ops",
     // `=` is the type's own equality (builtin-registration.md §7 step 7d), so `b = q` and
     // EXCLUDE … (b WITH =) take the opclass.
     operators: [
       { symbol: "~=", right: "i64" },
+      { symbol: "~#", right: "i64" },
       { symbol: "=", right: "band64" },
     ],
     // A leaf's bound is [v, v]: its key twice.

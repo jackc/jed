@@ -2527,9 +2527,13 @@ export function gistHostMatch(
     }
     return null;
   }
+  // GiST skips NULL keys and probes, and can skip calls on rejected rows.
+  // Check the actual call even when using its commutator's strategy.
   if (
     filter.kind === "hostFunc" &&
     filter.op &&
+    filter.strict &&
+    !filter.volatile &&
     filter.args.length === 2 &&
     filter.argTypes.length === 2
   ) {

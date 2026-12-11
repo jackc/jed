@@ -1623,6 +1623,41 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         CastContext::Assignment,
     ))?;
     b = b.register_operator(HostOperator::new("~=", "band_has", "band64", "i64"))?;
+    // A NULL-accepting strategy and a volatile commuted call exercise probe eligibility.
+    b = b.register_function(
+        HostFunction::new(
+            "band_or_null",
+            vec!["band64", "i64"],
+            "boolean",
+            Box::new(|_ctx, args| {
+                if matches!(args[0], Value::Null) || matches!(args[1], Value::Null) {
+                    return Ok(Value::Bool(true));
+                }
+                let v = args[0].as_host_int().unwrap_or_default();
+                Ok(Value::Bool(band_of(v) == int_arg(&args[1])))
+            }),
+        )
+        .strict(false)
+        .volatility(Volatility::Immutable)
+        .component_id(component_of("band_or_null", &["band64", "i64"])),
+    )?;
+    b = b.register_operator(HostOperator::new("~#", "band_or_null", "band64", "i64"))?;
+    b = b.register_function(
+        HostFunction::new(
+            "band_volatile",
+            vec!["i64", "band64"],
+            "boolean",
+            Box::new(|_ctx, args| {
+                let v = args[1].as_host_int().unwrap_or_default();
+                Ok(Value::Bool(band_of(v) == int_arg(&args[0])))
+            }),
+        )
+        .volatility(Volatility::Volatile)
+        .component_id(component_of("band_volatile", &["i64", "band64"])),
+    )?;
+    b = b.register_operator(
+        HostOperator::new("~%", "band_volatile", "i64", "band64").commutator("~="),
+    )?;
     b.register_gist_opclass(
         "band64",
         crate::HostGistOpclass {
@@ -1632,6 +1667,10 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             operators: vec![
                 crate::HostGistOperator {
                     symbol: "~=".to_string(),
+                    right: "i64".to_string(),
+                },
+                crate::HostGistOperator {
+                    symbol: "~#".to_string(),
                     right: "i64".to_string(),
                 },
                 crate::HostGistOperator {

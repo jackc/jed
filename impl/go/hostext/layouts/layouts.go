@@ -1212,11 +1212,43 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 	if err := b.RegisterOperator(jed.NewHostOperator("~=", "band_has", "band64", "i64")); err != nil {
 		return err
 	}
+	// A NULL-accepting strategy and a volatile commuted call exercise probe eligibility.
+	orNull := jed.NewHostFunction("band_or_null", []string{"band64", "i64"}, "boolean",
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			if args[0].IsNull() || args[1].IsNull() {
+				return jed.BoolValue(true), nil
+			}
+			v, _ := args[0].HostInt()
+			return jed.BoolValue(bandOf(v) == intArg(args[1])), nil
+		}).WithStrict(false).WithVolatility(jed.VolatilityImmutable).
+		WithComponentID(componentOf("band_or_null", []string{"band64", "i64"}))
+	if err := b.RegisterFunction(orNull); err != nil {
+		return err
+	}
+	if err := b.RegisterOperator(jed.NewHostOperator("~#", "band_or_null", "band64", "i64")); err != nil {
+		return err
+	}
+	volatile := jed.NewHostFunction("band_volatile", []string{"i64", "band64"}, "boolean",
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			v, _ := args[1].HostInt()
+			return jed.BoolValue(bandOf(v) == intArg(args[0])), nil
+		}).WithVolatility(jed.VolatilityVolatile).
+		WithComponentID(componentOf("band_volatile", []string{"i64", "band64"}))
+	if err := b.RegisterFunction(volatile); err != nil {
+		return err
+	}
+	if err := b.RegisterOperator(jed.NewHostOperator("~%", "band_volatile", "i64", "band64").WithCommutator("~=")); err != nil {
+		return err
+	}
 	return b.RegisterGistOpclass("band64", &jed.HostGistOpclass{
 		Name: "band_ops",
 		// `=` is the type's own equality (builtin-registration.md §7 step 7d), so `b = q` and
 		// EXCLUDE … (b WITH =) take the opclass.
-		Operators: []jed.HostGistOperator{{Symbol: "~=", Right: "i64"}, {Symbol: "=", Right: "band64"}},
+		Operators: []jed.HostGistOperator{
+			{Symbol: "~=", Right: "i64"},
+			{Symbol: "~#", Right: "i64"},
+			{Symbol: "=", Right: "band64"},
+		},
 		// A leaf's bound is [v, v]: its key twice.
 		LeafKey: func(key []byte) []byte { return append(append([]byte(nil), key...), key...) },
 		Union: func(a, c []byte) []byte {

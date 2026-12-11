@@ -1066,7 +1066,10 @@ host's obligation, which inet_ops meets (a union is a common prefix).
 A conjunct `col SYMBOL q` of a `WHERE` (an AND-chain conjunct, as for range_ops) is a **host GiST
 bound** when `col` is a bare column of a GiST index key whose type's opclass lists
 `(SYMBOL, right_type)`, the conjunct resolved to that host operator with `col` as its left operand
-uncast, and `q` is a constant or parameter as [gin.md §6](gin.md) defines one. The gather descends
+uncast, and `q` is a constant or parameter as [gin.md §6](gin.md) defines one. The operator
+invoked by the query must be **strict and non-volatile**, including when a commutator supplies
+the strategy. GiST omits NULL keys, skips NULL probes and may discard rows without evaluating
+the operator. Other registered operators remain callable in SQL. The gather descends
 the resident tree with `consistent`, fetches candidates in storage-key order, and rechecks the full
 `WHERE`. It serves `SELECT` and GiST-bounded `UPDATE`/`DELETE`, partial GiST indexes (§5.1 of
 gist.md), and a multi-column GiST index whose every column is constrained (gist.md §5.2, a host
@@ -1411,7 +1414,10 @@ q`), the assignment cast `i64 → band64` (via `band64`), the operator `~= (band
 `band_has`, and the GiST opclass `band_ops` listing `(~=, i64)`: a leaf bound is the value's 8 key
 bytes twice (`[v, v]`), `union` the bytewise least first half and greatest second half, and
 `consistent(bound, ~=, q)` holds when `floor(min / 10) ≤ q ≤ floor(max / 10)` (corpus
-`types/host_int_gist_opclass_jed.test`).
+`types/host_int_gist_opclass_jed.test`). The same opclass lists `~# (band64, i64)` via
+`band_or_null`, which also accepts either operand being NULL. The volatile operator
+`~% (i64, band64)` via `band_volatile` commutes to `~=`. Neither qualifies for a probe
+(`query/host_gist_operator_safety_jed.test`).
 
 Two `varbytes` types exercise §2.3's kinds:
 
