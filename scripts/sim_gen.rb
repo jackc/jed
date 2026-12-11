@@ -62,6 +62,7 @@ module SimGen
     "host_persisted" => 0, # host functions in persisted expressions (format v84): stored generated columns over the layouts extension's i64_plus / shout and an `hpos` domain whose check calls i64_plus, in main, created and added
     "host_persisted_generic" => 0, # generic host functions in persisted expressions (format v85): stored generated columns over the layouts extension's fam_double / first_elem / fam_max (family, polymorphic and container slots) and an `hgen` domain whose check calls fam_max, in main, created and added; on in ddl-churn
     "host_int_gist" => 0, # integer-class host GiST opclasses (format v86): `band64` columns of the layouts extension in main, created, added, updated and GiST-indexed with its own `band_ops` (whole, partial and multi-column), so the index's recorded opclass and host bounds over key bytes ride the table entry and the tree; on in ddl-churn
+    "host_gist_exclude" => 0, # EXCLUDE with a host operator (format v87): an inet / cidr / band64 column of main (the host_inet / host_int_gist knobs) sometimes gains `ALTER TABLE … ADD CONSTRAINT … EXCLUDE USING gist (id WITH =, col WITH &&)` (inet_ops) or `(id WITH =, col WITH =)` (band_ops' `=`) instead of an index — the key making a conflict impossible — so the exclusion's host operator and its backing index's recorded function ride the table entry and every write probes them under faults; Go only until Rust and TS port step 7d
     "replay_after_commit" => 0, # S13: the permille chance an encrypted trace replays right after a commit
     "steps" => 300,
     "max_tables" => 3,
@@ -1183,6 +1184,14 @@ module SimGen
       return if cols.empty?
 
       col, type, role = @rng.pick(cols)
+      # An exclusion over a host operator (builtin-registration.md §7 step 7d): inet_ops' `&&`, or
+      # band_ops' `=`, beside the key's `=`, so no two rows ever conflict (the generator cannot
+      # predict a 23P01, which would abort its transaction) while every write probes the host
+      # component. Not recorded as an index: its backing index goes with the constraint.
+      if @p["host_gist_exclude"].positive? && db_of(t.name) == "main" && %w[inet cidr band64].include?(type) && @rng.chance(500)
+        on("ALTER TABLE #{t.name} ADD CONSTRAINT #{fresh('xc')} EXCLUDE USING gist (id WITH =, #{col} WITH #{type == 'band64' ? '=' : '&&'})")
+        return
+      end
       am = { "i32range" => true, "inet" => true, "cidr" => true, "band64" => true, "i32[]" => :gin }[type]
       unique = role == :key && @rng.chance(500)
       name = fresh("ix")

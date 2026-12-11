@@ -44,7 +44,7 @@
 > element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
 > (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
 > input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
-> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`), and 7b (format v85) and 7c (format v86) are built in every core (2026-12-11; the sim's `host_persisted_generic` and `host_int_gist` knobs are on in `ddl-churn`).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`), and 7b (format v85) and 7c (format v86) are built in every core (2026-12-11; the sim's `host_persisted_generic` and `host_int_gist` knobs are on in `ddl-churn`), and 7d (format v87) is built in Go (2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -3619,6 +3619,31 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    one refuses writes). The exclusion probe is the GiST read's `consistent` descent with the
    always-recheck of the operator. Corpus over `inet` (`EXCLUDE USING gist (net inet_ops WITH
    &&)`, oracle-checkable), golden `host_exclude_table.jed`; port.
+   - **Built in Go (2026-12-11).** As planned. An exclusion element takes the CREATE INDEX opclass
+     name (`net inet_ops WITH &&`; another name `42704`). The operator resolves over (type, type) in
+     PostgreSQL's order: none `42883` *operator does not exist*; not its own commutator `42809`
+     *operator SYM(T,T) is not commutative*; not in the opclass `42809` *operator SYM(T,T) is not a
+     member of operator family "name"*. Its function is recorded under the `CHECK` rule (a component
+     identity, `42P17`; no volatility gate); the type's `=` records nothing. A host opclass lists `=`
+     as `{Symbol: "=", Right: <the type>}` on a type with equality (else `42883` at registration),
+     and a `col = q` conjunct then reads the index. Each write resolves the element's operator as
+     `col SYM col` and compares its function with the recorded one (`XX002` while stale, refused
+     before any mutation; `integrityCheck` skips the constraint and its backing index as
+     `missing_host_function`; `REINDEX` of the backing index re-records it). The probe's candidates
+     are rechecked in storage-key order, so the least confirmed one is the Detail's conflict. A whole
+     GiST index may carry the v31 list only when it backs such an exclusion (format.md v87). `ALTER
+     COLUMN … TYPE` of an element column re-resolves the element under the new type and re-records
+     the backing index's functions; it also re-records the opclass list of any GiST index keying the
+     column, which 7c had left stale. Corpus `query/host_inet_exclude.test` (oracle-comparable over
+     `inet_ops`' `&&`) and `types/host_gist_exclude_jed.test` (the omitted opclass name, a host
+     element beside a built-in one, `REINDEX`, `jed_constraints`, layouts' `band_ops` gaining
+     band64's `=`), both under the capability `host.gist_exclude`; `query/host_inet_gist_jed.test`
+     drops its `0A000` record. Unit tests `host_exclude_test.go` (a lossy Consistent rechecked, the
+     registration and resolution errors, reopen stale by version, `REINDEX`, the retype) and the
+     golden's write and read tests. The sim's `host_gist_exclude` knob (off until Rust and TypeScript
+     port) adds `EXCLUDE USING gist (id WITH =, col WITH &&)` (or `=` over `band64`). The inet
+     extension's `inet_ops` does not list `=` (PostgreSQL's does), unchanged. Rust and TypeScript
+     not yet built.
 
    **7e. Host GIN opclasses** (§3.4 item 7; format v88). `RegisterGinOpclass(type,
    HostGinOpclass{Name, ComponentID, Version, Operators, ExtractValue, ExtractQuery})`,

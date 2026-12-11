@@ -446,7 +446,10 @@ EXCLUDE USING gist (room WITH =, during WITH &&)   -- no double-booking
 
 — forbids two rows with the same `room` *and* overlapping `during`; it needs the scalar `=`
 opclass (§6, GX2) for `room` and `range_ops` (§5, GX1) for `during`. A single-column range
-exclusion (`EXCLUDE USING gist (during WITH &&)`) needs only GX1.
+exclusion (`EXCLUDE USING gist (during WITH &&)`) needs only GX1. A column whose host type has a
+GiST opclass of its own takes any operator that opclass lists that is its own commutator, rechecked
+on every candidate ([host-types.md §7.2](host-types.md); format v87,
+[builtin-registration.md](builtin-registration.md) §7 step 7d).
 
 - **The NULL rule (PG-matched).** The WITH operators are strict; if any `expr_i` is NULL for a
   row, that element comparison is not TRUE, so the row **never conflicts** and is always accepted

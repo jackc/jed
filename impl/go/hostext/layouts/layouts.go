@@ -1161,7 +1161,7 @@ func register(b *jed.EnvironmentBuilder) error {
 // band64 is an int64-class type ("#n", as ord64) with a GiST operator class of its own
 // (builtin-registration.md §7 step 7c): `v ~= q` holds when v lies in band q, floor(v / 10) = q, and
 // band_ops bounds a subtree by the [min, max] of its values, whose routines read the class's key
-// bytes (big-endian, sign bit flipped).
+// bytes (big-endian, sign bit flipped). band_ops also lists the type's `=` (§7 step 7d).
 var band64 = jed.NewHostIntType("band64", ComponentID, jed.HostInt64, ordInput, ordOutput)
 
 // bandOf is floor(v / 10): monotonic, so a [min, max] bound holds every band between its ends'.
@@ -1209,8 +1209,10 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 		return err
 	}
 	return b.RegisterGistOpclass("band64", &jed.HostGistOpclass{
-		Name:      "band_ops",
-		Operators: []jed.HostGistOperator{{Symbol: "~=", Right: "i64"}},
+		Name: "band_ops",
+		// `=` is the type's own equality (builtin-registration.md §7 step 7d), so `b = q` and
+		// EXCLUDE … (b WITH =) take the opclass.
+		Operators: []jed.HostGistOperator{{Symbol: "~=", Right: "i64"}, {Symbol: "=", Right: "band64"}},
 		// A leaf's bound is [v, v]: its key twice.
 		LeafKey: func(key []byte) []byte { return append(append([]byte(nil), key...), key...) },
 		Union: func(a, c []byte) []byte {
@@ -1223,7 +1225,11 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 			}
 			return append(append([]byte(nil), lo...), hi...)
 		},
-		Consistent: func(bound []byte, _ string, q jed.Value) bool {
+		Consistent: func(bound []byte, symbol string, q jed.Value) bool {
+			if symbol == "=" {
+				v, _ := q.HostInt()
+				return bandKey(bound[:8]) <= v && v <= bandKey(bound[8:])
+			}
 			band := intArg(q)
 			return bandOf(bandKey(bound[:8])) <= band && band <= bandOf(bandKey(bound[8:]))
 		},

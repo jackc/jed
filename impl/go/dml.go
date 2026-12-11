@@ -416,6 +416,11 @@ func exclusionProbeQuery(columns []catColumn, exc exclusionConstraint, row store
 			return nil, nil, false, nil // NULL rule: exempt
 		}
 		switch el.Op {
+		case exclHost:
+			// A host opclass's operator (builtin-registration.md §7 step 7d): descend by its
+			// Consistent; every candidate is rechecked by evaluating the operator.
+			q = append(q, gistQuery{hostSym: el.Symbol, hostQ: v})
+			strats = append(strats, gistHost)
 		case exclOverlaps:
 			if v.rangeVal().Empty {
 				return nil, nil, false, nil // empty && anything is FALSE → exempt
@@ -439,8 +444,8 @@ func exclusionProbeQuery(columns []catColumn, exc exclusionConstraint, row store
 // holds only stored rows). A NULL in any excluded column of either row, or an empty range under &&
 // (rangeOverlaps of an empty range is FALSE), makes that element not-TRUE → no conflict. Returns true
 // only when EVERY element is definitely TRUE.
-func exclusionPairConflicts(columns []catColumn, exc exclusionConstraint, a, b storedRow) (bool, error) {
-	for _, el := range exc.Elements {
+func (db *engine) exclusionPairConflicts(columns []catColumn, chk *exclusionCheck, a, b storedRow) (bool, error) {
+	for i, el := range chk.exc.Elements {
 		ci := el.Column
 		va, err := residentValue(a[ci])
 		if err != nil {
@@ -455,6 +460,10 @@ func exclusionPairConflicts(columns []catColumn, exc exclusionConstraint, a, b s
 		}
 		var ok bool
 		switch el.Op {
+		case exclHost:
+			if ok, err = db.exclusionHostHolds(chk, i, va, vb); err != nil {
+				return false, err
+			}
 		case exclOverlaps:
 			ok = rangeOverlaps(va.rangeVal(), vb.rangeVal())
 		case exclEqual:
@@ -3082,6 +3091,108 @@ func (db *engine) fkChildVerdict(relation string, columns []catColumn, fk *forei
 type exclusionCheck struct {
 	exc    exclusionConstraint
 	rindex resolvedIndex
+	// table and ncols are the constrained table's name and column count; recheck[i] is element i's
+	// host operator (builtin-registration.md §7 step 7d) resolved over (its column, the synthetic
+	// column ncols), nil for a built-in element.
+	table   string
+	ncols   int
+	recheck []*rExpr
+}
+
+// newExclusionCheck resolves one exclusion constraint for a statement over its resolved backing
+// index (gist.md §7). A host operator element resolves its operator over (type, type) from the
+// current registry (a missing one is resolution's 42883) and verifies its function against the
+// backing index's recorded dependency (XX002 when its component or version changed: the
+// constraint refuses writes until REINDEX re-records it; builtin-registration.md §7 step 7d).
+func (db *engine) newExclusionCheck(table *catTable, exc exclusionConstraint, def *indexDef, rindex resolvedIndex) (*exclusionCheck, error) {
+	chk := &exclusionCheck{exc: exc, rindex: rindex, table: table.Name, ncols: len(table.Columns)}
+	for i, el := range exc.Elements {
+		if el.Op != exclHost {
+			continue
+		}
+		r, err := db.exclusionRecheck(table, def, exc.Name, el)
+		if err != nil {
+			return nil, err
+		}
+		if chk.recheck == nil {
+			chk.recheck = make([]*rExpr, len(exc.Elements))
+		}
+		chk.recheck[i] = r
+	}
+	return chk, nil
+}
+
+// exclusionRecheck resolves an exclHost element's operator as `col SYMBOL col` against the table,
+// then points its right operand at the synthetic column ncols, so one evaluation compares two
+// rows' values.
+func (db *engine) exclusionRecheck(table *catTable, def *indexDef, name string, el exclusionElement) (*rExpr, error) {
+	col := quoteIdentifier(table.Columns[el.Column].Name)
+	ast, err := parseExpression(col + " " + el.Symbol + " " + col)
+	if err != nil {
+		return nil, err
+	}
+	node, _, err := resolve(indexScope(db, table), ast, nil, &aggCtx{collecting: false}, &paramTypes{})
+	if err != nil {
+		return nil, err
+	}
+	var right **rExpr
+	switch {
+	case node.kind == reHostFunc && len(node.sargs) == 2:
+		hf := node.hostEntry(db.hostRegistry())
+		if !hostDepMatches(hf, def.HostDeps) {
+			return nil, newError(CollationVersionMismatch, "exclusion constraint "+name+" depends on host function "+
+				hostCallText(node, hf)+" whose registered component/version no longer matches the file; "+
+				"the constraint refuses writes until its index is rebuilt")
+		}
+		right = &node.sargs[1]
+	case node.kind == reCompare:
+		right = &node.rhs
+	}
+	if right == nil || *right == nil || (*right).kind != reColumn {
+		return nil, newError(DataCorrupted, "exclusion constraint "+name+" has an operator that does not resolve over its column")
+	}
+	moved := **right
+	moved.index = len(table.Columns)
+	*right = &moved
+	return node, nil
+}
+
+// exclusionHostHolds evaluates element i's host operator between two non-NULL values: true only
+// when it yields TRUE.
+func (db *engine) exclusionHostHolds(chk *exclusionCheck, i int, a, b Value) (bool, error) {
+	row := make(storedRow, chk.ncols+1)
+	row[chk.exc.Elements[i].Column] = a
+	row[chk.ncols] = b
+	env := db.indexMaintEnv()
+	return chk.recheck[i].evalFilter(row, env, env.exec.session.scratchMeter())
+}
+
+// exclusionRowConflicts reports whether a candidate stored row the GiST probe found conflicts with
+// the probing row on every host element, the recheck a host opclass's lossy Consistent needs (the
+// built-in elements' leaf match is exact).
+func (db *engine) exclusionRowConflicts(chk *exclusionCheck, other, row storedRow) (bool, error) {
+	for i, r := range chk.recheck {
+		if r == nil {
+			continue
+		}
+		ci := chk.exc.Elements[i].Column
+		a, err := residentValue(other[ci])
+		if err != nil {
+			return false, err
+		}
+		b, err := residentValue(row[ci])
+		if err != nil {
+			return false, err
+		}
+		if a.kind == ValNull || b.kind == ValNull {
+			return false, nil
+		}
+		ok, err := db.exclusionHostHolds(chk, i, a, b)
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // exclusionKey is a participating row's exclusion probe key (gist.md §7): the backing ordered
@@ -3092,16 +3203,18 @@ type exclusionKey struct {
 	prefix []byte
 	query  []gistQuery
 	strats []gistStrategy
+	// row is the probing row, for a host operator's recheck.
+	row storedRow
 }
 
 // exclusionKeysConflict reports whether two participating rows conflict under one exclusion
 // constraint, given their probe keys (gist.md §7): equal prefixes for a btree exclusion, the full
 // (expr_i op_i) conjunction for a GiST one.
-func exclusionKeysConflict(columns []catColumn, exc exclusionConstraint, ka exclusionKey, a storedRow, kb exclusionKey, b storedRow) (bool, error) {
+func (db *engine) exclusionKeysConflict(columns []catColumn, chk *exclusionCheck, ka exclusionKey, a storedRow, kb exclusionKey, b storedRow) (bool, error) {
 	if ka.btree && kb.btree {
 		return bytes.Equal(ka.prefix, kb.prefix), nil
 	}
-	return exclusionPairConflicts(columns, exc, a, b)
+	return db.exclusionPairConflicts(columns, chk, a, b)
 }
 
 // exclusionChecks resolves a table's EXCLUDE constraints for one statement (spec/design/gist.md
@@ -3125,7 +3238,11 @@ func (db *engine) exclusionChecks(table *catTable) ([]exclusionCheck, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, exclusionCheck{exc: exc, rindex: rindex})
+		chk, err := db.newExclusionCheck(table, exc, &table.Indexes[pos], rindex)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *chk)
 	}
 	return out, nil
 }
@@ -3158,7 +3275,7 @@ func (db *engine) exclusionKeyFor(chk *exclusionCheck, columns []catColumn, colT
 	if err != nil || !ok {
 		return exclusionKey{}, false, err
 	}
-	return exclusionKey{query: q, strats: strats}, true, nil
+	return exclusionKey{query: q, strats: strats, row: row}, true, nil
 }
 
 // exclusionStoredConflict returns the stored row a participating new row conflicts with under one
@@ -3204,8 +3321,33 @@ func (db *engine) exclusionConflictKey(dbScope *string, chk *exclusionCheck, key
 	}
 	if tree := db.lkpGistTree(chk.rindex.Name); tree != nil {
 		hits, _, _ := tree.search(key.query, key.strats)
-		hit, found := leastKey(hits, rewritten)
-		return hit, found, nil
+		if chk.recheck == nil {
+			hit, found := leastKey(hits, rewritten)
+			return hit, found, nil
+		}
+		// A host operator's Consistent may admit too much: the least candidate that the operator
+		// confirms is the conflict (builtin-registration.md §7 step 7d).
+		slices.SortFunc(hits, bytes.Compare)
+		store := db.lkpStoreScoped(dbScope, chk.table)
+		for _, hit := range hits {
+			if _, own := rewritten[string(hit)]; own {
+				continue
+			}
+			other, exists, err := store.Get(hit)
+			if err != nil {
+				return nil, false, err
+			}
+			if !exists {
+				return nil, false, newError(DataCorrupted, "an exclusion index entry references a stored row")
+			}
+			ok, err := db.exclusionRowConflicts(chk, other, key.row)
+			if err != nil {
+				return nil, false, err
+			}
+			if ok {
+				return hit, true, nil
+			}
+		}
 	}
 	return nil, false, nil
 }
@@ -3229,7 +3371,7 @@ func (db *engine) exclusionConflictsPlanned(dbScope *string, table string, chk *
 		if !ok {
 			continue
 		}
-		conflict, err := exclusionKeysConflict(columns, chk.exc, key, row, pk, p)
+		conflict, err := db.exclusionKeysConflict(columns, chk, key, row, pk, p)
 		if err != nil || conflict {
 			return conflict, err
 		}
@@ -3284,7 +3426,7 @@ func (db *engine) validateExclusions(dbScope *string, table *catTable, colTypes 
 				if !has[j] {
 					continue
 				}
-				conflict, err := exclusionKeysConflict(tcols, chk.exc, keys[i], rows[i], keys[j], rows[j])
+				conflict, err := db.exclusionKeysConflict(tcols, chk, keys[i], rows[i], keys[j], rows[j])
 				if err != nil {
 					return err
 				}

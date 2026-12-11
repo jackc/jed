@@ -1827,14 +1827,23 @@ func (p *parser) parseExclusionTableConstraint() (excludeDef, error) {
 		if err != nil {
 			return excludeDef{}, err
 		}
+		// An optional operator-class name before WITH (PostgreSQL's index_elem opt_qualified_name,
+		// builtin-registration.md §7 step 7d): any word but WITH, positional so non-reserved.
+		var opclass string
+		if t := p.peek(); (t.Kind == tokWord && t.Word != "with") || t.Kind == tokQuotedIdent {
+			if opclass, err = p.expectIdentifier(); err != nil {
+				return excludeDef{}, err
+			}
+		}
 		if err := p.expectKeyword("with"); err != nil {
 			return excludeDef{}, err
 		}
-		// The operator is a single token (= / &&); render it to source text for execution.
+		// The operator is a single token (=, && or a host operator's symbol); render it to source
+		// text for execution.
 		start := p.pos
 		p.advance()
 		op := renderTokens(p.tokens[start:p.pos])
-		elements = append(elements, excludeElementDef{Column: col, Op: op})
+		elements = append(elements, excludeElementDef{Column: col, Opclass: opclass, Op: op})
 		switch p.advance().Kind {
 		case tokComma:
 			continue

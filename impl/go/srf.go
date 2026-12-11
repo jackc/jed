@@ -802,11 +802,8 @@ func indexMethodName(kind indexKind) string {
 
 // exclusionOpSymbol is the operator symbol rendered by jed_constraints.operators (introspection.md
 // §5.1): the WITH operator of an EXCLUDE element as written.
-func exclusionOpSymbol(op exclusionOp) string {
-	if op == exclEqual {
-		return "="
-	}
-	return "&&"
+func exclusionOpSymbol(el exclusionElement) string {
+	return el.symbol()
 }
 
 // isCatalogRelName reports whether name is a built-in catalog relation (introspection.md §5).
@@ -1400,7 +1397,7 @@ func (db *engine) jedConstraintsRows(sp *srfPlan, m *costMeter) ([]storedRow, er
 			ops := make([]string, len(exc.Elements))
 			for j, el := range exc.Elements {
 				cols[j] = t.Columns[el.Column].Name
-				ops[j] = exclusionOpSymbol(el.Op)
+				ops[j] = exclusionOpSymbol(el)
 			}
 			// A partial exclusion's WHERE predicate text (gist.md §7.1); NULL otherwise.
 			expression := NullValue()

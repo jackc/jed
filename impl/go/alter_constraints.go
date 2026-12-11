@@ -475,7 +475,7 @@ func (db *engine) addAlterConstraint(t *catTable, def *alterConstraintDef, snap 
 	}
 	// The partial form's predicate (gist.md §7.1), validated as a partial index's, against the
 	// working table.
-	predicate, hostDeps, timezoneDeps, err := db.resolveExclusionPredicate(t, d.Predicate)
+	predicate, hostDeps, timezoneDeps, err := db.resolveExclusionPredicate(t, d.Predicate, elements)
 	if err != nil {
 		return err
 	}
@@ -849,7 +849,10 @@ func (db *engine) validateAlterConstraints(original, t *catTable, dbScope *strin
 		if err != nil {
 			return nil, err
 		}
-		chk := &exclusionCheck{exc: ex, rindex: ri}
+		chk, err := db.newExclusionCheck(t, ex, &t.Indexes[pos], ri)
+		if err != nil {
+			return nil, err
+		}
 		type member struct {
 			row storedRow
 			key exclusionKey
@@ -883,7 +886,7 @@ func (db *engine) validateAlterConstraints(original, t *catTable, dbScope *strin
 				a, b := members[i], members[j]
 				conflict := false
 				if a.has && b.has {
-					conflict, err = exclusionKeysConflict(t.Columns, ex, a.key, a.row, b.key, b.row)
+					conflict, err = db.exclusionKeysConflict(t.Columns, chk, a.key, a.row, b.key, b.row)
 					if err != nil {
 						return nil, err
 					}

@@ -1158,6 +1158,20 @@ type hostGistOp struct {
 	right  hostSigType
 }
 
+// listsEqual reports whether the opclass lists its type's own `=` (builtin-registration.md §7 step
+// 7d), which serves `col = q` and EXCLUDE … WITH =.
+func (g *hostGistEntry) listsEqual() bool {
+	if g == nil {
+		return false
+	}
+	for _, op := range g.ops {
+		if op.symbol == "=" {
+			return true
+		}
+	}
+	return false
+}
+
 // accelerates reports whether the opclass serves `col symbol right`.
 func (g *hostGistEntry) accelerates(symbol string, right hostSigType) bool {
 	if g == nil {
@@ -2716,6 +2730,15 @@ func (b *EnvironmentBuilder) resolveGist(e *hostTypeEntry, op *HostGistOpclass) 
 		right, err := b.sigType(o.Right)
 		if err != nil {
 			return nil, err
+		}
+		if o.Symbol == "=" {
+			// The type's own equality (D8, not an overload): listed over (type, type), on a type that
+			// has one (builtin-registration.md §7 step 7d).
+			if right.host != e || !e.comparable() {
+				return nil, newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s = %s", e.name, right.CanonicalName()))
+			}
+			g.ops = append(g.ops, hostGistOp{symbol: o.Symbol, right: right})
+			continue
 		}
 		found := false
 		for _, ho := range b.operators {

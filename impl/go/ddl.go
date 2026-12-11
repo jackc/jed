@@ -617,8 +617,9 @@ func (db *engine) resolveIndexPredicate(table *catTable, pred *indexPredicate, h
 }
 
 // resolveExclusionPredicate resolves an EXCLUDE definition's optional partial predicate (gist.md
-// §7.1), validated as a partial index's, into the backing index's predicate + dependency lists.
-func (db *engine) resolveExclusionPredicate(table *catTable, pred *indexPredicate) (*indexKeyExpr, []hostFuncDep, timeZoneDeps, error) {
+// §7.1), validated as a partial index's, into the backing index's predicate + dependency lists; the
+// host list also records the functions of its host operators (builtin-registration.md §7 step 7d).
+func (db *engine) resolveExclusionPredicate(table *catTable, pred *indexPredicate, elements []exclusionElement) (*indexKeyExpr, []hostFuncDep, timeZoneDeps, error) {
 	var hostDeps []hostFuncDep
 	var timezoneDeps timeZoneDeps
 	var predicate *indexKeyExpr
@@ -628,6 +629,9 @@ func (db *engine) resolveExclusionPredicate(table *catTable, pred *indexPredicat
 			return nil, nil, timeZoneDeps{}, err
 		}
 		predicate = p
+	}
+	if err := db.exclusionHostDeps(table, elements, &hostDeps); err != nil {
+		return nil, nil, timeZoneDeps{}, err
 	}
 	sortHostDeps(hostDeps)
 	if err := timezoneDeps.validate(); err != nil {
@@ -679,6 +683,11 @@ func (db *engine) resolveExclusionDefinition(table *catTable, using string, elem
 			return 0, nil, nil, newError(DuplicateColumn, "column "+el.Column+" appears twice in exclusion constraint")
 		}
 		ty := table.Columns[ci].Type
+		// A written operator-class name must be the one the column already gets, as in CREATE INDEX
+		// (host-types.md §7.3); PostgreSQL resolves the opclass before the operator.
+		if el.Opclass != "" && !opclassIsDefault(method, table.Columns, ci, el.Opclass) {
+			return 0, nil, nil, newError(UndefinedObject, fmt.Sprintf("operator class %q does not exist for access method %q", el.Opclass, indexMethodName(method)))
+		}
 		var op exclusionOp
 		if method == indexBtree {
 			// The opclass first (PostgreSQL's ComputeIndexAttrs order), then the operator.
@@ -690,6 +699,17 @@ func (db *engine) resolveExclusionDefinition(table *catTable, using string, elem
 					"operator "+el.Op+" is not a commutative member of the btree operator family of "+ty.CanonicalName())
 			}
 			op = exclEqual
+		} else if ty.hostPath() && ty.Host.Gist {
+			// A type with a GiST opclass of its own: any operator the opclass lists that is its own
+			// commutator (builtin-registration.md §7 step 7d).
+			hel, err := db.hostExclusionElement(ty, el.Op)
+			if err != nil {
+				return 0, nil, nil, err
+			}
+			hel.Column = ci
+			cols = append(cols, ci)
+			resolved = append(resolved, hel)
+			continue
 		} else {
 			o, err := gistExclusionOp(ty, el.Op)
 			if err != nil {
@@ -703,14 +723,173 @@ func (db *engine) resolveExclusionDefinition(table *catTable, using string, elem
 	return method, cols, resolved, nil
 }
 
+// retypeGistDefinitions re-resolves, after ALTER COLUMN … TYPE, each GiST exclusion element over a
+// retyped column (its operator under the new type: a host opclass's own, or a built-in strategy)
+// and the host-operator dependencies its backing index records, and re-records the host opclasses
+// of every GiST index keying a retyped column.
+func (db *engine) retypeGistDefinitions(table *catTable, sources []alterColumnSource) error {
+	retyped := func(ci int) bool { return ci >= 0 && ci < len(sources) && sources[ci].typeChanged }
+	for xi := range table.Exclusions {
+		ex := &table.Exclusions[xi]
+		pos := slices.IndexFunc(table.Indexes, func(ix indexDef) bool { return ix.Name == ex.Index })
+		if pos < 0 || table.Indexes[pos].Kind != indexGist {
+			continue
+		}
+		changed := false
+		for j, el := range ex.Elements {
+			if !retyped(el.Column) {
+				continue
+			}
+			ty := table.Columns[el.Column].Type
+			var nel exclusionElement
+			if ty.hostPath() && ty.Host.Gist {
+				h, err := db.hostExclusionElement(ty, el.symbol())
+				if err != nil {
+					return err
+				}
+				nel = h
+			} else {
+				op, err := gistExclusionOp(ty, el.symbol())
+				if err != nil {
+					return err
+				}
+				nel = exclusionElement{Op: op}
+			}
+			nel.Column = el.Column
+			ex.Elements[j] = nel
+			changed = true
+		}
+		if !changed {
+			continue
+		}
+		def := &table.Indexes[pos]
+		var hostDeps []hostFuncDep
+		var timezoneDeps timeZoneDeps
+		// An exclusion's keys are plain columns, so its predicate's functions and its operators'
+		// are the whole list.
+		if def.Predicate != nil {
+			if def.Predicate.Unparsed {
+				return unparsableIndexError(table.Name, def.Name)
+			}
+			if err := db.admitIndexExpr(table, def.Predicate.Expr, true, &hostDeps, &timezoneDeps); err != nil {
+				return err
+			}
+		}
+		if err := db.exclusionHostDeps(table, ex.Elements, &hostDeps); err != nil {
+			return err
+		}
+		sortHostDeps(hostDeps)
+		def.HostDeps = hostDeps
+	}
+	for i := range table.Indexes {
+		def := &table.Indexes[i]
+		if def.Kind != indexGist || !slices.ContainsFunc(def.Keys, func(k indexKey) bool { return k.Expr == nil && retyped(k.Col) }) {
+			continue
+		}
+		def.OpclassDeps = gistOpclassDeps(table.Columns, def)
+	}
+	return nil
+}
+
+// hostExclusionElement resolves the WITH operator of an EXCLUDE element over a column whose host
+// type has a GiST opclass of its own (builtin-registration.md §7 step 7d), in PostgreSQL's
+// ComputeIndexAttrs order: the operator over (type, type) — a registered host operator, or the
+// type's own `=` (D8) — else 42883; it must be its own commutator, else 42809; and the opclass must
+// list it, else 42809.
+func (db *engine) hostExclusionElement(ty dataType, operator string) (exclusionElement, error) {
+	e := ty.Host.entry
+	if e == nil {
+		return exclusionElement{}, newError(UndefinedObject, "type "+ty.CanonicalName()+" does not exist")
+	}
+	if e.unavailable != "" {
+		return exclusionElement{}, e.unavailableErr()
+	}
+	sig := hostSig(e)
+	name := ty.CanonicalName()
+	notFound := newError(UndefinedFunction, "operator does not exist: "+name+" "+operator+" "+name)
+	if operator == "=" {
+		if !e.comparable() {
+			return exclusionElement{}, notFound
+		}
+	} else {
+		o := db.hostExclusionOperator(e, operator)
+		if o == nil {
+			return exclusionElement{}, notFound
+		}
+		if o.commutator != operator {
+			return exclusionElement{}, newError(WrongObjectType, "operator "+operator+"("+name+","+name+") is not commutative").
+				withDetail("Only commutative operators can be used in exclusion constraints.")
+		}
+	}
+	g := e.gist
+	if !g.accelerates(operator, sig) {
+		family := ""
+		if g != nil {
+			family = g.name
+		}
+		return exclusionElement{}, newError(WrongObjectType, "operator "+operator+"("+name+","+name+") is not a member of operator family \""+family+"\"").
+			withDetail("The exclusion operator must be related to the index operator class for the constraint.")
+	}
+	return exclusionElement{Op: exclHost, Symbol: operator, Right: sig}, nil
+}
+
+// hostExclusionOperator is the registered binary host operator symbol over (e, e), nil when none.
+func (db *engine) hostExclusionOperator(e *hostTypeEntry, symbol string) *hostOperatorEntry {
+	sig := hostSig(e)
+	for _, o := range db.hostRegistry().operatorsFor(symbol) {
+		if o.left.equal(sig) && o.right.equal(sig) {
+			return o
+		}
+	}
+	return nil
+}
+
+// exclusionHostDeps collects the host-function dependencies of an exclusion's host operators
+// (builtin-registration.md §7 step 7d), which its backing index records beside its predicate's (the
+// v31 list): one per distinct function, under the CHECK rule — a component identity (42P17), no
+// volatility gate. The type's own `=` records nothing.
+func (db *engine) exclusionHostDeps(table *catTable, elements []exclusionElement, out *[]hostFuncDep) error {
+	reg := db.hostRegistry()
+	for _, el := range elements {
+		if el.Op != exclHost || el.Symbol == "=" {
+			continue
+		}
+		e := table.Columns[el.Column].Type.Host.entry
+		o := db.hostExclusionOperator(e, el.Symbol)
+		if o == nil {
+			name := table.Columns[el.Column].Type.CanonicalName()
+			return newError(UndefinedFunction, "operator does not exist: "+name+" "+el.Symbol+" "+name)
+		}
+		hf := reg.function(o.fn)
+		if hf.componentID == nil {
+			return newError(InvalidObjectDefinition,
+				"host function "+hf.name+" used in an exclusion constraint must declare a component identity")
+		}
+		if slices.ContainsFunc(*out, func(d hostFuncDep) bool { return depSigMatches(d, hf) }) {
+			continue
+		}
+		argSpell, resultSpell := hf.depSpellings()
+		*out = append(*out, hostFuncDep{
+			Name:            hf.name,
+			ArgTypes:        append([]hostSigType(nil), hf.argTypes...),
+			ArgSpellings:    argSpell,
+			Result:          hf.result,
+			ResultSpelling:  resultSpell,
+			ComponentID:     *hf.componentID,
+			SemanticVersion: hf.semanticVersion,
+		})
+	}
+	return nil
+}
+
 // gistExclusionOp is the GiST WITH operator of one EXCLUDE element over a column of type ty
 // (gist.md §7): && needs a range column (range_ops), = a fixed-width keyable scalar (the in-core
 // btree_gist).
 func gistExclusionOp(ty dataType, operator string) (exclusionOp, error) {
-	if ty.hostPath() && (ty.Host.Gist || operator != "&&" && operator != "=") {
-		// EXCLUDE with a host operator (a type with its own GiST opclass) is a follow-on
-		// (host-types.md §4). Without one, = takes the scalar = opclass of the class and && is a
-		// non-range's 42704, as over the built-in type of the class (layout-classes.md §13.1).
+	if ty.hostPath() && operator != "&&" && operator != "=" {
+		// A type with its own GiST opclass takes hostExclusionElement. Without one, = takes the
+		// scalar = opclass of the class and && is a non-range's 42704, as over the built-in type of
+		// the class (layout-classes.md §13.1); another operator is not supported.
 		return 0, newError(FeatureNotSupported, "an exclusion constraint over "+ty.CanonicalName()+" is not supported yet")
 	}
 	switch operator {
@@ -1776,7 +1955,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 			return outcome{}, virtualUseError("unique constraints")
 		}
 		// The partial form's predicate (gist.md §7.1), validated as a partial index's.
-		predicate, hostDeps, timezoneDeps, err := db.resolveExclusionPredicate(table, exc.Predicate)
+		predicate, hostDeps, timezoneDeps, err := db.resolveExclusionPredicate(table, exc.Predicate, elements)
 		if err != nil {
 			return outcome{}, err
 		}
@@ -3438,6 +3617,12 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 					return outcome{}, err
 				}
 			}
+		}
+		// A GiST exclusion over a retyped column re-resolves its operators under the new type, as
+		// PostgreSQL re-creates the constraint, and a GiST index re-records its host opclasses
+		// (builtin-registration.md §7 steps 7c–7d).
+		if err := db.retypeGistDefinitions(&table, columnSources); err != nil {
+			return outcome{}, err
 		}
 		for _, fk := range table.ForeignKeys {
 			parent := &table
@@ -5165,6 +5350,14 @@ func (db *engine) readmitIndexDef(table *catTable, old *indexDef) (indexDef, err
 	if old.Predicate != nil {
 		if err := db.admitIndexExpr(table, old.Predicate.Expr, true, &hostDeps, &timezoneDeps); err != nil {
 			return indexDef{}, err
+		}
+	}
+	// The backing index of an exclusion also records its host operators' functions (§7 step 7d).
+	for _, ex := range table.Exclusions {
+		if ex.Index == old.Name {
+			if err := db.exclusionHostDeps(table, ex.Elements, &hostDeps); err != nil {
+				return indexDef{}, err
+			}
 		}
 	}
 	sortHostDeps(hostDeps)

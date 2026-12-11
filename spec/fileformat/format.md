@@ -17,12 +17,26 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 86)
+## Version scope (`format_version` 87)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **87** — **`EXCLUDE` with a host operator**
+([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7d;
+[../design/host-types.md](../design/host-types.md) §4, §7). An exclusion element's `excl_op` takes
+**`2`**, an operator of the column's host GiST opclass — a registered host operator over (type, type)
+that is its own commutator, or the type's own `=` when the opclass lists it — followed by `u16 len ‖
+symbol` (non-empty, else `XX001`) and the right operand's type reference (code `26` ‖ directory index
+‖ typmod `−1`): the column's own type, whose directory entry carries `flags` bit 6 (`own_gist`), and a
+GiST backing index; anything else is `XX001`. The backing index records the operator's function (not
+the type's `=`) in its v31 host-function list (`index_flags` bit2), which a GiST index without a
+predicate may now carry only when it backs an exclusion with such an element (else `XX001`). A file
+with no such exclusion is byte-identical to v86 apart from the version byte and the meta CRC; the new
+golden `host_exclude_table.jed` pins one over `inet` with `inet_ops`' `&&` (function
+`network_overlap(inet, inet)`, component `jed.example/inet/network_overlap(inet,inet)`, version 0).
 
 `format_version` **86** — **host GiST opclass dependencies**
 ([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7c, D5;
@@ -1569,7 +1583,7 @@ after the checks, and retires column-flag bit0; **v56** drops the name, and move
 | &nbsp;&nbsp;`index_kind` | u8 — **new in v13**: `0` = ordered B-tree, `1` = GIN ([../design/gin.md](../design/gin.md)); `2` = GiST (**new in v20** — a persisted R-tree, `index_root_page` points at its root, pages 5/6 above, [../design/gist.md](../design/gist.md)); `3…` reserved. At v20 a value `> 2` is `XX001`. A GIN/GiST index always has `index_flags` bit0 (`unique`) clear. A partial index (`index_flags` bit1) is B-tree, or (**v45**) the GiST index backing a partial exclusion constraint, or (**v65**) any GiST index — `has_predicate` set on a GIN index is `XX001` |
 | &nbsp;&nbsp;`index_pred_len` | u16 — **only present when `index_flags` bit1 (`has_predicate`)** (**new in v27**); written *after* `index_kind` |
 | &nbsp;&nbsp;`index_pred` | UTF-8 — the partial index's predicate text (*Check-expression text* below), `index_pred_len` bytes; re-parses at load (kept unparsed on failure) and re-resolves against this table's columns (indexes.md §9) |
-| &nbsp;&nbsp;`host_deps` | only when bit2 is set: the v31 dependency list described in Version scope above; follows the optional predicate |
+| &nbsp;&nbsp;`host_deps` | only when bit2 is set: the v31 dependency list described in Version scope above; follows the optional predicate. A GiST index carries one for its predicate's functions and (v87) the host operators of the exclusion it backs |
 | &nbsp;&nbsp;`timezone_deps` | only when bit3 is set: `u8 dynamic`, `u16 count`, then `(name, version, checksum)` entries as specified for v32 above; follows the optional host list |
 | &nbsp;&nbsp;`key_option` ×`key_col_count` | only when bit4 is set (**new in v46**): per key element in index-key order, bit0 `desc`, bit1 `nulls_first`, bits 2–7 reserved; follows the optional timezone dependencies. Never all zero (a writer omits the list then) |
 | &nbsp;&nbsp;`opclass_deps` | only when bit6 is set (**new in v86**): `u16 count`, then per host-opclass key column a type reference ‖ `u16` opclass name ‖ `u16` component ‖ `u32` version, as specified for v86 above; last |
@@ -1591,7 +1605,8 @@ after the checks, and retires column-flag bit0; **v56** drops the name, and move
 | &nbsp;&nbsp;`excl_index` | UTF-8 (original case) — the backing index name (= `excl_name`): a GiST index, or (**v45**, `EXCLUDE USING btree`) a non-unique ordered index whose every `excl_op` is `=` |
 | &nbsp;&nbsp;`excl_elem_count` | u16 — the constraint's element count (≥ 1, else `XX001`) |
 | &nbsp;&nbsp;&nbsp;&nbsp;`excl_col_ordinal` | u16 — the element's column ordinal into **this** table (per element) |
-| &nbsp;&nbsp;&nbsp;&nbsp;`excl_op` | u8 — the element's operator strategy (`0` = `&&`, `1` = `=`; other values are `XX001`) (per element, immediately after its `excl_col_ordinal`) |
+| &nbsp;&nbsp;&nbsp;&nbsp;`excl_op` | u8 — the element's operator strategy (`0` = `&&`, `1` = `=`, **`2`** = an operator of the column's host GiST opclass (**new in v87**); other values are `XX001`) (per element, immediately after its `excl_col_ordinal`) |
+| &nbsp;&nbsp;&nbsp;&nbsp;`excl_host_op` | only when `excl_op` is `2` (**new in v87**): `u16 len ‖ symbol` ‖ the right operand's type reference, as specified for v87 above |
 
 Columns are emitted in declaration order. Checks are emitted in their **evaluation order** —
 ascending byte order of the `check_name` ([../design/constraints.md

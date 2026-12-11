@@ -262,6 +262,10 @@ const (
 	exclOverlaps exclusionOp = iota
 	// ExclEqual is = (scalar equality), on-disk code 1.
 	exclEqual
+	// exclHost is an operator of a host type's own GiST opclass (builtin-registration.md §7 step
+	// 7d): a registered host operator that is its own commutator, or the type's `=` when the
+	// opclass lists it; on-disk code 2, then the symbol and the right operand's type.
+	exclHost
 )
 
 // ExclusionElement is one (column, operator) element of an EXCLUDE constraint — a member column
@@ -270,6 +274,21 @@ const (
 type exclusionElement struct {
 	Column int
 	Op     exclusionOp
+	// Symbol and Right name an exclHost element's operator: its symbol and right operand type (the
+	// column's own, as PostgreSQL resolves an exclusion operator over (type, type)).
+	Symbol string
+	Right  hostSigType
+}
+
+// symbol is the element's WITH operator as written.
+func (el exclusionElement) symbol() string {
+	switch el.Op {
+	case exclEqual:
+		return "="
+	case exclHost:
+		return el.Symbol
+	}
+	return "&&"
 }
 
 // ExclusionConstraint is one EXCLUDE constraint (spec/design/gist.md §7): its (relation-namespace)

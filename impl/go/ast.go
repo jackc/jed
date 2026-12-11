@@ -327,7 +327,11 @@ type excludeDef struct {
 // ExcludeElementDef is one parsed (column WITH operator) element of an EXCLUDE constraint.
 type excludeElementDef struct {
 	Column string
-	Op     string
+	// Opclass is the element's written operator-class name ("" for none), PostgreSQL's
+	// exclude_element index_elem opt_qualified_name — accepted only when it names the default opclass
+	// the column already gets, as in CREATE INDEX (host-types.md §7.3).
+	Opclass string
+	Op      string
 }
 
 // RefAction is a referential action for `ON DELETE` / `ON UPDATE`

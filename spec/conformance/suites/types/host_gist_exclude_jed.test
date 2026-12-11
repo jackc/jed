@@ -1,0 +1,129 @@
+# EXCLUDE with a host operator and `=` in a host GiST opclass, the jed-only half (spec/design/
+# builtin-registration.md §7 step 7d; host-types.md §4, §7). The opclass name may be omitted (the
+# type's opclass is its default; PostgreSQL's inet has none); a host element sits beside a built-in
+# one (PostgreSQL needs btree_gist for `owner WITH =`); jed_constraints renders the host operator;
+# REINDEX rebuilds the backing index. The layouts extension's band_ops lists band64's own `=`, so
+# `EXCLUDE (v WITH =)` takes the opclass and a `v = q` conjunct reads it. An operator with no
+# (type, type) form is 42883; a host operator under USING btree is 42809. Cross-core-checked.
+# requires: host.types, host.operators, host.gist_opclass, host.int_gist_opclass, host.gist_exclude, ddl.create_table, ddl.primary_key, ddl.exclusion_constraint, ddl.exclusion_btree, ddl.gist_index, ddl.reindex, ddl.alter_table, introspect.constraints, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, dml.explain, query.select, query.order_by, query.where_eq, query.explain, query.set_returning, types.i32, types.i64, types.array
+# load-extension: inet
+# load-extension: layouts
+
+statement ok
+CREATE TABLE nets (id i32 PRIMARY KEY, net inet, EXCLUDE USING gist (net WITH &&))
+
+statement ok
+INSERT INTO nets VALUES (1, '10.0.0.0/16'), (2, '10.1.0.0/16')
+
+statement error 23P01
+INSERT INTO nets VALUES (3, '10.0.7.0/24')
+
+query TTT nosort
+SELECT name, columns, operators FROM jed_constraints WHERE table_name = 'nets'
+----
+nets_net_excl
+{net}
+{&&}
+
+statement ok
+REINDEX INDEX nets_net_excl
+
+statement error 23P01
+INSERT INTO nets VALUES (3, '10.1.0.5')
+
+statement ok
+INSERT INTO nets VALUES (3, '10.2.0.5')
+
+# Beside a built-in element: one owner's networks may not overlap.
+statement ok
+CREATE TABLE leases (owner i32, net inet, EXCLUDE USING gist (owner WITH =, net inet_ops WITH &&))
+
+statement ok
+INSERT INTO leases VALUES (1, '10.0.0.0/24'), (2, '10.0.0.0/24')
+
+statement error 23P01
+INSERT INTO leases VALUES (1, '10.0.0.128/25')
+
+statement ok
+INSERT INTO leases VALUES (3, '10.0.0.128/25')
+
+query TT nosort
+SELECT columns, operators FROM jed_constraints WHERE table_name = 'leases'
+----
+{owner,net}
+{=,&&}
+
+# Another opclass name is 42704, as in CREATE INDEX.
+statement error 42704
+CREATE TABLE bad (net inet, EXCLUDE USING gist (net band_ops WITH &&))
+
+# `+` has no (inet, inet) form.
+statement error 42883
+CREATE TABLE bad (net inet, EXCLUDE USING gist (net WITH +))
+
+# Under USING btree only `=` is an exclusion operator.
+statement error 42809
+CREATE TABLE bad (net inet, EXCLUDE USING btree (net WITH &&))
+
+# ---- band_ops lists band64's own `=` -------------------------------------------------------------
+
+statement ok
+CREATE TABLE b (id i32 PRIMARY KEY, v band64, EXCLUDE USING gist (v band_ops WITH =))
+
+statement ok
+INSERT INTO b VALUES (1, '#5'), (2, '#12'), (3, NULL), (4, NULL)
+
+statement ok
+INSERT INTO b SELECT g, band64(g * 7) FROM generate_series(100, 400) AS s(g)
+
+statement error 23P01
+INSERT INTO b VALUES (5, '#12')
+
+# Same band, another value: `=` is equality, not band membership.
+statement ok
+INSERT INTO b VALUES (5, '#13')
+
+statement error 23P01
+INSERT INTO b VALUES (6, '#40'), (7, '#40')
+
+statement error 23P01
+UPDATE b SET v = '#13' WHERE id = 1
+
+statement ok
+UPDATE b SET v = '#6' WHERE id = 1
+
+query TT nosort
+SELECT columns, operators FROM jed_constraints WHERE table_name = 'b'
+----
+{v}
+{=}
+
+# `v = q` reads the backing index through the opclass's `=`.
+query I nosort
+SELECT id FROM b WHERE v = '#13'
+----
+5
+
+query T nosort
+EXPLAIN SELECT id FROM b WHERE v = '#13'
+----
+0
+Filter
+conjuncts=1
+2
+144
+1
+Scan b
+GiST bound: using b_v_excl; touched=2
+4
+138
+
+statement ok
+DELETE FROM b WHERE id = 5
+
+statement ok
+INSERT INTO b VALUES (5, '#13')
+
+# band64 has no ~= over (band64, band64).
+statement error 42883
+CREATE TABLE bad (v band64, EXCLUDE USING gist (v WITH ~=))

@@ -1613,6 +1613,17 @@ func gistHostMatch(_ *hostRegistry, filter *rExpr, colGlobal int, g *hostGistEnt
 		}
 		return gistHostMatch(nil, filter.rhs, colGlobal, g)
 	}
+	// The type's own `=`, when the opclass lists it (builtin-registration.md §7 step 7d): a
+	// comparison of the bare column with a constant, which the comparison resolved to the type's.
+	if filter.kind == reCompare && filter.op == opEq && g.listsEqual() {
+		if isColumn(filter.lhs, colGlobal) && rexprIsConstant(filter.rhs) {
+			return filter.rhs, "=", true
+		}
+		if isColumn(filter.rhs, colGlobal) && rexprIsConstant(filter.lhs) {
+			return filter.lhs, "=", true
+		}
+		return nil, "", false
+	}
 	if filter.kind != reHostFunc || !filter.hostOp || len(filter.sargs) != 2 || len(filter.hostArgs) != 2 {
 		return nil, "", false
 	}

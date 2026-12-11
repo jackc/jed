@@ -662,8 +662,17 @@ func (k *integrityChecker) checkExclusion(table *catTable, store *tableStore, ro
 		k.skip(exc.Name, IntegritySkipIndexUnreadable)
 		return nil
 	}
-	chk := &exclusionCheck{exc: *exc, rindex: rindex}
 	eng := k.engine()
+	chk, err := eng.newExclusionCheck(table, *exc, def, rindex)
+	if err != nil {
+		// A host operator now missing or stale: the constraint cannot be checked.
+		var ee *EngineError
+		if errors.As(err, &ee) && ee.State != QueryCanceled {
+			k.skip(exc.Name, IntegritySkipMissingHostFunction)
+			return nil
+		}
+		return err
+	}
 	colls := make([]*compiledCollation, len(table.Columns))
 	for i, col := range table.Columns {
 		if col.Collation != "" {

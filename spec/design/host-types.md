@@ -629,7 +629,8 @@ A host value is the pair (type, body). In the host API:
 | expression or partial index over a host-typed expression | yes, as for any keyable type |
 | `USING gist` index | yes when the type registers a GiST opclass (§7); otherwise, for a column whose use's class (§8) has a constant key width (`int*`, `bool`, `bytes(n)`), the scalar `=` opclass as for the built-in type of its class ([gist.md §6](gist.md)); otherwise `42704` |
 | `USING gin` (over `host[]`) | yes — `array_ops`, its element terms the class's keys, as for the built-in type of its class ([gin.md](gin.md)); a host GIN opclass is a follow-on |
-| `EXCLUDE … WITH =` over a host-type column | yes for a type without a GiST opclass of its own and a use's class (§8) with a constant key width: the scalar `=` opclass, as for the built-in type of its class ([gist.md §7](gist.md)); otherwise, and with any host operator, `0A000` (follow-on) |
+| `EXCLUDE … WITH =` over a host-type column | yes for a type without a GiST opclass of its own and a use's class (§8) with a constant key width: the scalar `=` opclass, as for the built-in type of its class ([gist.md §7](gist.md)) |
+| `EXCLUDE … WITH op` over a type with its own GiST opclass | yes (format v87, [builtin-registration.md](builtin-registration.md) §7 step 7d): any operator the opclass lists over (type, type) that is its own commutator, or the type's `=` when the opclass lists it (§7.2); the opclass name may be written (`net inet_ops WITH &&`). An operator with no (type, type) form is `42883`, one that is not its own commutator or not in the opclass `42809`, PostgreSQL's codes. Not over a type without one: a host operator there is `0A000` |
 | array element (`inet[]`), composite field, domain base | yes |
 | range subtype | no such type (`42704`) |
 | attached database table | yes (`format_version` 74, [layout-classes.md](layout-classes.md) §13.8 item 8): each file's type directory resolves against the handle's one registry, so the type means the same in every file, and §9 applies per file. A composite, enum or domain column there stays `0A000` |
@@ -993,7 +994,8 @@ opclass for (type, `gist`):
 ```
 gist_opclass {
   name                                   -- e.g. "inet_ops"; accepted in CREATE INDEX (§7.3)
-  operators: [(symbol, right_type)]      -- each a registered host operator (symbol, this type, right_type)
+  operators: [(symbol, right_type)]      -- each a registered host operator (symbol, this type, right_type),
+                                         -- or ("=", this type): the type's own equality (format v87)
   leaf_key(body)            -> bytes     -- optional; the identity by default
   union(a: bytes, b: bytes) -> bytes     -- a bound covering both
   consistent(bound: bytes, symbol, query: Value) -> bool
@@ -1035,9 +1037,14 @@ gist_opclass {
   (extensibility.md §8.1): reads skip it, a write that maintains it is `XX002`, `integrityCheck`
   skips it (`missing_host_type`), and `REINDEX` rebuilds it with the current routines and records
   them.
+- **`=` may be listed** ([builtin-registration.md](builtin-registration.md) §7 step 7d, D8): as
+  `("=", this type)`, the type's own equality, not an overload — no host operator is registered for
+  it. `consistent` receives it as any listed symbol, its query a value of the type. A `col = q`
+  conjunct then reads the index (§7.2), and `EXCLUDE … (col WITH =)` takes the opclass.
 - **Registration errors:** an unknown type is `42704`; a type that already has an opclass `42710`;
   an empty name `42602`; a missing `union` or `consistent` `22023`; an operator `(symbol, type,
-  right)` that is not a registered host operator `42883`.
+  right)` that is not a registered host operator `42883`; `=` over another right type, or on a type
+  without equality, `42883`.
 
 ### 7.1 Bound bytes
 
@@ -1058,8 +1065,18 @@ the resident tree with `consistent`, fetches candidates in storage-key order, an
 gist.md), and a multi-column GiST index whose every column is constrained (gist.md §5.2, a host
 component counting as accelerable). The commuted form `q SYMBOL col` takes the bound when the
 operator declares a commutator `COM` (§6) that the opclass lists for `q`'s type, read as `col COM q`
-(`'10.0.0.0/8'::inet >> addr` is `addr << '10.0.0.0/8'`). The join-sibling query (gist.md §6.1) and
-`EXCLUDE` are follow-ons. A GiST bound ranks as range_ops does
+(`'10.0.0.0/8'::inet >> addr` is `addr << '10.0.0.0/8'`). A comparison `col = q` (either side)
+takes the bound when the opclass lists `=` (§7). The join-sibling query (gist.md §6.1) is a
+follow-on.
+
+**`EXCLUDE`** (format v87, [builtin-registration.md](builtin-registration.md) §7 step 7d) takes the
+opclass for an element whose operator it lists (§4). The probe for a written row descends the
+backing index with `consistent(bound, symbol, value)` per host element, conjoined with the other
+elements' strategies, and rechecks every candidate by evaluating the operator between the stored
+and the written value, in storage-key order; the first confirmed is the conflict (`23P01`). Rows a
+statement writes are compared pairwise by the operator. The element persists the operator's symbol
+and right type, and the backing index records the operator's function as a dependency (a function
+of another component or version refuses writes, `XX002`, until `REINDEX`). A GiST bound ranks as range_ops does
 ([cost.md §3](cost.md)); the scan charges the descent's `page_read` and `gist_descent`, and nothing
 for the host routines (§10). The estimator gives a host GiST bound the `matching` access class
 ([estimator.md §7](estimator.md)) — the class it gives a range `&&`.
@@ -1578,7 +1595,7 @@ type. This doc describes what is built and is edited as each step of that design
   `set_masklen('10.0.0.0/8', 16)` (an `i64` constant for the `i32` slot) is `42883`, where
   PostgreSQL selects `set_masklen(inet, integer)`.
 - A host GIN opclass.
-- `EXCLUDE` with a host operator; the join-sibling GiST bound.
+- The join-sibling GiST bound.
 - Built-in opclass names in `CREATE INDEX`.
 - A declared per-type cost for input/output; the §9 cost-admission gate for host types.
 - Separate storage and semantic versions, so a semantic bump invalidates indexes but not values.

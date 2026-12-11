@@ -28,7 +28,12 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 86 # v86: host GiST opclass dependencies — index_flags bit6 has_opclass_deps (GiST only): after
+VERSION = 87 # v87: EXCLUDE with a host operator — an exclusion element's operator code may be 2, an
+# operator of the column's host GiST opclass, followed by u16 symbol ‖ the right operand's type
+# reference; the backing GiST index (partial or not) records the operator's function in its v31 list
+# (format.md; ../design/builtin-registration.md §7 step 7d). A fixture writes the element as
+# `[col, { host: symbol, right: htype }]`.
+# v86: host GiST opclass dependencies — index_flags bit6 has_opclass_deps (GiST only): after
 # the key options, u16 count ‖ per host-opclass key column a type reference ‖ u16 opclass name ‖ u16
 # component ‖ u32 version; and a type directory entry of the bool or an integer class may carry flags
 # bit6 own_gist (format.md; ../design/builtin-registration.md §7 step 7c). The writer derives the
@@ -2247,6 +2252,28 @@ HOST_INET_TABLE = {
              rows: [[cidr_body("10.0.0.0/8")], [cidr_body("10.1.0.0/16")], [cidr_body("::/0")]] }]
 }.freeze
 
+# EXCLUDE with a host operator (v87, ../design/builtin-registration.md §7 step 7d): the exclusion
+# element names inet_ops' `&&` (code 2 ‖ the symbol ‖ inet's type reference), and the backing GiST
+# index, not partial, records the operator's function network_overlap(inet, inet) in its v31 list
+# beside its opclass list. Six non-overlapping networks and a NULL (not indexed) make the tree split.
+# The cores build this via
+#   CREATE TABLE t (id i32 PRIMARY KEY, net inet, EXCLUDE USING gist (net inet_ops WITH &&))
+#   INSERT INTO t VALUES (1, '10.0.0.0/16'), (2, '192.168.1.0/24'), (3, '2001:db8::/48'),
+#     (4, NULL), (5, '10.1.0.0/16'), (6, '172.16.0.0/12'), (7, '::1')
+HOST_EXCLUDE_TABLE = {
+  tables: [{ name: "t",
+             columns: [col("id", "i32", pk: true), col("net", "inet")],
+             indexes: [{ name: "t_net_excl", cols: [1], kind: "gist",
+                         host_deps: [{ name: "network_overlap", arg_types: [HOST_TYPES["inet"], HOST_TYPES["inet"]],
+                                       result: "boolean", component_id: "jed.example/inet/network_overlap(inet,inet)",
+                                       semantic_version: 0 }] }],
+             exclusions: [{ name: "t_net_excl", index: "t_net_excl",
+                            elements: [[1, { host: "&&", right: HOST_TYPES["inet"] }]] }],
+             rows: [[1, inet_body("10.0.0.0/16")], [2, inet_body("192.168.1.0/24")],
+                    [3, inet_body("2001:db8::/48")], [4, nil], [5, inet_body("10.1.0.0/16")],
+                    [6, inet_body("172.16.0.0/12")], [7, inet_body("::1")]] }]
+}.freeze
+
 # Host types of the fixed-width layout classes (v68, ../design/host-types.md §2.1/§8), written with
 # the layouts example extension: ord16/ord32/ord64 (int16/int32/int64) and hex3/hex8/hex16 (bytes(3),
 # bytes(8), bytes(16)). Each takes every byte rule of the built-in type of its class: an ord64 PRIMARY
@@ -3942,6 +3969,7 @@ FIXTURES = ([
     tables: ARRAY_TYPMOD_TABLE[:tables] },
   { file: "bpchar_table.jed", page_size: 256, types: BPCHAR_TABLE[:types], tables: BPCHAR_TABLE[:tables] },
   { file: "time_table.jed", page_size: 256, types: TIME_TABLE[:types], tables: TIME_TABLE[:tables] },
+  { file: "host_exclude_table.jed", page_size: 1024, tables: HOST_EXCLUDE_TABLE[:tables] },
   { file: "host_inet_table.jed", page_size: 1024, types: HOST_INET_TABLE[:types],
     tables: HOST_INET_TABLE[:tables] },
   { file: "host_layouts_table.jed", page_size: 1024, types: HOST_LAYOUTS_TABLE[:types],
@@ -4784,7 +4812,12 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
     out << u16(ex[:index].bytesize) << ex[:index].b
     out << u16(ex[:elements].size)
     ex[:elements].each do |col, op|
-      out << u16(col) << [{ "&&" => 0, "=" => 1 }.fetch(op)].pack("C")
+      if op.is_a?(Hash)
+        # v87: a host opclass's operator — code 2 ‖ u16 symbol ‖ the right operand's type reference.
+        out << u16(col) << [2].pack("C") << u16(op[:host].bytesize) << op[:host].b << host_ref(op[:right].merge(typmod: nil))
+      else
+        out << u16(col) << [{ "&&" => 0, "=" => 1 }.fetch(op)].pack("C")
+      end
     end
   end
   return out if root_data_page.nil? # v56: a table definition entry carries no state
@@ -8407,7 +8440,9 @@ def decode_table_entry(buf, pos, state: true)
     # v45: a GiST index may be partial (the backing index of EXCLUDE … WHERE, gist.md §7.1).
     raise "a gin index cannot be partial (v27)" if has_predicate && kb.getbyte(0) == 1
     has_host_deps = (fb.getbyte(0) & 0b100) != 0
-    raise "a non-btree index cannot have host-function dependencies (v31)" if has_host_deps && kb.getbyte(0) != 0 && !(kb.getbyte(0) == 2 && has_predicate)
+    # v87: a GiST index may record host functions without a predicate — those of the host operators
+    # of the exclusion it backs (checked once the exclusions are read).
+    raise "a non-btree index cannot have host-function dependencies (v31)" if has_host_deps && kb.getbyte(0) == 1
     index_root = nil
     index_root, pos = read_ptr(buf, pos) if state # v56: a definition entry carries no roots
     # v27: the partial-index predicate canonical text follows index_kind when bit1 is set.
@@ -8514,10 +8549,27 @@ def decode_table_entry(buf, pos, state: true)
     elc.unpack1("n").times do
       ob, pos = take(buf, pos, 2)
       opb, pos = take(buf, pos, 1)
-      raise "unsupported exclusion operator code (only 0=&&, 1== — v21)" if opb.getbyte(0) > 1
-      elements << [ob.unpack1("n"), { 0 => "&&", 1 => "=" }.fetch(opb.getbyte(0))]
+      raise "unsupported exclusion operator code (only 0=&&, 1==, 2=host — v87)" if opb.getbyte(0) > 2
+      if opb.getbyte(0) == 2
+        # v87: u16 symbol ‖ the right operand's type reference (a host type with its own opclass).
+        sym, pos = take_str(buf, pos)
+        raise "an exclusion host operator with no symbol" if sym.empty?
+
+        _type, h, pos = read_plain_type_ref(buf, pos, "an exclusion host operator's right type")
+        raise "an exclusion host operator over a type without its own GiST opclass" unless h && h[:gist]
+
+        elements << [ob.unpack1("n"), { host: sym.force_encoding("UTF-8"), right: h }]
+      else
+        elements << [ob.unpack1("n"), { 0 => "&&", 1 => "=" }.fetch(opb.getbyte(0))]
+      end
     end
     exclusions << { name: ename, index: iname, elements: elements }
+  end
+  indexes.each do |ix|
+    next unless ix[:kind] == "gist" && ix[:predicate].nil? && !ix[:host_deps].empty?
+    next if exclusions.any? { |ex| ex[:index] == ix[:name] && ex[:elements].any? { |_, op| op.is_a?(Hash) } }
+
+    raise "a whole GiST index with host-function dependencies backs no exclusion with a host operator (v87)"
   end
   root = nil
   row_count = nil

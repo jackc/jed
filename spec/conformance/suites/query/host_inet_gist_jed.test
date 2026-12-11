@@ -23,10 +23,6 @@ CREATE INDEX bad ON hosts USING gist (addr range_ops)
 statement error 42704
 CREATE INDEX bad ON hosts (addr inet_ops)
 
-# EXCLUDE with a host operator is a follow-on (host-types.md §4).
-statement error 0A000
-CREATE TABLE ex (id i32 PRIMARY KEY, a inet, EXCLUDE USING gist (a WITH &&))
-
 # The name may be omitted: the type's registered opclass is its default (PostgreSQL requires it).
 statement ok
 CREATE INDEX hosts_addr ON hosts USING gist (addr)

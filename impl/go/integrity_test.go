@@ -203,8 +203,8 @@ func TestIntegrityGoldensClean(t *testing.T) {
 		// The malformed_* goldens are deliberately damaged (each must report a finding instead).
 		damaged := strings.HasPrefix(name, "malformed_")
 		// host_inet_table needs the inet extension (an import cycle from this package);
-		// TestHostInetGoldenRead checks it clean under that environment.
-		if name == "host_inet_table.jed" {
+		// TestHostInetGoldenRead checks it clean under that environment, and host_exclude_table likewise (TestHostExcludeGoldenRead).
+		if name == "host_inet_table.jed" || name == "host_exclude_table.jed" {
 			continue
 		}
 		var cred *Credential

@@ -68,7 +68,9 @@ On the same environment builder, a host also registers:
   see its body; an integer- or `bool`-class type's see its key bytes (big-endian with the sign bit
   flipped; one byte `0`/`1`). The opclass carries a component identity and version (by default the
   type's), recorded with each GiST index that uses it: reopen with another one and the index is
-  skipped by reads and refuses writes (`XX002`) until `REINDEX` rebuilds it.
+  skipped by reads and refuses writes (`XX002`) until `REINDEX` rebuilds it. The opclass may also
+  list the type's own `=` (`{Symbol: "=", Right: <the type>}`; Go so far), which then serves
+  `col = q` and `EXCLUDE (col WITH =)`.
 
 Like functions, types are part of the immutable `Environment`, never written to the file. The file
 records each type's name, component identity, version and layout class where it is used.
@@ -206,6 +208,20 @@ SELECT net, gateway FROM route WHERE net >>= '10.1.2.77' ORDER BY masklen(net) D
 
 The operator class name after the key is optional: a host type's registered GiST opclass is its
 default. jed accepts the name so PostgreSQL's spelling works; any other name is `42704`.
+
+An `EXCLUDE` constraint may name any operator of the type's GiST opclass that is its own
+commutator (Go so far):
+
+```sql
+CREATE TABLE lease (id i32 PRIMARY KEY, net inet, EXCLUDE USING gist (net inet_ops WITH &&));
+INSERT INTO lease VALUES (1, '10.0.0.0/16');
+INSERT INTO lease VALUES (2, '10.0.5.0/24');  -- 23P01: the networks overlap
+```
+
+An operator that is not its own commutator (`<<`, whose commutator is `>>`) or that the opclass
+does not list is `42809`. The constraint records the operator's function: reopen with another
+component or version of it and writes are refused (`XX002`) until `REINDEX` rebuilds the
+constraint's index.
 
 ## Host values in host code
 
