@@ -2266,6 +2266,29 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           `ReservedTier::set_registrations`, `executor/reserved_set_functions.rs`
           `SET_KERNEL_BINDERS` and `resolve_set_call`; neither has a cross-check harness of its
           own: Go's counts stand).
+        - **As built (Go): a bare literal resolves once in the matcher.** A bare string or integer
+          literal argument of a scalar or set call is held unresolved, typed `unknown` or by its
+          integer width, until a step takes it: the exact step, the coercion pass (only for a
+          candidate that converts it), the literal retry and the reserved binding each build it
+          where they use it, so a rejected candidate builds nothing. A rejected generic candidate
+          allocates nothing (its positions bind into fixed arrays, copied into one allocation on
+          success), the coercion and literal steps keep their scratch on the stack, and the
+          coercion table reads each target type once. Nothing observable moves:
+          `TestMatcherShortcutsAgree` resolves every reserved scalar and set name (about 1.4M
+          calls, literal-bearing argument tuples, named and VARIADIC forms, both environments)
+          with the hold on and off, comparing error, type, parameter types, flags, operator cost
+          and node, and runs each constant `FROM` call and its EXPLAIN in both modes. Go medians
+          of five alternating rounds, against 18b456c36 / a3c65db8e (pre-item 4) / 7ad1b9f76
+          (pre-set registrations): PlanResolverHookSRF −5.2% / +0.9% / +4.4% (462 allocations a
+          statement against 493 / 461 / 461, bytes below all three), PlanResolverHookCalls −2.5%
+          / +3.4% / −1.5% (1,401 allocations against 1,504 / 1,337 / 1,504), PlanBuiltinCalls,
+          PlanOperators, PlanAggregateCalls and CreateMemory within ±1% of 18b456c36 with fewer
+          or equal allocations. What remains of the SRF lane is the registration path itself:
+          `generate_series`, `unnest` and `regexp_matches` plan at 7ad1b9f76's time, while a
+          jsonb set call with a literal document (`jsonb_each('{"a":1}')`) is about 10% slower
+          (0.8 µs) — form lookup, the coercion pass a text literal cannot pass, the literal retry
+          and the general reserved binding, where the hook read the literal directly. Rust and TS
+          port the same holding points (`TODO.md`).
      5. **Non-role `scalarType` members retire** (§3.6 item 5), one type at a time once no row
         names it as a token: `uuid` and `bytea` first (their `bytes(n)` and `varbytes` carrier jobs
         move to the class), then `json`, `jsonb`, `jsonpath`, `date`, `time`, `timestamp`,

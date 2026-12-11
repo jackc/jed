@@ -556,12 +556,15 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     needs an implicit cast (`div(d, 2)`, `make_timestamp(…, 5)`, `corr(i, i)`) now goes through
     the generic coercion pass where a hand resolver typed it directly: about 0.2–0.4 µs a call in
     Rust (+5–8% planning a statement of such calls), +5% TS, +2–3% Go (step 6c items 3–4).
-    Candidates: cut `bind_generic`/`gen_call_args` allocations, resolve the converted call once
-    (TS resolves `make_timestamp`'s integer `sec` twice), memoize per (name, argument types) as the
-    operator matcher does. A call whose string literals fail the coercion pass and then take the
-    literal retry (`jsonb_set(j, '{a}', '1')`) pays both: +0.5–0.7 µs a call in Rust (a planning
-    lane of such calls +13%); the retry could run first when every untyped argument is a literal
-    the exact step could not place. _(size: S)_
+    **Go done** (builtin-registration.md §7 step 6c item 4, "as built (Go)"): a bare string or
+    integer literal is held unresolved until a matcher step takes it, a rejected generic candidate
+    allocates nothing; PlanResolverHookSRF −5% against the pre-change tip, +4% against the
+    pre-set-registration base (the jsonb set calls' registration path). **Rust and TS remain**:
+    port the same holding points and allocation-free rejection (TS resolves `make_timestamp`'s
+    integer `sec` twice), and `TestMatcherShortcutsAgree`. Still open in every core: memoize per
+    (name, argument types) as the operator matcher does, or run the literal retry first when
+    every untyped argument is a literal the exact step could not place (`jsonb_set(j, '{a}',
+    '1')`, `jsonb_each('{"a":1}')`). _(size: S)_
 - [x] **Runtime function registry.** → [extensibility.md §5](spec/design/extensibility.md)
   - [ ] _follow-on:_ built-in type-vtable dogfood (Fork A).
 - [x] **Batched host scalar functions.** → [extensibility.md §4.2/§5.1](spec/design/extensibility.md)

@@ -251,8 +251,10 @@ func shortcutScalarDiff(sess *Session, tbl *catTable, expr exprNode) string {
 		withShortcuts(off, func() {
 			params := sess.engine.newParamTypes()
 			node, ty, err := resolve(singleScope(sess.engine, tbl), expr, nil, &aggCtx{}, params)
-			r = shortcutResult{node: node, ty: ty, types: params.types, nonimmutable: params.nonimmutable,
-				attemptUnsafe: params.attemptUnsafe, uncacheable: params.uncacheable, operatorCost: params.operatorCost}
+			r = shortcutResult{
+				node: node, ty: ty, types: params.types, nonimmutable: params.nonimmutable,
+				attemptUnsafe: params.attemptUnsafe, uncacheable: params.uncacheable, operatorCost: params.operatorCost,
+			}
 			if err != nil {
 				r = shortcutResult{err: errString(err)}
 			}
@@ -269,8 +271,10 @@ func shortcutSetDiff(sess *Session, tbl *catTable, name string, fc *funcCallExpr
 		withShortcuts(off, func() {
 			params := sess.engine.newParamTypes()
 			table, plan, err := sess.engine.resolveSRF(name, fc.Args, fc.ArgNames, nil, nil, singleScope(sess.engine, tbl), nil, params)
-			r = shortcutResult{table: table, plan: plan, types: params.types, nonimmutable: params.nonimmutable,
-				attemptUnsafe: params.attemptUnsafe, uncacheable: params.uncacheable, operatorCost: params.operatorCost}
+			r = shortcutResult{
+				table: table, plan: plan, types: params.types, nonimmutable: params.nonimmutable,
+				attemptUnsafe: params.attemptUnsafe, uncacheable: params.uncacheable, operatorCost: params.operatorCost,
+			}
 			if err != nil {
 				r = shortcutResult{err: errString(err)}
 			}
