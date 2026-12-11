@@ -171,7 +171,13 @@ eval *logic* they dispatch to stays hand-written (§2).
   `NewEngineKernelAggregate` per argument type tuple of every catalog aggregate row a plain
   aggregate kernel implements (a row named by exact types at those types, a family row at each
   member type, a polymorphic family once at the kernel's pseudo-type, the statistics aggregates'
-  `numeric` pseudo-family as `(f64, f64)`), registered through `RegisterAggregate`. The same files carry the
+  `numeric` pseudo-family as `(f64, f64)`), registered through `RegisterAggregate`. A function row
+  named by its families registers a polymorphic family as its pseudo-type (`lower(anyrange)`), and a
+  `promoted` result over exact types is the tuple's higher-ranked member. While a step lands Go
+  first, an entry's transitional `cores` field (kernels.toml, catalog.toml) makes each core's
+  generated files its own view — `gen_kernels.rb` and `gen_catalog.rb` emit only the entries of the
+  file's core, and verify.rb runs checks 27 and 28 over each core's view
+  ([builtin-registration.md §7](builtin-registration.md) step 6c item 4). The same files carry the
   **type codecs** (`[[codec]]`, `ENGINE_CODEC_ROWS` / `engineCodecRows`;
   [builtin-registration.md §3.6](builtin-registration.md) item 1): each codec's name, its type, that
   type's class and `bytes(n)` width (derived from `scalars.toml`), its typmod packing, session input

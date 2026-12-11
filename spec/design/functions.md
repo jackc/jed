@@ -478,7 +478,9 @@ The other dedicated resolvers (`make_interval`/`make_timestamp`/`make_date`, the
 and VARIADIC functions, aggregates) keep their own argument typing. Each name a dedicated resolver
 types is registered with a provisional **resolver hook** (kernels.toml `[[resolver_hook]]`,
 [builtin-registration.md §7](builtin-registration.md) step 6b), which the registry returns for the name; the hook runs the resolver, so the typing rules
-above are unchanged.
+above are unchanged. Step 6c item 4 retires the hooks whose names the signature language states,
+their rows registering as signatures (in Go so far `div`, `lower`/`upper` and the range functions;
+a polymorphic slot settles its unknown arguments as §9.1 does).
 
 **A parameter an earlier occurrence typed.** A `$N` is unknown-typed only until an occurrence fixes
 its type. Resolution meets a statement's occurrences in a fixed order (below). Once one has typed
