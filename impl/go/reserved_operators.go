@@ -339,10 +339,12 @@ func (t *reservedTier) matchBinaryOperator(symbol string, lt, rt resolvedType) (
 
 // operatorMemoKey is a memoized operator question: a symbol over two built-in operand types (a
 // typmod aside, which an operator's choice never reads: the answer runs the operands as written or
-// at the operator's own types).
+// at the operator's own types). An operand of a built-in type with no scalar member (uuid, json, …;
+// builtin-registration.md §3.6 item 5) is its preloaded entry's name, with scalarNone.
 type operatorMemoKey struct {
 	symbol string
 	l, r   scalarType
+	lb, rb string
 }
 
 // operatorMemo is a memoized answer: the operator's id in operatorRegistrations (-1 for none) and
@@ -355,14 +357,28 @@ type operatorMemo struct {
 }
 
 // operatorMemoKeyOf is the memo key of symbol over operands of types lt and rt, when both are
-// built-in scalar types (a typed operand of a scalar or preloaded type): an unknown operand, a host
-// type, an enum, an array, a range or a composite (whose answer reads more than its scalar) is not
-// memoized. The reserved operators are process-wide and immutable, so the answer is a pure function
-// of the key; a host operator of the symbol is matched after them, outside the memo.
+// built-in types (a typed operand of a scalar or preloaded type): an unknown operand, a
+// host-registered type, an enum, an array, a range or a composite (whose answer reads more than its
+// scalar) is not memoized. The reserved operators are process-wide and immutable, and the matcher
+// reads a host-path operand only by its type's name (hostSigType.equal), so the answer is a pure
+// function of the key; a host operator of the symbol is matched after them, outside the memo.
 func operatorMemoKeyOf(symbol string, lt, rt resolvedType) (operatorMemoKey, bool) {
-	l, lok := resolvedToScalar(lt)
-	r, rok := resolvedToScalar(rt)
-	return operatorMemoKey{symbol: symbol, l: l, r: r}, lok && rok
+	l, lb, lok := operatorMemoOperand(lt)
+	r, rb, rok := operatorMemoOperand(rt)
+	return operatorMemoKey{symbol: symbol, l: l, r: r, lb: lb, rb: rb}, lok && rok
+}
+
+// operatorMemoOperand is one operand's part of a memo key: its scalar, or, for a built-in type with
+// no scalar member, its entry's name. A host-registered type has neither: its names are a host's,
+// not a fixed set the process-wide memo may grow by.
+func operatorMemoOperand(t resolvedType) (scalarType, string, bool) {
+	if st, ok := resolvedToScalar(t); ok {
+		return st, "", true
+	}
+	if t.kind == rtHost && t.host.isPreloaded && t.host.scalar == scalarNone {
+		return scalarNone, t.host.name, true
+	}
+	return scalarNone, "", false
 }
 
 // choice restates a memoized answer over the operands lt and rt.

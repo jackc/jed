@@ -42,3 +42,21 @@ func TestOperatorMemoAgrees(t *testing.T) {
 	}
 	t.Logf("%d operator questions agree", asked)
 }
+
+// TestOperatorMemoKeysScalarless holds that an operator over a built-in type with no scalar member
+// (uuid, bytea, json, jsonb, jsonpath) is memoized as a scalar one is, so a planned `uuid = uuid`
+// does not re-run the matcher, its key naming the type; a host-registered type is not memoized.
+func TestOperatorMemoKeysScalarless(t *testing.T) {
+	for _, rt := range []resolvedType{uuidRT, byteaRT, jsonRT, jsonbRT, jsonpathRT} {
+		if _, ok := operatorMemoKeyOf("=", rt, rt); !ok {
+			t.Fatalf("%s = %s is not memoized", rtName(rt), rtName(rt))
+		}
+	}
+	if k, _ := operatorMemoKeyOf("=", uuidRT, byteaRT); k.lb != "uuid" || k.rb != "bytea" {
+		t.Fatalf("a scalarless operand's key does not name its type: %+v", k)
+	}
+	host := &hostTypeEntry{name: "uuid", scalar: scalarNone}
+	if _, ok := operatorMemoKeyOf("=", resolvedType{kind: rtHost, host: host}, uuidRT); ok {
+		t.Fatal("a host-registered operand is memoized")
+	}
+}

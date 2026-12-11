@@ -1943,7 +1943,10 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         never iterated); an unknown, host, enum, array, range or composite operand bypasses it,
         and host operators are ranked outside it (below), so one memo serves every environment.
         PlanOperators fell from +15% to +3.8% of the pre-switch base (`TestOperatorMemoAgrees`
-        checks every symbol over every scalar pair against the uncached matcher).
+        checks every symbol over every scalar pair against the uncached matcher). A built-in type
+        whose scalar member retired (step 6c item 5) keys the memo by its entry's name, which is
+        all the matcher reads of a host-path operand; a host-registered type still bypasses it
+        (Go, 2026-12-11: until then every planned `uuid = uuid` re-ran the matcher).
         *Host operators ranked with the reserved ones, all cores (2026-12-10; D1 items 2–3).* A
         symbol's reserved operators — over a host operand, through its implicit cast
         (extensibility.md §4.2.2 step 3), the cast's cost added — and its host operators are
