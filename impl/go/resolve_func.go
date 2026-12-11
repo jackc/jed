@@ -3511,8 +3511,8 @@ func resolveHostLiteralCall(s *scope, fc *funcCallExpr, forms []hostCallForm, ra
 	if err != nil || !ok {
 		return nil, resolvedType{}, false, err
 	}
-	if e := forms[k].entry; e != nil {
-		r, t, err := bindReservedCall(s, fc, e, rargs, tys, literals, ag, params)
+	if forms[k].entry != nil {
+		r, t, err := bindReservedCall(s, fc, &forms[k], rargs, tys, literals, ag, params)
 		return r, t, err == nil, err
 	}
 	r, t, err := finishHostCall(s, fc, &forms[k], rargs, gen, op, params)
@@ -3978,8 +3978,8 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, forms []hostCallForm, op
 		return nil, resolvedType{}, false, err
 	}
 	params.operatorCost = chosen.score
-	if e := forms[chosen.host].entry; e != nil {
-		r, t, err := bindReservedCall(s, fc, e, rargs, ctys, nil, ag, params)
+	if forms[chosen.host].entry != nil {
+		r, t, err := bindReservedCall(s, fc, &forms[chosen.host], rargs, ctys, nil, ag, params)
 		return r, t, err == nil, err
 	}
 	r, t, err := finishHostCall(s, fc, &forms[chosen.host], rargs, chosen.call, op, params)

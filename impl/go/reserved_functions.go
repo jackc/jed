@@ -31,6 +31,95 @@ func (t *reservedTier) functionForms(name string, nargs int) []hostCallForm {
 	return byArity[nargs]
 }
 
+// reservedFormKey keys the memoized positional call forms of a reserved name with a call notation.
+type reservedFormKey struct {
+	name       string
+	nargs      int
+	variadicKw bool
+}
+
+// callForms is the call forms in which the reserved scalar functions of name take a call of nargs
+// arguments (names[k] the k-th argument's name, nil when positional; variadicKw the VARIADIC keyword
+// on the last), as callForms expands a host function's (extensibility.md §4.2.7): a VARIADIC
+// registration's spread or keyword form, a registration's defaults, its named notation. A form that
+// is not its registration's parameters as written carries a call-order copy of the registration
+// (entry), whose id is the registration's; bindReservedCall lays its arguments back out. Each form
+// is of the reserved tier. Shared when positional (the caller must not modify the slice).
+func (t *reservedTier) callForms(name string, nargs int, names []*string, variadicKw bool) []hostCallForm {
+	t.scalarRegistrations()
+	named := namedCall(names)
+	if !named && !variadicKw && !t.fnNotation[name] {
+		return t.functionForms(name, nargs)
+	}
+	if named {
+		return t.buildCallForms(name, nargs, names, true, variadicKw)
+	}
+	key := reservedFormKey{name, nargs, variadicKw}
+	if v, ok := t.fnFormMemo.Load(key); ok {
+		return v.([]hostCallForm)
+	}
+	v, _ := t.fnFormMemo.LoadOrStore(key, t.buildCallForms(name, nargs, nil, false, variadicKw))
+	return v.([]hostCallForm)
+}
+
+// buildCallForms is callForms over the registrations of name.
+func (t *reservedTier) buildCallForms(name string, nargs int, names []*string, named, variadicKw bool) []hostCallForm {
+	var out []hostCallForm
+	for _, id := range t.fnEntriesNamed[name] {
+		e := &t.fnEntries[id]
+		form, ok := e.callForm(id, nargs, names, named, variadicKw)
+		if !ok {
+			continue
+		}
+		form.tier = reservedTierRank
+		if form.identity() {
+			form.entry = e
+		} else {
+			// The registration in call order: its slots (a generic form's) and argument types as the
+			// call's arguments reach them.
+			g := *e
+			if form.gen != nil {
+				g = *form.gen
+			}
+			g.argTypes = form.argTypes
+			form.entry = &g
+			if form.gen != nil {
+				form.gen = &g
+			}
+		}
+		out = addCallForm(out, form)
+	}
+	return slices.Clip(out)
+}
+
+// layoutReservedArgs lays a non-identity form's call-order arguments (rargs, of types tys) back out
+// in its registration decl's declared parameter order: a named argument at its parameter, an omitted
+// parameter's default as a constant of its type. A VARIADIC "any" spread is already its parameters'
+// order, each spread argument its own (extensibility.md §4.2.8).
+func layoutReservedArgs(decl *hostFuncEntry, form *hostCallForm, rargs []*rExpr, tys []resolvedType) ([]*rExpr, []resolvedType) {
+	if form.nvargs > 0 {
+		if !decl.variadicAny {
+			panic("BUG: reserved function " + decl.name + " spreads into a VARIADIC array")
+		}
+		return rargs, tys
+	}
+	arity := len(decl.argTypes)
+	out := make([]*rExpr, arity)
+	otys := make([]resolvedType, arity)
+	for k := range rargs {
+		p := form.paramOf(k)
+		out[p], otys[p] = rargs[k], tys[k]
+	}
+	slots := decl.signatureSlots()
+	first := arity - len(decl.defaults)
+	for p := range out {
+		if out[p] == nil {
+			out[p], otys[p] = valueToRExpr(decl.defaults[p-first]), slotType(slots[p])
+		}
+	}
+	return out, otys
+}
+
 // functionParamNames is the parameter names of the reserved scalar function name's registration
 // that declares them (make_date's year, month, day), nil when none does.
 func (t *reservedTier) functionParamNames(name string) []string {
@@ -81,7 +170,9 @@ func entryAdmitsExactly(e *hostFuncEntry, tys []resolvedType) bool {
 			if !polySlotAdmits(sl.kind, tys[i]) {
 				return false
 			}
-			poly++
+			if sl.kind != slotAny {
+				poly++
+			}
 		case !sigMatchesExactly(sl.sig, tys[i]):
 			return false
 		}
@@ -93,10 +184,11 @@ func entryAdmitsExactly(e *hostFuncEntry, tys []resolvedType) bool {
 	return true
 }
 
-// hasPolySlot reports a reserved function with a polymorphic slot.
+// hasPolySlot reports a reserved function with a polymorphic slot binding a type variable ("any"
+// binds none: each of its arguments is of its own type).
 func hasPolySlot(e *hostFuncEntry) bool {
 	for _, sl := range e.slots {
-		if sl.polymorphic() {
+		if sl.polymorphic() && sl.kind != slotAny {
 			return true
 		}
 	}
@@ -301,8 +393,15 @@ func slotFamilyName(e *hostFuncEntry, i int) string {
 // literals, is resolved again with that family's type (recording a $N's type, input-converting a
 // literal); a bare NULL stays a NULL node of that type. The kernel's binder then builds the node at
 // the argument types and the result type e's rule decides, as the registration's kernel computes it
-// (builtin-registration.md §7 step 6c item 3).
-func bindReservedCall(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*rExpr, tys []resolvedType, literals []bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+// (builtin-registration.md §7 step 6c item 3). A form that is not its registration's parameters as
+// written (a VARIADIC spread, a default, named notation) is bound over its call-order copy and its
+// arguments laid back out in declared order for the kernel (layoutReservedArgs); a VARIADIC "any"
+// parameter given the VARIADIC keyword must be passed an array (42804).
+func bindReservedCall(s *scope, fc *funcCallExpr, form *hostCallForm, rargs []*rExpr, tys []resolvedType, literals []bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	e := form.entry
+	if fc.Variadic && e.variadicAny && (len(tys) == 0 || tys[len(tys)-1].kind != rtArray) {
+		return nil, resolvedType{}, variadicNotArray()
+	}
 	var elem *resolvedType
 	poly := hasPolySlot(e)
 	if poly {
@@ -334,33 +433,32 @@ func bindReservedCall(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*rEx
 	epoch := fc.Name == "date_part" && len(rargs) > 0 && rargs[0].kind == reConstText && strings.EqualFold(rargs[0].cText, "epoch")
 	params.nonimmutable = params.nonimmutable || (e.volatility != VolatilityImmutable && !epoch)
 	params.attemptUnsafe = params.attemptUnsafe || e.volatility == VolatilityVolatile
-	if e.generic() && e.rule.kind == resultPoly {
-		// A polymorphic result is the type its slots bind (lower(anyrange) → the element type).
-		rt, err := polyResultType(polymorphicSlotName(e.rule.poly), elem)
-		if err != nil {
+	// The result: a polymorphic one is the type its slots bind (lower(anyrange) → the element type),
+	// a fixed container one the registration's own type (string_to_array → text[]), another its
+	// type or its rule's over the call-order arguments.
+	var rt resolvedType
+	result := scalarNone
+	switch {
+	case e.generic() && e.rule.kind == resultPoly:
+		var err error
+		if rt, err = polyResultType(polymorphicSlotName(e.rule.poly), elem); err != nil {
 			return nil, resolvedType{}, err
 		}
-		st, _ := resolvedToScalar(rt)
-		node, err := engineKernelBinders[e.ekernel.name](kernelCall{k: e.ekernel, args: rargs, tys: tys, result: st, s: s, params: params})
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		return node, rt, nil
+		result, _ = resolvedToScalar(rt)
+	case e.generic() && e.rule.kind == resultFixed && e.rule.fixed.ctype != nil:
+		rt = *e.rule.fixed.ctype
+	default:
+		result = reservedResult(e, tys)
+		rt = resolvedTypeOf(result)
 	}
-	if e.generic() && e.rule.kind == resultFixed && e.rule.fixed.ctype != nil {
-		// A fixed container result (string_to_array → text[]) is the registration's own type.
-		node, err := engineKernelBinders[e.ekernel.name](kernelCall{k: e.ekernel, args: rargs, tys: tys, result: scalarNone, s: s, params: params})
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		return node, *e.rule.fixed.ctype, nil
+	if !form.identity() {
+		rargs, tys = layoutReservedArgs(&reservedOf(s).fnEntries[form.id], form, rargs, tys)
 	}
-	result := reservedResult(e, tys)
-	node, err := engineKernelBinders[e.ekernel.name](kernelCall{k: e.ekernel, args: rargs, tys: tys, result: result, s: s, params: params})
+	node, err := engineKernelBinders[e.ekernel.name](kernelCall{k: e.ekernel, args: rargs, tys: tys, result: result, s: s, params: params, variadic: fc.Variadic})
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	return node, resolvedTypeOf(result), nil
+	return node, rt, nil
 }
 
 // matchScalarCall resolves a scalar function call of resolved arguments rargs, of types tys, through
@@ -374,11 +472,11 @@ func bindReservedCall(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*rEx
 func matchScalarCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	name := fc.Name
 	reg := hostRegistryOf(s)
-	reserved := reg.reservedTier().functionForms(name, len(tys))
+	reserved := reg.reservedTier().callForms(name, len(tys), fc.ArgNames, fc.Variadic)
 	if k := reservedExactForm(reserved, tys); k >= 0 {
-		return bindReservedCall(s, fc, reserved[k].entry, rargs, tys, nil, ag, params)
+		return bindReservedCall(s, fc, &reserved[k], rargs, tys, nil, ag, params)
 	}
-	forms := reg.callForms(name, len(tys), nil, false)
+	forms := reg.callForms(name, len(tys), fc.ArgNames, fc.Variadic)
 	if k, ok := hostExactSigMatch(formSigs(forms), formIndexes(forms), tys); ok {
 		return finishHostCall(s, fc, &forms[k], rargs, nil, false, params)
 	}

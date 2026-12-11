@@ -54,7 +54,7 @@ var _ = [len(resolverHookRows)]struct{}([int(hookIDCount) - 1]struct{}{})
 
 // resolverHookIDs binds every resolver hook of kernels.toml by name to its resolver's id.
 var resolverHookIDs = map[string]resolverHookID{
-	"resolve_variadic_any":      hookIDVariadicAny,
+	"resolve_json_build":        hookIDVariadicAny,
 	"resolve_make_interval":     hookIDMakeInterval,
 	"resolve_make_datetime":     hookIDMakeDatetime,
 	"resolve_timezone":          hookIDTimezone,
@@ -208,8 +208,10 @@ func noNamedNoStar(fc *funcCallExpr) error {
 	return nil
 }
 
-// hookVariadicAny types the VARIADIC "any" functions (concat, format, num_nulls, the json builders;
-// array-functions.md §12).
+// hookVariadicAny types the json builders (resolve_json_build; array-functions.md §12), VARIADIC
+// "any" functions whose node reads their arguments' types and whose volatility depends on them.
+// concat, concat_ws, format, num_nulls and num_nonnulls are signatures (builtin-registration.md §7
+// step 6c item 4).
 func hookVariadicAny(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	if err := rejectNamed(fc.Name, fc.ArgNames); err != nil {
 		return nil, resolvedType{}, err

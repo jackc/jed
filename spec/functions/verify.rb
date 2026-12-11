@@ -955,8 +955,9 @@ def check_resolver_hooks(catalog, operators, set_returning, kernels, codecs, cor
       hooked[h["call"]][n] = id
     end
   end
-  # Every name the generic catalog path cannot resolve has a hook: a polymorphic row a scalar kernel
-  # names by its families registers as a signature (lower(anyrange), §7 step 6c item 4).
+  # Every name the generic catalog path cannot resolve has a hook: a polymorphic or VARIADIC row a
+  # scalar kernel names by its families registers as a signature (lower(anyrange), concat(VARIADIC
+  # "any"), §7 step 6c item 4).
   registered = kernels.reject { |k| k["window"] || k["aggregate"] }.flat_map do |k|
     Array(k["builtin"]).filter_map { |b| [b["name"], b["families"]] if b["families"] }
   end.to_set
@@ -964,7 +965,7 @@ def check_resolver_hooks(catalog, operators, set_returning, kernels, codecs, cor
     poly = o["arg_families"].any? { |f| POLYMORPHIC_FAMILIES.include?(f) }
     next unless o["variadic"] || poly
     next if hooked["scalar"][o["name"]]
-    next if !o["variadic"] && registered.include?([o["name"], o["arg_families"]])
+    next if registered.include?([o["name"], o["arg_families"]])
     fail!("catalog.toml: function #{o['name']} (#{o['variadic'] ? 'VARIADIC' : 'a polymorphic slot'}) has no scalar resolver hook (#{core})")
   end
   srf_names.each do |n|

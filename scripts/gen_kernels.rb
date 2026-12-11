@@ -265,7 +265,7 @@ def reserved_functions
             args = b[:args]
             result = row["result"] == "promoted" ? args.max_by { |t| rank.fetch(t) } : row["result"]
           end
-          [row["name"], args, result, k[:name], row["arg_names"]]
+          [row["name"], args, result, k[:name], row["arg_names"], row["variadic"]]
         end
       end
     end
@@ -273,10 +273,12 @@ def reserved_functions
 end
 
 # A registration of a row with parameter names (make_date(year, month, day)) declares them, so named
-# notation reaches it (builtin-registration.md §7 step 6c item 4).
+# notation reaches it, and of a VARIADIC row its VARIADIC last parameter, so a spread or the VARIADIC
+# keyword's array reaches it (builtin-registration.md §7 step 6c item 4).
 def go_reserved_functions
-  reserved_functions.map do |name, args, result, kernel, names|
+  reserved_functions.map do |name, args, result, kernel, names, variadic|
     named = names ? ".WithParamNames(#{str_list(names)})" : ""
+    named += ".WithVariadic()" if variadic
     "\t\tNewEngineKernelFunction(\"#{name}\", []string{#{str_list(args)}}, \"#{result}\", \"#{kernel}\")#{named},"
   end.join("\n")
 end

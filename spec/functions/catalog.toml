@@ -5598,8 +5598,9 @@ errors         = ["22025", "2200C"]
 #    `n$`, the `-` flag, a width, and a `*` / `*n$` width argument. A NULL format string → NULL; a NULL
 #    VARIADIC array is no arguments. Malformed specifiers are 22023, an over-long number 22003, %I of a
 #    NULL 22004; a `*` width argument that is not an integer is that text's integer-input error (22P02 /
-#    22003). PostgreSQL's separate one-argument format(text) row is folded in: a zero-argument spread is
-#    allowed (the fixed-param floor, like the json builders). An amplifier (widths, and positional reuse).
+#    22003). PostgreSQL's separate one-argument format(text) is the row below (Go; Rust's and
+#    TypeScript's hook still folds it in, a zero-argument spread allowed). An amplifier (widths, and
+#    positional reuse).
 # volatility = "stable", as PostgreSQL declares all three (an argument's output text can depend on a
 # session setting), so none may appear in an index expression (42P17). No parameter names.
 [[operator]]
@@ -5637,6 +5638,21 @@ arg_resolution = "none"
 result         = "text"
 null           = "none"
 errors         = ["42804", "22023", "22003", "22004", "22P02", "54000"]
+
+# PostgreSQL's one-argument format(text), a row of its own once the call forms are signatures
+# (builtin-registration.md §7 step 6c item 4): the format string with no argument to fill (a
+# specifier reading one is 22023).
+[[operator]]
+volatility     = "stable"
+name           = "format"
+kind           = "function"
+arity          = 1
+arg_families   = ["text"]
+arg_resolution = "none"
+result         = "text"
+null           = "none"
+errors         = ["22003", "22023"]
+cores          = ["go"]
 
 # Regular-expression scalar functions (../design/regex.md §8). jed's RE2-able flavor (not PG-flavor-
 # compatible) over the hand-written Pike VM. STRICT (null = "propagates" — a NULL arg → NULL).

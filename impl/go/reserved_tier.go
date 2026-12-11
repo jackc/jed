@@ -67,6 +67,12 @@ type reservedTier struct {
 	// fnForms is the registrations' call forms by name and then argument count
 	// (reservedTier.functionForms), built with them.
 	fnForms map[string][][]hostCallForm
+	// fnNotation marks a name with a registration taking a call beyond its parameter count as
+	// written — a VARIADIC parameter or defaults (extensibility.md §4.2.7) — whose call forms are
+	// built per call shape (reservedTier.callForms) and memoized in fnFormMemo (reservedFormKey →
+	// []hostCallForm: a pure function of the key, filled lazily, never iterated).
+	fnNotation map[string]bool
+	fnFormMemo sync.Map
 	// ops are the reserved component's operators — every catalog operator row with a symbol at each
 	// type tuple, registered through RegisterOperator (registerReservedOperators,
 	// builtin-registration.md §7 step 6c item 3) — and opFns the functions they name, which no call
@@ -224,6 +230,12 @@ func (t *reservedTier) registerFunctions() {
 			byArity[n] = append(byArity[n], f)
 		}
 		t.fnForms[name] = byArity
+	}
+	t.fnNotation = map[string]bool{}
+	for i := range t.fnEntries {
+		if e := &t.fnEntries[i]; e.variadic || len(e.defaults) > 0 {
+			t.fnNotation[e.name] = true
+		}
 	}
 }
 

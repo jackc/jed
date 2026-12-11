@@ -144,25 +144,33 @@ func crossCheckHookIn(t *testing.T, c hookCrossCheckCase, env *Environment, host
 					}
 					args[i] = a
 				}
-				call := name + "(" + strings.Join(args, ", ") + ")"
-				if seen[call] {
-					continue
+				variants := []string{name + "(" + strings.Join(args, ", ") + ")"}
+				if tier.isVariadicFunc(name) && len(args) > 0 {
+					// The VARIADIC keyword on the last argument.
+					kw := slices.Clone(args)
+					kw[len(kw)-1] = "VARIADIC " + kw[len(kw)-1]
+					variants = append(variants, name+"("+strings.Join(kw, ", ")+")")
 				}
-				seen[call] = true
-				calls++
-				hook, matcher, diff := crossCheckHookCall(sess, tbl, name, call)
-				if diff == "" {
-					continue
-				}
-				if class := c.taken(call, hook, matcher); class != "" {
-					taken[class]++
-					continue
-				}
-				mismatches++
-				cls := diffClass(hook, matcher)
-				classes[cls]++
-				if classes[cls] <= 3 {
-					t.Errorf("[%s] %s: %s", cls, call, diff)
+				for _, call := range variants {
+					if seen[call] {
+						continue
+					}
+					seen[call] = true
+					calls++
+					hook, matcher, diff := crossCheckHookCall(sess, tbl, name, call)
+					if diff == "" {
+						continue
+					}
+					if class := c.taken(call, hook, matcher); class != "" {
+						taken[class]++
+						continue
+					}
+					mismatches++
+					cls := diffClass(hook, matcher)
+					classes[cls]++
+					if classes[cls] <= 3 {
+						t.Errorf("[%s] %s: %s", cls, call, diff)
+					}
 				}
 			}
 		}

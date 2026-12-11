@@ -175,6 +175,8 @@ type kernelCall struct {
 	ops [2]*rExpr
 	// elem is a range operator's element type, which its node carries (reRangeOp.relem).
 	elem scalarType
+	// variadic reports a call passing its VARIADIC parameter's array with the VARIADIC keyword.
+	variadic bool
 }
 
 // arg is the call's argument i: args[i], or an operator row's operand.
@@ -319,7 +321,21 @@ var engineKernelBinders = func() map[string]kernelBinder {
 			return node, err
 		}
 	}
+	// variadicFn binds a VARIADIC "any" function kernel to its reVariadic node: the fixed arguments
+	// and then each spread argument, or the array the VARIADIC keyword passed (array-functions.md
+	// §12; builtin-registration.md §7 step 6c item 4).
+	variadicFn := func(fn variadicFunc) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reVariadic, vfunc: fn, sargs: c.args, variadicArray: c.variadic, immutableCall: c.k.volatility == VolatilityImmutable}, nil
+		}
+	}
 	m := map[string]kernelBinder{
+		"any_concat":                  variadicFn(vfConcat),
+		"any_concat_ws":               variadicFn(vfConcatWs),
+		"any_format":                  variadicFn(vfFormat),
+		"text_format":                 variadicFn(vfFormat),
+		"any_num_nulls":               variadicFn(vfNumNulls),
+		"any_num_nonnulls":            variadicFn(vfNumNonnulls),
 		"regexp_match":                regexFn(rxMatch, -1),
 		"regexp_match_flags":          regexFn(rxMatch, 2),
 		"regexp_split_to_array":       regexFn(rxSplitToArray, -1),

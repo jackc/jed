@@ -5556,6 +5556,106 @@ cost = "operator_eval"
 host = false
 builtin = [{ name = "adjacent", families = ["anyrange", "anyrange"] }]
 
+# --- the VARIADIC functions (builtin-registration.md §7 step 6c item 4, Go first) -------------
+# The VARIADIC "any" scalar functions (array-functions.md §12): each kernel takes its fixed
+# parameters and then the spread arguments, each its own argument of its own type, or the one array
+# the VARIADIC keyword passes; its node renders or counts them as the function always has.
+# PostgreSQL's one-argument format(text) is a row of its own.
+
+# any_concat: concat(VARIADIC "any"): the non-NULL arguments' output text, joined (concat(NULL) is '').
+[[kernel]]
+name = "any_concat"
+args = [{ polymorphic = "any" }]
+result = { types = ["text"] }
+volatility = "stable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["42804"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "concat", families = ["any"], kind = "function" }]
+cores = ["go"]
+
+# any_concat_ws: concat_ws(text, VARIADIC "any"): the non-NULL arguments joined by the separator; a
+# NULL separator gives NULL.
+[[kernel]]
+name = "any_concat_ws"
+args = [{ types = ["text"] }, { polymorphic = "any" }]
+result = { types = ["text"] }
+volatility = "stable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["42804", "54000"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "concat_ws", families = ["text", "any"] }]
+cores = ["go"]
+
+# any_format: format(text, VARIADIC "any"): the format string's specifiers filled from the arguments;
+# a NULL format string gives NULL.
+[[kernel]]
+name = "any_format"
+args = [{ types = ["text"] }, { polymorphic = "any" }]
+result = { types = ["text"] }
+volatility = "stable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003", "22004", "22023", "22P02", "42804", "54000"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "format", families = ["text", "any"] }]
+cores = ["go"]
+
+# text_format: format(text): the format string with no arguments, PostgreSQL's one-argument row (a
+# specifier reading an argument is 22023).
+[[kernel]]
+name = "text_format"
+args = [{ types = ["text"] }]
+result = { types = ["text"] }
+volatility = "stable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22003", "22023"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "format", families = ["text"] }]
+cores = ["go"]
+
+# any_num_nulls: num_nulls(VARIADIC "any"): the count of NULL arguments (of the VARIADIC array's NULL
+# elements; a NULL array gives NULL).
+[[kernel]]
+name = "any_num_nulls"
+args = [{ polymorphic = "any" }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["42804"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "num_nulls", families = ["any"] }]
+cores = ["go"]
+
+# any_num_nonnulls: num_nonnulls(VARIADIC "any"): the count of non-NULL arguments.
+[[kernel]]
+name = "any_num_nonnulls"
+args = [{ polymorphic = "any" }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["42804"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "num_nonnulls", families = ["any"] }]
+cores = ["go"]
+
 # --- the window function rows (builtin-registration.md §7 step 6c item 1 (c)) ----------------
 # The engine arm of every catalog.toml [[window]] row, one kernel per call form, as PostgreSQL's
 # pg_proc has one internal function per form (lag(anyelement) is window_lag, lag(anyelement,
@@ -7042,6 +7142,14 @@ name = "resolve_variadic_any"
 call = "scalar"
 functions = ["concat", "concat_ws", "format", "json_build_array", "json_build_object", "jsonb_build_array", "jsonb_build_object", "num_nonnulls", "num_nulls"]
 retires = "catalog rows resolved as signatures (VARIADIC \"any\" and typed kernels, step 3c); the json builders also need argument-sensitive volatility (§3.3 item 9)"
+cores = ["rust", "ts"]
+
+[[resolver_hook]]
+name = "resolve_json_build"
+call = "scalar"
+functions = ["json_build_array", "json_build_object", "jsonb_build_array", "jsonb_build_object"]
+retires = "argument-sensitive volatility (§3.3 item 9: a timestamptz argument renders in the session zone) and a kernel reading its arguments' types; concat, concat_ws, format, num_nulls and num_nonnulls are signatures in Go (builtin-registration.md §7 step 6c item 4)"
+cores = ["go"]
 
 [[resolver_hook]]
 name = "resolve_make_interval"

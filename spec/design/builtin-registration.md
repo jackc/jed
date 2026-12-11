@@ -2146,13 +2146,32 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           rule unchanged). 13,524 calls (15,144 with host types) differ only where a non-text
           argument in a text slot is PostgreSQL's `42883` (oracle: `regexp_replace(smallint,
           unknown, unknown)` does not exist) where the hook gave `42804` (9,009).
+        - **Call forms in the reserved tier** (Go): a reserved registration now takes a call beyond
+          its parameter count as written, as a host function does (extensibility.md §4.2.7):
+          `reservedTier.callForms` expands a VARIADIC registration's spread and VARIADIC-keyword
+          forms, a registration's defaults and its named notation into call forms (positional ones
+          memoized per name, argument count and keyword), each carrying a call-order copy of its
+          registration, and `bindReservedCall` lays a form's arguments back out in declared order
+          for the kernel (`layoutReservedArgs`: a named argument at its parameter, an omitted one's
+          default as a constant; a VARIADIC `"any"` spread passes each argument as its own, and the
+          keyword's operand must be an array, `42804`). An `"any"` slot binds no type variable.
+        - **`resolve_variadic_any` retired (Go)** but for the json builders (a Go-only hook row
+          `resolve_json_build`: class B, their node reads the arguments' types and a timestamptz
+          argument makes the call stable). `concat(VARIADIC "any")`, `concat_ws(text, VARIADIC
+          "any")`, `format(text, VARIADIC "any")`, `num_nulls` and `num_nonnulls` register through
+          the `any_*` kernels (`gen_kernels.rb` emits `WithVariadic`), and PostgreSQL's one-argument
+          `format(text)` is a row of its own (`text_format`) in place of the hook's zero-spread floor.
+          The cross-check, which now also passes each call's last argument with the VARIADIC
+          keyword, finds no difference in 21,620 calls; with host types 196 of 24,500 differ, where
+          a host argument whose implicit cast reaches `text` fills the separator or format string
+          (`concat_ws(dual_col, 1)` resolves, as PostgreSQL's implicit cast does) where the hook gave
+          `42883`.
         - **Not yet reached (Go):** `resolve_range_constructor` (its aliases `int4range` and
           `int8range` have no catalog rows, and the hook reads a text value as a temporal bound and
           an integer as a `numeric` bound without a cast node, which the coercion pass would not:
           rows for the aliases and a cross-check are its next step), `resolve_jsonb_set`,
-          `resolve_json_object`, `resolve_jsonpath`, `resolve_variadic_any` and the `FROM` hooks. Rust has retired
-          every hook retired in Go above (the kernels' binders, the reserved polymorphic slots and
-          results, a fixed container result and named notation, as Go's).
+          `resolve_json_object`, `resolve_jsonpath` and the `FROM` hooks. Rust and TypeScript have retired
+          every hook Go retired through 68a2ac3d2; later retirements are Go-only until ported.
      5. **Non-role `scalarType` members retire** (§3.6 item 5), one type at a time once no row
         names it as a token: `uuid` and `bytea` first (their `bytes(n)` and `varbytes` carrier jobs
         move to the class), then `json`, `jsonb`, `jsonpath`, `date`, `time`, `timestamp`,
