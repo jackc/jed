@@ -231,7 +231,7 @@ func resolvedToKeyType(rt resolvedType) (dataType, bool) {
 			return dataType{}, false
 		}
 		return dataType{Range: &et}, true
-	default: // rtNull, rtComposite, rtJsonPath
+	default: // rtNull, rtComposite
 		return dataType{}, false
 	}
 }
@@ -500,8 +500,10 @@ func exclusionPairConflicts(columns []catColumn, exc exclusionConstraint, a, b s
 func ginElementAdmitted(elem colType) bool {
 	switch {
 	case elem.Host != nil:
-		// A host element of any class: its terms are its class's (layout-classes.md §13.1).
-		return true
+		// A host element of any class: its terms are its class's (layout-classes.md §13.1). A built-in
+		// with no scalar member whose inline values have no equality (json, jsonpath;
+		// builtin-registration.md §3.6 item 5) has none, as its scalar had none.
+		return !elem.Host.inline || elem.Host.comparable()
 	case elem.Enum != nil:
 		return true
 	case elem.Composite:
@@ -1700,9 +1702,9 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 			if e := col.Type.hostEntry(); e != nil && e.unavailable == "" {
 				// A host column reads the literal by its type's input now, as a built-in
 				// string-native column does (layout-classes.md §13.1).
-				if outputColumnIsStringLiteral(*ins.Query, p) {
+				if e.selectLiteralAdapts() && outputColumnIsStringLiteral(*ins.Query, p) {
 					lit := outputColumnUnknownItem(*ins.Query, p).Expr.Literal.Str
-					if _, err := storeHost(TextValue(lit), e, false, col.Name); err != nil {
+					if _, err := storeHost(TextValue(lit), e, false, col.Name, db.inputZone()); err != nil {
 						return outcome{}, positionError(err, outputColumnLocation(*ins.Query, p))
 					}
 				}
@@ -1799,6 +1801,9 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 						continue
 					}
 					literal := src.kind == rtText && outputColumnIsStringLiteral(*ins.Query, p)
+					if e := col.Type.hostEntry(); e != nil && !e.selectLiteralAdapts() {
+						literal = false
+					}
 					colRT := resolvedTypeOfCol(col.Type, db.readSnap())
 					if src.kind != rtNull && !literal && !resolvedTypeEqual(src, colRT) && !inlineAssignable(src, colRT) {
 						err := assignmentError(fmt.Sprintf(

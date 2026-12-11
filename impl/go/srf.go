@@ -261,12 +261,11 @@ func (db *engine) resolveJSONTable(jt *jsonTable, alias *string, parent *scope, 
 			fmt.Sprintf("the context item of JSON_TABLE must be json/jsonb/text, not %s", rtName(ctxTy)))
 	}
 	// The root path — a constant jsonpath (a string literal compiles to a reConstJsonPath node).
-	pathHint := scalarJsonPath
-	rpath, pathTy, err := resolve(argScope, *jt.Path, &pathHint, forbidden, ptypes)
+	rpath, pathTy, err := resolveUnder(argScope, *jt.Path, jsonpathRT, forbidden, ptypes)
 	if err != nil {
 		return nil, nil, err
 	}
-	if pathTy.kind != rtJsonPath {
+	if !pathTy.isJsonPath() {
 		return nil, nil, newError(DatatypeMismatch, "the path of JSON_TABLE must be a constant jsonpath")
 	}
 	if rpath.kind != reConstJsonPath {
@@ -2097,7 +2096,7 @@ func coerceJSONMemberVerbatim(sub string, colTy dataType, tm typmod, env *evalEn
 		return JSONValue(sub), nil
 	default:
 		if h := scalarlessEntry(colTy); h != nil {
-			return parseHost(h, text)
+			return parseHostIn(h, text, env.exec.session.env.propertyTable())
 		}
 		rexpr, _, err := coerceStringLiteral(text, st, tm, env.exec.inputZone())
 		if err != nil {
@@ -2139,7 +2138,7 @@ func coerceJSONMember(node *JSONNode, colTy dataType, tm typmod, env *evalEnv, m
 			return NullValue(), nil
 		}
 		if h := scalarlessEntry(colTy); h != nil {
-			return parseHost(h, text)
+			return parseHostIn(h, text, env.exec.session.env.propertyTable())
 		}
 		rexpr, _, err := coerceStringLiteral(text, st, tm, env.exec.inputZone())
 		if err != nil {

@@ -872,8 +872,8 @@ func commonType(a, b resolvedType) (resolvedType, bool) {
 	case resolvedTypeEqual(a, b):
 		return a, true
 	}
-	sa, okA := builtinScalarOf(a)
-	sb, okB := builtinScalarOf(b)
+	sa, okA := resolvedToScalar(a)
+	sb, okB := resolvedToScalar(b)
 	if !okA || !okB {
 		return resolvedType{}, false
 	}
@@ -882,15 +882,6 @@ func commonType(a, b resolvedType) (resolvedType, bool) {
 		return resolvedType{}, false
 	}
 	return resolvedTypeOf(st), true
-}
-
-// builtinScalarOf is t's built-in scalar type: a role type's kind, or a preloaded type's scalar.
-func builtinScalarOf(t resolvedType) (scalarType, bool) {
-	switch t.kind {
-	case rtJsonPath:
-		return scalarJsonPath, true
-	}
-	return resolvedToScalar(t)
 }
 
 // commonBuiltinScalar is PostgreSQL's select_common_type over two built-in scalar types
@@ -1707,16 +1698,6 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			case !e.result.IsBpchar():
 				v = TextValue(v.str())
 			}
-		}
-		if e.result.IsJsonPath() {
-			// text → jsonpath (casts.toml): the per-row text compiles through the literal's own parser
-			// (42601 malformed) and yields the canonical path text, as PostgreSQL's jsonpath_in; the
-			// compile is metered like every evaluation-time compile (jsonpath.md §7).
-			jp, err := compileCastMetered(v.str(), m, env.exec.inputZone().prop)
-			if err != nil {
-				return Value{}, err
-			}
-			return JSONPathValue(jp.Render()), nil
 		}
 		var out Value
 		if e.result.IsBpchar() {
@@ -5215,10 +5196,12 @@ func castBetweenByteClasses(v Value, h *hostTypeEntry) (Value, error) {
 }
 
 // castIntoEntry is a cast into a built-in type with no scalar member whose values are inline (json,
-// builtin-registration.md §3.6 item 5): casts.toml's casts into it (text, bpchar, jsonb → json) are
-// PostgreSQL's I/O casts (json.md §6.1), the source's text read by the type's input (22P02 on
-// malformed text): text validates and keeps its bytes, jsonb renders its canonical form. A value of
-// the type itself is the identity.
+// jsonb, jsonpath; builtin-registration.md §3.6 item 5): casts.toml's casts into it (text, bpchar,
+// jsonb → json) are PostgreSQL's I/O casts (json.md §6.1), the source's text read by the type's
+// input (22P02 on malformed text): text validates and keeps its bytes, jsonb renders its canonical
+// form. A codec with a session input reads the text by it under the session, metered (text →
+// jsonpath compiles per row under the session's casing table, charged as jsonpath_compile,
+// jsonpath.md §7; 42601 malformed). A value of the type itself is the identity.
 func castIntoEntry(v Value, h *hostTypeEntry, env *evalEnv, m *costMeter) (Value, error) {
 	if v.kind == h.valueKind {
 		return v, nil
@@ -5226,6 +5209,13 @@ func castIntoEntry(v Value, h *hostTypeEntry, env *evalEnv, m *costMeter) (Value
 	s, err := scalarToText(v, env, m)
 	if err != nil {
 		return Value{}, err
+	}
+	if h.sessionInput != nil {
+		out, err := h.sessionInput(s, env.exec.session.env.propertyTable(), m)
+		if err != nil {
+			return Value{}, err
+		}
+		return Value{kind: h.valueKind, ref: out}, nil
 	}
 	return parseHost(h, s)
 }

@@ -8,7 +8,7 @@
 # divergence: PostgreSQL has no btree operator class for it, 42704) and not comparable (42883 for =,
 # ORDER BY, GROUP BY, DISTINCT, UNION de-duplication). Output matches the postgres:18 oracle.
 # Format: ../../../design/conformance.md.
-# requires: harness.params, ddl.create_table, ddl.primary_key, ddl.alter_table, ddl.create_table_as, ddl.materialized_view, dml.insert, dml.insert_multi_row, dml.update, query.select, query.order_by, query.where_eq, query.cross_join, query.union, query.group_by, query.distinct, cast.explicit, cast.string_literal, types.i32, types.text, types.composite, types.array, types.domain, types.jsonb, types.jsonpath, types.jsonpath_storable, func.jsonb_path, expr.jsonpath_filter, expr.jsonpath_match
+# requires: harness.params, ddl.create_table, ddl.primary_key, ddl.alter_table, ddl.create_table_as, ddl.materialized_view, dml.insert, dml.insert_multi_row, dml.update, query.select, query.order_by, query.where_eq, query.cross_join, query.union, query.group_by, query.distinct, cast.explicit, cast.string_literal, types.i32, types.text, types.composite, types.array, types.domain, types.jsonb, types.jsonpath, types.jsonpath_storable, func.jsonb_path, expr.jsonpath_filter, expr.jsonpath_match, ddl.secondary_index, ddl.index_expr, expr.case, expr.coalesce, query.values_query, query.derived_table
 
 statement ok
 CREATE TYPE jpc_step AS (label text, path jsonpath)
@@ -309,3 +309,102 @@ INSERT INTO jpc_paths (id, p) VALUES (7, $1)
 # A jsonpath is not keyable: a primary key on one is rejected (0A000 in jed, ledgered).
 statement error 0A000
 CREATE TABLE jpc_key (p jsonpath PRIMARY KEY)
+
+# A stored path in an expression index; a literal or a parameter beside a jsonpath at a CASE,
+# COALESCE, ARRAY[…] or VALUES site is read as a jsonpath; a cast of a jsonpath to jsonpath is the
+# value, a text or bpchar one compiles per row (like_regex flags included), and any other source is
+# 42846.
+statement ok
+CREATE TABLE jpx (id i32 PRIMARY KEY, doc jsonb, p jsonpath, t text)
+
+statement ok
+INSERT INTO jpx VALUES (1, '{"a": 1}', '$.a', '$.b'), (2, '{"b": 2}', NULL, 'lax $.b'), (3, '{"c": 3}', '$.c', NULL)
+
+statement ok
+CREATE INDEX jpx_has ON jpx ((jsonb_path_exists(doc, p)))
+
+query I nosort
+SELECT id FROM jpx WHERE jsonb_path_exists(doc, p) ORDER BY id
+----
+1
+3
+
+query IT nosort
+SELECT id, CASE WHEN p IS NULL THEN '$.b' ELSE p END FROM jpx ORDER BY id
+----
+1
+$."a"
+2
+$."b"
+3
+$."c"
+
+query IT nosort
+SELECT id, COALESCE(p, '$.z ? (@ > 1)') FROM jpx ORDER BY id
+----
+1
+$."a"
+2
+$."z"?(@ > 1)
+3
+$."c"
+
+# params: 'strict $.q'
+query IT nosort
+SELECT id, COALESCE(p, $1) FROM jpx ORDER BY id
+----
+1
+$."a"
+2
+strict $."q"
+3
+$."c"
+
+query T nosort
+SELECT ARRAY[p, '$.k'] FROM jpx WHERE id = 1
+----
+{"$.\"a\"","$.\"k\""}
+
+# params: '$.m'
+query T nosort
+SELECT ARRAY[$1::jsonpath, p] FROM jpx WHERE id = 1
+----
+{"$.\"m\"","$.\"a\""}
+
+query T rowsort
+SELECT v FROM (VALUES ('$.v'::jsonpath), ('lax $.w')) AS x(v)
+----
+$."v"
+$."w"
+
+query ITT nosort
+SELECT id, p::jsonpath, t::jsonpath FROM jpx ORDER BY id
+----
+1
+$."a"
+$."b"
+2
+NULL
+$."b"
+3
+$."c"
+NULL
+
+query T nosort
+SELECT CAST('$.a'::bpchar AS jsonpath)
+----
+$."a"
+
+query B nosort
+SELECT jsonb_path_exists('{"a": "X"}', t::jsonpath) FROM (VALUES ('$.a ? (@ like_regex "x" flag "i")')) AS v(t)
+----
+true
+
+statement error 42846
+SELECT CAST(1 AS jsonpath)
+
+statement error 42846
+SELECT CAST(true AS jsonpath)
+
+statement error 42846
+SELECT CAST('{"a": 1}'::jsonb AS jsonpath)

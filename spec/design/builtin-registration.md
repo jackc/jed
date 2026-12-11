@@ -38,8 +38,8 @@
 > all cores); item 4 (the class A hooks retire) is built in every core, the `FROM` hooks through
 > set-returning registrations included (2026-12-11; §7 step 6c item 4 lists the hooks retired and
 > those kept); item 5 (the non-role `scalarType` members retire, no format change) is built in every
-> core for `uuid`, `bytea`, `json` and `jsonb` (2026-12-11; §7 step 6c item 5 inventories each
-> member's uses and what replaced them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> core for `uuid`, `bytea`, `json` and `jsonb` and in Go for `jsonpath` (2026-12-11; §7 step 6c item 5
+> inventories each member's uses and what replaced them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -732,10 +732,11 @@ so.
    class's storage carrier (`uuid`'s for `bytes(n)`), the class takes that job. On-disk type
    codes are unchanged: they belong to the registered entry, not the enum. Mechanical but wide:
    every core. The role types' hot paths are untouched; the json, jsonb and datetime paths are what the
-   benches watch. L. *Built (every core) for `uuid`, `bytea`, `json` and `jsonb`*
-   (2026-12-11): each type is its entry alone, and the `bytes(n)`, `varbytes` and `jsonb` classes'
-   carriers are carrier constants that name no type; `json`'s and `jsonb`'s values keep their inline
-   kinds, which their codecs name (§7 step 6c item 5).
+   benches watch. L. *Built (every core) for `uuid`, `bytea`, `json` and `jsonb`, (Go) for
+   `jsonpath`* (2026-12-11): each type is its entry alone, and the `bytes(n)`, `varbytes` and
+   `jsonb` classes' carriers are carrier constants that name no type; `json`'s, `jsonb`'s and
+   `jsonpath`'s values keep their inline kinds, which their codecs name, and `jsonpath`'s cast rules
+   are its codec's (§7 step 6c item 5).
 
 ### 3.7 Persistence
 
@@ -2495,8 +2496,33 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         type … to jsonpath"), where the host cast's branch reports `42804`. Retiring it therefore
         needs either those three rules as properties the host cast branch reads from the entry
         (a node-free identity, a metered compile as the cast's evaluation, the refusal code), or a
-        decided change of cost and error code; neither is a type-name test. `jsonpath` is not
-        built.
+        decided change of cost and error code; neither is a type-name test.
+
+        *Built (Go) for `jsonpath`* (2026-12-11, no format change): `scalarJsonPath` and
+        `rtJsonPath` are gone, taking the first route. The three cast rules are properties of the
+        entry, which its codec (`jsonpath_io`) binds and the host cast branch reads: a
+        **session input** (the input a cast or a literal reads under the session: `jsonpath_in`
+        compiling with the session's property table, and charging `jsonpath_compile` per byte
+        plus the regex compile when a per-row cast passes its meter), a **bare identity** (a cast
+        of the type into itself, or of `NULL`, is its operand with no node) and a **cast refusal**
+        (the SQLSTATE of a cast from a source with no cast, `42846`, with the same text). Every
+        literal read of an inline entry — a typed literal, a literal adopted beside a slot or a
+        sibling, a store, an array element or composite field, a set-operation arm, a
+        `JSON_TABLE` column — reads the session input where the entry has one. The `@?`/`@@`
+        right operand, the SQL/JSON path argument and the `JSON_TABLE` root path resolve under the
+        entry's resolved type. Every corpus record, cost, EXPLAIN text, parameter type, error and
+        file byte is unchanged (probes of about 400 statements over `jsonpath`, `jsonpath[]`, a
+        domain, a composite field, casts, `like_regex` flags, `CASE`/`COALESCE`/`ARRAY[…]`/
+        `VALUES` with literals and `$N`, expression indexes, set operations, `JSON_TABLE` and the
+        file they build, against dbd44be78; now pinned in `json/jsonpath_column.test`).
+
+        Two answers the `json` and `jsonb` retirements had moved, unpinned, answer as before every
+        retirement (Go, 2026-12-11), each read from the entry: a bare string literal in an
+        `INSERT … SELECT` list into a `json`, `jsonb` or `jsonpath` column is `text` and `42804`,
+        not stored (grammar.md §24: an inline entry takes no select-list literal; PostgreSQL stores
+        it, ledgered, `dml/text_storage_assign.test`), and `ANALYZE` over an array of `json` or
+        `jsonpath` has no element terms where it gave `XX001` (an inline entry with no equality is
+        no GIN element, `query/statistics_p9.test`).
      6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
         whether a type's family binding and inline value form can become registration fields a
         host type may set, or stay the built-ins' with a stated reason.

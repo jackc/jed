@@ -227,11 +227,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			}
 			return IntervalValue(iv), nil
 		}
-		if colTy.IsJsonPath() {
-			// A string literal (or a host's text value) adapts to a jsonpath column through
-			// jsonpath_in: compiled, kept as its canonical text; malformed → 42601 (jsonpath.md §1).
-			return jsonpathIn(v.str(), iz)
-		}
 		return Value{}, typeError("cannot store a text value in " + colTy.CanonicalName() + " column " + colName)
 	case ValTimestamp:
 		if colTy.IsTimestamp() {
@@ -309,12 +304,7 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 		// A json value stores into a json column (storeInline); json → jsonb remains explicit-only.
 		return Value{}, typeError("cannot store a json value in " + colTy.CanonicalName() + " column " + colName)
 	case ValJSONPath:
-		// A jsonpath value is canonical text from the compiler (jsonpath.md §1): it stores into a
-		// jsonpath column as is. A host's value is read through jsonpath_in before it reaches here
-		// (readHostJSONValue).
-		if colTy.IsJsonPath() {
-			return v, nil
-		}
+		// A jsonpath value stores into a jsonpath column (storeInline).
 		return Value{}, typeError("cannot store a jsonpath value in " + colTy.CanonicalName() + " column " + colName)
 	case ValJSONB:
 		// A jsonb value stores into a jsonb column (storeInline).
@@ -349,7 +339,7 @@ func coerceForStore(v Value, ty colType, tm typmod, notNull bool, colName string
 		return storeEnum(v, ty.Enum, notNull, colName)
 	}
 	if ty.Host != nil {
-		v, err := storeHost(v, ty.Host, notNull, colName)
+		v, err := storeHost(v, ty.Host, notNull, colName, iz)
 		if err != nil || tm.Host == nil {
 			return v, err
 		}
@@ -368,13 +358,13 @@ func coerceForStore(v Value, ty colType, tm typmod, notNull bool, colName string
 // NOT NULL (23502); a host value of the column's type is taken; a text value — a bound parameter —
 // is read by the type's input (22P02); any other value, another host type's included, is the
 // built-in store mismatch 42804 (layout-classes.md §13.1).
-// An unavailable type is XX002 (§9).
-func storeHost(v Value, e *hostTypeEntry, notNull bool, colName string) (Value, error) {
+// An unavailable type is XX002 (§9). iz is the session a text value is read in (nil: none).
+func storeHost(v Value, e *hostTypeEntry, notNull bool, colName string, iz *inputZone) (Value, error) {
 	if e.unavailable != "" {
 		return Value{}, e.unavailableErr()
 	}
 	if e.inline {
-		return storeInline(v, e, notNull, colName)
+		return storeInline(v, e, notNull, colName, iz)
 	}
 	switch v.kind {
 	case ValNull:
@@ -406,8 +396,9 @@ func storeHost(v Value, e *hostTypeEntry, notNull bool, colName string) (Value, 
 // taken; a text value (a bound parameter, an adapted literal) is read by its input (22P02); a value
 // of a type with a casts.toml assignment cast into it (jsonb → json, json.md §6.1, admitted at
 // resolve by inlineAssignable) is converted by that I/O cast, its text read by the input; any other
-// value is the store mismatch 42804.
-func storeInline(v Value, e *hostTypeEntry, notNull bool, colName string) (Value, error) {
+// value is the store mismatch 42804. A text value is read in session iz (parseHostIn: jsonpath's
+// compile reads its casing table, jsonpath.md §1).
+func storeInline(v Value, e *hostTypeEntry, notNull bool, colName string, iz *inputZone) (Value, error) {
 	switch v.kind {
 	case ValNull:
 		if notNull {
@@ -417,7 +408,7 @@ func storeInline(v Value, e *hostTypeEntry, notNull bool, colName string) (Value
 	case e.valueKind:
 		return v, nil
 	case ValText:
-		return parseHost(e, v.str())
+		return parseHostIn(e, v.str(), izProp(iz))
 	}
 	if src := inlineEntryOf(v); src != nil {
 		if c, ok := preloadedCasts[castKeyOf(hostSig(src), hostSig(e))]; ok && c.appliesIn(CastAssignment) {
@@ -994,7 +985,7 @@ func coerceArrayElementText(tok string, elem colType, iz *inputZone) (Value, err
 		}
 		return enumValue(l), nil
 	case elem.Host != nil:
-		return parseHost(elem.Host, tok)
+		return parseHostIn(elem.Host, tok, izProp(iz))
 	case elem.Composite:
 		return coerceRecordTextToValue(tok, elem, iz)
 	case elem.Elem != nil:
@@ -1039,7 +1030,7 @@ func coerceRecordTextToValue(text string, ct colType, iz *inputZone) (Value, err
 				v = enumValue(l)
 			}
 		case f.Type.Host != nil:
-			v, err = parseHost(f.Type.Host, *tokens[i])
+			v, err = parseHostIn(f.Type.Host, *tokens[i], izProp(iz))
 		case f.Type.Composite:
 			v, err = coerceRecordTextToValue(*tokens[i], f.Type, iz)
 		case f.Type.Elem != nil:

@@ -1427,7 +1427,7 @@ func hostTimeArrayParam(v Value, ty colType) (Value, error) {
 // other value takes the storage coercion of a column of the type.
 func bindContainerParam(v Value, ty colType, label string, iz *inputZone) (Value, error) {
 	if ty.Host != nil {
-		return storeHost(v, ty.Host, false, label)
+		return storeHost(v, ty.Host, false, label, iz)
 	}
 	if v.kind == ValText && ty.Enum == nil {
 		switch {
@@ -1506,8 +1506,6 @@ func resolvedTypeOf(ty scalarType) resolvedType {
 		return resolvedType{kind: rtFloat32}
 	case ty.IsFloat64():
 		return resolvedType{kind: rtFloat64}
-	case ty.IsJsonPath():
-		return resolvedType{kind: rtJsonPath}
 	default:
 		return resolvedType{kind: rtInt, intTy: ty}
 	}
@@ -2951,11 +2949,11 @@ func adaptStringLiteralToContainer(s *scope, str string, pos srcPos, other resol
 		return &rExpr{kind: reConstEnum, cEnum: l}, other, true, nil
 	case rtHost:
 		// A host type reads the literal by its input (host-types.md §3).
-		v, err := parseHost(other.host, str)
+		v, err := parseHostIn(other.host, str, sessionProp(s, other.host))
 		if err != nil {
 			return nil, resolvedType{}, true, positionError(err, pos)
 		}
-		return &rExpr{kind: reConstHost, cHost: v}, other, true, nil
+		return hostConstNode(v), other, true, nil
 	}
 	return nil, resolvedType{}, false, nil
 }
@@ -3332,14 +3330,6 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 					return nil, resolvedType{}, err
 				}
 				return &rExpr{kind: reConstInterval, cIv: iv}, resolvedType{kind: rtInterval}, nil
-			case ctx != nil && ctx.IsJsonPath():
-				// A string literal adapts to a jsonpath context (a jsonpath function argument) — it
-				// is compiled to a path at resolve (jsonpath.md §1); malformed → 42601.
-				jp, err := compile(e.Literal.Str, s.catalog.session.env.propertyTable())
-				if err != nil {
-					return nil, resolvedType{}, err
-				}
-				return &rExpr{kind: reConstJsonPath, cText: jp.Render()}, resolvedType{kind: rtJsonPath}, nil
 			case ctx != nil && ctx.IsBpchar():
 				// A string literal adapts to a bpchar context (a bpchar sibling — bpchar.md §5): the
 				// unbounded bpchar of the string, as PostgreSQL's unknown literal becomes bpchar.
@@ -3399,11 +3389,11 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		}
 		// A host type name (`inet '10.0.0.1'`) reads the string by the type's input (host-types.md §3).
 		if h := hostTypeNamed(hostRegistryOf(s), e.TypeLitName); h != nil {
-			v, err := parseHost(h, e.TypeLitText)
+			v, err := parseHostIn(h, e.TypeLitText, sessionProp(s, h))
 			if err != nil {
 				return nil, resolvedType{}, positionError(err, e.Pos)
 			}
-			return &rExpr{kind: reConstHost, cHost: v}, resolvedType{kind: rtHost, host: h}, nil
+			return hostConstNode(v), resolvedType{kind: rtHost, host: h}, nil
 		}
 		// An enum type name (`mood 'ok'`) reads the string by enum_in (enum.md §2).
 		if et := s.catalog.readSnap().enumType(e.TypeLitName); et != nil {
@@ -3938,33 +3928,6 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// A boolean target (`CAST(x AS boolean)`, `x::boolean`) is the boolean cast slice
 		// (spec/types/casts.toml, types.md §9). It needs the inner type to decide (only an i32 /
 		// NULL / bool source is castable), so it is handled AFTER the inner is resolved, below.
-		// A jsonpath TARGET (casts.toml, jsonpath.md §1): a runtime text expression compiles per row
-		// through the literal's own parser (42601 malformed; jsonpath_compile charged per byte, §7) and
-		// yields the canonical path text, as PostgreSQL's jsonpath_in. A string LITERAL was coerced
-		// above; `$1::jsonpath` declares the param as jsonpath; a NULL adapts; a jsonpath operand is the
-		// identity. Any other source is 42846 (cannot_coerce, as PostgreSQL).
-		if target.IsJsonPath() {
-			if e.Cast.Inner.Kind == exprParam {
-				t := scalarJsonPath
-				pinner, _, err := resolve(s, e.Cast.Inner, &t, ag, params)
-				if err != nil {
-					return nil, resolvedType{}, err
-				}
-				return pinner, resolvedType{kind: rtJsonPath}, nil
-			}
-			rinner, ity, err := resolve(s, e.Cast.Inner, nil, ag, params)
-			if err != nil {
-				return nil, resolvedType{}, err
-			}
-			switch ity.kind {
-			case rtNull, rtJsonPath:
-				return rinner, resolvedType{kind: rtJsonPath}, nil
-			case rtText, rtBpchar:
-				return &rExpr{kind: reCast, operand: rinner, result: target}, resolvedType{kind: rtJsonPath}, nil
-			default:
-				return nil, resolvedType{}, newError(CannotCoerce, "cannot cast type "+rtName(ity)+" to jsonpath")
-			}
-		}
 		// Datetime casts (timezones.md §9.3, types.md §5): a timestamp/timestamptz/date TARGET from
 		// another datetime family or from runtime text. A same-family cast is the identity; a
 		// cross-family or text cast becomes a reDateConvert node (the zone-crossing ones read the
@@ -4178,9 +4141,6 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		}
 		// Casting FROM json/jsonb (json↔jsonb, json[b]→text, text→json[b]) lands in J3
 		// (spec/design/json.md §6); deferred this slice.
-		if ity.kind == rtJsonPath {
-			return nil, resolvedType{}, newError(FeatureNotSupported, castFromDeferral(ValJSONPath))
-		}
 		// int→int (range check), int→decimal (widen), decimal→int (explicit, round),
 		// decimal→decimal (re-scale), and NULL are all castable.
 		// resolvedTypeOf maps the target to the right kind (incl. rtFloat32/rtFloat64). A float
@@ -5800,12 +5760,11 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 			return nil, resolvedType{}, newError(UndefinedFunction,
 				fmt.Sprintf("operator does not exist: %s %s jsonpath", rtName(ct), sym))
 		}
-		pathHint := scalarJsonPath
-		path, pt, err := resolve(s, b.Rhs, &pathHint, ag, params)
+		path, pt, err := resolveUnder(s, b.Rhs, jsonpathRT, ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		if pt.kind != rtJsonPath && pt.kind != rtNull {
+		if !pt.isJsonPath() && pt.kind != rtNull {
 			return nil, resolvedType{}, newError(UndefinedFunction,
 				fmt.Sprintf("operator does not exist: jsonb %s (a non-jsonpath)", sym))
 		}
@@ -6400,7 +6359,7 @@ func castToText(rinner *rExpr, ity resolvedType, target scalarType, varcharLen *
 		params.nonimmutable = true
 		return cast, nil
 	case rtInt, rtDecimal, rtFloat32, rtFloat64, rtBool, rtHost, rtTimestamp, rtDate,
-		rtTime, rtInterval, rtJsonPath:
+		rtTime, rtInterval:
 		// The planner's trap classification (casts.toml, planner.md §3.5).
 		cast.trap = castTrapClass(ity, scalarText, nil)
 		return cast, nil

@@ -2051,7 +2051,9 @@ else NULL.
 **A bare string literal in the select list adapts.** PostgreSQL leaves a string literal `unknown`
 until it meets the target column, so `INSERT INTO t (d) SELECT '2024-01-01'` stores a date and
 `INSERT INTO t (u) SELECT id, '…'` a uuid. jed admits such a literal into a uuid, bytea, date,
-timestamp, timestamptz, or interval column, converting it when the statement is analyzed, as
+time, timestamp, timestamptz, interval or host-type column — every string-native type with a class
+codec, but not an inline one (json, jsonb, jsonpath), which reads it as `text` and is `42804` where
+PostgreSQL stores it (ledgered) — converting it when the statement is analyzed, as
 PostgreSQL does: a malformed literal raises its input error (`22P02` / `22007` / `22008`) at the
 literal after the source is planned and before it runs, so even a zero-row source reports it, and
 a source row that would trap never gets there first — under the same conditions PostgreSQL leaves it untyped: the item of a

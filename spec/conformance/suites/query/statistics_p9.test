@@ -265,15 +265,15 @@ statement ok
 DROP TABLE p9_lifecycle_renamed
 
 # Distribution-ineligible open/JSON types still collect NULL and average-width facts but expose no
-# NDV, MCV, or histogram.
+# NDV, MCV, or histogram. An array of json or jsonpath (no equality) has no element terms either.
 statement ok
-CREATE TABLE p9_ineligible (id i32 PRIMARY KEY, xs i32[], doc jsonb, txt json, path jsonpath)
+CREATE TABLE p9_ineligible (id i32 PRIMARY KEY, xs i32[], doc jsonb, txt json, path jsonpath, txts json[], paths jsonpath[])
 
 statement ok
-INSERT INTO p9_ineligible VALUES (1, ARRAY[1,2], '{"a":1}', '{"b": 2}', '$.c'), (2, NULL, NULL, NULL, NULL)
+INSERT INTO p9_ineligible VALUES (1, ARRAY[1,2], '{"a":1}', '{"b": 2}', '$.c', '{"[1]"}', '{"$.d"}'), (2, NULL, NULL, NULL, NULL, NULL, NULL)
 
 statement ok
-ANALYZE p9_ineligible (xs, doc, txt, path)
+ANALYZE p9_ineligible (xs, doc, txt, path, txts, paths)
 
 query TBBII nosort
 SELECT column_name, distinct_count IS NULL, average_width IS NOT NULL, mcv_count, histogram_count
@@ -289,7 +289,17 @@ true
 true
 0
 0
+paths
+true
+true
+0
+0
 txt
+true
+true
+0
+0
+txts
 true
 true
 0

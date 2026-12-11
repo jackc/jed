@@ -324,9 +324,15 @@ func (e *Environment) collationTables() []*compiledCollation {
 	return out
 }
 
-// propertyTable returns the loaded property/casing table, or nil (the ASCII-casing baseline). The
-// casing functions look it up once per evaluation and pass it to the pure kernels.
-func (e *Environment) propertyTable() *propertyTable { return e.property }
+// propertyTable returns the loaded property/casing table, or nil (the ASCII-casing baseline; also for
+// a nil environment). The casing functions look it up once per evaluation and pass it to the pure
+// kernels.
+func (e *Environment) propertyTable() *propertyTable {
+	if e == nil {
+		return nil
+	}
+	return e.property
+}
 
 // versionSkew is the slice-2d version-skew verdict (spec/design/collation.md §12, compatibility.md
 // §7): given a collation name and the (unicode, cldr) version the FILE pinned its keys under (§5), it

@@ -704,6 +704,23 @@ func checkVarsObject(vars *JSONNode) error {
 		withDetail(`Jsonpath parameters should be encoded as key-value pairs of "vars" object.`)
 }
 
+// jsonpathSessionInput is jsonpath_in as a cast or a literal reads it (its codec's session input,
+// builtin-registration.md §3.6 item 5): text compiled under the session's casing table prop and kept
+// as the path's canonical text; under a meter m (a per-row cast), metered as compileCastMetered.
+func jsonpathSessionInput(text string, prop *propertyTable, m *costMeter) (string, error) {
+	var jp jsonPath
+	var err error
+	if m != nil {
+		jp, err = compileCastMetered(text, m, prop)
+	} else {
+		jp, err = compile(text, prop)
+	}
+	if err != nil {
+		return "", err
+	}
+	return jp.Render(), nil
+}
+
 // compileCastMetered compiles the per-row text of a runtime text → jsonpath cast (casts.toml): the
 // full resolve-time compile (the canonical text must compile too — §8), metered as compileMetered.
 func compileCastMetered(src string, m *costMeter, prop *propertyTable) (jsonPath, error) {

@@ -1299,6 +1299,27 @@ file = "expr/substring_regex.test"
 sql = "SELECT substring('xabcd' FROM 'ab|abc')"
 reason = "jed: the regex flavor is leftmost-first (regex.md §1/§4), so the first alternative that matches wins and substring returns 'ab'. PostgreSQL's ARE engine gives an unquantified alternation longest-match preference and returns 'abc'. The ratified flavor divergence, as for regexp_substr."
 
+# --- an INSERT ... SELECT bare literal into a json / jsonb / jsonpath column (grammar.md §24).
+[[override]]
+file = "dml/text_storage_assign.test"
+sql = "INSERT INTO jdst (id, j) SELECT 1, '{\"a\": 1}'"
+reason = "jed admits a bare select-list string literal into a string-native column with a class codec (uuid, bytea, the datetime types, a host type) but reads it as text before a json, jsonb or jsonpath column, so the up-front type gate is 42804 (grammar.md §24). PostgreSQL leaves the literal unknown until it meets the column and stores it (a malformed jsonpath is its 42601). The standing rule every core shares; a candidate for alignment with PostgreSQL."
+
+[[override]]
+file = "dml/text_storage_assign.test"
+sql = "INSERT INTO jdst (id, jb) SELECT 2, '{\"a\": 1}'"
+reason = "jed admits a bare select-list string literal into a string-native column with a class codec (uuid, bytea, the datetime types, a host type) but reads it as text before a json, jsonb or jsonpath column, so the up-front type gate is 42804 (grammar.md §24). PostgreSQL leaves the literal unknown until it meets the column and stores it (a malformed jsonpath is its 42601). The standing rule every core shares; a candidate for alignment with PostgreSQL."
+
+[[override]]
+file = "dml/text_storage_assign.test"
+sql = "INSERT INTO jdst (id, jp) SELECT 3, '$.a'"
+reason = "jed admits a bare select-list string literal into a string-native column with a class codec (uuid, bytea, the datetime types, a host type) but reads it as text before a json, jsonb or jsonpath column, so the up-front type gate is 42804 (grammar.md §24). PostgreSQL leaves the literal unknown until it meets the column and stores it (a malformed jsonpath is its 42601). The standing rule every core shares; a candidate for alignment with PostgreSQL."
+
+[[override]]
+file = "dml/text_storage_assign.test"
+sql = "INSERT INTO jdst (id, jp) SELECT 4, '$.a +' WHERE false"
+reason = "jed admits a bare select-list string literal into a string-native column with a class codec (uuid, bytea, the datetime types, a host type) but reads it as text before a json, jsonb or jsonpath column, so the up-front type gate is 42804 (grammar.md §24). PostgreSQL leaves the literal unknown until it meets the column and stores it (a malformed jsonpath is its 42601). The standing rule every core shares; a candidate for alignment with PostgreSQL."
+
 # --- a set-op INSERT source: jed's unreserved SELECT keyword and its untyped all-NULL set-op
 # column (grammar.md §3/§24/§25).
 [[override]]

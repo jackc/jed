@@ -1454,11 +1454,11 @@ func coerceStringToComposite(text string, ct *compositeType, catalog *engine, iz
 		case f.Type.hostPath():
 			// A host-typed field reads its token by the type's input (host-types.md §3).
 			ht := resolveColType(f.Type, snap.types, snap.enums).Host
-			v, err := parseHost(ht, *tokens[i])
+			v, err := parseHostIn(ht, *tokens[i], izProp(iz))
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
-			nodes[i] = &rExpr{kind: reConstHost, cHost: v}
+			nodes[i] = hostConstNode(v)
 			fields[i] = compositeRField{name: f.Name, ty: resolvedTypeOfCol(f.Type, snap)}
 		case f.Type.Enum != nil:
 			// An enum field reads its token by enum_in (spec/design/enum.md §2).
@@ -1696,7 +1696,7 @@ func resolveContainerAssignWith(s *scope, colTy dataType, colName string, e expr
 		}
 		if colTy.IsHost() {
 			// A host column reads the literal by the type's input (host-types.md §3).
-			return hostLiteralConst(colRT.host, e)
+			return hostLiteralConst(s, colRT.host, e)
 		}
 		if colTy.IsEnum() {
 			// An enum column reads the literal by enum_in (spec/design/enum.md §2).
@@ -1922,18 +1922,6 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 			return nil, resolvedType{}, err
 		}
 		return &rExpr{kind: reConstTime, cInt: adjustTimeTypmod(t, tm.Temporal)}, resolvedType{kind: rtTime}, nil
-	case scalarJsonPath:
-		// '…'::jsonpath / jsonpath '…' — compile (P1a structural subset) + store the canonical
-		// normalized text. Malformed → 42601; an unsupported (valid-PG) construct → 0A000.
-		var prop *propertyTable
-		if iz != nil {
-			prop = iz.prop
-		}
-		jp, err := compile(s, prop)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		return &rExpr{kind: reConstJsonPath, cText: jp.Render()}, resolvedType{kind: rtJsonPath}, nil
 	case scalarText:
 		// text 'x' is identity — the string IS the value. A varchar(n) 'x' typed literal /
 		// CAST('x' AS varchar(n)) silently truncates to n code points (the explicit-cast rule,
@@ -2393,7 +2381,7 @@ func promote(a, b resolvedType) scalarType {
 func requireBool(t resolvedType, msg string) error {
 	if t.kind == rtInt || t.kind == rtText || t.kind == rtBpchar || t.kind == rtDecimal ||
 		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval || t.kind == rtDate ||
-		t.kind == rtRange || t.kind == rtJsonPath || t.kind == rtEnum || t.kind == rtHost {
+		t.kind == rtRange || t.kind == rtEnum || t.kind == rtHost {
 		return typeError(msg)
 	}
 	return nil

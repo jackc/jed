@@ -216,17 +216,32 @@ func hostExactSigMatch(sigOf hostSigsOf, ids []int, tys []resolvedType) (int, bo
 	return 0, false
 }
 
-// hostLiteralConst reads a bare string literal as a host type's input (a host-type constant). A
-// scalarless inline built-in's value (json's) is the constant of its inline kind.
-func hostLiteralConst(e *hostTypeEntry, arg exprNode) (*rExpr, error) {
-	v, err := parseHost(e, arg.Literal.Str)
+// hostLiteralConst reads a bare string literal as a host type's input (a host-type constant), in
+// scope s's session (parseHostIn). A scalarless inline built-in's value (json's) is the constant of
+// its inline kind.
+func hostLiteralConst(s *scope, e *hostTypeEntry, arg exprNode) (*rExpr, error) {
+	v, err := parseHostIn(e, arg.Literal.Str, sessionProp(s, e))
 	if err != nil {
 		return nil, positionError(err, exprLocation(arg))
 	}
+	return hostConstNode(v), nil
+}
+
+// hostConstNode is the constant node of a value a host type's input read: a host value's reConstHost,
+// or an inline built-in's constant of its value kind (json's, jsonpath's).
+func hostConstNode(v Value) *rExpr {
 	if v.kind != ValHost {
-		return valueToRExpr(v), nil
+		return valueToRExpr(v)
 	}
-	return &rExpr{kind: reConstHost, cHost: v}, nil
+	return &rExpr{kind: reConstHost, cHost: v}
+}
+
+// izProp is the casing table of input zone iz, nil (the ASCII table) for none.
+func izProp(iz *inputZone) *propertyTable {
+	if iz == nil {
+		return nil
+	}
+	return iz.prop
 }
 
 // resolveAdopting resolves e with t as its context, a slot's or a sibling's: a scalar's is resolve's
@@ -240,7 +255,7 @@ func resolveAdopting(s *scope, e exprNode, t hostSigType, ag *aggCtx, params *pa
 	}
 	switch {
 	case isBareStringLiteral(&e):
-		node, err := hostLiteralConst(t.host, e)
+		node, err := hostLiteralConst(s, t.host, e)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -258,7 +273,7 @@ func resolveAdopting(s *scope, e exprNode, t hostSigType, ag *aggCtx, params *pa
 func adoptHostSlot(s *scope, arg exprNode, literal bool, slot hostSigType, r **rExpr, ag *aggCtx, params *paramTypes) (resolvedType, error) {
 	if literal {
 		if slot.host != nil {
-			node, err := hostLiteralConst(slot.host, arg)
+			node, err := hostLiteralConst(s, slot.host, arg)
 			if err != nil {
 				return resolvedType{}, err
 			}
@@ -985,7 +1000,7 @@ func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNod
 	target := resolvedType{kind: rtHost, host: h}
 	switch {
 	case in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalText:
-		node, err := hostLiteralConst(h, in)
+		node, err := hostLiteralConst(s, h, in)
 		return node, target, true, err
 	case in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalNull:
 		return &rExpr{kind: reConstNull}, target, true, nil
@@ -998,8 +1013,9 @@ func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNod
 	if err != nil {
 		return nil, resolvedType{}, true, err
 	}
-	if ity.kind == rtHost && ity.host == h && h.inline {
-		// An inline built-in's identity cast keeps its node, as a scalar's does (its cost).
+	if ity.kind == rtHost && ity.host == h && h.inline && !h.castIdentityBare {
+		// An inline built-in's identity cast keeps its node, as a scalar's does (its cost), unless
+		// its codec's is bare (jsonpath's, as PostgreSQL's): then it is its operand, below.
 		return inlineCastNode(h, rinner), target, true, nil
 	}
 	if ity.kind == rtNull || (ity.kind == rtHost && ity.host.name == h.name) {
@@ -1012,9 +1028,11 @@ func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNod
 		}
 	}
 	if h.inline {
-		// A built-in type with no scalar member whose values are inline (json): casts.toml's casts
-		// into it (text, bpchar, jsonb → json) are I/O casts (castIntoEntry, json.md §6.1); any other
-		// source is jed's forbidden-cast 42804 (PG reports 42846 — a documented divergence).
+		// A built-in type with no scalar member whose values are inline (json, jsonb, jsonpath):
+		// casts.toml's casts into it (text, bpchar, jsonb → json) are I/O casts (castIntoEntry, json.md
+		// §6.1; a codec's session input compiles a jsonpath per row, metered); any other source is
+		// jed's forbidden-cast 42804 (PG reports 42846 — a documented divergence), or the codec's own
+		// refusal (jsonpath's 42846, as PostgreSQL).
 		if src, ok := sigOfResolved(ity); ok {
 			if _, ok := preloadedCasts[castKeyOf(src, hostSig(h))]; ok {
 				return inlineCastNode(h, rinner), target, true, nil
@@ -1022,6 +1040,9 @@ func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNod
 		}
 		if ity.kind == rtEnum {
 			return nil, resolvedType{}, true, enumCastError(ity, h.name)
+		}
+		if h.castRefusal != 0 {
+			return nil, resolvedType{}, true, newError(h.castRefusal, "cannot cast type "+rtName(ity)+" to "+h.name)
 		}
 		return nil, resolvedType{}, true, typeError("cannot cast type " + rtName(ity) + " to " + h.name)
 	}
@@ -1527,7 +1548,7 @@ func hostArrayCtor(s *scope, array exprNode, t resolvedType, ag *aggCtx, params 
 	elemTypes := make([]resolvedType, len(array.RowItems))
 	for i, item := range array.RowItems {
 		if item.Kind == exprLiteral && item.Literal != nil && item.Literal.Kind == literalText {
-			node, err := hostLiteralConst(t.host, item)
+			node, err := hostLiteralConst(s, t.host, item)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}

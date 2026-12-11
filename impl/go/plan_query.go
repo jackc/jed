@@ -2080,8 +2080,6 @@ func typeFromResolved(rt resolvedType) (dataType, error) {
 		return scalarT(scalarTime), nil
 	case rtInterval:
 		return scalarT(scalarInterval), nil
-	case rtJsonPath:
-		return scalarT(scalarJsonPath), nil
 	case rtComposite:
 		if rt.comp != nil && rt.comp.named {
 			return compositeT(rt.comp.name), nil
@@ -2457,7 +2455,7 @@ func (db *engine) unifyHostSetopColumn(op setOpKind, lhs, rhs queryExpr, i int, 
 		case literal[k] && common.kind == rtHost:
 			// The literal is read at execution; a malformed one is reported here, at the literal.
 			if item := outputColumnUnknownItem(arms[k], i); item != nil {
-				if _, err := hostLiteralConst(common.host, item.Expr); err != nil {
+				if _, err := hostLiteralConst(&scope{parent: parent, catalog: db}, common.host, item.Expr); err != nil {
 					return resolvedType{}, setopConvert{}, setopConvert{}, true, err
 				}
 			}
@@ -2553,7 +2551,7 @@ func applySetopConverts(reg *hostRegistry, conv []setopConvert, rows [][]Value, 
 				if row[pos].kind != ValText {
 					continue
 				}
-				v, err := parseHost(c.input, row[pos].str())
+				v, err := parseHostIn(c.input, row[pos].str(), env.exec.session.env.propertyTable())
 				if err != nil {
 					return err
 				}
@@ -3031,9 +3029,6 @@ func scalarForParamHint(rt resolvedType) *scalarType {
 		return &t
 	case rtInterval:
 		t := scalarInterval
-		return &t
-	case rtJsonPath:
-		t := scalarJsonPath
 		return &t
 	default:
 		return nil

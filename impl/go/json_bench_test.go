@@ -63,6 +63,12 @@ func BenchmarkJSONPathQueries(b *testing.B) {
 		JSON_VALUE(a, '$.g'), JSON_QUERY(b, '$.t') FROM j`)
 }
 
+// BenchmarkJSONPathCast compiles a path per row: a runtime text → jsonpath cast, metered.
+func BenchmarkJSONPathCast(b *testing.B) {
+	benchJSONQuery(b, `SELECT jsonb_path_exists(b, ('$.t[' || (id % 3) || '] ? (@ like_regex "^1" flag "i")')::jsonpath),
+		p::jsonpath FROM j`)
+}
+
 func BenchmarkJSONBuilders(b *testing.B) {
 	benchJSONQuery(b, `SELECT json_build_object('k', a, 'n', id), jsonb_build_array(b, id), to_json(a), to_jsonb(id),
 		row_to_json(ROW(a, b)) FROM j`)

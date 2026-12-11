@@ -45,12 +45,6 @@ const (
 	// (spec/design/date.md). Reuses timestamp's calendar core; stored as a 4-byte order-preserving
 	// i32 body (type code 16). A key this slice (the i32 key encoding is exercised).
 	scalarDate
-	// JsonPathType is a compiled SQL/JSON path (spec/design/jsonpath.md, slice P1a): a first-class
-	// scalar (reserved on-disk type code 20), built from a '…'::jsonpath literal. NOT comparable (PG
-	// ships no opclass — 42883), and storable from format v75 (jsonpath.md §1): the value, held and
-	// stored, is the canonical normalized source text, compiled per evaluation. (Named
-	// JsonPathType, not JsonPath, because JsonPath is the compiled-path struct in jsonpath.go.)
-	scalarJsonPath
 	// Bpchar is the blank-padded character type `bpchar` — `char(n)` / `character(n)`
 	// (spec/design/bpchar.md). A text-shaped value (the same codec, leaf layout and length typmod
 	// slot as Text, on-disk type code 23) whose trailing spaces are insignificant to comparison,
@@ -199,8 +193,6 @@ func (t scalarType) CanonicalName() string {
 		return "f64"
 	case scalarDate:
 		return "date"
-	case scalarJsonPath:
-		return "jsonpath"
 	case scalarBpchar:
 		return "bpchar"
 	case scalarTime:
@@ -258,8 +250,6 @@ func scalarTypeFromName(name string) (scalarType, bool) {
 		return scalarFloat64, true
 	case "date":
 		return scalarDate, true
-	case "jsonpath":
-		return scalarJsonPath, true
 	case "bpchar":
 		// The unbounded blank-padded type (bpchar.md §1). The `char` / `character` / `nchar`
 		// spellings are type-grammar keywords the parser turns into `bpchar` with a length, so a
@@ -312,9 +302,6 @@ func (t scalarType) IsTime() bool { return t == scalarTime }
 
 // isJsonbCarrier reports the jsonb class's storage carrier: a jsonb column's Scalar.
 func (t scalarType) isJsonbCarrier() bool { return t == carrierJsonb }
-
-// IsJsonPath reports whether this is the jsonpath type.
-func (t scalarType) IsJsonPath() bool { return t == scalarJsonPath }
 
 // IsKeyable reports whether this scalar has an order-preserving key encoding (encoding.md §2): a
 // built-in scalar with an equality (json and jsonpath have none and so no key, layout-classes.md
@@ -409,7 +396,7 @@ func (t scalarType) InRange(v int64) bool {
 
 // AllScalarTypes returns every type, for exhaustive iteration in tests.
 func allScalarTypes() []scalarType {
-	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarTimestamp, scalarTimestamptz, scalarInterval, scalarFloat32, scalarFloat64, scalarDate, scalarJsonPath, scalarBpchar, scalarTime}
+	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarTimestamp, scalarTimestamptz, scalarInterval, scalarFloat32, scalarFloat64, scalarDate, scalarBpchar, scalarTime}
 }
 
 // Type is a column / value type: either a built-in ScalarType or a reference to a user-defined
@@ -542,8 +529,6 @@ func scalarT(s scalarType) dataType {
 		return dataType{Host: decimalHostRef, Scalar: s}
 	case scalarInterval:
 		return dataType{Host: intervalHostRef, Scalar: s}
-	case scalarJsonPath:
-		return dataType{Host: jsonpathHostRef, Scalar: s}
 	}
 	return dataType{Scalar: s}
 }
@@ -779,5 +764,8 @@ func (t dataType) IsJsonb() bool {
 	return t.Host != nil && t.Host.entry == jsonbHostType && t.Comp == nil && t.Array == nil && t.Range == nil
 }
 
-// IsJsonPath reports whether this is the scalar jsonpath type (false for a composite/array).
-func (t dataType) IsJsonPath() bool { return t.isScalar() && t.Scalar.IsJsonPath() }
+// IsJsonPath reports whether this is the jsonpath type, its preloaded entry (builtin-registration.md
+// §3.6 item 5; false for a composite/array).
+func (t dataType) IsJsonPath() bool {
+	return t.Host != nil && t.Host.entry == jsonpathHostType && t.Comp == nil && t.Array == nil && t.Range == nil
+}

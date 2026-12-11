@@ -2417,10 +2417,13 @@ func TestStringTypesArePreloadedTypes(t *testing.T) {
 	}
 	// text is never bpchar, bytea or json, though all four are of class varbytes; only bytea is held
 	// as a body.
-	for _, other := range []scalarType{scalarBpchar, scalarJsonPath} {
+	for _, other := range []scalarType{scalarBpchar} {
 		if scalarT(scalarText) == scalarT(other) || scalarSig(scalarText) == scalarSig(other) || !scalarT(other).ScalarTy().isClass(layoutVarbytes) {
 			t.Fatalf("text shares an identity with %s", other.CanonicalName())
 		}
+	}
+	if scalarT(scalarText) == hostT(jsonpathHostType) || scalarSig(scalarText) == hostSig(jsonpathHostType) || !hostColType(jsonpathHostType).Scalar.isClass(layoutVarbytes) {
+		t.Fatal("text shares an identity with jsonpath")
 	}
 	if textHostType == bpcharHostType || textHostType == byteaHostType || byteaHostType.scalar != scalarNone ||
 		textHostType.class() != byteaHostType.class() || lastBodyPreloadedID >= textHostID {
@@ -2823,50 +2826,6 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	// json and jsonpath are not comparable by their entries' rule, a host function over json or jsonb
 	// receives the inline value, and each type's identity is its own. Every one is storable (jsonpath
 	// from format v75, jsonpath.md §1).
-	for _, p := range []struct {
-		e          *hostTypeEntry
-		st         scalarType
-		code       byte
-		class      layoutClass
-		ref        *hostTypeRef
-		id         int64
-		comparable bool
-		kind       ValueKind
-	}{
-		{jsonpathHostType, scalarJsonPath, 20, layoutVarbytes, jsonpathHostRef, jsonpathHostID, false, ValJSONPath},
-	} {
-		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.class() != p.class ||
-			preloadedOfScalar(p.st) != p.e ||
-			p.e.internID() != p.id || p.e.name != p.st.CanonicalName() || preloadedNamed(p.e.name) != nil || p.e.family != p.e.name {
-			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
-		}
-		if c, pref := p.e.categoryPair(); c != 'U' || pref {
-			t.Fatalf("%s: category %c %v, want U false", p.e.name, c, pref)
-		}
-		// Comparability is the entry's rule, read from the type's scalars.toml row (7j item 3).
-		if p.e.comparable() != p.comparable || p.e.customKey() || p.st.hasEquality() != p.comparable || p.st.equalityNone() == p.comparable {
-			t.Fatalf("%s: comparable %v, want %v", p.e.name, p.e.comparable(), p.comparable)
-		}
-		// The catalog binding names the entry; the scalar accessors read the entry's own scalar.
-		dt := scalarT(p.st)
-		if dt.Host != p.ref || dt.hostPath() || dt.IsHost() || !dt.isScalar() || dt.IsText() || dt.IsBytea() || dt.IsCollatable() ||
-			dt.IsJson() || dt.IsJsonb() || dt.IsJsonPath() != (p.st == scalarJsonPath) ||
-			dt.equatable() != p.comparable || dt.ScalarTy() != p.st || dt.CanonicalName() != p.st.CanonicalName() || dt.hostEntry() != nil {
-			t.Fatalf("%s: dataType %+v", p.e.name, dt)
-		}
-		if s, ok := dt.AsScalar(); !ok || s != p.st {
-			t.Fatalf("%s: AsScalar = %v, %v", p.e.name, s, ok)
-		}
-		if ct := hostColType(p.e); hostT(p.e) != dt || ct.Host != nil || ct.Scalar != p.st || !reflect.DeepEqual(ct, scalarColType(p.st)) {
-			t.Fatalf("%s: hostT / hostColType are not the scalar's", p.e.name)
-		}
-		if sig := scalarSig(p.st); sig.host != nil || sig.scalar != p.st || hostSig(p.e) != sig {
-			t.Fatalf("%s: signature %+v", p.e.name, sig)
-		}
-		if at := arrayT(dt); *at.Array != dt || dataTypeHasHost(at) {
-			t.Fatalf("%s: array type %+v", p.e.name, at)
-		}
-	}
 	// json has no scalar member (builtin-registration.md §3.6 item 5): its entry is its type in the
 	// catalog, a signature and a column, its values stay inline (ValJSON), held and stored as the
 	// varbytes class's body, and it is not comparable by its entry's rule.
@@ -2895,6 +2854,40 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	}
 	if _, err := storedHostValue(je, "\xff"); err == nil {
 		t.Fatal("json: a non-UTF-8 stored body is accepted")
+	}
+	// jsonpath has no scalar member either: its values stay inline (ValJSONPath), held and stored as
+	// the varbytes class's body, it is not comparable, and its codec gives its cast rules (a session
+	// input, a bare identity cast, the 42846 refusal).
+	jpe := jsonpathHostType
+	if !jpe.preloaded() || !jpe.inline || jpe.scalar != scalarNone || jpe.class() != layoutVarbytes ||
+		jpe.internID() != jsonpathHostID || jpe.name != "jsonpath" || preloadedNamed("jsonpath") != jpe || jpe.family != "jsonpath" ||
+		jpe.valueKind != ValJSONPath || jpe.comparable() || jpe.customKey() || jpe.scalarMember() ||
+		jpe.sessionInput == nil || !jpe.castIdentityBare || jpe.castRefusal != CannotCoerce {
+		t.Fatalf("jsonpath: entry %+v", jpe)
+	}
+	if jsonHostType.sessionInput != nil || jsonHostType.castIdentityBare || jsonHostType.castRefusal != 0 ||
+		jsonbHostType.sessionInput != nil || jsonbHostType.castIdentityBare || jsonbHostType.castRefusal != 0 {
+		t.Fatal("json or jsonb has jsonpath's cast rules")
+	}
+	if c, pref := jpe.categoryPair(); c != 'U' || pref {
+		t.Fatalf("jsonpath: category %c %v, want U false", c, pref)
+	}
+	jpdt := hostT(jpe)
+	if jpdt.Host == nil || jpdt.Host.entry != jpe || jpdt.Scalar != scalarNone || jpdt.IsJson() || jpdt.IsJsonb() || !jpdt.IsJsonPath() ||
+		jpdt.equatable() || jpdt.IsText() || jpdt.IsBytea() || jpdt.CanonicalName() != "jsonpath" || !jpdt.hostPath() {
+		t.Fatalf("jsonpath: dataType %+v", jpdt)
+	}
+	if ct := hostColType(jpe); ct.Host != jpe || ct.Scalar != carrierVarbytes {
+		t.Fatalf("jsonpath: column type %+v", ct)
+	}
+	if sig := hostSig(jpe); sig.host != jpe || sig.scalar != scalarNone || !sig.outputIsUTF8Text() || !jsonpathRT.isJsonPath() || sig.resolved() != jsonpathRT {
+		t.Fatalf("jsonpath: signature %+v", sig)
+	}
+	if v, err := parseHostIn(jpe, "$.a", nil); err != nil || v.kind != ValJSONPath || v.str() != `$."a"` {
+		t.Fatalf("jsonpath: session input %+v %v", v, err)
+	}
+	if _, err := storedHostValue(jpe, "\xff"); err == nil || err.(*EngineError).Message != "non-UTF-8 jsonpath value" {
+		t.Fatalf("jsonpath: a non-UTF-8 stored body: %v", err)
 	}
 	// jsonb has no scalar member either: its values stay inline (ValJSONB), held and stored as the jsonb
 	// class's tree through that class's carrier, and it is comparable by its entry's rule.
@@ -2973,17 +2966,16 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	}
 	// json is never jsonb, text or bytea, nor jsonpath json, though json, jsonpath, text and bytea
 	// share a class; only bytea is held as a body.
-	for _, other := range []scalarType{scalarText, carrierVarbytes, carrierJsonb, scalarJsonPath} {
-		if hostT(jsonHostType) == scalarT(other) || hostSig(jsonHostType) == scalarSig(other) || preloadedOfScalar(other) == jsonHostType ||
-			hostT(jsonbHostType) == scalarT(other) || hostSig(jsonbHostType) == scalarSig(other) || preloadedOfScalar(other) == jsonbHostType {
-			t.Fatalf("json or jsonb shares an identity with %s", other.CanonicalName())
+	for _, other := range []scalarType{scalarText, carrierVarbytes, carrierJsonb} {
+		for _, e := range []*hostTypeEntry{jsonHostType, jsonbHostType, jsonpathHostType} {
+			if hostT(e) == scalarT(other) || hostSig(e) == scalarSig(other) || preloadedOfScalar(other) == e {
+				t.Fatalf("%s shares an identity with %s", e.name, other.CanonicalName())
+			}
 		}
 	}
-	if hostT(jsonHostType) == hostT(jsonbHostType) || hostSig(jsonHostType).equal(hostSig(jsonbHostType)) {
-		t.Fatal("json shares an identity with jsonb")
-	}
-	if scalarT(scalarJsonPath) == scalarT(scalarText) || scalarSig(scalarJsonPath) == scalarSig(scalarText) {
-		t.Fatal("jsonpath shares an identity with text")
+	if hostT(jsonHostType) == hostT(jsonbHostType) || hostSig(jsonHostType).equal(hostSig(jsonbHostType)) ||
+		hostT(jsonHostType) == hostT(jsonpathHostType) || hostSig(jsonHostType).equal(hostSig(jsonpathHostType)) {
+		t.Fatal("json shares an identity with jsonb or jsonpath")
 	}
 	if lastBodyPreloadedID >= jsonHostID {
 		t.Fatal("a json type's value is held as a body")

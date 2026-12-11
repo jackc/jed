@@ -400,6 +400,11 @@ type hostTypeEntry struct {
 	// valueKind is an inline-only preloaded type's value kind, its codec's (ValText, ValBpchar,
 	// ValJSON, ValJSONPath, ValJSONB); 0 for every other entry.
 	valueKind ValueKind
+	// sessionInput, castIdentityBare and castRefusal are its codec's cast rules (engineCodec):
+	// jsonpath's session-aware, metered compile, its node-free identity cast and its 42846 refusal.
+	sessionInput     func(text string, prop *propertyTable, m *costMeter) (string, error)
+	castIdentityBare bool
+	castRefusal      SQLState
 	// jsonbInput and jsonbOutput are the preloaded jsonb's input and output (layout-classes.md §13.7
 	// 7j): its values stay inline (ValJSONB), and no host type claims the class, so they have no API
 	// type.
@@ -491,6 +496,12 @@ func (e *hostTypeEntry) customKey() bool { return e.kind == hostKindCustomKey }
 
 // comparable reports a type with an equality and an order.
 func (e *hostTypeEntry) comparable() bool { return e.kind != hostKindNotComparable }
+
+// selectLiteralAdapts reports a type a bare string literal in an INSERT ... SELECT list adapts to
+// (grammar.md §24): every host type and every built-in entry with a class codec, but not an inline
+// one (json, jsonb, jsonpath: builtin-registration.md §3.6 item 5), which takes it as text and is
+// 42804, as its scalar was.
+func (e *hostTypeEntry) selectLiteralAdapts() bool { return !e.inline }
 
 // keyable reports a type with a key encoding: a comparable one, but not one of the jsonb class, which
 // has an equality and no key yet — kept by name of the class (layout-classes.md §13.7 7j item 3).
@@ -651,6 +662,7 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 	e.floatInput, e.floatOutput = c.floatInput, c.floatOutput
 	e.stringInput, e.stringOutput, e.valueKind = c.stringInput, c.stringOutput, c.valueKind
 	e.jsonbInput, e.jsonbOutput = c.jsonbInput, c.jsonbOutput
+	e.sessionInput, e.castIdentityBare, e.castRefusal = c.sessionInput, c.castIdentityBare, c.castRefusal
 	e.decimalInput, e.decimalOutput = c.decimalInput, c.decimalOutput
 	e.intervalInput, e.intervalOutput = c.intervalInput, c.intervalOutput
 	e.widthOfTypmod, e.packTypmod, e.unpackTypmod = c.widthOfTypmod, c.packTypmod, c.unpackTypmod
@@ -723,8 +735,6 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 		return decimalHostType
 	case scalarInterval:
 		return intervalHostType
-	case scalarJsonPath:
-		return jsonpathHostType
 	}
 	return nil
 }
@@ -914,7 +924,6 @@ var (
 	bpcharHostRef      = &hostTypeRef{Name: "bpchar", ClassCode: bpcharHostType.classCode, entry: bpcharHostType}
 	decimalHostRef     = &hostTypeRef{Name: "decimal", ClassCode: decimalHostType.classCode, entry: decimalHostType}
 	intervalHostRef    = &hostTypeRef{Name: "interval", ClassCode: intervalHostType.classCode, entry: intervalHostType}
-	jsonpathHostRef    = &hostTypeRef{Name: "jsonpath", ClassCode: jsonpathHostType.classCode, entry: jsonpathHostType}
 )
 
 // clone copies an entry's registration (not its interned id).
@@ -924,6 +933,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, kind: e.kind, key: e.key, intInput: e.intInput, intOutput: e.intOutput,
 		boolInput: e.boolInput, boolOutput: e.boolOutput, floatInput: e.floatInput, floatOutput: e.floatOutput,
 		stringInput: e.stringInput, stringOutput: e.stringOutput, valueKind: e.valueKind, jsonbInput: e.jsonbInput, jsonbOutput: e.jsonbOutput,
+		sessionInput: e.sessionInput, castIdentityBare: e.castIdentityBare, castRefusal: e.castRefusal,
 		decimalInput: e.decimalInput, decimalOutput: e.decimalOutput, intervalInput: e.intervalInput, intervalOutput: e.intervalOutput,
 		widthOfTypmod: e.widthOfTypmod, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, isPreloaded: e.isPreloaded,
 		family: e.family, scalar: e.scalar, inline: e.inline,
@@ -1078,8 +1088,6 @@ func sigOfResolved(t resolvedType) (hostSigType, bool) {
 	switch t.kind {
 	case rtHost:
 		return hostSig(t.host), true
-	case rtJsonPath:
-		return scalarSig(scalarJsonPath), true
 	}
 	st, ok := resolvedToScalar(t)
 	if !ok {
@@ -1667,6 +1675,29 @@ func (e *hostTypeEntry) checkBytes(m int) error {
 		return newError(DataException, fmt.Sprintf("a value of host type %s must be %d bytes, not %d", e.name, e.width, m))
 	}
 	return nil
+}
+
+// parseHostIn is parseHost for a cast or a literal read in a session whose casing table is prop (nil:
+// the ASCII table): a type whose codec has a session input (jsonpath's, builtin-registration.md §3.6
+// item 5) reads text under prop, unmetered; any other type is parseHost.
+func parseHostIn(e *hostTypeEntry, text string, prop *propertyTable) (Value, error) {
+	if e.sessionInput == nil {
+		return parseHost(e, text)
+	}
+	s, err := e.sessionInput(text, prop, nil)
+	if err != nil {
+		return Value{}, hostInputErr(e, text, err)
+	}
+	return Value{kind: e.valueKind, ref: s}, nil
+}
+
+// sessionProp is the session's casing table for a literal read of e in scope s, nil when e's input
+// reads no session (only a codec with a session input reads it).
+func sessionProp(s *scope, e *hostTypeEntry) *propertyTable {
+	if e.sessionInput == nil || s == nil || s.catalog == nil {
+		return nil
+	}
+	return s.catalog.session.env.propertyTable()
 }
 
 // parseHost runs a host type's input over text (the I/O cast, a literal, a text parameter): a host

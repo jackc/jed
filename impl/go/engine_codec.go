@@ -36,7 +36,20 @@ type engineCodec struct {
 	// ValJSONPath for the string-valued ones, ValJSONB): its inline value form, which the type's
 	// values keep, a string-valued one's held and stored as the varbytes class's body
 	// (layout-classes.md §13.7 7g, 7j; builtin-registration.md §3.6 item 5).
-	valueKind      ValueKind
+	valueKind ValueKind
+	// sessionInput, castIdentityBare and castRefusal are a codec's cast rules (builtin-registration.md
+	// §3.6 item 5), its entry's, which the host cast branch and every literal read take.
+	// sessionInput is the input a cast or a literal reads under the session: jsonpath_in compiles
+	// under the session's casing table (jsonpath.md §2.3), and a per-row cast passes its meter, which
+	// the compile charges (§7); nil reads stringInput. It reads no time zone, so the row's
+	// session_input (timestamptz_in's) stays false.
+	sessionInput func(text string, prop *propertyTable, m *costMeter) (string, error)
+	// castIdentityBare: a cast of a value of the type into the type is its operand, with no cast node
+	// (PostgreSQL's), where an inline built-in's otherwise keeps its node (its cost).
+	castIdentityBare bool
+	// castRefusal is the SQLSTATE of a cast into the type from a source with no cast: 0 for jed's
+	// forbidden-cast 42804, or PostgreSQL's 42846 (jsonpath.md §1).
+	castRefusal    SQLState
 	jsonbInput     func(text string) (JSONNode, error)
 	jsonbOutput    func(v *JSONNode) string
 	decimalInput   func(text string) (Decimal, error)
@@ -205,6 +218,11 @@ func bindEngineCodec(c *engineCodec) {
 		}
 		c.stringOutput = func(v string) string { return v }
 		c.valueKind = ValJSONPath
+		// A cast or a literal compiles under the session's casing table (its like_regex `i` flag
+		// folds the pattern), and a cast's per-row compile is metered as jsonpath_compile (jsonpath.md
+		// §7). As PostgreSQL's: an identity cast is its operand, and a source with no cast is 42846.
+		c.sessionInput = jsonpathSessionInput
+		c.castIdentityBare, c.castRefusal = true, CannotCoerce
 	}
 }
 

@@ -61,8 +61,6 @@ func argFamily(t resolvedType) string {
 		return "time"
 	case rtInterval:
 		return "interval"
-	case rtJsonPath:
-		return "jsonpath"
 	default: // rtNull
 		return ""
 	}
@@ -264,8 +262,6 @@ func familyParamScalar(family string) (scalarType, bool) {
 		return scalarTimestamptz, true
 	case "interval":
 		return scalarInterval, true
-	case "jsonpath":
-		return scalarJsonPath, true
 	}
 	return 0, false
 }
@@ -659,8 +655,6 @@ func elemScalarHint(t resolvedType) (scalarType, bool) {
 		return scalarTime, true
 	case rtInterval:
 		return scalarInterval, true
-	case rtJsonPath:
-		return scalarJsonPath, true
 	default:
 		return 0, false
 	}
@@ -2120,12 +2114,11 @@ func resolveJSONSqlFn(s *scope, kind jsonSqlKind, ctx, path exprNode, passing []
 			fmt.Sprintf("the context item of a SQL/JSON query function must be json/jsonb/text, not %s", rtName(ctxTy)))
 	}
 	// The path — a jsonpath; a bare string literal compiles.
-	pathHint := scalarJsonPath
-	rpath, pathTy, err := resolve(s, path, &pathHint, ag, params)
+	rpath, pathTy, err := resolveUnder(s, path, jsonpathRT, ag, params)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	if pathTy.kind != rtJsonPath && pathTy.kind != rtNull {
+	if !pathTy.isJsonPath() && pathTy.kind != rtNull {
 		return nil, resolvedType{}, newError(DatatypeMismatch, "the path of a SQL/JSON query function must be a jsonpath")
 	}
 	// OMIT QUOTES is the deferred S2 follow-on (the jsonb-of-bare-text result quirk).

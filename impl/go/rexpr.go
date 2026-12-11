@@ -44,9 +44,6 @@ const (
 	// (subtype) type. Two ranges are comparable iff their elements are equal; the element is one of
 	// the six scalar subtypes that have a range.
 	rtRange
-	// rtJsonPath is the jsonpath type (spec/design/jsonpath.md, P1a). NOT comparable (42883);
-	// literal-only.
-	rtJsonPath
 	// rtEnum is a user-defined enum type (spec/design/enum.md): enum carries its label table as of
 	// the statement's catalog. Comparable only with the same enum type (42883 otherwise, §6).
 	rtEnum
@@ -204,9 +201,6 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 		// f64 assigns to a f64 column, or to a f32 column through PostgreSQL's assignment cast
 		// (nearest binary32, 22003 out of range — float.md §6).
 		return colTy.IsFloat()
-	case rtJsonPath:
-		// A jsonpath assigns only to a jsonpath column (jsonpath.md §1, format v75).
-		return colTy.IsJsonPath()
 	default:
 		return false
 	}
@@ -260,8 +254,6 @@ func rtName(t resolvedType) string {
 		return "f32"
 	case rtFloat64:
 		return "f64"
-	case rtJsonPath:
-		return "jsonpath"
 	case rtEnum:
 		return t.enum.Name
 	case rtHost:
@@ -367,9 +359,6 @@ func ctxOf(t resolvedType) *scalarType {
 			return &ty
 		}
 		return nil
-	case rtJsonPath:
-		ty := scalarJsonPath
-		return &ty
 	default:
 		return nil
 	}
@@ -395,6 +384,12 @@ func (t resolvedType) inClass(c layoutClass) bool {
 
 // jsonbRT is jsonb's resolved type.
 var jsonbRT = resolvedType{kind: rtHost, host: jsonbHostType}
+
+// isJsonPath reports the jsonpath type, its preloaded entry (builtin-registration.md §3.6 item 5).
+func (t resolvedType) isJsonPath() bool { return t.kind == rtHost && t.host == jsonpathHostType }
+
+// jsonpathRT is jsonpath's resolved type.
+var jsonpathRT = resolvedType{kind: rtHost, host: jsonpathHostType}
 
 // equatable reports a type that has an equality, and so an order (layout-classes.md §13.3): a
 // scalar unless its scalars.toml row says `equality = "none"` (json, jsonpath), a host type unless
