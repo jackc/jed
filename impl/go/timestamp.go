@@ -584,19 +584,26 @@ type inputZone struct {
 // parseTimestamptz is the package parseTimestamptz in this zone, recording a zone consult for an
 // offset-less wall clock.
 func (iz *inputZone) parseTimestamptz(s string) (int64, error) {
+	inst, consulted, err := parseTimestamptzIn(s, iz.zone)
+	iz.consulted = iz.consulted || consulted
+	return inst, err
+}
+
+// parseTimestamptzIn reads s as a timestamptz, an offset-less wall clock in zone, and reports whether
+// it consulted the zone (timezones.md §9.3): timestamptz's codec zone input.
+func parseTimestamptzIn(s string, zone zoneRef) (int64, bool, error) {
 	mc, local, err := parseTimestamptzInput(s)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if !local {
-		return mc, nil
+		return mc, false, nil
 	}
-	iz.consulted = true
-	inst, ok := localToInstantMicros(iz.zone, mc)
+	inst, ok := localToInstantMicros(zone, mc)
 	if !ok {
-		return 0, errZoneShiftOutOfRange()
+		return 0, true, errZoneShiftOutOfRange()
 	}
-	return inst, nil
+	return inst, true, nil
 }
 
 // MakeTimestamp builds a zoneless timestamp (µs since the 1970 epoch) from calendar fields — the

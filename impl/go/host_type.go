@@ -407,7 +407,7 @@ type hostTypeEntry struct {
 	castRefusal      SQLState
 	// zoneInput is its codec's input under the session's time zone (timestamptz's, engineCodec); nil
 	// for every other entry.
-	zoneInput func(text string, iz *inputZone) (int64, error)
+	zoneInput func(text string, zone zoneRef) (n int64, consulted bool, err error)
 	// selectLiteral and storedValid are its codec's (engineCodec): a bare string literal an INSERT
 	// ... SELECT list projects adapts to it, and the range its stored integer-class body must hold.
 	selectLiteral bool
@@ -1799,10 +1799,11 @@ func (e *hostTypeEntry) checkBytes(m int) error {
 func parseHostIn(e *hostTypeEntry, text string, iz *inputZone) (Value, error) {
 	switch {
 	case e.zoneInput != nil && iz != nil:
-		n, err := e.zoneInput(text, iz)
+		n, consulted, err := e.zoneInput(text, iz.zone)
 		if err != nil {
 			return Value{}, hostInputErr(e, text, err)
 		}
+		iz.consulted = iz.consulted || consulted
 		return hostIntValueOf(e, n), nil
 	case e.sessionInput != nil:
 		s, err := e.sessionInput(text, izProp(iz), nil)
