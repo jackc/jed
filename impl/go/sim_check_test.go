@@ -310,7 +310,8 @@ func simPointerKinds(image []byte, cred *Credential) (map[string][]uint32, map[u
 		read := func(p pageRef) (byte, uint32, []byte, error) {
 			if p.page != pg {
 				named[p.page] = true
-				return pageGistLeaf, 0, nil, nil
+				// Stop descent with one dummy leaf entry (two zero-length fields).
+				return pageGistLeaf, 1, make([]byte, 4), nil
 			}
 			parsed, err := parsePage(block)
 			return parsed.pageType, parsed.itemCount, parsed.payload, err

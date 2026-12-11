@@ -3818,6 +3818,10 @@ MALFORMED_FIXTURES = [
     malformed: :wrong_tree_leaf, reject: true },
   { file: "malformed_interior_cycle.jed", page_size: 256, tables: [MALFORMED_PK_TABLE],
     malformed: :interior_cycle, reject: true },
+  { file: "malformed_gist_empty.jed", page_size: 256, tables: [GIST_RANGE_TABLE],
+    malformed: :gist_empty, reject: true },
+  { file: "malformed_gist_overfull.jed", page_size: 256, tables: [GIST_RANGE_TABLE],
+    malformed: :gist_overfull, reject: true },
   { file: "malformed_decimal_group.jed", page_size: 256, tables: [DECIMAL_TABLE],
     malformed: :decimal_group, reject: true },
   { file: "malformed_time_value.jed", page_size: 256, tables: [MALFORMED_TIME_TABLE],
@@ -6169,6 +6173,8 @@ def read_gist_keys(image, ps, root_page)
     return if idx.zero?
 
     pg = read_page(image, ps, idx)
+    raise "invalid GiST node fanout" unless pg[:item_count].between?(1, GIST_FANOUT)
+
     case pg[:type]
     when PAGE_GIST_LEAF
       pos = 0
@@ -7674,6 +7680,21 @@ def malformed_fixture_image(fx)
   when :interior_cycle
     # t's root interior names itself as its first child.
     set_page_u32(image, ps, roots["t"], PAGE_HEADER, roots["t"])
+  when :gist_empty, :gist_overfull
+    require_relative "integrity"
+    root = integrity_roots(image, ps).fetch("t_r_gist")
+    if fx[:malformed] == :gist_empty
+      # An empty interior root would make every indexed row disappear on open.
+      set_page_u32(image, ps, root, 4, 0)
+    else
+      # Five well-framed entries fit comfortably on one page but exceed the GiST fanout.
+      leaves = integrity_gist_leaves(image, ps, root)
+      page = leaves.first.first
+      items = leaves.flat_map(&:last).first(GIST_FANOUT + 1)
+      payload = items.map { |bound, skey| u16(bound.bytesize) + bound + u16(skey.bytesize) + skey }.join.b
+      image[page * ps + PAGE_HEADER, payload.bytesize] = payload
+      set_page_u32(image, ps, page, 4, items.size)
+    end
   when :decimal_group
     # The first base-10^4 group of row 2's d (-12345.6789) is now 65535.
     leaf = roots["t"]

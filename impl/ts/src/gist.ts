@@ -33,6 +33,11 @@ import type { HostGistEntry } from "./host_type.ts";
 // picksplit. A pinned cross-core constant.
 export const GIST_FANOUT = 4;
 
+// An empty tree has no root page. Bound counts before allocating or walking entries.
+export function checkGistItemCount(n: number): void {
+  if (n === 0 || n > GIST_FANOUT) throw engineError("data_corrupted", "invalid GiST node fanout");
+}
+
 // GiST page types (gist.md §4.1, format.md *Page header*).
 export const PAGE_GIST_LEAF = 5;
 export const PAGE_GIST_INTERIOR = 6;
@@ -670,6 +675,7 @@ export function* readGistLeafKeysSteps(
   if (depth > MAX_TREE_DEPTH)
     throw engineError("data_corrupted", "GiST tree deeper than any valid tree");
   const { pageType, itemCount, payload } = yield* read(pageNo, tag);
+  checkGistItemCount(itemCount);
   const cur = { pos: 0 };
   if (pageType === PAGE_GIST_LEAF) {
     for (let i = 0; i < itemCount; i++) {
@@ -682,10 +688,6 @@ export function* readGistLeafKeysSteps(
     return;
   }
   if (pageType === PAGE_GIST_INTERIOR) {
-    // Each entry is at least a u16 bound length and a u32 child pointer; checking first keeps a
-    // corrupt count from sizing the array.
-    if (itemCount * (6 + tagLen) > payload.length)
-      throw engineError("data_corrupted", "GiST interior item count overruns page");
     const children: { page: number; tag: Uint8Array }[] = [];
     for (let i = 0; i < itemCount; i++) {
       const blen = readU16(payload, cur);

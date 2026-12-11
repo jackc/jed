@@ -1628,16 +1628,13 @@ func parseIntegrityGist(pg page, pcap pageCap, ops []gistOpclass) ([]integrityGi
 	payload := pg.payload
 	pos := 0
 	leaf := pg.pageType == pageGistLeaf
-	switch {
-	case leaf:
-	case pg.pageType == pageGistInterior:
-		if uint64(pg.itemCount)*uint64(2+pcap.ptr()) > uint64(len(payload)) {
-			return nil, true, newError(DataCorrupted, "GiST interior item count overruns page")
-		}
-	default:
+	if !leaf && pg.pageType != pageGistInterior {
 		return nil, false, nil
 	}
-	items := make([]integrityGistItem, 0, min(int(pg.itemCount), len(payload)/2+1))
+	if err := checkGistItemCount(pg.itemCount); err != nil {
+		return nil, true, err
+	}
+	items := make([]integrityGistItem, 0, pg.itemCount)
 	for i := uint32(0); i < pg.itemCount; i++ {
 		n, err := gistReadU16(payload, &pos)
 		if err != nil {

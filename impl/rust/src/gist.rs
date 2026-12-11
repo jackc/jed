@@ -43,6 +43,14 @@ use std::sync::Arc;
 /// multi-level tree; every GX1/GX2 element bound fits a page well within this fan-out.
 pub const GIST_FANOUT: usize = 4;
 
+/// An empty tree has no root page. Bound counts before allocating or walking entries.
+pub(crate) fn check_item_count(n: u32) -> Result<()> {
+    if n == 0 || n as usize > GIST_FANOUT {
+        return Err(corrupt("invalid GiST node fanout"));
+    }
+    Ok(())
+}
+
 /// GiST page types (gist.md §4.1, format.md *Page header*).
 pub const PAGE_GIST_LEAF: u8 = 5;
 pub const PAGE_GIST_INTERIOR: u8 = 6;
@@ -753,6 +761,7 @@ where
     F: Fn(u32) -> Result<GistPage>,
 {
     let p = fetch(page_no)?;
+    check_item_count(p.item_count)?;
     let buf = &p.payload;
     let mut pos = 0usize;
     match p.page_type {

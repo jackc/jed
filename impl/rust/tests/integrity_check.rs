@@ -281,6 +281,31 @@ fn expected(j: &Json) -> String {
     )
 }
 
+/// Open rejects these images, so install each under a live handle to exercise both walks.
+#[test]
+fn gist_fanout() {
+    let dir = spec("fileformat/fixtures");
+    let path = tmp("integrity_gist.jed");
+    std::fs::copy(dir.join("gist_range_table.jed"), &path).unwrap();
+    let db = Database::open_with_options(
+        &path,
+        OpenOptions {
+            read_only: true,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    for name in ["malformed_gist_empty.jed", "malformed_gist_overfull.jed"] {
+        std::fs::copy(dir.join(name), &path).unwrap();
+        for level in [IntegrityLevel::Quick, IntegrityLevel::Full] {
+            let r = db.integrity_check("main", &opts(level, 100)).unwrap();
+            assert_eq!(r.findings.len(), 1, "{name} {level:?}: {:?}", r.findings);
+            assert_eq!(r.findings[0].kind, kinds::PAGE_CORRUPT);
+            assert_eq!(r.findings[0].object.as_deref(), Some("t_r_gist"));
+        }
+    }
+}
+
 /// Every damaged fixture reproduces each of its expected reports on a freshly opened file (in memory
 /// the live count and the persisted free list do not apply, integrity-check.md §2).
 #[test]

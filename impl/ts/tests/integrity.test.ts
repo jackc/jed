@@ -131,6 +131,25 @@ const FIXTURES = readdirSync(FIXTURE_DIR)
       JSON.parse(readFileSync(join(FIXTURE_DIR, f), "utf8")) as { fixture: string; runs: Run[] },
   );
 
+// Open rejects these images, so install each under a live handle to exercise both walks.
+test("invalid GiST fanout is page_corrupt at both levels", () => {
+  const path = copyOf(join(GOLDEN_DIR, "gist_range_table.jed"));
+  const db = openDatabase(path, { readOnly: true });
+  try {
+    for (const name of ["malformed_gist_empty.jed", "malformed_gist_overfull.jed"]) {
+      writeFileSync(path, readFileSync(join(GOLDEN_DIR, name)));
+      for (const level of ["quick", "full"] as const) {
+        const { findings } = db.integrityCheck("main", { level });
+        assert.equal(findings.length, 1, `${name} ${level}`);
+        assert.equal(findings[0]!.kind, "page_corrupt");
+        assert.equal(findings[0]!.object, "t_r_gist");
+      }
+    }
+  } finally {
+    db.close();
+  }
+});
+
 test("every damaged fixture reproduces its expected report", () => {
   assert.ok(FIXTURES.length > 0);
   for (const fx of FIXTURES) {

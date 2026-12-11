@@ -288,7 +288,8 @@ export function pointerKinds(
           ioSteps((): GistPageRead => {
             if (p !== pg) {
               named.add(p);
-              return { pageType: PAGE_GIST_LEAF, itemCount: 0, payload: new Uint8Array() };
+              // Stop descent with one dummy leaf entry (two zero-length fields).
+              return { pageType: PAGE_GIST_LEAF, itemCount: 1, payload: new Uint8Array(4) };
             }
             return {
               pageType: parsed.pageType,

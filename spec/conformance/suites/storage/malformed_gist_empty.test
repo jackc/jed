@@ -1,0 +1,4 @@
+# A GiST interior root with zero children is corrupt. Open reads every GiST node (gist.md §4.1).
+# requires: harness.fixture_open, harness.fixture_open_error
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_gist_empty.jed error XX001

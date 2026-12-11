@@ -201,8 +201,9 @@ Neither page is read. Then:
   its leaf. The run's posting count is one plus its triples. Whatever needs the term's length (shared
   prefixes against `last`, ascending keys) is checked by the run's decoder when agreement probes it
   (§3.4);
-- a GiST R-tree's leaves share one depth (`tree_depth_uneven`), and every bound on every node decodes
-  under the index's opclasses ([gist.md](gist.md) §4.1, §6), else `page_corrupt`. Each interior entry's
+- a GiST R-tree's leaves share one depth (`tree_depth_uneven`). Each node must contain one to four
+  entries and every bound must decode under the index's opclasses ([gist.md](gist.md) §4.1, §6),
+  else `page_corrupt`. Each interior entry's
   bound contains every bound in the child it names, else one `gist_bounds_violation` naming the child
   page, reported when the child is visited, after its `tree_depth_uneven`. Containment is per
   component: a range component contains the child's (`@>`: anything contains `empty`, `empty` contains

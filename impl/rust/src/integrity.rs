@@ -1827,6 +1827,7 @@ fn gist_items(
         crate::gist::PAGE_GIST_INTERIOR => false,
         _ => return Ok(None),
     };
+    crate::gist::check_item_count(raw.item_count)?;
     let payload = &raw.content;
     let mut pos = 0usize;
     let take = |pos: &mut usize| -> Result<Vec<u8>> {

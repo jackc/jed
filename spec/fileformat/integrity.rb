@@ -905,6 +905,7 @@ class IntegrityCheck
       payload = pg[:payload]
       pos = 0
       return nil unless [PAGE_GIST_LEAF, PAGE_GIST_INTERIOR].include?(pg[:type])
+      raise "invalid GiST node fanout" unless pg[:item_count].between?(1, GIST_FANOUT)
 
       (0...pg[:item_count]).map do
         bl, pos = take(payload, pos, 2)

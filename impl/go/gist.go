@@ -36,6 +36,14 @@ import (
 // picksplit. A pinned cross-core constant.
 const gistFanout = 4
 
+// An empty tree has no root page. Bound counts before allocating or walking entries.
+func checkGistItemCount(n uint32) error {
+	if n == 0 || n > gistFanout {
+		return newError(DataCorrupted, "invalid GiST node fanout")
+	}
+	return nil
+}
+
 // GiST page types (gist.md §4.1, format.md *Page header*).
 const (
 	pageGistLeaf     byte = 5
@@ -675,6 +683,9 @@ func readGistLeafKeys(read func(pageRef) (byte, uint32, []byte, error), pageNo p
 	if err != nil {
 		return err
 	}
+	if err := checkGistItemCount(n); err != nil {
+		return err
+	}
 	pos := 0
 	switch pageType {
 	case pageGistLeaf:
@@ -700,11 +711,6 @@ func readGistLeafKeys(read func(pageRef) (byte, uint32, []byte, error), pageNo p
 		}
 		return nil
 	case pageGistInterior:
-		// Each entry is at least a u16 bound length and a u32 child pointer; checking first keeps a
-		// corrupt count from sizing the allocation.
-		if uint64(n)*uint64(2+pcap.ptr()) > uint64(len(payload)) {
-			return newError(DataCorrupted, "GiST interior item count overruns page")
-		}
 		children := make([]pageRef, 0, n)
 		for i := uint32(0); i < n; i++ {
 			blen, err := gistReadU16(payload, &pos)

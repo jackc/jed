@@ -100,6 +100,7 @@ import {
 } from "./format.ts";
 import { ginDecodeRun, ginRunAtOrAfterSteps, ginRunPostings } from "./gin_runs.ts";
 import {
+  checkGistItemCount,
   type GistBound,
   type GistOpclass,
   gistBoundContains,
@@ -1900,6 +1901,8 @@ function parseGistNode(
   tagLen: number,
   ops: GistOpclass[],
 ): GistNode | null {
+  if (pg.pageType !== PAGE_GIST_LEAF && pg.pageType !== PAGE_GIST_INTERIOR) return null;
+  checkGistItemCount(pg.itemCount);
   const buf = pg.payload;
   let pos = 0;
   const take = (n: number): Uint8Array => {
@@ -1921,9 +1924,6 @@ function parseGistNode(
     }
     return { leaf: true, items };
   }
-  if (pg.pageType !== PAGE_GIST_INTERIOR) return null;
-  if (pg.itemCount * (6 + tagLen) > buf.length)
-    throw engineError("data_corrupted", "GiST interior item count overruns page");
   for (let i = 0; i < pg.itemCount; i++) {
     const raw = take(u16());
     const p = take(4);

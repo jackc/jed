@@ -1431,7 +1431,7 @@ poisoned-handle behavior are part of the durable protocol, not additional on-dis
 | 0 | 1 | `page_type` (u8) — `1` = **retired** (v56; through v55 a catalog chain page, now `XX001`), `2` = B-tree **leaf**, `3` = B-tree **interior**, `4` = overflow; `5` = GiST **leaf**, `6` = GiST **interior**; `7` = **free-list**; `8` = **commit manifest overflow** (v33, above) |
 | 1 | 1 | `page_flags` (u8) — `0` on every page; a set bit is `XX001`, **on every page type from v56** (through v55 the check was made on catalog pages only). v48–v55: bit0 `continued` on a catalog chain page whose entry ran on to the next |
 | 2 | 2 | `stamp` (u16) — **new in v53**: the low 16 bits of the `txid` of the commit that wrote the page (reserved zero through v52). Checked only in manifest validation (*Commit manifest*); a page an ordinary read reaches is checked by its CRC-32 alone |
-| 4 | 4 | `item_count` (u32) — keys `N` (B-tree node) / entries (free-list, manifest) on this page |
+| 4 | 4 | `item_count` (u32) — keys `N` (B-tree node) / entries (GiST node, free-list, manifest) on this page. GiST leaf and interior counts must be 1–4 ([gist.md §4.1](../design/gist.md)), otherwise `XX001`. An empty GiST tree has no root page. |
 | 8 | 4 | `next_page` (u32) — overflow / free-list / manifest: next page of the chain, or 0. B-tree nodes write `0` here. |
 | 12 | 4 | `crc32` (u32) — **new in v7**: CRC-32/IEEE over the page bytes *excluding this field* — i.e. `[0, 12)` then `[16, page_size)`, covering the header, the payload, and the zero-fill tail |
 

@@ -4840,6 +4840,7 @@ where
         return Err(corrupt("GiST tree deeper than any valid tree"));
     }
     let (page_type, n, payload) = read(page_no)?;
+    crate::gist::check_item_count(n)?;
     let mut pos = 0usize;
     match page_type {
         t if t == crate::gist::PAGE_GIST_LEAF => {
@@ -4855,11 +4856,6 @@ where
             Ok(())
         }
         t if t == crate::gist::PAGE_GIST_INTERIOR => {
-            // Each entry is at least a u16 bound length and a u32 child pointer; checking first
-            // keeps a corrupt count from sizing the allocation.
-            if n as usize * (2 + cap.ptr()) > payload.len() {
-                return Err(corrupt("GiST interior item count overruns page"));
-            }
             // Collect child pages first (the payload borrow ends before recursing).
             let mut children = Vec::with_capacity(n as usize);
             for _ in 0..n {
@@ -6641,7 +6637,8 @@ pub(crate) fn sim_pointer_kinds(
         let read = |p: PageRef| -> Result<(u8, u32, Vec<u8>)> {
             if p.page != pg {
                 named.borrow_mut().insert(p.page);
-                return Ok((crate::gist::PAGE_GIST_LEAF, 0, Vec::new()));
+                // Stop descent with one dummy leaf entry (two zero-length fields).
+                return Ok((crate::gist::PAGE_GIST_LEAF, 1, vec![0; 4]));
             }
             Ok((crate::gist::PAGE_GIST_INTERIOR, item_count, payload.clone()))
         };

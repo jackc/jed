@@ -183,8 +183,10 @@ column's catalog type.
   children separated by N keys), a GiST interior carries **N bounds for N children** — this count
   difference is exactly why GiST needs its own page types, not a reuse of `3`.
 
-**Fan-out & split.** A node holds at most `GIST_FANOUT` = **4** entries; inserting
-an (N+1)-th triggers a `picksplit` (§3) and propagates upward, growing a new root when the old root
+**Fan-out & split.** Every persisted leaf or interior node holds **1** to `GIST_FANOUT` = **4**
+entries. An empty tree has no root page. Readers reject any count outside this range (`XX001`)
+before allocating or traversing entries. Inserting a fifth entry triggers a `picksplit` (§3)
+and propagates upward, growing a new root when the old root
 splits. Every GX1 element bound is fixed-width or small, so a node always fits its page and the byte
 budget never binds before the fan-out; a bound that would exceed the page payload is `XX001`
 (unreachable at GX1's element set).
