@@ -48,7 +48,7 @@ fn add_text() -> HostFunction {
 }
 
 /// An environment registering `funcs`.
-fn registry(funcs: Vec<HostFunction>) -> Environment {
+pub(crate) fn registry(funcs: Vec<HostFunction>) -> Environment {
     let mut env = Environment::builder();
     for f in funcs {
         env = env
@@ -58,7 +58,7 @@ fn registry(funcs: Vec<HostFunction>) -> Environment {
     env.build()
 }
 
-fn db_with_ext(environment: Environment, stmts: &[&str]) -> Session {
+pub(crate) fn db_with_ext(environment: Environment, stmts: &[&str]) -> Session {
     let mut db = Database::create_memory(MemoryOptions {
         environment,
         ..Default::default()
@@ -82,7 +82,7 @@ fn query(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     }
 }
 
-fn one(db: &mut Session, sql: &str) -> Value {
+pub(crate) fn one(db: &mut Session, sql: &str) -> Value {
     let rows = query(db, sql);
     assert_eq!(rows.len(), 1, "{sql:?} expected exactly one row");
     rows.into_iter().next().unwrap().into_iter().next().unwrap()
@@ -474,7 +474,7 @@ fn no_extensions_is_unaffected() {
 
 /// `geo_hash(i64) -> i64` — the canonical index-backing host function. `component`/`version` pin its
 /// identity; `Immutable` + a `component_id` are the two admission requirements (§8.1).
-fn geo_hash(component: &str, version: u32) -> HostFunction {
+pub(crate) fn geo_hash(component: &str, version: u32) -> HostFunction {
     HostFunction::new(
         "geo_hash",
         vec![ScalarType::Int64],
@@ -506,12 +506,12 @@ fn tmp(name: &str) -> std::path::PathBuf {
 
 /// Remove a closed test database and the `<path>.lock/` coordination bundle opening it created
 /// beside it (spec/design/locking.md).
-fn remove_db(path: &std::path::Path) {
+pub(crate) fn remove_db(path: &std::path::Path) {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_dir_all(path.with_extension("jed.lock"));
 }
 
-fn create_file(path: &std::path::Path, ext: Environment, stmts: &[&str]) {
+pub(crate) fn create_file(path: &std::path::Path, ext: Environment, stmts: &[&str]) {
     let _ = std::fs::remove_file(path);
     let mut db = Database::create(
         path,
@@ -531,7 +531,7 @@ fn create_file(path: &std::path::Path, ext: Environment, stmts: &[&str]) {
     }
 }
 
-fn open_file(path: &std::path::Path, ext: Environment) -> Database {
+pub(crate) fn open_file(path: &std::path::Path, ext: Environment) -> Database {
     Database::open_with_options(
         path,
         OpenOptions {
@@ -543,7 +543,7 @@ fn open_file(path: &std::path::Path, ext: Environment) -> Database {
     .unwrap()
 }
 
-fn ids(db: &mut Database, sql: &str) -> Vec<Value> {
+pub(crate) fn ids(db: &mut Database, sql: &str) -> Vec<Value> {
     db.query(sql, &[])
         .unwrap()
         .map(|r| r.unwrap().into_iter().next().unwrap())
@@ -729,7 +729,7 @@ fn hostfunc_index_reopen_missing_function() {
 
 /// `geo_hash(i64) -> i64` at `version` with a COARSER kernel (`a / 10`), so rows that were distinct
 /// under v1's `a * 10` can collide — the UNIQUE re-check REINDEX performs.
-fn geo_hash_coarse(component: &str, version: u32) -> HostFunction {
+pub(crate) fn geo_hash_coarse(component: &str, version: u32) -> HostFunction {
     HostFunction::new(
         "geo_hash",
         vec![ScalarType::Int64],
@@ -1625,7 +1625,7 @@ fn batch_streaming_scan_storage_errors_match_row_kernel() {
 
 /// `geo_hash(i64) -> i64 = a * factor` under the given component/version, left VOLATILE (the
 /// default): a CHECK has no volatility gate (§7.1.2), only a component-identity requirement.
-fn scaled_geo(component: &str, version: u32, factor: i64) -> HostFunction {
+pub(crate) fn scaled_geo(component: &str, version: u32, factor: i64) -> HostFunction {
     HostFunction::new(
         "geo_hash",
         vec![ScalarType::Int64],
@@ -1644,7 +1644,7 @@ fn scaled_geo(component: &str, version: u32, factor: i64) -> HostFunction {
 }
 
 /// `geo_hash(i64) -> i64 = a * 10` with NO component identity.
-fn unversioned_geo() -> HostFunction {
+pub(crate) fn unversioned_geo() -> HostFunction {
     HostFunction::new(
         "geo_hash",
         vec![ScalarType::Int64],
@@ -1678,14 +1678,14 @@ fn lim(ty: ScalarType, component: Option<&str>) -> HostFunction {
     }
 }
 
-fn want_host_code(db: &mut Database, sql: &str, code: &str) {
+pub(crate) fn want_host_code(db: &mut Database, sql: &str, code: &str) {
     match db.query_outcome(sql, &[]) {
         Ok(_) => panic!("{sql:?} = Ok, want {code}"),
         Err(e) => assert_eq!(e.code(), code, "{sql:?}: {}", e.message),
     }
 }
 
-fn want_host_ok(db: &mut Database, sql: &str) {
+pub(crate) fn want_host_ok(db: &mut Database, sql: &str) {
     db.query_outcome(sql, &[])
         .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message));
 }

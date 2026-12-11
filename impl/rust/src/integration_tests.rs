@@ -154,7 +154,7 @@ mod host_engine_aggregates;
 #[path = "../tests/host_engine_kernels.rs"]
 mod host_engine_kernels;
 #[path = "../tests/host_functions.rs"]
-mod host_functions;
+pub(crate) mod host_functions;
 #[path = "../tests/host_input_forms.rs"]
 mod host_input_forms;
 #[path = "../tests/host_json_input.rs"]
@@ -167,6 +167,8 @@ mod host_operator_facts;
 pub(crate) mod host_operator_slot;
 #[path = "../tests/host_ordered_set.rs"]
 mod host_ordered_set;
+#[path = "../tests/host_persisted_deps.rs"]
+mod host_persisted_deps;
 #[path = "../tests/host_planner_facts.rs"]
 mod host_planner_facts;
 #[path = "../tests/host_prefix_operator.rs"]

@@ -2004,6 +2004,7 @@ impl Engine {
                                 expr_text,
                                 expr,
                                 unparsed: false,
+                                host_deps: Vec::new(),
                             })
                         }
                         (None, Some(expr)) => Some(expr),

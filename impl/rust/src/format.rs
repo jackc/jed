@@ -279,7 +279,12 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // opclass) is valid only on varbytes and bytes(n); an integer-class type may carry a stored range
 // (time_io's), a decoded value outside it XX001; no other byte changes (spec/fileformat/format.md
 // v83; builtin-registration.md §7 step 6c item 6d).
-pub(crate) const FORMAT_VERSION: u16 = 83;
+// v84: host functions in stored generated columns and domain checks — a generated column (flags
+// bit7), in every column layout, gains a u8 generated_flags right after its expression text: bit0
+// has_host_deps, then the v31 dependency list (XX001 on a virtual column), bits 1–7 reserved; a
+// domain check's check_flags gains bit1 has_host_deps, the v31 list after its expression text
+// (spec/fileformat/format.md v84; builtin-registration.md §7 step 7a).
+pub(crate) const FORMAT_VERSION: u16 = 84;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -5884,6 +5889,7 @@ fn push_scalar_column(out: &mut Vec<u8>, w: DirWriter<'_>, col: &Column) {
         out.extend_from_slice(&(et.len() as u16).to_be_bytes());
         out.extend_from_slice(et);
     }
+    push_generated_flags(out, w, col);
     // The effective collation name (v17, flags bit6) — last in the per-column entry, so
     // a non-collated column is byte-unchanged (spec/design/collation.md §5).
     if let Some(coll) = &col.collation {
@@ -5911,7 +5917,7 @@ fn table_entry_bytes(table: &Table, w: DirWriter<'_>) -> Vec<u8> {
         // bit0 (primary_key through v4) is RETIRED in v5 — the pk ordinal list below is the
         // single authority; the bit is reserved, written 0 (spec/fileformat/format.md).
         if let Some(du) = &col.domain {
-            push_domain_column(&mut out, col, du);
+            push_domain_column(&mut out, w, col, du);
             continue;
         }
         match &col.ty {
@@ -5944,6 +5950,7 @@ fn table_entry_bytes(table: &Table, w: DirWriter<'_>) -> Vec<u8> {
                     out.extend_from_slice(&(et.len() as u16).to_be_bytes());
                     out.extend_from_slice(et);
                 }
+                push_generated_flags(&mut out, w, col);
             }
             Type::Array(elem) => {
                 // An array column (v10): type_code 15, flags, then the element type descriptor
@@ -5972,6 +5979,7 @@ fn table_entry_bytes(table: &Table, w: DirWriter<'_>) -> Vec<u8> {
                     (col.decimal, col.varchar_len, col.temporal),
                 );
                 push_generated_text(&mut out, col);
+                push_generated_flags(&mut out, w, col);
                 if let Some(coll) = &col.collation {
                     let cb = coll.as_bytes();
                     out.extend_from_slice(&(cb.len() as u16).to_be_bytes());
@@ -5995,6 +6003,7 @@ fn table_entry_bytes(table: &Table, w: DirWriter<'_>) -> Vec<u8> {
                 out.push(flags);
                 push_range_element_type(&mut out, w, elem);
                 push_generated_text(&mut out, col);
+                push_generated_flags(&mut out, w, col);
             }
             Type::Record(_) => {
                 unreachable!("an anonymous record is never stored (composite.md §1)")
@@ -8376,6 +8385,7 @@ fn decode_view_entry(buf: &[u8], pos: &mut usize) -> Result<crate::catalog::View
                     expr_text,
                     expr,
                     unparsed,
+                    host_deps: Vec::new(),
                 })
             }
             _ => return Err(corrupt("unknown view column flags")),
@@ -8893,12 +8903,55 @@ fn push_generated_text(out: &mut Vec<u8>, col: &Column) {
     }
 }
 
+/// A generated column's `generated_flags` byte (v84, builtin-registration.md §7 step 7a), after its
+/// expression text in every column layout: bit0 `has_host_deps`, then the v31 dependency list; bits
+/// 1–7 reserved. Nothing for a column that is not generated.
+fn push_generated_flags(out: &mut Vec<u8>, w: DirWriter<'_>, col: &Column) {
+    let Some(g) = &col.generated else {
+        return;
+    };
+    if g.host_deps.is_empty() {
+        out.push(0);
+    } else {
+        out.push(1);
+        push_host_deps(out, w, &g.host_deps);
+    }
+}
+
+/// Read what [`push_generated_flags`] wrote. A reserved bit, or bit0 on a virtual column (which
+/// calls no host function), is `XX001`.
+fn read_generated_flags(
+    buf: &[u8],
+    pos: &mut usize,
+    ld: &mut TypeDirLoad,
+    is_virtual: bool,
+) -> Result<Vec<HostFuncDep>> {
+    let gflags = read_u8(buf, pos)?;
+    if gflags & !0b1 != 0 {
+        return Err(corrupt("reserved generated_flags bit set"));
+    }
+    if gflags == 0 {
+        return Ok(Vec::new());
+    }
+    if is_virtual {
+        return Err(corrupt(
+            "a virtual generated column with host-function dependencies",
+        ));
+    }
+    read_host_deps(buf, pos, ld)
+}
+
 /// Read a stored expression's text and parse it, keeping text this binary cannot parse
 /// (spec/design/unparsable-definitions.md).
 /// A domain column's entry (v58, format.md *Domain entry*): a `Direct` use is type code 22, the
 /// flags, the domain's name, then the expression default (or generation expression) text and the
 /// collation name; an element use is an array column (15) whose element descriptor is 22 + name.
-fn push_domain_column(out: &mut Vec<u8>, col: &Column, du: &crate::catalog::DomainUse) {
+fn push_domain_column(
+    out: &mut Vec<u8>,
+    w: DirWriter<'_>,
+    col: &Column,
+    du: &crate::catalog::DomainUse,
+) {
     let mut flags = if col.not_null { 0b10u8 } else { 0 };
     if col.default_expr.is_some() && !du.element {
         flags |= 0b1000;
@@ -8914,6 +8967,7 @@ fn push_domain_column(out: &mut Vec<u8>, col: &Column, du: &crate::catalog::Doma
         out.push(flags);
         push_named_type(out, 22, &du.name);
         push_generated_text(out, col);
+        push_generated_flags(out, w, col);
     } else {
         out.push(22);
         out.push(flags);
@@ -8925,6 +8979,7 @@ fn push_domain_column(out: &mut Vec<u8>, col: &Column, du: &crate::catalog::Doma
             out.extend_from_slice(&(et.len() as u16).to_be_bytes());
             out.extend_from_slice(et);
         }
+        push_generated_flags(out, w, col);
     }
     if let Some(coll) = &col.collation {
         let cb = coll.as_bytes();
@@ -8936,7 +8991,12 @@ fn push_domain_column(out: &mut Vec<u8>, col: &Column, du: &crate::catalog::Doma
 /// Decode a code-22 domain column (inverse of [`push_domain_column`]'s `Direct` form). Its type is a
 /// placeholder until the loader erases the domain (domain.md §7). Flags: bit1, bit3 (+ text), bit6
 /// (+ collation), bit7 with bit3; any other bit is `XX001`.
-fn decode_domain_column(buf: &[u8], pos: &mut usize, cname: String) -> Result<Column> {
+fn decode_domain_column(
+    buf: &[u8],
+    pos: &mut usize,
+    ld: &mut TypeDirLoad,
+    cname: String,
+) -> Result<Column> {
     let flags = read_u8(buf, pos)?;
     if flags & !0b1100_1010 != 0 {
         return Err(corrupt("invalid domain column flags"));
@@ -8949,7 +9009,11 @@ fn decode_domain_column(buf: &[u8], pos: &mut usize, cname: String) -> Result<Co
         None
     };
     let generated = if is_generated {
-        default_expr.take()
+        let mut g = default_expr.take();
+        if let Some(g) = &mut g {
+            g.host_deps = read_generated_flags(buf, pos, ld, false)?;
+        }
+        g
     } else {
         None
     };
@@ -9035,8 +9099,14 @@ pub(crate) fn domain_entry_body(d: &crate::catalog::DomainType, w: DirWriter<'_>
     out.extend_from_slice(&(d.checks.len() as u16).to_be_bytes());
     for c in &d.checks {
         put_str(&mut out, &c.name);
-        out.push(u8::from(c.not_valid));
+        // check_flags: bit0 not_valid, bit1 has_host_deps (v84, builtin-registration.md §7 step
+        // 7a), the dependency list after the expression text.
+        let has_deps = !c.host_deps.is_empty();
+        out.push(u8::from(c.not_valid) | (u8::from(has_deps) << 1));
         put_str(&mut out, &c.expr_text);
+        if has_deps {
+            push_host_deps(&mut out, w, &c.host_deps);
+        }
     }
     out
 }
@@ -9113,10 +9183,15 @@ fn decode_domain_entry(
     for _ in 0..count {
         let cname = read_string(buf, pos)?;
         let cflags = read_u8(buf, pos)?;
-        if cflags & !0b1 != 0 {
+        if cflags & !0b11 != 0 {
             return Err(corrupt("reserved domain check flag set"));
         }
         let e = read_stored_expr(buf, pos)?;
+        let host_deps = if cflags & 0b10 != 0 {
+            read_host_deps(buf, pos, ld)?
+        } else {
+            Vec::new()
+        };
         if checks
             .last()
             .is_some_and(|p| p.name.as_bytes() >= cname.as_bytes())
@@ -9132,6 +9207,7 @@ fn decode_domain_entry(
             expr: e.expr,
             unparsed: e.unparsed,
             not_valid: cflags & 0b1 != 0,
+            host_deps,
         });
     }
     Ok(crate::catalog::DomainType {
@@ -9290,6 +9366,7 @@ fn read_stored_expr(buf: &[u8], pos: &mut usize) -> Result<DefaultExpr> {
         expr_text,
         expr,
         unparsed,
+        host_deps: Vec::new(),
     })
 }
 
@@ -9364,7 +9441,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
         let cname = read_string(buf, pos)?;
         let tc = read_u8(buf, pos)?;
         if tc == 22 {
-            columns.push(decode_domain_column(buf, pos, cname)?);
+            columns.push(decode_domain_column(buf, pos, ld, cname)?);
             continue;
         }
         if tc == 14 || tc == 21 {
@@ -9388,7 +9465,11 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
                 None
             };
             let generated = if is_generated {
-                default_expr.take()
+                let mut g = default_expr.take();
+                if let Some(g) = &mut g {
+                    g.host_deps = read_generated_flags(buf, pos, ld, false)?;
+                }
+                g
             } else {
                 None
             };
@@ -9433,7 +9514,9 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
             let (elem, elem_domain, (decimal, varchar_len, temporal)) =
                 read_array_element_decl(buf, pos, ld)?;
             let generated = if flags & 0b1000_0000 != 0 {
-                Some(read_stored_expr(buf, pos)?)
+                let mut g = read_stored_expr(buf, pos)?;
+                g.host_deps = read_generated_flags(buf, pos, ld, flags & 0b1 != 0)?;
+                Some(g)
             } else {
                 None
             };
@@ -9485,7 +9568,9 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
             }
             let elem = read_range_element_type(buf, pos, ld)?;
             let generated = if flags & 0b1000_0000 != 0 {
-                Some(read_stored_expr(buf, pos)?)
+                let mut g = read_stored_expr(buf, pos)?;
+                g.host_deps = read_generated_flags(buf, pos, ld, flags & 0b1 != 0)?;
+                Some(g)
             } else {
                 None
             };
@@ -9580,7 +9665,11 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
             None
         };
         let generated = if is_generated {
-            default_expr.take()
+            let mut g = default_expr.take();
+            if let Some(g) = &mut g {
+                g.host_deps = read_generated_flags(buf, pos, ld, flags & 0b1 != 0)?;
+            }
+            g
         } else {
             None
         };

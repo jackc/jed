@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::catalog::{DomainType, DomainUse, OnCommit};
+use crate::executor::ddl::stale_host_call;
 use std::sync::Arc;
 
 /// How deeply domain check expressions may nest while a plan is built — a domain whose check casts
@@ -301,9 +302,35 @@ impl DomainPlanCache {
 }
 
 impl Engine {
-    /// Resolve one domain check expression against its domain's `value` scope. Its volatility and
-    /// cacheability flow into `params` (a domain cast is immutable when its checks are).
+    /// Resolve one domain check expression against its domain's `value` scope, to be applied: every
+    /// host call must match a dependency recorded with the check, else `XX002`
+    /// (builtin-registration.md §7 step 7a). Its volatility and cacheability flow into `params` (a
+    /// domain cast is immutable when its checks are).
     pub(crate) fn compile_domain_check(
+        &self,
+        d: &DomainType,
+        c: &crate::catalog::DomainCheck,
+        params: &mut ParamTypes,
+    ) -> Result<RExpr> {
+        let node = self.resolve_domain_check(d, c, params)?;
+        if let Some(call) = stale_host_call(&node, self.host_registry(), &c.host_deps) {
+            return Err(EngineError::new(
+                SqlState::CollationVersionMismatch,
+                format!(
+                    "check constraint {} of domain {} depends on host function {call} whose \
+                     registered component/version no longer matches the file; the constraint \
+                     must be re-added",
+                    c.name, d.name
+                ),
+            ));
+        }
+        Ok(node)
+    }
+
+    /// Resolve one domain check expression against its domain's `value` scope, with no dependency
+    /// verification ([`compile_domain_check`](Self::compile_domain_check)'s, and
+    /// `validate_domain_check_rows`' before it re-records).
+    pub(crate) fn resolve_domain_check(
         &self,
         d: &DomainType,
         c: &crate::catalog::DomainCheck,

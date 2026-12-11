@@ -59,7 +59,7 @@ module SimGen
     "bool" => 0,         # one bit per bool value (format v72): `boolean` / `flag` (main only) columns, also added by ADD COLUMN and indexed; the permille chance a new table is bool-heavy (every column a bool)
     "gin" => 0,          # GIN (format v64): `i32[]` columns holding `{}`, NULL and element arrays, GIN-indexed
     "generated" => 0,    # generated columns (format v55/v62): stored and virtual columns over id, created and added, never written
-    "host_persisted" => 0, # host functions in persisted expressions (format v84): stored generated columns over the layouts extension's i64_plus / shout and an `hpos` domain whose check calls i64_plus, in main, created and added; Go only until Rust and TS port step 7a
+    "host_persisted" => 0, # host functions in persisted expressions (format v84): stored generated columns over the layouts extension's i64_plus / shout and an `hpos` domain whose check calls i64_plus, in main, created and added
     "replay_after_commit" => 0, # S13: the permille chance an encrypted trace replays right after a commit
     "steps" => 300,
     "max_tables" => 3,

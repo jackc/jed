@@ -133,9 +133,11 @@ impl Engine {
     }
 
     /// Validate one domain `CHECK` (domain.md §1) against the domain being defined: the structural
-    /// rejections a table check has, resolution in the `value` scope, a boolean result, and no host
-    /// function.
-    fn validate_domain_check(&self, d: &DomainType, def: &CheckDef) -> Result<()> {
+    /// rejections a table check has, resolution in the `value` scope and a boolean result. Returns
+    /// its host-function dependencies: a table `CHECK`'s rule (extensibility.md §7.1.2,
+    /// builtin-registration.md §7 step 7a) — each host function declares a component identity
+    /// (`42P17`), with no volatility gate.
+    fn validate_domain_check(&self, d: &DomainType, def: &CheckDef) -> Result<Vec<HostFuncDep>> {
         reject_check_structure(&def.expr, self.host_registry())?;
         let table = domain_value_table(d, self.read_snap().default_collation());
         let scope = Scope::single(self, &table);
@@ -153,28 +155,18 @@ impl Engine {
             ))
             .with_position(def.expr.location().0));
         }
-        reject_domain_host_calls(&node, self)
+        collect_check_host_deps(&node, self.host_registry())
     }
 
-    /// The DEFAULT of a domain (domain.md §1): a column expression default over the erased base,
-    /// with no host function.
+    /// The DEFAULT of a domain (domain.md §1): a column expression default over the erased base. A
+    /// host function in it takes a column `DEFAULT`'s rule (extensibility.md §7.1.1): admitted,
+    /// nothing recorded, resolved only by a write that applies it.
     fn domain_default_of(
         &self,
         d: &DomainType,
         def: &crate::ast::DefaultDef,
     ) -> Result<Option<DefaultExpr>> {
-        let built = self.build_domain_default(&d.ty, &d.name, def)?;
-        if let (Some(_), Type::Scalar(s)) = (&built, &d.ty) {
-            let (node, _) = resolve(
-                &Scope::empty(self),
-                &def.expr,
-                Some(*s),
-                &mut AggCtx::Forbidden,
-                &mut ParamTypes::default(),
-            )?;
-            reject_domain_host_calls(&node, self)?;
-        }
-        Ok(built)
+        self.build_domain_default(&d.ty, &d.name, def)
     }
 
     /// Run `CREATE DOMAIN` (spec/design/domain.md §1).
@@ -212,8 +204,9 @@ impl Engine {
         if let Some(def) = &cd.default {
             d.default = self.domain_default_of(&d, def)?;
         }
+        let mut check_deps = Vec::with_capacity(cd.checks.len());
         for def in &cd.checks {
-            self.validate_domain_check(&d, def)?;
+            check_deps.push(self.validate_domain_check(&d, def)?);
         }
         // Naming (domain.md §1): the NOT NULL first, then the checks in declaration order; an
         // explicit name taken already is 42710, a derived one walks past every taken name.
@@ -224,7 +217,7 @@ impl Engine {
                 None => choose_object_name(&cd.name, None, "not_null", |n| explicit.contains(&n)),
             });
         }
-        for def in &cd.checks {
+        for (def, host_deps) in cd.checks.iter().zip(check_deps) {
             let name = match &def.name {
                 Some(n) => {
                     if d.has_constraint(n) {
@@ -242,6 +235,7 @@ impl Engine {
                 expr: def.expr.clone(),
                 unparsed: false,
                 not_valid: false,
+                host_deps,
             });
         }
         d.checks.sort_by(|a, b| a.name.cmp(&b.name));
@@ -357,14 +351,18 @@ impl Engine {
     }
 
     /// Validate the domain's check `c` over every stored value (domain.md §5): `23514` on a FALSE.
+    /// Every value is checked under the current registry, so `c`'s host-function dependencies are
+    /// recorded anew from this resolution rather than verified (extensibility.md §7.1.2's
+    /// re-collection; `ADD CONSTRAINT` and `VALIDATE CONSTRAINT`, builtin-registration.md §7 step 7a).
     fn validate_domain_check_rows(
         &self,
         d: &DomainType,
-        c: &DomainCheck,
+        c: &mut DomainCheck,
         meter: &mut Meter,
     ) -> Result<()> {
         self.refuse_domain_containers(&d.name)?;
-        let rx = self.compile_domain_check(d, c, &mut ParamTypes::default())?;
+        let rx = self.resolve_domain_check(d, c, &mut ParamTypes::default())?;
+        c.host_deps = collect_check_host_deps(&rx, self.host_registry())?;
         let rng = self.session.statement_rng();
         let env = EvalEnv {
             exec: self,
@@ -454,7 +452,7 @@ impl Engine {
                 });
             }
             AlterDomainAction::AddCheck { check, not_valid } => {
-                self.validate_domain_check(&d, &check)?;
+                let host_deps = self.validate_domain_check(&d, &check)?;
                 let name = match &check.name {
                     Some(n) => {
                         if d.has_constraint(n) {
@@ -464,15 +462,16 @@ impl Engine {
                     }
                     None => choose_object_name(&d.name, None, "check", |n| d.has_constraint(n)),
                 };
-                let c = DomainCheck {
+                let mut c = DomainCheck {
                     name,
                     expr_text: check.text.clone(),
                     expr: check.expr.clone(),
                     unparsed: false,
                     not_valid,
+                    host_deps,
                 };
                 if !not_valid {
-                    self.validate_domain_check_rows(&d, &c, &mut meter)?;
+                    self.validate_domain_check_rows(&d, &mut c, &mut meter)?;
                 }
                 d.checks.push(c);
                 d.checks.sort_by(|a, b| a.name.cmp(&b.name));
@@ -504,8 +503,10 @@ impl Engine {
                 if !d.checks[i].not_valid {
                     return done(0);
                 }
-                self.validate_domain_check_rows(&d, &d.checks[i].clone(), &mut meter)?;
+                let mut c = d.checks[i].clone();
+                self.validate_domain_check_rows(&d, &mut c, &mut meter)?;
                 d.checks[i].not_valid = false;
+                d.checks[i].host_deps = c.host_deps;
             }
             AlterDomainAction::RenameConstraint { from, to } => {
                 if !d.has_constraint(&from) {
@@ -824,16 +825,4 @@ fn rename_blocked(name: &str, why: &str) -> EngineError {
         SqlState::FeatureNotSupported,
         format!("cannot rename domain {name}: {why}"),
     )
-}
-
-/// `0A000` for a host function call in a domain check or default (domain.md §1, a follow-on).
-fn reject_domain_host_calls(node: &RExpr, engine: &Engine) -> Result<()> {
-    if collect_check_host_deps(node, engine.host_registry())?.is_empty() {
-        Ok(())
-    } else {
-        Err(EngineError::new(
-            SqlState::FeatureNotSupported,
-            "a host function in a domain check or default is not supported yet",
-        ))
-    }
 }

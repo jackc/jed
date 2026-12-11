@@ -3,6 +3,7 @@
 //! statement, and computing them over a built row (§3.1 step 2).
 
 use super::*;
+use crate::executor::ddl::{collect_generated_host_deps, stale_host_call, stale_host_dep};
 
 /// The catalog form of a parsed generation clause (its expression and persisted text).
 pub(crate) fn generated_expr_of(def: &crate::ast::GeneratedDef) -> DefaultExpr {
@@ -10,6 +11,7 @@ pub(crate) fn generated_expr_of(def: &crate::ast::GeneratedDef) -> DefaultExpr {
         expr_text: def.text.clone(),
         expr: def.expr.clone(),
         unparsed: false,
+        host_deps: Vec::new(),
     }
 }
 
@@ -182,10 +184,24 @@ fn index_expr_has_subquery_shallow(e: &Expr) -> bool {
 impl Engine {
     /// Admit column `ci`'s generation expression against `table` (generated-columns.md §2), in
     /// PostgreSQL's order: the structural pre-walk; name and type resolution (`42703`, operator
-    /// errors); a reference to a generated column (`42P17`); immutability (`42P17`); then the
-    /// host-function and timezone narrowings (`0A000`) and the assignment type (`42804`). `table`
-    /// holds every column of the statement's end shape, so a later column is in scope.
-    pub(crate) fn admit_generated_expr(&self, table: &Table, ci: usize) -> Result<()> {
+    /// errors); a reference to a generated column (`42P17`); immutability (`42P17`); a virtual
+    /// column's user-defined function or type (`0A000`); a stored column's host functions (`42P17`
+    /// without a component identity); the timezone narrowing (`0A000`) and the assignment type
+    /// (`42804`). `table` holds every column of the statement's end shape, so a later column is in
+    /// scope. Records the host-function dependencies on the column's expression
+    /// (builtin-registration.md §7 step 7a).
+    pub(crate) fn admit_generated_expr(&self, table: &mut Table, ci: usize) -> Result<()> {
+        let deps = self.admit_generated_deps(table, ci)?;
+        table.columns[ci]
+            .generated
+            .as_mut()
+            .expect("admit_generated_expr on a generated column")
+            .host_deps = deps;
+        Ok(())
+    }
+
+    /// [`admit_generated_expr`](Self::admit_generated_expr)'s checks, returning the dependencies.
+    fn admit_generated_deps(&self, table: &Table, ci: usize) -> Result<Vec<HostFuncDep>> {
         let col = &table.columns[ci];
         let ge = col
             .generated
@@ -200,8 +216,7 @@ impl Engine {
                 let (node, rty) =
                     resolve(&scope, &ge.expr, Some(*s), &mut AggCtx::Forbidden, &mut pt)?;
                 // A host value would store through a registered assignment or implicit cast
-                // (host-types.md §5.2) — a host function call, which the check below refuses
-                // (0A000).
+                // (host-types.md §5.2) — a host function call, recorded below as a dependency.
                 let (node, rty) = host_assign_to_scalar(&scope, node, rty, *s, None);
                 (node, Some((rty, *s)))
             }
@@ -257,12 +272,10 @@ impl Engine {
                 .with_detail(Some(udt_detail())));
             }
         }
-        if rexpr_calls_host(&node) {
-            return Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                "a host function in a column generation expression is not supported yet",
-            ));
-        }
+        // A stored column's host functions are recorded under the index rule
+        // (builtin-registration.md §7 step 7a): immutable and with a component identity (each
+        // 42P17), one dependency per signature.
+        let deps = collect_generated_host_deps(&node, self.host_registry())?;
         if !pt.timezone_deps.is_empty() {
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
@@ -279,7 +292,7 @@ impl Engine {
                 rty.type_name(),
             )));
         }
-        Ok(())
+        Ok(deps)
     }
 
     /// Resolve the generation expressions a write statement computes, one slot per column
@@ -321,6 +334,11 @@ impl Engine {
                     params,
                 )?,
             };
+            // Reopen soundness (builtin-registration.md §7 step 7a): every host call must match a
+            // dependency recorded with the column, else XX002 before the write mutates anything.
+            if let Some(call) = stale_host_call(&node, self.host_registry(), &ge.host_deps) {
+                return Err(stale_generated_error(&table.name, &col.name, &call));
+            }
             out.push(Some(node));
         }
         Ok(out)
@@ -460,6 +478,19 @@ pub(crate) fn generated_recompute_set(table: &Table, assigned: &[bool]) -> Optio
 }
 
 /// The `428C9` for an INSERT supplying a non-DEFAULT value to a generated column.
+/// `XX002` for a stored generated column whose recorded host-function dependency no longer matches
+/// the registry (builtin-registration.md §7 step 7a). Only a write computing the column resolves
+/// its expression, so reads never reach it.
+fn stale_generated_error(table: &str, column: &str, call: &str) -> EngineError {
+    EngineError::new(
+        SqlState::CollationVersionMismatch,
+        format!(
+            "generated column {column} of table {table} depends on host function {call} whose \
+             registered component/version no longer matches the file; the column must be recomputed"
+        ),
+    )
+}
+
 pub(crate) fn generated_insert_error(column: &str) -> EngineError {
     EngineError::new(
         SqlState::GeneratedAlways,
@@ -906,7 +937,7 @@ impl Engine {
         &self,
         table: &Table,
         ci: usize,
-        target: &Column,
+        target: &mut Column,
     ) -> Result<()> {
         let ge = target
             .generated
@@ -928,32 +959,46 @@ impl Engine {
             ))
             .no_hint()
         };
-        match &target.ty {
+        let node = match &target.ty {
             Type::Scalar(s) => {
-                let (_, rty) =
+                let (node, rty) =
                     resolve(&scope, &ge.expr, Some(*s), &mut AggCtx::Forbidden, &mut pt)?;
                 if !rty.assignable_to(*s) {
                     return Err(err());
                 }
+                node
             }
-            ty => {
-                resolve_container_assign_ty(
-                    &scope,
-                    ty,
-                    &target.name,
-                    &ge.expr,
-                    &mut AggCtx::Forbidden,
-                    &mut pt,
-                )
-                .map_err(|e| {
-                    if e.state == SqlState::DatatypeMismatch {
-                        err()
-                    } else {
-                        e
-                    }
-                })?;
-            }
+            ty => resolve_container_assign_ty(
+                &scope,
+                ty,
+                &target.name,
+                &ge.expr,
+                &mut AggCtx::Forbidden,
+                &mut pt,
+            )
+            .map_err(|e| {
+                if e.state == SqlState::DatatypeMismatch {
+                    err()
+                } else {
+                    e
+                }
+            })?,
+        };
+        if ge.host_deps.is_empty() && !rexpr_calls_host(&node) {
+            return Ok(());
         }
+        // The stored values keep the implementations that computed them, so the recorded ones must
+        // still be registered (XX002 otherwise); the new type may resolve another overload, so the
+        // list is then re-recorded from this resolution (builtin-registration.md §7 step 7a).
+        if let Some(f) = stale_host_dep(self.host_registry(), &ge.host_deps) {
+            return Err(stale_generated_error(&table.name, &target.name, f));
+        }
+        let deps = collect_generated_host_deps(&node, self.host_registry())?;
+        target
+            .generated
+            .as_mut()
+            .expect("check_generated_retype on a generated column")
+            .host_deps = deps;
         Ok(())
     }
 }

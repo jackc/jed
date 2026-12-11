@@ -954,10 +954,11 @@ fn host_assignment_cast_into_builtin_target() {
     ] {
         want_err(&mut db, stmt, "42804");
     }
-    // A generation expression may not call a host function, the cast's included.
+    // A stored generation expression's host functions, the cast's included, declare a component
+    // identity (builtin-registration.md §7 step 7a); m2_num does not (42P17).
     want_err(
         &mut db,
         "CREATE TABLE g (id i32 PRIMARY KEY, m money2, n numeric GENERATED ALWAYS AS (m) STORED)",
-        "0A000",
+        "42P17",
     );
 }

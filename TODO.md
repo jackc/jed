@@ -574,7 +574,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     `host_class_lanes` knob is on in `ddl-churn`.
   - [ ] Step 7 — persistence (builtin-registration.md §7 step 7, **planned 2026-12-11**), each
     sub-step its own format version, Go first: **7a** host functions in stored generated columns
-    and domain checks/defaults (v84; **built in Go 2026-12-11**, Rust and TS to port); **7b** generic host functions in persisted expressions
+    and domain checks/defaults (v84; **built in every core 2026-12-11**; the sim's `host_persisted` knob on in `ddl-churn`); **7b** generic host functions in persisted expressions
     (v85); **7c** host opclass dependencies on an index, integer/`bool`-class GiST opclasses
     (v86); **7d** `EXCLUDE` with a host operator, `=` in a host GiST opclass (v87); **7e** host GIN
     opclasses (v88); **7f** a fixed-width slot for a `decimal`-class host column (v89, the 6d

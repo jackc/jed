@@ -44,7 +44,7 @@
 > element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
 > (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
 > input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
-> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in Go (2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> opened to hosts (6d)); 6a–6d are built in every core (6d format v83; 2026-12-11); step 7 (persistence) is planned as sub-steps 7a–7g (§7, 2026-12-11; 7g deferred, decided 2026-12-11, §8 item 21), and 7a (format v84) is built in every core (2026-12-11; the sim's `host_persisted` knob is on in `ddl-churn`).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -3483,15 +3483,41 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      identity `42P17`s; reopen with the function missing or changed (writes `42883` / `XX002`
      before mutation, `SELECT` and `DELETE` unaffected), the two rebuilds, `integrityCheck`'s
      skip. Sim: a `host_persisted` knob (a stored generated column and a domain over layouts
-     functions in `main`), off until Rust and TypeScript port.
+     functions in `main`), on in `ddl-churn` since every core ported.
    - **Port** (Rust, TypeScript): the admission, verification and re-collection sites, v84, the
      golden, the corpus capability, the sim knob on in `ddl-churn`.
    - **Built in Go (2026-12-11).** As planned. `ALTER COLUMN … TYPE` of the generated column
      converts the stored values rather than recomputing them, so it is `XX002` while a recorded
      dependency is stale (no laundering of stale values) and re-records the new resolution's
      dependencies otherwise. `integrityCheck` reports a domain column whose check calls a missing or
-     stale host function as a `missing_host_function` skip of the column. Rust and TypeScript not
-     yet built.
+     stale host function as a `missing_host_function` skip of the column.
+   - **Built (TypeScript) (2026-12-11).** As Go. The dependencies ride `DefaultExpr.hostDeps`
+     (a generated column's expression) and `DomainCheck.hostDeps`; `staleHostCall` is the shared
+     verification walk of a table check, a generated column and a domain check, `staleHostDep` the
+     retype's registry check. A table with no generated column or domain check pays nothing new; one
+     with them pays one walk of each resolved expression per statement, not per row: Go's eight
+     persisted-deps lanes (a scratch Node harness; TypeScript has no micro-bench harness), an
+     `INSERT` lane and `CreateMemory` are within noise of `0e0468fef` over five alternating rounds
+     (the one-row generated `UPDATE`, +7% in the first sweep, is ±1% over six isolated rounds), and
+     ddl-churn seeds 1–40 with `host_persisted` on agree between Go and TypeScript. Probes against
+     `0e0468fef`'s TypeScript core (format version set to 84) give identical results, and identical
+     table and domain entries but for one `0x00` `generated_flags` byte after each generation text;
+     a file without a generated column is byte-identical.
+   - **Built (Rust) (2026-12-11; the last core).** As Go. The dependencies ride
+     `DefaultExpr::host_deps` and `DomainCheck::host_deps`; `stale_host_call` is the shared
+     verification walk of a table check, a generated column and a domain check
+     (`compile_domain_check` verifies, `resolve_domain_check` does not, for the re-recording
+     `validate_domain_check_rows`), `stale_host_dep` the retype's and the integrity check's registry
+     check. The walk runs once per statement over each resolved generation expression and domain
+     check plan, never per row; the persisted-deps lanes (Go's eight, a 200-row and a one-row
+     `UPDATE`) and `CreateMemory` are within ±1% of `0e0468fef` over five alternating rounds.
+     Probes against `0e0468fef`'s Rust core (format version set to 84), every layout of stored and
+     virtual generated column and domain over DML, `SET EXPRESSION`, `ADD COLUMN`, `ALTER … TYPE`
+     and `ALTER DOMAIN`, and the extension-free corpus, give identical results (but for unseeded
+     `uuid` values); files differ only in the catalog-tree leaves holding table entries (one `0x00`
+     `generated_flags` per generated column) and the meta pages' checksums, data pages identical;
+     a file without a generated column is byte-identical. The sim's `host_persisted` knob is on in
+     `ddl-churn` (seeds 1–16 agree across the three cores).
 
    **7b. Generic host functions in persisted expressions** (§3.7 item 4; format v85). A
    dependency names a family, polymorphic or container slot by its signature spelling

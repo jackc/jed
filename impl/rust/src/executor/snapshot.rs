@@ -2042,5 +2042,7 @@ pub(crate) fn rename_sequence_in_default(
         expr_text,
         expr,
         unparsed,
+        // A rename rewrites the text, not its resolution (a default records none anyway).
+        host_deps: de.host_deps.clone(),
     })
 }

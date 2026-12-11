@@ -496,6 +496,32 @@ fn hostfunc_check_table_db() -> Session {
     db
 }
 
+/// Host functions in a stored generated column and a domain check (v84, builtin-registration.md §7
+/// step 7a): the stored generated column `g` calling `geo_hash` records its dependency after the
+/// generation text (`generated_flags` 1 + the list), `h` without a host call writes the byte clear,
+/// and the domain `small`'s check calling it records its list (`check_flags` bit1). Must match Go's
+/// `hostfuncGeneratedTableDB`.
+fn hostfunc_generated_table_db() -> Session {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(
+        &mut db,
+        "CREATE DOMAIN small AS i64 CONSTRAINT small_check CHECK (geo_hash(VALUE) < 100)",
+    );
+    run(
+        &mut db,
+        "CREATE TABLE t (id i64 PRIMARY KEY, a i64, g i64 GENERATED ALWAYS AS (geo_hash(a)) STORED, \
+         h i64 GENERATED ALWAYS AS (a + 1) STORED, b small)",
+    );
+    run(&mut db, "INSERT INTO t (id, a, b) VALUES (1, 3, 4)");
+    db
+}
+
 /// Tables with FOREIGN KEY constraints (v11 — spec/design/constraints.md §6): pins the catalog
 /// foreign-key list. Parent `p` (a PK + two UNIQUE constraints, the FK targets); child `c` with
 /// four FKs covering every shape — a named FK to the UNIQUE column (`c_code_fk`), a self-reference
@@ -3269,6 +3295,7 @@ fn write_matches_goldens() {
         ("timezone_index_table.jed", timezone_index_table_db),
         ("hostfunc_index_table.jed", hostfunc_index_table_db),
         ("hostfunc_check_table.jed", hostfunc_check_table_db),
+        ("hostfunc_generated_table.jed", hostfunc_generated_table_db),
         ("gin_array_table.jed", gin_array_table_db),
         ("gin_uuid_table.jed", gin_uuid_table_db),
         ("gin_float_table.jed", gin_float_table_db),

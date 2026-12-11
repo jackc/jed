@@ -36,6 +36,19 @@ pub(crate) fn collect_check_host_deps(
     Ok(deps)
 }
 
+/// Collect a stored generated column's host-function dependencies under the index rule
+/// (builtin-registration.md §7 step 7a): immutable and with a component identity (each `42P17`),
+/// sorted for the on-disk order.
+pub(crate) fn collect_generated_host_deps(
+    node: &RExpr,
+    reg: &crate::extension::ExtensionRegistry,
+) -> Result<Vec<HostFuncDep>> {
+    let mut deps = Vec::new();
+    collect_host_deps(node, reg, true, "a column generation expression", &mut deps)?;
+    sort_host_deps(&mut deps);
+    Ok(deps)
+}
+
 /// A stable on-disk / cross-core order (CLAUDE.md §8): sort dependencies by name, then by the
 /// argument types' names compared one by one (a list before every list it is a prefix of), so neither
 /// registration order nor a file's type directory numbering leaks into the order (format.md *Version
@@ -254,20 +267,54 @@ fn verify_check_host_deps(
     reg: &crate::extension::ExtensionRegistry,
     deps: &[HostFuncDep],
 ) -> Result<()> {
-    walk_host_calls(node, &mut |n, id| {
-        let hf = reg.function(id);
-        if host_dep_matches(hf, deps) {
-            return Ok(());
-        }
-        let name = host_call_text(n, hf);
-        Err(EngineError::new(
+    match stale_host_call(node, reg, deps) {
+        None => Ok(()),
+        Some(name) => Err(EngineError::new(
             SqlState::CollationVersionMismatch,
             format!(
                 "check constraint {check_name} depends on host function {name} whose registered \
                      component/version no longer matches the file; the constraint must be re-added"
             ),
-        ))
-    })
+        )),
+    }
+}
+
+/// The shared walk of [`verify_check_host_deps`] and its kin (a domain check, a stored generated
+/// column — builtin-registration.md §7 step 7a): the text of the first host call of `node` that no
+/// dependency of `deps` matches, `None` when every one does (each caller's `XX002` names it).
+pub(crate) fn stale_host_call(
+    node: &RExpr,
+    reg: &crate::extension::ExtensionRegistry,
+    deps: &[HostFuncDep],
+) -> Option<String> {
+    let mut call = None;
+    let _ = walk_host_calls(node, &mut |n, id| {
+        let hf = reg.function(id);
+        if host_dep_matches(hf, deps) {
+            return Ok(());
+        }
+        call = Some(host_call_text(n, hf).to_string());
+        // Ends the walk early; the error itself is discarded.
+        Err(EngineError::new(SqlState::CollationVersionMismatch, ""))
+    });
+    call
+}
+
+/// The first recorded dependency of `deps` whose function the registry no longer registers at that
+/// signature, component identity and version (`None` when every one is current). A statement that
+/// keeps stored values computed under `deps` and re-records them (`ALTER COLUMN … TYPE` of a stored
+/// generated column, builtin-registration.md §7 step 7a) checks it first, so re-recording never
+/// stamps stale values as current.
+pub(crate) fn stale_host_dep<'a>(
+    reg: &crate::extension::ExtensionRegistry,
+    deps: &'a [HostFuncDep],
+) -> Option<&'a str> {
+    deps.iter()
+        .find(|dep| {
+            !reg.resolve(&dep.name, &dep.arg_types)
+                .is_some_and(|id| host_dep_matches(reg.function(id), std::slice::from_ref(*dep)))
+        })
+        .map(|dep| dep.name.as_str())
 }
 
 /// Whether a resolved host function's current registration matches one of `deps` by signature,
@@ -1521,6 +1568,7 @@ impl Engine {
                         expr_text,
                         expr,
                         unparsed: false,
+                        host_deps: Vec::new(),
                     }),
                     identity_kind,
                 )
@@ -1619,6 +1667,7 @@ impl Engine {
                                     expr_text: d.text.clone(),
                                     expr: d.expr.clone(),
                                     unparsed: false,
+                                    host_deps: Vec::new(),
                                 }),
                                 None,
                             )
@@ -1793,7 +1842,7 @@ impl Engine {
         // and generation expressions before the table's CHECK constraints.
         for ci in 0..table.columns.len() {
             if table.columns[ci].generated.is_some() {
-                self.admit_generated_expr(&table, ci)?;
+                self.admit_generated_expr(&mut table, ci)?;
             }
         }
         let mut check_deps: Vec<Vec<HostFuncDep>> = Vec::with_capacity(ct.checks.len());
@@ -2836,13 +2885,14 @@ impl Engine {
                         }
                         column_sources.push(ColumnSource::Added);
                         type_changed_columns.push(false);
-                        let added = table.columns.last().unwrap().clone();
+                        let mut added = table.columns.last().unwrap().clone();
                         // A generated ADD COLUMN backfills each row from its expression over the row
                         // as the earlier actions left it — an earlier ADD COLUMN's value included
                         // (generated-columns.md §6.1). A virtual column's slot is NULL.
                         if added.generated.is_some() {
                             let ci = table.columns.len() - 1;
-                            self.admit_generated_expr(&table, ci)?;
+                            self.admit_generated_expr(&mut table, ci)?;
+                            added = table.columns[ci].clone();
                             let default = if is_virtual(&added) {
                                 virtual_nn_checks.push(ci);
                                 None
@@ -3892,8 +3942,9 @@ impl Engine {
                                 expr_text: text,
                                 expr,
                                 unparsed: false,
+                                host_deps: Vec::new(),
                             });
-                            self.admit_generated_expr(&table, ci)?;
+                            self.admit_generated_expr(&mut table, ci)?;
                             if virtual_col {
                                 virtual_nn_checks.push(ci);
                             } else {
@@ -4062,6 +4113,7 @@ impl Engine {
                                 expr: crate::parser::parse_expression(&expr_text)?,
                                 expr_text,
                                 unparsed: false,
+                                host_deps: Vec::new(),
                             });
                             table.columns[ci].identity = Some(if spec.always {
                                 IdentityKind::Always
@@ -4258,7 +4310,7 @@ impl Engine {
                                 target.generated = old_column.generated.clone();
                                 target.generated_virtual = true;
                                 target.not_null = old_column.not_null;
-                                self.check_generated_retype(&table, ci, &target)?;
+                                self.check_generated_retype(&table, ci, &mut target)?;
                                 table.columns[ci] = target;
                                 type_changed_columns[ci] = true;
                                 virtual_nn_checks.push(ci);
@@ -4302,7 +4354,7 @@ impl Engine {
                             // (generated-columns.md §6.4).
                             if old_column.generated.is_some() {
                                 target.generated = old_column.generated.clone();
-                                self.check_generated_retype(&table, ci, &target)?;
+                                self.check_generated_retype(&table, ci, &mut target)?;
                             }
                             target.primary_key = table.columns[ci].primary_key;
                             target.not_null = table.columns[ci].not_null;
@@ -4371,6 +4423,7 @@ impl Engine {
                                             expr_text,
                                             expr,
                                             unparsed: false,
+                                            host_deps: Vec::new(),
                                         });
                                     }
                                 } else {
@@ -4423,6 +4476,7 @@ impl Engine {
                                     ),
                                     expr: default_cast,
                                     unparsed: false,
+                                    host_deps: Vec::new(),
                                 });
                             }
                             if old_column.identity.is_some() {
@@ -5272,6 +5326,7 @@ impl Engine {
             expr_text: def.text.clone(),
             expr: def.expr.clone(),
             unparsed: false,
+            host_deps: Vec::new(),
         })
     }
 
@@ -5348,6 +5403,7 @@ impl Engine {
                     expr_text: def.text.clone(),
                     expr: def.expr.clone(),
                     unparsed: false,
+                    host_deps: Vec::new(),
                 }))
             }
             _ => Err(EngineError::new(
@@ -5485,6 +5541,7 @@ impl Engine {
                 expr_text: def.text.clone(),
                 expr: def.expr.clone(),
                 unparsed: false,
+                host_deps: Vec::new(),
             }),
         ))
     }
@@ -5752,6 +5809,7 @@ impl Engine {
                 expr: crate::parser::parse_expression(&expr_text)?,
                 expr_text,
                 unparsed: false,
+                host_deps: Vec::new(),
             });
             col.identity = def.identity.as_ref().map(|id| {
                 if id.always {
@@ -6120,11 +6178,34 @@ impl Engine {
             Err(e) if e.state == SqlState::UndefinedFunction => {
                 Ok(Err(IndexDeriveSkip::HostFunction))
             }
+            // XX002 is a stale collation, or a host function a domain check of the column's type
+            // recorded at another component or version (builtin-registration.md §7 step 7a).
             Err(e) if e.state == SqlState::CollationVersionMismatch => {
-                Ok(Err(IndexDeriveSkip::LoadedData))
+                if self.reaches_stale_domain_check(col) {
+                    Ok(Err(IndexDeriveSkip::HostFunction))
+                } else {
+                    Ok(Err(IndexDeriveSkip::LoadedData))
+                }
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether `col`'s type reaches a domain one of whose checks records a host function this
+    /// environment no longer registers at that signature, component and version.
+    fn reaches_stale_domain_check(&self, col: &Column) -> bool {
+        let snap = self.read_snap();
+        let reg = self.host_registry();
+        snap.domain_map().iter().any(|(name, d)| {
+            d.checks
+                .iter()
+                .any(|c| stale_host_dep(reg, &c.host_deps).is_some())
+                && (col
+                    .domain
+                    .as_ref()
+                    .is_some_and(|u| !u.element && snap.domain_reaches(&u.name, name))
+                    || snap.decl_contains_domain(&col.ty, col.domain.as_ref(), name, 0))
+        })
     }
 
     /// Apply a domain check plan to one stored value for the integrity check, unmetered as its
@@ -8015,6 +8096,7 @@ impl Engine {
                     expr_text,
                     expr,
                     unparsed: false,
+                    host_deps: Vec::new(),
                 },
             );
         }

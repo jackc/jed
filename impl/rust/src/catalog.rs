@@ -118,6 +118,10 @@ pub struct DomainCheck {
     /// Stored text this binary's parser rejects (unparsable-definitions.md): applying is `XX003`.
     pub unparsed: bool,
     pub not_valid: bool,
+    /// The check's persisted host-function dependencies (builtin-registration.md §7 step 7a,
+    /// `format_version` 84; a table `CHECK`'s rule, extensibility.md §7.1.2), verified whenever the
+    /// check is compiled to be applied.
+    pub host_deps: Vec<HostFuncDep>,
 }
 
 /// A **domain** (spec/design/domain.md): a named base type plus constraints. `ty` and the typmod
@@ -259,6 +263,11 @@ pub struct DefaultExpr {
     /// Stored text this binary's parser rejects (spec/design/unparsable-definitions.md): `expr` is a
     /// placeholder, `expr_text` is kept verbatim, and applying the default is `XX003`.
     pub unparsed: bool,
+    /// A stored generated column's persisted host-function dependencies (builtin-registration.md
+    /// §7 step 7a, `format_version` 84): the v31 list, sorted as an index's, verified whenever a
+    /// write computes the column. Always empty for a default (extensibility.md §7.1.1 records
+    /// nothing for one) and for a virtual column.
+    pub host_deps: Vec<HostFuncDep>,
 }
 
 /// One `CHECK` constraint: its (resolved, unique-per-table) name, its persisted expression
