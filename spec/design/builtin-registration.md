@@ -2188,10 +2188,24 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           message is the matcher's rather than the hook's "right argument must be text[]" (3,536
           (4,070) and 102 (111)). `jsonb_set(*)` is `42883`, as PostgreSQL and every other
           function, where the hook gave `42601`.
-        - **Not yet reached (Go):** `resolve_range_constructor` (its aliases `int4range` and
-          `int8range` have no catalog rows, and the hook reads a text value as a temporal bound and
-          an integer as a `numeric` bound without a cast node, which the coercion pass would not:
-          rows for the aliases and a cross-check are its next step) and the `FROM` hooks. Rust and TypeScript have retired every hook Go retired through 68a2ac3d2;
+        - **`resolve_range_constructor` retired (Go) but for `i32range` / `int4range`.** The range
+          constructors' rows register over the `*_ctor` / `*_ctor_flags` kernels (a fixed range
+          result, which verify.rb now admits as a kernel result), PostgreSQL's `int4range` /
+          `int8range` as Go-only rows of their own. The bounds' family slots take what the hook
+          took with no cast node (an integer bound of any width into `numrange` included, the
+          kernel coercing it), so no node, cost or EXPLAIN moves. The cross-check over
+          `i64range`, `int8range`, `numrange`, `tsrange`, `tstzrange` and `daterange` differs only
+          toward PostgreSQL: a typed `text` bound into a temporal range is `42883` (oracle:
+          `tsrange(text, unknown)` does not exist) where the hook read it as the element (72); a
+          call with an argument no slot takes is `42883` before a literal elsewhere is parsed,
+          where the hook gave its `22007` (939; 1,011 with host types); a `char(n)` bounds-flags
+          argument takes its implicit cast to `text` (6; oracle: `int8range(1, 5, '[]'::char(3))`
+          is `[1,6)`) where the hook gave `42883`; and `tsrange(*)` is `42883`. **`i32range` /
+          `int4range` keep it** (a Go-only hook row, `resolve_i32range`): the row's integer
+          family slot types a bare `$N` bound `i64` where PostgreSQL's `int4range(int4, int4)` and
+          the hook type it `i32`, and an exact `i32` slot needs the shared rows narrowed (their
+          `arg_types`) and turns an `i64` bound's value (or `22003`) into `42883`.
+        - **Not yet reached (Go):** the `FROM` hooks. Rust and TypeScript have retired every hook Go retired through 68a2ac3d2;
           later retirements are Go-only until ported.
      5. **Non-role `scalarType` members retire** (§3.6 item 5), one type at a time once no row
         names it as a token: `uuid` and `bytea` first (their `bytes(n)` and `varbytes` carrier jobs

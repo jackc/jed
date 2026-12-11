@@ -348,7 +348,31 @@ var engineKernelBinders = func() map[string]kernelBinder {
 			return &rExpr{kind: reJsonPathFn, jpFnKind: kind, jpTz: tz, sargs: c.args}, nil
 		}
 	}
+	// rangeCtor binds a range constructor (range-functions.md §2) to the reRangeCtor node over its
+	// range type's element: the kernel coerces each bound assignment-style and parses the flags.
+	rangeCtor := func(id string) kernelBinder {
+		desc, ok := rangeByName(id)
+		if !ok {
+			panic("BUG: range constructor kernel of no range type " + id)
+		}
+		elem := elementScalar(desc)
+		return func(c kernelCall) (*rExpr, error) {
+			return &rExpr{kind: reRangeCtor, relem: elem, sargs: c.args}, nil
+		}
+	}
 	m := map[string]kernelBinder{
+		"i32range_ctor":               rangeCtor("i32range"),
+		"i32range_ctor_flags":         rangeCtor("i32range"),
+		"i64range_ctor":               rangeCtor("i64range"),
+		"i64range_ctor_flags":         rangeCtor("i64range"),
+		"numrange_ctor":               rangeCtor("numrange"),
+		"numrange_ctor_flags":         rangeCtor("numrange"),
+		"tsrange_ctor":                rangeCtor("tsrange"),
+		"tsrange_ctor_flags":          rangeCtor("tsrange"),
+		"tstzrange_ctor":              rangeCtor("tstzrange"),
+		"tstzrange_ctor_flags":        rangeCtor("tstzrange"),
+		"daterange_ctor":              rangeCtor("daterange"),
+		"daterange_ctor_flags":        rangeCtor("daterange"),
 		"jsonb_set":                   jsonSet(psSet, false),
 		"jsonb_set_lax":               jsonSet(psSet, true),
 		"jsonb_insert":                jsonSet(psInsert, false),

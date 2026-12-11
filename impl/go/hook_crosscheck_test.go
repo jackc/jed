@@ -236,13 +236,26 @@ func crossCheckHookCall(sess *Session, tbl *catTable, name, call string) (crossC
 	case !reflect.DeepEqual(a.ty, b.ty):
 		return a, b, fmt.Sprintf("type %s, matcher %s", rtName(a.ty), rtName(b.ty))
 	case !reflect.DeepEqual(a.types, b.types):
-		return a, b, fmt.Sprintf("parameter types %v, matcher %v", a.types, b.types)
+		return a, b, fmt.Sprintf("parameter types %s, matcher %s", colTypesString(a.types), colTypesString(b.types))
 	case a.nonimmutable != b.nonimmutable || a.attemptUnsafe != b.attemptUnsafe || a.uncacheable != b.uncacheable:
 		return a, b, fmt.Sprintf("flags %v/%v/%v, matcher %v/%v/%v", a.nonimmutable, a.attemptUnsafe, a.uncacheable, b.nonimmutable, b.attemptUnsafe, b.uncacheable)
 	case !reflect.DeepEqual(a.node, b.node):
 		return a, b, fmt.Sprintf("node %s, matcher %s", nodeString(a.node), nodeString(b.node))
 	}
 	return a, b, ""
+}
+
+// colTypesString spells a statement's parameter types for a difference's report.
+func colTypesString(ts []*colType) string {
+	parts := make([]string, len(ts))
+	for i, t := range ts {
+		if t == nil {
+			parts[i] = "untyped"
+		} else {
+			parts[i] = fmt.Sprintf("%+v", *t)
+		}
+	}
+	return "[" + strings.Join(parts, " ") + "]"
 }
 
 // noneTaken takes no difference.

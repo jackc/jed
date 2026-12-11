@@ -5887,6 +5887,191 @@ host = false
 builtin = [{ name = "jsonb_path_query_first_tz", families = ["jsonb", "jsonpath", "jsonb", "boolean"] }]
 cores = ["go"]
 
+# --- the range constructors (§7 step 6c item 4, Go first) ---------------------------------------
+# Each kernel builds its range from the bounds, coerced to the element assignment-style (an integer
+# bound range-checked, 22003), and the optional bounds flags (range-functions.md §2); PostgreSQL's
+# int4range / int8range spellings register to the i32range / i64range kernels.
+
+# i32range_ctor: i32range(lo, hi): the range [lo, hi).
+[[kernel]]
+name = "i32range_ctor"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["i32range"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22000", "22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "i32range", families = ["integer", "integer"] }, { name = "int4range", families = ["integer", "integer"] }]
+cores = ["go"]
+
+# i32range_ctor_flags: i32range(lo, hi, bounds): the range with the bounds flags given.
+[[kernel]]
+name = "i32range_ctor_flags"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }, { types = ["text"] }]
+result = { types = ["i32range"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22000", "22003", "42601"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "i32range", families = ["integer", "integer", "text"] }, { name = "int4range", families = ["integer", "integer", "text"] }]
+cores = ["go"]
+
+# i64range_ctor: i64range(lo, hi): the range [lo, hi).
+[[kernel]]
+name = "i64range_ctor"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }]
+result = { types = ["i64range"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22000", "22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "i64range", families = ["integer", "integer"] }, { name = "int8range", families = ["integer", "integer"] }]
+cores = ["go"]
+
+# i64range_ctor_flags: i64range(lo, hi, bounds): the range with the bounds flags given.
+[[kernel]]
+name = "i64range_ctor_flags"
+args = [{ classes = ["int16", "int32", "int64"] }, { classes = ["int16", "int32", "int64"] }, { types = ["text"] }]
+result = { types = ["i64range"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22000", "22003", "42601"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "i64range", families = ["integer", "integer", "text"] }, { name = "int8range", families = ["integer", "integer", "text"] }]
+cores = ["go"]
+
+# numrange_ctor: numrange(lo, hi): the range [lo, hi).
+[[kernel]]
+name = "numrange_ctor"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }]
+result = { types = ["numrange"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22000", "22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "numrange", families = ["decimal", "decimal"] }]
+cores = ["go"]
+
+# numrange_ctor_flags: numrange(lo, hi, bounds): the range with the bounds flags given.
+[[kernel]]
+name = "numrange_ctor_flags"
+args = [{ types = ["decimal"] }, { types = ["decimal"] }, { types = ["text"] }]
+result = { types = ["numrange"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22000", "22003", "42601"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "numrange", families = ["decimal", "decimal", "text"] }]
+cores = ["go"]
+
+# tsrange_ctor: tsrange(lo, hi): the range [lo, hi).
+[[kernel]]
+name = "tsrange_ctor"
+args = [{ types = ["timestamp"] }, { types = ["timestamp"] }]
+result = { types = ["tsrange"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22000"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "tsrange", families = ["timestamp", "timestamp"] }]
+cores = ["go"]
+
+# tsrange_ctor_flags: tsrange(lo, hi, bounds): the range with the bounds flags given.
+[[kernel]]
+name = "tsrange_ctor_flags"
+args = [{ types = ["timestamp"] }, { types = ["timestamp"] }, { types = ["text"] }]
+result = { types = ["tsrange"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22000", "42601"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "tsrange", families = ["timestamp", "timestamp", "text"] }]
+cores = ["go"]
+
+# tstzrange_ctor: tstzrange(lo, hi): the range [lo, hi).
+[[kernel]]
+name = "tstzrange_ctor"
+args = [{ types = ["timestamptz"] }, { types = ["timestamptz"] }]
+result = { types = ["tstzrange"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22000"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "tstzrange", families = ["timestamptz", "timestamptz"] }]
+cores = ["go"]
+
+# tstzrange_ctor_flags: tstzrange(lo, hi, bounds): the range with the bounds flags given.
+[[kernel]]
+name = "tstzrange_ctor_flags"
+args = [{ types = ["timestamptz"] }, { types = ["timestamptz"] }, { types = ["text"] }]
+result = { types = ["tstzrange"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22000", "42601"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "tstzrange", families = ["timestamptz", "timestamptz", "text"] }]
+cores = ["go"]
+
+# daterange_ctor: daterange(lo, hi): the range [lo, hi).
+[[kernel]]
+name = "daterange_ctor"
+args = [{ types = ["date"] }, { types = ["date"] }]
+result = { types = ["daterange"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22000", "22003"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "daterange", families = ["date", "date"] }]
+cores = ["go"]
+
+# daterange_ctor_flags: daterange(lo, hi, bounds): the range with the bounds flags given.
+[[kernel]]
+name = "daterange_ctor_flags"
+args = [{ types = ["date"] }, { types = ["date"] }, { types = ["text"] }]
+result = { types = ["daterange"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["22000", "22003", "42601"]
+cost = "operator_eval"
+host = false
+builtin = [{ name = "daterange", families = ["date", "date", "text"] }]
+cores = ["go"]
+
 # --- the window function rows (builtin-registration.md §7 step 6c item 1 (c)) ----------------
 # The engine arm of every catalog.toml [[window]] row, one kernel per call form, as PostgreSQL's
 # pg_proc has one internal function per form (lag(anyelement) is window_lag, lag(anyelement,
@@ -7439,6 +7624,17 @@ call = "scalar"
 functions = []
 range_constructors = true
 retires = "catalog rows resolved as signatures (a fixed range result over family bound slots, step 3a)"
+cores = ["rust", "ts"]
+
+# Go's range constructor hook, i32range's and int4range's alone: the rows' integer family slot types
+# a bare $N i64 where PostgreSQL's int4range(int4, int4) and the hook type it i32, and an exact i32
+# slot needs the shared rows narrowed and turns an i64 bound's value (or 22003) into 42883.
+[[resolver_hook]]
+name = "resolve_i32range"
+call = "scalar"
+functions = ["i32range", "int4range"]
+retires = "catalog rows resolved as signatures (exact i32 bound slots, the rows' arg_types narrowed)"
+cores = ["go"]
 
 [[resolver_hook]]
 name = "resolve_gcd_lcm"

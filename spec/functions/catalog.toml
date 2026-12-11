@@ -6001,6 +6001,8 @@ errors         = []
 # form's invalid bounds flags trap 42601. Oracle-pinned vs postgres:18. Resolved by the hand-written
 # `resolve_range_ctor` (gated by `is_range_ctor_name`: a call whose name is a range type name/alias),
 # parallel to the array/range resolvers — NOT the generic family-matched scalar path.
+# (Go: the rows register over the *_ctor kernels, int4range / int8range as rows of their own below,
+# and only i32range / int4range keep the hook — ../design/builtin-registration.md §7 step 6c item 4.)
 
 [[operator]]
 volatility     = "immutable"
@@ -6133,6 +6135,56 @@ arg_resolution = "none"
 result         = "daterange"
 null           = "none"
 errors         = ["22000", "22003", "42601"]
+
+# PostgreSQL's int4range / int8range spellings as rows of their own, so they register as the
+# i32range / i64range constructors do (../design/builtin-registration.md §7 step 6c item 4).
+[[operator]]
+volatility     = "immutable"
+name           = "int4range"
+kind           = "function"
+arity          = 2
+arg_families   = ["integer", "integer"]
+arg_resolution = "none"
+result         = "i32range"
+null           = "none"
+errors         = ["22000", "22003"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "immutable"
+name           = "int4range"
+kind           = "function"
+arity          = 3
+arg_families   = ["integer", "integer", "text"]
+arg_resolution = "none"
+result         = "i32range"
+null           = "none"
+errors         = ["22000", "22003", "42601"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "immutable"
+name           = "int8range"
+kind           = "function"
+arity          = 2
+arg_families   = ["integer", "integer"]
+arg_resolution = "none"
+result         = "i64range"
+null           = "none"
+errors         = ["22000", "22003"]
+cores          = ["go"]
+
+[[operator]]
+volatility     = "immutable"
+name           = "int8range"
+kind           = "function"
+arity          = 3
+arg_families   = ["integer", "integer", "text"]
+arg_resolution = "none"
+result         = "i64range"
+null           = "none"
+errors         = ["22000", "22003", "42601"]
+cores          = ["go"]
 
 # --- the range set operators + range_merge (../design/range-functions.md §4, RF4) -------------
 # The three set operators `+` (union), `*` (intersection), `-` (difference) over two ranges of a

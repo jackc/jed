@@ -117,6 +117,14 @@ accept an unknown string literal for an integer/decimal bound (`int4range('1', 5
 where PG coerces the unknown literal to integer). Both follow from reusing jed's assignment model;
 the canonical spellings (`int4range(1, 5)`, etc.) behave identically to PG.
 
+**Go: registered rows.** In the Go core the constructors resolve as reserved registrations of their
+rows ([builtin-registration.md §7](builtin-registration.md) step 6c item 4; `int4range` / `int8range`
+are Go-only rows of their own), `i32range` / `int4range` alone keeping the hand-written resolver. The
+rows' family slots take the same bounds without a cast node, but the matcher's order is PostgreSQL's:
+a typed `text` value bound into a temporal range is `42883` (a string literal still adapts), a
+`char(n)` flags argument takes its implicit cast to `text`, and a call with an argument no slot takes
+is `42883` before a literal elsewhere is parsed. Rust and TypeScript keep the resolver.
+
 **Finalization (shared with the cast path).** A constructed range is run through the same
 `finalize` kernel as `'[1,5)'::i32range` (ranges.md §4): the order check (`lower > upper` →
 `22000`), discrete canonicalization to `[)` (`(x` → `[x+1`, `x]` → `x+1)`, trapping `22003` if the

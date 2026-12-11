@@ -155,6 +155,11 @@ def container_family?(fam, scalar_ids)
   fam.is_a?(String) && fam.end_with?("[]") && scalar_ids.include?(fam.delete_suffix("[]"))
 end
 
+# The built-in range types' ids (ranges.toml), a fixed range result's names.
+def range_type_ids
+  @range_type_ids ||= TomlRB.load_file(File.join(SPEC_DIR, "types", "ranges.toml"))["range"].map { |r| r["id"] }.to_set
+end
+
 # An arg_defaults entry: a literal read by its parameter's type — an integer, true / false, or a
 # quoted string ('{}', 'use_json_null').
 DEFAULT_LITERAL = /\A(-?\d+|true|false|'(?:[^']|'')*')\z/
@@ -1108,6 +1113,9 @@ def check_kernels(operators, windows, aggregates, scalars, error_codes)
   class_by_id = classes.to_h { |c| [c["id"], c] }
   scalar_by_id = (scalars["type"] || []).to_h { |t| [t["id"], t] }
   scalar_ids = scalar_by_id.keys.to_set
+  # A kernel's fixed result may also be a built-in range type (the range constructors' i32range;
+  # builtin-registration.md §7 step 6c item 4).
+  result_ids = scalar_ids + range_type_ids
   units = TomlRB.load_file(File.join(SPEC_DIR, "cost", "schedule.toml"))["unit"].map { |u| u["id"] }.to_set
   casts = TomlRB.load_file(File.join(SPEC_DIR, "types", "casts.toml"))["cast"]
   dup = kernels.map { |k| k["name"] }.tally.select { |_, n| n > 1 }.keys
@@ -1122,7 +1130,7 @@ def check_kernels(operators, windows, aggregates, scalars, error_codes)
     fail!("kernel #{id}: name must be lowercase snake_case") unless id.match?(/\A[a-z][a-z0-9]*(_[a-z0-9]+)+\z/)
     fail!("kernel #{id}: args must be an array") unless k["args"].is_a?(Array)
     k["args"].each_with_index { |s, i| check_kernel_slot(id, "argument #{i + 1}", s, scalar_ids, class_by_id) }
-    check_kernel_slot(id, "result", k["result"], scalar_ids, class_by_id)
+    check_kernel_slot(id, "result", k["result"], result_ids, class_by_id)
     fail!("kernel #{id}: volatility must be immutable|stable|volatile") unless VOLATILITIES.include?(k["volatility"])
     %w[strict traps preserves_equality].each do |f|
       fail!("kernel #{id}: #{f} must be a boolean") unless [true, false].include?(k[f])
@@ -1263,7 +1271,8 @@ def check_kernel_builtin(k, b, operators, scalar_by_id, class_by_id)
     result = promoted_result(args, scalar_by_id) if result == "promoted"
     # A fixed container result (string_to_array → text[]) is an array of a scalar id, which the
     # kernel's result names (builtin-registration.md §7 step 6c item 4).
-    container = result.end_with?("[]") && scalar_by_id.key?(result.delete_suffix("[]"))
+    # A built-in range type (i32range(lo, hi) → i32range) is one too.
+    container = (result.end_with?("[]") && scalar_by_id.key?(result.delete_suffix("[]"))) || range_type_ids.include?(result)
     fail!("kernel #{id}: builtin #{sig}: result #{result.inspect} is not a scalar id") unless scalar_by_id.key?(result) || POLYMORPHIC.include?(result) || container
     args.each_with_index do |t, i|
       fail!("kernel #{id}: builtin #{sig}: argument #{i + 1} (#{t}) does not meet the kernel's contract") unless slot_admits?(k["args"][i], t, scalar_by_id, class_by_id)
