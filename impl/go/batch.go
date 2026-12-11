@@ -1704,7 +1704,7 @@ func integerLaneResult(t resolvedType) bool {
 	switch t.kind {
 	case rtInt:
 		return t.intTy.classInteger()
-	case rtTimestamp, rtTimestamptz:
+	case rtTimestamptz:
 		return true
 	case rtHost:
 		return t.host.inline && t.host.valueKind != 0 && layoutClasses[t.host.class()].integer

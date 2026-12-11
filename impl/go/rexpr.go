@@ -26,7 +26,6 @@ const (
 	rtBool
 	rtText        // text (one family, collation C); does not promote
 	rtDecimal     // decimal (one family; the per-column typmod is carried separately)
-	rtTimestamp   // timestamp (zoneless instant); does not compare/cast to timestamptz
 	rtTimestamptz // timestamptz (UTC instant); does not compare/cast to timestamp
 	rtFloat32     // f32 / real (binary32); promotes to f64; a strict island vs int/decimal
 	rtFloat64     // f64 / double precision (binary64)
@@ -132,8 +131,6 @@ func resolvedOfColumn(ty scalarType) resolvedType {
 		return resolvedType{kind: rtBpchar}
 	case ty.IsDecimal():
 		return resolvedType{kind: rtDecimal}
-	case ty.IsTimestamp():
-		return resolvedType{kind: rtTimestamp}
 	case ty.IsTimestamptz():
 		return resolvedType{kind: rtTimestamptz}
 	case ty.IsInterval():
@@ -176,8 +173,6 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 	case rtText, rtBpchar:
 		// text and bpchar assign to each other (the implicit casts, bpchar.md §6).
 		return colTy.IsTextLike()
-	case rtTimestamp:
-		return colTy.IsTimestamp()
 	case rtTimestamptz:
 		return colTy.IsTimestamptz()
 	case rtFloat32:
@@ -226,8 +221,6 @@ func rtName(t resolvedType) string {
 		return "bpchar"
 	case rtDecimal:
 		return "decimal"
-	case rtTimestamp:
-		return "timestamp"
 	case rtTimestamptz:
 		return "timestamptz"
 	case rtFloat32:
@@ -286,9 +279,6 @@ func ctxOf(t resolvedType) *scalarType {
 	case rtDecimal:
 		ty := scalarDecimal
 		return &ty
-	case rtTimestamp:
-		ty := scalarTimestamp
-		return &ty
 	case rtTimestamptz:
 		ty := scalarTimestamptz
 		return &ty
@@ -342,8 +332,6 @@ func (e *rExpr) dateConvertTo() ValueKind {
 		return e.castElem.Host.valueKind
 	}
 	switch e.result {
-	case scalarTimestamp:
-		return ValTimestamp
 	case scalarTimestamptz:
 		return ValTimestamptz
 	case carrierInterval:
@@ -360,7 +348,15 @@ func (t resolvedType) isDate() bool { return t.kind == rtHost && t.host == dateH
 // ownCompareMessage reports a built-in with no scalar member whose cross-family comparison keeps
 // its family's own 42804 text (interval's, date's: classifyComparable), as its scalar's did, rather
 // than a host type's.
-func (t resolvedType) ownCompareMessage() bool { return t.isInterval() || t.isDate() }
+func (t resolvedType) ownCompareMessage() bool {
+	return t.isInterval() || t.isDate() || t.isTimestamp()
+}
+
+// isTimestamp reports the timestamp type, its preloaded entry (builtin-registration.md §3.6 item 5).
+func (t resolvedType) isTimestamp() bool { return t.kind == rtHost && t.host == timestampHostType }
+
+// timestampRT is timestamp's resolved type.
+var timestampRT = resolvedType{kind: rtHost, host: timestampHostType}
 
 // dateRT is date's resolved type.
 var dateRT = resolvedType{kind: rtHost, host: dateHostType}

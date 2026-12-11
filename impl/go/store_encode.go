@@ -161,19 +161,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			}
 			return bpcharValue(s), nil
 		}
-		if colTy.IsTimestamp() {
-			// A string literal adapts to a timestamp column (spec/design/timestamp.md);
-			// malformed input traps 22007, an out-of-range field 22008. A timestamp(p) column
-			// rounds it (§8).
-			m, err := parseTimestamp(v.str())
-			if err != nil {
-				return Value{}, err
-			}
-			if m, err = adjustTimestampTypmod(m, tm.Temporal); err != nil {
-				return Value{}, err
-			}
-			return TimestampValue(m), nil
-		}
 		if colTy.IsTimestamptz() {
 			// An offset-less string reads in the session zone (timezones.md §9.3).
 			m, err := iz.parseTimestamptz(v.str())
@@ -211,16 +198,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 		}
 		return Value{}, typeError("cannot store a text value in " + colTy.CanonicalName() + " column " + colName)
 	case ValTimestamp:
-		if colTy.IsTimestamp() {
-			if tm.Temporal == nil {
-				return v, nil
-			}
-			m, err := adjustTimestampTypmod(v.num, tm.Temporal)
-			if err != nil {
-				return Value{}, err
-			}
-			return TimestampValue(m), nil
-		}
 		return Value{}, typeError("cannot store a timestamp value in " + colTy.CanonicalName() + " column " + colName)
 	case ValTimestamptz:
 		if colTy.IsTimestamptz() {

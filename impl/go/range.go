@@ -75,6 +75,11 @@ func (r rangeElem) coerce(v Value, label string, iz *inputZone) (Value, error) {
 	if c.Host == nil {
 		return storeValue(v, c.Scalar, typmod{}, false, label, iz)
 	}
+	if v.kind == c.Host.valueKind && v.kind != 0 {
+		// A built-in element's own inline value (a date's, a timestamp's) is already the element:
+		// coerceForStore with no typmod would return it unchanged.
+		return v, nil
+	}
 	return coerceForStore(v, *c, typmod{}, false, label, iz)
 }
 
@@ -160,8 +165,6 @@ func rangeElemOfResolved(t *resolvedType) (rangeElem, bool) {
 		return rangeElemNamed(t.intTy.CanonicalName())
 	case rtDecimal:
 		return rangeElemNamed(scalarDecimal.CanonicalName())
-	case rtTimestamp:
-		return rangeElemNamed(scalarTimestamp.CanonicalName())
 	case rtTimestamptz:
 		return rangeElemNamed(scalarTimestamptz.CanonicalName())
 	}

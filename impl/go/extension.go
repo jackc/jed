@@ -1070,8 +1070,6 @@ func (f *hostFuncEntry) laneResultValue(o *LaneOut, i int) Value {
 		return hostIntValueOf(r.host, n)
 	}
 	switch r.scalar {
-	case scalarTimestamp:
-		return TimestampValue(n)
 	case scalarTimestamptz:
 		return TimestamptzValue(n)
 	}
@@ -1529,8 +1527,6 @@ func valueMatchesResult(v Value, sig hostSigType) bool {
 		return ty == scalarBpchar
 	case ValDecimal:
 		return ty == scalarDecimal
-	case ValTimestamp:
-		return ty == scalarTimestamp
 	case ValTimestamptz:
 		return ty == scalarTimestamptz
 	default:

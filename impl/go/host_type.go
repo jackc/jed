@@ -732,8 +732,6 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 		return i32HostType
 	case scalarInt64:
 		return i64HostType
-	case scalarTimestamp:
-		return timestampHostType
 	case scalarTimestamptz:
 		return timestamptzHostType
 	case scalarFloat32:
@@ -895,6 +893,9 @@ var intervalHostRef = scalarlessRefs[intervalHostType]
 // dateHostRef is the one persisted reference of a date column, field or element type.
 var dateHostRef = scalarlessRefs[dateHostType]
 
+// timestampHostRef is the one persisted reference of a timestamp column, field or element type.
+var timestampHostRef = scalarlessRefs[timestampHostType]
+
 // byteaRT is bytea's resolved type.
 var byteaRT = resolvedType{kind: rtHost, host: byteaHostType}
 
@@ -947,7 +948,6 @@ var (
 	i16HostRef         = &hostTypeRef{Name: "i16", ClassCode: i16HostType.classCode, entry: i16HostType}
 	i32HostRef         = &hostTypeRef{Name: "i32", ClassCode: i32HostType.classCode, entry: i32HostType}
 	i64HostRef         = &hostTypeRef{Name: "i64", ClassCode: i64HostType.classCode, entry: i64HostType}
-	timestampHostRef   = &hostTypeRef{Name: "timestamp", ClassCode: timestampHostType.classCode, entry: timestampHostType}
 	timestamptzHostRef = &hostTypeRef{Name: "timestamptz", ClassCode: timestamptzHostType.classCode, entry: timestamptzHostType}
 	boolHostRef        = &hostTypeRef{Name: "boolean", ClassCode: boolHostType.classCode, entry: boolHostType}
 	f32HostRef         = &hostTypeRef{Name: "f32", ClassCode: f32HostType.classCode, entry: f32HostType}
@@ -1451,12 +1451,16 @@ func (e *hostTypeEntry) clockSpecial(text string) bool {
 
 // readUnderTypmod reads text as a value of the type under declared typmod tm: its codec's typmod input
 // where it has one (an interval under its qualifier, interval.md §6.1), else its input in session
-// prop.
+// prop with the typmod then applied (timestamp(p) and time(p) round, timestamp.md §8).
 func (e *hostTypeEntry) readUnderTypmod(text string, tm typmod, prop *propertyTable) (Value, error) {
 	if e.typmodInput != nil && tm != (typmod{}) {
 		return e.typmodInput(text, tm)
 	}
-	return parseHostIn(e, text, prop)
+	v, err := parseHostIn(e, text, prop)
+	if err != nil {
+		return Value{}, err
+	}
+	return e.applyInlineTypmod(v, tm)
 }
 
 // applyInlineTypmod applies a declared typmod tm to a built-in's inline value v by its codec's rule

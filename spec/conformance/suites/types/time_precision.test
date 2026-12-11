@@ -103,6 +103,12 @@ SELECT ROW('09:00:00.5', '10:00:00.125')::slot
 ----
 (09:00:01,10:00:00.13)
 
+# so does a field read from record text
+query T nosort
+SELECT '(09:00:00.5,10:00:00.125)'::slot
+----
+(09:00:01,10:00:00.13)
+
 query T nosort
 SELECT '{10:00:00.123456,NULL,23:59:59.995}'::time(2)[]
 ----

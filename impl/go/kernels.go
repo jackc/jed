@@ -1255,7 +1255,7 @@ func classifyComparable(lt, rt resolvedType) error {
 		switch {
 		case other.isTime(), other.kind == rtNull:
 			return nil
-		case other.kind == rtTimestamp || other.kind == rtTimestamptz:
+		case other.isTimestamp() || other.kind == rtTimestamptz:
 			return typeError("cannot compare a timestamp value with a value of a different type")
 		case other.isInterval():
 			return typeError("cannot compare an interval value with a value of a different type")
@@ -1324,9 +1324,10 @@ func classifyComparable(lt, rt resolvedType) error {
 	// timestamp / timestamptz compare only within their own family (or with NULL). A mixed
 	// timestamp × timestamptz pair, or a datetime vs any other family, would need a zone, so
 	// it is a 42804 type error (spec/design/timestamp.md §5).
-	tsL := lt.kind == rtTimestamp || lt.kind == rtTimestamptz
-	tsR := rt.kind == rtTimestamp || rt.kind == rtTimestamptz
-	if (tsL || tsR) && lt.kind != rt.kind && lt.kind != rtNull && rt.kind != rtNull {
+	tsL := lt.isTimestamp() || lt.kind == rtTimestamptz
+	tsR := rt.isTimestamp() || rt.kind == rtTimestamptz
+	if (tsL || tsR) && (lt.isTimestamp() != rt.isTimestamp() || (lt.kind == rtTimestamptz) != (rt.kind == rtTimestamptz)) &&
+		lt.kind != rtNull && rt.kind != rtNull {
 		return typeError("cannot compare a timestamp value with a value of a different type")
 	}
 	// interval compares only with itself (or NULL); interval vs any other family is a 42804.
@@ -1898,15 +1899,6 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 	switch target {
 	// A timestamp(p) target rounds the parsed value (timestamp.md §8); a qualified interval target
 	// reads the text under its qualifier and cuts it (interval.md §6.1).
-	case scalarTimestamp:
-		m, err := parseTimestamp(s)
-		if err == nil {
-			m, err = adjustTimestampTypmod(m, tm.Temporal)
-		}
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		return &rExpr{kind: reConstTimestamp, cInt: m}, resolvedType{kind: rtTimestamp}, nil
 	case scalarTimestamptz:
 		// An offset-less string reads in the session zone (timezones.md §9.3).
 		m, err := iz.parseTimestamptz(s)
@@ -2375,7 +2367,7 @@ func promote(a, b resolvedType) scalarType {
 
 func requireBool(t resolvedType, msg string) error {
 	if t.kind == rtInt || t.kind == rtText || t.kind == rtBpchar || t.kind == rtDecimal ||
-		t.kind == rtTimestamp || t.kind == rtTimestamptz ||
+		t.kind == rtTimestamptz ||
 		t.kind == rtRange || t.kind == rtEnum || t.kind == rtHost {
 		return typeError(msg)
 	}

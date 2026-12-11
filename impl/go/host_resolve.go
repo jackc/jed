@@ -240,7 +240,7 @@ func hostLiteralConst(s *scope, e *hostTypeEntry, arg exprNode, params *paramTyp
 // time's or an interval's, its own constant (reConstDate, reConstTime, reConstInterval) as its
 // scalar's was.
 func hostConstNode(v Value) *rExpr {
-	if v.kind == ValJSONPath || v.kind == ValTime || v.kind == ValInterval || v.kind == ValDate {
+	if v.kind == ValJSONPath || v.kind == ValTime || v.kind == ValInterval || v.kind == ValDate || v.kind == ValTimestamp {
 		return valueToRExpr(v)
 	}
 	return &rExpr{kind: reConstHost, cHost: v}
@@ -961,6 +961,11 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 			r, t, err := resolveCastToTime(s, h, e, ag, params)
 			return r, t, true, err
 		}
+		if h == timestampHostType {
+			// A cast into timestamp (timestamp.md §3, timezones.md §9.3), its typmod the codec's.
+			r, t, err := resolveCastToTimestamp(s, h, e, ag, params)
+			return r, t, true, err
+		}
 		if h == dateHostType {
 			// A cast into date (date.md §6).
 			r, t, err := resolveCastToDate(s, h, e, ag, params)
@@ -1322,6 +1327,10 @@ func castFromRefusal(k ValueKind, target string) error {
 		// A cast from a date to anything but text, bpchar, timestamp, timestamptz and date is
 		// deferred (date.md §6).
 		return newError(FeatureNotSupported, "casting from a date type is not supported yet")
+	case ValTimestamp:
+		// A cast from a timestamp to anything but text, bpchar, the datetime types and itself is
+		// deferred (timestamp.md §3).
+		return newError(FeatureNotSupported, "casting from a timestamp type is not supported yet")
 	}
 	panic("BUG: no cast refusal for this value kind")
 }

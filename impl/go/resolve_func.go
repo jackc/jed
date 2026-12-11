@@ -51,8 +51,6 @@ func argFamily(t resolvedType) string {
 	case rtHost:
 		// A preloaded type's catalog family (bytea, uuid); "" for a host-registered type (host-types.md §2.2).
 		return t.host.family
-	case rtTimestamp:
-		return "timestamp"
 	case rtTimestamptz:
 		return "timestamptz"
 	default: // rtNull
@@ -246,8 +244,6 @@ func familyParamScalar(family string) (scalarType, bool) {
 		return scalarText, true
 	case "boolean":
 		return scalarBool, true
-	case "timestamp":
-		return scalarTimestamp, true
 	case "timestamptz":
 		return scalarTimestamptz, true
 	}
@@ -390,8 +386,6 @@ func resolvedToScalar(t resolvedType) (scalarType, bool) {
 		// A preloaded type's family scalar (host-types.md §2.2); a host-registered type, and a
 		// built-in with no scalar member (uuid, builtin-registration.md §3.6 item 5), has none.
 		return t.host.familyScalar()
-	case rtTimestamp:
-		return scalarTimestamp, true
 	case rtTimestamptz:
 		return scalarTimestamptz, true
 	case rtFloat32:
@@ -627,8 +621,6 @@ func elemScalarHint(t resolvedType) (scalarType, bool) {
 		// A preloaded type's family scalar (host-types.md §2.2); a host-registered type, and a
 		// built-in with no scalar member (uuid, builtin-registration.md §3.6 item 5), has none.
 		return t.host.familyScalar()
-	case rtTimestamp:
-		return scalarTimestamp, true
 	case rtTimestamptz:
 		return scalarTimestamptz, true
 	default:
@@ -733,8 +725,8 @@ func resolveTimezone(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 	var result resolvedType
 	switch {
 	case zoneOK && valueT.kind == rtTimestamptz:
-		toTimestamptz, result = false, resolvedType{kind: rtTimestamp}
-	case zoneOK && valueT.kind == rtTimestamp:
+		toTimestamptz, result = false, timestampRT
+	case zoneOK && valueT.isTimestamp():
 		toTimestamptz, result = true, resolvedType{kind: rtTimestamptz}
 	default:
 		return nil, resolvedType{}, noFuncOverload("timezone")
@@ -769,7 +761,7 @@ func resolveDateTrunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	}
 	var result resolvedType
 	switch {
-	case valueT.kind == rtTimestamp, valueT.kind == rtTimestamptz, valueT.isInterval():
+	case valueT.isTimestamp(), valueT.kind == rtTimestamptz, valueT.isInterval():
 		result = valueT
 	default:
 		return nil, resolvedType{}, noFuncOverload("date_trunc")
@@ -903,13 +895,13 @@ func rangeBoundAssignable(t resolvedType, elem rangeElem) bool {
 		return e.kind == rtInt || e.kind == rtDecimal
 	case rtDecimal:
 		return e.kind == rtDecimal
-	case rtTimestamp, rtTimestamptz:
+	case rtTimestamptz:
 		return e.kind == t.kind
 	case rtHost:
 		// A built-in element with no scalar member (date): its own type.
 		return e.kind == rtHost && e.host == t.host
 	case rtText:
-		return e.kind == rtTimestamp || e.kind == rtTimestamptz || e.isDate()
+		return e.isTimestamp() || e.kind == rtTimestamptz || e.isDate()
 	default:
 		return false
 	}
@@ -2319,7 +2311,7 @@ func resolveJSONPassing(s *scope, passing []jsonPassing, ag *aggCtx, params *par
 		case ty.kind == rtBool || ty.kind == rtInt || ty.kind == rtDecimal || ty.kind == rtText ||
 			ty.kind == rtFloat32 || ty.kind == rtFloat64:
 			value = r
-		case ty.isDate() || ty.isTime() || ty.kind == rtTimestamp || ty.kind == rtTimestamptz:
+		case ty.isDate() || ty.isTime() || ty.isTimestamp() || ty.kind == rtTimestamptz:
 			return nil, nil, unsupported("date/time")
 		default:
 			value = toJsonb()
@@ -3123,11 +3115,12 @@ func resolveMakeTimestamp(s *scope, name string, fc *funcCallExpr, ag *aggCtx, p
 		params.nonimmutable = params.nonimmutable || desc.Volatility != "immutable"
 		params.attemptUnsafe = params.attemptUnsafe || desc.Volatility == "volatile"
 	}
-	sf, result := sfMakeTimestamp, scalarTimestamp
+	// timestamp has no scalar member: its result is the entry (builtin-registration.md §3.6 item 5).
+	sf, result, rt := sfMakeTimestamp, scalarNone, timestampRT
 	if isTz {
 		sf, result = sfMakeTimestamptz, scalarTimestamptz
+		rt = resolvedTypeOf(result)
 	}
-	rt := resolvedTypeOf(result)
 	if name == "make_date" {
 		// date has no scalar member: its result is the entry (builtin-registration.md §3.6 item 5).
 		sf, result, rt = sfMakeDate, scalarNone, dateRT

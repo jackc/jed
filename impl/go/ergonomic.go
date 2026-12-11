@@ -1030,8 +1030,6 @@ func hostTimeKind(ct colType) ValueKind {
 		return 0
 	}
 	switch {
-	case ct.Scalar.IsTimestamp():
-		return ValTimestamp
 	case ct.Scalar.IsTimestamptz():
 		return ValTimestamptz
 	}

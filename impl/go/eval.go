@@ -1136,7 +1136,7 @@ func resolveTypeAndTypmod(name string, tm *typeMod) (scalarType, typmod, error) 
 		}
 		return ty, typmod{VarcharLen: vl}, nil
 	}
-	if ty.IsTimestamp() || ty.IsTimestamptz() || ty.IsInterval() {
+	if ty.IsTimestamptz() || ty.IsInterval() {
 		t, err := validateTemporalTypmod(tm)
 		if err != nil {
 			return 0, typmod{}, err
@@ -1985,9 +1985,11 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			}
 			return IntervalValue(r), nil
 		}
-		if e.result.IsTimestamp() || e.result.IsTimestamptz() {
+		if a.kind == ValTimestamp || b.kind == ValTimestamp || a.kind == ValTimestamptz || b.kind == ValTimestamptz {
 			// timestamp[tz] ± interval → timestamp[tz] (calendar month-add with clamping;
-			// interval + timestamp commutes). Find the timestamp instant and the interval.
+			// interval + timestamp commutes; timestamp − timestamp is the interval result above).
+			// Find the timestamp instant and the interval, by the operands' kinds: timestamp has
+			// no scalar member (builtin-registration.md §3.6 item 5).
 			var instant int64
 			var iv Interval
 			if a.kind == ValInterval {
@@ -1995,7 +1997,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			} else {
 				instant, iv = a.num, b.interval()
 			}
-			if e.result.IsTimestamptz() {
+			if a.kind == ValTimestamptz || b.kind == ValTimestamptz {
 				// A timestamptz shifts in the SESSION zone (PG timestamptz_pl_interval; interval.md
 				// §5): its months/days steps each consult the zone, charged one timezone unit apiece
 				// before the shift runs (cost.md, the AT TIME ZONE unit).
@@ -5023,7 +5025,7 @@ func evalDateArith(op binaryOp, a, b Value, result scalarType) (Value, error) {
 	dtOflow := func(msg string) error { return newError(DatetimeFieldOverflow, msg) }
 
 	// date ± interval → timestamp: widen the date to midnight micros, then the calendar shift.
-	if result.IsTimestamp() {
+	if a.kind == ValInterval || b.kind == ValInterval {
 		var d int32
 		var iv Interval
 		if a.kind == ValDate {
@@ -5288,13 +5290,6 @@ func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *tempo
 	}
 	// timestamp(p) / timestamptz(p) / a qualified interval over a value already of the type (the
 	// typmod scaling cast — timestamp.md §8, interval.md §6.1).
-	if v.kind == ValTimestamp && target.IsTimestamp() {
-		m, err := adjustTimestampTypmod(v.num, temporal)
-		if err != nil {
-			return Value{}, err
-		}
-		return TimestampValue(m), nil
-	}
 	if v.kind == ValTimestamptz && target.IsTimestamptz() {
 		m, err := adjustTimestampTypmod(v.num, temporal)
 		if err != nil {
@@ -5838,7 +5833,7 @@ func arrayHasScalarElems(a *ArrayVal, to *colType) bool {
 		case ValBpchar:
 			ok = sc.IsBpchar()
 		case ValTimestamp:
-			ok = sc.IsTimestamp()
+			ok = to.Host != nil && to.Host.valueKind == ValTimestamp
 		case ValTimestamptz:
 			ok = sc.IsTimestamptz()
 		case ValInterval:

@@ -2070,8 +2070,6 @@ func typeFromResolved(rt resolvedType) (dataType, error) {
 		return scalarT(scalarBpchar), nil
 	case rtDecimal:
 		return scalarT(scalarDecimal), nil
-	case rtTimestamp:
-		return scalarT(scalarTimestamp), nil
 	case rtTimestamptz:
 		return scalarT(scalarTimestamptz), nil
 	case rtComposite:
@@ -3008,9 +3006,6 @@ func scalarForParamHint(rt resolvedType) *scalarType {
 		if !ok {
 			return nil
 		}
-		return &t
-	case rtTimestamp:
-		t := scalarTimestamp
 		return &t
 	case rtTimestamptz:
 		t := scalarTimestamptz

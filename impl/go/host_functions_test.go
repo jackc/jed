@@ -1896,7 +1896,6 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 		lookup    string
 		in, out   string
 	}{
-		{timestampHostType, scalarTimestamp, 9, layoutInt64, timestampHostRef, false, "timestamp without time zone", "2026-12-07 04:05:06", "2026-12-07 04:05:06"},
 		{timestamptzHostType, scalarTimestamptz, 10, layoutInt64, timestamptzHostRef, false, "timestamp with time zone", "2026-12-07 04:05:06-02", "2026-12-07 06:05:06+00"},
 	} {
 		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.class() != p.class ||
@@ -1964,6 +1963,21 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 		dateHostType.valueKind != ValDate || preloadedNamed("date") != dateHostType || dateHostType.internID() != dateHostID ||
 		!dateHostType.clockRelative("today") || dateHostType.clockRelative("epoch") || !dateHostType.clockSpecial("epoch") {
 		t.Fatalf("date entry %+v", dateHostType)
+	}
+	// timestamp has no scalar member: its entry alone, its value ValTimestamp, its stored form the
+	// int64 class's carrier, timestamp(p) its codec's rounding.
+	if timestampHostType.scalarMember() || !timestampHostType.inline || timestampHostType.class() != layoutInt64 ||
+		timestampHostType.valueKind != ValTimestamp || preloadedNamed("timestamp without time zone") != timestampHostType {
+		t.Fatalf("timestamp entry %+v", timestampHostType)
+	}
+	if dt := hostT(timestampHostType); dt != timestampT() || dt.Scalar != scalarNone || !dt.IsTimestamp() {
+		t.Fatalf("timestamp dataType %+v", dt)
+	}
+	if ct := hostColType(timestampHostType); ct.Host != timestampHostType || ct.Scalar != scalarInt64 {
+		t.Fatalf("timestamp colType %+v", ct)
+	}
+	if v, err := parseHost(timestampHostType, "2026-12-07 04:05:06"); err != nil || v.kind != ValTimestamp || timestampHostType.intOutput(v.num) != "2026-12-07 04:05:06" {
+		t.Fatalf("timestamp input: %v, %v", v, err)
 	}
 	if dt := hostT(dateHostType); dt != dateT() || dt.Host != scalarlessRef(dateHostType) || dt.Scalar != scalarNone || !dt.IsDate() {
 		t.Fatalf("date dataType %+v", dt)
@@ -2060,7 +2074,7 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 	// The column types after the reopen: each is bound to its own preloaded entry (date is never
 	// i32), and timestamp(3) and timestamp(2)[] keep their typmods.
 	tab, _ := db.table("t")
-	for i, want := range []dataType{dateT(), scalarT(scalarTimestamp), scalarT(scalarTimestamptz)} {
+	for i, want := range []dataType{dateT(), timestampT(), scalarT(scalarTimestamptz)} {
 		entry := preloadedOfScalar(want.Scalar)
 		if want.Scalar == scalarNone {
 			entry = want.Host.entry
@@ -2075,7 +2089,7 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 	if tm := tab.Columns[2].Temporal; tm == nil || tm.Precision != 3 {
 		t.Fatalf("column ts typmod %+v, want timestamp(3)", tm)
 	}
-	if c := tab.Columns[6]; c.Type.Array == nil || *c.Type.Array != scalarT(scalarTimestamp) || c.Temporal == nil || c.Temporal.Precision != 2 {
+	if c := tab.Columns[6]; c.Type.Array == nil || *c.Type.Array != timestampT() || c.Temporal == nil || c.Temporal.Precision != 2 {
 		t.Fatalf("column tsa type %+v typmod %+v, want timestamp(2)[]", c.Type, c.Temporal)
 	}
 	rows := hostRows(t, s, "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal")

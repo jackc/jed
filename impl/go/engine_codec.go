@@ -208,8 +208,20 @@ func bindEngineCodec(c *engineCodec) {
 		c.output = renderUUID
 		c.outputString = renderUUIDString
 	case "timestamp_io":
+		// A built-in timestamp's values keep their inline kind (ValTimestamp), stored as the int64
+		// class's body; timestamp(p) rounds a value (timestamp.md §8).
 		c.intInput, c.intOutput = parseTimestamp, renderTimestamp
-		c.selectLiteral = true
+		c.valueKind, c.selectLiteral = ValTimestamp, true
+		c.inlineTypmod = func(v Value, tm typmod) (Value, error) {
+			if v.kind != ValTimestamp || tm.Temporal == nil {
+				return v, nil
+			}
+			m, err := adjustTimestampTypmod(v.num, tm.Temporal)
+			if err != nil {
+				return Value{}, err
+			}
+			return TimestampValue(m), nil
+		}
 	case "timestamptz_io":
 		// timestamptz_in / timestamptz_out at the type level read no environment, so they take the
 		// instant in UTC (renderTimestamptz's canonical +00); a cast or a literal reads the session

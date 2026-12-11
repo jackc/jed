@@ -199,8 +199,6 @@ func resolvedToKeyType(rt resolvedType) (dataType, bool) {
 		return scalarT(scalarBpchar), true
 	case rtDecimal:
 		return scalarT(scalarDecimal), true
-	case rtTimestamp:
-		return scalarT(scalarTimestamp), true
 	case rtTimestamptz:
 		return scalarT(scalarTimestamptz), true
 	case rtEnum:

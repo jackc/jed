@@ -48,8 +48,6 @@ func resolvedScalarName(t resolvedType) string {
 	case rtHost:
 		// A preloaded type's catalog name (uuid); "" for a host-registered type (host-types.md §2.2).
 		return t.host.family
-	case rtTimestamp:
-		return "timestamp"
 	default:
 		return ""
 	}

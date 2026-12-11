@@ -24,9 +24,6 @@ const (
 	// width and non-integer; the per-column typmod (precision/scale) lives on the Column, not
 	// here. (Named DecimalType, not Decimal, because Decimal is the value struct.)
 	scalarDecimal
-	// Timestamp is the zoneless wall clock, i64 microseconds since the Unix epoch
-	// (spec/design/timestamp.md).
-	scalarTimestamp
 	// Timestamptz is the UTC instant, i64 microseconds since the Unix epoch.
 	scalarTimestamptz
 	// Float32 is IEEE 754 binary32 / real (spec/design/float.md): the lower rung of the float
@@ -112,8 +109,6 @@ func (t scalarType) BtreeOpclass() string {
 	case scalarDecimal:
 		return "numeric_ops"
 
-	case scalarTimestamp:
-		return "timestamp_ops"
 	case scalarTimestamptz:
 		return "timestamptz_ops"
 	case carrierInterval:
@@ -172,8 +167,6 @@ func (t scalarType) CanonicalName() string {
 	case carrierVarbytes:
 		// The varbytes class carrier is no type; its name is its class's.
 		return "varbytes"
-	case scalarTimestamp:
-		return "timestamp"
 	case scalarTimestamptz:
 		return "timestamptz"
 	case scalarFloat32:
@@ -220,8 +213,6 @@ func scalarTypeFromName(name string) (scalarType, bool) {
 	case "decimal", "numeric", "dec":
 		return scalarDecimal, true
 
-	case "timestamp", "timestamp without time zone":
-		return scalarTimestamp, true
 	case "timestamptz", "timestamp with time zone":
 		return scalarTimestamptz, true
 	case "f32", "real", "float4":
@@ -264,9 +255,6 @@ func (t scalarType) IsDecimal() bool { return t == scalarDecimal }
 // isVarbytesCarrier reports the varbytes class's storage carrier: a bytea or varbytes host
 // column's Scalar.
 func (t scalarType) isVarbytesCarrier() bool { return t == carrierVarbytes }
-
-// IsTimestamp reports whether this is the zoneless timestamp type.
-func (t scalarType) IsTimestamp() bool { return t == scalarTimestamp }
 
 // IsTimestamptz reports whether this is the UTC-instant timestamptz type.
 func (t scalarType) IsTimestamptz() bool { return t == scalarTimestamptz }
@@ -371,7 +359,7 @@ func (t scalarType) InRange(v int64) bool {
 
 // AllScalarTypes returns every type, for exhaustive iteration in tests.
 func allScalarTypes() []scalarType {
-	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarTimestamp, scalarTimestamptz, scalarFloat32, scalarFloat64, scalarBpchar}
+	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarTimestamptz, scalarFloat32, scalarFloat64, scalarBpchar}
 }
 
 // Type is a column / value type: either a built-in ScalarType or a reference to a user-defined
@@ -482,8 +470,6 @@ func scalarT(s scalarType) dataType {
 		return dataType{Host: i32HostRef, Scalar: s}
 	case scalarInt64:
 		return dataType{Host: i64HostRef, Scalar: s}
-	case scalarTimestamp:
-		return dataType{Host: timestampHostRef, Scalar: s}
 	case scalarTimestamptz:
 		return dataType{Host: timestamptzHostRef, Scalar: s}
 	case scalarBool:
@@ -693,7 +679,13 @@ func (t dataType) IsBytea() bool {
 }
 
 // IsTimestamp reports whether this is the scalar timestamp type (false for a composite/array).
-func (t dataType) IsTimestamp() bool { return t.isScalar() && t.Scalar.IsTimestamp() }
+// It is the preloaded entry: timestamp has no scalar member (builtin-registration.md §3.6 item 5).
+func (t dataType) IsTimestamp() bool {
+	return t.Host != nil && t.Host.entry == timestampHostType && t.Comp == nil && t.Array == nil && t.Range == nil
+}
+
+// timestampT is the timestamp type: its preloaded entry, with no scalar.
+func timestampT() dataType { return dataType{Host: timestampHostRef, Scalar: scalarNone} }
 
 // IsTimestamptz reports whether this is the scalar timestamptz type (false for a composite/array).
 func (t dataType) IsTimestamptz() bool { return t.isScalar() && t.Scalar.IsTimestamptz() }

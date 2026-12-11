@@ -1206,8 +1206,6 @@ func packedArrayElemWidth(s scalarType) int {
 // is the type's, the payload the integer itself.
 func intClassValue(s scalarType, n int64) Value {
 	switch s {
-	case scalarTimestamp:
-		return TimestampValue(n)
 	case scalarTimestamptz:
 		return TimestamptzValue(n)
 	}

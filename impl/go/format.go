@@ -6839,8 +6839,6 @@ func forValue(ty *colType, w int, u uint64) (Value, error) {
 		return hostValueOf(e, string(b[:w])), nil
 	}
 	switch ty.Scalar {
-	case scalarTimestamp:
-		return TimestampValue(x), nil
 	case scalarTimestamptz:
 		return TimestamptzValue(x), nil
 	}
@@ -8415,16 +8413,12 @@ func readInlineScalar(ty scalarType, buf []byte, pos *int, mode decodeMode) (Val
 		// A bytes(n) use decodes through readHostUse (its entry and width are the colType's). Must
 		// branch before the integer path — DecodeInt would sign-flip.
 		panic("BUG: a bytes(n) use decodes through readHostUse")
-	case ty.IsTimestamp() || ty.IsTimestamptz():
+	case ty.IsTimestamptz():
 		vb, err := take(buf, pos, ty.WidthBytes())
 		if err != nil {
 			return Value{}, err
 		}
-		m := decodeInt(ty, vb)
-		if ty.IsTimestamp() {
-			return TimestampValue(m), nil
-		}
-		return TimestamptzValue(m), nil
+		return TimestamptzValue(decodeInt(ty, vb)), nil
 	case ty.IsFloat64():
 		// Fixed 8 raw IEEE bytes big-endian, no length prefix. Branch before the integer path —
 		// DecodeInt would sign-flip. Bits are reconstructed verbatim (spec/design/float.md §10).
