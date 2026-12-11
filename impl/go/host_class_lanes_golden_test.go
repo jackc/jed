@@ -89,8 +89,10 @@ func TestHostClassLanesGoldenRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ sql, want string }{
-		{"SELECT c, k, m, s, d, w, xs, r FROM t ORDER BY c",
-			`-40C|NULL|-0.004|NULL|NULL|24:00:00|{}|NULL; 21.5C|300.25|19.99|1 day 00:00:01.3|{"a": 1}|08:00:00|{1.5C,NULL}|(-3C,02:00:00)`},
+		{
+			"SELECT c, k, m, s, d, w, xs, r FROM t ORDER BY c",
+			`-40C|NULL|-0.004|NULL|NULL|24:00:00|{}|NULL; 21.5C|300.25|19.99|1 day 00:00:01.3|{"a": 1}|08:00:00|{1.5C,NULL}|(-3C,02:00:00)`,
+		},
 		{"SELECT w FROM t WHERE c = celsius '21.5'", "08:00:00"},
 		{"SELECT c FROM t WHERE m = money2 '19.990'", "21.5C"},
 		{"SELECT c FROM t WHERE s = lapse '24 hours 1.3 seconds'", "21.5C"},

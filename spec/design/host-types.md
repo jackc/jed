@@ -114,7 +114,9 @@ codec to a host (`host = true`) only when a host may claim its class, its output
 every value of the class, and its type modifier and session input are expressible by a host's own
 fields (§2.5's typmod and typmod input, §5.1's session-reading input; builtin-registration.md §7
 step 6c item 6c): `int16_io`, `int32_io`, `int64_io`, `bool_io`, `date_io`, `bytea_io`, `uuid_io`,
-`timestamp_io` and `timestamptz_io` (*the last two built 2026-12-11 in every core*). A codec with a typmod brings it: the host type takes the codec's `typmod_in`,
+`timestamp_io` and `timestamptz_io` (*the last two built 2026-12-11 in every core*), and `float32_io`, `float64_io`, `decimal_io`, `interval_io`, `jsonb_io` and `time_io`
+(*`format_version` 83, built 2026-12-11, Go; Rust and TypeScript following*; builtin-registration.md
+§7 step 6c item 6d). A codec with a typmod brings it: the host type takes the codec's `typmod_in`,
 `typmod_out` and `typmod_apply` (`precision`: `(p)`, `0 … 6`, rounding), and registering a typmod
 of its own beside a codec that has one, or a typmod or session input beside any codec, is `22023`. A codec with a session input brings that too: a
 type naming `timestamptz_io` reads an offset-less text in the session zone (a STABLE input, §5.1)
@@ -126,6 +128,12 @@ the plan-time fold domain as a `timestamptz` value is (planner.md §3.7), so a c
 never folded into a cached plan but made when the statement runs, in its session's zone. The layouts extension's `isodate`
 (`date_io`), `rawbytes` (`bytea_io`), `isots` (`timestamp_io`) and `isotstz` (`timestamptz_io`)
 exercise it (§11.1; corpus `types/host_codec_jed.test`, `types/host_codec_timestamp_jed.test`).
+
+**A stored range** (A-3, *built 2026-12-11, Go*): an integer-class type may register Go
+`WithStoredRange(func(v int64) bool)` (Rust `with_stored_range`, TS `storedRange`), a pure
+predicate every value its input and kernels produce satisfies; a value decoded from storage that it
+rejects is `XX001` (a corrupt file), never a value. `time_io` brings its own (0 … 24:00:00), so
+registering one beside it, or on a class other than an integer one, is `22023`.
 
 Types are registered before the functions, casts and operators that name them; a host function's
 argument or result type may then be the host type's name. A host type name is case-folded like any
@@ -147,8 +155,10 @@ is no range over a host type.
 ### 2.1 The layout class
 
 A type registered as above has class `varbytes`. A host may instead register a type of class
-`int16`, `int32`, `int64`, `bool` or `bytes(n)` with `1 ≤ n ≤ 255`
-([layout-classes.md §14](layout-classes.md) items 5 and 6, §13.7 7d; the classes a host may claim
+`int16`, `int32`, `int64`, `bool` or `bytes(n)` with `1 ≤ n ≤ 255`, or (`format_version` 83,
+*built 2026-12-11, Go; Rust and TypeScript following*) `float32`, `float64`, `decimal`, `interval`
+or `jsonb` ([layout-classes.md §14](layout-classes.md) items 5 and 6, §13.7 7d;
+[builtin-registration.md §7](builtin-registration.md) step 6c item 6d; the classes a host may claim
 are the `host = true` rows of [../types/layout_classes.toml](../types/layout_classes.toml)). The class
 fixes the type's bytes (§8) and what its input, output and kernels see: a **lane value**
 ([layout-classes.md §6](layout-classes.md)), so host code never handles a byte order.
@@ -158,6 +168,10 @@ fixes the type's bytes (§8) and what its input, output and kernels see: a **lan
 | `varbytes`, `bytes(n)` | `[]byte` | `Vec<u8>` / `&[u8]` | `Uint8Array` |
 | `int16`, `int32`, `int64` | `int64` | `i64` | `bigint` |
 | `bool` | `bool` | `bool` | `boolean` |
+| `float32`, `float64` | `float64` (a `float32` type's values round to binary32 on entry) | `f32` / `f64` | `number` |
+| `decimal` | `Decimal` | `Decimal` | `Decimal` |
+| `interval` | `Interval` | `Interval` | `Interval` |
+| `jsonb` | `JSONNode` | `JsonNode` | `JsonNode` |
 
 | | Go | Rust | TS |
 |---|---|---|---|
@@ -168,6 +182,9 @@ fixes the type's bytes (§8) and what its input, output and kernels see: a **lan
 | bool type | `NewHostBoolType(name, componentID, input, output)` | `HostType::new_bool(name, component_id, input, output)` | `{ …, class: "bool" }` |
 | bool input | `func(text string) (bool, error)` | `Fn(&str) -> Result<bool>` | `(text: string) => boolean` |
 | bool output | `func(v bool) string` | `Fn(bool) -> String` | `(v: boolean) => string` |
+| float type | `NewHostFloatType(name, componentID, class, input, output)`, `class` one of `HostFloat64`, `HostFloat32`; input `func(string) (float64, error)`, output `func(float64) string` | `HostType::new_float(…)` | `{ …, class: "float32" \| "float64" }` |
+| decimal, interval, jsonb type | `NewHostDecimalType` / `NewHostIntervalType` / `NewHostJSONBType(name, componentID, input, output)`, input `func(string) (Decimal, error)` (… `Interval`, `JSONNode`), output `func(Decimal) string` (…) | `HostType::new_decimal(…)`, … | `{ …, class: "decimal" }`, … |
+| values and readers | `t.FloatValue(f)`, `DecimalValue(d)`, `IntervalValue(iv)`, `JSONBValue(n)`, or `HostFloatValue(typeName, f)`, … by name; `v.HostFloat()`, `HostDecimal()`, `HostInterval()`, `HostJSONB()` | the same per class | the same per class |
 
 A `bytes(n)` type's input and output are those of a `varbytes` type. The TS `class` field is
 optional and `"varbytes"` by default.
@@ -178,8 +195,9 @@ result, a kernel's result, a cast function's result, and a bound parameter.
 | Case | SQLSTATE |
 |---|---|
 | An integer outside the class's range (`int16`: −32768 … 32767; `int32`: −2³¹ … 2³¹−1) | `22003` *value out of range for type NAME* |
+| A float beyond a `float32` class's range, or a decimal beyond the `decimal` class's limits | `22003`, the built-in class's error (*value out of range for type f32*, *value overflows numeric format*) |
 | A `bytes(n)` value that is not exactly `n` bytes | `22000` *a value of host type NAME must be N bytes, not M* |
-| A value built in another class's form: bytes or a boolean for an integer type, an integer or a boolean for a bytes type, bytes or an integer for a `bool` type | `22000` *a value of host type NAME must be built from an integer* / *… from bytes* / *… from a boolean*, naming the type's own form |
+| A value built in another class's form: bytes or a boolean for an integer type, an integer or a boolean for a bytes type, bytes or an integer for a `bool` type, any other form for a float, decimal, interval or jsonb type | `22000` *a value of host type NAME must be built from an integer* / *… from bytes* / *… from a boolean* / *… from a float* (*a decimal*, *an interval*, *a jsonb value*), naming the type's own form |
 
 **Registration errors**, beside §2's: a `bytes(n)` width outside 1 … 255 is `22023`; a `bool`
 type with a type modifier (§2.5) is `22023` *host type NAME: a bool class takes no type modifier*;
@@ -197,8 +215,22 @@ key, the fixed leaf slot, the elided primary-key column, the scalar `=` GiST opc
 it with their existing `42804`; no registered cast applies there (§5.2, §12). Against `boolean` it
 is any other host type (§2.2's last item).
 
-The other classes need the custom equality, order and key of
-[layout-classes.md §5](layout-classes.md) first.
+**A float, decimal, interval or jsonb class type** (*built 2026-12-11, Go*) holds its class's
+built-in value, and its class gives it everything that value's bytes give the built-in type of the
+class: the value codec, the key image (a `jsonb` class is not keyable, `0A000`, as `jsonb` is not),
+equality and order by value (`-0.0` = `0.0`, `NaN` greatest; `1.5` = `1.50`; interval's 30-day
+months; json.md §5's order), hashing, memory and comparison charges, leaf regions and statistics
+(a `decimal` class interpolates within a histogram bucket). The float classes and `interval` take
+the scalar `=` GiST opclass; a `decimal` class GiST index is `0A000` as `decimal`'s is, and a GIN
+index over a `jsonb` class is `0A000` (`jsonb_ops`'s strategies are the built-in's operator rows;
+a follow-on). Such a type takes a typmod (§2.5) in its lane form (`WithFloatTypmod`,
+`WithDecimalTypmod`, `WithIntervalTypmod`, `WithJSONBTypmod`), but no class rule, typmod input or
+session input of its own, and no GiST opclass of its own (`22023`, `22023`, `22023`, `0A000`). A
+type naming `decimal_io` or `interval_io` (§2) takes the codec's typmod: `numeric`'s `(p,s)` with
+its rounding and `22003`, interval's precision `(p)` (a host type name takes no field qualifier).
+A `decimal`-class column stores by the class's variable-width codec, never `numeric(p,s)`'s fixed
+slot (decimal.md §6a), so its bytes follow from the directory entry alone (§9). It is not the
+built-in type of its class (§2.2's last item).
 
 ### 2.2 Preloaded types
 
@@ -332,10 +364,10 @@ host-registered type in exactly these ways:
   `json` is never `jsonb`, and `decimal` is never `interval` nor an integer.
 - **It is not a host type of its class.** A host type of the same class compared with it, stored
   into its column or referencing it is `42804` unless a registered cast reconciles them (§3, §5.2);
-  a host integer-class type takes no part in the integers' promotion or literal rules. The float
-  classes are not yet open to host types (§2.1), so a host type compared with or stored into a
-  float is `42804`; nor are the `decimal`, `interval` and `jsonb` classes, so the same holds for
-  them. A host `varbytes` type is not `json` or `jsonpath`: compared with either it is `42883`,
+  a host integer-class type takes no part in the integers' promotion or literal rules, and a host
+  float, decimal, interval or jsonb class type none in the floats' or `decimal`'s promotion tower,
+  their arithmetic, or the temporal or JSON functions and operators (`42883` for an operator, a
+  cast to the built-in `42846`, §5.1's I/O casts aside). A host `varbytes` type is not `json` or `jsonpath`: compared with either it is `42883`,
   as any comparison with a type that is not comparable is (§2.3), and stored into a `json` column
   it is `42804`. A host `varbytes` type is not `text` (nor `bpchar` or `bytea`): it is not
   collatable, compared with or stored into a `text` column it is `42804`, and it reaches `text` only
@@ -986,8 +1018,9 @@ gist_opclass {
   its pages — is a pure function of the leaf set and the host routines, and is cross-core identical
   when they are.
 - **The routines see bodies.** `leaf_key`'s argument is the value's lane bytes (§2.1), so an
-  opclass may be registered on a `varbytes` or `bytes(n)` type. On an integer- or `bool`-class type
-  it is `0A000` (a follow-on, §12); such a type has the scalar `=` opclass instead (§4).
+  opclass may be registered on a `varbytes` or `bytes(n)` type. On a type of any other class it
+  is `0A000` (a follow-on, §12); an integer-, `bool`-, float- or `interval`-class type has the
+  scalar `=` opclass instead (§4).
 - **Registration errors:** an unknown type is `42704`; a type that already has an opclass `42710`;
   an empty name `42602`; a missing `union` or `consistent` `22023`; an operator `(symbol, type,
   right)` that is not a registered host operator `42883`.
@@ -1053,7 +1086,8 @@ typmod included.
 `name` is a valid host type name (§2) and `component_id` non-empty (an empty one is a preloaded
 type's, §2.2). `class` is the class's `code`
 in [../types/layout_classes.toml](../types/layout_classes.toml) (`varbytes` 0, `bool` 1
-(`format_version` 71), `int16` 2, `int32` 3, `int64` 4, `bytes` 7) — the registered class, that of a
+(`format_version` 71), `int16` 2, `int32` 3, `int64` 4, `bytes` 7, and from `format_version` 83
+`float32` 5, `float64` 6, `interval` 8, `decimal` 9, `jsonb` 10) — the registered class, that of a
 use without a typmod; `n` follows only for `bytes`, `1 … 255`. `flags` bit 6 (`0x40`)
 is set when the type registers its own GiST opclass (§7), which fixes the bound bytes of a GiST
 index over it (the host's `u16 len ‖ bytes`, or the scalar `=` opclass's `[min, max]` key pair,
@@ -1064,7 +1098,8 @@ the class of each typmod the file's references use whose class differs from the 
 rule, §2.5 and below). A reference's typmod is what `typmod_in` returned (§2.5), never below `−1`.
 Bit 7 is `0`. A class a host may not
 claim, a width outside `1 … 255`, a set of bits 0–4 other than those three, either kind on a class
-other than `varbytes`, bit 7, bit 6 on an integer or `bool` class, pairs on a custom-key,
+other than `varbytes`, bit 7, bit 6 on a class other than `varbytes` and `bytes` (through v82, on an integer or `bool`
+class), pairs on a custom-key,
 non-comparable or GiST type, a negative typmod, or a bad name or component is `XX001`.
 
 **The class decides every other byte rule**, the same as for the built-in type of that class: the
@@ -1077,7 +1112,10 @@ from `format_version` 72 the bit region (kind 7) in a leaf of two or more record
 codec, a fixed `n`-byte leaf slot, and the `n` bytes as its key with no framing, so it is elided
 from the leaf as a `uuid` key is (`bytes(16)` is exactly `uuid`). `bytes(2)`, `bytes(4)`
 and `bytes(8)` also take the base-plus-offset regions (kinds 1 and 6), reading the body as the
-`i16`, `i32` or `i64` it would encode. A GiST component bound over a host column is §7.1's when
+`i16`, `i32` or `i64` it would encode. `float32`, `float64`, `decimal`, `interval` and `jsonb`
+(`format_version` 83) are `f32`, `f64`, `decimal` (its variable-width codec: a host type has no
+`numeric(p,s)` slot), `interval` and `jsonb`; a decoded value outside a stored range (a type
+naming `time_io`, or registered `WithStoredRange`, §2) is `XX001`. A GiST component bound over a host column is §7.1's when
 the type registers an opclass, and the scalar `=` opclass's bound of its class otherwise. The
 `host_inet_table`, `host_layouts_table`, `host_bool_table`, `bool_bits_table`,
 `host_class_rule_table` and `type_directory_table` goldens pin the shapes. Readers accept only the exact
@@ -1123,9 +1161,10 @@ registered class rule must be the pair's class, or the entry's class where there
 entry's class must be the registered class. So a rule that now names another class for a recorded
 typmod (or none of the type's lane value), or a rule added or removed where a use records a class
 other than the one it now gets, makes the type unavailable, as a changed class does. A preloaded
-type's entry that does not match the running jed is unavailable the same way; one whose class no host
-type could claim (`float32`, `float64`, `decimal`, `interval`, `jsonb`) makes the open `XX002`, as does
-an unavailable range element. Each attached file resolves its own directory. The database opens; the
+type's entry that does not match the running jed is unavailable the same way (through v82, one of
+a class no host type could claim — `float32`, `float64`, `decimal`, `interval`, `jsonb` — made the
+open `XX002`; from v83 a host may claim every class, so no entry does); an unavailable range element
+makes the open `XX002`. Each attached file resolves its own directory. The database opens; the
 verdict is per object ([extensibility.md §11](extensibility.md)):
 
 - A statement that **references a column** whose type is or contains an unavailable host type
@@ -1321,6 +1360,18 @@ Two `int64` types exercise §2.5's typmod input and §5.1's session-reading inpu
 and two `int64` types name the precision codecs (§2): `isots` (`timestamp_io`) and `isotstz`
 (`timestamptz_io`).
 
+One type per class §2.1 opens in `format_version` 83 (corpus `types/host_class_lanes_jed.test`,
+capability `host.class_lanes`; *Go; Rust and TypeScript following*):
+
+| Type | Class | Text form |
+|---|---|---|
+| `celsius` | `float64` | its own input and output: a float literal (`f64`'s spellings) then an optional `C`; output the shortest round trip then `C` (`21.5C`) |
+| `kelvin` | `float32` | `f32`'s, through `float32_io` |
+| `money2` | `decimal` | `decimal`'s, through `decimal_io`, with its `(p,s)` typmod |
+| `lapse` | `interval` | `interval`'s, through `interval_io`, with its precision typmod `(p)` |
+| `doc` | `jsonb` | `jsonb`'s, through `jsonb_io` |
+| `tod` | `int64` | `time`'s, through `time_io`, with its precision typmod and stored range (0 … 24:00:00; a stored value outside it `XX001`, corpus `storage/malformed_host_time_value_jed.test`) |
+
 One more `varbytes` type exercises §2.4, §5.2 and §5.3 beside a built-in type:
 
 | Type | Category | Text form |
@@ -1488,6 +1539,9 @@ default instead of the rule and sets the goal that a built-in scalar type is a p
 type. This doc describes what is built and is edited as each step of that design lands.
 
 - An integer- or `bool`-class type with a GiST opclass of its own (§7).
+- A float-, decimal-, interval- or jsonb-class type with a GiST opclass of its own; GIN
+  (`jsonb_ops`) over a `jsonb`-class type; a `decimal`-class column in `numeric(p,s)`'s fixed slot,
+  its typmod packing recorded in the type directory (§2.1, a format change).
 - A registered cast to `boolean` where a boolean is needed (`WHERE`, `HAVING`, `ON`, `CHECK`,
   `CASE WHEN`, `FILTER`, the connectives): PostgreSQL's `coerce_to_boolean` applies an assignment
   or implicit cast there, jed applies none (§2.1, [layout-classes.md §13.7](layout-classes.md) 7d

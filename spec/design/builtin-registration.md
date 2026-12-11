@@ -44,7 +44,7 @@
 > element is a type, not a scalar (2026-12-11); item 6 (the 5b exceptions revisited) is decided
 > (2026-12-11: every missing cast `42846` (6a), the non-role family binding dissolved (6b), a host
 > input with a typmod and with the session (6c), the float, decimal, interval and jsonb classes
-> opened to hosts (6d)); 6a, 6b and 6c are built in every core (2026-12-11), 6d not built.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> opened to hosts (6d)); 6a, 6b and 6c are built in every core and 6d (format v83) in Go (2026-12-11).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -3311,6 +3311,65 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           with a typmod, `span` over `interval`, `doc` over `jsonb`) in a corpus file: columns,
           keys, indexes, `ORDER BY`, casts, arrays, composite fields, `ANALYZE`, a reopened file
           and §9's verdicts; the web host-API docs and examples.
+
+        *Built (Go)* (2026-12-11, format v83). layout_classes.toml marks the five classes `host`
+        and kernels.toml the six codecs, each with a `host_cores = ["go"]` gate (as 6c's codecs;
+        the field goes when Rust and TypeScript port), so their generated tables are unchanged. A
+        value of these classes is a `ValHost` holding its class's built-in value beside its type —
+        a float's bits (a `float32` class's binary32 bits, so a lane kernel reads them as `f32`'s)
+        with the entry, or the interned type id with the `*Decimal`, `Interval` or `*JSONNode` —
+        so it allocates nothing the built-in value does not; one accessor (`hostCarried`) gives
+        the built-in value every byte rule reads: the codec, the key, comparison and `DISTINCT` /
+        grouping keys, hashing, memory, spill, statistics (a `decimal` class interpolates within
+        a histogram bucket as `decimal` does) and the plan memo. The host API is Go
+        `NewHostFloatType(name, componentID, HostFloat64|HostFloat32, input, output)`,
+        `NewHostDecimalType`, `NewHostIntervalType`, `NewHostJSONBType`, the builders
+        `HostType.FloatValue` / `DecimalValue` / `IntervalValue` / `JSONBValue` and
+        `HostFloatValue` / … by name, the readers `Value.HostFloat` / `HostDecimal` /
+        `HostInterval` / `HostJSONB`, the typmods `WithFloatTypmod` / `WithDecimalTypmod` /
+        `WithIntervalTypmod` / `WithJSONBTypmod` (a typmod registered in another lane's form is
+        `22023` *a decimal class takes its typmod with WithDecimalTypmod*) and
+        `WithStoredRange(func(int64) bool)` (`22023` on a class but an integer one, or beside a
+        codec's own range). These classes take no session or typmod-aware input of a host's own
+        and no class rule (`22023`), and no GiST opclass of their own (`0A000`, as the integer and
+        bool classes): the float and interval classes take the scalar `=` opclass, a `decimal`
+        class is `0A000` as `decimal` is. Decisions settled building it:
+          - **No fixed-width slot for a `decimal`-class column.** A `numeric(p,s)` table column's
+            2/4/8/16-byte slot (format v51) is not taken by a host type naming `decimal_io`: its
+            column stores by the `decimal` class's variable-width codec. The bytes of a column
+            must follow from its directory entry (class, width, class-rule pairs) and its typmod
+            alone, so that a file opened without the host's registration still decodes
+            (host-types §9's placeholder), while which typmod packing a host type uses is its
+            host's choice (`decimal_io`'s, or its own). A slot would need the directory to record
+            it — a follow-on, with a format change of its own. `decimal_io`'s typmod packing,
+            `typmod_out` (`(p,s)`) and rounding apply unchanged.
+          - **`interval_io`'s typmod is its precision.** A host type name takes no field
+            qualifier (`DAY TO SECOND` is grammar of the `interval` keyword), so a type naming
+            `interval_io` takes `lapse(p)` and the codec's typmod input reads text under it.
+          - **A `jsonb`-class type in a JSON document** (`to_json`, a record's JSON) is a JSON
+            string of its output, as every host value is (host-types §3), not an embedded document:
+            it is not `jsonb`.
+          - **`time_io`'s stored range is the codec's.** A host type naming `time_io` takes its
+            0 … 24:00:00 range; `WithStoredRange` beside it is `22023`.
+          - **A value built by name** (`HostFloatValue`) holds a binary64 until it is bound, then
+            its class's form; a `decimal` built for a type is checked against the class's limits
+            (`22003`) as it is bound.
+
+        Corpus (`host.class_lanes`): `types/host_class_lanes_jed.test` (the `layouts` extension's
+        `celsius` (its own float64 input and output), `kelvin` (`float32_io`), `money2`
+        (`decimal_io`), `lapse` (`interval_io`; renamed from `span`, which the time golden's
+        composite type takes), `doc` (`jsonb_io`) and `tod` (`time_io`): input, output, typmods,
+        not the built-in type of the class (`42883`, `42846`), class equality and order, keys,
+        B-tree and GiST indexes, `0A000` for a `jsonb`-class key or GIN index and a `decimal`-class
+        GiST index, grouping, `DISTINCT`, `UPDATE`, arrays, composite fields, domains and
+        `ANALYZE`'s estimates equal to the built-in's) and `storage/malformed_host_time_value_jed.test`
+        (a Ruby-forged `tod` of 24:00:00.000001 is `XX001`). Goldens `host_class_lanes_table.jed`
+        and `malformed_host_time_value.jed`. Go unit tests (`host_class_lanes_test.go`) cover the
+        registration errors, the builders and readers, parameter binding and a host function's
+        checked result. The simulation generator's `host_class_lanes` knob (off in every profile
+        until Rust and TypeScript port) adds these columns in `main`. Probes against `92fc0bba1`
+        are byte-identical for the built-ins (29 376 corpus records, 879 of them EXPLAIN; datetime,
+        range and json files differ only in the version byte and the meta CRCs).
 7. **Persistence** (§3.7 items 1–2, §3.4 item 7, §3.6 item 4): the format changes, each with its
    format bump.
 

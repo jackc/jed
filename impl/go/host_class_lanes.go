@@ -352,13 +352,15 @@ func floatCarrier(f float64, f32 bool) Value {
 
 // carriedClass reports whether layout class c's host values are held in its class's built-in form
 // (hostCarried): the float32, float64, decimal, interval and jsonb classes.
-func carriedClass(c layoutClass) bool {
-	switch c {
-	case layoutFloat32, layoutFloat64, layoutDecimal, layoutInterval, layoutJsonb:
-		return true
+// It is one load: the storage read path (readHostUse) asks it of every host use it decodes.
+func carriedClass(c layoutClass) bool { return int(c) < len(carriedClasses) && carriedClasses[c] }
+
+var carriedClasses = func() (t [len(layoutClasses)]bool) {
+	for _, c := range []layoutClass{layoutFloat32, layoutFloat64, layoutDecimal, layoutInterval, layoutJsonb} {
+		t[c] = true
 	}
-	return false
-}
+	return t
+}()
 
 // isCarried reports a ValHost value held in its class's built-in form (a float, decimal, interval
 // or jsonb class's).

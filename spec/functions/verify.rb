@@ -1094,8 +1094,8 @@ def check_codecs(scalars, kernels)
     fail!("codec #{id}: session_input must be a boolean") unless [true, false].include?(session)
     fail!("codec #{id}: host must be a boolean") unless [true, false].include?(c["host"])
     cls = classes[t["class"].sub(/\(\d+\)\z/, "")] or fail!("codec #{id}: type #{t['id']} has no known class")
-    if c["host"] && !(cls["host"] && %w[none precision].include?(c["typmod"]))
-      fail!("codec #{id}: host = true needs a class a host may claim and a typmod a host registration expresses (none or precision)")
+    if c["host"] && !(cls["host"] && %w[none precision decimal interval].include?(c["typmod"]))
+      fail!("codec #{id}: host = true needs a class a host may claim and a typmod a host registration expresses (none, precision, decimal or interval)")
     end
   end
   missing = scalar_by_id.keys - codecs.map { |c| c["type"] }

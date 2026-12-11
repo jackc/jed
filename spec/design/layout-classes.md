@@ -171,7 +171,8 @@ hash-join key and statistics-distribution gates exclude the json types by name (
 have no equality; `jsonb` has one but no hash or distribution form yet); they become rule tests
 with step 4. (7j item 3 converts `json`'s and `jsonpath`'s arms of these three lists; `jsonb`'s
 stay by name — of its class, `jsonb`, once its scalar member retires, builtin-registration.md §7
-step 6c item 5: no host type may claim that class, so the class test names that one type.)
+step 6c item 5; from builtin-registration.md §7 step 6c item 6d a host type of class `jsonb`
+takes the same tests by its class.)
 
 The class set and each class's properties are shared data,
 [../types/layout_classes.toml](../types/layout_classes.toml), and each built-in type's class is a
@@ -991,6 +992,8 @@ as 7b, and every rule of 7b applies with these particulars:
    type-level only (7b item 6). `f32` is never `f64`'s carrier, nor the other way.
 4. **Not yet a host class.** `float32` and `float64` stay `host = false` (§14 item 5: they open
    when a host type needs one). A host type compared with or stored into a float stays `42804`.
+   *Superseded 2026-12-11 (§14 item 5, builtin-registration.md §7 step 6c item 6d, built in Go):*
+   both classes are `host = true`; a host type of either is still not `f32` or `f64`.
 5. **Benchmarks.** `json_float_render` and the two `any_array_f32_on_f64_pk` lanes join the reduced
    suite, with the whole suite as the gate.
 
@@ -1064,7 +1067,9 @@ change). The same kind of change as 7b; every rule of 7b applies, with these par
 5. **Values keep their inline forms** (Go `ValDecimal` and `ValInterval`, Rust `Value::Decimal` and
    `Value::Interval`, TypeScript's decimal and interval values) and the host API its native
    bindings; the entries are type-level only. `decimal` and `interval` stay `host = false` (§14
-   item 5): a host type compared with or stored into either stays `42804`.
+   item 5): a host type compared with or stored into either stays `42804`. *Superseded 2026-12-11
+   (§14 item 5, built in Go):* both classes are `host = true`; a host type of either is still not
+   `decimal` or `interval`.
 6. **Benchmarks.** The five `decimal_*` lanes already in the reduced suite; `decimal_sum_scan`,
    `decimal_filter_scan`, `decimal_wide_sum_scan` and `interval_set_pk` join it. The whole suite is
    the gate.
@@ -1399,9 +1404,13 @@ Taken with the approval of 2026-12-06. Items 2 and 4 are still open.
    (CLAUDE.md §13, §14).
 5. **Which classes a host may claim first — decided.** `varbytes`, `bytes(n)`, `int*`, `bool`.
    `float*`, `decimal` and `interval` follow when a host type needs one. *Revised 2026-12-11 (C1,
-   [builtin-registration.md §7](builtin-registration.md) step 6c item 6, sub-step 6d, not built):*
-   they open now, with `jsonb`, each with its host value form in all three host APIs (Go `float64`,
-   `Decimal`, `Interval`, `JSONNode`) and its codec offered; a format change.
+   [builtin-registration.md §7](builtin-registration.md) step 6c item 6, sub-step 6d; built in Go
+   2026-12-11, format v83, Rust and TypeScript following):* they open now, with `jsonb`, each with
+   its host value form in all three host APIs (Go `float64`, `Decimal`, `Interval`, `JSONNode`) and
+   its codec offered; a format change. A host value of these classes carries the class's built-in
+   value, so every byte rule, comparison and estimate is the built-in's
+   ([host-types.md §2.1](host-types.md)); a `decimal`-class column takes the variable-width codec,
+   not `numeric(p,s)`'s fixed slot.
 6. **`bytes(n)` details — decided.** `1 ≤ n ≤ 255`, and `bytes(2|4|8)` takes the
    base-plus-offset regions. No built-in type is affected by either.
 7. **On-disk byte order of lane classes — decided.** Big-endian sign-flipped bodies stay: they

@@ -54,6 +54,7 @@ module SimGen
     "host_inet" => 0,    # host types (format v67): the inet extension's `inet` / `cidr` / `inet[]` columns in main, GiST-indexed (inet_ops), also added by ADD COLUMN
     "host_layouts" => 0, # host layout classes (format v69/v70): the layouts extension's `icase` (custom key, uniquely indexed) / `bounded(8)` / `step64(10)` / `bounded(4)[]` (typmods) columns in main, B-tree-indexed, also added by ADD COLUMN
     "host_class_rule" => 0, # a host type's class follows its typmod (format v73): the layouts extension's `tag(3)` (bytes(3)) / `scaled(4)` (int16) / `scaled(12)` / `tag(2)[]` columns in main, B-tree-indexed, also added by ADD COLUMN
+    "host_class_lanes" => 0, # host types of the float, decimal, interval and jsonb classes (format v83): the layouts extension's `celsius` (float64) / `money2(8,2)` (decimal_io) / `lapse(1)` (interval_io) / `doc` (jsonb_io) / `tod` (time_io) / `celsius[]` columns in main, B-tree-indexed (but `doc`), also added by ADD COLUMN; Go only until Rust and TS port 6d
     "jsonpath" => 0,     # storable jsonpath (format v75): `jsonpath` / `jsonpath[]` columns holding canonical path text (some past a page, spilled), also added by ADD COLUMN, read back through the digest
     "bool" => 0,         # one bit per bool value (format v72): `boolean` / `flag` (main only) columns, also added by ADD COLUMN and indexed; the permille chance a new table is bool-heavy (every column a bool)
     "gin" => 0,          # GIN (format v64): `i32[]` columns holding `{}`, NULL and element arrays, GIN-indexed
@@ -318,6 +319,11 @@ module SimGen
     # element as bytes(2) — so a per-use class rides the descriptor, the leaves and the keys. Main
     # only, as inet.
     HOST_CLASS_RULE_TYPES = %w[tag(3) scaled(4) scaled(12) tag(2)[]].freeze
+    # The `host_class_lanes` knob's column types (builtin-registration.md §7 step 6c item 6d;
+    # host-types.md §11.1): a host type of each class whose values are the class's built-in value — a
+    # float64, a decimal under numeric's (p,s) typmod, an interval under its precision, a jsonb — and a
+    # time_io type, whose 24:00:00 end of day rides the leaves; each stored as the built-in of its class.
+    HOST_CLASS_LANES_TYPES = %w[celsius money2(8,2) lapse(1) doc tod celsius[]].freeze
 
     # The `jsonpath` knob's column types (jsonpath.md §1, format v75): a path stored as its canonical text
     # exactly as a json value is (inline, or past the record cap through overflow and LZ4), and an array
@@ -1058,6 +1064,7 @@ module SimGen
       types += %w[i32[]] if @p["gin"].positive?
       types += HOST_LAYOUTS_TYPES if @p["host_layouts"].positive? && db == "main"
       types += HOST_CLASS_RULE_TYPES if @p["host_class_rule"].positive? && db == "main"
+      types += HOST_CLASS_LANES_TYPES if @p["host_class_lanes"].positive? && db == "main"
       types += JSONPATH_TYPES if @p["jsonpath"].positive?
       types += bool_types(db)
       # A bool-heavy table (the `bool` knob): every column a bool, so a leaf holds many rows of bits.
@@ -1146,7 +1153,7 @@ module SimGen
     # `bounded(8)` by their bodies, `tag(3)` and `scaled(4)` by their uses' class keys). A key column (i64 or icase) may be uniquely indexed.
     def create_index
       t = pick_table or return
-      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12) numeric(30,4) time i32[] inet cidr icase step64(10) bounded(8) tag(3) scaled(4) boolean flag].include?(type) }
+      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12) numeric(30,4) time i32[] inet cidr icase step64(10) bounded(8) tag(3) scaled(4) boolean flag celsius money2(8,2) lapse(1) tod].include?(type) }
       return if cols.empty?
 
       col, type, role = @rng.pick(cols)
@@ -1185,6 +1192,7 @@ module SimGen
                        (@p["gin"].positive? ? %w[i32[]] : []) +
                        (@p["host_layouts"].positive? && db_of(t.name) == "main" ? HOST_LAYOUTS_TYPES : []) +
                        (@p["host_class_rule"].positive? && db_of(t.name) == "main" ? HOST_CLASS_RULE_TYPES : []) +
+                       (@p["host_class_lanes"].positive? && db_of(t.name) == "main" ? HOST_CLASS_LANES_TYPES : []) +
                        (@p["jsonpath"].positive? ? JSONPATH_TYPES : []) +
                        bool_types(db_of(t.name)))
       name = "c#{t.cols.length}x#{@next['col'] += 1}"
@@ -1442,6 +1450,15 @@ module SimGen
       when "scaled(4)" then "('#' || ((#{x}) * #{@rng.range(1, 997)} % 19999 - 9999))::scaled"
       when "scaled(12)" then "('#' || ((#{x})::i64 * #{@rng.range(1, 99_999)} - 4000000000))::scaled"
       when "tag(2)[]" then "ARRAY[md5((#{x})::text), NULL, 'a']::tag(2)[]"
+      # The class-lane types (§7 step 6c item 6d), each always valid for a store and read through its
+      # input: a celsius with one decimal, a money2 within its (8,2) typmod (rounded to cents on
+      # assignment), a lapse cut to its precision, a doc, a tod up to 24:00:00, a celsius[] with a NULL.
+      when "celsius" then "(((#{x}) % 2000 - 500)::text || '.' || ((#{x}) % 10)::text)::celsius"
+      when "money2(8,2)" then "(((#{x}) * #{@rng.range(1, 997)} % 1999999 - 999999)::text || '.125')::money2"
+      when "lapse(1)" then "(((#{x}) % 1000)::text || ' hours ' || ((#{x}) % 60)::text || '.37 seconds')::lapse"
+      when "doc" then "('{\"k\": ' || (#{x})::text || ', \"a\": [true, null]}')::doc"
+      when "tod" then "(((#{x}) % 25)::text || ':' || CASE WHEN (#{x}) % 25 = 24 THEN '00:00' ELSE ((#{x}) % 60)::text || ':07.5' END)::tod"
+      when "celsius[]" then "('{' || ((#{x}) % 100)::text || ',NULL}')::celsius[]"
       when "jsonpath" then jsonpath_expr(x)
       when "jsonpath[]" then "ARRAY[#{jsonpath_expr(x)}, NULL, 'strict $ . b [*]'::jsonpath]"
       # A bool (the `bool` knob): NULL every few rows, otherwise a run-length or a scattered pattern.
@@ -1535,6 +1552,13 @@ module SimGen
       when "scaled(4)" then "('#' || (id * #{@rng.range(1, 997)} % 19999 - 9999))::scaled"
       when "scaled(12)" then "('#' || (id::i64 * #{@rng.range(1, 99_999)} - 4000000000))::scaled"
       when "tag(2)[]" then "ARRAY[substr(md5(id::text), 1, 1 + id % 4)]::tag(2)[]"
+      # A class-lane value rewritten through its text (its I/O casts), or replaced.
+      when "celsius" then "((id % 900)::text || '.5')::celsius"
+      when "money2(8,2)" then @rng.chance(500) ? "(#{name}::text || '9')::money2(8,2)" : "((id * #{@rng.range(1, 997)} % 1999999 - 999999)::text || '.995')::money2"
+      when "lapse(1)" then "(#{@rng.range(1, 30)}::text || ' days ' || (id % 60)::text || '.04 seconds')::lapse"
+      when "doc" then "('[' || (id % 1000)::text || ', \"u\"]')::doc"
+      when "tod" then "((id % 24)::text || ':' || (id % 60)::text || ':59.999999')::tod"
+      when "celsius[]" then "('{-' || (id % 100)::text || '.25}')::celsius[]"
       # A path extended through its text (NULL stays NULL), or rewritten; an array appended to or replaced.
       when "jsonpath" then @rng.chance(500) ? "(#{name}::text || '.z')::jsonpath" : jsonpath_expr("id")
       when "jsonpath[]"

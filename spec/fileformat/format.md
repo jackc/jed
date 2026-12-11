@@ -17,12 +17,28 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 82)
+## Version scope (`format_version` 83)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **83** — **host types of the float, decimal, interval and jsonb classes**
+([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 6c item 6d;
+[../design/host-types.md](../design/host-types.md) §2.1, §8). A *Type directory entry* with a
+non-empty component may name class `float32` (5), `float64` (6), `interval` (8), `decimal` (9) or
+`jsonb` (10), through v82 `XX001`; its values are stored, keyed and indexed exactly as the built-in
+type of that class (`f32`, `f64`, `interval`, `decimal` by its variable-width codec — a host
+`decimal`-class column takes no fixed slot — and `jsonb`), so no other byte rule changes. `flags`
+bit 6 (`own_gist`) is valid only on `varbytes` and `bytes` (through v82, invalid on an integer or
+`bool` class). An integer-class host type may carry a stored range (`time_io`'s 0 … 24:00:00, or a
+host's own): a decoded value outside it is `XX001`. No other byte changes: a file with no such type
+is byte-identical to v82 apart from the version byte and the meta CRC. The new goldens are
+`host_class_lanes_table.jed` (the layouts extension's `celsius`, `kelvin`, `money2`, `lapse(1)`,
+`doc`, `tod` and `celsius[]` columns, a composite of two, B-tree indexes over `money2` and `lapse`,
+and constant defaults) and `malformed_host_time_value.jed` (a `tod` value past 24:00:00, `XX001`
+when read).
 
 `format_version` **82** — **kernel aggregate definitions**
 ([../design/builtin-registration.md](../design/builtin-registration.md) §8 item 12 (a)).
@@ -1930,7 +1946,7 @@ and the per-use typmod:
 | `version` | u32 — the type's version; `1` for a preloaded type |
 | `class` | u8 — its layout class's `code` in [layout_classes.toml](../types/layout_classes.toml) (`varbytes` 0, `bool` 1, `int16` 2, `int32` 3, `int64` 4, `float32` 5, `float64` 6, `bytes` 7, `interval` 8, `decimal` 9, `jsonb` 10): a preloaded type's class, or a host type's registered class (the class of its uses without a typmod) |
 | `n` | u8 — **only when `class` is `7` (`bytes`)**: the width, `1 … 255` (`0` is `XX001`); `uuid`'s is `16` |
-| `flags` | u8 — bits 0–4 the kind: `0`, `0x07` (custom equality, order and key) or `0x18` (no equality, no order), on class `varbytes` only (host-types.md §2.3); bit 5 `has_pairs`; bit 6 `own_gist` (the type registers its own GiST opclass; not on an integer or `bool` class); bit 7 reserved, written 0 |
+| `flags` | u8 — bits 0–4 the kind: `0`, `0x07` (custom equality, order and key) or `0x18` (no equality, no order), on class `varbytes` only (host-types.md §2.3); bit 5 `has_pairs`; bit 6 `own_gist` (the type registers its own GiST opclass; only on `varbytes` and `bytes`, v83); bit 7 reserved, written 0 |
 | `pair_count` | u16 — **only when bit 5**: ≥ 1 |
 | per pair (×`pair_count`), ascending by `typmod`: | |
 | &nbsp;&nbsp;`typmod` | i32 — ≥ 0, strictly ascending |
@@ -1956,13 +1972,14 @@ entry and renumbers the types after it, and a commit puts every entry whose byte
 (*Commit*). A catalog naming more than 65 535 scalar types is `0A000` at commit.
 
 A reader rejects as `XX001`: an unknown class code; `n` of `0`; a set bit 7; a kind other than `0`,
-`0x07` or `0x18`, or a non-zero kind on a class other than `varbytes`; bit 6 on an integer or `bool`
-class; pairs on a type with a non-zero kind or bit 6; bit 5 with a zero count; pair typmods negative
-or not strictly ascending; a pair whose class is the entry's class, is not a class a host may claim
-(`varbytes`, `bool`, `int16`, `int32`, `int64`, `bytes(n)`), or is of another lane value than the
+`0x07` or `0x18`, or a non-zero kind on a class other than `varbytes`; bit 6 on a class other than
+`varbytes` and `bytes`; pairs on a type with a non-zero kind or bit 6; bit 5 with a zero count; pair typmods negative
+or not strictly ascending; a pair whose class is the entry's class, is not a class a class rule may
+name (`varbytes`, `int16`, `int32`, `int64`, `bytes(n)`), or is of another lane value than the
 entry's (the integer classes; `varbytes` and `bytes(n)`; `bool`); a pair for a typmod no reference
 uses; an entry no reference uses; trailing bytes; and, for a non-empty component, a name that is not
-a lowercase identifier of at most 63 bytes, a built-in type name, or a class a host may not claim.
+a lowercase identifier of at most 63 bytes or a built-in type name (from v83 a host may claim every
+class).
 
 **Resolution.** On open, before any table, composite type or domain is built, each entry resolves
 by name against the handle's registry, once ([../design/layout-classes.md](../design/layout-classes.md)
@@ -1971,9 +1988,9 @@ id, version, class (and `n`) and kind and GiST flag, its class rule gives each p
 typmod and the entry's class for every other typmod a reference uses, and, if any reference has a
 typmod, it takes one. A preloaded entry is the same check against the running jed's preloaded type.
 Otherwise every use of the entry is **unavailable** (host-types.md §9: a column of it is `XX002` when
-read, the file opens). An empty-component entry whose class a host could not claim (`float32`,
-`float64`, `interval`, `decimal`, `jsonb`) and that does not match makes the open `XX002`, naming the
-type: no host type can stand in for it. A range element (`i32`, `i64`, `decimal`, `timestamp`,
+read, the file opens). Through v82 an empty-component entry whose class a host could not claim
+(`float32`, `float64`, `interval`, `decimal`, `jsonb`) and that did not match made the open
+`XX002`; from v83 every class is claimable, so no entry does. A range element (`i32`, `i64`, `decimal`, `timestamp`,
 `timestamptz`, `date`) whose entry is unavailable also makes the open `XX002`. Availability is decided
 once per entry, per file: a type means the same in every file of a handle, and each attached file
 resolves its own directory (§13.8 item 8).

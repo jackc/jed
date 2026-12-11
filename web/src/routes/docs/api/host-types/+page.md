@@ -81,6 +81,10 @@ storage rule, plan and cost of the built-in type of that class:
 | `int16`, `int32`, `int64` | `i16`, `i32`, `i64` | `int64` / `i64` / `bigint` |
 | `bool` | `boolean` | `bool` / `bool` / `boolean` |
 | `bytes(n)`, `1 ≤ n ≤ 255` | `n` raw bytes (`bytes(16)` is byte-for-byte a `uuid`) | `[]byte` / `Vec<u8>` / `Uint8Array` |
+| `float32`, `float64` (Go so far) | `f32`, `f64` | `float64` |
+| `decimal` (Go so far) | `decimal` | `jed.Decimal` |
+| `interval` (Go so far) | `interval` | `jed.Interval` |
+| `jsonb` (Go so far) | `jsonb` | `jed.JSONNode` |
 
 An integer-class type orders numerically, and a primary-key lookup, range scan or `ORDER BY … LIMIT`
 on it plans and costs as it would on an `i64` key. A `bool`-class type orders false before true and
@@ -107,13 +111,40 @@ its `bytea` casts, and the API still reads and binds it as a uuid, not as a host
 
 <CodeTabs topic="host-type-classes" />
 
+**Float, decimal, interval and jsonb classes (Go so far).** A type of one of these classes holds
+the built-in value of its class and takes everything that value's storage gives the built-in type:
+its bytes, keys, equality and order by value (`1.5 = 1.50`, `-0.0 = 0.0`, `NaN` greatest, an
+interval's 30-day months), hashing, statistics and estimates. It is still its own type: no float,
+`numeric`, interval or JSON operator, function or cast applies to it, only its I/O casts and what
+the host registers. A float or interval class can be indexed `USING gist` for `=`; a `decimal`
+class cannot (as `numeric` cannot), and a `jsonb` class takes no key, B-tree or GIN index (`0A000`).
+It may take a typmod in its own form, but no class rule, typmod input or session input.
+
+| | Go |
+|---|---|
+| float type | `jed.NewHostFloatType(name, component, jed.HostFloat64, input, output)` (or `jed.HostFloat32`, whose values round to binary32), input `func(string) (float64, error)`, output `func(float64) string` |
+| decimal, interval, jsonb type | `jed.NewHostDecimalType(name, component, input, output)` (in `jed.Decimal`), `jed.NewHostIntervalType` (`jed.Interval`), `jed.NewHostJSONBType` (`jed.JSONNode`) |
+| a typmod | `t.WithFloatTypmod(in, out, apply)`, `WithDecimalTypmod`, `WithIntervalTypmod`, `WithJSONBTypmod` |
+| build a value | `t.FloatValue(f)`, `t.DecimalValue(d)`, `t.IntervalValue(iv)`, `t.JSONBValue(n)`, or `jed.HostFloatValue(name, f)`, … |
+| read a value | `v.HostFloat()`, `v.HostDecimal()`, `v.HostInterval()`, `v.HostJSONB()` |
+
+An integer-class type may also register `t.WithStoredRange(func(v int64) bool)`: a value read from
+the file that it rejects is a corrupt file (`XX001`), as a `time` past `24:00:00` is.
+
+<CodeTabs topic="host-class-lanes" />
+
 **A type codec instead of input and output.** A type may take its text input and output from one of
 the named codecs jed's own types register with — `int16_io`, `int32_io`, `int64_io`, `bool_io`,
-`date_io`, `bytea_io`, `uuid_io`, `timestamp_io` and `timestamptz_io` are offered to a host. Its class is the codec's (`date_io` is
+`date_io`, `bytea_io`, `uuid_io`, `timestamp_io` and `timestamptz_io` are offered to a host, and in Go also
+`time_io`, `float32_io`, `float64_io`, `decimal_io`, `interval_io` and `jsonb_io`. Its class is the codec's (`date_io` is
 `int32`), and it reads and writes text exactly as that built-in type does, errors included, but it
 is still its own type: no function, operator or cast of `date` applies to it. An unknown codec is
-`42883` at registration; a codec not offered (a float, `numeric` or `interval` codec) is `0A000`.
-A codec with a precision brings it: a type naming `timestamp_io` takes `(p)` as `timestamp` does. A
+`42883` at registration; a codec not offered (`text_io` or `json_io`, whose output is not defined
+for every byte string) is `0A000`. A codec with a typmod brings it: a type naming `timestamp_io`
+takes `(p)` as `timestamp` does, one naming `decimal_io` `(p,s)` as `numeric` does, and one naming
+`interval_io` a precision `(p)` (a host type name takes no `DAY TO SECOND` qualifier). A type
+naming `time_io` holds `time`'s values up to `24:00:00`, and a stored value past that range is
+read as a corrupt file (`XX001`). A
 type naming `timestamptz_io` reads text without an offset in the session time zone and shows its
 values in it, so, as for `timestamptz`, its input and its cast to text are STABLE.
 

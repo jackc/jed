@@ -39,8 +39,10 @@ func TestEngineCodecsBound(t *testing.T) {
 // EngineCodecs lists exactly the codecs a host may name, in catalog order.
 func TestEngineCodecsEnumeration(t *testing.T) {
 	t.Parallel()
-	want := []string{"int16_io", "int32_io", "int64_io", "bool_io", "decimal_io", "bytea_io", "uuid_io", "timestamp_io",
-		"timestamptz_io", "interval_io", "float32_io", "float64_io", "date_io", "time_io", "jsonb_io"}
+	want := []string{
+		"int16_io", "int32_io", "int64_io", "bool_io", "decimal_io", "bytea_io", "uuid_io", "timestamp_io",
+		"timestamptz_io", "interval_io", "float32_io", "float64_io", "date_io", "time_io", "jsonb_io",
+	}
 	if got := EngineCodecs(); !slices.Equal(got, want) {
 		t.Fatalf("EngineCodecs() = %v, want %v", got, want)
 	}

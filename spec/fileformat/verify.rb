@@ -1181,7 +1181,7 @@ def decode_type_dir_entry(name, body)
         pw = pwb.getbyte(0)
         raise "type #{name}: bytes width 0" if pw.zero?
       end
-      raise "type #{name}: pair class #{pcls} is not one a host may claim" unless
+      raise "type #{name}: pair class #{pcls} is not one a class rule may name" unless
         [HOST_CLASS_VARBYTES, HOST_CLASS_BOOL, HOST_CLASS_BYTES, *HOST_INT_CLASSES.keys].include?(pcls)
       raise "type #{name}: a pair names the entry's class" if [pcls, pw] == [cls, width]
       raise "type #{name}: a pair class of another lane value" if host_lane_value(pcls) != host_lane_value(cls)

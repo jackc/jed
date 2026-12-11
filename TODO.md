@@ -577,7 +577,16 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     a session-reading `stable` input (C2), offering `timestamp_io` and `timestamptz_io` (**done
     in every core** 2026-12-11); **6d**
     host types of the `float32`, `float64`, `decimal`, `interval` and `jsonb` classes (C1) and a
-    stored-range check offering `time_io` (A-3), a format change. _(size: L)_
+    stored-range check offering `time_io` (A-3), format v83 (**Go done** 2026-12-11, Rust and TS
+    remain: they fail verify.rb's v83 and the goldens `host_class_lanes_table.jed` /
+    `malformed_host_time_value.jed`, and skip the `host.class_lanes` files, until they register the
+    layouts types `celsius`, `kelvin`, `money2`, `lapse`, `doc` and `tod`; the `host_cores` gates
+    in layout_classes.toml and kernels.toml go with the port, and the sim's `host_class_lanes` knob
+    turns on in `ddl-churn`). _(size: L)_
+  - [ ] _follow-on:_ GIN over a `jsonb`-class host type (`jsonb_ops` for a host type; `0A000`
+    today, builtin-registration.md §7 step 6c item 6d), and a fixed-width slot for a
+    `decimal`-class host column (its typmod packing recorded in the type directory; a format
+    change).
   - [ ] _follow-on:_ a constant `DEFAULT` on a `time(p)` (and any typmod'd) column keeps its
     unrounded constant, so `ALTER … TYPE` rounds it once as PostgreSQL does (today jed rounds at
     store and again on the type change; ledgered in `types/time_precision.test`). A `time(p)` value
