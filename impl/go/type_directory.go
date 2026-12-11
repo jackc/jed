@@ -730,13 +730,16 @@ func (ld *typeDirLoad) readRangeElement(buf []byte, pos *int) (dataType, error) 
 		}
 		return dataType{}, newError(DataCorrupted, "a range element that is not a range subtype")
 	}
-	if tm != -1 || !s.entry.scalarMember() {
+	// The element is the range's element type, named by its entry (a scalar or a scalarless
+	// built-in, builtin-registration.md §7 step 6c item 5).
+	elem, ok := rangeElemNamed(s.entry.name)
+	if tm != -1 || (!ok && !s.entry.scalarMember()) {
 		return dataType{}, newError(DataCorrupted, "a range element with a type modifier or of no range subtype")
 	}
-	if _, ok := rangeForElement(s.entry.scalar); !ok {
+	if !ok {
 		return dataType{}, newError(DataCorrupted, "type code is not a valid range element subtype")
 	}
-	return scalarT(s.entry.scalar), nil
+	return elem.dataType(), nil
 }
 
 // readSig reads a persisted function signature's type reference (code 26 included): no typmod. A host

@@ -567,7 +567,7 @@ func (db *engine) resolveColdefType(d typeFieldDef) (dataType, error) {
 			return bt, nil
 		}
 		if rdesc, ok := rangeByName(n); ok {
-			return rangeT(scalarT(elementScalar(rdesc))), nil
+			return rangeT(rangeElemOf(rdesc).dataType()), nil
 		}
 		// A domain in a column-definition list is a follow-on (spec/design/domain.md §4).
 		if db.readSnap().domain(n) != nil {
@@ -619,7 +619,12 @@ func recordFieldFits(field, decl dataType) bool {
 	case field.Array != nil || decl.Array != nil:
 		return field.Array != nil && decl.Array != nil && recordFieldFits(*field.Array, *decl.Array)
 	case field.Range != nil || decl.Range != nil:
-		return field.Range != nil && decl.Range != nil && field.Range.Scalar == decl.Range.Scalar
+		if field.Range == nil || decl.Range == nil {
+			return false
+		}
+		fe, fok := rangeElemOfType(*field.Range)
+		de, dok := rangeElemOfType(*decl.Range)
+		return fok && dok && fe == de
 	case field.Comp != nil || decl.Comp != nil:
 		return field.Comp != nil && decl.Comp != nil && field.Comp.Name == decl.Comp.Name
 	case field.Enum != nil || decl.Enum != nil:
@@ -1017,8 +1022,8 @@ func catalogTypeText(ty dataType, dec *decimalTypmod, vlen *uint32, temporal *te
 		return catalogTypeText(*ty.Array, dec, vlen, temporal) + "[]"
 	}
 	if ty.Range != nil {
-		desc, _ := rangeForElement(ty.Range.ScalarTy())
-		return desc.ID
+		elem, _ := rangeElemOfType(*ty.Range)
+		return elem.rangeName()
 	}
 	if ty.Comp != nil {
 		return ty.Comp.Name

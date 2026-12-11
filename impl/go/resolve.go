@@ -1434,8 +1434,8 @@ func bindContainerParam(v Value, ty colType, label string, iz *inputZone) (Value
 		case ty.Elem != nil:
 			return coerceStringToArray(v.str(), *ty.Elem, iz)
 		case ty.RangeElem != nil:
-			desc, _ := rangeForElement(ty.RangeElem.Scalar)
-			rv, err := coerceStringToRange(v.str(), desc, iz)
+			elem, _ := rangeElemOfCol(*ty.RangeElem)
+			rv, err := coerceStringToRange(v.str(), elem.desc(), iz)
 			if err != nil {
 				return Value{}, err
 			}
@@ -1449,16 +1449,16 @@ func bindContainerParam(v Value, ty colType, label string, iz *inputZone) (Value
 		if rv.Empty {
 			return v, nil
 		}
-		lower, err := coerceRangeParamBound(rv.Lower, ty.RangeElem.Scalar, label, iz)
+		elem, _ := rangeElemOfCol(*ty.RangeElem)
+		lower, err := coerceRangeParamBound(rv.Lower, elem, label, iz)
 		if err != nil {
 			return Value{}, err
 		}
-		upper, err := coerceRangeParamBound(rv.Upper, ty.RangeElem.Scalar, label, iz)
+		upper, err := coerceRangeParamBound(rv.Upper, elem, label, iz)
 		if err != nil {
 			return Value{}, err
 		}
-		desc, _ := rangeForElement(ty.RangeElem.Scalar)
-		out, err := finalizeRange(desc, lower, upper, rv.LowerInc, rv.UpperInc)
+		out, err := finalizeRange(elem.desc(), lower, upper, rv.LowerInc, rv.UpperInc)
 		if err != nil {
 			return Value{}, err
 		}
@@ -1469,11 +1469,11 @@ func bindContainerParam(v Value, ty colType, label string, iz *inputZone) (Value
 
 // coerceRangeParamBound coerces a bound range value's finite bound to the element type (nil, an
 // infinite bound, stays nil).
-func coerceRangeParamBound(b *Value, elem scalarType, label string, iz *inputZone) (*Value, error) {
+func coerceRangeParamBound(b *Value, elem rangeElem, label string, iz *inputZone) (*Value, error) {
 	if b == nil {
 		return nil, nil
 	}
-	v, err := storeValue(*b, elem, typmod{}, false, label, iz)
+	v, err := elem.coerce(*b, label, iz)
 	if err != nil {
 		return nil, err
 	}
@@ -2925,16 +2925,12 @@ func adaptStringLiteralToContainer(s *scope, str string, pos srcPos, other resol
 		params.noteInputZone(iz)
 		return valueToRExpr(val), other, true, nil
 	case rtRange:
-		elem, ok := resolvedRangeElementScalar(other.elem)
-		if !ok {
-			return nil, resolvedType{}, false, nil
-		}
-		desc, ok := rangeForElement(elem)
+		elem, ok := rangeElemOfResolved(other.elem)
 		if !ok {
 			return nil, resolvedType{}, false, nil
 		}
 		iz := s.catalog.inputZone()
-		node, rt, err := coerceStringToRangeExpr(str, desc, iz)
+		node, rt, err := coerceStringToRangeExpr(str, elem.desc(), iz)
 		if err != nil {
 			return nil, resolvedType{}, true, positionError(err, pos)
 		}
@@ -2996,11 +2992,11 @@ func containerParamType(s *scope, rt resolvedType) (colType, bool) {
 		}
 		return colType{Elem: &elem}, true
 	case rtRange:
-		es, ok := resolvedRangeElementScalar(rt.elem)
+		es, ok := rangeElemOfResolved(rt.elem)
 		if !ok {
 			return colType{}, false
 		}
-		elem := scalarColType(es)
+		elem := *es.col()
 		return colType{RangeElem: &elem}, true
 	case rtComposite:
 		if !rt.comp.named {
@@ -3714,7 +3710,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				return nil, resolvedType{}, newError(FeatureNotSupported,
 					"a type modifier on a range type is not supported")
 			}
-			elemRT := resolvedTypeOf(elementScalar(desc))
+			elemRT := rangeElemOf(desc).resolved()
 			if in := e.Cast.Inner; in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalText {
 				iz := s.catalog.inputZone()
 				node, rt, err := coerceStringToRangeExpr(in.Literal.Str, desc, iz)
@@ -3726,7 +3722,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			}
 			// A bind parameter cast to a range type takes that type (api.md §5).
 			if e.Cast.Inner.Kind == exprParam {
-				elemCol := scalarColType(elementScalar(desc))
+				elemCol := *rangeElemOf(desc).col()
 				ct := colType{RangeElem: &elemCol}
 				return resolveParamNode(s, e.Cast.Inner, &ct, resolvedType{kind: rtRange, elem: &elemRT}, params)
 			}
@@ -4127,7 +4123,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if e.IsNullOf.Negated {
 			name = "is_not_null"
 		}
-		return mustBindOperator(reservedOf(s).soleKernel(name), rop, nil, scalarNone, scalarNone),
+		return mustBindOperator(reservedOf(s).soleKernel(name), rop, nil, scalarNone, 0),
 			resolvedType{kind: rtBool}, nil
 	case exprIsJson:
 		// The operand must be a character string / json / jsonb (else 42804); a bare string literal
@@ -5733,7 +5729,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 		if b.Op == opOr {
 			name = "or"
 		}
-		return mustBindOperator(reservedOf(s).soleKernel(name), rl, rr, scalarNone, scalarNone), resolvedType{kind: rtBool}, nil
+		return mustBindOperator(reservedOf(s).soleKernel(name), rl, rr, scalarNone, 0), resolvedType{kind: rtBool}, nil
 	}
 }
 
@@ -6545,7 +6541,7 @@ func resolveLike(s *scope, like *likeExpr, ag *aggCtx, params *paramTypes) (*rEx
 	if like.Insensitive {
 		name = "ilike"
 	}
-	node := mustBindOperator(reservedOf(s).soleKernel(name), rl, rr, scalarNone, scalarNone)
+	node := mustBindOperator(reservedOf(s).soleKernel(name), rl, rr, scalarNone, 0)
 	node.negated = like.Negated
 	return node, resolvedType{kind: rtBool}, nil
 }
@@ -6593,7 +6589,7 @@ func resolveRegex(s *scope, rx *regexExpr, ag *aggCtx, params *paramTypes) (*rEx
 		if rx.Insensitive {
 			name = "regex_imatch"
 		}
-		node, err = bindOperator(reservedOf(s).soleKernel(name), rl, rr, scalarNone, scalarNone, s, params)
+		node, err = bindOperator(reservedOf(s).soleKernel(name), rl, rr, scalarNone, 0, s, params)
 	}
 	if err != nil {
 		return nil, resolvedType{}, err
@@ -6635,7 +6631,7 @@ func regexMatchNode(s *scope, rl, rr *rExpr, insensitive, similar bool, params *
 
 // notNode is NOT over a resolved boolean operand: the not row's kernel.
 func notNode(s *scope, operand *rExpr) *rExpr {
-	return mustBindOperator(reservedOf(s).soleKernel("not"), operand, nil, scalarNone, scalarNone)
+	return mustBindOperator(reservedOf(s).soleKernel("not"), operand, nil, scalarNone, 0)
 }
 
 // resolveCastToTime resolves a cast into time, a built-in with no scalar member

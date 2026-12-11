@@ -221,11 +221,8 @@ func evalRangeFunc(fn rangeFunc, vals []Value) (Value, error) {
 // int→decimal / text→temporal adapts), the bounds flags are read (default `[)`; a NULL 3-arg flags →
 // 22000; an invalid flags string → 42601), and finalizeRange produces the canonical value (order-check
 // 22000, canonicalize, empty-normalize).
-func evalRangeCtor(elem scalarType, vals []Value, iz *inputZone) (Value, error) {
-	desc, ok := rangeForElement(elem)
-	if !ok {
-		panic("evalRangeCtor: a range constructor's elem has a range")
-	}
+func evalRangeCtor(elem rangeElem, vals []Value, iz *inputZone) (Value, error) {
+	desc := elem.desc()
 	lower, err := coerceRangeBound(vals[0], elem, iz)
 	if err != nil {
 		return Value{}, err
@@ -259,8 +256,8 @@ func evalRangeCtor(elem scalarType, vals []Value, iz *inputZone) (Value, error) 
 // NULL bound (an infinite bound). Reuses storeValue (the INSERT/UPDATE assignment coercion): an
 // integer range-checks into the element (22003), an int→decimal widens, a text→temporal parses, and a
 // non-assignable value is 42804 (the resolver already screened the common 42883 cases).
-func coerceRangeBound(v Value, elem scalarType, iz *inputZone) (*Value, error) {
-	out, err := storeValue(v, elem, typmod{}, false, "range bound", iz)
+func coerceRangeBound(v Value, elem rangeElem, iz *inputZone) (*Value, error) {
+	out, err := elem.coerce(v, "range bound", iz)
 	if err != nil {
 		return nil, err
 	}
@@ -275,7 +272,7 @@ func coerceRangeBound(v Value, elem scalarType, iz *inputZone) (*Value, error) {
 // operands are ranges; for the element overloads (roContainsElem/roElemContainedBy) the non-range
 // operand is coerced to the range's element type elem (assignment-style, matching the resolver's hint).
 // The boolean kernels live in range.go.
-func evalRangeOp(op rangeOp, l, r Value, elem scalarType, iz *inputZone) (Value, error) {
+func evalRangeOp(op rangeOp, l, r Value, elem rangeElem, iz *inputZone) (Value, error) {
 	if l.kind == ValNull || r.kind == ValNull {
 		return NullValue(), nil
 	}
@@ -283,14 +280,14 @@ func evalRangeOp(op rangeOp, l, r Value, elem scalarType, iz *inputZone) (Value,
 	switch op {
 	// `range @> element`: l is the range, r the element (coerced to the range's element type).
 	case roContainsElem:
-		e, err := storeValue(r, elem, typmod{}, false, "range element", iz)
+		e, err := elem.coerce(r, "range element", iz)
 		if err != nil {
 			return Value{}, err
 		}
 		result = rangeContainsElem(expectRange(l), e)
 	// `element <@ range`: l is the element, r the range.
 	case roElemContainedBy:
-		e, err := storeValue(l, elem, typmod{}, false, "range element", iz)
+		e, err := elem.coerce(l, "range element", iz)
 		if err != nil {
 			return Value{}, err
 		}

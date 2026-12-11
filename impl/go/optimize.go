@@ -218,7 +218,9 @@ func hashJoinKeyableType(ty dataType) bool {
 		return ty.Array.IsBytea() || ty.Array.isScalar() && hashJoinKeyableScalar(ty.Array.Scalar)
 	}
 	if ty.Range != nil {
-		return ty.Range.isScalar() && hashJoinKeyableScalar(ty.Range.Scalar)
+		// Every range element has an equality, so its range keys a hash join.
+		_, ok := rangeElemOfType(*ty.Range)
+		return ok
 	}
 	if ty.hostPath() {
 		// A host type keys by its class: not the jsonb class, which has an equality and no hash form

@@ -827,11 +827,11 @@ func materializeInsertValue(iv insertValue, ty colType, bound []Value, iz *input
 	if ty.RangeElem != nil {
 		// A range column's element is always a scalar; the descriptor (for canonicalization) is
 		// re-derived from it (spec/design/ranges.md §3/§4).
-		es := ty.RangeElem.Scalar
-		desc, ok := rangeForElement(es)
+		elem, ok := rangeElemOfCol(*ty.RangeElem)
 		if !ok {
 			panic("a range column's element always has a range type")
 		}
+		desc := elem.desc()
 		switch {
 		case iv.IsExpr:
 			// Only a top-level slot is a general expression; the caller evaluates it.
@@ -1037,10 +1037,11 @@ func coerceRecordTextToValue(text string, ct colType, iz *inputZone) (Value, err
 			}
 		case f.Type.RangeElem != nil:
 			// A range-typed field: the token is a range text literal (range_in).
-			desc, ok := rangeForElement(f.Type.RangeElem.Scalar)
+			elem, ok := rangeElemOfCol(*f.Type.RangeElem)
 			if !ok {
 				panic("a range field's element always has a range type")
 			}
+			desc := elem.desc()
 			var rv *RangeVal
 			rv, err = coerceStringToRange(*tokens[i], desc, iz)
 			if err == nil {
@@ -1368,11 +1369,15 @@ func encodeTypedKey(ty dataType, value Value, coll *compiledCollation) ([]byte, 
 		return nil, err
 	}
 	if value.kind == ValRange {
-		elem, ok := ty.RangeElement()
+		et, ok := ty.RangeElement()
 		if !ok {
 			return nil, newError(DataCorrupted, "a key value does not match its column type")
 		}
-		return encodeRangeKey(elem.ScalarTy(), value.rangeVal()), nil
+		elem, ok := rangeElemOfType(et)
+		if !ok {
+			return nil, newError(DataCorrupted, "a key value does not match its column type")
+		}
+		return encodeRangeKey(elem, value.rangeVal()), nil
 	}
 	if value.kind == ValArray {
 		if ty.Array == nil {
@@ -1452,7 +1457,11 @@ func encodeColTypeKey(ct colType, value Value, coll *compiledCollation) ([]byte,
 	case ct.Composite:
 		return encodeCompositeKey(ct.Fields, *value.composite())
 	case ct.RangeElem != nil:
-		return encodeRangeKey(ct.RangeElem.Scalar, value.rangeVal()), nil
+		elem, ok := rangeElemOfCol(*ct.RangeElem)
+		if !ok {
+			return nil, newError(DataCorrupted, "a key value does not match its column type")
+		}
+		return encodeRangeKey(elem, value.rangeVal()), nil
 	case ct.Elem != nil:
 		return encodeArrayKey(ct.Elem.Scalar, value.arrayVal(), coll)
 	default:

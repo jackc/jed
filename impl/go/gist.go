@@ -80,7 +80,8 @@ func gistOpclassFor(ty dataType) gistOpclass {
 		return gistOpclass{host: g}
 	}
 	if rt, ok := ty.RangeElement(); ok {
-		return gistOpclass{scalar: false, elem: scalarColType(rt.Scalar)}
+		elem, _ := rangeElemOfType(rt)
+		return gistOpclass{scalar: false, elem: *elem.col()}
 	}
 	return gistOpclass{scalar: true}
 }
@@ -583,8 +584,8 @@ func gistLeafKey(ops []gistOpclass, bound []gistBound, skey []byte) []byte {
 }
 
 // rangeGistLeafKey builds a single-column range_ops leaf-store key (the GX1 convenience).
-func rangeGistLeafKey(elem scalarType, rv *RangeVal, skey []byte) []byte {
-	ops := []gistOpclass{{scalar: false, elem: scalarColType(elem)}}
+func rangeGistLeafKey(elem rangeElem, rv *RangeVal, skey []byte) []byte {
+	ops := []gistOpclass{{scalar: false, elem: *elem.col()}}
 	return gistLeafKey(ops, []gistBound{{rng: rv}}, skey)
 }
 

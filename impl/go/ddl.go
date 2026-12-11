@@ -990,7 +990,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 				return outcome{}, newError(FeatureNotSupported,
 					"a type modifier on a range type is not supported")
 			}
-			colType = rangeT(scalarT(elementScalar(rdesc)))
+			colType = rangeT(rangeElemOf(rdesc).dataType())
 			isRange = true
 		} else if _, ok := builtinTypeNamed(def.TypeName); ok {
 			ty, tm, err := resolveBuiltinDecl(def.TypeName, def.TypeMod)
@@ -4101,7 +4101,7 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 		if def.TypeMod != nil {
 			return catColumn{}, newError(FeatureNotSupported, "a type modifier on a range type is not supported")
 		}
-		ty = rangeT(scalarT(elementScalar(r)))
+		ty = rangeT(rangeElemOf(r).dataType())
 	} else if _, ok := builtinTypeNamed(def.TypeName); ok {
 		bt, tm, err := resolveBuiltinDecl(def.TypeName, def.TypeMod)
 		if err != nil {
@@ -5562,7 +5562,7 @@ func (db *engine) executeCreateType(ct *createType) (outcome, error) {
 				return outcome{}, newError(FeatureNotSupported,
 					"a type modifier on a range type is not supported")
 			}
-			fty = rangeT(scalarT(elementScalar(rdesc)))
+			fty = rangeT(rangeElemOf(rdesc).dataType())
 		} else if ut, ok := db.readSnap().userType(f.TypeName); ok {
 			// A composite or enum field (composite.md §3, enum.md §1); a host field's typmod is its
 			// typmod_in's (host-types.md §2.5).

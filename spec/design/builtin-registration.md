@@ -39,7 +39,8 @@
 > set-returning registrations included (2026-12-11; §7 step 6c item 4 lists the hooks retired and
 > those kept); item 5 (the non-role `scalarType` members retire, no format change) is built in every
 > core for `uuid`, `bytea`, `json`, `jsonb`, `jsonpath` and `time` and in Go for `interval` (2026-12-11; §7 step 6c
-> item 5 inventories each member's uses and what replaced them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
+> item 5 inventories each member's uses and what replaced them), and in Go a range's element is a type, not a scalar
+> (2026-12-11), the move `date`, `timestamp` and `timestamptz` wait on.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
 > safety, estimator facts, commutator and negator), step 2a (the kernel context, non-strict
@@ -2646,6 +2647,30 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         `interval` file probe — qualifiers on columns, a domain, composite fields, arrays and a
         generated column, keys, B-tree, GiST, GIN and expression indexes, `EXCLUDE`, `ANALYZE`,
         aggregates, window `RANGE` offsets, casts and `$N` contexts — against 1e3ecac04).
+
+        *Built (Go): a range's element is a type, not a scalar* (2026-12-11, no format change),
+        the move `date`, `timestamp` and `timestamptz` wait on. A range's element is named by its
+        range — `rangeElem`, the index of its descriptor in `ranges` — and is the built-in type
+        the descriptor names, resolved once by name to its type, column type and resolved type (a
+        scalar today for all six, an entry once its member retires). Every lookup that keyed a
+        descriptor by the element's scalar (`rangeForElement`, `elementScalar`,
+        `rangeNameForElement`, `resolvedRangeElementScalar`) keys it by the element type's name;
+        a reRangeCtor/reRangeOp node, a kernel call and a bound operator carry the `rangeElem`.
+        The value paths read the element's column type: a bound or element operand is coerced
+        through it (`coerceForStore` for an entry, `storeValue` for a scalar), a bound text read
+        by its input, a key bound encoded at its carrier's width; canonicalization reads the
+        bound's value kind (a date's infinity sentinels and finite maximum), not the element
+        scalar. A range read from a file names its element by the slot's entry. The resolver's
+        context hints for a bound or element operand (`resolveRangeCtor`'s argument hint, the
+        `@>`/`<@` element operand, now `reResolveUnder` the element's resolved type) and
+        `rangeBoundAssignable` (by resolved kind) are each member's (a) jobs, which its own
+        retirement moves. Every corpus record, cost, EXPLAIN text, parameter type, error and file
+        byte is unchanged (the 24,800-statement corpus probe and a 150-statement file probe over
+        all six range types — literals, constructors, operators and functions, B-tree, GiST and
+        multicolumn GiST indexes, a range primary key and a three-range one, `EXCLUDE`,
+        `ANALYZE`, casts, domains, composite fields, `json_populate_record`, hash joins, the
+        file reopened — against 1e3ecac04). The lanes are `BenchmarkRange*`
+        (`range_bench_test.go`).
      6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
         whether a type's family binding and inline value form can become registration fields a
         host type may set, or stay the built-ins' with a stated reason.

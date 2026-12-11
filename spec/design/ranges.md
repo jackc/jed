@@ -85,8 +85,10 @@ also structural:
   range-type identity is a bijection on `(subtype, opclass)` and jed ships one opclass per
   subtype, so a structural representation computes the identical identity; the materialization
   is an implementation detail jed need not mirror).
-- The element is constrained to the **six scalar subtypes** in `RANGES` (§1) — *not*
-  `Composite`, `Array`, or another `Range`. The element `Type` resolved for a column lives in
+- The element is constrained to the **six subtypes** in `RANGES` (§1) — *not*
+  `Composite`, `Array`, or another `Range`. A subtype is the built-in type its row names: a
+  scalar, or the entry of a built-in with no scalar member (builtin-registration.md §7 step 6c
+  item 5), so the element is a type, never assumed to be a scalar. The element `Type` resolved for a column lives in
   the column's catalog entry (§3); the `ScalarType` accessors never receive a range.
 - A range **value** is `Value::Range(RangeVal)` (Rust) / a `ValRange` kind holding a pointer
   so the flat Go `Value` stays `==`-comparable — range equality/hashing forced through the
@@ -94,8 +96,8 @@ also structural:
   `{kind:"range", …}` TS arm. The value model is §4.
 
 A `Type::Range(elem)` resolves its element-derived facts — canonical name, discreteness,
-codec, comparator — from the `RANGES` descriptor keyed by the element scalar id, never by
-re-deriving per call.
+codec, comparator — from the `RANGES` descriptor keyed by the element type's canonical name
+(the descriptor's own index once resolved), never by re-deriving per call.
 
 ## 3. Catalog & on-disk format (`format_version` 15)
 

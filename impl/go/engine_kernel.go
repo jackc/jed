@@ -174,7 +174,7 @@ type kernelCall struct {
 	// argument list (arg reads either).
 	ops [2]*rExpr
 	// elem is a range operator's element type, which its node carries (reRangeOp.relem).
-	elem scalarType
+	elem rangeElem
 	// variadic reports a call passing its VARIADIC parameter's array with the VARIADIC keyword.
 	variadic bool
 }
@@ -355,7 +355,7 @@ var engineKernelBinders = func() map[string]kernelBinder {
 		if !ok {
 			panic("BUG: range constructor kernel of no range type " + id)
 		}
-		elem := elementScalar(desc)
+		elem := rangeElemOf(desc)
 		return func(c kernelCall) (*rExpr, error) {
 			return &rExpr{kind: reRangeCtor, relem: elem, sargs: c.args}, nil
 		}

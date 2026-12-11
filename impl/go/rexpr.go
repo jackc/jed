@@ -259,36 +259,14 @@ func rtName(t resolvedType) string {
 	case rtRange:
 		// A range names itself by its element subtype (i32 → i32range — spec/design/ranges.md).
 		if t.elem != nil {
-			if s, ok := resolvedRangeElementScalar(t.elem); ok {
-				if name, ok2 := rangeNameForElement(s); ok2 {
-					return name
-				}
+			if elem, ok := rangeElemOfResolved(t.elem); ok {
+				return elem.rangeName()
 			}
 			return "range<" + rtName(*t.elem) + ">"
 		}
 		return "range"
 	default:
 		return "unknown"
-	}
-}
-
-// resolvedRangeElementScalar returns the scalar element type of a resolved range element. A range's
-// element is always one of the six scalar subtypes; ok is false for anything else (never a valid
-// range). Used to name a range and to build its codec.
-func resolvedRangeElementScalar(elem *resolvedType) (scalarType, bool) {
-	switch elem.kind {
-	case rtInt:
-		return elem.intTy, true
-	case rtDecimal:
-		return scalarDecimal, true
-	case rtTimestamp:
-		return scalarTimestamp, true
-	case rtTimestamptz:
-		return scalarTimestamptz, true
-	case rtDate:
-		return scalarDate, true
-	default:
-		return 0, false
 	}
 }
 
@@ -1360,7 +1338,7 @@ type rExpr struct {
 	// reRangeCtor: the element scalar of the range being built (i32range → i32). The result range type
 	// is recovered from it (a bijection); the bound/flags argument nodes reuse `sargs`. reRangeOp also
 	// uses `relem` — the range's element scalar, for the element-overload coercion at eval.
-	relem scalarType
+	relem rangeElem
 	// reRangeOp: the range boolean operator kernel. Its two operand nodes reuse `sargs`.
 	rop rangeOp
 	// reRangeSetOp: the range set operator kernel (+ union, - difference, * intersection, range_merge).

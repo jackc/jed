@@ -572,10 +572,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     `jsonpath` keep their inline value kinds, and `jsonpath`'s cast rules are its codec's). **Done
     in every core for `time`** (2026-12-11; codec-bound entry properties replace
     `stringLiteralAdaptsTo`). **Go done for `interval`** (2026-12-11; a class carrier
-    `carrierInterval` and a codec typmod input reading a text under its qualifier) and for a range's
-    element as a type; **Rust and TS remain** for both. Then `date`, `timestamp` and `timestamptz`,
-    which waited for a range's element to be a type (now so in Go), in every core, benched on
-    the json (`BenchmarkJSON*`) and datetime (`BenchmarkDatetime*`) lanes.
+    `carrierInterval` and a codec typmod input reading a text under its qualifier); **Rust and TS
+    remain**. A range's element is a type, not a scalar, **in Go** (2026-12-11; `rangeElem`, the
+    enabler for the three below); Rust and TS remain. Then `date`, `timestamp` and `timestamptz` in
+    every core (Go next: each moves its range's context hints and `rangeBoundAssignable` with it),
+    benched on the json (`BenchmarkJSON*`), datetime (`BenchmarkDatetime*`) and range
+    (`BenchmarkRange*`) lanes.
     _(size: L)_
   - [ ] _follow-on:_ a constant `DEFAULT` on a `time(p)` (and any typmod'd) column keeps its
     unrounded constant, so `ALTER … TYPE` rounds it once as PostgreSQL does (today jed rounds at

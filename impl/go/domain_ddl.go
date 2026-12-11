@@ -50,7 +50,7 @@ func (db *engine) resolvePlainType(name string, tm *typeMod, pos srcPos) (dataTy
 		if tm != nil {
 			return dataType{}, typmod{}, newError(FeatureNotSupported, "a type modifier on a range type is not supported")
 		}
-		return rangeT(scalarT(elementScalar(r))), typmod{}, nil
+		return rangeT(rangeElemOf(r).dataType()), typmod{}, nil
 	}
 	if _, ok := builtinTypeNamed(name); ok {
 		return resolveBuiltinDecl(name, tm)

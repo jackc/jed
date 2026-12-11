@@ -1499,11 +1499,11 @@ func coerceStringToComposite(text string, ct *compositeType, catalog *engine, iz
 		case f.Type.Range != nil:
 			// A range-typed field: the token is a range text literal, coerced through range_in — the
 			// same path a bare `'[1,5)'::i32range` cast uses.
-			desc, ok := rangeForElement(f.Type.Range.Scalar)
+			elem, ok := rangeElemOfType(*f.Type.Range)
 			if !ok {
 				panic("a range field's element always has a range type")
 			}
-			node, ty, err := coerceStringToRangeExpr(*tokens[i], desc, iz)
+			node, ty, err := coerceStringToRangeExpr(*tokens[i], elem.desc(), iz)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
@@ -1696,11 +1696,12 @@ func resolveContainerAssignWith(s *scope, colTy dataType, colName string, e expr
 	// the cast and INSERT VALUES paths use).
 	if e.Kind == exprLiteral && e.Literal != nil && e.Literal.Kind == literalText {
 		if colTy.IsRange() {
-			elem, _ := colTy.RangeElement()
-			desc, ok := rangeForElement(elem.Scalar)
+			et, _ := colTy.RangeElement()
+			elem, ok := rangeElemOfType(et)
 			if !ok {
 				panic("a range column's element always has a range type")
 			}
+			desc := elem.desc()
 			iz := s.catalog.inputZone()
 			node, _, err := coerceStringToRangeExpr(e.Literal.Str, desc, iz)
 			params.noteInputZone(iz)
@@ -1822,8 +1823,8 @@ func containerAssignable(rhs, col resolvedType) bool {
 	}
 	switch col.kind {
 	case rtRange:
-		re, rok := resolvedRangeElementScalar(rhs.elem)
-		ce, cok := resolvedRangeElementScalar(col.elem)
+		re, rok := rangeElemOfResolved(rhs.elem)
+		ce, cok := rangeElemOfResolved(col.elem)
 		return rok && cok && re == ce
 	case rtArray:
 		if isNumericKind(rhs.elem.kind) && isNumericKind(col.elem.kind) {
@@ -1854,7 +1855,7 @@ func coerceStringToRangeExpr(text string, desc rangeDesc, iz *inputZone) (*rExpr
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	elemRT := resolvedTypeOf(elementScalar(desc))
+	elemRT := rangeElemOf(desc).resolved()
 	return &rExpr{kind: reConstRange, cRange: val}, resolvedType{kind: rtRange, elem: &elemRT}, nil
 }
 
@@ -1868,12 +1869,12 @@ func coerceStringToRange(text string, desc rangeDesc, iz *inputZone) (*RangeVal,
 	if parsed.empty {
 		return emptyRangeVal(), nil
 	}
-	elem := elementScalar(desc)
+	elem := rangeElemOf(desc)
 	coerceBound := func(b *string) (*Value, error) {
 		if b == nil {
 			return nil, nil
 		}
-		v, err := coerceStringLiteralToValue(*b, elem, iz)
+		v, err := elem.readText(*b, iz)
 		if err != nil {
 			return nil, err
 		}

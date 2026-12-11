@@ -902,22 +902,19 @@ func isRangeCtorName(name string) bool {
 // NULL is an infinite bound (always ok); an integer adapts to an integer (range-checked) or decimal
 // element; a decimal to a decimal element; an already-temporal value to its own element; and a string
 // literal/text to a temporal element (parsed at eval). Anything else is no overload (42883).
-func rangeBoundAssignable(t resolvedType, elem scalarType) bool {
+func rangeBoundAssignable(t resolvedType, elem rangeElem) bool {
+	e := elem.resolved()
 	switch t.kind {
 	case rtNull:
 		return true
 	case rtInt:
-		return elem.IsInteger() || elem.IsDecimal()
+		return e.kind == rtInt || e.kind == rtDecimal
 	case rtDecimal:
-		return elem.IsDecimal()
-	case rtTimestamp:
-		return elem.IsTimestamp()
-	case rtTimestamptz:
-		return elem.IsTimestamptz()
-	case rtDate:
-		return elem.IsDate()
+		return e.kind == rtDecimal
+	case rtTimestamp, rtTimestamptz, rtDate:
+		return e.kind == t.kind
 	case rtText:
-		return elem.IsTimestamp() || elem.IsTimestamptz() || elem.IsDate()
+		return e.kind == rtTimestamp || e.kind == rtTimestamptz || e.kind == rtDate
 	default:
 		return false
 	}
@@ -939,7 +936,8 @@ func resolveRangeCtor(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	if !ok {
 		panic("resolveRangeCtor: isRangeCtorName gated the call")
 	}
-	elem := elementScalar(desc)
+	elem := rangeElemOf(desc)
+	hint, _ := elem.hint()
 	// Only the 2-arg (lo, hi) and 3-arg (lo, hi, bounds) overloads exist.
 	if len(fc.Args) != 2 && len(fc.Args) != 3 {
 		return nil, resolvedType{}, noFuncOverload(name)
@@ -949,7 +947,7 @@ func resolveRangeCtor(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		if i < 2 {
 			// A bound: offer the element scalar as the literal-adaptation hint, then check the
 			// resolved type is assignable to the element (else no overload).
-			r, t, err := resolveArg(s, *fc.Args[i], &elem, ag, params)
+			r, t, err := resolveArg(s, *fc.Args[i], &hint, ag, params)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
@@ -971,7 +969,7 @@ func resolveRangeCtor(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 			rargs[i] = r
 		}
 	}
-	elemRT := resolvedTypeOf(elem)
+	elemRT := elem.resolved()
 	return &rExpr{kind: reRangeCtor, relem: elem, sargs: rargs},
 		resolvedType{kind: rtRange, elem: &elemRT}, nil
 }
@@ -1264,8 +1262,8 @@ func resolveSetOp(s *scope, op binaryOp, lhs, rhs exprNode, ag *aggCtx, params *
 // rangeOpNode is the node of range operator op over the reserved operator whose pseudo-types are f0,
 // f1 (range × range, or one of `@>` / `<@`'s element overloads), bound over a range of elem
 // (builtin-registration.md §7 step 6c item 3).
-func rangeOpNode(s *scope, op binaryOp, f0, f1 string, rl, rr *rExpr, elem scalarType) *rExpr {
-	er := resolvedTypeOf(elem)
+func rangeOpNode(s *scope, op binaryOp, f0, f1 string, rl, rr *rExpr, elem rangeElem) *rExpr {
+	er := elem.resolved()
 	rng := resolvedType{kind: rtRange, elem: &er}
 	a, b := rng, rng
 	if f0 == "anyelement" {
@@ -1290,23 +1288,23 @@ func resolveRangeOp(s *scope, op binaryOp, lhs, rhs exprNode, fl, fr firstPass, 
 	switch {
 	// range × range (or a bare NULL on one side, taken as a NULL range): the elements must match.
 	case lt.kind == rtRange && rt.kind == rtRange:
-		le, _ := resolvedRangeElementScalar(lt.elem)
-		re, _ := resolvedRangeElementScalar(rt.elem)
+		le, _ := rangeElemOfResolved(lt.elem)
+		re, _ := rangeElemOfResolved(rt.elem)
 		if le != re {
 			return nil, resolvedType{}, noSetOpOverload()
 		}
 		return rangeOpNode(s, op, "anyrange", "anyrange", rl, rr, le), resolvedType{kind: rtBool}, nil
 	case lt.kind == rtRange && rt.kind == rtNull:
-		elem, _ := resolvedRangeElementScalar(lt.elem)
+		elem, _ := rangeElemOfResolved(lt.elem)
 		return rangeOpNode(s, op, "anyrange", "anyrange", rl, rr, elem), resolvedType{kind: rtBool}, nil
 	case lt.kind == rtNull && rt.kind == rtRange:
-		elem, _ := resolvedRangeElementScalar(rt.elem)
+		elem, _ := rangeElemOfResolved(rt.elem)
 		return rangeOpNode(s, op, "anyrange", "anyrange", rl, rr, elem), resolvedType{kind: rtBool}, nil
 	// `range @> element` — the element overload of `@>` (the only operator with one). Re-resolve the
 	// right operand with the range's element as the hint, then check it is assignable.
 	case lt.kind == rtRange && op == opContains:
-		elem, _ := resolvedRangeElementScalar(lt.elem)
-		reNode, reTy, err := reResolve(s, rhs, &elem, fr, ag, params)
+		elem, _ := rangeElemOfResolved(lt.elem)
+		reNode, reTy, err := reResolveUnder(s, rhs, elem.resolved(), fr, ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -1316,8 +1314,8 @@ func resolveRangeOp(s *scope, op binaryOp, lhs, rhs exprNode, fl, fr firstPass, 
 		return rangeOpNode(s, op, "anyrange", "anyelement", rl, reNode, elem), resolvedType{kind: rtBool}, nil
 	// `element <@ range` — the element overload of `<@`.
 	case rt.kind == rtRange && op == opContainedBy:
-		elem, _ := resolvedRangeElementScalar(rt.elem)
-		leNode, leTy, err := reResolve(s, lhs, &elem, fl, ag, params)
+		elem, _ := rangeElemOfResolved(rt.elem)
+		leNode, leTy, err := reResolveUnder(s, lhs, elem.resolved(), fl, ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}

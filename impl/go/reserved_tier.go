@@ -503,13 +503,13 @@ func (t *reservedTier) soleKernel(name string) *rowKernel {
 // at the call's result type (scalarNone when the node carries none), as a registration naming the
 // kernel would be bound: the operator's own node (builtin-registration.md §7 step 6c item 1 (b)).
 // elem is a range operator's element type.
-func bindOperator(rk *rowKernel, lhs, rhs *rExpr, result, elem scalarType, s *scope, params *paramTypes) (*rExpr, error) {
+func bindOperator(rk *rowKernel, lhs, rhs *rExpr, result scalarType, elem rangeElem, s *scope, params *paramTypes) (*rExpr, error) {
 	return rk.bind(kernelCall{k: rk.kernel, ops: [2]*rExpr{lhs, rhs}, result: result, elem: elem, s: s, params: params})
 }
 
 // mustBindOperator is bindOperator for a kernel whose binder cannot fail (every operator kernel but
 // the regular-expression matches).
-func mustBindOperator(rk *rowKernel, lhs, rhs *rExpr, result, elem scalarType) *rExpr {
+func mustBindOperator(rk *rowKernel, lhs, rhs *rExpr, result scalarType, elem rangeElem) *rExpr {
 	node, err := bindOperator(rk, lhs, rhs, result, elem, nil, nil)
 	if err != nil {
 		panic("BUG: operator kernel " + rk.kernel.name + " failed to bind: " + err.Error())

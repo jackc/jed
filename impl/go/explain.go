@@ -1692,8 +1692,7 @@ func renderRExpr(e *rExpr) string {
 	case reRegexFunc:
 		return explainExprCall(explainRegexFunc(e.rxFunc), e.sargs)
 	case reRangeCtor:
-		name, _ := rangeNameForElement(e.relem)
-		return explainExprCall(name, e.sargs)
+		return explainExprCall(e.relem.rangeName(), e.sargs)
 	case reRangeOp:
 		return explainExprCall("range_"+explainRangeOp(e.rop), e.sargs)
 	case reRangeSetOp:

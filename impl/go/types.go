@@ -644,8 +644,8 @@ func (t dataType) CanonicalName() string {
 	}
 	if t.Range != nil {
 		// A range's canonical name comes from ranges.toml keyed by the element (i32 → i32range).
-		if name, ok := rangeNameForElement(t.Range.Scalar); ok {
-			return name
+		if elem, ok := rangeElemOfType(*t.Range); ok {
+			return elem.rangeName()
 		}
 		return "range<" + t.Range.CanonicalName() + ">"
 	}

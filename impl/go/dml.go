@@ -386,7 +386,8 @@ func gistEntries(columns []catColumn, cols []int, storageKey []byte, row storedR
 		}
 		if rt, ok := col.Type.RangeElement(); ok {
 			// range_ops: the row range's value-codec bytes.
-			ops[i] = gistOpclass{scalar: false, elem: scalarColType(rt.Scalar)}
+			elem, _ := rangeElemOfType(rt)
+			ops[i] = gistOpclass{scalar: false, elem: *elem.col()}
 			bound[i] = gistBound{rng: v.rangeVal()}
 			continue
 		}

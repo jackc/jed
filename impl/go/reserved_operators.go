@@ -206,7 +206,7 @@ func distinctOperatorNode(s *scope, name string, negated bool, rl *rExpr, lt res
 	if m == operatorMatched && (!resolvedTypeEqual(a, b) || resolvedTypeEqual(ch.at[0], a)) {
 		for _, o := range t.byName[name] {
 			if rk := o.kernelAt(ch.at[:]); rk != nil {
-				return mustBindOperator(rk, rl, rr, scalarNone, scalarNone)
+				return mustBindOperator(rk, rl, rr, scalarNone, 0)
 			}
 		}
 	}
@@ -220,10 +220,10 @@ func distinctOperatorNode(s *scope, name string, negated bool, rl *rExpr, lt res
 func bindReservedOperator(ch operatorChoice, rl, rr *rExpr) (*rExpr, resolvedType) {
 	k := ch.fn.ekernel
 	result, ty := scalarNone, ch.at[0]
-	elem := scalarNone
+	var elem rangeElem
 	for _, a := range ch.at {
 		if a.kind == rtRange {
-			elem, _ = resolvedRangeElementScalar(a.elem)
+			elem, _ = rangeElemOfResolved(a.elem)
 			ty = a
 			break
 		}

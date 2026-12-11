@@ -31,7 +31,7 @@ func i32rangeVal(lo, hi *int64) *RangeVal {
 func TestEncodeRangeKeyI32ByteExact(t *testing.T) {
 	t.Parallel()
 	p := func(n int64) *int64 { return &n }
-	enc := func(rv *RangeVal) string { return hex.EncodeToString(encodeRangeKey(scalarInt32, rv)) }
+	enc := func(rv *RangeVal) string { return hex.EncodeToString(encodeRangeKey(testRangeElem("i32"), rv)) }
 	if got := enc(emptyRangeVal()); got != "00" {
 		t.Fatalf("empty: got %s want 00", got)
 	}
@@ -65,8 +65,8 @@ func TestEncodeRangeKeyOrderPreserving(t *testing.T) {
 		i32rangeVal(p(2), nil), // [2,)
 	}
 	for i := 1; i < len(ranges); i++ {
-		a := encodeRangeKey(scalarInt32, ranges[i-1])
-		b := encodeRangeKey(scalarInt32, ranges[i])
+		a := encodeRangeKey(testRangeElem("i32"), ranges[i-1])
+		b := encodeRangeKey(testRangeElem("i32"), ranges[i])
 		if bytes.Compare(a, b) >= 0 {
 			t.Fatalf("keys not strictly ascending at %d: %x !< %x", i, a, b)
 		}
@@ -82,7 +82,7 @@ func TestEncodeRangeKeyInclusivityAndScale(t *testing.T) {
 	numr := func(lo, hi *Value, loInc, hiInc bool) *RangeVal {
 		return &RangeVal{Lower: lo, Upper: hi, LowerInc: loInc, UpperInc: hiInc}
 	}
-	encN := func(rv *RangeVal) []byte { return encodeRangeKey(scalarDecimal, rv) }
+	encN := func(rv *RangeVal) []byte { return encodeRangeKey(testRangeElem("decimal"), rv) }
 	one, two := dec("1", 0), dec("2", 0)
 	// [1,2) < (1,2)  (inclusive lower before exclusive lower)
 	if bytes.Compare(encN(numr(one, two, true, false)), encN(numr(one, two, false, false))) >= 0 {
@@ -98,4 +98,13 @@ func TestEncodeRangeKeyInclusivityAndScale(t *testing.T) {
 	if !bytes.Equal(a, b) {
 		t.Fatalf("scale-equal bounds must share a key: %x != %x", a, b)
 	}
+}
+
+// testRangeElem is the range element named name (i32 → i32range's).
+func testRangeElem(name string) rangeElem {
+	elem, ok := rangeElemNamed(name)
+	if !ok {
+		panic("no range over " + name)
+	}
+	return elem
 }

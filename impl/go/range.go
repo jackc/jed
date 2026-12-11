@@ -3,6 +3,7 @@ package jed
 import (
 	"math"
 	"strings"
+	"sync"
 )
 
 // Range types (spec/design/ranges.md): the six built-in PostgreSQL range types as a structural
@@ -29,38 +30,151 @@ func rangeByName(name string) (rangeDesc, bool) {
 	return rangeDesc{}, false
 }
 
-// rangeNameForElement returns the canonical range type name for an element scalar (i32 → i32range),
-// or ("", false) if the element has no built-in range type. Inverse of elementScalar; used to name
-// a Type.Range for output.
-func rangeNameForElement(elem scalarType) (string, bool) {
-	ename := elem.CanonicalName()
-	for _, r := range ranges {
-		if r.Element == ename {
-			return r.ID, true
-		}
-	}
-	return "", false
+// rangeElem names a range's element by its range: the index of the range's descriptor in ranges
+// (ranges.toml order). The element is the built-in type its descriptor names — a scalar, or the
+// entry of a built-in with no scalar member — so no path keys a range by an element scalar
+// (builtin-registration.md §7 step 6c item 5).
+type rangeElem uint8
+
+// rangeElemInfo is a range element's type in each of its forms.
+type rangeElemInfo struct {
+	dt  dataType
+	col colType
+	rt  resolvedType
 }
 
-// elementScalar returns the element scalar type of a range descriptor (i32range → i32). The
-// descriptor's Element is always a valid scalar id, so the lookup never fails.
-func elementScalar(desc rangeDesc) scalarType {
-	s, _ := scalarTypeFromName(desc.Element)
-	return s
+var (
+	rangeElemOnce  sync.Once
+	rangeElemInfos []rangeElemInfo
+)
+
+// rangeElemTable resolves each range's element type once, by its descriptor's name.
+func rangeElemTable() []rangeElemInfo {
+	rangeElemOnce.Do(func() {
+		infos := make([]rangeElemInfo, len(ranges))
+		for i, r := range ranges {
+			dt, ok := builtinTypeNamed(r.Element)
+			if !ok {
+				panic("BUG: a range element that names no built-in: " + r.Element)
+			}
+			col := scalarColType(dt.Scalar)
+			if dt.Host != nil {
+				col = hostColType(dt.Host.entry)
+			}
+			infos[i] = rangeElemInfo{dt: dt, col: col, rt: resolvedOfParamType(col)}
+		}
+		rangeElemInfos = infos
+	})
+	return rangeElemInfos
 }
 
-// rangeForElement returns the range descriptor whose element is elem (i32 → the i32range descriptor)
-// and true, or (zero, false) if the scalar has no built-in range type. Used by the storage/codec
-// paths that hold a resolved element ScalarType (a range column's RangeElem) and need the descriptor's
-// discreteness / canonicalization rule.
-func rangeForElement(elem scalarType) (rangeDesc, bool) {
-	ename := elem.CanonicalName()
-	for _, r := range ranges {
-		if r.Element == ename {
-			return r, true
+// coerce coerces v to the element assignment-style (storeValue's coercions: an integer range-checks,
+// an int→decimal widens, a text→temporal parses; label names the value in an error).
+func (r rangeElem) coerce(v Value, label string, iz *inputZone) (Value, error) {
+	c := r.col()
+	if c.Host == nil {
+		return storeValue(v, c.Scalar, typmod{}, false, label, iz)
+	}
+	return coerceForStore(v, *c, typmod{}, false, label, iz)
+}
+
+// readText reads a range literal's bound text as an element value.
+func (r rangeElem) readText(text string, iz *inputZone) (Value, error) {
+	c := r.col()
+	if c.Host == nil {
+		return coerceStringLiteralToValue(text, c.Scalar, iz)
+	}
+	return storeHost(TextValue(text), c.Host, false, "range bound", iz)
+}
+
+// hint is the scalar context a range's element offers a bound or element operand (a literal or $N
+// adapts to it); ok=false for an element with no scalar member.
+func (r rangeElem) hint() (scalarType, bool) {
+	c := r.col()
+	return c.Scalar, c.Host == nil
+}
+
+// desc is the element's range descriptor.
+func (r rangeElem) desc() rangeDesc { return ranges[r] }
+
+// name is the element type's canonical name (i32range → i32).
+func (r rangeElem) name() string { return ranges[r].Element }
+
+// rangeName is the range type's canonical name (i32 → i32range).
+func (r rangeElem) rangeName() string { return ranges[r].ID }
+
+// dataType is the element's type (i32range → i32).
+func (r rangeElem) dataType() dataType { return rangeElemTable()[r].dt }
+
+// col is the element's column type: the type each bound is coerced to, stored and decoded as.
+func (r rangeElem) col() *colType { return &rangeElemTable()[r].col }
+
+// resolved is the element's resolved type.
+func (r rangeElem) resolved() resolvedType { return rangeElemTable()[r].rt }
+
+// rangeElemOf is the element of the range desc describes.
+func rangeElemOf(desc rangeDesc) rangeElem {
+	for i, r := range ranges {
+		if r.ID == desc.ID {
+			return rangeElem(i)
 		}
 	}
-	return rangeDesc{}, false
+	panic("BUG: a range descriptor not in ranges: " + desc.ID)
+}
+
+// rangeElemNamed is the range element whose type's canonical name is name, ok=false when no range
+// has that element.
+func rangeElemNamed(name string) (rangeElem, bool) {
+	for i, r := range ranges {
+		if r.Element == name {
+			return rangeElem(i), true
+		}
+	}
+	return 0, false
+}
+
+// rangeElemOfType is the range element of type t (i32 → i32range's), ok=false when t has no range.
+func rangeElemOfType(t dataType) (rangeElem, bool) {
+	switch {
+	case t.Host != nil:
+		if t.Host.entry == nil {
+			return 0, false
+		}
+		return rangeElemNamed(t.Host.entry.name)
+	case t.Comp != nil || t.Array != nil || t.Range != nil || t.Record != nil || t.Enum != nil:
+		return 0, false
+	}
+	return rangeElemNamed(t.Scalar.CanonicalName())
+}
+
+// rangeElemOfCol is the range element of column type ct, ok=false when ct has no range.
+func rangeElemOfCol(ct colType) (rangeElem, bool) {
+	switch {
+	case ct.Composite || ct.Elem != nil || ct.RangeElem != nil || ct.Enum != nil:
+		return 0, false
+	case ct.Host != nil:
+		return rangeElemNamed(ct.Host.name)
+	}
+	return rangeElemNamed(ct.Scalar.CanonicalName())
+}
+
+// rangeElemOfResolved is the range element of resolved type t, ok=false when t has no range.
+func rangeElemOfResolved(t *resolvedType) (rangeElem, bool) {
+	switch t.kind {
+	case rtHost:
+		return rangeElemNamed(t.host.name)
+	case rtInt:
+		return rangeElemNamed(t.intTy.CanonicalName())
+	case rtDecimal:
+		return rangeElemNamed(scalarDecimal.CanonicalName())
+	case rtTimestamp:
+		return rangeElemNamed(scalarTimestamp.CanonicalName())
+	case rtTimestamptz:
+		return rangeElemNamed(scalarTimestamptz.CanonicalName())
+	case rtDate:
+		return rangeElemNamed(scalarDate.CanonicalName())
+	}
+	return 0, false
 }
 
 // --- text input ------------------------------------------------------------
@@ -205,19 +319,19 @@ func rangeElemCmp(a, b Value) int {
 	}
 }
 
-// elemMaxFinite returns the inclusive maximum finite value a discrete element's underlying integer
-// may hold (canonicalization steps up by one; exceeding traps 22003). For date, i32::MAX is the
-// +infinity sentinel, so the finite max is one below it.
-func elemMaxFinite(elem scalarType) int64 {
-	switch elem {
-	case scalarInt16:
-		return math.MaxInt16
-	case scalarInt32:
-		return math.MaxInt32
-	case scalarInt64:
-		return math.MaxInt64
-	case scalarDate:
+// elemMaxFinite returns the inclusive maximum finite value a discrete bound v's underlying integer
+// may hold (canonicalization steps up by one; exceeding traps 22003): its element class's integer
+// maximum, read from the element's carrier width. For a date, i32::MAX is the +infinity sentinel,
+// so the finite max is one below it.
+func elemMaxFinite(v Value, elem rangeElem) int64 {
+	if v.kind == ValDate {
 		return math.MaxInt32 - 1
+	}
+	switch elem.col().Scalar.WidthBytes() {
+	case 2:
+		return math.MaxInt16
+	case 4:
+		return math.MaxInt32
 	default:
 		return math.MaxInt64
 	}
@@ -226,17 +340,17 @@ func elemMaxFinite(elem scalarType) int64 {
 // isInfiniteDateBound reports whether a discrete bound value is the date ±infinity sentinel
 // (dateNegInfinity / datePosInfinity). PG's daterange_canonical skips such a bound: it keeps the
 // inclusivity it was given rather than stepping the sentinel (ranges.md §4).
-func isInfiniteDateBound(v Value, elem scalarType) bool {
-	return elem == scalarDate && (v.num == int64(dateNegInfinity) || v.num == int64(datePosInfinity))
+func isInfiniteDateBound(v Value) bool {
+	return v.kind == ValDate && (v.num == int64(dateNegInfinity) || v.num == int64(datePosInfinity))
 }
 
 // incrementDiscrete steps a discrete bound value up by one unit (the canonicalization +1): an
 // integer +1 or a date +1 day. A step past the element domain traps 22003.
-func incrementDiscrete(v Value, elem scalarType) (Value, error) {
-	max := elemMaxFinite(elem)
+func incrementDiscrete(v Value, elem rangeElem) (Value, error) {
+	max := elemMaxFinite(v, elem)
 	if v.num >= max {
 		return Value{}, newError(NumericValueOutOfRange,
-			"value out of range for type "+elem.CanonicalName()).withDataType(elem.CanonicalName())
+			"value out of range for type "+elem.name()).withDataType(elem.name())
 	}
 	out := v
 	out.num = v.num + 1
@@ -248,7 +362,7 @@ func incrementDiscrete(v Value, elem scalarType) (Value, error) {
 // step past the domain), and empty normalization (lower == upper not-both-inclusive → empty). A nil
 // bound is infinite.
 func finalizeRange(desc rangeDesc, lower, upper *Value, lowerInc, upperInc bool) (*RangeVal, error) {
-	elem := elementScalar(desc)
+	elem := rangeElemOf(desc)
 	// Order check: two finite bounds must be lower ≤ upper.
 	if lower != nil && upper != nil && rangeElemCmp(*lower, *upper) > 0 {
 		return nil, newError(DataException,
@@ -258,7 +372,7 @@ func finalizeRange(desc rangeDesc, lower, upper *Value, lowerInc, upperInc bool)
 		// Canonical `[)`: an exclusive finite lower steps up to inclusive; an inclusive finite upper
 		// steps up to exclusive. Infinite bounds stay exclusive.
 		switch {
-		case lower != nil && !lowerInc && !isInfiniteDateBound(*lower, elem):
+		case lower != nil && !lowerInc && !isInfiniteDateBound(*lower):
 			nv, err := incrementDiscrete(*lower, elem)
 			if err != nil {
 				return nil, err
@@ -269,7 +383,7 @@ func finalizeRange(desc rangeDesc, lower, upper *Value, lowerInc, upperInc bool)
 			lowerInc = false
 		}
 		switch {
-		case upper != nil && upperInc && !isInfiniteDateBound(*upper, elem):
+		case upper != nil && upperInc && !isInfiniteDateBound(*upper):
 			nv, err := incrementDiscrete(*upper, elem)
 			if err != nil {
 				return nil, err
@@ -420,9 +534,9 @@ func cmpBounds(v1 *Value, inc1 bool, lower1 bool, v2 *Value, inc2 bool, lower2 b
 // rangeTotalCmp: a leading empty/non-empty discriminator (0x00 empty sorts first, 0x01 non-empty),
 // then the lower bound, then the upper bound. Each bound is either a single infinity marker (0x00 =
 // −∞ on the lower side, 0x02 = +∞ on the upper — ordered −∞ < finite < +∞) or 0x01 ‖ the element's
-// own order-preserving key ‖ an inclusivity byte. elem names the element scalar (the integer codec
-// needs the width). Keys never round-trip (the row body holds the full value), so this need only sort.
-func encodeRangeKey(elem scalarType, rv *RangeVal) []byte {
+// own order-preserving key ‖ an inclusivity byte. elem names the element (the integer codec needs its
+// carrier's width). Keys never round-trip (the row body holds the full value), so this need only sort.
+func encodeRangeKey(elem rangeElem, rv *RangeVal) []byte {
 	if rv.Empty {
 		return []byte{0x00} // the empty range sorts below every non-empty one; this is its whole key
 	}
@@ -437,7 +551,7 @@ func encodeRangeKey(elem scalarType, rv *RangeVal) []byte {
 // inclusivity tie-break (PG range_cmp_bounds): on the LOWER side an inclusive bound sorts before an
 // exclusive one, on the UPPER side an exclusive bound sorts before an inclusive one — i.e. the byte
 // is 0x00 when inc == isLower, else 0x01.
-func pushRangeBound(out []byte, elem scalarType, v *Value, inc bool, isLower bool) []byte {
+func pushRangeBound(out []byte, elem rangeElem, v *Value, inc bool, isLower bool) []byte {
 	if v == nil {
 		if isLower {
 			return append(out, 0x00)
@@ -453,13 +567,14 @@ func pushRangeBound(out []byte, elem scalarType, v *Value, inc bool, isLower boo
 }
 
 // encodeRangeElem encodes one range bound value's element key. A range element is one of the six
-// scalar subtypes (i32/i64/decimal/date/timestamp/timestamptz); the decimal stores its value in Dec
-// (decimal-order-preserving, §2.5), the rest in Int via the int-be-signflip / day / instant codec.
-func encodeRangeElem(elem scalarType, v Value) []byte {
+// subtypes (i32/i64/decimal/date/timestamp/timestamptz); the decimal stores its value in Dec
+// (decimal-order-preserving, §2.5), the rest in Int via the int-be-signflip / day / instant codec at
+// the element carrier's width.
+func encodeRangeElem(elem rangeElem, v Value) []byte {
 	if v.kind == ValDecimal {
 		return v.decimal().encodeKey()
 	}
-	return encodeInt(elem, v.num)
+	return encodeInt(elem.col().Scalar, v.num)
 }
 
 // --- boolean operators (RF3, spec/design/range-functions.md §3) -------------

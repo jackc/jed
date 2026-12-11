@@ -159,7 +159,7 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 			if gset.keyCols[0]-rel.offset != len(store.colTypes) {
 				return false
 			}
-			if st, ok := resolvedRangeElementScalar(&plan.groupExprTypes[0]); !ok || !st.classInteger() || !discardSafe(plan.groupExprs[0]) {
+			if !integerLaneResult(plan.groupExprTypes[0]) || !discardSafe(plan.groupExprs[0]) {
 				return false
 			}
 			break
@@ -1695,4 +1695,17 @@ func (db *engine) laneGroupFinish(spill *laneGroupSpill, specs []aggSpec, own *b
 	spill.keys.close()
 	spill.groups.close()
 	return output, nil
+}
+
+// integerLaneResult reports whether an expression key's result is of an integer layout class with a
+// scalar member (an integer, date, timestamp or timestamptz), whose int64 bucket the integer GROUP BY
+// lane keys by.
+func integerLaneResult(t resolvedType) bool {
+	switch t.kind {
+	case rtInt:
+		return t.intTy.classInteger()
+	case rtDate, rtTimestamp, rtTimestamptz:
+		return true
+	}
+	return false
 }

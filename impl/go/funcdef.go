@@ -325,7 +325,7 @@ func (s *snapshot) funcType(text string) (funcBoundType, error) {
 	} else if bt, ok := builtinTypeNamed(base); ok {
 		dt = bt
 	} else if r, ok := rangeByName(base); ok {
-		dt = rangeT(scalarT(elementScalar(r)))
+		dt = rangeT(rangeElemOf(r).dataType())
 	} else if ut, ok := s.userType(base); ok {
 		dt = ut
 	} else if t, ok := s.table(base); ok && !array {

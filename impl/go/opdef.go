@@ -1151,11 +1151,12 @@ func (s *snapshot) parseDefText(t defType, text string) (Value, error) {
 	}
 	iz := &inputZone{zone: zoneRef{Fixed: true}}
 	if t.b.dt.IsRange() {
-		elem, _ := t.b.dt.RangeElement()
-		desc, ok := rangeForElement(elem.Scalar)
+		et, _ := t.b.dt.RangeElement()
+		elem, ok := rangeElemOfType(et)
 		if !ok {
 			return Value{}, newError(FeatureNotSupported, "an initial condition of type "+t.sp+" is not supported")
 		}
+		desc := elem.desc()
 		node, _, err := coerceStringToRangeExpr(text, desc, iz)
 		if err != nil {
 			return Value{}, err
