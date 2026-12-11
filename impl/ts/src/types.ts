@@ -902,6 +902,14 @@ export function hostLayoutCarrier(l: HostLayout): ScalarType {
       return "jsonbcarrier";
     case "interval":
       return "intervalcarrier";
+    // A float or decimal class's carrier is its built-in type (builtin-registration.md §7 step 6c
+    // item 6d).
+    case "float32":
+      return "f32";
+    case "float64":
+      return "f64";
+    case "decimal":
+      return "decimal";
     default:
       return "varbytes";
   }
@@ -924,8 +932,13 @@ export function hostKeyScalar(l: HostLayout): ScalarType {
     case "bytes":
       return l.width === CARRIER_BYTES_WIDTH ? "bytes" : "varbytes";
     case "interval":
-      // The interval class's carrier: its one type's key (no host claims the class).
-      return "intervalcarrier";
+    case "float32":
+    case "float64":
+    case "decimal":
+    case "jsonb":
+      // A float, decimal, interval or jsonb class's carrier: the key of the built-in type of the
+      // class (builtin-registration.md §7 step 6c item 6d).
+      return hostLayoutCarrier(l);
     default:
       return "varbytes";
   }
@@ -950,6 +963,11 @@ export function typePeelWidth(t: Type): number {
         return t.layout.width;
       case "interval":
         return classKeyWidth("intervalcarrier");
+      // A float class's key width is its built-in's (builtin-registration.md §7 step 6c item 6d).
+      case "float32":
+        return classKeyWidth("f32");
+      case "float64":
+        return classKeyWidth("f64");
       default:
         return 0;
     }

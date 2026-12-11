@@ -1130,6 +1130,9 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // Host typmod-aware and session-reading inputs (builtin-registration.md §7 step 6c item 6c).
   "host.typmod_input",
   "host.session_input",
+  // Host types of the float, decimal, interval and jsonb classes (builtin-registration.md §7 step 6c
+  // item 6d).
+  "host.class_lanes",
   // Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
   "host.lane_kernels",
   // Host aggregates (extensibility.md §4.2.3).
@@ -1348,19 +1351,48 @@ export type {
 // Host types (spec/design/host-types.md): a host-registered scalar type, its casts, operators and GiST
 // operator class (EnvironmentBuilder.registerType / registerCast / registerOperator /
 // registerGistOpclass), and hostValue / hostIntValue / hostBoolValue to bind one by its body or, for
-// an integer-class or bool-class type (host-types.md §2.1), its integer or boolean.
+// an integer-class or bool-class type (host-types.md §2.1), its integer or boolean;
+// hostFloatValue / hostDecimalValue / hostIntervalValue / hostJsonbValue to bind one of a float,
+// decimal, interval or jsonb class by its class's value, and hostFloat / hostDecimal / hostInterval /
+// hostJsonb to read one (builtin-registration.md §7 step 6c item 6d).
 export {
   DEFAULT_COERCION_COST,
   hostBoolValue,
+  hostDecimal,
+  hostDecimalValue,
+  hostFloat,
+  hostFloatValue,
   hostIntValue,
+  hostInterval,
+  hostIntervalValue,
+  hostJsonb,
+  hostJsonbValue,
   hostValue,
 } from "./host_type.ts";
+export type { Interval } from "./interval.ts";
+export type { JsonNode } from "./json.ts";
 export type {
   CastContext,
   HostBoolInput,
   HostBoolOutput,
   HostBoolTypeSpec,
   HostCastSpec,
+  HostDecimalInput,
+  HostDecimalOutput,
+  HostDecimalTypeSpec,
+  HostDecimalTypmodApply,
+  HostFloatInput,
+  HostFloatOutput,
+  HostFloatTypeSpec,
+  HostFloatTypmodApply,
+  HostIntervalInput,
+  HostIntervalOutput,
+  HostIntervalTypeSpec,
+  HostIntervalTypmodApply,
+  HostJsonbInput,
+  HostJsonbOutput,
+  HostJsonbTypeSpec,
+  HostJsonbTypmodApply,
   HostGistOpclassSpec,
   HostGistOperatorSpec,
   HostBytesTypeSpec,

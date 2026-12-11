@@ -111,7 +111,7 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     numeric: false,
     string: false,
     code: 5,
-    host: false,
+    host: true,
   },
   {
     name: "float64",
@@ -124,7 +124,7 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     numeric: false,
     string: false,
     code: 6,
-    host: false,
+    host: true,
   },
   {
     name: "bytes",
@@ -150,7 +150,7 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     numeric: false,
     string: false,
     code: 8,
-    host: false,
+    host: true,
   },
   {
     name: "decimal",
@@ -163,7 +163,7 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     numeric: true,
     string: false,
     code: 9,
-    host: false,
+    host: true,
   },
   {
     name: "varbytes",
@@ -189,7 +189,7 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     numeric: false,
     string: false,
     code: 10,
-    host: false,
+    host: true,
   },
 ];
 

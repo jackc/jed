@@ -14,7 +14,13 @@ import { COSTS } from "./costs.ts";
 import { arrayElementTypmod } from "./eval_ops.ts";
 import { EngineError, engineError } from "./errors.ts";
 import type { RExpr } from "./executor.ts";
-import { type HostTypeEntry, hostIntValueOf, hostValueOf, readTypmodInput } from "./host_type.ts";
+import {
+  bindCarried,
+  type HostTypeEntry,
+  hostIntValueOf,
+  hostValueOf,
+  readTypmodInput,
+} from "./host_type.ts";
 import type { Typmod } from "./resolve.ts";
 import type { InputZone } from "./timezone.ts";
 import {
@@ -119,6 +125,13 @@ export function hostRefName(t: Type & { kind: "host" }): string {
 export function applyTypmod(e: HostTypeEntry, v: Value, tm: number, explicit: boolean): Value {
   if (v.kind !== "host") return v;
   if (e.unavailable !== "") throw e.unavailableErr();
+  if (v.carried !== undefined) {
+    // A float, decimal, interval or jsonb class's typmod_apply, over its class's built-in value
+    // (builtin-registration.md §7 step 6c item 6d); a decimal result is checked against its class's
+    // limits.
+    if (e.classTypmodApply === null) throw e.unavailableErr();
+    return bindCarried(e.classTypmodApply(v.carried, tm, explicit), e);
+  }
   if (e.isInt) {
     if (e.intTypmodApply === null || v.int === undefined) throw e.unavailableErr();
     const n = e.intTypmodApply(v.int, tm, explicit);

@@ -28,6 +28,7 @@ import {
 } from "./timestamp.ts";
 import type {
   HostBoolIO,
+  HostClassLanes,
   HostEntryTypmod,
   HostIntInput,
   HostIntOutput,
@@ -44,8 +45,9 @@ import type { JsonNode } from "./json.ts";
 import type { PropertyTable } from "./collation.ts";
 import type { Meter } from "./cost.ts";
 import type { TypeMod } from "./ast.ts";
-import type { Value } from "./value.ts";
+import type { CarriedValue, Value } from "./value.ts";
 import type { ZoneRef } from "./timezone.ts";
+import type { DecimalTypmod } from "./types.ts";
 
 // ---- hooks: the inputs and outputs owned by modules that import host_type.ts ------------------
 
@@ -151,6 +153,20 @@ export function setIntervalTypmodHooks(
 ): void {
   intervalTypmodHook = adjust;
   intervalTypmodInputHook = input;
+}
+
+// decimalTypmodHook validates numeric(p,s)'s written modifiers (validateDecimalTypmod: 1 … 1000, a
+// scale of −1000 … 1000, 22023), and decimalCoerceHook rounds a decimal to a typmod and checks its
+// precision (coerceDecimal, 22003); set by kernels.ts, which imports their owners.
+let decimalTypmodHook: ((tm: TypeMod) => DecimalTypmod) | null = null;
+let decimalCoerceHook: ((d: Decimal, tm: DecimalTypmod) => Decimal) | null = null;
+
+export function setDecimalTypmodHooks(
+  validate: (tm: TypeMod) => DecimalTypmod,
+  coerce: (d: Decimal, tm: DecimalTypmod) => Decimal,
+): void {
+  decimalTypmodHook = validate;
+  decimalCoerceHook = coerce;
 }
 
 // SessionInput is a codec's session input (EngineCodec.sessionInput): its input as a cast or a
@@ -374,8 +390,14 @@ export interface EngineCodec {
   // hostTypmod is the codec's typmod rules as a host type naming it takes them (host-types.md §2.5,
   // builtin-registration.md §7 step 6c item 6c): the precision rule's typmod_in (0 … 6, a larger one
   // taken as 6), `(p)`, and the rounding of an integer-class value to p fractional digits
-  // (timestamp.md §8). null for a codec with another typmod or none.
+  // (timestamp.md §8; time.md §4 for time_io); decimal_io's numeric(p,s) and interval_io's precision
+  // over the class's value (§7 step 6c item 6d). null for a codec with another typmod or none.
   hostTypmod: HostEntryTypmod | null;
+  // hostLanes is a float, decimal, interval or jsonb codec's input and output as a host type naming it
+  // takes them, over the class's built-in value (a float32_io value rounded to binary32 as f32's is),
+  // interval_io's typmod input (a string read under the precision), and time_io's stored range (A-3;
+  // builtin-registration.md §7 step 6c item 6d). null for every other codec.
+  hostLanes: HostClassLanes | null;
 }
 
 // precisionTypmodIn is the precision rule as a host typmod_in: the written modifiers as the declared
@@ -397,6 +419,115 @@ const PRECISION_HOST_TYPMOD: HostEntryTypmod = {
   apply: null,
   intApply: (v: bigint, tm: number): bigint => adjustTimestampForTypmod(v, tm),
 };
+
+// TIME_PRECISION_HOST_TYPMOD is time_io's precision rule as a host type's typmod: the precision
+// rule's typmod_in and `(p)`, and the rounding of a time of day to p fractional digits in every
+// context (time.md §4).
+const TIME_PRECISION_HOST_TYPMOD: HostEntryTypmod = {
+  in: precisionTypmodIn,
+  out: (tm: number): string => `(${tm})`,
+  apply: null,
+  intApply: (v: bigint, tm: number): bigint => adjustTimeForTypmod(v, tm),
+};
+
+// decimalHostTypmodIn is numeric(p,s)'s rule as a host typmod_in (decimal.md §2): the written
+// modifiers as validateDecimalTypmod reads them, packed as a type reference packs decimal's (p << 16 |
+// s as an i16), which is never negative.
+function decimalHostTypmodIn(mods: bigint[]): number {
+  if (mods.length > 2) {
+    throw engineError("syntax_error", "a numeric type takes at most a precision and a scale");
+  }
+  const d = decimalTypmodHook!({
+    precision: mods.length > 0 ? mods[0]! : null,
+    scale: mods.length > 1 ? mods[1]! : null,
+    intervalFields: 0,
+  });
+  return DECIMAL_TYPMOD.pack({ decimal: d, varcharLen: null, temporal: null });
+}
+
+// decimalHostTypmodOut renders a packed numeric(p,s) typmod, `(p,s)`.
+function decimalHostTypmodOut(tm: number): string {
+  const t = DECIMAL_TYPMOD.unpack(tm)?.decimal ?? null;
+  return t === null ? `(${tm})` : `(${t.precision},${t.scale})`;
+}
+
+// DECIMAL_HOST_TYPMOD is decimal_io's typmod as a host type's: numeric(p,s)'s typmod_in and `(p,s)`,
+// and the rounding of a decimal to the scale with its precision check (22003), as a numeric(p,s) store
+// or cast does (coerceDecimal), in every context.
+const DECIMAL_HOST_TYPMOD: HostEntryTypmod = {
+  in: decimalHostTypmodIn,
+  out: decimalHostTypmodOut,
+  apply: null,
+  intApply: null,
+  classApply: (c: CarriedValue, tm: number): CarriedValue => {
+    const t = DECIMAL_TYPMOD.unpack(tm)?.decimal ?? null;
+    if (t === null || c.kind !== "decimal") return c;
+    return { kind: "decimal", dec: decimalCoerceHook!(c.dec, t) };
+  },
+};
+
+// INTERVAL_HOST_TYPMOD is interval_io's typmod as a host type's: its precision (a host type name takes
+// no field qualifier, `interval DAY TO SECOND` being the interval keyword's grammar), `(p)`, and the
+// rounding of an interval to p fractional digits (interval.md §6.1), in every context.
+const INTERVAL_HOST_TYPMOD: HostEntryTypmod = {
+  in: precisionTypmodIn,
+  out: (tm: number): string => `(${tm})`,
+  apply: null,
+  intApply: null,
+  classApply: (c: CarriedValue, tm: number): CarriedValue => {
+    if (c.kind !== "interval") return c;
+    return { kind: "interval", iv: intervalTypmodHook!(c.iv, { fields: 0, precision: tm }) };
+  },
+};
+
+// bindHostLanes gives a float, decimal, interval or jsonb codec its input and output as a host type
+// naming it takes them (§7 step 6c item 6d): over the class's built-in value, a float32_io value
+// rounded to binary32 as f32's is; interval_io's typmod input; time_io's stored range.
+function bindHostLanes(c: EngineCodec): void {
+  if (c.floatIO !== null) {
+    const f32 = c.row.class === "float32";
+    const io = c.floatIO;
+    c.hostLanes = {
+      input: (text: string): CarriedValue => {
+        const f = io.input(text);
+        return f32 ? { kind: "f32", value: Math.fround(f) } : { kind: "f64", value: f };
+      },
+      output: (v: CarriedValue): string => io.output((v as { value: number }).value),
+      typmodInput: null,
+      storedValid: null,
+    };
+  } else if (c.decimalIO !== null) {
+    const io = c.decimalIO;
+    c.hostLanes = {
+      input: (text: string): CarriedValue => ({ kind: "decimal", dec: io.input(text) }),
+      output: (v: CarriedValue): string => io.output((v as { dec: Decimal }).dec),
+      typmodInput: null,
+      storedValid: null,
+    };
+  } else if (c.intervalIO !== null) {
+    const io = c.intervalIO;
+    c.hostLanes = {
+      input: (text: string): CarriedValue => ({ kind: "interval", iv: io.input(text) }),
+      output: (v: CarriedValue): string => io.output((v as { iv: Interval }).iv),
+      typmodInput: (text: string, tm: number): CarriedValue => ({
+        kind: "interval",
+        iv: intervalTypmodInputHook!(text, { fields: 0, precision: tm }),
+      }),
+      storedValid: null,
+    };
+  } else if (c.jsonbIO !== null) {
+    const io = c.jsonbIO;
+    c.hostLanes = {
+      input: (text: string): CarriedValue => ({ kind: "jsonb", node: io.input(text) }),
+      output: (v: CarriedValue): string => io.output((v as { node: JsonNode }).node),
+      typmodInput: null,
+      storedValid: null,
+    };
+  } else if (c.storedValid !== null) {
+    // time_io's stored range (A-3): a host type naming it takes it.
+    c.hostLanes = { input: null, output: null, typmodInput: null, storedValid: c.storedValid };
+  }
+}
 
 // ENGINE_CODECS is every bound codec, indexed like ENGINE_CODEC_ROWS.
 export const ENGINE_CODECS: readonly EngineCodec[] = ENGINE_CODEC_ROWS.map(bindEngineCodec);
@@ -459,6 +590,7 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
     widthOfTypmod: null,
     typmod: null,
     hostTypmod: null,
+    hostLanes: null,
   };
   switch (row.typmod) {
     case "length":
@@ -467,18 +599,21 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
     case "decimal":
       c.typmod = DECIMAL_TYPMOD;
       c.widthOfTypmod = decimalWidthOfTypmod;
+      c.hostTypmod = DECIMAL_HOST_TYPMOD;
       break;
     case "precision":
       c.typmod = PRECISION_TYPMOD;
       c.declTypmod = (tm: TypeMod): TypmodParts => declPrecisionHook!(tm);
-      // time_io's offer waits for its stored-range check (§7 step 6c item 6d).
-      if (row.name !== "time_io") c.hostTypmod = PRECISION_HOST_TYPMOD;
+      // time(p) rounds a time of day (time.md §4); its stored range is the codec's (A-3, §7 step 6c
+      // item 6d).
+      c.hostTypmod = row.name === "time_io" ? TIME_PRECISION_HOST_TYPMOD : PRECISION_HOST_TYPMOD;
       break;
     case "interval":
       c.typmod = INTERVAL_TYPMOD;
       // The interval rule's declared typmod is the precision rule's (its qualifier and precision,
       // interval.md §6.1).
       c.declTypmod = (tm: TypeMod): TypmodParts => declPrecisionHook!(tm);
+      c.hostTypmod = INTERVAL_HOST_TYPMOD;
       break;
   }
   switch (row.name) {
@@ -659,6 +794,7 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
       c.castIdentityBare = true;
       break;
   }
+  bindHostLanes(c);
   return c;
 }
 

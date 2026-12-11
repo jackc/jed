@@ -2,7 +2,7 @@
 // the port. Preflight the entire payload before constructing its independent wire copy.
 import { Decimal, MAX_INT_DIGITS, MAX_SCALE } from "../decimal.ts";
 import { hostOutput, renderedHostValue } from "../host_type.ts";
-import type { Value } from "../value.ts";
+import type { CarriedValue, Value } from "../value.ts";
 import { TransportError } from "./errors.ts";
 
 export const WIRE_VERSION = 1;
@@ -45,15 +45,35 @@ type WireDatum =
       body: Uint8Array;
       int?: undefined;
       bool?: undefined;
+      carried?: undefined;
       text: string;
     }
-  | { kind: "host"; type: string; int: bigint; body?: undefined; bool?: undefined; text: string }
+  | {
+      kind: "host";
+      type: string;
+      int: bigint;
+      body?: undefined;
+      bool?: undefined;
+      carried?: undefined;
+      text: string;
+    }
+  // A float, decimal, interval or jsonb class's value crosses as its class's built-in value.
+  | {
+      kind: "host";
+      type: string;
+      carried: WireDatum;
+      body?: undefined;
+      int?: undefined;
+      bool?: undefined;
+      text: string;
+    }
   | {
       kind: "host";
       type: string;
       bool: boolean;
       body?: undefined;
       int?: undefined;
+      carried?: undefined;
       text: string;
     }
   // An enum value crosses as its label and sort key (spec/design/enum.md §3); the receiver's value
@@ -278,6 +298,14 @@ function measureDatum(value: WireDatum, budget: WireBudget, depth: number, decod
         decode ? value.text : hostOutput(value as unknown as Value & { kind: "host" }),
         budget,
       );
+      if (value.carried !== undefined) {
+        // A float, decimal, interval or jsonb class's host value (host-types.md §2.1).
+        const c = value.carried;
+        object(c);
+        if (!["f32", "f64", "decimal", "interval", "jsonb"].includes(c.kind)) invalid();
+        measureDatum(c, budget, depth + 1, decode);
+        return;
+      }
       if (value.bool !== undefined) {
         // A bool-class host value (host-types.md §2.1).
         if (typeof value.bool !== "boolean") invalid();
@@ -394,6 +422,22 @@ function copyDatum(value: WireDatum, decode: boolean): WireDatum {
     case "enum":
       return { kind: "enum", e: { label: value.e.label, sortKey: value.e.sortKey.slice() } };
     case "host":
+      if (value.carried !== undefined) {
+        const c = copyDatum(value.carried, decode);
+        if (decode) {
+          return renderedHostValue(
+            value.type,
+            c as unknown as CarriedValue,
+            value.text,
+          ) as unknown as WireDatum;
+        }
+        return {
+          kind: "host",
+          type: value.type,
+          carried: c,
+          text: hostOutput(value as unknown as Value & { kind: "host" }),
+        };
+      }
       if (decode) {
         return renderedHostValue(
           value.type,

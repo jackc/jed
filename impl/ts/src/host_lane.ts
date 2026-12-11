@@ -12,6 +12,7 @@ import {
   type HostSig,
   type HostTypeEntry,
   hostBoolValueOf,
+  hostClassValueOf,
   intEntryValue,
   hostValueOf,
   sigIsHost,
@@ -311,7 +312,14 @@ function laneBool(v: Value): boolean {
 
 // The number a float-class value carries; 0 for a NULL.
 function laneFloat(v: Value): number {
-  return v.kind === "f32" || v.kind === "f64" ? v.value : 0;
+  if (v.kind === "f32" || v.kind === "f64") return v.value;
+  // A float-class host value's lane is its carried float (a float32 class's binary32 value,
+  // builtin-registration.md §7 step 6c item 6d).
+  if (v.kind === "host" && v.carried !== undefined) {
+    const c = v.carried;
+    if (c.kind === "f32" || c.kind === "f64") return c.value;
+  }
+  return 0;
 }
 
 // The bytes a bytes(n) or varbytes value carries that are not a string: a bytea's, a uuid's, a host
@@ -567,10 +575,15 @@ export function laneResultValue(
     case "int64":
       n = (out as BigInt64Array)[i]!;
       break;
-    case "float32":
-      return float32Value((out as Float32Array)[i]!);
-    case "float64":
-      return float64Value((out as Float64Array)[i]!);
+    case "float32": {
+      const f = (out as Float32Array)[i]!;
+      // A float-class host result carries its type (builtin-registration.md §7 step 6c item 6d).
+      return host !== null ? hostClassValueOf(host, { kind: "f32", value: f }) : float32Value(f);
+    }
+    case "float64": {
+      const f = (out as Float64Array)[i]!;
+      return host !== null ? hostClassValueOf(host, { kind: "f64", value: f }) : float64Value(f);
+    }
     case "bytes": {
       const s = form.stride;
       const body = (out as FixedLane).bytes.slice(i * s, (i + 1) * s);

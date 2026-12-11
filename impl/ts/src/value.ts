@@ -22,7 +22,15 @@ import { type ZoneRef, renderTimestamptzIn } from "./timezone.ts";
 import { type JsonNode, jsonNodeCmp, jsonbOut } from "./json.ts";
 import { type EnumLabel, compareSortKeys } from "./enum_type.ts";
 import type { HostTypeEntry } from "./host_type.ts";
-import { BYTEA_HOST, hostCmp, hostOutput, UUID_HOST, uuidHostValue } from "./host_type.ts";
+import {
+  BYTEA_HOST,
+  hostCmp,
+  hostOutput,
+  setCarriedCmpHook,
+  setCarriedTextHook,
+  UUID_HOST,
+  uuidHostValue,
+} from "./host_type.ts";
 import { setFloatOutputHook } from "./engine_codec.ts";
 import { parseUuid, renderUuid } from "./uuid.ts";
 import { decodeHexPairs, filledPrefix, hexVal, parseByteaHex, renderByteaHex } from "./bytea.ts";
@@ -136,12 +144,19 @@ export type Value =
   // registered type the engine bound it to — absent on a value a host built with hostValue /
   // hostIntValue / hostBoolValue until the engine binds it to a declared type. Only values of one
   // host type ever meet (the resolver's gate).
+  //
+  // A value of a float, decimal, interval or jsonb class (builtin-registration.md §7 step 6c item
+  // 6d) holds `carried`, the built-in value of its class (an f32 or f64, a decimal, an interval, a
+  // jsonb): every byte rule, comparison and estimate reads it as that built-in value's
+  // (host_type.ts hostCarried). A float value built by name holds an f64 until it is bound to its
+  // type, a float32 class's then rounded to binary32.
   | {
       kind: "host";
       type: string;
       body: Uint8Array;
       int?: undefined;
       bool?: undefined;
+      carried?: undefined;
       entry?: HostTypeEntry;
     }
   | {
@@ -150,6 +165,7 @@ export type Value =
       int: bigint;
       body?: undefined;
       bool?: undefined;
+      carried?: undefined;
       entry?: HostTypeEntry;
     }
   | {
@@ -158,6 +174,16 @@ export type Value =
       bool: boolean;
       body?: undefined;
       int?: undefined;
+      carried?: undefined;
+      entry?: HostTypeEntry;
+    }
+  | {
+      kind: "host";
+      type: string;
+      carried: CarriedValue;
+      body?: undefined;
+      int?: undefined;
+      bool?: undefined;
       entry?: HostTypeEntry;
     }
   // An UNFETCHED large-value reference (spec/design/large-values.md §14): a stored
@@ -167,6 +193,15 @@ export type Value =
   // render, or encode. It is POISONED: those paths throw loudly (an engine bug), never read
   // it as NULL.
   | { kind: "unfetched"; ref: Unfetched };
+
+// CarriedValue is the built-in value a host value of a float, decimal, interval or jsonb class
+// carries (host-types.md §2.1; builtin-registration.md §7 step 6c item 6d).
+export type CarriedValue =
+  | { kind: "f32"; value: number }
+  | { kind: "f64"; value: number }
+  | { kind: "decimal"; dec: Decimal }
+  | { kind: "interval"; iv: Interval }
+  | { kind: "jsonb"; node: JsonNode };
 
 // The on-disk form of a lazily-loaded value (spec/design/large-values.md §14, generalized to every
 // variable-length value by lazy-record.md §5a/L3; spec/fileformat/format.md "Large values") — the
@@ -436,6 +471,10 @@ function copyBoundaryValue(v: Value, toApi: boolean): Value {
       // A uuid leaves as the API's form (a bytea did above); any other host value keeps its (shared)
       // type entry and copies its body.
       if (toApi && v.entry === UUID_HOST) return { kind: "uuid", bytes: v.body!.slice() };
+      // A float, decimal, interval or jsonb class's value copies its class's built-in value.
+      if (v.carried !== undefined) {
+        return { ...v, carried: copyBoundaryValue(v.carried, toApi) as CarriedValue };
+      }
       return v.body === undefined ? { ...v } : { ...v, body: v.body.slice() };
     case "unfetched":
       throw new Error("BUG: unfetched large value escaped the storage layer");
@@ -767,6 +806,21 @@ export function render(v: Value): string {
       return v.int.toString();
   }
 }
+
+// carriedCmp orders two carried values of one class (a float, decimal, interval or jsonb class's host
+// values, builtin-registration.md §7 step 6c item 6d) as the built-in type of the class does: floats
+// by the total order, decimals by value, intervals by their span, jsonb by json.md §5's order.
+function carriedCmp(a: CarriedValue, b: CarriedValue): number {
+  if ((a.kind === "f32" || a.kind === "f64") && (b.kind === "f32" || b.kind === "f64")) {
+    return floatTotalCmp(a.value, b.value);
+  }
+  if (a.kind === "decimal" && b.kind === "decimal") return a.dec.cmpValue(b.dec);
+  if (a.kind === "interval" && b.kind === "interval") return intervalCmp(a.iv, b.iv);
+  if (a.kind === "jsonb" && b.kind === "jsonb") return jsonNodeCmp(a.node, b.node);
+  throw new Error(`BUG: carried ${a.kind} compared with ${b.kind}`);
+}
+setCarriedCmpHook(carriedCmp);
+setCarriedTextHook(render);
 
 // renderIn renders v as PostgreSQL shows a result column in a session zone (timezones.md §9.5):
 // exactly render, except every timestamptz — at any depth inside an array, composite, or range —

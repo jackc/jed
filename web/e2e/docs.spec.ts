@@ -1078,10 +1078,11 @@ test('docs search (Pagefind) returns results from the built index', async ({ pag
   // Pagefind loads index shards on demand; results appear asynchronously.
   await expect(page.getByTestId('search-results')).toBeVisible();
   await expect(page.getByTestId('search-results')).toContainText('Types');
+  // Match a result by its title, not a substring of any result (`Host types` also says decimal).
   await page
     .getByTestId('search-results')
     .getByRole('link')
-    .filter({ hasText: 'Types' })
+    .filter({ has: page.getByText(/^(Types|Type reference)$/) })
     .first()
     .click();
   await expect(page).toHaveURL(/\/docs\/(?:sql|reference)\/types\//);

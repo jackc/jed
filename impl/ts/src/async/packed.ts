@@ -4,7 +4,7 @@
 // its values. All integers are little-endian; strings preserve raw UTF-16 code units.
 import { Decimal, MAX_INT_DIGITS, MAX_SCALE } from "../decimal.ts";
 import type { JsonNode } from "../json.ts";
-import type { Value } from "../value.ts";
+import type { CarriedValue, Value } from "../value.ts";
 import { hostOutput, renderedHostValue } from "../host_type.ts";
 import { TransportError } from "./errors.ts";
 import { measureValues, WireBudget } from "./wire.ts";
@@ -266,6 +266,12 @@ export class PackedRowsWriter {
         // bool-class value as form 2 and its byte.
         this.text(value.type);
         this.text(hostOutput(value));
+        if (value.carried !== undefined) {
+          // A float, decimal, interval or jsonb class's value: form 3 and its class's built-in value.
+          this.u8(3);
+          this.datum(value.carried);
+          return;
+        }
         if (value.bool !== undefined) {
           this.u8(2);
           this.u8(Number(value.bool));
@@ -580,6 +586,15 @@ class PackedReader {
         const type = this.text();
         const text = this.text();
         const form = this.u8();
+        if (form === 3) {
+          const c = this.datum(depth + 1);
+          if (!this.build) return undefined;
+          const k = c!.kind;
+          if (k !== "f32" && k !== "f64" && k !== "decimal" && k !== "interval" && k !== "jsonb") {
+            return invalid();
+          }
+          return renderedHostValue(type!, c as CarriedValue, text!);
+        }
         if (form === 2) {
           const b = this.bool();
           return this.build ? renderedHostValue(type!, b, text!) : undefined;

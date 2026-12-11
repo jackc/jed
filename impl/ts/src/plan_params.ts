@@ -247,6 +247,9 @@ export const PLAN_MEMO_CAPACITY = 8;
 export function planMemoKey(bound: Value[]): string {
   return bound
     .map((v) => {
+      // A float, decimal, interval or jsonb class's host value by its class's built-in value (its
+      // output need not be exact).
+      if (v.kind === "host" && v.carried !== undefined) v = v.carried;
       const text =
         v.kind === "f32" || v.kind === "f64"
           ? Object.is(v.value, -0)

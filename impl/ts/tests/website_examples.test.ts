@@ -113,6 +113,9 @@ const cases: Record<string, Example> = {
   "host-type-keys": { output: ["host type keys verified"] },
   "host-type-categories": { output: ["host type categories verified"] },
   "host-type-typmods": { output: ["host type typmods verified"] },
+  "host-class-lanes": {
+    output: ["-40 3.00 00:01:30", "21.5 19.99 01:00:02.4", "host class lanes verified"],
+  },
   "host-input-forms": {
     output: ["300s", "120s", "UTC @0", "-02:00 @-7200", "host input forms verified"],
   },
@@ -249,8 +252,26 @@ try {
   await db.close();
 }
 `
-                  : topic === "host-input-forms"
+                  : topic === "host-class-lanes"
                     ? `import assert from "node:assert/strict";
+import { createMemoryDatabase, EngineError, hostFloat, hostFloatValue, render } from "jed-ts";
+const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
+try {
+  await db.execute("CREATE TABLE reading (temp celsius PRIMARY KEY, price money2(8,2), took lapse(1))");
+  await db.execute("CREATE INDEX reading_price ON reading (price)");
+  await db.execute("INSERT INTO reading VALUES ('21.5C', '19.994', '1 hour 2.37 seconds'), ('-40', '3', '90 seconds')");
+  const rows = await db.query("SELECT temp, price, took FROM reading WHERE temp > $1 ORDER BY temp",
+    [hostFloatValue("celsius", -50)]);
+  for await (const [temp, price, took] of rows) console.log(hostFloat(temp), render(price), render(took));
+  await assert.rejects(db.query("SELECT temp + temp FROM reading"),
+    (e) => e instanceof EngineError && e.code() === "42883");
+  console.log("host class lanes verified");
+} finally {
+  await db.close();
+}
+`
+                    : topic === "host-input-forms"
+                      ? `import assert from "node:assert/strict";
 import { createMemoryDatabase, EngineError } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -273,8 +294,8 @@ try {
   await db.close();
 }
 `
-                    : topic === "host-engine-kernels"
-                      ? `import assert from "node:assert/strict";
+                      : topic === "host-engine-kernels"
+                        ? `import assert from "node:assert/strict";
 import { createMemoryDatabase, EngineError, engineKernels } from "jed-ts";
 const add = engineKernels().find((k) => k.name === "int64_add");
 assert.deepEqual([add.args[0].classes, add.args[0].types, add.cost], [["int16", "int32", "int64"], ["i16", "i32", "i64"], 1n]);
@@ -291,8 +312,8 @@ try {
   await db.close();
 }
 `
-                      : topic === "host-typed-kernels"
-                        ? `import assert from "node:assert/strict";
+                        : topic === "host-typed-kernels"
+                          ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -313,8 +334,8 @@ try {
   await db.close();
 }
 `
-                        : topic === "host-named-kernels"
-                          ? `import assert from "node:assert/strict";
+                          : topic === "host-named-kernels"
+                            ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -334,8 +355,8 @@ try {
   await db.close();
 }
 `
-                          : topic === "host-call-notation"
-                            ? `import assert from "node:assert/strict";
+                            : topic === "host-call-notation"
+                              ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -347,8 +368,8 @@ try {
   await db.close();
 }
 `
-                            : topic === "host-generic-functions"
-                              ? `import assert from "node:assert/strict";
+                              : topic === "host-generic-functions"
+                                ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -360,8 +381,8 @@ try {
   await db.close();
 }
 `
-                              : topic === "host-functions"
-                                ? `import assert from "node:assert/strict";
+                                : topic === "host-functions"
+                                  ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -373,8 +394,8 @@ try {
   await db.close();
 }
 `
-                                : topic === "host-function-lanes"
-                                  ? `import assert from "node:assert/strict";
+                                  : topic === "host-function-lanes"
+                                    ? `import assert from "node:assert/strict";
 import { createMemoryDatabase, EngineError } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -390,8 +411,8 @@ try {
   await db.close();
 }
 `
-                                  : topic === "host-aggregates"
-                                    ? `import assert from "node:assert/strict";
+                                    : topic === "host-aggregates"
+                                      ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -408,8 +429,8 @@ try {
   await db.close();
 }
 `
-                                    : topic === "host-aggregate-extras"
-                                      ? `import assert from "node:assert/strict";
+                                      : topic === "host-aggregate-extras"
+                                        ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -423,8 +444,8 @@ try {
   await db.close();
 }
 `
-                                      : topic === "host-set-functions"
-                                        ? `import assert from "node:assert/strict";
+                                        : topic === "host-set-functions"
+                                          ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -441,8 +462,8 @@ try {
   await db.close();
 }
 `
-                                        : topic === "host-window-functions"
-                                          ? `import assert from "node:assert/strict";
+                                          : topic === "host-window-functions"
+                                            ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -456,8 +477,8 @@ try {
   await db.close();
 }
 `
-                                          : topic === "host-ordered-set-aggregates"
-                                            ? `import assert from "node:assert/strict";
+                                            : topic === "host-ordered-set-aggregates"
+                                              ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -471,7 +492,7 @@ try {
   await db.close();
 }
 `
-                                            : 'await import("./example.ts");\n';
+                                              : 'await import("./example.ts");\n';
       writeFileSync(join(directory, "run.mjs"), launcher);
       // A leaked execution worker keeps the child alive and fails the timeout.
       const { stdout } = await run(process.execPath, ["run.mjs"], {

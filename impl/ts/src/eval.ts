@@ -4771,6 +4771,12 @@ export function decimalCmpWork(a: Value, b: Value): number {
   if (a.kind === "decimal" && b.kind === "decimal") return workLinear(a.dec, b.dec);
   if (a.kind === "decimal" && b.kind === "int") return workLinearInt(a.dec, b.int);
   if (a.kind === "int" && b.kind === "decimal") return workLinearInt(b.dec, a.int);
+  if (a.kind === "host" && b.kind === "host") {
+    // Two values of a decimal-class host type compare as decimals do (host-types.md §10).
+    const ac = a.carried;
+    const bc = b.carried;
+    if (ac?.kind === "decimal" && bc?.kind === "decimal") return workLinear(ac.dec, bc.dec);
+  }
   return 1;
 }
 

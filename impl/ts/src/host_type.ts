@@ -51,11 +51,11 @@ import {
   type PreloadedStringIO,
 } from "./engine_codec.ts";
 import { ENGINE_CODEC_ROWS } from "./kernels_gen.ts";
-import type { Value } from "./value.ts";
+import type { CarriedValue, Value } from "./value.ts";
 import type { TypeMod } from "./ast.ts";
 import type { ResolvedType } from "./executor.ts";
 import type { OperDef } from "./opdef.ts";
-import type { Decimal } from "./decimal.ts";
+import { Decimal } from "./decimal.ts";
 import type { Interval } from "./interval.ts";
 import type { Typmod } from "./resolve.ts";
 import type { JsonNode } from "./json.ts";
@@ -132,6 +132,43 @@ export type HostSessionTypmodInput = (ctx: HostContext, text: string, typmod: nu
 // HostIntSessionTypmodInput is HostSessionTypmodInput for an integer-class type.
 export type HostIntSessionTypmodInput = (ctx: HostContext, text: string, typmod: number) => bigint;
 
+// HostFloatInput parses a float-class type's text form into its value (host-types.md §2.1,
+// builtin-registration.md §7 step 6c item 6d): a number, which a float32 class rounds to binary32. It
+// throws to fail, as HostTypeInput does, and must be a pure function of text.
+export type HostFloatInput = (text: string) => number;
+
+// HostFloatOutput renders a float-class type's value as text. It must be a pure function of v.
+export type HostFloatOutput = (v: number) => string;
+
+// HostDecimalInput parses a decimal-class type's text form into its value; a value beyond the
+// decimal class's limits is SQLSTATE 22003. It throws to fail and must be a pure function of text.
+export type HostDecimalInput = (text: string) => Decimal;
+
+// HostDecimalOutput renders a decimal-class type's value as text. It must be a pure function of v.
+export type HostDecimalOutput = (v: Decimal) => string;
+
+// HostIntervalInput parses an interval-class type's text form into its value. It throws to fail and
+// must be a pure function of text.
+export type HostIntervalInput = (text: string) => Interval;
+
+// HostIntervalOutput renders an interval-class type's value as text. It must be a pure function of v.
+export type HostIntervalOutput = (v: Interval) => string;
+
+// HostJsonbInput parses a jsonb-class type's text form into its value, a canonical node tree (object
+// members sorted and unique, as jsonb_in builds them). It throws to fail and must be a pure function
+// of text.
+export type HostJsonbInput = (text: string) => JsonNode;
+
+// HostJsonbOutput renders a jsonb-class type's value as text. It must be a pure function of v.
+export type HostJsonbOutput = (v: JsonNode) => string;
+
+// HostFloatTypmodApply, HostDecimalTypmodApply, HostIntervalTypmodApply and HostJsonbTypmodApply are
+// HostTypmodApply for a float, decimal, interval or jsonb class: they take and return the value.
+export type HostFloatTypmodApply = (v: number, typmod: number, explicit: boolean) => number;
+export type HostDecimalTypmodApply = (v: Decimal, typmod: number, explicit: boolean) => Decimal;
+export type HostIntervalTypmodApply = (v: Interval, typmod: number, explicit: boolean) => Interval;
+export type HostJsonbTypmodApply = (v: JsonNode, typmod: number, explicit: boolean) => JsonNode;
+
 // HostClassOf is a type's class rule (spec/design/host-types.md §2.5; layout-classes.md §13.7 7i): the
 // layout class a use declared with typmod stores in, as a `class` string of HostTypeSpec ("int16",
 // "bytes(3)", "varbytes", …). It must be a pure function of typmod and may name only a class of the
@@ -176,7 +213,14 @@ export interface HostTypmodSpec<A, I = never, S = never> {
 // it. The category steers which host candidate an unknown argument selects and how the type unifies
 // with others in CASE, COALESCE, VALUES and set operations; a preferred type is its category's
 // preferred one, as text is among the string types.
-export type HostTypeSpec = HostBytesTypeSpec | HostIntTypeSpec | HostBoolTypeSpec;
+export type HostTypeSpec =
+  | HostBytesTypeSpec
+  | HostIntTypeSpec
+  | HostBoolTypeSpec
+  | HostFloatTypeSpec
+  | HostDecimalTypeSpec
+  | HostIntervalTypeSpec
+  | HostJsonbTypeSpec;
 
 // HostCodecTypeSpec registers a type whose text input and output are the named engine type codec
 // `codec` (spec/functions/kernels.toml [[codec]], builtin-registration.md §3.6 item 1; host-types.md
@@ -186,6 +230,9 @@ export type HostTypeSpec = HostBytesTypeSpec | HostIntTypeSpec | HostBoolTypeSpe
 // offered to a host type (its class not yet a host's, or it has a type modifier or reads the session)
 // 0A000. `key` and `comparable: false` are varbytes only, as for HostBytesTypeSpec. registerType takes
 // it as an overload beside HostTypeSpec, so a HostTypeSpec literal keeps its contextual typing.
+//
+// `storedRange`, optional, is a stored-range check on a type naming an integer codec, as on
+// HostIntTypeSpec; time_io brings its own (0 … 24:00:00), so one beside it is 22023.
 export interface HostCodecTypeSpec {
   name: string;
   componentId: string;
@@ -195,6 +242,7 @@ export interface HostCodecTypeSpec {
   comparable?: boolean;
   category?: string;
   preferred?: boolean;
+  storedRange?: (v: bigint) => boolean;
 }
 
 // HostTypeKey is a host type's custom key (spec/design/host-types.md §2.3): a total function of a
@@ -229,6 +277,11 @@ export interface HostBytesTypeSpec {
 
 // HostIntTypeSpec registers a type of an integer class. `key` and `comparable: false` are varbytes
 // only (22023 here, host-types.md §2.3). `sessionInput` is HostBytesTypeSpec's, returning the value.
+//
+// `storedRange`, optional, is a stored-range check (builtin-registration.md §7 step 6c item 6d, A-3),
+// as time's 0 … 24:00:00 is time_io's: a value decoded from storage that it rejects is SQLSTATE
+// XX001 (a corrupt file), never a value. It must be a pure function of v and accept every value the
+// type's input and kernels produce. On a class but an integer one it is 22023.
 export interface HostIntTypeSpec {
   name: string;
   componentId: string;
@@ -242,6 +295,67 @@ export interface HostIntTypeSpec {
   category?: string;
   preferred?: boolean;
   typmod?: HostTypmodSpec<HostIntTypmodApply, HostIntTypmodInput, HostIntSessionTypmodInput>;
+  storedRange?: (v: bigint) => boolean;
+}
+
+// HostFloatTypeSpec, HostDecimalTypeSpec, HostIntervalTypeSpec and HostJsonbTypeSpec register a type
+// of the float32 or float64, decimal, interval or jsonb class (host-types.md §2.1,
+// builtin-registration.md §7 step 6c item 6d): its values are the class's built-in value (a number,
+// a Decimal, an Interval, a JsonNode), stored, keyed, indexed, compared and estimated as the built-in
+// type of the class (f32 or f64, decimal, interval, jsonb), but it is not that type — no function,
+// operator or cast of the built-in applies to it but the I/O casts. A float32 type's values round to
+// binary32 where they enter the engine. Such a type takes a typmod in its lane form (`apply` over the
+// value), but no session or typmod-aware input and no class rule (22023), no custom key or `comparable:
+// false` (varbytes only, 22023), and no GiST opclass of its own (0A000). A jsonb-class type is not a
+// key nor a GIN column (0A000, as jsonb's GIN is jsonb's own), and a decimal-class one no GiST column
+// (0A000, as decimal is not). Build values with hostFloatValue / hostDecimalValue / hostIntervalValue
+// / hostJsonbValue and read them with hostFloat / hostDecimal / hostInterval / hostJsonb.
+export interface HostFloatTypeSpec {
+  name: string;
+  componentId: string;
+  version?: number;
+  class: "float32" | "float64";
+  input: HostFloatInput;
+  output: HostFloatOutput;
+  category?: string;
+  preferred?: boolean;
+  typmod?: HostTypmodSpec<HostFloatTypmodApply>;
+}
+
+export interface HostDecimalTypeSpec {
+  name: string;
+  componentId: string;
+  version?: number;
+  class: "decimal";
+  input: HostDecimalInput;
+  output: HostDecimalOutput;
+  category?: string;
+  preferred?: boolean;
+  typmod?: HostTypmodSpec<HostDecimalTypmodApply>;
+}
+
+export interface HostIntervalTypeSpec {
+  name: string;
+  componentId: string;
+  version?: number;
+  class: "interval";
+  input: HostIntervalInput;
+  output: HostIntervalOutput;
+  category?: string;
+  preferred?: boolean;
+  typmod?: HostTypmodSpec<HostIntervalTypmodApply>;
+}
+
+export interface HostJsonbTypeSpec {
+  name: string;
+  componentId: string;
+  version?: number;
+  class: "jsonb";
+  input: HostJsonbInput;
+  output: HostJsonbOutput;
+  category?: string;
+  preferred?: boolean;
+  typmod?: HostTypmodSpec<HostJsonbTypmodApply>;
 }
 
 // HostBoolTypeSpec registers a type of the bool class (layout-classes.md §13.7 7d): stored, keyed and
@@ -295,8 +409,8 @@ export type HostLayout = { classCode: number; width: number; gist: boolean; kind
 
 // layoutGistScalar reports whether the scalar `=` GiST opclass serves a column of a host type of this
 // recorded layout: the type registers no opclass of its own and its class has a constant key width
-// (int*, bool, bytes(n), and interval, whose one type is the preloaded interval; host-types.md §4,
-// gist.md §6).
+// (int*, bool, bytes(n), interval and the floats; host-types.md §4, gist.md §6; builtin-registration.md
+// §7 step 6c item 6d).
 export function layoutGistScalar(l: HostLayout): boolean {
   if (l.gist) return false;
   const c = HOST_CLASS_OF_CODE.get(l.classCode);
@@ -306,7 +420,9 @@ export function layoutGistScalar(l: HostLayout): boolean {
     c === "int64" ||
     c === "bool" ||
     c === "bytes" ||
-    c === "interval"
+    c === "interval" ||
+    c === "float32" ||
+    c === "float64"
   );
 }
 
@@ -639,6 +755,18 @@ export class HostTypeEntry {
   // output is timestamptz_out (§7 step 6c item 6c). Its output (hostOutput) renders in UTC where no
   // session is in scope.
   readonly zoneOutput: boolean;
+  // classInput, classOutput, classTypmodApply and classTypmodInput are a host-registered type's of the
+  // float32, float64, decimal, interval or jsonb class (builtin-registration.md §7 step 6c item 6d),
+  // each over its class's built-in value (CarriedValue; an f32's for float32): its input, output and
+  // typmod_apply, and the typmod input interval_io brings. null for every other entry.
+  readonly classInput: ((text: string) => CarriedValue) | null;
+  readonly classOutput: ((c: CarriedValue) => string) | null;
+  readonly classTypmodApply: HostClassTypmodApply | null;
+  readonly classTypmodInput: ((text: string, tm: number) => CarriedValue) | null;
+  // carriesClass marks a host type of a float, decimal, interval or jsonb class whose values are host
+  // values carrying its class's built-in value (hostCarried): every one but a built-in's own entry,
+  // whose values keep their inline kind.
+  readonly carriesClass: boolean;
 
   constructor(
     name: string,
@@ -664,6 +792,7 @@ export class HostTypeEntry {
     widthOfTypmod: WidthOfTypmod | null = null,
     jsonbIO: PreloadedJsonbIO | null = null,
     forms: HostInputForms | null = null,
+    lanes: HostClassLanes | null = null,
   ) {
     this.name = name;
     this.componentId = componentId;
@@ -703,7 +832,7 @@ export class HostTypeEntry {
     this.sessionInput = preload?.sessionInput ?? null;
     this.castIdentityBare = preload?.castIdentityBare === true;
     this.selectLiteral = preload?.selectLiteral === true;
-    this.storedValid = preload?.storedValid ?? null;
+    this.storedValid = preload?.storedValid ?? lanes?.storedValid ?? null;
     this.inlineTypmod = preload?.inlineTypmod ?? null;
     this.declTypmodIn = preload?.declTypmod ?? null;
     this.typmodInput = preload?.typmodInput ?? null;
@@ -726,6 +855,11 @@ export class HostTypeEntry {
     this.typmodApply = typmod?.apply ?? null;
     this.intTypmodApply = typmod?.intApply ?? null;
     this.classRule = typmod?.classOf ?? null;
+    this.classTypmodApply = typmod?.classApply ?? null;
+    this.classInput = lanes?.input ?? null;
+    this.classOutput = lanes?.output ?? null;
+    this.classTypmodInput = lanes?.typmodInput ?? null;
+    this.carriesClass = preload === null && CARRIED_CLASSES.has(this.cls);
   }
 
   // hasTypmod reports a type that registers a type modifier (host-types.md §2.5).
@@ -742,6 +876,7 @@ export class HostTypeEntry {
       apply: this.typmodApply,
       intApply: this.intTypmodApply,
       classOf: this.classRule,
+      classApply: this.classTypmodApply,
     };
   }
 
@@ -868,9 +1003,33 @@ export class HostTypeEntry {
     );
   }
 
-  // hasTypmodInput reports a host type with a typmod-aware input (host-types.md §2.5, A-2).
+  // hasTypmodInput reports a host type with a typmod-aware input (host-types.md §2.5, A-2), a carried
+  // class's codec's among them (interval_io's).
   hasTypmodInput(): boolean {
-    return this.hostTypmodInput !== null || this.hostIntTypmodInput !== null;
+    return (
+      this.hostTypmodInput !== null ||
+      this.hostIntTypmodInput !== null ||
+      this.classTypmodInput !== null
+    );
+  }
+
+  // classLanes is the entry's carried-class forms and stored range as the constructor takes them, or
+  // null.
+  classLanes(): HostClassLanes | null {
+    if (
+      this.classInput === null &&
+      this.classOutput === null &&
+      this.classTypmodInput === null &&
+      (this.storedValid === null || this.isPreloaded)
+    ) {
+      return null;
+    }
+    return {
+      input: this.classInput,
+      output: this.classOutput,
+      typmodInput: this.classTypmodInput,
+      storedValid: this.isPreloaded ? null : this.storedValid,
+    };
   }
 
   // inputForms is the registration's input forms as the constructor takes them, or null.
@@ -976,6 +1135,7 @@ export class HostTypeEntry {
         ? null
         : { input: this.jsonbInput, output: this.jsonbOutput },
       this.inputForms(),
+      this.classLanes(),
     );
   }
 
@@ -1017,9 +1177,13 @@ export class HostTypeEntry {
       case "int16":
         return 2;
       case "int32":
+      case "float32":
         return 4;
       case "int64":
+      case "float64":
         return 8;
+      case "interval":
+        return 16;
       case "bytes":
         return this.width;
       default:
@@ -1093,6 +1257,30 @@ export type HostInputForms = {
   zoneOutput?: boolean;
 };
 
+// HostClassTypmodApply is a carried class's typmod_apply as an entry holds it: over the class's
+// built-in value.
+export type HostClassTypmodApply = (c: CarriedValue, tm: number, explicit: boolean) => CarriedValue;
+
+// HostClassLanes is a host type's carried-class forms as an entry holds them (builtin-registration.md
+// §7 step 6c item 6d): its input and output over the class's built-in value, a codec's typmod input
+// (interval_io's), and an integer class's stored range (time_io's, or the registration's own).
+export type HostClassLanes = {
+  input: ((text: string) => CarriedValue) | null;
+  output: ((c: CarriedValue) => string) | null;
+  typmodInput: ((text: string, tm: number) => CarriedValue) | null;
+  storedValid: ((v: bigint) => boolean) | null;
+};
+
+// CARRIED_CLASSES are the classes whose host values carry the class's built-in value (hostCarried):
+// float32, float64, decimal, interval and jsonb.
+export const CARRIED_CLASSES: ReadonlySet<LayoutClass> = new Set<LayoutClass>([
+  "float32",
+  "float64",
+  "decimal",
+  "interval",
+  "jsonb",
+]);
+
 // HostBoolIO is a bool-class type's input and output as an entry holds them.
 export type HostBoolIO = { input: HostBoolInput; output: HostBoolOutput };
 
@@ -1104,6 +1292,7 @@ export type HostEntryTypmod = {
   apply: HostTypmodApply | null;
   intApply: HostIntTypmodApply | null;
   classOf?: HostClassOf | null;
+  classApply?: HostClassTypmodApply | null;
 };
 
 const CARRIER: Partial<Record<LayoutClass, ScalarType>> = {
@@ -1115,6 +1304,9 @@ const CARRIER: Partial<Record<LayoutClass, ScalarType>> = {
   varbytes: "varbytes",
   jsonb: "jsonbcarrier",
   interval: "intervalcarrier",
+  float32: "f32",
+  float64: "f64",
+  decimal: "decimal",
 };
 
 // WidthOfTypmod is a type's rule from a declared typmod to a table column's stored slot width
@@ -1751,7 +1943,190 @@ export function hostBoolValue(typeName: string, v: boolean): Value {
   return { kind: "host", type: typeName, bool: v, entry: undefined };
 }
 
+// hostFloatValue builds a value of the float-class host type named typeName (host-types.md §2.1,
+// builtin-registration.md §7 step 6c item 6d), bound in place as hostValue's is: a float32 class's
+// value rounds to binary32 where the engine receives it.
+export function hostFloatValue(typeName: string, v: number): Value {
+  return { kind: "host", type: typeName, carried: { kind: "f64", value: v }, entry: undefined };
+}
+
+// hostDecimalValue builds a value of the decimal-class host type named typeName, bound in place as
+// hostValue's is. A value beyond the decimal class's limits is SQLSTATE 22003 where the engine
+// receives it.
+export function hostDecimalValue(typeName: string, v: Decimal): Value {
+  return { kind: "host", type: typeName, carried: { kind: "decimal", dec: v }, entry: undefined };
+}
+
+// hostIntervalValue builds a value of the interval-class host type named typeName, bound in place as
+// hostValue's is.
+export function hostIntervalValue(typeName: string, v: Interval): Value {
+  return { kind: "host", type: typeName, carried: { kind: "interval", iv: v }, entry: undefined };
+}
+
+// hostJsonbValue builds a value of the jsonb-class host type named typeName from a canonical node
+// tree (as jsonbValue takes one), bound in place as hostValue's is.
+export function hostJsonbValue(typeName: string, v: JsonNode): Value {
+  return { kind: "host", type: typeName, carried: { kind: "jsonb", node: v }, entry: undefined };
+}
+
+// hostFloat is the number of a float-class host value (a float32 class's binary32 value), or null for
+// any other value.
+export function hostFloat(v: Value): number | null {
+  if (v.kind !== "host" || v.carried === undefined) return null;
+  const c = v.carried;
+  return c.kind === "f32" || c.kind === "f64" ? c.value : null;
+}
+
+// hostDecimal is the Decimal of a decimal-class host value, or null for any other value.
+export function hostDecimal(v: Value): Decimal | null {
+  return v.kind === "host" && v.carried?.kind === "decimal" ? v.carried.dec : null;
+}
+
+// hostInterval is the Interval of an interval-class host value, or null for any other value.
+export function hostInterval(v: Value): Interval | null {
+  return v.kind === "host" && v.carried?.kind === "interval" ? v.carried.iv : null;
+}
+
+// hostJsonb is the node tree of a jsonb-class host value, or null for any other value. The tree is
+// shared with the value: do not modify it.
+export function hostJsonb(v: Value): JsonNode | null {
+  return v.kind === "host" && v.carried?.kind === "jsonb" ? v.carried.node : null;
+}
+
 export type HostValue = Value & { kind: "host" };
+
+// hostClassValueOf is the value of host type e (of a float, decimal, interval or jsonb class) whose
+// carrier is c, the built-in value of e's class: it takes c without a copy.
+export function hostClassValueOf(e: HostTypeEntry, c: CarriedValue): HostValue {
+  return { kind: "host", type: e.name, carried: c, entry: e };
+}
+
+// hostCarried is a host value of a float, decimal, interval or jsonb class as the built-in value of
+// its class (its carrier), which every byte rule reads; null for any other value. It allocates
+// nothing.
+export function hostCarried(v: Value): CarriedValue | null {
+  return v.kind === "host" ? (v.carried ?? null) : null;
+}
+
+// carrierOf is v's carrier when v is a carried host value (hostCarried), else v.
+export function carrierOf(v: Value): Value {
+  return v.kind === "host" && v.carried !== undefined ? v.carried : v;
+}
+
+// isCarriedValue reports a built-in value of a float, decimal, interval or jsonb class (a carrier).
+export function isCarriedValue(v: Value): v is CarriedValue & Value {
+  return (
+    v.kind === "f32" ||
+    v.kind === "f64" ||
+    v.kind === "decimal" ||
+    v.kind === "interval" ||
+    v.kind === "jsonb"
+  );
+}
+
+// carriedForm names the form a carried value is built in (host-types.md §2.1): "a float", "a
+// decimal", "an interval", "a jsonb value".
+function carriedForm(k: CarriedValue["kind"]): string {
+  switch (k) {
+    case "f32":
+    case "f64":
+      return "a float";
+    case "decimal":
+      return "a decimal";
+    case "interval":
+      return "an interval";
+    default:
+      return "a jsonb value";
+  }
+}
+
+// classCarriedKind is the carried value kind of carried class c (the f32 of float32, …).
+function classCarriedKind(c: LayoutClass): CarriedValue["kind"] {
+  switch (c) {
+    case "float32":
+      return "f32";
+    case "float64":
+      return "f64";
+    case "decimal":
+      return "decimal";
+    case "interval":
+      return "interval";
+    default:
+      return "jsonb";
+  }
+}
+
+// floatCarrier is the built-in value of a float class holding f: an f32 of f rounded to binary32 when
+// f32, else an f64.
+export function floatCarrier(f: number, f32: boolean): CarriedValue {
+  return f32 ? { kind: "f32", value: Math.fround(f) } : { kind: "f64", value: f };
+}
+
+// bindCarried re-forms a carried value built for type e (its form already checked) into e's class: a
+// float32 class rounds its float to binary32, a float64 class holds an f64, and a decimal is checked
+// against the decimal class's limits (22003).
+export function bindCarried(c: CarriedValue, e: HostTypeEntry): HostValue {
+  switch (e.cls) {
+    case "float32":
+      if (c.kind === "f32" || c.kind === "f64") c = floatCarrier(c.value, true);
+      break;
+    case "float64":
+      if (c.kind === "f32") c = { kind: "f64", value: c.value };
+      break;
+    case "decimal":
+      if (c.kind === "decimal") c = { kind: "decimal", dec: c.dec.checkCap() };
+      break;
+  }
+  return hostClassValueOf(e, c);
+}
+
+// checkCarriedResult is a carried class's host routine result (an input's, a typmod_apply's) checked
+// against the class's lane form: a number for a float class, a Decimal, an interval or a node tree;
+// a result of another form is null, which the caller raises as its routine's error.
+function carriedOfLane(cls: LayoutClass, r: unknown): CarriedValue | null {
+  switch (cls) {
+    case "float32":
+    case "float64":
+      return typeof r === "number" ? floatCarrier(r, cls === "float32") : null;
+    case "decimal":
+      return r instanceof Decimal ? { kind: "decimal", dec: r.checkCap() } : null;
+    case "interval":
+      return typeof r === "object" && r !== null && "months" in r && "days" in r && "micros" in r
+        ? { kind: "interval", iv: r as Interval }
+        : null;
+    case "jsonb":
+      return typeof r === "object" && r !== null && "kind" in r
+        ? { kind: "jsonb", node: r as JsonNode }
+        : null;
+    default:
+      return null;
+  }
+}
+
+// carriedLaneValue is a carried value as its class's lane value: the number, the Decimal, the
+// Interval or the node tree.
+function carriedLaneValue(c: CarriedValue): number | Decimal | Interval | JsonNode {
+  switch (c.kind) {
+    case "f32":
+    case "f64":
+      return c.value;
+    case "decimal":
+      return c.dec;
+    case "interval":
+      return c.iv;
+    default:
+      return c.node;
+  }
+}
+
+// carriedCmpHook orders two carried values of one class as the built-in type of the class does
+// (value.ts carriedCmp: floats by the total order, decimals by value, intervals by their span, jsonb
+// by json.md §5's order); set by value.ts, which owns those comparisons.
+let carriedCmpHook: ((a: CarriedValue, b: CarriedValue) => number) | null = null;
+
+export function setCarriedCmpHook(f: (a: CarriedValue, b: CarriedValue) => number): void {
+  carriedCmpHook = f;
+}
 
 // hostValueOf builds a value of a registered (or placeholder) host type of a bytes class (varbytes or
 // bytes(n)) from its body.
@@ -1781,10 +2156,12 @@ export function storedHostValue(e: HostTypeEntry, body: Uint8Array): Value {
 // its stored body checked against its codec's range (XX001, time.md §5), or a host value
 // (hostIntValueOf).
 export function storedIntValueOf(e: HostTypeEntry, n: bigint): Value {
-  if (e.valueKind === null) return hostIntValueOf(e, n);
+  // A stored range is a built-in's (time's) or, from step 6c item 6d, a host type's (A-3): its own or
+  // its codec's (time_io's).
   if (e.storedValid !== null && !e.storedValid(n)) {
     throw engineError("data_corrupted", `${e.name} value out of range`);
   }
+  if (e.valueKind === null) return hostIntValueOf(e, n);
   return inlineIntValue(e, n);
 }
 
@@ -1821,13 +2198,14 @@ export function hostBoolValueOf(e: HostTypeEntry, b: boolean): HostValue {
 export function retagHost(v: HostValue, e: HostTypeEntry): HostValue {
   if (v.body !== undefined) return hostValueOf(e, v.body);
   if (v.bool !== undefined) return hostBoolValueOf(e, v.bool);
+  if (v.carried !== undefined) return hostClassValueOf(e, v.carried);
   return hostIntValueOf(e, v.int);
 }
 
 // hostFormRank orders a host value's forms for a mixed pair, which never meets (one host type per
-// comparison): a boolean, then an integer, then bytes.
+// comparison): a boolean, then an integer, then a carried value, then bytes.
 function hostFormRank(v: HostValue): number {
-  return v.bool !== undefined ? 0 : v.body === undefined ? 1 : 2;
+  return v.bool !== undefined ? 0 : v.int !== undefined ? 1 : v.carried !== undefined ? 2 : 3;
 }
 
 // hostCmp orders two values of one host type by its class (host-types.md §1): an integer class
@@ -1839,6 +2217,10 @@ export function hostCmp(a: HostValue, b: HostValue): number {
       return a.bool === b.bool ? 0 : a.bool ? 1 : -1;
     if (a.int !== undefined && b.int !== undefined)
       return a.int < b.int ? -1 : a.int > b.int ? 1 : 0;
+    // A float, decimal, interval or jsonb class's values order as the built-in type of the class
+    // (builtin-registration.md §7 step 6c item 6d).
+    if (a.carried !== undefined && b.carried !== undefined)
+      return carriedCmpHook!(a.carried, b.carried);
     return hostFormRank(a) - hostFormRank(b) < 0 ? -1 : 1;
   }
   const e = a.entry;
@@ -1862,6 +2244,7 @@ function compareBytes(x: Uint8Array, y: Uint8Array): number {
 // without its host code (an unavailable type, §9) it has none (XX002).
 export function encodeHostKey(v: HostValue): Uint8Array {
   if (v.bool !== undefined) return encodeBool(v.bool);
+  if (v.carried !== undefined) return carriedKeyHook!(v.carried);
   if (v.body === undefined) return encodeInt(v.entry?.carrier ?? "i64", v.int);
   const e = v.entry;
   if (e !== undefined) {
@@ -1885,8 +2268,17 @@ export function hostKeyBytes(v: HostValue): Uint8Array | null {
 // encodes by the column's carrier scalar (hostColType).
 export function hostCarrier(v: HostValue): Value {
   if (v.bool !== undefined) return { kind: "bool", value: v.bool };
+  if (v.carried !== undefined) return v.carried;
   if (v.body === undefined) return { kind: "int", int: v.int };
   return v;
+}
+
+// carriedKeyHook is the key of a carried value, the built-in value's (executor.ts encodeKeyValue over
+// its own kind); set by executor.ts, which owns the key encoders.
+let carriedKeyHook: ((c: CarriedValue) => Uint8Array) | null = null;
+
+export function setCarriedKeyHook(f: (c: CarriedValue) => Uint8Array): void {
+  carriedKeyHook = f;
 }
 
 // renderedHostValue rebuilds a host value received from another thread (the async transport): its
@@ -1894,9 +2286,60 @@ export function hostCarrier(v: HostValue): Value {
 // routine can reach again, so it carries a private entry whose output is that text.
 export function renderedHostValue(
   typeName: string,
-  body: Uint8Array | bigint | boolean,
+  body: Uint8Array | bigint | boolean | CarriedValue,
   text: string,
 ): Value {
+  if (typeof body === "object" && !(body instanceof Uint8Array)) {
+    const cls: LayoutClass =
+      body.kind === "f32"
+        ? "float32"
+        : body.kind === "f64"
+          ? "float64"
+          : body.kind === "decimal"
+            ? "decimal"
+            : body.kind === "interval"
+              ? "interval"
+              : "jsonb";
+    const layout: HostLayout = {
+      classCode: HOST_CLASS_CODE.get(cls)!,
+      width: 0,
+      gist: false,
+      kind: 0,
+    };
+    const lanes: HostClassLanes = {
+      input: null,
+      output: () => text,
+      typmodInput: null,
+      storedValid: null,
+    };
+    const e = new HostTypeEntry(
+      typeName,
+      "",
+      0,
+      null,
+      null,
+      null,
+      "",
+      layout,
+      null,
+      null,
+      null,
+      null,
+      "U",
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      lanes,
+    );
+    return { kind: "host", type: typeName, carried: body, entry: e };
+  }
   if (typeof body === "boolean") {
     const layout: HostLayout = {
       classCode: HOST_CLASS_CODE.get("bool")!,
@@ -1944,6 +2387,12 @@ export function renderedHostValue(
 // hostOutput renders a host value through its type's output. A value the engine never bound (a
 // host printing its own unchecked value) or of an unavailable type gets a neutral form.
 export function hostOutput(v: Value & { kind: "host" }): string {
+  if (v.carried !== undefined) {
+    const out = v.entry?.classOutput;
+    // An unchecked or unavailable value renders in its class's built-in form (§9).
+    if (out === null || out === undefined) return `${v.type}:${carriedText(v.carried)}`;
+    return out(v.carried);
+  }
   if (v.bool !== undefined) {
     const out = v.entry?.boolOutput;
     if (out === null || out === undefined) return `${v.type}:${v.bool}`;
@@ -1964,15 +2413,31 @@ export function hostOutput(v: Value & { kind: "host" }): string {
 }
 
 // hostValueForm names the form a host value was built in (host-types.md §2.1): "bytes", "an
-// integer" or "a boolean", as entryValueForm names a class's.
+// integer", "a boolean", "a float", "a decimal", "an interval" or "a jsonb value", as entryValueForm
+// names a class's.
 function hostValueForm(v: HostValue): string {
+  if (v.carried !== undefined) return carriedForm(v.carried.kind);
   return v.bool !== undefined ? "a boolean" : v.body === undefined ? "an integer" : "bytes";
 }
 
 // entryValueForm names the form a value of e's class is built in: "an integer" for an integer
-// class, "a boolean" for bool, "bytes" for bytes(n) and varbytes.
+// class, "a boolean" for bool, a float, decimal, interval or jsonb class's, "bytes" for bytes(n) and
+// varbytes.
 function entryValueForm(e: HostTypeEntry): string {
+  if (CARRIED_CLASSES.has(e.cls)) return carriedForm(classCarriedKind(e.cls));
   return e.isBool ? "a boolean" : e.isInt ? "an integer" : "bytes";
+}
+
+// carriedTextHook renders a carried value as the built-in value of its class (value.ts render); set
+// by value.ts.
+let carriedTextHook: ((c: CarriedValue) => string) | null = null;
+
+export function setCarriedTextHook(f: (c: CarriedValue) => string): void {
+  carriedTextHook = f;
+}
+
+function carriedText(c: CarriedValue): string {
+  return carriedTextHook!(c);
 }
 
 // checkHostForm checks a value of e's name against e's class (host-types.md §2.1): 22000 for a value
@@ -2002,6 +2467,8 @@ export function bindHost(v: HostValue, e: HostTypeEntry): HostValue {
     );
   }
   checkHostForm(v, e);
+  // A float32 class rounds to binary32; a decimal is checked against its class's limits.
+  if (v.carried !== undefined) return bindCarried(v.carried, e);
   return retagHost(v, e);
 }
 
@@ -2089,6 +2556,17 @@ export function readTypmodInput(
   iz: InputZone | undefined,
 ): HostValue {
   if (e.unavailable !== "") throw e.unavailableErr();
+  if (e.classTypmodInput !== null) {
+    // A carried class's codec typmod input (interval_io's, builtin-registration.md §7 step 6c item
+    // 6d).
+    let cv: CarriedValue;
+    try {
+      cv = e.classTypmodInput(text, tm);
+    } catch (err) {
+      throw hostInputErr(e, text, err);
+    }
+    return hostClassValueOf(e, cv);
+  }
   const c = e.typmodReadsSession ? inputContext(e, iz) : null;
   let v: HostValue;
   if (e.hostIntTypmodInput !== null) {
@@ -2176,6 +2654,20 @@ export function parseHost(e: HostTypeEntry, text: string): HostValue {
     }
     if (typeof b !== "boolean") throw hostInputErr(e, text, null);
     return hostBoolValueOf(e, b);
+  }
+  if (e.carriesClass) {
+    // A host type of a float, decimal, interval or jsonb class (builtin-registration.md §7 step 6c
+    // item 6d): its input's value in its class's built-in form, carried with the type; a decimal is
+    // checked against the class's limits.
+    if (e.classInput === null) throw e.unavailableErr();
+    let c: CarriedValue;
+    try {
+      c = e.classInput(text);
+    } catch (err) {
+      throw hostInputErr(e, text, err);
+    }
+    if (c.kind === "decimal") c = { kind: "decimal", dec: c.dec.checkCap() };
+    return hostClassValueOf(e, c);
   }
   if (e.isInt) {
     if (e.intInput === null) throw e.unavailableErr();
@@ -2453,7 +2945,7 @@ function addHostType(
   if (codec !== null) {
     // The codec supplies the class and the input and output (bound for every row: the engine_codec
     // unit test), and its typmod rules and session input (builtin-registration.md §7 step 6c item
-    // 6c).
+    // 6c), and time_io its stored range (6d).
     if (builtin === null) checkCodecForms(t.name, spec, codec);
     layout = {
       classCode: HOST_CLASS_CODE.get(codec.row.class)!,
@@ -2463,17 +2955,24 @@ function addHostType(
     };
   } else {
     layout = parseHostClass(t.name, spec.class);
-    const session = layout.classCode !== HOST_CLASS_CODE.get("bool") && "sessionInput" in spec;
-    if (
-      (typeof spec.input !== "function" && !(session && typeof spec.sessionInput === "function")) ||
-      typeof spec.output !== "function"
-    ) {
-      throw engineError(
-        "invalid_parameter_value",
-        `host type ${t.name}: input and output are required`,
-      );
+    const lc = HOST_CLASS_OF_CODE.get(layout.classCode)!;
+    if (CARRIED_CLASSES.has(lc)) {
+      // A float, decimal, interval or jsonb class (builtin-registration.md §7 step 6c item 6d).
+      checkClassLanes(t.name, spec, lc);
+    } else {
+      const session = layout.classCode !== HOST_CLASS_CODE.get("bool") && "sessionInput" in spec;
+      if (
+        (typeof spec.input !== "function" &&
+          !(session && typeof spec.sessionInput === "function")) ||
+        typeof spec.output !== "function"
+      ) {
+        throw engineError(
+          "invalid_parameter_value",
+          `host type ${t.name}: input and output are required`,
+        );
+      }
+      checkInputForms(t.name, spec, layout);
     }
-    checkInputForms(t.name, spec, layout);
   }
   const version = t.version ?? 0;
   if (!Number.isInteger(version) || version < 0 || version > 0xffffffff) {
@@ -2516,12 +3015,34 @@ function addHostType(
       `host type ${t.name}: a class rule needs a type modifier`,
     );
   }
-  const typmod = registrationTypmod(t.name, tm, isInt);
-  const key = t.key ?? null;
+  const typmod = registrationTypmod(t.name, tm, isInt, cls!);
+  const storedRange = (t as HostIntTypeSpec).storedRange;
+  if (storedRange !== undefined && storedRange !== null) {
+    if (typeof storedRange !== "function") {
+      throw engineError(
+        "invalid_parameter_value",
+        `host type ${t.name}: a stored range must be a function`,
+      );
+    }
+    if (codec !== null && codec.storedValid !== null) {
+      throw engineError(
+        "invalid_parameter_value",
+        `host type ${t.name}: type codec ${codec.row.name} brings its own stored range`,
+      );
+    }
+    if (!isInt) {
+      // A stored range is an integer class's (A-3, builtin-registration.md §7 step 6c item 6d).
+      throw engineError(
+        "invalid_parameter_value",
+        `host type ${t.name}: a stored range needs an integer class`,
+      );
+    }
+  }
+  const key = (t as HostBytesTypeSpec).key ?? null;
   if (key !== null && typeof key !== "function") {
     throw engineError("invalid_parameter_value", `host type ${t.name}: key must be a function`);
   }
-  const notComparable = t.comparable === false;
+  const notComparable = (t as HostBytesTypeSpec).comparable === false;
   if (classOf !== null && (key !== null || notComparable)) {
     // A class rule keeps the class's own equality, order and key (layout-classes.md §13.7 7i item 1).
     throw engineError(
@@ -2574,6 +3095,12 @@ function newEntry(
   let intOutput: HostIntOutput | null = null;
   let boolIO: HostBoolIO | null = null;
   let forms: HostInputForms | null = null;
+  let lanes: HostClassLanes | null = null;
+  const storedRange = (t as HostIntTypeSpec).storedRange ?? null;
+  if (storedRange !== null) {
+    // An integer-class type's stored range (A-3, builtin-registration.md §7 step 6c item 6d).
+    lanes = { input: null, output: null, typmodInput: null, storedValid: storedRange };
+  }
   if (codec !== null) {
     input = codec.input;
     output = codec.output;
@@ -2585,7 +3112,11 @@ function newEntry(
       // express them (builtin-registration.md §7 step 6c item 6c): timestamp_io's and
       // timestamptz_io's precision as typmod_in / typmod_out / typmod_apply, timestamptz_io's zone
       // input, and its session output, rendering in the session zone.
+      // From 6d a float, decimal, interval or jsonb codec's input and output in its class's lane,
+      // with decimal_io's numeric(p,s) and interval_io's precision (and its typmod input), and
+      // time_io's stored range (A-3).
       typmod = codec.hostTypmod;
+      if (codec.hostLanes !== null) lanes = codec.hostLanes;
       if (codec.row.sessionInput && codec.zoneInput !== null) {
         forms = {
           typmodInput: null,
@@ -2606,6 +3137,30 @@ function newEntry(
     intInput = it.input ?? null;
     intOutput = it.output;
     forms = registrationForms(it, true);
+  } else if (cls !== undefined && CARRIED_CLASSES.has(cls)) {
+    // A float, decimal, interval or jsonb class (builtin-registration.md §7 step 6c item 6d): its
+    // input and output over the class's built-in value, a float32 class's input rounded to binary32.
+    const ct = t as unknown as {
+      input: (text: string) => unknown;
+      output: (v: unknown) => string;
+    };
+    const name = t.name;
+    const form = carriedForm(classCarriedKind(cls));
+    lanes = {
+      input: (text: string): CarriedValue => {
+        const r = carriedOfLane(cls, ct.input(text));
+        if (r === null) {
+          throw engineError(
+            "data_exception",
+            `a value of host type ${name} must be built from ${form}`,
+          );
+        }
+        return r;
+      },
+      output: (c: CarriedValue): string => ct.output(carriedLaneValue(c)),
+      typmodInput: null,
+      storedValid: null,
+    };
   } else {
     const bt = t as HostBytesTypeSpec;
     input = bt.input ?? null;
@@ -2637,6 +3192,7 @@ function newEntry(
       null,
       null,
       forms,
+      lanes,
     );
   }
   const scalar = scalarTypeFromName(row.id) ?? null;
@@ -2681,6 +3237,35 @@ function newEntry(
     codec.widthOfTypmod,
     codec.jsonbIO,
   );
+}
+
+// checkClassLanes is registerType's check of a float, decimal, interval or jsonb class type
+// (builtin-registration.md §7 step 6c item 6d): its input and output, and no form a carried class does
+// not take — a session or typmod-aware input, a class rule (the integer and bytes lanes'), each SQLSTATE
+// 22023. The fields are not its spec's: a JavaScript caller may still pass them.
+function checkClassLanes(
+  name: string,
+  spec: HostBytesTypeSpec | HostIntTypeSpec | HostBoolTypeSpec,
+  cls: LayoutClass,
+): void {
+  const bad = (msg: string): never => {
+    throw engineError("invalid_parameter_value", `host type ${name}: ${msg}`);
+  };
+  if (typeof spec.input !== "function" || typeof spec.output !== "function") {
+    bad("input and output are required");
+  }
+  if ("sessionInput" in spec && spec.sessionInput !== undefined) {
+    bad(`a ${cls} class takes no session input`);
+  }
+  const tm = spec.typmod as HostTypmodSpec<unknown, unknown, unknown> | undefined | null;
+  if (tm !== undefined && tm !== null) {
+    if (tm.input !== undefined || tm.sessionInput !== undefined) {
+      bad(`a ${cls} class takes no typmod input`);
+    }
+    if (tm.classOf !== undefined && tm.classOf !== null) {
+      bad("a class rule needs an integer or bytes class");
+    }
+  }
 }
 
 // checkCodecForms is registerType's check of a type naming codec (builtin-registration.md §7 step 6c
@@ -2785,6 +3370,7 @@ function registrationTypmod(
   name: string,
   tm: HostTypmodSpec<HostTypmodApply> | HostTypmodSpec<HostIntTypmodApply> | undefined,
   isInt: boolean,
+  cls: LayoutClass,
 ): HostEntryTypmod | null {
   if (tm === undefined || tm === null) return null;
   if (
@@ -2798,6 +3384,22 @@ function registrationTypmod(
     );
   }
   const classOf = tm.classOf ?? null;
+  if (CARRIED_CLASSES.has(cls)) {
+    // A float, decimal, interval or jsonb class's typmod_apply takes and returns the class's lane value
+    // (builtin-registration.md §7 step 6c item 6d); a result of another form is 22000.
+    const apply = tm.apply as unknown as (v: unknown, typmod: number, explicit: boolean) => unknown;
+    const classApply: HostClassTypmodApply = (c, typmod, explicit) => {
+      const r = carriedOfLane(cls, apply(carriedLaneValue(c), typmod, explicit));
+      if (r === null) {
+        throw engineError(
+          "data_exception",
+          `a value of host type ${name} must be built from ${carriedForm(classCarriedKind(cls))}`,
+        );
+      }
+      return r;
+    };
+    return { in: tm.in, out: tm.out, apply: null, intApply: null, classOf: null, classApply };
+  }
   return isInt
     ? { in: tm.in, out: tm.out, apply: null, intApply: tm.apply as HostIntTypmodApply, classOf }
     : { in: tm.in, out: tm.out, apply: tm.apply as HostTypmodApply, intApply: null, classOf };
@@ -2819,12 +3421,22 @@ function categoryText(c: unknown): string {
 }
 
 // parseHostClass reads a registration's `class` (host-types.md §2.1): absent or "varbytes", "int16",
-// "int32", "int64", "bool", or "bytes(n)" with 1 ≤ n ≤ 255 written in decimal digits. Anything else
-// is 22023.
+// "int32", "int64", "bool", "float32", "float64", "decimal", "interval", "jsonb", or "bytes(n)" with
+// 1 ≤ n ≤ 255 written in decimal digits. Anything else is 22023.
 function parseHostClass(name: string, cls: unknown): HostLayout {
   if (cls === undefined || cls === "varbytes")
     return { classCode: VARBYTES_CODE, width: 0, gist: false, kind: 0 };
-  if (cls === "int16" || cls === "int32" || cls === "int64" || cls === "bool") {
+  if (
+    cls === "int16" ||
+    cls === "int32" ||
+    cls === "int64" ||
+    cls === "bool" ||
+    cls === "float32" ||
+    cls === "float64" ||
+    cls === "decimal" ||
+    cls === "interval" ||
+    cls === "jsonb"
+  ) {
     return { classCode: HOST_CLASS_CODE.get(cls)!, width: 0, gist: false, kind: 0 };
   }
   if (typeof cls === "string") {
@@ -2880,9 +3492,9 @@ export function registerHostGistOpclass(
       `host type ${e.name}: a type with a class rule takes no GiST operator class`,
     );
   }
-  if (e.isInt || e.isBool) {
-    // An integer- or bool-class type has the scalar `=` opclass instead (host-types.md §7, a
-    // follow-on).
+  if (e.cls !== "varbytes" && e.cls !== "bytes") {
+    // A type of any class but the bytes classes has the scalar `=` opclass of its class, if any,
+    // instead (host-types.md §7, a follow-on): its bound bytes are its class's key.
     throw engineError(
       "feature_not_supported",
       `a GiST operator class on host type ${JSON.stringify(typeName)} of class ${hostLayoutName({ ...e.layout(), gist: false })} is not supported yet`,

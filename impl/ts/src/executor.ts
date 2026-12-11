@@ -632,9 +632,11 @@ import {
   scalarlessBuiltins,
   isByteaValue,
   encodeHostKey,
+  carrierOf,
   hostCarrier,
   hostCmp,
   hostKeyBytes,
+  setCarriedKeyHook,
   intEntryValue,
   layoutGistScalar,
   layoutKeyable,
@@ -943,6 +945,7 @@ import {
   HOOK_WIDTH_BUCKET,
 } from "./resolver_hooks.ts";
 import {
+  type CarriedValue,
   type Value,
   copyParamValue,
   arrayValue,
@@ -4304,6 +4307,14 @@ export class Engine {
   checkIndexColumnType(kind: "btree" | "gin" | "gist", ty: Type): void {
     if (kind === "gin") {
       if (typeIsJsonb(ty)) return;
+      if (ty.kind === "host" && typeHostEntry(ty).carriesClass && typeHostEntry(ty).cls === "jsonb") {
+        // A jsonb-class host type: jsonb_ops is jsonb's, bound to jsonb's operators, which no host
+        // type shares (builtin-registration.md §7 step 6c item 6d) — not yet a GIN column.
+        throw engineError(
+          "feature_not_supported",
+          "a gin index on " + typeCanonicalName(ty) + " is not supported yet",
+        );
+      }
       if (ty.kind !== "array") {
         throw engineError(
           "undefined_object",
@@ -37554,8 +37565,9 @@ type StatisticsProbe = { key: Uint8Array; value: Value };
 // Whether a column type has the numeric distance statistics.md §6.2 interpolates over.
 // A numeric layout class: the integer classes and decimal (layout-classes.md §3).
 function statisticsInterpolates(ty: Type): boolean {
-  // A host type of an integer class interpolates as the built-in of its class (host-types.md §8).
-  if (ty.kind === "host") return classInteger(hostKeyScalar(ty.layout));
+  // A host type of a numeric class (an integer class, decimal) interpolates as the built-in of its
+  // class (host-types.md §8).
+  if (ty.kind === "host") return classNumeric(hostKeyScalar(ty.layout));
   return ty.kind === "scalar" && classNumeric(ty.scalar);
 }
 
@@ -37581,6 +37593,10 @@ function statisticsPosition(value: Value): bigint | null {
 function statisticsBucketOffset(lo: Value, v: Value, hi: Value): bigint | null {
   const scale = STATISTICS_INTERPOLATION_SCALE;
   const clamp = (q: bigint): bigint => (q < 0n ? 0n : q > scale ? scale : q);
+  // A decimal-class host value measures as a decimal (host-types.md §8).
+  lo = carrierOf(lo);
+  v = carrierOf(v);
+  hi = carrierOf(hi);
   if (lo.kind === "decimal" && v.kind === "decimal" && hi.kind === "decimal") {
     const offset = v.dec.addUncapped(lo.dec.negate());
     const width = hi.dec.addUncapped(lo.dec.negate());
@@ -43246,10 +43262,14 @@ export function isGistDeferredScalarType(ty: Type): boolean {
   // A preloaded type (bytea) answers as the built-in type it was (layout-classes.md §13.7), by its
   // class's carrier (it has no scalar member, builtin-registration.md §3.6 item 5), when it has an
   // equality (json has none).
+  // A host type of a decimal class answers as decimal does (builtin-registration.md §7 step 6c item
+  // 6d).
   const s =
     ty.kind === "scalar"
       ? ty.scalar
-      : ty.kind === "host" && typeHostEntry(ty).preloaded() && typeEquatable(ty)
+      : ty.kind === "host" &&
+          (typeHostEntry(ty).preloaded() || typeHostEntry(ty).carriesClass) &&
+          typeEquatable(ty)
         ? hostLayoutCarrier(ty.layout)
         : null;
   if (s === null || !hasEquality(s)) return false;
@@ -44293,6 +44313,9 @@ export function encodeKeyValue(ty: ScalarType, value: Value, coll: Collation | n
 // (encodeHostKey).
 function encodeHostKeyAs(ty: ScalarType, v: Value & { kind: "host" }): Uint8Array {
   if (v.bool !== undefined) return encodeBool(v.bool);
+  // A float, decimal, interval or jsonb class's value keys as the built-in value of its class
+  // (builtin-registration.md §7 step 6c item 6d).
+  if (v.carried !== undefined) return encodeCarriedKey(v.carried);
   if (v.body === undefined) {
     return ty === "i16" || ty === "i32" || ty === "i64" ? encodeInt(ty, v.int) : encodeHostKey(v);
   }
@@ -44303,6 +44326,14 @@ function encodeHostKeyAs(ty: ScalarType, v: Value & { kind: "host" }): Uint8Arra
   }
   return encodeHostKey(v);
 }
+
+// encodeCarriedKey is a carried value's key: the built-in value's of its class.
+function encodeCarriedKey(c: CarriedValue): Uint8Array {
+  const ty: ScalarType =
+    c.kind === "interval" ? "intervalcarrier" : c.kind === "jsonb" ? "jsonbcarrier" : c.kind;
+  return encodeKeyValue(ty, c, null);
+}
+setCarriedKeyHook(encodeCarriedKey);
 
 // encodeTypedKey is the order-preserving key bytes for one keyable value given its column Type — the
 // range-aware encoder threaded through every key path (PK, index entry/prefix, FK probe). A range
@@ -47917,6 +47948,9 @@ export function distinctValueKey(v: Value): string {
       // its body under a distinct 'y' tag (collision-free, so a body never collides with a text value
       // of the same bytes): only values of one host type share a column.
       if (v.bool !== undefined) return v.bool ? "hb1" : "hb0";
+      // A float, decimal, interval or jsonb class's value keys as the built-in value of its class
+      // (one host type per column).
+      if (v.carried !== undefined) return distinctValueKey(v.carried);
       if (v.body === undefined) return "h" + v.int.toString();
       // A custom-key value groups by its key, under a distinct 'k' tag (host-types.md §2.3).
       if (v.entry !== undefined && v.entry.customKey)

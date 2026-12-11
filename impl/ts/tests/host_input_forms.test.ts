@@ -149,12 +149,11 @@ test("input forms: registration errors and accepted forms", () => {
     { name, componentId, codec: "timestamptz_io" },
   ];
   for (const spec of ok) assert.equal(registerError(spec), null, JSON.stringify(spec));
-  // The codecs a host may name now include the precision codecs; time_io waits for its stored-range
-  // check (§7 step 6c item 6d).
+  // The codecs a host may name include the precision codecs, and from 6d time_io (with its stored
+  // range) and interval_io (§7 step 6c item 6d).
   const codecs = engineCodecs();
-  for (const want of ["timestamp_io", "timestamptz_io", "date_io"])
+  for (const want of ["timestamp_io", "timestamptz_io", "date_io", "time_io", "interval_io"])
     assert.ok(codecs.includes(want));
-  assert.ok(!codecs.includes("time_io") && !codecs.includes("interval_io"));
 });
 
 // probeType is a varbytes type with a typmod whose session typmod input reads the context by its text:

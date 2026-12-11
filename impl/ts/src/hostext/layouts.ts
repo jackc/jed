@@ -203,6 +203,59 @@ function ticksTypmodInput(text: string, u: number): bigint {
   return n;
 }
 
+// celsiusInput reads an optional `-`, one or more ASCII digits, an optional `.` and digits, and an
+// optional `C`: a temperature in degrees Celsius. Any other text is 22P02.
+function celsiusInput(text: string): number {
+  const num = text.endsWith("C") ? text.slice(0, -1) : text;
+  let ok = num !== "" && num !== "-";
+  let dot = false;
+  for (let i = 0; i < num.length; i++) {
+    const c = num[i]!;
+    if (c >= "0" && c <= "9") continue;
+    if (c === "-" && i === 0) continue;
+    if (c === "." && !dot && i > 0) {
+      dot = true;
+      continue;
+    }
+    ok = false;
+  }
+  if (!ok || num.endsWith(".")) {
+    throw new EngineError(
+      "invalid_text_representation",
+      `invalid input syntax for type celsius: ${JSON.stringify(text)}`,
+    );
+  }
+  const f = Number(num);
+  if (!Number.isFinite(f)) {
+    throw new EngineError("numeric_value_out_of_range", "value out of range for type celsius");
+  }
+  return f;
+}
+
+// celsiusOutput renders the shortest decimal that reads back as v, in positional notation, then C.
+function celsiusOutput(v: number): string {
+  return positionalShortest(v) + "C";
+}
+
+// positionalShortest is the shortest decimal that reads back as v, in positional notation (never an
+// exponent), as Go's strconv.FormatFloat(v, 'f', -1, 64) renders it.
+function positionalShortest(v: number): string {
+  if (Number.isNaN(v)) return "NaN";
+  if (!Number.isFinite(v)) return v > 0 ? "+Inf" : "-Inf";
+  if (Object.is(v, -0)) return "-0";
+  const s = Math.abs(v).toString();
+  const sign = v < 0 ? "-" : "";
+  const e = s.indexOf("e");
+  if (e < 0) return sign + s;
+  const mant = s.slice(0, e).replace(".", "");
+  const exp = Number(s.slice(e + 1));
+  // The mantissa d.ddd × 10^exp: its digits with the point moved exp places right.
+  const point = 1 + exp;
+  if (point <= 0) return sign + "0." + "0".repeat(-point) + mant;
+  if (point >= mant.length) return sign + mant + "0".repeat(point - mant.length);
+  return sign + mant.slice(0, point) + "." + mant.slice(point);
+}
+
 // zstampInput reads `N`, `N local`, `N coll` or `now` (zstamp's comment in register).
 function zstampInput(ctx: HostContext, text: string): bigint {
   if (text === "now") {
@@ -1408,6 +1461,25 @@ function register(b: EnvironmentBuilder): void {
     sessionInput: zstampInput,
     output: zstampOutput,
   });
+  // Host types of the float, decimal, interval and jsonb classes (builtin-registration.md §7 step 6c
+  // item 6d): celsius is a float64 type with its own input and output (a decimal number with an
+  // optional C suffix, rendered with one), kelvin a float32 type naming float32_io, money2 a decimal
+  // type naming decimal_io (and so its (p,s) typmod), lapse an interval type naming interval_io (and
+  // so its precision typmod), doc a jsonb type naming jsonb_io, and tod an int64 type naming time_io,
+  // whose stored range (0 … 24:00:00) a decoded value must meet (XX001). None is the built-in type of
+  // its class: each has its own name, no function and no cast but the I/O casts to text.
+  b.registerType({
+    name: "celsius",
+    componentId: LAYOUTS_COMPONENT_ID,
+    class: "float64",
+    input: celsiusInput,
+    output: celsiusOutput,
+  });
+  b.registerType({ name: "kelvin", componentId: LAYOUTS_COMPONENT_ID, codec: "float32_io" });
+  b.registerType({ name: "money2", componentId: LAYOUTS_COMPONENT_ID, codec: "decimal_io" });
+  b.registerType({ name: "lapse", componentId: LAYOUTS_COMPONENT_ID, codec: "interval_io" });
+  b.registerType({ name: "doc", componentId: LAYOUTS_COMPONENT_ID, codec: "jsonb_io" });
+  b.registerType({ name: "tod", componentId: LAYOUTS_COMPONENT_ID, codec: "time_io" });
   for (const f of functions()) {
     b.registerFunction({
       name: f.name,

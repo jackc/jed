@@ -2196,14 +2196,14 @@ test("the floats are preloaded types", () => {
     assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
     assert.ok(preloadedOfScalar(st)!.inline, `${st}: not body-held`);
     assert.ok(e.cls !== intSibling.cls, `${st}: not an integer class`);
-    // The float classes stay closed to host types (7f item 4).
+    // The float classes are open to host types from step 6c item 6d (7f item 4).
     assert.ok(
-      !LAYOUT_CLASSES.find((c) => c.name === cls)!.host && !HOST_CLASS_CODE_OK.has(e.classCode),
-      `${st}: class open to host types`,
+      LAYOUT_CLASSES.find((c) => c.name === cls)!.host && HOST_CLASS_CODE_OK.has(e.classCode),
+      `${st}: class closed to host types`,
     );
     assert.equal(
       validHostDescriptor("x", "c", e.classCode, 0, 0),
-      false,
+      true,
       `${st}: a host descriptor of a float class`,
     );
     for (const alias of aliases) assert.equal(scalarTypeFromName(alias), st, `${st}: ${alias}`);
@@ -2653,14 +2653,14 @@ test("decimal and interval are preloaded types", () => {
     assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
     assert.ok(preloadedOfScalar(st)!.inline, `${st}: not body-held`);
     assert.equal(preloadedNamed(st), null, `${st}: not named as a body-held type`);
-    // Neither class is open to host types (7h item 5).
+    // Both classes are open to host types from step 6c item 6d (7h item 5).
     assert.ok(
-      !LAYOUT_CLASSES.find((c) => c.name === st)!.host && !HOST_CLASS_CODE_OK.has(e.classCode),
-      `${st}: class open to host types`,
+      LAYOUT_CLASSES.find((c) => c.name === st)!.host && HOST_CLASS_CODE_OK.has(e.classCode),
+      `${st}: class closed to host types`,
     );
     assert.equal(
       validHostDescriptor("x", "c", e.classCode, 0, 0),
-      false,
+      true,
       `${st}: a host descriptor of class ${st}`,
     );
     for (const alias of aliases) assert.equal(scalarTypeFromName(alias), st, `${st}: ${alias}`);
@@ -2688,7 +2688,8 @@ test("decimal and interval are preloaded types", () => {
     assert.ok(at.kind === "array" && at.elem === dt && !typeIsHostOnly(at), `${st}: array type`);
   }
   // interval has no scalar member (builtin-registration.md §3.6 item 5): its entry alone, its value
-  // its codec's inline kind, its stored form its class's carrier; the class is closed to hosts.
+  // its codec's inline kind, its stored form its class's carrier; the class is open to hosts (step 6c
+  // item 6d).
   assert.ok(
     INTERVAL_HOST.preloaded() &&
       INTERVAL_HOST.inline &&
@@ -2701,8 +2702,8 @@ test("decimal and interval are preloaded types", () => {
       scalarTypeFromName("interval") === undefined &&
       INTERVAL_HOST.category === "T" &&
       INTERVAL_HOST.preferred &&
-      !LAYOUT_CLASSES.find((c) => c.name === "interval")!.host &&
-      !HOST_CLASS_CODE_OK.has(INTERVAL_HOST.classCode),
+      LAYOUT_CLASSES.find((c) => c.name === "interval")!.host &&
+      HOST_CLASS_CODE_OK.has(INTERVAL_HOST.classCode),
     "interval entry",
   );
   const ivt = hostT(INTERVAL_HOST);
@@ -3188,12 +3189,12 @@ test("json, jsonb and jsonpath are preloaded types", () => {
       !rtIsJsonb(JSON_RT),
     "jsonb: resolved",
   );
-  // No host may claim jsonb's class, varbytes is open (7j item 5).
+  // A host may claim jsonb's class from step 6c item 6d, and varbytes (7j item 5).
   assert.ok(
-    !LAYOUT_CLASSES.find((c) => c.name === "jsonb")!.host &&
-      !HOST_CLASS_CODE_OK.has(JSONB_HOST.classCode) &&
+    LAYOUT_CLASSES.find((c) => c.name === "jsonb")!.host &&
+      HOST_CLASS_CODE_OK.has(JSONB_HOST.classCode) &&
       HOST_CLASS_CODE_OK.has(JSON_HOST.classCode),
-    "jsonb's class is open to host types, or varbytes is not",
+    "jsonb's class is closed to host types (step 6c item 6d), or varbytes is",
   );
   // The gates over the equality rule (7j item 3): the key scalars are those with an equality, and a
   // GIN element is admitted by having an equality (jsonb, above, included).

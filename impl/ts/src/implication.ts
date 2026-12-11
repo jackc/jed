@@ -161,6 +161,8 @@ function hostConst(v: HostValue): ProverConst | null {
   // A bytea constant is no prover constant, as before bytea was a preloaded type (a pin all cores
   // share; layout-classes.md §13.7).
   if (v.entry === BYTEA_HOST) return null;
+  // A float, decimal, interval or jsonb class's value is no prover constant (a follow-on).
+  if (v.carried !== undefined) return null;
   if (v.body !== undefined && v.entry !== undefined && (v.entry.customKey || !v.entry.comparable))
     return null;
   return { kind: "host", v };

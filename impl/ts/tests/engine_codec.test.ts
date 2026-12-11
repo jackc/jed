@@ -85,11 +85,17 @@ test("engineCodecs lists the codecs offered to a host", () => {
     "int32_io",
     "int64_io",
     "bool_io",
+    "decimal_io",
     "bytea_io",
     "uuid_io",
     "timestamp_io",
     "timestamptz_io",
+    "interval_io",
+    "float32_io",
+    "float64_io",
     "date_io",
+    "time_io",
+    "jsonb_io",
   ]);
   const list = engineCodecs();
   list[0] = "mutated";
@@ -158,8 +164,8 @@ test("host codec type registration", () => {
   const consistent = (): boolean => true;
   for (const [name, componentId, codec, want] of [
     ["nodate", "test/x", "nope_io", "42883"],
-    ["myfloat", "test/x", "float64_io", "0A000"],
-    ["mytime", "test/x", "time_io", "0A000"],
+    ["mytext", "test/x", "text_io", "0A000"],
+    ["myjson", "test/x", "json_io", "0A000"],
     ["date", "test/x", "date_io", "42710"],
     ["jsonb", "test/x", "bytea_io", "42710"],
     ["isodate", "", "date_io", "22023"],

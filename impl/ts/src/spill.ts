@@ -18,11 +18,13 @@ import {
   BYTEA_HOST,
   type HostTypeEntry,
   hostBoolValueOf,
+  hostClassValueOf,
   hostIntValueOf,
   hostValueOf,
 } from "./host_type.ts";
 import type { Row } from "./storage.ts";
 import {
+  type CarriedValue,
   type Value,
   byteaValue,
   emptyRangeValue,
@@ -558,6 +560,14 @@ function writeValue(w: ByteWriter, v: Value): void {
       w.bytesField(new TextEncoder().encode(v.text));
       break;
     case "host":
+      if (v.carried !== undefined) {
+        // A float, decimal, interval or jsonb class's host value — tag 28: its type's interned id,
+        // then its class's built-in value.
+        w.u8(28);
+        w.u32(spillHostId(v));
+        writeValue(w, v.carried);
+        break;
+      }
       if (v.body === undefined) {
         // An integer- or bool-class host value — tag 27: its type's interned id, then the integer
         // (a boolean's 0 or 1); the type's class tells the form back.
@@ -663,6 +673,13 @@ function readValue(r: SpillByteReader): Value {
       return t.entry !== undefined
         ? hostValueOf(t.entry, body)
         : { kind: "host", type: t.name, body };
+    }
+    case 28: {
+      const t = SPILL_HOST_TYPES[readU32(r)]!;
+      const c = readValue(r) as CarriedValue;
+      return t.entry !== undefined
+        ? hostClassValueOf(t.entry, c)
+        : { kind: "host", type: t.name, carried: c };
     }
     case 27: {
       const t = SPILL_HOST_TYPES[readU32(r)]!;

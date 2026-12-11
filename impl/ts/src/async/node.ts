@@ -19,7 +19,21 @@ export { TransportError } from "./errors.ts";
 export { EngineError } from "../errors.ts";
 export { Decimal } from "../decimal.ts";
 export * from "../value.ts";
-export { hostBoolValue, hostIntValue, hostValue } from "../host_type.ts";
+export {
+  hostBoolValue,
+  hostDecimal,
+  hostDecimalValue,
+  hostFloat,
+  hostFloatValue,
+  hostIntValue,
+  hostInterval,
+  hostIntervalValue,
+  hostJsonb,
+  hostJsonbValue,
+  hostValue,
+} from "../host_type.ts";
+export type { Interval } from "../interval.ts";
+export type { JsonNode } from "../json.ts";
 export { engineKernels } from "../engine_kernel.ts";
 export { engineCodecs } from "../engine_codec.ts";
 export type { EngineKernelInfo, EngineKernelSlot } from "../engine_kernel.ts";

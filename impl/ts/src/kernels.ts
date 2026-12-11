@@ -19,6 +19,7 @@ import {
   adjustIntervalTypmod,
   assignmentError,
   castArrayTypmod,
+  coerceDecimal,
   coerceStringToArray,
   coerceStringToArrayUnder,
   floatUnderflow,
@@ -32,7 +33,13 @@ import {
 import type { Expr, SrcLoc, TypeMod } from "./ast.ts";
 import type { AggCtx, RExpr, ResolvedType } from "./executor.ts";
 import { EngineError, atPosition, engineError, positionedAt } from "./errors.ts";
-import { assignableTo, commonArrayType, commonType, exprLocation } from "./eval_ops.ts";
+import {
+  assignableTo,
+  commonArrayType,
+  commonType,
+  exprLocation,
+  validateDecimalTypmod,
+} from "./eval_ops.ts";
 import { foldConstants } from "./fold.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
 import { emptyRangeValue, parseRecordTokens, textValue } from "./value.ts";
@@ -67,6 +74,7 @@ import {
 import {
   setBoolInputHook,
   setDecimalIntervalHooks,
+  setDecimalTypmodHooks,
   setIntervalTypmodHooks,
   setFloatInputHook,
   setIntInputHook,
@@ -1642,6 +1650,10 @@ setDecimalIntervalHooks(
 // A declared interval qualifier and precision cut a value (adjustIntervalTypmod) and read a string
 // under the qualifier (parseIntervalTypmod; interval.md §6.1, builtin-registration.md §3.6 item 5).
 setIntervalTypmodHooks(adjustIntervalTypmod, parseIntervalTypmod);
+
+// A host type naming decimal_io takes numeric(p,s)'s typmod rule and rounding (builtin-registration.md
+// §7 step 6c item 6d).
+setDecimalTypmodHooks(validateDecimalTypmod, coerceDecimal);
 
 // The preloaded json types' input and output (layout-classes.md §13.7 7j): json_in is validateJson
 // (the text kept verbatim), jsonb_in and jsonb_out are jsonbIn and jsonbOut, and jsonpath_in is the

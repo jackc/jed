@@ -449,7 +449,7 @@ export function decodeTypeDirEntry(
   if (
     (flags & 0x80) !== 0 ||
     !hostKindOK(kind, code) ||
-    ((flags & HOST_FLAG_GIST) !== 0 && (isIntegerCode(code) || cls === "bool"))
+    ((flags & HOST_FLAG_GIST) !== 0 && cls !== "bytes" && cls !== "varbytes")
   )
     throw bad("invalid flags");
   const pairs: TypeDirPair[] = [];
@@ -532,8 +532,8 @@ export class TypeDirLoad {
         reason = `the database was written with layout ${hostLayoutName(dl)}, but layout ${hostLayoutName(layoutOf(e.classCode, e.width, e.dirFlags & HOST_KIND_MASK))} is preloaded`;
       }
       if (!HOST_CLASS_CODE_OK.has(s.classCode)) {
-        // A placeholder holds a value form a host may claim; the bytes of a float, decimal, interval
-        // or jsonb type need its own rules (format.md *Load*).
+        // A placeholder holds a value form a host may claim (format.md *Load*); from format 83 a
+        // host may claim every class, so no entry reaches here.
         throw engineError(
           "collation_version_mismatch",
           `type ${JSON.stringify(s.name)} is not available: ${reason}`,
