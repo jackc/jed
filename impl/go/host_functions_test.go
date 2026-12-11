@@ -2228,8 +2228,8 @@ func TestFloatsArePreloadedTypes(t *testing.T) {
 			p.e.internID() != p.id || p.e.name != p.st.CanonicalName() {
 			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
 		}
-		// The float classes stay closed to host types (7f item 4).
-		if layoutClasses[p.class].host || hostClassCodeOK[p.e.classCode] {
+		// The float classes are open to host types (builtin-registration.md §7 step 6c item 6d).
+		if !layoutClasses[p.class].host || !hostClassCodeOK[p.e.classCode] {
 			t.Fatalf("%s: class %v is open to host types", p.e.name, p.class)
 		}
 		for _, alias := range p.aliases {
@@ -2639,8 +2639,8 @@ func TestDecimalIntervalArePreloadedTypes(t *testing.T) {
 			p.e.internID() != p.id || p.e.name != p.st.CanonicalName() || preloadedNamed(p.e.name) != nil {
 			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
 		}
-		// Neither class is open to host types (7h item 5).
-		if layoutClasses[p.class].host || hostClassCodeOK[p.e.classCode] {
+		// Both classes are open to host types (builtin-registration.md §7 step 6c item 6d).
+		if !layoutClasses[p.class].host || !hostClassCodeOK[p.e.classCode] {
 			t.Fatalf("%s: class %v is open to host types", p.e.name, p.class)
 		}
 		for _, alias := range p.aliases {
@@ -2729,11 +2729,12 @@ func TestDecimalIntervalArePreloadedTypes(t *testing.T) {
 		}
 	}
 	// interval has no scalar member (builtin-registration.md §3.6 item 5): its entry alone, its value
-	// its codec's inline kind, its stored form its class's carrier; the class is closed to hosts.
+	// its codec's inline kind, its stored form its class's carrier; the class is open to hosts (§7 step
+	// 6c item 6d).
 	if intervalHostType.scalarMember() || !intervalHostType.inline || intervalHostType.class() != layoutInterval ||
 		intervalHostType.valueKind != ValInterval || preloadedNamed("interval") != intervalHostType ||
-		intervalHostType.internID() != intervalHostID || layoutClasses[layoutInterval].host ||
-		hostClassCodeOK[intervalHostType.classCode] {
+		intervalHostType.internID() != intervalHostID || !layoutClasses[layoutInterval].host ||
+		!hostClassCodeOK[intervalHostType.classCode] {
 		t.Fatalf("interval entry %+v", intervalHostType)
 	}
 	if c, pref := intervalHostType.categoryPair(); c != 'T' || !pref {
@@ -2988,9 +2989,9 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	if sig := hostSig(jbe); sig.host != jbe || sig.scalar != scalarNone || sig.outputIsUTF8Text() || !jsonbRT.isJsonb() || sig.resolved() != jsonbRT || !jsonbRT.inClass(layoutJsonb) {
 		t.Fatalf("jsonb: signature %+v", sig)
 	}
-	// No host may claim jsonb's class; varbytes is open (7j item 5).
-	if layoutClasses[layoutJsonb].host || hostClassCodeOK[jsonbHostType.classCode] || !hostClassCodeOK[jsonHostType.classCode] {
-		t.Fatal("jsonb's class is open to host types, or varbytes is not")
+	// A host may claim jsonb's class (builtin-registration.md §7 step 6c item 6d), and varbytes.
+	if !layoutClasses[layoutJsonb].host || !hostClassCodeOK[jsonbHostType.classCode] || !hostClassCodeOK[jsonHostType.classCode] {
+		t.Fatal("jsonb's or varbytes's class is closed to host types")
 	}
 	// json's input is json_in: well-formedness checked, the text kept verbatim (json.md §4).
 	for _, text := range []string{` {"b":1, "a" : [1, 2.50], "b": 2} `, `"\u0000"`, `[]`} {

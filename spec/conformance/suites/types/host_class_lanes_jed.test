@@ -1,0 +1,410 @@
+# Host types of the float32, float64, decimal, interval and jsonb layout classes, and time_io's stored
+# range (spec/design/builtin-registration.md §7 step 6c item 6d; host-types.md §2.1), through the
+# `layouts` test extension: celsius is a float64 type with its own input and output, kelvin a float32
+# type naming float32_io, money2 a decimal type naming decimal_io (numeric's (p,s) typmod), lapse an
+# interval type naming interval_io (interval's precision typmod), doc a jsonb type naming jsonb_io and
+# tod an int64 type naming time_io. Each is stored, keyed, indexed, compared, ordered, grouped and
+# analyzed as the built-in type of its class, and is not that type: no operator, function or cast of
+# it applies but the I/O casts. jed-only (the extension has no PostgreSQL counterpart);
+# cross-core-checked.
+# requires: host.types, host.type_codecs, host.typmods, host.class_lanes, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.gist_index, ddl.gist_scalar_index, ddl.gin_index, maintenance.analyze, dml.insert, dml.insert_select, dml.update, query.select, query.select_no_from, query.order_by, query.where_eq, query.group_by, query.aggregates, query.distinct, query.explain, query.set_returning, expr.array_subscript, cast.explicit, cast.string_literal, types.i32, types.f64, types.decimal, types.text, types.array, types.composite, types.domain
+# load-extension: layouts
+
+# ---- input, output, typmods ---------------------------------------------------------------------
+
+query TTTTTT nosort
+SELECT celsius '21.5', '-3C'::celsius, kelvin '0.1', money2 '12.345', '1 day 2 hours'::lapse, doc '{"b": 1, "a": [true, null]}'
+----
+21.5C
+-3C
+0.1
+12.345
+1 day 02:00:00
+{"a": [true, null], "b": 1}
+
+query TTTT nosort
+SELECT '12.345'::money2(5,2), money2(6,1) '99.96', '1 day 02:03:04.5678'::lapse(2), tod '12:34:56.789'
+----
+12.35
+100.0
+1 day 02:03:04.57
+12:34:56.789
+
+query TT nosort
+SELECT '23:59:59.9999999'::tod, '24:00:00'::tod
+----
+24:00:00
+24:00:00
+
+statement error 22P02
+SELECT 'warm'::celsius
+
+statement error 22P02
+SELECT '1.5x'::money2
+
+statement error 22003
+SELECT '123.4'::money2(4,2)
+
+statement error 22007
+SELECT 'not a lapse'::lapse
+
+statement error 22P02
+SELECT '{bad'::doc
+
+statement error 22008
+SELECT '24:00:01'::tod
+
+statement error 42601
+SELECT '1'::money2(1,2,3)
+
+statement error 22023
+SELECT '1'::money2(0)
+
+# A float32 type rounds to binary32 as f32 does.
+query T nosort
+SELECT kelvin '3.14159265358979'
+----
+3.1415927
+
+statement error 22003
+SELECT kelvin '1e39'
+
+# ---- not the built-in type of its class ---------------------------------------------------------
+
+statement error 42883
+SELECT celsius '1' + celsius '2'
+
+statement error 42883
+SELECT money2 '1' + 1
+
+statement error 42883
+SELECT doc '{"a": 1}' -> 'a'
+
+statement error 42883
+SELECT celsius '1' = 1.0::f64
+
+statement error 42846
+SELECT celsius '1'::f64
+
+statement error 42846
+SELECT 1.5::money2
+
+query TTT nosort
+SELECT CAST(celsius '1.25' AS text), money2 '7.10'::text, '{"x": 2}'::text::doc::text
+----
+1.25C
+7.10
+{"x": 2}
+
+# ---- comparison and order as the class ----------------------------------------------------------
+
+query BBBBBB nosort
+SELECT celsius '-0' = celsius '0', money2 '1.5' = money2 '1.50', lapse '1 day' = lapse '24 hours', doc '{"a": 1}' = doc '{"a":1}', kelvin '0.1' < kelvin '0.2', money2 '-1' < money2 '0.001'
+----
+true
+true
+true
+true
+true
+true
+
+# ---- stored, keyed and indexed ------------------------------------------------------------------
+
+statement ok
+CREATE TABLE m (c celsius PRIMARY KEY, k kelvin, amt money2(8,2), dur lapse(1), d doc, t tod, n i32)
+
+statement ok
+INSERT INTO m VALUES ('21.5', '300.25', '19.999', '1 hour 30 minutes 1.26 seconds', '{"k": [1, 2]}', '08:00', 1), ('-40', '233.15', '-0.004', '2 days', '{}', '23:59:59.999999', 2), ('100C', NULL, '123456.785', '-1 mon', NULL, '24:00:00', 3), ('0', '273.15', NULL, NULL, '[1, "x"]', NULL, 4)
+
+statement error 23505
+INSERT INTO m (c, n) VALUES ('-0', 5)
+
+statement error 22003
+INSERT INTO m (c, amt, n) VALUES ('1', '1000000', 6)
+
+query TTTTTTI rowsort
+SELECT c, k, amt, dur, d, t, n FROM m
+----
+-40C
+233.15
+0.00
+2 days
+{}
+23:59:59.999999
+2
+0C
+273.15
+NULL
+NULL
+[1, "x"]
+NULL
+4
+100C
+NULL
+123456.79
+-1 mons
+NULL
+24:00:00
+3
+21.5C
+300.25
+20.00
+01:30:01.3
+{"k": [1, 2]}
+08:00:00
+1
+
+query TI nosort
+SELECT c, n FROM m ORDER BY c DESC
+----
+100C
+3
+21.5C
+1
+0C
+4
+-40C
+2
+
+query TI nosort
+SELECT amt, n FROM m ORDER BY amt NULLS FIRST
+----
+NULL
+4
+0.00
+2
+20.00
+1
+123456.79
+3
+
+query TI nosort
+SELECT dur, n FROM m ORDER BY dur
+----
+-1 mons
+3
+01:30:01.3
+1
+2 days
+2
+NULL
+4
+
+query I nosort
+SELECT n FROM m WHERE c = celsius '21.5'
+----
+1
+
+query I nosort
+SELECT n FROM m WHERE c > celsius '0' ORDER BY n
+----
+1
+3
+
+statement ok
+CREATE INDEX m_amt ON m (amt)
+
+statement ok
+CREATE INDEX m_dur ON m (dur)
+
+statement ok
+CREATE INDEX m_t ON m (t)
+
+statement ok
+CREATE INDEX m_k ON m USING gist (k)
+
+statement ok
+CREATE INDEX m_dg ON m USING gist (dur)
+
+query I nosort
+SELECT n FROM m WHERE amt = money2 '20'
+----
+1
+
+query I nosort
+SELECT n FROM m WHERE dur = lapse '48 hours'
+----
+2
+
+query I nosort
+SELECT n FROM m WHERE t >= tod '23:00' ORDER BY n
+----
+2
+3
+
+query I nosort
+SELECT n FROM m WHERE k = kelvin '273.15'
+----
+4
+
+query I nosort
+SELECT n FROM m WHERE dur = lapse '1 hour 30 minutes 1.3 seconds'
+----
+1
+
+statement error 0A000
+CREATE INDEX m_d ON m (d)
+
+statement error 0A000
+CREATE INDEX m_dgin ON m USING gin (d)
+
+statement error 0A000
+CREATE TABLE bad (d doc PRIMARY KEY)
+
+statement error 0A000
+CREATE INDEX m_ag ON m USING gist (amt)
+
+# ---- grouping, DISTINCT, UPDATE -----------------------------------------------------------------
+
+statement ok
+CREATE TABLE g (id i32 PRIMARY KEY, amt money2, dur lapse, c celsius, d doc)
+
+statement ok
+INSERT INTO g VALUES (1, '1.5', '1 day', '-0', '{"a": 1}'), (2, '1.50', '24 hours', '0', '{"a":1}'), (3, '2', '1 hour', '0.5', '[]')
+
+query TI nosort
+SELECT amt, count(*) FROM g GROUP BY amt ORDER BY amt
+----
+1.5
+2
+2
+1
+
+query I nosort
+SELECT count(DISTINCT dur) FROM g
+----
+2
+
+query I nosort
+SELECT count(DISTINCT c) FROM g
+----
+2
+
+query I nosort
+SELECT count(*) FROM (SELECT DISTINCT d FROM g) AS s
+----
+2
+
+statement ok
+UPDATE g SET amt = '3.25', dur = '2 hours' WHERE id = 3
+
+query TT nosort
+SELECT amt, dur FROM g WHERE id = 3
+----
+3.25
+02:00:00
+
+# ---- arrays, composite fields, domains ----------------------------------------------------------
+
+statement ok
+CREATE TYPE reading AS (at tod, temp celsius, cost money2(5,1))
+
+statement ok
+CREATE DOMAIN short_lapse AS lapse(0)
+
+statement ok
+CREATE TABLE r (id i32 PRIMARY KEY, temps celsius[], lapses lapse(0)[], rd reading, ss short_lapse)
+
+statement ok
+INSERT INTO r VALUES (1, '{1.5,-2,NULL}', '{"1.6 seconds","1 day"}', ROW('06:30', '12.25', '1.26'), '3.7 seconds'), (2, '{}', NULL, NULL, NULL)
+
+query TTTT nosort
+SELECT temps, lapses, rd, ss FROM r ORDER BY id
+----
+{1.5C,-2C,NULL}
+{00:00:02,"1 day"}
+(06:30:00,12.25C,1.3)
+00:00:04
+{}
+NULL
+NULL
+NULL
+
+query TT nosort
+SELECT (rd).temp, temps[2] FROM r WHERE id = 1
+----
+12.25C
+-2C
+
+query T nosort
+SELECT ARRAY[money2 '1', money2 '2.5']
+----
+{1,2.5}
+
+# ---- statistics --------------------------------------------------------------------------------
+
+# A decimal- or float-class host column is analyzed and estimated as its built-in is: the same
+# estimates for the same distribution.
+statement ok
+CREATE TABLE sh (id i32 PRIMARY KEY, v money2, f celsius)
+
+statement ok
+INSERT INTO sh SELECT i, (i * 10)::text::money2, (i * 10)::text::celsius FROM generate_series(1, 4000) AS s(i)
+
+statement ok
+CREATE TABLE sb (id i32 PRIMARY KEY, v decimal, f f64)
+
+statement ok
+INSERT INTO sb SELECT i, i * 10, i * 10 FROM generate_series(1, 4000) AS s(i)
+
+statement ok
+ANALYZE sh
+
+statement ok
+ANALYZE sb
+
+query ITTII nosort
+EXPLAIN SELECT id FROM sh WHERE v < money2 '20015'
+----
+0
+Filter
+conjuncts=1
+2002
+10014
+1
+Scan sh
+Full scan; touched=2
+4000
+4012
+
+query ITTII nosort
+EXPLAIN SELECT id FROM sb WHERE v < 20015
+----
+0
+Filter
+conjuncts=1
+2002
+10014
+1
+Scan sb
+Full scan; touched=2
+4000
+4012
+
+query ITTII nosort
+EXPLAIN SELECT id FROM sh WHERE f = celsius '20'
+----
+0
+Filter
+conjuncts=1
+1
+8013
+1
+Scan sh
+Full scan; touched=2
+4000
+4012
+
+query ITTII nosort
+EXPLAIN SELECT id FROM sb WHERE f = 20
+----
+0
+Filter
+conjuncts=1
+1
+8013
+1
+Scan sb
+Full scan; touched=2
+4000
+4012

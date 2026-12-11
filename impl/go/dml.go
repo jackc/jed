@@ -526,10 +526,11 @@ func isGistScalarType(ty dataType) bool {
 // is 0A000 ("not supported yet"), not 42704.
 func isGistDeferredScalarType(ty dataType) bool {
 	s, ok := ty.AsScalar()
-	if !ok && ty.Host.preloaded() && ty.Array == nil {
+	if !ok && ty.Host != nil && (ty.Host.preloaded() || ty.Host.entry.carriesClass()) && ty.Array == nil {
 		// A preloaded type (bytea) answers as the built-in type it was (layout-classes.md §13.7), by
 		// its class's carrier (it has no scalar member, builtin-registration.md §3.6 item 5), when it has
-		// an equality (json has none).
+		// an equality (json has none); a host type of a decimal class as decimal does (§7 step 6c
+		// item 6d).
 		s, ok = hostClassCarrier(ty.Host.entry.class()), ty.equatable()
 	}
 	return ok && s.hasEquality() && (s.isClass(layoutVarbytes) || s.isClass(layoutDecimal))
@@ -696,6 +697,10 @@ func ginElementTerm(elem colType, v Value) ([]byte, error) {
 			b = b[:ginMaxTermBytes]
 		}
 		return b
+	}
+	if c, ok := v.hostCarried(); ok {
+		// A float, decimal, interval or jsonb class's element: its class's built-in term.
+		v = c
 	}
 	if v.kind == ValHost {
 		// A host element's term is its class's term (layout-classes.md §13.1): a varbytes body's

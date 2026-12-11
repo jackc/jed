@@ -39,7 +39,8 @@ func TestEngineCodecsBound(t *testing.T) {
 // EngineCodecs lists exactly the codecs a host may name, in catalog order.
 func TestEngineCodecsEnumeration(t *testing.T) {
 	t.Parallel()
-	want := []string{"int16_io", "int32_io", "int64_io", "bool_io", "bytea_io", "uuid_io", "timestamp_io", "timestamptz_io", "date_io"}
+	want := []string{"int16_io", "int32_io", "int64_io", "bool_io", "decimal_io", "bytea_io", "uuid_io", "timestamp_io",
+		"timestamptz_io", "interval_io", "float32_io", "float64_io", "date_io", "time_io", "jsonb_io"}
 	if got := EngineCodecs(); !slices.Equal(got, want) {
 		t.Fatalf("EngineCodecs() = %v, want %v", got, want)
 	}
@@ -86,8 +87,8 @@ func TestHostCodecTypeRegistration(t *testing.T) {
 	t.Parallel()
 	b := NewEnvironmentBuilder()
 	wantCode(t, b.RegisterType(NewHostCodecType("nodate", "test/x", "nope_io")), "42883")
-	wantCode(t, b.RegisterType(NewHostCodecType("myfloat", "test/x", "float64_io")), "0A000")
-	wantCode(t, b.RegisterType(NewHostCodecType("mytime", "test/x", "time_io")), "0A000")
+	wantCode(t, b.RegisterType(NewHostCodecType("mytext", "test/x", "text_io")), "0A000")
+	wantCode(t, b.RegisterType(NewHostCodecType("myjson", "test/x", "json_io")), "0A000")
 	wantCode(t, b.RegisterType(NewHostCodecType("date", "test/x", "date_io")), "42710")
 	wantCode(t, b.RegisterType(NewHostCodecType("jsonb", "test/x", "bytea_io")), "42710")
 	wantCode(t, b.RegisterType(NewHostCodecType("isodate", "", "date_io")), "22023")

@@ -1282,7 +1282,11 @@ func encodeKeyValue(ty scalarType, value Value, coll *compiledCollation) ([]byte
 		// the integer of its width, a boolean as a boolean, bytes(n) as its n raw bytes (uuid-raw16
 		// for bytes(16)), varbytes as a bytea. ty is that slot's carrier scalar (a column's use, whose
 		// class a class rule may make differ from the value's type's, layout-classes.md §13.7 7i, and
-		// the caller has checked the value fits it), or scalarNone to key by the value's own class.
+		// the caller has checked the value fits it), or scalarNone to key by the value's own class. A
+		// float, decimal, interval or jsonb class's value keys as the built-in value of its class.
+		if c, ok := value.hostCarried(); ok {
+			return encodeKeyValue(hostClassCarrier(value.hostType().class()), c, coll)
+		}
 		if value.isBytea() {
 			return encodeTerminated([]byte(value.str())), nil
 		}

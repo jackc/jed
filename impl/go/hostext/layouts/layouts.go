@@ -103,7 +103,49 @@ var (
 	// collation. Its output, `@N`, is pure.
 	zstamp = jed.NewHostIntType("zstamp", ComponentID, jed.HostInt64, nil, zstampOutput).
 		WithIntSessionInput(zstampInput)
+	// Host types of the float, decimal, interval and jsonb classes (builtin-registration.md §7 step
+	// 6c item 6d): celsius is a float64 type with its own input and output (a decimal number with an
+	// optional C suffix, rendered with one), kelvin a float32 type naming float32_io, money2 a decimal
+	// type naming decimal_io (and so its (p,s) typmod), lapse an interval type naming interval_io (and
+	// so its precision typmod), doc a jsonb type naming jsonb_io, and tod an int64 type naming time_io,
+	// whose stored range (0 … 24:00:00) a decoded value must meet (XX001). None is the built-in type of
+	// its class: each has its own name, no function and no cast but the I/O casts to text.
+	celsius = jed.NewHostFloatType("celsius", ComponentID, jed.HostFloat64, celsiusInput, celsiusOutput)
+	kelvin  = jed.NewHostCodecType("kelvin", ComponentID, "float32_io")
+	money2  = jed.NewHostCodecType("money2", ComponentID, "decimal_io")
+	lapse   = jed.NewHostCodecType("lapse", ComponentID, "interval_io")
+	doc     = jed.NewHostCodecType("doc", ComponentID, "jsonb_io")
+	tod     = jed.NewHostCodecType("tod", ComponentID, "time_io")
 )
+
+// celsiusInput reads an optional `-`, one or more ASCII digits, an optional `.` and digits, and an
+// optional `C`: a temperature in degrees Celsius. Any other text is 22P02.
+func celsiusInput(text string) (float64, error) {
+	num := strings.TrimSuffix(text, "C")
+	ok := num != "" && num != "-"
+	dot := false
+	for i, r := range num {
+		switch {
+		case r >= '0' && r <= '9':
+		case r == '-' && i == 0:
+		case r == '.' && !dot && i > 0:
+			dot = true
+		default:
+			ok = false
+		}
+	}
+	if !ok || strings.HasSuffix(num, ".") {
+		return 0, &jed.EngineError{State: jed.InvalidTextRepresentation, Message: fmt.Sprintf("invalid input syntax for type celsius: %q", text)}
+	}
+	f, err := strconv.ParseFloat(num, 64)
+	if err != nil {
+		return 0, &jed.EngineError{State: jed.NumericValueOutOfRange, Message: "value out of range for type celsius"}
+	}
+	return f, nil
+}
+
+// celsiusOutput renders the shortest decimal that reads back as v, in positional notation, then C.
+func celsiusOutput(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) + "C" }
 
 // ticksInput reads an optional `-` and one or more ASCII digits as a count of seconds.
 func ticksInput(text string) (int64, error) {
@@ -925,7 +967,7 @@ func componentOf(name string, args []string) string {
 func Register(b *jed.EnvironmentBuilder) error { return b.Component(ComponentID, register) }
 
 func register(b *jed.EnvironmentBuilder) error {
-	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, wide16, wide32, wide64, isodate, rawbytes, twin16, isots, isotstz, ticks, zstamp} {
+	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, wide16, wide32, wide64, isodate, rawbytes, twin16, isots, isotstz, ticks, zstamp, celsius, kelvin, money2, lapse, doc, tod} {
 		if err := b.RegisterType(t); err != nil {
 			return err
 		}

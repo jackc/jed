@@ -3308,6 +3308,13 @@ func writeRowKey(b *rowKeyBuilder, row []Value) {
 		if i > 0 {
 			b.WriteByte('|')
 		}
+		if v.kind == ValHost {
+			if c, ok := v.hostCarried(); ok {
+				// A float, decimal, interval or jsonb class's value keys as its class's built-in
+				// value (one host type per column).
+				v = c
+			}
+		}
 		switch v.kind {
 		case ValNull:
 			b.WriteByte('n')

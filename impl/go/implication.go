@@ -112,6 +112,10 @@ func proverHostConst(v Value) (proverConst, bool) {
 		// cores share; layout-classes.md §13.7).
 		return proverConst{}, false
 	}
+	if v.isCarried() {
+		// A float, decimal, interval or jsonb class's value is no prover constant (a follow-on).
+		return proverConst{}, false
+	}
 	if v.hostInline() {
 		return proverConst{kind: pcHostInt, i: v.num, host: v.hostType().name}, true
 	}

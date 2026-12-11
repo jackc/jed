@@ -5448,6 +5448,14 @@ func decimalCmpWork(a, b Value) int64 {
 	case a.kind == ValInt && b.kind == ValDecimal:
 		var buf [3]uint32
 		return workLinear(decimalFromInt64Buf(a.num, &buf), *b.decimal())
+	case a.kind == ValHost && b.kind == ValHost:
+		// Two values of a decimal-class host type compare as decimals do (host-types.md §10).
+		if ad, ok := a.ref.(*Decimal); ok {
+			if bd, ok := b.ref.(*Decimal); ok {
+				return workLinear(*ad, *bd)
+			}
+		}
+		return 1
 	default:
 		return 1
 	}

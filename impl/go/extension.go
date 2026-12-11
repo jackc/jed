@@ -1050,8 +1050,14 @@ func (f *hostFuncEntry) laneResultValue(o *LaneOut, i int) Value {
 	case layoutInt64:
 		n = o.Int64[i]
 	case layoutFloat32:
+		if r.host != nil {
+			return hostClassValueOf(r.host, Float32Value(o.Float32[i]))
+		}
 		return Float32Value(o.Float32[i])
 	case layoutFloat64:
+		if r.host != nil {
+			return hostClassValueOf(r.host, Float64Value(o.Float64[i]))
+		}
 		return Float64Value(o.Float64[i])
 	case layoutBytes:
 		s := f.laneResult.stride

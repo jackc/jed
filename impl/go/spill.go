@@ -529,6 +529,14 @@ func spillWriteValue(w *bufio.Writer, v Value) {
 			spillWriteBytes(w, []byte(v.str()))
 			break
 		}
+		if c, ok := v.hostCarried(); ok {
+			// A float, decimal, interval or jsonb class's host value — tag 28: its type's interned
+			// id, then its class's built-in value.
+			_ = w.WriteByte(28)
+			spillWriteU32(w, uint32(v.hostType().internID()))
+			spillWriteValue(w, c)
+			break
+		}
 		if v.hostInline() {
 			// An integer- or bool-class host value — tag 27: its type's interned id, then the
 			// integer (a boolean's 0 or 1); the type's class tells the form back.
@@ -848,6 +856,13 @@ func spillReadValue(r *bufio.Reader) (Value, error) {
 		}
 		n, err := spillReadU64(r)
 		return hostIntValueOf(hostTypeByID(int64(id)), int64(n)), err
+	case 28:
+		id, err := spillReadU32(r)
+		if err != nil {
+			return Value{}, err
+		}
+		c, err := spillReadValue(r)
+		return hostClassValueOf(hostTypeByID(int64(id)), c), err
 	case 23:
 		label, err := spillReadBytes(r)
 		if err != nil {

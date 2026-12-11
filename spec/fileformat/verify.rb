@@ -28,7 +28,12 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 82 # v82: kernel aggregate definitions — an aggregate entry's flags byte gains bit 7 kernel
+VERSION = 83 # v83: host types of every layout class — a type directory entry of a host type may name
+# class float32 (5), float64 (6), interval (8), decimal (9) or jsonb (10), its values the built-in type
+# of that class for every byte rule (decimal's variable-width codec, never a fixed slot); flags bit 6 is
+# invalid on any class but varbytes and bytes(n); no other byte changes (format.md *Type directory
+# entry*; ../design/builtin-registration.md §7 step 6c item 6d).
+# v82: kernel aggregate definitions — an aggregate entry's flags byte gains bit 7 kernel
 # (CREATE AGGREGATE … (KERNEL = 'k')): sfunc, stype and finalfunc empty, no other bit, and a u16
 # kernel name after the flags; no other byte changes (format.md *Aggregate entry*;
 # ../design/builtin-registration.md §8 item 12 (a)).
@@ -761,7 +766,7 @@ end
 # type for every byte rule but the descriptor.
 #
 # `cls` is the class's `code` in ../types/layout_classes.toml (varbytes 0, bool 1 (v71), int16 2, int32 3,
-# int64 4, bytes 7), `width` the n of bytes(n), `gist` whether the type registers its own GiST opclass, `kind`
+# int64 4, bytes 7; from v83 float32 5, float64 6, interval 8, decimal 9, jsonb 10), `width` the n of bytes(n), `gist` whether the type registers its own GiST opclass, `kind`
 # the descriptor's flags bits 0–4 (v69, host-types.md §2.3: 0x07 a custom key, 0x18 not comparable),
 # `typmod` a use's type modifier (v70, host-types.md §2.5: flags bit 5 and an i32), nil for none — a
 # property of the use, not of the type's identity. `rule` is a type's class rule (v73, host-types.md
@@ -783,6 +788,11 @@ HOST_CLASS_VARBYTES = 0
 HOST_CLASS_BOOL = 1
 HOST_CLASS_BYTES = 7
 HOST_INT_CLASSES = { 2 => "i16", 3 => "i32", 4 => "i64" }.freeze
+# v83: the classes whose host values are the built-in value of the class (f32, f64, interval, decimal,
+# jsonb) — a host type of one takes every byte rule of that built-in type (decimal's variable-width
+# codec: a host column never has a fixed slot), and none takes a class rule or its own GiST opclass
+# (builtin-registration.md §7 step 6c item 6d).
+HOST_CARRIED_CLASSES = { 5 => "f32", 6 => "f64", 8 => "interval", 9 => "decimal", 10 => "jsonb" }.freeze
 
 HOST_TYPES = { "inet" => htype("inet", "jed.example/inet", gist: true),
                "cidr" => htype("cidr", "jed.example/inet", gist: true),
@@ -797,6 +807,15 @@ HOST_TYPES = { "inet" => htype("inet", "jed.example/inet", gist: true),
                "bounded" => htype("bounded", "jed.example/layouts"),
                "step64" => htype("step64", "jed.example/layouts", cls: 4),
                "flag" => htype("flag", "jed.example/layouts", cls: HOST_CLASS_BOOL),
+               # v83 (builtin-registration.md §7 step 6c item 6d): a type of each class whose values are
+               # the class's built-in value — celsius (float64), kelvin (float32_io), money2 (decimal_io),
+               # lapse (interval_io), doc (jsonb_io) — and tod (time_io, int64).
+               "celsius" => htype("celsius", "jed.example/layouts", cls: 6),
+               "kelvin" => htype("kelvin", "jed.example/layouts", cls: 5),
+               "money2" => htype("money2", "jed.example/layouts", cls: 9),
+               "lapse" => htype("lapse", "jed.example/layouts", cls: 8),
+               "doc" => htype("doc", "jed.example/layouts", cls: 10),
+               "tod" => htype("tod", "jed.example/layouts", cls: 4),
                # v73 class rules (host-types.md §11.1): tag(n) stores as bytes(n), scaled(p) as int16 for
                # p ≤ 4, int32 for p ≤ 9, int64 otherwise.
                "tag" => htype("tag", "jed.example/layouts", rule: ->(n) { [HOST_CLASS_BYTES, n] }),
@@ -843,6 +862,7 @@ def host_class_type(h)
   return "bytea" if h[:cls] == HOST_CLASS_VARBYTES
   return "boolean" if h[:cls] == HOST_CLASS_BOOL
   return HOST_INT_CLASSES.fetch(h[:cls]) if HOST_INT_CLASSES.key?(h[:cls])
+  return HOST_CARRIED_CLASSES.fetch(h[:cls]) if HOST_CARRIED_CLASSES.key?(h[:cls])
   raise "host type #{h[:name]}: class #{h[:cls]} is not one a host may claim" unless h[:cls] == HOST_CLASS_BYTES
 
   { 16 => "uuid", 2 => "i16", 4 => "i32", 8 => "i64" }.fetch(h[:width], "bytes(#{h[:width]})")
@@ -876,7 +896,13 @@ end
 # goldens register with one (HOST_TYPES) must record its rule's class.
 $read_htypes = {}
 
-def host_lane_value(cls) = HOST_INT_CLASSES.key?(cls) ? :int : (cls == HOST_CLASS_BOOL ? :bool : :bytes)
+def host_lane_value(cls)
+  return :int if HOST_INT_CLASSES.key?(cls)
+  return :bool if cls == HOST_CLASS_BOOL
+  return HOST_CARRIED_CLASSES.fetch(cls).to_sym if HOST_CARRIED_CLASSES.key?(cls)
+
+  :bytes
+end
 
 def register_read_host_type(h)
   name = h[:name]
@@ -1182,10 +1208,10 @@ def decode_type_dir_entry(name, body)
   raise "invalid host type name #{name.inspect}" unless name.b.match?(/\A[a-z_][a-z0-9_]*\z/) && name.bytesize <= 63
   raise "host type name #{name.inspect} is a built-in type name" if builtin_type_names.include?(name)
   raise "host type #{name}: class #{cls} is not one a host may claim" unless
-    [HOST_CLASS_VARBYTES, HOST_CLASS_BOOL, HOST_CLASS_BYTES, *HOST_INT_CLASSES.keys].include?(cls)
+    [HOST_CLASS_VARBYTES, HOST_CLASS_BOOL, HOST_CLASS_BYTES, *HOST_INT_CLASSES.keys, *HOST_CARRIED_CLASSES.keys].include?(cls)
   raise "host type #{name}: kind #{kind}" unless kind.zero? ||
     ([HOST_KIND_CUSTOM_KEY, HOST_KIND_NOT_COMPARABLE].include?(kind) && cls == HOST_CLASS_VARBYTES)
-  raise "host type #{name}: a GiST opclass on an integer or bool class" if gist && (HOST_INT_CLASSES.key?(cls) || cls == HOST_CLASS_BOOL)
+  raise "host type #{name}: a GiST opclass on a class but varbytes and bytes(n)" if gist && ![HOST_CLASS_VARBYTES, HOST_CLASS_BYTES].include?(cls)
   raise "host type #{name}: class-rule pairs on a custom-key, non-comparable or GiST type" if !pairs.empty? && (kind != 0 || gist)
 
   slot.merge(preloaded: false, gist: gist, kind: kind)
@@ -2367,6 +2393,38 @@ def bytes2_i16(str)
   u >= 0x8000 ? u - 0x10000 : u
 end
 
+# Host types of the float, decimal, interval and jsonb classes (v83, builtin-registration.md §7 step 6c
+# item 6d; host-types.md §2.1, §8), through the layouts example extension: celsius (float64) as a leading
+# primary-key member (a float key, not elided), kelvin (float32), money2 (decimal: the variable-width
+# codec, never a fixed slot), lapse(1) (interval with a precision typmod, recorded in the reference's
+# i32), doc (jsonb), tod (time_io: int64), a celsius[] element, composite fields and constant defaults,
+# with B-tree indexes on money2 and lapse. Each value is the built-in value of its class for every byte
+# rule. The cores build this via
+#   CREATE TYPE lreading AS (t celsius, s lapse)
+#   CREATE TABLE t (c celsius PRIMARY KEY, k kelvin, m money2, s lapse(1), d doc, w tod, xs celsius[], r lreading)
+#   INSERT INTO t VALUES ('21.5', '300.25', '19.99', '1 day 1.26 seconds', '{"a": 1}', '08:00', '{1.5,NULL}',
+#     ROW('-3', '2 hours')), ('-40', NULL, '-0.004', NULL, NULL, '24:00:00', '{}', NULL)
+#   CREATE INDEX t_m ON t (m)
+#   CREATE INDEX t_s ON t (s)
+#   CREATE TABLE d (id i32 PRIMARY KEY, c celsius DEFAULT '1.5', m money2 DEFAULT '2.50',
+#     s lapse DEFAULT '1 day', j doc DEFAULT '[]')
+#   INSERT INTO d (id) VALUES (1), (2)
+# (hostClassLanesGoldenSQL in each core's golden test).
+HOST_CLASS_LANES_TABLE = {
+  types: [ctype("lreading", [field("t", "celsius"), field("s", "lapse")])],
+  tables: [{ name: "t",
+             columns: [col("c", "celsius", pk: true), col("k", "kelvin"), col("m", "money2"), col("s", "lapse(1)"),
+                       col("d", "doc"), col("w", "tod"), col("xs", "celsius[]"), col("r", "lreading")],
+             indexes: [{ name: "t_m", cols: [2] }, { name: "t_s", cols: [3] }],
+             rows: [[21.5, 300.25, "19.99", [0, 1, 1_300_000], [:obj, [["a", [:num, "1"]]]], 28_800_000_000,
+                     [1.5, nil], [-3.0, [0, 0, 7_200_000_000]]],
+                    [-40.0, nil, "-0.004", nil, nil, 86_400_000_000, [], nil]] },
+           { name: "d", columns: [col("id", "i32", pk: true), col("c", "celsius", default: 1.5),
+                                  col("m", "money2", default: "2.50"), col("s", "lapse", default: [0, 1, 0]),
+                                  col("j", "doc", default: [:arr, []])],
+             rows: [[1, 1.5, "2.50", [0, 1, 0], [:arr, []]], [2, 1.5, "2.50", [0, 1, 0], [:arr, []]]] }]
+}.freeze
+
 HOST_CLASS_RULE_TABLE = {
   types: [ctype("tpair", [field("a", "tag(2)"), field("b", "scaled(4)")]), dtype("tdom", "scaled(9)")],
   tables: [{ name: "t",
@@ -2406,6 +2464,16 @@ TYPE_DIRECTORY_TABLE = {
 
 # The malformed-time source (v66): row 2's v is 12:34:56, which the forge overwrites with
 # 24:00:00.000001 — one microsecond past the largest time.
+# The malformed host-time source (v83): the layouts extension's tod (time_io, an int64-class host
+# type) whose row 2 the forge overwrites with 24:00:00.000001 — outside time_io's stored range
+# (builtin-registration.md §7 step 6c item 6d, A-3). A semantic lie: the reference decoder reads an
+# int64, the stored range being the host type's codec's.
+MALFORMED_HOST_TIME_TABLE = {
+  name: "t",
+  columns: [col("id", "i32", pk: true), col("v", "tod")],
+  rows: [[1, 0], [2, 45_296_000_000], [3, 86_400_000_000]]
+}.freeze
+
 MALFORMED_TIME_TABLE = {
   name: "t",
   columns: [col("id", "i32", pk: true), col("v", "time")],
@@ -3607,6 +3675,8 @@ MALFORMED_FIXTURES = [
     malformed: :decimal_group, reject: true },
   { file: "malformed_time_value.jed", page_size: 256, tables: [MALFORMED_TIME_TABLE],
     malformed: :time_value, reject: true },
+  { file: "malformed_host_time_value.jed", page_size: 256, tables: [MALFORMED_HOST_TIME_TABLE],
+    malformed: :time_value },
   { file: "malformed_bool_bits.jed", page_size: 256, tables: [MALFORMED_BOOL_BITS_TABLE],
     malformed: :bool_bits, reject: true },
   { file: "malformed_overflow_cycle.jed", page_size: 256, tables: [OVERFLOW_TABLE],
@@ -3817,6 +3887,8 @@ FIXTURES = ([
     tables: HOST_BOOL_TABLE[:tables] },
   { file: "host_class_rule_table.jed", page_size: 1024, types: HOST_CLASS_RULE_TABLE[:types],
     tables: HOST_CLASS_RULE_TABLE[:tables] },
+  { file: "host_class_lanes_table.jed", page_size: 1024, types: HOST_CLASS_LANES_TABLE[:types],
+    tables: HOST_CLASS_LANES_TABLE[:tables] },
   { file: "type_directory_table.jed", page_size: 1024, types: TYPE_DIRECTORY_TABLE[:types],
     tables: TYPE_DIRECTORY_TABLE[:tables] },
   { file: "decimal_wide_table.jed", page_size: 1024, types: DECIMAL_WIDE_TABLE[:types],

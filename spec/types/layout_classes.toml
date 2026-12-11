@@ -43,7 +43,11 @@ schema_version = 1
 #               25; layout-classes.md §9). Stable: never renumbered.
 # host          true when a host type may claim the class in this format version
 #               (layout-classes.md §14 item 5; host-types.md §2.1). A descriptor naming any other
-#               class is XX001.
+#               class is XX001. Every class is a host's from format_version 83
+#               (builtin-registration.md §7 step 6c item 6d, decision C1).
+# host_cores    OPTIONAL (default every core): the cores that let a host claim the class so far,
+#               while a step lands Go first and Rust and TypeScript follow; a core not listed
+#               generates host = false. The port deletes the field.
 #
 # --- what a class gives (derived, layout-classes.md §3) -------------------------
 # fixed leaf slot, eager decode, flat logical size   body_width is not "variable" (decimal: when
@@ -117,7 +121,8 @@ string = false
 [[class]]
 id = "float32"
 code = 5
-host = false
+host = true
+host_cores = ["go"]
 body_width = 4
 key = "canonical"
 key_width = 4
@@ -130,7 +135,8 @@ string = false
 [[class]]
 id = "float64"
 code = 6
-host = false
+host = true
+host_cores = ["go"]
 body_width = 8
 key = "canonical"
 key_width = 8
@@ -156,7 +162,8 @@ string = false
 [[class]]
 id = "interval"
 code = 8
-host = false
+host = true
+host_cores = ["go"]
 body_width = 16
 key = "span"
 key_width = 16
@@ -169,7 +176,8 @@ string = false
 [[class]]
 id = "decimal"
 code = 9
-host = false
+host = true
+host_cores = ["go"]
 body_width = "typmod"
 key = "decimal"
 key_width = "variable"
@@ -195,7 +203,8 @@ string = true
 [[class]]
 id = "jsonb"
 code = 10
-host = false
+host = true
+host_cores = ["go"]
 body_width = "variable"
 key = "jsonb"
 key_width = "variable"

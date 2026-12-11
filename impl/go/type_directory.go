@@ -509,7 +509,7 @@ func decodeTypeDirEntry(name string, body []byte) (*typeDirSlot, error) {
 	}
 	kind := flags & hostKindMask
 	if flags&0x80 != 0 || !hostKindOK(kind, code) ||
-		(flags&hostFlagGist != 0 && (layoutClasses[hostClassOfCode[code]].integer || hostClassOfCode[code] == layoutBool)) {
+		(flags&hostFlagGist != 0 && hostClassOfCode[code] != layoutBytes && hostClassOfCode[code] != layoutVarbytes) {
 		return bad("invalid flags")
 	}
 	if flags&typeDirFlagPairs != 0 {
@@ -585,8 +585,8 @@ func (ld *typeDirLoad) resolve(s *typeDirSlot) error {
 				hostLayoutName(s.classCode, s.width, s.flags&hostFlagGist != 0, s.flags&hostKindMask), hostLayoutName(e.classCode, e.width, false, e.dirFlags&hostKindMask))
 		}
 		if !hostClassCodeOK[s.classCode] {
-			// A placeholder holds a value form a host may claim; the bytes of a float, decimal,
-			// interval or jsonb type need its own rules (format.md *Load*).
+			// A placeholder holds a value form a host may claim (format.md *Load*); from format 83
+			// a host may claim every class, so no entry reaches here.
 			return newError(CollationVersionMismatch, fmt.Sprintf("type %q is not available: %s", s.name, reason))
 		}
 		s.entry = ld.placeholder(s, reason)

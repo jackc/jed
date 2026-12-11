@@ -98,6 +98,15 @@ type engineCodec struct {
 	hostTypmodIn       HostTypmodIn
 	hostTypmodOut      HostTypmodOut
 	hostIntTypmodApply HostIntTypmodApply
+	// hostClassInput and hostClassOutput are a float, decimal, interval or jsonb codec's input and
+	// output as a host type naming it takes them (§7 step 6c item 6d): over the class's built-in
+	// carrier value. hostClassTypmodApply and hostClassTypmodInput are decimal_io's numeric(p,s) and
+	// interval_io's precision as typmod_apply over that value, and interval_io's typmod input (a
+	// string read under the precision). nil for every other codec.
+	hostClassInput       func(text string) (Value, error)
+	hostClassOutput      func(c Value) string
+	hostClassTypmodApply func(c Value, tm int32, explicit bool) (Value, error)
+	hostClassTypmodInput func(text string, tm int32) (Value, error)
 }
 
 // precisionTypmodIn is the precision rule as a host typmod_in: the written modifiers as
@@ -124,6 +133,133 @@ func precisionTypmodOut(tm int32) string { return "(" + strconv.FormatInt(int64(
 // (adjustTimestampTypmod), in every context.
 func precisionTypmodApply(v int64, tm int32, _ bool) (int64, error) {
 	return adjustTimestampTypmod(v, &temporalTypmod{Precision: uint8(tm)})
+}
+
+// timePrecisionTypmodApply rounds a time of day's microseconds to tm fractional digits
+// (adjustTimeTypmod; time.md §4), in every context.
+func timePrecisionTypmodApply(v int64, tm int32, _ bool) (int64, error) {
+	return adjustTimeTypmod(v, &temporalTypmod{Precision: uint8(tm)}), nil
+}
+
+// decimalHostTypmodIn is numeric(p,s)'s rule as a host typmod_in (decimal.md §2): the written
+// modifiers as validateDecimalTypmod reads them (1 … 1000, a scale of −1000 … 1000), packed as a
+// type reference packs decimal's (p << 16 | s as an i16), which is never negative.
+func decimalHostTypmodIn(mods []int64) (int32, error) {
+	var tm typeMod
+	if len(mods) > 0 {
+		tm.Precision = &mods[0]
+	}
+	if len(mods) > 1 {
+		tm.Scale = &mods[1]
+	}
+	if len(mods) > 2 {
+		return 0, newError(SyntaxError, "a numeric type takes at most a precision and a scale")
+	}
+	d, err := validateDecimalTypmod(&tm)
+	if err != nil {
+		return 0, err
+	}
+	return packDecimalTypmod(typmod{Decimal: d}), nil
+}
+
+// decimalHostTypmodOut renders a packed numeric(p,s) typmod, `(p,s)`.
+func decimalHostTypmodOut(tm int32) string {
+	t, ok := unpackDecimalTypmod(tm)
+	if !ok {
+		return "(" + strconv.FormatInt(int64(tm), 10) + ")"
+	}
+	return fmt.Sprintf("(%d,%d)", t.Decimal.Precision, t.Decimal.Scale)
+}
+
+// decimalHostTypmodApply rounds a decimal to a packed numeric(p,s) typmod's scale and checks its
+// precision (22003), as a numeric(p,s) store or cast does (coerceDecimal), in every context.
+func decimalHostTypmodApply(c Value, tm int32, _ bool) (Value, error) {
+	t, ok := unpackDecimalTypmod(tm)
+	if !ok {
+		return c, nil
+	}
+	d, err := coerceDecimal(*c.decimal(), t.Decimal)
+	if err != nil {
+		return Value{}, err
+	}
+	return DecimalValue(d), nil
+}
+
+// intervalHostTypmodIn is interval(p)'s rule as a host typmod_in: the precision as
+// validateTemporalTypmod reads it (0 … 6, a larger one taken as 6), the typmod. A host type name takes
+// no field qualifier (the grammar's `interval DAY TO SECOND` is interval's own form).
+func intervalHostTypmodIn(mods []int64) (int32, error) { return precisionTypmodIn(mods) }
+
+// intervalHostTypmodApply rounds an interval to tm fractional digits (adjustIntervalTypmod;
+// interval.md §6.1), in every context.
+func intervalHostTypmodApply(c Value, tm int32, _ bool) (Value, error) {
+	iv, err := adjustIntervalTypmod(c.interval(), &temporalTypmod{Precision: uint8(tm)})
+	if err != nil {
+		return Value{}, err
+	}
+	return IntervalValue(iv), nil
+}
+
+// intervalHostTypmodInput reads text as an interval under precision tm (parseIntervalTypmod;
+// interval.md §6.1).
+func intervalHostTypmodInput(text string, tm int32) (Value, error) {
+	iv, err := parseIntervalTypmod(text, &temporalTypmod{Precision: uint8(tm)})
+	if err != nil {
+		return Value{}, err
+	}
+	return IntervalValue(iv), nil
+}
+
+// bindHostClassCodec gives a float, decimal, interval or jsonb codec its input and output as a host
+// type naming it takes them (§7 step 6c item 6d): over the class's built-in carrier value, a
+// float32_io value rounded to binary32 as f32's is.
+func bindHostClassCodec(c *engineCodec) {
+	switch {
+	case c.floatInput != nil:
+		f32 := c.row.class == layoutFloat32
+		in, out := c.floatInput, c.floatOutput
+		c.hostClassInput = func(text string) (Value, error) {
+			f, err := in(text)
+			if err != nil {
+				return Value{}, err
+			}
+			if f32 {
+				return Float32Value(float32(f)), nil
+			}
+			return Float64Value(f), nil
+		}
+		c.hostClassOutput = func(v Value) string { return out(v.asF64()) }
+	case c.decimalInput != nil:
+		in, out := c.decimalInput, c.decimalOutput
+		c.hostClassInput = func(text string) (Value, error) {
+			d, err := in(text)
+			if err != nil {
+				return Value{}, err
+			}
+			return DecimalValue(d), nil
+		}
+		c.hostClassOutput = func(v Value) string { return out(*v.decimal()) }
+	case c.intervalInput != nil:
+		in, out := c.intervalInput, c.intervalOutput
+		c.hostClassInput = func(text string) (Value, error) {
+			iv, err := in(text)
+			if err != nil {
+				return Value{}, err
+			}
+			return IntervalValue(iv), nil
+		}
+		c.hostClassOutput = func(v Value) string { return out(v.interval()) }
+	case c.jsonbInput != nil:
+		in, out := c.jsonbInput, c.jsonbOutput
+		c.hostClassInput = func(text string) (Value, error) {
+			n, err := in(text)
+			if err != nil {
+				return Value{}, err
+			}
+			return JSONBValue(n), nil
+		}
+		c.hostClassOutput = func(v Value) string { return out(v.jsonb()) }
+	}
 }
 
 // declPrecisionTypmod is the precision rule's declared typmod (time(p), timestamp(p)): 0..6; the
@@ -174,17 +310,24 @@ func bindEngineCodecs() []*engineCodec {
 		case "decimal":
 			c.packTypmod, c.unpackTypmod = packDecimalTypmod, unpackDecimalTypmod
 			c.widthOfTypmod = decimalWidthOfTypmod
+			c.hostTypmodIn, c.hostTypmodOut = decimalHostTypmodIn, decimalHostTypmodOut
+			c.hostClassTypmodApply = decimalHostTypmodApply
 		case "precision":
 			c.packTypmod, c.unpackTypmod = packPrecisionTypmod, unpackPrecisionTypmod
 			c.declTypmod = declPrecisionTypmod
-			if c.row.name != "time_io" {
-				// time_io's offer waits for its stored-range check (§7 step 6c item 6d).
-				c.hostTypmodIn, c.hostTypmodOut, c.hostIntTypmodApply = precisionTypmodIn, precisionTypmodOut, precisionTypmodApply
+			c.hostTypmodIn, c.hostTypmodOut, c.hostIntTypmodApply = precisionTypmodIn, precisionTypmodOut, precisionTypmodApply
+			if c.row.name == "time_io" {
+				// time(p) rounds a time of day (time.md §4); its stored range is the codec's (A-3, §7
+				// step 6c item 6d).
+				c.hostIntTypmodApply = timePrecisionTypmodApply
 			}
 		case "interval":
 			c.packTypmod, c.unpackTypmod = packIntervalTypmod, unpackIntervalTypmod
 			c.declTypmod = declPrecisionTypmod
+			c.hostTypmodIn, c.hostTypmodOut = intervalHostTypmodIn, precisionTypmodOut
+			c.hostClassTypmodApply, c.hostClassTypmodInput = intervalHostTypmodApply, intervalHostTypmodInput
 		}
+		bindHostClassCodec(c)
 		out[i] = c
 	}
 	return out

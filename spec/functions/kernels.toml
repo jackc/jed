@@ -7629,10 +7629,14 @@ builtin = [{ name = "jsonb_path_query_tz", families = ["jsonb", "jsonpath", "jso
 #                type may claim (layout_classes.toml host), its output is defined for every value of
 #                its class, and its typmod rules and session input are what a host type's
 #                registration can express (host-types.md §2.5, §5.1; builtin-registration.md §7 step
-#                6c item 6c): typmod "none" or "precision" (as typmod_in, typmod_out and
-#                typmod_apply). The others stay the built-in type's own until a host may claim their
-#                class (layout-classes.md §14 item 5, step 6c item 6d) or express their rules (0A000
-#                at registration).
+#                6c item 6c): typmod "none", "precision", "decimal" or "interval" (as typmod_in,
+#                typmod_out and typmod_apply, interval's with its typmod input; step 6c item 6d).
+#                time_io is offered with its stored-range check (A-3, 6d). The others (the "length"
+#                codecs, json_io and jsonpath_io, whose output is not total over varbytes) stay the
+#                built-in type's own (0A000 at registration, Go RegisterType).
+# host_cores     OPTIONAL (default every core): the cores that offer the codec to a host so far, while
+#                a step lands Go first and Rust and TypeScript follow; a core not listed generates
+#                host = false. The port deletes the field.
 
 [[codec]]
 name = "int16_io"
@@ -7674,7 +7678,8 @@ host = false
 name = "decimal_io"
 type = "decimal"
 typmod = "decimal"
-host = false
+host = true
+host_cores = ["go"]
 
 [[codec]]
 name = "bytea_io"
@@ -7705,19 +7710,22 @@ host = true
 name = "interval_io"
 type = "interval"
 typmod = "interval"
-host = false
+host = true
+host_cores = ["go"]
 
 [[codec]]
 name = "float32_io"
 type = "f32"
 typmod = "none"
-host = false
+host = true
+host_cores = ["go"]
 
 [[codec]]
 name = "float64_io"
 type = "f64"
 typmod = "none"
-host = false
+host = true
+host_cores = ["go"]
 
 [[codec]]
 name = "date_io"
@@ -7729,7 +7737,8 @@ host = true
 name = "time_io"
 type = "time"
 typmod = "precision"
-host = false
+host = true
+host_cores = ["go"]
 
 [[codec]]
 name = "json_io"
@@ -7741,7 +7750,8 @@ host = false
 name = "jsonb_io"
 type = "jsonb"
 typmod = "none"
-host = false
+host = true
+host_cores = ["go"]
 
 [[codec]]
 name = "jsonpath_io"

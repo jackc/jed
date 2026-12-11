@@ -62,13 +62,13 @@ var layoutClasses = [...]layoutClassInfo{
 	{class: layoutInt16, name: "int16", bodyWidth: 2, keyIsBody: true, keyWidth: 2, equalityBytes: true, orderBytes: true, integer: true, numeric: true, stringClass: false, code: 2, host: true},
 	{class: layoutInt32, name: "int32", bodyWidth: 4, keyIsBody: true, keyWidth: 4, equalityBytes: true, orderBytes: true, integer: true, numeric: true, stringClass: false, code: 3, host: true},
 	{class: layoutInt64, name: "int64", bodyWidth: 8, keyIsBody: true, keyWidth: 8, equalityBytes: true, orderBytes: true, integer: true, numeric: true, stringClass: false, code: 4, host: true},
-	{class: layoutFloat32, name: "float32", bodyWidth: 4, keyIsBody: false, keyWidth: 4, equalityBytes: false, orderBytes: false, integer: false, numeric: false, stringClass: false, code: 5, host: false},
-	{class: layoutFloat64, name: "float64", bodyWidth: 8, keyIsBody: false, keyWidth: 8, equalityBytes: false, orderBytes: false, integer: false, numeric: false, stringClass: false, code: 6, host: false},
+	{class: layoutFloat32, name: "float32", bodyWidth: 4, keyIsBody: false, keyWidth: 4, equalityBytes: false, orderBytes: false, integer: false, numeric: false, stringClass: false, code: 5, host: true},
+	{class: layoutFloat64, name: "float64", bodyWidth: 8, keyIsBody: false, keyWidth: 8, equalityBytes: false, orderBytes: false, integer: false, numeric: false, stringClass: false, code: 6, host: true},
 	{class: layoutBytes, name: "bytes", bodyWidth: -1, keyIsBody: true, keyWidth: -1, equalityBytes: true, orderBytes: true, integer: false, numeric: false, stringClass: false, code: 7, host: true},
-	{class: layoutInterval, name: "interval", bodyWidth: 16, keyIsBody: false, keyWidth: 16, equalityBytes: false, orderBytes: false, integer: false, numeric: false, stringClass: false, code: 8, host: false},
-	{class: layoutDecimal, name: "decimal", bodyWidth: -2, keyIsBody: false, keyWidth: 0, equalityBytes: false, orderBytes: false, integer: false, numeric: true, stringClass: false, code: 9, host: false},
+	{class: layoutInterval, name: "interval", bodyWidth: 16, keyIsBody: false, keyWidth: 16, equalityBytes: false, orderBytes: false, integer: false, numeric: false, stringClass: false, code: 8, host: true},
+	{class: layoutDecimal, name: "decimal", bodyWidth: -2, keyIsBody: false, keyWidth: 0, equalityBytes: false, orderBytes: false, integer: false, numeric: true, stringClass: false, code: 9, host: true},
 	{class: layoutVarbytes, name: "varbytes", bodyWidth: 0, keyIsBody: false, keyWidth: 0, equalityBytes: true, orderBytes: true, integer: false, numeric: false, stringClass: true, code: 0, host: true},
-	{class: layoutJsonb, name: "jsonb", bodyWidth: 0, keyIsBody: false, keyWidth: 0, equalityBytes: false, orderBytes: false, integer: false, numeric: false, stringClass: false, code: 10, host: false},
+	{class: layoutJsonb, name: "jsonb", bodyWidth: 0, keyIsBody: false, keyWidth: 0, equalityBytes: false, orderBytes: false, integer: false, numeric: false, stringClass: false, code: 10, host: true},
 }
 
 // scalarLayoutRow is a built-in scalar's class, its parameter (0 when none), and its own rules.

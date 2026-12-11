@@ -229,9 +229,10 @@ func (h *hostTypeRef) keyScalar() scalarType {
 		return scalarBool
 	case c == layoutBytes && h.Width == carrierBytesWidth:
 		return carrierBytes
-	case c == layoutInterval:
-		// The interval class's carrier: its one type's key (no host claims the class).
-		return carrierInterval
+	case carriedClass(c):
+		// A float, decimal, interval or jsonb class's carrier: the key of the built-in type of the
+		// class (builtin-registration.md §7 step 6c item 6d).
+		return hostClassCarrier(c)
 	}
 	return carrierVarbytes
 }

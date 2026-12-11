@@ -1824,6 +1824,17 @@ registration's `class` field; an integer-class value is built and read as an int
 `hostIntValue` / `.int`). A bool-class type is Go `NewHostBoolType`, Rust `HostType::new_bool`,
 TS `class: "bool"`, and its value is built and read as a boolean (Go `BoolValue` / `HostBoolValue` /
 `HostBool`, Rust `bool_value` / `Value::host_bool` / `as_host_bool`, TS `hostBoolValue` / `.bool`).
+A type of the float32, float64, decimal, interval or jsonb class ([builtin-registration.md §7](builtin-registration.md)
+step 6c item 6d) takes its class's built-in value: Go `NewHostFloatType(name, componentID,
+HostFloat64|HostFloat32, input, output)`, `NewHostDecimalType`, `NewHostIntervalType` and
+`NewHostJSONBType` (inputs and outputs over `float64`, `Decimal`, `Interval` and `JSONNode`), values
+built by `HostType.FloatValue` / `DecimalValue` / `IntervalValue` / `JSONBValue` or by name
+(`HostFloatValue`, `HostDecimalValue`, `HostIntervalValue`, `HostJSONBValue`) and read by
+`Value.HostFloat` / `HostDecimal` / `HostInterval` / `HostJSONB`, a typmod by `.WithFloatTypmod` /
+`.WithDecimalTypmod` / `.WithIntervalTypmod` / `.WithJSONBTypmod`; an integer-class type may declare a
+stored range (`.WithStoredRange(valid)`, a decoded value it rejects XX001). Rust and TypeScript name
+these when they port 6d (Rust `HostType::new_float` / `new_decimal` / `new_interval` / `new_jsonb`,
+`Value::host_float` …; TS `class: "float64"` … with `hostFloatValue` …).
 A type may take its input and output from a named engine type codec instead of callbacks
 ([host-types.md §2](host-types.md), [builtin-registration.md §3.6](builtin-registration.md) item 1):
 Go `NewHostCodecType(name, componentID, codec)`, the class being the codec's, and `EngineCodecs()`

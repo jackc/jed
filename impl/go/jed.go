@@ -808,6 +808,9 @@ var supportedCapabilities = []string{
 	// Host typmod-aware and session-reading inputs (builtin-registration.md §7 step 6c item 6c).
 	"host.typmod_input",
 	"host.session_input",
+	// Host types of the float, decimal, interval and jsonb classes, and time_io's stored range
+	// (builtin-registration.md §7 step 6c item 6d).
+	"host.class_lanes",
 	// Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
 	"host.lane_kernels",
 	"host.aggregates",

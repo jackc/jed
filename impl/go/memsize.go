@@ -25,6 +25,11 @@ func memValueBytes(v Value) int64 {
 				return memoryValue + int64(len(body))
 			}
 		}
+		if c, ok := v.hostCarried(); ok {
+			// A float, decimal, interval or jsonb class's value counts as the built-in value of its
+			// class.
+			return memValueBytes(c)
+		}
 		if v.hostInline() || v.hostType().class() == layoutBytes {
 			return memoryValue
 		}

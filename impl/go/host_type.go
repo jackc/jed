@@ -80,6 +80,17 @@ type HostType struct {
 	intOutput  HostIntOutput
 	boolInput  HostBoolInput
 	boolOutput HostBoolOutput
+	// classInput and classOutput are the input and output of a type of the float32, float64,
+	// decimal, interval or jsonb class (NewHostFloatType, …; host_class_lanes.go), over the class's
+	// built-in carrier value; classTypmodApply is its typmod_apply in that form, and classLane the
+	// lane its typmod was registered in ("" for none).
+	classInput       func(text string) (Value, error)
+	classOutput      func(c Value) string
+	classTypmodApply func(c Value, tm int32, explicit bool) (Value, error)
+	classLane        string
+	// storedRange is an integer-class type's stored-range check (WithStoredRange, A-3): a decoded
+	// value it rejects is XX001.
+	storedRange func(v int64) bool
 	// nameEntry is the name-only entry an integer value built by IntValue, or a boolean value built
 	// by BoolValue, carries.
 	nameEntry *hostTypeEntry
@@ -144,7 +155,7 @@ func NewHostCodecType(name, componentID, codec string) *HostType {
 	switch {
 	case t.class == layoutBool:
 		t.nameEntry = nameOnlyBoolHostType(name)
-	case layoutClasses[t.class].integer:
+	case layoutClasses[t.class].integer, t.class == layoutFloat32, t.class == layoutFloat64:
 		t.nameEntry = nameOnlyHostType(name)
 	default:
 		t.valueID = nameOnlyHostType(name).internID()
@@ -537,7 +548,16 @@ type hostTypeEntry struct {
 	// variable-width codec. Read once per column when its stored type is built (storeColType), never
 	// per value. Only the preloaded decimal has one; nil for every other type.
 	widthOfTypmod func(tm typmod) uint8
-	gist          *hostGistEntry
+	// classInput, classOutput, classTypmodApply and classTypmodInput are a host-registered type's of
+	// the float32, float64, decimal, interval or jsonb class (builtin-registration.md §7 step 6c item
+	// 6d; host_class_lanes.go), each over its class's built-in carrier value (Float64Value,
+	// DecimalValue, IntervalValue, JSONBValue; Float32Value for float32): its input, output and
+	// typmod_apply, and the typmod input interval_io brings. nil for every other entry.
+	classInput       func(text string) (Value, error)
+	classOutput      func(c Value) string
+	classTypmodApply func(c Value, tm int32, explicit bool) (Value, error)
+	classTypmodInput func(text string, tm int32) (Value, error)
+	gist             *hostGistEntry
 	// unavailable is the reason the type cannot be used ("" for a registered type).
 	unavailable string
 	// nameOnly marks the shared entry of a value built by name alone (HostValue), not yet bound.
@@ -779,6 +799,8 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 		classRule:       t.classRule,
 		hostTypmodInput: t.typmodInput, hostIntTypmodInput: t.intTypmodInput, typmodReadsSession: t.typmodReadsSession,
 		hostSessionInput: t.sessionInput, hostIntSessionInput: t.intSessionInput,
+		classInput: t.classInput, classOutput: t.classOutput, classTypmodApply: t.classTypmodApply,
+		storedValid: t.storedRange,
 	}
 	c := engineCodecNamed(t.codec)
 	if c == nil {
@@ -789,13 +811,21 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 	row := t.builtin
 	if row == nil {
 		// A host type naming a codec takes its typmod rules and session input as the host fields
-		// express them (builtin-registration.md §7 step 6c item 6c): timestamp_io's and
-		// timestamptz_io's precision as typmod_in / typmod_out / typmod_apply, timestamptz_io's zone
-		// input, and its session output, rendering in the session zone.
+		// express them (builtin-registration.md §7 step 6c items 6c, 6d): timestamp_io's,
+		// timestamptz_io's and time_io's precision as typmod_in / typmod_out / typmod_apply,
+		// timestamptz_io's zone input, and its session output, rendering in the session zone;
+		// time_io's stored range (A-3); a float, decimal, interval or jsonb codec's input and output
+		// in its class's lane, with decimal_io's numeric(p,s) and interval_io's precision (and its
+		// typmod input, and decimal_io's slot width by typmod).
 		e.typmodIn, e.typmodOut, e.intTypmodApply = c.hostTypmodIn, c.hostTypmodOut, c.hostIntTypmodApply
 		if c.row.sessionInput {
 			e.zoneInput, e.zoneOutput = c.zoneInput, true
 		}
+		if c.storedValid != nil {
+			e.storedValid = c.storedValid
+		}
+		e.classInput, e.classOutput = c.hostClassInput, c.hostClassOutput
+		e.classTypmodApply, e.classTypmodInput = c.hostClassTypmodApply, c.hostClassTypmodInput
 		return e
 	}
 	e.floatInput, e.floatOutput = c.floatInput, c.floatOutput
@@ -1094,6 +1124,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		declTypmodIn: e.declTypmodIn, typmodInput: e.typmodInput, clockLiteral: e.clockLiteral,
 		decimalInput: e.decimalInput, decimalOutput: e.decimalOutput, intervalInput: e.intervalInput, intervalOutput: e.intervalOutput,
 		widthOfTypmod: e.widthOfTypmod, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, isPreloaded: e.isPreloaded,
+		classInput: e.classInput, classOutput: e.classOutput, classTypmodApply: e.classTypmodApply, classTypmodInput: e.classTypmodInput,
 		scalar: e.scalar, inline: e.inline,
 		outputString: e.outputString, category: e.category, preferred: e.preferred,
 		typmodIn: e.typmodIn, typmodOut: e.typmodOut, typmodApply: e.typmodApply, intTypmodApply: e.intTypmodApply,
@@ -1301,7 +1332,8 @@ func (h *hostTypeRef) gistScalar() bool {
 		return false
 	}
 	c := hostClassOfCode[h.ClassCode]
-	return layoutClasses[c].integer || c == layoutBool || c == layoutBytes || c == layoutInterval
+	return layoutClasses[c].integer || c == layoutBool || c == layoutBytes || c == layoutInterval ||
+		c == layoutFloat32 || c == layoutFloat64
 }
 
 // hostT builds a host Type from a registered entry.
@@ -1363,6 +1395,12 @@ func carrierClass(s scalarType) layoutClass {
 		return layoutJsonb
 	case carrierInterval:
 		return layoutInterval
+	case scalarFloat32:
+		return layoutFloat32
+	case scalarFloat64:
+		return layoutFloat64
+	case scalarDecimal:
+		return layoutDecimal
 	}
 	return layoutVarbytes
 }
@@ -1686,72 +1724,98 @@ func (v Value) hostIsInt() bool {
 
 // hostType returns the type entry of a ValHost value.
 func (v Value) hostType() *hostTypeEntry {
-	if e, ok := v.ref.(*hostTypeEntry); ok {
-		return e
+	switch r := v.ref.(type) {
+	case *hostTypeEntry:
+		return r
+	case hostFloat:
+		return r.e
 	}
 	return hostTypeByID(v.num)
 }
 
 // hostCarrier is a host value as the built-in value of its class (host-types.md §8): an integer
-// class's as an i64 value, a bool class's as a boolean. A bytes(n) or varbytes value is its own
+// class's as an i64 value, a bool class's as a boolean, a float, decimal, interval or jsonb class's
+// as the built-in value of that class (hostCarried). A bytes(n) or varbytes value is its own
 // carrier: no built-in scalar value has those classes (uuid and bytea are themselves host types,
 // §2.2), so every codec reads a ValHost of bytes(n) as its n raw bytes and one of varbytes as a
 // bytea body. The storage layer encodes by the column's carrier scalar (hostColType).
 func (v Value) hostCarrier() Value {
-	if e, ok := v.ref.(*hostTypeEntry); ok {
-		if e.class() == layoutBool {
+	switch r := v.ref.(type) {
+	case *hostTypeEntry:
+		if r.class() == layoutBool {
 			return Value{kind: ValBool, num: v.num}
 		}
 		return Value{kind: ValInt, num: v.num}
+	case string:
+		return v
+	}
+	if c, ok := v.hostCarried(); ok {
+		return c
 	}
 	return v
 }
 
 // hostCmp orders two values of one host type by its class (host-types.md §1): an integer class
-// numerically, a bytes class by its body's bytes.
+// numerically, a bytes class by its body's bytes, a float, decimal, interval or jsonb class as the
+// built-in type of its class orders.
 func hostCmp(a, b Value) int {
-	if as, ok := a.ref.(string); ok {
+	switch ar := a.ref.(type) {
+	case string:
 		if a.num > lastBodyPreloadedID {
 			if e := hostTypeByID(a.num); e.customKey() {
-				return bytes.Compare(e.key([]byte(as)), e.key([]byte(b.str())))
+				return bytes.Compare(e.key([]byte(ar)), e.key([]byte(b.str())))
 			}
 		}
-		return strings.Compare(as, b.str())
+		return strings.Compare(ar, b.str())
+	case *hostTypeEntry:
+		return cmpInt64(a.num, b.num)
 	}
-	return cmpInt64(a.num, b.num)
+	ac, _ := a.hostCarried()
+	bc, _ := b.hostCarried()
+	return valueCmp(ac, bc)
 }
 
 // hostEq is hostCmp(a, b) == 0.
 func hostEq(a, b Value) bool {
-	if as, ok := a.ref.(string); ok {
+	switch ar := a.ref.(type) {
+	case string:
 		if a.num > lastBodyPreloadedID {
 			if e := hostTypeByID(a.num); e.customKey() {
-				return bytes.Equal(e.key([]byte(as)), e.key([]byte(b.str())))
+				return bytes.Equal(e.key([]byte(ar)), e.key([]byte(b.str())))
 			}
 		}
-		return as == b.str()
+		return ar == b.str()
+	case *hostTypeEntry:
+		return a.num == b.num
 	}
-	return a.num == b.num
+	return hostCmp(a, b) == 0
 }
 
 // hostKeyBytes is a custom-key value's key (host-types.md §2.3); ok is false for any other value.
 func hostKeyBytes(v Value) ([]byte, bool) {
-	if v.kind != ValHost || v.isPreloadedBody() || v.hostInline() {
+	if v.kind != ValHost || v.isPreloadedBody() {
+		return nil, false
+	}
+	body, ok := v.ref.(string)
+	if !ok {
 		return nil, false
 	}
 	e := hostTypeByID(v.num)
 	if !e.customKey() {
 		return nil, false
 	}
-	return e.key([]byte(v.str())), true
+	return e.key([]byte(body)), true
 }
 
 // retagHost is v, a value of a host type named as e is, carrying e: the form is kept and nothing is
 // checked or allocated.
 func retagHost(v Value, e *hostTypeEntry) Value {
-	if v.hostInline() {
+	switch v.ref.(type) {
+	case *hostTypeEntry:
 		v.ref = e
-	} else {
+	case hostFloat:
+		v.ref = hostFloat{e}
+	default:
 		v.num = e.internID()
 	}
 	return v
@@ -1765,13 +1829,17 @@ func (v Value) HostTypeName() string {
 	return v.hostType().name
 }
 
-// HostBody returns the canonical body of a host value of a bytes class (nil for an integer- or
-// bool-class host value and for any other kind). The slice is a copy.
+// HostBody returns the canonical body of a host value of a bytes class (nil for a host value of
+// any other class and for any other kind). The slice is a copy.
 func (v Value) HostBody() []byte {
-	if v.kind != ValHost || v.hostInline() || v.isPreloadedBody() {
+	if v.kind != ValHost || v.isPreloadedBody() {
 		return nil
 	}
-	return []byte(v.str())
+	body, ok := v.ref.(string)
+	if !ok {
+		return nil
+	}
+	return []byte(body)
 }
 
 // HostInt returns the value of an integer-class host value; ok is false for any other value.
@@ -1811,6 +1879,13 @@ func hostOutput(v Value) string {
 		}
 		return e.intOutput(v.num)
 	}
+	if c, ok := v.hostCarried(); ok {
+		if e.classOutput == nil {
+			// An unchecked or unavailable value renders in its class's built-in form (§9).
+			return e.name + ":" + c.String()
+		}
+		return e.classOutput(c)
+	}
 	if e.output == nil {
 		// An unchecked or unavailable value is never rendered by the engine (§9); a host printing
 		// its own unchecked value gets a neutral form.
@@ -1823,9 +1898,10 @@ func hostOutput(v Value) string {
 }
 
 // bindHost attaches a host value to the expected type entry: a value built with HostValue,
-// HostIntValue, HostBoolValue or a HostType carries only a type name. A value of another type, or
-// built in another form than its class's (bytes, an integer or a boolean), is 22000; a value its
-// class cannot hold is checkHostValue's error (host-types.md §2.1).
+// HostIntValue, HostBoolValue, HostFloatValue, HostDecimalValue, HostIntervalValue, HostJSONBValue
+// or a HostType carries only a type name. A value of another type, or built in another form than its
+// class's (bytes, an integer, a boolean, a float, a decimal, an interval or a jsonb value), is 22000;
+// a value its class cannot hold is the class's error (host-types.md §2.1).
 func bindHost(v Value, e *hostTypeEntry) (Value, error) {
 	t := v.hostType()
 	if t == e {
@@ -1844,6 +1920,9 @@ func bindHost(v Value, e *hostTypeEntry) (Value, error) {
 		if err := e.checkInt(v.num); err != nil {
 			return Value{}, err
 		}
+	case v.isCarried():
+		// A float32 class rounds to binary32; a decimal is checked against its class's limits.
+		return bindCarried(v, e)
 	default:
 		if err := e.checkBytes(len(v.str())); err != nil {
 			return Value{}, err
@@ -1852,26 +1931,32 @@ func bindHost(v Value, e *hostTypeEntry) (Value, error) {
 	return retagHost(v, e), nil
 }
 
-// hostForm names the form a host value was built in (host-types.md §2.1): "bytes", "an integer"
-// or "a boolean", as valueForm names a class's.
+// hostForm names the form a host value was built in (host-types.md §2.1): "bytes", "an integer",
+// "a boolean", "a float", "a decimal", "an interval" or "a jsonb value", as valueForm names a
+// class's.
 func (v Value) hostForm() string {
 	switch {
 	case v.hostIsBool():
 		return "a boolean"
 	case v.hostInline():
 		return "an integer"
+	case v.isCarried():
+		return v.carriedForm()
 	}
 	return "bytes"
 }
 
 // valueForm names the form a value of the entry's class is built in: "an integer" for an integer
-// class, "a boolean" for bool, "bytes" for bytes(n) and varbytes.
+// class, "a boolean" for bool, a float, decimal, interval or jsonb class's (classForm), "bytes" for
+// bytes(n) and varbytes.
 func (e *hostTypeEntry) valueForm() string {
-	switch {
-	case e.class() == layoutBool:
+	switch c := e.class(); {
+	case c == layoutBool:
 		return "a boolean"
 	case e.isIntClass():
 		return "an integer"
+	case carriedClass(c):
+		return classForm(c)
 	}
 	return "bytes"
 }
@@ -1969,7 +2054,7 @@ func (e *hostTypeEntry) stableInput() bool {
 
 // hasTypmodInput reports a host type with a typmod-aware input (host-types.md §2.5, A-2).
 func (e *hostTypeEntry) hasTypmodInput() bool {
-	return e.hostTypmodInput != nil || e.hostIntTypmodInput != nil
+	return e.hostTypmodInput != nil || e.hostIntTypmodInput != nil || e.classTypmodInput != nil
 }
 
 // inputContext is the call context of host type e's input read in session iz (nil: none — the input
@@ -2033,6 +2118,14 @@ func (e *hostTypeEntry) readSessionInput(text string, iz *inputZone) (Value, err
 func (e *hostTypeEntry) readTypmodInput(text string, tm int32, iz *inputZone) (Value, error) {
 	if e.unavailable != "" {
 		return Value{}, e.unavailableErr()
+	}
+	if e.classTypmodInput != nil {
+		// A carried class's codec typmod input (interval_io's, §7 step 6c item 6d).
+		cv, err := e.classTypmodInput(text, tm)
+		if err != nil {
+			return Value{}, hostInputErr(e, text, err)
+		}
+		return hostClassValueOf(e, cv), nil
 	}
 	var c *HostContext
 	if e.typmodReadsSession {
@@ -2131,6 +2224,22 @@ func parseHost(e *hostTypeEntry, text string) (Value, error) {
 		}
 		// A host value, or a built-in's inline value of its codec's kind (time's ValTime).
 		return hostIntValueOf(e, n), nil
+	}
+	if e.classInput != nil {
+		// A host type of a float, decimal, interval or jsonb class (§7 step 6c item 6d): its input's
+		// value in its class's built-in form, carried with the type.
+		c, err := e.classInput(text)
+		if err != nil {
+			return Value{}, hostInputErr(e, text, err)
+		}
+		if c.kind == ValDecimal {
+			d, err := c.decimal().checkCap()
+			if err != nil {
+				return Value{}, err
+			}
+			c = DecimalValue(d)
+		}
+		return hostClassValueOf(e, c), nil
 	}
 	if e.floatInput != nil {
 		// A preloaded float's value is its own scalar's, never a host value (layout-classes.md
@@ -2265,6 +2374,12 @@ func hostClassCarrier(c layoutClass) scalarType {
 		return carrierJsonb
 	case layoutInterval:
 		return carrierInterval
+	case layoutFloat32:
+		return scalarFloat32
+	case layoutFloat64:
+		return scalarFloat64
+	case layoutDecimal:
+		return scalarDecimal
 	}
 	return carrierVarbytes
 }
@@ -2407,8 +2522,17 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 		if t.sessionInput != nil || t.intSessionInput != nil || t.typmodInput != nil || t.intTypmodInput != nil {
 			return newError(InvalidParameterValue, "host type "+t.name+": a type naming a codec takes its input from the codec")
 		}
-		if c := engineCodecNamed(t.codec); c != nil && c.row.typmod != "none" && t.typmodIn != nil {
+		c := engineCodecNamed(t.codec)
+		if c != nil && c.row.typmod != "none" && t.typmodIn != nil {
 			return newError(InvalidParameterValue, "host type "+t.name+": type codec "+t.codec+" brings its own type modifier")
+		}
+		if c != nil && c.storedValid != nil && t.storedRange != nil {
+			return newError(InvalidParameterValue, "host type "+t.name+": type codec "+t.codec+" brings its own stored range")
+		}
+	case carriedClass(t.class):
+		// A float, decimal, interval or jsonb class (builtin-registration.md §7 step 6c item 6d).
+		if err := t.checkClassLanes(); err != nil {
+			return err
 		}
 	case t.class == layoutBool:
 		if t.boolInput == nil || t.boolOutput == nil {
@@ -2434,19 +2558,28 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 	if t.category < 0x20 || t.category > 0x7E {
 		return newError(InvalidParameterValue, fmt.Sprintf("host type %s: a category must be one printable ASCII character, not %d", t.name, t.category))
 	}
-	if t.typmodIn != nil || t.typmodOut != nil || t.typmodApply != nil || t.intTypmodApply != nil {
-		integer := layoutClasses[t.class].integer
+	if t.typmodIn != nil || t.typmodOut != nil || t.typmodApply != nil || t.intTypmodApply != nil || t.classTypmodApply != nil {
+		lane := classLaneOf(t.class)
+		registered := t.classLane
+		switch {
+		case t.intTypmodApply != nil:
+			registered = "int"
+		case t.typmodApply != nil:
+			registered = "bytes"
+		}
 		switch {
 		case t.class == layoutBool:
 			// A bool type takes no typmod (layout-classes.md §13.7 7d item 2).
 			return newError(InvalidParameterValue, "host type "+t.name+": a bool class takes no type modifier")
-		case t.typmodIn == nil || t.typmodOut == nil || (t.typmodApply == nil && t.intTypmodApply == nil):
+		case t.typmodIn == nil || t.typmodOut == nil || (t.typmodApply == nil && t.intTypmodApply == nil && t.classTypmodApply == nil):
 			return newError(InvalidParameterValue, "host type "+t.name+": typmod_in, typmod_out and typmod_apply are required together")
-		case integer && t.typmodApply != nil:
-			return newError(InvalidParameterValue, "host type "+t.name+": an integer class takes its typmod with WithIntTypmod")
-		case !integer && t.intTypmodApply != nil:
-			return newError(InvalidParameterValue, "host type "+t.name+": a bytes class takes its typmod with WithTypmod")
+		case registered != lane:
+			return newError(InvalidParameterValue, fmt.Sprintf("host type %s: %s takes its typmod with %s", t.name, lanePhrase(lane), laneTypmodForm(lane)))
 		}
+	}
+	if t.storedRange != nil && !layoutClasses[t.class].integer {
+		// A stored range is an integer class's (A-3, builtin-registration.md §7 step 6c item 6d).
+		return newError(InvalidParameterValue, "host type "+t.name+": a stored range needs an integer class")
 	}
 	if t.classRule != nil {
 		// A class rule maps a typmod to a class, over the class's own equality, order and key
@@ -2532,9 +2665,9 @@ func (b *EnvironmentBuilder) RegisterGistOpclass(typeName string, op *HostGistOp
 		// any (layout-classes.md §13.7 7i item 1).
 		return newError(InvalidParameterValue, "host type "+typeName+": a type with a class rule takes no GiST operator class")
 	}
-	if e.isIntClass() || e.class() == layoutBool {
-		// An integer- or bool-class type has the scalar `=` opclass instead (host-types.md §7, a
-		// follow-on).
+	if c := e.class(); c != layoutVarbytes && c != layoutBytes {
+		// A type of any class but the bytes classes has the scalar `=` opclass of its class, if any,
+		// instead (host-types.md §7, a follow-on): its bound bytes are its class's key.
 		return newError(FeatureNotSupported, fmt.Sprintf("a GiST operator class on host type %q of class %s is not supported yet", typeName, hostLayoutName(e.classCode, e.width, false, e.kind)))
 	}
 	g, err := b.resolveGist(e, op)

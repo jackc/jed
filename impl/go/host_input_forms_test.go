@@ -73,16 +73,16 @@ func TestHostInputFormRegistration(t *testing.T) {
 			t.Errorf("register: %v", err)
 		}
 	}
-	// The codecs a host may name now include the precision codecs; time_io waits for its stored-range
-	// check (§7 step 6c item 6d).
+	// The codecs a host may name include the precision codecs, and from 6d time_io (with its stored
+	// range) and interval_io (§7 step 6c item 6d); the length codecs and json_io stay unoffered.
 	codecs := jed.EngineCodecs()
-	for _, want := range []string{"timestamp_io", "timestamptz_io", "date_io"} {
+	for _, want := range []string{"timestamp_io", "timestamptz_io", "date_io", "time_io", "interval_io"} {
 		if !slices.Contains(codecs, want) {
 			t.Errorf("EngineCodecs() = %v, missing %s", codecs, want)
 		}
 	}
-	if slices.Contains(codecs, "time_io") || slices.Contains(codecs, "interval_io") {
-		t.Errorf("EngineCodecs() = %v offers a codec 6c does not", codecs)
+	if slices.Contains(codecs, "text_io") || slices.Contains(codecs, "json_io") {
+		t.Errorf("EngineCodecs() = %v offers a codec 6d does not", codecs)
 	}
 }
 

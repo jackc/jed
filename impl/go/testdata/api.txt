@@ -43,6 +43,8 @@ const FeatureNotSupported SQLState
 const ForeignKeyViolation SQLState
 const GeneratedAlways SQLState
 const GroupingError SQLState
+const HostFloat32 HostFloatClass
+const HostFloat64 HostFloatClass
 const HostInt16 HostIntClass
 const HostInt32 HostIntClass
 const HostInt64 HostIntClass
@@ -423,7 +425,11 @@ func HostClassBool() HostClass
 func HostClassOfBytes(int) HostClass
 func HostClassOfInt(HostIntClass) HostClass
 func HostClassVarbytes() HostClass
+func HostDecimalValue(string, Decimal) Value
+func HostFloatValue(string, float64) Value
 func HostIntValue(string, int64) Value
+func HostIntervalValue(string, Interval) Value
+func HostJSONBValue(string, JSONNode) Value
 func HostValue(string, []byte) Value
 func IntValue(int64) Value
 func IntervalValue(Interval) Value
@@ -450,8 +456,12 @@ func NewHostBoolType(string, string, HostBoolInput, HostBoolOutput) *HostType
 func NewHostBytesType(string, string, int, HostTypeInput, HostTypeOutput) *HostType
 func NewHostCast(string, string, string, CastContext) *HostCast
 func NewHostCodecType(string, string, string) *HostType
+func NewHostDecimalType(string, string, HostDecimalInput, HostDecimalOutput) *HostType
+func NewHostFloatType(string, string, HostFloatClass, HostFloatInput, HostFloatOutput) *HostType
 func NewHostFunction(string, []string, string, HostKernel) *HostFunction
 func NewHostIntType(string, string, HostIntClass, HostIntInput, HostIntOutput) *HostType
+func NewHostIntervalType(string, string, HostIntervalInput, HostIntervalOutput) *HostType
+func NewHostJSONBType(string, string, HostJSONBInput, HostJSONBOutput) *HostType
 func NewHostLaneAggregate(string, []string, string, string, HostAggregateLaneStep) *HostAggregate
 func NewHostLaneFunction(string, []string, string, HostLaneKernel) *HostFunction
 func NewHostOperator(string, string, string, string) *HostOperator
@@ -596,19 +606,28 @@ method (*HostOperator) WithCommutator(string) *HostOperator
 method (*HostOperator) WithNegator(string) *HostOperator
 method (*HostOperator) WithSelectivity(Selectivity) *HostOperator
 method (*HostType) BoolValue(bool) Value
+method (*HostType) DecimalValue(Decimal) Value
+method (*HostType) FloatValue(float64) Value
 method (*HostType) IntValue(int64) Value
+method (*HostType) IntervalValue(Interval) Value
+method (*HostType) JSONBValue(JSONNode) Value
 method (*HostType) NotComparable() *HostType
 method (*HostType) Preferred() *HostType
 method (*HostType) Value([]byte) Value
 method (*HostType) WithCategory(byte) *HostType
 method (*HostType) WithClassRule(HostClassRule) *HostType
+method (*HostType) WithDecimalTypmod(HostTypmodIn, HostTypmodOut, HostDecimalTypmodApply) *HostType
+method (*HostType) WithFloatTypmod(HostTypmodIn, HostTypmodOut, HostFloatTypmodApply) *HostType
 method (*HostType) WithIntSessionInput(HostIntSessionInput) *HostType
 method (*HostType) WithIntSessionTypmodInput(HostIntSessionTypmodInput) *HostType
 method (*HostType) WithIntTypmod(HostTypmodIn, HostTypmodOut, HostIntTypmodApply) *HostType
 method (*HostType) WithIntTypmodInput(HostIntTypmodInput) *HostType
+method (*HostType) WithIntervalTypmod(HostTypmodIn, HostTypmodOut, HostIntervalTypmodApply) *HostType
+method (*HostType) WithJSONBTypmod(HostTypmodIn, HostTypmodOut, HostJSONBTypmodApply) *HostType
 method (*HostType) WithKey(HostTypeKey) *HostType
 method (*HostType) WithSessionInput(HostSessionInput) *HostType
 method (*HostType) WithSessionTypmodInput(HostSessionTypmodInput) *HostType
+method (*HostType) WithStoredRange(func(v int64) bool) *HostType
 method (*HostType) WithTypmod(HostTypmodIn, HostTypmodOut, HostTypmodApply) *HostType
 method (*HostType) WithTypmodInput(HostTypmodInput) *HostType
 method (*HostType) WithVersion(uint32) *HostType
@@ -765,7 +784,11 @@ method (TypeInfo) NumFields() int
 method (TypeInfo) NumLabels() int
 method (Value) HostBody() []byte
 method (Value) HostBool() (bool, bool)
+method (Value) HostDecimal() (Decimal, bool)
+method (Value) HostFloat() (float64, bool)
 method (Value) HostInt() (int64, bool)
+method (Value) HostInterval() (Interval, bool)
+method (Value) HostJSONB() (JSONNode, bool)
 method (Value) HostTypeName() string
 method (Value) IsNull() bool
 method (Value) Kind() ValueKind
@@ -805,6 +828,13 @@ type HostClass struct
 type HostClassRule func(int32) HostClass
 type HostColumn struct
 type HostContext struct
+type HostDecimalInput func(string) (Decimal, error)
+type HostDecimalOutput func(Decimal) string
+type HostDecimalTypmodApply func(Decimal, int32, bool) (Decimal, error)
+type HostFloatClass uint8
+type HostFloatInput func(string) (float64, error)
+type HostFloatOutput func(float64) string
+type HostFloatTypmodApply func(float64, int32, bool) (float64, error)
 type HostFunction struct
 type HostGistOpclass struct
 type HostGistOperator struct
@@ -815,6 +845,12 @@ type HostIntSessionInput func(*HostContext, string) (int64, error)
 type HostIntSessionTypmodInput func(*HostContext, string, int32) (int64, error)
 type HostIntTypmodApply func(int64, int32, bool) (int64, error)
 type HostIntTypmodInput func(string, int32) (int64, error)
+type HostIntervalInput func(string) (Interval, error)
+type HostIntervalOutput func(Interval) string
+type HostIntervalTypmodApply func(Interval, int32, bool) (Interval, error)
+type HostJSONBInput func(string) (JSONNode, error)
+type HostJSONBOutput func(JSONNode) string
+type HostJSONBTypmodApply func(JSONNode, int32, bool) (JSONNode, error)
 type HostKernel func(*HostContext, []Value) (Value, error)
 type HostLaneKernel func(*HostContext, []Lane, *LaneOut) error
 type HostOperator struct

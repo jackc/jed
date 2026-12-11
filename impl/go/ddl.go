@@ -737,6 +737,11 @@ func (db *engine) indexColumnTypeGate(kind indexKind, ty dataType) error {
 		if ty.IsJsonb() {
 			return nil
 		}
+		if ty.Host != nil && ty.Array == nil && ty.Host.entry.carriesClass() && ty.Host.entry.class() == layoutJsonb {
+			// A jsonb-class host type: jsonb_ops is jsonb's, bound to jsonb's operators, which no
+			// host type shares (builtin-registration.md §7 step 6c item 6d) — not yet a GIN column.
+			return newError(FeatureNotSupported, "a gin index on "+ty.CanonicalName()+" is not supported yet")
+		}
 		if ty.Array == nil {
 			return newError(UndefinedObject,
 				"data type "+ty.CanonicalName()+" has no default operator class for access method gin")

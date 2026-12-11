@@ -158,6 +158,16 @@ func (e *hostTypeEntry) applyTypmod(v Value, tm int32, explicit bool) (Value, er
 		}
 		return hostIntValueOf(e, n), nil
 	}
+	if c, ok := v.hostCarried(); ok {
+		// A float, decimal, interval or jsonb class's typmod_apply, over its class's built-in value
+		// (builtin-registration.md §7 step 6c item 6d); a decimal result is checked against its
+		// class's limits.
+		r, err := e.classTypmodApply(c, tm, explicit)
+		if err != nil {
+			return Value{}, err
+		}
+		return bindCarried(hostClassValueOf(e, r), e)
+	}
 	body, err := e.typmodApply([]byte(v.str()), tm, explicit)
 	if err != nil {
 		return Value{}, err

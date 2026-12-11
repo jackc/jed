@@ -160,8 +160,9 @@ type statisticsProbe struct {
 // interpolates over.
 func statisticsInterpolates(ty dataType) bool {
 	if ty.hostPath() {
-		// A host type of an integer class interpolates as the built-in of its class (host-types.md §8).
-		return layoutClasses[hostClassOfCode[ty.Host.ClassCode]].integer
+		// A host type of a numeric class (an integer class, decimal) interpolates as the built-in of
+		// its class (host-types.md §8).
+		return layoutClasses[hostClassOfCode[ty.Host.ClassCode]].numeric
 	}
 	scalar, ok := ty.AsScalar()
 	if !ok {
@@ -175,6 +176,8 @@ func statisticsInterpolates(ty dataType) bool {
 // or false when the values are not one interpolating family.
 func statisticsBucketOffset(lo, v, hi Value) (int64, bool) {
 	scale := int64(statisticsInterpolationScale)
+	// A decimal-class host value measures as a decimal (host-types.md §8).
+	lo, v, hi = carrierOf(lo), carrierOf(v), carrierOf(hi)
 	if lo.kind == ValDecimal && v.kind == ValDecimal && hi.kind == ValDecimal {
 		low := *lo.decimal()
 		offset := v.decimal().sub(low)
