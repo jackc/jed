@@ -1084,8 +1084,6 @@ func adoptUnknownTo(s *scope, arg exprNode, literal bool, t resolvedType, r **rE
 // a host type, a container, an enum or NULL.
 func scalarOfResolved(t resolvedType) (scalarType, bool) {
 	switch t.kind {
-	case rtJson:
-		return scalarJson, true
 	case rtJsonb:
 		return scalarJsonb, true
 	case rtJsonPath:

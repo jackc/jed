@@ -695,7 +695,6 @@ func statisticsKeyValue(value Value, ty dataType) (Value, bool) {
 		(ty.Scalar == scalarInterval && value.kind == ValInterval) ||
 		(ty.Scalar == scalarFloat32 && value.kind == ValFloat32) ||
 		(ty.Scalar == scalarFloat64 && value.kind == ValFloat64) ||
-		(ty.Scalar == scalarJson && value.kind == ValJSON) ||
 		(ty.Scalar == scalarJsonb && value.kind == ValJSONB) ||
 		(ty.Scalar == scalarJsonPath && value.kind == ValJSONPath)
 	return value, ok

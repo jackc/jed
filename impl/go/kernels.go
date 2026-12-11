@@ -1775,6 +1775,10 @@ func resolveContainerAssignWith(s *scope, colTy dataType, colName string, e expr
 		if node, ok := hostAssignCast(s, node, ty, colRT); ok {
 			return node, nil
 		}
+		// A casts.toml assignment cast into an inline built-in (jsonb → json) converts it at store.
+		if inlineAssignable(ty, colRT) {
+			return node, nil
+		}
 	}
 	if colRT.kind == rtHost && !containerAssignable(ty, colRT) {
 		switch kind {
@@ -1917,13 +1921,6 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 			return nil, resolvedType{}, err
 		}
 		return &rExpr{kind: reConstTime, cInt: adjustTimeTypmod(t, tm.Temporal)}, resolvedType{kind: rtTime}, nil
-	case scalarJson:
-		// `json '…'` / CAST('…' AS json) — validate well-formedness, store the bytes verbatim
-		// (spec/design/json.md §4); malformed → 22P02.
-		if err := validateJSON(s); err != nil {
-			return nil, resolvedType{}, err
-		}
-		return &rExpr{kind: reConstJson, cText: s}, resolvedType{kind: rtJson}, nil
 	case scalarJsonb:
 		// `jsonb '…'` / CAST('…' AS jsonb) — parse + canonicalize (numbers→decimal, keys deduped +
 		// sorted — §2); malformed → 22P02.
@@ -2403,7 +2400,7 @@ func promote(a, b resolvedType) scalarType {
 func requireBool(t resolvedType, msg string) error {
 	if t.kind == rtInt || t.kind == rtText || t.kind == rtBpchar || t.kind == rtDecimal ||
 		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval || t.kind == rtDate ||
-		t.kind == rtRange || t.kind == rtJson || t.kind == rtJsonb || t.kind == rtJsonPath || t.kind == rtEnum || t.kind == rtHost {
+		t.kind == rtRange || t.kind == rtJsonb || t.kind == rtJsonPath || t.kind == rtEnum || t.kind == rtHost {
 		return typeError(msg)
 	}
 	return nil

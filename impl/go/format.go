@@ -3592,7 +3592,7 @@ func valuePayload(ty colType, v Value) []byte {
 	// json's payload is the verbatim UTF-8 (no length prefix — the chain tracks its own length,
 	// exactly like text), jsonpath's its canonical text; jsonb's payload is the tagged-node tree body
 	// (spec/design/json.md §4/§2, jsonpath.md §1).
-	case ty.Scalar.IsJson(), ty.Scalar.IsJsonPath():
+	case ty.Scalar.IsJsonPath():
 		return []byte(v.str())
 	case ty.Scalar.IsJsonb():
 		return encodeJsonbBody(v.jsonb(), nil)
@@ -3611,7 +3611,7 @@ func valueFromStringPayload(ty colType, payload string) (Value, error) {
 	}
 	if ty.Host != nil {
 		// A host value's body is a bytea's (host-types.md §8).
-		return hostValueOf(ty.Host, payload), nil
+		return storedHostValue(ty.Host, payload)
 	}
 	switch {
 	case ty.Scalar.IsText():
@@ -3647,7 +3647,7 @@ func valueFromPayload(ty colType, payload []byte) (Value, error) {
 		return ByteaValue(payload), nil
 	}
 	if ty.Host != nil {
-		return hostValueOf(ty.Host, string(payload)), nil
+		return storedHostValue(ty.Host, string(payload))
 	}
 	if ty.Elem != nil {
 		// An array's payload is its body; decode it with a fresh cursor (spec/design/array.md §4).
@@ -3678,11 +3678,6 @@ func valueFromPayload(ty colType, payload []byte) (Value, error) {
 		return bpcharValue(string(payload)), nil
 	case ty.Scalar.isVarbytesCarrier():
 		return ByteaValue(payload), nil
-	case ty.Scalar.IsJson():
-		if !utf8.Valid(payload) {
-			return Value{}, newError(DataCorrupted, "non-UTF-8 json value")
-		}
-		return JSONValue(string(payload)), nil
 	case ty.Scalar.IsJsonPath():
 		if !utf8.Valid(payload) {
 			return Value{}, newError(DataCorrupted, "non-UTF-8 jsonpath value")
@@ -8119,6 +8114,10 @@ func readHostUse(e *hostTypeEntry, carrier scalarType, width uint8, buf []byte, 
 	if err != nil || v.kind != ValHost || e == byteaHostType {
 		return v, err
 	}
+	if e.inline {
+		// A string-valued inline type's body (json's): its inline value, UTF-8 checked.
+		return storedHostValue(e, v.str())
+	}
 	v.num = e.internID()
 	return v, nil
 }
@@ -8416,9 +8415,9 @@ func readInlineScalar(ty scalarType, buf []byte, pos *int, mode decodeMode) (Val
 		return decodeDecimalBody(buf, pos, mode)
 	case ty.isVarbytesCarrier():
 		return readByteaBody(buf, pos, mode)
-	case ty.IsJson(), ty.IsJsonPath():
-		// json: verbatim text, length-prefixed exactly like text (spec/design/json.md §4); jsonpath:
-		// its canonical text in the same form, UTF-8 checked and not compiled (jsonpath.md §1).
+	case ty.IsJsonPath():
+		// jsonpath: its canonical text, length-prefixed exactly like text, UTF-8 checked and not
+		// compiled (jsonpath.md §1).
 		n, err := readU16(buf, pos)
 		if err != nil {
 			return Value{}, err
@@ -8431,15 +8430,9 @@ func readInlineScalar(ty scalarType, buf []byte, pos *int, mode decodeMode) (Val
 			return NullValue(), nil // skip: no copy, no UTF-8 validation
 		}
 		if !utf8.Valid(sb) {
-			if ty.IsJsonPath() {
-				return Value{}, newError(DataCorrupted, "non-UTF-8 jsonpath value")
-			}
-			return Value{}, newError(DataCorrupted, "non-UTF-8 json value")
+			return Value{}, newError(DataCorrupted, "non-UTF-8 jsonpath value")
 		}
-		if ty.IsJsonPath() {
-			return JSONPathValue(string(sb)), nil
-		}
-		return JSONValue(string(sb)), nil
+		return JSONPathValue(string(sb)), nil
 	case ty.IsJsonb():
 		// jsonb: the self-delimiting tagged-node tree (spec/design/json.md §2).
 		node, err := decodeJsonbBody(buf, pos, mode)

@@ -533,8 +533,9 @@ func isGistDeferredScalarType(ty dataType) bool {
 	s, ok := ty.AsScalar()
 	if !ok && ty.Host.preloaded() && ty.Array == nil {
 		// A preloaded type (bytea) answers as the built-in type it was (layout-classes.md §13.7), by
-		// its class's carrier (it has no scalar member, builtin-registration.md §3.6 item 5).
-		s, ok = hostClassCarrier(ty.Host.entry.class()), true
+		// its class's carrier (it has no scalar member, builtin-registration.md §3.6 item 5), when it has
+		// an equality (json has none).
+		s, ok = hostClassCarrier(ty.Host.entry.class()), ty.equatable()
 	}
 	return ok && s.hasEquality() && (s.isClass(layoutVarbytes) || s.isClass(layoutDecimal))
 }
@@ -961,6 +962,9 @@ func columnBtreeOpclass(t dataType) string {
 		return "record_ops"
 	case t.IsEnum():
 		return "enum_ops"
+	case t.IsHost() && !t.equatable():
+		// A type with no equality (json) has no btree class (json.md §5).
+		return ""
 	case t.IsHost():
 		return t.Host.Name + "_ops"
 	case t.IsRecord():
@@ -1793,7 +1797,8 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 						continue
 					}
 					literal := src.kind == rtText && outputColumnIsStringLiteral(*ins.Query, p)
-					if src.kind != rtNull && !literal && !resolvedTypeEqual(src, resolvedTypeOfCol(col.Type, db.readSnap())) {
+					colRT := resolvedTypeOfCol(col.Type, db.readSnap())
+					if src.kind != rtNull && !literal && !resolvedTypeEqual(src, colRT) && !inlineAssignable(src, colRT) {
 						err := assignmentError(fmt.Sprintf(
 							"column %s is of type %s but expression is of type %s",
 							col.Name, col.Type.CanonicalName(), rtName(src),

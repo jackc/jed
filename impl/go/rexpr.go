@@ -44,9 +44,7 @@ const (
 	// (subtype) type. Two ranges are comparable iff their elements are equal; the element is one of
 	// the six scalar subtypes that have a range.
 	rtRange
-	// rtJson is the json family (verbatim text — spec/design/json.md §4). NOT comparable (PG ships no
-	// btree/hash opclass — §5): a comparison/ORDER BY/DISTINCT on json resolves to 42883.
-	rtJson
+
 	// rtJsonb is the jsonb family (canonical binary — spec/design/json.md §2). Comparable with itself
 	// by PG's total btree order (§5).
 	rtJsonb
@@ -193,10 +191,8 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 	case rtText, rtBpchar:
 		// text and bpchar assign to each other (the implicit casts, bpchar.md §6).
 		return colTy.IsTextLike()
-	case rtJson:
-		return colTy.IsJson()
 	case rtJsonb:
-		return colTy.IsJsonb() || colTy.IsJson()
+		return colTy.IsJsonb()
 	case rtTimestamp:
 		return colTy.IsTimestamp()
 	case rtTimestamptz:
@@ -270,8 +266,6 @@ func rtName(t resolvedType) string {
 		return "f32"
 	case rtFloat64:
 		return "f64"
-	case rtJson:
-		return "json"
 	case rtJsonb:
 		return "jsonb"
 	case rtJsonPath:
@@ -374,11 +368,8 @@ func ctxOf(t resolvedType) *scalarType {
 	case rtFloat64:
 		ty := scalarFloat64
 		return &ty
-	case rtJson:
-		// A json/jsonb sibling offers its type so a string literal parses as that type.
-		ty := scalarJson
-		return &ty
 	case rtJsonb:
+		// A jsonb sibling offers its type so a string literal parses as that type.
 		ty := scalarJsonb
 		return &ty
 	case rtHost:
@@ -398,6 +389,12 @@ func ctxOf(t resolvedType) *scalarType {
 
 // isBytea reports the preloaded bytea type (layout-classes.md §13.7).
 func (t resolvedType) isBytea() bool { return t.kind == rtHost && t.host == byteaHostType }
+
+// isJson reports the json type, its preloaded entry (builtin-registration.md §3.6 item 5).
+func (t resolvedType) isJson() bool { return t.kind == rtHost && t.host == jsonHostType }
+
+// jsonRT is json's resolved type.
+var jsonRT = resolvedType{kind: rtHost, host: jsonHostType}
 
 // equatable reports a type that has an equality, and so an order (layout-classes.md §13.3): a
 // scalar unless its scalars.toml row says `equality = "none"` (json, jsonpath), a host type unless

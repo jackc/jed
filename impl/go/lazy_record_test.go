@@ -60,7 +60,7 @@ func TestInlineBodySpanMatchesDecode(t *testing.T) {
 		{scalarColType(scalarInterval), IntervalValue(Interval{Months: 14, Days: -3, Micros: 123456})},
 		{scalarColType(scalarFloat64), Float64Value(3.141592653589793)},
 		{scalarColType(scalarFloat32), Float32Value(-2.5)},
-		{scalarColType(scalarJson), JSONValue(`{"k": 1}`)},
+		{hostColType(jsonHostType), JSONValue(`{"k": 1}`)},
 		{scalarColType(scalarJsonb), JSONBValue(doc)},
 		// Array of i32 with a NULL element (exercises the has-nulls bitmap branch).
 		{arrI32, arrayValueOf(oneDimArray([]Value{IntValue(1), NullValue(), IntValue(3)}))},

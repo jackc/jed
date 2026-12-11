@@ -552,7 +552,7 @@ func TestRegistryCoversCatalog(t *testing.T) {
 		case "numeric":
 			return resolvedType{kind: rtFloat64}
 		case "json":
-			return resolvedType{kind: rtJson}
+			return jsonRT
 		case "jsonb":
 			return resolvedType{kind: rtJsonb}
 		default: // "integer" or "any"
@@ -600,7 +600,7 @@ func TestRegistryCoversCatalog(t *testing.T) {
 			// builders route to jsonBuildClassify + an reJsonBuild node (json/jsonb result); the count
 			// functions (num_nulls/num_nonnulls) keep variadicFuncID + reVariadic (a concrete scalar id).
 			if _, _, isBuild := jsonBuildClassify(o.Name); isBuild {
-				if _, ok := scalarTypeFromName(o.Result); !ok {
+				if _, ok := builtinSigNamed(o.Result); !ok {
 					t.Fatalf("json builder %s has unhandled result code %s", o.Name, o.Result)
 				}
 				continue

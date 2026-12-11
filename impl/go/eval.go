@@ -887,8 +887,6 @@ func commonType(a, b resolvedType) (resolvedType, bool) {
 // builtinScalarOf is t's built-in scalar type: a role type's kind, or a preloaded type's scalar.
 func builtinScalarOf(t resolvedType) (scalarType, bool) {
 	switch t.kind {
-	case rtJson:
-		return scalarJson, true
 	case rtJsonb:
 		return scalarJsonb, true
 	case rtJsonPath:
@@ -1740,8 +1738,13 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			}
 			out = TextValue(s)
 		} else if e.castElem != nil && e.castElem.Host != nil {
-			// A cast into a preloaded type with no scalar (uuid ⇄ bytea): its target is the entry.
-			out, err = castBetweenByteClasses(v, e.castElem.Host)
+			// A cast into a preloaded type with no scalar: its target is the entry. An inline one's
+			// (json's) is an I/O cast; uuid ⇄ bytea moves the raw bytes.
+			if e.castElem.Host.inline {
+				out, err = castIntoEntry(v, e.castElem.Host, env, m)
+			} else {
+				out, err = castBetweenByteClasses(v, e.castElem.Host)
+			}
 			if err != nil {
 				return Value{}, err
 			}
@@ -5213,16 +5216,26 @@ func castBetweenByteClasses(v Value, h *hostTypeEntry) (Value, error) {
 	return hostValueOf(h, v.str()), nil
 }
 
+// castIntoEntry is a cast into a built-in type with no scalar member whose values are inline (json,
+// builtin-registration.md §3.6 item 5): casts.toml's casts into it (text, bpchar, jsonb → json) are
+// PostgreSQL's I/O casts (json.md §6.1), the source's text read by the type's input (22P02 on
+// malformed text): text validates and keeps its bytes, jsonb renders its canonical form. A value of
+// the type itself is the identity.
+func castIntoEntry(v Value, h *hostTypeEntry, env *evalEnv, m *costMeter) (Value, error) {
+	if v.kind == h.valueKind {
+		return v, nil
+	}
+	s, err := scalarToText(v, env, m)
+	if err != nil {
+		return Value{}, err
+	}
+	return parseHost(h, s)
+}
+
 func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *temporalTypmod) (Value, error) {
-	// The JSON cast matrix (spec/design/json.md §6.1): text → json validates + stores verbatim
-	// (22P02 on malformed); text → jsonb parses + canonicalizes.
+	// The JSON cast matrix (spec/design/json.md §6.1): text → jsonb parses + canonicalizes (a cast
+	// into json is castIntoEntry's).
 	if v.kind == ValText {
-		if target.IsJson() {
-			if err := validateJSON(v.str()); err != nil {
-				return Value{}, err
-			}
-			return JSONValue(v.str()), nil
-		}
 		if target.IsJsonb() {
 			n, err := jsonbIn(v.str())
 			if err != nil {
@@ -5319,12 +5332,10 @@ func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *tempo
 	if v.isUUID() || v.isBytea() {
 		panic("BUG: resolver rejects this uuid or bytea cast target")
 	}
-	// json → jsonb re-parses + canonicalizes; json → json is the identity (json → text is
-	// scalarToText: the identity on the verbatim bytes).
+	// json → jsonb re-parses + canonicalizes (json → text is scalarToText: the identity on the
+	// verbatim bytes).
 	if v.kind == ValJSON {
 		switch {
-		case target.IsJson():
-			return JSONValue(v.str()), nil
 		case target.IsJsonb():
 			n, err := jsonbIn(v.str())
 			if err != nil {
@@ -5335,12 +5346,9 @@ func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *tempo
 			panic("BUG: resolver rejects this json cast target")
 		}
 	}
-	// jsonb → json renders the canonical form (jsonb_out); jsonb → jsonb is the identity (jsonb →
-	// text is scalarToText).
+	// jsonb → jsonb is the identity (jsonb → text is scalarToText; jsonb → json is castIntoEntry's).
 	if v.kind == ValJSONB {
 		switch {
-		case target.IsJson():
-			return JSONValue(jsonbOut(v.jsonb())), nil
 		case target.IsJsonb():
 			return v, nil
 		default:

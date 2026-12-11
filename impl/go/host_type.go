@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 )
 
 // Host types, host casts, host operators and host GiST opclasses (spec/design/host-types.md).
@@ -396,6 +397,9 @@ type hostTypeEntry struct {
 	// inline (ValText, ValBpchar, ValJSON, ValJSONPath), never bodies, so they have no API type.
 	stringInput  func(text string) (string, error)
 	stringOutput func(v string) string
+	// valueKind is an inline-only preloaded type's value kind, its codec's (ValText, ValBpchar,
+	// ValJSON, ValJSONPath, ValJSONB); 0 for every other entry.
+	valueKind ValueKind
 	// jsonbInput and jsonbOutput are the preloaded jsonb's input and output (layout-classes.md §13.7
 	// 7j): its values stay inline (ValJSONB), and no host type claims the class, so they have no API
 	// type.
@@ -493,12 +497,16 @@ func (e *hostTypeEntry) comparable() bool { return e.kind != hostKindNotComparab
 // the API.
 func (e *hostTypeEntry) preloaded() bool { return e.isPreloaded }
 
-// familyScalar is the scalar member a preloaded type's family binds (its own for an inline type,
-// bytea's for bytea); ok is false for a host-registered type and for a built-in with no scalar
-// member (uuid: builtin-registration.md §3.6 item 5), which is its entry alone.
+// familyScalar is the scalar member a preloaded type's family binds; ok is false for a
+// host-registered type and for a built-in with no scalar member (uuid, bytea, json:
+// builtin-registration.md §3.6 item 5), which is its entry alone.
 func (e *hostTypeEntry) familyScalar() (scalarType, bool) {
-	return e.scalar, e.isPreloaded && e.scalar != scalarNone
+	return e.scalar, e.scalarMember()
 }
+
+// scalarMember reports a built-in type with a scalar member, which every scalar accessor reads (a
+// role type, and each built-in not yet retired, §3.6 item 5).
+func (e *hostTypeEntry) scalarMember() bool { return e.isPreloaded && e.scalar != scalarNone }
 
 // The built-in scalar types are registrations (builtin-registration.md §3.6 items 1–2, D6): each is
 // a HostType built from its scalars.toml row (builtinTypes) that names its type codec
@@ -632,20 +640,21 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 		return e
 	}
 	e.floatInput, e.floatOutput = c.floatInput, c.floatOutput
-	e.stringInput, e.stringOutput = c.stringInput, c.stringOutput
+	e.stringInput, e.stringOutput, e.valueKind = c.stringInput, c.stringOutput, c.valueKind
 	e.jsonbInput, e.jsonbOutput = c.jsonbInput, c.jsonbOutput
 	e.decimalInput, e.decimalOutput = c.decimalInput, c.decimalOutput
 	e.intervalInput, e.intervalOutput = c.intervalInput, c.intervalOutput
 	e.widthOfTypmod, e.packTypmod, e.unpackTypmod = c.widthOfTypmod, c.packTypmod, c.unpackTypmod
 	e.isPreloaded, e.family = true, row.family
-	// A built-in type with a scalar member keeps its inline value form and its scalar; one with
-	// none (uuid) is its entry alone, its values host bodies (§3.6 item 5).
+	// A built-in type with a scalar member keeps its inline value form and its scalar. One with
+	// none is its entry alone (§3.6 item 5): its values are host bodies (uuid, bytea), or keep the
+	// inline value form its codec gives them (json's ValJSON), which no host form shares.
 	st, ok := scalarTypeFromName(row.id)
 	e.scalar = scalarNone
 	if ok {
 		e.scalar = st
 	}
-	e.inline = ok
+	e.inline = ok || c.valueKind != 0
 	e.dirFlags = preloadedFlags(*row)
 	return e
 }
@@ -705,8 +714,6 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 		return decimalHostType
 	case scalarInterval:
 		return intervalHostType
-	case scalarJson:
-		return jsonHostType
 	case scalarJsonb:
 		return jsonbHostType
 	case scalarJsonPath:
@@ -715,29 +722,23 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 	return nil
 }
 
-// preloadedNamed is the body-held preloaded type named name (the canonical name; neither has an
-// alias), or nil. Every other built-in scalar (the integers, the temporal types, boolean, the floats,
-// the string types, decimal, interval and the json types) is named through scalarTypeFromName (its
-// aliases included) and answers as the built-in scalar there.
+// preloadedNamed is the built-in type named name that has no scalar member (uuid, bytea, json; the
+// canonical name, as none has an alias), or nil. Every other built-in scalar (the integers, the
+// temporal types, boolean, the floats, the string types, decimal, interval, jsonb and jsonpath) is
+// named through scalarTypeFromName (its aliases included) and answers as the built-in scalar there.
 func preloadedNamed(name string) *hostTypeEntry {
-	switch name {
-	case "uuid":
-		return uuidHostType
-	case "bytea":
-		return byteaHostType
+	for _, e := range preloadedEntries {
+		if e.scalar == scalarNone && e.name == name {
+			return e
+		}
 	}
 	return nil
 }
 
-// scalarlessBuiltinNamed is the built-in type named name that has no scalar member (uuid,
-// builtin-registration.md §3.6 item 5), or nil: such a type is its registered entry alone, and every
-// place a built-in type name resolves reads it as that entry.
-func scalarlessBuiltinNamed(name string) *hostTypeEntry {
-	if e := preloadedNamed(name); e != nil && e.scalar == scalarNone {
-		return e
-	}
-	return nil
-}
+// scalarlessBuiltinNamed is the built-in type named name that has no scalar member (uuid, bytea,
+// json; builtin-registration.md §3.6 item 5), or nil: such a type is its registered entry alone, and
+// every place a built-in type name resolves reads it as that entry.
+func scalarlessBuiltinNamed(name string) *hostTypeEntry { return preloadedNamed(name) }
 
 // builtinTypeNamed is the built-in type that name (canonical or alias) names: a scalar member's
 // (scalarTypeFromName), or a scalarless built-in's entry (scalarlessBuiltinNamed). ok=false for any
@@ -792,8 +793,24 @@ func hostTypeNamed(reg *hostRegistry, name string) *hostTypeEntry {
 // uuidHostID is uuidHostType's interned id.
 const uuidHostID = 1
 
+// scalarlessRefs is the one persisted reference of a column, field or element type of each built-in
+// type with no scalar member (uuid, bytea, json; builtin-registration.md §3.6 item 5): its entry,
+// with its class and width.
+var scalarlessRefs = func() map[*hostTypeEntry]*hostTypeRef {
+	m := map[*hostTypeEntry]*hostTypeRef{}
+	for _, e := range preloadedEntries {
+		if e.scalar == scalarNone {
+			m[e] = &hostTypeRef{Name: e.name, ClassCode: e.classCode, Width: e.width, Kind: e.kind, entry: e}
+		}
+	}
+	return m
+}()
+
+// scalarlessRef is scalarlessRefs's reference of e, nil for any other type.
+func scalarlessRef(e *hostTypeEntry) *hostTypeRef { return scalarlessRefs[e] }
+
 // uuidHostRef is the one persisted reference of a uuid column, field or element type.
-var uuidHostRef = &hostTypeRef{Name: "uuid", ClassCode: uuidHostType.classCode, Width: uuidHostType.width, entry: uuidHostType}
+var uuidHostRef = scalarlessRefs[uuidHostType]
 
 // uuidRT is uuid's resolved type.
 var uuidRT = resolvedType{kind: rtHost, host: uuidHostType}
@@ -825,7 +842,7 @@ const (
 )
 
 // byteaHostRef is the one persisted reference of a bytea column, field or element type.
-var byteaHostRef = &hostTypeRef{Name: "bytea", ClassCode: byteaHostType.classCode, Width: byteaHostType.width, entry: byteaHostType}
+var byteaHostRef = scalarlessRefs[byteaHostType]
 
 // byteaRT is bytea's resolved type.
 var byteaRT = resolvedType{kind: rtHost, host: byteaHostType}
@@ -890,7 +907,6 @@ var (
 	bpcharHostRef      = &hostTypeRef{Name: "bpchar", ClassCode: bpcharHostType.classCode, entry: bpcharHostType}
 	decimalHostRef     = &hostTypeRef{Name: "decimal", ClassCode: decimalHostType.classCode, entry: decimalHostType}
 	intervalHostRef    = &hostTypeRef{Name: "interval", ClassCode: intervalHostType.classCode, entry: intervalHostType}
-	jsonHostRef        = &hostTypeRef{Name: "json", ClassCode: jsonHostType.classCode, entry: jsonHostType}
 	jsonbHostRef       = &hostTypeRef{Name: "jsonb", ClassCode: jsonbHostType.classCode, entry: jsonbHostType}
 	jsonpathHostRef    = &hostTypeRef{Name: "jsonpath", ClassCode: jsonpathHostType.classCode, entry: jsonpathHostType}
 )
@@ -901,7 +917,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		name: e.name, componentID: e.componentID, component: e.component, version: e.version, input: e.input,
 		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, kind: e.kind, key: e.key, intInput: e.intInput, intOutput: e.intOutput,
 		boolInput: e.boolInput, boolOutput: e.boolOutput, floatInput: e.floatInput, floatOutput: e.floatOutput,
-		stringInput: e.stringInput, stringOutput: e.stringOutput, jsonbInput: e.jsonbInput, jsonbOutput: e.jsonbOutput,
+		stringInput: e.stringInput, stringOutput: e.stringOutput, valueKind: e.valueKind, jsonbInput: e.jsonbInput, jsonbOutput: e.jsonbOutput,
 		decimalInput: e.decimalInput, decimalOutput: e.decimalOutput, intervalInput: e.intervalInput, intervalOutput: e.intervalOutput,
 		widthOfTypmod: e.widthOfTypmod, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, isPreloaded: e.isPreloaded,
 		family: e.family, scalar: e.scalar, inline: e.inline,
@@ -967,7 +983,7 @@ func scalarSig(s scalarType) hostSigType {
 // names (bytea, uuid), which a rule reading a built-in slot's scalar reads as before the type was
 // preloaded (host-types.md §2.2); equality and naming go by the type.
 func hostSig(e *hostTypeEntry) hostSigType {
-	if e.inline {
+	if e.scalarMember() {
 		// An inline preloaded type's signature is its scalar (scalarSig).
 		return hostSigType{scalar: e.scalar}
 	}
@@ -975,6 +991,17 @@ func hostSig(e *hostTypeEntry) hostSigType {
 		return hostSigType{scalar: e.scalar, host: e}
 	}
 	return hostSigType{scalar: scalarNone, host: e}
+}
+
+// outputIsUTF8Text reports a type whose values are text that must be UTF-8 (text, varchar, bpchar,
+// json, jsonpath: a type whose codec's value form is a string): a host lane result of one is UTF-8
+// checked (layout-classes.md §13.7 item 5, extensibility.md §4.2.1).
+func (t hostSigType) outputIsUTF8Text() bool {
+	e := t.host
+	if e == nil {
+		e = preloadedOfScalar(t.scalar)
+	}
+	return e != nil && e.stringInput != nil
 }
 
 // isHost reports a host-registered type: a preloaded type answers as the built-in type it is
@@ -1045,8 +1072,6 @@ func sigOfResolved(t resolvedType) (hostSigType, bool) {
 	switch t.kind {
 	case rtHost:
 		return hostSig(t.host), true
-	case rtJson:
-		return scalarSig(scalarJson), true
 	case rtJsonb:
 		return scalarSig(scalarJsonb), true
 	case rtJsonPath:
@@ -1100,14 +1125,11 @@ func (h *hostTypeRef) gistScalar() bool {
 
 // hostT builds a host Type from a registered entry.
 func hostT(e *hostTypeEntry) dataType {
-	if e.inline {
+	if e.scalarMember() {
 		return scalarT(e.scalar)
 	}
-	switch e {
-	case uuidHostType:
-		return dataType{Host: uuidHostRef, Scalar: scalarNone}
-	case byteaHostType:
-		return dataType{Host: byteaHostRef, Scalar: scalarNone}
+	if r := scalarlessRef(e); r != nil {
+		return dataType{Host: r, Scalar: scalarNone}
 	}
 	return dataType{Host: &hostTypeRef{Name: e.name, ComponentID: e.componentID, Version: e.version, ClassCode: e.classCode, Width: e.width, Gist: e.ownGist(), Kind: e.kind, entry: e}, Scalar: scalarNone}
 }
@@ -1115,7 +1137,7 @@ func hostT(e *hostTypeEntry) dataType {
 // hostColType is a host type's storage type: its class's carrier scalar for every byte rule
 // (host-types.md §8), with the entry the codec wraps decoded values in.
 func hostColType(e *hostTypeEntry) colType {
-	if e.inline {
+	if e.scalarMember() {
 		// An inline preloaded type (every built-in scalar but uuid and bytea) stores as its own
 		// scalar (layout-classes.md §13.7).
 		return colType{Scalar: e.scalar}
@@ -1128,7 +1150,7 @@ func hostColType(e *hostTypeEntry) colType {
 // decodes (layout-classes.md §13.7 7i item 3). The class is e's own except at a use whose typmod a
 // class rule maps to another.
 func hostUseColType(e *hostTypeEntry, code, width uint8) colType {
-	if e.inline || !hostClassCodeOK[code] {
+	if e.scalarMember() || !hostClassCodeOK[code] {
 		return hostColType(e)
 	}
 	ct := colType{Scalar: hostClassCarrier(hostClassOfCode[code]), Host: e, Name: e.name}
@@ -1298,9 +1320,33 @@ func HostBoolValue(typeName string, v bool) Value {
 }
 
 // hostValueOf builds a value of a registered (or placeholder) host type of a bytes class (varbytes
-// or bytes(n)) from its body: the type's interned id in num and the body in ref.
+// or bytes(n)) from its body: the type's interned id in num and the body in ref. A string-valued
+// built-in's body (json's) is its value of its inline kind (builtin-registration.md §3.6 item 5).
 func hostValueOf(e *hostTypeEntry, body string) Value {
+	if e.stringInput != nil {
+		return Value{kind: e.valueKind, ref: body}
+	}
 	return Value{kind: ValHost, num: e.internID(), ref: body}
+}
+
+// inlineEntryOf is the built-in type whose inline-only value kind v's is (ValJSONB's jsonb, ValJSON's
+// json, …), nil for any other value.
+func inlineEntryOf(v Value) *hostTypeEntry {
+	for _, e := range preloadedEntries {
+		if e.valueKind != 0 && e.valueKind == v.kind {
+			return e
+		}
+	}
+	return nil
+}
+
+// storedHostValue is hostValueOf over a body read from storage: a string-valued inline type's body
+// (json's) must be UTF-8, as the scalar codec checked it (XX001, format.md *Value codec*).
+func storedHostValue(e *hostTypeEntry, body string) (Value, error) {
+	if e.stringInput != nil && !utf8.ValidString(body) {
+		return Value{}, newError(DataCorrupted, "non-UTF-8 "+e.name+" value")
+	}
+	return hostValueOf(e, body), nil
 }
 
 // hostIntValueOf builds a value of an integer- or bool-class host type: the integer (a boolean's 0
@@ -1670,15 +1716,7 @@ func parseHost(e *hostTypeEntry, text string) (Value, error) {
 		if err != nil {
 			return Value{}, hostInputErr(e, text, err)
 		}
-		switch e.scalar {
-		case scalarBpchar:
-			return bpcharValue(s), nil
-		case scalarJson:
-			return JSONValue(s), nil
-		case scalarJsonPath:
-			return JSONPathValue(s), nil
-		}
-		return TextValue(s), nil
+		return Value{kind: e.valueKind, ref: s}, nil
 	}
 	if e.jsonbInput != nil {
 		// The preloaded jsonb's value is its own scalar's, never a host value (layout-classes.md

@@ -697,9 +697,6 @@ func (ld *typeDirLoad) readType(buf []byte, pos *int) (dataType, typmod, error) 
 				return dataType{}, typmod{}, newError(DataCorrupted, "invalid type modifier for type "+e.name)
 			}
 		}
-		if e.inline {
-			return scalarT(e.scalar), t, nil
-		}
 		return hostT(e), t, nil
 	}
 	code, width := s.classCode, s.width
@@ -733,7 +730,7 @@ func (ld *typeDirLoad) readRangeElement(buf []byte, pos *int) (dataType, error) 
 		}
 		return dataType{}, newError(DataCorrupted, "a range element that is not a range subtype")
 	}
-	if tm != -1 || !s.entry.inline {
+	if tm != -1 || !s.entry.scalarMember() {
 		return dataType{}, newError(DataCorrupted, "a range element with a type modifier or of no range subtype")
 	}
 	if _, ok := rangeForElement(s.entry.scalar); !ok {

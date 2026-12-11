@@ -1061,15 +1061,9 @@ func (f *hostFuncEntry) laneResultValue(o *LaneOut, i int) Value {
 		if r.host != nil {
 			return hostValueOf(r.host, body)
 		}
-		switch r.scalar {
-		case scalarBpchar:
-			return bpcharValue(body)
-		case scalarJson:
-			return JSONValue(body)
-		case scalarJsonPath:
-			return JSONPathValue(body)
-		}
-		return TextValue(body)
+		// A string-valued built-in's body is its inline value (its codec's kind: text, bpchar,
+		// jsonpath).
+		return hostValueOf(preloadedOfScalar(r.scalar), body)
 	}
 	// An integer class.
 	if r.host != nil {
@@ -1127,7 +1121,7 @@ func (f *hostFuncEntry) callLanes(ctx *HostContext, args [][]Value, n int, out [
 	// A text-family result is UTF-8 checked as convert_from checks its input (extensibility.md §4.2.1
 	// "The output"): an invalid row fails there, the rows before it standing. The check is a property
 	// of the result type — its output is text that must be UTF-8 (layout-classes.md §13.7 item 5).
-	checkText := f.result.host == nil && f.result.scalar.outputIsUTF8Text()
+	checkText := f.result.outputIsUTF8Text()
 	for i := range answered {
 		if checkText {
 			if b := ls.out.Var[i]; !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
@@ -1514,6 +1508,10 @@ func (r *hostRegistry) function(id int) *hostFuncEntry { return &r.functions[id]
 // the host owns its consequences, CLAUDE.md §13, but jed's codecs/comparators must never see a type
 // violation). NULL is always valid (a strict function may still return NULL for non-null args).
 func valueMatchesResult(v Value, sig hostSigType) bool {
+	if sig.host != nil && sig.host.inline && sig.host.scalar == scalarNone {
+		// A scalarless string-valued built-in (json): a value of its inline kind.
+		return v.kind == ValNull || v.kind == sig.host.valueKind
+	}
 	if sig.host != nil || v.kind == ValHost {
 		return v.kind == ValNull || (v.kind == ValHost && sig.host != nil && v.hostType().name == sig.host.name)
 	}
@@ -1545,8 +1543,6 @@ func valueMatchesResult(v Value, sig hostSigType) bool {
 		return ty == scalarTime
 	case ValInterval:
 		return ty == scalarInterval
-	case ValJSON:
-		return ty == scalarJson
 	case ValJSONB:
 		return ty == scalarJsonb
 	case ValJSONPath:

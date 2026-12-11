@@ -585,7 +585,7 @@ func TestAggregateRowKernels(t *testing.T) {
 		{row("corr", "numeric", "numeric"), dec, planCorr, f64},
 		{row("array_agg", "any"), text, planArrayAgg, textArr},
 		{row("array_agg", "any"), textArr, planArrayAggArray, textArr},
-		{row("json_agg_strict", "any"), text, planJsonAggStrict, resolvedType{kind: rtJson}},
+		{row("json_agg_strict", "any"), text, planJsonAggStrict, jsonRT},
 	}
 	for _, c := range cases {
 		plan, res := c.row.kernelAt(c.arg).bind(c.arg)
@@ -633,7 +633,7 @@ func TestHandAggregateKernels(t *testing.T) {
 		{"percentile_cont", []resolvedType{arr(f64), iv}, iv, planPercentileContInterval, arr(iv)},
 		{"rank", []resolvedType{i32, text, i32, text}, resolvedType{}, planHypoRank, resolvedTypeOf(scalarInt64)},
 		{"cume_dist", []resolvedType{i32, i32}, resolvedType{}, planHypoCumeDist, f64},
-		{"json_object_agg", []resolvedType{text, i32}, text, planJsonObjectAgg, resolvedType{kind: rtJson}},
+		{"json_object_agg", []resolvedType{text, i32}, text, planJsonObjectAgg, jsonRT},
 		{"jsonb_object_agg_unique", []resolvedType{text, i32}, text, planJsonbObjectAggUnique, resolvedType{kind: rtJsonb}},
 	}
 	for _, c := range cases {

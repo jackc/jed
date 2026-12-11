@@ -568,9 +568,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     '1')`, `jsonb_each('{"a":1}')`). _(size: S)_
   - [ ] _follow-on:_ retire the non-role `scalarType` members (builtin-registration.md §7 step 6c
     item 5). **Done in every core for `uuid` and `bytea`** (2026-12-11; the `bytes(n)` and
-    `varbytes` carriers are class constants). Remaining: `json`, `jsonb`,
-    `jsonpath`, `date`, `time`, `timestamp`, `timestamptz` and `interval` in every core, benched on
-    the json and datetime lanes. _(size: L)_
+    `varbytes` carriers are class constants). **Go done for `json`** (2026-12-11; `json` keeps its
+    inline value kind); **Rust and TS remain** for `json`. Then `jsonb`, `jsonpath`, `date`, `time`,
+    `timestamp`, `timestamptz` and `interval` in every core, benched on the json (`BenchmarkJSON*`)
+    and datetime lanes. _(size: L)_
 - [x] **Runtime function registry.** → [extensibility.md §5](spec/design/extensibility.md)
   - [ ] _follow-on:_ built-in type-vtable dogfood (Fork A).
 - [x] **Batched host scalar functions.** → [extensibility.md §4.2/§5.1](spec/design/extensibility.md)

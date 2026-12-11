@@ -216,13 +216,41 @@ func hostExactSigMatch(sigOf hostSigsOf, ids []int, tys []resolvedType) (int, bo
 	return 0, false
 }
 
-// hostLiteralConst reads a bare string literal as a host type's input (a host-type constant).
+// hostLiteralConst reads a bare string literal as a host type's input (a host-type constant). A
+// scalarless inline built-in's value (json's) is the constant of its inline kind.
 func hostLiteralConst(e *hostTypeEntry, arg exprNode) (*rExpr, error) {
 	v, err := parseHost(e, arg.Literal.Str)
 	if err != nil {
 		return nil, positionError(err, exprLocation(arg))
 	}
+	if v.kind != ValHost {
+		return valueToRExpr(v), nil
+	}
 	return &rExpr{kind: reConstHost, cHost: v}, nil
+}
+
+// resolveAdopting resolves e with t as its context, a slot's or a sibling's: a scalar's is resolve's
+// hint; for a type with no scalar member (json, builtin-registration.md §3.6 item 5) an
+// unknown-typed operand adopts the type as the host path adopts it — a bare string literal read by
+// its input, a bare $N typed as it — and any other operand resolves with no context.
+func resolveAdopting(s *scope, e exprNode, t hostSigType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	if t.host == nil {
+		st := t.scalar
+		return resolve(s, e, &st, ag, params)
+	}
+	switch {
+	case isBareStringLiteral(&e):
+		node, err := hostLiteralConst(t.host, e)
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		return node, t.resolved(), nil
+	case e.Kind == exprParam:
+		var r *rExpr
+		rt, err := adoptUnknownArg(s, e, t.colType(), &r, params)
+		return r, rt, err
+	}
+	return resolve(s, e, nil, ag, params)
 }
 
 // adoptHostSlot types an unknown-typed argument (a bare string literal when literal, else a bare
@@ -970,6 +998,11 @@ func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNod
 	if err != nil {
 		return nil, resolvedType{}, true, err
 	}
+	if ity.kind == rtHost && ity.host == h && h.inline {
+		// An inline built-in's identity cast keeps its node, as a scalar's does (its cost).
+		to := hostColType(h)
+		return &rExpr{kind: reCast, operand: rinner, result: scalarNone, castElem: &to}, target, true, nil
+	}
 	if ity.kind == rtNull || (ity.kind == rtHost && ity.host.name == h.name) {
 		return rinner, target, true, nil
 	}
@@ -978,6 +1011,21 @@ func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNod
 			noteHostCall(params, reg, hc.fn)
 			return hostCastNode(reg, hc, rinner), target, true, nil
 		}
+	}
+	if h.inline {
+		// A built-in type with no scalar member whose values are inline (json): casts.toml's casts
+		// into it (text, bpchar, jsonb → json) are I/O casts (castIntoEntry, json.md §6.1); any other
+		// source is jed's forbidden-cast 42804 (PG reports 42846 — a documented divergence).
+		if src, ok := sigOfResolved(ity); ok {
+			if _, ok := preloadedCasts[castKeyOf(src, hostSig(h))]; ok {
+				to := hostColType(h)
+				return &rExpr{kind: reCast, operand: rinner, result: scalarNone, castElem: &to}, target, true, nil
+			}
+		}
+		if ity.kind == rtEnum {
+			return nil, resolvedType{}, true, enumCastError(ity, h.name)
+		}
+		return nil, resolvedType{}, true, typeError("cannot cast type " + rtName(ity) + " to " + h.name)
 	}
 	if ity.kind == rtText || ity.kind == rtBpchar {
 		to := hostColType(h)
@@ -1191,6 +1239,22 @@ func reconcileHostMembership(s *scope, rl *rExpr, lt, elem resolvedType, params 
 type hostStoreCastAt struct {
 	pos  int
 	cast *hostCastEntry
+}
+
+// inlineAssignable reports a value of type from assignable to to, a built-in type with no scalar
+// member whose values are inline (json), by a casts.toml assignment or implicit cast (jsonb → json,
+// json.md §6.1): the value is assigned as is and the store converts it (storeInline), unmetered, as
+// the store converts any assigned value.
+func inlineAssignable(from, to resolvedType) bool {
+	if to.kind != rtHost || !to.host.inline || to.host.scalar != scalarNone {
+		return false
+	}
+	src, ok := sigOfResolved(from)
+	if !ok {
+		return false
+	}
+	e, ok := preloadedCasts[castKeyOf(src, hostSig(to.host))]
+	return ok && e.appliesIn(CastAssignment)
 }
 
 // hostStoreCast returns the registered assignment-or-implicit cast storing a value of type from

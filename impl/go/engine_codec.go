@@ -28,10 +28,15 @@ type engineCodec struct {
 	// The inline forms of the built-in types whose values are not host values (layout-classes.md
 	// §13.7): no host type takes them (the classes are not a host's to claim yet, or the codec has a
 	// typmod or a session input).
-	floatInput     func(text string) (float64, error)
-	floatOutput    func(v float64) string
-	stringInput    func(text string) (string, error)
-	stringOutput   func(v string) string
+	floatInput   func(text string) (float64, error)
+	floatOutput  func(v float64) string
+	stringInput  func(text string) (string, error)
+	stringOutput func(v string) string
+	// valueKind is the value kind an inline-only codec's values take (ValText, ValBpchar, ValJSON,
+	// ValJSONPath for the string-valued ones, ValJSONB): its inline value form, which the type's
+	// values keep, a string-valued one's held and stored as the varbytes class's body
+	// (layout-classes.md §13.7 7g, 7j; builtin-registration.md §3.6 item 5).
+	valueKind      ValueKind
 	jsonbInput     func(text string) (JSONNode, error)
 	jsonbOutput    func(v *JSONNode) string
 	decimalInput   func(text string) (Decimal, error)
@@ -124,6 +129,10 @@ func bindEngineCodec(c *engineCodec) {
 		// typmod's, applied where a use declares one (bpchar.md §3).
 		c.stringInput = decodeUTF8Text
 		c.stringOutput = func(v string) string { return v }
+		c.valueKind = ValText
+		if c.row.name == "bpchar_io" {
+			c.valueKind = ValBpchar
+		}
 	case "decimal_io":
 		// numeric_in with the value caps of an unconstrained numeric (decimal.md §6); numeric_out.
 		c.decimalInput = func(text string) (Decimal, error) {
@@ -180,8 +189,10 @@ func bindEngineCodec(c *engineCodec) {
 			return text, nil
 		}
 		c.stringOutput = func(v string) string { return v }
+		c.valueKind = ValJSON
 	case "jsonb_io":
 		c.jsonbInput, c.jsonbOutput = jsonbIn, jsonbOut
+		c.valueKind = ValJSONB
 	case "jsonpath_io":
 		// jsonpath_in compiles under the ASCII casing table (the type-level input reads no
 		// environment) and keeps the canonical render (jsonpath.md §2.3).
@@ -193,6 +204,7 @@ func bindEngineCodec(c *engineCodec) {
 			return jp.Render(), nil
 		}
 		c.stringOutput = func(v string) string { return v }
+		c.valueKind = ValJSONPath
 	}
 }
 

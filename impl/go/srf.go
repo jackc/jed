@@ -125,16 +125,16 @@ func (db *engine) resolveJSONRecord(name string, jsonb, set bool, args []*exprNo
 	if len(args) != 1 {
 		return nil, nil, noFuncOverload(name)
 	}
-	want := scalarJson
+	want := hostSig(jsonHostType)
 	if jsonb {
-		want = scalarJsonb
+		want = scalarSig(scalarJsonb)
 	}
 	forbidden := &aggCtx{}
-	r, t, err := resolve(argScope, *args[0], &want, forbidden, ptypes)
+	r, t, err := resolveAdopting(argScope, *args[0], want, forbidden, ptypes)
 	if err != nil {
 		return nil, nil, err
 	}
-	ok := t.kind == rtNull || (jsonb && t.kind == rtJsonb) || (!jsonb && t.kind == rtJson)
+	ok := t.kind == rtNull || (jsonb && t.kind == rtJsonb) || (!jsonb && t.isJson())
 	if !ok {
 		return nil, nil, noFuncOverload(name)
 	}
@@ -211,15 +211,15 @@ func (db *engine) resolveJSONPopulate(name string, jsonb, set bool, args []*expr
 		columns = append(columns, catColumn{Name: f.Name, Type: f.Type, Decimal: f.Decimal, VarcharLen: f.VarcharLen, Temporal: f.Temporal})
 	}
 	// The SECOND argument is the json/jsonb document.
-	want := scalarJson
+	want := hostSig(jsonHostType)
 	if jsonb {
-		want = scalarJsonb
+		want = scalarSig(scalarJsonb)
 	}
-	r, dt, err := resolve(argScope, *args[1], &want, forbidden, ptypes)
+	r, dt, err := resolveAdopting(argScope, *args[1], want, forbidden, ptypes)
 	if err != nil {
 		return nil, nil, err
 	}
-	ok := dt.kind == rtNull || (jsonb && dt.kind == rtJsonb) || (!jsonb && dt.kind == rtJson)
+	ok := dt.kind == rtNull || (jsonb && dt.kind == rtJsonb) || (!jsonb && dt.isJson())
 	if !ok {
 		return nil, nil, noFuncOverload(name)
 	}
@@ -254,8 +254,8 @@ func (db *engine) resolveJSONTable(jt *jsonTable, alias *string, parent *scope, 
 	if err != nil {
 		return nil, nil, err
 	}
-	switch ctxTy.kind {
-	case rtJsonb, rtJson, rtText, rtNull:
+	switch {
+	case ctxTy.kind == rtJsonb, ctxTy.isJson(), ctxTy.kind == rtText, ctxTy.kind == rtNull:
 		// ok
 	default:
 		return nil, nil, newError(DatatypeMismatch,
@@ -2090,7 +2090,7 @@ func coerceJSONMemberVerbatim(sub string, colTy dataType, tm typmod, env *evalEn
 			return Value{}, err
 		}
 		return JSONBValue(node), nil
-	case st == scalarJson:
+	case colTy.IsJson():
 		if sub[0] == '"' {
 			node := JSONNode{Kind: JString, S: text}
 			return JSONValue(jsonbOut(&node)), nil
@@ -2132,7 +2132,7 @@ func coerceJSONMember(node *JSONNode, colTy dataType, tm typmod, env *evalEnv, m
 	switch {
 	case st == scalarJsonb:
 		return JSONBValue(*node), nil
-	case st == scalarJson:
+	case colTy.IsJson():
 		return JSONValue(jsonbOut(node)), nil
 	default:
 		text, ok := jsonNodeToText(node)

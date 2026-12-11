@@ -227,14 +227,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			}
 			return IntervalValue(iv), nil
 		}
-		if colTy.IsJson() {
-			// A string literal adapts to a json column (spec/design/json.md §4): validate,
-			// store verbatim; malformed → 22P02.
-			if err := validateJSON(v.str()); err != nil {
-				return Value{}, err
-			}
-			return JSONValue(v.str()), nil
-		}
 		if colTy.IsJsonb() {
 			// A string literal adapts to a jsonb column (§2): parse + canonicalize; → 22P02.
 			node, err := jsonbIn(v.str())
@@ -322,10 +314,7 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 		}
 		return Value{}, typeError("cannot store a f64 value in " + colTy.CanonicalName() + " column " + colName)
 	case ValJSON:
-		// A json value stores into a json column verbatim. json → jsonb remains explicit-only.
-		if colTy.IsJson() {
-			return v, nil
-		}
+		// A json value stores into a json column (storeInline); json → jsonb remains explicit-only.
 		return Value{}, typeError("cannot store a json value in " + colTy.CanonicalName() + " column " + colName)
 	case ValJSONPath:
 		// A jsonpath value is canonical text from the compiler (jsonpath.md §1): it stores into a
@@ -338,10 +327,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 	case ValJSONB:
 		if colTy.IsJsonb() {
 			return v, nil
-		}
-		if colTy.IsJson() {
-			// jsonb → json is an assignment cast (json.md §6.1): store jsonbOut's canonical text.
-			return JSONValue(jsonbOut(v.jsonb())), nil
 		}
 		return Value{}, typeError("cannot store a jsonb value in " + colTy.CanonicalName() + " column " + colName)
 	case ValEnum:
@@ -398,6 +383,9 @@ func storeHost(v Value, e *hostTypeEntry, notNull bool, colName string) (Value, 
 	if e.unavailable != "" {
 		return Value{}, e.unavailableErr()
 	}
+	if e.inline {
+		return storeInline(v, e, notNull, colName)
+	}
 	switch v.kind {
 	case ValNull:
 		if notNull {
@@ -421,6 +409,32 @@ func storeHost(v Value, e *hostTypeEntry, notNull bool, colName string) (Value, 
 	default:
 		return Value{}, typeError("cannot store " + storedValueNoun(v) + " value in " + e.name + " column " + colName)
 	}
+}
+
+// storeInline is storeHost for a built-in type with no scalar member whose values are inline (json,
+// builtin-registration.md §3.6 item 5): NULL honours NOT NULL (23502); a value of its inline kind is
+// taken; a text value (a bound parameter, an adapted literal) is read by its input (22P02); a value
+// of a type with a casts.toml assignment cast into it (jsonb → json, json.md §6.1, admitted at
+// resolve by inlineAssignable) is converted by that I/O cast, its text read by the input; any other
+// value is the store mismatch 42804.
+func storeInline(v Value, e *hostTypeEntry, notNull bool, colName string) (Value, error) {
+	switch v.kind {
+	case ValNull:
+		if notNull {
+			return Value{}, newNotNullViolation(colName)
+		}
+		return NullValue(), nil
+	case e.valueKind:
+		return v, nil
+	case ValText:
+		return parseHost(e, v.str())
+	}
+	if src := inlineEntryOf(v); src != nil {
+		if c, ok := preloadedCasts[castKeyOf(hostSig(src), hostSig(e))]; ok && c.appliesIn(CastAssignment) {
+			return parseHost(e, v.String())
+		}
+	}
+	return Value{}, typeError("cannot store " + storedValueNoun(v) + " value in " + e.name + " column " + colName)
 }
 
 // storedValueNoun names a scalar value's type in a store mismatch, as storeValue's arms do ("an

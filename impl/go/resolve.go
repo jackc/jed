@@ -1506,8 +1506,6 @@ func resolvedTypeOf(ty scalarType) resolvedType {
 		return resolvedType{kind: rtFloat32}
 	case ty.IsFloat64():
 		return resolvedType{kind: rtFloat64}
-	case ty.IsJson():
-		return resolvedType{kind: rtJson}
 	case ty.IsJsonb():
 		return resolvedType{kind: rtJsonb}
 	case ty.IsJsonPath():
@@ -3336,14 +3334,6 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 					return nil, resolvedType{}, err
 				}
 				return &rExpr{kind: reConstInterval, cIv: iv}, resolvedType{kind: rtInterval}, nil
-			case ctx != nil && ctx.IsJson():
-				// A string literal adapts to a json context (the sibling of a json column / a json
-				// cast), so `jsoncol = '{"a":1}'` compares json × json; malformed → 22P02
-				// (spec/design/json.md §4). json validates + stores verbatim.
-				if err := validateJSON(e.Literal.Str); err != nil {
-					return nil, resolvedType{}, err
-				}
-				return &rExpr{kind: reConstJson, cText: e.Literal.Str}, resolvedType{kind: rtJson}, nil
 			case ctx != nil && ctx.IsJsonb():
 				// A string literal adapts to a jsonb context (the sibling of a jsonb column / a jsonb
 				// cast), so `jsonbcol = '{"a":1}'` compares jsonb × jsonb; malformed → 22P02
@@ -3674,8 +3664,11 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				}
 				// A host element on either side: the I/O casts and registered casts one level down
 				// (host-types.md §5).
-				// A bytea element keeps the scalar element casts (layout-classes.md §13.7).
-				if (ity.elem.kind == rtHost && !ity.elem.isBytea()) || (elemCol.Host != nil && elemCol.Host != byteaHostType) {
+				// A bytea element keeps the scalar element casts (layout-classes.md §13.7), and so does
+				// an inline built-in's (json's, whose values are its own kind).
+				fromHost := ity.elem.kind == rtHost && !ity.elem.isBytea() && !ity.elem.host.inline
+				toHost := elemCol.Host != nil && elemCol.Host != byteaHostType && !elemCol.Host.inline
+				if fromHost || toHost {
 					node, err := resolveHostArrayCast(s, *ity.elem, elemCol, elemRT, arrayCast(rinner), params)
 					if err != nil {
 						return nil, resolvedType{}, err
@@ -3911,13 +3904,13 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			params.noteInputZone(iz)
 			return node, rt, positionError(err, in.Pos)
 		}
-		// The JSON cast matrix (spec/design/json.md §6.1): casting TO json/jsonb from a runtime
+		// The JSON cast matrix (spec/design/json.md §6.1): casting TO jsonb from a runtime
 		// text/json/jsonb expression (a string LITERAL operand was already coerced above by
-		// coerceStringLiteral). text → json validates + stores verbatim; text → jsonb parses +
-		// canonicalizes; json → jsonb re-parses + canonicalizes; jsonb → json renders the canonical
-		// text; same-type is the identity. Any other source is a 42804 cast error (jed's invalid-cast
-		// convention; PG reports 42846 — a documented divergence).
-		if target.IsJson() || target.IsJsonb() {
+		// coerceStringLiteral). text → jsonb parses + canonicalizes; json → jsonb re-parses +
+		// canonicalizes; same-type is the identity. Any other source is a 42804 cast error (jed's
+		// invalid-cast convention; PG reports 42846 — a documented divergence). A json target is its
+		// entry, cast by resolveCastToHost (builtin-registration.md §3.6 item 5).
+		if target.IsJsonb() {
 			if e.Cast.Inner.Kind == exprParam {
 				t := target
 				pinner, _, err := resolve(s, e.Cast.Inner, &t, ag, params)
@@ -3931,10 +3924,13 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				return nil, resolvedType{}, err
 			}
 			toRt := resolvedTypeOf(target)
+			if ity.isJson() {
+				return &rExpr{kind: reCast, operand: rinner, result: target}, toRt, nil
+			}
 			switch ity.kind {
 			case rtNull:
 				return rinner, toRt, nil
-			case rtText, rtBpchar, rtJson, rtJsonb:
+			case rtText, rtBpchar, rtJsonb:
 				return &rExpr{kind: reCast, operand: rinner, result: target}, toRt, nil
 			case rtEnum:
 				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
@@ -4195,6 +4191,11 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// So is casting FROM a host type (bytea and uuid among them) with no registered cast to the target
 		// (layout-classes.md §13.1; resolveHostCast resolved every cast that exists).
 		if ity.kind == rtHost {
+			if ity.host.inline && !ity.host.scalarMember() {
+				// An inline built-in with no scalar member (json) words its deferral by its family, as
+				// its scalar did (json.md §6).
+				return nil, resolvedType{}, newError(FeatureNotSupported, "casting a "+ity.host.family+" value is not supported yet")
+			}
 			return nil, resolvedType{}, newError(FeatureNotSupported, "casting from "+ity.host.name+" is not supported yet")
 		}
 		// Casting FROM a timestamp is likewise deferred (0A000).
@@ -4224,7 +4225,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		}
 		// Casting FROM json/jsonb (json↔jsonb, json[b]→text, text→json[b]) lands in J3
 		// (spec/design/json.md §6); deferred this slice.
-		if ity.kind == rtJson || ity.kind == rtJsonb || ity.kind == rtJsonPath {
+		if ity.kind == rtJsonb || ity.kind == rtJsonPath {
 			return nil, resolvedType{}, newError(FeatureNotSupported, "casting a json value is not supported yet")
 		}
 		// int→int (range check), int→decimal (widen), decimal→int (explicit, round),
@@ -4305,8 +4306,8 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		switch ty.kind {
-		case rtText, rtJson, rtJsonb, rtNull:
+		switch {
+		case ty.kind == rtText, ty.isJson(), ty.kind == rtJsonb, ty.kind == rtNull:
 			// ok
 		default:
 			return nil, resolvedType{}, newError(DatatypeMismatch,
@@ -4336,7 +4337,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		return &rExpr{
 				kind: reJsonCtor, operand: rop, jpUnique: e.JsonCtorOf.UniqueKeys,
 			},
-			resolvedType{kind: rtJson}, nil
+			jsonRT, nil
 	case exprJsonExists:
 		return resolveJSONSqlFn(s, jsExists, e.JsonExists.Ctx, e.JsonExists.Path, e.JsonExists.Passing, nil,
 			jWWithout, true, nil, jsonExistsBehavior(e.JsonExists.OnError), ag, params)
@@ -6450,7 +6451,7 @@ func castToText(rinner *rExpr, ity resolvedType, target scalarType, varcharLen *
 		params.nonimmutable = true
 		return cast, nil
 	case rtInt, rtDecimal, rtFloat32, rtFloat64, rtBool, rtHost, rtTimestamp, rtDate,
-		rtTime, rtInterval, rtJson, rtJsonb, rtJsonPath:
+		rtTime, rtInterval, rtJsonb, rtJsonPath:
 		// The planner's trap classification (casts.toml, planner.md §3.5).
 		cast.trap = castTrapClass(ity, scalarText, nil)
 		return cast, nil

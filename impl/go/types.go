@@ -45,10 +45,6 @@ const (
 	// (spec/design/date.md). Reuses timestamp's calendar core; stored as a 4-byte order-preserving
 	// i32 body (type code 16). A key this slice (the i32 key encoding is exercised).
 	scalarDate
-	// Json is JSON text stored VERBATIM (spec/design/json.md §4): validated well-formed, the original
-	// bytes preserved (whitespace, key order, duplicate keys). On-disk type code 18. Variable-width,
-	// NOT comparable (PG ships no btree/hash opclass — §5), never a key.
-	scalarJson
 	// Jsonb is canonicalized binary JSON (spec/design/json.md §2): parsed to a tagged-node tree
 	// (numbers exact Decimal, object keys deduped last-wins + sorted), stored compactly. On-disk type
 	// code 19. Variable-width; comparable by PG's total btree order (§5); not a key this slice.
@@ -199,8 +195,6 @@ func (t scalarType) CanonicalName() string {
 		return "f64"
 	case scalarDate:
 		return "date"
-	case scalarJson:
-		return "json"
 	case scalarJsonb:
 		return "jsonb"
 	case scalarJsonPath:
@@ -259,8 +253,6 @@ func scalarTypeFromName(name string) (scalarType, bool) {
 		return scalarFloat64, true
 	case "date":
 		return scalarDate, true
-	case "json":
-		return scalarJson, true
 	case "jsonb":
 		return scalarJsonb, true
 	case "jsonpath":
@@ -296,17 +288,6 @@ func (t scalarType) IsBool() bool { return t == scalarBool }
 // IsDecimal reports whether this is the exact decimal type.
 func (t scalarType) IsDecimal() bool { return t == scalarDecimal }
 
-// outputIsUTF8Text reports a type whose values are text that must be UTF-8 (text, varchar, bpchar,
-// json, jsonpath): a host lane result of one is UTF-8 checked (layout-classes.md §13.7 item 5,
-// extensibility.md §4.2.1).
-func (t scalarType) outputIsUTF8Text() bool {
-	switch t {
-	case scalarText, scalarBpchar, scalarJson, scalarJsonPath:
-		return true
-	}
-	return false
-}
-
 // isVarbytesCarrier reports the varbytes class's storage carrier: a bytea or varbytes host
 // column's Scalar.
 func (t scalarType) isVarbytesCarrier() bool { return t == carrierVarbytes }
@@ -325,9 +306,6 @@ func (t scalarType) IsDate() bool { return t == scalarDate }
 
 // IsTime reports whether this is the time (time of day) type.
 func (t scalarType) IsTime() bool { return t == scalarTime }
-
-// IsJson reports whether this is the verbatim-text json type.
-func (t scalarType) IsJson() bool { return t == scalarJson }
 
 // IsJsonb reports whether this is the canonicalized-binary jsonb type.
 func (t scalarType) IsJsonb() bool { return t == scalarJsonb }
@@ -428,7 +406,7 @@ func (t scalarType) InRange(v int64) bool {
 
 // AllScalarTypes returns every type, for exhaustive iteration in tests.
 func allScalarTypes() []scalarType {
-	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarTimestamp, scalarTimestamptz, scalarInterval, scalarFloat32, scalarFloat64, scalarDate, scalarJson, scalarJsonb, scalarJsonPath, scalarBpchar, scalarTime}
+	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarTimestamp, scalarTimestamptz, scalarInterval, scalarFloat32, scalarFloat64, scalarDate, scalarJsonb, scalarJsonPath, scalarBpchar, scalarTime}
 }
 
 // Type is a column / value type: either a built-in ScalarType or a reference to a user-defined
@@ -561,8 +539,6 @@ func scalarT(s scalarType) dataType {
 		return dataType{Host: decimalHostRef, Scalar: s}
 	case scalarInterval:
 		return dataType{Host: intervalHostRef, Scalar: s}
-	case scalarJson:
-		return dataType{Host: jsonHostRef, Scalar: s}
 	case scalarJsonb:
 		return dataType{Host: jsonbHostRef, Scalar: s}
 	case scalarJsonPath:
@@ -770,8 +746,11 @@ func (t dataType) IsTime() bool { return t.isScalar() && t.Scalar.IsTime() }
 // IsInterval reports whether this is the scalar interval type (false for a composite/array).
 func (t dataType) IsInterval() bool { return t.isScalar() && t.Scalar.IsInterval() }
 
-// IsJson reports whether this is the scalar json type (false for a composite/array).
-func (t dataType) IsJson() bool { return t.isScalar() && t.Scalar.IsJson() }
+// IsJson reports whether this is the json type, its preloaded entry (builtin-registration.md §3.6
+// item 5; false for a composite/array).
+func (t dataType) IsJson() bool {
+	return t.Host != nil && t.Host.entry == jsonHostType && t.Comp == nil && t.Array == nil && t.Range == nil
+}
 
 // equatable reports a type with an equality, and so an order (layout-classes.md §13.3): false for
 // a scalar whose scalars.toml row says `equality = "none"` (json, jsonpath) and a host type

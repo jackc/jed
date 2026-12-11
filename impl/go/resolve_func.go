@@ -61,8 +61,6 @@ func argFamily(t resolvedType) string {
 		return "time"
 	case rtInterval:
 		return "interval"
-	case rtJson:
-		return "json"
 	case rtJsonb:
 		return "jsonb"
 	case rtJsonPath:
@@ -268,8 +266,6 @@ func familyParamScalar(family string) (scalarType, bool) {
 		return scalarTimestamptz, true
 	case "interval":
 		return scalarInterval, true
-	case "json":
-		return scalarJson, true
 	case "jsonb":
 		return scalarJsonb, true
 	case "jsonpath":
@@ -667,8 +663,6 @@ func elemScalarHint(t resolvedType) (scalarType, bool) {
 		return scalarTime, true
 	case rtInterval:
 		return scalarInterval, true
-	case rtJson:
-		return scalarJson, true
 	case rtJsonb:
 		return scalarJsonb, true
 	case rtJsonPath:
@@ -1724,11 +1718,11 @@ func resolveJSONAccess(s *scope, op binaryOp, lhs, rhs exprNode, ag *aggCtx, par
 	// The base must be jsonb or json (a json base returns verbatim sub-text — json.md §4); any other
 	// base type has no such operator (42883). The document result keeps the base's type.
 	docTy := resolvedType{kind: rtJsonb}
-	switch baseTy.kind {
-	case rtJsonb:
-	case rtJson:
-		docTy = resolvedType{kind: rtJson}
-	case rtNull:
+	switch {
+	case baseTy.kind == rtJsonb:
+	case baseTy.isJson():
+		docTy = jsonRT
+	case baseTy.kind == rtNull:
 		// a NULL base propagates (the access is NULL)
 	default:
 		return nil, resolvedType{}, newError(UndefinedFunction,
@@ -2130,8 +2124,8 @@ func resolveJSONSqlFn(s *scope, kind jsonSqlKind, ctx, path exprNode, passing []
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	switch ctxTy.kind {
-	case rtJsonb, rtJson, rtText, rtNull:
+	switch {
+	case ctxTy.kind == rtJsonb, ctxTy.isJson(), ctxTy.kind == rtText, ctxTy.kind == rtNull:
 		// ok
 	default:
 		return nil, resolvedType{}, newError(DatatypeMismatch,
@@ -2361,7 +2355,7 @@ func resolveJSONPassing(s *scope, passing []jsonPassing, ag *aggCtx, params *par
 			value = r
 		case ty.kind == rtNull || ty.kind == rtJsonb:
 			value = r
-		case ty.kind == rtJson || (ty.kind == rtText && p.FormatJSON):
+		case ty.isJson() || (ty.kind == rtText && p.FormatJSON):
 			value = &rExpr{kind: reCast, operand: r, result: scalarJsonb}
 		case p.FormatJSON:
 			value = toJsonb()
@@ -2591,7 +2585,7 @@ func resolveJSONImage(s *scope, fn jsonImageFunc, name string, fc *funcCallExpr,
 		sargs = append(sargs, f)
 	}
 	params.nonimmutable = params.nonimmutable || ty.containsTimestamptz()
-	result := resolvedType{kind: rtJson}
+	result := jsonRT
 	if fn == jiToJsonb {
 		result = resolvedType{kind: rtJsonb}
 	}
@@ -4168,7 +4162,10 @@ func resolveVariadicFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTy
 		}
 	}
 
-	result := scalarResultType(desc.Result, nil)
+	result, ok := builtinSigNamed(desc.Result)
+	if !ok {
+		panic("resolveVariadicFunc: unknown result code " + desc.Result)
+	}
 	// Catalog volatility is persisted-index admission data (concat / concat_ws / format are STABLE,
 	// as in PostgreSQL — index-dependencies.md).
 	params.nonimmutable = params.nonimmutable || desc.Volatility != "immutable"
@@ -4180,9 +4177,9 @@ func resolveVariadicFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTy
 		for _, t := range rtys {
 			params.nonimmutable = params.nonimmutable || t.containsTimestamptz()
 		}
-		return &rExpr{kind: reJsonBuild, jbKind: kind, jbJson: isJSON, sargs: rargs, variadicArray: fc.Variadic, jbTypes: rtys}, resolvedTypeOf(result), nil
+		return &rExpr{kind: reJsonBuild, jbKind: kind, jbJson: isJSON, sargs: rargs, variadicArray: fc.Variadic, jbTypes: rtys}, result.resolved(), nil
 	}
-	return &rExpr{kind: reVariadic, vfunc: variadicFuncID(name), sargs: rargs, variadicArray: fc.Variadic, immutableCall: desc.Volatility == "immutable"}, resolvedTypeOf(result), nil
+	return &rExpr{kind: reVariadic, vfunc: variadicFuncID(name), sargs: rargs, variadicArray: fc.Variadic, immutableCall: desc.Volatility == "immutable"}, result.resolved(), nil
 }
 
 // jsonBuildClassify classifies a VARIADIC json/jsonb builder name → (kind, is-json, ok). ok is false

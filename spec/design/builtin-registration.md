@@ -38,7 +38,7 @@
 > all cores); item 4 (the class A hooks retire) is built in every core, the `FROM` hooks through
 > set-returning registrations included (2026-12-11; §7 step 6c item 4 lists the hooks retired and
 > those kept); item 5 (the non-role `scalarType` members retire, no format change) is built in every
-> core for `uuid` and `bytea` (2026-12-11; §7 step 6c item 5 inventories each member's uses and what
+> core for `uuid` and `bytea` and in Go for `json` (2026-12-11; §7 step 6c item 5 inventories each member's uses and what
 > replaced them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
@@ -732,9 +732,10 @@ so.
    class's storage carrier (`uuid`'s for `bytes(n)`), the class takes that job. On-disk type
    codes are unchanged: they belong to the registered entry, not the enum. Mechanical but wide:
    every core. The role types' hot paths are untouched; the json, jsonb and datetime paths are what the
-   benches watch. L. *Built (every core) for `uuid` and `bytea`* (2026-12-11): each type is its entry
-   alone, and the `bytes(n)` and `varbytes` classes' carriers are carrier constants that name no
-   type (§7 step 6c item 5).
+   benches watch. L. *Built (every core) for `uuid` and `bytea`, (Go) for `json`* (2026-12-11):
+   each type is its entry alone, and the `bytes(n)` and `varbytes` classes' carriers are carrier
+   constants that name no type; `json`'s values keep their inline kind, which its codec names (§7
+   step 6c item 5).
 
 ### 3.7 Persistence
 
@@ -2358,8 +2359,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         *Built (every core) for `uuid` and `bytea`* (2026-12-11, no format change). `scalarUuid` and
         `scalarBytea` are gone; each type is its entry everywhere (`builtinTypeNamed` resolves a
         built-in name to a scalar or a scalarless entry), and every corpus record, cost, EXPLAIN
-        text, parameter type and file byte is unchanged. The json, jsonb, jsonpath and datetime
-        members remain. The lanes are `BenchmarkCarrier*` (insert, scan, filtered scan and index
+        text, parameter type and file byte is unchanged. The lanes are `BenchmarkCarrier*` (insert, scan, filtered scan and index
         probe over a `uuid` and a `bytea` column, `carrier_lanes_bench_test.go`). In TS the
         `ScalarType` union drops `"uuid"` and `"bytea"` and gains the carriers `"bytes"` and
         `"varbytes"`; a signature type names the entry itself, so Go's `isHost` (a host type that
@@ -2371,6 +2371,38 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         carries the class carrier. The reserved operator memo, keyed by built-in scalar before,
         gives each scalarless built-in a row of its own: without it a `uuid` comparison re-ran
         the matcher on every plan, an 11% loss on the index-probe lane.
+
+        `json` keeps (b): its values stay `ValJSON`, the value kind its codec (`json_io`) names,
+        and an entry whose codec names one is inline with no scalar member. Its resolved kind
+        `rtJson` retires with the member: `json` is `rtHost` over its entry.
+        - (a) type name lookups, the `json` family's parameter type and every catalog or
+          kernels.toml slot and result naming `json` (the builders, `json_agg`, `to_json`, the
+          SQL/JSON constructors): the entry, as for `bytea`.
+        - (a) the hints a `json` context passed (an assignment, `json_to_record`'s argument, a
+          cast's `$N`): the host path adopts the literal or parameter by the entry's input.
+        - (a) the access operators, the SQL/JSON context check, `IS JSON`, `JSON()`, a
+          `JSON_TABLE` context and `FORMAT JSON`: the entry's resolved type.
+        - (a) the casts to `json`: casts.toml's `text`, `bpchar` and `jsonb → json` are I/O casts
+          to the entry (the source's text read by its input), resolved by the host cast's branch
+          for an inline entry; the identity cast keeps its node (its cost); any other source is
+          `42804` with the same text, and a cast from `json` keeps its deferral text. A `json`
+          array element cast keeps the scalar element path (`0A000` or `42804` as before).
+        - (a) assignment: `jsonb → json` (an assignment cast) passes at resolve and converts at
+          the store, unmetered as before; `INSERT … SELECT` the same.
+        - other: not comparable, by the entry's kind, so ordering, grouping, `DISTINCT`, the
+          index gates and the GiST deferral answer as before; no B-tree class; a lane result's
+          UTF-8 check reads the codec.
+        - dead: the scalar store's `json` arms, the cast evaluator's `json` targets, the inline
+          scalar reader's and the statistics key's `json` cases.
+        - (c) the `varbytes` carrier, as `bytea`'s; a stored body is UTF-8 checked on read
+          (`XX001`), as the scalar codec checked it.
+
+        *Built (Go) for `json`* (2026-12-11, no format change): `scalarJson` and `rtJson` are gone,
+        and every corpus record, cost, EXPLAIN text, parameter type, error and file byte is
+        unchanged (a probe of about 230 statements, rows, types, costs and errors, and the bytes
+        of the file it builds, against 67a8b5de2). The lanes are `BenchmarkJSON*` (scan,
+        operators, path queries, builders, store; `json_bench_test.go`). The jsonb, jsonpath and
+        datetime members remain.
      6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
         whether a type's family binding and inline value form can become registration fields a
         host type may set, or stay the built-ins' with a stated reason.

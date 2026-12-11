@@ -250,8 +250,6 @@ func typeCategory(t resolvedType) (byte, bool) {
 		return 'E', false
 	case rtRange:
 		return 'R', false
-	case rtJson:
-		return scalarCategory(scalarJson)
 	case rtJsonb:
 		return scalarCategory(scalarJsonb)
 	case rtJsonPath:
