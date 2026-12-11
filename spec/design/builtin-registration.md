@@ -2403,6 +2403,37 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         of the file it builds, against 67a8b5de2). The lanes are `BenchmarkJSON*` (scan,
         operators, path queries, builders, store; `json_bench_test.go`). The jsonb, jsonpath and
         datetime members remain.
+
+        `jsonb` (inventory; not built). It keeps (b), `ValJSONB`, which `jsonb_io` already names.
+        Its resolved kind `rtJsonb` retires to `rtHost` over the entry, as `rtJson` did.
+        - (a) as `json`: name lookups, catalog and kernels.toml slots and results (the `jsonb_*`
+          functions and operators, `to_jsonb`, the builders), the hints (an assignment, a cast's
+          `$N`, a jsonpath function's document), the SQL/JSON context, `JSON_TABLE` columns and
+          `RETURNING jsonb`: the entry.
+        - (a) the casts: `text → jsonb` and `json → jsonb` are casts.toml I/O casts into the entry
+          (`jsonb_in` canonicalizes), so the inline-entry branch of the host cast takes them; the
+          deferral text for a cast from `jsonb` keeps its wording by its family.
+        - other: comparable, unlike `json`. `classifyComparable`'s jsonb arm (only with another
+          `jsonb` or a bare `NULL`, else `42804`) becomes the entry's rule; the order and hash read
+          the value kind, unchanged. The GIN admission (`jsonb_ops`) and the GIN bound's
+          `jsonb` flag read the entry; the key deferral (not key-encodable, `0A000`) and the
+          statistics and `optimize.go` exclusions read the `jsonb` class (`layoutJsonb`), not the
+          type, as no host may claim that class.
+        - (c) the `jsonb` class's carrier (column, leaf codec, the statistics key): a carrier
+          constant `carrierJsonb` naming no type, as `carrierVarbytes`.
+        - dead: the scalar store's and cast evaluator's `jsonb` targets (the store takes
+          `ValJSONB` by the entry's kind), `coerceStringLiteral`'s `jsonb` case.
+
+        `jsonpath` (inventory; not built). It keeps (b), `ValJSONPath`, which `jsonpath_io` names;
+        its class is `varbytes` and it is not comparable, so it follows `json` nearly line for
+        line (`rtJsonPath` → `rtHost`, the store and reader through `carrierVarbytes`, the
+        literal and cast arms of the resolver). One job does not: a jsonpath **literal** compiles
+        under the session's property table (its `like_regex` flags, jsonpath.md §2.3), while the
+        codec's input reads the ASCII table. The literal adoption beside a `jsonpath` slot (the
+        path argument of the `jsonb_path_*` functions and the SQL/JSON functions, a cast's
+        literal, an assignment) must keep the session compile, so the host path's literal
+        adoption for this entry calls the session-aware compile rather than the codec's input
+        (an entry-level input that reads the session, not a type-name test).
      6. **The 5b exceptions revisited** (§5 item 1): with the rows resolving through family slots,
         whether a type's family binding and inline value form can become registration fields a
         host type may set, or stay the built-ins' with a stated reason.
