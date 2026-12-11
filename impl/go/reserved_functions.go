@@ -96,7 +96,10 @@ func hasPolySlot(e *hostFuncEntry) bool {
 // typed arguments bind the type variable (matchPoly); an unknown one — a bare NULL, an untyped $N or
 // a bare string literal a slot does not take as text (range_merge(r, '[1,2)')) — then adopts the
 // bound type, and with none bound the call is 42804 (polyUnknownElem). It returns the element type.
-func settleReservedPoly(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*rExpr, tys []resolvedType, params *paramTypes) (*resolvedType, error) {
+func settleReservedPoly(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (*resolvedType, error) {
+	if err := adaptPolyConstants(s, fc, e, rargs, tys, ag, params); err != nil {
+		return nil, err
+	}
 	fams := entryFamilies(e)
 	var literal []bool
 	for i, sl := range e.slots {
@@ -110,9 +113,26 @@ func settleReservedPoly(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*r
 			literal[i], tys[i] = true, resolvedType{kind: rtNull}
 		}
 	}
-	elem, ok := matchPoly(fams, tys)
+	// The polymorphic slots alone bind the type variable; a family slot's unknown argument adopts
+	// its family afterwards (bindReservedCall).
+	var pfams []string
+	var ptys []resolvedType
+	for i, sl := range e.slots {
+		if sl.polymorphic() {
+			pfams, ptys = append(pfams, fams[i]), append(ptys, tys[i])
+		}
+	}
+	elem, ok := matchPoly(pfams, ptys)
 	if !ok {
 		return nil, noFuncOverload(fc.Name)
+	}
+	if elem == nil {
+		for _, sl := range e.slots {
+			if sl.kind == slotAnyEnum {
+				// No argument names an enum: as PostgreSQL's enum_first(unknown), no function matches.
+				return nil, noFuncOverload(fc.Name)
+			}
+		}
 	}
 	elem, err := polyUnknownElem(s, fc, fams, elem, rargs, tys, params)
 	if err != nil {
@@ -120,6 +140,16 @@ func settleReservedPoly(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*r
 	}
 	for i := range literal {
 		if !literal[i] {
+			continue
+		}
+		if e.slots[i].kind == slotAnyEnum {
+			// A label beside an enum argument reads as that enum (enum.md §6).
+			a := fc.Args[i]
+			l, err := elem.enum.parse(a.Literal.Str)
+			if err != nil {
+				return nil, positionError(err, a.Pos)
+			}
+			rargs[i], tys[i] = &rExpr{kind: reConstEnum, cEnum: l}, *elem
 			continue
 		}
 		var bound resolvedType
@@ -140,7 +170,49 @@ func settleReservedPoly(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*r
 		}
 		rargs[i], tys[i] = r, t
 	}
+	// An anycompatible argument converts to the common type (array_append(i64[], 2.5) is a
+	// decimal[]), as the polymorphic built-ins always have (array-functions.md §2.1).
+	if elem != nil {
+		for i := range rargs {
+			rargs[i] = coerceCompatibleArg(rargs[i], tys[i], fams[i], *elem)
+		}
+	}
 	return elem, nil
+}
+
+// adaptPolyConstants re-resolves the constants in reserved function e's element and array slots
+// (a numeric literal, an ARRAY[…] of them) at the element type of its first array argument, as the
+// polymorphic built-ins always have (array-functions.md §2.1): array_append(f64[], 2) appends a
+// float, array_cat(f64[], ARRAY[1, 2]) concatenates floats. A bare $N or string literal keeps its
+// own adoption (settleReservedPoly).
+func adaptPolyConstants(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) error {
+	var hint *scalarType
+	for i, sl := range e.slots {
+		if (sl.kind == slotAnyArray || sl.kind == slotAnyCompatibleArray) && tys[i].kind == rtArray {
+			if h, ok := elemScalarHint(*tys[i].elem); ok {
+				hint = &h
+			}
+			break
+		}
+	}
+	if hint == nil {
+		return nil
+	}
+	for i, sl := range e.slots {
+		a := fc.Args[i]
+		element := sl.kind == slotAnyElement || sl.kind == slotAnyCompatible
+		array := sl.kind == slotAnyArray || sl.kind == slotAnyCompatibleArray
+		if !(element || array) || a.Kind == exprParam || !hintSensitive(*a) ||
+			(a.Kind == exprLiteral && a.Literal != nil && a.Literal.Kind == literalText) {
+			continue
+		}
+		r, t, err := resolve(s, *a, hint, ag, params)
+		if err != nil {
+			return err
+		}
+		rargs[i], tys[i] = r, t
+	}
+	return nil
 }
 
 // polySlotAdmits reports a typed argument of type t of a polymorphic slot's kind: a range for
@@ -223,7 +295,7 @@ func bindReservedCall(s *scope, fc *funcCallExpr, e *hostFuncEntry, rargs []*rEx
 	poly := hasPolySlot(e)
 	if poly {
 		var err error
-		if elem, err = settleReservedPoly(s, fc, e, rargs, tys, params); err != nil {
+		if elem, err = settleReservedPoly(s, fc, e, rargs, tys, ag, params); err != nil {
 			return nil, resolvedType{}, err
 		}
 	}

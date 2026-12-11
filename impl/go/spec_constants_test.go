@@ -622,9 +622,9 @@ func TestRegistryCoversCatalog(t *testing.T) {
 		}
 		switch o.Name {
 		case "enum_first", "enum_last", "enum_range":
-			// An enum support function (enum.md §6): no scalar kernel id — the kernel is the
-			// reEnumFunc eval, reached from resolveEnumFunc.
-			if o.Result != "anyenum" && o.Result != "anyenumarray" {
+			// An enum support function (enum.md §6): its kernels (enum_first_label, …) bind the
+			// reEnumFunc node at the bound enum.
+			if o.Result != "anyenum" && o.Result != "anyarray" {
 				t.Fatalf("enum function %s has unhandled result code %s", o.Name, o.Result)
 			}
 			continue

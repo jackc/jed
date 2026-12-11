@@ -127,9 +127,10 @@ def kernels
       # The catalog rows the kernel implements: { name, args } (exact types) or { name, families }
       # (a whole row by its argument families), or { name } alone (a hand-resolved aggregate); kind
       # "function" names the function row of a name an operator row shares. An entry naming a
-      # function row the core does not have yet is not the core's.
+      # function row the core does not have yet is not the core's, nor one whose cores omit it.
       builtin: k.fetch("builtin").filter_map do |b|
         next if b["kind"] == "function" && catalog_rows.none? { |o| o["kind"] == "function" && o["name"] == b["name"] }
+        next unless in_core?(b)
 
         { name: b.fetch("name"), args: b["args"], families: b["families"], kind: b["kind"] }
       end,

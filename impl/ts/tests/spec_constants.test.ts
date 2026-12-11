@@ -343,7 +343,7 @@ test("function registry covers the catalog (extensibility.md §5)", () => {
     // eval, reached from resolveEnumFunc.
     if (o.name === "enum_first" || o.name === "enum_last" || o.name === "enum_range") {
       assert.ok(
-        o.result === "anyenum" || o.result === "anyenumarray",
+        o.result === "anyenum" || o.result === "anyarray",
         `enum function ${o.name} has unhandled result code ${o.result}`,
       );
       continue;

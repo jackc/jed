@@ -4710,6 +4710,206 @@ cost = "operator_eval"
 builtin = [{ name = "range_merge", families = ["anyrange", "anyrange"] }]
 cores = ["go"]
 
+# enum_first_label: enum_first(anyenum): the enum's first label; 55000 for an empty enum (enum.md §6). Non-strict (a NULL argument is the usual call: it supplies only its
+# type) and stable (ALTER TYPE … ADD VALUE changes the answer); the node reads the bound enum's labels.
+[[kernel]]
+name = "enum_first_label"
+args = [{ polymorphic = "anyenum" }]
+result = { polymorphic = "anyenum" }
+volatility = "stable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["55000"]
+cost = "operator_eval"
+builtin = [{ name = "enum_first", families = ["anyenum"] }]
+cores = ["go"]
+
+# enum_last_label: enum_last(anyenum): the enum's last label; 55000 for an empty enum (enum.md §6). Non-strict (a NULL argument is the usual call: it supplies only its
+# type) and stable (ALTER TYPE … ADD VALUE changes the answer); the node reads the bound enum's labels.
+[[kernel]]
+name = "enum_last_label"
+args = [{ polymorphic = "anyenum" }]
+result = { polymorphic = "anyenum" }
+volatility = "stable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["55000"]
+cost = "operator_eval"
+builtin = [{ name = "enum_last", families = ["anyenum"] }]
+cores = ["go"]
+
+# enum_range_all: enum_range(anyenum): every label, in order (enum.md §6). Non-strict (a NULL argument is the usual call: it supplies only its
+# type) and stable (ALTER TYPE … ADD VALUE changes the answer); the node reads the bound enum's labels.
+[[kernel]]
+name = "enum_range_all"
+args = [{ polymorphic = "anyenum" }]
+result = { polymorphic = "anyarray" }
+volatility = "stable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "enum_range", families = ["anyenum"] }]
+cores = ["go"]
+
+# enum_range_between: enum_range(anyenum, anyenum): the labels from the first bound to the second, a NULL bound open (enum.md §6). Non-strict (a NULL argument is the usual call: it supplies only its
+# type) and stable (ALTER TYPE … ADD VALUE changes the answer); the node reads the bound enum's labels.
+[[kernel]]
+name = "enum_range_between"
+args = [{ polymorphic = "anyenum" }, { polymorphic = "anyenum" }]
+result = { polymorphic = "anyarray" }
+volatility = "stable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "enum_range", families = ["anyenum", "anyenum"] }]
+cores = ["go"]
+
+# array_ndims: array_ndims(anyarray): the number of dimensions (array-functions.md).
+[[kernel]]
+name = "array_ndims"
+args = [{ polymorphic = "anyarray" }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "array_ndims", families = ["anyarray"] }]
+cores = ["go"]
+
+# array_length: array_length(anyarray, integer): a dimension's length (array-functions.md).
+[[kernel]]
+name = "array_length"
+args = [{ polymorphic = "anyarray" }, { types = ["i16", "i32", "i64"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "array_length", families = ["anyarray", "integer"] }]
+cores = ["go"]
+
+# array_lower: array_lower(anyarray, integer): a dimension's lower bound (array-functions.md).
+[[kernel]]
+name = "array_lower"
+args = [{ polymorphic = "anyarray" }, { types = ["i16", "i32", "i64"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "array_lower", families = ["anyarray", "integer"] }]
+cores = ["go"]
+
+# array_upper: array_upper(anyarray, integer): a dimension's upper bound (array-functions.md).
+[[kernel]]
+name = "array_upper"
+args = [{ polymorphic = "anyarray" }, { types = ["i16", "i32", "i64"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "array_upper", families = ["anyarray", "integer"] }]
+cores = ["go"]
+
+# array_cardinality: cardinality(anyarray): the element count (array-functions.md).
+[[kernel]]
+name = "array_cardinality"
+args = [{ polymorphic = "anyarray" }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "cardinality", families = ["anyarray"] }]
+cores = ["go"]
+
+# array_dims: array_dims(anyarray): the dimensions as text (array-functions.md).
+[[kernel]]
+name = "array_dims"
+args = [{ polymorphic = "anyarray" }]
+result = { types = ["text"] }
+volatility = "immutable"
+strict = true
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "array_dims", families = ["anyarray"] }]
+cores = ["go"]
+
+# array_remove: array_remove(anycompatiblearray, anycompatible): the array without the value (array-functions.md).
+[[kernel]]
+name = "array_remove"
+args = [{ polymorphic = "anycompatiblearray" }, { polymorphic = "anycompatible" }]
+result = { polymorphic = "anycompatiblearray" }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["0A000"]
+cost = "operator_eval"
+builtin = [{ name = "array_remove", families = ["anycompatiblearray", "anycompatible"] }]
+cores = ["go"]
+
+# array_replace: array_replace(anycompatiblearray, anycompatible, anycompatible): each match replaced (array-functions.md).
+[[kernel]]
+name = "array_replace"
+args = [{ polymorphic = "anycompatiblearray" }, { polymorphic = "anycompatible" }, { polymorphic = "anycompatible" }]
+result = { polymorphic = "anycompatiblearray" }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = []
+cost = "operator_eval"
+builtin = [{ name = "array_replace", families = ["anycompatiblearray", "anycompatible", "anycompatible"] }]
+cores = ["go"]
+
+# array_position: array_position(anycompatiblearray, anycompatible): the first match's subscript (array-functions.md).
+[[kernel]]
+name = "array_position"
+args = [{ polymorphic = "anycompatiblearray" }, { polymorphic = "anycompatible" }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["0A000"]
+cost = "operator_eval"
+builtin = [{ name = "array_position", families = ["anycompatiblearray", "anycompatible"] }]
+cores = ["go"]
+
+# array_position_from: array_position(anycompatiblearray, anycompatible, integer): the first match from a subscript (array-functions.md).
+[[kernel]]
+name = "array_position_from"
+args = [{ polymorphic = "anycompatiblearray" }, { polymorphic = "anycompatible" }, { types = ["i16", "i32", "i64"] }]
+result = { types = ["i32"] }
+volatility = "immutable"
+strict = false
+traps = true
+preserves_equality = false
+errors = ["0A000", "22004"]
+cost = "operator_eval"
+builtin = [{ name = "array_position", families = ["anycompatiblearray", "anycompatible", "integer"] }]
+cores = ["go"]
+
 # bytea_concat: bytea || bytea: the bytes appended; a growth kernel (cost.md §8.1).
 [[kernel]]
 name = "bytea_concat"
@@ -4739,7 +4939,7 @@ errors = ["2202E"]
 cost = "operator_eval"
 result_byte_cost = "scalar_byte"
 host = false
-builtin = [{ name = "concat", families = ["anycompatiblearray", "anycompatiblearray"] }]
+builtin = [{ name = "concat", families = ["anycompatiblearray", "anycompatiblearray"] }, { name = "array_cat", families = ["anycompatiblearray", "anycompatiblearray"], cores = ["go"] }]
 
 # array_append: array || element: the element appended (array-functions.md §5); 22000 for a
 # multidimensional array.
@@ -4755,7 +4955,7 @@ errors = ["22000"]
 cost = "operator_eval"
 result_byte_cost = "scalar_byte"
 host = false
-builtin = [{ name = "concat", families = ["anycompatiblearray", "anycompatible"] }]
+builtin = [{ name = "concat", families = ["anycompatiblearray", "anycompatible"] }, { name = "array_append", families = ["anycompatiblearray", "anycompatible"], cores = ["go"] }]
 
 # array_prepend: element || array: the element prepended; 22000 for a multidimensional array.
 [[kernel]]
@@ -4770,7 +4970,7 @@ errors = ["22000"]
 cost = "operator_eval"
 result_byte_cost = "scalar_byte"
 host = false
-builtin = [{ name = "concat", families = ["anycompatible", "anycompatiblearray"] }]
+builtin = [{ name = "concat", families = ["anycompatible", "anycompatiblearray"] }, { name = "array_prepend", families = ["anycompatible", "anycompatiblearray"], cores = ["go"] }]
 
 # array_contains: array @> array: whether every element of the second is in the first
 # (array-functions.md §10).
@@ -6501,6 +6701,7 @@ name = "resolve_enum_support"
 call = "scalar"
 functions = ["enum_first", "enum_last", "enum_range"]
 retires = "catalog rows resolved as signatures (anyenum slots, step 3a; typed kernels reading an enum's labels, step 3c)"
+cores = ["rust", "ts"]
 
 [[resolver_hook]]
 name = "resolve_array_text"
@@ -6513,6 +6714,14 @@ name = "resolve_array"
 call = "scalar"
 functions = ["array_append", "array_cat", "array_dims", "array_length", "array_lower", "array_ndims", "array_position", "array_positions", "array_prepend", "array_remove", "array_replace", "array_upper", "cardinality"]
 retires = "catalog rows resolved as signatures (anyarray, anyelement and anycompatible slots, step 3a)"
+cores = ["rust", "ts"]
+
+[[resolver_hook]]
+name = "resolve_array_positions"
+call = "scalar"
+functions = ["array_positions"]
+retires = "a reserved registration with a fixed container result (array_positions → i32[]); resolve_array's other names are signatures in Go (builtin-registration.md §7 step 6c item 4)"
+cores = ["go"]
 
 [[resolver_hook]]
 name = "resolve_range"

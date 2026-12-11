@@ -30,7 +30,6 @@ const (
 	hookIDJSONImage
 	hookIDJSONObject
 	hookIDJsonpath
-	hookIDEnumSupport
 	hookIDArrayText
 	hookIDArray
 	hookIDRangeConstructor
@@ -67,9 +66,8 @@ var resolverHookIDs = map[string]resolverHookID{
 	"resolve_json_image":        hookIDJSONImage,
 	"resolve_json_object":       hookIDJSONObject,
 	"resolve_jsonpath":          hookIDJsonpath,
-	"resolve_enum_support":      hookIDEnumSupport,
 	"resolve_array_text":        hookIDArrayText,
-	"resolve_array":             hookIDArray,
+	"resolve_array_positions":   hookIDArray,
 	"resolve_range_constructor": hookIDRangeConstructor,
 	"resolve_regexp":            hookIDRegexp,
 	"resolve_gcd_lcm":           hookIDGcdLcm,
@@ -161,8 +159,6 @@ func runScalarHook(id resolverHookID, s *scope, fc *funcCallExpr, ag *aggCtx, pa
 		return hookJSONObject(s, fc, ag, params)
 	case hookIDJsonpath:
 		return hookJsonpath(s, fc, ag, params)
-	case hookIDEnumSupport:
-		return hookEnumSupport(s, fc, ag, params)
 	case hookIDArrayText:
 		return hookArrayText(s, fc, ag, params)
 	case hookIDArray:
@@ -306,15 +302,6 @@ func hookJsonpath(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*
 		kind = jpfQueryArray
 	}
 	return resolveJsonpathFn(s, fc.Name, kind, base != fc.Name, fc, ag, params)
-}
-
-// hookEnumSupport types the enum support functions (enum.md §6): anyenum slots, the argument
-// supplying only its enum type.
-func hookEnumSupport(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	if err := noNamedNoStar(fc); err != nil {
-		return nil, resolvedType{}, err
-	}
-	return resolveEnumFunc(s, fc.Name, fc.Args, ag, params)
 }
 
 // hookArrayText types the array <-> text conversions (array-functions.md §15): array_to_string's

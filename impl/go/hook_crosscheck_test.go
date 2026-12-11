@@ -277,7 +277,7 @@ func nodeString(n *rExpr) string {
 	if n == nil {
 		return "<nil>"
 	}
-	s := fmt.Sprintf("{kind:%d sf:%d af:%d res:%v", n.kind, n.sfunc, n.afunc, n.result)
+	s := fmt.Sprintf("{kind:%d sf:%d af:%d res:%v imm:%v ce:%v", n.kind, n.sfunc, n.afunc, n.result, n.immutableCall, n.castElem != nil)
 	for _, a := range n.sargs {
 		s += " " + nodeString(a)
 	}

@@ -146,12 +146,12 @@ SPEC_DIR = File.expand_path("..", FUNC_DIR)
 # (array-functions.md §2.1): ELEM binds to the COMMON type of their arguments (grammar.md §25)
 # rather than requiring equal types, and the result code `anycompatiblearray` = ELEM[].
 # `anyenum` matches an argument of any enum type and binds ENUM := that type (../design/enum.md §6);
-# its reserved result codes are `anyenum` (= ENUM) and `anyenumarray` (= ENUM[]).
+# its result codes are `anyenum` (= ENUM) and `anyarray` (= ENUM[], enum_range's).
 POLYMORPHIC_FAMILIES = %w[anyarray anyrange anyelement anycompatiblearray anycompatible anyenum].to_set
 
 # `none` is the non-strict discipline (array_append/prepend/cat): the resolver does NOT
 # short-circuit a NULL argument — the kernel handles NULL itself (array-functions.md §4).
-RESERVED_RESULTS = %w[promoted anyarray anyrange anyelement anycompatiblearray anyenum anyenumarray].to_set
+RESERVED_RESULTS = %w[promoted anyarray anyrange anyelement anycompatiblearray anyenum].to_set
 # "concat" is the `||` array concatenation operator's kind (array-functions.md §8): a binary infix
 # operator with its own precedence, polymorphic over anyarray/anyelement like the array functions.
 # "containment" is the kind of the array containment/overlap operators `@>`/`<@`/`&&`
@@ -582,7 +582,9 @@ def main
     # An entry naming a function row the core does not have yet is not the core's (gen_kernels.rb).
     fn_names = core_ops.select { |o| o["kind"] == "function" }.map { |o| o["name"] }.to_set
     core_kernels = kernels.select(&in_core).map do |k|
-      k.merge("builtin" => k["builtin"].reject { |b| b["kind"] == "function" && !fn_names.include?(b["name"]) })
+      k.merge("builtin" => k["builtin"].reject do |b|
+        (b["kind"] == "function" && !fn_names.include?(b["name"])) || !Array(b.fetch("cores", CORES)).include?(core)
+      end)
     end
     core_hooks = check_resolver_hooks(catalog, core_ops, set_returning, core_kernels, codecs, core)
     covered = check_row_kernels(core_ops, windows, aggregates, scalars["type"] || [], core_kernels, core_hooks, ranges["range"] || [])
@@ -1207,7 +1209,7 @@ end
 # that name and arity whose families admit them) or as a whole row ({ name, families }).
 def builtin_row(k, b, operators, scalar_by_id)
   id = k["name"]
-  keys = b.is_a?(Hash) ? b.keys.sort - %w[kind] : []
+  keys = b.is_a?(Hash) ? b.keys.sort - %w[kind cores] : []
   ok = b.is_a?(Hash) && (keys == %w[args name] || keys == %w[families name]) && [nil, "function"].include?(b["kind"])
   fail!("kernel #{id}: builtin #{b.inspect} needs exactly name and args, or name and families (and kind = \"function\")") unless ok
   # An entry names a function row when it says so, or when no operator row shares its name (an

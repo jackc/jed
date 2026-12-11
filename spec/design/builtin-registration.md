@@ -36,7 +36,7 @@
 > the reserved ones by D1 are built (2026-12-10, all cores); §8 item 19 (integer and `decimal` → float implicit, as
 > PostgreSQL; interval scaling as PostgreSQL's single `interval * float8`) is built (2026-12-10,
 > all cores); item 4 (the class A hooks retire) is being built Go first (2026-12-10): `resolve_div`,
-> `resolve_lower_upper` and `resolve_range` retired in Go, `resolve_gcd_lcm`, `resolve_mod` and
+> `resolve_lower_upper`, `resolve_range`, `resolve_enum_support` and `resolve_array` (but `array_positions`) retired in Go, `resolve_gcd_lcm`, `resolve_mod` and
 > `resolve_width_bucket` kept, the rest not yet reached.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
@@ -1569,7 +1569,7 @@ cost unless it says so. Benchmarks per layout-classes' bar.
        `resolve_mod` (family and fixed slots, a `promoted` result); and in `FROM`
        `resolve_regexp_set`, `resolve_json_each`, `resolve_json_elements` and `resolve_jsonpath_set`
        (§3.4 item 1's set functions with 3b's and 3c's features). Step 6c item 4 retires them
-       (in Go so far `resolve_div`, `resolve_lower_upper` and `resolve_range`) or keeps one whose
+       (in Go so far `resolve_div`, `resolve_lower_upper`, `resolve_range`, `resolve_enum_support` and `resolve_array`) or keeps one whose
        conversion would move an observable: `resolve_gcd_lcm`, `resolve_mod` and
        `resolve_width_bucket` stay, with the reasons item 4 gives.
      - **B, argument-sensitive volatility and dependency classes (§3.3 item 9):** the json builders
@@ -2087,9 +2087,34 @@ cost unless it says so. Benchmarks per layout-classes' bar.
           string literal beside a typed range in `range_merge` is read as that range type
           (`range_merge(r, '[1,5)')` resolves; a malformed one is `22P02` / `22007`; 32 calls)
           where the hook gave `42883`.
-        - **Not yet reached (Go):** `resolve_enum_support` (an `anyenum` slot settles like
-          `anyrange`'s, but its result `anyenumarray` needs PostgreSQL's spelling `anyarray`, and its
-          kernels the enum's label table from the bound type), the array hooks, `resolve_range_constructor`,
+          PostgreSQL itself (oracle) says `isempty('abc')` and `isempty(NULL)` are `42725`, not
+          unique against its `isempty(anymultirange)`; jed has no multiranges, so `42804` is the
+          outcome without them.
+        - **`resolve_enum_support` retired (Go).** `enum_first`, `enum_last` and both `enum_range`
+          forms register through `enum_first_label`, `enum_last_label`, `enum_range_all` and
+          `enum_range_between` (stable, non-strict; the node reads the bound enum's labels).
+          `enum_range`'s result is spelled PostgreSQL's way, `anyarray` (catalog.toml had
+          `anyenumarray`). An `anyenum` slot binds like `anyelement` to an enum only; a label
+          literal beside an enum reads as it (`22P02` for a bad label); with no enum argument the
+          call is `42883`, as PostgreSQL's `enum_first(unknown)` (oracle). 6,486 calls (7,350 with
+          host types) differ only in a `$N` beside an enum taking the enum type (2 calls).
+        - **`resolve_array` retired (Go)** but for `array_positions`, whose `i32[]` result a
+          reserved registration cannot state yet: a Go-only hook row `resolve_array_positions`
+          keeps it. `array_ndims`, `array_length`, `array_lower`, `array_upper`, `cardinality`,
+          `array_dims`, `array_remove`, `array_replace` and `array_position` (both forms) register
+          through new kernels; `array_append`, `array_prepend` and `array_cat` through the `||`
+          kernels (a `builtin` entry may carry its own `cores`), whose node is an immutable call when
+          a function call binds it. The reserved path now also adapts the constants in element and
+          array slots to the first array argument's element type (`array_append(f64[], 2)` appends
+          a float), converts an `anycompatible` argument to the common type (`int[]` → `decimal[]`
+          beside a decimal) and binds the polymorphic slots apart from a family slot, whose unknown
+          argument adopts its family (`array_length(xs, NULL)`). 26,216 calls (29,690 with host
+          types) differ only where PostgreSQL's outcome is taken (oracle), no corpus record moving:
+          a string literal in an array slot is read as the bound array type —
+          `array_append('{1}', 2::int2)` is `{1,2}`, `array_position('{1}', 1::int2)` is `1`, a
+          malformed one `22P02` / `22007` — and a lone one is `42804` (`array_dims('abc')`), where
+          the hook gave `42883` (1,608 calls).
+        - **Not yet reached (Go):** `resolve_array_text`, `resolve_range_constructor`,
           `resolve_jsonb_set`, `resolve_json_object`, `resolve_jsonpath`, `resolve_make_datetime`,
           `resolve_variadic_any`, `resolve_regexp` and the `FROM` hooks. Rust and TypeScript keep
           every hook.

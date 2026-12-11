@@ -388,7 +388,9 @@ func operatorRowBinders(arith func(binaryOp) kernelBinder, neg kernelBinder) map
 	}
 	arrayFn := func(fn arrayFunc) kernelBinder {
 		return func(c kernelCall) (*rExpr, error) {
-			return &rExpr{kind: reArrayFunc, afunc: fn, sargs: []*rExpr{c.arg(0), c.arg(1)}}, nil
+			// A function's call (array_append(xs, x)) is an immutable call; the operator's (xs || x)
+			// node is as it was.
+			return &rExpr{kind: reArrayFunc, afunc: fn, sargs: []*rExpr{c.arg(0), c.arg(1)}, immutableCall: c.args != nil}, nil
 		}
 	}
 	rangeOp := func(op rangeOp) kernelBinder {
@@ -404,6 +406,33 @@ func operatorRowBinders(arith func(binaryOp) kernelBinder, neg kernelBinder) map
 	rangeFn := func(f rangeFunc) kernelBinder {
 		return func(c kernelCall) (*rExpr, error) {
 			return &rExpr{kind: reRangeFunc, rfunc: f, sargs: []*rExpr{c.arg(0)}}, nil
+		}
+	}
+	// arrayCall is an array function's call (array_length(xs, 1)), every argument its operand, an
+	// immutable call when the kernel is.
+	arrayCall := func(fn arrayFunc) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			args := make([]*rExpr, len(c.tys))
+			for i := range args {
+				args[i] = c.arg(i)
+			}
+			return &rExpr{kind: reArrayFunc, afunc: fn, sargs: args, immutableCall: c.k.volatility == VolatilityImmutable}, nil
+		}
+	}
+	enumFn := func(f enumFunc) kernelBinder {
+		return func(c kernelCall) (*rExpr, error) {
+			var et *enumType
+			for _, t := range c.tys {
+				if t.kind == rtEnum {
+					et = t.enum
+					break
+				}
+			}
+			args := make([]*rExpr, len(c.tys))
+			for i := range args {
+				args[i] = c.arg(i)
+			}
+			return &rExpr{kind: reEnumFunc, efunc: f, enumTy: et, sargs: args}, nil
 		}
 	}
 	m := map[string]kernelBinder{
@@ -447,6 +476,22 @@ func operatorRowBinders(arith func(binaryOp) kernelBinder, neg kernelBinder) map
 		"range_lower_inf": rangeFn(rfLowerInf),
 		"range_upper_inf": rangeFn(rfUpperInf),
 		"range_merge":     rangeSetOp(rsoMerge),
+		// The enum support functions (enum.md §6), at the call's bound enum.
+		"enum_first_label":   enumFn(efFirst),
+		"enum_last_label":    enumFn(efLast),
+		"enum_range_all":     enumFn(efRange),
+		"enum_range_between": enumFn(efRangeBetween),
+		// The array functions (array-functions.md), each the node of its function.
+		"array_ndims":         arrayCall(afNdims),
+		"array_length":        arrayCall(afLength),
+		"array_lower":         arrayCall(afLower),
+		"array_upper":         arrayCall(afUpper),
+		"array_cardinality":   arrayCall(afCardinality),
+		"array_dims":          arrayCall(afDims),
+		"array_remove":        arrayCall(afRemove),
+		"array_replace":       arrayCall(afReplace),
+		"array_position":      arrayCall(afPosition),
+		"array_position_from": arrayCall(afPosition),
 	}
 	// The comparisons, one kernel per family and operator.
 	cmps := []struct {

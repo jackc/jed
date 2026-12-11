@@ -1704,7 +1704,7 @@ mod registry_tests {
                 // An enum support function (enum.md §6): no scalar kernel id — the kernel is the
                 // `RExpr::EnumFunc` eval, reached from `resolve_enum_func`.
                 assert!(
-                    o.result == "anyenum" || o.result == "anyenumarray",
+                    o.result == "anyenum" || o.result == "anyarray",
                     "enum function {} has unhandled result code {}",
                     o.name,
                     o.result

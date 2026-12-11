@@ -4458,8 +4458,9 @@ preserves_equality = true
 
 # --- the enum support functions (../design/enum.md §6) --------------------------------------
 # Polymorphic over the `anyenum` pseudo-family (a sibling of `anyarray`/`anyrange`, §2): an `anyenum`
-# slot matches an argument of any enum type and binds ENUM := that type; the reserved result codes
-# `anyenum` (= ENUM) and `anyenumarray` (= ENUM[]) read the binding back. The argument supplies only
+# slot matches an argument of any enum type and binds ENUM := that type; the result codes `anyenum`
+# (= ENUM) and `anyarray` (= ENUM[], PostgreSQL's spelling of enum_range's result) read the binding
+# back. The argument supplies only
 # its type — `NULL::mood` is the usual argument — so an argument of no enum type (an untyped literal
 # alone included) matches no overload (42883); the two `enum_range` slots must bind one enum type (a
 # NULL slot leaves the binding to the other; a bare string literal beside an enum reads as it).
@@ -4496,7 +4497,7 @@ kind           = "function"
 arity          = 1
 arg_families   = ["anyenum"]
 arg_resolution = "none"
-result         = "anyenumarray"
+result         = "anyarray"
 null           = "none"
 errors         = []
 
@@ -4507,7 +4508,7 @@ kind           = "function"
 arity          = 2
 arg_families   = ["anyenum", "anyenum"]
 arg_resolution = "none"
-result         = "anyenumarray"
+result         = "anyarray"
 null           = "none"
 errors         = []
 
