@@ -1,0 +1,138 @@
+# A owns private indexes. B cannot see them and can therefore create public indexes
+# with the same names. Once A resolves a table, all index work follows that table.
+# format: concurrency
+# requires: txn.shared, ddl.temp_table, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.unique, ddl.exclusion_constraint, ddl.exclusion_btree, ddl.gist_index, ddl.gin_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.insert_on_conflict, dml.update, dml.delete, dml.merge, query.select, query.where_eq, query.qualified_table, query.order_by, query.limit, query.set_returning, query.values, query.gist_scan, query.gin_scan, query.gin_mutation, query.or_in_point_lookup, types.i32, types.array, expr.in_list, expr.arithmetic, func.array_containment
+
+open a autocommit
+open b autocommit
+on a statement ok
+CREATE TEMP TABLE local_rows (id i32 PRIMARY KEY, v i32)
+on a statement ok
+CREATE UNIQUE INDEX ix_v ON local_rows(v)
+on a statement ok
+INSERT INTO local_rows VALUES (1,99)
+on b statement ok
+CREATE TABLE bookings (id i32 PRIMARY KEY, v i32)
+on b statement ok
+CREATE UNIQUE INDEX ix_v ON bookings(v)
+on b statement ok
+INSERT INTO bookings VALUES (1,10),(2,20)
+
+# Neither a missed conflict nor a false conflict with a private key is acceptable.
+on a statement error 23505
+INSERT INTO bookings VALUES (3,10)
+on a statement error 23505
+INSERT INTO bookings VALUES (3,30),(4,10)
+on a statement error 23505
+UPDATE bookings SET v=10 WHERE id=2
+on a statement error 23505
+INSERT INTO bookings VALUES (2,10) ON CONFLICT(id) DO UPDATE SET v=excluded.v
+on a statement error 23505
+MERGE INTO bookings USING (VALUES(3,10)) AS s(k,w) ON bookings.id=s.k WHEN NOT MATCHED THEN INSERT VALUES (s.k,s.w)
+on a statement ok
+INSERT INTO bookings VALUES (3,10) ON CONFLICT DO NOTHING
+on a statement ok
+INSERT INTO main.bookings VALUES (4,10) ON CONFLICT(v) DO NOTHING
+on a statement ok
+INSERT INTO bookings VALUES (5,10) ON CONFLICT(v) DO UPDATE SET id=excluded.id
+on a statement ok
+INSERT INTO bookings VALUES (6,99)
+on b query II nosort
+SELECT id,v FROM bookings ORDER BY id
+----
+2
+20
+5
+10
+6
+99
+
+# The same rule applies to both kinds of exclusion probe.
+on a statement ok
+CREATE TEMP TABLE local_slots (v i32, CONSTRAINT slots_g EXCLUDE USING gist(v WITH =), CONSTRAINT slots_b EXCLUDE USING btree(v WITH =))
+on b statement ok
+CREATE TABLE slots (v i32, CONSTRAINT slots_g EXCLUDE USING gist(v WITH =))
+on b statement ok
+CREATE TABLE more_slots (v i32, CONSTRAINT slots_b EXCLUDE USING btree(v WITH =))
+on b statement ok
+INSERT INTO slots VALUES (1)
+on b statement ok
+INSERT INTO more_slots VALUES (1)
+on a statement error 23P01
+INSERT INTO slots VALUES (1)
+on a statement error 23P01
+INSERT INTO more_slots VALUES (1)
+
+# A different private access method must not affect scans or mutations on items.
+on a statement ok
+CREATE INDEX by_value ON local_rows USING gist(v)
+on a statement ok
+CREATE INDEX by_tag ON local_rows USING gist(v)
+on a statement ok
+CREATE INDEX by_gist ON local_rows USING gist(v)
+on b statement ok
+CREATE TABLE items (id i32 PRIMARY KEY, v i32, tags i32[])
+on b statement ok
+INSERT INTO items SELECT i, 1000-i, ARRAY[i] FROM generate_series(1,600) i
+on b statement ok
+CREATE INDEX by_value ON items(v)
+on b statement ok
+CREATE INDEX by_tag ON items USING gin(tags)
+on a query I nosort
+SELECT id FROM items WHERE v=990
+----
+10
+on a query I nosort
+SELECT id FROM main.items WHERE v IN (990,980) ORDER BY id
+----
+10
+20
+on a query I nosort
+SELECT id FROM items ORDER BY v DESC LIMIT 2
+----
+1
+2
+on a query I nosort
+SELECT id FROM items WHERE tags @> ARRAY[10]
+----
+10
+on a statement ok
+UPDATE items SET v=0 WHERE tags @> ARRAY[10]
+on a statement ok
+DELETE FROM main.items WHERE v=980
+on b query II nosort
+SELECT id,v FROM items WHERE id IN (10,20)
+----
+10
+0
+
+# Here even the table names collide. A bare name still chooses the private table.
+on b statement ok
+CREATE TABLE local_rows (id i32 PRIMARY KEY, v i32)
+on b statement ok
+INSERT INTO local_rows SELECT i,i FROM generate_series(1,600) i
+on b statement ok
+CREATE INDEX by_gist ON local_rows USING gist(v)
+on a query I nosort
+SELECT id FROM main.local_rows WHERE v=99
+----
+99
+on a statement ok
+CREATE INDEX main_ix ON main.local_rows USING gist(v)
+on a query I nosort
+SELECT id FROM local_rows WHERE v=99
+----
+1
+on a statement ok
+UPDATE main.local_rows SET v=777 WHERE v=99
+on b query I nosort
+SELECT id FROM local_rows WHERE v=777
+----
+99
+on a query I nosort
+SELECT id FROM local_rows WHERE v=99
+----
+1
+
+close a
+close b

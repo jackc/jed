@@ -2024,13 +2024,13 @@ enum Step {
 /// only by the sequential runner (the threaded runner keeps each handle on its own worker thread).
 enum Session {
     Read(JedSession),
+    Autocommit(JedSession),
     Write(JedSession),
 }
 impl Session {
     fn handle(&mut self) -> &mut JedSession {
         match self {
-            Session::Read(h) => h,
-            Session::Write(h) => h,
+            Session::Read(h) | Session::Autocommit(h) | Session::Write(h) => h,
         }
     }
 }
@@ -2152,7 +2152,9 @@ fn parse_schedule(text: &str) -> Result<Vec<Step>, String> {
         match fields[0] {
             "open" => {
                 if fields.len() < 3 {
-                    return Err(format!("open needs `<sid> read|write [blocks]`: {line:?}"));
+                    return Err(format!(
+                        "open needs `<sid> read|write|autocommit [blocks]`: {line:?}"
+                    ));
                 }
                 // An optional 4th token is the Layer 2 `blocks` annotation (writer-open, held gate).
                 let blocks = match fields.get(3) {
@@ -2243,7 +2245,7 @@ fn parse_record(rec: &[&str], lines: &[&str], i: &mut usize) -> Result<Record, S
 fn end_session(kind: &str, sess: Session) -> Result<(), String> {
     let wrap = |e: jed::EngineError| format!("{}: {}", e.code(), e.message);
     match (kind, sess) {
-        ("close", Session::Read(h)) => {
+        ("close", Session::Read(h) | Session::Autocommit(h)) => {
             drop(h); // Session::drop deregisters the read pin, advancing the watermark
             Ok(())
         }
@@ -2251,9 +2253,13 @@ fn end_session(kind: &str, sess: Session) -> Result<(), String> {
             Err("close of a write session (use commit/rollback)".into())
         }
         ("commit", Session::Write(mut h)) => h.commit().map_err(wrap),
-        ("commit", Session::Read(_)) => Err("commit of a read session (use close)".into()),
+        ("commit", Session::Read(_) | Session::Autocommit(_)) => {
+            Err("commit requires a write session (use close)".into())
+        }
         ("rollback", Session::Write(mut h)) => h.rollback().map_err(wrap),
-        ("rollback", Session::Read(_)) => Err("rollback of a read session (use close)".into()),
+        ("rollback", Session::Read(_) | Session::Autocommit(_)) => {
+            Err("rollback requires a write session (use close)".into())
+        }
         _ => Ok(()),
     }
 }
@@ -2332,13 +2338,18 @@ fn run_steps_sequential(steps: &[Step], attaches: &[String]) -> Result<(), Strin
                     return Err(format!("session '{sid}' already open"));
                 }
                 match mode.as_str() {
-                    "read" => {
+                    "read" | "autocommit" => {
                         if *blocks {
                             return Err(format!(
                                 "open {sid}: `blocks` is only valid for a write session"
                             ));
                         }
-                        sessions.insert(sid.clone(), Session::Read(db.read_session())); // readers never gate
+                        let session = if mode == "read" {
+                            Session::Read(db.read_session())
+                        } else {
+                            Session::Autocommit(db.session(jed::SessionOptions::default()))
+                        };
+                        sessions.insert(sid.clone(), session);
                     }
                     "write" if *blocks => {
                         // Layer 2: assert the gate is held, then QUEUE the open — running `write()`
@@ -2365,7 +2376,9 @@ fn run_steps_sequential(steps: &[Step], attaches: &[String]) -> Result<(), Strin
                         gate_holder = Some(sid.clone());
                     }
                     other => {
-                        return Err(format!("unknown session mode '{other}' (want read|write)"));
+                        return Err(format!(
+                            "unknown session mode '{other}' (want read|write|autocommit)"
+                        ));
                     }
                 }
             }
@@ -2376,6 +2389,9 @@ fn run_steps_sequential(steps: &[Step], attaches: &[String]) -> Result<(), Strin
                 let session = sessions
                     .get_mut(sid)
                     .ok_or_else(|| format!("on unknown session '{sid}'"))?;
+                if matches!(session, Session::Autocommit(_)) && gate_holder.is_some() {
+                    return Err("autocommit while the writer gate is held".into());
+                }
                 run_record(session.handle(), sid, record)?;
             }
             Step::Commit(sid) | Step::Rollback(sid) | Step::Close(sid) => {
@@ -2442,17 +2458,27 @@ enum Cmd {
 /// A spawned per-session worker: its command channel, its reply channel, and the join handle.
 #[cfg(test)]
 struct Worker {
+    autocommit: bool,
     cmd: Sender<Cmd>,
     reply: Receiver<Result<(), String>>,
     handle: JoinHandle<()>,
 }
 
-/// A read session's worker thread: pins a snapshot, runs records against it, and on `close` returns
-/// (dropping the handle, which deregisters → advances the watermark).
+/// Keep a pinned reader or a regular session alive until close.
 #[cfg(test)]
-fn read_worker(db: Database, sid: String, rx: Receiver<Cmd>, tx: Sender<Result<(), String>>) {
-    let mut h = db.read_session();
-    let _ = tx.send(Ok(())); // ack the open: the snapshot is pinned + registered
+fn session_worker(
+    db: Database,
+    sid: String,
+    autocommit: bool,
+    rx: Receiver<Cmd>,
+    tx: Sender<Result<(), String>>,
+) {
+    let mut h = if autocommit {
+        db.session(jed::SessionOptions::default())
+    } else {
+        db.read_session()
+    };
+    let _ = tx.send(Ok(()));
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Run(rec) => {
@@ -2461,7 +2487,7 @@ fn read_worker(db: Database, sid: String, rx: Receiver<Cmd>, tx: Sender<Result<(
             Cmd::End(kind) => {
                 let r = match kind.as_str() {
                     "close" => Ok(()),
-                    other => Err(format!("{other} of a read session (use close)")),
+                    other => Err(format!("{other} requires a write session (use close)")),
                 };
                 let _ = tx.send(r);
                 return; // h dropped here → deregister
@@ -2525,12 +2551,20 @@ impl Driver {
         let (rep_tx, rep_rx) = mpsc::channel();
         let dbc = self.db.clone();
         let sidc = sid.to_string();
+        let autocommit = mode == "autocommit";
         let handle = match mode {
-            "read" => thread::spawn(move || read_worker(dbc, sidc, cmd_rx, rep_tx)),
+            "read" | "autocommit" => {
+                thread::spawn(move || session_worker(dbc, sidc, autocommit, cmd_rx, rep_tx))
+            }
             "write" => thread::spawn(move || write_worker(dbc, sidc, cmd_rx, rep_tx)),
-            other => return Err(format!("unknown session mode '{other}' (want read|write)")),
+            other => {
+                return Err(format!(
+                    "unknown session mode '{other}' (want read|write|autocommit)"
+                ));
+            }
         };
         Ok(Worker {
+            autocommit,
             cmd: cmd_tx,
             reply: rep_rx,
             handle,
@@ -2547,13 +2581,13 @@ impl Driver {
                     return Err(format!("session '{sid}' already open"));
                 }
                 match mode.as_str() {
-                    "read" => {
+                    "read" | "autocommit" => {
                         if *blocks {
                             return Err(format!(
                                 "open {sid}: `blocks` is only valid for a write session"
                             ));
                         }
-                        let w = self.spawn("read", sid)?;
+                        let w = self.spawn(mode, sid)?;
                         self.ack_open(sid, w)
                     }
                     "write" if *blocks => {
@@ -2588,7 +2622,9 @@ impl Driver {
                         self.gate_holder = Some(sid.clone());
                         Ok(())
                     }
-                    other => Err(format!("unknown session mode '{other}' (want read|write)")),
+                    other => Err(format!(
+                        "unknown session mode '{other}' (want read|write|autocommit)"
+                    )),
                 }
             }
             Step::On { sid, record } => {
@@ -2598,6 +2634,9 @@ impl Driver {
                 let Some(w) = self.workers.get(sid) else {
                     return Err(format!("on unknown session '{sid}'"));
                 };
+                if w.autocommit && self.gate_holder.is_some() {
+                    return Err("autocommit while the writer gate is held".into());
+                }
                 if w.cmd.send(Cmd::Run(record.clone())).is_err() {
                     return Err(format!("[{sid}] worker died before record"));
                 }

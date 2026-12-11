@@ -1336,12 +1336,6 @@ impl Snapshot {
             .expect("store exists for a resolved index")
     }
 
-    /// Whether this snapshot holds a store for the named index (exact key). Used to route
-    /// index access to the session temp snapshot vs the main snapshot (temp-tables.md §2).
-    pub(crate) fn has_index_store(&self, name_key: &str) -> bool {
-        self.index_stores.contains_key(name_key)
-    }
-
     /// Total on-disk record bytes of every table store + index store in this snapshot — the temp
     /// budget's deterministic footprint measure (spec/design/temp-tables.md §7), summed over the
     /// session temp snapshot. Iteration order does not matter (it is a sum).

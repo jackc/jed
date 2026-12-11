@@ -339,22 +339,15 @@ impl Engine {
     }
 
     /// Whether `name` resolves to a SESSION-LOCAL temporary table in the visible temp snapshot
-    /// (spec/design/temp-tables.md §3). Preclude-overlaps guarantees a name is temp XOR persistent,
-    /// so this is the routing predicate the table/store funnels use.
+    /// (spec/design/temp-tables.md §3). Bare names prefer this scope even if another
+    /// session has since created a main table of the same name.
     pub(crate) fn is_temp_table(&self, name: &str) -> bool {
         self.temp_read_snap().table(name).is_some()
     }
 
-    /// Validate an optional database qualifier on a table reference against the implicit scope
-    /// (spec/design/attached-databases.md §3, Slice 1a). A qualified name reaches a specific database:
-    /// `main` (the file / persistent database) or `temp` (the session-local domain) — the two reserved
-    /// implicit qualifiers this slice recognizes; a host-attached database arrives in Slice 1b, so any
-    /// other qualifier is 42P01 "database … is not attached". Because jed precludes overlaps (a name is
-    /// temp XOR persistent within a session, §3), a valid qualifier resolves to the SAME store the bare
-    /// name would, so this is a VALIDATION GATE, not a routing change: it asserts the named relation
-    /// lives in the claimed database (else 42P01), and the downstream temp-first funnel then resolves it
-    /// to the matching scope. A `None` qualifier (a bare, implicit-scope name) always passes. The
-    /// qualifier is matched byte-exactly (unquoted identifiers already folded, grammar.md §3).
+    /// Validate that the named table exists in the explicitly selected database
+    /// (attached-databases.md §3). Keep the qualifier for subsequent table and index
+    /// lookups. A bare name always passes here and resolves temp first.
     pub(crate) fn check_table_qualifier(&self, qualifier: Option<&str>, name: &str) -> Result<()> {
         let Some(q) = qualifier else {
             return Ok(());
@@ -613,17 +606,24 @@ impl Engine {
         }
     }
 
-    /// A table's READ store honoring an explicit database qualifier; a `None` scope keeps the bare
-    /// temp-first funnel. The table is known to exist (resolved upstream).
+    /// A table's READ store honoring the table's database qualifier, if any.
     pub(crate) fn store_scoped(&self, scope: Option<&str>, name: &str) -> &TableStore {
+        self.relation_snap(scope, name).store(name)
+    }
+
+    /// Resolve the owner by table, never by secondary index name. A different session can
+    /// create a main index with the same name as a session-local index.
+    pub(crate) fn write_relation_snap(
+        &mut self,
+        scope: Option<&str>,
+        table: &str,
+    ) -> &mut Snapshot {
         match scope {
-            None => self.store(name),
-            Some("temp") => self.temp_read_snap().store(name),
-            Some("main") => self.read_snap().store(name),
-            Some(other) => self
-                .attach_read_snap(other)
-                .expect("attachment resolved upstream")
-                .store(name),
+            Some("temp") => self.temp_working_mut(),
+            Some("main") => self.working_mut(),
+            Some(other) => self.attach_write_snap(other),
+            None if self.is_temp_table(table) => self.temp_working_mut(),
+            None => self.working_mut(),
         }
     }
 
@@ -632,12 +632,7 @@ impl Engine {
     pub(crate) fn store_mut_scoped(&mut self, scope: Option<&str>, name: &str) -> &mut TableStore {
         let net = self.session.net_staging();
         let memo = self.compress_memo_handle();
-        let store = match scope {
-            None => self.store_mut(name),
-            Some("temp") => self.temp_working_mut().store_mut(name),
-            Some("main") => self.working_mut().store_mut(name),
-            Some(other) => self.attach_write_snap(other).store_mut(name),
-        };
+        let store = self.write_relation_snap(scope, name).store_mut(name);
         store.set_net_staging(net);
         store.set_compress_memo(memo);
         store
@@ -662,34 +657,17 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    /// A secondary index's READ store honoring an explicit database qualifier (an index belongs to the
-    /// same database as its table); a `None` scope keeps the bare temp-first funnel.
-    pub(crate) fn index_store_scoped(&self, scope: Option<&str>, name_key: &str) -> &TableStore {
-        match scope {
-            None => self.index_store(name_key),
-            Some("temp") => self.temp_read_snap().index_store(name_key),
-            Some("main") => self.read_snap().index_store(name_key),
-            Some(other) => self
-                .attach_read_snap(other)
-                .expect("attachment resolved upstream")
-                .index_store(name_key),
-        }
-    }
-
-    /// A secondary index's WRITE store honoring an explicit database qualifier; a `None` scope keeps the
-    /// bare temp-first funnel.
+    /// A secondary index's WRITE store in its table's database.
     pub(crate) fn index_store_mut_scoped(
         &mut self,
         scope: Option<&str>,
+        table: &str,
         name_key: &str,
     ) -> &mut TableStore {
         let net = self.session.net_staging();
-        let store = match scope {
-            None => self.index_store_mut(name_key),
-            Some("temp") => self.temp_working_mut().index_store_mut(name_key),
-            Some("main") => self.working_mut().index_store_mut(name_key),
-            Some(other) => self.attach_write_snap(other).index_store_mut(name_key),
-        };
+        let store = self
+            .write_relation_snap(scope, table)
+            .index_store_mut(name_key);
         store.set_net_staging(net);
         store
     }
@@ -709,7 +687,7 @@ impl Engine {
 
     /// Whether `name` is a secondary index on a SESSION-LOCAL temp table (spec/design/temp-tables.md §8)
     /// — the index analogue of [`is_temp_table`](Engine::is_temp_table), used to gate (`allow_temp_ddl`)
-    /// and route a `DROP INDEX` of a temp index. Preclude-overlaps keeps an index name in one scope.
+    /// and route a bare `DROP INDEX` of a temp index.
     pub(crate) fn is_temp_index(&self, name: &str) -> bool {
         self.temp_read_snap().find_index(name).is_some()
     }

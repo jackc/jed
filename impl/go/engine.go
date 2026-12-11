@@ -703,7 +703,7 @@ func (db *engine) columnCollations(columns []catColumn) []*compiledCollation {
 	return out
 }
 
-// relationSnap is the relation-owning read snapshot for planner/ANALYZE metadata. A bare name uses
+// relationSnap is the relation-owning read snapshot for a table and its indexes. A bare name uses
 // the same temp-first rule as lkpTableScoped/lkpStoreScoped.
 func (db *engine) relationSnap(scope *string, table string) *snapshot {
 	if scope != nil {
@@ -809,12 +809,17 @@ func (db *engine) tempUnpinnedSnap() *snapshot {
 	return db.session.tempCommitted
 }
 
-// isTempTable reports whether name resolves to a SESSION-LOCAL temporary table in the visible temp
-// snapshot (spec/design/temp-tables.md §3). Preclude-overlaps guarantees a name is temp XOR
-// persistent, so this is the routing predicate the table/store funnels use.
+// isTempTable reports whether a bare name resolves to a session-local table (temp-tables.md §3).
 func (db *engine) isTempTable(name string) bool {
 	_, ok := db.tempSnap().table(name)
 	return ok
+}
+
+func (db *engine) isTempTableScoped(scope *string, table string) bool {
+	if scope != nil {
+		return *scope == "temp"
+	}
+	return db.isTempTable(table)
 }
 
 // stampDatabase stamps DatabaseName on an error a statement targeting qualifier.table raised
@@ -914,10 +919,7 @@ func isReservedScope(q *string) bool {
 func isAttachmentScope(q *string) bool { return !isReservedScope(q) }
 
 // isAttachment reports whether this relation targets a host-attached database (attached-databases.md
-// §3) rather than the implicit main/temp scope. Index/PK/GiST/GIN bound pushdown is gated off for
-// attachment relations this slice: the bounded-scan exec path resolves index stores through the
-// UNSCOPED lkpIndexStore funnel, so an attachment relation must full-scan (correct, perf-only — index
-// acceleration for attachments is a Slice 1b perf follow-on). A full scan reads the scoped store.
+// §3). Attachment relations still use full scans under the shared planner rules.
 func (rel scopeRel) isAttachment() bool { return isAttachmentScope(rel.db) }
 
 // attachReadSnap returns the READ snapshot of a host-attached database (attached-databases.md §5) — the
@@ -1041,32 +1043,28 @@ func (db *engine) lkpStoreScoped(scope *string, name string) *tableStore {
 	return snap.store(name)
 }
 
-// writeStoreScoped resolves a table's WRITE store honoring an explicit database qualifier, marking the
-// right domain dirty (main / temp / the attachment); nil scope keeps the bare temp-first funnel.
-func (db *engine) writeStoreScoped(scope *string, name string) *tableStore {
-	net := db.session.netStaging()
-	store := db.writeStoreScopedRaw(scope, name)
-	store.setNetStaging(net)
-	return store
+// writeRelationSnap selects the owning write snapshot for both a table and its
+// indexes. Resolve a bare name by the table. Another session may have created a
+// persistent index with the same name as a private one (temp-tables.md §3).
+func (db *engine) writeRelationSnap(scope *string, table string) *snapshot {
+	if isAttachmentScope(scope) {
+		return db.attachWriteSnap(*scope)
+	}
+	if db.isTempTableScoped(scope, table) {
+		db.session.tx.tempDirty = true
+		return db.session.tx.tempWorking
+	}
+	return db.working()
 }
 
-func (db *engine) writeStoreScopedRaw(scope *string, name string) *tableStore {
-	if scope == nil {
-		return db.writeStore(name)
+func (db *engine) writeStoreScoped(scope *string, name string) *tableStore {
+	snap := db.writeRelationSnap(scope, name)
+	if snap == nil {
+		return nil
 	}
-	switch *scope {
-	case "temp":
-		db.session.tx.tempDirty = true
-		return db.session.tx.tempWorking.store(name)
-	case "main":
-		return db.working().store(name)
-	default:
-		ws := db.attachWriteSnap(*scope)
-		if ws == nil {
-			return nil
-		}
-		return ws.store(name)
-	}
+	store := snap.store(name)
+	store.setNetStaging(db.session.netStaging())
+	return store
 }
 
 // markEstimatorMutation advances the target persistent relation's transactional cache revision once
@@ -1108,44 +1106,14 @@ func (db *engine) markEstimatorMutation(scope *string, table string) {
 	}
 }
 
-// lkpIndexStoreScoped / writeIndexStoreScoped are the index-store analogues of lkpStoreScoped /
-// writeStoreScoped: an index belongs to the same database as its table, so the DML target's scope
-// routes them. nil scope keeps the bare temp-first funnel.
-func (db *engine) lkpIndexStoreScoped(scope *string, nameKey string) *tableStore {
-	if scope == nil {
-		return db.lkpIndexStore(nameKey)
-	}
-	snap := db.snapForScope(*scope)
+func (db *engine) writeIndexStoreScoped(scope *string, table, nameKey string) *tableStore {
+	snap := db.writeRelationSnap(scope, table)
 	if snap == nil {
 		return nil
 	}
-	return snap.indexStore(nameKey)
-}
-
-func (db *engine) writeIndexStoreScoped(scope *string, nameKey string) *tableStore {
-	net := db.session.netStaging()
-	store := db.writeIndexStoreScopedRaw(scope, nameKey)
-	store.setNetStaging(net)
+	store := snap.indexStore(nameKey)
+	store.setNetStaging(db.session.netStaging())
 	return store
-}
-
-func (db *engine) writeIndexStoreScopedRaw(scope *string, nameKey string) *tableStore {
-	if scope == nil {
-		return db.writeIndexStore(nameKey)
-	}
-	switch *scope {
-	case "temp":
-		db.session.tx.tempDirty = true
-		return db.session.tx.tempWorking.indexStore(nameKey)
-	case "main":
-		return db.working().indexStore(nameKey)
-	default:
-		ws := db.attachWriteSnap(*scope)
-		if ws == nil {
-			return nil
-		}
-		return ws.indexStore(nameKey)
-	}
 }
 
 // compositeDependentAny is the DROP TYPE … RESTRICT dependency check across every visible scope
@@ -1266,56 +1234,6 @@ func (db *engine) lkpStore(name string) *tableStore {
 		return db.tempSnap().store(name)
 	}
 	return db.readSnap().store(name)
-}
-
-// writeStore returns a table's store for MUTATION, routing a session-local temp write to tempWorking
-// (flagging tempDirty) and a persistent write to working (which flags mainDirty) — so a pure-temp
-// transaction leaves the main image untouched (temp-tables.md §2).
-func (db *engine) writeStore(name string) *tableStore {
-	net := db.session.netStaging()
-	var store *tableStore
-	if db.isTempTable(name) {
-		db.session.tx.tempDirty = true
-		store = db.session.tx.tempWorking.store(name)
-	} else {
-		store = db.working().store(name)
-	}
-	store.setNetStaging(net)
-	return store
-}
-
-// lkpIndexStore returns a secondary index's store for READS, walking session-local → main
-// (temp-tables.md §8).
-func (db *engine) lkpIndexStore(nameKey string) *tableStore {
-	if db.tempSnap().hasIndexStore(nameKey) {
-		return db.tempSnap().indexStore(nameKey)
-	}
-	return db.readSnap().indexStore(nameKey)
-}
-
-// lkpGistTree returns the resident GiST R-tree of the named index for the planner gather and the
-// exclusion probe (gist.md §5/§7), routed like lkpIndexStore: a temp table's index keeps its tree on
-// the session temp snapshot (gist.md §4.2).
-func (db *engine) lkpGistTree(nameKey string) *gistTree {
-	if db.tempSnap().hasIndexStore(nameKey) {
-		return db.tempSnap().gistTreeFor(nameKey)
-	}
-	return db.readSnap().gistTreeFor(nameKey)
-}
-
-// writeIndexStore returns a secondary index's store for MUTATION, walking session-local → main
-// (flagging the matching dirty bit).
-func (db *engine) writeIndexStore(nameKey string) *tableStore {
-	net := db.session.netStaging()
-	var store *tableStore
-	if db.tempSnap().hasIndexStore(nameKey) {
-		db.session.tx.tempDirty = true
-		store = db.session.tx.tempWorking.indexStore(nameKey)
-	} else {
-		store = db.working().indexStore(nameKey)
-	}
-	store.setNetStaging(net)
-	return store
 }
 
 // InTransaction reports whether an explicit transaction block is currently open

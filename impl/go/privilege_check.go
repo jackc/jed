@@ -532,12 +532,12 @@ func (db *engine) checkPrivileges(stmt statement) error {
 		// DDL is gated by the kind of relation it targets (temp-tables.md §5): a session-local temp
 		// table by allowTempDDL, everything else (persistent) by allowDDL. A CREATE TABLE is classified
 		// statically; the rest by resolving the name — a DROP TABLE / CREATE INDEX by its target table,
-		// a DROP INDEX by the index (preclude-overlaps keeps a name in one scope).
+		// a DROP INDEX by the index. An explicit database takes precedence.
 		var allowed bool
 		switch {
 		case req.isTempDDL ||
 			(stmt.DropTable != nil && db.anyTempTable(stmt.DropTable.Names)) ||
-			(stmt.CreateIndex != nil && db.isTempTable(stmt.CreateIndex.Table)) ||
+			(stmt.CreateIndex != nil && db.isTempTableScoped(stmt.CreateIndex.DB, stmt.CreateIndex.Table)) ||
 			(stmt.DropIndex != nil && db.dropIndexTargetsTemp(stmt.DropIndex)) ||
 			(stmt.DropSequence != nil && db.anyTempSequence(stmt.DropSequence.Names)) ||
 			(stmt.AlterTable != nil && db.alterTableTargetsTemp(stmt.AlterTable)) ||

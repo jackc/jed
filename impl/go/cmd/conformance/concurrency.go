@@ -125,11 +125,11 @@ type cStep struct {
 	expectVal  uint64
 }
 
-// cSession is one open handle in a schedule: a unified *jed.Session tagged with its read/write mode
+// cSession is one open handle in a schedule: a unified *jed.Session tagged with its session mode
 // (so the end step dispatches commit vs. close — §2.4 folded ReadHandle/WriteHandle into one type).
 type cSession struct {
-	h       *jed.Session
-	isWrite bool
+	h    *jed.Session
+	mode string
 }
 
 // execute runs sql against the session's handle through the TOTAL query seam, returning the cursor. A
@@ -236,7 +236,7 @@ func parseSchedule(text string) ([]cStep, error) {
 		switch fields[0] {
 		case "open":
 			if len(fields) < 3 {
-				return nil, fmt.Errorf("open needs `<sid> read|write [blocks]`: %q", line)
+				return nil, fmt.Errorf("open needs `<sid> read|write|autocommit [blocks]`: %q", line)
 			}
 			// An optional 4th token is the Layer 2 `blocks` annotation (a writer-open on a held gate).
 			blocks := false
@@ -358,22 +358,34 @@ func drainRecord(sess *jed.Session, rows *jed.Rows, cols int, sortmode string) (
 	return applySort(flat, cols, sortmode), nil
 }
 
-// endSession ends a session: commit/rollback a write session, close a read session.
+// Neither a pinned read nor a regular session takes the writer gate at open.
+func openSession(db *jed.Database, mode string) (*cSession, error) {
+	if mode == "read" {
+		return &cSession{h: jed.ReadSessionForTesting(db), mode: mode}, nil
+	}
+	h, err := db.Session(jed.SessionOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return &cSession{h: h, mode: mode}, nil
+}
+
+// endSession commits or rolls back a write session and closes other sessions.
 func endSession(kind string, s *cSession) error {
 	switch kind {
 	case "close":
-		if s.isWrite {
+		if s.mode == "write" {
 			return fmt.Errorf("close of a write session (use commit/rollback)")
 		}
 		_ = s.h.Close()
 	case "commit":
-		if !s.isWrite {
-			return fmt.Errorf("commit of a read session (use close)")
+		if s.mode != "write" {
+			return fmt.Errorf("commit requires a write session (use close)")
 		}
 		return jed.CommitSessionForTesting(s.h)
 	case "rollback":
-		if !s.isWrite {
-			return fmt.Errorf("rollback of a read session (use close)")
+		if s.mode != "write" {
+			return fmt.Errorf("rollback requires a write session (use close)")
 		}
 		return jed.RollbackSessionForTesting(s.h)
 	}
@@ -411,11 +423,15 @@ func runScheduleSequential(steps []cStep, header []string) error {
 				return fmt.Errorf("session %q already open", st.sid)
 			}
 			switch st.mode {
-			case "read":
+			case "read", "autocommit":
 				if st.blocks {
 					return fmt.Errorf("open %s: `blocks` is only valid for a write session", st.sid)
 				}
-				sessions[st.sid] = &cSession{h: jed.ReadSessionForTesting(db), isWrite: false} // readers never take the gate
+				s, err := openSession(db, st.mode)
+				if err != nil {
+					return err
+				}
+				sessions[st.sid] = s
 			case "write":
 				if st.blocks {
 					// Layer 2: assert the gate is held, then QUEUE the open — running Write() now
@@ -431,11 +447,11 @@ func runScheduleSequential(steps []cStep, header []string) error {
 					if gateHolder != "" {
 						return fmt.Errorf("open %s write: the gate is held by %q — use `blocks`", st.sid, gateHolder)
 					}
-					sessions[st.sid] = &cSession{h: jed.WriteSessionForTesting(db), isWrite: true}
+					sessions[st.sid] = &cSession{h: jed.WriteSessionForTesting(db), mode: "write"}
 					gateHolder = st.sid
 				}
 			default:
-				return fmt.Errorf("unknown session mode %q (want read|write)", st.mode)
+				return fmt.Errorf("unknown session mode %q (want read|write|autocommit)", st.mode)
 			}
 		case "commit", "rollback", "close":
 			if st.sid == blockedSid {
@@ -455,7 +471,7 @@ func runScheduleSequential(steps []cStep, header []string) error {
 			if st.sid == gateHolder {
 				gateHolder = ""
 				if blockedSid != "" {
-					sessions[blockedSid] = &cSession{h: jed.WriteSessionForTesting(db), isWrite: true}
+					sessions[blockedSid] = &cSession{h: jed.WriteSessionForTesting(db), mode: "write"}
 					gateHolder = blockedSid
 					blockedSid = ""
 				}
@@ -472,6 +488,9 @@ func runScheduleSequential(steps []cStep, header []string) error {
 			s, ok := sessions[st.sid]
 			if !ok {
 				return fmt.Errorf("on unknown session %q", st.sid)
+			}
+			if s.mode == "autocommit" && gateHolder != "" {
+				return fmt.Errorf("autocommit while %q holds the writer gate", gateHolder)
 			}
 			if err := runRecord(s, st.sid, st.rec); err != nil {
 				return err
@@ -518,24 +537,27 @@ type cCmd struct {
 // cWorker is a spawned per-session worker: its command channel, its reply channel, and a done
 // channel closed when the goroutine exits (the join point).
 type cWorker struct {
-	cmd   chan cCmd
-	reply chan error
-	done  chan struct{}
+	autocommit bool
+	cmd        chan cCmd
+	reply      chan error
+	done       chan struct{}
 }
 
-// readWorker is a read session's goroutine: it pins a snapshot, runs records against it, and on
-// `close` (or a closed command channel during teardown) deregisters by closing the handle.
-func readWorker(db *jed.Database, sid string, cmd chan cCmd, reply chan error, done chan struct{}) {
+// sessionWorker runs a pinned reader or a regular session until close.
+func sessionWorker(db *jed.Database, sid, mode string, cmd chan cCmd, reply chan error, done chan struct{}) {
 	defer close(done)
-	s := &cSession{h: jed.ReadSessionForTesting(db), isWrite: false}
-	reply <- nil // ack the open: the snapshot is pinned + registered
+	s, err := openSession(db, mode)
+	reply <- err
+	if err != nil {
+		return
+	}
 	for c := range cmd {
 		if c.end {
 			var err error
 			if c.kind == "close" {
 				s.h.Close() // deregister BEFORE the reply, so the watermark is advanced on return
 			} else {
-				err = fmt.Errorf("%s of a read session (use close)", c.kind)
+				err = fmt.Errorf("%s requires a write session (use close)", c.kind)
 			}
 			reply <- err
 			return
@@ -549,7 +571,7 @@ func readWorker(db *jed.Database, sid string, cmd chan cCmd, reply chan error, d
 // working set, and on `commit`/`rollback` (or teardown) ends the transaction, releasing the gate.
 func writeWorker(db *jed.Database, sid string, cmd chan cCmd, reply chan error, done chan struct{}) {
 	defer close(done)
-	s := &cSession{h: jed.WriteSessionForTesting(db), isWrite: true}
+	s := &cSession{h: jed.WriteSessionForTesting(db), mode: "write"}
 	reply <- nil // ack the open: the writer gate is held, the working set captured
 	for c := range cmd {
 		if c.end {
@@ -625,12 +647,13 @@ func (d *cDriver) step(st cStep) error {
 			return fmt.Errorf("session %q already open", st.sid)
 		}
 		switch st.mode {
-		case "read":
+		case "read", "autocommit":
 			if st.blocks {
 				return fmt.Errorf("open %s: `blocks` is only valid for a write session", st.sid)
 			}
 			w := newCWorker()
-			go readWorker(d.db, st.sid, w.cmd, w.reply, w.done)
+			w.autocommit = st.mode == "autocommit"
+			go sessionWorker(d.db, st.sid, st.mode, w.cmd, w.reply, w.done)
 			if err := <-w.reply; err != nil { // turn token: wait for the open ack before advancing
 				<-w.done
 				return fmt.Errorf("open %s: %w", st.sid, err)
@@ -669,7 +692,7 @@ func (d *cDriver) step(st cStep) error {
 			d.gateHolder = st.sid
 			return nil
 		default:
-			return fmt.Errorf("unknown session mode %q (want read|write)", st.mode)
+			return fmt.Errorf("unknown session mode %q (want read|write|autocommit)", st.mode)
 		}
 	case "on":
 		if d.blocked != nil && d.blocked.sid == st.sid {
@@ -678,6 +701,9 @@ func (d *cDriver) step(st cStep) error {
 		w, ok := d.workers[st.sid]
 		if !ok {
 			return fmt.Errorf("on unknown session %q", st.sid)
+		}
+		if w.autocommit && d.gateHolder != "" {
+			return fmt.Errorf("autocommit while %q holds the writer gate", d.gateHolder)
 		}
 		w.cmd <- cCmd{rec: st.rec}
 		return <-w.reply

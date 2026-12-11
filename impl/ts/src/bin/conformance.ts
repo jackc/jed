@@ -1506,7 +1506,7 @@ function isConcurrencyFormat(text: string): boolean {
 
 // CSession is one open handle in a schedule: a unified Session tagged with its read/write mode (so
 // the end step dispatches commit vs. close — §2.4 folded ReadHandle/WriteHandle into one type).
-type CSession = { h: Session; isWrite: boolean };
+type CSession = { h: Session; mode: "read" | "autocommit" | "write" };
 
 // sessionExecute runs sql against the session's handle through the total `query` seam, materializing
 // the cursor into an outcome with every cell rendered in that session's zone (drainQuery) (so the schedule runner streams reads exactly like the sequential runner,
@@ -1623,13 +1623,13 @@ function runConcurrencyRecord(
 // endSession ends a session: commit/rollback a write session, close a read session.
 function endSession(kind: string, s: CSession): void {
   if (kind === "close") {
-    if (s.isWrite) throw new Error("close of a write session (use commit/rollback)");
+    if (s.mode === "write") throw new Error("close of a write session (use commit/rollback)");
     s.h.close();
   } else if (kind === "commit") {
-    if (!s.isWrite) throw new Error("commit of a read session (use close)");
+    if (s.mode !== "write") throw new Error("commit requires a write session (use close)");
     s.h.commit();
   } else if (kind === "rollback") {
-    if (!s.isWrite) throw new Error("rollback of a read session (use close)");
+    if (s.mode !== "write") throw new Error("rollback requires a write session (use close)");
     s.h.rollback();
   }
 }
@@ -1661,7 +1661,8 @@ function runConcurrencyFile(text: string): void {
     const fields = line.split(/\s+/);
     switch (fields[0]) {
       case "open": {
-        if (fields.length < 3) throw new Error(`open needs \`<sid> read|write [blocks]\`: ${line}`);
+        if (fields.length < 3)
+          throw new Error(`open needs \`<sid> read|write|autocommit [blocks]\`: ${line}`);
         const sid = fields[1]!;
         const mode = fields[2]!;
         // An optional 4th token is the Layer 2 `blocks` annotation (writer-open on a held gate).
@@ -1673,10 +1674,10 @@ function runConcurrencyFile(text: string): void {
           blocksAnn = true;
         }
         if (sessions.has(sid) || sid === blocked) throw new Error(`session "${sid}" already open`);
-        if (mode === "read") {
+        if (mode === "read" || mode === "autocommit") {
           if (blocksAnn)
             throw new Error(`open ${sid}: \`blocks\` is only valid for a write session`);
-          sessions.set(sid, { h: db.readSession(), isWrite: false }); // readers never take the gate
+          sessions.set(sid, { h: mode === "read" ? db.readSession() : db.session(), mode });
         } else if (mode === "write") {
           if (blocksAnn) {
             // Layer 2: assert the gate is held, then QUEUE the open — calling write() now would throw
@@ -1698,11 +1699,11 @@ function runConcurrencyFile(text: string): void {
                 `open ${sid} write: the gate is held by "${gateHolder}" — use \`blocks\``,
               );
             }
-            sessions.set(sid, { h: db.writeSession(), isWrite: true });
+            sessions.set(sid, { h: db.writeSession(), mode: "write" });
             gateHolder = sid;
           }
         } else {
-          throw new Error(`unknown session mode "${mode}" (want read|write)`);
+          throw new Error(`unknown session mode "${mode}" (want read|write|autocommit)`);
         }
         c.i++;
         break;
@@ -1725,7 +1726,7 @@ function runConcurrencyFile(text: string): void {
         if (sid === gateHolder) {
           gateHolder = "";
           if (blocked !== "") {
-            sessions.set(blocked, { h: db.writeSession(), isWrite: true });
+            sessions.set(blocked, { h: db.writeSession(), mode: "write" });
             gateHolder = blocked;
             blocked = "";
           }
@@ -1750,6 +1751,9 @@ function runConcurrencyFile(text: string): void {
         if (sid === blocked) throw new Error(`on "${sid}" while it is blocked on the writer gate`);
         const s = sessions.get(sid);
         if (!s) throw new Error(`on unknown session "${sid}"`);
+        if (s.mode === "autocommit" && gateHolder !== "") {
+          throw new Error(`autocommit while "${gateHolder}" holds the writer gate`);
+        }
         c.i++;
         runConcurrencyRecord(s, sid, fields.slice(2), lines, c);
         break;

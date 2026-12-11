@@ -1322,11 +1322,13 @@ impl Engine {
             // host grant bounded scratch tables to an untrusted session while withholding persistent
             // schema changes. A CREATE TABLE is classified statically (`is_temp_ddl`); the remaining
             // temp-affecting DDL is classified by resolving the name — a DROP TABLE / CREATE INDEX by its
-            // target table, a DROP INDEX by the index (preclude-overlaps keeps a name in at most one
-            // scope).
+            // target table, a DROP INDEX by the index. An explicit database takes precedence.
             let allowed = if req.is_temp_ddl
                 || matches!(stmt, Statement::DropTable(dt) if dt.names.iter().any(|n| self.is_temp_table(n)))
-                || matches!(stmt, Statement::CreateIndex(ci) if self.is_temp_table(&ci.table))
+                || matches!(stmt, Statement::CreateIndex(ci) if match ci.db.as_deref() {
+                    Some(q) => q == "temp",
+                    None => self.is_temp_table(&ci.table),
+                })
                 || matches!(stmt, Statement::DropIndex(di) if match di.db.as_deref() {
                     Some(q) => q == "temp",
                     None => self.is_temp_index(&di.name),

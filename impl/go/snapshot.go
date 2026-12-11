@@ -1514,13 +1514,6 @@ func (s *snapshot) hasUnpopulatedMatview() bool {
 // the exact index name.
 func (s *snapshot) indexStore(nameKey string) *tableStore { return s.indexStores[nameKey] }
 
-// hasIndexStore reports whether this snapshot holds a store for the named index (exact key).
-// Used to route index access to the session temp snapshot vs the main snapshot (temp-tables.md §2).
-func (s *snapshot) hasIndexStore(nameKey string) bool {
-	_, ok := s.indexStores[nameKey]
-	return ok
-}
-
 // storageBytes is the total on-disk record bytes of every table store + index store in this snapshot
 // — the temp budget's deterministic footprint measure (spec/design/temp-tables.md §7), summed over
 // the session temp snapshot. Iteration order does not matter (it is a sum).

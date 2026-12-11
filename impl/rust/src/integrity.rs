@@ -1575,7 +1575,10 @@ impl Checker<'_> {
                 Err(_) => return Ok(()),
             };
             let own: HashSet<&[u8]> = HashSet::from([key]);
-            match c.engine.exclusion_conflict_key(&chk, &probe, &own)? {
+            match c
+                .engine
+                .exclusion_conflict_key(c.snap, &chk, &probe, &own)?
+            {
                 Some(other) if other.as_slice() < key => {
                     let detail = "the row conflicts with a row of lesser storage key".to_string();
                     c.add(kinds::EXCLUSION_VIOLATION, object, None, Some(key), detail)

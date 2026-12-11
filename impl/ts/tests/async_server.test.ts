@@ -84,8 +84,13 @@ async function schedule(text: string, core: Database): Promise<void> {
   }
   const { connection, db } = harness(core, { maxBatchRows: 3 });
   await connection.call("open", { mode: "create", limits: connection.limits });
-  type Handle = { session: AsyncSession; handle: AsyncSession | AsyncTransaction; write: boolean };
+  type Handle = {
+    session: AsyncSession;
+    handle: AsyncSession | AsyncTransaction;
+    mode: "read" | "write" | "autocommit";
+  };
   const sessions = new Map<string, Handle>();
+  const writerHeld = () => [...sessions.values()].some((s) => s.mode === "write");
   let blocked:
     | { name: string; session: AsyncSession; promise: Promise<AsyncTransaction>; settled: boolean }
     | undefined;
@@ -98,9 +103,13 @@ async function schedule(text: string, core: Database): Promise<void> {
       const sid = fields[1];
       switch (fields[0]) {
         case "open": {
-          const write = fields[2] === "write";
-          const session = write ? await db.session() : await db.readSession();
+          const mode = fields[2];
+          assert.ok(mode === "read" || mode === "write" || mode === "autocommit", line);
+          // A regular session retains temporary objects across separately committed statements.
+          const session = mode === "read" ? await db.readSession() : await db.session();
           if (fields[3] === "blocks") {
+            assert.equal(mode, "write", line);
+            assert.ok(writerHeld(), line);
             assert.equal(blocked, undefined);
             const waiting = { name: sid, session, promise: session.begin(), settled: false };
             waiting.promise.then(
@@ -112,8 +121,11 @@ async function schedule(text: string, core: Database): Promise<void> {
               },
             );
             blocked = waiting;
-          } else
-            sessions.set(sid, { session, handle: write ? await session.begin() : session, write });
+          } else {
+            if (mode === "write") assert.ok(!writerHeld(), line);
+            const handle = mode === "write" ? await session.begin() : session;
+            sessions.set(sid, { session, handle, mode });
+          }
           break;
         }
         case "commit":
@@ -121,16 +133,16 @@ async function schedule(text: string, core: Database): Promise<void> {
         case "close": {
           const active = sessions.get(sid)!;
           assert.ok(active, line);
+          assert.equal(fields[0] === "close", active.mode !== "write", line);
           if (fields[0] === "commit") await active.handle.commit();
           else if (fields[0] === "rollback") await active.handle.rollback();
-          else await active.handle.close();
           await active.session.close();
           sessions.delete(sid);
-          if (active.write && blocked) {
+          if (active.mode === "write" && blocked) {
             sessions.set(blocked.name, {
               session: blocked.session,
               handle: await blocked.promise,
-              write: true,
+              mode: "write",
             });
             blocked = undefined;
           }
@@ -144,7 +156,9 @@ async function schedule(text: string, core: Database): Promise<void> {
           );
           break;
         case "on": {
-          const handle = sessions.get(sid)!.handle;
+          const { handle, mode } = sessions.get(sid)!;
+          // Waiting for a write here would prevent the schedule from releasing its writer.
+          if (mode === "autocommit") assert.ok(!writerHeld(), line);
           const sql: string[] = [];
           const expected: string[] = [];
           if (fields[2] === "query") {

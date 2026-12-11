@@ -228,7 +228,8 @@ impl Engine {
         meter: &mut Meter,
         params: &[Value],
     ) -> Result<SelectResult> {
-        let store = self.store_scoped(plan.rels[0].db.as_deref(), &plan.rels[0].table_name);
+        let snap = self.relation_snap(plan.rels[0].db.as_deref(), &plan.rels[0].table_name);
+        let store = snap.store(&plan.rels[0].table_name);
         let offset = plan.offset.unwrap_or(0);
         let mut out: Vec<Vec<Value>> = Vec::new();
         let mut passed = 0i64;
@@ -330,7 +331,7 @@ impl Engine {
             }
             Some(ScanBound::Index(ib)) => {
                 if let Some((bound, prefix_len)) = build_index_bound(ib, params, env.outer, &[]) {
-                    let istore = self.index_store(&ib.name_key);
+                    let istore = snap.index_store(&ib.name_key);
                     let (overlap, slabs) = istore.overlap_scan_units(&bound, &[])?;
                     meter.charge_block(overlap, slabs);
                     if can_pull {
@@ -386,7 +387,7 @@ impl Engine {
                     for probe in probes {
                         let (physical, prefix_len, suffix) =
                             (probe.bound, probe.prefix_len, probe.suffix);
-                        let istore = self.index_store(&ks.name_key);
+                        let istore = snap.index_store(&ks.name_key);
                         let (overlap, slabs) = istore.overlap_scan_units(&physical, &[])?;
                         meter.charge_block(overlap, slabs);
                         let mut more = true;
@@ -441,7 +442,7 @@ impl Engine {
                     .filter
                     .get()
                     .and_then(|filter| gin_bound_query(filter, gb));
-                let (mut candidates, (pages, slabs, _)) = self.gin_bound_rows(
+                let (mut candidates, (pages, slabs, _)) = snap.gin_bound_rows(
                     &plan.rels[0].table_name,
                     gb,
                     query,
@@ -494,7 +495,7 @@ impl Engine {
                     Some(filter) => gist_query_operands(filter, gb),
                     None => Vec::new(),
                 };
-                let (mut candidates, (pages, slabs, _)) = self.gist_bound_rows(
+                let (mut candidates, (pages, slabs, _)) = snap.gist_bound_rows(
                     &plan.rels[0].table_name,
                     gb,
                     &queries,
@@ -1390,8 +1391,9 @@ impl Engine {
         let profile_start = meter.accrued;
         let mut filter_work = 0i64;
         let mut output_work = 0i64;
-        let store = self.store_scoped(plan.rels[0].db.as_deref(), &plan.rels[0].table_name);
-        let istore = self.index_store(&io.name_key);
+        let snap = self.relation_snap(plan.rels[0].db.as_deref(), &plan.rels[0].table_name);
+        let store = snap.store(&plan.rels[0].table_name);
+        let istore = snap.index_store(&io.name_key);
         // Up-front index-tree page_read (the full block; the index store has no payload, so no slabs).
         meter.charge(COSTS.page_read * istore.node_count() as i64);
 
@@ -2350,7 +2352,8 @@ impl Engine {
             // of a full walk; an empty bound reads nothing. An index-nested-loop bound (`rel_inl_bounds`)
             // takes precedence and resolves its `Sibling` source from the current left row (cost.md §3
             // "JOIN"); else the once-materialized `rel_bounds`.
-            let store = self.store_scoped(rel.db.as_deref(), &rel.table_name);
+            let snap = self.relation_snap(rel.db.as_deref(), &rel.table_name);
+            let store = snap.store(&rel.table_name);
             let inl = plan.phys.rel_inl_bounds[ri].is_some();
             let bound = plan.phys.rel_inl_bounds[ri]
                 .as_ref()
@@ -2406,7 +2409,7 @@ impl Engine {
                     }
                     None => (Vec::new(), (0, 0, 0)),
                 },
-                Some(ScanBound::Index(ib)) => self.index_bound_rows(
+                Some(ScanBound::Index(ib)) => snap.index_bound_rows(
                     &rel.table_name,
                     ib,
                     params,
@@ -2427,7 +2430,7 @@ impl Engine {
                     } else {
                         plan.filter.access().and_then(|f| gin_bound_query(f, gb))
                     };
-                    let (pairs, units) = self.gin_bound_rows(
+                    let (pairs, units) = snap.gin_bound_rows(
                         &rel.table_name,
                         gb,
                         query,
@@ -2466,7 +2469,7 @@ impl Engine {
                             None => Vec::new(),
                         }
                     };
-                    let (pairs, units) = self.gist_bound_rows(
+                    let (pairs, units) = snap.gist_bound_rows(
                         &rel.table_name,
                         gb,
                         &queries,
@@ -2489,7 +2492,7 @@ impl Engine {
                 }
                 Some(ScanBound::IndexSet(ks)) => {
                     // Merged secondary-index point-set (cost.md §3 "OR / IN-list").
-                    self.index_key_set_rows(
+                    snap.index_key_set_rows(
                         &rel.table_name,
                         ks,
                         params,

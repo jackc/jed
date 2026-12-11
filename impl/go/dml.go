@@ -1473,7 +1473,7 @@ func (db *engine) resolveOnConflict(table *catTable, oc *onConflict, alias *stri
 // caught earlier by the proposed-arbiter set). Returns (storageKey, row, found): the row's large values
 // stay deferred, so an expression reads one through the evaluator's demand fault (unmetered) and DO
 // UPDATE carries an unwritten one over in its stored form (large-values.md §15.2).
-func (db *engine) arbiterExisting(arb *arbiter, store *tableStore, table *catTable, ak []byte) ([]byte, storedRow, bool, error) {
+func (db *engine) arbiterExisting(dbScope *string, arb *arbiter, store *tableStore, table *catTable, ak []byte) ([]byte, storedRow, bool, error) {
 	if arb.isPK {
 		row, exists, err := store.Get(ak)
 		if err != nil || !exists {
@@ -1486,7 +1486,7 @@ func (db *engine) arbiterExisting(arb *arbiter, store *tableStore, table *catTab
 		return ak, row, true, nil
 	}
 	def := table.Indexes[arb.indexPos]
-	istore := db.lkpIndexStore(def.Name)
+	istore := db.relationSnap(dbScope, table.Name).indexStore(def.Name)
 	entries, err := istore.RangeEntries(uniqueProbeBound(ak))
 	if err != nil {
 		return nil, nil, false, err
@@ -1512,7 +1512,7 @@ func (db *engine) arbiterExisting(arb *arbiter, store *tableStore, table *catTab
 // rowConflictsCommitted reports whether a candidate row conflicts with a COMMITTED row on the
 // primary key or any unique index (the no-target DO NOTHING skip test — spec/design/upsert.md §2).
 // NULLS DISTINCT: a unique tuple with any NULL component never conflicts.
-func (db *engine) rowConflictsCommitted(store *tableStore, table *catTable, pk []int, colls []*compiledCollation, rindexes []resolvedIndex, row storedRow) (bool, error) {
+func (db *engine) rowConflictsCommitted(dbScope *string, store *tableStore, table *catTable, pk []int, colls []*compiledCollation, rindexes []resolvedIndex, row storedRow) (bool, error) {
 	if len(pk) > 0 {
 		k, err := encodePkKey(store.colTypes, pk, colls, row)
 		if err != nil {
@@ -1536,7 +1536,7 @@ func (db *engine) rowConflictsCommitted(store *tableStore, table *catTable, pk [
 		if !ok {
 			continue
 		}
-		entries, err := db.lkpIndexStore(rindex.Name).RangeEntries(uniqueProbeBound(prefix))
+		entries, err := db.relationSnap(dbScope, table.Name).indexStore(rindex.Name).RangeEntries(uniqueProbeBound(prefix))
 		if err != nil {
 			return false, err
 		}
@@ -1581,8 +1581,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 	if err := db.checkTableQualifier(ins.DB, ins.Table); err != nil { // attached-databases.md §3
 		return outcome{}, atTarget(err, ins.TablePos)
 	}
-	// ON CONFLICT into a host attachment is a deferred narrowing this slice (attached-databases.md §8):
-	// the conflict path resolves index stores unscoped. A clean 0A000 before any planning.
+	// ON CONFLICT into a host attachment is deferred (attached-databases.md §8).
 	if ins.OnConflict != nil && isAttachmentScope(ins.DB) {
 		return outcome{}, newError(FeatureNotSupported, "ON CONFLICT on an attached-database table is not supported yet")
 	}
@@ -2664,7 +2663,7 @@ func (db *engine) insertRows(table *catTable, store *tableStore, dbScope *string
 			if !ok {
 				continue
 			}
-			istore := db.lkpIndexStoreScoped(dbScope, rindex.Name)
+			istore := db.relationSnap(dbScope, table.Name).indexStore(rindex.Name)
 			stored, err := istore.RangeEntries(uniqueProbeBound(prefix))
 			if err != nil {
 				return nil, err
@@ -2831,7 +2830,7 @@ func (db *engine) insertRows(table *catTable, store *tableStore, dbScope *string
 		}
 	}
 	for k, def := range table.Indexes {
-		istore := db.writeIndexStoreScoped(dbScope, def.Name)
+		istore := db.writeIndexStoreScoped(dbScope, table.Name, def.Name)
 		for _, ek := range indexInserts[k] {
 			inserted, err := indexEntryInsert(istore, def.Kind, ek.key, ek.skeyLen)
 			if err != nil {
@@ -2896,7 +2895,7 @@ func (db *engine) insertOne(table *catTable, store *tableStore, dbScope *string,
 		if !ok {
 			continue
 		}
-		stored, err := db.lkpIndexStoreScoped(dbScope, rindex.Name).RangeEntries(uniqueProbeBound(prefix))
+		stored, err := db.relationSnap(dbScope, table.Name).indexStore(rindex.Name).RangeEntries(uniqueProbeBound(prefix))
 		if err != nil {
 			return nil, err
 		}
@@ -2998,7 +2997,7 @@ func (db *engine) insertOne(table *catTable, store *tableStore, dbScope *string,
 		return nil, newUniqueViolation(table.Name, pkeyName(table.Name))
 	}
 	for i, def := range table.Indexes {
-		istore := db.writeIndexStoreScoped(dbScope, def.Name)
+		istore := db.writeIndexStoreScoped(dbScope, table.Name, def.Name)
 		for _, entry := range indexEntries[i] {
 			inserted, err := indexEntryInsert(istore, def.Kind, entry, len(key))
 			if err != nil {
@@ -3334,9 +3333,10 @@ func (db *engine) exclusionStoredConflict(dbScope *string, table string, chk *ex
 // found through the backing index as the write path probes it. The integrity check passes the row's
 // own storage key as rewritten (spec/design/integrity-check.md §3.4).
 func (db *engine) exclusionConflictKey(dbScope *string, chk *exclusionCheck, key exclusionKey, rewritten map[string]struct{}) ([]byte, bool, error) {
+	snap := db.relationSnap(dbScope, chk.table)
 	if key.btree {
 		// Entries sharing the prefix sit adjacent in storage-key order (indexes.md §8).
-		entries, err := db.lkpIndexStoreScoped(dbScope, chk.rindex.Name).RangeEntries(uniqueProbeBound(key.prefix))
+		entries, err := snap.indexStore(chk.rindex.Name).RangeEntries(uniqueProbeBound(key.prefix))
 		if err != nil {
 			return nil, false, err
 		}
@@ -3349,7 +3349,7 @@ func (db *engine) exclusionConflictKey(dbScope *string, chk *exclusionCheck, key
 		}
 		return nil, false, nil
 	}
-	if tree := db.lkpGistTree(chk.rindex.Name); tree != nil {
+	if tree := snap.gistTreeFor(chk.rindex.Name); tree != nil {
 		hits, _, _ := tree.search(key.query, key.strats)
 		if chk.recheck == nil {
 			hit, found := leastKey(hits, rewritten)
@@ -3621,7 +3621,7 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 				}
 				pkk = k
 			}
-			committed, err := db.rowConflictsCommitted(store, table, pk, colls, rindexes, row)
+			committed, err := db.rowConflictsCommitted(dbScope, store, table, pk, colls, rindexes, row)
 			if err != nil {
 				return 0, nil, err
 			}
@@ -3726,7 +3726,7 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 				continue
 			}
 			ak := keys[a]
-			ek, er, hit, err := db.arbiterExisting(&plan.arbiters[a], store, table, ak)
+			ek, er, hit, err := db.arbiterExisting(dbScope, &plan.arbiters[a], store, table, ak)
 			if err != nil {
 				return 0, nil, err
 			}
@@ -3935,7 +3935,7 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 		for _, ix := range uniqIdx {
 			def := table.Indexes[ix]
 			rindex := &rindexes[ix]
-			istore := db.lkpIndexStore(def.Name)
+			istore := db.relationSnap(dbScope, table.Name).indexStore(def.Name)
 			batch := make(map[string]struct{})
 			for _, newRow := range newRows {
 				prefix, ok, err := db.indexPrefix(store.colTypes, colls, rindex, newRow)
@@ -4227,7 +4227,7 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 		}
 	}
 	for k, def := range table.Indexes {
-		istore := db.writeIndexStore(def.Name)
+		istore := db.writeIndexStoreScoped(dbScope, table.Name, def.Name)
 		// collision reports an index-entry insert that found its key taken: under a re-key a
 		// cross-sub-statement collision (the read pin, as above); otherwise impossible.
 		collision := func() error {
@@ -5014,7 +5014,7 @@ func (db *engine) executeDeleteTarget(del *deleteStmt, params []Value, ctx cteCt
 		}
 	}
 	for k, def := range table.Indexes {
-		istore := db.writeIndexStoreScoped(del.DB, def.Name)
+		istore := db.writeIndexStoreScoped(del.DB, table.Name, def.Name)
 		for _, ek := range toRemove[k] {
 			if _, err := indexEntryRemove(istore, def.Kind, ek.key, ek.skeyLen); err != nil {
 				return outcome{}, err
@@ -5606,7 +5606,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 				continue
 			}
 			rindex := &rindexes[ix]
-			istore := db.lkpIndexStoreScoped(upd.DB, def.Name)
+			istore := db.relationSnap(upd.DB, table.Name).indexStore(def.Name)
 			batch := make(map[string]struct{})
 			for _, u := range updates {
 				prefix, ok, err := db.indexPrefix(store.colTypes, colls, rindex, u.row)
@@ -5825,7 +5825,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 			}
 		}
 		for k, def := range table.Indexes {
-			istore := db.writeIndexStoreScoped(upd.DB, def.Name)
+			istore := db.writeIndexStoreScoped(upd.DB, table.Name, def.Name)
 			for _, mv := range indexMoves[k] {
 				for _, oldEk := range mv.removals {
 					if _, err := indexEntryRemove(istore, def.Kind, oldEk, mv.oldLen); err != nil {
@@ -5853,7 +5853,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 			}
 		}
 		for k, def := range table.Indexes {
-			istore := db.writeIndexStoreScoped(upd.DB, def.Name)
+			istore := db.writeIndexStoreScoped(upd.DB, table.Name, def.Name)
 			for _, mv := range indexMoves[k] {
 				for _, oldEk := range mv.removals {
 					if _, err := indexEntryRemove(istore, def.Kind, oldEk, mv.oldLen); err != nil {

@@ -2240,67 +2240,6 @@ impl Engine {
         }
     }
 
-    /// Shared read access to a table's store (the table is known to exist). Routes by the resolution
-    /// walk (temp-tables.md §2): session-local temp → visible main snapshot.
-    pub(crate) fn store(&self, name: &str) -> &TableStore {
-        if self.is_temp_table(name) {
-            return self.temp_read_snap().store(name);
-        }
-        self.read_snap().store(name)
-    }
-
-    /// Mutable access to a table's store (the table is known to exist; a write runs within a
-    /// transaction). Routes a session-local temp write to `temp_working`, leaving the main image
-    /// untouched.
-    pub(crate) fn store_mut(&mut self, name: &str) -> &mut TableStore {
-        let net = self.session.net_staging();
-        let memo = self.compress_memo_handle();
-        let store = if self.is_temp_table(name) {
-            self.temp_working_mut().store_mut(name)
-        } else {
-            self.working_mut().store_mut(name)
-        };
-        store.set_net_staging(net);
-        store.set_compress_memo(memo);
-        store
-    }
-
-    /// Shared read access to a secondary index's store (the index is known to exist). `name_key` is
-    /// the exact index name; a temp table's index lives in the temp snapshot (temp-tables.md §8).
-    /// Walks session-local → main.
-    pub(crate) fn index_store(&self, name_key: &str) -> &TableStore {
-        if self.temp_read_snap().has_index_store(name_key) {
-            return self.temp_read_snap().index_store(name_key);
-        }
-        self.read_snap().index_store(name_key)
-    }
-
-    /// The resident GiST R-tree of the named index, for the planner gather and the exclusion probe
-    /// (spec/design/gist.md §5/§7). Routed like [`Self::index_store`]: a temp table's index keeps
-    /// its tree on the session temp snapshot (temp-first), every other on the main read snapshot.
-    pub(crate) fn gist_tree(
-        &self,
-        name_key: &str,
-    ) -> Option<&std::sync::Arc<crate::gist::GistTree>> {
-        if self.temp_read_snap().has_index_store(name_key) {
-            return self.temp_read_snap().gist_tree(name_key);
-        }
-        self.read_snap().gist_tree(name_key)
-    }
-
-    /// Mutable access to a secondary index's store; routes a temp table's index to the working temp
-    /// snapshot (session-local → main).
-    pub(crate) fn index_store_mut(&mut self, name_key: &str) -> &mut TableStore {
-        let net = self.session.net_staging();
-        let store = if self.temp_read_snap().has_index_store(name_key) {
-            self.temp_working_mut().index_store_mut(name_key)
-        } else {
-            self.working_mut().index_store_mut(name_key)
-        };
-        store.set_net_staging(net);
-        store
-    }
-
     /// The snapshot a foreign key's tables live in (spec/design/temp-tables.md §8): an FK never
     /// crosses databases, so both its child and parent are in the session-local temp domain
     /// (`temp`) or both in the main database. Explicit, so a same-named table of the other domain

@@ -3459,8 +3459,8 @@ export class Engine {
   }
 
   // isTempTable reports whether name resolves to a SESSION-LOCAL temporary table in the visible temp
-  // snapshot (spec/design/temp-tables.md §3). Preclude-overlaps guarantees a name is temp XOR
-  // persistent, so this is the routing predicate the table/store funnels use.
+  // snapshot (spec/design/temp-tables.md §3). Bare names prefer this scope even if another
+  // session has since created a main table of the same name.
   private isTempTable(name: string): boolean {
     return this.tempSnap().table(name) !== undefined;
   }
@@ -3480,16 +3480,6 @@ export class Engine {
     return e.withDatabase(db);
   }
 
-  // checkTableQualifier validates an optional database qualifier on a table reference against the
-  // implicit scope (spec/design/attached-databases.md §3, Slice 1a). A qualified name reaches a
-  // specific database: `main` (the file / persistent database) or `temp` (the session-local domain) —
-  // the two reserved implicit qualifiers this slice recognizes; a host-attached database arrives in
-  // Slice 1b, so any other qualifier is 42P01 "database … is not attached". Because jed precludes
-  // overlaps (a name is temp XOR persistent within a session, §3), a valid qualifier resolves to the
-  // SAME store the bare name would, so this is a VALIDATION GATE, not a routing change: it asserts the
-  // named relation lives in the claimed database (else 42P01), and the downstream temp-first funnel
-  // then resolves it to the matching scope. An undefined qualifier (a bare, implicit-scope name) always
-  // passes. The qualifier is matched byte-exactly (a bare spelling is already folded — grammar.md §3).
   // checkTargetQualifier is checkTableQualifier for a DML target: its 42P01 points at the target's
   // name (spec/design/error-fields.md §10.2).
   private checkTargetQualifier(
@@ -3505,6 +3495,9 @@ export class Engine {
     }
   }
 
+  // Validate that the named table exists in the explicitly selected database
+  // (attached-databases.md §3). Keep the qualifier for subsequent table and index
+  // lookups. A bare name always passes here and resolves temp first.
   private checkTableQualifier(qualifier: string | undefined, name: string): void {
     if (qualifier === undefined) {
       return;
@@ -3653,8 +3646,7 @@ export class Engine {
   // lkpStoreScoped resolves a table's READ store honoring an explicit database qualifier; an undefined
   // scope keeps the bare temp-first funnel.
   private lkpStoreScoped(scope: string | undefined, name: string): TableStore {
-    if (scope === undefined) return this.lkpStore(name);
-    return this.snapForScope(scope)!.store(name);
+    return this.relationSnap(scope, name).store(name);
   }
 
   // Planner-only structural estimator inputs. These wrappers keep the scope-aware lookup funnels
@@ -3663,55 +3655,38 @@ export class Engine {
     return this.lkpStoreScoped(scope, name);
   }
 
-  // writeStoreScoped resolves a table's WRITE store honoring an explicit database qualifier, marking the
-  // right domain dirty (main / temp / the attachment); an undefined scope keeps the bare temp-first funnel.
-  private writeStoreScoped(scope: string | undefined, name: string): TableStore {
-    if (scope === undefined) return this.writeStore(name);
-    const net = this.session.netStaging();
-    let store: TableStore;
-    switch (scope) {
+  // A secondary index always belongs to its table's database. A different session can
+  // create a main index with the same name as a session-local index.
+  private writeRelationSnap(scope: string | undefined, table: string): Snapshot {
+    const owner = scope ?? (this.isTempTable(table) ? "temp" : "main");
+    switch (owner) {
       case "temp":
         this.session.tx!.tempDirty = true;
-        store = this.session.tx!.tempWorking.store(name);
-        break;
+        return this.session.tx!.tempWorking;
       case "main":
-        store = this.working().store(name);
-        break;
+        return this.working();
       default:
-        store = this.attachWriteSnap(scope)!.store(name);
+        return this.attachWriteSnap(owner)!;
     }
-    store.setNetStaging(net);
+  }
+
+  private writeStoreScoped(scope: string | undefined, name: string): TableStore {
+    const store = this.writeRelationSnap(scope, name).store(name);
+    store.setNetStaging(this.session.netStaging());
     return store;
   }
 
-  // lkpIndexStoreScoped / writeIndexStoreScoped are the index-store analogues of lkpStoreScoped /
-  // writeStoreScoped: an index belongs to the same database as its table, so the DML target's scope
-  // routes them. An undefined scope keeps the bare temp-first funnel.
-  private lkpIndexStoreScoped(scope: string | undefined, nameKey: string): TableStore {
-    if (scope === undefined) return this.lkpIndexStore(nameKey);
-    return this.snapForScope(scope)!.indexStore(nameKey);
+  estimatorIndexStore(scope: string | undefined, table: string, nameKey: string): TableStore {
+    return this.relationSnap(scope, table).indexStore(nameKey);
   }
 
-  estimatorIndexStore(scope: string | undefined, nameKey: string): TableStore {
-    return this.lkpIndexStoreScoped(scope, nameKey);
-  }
-
-  private writeIndexStoreScoped(scope: string | undefined, nameKey: string): TableStore {
-    if (scope === undefined) return this.writeIndexStore(nameKey);
-    const net = this.session.netStaging();
-    let store: TableStore;
-    switch (scope) {
-      case "temp":
-        this.session.tx!.tempDirty = true;
-        store = this.session.tx!.tempWorking.indexStore(nameKey);
-        break;
-      case "main":
-        store = this.working().indexStore(nameKey);
-        break;
-      default:
-        store = this.attachWriteSnap(scope)!.indexStore(nameKey);
-    }
-    store.setNetStaging(net);
+  private writeIndexStoreScoped(
+    scope: string | undefined,
+    table: string,
+    nameKey: string,
+  ): TableStore {
+    const store = this.writeRelationSnap(scope, table).indexStore(nameKey);
+    store.setNetStaging(this.session.netStaging());
     return store;
   }
 
@@ -3728,7 +3703,7 @@ export class Engine {
 
   // isTempIndex reports whether name is a secondary index on a SESSION-LOCAL temp table
   // (spec/design/temp-tables.md §8) — the index analogue of isTempTable, used to gate (allowTempDdl)
-  // and route a DROP INDEX of a temp index. Preclude-overlaps keeps an index name in one scope.
+  // and route a bare DROP INDEX of a temp index.
   private isTempIndex(name: string): boolean {
     return this.tempSnap().findIndex(name) !== null;
   }
@@ -3788,7 +3763,7 @@ export class Engine {
   }
 
   // lkpTable resolves a table by name along the resolution walk session-local → persistent
-  // (temp-tables.md §3). Preclude-overlaps keeps a name in at most one scope, so this is just "where it lives".
+  // (temp-tables.md §3).
   private lkpTable(name: string): Table | undefined {
     return this.tempSnap().table(name) ?? this.readSnap().table(name);
   }
@@ -3833,61 +3808,6 @@ export class Engine {
     );
   }
 
-  // lkpStore returns a table's store for READS, routing by the resolution walk (session-local temp →
-  // visible main snapshot — temp-tables.md §2). No dirty flag — reads never persist.
-  private lkpStore(name: string): TableStore {
-    if (this.isTempTable(name)) return this.tempSnap().store(name);
-    return this.readSnap().store(name);
-  }
-
-  // writeStore returns a table's store for MUTATION, routing a session-local temp write to tempWorking
-  // (flagging tempDirty) and a persistent write to working (which flags mainDirty) — so a pure-temp
-  // transaction leaves the main image untouched (temp-tables.md §2).
-  private writeStore(name: string): TableStore {
-    const net = this.session.netStaging();
-    let store: TableStore;
-    if (this.isTempTable(name)) {
-      this.session.tx!.tempDirty = true;
-      store = this.session.tx!.tempWorking.store(name);
-    } else {
-      store = this.working().store(name);
-    }
-    store.setNetStaging(net);
-    return store;
-  }
-
-  // lkpIndexStore returns a secondary index's store for READS, walking session-local → main
-  // (temp-tables.md §8).
-  private lkpIndexStore(nameKey: string): TableStore {
-    if (this.tempSnap().hasIndexStore(nameKey)) {
-      return this.tempSnap().indexStore(nameKey);
-    }
-    return this.readSnap().indexStore(nameKey);
-  }
-
-  // lkpGistTree returns the resident GiST R-tree of the named index for the planner gather and the
-  // exclusion probe (gist.md §5/§7), routed like lkpIndexStore: a temp table's index keeps its tree
-  // on the session temp snapshot (gist.md §4.2).
-  private lkpGistTree(nameKey: string): GistTree | undefined {
-    if (this.tempSnap().hasIndexStore(nameKey)) return this.tempSnap().gistTreeFor(nameKey);
-    return this.readSnap().gistTreeFor(nameKey);
-  }
-
-  // writeIndexStore returns a secondary index's store for MUTATION, walking session-local → main
-  // (flagging the matching dirty bit).
-  private writeIndexStore(nameKey: string): TableStore {
-    const net = this.session.netStaging();
-    let store: TableStore;
-    if (this.tempSnap().hasIndexStore(nameKey)) {
-      this.session.tx!.tempDirty = true;
-      store = this.session.tx!.tempWorking.indexStore(nameKey);
-    } else {
-      store = this.working().indexStore(nameKey);
-    }
-    store.setNetStaging(net);
-    return store;
-  }
-
   // columnCollations resolves each column's frozen collation (Column.collation, the name) to its
   // baked table, indexed by column ordinal — null for a C / non-text column (the fast path). The key
   // encoders (§2.12) consult colls[ci] to pick a text column's key form.
@@ -3898,7 +3818,7 @@ export class Engine {
     );
   }
 
-  // Relation-owning snapshot for planner/ANALYZE metadata. Bare names follow the normal temp-first
+  // Relation-owning snapshot for table and index reads. Bare names follow the normal temp-first
   // relation lookup instead of accidentally reading main-domain collations/statistics.
   private relationSnap(scope: string | undefined, tableName: string): Snapshot {
     if (scope !== undefined) return this.snapForScope(scope)!;
@@ -5485,12 +5405,13 @@ export class Engine {
       // DDL is gated by the kind of relation it targets (temp-tables.md §5): a session-local temp
       // table by allowTempDdl, everything else (persistent) by allowDdl. A CREATE TABLE is classified
       // statically; the rest by resolving the name — a DROP TABLE / CREATE INDEX by its target table, a
-      // DROP INDEX by the index (preclude-overlaps keeps a name in one scope).
+      // DROP INDEX by the index. An explicit database takes precedence.
       let allowed: boolean;
       if (
         req.isTempDdl ||
         (stmt.kind === "dropTable" && stmt.names.some((n) => this.isTempTable(n))) ||
-        (stmt.kind === "createIndex" && this.isTempTable(stmt.table)) ||
+        (stmt.kind === "createIndex" &&
+          (stmt.db !== undefined ? stmt.db === "temp" : this.isTempTable(stmt.table))) ||
         (stmt.kind === "dropIndex" &&
           (stmt.db !== undefined ? stmt.db === "temp" : this.isTempIndex(stmt.name))) ||
         (stmt.kind === "dropSequence" && stmt.names.some((n) => this.isTempSequence(n))) ||
@@ -6249,7 +6170,7 @@ export class Engine {
       plan.root.units[UNIT_PAGE_READ] = plan.root.units[UNIT_PAGE_READ]! - reduction;
       if (plan.root.units[UNIT_INDEX_FETCH]! > cap) plan.root.units[UNIT_INDEX_FETCH] = cap;
     } else if (sp.phys.indexOrder !== null && bound === null) {
-      const index = this.estimatorIndexStore(rel.db, sp.phys.indexOrder.nameKey);
+      const index = this.estimatorIndexStore(rel.db, rel.tableName, sp.phys.indexOrder.nameKey);
       const indexPages = estimatorClampPages(
         cap,
         BigInt(index.nodeCount()),
@@ -6723,7 +6644,11 @@ export class Engine {
     // physically different from the full-table candidate that supplied the legacy access bound.
     if (index === 0 && bound === null && sp.phys.indexOrder !== null) {
       const tableStore = this.estimatorStore(rel.db, rel.tableName);
-      const indexStore = this.estimatorIndexStore(rel.db, sp.phys.indexOrder.nameKey);
+      const indexStore = this.estimatorIndexStore(
+        rel.db,
+        rel.tableName,
+        sp.phys.indexOrder.nameKey,
+      );
       estimate.units[UNIT_PAGE_READ] = saturatingEstimateAdd(
         BigInt(indexStore.nodeCount()),
         saturatingEstimateMultiply(estimate.rows, BigInt(tableStore.height())),
@@ -13716,11 +13641,7 @@ export class Engine {
   // per row (the metered build scan — cost.md §3); maintenance thereafter is unmetered.
   private *executeCreateIndexSteps(ci: CreateIndex): Steps<Outcome> {
     // A standalone CREATE INDEX targets whichever scope owns the table — session-local temp, persistent,
-    // or a host-attached database (spec/design/temp-tables.md §8, attached-databases.md §3). The build
-    // below is scope-agnostic (the scoped lkpTable/lkpStore/writeIndexStore funnels route by the
-    // qualifier + resolution walk; the cost meter, UNIQUE validation, naming/namespace collision, and the
-    // storage budget are all generic); only the catalog putIndex write must target the owning snapshot,
-    // so the routing happens there.
+    // or a host-attached database (spec/design/temp-tables.md §8, attached-databases.md §3).
     // A built-in catalog relation cannot be indexed (introspection.md §5): 42809, checked by NAME
     // before qualifier validation, like the DML targets.
     checkCatalogRelWrite(ci.table);
@@ -13946,24 +13867,17 @@ export class Engine {
     meter.guard();
 
     const nameKey = def.name;
-    // Register the index catalog entry + its (empty) store in the snapshot that owns the table (the
-    // resolution walk — temp-tables.md §2/§8): a session-local temp table's index lives in the session
-    // temp snapshot, so the index makes ZERO file writes (the dirty bit lets the commit skip the main
-    // image). The entry writes below then route through writeIndexStore, which finds the new store in
-    // that same temp snapshot.
+    // Register and populate the index in the table's database. Attachments can have
+    // their own page sizes (attached-databases.md §2).
+    const snap = this.writeRelationSnap(ci.db, tableKey);
+    let pageSize = this.pageSize;
     if (attachName !== "") {
-      // The attachment's index catalog entry + (empty) store live in its working snapshot, published
-      // into the attached roots at commit (attached-databases.md §5/§6). attachWriteSnap marks it dirty.
-      const ws = this.attachWriteSnap(attachName)!;
-      ws.storePaging = this.core!.attachments.get(attachName)!.storage.paging;
-      ws.putIndex(tableKey, def, this.attachPageSize(attachName)); // the attachment's own page space (§2)
-    } else if (this.isTempTable(ci.table)) {
-      this.session.tx!.tempDirty = true;
-      this.session.tx!.tempWorking.putIndex(tableKey, def, this.pageSize);
-    } else {
-      this.working().putIndex(tableKey, def, this.pageSize);
+      snap.storePaging = this.core!.attachments.get(attachName)!.storage.paging;
+      pageSize = this.attachPageSize(attachName);
     }
-    const istore = this.writeIndexStoreScoped(ci.db, nameKey);
+    snap.putIndex(tableKey, def, pageSize);
+    const istore = snap.indexStore(nameKey);
+    istore.setNetStaging(this.session.netStaging());
     indexBuildInsert(istore, def.kind, entries);
     return { kind: "statement", cost: meter.accrued, rowsAffected: null };
   }
@@ -14013,7 +13927,7 @@ export class Engine {
       }
       snap.removeIndex(r.tableKey, nameKey);
       snap.putIndex(r.tableKey, r.def, pageSize);
-      const istore = this.writeIndexStoreScoped(r.scope, nameKey);
+      const istore = this.writeIndexStoreScoped(r.scope, r.tableKey, nameKey);
       // The same build insert as CREATE INDEX, so a GIN index's posting runs come out identical.
       indexBuildInsert(istore, r.def.kind, r.entries);
     }
@@ -17162,6 +17076,7 @@ export class Engine {
   // block + per-row storage_row_read). A provably empty bound (NULL / contradictory
   // equalities / out-of-range) returns nothing and charges nothing.
   indexBoundRows(
+    snap: Snapshot,
     tableName: string,
     ib: IndexBound,
     params: Value[],
@@ -17169,10 +17084,11 @@ export class Engine {
     mask: boolean[],
     left: Row,
   ): { rows: Row[]; pages: number; slabs: number; fetches: number } {
-    return runSync(this.indexBoundRowsSteps(tableName, ib, params, outer, mask, left));
+    return runSync(this.indexBoundRowsSteps(snap, tableName, ib, params, outer, mask, left));
   }
 
   *indexBoundRowsSteps(
+    snap: Snapshot,
     tableName: string,
     ib: IndexBound,
     params: Value[],
@@ -17180,7 +17096,7 @@ export class Engine {
     mask: boolean[],
     left: Row,
   ): Steps<{ rows: Row[]; pages: number; slabs: number; fetches: number }> {
-    const r = yield* this.indexBoundEntriesSteps(tableName, ib, params, outer, mask, left);
+    const r = yield* this.indexBoundEntriesSteps(snap, tableName, ib, params, outer, mask, left);
     return {
       rows: r.entries.map((e) => e.row),
       pages: r.pages,
@@ -17191,6 +17107,7 @@ export class Engine {
 
   // Key-preserving form of indexBoundRows. SELECT discards the keys; mutations retain them.
   indexBoundEntries(
+    snap: Snapshot,
     tableName: string,
     ib: IndexBound,
     params: Value[],
@@ -17198,10 +17115,11 @@ export class Engine {
     mask: boolean[],
     left: Row,
   ): { entries: Entry[]; pages: number; slabs: number; fetches: number } {
-    return runSync(this.indexBoundEntriesSteps(tableName, ib, params, outer, mask, left));
+    return runSync(this.indexBoundEntriesSteps(snap, tableName, ib, params, outer, mask, left));
   }
 
   *indexBoundEntriesSteps(
+    snap: Snapshot,
     tableName: string,
     ib: IndexBound,
     params: Value[],
@@ -17212,6 +17130,7 @@ export class Engine {
     const built = buildIndexBound(ib, params, outer, left);
     if (built === null) return { entries: [], pages: 0, slabs: 0, fetches: 0 };
     return yield* this.indexScanBoundEntriesSteps(
+      snap,
       tableName,
       ib.nameKey,
       ib.suffix,
@@ -17229,6 +17148,7 @@ export class Engine {
   // (indexBoundRows) and the OR / IN-list key-set probes so both drive the identical
   // per-entry fetch — same cost by construction (cost.md §3 "index-bounded scan" / "OR / IN-list").
   indexScanBound(
+    snap: Snapshot,
     tableName: string,
     nameKey: string,
     suffix: KeySlot[],
@@ -17236,10 +17156,13 @@ export class Engine {
     prefixByteLen: number,
     mask: boolean[],
   ): { rows: Row[]; pages: number; slabs: number; fetches: number } {
-    return runSync(this.indexScanBoundSteps(tableName, nameKey, suffix, b, prefixByteLen, mask));
+    return runSync(
+      this.indexScanBoundSteps(snap, tableName, nameKey, suffix, b, prefixByteLen, mask),
+    );
   }
 
   *indexScanBoundSteps(
+    snap: Snapshot,
     tableName: string,
     nameKey: string,
     suffix: KeySlot[],
@@ -17248,6 +17171,7 @@ export class Engine {
     mask: boolean[],
   ): Steps<{ rows: Row[]; pages: number; slabs: number; fetches: number }> {
     const r = yield* this.indexScanBoundEntriesSteps(
+      snap,
       tableName,
       nameKey,
       suffix,
@@ -17265,6 +17189,7 @@ export class Engine {
 
   // Key-preserving core of the ordered-index gather. Candidate order and units are unchanged.
   indexScanBoundEntries(
+    snap: Snapshot,
     tableName: string,
     nameKey: string,
     suffix: KeySlot[],
@@ -17273,11 +17198,12 @@ export class Engine {
     mask: boolean[],
   ): { entries: Entry[]; pages: number; slabs: number; fetches: number } {
     return runSync(
-      this.indexScanBoundEntriesSteps(tableName, nameKey, suffix, b, prefixByteLen, mask),
+      this.indexScanBoundEntriesSteps(snap, tableName, nameKey, suffix, b, prefixByteLen, mask),
     );
   }
 
   *indexScanBoundEntriesSteps(
+    snap: Snapshot,
     tableName: string,
     nameKey: string,
     suffix: KeySlot[],
@@ -17286,8 +17212,8 @@ export class Engine {
     mask: boolean[],
   ): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
     return yield* indexStoreBoundEntriesSteps(
-      this.lkpIndexStore(nameKey),
-      this.lkpStore(tableName),
+      snap.indexStore(nameKey),
+      snap.store(tableName),
       suffix,
       b,
       prefixByteLen,
@@ -17338,6 +17264,7 @@ export class Engine {
   // Map canonical logical intervals into the secondary index's present-value key space. Each
   // admitted index entry point-looks-up the table row in deterministic byte-key order.
   indexKeySetRows(
+    snap: Snapshot,
     tableName: string,
     ks: IndexKeySet,
     params: Value[],
@@ -17345,10 +17272,11 @@ export class Engine {
     mask: boolean[],
     left: Row,
   ): { rows: Row[]; pages: number; slabs: number; fetches: number } {
-    return runSync(this.indexKeySetRowsSteps(tableName, ks, params, outer, mask, left));
+    return runSync(this.indexKeySetRowsSteps(snap, tableName, ks, params, outer, mask, left));
   }
 
   *indexKeySetRowsSteps(
+    snap: Snapshot,
     tableName: string,
     ks: IndexKeySet,
     params: Value[],
@@ -17356,7 +17284,7 @@ export class Engine {
     mask: boolean[],
     left: Row,
   ): Steps<{ rows: Row[]; pages: number; slabs: number; fetches: number }> {
-    const r = yield* this.indexKeySetEntriesSteps(tableName, ks, params, outer, mask, left);
+    const r = yield* this.indexKeySetEntriesSteps(snap, tableName, ks, params, outer, mask, left);
     return {
       rows: r.entries.map((e) => e.row),
       pages: r.pages,
@@ -17366,6 +17294,7 @@ export class Engine {
   }
 
   indexKeySetEntries(
+    snap: Snapshot,
     tableName: string,
     ks: IndexKeySet,
     params: Value[],
@@ -17373,10 +17302,11 @@ export class Engine {
     mask: boolean[],
     left: Row,
   ): { entries: Entry[]; pages: number; slabs: number; fetches: number } {
-    return runSync(this.indexKeySetEntriesSteps(tableName, ks, params, outer, mask, left));
+    return runSync(this.indexKeySetEntriesSteps(snap, tableName, ks, params, outer, mask, left));
   }
 
   *indexKeySetEntriesSteps(
+    snap: Snapshot,
     tableName: string,
     ks: IndexKeySet,
     params: Value[],
@@ -17392,6 +17322,7 @@ export class Engine {
       if (shouldCooperate()) yield COOPERATE;
 
       const r = yield* this.indexScanBoundEntriesSteps(
+        snap,
         tableName,
         ks.nameKey,
         probe.suffix,
@@ -17438,7 +17369,8 @@ export class Engine {
   ): Steps<MutationScanBatch> {
     // A WHERE contradiction (planner.md §3.1) reads no page and no row, and so charges nothing.
     if (plan.contradiction) return { entries: [], pages: 0, slabs: 0, fetches: 0, empty: true };
-    const store = this.lkpStoreScoped(plan.db, tableName);
+    const snap = this.relationSnap(plan.db, tableName);
+    const store = snap.store(tableName);
     const b = plan.bound;
     if (b === null) {
       const r = yield* store.scanWithUnitsSteps(mask);
@@ -17458,6 +17390,7 @@ export class Engine {
       }
       case "index": {
         const r = yield* this.indexBoundEntriesSteps(
+          snap,
           tableName,
           b.index,
           params,
@@ -17469,12 +17402,12 @@ export class Engine {
       }
       case "gin": {
         const q = filter !== null ? ginQueryOperand(filter, b.gin) : null;
-        const r = yield* this.ginBoundRowsSteps(tableName, b.gin, q, [], env, meter, mask);
+        const r = yield* this.ginBoundRowsSteps(snap, tableName, b.gin, q, [], env, meter, mask);
         return { ...r, empty: false };
       }
       case "gist": {
         const q = gistQueryOperands(filter, b.gist);
-        const r = yield* this.gistBoundRowsSteps(tableName, b.gist, q, [], env, meter, mask);
+        const r = yield* this.gistBoundRowsSteps(snap, tableName, b.gist, q, [], env, meter, mask);
         return { ...r, empty: false };
       }
       case "pkSet": {
@@ -17483,6 +17416,7 @@ export class Engine {
       }
       case "indexSet": {
         const r = yield* this.indexKeySetEntriesSteps(
+          snap,
           tableName,
           b.indexSet,
           params,
@@ -17508,12 +17442,13 @@ export class Engine {
   // the arm's column tag (gin.md §4.4; untagged = the one key column) — whose element type keys the
   // query terms (gin.md §4.6).
   private ginKeyColType(
+    snap: Snapshot,
     store: TableStore,
     tableName: string,
     index: string,
     tag: number | null,
   ): ColType {
-    const idx = this.lkpTable(tableName)?.indexes.find((i) => i.name === index);
+    const idx = snap.table(tableName)?.indexes.find((i) => i.name === index);
     if (idx === undefined) throw new Error("a GIN bound names an index of its table");
     const cols = indexColumnOrdinals(idx);
     if (cols === null) throw new Error("a GIN index keys plain columns");
@@ -17532,6 +17467,7 @@ export class Engine {
   // an && with no non-NULL term, and a NULL = ANY scalar are provably empty; @> '{}' and array = with
   // no non-NULL term fall back to the full scan.
   ginBoundRows(
+    snap: Snapshot,
     tableName: string,
     gb: GinBound,
     query: RExpr | null,
@@ -17542,11 +17478,12 @@ export class Engine {
     keysOnly = false,
   ): { entries: Entry[]; pages: number; slabs: number; fetches: number } {
     return runSync(
-      this.ginBoundRowsSteps(tableName, gb, query, queryRow, env, meter, mask, keysOnly),
+      this.ginBoundRowsSteps(snap, tableName, gb, query, queryRow, env, meter, mask, keysOnly),
     );
   }
 
   *ginBoundRowsSteps(
+    snap: Snapshot,
     tableName: string,
     gb: GinBound,
     query: RExpr | null,
@@ -17556,7 +17493,7 @@ export class Engine {
     mask: boolean[],
     keysOnly = false,
   ): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
-    const store = this.lkpStore(tableName);
+    const store = snap.store(tableName);
     if (query === null) return { entries: [], pages: 0, slabs: 0, fetches: 0 };
     // Extract the query's terms (extract_query_terms) — a pure planning step, NOT metered (cost.md
     // §3): evaluate Q on a scratch meter. queryRow is empty for a constant bound and the combined
@@ -17573,7 +17510,7 @@ export class Engine {
         if (m === null)
           throw new Error("a combined GIN bound's columns each match (plan-time detection)");
         const qv = yield* evalUnmeteredSteps(m.query, queryRow, env, meter);
-        const ct = this.ginKeyColType(store, tableName, col.nameKey, col.tag);
+        const ct = this.ginKeyColType(snap, store, tableName, col.nameKey, col.tag);
         const extracted = ginQueryTerms(m.strategy, ct, qv, col.host);
         // One provably-empty column empties the whole conjunction.
         if (extracted.kind === "empty") return { entries: [], pages: 0, slabs: 0, fetches: 0 };
@@ -17596,7 +17533,7 @@ export class Engine {
         const u = yield* store.scanWithUnitsSteps(mask);
         return { entries: u.entries, pages: u.pages, slabs: u.slabs, fetches: 0 };
       }
-      const gather = new GinGather(this.lkpIndexStore(gb.nameKey));
+      const gather = new GinGather(snap.indexStore(gb.nameKey));
       const cand = yield* gather.evalSteps(ginTreeAndOf(trees));
       meter.charge(COSTS.ginEntry * BigInt(gather.entries));
       return yield* this.ginFetchCandidatesSteps(store, cand, gather.pages, mask, keysOnly);
@@ -17616,7 +17553,7 @@ export class Engine {
     for (const { arm, query: operand } of arms) {
       if (shouldCooperate()) yield COOPERATE;
       const qv = yield* evalUnmeteredSteps(operand, queryRow, env, meter);
-      const ct = this.ginKeyColType(store, tableName, arm.nameKey, arm.tag);
+      const ct = this.ginKeyColType(snap, store, tableName, arm.nameKey, arm.tag);
       const extracted = ginQueryTerms(arm.strategy, ct, qv, arm.host);
       if (extracted.kind === "empty") continue;
       if (extracted.kind === "fullScan") {
@@ -17657,7 +17594,7 @@ export class Engine {
     let pages = 0;
     let cand: Uint8Array[];
     if (queries.length === 1) {
-      const gather = new GinGather(this.lkpIndexStore(queries[0]!.nameKey));
+      const gather = new GinGather(snap.indexStore(queries[0]!.nameKey));
       cand = yield* gather.evalSteps(queries[0]!.tree);
       ginEntries = gather.entries;
       pages = gather.pages;
@@ -17665,7 +17602,7 @@ export class Engine {
       const postings: Uint8Array[][] = [];
       for (const q of queries) {
         if (shouldCooperate()) yield COOPERATE;
-        const gather = new GinGather(this.lkpIndexStore(q.nameKey));
+        const gather = new GinGather(snap.indexStore(q.nameKey));
         postings.push(yield* gather.evalSteps(q.tree));
         ginEntries += gather.entries;
         pages += gather.pages;
@@ -17717,6 +17654,7 @@ export class Engine {
   // (col @> 'empty') leaves its column unconstrained, and a bound with no constrained column left
   // matches every row → full-scan fallback (the empty bound is invisible to the overlap-descend).
   gistBoundRows(
+    snap: Snapshot,
     tableName: string,
     gb: GistBound,
     queries: (RExpr | null)[],
@@ -17727,11 +17665,12 @@ export class Engine {
     keysOnly = false,
   ): { entries: Entry[]; pages: number; slabs: number; fetches: number } {
     return runSync(
-      this.gistBoundRowsSteps(tableName, gb, queries, queryRow, env, meter, mask, keysOnly),
+      this.gistBoundRowsSteps(snap, tableName, gb, queries, queryRow, env, meter, mask, keysOnly),
     );
   }
 
   *gistBoundRowsSteps(
+    snap: Snapshot,
     tableName: string,
     gb: GistBound,
     queries: (RExpr | null)[],
@@ -17741,7 +17680,7 @@ export class Engine {
     mask: boolean[],
     keysOnly = false,
   ): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
-    const store = this.lkpStore(tableName);
+    const store = snap.store(tableName);
     const none = { entries: [], pages: 0, slabs: 0, fetches: 0 };
     if (queries.length !== gb.comps.length) return none;
     // Extracting a constant or once-per-outer sibling query is a planning step, NOT metered. Every
@@ -17811,7 +17750,7 @@ export class Engine {
     // build. page_read per node touched + gist_descent per interior node.
     let pages = 0;
     let skeys: Uint8Array[] = [];
-    const tree = this.lkpGistTree(gb.nameKey);
+    const tree = snap.gistTreeFor(gb.nameKey);
     if (tree !== undefined) {
       const r = gistSearch(tree, gq, strats);
       skeys = r.keys;
@@ -19163,7 +19102,7 @@ export class Engine {
         const def = uniqDefs[u]!;
         const prefix = yield* indexPrefixKeySteps(colTypes, colls, def, row, env);
         if (prefix === null) continue;
-        const istore = this.lkpIndexStoreScoped(dbScope, def.name);
+        const istore = this.relationSnap(dbScope, table.name).indexStore(def.name);
         const stored = yield* istore.rangeEntriesSteps(uniqueProbeBound(prefix));
         const k = byteKey(prefix);
         if (stored.length > 0 || seenPrefixes[u]!.has(k)) {
@@ -19315,7 +19254,7 @@ export class Engine {
       if (shouldCooperate()) yield COOPERATE;
 
       const def = table.indexes[k]!;
-      const istore = this.writeIndexStoreScoped(dbScope, def.name);
+      const istore = this.writeIndexStoreScoped(dbScope, table.name, def.name);
       for (const ek of indexInserts[k]!) {
         if (shouldCooperate()) yield COOPERATE;
 
@@ -19438,9 +19377,9 @@ export class Engine {
       if (!rindex.unique) continue;
       const prefix = yield* indexPrefixKeySteps(colTypes, colls, rindex, row, maintenanceEnv);
       if (prefix === null) continue;
-      const stored = yield* this.lkpIndexStoreScoped(dbScope, rindex.name).rangeEntriesSteps(
-        uniqueProbeBound(prefix),
-      );
+      const stored = yield* this.relationSnap(dbScope, table.name)
+        .indexStore(rindex.name)
+        .rangeEntriesSteps(uniqueProbeBound(prefix));
       if (stored.length > 0)
         throw uniqueViolation(table.name, rindex.name).withDetail(
           yield* indexDetailByNameSteps(
@@ -19538,7 +19477,7 @@ export class Engine {
       if (shouldCooperate()) yield COOPERATE;
 
       const def = table.indexes[i]!;
-      const istore = this.writeIndexStoreScoped(dbScope, def.name);
+      const istore = this.writeIndexStoreScoped(dbScope, table.name, def.name);
       for (const entry of indexEntries[i]!) {
         if (shouldCooperate()) yield COOPERATE;
 
@@ -19763,11 +19702,12 @@ export class Engine {
     key: ExclusionKey,
     rewritten: Set<string>,
   ): Steps<Row | null> {
+    const snap = this.relationSnap(dbScope, table.name);
     const hit = yield* exclusionConflictKeySteps(
       {
-        index: (name) => this.lkpIndexStoreScoped(dbScope, name),
-        gist: (name) => this.lkpGistTree(name),
-        row: (k) => this.lkpStoreScoped(dbScope, table.name).getSteps(k),
+        index: (name) => snap.indexStore(name),
+        gist: (name) => snap.gistTreeFor(name),
+        row: (k) => snap.store(table.name).getSteps(k),
       },
       chk,
       key,
@@ -19775,7 +19715,7 @@ export class Engine {
     );
     if (hit === null) return null;
     // A matched entry always names a stored row; one that does not is a corrupt index.
-    const other = yield* this.lkpStoreScoped(dbScope, table.name).getSteps(hit);
+    const other = yield* snap.store(table.name).getSteps(hit);
     if (other === undefined)
       throw engineError("data_corrupted", "an exclusion index entry references a stored row");
     return other;
@@ -20046,19 +19986,20 @@ export class Engine {
   // §15.2).
   private arbiterExisting(
     arb: Arbiter,
-    store: TableStore,
+    snap: Snapshot,
     table: Table,
     ak: Uint8Array,
   ): { key: Uint8Array; row: Row } | null {
-    return runSync(this.arbiterExistingSteps(arb, store, table, ak));
+    return runSync(this.arbiterExistingSteps(arb, snap, table, ak));
   }
 
   private *arbiterExistingSteps(
     arb: Arbiter,
-    store: TableStore,
+    snap: Snapshot,
     table: Table,
     ak: Uint8Array,
   ): Steps<{ key: Uint8Array; row: Row } | null> {
+    const store = snap.store(table.name);
     if (arb.kind === "pk") {
       const row = yield* store.getSteps(ak);
       if (row === undefined) return null;
@@ -20066,9 +20007,7 @@ export class Engine {
     }
     if (arb.kind === "exclusion") throw new Error("an exclusion arbiter has no existing-row probe");
     const def = table.indexes[arb.indexPos]!;
-    const entries = yield* this.readSnap()
-      .indexStore(def.name)
-      .rangeEntriesSteps(uniqueProbeBound(ak));
+    const entries = yield* snap.indexStore(def.name).rangeEntriesSteps(uniqueProbeBound(ak));
     if (entries.length === 0) return null;
     const suffix = entries[0]!.key.slice(ak.length);
     const row = yield* store.getSteps(suffix);
@@ -20081,24 +20020,25 @@ export class Engine {
   // primary key or any unique index (the no-target DO NOTHING skip test — spec/design/upsert.md §2).
   // NULLS DISTINCT: a unique tuple with any NULL component never conflicts.
   private rowConflictsCommitted(
-    store: TableStore,
+    snap: Snapshot,
     table: Table,
     pk: number[],
     colls: (Collation | null)[],
     rindexes: ResolvedIndex[],
     row: Row,
   ): boolean {
-    return runSync(this.rowConflictsCommittedSteps(store, table, pk, colls, rindexes, row));
+    return runSync(this.rowConflictsCommittedSteps(snap, table, pk, colls, rindexes, row));
   }
 
   private *rowConflictsCommittedSteps(
-    store: TableStore,
+    snap: Snapshot,
     table: Table,
     pk: number[],
     colls: (Collation | null)[],
     rindexes: ResolvedIndex[],
     row: Row,
   ): Steps<boolean> {
+    const store = snap.store(table.name);
     if (
       pk.length > 0 &&
       (yield* store.getSteps(encodePkKey(store.columnTypes(), pk, colls, row))) !== undefined
@@ -20111,8 +20051,7 @@ export class Engine {
       const prefix = yield* this.indexPrefixSteps(store.columnTypes(), colls, rindex, row);
       if (prefix === null) continue;
       if (
-        (yield* this.readSnap().indexStore(rindex.name).rangeEntriesSteps(uniqueProbeBound(prefix)))
-          .length > 0
+        (yield* snap.indexStore(rindex.name).rangeEntriesSteps(uniqueProbeBound(prefix))).length > 0
       ) {
         return true;
       }
@@ -20343,7 +20282,8 @@ export class Engine {
     // Phase-1 existence/arbiter probes read the VISIBLE snapshot (the read pin under a data-modifying
     // WITH — writable-cte.md §2; else working == read-your-writes); the passed `store` is the working
     // set the phase-2 inserts/replaces land in.
-    const readStore = this.lkpStore(table.name);
+    const snap = this.relationSnap(dbScope, table.name);
+    const readStore = snap.store(table.name);
     // Per-column frozen collations for the collated text key form (§2.12); null everywhere for a
     // C-only / non-text table (the fast path).
     const colls = this.columnCollations(table.columns);
@@ -20424,7 +20364,7 @@ export class Engine {
         // insert); else insert (upsert.md §2/§3).
         const pkk = pk.length > 0 ? encodePkKey(colTypes, pk, colls, row) : null;
         let conflictHit = yield* this.rowConflictsCommittedSteps(
-          store,
+          snap,
           table,
           pk,
           colls,
@@ -20529,7 +20469,7 @@ export class Engine {
       for (let a = 0; a < plan.arbs.length; a++) {
         const ak = keys[a]!;
         if (ak === null) continue;
-        const found = yield* this.arbiterExistingSteps(plan.arbs[a]!, readStore, table, ak);
+        const found = yield* this.arbiterExistingSteps(plan.arbs[a]!, snap, table, ak);
         if (found !== null && !affectedStored.has(found.key.join(","))) {
           existing = found;
           break;
@@ -20694,7 +20634,7 @@ export class Engine {
         if (shouldCooperate()) yield COOPERATE;
 
         const def = table.indexes[ix]!;
-        const istore = this.lkpIndexStore(def.name);
+        const istore = snap.indexStore(def.name);
         const batch = new Set<string>();
         for (const newRow of newRows) {
           if (shouldCooperate()) yield COOPERATE;
@@ -20951,7 +20891,7 @@ export class Engine {
 
       const kind = table.indexes[k]!.kind;
       const name = table.indexes[k]!.name;
-      const istore = this.writeIndexStore(name);
+      const istore = this.writeIndexStoreScoped(dbScope, table.name, name);
       // An index-entry insert that found its key taken: under a re-key a cross-sub-statement
       // collision (the read pin, as above); otherwise impossible.
       const collision = (): EngineError =>
@@ -21738,7 +21678,7 @@ export class Engine {
       if (shouldCooperate()) yield COOPERATE;
 
       const def = table.indexes[kx]!;
-      const istore = this.writeIndexStoreScoped(del.db, def.name);
+      const istore = this.writeIndexStoreScoped(del.db, del.table, def.name);
       for (const ek of toRemove[kx]!) {
         if (shouldCooperate()) yield COOPERATE;
         yield* indexEntryRemoveSteps(istore, def.kind, ek.key, ek.skeyLen);
@@ -22288,7 +22228,7 @@ export class Engine {
         if (shouldCooperate()) yield COOPERATE;
 
         if (!rindex.unique) continue;
-        const istore = this.lkpIndexStoreScoped(upd.db, rindex.name);
+        const istore = this.relationSnap(upd.db, upd.table).indexStore(rindex.name);
         const batch = new Set<string>();
         for (const u of updates) {
           if (shouldCooperate()) yield COOPERATE;
@@ -22481,7 +22421,7 @@ export class Engine {
         if (shouldCooperate()) yield COOPERATE;
 
         const kind = table.indexes[k]!.kind;
-        const istore = this.writeIndexStoreScoped(upd.db, table.indexes[k]!.name);
+        const istore = this.writeIndexStoreScoped(upd.db, upd.table, table.indexes[k]!.name);
         for (const mv of indexMoves[k]!) {
           if (shouldCooperate()) yield COOPERATE;
           for (const oldEk of mv.removals) {
@@ -22510,7 +22450,7 @@ export class Engine {
         if (shouldCooperate()) yield COOPERATE;
 
         const kind = table.indexes[k]!.kind;
-        const istore = this.writeIndexStoreScoped(upd.db, table.indexes[k]!.name);
+        const istore = this.writeIndexStoreScoped(upd.db, upd.table, table.indexes[k]!.name);
         for (const mv of indexMoves[k]!) {
           if (shouldCooperate()) yield COOPERATE;
 
@@ -23463,7 +23403,7 @@ export class Engine {
         for (const rindex of rindexes) {
           if (shouldCooperate()) yield COOPERATE;
           if (!rindex.unique) continue;
-          const istore = this.lkpIndexStoreScoped(db, rindex.name);
+          const istore = this.relationSnap(db, table.name).indexStore(rindex.name);
           const batch = new Set<string>();
           for (const row of placed) {
             if (shouldCooperate()) yield COOPERATE;
@@ -23680,7 +23620,7 @@ export class Engine {
       for (let k = 0; k < table.indexes.length; k++) {
         if (shouldCooperate()) yield COOPERATE;
         const def = table.indexes[k]!;
-        const istore = this.writeIndexStoreScoped(db, def.name);
+        const istore = this.writeIndexStoreScoped(db, table.name, def.name);
         for (const ek of removes[k]!) {
           if (shouldCooperate()) yield COOPERATE;
           yield* indexEntryRemoveSteps(istore, def.kind, ek.key, ek.skeyLen);
@@ -31295,7 +31235,8 @@ export class Engine {
     let filterWork = 0n;
     let distinctWork = 0n;
     let outputWork = 0n;
-    const store = this.lkpStoreScoped(plan.rels[0]!.db, plan.rels[0]!.tableName);
+    const snap = this.relationSnap(plan.rels[0]!.db, plan.rels[0]!.tableName);
+    const store = snap.store(plan.rels[0]!.tableName);
     const limit = plan.limit;
     const offset = plan.offset ?? 0n;
     const out: Value[][] = [];
@@ -31429,7 +31370,7 @@ export class Engine {
         prefixLen: number,
         suffix: KeySlot[],
       ): Steps<boolean> {
-        const istore = this.lkpIndexStore(nameKey);
+        const istore = snap.indexStore(nameKey);
         const su = yield* istore.overlapScanUnitsSteps(bound, []);
         meter.charge(COSTS.pageRead * BigInt(su.pages) + COSTS.valueDecompress * BigInt(su.slabs));
         if (!canPull) return false;
@@ -31499,6 +31440,7 @@ export class Engine {
         const gathered =
           sb.kind === "gin"
             ? yield* this.ginBoundRowsSteps(
+                snap,
                 plan.rels[0]!.tableName,
                 sb.gin,
                 plan.filter === null ? null : ginQueryOperand(plan.filter, sb.gin),
@@ -31509,6 +31451,7 @@ export class Engine {
                 true,
               )
             : yield* this.gistBoundRowsSteps(
+                snap,
                 plan.rels[0]!.tableName,
                 sb.gist,
                 gistQueryOperands(plan.filter, sb.gist),
@@ -31763,8 +31706,9 @@ export class Engine {
     const profileStart = meter.accrued;
     let filterWork = 0n;
     let outputWork = 0n;
-    const store = this.lkpStoreScoped(plan.rels[0]!.db, plan.rels[0]!.tableName);
-    const istore = this.lkpIndexStore(io.nameKey);
+    const snap = this.relationSnap(plan.rels[0]!.db, plan.rels[0]!.tableName);
+    const store = snap.store(plan.rels[0]!.tableName);
+    const istore = snap.indexStore(io.nameKey);
     // Up-front index-tree pageRead (the full block; the index store has no payload, so no slabs).
     meter.charge(COSTS.pageRead * BigInt(istore.nodeCount()));
 
@@ -32674,7 +32618,8 @@ export class Engine {
     // A base table: scan in primary-key order via a scanSource (the page_read block + per-row
     // storage_row_read accrue inside the generator — cost.md §3). A PK/index bound seeks/ranges
     // instead of a full walk; an empty bound reads nothing.
-    const store = this.lkpStoreScoped(rel.db, rel.tableName);
+    const snap = this.relationSnap(rel.db, rel.tableName);
+    const store = snap.store(rel.tableName);
     let rows: Row[];
     let nodeCount: number;
     let slabs = 0;
@@ -32711,6 +32656,7 @@ export class Engine {
     const relBound = plan.phys.relINLBounds[ri] ?? plan.phys.relBounds[ri]!;
     if (relBound !== null && relBound.kind === "index") {
       const r = yield* this.indexBoundRowsSteps(
+        snap,
         rel.tableName,
         relBound.index,
         params,
@@ -32742,6 +32688,7 @@ export class Engine {
         if (q !== null) m = { strategy: relBound.gin.strategy, query: q };
       }
       const r = yield* this.ginBoundRowsSteps(
+        snap,
         rel.tableName,
         relBound.gin,
         m?.query ?? null,
@@ -32775,6 +32722,7 @@ export class Engine {
         q = gistQueryOperands(accessPredicate(plan), relBound.gist);
       }
       const r = yield* this.gistBoundRowsSteps(
+        snap,
         rel.tableName,
         relBound.gist,
         q,
@@ -32820,6 +32768,7 @@ export class Engine {
     } else if (relBound !== null && relBound.kind === "indexSet") {
       // Merged secondary-index point-set (cost.md §3 "OR / IN-list").
       const r = yield* this.indexKeySetRowsSteps(
+        snap,
         rel.tableName,
         relBound.indexSet,
         params,
@@ -38705,7 +38654,7 @@ function ginCandidateTermEstimate(
   let pages = 0n;
   for (const p of perIndex) {
     entries = saturatingEstimateAdd(entries, p.entries);
-    const index = engine.estimatorIndexStore(rel.db, p.name);
+    const index = engine.estimatorIndexStore(rel.db, rel.table.name, p.name);
     const nodes = BigInt(index.nodeCount());
     const height = BigInt(index.height());
     pages = saturatingEstimateAdd(
@@ -38755,7 +38704,7 @@ function ginCombinedTermEstimate(
   const cols = idx === undefined ? null : indexColumnOrdinals(idx);
   for (const c of cols ?? [])
     total = saturatingEstimateAdd(total, statisticsGinTotalEntries(rel, c, engine) ?? 0n);
-  const index = engine.estimatorIndexStore(rel.db, gb.nameKey);
+  const index = engine.estimatorIndexStore(rel.db, rel.table.name, gb.nameKey);
   const nodes = BigInt(index.nodeCount());
   const height = BigInt(index.height());
   const pages = estimatorClampPages(
@@ -38777,7 +38726,7 @@ function ginStructuralPages(
 ): bigint {
   let pages = 0n;
   for (const name of ginBoundIndexNames(gb)) {
-    const index = engine.estimatorIndexStore(rel.db, name);
+    const index = engine.estimatorIndexStore(rel.db, rel.table.name, name);
     const nodes = BigInt(index.nodeCount());
     const height = BigInt(index.height());
     pages = saturatingEstimateAdd(
@@ -40760,7 +40709,11 @@ export function estimateScanCandidates(
     let accessNodes = BigInt(store.nodeCount());
     let accessHeight = tableHeight;
     if (candidate.identity.kind === "btree" || candidate.identity.kind === "index_interval") {
-      const index = engine.estimatorIndexStore(rel.db, candidate.identity.indexName);
+      const index = engine.estimatorIndexStore(
+        rel.db,
+        rel.table.name,
+        candidate.identity.indexName,
+      );
       accessNodes = BigInt(index.nodeCount());
       accessHeight = BigInt(index.height());
     }

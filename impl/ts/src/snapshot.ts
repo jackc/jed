@@ -1317,12 +1317,6 @@ export class Snapshot {
     return this.indexStores.get(nameKey)!;
   }
 
-  // hasIndexStore reports whether this snapshot holds a store for the named index (exact key).
-  // Used to route index access to the session temp snapshot vs the main snapshot (temp-tables.md §2).
-  hasIndexStore(nameKey: string): boolean {
-    return this.indexStores.has(nameKey);
-  }
-
   // storageBytes is the total on-disk record bytes of every table store + index store in this snapshot
   // — the temp budget's deterministic footprint measure (spec/design/temp-tables.md §7), summed over
   // the session temp snapshot. Iteration order does not matter (it is a sum).

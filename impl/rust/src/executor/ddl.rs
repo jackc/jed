@@ -7025,10 +7025,7 @@ impl Engine {
     /// (the metered build scan — cost.md §3); maintenance thereafter is unmetered.
     pub(crate) fn execute_create_index(&mut self, ci: CreateIndex) -> Result<Outcome> {
         // A standalone CREATE INDEX targets whichever scope owns the table — session-local temp,
-        // persistent, or a host-attached database (temp-tables.md §8, attached-databases.md §3). The
-        // build below is scope-agnostic (the scoped `table`/`store`/`index_store_mut` funnels route by
-        // the qualifier + resolution walk); only the catalog `put_index` write must target the owning
-        // snapshot, so the routing happens there.
+        // persistent, or a host-attached database (temp-tables.md §8, attached-databases.md §3).
         // A built-in catalog relation cannot be indexed (introspection.md §5): 42809, checked by
         // NAME before qualifier validation, like the DML targets.
         check_catalog_rel_write(&ci.table)?;
@@ -7341,26 +7338,16 @@ impl Engine {
 
         let name_key = def.name.to_string();
         let kind = def.kind;
-        let ps = self.page_size;
-        // Register the index catalog entry + its (empty) store in the snapshot that owns the table
-        // (the resolution walk — temp-tables.md §2/§8): a session-local temp table's index lives in the
-        // session temp snapshot, so the index makes ZERO file writes (the dirty bit lets the commit skip
-        // the main image). The entry writes below then route through `index_store_mut`, which finds the
-        // new store in that same temp snapshot (`has_index_store`) and flags the matching dirty bit.
-        if let Some(name) = &attach_name {
-            // The attachment's index catalog entry + (empty) store live in its working snapshot,
-            // published into `Roots::attached` at commit (attached-databases.md §5/§6).
-            // `attach_write_snap` clones the attachment's committed root (which carries its
-            // `store_paging`) on first write and marks it dirty. Build it at the attachment's own page
-            // size (§2), which may differ from main's.
-            let aps = self.attach_page_size(name);
-            self.attach_write_snap(name).put_index(&table_key, def, aps);
-        } else if self.is_temp_table(&ci.table) {
-            self.temp_working_mut().put_index(&table_key, def, ps);
-        } else {
-            self.working_mut().put_index(&table_key, def, ps);
-        }
-        let istore = self.index_store_mut_scoped(ci.db.as_deref(), &name_key);
+        // Register and populate the index in the table's database. An attachment can
+        // have its own page size (attached-databases.md §2).
+        let ps = attach_name
+            .as_deref()
+            .map_or(self.page_size, |name| self.attach_page_size(name));
+        let net = self.session.net_staging();
+        let snap = self.write_relation_snap(ci.db.as_deref(), &table_key);
+        snap.put_index(&table_key, def, ps);
+        let istore = snap.index_store_mut(&name_key);
+        istore.set_net_staging(net);
         index_build_insert(istore, kind, entries)?;
         Ok(Outcome::Statement {
             cost: meter.accrued,
@@ -7420,7 +7407,7 @@ impl Engine {
             let kind = def.kind;
             snap.remove_index(&table_key, &name_key);
             snap.put_index(&table_key, def, ps);
-            let istore = self.index_store_mut_scoped(Some(&scope), &name_key);
+            let istore = self.index_store_mut_scoped(Some(&scope), &table_key, &name_key);
             // The same build insert as CREATE INDEX, so a GIN index's posting runs come out identical.
             index_build_insert(istore, kind, entries)?;
         }

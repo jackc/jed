@@ -1803,7 +1803,8 @@ func candidateProvablyEmpty(candidate scanCandidate, rel scopeRel) bool {
 }
 
 func (db *engine) estimateScanCandidates(candidates []scanCandidate, rel scopeRel, producesRows bool) []candidateEstimate {
-	store := db.lkpStoreScoped(rel.db, rel.table.Name)
+	snap := db.relationSnap(rel.db, rel.table.Name)
+	store := snap.store(rel.table.Name)
 	if store == nil {
 		return nil
 	}
@@ -1839,7 +1840,7 @@ func (db *engine) estimateScanCandidates(candidates []scanCandidate, rel scopeRe
 		scanRows := estimateSelectivity(selectivity, rowCount)
 		accessNodes, accessHeight := int64(store.NodeCount()), tableHeight
 		if candidate.identity.kind == scanCandidateBtree || candidate.identity.kind == scanCandidateIndexInterval {
-			if indexStore := db.lkpIndexStoreScoped(rel.db, candidate.identity.indexName); indexStore != nil {
+			if indexStore := snap.indexStore(candidate.identity.indexName); indexStore != nil {
 				accessNodes, accessHeight = int64(indexStore.NodeCount()), int64(indexStore.Height())
 			}
 		}
@@ -2042,7 +2043,7 @@ func (db *engine) ginCandidateTermEstimate(bound *scanBound, residual *rExpr, re
 	var entries, pages int64
 	for _, ie := range perIndex {
 		entries = satEstimateAdd(entries, ie.entries)
-		index := db.lkpIndexStoreScoped(rel.db, ie.name)
+		index := db.relationSnap(rel.db, rel.table.Name).indexStore(ie.name)
 		if index == nil {
 			return ginCandidateTermOverride{}, false
 		}
@@ -2092,7 +2093,7 @@ func (db *engine) ginCombinedTermEstimate(gb *ginBoundPlan, filter *rExpr, rel s
 		}
 		break
 	}
-	index := db.lkpIndexStoreScoped(rel.db, gb.nameKey)
+	index := db.relationSnap(rel.db, rel.table.Name).indexStore(gb.nameKey)
 	if index == nil {
 		return ginCandidateTermOverride{}, false
 	}
@@ -2109,7 +2110,7 @@ func (db *engine) ginStructuralPages(gb *ginBoundPlan, selectivity selectivityEx
 	var pages int64
 	for _, name := range gb.indexNames() {
 		nodes, height := tableNodes, tableHeight
-		if index := db.lkpIndexStoreScoped(rel.db, name); index != nil {
+		if index := db.relationSnap(rel.db, rel.table.Name).indexStore(name); index != nil {
 			nodes, height = int64(index.NodeCount()), int64(index.Height())
 		}
 		pages = satEstimateAdd(pages, clampEstimatedPages(estimateSelectivity(selectivity, nodes), nodes, height))
@@ -2269,7 +2270,7 @@ func (db *engine) capStreamingScanEstimate(plan *estimatedPlan, sp *selectPlan, 
 				plan.root.units[estimatorUnitIndexFetch] = cap
 			}
 		} else if sp.phys.indexOrder != nil && bound == nil {
-			if indexStore := db.lkpIndexStoreScoped(rel.db, sp.phys.indexOrder.nameKey); indexStore != nil {
+			if indexStore := db.relationSnap(rel.db, rel.tableName).indexStore(sp.phys.indexOrder.nameKey); indexStore != nil {
 				indexPages := clampEstimatedPages(cap, int64(indexStore.NodeCount()), int64(indexStore.Height()))
 				plan.root.units[estimatorUnitPageRead] = satEstimateAdd(indexPages, satEstimateMul(cap, height))
 				plan.root.units[estimatorUnitIndexFetch] = cap
@@ -2772,7 +2773,7 @@ func (db *engine) estimateRelationProduced(sp *selectPlan, index int, ctx *estim
 		// physically different from the full-table candidate that supplied the legacy access bound.
 		if index == 0 && bound == nil && sp.phys.indexOrder != nil {
 			if store := db.lkpStoreScoped(rel.db, rel.tableName); store != nil {
-				if indexStore := db.lkpIndexStoreScoped(rel.db, sp.phys.indexOrder.nameKey); indexStore != nil {
+				if indexStore := db.relationSnap(rel.db, rel.tableName).indexStore(sp.phys.indexOrder.nameKey); indexStore != nil {
 					estimate.units[estimatorUnitPageRead] = satEstimateAdd(
 						int64(indexStore.NodeCount()),
 						satEstimateMul(estimate.rows, int64(store.Height())),

@@ -435,8 +435,9 @@ Temp tables reuse the full `table_element` machinery; everything is held in the 
   file writes** (no `format_version` change) and is dropped with its table at session close; the build
   is metered (`page_read`/`storage_row_read`), the index is maintained on every write, it shares the
   relation namespace (`42P07`), and the planner uses it to bound a scan exactly as for a persistent
-  table — the build/lookup funnels (`table` / `store` / `index_store`) route by the resolution walk, and
-  only the catalog `put_index`/`remove_index` write is steered to the owning snapshot. The DDL is gated
+  table. Once the table resolves, all index builds, estimates, scans, constraint checks and writes use
+  that table's snapshot. A second walk by index name could reach a different session-local index in
+  the cross-session case in §3 (see `concurrency/index_scope.test`). The DDL is gated
   by the temp-scoped split: a temp table's index by `allow_temp_ddl` (§5) — a `CREATE INDEX` classified
   by resolving its target table, a `DROP INDEX` by resolving the index. A `gin` index is admitted on the
   same terms as a persistent table (an array column whose element type has a GIN opclass).

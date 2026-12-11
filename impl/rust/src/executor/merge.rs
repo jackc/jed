@@ -1487,7 +1487,9 @@ impl Engine {
             if placed.is_empty() {
                 break;
             }
-            let istore = self.index_store_scoped(db.as_deref(), &rindex.name.to_string());
+            let istore = self
+                .relation_snap(db.as_deref(), &table_name)
+                .index_store(&rindex.name);
             let mut batch: HashSet<Vec<u8>> = HashSet::new();
             for row in &placed {
                 let Some(prefix) = self.index_prefix(&col_types, &colls, rindex, row)? else {
@@ -1516,7 +1518,7 @@ impl Engine {
         for row in &placed {
             eval_view_checks(&plan.view_checks, row, &env, &mut meter)?;
         }
-        self.validate_exclusions(&table_name, &relation, &placed, &vacated)?;
+        self.validate_exclusions(db.as_deref(), &table_name, &relation, &placed, &vacated)?;
         // FOREIGN KEY child side: every inserted row, and every updated row whose clause assigned one
         // of the key's columns; a self-reference may be satisfied by a placed row.
         let (fks, fk_temp) = self.target_foreign_keys(db.as_deref(), &table_name);
@@ -1782,7 +1784,7 @@ impl Engine {
             }
         }
         for (k, def) in indexes.iter().enumerate() {
-            let istore = self.index_store_mut_scoped(db.as_deref(), &def.name.to_string());
+            let istore = self.index_store_mut_scoped(db.as_deref(), &table_name, &def.name);
             for (ek, skey_len) in &removes[k] {
                 index_entry_remove(istore, def.kind, ek, *skey_len)?;
             }

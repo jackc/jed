@@ -1,4 +1,4 @@
-//! Index/key access-path execution — the Engine methods that turn a resolved access-plan bound into
+//! Index/key access-path execution — the methods that turn a resolved access-plan bound into
 //! rows: index_bound_rows and the point/range/keyset probe helpers over the PK and secondary indexes
 //! (mirrors part of impl/go access_path.go). The filter-analysis that DETECTS a bound is in mod.rs.
 
@@ -6,7 +6,7 @@ use super::*;
 use crate::cost::ScanUnits;
 use crate::gin_jsonpath::GinTree;
 
-impl Engine {
+impl Snapshot {
     /// Execute an index equality bound (cost.md §3 "index-bounded scan"): fetch the rows the
     /// equality admits, in index-entry order (= storage-key order among equal values), and
     /// return them with the scan's up-front units `(pages, slabs, fetches)` — the index-tree nodes
@@ -73,7 +73,9 @@ impl Engine {
             mask,
         )
     }
+}
 
+impl Engine {
     /// Execute canonical logical intervals over the row's own B-tree. Storage keys are retained for
     /// mutation consumers, and each disjoint interval's page/slab block is summed; a point interval is
     /// a PK point descent and adds one `index_fetch` (cost.md §3).
@@ -99,7 +101,9 @@ impl Engine {
         }
         Ok((entries, (pages, slabs, fetches)))
     }
+}
 
+impl Snapshot {
     /// Probe the set's canonical intervals in the secondary index's key space. Each admitted index
     /// entry point-looks-up the table row in deterministic byte-key order.
     pub(crate) fn index_key_set_rows(
@@ -145,7 +149,9 @@ impl Engine {
         }
         Ok((rows, (pages, slabs, fetches)))
     }
+}
 
+impl Engine {
     /// Execute a planned UPDATE/DELETE access path into the normalized keyed-row batch. A bound
     /// reading a correlated outer column (a MERGE target probe, merge.md §3) reads `env.outer`. This owns
     /// the access-method switch that used to be duplicated inline in both DML executors; per-row
@@ -170,7 +176,8 @@ impl Engine {
                 fetches: 0,
             });
         }
-        let store = self.store_scoped(plan.db.as_deref(), table_name);
+        let snap = self.relation_snap(plan.db.as_deref(), table_name);
+        let store = snap.store(table_name);
         let (entries, (pages, slabs, fetches)) = match plan.bound.as_ref() {
             None => {
                 let (entries, pages, slabs) = store.scan_with_units(mask)?;
@@ -184,25 +191,25 @@ impl Engine {
                 None => (Vec::new(), (0, 0, 0)),
             },
             Some(ScanBound::Index(ib)) => {
-                self.index_bound_entries(table_name, ib, params, env.outer, mask, &[])?
+                snap.index_bound_entries(table_name, ib, params, env.outer, mask, &[])?
             }
             Some(ScanBound::Gin(gb)) => {
                 let query = filter.and_then(|f| gin_bound_query(f, gb));
-                self.gin_bound_rows(table_name, gb, query, &[], env, meter, mask, false)?
+                snap.gin_bound_rows(table_name, gb, query, &[], env, meter, mask, false)?
             }
             Some(ScanBound::Gist(gb)) => {
                 let queries = match filter {
                     Some(f) => gist_query_operands(f, gb),
                     None => Vec::new(),
                 };
-                self.gist_bound_rows(table_name, gb, &queries, &[], env, meter, mask, false)?
+                snap.gist_bound_rows(table_name, gb, &queries, &[], env, meter, mask, false)?
             }
             Some(ScanBound::PkSet(ks)) => {
                 self.pk_key_set_rows(store, ks, params, env.outer, mask, &[])?
             }
             Some(ScanBound::IndexSet(ks)) => {
                 let (mut entries, units) =
-                    self.index_key_set_entries(table_name, ks, params, env.outer, mask, &[])?;
+                    snap.index_key_set_entries(table_name, ks, params, env.outer, mask, &[])?;
                 // Retain first-probe order while guaranteeing that phase 2 can never receive the
                 // same row twice if a future index-key generalization makes probe sets overlap.
                 let mut seen = HashSet::with_capacity(entries.len());
@@ -217,7 +224,9 @@ impl Engine {
             fetches,
         })
     }
+}
 
+impl Snapshot {
     /// The resolved type of the key column a GIN arm reads — its index's key column at the arm's
     /// column tag (gin.md §4.4; untagged = the one key column) — whose element type keys the query
     /// terms (gin.md §4.6).
@@ -578,7 +587,7 @@ impl Engine {
     }
 }
 
-/// Store-explicit core of [`Engine::index_scan_bound_entries`]: gather the entries `istore` admits
+/// Store-explicit core of [`Snapshot::index_scan_bound_entries`]: gather the entries `istore` admits
 /// within `bound` and point-look-up each one's row in `store`. A caller that must not resolve names
 /// through the temp-first walk (the keyed referential-action gather, constraints.md §6.6) passes
 /// the main snapshot's stores directly.

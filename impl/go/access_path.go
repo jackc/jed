@@ -808,8 +808,7 @@ func detectScanBound(filter *rExpr, rel scopeRel, db *engine) *scanBound {
 }
 
 // inventoryScanCandidates enumerates EVERY legal base access path in estimator.toml's canonical
-// rank/name order. It never selects. A host-attached relation has only the full candidate this slice
-// because bounded execution still resolves its index stores through the unscoped funnel.
+// rank/name order. It never selects. A host-attached relation has only the full candidate.
 func inventoryScanCandidates(filter *rExpr, rel scopeRel, db *engine) []scanCandidate {
 	full := storageOrderCandidate(scanCandidateFull, "", nil, filter)
 	if rel.isAttachment() || filter == nil {
@@ -1532,9 +1531,7 @@ func (db *engine) inlPartialAdmissible(on, whereFilter *rExpr, rel scopeRel, idx
 // estimator order. siblingColumns is the selected physical-left relation's logical slot interval;
 // this is deliberately independent of FROM ordinal so P7 can cost the reverse orientation.
 func inventoryINLCandidates(on *rExpr, whereFilter *rExpr, rel scopeRel, siblingColumns columnRanges, db *engine) []scanCandidate {
-	// A host-attached inner relation full-scans per outer row this slice (attached-databases.md §8):
-	// the seek would resolve its index store unscoped. Index-nested-loop over an attachment is a
-	// perf follow-on.
+	// A host-attached inner relation full-scans per outer row (attached-databases.md §8).
 	if rel.isAttachment() {
 		return nil
 	}
@@ -2481,8 +2478,8 @@ func rexprAvailable(e *rExpr, colOK func(int) bool, outer bool) bool {
 // lookup, its touched-column decompress slabs, and one index_fetch (cost.md §3 "index_fetch"). The caller feeds the rows through the same
 // scanSource as any bounded scan. A provably empty bound (a NULL / contradictory equality, a
 // NULL / contradictory range, an out-of-range integer) returns nothing and charges nothing.
-func (db *engine) indexBoundRows(tableName string, ib *indexBoundPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (rows []storedRow, pages, slabs, fetches int, err error) {
-	entries, pages, slabs, fetches, err := db.indexBoundEntries(tableName, ib, params, outer, mask, left)
+func (db *engine) indexBoundRows(scope *string, tableName string, ib *indexBoundPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (rows []storedRow, pages, slabs, fetches int, err error) {
+	entries, pages, slabs, fetches, err := db.indexBoundEntries(scope, tableName, ib, params, outer, mask, left)
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}
@@ -2496,12 +2493,13 @@ func (db *engine) indexBoundRows(tableName string, ib *indexBoundPlan, params []
 // indexBoundEntries is the key-preserving form of indexBoundRows. Keeping the storage key beside
 // each fetched row gives SELECT and mutation consumers one access-path result contract; SELECT's
 // compatibility wrapper above discards the keys.
-func (db *engine) indexBoundEntries(tableName string, ib *indexBoundPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (entries []entry, pages, slabs, fetches int, err error) {
+func (db *engine) indexBoundEntries(scope *string, tableName string, ib *indexBoundPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (entries []entry, pages, slabs, fetches int, err error) {
 	b, prefixByteLen, empty := db.buildIndexBound(ib, params, outer, left)
 	if empty {
 		return nil, 0, 0, 0, nil
 	}
-	return db.indexScanBoundEntries(tableName, ib.nameKey, ib.suffix, b, prefixByteLen, mask)
+	snap := db.relationSnap(scope, tableName)
+	return indexStoreBoundEntries(snap.indexStore(ib.nameKey), snap.store(tableName), ib.suffix, b, prefixByteLen, mask)
 }
 
 // buildIndexBound turns an index access predicate into a concrete index-key range at exec time
@@ -2568,34 +2566,13 @@ func (db *engine) buildIndexBound(ib *indexBoundPlan, params []Value, outer []st
 	return b, len(p), boundEmpty(b)
 }
 
-// indexScanBound range-scans the index B-tree over an already-built key bound and point-looks-up
+// indexStoreBoundEntries range-scans the index B-tree over an already-built key bound and point-looks-up
 // each admitted entry's row, returning them in index-entry order with the scan's up-front (pages,
 // slabs) block — the index-tree nodes overlapping the range plus, per entry, the row's point
 // lookup. prefixByteLen is the equality-prefix byte length skipped before the fixed-width
 // suffix-skip that recovers each entry's row storage key (indexes.md §5.1). Shared by the
 // access-predicate bound (indexBoundRows) and the OR / IN-list key-set probes so both
 // drive the identical per-entry fetch — same cost by construction.
-func (db *engine) indexScanBound(tableName, nameKey string, suffix []keySlot, b keyBound, prefixByteLen int, mask []bool) (rows []storedRow, pages, slabs, fetches int, err error) {
-	entries, pages, slabs, fetches, err := db.indexScanBoundEntries(tableName, nameKey, suffix, b, prefixByteLen, mask)
-	if err != nil {
-		return nil, 0, 0, 0, err
-	}
-	rows = make([]storedRow, len(entries))
-	for i := range entries {
-		rows[i] = entries[i].Row
-	}
-	return rows, pages, slabs, fetches, nil
-}
-
-// indexScanBoundEntries is the key-preserving core of the ordered-index gather. Candidate ordering
-// and units are identical to indexScanBound; only the already-recovered storage key is retained.
-func (db *engine) indexScanBoundEntries(tableName, nameKey string, suffix []keySlot, b keyBound, prefixByteLen int, mask []bool) (out []entry, pages, slabs, fetches int, err error) {
-	return indexStoreBoundEntries(db.lkpIndexStore(nameKey), db.lkpStore(tableName), suffix, b, prefixByteLen, mask)
-}
-
-// indexStoreBoundEntries is indexScanBoundEntries over already-resolved index and table stores, for
-// a caller that must not take the temp-first name walk (an FK action scoped to its own domain,
-// constraints.md §6.6).
 func indexStoreBoundEntries(istore, store *tableStore, suffix []keySlot, b keyBound, prefixByteLen int, mask []bool) (out []entry, pages, slabs, fetches int, err error) {
 	// The index store has no payload columns, so its mask is empty and its fused scan contributes
 	// only the index-tree page_read count (no spill/compress units).
@@ -2946,8 +2923,8 @@ func (db *engine) pkKeySetRows(store *tableStore, ks *pkKeySetPlan, params []Val
 }
 
 // indexKeySetRows probes the set's canonical intervals in the secondary index's key space. Each admitted index entry point-looks-up the table row; the complete WHERE remains residual.
-func (db *engine) indexKeySetRows(tableName string, ks *indexKeySetPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (rows []storedRow, pages, slabs, fetches int, err error) {
-	entries, pages, slabs, fetches, err := db.indexKeySetEntries(tableName, ks, params, outer, mask, left)
+func (db *engine) indexKeySetRows(scope *string, tableName string, ks *indexKeySetPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (rows []storedRow, pages, slabs, fetches int, err error) {
+	entries, pages, slabs, fetches, err := db.indexKeySetEntries(scope, tableName, ks, params, outer, mask, left)
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}
@@ -2958,9 +2935,11 @@ func (db *engine) indexKeySetRows(tableName string, ks *indexKeySetPlan, params 
 	return rows, pages, slabs, fetches, nil
 }
 
-func (db *engine) indexKeySetEntries(tableName string, ks *indexKeySetPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (entries []entry, pages, slabs, fetches int, err error) {
+func (db *engine) indexKeySetEntries(scope *string, tableName string, ks *indexKeySetPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (entries []entry, pages, slabs, fetches int, err error) {
+	snap := db.relationSnap(scope, tableName)
+	index, store := snap.indexStore(ks.nameKey), snap.store(tableName)
 	for _, pr := range ks.probes(params, outer, left) {
-		r, p, sl, f, err := db.indexScanBoundEntries(tableName, ks.nameKey, pr.suffix, pr.bound, pr.prefixLen, mask)
+		r, p, sl, f, err := indexStoreBoundEntries(index, store, pr.suffix, pr.bound, pr.prefixLen, mask)
 		if err != nil {
 			return nil, 0, 0, 0, err
 		}
@@ -3057,17 +3036,17 @@ func (db *engine) executeMutationScan(plan mutationScanPlan, tableName string, p
 		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: store.pointFetches(kb)}, err
 	}
 	if b.index != nil {
-		entries, pages, slabs, fetches, err := db.indexBoundEntries(tableName, b.index, params, env.outer, mask, nil)
+		entries, pages, slabs, fetches, err := db.indexBoundEntries(plan.scope, tableName, b.index, params, env.outer, mask, nil)
 		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: fetches}, err
 	}
 	if b.gin != nil {
 		query := ginBoundQuery(plan.filter, b.gin)
-		entries, pages, slabs, fetches, err := db.ginBoundRows(tableName, b.gin, query, nil, env, meter, mask, false)
+		entries, pages, slabs, fetches, err := db.ginBoundRows(plan.scope, tableName, b.gin, query, nil, env, meter, mask, false)
 		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: fetches}, err
 	}
 	if b.gist != nil {
 		queries := gistQueryOperands(plan.filter, b.gist)
-		entries, pages, slabs, fetches, err := db.gistBoundRows(tableName, b.gist, queries, nil, env, meter, mask, false)
+		entries, pages, slabs, fetches, err := db.gistBoundRows(plan.scope, tableName, b.gist, queries, nil, env, meter, mask, false)
 		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: fetches}, err
 	}
 	if b.pkSet != nil {
@@ -3075,7 +3054,7 @@ func (db *engine) executeMutationScan(plan mutationScanPlan, tableName string, p
 		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: fetches}, err
 	}
 	if b.indexSet != nil {
-		entries, pages, slabs, fetches, err := db.indexKeySetEntries(tableName, b.indexSet, params, env.outer, mask, nil)
+		entries, pages, slabs, fetches, err := db.indexKeySetEntries(plan.scope, tableName, b.indexSet, params, env.outer, mask, nil)
 		if err != nil {
 			return mutationScanBatch{}, err
 		}
@@ -3116,8 +3095,8 @@ func (db *engine) executeMutationScan(plan mutationScanPlan, tableName string, p
 // ginKeyColType is the resolved type of the key column a GIN arm reads — its index's key column at
 // the arm's column tag (gin.md §4.4; untagged = the one key column) — whose element type keys the
 // query terms (gin.md §4.6).
-func (db *engine) ginKeyColType(store *tableStore, tableName, index string, tag byte, tagged bool) colType {
-	table, ok := db.lkpTable(tableName)
+func (snap *snapshot) ginKeyColType(store *tableStore, tableName, index string, tag byte, tagged bool) colType {
+	table, ok := snap.table(tableName)
 	if !ok {
 		panic("a GIN bound names a table")
 	}
@@ -3135,8 +3114,9 @@ func (db *engine) ginKeyColType(store *tableStore, tableName, index string, tag 
 	panic("a GIN bound names an index of its table")
 }
 
-func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr, queryRow storedRow, env *evalEnv, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs, fetches int, err error) {
-	store := db.lkpStore(tableName)
+func (db *engine) ginBoundRows(scope *string, tableName string, gb *ginBoundPlan, query *rExpr, queryRow storedRow, env *evalEnv, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs, fetches int, err error) {
+	snap := db.relationSnap(scope, tableName)
+	store := snap.store(tableName)
 	if query == nil {
 		return nil, 0, 0, 0, nil
 	}
@@ -3160,7 +3140,7 @@ func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr,
 					return nil, 0, 0, 0, err
 				}
 			}
-			q, err := ginQueryTerms(col.opclass, db.ginKeyColType(store, tableName, col.nameKey, col.tag, col.tagged), strategy, qv)
+			q, err := ginQueryTerms(col.opclass, snap.ginKeyColType(store, tableName, col.nameKey, col.tag, col.tagged), strategy, qv)
 			if err != nil {
 				return nil, 0, 0, 0, err
 			}
@@ -3191,7 +3171,7 @@ func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr,
 			entries, p, sl, e := store.ScanWithUnits(mask)
 			return entries, p, sl, 0, e
 		}
-		return db.ginGather(store, []ginArmTree{{gb.nameKey, ginTreeNormalize(true, trees)}}, meter, mask, keysOnly)
+		return snap.ginGather(store, []ginArmTree{{gb.nameKey, ginTreeNormalize(true, trees)}}, meter, mask, keysOnly)
 	}
 	// Each arm gathers through its own (index, column) — several for a multi-arm bound.
 	type armQuery struct {
@@ -3219,7 +3199,7 @@ func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr,
 				return nil, 0, 0, 0, err
 			}
 		}
-		q, err := ginQueryTerms(arm.opclass, db.ginKeyColType(store, tableName, arm.nameKey, arm.tag, arm.tagged), arm.strategy, qv)
+		q, err := ginQueryTerms(arm.opclass, snap.ginKeyColType(store, tableName, arm.nameKey, arm.tag, arm.tagged), arm.strategy, qv)
 		if err != nil {
 			return nil, 0, 0, 0, err
 		}
@@ -3250,7 +3230,7 @@ func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr,
 		tree = tree.mapTerms(func(t []byte) []byte { return ginPostingPrefix(arm.tag, arm.tagged, arm.opclass, t) })
 		queries = append(queries, ginArmTree{arm.nameKey, tree})
 	}
-	return db.ginGather(store, queries, meter, mask, keysOnly)
+	return snap.ginGather(store, queries, meter, mask, keysOnly)
 }
 
 // ginArmTree is one arm's query tree and the index store it gathers from (gin.md §6.3).
@@ -3585,11 +3565,11 @@ func ginValueFits(ct colType, v Value) bool {
 // candidate storage keys, ascending byte (= storage-key) order, each point-looked-up so lookups and
 // emitted rows follow storage order exactly as a full scan (gin.md §6/§8). gin_entry (per posting
 // entry visited) is charged on meter; the (pages, slabs) block is returned for the caller.
-func (db *engine) ginGather(store *tableStore, arms []ginArmTree, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs, fetches int, err error) {
+func (snap *snapshot) ginGather(store *tableStore, arms []ginArmTree, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs, fetches int, err error) {
 	var g ginGatherer
 	var cand [][]byte
 	if len(arms) == 1 {
-		g.istore = db.lkpIndexStore(arms[0].nameKey)
+		g.istore = snap.indexStore(arms[0].nameKey)
 		if cand, err = g.eval(arms[0].tree); err != nil {
 			return nil, 0, 0, 0, err
 		}
@@ -3598,7 +3578,7 @@ func (db *engine) ginGather(store *tableStore, arms []ginArmTree, meter *costMet
 		// its own index.
 		postings := make([][][]byte, 0, len(arms))
 		for _, arm := range arms {
-			g.istore = db.lkpIndexStore(arm.nameKey)
+			g.istore = snap.indexStore(arm.nameKey)
 			keys, e := g.eval(arm.tree)
 			if e != nil {
 				return nil, 0, 0, 0, e
@@ -3759,8 +3739,9 @@ func ginQueryTerm(elem colType, v Value) ([]byte, bool, error) {
 // query match nothing; an empty @> query (col @> 'empty') leaves its column unconstrained, and a bound
 // with no constrained column left matches every row → full-scan fallback (the empty bound is invisible
 // to the overlap-descend).
-func (db *engine) gistBoundRows(tableName string, gb *gistBoundPlan, queries []*rExpr, queryRow storedRow, env *evalEnv, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs, fetches int, err error) {
-	store := db.lkpStore(tableName)
+func (db *engine) gistBoundRows(scope *string, tableName string, gb *gistBoundPlan, queries []*rExpr, queryRow storedRow, env *evalEnv, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs, fetches int, err error) {
+	snap := db.relationSnap(scope, tableName)
+	store := snap.store(tableName)
 	if len(queries) != len(gb.comps) {
 		return nil, 0, 0, 0, nil
 	}
@@ -3850,7 +3831,7 @@ func (db *engine) gistBoundRows(tableName string, gb *gistBoundPlan, queries []*
 	// Descend the resident R-tree (rebuilt at each mutating statement, gist.md §3/§4.1) — no per-query
 	// build. page_read per node touched + gist_descent per interior node.
 	var skeys [][]byte
-	if tree := db.lkpGistTree(gb.nameKey); tree != nil {
+	if tree := snap.gistTreeFor(gb.nameKey); tree != nil {
 		nodes, interior := 0, 0
 		skeys, nodes, interior = tree.search(gq, strats)
 		pages += nodes

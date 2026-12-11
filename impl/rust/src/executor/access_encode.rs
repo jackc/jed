@@ -3085,7 +3085,9 @@ fn gin_candidate_term_estimate(
     let mut pages = 0i64;
     for (name, index_entries, total) in &per_index {
         entries = entries.saturating_add(*index_entries);
-        let index = catalog.index_store_scoped(rel.db.as_deref(), name);
+        let index = catalog
+            .relation_snap(rel.db.as_deref(), &rel.table.name)
+            .index_store(name);
         let (nodes, height) = (index.node_count() as i64, index.height() as i64);
         pages = pages.saturating_add(estimator_clamp_pages(
             statistics_scale(nodes, *index_entries, (*total).max(1)),
@@ -3139,7 +3141,9 @@ fn gin_combined_term_estimate(
                 )
             })
         });
-    let index = catalog.index_store_scoped(rel.db.as_deref(), &bound.name_key);
+    let index = catalog
+        .relation_snap(rel.db.as_deref(), &rel.table.name)
+        .index_store(&bound.name_key);
     let (nodes, height) = (index.node_count() as i64, index.height() as i64);
     let pages = estimator_clamp_pages(
         statistics_scale(nodes, entries, total.max(1)),
@@ -3159,7 +3163,9 @@ pub(crate) fn gin_structural_pages(
     catalog: &Engine,
 ) -> i64 {
     bound.index_names().into_iter().fold(0i64, |acc, name| {
-        let index = catalog.index_store_scoped(rel.db.as_deref(), name);
+        let index = catalog
+            .relation_snap(rel.db.as_deref(), &rel.table.name)
+            .index_store(name);
         let (nodes, height) = (index.node_count() as i64, index.height() as i64);
         acc.saturating_add(estimator_clamp_pages(
             crate::estimator::estimate_rows(selectivity, nodes),
@@ -3237,7 +3243,8 @@ pub(crate) fn estimate_scan_candidates(
             let (access_nodes, access_height) = match candidate.identity.kind {
                 ScanCandidateKind::Btree | ScanCandidateKind::IndexInterval => {
                     let index = catalog
-                        .index_store_scoped(rel.db.as_deref(), &candidate.identity.index_name);
+                        .relation_snap(rel.db.as_deref(), &rel.table.name)
+                        .index_store(&candidate.identity.index_name);
                     (index.node_count() as i64, index.height() as i64)
                 }
                 _ => (store.node_count() as i64, table_height),
@@ -3387,7 +3394,9 @@ pub(crate) fn estimate_selected_scan(
     let table_height = store.height() as i64;
     let (access_nodes, access_height) = match kind {
         ScanCandidateKind::Btree | ScanCandidateKind::IndexInterval => {
-            let index = catalog.index_store_scoped(rel.db.as_deref(), index_name);
+            let index = catalog
+                .relation_snap(rel.db.as_deref(), &rel.table.name)
+                .index_store(index_name);
             (index.node_count() as i64, index.height() as i64)
         }
         _ => (store.node_count() as i64, table_height),

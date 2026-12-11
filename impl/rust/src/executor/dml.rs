@@ -465,6 +465,7 @@ impl Engine {
                 // ptypes so a `$N` unifies) before binding (spec/design/upsert.md §2/§5).
                 let mut conflict_plan = match &on_conflict {
                     Some(oc) => Some(self.resolve_on_conflict(
+                        db.as_deref(),
                         &table,
                         oc,
                         alias.as_deref(),
@@ -734,6 +735,7 @@ impl Engine {
                 };
                 let mut conflict_plan = match &on_conflict {
                     Some(oc) => Some(self.resolve_on_conflict(
+                        db.as_deref(),
                         &table,
                         oc,
                         alias.as_deref(),
@@ -1670,7 +1672,9 @@ impl Engine {
                 let Some(prefix) = index_prefix_key(col_types, colls, rindex, &row, &env)? else {
                     continue;
                 };
-                let istore = self.index_store_scoped(db_scope, &rindex.name.to_string());
+                let istore = self
+                    .relation_snap(db_scope, table)
+                    .index_store(&rindex.name);
                 let stored = !istore
                     .range_entries(&unique_probe_bound(&prefix))?
                     .is_empty();
@@ -1722,7 +1726,7 @@ impl Engine {
         // its ordered index for an equal key (§7.2). Unmetered validation, before any write.
         {
             let rows: Vec<&Row> = prepared.iter().map(|(_, r)| r).collect();
-            self.validate_exclusions(table, &relation, &rows, &HashSet::new())?;
+            self.validate_exclusions(db_scope, table, &relation, &rows, &HashSet::new())?;
         }
 
         // FOREIGN KEY existence (constraints.md §6.4) — after all candidate rows are prepared, so
@@ -1817,7 +1821,7 @@ impl Engine {
             }
         }
         for (k, def) in indexes.iter().enumerate() {
-            let istore = self.index_store_mut_scoped(db_scope, &def.name.to_string());
+            let istore = self.index_store_mut_scoped(db_scope, table, &def.name);
             for (ek, skey_len) in index_inserts[k].drain(..) {
                 if !index_entry_insert(istore, def.kind, ek, skey_len)? {
                     // A cross-sub-statement unique-index collision under the read pin (as above).
@@ -1899,7 +1903,8 @@ impl Engine {
                 continue;
             };
             let stored = !self
-                .index_store_scoped(db_scope, &rindex.name.to_string())
+                .relation_snap(db_scope, table)
+                .index_store(&rindex.name)
                 .range_entries(&unique_probe_bound(&prefix))?
                 .is_empty();
             if stored {
@@ -1934,7 +1939,7 @@ impl Engine {
         eval_view_checks(view_checks, &row, &env, meter)?;
 
         // EXCLUDE before FOREIGN KEY, as the batch path (constraints.md §7).
-        self.validate_exclusions(table, &relation, &[&row], &HashSet::new())?;
+        self.validate_exclusions(db_scope, table, &relation, &[&row], &HashSet::new())?;
 
         let (fks, fk_temp) = self.target_foreign_keys(db_scope, table);
         for fk in fks {
@@ -1992,7 +1997,7 @@ impl Engine {
         }
         let skey_len = key_len;
         for (def, entries) in indexes.iter().zip(index_entries) {
-            let istore = self.index_store_mut_scoped(db_scope, &def.name.to_string());
+            let istore = self.index_store_mut_scoped(db_scope, table, &def.name);
             for entry in entries {
                 if !index_entry_insert(istore, def.kind, entry, skey_len)? {
                     return Err(EngineError::unique_violation(&relation, &def.name));
@@ -2012,13 +2017,14 @@ impl Engine {
     /// `SET` columns were already retargeted at the base table.
     pub(crate) fn resolve_on_conflict(
         &self,
+        db_scope: Option<&str>,
         table: &str,
         oc: &OnConflict,
         alias: Option<&str>,
         vw: Option<&ViewWrite>,
         ptypes: &mut ParamTypes,
     ) -> Result<ConflictPlan> {
-        let tdef = self.table(table).ok_or_else(|| {
+        let tdef = self.table_scoped(db_scope, table).ok_or_else(|| {
             EngineError::new(
                 SqlState::UndefinedTable,
                 format!("table does not exist: {table}"),
@@ -2175,7 +2181,7 @@ impl Engine {
     /// deferred, so an expression reads one through the evaluator's demand fault (unmetered) and DO
     /// UPDATE carries an unwritten one over in its stored form (large-values.md §15.2).
     pub(crate) fn arbiter_existing(
-        &self,
+        snap: &Snapshot,
         arb: &Arbiter,
         table: &str,
         indexes: &[IndexDef],
@@ -2183,18 +2189,18 @@ impl Engine {
     ) -> Result<Option<(Vec<u8>, Row)>> {
         let fetched = match arb {
             // PK arbiter: the arbiter key IS the storage key.
-            Arbiter::PrimaryKey => self.store(table).get(ak)?.map(|row| (ak.to_vec(), row)),
+            Arbiter::PrimaryKey => snap.store(table).get(ak)?.map(|row| (ak.to_vec(), row)),
             // Unique-index arbiter: probe the index for the prefix → its entry's storage-key
             // suffix → fetch the row (indexes.md §8).
             Arbiter::Exclusion(_) => unreachable!("an exclusion arbiter has no existing-row probe"),
             Arbiter::Index(i) => {
                 let def = &indexes[*i];
-                let istore = self.index_store(&def.name);
+                let istore = snap.index_store(&def.name);
                 match istore.range_entries(&unique_probe_bound(ak))?.first() {
                     None => None,
                     Some((ekey, _)) => {
                         let suffix = ekey[ak.len()..].to_vec();
-                        let row = self.store(table).get(&suffix)?.ok_or_else(|| {
+                        let row = snap.store(table).get(&suffix)?.ok_or_else(|| {
                             crate::error::EngineError::data_corrupted(
                                 "a unique-index entry points at a live row",
                             )
@@ -2208,7 +2214,7 @@ impl Engine {
             Some((key, mut row)) => {
                 // Only the inline-deferred values are resolved: a large value stays deferred
                 // (large-values.md §15.2).
-                self.store(table).resolve_inline_columns(&mut row)?;
+                snap.store(table).resolve_inline_columns(&mut row)?;
                 Ok(Some((key, row)))
             }
             None => Ok(None),
@@ -2243,18 +2249,19 @@ impl Engine {
         meter: &mut Meter,
     ) -> Result<(i64, Option<Vec<Vec<Value>>>)> {
         let n = columns.len();
-        let (relation, indexes) = self
+        let snap = self.relation_snap(db_scope, table);
+        let (relation, indexes) = snap
             .table(table)
             .map(|t| (t.name.clone(), t.indexes.clone()))
             .unwrap_or_else(|| (table.to_string(), Vec::new()));
         // Resolve the indexes once (column ordinals + resolved expression keys — indexes.md §4),
         // parallel to `indexes`; every uniqueness probe / entry build below evaluates any
         // expression key through it (unmetered, via the `self.index_prefix`/`index_entries` helpers).
-        let rindexes: Vec<ResolvedIndex> = match self.table(table) {
+        let rindexes: Vec<ResolvedIndex> = match snap.table(table) {
             Some(t) => self.resolve_table_indexes(t)?,
             None => Vec::new(),
         };
-        let col_types: Vec<ColType> = self.store(table).col_types().to_vec();
+        let col_types: Vec<ColType> = snap.store(table).col_types().to_vec();
         // Per-column frozen collations for the collated text key form (§2.12), resolved before any
         // mutation; `None` everywhere for a C-only / non-text table (the fast path).
         let colls = self.column_collations(columns);
@@ -2267,7 +2274,7 @@ impl Engine {
         // The exclusion constraints (gist.md §7), parallel to the table's `exclusions` list — the
         // no-target DO NOTHING arbiter skips on any of them, an `ON CONSTRAINT` exclusion arbiter on
         // its own (upsert.md §2).
-        let exc_checks: Vec<ExclusionCheck> = match self.table(table) {
+        let exc_checks: Vec<ExclusionCheck> = match snap.table(table) {
             Some(t) => self.exclusion_checks(t)?,
             None => Vec::new(),
         };
@@ -2337,8 +2344,9 @@ impl Engine {
                     let pkk = (!pk.is_empty())
                         .then(|| encode_pk_key(pk, &col_types, &colls, &row))
                         .transpose()?;
-                    let committed = self
-                        .row_conflicts_committed(table, &col_types, &colls, pk, &rindexes, &row)?;
+                    let committed = self.row_conflicts_committed(
+                        snap, table, &col_types, &colls, pk, &rindexes, &row,
+                    )?;
                     let mut in_batch = pkk.as_ref().is_some_and(|k| ins_pk.contains(k));
                     for (u, &ix) in uniq_idx.iter().enumerate() {
                         if !in_batch
@@ -2356,7 +2364,7 @@ impl Engine {
                     let mut excluded = false;
                     for chk in &exc_checks {
                         if self.exclusion_conflicts_planned(
-                            table, chk, columns, &col_types, &colls, &row, &inserts,
+                            snap, chk, columns, &col_types, &colls, &row, &inserts,
                         )? {
                             excluded = true;
                             break;
@@ -2383,7 +2391,7 @@ impl Engine {
                 // earlier planned insert; any other conflict is caught by the end-state validation.
                 [Arbiter::Exclusion(e)] => {
                     if self.exclusion_conflicts_planned(
-                        table,
+                        snap,
                         &exc_checks[*e],
                         columns,
                         &col_types,
@@ -2417,7 +2425,7 @@ impl Engine {
                         let Some(ak) = &keys[a] else {
                             continue;
                         };
-                        match self.arbiter_existing(arb, table, &indexes, ak)? {
+                        match Self::arbiter_existing(snap, arb, table, &indexes, ak)? {
                             Some((ekey, _)) if affected_stored.contains(&ekey) => {}
                             Some(found) => {
                                 existing = Some(found);
@@ -2541,7 +2549,7 @@ impl Engine {
                                 // A key member is resolved, as an UPDATE's is.
                                 for (m, _) in pk {
                                     if let Value::Unfetched(u) = &new_row[*m] {
-                                        new_row[*m] = self.store(table).resolve_value(*m, u)?;
+                                        new_row[*m] = snap.store(table).resolve_value(*m, u)?;
                                     }
                                 }
                                 // Assigning a key member re-keys the row (upsert.md §5).
@@ -2553,7 +2561,7 @@ impl Engine {
                                 // An unwritten large value carried from the existing row stays
                                 // deferred where the new row's plan stores it in its stored form,
                                 // as an UPDATE's does (large-values.md §15.2).
-                                self.store(table).settle_carried(
+                                snap.store(table).settle_carried(
                                     &new_key,
                                     &mut new_row,
                                     self.compress_memo(),
@@ -2597,7 +2605,7 @@ impl Engine {
             }
             for (k, row) in keyed {
                 let taken =
-                    self.store(table).get(&k)?.is_some() && !rewritten.contains(k.as_slice());
+                    snap.store(table).get(&k)?.is_some() && !rewritten.contains(k.as_slice());
                 if taken || !seen.insert(k) {
                     let pk_ords: Vec<usize> = pk.iter().map(|(o, _)| *o).collect();
                     return Err(
@@ -2616,7 +2624,7 @@ impl Engine {
                 updates.iter().map(|(k, _, _, _)| k.as_slice()).collect();
             for &ix in &uniq_idx {
                 let rindex = &rindexes[ix];
-                let istore = self.index_store(&rindex.name);
+                let istore = snap.index_store(&rindex.name);
                 let mut batch: HashSet<Vec<u8>> = HashSet::new();
                 for new_row in updates.iter().map(|(_, _, nr, _)| nr).chain(inserts.iter()) {
                     let Some(prefix) = self.index_prefix(&col_types, &colls, rindex, new_row)?
@@ -2659,7 +2667,7 @@ impl Engine {
                 .map(|(_, _, nr, _)| nr)
                 .chain(inserts.iter())
                 .collect();
-            self.validate_exclusions(table, &relation, &rows, &rewritten)?;
+            self.validate_exclusions(db_scope, table, &relation, &rows, &rewritten)?;
         }
 
         // FOREIGN KEY child-side (constraints.md §6.4): each inserted row, and each updated row
@@ -2734,7 +2742,7 @@ impl Engine {
         // Only the key LENGTH feeds the plan, so an 8-byte placeholder stands in for a yet-to-be
         // allocated rowid deterministically (as in `insert_rows`).
         {
-            let store = self.store(table);
+            let store = snap.store(table);
             let memo = self.compress_memo();
             let mut cunits: i64 = 0;
             let placeholder = [0u8; 8];
@@ -2817,7 +2825,7 @@ impl Engine {
         // every updated row's OLD key is vacated first and its new key placed after the inserts —
         // the re-keying UPDATE's two-pass, since an insert or a moved row may land on a key another
         // moved row vacates; each index likewise removes every moved entry before adding any.
-        let store = self.store_mut(table);
+        let store = self.store_mut_scoped(db_scope, table);
         if rekeyed {
             for (old_key, _, _, _) in &updates {
                 store.remove(old_key)?;
@@ -2862,7 +2870,7 @@ impl Engine {
             }
         }
         for (k, def) in indexes.iter().enumerate() {
-            let istore = self.index_store_mut(&def.name);
+            let istore = self.index_store_mut_scoped(db_scope, table, &def.name);
             if rekeyed {
                 for (removals, _) in &index_moves[k] {
                     for (old_ek, skey_len) in removals {
@@ -3052,16 +3060,16 @@ impl Engine {
     /// index holds only participating rows (a partial index), so every hit participates.
     pub(crate) fn exclusion_stored_conflict(
         &self,
-        table: &str,
+        snap: &Snapshot,
         chk: &ExclusionCheck,
         key: &ExclusionKey,
         rewritten: &HashSet<&[u8]>,
     ) -> Result<Option<Row>> {
-        let Some(hit) = self.exclusion_conflict_key(chk, key, rewritten)? else {
+        let Some(hit) = self.exclusion_conflict_key(snap, chk, key, rewritten)? else {
             return Ok(None);
         };
         // A matched entry always names a stored row; one that does not is a corrupt index.
-        let row = self.store(table).get(&hit)?.ok_or_else(|| {
+        let row = snap.store(&chk.table).get(&hit)?.ok_or_else(|| {
             EngineError::data_corrupted("an exclusion index entry references a stored row")
         })?;
         Ok(Some(row))
@@ -3073,6 +3081,7 @@ impl Engine {
     /// storage key as `rewritten` (spec/design/integrity-check.md §3.4).
     pub(crate) fn exclusion_conflict_key(
         &self,
+        snap: &Snapshot,
         chk: &ExclusionCheck,
         key: &ExclusionKey,
         rewritten: &HashSet<&[u8]>,
@@ -3080,7 +3089,7 @@ impl Engine {
         Ok(match key {
             ExclusionKey::Btree(prefix) => {
                 // Entries sharing the prefix sit adjacent in storage-key order (indexes.md §8).
-                let istore = self.index_store(&chk.rindex.name);
+                let istore = snap.index_store(&chk.rindex.name);
                 istore
                     .range_entries(&unique_probe_bound(prefix))?
                     .into_iter()
@@ -3088,7 +3097,7 @@ impl Engine {
                     .find(|suffix| !rewritten.contains(suffix.as_slice()))
             }
             ExclusionKey::Gist(query, strats, probe_row) => {
-                let Some(tree) = self.gist_tree(&chk.rindex.name) else {
+                let Some(tree) = snap.gist_tree(&chk.rindex.name) else {
                     return Ok(None);
                 };
                 let hits = tree.search(query, strats).0;
@@ -3105,7 +3114,7 @@ impl Engine {
                     .filter(|h| !rewritten.contains(h.as_slice()))
                     .collect();
                 hits.sort();
-                let store = self.store(&chk.table);
+                let store = snap.store(&chk.table);
                 for hit in hits {
                     let other = store.get(&hit)?.ok_or_else(|| {
                         EngineError::data_corrupted(
@@ -3127,7 +3136,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn exclusion_conflicts_planned(
         &self,
-        table: &str,
+        snap: &Snapshot,
         chk: &ExclusionCheck,
         columns: &[Column],
         col_types: &[ColType],
@@ -3139,7 +3148,7 @@ impl Engine {
             return Ok(false);
         };
         if self
-            .exclusion_stored_conflict(table, chk, &key, &HashSet::new())?
+            .exclusion_stored_conflict(snap, chk, &key, &HashSet::new())?
             .is_some()
         {
             return Ok(true);
@@ -3161,12 +3170,14 @@ impl Engine {
     /// `Detail`. Unmetered validation, before any write.
     pub(crate) fn validate_exclusions(
         &self,
+        db_scope: Option<&str>,
         table: &str,
         relation: &str,
         rows: &[&Row],
         rewritten: &HashSet<&[u8]>,
     ) -> Result<()> {
-        let Some(tdef) = self.table(table) else {
+        let snap = self.relation_snap(db_scope, table);
+        let Some(tdef) = snap.table(table) else {
             return Ok(());
         };
         if tdef.exclusions.is_empty() || rows.is_empty() {
@@ -3174,7 +3185,7 @@ impl Engine {
         }
         let tcols = tdef.columns.clone();
         let checks = self.exclusion_checks(tdef)?;
-        let col_types: Vec<ColType> = self.store(table).col_types().to_vec();
+        let col_types: Vec<ColType> = snap.store(table).col_types().to_vec();
         let colls = self.column_collations(&tcols);
         for chk in &checks {
             let mut keys: Vec<Option<ExclusionKey>> = Vec::with_capacity(rows.len());
@@ -3183,7 +3194,7 @@ impl Engine {
             }
             for (i, row) in rows.iter().enumerate() {
                 let Some(key) = &keys[i] else { continue };
-                if let Some(other) = self.exclusion_stored_conflict(table, chk, key, rewritten)? {
+                if let Some(other) = self.exclusion_stored_conflict(snap, chk, key, rewritten)? {
                     return Err(EngineError::exclusion_violation(relation, &chk.exc.name)
                         .with_detail(
                             self.exclusion_detail(relation, &tcols, &chk.exc, row, &other, true),
@@ -3388,8 +3399,10 @@ impl Engine {
     /// Whether a candidate row conflicts with a COMMITTED row on the primary key or any unique
     /// index (the no-target `DO NOTHING` skip test — spec/design/upsert.md §2). NULLS DISTINCT:
     /// a unique tuple with any NULL component never conflicts.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn row_conflicts_committed(
         &self,
+        snap: &Snapshot,
         table: &str,
         col_types: &[ColType],
         colls: &[Option<std::sync::Arc<Collation>>],
@@ -3398,7 +3411,7 @@ impl Engine {
         row: &Row,
     ) -> Result<bool> {
         if !pk.is_empty()
-            && self
+            && snap
                 .store(table)
                 .get(&encode_pk_key(pk, col_types, colls, row)?)?
                 .is_some()
@@ -3409,7 +3422,7 @@ impl Engine {
             let Some(prefix) = self.index_prefix(col_types, colls, rindex, row)? else {
                 continue;
             };
-            if !self
+            if !snap
                 .index_store(&rindex.name)
                 .range_entries(&unique_probe_bound(&prefix))?
                 .is_empty()
@@ -4399,7 +4412,7 @@ impl Engine {
             store.remove(k)?;
         }
         for (kx, def) in indexes.iter().enumerate() {
-            let istore = self.index_store_mut_scoped(del.db.as_deref(), &def.name.to_string());
+            let istore = self.index_store_mut_scoped(del.db.as_deref(), &del.table, &def.name);
             for (ek, skey_len) in &to_remove[kx] {
                 index_entry_remove(istore, def.kind, ek, *skey_len)?;
             }
@@ -5049,7 +5062,9 @@ impl Engine {
             let rewritten: HashSet<&[u8]> =
                 updates.iter().map(|(k, _, _, _)| k.as_slice()).collect();
             for rindex in rindexes.iter().filter(|d| d.unique) {
-                let istore = self.index_store_scoped(upd.db.as_deref(), &rindex.name.to_string());
+                let istore = self
+                    .relation_snap(upd.db.as_deref(), &upd.table)
+                    .index_store(&rindex.name);
                 let mut batch: HashSet<Vec<u8>> = HashSet::new();
                 for (_, _, new_row, _) in &updates {
                     let Some(prefix) = self.index_prefix(&col_types, &colls, rindex, new_row)?
@@ -5094,7 +5109,7 @@ impl Engine {
             let rewritten: HashSet<&[u8]> =
                 updates.iter().map(|(k, _, _, _)| k.as_slice()).collect();
             let rows: Vec<&Row> = updates.iter().map(|(_, _, r, _)| r).collect();
-            self.validate_exclusions(&upd.table, &relation, &rows, &rewritten)?;
+            self.validate_exclusions(upd.db.as_deref(), &upd.table, &relation, &rows, &rewritten)?;
         }
 
         // FOREIGN KEY child-side (constraints.md §6.4): re-validate an FK only when the statement
@@ -5249,7 +5264,7 @@ impl Engine {
                 }
             }
             for (k, def) in indexes.iter().enumerate() {
-                let istore = self.index_store_mut_scoped(upd.db.as_deref(), &def.name.to_string());
+                let istore = self.index_store_mut_scoped(upd.db.as_deref(), &upd.table, &def.name);
                 for (removals, _) in &index_moves[k] {
                     for (old_ek, skey_len) in removals {
                         index_entry_remove(istore, def.kind, old_ek, *skey_len)?;
@@ -5269,7 +5284,7 @@ impl Engine {
                 store.replace(key, take_row(row))?;
             }
             for (k, def) in indexes.iter().enumerate() {
-                let istore = self.index_store_mut_scoped(upd.db.as_deref(), &def.name.to_string());
+                let istore = self.index_store_mut_scoped(upd.db.as_deref(), &upd.table, &def.name);
                 for (removals, insertions) in index_moves[k].drain(..) {
                     for (old_ek, skey_len) in removals {
                         index_entry_remove(istore, def.kind, &old_ek, skey_len)?;

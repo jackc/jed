@@ -4980,10 +4980,6 @@ func (db *engine) relationExists(name string) bool {
 func (db *engine) executeCreateIndex(ci *createIndex) (outcome, error) {
 	// A standalone CREATE INDEX targets whichever scope owns the table — session-local temp,
 	// persistent, or a host-attached database (spec/design/temp-tables.md §8, attached-databases.md §3).
-	// The build below is scope-agnostic (the scoped lkpTable/lkpStore/writeIndexStore funnels route by
-	// the qualifier + resolution walk; the cost meter, UNIQUE validation, naming/namespace collision,
-	// and the storage budget are all generic); only the catalog putIndex write must target the owning
-	// snapshot, so the routing happens there.
 	// A built-in catalog relation cannot be indexed (introspection.md §5): 42809, checked by NAME
 	// before qualifier validation, like the DML targets.
 	if err := checkCatalogRelWrite(ci.Table); err != nil {
@@ -5228,22 +5224,16 @@ func (db *engine) executeCreateIndex(ci *createIndex) (outcome, error) {
 	// Register the index catalog entry + its (empty) store in the snapshot that owns the table (the
 	// resolution walk — temp-tables.md §2/§4/§8): a session-local temp table's index lives in the
 	// session temp snapshot, so the index makes ZERO file writes (the dirty bit lets the commit skip the
-	// main image). The entry writes below then route through writeIndexStore, which finds the new store
-	// in that same temp snapshot.
-	switch {
-	case attachName != "":
-		// The attachment's index catalog entry + (empty) store live in its working snapshot, published
-		// into roots.attached at commit (attached-databases.md §5/§6). attachWriteSnap marks it dirty.
-		ws := db.attachWriteSnap(attachName)
-		ws.storePaging = db.core.attachment(attachName).storage.paging
-		ws.putIndex(tableKey, def, db.attachPageSize(attachName)) // the attachment's own page space (§2)
-	case db.isTempTable(ci.Table):
-		db.session.tx.tempDirty = true
-		db.session.tx.tempWorking.putIndex(tableKey, def, db.pageSize)
-	default:
-		db.working().putIndex(tableKey, def, db.pageSize)
+	// main image).
+	snap := db.writeRelationSnap(ci.DB, tableKey)
+	pageSize := db.pageSize
+	if attachName != "" {
+		snap.storePaging = db.core.attachment(attachName).storage.paging
+		pageSize = db.attachPageSize(attachName)
 	}
-	istore := db.writeIndexStoreScoped(ci.DB, nameKey)
+	snap.putIndex(tableKey, def, pageSize)
+	istore := snap.indexStore(nameKey)
+	istore.setNetStaging(db.session.netStaging())
 	if err := indexBuildInsert(istore, def.Kind, entries); err != nil {
 		return outcome{}, err
 	}
@@ -5342,8 +5332,8 @@ func (db *engine) executeReindex(rx *reindexStmt) (outcome, error) {
 		// putIndex inserts by name order, so the rebuilt definition keeps its catalog position.
 		snap.removeIndex(rb.tableKey, nameKey)
 		snap.putIndex(rb.tableKey, rb.def, pageSize)
-		scope := rb.scope
-		istore := db.writeIndexStoreScoped(&scope, nameKey)
+		istore := snap.indexStore(nameKey)
+		istore.setNetStaging(db.session.netStaging())
 		// The same build insert as CREATE INDEX, so a GIN index's posting runs come out identical.
 		if err := indexBuildInsert(istore, rb.def.Kind, rb.entries); err != nil {
 			return outcome{}, err

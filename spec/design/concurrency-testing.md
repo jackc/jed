@@ -99,6 +99,7 @@ Operations are scoped to a named **session**; control and assertion directives a
 
 ```
 open  <sid> read | write     # read → db.read_session() pins the committed version; write → db.write_session()
+open  <sid> autocommit       # db.session() keeps session-local state across separately committed statements
 on    <sid> <record>          # run a sqllogictest record (statement|query) against session <sid>
 commit   <sid>                # session.commit() — publish + release the gate
 rollback <sid>                # session.rollback() — discard + release the gate
@@ -109,7 +110,10 @@ expect oldest_live <n>        # db.oldest_live_txid() — the reclamation waterm
 
 The text after `on <sid>` is parsed by the existing record parser. A `read` session may only
 read (a write is `25006`, never poisoning the handle); a `write` session must end with
-`commit`/`rollback`; a `read` session ends with `close`.
+`commit`/`rollback`. Both `read` and `autocommit` sessions end with `close`. Each record in an
+`autocommit` session runs as a separate statement with its own snapshot, so a session may keep a
+temporary table while another commits DDL. Run these records with the writer gate free, since a
+statement waiting for the gate would stall the schedule before the releasing step.
 
 ### 4.2 Example (the canonical scenario, today only in the three per-core suites)
 

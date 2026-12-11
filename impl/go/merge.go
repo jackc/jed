@@ -1201,7 +1201,7 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 		if !rindex.Unique {
 			continue
 		}
-		istore := db.lkpIndexStoreScoped(m.DB, rindex.Name)
+		istore := db.relationSnap(m.DB, table.Name).indexStore(rindex.Name)
 		batch := make(map[string]struct{})
 		for _, row := range placed {
 			prefix, ok, err := db.indexPrefix(colTypes, colls, rindex, row)
@@ -1468,7 +1468,7 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 		}
 	}
 	for k, def := range table.Indexes {
-		istore := db.writeIndexStoreScoped(m.DB, def.Name)
+		istore := db.writeIndexStoreScoped(m.DB, table.Name, def.Name)
 		for _, ek := range removes[k] {
 			if _, err := indexEntryRemove(istore, def.Kind, ek.key, ek.skeyLen); err != nil {
 				return outcome{}, err

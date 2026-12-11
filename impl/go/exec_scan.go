@@ -1084,7 +1084,8 @@ func (c *deferredCursor) close() {
 func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costMeter, params []Value) (selectResult, error) {
 	profileStart := meter.Accrued
 	var filterWork, distinctWork, outputWork int64
-	store := db.lkpStoreScoped(plan.rels[0].db, plan.rels[0].tableName)
+	snap := db.relationSnap(plan.rels[0].db, plan.rels[0].tableName)
+	store := snap.store(plan.rels[0].tableName)
 	var offset int64
 	if plan.offset != nil {
 		offset = *plan.offset
@@ -1270,7 +1271,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 	// A backward secondary-index walk (indexes.md §11.1) over a compatible index bound.
 	reverseIndex := plan.phys.indexOrder != nil && plan.phys.indexOrder.reverse
 	scanIndexInterval := func(nameKey string, b keyBound, prefixLen int, suffix []keySlot, charge bool) (bool, error) {
-		istore := db.lkpIndexStore(nameKey)
+		istore := snap.indexStore(nameKey)
 		if charge {
 			overlap, slabs, err := istore.OverlapScanUnits(b, nil)
 			if err != nil {
@@ -1373,10 +1374,10 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 			if plan.filter != nil {
 				query = ginBoundQuery(plan.filter, sb.gin)
 			}
-			entries, pages, slabs, _, err = db.ginBoundRows(plan.rels[0].tableName, sb.gin, query, nil, env, meter, plan.relMasks[0], true)
+			entries, pages, slabs, _, err = db.ginBoundRows(plan.rels[0].db, plan.rels[0].tableName, sb.gin, query, nil, env, meter, plan.relMasks[0], true)
 		} else {
 			queries := gistQueryOperands(plan.filter, sb.gist)
-			entries, pages, slabs, _, err = db.gistBoundRows(plan.rels[0].tableName, sb.gist, queries, nil, env, meter, plan.relMasks[0], true)
+			entries, pages, slabs, _, err = db.gistBoundRows(plan.rels[0].db, plan.rels[0].tableName, sb.gist, queries, nil, env, meter, plan.relMasks[0], true)
 		}
 		if err != nil {
 			return selectResult{}, err
@@ -1564,8 +1565,9 @@ func (db *engine) execWindowTopN(plan *selectPlan, env *evalEnv, meter *costMete
 func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *evalEnv, meter *costMeter) (selectResult, error) {
 	profileStart := meter.Accrued
 	var filterWork, outputWork int64
-	store := db.lkpStoreScoped(plan.rels[0].db, plan.rels[0].tableName)
-	istore := db.lkpIndexStore(io.nameKey)
+	snap := db.relationSnap(plan.rels[0].db, plan.rels[0].tableName)
+	store := snap.store(plan.rels[0].tableName)
+	istore := snap.indexStore(io.nameKey)
 	// Up-front index-tree page_read (the full block; the index store has no payload, so no slabs).
 	meter.Charge(costs.PageRead * int64(istore.NodeCount()))
 
@@ -2476,7 +2478,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 	var nodeCount, slabs, fetches int
 	if sb != nil && sb.index != nil {
 		var err error
-		if rows, nodeCount, slabs, fetches, err = db.indexBoundRows(rel.tableName, sb.index, params, outer, plan.relMasks[ri], left); err != nil {
+		if rows, nodeCount, slabs, fetches, err = db.indexBoundRows(rel.db, rel.tableName, sb.index, params, outer, plan.relMasks[ri], left); err != nil {
 			return nil, err
 		}
 	} else if sb != nil && sb.gin != nil {
@@ -2493,7 +2495,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		} else if access := plan.accessPredicate(); access != nil {
 			query = ginBoundQuery(access, sb.gin)
 		}
-		entries, pages, sl, f, err := db.ginBoundRows(rel.tableName, sb.gin, query, left, env, meter, plan.relMasks[ri], false)
+		entries, pages, sl, f, err := db.ginBoundRows(rel.db, rel.tableName, sb.gin, query, left, env, meter, plan.relMasks[ri], false)
 		if err != nil {
 			return nil, err
 		}
@@ -2526,7 +2528,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		} else {
 			queries = gistQueryOperands(plan.accessPredicate(), sb.gist)
 		}
-		entries, pages, sl, f, err := db.gistBoundRows(rel.tableName, sb.gist, queries, left, env, meter, plan.relMasks[ri], false)
+		entries, pages, sl, f, err := db.gistBoundRows(rel.db, rel.tableName, sb.gist, queries, left, env, meter, plan.relMasks[ri], false)
 		if err != nil {
 			return nil, err
 		}
@@ -2563,7 +2565,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 	} else if sb != nil && sb.indexSet != nil {
 		// Merged secondary-index point-set (cost.md §3 "OR / IN-list").
 		var err error
-		if rows, nodeCount, slabs, fetches, err = db.indexKeySetRows(rel.tableName, sb.indexSet, params, outer, plan.relMasks[ri], left); err != nil {
+		if rows, nodeCount, slabs, fetches, err = db.indexKeySetRows(rel.db, rel.tableName, sb.indexSet, params, outer, plan.relMasks[ri], left); err != nil {
 			return nil, err
 		}
 	} else {

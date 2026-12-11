@@ -184,7 +184,9 @@ impl Engine {
             plan.root.units[UNIT_PAGE_READ] -= reduction;
             plan.root.units[UNIT_INDEX_FETCH] = plan.root.units[UNIT_INDEX_FETCH].min(cap);
         } else if let (Some(order), None) = (&sp.phys.index_order, bound) {
-            let index = self.index_store_scoped(rel.db.as_deref(), &order.name_key);
+            let index = self
+                .relation_snap(rel.db.as_deref(), &rel.table_name)
+                .index_store(&order.name_key);
             let index_pages =
                 estimator_clamp_pages(cap, index.node_count() as i64, index.height() as i64);
             plan.root.units[UNIT_PAGE_READ] = sat_add(index_pages, sat_mul(cap, height));
@@ -771,7 +773,9 @@ impl Engine {
             && let Some(order) = &sp.phys.index_order
         {
             let table_store = self.store_scoped(rel.db.as_deref(), &rel.table_name);
-            let index_store = self.index_store_scoped(rel.db.as_deref(), &order.name_key);
+            let index_store = self
+                .relation_snap(rel.db.as_deref(), &rel.table_name)
+                .index_store(&order.name_key);
             estimate.units[UNIT_PAGE_READ] = sat_add(
                 index_store.node_count() as i64,
                 sat_mul(estimate.rows, table_store.height() as i64),

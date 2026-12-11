@@ -225,8 +225,8 @@ rewrites are O(rows); incremental GiST COW (and demand-paging) are follow-ons (�
 A GiST index on a session-local temporary table ([temp-tables.md](temp-tables.md)) — `CREATE INDEX …
 USING gist`, or the backing index of an `EXCLUDE` constraint (either method) — is the same index: its
 leaf store is an ordinary temp index store (staged and spilled with the rest of the temp domain,
-temp-tables.md §6), and its resident R-tree lives on the session's **temp** snapshot beside it. Name
-resolution routes the tree like the store (temp first, then main), so the planner gather (§5) and the
+temp-tables.md §6), and its resident R-tree lives on the session's **temp** snapshot beside it.
+The resolved table owns both the tree and the store (temp-tables.md §8), so the planner gather (§5) and the
 exclusion probe (§7) descend it unchanged. The tree is rebuilt canonically after every statement that
 wrote the temp domain (the `main_dirty` rule of §4.1, with `temp_dirty`), and once more at commit when
 an `ON COMMIT DELETE ROWS` truncation emptied the store (temp-tables.md §5.1), so the committed temp
