@@ -224,13 +224,17 @@ func hostLiteralConst(s *scope, e *hostTypeEntry, arg exprNode) (*rExpr, error) 
 	if err != nil {
 		return nil, positionError(err, exprLocation(arg))
 	}
-	return hostConstNode(v), nil
+	if v.kind != ValHost {
+		return valueToRExpr(v), nil
+	}
+	return &rExpr{kind: reConstHost, cHost: v}, nil
 }
 
-// hostConstNode is the constant node of a value a host type's input read: a host value's reConstHost,
-// or an inline built-in's constant of its value kind (json's, jsonpath's).
+// hostConstNode is the constant node of a typed literal, a sibling's literal or a composite
+// literal's field a host type's input read: its value held as read (reConstHost), but a jsonpath's,
+// which is the compiled path's constant (reConstJsonPath) every path argument reads.
 func hostConstNode(v Value) *rExpr {
-	if v.kind != ValHost {
+	if v.kind == ValJSONPath {
 		return valueToRExpr(v)
 	}
 	return &rExpr{kind: reConstHost, cHost: v}
