@@ -51,7 +51,7 @@ import {
   typeCanonicalName,
   typeHostEntry,
 } from "./types.ts";
-import { parseHost, rtIsBytea } from "./host_type.ts";
+import { parseHost, parseTypeInput, rtIsBytea } from "./host_type.ts";
 import {
   setBoolInputHook,
   setDecimalIntervalHooks,
@@ -60,7 +60,12 @@ import {
   setJsonHooks,
   setStringInputHook,
 } from "./engine_codec.ts";
-import { hostAssignCast, hostAssignToScalar, hostLiteralConst } from "./host_resolve.ts";
+import {
+  hostAssignCast,
+  hostAssignToScalar,
+  hostLiteralConst,
+  inlineAssignable,
+} from "./host_resolve.ts";
 import { checkTextEncoding, radixDigitValue } from "./lexer.ts";
 import { hasEquality } from "./layout.ts";
 import type { ColType, Column, CompositeField, CompositeType } from "./catalog.ts";
@@ -248,6 +253,10 @@ export function adaptStringLiteralToContainer(
   // A host type reads the literal by its input (host-types.md §3).
   if (other.kind === "host") {
     const h = other.t;
+    // An inline built-in (json) reads it into its inline value (builtin-registration.md §3.6 item 5).
+    if (h.inline) {
+      return { node: valueToRExpr(atPosition(loc, () => parseTypeInput(h, text))), type: other };
+    }
     return {
       node: { kind: "constHost", value: atPosition(loc, () => parseHost(h, text)) },
       type: other,
@@ -690,12 +699,12 @@ export function ctxOf(t: ResolvedType): ScalarType | null {
   if (t.kind === "date") return "date";
   // A time sibling offers its type so a string literal parses as a time (time.md §5).
   if (t.kind === "time") return "time";
-  // A json/jsonb/jsonpath sibling offers its type so a string literal parses as that type.
-  if (t.kind === "json") return "json";
+  // A jsonb/jsonpath sibling offers its type so a string literal parses as that type.
   if (t.kind === "jsonb") return "jsonb";
   if (t.kind === "jsonpath") return "jsonpath";
-  // A preloaded type offers the scalar its family names (uuid, bytea), so a sibling literal or ARRAY[…]
-  // adapts to it as to a built-in type (host-types.md §2.2); a registered host type offers none.
+  // A preloaded type offers its scalar member, so a sibling literal or ARRAY[…] adapts to it as to a
+  // built-in type (host-types.md §2.2); a scalarless one (uuid, bytea, json) and a registered host
+  // type offer none, a sibling adopting it through the host path.
   if (t.kind === "host") return t.t.preloaded() ? t.t.scalar : null;
   return null;
 }
@@ -1002,6 +1011,8 @@ export function resolveContainerAssignTy(
     // database's catalog cast does (builtin-registration.md D12b).
     const cast = hostAssignCast(scope, node, type, colRT);
     if (cast !== null) return cast;
+    // A casts.toml assignment cast into an inline built-in (jsonb → json) converts it at store.
+    if (inlineAssignable(type, colRT)) return node;
   }
   if (colRT.kind === "host" && !containerAssignable(type, colRT)) {
     if (kind === "update") {
@@ -1130,11 +1141,6 @@ export function coerceStringLiteral(
         node: { kind: "constInterval", value: parseIntervalTypmod(s, temporal) },
         type: { kind: "interval" },
       };
-    case "json":
-      // `json '…'` / CAST('…' AS json) — validate well-formedness, store the bytes verbatim
-      // (spec/design/json.md §4); malformed → 22P02.
-      validateJson(s);
-      return { node: { kind: "constJson", value: s }, type: { kind: "json" } };
     case "jsonb":
       // `jsonb '…'` / CAST('…' AS jsonb) — parse + canonicalize (numbers→decimal, keys deduped +
       // sorted — §2); malformed → 22P02.
@@ -1267,7 +1273,11 @@ export function coerceStringToComposite(
     } else if (f.type.kind === "host") {
       // A host-typed field reads its token by the type's input (host-types.md §3).
       const he = typeHostEntry(f.type);
-      nodes.push({ kind: "constHost", value: parseHost(he, tok) });
+      nodes.push(
+        he.inline
+          ? valueToRExpr(parseTypeInput(he, tok))
+          : { kind: "constHost", value: parseHost(he, tok) },
+      );
       fieldTypes.push({ name: f.name, type: { kind: "host", t: he } });
     } else {
       const { node, type } = coerceStringLiteral(
@@ -1637,7 +1647,6 @@ export function requireBool(t: ResolvedType, msg: string): void {
     t.kind === "interval" ||
     t.kind === "date" ||
     t.kind === "time" ||
-    t.kind === "json" ||
     t.kind === "jsonb" ||
     t.kind === "jsonpath" ||
     t.kind === "range" ||

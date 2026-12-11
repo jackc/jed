@@ -100,8 +100,9 @@ pub(crate) fn resolve_json_sql_fn(
     let (rctx, ctx_ty) = resolve(scope, ctx, Some(ScalarType::Jsonb), agg, params)?;
     if !matches!(
         ctx_ty,
-        ResolvedType::Jsonb | ResolvedType::Json | ResolvedType::Text | ResolvedType::Null
-    ) {
+        ResolvedType::Jsonb | ResolvedType::Text | ResolvedType::Null
+    ) && !ctx_ty.is_json()
+    {
         return Err(EngineError::new(
             SqlState::DatatypeMismatch,
             format!(
@@ -356,7 +357,8 @@ pub(crate) fn resolve_json_passing(
         let value = match (&ty, p.format_json) {
             (ResolvedType::Host(h), true) if h.is_bytea() => r,
             (ResolvedType::Null | ResolvedType::Jsonb, _) => r,
-            (ResolvedType::Json, _) | (ResolvedType::Text, true) => cast_jsonb(r),
+            (t, _) if t.is_json() => cast_jsonb(r),
+            (ResolvedType::Text, true) => cast_jsonb(r),
             (_, true) => to_jsonb(r, ty, params),
             (
                 ResolvedType::Bool
@@ -707,7 +709,7 @@ fn coerce_json_member_verbatim(
     };
     match col_ty {
         Type::Scalar(ScalarType::Jsonb) => Ok(Value::Jsonb(json::jsonb_in(sub)?)),
-        Type::Scalar(ScalarType::Json) => {
+        t if t.is_json() => {
             if sub.starts_with('"') {
                 Ok(Value::Json(json::jsonb_out(&JsonNode::String(text))))
             } else {
@@ -734,7 +736,7 @@ pub(crate) fn coerce_json_member(
 ) -> Result<Value> {
     match col_ty {
         Type::Scalar(ScalarType::Jsonb) => Ok(Value::Jsonb(node.clone())),
-        Type::Scalar(ScalarType::Json) => Ok(Value::Json(json::jsonb_out(node))),
+        t if t.is_json() => Ok(Value::Json(json::jsonb_out(node))),
         Type::Scalar(st) => match json::node_to_text(node) {
             None => Ok(Value::Null),
             Some(text) => {

@@ -35,9 +35,11 @@ import {
   resolveFuncCall,
   resolvedToScalar,
   rexprIsConstant,
+  valueToRExpr,
 } from "./executor.ts";
 import { type HostFuncEntry, type HostFunctions, lookupCast, sigCollatable } from "./extension.ts";
 import { HostValueRun } from "./host_batch.ts";
+import { castAppliesIn, lookupPreloadedCast } from "./cast_registry.ts";
 import {
   type HostCastEntry,
   type HostGistEntry,
@@ -46,6 +48,7 @@ import {
   type HostValue,
   hostOutput,
   parseHost,
+  parseTypeInput,
   preloadedNamed,
   sameSig,
   setBuiltinOperatorAcceptsHook,
@@ -152,8 +155,6 @@ export function sigOfResolved(t: ResolvedType): HostSig | null {
   switch (t.kind) {
     case "host":
       return t.t.scalar ?? t.t;
-    case "json":
-      return "json";
     case "jsonb":
       return "jsonb";
     case "jsonpath":
@@ -489,14 +490,39 @@ export function hostExactSigMatch(
   return null;
 }
 
-// hostLiteralConst reads a bare string literal as a host type's input (a host-type constant).
+// hostLiteralConst reads a bare string literal as a host type's input (a host-type constant). A
+// scalarless inline built-in's value (json's) is the constant of its inline kind.
 export function hostLiteralConst(e: HostTypeEntry, arg: Expr): RExpr {
   if (arg.kind !== "literal" || arg.literal.kind !== "text") {
     throw new Error("hostLiteralConst over a non-literal");
   }
   const text = arg.literal.text;
+  if (e.inline) {
+    return valueToRExpr(atPosition(exprLocation(arg), () => parseTypeInput(e, text)));
+  }
   return { kind: "constHost", value: atPosition(exprLocation(arg), () => parseHost(e, text)) };
 }
+
+// resolveAdopting resolves e with t as its context, a slot's or a sibling's: a scalar's is resolve's
+// hint; for a type with no scalar member (json, builtin-registration.md §3.6 item 5) an unknown-typed
+// operand adopts the type as the host path adopts it — a bare string literal read by its input, a
+// bare $N typed as it — and any other operand resolves with no context.
+export function resolveAdopting(
+  scope: Scope,
+  e: Expr,
+  t: HostSig,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  if (!sigIsHost(t)) return resolve(scope, e, t, ag, params);
+  if (e.kind === "literal" && e.literal.kind === "text") {
+    return { node: hostLiteralConst(t, e), type: sigResolved(t) };
+  }
+  if (e.kind === "param") return adoptUnknownArg(scope, e, sigColType(t), NULL_NODE, params);
+  return resolve(scope, e, null, ag, params);
+}
+
+const NULL_NODE: RExpr = { kind: "constNull" };
 
 // adoptHostSlot types an unknown-typed argument (a bare string literal when literal, else a bare $N
 // or NULL) as slot.
@@ -1347,6 +1373,10 @@ function resolveCastToHost(
   }
   const r = resolve(scope, inner, null, ag, params);
   const ity = r.type;
+  if (ity.kind === "host" && ity.t === h && h.inline) {
+    // An inline built-in's identity cast keeps its node, as a scalar's does (its cost).
+    return { node: inlineCastNode(h, r.node), type: target };
+  }
   if (ity.kind === "null" || (ity.kind === "host" && ity.t.name === h.name)) {
     return { node: r.node, type: target };
   }
@@ -1357,6 +1387,16 @@ function resolveCastToHost(
       noteHostCall(params, reg, hc.fn);
       return { node: hostCastNode(reg, hc, r.node), type: target };
     }
+  }
+  if (h.inline) {
+    // A built-in type with no scalar member whose values are inline (json): casts.toml's casts into
+    // it (text, bpchar, jsonb → json) are I/O casts (castIntoEntry, json.md §6.1); any other source
+    // is jed's forbidden-cast 42804 (PG reports 42846 — a documented divergence).
+    if (src !== null && lookupPreloadedCast(src, h) !== null) {
+      return { node: inlineCastNode(h, r.node), type: target };
+    }
+    if (ity.kind === "enum") throw enumCastError(ity, h.name);
+    throw typeError(`cannot cast type ${rtName(ity)} to ${h.name}`);
   }
   if (ity.kind === "text" || ity.kind === "bpchar") {
     return { node: { kind: "compositeCast", to: hostColType(h), operand: r.node }, type: target };
@@ -1386,6 +1426,20 @@ function resolveCastToHost(
   // No cast to the host type: jed's forbidden-cast 42804, as for a built-in target
   // (layout-classes.md §13.1).
   throw typeError(`cannot cast ${rtName(ity)} to ${h.name}`);
+}
+
+// inlineCastNode is a cast of operand into h, a built-in type with no scalar member whose values are
+// inline (json): its target is the entry (castIntoEntry), and `target` its class's carrier.
+function inlineCastNode(h: HostTypeEntry, operand: RExpr): RExpr {
+  return {
+    kind: "cast",
+    target: h.carrier,
+    typmod: null,
+    varcharLen: null,
+    temporal: null,
+    operand,
+    to: h,
+  };
 }
 
 // resolveHostCast resolves a CAST whose target or operand is a host type (host-types.md §5): null
@@ -1700,6 +1754,18 @@ export function convertMembershipValues(
 
 // HostStoreCastAt is a registered assignment cast applied to one source column of INSERT … SELECT.
 export type HostStoreCastAt = { pos: number; cast: HostCastEntry };
+
+// inlineAssignable reports a value of type from assignable to to, a built-in type with no scalar
+// member whose values are inline (json), by a casts.toml assignment or implicit cast (jsonb → json,
+// json.md §6.1): the value is assigned as is and the store converts it (storeInline), unmetered, as
+// the store converts any assigned value.
+export function inlineAssignable(from: ResolvedType, to: ResolvedType): boolean {
+  if (to.kind !== "host" || !to.t.inline || to.t.scalar !== null) return false;
+  const src = sigOfResolved(from);
+  if (src === null) return false;
+  const c = lookupPreloadedCast(src, to.t);
+  return c !== null && castAppliesIn(c, "assignment");
+}
 
 // hostStoreCast returns the registered assignment-or-implicit cast storing a value of type from into
 // a slot of type to, when they differ and at least one is a host type; null otherwise.

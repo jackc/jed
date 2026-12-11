@@ -58,9 +58,6 @@ pub(crate) enum ResolvedType {
     /// of the same element. The element is always one of the six scalar subtypes. Boxed to keep the
     /// scalar `ResolvedType` small.
     Range(Box<ResolvedType>),
-    /// The `json` family (verbatim text — spec/design/json.md §4). NOT comparable (PG ships no
-    /// btree/hash opclass — §5): a comparison/ORDER BY/DISTINCT on json resolves to 42883.
-    Json,
     /// The `jsonb` family (canonical binary — spec/design/json.md §2). Comparable with itself by
     /// PG's total btree order (§5).
     Jsonb,
@@ -114,6 +111,18 @@ impl ResolvedType {
         matches!(self, ResolvedType::Host(h) if h.is_bytea())
     }
 
+    /// The `json` type, its preloaded entry (builtin-registration.md §3.6 item 5): verbatim text
+    /// (json.md §4), NOT comparable (PG ships no btree/hash opclass — §5), so a comparison, `ORDER
+    /// BY` or `DISTINCT` on json resolves to 42883.
+    pub(crate) fn json() -> ResolvedType {
+        ResolvedType::Host(crate::host_type::json_entry().clone())
+    }
+
+    /// Whether this is the `json` type ([`ResolvedType::json`]).
+    pub(crate) fn is_json(&self) -> bool {
+        matches!(self, ResolvedType::Host(h) if h.is_json())
+    }
+
     /// Whether a `timestamptz` occurs anywhere in this type — itself, an array element, a composite
     /// field, or a range subtype, at any depth. Rendering such a value to text reads the session zone
     /// (timezones.md §9.5).
@@ -164,7 +173,6 @@ impl ResolvedType {
             ResolvedType::Null => "unknown".to_string(),
             ResolvedType::Composite(c) => c.name.clone().unwrap_or_else(|| "record".to_string()),
             ResolvedType::Array(elem) => format!("{}[]", elem.type_name()),
-            ResolvedType::Json => "json".to_string(),
             ResolvedType::JsonPath => "jsonpath".to_string(),
             ResolvedType::Jsonb => "jsonb".to_string(),
             ResolvedType::Enum(e) => e.name.clone(),
@@ -185,8 +193,8 @@ impl ResolvedType {
     /// (decimal→int is explicit-CAST only), text only to text (a text-typed expression never
     /// becomes a bytea/datetime value without a CAST, as in PostgreSQL; a bare string literal
     /// adapts before this gate — at resolve, or via [`string_literal_adapts_to`] for an
-    /// `INSERT ... SELECT` projection), boolean→boolean, bytea→bytea, JSON identities plus the
-    /// assignment-only jsonb→json rendering cast, a timestamp only to a timestamp
+    /// `INSERT ... SELECT` projection), boolean→boolean, bytea→bytea, the jsonb and jsonpath
+    /// identities (a json column is its entry's: `inline_assignable`), a timestamp only to a timestamp
     /// column and a timestamptz only to a timestamptz column (the two never cross — they do not
     /// even compare, timestamp.md), and a NULL-typed projection to any column (a NOT NULL target
     /// then traps 23502 per row). A non-assignable pair is a 42804.
@@ -213,8 +221,7 @@ impl ResolvedType {
             ResolvedType::Bool => col_ty.is_bool(),
             // text and bpchar assign to each other (the implicit casts, bpchar.md §6).
             ResolvedType::Text | ResolvedType::Bpchar => col_ty.is_text_like(),
-            ResolvedType::Json => col_ty.is_json(),
-            ResolvedType::Jsonb => col_ty.is_jsonb() || col_ty.is_json(),
+            ResolvedType::Jsonb => col_ty.is_jsonb(),
             // A jsonpath assigns only to a jsonpath column (jsonpath.md §1, format v75).
             ResolvedType::JsonPath => col_ty.is_jsonpath(),
             ResolvedType::Timestamp => col_ty.is_timestamp(),

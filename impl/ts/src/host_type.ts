@@ -39,6 +39,7 @@ import {
   type EngineCodec,
   engineCodecNamed,
   hostCodecError,
+  type InlineValueKind,
   type PreloadedDecimalIO,
   type PreloadedFloatIO,
   type PreloadedIntervalIO,
@@ -367,6 +368,8 @@ export type Preload = {
   // alone (builtin-registration.md §3.6 item 5).
   scalar: ScalarType | null;
   inline?: boolean;
+  // The value kind its codec names for an inline-only type (EngineCodec.valueKind).
+  valueKind?: InlineValueKind;
   typmod?: PreloadedTypmod;
 };
 
@@ -445,6 +448,9 @@ export class HostTypeEntry {
   // same class), so they have no API type.
   readonly stringInput: ((text: string) => string) | null;
   readonly stringOutput: ((v: string) => string) | null;
+  // valueKind is an inline-only preloaded type's value kind, its codec's ("text", "bpchar", "json",
+  // "jsonpath", "jsonb"); null for every other entry.
+  readonly valueKind: InlineValueKind | null;
   // The preloaded jsonb's input and output (layout-classes.md §13.7 7j; null otherwise): its values
   // stay inline ({kind: "jsonb"}), and no host type claims the class, so they have no API type.
   readonly jsonbInput: ((text: string) => JsonNode) | null;
@@ -566,6 +572,7 @@ export class HostTypeEntry {
     this.dirFlags = preload === null ? 0 : preloadedDirFlags(name);
     this.typmodPacking = preload?.typmod ?? null;
     this.inline = preload?.inline === true;
+    this.valueKind = preload?.valueKind ?? null;
     this.kind = layout.kind;
     this.key = key;
     this.customKey = layout.kind === HOST_KIND_CUSTOM_KEY;
@@ -640,6 +647,12 @@ export class HostTypeEntry {
     return this.isPreloaded;
   }
 
+  // scalarMember reports a built-in type with a scalar member, which every scalar accessor reads (a
+  // role type, and each built-in not yet retired; builtin-registration.md §3.6 item 5).
+  scalarMember(): boolean {
+    return this.isPreloaded && this.scalar !== null;
+  }
+
   // typmodOf is the reference typmod of a preloaded type's use declared with tm (layout-classes.md
   // §13.8 item 5): −1 for a type that takes none.
   typmodOf(tm: TypmodParts): number {
@@ -668,8 +681,9 @@ export class HostTypeEntry {
       this.preloaded()
         ? {
             family: this.family,
-            scalar: this.scalar!,
+            scalar: this.scalar,
             inline: this.inline,
+            ...(this.valueKind !== null ? { valueKind: this.valueKind } : {}),
             ...(this.typmodPacking !== null ? { typmod: this.typmodPacking } : {}),
           }
         : null,
@@ -905,6 +919,11 @@ export const BYTEA_HOST: HostTypeEntry = builtinEntry("bytea");
 // BYTEA_RT is bytea's resolved type: the preloaded host type.
 export const BYTEA_RT: ResolvedType = { kind: "host", t: BYTEA_HOST };
 
+// rtIsJson reports the resolved json type: its preloaded entry (builtin-registration.md §3.6 item 5).
+export function rtIsJson(t: ResolvedType): boolean {
+  return t.kind === "host" && t.t === JSON_HOST;
+}
+
 // I16_HOST, I32_HOST and I64_HOST are the preloaded integers (layout-classes.md §13.7 7b,
 // host-types.md §2.2), of classes int16, int32 and int64, persisted as stable type codes 1, 2 and 3.
 // Their values stay inline ({kind: "int"}), so no value carries one, and their resolved type stays
@@ -954,6 +973,10 @@ export const JSON_HOST: HostTypeEntry = builtinEntry("json");
 export const JSONB_HOST: HostTypeEntry = builtinEntry("jsonb");
 export const JSONPATH_HOST: HostTypeEntry = builtinEntry("jsonpath");
 
+// JSON_RT is json's resolved type: its preloaded entry, as uuid's and bytea's are (json has no scalar
+// member, builtin-registration.md §3.6 item 5).
+export const JSON_RT: ResolvedType = { kind: "host", t: JSON_HOST };
+
 // registerBuiltins registers jed's own scalar types through the host-type registration path, as a
 // host registers its own (builtin-registration.md §2, §3.6, D6): the role types first, then every
 // other built-in type, each group in scalars.toml order, under the reserved empty component, which
@@ -982,7 +1005,7 @@ function registerReservedTier(reg: HostRegistration, t: ReservedTier): void {
 }
 
 // preloadedOfScalar is the preloaded type the catalog family of scalar s names (every built-in
-// scalar's inline entry for its own), or null. uuid and bytea have no scalar member
+// scalar's inline entry for its own), or null. uuid, bytea and json have no scalar member
 // (builtin-registration.md §3.6 item 5).
 export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   switch (s) {
@@ -1014,8 +1037,6 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
       return DECIMAL_HOST;
     case "interval":
       return INTERVAL_HOST;
-    case "json":
-      return JSON_HOST;
     case "jsonb":
       return JSONB_HOST;
     case "jsonpath":
@@ -1025,12 +1046,12 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   }
 }
 
-// preloadedNamed is the built-in type named name that has no scalar member (uuid, bytea:
-// builtin-registration.md §3.6 item 5; its canonical name, neither has an alias), or null: such a
-// type is its registered entry alone, its values host bodies, and every place a built-in type name
-// resolves reads it as that entry. Every other built-in type (the integers, the temporal types,
-// boolean, the floats, the string types, decimal, interval and the json types) is named through
-// scalarTypeFromName (its aliases included) and answers as the built-in scalar there.
+// preloadedNamed is the built-in type named name that has no scalar member (uuid, bytea, json:
+// builtin-registration.md §3.6 item 5; its canonical name, none has an alias), or null: such a type
+// is its registered entry alone, and every place a built-in type name resolves reads it as that
+// entry. Every other built-in type (the integers, the temporal types, boolean, the floats, the
+// string types, decimal, interval, jsonb and jsonpath) is named through scalarTypeFromName (its
+// aliases included) and answers as the built-in scalar there.
 export function preloadedNamed(name: string): HostTypeEntry | null {
   for (const b of BUILTIN_TYPES) {
     const e = b.entry;
@@ -1039,7 +1060,7 @@ export function preloadedNamed(name: string): HostTypeEntry | null {
   return null;
 }
 
-// scalarlessBuiltins is every built-in type with no scalar member (uuid, bytea), in scalars.toml
+// scalarlessBuiltins is every built-in type with no scalar member (uuid, bytea, json), in scalars.toml
 // order (builtin-registration.md §3.6 item 5).
 export function scalarlessBuiltins(): HostTypeEntry[] {
   const out: HostTypeEntry[] = [];
@@ -1066,7 +1087,7 @@ export function builtinSigNamed(name: string): HostSig | undefined {
 }
 
 // familyEntryOf is the entry of the built-in type with no scalar member whose catalog family is
-// family (uuid's, bytea's), or null: the type a slot of that family names is the entry alone
+// family (uuid's, bytea's, json's), or null: the type a slot of that family names is the entry alone
 // (builtin-registration.md §3.6 item 5).
 export function familyEntryOf(family: string): HostTypeEntry | null {
   for (const b of BUILTIN_TYPES) {
@@ -1074,6 +1095,25 @@ export function familyEntryOf(family: string): HostTypeEntry | null {
     if (e !== null && e.scalar === null && e.family === family) return e;
   }
   return null;
+}
+
+// inlineEntryOf is the built-in type whose inline-only value kind v's is ({kind: "jsonb"}'s jsonb,
+// {kind: "json"}'s json, …), null for any other value.
+export function inlineEntryOf(v: Value): HostTypeEntry | null {
+  for (const b of BUILTIN_TYPES) {
+    const e = b.entry;
+    if (e !== null && e.valueKind !== null && e.valueKind === v.kind) return e;
+  }
+  return null;
+}
+
+// inlineValueText is the output of v, a value of e's inline kind (inlineEntryOf): its codec's.
+export function inlineValueText(e: HostTypeEntry, v: Value): string {
+  if (v.kind === "jsonb") return e.jsonbOutput!(v.node);
+  if (v.kind === "text" || v.kind === "bpchar" || v.kind === "json" || v.kind === "jsonpath") {
+    return e.stringOutput!(v.text);
+  }
+  throw new Error(`BUG: inlineValueText over a ${v.kind} value`);
 }
 
 // byteaHostValue is a value of the preloaded bytea type over body (taken, not copied): the engine's
@@ -1348,6 +1388,23 @@ export function hostValueOf(e: HostTypeEntry, body: Uint8Array): HostValue {
   return { kind: "host", type: e.name, body, entry: e };
 }
 
+// STORED_UTF8 decodes a stored inline body, rejecting an invalid sequence.
+const STORED_UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+// storedHostValue is a host value built from a body read from storage: a string-valued inline type's
+// body (json's) is its value of its inline kind, UTF-8 checked as the scalar codec checked it (XX001,
+// format.md *Value codec*; builtin-registration.md §3.6 item 5); any other's is hostValueOf's.
+export function storedHostValue(e: HostTypeEntry, body: Uint8Array): Value {
+  if (e.stringInput === null) return hostValueOf(e, body);
+  let text: string;
+  try {
+    text = STORED_UTF8.decode(body);
+  } catch {
+    throw engineError("data_corrupted", `non-UTF-8 ${e.name} value`);
+  }
+  return { kind: e.valueKind, text } as Value;
+}
+
 // hostIntValueOf builds a value of an integer-class host type: the integer, as an i64's is, and the
 // entry.
 export function hostIntValueOf(e: HostTypeEntry, n: bigint): HostValue {
@@ -1619,19 +1676,13 @@ export function parseTypeInput(e: HostTypeEntry, text: string): Value {
     return e.scalar === "f32" ? { kind: "f32", value: Math.fround(f) } : { kind: "f64", value: f };
   }
   if (e.stringInput !== null) {
-    // A preloaded string-valued type's value is its own scalar's, never a body (layout-classes.md
-    // §13.7 7g, 7j): bytea shares the class, text, bpchar, json and jsonpath do not share its form.
-    const s = e.stringInput(text);
-    switch (e.scalar) {
-      case "bpchar":
-        return { kind: "bpchar", text: s };
-      case "json":
-        return { kind: "json", text: s };
-      case "jsonpath":
-        return { kind: "jsonpath", text: s };
-      default:
-        return { kind: "text", text: s };
-    }
+    // A preloaded string-valued type's value is its inline value of its codec's kind, never a body
+    // (layout-classes.md §13.7 7g, 7j): bytea shares the class, text, bpchar, json and jsonpath do
+    // not share its form.
+    return {
+      kind: e.valueKind as "text" | "bpchar" | "json" | "jsonpath",
+      text: e.stringInput(text),
+    };
   }
   // The preloaded jsonb's value is its own scalar's, never a host value (layout-classes.md §13.7
   // 7j); no host type claims the class.
@@ -2004,9 +2055,11 @@ function newEntry(
     {
       family: row.family,
       scalar,
-      // A built-in type with a scalar member keeps its inline value form and its scalar; one with
-      // none (uuid, bytea) is its entry alone, its values host bodies (§3.6 item 5).
-      inline: scalar !== null,
+      // A built-in type with a scalar member keeps its inline value form and its scalar. One with
+      // none is its entry alone (§3.6 item 5): its values are host bodies (uuid, bytea), or keep the
+      // inline value form its codec gives them (json's {kind: "json"}), which no host form shares.
+      inline: scalar !== null || codec.valueKind !== null,
+      ...(codec.valueKind !== null ? { valueKind: codec.valueKind } : {}),
       ...(codec.typmod !== null ? { typmod: codec.typmod } : {}),
     },
     key,

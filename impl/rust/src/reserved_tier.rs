@@ -1270,7 +1270,7 @@ mod tests {
                     compact: true,
                     strict: true,
                 },
-                ResolvedType::Json,
+                ResolvedType::json(),
             ),
         ];
         for (desc, arg, plan, res) in &cases {
@@ -1417,7 +1417,7 @@ mod tests {
                     json: true,
                     unique: false,
                 },
-                ResolvedType::Json,
+                ResolvedType::json(),
             ),
             (
                 "jsonb_object_agg_unique",

@@ -16,8 +16,8 @@ use crate::format::type_directory::{
 };
 use crate::host_type::{
     DecimalInput, DecimalOutput, FloatInput, FloatOutput, HostBoolInput, HostBoolOutput,
-    HostIntInput, HostIntOutput, HostTypeInput, HostTypeOutput, IntervalInput, IntervalOutput,
-    JsonbInput, JsonbOutput, StringInput, StringOutput, WidthOfTypmod,
+    HostIntInput, HostIntOutput, HostTypeInput, HostTypeOutput, InlineKind, IntervalInput,
+    IntervalOutput, JsonbInput, JsonbOutput, StringInput, StringOutput, WidthOfTypmod,
 };
 use crate::kernels_gen::{ENGINE_CODEC_ROWS, EngineCodecRow};
 use crate::sqlstate::SqlState;
@@ -41,6 +41,11 @@ pub(crate) struct EngineCodec {
     pub(crate) float_output: Option<FloatOutput>,
     pub(crate) string_input: Option<StringInput>,
     pub(crate) string_output: Option<StringOutput>,
+    /// The value kind an inline-only codec's values take (text, bpchar, json and jsonpath for the
+    /// string-valued ones, jsonb): its inline value form, which the type's values keep, a
+    /// string-valued one's held and stored as the varbytes class's body (layout-classes.md §13.7 7g,
+    /// 7j; builtin-registration.md §3.6 item 5).
+    pub(crate) value_kind: Option<InlineKind>,
     pub(crate) jsonb_input: Option<JsonbInput>,
     pub(crate) jsonb_output: Option<JsonbOutput>,
     pub(crate) decimal_input: Option<DecimalInput>,
@@ -122,6 +127,7 @@ fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
         float_output: None,
         string_input: None,
         string_output: None,
+        value_kind: None,
         jsonb_input: None,
         jsonb_output: None,
         decimal_input: None,
@@ -164,6 +170,11 @@ fn bind_codec_code(c: &mut EngineCodec) {
                 crate::executor::decode_utf8_text(text.as_bytes())
             }));
             c.string_output = Some(Arc::new(|v: &str| v.to_string()));
+            c.value_kind = Some(if c.row.name == "bpchar_io" {
+                InlineKind::Bpchar
+            } else {
+                InlineKind::Text
+            });
         }
         "decimal_io" => {
             // numeric_in with the value caps of an unconstrained numeric (decimal.md §6);
@@ -234,10 +245,12 @@ fn bind_codec_code(c: &mut EngineCodec) {
                 Ok(text.to_string())
             }));
             c.string_output = Some(Arc::new(|v: &str| v.to_string()));
+            c.value_kind = Some(InlineKind::Json);
         }
         "jsonb_io" => {
             c.jsonb_input = Some(Arc::new(crate::json::jsonb_in));
             c.jsonb_output = Some(Arc::new(crate::json::jsonb_out));
+            c.value_kind = Some(InlineKind::Jsonb);
         }
         "jsonpath_io" => {
             // jsonpath_in compiles under the ASCII casing table (the type-level input reads no
@@ -246,6 +259,7 @@ fn bind_codec_code(c: &mut EngineCodec) {
                 Ok(crate::jsonpath::JsonPath::compile(text, None)?.render())
             }));
             c.string_output = Some(Arc::new(|v: &str| v.to_string()));
+            c.value_kind = Some(InlineKind::JsonPath);
         }
         _ => {}
     }

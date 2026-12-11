@@ -185,6 +185,7 @@ import {
   hostCarrier,
   hostIntValueOf,
   hostValueOf,
+  storedHostValue,
   MISSING_HOST_GIST,
   NO_TYPMOD_PARTS,
   type TypmodParts,
@@ -265,7 +266,6 @@ import {
   isDate,
   isTime,
   isBytesCarrier,
-  isJson,
   isJsonb,
   isJsonPath,
   rangeT,
@@ -311,7 +311,6 @@ import {
   timestampValue,
   timestamptzValue,
   timeValue,
-  jsonValue,
   jsonbValue,
   jsonPathValue,
 } from "./value.ts";
@@ -3758,7 +3757,12 @@ function valueFromPayload(ty: ColType, payload: Uint8Array): Value {
   // An enum is never spillable (enum.md §4), so it is never stored external.
   if (ty.kind === "enum") throw engineError("data_corrupted", "an enum value was stored external");
   // A host value's body is a bytea's (host-types.md §8).
-  if (ty.host !== undefined) return hostValueOf(ty.host, payload.slice());
+  if (ty.host !== undefined) {
+    // A string-valued inline type's body (json's) decodes in place; any other is copied.
+    return ty.host.stringInput !== null
+      ? storedHostValue(ty.host, payload)
+      : hostValueOf(ty.host, payload.slice());
+  }
   const s = ty.scalar;
   if (isTextLike(s)) {
     let str: string;
@@ -3770,13 +3774,6 @@ function valueFromPayload(ty: ColType, payload: Uint8Array): Value {
     return isBpchar(s) ? bpcharValue(str) : textValue(str);
   }
   if (isVarbytesCarrier(s)) return byteaValue(payload.slice());
-  if (isJson(s)) {
-    try {
-      return jsonValue(UTF8_DECODE.decode(payload));
-    } catch {
-      throw engineError("data_corrupted", "non-UTF-8 json value");
-    }
-  }
   if (isJsonPath(s)) {
     // A stored jsonpath is its canonical text, UTF-8 checked and not compiled (jsonpath.md §1).
     try {
@@ -4721,11 +4718,13 @@ function statisticsDistributionEligible(type: Type): boolean {
     type.kind === "range" ||
     // An enum keys its facts by sort key (statistics.md §4.1, enum.md §6).
     type.kind === "enum" ||
-    // A host type's facts are its bodies' bytea facts (host-types.md §8).
-    type.kind === "host" ||
+    // A host type's facts are its bodies' bytea facts (host-types.md §8), except a built-in with no
+    // scalar member whose inline values have no equality (json, builtin-registration.md §3.6 item
+    // 5), which has no key, as its scalar had none.
+    (type.kind === "host" && !(type.entry?.inline && !type.entry.comparable)) ||
     // Not a scalar without an equality (json, jsonpath: layout-classes.md §13.3 item 4), and not
     // jsonb, which has an equality and no distribution form yet — kept by name (§13.7 7j item 3).
-    (hasEquality(type.scalar) && type.scalar !== "jsonb")
+    (type.kind === "scalar" && hasEquality(type.scalar) && type.scalar !== "jsonb")
   );
 }
 
@@ -11579,6 +11578,13 @@ function readHostInline(
     if (mode === "skip") return nullValue();
     return hostValueOf(e, b.slice());
   }
+  // A string-valued inline type's body (json's): its inline value, UTF-8 checked, read in place.
+  if (e.stringInput !== null) {
+    const n = readU16(buf, cur);
+    const bytes = take(buf, cur, n);
+    if (mode === "skip") return nullValue(); // skip: no decode, no UTF-8 validation
+    return storedHostValue(e, bytes);
+  }
   // varbytes: a bytea body, under e.
   const v = readByteaBody(buf, cur, mode);
   return v.kind === "host" ? hostValueOf(e, v.body!) : v;
@@ -11750,23 +11756,19 @@ function readInlineScalar(ty: ScalarType, buf: Uint8Array, cur: Cursor, mode: De
   }
   if (ty === "decimal") return decodeDecimalBody(buf, cur, mode);
   if (isVarbytesCarrier(ty)) return readByteaBody(buf, cur, mode);
-  if (isJson(ty) || isJsonPath(ty)) {
-    // json: verbatim text, length-prefixed exactly like text (spec/design/json.md §4); jsonpath: its
-    // canonical text in the same form, UTF-8 checked and not compiled (jsonpath.md §1).
+  if (isJsonPath(ty)) {
+    // jsonpath: its canonical text, length-prefixed exactly like text, UTF-8 checked and not
+    // compiled (jsonpath.md §1).
     const n = readU16(buf, cur);
     const bytes = take(buf, cur, n);
     if (mode === "skip") return nullValue(); // skip: no decode, no UTF-8 validation
-    const path = isJsonPath(ty);
     let str: string;
     try {
       str = UTF8_DECODE.decode(bytes);
     } catch {
-      throw engineError(
-        "data_corrupted",
-        path ? "non-UTF-8 jsonpath value" : "non-UTF-8 json value",
-      );
+      throw engineError("data_corrupted", "non-UTF-8 jsonpath value");
     }
-    return path ? jsonPathValue(str) : jsonValue(str);
+    return jsonPathValue(str);
   }
   if (isJsonb(ty)) {
     // jsonb: the self-delimiting tagged-node tree (spec/design/json.md §2).

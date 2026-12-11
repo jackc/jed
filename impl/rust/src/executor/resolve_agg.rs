@@ -561,7 +561,7 @@ pub(crate) fn arg_family(t: &ResolvedType) -> Option<&'static str> {
         ResolvedType::Date => Some("date"),
         ResolvedType::Time => Some("time"),
         ResolvedType::Interval => Some("interval"),
-        ResolvedType::Json => Some("json"),
+        ResolvedType::Host(h) if h.is_json() => Some("json"),
         ResolvedType::JsonPath => Some("jsonpath"),
         ResolvedType::Jsonb => Some("jsonb"),
         ResolvedType::Null => None,
@@ -635,7 +635,6 @@ pub(crate) fn family_param_scalar(family: &str) -> Option<ScalarType> {
         "timestamp" => ScalarType::Timestamp,
         "timestamptz" => ScalarType::Timestamptz,
         "interval" => ScalarType::Interval,
-        "json" => ScalarType::Json,
         "jsonb" => ScalarType::Jsonb,
         "jsonpath" => ScalarType::JsonPath,
         _ => return None,
@@ -718,7 +717,6 @@ pub(crate) fn resolved_to_scalar(t: &ResolvedType) -> Option<ScalarType> {
         | ResolvedType::Range(_)
         | ResolvedType::Enum(_)
         | ResolvedType::Host(_)
-        | ResolvedType::Json
         | ResolvedType::Jsonb
         | ResolvedType::JsonPath
         | ResolvedType::Null => return None,
@@ -970,7 +968,6 @@ pub(crate) fn elem_scalar_hint(t: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Date => Some(ScalarType::Date),
         ResolvedType::Time => Some(ScalarType::Time),
         ResolvedType::Interval => Some(ScalarType::Interval),
-        ResolvedType::Json => Some(ScalarType::Json),
         ResolvedType::JsonPath => Some(ScalarType::JsonPath),
         ResolvedType::Jsonb => Some(ScalarType::Jsonb),
         ResolvedType::Null

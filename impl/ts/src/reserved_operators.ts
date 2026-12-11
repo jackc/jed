@@ -223,16 +223,20 @@ export interface OperatorMemo {
   readonly asWritten: boolean;
 }
 
-// memoSig is the memo key of an operand of type ty when it is a built-in scalar type (a typed
-// operand of a scalar or preloaded type, a typmod aside, which an operator's choice never reads: the
-// answer runs the operands as written or at the operator's own types), else null: an unknown operand,
-// a host-registered type, an enum, an array, a range or a composite (whose answer reads more than its
-// scalar) is not memoized. The reserved operators are process-wide and immutable, so the answer is a
-// pure function of the key; a host operator of the symbol is ranked after them, outside the memo.
+// memoSig is the memo key of an operand of type ty when it is a built-in type (a typed operand of a
+// scalar or preloaded type, a typmod aside, which an operator's choice never reads: the answer runs
+// the operands as written or at the operator's own types) — its scalar, or the entry's name for a
+// built-in with no scalar member (uuid, bytea, json: builtin-registration.md §3.6 item 5), which no
+// scalar's name is — else null: an unknown operand, a host-registered type, an enum, an array, a
+// range or a composite (whose answer reads more than its scalar) is not memoized. The reserved
+// operators are process-wide and immutable, so the answer is a pure function of the key; a host
+// operator of the symbol is ranked after them, outside the memo.
 function memoSig(ty: ResolvedType): string | null {
   if (ty.kind === "null") return null;
   const s = sigOfResolved(ty);
-  return typeof s === "string" ? s : null;
+  if (s === null) return null;
+  if (typeof s === "string") return s;
+  return s.preloaded() ? s.name : null;
 }
 
 // memoChoice restates memoized answer m over the operands lt and rt.

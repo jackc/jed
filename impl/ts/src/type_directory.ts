@@ -640,7 +640,7 @@ export class TypeDirLoad {
       if (s.componentId === "" && s.entry.unavailable !== "") throw s.entry.unavailableErr();
       throw corrupt("a range element that is not a range subtype");
     }
-    if (tm !== -1 || !s.entry.inline)
+    if (tm !== -1 || !s.entry.scalarMember())
       throw corrupt("a range element with a type modifier or of no range subtype");
     return s.entry.scalar!;
   }
@@ -652,7 +652,7 @@ export class TypeDirLoad {
     if (rdU8(buf, cur) !== TYPE_REF_SCALAR) throw corrupt("invalid host-dep type reference");
     const { s, tm } = this.readSlot(buf, cur);
     if (tm !== -1) throw corrupt("a type modifier in a function signature");
-    // A scalarless built-in (uuid, bytea) is its entry (builtin-registration.md §3.6 item 5).
+    // A scalarless built-in (uuid, bytea, json) is its entry (builtin-registration.md §3.6 item 5).
     if (s.preloaded) return s.entry.scalar ?? s.entry;
     return placeholderEntry(
       s.name,

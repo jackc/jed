@@ -1569,6 +1569,10 @@ export function valueMatchesResult(v: Value, sig: HostSig): boolean {
   // have no scalar member (builtin-registration.md §3.6 item 5).
   if (v.kind === "uuid") return sig === UUID_HOST;
   if (v.kind === "bytea") return sig === BYTEA_HOST;
+  if (sigIsHost(sig) && sig.inline && sig.scalar === null) {
+    // A scalarless string-valued built-in (json): a value of its inline kind.
+    return v.kind === "null" || v.kind === sig.valueKind;
+  }
   if (sigIsHost(sig) || v.kind === "host") {
     return v.kind === "null" || (v.kind === "host" && sigIsHost(sig) && v.type === sig.name);
   }
@@ -1600,8 +1604,6 @@ export function valueMatchesResult(v: Value, sig: HostSig): boolean {
       return ty === "time";
     case "interval":
       return ty === "interval";
-    case "json":
-      return ty === "json";
     case "jsonb":
       return ty === "jsonb";
     case "jsonpath":

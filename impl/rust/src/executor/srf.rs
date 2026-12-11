@@ -205,22 +205,28 @@ impl Engine {
         if args.len() != 1 {
             return Err(no_func_overload(name));
         }
-        let want = if jsonb {
-            ScalarType::Jsonb
+        let (rarg, t) = if jsonb {
+            resolve(
+                arg_scope,
+                &args[0],
+                Some(ScalarType::Jsonb),
+                &mut AggCtx::Forbidden,
+                ptypes,
+            )?
         } else {
-            ScalarType::Json
+            // json is its entry (builtin-registration.md §3.6 item 5): adopted on the host path.
+            resolve_adopting_entry(
+                arg_scope,
+                &args[0],
+                crate::host_type::json_entry(),
+                &mut AggCtx::Forbidden,
+                ptypes,
+            )?
         };
-        let (rarg, t) = resolve(
-            arg_scope,
-            &args[0],
-            Some(want),
-            &mut AggCtx::Forbidden,
-            ptypes,
-        )?;
         let ok = matches!(
             (&t, jsonb),
-            (ResolvedType::Jsonb, true) | (ResolvedType::Json, false) | (ResolvedType::Null, _)
-        );
+            (ResolvedType::Jsonb, true) | (ResolvedType::Null, _)
+        ) || (!jsonb && t.is_json());
         if !ok {
             return Err(no_func_overload(name));
         }
@@ -243,10 +249,20 @@ impl Engine {
                     "a composite/array column in a record column-definition list is not supported yet",
                 ));
             }
-            let (st, tm) = resolve_type_and_typmod(&d.type_name, &d.type_mod)?;
+            // json, a built-in with no scalar member (builtin-registration.md §3.6 item 5), is its
+            // entry.
+            let (ty, tm) = match crate::host_type::scalarless_builtin_named(&d.type_name) {
+                Some(e) if e.inline_scalarless().is_some() => {
+                    resolve_builtin_decl(&d.type_name, &d.type_mod)?
+                }
+                _ => {
+                    let (st, tm) = resolve_type_and_typmod(&d.type_name, &d.type_mod)?;
+                    (Type::Scalar(st), tm)
+                }
+            };
             columns.push(Column {
                 name: d.name.clone(),
-                ty: Type::Scalar(st),
+                ty,
                 decimal: tm.decimal,
                 varchar_len: tm.varchar_len,
                 temporal: tm.temporal,
@@ -352,22 +368,29 @@ impl Engine {
                 generated_virtual: false,
             })
             .collect();
-        let want = if jsonb {
-            ScalarType::Jsonb
+        let (doc, dt) = if jsonb {
+            resolve(
+                arg_scope,
+                &args[1],
+                Some(ScalarType::Jsonb),
+                &mut AggCtx::Forbidden,
+                ptypes,
+            )?
         } else {
-            ScalarType::Json
+            // json is its entry (builtin-registration.md §3.6 item 5): adopted on the host path.
+            resolve_adopting_entry(
+                arg_scope,
+                &args[1],
+                crate::host_type::json_entry(),
+                &mut AggCtx::Forbidden,
+                ptypes,
+            )?
         };
-        let (doc, dt) = resolve(
-            arg_scope,
-            &args[1],
-            Some(want),
-            &mut AggCtx::Forbidden,
-            ptypes,
-        )?;
-        if !matches!(
+        if !(matches!(
             (&dt, jsonb),
-            (ResolvedType::Jsonb, true) | (ResolvedType::Json, false) | (ResolvedType::Null, _)
-        ) {
+            (ResolvedType::Jsonb, true) | (ResolvedType::Null, _)
+        ) || (!jsonb && dt.is_json()))
+        {
             return Err(no_func_overload(name));
         }
         let table = Box::new(Table {
@@ -434,8 +457,9 @@ impl Engine {
         )?;
         if !matches!(
             ctx_ty,
-            ResolvedType::Jsonb | ResolvedType::Json | ResolvedType::Text | ResolvedType::Null
-        ) {
+            ResolvedType::Jsonb | ResolvedType::Text | ResolvedType::Null
+        ) && !ctx_ty.is_json()
+        {
             return Err(EngineError::new(
                 SqlState::DatatypeMismatch,
                 format!(

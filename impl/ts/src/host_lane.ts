@@ -585,8 +585,10 @@ export function laneResultValue(
     default: {
       const v = (out as Uint8Array[])[i];
       if (!(v instanceof Uint8Array)) return null;
-      if (host !== null) return hostValueOf(host, v.slice());
-      switch (result) {
+      if (host !== null && !host.inline) return hostValueOf(host, v.slice());
+      // A string-valued built-in's body is its inline value of its codec's kind (json has no scalar
+      // member, builtin-registration.md §3.6 item 5).
+      switch (host !== null ? host.valueKind : result) {
         case "bpchar":
           return bpcharValue(decodeUtf8Text(v));
         case "json":

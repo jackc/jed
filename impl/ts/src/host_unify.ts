@@ -40,7 +40,7 @@ import {
   type HostCastEntry,
   type HostSig,
   type HostTypeEntry,
-  parseHost,
+  parseTypeInput,
   sigEqual,
   sigIsHost,
 } from "./host_type.ts";
@@ -92,7 +92,6 @@ export function typeCategory(t: ResolvedType): CatPair {
       return { cat: "E", pref: false };
     case "range":
       return { cat: "R", pref: false };
-    case "json":
     case "jsonb":
     case "jsonpath":
       return scalarCategory(t.kind);
@@ -985,7 +984,7 @@ export function applySetopConverts(
       for (const row of rows) {
         const v = row[pos]!;
         if (v.kind !== "text") continue;
-        row[pos] = parseHost(c.input, v.text);
+        row[pos] = parseTypeInput(c.input, v.text);
       }
     }
   }

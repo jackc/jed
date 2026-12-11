@@ -1088,7 +1088,6 @@ function adoptUnknownTo(
 // type, a container, an enum or NULL.
 function scalarOfResolved(t: ResolvedType): ScalarType | null {
   switch (t.kind) {
-    case "json":
     case "jsonb":
     case "jsonpath":
       return t.kind;

@@ -59,6 +59,9 @@ import {
   HOST_KIND_CLASS,
   HOST_KIND_NOT_COMPARABLE,
   JSON_HOST,
+  JSON_RT,
+  rtIsJson,
+  storedHostValue,
   JSONB_HOST,
   JSONPATH_HOST,
   parseTypeInput,
@@ -79,6 +82,7 @@ import {
   ALL_SCALAR_TYPES,
   arrayT,
   hostT,
+  jsonT,
   scalarT,
   scalarTypeFromName,
   typeAsScalar,
@@ -2954,7 +2958,6 @@ test("decimal and interval are preloaded types", () => {
 // staged not-storable limitation (7j item 2). Mirrors Go's TestJSONTypesArePreloadedTypes.
 test("json, jsonb and jsonpath are preloaded types", () => {
   for (const [e, st, _code, cls, comparable] of [
-    [JSON_HOST, "json", 18, "varbytes", false],
     [JSONB_HOST, "jsonb", 19, "jsonb", true],
     [JSONPATH_HOST, "jsonpath", 20, "varbytes", false],
   ] as const) {
@@ -2988,7 +2991,7 @@ test("json, jsonb and jsonpath are preloaded types", () => {
       !typeIsTextLike(dt) &&
         !typeIsBytea(dt) &&
         !typeIsCollatable(dt) &&
-        typeIsJson(dt) === (st === "json") &&
+        !typeIsJson(dt) &&
         typeIsJsonb(dt) === (st === "jsonb") &&
         typeIsJsonPath(dt) === (st === "jsonpath") &&
         typeEquatable(dt) === comparable,
@@ -3002,6 +3005,52 @@ test("json, jsonb and jsonpath are preloaded types", () => {
     const at = arrayT(dt);
     assert.ok(at.kind === "array" && at.elem === dt && !typeIsHostOnly(at), `${st}: array type`);
   }
+  // json has no scalar member (builtin-registration.md §3.6 item 5): its entry is its type in the
+  // catalog, a signature and a column, its values stay inline (kind "json"), held and stored as the
+  // varbytes class's body, and it is not comparable by its entry's rule.
+  const je = JSON_HOST;
+  assert.ok(
+    je.preloaded() &&
+      je.inline &&
+      je.scalar === null &&
+      !je.scalarMember() &&
+      je.cls === "varbytes" &&
+      je.name === "json" &&
+      je.family === "json" &&
+      preloadedNamed("json") === je &&
+      je.valueKind === "json" &&
+      !je.comparable &&
+      !je.customKey &&
+      je.category === "U" &&
+      !je.preferred,
+    "json: entry",
+  );
+  const jdt = hostT(je);
+  assert.ok(
+    jdt.kind === "host" &&
+      jdt.entry === je &&
+      jdt === jsonT() &&
+      typeIsJson(jdt) &&
+      !typeIsJsonb(jdt) &&
+      !typeIsJsonPath(jdt) &&
+      !typeEquatable(jdt) &&
+      !typeIsTextLike(jdt) &&
+      !typeIsBytea(jdt) &&
+      typeCanonicalName(jdt) === "json",
+    "json: Type",
+  );
+  const jct = hostColType(je);
+  assert.ok(jct.kind === "scalar" && jct.host === je && jct.scalar === "varbytes", "json: column");
+  assert.ok(!ginElementAdmitted(jct), "json: GIN element");
+  assert.ok(sigType([], "json") === je && builtinSigNamed("json") === je, "json: signature");
+  assert.ok(rtIsJson(JSON_RT) && JSON_RT.kind === "host" && JSON_RT.t === je, "json: resolved");
+  const sv = storedHostValue(je, UTF8.encode('{"k": 1}'));
+  assert.ok(sv.kind === "json" && sv.text === '{"k": 1}', "json: stored value");
+  assert.equal(
+    stateOf(() => storedHostValue(je, new Uint8Array([0xff]))),
+    "XX001",
+    "json: non-UTF-8",
+  );
   // No host may claim jsonb's class, varbytes is open (7j item 5).
   assert.ok(
     !LAYOUT_CLASSES.find((c) => c.name === "jsonb")!.host &&
@@ -3012,13 +3061,9 @@ test("json, jsonb and jsonpath are preloaded types", () => {
   // The gates over the equality rule (7j item 3): the key scalars are those with an equality but
   // jsonb, and a GIN element is admitted by having an equality (jsonb included).
   for (const st of ALL_SCALAR_TYPES) {
-    const json = st === "json" || st === "jsonb" || st === "jsonpath";
+    const json = st === "jsonb" || st === "jsonpath";
     assert.equal(scalarIsKeyable(st), !json, `${st}: keyable`);
-    assert.equal(
-      ginElementAdmitted(scalarColType(st)),
-      st !== "json" && st !== "jsonpath",
-      `${st}: GIN element`,
-    );
+    assert.equal(ginElementAdmitted(scalarColType(st)), st !== "jsonpath", `${st}: GIN element`);
   }
   // json's input is json_in: well-formedness checked, the text kept verbatim (json.md §4).
   for (const text of [' {"b":1, "a" : [1, 2.50], "b": 2} ', '"\\u0000"', "[]"]) {
@@ -3124,7 +3169,7 @@ test("json, jsonb and jsonpath are preloaded types", () => {
       `registerType(${name})`,
     );
     assert.ok(builtinTypeName(name), `${name} is a built-in name`);
-    assert.notEqual(scalarTypeFromName(name), undefined, `${name} names a scalar`);
+    assert.notEqual(builtinTypeNamed(name), undefined, `${name} names a built-in type`);
   }
   b.registerType({ name: "hv", componentId: "test/hv", input: enc, output: dec });
   const saw: Record<string, string> = {};
@@ -3324,16 +3369,15 @@ test("json, jsonb and jsonpath are preloaded types", () => {
   const reloaded = loadEngine(toImage(eng, 4096, 1n), env);
   for (const table of [eng.table("t")!, reloaded.table("t")!]) {
     const cols = table.columns;
-    for (const [i, want] of [
-      [1, "json"],
-      [2, "jsonb"],
-    ] as const) {
-      const ty = cols[i]!.type;
-      assert.equal(ty, scalarT(want), `${cols[i]!.name}: type`);
-      assert.ok(ty.kind === "scalar" && ty.entry === preloadedOfScalar(want), cols[i]!.name);
-      const at = cols[i + 2]!.type;
-      assert.ok(at.kind === "array" && at.elem === scalarT(want), `${cols[i + 2]!.name}: type`);
-    }
+    const jc = cols[1]!.type;
+    assert.ok(jc.kind === "host" && jc.entry === JSON_HOST && typeIsJson(jc), "json column: type");
+    const ja = cols[3]!.type;
+    assert.ok(ja.kind === "array" && typeIsJson(ja.elem), "json[] column: type");
+    const bc = cols[2]!.type;
+    assert.equal(bc, scalarT("jsonb"), "jsonb column: type");
+    assert.ok(bc.kind === "scalar" && bc.entry === JSONB_HOST, "jsonb column: entry");
+    const ba = cols[4]!.type;
+    assert.ok(ba.kind === "array" && ba.elem === scalarT("jsonb"), "jsonb[] column: type");
     assert.ok(cols[5]!.type.kind === "host" && cols[5]!.type.name === "hv", "h");
   }
 });

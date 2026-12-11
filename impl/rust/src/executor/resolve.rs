@@ -489,7 +489,7 @@ pub(crate) fn resolve_json_access(
     // other base type has no such operator (42883). The document result keeps the base's type.
     let doc_ty = match base_ty {
         ResolvedType::Jsonb => ResolvedType::Jsonb,
-        ResolvedType::Json => ResolvedType::Json,
+        ref t if t.is_json() => ResolvedType::json(),
         ResolvedType::Null => ResolvedType::Jsonb, // a NULL base propagates (the access is NULL)
         _ => {
             return Err(EngineError::new(
@@ -544,11 +544,7 @@ pub(crate) fn resolve_json_access(
                     SqlState::UndefinedFunction,
                     format!(
                         "operator does not exist: {} {} {}",
-                        if matches!(base_ty, ResolvedType::Json) {
-                            "json"
-                        } else {
-                            "jsonb"
-                        },
+                        if base_ty.is_json() { "json" } else { "jsonb" },
                         json_op_symbol(op),
                         arg_ty.type_name()
                     ),
@@ -1142,7 +1138,7 @@ pub(crate) fn resolve_json_image(
     let result = if func == JsonImageFunc::ToJsonb {
         ResolvedType::Jsonb
     } else {
-        ResolvedType::Json
+        ResolvedType::json()
     };
     Ok((
         RExpr::JsonImage {
@@ -2250,8 +2246,8 @@ pub(crate) fn ctx_of(ty: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Bpchar => Some(ScalarType::Bpchar),
         ResolvedType::Bool => Some(ScalarType::Bool),
         ResolvedType::Decimal => Some(ScalarType::Decimal),
-        // A json/jsonb sibling offers its type so a string literal parses as that type.
-        ResolvedType::Json => Some(ScalarType::Json),
+        // A jsonb sibling offers its type so a string literal parses as that type (json is its
+        // entry, adopted on the host path).
         ResolvedType::JsonPath => Some(ScalarType::JsonPath),
         ResolvedType::Jsonb => Some(ScalarType::Jsonb),
         ResolvedType::Null => None,

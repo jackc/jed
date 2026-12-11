@@ -25,7 +25,6 @@ pub(crate) fn reserved_of(scope: &Scope) -> &'static ReservedTier {
 pub(crate) fn sig_of_resolved(t: &ResolvedType) -> Option<SigType> {
     match t {
         ResolvedType::Host(h) => Some(SigType::of_entry(h)),
-        ResolvedType::Json => Some(SigType::Scalar(ScalarType::Json)),
         ResolvedType::Jsonb => Some(SigType::Scalar(ScalarType::Jsonb)),
         ResolvedType::JsonPath => Some(SigType::Scalar(ScalarType::JsonPath)),
         _ => resolved_to_scalar(t).map(SigType::Scalar),
@@ -242,7 +241,34 @@ pub(crate) fn host_literal_const(e: &HostEntry, arg: &Expr) -> Result<RExpr> {
     };
     let v =
         crate::host_type::parse_host(e, s).map_err(|err| err.with_position(arg.location().0))?;
-    Ok(RExpr::ConstHost(v))
+    // A scalarless inline built-in's value (json's) is the constant of its inline kind.
+    Ok(value_to_rexpr(&v))
+}
+
+/// Resolve `e` with built-in type entry `h` (one with no scalar member: json, builtin-registration.md
+/// §3.6 item 5) as its context: an unknown-typed operand adopts the type as the host path adopts it
+/// — a bare string literal read by its input, a bare `$N` typed as it — and any other operand
+/// resolves with no context.
+pub(crate) fn resolve_adopting_entry(
+    scope: &Scope,
+    e: &Expr,
+    h: &HostEntry,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    match e {
+        Expr::Literal(Literal::Text(_), _) => {
+            Ok((host_literal_const(h, e)?, ResolvedType::Host(h.clone())))
+        }
+        Expr::Param(n1, _) => resolve_param_node(
+            scope,
+            *n1,
+            Some(ColType::Host(HostUse::of(h.clone()))),
+            ResolvedType::Host(h.clone()),
+            params,
+        ),
+        _ => resolve(scope, e, None, agg, params),
+    }
 }
 
 /// Type an unknown-typed argument (a bare string literal when `literal`, else a bare `$N` or NULL)
@@ -1402,6 +1428,9 @@ fn resolve_cast_to_host(
         _ => {}
     }
     let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+    if h.inline_scalarless().is_some() {
+        return resolve_cast_to_inline_entry(registry, h, rinner, ity, target);
+    }
     match &ity {
         ResolvedType::Null => return Ok((rinner, target)),
         ResolvedType::Host(src) if src.name == h.name => return Ok((rinner, target)),
@@ -1455,6 +1484,51 @@ fn resolve_cast_to_host(
     // (layout-classes.md §13.1).
     Err(type_error(format!(
         "cannot cast {} to {}",
+        ity.type_name(),
+        h.name
+    )))
+}
+
+/// [`resolve_cast_to_host`] into a built-in type with no scalar member whose values are inline
+/// (`json`, builtin-registration.md §3.6 item 5): casts.toml's casts into it (`text`, `bpchar`,
+/// `jsonb → json`) are I/O casts (`cast_into_entry`, json.md §6.1), and the identity cast keeps its
+/// node (its cost), as a scalar's did; any other source is jed's forbidden-cast 42804 (PG reports
+/// 42846 — a documented divergence).
+fn resolve_cast_to_inline_entry(
+    registry: &ExtensionRegistry,
+    h: &HostEntry,
+    rinner: RExpr,
+    ity: ResolvedType,
+    target: ResolvedType,
+) -> Result<(RExpr, ResolvedType)> {
+    let node = |rinner: RExpr| RExpr::Cast {
+        inner: Box::new(rinner),
+        target: h.layout.carrier(),
+        typmod: None,
+        varchar_len: None,
+        trap: TrapClass::May,
+        temporal: None,
+        kreg: None,
+        to_entry: Some(h.clone()),
+    };
+    match &ity {
+        ResolvedType::Null => return Ok((rinner, target)),
+        ResolvedType::Host(src) if src.name == h.name => return Ok((node(rinner), target)),
+        _ => {}
+    }
+    if let Some(src) = sig_of_resolved(&ity)
+        && registry
+            .hosts
+            .lookup_cast(&src, &SigType::of_entry(h))
+            .is_some_and(|c| c.preloaded())
+    {
+        return Ok((node(rinner), target));
+    }
+    if matches!(ity, ResolvedType::Enum(_)) {
+        return Err(enum_cast_error(&ity, &h.name));
+    }
+    Err(type_error(format!(
+        "cannot cast type {} to {}",
         ity.type_name(),
         h.name
     )))
@@ -1703,6 +1777,23 @@ pub(crate) fn convert_membership_values(
         vals[k] = out;
     }
     Ok(m.accrued)
+}
+
+/// Whether a value of type `from` is assignable to `to`, a built-in type with no scalar member whose
+/// values are inline (json), by a casts.toml assignment or implicit cast (`jsonb → json`, json.md
+/// §6.1): the value is assigned as is and the store converts it (`store_inline`), unmetered, as the
+/// store converts any assigned value.
+pub(crate) fn inline_assignable(from: &ResolvedType, to: &ResolvedType) -> bool {
+    let ResolvedType::Host(h) = to else {
+        return false;
+    };
+    if h.inline_scalarless().is_none() {
+        return false;
+    }
+    sig_of_resolved(from).is_some_and(|src| {
+        crate::cast_registry::preloaded_cast(&src, &SigType::of_entry(h))
+            .is_some_and(|c| c.applies_in(crate::host_type::CastContext::Assignment))
+    })
 }
 
 /// The registered assignment-or-implicit cast storing a value of type `from` into a slot of type

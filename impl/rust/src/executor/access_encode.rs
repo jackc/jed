@@ -5721,6 +5721,9 @@ pub(crate) fn resolved_to_key_type(rt: &ResolvedType) -> Option<Type> {
             Type::Array(Box::new(et))
         }
         // A host value keys by its body as a bytea (host-types.md §8).
+        // A built-in with no scalar member whose inline values have no equality (json,
+        // builtin-registration.md §3.6 item 5) has no key, as its scalar had none.
+        ResolvedType::Host(h) if h.inline_scalarless().is_some() && !h.comparable() => return None,
         ResolvedType::Host(h) => Type::of_entry(h),
         // An enum keys by its label's sort key (encoding.md §2.17).
         ResolvedType::Enum(e) => Type::Enum(crate::types::EnumRef {
@@ -5729,7 +5732,6 @@ pub(crate) fn resolved_to_key_type(rt: &ResolvedType) -> Option<Type> {
         ResolvedType::Range(elem) => Type::Range(Box::new(resolved_to_key_type(elem)?)),
         ResolvedType::Null
         | ResolvedType::Composite(_)
-        | ResolvedType::Json
         | ResolvedType::Jsonb
         | ResolvedType::JsonPath => return None,
     })
@@ -6105,8 +6107,10 @@ pub(crate) fn gin_element_admitted(elem: &ColType) -> bool {
         // (`json` and `jsonpath` have none, layout-classes.md §13.3 item 4; §13.7 7j item 3).
         ColType::Scalar(s) => s.has_equality(),
         ColType::Enum(_) => true,
-        // A host element of any class: its terms are its class's (layout-classes.md §13.1).
-        ColType::Host(_) => true,
+        // A host element of any class: its terms are its class's (layout-classes.md §13.1). A
+        // built-in with no scalar member whose inline values have no equality (json,
+        // builtin-registration.md §3.6 item 5) has no term, as its scalar had none.
+        ColType::Host(h) => h.entry.inline_scalarless().is_none() || h.entry.comparable(),
         ColType::Composite { .. } => elem.keyable(),
         _ => false,
     }
@@ -6133,9 +6137,10 @@ pub(crate) fn is_gist_scalar_type(ty: &Type) -> bool {
 pub(crate) fn is_gist_deferred_scalar_type(ty: &Type) -> bool {
     let s = match ty {
         // A preloaded type with no scalar member (bytea) answers as the built-in type it was
-        // (layout-classes.md §13.7), by its class's carrier (builtin-registration.md §3.6 item 5).
+        // (layout-classes.md §13.7), by its class's carrier (builtin-registration.md §3.6 item 5),
+        // when it has an equality (json has none).
         Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.scalarless_builtin()) => {
-            Some(h.layout.carrier())
+            ty.equatable().then(|| h.layout.carrier())
         }
         _ => ty.builtin_scalar(),
     };

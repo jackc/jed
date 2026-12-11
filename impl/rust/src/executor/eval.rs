@@ -182,10 +182,14 @@ impl RExpr {
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
                 if let Some(h) = to_entry {
-                    // A cast into a built-in type with no scalar member (uuid ⇄ bytea): its target
-                    // is the entry (builtin-registration.md §3.6 item 5).
+                    // A cast into a built-in type with no scalar member: its target is the entry
+                    // (builtin-registration.md §3.6 item 5). An inline one's (json's) is an I/O
+                    // cast; uuid ⇄ bytea moves the raw bytes.
                     return match inner.eval(row, env, m)? {
                         Value::Null => Ok(Value::Null),
+                        v if h.inline_scalarless().is_some() => {
+                            cast_into_entry(v, h, rexpr_is_constant(inner), m)
+                        }
                         v => cast_between_byte_classes(v, h),
                     };
                 }
@@ -295,12 +299,8 @@ impl RExpr {
                             crate::jsonpath::compile_cast_metered(&s, casing, m)?.render(),
                         ))
                     }
-                    // text → json/jsonb (spec/design/json.md §6.1): json validates + stores
-                    // verbatim (22P02 on malformed); jsonb parses + canonicalizes.
-                    Value::Text(s) if target.is_json() => {
-                        json::validate_json(&s)?;
-                        Ok(Value::Json(s))
-                    }
+                    // text → jsonb (spec/design/json.md §6.1): parses + canonicalizes (a cast into
+                    // json is cast_into_entry's).
                     Value::Text(s) if target.is_jsonb() => Ok(Value::Jsonb(json::jsonb_in(&s)?)),
                     // text → interval (types.md §5): the literal's own input per row —
                     // parse_interval (22007/22008).
@@ -371,27 +371,17 @@ impl RExpr {
                         unreachable!("an enum cast to a non-text scalar is 42846 at resolve")
                     }
                     // The JSON cast matrix (spec/design/json.md §6.1). json → jsonb re-parses +
-                    // canonicalizes; json → json is the identity (json → text is the any-scalar →
-                    // text arm above: the identity on the verbatim bytes).
+                    // canonicalizes (json → text is the any-scalar → text arm above: the identity
+                    // on the verbatim bytes; a cast into json is cast_into_entry's).
                     Value::Json(s) => {
-                        if target.is_json() {
-                            Ok(Value::Json(s))
-                        } else if target.is_jsonb() {
+                        if target.is_jsonb() {
                             Ok(Value::Jsonb(json::jsonb_in(&s)?))
                         } else {
                             unreachable!("resolver rejects this json cast target")
                         }
                     }
-                    // jsonb → json renders the canonical form (jsonb_out); jsonb → jsonb is the
-                    // identity (jsonb → text is the any-scalar → text arm above).
-                    // Rendering is a growth kernel: escapes can expand strings (cost.md §8.1).
-                    Value::Jsonb(n) if target.is_json() => {
-                        let out = Value::Json(json::jsonb_out(&n));
-                        if !rexpr_is_constant(inner) {
-                            charge_output(m, &out)?;
-                        }
-                        Ok(out)
-                    }
+                    // jsonb → jsonb is the identity (jsonb → text is the any-scalar → text arm
+                    // above; jsonb → json is cast_into_entry's).
                     Value::Jsonb(n) if target.is_jsonb() => Ok(Value::Jsonb(n)),
                     Value::Jsonb(_) => unreachable!("resolver rejects this jsonb cast target"),
                     Value::Unfetched(_) => {

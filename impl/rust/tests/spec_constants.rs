@@ -186,18 +186,19 @@ fn btree_opclasses_match_spec() {
         let want = t.get("btree_opclass").map(|o| o.as_str().unwrap());
         let Some(st) = ScalarType::from_name(id) else {
             // A built-in with no scalar member (builtin-registration.md §3.6 item 5): its column's
-            // class, which an inference decoration names.
+            // class, which an inference decoration names; one with no equality (json) has none.
             let e = jed::host_type::scalarless_builtin_named(id)
                 .unwrap_or_else(|| panic!("unknown type id {id}"));
             let col = jed::types::Type::Host(jed::host_type::HostTypeRef::of_entry(e));
             let got = jed::executor::column_btree_opclass(&col);
             assert_eq!(got.as_deref(), want, "{id} btree_opclass");
-            let w = want.expect("a scalarless built-in has a class");
-            assert_eq!(
-                jed::executor::canonical_btree_opclass(w).as_deref(),
-                Some(w),
-                "{id} btree_opclass is canonical"
-            );
+            if let Some(w) = want {
+                assert_eq!(
+                    jed::executor::canonical_btree_opclass(w).as_deref(),
+                    Some(w),
+                    "{id} btree_opclass is canonical"
+                );
+            }
             continue;
         };
         assert_eq!(st.btree_opclass(), want, "{id} btree_opclass");

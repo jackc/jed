@@ -65,6 +65,44 @@ pub(crate) type StringInput = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
 /// the text itself.
 pub(crate) type StringOutput = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
+/// The inline value form an inline-only codec's values take, which the type's values keep (its
+/// codec names it): [`Value::Text`], [`Value::Bpchar`], [`Value::Json`] and [`Value::JsonPath`] for
+/// the string-valued ones, held and stored as the varbytes class's body, and [`Value::Jsonb`]
+/// (layout-classes.md §13.7 7g, 7j; builtin-registration.md §3.6 item 5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum InlineKind {
+    Text,
+    Bpchar,
+    Json,
+    JsonPath,
+    Jsonb,
+}
+
+impl InlineKind {
+    /// The value of this string-valued kind holding `s`.
+    pub(crate) fn string_value(self, s: String) -> Value {
+        match self {
+            InlineKind::Bpchar => Value::Bpchar(s),
+            InlineKind::Json => Value::Json(s),
+            InlineKind::JsonPath => Value::JsonPath(s),
+            InlineKind::Text => Value::Text(s),
+            InlineKind::Jsonb => unreachable!("jsonb's values are not strings"),
+        }
+    }
+
+    /// Whether `v` is of this kind.
+    pub(crate) fn holds(self, v: &Value) -> bool {
+        matches!(
+            (self, v),
+            (InlineKind::Text, Value::Text(_))
+                | (InlineKind::Bpchar, Value::Bpchar(_))
+                | (InlineKind::Json, Value::Json(_))
+                | (InlineKind::JsonPath, Value::JsonPath(_))
+                | (InlineKind::Jsonb, Value::Jsonb(_))
+        )
+    }
+}
+
 /// The preloaded `jsonb`'s text input (layout-classes.md §13.7 7j): `jsonb_in`, the canonicalized
 /// node tree. Crate-private: its values stay inline ([`Value::Jsonb`]) and no host type claims the
 /// class `jsonb`, so it has no API type.
@@ -679,6 +717,9 @@ pub struct HostTypeEntry {
     /// form, so these, not `input`/`output`, are theirs.
     pub(crate) string_input: Option<StringInput>,
     pub(crate) string_output: Option<StringOutput>,
+    /// An inline-only preloaded type's value kind, its codec's ([`InlineKind`]); `None` for every
+    /// other entry.
+    pub(crate) value_kind: Option<InlineKind>,
     /// The preloaded `decimal`'s and `interval`'s input and output (layout-classes.md §13.7 7h):
     /// their values stay inline ([`Value::Decimal`], [`Value::Interval`]), and no host type claims
     /// either class, so they have no API type.
@@ -751,6 +792,7 @@ impl HostTypeEntry {
             float_output: None,
             string_input: None,
             string_output: None,
+            value_kind: None,
             decimal_input: None,
             decimal_output: None,
             interval_input: None,
@@ -793,13 +835,32 @@ impl HostTypeEntry {
     /// Whether this is the preloaded `bytea` (layout-classes.md §13.7), whose values are held
     /// inline as [`Value::Bytea`].
     pub(crate) fn is_bytea(&self) -> bool {
-        self.is_preloaded && self.scalar.is_none() && self.layout.class() == LayoutClass::Varbytes
+        self.is_preloaded
+            && self.scalar.is_none()
+            && self.value_kind.is_none()
+            && self.layout.class() == LayoutClass::Varbytes
     }
 
-    /// Whether this is a built-in type with no scalar member (`uuid`, `bytea`:
+    /// Whether this is the preloaded `json` (builtin-registration.md §3.6 item 5), whose values are
+    /// held inline as [`Value::Json`].
+    pub(crate) fn is_json(&self) -> bool {
+        self.is_preloaded && self.scalar.is_none() && self.value_kind == Some(InlineKind::Json)
+    }
+
+    /// Whether this is a built-in type with no scalar member (`uuid`, `bytea`, `json`:
     /// builtin-registration.md §3.6 item 5): it is its registered entry alone.
     pub(crate) fn scalarless_builtin(&self) -> bool {
         self.is_preloaded && self.scalar.is_none()
+    }
+
+    /// The value kind of a built-in type with no scalar member whose values are inline (`json`'s
+    /// [`InlineKind::Json`], builtin-registration.md §3.6 item 5), `None` for every other entry.
+    pub(crate) fn inline_scalarless(&self) -> Option<InlineKind> {
+        if self.is_preloaded && self.scalar.is_none() {
+            self.value_kind
+        } else {
+            None
+        }
     }
 
     /// The scalar member a preloaded type's family binds (an inline type's own), the context a
@@ -1005,6 +1066,7 @@ impl HostTypeEntry {
             float_output: self.float_output.clone(),
             string_input: self.string_input.clone(),
             string_output: self.string_output.clone(),
+            value_kind: self.value_kind,
             decimal_input: self.decimal_input.clone(),
             decimal_output: self.decimal_output.clone(),
             interval_input: self.interval_input.clone(),
@@ -1293,6 +1355,7 @@ impl HostType {
             float_output: None,
             string_input: None,
             string_output: None,
+            value_kind: None,
             decimal_input: None,
             decimal_output: None,
             interval_input: None,
@@ -1333,6 +1396,7 @@ impl HostType {
         e.float_output.clone_from(&c.float_output);
         e.string_input.clone_from(&c.string_input);
         e.string_output.clone_from(&c.string_output);
+        e.value_kind = c.value_kind;
         e.jsonb_input.clone_from(&c.jsonb_input);
         e.jsonb_output.clone_from(&c.jsonb_output);
         e.decimal_input.clone_from(&c.decimal_input);
@@ -1341,9 +1405,10 @@ impl HostType {
         e.interval_output.clone_from(&c.interval_output);
         e.width_of_typmod = c.width_of_typmod;
         e.packing = c.packing;
-        // A built-in type with a scalar member keeps its inline value form and its scalar; one with
-        // none (uuid, bytea) is its entry alone, its values host bodies (builtin-registration.md
-        // §3.6 item 5).
+        // A built-in type with a scalar member keeps its inline value form and its scalar. One with
+        // none is its entry alone (builtin-registration.md §3.6 item 5): its values are host bodies
+        // (uuid, bytea), or keep the inline value form its codec gives them (json's
+        // `Value::Json`), which no host form shares.
         e.is_preloaded = true;
         e.scalar = ScalarType::from_name(row.id);
         e.dir_flags = preloaded_dir_flags(row);
@@ -1528,7 +1593,6 @@ pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
         ScalarType::Bpchar => Some(bpchar_entry()),
         ScalarType::Decimal => Some(decimal_entry()),
         ScalarType::Interval => Some(interval_entry()),
-        ScalarType::Json => Some(json_entry()),
         ScalarType::Jsonb => Some(jsonb_entry()),
         ScalarType::JsonPath => Some(jsonpath_entry()),
         // A class carrier names no type (builtin-registration.md §3.6 item 5).
@@ -1536,20 +1600,21 @@ pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
     }
 }
 
-/// The body-held preloaded type named `name` (the canonical name; neither `uuid` nor `bytea` has an
-/// alias), if any. Every other built-in scalar (the integers, the temporal types, `boolean`, the
-/// floats, the string types, `decimal`, `interval` and the json types) is named through
-/// [`ScalarType::from_name`] (its aliases included; `char`/`character` through the type grammar's
-/// `bpchar`) and answers there as the built-in scalar it is bound to.
+/// The built-in type named `name` that has no scalar member (`uuid`, `bytea`, `json`; the canonical
+/// name, as none has an alias), if any. Every other built-in scalar (the integers, the temporal
+/// types, `boolean`, the floats, the string types, `decimal`, `interval`, `jsonb` and `jsonpath`)
+/// is named through [`ScalarType::from_name`] (its aliases included; `char`/`character` through the
+/// type grammar's `bpchar`) and answers there as the built-in scalar it is bound to.
 pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
     match name {
         "uuid" => Some(uuid_entry()),
         "bytea" => Some(bytea_entry()),
+        "json" => Some(json_entry()),
         _ => None,
     }
 }
 
-/// The built-in type with no scalar member whose catalog family is `family` (`uuid`, `bytea`:
+/// The built-in type with no scalar member whose catalog family is `family` (`uuid`, `bytea`, `json`:
 /// builtin-registration.md §3.6 item 5), if any: the type a slot of that family names is the entry
 /// alone.
 pub(crate) fn scalarless_builtin_of_family(family: &str) -> Option<&'static HostEntry> {
@@ -1560,7 +1625,7 @@ pub(crate) fn scalarless_builtin_of_family(family: &str) -> Option<&'static Host
         .find(|e| e.scalarless_builtin())
 }
 
-/// The built-in type named `name` that has no scalar member (`uuid`, `bytea`:
+/// The built-in type named `name` that has no scalar member (`uuid`, `bytea`, `json`:
 /// builtin-registration.md §3.6 item 5), if any: such a type is its registered entry alone, and
 /// every place a built-in type name resolves reads it as that entry ([`Type::builtin_named`],
 /// [`SigType::builtin_named`]).
@@ -1896,6 +1961,17 @@ impl std::hash::Hash for SigType {
 }
 
 impl SigType {
+    /// Whether this type's values are text that must be UTF-8 (`text`/`varchar`, `bpchar`, `json`,
+    /// `jsonpath`: a type whose codec's value form is a string): a host lane result of one is UTF-8
+    /// checked (layout-classes.md §13.7 item 5, extensibility.md §4.2.1).
+    pub(crate) fn output_is_utf8_text(&self) -> bool {
+        let e = match self {
+            SigType::Scalar(s) => preloaded_of_scalar(*s),
+            SigType::Host(_) => self.scalarless_builtin(),
+        };
+        e.is_some_and(|e| e.string_input.is_some())
+    }
+
     /// [`Type::builtin_named`] as a signature type: a scalar member's, or a scalarless built-in's
     /// entry (builtin-registration.md §3.6 item 5).
     pub(crate) fn builtin_named(name: &str) -> Option<SigType> {
@@ -2299,6 +2375,7 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         float_output: None,
         string_input: None,
         string_output: None,
+        value_kind: None,
         decimal_input: None,
         decimal_output: None,
         interval_input: None,
@@ -2341,8 +2418,17 @@ pub(crate) fn spill_entry(id: u32) -> Option<HostEntry> {
     t.get(id as usize).cloned()
 }
 
-/// A host value of a registered (or placeholder) type of a bytes class (`varbytes`, `bytes(n)`).
+/// A host value of a registered (or placeholder) type of a bytes class (`varbytes`, `bytes(n)`). A
+/// string-valued built-in's body (`json`'s) is its value of its inline kind
+/// (builtin-registration.md §3.6 item 5); a body read from storage goes through
+/// [`stored_host_value`], which checks its UTF-8.
 pub(crate) fn host_value_of(e: &HostEntry, body: Vec<u8>) -> Value {
+    if let Some(k) = e.inline_scalarless() {
+        return k.string_value(
+            String::from_utf8(body)
+                .unwrap_or_else(|b| String::from_utf8_lossy(b.as_bytes()).into_owned()),
+        );
+    }
     if e.is_bytea() {
         // The preloaded bytea's values are held inline (layout-classes.md §13.7).
         return Value::Bytea(body);
@@ -2357,6 +2443,21 @@ pub(crate) fn host_value_of(e: &HostEntry, body: Vec<u8>) -> Value {
         ty: e.clone(),
         repr: HostRepr::Body(body),
     })
+}
+
+/// [`host_value_of`] over a body read from storage: a string-valued inline type's body (`json`'s)
+/// must be UTF-8, as the scalar codec checked it (`XX001`, format.md *Value codec*).
+pub(crate) fn stored_host_value(e: &HostEntry, body: Vec<u8>) -> Result<Value> {
+    if let Some(k) = e.inline_scalarless() {
+        let s = String::from_utf8(body).map_err(|_| {
+            EngineError::new(
+                SqlState::DataCorrupted,
+                format!("non-UTF-8 {} value", e.name),
+            )
+        })?;
+        return Ok(k.string_value(s));
+    }
+    Ok(host_value_of(e, body))
 }
 
 /// A host value of a registered (or placeholder) integer-class type: the integer held inline, as
@@ -2485,12 +2586,7 @@ pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
         // class, text, bpchar, json and jsonpath do not share its form. An unbounded bpchar keeps
         // the text as written (padding is the typmod's).
         let s = input(text)?;
-        return Ok(match e.scalar {
-            Some(ScalarType::Bpchar) => Value::Bpchar(s),
-            Some(ScalarType::Json) => Value::Json(s),
-            Some(ScalarType::JsonPath) => Value::JsonPath(s),
-            _ => Value::Text(s),
-        });
+        return Ok(e.value_kind.unwrap_or(InlineKind::Text).string_value(s));
     }
     if let Some(input) = &e.jsonb_input {
         // The preloaded jsonb: jsonb_in straight to the inline value, never a host value
@@ -4116,7 +4212,6 @@ mod tests {
     fn json_types_are_preloaded_entries() {
         let registry = HostTypeRegistry::default();
         for (e, s, class, comparable) in [
-            (json_entry(), ScalarType::Json, LayoutClass::Varbytes, false),
             (jsonb_entry(), ScalarType::Jsonb, LayoutClass::Jsonb, true),
             (
                 jsonpath_entry(),
@@ -4159,7 +4254,7 @@ mod tests {
                 "{name}"
             );
             assert!(!t.is_collatable(), "{name}");
-            assert_eq!(t.is_json(), s == ScalarType::Json, "{name}");
+            assert!(!t.is_json(), "{name}");
             assert_eq!(t.is_jsonb(), s == ScalarType::Jsonb, "{name}");
             assert_eq!(t.as_scalar(), Some(s), "{name}");
             assert_eq!(t.equatable(), comparable, "{name}");
@@ -4173,6 +4268,35 @@ mod tests {
                 "{name} is not on the host path"
             );
         }
+        // json has no scalar member (builtin-registration.md §3.6 item 5): its entry is its type in
+        // the catalog, a signature and a column, its values stay inline (Value::Json), held and
+        // stored as the varbytes class's body, and it is not comparable by its entry's rule.
+        let je = json_entry();
+        assert!(je.preloaded() && je.unavailable.is_none() && je.scalar.is_none());
+        assert!(je.is_json() && je.scalarless_builtin() && !je.is_bytea() && !je.is_uuid());
+        assert_eq!(je.inline_scalarless(), Some(InlineKind::Json));
+        assert_eq!(je.class(), LayoutClass::Varbytes);
+        assert!(!je.comparable() && !je.custom_key());
+        assert_eq!((je.category, je.preferred), (b'U', false));
+        assert_eq!(je.dir_flags, 0x18);
+        assert!(Arc::ptr_eq(&preloaded_named("json").unwrap().0, &je.0));
+        assert!(ScalarType::from_name("json").is_none());
+        let jt = Type::of_entry(je);
+        assert!(jt.is_host() && jt.is_json() && !jt.is_jsonb() && !jt.equatable());
+        assert!(!jt.is_text_like() && !jt.is_bytea() && !jt.is_collatable());
+        assert_eq!(Type::builtin_named("json"), Some(jt));
+        let jsig = registry.sig_type("json").unwrap();
+        assert_eq!(jsig, SigType::of_entry(je));
+        assert!(!jsig.is_host() && jsig.output_is_utf8_text());
+        assert!(jsig.scalarless_builtin().is_some_and(|e| e.is_json()));
+        assert_eq!(je.carrier(), ScalarType::CarrierVarbytes);
+        assert_eq!(
+            host_value_of(je, br#"{"k": 1}"#.to_vec()),
+            Value::Json(r#"{"k": 1}"#.to_string())
+        );
+        let err = stored_host_value(je, vec![0xff]).unwrap_err();
+        assert_eq!(err.code(), "XX001");
+        assert!(builtin_type_name("json") && registry.named("json").is_some());
         // No host may claim jsonb's class; varbytes is open (7j item 5).
         assert!(!crate::layout::class_info(LayoutClass::Jsonb).host);
         assert_eq!(

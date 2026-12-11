@@ -225,6 +225,9 @@ function decimalWidthOfTypmod(tm: Typmod): 0 | 2 | 4 | 8 | 16 {
 
 // ---- the codecs -------------------------------------------------------------------------------
 
+// InlineValueKind is the value kind of an inline-only codec's values (EngineCodec.valueKind).
+export type InlineValueKind = "text" | "bpchar" | "json" | "jsonb" | "jsonpath";
+
 // EngineCodec is a codec's bound code: the input and output of every value form it serves.
 export interface EngineCodec {
   readonly row: EngineCodecRow;
@@ -237,6 +240,11 @@ export interface EngineCodec {
   boolIO: HostBoolIO | null;
   // The inline forms of the built-in types whose values are not host values.
   floatIO: PreloadedFloatIO | null;
+  // valueKind is the value kind an inline-only codec's values take ("text", "bpchar", "json",
+  // "jsonpath" for the string-valued ones, "jsonb"): its inline value form, which the type's values
+  // keep, a string-valued one's held and stored as the varbytes class's body (layout-classes.md
+  // §13.7 7g, 7j; builtin-registration.md §3.6 item 5); null for every other codec.
+  valueKind: InlineValueKind | null;
   stringIO: PreloadedStringIO | null;
   jsonbIO: PreloadedJsonbIO | null;
   decimalIO: PreloadedDecimalIO | null;
@@ -293,6 +301,7 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
     intOutput: null,
     boolIO: null,
     floatIO: null,
+    valueKind: null,
     stringIO: null,
     jsonbIO: null,
     decimalIO: null,
@@ -343,6 +352,7 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
         },
         output: (v: string): string => v,
       };
+      c.valueKind = row.name === "bpchar_io" ? "bpchar" : "text";
       break;
     case "decimal_io":
       // numeric_in with the value caps of an unconstrained numeric (decimal.md §6); numeric_out.
@@ -411,12 +421,14 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
         },
         output: (v: string): string => v,
       };
+      c.valueKind = "json";
       break;
     case "jsonb_io":
       c.jsonbIO = {
         input: (text: string): JsonNode => jsonbInputHook!(text),
         output: (v: JsonNode): string => jsonbOutputHook!(v),
       };
+      c.valueKind = "jsonb";
       break;
     case "jsonpath_io":
       // jsonpath_in compiles under the ASCII casing table and keeps the canonical render
@@ -425,6 +437,7 @@ function bindEngineCodec(row: EngineCodecRow): EngineCodec {
         input: (text: string): string => jsonpathInputHook!(text),
         output: (v: string): string => v,
       };
+      c.valueKind = "jsonpath";
       break;
   }
   return c;

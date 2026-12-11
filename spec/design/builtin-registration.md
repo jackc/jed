@@ -38,7 +38,7 @@
 > all cores); item 4 (the class A hooks retire) is built in every core, the `FROM` hooks through
 > set-returning registrations included (2026-12-11; §7 step 6c item 4 lists the hooks retired and
 > those kept); item 5 (the non-role `scalarType` members retire, no format change) is built in every
-> core for `uuid` and `bytea` and in Go for `json` (2026-12-11; §7 step 6c item 5 inventories each member's uses and what
+> core for `uuid`, `bytea` and `json` (2026-12-11; §7 step 6c item 5 inventories each member's uses and what
 > replaced them).** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
@@ -732,7 +732,7 @@ so.
    class's storage carrier (`uuid`'s for `bytes(n)`), the class takes that job. On-disk type
    codes are unchanged: they belong to the registered entry, not the enum. Mechanical but wide:
    every core. The role types' hot paths are untouched; the json, jsonb and datetime paths are what the
-   benches watch. L. *Built (every core) for `uuid` and `bytea`, (Go) for `json`* (2026-12-11):
+   benches watch. L. *Built (every core) for `uuid`, `bytea` and `json`* (2026-12-11):
    each type is its entry alone, and the `bytes(n)` and `varbytes` classes' carriers are carrier
    constants that name no type; `json`'s values keep their inline kind, which its codec names (§7
    step 6c item 5).
@@ -2397,12 +2397,22 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         - (c) the `varbytes` carrier, as `bytea`'s; a stored body is UTF-8 checked on read
           (`XX001`), as the scalar codec checked it.
 
-        *Built (Go) for `json`* (2026-12-11, no format change): `scalarJson` and `rtJson` are gone,
-        and every corpus record, cost, EXPLAIN text, parameter type, error and file byte is
-        unchanged (a probe of about 230 statements, rows, types, costs and errors, and the bytes
-        of the file it builds, against 67a8b5de2). The lanes are `BenchmarkJSON*` (scan,
+        *Built (every core) for `json`* (2026-12-11, no format change): `scalarJson` and
+        `rtJson` are gone, and every corpus record, cost, EXPLAIN text, parameter type, error and
+        file byte is unchanged (a probe of about 230 statements, rows, types, costs and errors, and
+        the bytes of the file it builds, against 67a8b5de2). The lanes are `BenchmarkJSON*` (scan,
         operators, path queries, builders, store; `json_bench_test.go`). The jsonb, jsonpath and
-        datetime members remain.
+        datetime members remain. TypeScript as built: `"json"` leaves `ScalarType` and the resolved
+        `{kind: "json"}` becomes `{kind: "host"}` over the entry; the reserved-operator memo keys a
+        scalarless built-in by its entry's name, so `json` operands stay memoized; the
+        `jsonb → json` cast and store take `jsonb_out`'s text without re-checking it (it is
+        well-formed json); a probe of about 290 statements and its file is unchanged against
+        0efba215d. Rust as built: `ScalarType::Json` and `ResolvedType::Json` are gone; the entry
+        carries its `InlineKind`, a cast into it is a `Cast` node naming the entry, and the
+        reserved-operator memo gives it a row as it does `uuid` and `bytea`; a json element admits
+        no GIN term and a json key no btree class (`json_ops`), as before; a probe of about 260
+        statements (ANALYZE over `json` and `json[]`, json-result expression indexes among them) and
+        its files are unchanged against 0efba215d.
 
         `jsonb` (inventory; not built). It keeps (b), `ValJSONB`, which `jsonb_io` already names.
         Its resolved kind `rtJsonb` retires to `rtHost` over the entry, as `rtJson` did.

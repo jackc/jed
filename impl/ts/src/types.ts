@@ -50,7 +50,6 @@ export type ScalarType =
   | "timestamptz"
   | "interval"
   | "date"
-  | "json"
   | "jsonb"
   | "jsonpath"
   // The blank-padded character type `bpchar` — `char(n)` / `character(n)` (spec/design/bpchar.md).
@@ -87,7 +86,6 @@ export const ALL_SCALAR_TYPES: readonly ScalarType[] = [
   "timestamptz",
   "interval",
   "date",
-  "json",
   "jsonb",
   "jsonpath",
   "bpchar",
@@ -191,11 +189,6 @@ export function isTime(t: ScalarType): boolean {
   return t === "time";
 }
 
-// isJson reports whether this is the verbatim-text json type (spec/design/json.md §4).
-export function isJson(t: ScalarType): boolean {
-  return t === "json";
-}
-
 // isJsonb reports whether this is the canonicalized-binary jsonb type (spec/design/json.md §2).
 export function isJsonb(t: ScalarType): boolean {
   return t === "jsonb";
@@ -260,7 +253,6 @@ export function btreeOpclass(t: ScalarType): string | null {
       return "jsonb_ops";
     case "bpchar":
       return "bpchar_ops";
-    case "json":
     case "jsonpath":
       return null;
   }
@@ -336,8 +328,6 @@ export function scalarTypeFromName(name: string): ScalarType | undefined {
     case "time":
     case "time without time zone":
       return "time";
-    case "json":
-      return "json";
     case "jsonb":
       return "jsonb";
     case "jsonpath":
@@ -407,8 +397,6 @@ export function minOf(t: ScalarType): bigint {
       throw new Error("date has no integer range");
     case "time":
       throw new Error("time has no integer range");
-    case "json":
-      throw new Error("json has no integer range");
     case "jsonb":
       throw new Error("jsonb has no integer range");
     case "jsonpath":
@@ -447,8 +435,6 @@ export function maxOf(t: ScalarType): bigint {
       throw new Error("date has no integer range");
     case "time":
       throw new Error("time has no integer range");
-    case "json":
-      throw new Error("json has no integer range");
     case "jsonb":
       throw new Error("jsonb has no integer range");
     case "jsonpath":
@@ -488,8 +474,6 @@ export function rank(t: ScalarType): number {
       throw new Error("date has no promotion rank");
     case "time":
       throw new Error("time has no promotion rank");
-    case "json":
-      throw new Error("json has no promotion rank");
     case "jsonb":
       throw new Error("jsonb has no promotion rank");
     case "jsonpath":
@@ -612,9 +596,27 @@ export function byteaT(): Type {
   return byteaType;
 }
 
-// The catalog types of the inline preloaded types, every built-in scalar but uuid and bytea: the
-// integers, the temporal types, boolean, the floats, the string types, decimal, interval and the
-// json types (layout-classes.md §13.7 7b–7j): a scalar Type bound to its entry. Built on first use (the import cycle, as uuidT), then shared; never
+// jsonT is the preloaded json type: its entry, with no scalar member (builtin-registration.md §3.6
+// item 5). Its values stay inline ({kind: "json"}, the value kind its codec names), held and stored as
+// the varbytes class's body. Built on first use, as uuidT.
+let jsonType: Type | null = null;
+export function jsonT(): Type {
+  if (jsonType === null) {
+    jsonType = {
+      kind: "host",
+      name: JSON_HOST.name,
+      componentId: JSON_HOST.componentId,
+      version: JSON_HOST.version,
+      layout: JSON_HOST.layout(),
+      entry: JSON_HOST,
+    };
+  }
+  return jsonType;
+}
+
+// The catalog types of the built-in types with a scalar member, every built-in but uuid, bytea and
+// json: the integers, the temporal types, boolean, the floats, the string types, decimal, interval,
+// jsonb and jsonpath (layout-classes.md §13.7 7b–7j): a scalar Type bound to its entry. Built on first use (the import cycle, as uuidT), then shared; never
 // mutated. A varchar(n) or char(n), a numeric(p,s) and an interval qualifier or precision keep their
 // typmods in the column's, as before: the Type is the type's alone.
 type InlineScalar = Exclude<ScalarType, "bytes" | "varbytes">;
@@ -636,7 +638,6 @@ function inlineT(s: InlineScalar): Type {
       bpchar: { kind: "scalar", scalar: "bpchar", entry: BPCHAR_HOST },
       decimal: { kind: "scalar", scalar: "decimal", entry: DECIMAL_HOST },
       interval: { kind: "scalar", scalar: "interval", entry: INTERVAL_HOST },
-      json: { kind: "scalar", scalar: "json", entry: JSON_HOST },
       jsonb: { kind: "scalar", scalar: "jsonb", entry: JSONB_HOST },
       jsonpath: { kind: "scalar", scalar: "jsonpath", entry: JSONPATH_HOST },
     };
@@ -644,12 +645,13 @@ function inlineT(s: InlineScalar): Type {
   return inlineTypes[s];
 }
 
-// hostT builds a Type from a registered (or placeholder) entry: a host Type, or an inline preloaded
-// type's (every built-in scalar's but uuid's and bytea's) own scalar Type.
+// hostT builds a Type from a registered (or placeholder) entry: a host Type, or a built-in type's with
+// a scalar member (every built-in but uuid, bytea and json) own scalar Type.
 export function hostT(e: HostTypeEntry): Type {
-  if (e.inline) return scalarT(e.scalar!);
+  if (e.scalarMember()) return scalarT(e.scalar!);
   if (e === UUID_HOST) return uuidT();
   if (e === BYTEA_HOST) return byteaT();
+  if (e === JSON_HOST) return jsonT();
   return {
     kind: "host",
     name: e.name,
@@ -738,12 +740,12 @@ export function recordT(fields: RecordField[]): Type {
 
 // scalarT wraps a ScalarType as a Type.
 // Every built-in scalar (an integer, a temporal type, boolean, a float, a string type, decimal,
-// interval, json, jsonb, jsonpath) is bound to its preloaded entry and keeps its own scalar beside it
+// interval, jsonb, jsonpath) is bound to its preloaded entry and keeps its own scalar beside it
 // (layout-classes.md §13.7 7b–7j): its values stay inline, so it is a scalar Type to every reader,
 // and its identity is its own scalar, never its class's carrier (date is never i32; f32 is never
-// f64; text is never bpchar; decimal is never interval; json and jsonpath are never text, and json
-// is never jsonb). uuid and bytea have no scalar member (uuidT, byteaT; builtin-registration.md §3.6
-// item 5), and a class carrier ("bytes", "varbytes") is no type: a carrier here is a bug.
+// f64; text is never bpchar; decimal is never interval; jsonpath is never text). uuid, bytea and json
+// have no scalar member (uuidT, byteaT, jsonT; builtin-registration.md §3.6 item 5), and a class
+// carrier ("bytes", "varbytes") is no type: a carrier here is a bug.
 export function scalarT(s: ScalarType): Type {
   if (s === "bytes" || s === "varbytes") {
     throw new Error(`BUG: the ${s} class carrier is no type (builtin-registration.md §3.6 item 5)`);
@@ -995,8 +997,10 @@ export function typeCustomKeyUnavailable(t: Type): boolean {
   );
 }
 
+// typeIsJson reports the json type, its preloaded entry (builtin-registration.md §3.6 item 5; false
+// for a composite or array).
 export function typeIsJson(t: Type): boolean {
-  return t.kind === "scalar" && isJson(t.scalar);
+  return t.kind === "host" && t.entry === JSON_HOST;
 }
 export function typeIsJsonb(t: Type): boolean {
   return t.kind === "scalar" && isJsonb(t.scalar);

@@ -170,7 +170,6 @@ import {
   isFloat,
   isInteger,
   isInterval,
-  isJson,
   isJsonPath,
   isJsonb,
   isText,
@@ -212,7 +211,7 @@ import {
   UUID_HOST,
   hostOutput,
   isByteaValue,
-  parseHost,
+  parseTypeInput,
   uuidHostValue,
 } from "./host_type.ts";
 import { evalHostTypmod } from "./host_typmod.ts";
@@ -265,7 +264,6 @@ import {
   setPath as jsonSetPathKernel,
   stripNulls as jsonStripNulls,
   typeofName as jsonTypeofName,
-  validateJson,
   writeJsonString,
 } from "./json.ts";
 import { type Collation, foldCase, foldLowerSimple } from "./collation.ts";
@@ -920,9 +918,15 @@ function applyCast(e: Of<"cast">, v0: Value, env: EvalEnv, m: Meter): Value {
   }
   // Any scalar → text (casts.toml, types.md §5): the type's own output form, timestamptz in the
   // session zone.
-  // A cast into a preloaded type with no scalar member (uuid ⇄ bytea): its target is the entry
-  // (builtin-registration.md §3.6 item 5).
-  if (e.to !== undefined) return castBetweenByteClasses(v, e.to);
+  // A cast into a preloaded type with no scalar member: its target is the entry
+  // (builtin-registration.md §3.6 item 5). An inline one's (json's) is an I/O cast, rendering jsonb
+  // a growth kernel (cost.md §8.1); uuid ⇄ bytea moves the raw bytes.
+  if (e.to !== undefined) {
+    if (!e.to.inline) return castBetweenByteClasses(v, e.to);
+    const out = castIntoEntry(v, e.to, env, m);
+    if (v.kind === "jsonb" && !rexprIsConstant(e.operand)) chargeOutput(m, out);
+    return out;
+  }
   const out = isText(e.target)
     ? textValue(scalarToText(v, env, m))
     : e.temporal !== null
@@ -1166,7 +1170,7 @@ function applyCompositeCast(e: Of<"compositeCast">, v: Value, env: EvalEnv, m: M
   // The host I/O casts (host-types.md §5.1): host → text runs the output; text → host the input.
   if (v.kind === "host" && e.to === null) return textValue(hostOutput(v));
   if (e.to !== null && e.to.kind === "scalar" && e.to.host !== undefined) {
-    if (v.kind === "text" || v.kind === "bpchar") return parseHost(e.to.host, v.text);
+    if (v.kind === "text" || v.kind === "bpchar") return parseTypeInput(e.to.host, v.text);
   }
   if (v.kind === "text" && e.to !== null && e.to.kind === "enum") {
     return { kind: "enum", e: e.to.t.parse(v.text) };
@@ -4572,14 +4576,22 @@ export function castBetweenByteClasses(v: Value, h: HostTypeEntry): Value {
   return { kind: "host", type: h.name, body, entry: h };
 }
 
+// castIntoEntry is a cast into a built-in type with no scalar member whose values are inline (json,
+// builtin-registration.md §3.6 item 5): casts.toml's casts into it (text, bpchar, jsonb → json) are
+// PostgreSQL's I/O casts (json.md §6.1), the source's text read by the type's input (22P02 on
+// malformed text): text validates and keeps its bytes, jsonb renders its canonical form. A value of
+// the type itself is the identity.
+function castIntoEntry(v: Value, h: HostTypeEntry, env: EvalEnv, m: Meter): Value {
+  if (v.kind === h.valueKind) return v;
+  // jsonb_out's canonical text is well-formed json, so the input's check is skipped.
+  if (v.kind === "jsonb" && h.valueKind === "json") return jsonValue(jsonbOut(v.node));
+  return parseTypeInput(h, scalarToText(v, env, m));
+}
+
 export function evalCast(v: Value, target: ScalarType, typmod: DecimalTypmod | null): Value {
-  // The JSON cast matrix (spec/design/json.md §6.1): text → json validates + stores verbatim
-  // (22P02 on malformed); text → jsonb parses + canonicalizes.
+  // The JSON cast matrix (spec/design/json.md §6.1): text → jsonb parses + canonicalizes (a cast
+  // into json is castIntoEntry's).
   if (v.kind === "text") {
-    if (isJson(target)) {
-      validateJson(v.text);
-      return jsonValue(v.text);
-    }
     if (isJsonb(target)) return jsonbValue(jsonbIn(v.text));
     // text → interval (types.md §5): the literal's own input per row — parseInterval
     // (22007/22008). text → bytea is the entry's I/O cast (a compositeCast node).
@@ -4601,17 +4613,14 @@ export function evalCast(v: Value, target: ScalarType, typmod: DecimalTypmod | n
   if (v.kind === "host" && (v.entry === UUID_HOST || v.entry === BYTEA_HOST)) {
     throw new Error("BUG: resolver rejects this uuid or bytea cast target");
   }
-  // json → jsonb re-parses + canonicalizes; json → json is the identity (json → text is
-  // scalarToText: the identity on the verbatim bytes).
+  // json → jsonb re-parses + canonicalizes (json → text is scalarToText: the identity on the
+  // verbatim bytes).
   if (v.kind === "json") {
-    if (isJson(target)) return jsonValue(v.text);
     if (isJsonb(target)) return jsonbValue(jsonbIn(v.text));
     throw new Error("BUG: resolver rejects this json cast target");
   }
-  // jsonb → json renders the canonical form (jsonb_out); jsonb → jsonb is the identity (jsonb →
-  // text is scalarToText).
+  // jsonb → jsonb is the identity (jsonb → text is scalarToText; jsonb → json is castIntoEntry's).
   if (v.kind === "jsonb") {
-    if (isJson(target)) return jsonValue(jsonbOut(v.node));
     if (isJsonb(target)) return v;
     throw new Error("BUG: resolver rejects this jsonb cast target");
   }

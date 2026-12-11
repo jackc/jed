@@ -836,7 +836,6 @@ pub(crate) fn common_type(a: &ResolvedType, b: &ResolvedType) -> Option<Resolved
 /// `t`'s built-in scalar type: a role type's, or a preloaded type's scalar.
 fn builtin_scalar_of(t: &ResolvedType) -> Option<ScalarType> {
     match t {
-        ResolvedType::Json => Some(ScalarType::Json),
         ResolvedType::Jsonb => Some(ScalarType::Jsonb),
         ResolvedType::JsonPath => Some(ScalarType::JsonPath),
         _ => resolved_to_scalar(t),
@@ -1064,7 +1063,6 @@ pub(crate) fn scalar_for_param_hint(rt: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Date => Some(ScalarType::Date),
         ResolvedType::Time => Some(ScalarType::Time),
         ResolvedType::Interval => Some(ScalarType::Interval),
-        ResolvedType::Json => Some(ScalarType::Json),
         ResolvedType::JsonPath => Some(ScalarType::JsonPath),
         ResolvedType::Jsonb => Some(ScalarType::Jsonb),
         ResolvedType::Null
@@ -1372,7 +1370,6 @@ pub(crate) fn require_bool(ty: &ResolvedType, msg: &str) -> Result<()> {
         | ResolvedType::Time
         | ResolvedType::Interval
         | ResolvedType::Float(_)
-        | ResolvedType::Json
         | ResolvedType::Jsonb
         | ResolvedType::JsonPath
         | ResolvedType::Composite(_)
@@ -2164,6 +2161,10 @@ fn resolve_container_assign_with(
             Ok(n) => return Ok(n),
             Err(n) => node = n,
         }
+        // A casts.toml assignment cast into an inline built-in (jsonb → json) converts it at store.
+        if inline_assignable(&ty, &col_rt) {
+            return Ok(node);
+        }
     }
     if matches!(col_rt, ResolvedType::Host(_)) && !container_assignable(&ty, &col_rt) {
         match kind {
@@ -2297,12 +2298,6 @@ pub(crate) fn coerce_string_literal(
             RExpr::ConstTime(adjust_time_typmod(crate::time::parse_time(s)?, tm.temporal)),
             ResolvedType::Time,
         ),
-        // `json '…'` / CAST('…' AS json) — validate well-formedness, store the bytes verbatim
-        // (spec/design/json.md §4); malformed → 22P02.
-        ScalarType::Json => {
-            json::validate_json(s)?;
-            (RExpr::ConstJson(s.to_string()), ResolvedType::Json)
-        }
         // `jsonb '…'` / CAST('…' AS jsonb) — parse + canonicalize (numbers→decimal, keys deduped +
         // sorted — §2); malformed → 22P02.
         ScalarType::Jsonb => (
@@ -2794,7 +2789,7 @@ pub(crate) fn check_conflict_names(catalog: &Engine, c: &ConflictColumn) -> Resu
 }
 
 /// Every scalar type, for the operator-class name set.
-const ALL_SCALARS: [ScalarType; 16] = [
+const ALL_SCALARS: [ScalarType; 15] = [
     ScalarType::Int16,
     ScalarType::Int32,
     ScalarType::Int64,
@@ -2808,7 +2803,6 @@ const ALL_SCALARS: [ScalarType; 16] = [
     ScalarType::Float64,
     ScalarType::Date,
     ScalarType::Time,
-    ScalarType::Json,
     ScalarType::Jsonb,
     ScalarType::JsonPath,
 ];
@@ -2828,9 +2822,11 @@ pub(crate) fn canonical_btree_opclass(name: &str) -> Option<Cow<'static, str>> {
         return Some(Cow::Borrowed(o));
     }
     // A built-in with no scalar member (uuid, bytea) keys by its column's class, named for the type
-    // (column_btree_opclass; builtin-registration.md §3.6 item 5).
+    // (column_btree_opclass; builtin-registration.md §3.6 item 5); one with no equality (json) has
+    // none.
     name.strip_suffix("_ops")
         .and_then(crate::host_type::scalarless_builtin_named)
+        .filter(|e| e.comparable())
         .map(|e| Cow::Owned(format!("{}_ops", e.name)))
 }
 
@@ -2842,6 +2838,8 @@ pub(crate) fn column_btree_opclass(ty: &Type) -> Option<Cow<'static, str>> {
         Type::Range(_) => Some(Cow::Borrowed("range_ops")),
         Type::Composite(_) => Some(Cow::Borrowed("record_ops")),
         Type::Enum(_) => Some(Cow::Borrowed("enum_ops")),
+        // A type with no equality (json) has no btree class (json.md §5).
+        Type::Host(_) if !ty.equatable() => None,
         Type::Host(h) => Some(Cow::Owned(format!("{}_ops", h.name))),
         Type::Record(_) => None,
     }

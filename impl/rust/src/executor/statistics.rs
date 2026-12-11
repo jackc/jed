@@ -164,6 +164,15 @@ fn stats_hash(bytes: &[u8]) -> u64 {
 pub(crate) fn distribution_eligible(ty: &Type) -> bool {
     match ty {
         Type::Scalar(s) if !s.has_equality() || *s == ScalarType::Jsonb => false,
+        // A built-in with no scalar member whose inline values have no equality (json,
+        // builtin-registration.md §3.6 item 5) has no key, as its scalar had none.
+        Type::Host(h)
+            if h.entry
+                .as_ref()
+                .is_some_and(|e| e.inline_scalarless().is_some() && !e.comparable()) =>
+        {
+            false
+        }
         // An enum keys its facts by sort key (statistics.md §4.1, enum.md §6).
         Type::Scalar(_) | Type::Range(_) | Type::Enum(_) | Type::Host(_) => true,
         Type::Composite(_) | Type::Array(_) | Type::Record(_) => false,
@@ -808,7 +817,6 @@ fn statistics_key_value(value: Value, ty: &Type) -> Option<Value> {
                     | (ScalarType::Interval, Value::Interval(_))
                     | (ScalarType::Float32, Value::Float32(_))
                     | (ScalarType::Float64, Value::Float64(_))
-                    | (ScalarType::Json, Value::Json(_))
                     | (ScalarType::Jsonb, Value::Jsonb(_))
                     | (ScalarType::JsonPath, Value::JsonPath(_))
             ) =>

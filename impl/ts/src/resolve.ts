@@ -138,13 +138,17 @@ import {
   resolveHostCast,
   starColumnAvailable,
   unavailableHost,
+  resolveAdopting,
 } from "./host_resolve.ts";
 import {
   BYTEA_HOST,
   BYTEA_RT,
+  JSON_RT,
+  rtIsJson,
   type HostSig,
   type HostTypeEntry,
   parseHost,
+  parseTypeInput,
   builtinTypeNamed,
   preloadedNamed,
   rtIsBytea,
@@ -196,7 +200,6 @@ import {
   isInteger,
   rank,
   isInterval,
-  isJson,
   isJsonPath,
   isJsonb,
   isText,
@@ -210,13 +213,14 @@ import {
   typeCanonicalName,
   typeIsCollatable,
   hostTypmodOf,
+  typeIsJson,
 } from "./types.ts";
 import { hostTypmodIn, hostTypmodNode } from "./host_typmod.ts";
 import { parseTimestamp } from "./timestamp.ts";
 import type { InputZone } from "./timezone.ts";
 import { dateClockSpecial, parseDate } from "./date.ts";
 import { parseInterval } from "./interval.ts";
-import { jsonbIn, parsePreservingJson, parseShapeJson, validateJson } from "./json.ts";
+import { jsonbIn, parsePreservingJson, parseShapeJson } from "./json.ts";
 import {
   compile as jsonPathCompile,
   compileMetered as jsonPathCompileMetered,
@@ -1457,6 +1461,12 @@ function resolveNode(
     case "typedLiteral": {
       // A host type name (`inet '10.0.0.1'`) reads the string by the type's input (host-types.md §3).
       const h = hostTypeNamed(hostRegistryOf(scope), e.typeName);
+      if (h?.inline) {
+        // An inline built-in (json) reads it into its inline value (builtin-registration.md §3.6
+        // item 5).
+        const v = atPosition(e.loc, () => parseTypeInput(h, e.text));
+        return { node: valueToRExpr(v), type: { kind: "host", t: h } };
+      }
       if (h !== null) {
         const v = atPosition(e.loc, () => parseHost(h, e.text));
         return { node: { kind: "constHost", value: v }, type: { kind: "host", t: h } };
@@ -1660,7 +1670,12 @@ function hostArrayCtor(
       elemTypes.push({ kind: "host", t });
       continue;
     }
-    const { node, type } = resolve(scope, el, null, ag, params);
+    // A bare $N takes a built-in's type, as its scalar context gave it (builtin-registration.md §3.6
+    // item 5); a host-registered type's $N stays unknown, as before.
+    const { node, type } =
+      el.kind === "param" && t.preloaded()
+        ? resolveAdopting(scope, el, t, ag, params)
+        : resolve(scope, el, null, ag, params);
     nodes.push(node);
     elemTypes.push(type);
   }
@@ -2095,12 +2110,6 @@ function resolveLiteralExpr(
           },
           type: { kind: "interval" },
         };
-      }
-      if (ctx !== null && isJson(ctx)) {
-        // A string adapts to a JSON context (validate, store verbatim — spec/design/json.md §4);
-        // malformed → 22P02.
-        validateJson(e.literal.text);
-        return { node: { kind: "constJson", value: e.literal.text }, type: { kind: "json" } };
       }
       if (ctx !== null && isJsonb(ctx)) {
         // A string adapts to a JSONB context (parse + canonicalize — §2); malformed → 22P02.
@@ -2628,12 +2637,14 @@ function resolveCastExpr(
         };
       }
       // A host element on either side: the I/O casts and registered casts one level down
-      // (host-types.md §5). A bytea element keeps the scalar element casts (layout-classes.md §13.7).
+      // (host-types.md §5). A bytea element keeps the scalar element casts (layout-classes.md §13.7),
+      // and so does an inline built-in's (json's, whose values are its own kind).
       const toHost = colTypeHost(elemCol);
-      if (
-        (inner.type.elem.kind === "host" && inner.type.elem.t !== BYTEA_HOST) ||
-        (toHost !== null && toHost !== BYTEA_HOST)
-      ) {
+      const fromHostElem =
+        inner.type.elem.kind === "host" &&
+        inner.type.elem.t !== BYTEA_HOST &&
+        !inner.type.elem.t.inline;
+      if (fromHostElem || (toHost !== null && toHost !== BYTEA_HOST && !toHost.inline)) {
         const node = resolveHostArrayCast(
           scope,
           inner.type.elem,
@@ -3061,13 +3072,13 @@ function resolveCastExpr(
     if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
     throw typeError("cannot cast " + rtName(inner.type) + " to interval");
   }
-  // The JSON cast matrix (spec/design/json.md §6.1): casting TO json/jsonb from a runtime
+  // The JSON cast matrix (spec/design/json.md §6.1): casting TO jsonb from a runtime
   // text/json/jsonb expression (a string LITERAL operand was already coerced above by
-  // coerceStringLiteral). text → json validates + stores verbatim; text → jsonb parses +
-  // canonicalizes; json → jsonb re-parses + canonicalizes; jsonb → json renders the canonical
-  // text; same-type is the identity. Any other source is a 42804 cast error (jed's invalid-cast
-  // convention; PG reports 42846 — a documented divergence).
-  if (isJson(target) || isJsonb(target)) {
+  // coerceStringLiteral). text → jsonb parses + canonicalizes; json → jsonb re-parses +
+  // canonicalizes; same-type is the identity. Any other source is a 42804 cast error (jed's
+  // invalid-cast convention; PG reports 42846 — a documented divergence). A json target is its
+  // entry, cast by resolveCastToHost (builtin-registration.md §3.6 item 5).
+  if (isJsonb(target)) {
     if (e.inner.kind === "param") {
       const pinner = resolve(scope, e.inner, target, ag, params);
       return { node: pinner.node, type: resolvedTypeOf(target) };
@@ -3076,7 +3087,7 @@ function resolveCastExpr(
     const toRt = resolvedTypeOf(target);
     const ik = inner.type.kind;
     if (ik === "null") return { node: inner.node, type: toRt };
-    if (ik === "text" || ik === "bpchar" || ik === "json" || ik === "jsonb") {
+    if (ik === "text" || ik === "bpchar" || ik === "jsonb" || rtIsJson(inner.type)) {
       return {
         node: {
           kind: "cast",
@@ -3166,6 +3177,14 @@ function resolveCastExpr(
   // Casting FROM a host type (bytea and uuid among them) with no registered cast to the target
   // (layout-classes.md §13.1; resolveHostCast resolved every cast that exists).
   if (inner.type.kind === "host") {
+    if (inner.type.t.inline && !inner.type.t.scalarMember()) {
+      // An inline built-in with no scalar member (json) words its deferral by its family, as its
+      // scalar did (json.md §6).
+      throw engineError(
+        "feature_not_supported",
+        `casting a ${inner.type.t.family} value is not supported yet`,
+      );
+    }
     throw engineError(
       "feature_not_supported",
       `casting from ${inner.type.t.name} is not supported yet`,
@@ -3209,7 +3228,7 @@ function resolveCastExpr(
   }
   // Casting FROM json/jsonb (json↔jsonb, json[b]→text) lands in J3 (spec/design/json.md §6);
   // deferred this slice. Casting FROM jsonpath is likewise deferred.
-  if (inner.type.kind === "json" || inner.type.kind === "jsonb" || inner.type.kind === "jsonpath") {
+  if (inner.type.kind === "jsonb" || inner.type.kind === "jsonpath") {
     throw engineError("feature_not_supported", "casting a json value is not supported yet");
   }
   // int→int (range check), int→decimal (widen), decimal→int (explicit, round),
@@ -3321,11 +3340,11 @@ function resolveIsJsonExpr(
   const { node, type } = resolve(scope, e.operand, null, ag, params);
   switch (type.kind) {
     case "text":
-    case "json":
     case "jsonb":
     case "null":
       break;
     default:
+      if (rtIsJson(type)) break;
       throw engineError(
         "datatype_mismatch",
         "cannot use type " + rtName(type) + " in IS JSON predicate",
@@ -3364,7 +3383,7 @@ function resolveJsonCtorExpr(
   }
   return {
     node: { kind: "jsonCtor", operand: node, uniqueKeys: e.uniqueKeys },
-    type: { kind: "json" },
+    type: JSON_RT,
   };
 }
 
@@ -5025,12 +5044,13 @@ export function resolveJsonAccess(
   switch (rbase.type.kind) {
     case "jsonb":
       break;
-    case "json":
-      docTy = { kind: "json" };
-      break;
     case "null":
       break; // a NULL base propagates (the access is NULL)
     default:
+      if (rtIsJson(rbase.type)) {
+        docTy = JSON_RT;
+        break;
+      }
       throw engineError(
         "undefined_function",
         `operator does not exist: ${rtName(rbase.type)} ${jsonOpSymbol(op)} ...`,
@@ -5547,7 +5567,7 @@ export function resolveJsonImage(
   params.nonimmutable ||= containsTimestamptz(value.type);
   return {
     node: { kind: "jsonImage", func, args: rargs, valueType: value.type },
-    type: { kind: func === "to_jsonb" ? "jsonb" : "json" },
+    type: func === "to_jsonb" ? { kind: "jsonb" } : JSON_RT,
   };
 }
 
@@ -5573,11 +5593,11 @@ export function resolveJsonSqlFn(
   const rctx = resolve(scope, ctx, "jsonb", ag, params);
   switch (rctx.type.kind) {
     case "jsonb":
-    case "json":
     case "text":
     case "null":
       break;
     default:
+      if (rtIsJson(rctx.type)) break;
       throw engineError(
         "datatype_mismatch",
         "the context item of a SQL/JSON query function must be json/jsonb/text, not " +
@@ -5614,10 +5634,7 @@ export function resolveJsonSqlFn(
   // composite/array RETURNING is a deferred 0A000 (it cannot hold an extracted scalar).
   if (
     kind === "query" &&
-    !(
-      returningT.kind === "scalar" &&
-      (returningT.scalar === "json" || returningT.scalar === "jsonb")
-    )
+    !(typeIsJson(returningT) || (returningT.kind === "scalar" && returningT.scalar === "jsonb"))
   ) {
     throw engineError(
       "feature_not_supported",
@@ -5831,7 +5848,7 @@ export function resolveJsonPassing(
       value = r.node;
     } else if (ty.kind === "null" || ty.kind === "jsonb") {
       value = r.node;
-    } else if (ty.kind === "json" || (ty.kind === "text" && p.formatJson)) {
+    } else if (rtIsJson(ty) || (ty.kind === "text" && p.formatJson)) {
       value = castJsonb();
     } else if (p.formatJson) {
       value = toJsonb();
@@ -6571,7 +6588,6 @@ export function castToText(
     case "date":
     case "time":
     case "interval":
-    case "json":
     case "jsonb":
     case "jsonpath":
       return cast;

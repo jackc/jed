@@ -553,6 +553,8 @@ import {
   sigColType,
   sigOfResolved,
   hostInputCollation,
+  inlineAssignable,
+  resolveAdopting,
   sigResolved,
 } from "./host_resolve.ts";
 import {
@@ -600,6 +602,9 @@ import {
   type HostTypeEntry,
   BYTEA_HOST,
   BYTEA_RT,
+  JSON_HOST,
+  JSON_RT,
+  rtIsJson,
   byteaHostValue,
   builtinSigNamed,
   builtinTypeNamed,
@@ -18366,10 +18371,12 @@ export class Engine {
           }
           const literal =
             src.kind === "text" && outputColumnIsStringLiteral(ins.source.query, p);
+          const colRT = resolvedTypeOfCol(col.type, this);
           if (
             src.kind !== "null" &&
             !literal &&
-            !resolvedTypeEqual(src, resolvedTypeOfCol(col.type, this))
+            !resolvedTypeEqual(src, colRT) &&
+            !inlineAssignable(src, colRT)
           ) {
             const err = assignmentError(
               `column ${col.name} is of type ${typeCanonicalName(col.type)} but expression is of type ${rtName(src)}`,
@@ -26999,8 +27006,8 @@ export class Engine {
     // Second pass: note each column's bind parameters at the unified column type. A column with no
     // scalar type (all NULL/param) passes null — the parameter stays untyped (42P18).
     for (let ci = 0; ci < arity; ci++) {
-      const hint = scalarForParamHint(colTypes[ci]!);
-      for (const idx0 of colParams[ci]!) ptypes.note(idx0, hint);
+      const hint = valuesParamType(colTypes[ci]!);
+      for (const idx0 of colParams[ci]!) ptypes.noteCol(idx0, hint);
     }
     // PostgreSQL names a VALUES relation's columns column1, column2, … ; the derived table's optional
     // column-rename list overrides them at the synthetic relation (cteSyntheticTable).
@@ -29021,9 +29028,15 @@ export class Engine {
   ): { table: Table; srf: SrfPlan } {
     if (args.length !== 1) throw noFuncOverload(name);
     const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
-    const { node, type } = resolve(argScope, args[0]!, jsonb ? "jsonb" : "json", forbidden, ptypes);
+    const { node, type } = resolveAdopting(
+      argScope,
+      args[0]!,
+      jsonb ? "jsonb" : JSON_HOST,
+      forbidden,
+      ptypes,
+    );
     const ok =
-      type.kind === "null" || (jsonb && type.kind === "jsonb") || (!jsonb && type.kind === "json");
+      type.kind === "null" || (jsonb && type.kind === "jsonb") || (!jsonb && rtIsJson(type));
     if (!ok) throw noFuncOverload(name);
     if (columnDefs === null) {
       throw engineError(
@@ -29132,15 +29145,15 @@ export class Engine {
       collation: null,
     }));
     // The SECOND argument is the json/jsonb document.
-    const { node: doc, type } = resolve(
+    const { node: doc, type } = resolveAdopting(
       argScope,
       args[1]!,
-      jsonb ? "jsonb" : "json",
+      jsonb ? "jsonb" : JSON_HOST,
       forbidden,
       ptypes,
     );
     const ok =
-      type.kind === "null" || (jsonb && type.kind === "jsonb") || (!jsonb && type.kind === "json");
+      type.kind === "null" || (jsonb && type.kind === "jsonb") || (!jsonb && rtIsJson(type));
     if (!ok) throw noFuncOverload(name);
     // The relation's columns are copies: an alias list `AS x(a, b)` renames them, while the row
     // generator still maps the document's members to the composite's own field names.
@@ -29182,11 +29195,11 @@ export class Engine {
     const rctx = resolve(argScope, jt.ctx, "jsonb", forbidden, ptypes);
     switch (rctx.type.kind) {
       case "jsonb":
-      case "json":
       case "text":
       case "null":
         break;
       default:
+        if (rtIsJson(rctx.type)) break;
         throw engineError(
           "datatype_mismatch",
           "the context item of JSON_TABLE must be json/jsonb/text, not " + rtName(rctx.type),
@@ -29265,7 +29278,7 @@ export class Engine {
               "JSON_TABLE OMIT QUOTES is not supported yet",
             );
           }
-          const query = st.kind === "scalar" && (st.scalar === "json" || st.scalar === "jsonb");
+          const query = typeIsJson(st) || (st.kind === "scalar" && st.scalar === "jsonb");
           if (!query && col.wrapper !== "without") {
             throw engineError(
               "feature_not_supported",
@@ -37834,7 +37847,6 @@ function statisticsKeyValue(value: Value, ty: Type): Value | null {
     (ty.scalar === "interval" && value.kind === "interval") ||
     (ty.scalar === "f32" && value.kind === "f32") ||
     (ty.scalar === "f64" && value.kind === "f64") ||
-    (ty.scalar === "json" && value.kind === "json") ||
     (ty.scalar === "jsonb" && value.kind === "jsonb") ||
     (ty.scalar === "jsonpath" && value.kind === "jsonpath");
   return compatible ? value : null;
@@ -42349,14 +42361,16 @@ export function resolvedToKeyType(rt: ResolvedType): Type | null {
     // An enum keys by its label's sort key (encoding.md §2.17).
     case "enum":
       return enumT(rt.t.name);
+    // A built-in with no scalar member whose inline values have no equality (json,
+    // builtin-registration.md §3.6 item 5) has no key, as its scalar had none.
     case "host":
-      return hostT(rt.t);
+      return rt.t.inline && !rt.t.comparable ? null : hostT(rt.t);
     case "range": {
       const et = resolvedToKeyType(rt.elem);
       if (et === null) return null;
       return { kind: "range", elem: et };
     }
-    default: // null, composite, json, jsonb, jsonpath
+    default: // null, composite, jsonb, jsonpath
       return null;
   }
 }
@@ -42763,8 +42777,10 @@ export function* exclusionPairConflictsSteps(
 export function ginElementAdmitted(elem: ColType): boolean {
   switch (elem.kind) {
     case "scalar":
-      // A host element of any class: its terms are its class's (layout-classes.md §13.1).
-      if (elem.host) return true;
+      // A host element of any class: its terms are its class's (layout-classes.md §13.1), except a
+      // built-in with no scalar member whose inline values have no equality (json,
+      // builtin-registration.md §3.6 item 5), which has no term, as its scalar had none.
+      if (elem.host) return !(elem.host.inline && !elem.host.comparable);
       // Every key scalar, and jsonb (its key is authored, encoding.md §2.13): every scalar with an
       // equality (json and jsonpath have none, layout-classes.md §13.3 item 4; §13.7 7j item 3).
       return hasEquality(elem.scalar);
@@ -43187,11 +43203,12 @@ export function isGistScalarType(ty: Type): boolean {
 // is 0A000 ("not supported yet"), not 42704.
 export function isGistDeferredScalarType(ty: Type): boolean {
   // A preloaded type (bytea) answers as the built-in type it was (layout-classes.md §13.7), by its
-  // class's carrier (it has no scalar member, builtin-registration.md §3.6 item 5).
+  // class's carrier (it has no scalar member, builtin-registration.md §3.6 item 5), when it has an
+  // equality (json has none).
   const s =
     ty.kind === "scalar"
       ? ty.scalar
-      : ty.kind === "host" && typeHostEntry(ty).preloaded()
+      : ty.kind === "host" && typeHostEntry(ty).preloaded() && typeEquatable(ty)
         ? hostLayoutCarrier(ty.layout)
         : null;
   if (s === null || !hasEquality(s)) return false;
@@ -43739,6 +43756,8 @@ function columnBtreeOpclass(t: Type): string | null {
     case "enum":
       return "enum_ops";
     case "host":
+      // A type with no equality (json) has no btree class (json.md §5).
+      if (!typeEquatable(t)) return null;
       return `${t.name}_ops`;
     case "record":
       return null;
@@ -47905,9 +47924,6 @@ export type ResolvedType =
   | { kind: "date" } // calendar date (i32 days); strict island, no compare/cast to timestamp
   | { kind: "time" } // time of day (i64 µs since midnight); strict island (spec/design/time.md)
   | { kind: "interval" } // a span; compares only with itself, by the canonical span
-  // The json family (verbatim text — spec/design/json.md §4). NOT comparable (PG ships no btree/hash
-  // opclass — §5): a comparison/ORDER BY/DISTINCT on json resolves to 42883.
-  | { kind: "json" }
   // The jsonb family (canonical binary — spec/design/json.md §2). Comparable with itself by PG's
   // total btree order (§5).
   | { kind: "jsonb" }
@@ -47933,8 +47949,9 @@ export type ResolvedType =
   // catalog. Comparable only with the same enum type (42883 otherwise, §6).
   | { kind: "enum"; t: EnumType }
   // A host type (spec/design/host-types.md), carrying its registered (or placeholder) entry.
-  // Comparable only with the same host type, by canonical body (§3). uuid and bytea are the preloaded
-  // host types UUID_HOST and BYTEA_HOST (host-types.md §2.2; UUID_RT, BYTEA_RT).
+  // Comparable only with the same host type, by canonical body (§3). uuid, bytea and json are the
+  // preloaded types UUID_HOST, BYTEA_HOST and JSON_HOST with no scalar member (host-types.md §2.2,
+  // builtin-registration.md §3.6 item 5; UUID_RT, BYTEA_RT, JSON_RT); json is not comparable.
   | { kind: "host"; t: HostTypeEntry }
   | { kind: "null" };
 
@@ -49710,15 +49727,15 @@ function coerceJsonMemberVerbatim(
       "a composite/array record column is not supported yet",
     );
   }
+  if (typeIsJson(colTy)) {
+    return jsonValue(sub.startsWith('"') ? jsonbOut({ kind: "string", value: text }) : sub);
+  }
   // A scalarless built-in (uuid, bytea) reads the text by its input (builtin-registration.md §3.6
   // item 5).
   const h = scalarlessEntry(colTy);
   if (h !== null) return parseHost(h, text);
   const st = typeScalar(colTy);
   if (st === "jsonb") return jsonbValue(jsonbIn(sub));
-  if (st === "json") {
-    return jsonValue(sub.startsWith('"') ? jsonbOut({ kind: "string", value: text }) : sub);
-  }
   const { node: rexpr } = coerceStringLiteral(
     text,
     st,
@@ -49748,9 +49765,9 @@ export function coerceJsonMember(
       "a composite/array record column is not supported yet",
     );
   }
+  if (typeIsJson(colTy)) return jsonValue(jsonbOut(node));
   const st = typeScalar(colTy);
   if (st === "jsonb") return jsonbValue(node);
-  if (st === "json") return jsonValue(jsonbOut(node));
   const text = nodeToText(node);
   if (text === null) return nullValue();
   // A scalarless built-in (uuid, bytea) reads the text by its input (builtin-registration.md §3.6
@@ -55602,8 +55619,6 @@ export function argFamily(t: ResolvedType): string | null {
       return "time";
     case "interval":
       return "interval";
-    case "json":
-      return "json";
     case "jsonb":
       return "jsonb";
     case "jsonpath":
@@ -55665,7 +55680,7 @@ export function literalAdapts(family: string): boolean {
 // familyParamType is the concrete type an unknown-typed bind parameter adopts in a function slot of
 // family (functions.md §9.1): the integer family's default i64, the float family's f64, and each
 // single-type family its own type — its scalar member's, or, for a built-in type with no scalar
-// member (uuid, bytea: builtin-registration.md §3.6 item 5), its registered entry. null for "any"
+// member (uuid, bytea, json: builtin-registration.md §3.6 item 5), its registered entry. null for "any"
 // (and the polymorphic pseudo-families).
 export function familyParamType(family: string): ResolvedType | null {
   const st = familyParamScalar(family);
@@ -55691,7 +55706,6 @@ export function familyParamScalar(family: string): ScalarType | null {
     case "timestamp":
     case "timestamptz":
     case "interval":
-    case "json":
     case "jsonb":
     case "jsonpath":
       return family;
@@ -57366,7 +57380,13 @@ export function resolveVariadicFunc(
     }
   }
 
-  const result = scalarResultType(desc.result, []);
+  // The result is a built-in type: a scalar member's, or a scalarless built-in's entry (json,
+  // builtin-registration.md §3.6 item 5).
+  const resultSig = builtinSigNamed(desc.result);
+  if (resultSig === undefined) {
+    throw new Error(`resolveVariadicFunc: unknown result code ${desc.result}`);
+  }
+  const result = sigResolved(resultSig);
   // Catalog volatility is persisted-index admission data (concat / concat_ws / format are STABLE,
   // as in PostgreSQL — index-dependencies.md).
   params.nonimmutable ||= desc.volatility !== "immutable";
@@ -57383,7 +57403,7 @@ export function resolveVariadicFunc(
         arrayForm: e.variadic,
         types: rtypes,
       },
-      type: resolvedTypeOf(result),
+      type: result,
     };
   }
   return {
@@ -57394,8 +57414,17 @@ export function resolveVariadicFunc(
       arrayForm: e.variadic,
       immutableCall: desc.volatility === "immutable",
     },
-    type: resolvedTypeOf(result),
+    type: result,
   };
+}
+
+// valuesParamType is the type a VALUES column's bind parameters take: the column's scalar type, or a
+// built-in's entry when it has no scalar member (uuid, bytea, json: builtin-registration.md §3.6
+// item 5), as its scalar was. A host-registered type gives none, as before its retirements.
+function valuesParamType(rt: ResolvedType): ColType | null {
+  if (rt.kind === "host" && rt.t.preloaded() && !rt.t.scalarMember()) return hostColType(rt.t);
+  const h = scalarForParamHint(rt);
+  return h === null ? null : scalarColType(h);
 }
 
 // jsonBuildClassify classifies a VARIADIC json/jsonb builder name → { buildKind, json }, or null for
@@ -57727,8 +57756,6 @@ export function elemScalarHint(t: ResolvedType): ScalarType | null {
       return "time";
     case "interval":
       return "interval";
-    case "json":
-      return "json";
     case "jsonb":
       return "jsonb";
     case "jsonpath":

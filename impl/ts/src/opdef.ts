@@ -68,7 +68,7 @@ import {
   type HostOperatorEntry,
   type HostSig,
   type OperatorSelectivity,
-  parseHost,
+  parseTypeInput,
   sameSig,
   sigEqual,
   sigIsHost,
@@ -1121,7 +1121,7 @@ function utcInputZone(): InputZone {
 // timestamptz text reads as UTC, so the state never depends on the session (PostgreSQL reads an
 // INITCOND in the session's zone at execution).
 function parseSigText(t: HostSig, text: string): Value {
-  if (sigIsHost(t)) return parseHost(t, text);
+  if (sigIsHost(t)) return parseTypeInput(t, text);
   const { node } = coerceStringLiteral(text, t as ScalarType, null, null, null, utcInputZone());
   return evalExpr(node, [], bareEvalEnv(null), new Meter());
 }

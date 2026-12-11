@@ -836,9 +836,11 @@ impl Engine {
                                     && super::plan_query::output_column_is_string_literal(
                                         &source, p,
                                     );
+                                let col_rt = resolved_type_of_col(&col.ty, self);
                                 if !matches!(src, ResolvedType::Null)
                                     && !literal
-                                    && *src != resolved_type_of_col(&col.ty, self)
+                                    && *src != col_rt
+                                    && !super::host_resolve::inline_assignable(src, &col_rt)
                                 {
                                     let err = assignment_error(format!(
                                         "column {} is of type {} but expression is of type {}",

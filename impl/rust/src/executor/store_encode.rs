@@ -168,11 +168,6 @@ pub(crate) fn store_value(
                 Ok(Value::Float32(parse_f32_literal(&s)?))
             } else if col_ty.is_float64() {
                 Ok(Value::Float64(parse_f64_literal(&s)?))
-            } else if col_ty.is_json() {
-                // A string literal adapts to a json column (spec/design/json.md §4): validate,
-                // store verbatim; malformed → 22P02.
-                json::validate_json(&s)?;
-                Ok(Value::Json(s))
             } else if col_ty.is_jsonb() {
                 // A string literal adapts to a jsonb column (§2): parse + canonicalize; → 22P02.
                 Ok(Value::Jsonb(json::jsonb_in(&s)?))
@@ -330,24 +325,15 @@ pub(crate) fn store_value(
             stored_value_noun(&v),
             col_ty.canonical_name()
         ))),
-        // A json value stores into a json column verbatim. json → jsonb remains explicit-only.
-        Value::Json(s) => {
-            if col_ty.is_json() {
-                Ok(Value::Json(s))
-            } else {
-                Err(type_error(format!(
-                    "cannot store a json value in {} column {col_name}",
-                    col_ty.canonical_name()
-                )))
-            }
-        }
+        // A json value stores into a json column (store_inline); json → jsonb remains
+        // explicit-only.
+        Value::Json(_) => Err(type_error(format!(
+            "cannot store a json value in {} column {col_name}",
+            col_ty.canonical_name()
+        ))),
         Value::Jsonb(n) => {
             if col_ty.is_jsonb() {
                 Ok(Value::Jsonb(n))
-            } else if col_ty.is_json() {
-                // jsonb → json is an assignment cast (json.md §6.1): the textual json column
-                // receives jsonb_out's canonical representation, not the source input spelling.
-                Ok(Value::Json(json::jsonb_out(&n)))
             } else {
                 Err(type_error(format!(
                     "cannot store a jsonb value in {} column {col_name}",
@@ -407,6 +393,9 @@ pub(crate) fn store_host(v: Value, e: &HostEntry, not_null: bool, col_name: &str
     if e.unavailable.is_some() {
         return Err(e.unavailable_err());
     }
+    if let Some(k) = e.inline_scalarless() {
+        return store_inline(v, e, k, not_null, col_name);
+    }
     match v {
         Value::Null => {
             if not_null {
@@ -425,6 +414,57 @@ pub(crate) fn store_host(v: Value, e: &HostEntry, not_null: bool, col_name: &str
             e.name
         ))),
     }
+}
+
+/// [`store_host`] for a built-in type with no scalar member whose values are inline (`json`,
+/// builtin-registration.md §3.6 item 5): NULL honours NOT NULL (23502); a value of its inline kind is
+/// taken; a text value (a bound parameter, an adapted literal) is read by its input (22P02); a value
+/// of a type with a casts.toml assignment cast into it (`jsonb → json`, json.md §6.1, admitted at
+/// resolve by `inline_assignable`) is converted by that I/O cast, its text read by the input; any
+/// other value is the store mismatch 42804.
+fn store_inline(
+    v: Value,
+    e: &HostEntry,
+    k: crate::host_type::InlineKind,
+    not_null: bool,
+    col_name: &str,
+) -> Result<Value> {
+    if k.holds(&v) {
+        return Ok(v);
+    }
+    let source = match &v {
+        Value::Null => {
+            if not_null {
+                return Err(EngineError::not_null_violation(col_name));
+            }
+            return Ok(Value::Null);
+        }
+        Value::Text(s) => return crate::host_type::parse_host(e, s),
+        Value::Jsonb(_) => Some(ScalarType::Jsonb),
+        Value::Bpchar(_) => Some(ScalarType::Bpchar),
+        Value::JsonPath(_) => Some(ScalarType::JsonPath),
+        _ => None,
+    };
+    if let Some(src) = source
+        && crate::cast_registry::preloaded_cast(&SigType::Scalar(src), &SigType::of_entry(e))
+            .is_some_and(|c| c.applies_in(crate::host_type::CastContext::Assignment))
+    {
+        let text = match &v {
+            // jsonb_out's canonical text is well-formed json.
+            Value::Jsonb(n) if k == crate::host_type::InlineKind::Json => {
+                return Ok(k.string_value(json::jsonb_out(n)));
+            }
+            Value::Jsonb(n) => json::jsonb_out(n),
+            Value::Bpchar(s) | Value::JsonPath(s) => s.clone(),
+            _ => unreachable!("an inline source"),
+        };
+        return crate::host_type::parse_host(e, &text);
+    }
+    Err(type_error(format!(
+        "cannot store {} value in {} column {col_name}",
+        stored_value_noun(&v),
+        e.name
+    )))
 }
 
 /// A scalar value's type named in a store mismatch, as `store_value`'s arms name it ("an integer",
@@ -1108,6 +1148,35 @@ pub(crate) fn cast_between_byte_classes(
         ));
     }
     Ok(crate::host_type::host_value_of(h, body))
+}
+
+/// A cast into a built-in type with no scalar member whose values are inline (`json`,
+/// builtin-registration.md §3.6 item 5): casts.toml's casts into it (`text`, `bpchar`, `jsonb →
+/// json`) are PostgreSQL's I/O casts (json.md §6.1), the source's text read by the type's input
+/// (22P02 on malformed text): text validates and keeps its bytes, a bpchar is read as its padded
+/// string, jsonb renders its canonical form — a growth kernel, escapes can expand strings (cost.md
+/// §8.1), charged unless the operand is `constant`. A value of the type itself is the identity.
+pub(crate) fn cast_into_entry(
+    v: Value,
+    h: &crate::host_type::HostEntry,
+    constant: bool,
+    m: &mut Meter,
+) -> Result<Value> {
+    if h.value_kind.is_some_and(|k| k.holds(&v)) {
+        return Ok(v);
+    }
+    match v {
+        Value::Text(s) | Value::Bpchar(s) => crate::host_type::parse_host(h, &s),
+        Value::Jsonb(n) => {
+            // jsonb_out's canonical text is well-formed json, so the input's check is skipped.
+            let out = crate::host_type::InlineKind::Json.string_value(json::jsonb_out(&n));
+            if !constant {
+                charge_output(m, &out)?;
+            }
+            Ok(out)
+        }
+        _ => unreachable!("resolver admits only casts.toml's casts into an inline entry"),
+    }
 }
 
 pub(crate) fn cast_array_element(

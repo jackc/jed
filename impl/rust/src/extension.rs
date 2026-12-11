@@ -1355,14 +1355,13 @@ impl HostFunction {
             _ => {
                 // varbytes
                 let body = std::mem::take(&mut var[i]);
-                if let Some(e) = entry {
-                    return Ok(crate::host_type::host_value_of(e, body));
-                }
-                let scalar = self.result.scalar();
                 // The UTF-8 check is a property of the result type: its output is text that must be
                 // UTF-8 (layout-classes.md §13.7 item 5). The other built-in varbytes type is bytea.
-                if !scalar.output_is_utf8_text() {
-                    return Ok(Value::Bytea(body));
+                if !self.result.output_is_utf8_text() {
+                    return Ok(match entry {
+                        Some(e) => crate::host_type::host_value_of(e, body),
+                        None => Value::Bytea(body),
+                    });
                 }
                 // Validated as convert_from(…, 'UTF8') validates its input: an invalid sequence or a
                 // NUL byte is 22021 at this row (extensibility.md §4.2.1 "The output").
@@ -1377,12 +1376,16 @@ impl HostFunction {
                             .expect_err("invalid UTF-8 is an error"));
                     }
                 };
-                return Ok(match scalar {
-                    ScalarType::Bpchar => Value::Bpchar(s),
-                    ScalarType::Json => Value::Json(s),
-                    ScalarType::JsonPath => Value::JsonPath(s),
-                    _ => Value::Text(s),
-                });
+                // A string-valued type's body is its inline value (its codec's kind: text, bpchar,
+                // json, jsonpath).
+                let kind = match entry {
+                    Some(e) => e.value_kind,
+                    None => crate::host_type::preloaded_of_scalar(self.result.scalar())
+                        .and_then(|e| e.value_kind),
+                };
+                return Ok(kind
+                    .unwrap_or(crate::host_type::InlineKind::Text)
+                    .string_value(s));
             }
         };
         // An integer class.
@@ -2220,9 +2223,11 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
             return match v {
                 Value::Null => true,
                 Value::Host(hv) => hv.type_name() == h.name,
-                // The body-held preloaded types hold their values inline (uuid, bytea).
+                // The body-held preloaded types hold their values inline (uuid, bytea), and a
+                // scalarless string-valued built-in (json) a value of its inline kind.
                 Value::Uuid(_) => h.name == crate::host_type::uuid_entry().name,
                 Value::Bytea(_) => h.name == crate::host_type::bytea_entry().name,
+                Value::Json(_) => h.preloaded && h.name == crate::host_type::json_entry().name,
                 _ => false,
             };
         }
@@ -2245,7 +2250,6 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
         Value::Date(_) => ty == ScalarType::Date,
         Value::Time(_) => ty == ScalarType::Time,
         Value::Interval(_) => ty == ScalarType::Interval,
-        Value::Json(_) => ty == ScalarType::Json,
         Value::Jsonb(_) => ty == ScalarType::Jsonb,
         Value::JsonPath(_) => ty == ScalarType::JsonPath,
         // Host scalar functions declare a scalar result; a container/unfetched value never matches.
@@ -2256,6 +2260,7 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
         | Value::Host(_)
         | Value::Uuid(_)
         | Value::Bytea(_)
+        | Value::Json(_)
         | Value::Unfetched(_) => false,
     }
 }

@@ -2103,7 +2103,9 @@ fn value_payload(ty: &ColType, v: &Value) -> Vec<u8> {
         // json's payload is the verbatim UTF-8 (no length prefix — the chain tracks its own length,
         // exactly like text), jsonpath's its canonical text; jsonb's payload is the tagged-node tree body
         // (spec/design/json.md §4/§2, jsonpath.md §1).
-        (ColType::Scalar(_), Value::Json(s) | Value::JsonPath(s)) => s.as_bytes().to_vec(),
+        (ColType::Scalar(_) | ColType::Host(_), Value::Json(s) | Value::JsonPath(s)) => {
+            s.as_bytes().to_vec()
+        }
         (ColType::Scalar(_), Value::Jsonb(n)) => {
             let mut out = Vec::new();
             encode_jsonb_body(n, &mut out);
@@ -2133,6 +2135,9 @@ fn payload_bytes<'v>(ty: &ColType, v: &'v Value) -> Cow<'v, [u8]> {
             ColType::Scalar(_),
             Value::Text(s) | Value::Bpchar(s) | Value::Json(s) | Value::JsonPath(s),
         ) => Cow::Borrowed(s.as_bytes()),
+        // A json value's body (the preloaded type with no scalar member, builtin-registration.md
+        // §3.6 item 5).
+        (ColType::Host(_), Value::Json(s)) => Cow::Borrowed(s.as_bytes()),
         (ColType::Host(_) | ColType::Scalar(_), Value::Bytea(b)) => Cow::Borrowed(b),
         (ColType::Host(_), Value::Host(h)) => Cow::Borrowed(h.body()),
         _ => Cow::Owned(value_payload(ty, v)),
@@ -2154,12 +2159,9 @@ fn value_from_payload(ty: &ColType, payload: Vec<u8>) -> Result<Value> {
         }
         // The catalog tree's internal varbytes carrier column.
         ColType::Scalar(s) if s.is_varbytes_carrier() => Ok(Value::Bytea(payload)),
-        // A host value's body is a bytea's (host-types.md §8); bytea's own is held inline.
-        ColType::Host(e) => Ok(crate::host_type::host_value_of(&e.entry, payload)),
-        ColType::Scalar(s) if s.is_json() => {
-            let str = String::from_utf8(payload).map_err(|_| corrupt("non-UTF-8 json value"))?;
-            Ok(Value::Json(str))
-        }
+        // A host value's body is a bytea's (host-types.md §8); bytea's own is held inline, and
+        // json's is its inline value, UTF-8 checked.
+        ColType::Host(e) => crate::host_type::stored_host_value(&e.entry, payload),
         // A stored jsonpath is its canonical text, UTF-8 checked and not compiled (jsonpath.md §1).
         ColType::Scalar(ScalarType::JsonPath) => {
             let str =
@@ -9964,6 +9966,19 @@ fn read_host_inline(
         // varbytes carrier's raw form.
         return read_inline_scalar(ScalarType::CarrierVarbytes, buf, pos, mode);
     }
+    if let Some(k) = e.inline_scalarless() {
+        // A string-valued inline type's body (json's: verbatim text, length-prefixed exactly like
+        // text, spec/design/json.md §4): its inline value, UTF-8 checked (builtin-registration.md
+        // §3.6 item 5).
+        let len = read_u16(buf, pos)? as usize;
+        let bytes = take(buf, pos, len)?;
+        if !mode.constructs() {
+            return Ok(Value::Null); // skip: no alloc, no UTF-8 validation
+        }
+        let s = String::from_utf8(bytes.to_vec())
+            .map_err(|_| corrupt(&format!("non-UTF-8 {} value", e.name)))?;
+        return Ok(k.string_value(s));
+    }
     if u.is_int() {
         return match read_inline_scalar(u.carrier(), buf, pos, mode)? {
             Value::Int(n) => Ok(crate::host_type::host_int_value_of(e, n)),
@@ -10241,17 +10256,6 @@ fn read_inline_scalar(
                 return Ok(Value::Null); // skip: no alloc
             }
             Ok(Value::Bytea(bytes.to_vec()))
-        }
-        ScalarType::Json => {
-            // json: verbatim text, length-prefixed exactly like text (spec/design/json.md §4).
-            let len = read_u16(buf, pos)? as usize;
-            let bytes = take(buf, pos, len)?;
-            if !mode.constructs() {
-                return Ok(Value::Null); // skip: no alloc, no UTF-8 validation
-            }
-            let s =
-                String::from_utf8(bytes.to_vec()).map_err(|_| corrupt("non-UTF-8 json value"))?;
-            Ok(Value::Json(s))
         }
         ScalarType::JsonPath => {
             // jsonpath: its canonical text in json's form, UTF-8 checked and not compiled
@@ -12392,7 +12396,9 @@ mod tests {
             ),
             (ColType::Scalar(ScalarType::Float32), Value::Float32(-2.5)),
             (
-                ColType::Scalar(ScalarType::Json),
+                ColType::Host(crate::host_type::HostUse::of(
+                    crate::host_type::json_entry().clone(),
+                )),
                 Value::Json("{\"k\": 1}".to_string()),
             ),
             (ColType::Scalar(ScalarType::Jsonb), Value::Jsonb(doc)),

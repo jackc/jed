@@ -759,7 +759,7 @@ fn host_lane_text_result_must_be_utf8() {
     // (extensibility.md §4.2.1 "The output"): an invalid sequence or a NUL byte fails THAT row with
     // 22021, naming the sequence's bytes; the rows before it stand, and an earlier row's error from
     // another expression still wins.
-    let bad = |name: &str, result: ScalarType| {
+    let bad = |name: &str, result: &str| {
         HostFunction::lanes(
             name,
             vec![ScalarType::Int64],
@@ -780,8 +780,8 @@ fn host_lane_text_result_must_be_utf8() {
         .volatility(Volatility::Immutable)
     };
     let env = Environment::builder()
-        .register_function(bad("bad_text", ScalarType::Text))
-        .and_then(|b| b.register_function(bad("bad_json", ScalarType::Json)))
+        .register_function(bad("bad_text", "text"))
+        .and_then(|b| b.register_function(bad("bad_json", "json")))
         .unwrap_or_else(|e| panic!("register: {}", e.message))
         .build();
     let mut db = db_ext(

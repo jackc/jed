@@ -45,11 +45,14 @@ test("btree operator classes match spec/types/scalars.toml", () => {
     const st = scalarTypeFromName(id);
     if (st === undefined) {
       // A built-in with no scalar member (builtin-registration.md §3.6 item 5): its column's class,
-      // named for the type, which an inference decoration names.
+      // named for the type, which an inference decoration names; none for a type with no equality
+      // (json).
       const e = preloadedNamed(id);
       assert.notEqual(e, null, `unknown type id ${id}`);
-      assert.equal(`${e!.name}_ops`, want, `${id}: btree_opclass`);
-      assert.equal(canonicalBtreeOpclass(want!), want, `${id}: canonical btree_opclass`);
+      assert.equal(e!.comparable ? `${e!.name}_ops` : null, want, `${id}: btree_opclass`);
+      if (want !== null) {
+        assert.equal(canonicalBtreeOpclass(want), want, `${id}: canonical btree_opclass`);
+      }
       continue;
     }
     assert.equal(btreeOpclass(st), want, `${id}: btree_opclass`);

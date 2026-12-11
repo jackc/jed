@@ -44,7 +44,6 @@ import {
   isFloat,
   isInteger,
   isInterval,
-  isJson,
   isJsonb,
   isJsonPath,
   isText,
@@ -72,7 +71,15 @@ import { compile as compileJsonPath, render as renderJsonPath } from "./jsonpath
 import type { BinaryOp, InsertValue, Literal } from "./ast.ts";
 import { checkHostUse, type ColField, type ColType } from "./catalog.ts";
 import type { EnumType } from "./enum_type.ts";
-import { bindHost, type HostTypeEntry, parseHost } from "./host_type.ts";
+import {
+  bindHost,
+  type HostTypeEntry,
+  inlineEntryOf,
+  inlineValueText,
+  parseHost,
+  parseTypeInput,
+} from "./host_type.ts";
+import { castAppliesIn, lookupPreloadedCast } from "./cast_registry.ts";
 import { storeHostTypmod } from "./host_typmod.ts";
 import { rangeForElement } from "./range.ts";
 import type { Engine, EvalEnv, RExpr } from "./executor.ts";
@@ -181,11 +188,6 @@ export function storeValue(
         const n = parseFloatLiteral(v.text, colTy);
         return colTy === "f32" ? float32Value(n) : float64Value(n);
       }
-      // ... or to a json column (spec/design/json.md §4): validate, store verbatim; malformed → 22P02.
-      if (isJson(colTy)) {
-        validateJson(v.text);
-        return jsonValue(v.text);
-      }
       // ... or to a jsonb column (§2): parse + canonicalize; malformed → 22P02.
       if (isJsonb(colTy)) return jsonbValue(jsonbIn(v.text));
       // ... or to a jsonpath column through jsonpath_in: compiled, kept as its canonical text;
@@ -219,16 +221,13 @@ export function storeValue(
       throw typeError(
         "cannot store an interval value in " + canonicalName(colTy) + " column " + colName,
       );
-    // A json value stores into a json column verbatim. json → jsonb remains explicit-only.
+    // A json value stores into a json column (storeInline); json → jsonb remains explicit-only.
     case "json":
-      if (isJson(colTy)) return v;
       throw typeError(
         "cannot store a json value in " + canonicalName(colTy) + " column " + colName,
       );
     case "jsonb":
       if (isJsonb(colTy)) return v;
-      // jsonb → json is an assignment cast (json.md §6.1): store jsonbOut's canonical text.
-      if (isJson(colTy)) return jsonValue(jsonbOut(v.node));
       throw typeError(
         "cannot store a jsonb value in " + canonicalName(colTy) + " column " + colName,
       );
@@ -436,6 +435,7 @@ export function coerceForStore(
 // built-in store mismatch 42804 (layout-classes.md §13.1). An unavailable type is XX002 (§9).
 export function storeHost(v: Value, e: HostTypeEntry, notNull: boolean, colName: string): Value {
   if (e.unavailable !== "") throw e.unavailableErr();
+  if (e.inline) return storeInline(v, e, notNull, colName);
   switch (v.kind) {
     case "null":
       if (notNull) throw notNullViolation(colName);
@@ -451,6 +451,31 @@ export function storeHost(v: Value, e: HostTypeEntry, notNull: boolean, colName:
     default:
       throw typeError(`cannot store ${storedValueNoun(v)} value in ${e.name} column ${colName}`);
   }
+}
+
+// storeInline is storeHost for a built-in type with no scalar member whose values are inline (json,
+// builtin-registration.md §3.6 item 5): NULL honours NOT NULL (23502); a value of its inline kind is
+// taken; a text value (a bound parameter, an adapted literal) is read by its input (22P02); a value of
+// a type with a casts.toml assignment cast into it (jsonb → json, json.md §6.1, admitted at resolve by
+// inlineAssignable) is converted by that I/O cast, its text read by the input; any other value is the
+// store mismatch 42804.
+function storeInline(v: Value, e: HostTypeEntry, notNull: boolean, colName: string): Value {
+  if (v.kind === "null") {
+    if (notNull) throw notNullViolation(colName);
+    return v;
+  }
+  if (v.kind === e.valueKind) return v;
+  if (v.kind === "text") return parseTypeInput(e, v.text);
+  const src = inlineEntryOf(v);
+  if (src !== null) {
+    const c = lookupPreloadedCast(src, e);
+    if (c !== null && castAppliesIn(c, "assignment")) {
+      // jsonb_out's canonical text is well-formed json, so the input's check is skipped.
+      if (v.kind === "jsonb" && e.valueKind === "json") return jsonValue(jsonbOut(v.node));
+      return parseTypeInput(e, inlineValueText(src, v));
+    }
+  }
+  throw typeError(`cannot store ${storedValueNoun(v)} value in ${e.name} column ${colName}`);
 }
 
 // storedValueNoun names a scalar value's type in a store mismatch, as storeValue's arms do ("an
@@ -801,7 +826,7 @@ export function coerceStringToArray(s: string, elem: ColType, iz: InputZone): Va
 export function coerceArrayElementText(tok: string, elem: ColType, iz: InputZone): Value {
   if (elem.kind === "composite") return coerceRecordTextToValue(tok, elem, iz);
   if (elem.kind === "enum") return { kind: "enum", e: elem.t.parse(tok) };
-  if (elem.kind === "scalar" && elem.host !== undefined) return parseHost(elem.host, tok);
+  if (elem.kind === "scalar" && elem.host !== undefined) return parseTypeInput(elem.host, tok);
   if (elem.kind === "array") return coerceStringToArray(tok, elem.elem, iz);
   // A range element is unreachable: array-of-range is not a storable jed type (R2), so an array
   // element ColType is never a range.
@@ -833,7 +858,8 @@ export function coerceRecordTextToValue(
     const f = ct.fields[i]!;
     if (f.type.kind === "composite") return coerceRecordTextToValue(tok, f.type, iz);
     if (f.type.kind === "enum") return { kind: "enum", e: f.type.t.parse(tok) } as Value;
-    if (f.type.kind === "scalar" && f.type.host !== undefined) return parseHost(f.type.host, tok);
+    if (f.type.kind === "scalar" && f.type.host !== undefined)
+      return parseTypeInput(f.type.host, tok);
     // An array field applies its element typmod under the explicit-cast rule (array.md §13).
     if (f.type.kind === "array") {
       return castArrayTypmod(coerceStringToArray(tok, f.type.elem, iz), {

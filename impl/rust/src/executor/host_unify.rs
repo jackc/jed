@@ -61,7 +61,6 @@ pub(crate) fn type_category(t: &ResolvedType) -> (u8, bool) {
         ResolvedType::Composite(_) => (b'C', false),
         ResolvedType::Enum(_) => (b'E', false),
         ResolvedType::Range(_) => (b'R', false),
-        ResolvedType::Json => scalar_category(ScalarType::Json),
         ResolvedType::Jsonb => scalar_category(ScalarType::Jsonb),
         ResolvedType::JsonPath => scalar_category(ScalarType::JsonPath),
         _ => resolved_to_scalar(t).map_or((b'U', false), scalar_category),

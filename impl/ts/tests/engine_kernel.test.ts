@@ -27,7 +27,7 @@ import {
   type WindowPlan,
 } from "../src/executor.ts";
 import { hostCallNode } from "../src/host_resolve.ts";
-import { BYTEA_RT, UUID_RT } from "../src/host_type.ts";
+import { BYTEA_RT, JSON_RT, UUID_RT } from "../src/host_type.ts";
 import { ENGINE_KERNEL_ROWS } from "../src/kernels_gen.ts";
 import {
   createMemoryDatabase,
@@ -762,7 +762,7 @@ test("every aggregate row binds an aggregate kernel", () => {
     [row("corr", "numeric", "numeric"), dec, "corr", f64],
     [row("array_agg", "any"), text, "arrayAgg", textArr],
     [row("array_agg", "any"), textArr, "arrayAggArray", textArr],
-    [row("json_agg_strict", "any"), text, "jsonAgg", { kind: "json" }],
+    [row("json_agg_strict", "any"), text, "jsonAgg", JSON_RT],
   ];
   for (const [a, arg, plan, res, width] of cases) {
     const [p, r, w] = bindAggregateKernel(aggregateKernelAt(tier, a, arg), arg);
@@ -822,7 +822,7 @@ test("every hand-resolved aggregate binds the aggregate kernel its call's types 
     ["percentile_cont", [arr(f64), iv], iv, "orderedSetContInterval", arr(iv)],
     ["rank", [i32, text, i32, text], none, "hypoRank", resolvedTypeOf("i64")],
     ["cume_dist", [i32, i32], none, "hypoCumeDist", f64],
-    ["json_object_agg", [text, i32], text, "jsonObjectAgg", { kind: "json" }],
+    ["json_object_agg", [text, i32], text, "jsonObjectAgg", JSON_RT],
     ["jsonb_object_agg_unique", [text, i32], text, "jsonObjectAgg", { kind: "jsonb" }],
   ];
   for (const [name, args, at, plan, res] of cases) {

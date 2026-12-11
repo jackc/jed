@@ -85,7 +85,6 @@ import {
   isFloat,
   isInteger,
   isInterval,
-  isJson,
   isJsonb,
   isJsonPath,
   isText,
@@ -871,8 +870,6 @@ export function commonType(a: ResolvedType, b: ResolvedType): ResolvedType | nul
 // builtinScalarOf is t's built-in scalar type: a role type's kind, or a preloaded type's scalar.
 function builtinScalarOf(t: ResolvedType): ScalarType | null {
   switch (t.kind) {
-    case "json":
-      return "json";
     case "jsonb":
       return "jsonb";
     case "jsonpath":
@@ -1032,8 +1029,6 @@ export function scalarForParamHint(rt: ResolvedType): ScalarType | null {
       return "time";
     case "interval":
       return "interval";
-    case "json":
-      return "json";
     case "jsonb":
       return "jsonb";
     case "jsonpath":
@@ -1443,8 +1438,8 @@ export function stringLiteralAdaptsTo(colTy: ScalarType): boolean {
 
 // assignableTo is the authoritative scalar storage-assignment predicate used by INSERT ...
 // SELECT, expression defaults, UPDATE, and ON CONFLICT DO UPDATE. It is the family-level subset
-// of storeValue: identities for every storable scalar, lossless numeric widening, and jsonb → json
-// assignment rendering. Containers are handled separately.
+// of storeValue: identities for every storable scalar and lossless numeric widening (jsonb → json is
+// inlineAssignable's, json having no scalar member). Containers are handled separately.
 export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
   switch (t.kind) {
     case "null":
@@ -1485,10 +1480,8 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
       return isTime(colTy);
     case "interval":
       return isInterval(colTy);
-    case "json":
-      return isJson(colTy);
     case "jsonb":
-      return isJsonb(colTy) || isJson(colTy);
+      return isJsonb(colTy);
     case "jsonpath":
       // A jsonpath assigns only to a jsonpath column (jsonpath.md §1, format v75).
       return isJsonPath(colTy);

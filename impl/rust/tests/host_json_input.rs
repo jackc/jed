@@ -101,7 +101,7 @@ fn host_json_result_is_read_through_json_in() {
     let row = HostFunction::new(
         "row_doc",
         vec![ScalarType::Text],
-        ScalarType::Json,
+        "json",
         Box::new(
             |_ctx: &mut jed::HostContext<'_>, args: &[Value]| -> jed::Result<Value> {
                 Ok(Value::Json(doc(&text_of(&args[0]))))
@@ -111,7 +111,7 @@ fn host_json_result_is_read_through_json_in() {
     let batch = HostFunction::batched(
         "batch_doc",
         vec![ScalarType::Text],
-        ScalarType::Json,
+        "json",
         Box::new(
             |_ctx: &mut jed::HostContext<'_>,
              args: &[Vec<Value>],
@@ -127,7 +127,7 @@ fn host_json_result_is_read_through_json_in() {
     let lane = HostFunction::lanes(
         "lane_doc",
         vec![ScalarType::Text],
-        ScalarType::Json,
+        "json",
         Box::new(
             |_ctx: &mut jed::HostContext<'_>, args: &[Lane<'_>], out: &mut LaneOut<'_>| {
                 for (o, v) in out.as_var().iter_mut().zip(lane_strings(&args[0])) {

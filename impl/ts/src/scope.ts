@@ -83,7 +83,6 @@ import {
   isFloat,
   isInteger,
   isInterval,
-  isJson,
   isJsonPath,
   isJsonb,
   isText,
@@ -1089,8 +1088,8 @@ export function resolvedTypeOf(ty: ScalarType): ResolvedType {
   if (isBool(ty)) return { kind: "bool" };
   if (isDecimal(ty)) return { kind: "decimal" };
   if (isFloat(ty)) return { kind: "float", ty };
-  // A class carrier is no type (builtin-registration.md §3.6 item 5): uuid's and bytea's resolved
-  // types are their entries (UUID_RT, BYTEA_RT), never a scalar's.
+  // A class carrier is no type (builtin-registration.md §3.6 item 5): uuid's, bytea's and json's
+  // resolved types are their entries (UUID_RT, BYTEA_RT, JSON_RT), never a scalar's.
   if (isBytesCarrier(ty) || isVarbytesCarrier(ty)) {
     throw new Error(`BUG: the ${ty} class carrier has no resolved type`);
   }
@@ -1099,7 +1098,6 @@ export function resolvedTypeOf(ty: ScalarType): ResolvedType {
   if (isDate(ty)) return { kind: "date" };
   if (isTime(ty)) return { kind: "time" };
   if (isInterval(ty)) return { kind: "interval" };
-  if (isJson(ty)) return { kind: "json" };
   if (isJsonb(ty)) return { kind: "jsonb" };
   if (isJsonPath(ty)) return { kind: "jsonpath" };
   return { kind: "int", ty };
@@ -1188,8 +1186,6 @@ export function rtName(t: ResolvedType): string {
       return "time";
     case "interval":
       return "interval";
-    case "json":
-      return "json";
     case "jsonb":
       return "jsonb";
     case "jsonpath":
@@ -2112,8 +2108,6 @@ export function typeFromResolved(rt: ResolvedType): Type {
       return scalarT("time");
     case "interval":
       return scalarT("interval");
-    case "json":
-      return scalarT("json");
     case "jsonb":
       return scalarT("jsonb");
     case "jsonpath":

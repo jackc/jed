@@ -663,9 +663,9 @@ export type ColType =
 // wherever a width is taken, hostBytesWidth), the varbytes carrier for varbytes — with the entry the
 // codec wraps decoded values in.
 export function hostColType(e: HostTypeEntry): ColType {
-  // An inline preloaded type (every built-in scalar but uuid and bytea) stores as its own scalar
-  // (layout-classes.md §13.7).
-  if (e.inline) return { kind: "scalar", scalar: e.scalar!, fixedDec: undefined };
+  // A built-in type with a scalar member (every built-in but uuid, bytea and json) stores as its own
+  // scalar (layout-classes.md §13.7).
+  if (e.scalarMember()) return { kind: "scalar", scalar: e.scalar!, fixedDec: undefined };
   return { kind: "scalar", scalar: e.carrier, fixedDec: undefined, host: e, hostWidth: e.width };
 }
 
@@ -674,7 +674,8 @@ export function hostColType(e: HostTypeEntry): ColType {
 // it decodes (layout-classes.md §13.7 7i item 3). The class is e's own except at a use whose typmod a
 // class rule maps to another.
 export function hostUseColType(e: HostTypeEntry, l: { classCode: number; width: number }): ColType {
-  if (e.inline || (l.classCode === e.classCode && l.width === e.width)) return hostColType(e);
+  if (e.scalarMember() || (l.classCode === e.classCode && l.width === e.width))
+    return hostColType(e);
   if (!HOST_CLASS_CODE_OK.has(l.classCode)) return hostColType(e);
   const scalar = hostLayoutCarrier({
     classCode: l.classCode,
