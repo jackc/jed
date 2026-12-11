@@ -222,13 +222,30 @@ export type OnCommitAction = "preserveRows" | "deleteRows" | "drop";
 // ExclusionOp is one element's operator in an EXCLUDE constraint (spec/design/gist.md §7) — the WITH
 // operator of a (column WITH op) pair. "overlaps" is && (a range column, range_ops); "equal" is = (a
 // fixed-width keyable scalar, the in-core btree_gist). Both are SYMMETRIC, the property an exclusion
-// operator must have. Persisted as the v21 per-element strategy byte (&& = 0, = 1; format.md).
-export type ExclusionOp = "overlaps" | "equal";
+// operator must have. "host" is an operator of a host type's own GiST opclass
+// (builtin-registration.md §7 step 7d): a registered host operator that is its own commutator, or the
+// type's `=` when the opclass lists it. Persisted as the v21 per-element strategy byte (&& = 0, = 1,
+// a host operator = 2 followed by its symbol and right type, v87; format.md).
+export type ExclusionOp = "overlaps" | "equal" | "host";
 
 // ExclusionElement is one (column, operator) element of an EXCLUDE constraint — a member column
 // ordinal into the owning table and its WITH operator. The element order matches the backing GiST
-// index's column order (spec/design/gist.md §7/§8).
-export type ExclusionElement = { column: number; op: ExclusionOp };
+// index's column order (spec/design/gist.md §7/§8). A "host" element also names its operator: the
+// symbol and the right operand's type (the column's own, as PostgreSQL resolves an exclusion
+// operator over (type, type)).
+export type ExclusionElement = {
+  column: number;
+  op: ExclusionOp;
+  symbol?: string;
+  right?: HostSig;
+};
+
+// exclusionElementSymbol is the element's WITH operator as written.
+export function exclusionElementSymbol(el: ExclusionElement): string {
+  if (el.op === "equal") return "=";
+  if (el.op === "host") return el.symbol!;
+  return "&&";
+}
 
 // ExclusionConstraint is one EXCLUDE constraint (spec/design/gist.md §7): its (relation-namespace)
 // name, the backing GiST index that enforces it (by name — the constraint IS its index, the

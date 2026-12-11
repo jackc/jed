@@ -1738,15 +1738,23 @@ class Parser {
       using = this.expectIdentifier();
     }
     this.expect("lparen");
-    const elements: { column: string; op: string }[] = [];
+    const elements: { column: string; opclass: string; op: string }[] = [];
     for (;;) {
       const column = this.expectIdentifier();
+      // An optional operator-class name before WITH (PostgreSQL's index_elem opt_qualified_name,
+      // builtin-registration.md §7 step 7d): any word but WITH, positional so non-reserved.
+      let opclass = "";
+      const t = this.peek();
+      if ((t.kind === "word" && t.word !== "with") || t.kind === "quotedIdent") {
+        opclass = this.expectIdentifier();
+      }
       this.expectKeyword("with");
-      // The operator is a single token (= / &&); render it to source text for execution.
+      // The operator is a single token (=, && or a host operator's symbol); render it to source
+      // text for execution.
       const start = this.pos;
       this.advance();
       const op = renderTokens(this.tokens.slice(start, this.pos));
-      elements.push({ column, op });
+      elements.push({ column, opclass, op });
       const k = this.advance().kind;
       if (k === "comma") continue;
       if (k === "rparen") break;

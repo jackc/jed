@@ -1639,6 +1639,7 @@ function register(b: EnvironmentBuilder): void {
   for (const k of windowKernels()) b.registerKernel(k);
   registerOrderedSet(b);
   registerBand(b);
+  registerWordset(b);
 }
 
 // bandOf is floor(v / 10): monotonic, so a [min, max] bound holds every band between its ends'.
@@ -1662,10 +1663,10 @@ function lessBytes(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 // registerBand registers band64, an int64-class type ("#n", as ord64) with a GiST operator class of
-// its own (builtin-registration.md §7 step 7c), last: `v ~= q` (band_has) holds when v lies in band
-// q, floor(v / 10) = q; band64(i64) and the assignment cast i64 → band64 build one; and band_ops
-// bounds a subtree by the [min, max] of its values, whose routines read the class's key bytes
-// (big-endian, sign bit flipped).
+// its own (builtin-registration.md §7 step 7c), before wordset: `v ~= q` (band_has) holds when v
+// lies in band q, floor(v / 10) = q; band64(i64) and the assignment cast i64 → band64 build one;
+// and band_ops bounds a subtree by the [min, max] of its values, whose routines read the class's key
+// bytes (big-endian, sign bit flipped). band_ops also lists the type's `=` (§7 step 7d).
 function registerBand(b: EnvironmentBuilder): void {
   b.registerType({
     name: "band64",
@@ -1694,7 +1695,12 @@ function registerBand(b: EnvironmentBuilder): void {
   b.registerOperator({ symbol: "~=", function: "band_has", left: "band64", right: "i64" });
   b.registerGistOpclass("band64", {
     name: "band_ops",
-    operators: [{ symbol: "~=", right: "i64" }],
+    // `=` is the type's own equality (builtin-registration.md §7 step 7d), so `b = q` and
+    // EXCLUDE … (b WITH =) take the opclass.
+    operators: [
+      { symbol: "~=", right: "i64" },
+      { symbol: "=", right: "band64" },
+    ],
     // A leaf's bound is [v, v]: its key twice.
     leafKey: (key) => {
       const out = new Uint8Array(key.length * 2);
@@ -1712,12 +1718,95 @@ function registerBand(b: EnvironmentBuilder): void {
       out.set(hi, 8);
       return out;
     },
-    consistent: (bound, _symbol, q) => {
+    consistent: (bound, symbol, q) => {
+      if (symbol === "=") {
+        const v = hostIntArg(q);
+        return bandKey(bound.subarray(0, 8)) <= v && v <= bandKey(bound.subarray(8));
+      }
       const band = intArg(q);
       return (
         bandOf(bandKey(bound.subarray(0, 8))) <= band && band <= bandOf(bandKey(bound.subarray(8)))
       );
     },
+  });
+}
+
+// wordsOf is a wordset body's words: its comma-separated parts, empty parts dropped.
+function wordsOf(body: Uint8Array): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  let start = 0;
+  for (let i = 0; i <= body.length; i++) {
+    if (i === body.length || body[i] === 0x2c) {
+      if (i > start) out.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  return out;
+}
+
+// hasWord reports whether words holds w, byte for byte.
+function hasWord(words: Uint8Array[], w: Uint8Array): boolean {
+  return words.some((x) => x.length === w.length && x.every((c, i) => c === w[i]));
+}
+
+// registerWordset registers wordset, a varbytes type whose value is a set of words, written
+// comma-separated ('red,blue'), with a GIN operator class of its own (builtin-registration.md §7 step
+// 7e), last: `a @> b` (wordset_contains) holds when every word of b is in a, `a && b`
+// (wordset_overlaps) when they share a word, and wordset_ops indexes each word as a term. The body is
+// the text as written (no canonical order), so two spellings of one set are distinct values.
+function registerWordset(b: EnvironmentBuilder): void {
+  b.registerType({
+    name: "wordset",
+    componentId: LAYOUTS_COMPONENT_ID,
+    input: textInput,
+    output: textOutput,
+  });
+  b.registerFunction({
+    name: "wordset_contains",
+    argTypes: ["wordset", "wordset"],
+    result: "bool",
+    kernel: (_ctx, args) => {
+      const a = wordsOf(hostBody(args[0]!));
+      return boolValue(wordsOf(hostBody(args[1]!)).every((w) => hasWord(a, w)));
+    },
+    volatility: "immutable",
+    componentId: componentOf("wordset_contains", ["wordset", "wordset"]),
+  });
+  b.registerFunction({
+    name: "wordset_overlaps",
+    argTypes: ["wordset", "wordset"],
+    result: "bool",
+    kernel: (_ctx, args) => {
+      const a = wordsOf(hostBody(args[0]!));
+      return boolValue(wordsOf(hostBody(args[1]!)).some((w) => hasWord(a, w)));
+    },
+    volatility: "immutable",
+    componentId: componentOf("wordset_overlaps", ["wordset", "wordset"]),
+  });
+  b.registerOperator({
+    symbol: "@>",
+    function: "wordset_contains",
+    left: "wordset",
+    right: "wordset",
+  });
+  b.registerOperator({
+    symbol: "&&",
+    function: "wordset_overlaps",
+    left: "wordset",
+    right: "wordset",
+    commutator: "&&",
+  });
+  b.registerGinOpclass("wordset", {
+    name: "wordset_ops",
+    operators: [
+      { symbol: "@>", right: "wordset" },
+      { symbol: "&&", right: "wordset" },
+    ],
+    extractValue: wordsOf,
+    extractQuery: (symbol, q) => ({
+      terms: wordsOf(hostBody(q)),
+      mode: symbol === "@>" ? "all" : "any",
+    }),
   });
 }
 

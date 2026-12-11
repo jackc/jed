@@ -2475,6 +2475,19 @@ export function gistHostMatch(
   if (filter.kind === "and") {
     return gistHostMatch(filter.lhs, colGlobal, g) ?? gistHostMatch(filter.rhs, colGlobal, g);
   }
+  // The type's own `=`, when the opclass lists it (builtin-registration.md §7 step 7d): a
+  // comparison of the bare column with a constant, which the comparison resolved to the type's.
+  if (filter.kind === "compare" && filter.op === "eq" && g.listsEqual()) {
+    const l = filter.lhs;
+    const r = filter.rhs;
+    if (l.kind === "column" && l.index === colGlobal && rexprIsConstant(r)) {
+      return { query: r, symbol: "=" };
+    }
+    if (r.kind === "column" && r.index === colGlobal && rexprIsConstant(l)) {
+      return { query: l, symbol: "=" };
+    }
+    return null;
+  }
   if (
     filter.kind === "hostFunc" &&
     filter.op &&
@@ -2570,6 +2583,11 @@ export function opclassIsDefault(
   ci: number,
   name: string,
 ): boolean {
+  if (kind === "gin" && ci >= 0) {
+    // A host type's own GIN opclass (builtin-registration.md §7 step 7e).
+    const t = columns[ci]!.type;
+    return t.kind === "host" && t.entry !== null && t.entry.gin?.name === name;
+  }
   if (kind !== "gist" || ci < 0) return false;
   const t = columns[ci]!.type;
   if (t.kind !== "host" || t.entry === null) return false;

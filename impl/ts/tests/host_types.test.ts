@@ -138,7 +138,7 @@ import { LAYOUT_CLASSES } from "../src/layout_gen.ts";
 import { isClass } from "../src/layout.ts";
 import { ginElementAdmitted } from "../src/executor.ts";
 import { specPath } from "./tomlmini.ts";
-import { bytesEqual } from "./util.ts";
+import { bytesEqual, queryOutcome } from "./util.ts";
 
 const scratch = mkdtempSync(join(tmpdir(), "jed-host-types-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -1234,9 +1234,97 @@ test("host_inet_table.jed: reads back through both indexes and checks clean", ()
   }
 });
 
+// The host_exclude_table.jed statements (format v87, builtin-registration.md §7 step 7d): an
+// EXCLUDE over inet with inet_ops' `&&`, whose element persists the host operator and whose backing
+// GiST index records its function. Must match spec/fileformat/verify.rb's HOST_EXCLUDE_TABLE.
+const HOST_EXCLUDE_GOLDEN_SQL = [
+  "CREATE TABLE t (id i32 PRIMARY KEY, net inet, EXCLUDE USING gist (net inet_ops WITH &&))",
+  "INSERT INTO t VALUES (1, '10.0.0.0/16'), (2, '192.168.1.0/24'), (3, '2001:db8::/48'), " +
+    "(4, NULL), (5, '10.1.0.0/16'), (6, '172.16.0.0/12'), (7, '::1')",
+];
+
+const HOST_EXCLUDE_FIXTURE = specPath("fileformat/fixtures/host_exclude_table.jed");
+
+test("host_exclude_table.jed: the TS core writes the golden byte-identically", () => {
+  const db = new Engine(inetEnv());
+  db.pageSize = HOST_INET_GOLDEN_PAGE_SIZE;
+  for (const sql of HOST_EXCLUDE_GOLDEN_SQL) execute(db, sql);
+  const image = toImage(db, HOST_INET_GOLDEN_PAGE_SIZE, 1n);
+  const want = new Uint8Array(readFileSync(HOST_EXCLUDE_FIXTURE));
+  assert.ok(
+    bytesEqual(image, want),
+    `host_exclude_table.jed: serialized bytes differ (got ${image.length} B, want ${want.length} B)`,
+  );
+});
+
+test("host_exclude_table.jed: enforces its constraint and checks clean", () => {
+  const path = join(scratch, "host_exclude.jed");
+  writeFileSync(path, readFileSync(HOST_EXCLUDE_FIXTURE));
+  const db = openDatabase(path, { skipFsync: true, environment: inetEnv() });
+  try {
+    assert.throws(
+      () => db.execute("INSERT INTO t VALUES (8, '10.0.3.0/24')"),
+      (e: unknown) => e instanceof EngineError && e.code() === "23P01",
+    );
+    db.execute("INSERT INTO t VALUES (8, '10.2.0.0/16')");
+    for (const level of ["quick", "full"] as const) {
+      const r = db.integrityCheck("main", { level, maxFindings: 0, constraints: level === "full" });
+      assert.deepEqual(r.findings, [], level);
+      assert.deepEqual(r.skipped, [], level);
+    }
+  } finally {
+    db.close();
+  }
+});
+
 function layoutsEnv(): Environment {
   return registerLayouts(Environment.builder()).build();
 }
+
+// The host_gin_table.jed statements (format v88, builtin-registration.md §7 step 7e): a GIN index
+// over the layouts extension's wordset through its own wordset_ops, which the index records. Must
+// match spec/fileformat/verify.rb's HOST_GIN_TABLE.
+const HOST_GIN_GOLDEN_SQL = [
+  "CREATE TABLE t (id i32 PRIMARY KEY, s wordset)",
+  "INSERT INTO t VALUES (1, 'red,green'), (2, 'blue'), (3, 'red,blue,red'), (4, ''), (5, NULL), (6, 'green,,yellow')",
+  "CREATE INDEX t_s ON t USING gin (s)",
+];
+
+const HOST_GIN_FIXTURE = specPath("fileformat/fixtures/host_gin_table.jed");
+
+test("host_gin_table.jed: the TS core writes the golden byte-identically", () => {
+  const db = new Engine(layoutsEnv());
+  db.pageSize = HOST_INET_GOLDEN_PAGE_SIZE;
+  for (const sql of HOST_GIN_GOLDEN_SQL) execute(db, sql);
+  const image = toImage(db, HOST_INET_GOLDEN_PAGE_SIZE, 1n);
+  const want = new Uint8Array(readFileSync(HOST_GIN_FIXTURE));
+  assert.ok(
+    bytesEqual(image, want),
+    `host_gin_table.jed: serialized bytes differ (got ${image.length} B, want ${want.length} B)`,
+  );
+});
+
+test("host_gin_table.jed: reads through its index and checks clean", () => {
+  const path = join(scratch, "host_gin.jed");
+  writeFileSync(path, readFileSync(HOST_GIN_FIXTURE));
+  const db = openDatabase(path, { skipFsync: true, environment: layoutsEnv() });
+  try {
+    const o = queryOutcome(db, "SELECT id FROM t WHERE s && 'yellow,blue' ORDER BY id");
+    assert.equal(o.kind, "query");
+    if (o.kind === "query")
+      assert.deepEqual(
+        o.rows.map((r) => render(r[0]!)),
+        ["2", "3", "6"],
+      );
+    for (const level of ["quick", "full"] as const) {
+      const r = db.integrityCheck("main", { level, maxFindings: 0, constraints: level === "full" });
+      assert.deepEqual(r.findings, [], level);
+      assert.deepEqual(r.skipped, [], level);
+    }
+  } finally {
+    db.close();
+  }
+});
 
 // host_layouts_table.jed's page size.
 const HOST_LAYOUTS_GOLDEN_PAGE_SIZE = 1024;

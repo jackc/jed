@@ -1140,6 +1140,10 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // Integer- and bool-class host GiST opclasses, recorded with the index (builtin-registration.md §7
   // step 7c).
   "host.int_gist_opclass",
+  // EXCLUDE with a host operator; `=` in a host GiST opclass (builtin-registration.md §7 step 7d).
+  "host.gist_exclude",
+  // A host GIN opclass of a type that is not an array (builtin-registration.md §7 step 7e).
+  "host.gin_opclass",
   // Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
   "host.lane_kernels",
   // Host aggregates (extensibility.md §4.2.3).
@@ -1400,6 +1404,8 @@ export type {
   HostJsonbOutput,
   HostJsonbTypeSpec,
   HostJsonbTypmodApply,
+  GinSearchMode,
+  HostGinOpclassSpec,
   HostGistOpclassSpec,
   HostGistOperatorSpec,
   HostBytesTypeSpec,

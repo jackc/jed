@@ -37,6 +37,7 @@ import {
   copyRegistration,
   type HostCastSpec,
   type HostCodecTypeSpec,
+  type HostGinOpclassSpec,
   type HostGistOpclassSpec,
   type HostOperatorSpec,
   type HostRegistration,
@@ -44,6 +45,7 @@ import {
   type HostTypeSpec,
   registerBuiltins,
   registerHostCast,
+  registerHostGinOpclass,
   registerHostGistOpclass,
   registerHostOperator,
   registerHostType,
@@ -616,6 +618,18 @@ export class EnvironmentBuilder {
   // for a missing union or consistent, 42883 for an operator that is not registered.
   registerGistOpclass(typeName: string, spec: HostGistOpclassSpec): this {
     registerHostGistOpclass(this.contents.hosts, this.scope, typeName, spec);
+    this.noteComponent();
+    return this;
+  }
+
+  // registerGinOpclass gives a registered host type that is not an array a GIN operator class of its
+  // own (builtin-registration.md §7 step 7e; host-types.md §7.4), in the component that registered
+  // the type. The type must be of a bytes, integer or bool class (0A000), as for a GiST opclass; each
+  // listed operator must already be registered with the type on the left (42883). 42704 for an
+  // unknown type, 42501 for a type another component (or jed) registered, 42710 when the type already
+  // has one, 42602 for an empty name, 22023 for a missing extractValue or extractQuery.
+  registerGinOpclass(typeName: string, spec: HostGinOpclassSpec): this {
+    registerHostGinOpclass(this.contents.hosts, this.scope, typeName, spec);
     this.noteComponent();
     return this;
   }

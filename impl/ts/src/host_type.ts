@@ -476,6 +476,35 @@ export interface HostGistOpclassSpec {
   version?: number;
 }
 
+// GinSearchMode is how a host GIN opclass's query terms combine (builtin-registration.md §7 step 7e;
+// PostgreSQL's GIN search modes): "any" — a row holding any of the terms is a candidate, no terms
+// match nothing; "all" — a row holding every term is a candidate, no terms make every row one;
+// "everything" — every row is a candidate (the index cannot narrow the query).
+export type GinSearchMode = "any" | "all" | "everything";
+
+// HostGinOpclassSpec is a GIN operator class for a host type that is not an array
+// (builtin-registration.md §7 step 7e; host-types.md §7.4): the index holds, for every row, the terms
+// extractValue yields from its value, and answers `col SYMBOL query` from the terms extractQuery
+// yields. jed sorts and deduplicates terms by their bytes and rechecks every candidate row with the
+// operator, so a term set that is too wide costs work, never a wrong row. A bytes-class type's
+// routines see its body; an integer- or bool-class type's its key bytes, as a GiST opclass's do.
+export interface HostGinOpclassSpec {
+  // The opclass name, accepted after the column in CREATE INDEX … USING gin (col name).
+  name: string;
+  // The operators the index can accelerate: each a registered host operator (symbol, the type,
+  // right).
+  operators?: HostGistOperatorSpec[];
+  // The terms of one stored value (in any order; duplicates are dropped).
+  extractValue: (body: Uint8Array) => Uint8Array[];
+  // The terms a row must hold to satisfy `value SYMBOL query`, and how they combine.
+  extractQuery: (symbol: string, query: Value) => { terms: Uint8Array[]; mode: GinSearchMode };
+  // componentId and version identify the opclass's routines, which a GIN index over it records: a
+  // reopen under another identity or version makes the index unusable until REINDEX. Absent (or ""
+  // and 0) take the type's own.
+  componentId?: string;
+  version?: number;
+}
+
 // CastContext says where a registered host cast applies (host-types.md §5.2).
 export type CastContext = "explicit" | "assignment" | "implicit";
 
@@ -634,6 +663,8 @@ export class HostTypeEntry {
   // The type's GiST opclass, or null. Set by registerGistOpclass on the builder's own entry; build()
   // copies entries, so an Environment built earlier never sees it.
   gist: HostGistEntry | null;
+  // The type's own GIN opclass (builtin-registration.md §7 step 7e), or null; set like gist.
+  gin: HostGinEntry | null = null;
   // The reason the type cannot be used ("" for a registered type).
   readonly unavailable: string;
   // The layout class as its descriptor byte (host-types.md §8) and, for bytes(n), its width.
@@ -1084,6 +1115,7 @@ export class HostTypeEntry {
   clone(): HostTypeEntry {
     const c = this.cloneEntry();
     c.component = this.component;
+    c.gin = this.gin;
     return c;
   }
 
@@ -1796,6 +1828,12 @@ export class HostGistEntry {
     return this.ops.some((op) => op.symbol === symbol && sigEqual(op.right, right));
   }
 
+  // listsEqual reports whether the opclass lists its type's own `=` (builtin-registration.md §7 step
+  // 7d), which serves `col = q` and EXCLUDE … WITH =.
+  listsEqual(): boolean {
+    return this.ops.some((op) => op.symbol === "=");
+  }
+
   // leafBound is a row's GiST bound: leafKey of its body, or (a copy of) the body itself.
   leafBound(body: Uint8Array): Uint8Array {
     return this.leafKey === null ? body.slice() : this.leafKey(body);
@@ -1804,6 +1842,40 @@ export class HostGistEntry {
   // usable reports whether the opclass has its routines (not MISSING_HOST_GIST).
   usable(): boolean {
     return this !== MISSING_HOST_GIST;
+  }
+}
+
+// HostGinEntry is a resolved host GIN opclass (builtin-registration.md §7 step 7e).
+export class HostGinEntry {
+  readonly name: string;
+  readonly componentId: string;
+  readonly version: number;
+  readonly ops: HostGistOp[];
+  readonly extractValue: (body: Uint8Array) => Uint8Array[];
+  readonly extractQuery: (
+    symbol: string,
+    query: Value,
+  ) => { terms: Uint8Array[]; mode: GinSearchMode };
+
+  constructor(
+    name: string,
+    ops: HostGistOp[],
+    extractValue: (body: Uint8Array) => Uint8Array[],
+    extractQuery: (symbol: string, query: Value) => { terms: Uint8Array[]; mode: GinSearchMode },
+    componentId: string,
+    version: number,
+  ) {
+    this.name = name;
+    this.ops = ops;
+    this.extractValue = extractValue;
+    this.extractQuery = extractQuery;
+    this.componentId = componentId;
+    this.version = version;
+  }
+
+  // opIndex is the position of (symbol, right) in the opclass's operator list, or -1.
+  opIndex(symbol: string, right: HostSig): number {
+    return this.ops.findIndex((op) => op.symbol === symbol && sigEqual(op.right, right));
   }
 }
 
@@ -3525,6 +3597,18 @@ export function registerHostGistOpclass(
   const ops: HostGistOp[] = [];
   for (const o of op.operators ?? []) {
     const right = sigType(reg.types, o.right);
+    if (o.symbol === "=") {
+      // The type's own equality (D8, not an overload): listed over (type, type), on a type that has
+      // one (builtin-registration.md §7 step 7d).
+      if (right !== e || !e.comparable) {
+        throw engineError(
+          "undefined_function",
+          `operator does not exist: ${e.name} = ${sigName(right)}`,
+        );
+      }
+      ops.push({ symbol: o.symbol, right });
+      continue;
+    }
     const found = reg.operators.some(
       (ho) => ho.symbol === o.symbol && ho.left === e && sigEqual(ho.right, right),
     );
@@ -3542,6 +3626,76 @@ export function registerHostGistOpclass(
     op.leafKey ?? null,
     op.union,
     op.consistent,
+    op.componentId !== undefined && op.componentId !== "" ? op.componentId : e.componentId,
+    op.version !== undefined && op.version !== 0 ? op.version : e.version,
+  );
+}
+
+// registerHostGinOpclass gives a registered host type that is not an array a GIN operator class of
+// its own (builtin-registration.md §7 step 7e), which CREATE INDEX … USING gin over a column of the
+// type takes, in the component scope: 42704 for an unknown type, 42501 for a type another component
+// (or jed) registered, 42710 when the type already has one, 22023 for a type with a class rule or a
+// missing routine, 0A000 for a class other than bytes, integer or bool, 42602 for an empty name, and
+// 42883 for an operator that is not a registered host operator.
+export function registerHostGinOpclass(
+  reg: HostRegistration,
+  scope: string,
+  typeName: string,
+  op: HostGinOpclassSpec,
+): void {
+  const e = findHostType(reg.types, typeName);
+  if (e === null) {
+    throw engineError("undefined_object", `type ${JSON.stringify(typeName)} does not exist`);
+  }
+  if (!ownsType(reg, scope, e)) {
+    throw engineError("insufficient_privilege", `must be owner of type ${typeName}`);
+  }
+  if (e.gin !== null) {
+    throw engineError(
+      "duplicate_object",
+      `type ${JSON.stringify(typeName)} already has a GIN operator class`,
+    );
+  }
+  if (e.classRule !== null) {
+    throw engineError(
+      "invalid_parameter_value",
+      `host type ${typeName}: a type with a class rule takes no GIN operator class`,
+    );
+  }
+  if (!hostGistClass(e.cls)) {
+    throw engineError(
+      "feature_not_supported",
+      `a GIN operator class on host type ${JSON.stringify(typeName)} of class ${hostLayoutName({ ...e.layout(), gist: false })} is not supported yet`,
+    );
+  }
+  if (typeof op.name !== "string" || op.name === "") {
+    throw engineError("invalid_name", `host type ${typeName}: GIN opclass name must not be empty`);
+  }
+  if (typeof op.extractValue !== "function" || typeof op.extractQuery !== "function") {
+    throw engineError(
+      "invalid_parameter_value",
+      `host type ${typeName}: GIN opclass needs extractValue and extractQuery`,
+    );
+  }
+  const ops: HostGistOp[] = [];
+  for (const o of op.operators ?? []) {
+    const right = sigType(reg.types, o.right);
+    const found = reg.operators.some(
+      (ho) => ho.symbol === o.symbol && ho.left === e && sigEqual(ho.right, right),
+    );
+    if (!found) {
+      throw engineError(
+        "undefined_function",
+        `operator does not exist: ${e.name} ${o.symbol} ${sigName(right)}`,
+      );
+    }
+    ops.push({ symbol: o.symbol, right });
+  }
+  e.gin = new HostGinEntry(
+    op.name,
+    ops,
+    op.extractValue,
+    op.extractQuery,
     op.componentId !== undefined && op.componentId !== "" ? op.componentId : e.componentId,
     op.version !== undefined && op.version !== 0 ? op.version : e.version,
   );
@@ -4008,6 +4162,17 @@ export function copyRegistration(
     types.push(c);
   }
   for (const c of types) {
+    if (c.gin !== null) {
+      const g = c.gin;
+      c.gin = new HostGinEntry(
+        g.name,
+        g.ops.map((op) => ({ symbol: op.symbol, right: remapSig(op.right, remap) })),
+        g.extractValue,
+        g.extractQuery,
+        g.componentId,
+        g.version,
+      );
+    }
     if (c.gist !== null) {
       const g = c.gist;
       c.gist = new HostGistEntry(

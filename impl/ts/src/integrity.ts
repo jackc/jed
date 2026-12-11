@@ -1703,7 +1703,17 @@ class Checker {
     }
     const snap = this.target.snap;
     const storage = this.target.storage;
-    const chk: ExclusionCheck = { exc, rindex: resolved };
+    let chk: ExclusionCheck;
+    try {
+      chk = storage.newExclusionCheck(table, exc, def, resolved, storage.indexMaintenanceEnv());
+    } catch (e) {
+      // A host operator now missing or stale: the constraint cannot be checked (§7 step 7d).
+      if (e instanceof EngineError && e.code() !== "57014") {
+        this.skipped.push({ object: exc.name, reason: "missing_host_function" });
+        return;
+      }
+      throw e;
+    }
     const colTypes = snap.stores.get(table.name)!.columnTypes();
     const colls: (Collation | null)[] = table.columns.map((c) =>
       c.collation !== null ? (snap.resolveCollation(c.collation) ?? null) : null,
@@ -1711,6 +1721,7 @@ class Checker {
     const indexes = {
       index: (name: string) => snap.indexStore(name),
       gist: (name: string) => snap.gistTreeFor(name),
+      row: (k: Uint8Array) => snap.stores.get(table.name)!.getSteps(k),
     };
     const self = this;
     yield* this.tableRows(table, null, function* (key, row) {

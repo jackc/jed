@@ -167,6 +167,7 @@ import {
   type ExclusionConstraint,
   type ExclusionElement,
   type ExclusionOp,
+  exclusionElementSymbol,
   type FkAction,
   type ForeignKey,
   type HostFuncDep,
@@ -595,6 +596,7 @@ import {
 import { windowRequiresOver } from "./host_window.ts";
 import {
   type HostCastEntry,
+  type HostGinEntry,
   type HostGistEntry,
   type HostOperatorEntry,
   type HostSig,
@@ -4320,6 +4322,11 @@ export class Engine {
         );
       }
       if (ty.kind !== "array") {
+        // A host type's own GIN opclass (builtin-registration.md §7 step 7e).
+        if (ty.kind === "host" && ty.entry !== null) {
+          if (ty.entry.unavailable !== "") throw ty.entry.unavailableErr();
+          if (ty.entry.gin !== null) return;
+        }
         throw engineError(
           "undefined_object",
           "data type " +
@@ -4409,6 +4416,14 @@ export class Engine {
           `column ${el.column} appears twice in exclusion constraint`,
         );
       const ty = table.columns[column]!.type;
+      // A written operator-class name must be the one the column already gets, as in CREATE INDEX
+      // (host-types.md §7.3); PostgreSQL resolves the opclass before the operator.
+      if (el.opclass !== "" && !opclassIsDefault(method, table.columns, column, el.opclass)) {
+        throw engineError(
+          "undefined_object",
+          `operator class ${JSON.stringify(el.opclass)} does not exist for access method ${JSON.stringify(method)}`,
+        );
+      }
       let op: ExclusionOp;
       if (method === "btree") {
         // The opclass first (PostgreSQL's ComputeIndexAttrs order), then the operator.
@@ -4419,6 +4434,14 @@ export class Engine {
             `operator ${el.op} is not a commutative member of the btree operator family of ${typeCanonicalName(ty)}`,
           );
         op = "equal";
+      } else if (ty.kind === "host" && ty.layout.gist) {
+        // A type with a GiST opclass of its own: any operator the opclass lists that is its own
+        // commutator (builtin-registration.md §7 step 7d).
+        const hel = this.hostExclusionElement(ty, el.op);
+        hel.column = column;
+        columns.push(column);
+        elements.push(hel);
+        continue;
       } else {
         op = gistExclusionOp(ty, el.op);
       }
@@ -4426,6 +4449,139 @@ export class Engine {
       elements.push({ column, op });
     }
     return { method, columns, elements };
+  }
+
+  // retypeGistDefinitions re-resolves, after ALTER COLUMN … TYPE, each GiST exclusion element over a
+  // retyped column (its operator under the new type: a host opclass's own, or a built-in strategy)
+  // and the host-operator dependencies its backing index records, and re-records the host opclasses
+  // of every GiST index keying a retyped column.
+  private retypeGistDefinitions(table: Table, retypedColumns: boolean[]): void {
+    const retyped = (ci: number): boolean => retypedColumns[ci] === true;
+    for (const ex of table.exclusions) {
+      const def = table.indexes.find((ix) => ix.name === ex.index);
+      if (def === undefined || def.kind !== "gist") continue;
+      let changed = false;
+      ex.elements = ex.elements.map((el) => {
+        if (!retyped(el.column)) return el;
+        changed = true;
+        const ty = table.columns[el.column]!.type;
+        const symbol = exclusionElementSymbol(el);
+        if (ty.kind === "host" && ty.layout.gist) {
+          const h = this.hostExclusionElement(ty, symbol);
+          h.column = el.column;
+          return h;
+        }
+        return { column: el.column, op: gistExclusionOp(ty, symbol) };
+      });
+      if (!changed) continue;
+      const hostDeps: HostFuncDep[] = [];
+      const timezoneDeps: TimeZoneDeps = { dynamic: false, zones: [] };
+      // An exclusion's keys are plain columns, so its predicate's functions and its operators' are
+      // the whole list.
+      if (def.predicate !== undefined) {
+        if (indexUnparsed(def)) throw unparsableIndexError(table.name, def.name);
+        this.admitIndexExpr(table, def.predicate.expr, true, hostDeps, timezoneDeps);
+      }
+      this.exclusionHostDeps(table, ex.elements, hostDeps);
+      sortHostDeps(hostDeps);
+      def.hostDeps = hostDeps.length > 0 ? hostDeps : undefined;
+    }
+    for (const def of table.indexes) {
+      if (
+        (def.kind !== "gist" && def.kind !== "gin") ||
+        !def.keys.some((k) => k.kind === "column" && retyped(k.column))
+      )
+        continue;
+      const deps = gistOpclassDeps(table.columns, def);
+      delete def.opclassDeps;
+      if (deps !== undefined) def.opclassDeps = deps;
+    }
+  }
+
+  // hostExclusionElement resolves the WITH operator of an EXCLUDE element over a column whose host
+  // type has a GiST opclass of its own (builtin-registration.md §7 step 7d), in PostgreSQL's
+  // ComputeIndexAttrs order: the operator over (type, type) — a registered host operator, or the
+  // type's own `=` (D8) — else 42883; it must be its own commutator, else 42809; and the opclass must
+  // list it, else 42809. The element's column is the caller's.
+  hostExclusionElement(ty: Type & { kind: "host" }, operator: string): ExclusionElement {
+    const e = ty.entry;
+    if (e === null) throw engineError("undefined_object", `type ${ty.name} does not exist`);
+    if (e.unavailable !== "") throw e.unavailableErr();
+    const name = typeCanonicalName(ty);
+    const notFound = (): EngineError =>
+      engineError("undefined_function", `operator does not exist: ${name} ${operator} ${name}`);
+    if (operator === "=") {
+      if (!e.comparable) throw notFound();
+    } else {
+      const o = this.hostExclusionOperator(e, operator);
+      if (o === null) throw notFound();
+      if (o.commutator !== operator) {
+        throw engineError(
+          "wrong_object_type",
+          `operator ${operator}(${name},${name}) is not commutative`,
+        ).withDetail("Only commutative operators can be used in exclusion constraints.");
+      }
+    }
+    const g = e.gist;
+    if (g === null || !g.accelerates(operator, e)) {
+      throw engineError(
+        "wrong_object_type",
+        `operator ${operator}(${name},${name}) is not a member of operator family "${g?.name ?? ""}"`,
+      ).withDetail("The exclusion operator must be related to the index operator class for the constraint.");
+    }
+    return { column: -1, op: "host", symbol: operator, right: e };
+  }
+
+  // hostExclusionOperator is the registered binary host operator symbol over (e, e), null when none.
+  hostExclusionOperator(e: HostTypeEntry, symbol: string): HostOperatorEntry | null {
+    const reg = this.session.environment.hostFunctions();
+    if (reg === null) return null;
+    for (const o of reg.operatorsFor(symbol)) {
+      if (sigEqual(o.left, e) && sigEqual(o.right, e)) return o;
+    }
+    return null;
+  }
+
+  // exclusionHostDeps collects the host-function dependencies of an exclusion's host operators
+  // (builtin-registration.md §7 step 7d), which its backing index records beside its predicate's (the
+  // v31 list): one per distinct function, under the CHECK rule — a component identity (42P17), no
+  // volatility gate. The type's own `=` records nothing.
+  exclusionHostDeps(table: Table, elements: ExclusionElement[], out: HostFuncDep[]): void {
+    const reg = this.session.environment.hostFunctions();
+    for (const el of elements) {
+      if (el.op !== "host" || el.symbol === "=") continue;
+      const ty = table.columns[el.column]!.type;
+      const e = ty.kind === "host" ? ty.entry : null;
+      const o = e === null || reg === null ? null : this.hostExclusionOperator(e, el.symbol!);
+      if (o === null || reg === null) {
+        const name = typeCanonicalName(ty);
+        throw engineError(
+          "undefined_function",
+          `operator does not exist: ${name} ${el.symbol!} ${name}`,
+        );
+      }
+      const hf = reg.functionAt(o.fn);
+      if (hf.componentId === null) {
+        throw engineError(
+          "invalid_object_definition",
+          `host function ${hf.name} used in an exclusion constraint must declare a component identity`,
+        );
+      }
+      if (out.some((d) => depSigMatches(d, hf))) continue;
+      const dep: HostFuncDep = {
+        name: hf.name,
+        argTypes: [...hf.argTypes],
+        result: hf.result,
+        componentId: hf.componentId,
+        semanticVersion: hf.semanticVersion,
+      };
+      const spell = depSpellings(hf);
+      if (spell !== null) {
+        dep.argSpellings = spell.args;
+        if (spell.result !== "") dep.resultSpelling = spell.result;
+      }
+      out.push(dep);
+    }
   }
 
   // resolveIndexPredicate validates a partial index's WHERE predicate (spec/design/indexes.md §9) —
@@ -9429,6 +9585,8 @@ export class Engine {
         exc.predicate !== undefined
           ? this.resolveIndexPredicate(table, exc.predicate, hostDeps, timezoneDeps)
           : undefined;
+      // The host list also records the functions of its host operators (§7 step 7d).
+      this.exclusionHostDeps(table, elements, hostDeps);
       sortHostDeps(hostDeps);
       validateTimezoneDeps(timezoneDeps);
       // Name the constraint (= its backing index name). An explicit name checks the relation
@@ -9476,7 +9634,7 @@ export class Engine {
         unique: false,
         kind: method,
         predicate,
-        // Plain-column keys; only a partial predicate can carry a dependency.
+        // Plain-column keys: a partial predicate and the host operators carry the dependencies.
         hostDeps: hostDeps.length > 0 ? hostDeps : undefined,
         timezoneDeps,
       };
@@ -11760,6 +11918,7 @@ export class Engine {
                 d.predicate !== undefined
                   ? this.resolveIndexPredicate(table, d.predicate, hostDeps, timezoneDeps)
                   : undefined;
+              this.exclusionHostDeps(table, elements, hostDeps);
               sortHostDeps(hostDeps);
               validateTimezoneDeps(timezoneDeps);
               let name: string;
@@ -12328,6 +12487,10 @@ export class Engine {
         for (const k of index.keys)
           if (k.kind === "column" && typeChangedColumns[k.column])
             this.checkIndexColumnType(index.kind, table.columns[k.column]!.type);
+      // A GiST exclusion over a retyped column re-resolves its operators under the new type, as
+      // PostgreSQL re-creates the constraint, and a GiST index re-records its host opclasses
+      // (builtin-registration.md §7 steps 7c–7d).
+      this.retypeGistDefinitions(table, typeChangedColumns);
       for (const fk of table.fks) {
         const parent = fk.refTable === table.name ? table : snap.table(fk.refTable)!;
         fk.columns.forEach((local, i) => {
@@ -12721,7 +12884,7 @@ export class Engine {
       if (validated.length > 0) {
         for (const ex of validated) {
           const def = table.indexes.find((ix) => ix.name === ex.index)!;
-          const chk: ExclusionCheck = { exc: ex, rindex: this.resolveIndex(table, def) };
+          const chk = this.newExclusionCheck(table, ex, def, this.resolveIndex(table, def));
           const members: { row: Row; key: ExclusionKey | null }[] = [];
           for (const entry of all.entries) {
             const a = store.resolveInlineColumns(entry.row);
@@ -12740,7 +12903,7 @@ export class Engine {
               if (
                 a.key !== null &&
                 b.key !== null &&
-                (yield* exclusionKeysConflictSteps(table.columns, ex, a.key, a.row, b.key, b.row))
+                (yield* exclusionKeysConflictSteps(table.columns, chk, a.key, a.row, b.key, b.row))
               )
                 throw exclusionViolation(table.name, ex.name).withDetail(
                   yield* exclusionDetailSteps(
@@ -13871,6 +14034,10 @@ export class Engine {
       if (k.kind === "expr") this.admitIndexExpr(table, k.expr, false, hostDeps, timezoneDeps);
     }
     if (old.predicate) this.admitIndexExpr(table, old.predicate.expr, true, hostDeps, timezoneDeps);
+    // The backing index of an exclusion also records its host operators' functions (§7 step 7d).
+    for (const ex of table.exclusions) {
+      if (ex.index === old.name) this.exclusionHostDeps(table, ex.elements, hostDeps);
+    }
     sortHostDeps(hostDeps);
     validateTimezoneDeps(timezoneDeps);
     const def: IndexDef = {
@@ -17408,13 +17575,13 @@ export class Engine {
       const trees: GinTree[] = [];
       for (const col of gb.andCols) {
         if (shouldCooperate()) yield COOPERATE;
-        const opclass = ginStrategyOpclass(col.strategy);
+        const opclass = ginArmOpclass(col);
         const m = ginMatch(query, col.colGlobal, opclass);
         if (m === null)
           throw new Error("a combined GIN bound's columns each match (plan-time detection)");
         const qv = yield* evalUnmeteredSteps(m.query, queryRow, env, meter);
         const ct = this.ginKeyColType(store, tableName, col.nameKey, col.tag);
-        const extracted = ginQueryTerms(m.strategy, ct, qv);
+        const extracted = ginQueryTerms(m.strategy, ct, qv, col.host);
         // One provably-empty column empties the whole conjunction.
         if (extracted.kind === "empty") return { entries: [], pages: 0, slabs: 0, fetches: 0 };
         // Rows the index cannot enumerate: this column bounds nothing (the residual filter applies
@@ -17449,7 +17616,7 @@ export class Engine {
             const arm = gb.orArms[i]!;
             return {
               arm,
-              query: ginMatch(d, arm.colGlobal, ginStrategyOpclass(arm.strategy))!.query,
+              query: ginMatch(d, arm.colGlobal, ginArmOpclass(arm))!.query,
             };
           });
     const queries: { nameKey: string; tree: GinTree }[] = [];
@@ -17457,7 +17624,7 @@ export class Engine {
       if (shouldCooperate()) yield COOPERATE;
       const qv = yield* evalUnmeteredSteps(operand, queryRow, env, meter);
       const ct = this.ginKeyColType(store, tableName, arm.nameKey, arm.tag);
-      const extracted = ginQueryTerms(arm.strategy, ct, qv);
+      const extracted = ginQueryTerms(arm.strategy, ct, qv, arm.host);
       if (extracted.kind === "empty") continue;
       if (extracted.kind === "fullScan") {
         // Rows the index cannot enumerate (they carry no terms) may match: scan them all and let the
@@ -17466,7 +17633,7 @@ export class Engine {
         const u = yield* store.scanWithUnitsSteps(mask);
         return { entries: u.entries, pages: u.pages, slabs: u.slabs, fetches: 0 };
       }
-      const opclass = ginStrategyOpclass(arm.strategy);
+      const opclass = ginArmOpclass(arm);
       if (extracted.kind === "withEmpty") {
         // <@ / = '{}': the element terms (if any) and then the empty item, one union (gin.md §2/§6).
         // The empty item's prefix sorts after every element's.
@@ -19458,9 +19625,78 @@ export class Engine {
       const def = table.indexes.find((ix) => ix.name === exc.index);
       if (def === undefined)
         throw engineError("data_corrupted", "an exclusion constraint has its backing index");
-      out.push({ exc, rindex: this.resolveIndex(table, def) });
+      out.push(this.newExclusionCheck(table, exc, def, this.resolveIndex(table, def)));
     }
     return out;
+  }
+
+  // newExclusionCheck resolves one exclusion constraint for a statement over its resolved backing
+  // index (gist.md §7). A host operator element resolves its operator over (type, type) from the
+  // current registry (a missing one is resolution's 42883) and verifies its function against the
+  // backing index's recorded dependency (XX002 when its component or version changed: the
+  // constraint refuses writes until REINDEX re-records it; builtin-registration.md §7 step 7d).
+  // env evaluates the operators (the statement's maintenance env by default).
+  newExclusionCheck(
+    table: Table,
+    exc: ExclusionConstraint,
+    def: IndexDef,
+    rindex: ResolvedIndex,
+    env?: EvalEnv,
+  ): ExclusionCheck {
+    let recheck: ExclusionRecheck | null = null;
+    for (let i = 0; i < exc.elements.length; i++) {
+      const el = exc.elements[i]!;
+      if (el.op !== "host") continue;
+      const r = this.exclusionRecheck(table, def, exc.name, el);
+      recheck ??= {
+        exprs: exc.elements.map(() => null),
+        ncols: table.columns.length,
+        env: env ?? this.maintenanceEnv(this.session.statementRng()),
+      };
+      recheck.exprs[i] = r;
+    }
+    return { exc, rindex, recheck };
+  }
+
+  // exclusionRecheck resolves a host element's operator as `col SYMBOL col` against the table, then
+  // points its right operand at the synthetic column ncols, so one evaluation compares two rows'
+  // values.
+  private exclusionRecheck(
+    table: Table,
+    def: IndexDef,
+    name: string,
+    el: ExclusionElement,
+  ): RExpr {
+    const col = quoteIdentifier(table.columns[el.column]!.name);
+    const ast = parseExpression(`${col} ${el.symbol!} ${col}`);
+    const { node } = resolve(
+      Scope.index(this, table),
+      ast,
+      null,
+      { collecting: false, groupKeys: [], specs: [] },
+      new ParamTypes(),
+    );
+    const ncols = table.columns.length;
+    const moved = (r: RExpr): RExpr | null =>
+      r.kind === "column" ? { ...r, index: ncols } : null;
+    if (node.kind === "hostFunc" && node.args.length === 2) {
+      if (!hostDepMatches(node.fn, def.hostDeps ?? [])) {
+        throw engineError(
+          "collation_version_mismatch",
+          `exclusion constraint ${name} depends on host function ${node.name} whose registered ` +
+            "component/version no longer matches the file; the constraint refuses writes until its index is rebuilt",
+        );
+      }
+      const right = moved(node.args[1]!);
+      if (right !== null) return { ...node, args: [node.args[0]!, right] };
+    } else if (node.kind === "compare") {
+      const right = moved(node.rhs);
+      if (right !== null) return { ...node, rhs: right };
+    }
+    throw engineError(
+      "data_corrupted",
+      `exclusion constraint ${name} has an operator that does not resolve over its column`,
+    );
   }
 
   // exclusionParticipates reports whether row participates in an exclusion constraint at all: always,
@@ -19507,7 +19743,9 @@ export class Engine {
     }
     if (!(yield* this.exclusionParticipatesSteps(chk, row))) return null;
     const probe = yield* exclusionProbeQuerySteps(columns, chk.exc, row);
-    return probe === null ? null : { kind: "gist", query: probe.query, strats: probe.strats };
+    return probe === null
+      ? null
+      : { kind: "gist", query: probe.query, strats: probe.strats, row };
   }
 
   // exclusionStoredConflict is the stored row a participating new row conflicts with under one
@@ -19536,6 +19774,7 @@ export class Engine {
       {
         index: (name) => this.lkpIndexStoreScoped(dbScope, name),
         gist: (name) => this.lkpGistTree(name),
+        row: (k) => this.lkpStoreScoped(dbScope, table.name).getSteps(k),
       },
       chk,
       key,
@@ -19587,7 +19826,7 @@ export class Engine {
       if (shouldCooperate()) yield COOPERATE;
 
       const pk = yield* this.exclusionKeySteps(chk, columns, colTypes, colls, p);
-      if (pk !== null && (yield* exclusionKeysConflictSteps(columns, chk.exc, key, row, pk, p)))
+      if (pk !== null && (yield* exclusionKeysConflictSteps(columns, chk, key, row, pk, p)))
         return true;
     }
     return false;
@@ -19655,7 +19894,7 @@ export class Engine {
 
           const kj = keys[j]!;
           if (kj === null) continue;
-          if (yield* exclusionKeysConflictSteps(tcols, chk.exc, ki, rows[i]!, kj, rows[j]!))
+          if (yield* exclusionKeysConflictSteps(tcols, chk, ki, rows[i]!, kj, rows[j]!))
             throw exclusionViolation(table.name, chk.exc.name).withDetail(
               yield* exclusionDetailSteps(
                 this.session,
@@ -30161,7 +30400,7 @@ export class Engine {
           excPredicateText(t, exc),
           nullValue(),
           nullValue(),
-          textArr(exc.elements.map((el) => exclusionOpSymbol(el.op))),
+          textArr(exc.elements.map((el) => exclusionElementSymbol(el))),
           nullValue(),
         ]);
       }
@@ -32499,7 +32738,7 @@ export class Engine {
           m = ginSiblingMatch(
             filter,
             relBound.gin.colGlobal,
-            ginStrategyOpclass(relBound.gin.strategy),
+            ginArmOpclass(relBound.gin),
             siblingRange,
           );
           if (m !== null) break;
@@ -36853,18 +37092,34 @@ export type GinStrategy =
   // jsonb_ops `col @? P` / `col @@ P` (gin.md §2.2): the AND/OR term tree PostgreSQL extracts from
   // the jsonpath; nothing extractable falls back to the full scan.
   | "jsonPathExists"
-  | "jsonPathMatch";
+  | "jsonPathMatch"
+  // `hostN` is a host GIN opclass's N-th operator, `col SYM q` (builtin-registration.md §7 step 7e):
+  // its query terms are extractQuery's for that operator's symbol.
+  | `host${number}`;
 
 // GinOpclass is a GIN index's operator class, implied by its column type (gin.md §1): array_ops over
-// an array column, jsonb_ops over a jsonb column. It decides which strategies the matcher accepts.
-export type GinOpclass = "array" | "jsonb";
+// an array column, jsonb_ops over a jsonb column, or a host type's own GIN opclass
+// (builtin-registration.md §7 step 7e). It decides which strategies the matcher accepts.
+export type GinOpclass = "array" | "jsonb" | HostGinEntry;
 
 // ginOpclassOf is the operator class a GIN index over a column of type ty uses, or null when the type
 // has none (CREATE INDEX enforces one; null is the defensive answer for a stale catalog).
 export function ginOpclassOf(ty: Type): GinOpclass | null {
   if (typeIsJsonb(ty)) return "jsonb";
   if (ty.kind === "array") return "array";
+  if (ty.kind === "host" && ty.entry !== null && ty.entry.unavailable === "" && ty.entry.gin !== null)
+    return ty.entry.gin;
   return null;
+}
+
+// ginArmOpclass is the operator class of a bound or arm: its host opclass, else its strategy's.
+export function ginArmOpclass(a: { strategy: GinStrategy; host?: HostGinEntry }): GinOpclass {
+  return a.host ?? ginStrategyOpclass(a.strategy);
+}
+
+// ginHostOf is the host opclass of a GIN opclass, or undefined for a built-in one.
+function ginHostOf(opclass: GinOpclass): HostGinEntry | undefined {
+  return typeof opclass === "string" ? undefined : opclass;
 }
 
 // ginStrategyOpclass is the operator class a strategy belongs to.
@@ -36904,6 +37159,9 @@ function ginAccessClass(s: GinStrategy): string {
       return ACCESS_GIN_JSONB_PATH_EXISTS;
     case "jsonPathMatch":
       return ACCESS_GIN_JSONB_PATH_MATCH;
+    default:
+      // A host opclass's operator (builtin-registration.md §7 step 7e): the default class.
+      return ACCESS_GIN_EQUAL;
   }
 }
 
@@ -36930,6 +37188,9 @@ export type GinBound = {
   // A multi-column GIN index's column tag for the bound's column (gin.md §4.4), prefixed to every
   // query term; null for a single-column index.
   tag: number | null;
+  // The bound column's host GIN opclass (builtin-registration.md §7 step 7e), whose strategies are
+  // `hostN`; absent for array_ops and jsonb_ops.
+  host?: HostGinEntry;
 };
 
 // GinArm is one arm of a disjunctive GIN bound (gin.md §6.3): its strategy (which implies the
@@ -36942,16 +37203,20 @@ export type GinArm = {
   colGlobal: number;
   // The column tag of the arm's key column in a multi-column index (gin.md §4.4).
   tag: number | null;
+  // The arm's host GIN opclass, as GinBound.host.
+  host?: HostGinEntry;
 };
 
 // ginBoundSelfArm is a single-conjunct bound viewed as its one arm, on its own index and column.
 function ginBoundSelfArm(gb: GinBound, strategy: GinStrategy): GinArm {
-  return {
+  const arm: GinArm = {
     strategy,
     nameKey: gb.nameKey,
     colGlobal: gb.colGlobal,
     tag: gb.tag,
   };
+  if (gb.host !== undefined) arm.host = gb.host;
+  return arm;
 }
 
 // ginBoundIndexNames is the distinct indexes a GIN bound reads, in first-arm order (gin.md §6.3):
@@ -38382,7 +38647,7 @@ function ginCandidateTermEstimate(
   // A single-conjunct bound is one arm on its own index and column.
   const arms: { arm: GinArm; query: RExpr }[] = [];
   if (gb.orArms.length === 0) {
-    const m = ginMatch(residual, gb.colGlobal, ginStrategyOpclass(gb.strategy));
+    const m = ginMatch(residual, gb.colGlobal, ginArmOpclass(gb));
     if (m === null || m.strategy !== gb.strategy) return null;
     arms.push({ arm: ginBoundSelfArm(gb, m.strategy), query: m.query });
   } else {
@@ -38394,7 +38659,7 @@ function ginCandidateTermEstimate(
     const disjuncts = ginOrArms(or);
     for (let i = 0; i < gb.orArms.length; i++) {
       const arm = gb.orArms[i]!;
-      const m = ginMatch(disjuncts[i]!, arm.colGlobal, ginStrategyOpclass(arm.strategy));
+      const m = ginMatch(disjuncts[i]!, arm.colGlobal, ginArmOpclass(arm));
       if (m === null) return null;
       arms.push({ arm, query: m.query });
     }
@@ -38475,7 +38740,7 @@ function ginCombinedTermEstimate(
 ): { rows: bigint; entries: bigint; pages: bigint } | null {
   let folded: { rows: bigint; entries: bigint } | null = null;
   for (const col of gb.andCols) {
-    const m = ginMatch(filter, col.colGlobal, ginStrategyOpclass(col.strategy));
+    const m = ginMatch(filter, col.colGlobal, ginArmOpclass(col));
     if (m === null || m.strategy !== col.strategy) return null;
     if (col.colGlobal < rel.offset) return null;
     const column = col.colGlobal - rel.offset;
@@ -41521,7 +41786,7 @@ export function inventoryINLCandidates(
     }
   }
   for (const idx of rel.table.indexes) {
-    if (idx.kind !== "gin") continue;
+    if (idx.kind !== "gin" || !opclassDepsCurrent(rel.table.columns, idx)) continue;
     const cols = indexColumnOrdinals(idx) ?? [];
     // Each key column in key order; the first with a sibling-operand conjunct is the bound.
     columns: for (let pos = 0; pos < cols.length; pos++) {
@@ -41534,7 +41799,7 @@ export function inventoryINLCandidates(
         const m = ginSiblingMatch(filter, colGlobal, opclass, siblingRange);
         if (m !== null) {
           const gin = {
-            ...ginBoundOf(idx.name, m.strategy, colGlobal),
+            ...ginBoundOf(idx.name, m.strategy, colGlobal, ginHostOf(opclass)),
             tag: ginColumnTag(cols.length, pos),
           };
           candidates.push(
@@ -41751,7 +42016,8 @@ export function buildGinBoundForIndex(
   columns: Column[],
   offset: number,
 ): GinBound | null {
-  if (idx.kind !== "gin") return null;
+  // A host opclass no longer the one that built the terms: never read (§7 step 7e).
+  if (idx.kind !== "gin" || !opclassDepsCurrent(columns, idx)) return null;
   const cols = indexColumnOrdinals(idx) ?? [];
   // A multi-column index serves a query on any of its columns (gin.md §4.4): every key column, in
   // key order, with a single accelerable conjunct — one is the ordinary bound, two or more one
@@ -41763,17 +42029,21 @@ export function buildGinBoundForIndex(
     const opclass = ginOpclassOf(colType);
     if (opclass === null) continue; // defensive: CREATE INDEX enforces an operator class
     const m = ginMatch(filter, offset + ci, opclass);
-    if (m !== null)
-      matched.push({
+    if (m !== null) {
+      const arm: GinArm = {
         strategy: m.strategy,
         nameKey: idx.name,
         colGlobal: offset + ci,
         tag: ginColumnTag(cols.length, pos),
-      });
+      };
+      const host = ginHostOf(opclass);
+      if (host !== undefined) arm.host = host;
+      matched.push(arm);
+    }
   }
   const first = matched[0];
-  if (first !== undefined)
-    return {
+  if (first !== undefined) {
+    const bound: GinBound = {
       nameKey: idx.name,
       strategy: first.strategy,
       colGlobal: first.colGlobal,
@@ -41781,6 +42051,9 @@ export function buildGinBoundForIndex(
       andCols: matched.length > 1 ? matched : [],
       tag: first.tag,
     };
+    if (first.host !== undefined) bound.host = first.host;
+    return bound;
+  }
   // No single accelerable conjunct: an OR conjunct whose every arm is one (an IN list over the
   // column) bounds the scan by the union of the arms' gathers (gin.md §6.3).
   for (let pos = 0; pos < cols.length; pos++) {
@@ -41792,13 +42065,18 @@ export function buildGinBoundForIndex(
     const or = ginOrMatch(filter, colGlobal, opclass);
     if (or === null) continue;
     const tag = ginColumnTag(cols.length, pos);
-    const base = ginBoundOf(idx.name, "contains", colGlobal);
-    const arms: GinArm[] = ginOrArms(or).map((arm) => ({
-      strategy: ginMatch(arm, colGlobal, opclass)!.strategy,
-      nameKey: idx.name,
-      colGlobal,
-      tag,
-    }));
+    const host = ginHostOf(opclass);
+    const base = ginBoundOf(idx.name, "contains", colGlobal, host);
+    const arms: GinArm[] = ginOrArms(or).map((arm) => {
+      const a: GinArm = {
+        strategy: ginMatch(arm, colGlobal, opclass)!.strategy,
+        nameKey: idx.name,
+        colGlobal,
+        tag,
+      };
+      if (host !== undefined) a.host = host;
+      return a;
+    });
     return { ...base, strategy: arms[0]!.strategy, orArms: arms, tag };
   }
   return null;
@@ -41825,8 +42103,13 @@ export function ginOrArms(or: RExpr): RExpr[] {
 }
 
 // ginBoundOf builds a single-conjunct GinBound for a GIN index over the column at colGlobal.
-export function ginBoundOf(nameKey: string, strategy: GinStrategy, colGlobal: number): GinBound {
-  return {
+export function ginBoundOf(
+  nameKey: string,
+  strategy: GinStrategy,
+  colGlobal: number,
+  host?: HostGinEntry,
+): GinBound {
+  const gb: GinBound = {
     nameKey,
     strategy,
     colGlobal,
@@ -41834,6 +42117,8 @@ export function ginBoundOf(nameKey: string, strategy: GinStrategy, colGlobal: nu
     andCols: [],
     tag: null,
   };
+  if (host !== undefined) gb.host = host;
+  return gb;
 }
 
 // ginMatch finds the first WHERE AND-chain conjunct a GIN index on colGlobal accelerates
@@ -41878,12 +42163,12 @@ export function ginQueryOperand(filter: RExpr, gb: GinBound): RExpr | null {
   if (gb.andCols.length > 0) {
     // A combined bound re-finds each column's conjunct in the whole filter (gin.md §4.4).
     const all = gb.andCols.every(
-      (col) => ginMatch(filter, col.colGlobal, ginStrategyOpclass(col.strategy)) !== null,
+      (col) => ginMatch(filter, col.colGlobal, ginArmOpclass(col)) !== null,
     );
     return all ? filter : null;
   }
   if (gb.orArms.length > 0) return ginOrMatchArms(filter, gb.orArms);
-  return ginMatch(filter, gb.colGlobal, ginStrategyOpclass(gb.strategy))?.query ?? null;
+  return ginMatch(filter, gb.colGlobal, ginArmOpclass(gb))?.query ?? null;
 }
 
 // ginOrMatchArms recovers, at execution, the OR conjunct a disjunctive bound was built from (gin.md
@@ -41898,7 +42183,7 @@ export function ginOrMatchArms(filter: RExpr, arms: GinArm[]): RExpr | null {
   if (disjuncts.length !== arms.length) return null;
   for (let i = 0; i < arms.length; i++) {
     const arm = arms[i]!;
-    const m = ginMatch(disjuncts[i]!, arm.colGlobal, ginStrategyOpclass(arm.strategy));
+    const m = ginMatch(disjuncts[i]!, arm.colGlobal, ginArmOpclass(arm));
     if (m === null || m.strategy !== arm.strategy) return null;
   }
   return filter;
@@ -41912,7 +42197,7 @@ export function buildGinMultiArmBound(filter: RExpr, rel: ScopeRel): GinBound | 
   type Keyed = { tag: number | null; colGlobal: number; opclass: GinOpclass };
   const serving: { name: string; keyed: Keyed[] }[] = [];
   for (const idx of rel.table.indexes) {
-    if (idx.kind !== "gin") continue;
+    if (idx.kind !== "gin" || !opclassDepsCurrent(rel.table.columns, idx)) continue;
     const cols = indexColumnOrdinals(idx);
     if (cols === null) continue;
     const keyed: Keyed[] = [];
@@ -41930,13 +42215,17 @@ export function buildGinMultiArmBound(filter: RExpr, rel: ScopeRel): GinBound | 
     for (const { name, keyed } of serving) {
       for (const k of keyed) {
         const m = ginMatch(d, k.colGlobal, k.opclass);
-        if (m !== null)
-          return {
+        if (m !== null) {
+          const arm: GinArm = {
             strategy: m.strategy,
             nameKey: name,
             colGlobal: k.colGlobal,
             tag: k.tag,
           };
+          const host = ginHostOf(k.opclass);
+          if (host !== undefined) arm.host = host;
+          return arm;
+        }
       }
     }
     return null;
@@ -41965,6 +42254,7 @@ export function buildGinMultiArmBound(filter: RExpr, rel: ScopeRel): GinBound | 
       andCols: [],
       tag: first.tag,
     };
+    if (first.host !== undefined) bound.host = first.host;
     bound.nameKey = ginBoundIndexNames(bound).join(", ");
     return bound;
   }
@@ -41982,6 +42272,29 @@ function ginMatchOperand(
       ginMatchOperand(filter.lhs, colGlobal, opclass, queryOK) ??
       ginMatchOperand(filter.rhs, colGlobal, opclass, queryOK)
     );
+  }
+  if (typeof opclass !== "string") {
+    // A host GIN opclass (builtin-registration.md §7 step 7e): `col SYM q` over an operator it
+    // lists, or `q SYM' col` for the commutator SYM' of one.
+    if (
+      filter.kind !== "hostFunc" ||
+      !filter.op ||
+      filter.args.length !== 2 ||
+      filter.argTypes.length !== 2
+    )
+      return null;
+    const a = filter.args[0]!;
+    const b = filter.args[1]!;
+    if (isColumnRef(a, colGlobal) && queryOK(b)) {
+      const i = opclass.opIndex(filter.name, filter.argTypes[1]!);
+      if (i >= 0) return { strategy: `host${i}`, query: b };
+    }
+    const o = filter.operator;
+    if (o !== null && o.commutator !== "" && isColumnRef(b, colGlobal) && queryOK(a)) {
+      const i = opclass.opIndex(o.commutator, filter.argTypes[0]!);
+      if (i >= 0) return { strategy: `host${i}`, query: a };
+    }
+    return null;
   }
   if (opclass === "jsonb") {
     // jsonb_ops (gin.md §2.1): `<@` resolved to the same jsonContains node with the operands swapped,
@@ -42712,6 +43025,7 @@ export function gistOpclassDeps(
   columns: readonly Column[],
   def: Pick<IndexDef, "kind" | "keys">,
 ): HostOpclassDep[] | undefined {
+  if (def.kind === "gin") return ginOpclassDeps(columns, def);
   if (def.kind !== "gist") return undefined;
   const deps: HostOpclassDep[] = [];
   for (const k of def.keys) {
@@ -42726,14 +43040,44 @@ export function gistOpclassDeps(
   return deps.length > 0 ? deps : undefined;
 }
 
+// ginOpclassDeps is a GIN index's host opclass dependencies (builtin-registration.md §7 step 7e): one
+// per key column of a host type that is not an array and registers a GIN opclass, in key order.
+function ginOpclassDeps(
+  columns: readonly Column[],
+  def: Pick<IndexDef, "kind" | "keys">,
+): HostOpclassDep[] | undefined {
+  const deps: HostOpclassDep[] = [];
+  for (const k of def.keys) {
+    if (k.kind !== "column") continue;
+    const ty = columns[k.column]!.type;
+    if (ty.kind !== "host" || ty.entry === null || ty.entry.unavailable !== "") continue;
+    const g = ty.entry.gin;
+    if (g === null) continue;
+    deps.push({ type: ty.entry, opclass: g.name, componentId: g.componentId, version: g.version });
+  }
+  return deps.length > 0 ? deps : undefined;
+}
+
+// opclassDepsCurrent reports whether an index's recorded host opclasses are still the ones its key
+// columns' types register (verifyOpclassDeps without the error).
+export function opclassDepsCurrent(columns: readonly Column[], def: IndexDef): boolean {
+  const deps = def.opclassDeps;
+  if (deps === undefined || deps.length === 0) return true;
+  return verifyOpclassDepsOf(columns, def) === null;
+}
+
 // verifyOpclassDeps checks a GiST index's recorded host opclasses against the ones its key columns'
 // types now register (builtin-registration.md §7 step 7c): another name, component identity or
 // version, or none, is XX002 — the read path skips the index, a write that maintains it is refused,
 // and REINDEX re-records them. null for an index that records none or whose record is current.
 export function verifyOpclassDeps(table: Table, def: IndexDef): EngineError | null {
+  return verifyOpclassDepsOf(table.columns, def);
+}
+
+function verifyOpclassDepsOf(columns: readonly Column[], def: IndexDef): EngineError | null {
   const deps = def.opclassDeps;
   if (deps === undefined || deps.length === 0) return null;
-  const cur = gistOpclassDeps(table.columns, def) ?? [];
+  const cur = gistOpclassDeps(columns, def) ?? [];
   for (let i = 0; i < deps.length; i++) {
     const dep = deps[i]!;
     const c = cur[i];
@@ -42747,7 +43091,7 @@ export function verifyOpclassDeps(table: Table, def: IndexDef): EngineError | nu
       continue;
     return engineError(
       "collation_version_mismatch",
-      `index ${def.name} depends on GiST operator class ${dep.opclass} of type ${sigName(dep.type)} ` +
+      `index ${def.name} depends on ${def.kind === "gin" ? "GIN" : "GiST"} operator class ${dep.opclass} of type ${sigName(dep.type)} ` +
         "whose registered component/version no longer matches the file; the index is unusable until it is rebuilt",
     );
   }
@@ -42861,7 +43205,12 @@ export function* exclusionProbeQuerySteps(
 
     const v = yield* residentValueSteps(row[el.column]!); // an UPDATE's carried-over spilled range may be deferred
     if (v.kind === "null") return null; // NULL rule: exempt
-    if (el.op === "overlaps") {
+    if (el.op === "host") {
+      // A host opclass's operator (builtin-registration.md §7 step 7d): descend by its consistent;
+      // every candidate is rechecked by evaluating the operator.
+      query.push({ hostSym: el.symbol!, hostQ: v });
+      strats.push("host");
+    } else if (el.op === "overlaps") {
       if (v.kind !== "range" || v.empty) return null; // empty && anything is FALSE → exempt
       query.push({ rng: v });
       strats.push("overlaps");
@@ -42876,22 +43225,65 @@ export function* exclusionProbeQuerySteps(
 
 // ExclusionCheck is one EXCLUDE constraint resolved for a statement (spec/design/gist.md §7): the
 // constraint and its backing index resolved — the partial predicate (§7.1) and, for USING btree
-// (§7.2), the ordered key the equality probe builds.
-export type ExclusionCheck = { exc: ExclusionConstraint; rindex: ResolvedIndex };
+// (§7.2), the ordered key the equality probe builds — and, for a constraint with a host operator
+// element (builtin-registration.md §7 step 7d), the operators that recheck a candidate.
+export type ExclusionCheck = {
+  exc: ExclusionConstraint;
+  rindex: ResolvedIndex;
+  recheck?: ExclusionRecheck | null;
+};
+
+// ExclusionRecheck holds a constraint's host operators resolved for one statement: exprs[i] is
+// element i's operator over (its column, the synthetic column ncols), null for a built-in element,
+// evaluated in env.
+export type ExclusionRecheck = { exprs: (RExpr | null)[]; ncols: number; env: EvalEnv };
 
 // ExclusionKey is a participating row's exclusion probe key (gist.md §7): the backing ordered
 // index's slot prefix for a btree exclusion (§7.2 — two rows conflict iff the prefixes are equal), or
-// the GiST conjunction query.
+// the GiST conjunction query and the probing row (a host operator's recheck reads it).
 export type ExclusionKey =
   | { kind: "btree"; prefix: Uint8Array }
-  | { kind: "gist"; query: GistQuery[]; strats: GistStrategy[] };
+  | { kind: "gist"; query: GistQuery[]; strats: GistStrategy[]; row: Row };
 
 // ExclusionIndexes is where an exclusion probe reads its backing index (gist.md §7): the write path's
-// scoped lookups, or the integrity check's pinned snapshot.
+// scoped lookups, or the integrity check's pinned snapshot, and the stored row a candidate names.
 export type ExclusionIndexes = {
   index: (name: string) => TableStore;
   gist: (name: string) => GistTree | undefined;
+  row: (key: Uint8Array) => Steps<Row | undefined>;
 };
+
+// exclusionHostHoldsSteps evaluates element i's host operator between two non-NULL values: true
+// only when it yields TRUE.
+function* exclusionHostHoldsSteps(
+  chk: ExclusionCheck,
+  i: number,
+  a: Value,
+  b: Value,
+): Steps<boolean> {
+  const rc = chk.recheck!;
+  const row: Row = new Array<Value>(rc.ncols + 1).fill(nullValue());
+  row[chk.exc.elements[i]!.column] = a;
+  row[rc.ncols] = b;
+  const meter = rc.env.maintenanceMeter?.() ?? rc.env.exec.session.scratchMeter();
+  return yield* evalFilterSteps(rc.exprs[i]!, row, rc.env, meter);
+}
+
+// exclusionRowConflictsSteps reports whether a candidate stored row the GiST probe found conflicts
+// with the probing row on every host element, the recheck a host opclass's lossy consistent needs
+// (the built-in elements' leaf match is exact).
+function* exclusionRowConflictsSteps(chk: ExclusionCheck, other: Row, row: Row): Steps<boolean> {
+  const rc = chk.recheck!;
+  for (let i = 0; i < rc.exprs.length; i++) {
+    if (rc.exprs[i] === null) continue;
+    const ci = chk.exc.elements[i]!.column;
+    const a = yield* residentValueSteps(other[ci]!);
+    const b = yield* residentValueSteps(row[ci]!);
+    if (a.kind === "null" || b.kind === "null") return false;
+    if (!(yield* exclusionHostHoldsSteps(chk, i, a, b))) return false;
+  }
+  return true;
+}
 
 // exclusionConflictKeySteps is the least storage key of a stored row outside rewritten (storage keys,
 // joined) that a participating row with probe key `key` conflicts with under one exclusion constraint
@@ -42918,9 +43310,23 @@ export function* exclusionConflictKeySteps(
   }
   const tree = indexes.gist(chk.rindex.name);
   if (tree === undefined) return null;
-  return leastKey(
-    gistSearch(tree, key.query, key.strats).keys.filter((h) => !rewritten.has(h.join(","))),
-  );
+  const hits = gistSearch(tree, key.query, key.strats).keys;
+  if (chk.recheck === undefined || chk.recheck === null) {
+    return leastKey(hits.filter((h) => !rewritten.has(h.join(","))));
+  }
+  // A host operator's consistent may admit too much: the least candidate that the operator confirms
+  // is the conflict (builtin-registration.md §7 step 7d).
+  const sorted = [...hits].sort(compareBytes);
+  for (const hit of sorted) {
+    if (shouldCooperate()) yield COOPERATE;
+
+    if (rewritten.has(hit.join(","))) continue;
+    const other = yield* indexes.row(hit);
+    if (other === undefined)
+      throw engineError("data_corrupted", "an exclusion index entry references a stored row");
+    if (yield* exclusionRowConflictsSteps(chk, other, key.row)) return hit;
+  }
+  return null;
 }
 
 // exclusionKeysConflict reports whether two participating rows conflict under one exclusion
@@ -42928,14 +43334,14 @@ export function* exclusionConflictKeySteps(
 // (expr_i op_i) conjunction for a GiST one.
 export function* exclusionKeysConflictSteps(
   columns: Column[],
-  exc: ExclusionConstraint,
+  chk: ExclusionCheck,
   ka: ExclusionKey,
   a: Row,
   kb: ExclusionKey,
   b: Row,
 ): Steps<boolean> {
   if (ka.kind === "btree" && kb.kind === "btree") return bytesEq(ka.prefix, kb.prefix);
-  return yield* exclusionPairConflictsSteps(columns, exc, a, b);
+  return yield* exclusionPairConflictsSteps(columns, chk, a, b);
 }
 
 // exclusionPairConflicts reports whether the (expr_i op_i) conjunction holds between two rows
@@ -42945,27 +43351,31 @@ export function* exclusionKeysConflictSteps(
 // only when EVERY element is definitely TRUE.
 export function exclusionPairConflicts(
   columns: Column[],
-  exc: ExclusionConstraint,
+  chk: ExclusionCheck,
   a: Row,
   b: Row,
 ): boolean {
-  return runSync(exclusionPairConflictsSteps(columns, exc, a, b));
+  return runSync(exclusionPairConflictsSteps(columns, chk, a, b));
 }
 
 export function* exclusionPairConflictsSteps(
   columns: Column[],
-  exc: ExclusionConstraint,
+  chk: ExclusionCheck,
   a: Row,
   b: Row,
 ): Steps<boolean> {
-  for (const el of exc.elements) {
+  const exc = chk.exc;
+  for (let i = 0; i < exc.elements.length; i++) {
     if (shouldCooperate()) yield COOPERATE;
 
+    const el = exc.elements[i]!;
     const va = yield* residentValueSteps(a[el.column]!);
     const vb = yield* residentValueSteps(b[el.column]!);
     if (va.kind === "null" || vb.kind === "null") return false;
     let ok: boolean;
-    if (el.op === "overlaps") {
+    if (el.op === "host") {
+      ok = yield* exclusionHostHoldsSteps(chk, i, va, vb);
+    } else if (el.op === "overlaps") {
       ok = va.kind === "range" && vb.kind === "range" && rangeOverlaps(va, vb);
     } else {
       const ka = encodeKeyValue(typeScalar(columns[el.column]!.type), va, null);
@@ -43031,7 +43441,24 @@ export function ginStrategyIsAny(s: GinStrategy): boolean {
 // the gather reads, and what the planner prices from GIN term statistics (statistics.md §6.1).
 // col is the indexed column's resolved type (an array's element type keys its terms). Throws only on
 // a query value whose kind disagrees with it, which resolution rules out.
-export function ginQueryTerms(strategy: GinStrategy, col: ColType, qv: Value): GinQuery {
+export function ginQueryTerms(
+  strategy: GinStrategy,
+  col: ColType,
+  qv: Value,
+  host?: HostGinEntry,
+): GinQuery {
+  if (strategy.startsWith("host")) {
+    // A host GIN opclass (builtin-registration.md §7 step 7e): extractQuery's terms and mode. A NULL
+    // query is never TRUE (the operators are strict).
+    const g = host ?? (col.kind === "scalar" ? col.host?.gin : null) ?? null;
+    const op = g?.ops[Number(strategy.slice(4))];
+    if (g === null || op === undefined || qv.kind === "null") return { kind: "empty" };
+    const { terms: raw, mode } = g.extractQuery(op.symbol, qv);
+    const terms = ginHostTerms(raw);
+    if (mode === "everything" || (mode === "all" && terms.length === 0)) return { kind: "fullScan" };
+    if (terms.length === 0) return { kind: "empty" };
+    return { kind: "tree", tree: ginTreeFromTerms(mode === "any", terms) };
+  }
   if (ginStrategyOpclass(strategy) === "jsonb") return jsonbQueryTerms(strategy, qv);
   if (col.kind !== "array") throw new Error("an array_ops column is an array");
   return arrayQueryTerms(strategy, col.elem, qv);
@@ -43461,9 +43888,25 @@ export function* ginEntriesSteps(
 
     const ci = cols[pos]!;
     const colType = columns[ci]!.type;
+    const tag = ginColumnTag(cols.length, pos);
+    if (colType.kind === "host" && !typeIsJsonb(colType)) {
+      // A host GIN opclass (builtin-registration.md §7 step 7e): extractValue's terms, framed.
+      const g = colType.entry?.gin ?? null;
+      if (g === null || colType.entry!.unavailable !== "") throw missingGinErr(colType);
+      const value = yield* residentValueSteps(row[ci]!);
+      if (value.kind === "null") continue;
+      if (value.kind !== "host") throw new Error("a host column holds a host value");
+      for (const term of ginHostTerms(g.extractValue(hostGistBody(colType, value)))) {
+        const prefix = ginPostingPrefix(tag, g, term);
+        const entry = new Uint8Array(prefix.length + storageKey.length);
+        entry.set(prefix, 0);
+        entry.set(storageKey, prefix.length);
+        out.push(entry);
+      }
+      continue;
+    }
     if (!typeIsJsonb(colType) && colType.kind !== "array")
       throw new Error("a GIN index column is an array or jsonb (CREATE INDEX gate)");
-    const tag = ginColumnTag(cols.length, pos);
     // A large array or document spills like any variable-width value, so a stored row's value may
     // be deferred; it must be resolved — skipping it would silently drop (or fail to remove) its
     // posting entries.
@@ -43530,6 +43973,29 @@ export function ginPostingPrefix(
   if (opclass === "array") out[i++] = GIN_CAT_NORM_KEY;
   out.set(term, i);
   return out;
+}
+
+// ginHostTerms frames a host GIN opclass's terms (builtin-registration.md §7 step 7e): each its first
+// GIN_MAX_TERM_BYTES bytes under the terminated escape (encoding.md §2.6), so a term is
+// self-delimiting before the storage key; deduplicated and in ascending byte order. A cut term may
+// stand for several (the recheck decides).
+export function ginHostTerms(raw: readonly Uint8Array[]): Uint8Array[] {
+  const terms = raw.map((t) =>
+    encodeTerminated(t.length > GIN_MAX_TERM_BYTES ? t.subarray(0, GIN_MAX_TERM_BYTES) : t),
+  );
+  terms.sort(compareBytes);
+  return terms.filter((t, i) => i === 0 || compareBytes(terms[i - 1]!, t) !== 0);
+}
+
+// missingGinErr is the XX002 of maintaining a GIN index over a host type whose GIN opclass this
+// environment does not provide (an unavailable type, or one registered without it).
+function missingGinErr(ty: Type & { kind: "host" }): EngineError {
+  const e = ty.entry;
+  if (e !== null && e.unavailable !== "") return e.unavailableErr();
+  return engineError(
+    "collation_version_mismatch",
+    `type ${ty.name} has no GIN operator class in this environment; its GIN indexes are unusable until rebuilt`,
+  );
 }
 
 // ginEmptyItemPrefix is the empty item's posting prefix under a multi-column index's column tag
@@ -49557,11 +50023,6 @@ function excPredicateText(t: Table, exc: ExclusionConstraint): Value {
   return pred === undefined ? nullValue() : textValue(pred.exprText);
 }
 
-// exclusionOpSymbol is the operator symbol rendered by jed_constraints.operators (introspection.md
-// §5.1): the WITH operator of an EXCLUDE element as written.
-function exclusionOpSymbol(op: ExclusionOp): string {
-  return op === "equal" ? "=" : "&&";
-}
 
 // catalogRelTable builds the FIXED synthetic schema of a catalog relation (introspection.md §5).
 // Unlike an SRF's single-column alias rule, a FROM alias renames the RELATION only — the column

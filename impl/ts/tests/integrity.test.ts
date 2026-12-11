@@ -167,6 +167,9 @@ const NOT_CLEAN = (f: string): boolean =>
 // key is unknown, so the index over it cannot be derived (host-types.md §2.3, §9).
 const GOLDEN_FULL_SKIPS: Record<string, { object: string; reason: string }[]> = {
   "host_layouts_table.jed": [{ object: "s_v", reason: "missing_host_type" }],
+  // wordset's GIN opclass (builtin-registration.md §7 step 7e) is the layouts extension's, so its
+  // index's terms cannot be derived.
+  "host_gin_table.jed": [{ object: "t_s", reason: "missing_host_type" }],
   // Generic host functions recorded by their slots (builtin-registration.md §7 step 7b), none
   // registered.
   "hostfunc_generic_index_table.jed": [

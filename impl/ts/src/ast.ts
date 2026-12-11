@@ -700,7 +700,10 @@ export type CreateTableAs = {
 export type ExcludeDef = {
   name: string | null;
   using: string | null;
-  elements: { column: string; op: string }[];
+  // Each element's opclass is its written operator-class name ("" for none), PostgreSQL's
+  // exclude_element index_elem opt_qualified_name — accepted only when it names the default opclass
+  // the column already gets, as in CREATE INDEX (host-types.md §7.3).
+  elements: { column: string; opclass: string; op: string }[];
   // The partial form's predicate: its canonical text + parsed AST, stored like a partial index's
   // predicate (indexes.md §9). undefined for a non-partial constraint.
   predicate?: { text: string; expr: Expr };
