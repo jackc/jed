@@ -583,6 +583,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ GIN over a `jsonb`-class host type (`jsonb_ops` for a host type; `0A000`
     today, builtin-registration.md §7 step 6c item 6d; not in step 7e, whose `jsonb`-class
     `0A000` stays).
+  - [ ] _follow-on:_ `inet_ops` lists `=` as PostgreSQL's does, so `col = q` reads a GiST inet index
+    and an `EXCLUDE` element may use `=` over `inet` (step 7d added `=` to host GiST opclasses but
+    left the built-in-shaped `inet_ops` without it, found 2026-12-11). Every core. _(size: S)_
   - [ ] _follow-on:_ a constant `DEFAULT` on a `time(p)` (and any typmod'd) column keeps its
     unrounded constant, so `ALTER … TYPE` rounds it once as PostgreSQL does (today jed rounds at
     store and again on the type change; ledgered in `types/time_precision.test`). A `time(p)` value
